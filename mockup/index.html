@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" id="viewport" content="width=device-width, initial-scale=1">
+<title>Echo mock-up</title>
+<link rel="icon" type="image/svg+xml" href="brand/echo-tab-icon.svg">
+<link rel="stylesheet" href="css/dashboard.css">
+<link rel="stylesheet" href="css/orbit.css">
+<link rel="stylesheet" href="css/brand.css">
+<link rel="stylesheet" href="css/small-screens.css">
+<script>
+document.documentElement.classList.add('js');
+/* A phone shows the desktop app at a laptop's width, zoomed out, until its own view is picked in the bar. */
+if (Math.min(screen.width, screen.height) < 700 && matchMedia('(pointer: coarse)').matches) {
+  document.documentElement.classList.add('small-screen');
+  document.getElementById('viewport').setAttribute('content', 'width=1440');
+}
+</script>
+</head>
+<body>
+<div id="nojs">
+  <div>
+    <h1>Echo mock-up</h1>
+    <p>This page runs in a web browser. Open the file in Chrome, Edge, Safari or Firefox, ideally on a computer.</p>
+    <p class="faint">A phone's file preview does not run it.</p>
+  </div>
+</div>
+<div id="mockbar">
+  <div class="mgrp mname"><b>Echo</b><span>mock-up</span></div>
+  <div class="mgrp"><span>Situation</span><div class="mseg" data-opt="scenario"><button data-v="day">Working day</button><button data-v="night">After a night</button><button data-v="clear">All clear</button><button data-v="limit">Limits reached</button><button data-v="first">First run</button><button data-v="many">Many projects</button></div></div>
+  <div class="mgrow"></div>
+  <div class="mgrp"><div class="mseg" data-opt="view"><button data-v="orbit">Orbit</button><button data-v="detail">Dashboard</button><button data-v="brand">Brand</button></div><div class="mseg" data-opt="device"><button data-v="desktop">Desktop</button><button data-v="phone">Phone</button></div><div class="mseg" data-opt="theme"><button data-v="dark">Dark</button><button data-v="light">Light</button></div><button class="mbtn" data-a="tour">What to try</button><button class="mbtn" data-a="resetAll">Reset</button></div>
+</div>
+<div id="stage" data-device="desktop">
+  <div id="app">
+    <aside id="sidebar" aria-label="What waits, and where the work is"></aside>
+    <section id="workspace">
+      <header id="header"></header>
+      <main id="main"></main>
+    </section>
+    <aside id="side" class="hidden" aria-label="Conversation"></aside>
+  </div>
+  <div id="phone" class="hidden"></div>
+</div>
+<div id="overlays"></div>
+<div id="toasts" aria-live="polite"></div>
+<div id="tip" role="tooltip"></div>
+<script src="js/icons.js"></script>
+<script src="js/state.js"></script>
+<script src="js/launch.js"></script>
+<script src="js/world.js"></script>
+<script src="js/model.js"></script>
+<script src="js/world-cases.js"></script>
+<script src="js/world-steps.js"></script>
+<script src="js/sidebar.js"></script>
+<script src="js/stage.js"></script>
+<script src="js/detail.js"></script>
+<script src="js/decision.js"></script>
+<script src="js/steps.js"></script>
+<script src="js/conversation.js"></script>
+<script src="js/thread.js"></script>
+<script src="js/goal.js"></script>
+<script src="js/board.js"></script>
+<script src="js/boards.js"></script>
+<script src="js/fleet.js"></script>
+<script src="js/floats.js"></script>
+<script src="js/actions.js"></script>
+<script src="js/decision-actions.js"></script>
+<script src="js/attach.js"></script>
+<script src="js/board-names.js"></script>
+<script src="js/list-actions.js"></script>
+<script src="js/setup.js"></script>
+<script src="js/briefings.js"></script>
+<script src="js/library.js"></script>
+<script src="js/corner.js"></script>
+<script src="js/arrange.js"></script>
+<script src="js/widget-editor.js"></script>
+<script src="js/links.js"></script>
+<script src="js/demos.js"></script>
+<script src="js/loose-threads.js"></script>
+<script src="js/orbit.js"></script>
+<script src="js/boot.js"></script>
+<script src="js/presets.js"></script>
+<script src="js/composer.js"></script>
+<script src="js/pager.js"></script>
+<script src="js/step-actions.js"></script>
+<script src="js/brand.js"></script>
+<script src="js/start.js"></script>
+</body>
+</html>

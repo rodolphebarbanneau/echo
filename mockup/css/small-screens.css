@@ -1,0 +1,111 @@
+/* ── The phone: this very app in a frame of a phone's size. ── */
+.ph-frame.ph-app{padding:0}
+.ph-app iframe{flex:1 1 auto;width:100%;min-height:0;border:0;background:var(--bg)}
+html.small-screen body{overflow:hidden;min-height:0}
+/* ── A small window: the dashboard. Its sidebar is a drawer over the page; the conversation takes the whole page;
+      what stands side by side on a wide page stands one under the other. ── */
+@media (max-width:900px){
+  #app{position:relative}
+  #sidebar,#sidebar.off{display:flex;position:absolute;left:0;top:0;bottom:0;z-index:40;width:min(328px,88vw);box-shadow:0 0 0 1px var(--border),28px 0 56px -28px rgb(0 0 0/.7);transition:transform .26s cubic-bezier(.22,1,.36,1),visibility 0s}
+  #sidebar.off{transform:translateX(-104%);visibility:hidden;box-shadow:none;transition:transform .2s ease-in,visibility 0s linear .2s}
+  #app:has(#sidebar:not(.off))::before{content:"";position:absolute;inset:0;z-index:39;background:rgb(0 0 0/.55);animation:obShade .2s ease both}
+  #side:not(.hidden){position:absolute;inset:0;width:auto;z-index:30;border-left:0}
+  #header{padding:0 10px 0 12px;gap:6px}
+  #app:has(#side.hidden) #header{padding-right:84px}
+  .page-in,.dt-in{padding:18px 16px 56px}
+  .dt-call,.dt-call.dk{padding-left:16px;padding-right:16px}
+  .brief-t td:last-child{max-width:0;width:100%}
+  /* A setting keeps its switch beside its words; anything wider goes under them. */
+  .st-row{flex-wrap:wrap;gap:10px 16px}
+  .st-txt{flex:1 1 200px}
+  .st-ctl{flex:0 1 auto;max-width:100%}
+}
+@keyframes obShade{from{opacity:0}}
+@media (max-width:620px){
+  .td-head h1,.dt-ask,.gp h1,.board-page .td-head h1{font-size:23px;line-height:1.2}
+  .w-m,.w-s,.w-l,.w-add{grid-column:1/-1}
+}
+/* On a tall page a row is as wide as the page allows, and what does not fit in it is cut short. */
+#orbit.turn .ob-row .ob-l{width:calc(var(--pw) - var(--u)*5.5);max-width:calc(var(--pw) - var(--u)*5.5)}
+#orbit.turn .ob-row .ob-ct2{display:block;max-width:100%;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#orbit.turn .ob-goal.tab .ob-l{width:var(--pw)}
+#orbit.turn .ob-goal.tab h2{font-size:calc(var(--u)*2.7)}
+/* On a phone the table of projects keeps what matters most: the project, what waits, what works. */
+@media (max-width:620px){.brief-t th:nth-child(n+4),.brief-t td:nth-child(n+4){display:none}}
+
+/* ── A phone: the header keeps one line, its tabs slide sideways; a board is one column. ── */
+@media (max-width:620px){
+  #header{padding-right:84px}
+  #header .screens{flex:0 1 auto;margin-left:0;overflow-x:auto;scrollbar-width:none}
+  #header .screens::-webkit-scrollbar{display:none}
+  #header .screens button{flex:none;white-space:nowrap}
+  #header .crumb{flex:1 1 auto;min-width:0}
+  #header .grow{flex:0 1 0}
+  .crumb .crumb-link.trunc,.crumb .crumb-link.trunc+i{display:none}
+  .crumb:has(.crumb-now) .crumb-link:first-child>span:not(.pmk){display:none}
+  .board{grid-template-columns:minmax(0,1fr);gap:32px 0}
+  .board>*{grid-column:1/-1!important}
+  #header .sh-title{max-width:46%;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  #header .screens{min-width:72px}
+  /* No keyboard under a thumb: the keys named on buttons are left out. */
+  button kbd{display:none}
+  /* What stands on one line on a wide page takes two: the name first, what measures it under. */
+  .gline{flex-wrap:wrap;gap:8px 12px}
+  .gl-name{flex:1 1 100%}
+  .gl-prog{flex:1 1 auto;width:auto;flex-direction:row;align-items:center;gap:10px}
+  .gl-prog .gm{flex:1 1 auto}
+  .gl-st{width:auto}
+  .gp-meter{flex-wrap:wrap;gap:8px 12px}
+  .gp-meter .gm{flex:1 1 100%;width:auto}
+  .orow-head{flex-wrap:wrap;gap:6px 12px}
+  .orow-head em.rec{order:-1;flex:1 1 100%}
+  .ph{flex-direction:column;gap:14px}
+  .ph>div{flex:none}
+  .mrows li{flex-wrap:wrap}
+  .mrows li>span:first-child{width:92px}
+  .mrows li>b{flex:1 1 120px}
+  .we-top{flex-wrap:wrap;gap:8px 14px}
+  .we-top .grow{flex:1 1 100%;height:0}
+  .wl li{flex-wrap:wrap;gap:2px 10px;padding:8px 0}
+  .wl-main{flex:1 1 100%}
+  .rconn li{flex-wrap:wrap;row-gap:4px}
+  .rconn li>b{flex:1 1 auto}
+  .rconn li>span{flex:1 1 100%;order:3}
+  /* Laying a board out is not a thumb's work. */
+  #header [data-a="toggleEdit"]{display:none}
+  /* A table of accounts is a list: each account, then its session and its week side by side, then where it is. */
+  .acct-t thead{display:none}
+  .acct-t tr{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:10px 18px;padding:14px 0;border-bottom:1px solid var(--border)}
+  .acct-t td{padding:0;border:0;white-space:normal}
+  .acct-t td:first-child,.acct-t td[colspan]{grid-column:1/-1}
+  .acct-t td:nth-child(2)::before,.acct-t td:nth-child(3)::before{display:block;margin-bottom:5px;font-size:12px;color:var(--label)}
+  .acct-t td:nth-child(2):not([colspan])::before{content:"This session"}
+  .acct-t td:nth-child(3)::before{content:"This week"}
+  .acct-t .ubar{gap:8px}
+  .acct-t .ubar .bar{flex:1 1 auto;min-width:0}
+  .conn-top{flex-wrap:wrap;gap:6px 12px}
+  .conn-by{display:none}
+  .conn-name{flex:1 1 calc(100% - 96px)}
+  .conn-use{width:auto;flex:0 1 auto;margin-left:44px}
+  .conn-top .ws{width:auto;flex:1 1 auto;justify-content:flex-end}
+  /* What opens over the page takes the page: settings are a strip of names over their content. */
+  .gals{grid-template-columns:minmax(0,1fr)}
+  .dialog.wide{top:6%;max-height:86vh}
+  .setup,.setup.t3{left:0;top:0;transform:none;width:100vw;height:100%;border:0;border-radius:0;flex-direction:column;animation:obShade .18s ease both}
+  .st-nav{width:auto;padding:10px 12px 8px}
+  .st-list{flex:none;flex-direction:row;gap:2px;overflow:auto hidden;scrollbar-width:none}
+  .st-list::-webkit-scrollbar{display:none}
+  .st-list h6,.st-list .st-gap,.st-me{display:none}
+  .st-list button{white-space:nowrap}
+  .st-top{height:48px;padding:0 12px 0 16px}
+  .st-in{padding:4px 16px 56px}
+  .st-row{padding:14px}
+  .lib-top{flex-wrap:wrap;gap:8px}
+  .lib-top .lib-q,.lib-top .st-seg{flex:1 1 100%;max-width:none;width:auto}
+  .lib-top .st-seg{overflow-x:auto;scrollbar-width:none}
+  .lib-top .st-seg button{flex:1 0 auto;white-space:nowrap}
+  .acct-t tr.out td::before{content:none!important}
+}
+/* On a small page the path keeps its ends: the mark of Echo, and where one is. */
+#orbit.small .ob-crumb{max-width:calc(100% - 190px)}
+#orbit.small .ob-crumb:has(>i) .ob-home b,#orbit.small .ob-crumb>i+button:not(.here),#orbit.small .ob-crumb>i+button:not(.here)+i{display:none}

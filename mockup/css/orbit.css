@@ -1,0 +1,789 @@
+/* ── The orbit view. Sizes follow the height of the screen (--u is one hundredth of it), so a wall screen across the
+      room reads as a laptop does at arm's length. ── */
+#orbit{position:absolute;inset:0;z-index:5;background:var(--bg);overflow:hidden;--u:10px;font-size:calc(var(--u)*1.6);line-height:1.3;user-select:none;-webkit-user-select:none}
+#orbit.hidden{display:none}
+html[data-view=orbit] #app{visibility:hidden}
+html.obfull #mockbar{display:none}
+html.obfull #stage{height:100%}
+#corner .ob-enter{width:28px;height:28px}
+#corner .ob-enter .ic{width:16px;height:16px}
+html[data-view=orbit] #corner .ob-enter{display:none}
+.sd-head{padding-right:80px}
+#app:has(#side.hidden) #header{padding-right:80px}
+
+#obSvg{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}
+#obRings circle{fill:none;stroke:var(--fg);stroke-width:1}
+#obLines line{stroke:var(--fg);stroke-width:1}
+#obDials path{fill:none;stroke-linecap:round}
+
+#obNodes{position:absolute;inset:0;pointer-events:none}
+.ob-n{position:absolute;left:0;top:0;width:0;height:0;--n:0;--s:40px;--g:8px;pointer-events:none;will-change:transform,opacity}
+.ob-n.cur{z-index:6}
+.ob-b{position:absolute;left:calc(var(--s)/-2);top:calc(var(--s)/-2);width:var(--s);height:var(--s);display:flex;align-items:center;justify-content:center;border-radius:50%;pointer-events:auto}
+.ob-n[data-a] .ob-b,.ob-n[data-a] .ob-l{cursor:pointer}
+.ob-tick .ob-b{opacity:var(--n)}
+.ob-tick .ob-b::after{content:"";width:34%;height:34%;border-radius:50%;background:var(--fg)}
+.ob-check .mk{width:100%;height:100%;background:var(--bg)}
+.ob-check .mk .ic{width:52%;height:52%}
+.ob-check .mk.ok{background:color-mix(in srgb,var(--emerald) 18%,var(--bg))}.ob-check .mk.warn{background:color-mix(in srgb,var(--amber) 18%,var(--bg))}
+.ob-check .mk.run{color:var(--sky)}
+.ob-gc{font-size:calc(var(--u)*1.7);color:var(--label);font-variant-numeric:tabular-nums;display:inline-flex;align-items:baseline;gap:.15em}
+.ob-gc b{font-size:calc(var(--u)*2.4);font-weight:600;color:var(--fg)}.ob-gc i{font-style:normal;opacity:.6}
+.ob-l small i{font-style:normal;opacity:.5;margin:0 .45em}
+
+.ob-l{position:absolute;display:flex;flex-direction:column;gap:calc(var(--u)*.3);width:max-content;white-space:nowrap;pointer-events:auto;line-height:1.25;color:var(--fg)}
+.ob-l b{font-size:calc(var(--u)*1.95);font-weight:600;letter-spacing:-.012em}
+.ob-l small{font-size:calc(var(--u)*1.42);color:var(--label)}
+.ob-l.r{left:calc(var(--s)/2 + var(--g));top:0;transform:translateY(-50%)}
+.ob-l.l{right:calc(var(--s)/2 + var(--g));top:0;transform:translateY(-50%);align-items:flex-end;text-align:right}
+.ob-l.b{top:calc(var(--s)/2 + var(--g));left:0;transform:translateX(-50%);align-items:center;text-align:center}
+.ob-l.t{bottom:calc(var(--s)/2 + var(--g));left:0;transform:translateX(-50%);align-items:center;text-align:center}
+.ob-l.b.start,.ob-l.t.start{transform:translateX(calc(var(--s)/-2));align-items:flex-start;text-align:left}
+.ob-l.b.end,.ob-l.t.end{left:auto;right:0;transform:translateX(calc(var(--s)/2));align-items:flex-end;text-align:right}
+.ob-l.near{opacity:0;pointer-events:none}
+.ob-n.cur .ob-l.near{opacity:1;pointer-events:auto}
+.ob-n.cur.rest .ob-l.near{opacity:0;pointer-events:none}
+.ob-pn{font-size:calc(var(--u)*2.5)!important}
+.ob-gn,.ob-ct2{white-space:normal;max-width:calc(var(--u)*30);text-wrap:balance}
+.ob-ct2{font-size:calc(var(--u)*1.75)!important;font-weight:500!important}
+.ob-l .btn.sm{align-self:flex-start;margin-top:calc(var(--u)*.3)}.ob-l.l .btn.sm{align-self:flex-end}.ob-l.t .btn.sm,.ob-l.b .btn.sm{align-self:center}
+.ob-l small.s-you,.ob-act .ob-l.always small{color:var(--amber)}.ob-l small.s-run{color:var(--sky)}.ob-l small.s-bad{color:var(--red)}
+.ob-check.s-ok .ob-ct2{color:var(--mfg)}
+
+#obHead{position:absolute;inset:0;pointer-events:none}#obHead>*{pointer-events:auto}
+.ob-brief{position:absolute;left:50%;transform:translateX(-50%);display:flex;flex-direction:column;align-items:center;text-align:center;width:max-content;max-width:calc(var(--u)*90)}
+.ob-brief h1,.ob-pbrief h1{font-size:calc(var(--u)*3.5);line-height:1.15;font-weight:600;letter-spacing:-.024em;margin:calc(var(--u)*1) 0 0;flex-direction:column}
+.ob-brief h1{align-items:center}
+.ob-brief .btn{margin-top:calc(var(--u)*2)}
+.ob-pbrief{position:absolute}
+.ob-pbrief h1{font-size:calc(var(--u)*3)}
+#obTop .tb{width:28px;height:28px}#obTop .tb .ic{width:16px;height:16px}
+
+/* The stage of one action: what is asked and why on the left, the choices on the right, always in sight. */
+#obStage{position:absolute;pointer-events:none}
+.ob-st{display:grid;height:100%;pointer-events:auto;user-select:text;-webkit-user-select:text}
+.ob-st.enter{animation:obIn .5s var(--ease) both}
+@keyframes obIn{from{opacity:0;transform:translateY(calc(var(--u)*1.2))}}
+.ob-st-l{display:flex;flex-direction:column;min-width:0}
+.ob-st h1{font-size:calc(var(--u)*4.3);line-height:1.12;font-weight:600;letter-spacing:-.026em;margin:calc(var(--u)*2.2) 0 0;max-width:24ch;text-wrap:balance}
+.ob-line{font-size:calc(var(--u)*1.95);line-height:1.45;color:var(--mfg);margin:calc(var(--u)*1.4) 0 0;max-width:62ch;text-wrap:pretty}
+.ob-ctx{min-height:0;overflow-y:auto;scrollbar-width:thin}
+.ob-ctx-in{max-width:780px}
+.ob-ctx .dsec:first-child{margin-top:16px}
+.ob-ctx .chg-hunk,.ob-ctx .chg-files button .ic{display:none}
+.ob-st-r{display:flex;flex-direction:column;gap:calc(var(--u)*1.6);min-height:0;min-width:0;overflow-y:auto;scrollbar-width:none}
+.ob-chs{display:flex;flex-direction:column;gap:calc(var(--u)*1)}
+.ob-ch{display:flex;align-items:flex-start;gap:calc(var(--u)*1.5);text-align:left;padding:calc(var(--u)*1.7) calc(var(--u)*1.9);border-radius:calc(var(--u)*1.7);border:1px solid var(--border);background:var(--tile);transition:background .15s,border-color .15s,box-shadow .15s}
+.ob-ch:hover{background:var(--tile-hover);border-color:var(--input)}
+.ob-ch.on{background:var(--tile-hover);border-color:color-mix(in srgb,var(--primary) 78%,transparent);box-shadow:0 0 0 3px color-mix(in srgb,var(--primary) 24%,transparent)}
+.ob-ch.later{background:none}
+.ob-ch>kbd{flex:none;min-width:calc(var(--u)*2.6);text-align:center;font-size:calc(var(--u)*1.3);padding:calc(var(--u)*.5) 0;margin-top:calc(var(--u)*.1)}
+.ob-ct{flex:1;min-width:0;display:flex;flex-direction:column;gap:calc(var(--u)*.45)}
+.ob-ct b{font-size:calc(var(--u)*2.1);font-weight:600;letter-spacing:-.012em;line-height:1.2}
+.ob-ct small{font-size:calc(var(--u)*1.5);line-height:1.4;color:var(--mfg)}
+.ob-ct .rec{font-size:calc(var(--u)*1.35);font-style:normal;display:inline-flex;align-items:center;gap:.35em;color:var(--emerald)}.ob-ct .rec .ic{width:1em;height:1em}
+.ob-vis{flex:none;display:flex}.ob-vis .appicon{border-radius:14%}
+.ob-day{display:block;margin-top:calc(var(--u)*.6)}
+#orbit .btn{height:calc(var(--u)*3.6);min-height:28px;padding:0 calc(var(--u)*1.3);font-size:calc(var(--u)*1.5);border-radius:calc(var(--u)*1);gap:.5em}
+#orbit .btn .ic{width:1.05em;height:1.05em}
+#orbit .btn kbd{margin-left:.5em;font-size:calc(var(--u)*1.1)}
+#orbit .btn.sm{height:calc(var(--u)*2.9);min-height:24px;font-size:calc(var(--u)*1.35)}
+#orbit .btn.ghost.on{background:var(--active);color:var(--fg)}
+#orbit .btn.primary kbd{color:#fff;border-color:rgb(255 255 255/35%);background:rgb(255 255 255/14%)}
+.ob-rule{display:flex;align-items:center;gap:.7em;font-size:calc(var(--u)*1.4);color:var(--mfg);padding:0 calc(var(--u)*1.3)}.ob-rule b{font-weight:500;color:var(--fg)}
+.ob-prog{display:flex;align-items:center;gap:calc(var(--u)*.6);font-size:calc(var(--u)*1.45);color:var(--label)}
+.ob-prog button{width:calc(var(--u)*3.4);height:calc(var(--u)*.55);border-radius:calc(var(--u)*.3);background:var(--track);transition:background .2s}
+.ob-prog button.done{background:color-mix(in srgb,var(--fg) 70%,transparent)}.ob-prog button.now{background:var(--primary)}
+.ob-prog span{margin-left:calc(var(--u)*.8);font-variant-numeric:tabular-nums}.ob-prog b{font-weight:500;color:var(--mfg)}
+.ob-st-r h3{font-size:calc(var(--u)*2.6);line-height:1.18;font-weight:600;letter-spacing:-.018em;margin:calc(var(--u)*.6) 0 0;text-wrap:balance}
+.ob-help{font-size:calc(var(--u)*1.55);line-height:1.45;color:var(--mfg);margin:0}
+.ob-draft{margin:0;padding:calc(var(--u)*1.5) calc(var(--u)*1.8);border-radius:calc(var(--u)*1.5);background:var(--tile);border:1px solid var(--border);font-size:calc(var(--u)*1.75);line-height:1.5}
+.ob-row{display:flex;gap:calc(var(--u)*.8);align-items:center}.ob-row:empty{display:none}
+.ob-field{display:flex;align-items:center;gap:calc(var(--u)*1);height:calc(var(--u)*5.6);padding:0 calc(var(--u)*.9) 0 calc(var(--u)*1.6);border-radius:calc(var(--u)*1.6);border:1px solid var(--input);background:var(--tile)}
+.ob-field:focus-within{border-color:var(--primary)}
+.ob-field>.ic{width:calc(var(--u)*1.8);height:calc(var(--u)*1.8);color:var(--label);flex:none}
+.ob-field input{flex:1;min-width:0;font:inherit;font-size:calc(var(--u)*1.8);color:var(--fg);background:none;border:0;outline:0}
+
+/* The voice: one line at the bottom of every scene, and what was last said above it. */
+#obVoice{position:absolute;left:50%;bottom:calc(var(--u)*2.6);transform:translateX(-50%);width:calc(var(--u)*56);display:flex;flex-direction:column;align-items:center;gap:calc(var(--u)*1.3);pointer-events:none}
+#obVoice>*{pointer-events:auto}
+.ob-cap{display:flex;flex-direction:column;align-items:center;gap:calc(var(--u)*.5);width:calc(var(--u)*84);text-align:center}
+.ob-cap:empty{display:none}
+.ob-cap p{margin:0;text-wrap:balance}
+.ob-cap .q{font-size:calc(var(--u)*1.45);color:var(--label)}
+.ob-cap .a{font-size:calc(var(--u)*1.85);line-height:1.4;max-width:72ch;padding:calc(var(--u)*.8) calc(var(--u)*1.6);border-radius:calc(var(--u)*1.4)}
+.ob-qs{display:flex;flex-wrap:wrap;justify-content:center;gap:calc(var(--u)*.7)}
+.ob-qs .disc-q{font-size:calc(var(--u)*1.45);padding:calc(var(--u)*.6) calc(var(--u)*1.3);border-radius:calc(var(--u)*1.6);background:var(--bg)}
+
+/* What landed and what was decided for you, on call. */
+
+.ob-sug{display:inline-flex;align-items:center;gap:calc(var(--u)*1.2);max-width:calc(var(--u)*96);padding:calc(var(--u)*.8) calc(var(--u)*1.6);border-radius:calc(var(--u)*1.6);font-size:calc(var(--u)*1.75);background:color-mix(in srgb,var(--bg) 86%,transparent);transition:background .15s}
+.ob-sug:hover{background:var(--hover)}
+.ob-sug .kind{font-size:calc(var(--u)*1.45);gap:.4em;flex:none}.ob-sug .kind .ic{width:1.1em;height:1.1em}
+.ob-sug b{font-weight:600;letter-spacing:-.012em;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ob-sug .due{flex:none;font-size:calc(var(--u)*1.45);color:var(--amber);font-weight:500}
+.ob-sug kbd{flex:none;font-size:calc(var(--u)*1.15)}
+
+/* ── Fainter orbits, a project that comes forward, a project page made of its actions, and the galaxy as one
+      small thing in the corner. ── */
+.ob-nm{pointer-events:none;transition:opacity .14s}
+.ob-nm.always{opacity:1}
+.ob-an.xl{font-size:calc(var(--u)*2.3)!important;font-weight:600!important;letter-spacing:-.016em!important}
+.ob-proj.hot .ob-l b{font-size:calc(var(--u)*2.5)}
+.ob-proj.hot .ob-l small{font-size:calc(var(--u)*1.55)}
+/* A project: the goals by name, and what is at work */
+.ob-eb .ob-b,.ob-goal.row .ob-b{display:none}
+.ob-eb em{font-style:normal;font-size:calc(var(--u)*1.2);font-weight:600;letter-spacing:.16em;text-transform:uppercase;color:var(--label)}
+.ob-goal.row .ob-l{white-space:normal;padding:calc(var(--u)*.9) calc(var(--u)*1.5);margin-left:calc(var(--u)*-1.5);border-radius:calc(var(--u)*1.3);gap:calc(var(--u)*.45)}
+.ob-goal.row.cur:not(.rest) .ob-l{background:var(--hover)}
+.ob-goal.row .ob-gn{display:flex;align-items:center;max-width:none;font-size:calc(var(--u)*2.1)!important}
+.ob-goal.row .ob-gn .ic{width:calc(var(--u)*1.7);height:calc(var(--u)*1.7);color:var(--label);flex:none}
+.ob-goal.row small .s-you{color:var(--amber)}.ob-goal.row small .s-run{color:var(--sky)}.ob-goal.row small .s-bad{color:var(--red)}
+.ob-next{display:flex!important;align-items:center;gap:calc(var(--u)*.9);color:var(--mfg)!important}
+.ob-next em{width:calc(var(--u)*.7);height:calc(var(--u)*.7);flex:none;background:currentColor}
+.ob-next.s-you em{background:var(--amber)}.ob-next.s-run em{background:var(--sky)}.ob-next.s-bad em{background:var(--red)}
+.ob-next span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ob-wk .ob-l{top:0;transform:none;white-space:normal;gap:calc(var(--u)*.75)}
+.ob-wk .ob-l>span{display:flex;align-items:center;gap:calc(var(--u)*1);font-size:calc(var(--u)*1.55);color:var(--mfg)}
+.ob-wk .ob-l>span i{width:calc(var(--u)*.7);height:calc(var(--u)*.7);flex:none;background:var(--sky)}
+.ob-wk .ob-l>.rest{padding-left:calc(var(--u)*1.7);color:var(--label)}
+/* Beside an action */
+.ob-cl{list-style:none;margin:calc(var(--u)*1.3) 0 0;padding:0;display:flex;flex-direction:column;gap:calc(var(--u)*.85);font-size:calc(var(--u)*1.42);line-height:1.32;color:var(--mfg);font-weight:400}
+.ob-cl li{display:flex;gap:calc(var(--u)*1);align-items:baseline}
+.ob-cl li i{flex:none;width:calc(var(--u)*.8);height:calc(var(--u)*.8);background:var(--fg);opacity:.22}
+.ob-cl li.s-ok i{opacity:.8}.ob-cl li.s-ok{color:var(--label)}
+.ob-cl li.s-you i,.ob-cl li.s-mine i{background:var(--amber);opacity:1}.ob-cl li.s-run i{background:var(--sky);opacity:.85}.ob-cl li.s-bad i{background:var(--red);opacity:1}
+.ob-cl li.now{color:var(--fg);font-weight:600}
+.ob-cl em{font-style:normal;display:block;margin-top:.3em;font-size:calc(var(--u)*1.15);font-weight:600;letter-spacing:.16em;text-transform:uppercase;color:var(--amber)}
+/* The briefing: one very short sentence, then the rest */
+.ob-brief h1,.ob-pbrief h1{display:block}
+.ob-brief h1 a,.ob-pbrief h1 a{cursor:pointer}
+.ob-then{margin:calc(var(--u)*1.1) 0 0;font-size:calc(var(--u)*1.85);font-weight:500;letter-spacing:-.008em;color:var(--label)}
+.ob-pbrief .ob-then{font-size:calc(var(--u)*1.6);margin-top:calc(var(--u)*.9)}
+.ob-then a{color:var(--mfg);cursor:pointer;text-decoration:underline;text-decoration-thickness:1px;text-underline-offset:.2em;text-decoration-color:color-mix(in srgb,var(--fg) 30%,transparent);transition:color .12s}
+.ob-then a:hover{color:var(--fg)}
+.ob-then i{font-style:normal;margin:0 .6em;opacity:.5}
+/* Nothing turns on its own in this view. */
+#orbit .ic.spin{animation:none}
+
+/* ── Orbits as one drawn family, a bubble for the project in focus, a project to the left of a
+      galaxy seen from near, an action inside its project, goals as tabs, long lists in pages. ── */
+#obRings circle.dash{stroke-width:.9;stroke-dasharray:.1 6.2;stroke-linecap:round}
+.ob-n.cur:not(.rest) .ob-nm:not(.keep){opacity:1}
+#orbit[data-level=home] .ob-proj:not(.idle) .ob-b{touch-action:none}
+#orbit.dragging,#orbit.dragging .ob-b,#orbit.dragging .ob-l{cursor:grabbing!important}
+#orbit.dragging .ob-l.near{opacity:0!important}
+.ob-nm.l{max-width:calc(var(--u)*30);white-space:normal;text-wrap:balance}
+/* A project */
+.ob-proj.back .ob-b{cursor:pointer}
+.ob-proj.back.cur .ob-b{box-shadow:0 0 0 1.5px var(--fg)}
+.ob-pbrief{left:var(--px);max-width:calc(var(--u)*60)}
+.ob-eb em span{margin-left:1em;opacity:.6}
+.ob-pgr .ob-l em{display:inline-flex;align-items:center;gap:.6em;color:var(--mfg);cursor:pointer;transition:color .12s}
+.ob-pgr .ob-l em .ic{width:1.2em;height:1.2em}
+.ob-pgr.cur:not(.rest) .ob-l em,.ob-pgr .ob-l em:hover{color:var(--fg)}
+.ob-goal.row.tight .ob-l{flex-direction:row;align-items:baseline;white-space:nowrap;padding-top:calc(var(--u)*.6);padding-bottom:calc(var(--u)*.6);gap:calc(var(--u)*1.6)}
+.ob-goal.row.tight .ob-gn{font-size:calc(var(--u)*1.8)!important;max-width:calc(var(--u)*34);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ob-goal.tab .ob-b{display:none}
+.ob-goal.tab .ob-l{top:0;transform:none;white-space:normal;width:calc(var(--u)*60);gap:calc(var(--u)*.7)}
+.ob-goal.tab h2{font-size:calc(var(--u)*2.9);line-height:1.15;font-weight:600;letter-spacing:-.022em;margin:0 0 calc(var(--u)*.4);text-wrap:balance}
+.ob-goal.tab small .s-you{color:var(--amber)}.ob-goal.tab small .s-run{color:var(--sky)}.ob-goal.tab small .s-bad{color:var(--red)}
+.ob-loop{display:inline-flex!important;align-items:center;gap:.5em}.ob-loop .ic{width:1.05em;height:1.05em}
+.ob-row .ob-l{white-space:normal;width:calc(var(--u)*56);gap:calc(var(--u)*.2)}
+.ob-row.one .ob-l{flex-direction:row;align-items:baseline;gap:calc(var(--u)*1.4);white-space:nowrap}
+.ob-row.one .ob-l .ob-ct2{max-width:calc(var(--u)*44);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ob-row .ob-ct2{max-width:none}
+.ob-row.cur:not(.rest) .ob-ct2{text-decoration-thickness:1px;text-underline-offset:.22em}
+.ob-foot .ob-l .btn{font-size:calc(var(--u)*1.55)}
+/* An action, inside its project */
+.ob-cx .ob-b{display:none}
+.ob-cx .ob-l{top:0;transform:none;white-space:normal;width:calc(var(--u)*29);gap:0;align-items:stretch}
+.cx-g{display:flex;flex-direction:column;gap:calc(var(--u)*.55);text-align:left;padding:calc(var(--u)*1) calc(var(--u)*1.2);margin:calc(var(--u)*-1) calc(var(--u)*-1.2);border-radius:calc(var(--u)*1.2);transition:background .12s}
+.cx-g:hover{background:var(--hover)}
+.cx-g em{font-style:normal;font-size:calc(var(--u)*1.2);font-weight:600;letter-spacing:.16em;text-transform:uppercase;color:var(--label)}
+.cx-g b{font-size:calc(var(--u)*2.15);line-height:1.2;font-weight:600;letter-spacing:-.014em;text-wrap:balance}
+.cx-g small{font-size:calc(var(--u)*1.42);color:var(--label)}
+.ob-cx .ob-cl{margin:0;gap:calc(var(--u)*.1)}
+.ob-cx .ob-cl li{align-items:center;padding:calc(var(--u)*.55) calc(var(--u)*.9);margin:0 calc(var(--u)*-.9);border-radius:calc(var(--u)*.8)}
+.ob-cx .ob-cl li span{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ob-cx .ob-cl li.now{background:var(--hover)}
+.ob-cx .ob-cl em{display:inline;flex:none;margin:0;font-size:calc(var(--u)*1.1)}
+#obStage{left:calc(var(--u)*33);right:0;top:0;bottom:0;padding:0 calc(var(--u)*6) 0 calc(var(--u)*5);background:linear-gradient(to right,transparent,var(--bg) calc(var(--u)*5))}
+#obStage:empty{display:none}
+.ob-st{grid-template-columns:minmax(0,1fr) calc(var(--u)*37)}
+.ob-st-l{height:100%;min-height:0}
+.ob-sc{height:100%;overflow-y:auto;padding:calc(var(--u)*9) calc(var(--u)*2.2) calc(var(--u)*19) 0;-webkit-mask-image:linear-gradient(to bottom,#000 calc(100% - var(--u)*15),transparent calc(100% - var(--u)*8));mask-image:linear-gradient(to bottom,#000 calc(100% - var(--u)*15),transparent calc(100% - var(--u)*8))}
+.ob-sc::-webkit-scrollbar{width:10px}
+.ob-sc::-webkit-scrollbar-track{background:transparent}
+.ob-sc::-webkit-scrollbar-thumb{border-radius:999px;border:3px solid transparent;background-clip:padding-box;background-color:transparent}
+.ob-sc:hover::-webkit-scrollbar-thumb{background-color:color-mix(in srgb,var(--fg) 20%,transparent)}
+.ob-sc::-webkit-scrollbar-thumb:hover{background-color:color-mix(in srgb,var(--fg) 36%,transparent)}
+@supports not selector(::-webkit-scrollbar){.ob-sc{scrollbar-width:thin;scrollbar-color:color-mix(in srgb,var(--fg) 22%,transparent) transparent}}
+.ob-ctx{flex:none;overflow:visible;-webkit-mask-image:none;mask-image:none;padding-bottom:0;margin-top:calc(var(--u)*2)}
+.ob-hk{display:flex;align-items:center;gap:calc(var(--u)*1.8);font-size:calc(var(--u)*1.45);color:var(--label);white-space:nowrap}
+.ob-hk>*{display:inline-flex;align-items:center;gap:.5em}
+.ob-hk .ic{width:1.1em;height:1.1em;flex:none}
+.ob-hk .kind{font-size:calc(var(--u)*1.25);font-weight:600;letter-spacing:.15em;text-transform:uppercase}
+.ob-hk .due{color:var(--amber);font-weight:500}
+.ob-hd h1{margin-top:calc(var(--u)*1.6);max-width:26ch}
+.ob-blk{display:flex;align-items:center;gap:.6em;margin:calc(var(--u)*1.5) 0 0;font-size:calc(var(--u)*1.5);color:var(--label)}
+.ob-blk .ic{width:1.1em;height:1.1em;flex:none}
+.ob-st-r{padding-top:calc(var(--u)*9.4)}
+.ob-tools{display:flex;flex-direction:column;align-items:stretch;gap:0;border-top:1px solid var(--border)}
+.ob-tl,.ob-tl.snz-btn{border:0;background:none;box-shadow:none;height:auto;display:flex;align-items:center;gap:calc(var(--u)*1.2);font-size:calc(var(--u)*1.6);color:var(--mfg);text-align:left;transition:background .12s,color .12s}
+.ob-tl:hover{background:var(--hover);color:var(--fg)}
+.ob-tl .ic{width:calc(var(--u)*1.8);height:calc(var(--u)*1.8);flex:none}
+.ob-tl span{flex:1}
+.ob-tl kbd{font-size:calc(var(--u)*1.1)}
+.ob-askb{flex:none;display:inline-flex;align-items:center;gap:.5em;height:calc(var(--u)*3.6);padding:0 calc(var(--u)*1.2);border-radius:calc(var(--u)*1.8);font-size:calc(var(--u)*1.45);color:var(--mfg);transition:background .12s,color .12s}
+.ob-askb .ic{width:1.1em;height:1.1em}
+.ob-askb kbd{font-size:calc(var(--u)*1.05);margin-left:.3em}
+.ob-askb:hover{color:var(--fg);background:var(--hover)}
+.ob-askb.on{color:var(--fg);background:var(--active)}
+/* A name arrives with its project, once. */
+@keyframes obName{from{opacity:0}to{opacity:1}}
+.ob-nm{animation:obName .26s ease-out both}
+.ob-sub{display:flex;align-items:center;gap:calc(var(--u)*1.2);min-width:0}
+.ob-sub .btn.sm{margin:0!important;align-self:center!important;font-size:calc(var(--u)*1.3);height:calc(var(--u)*2.6);padding:0 calc(var(--u)*1)}
+
+/* ── The pile, a cluster's name, the pager of a long cluster ── */
+.ob-rest{position:relative;display:block;width:100%;height:100%;--d:1}
+.ob-rest.l{--d:-1}
+.ob-rest i .ic{width:50%;height:50%}
+.ob-stack .ob-nm{pointer-events:auto;cursor:pointer}
+.ob-tag .ob-b{cursor:grab;touch-action:none}
+.ob-tag .ob-l b{font-size:calc(var(--u)*1.5);font-weight:600;letter-spacing:.012em;color:var(--mfg);transition:color .12s}
+.ob-tag.cur:not(.rest) .ob-l b,.ob-tag.on .ob-l b{color:var(--fg)}
+.ob-gc .ob-b{cursor:pointer}
+.ob-pgl{display:inline-flex;align-items:center;gap:calc(var(--u)*1);font-size:calc(var(--u)*1.42);color:var(--label)}
+.ob-pgl em{font-style:normal;font-variant-numeric:tabular-nums}
+.ob-pgl button{width:calc(var(--u)*3.2);height:calc(var(--u)*3.2);border-radius:50%;display:inline-flex;align-items:center;justify-content:center;color:var(--fg);background:color-mix(in srgb,var(--fg) 8%,var(--bg));box-shadow:inset 0 0 0 1px var(--input)}
+.ob-pgl button[disabled]{opacity:.28}
+.ob-pgl .ic{width:46%;height:46%}
+
+/* Pointing: only what the pointer is on answers, after a moment, and nothing else moves. */
+.ob-b{transform:scale(calc(1 + var(--n)*.05));transition:transform .16s cubic-bezier(.2,.8,.2,1)}
+.ob-l.near{transition:opacity .1s}
+.ob-n.cur .ob-l.near{transition:opacity .18s .14s}
+div.ob-sug{cursor:default}
+.ob-cl li.s-mine i,.ob-cl li.s-wait i{background:var(--fg);opacity:.22}
+/* A press on the empty page goes back a level. */
+.ob-st-l,.ob-st-r>*{cursor:auto}
+.ob-l{cursor:default}
+/* Goals and threads, two tabs. */
+.ob-tabs button{display:inline-flex;transition:color .12s,border-color .12s}
+.ob-tabs i{font-style:normal;font-variant-numeric:tabular-nums}
+.ob-td{flex:none;align-self:center;border-radius:50%;margin-right:calc(var(--u)*1.1)}
+.ob-td.s-you{background:var(--amber)}.ob-td.s-bad{background:var(--red)}.ob-td.s-ok{background:none;box-shadow:inset 0 0 0 1.5px color-mix(in srgb,var(--fg) 45%,transparent)}
+/* The action page: more room between the words on the left and the page, less before the answers. */
+#obStage{padding-left:calc(var(--u)*8)}
+.ob-st{gap:calc(var(--u)*4.6)}
+.ob-sc>*{max-width:calc(var(--u)*90.7);margin-left:auto;margin-right:auto}
+.ob-goal.th .ob-gn{display:flex;align-items:center;min-width:0;max-width:100%}
+.ob-goal.th .ob-gn span{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ob-goal.th .ob-l small{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:100%}
+
+.ob-td.s-run{background:var(--fg)}
+/* The project page: three tabs on the right, and each side lights the other. */
+.ob-goal.row.on .ob-l{background:var(--hover)}
+.ob-ai .ic{width:100%;height:100%}
+
+/* A node is a point: nothing of the standard view's rows, lists or hovers may dress it. */
+#orbit .ob-n{width:0;height:0;padding:0;margin:0;border:0;border-radius:0;display:block;gap:0;background:none!important;box-shadow:none;cursor:inherit;transition:none}
+.ob-band .ob-b{display:none}
+/* The pointer: an arrow, and a hand on what can be pressed. */
+#orbit .ob-n:not([data-a]) .ob-l{cursor:default}
+.ob-goal.row .ob-l{transition:background .16s}
+
+/* The tabs of a project: words of a readable size on a rule, the one in view underlined, each with its count. */
+.ob-tabs{display:flex;gap:calc(var(--u)*3.4);border-bottom:1px solid color-mix(in srgb,var(--fg) 14%,transparent)}
+.ob-tabs button{font-size:calc(var(--u)*1.75);font-weight:600;letter-spacing:-.012em;text-transform:none;color:var(--label);padding:calc(var(--u)*.6) 0 calc(var(--u)*1.2);margin-bottom:-1px;border-bottom:2px solid transparent;gap:.55em;align-items:center}
+.ob-tabs button:hover{color:var(--mfg)}
+.ob-tabs button.on{color:var(--fg);border-bottom-color:var(--fg)}
+.ob-tabs i{font-size:calc(var(--u)*1.2);font-weight:600;letter-spacing:0;min-width:1.9em;padding:.16em .55em;border-radius:999px;text-align:center;opacity:1;color:var(--mfg);background:color-mix(in srgb,var(--fg) 9%,transparent);transition:background .14s,color .14s}
+.ob-tabs button.on i{color:var(--fg);background:color-mix(in srgb,var(--fg) 17%,transparent)}
+
+/* ── The rules that stand, written once ── */
+/* Colour for a screen. Every signal is at full strength, and a hue is there or it is not: nothing is thinned by
+   opacity, which turns a warm colour brown. What steps back becomes ink. */
+#orbit{--amber:#ffb000;--red:#ff4322;--emerald:#10d67a;--indigo:#3d7bff;--violet:#a64dff;--sky:var(--fg);--step:color-mix(in srgb,var(--fg) 48%,var(--bg));--faint:color-mix(in srgb,var(--fg) 38%,var(--bg))}
+
+/* The top line, where the standard view has it: the same height, the same places, the same sizes. */
+#corner{top:6px;right:12px;gap:8px;align-items:center;min-height:28px}
+#obTop{position:absolute;right:44px;top:6px;display:flex;gap:8px}
+.ob-crumb{position:absolute;top:6px;height:28px;display:flex;align-items:center;font-size:14px;line-height:20px;color:var(--label);white-space:nowrap;max-width:min(62vw,860px)}
+.ob-crumb>i{font-style:normal;flex:none}
+.ob-crumb button,.ob-crumb>b{display:inline-flex;align-items:center;gap:7px;min-width:0;flex:0 1 auto;height:28px;padding:0 6px;margin:0 -6px;border-radius:7px;font-weight:400;color:var(--mfg);transition:color .12s,background .12s}
+.ob-crumb button:hover{color:var(--fg);background:var(--hover)}
+.ob-crumb>b,.ob-crumb .ob-rn{font-weight:500;color:var(--fg)}
+.ob-crumb span:not(.mono){min-width:0;overflow:hidden;text-overflow:ellipsis}
+.ob-crumb .ob-home{flex:none;color:var(--fg)}
+.ob-crumb .ob-home b{font-size:14px;font-weight:600;letter-spacing:-.01em}
+.ob-crumb .eye{width:16px;height:16px}
+.ob-crumb .mono{background:color-mix(in srgb,var(--fg) 10%,transparent)}
+.ob-tag input,.ob-crumb input{font:inherit;font-weight:600;color:var(--fg);background:none;border:0;border-bottom:1px solid var(--input);outline:0;padding:0 0 .2em}
+.ob-tag input{font-size:calc(var(--u)*1.5);width:calc(var(--u)*15)}
+.ob-crumb input{width:160px}
+
+/* The mark (S6): a thin orbit open at its body, a disc with a dark centre, the centre's red quarter, and the line of
+   sight under them all. One unit is the orbit's stroke, 2 on the canvas of 120. */
+.eye.logo .l-ring{stroke:currentColor;stroke-width:2}
+.eye.logo .l-body{fill:#3d7bff}
+.eye.logo .e-wedge{fill:#ff4322;transform-origin:60px 60px}
+.eye.logo .e-pupil{fill:none;stroke:currentColor;stroke-width:12;transform-origin:60px 60px}
+.eye.logo .l-sight{stroke:#ffb000;stroke-width:2}
+/* No stroke is drawn thinner than a pixel: below 44 px the orbit and the line are one pixel wide. */
+.eye.logo:is(.xs,.sm,.md,.lg) :is(.l-ring,.l-sight),.ob-crumb .eye.logo :is(.l-ring,.l-sight){stroke-width:1px;vector-effect:non-scaling-stroke}
+/* A project's mark: a plain dark disc, its letters in its own colour at full strength. */
+.ob-pm{position:relative;width:100%;height:100%;border-radius:50%;display:flex;align-items:center;justify-content:center;font-family:var(--mono);font-weight:700;font-size:calc(var(--s)*.33);letter-spacing:-.02em;color:var(--c);background:color-mix(in srgb,var(--fg) 9%,var(--bg));transition:background .18s ease,color .18s ease}
+.ob-pm b{font:inherit}
+html[data-theme=light] .ob-pm{color:color-mix(in srgb,var(--c) 70%,#000);background:color-mix(in srgb,var(--fg) 7%,var(--bg))}
+/* Its name: bright in focus, ink when another has the focus, and bright again under the pointer. */
+.ob-l.always{opacity:1}
+.ob-proj.far.cur:not(.rest) .ob-l b{color:var(--fg)}
+/* What is idle has no colour until it is pointed at. */
+.ob-proj.idle .ob-pm{font-size:calc(var(--s)*.36);background:color-mix(in srgb,var(--fg) 7%,var(--bg))}
+.ob-proj.idle.cur:not(.rest) .ob-pm{color:var(--c);background:color-mix(in srgb,var(--fg) 15%,var(--bg))}
+
+/* An action: a full disc in the colour of its kind, its sign cut out, an edge of the ground round it and a larger
+   place to press. Pointing at it opens a ring round it and it grows a little, both eased; pressing presses it in. */
+.ob-ab{position:relative;width:100%;height:100%;border-radius:50%;display:flex;align-items:center;justify-content:center;background:currentColor;box-shadow:0 0 0 calc(var(--u)*.32) var(--bg);transition:background .2s ease}
+.ob-ab .ic{width:54%;height:54%}
+#orbit :is(.ob-ab,.ob-rest i,.ob-ai,.mk.ok,.mk.warn,.mk.bad) .ic{color:#0b0b0b;stroke-width:2.5}
+.ob-ab::before{content:"";position:absolute;inset:calc(var(--u)*-.68);border-radius:50%;border:calc(var(--u)*.2) solid currentColor;opacity:0;transform:scale(.8);transition:opacity .2s ease,transform .26s cubic-bezier(.2,.8,.2,1);pointer-events:none}
+.ob-act:is(.on,.cur:not(.rest)) .ob-ab::before{opacity:.95;transform:scale(1)}
+.ob-act .ob-b{transition:transform .2s cubic-bezier(.2,.8,.2,1)}
+.ob-act .ob-b::after{content:"";position:absolute;inset:calc(var(--u)*-.9);border-radius:50%}
+.ob-act:is(.on,.cur:not(.rest)) .ob-b{transform:scale(1.07)}
+.ob-act .ob-b:active{transform:scale(.95);transition-duration:.08s}
+.ob-act.off .ob-ab{background:color-mix(in srgb,var(--fg) 24%,var(--bg))}
+/* The rest of what a project asks, piled under their own signs. */
+.ob-rest i{position:absolute;inset:0;border-radius:50%;display:flex;align-items:center;justify-content:center;font-style:normal;transform:translateX(calc(var(--k)*var(--d)*60%));z-index:calc(4 - var(--k));background:currentColor;box-shadow:0 0 0 calc(var(--u)*.32) var(--bg);transition:filter .18s ease}
+.ob-stack.cur:not(.rest) .ob-rest i{filter:brightness(1.18)}
+/* The same sign at the head of a row, and the small marks of a check. */
+.ob-ai{display:inline-flex;flex:none;align-self:center;width:calc(var(--u)*2.5);height:calc(var(--u)*2.5);padding:calc(var(--u)*.45);margin-right:calc(var(--u)*1);border-radius:50%;background:currentColor}
+#orbit .mk.ok{background:var(--emerald)}#orbit .mk.warn{background:var(--amber)}#orbit .mk.bad{background:var(--red)}
+
+/* The title of an action, beside its mark: always in sight round the project in focus, else when it is pointed at.
+   It lies on the ground's own colour, so nothing drawn behind runs through its letters. */
+.ob-tt{background:var(--bg);pointer-events:none}
+.ob-an{font-size:calc(var(--u)*1.62)!important;font-weight:600!important;letter-spacing:-.012em!important;color:var(--fg);transition:color .16s ease}
+.ob-act.big:not(.first) .ob-an{color:color-mix(in srgb,var(--fg) 70%,var(--bg))}
+.ob-an.ob-anr{font-weight:500!important;color:var(--mfg);font-variant-numeric:tabular-nums}
+.ob-stack.cur:not(.rest) .ob-anr{color:var(--fg)}
+.ob-act:is(.on,.cur:not(.rest)) .ob-an{color:var(--fg)}
+.ob-n.cur .ob-l.near.ob-tt{transition:opacity .16s ease .04s}
+.ob-tt.wrap{white-space:normal;text-wrap:balance;line-height:1.16}
+/* What else answers the pointer with words: an idle project, a check on a ring. */
+.ob-tip{padding:calc(var(--u)*.5) calc(var(--u)*.9);border-radius:calc(var(--u)*.8);background:var(--bg);gap:calc(var(--u)*.15);max-width:calc(var(--u)*40);white-space:normal;text-wrap:balance}
+.ob-l.ob-tip,.ob-n.cur .ob-l.ob-tip{pointer-events:none}
+.ob-tip b{font-size:calc(var(--u)*1.55);font-weight:600;letter-spacing:-.008em}
+.ob-tip small{font-size:calc(var(--u)*1.3);color:var(--label)}
+
+/* Rings. Under way is the brightest; done and not yet step back; only two colours speak. A ring that steps back
+   loses its colours altogether, and every change of state is eased. */
+#obDials path{transition:stroke .22s ease,opacity .22s ease}
+#obDials .sg-ok{stroke:var(--fg);opacity:.4}
+#obDials .sg-no,#obDials .sg-wait,#obDials .sg-mine{stroke:var(--fg);opacity:.11}
+#obDials .sg-run{stroke:var(--fg);opacity:1}
+#obDials .sg-you{stroke:var(--amber);opacity:1}
+#obDials .sg-bad{stroke:var(--red);opacity:1}
+#obDials g.mute path{stroke:var(--fg);opacity:.16}
+#obDials g.mute :is(.sg-ok,.sg-run){opacity:.3}
+#obDials g.tied path:not(.lit){stroke:var(--fg);opacity:.1}
+#obDots circle{fill:var(--fg)}#obDots .dt-amber{fill:var(--amber)}#obDots .dt-red{fill:var(--red)}#obDots .dt-dim{fill:color-mix(in srgb,var(--fg) 34%,var(--bg))}
+
+/* An action, from inside its project: the project is the corner of the page, and its goals the arcs round it. */
+.ob-proj.corner .ob-b{cursor:pointer}
+.ob-proj.corner .ob-pm{background:color-mix(in srgb,var(--fg) 7%,var(--bg))}
+.ob-proj.corner .ob-pm b{position:absolute}
+.ob-proj.corner.cur:not(.rest) .ob-pm{background:color-mix(in srgb,var(--fg) 12%,var(--bg))}
+
+/* ── A project's mark: small, a plain disc with its sign in colour; the larger it is drawn, the more
+      its disc takes its colour. Its sign is a file, an icon, an emoji or its letters. The pile is smaller. ── */
+.ob-proj.idle .ob-pm{color:var(--c)}
+.ob-pm .pm-icon,.ob-pm .pm-file,.ob-pm .pm-emoji{display:flex;align-items:center;justify-content:center;line-height:1}
+.ob-pm .pm-icon .ic{width:1.3em;height:1.3em;stroke-width:2.2;color:var(--c)}
+.ob-pm .pm-file img{width:1.45em;height:1.45em;display:block;border-radius:.3em}
+.ob-pm .pm-emoji{font-size:1.32em;font-family:"Segoe UI Emoji","Apple Color Emoji","Noto Color Emoji",sans-serif;font-weight:400}
+.ob-an.ob-anr{font-size:calc(var(--u)*1.3)!important}
+
+/* Titles as tags; the count of the rest stays plain. */
+.ob-tt{padding:calc(var(--u)*.42) calc(var(--u)*1.05);border-radius:999px;box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--fg) 22%,transparent);transition:box-shadow .16s ease}
+.ob-act.big.first .ob-tt,.ob-act:is(.on,.cur:not(.rest)) .ob-tt{box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--fg) 46%,transparent)}
+.ob-stack .ob-tt{box-shadow:none;padding:calc(var(--u)*.22) calc(var(--u)*.5)}
+/* A sign in a small square chip. */
+.mono.pmk b{font:inherit}.mono.pmk .pm-icon,.mono.pmk .pm-file,.mono.pmk .pm-emoji{display:flex;align-items:center;justify-content:center;line-height:1}
+.mono.pmk .pm-icon .ic{width:1.45em;height:1.45em;stroke-width:2.4}.mono.pmk .pm-file img{width:100%;height:100%;display:block;border-radius:inherit}.mono.pmk .pm-emoji{font-size:1.35em;font-family:"Segoe UI Emoji","Apple Color Emoji","Noto Color Emoji",sans-serif}
+/* The action page's corner: its sign on the page's left margin, the top line's Echo above it. */
+.ob-proj.corner .ob-pm b{top:auto;transform:none;font-size:calc(var(--u)*3.6);display:flex;align-items:flex-end}
+/* Its checks on a spine: a piece a check, done ones joined, the one this action waits on in its kind's colour. */
+.ob-cx .ob-cl.spine{margin:calc(var(--u)*2.4) 0 0;gap:0}
+.ob-cx .ob-cl.spine li{position:relative;display:flex;flex-direction:column;align-items:stretch;gap:calc(var(--u)*.2);padding:calc(var(--u)*.75) 0 calc(var(--u)*.75) calc(var(--u)*2.1);margin:0;border-radius:0;background:none;color:var(--mfg);font-weight:400}
+.ob-cx .ob-cl.spine li i{position:absolute;left:0;top:calc(var(--u)*.3);bottom:calc(var(--u)*.3);width:calc(var(--u)*.5);height:auto;border-radius:calc(var(--u)*.25);background:var(--fg);opacity:.14}
+.ob-cx .ob-cl.spine li.jp i{top:0;border-top-left-radius:0;border-top-right-radius:0}.ob-cx .ob-cl.spine li.jn i{bottom:0;border-bottom-left-radius:0;border-bottom-right-radius:0}
+.ob-cx .ob-cl.spine li.s-ok i{opacity:.42}.ob-cx .ob-cl.spine li.s-run i{opacity:1}
+.ob-cx .ob-cl.spine li.s-you i{background:var(--amber);opacity:1}.ob-cx .ob-cl.spine li.s-bad i{background:var(--red);opacity:1}
+.ob-cx .ob-cl.spine li span{white-space:normal;overflow:hidden;text-overflow:clip;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;font-size:calc(var(--u)*1.45);line-height:1.3;text-wrap:pretty}
+.ob-cx .ob-cl.spine li small{font-size:calc(var(--u)*1.18);color:var(--label)}
+.ob-cx .ob-cl.spine li.s-ok{color:var(--label)}.ob-cx .ob-cl.spine li.s-run small{color:var(--fg)}.ob-cx .ob-cl.spine li.s-you small{color:var(--amber)}.ob-cx .ob-cl.spine li.s-bad small{color:var(--red)}
+.ob-cx .ob-cl.spine li.now span{color:var(--fg);font-weight:600;font-size:calc(var(--u)*1.55);-webkit-line-clamp:3}
+.ob-cx .ob-cl.spine li.now i{background:var(--k);opacity:1;left:calc(var(--u)*-.2);width:calc(var(--u)*.9);border-radius:calc(var(--u)*.45)}
+.ob-cx .ob-cl.spine li.now small{color:var(--k);font-weight:650;letter-spacing:.15em;text-transform:uppercase;font-size:calc(var(--u)*1.08)}
+
+/* Tags: the project in focus names its actions at one size, pointing at another project shows a smaller one; none
+   is wider than 16 u. */
+.ob-nm.ob-tt{padding:calc(var(--u)*.3) calc(var(--u)*.85)}
+.ob-nm.ob-tt .ob-an{font-size:calc(var(--u)*1.42)!important}
+.ob-l.near.ob-tt{padding:calc(var(--u)*.22) calc(var(--u)*.68)}
+.ob-l.near.ob-tt .ob-an{font-size:calc(var(--u)*1.2)!important;font-weight:550!important}
+.ob-tt .ob-an{display:block;max-width:calc(var(--u)*16);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ob-stack .ob-tt .ob-an{max-width:none}
+/* In the project in focus, what is not in focus steps back until it is pointed at. */
+.ob-act.big .ob-b{transition:transform .2s ease}
+.ob-act.big:not(.first):not(.on):not(.cur:not(.rest)) .ob-b{transform:scale(.8)}
+.ob-act.big:not(.first):not(.on):not(.cur:not(.rest)) .ob-tt{box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--fg) 11%,transparent)}
+.ob-act.big:not(.first):not(.on):not(.cur:not(.rest)) .ob-an{color:var(--label)!important}
+/* The answer panel: room round the chosen answer, and Snooze and Details on the answers' edges. */
+.ob-st-r{padding-left:5px;padding-right:5px;margin-left:-5px;margin-right:-5px;padding-bottom:5px}
+.ob-tools{padding-top:calc(var(--u)*1.2);margin-top:calc(var(--u)*.4)}
+.ob-tl,.ob-tl.snz-btn{margin:0;padding:calc(var(--u)*1) calc(var(--u)*1.9);border-radius:calc(var(--u)*1.2)}
+
+/* 2. The date only in full screen. */
+/* 3. The actions after "Then", in their kind's colour. */
+.ob-then a.t-amber,.ob-then a.t-indigo,.ob-then a.t-emerald,.ob-then a.t-red,.ob-then a.t-violet{text-decoration-color:color-mix(in srgb,currentColor 45%,transparent)}
+.ob-then a.t-amber{color:var(--amber)}.ob-then a.t-indigo{color:var(--indigo)}.ob-then a.t-emerald{color:var(--emerald)}.ob-then a.t-red{color:var(--red)}.ob-then a.t-violet{color:var(--violet)}
+.ob-then a[class^=t-]:hover{color:var(--fg)}
+/* 4. The action in focus wears the ring; under the pointer an action only grows a little. */
+.ob-act.foc .ob-ab::before{opacity:.95;transform:scale(1)}
+.ob-act:not(.foc):not(.on) .ob-ab::before{opacity:0;transform:scale(.9)}
+.ob-n.foc .ob-l.near{opacity:1}
+.ob-goal.row.foc .ob-l{background:var(--hover)}
+/* 6. The corner's sign on the composer's margin, measured on its letters' cap height. */
+.ob-proj.corner .ob-pm b{left:calc(50% + var(--u)*3);bottom:calc(50% + var(--u)*3);line-height:.74}
+.ob-proj.corner .ob-pm b:is(.pm-icon,.pm-file,.pm-emoji){line-height:1}
+/* 7. The project page: tags as on the galaxy; one width and one leading column for every tab. */
+.ob-act.pa .ob-l.near.ob-tt{padding:calc(var(--u)*.3) calc(var(--u)*.85)}
+.ob-act.pa .ob-l.near.ob-tt .ob-an{font-size:calc(var(--u)*1.42)!important;font-weight:600!important}
+.ob-tabs,.ob-wk .ob-l,.ob-goal.row .ob-l,.ob-goal.ar .ob-l,.ob-goal.th .ob-l{width:var(--pw,calc(var(--u)*72))}
+.ob-goal.row .ob-gn{gap:calc(var(--u)*1.2)}
+.ob-goal.row .ob-l small,.ob-goal.ar .ob-l small,.ob-goal.th .ob-l small{padding-left:calc(var(--u)*3.8)}
+.ob-goal.row.tight .ob-l small{padding-left:0}
+#orbit .ob-goal.row .ob-gn .ob-ai{display:flex;align-items:center;justify-content:center;width:calc(var(--u)*2.6);height:calc(var(--u)*2.6);padding:0;margin:0}
+#orbit .ob-goal.row .ob-gn .ob-ai .ic{width:56%;height:56%;stroke-width:2.5}
+.ob-td{display:flex;align-items:center;justify-content:center;width:calc(var(--u)*2.6)!important;height:calc(var(--u)*2.6)!important;margin:0!important;background:none!important;box-shadow:none!important}
+.ob-td::before{content:"";width:calc(var(--u)*.95);height:calc(var(--u)*.95);border-radius:50%;background:color-mix(in srgb,var(--fg) 30%,transparent)}
+.ob-td.s-you::before{background:var(--amber)}.ob-td.s-run::before{background:var(--fg)}.ob-td.s-bad::before{background:var(--red)}
+.ob-td.s-ok::before{background:none;box-shadow:inset 0 0 0 1.5px color-mix(in srgb,var(--fg) 45%,transparent)}
+.ob-gr{flex:none;display:flex;width:calc(var(--u)*2.6);height:calc(var(--u)*2.6)}
+.ob-gr svg{width:100%;height:100%;fill:none;stroke-width:3.2}
+.ob-gr .t{stroke:color-mix(in srgb,var(--fg) 14%,transparent)}.ob-gr .d{stroke:color-mix(in srgb,var(--fg) 72%,transparent)}.ob-gr .y{stroke:var(--amber)}
+.ob-goal.row.gl .ob-gn span{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ob-goal.row.gl .ob-next{padding-left:calc(var(--u)*3.8)}
+.ob-goal.th:not([data-a]) .ob-l{cursor:pointer}
+.ob-goal.row.tight .ob-gn{display:flex;align-items:center;gap:calc(var(--u)*1.2)}.ob-goal.row.tight .ob-gr{width:calc(var(--u)*2.1);height:calc(var(--u)*2.1)}.ob-goal.row.tight .ob-gn span{min-width:0;overflow:hidden;text-overflow:ellipsis}
+
+/* A project's colours: tinted ground and letters in its colour, with that colour at its purest
+   (obVivid) and the tint a little stronger, so nothing reads pastel. */
+#orbit .ob-pm{background:color-mix(in srgb,var(--c) var(--tint,0%),color-mix(in srgb,var(--fg) 9%,var(--bg)));color:var(--c)}
+.ob-proj .ob-pm{--tint:15%}
+.ob-proj.hot .ob-pm{--tint:24%}
+.ob-proj.focus .ob-pm{--tint:28%}
+.ob-proj.corner .ob-pm{--tint:18%}
+.ob-proj.corner.cur:not(.rest) .ob-pm{--tint:26%}
+.ob-proj.idle .ob-pm{--tint:0%}
+.ob-proj.idle.cur:not(.rest) .ob-pm{--tint:18%}
+.mono.pmk{background:color-mix(in srgb,var(--c) 22%,transparent);color:var(--c)}
+.mono.pmk:has(.pm-file),.mono.pmk:has(.pm-emoji){background:none}
+html[data-theme=light] #orbit .ob-pm{background:color-mix(in srgb,var(--c) var(--tint,0%),color-mix(in srgb,var(--fg) 6%,var(--bg)));color:var(--c)}
+html[data-theme=light] .mono.pmk{color:var(--c)}
+/* A thread's dot is pressed where it is: its mark is the dot's room, drawn by the dot itself. */
+.ob-tdn .ob-b{background:none;cursor:pointer;transform:none}
+/* Its name, while pointed at, lies over the marks round it. */
+.ob-n.ob-tdn.cur{z-index:6}
+
+/* Achieved goals: a heading as the tabs' labels are, then their rows, quieter than the open ones. */
+.ob-ach em{font-style:normal;font-size:calc(var(--u)*1.25);font-weight:600;letter-spacing:.06em;text-transform:uppercase;color:var(--label);display:inline-flex;align-items:center;gap:calc(var(--u)*.7)}
+.ob-ach em span{font-size:calc(var(--u)*1.1);letter-spacing:0;padding:0 calc(var(--u)*.5);border-radius:calc(var(--u)*.5);background:color-mix(in srgb,var(--fg) 10%,transparent)}
+.ob-goal.met .ob-gn span{color:var(--mfg);font-weight:500}
+.ob-goal.met.cur:not(.rest) .ob-gn span{color:var(--fg)}
+
+/* The light theme keeps the kinds' colours as vivid as the dark one. */
+html[data-theme=light] #orbit{--amber:#ffb000;--red:#ff4322;--emerald:#10d67a;--indigo:#3d7bff;--violet:#a64dff}
+/* Inside a cluster: its name over the eye, large, and under it how many projects and how many wait. */
+
+/* A goal's checks: pointed at or chosen, the row lights across the column, as the rows of the other lists do. */
+.ob-row::before{content:"";position:absolute;left:calc(var(--u)*-3.1);top:calc(var(--rh,40px)/-2);width:var(--pw,calc(var(--u)*60));height:var(--rh,40px);border-radius:calc(var(--u)*1.3);background:transparent;transition:background .16s;pointer-events:none}
+.ob-row.cur:not(.rest)::before,.ob-row.foc::before{background:var(--hover)}
+.ob-row.cur:not(.rest) .ob-ct2{text-decoration:none}
+.ob-row.foc .ob-ct2{color:var(--fg)}
+#obVoice .ob-sug .kind.s-ok{color:var(--emerald)}#obVoice .ob-sug .kind.s-you,#obVoice .ob-sug .kind.s-mine{color:var(--amber)}#obVoice .ob-sug .kind.s-run{color:var(--sky)}#obVoice .ob-sug .kind.s-bad{color:var(--red)}#obVoice .ob-sug .kind.s-wait,#obVoice .ob-sug .kind.s-no{color:var(--label)}
+#obVoice .ob-sug .due.plain{color:var(--label)}
+/* The line under the briefing names three actions: a size smaller, so it is no wider than the briefing it follows. */
+.ob-brief .ob-then{font-size:calc(var(--u)*1.7)}
+
+/* ══ In the orbit view: the conversation, the one composer, and the boards of widgets ══ */
+
+/* 1. The conversation rises from the composer. Its log is the detail view's own (.cv-log): only the sheet round it
+      is the orbit view's. A veil lies over the picture while it is open; a press on the veil closes it. */
+#obScrim{position:absolute;inset:0;z-index:30;pointer-events:none}
+#obScrim button{position:absolute;inset:0;pointer-events:auto;background:color-mix(in srgb,var(--bg) 66%,transparent);cursor:default}
+#obScrim:not(:empty)~:is(#obVoice,#obTop){z-index:31}
+#obAbove,#obComp{display:flex;flex-direction:column;align-items:center;width:100%}
+#obVoice>#obAbove{pointer-events:none}
+#obAbove:empty{display:none}
+#obAbove>*{pointer-events:auto}
+.ob-sheet{width:calc(var(--u)*66);max-width:calc(100vw - 32px);height:min(calc(var(--u)*66),calc(100vh - var(--u)*28));min-height:220px;display:flex;flex-direction:column;border:1px solid var(--outline);background:color-mix(in srgb,var(--fg) 4%,var(--bg));box-shadow:0 24px 60px -24px rgb(0 0 0/.8);overflow:hidden;font-size:14px;line-height:1.5;user-select:text;-webkit-user-select:text}
+.ob-sh-head{flex:none;height:40px;display:flex;align-items:center;justify-content:space-between;padding:0 8px 0 14px;border-bottom:1px solid var(--border)}
+.ob-sh-head span{display:inline-flex;align-items:center;gap:8px;font-size:13px;min-width:0}
+.ob-sh-head b{font-weight:600}
+.ob-sh-head em{font-style:normal;color:var(--label);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ob-sh-head .eye{width:16px;height:16px}
+.ob-sh-head .tb{width:28px;height:28px}.ob-sh-head .tb .ic{width:16px;height:16px}
+.ob-sheet .cv-log{flex:1}
+/* The line above the composer is the end of the conversation. Only its words take the pointer, so what lies beside
+   them in the picture can still be pointed at; pointing at them says, quietly, that a press opens the rest. */
+#obAbove>.ob-cap{position:relative;pointer-events:none}
+.ob-cap>*{pointer-events:auto}
+.ob-cap.tap>p{cursor:pointer}
+.ob-cap .a{background:color-mix(in srgb,var(--bg) 92%,transparent)}
+.ob-cap.tap:hover .a{background:color-mix(in srgb,var(--fg) 7%,var(--bg))}
+.ob-cap-hint{position:absolute;left:50%;bottom:100%;transform:translateX(-50%);margin-bottom:calc(var(--u)*.5);display:inline-flex;align-items:center;gap:.7em;font-size:calc(var(--u)*1.2);color:var(--label);white-space:nowrap;opacity:0;transition:opacity .12s;pointer-events:none!important}
+.ob-cap.tap:hover .ob-cap-hint{opacity:1}
+.ob-cap-hint kbd{font-size:calc(var(--u)*1.05)}
+/* A hint's shortcut is drawn as a key. */
+#tip kbd{margin-left:8px;font-size:10px}#tip kbd+kbd{margin-left:3px}
+
+/* 2. The composer of the orbit view: one for every page, the detail view's composer part for part. At rest it is one
+      line, the microphone before the words and Send after them. In use it opens upward: the words take the width,
+      and what a message can carry shows beside the microphone. Nothing that is on screen in both states moves:
+      the corners, the microphone, the conversation and Send keep their place while the box grows over them. */
+#obComp{--h:calc(var(--u)*5.4);--hi:calc(var(--h) - 2px);--b:calc(var(--u)*3.8);--tx:max(14px,calc(var(--u)*1.7));--lh:calc(var(--tx)*1.5);--chip:max(12px,calc(var(--u)*1.3));--go:cubic-bezier(.22,1,.36,1);max-width:calc(100vw - 32px);transition:width .32s var(--go)}
+#obComp .comp-shell{width:100%;max-width:none;margin:0}
+#obComp .ob-comp .comp{position:relative;padding:0;border:1px solid var(--outline);border-radius:calc(var(--h)/2);background:color-mix(in srgb,var(--raised) 84%,transparent);-webkit-backdrop-filter:blur(16px) saturate(1.12);backdrop-filter:blur(16px) saturate(1.12);box-shadow:0 14px 32px -18px rgb(0 0 0/.75);overflow:hidden;transition:border-color .2s,box-shadow .32s var(--go)}
+#obComp.open .ob-comp .comp{border-color:var(--input);box-shadow:0 28px 64px -26px rgb(0 0 0/.95)}
+html[data-theme=light] #obComp .ob-comp .comp{box-shadow:0 1px 2px rgb(0 0 0/.06)}
+html[data-theme=light] #obComp.open .ob-comp .comp{box-shadow:0 16px 44px -20px rgb(0 0 0/.25)}
+/* The words. At rest they lie on the line of the buttons, between them; in use they have the width to themselves. */
+#obComp .ob-comp .comp .prompt{display:block;width:100%;height:auto!important;min-height:0;max-height:none;field-sizing:content;resize:none;font-size:var(--tx);line-height:var(--lh);color:var(--fg);padding:calc((var(--hi) - var(--lh))/2) var(--after,calc(var(--b)*2 + var(--u)*2.2)) calc((var(--hi) - var(--lh))/2) calc(var(--b) + var(--u)*1.5);white-space:nowrap;overflow:hidden;transition:padding .32s var(--go)}
+#obComp .ob-answer{--after:calc(var(--b) + var(--u)*17)}
+#obComp.open .ob-comp .comp .prompt{padding:calc(var(--u)*1.6) calc(var(--u)*2.2) calc(var(--u)*.2) calc(var(--u)*2.2);max-height:calc(var(--lh)*8 + var(--u)*1.8);white-space:pre-wrap;overflow-y:auto;overscroll-behavior:contain}
+#obComp .prompt::placeholder{color:var(--mfg)}
+/* The row of buttons. At rest it lies over the line of the words; in use it comes down under them. */
+#obComp .comp-foot{position:relative;display:flex;align-items:center;gap:calc(var(--u)*.4);height:var(--hi);min-height:0;margin-top:calc(var(--hi)*-1);padding:0 calc((var(--hi) - var(--b))/2);pointer-events:none;transition:margin-top .32s var(--go)}
+#obComp.open .comp-foot{margin-top:0}
+#obComp .comp-foot>*{flex:none;pointer-events:auto}
+#obComp .comp-foot>.grow{flex:1;pointer-events:none}
+#obComp .comp-foot :is(.mic,.attach,.ob-convb,.send){position:relative;width:var(--b);height:var(--b);min-width:0;padding:0;border-radius:50%}
+#obComp .comp-foot :is(.mic,.attach,.ob-convb){color:var(--mfg);transition:background .15s,color .15s}
+#obComp .comp-foot :is(.mic,.attach,.ob-convb):hover{background:var(--hover);color:var(--fg)}
+#obComp .comp-foot :is(.mic,.attach,.ob-convb) .ic{width:calc(var(--b)*.46);height:calc(var(--b)*.46)}
+#obComp .comp-foot .ob-convb.on{background:var(--active);color:var(--fg)}
+#obComp .comp-foot .send .ic{width:44%;height:44%}
+/* What a message can carry: files, where it goes, the model. Out of sight at rest, they come up into the row. */
+#obComp .comp-foot :is(.attach,#routeSlot,.model){opacity:0;visibility:hidden;transform:translateY(calc(var(--u)*.7));transition:opacity .14s,transform .32s var(--go),visibility 0s .14s,background .15s,color .15s}
+#obComp.open .comp-foot :is(.attach,#routeSlot,.model){opacity:1;visibility:visible;transform:none;transition:opacity .2s .08s,transform .32s var(--go),visibility 0s,background .15s,color .15s}
+#obComp #routeSlot{display:inline-flex;min-width:0;margin-left:calc(var(--u)*.4)}
+#obComp .comp-foot :is(.route,.cbtn.model){height:calc(var(--u)*3);min-width:0;padding:0 calc(var(--u)*1.1);gap:calc(var(--u)*.6);border:0;border-radius:calc(var(--u)*1.5);font-size:var(--chip);font-weight:500;color:var(--mfg);background:none}
+#obComp .comp-foot .route{max-width:calc(var(--u)*24);background:color-mix(in srgb,var(--fg) 7%,transparent)}
+#obComp .comp-foot :is(.route,.cbtn.model):hover{background:var(--hover);color:var(--fg)}
+#obComp .comp-foot .route.rt-project{color:var(--fg);background:color-mix(in srgb,var(--primary) 22%,transparent)}
+#obComp .comp-foot .route :is(.ic,.spark,.chev){width:1em;height:1em}
+#obComp .comp-foot .cbtn.model b{font-weight:500;color:inherit}
+#obComp .comp-foot .cbtn.model>svg{width:1.05em;height:1.05em}
+/* On an action: answer it, or ask about it first. */
+#obComp .comp-foot .ob-askb{height:calc(var(--u)*3);padding:0 calc(var(--u)*1.2);margin-right:calc(var(--u)*.4);gap:calc(var(--u)*.6);border-radius:calc(var(--u)*1.5);font-size:var(--chip);font-weight:500}
+/* Listening: the microphone is lit, and says so in the place of the words. */
+#obComp .comp.listening::after{content:none}
+#obComp .ob-comp .comp.listening{border-color:color-mix(in srgb,var(--indigo) 70%,var(--outline))}
+#obComp .comp.listening .mic,#obComp .comp.listening .mic:hover{background:var(--indigo);color:#fff}
+#obComp .comp.listening .mic::after{content:"";position:absolute;inset:0;border-radius:50%;border:1px solid var(--indigo);animation:obHear 1.5s ease-out infinite}
+@keyframes obHear{from{opacity:.8;transform:scale(1)}to{opacity:0;transform:scale(1.9)}}
+#obComp .comp.listening .prompt::placeholder{color:var(--fg)}
+/* Files wait over the words. */
+#obComp .comp-att{padding:0 calc(var(--u)*1.3);gap:calc(var(--u)*.6)}
+#obComp .comp-att:not(:empty){padding-top:calc(var(--u)*1.3);margin-bottom:calc(var(--u)*-.5)}
+#obComp .att-chip{border-radius:calc(var(--u)*1.2)}
+/* Files in a composer, in every view: chips over the text, and a place to drop them. */
+.comp-shell.narrow .attach{display:inline-flex}
+.comp-att{display:flex;flex-wrap:wrap;gap:6px}
+.comp-att:not(:empty){margin-bottom:8px}
+.att-chip{display:inline-flex;align-items:center;gap:8px;max-width:240px;height:40px;padding:0 6px 0 4px;border:1px solid var(--border);border-radius:10px;background:color-mix(in srgb,var(--fg) 4%,transparent);font-size:12px;line-height:1.25;text-align:left}
+.att-chip img{flex:none;width:32px;height:32px;border-radius:7px;object-fit:cover}
+.att-chip>.ic{flex:none;width:16px;height:16px;margin:0 4px 0 8px;color:var(--label)}
+.att-chip>span{display:flex;flex-direction:column;min-width:0}
+.att-chip b{font-weight:500;max-width:140px}
+.att-chip small{font-size:11px;color:var(--label)}
+.att-chip button{flex:none;width:20px;height:20px;border-radius:6px;display:inline-flex;align-items:center;justify-content:center;color:var(--label)}
+.att-chip button:hover{background:var(--hover);color:var(--fg)}
+.att-chip button .ic{width:12px;height:12px}
+.cv-files{display:flex;flex-wrap:wrap;justify-content:flex-end;gap:6px;margin-bottom:6px}
+.comp.drop{border-color:var(--primary);box-shadow:0 0 0 3px var(--ring)}
+.comp.drop::after{content:"Drop to attach";position:absolute;inset:0;display:flex;align-items:center;justify-content:center;border-radius:inherit;background:color-mix(in srgb,var(--raised) 90%,transparent);font-size:13px;font-weight:500;color:var(--fg);pointer-events:none}
+
+/* 3. The boards of widgets are a face of home and of a project. The page is the detail view's own, whole: its list,
+      its side column and its header step aside, and the orbit view keeps only its bar and its composer over it.
+      The boards are named at the centre of the bar; the path itself leads back to the orbit. */
+html[data-face=board] #app{visibility:visible}
+html[data-face=board] :is(#sidebar,#side,#header){display:none!important}
+html[data-face=board] #orbit{background:none;pointer-events:none}
+html[data-face=board] #orbit :is(#obSvg,#obNodes,#obList,#obBar,#obStage){display:none}
+html[data-face=board] #obTop{pointer-events:auto}
+html[data-face=board] #main{padding-top:40px;padding-bottom:calc(var(--orb-u,10px)*9.4)}
+.ob-faces{position:absolute;left:50%;top:6px;transform:translateX(-50%);height:28px;display:flex;align-items:center;gap:2px;white-space:nowrap}
+.ob-faces button{flex:none;height:28px;padding:0 10px;border-radius:7px;font-size:13px;line-height:28px;color:var(--label);transition:color .12s,background .12s}
+.ob-faces button:hover{color:var(--fg);background:var(--hover)}
+.ob-faces button.on{background:var(--active);color:var(--fg);font-weight:500}
+/* A name takes the room of its heavier self, so the row does not shift when another board is chosen. */
+.ob-faces button[data-n]{display:inline-grid;max-width:180px}
+.ob-faces button[data-n]>span,.ob-faces button[data-n]::after{grid-area:1/1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ob-faces button[data-n]::after{content:attr(data-n);font-weight:500;visibility:hidden}
+.ob-faces :is(.add,.more){display:inline-flex;align-items:center;justify-content:center;width:28px;padding:0}
+.ob-faces .add{position:absolute;left:calc(100% + 2px);top:0}
+.ob-faces .ic{width:14px;height:14px}
+/* While a board is edited, its name is a field where it is named, in both views. */
+.bname{display:inline-grid;flex:none;font-size:13px;font-weight:500}
+.bname::after{content:attr(data-v);grid-area:1/1;height:0;padding:0 10px;visibility:hidden;white-space:pre;overflow:hidden}
+.bname input{grid-area:1/1;width:100%;min-width:28px;height:28px;padding:0 9px;border:1px solid var(--input);border-radius:7px;background:var(--active);color:var(--fg);font:inherit;outline:0;transition:border-color .12s}
+.bname input:focus{border-color:var(--primary)}
+.screens .bname{font-size:12px}
+.screens .bname::after{padding:0 11px}
+.screens .bname input{padding:0 10px}
+/* The conversation's sheet has the composer's corners, and the questions offered over an action are legible over it. */
+.ob-sheet{border-radius:calc(var(--u)*2.7)}
+#obVoice .ob-qs .disc-q{background:color-mix(in srgb,var(--raised) 90%,transparent);-webkit-backdrop-filter:blur(12px);backdrop-filter:blur(12px)}
+.ob-brief{top:max(calc(var(--u)*6),50px)}
+/* In a small window: one button on the right for every board. On a board it names it. */
+#obTop .ob-allb.btn{gap:6px;max-width:190px;background:var(--active);color:var(--fg);border-color:transparent}
+#obTop .ob-allb.btn span{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#obTop .ob-allb.btn .ic{width:14px;height:14px}
+.ob-clock{align-self:center;margin-right:4px;font-size:12px;color:var(--label);white-space:nowrap}
+
+/* 4. "No project": a project with nothing of its own but threads. Its mark is an outline, with the sign that the
+      list of the detail view gives a thread with no project. */
+#orbit .ob-pm.none,html[data-theme=light] #orbit .ob-pm.none{background:none;border:1px dashed color-mix(in srgb,var(--fg) 46%,transparent)}
+#obTop{align-items:center}
+#obTop .btn.sm{height:28px;font-size:12px;padding:0 10px;border-radius:7px}
+
+/* 5. The path, the lists and the centre of a cluster. */
+/* Every name of the path is a button, with the same room on both sides of each stroke; back and forward stand
+   after it. */
+.ob-crumb{left:10px;gap:0}
+.ob-crumb>i{width:10px;text-align:center}
+.ob-crumb button,.ob-crumb .ob-home{padding:0 6px;margin:0}
+.ob-crumb .here{font-weight:500;color:var(--fg)}
+.ob-crumb form{padding:0 6px}
+.ob-nav{display:inline-flex;flex:none;gap:2px;margin-left:8px}
+.ob-crumb .ob-nav button{flex:none;justify-content:center;width:28px;padding:0;color:var(--mfg)}
+.ob-crumb .ob-nav button:disabled{color:var(--label);opacity:.4;pointer-events:none}
+.ob-nav .ic{width:14px;height:14px}
+/* What a cluster is stands over its headline, which keeps the place it has at home; a project's headline starts at
+   the same height. */
+.ob-pbrief{top:max(calc(var(--u)*6),50px)}
+/* The centre of a cluster is the way back out of it. */
+.ob-out .ob-b{color:var(--mfg);background:color-mix(in srgb,var(--fg) 4%,var(--bg));box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--fg) 24%,transparent);transition:transform .16s cubic-bezier(.2,.8,.2,1),color .15s,background .15s,box-shadow .15s}
+.ob-out .ob-b>span{display:flex;align-items:center;justify-content:center;width:100%;height:100%;border-radius:50%}
+.ob-out .ob-b .ic{width:38%;height:38%}
+.ob-out.cur:not(.rest) .ob-b{color:var(--fg);background:color-mix(in srgb,var(--fg) 10%,var(--bg));box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--fg) 50%,transparent)}
+/* A list of a project's page scrolls in its own box: its rows fade where more of them lie past an edge, and a thin
+   thumb beside it says where one is. */
+#obList{position:absolute;left:0;right:0;top:0;height:0;overflow:hidden;pointer-events:none;-webkit-mask-image:linear-gradient(to bottom,transparent 0,#000 var(--ft,0px),#000 calc(100% - var(--fb,0px)),transparent 100%);mask-image:linear-gradient(to bottom,transparent 0,#000 var(--ft,0px),#000 calc(100% - var(--fb,0px)),transparent 100%)}
+#obBar{position:absolute;width:12px;margin-left:-3px;opacity:0;pointer-events:none;touch-action:none;transition:opacity .2s}
+#obBar.on{opacity:1;pointer-events:auto}
+#obBar i{display:block;width:4px;margin:0 auto;border-radius:3px;background:color-mix(in srgb,var(--fg) 20%,transparent);transition:background .15s,width .15s}
+#obBar:hover i,#obBar.held i{width:6px;background:color-mix(in srgb,var(--fg) 44%,transparent)}
+/* In a small window the composer keeps the width its own words need, and at rest those words end before the
+   buttons that follow them. */
+#obComp{width:max(calc(var(--u)*56),420px)}
+#obComp.open,#obVoice:has(.ob-sheet) #obComp{width:max(calc(var(--u)*66),480px)}
+#obComp:not(.open) .ob-comp .comp .prompt{clip-path:inset(0 calc(var(--after,calc(var(--b)*2 + var(--u)*2.2)) - var(--u)*.6) 0 0)}
+
+/* A press on a project's circle opens it: it says so as every button does. It is still carried by it. */
+#orbit[data-level=home] .ob-proj:not(.idle) .ob-b{cursor:pointer}
+
+/* Three sizes: the project in focus, the others of its cluster, and everything else, which steps back: smaller
+   marks, a smaller and fainter name. The same for what is not of the cluster pointed at. */
+.ob-proj .ob-l b,.ob-proj .ob-l small{transition:color .18s ease,font-size .22s ease}
+.ob-proj.far .ob-l b,.ob-proj.aside .ob-l b{font-size:calc(var(--u)*1.7)}
+.ob-proj.far .ob-l small,.ob-proj.aside .ob-l small{font-size:calc(var(--u)*1.3)}
+.ob-proj.aside.cur:not(.rest) .ob-l b{color:var(--fg)}
+
+/* What steps back fades as a whole, mark, rings, actions and name alike: its name keeps its own colours. */
+.ob-proj.far .ob-l b,.ob-proj.aside .ob-l b{color:inherit}
+.ob-proj.far .ob-l small,.ob-proj.aside .ob-l small{color:var(--label)}
+.ob-proj.far .ob-pm,.ob-proj.aside .ob-pm{--tint:15%}
+
+/* ── A cluster is a piece of its orbit, with its name at the head; the rest of what a project asks is one mark
+      that counts. ── */
+#obArcs path{fill:none;stroke:var(--fg);stroke-width:1.15;stroke-linecap:round}
+.ob-tag .ob-knot{display:block;width:100%;height:100%;border-radius:50%;background:var(--label);transition:background .15s,transform .18s cubic-bezier(.2,.9,.3,1.3)}
+.ob-tag .ob-l{flex-direction:row;align-items:baseline;gap:calc(var(--u)*.7)}
+.ob-tag .ob-l em{font-style:normal;font-size:calc(var(--u)*1.3);font-weight:500;color:var(--label);font-variant-numeric:tabular-nums;transition:color .12s}
+.ob-tag.cur:not(.rest) .ob-knot,.ob-tag.on .ob-knot{background:var(--fg)}
+.ob-tag.on .ob-knot{transform:scale(1.7)}
+.ob-tag.cur:not(.rest) .ob-l b{text-decoration:underline;text-underline-offset:.22em;text-decoration-thickness:1px}
+.ob-more{display:flex;align-items:center;justify-content:center;width:100%;height:100%;border-radius:50%;font-size:calc(var(--s)*.42);font-weight:600;letter-spacing:-.01em;font-variant-numeric:tabular-nums;color:var(--mfg);background:color-mix(in srgb,var(--fg) 8%,var(--bg));box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--fg) 20%,transparent);transition:color .15s,background .15s,box-shadow .15s}
+.ob-stack.k-count .ob-b{cursor:pointer}
+.ob-stack.k-count.cur:not(.rest) .ob-more{color:var(--fg);background:color-mix(in srgb,var(--fg) 14%,var(--bg));box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--fg) 40%,transparent)}
+.ob-stack.k-count.idle .ob-more{font-size:calc(var(--s)*.36);color:var(--step)}
+/* The mark that counts the rest of a cluster stands in the cluster's last place, with how many it counts, and what
+   they ask, beside it. */
+.ob-stack.k-rest .ob-l{gap:calc(var(--u)*.3)}
+.ob-stack.k-rest .ob-l b{font-size:calc(var(--u)*1.65);font-weight:600;letter-spacing:-.012em;color:var(--mfg);transition:color .12s}
+.ob-stack.k-rest .ob-l small{font-size:calc(var(--u)*1.35)}
+.ob-stack.k-rest.far .ob-l b{font-size:calc(var(--u)*1.42)}
+.ob-stack.k-rest.far .ob-l small{font-size:calc(var(--u)*1.18)}
+.ob-stack.k-rest.cur:not(.rest) .ob-l b{color:var(--fg)}
+.ob-more.long{font-size:calc(var(--s)*.34)}
+/* The list of a cluster's projects is the dashboard's picker, as tall as the window allows. */
+.ob-pick .pk-list{max-height:none;flex:1 1 auto}
+/* A project whose sign is a picture is carried like any other: the browser does not take the picture away on its own. */
+#orbit .ob-pm img{pointer-events:none;-webkit-user-drag:none;user-select:none}
+/* A name that is given less room than it needs is cut short, with three dots. */
+.ob-l.ob-tt[style*="max-width"]{align-items:stretch}
+.ob-l.ob-tt[style*="max-width"] .ob-an{max-width:100%}
+
+/* What is in the hand is lifted a little; the place it would take is an empty ring. */
+.ob-proj.held{z-index:8}
+.ob-proj.held .ob-b{transform:scale(1.08)}
+.ob-slot .ob-b{border-radius:50%;outline:1.5px dashed color-mix(in srgb,var(--fg) 52%,transparent);outline-offset:-1.5px;background:color-mix(in srgb,var(--fg) 5%,transparent);pointer-events:none;transform:none}
+/* The page at every size. The headline never runs past the page, and a small page says it smaller. */
+#orbit .ob-brief{max-width:min(calc(var(--u)*90),calc(100% - var(--u)*5))}
+#orbit .ob-brief h1{text-wrap:balance}
+#orbit.small .ob-brief{width:calc(100% - var(--u)*5)}
+#orbit.small .ob-brief{top:max(calc(var(--u)*5.6),46px)}
+#orbit.small .ob-brief h1{font-size:calc(var(--u)*2.7);line-height:1.18;margin-top:0}
+#orbit.small .ob-brief .ob-then{font-size:calc(var(--u)*1.58);line-height:1.45;margin-top:calc(var(--u)*.7)}
+#orbit.small .ob-lost{margin-top:calc(var(--u)*.8)}
+/* How much a project says of itself, by the room there is: its name alone, then a shorter name. */
+.ob-proj.lod1 .ob-l b{font-size:calc(var(--u)*1.78)}
+.ob-proj.lod2 .ob-l b{font-size:calc(var(--u)*1.58)}
+.ob-proj:is(.lod1,.lod2):not(.hot) .ob-l b{display:block;max-width:calc(var(--u)*15.4);overflow:hidden;text-overflow:ellipsis}
+.ob-proj.lod2:not(.hot) .ob-l b{max-width:calc(var(--u)*12.2)}
+/* The one mark that counts all a project asks. */
+.ob-stack.k-count.all .ob-more{color:#0b0b0b;background:var(--amber);box-shadow:none;font-weight:700}
+/* A name that stands over or under its mark is centred on it. */
+.ob-l.ob-tt.mid{text-align:center;align-items:center;white-space:normal}
+.ob-l.ob-tt.mid .ob-an{display:block;max-width:100%;white-space:normal;overflow:visible;text-overflow:clip;text-wrap:balance;line-height:1.16}
+/* What the page has no room to draw, under the headline. */
+.ob-lost{display:inline-flex;align-items:center;gap:.5em;margin-top:calc(var(--u)*1.1);padding:.32em .8em .32em .6em;border-radius:999px;font-size:max(12px,calc(var(--u)*1.5));font-weight:500;color:var(--mfg);background:color-mix(in srgb,var(--fg) 8%,transparent);transition:color .14s,background .14s}
+.ob-lost:hover{color:var(--fg);background:color-mix(in srgb,var(--fg) 14%,transparent)}
+.ob-lost .ic{width:1.1em;height:1.1em}
+/* What is said over the composer never runs past the page. */
+#orbit .ob-sug{max-width:min(calc(var(--u)*96),calc(100vw - 24px))}
+#orbit.small .ob-sug{font-size:calc(var(--u)*1.6);gap:calc(var(--u)*.9);padding:calc(var(--u)*.6) calc(var(--u)*1.1)}
+#orbit.small .ob-sug kbd{display:none}
+/* A project's page on a tall page: the headline, the project, its lists, one under the other. */
+#orbit.turn .ob-pbrief{max-width:calc(100% - var(--u)*7)}
+#orbit.small .ob-pbrief h1{font-size:calc(var(--u)*2.6);line-height:1.18}
+#orbit.small .ob-proj.focus .ob-l .ob-pn{font-size:calc(var(--u)*2)!important}
+/* An action on a tall page: its words scroll, and its answers stay under them, over the composer. */
+#orbit.turn #obStage{left:0;right:0;top:44px;bottom:0;padding:0 calc(var(--u)*3.5);background:var(--bg)}
+#orbit.turn .ob-st{display:flex;flex-direction:column;gap:0}
+#orbit.turn .ob-st-l{flex:1 1 auto;height:auto;min-height:0}
+#orbit.turn .ob-sc{padding:calc(var(--u)*2.4) calc(var(--u)*.6) calc(var(--u)*4) 0;-webkit-mask-image:linear-gradient(to bottom,#000 calc(100% - var(--u)*4),transparent);mask-image:linear-gradient(to bottom,#000 calc(100% - var(--u)*4),transparent)}
+#orbit.turn .ob-sc>*{max-width:none}
+#orbit.turn .ob-st-r{flex:0 0 auto;max-height:46%;margin:0;padding:calc(var(--u)*1.4) 0 calc(var(--u)*11.5);border-top:1px solid var(--border)}
+#orbit.small .ob-st h1,#orbit.small .ob-hd h1{font-size:calc(var(--u)*3);max-width:none}
+#orbit.small .ob-line{font-size:calc(var(--u)*1.8)}
+#orbit.small .ob-st-r h3{font-size:calc(var(--u)*2.2)}
