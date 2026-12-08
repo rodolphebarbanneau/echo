@@ -1,0 +1,73 @@
+{
+  "name": "@echo/contracts",
+  "version": "0.1.0",
+  "license": "MIT",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./src/index.ts",
+      "import": "./src/index.ts"
+    },
+    "./ids": {
+      "types": "./src/ids.ts",
+      "import": "./src/ids.ts"
+    },
+    "./action": {
+      "types": "./src/action.ts",
+      "import": "./src/action.ts"
+    },
+    "./goal": {
+      "types": "./src/goal.ts",
+      "import": "./src/goal.ts"
+    },
+    "./project": {
+      "types": "./src/project.ts",
+      "import": "./src/project.ts"
+    },
+    "./policy": {
+      "types": "./src/policy.ts",
+      "import": "./src/policy.ts"
+    },
+    "./effect": {
+      "types": "./src/effect.ts",
+      "import": "./src/effect.ts"
+    },
+    "./fleet": {
+      "types": "./src/fleet.ts",
+      "import": "./src/fleet.ts"
+    },
+    "./board": {
+      "types": "./src/board.ts",
+      "import": "./src/board.ts"
+    },
+    "./widget": {
+      "types": "./src/widget.ts",
+      "import": "./src/widget.ts"
+    },
+    "./evidence": {
+      "types": "./src/evidence.ts",
+      "import": "./src/evidence.ts"
+    },
+    "./rpc": {
+      "types": "./src/rpc.ts",
+      "import": "./src/rpc.ts"
+    },
+    "./mcp": {
+      "types": "./src/mcp.ts",
+      "import": "./src/mcp.ts"
+    }
+  },
+  "scripts": {
+    "typecheck": "effect-tsgo tsrs --noEmit",
+    "test": "vp test run --config ../../vite.config.ts --dir ."
+  },
+  "dependencies": {
+    "@t3tools/contracts": "workspace:*",
+    "effect": "catalog:"
+  },
+  "devDependencies": {
+    "@effect/vitest": "catalog:",
+    "vite-plus": "catalog:"
+  }
+}

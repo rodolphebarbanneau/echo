@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>dev.echo.master</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/Users/USER/.vite-plus/bin/vp</string>
+    <string>run</string>
+    <string>--filter</string>
+    <string>t3</string>
+    <string>start</string>
+    <string>--</string>
+    <string>--host</string>
+    <string>127.0.0.1</string>
+    <string>--port</string>
+    <string>3773</string>
+    <string>--no-browser</string>
+  </array>
+  <key>WorkingDirectory</key>
+  <string>/Users/USER/echo/.build/t3code</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>NODE_ENV</key>
+    <string>production</string>
+    <key>ECHO_HOME</key>
+    <string>/Users/USER/.echo</string>
+  </dict>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>StandardOutPath</key>
+  <string>/Users/USER/.echo/logs/master.out.log</string>
+  <key>StandardErrorPath</key>
+  <string>/Users/USER/.echo/logs/master.err.log</string>
+</dict>
+</plist>

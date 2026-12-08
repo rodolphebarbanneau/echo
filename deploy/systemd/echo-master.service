@@ -1,0 +1,18 @@
+[Unit]
+Description=Echo Master Server (T3 Code + Echo Overlay)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/echo/.build/t3code
+Environment=NODE_ENV=production
+Environment=ECHO_HOME=/var/lib/echo
+ExecStart=/usr/local/bin/vp run --filter t3 start -- --host 127.0.0.1 --port 3773 --base-dir /var/lib/echo/t3 --no-browser
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

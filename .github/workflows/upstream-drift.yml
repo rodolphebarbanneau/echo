@@ -1,0 +1,28 @@
+name: Upstream T3 Code Drift Check
+
+on:
+  schedule:
+    - cron: "0 9 * * 1" # Weekly Monday 09:00 UTC
+  workflow_dispatch:
+
+jobs:
+  drift-check:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository with upstream submodule
+        uses: actions/checkout@v4
+        with:
+          submodules: true
+
+      - name: Check upstream releases and test patch drift
+        run: |
+          cd upstream/t3code
+          git fetch --tags origin
+          LATEST_TAG=$(git tag -l 'v*' --sort=-v:refname | head -n 1)
+          echo "Latest upstream tag: $LATEST_TAG"
+          git checkout "$LATEST_TAG"
+          cd ../..
+          for p in overlay/patches/*.patch; do
+            echo "Checking patch $p against $LATEST_TAG..."
+            git -C upstream/t3code apply --check "../../$p"
+          done

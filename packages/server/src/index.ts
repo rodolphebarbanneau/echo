@@ -1,0 +1,68 @@
+export { ChangeFeed } from "./api/ChangeFeed.ts";
+export { EchoEngine, type EchoEngineOptions, type EchoMetrics } from "./api/EchoEngine.ts";
+export { ActionFactory } from "./engine/ActionFactory.ts";
+export { evaluateActionGate, type GateDecision, type GateFacts } from "./engine/ActionGate.ts";
+export { Budgets, type BudgetCheckResult } from "./engine/Budgets.ts";
+export { EffectExecutor, type EffectRequestResult } from "./engine/EffectExecutor.ts";
+export { GoalLoop } from "./engine/GoalLoop.ts";
+export {
+  OrchestratorThreads,
+  type OrchestratorTokenBinding,
+} from "./engine/OrchestratorThreads.ts";
+export { ReviewLoop, type ReviewLoopResult } from "./engine/ReviewLoop.ts";
+export { WakeDispatcher, type WakeDispatcherOptions } from "./engine/WakeDispatcher.ts";
+export {
+  MAX_WAKE_PACKET_CHARS,
+  buildWakePacket,
+  wrapUntrustedWorkerOutput,
+} from "./engine/WakePacket.ts";
+export { buildHomeOrchestratorBrief, buildProjectOrchestratorBrief } from "./engine/prompts.ts";
+export { EvidenceResolver } from "./evidence/EvidenceResolver.ts";
+export {
+  DEFAULT_DEVICE_WORKER_SCOPES,
+  FleetEnrolment,
+} from "./fleet/FleetEnrolment.ts";
+export { FleetMirror, type FleetMirrorListener } from "./fleet/FleetMirror.ts";
+export type {
+  GatewayDiffSnapshot,
+  GatewayPendingRequest,
+  GatewayPullRequestState,
+  GatewayShellDelta,
+  GatewayThreadDigest,
+  GatewayThreadShell,
+  T3Gateway,
+} from "./fleet/T3Gateway.ts";
+export { T3GatewayLive } from "./fleet/T3GatewayLive.ts";
+export type { EchoAuthenticatedUser, EchoHost } from "./host/EchoHost.ts";
+export {
+  EchoMcpServer,
+  type McpJsonRpcRequest,
+  type McpJsonRpcResponse,
+} from "./mcp/EchoMcpServer.ts";
+export { EchoDatabase, EchoDatabaseVersionError } from "./persistence/EchoDatabase.ts";
+export { EchoStore, canonicalJson, newId, nowIso, sha256Hex } from "./persistence/EchoStore.ts";
+export { ECHO_MIGRATIONS, LATEST_SCHEMA_VERSION, type EchoMigration } from "./persistence/migrations.ts";
+export {
+  CheckVerifier,
+  computeCommandApprovalDigest,
+  type VerificationResult,
+} from "./proof/CheckVerifier.ts";
+export {
+  createWidgetZipBase64,
+  parseWidgetZipBase64,
+  previewWidgetFromGitUrl,
+  validateBundleEntryPath,
+  validateImportedFiles,
+  type ImportedWidgetPreview,
+} from "./widgets/WidgetBundle.ts";
+export { WidgetRepository } from "./widgets/WidgetRepository.ts";
+export { WidgetRunner } from "./widgets/WidgetRunner.ts";
+export {
+  SubprocessWidgetSandbox,
+  assertAllowedHttpUrl,
+  isPrivateOrLoopbackIp,
+  type WidgetExecutionRequest,
+  type WidgetExecutionResult,
+  type WidgetHostBridge,
+  type WidgetSandbox,
+} from "./widgets/WidgetSandbox.ts";

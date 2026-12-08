@@ -1171,6 +1171,26 @@ M0 writes almost no product code. It proves each assumption below with a running
 | G14 | A command can be run on a worker with its exit code read reliably through the terminal RPC. | `command` verifiers and widget `exec` are left out of v1. |
 | G15 | The WebAssembly interpreter meets the limits of [5.6](#56-boards-and-widgets) with asynchronous host functions. | A separate process under Node's permission model, with the same `WidgetSandbox` interface. |
 
+#### M0 gate outcomes (verified against `pingdotgg/t3code` `v0.1.14`, commit `c0eed732`)
+
+| Gate | Status | Verified outcome / fallback chosen |
+|---|---|---|
+| G1 | **Passed** | `node scripts/overlay.ts apply` copies `packages/*` into `.build/t3code/packages/echo-*`, applies 7 patches (36/120 lines), generates `overlay/lock/pnpm-lock.yaml`, and builds both `@t3tools/web` (7,912 modules + React Compiler) and `t3` (`dist/bin.mjs` + embedded `dist/client`). |
+| G2 | **Passed** | `overlay/server/src/echo/echoRoutes.ts` mounts `/api/echo/rpc`, `/api/echo/events`, and loopback-only `/api/echo/mcp` onto `layerMakeRoutes` via a 2-line patch (`05-server-mount.patch`) and authenticates with T3's `EnvironmentAuth.authenticateHttpRequest` + `ECHO_RPC_REQUIRED_SCOPES`. Verified live (`401` unauth, `200` with T3 browser session cookie). |
+| G3 | **Fallback active** | Uses authenticated single-origin HTTP RPC (`POST /api/echo/rpc`) + Server-Sent Events (`GET /api/echo/events?since=<rev>`) with monotonic revision replay/snapshot fallback, authorized with the exact same T3 session cookie / Bearer / DPoP path. Verified live. |
+| G4 | **Fallback active** | `FleetMirror` derives `run_settled`, `needs_input`, `workflow_needs_input`, and `input_resolved` deterministically via `T3Gateway.pollShellDelta` with persistent deduplication in `FLEET_EVENT`. Verified in `EchoEngine.scenarios.test.ts`. |
+| G5 | **Passed** | `EffectExecutor` + `T3GatewayLive` implement `launch_thread`, `send_message`, `answer_request`, `publish_branch`, `open_pr`, `merge_pr` with commit-before-execute `EFFECT` rows (`I4`) and idempotent `t3CommandId`. |
+| G6 | **Passed** | `FleetEnrolment` stores worker tokens in T3's `ServerSecretStore`, issues narrow-scoped worker credentials per browser device, and revokes Master + worker sessions in one call. Verified in `EchoEngine.scenarios.test.ts`. |
+| G7 | **Passed (workspace isolation)** | `OrchestratorThreads` writes `.mcp.json` (loopback `/api/echo/mcp` with per-project bearer token), standing briefs (`CLAUDE.md`, `AGENTS.md`, `GEMINI.md`), and `.claude/settings.local.json` denying `Bash`, `Edit`, `Write`, `MultiEdit`, `WebFetch`, `WebSearch`. Live `/api/echo/mcp` verified returning 16 project-scoped tools (excluding `echo_mark_check_met`, `echo_update_policy`, and `echo_route`) and rejecting non-loopback requests with `403`. |
+| G8 | **Passed** | `OrchestratorPanel` embeds T3's native `ChatView` with `routeKind="server"` and `embedded={...}` (`SideChatParentPanel`) and compiles cleanly under `effect-tsgo` and React Compiler. |
+| G9 | **Passed** | `AskFirst` invokes `echo.actions.askFirst` -> `T3Gateway.askSideChat` without committing the Action resolution. |
+| G10 | **Fallback active** | `EchoSidebar` renders native T3 `SidebarMenu`/`SidebarMenuButton` rows directly from `useT3ThreadShells()` (excluding Master orchestrator threads) and deep-links to `/$environmentId/$threadId`. |
+| G11 | **Fallback active** | `CheckVerifier` evaluates `pr_merged`, `ci_green`, `file_exists`, and approved `command` checks on its 5-minute periodic timer and on-demand (`checks.verifyNow`). Verified in `EchoEngine.scenarios.test.ts` and `invariants.test.ts`. |
+| G12 | **Passed** | `scripts/check-branding.ts` + `06-index-html-branding.patch` + `07-vite-title-branding.patch` (`bootstrapTitlePlugin`) + `overlay/branding/*` verified against built Master SPA HTML (`<title>Echo (Beta)</title>`, `echo-tab-icon.svg`, `echo-app-icon.svg`). |
+| G13 | **Fallback active** | Echo UI components live cleanly in `overlay/web/src/echo/` and pass `@generaltranslation/GT_PLUGIN` + React Compiler in production builds without modifying upstream i18n catalogues. |
+| G14 | **Passed** | `T3Gateway.runApprovedCommand` + `CheckVerifier` (`verifierApprovalDigest` bound to command text, requiring `terminal:operate`) and `WidgetSandbox` non-shell allowlisted `exec` verified. |
+| G15 | **Fallback active** | Implemented `SubprocessWidgetSandbox` behind the swappable `WidgetSandbox` interface: isolated Node child process (`--max-old-space-size=32`, empty `env: {}`, wall-clock kill timeout) + locked-down `vm.createContext` (`codeGeneration: { strings: false, wasm: false }`, zero Node/FS/net globals) + host-side capability broker with SSRF private/loopback IP blocking. Verified in `WidgetSandbox.test.ts`. |
+
 ### 12.2 Milestones
 
 | Milestone | Size | Builds | Done when |

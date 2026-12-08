@@ -1,0 +1,15 @@
+.build/
+node_modules/
+dist/
+.t3/
+.echo/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+.env
+.env.local
+coverage/
+test-results/
+playwright-report/
+mockup/dist/
+mockup/checks/shots/

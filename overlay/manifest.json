@@ -1,0 +1,42 @@
+{
+  "upstreamPin": "v0.1.14",
+  "upstreamCommit": "c0eed7328db2609e5a535be704e90638aef1c111",
+  "buildDir": ".build/t3code",
+  "copies": [
+    { "from": "packages/contracts", "to": "packages/echo-contracts" },
+    { "from": "packages/server", "to": "packages/echo-server" },
+    { "from": "packages/client-runtime", "to": "packages/echo-client-runtime" },
+    { "from": "packages/widget-sdk", "to": "packages/echo-widget-sdk" },
+    { "from": "overlay/server/src/echo", "to": "apps/server/src/echo" },
+    { "from": "overlay/web/src/echo", "to": "apps/web/src/echo" },
+    { "from": "overlay/web/src/routes", "to": "apps/web/src/routes" },
+    { "from": "overlay/branding/T3Wordmark.tsx", "to": "apps/web/src/components/T3Wordmark.tsx" },
+    { "from": "overlay/branding/T3AppIcon.tsx", "to": "apps/web/src/components/T3AppIcon.tsx" },
+    { "from": "overlay/branding/branding.ts", "to": "apps/web/src/branding.ts" },
+    { "from": "overlay/branding/manifest.webmanifest", "to": "apps/web/public/manifest.webmanifest" },
+    { "from": "mockup/brand/echo-tab-icon.svg", "to": "apps/web/public/echo-tab-icon.svg" },
+    { "from": "mockup/brand/echo-app-icon.svg", "to": "apps/web/public/echo-app-icon.svg" }
+  ],
+  "patches": [
+    "overlay/patches/01-app-root.patch",
+    "overlay/patches/02-sidebar-layout.patch",
+    "overlay/patches/03-chat-index.patch",
+    "overlay/patches/04-thread-strip.patch",
+    "overlay/patches/05-server-mount.patch",
+    "overlay/patches/06-index-html-branding.patch",
+    "overlay/patches/07-vite-title-branding.patch",
+    "overlay/patches/08-wordmark-branding.patch"
+  ],
+  "packageDependencies": {
+    "apps/server/package.json": {
+      "@echo/contracts": "workspace:*",
+      "@echo/server": "workspace:*",
+      "@echo/widget-sdk": "workspace:*"
+    },
+    "apps/web/package.json": {
+      "@echo/contracts": "workspace:*",
+      "@echo/client-runtime": "workspace:*"
+    }
+  },
+  "lockfile": "overlay/lock/pnpm-lock.yaml"
+}

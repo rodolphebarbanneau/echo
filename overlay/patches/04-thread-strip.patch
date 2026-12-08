@@ -1,0 +1,19 @@
+diff --git a/apps/web/src/components/ThreadRouteView.tsx b/apps/web/src/components/ThreadRouteView.tsx
+--- a/apps/web/src/components/ThreadRouteView.tsx
++++ b/apps/web/src/components/ThreadRouteView.tsx
+@@ -10,6 +10,7 @@ import { T, useMessages } from "gt-react";
+ import { useEffect, useState } from "react";
+ 
+ import ChatView from "./ChatView";
++import { ThreadGoalStrip } from "../echo/goals/ThreadGoalStrip";
+ import { BackgroundThreadContext, HiddenThreadContext } from "./chat/backgroundThread";
+ import { Button } from "./ui/button";
+ import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyTitle } from "./ui/empty";
+@@ -250,6 +251,7 @@ export function ThreadRouteView({
+       className="h-svh min-h-0 overflow-hidden overscroll-y-none md:h-dvh"
+       inert={background}
+     >
++      {target.kind === "server" && !background ? <ThreadGoalStrip threadRef={target.threadRef} /> : null}
+       <BackgroundThreadContext value={background}>
+         <HiddenThreadContext value={background}>{view}</HiddenThreadContext>
+       </BackgroundThreadContext>

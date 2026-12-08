@@ -1,0 +1,48 @@
+import * as Fs from "node:fs";
+import * as Path from "node:path";
+import * as Process from "node:process";
+import { execFileSync } from "node:child_process";
+import { resolveVpBinary } from "./overlay.ts";
+
+const REPO_ROOT = Path.resolve(import.meta.dirname, "..");
+const BUILD_DIR = Path.join(REPO_ROOT, ".build", "t3code");
+
+function main(): void {
+  const args = Process.argv.slice(2);
+  if (!Fs.existsSync(BUILD_DIR)) {
+    throw new Error(`Build tree missing at ${BUILD_DIR}. Run: npm run overlay:apply`);
+  }
+  const vp = resolveVpBinary();
+  const cmd = args[0];
+  if (cmd === "tc") {
+    execFileSync(vp, ["run", "--filter", "@echo/*", "--filter", "t3", "typecheck"], {
+      cwd: BUILD_DIR,
+      stdio: "inherit",
+    });
+    execFileSync(vp, ["exec", "--", "effect-tsgo", "tsrs", "--noEmit"], {
+      cwd: Path.join(BUILD_DIR, "apps", "web"),
+      stdio: "inherit",
+    });
+    return;
+  }
+  if (cmd === "test") {
+    execFileSync(vp, ["run", "--filter", "@echo/*", "test"], {
+      cwd: BUILD_DIR,
+      stdio: "inherit",
+    });
+    return;
+  }
+  if (cmd === "evals") {
+    execFileSync(vp, ["test", "run", Path.join(REPO_ROOT, "evals")], {
+      cwd: BUILD_DIR,
+      stdio: "inherit",
+    });
+    return;
+  }
+  execFileSync(vp, ["run", ...args], {
+    cwd: BUILD_DIR,
+    stdio: "inherit",
+  });
+}
+
+main();

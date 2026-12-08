@@ -1,0 +1,38 @@
+name: Echo CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository with pinned upstream submodule
+        uses: actions/checkout@v4
+        with:
+          submodules: true
+
+      - name: Install Vite+ (vp)
+        run: |
+          curl -fsSL https://vite.plus | bash
+          echo "$HOME/.vite-plus/bin" >> "$GITHUB_PATH"
+
+      - name: Check branding & trademark hygiene (G12)
+        run: node scripts/check-branding.ts
+
+      - name: Apply Echo overlay and install workspace
+        run: node scripts/overlay.ts apply
+
+      - name: Verify overlay patch budget & boundary
+        run: node scripts/overlay.ts check
+
+      - name: Typecheck Echo packages, web, and server
+        run: node scripts/run-in-build.ts tc
+
+      - name: Run Echo unit, invariant, scenario, and sandbox tests
+        run: node scripts/run-in-build.ts test
+
+      - name: Run synthetic orchestrator evals
+        run: node evals/run-evals.ts

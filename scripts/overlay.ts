@@ -1,0 +1,344 @@
+import * as Crypto from "node:crypto";
+import * as Fs from "node:fs";
+import * as Path from "node:path";
+import * as Process from "node:process";
+import { execFileSync } from "node:child_process";
+
+interface CopySpec {
+  readonly from: string;
+  readonly to: string;
+}
+
+interface OverlayManifest {
+  readonly upstreamPin: string;
+  readonly upstreamCommit: string;
+  readonly buildDir: string;
+  readonly copies: ReadonlyArray<CopySpec>;
+  readonly patches: ReadonlyArray<string>;
+  readonly packageDependencies: Record<string, Record<string, string>>;
+  readonly lockfile: string;
+}
+
+const REPO_ROOT = Path.resolve(import.meta.dirname, "..");
+const UPSTREAM_DIR = Path.join(REPO_ROOT, "upstream", "t3code");
+const MANIFEST_PATH = Path.join(REPO_ROOT, "overlay", "manifest.json");
+
+function loadManifest(): OverlayManifest {
+  return JSON.parse(Fs.readFileSync(MANIFEST_PATH, "utf8")) as OverlayManifest;
+}
+
+function run(cmd: string, args: ReadonlyArray<string>, cwd: string): string {
+  return execFileSync(cmd, [...args], {
+    cwd,
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "pipe"],
+  }).trim();
+}
+
+function runInherit(cmd: string, args: ReadonlyArray<string>, cwd: string): void {
+  execFileSync(cmd, [...args], { cwd, stdio: "inherit" });
+}
+
+export function resolveVpBinary(): string {
+  const candidates =
+    Process.platform === "win32"
+      ? [
+          Path.join(Process.env.LOCALAPPDATA ?? "", "vite-plus", "bin", "vp.exe"),
+          Path.join(Process.env.USERPROFILE ?? "", ".vite-plus", "bin", "vp.exe"),
+          "vp.exe",
+          "vp",
+        ]
+      : [
+          Path.join(Process.env.HOME ?? "", ".vite-plus", "bin", "vp"),
+          Path.join(Process.env.HOME ?? "", ".local", "bin", "vp"),
+          "vp",
+        ];
+  for (const candidate of candidates) {
+    if (candidate.includes(Path.sep) && Fs.existsSync(candidate)) {
+      return candidate;
+    }
+  }
+  return "vp";
+}
+
+function isIgnoredEntry(name: string): boolean {
+  return (
+    name === "node_modules" ||
+    name === "dist" ||
+    name === ".vite-plus" ||
+    name === ".turbo" ||
+    name === ".DS_Store"
+  );
+}
+
+function copyRecursive(src: string, dest: string): void {
+  const stat = Fs.statSync(src);
+  if (stat.isDirectory()) {
+    Fs.mkdirSync(dest, { recursive: true });
+    for (const entry of Fs.readdirSync(src, { withFileTypes: true })) {
+      if (isIgnoredEntry(entry.name)) continue;
+      copyRecursive(Path.join(src, entry.name), Path.join(dest, entry.name));
+    }
+    return;
+  }
+  Fs.mkdirSync(Path.dirname(dest), { recursive: true });
+  Fs.copyFileSync(src, dest);
+}
+
+function hashFile(filePath: string): string {
+  return Crypto.createHash("sha256").update(Fs.readFileSync(filePath)).digest("hex");
+}
+
+function collectFiles(dir: string, base = dir): Array<string> {
+  if (!Fs.existsSync(dir)) return [];
+  const stat = Fs.statSync(dir);
+  if (!stat.isDirectory()) return [Path.relative(base, dir) || Path.basename(dir)];
+  const out: Array<string> = [];
+  for (const entry of Fs.readdirSync(dir, { withFileTypes: true })) {
+    if (isIgnoredEntry(entry.name)) continue;
+    const full = Path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      out.push(...collectFiles(full, base));
+    } else {
+      out.push(Path.relative(base, full));
+    }
+  }
+  return out.sort();
+}
+
+function ensureBuildWorktree(buildDir: string, commit: string, forceReset: boolean): void {
+  if (!Fs.existsSync(Path.join(UPSTREAM_DIR, ".git"))) {
+    throw new Error(
+      `Upstream submodule not initialized at ${UPSTREAM_DIR}. Run: git submodule update --init`,
+    );
+  }
+
+  if (forceReset && Fs.existsSync(buildDir)) {
+    try {
+      run("git", ["worktree", "remove", "--force", buildDir], UPSTREAM_DIR);
+    } catch {
+      Fs.rmSync(buildDir, { recursive: true, force: true });
+    }
+    try {
+      run("git", ["worktree", "prune"], UPSTREAM_DIR);
+    } catch {
+      // ignore prune error if no stale worktrees
+    }
+  }
+
+  if (!Fs.existsSync(buildDir)) {
+    Fs.mkdirSync(Path.dirname(buildDir), { recursive: true });
+    runInherit("git", ["worktree", "add", "--detach", buildDir, commit], UPSTREAM_DIR);
+  } else {
+    // Reset tracked files and remove untracked Echo copies except node_modules
+    runInherit("git", ["reset", "--hard", commit], buildDir);
+    runInherit(
+      "git",
+      ["clean", "-fdx", "-e", "node_modules", "-e", "apps/*/node_modules", "-e", "packages/*/node_modules"],
+      buildDir,
+    );
+  }
+}
+
+function applyDependencies(buildDir: string, manifest: OverlayManifest): void {
+  for (const [relPkg, deps] of Object.entries(manifest.packageDependencies)) {
+    const pkgPath = Path.join(buildDir, relPkg);
+    const pkg = JSON.parse(Fs.readFileSync(pkgPath, "utf8")) as {
+      dependencies?: Record<string, string>;
+    };
+    pkg.dependencies = pkg.dependencies ?? {};
+    for (const [depName, depVersion] of Object.entries(deps)) {
+      pkg.dependencies[depName] = depVersion;
+    }
+    // Sort dependencies alphabetically to keep diffs clean
+    pkg.dependencies = Object.fromEntries(
+      Object.entries(pkg.dependencies).sort(([a], [b]) => a.localeCompare(b)),
+    );
+    Fs.writeFileSync(pkgPath, `${JSON.stringify(pkg, null, 2)}\n`, "utf8");
+  }
+}
+
+function applyPatches(buildDir: string, manifest: OverlayManifest): void {
+  let totalChangedLines = 0;
+  if (manifest.patches.length > 8) {
+    throw new Error(`Patch budget exceeded: ${manifest.patches.length} > 8 patches`);
+  }
+  for (const relPatch of manifest.patches) {
+    const patchPath = Path.join(REPO_ROOT, relPatch);
+    const patchText = Fs.readFileSync(patchPath, "utf8");
+    for (const line of patchText.split(/\r?\n/u)) {
+      if ((line.startsWith("+") && !line.startsWith("+++")) || (line.startsWith("-") && !line.startsWith("---"))) {
+        totalChangedLines += 1;
+      }
+    }
+    try {
+      run("git", ["apply", "--whitespace=nowarn", patchPath], buildDir);
+    } catch (error) {
+      throw new Error(
+        `Failed to apply patch ${relPatch} against upstream ${manifest.upstreamPin} (${manifest.upstreamCommit}): ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      );
+    }
+  }
+  if (totalChangedLines > 120) {
+    throw new Error(`Patch budget exceeded: ${totalChangedLines} > 120 changed lines`);
+  }
+  console.log(
+    `[overlay] Applied ${manifest.patches.length} patches (${totalChangedLines}/120 lines budgeted).`,
+  );
+}
+
+function applyCopies(buildDir: string, manifest: OverlayManifest): void {
+  for (const copy of manifest.copies) {
+    const src = Path.join(REPO_ROOT, copy.from);
+    const dest = Path.join(buildDir, copy.to);
+    if (!Fs.existsSync(src)) {
+      throw new Error(`Overlay copy source missing: ${copy.from}`);
+    }
+    copyRecursive(src, dest);
+  }
+  console.log(`[overlay] Copied ${manifest.copies.length} overlay targets.`);
+}
+
+function installDependencies(buildDir: string, manifest: OverlayManifest, skipInstall: boolean): void {
+  if (skipInstall) {
+    console.log("[overlay] Skipping dependency install (--no-install).");
+    return;
+  }
+  const lockSrc = Path.join(REPO_ROOT, manifest.lockfile);
+  const lockDest = Path.join(buildDir, "pnpm-lock.yaml");
+  const vp = resolveVpBinary();
+
+  if (Fs.existsSync(lockSrc)) {
+    Fs.copyFileSync(lockSrc, lockDest);
+    console.log("[overlay] Installing dependencies with frozen overlay lockfile...");
+    try {
+      runInherit(vp, ["i", "--frozen-lockfile"], buildDir);
+      return;
+    } catch {
+      console.warn("[overlay] Frozen install failed; regenerating overlay lockfile...");
+    }
+  } else {
+    console.log("[overlay] Generating initial overlay lockfile with vp i...");
+  }
+
+  runInherit(vp, ["i", "--no-frozen-lockfile"], buildDir);
+  Fs.mkdirSync(Path.dirname(lockSrc), { recursive: true });
+  Fs.copyFileSync(lockDest, lockSrc);
+  console.log(`[overlay] Saved updated lockfile to ${manifest.lockfile}.`);
+}
+
+function checkOverlay(buildDir: string, manifest: OverlayManifest): void {
+  if (!Fs.existsSync(buildDir)) {
+    throw new Error(`Build tree does not exist at ${buildDir}. Run: npm run overlay:apply`);
+  }
+  const drifts: Array<string> = [];
+  for (const copy of manifest.copies) {
+    const src = Path.join(REPO_ROOT, copy.from);
+    const dest = Path.join(buildDir, copy.to);
+    if (!Fs.existsSync(dest)) {
+      drifts.push(`Missing in build tree: ${copy.to}`);
+      continue;
+    }
+    const stat = Fs.statSync(src);
+    if (!stat.isDirectory()) {
+      if (hashFile(src) !== hashFile(dest)) {
+        drifts.push(`File differs: ${copy.from} <-> ${copy.to}`);
+      }
+      continue;
+    }
+    const srcFiles = collectFiles(src);
+    for (const rel of srcFiles) {
+      const s = Path.join(src, rel);
+      const d = Path.join(dest, rel);
+      if (!Fs.existsSync(d)) {
+        drifts.push(`Missing file in build tree: ${Path.join(copy.to, rel)}`);
+      } else if (hashFile(s) !== hashFile(d)) {
+        drifts.push(`Drifted file: ${Path.join(copy.from, rel)} <-> ${Path.join(copy.to, rel)}`);
+      }
+    }
+  }
+  if (drifts.length > 0) {
+    console.error("[overlay] Build tree drifted from Echo sources:");
+    for (const drift of drifts) console.error(`  - ${drift}`);
+    Process.exit(1);
+  }
+  console.log("[overlay] Build tree matches Echo sources cleanly.");
+}
+
+function watchOverlay(buildDir: string, manifest: OverlayManifest): void {
+  if (!Fs.existsSync(buildDir)) {
+    throw new Error(`Build tree missing at ${buildDir}. Run overlay apply first.`);
+  }
+  console.log("[overlay] Watching Echo sources and mirroring edits into build tree...");
+  for (const copy of manifest.copies) {
+    const src = Path.join(REPO_ROOT, copy.from);
+    const dest = Path.join(buildDir, copy.to);
+    Fs.watch(src, { recursive: true }, (_event, filename) => {
+      if (!filename || isIgnoredEntry(filename)) return;
+      const srcFile = Fs.statSync(src).isDirectory() ? Path.join(src, filename) : src;
+      const destFile = Fs.statSync(src).isDirectory() ? Path.join(dest, filename) : dest;
+      if (Fs.existsSync(srcFile) && Fs.statSync(srcFile).isFile()) {
+        Fs.mkdirSync(Path.dirname(destFile), { recursive: true });
+        Fs.copyFileSync(srcFile, destFile);
+        console.log(`[overlay] Synced ${copy.from}/${filename}`);
+      }
+    });
+  }
+}
+
+function main(): void {
+  const args = Process.argv.slice(2);
+  const command = args[0] ?? "apply";
+  const skipInstall = args.includes("--no-install");
+  const forceReset = args.includes("--fresh") || command === "reset";
+  const manifest = loadManifest();
+  const buildDir = Path.join(REPO_ROOT, manifest.buildDir);
+
+  if (command === "reset") {
+    if (Fs.existsSync(buildDir)) {
+      try {
+        run("git", ["worktree", "remove", "--force", buildDir], UPSTREAM_DIR);
+      } catch {
+        Fs.rmSync(buildDir, { recursive: true, force: true });
+      }
+    }
+    console.log(`[overlay] Reset ${manifest.buildDir}.`);
+    return;
+  }
+
+  if (command === "check") {
+    checkOverlay(buildDir, manifest);
+    return;
+  }
+
+  if (command === "sync") {
+    if (!Fs.existsSync(buildDir)) {
+      throw new Error(`Build tree missing at ${buildDir}. Run overlay apply first.`);
+    }
+    applyCopies(buildDir, manifest);
+    return;
+  }
+
+  if (command === "watch") {
+    watchOverlay(buildDir, manifest);
+    return;
+  }
+
+  if (command === "apply") {
+    ensureBuildWorktree(buildDir, manifest.upstreamCommit, forceReset);
+    applyCopies(buildDir, manifest);
+    applyPatches(buildDir, manifest);
+    applyDependencies(buildDir, manifest);
+    installDependencies(buildDir, manifest, skipInstall);
+    console.log(`[overlay] Ready at ${buildDir}`);
+    return;
+  }
+
+  throw new Error(`Unknown overlay command: ${command}. Expected: apply | watch | check | reset`);
+}
+
+if (Process.argv[1] && Path.resolve(Process.argv[1]) === Path.resolve(import.meta.filename)) {
+  main();
+}

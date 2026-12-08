@@ -1,0 +1,28 @@
+diff --git a/apps/web/src/components/AppSidebarLayout.tsx b/apps/web/src/components/AppSidebarLayout.tsx
+--- a/apps/web/src/components/AppSidebarLayout.tsx
++++ b/apps/web/src/components/AppSidebarLayout.tsx
+@@ -41,7 +41,8 @@ import {
+ } from "../panelAnimations";
+ import { BackgroundThreadAnnouncer } from "./BackgroundThreadAnnouncer";
+ import { HistorySwipeNavigation } from "./HistorySwipeNavigation";
+-import ThreadSidebar from "./Sidebar";
++import { EchoSidebar } from "../echo/sidebar/EchoSidebar";
++import { OrchestratorPanel } from "../echo/orchestrator/OrchestratorPanel";
+ import { SidebarBrandWidthProbe } from "./sidebar/SidebarChrome";
+ import { isAppModalPage } from "./sidebar/mainAppLocation";
+ import type { SidebarRouteReveal } from "./sidebar/routeReveal";
+@@ -502,12 +503,13 @@ export function AppSidebarLayout({
+               }}
+               style={windowControlsInsetStyle}
+             >
+-              <ThreadSidebar routeReveal={sidebarRouteReveal} />
++              <EchoSidebar routeReveal={sidebarRouteReveal} />
+               <SidebarRail onDoubleClick={resetSidebarWidth} />
+             </Sidebar>
+           </>
+         ) : null}
+         {children}
++        <OrchestratorPanel />
+         <BackgroundThreadAnnouncer />
+         <SidebarControl showSidebar={showSidebar} />
+         {isElectron ? <HistorySwipeNavigation /> : null}

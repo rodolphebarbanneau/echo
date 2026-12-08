@@ -1,0 +1,25 @@
+diff --git a/apps/web/src/AppRoot.tsx b/apps/web/src/AppRoot.tsx
+--- a/apps/web/src/AppRoot.tsx
++++ b/apps/web/src/AppRoot.tsx
+@@ -5,14 +5,17 @@ import { QuitHoldOverlay } from "./components/QuitHoldOverlay";
+ import { I18nProvider } from "./i18n/I18nProvider";
+ import { AppAtomRegistryProvider } from "./rpc/atomRegistry";
+ import type { AppRouter } from "./router";
++import { EchoProvider } from "./echo/EchoProvider";
+ 
+ // Keep webviews outside the router but inside its atom registry so route changes preserve them.
+ export function AppRoot({ router }: { readonly router: AppRouter }) {
+   return (
+     <I18nProvider>
+       <AppAtomRegistryProvider>
+-        <RouterProvider router={router} />
+-        <ElectronBrowserHost />
+-        <QuitHoldOverlay />
++        <EchoProvider>
++          <RouterProvider router={router} />
++          <ElectronBrowserHost />
++          <QuitHoldOverlay />
++        </EchoProvider>
+       </AppAtomRegistryProvider>
+     </I18nProvider>
+   );

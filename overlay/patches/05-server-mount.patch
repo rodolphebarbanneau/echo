@@ -1,0 +1,19 @@
+diff --git a/apps/server/src/server.ts b/apps/server/src/server.ts
+--- a/apps/server/src/server.ts
++++ b/apps/server/src/server.ts
+@@ -269,6 +269,7 @@ import {
+   readTailscaleStatus,
+ } from "@t3tools/tailscale";
+ import * as ServerActivation from "./serverActivation.ts";
++import * as EchoRoutes from "./echo/echoRoutes.ts";
+ 
+ // Escaped MCP handoff provenance can exceed find-my-way's 100-character segment default.
+ const HTTP_ROUTER_CONFIG = {
+@@ -946,6 +947,7 @@ const layerMakeRoutes = Layer.mergeAll(
+     ServerHttp.layerStaticAndDevRoute,
+     Ws.layer,
+     speechStreamRouteLayer,
++    EchoRoutes.layer,
+   ),
+   McpGatewayHttp.layer.pipe(
+     Layer.provide(

@@ -1,0 +1,21 @@
+{
+  "description": "Default recommended ProjectPolicy for an Echo project.",
+  "handleSmallThings": true,
+  "reviewEnabled": true,
+  "reviewMaxRounds": 3,
+  "landingMode": "ask",
+  "landingBranches": [],
+  "protectedBranches": ["main", "master", "release/*"],
+  "threadRuntimeMode": "auto",
+  "orchestratorProfile": {
+    "provider": "claude",
+    "model": "claude-sonnet-4-6",
+    "effort": "medium"
+  },
+  "budgets": {
+    "orchestratorRunsPerHour": 12,
+    "orchestratorRunsPerDay": 150,
+    "autoFollowUpsWithoutProgress": 3,
+    "toolCallsPerWake": 40
+  }
+}

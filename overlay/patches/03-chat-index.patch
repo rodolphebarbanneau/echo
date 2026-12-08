@@ -1,0 +1,22 @@
+diff --git a/apps/web/src/routes/_chat.index.tsx b/apps/web/src/routes/_chat.index.tsx
+--- a/apps/web/src/routes/_chat.index.tsx
++++ b/apps/web/src/routes/_chat.index.tsx
+@@ -1,7 +1,7 @@
+ import { workspaceAreaProps } from "../lib/workspaceFocus";
+ import { RefreshIcon } from "~/components/ui/refresh-icon";
+ import { scopeProjectRef } from "@t3tools/client-runtime/environment";
+-import { createFileRoute, useRouter } from "@tanstack/react-router";
++import { Navigate, createFileRoute, useRouter } from "@tanstack/react-router";
+ import { T, useGT } from "gt-react";
+ import { useEffect, useEffectEvent, useRef, useState } from "react";
+ 
+@@ -31,7 +31,8 @@ function ChatIndexRouteView() {
+     if (environments.length === 0) return <HostedEmptyState />;
+   }
+ 
+-  return <IndexDraftLanding />;
++  const forceDraftLanding = typeof window !== "undefined" && window.location.search.includes("draft=1");
++  return forceDraftLanding ? <IndexDraftLanding /> : <Navigate to="/echo" replace />;
+ }
+ 
+ function IndexDraftLanding() {

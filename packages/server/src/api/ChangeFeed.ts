@@ -1,0 +1,55 @@
+import type { EchoDeltaEntity, EchoSnapshot, EchoSyncEvent } from "@echo/contracts";
+
+export type ChangeFeedListener = (event: EchoSyncEvent) => void;
+
+interface StoredDelta {
+  readonly revision: number;
+  readonly changes: ReadonlyArray<EchoDeltaEntity>;
+}
+
+const MAX_RETAINED_DELTAS = 500;
+
+export class ChangeFeed {
+  private readonly deltas: Array<StoredDelta> = [];
+  private readonly listeners = new Set<ChangeFeedListener>();
+
+  publish(revision: number, changes: ReadonlyArray<EchoDeltaEntity>): void {
+    if (changes.length === 0) return;
+    this.deltas.push({ revision, changes });
+    if (this.deltas.length > MAX_RETAINED_DELTAS) {
+      this.deltas.splice(0, this.deltas.length - MAX_RETAINED_DELTAS);
+    }
+    const event: EchoSyncEvent = { type: "delta", revision, changes };
+    for (const listener of this.listeners) {
+      listener(event);
+    }
+  }
+
+  getDeltasSince(since: number): ReadonlyArray<StoredDelta> | null {
+    if (this.deltas.length === 0) return [];
+    const oldest = this.deltas[0]!;
+    if (since < oldest.revision - 1) {
+      return null;
+    }
+    return this.deltas.filter((d) => d.revision > since);
+  }
+
+  subscribe(
+    since: number | undefined,
+    getSnapshot: () => EchoSnapshot,
+    listener: ChangeFeedListener,
+  ): () => void {
+    const missed = since === undefined ? null : this.getDeltasSince(since);
+    if (missed === null) {
+      listener({ type: "snapshot", snapshot: getSnapshot() });
+    } else {
+      for (const delta of missed) {
+        listener({ type: "delta", revision: delta.revision, changes: delta.changes });
+      }
+    }
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+}

@@ -1,0 +1,92 @@
+import type {
+  Action,
+  EchoProject,
+  EnvironmentId,
+  FleetEnvironment,
+  Goal,
+  GoalCheck,
+  ThreadId,
+  WidgetSize,
+} from "@echo/contracts";
+
+export interface WidgetThreadSummary {
+  readonly environmentId: EnvironmentId;
+  readonly threadId: ThreadId;
+  readonly title: string;
+  readonly status: string;
+  readonly updatedAt: string;
+}
+
+export interface WidgetPullRequestSummary {
+  readonly repository: string;
+  readonly number: number;
+  readonly title: string;
+  readonly state: string;
+  readonly checksState: string;
+  readonly url: string;
+  readonly updatedAt: string;
+}
+
+export interface WidgetIssueSummary {
+  readonly key: string;
+  readonly title: string;
+  readonly state: string;
+  readonly url: string;
+}
+
+export interface WidgetUsageSummary {
+  readonly provider: string;
+  readonly label: string;
+  readonly sessionPercent: number;
+  readonly resetsAt: string | null;
+}
+
+export interface WidgetT3ReadContext {
+  readonly threads: (filter?: { readonly status?: string }) => Promise<ReadonlyArray<WidgetThreadSummary>>;
+  readonly pullRequests: (filter?: { readonly state?: "open" | "closed" | "merged" }) => Promise<ReadonlyArray<WidgetPullRequestSummary>>;
+  readonly issues: (filter?: { readonly state?: "open" | "closed" }) => Promise<ReadonlyArray<WidgetIssueSummary>>;
+  readonly usage: () => Promise<ReadonlyArray<WidgetUsageSummary>>;
+  readonly environments: () => Promise<ReadonlyArray<FleetEnvironment>>;
+}
+
+export interface WidgetEchoReadContext {
+  readonly projects: () => Promise<ReadonlyArray<EchoProject>>;
+  readonly goals: () => Promise<ReadonlyArray<Goal>>;
+  readonly checks: () => Promise<ReadonlyArray<GoalCheck>>;
+  readonly actions: (filter?: { readonly status?: Action["status"] }) => Promise<ReadonlyArray<Action>>;
+}
+
+export interface WidgetHttpContext {
+  readonly get: (url: string, headers?: Record<string, string>) => Promise<{
+    readonly status: number;
+    readonly text: string;
+    readonly json: () => unknown;
+  }>;
+}
+
+export interface WidgetMcpContext {
+  readonly call: (server: string, tool: string, args?: Record<string, unknown>) => Promise<unknown>;
+}
+
+export interface WidgetExecContext {
+  readonly run: (command: string, args: ReadonlyArray<string>) => Promise<{
+    readonly exitCode: number;
+    readonly stdout: string;
+    readonly stderr: string;
+  }>;
+}
+
+export interface WidgetContext<TConfig = Record<string, unknown>> {
+  readonly config: TConfig;
+  readonly now: string;
+  readonly t3?: WidgetT3ReadContext;
+  readonly echo?: WidgetEchoReadContext;
+  readonly http?: WidgetHttpContext;
+  readonly mcp?: WidgetMcpContext;
+  readonly exec?: WidgetExecContext;
+}
+
+export interface WidgetRenderOptions<TConfig = Record<string, unknown>> {
+  readonly size: WidgetSize;
+  readonly config: TConfig;
+}
