@@ -67,6 +67,12 @@ interface CdpPage {
   readonly goto: (url: string, waitMs?: number) => Promise<void>;
   readonly eval: <T = unknown>(expression: string) => Promise<T>;
   readonly waitFor: (expression: string, timeoutMs?: number) => Promise<boolean>;
+  readonly mouse: (
+    type: "mousePressed" | "mouseMoved" | "mouseReleased",
+    x: number,
+    y: number,
+    options?: { readonly button?: "left" | "none"; readonly buttons?: number; readonly clickCount?: number },
+  ) => Promise<void>;
   readonly resize: (width: number, height: number, mobile?: boolean) => Promise<void>;
   readonly setColorScheme: (scheme: "dark" | "light") => Promise<void>;
   readonly shot: (name: string) => Promise<void>;
@@ -215,6 +221,17 @@ async function openBrowser(width = 1440, height = 900): Promise<CdpPage> {
       }
       return false;
     },
+    async mouse(type, x, y, options = {}) {
+      await send("Input.dispatchMouseEvent", {
+        type,
+        x: Math.round(x),
+        y: Math.round(y),
+        button: options.button ?? (type === "mouseMoved" ? "none" : "left"),
+        buttons: options.buttons ?? (type === "mouseReleased" ? 0 : 1),
+        clickCount: options.clickCount ?? (type === "mouseMoved" ? 0 : 1),
+        pointerType: "mouse",
+      });
+    },
     async resize(w, h, mobile = false) {
       await send("Emulation.setDeviceMetricsOverride", {
         width: w,
@@ -313,7 +330,13 @@ async function main(): Promise<void> {
     // 1. Pairing screen branding check
     await page.goto(baseUrl, 1500);
     const pairReady = await page.waitFor(`document.body.innerText.includes("Pair with this environment")`);
-    assert(pairReady, "Pairing screen did not render");
+    if (!pairReady) {
+      const url = await page.eval<string>("location.href");
+      const text = await page.eval<string>("document.body.innerText.slice(0, 500)");
+      throw new Error(
+        `E2E ASSERTION FAILED: Pairing screen did not render (url=${url}, text=${JSON.stringify(text)}, consoleErrors=${JSON.stringify(page.consoleErrors)})`,
+      );
+    }
     const pairText = await page.eval<string>("document.body.innerText");
     const pairTitle = await page.eval<string>("document.title");
     assert(pairTitle.startsWith("Echo"), `Expected Echo page title, got: ${pairTitle}`);
@@ -367,6 +390,14 @@ async function main(): Promise<void> {
       cornerInAside: boolean;
       cornerRight: number | null;
       hasBriefOverflow: boolean;
+      headerIconOnly: boolean;
+      orchModeHidden: boolean;
+      headerStylesMatch: boolean;
+      orchResizeMax: number;
+      resizeUsesSidebarBorder: boolean;
+      cornerUsesAccountAvatar: boolean;
+      orchUsesBrainAndScopeBadge: boolean;
+      briefMatchesMockup: boolean;
     }>(`(() => {
       const aside = document.querySelector('aside[aria-label="Orchestrator"]');
       const rect = aside?.getBoundingClientRect();
@@ -374,6 +405,52 @@ async function main(): Promise<void> {
       const cornerBtn = document.querySelector('button[aria-label="Settings and environments"]');
       const cornerRect = cornerBtn?.getBoundingClientRect();
       const hasBriefOverflow = Boolean(document.querySelector('button[aria-label="Options for Brief"]'));
+      const addWidgetBtn = document.querySelector('button[aria-label="Add a widget"]');
+      const editBoardBtn = document.querySelector('button[aria-label="Edit the board"]');
+      const boardHeader = addWidgetBtn?.closest('header');
+      const orchHeader = aside?.querySelector('header');
+      const headerText = boardHeader?.innerText ?? '';
+      const headerIconOnly = Boolean(
+        addWidgetBtn &&
+        editBoardBtn &&
+        (addWidgetBtn.textContent?.trim() ?? '') === '' &&
+        (editBoardBtn.textContent?.trim() ?? '') === '' &&
+        !headerText.includes('Add widget') &&
+        !headerText.includes('All widgets')
+      );
+      const modeBlocks = Array.from(aside?.querySelectorAll('[data-resting-block="mode"], [data-resting-controls-overflow]') ?? []);
+      const orchModeHidden = modeBlocks.every((el) => getComputedStyle(el).display === 'none');
+      const boardBg = boardHeader ? getComputedStyle(boardHeader).backgroundColor : '';
+      const orchBg = orchHeader ? getComputedStyle(orchHeader).backgroundColor : '';
+      const boardH = boardHeader ? Math.round(boardHeader.getBoundingClientRect().height) : 0;
+      const orchH = orchHeader ? Math.round(orchHeader.getBoundingClientRect().height) : 0;
+      const headerStylesMatch = Boolean(
+        boardHeader &&
+        orchHeader &&
+        Math.abs(boardH - orchH) <= 1 &&
+        (orchBg === boardBg || (boardBg === 'rgba(0, 0, 0, 0)' && orchBg === getComputedStyle(document.body).backgroundColor))
+      );
+      const resizeSep = aside?.querySelector('[role="separator"][aria-label="Resize orchestrator panel"]');
+      const orchResizeMax = Number(resizeSep?.getAttribute('aria-valuemax') ?? 0);
+      const resizeBar = resizeSep?.firstElementChild;
+      const resizeUsesSidebarBorder = Boolean(resizeBar && resizeBar.className.includes('bg-sidebar-border') && !resizeBar.className.includes('bg-primary'));
+      const cornerAvatar = cornerBtn?.querySelector('[data-echo-account-avatar]');
+      const cornerIdenticonRects = cornerAvatar?.querySelectorAll('svg rect').length ?? 0;
+      const cornerHasEchoLogo = Boolean(cornerBtn?.querySelector('circle[r="18"]'));
+      const cornerUsesAccountAvatar = Boolean(cornerAvatar && cornerIdenticonRects >= 8 && !cornerHasEchoLogo);
+      const orchScopeBadge = aside?.querySelector('[data-echo-orch-scope="all"]');
+      const orchUsesBrainAndScopeBadge = Boolean(
+        orchHeader &&
+        orchHeader.textContent?.includes('Orchestrator') &&
+        !orchHeader.textContent?.includes('All projects') &&
+        orchScopeBadge?.textContent?.trim() === 'All' &&
+        !aside?.querySelector('circle[r="18"]')
+      );
+      const mainText = document.querySelector('main')?.innerText ?? '';
+      const briefMatchesMockup =
+        mainText.includes('Nothing waits on you.') &&
+        mainText.includes('Ask for something new') &&
+        !mainText.includes('Ask Echo something');
       return {
         overflowX: document.documentElement.scrollWidth > window.innerWidth,
         hasAside: Boolean(aside),
@@ -382,6 +459,14 @@ async function main(): Promise<void> {
         cornerInAside: Boolean(aside && cornerBtn && aside.contains(cornerBtn)),
         cornerRight: cornerRect ? Math.round(cornerRect.right) : null,
         hasBriefOverflow,
+        headerIconOnly,
+        orchModeHidden,
+        headerStylesMatch,
+        orchResizeMax,
+        resizeUsesSidebarBorder,
+        cornerUsesAccountAvatar,
+        orchUsesBrainAndScopeBadge,
+        briefMatchesMockup,
       };
     })()`);
     assert(!homeGeom.overflowX, "Home 1440px has horizontal overflow");
@@ -396,7 +481,67 @@ async function main(): Promise<void> {
       `Echo corner menu must sit at far top-right inside Orchestrator header (got cornerInAside=${homeGeom.cornerInAside}, right=${homeGeom.cornerRight})`,
     );
     assert(!homeGeom.hasBriefOverflow, "Stray floating '...' menu button still present on Brief widget");
-    console.log("[e2e] PASS 3/10: Desktop 3-column geometry, real T3 Orchestrator composer & far-top-right corner menu verified.");
+    assert(homeGeom.headerIconOnly, "Board header must use icon-only Add a widget / Edit the board buttons");
+    assert(homeGeom.orchModeHidden, "Orchestrator composer still exposes the T3 Permissions mode switcher!");
+    assert(homeGeom.headerStylesMatch, "Orchestrator header surface/height does not match Board header!");
+    assert(homeGeom.orchResizeMax >= 1000, `Orchestrator resize max too restrictive (${homeGeom.orchResizeMax} < 1000)`);
+    assert(homeGeom.resizeUsesSidebarBorder, "Orchestrator resize handle must match left SidebarRail (bg-sidebar-border, not bg-primary)!");
+    assert(homeGeom.cornerUsesAccountAvatar, "Top-right menu trigger must render a deterministic environment identicon avatar instead of the Echo logo!");
+    assert(homeGeom.orchUsesBrainAndScopeBadge, "Standalone Orchestrator must use BrainIcon + 'Orchestrator' + 'All' scope badge (no Echo logo or 'All projects' text)!");
+    assert(homeGeom.briefMatchesMockup, "Brief widget must match mockup ('Nothing waits on you.' + 'Ask for something new', not 'Ask Echo something')!");
+
+    // Open the top-right account/workspace avatar menu and capture it for visual inspection
+    await page.eval(`document.querySelector('button[aria-label="Settings and environments"]')?.click()`);
+    const cornerMenuReady = await page.waitFor(
+      `Boolean(document.querySelector('[data-slot="menu-popup"] [data-echo-account-avatar]')) && (document.querySelector('[data-slot="menu-popup"]')?.textContent ?? '').includes('Connected')`,
+      5_000,
+    );
+    assert(cornerMenuReady, "Top-right account avatar menu did not render workspace avatar + status");
+    await sleep(200);
+    await page.shot("e2e-03b-corner-avatar-menu");
+    await page.eval(`document.querySelector('button[aria-label="Settings and environments"]')?.click()`);
+    await page.waitFor(`!document.querySelector('[data-slot="menu-popup"]')`, 3_000);
+    await sleep(150);
+
+    // Verify Orchestrator panel resizes smoothly wider than old 640px cap via pointer drag, then double-click resets
+    const resizeSepBox = await page.eval<{ x: number; y: number } | null>(`(() => {
+      const sep = document.querySelector('[role="separator"][aria-label="Resize orchestrator panel"]');
+      if (!sep) return null;
+      const r = sep.getBoundingClientRect();
+      return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+    })()`);
+    assert(resizeSepBox !== null, "Orchestrator resize handle not found");
+    await page.mouse("mousePressed", resizeSepBox.x, resizeSepBox.y, { button: "left", buttons: 1, clickCount: 1 });
+    await page.mouse("mouseMoved", resizeSepBox.x - 360, resizeSepBox.y, { button: "left", buttons: 1 });
+    await page.mouse("mouseReleased", resizeSepBox.x - 360, resizeSepBox.y, { button: "left", buttons: 0, clickCount: 1 });
+    await sleep(200);
+    const resizedWidth = await page.eval<number>(
+      `Math.round(document.querySelector('aside[aria-label="Orchestrator"]')?.getBoundingClientRect().width ?? 0)`,
+    );
+    assert(resizedWidth >= 700, `Orchestrator did not resize wider than old 640px cap (got ${resizedWidth}px)`);
+    await page.eval(`document.querySelector('[role="separator"][aria-label="Resize orchestrator panel"]')?.dispatchEvent(new MouseEvent('dblclick', { bubbles: true }))`);
+    await sleep(200);
+
+    // Also verify opening the Orchestrator Model Picker popover hides Permissions trigger
+    const orchPickerPermCheck = await page.eval<{ opened: boolean; permTriggerVisible: boolean }>(`(async () => {
+      const aside = document.querySelector('aside[aria-label="Orchestrator"]');
+      const trigger = aside?.querySelector('.group\\\\/model-trigger, button[aria-haspopup="dialog"]');
+      if (!trigger) return { opened: false, permTriggerVisible: false };
+      trigger.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, button: 0 }));
+      trigger.click();
+      await new Promise((r) => setTimeout(r, 350));
+      const popups = Array.from(document.querySelectorAll('[data-slot="popover-popup"]'));
+      const permTriggers = Array.from(document.querySelectorAll('[data-composer-permissions-trigger]'));
+      const permTriggerVisible = permTriggers.some((el) => getComputedStyle(el).display !== 'none' && el.getBoundingClientRect().height > 0);
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+      await new Promise((r) => setTimeout(r, 200));
+      return { opened: popups.length > 0, permTriggerVisible };
+    })()`);
+    assert(
+      !orchPickerPermCheck.permTriggerVisible,
+      "Orchestrator Model Picker popover still exposes a visible Permissions trigger!",
+    );
+    console.log("[e2e] PASS 3/10: Desktop 3-column geometry, icon-only header, locked Orchestrator permissions & far-top-right corner menu verified.");
 
     // 4. Global keyboard shortcuts (?) work on Home Board
     await page.eval(`window.dispatchEvent(new KeyboardEvent('keydown', { key: '?', bubbles: true }))`);
@@ -498,16 +643,27 @@ async function main(): Promise<void> {
     assert(seeded.exportHasZip && seeded.exportHasJson, "Widget export missing ZIP or JSON bundle");
     assert(seeded.importPreviewOk, "Widget JSON import preview failed");
 
-    // Verify Home Board shows Loftline under Projects, pairs Wide widgets in 2 cols, and gives Orchestrator composer full rail width
+    // Verify Home Board shows unified sidebar (NO separate Projects section; idle Loftline under Idle),
+    // pairs Wide widgets in 2 cols, gives Orchestrator composer full rail width, uses prompt-first Add a widget dialog,
+    // and supports distortion-free Board Edit Mode pointer DnD!
     await page.goto(`${baseUrl}/echo`, 1400);
     await page.shot("e2e-03-home-populated");
     const homePopInfo = await page.eval<{
       hasLoftline: boolean;
       hasRoboticEchoProjectLabel: boolean;
+      hasSeparateProjectsHeader: boolean;
+      loftlineUnderIdle: boolean;
       twoColPairOk: boolean;
       composerWidth: number;
     }>(`(() => {
       const text = document.body.innerText;
+      const sidebar = document.querySelector('[data-app-sidebar]');
+      const sidebarText = sidebar?.innerText ?? '';
+      const sidebarButtons = Array.from(sidebar?.querySelectorAll('button') ?? []);
+      const hasSeparateProjectsHeader = sidebarButtons.some((b) => /^Projects\s*\d*$/i.test(b.textContent?.trim() ?? ''));
+      const idleIdx = sidebarText.indexOf('Idle');
+      const loftlineIdx = sidebarText.indexOf('Loftline');
+      const loftlineUnderIdle = idleIdx >= 0 && loftlineIdx > idleIdx;
       const headings = Array.from(document.querySelectorAll('h2, h3, span, div')).filter(
         (el) => el.children.length === 0 && (el.textContent?.trim() === 'In progress' || el.textContent?.trim() === 'Landed')
       );
@@ -520,14 +676,203 @@ async function main(): Promise<void> {
       return {
         hasLoftline: text.includes('Loftline'),
         hasRoboticEchoProjectLabel: text.includes('Echo project'),
+        hasSeparateProjectsHeader,
+        loftlineUnderIdle,
         twoColPairOk,
         composerWidth: orchComposer ? Math.round(orchComposer.width) : 0,
       };
     })()`);
     assert(homePopInfo.hasLoftline, "Populated Home missing Loftline project");
     assert(!homePopInfo.hasRoboticEchoProjectLabel, "Sidebar still displays robotic 'Echo project' subtitle");
+    assert(!homePopInfo.hasSeparateProjectsHeader, "Home sidebar still has a separate 'Projects' fold header!");
+    assert(homePopInfo.loftlineUnderIdle, "Idle Loftline project did not appear under 'Idle' in unified Home sidebar");
     assert(homePopInfo.twoColPairOk, "Home Board Wide widgets ('In progress' & 'Landed') did not pair side-by-side in 2 columns at 1440px");
     assert(homePopInfo.composerWidth >= 330, `Orchestrator composer was overly squeezed (${homePopInfo.composerWidth}px < 330px)`);
+
+    // Open Add a widget dialog -> verify prompt-first "Build a new widget" and ZERO starter templates
+    await page.eval(`document.querySelector('button[aria-label="Add a widget"]')?.click()`);
+    const addDialogReady = await page.waitFor(
+      `document.body.innerText.includes('Build a new widget') && document.body.innerText.includes('Build it')`,
+      5_000,
+    );
+    assert(addDialogReady, "Add a widget dialog missing prompt-first 'Build a new widget' bar");
+    await sleep(250);
+    await page.shot("e2e-03b-add-widget-dialog");
+    const addDialogCheck = await page.eval<{ hasBannedTemplates: boolean; hasSections: boolean }>(`(() => {
+      const popup = document.querySelector('[data-slot="dialog-popup"]')?.innerText ?? document.body.innerText;
+      const banned = ['Live Status', 'Pull Request Tracker', 'Action Queue', 'Blank SDK', 'Starter template'];
+      return {
+        hasBannedTemplates: banned.some((t) => popup.includes(t)),
+        hasSections: popup.includes('Built into Echo') && popup.includes('Built for you') && popup.includes('Build it'),
+      };
+    })()`);
+    assert(!addDialogCheck.hasBannedTemplates, "Add a widget dialog still shows banned starter templates!");
+    assert(addDialogCheck.hasSections, "Add a widget dialog missing expected Built into Echo / Built for you / Build it UI");
+    await page.eval(`Array.from(document.querySelectorAll('[data-slot="dialog-popup"] button')).find((b) => b.textContent?.trim() === 'Close')?.click()`);
+    const addDialogClosed = await page.waitFor(`!document.querySelector('[data-slot="dialog-popup"]')`, 5_000);
+    assert(addDialogClosed, "Add a widget dialog did not close when clicking Close");
+    await sleep(250);
+
+    // Enter Board Edit Mode -> test real pointer DnD (ZERO scaleX/scaleY squishing, ZERO clipping, persisted reorder!)
+    await page.eval(`document.querySelector('button[aria-label="Edit the board"]')?.click()`);
+    const editReady = await page.waitFor(
+      `Boolean(Array.from(document.querySelectorAll('header button')).find((b) => b.textContent?.trim() === 'Done'))`,
+      5_000,
+    );
+    assert(editReady, "Board Edit mode did not activate");
+    await sleep(250);
+    await page.shot("e2e-03b2-board-edit-rest");
+
+    const dragCoords = await page.eval<{
+      fromX: number;
+      fromY: number;
+      toX: number;
+      toY: number;
+      beforeOrder: Array<string>;
+    } | null>(`(() => {
+      const tiles = Array.from(document.querySelectorAll('[data-board-grid] > article'));
+      const titles = tiles.map((t) => t.querySelector('h2')?.textContent?.trim() ?? 'Brief');
+      const landedTile = tiles.find((t) => t.querySelector('h2')?.textContent?.trim() === 'Landed');
+      const inProgTile = tiles.find((t) => t.querySelector('h2')?.textContent?.trim() === 'In progress');
+      if (!landedTile || !inProgTile) return null;
+      landedTile.scrollIntoView({ block: 'center' });
+      const r1 = landedTile.getBoundingClientRect();
+      const r2 = inProgTile.getBoundingClientRect();
+      return {
+        fromX: r1.left + r1.width * 0.5,
+        fromY: r1.top + Math.min(40, r1.height * 0.5),
+        toX: r2.left + r2.width * 0.45,
+        toY: r2.top + Math.min(40, r2.height * 0.5),
+        beforeOrder: titles,
+      };
+    })()`);
+    assert(dragCoords !== null, "Could not locate Landed / In progress tiles for DnD test");
+    await page.mouse("mousePressed", dragCoords.fromX, dragCoords.fromY, { button: "left", buttons: 1, clickCount: 1 });
+    for (let step = 1; step <= 10; step++) {
+      const t = step / 10;
+      const mx = dragCoords.fromX + (dragCoords.toX - dragCoords.fromX) * t;
+      const my = dragCoords.fromY + (dragCoords.toY - dragCoords.fromY) * t;
+      await page.mouse("mouseMoved", mx, my, { button: "left", buttons: 1 });
+      await sleep(30);
+    }
+    await sleep(200);
+    await page.shot("e2e-03c-board-dnd-mid");
+    const midDragCheck = await page.eval<{
+      overflowX: boolean;
+      hasScaledTile: boolean;
+      clippedTiles: Array<string>;
+      hasFullWidgetOverlay: boolean;
+      overlayWidth: number;
+      renameInputWidth: number;
+    }>(`(() => {
+      const tiles = Array.from(document.querySelectorAll('[data-board-grid] > article'));
+      const clippedTiles = [];
+      let hasScaledTile = false;
+      for (const tile of tiles) {
+        const tf = getComputedStyle(tile).transform;
+        if (tf && tf !== 'none') {
+          const m = tf.match(/matrix\\(([^)]+)\\)/);
+          if (m) {
+            const parts = m[1].split(',').map((s) => Number(s.trim()));
+            if (Math.abs((parts[0] ?? 1) - 1) > 0.02 || Math.abs((parts[3] ?? 1) - 1) > 0.02) {
+              hasScaledTile = true;
+            }
+          }
+        }
+        const r = tile.getBoundingClientRect();
+        if (r.left < -4 || r.right > window.innerWidth + 4) {
+          clippedTiles.push(tile.querySelector('h2')?.textContent?.trim() ?? 'tile');
+        }
+      }
+      const overlayEl = document.querySelector('[data-drag-overlay-widget]');
+      const overlayRect = overlayEl?.getBoundingClientRect();
+      const overlayText = overlayEl?.textContent ?? '';
+      const hasFullWidgetOverlay = Boolean(
+        overlayEl &&
+        overlayRect &&
+        overlayRect.width >= 200 &&
+        overlayRect.height >= 70 &&
+        overlayText.includes('Landed') &&
+        overlayText.includes('Nothing landed yet.')
+      );
+      const renameWrap = document.querySelector('[data-board-rename-input]');
+      const renameInputWidth = renameWrap ? Math.round(renameWrap.getBoundingClientRect().width) : 999;
+      return {
+        overflowX: document.documentElement.scrollWidth > window.innerWidth,
+        hasScaledTile,
+        clippedTiles,
+        hasFullWidgetOverlay,
+        overlayWidth: overlayRect ? Math.round(overlayRect.width) : 0,
+        renameInputWidth,
+      };
+    })()`);
+    assert(!midDragCheck.overflowX, "Board edit mid-drag triggered horizontal overflow!");
+    assert(!midDragCheck.hasScaledTile, "Board edit mid-drag applied scaleX/scaleY distortion to a tile!");
+    assert(
+      midDragCheck.clippedTiles.length === 0,
+      `Board edit mid-drag clipped tiles off-screen: ${midDragCheck.clippedTiles.join(", ")}`,
+    );
+    assert(
+      midDragCheck.hasFullWidgetOverlay,
+      `Board DnD DragOverlay must render the actual full widget card (got ${JSON.stringify(midDragCheck)})`,
+    );
+    assert(
+      midDragCheck.renameInputWidth > 0 && midDragCheck.renameInputWidth < 115,
+      `Board tab rename input must auto-fit 'Board' instead of fixed w-36 (got width=${midDragCheck.renameInputWidth}px)`,
+    );
+
+    await page.mouse("mouseReleased", dragCoords.toX, dragCoords.toY, { button: "left", buttons: 0, clickCount: 1 });
+    await sleep(450);
+    await page.shot("e2e-03d-board-dnd-after");
+    await page.eval(`Array.from(document.querySelectorAll('header button')).find((b) => b.textContent?.trim() === 'Done')?.click()`);
+    await sleep(450);
+
+    const afterOrder = await page.eval<Array<string>>(
+      `Array.from(document.querySelectorAll('[data-board-grid] > article')).map((t) => t.querySelector('h2')?.textContent?.trim() ?? 'Brief')`,
+    );
+    const landedIdxAfter = afterOrder.indexOf("Landed");
+    const inProgIdxAfter = afterOrder.indexOf("In progress");
+    assert(
+      landedIdxAfter >= 0 && inProgIdxAfter >= 0 && landedIdxAfter < inProgIdxAfter,
+      `Board DnD did not reorder 'Landed' before 'In progress' (before=${JSON.stringify(dragCoords.beforeOrder)}, after=${JSON.stringify(afterOrder)})`,
+    );
+
+    // Open "Add a widget" dialog and verify its ScrollArea does not inherit rounded corners between header & footer
+    await page.eval(`document.querySelector('button[aria-label="Add a widget"]')?.click()`);
+    const galleryDialogReady = await page.waitFor(
+      `Boolean(document.querySelector('[data-slot="dialog-popup"] [data-slot="scroll-area-viewport"]'))`,
+      5_000,
+    );
+    assert(galleryDialogReady, "Add a widget dialog did not open");
+    await sleep(250);
+    await page.shot("e2e-03e-add-widget-dialog");
+    const addDialogRadii = await page.eval<{
+      rootTopRight: string;
+      rootBottomRight: string;
+      viewportTopRight: string;
+      viewportBottomRight: string;
+    }>(`(() => {
+      const vp = document.querySelector('[data-slot="dialog-popup"] [data-slot="scroll-area-viewport"]');
+      const root = vp?.parentElement;
+      const rs = root ? getComputedStyle(root) : null;
+      const vs = vp ? getComputedStyle(vp) : null;
+      return {
+        rootTopRight: rs?.borderTopRightRadius ?? '',
+        rootBottomRight: rs?.borderBottomRightRadius ?? '',
+        viewportTopRight: vs?.borderTopRightRadius ?? '',
+        viewportBottomRight: vs?.borderBottomRightRadius ?? '',
+      };
+    })()`);
+    assert(
+      addDialogRadii.rootTopRight === "0px" &&
+        addDialogRadii.rootBottomRight === "0px" &&
+        addDialogRadii.viewportTopRight === "0px" &&
+        addDialogRadii.viewportBottomRight === "0px",
+      `Add a widget dialog ScrollArea still inherits rounded corners: ${JSON.stringify(addDialogRadii)}`,
+    );
+    await page.eval(`Array.from(document.querySelectorAll('[data-slot="dialog-popup"] button')).find((b) => b.textContent?.trim() === 'Close')?.click()`);
+    await page.waitFor(`!document.querySelector('[data-slot="dialog-popup"]')`, 3_000);
+    await sleep(150);
 
     // Verify Project Board + Settings & rules tab
     await page.goto(`${baseUrl}/echo/projects/${seeded.projectId}/board`, 1400);
@@ -563,31 +908,500 @@ async function main(): Promise<void> {
     assert(goalText.includes("Run now"), "Goal page missing 'Run now' button");
     console.log("[e2e] PASS 6/10: Project, Goal, Check edit, Rules, and Board flows verified end-to-end.");
 
-    // 7. Widgets Library (/echo/widgets) + Widget Studio with real TypeScript SDK custom widget
-    await page.goto(`${baseUrl}/echo/widgets`, 1400);
-    await page.shot("e2e-07a-widgets-library");
-    const libText = await page.eval<string>("document.body.innerText");
-    assert(libText.includes("Widgets") && libText.includes("Release pulse") && libText.includes("By project"), "Widgets Library (/echo/widgets) missing expected widgets");
+    // 7. Dedicated Widget Builder Thread + Completed-Only Board Placement + Settings Overlay Widgets & Split Studio
+    const homeSettingsFile = Path.join(echoHome, "orchestrators", "home", ".claude", "settings.local.json");
+    assert(Fs.existsSync(homeSettingsFile), `Expected Home orchestrator settings at ${homeSettingsFile}`);
+    const homeClaudeSettings = JSON.parse(Fs.readFileSync(homeSettingsFile, "utf8")) as {
+      permissions?: {
+        disableBypassPermissionsMode?: string;
+        disableAutoMode?: string;
+        allow?: Array<string>;
+        deny?: Array<string>;
+      };
+    };
+    assert(
+      homeClaudeSettings.permissions?.disableBypassPermissionsMode === "disable" &&
+        homeClaudeSettings.permissions?.disableAutoMode === "disable",
+      `Home orchestrator .claude/settings.local.json missing locked bypass/auto mode disables: ${JSON.stringify(homeClaudeSettings)}`,
+    );
+    for (const deniedTool of ["Bash(*)", "Read(*)", "Grep(*)", "Edit(*)", "Write(*)"]) {
+      assert(
+        homeClaudeSettings.permissions?.deny?.includes(deniedTool),
+        `Home orchestrator .claude/settings.local.json missing deny rule for ${deniedTool}`,
+      );
+    }
 
-    await page.goto(`${baseUrl}/echo/widgets/${seeded.widgetSlug}`, 1500);
-    await page.shot("e2e-07-widget-studio");
-    const widgetText = await page.eval<string>("document.body.innerText");
-    assert(widgetText.includes("Release pulse"), "Widget Studio missing custom widget title");
-    assert(!widgetText.includes("needs_approval"), "Widget Studio leaked raw snake_case 'needs_approval'");
-    assert(!widgetText.includes("Boards"), "Widget Studio still shows plural 'Boards' breadcrumb");
-    assert(widgetText.includes("Add to board"), "Widget Studio missing 'Add to board' control");
-    // Verify 'Widgets' breadcrumb navigates cleanly back to /echo/widgets
+    const homeMcpFile = Path.join(echoHome, "orchestrators", "home", ".mcp.json");
+    assert(Fs.existsSync(homeMcpFile), `Expected Home .mcp.json at ${homeMcpFile}`);
+    const homeMcpCfg = JSON.parse(Fs.readFileSync(homeMcpFile, "utf8")) as {
+      mcpServers?: { echo?: { headers?: { Authorization?: string } } };
+    };
+    const homeAuthHeader = homeMcpCfg.mcpServers?.echo?.headers?.Authorization ?? "";
+    assert(homeAuthHeader.startsWith("Bearer "), "Missing Home MCP bearer token");
+
+    const callMcp = async (auth: string, name: string, args: Record<string, unknown>, expectError = false) => {
+      const res = await fetch(`${baseUrl}/api/echo/mcp`, {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: auth },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } }),
+      });
+      const json = (await res.json()) as {
+        error?: { message?: string };
+        result?: { isError?: boolean; content?: Array<{ text?: string }> };
+      };
+      if (expectError) {
+        assert(Boolean(json.error || json.result?.isError), `Expected MCP ${name} to fail, got: ${JSON.stringify(json)}`);
+        return json;
+      }
+      assert(!json.error && !json.result?.isError, `MCP ${name} failed: ${JSON.stringify(json)}`);
+      return JSON.parse(json.result?.content?.[0]?.text ?? "{}") as Record<string, unknown>;
+    };
+
+    // Home orchestrator MUST reject direct echo_upsert_widget and instead delegate via echo_build_widget!
+    await callMcp(homeAuthHeader, "echo_upsert_widget", { slug: "fip-radio", commitMessage: "nope", files: {} }, true);
+    const buildStarted = await callMcp(homeAuthHeader, "echo_build_widget", {
+      slug: "fip-radio",
+      prompt: "Build a French FIP Radio live audio widget",
+      placeOnHomeBoard: true,
+    });
+    assert(
+      buildStarted.slug === "fip-radio" &&
+        buildStarted.status === "building" &&
+        typeof buildStarted.builderThreadId === "string" &&
+        buildStarted.settingsPath === "/settings/widgets/fip-radio",
+      `echo_build_widget returned unexpected response: ${JSON.stringify(buildStarted)}`,
+    );
+
+    // Verify dedicated widget builder workspace + locked permissions + separate MCP token
+    const builderSettingsFile = Path.join(echoHome, "widget-builders", "fip-radio", ".claude", "settings.local.json");
+    assert(Fs.existsSync(builderSettingsFile), `Expected widget builder settings at ${builderSettingsFile}`);
+    const builderMcpFile = Path.join(echoHome, "widget-builders", "fip-radio", ".mcp.json");
+    assert(Fs.existsSync(builderMcpFile), `Expected widget builder .mcp.json at ${builderMcpFile}`);
+    const builderAuthHeader =
+      (JSON.parse(Fs.readFileSync(builderMcpFile, "utf8")) as {
+        mcpServers?: { echo?: { headers?: { Authorization?: string } } };
+      }).mcpServers?.echo?.headers?.Authorization ?? "";
+    assert(builderAuthHeader.startsWith("Bearer ") && builderAuthHeader !== homeAuthHeader, "Widget builder must have its own isolated MCP token");
+
+    // CRITICAL: While status === "building", widget MUST NOT appear on Home Board AND boards.placeWidget MUST reject it!
+    await page.goto(`${baseUrl}/echo`, 1200);
+    const buildingBoardCheck = await page.eval<{
+      fipShownOnBoard: boolean;
+      builderLeakedToSidebar: boolean;
+      placeRejected: boolean;
+    }>(`(async () => {
+      const boardGridText = document.querySelector('[data-board-grid]')?.innerText ?? '';
+      const sidebarText = document.querySelector('[data-app-sidebar]')?.innerText ?? '';
+      const snapRes = await fetch('/api/echo/rpc', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ method: 'echo.sync.snapshot', payload: {} }),
+      });
+      const snap = (await snapRes.json()).result;
+      const fip = snap.widgets.find((w) => w.slug === 'fip-radio');
+      const placeRes = await fetch('/api/echo/rpc', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          method: 'echo.boards.placeWidget',
+          payload: {
+            mutationId: 'e2e_place_building_' + Date.now(),
+            boardId: 'board_home_default',
+            widgetId: fip.id,
+            size: 'l',
+          },
+        }),
+      });
+      const placeJson = await placeRes.json();
+      return {
+        fipShownOnBoard: boardGridText.includes('FIP Radio') || boardGridText.includes('fip-radio'),
+        builderLeakedToSidebar: sidebarText.includes('Widget ·') || sidebarText.includes('fip-radio'),
+        placeRejected: placeJson.ok === false,
+      };
+    })()`);
+    assert(!buildingBoardCheck.fipShownOnBoard, "Widget appeared on Board BEFORE build completed!");
+    assert(!buildingBoardCheck.builderLeakedToSidebar, "Dedicated widget builder thread leaked into Home sidebar!");
+    assert(buildingBoardCheck.placeRejected, "boards.placeWidget did not reject a building widget!");
+
+    // Open Settings Overlay Widget Studio while building -> verify Building card + dedicated Builder Thread inside modal!
+    await page.goto(`${baseUrl}/settings/widgets/fip-radio`, 1500);
+    const studioBuildingReady = await page.waitFor(
+      `Boolean(document.querySelector('[data-app-modal]')) && document.body.innerText.includes('Building your widget')`,
+      8_000,
+    );
+    assert(studioBuildingReady, "Settings Overlay Widget Studio did not show building state for fip-radio");
+    await sleep(400);
+    await page.shot("e2e-07-studio-building");
+
+    // Failed build attempt via widget builder token MUST stay 'building' and NOT appear on any board!
+    const failedUpsert = await callMcp(builderAuthHeader, "echo_upsert_widget", {
+      slug: "fip-radio",
+      commitMessage: "Broken draft manifest",
+      files: {
+        "widget.json": JSON.stringify({ id: "fip-radio", title: "Broken" }),
+        "index.ts": `export default {};`,
+      },
+    });
+    assert(
+      failedUpsert.completed === false && failedUpsert.placedOnBoardId === null && failedUpsert.status === "building",
+      `Broken build should remain building and off-board: ${JSON.stringify(failedUpsert)}`,
+    );
+
+    // Complete build via dedicated widget builder token -> validates, refreshes, and auto-places on Home Board!
+    const fipUpsert = await callMcp(builderAuthHeader, "echo_upsert_widget", {
+      slug: "fip-radio",
+      commitMessage: "Create FIP Radio live audio widget",
+      files: {
+        "widget.json": JSON.stringify(
+          {
+            schemaVersion: 1,
+            id: "fip-radio",
+            title: "FIP Radio",
+            description: "Listen to Radio France FIP live streams",
+            icon: "radio",
+            defaultSize: "l",
+            sizes: ["s", "l", "xl"],
+            refreshSeconds: 3600,
+            capabilities: {},
+          },
+          null,
+          2,
+        ),
+        "index.ts": `import { defineWidget, ui } from "@echo/widget-sdk";
+export default defineWidget({
+  async read() {
+    return {
+      stations: [
+        { label: "FIP", streamUrl: "https://icecast.radiofrance.fr/fip-hifi.aac" },
+        { label: "FIP Jazz", streamUrl: "https://icecast.radiofrance.fr/fipjazz-hifi.aac" },
+        { label: "FIP Rock", streamUrl: "https://icecast.radiofrance.fr/fiprock-hifi.aac" },
+        { label: "FIP Groove", streamUrl: "https://icecast.radiofrance.fr/fipgroove-hifi.aac" },
+        { label: "FIP Electro", streamUrl: "https://icecast.radiofrance.fr/fipelectro-hifi.aac" },
+      ],
+    };
+  },
+  render(data) {
+    return ui.audio({
+      title: "FIP — Radio France",
+      subtitle: "Live eclectic radio",
+      streamUrl: data.stations[0].streamUrl,
+      stations: data.stations,
+    });
+  },
+});`,
+      },
+    });
+    assert(
+      fipUpsert.status === "ok" &&
+        fipUpsert.completed === true &&
+        fipUpsert.refreshed === true &&
+        fipUpsert.placedOnBoardId === "board_home_default",
+      `Dedicated widget builder FIP Radio upsert failed: ${JSON.stringify(fipUpsert)}`,
+    );
+
+    const fipCheck = await callMcp(builderAuthHeader, "echo_check_widget", { slug: "fip-radio" });
+    assert(fipCheck.ok === true, `Widget builder echo_check_widget failed: ${JSON.stringify(fipCheck)}`);
+
+    const fipRead = await callMcp(builderAuthHeader, "echo_read_widget", { slug: "fip-radio" });
+    const fipFiles = (fipRead.files ?? {}) as Record<string, string>;
+    assert(
+      typeof fipFiles["index.ts"] === "string" && fipFiles["index.ts"].includes("ui.audio"),
+      `Widget builder echo_read_widget missing index.ts: ${JSON.stringify(fipRead)}`,
+    );
+
+    // Verify completed FIP Radio snaps LIVE inside Settings Overlay Split Studio (with embedded dedicated builder thread!)
+    const fipStudioReady = await page.waitFor(
+      `Boolean(document.querySelector('[data-app-modal] audio')) && Boolean(document.querySelector('[data-app-modal] [data-echo-orchestrator-chat] [contenteditable="true"]'))`,
+      12_000,
+    );
+    assert(fipStudioReady, "Settings Overlay Split Studio did not render live FIP Radio audio + dedicated builder ChatView");
+    await sleep(400);
+    await page.shot("e2e-07b-fip-radio-widget");
+    const fipStudio = await page.eval<{
+      inSettingsModal: boolean;
+      hasAudio: boolean;
+      hasBuilderChat: boolean;
+      builderModeHidden: boolean;
+      hasOldDraftBtn: boolean;
+    }>(`(() => {
+      const modal = document.querySelector('[data-app-modal]');
+      const builderPane = modal?.querySelector('[data-echo-orchestrator-chat]');
+      const modeBlocks = Array.from(builderPane?.querySelectorAll('[data-resting-block="mode"], [data-resting-controls-overflow]') ?? []);
+      return {
+        inSettingsModal: Boolean(modal),
+        hasAudio: Boolean(modal?.querySelector('audio')),
+        hasBuilderChat: Boolean(builderPane?.querySelector('[contenteditable="true"]')),
+        builderModeHidden: modeBlocks.every((el) => getComputedStyle(el).display === 'none'),
+        hasOldDraftBtn: document.body.innerText.includes('Draft in orchestrator'),
+      };
+    })()`);
+    assert(
+      fipStudio.inSettingsModal &&
+        fipStudio.hasAudio &&
+        fipStudio.hasBuilderChat &&
+        fipStudio.builderModeHidden &&
+        !fipStudio.hasOldDraftBtn,
+      `Settings Overlay Split Studio check failed: ${JSON.stringify(fipStudio)}`,
+    );
+
+    // Measure Settings breadcrumb coordinates on /settings/widgets/fip-radio before clicking 'Widgets'
+    const studioBreadcrumbRects = await page.eval<{
+      settings: { left: number; top: number; width: number; height: number };
+      sep1: { left: number; top: number; right: number };
+      widgets: { left: number; top: number; right: number; width: number; height: number };
+      sep2: { left: number; top: number };
+    } | null>(`(() => {
+      const items = Array.from(document.querySelectorAll('[data-app-modal] header nav[aria-label="Settings breadcrumb"] ol > li'));
+      if (items.length < 4) return null;
+      const toBox = (el) => {
+        const r = el.getBoundingClientRect();
+        return { left: r.left, top: r.top, right: r.right, width: r.width, height: r.height };
+      };
+      const widgetsEl = items[2].querySelector('button') ?? items[2];
+      return {
+        settings: toBox(items[0]),
+        sep1: toBox(items[1]),
+        widgets: toBox(widgetsEl),
+        sep2: toBox(items[3]),
+      };
+    })()`);
+    assert(studioBreadcrumbRects !== null, "Settings breadcrumb missing expected items on /settings/widgets/fip-radio");
+    const gapBeforeWidgets = studioBreadcrumbRects.widgets.left - studioBreadcrumbRects.sep1.right;
+    const gapAfterWidgets = studioBreadcrumbRects.sep2.left - studioBreadcrumbRects.widgets.right;
+    assert(
+      Math.abs(gapBeforeWidgets - gapAfterWidgets) <= 1,
+      `Widget breadcrumb spacing must be symmetrical around 'Widgets': before=${gapBeforeWidgets}, after=${gapAfterWidgets}`,
+    );
+
+    // Click 'Widgets' in Settings Overlay breadcrumb -> navigates cleanly to /settings/widgets inside Settings modal!
     const widgetsCrumbWorked = await page.eval<boolean>(`(async () => {
-      const btn = Array.from(document.querySelectorAll('header button')).find((b) => b.textContent?.trim() === 'Widgets');
+      const modal = document.querySelector('[data-app-modal]');
+      const btn = Array.from(modal?.querySelectorAll('header button') ?? []).find((b) => b.textContent?.trim() === 'Widgets');
       if (!btn) return false;
       btn.click();
       await new Promise((r) => setTimeout(r, 500));
-      return location.pathname === '/echo/widgets';
+      return location.pathname === '/settings/widgets';
     })()`);
-    assert(widgetsCrumbWorked, "Clicking 'Widgets' breadcrumb in Widget Studio did not navigate to /echo/widgets");
-    console.log("[e2e] PASS 7/10: Widgets Library (/echo/widgets), custom TS Widget Studio, clickable breadcrumbs, and ZIP/JSON export verified.");
+    assert(widgetsCrumbWorked, "Clicking 'Widgets' breadcrumb in Settings Overlay Studio did not navigate to /settings/widgets");
+    await sleep(300);
+    await page.shot("e2e-07a-widgets-library");
+    const libraryBreadcrumbRects = await page.eval<{
+      settings: { left: number; top: number; width: number; height: number };
+      sep1: { left: number; top: number; right: number };
+      widgets: { left: number; top: number; width: number; height: number };
+    } | null>(`(() => {
+      const items = Array.from(document.querySelectorAll('[data-app-modal] header nav[aria-label="Settings breadcrumb"] ol > li'));
+      if (items.length < 3) return null;
+      const toBox = (el) => {
+        const r = el.getBoundingClientRect();
+        return { left: r.left, top: r.top, right: r.right, width: r.width, height: r.height };
+      };
+      return {
+        settings: toBox(items[0]),
+        sep1: toBox(items[1]),
+        widgets: toBox(items[2]),
+      };
+    })()`);
+    assert(libraryBreadcrumbRects !== null, "Settings breadcrumb missing expected items on /settings/widgets");
+    assert(
+      Math.abs(studioBreadcrumbRects.settings.left - libraryBreadcrumbRects.settings.left) <= 0.5 &&
+        Math.abs(studioBreadcrumbRects.settings.top - libraryBreadcrumbRects.settings.top) <= 0.5 &&
+        Math.abs(studioBreadcrumbRects.sep1.left - libraryBreadcrumbRects.sep1.left) <= 0.5 &&
+        Math.abs(studioBreadcrumbRects.widgets.left - libraryBreadcrumbRects.widgets.left) <= 0.5 &&
+        Math.abs(studioBreadcrumbRects.widgets.top - libraryBreadcrumbRects.widgets.top) <= 0.5 &&
+        Math.abs(studioBreadcrumbRects.widgets.width - libraryBreadcrumbRects.widgets.width) <= 0.5 &&
+        Math.abs(studioBreadcrumbRects.widgets.height - libraryBreadcrumbRects.widgets.height) <= 0.5,
+      `Settings/Widgets breadcrumb shifted between /settings/widgets/$slug and /settings/widgets: studio=${JSON.stringify(studioBreadcrumbRects)}, library=${JSON.stringify(libraryBreadcrumbRects)}`,
+    );
+    const libText = await page.eval<string>("document.querySelector('[data-app-modal]')?.innerText ?? ''");
+    assert(
+      libText.includes("Widgets") &&
+        libText.includes("Release pulse") &&
+        libText.includes("FIP Radio") &&
+        libText.includes("By project") &&
+        libText.includes("Build widget"),
+      "Settings Overlay Widgets Library (/settings/widgets) missing expected widgets or 'Build widget' control",
+    );
+    const settingsNavOrder = await page.eval<{
+      hasEchoHeading: boolean;
+      widgetsRightAfterSnapshots: boolean;
+    }>(`(() => {
+      const nav = document.querySelector('[data-app-modal] nav[role="navigation"]');
+      const headings = Array.from(nav?.querySelectorAll('h3') ?? [])
+        .filter((h) => !h.className.includes('sr-only'))
+        .map((h) => h.textContent?.trim());
+      const sections = Array.from(nav?.querySelectorAll('[data-settings-section]') ?? []).map((el) =>
+        el.getAttribute('data-settings-section')
+      );
+      const snapIdx = sections.indexOf('/settings/snap-shot');
+      const widgIdx = sections.indexOf('/settings/widgets');
+      return {
+        hasEchoHeading: headings.includes('Echo'),
+        widgetsRightAfterSnapshots: snapIdx >= 0 && widgIdx === snapIdx + 1,
+      };
+    })()`);
+    assert(
+      !settingsNavOrder.hasEchoHeading && settingsNavOrder.widgetsRightAfterSnapshots,
+      `Settings sidebar must omit 'Echo' group heading and place Widgets directly below Snapshots: ${JSON.stringify(settingsNavOrder)}`,
+    );
 
-    // 8. Settings -> Environments (NO flowchart!), Labs (NO T3 Connect!), Sharing & access, and About trademark notice
+    // Verify legacy /echo/widgets/fip-radio cleanly redirects to /settings/widgets/fip-radio
+    await page.goto(`${baseUrl}/echo/widgets/fip-radio`, 1000);
+    const redirectedPath = await page.eval<string>("location.pathname");
+    assert(
+      redirectedPath === "/settings/widgets/fip-radio",
+      `Expected /echo/widgets/fip-radio to redirect to /settings/widgets/fip-radio, got ${redirectedPath}`,
+    );
+
+    await page.goto(`${baseUrl}/settings/widgets/${seeded.widgetSlug}`, 1500);
+    await page.shot("e2e-07-widget-studio");
+    const widgetText = await page.eval<string>("document.querySelector('[data-app-modal]')?.innerText ?? ''");
+    assert(widgetText.includes("Release pulse"), "Settings Overlay Widget Studio missing Release pulse");
+    assert(!widgetText.includes("needs_approval"), "Widget Studio leaked raw snake_case 'needs_approval'");
+    assert(widgetText.includes("Add to board"), "Widget Studio missing 'Add to board' control");
+
+    // NOW visit Home Board -> completed FIP Radio widget IS automatically placed and playable on the Board!
+    await page.goto(`${baseUrl}/echo`, 1400);
+    await page.shot("e2e-07c-home-with-fip-radio");
+    const fipBoardCheck = await page.eval<{ hasFipTitle: boolean; hasAudioEl: boolean; hasPlayBtn: boolean }>(`(() => ({
+      hasFipTitle: document.body.innerText.includes('FIP Radio') && document.body.innerText.includes('FIP — Radio France'),
+      hasAudioEl: Boolean(document.querySelector('audio')),
+      hasPlayBtn: Boolean(document.querySelector('button[aria-label*="Play"]')),
+    }))()`);
+    assert(
+      fipBoardCheck.hasFipTitle && fipBoardCheck.hasAudioEl && fipBoardCheck.hasPlayBtn,
+      `Completed FIP Radio widget did not appear live on Home Board: ${JSON.stringify(fipBoardCheck)}`,
+    );
+    console.log("[e2e] PASS 7/10: Settings Overlay Widgets + Split Studio, dedicated widget builder thread, completed-only board placement, and FIP Radio verified.");
+
+    // 8. Settings Overlay backdrop preservation over Echo routes + Environments, Labs, Access & About
+    // Open Settings via SPA navigation from Home Board (/echo) and assert Home Board + Orchestrator stay mounted in place!
+    const homeSettingsBackdrop = await page.eval<{
+      opened: boolean;
+      pathname: string;
+      sameShellNode: boolean;
+      sameOrchNode: boolean;
+      shellInert: boolean;
+      orchInert: boolean;
+      shellWidth: number;
+      shellHeight: number;
+      orchWidth: number;
+      hasHomeContentBehind: boolean;
+    }>(`(async () => {
+      const shellBefore = document.querySelector('[data-echo-route-shell]');
+      const orchBefore = document.querySelector('aside[aria-label="Orchestrator"]');
+      window.__echoBgShell = shellBefore;
+      window.__echoBgOrch = orchBefore;
+      const menuBtn = document.querySelector('button[aria-label="Settings and environments"]');
+      if (!menuBtn) return { opened: false, pathname: location.pathname, sameShellNode: false, sameOrchNode: false, shellInert: false, orchInert: false, shellWidth: 0, shellHeight: 0, orchWidth: 0, hasHomeContentBehind: false };
+      menuBtn.click();
+      await new Promise((r) => setTimeout(r, 250));
+      const settingsItem = Array.from(document.querySelectorAll('[role="menuitem"]')).find((el) => el.textContent?.trim() === 'Settings');
+      if (!settingsItem) return { opened: false, pathname: location.pathname, sameShellNode: false, sameOrchNode: false, shellInert: false, orchInert: false, shellWidth: 0, shellHeight: 0, orchWidth: 0, hasHomeContentBehind: false };
+      settingsItem.click();
+      await new Promise((r) => setTimeout(r, 600));
+      const modal = document.querySelector('[data-app-modal]');
+      const shellAfter = document.querySelector('[data-echo-route-shell]');
+      const orchAfter = document.querySelector('aside[aria-label="Orchestrator"]');
+      const shellRect = shellAfter ? shellAfter.getBoundingClientRect() : { width: 0, height: 0 };
+      const orchRect = orchAfter ? orchAfter.getBoundingClientRect() : { width: 0, height: 0 };
+      const shellText = shellAfter?.textContent ?? '';
+      return {
+        opened: Boolean(modal) && location.pathname.startsWith('/settings/'),
+        pathname: location.pathname,
+        sameShellNode: Boolean(shellBefore) && shellBefore === shellAfter,
+        sameOrchNode: Boolean(orchBefore) && orchBefore === orchAfter,
+        shellInert: Boolean(shellAfter?.inert),
+        orchInert: Boolean(orchAfter?.inert),
+        shellWidth: Math.round(shellRect.width),
+        shellHeight: Math.round(shellRect.height),
+        orchWidth: Math.round(orchRect.width),
+        hasHomeContentBehind: shellText.includes('FIP Radio') && shellText.includes('By project'),
+      };
+    })()`);
+    await page.shot("e2e-08a-settings-over-home");
+    assert(
+      homeSettingsBackdrop.opened &&
+        homeSettingsBackdrop.sameShellNode &&
+        homeSettingsBackdrop.sameOrchNode &&
+        homeSettingsBackdrop.shellInert &&
+        homeSettingsBackdrop.orchInert &&
+        homeSettingsBackdrop.shellWidth > 400 &&
+        homeSettingsBackdrop.shellHeight > 400 &&
+        homeSettingsBackdrop.orchWidth >= 340 &&
+        homeSettingsBackdrop.hasHomeContentBehind,
+      `Settings modal unmounted or hid Home Board / Orchestrator backdrop: ${JSON.stringify(homeSettingsBackdrop)}`,
+    );
+
+    const closedBackToHome = await page.eval<{
+      returnedHome: boolean;
+      sameShellNode: boolean;
+      sameOrchNode: boolean;
+      shellActive: boolean;
+      orchActive: boolean;
+    }>(`(async () => {
+      const closeBtn = Array.from(document.querySelectorAll('[data-app-modal] header button')).at(-1);
+      if (!closeBtn) return { returnedHome: false, sameShellNode: false, sameOrchNode: false, shellActive: false, orchActive: false };
+      closeBtn.click();
+      await new Promise((r) => setTimeout(r, 600));
+      const shellNow = document.querySelector('[data-echo-route-shell]');
+      const orchNow = document.querySelector('aside[aria-label="Orchestrator"]');
+      return {
+        returnedHome: location.pathname === '/echo' && !document.querySelector('[data-app-modal]'),
+        sameShellNode: Boolean(shellNow) && shellNow === window.__echoBgShell,
+        sameOrchNode: Boolean(orchNow) && orchNow === window.__echoBgOrch,
+        shellActive: Boolean(shellNow) && !shellNow.inert,
+        orchActive: Boolean(orchNow) && !orchNow.inert,
+      };
+    })()`);
+    assert(
+      closedBackToHome.returnedHome &&
+        closedBackToHome.sameShellNode &&
+        closedBackToHome.sameOrchNode &&
+        closedBackToHome.shellActive &&
+        closedBackToHome.orchActive,
+      `Closing Settings did not cleanly restore live Home Board without remounting: ${JSON.stringify(closedBackToHome)}`,
+    );
+
+    // Also verify Project Board + Project Orchestrator stay mounted behind Settings!
+    await page.goto(`${baseUrl}/echo/projects/${seeded.projectId}`, 1200);
+    const projectSettingsBackdrop = await page.eval<{
+      opened: boolean;
+      sameShellNode: boolean;
+      shellInert: boolean;
+      orchInert: boolean;
+      orchScopeMatchesProject: boolean;
+    }>(`(async () => {
+      const shellBefore = document.querySelector('[data-echo-route-shell]');
+      const menuBtn = document.querySelector('button[aria-label="Settings and environments"]');
+      if (!menuBtn) return { opened: false, sameShellNode: false, shellInert: false, orchInert: false, orchScopeMatchesProject: false };
+      menuBtn.click();
+      await new Promise((r) => setTimeout(r, 250));
+      const settingsItem = Array.from(document.querySelectorAll('[role="menuitem"]')).find((el) => el.textContent?.trim() === 'Settings');
+      if (!settingsItem) return { opened: false, sameShellNode: false, shellInert: false, orchInert: false, orchScopeMatchesProject: false };
+      settingsItem.click();
+      await new Promise((r) => setTimeout(r, 600));
+      const shellAfter = document.querySelector('[data-echo-route-shell]');
+      const orchAfter = document.querySelector('aside[aria-label="Orchestrator"]');
+      const scopeBadge = orchAfter?.querySelector('[data-echo-orch-scope]')?.getAttribute('data-echo-orch-scope');
+      return {
+        opened: Boolean(document.querySelector('[data-app-modal]')) && location.pathname.startsWith('/settings/'),
+        sameShellNode: Boolean(shellBefore) && shellBefore === shellAfter,
+        shellInert: Boolean(shellAfter?.inert),
+        orchInert: Boolean(orchAfter?.inert),
+        orchScopeMatchesProject: scopeBadge === ${JSON.stringify(seeded.projectId)},
+      };
+    })()`);
+    await page.shot("e2e-08c-settings-over-project");
+    assert(
+      projectSettingsBackdrop.opened &&
+        projectSettingsBackdrop.sameShellNode &&
+        projectSettingsBackdrop.shellInert &&
+        projectSettingsBackdrop.orchInert &&
+        projectSettingsBackdrop.orchScopeMatchesProject,
+      `Settings modal over Project Board lost background project board or orchestrator scope: ${JSON.stringify(projectSettingsBackdrop)}`,
+    );
+
     await page.goto(`${baseUrl}/settings/connections`, 1400);
     await page.shot("e2e-08-settings-connections");
     const connInfo = await page.eval<{ text: string; hasFlowchart: boolean }>(`(() => ({
@@ -765,8 +1579,31 @@ async function main(): Promise<void> {
       `ActionView check failed: ${JSON.stringify(actionCheck)}`,
     );
 
-    // Navigate to Home and click the existing real T3 server thread in the sidebar to verify ThreadGoalStrip
+    // Navigate to Home -> verify Loftline promoted from Idle to Threads (now that it has an open Action!)
     await page.goto(`${baseUrl}/echo`, 1200);
+    await page.shot("e2e-13b-home-active-sidebar");
+    const activeSidebarCheck = await page.eval<{
+      hasActionCard: boolean;
+      loftlineUnderThreads: boolean;
+    }>(`(() => {
+      const sidebar = document.querySelector('[data-app-sidebar]');
+      const text = sidebar?.innerText ?? '';
+      const threadsIdx = text.indexOf('Threads');
+      const idleIdx = text.indexOf('Idle');
+      const loftlineIdx = text.indexOf('Loftline', threadsIdx >= 0 ? threadsIdx : 0);
+      const loftlineUnderThreads = threadsIdx >= 0 && loftlineIdx > threadsIdx && (idleIdx < 0 || loftlineIdx < idleIdx);
+      return {
+        hasActionCard: text.includes('Merge PR #48'),
+        loftlineUnderThreads,
+      };
+    })()`);
+    assert(
+      activeSidebarCheck.hasActionCard && activeSidebarCheck.loftlineUnderThreads,
+      `Open Action did not surface in sidebar / promote Loftline to Threads: ${JSON.stringify(activeSidebarCheck)}`,
+    );
+
+    // Click the existing real T3 server thread in the sidebar to verify ZERO subheader bar,
+    // native Echo items inside ThreadDetailsCard, and normal T3 thread Permissions
     const clickedThread = await page.eval<boolean>(`(() => {
       const items = Array.from(document.querySelectorAll('[data-app-sidebar] button, [data-app-sidebar] [role="button"], [data-app-sidebar] a'));
       const threadItem = items.find((el) => el.textContent?.includes('New thread') && el.getAttribute('aria-label') !== 'New thread');
@@ -776,70 +1613,253 @@ async function main(): Promise<void> {
     })()`);
     assert(clickedThread, "Could not find Master server thread in sidebar");
     const threadReady = await page.waitFor(
-      `Boolean(document.querySelector('header[data-chat-header]')) && document.body.innerText.includes('Let Echo drive')`,
+      `Boolean(document.querySelector('header[data-chat-header]')) && Boolean(document.querySelector('[data-thread-details-card] [data-echo-thread-details-section]'))`,
       12_000,
     );
-    assert(threadReady, "T3 server thread did not finish rendering ChatHeader + ThreadGoalStrip");
+    assert(threadReady, "T3 server thread did not finish rendering ChatHeader + Echo section inside ThreadDetailsCard");
     await sleep(300);
     await page.shot("e2e-14-thread-strip");
     const stripGeom = await page.eval<{
       hasHeader: boolean;
-      hasStrip: boolean;
-      stripBelowHeader: boolean;
-      controlsClearOfOrchestrator: boolean;
+      noThreadSubheaderBar: boolean;
+      echoInsideDetailsCard: boolean;
+      hasLinkToGoal: boolean;
+      hasLetEchoDriveWithHint: boolean;
+      noStandaloneOrchAside: boolean;
+      noDuplicateConvoToggle: boolean;
+      singleRightPanelToggle: boolean;
+      controlsClearOfCornerAnchor: boolean;
+      centerThreadModeVisible: boolean;
     }>(`(() => {
-      const header = document.querySelector('header[data-chat-header]')?.getBoundingClientRect();
-      const aside = document.querySelector('aside[aria-label="Orchestrator"]')?.getBoundingClientRect();
-      const driveLabel = Array.from(document.querySelectorAll('label')).find((l) =>
-        l.textContent?.includes('Let Echo drive')
+      const headerEl = document.querySelector('header[data-chat-header]');
+      const header = headerEl?.getBoundingClientRect();
+      const afterHeader = headerEl?.nextElementSibling;
+      // Ensure NO Echo subheader bar exists directly under ChatHeader
+      const noThreadSubheaderBar =
+        Boolean(afterHeader) &&
+        !afterHeader.className.includes('h-8') &&
+        !(afterHeader.textContent ?? '').includes('Let Echo drive') ||
+        Boolean(afterHeader?.querySelector('[data-thread-details-card]'));
+      const detailsCard = document.querySelector('[data-thread-details-card]');
+      const echoSection = detailsCard?.querySelector('[data-echo-thread-details-section]');
+      const sectionText = echoSection?.textContent ?? '';
+      const aside = document.querySelector('aside[aria-label="Orchestrator"]');
+      const dupToggle = document.querySelector(
+        'button[aria-label="Show conversation"], button[aria-label="Hide conversation"]'
       );
-      const strip = driveLabel?.closest('div.border-b')?.getBoundingClientRect();
+      const rightPanelToggles = Array.from(document.querySelectorAll('[data-right-panel-toggle]'));
+      const cornerAnchor = document.querySelector('[data-echo-thread-corner-anchor]')?.getBoundingClientRect();
       const fixedControls = Array.from(document.querySelectorAll('div.fixed')).find((el) =>
         el.className.includes('z-50') && el.querySelector('button')
       )?.getBoundingClientRect();
-      const controlsClearOfOrchestrator =
-        !aside || !fixedControls || fixedControls.right <= aside.left + 2;
+      const controlsClearOfCornerAnchor =
+        Boolean(cornerAnchor) && (!fixedControls || fixedControls.right <= cornerAnchor.left + 2);
+      const centerMode = Array.from(document.querySelectorAll('[data-resting-block="mode"]')).find(
+        (el) => !el.closest('[data-echo-orchestrator-chat]')
+      );
+      const centerThreadModeVisible = !centerMode || getComputedStyle(centerMode).display !== 'none';
       return {
         hasHeader: Boolean(header),
-        hasStrip: Boolean(strip),
-        stripBelowHeader: Boolean(header && strip && strip.top >= header.bottom - 2),
-        controlsClearOfOrchestrator,
+        noThreadSubheaderBar: Boolean(headerEl) && !document.querySelector('div.h-8.border-b'),
+        echoInsideDetailsCard: Boolean(echoSection),
+        hasLinkToGoal: sectionText.includes('Link to a goal'),
+        hasLetEchoDriveWithHint:
+          sectionText.includes('Let orchestrator drive') &&
+          sectionText.includes('follow-ups') &&
+          !echoSection?.querySelector('circle[r="18"]'),
+        noStandaloneOrchAside: !aside,
+        noDuplicateConvoToggle: !dupToggle,
+        singleRightPanelToggle: rightPanelToggles.length === 1,
+        controlsClearOfCornerAnchor,
+        centerThreadModeVisible,
       };
     })()`);
     assert(
-      stripGeom.hasHeader && stripGeom.hasStrip && stripGeom.stripBelowHeader && stripGeom.controlsClearOfOrchestrator,
-      `ThreadGoalStrip or titlebar controls collided: ${JSON.stringify(stripGeom)}`,
+      stripGeom.hasHeader &&
+        stripGeom.noThreadSubheaderBar &&
+        stripGeom.echoInsideDetailsCard &&
+        stripGeom.hasLinkToGoal &&
+        stripGeom.hasLetEchoDriveWithHint &&
+        stripGeom.noStandaloneOrchAside &&
+        stripGeom.noDuplicateConvoToggle &&
+        stripGeom.singleRightPanelToggle &&
+        stripGeom.controlsClearOfCornerAnchor &&
+        stripGeom.centerThreadModeVisible,
+      `Thread details menu / merged right-panel check failed: ${JSON.stringify(stripGeom)}`,
     );
 
-    // Collapse Orchestrator on the live T3 thread route and verify closed top-right anchor clears T3 titlebar controls
-    const closedCheck = await page.eval<{
-      closed: boolean;
-      anchorClearOfControls: boolean;
-    }>(`(async () => {
-      const hideBtn = document.querySelector('aside[aria-label="Orchestrator"] button[aria-label="Hide conversation"]');
-      if (!hideBtn) return { closed: false, anchorClearOfControls: false };
-      hideBtn.click();
-      await new Promise((r) => setTimeout(r, 400));
-      const asideGone = !document.querySelector('aside[aria-label="Orchestrator"]');
-      const showBtn = document.querySelector('button[aria-label="Show conversation"]');
-      const anchor = showBtn?.closest('div.fixed')?.getBoundingClientRect();
-      const fixedControls = Array.from(document.querySelectorAll('div.fixed')).find((el) =>
-        el.className.includes('z-50') && !el.contains(showBtn) && el.querySelector('button')
-      )?.getBoundingClientRect();
-      const anchorClearOfControls = !anchor || !fixedControls || fixedControls.right <= anchor.left + 2;
-      return { closed: asideGone && Boolean(showBtn), anchorClearOfControls };
+    // Expand inline Goal picker inside ThreadDetailsCard and verify active goal checks appear cleanly
+    const expandedGoalPicker = await page.eval<boolean>(`(() => {
+      const btn = Array.from(
+        document.querySelectorAll('[data-echo-thread-details-section] button')
+      ).find((el) => el.textContent?.includes('Link to a goal'));
+      if (!btn) return false;
+      btn.click();
+      return true;
     })()`);
-    await page.shot("e2e-14b-thread-closed-orch");
-    assert(
-      closedCheck.closed && closedCheck.anchorClearOfControls,
-      `Closed Orchestrator top-right anchor collided with thread controls: ${JSON.stringify(closedCheck)}`,
+    assert(expandedGoalPicker, "Could not expand 'Link to a goal' inside ThreadDetailsCard");
+    const pickerReady = await page.waitFor(
+      `Boolean(document.querySelector('[data-echo-goal-picker]')) && (document.querySelector('[data-echo-goal-picker]')?.textContent ?? '').includes('Viewer review')`,
+      5_000,
     );
+    assert(pickerReady, "Inline Goal picker inside ThreadDetailsCard did not render active goals");
+    await sleep(250);
+    await page.shot("e2e-14a-thread-menu-goal-picker");
+    // Collapse inline picker cleanly
+    await page.eval(`(() => {
+      const btn = Array.from(
+        document.querySelectorAll('[data-echo-thread-details-section] button')
+      ).find((el) => el.textContent?.includes('Link to a goal'));
+      btn?.click();
+    })()`);
+    await sleep(150);
+
+    // Open T3's unified thread right panel -> verify Echo appears in "Open a surface" with shortcut "E"
+    const openedLauncher = await page.eval<boolean>(`(() => {
+      if (document.querySelector('[aria-label="Open a surface"]')) return true;
+      const toggle = document.querySelector('[data-right-panel-toggle]');
+      if (!toggle) return false;
+      toggle.click();
+      return true;
+    })()`);
+    assert(openedLauncher, "Could not open T3 thread right panel");
+    const launcherReady = await page.waitFor(
+      `Boolean(document.querySelector('[aria-label="Open a surface"]'))`,
+      8_000,
+    );
+    assert(launcherReady, "Thread right panel 'Open a surface' launcher did not appear");
+    await sleep(300);
+    await page.shot("e2e-14b-thread-right-panel-launcher");
+
+    const launcherCheck = await page.eval<{
+      hasEchoItem: boolean;
+      hasEchoShortcut: boolean;
+      noStandaloneOrchAside: boolean;
+      noDuplicateConvoToggle: boolean;
+      singleRightPanelToggle: boolean;
+    }>(`(() => {
+      const launcher = document.querySelector('[aria-label="Open a surface"]');
+      const orchBtn = Array.from(launcher?.querySelectorAll('button') ?? []).find((btn) =>
+        btn.textContent?.includes('Orchestrator')
+      );
+      return {
+        hasEchoItem: Boolean(orchBtn) && !orchBtn?.querySelector('circle[r="18"]'),
+        hasEchoShortcut: Boolean(orchBtn?.querySelector('kbd')?.textContent?.trim() === 'O'),
+        noStandaloneOrchAside: !document.querySelector('aside[aria-label="Orchestrator"]'),
+        noDuplicateConvoToggle: !document.querySelector(
+          'button[aria-label="Show conversation"], button[aria-label="Hide conversation"]'
+        ),
+        singleRightPanelToggle: document.querySelectorAll('[data-right-panel-toggle]').length === 1,
+      };
+    })()`);
+    assert(
+      launcherCheck.hasEchoItem &&
+        launcherCheck.hasEchoShortcut &&
+        launcherCheck.noStandaloneOrchAside &&
+        launcherCheck.noDuplicateConvoToggle &&
+        launcherCheck.singleRightPanelToggle,
+      `Merged thread right-panel launcher check failed: ${JSON.stringify(launcherCheck)}`,
+    );
+
+    // Click "Orchestrator" inside Open a surface -> verify native Orchestrator tab opens inside T3's right panel
+    const clickedEchoSurface = await page.eval<boolean>(`(() => {
+      const launcher = document.querySelector('[aria-label="Open a surface"]');
+      const orchBtn = Array.from(launcher?.querySelectorAll('button') ?? []).find((btn) =>
+        btn.textContent?.includes('Orchestrator')
+      );
+      if (!orchBtn) return false;
+      orchBtn.click();
+      return true;
+    })()`);
+    assert(clickedEchoSurface, "Could not click Orchestrator in 'Open a surface'");
+    const echoSurfaceReady = await page.waitFor(
+      `Boolean(document.querySelector('[data-echo-thread-surface] [contenteditable="true"]'))`,
+      12_000,
+    );
+    assert(echoSurfaceReady, "Merged Orchestrator right-panel tab did not mount live composer");
+    await sleep(350);
+    await page.shot("e2e-14c-thread-echo-tab");
+
+    const echoTabCheck = await page.eval<{
+      hasEchoTab: boolean;
+      hasLiveComposer: boolean;
+      orchModeHidden: boolean;
+      centerThreadModeVisible: boolean;
+      tabbarClearsControls: boolean;
+      noStandaloneOrchAside: boolean;
+      borderlessScopeBadge: boolean;
+    }>(`(() => {
+      const tabbar = document.querySelector('[data-right-panel-tabbar]');
+      const orchTab = Array.from(tabbar?.querySelectorAll('[role="tab"], button') ?? []).find((el) =>
+        el.textContent?.trim() === 'Orchestrator'
+      );
+      const surface = document.querySelector('[data-echo-thread-surface]');
+      const scopeStrip = surface?.querySelector('[data-echo-orch-scope-strip]');
+      const scopeBadge = surface?.querySelector('[data-echo-orch-scope="all"]');
+      const borderlessScopeBadge = Boolean(
+        scopeStrip &&
+        getComputedStyle(scopeStrip).borderBottomWidth === '0px' &&
+        scopeBadge?.textContent?.trim() === 'All' &&
+        !(scopeStrip.textContent ?? '').includes('All projects') &&
+        !surface?.querySelector('circle[r="18"]')
+      );
+      const orchComposer = surface?.querySelector('[contenteditable="true"]');
+      const orchVisibleModes = Array.from(
+        surface?.querySelectorAll('[data-resting-block="mode"]') ?? []
+      ).filter((el) => getComputedStyle(el).display !== 'none');
+      const centerMode = Array.from(document.querySelectorAll('[data-resting-block="mode"]')).find(
+        (el) => !el.closest('[data-echo-orchestrator-chat]')
+      );
+      const orchTabRect = orchTab?.getBoundingClientRect();
+      const fixedControls = Array.from(document.querySelectorAll('div.fixed')).find((el) =>
+        el.className.includes('z-50') && el.querySelector('button')
+      )?.getBoundingClientRect();
+      const tabbarClearsControls =
+        !orchTabRect || !fixedControls || orchTabRect.right <= fixedControls.left + 2;
+      return {
+        hasEchoTab: Boolean(orchTab) && !orchTab?.querySelector('circle[r="18"]'),
+        hasLiveComposer: Boolean(orchComposer),
+        orchModeHidden: orchVisibleModes.length === 0,
+        centerThreadModeVisible: !centerMode || getComputedStyle(centerMode).display !== 'none',
+        tabbarClearsControls,
+        noStandaloneOrchAside: !document.querySelector('aside[aria-label="Orchestrator"]'),
+        borderlessScopeBadge,
+      };
+    })()`);
+    assert(
+      echoTabCheck.hasEchoTab &&
+        echoTabCheck.hasLiveComposer &&
+        echoTabCheck.orchModeHidden &&
+        echoTabCheck.centerThreadModeVisible &&
+        echoTabCheck.tabbarClearsControls &&
+        echoTabCheck.noStandaloneOrchAside &&
+        echoTabCheck.borderlessScopeBadge,
+      `Merged Orchestrator tab inside thread right panel failed checks: ${JSON.stringify(echoTabCheck)}`,
+    );
+
+    // Click the thread header top-right menu button while right panel is open -> verify popover opens with Link to a goal + Let Echo drive
+    const openedThreadMenuPopover = await page.eval<boolean>(`(() => {
+      const header = document.querySelector('header[data-chat-header]');
+      const trigger = header?.querySelector('button[aria-label*="Thread"], button[aria-label*="details"], button[data-thread-panel-toggle]')
+        ?? Array.from(header?.querySelectorAll('button') ?? []).at(-1);
+      if (!trigger) return false;
+      trigger.click();
+      return true;
+    })()`);
+    assert(openedThreadMenuPopover, "Could not click thread top-right menu button");
+    const popoverReady = await page.waitFor(
+      `Boolean(document.querySelector('[data-thread-details-card] [data-echo-thread-details-section]'))`,
+      5_000,
+    );
+    assert(popoverReady, "Thread top-right menu popover did not render Echo section");
+    await sleep(250);
+    await page.shot("e2e-14d-thread-menu-popover");
 
     assert(
       page.consoleErrors.length === 0,
       `Uncaught browser console errors/exceptions:\n${page.consoleErrors.join("\n")}`,
     );
-    console.log("[e2e] PASS 10/10: Action detail view, T3 ThreadGoalStrip (zero collision), and 0 console errors verified.");
+    console.log("[e2e] PASS 10/10: Action detail view, clean thread header + Echo menu items, and merged Echo thread right-panel tab verified with 0 console errors.");
     console.log("\n[e2e] ALL 10 END-TO-END CHECKS PASSED!");
   } finally {
     if (page) await page.close();

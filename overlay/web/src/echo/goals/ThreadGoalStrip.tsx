@@ -22,7 +22,9 @@ import type { ScopedThreadRef } from "@t3tools/contracts";
 import { useNavigate } from "@tanstack/react-router";
 import {
   AlertCircleIcon,
+  BrainIcon,
   CheckIcon,
+  ChevronDownIcon,
   Link2Icon,
   PlusIcon,
   TargetIcon,
@@ -34,10 +36,6 @@ import {
   Badge,
   Button,
   Input,
-  Popover,
-  PopoverPopup,
-  PopoverTitle,
-  PopoverTrigger,
   Switch,
   Toggle,
   ToggleGroup,
@@ -51,15 +49,21 @@ interface LinkedGoalGroup {
   readonly entries: Array<{ readonly link: ThreadLink; readonly check: GoalCheck }>;
 }
 
+const MENU_ROW_CLASS =
+  "flex h-8 w-full min-w-0 cursor-pointer items-center gap-2.5 rounded-lg px-2.5 text-left text-[13px] font-medium text-foreground/80 transition-colors hover:bg-black/[0.035] hover:text-foreground dark:hover:bg-white/[0.08]";
+
 /**
- * Compact 1-row Echo strip mounted above a thread's conversation.
- * Left slot holds scrollable/truncating goal chips, inline suggestions, and the check linker.
- * Right slot pins open Action alert pill(s) and the "Let Echo drive" switch so they never clip.
+ * Echo section rendered natively inside T3 Code's thread details menu card (`ThreadDetailsPanel`),
+ * triggered by the thread's top-right menu icon button.
+ * Keeps thread headers clean while giving one-click access to Goal linking, pending Actions,
+ * and the "Let Echo drive" auto-steering toggle with an inline explanation.
  */
-export function ThreadGoalStrip({
+export function ThreadEchoSection({
   threadRef,
+  isServerThread = true,
 }: {
   readonly threadRef: ScopedThreadRef;
+  readonly isServerThread?: boolean | undefined;
 }) {
   const { state, mutate } = useEcho();
   const navigate = useNavigate();
@@ -67,14 +71,18 @@ export function ThreadGoalStrip({
 
   const [toggleBusy, setToggleBusy] = useState(false);
   const [linkBusy, setLinkBusy] = useState(false);
-  const [linkPopoverOpen, setLinkPopoverOpen] = useState(false);
+  const [pickerOpen, setPickerOpen] = useState(false);
   const [linkSearch, setLinkSearch] = useState("");
   const [linkRole, setLinkRole] = useState<ThreadLinkRole>("works_for");
 
+  if (!isServerThread) return null;
   if (state.status !== "connected") return null;
   if (state.homeOrchestratorThreadId === threadRef.threadId) return null;
   for (const project of state.projects.values()) {
     if (project.orchestratorThreadId === threadRef.threadId) return null;
+  }
+  for (const widget of state.widgets.values()) {
+    if (widget.builderThreadId === threadRef.threadId) return null;
   }
 
   const managed = selectManagedThread(state, threadRef.environmentId, threadRef.threadId);
@@ -171,8 +179,8 @@ export function ThreadGoalStrip({
       });
       toastManager.add({
         title: next
-          ? "Echo can now steer this thread"
-          : "Echo will not send messages to this thread",
+          ? "Orchestrator can now steer this thread"
+          : "Orchestrator will not send messages to this thread",
       });
     } catch (err) {
       toastManager.add({
@@ -185,7 +193,6 @@ export function ThreadGoalStrip({
     }
   };
 
-  // Keep popover open so users can toggle multiple checks smoothly in one session
   const handleLinkCheck = async (checkId: GoalCheckId) => {
     setLinkBusy(true);
     try {
@@ -232,87 +239,94 @@ export function ThreadGoalStrip({
     }
   };
 
-  const isUnlinkedWithoutSuggestion = linkedGoalGroups.length === 0 && !firstSuggestion;
+  const isManaged = Boolean(managed?.managed);
 
   return (
-    <div className="flex h-8 shrink-0 items-center justify-between gap-2.5 border-b border-border bg-background pl-(--workspace-gutter-start) pr-(--workspace-gutter-end) text-xs">
-      {/* Left slot: scrollable / gracefully truncating goal chips, suggestion banner, and linker */}
-      <div className="flex min-w-0 flex-1 items-center gap-1.5 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
-        {linkedGoalGroups.length > 0 ? (
-          <div className="flex shrink-0 items-center gap-1.5">
-            <span className="shrink-0 text-muted-foreground">For</span>
-            {linkedGoalGroups.map(({ goal, entries }) => {
-              const goalProject = state.projects.get(goal.echoProjectId) ?? null;
-              const isCrossProject =
-                Boolean(goalProject) &&
-                threadEchoProjectId !== null &&
-                goal.echoProjectId !== threadEchoProjectId;
-              const metCount = entries.filter((e) => e.check.met).length;
-              const allMet = metCount === entries.length;
-              const singleEntry = entries.length === 1 ? entries[0] : null;
-              return (
-                <button
-                  key={goal.id}
-                  type="button"
-                  aria-label={`${goal.title}: ${entries.map((e) => e.check.text).join(", ")}`}
-                  className="inline-flex h-6 max-w-72 shrink-0 cursor-pointer items-center gap-1.5 rounded-md border border-border/70 bg-card/80 px-2 text-xs text-foreground transition-colors hover:border-border hover:bg-accent"
-                  onClick={() =>
-                    void navigate({
-                      to: "/echo/projects/$projectId/goals/$goalId",
-                      params: { projectId: goal.echoProjectId, goalId: goal.id },
-                    })
-                  }
-                >
-                  {isCrossProject && goalProject ? (
-                    <ProjectMonogram
-                      name={goalProject.name}
-                      color={goalProject.color}
-                      size="xs"
-                    />
-                  ) : (
-                    <TargetIcon className="size-3 shrink-0 text-primary" />
-                  )}
-                  <span className="max-w-32 truncate font-medium">{goal.title}</span>
-                  {singleEntry ? (
-                    <>
-                      <span aria-hidden="true" className="shrink-0 text-muted-foreground/50">
-                        /
-                      </span>
-                      <span className="min-w-0 truncate text-muted-foreground">
-                        {singleEntry.check.text}
-                      </span>
-                    </>
-                  ) : null}
-                  <span
-                    aria-hidden="true"
-                    className={cn(
-                      "size-1.5 shrink-0 rounded-full",
-                      allMet ? "bg-success" : "bg-info",
-                    )}
-                  />
-                  {entries.length > 1 ? (
-                    <span className="shrink-0 text-3xs text-muted-foreground tabular-nums">
-                      {metCount}/{entries.length}
-                    </span>
-                  ) : allMet ? (
-                    <span className="shrink-0 text-3xs font-medium text-success-foreground">
-                      Met
-                    </span>
-                  ) : null}
-                </button>
-              );
-            })}
-          </div>
+    <section
+      data-echo-thread-details-section=""
+      aria-label="Echo"
+      className="border-border/65 px-2 pt-2 pb-2.5 group-has-[[data-thread-details-block]:not(:empty)]/details-items:border-t"
+    >
+      <div className="flex flex-col gap-0.5">
+        {primaryOpenAction ? (
+          <button
+            type="button"
+            aria-label={
+              openActions.length > 1
+                ? `${openActions.length} Actions waiting: ${primaryOpenAction.ask}`
+                : primaryOpenAction.ask
+            }
+            className="mb-1 flex min-h-8 w-full min-w-0 cursor-pointer items-center gap-2.5 rounded-lg border border-warning/35 bg-warning-surface px-2.5 py-1.5 text-left text-xs font-medium text-warning-foreground transition-colors hover:bg-warning/20"
+            onClick={() =>
+              void navigate({
+                to: "/echo/actions/$actionId",
+                params: { actionId: primaryOpenAction.id },
+              })
+            }
+          >
+            <AlertCircleIcon className="size-4 shrink-0 text-warning" />
+            <span className="min-w-0 flex-1 truncate tabular-nums">
+              {openActions.length > 1
+                ? `${openActions.length} Actions waiting`
+                : primaryOpenAction.ask}
+            </span>
+          </button>
         ) : null}
 
-        {/* Suggested link inline strip showing both goal and specific check */}
+        {linkedGoalGroups.map(({ goal, entries }) => {
+          const goalProject = state.projects.get(goal.echoProjectId) ?? null;
+          const isCrossProject =
+            Boolean(goalProject) &&
+            threadEchoProjectId !== null &&
+            goal.echoProjectId !== threadEchoProjectId;
+          const metCount = entries.filter((e) => e.check.met).length;
+          const allMet = metCount === entries.length;
+          return (
+            <button
+              key={goal.id}
+              type="button"
+              aria-label={`${goal.title}: ${entries.map((e) => e.check.text).join(", ")}`}
+              className={MENU_ROW_CLASS}
+              onClick={() =>
+                void navigate({
+                  to: "/echo/projects/$projectId/goals/$goalId",
+                  params: { projectId: goal.echoProjectId, goalId: goal.id },
+                })
+              }
+            >
+              {isCrossProject && goalProject ? (
+                <ProjectMonogram name={goalProject.name} color={goalProject.color} size="xs" />
+              ) : (
+                <TargetIcon className="size-4 shrink-0 text-primary" />
+              )}
+              <span className="min-w-0 flex-1 truncate text-foreground">{goal.title}</span>
+              <span
+                aria-hidden="true"
+                className={cn(
+                  "size-1.5 shrink-0 rounded-full",
+                  allMet ? "bg-success" : "bg-info",
+                )}
+              />
+              {entries.length > 1 ? (
+                <span className="shrink-0 text-2xs text-muted-foreground tabular-nums">
+                  {metCount}/{entries.length}
+                </span>
+              ) : allMet ? (
+                <span className="shrink-0 text-2xs font-medium text-success-foreground">Met</span>
+              ) : null}
+            </button>
+          );
+        })}
+
         {firstSuggestion ? (
-          <div className="flex shrink-0 items-center gap-1.5 rounded-md border border-dashed border-primary/35 bg-primary/[0.05] px-2 py-0.5">
-            <Link2Icon className="size-3 shrink-0 text-primary" />
-            <span className="shrink-0 text-muted-foreground">Suggested:</span>
+          <div className="my-1 space-y-1.5 rounded-lg border border-dashed border-primary/35 bg-primary/[0.05] px-2.5 py-2 text-xs">
+            <div className="flex items-center gap-1.5 text-2xs font-medium text-muted-foreground">
+              <Link2Icon className="size-3 shrink-0 text-primary" />
+              <span>Suggested goal link</span>
+            </div>
             <button
               type="button"
-              className="flex min-w-0 max-w-56 cursor-pointer items-center gap-1 text-left hover:underline"
+              className="block w-full min-w-0 cursor-pointer truncate text-left font-medium text-foreground hover:underline"
               onClick={() =>
                 void navigate({
                   to: "/echo/projects/$projectId/goals/$goalId",
@@ -323,184 +337,163 @@ export function ThreadGoalStrip({
                 })
               }
             >
-              <span className="max-w-28 shrink-0 truncate font-medium text-foreground">
-                {firstSuggestion.goal.title}
-              </span>
-              <span aria-hidden="true" className="shrink-0 text-muted-foreground/60">
-                /
-              </span>
-              <span className="min-w-0 truncate text-muted-foreground">
-                {firstSuggestion.check.text}
-              </span>
+              {firstSuggestion.goal.title} / {firstSuggestion.check.text}
             </button>
-            <Button
-              size="micro"
-              disabled={linkBusy}
-              onClick={() => void handleSuggestion(firstSuggestion.link.id, true)}
-            >
-              Accept
-            </Button>
-            <Button
-              variant="ghost-muted"
-              size="micro"
-              disabled={linkBusy}
-              onClick={() => void handleSuggestion(firstSuggestion.link.id, false)}
-            >
-              Dismiss
-            </Button>
+            <div className="flex items-center gap-1.5">
+              <Button
+                size="micro"
+                disabled={linkBusy}
+                onClick={() => void handleSuggestion(firstSuggestion.link.id, true)}
+              >
+                Accept
+              </Button>
+              <Button
+                variant="ghost-muted"
+                size="micro"
+                disabled={linkBusy}
+                onClick={() => void handleSuggestion(firstSuggestion.link.id, false)}
+              >
+                Dismiss
+              </Button>
+            </div>
           </div>
         ) : null}
 
-        {/* Linker popover: clear "Link to a goal" button when unlinked, compact + icon when linked */}
-        <Popover
-          open={linkPopoverOpen}
-          onOpenChange={(next) => {
-            setLinkPopoverOpen(next);
-            if (!next) setLinkSearch("");
+        <button
+          type="button"
+          disabled={linkBusy}
+          aria-expanded={pickerOpen}
+          className={MENU_ROW_CLASS}
+          onClick={() => {
+            setPickerOpen((prev) => {
+              const next = !prev;
+              if (!next) setLinkSearch("");
+              return next;
+            });
           }}
         >
-          <PopoverTrigger
-            render={
-              isUnlinkedWithoutSuggestion ? (
-                <Button variant="ghost-muted" size="xs" disabled={linkBusy} className="shrink-0" />
-              ) : (
-                <Button
-                  variant="ghost-muted"
-                  size="icon-micro"
-                  aria-label="Link thread to a goal check"
-                  disabled={linkBusy}
-                  className="shrink-0"
-                />
-              )
-            }
-          >
-            {isUnlinkedWithoutSuggestion ? (
-              <>
-                <TargetIcon className="size-3" />
-                <span>Link to a goal</span>
-              </>
-            ) : (
-              <PlusIcon className="size-3" />
+          {linkedGoalGroups.length === 0 ? (
+            <TargetIcon className="size-4 shrink-0 text-muted-foreground" />
+          ) : (
+            <PlusIcon className="size-4 shrink-0 text-muted-foreground" />
+          )}
+          <span className="min-w-0 flex-1 truncate">
+            {linkedGoalGroups.length === 0 ? "Link to a goal" : "Link another goal"}
+          </span>
+          <ChevronDownIcon
+            className={cn(
+              "size-4 shrink-0 text-muted-foreground transition-transform",
+              pickerOpen && "rotate-180",
             )}
-          </PopoverTrigger>
-          <PopoverPopup align="start" width="md" padding="compact">
-            <div className="space-y-2.5">
-              <div className="flex items-center justify-between gap-2">
-                <PopoverTitle>Link to a goal check</PopoverTitle>
-                <ToggleGroup
-                  variant="segmented"
-                  value={[linkRole]}
-                  onValueChange={(vals) => {
-                    const next = vals[0] as ThreadLinkRole | undefined;
-                    if (next) setLinkRole(next);
-                  }}
-                >
-                  <Toggle value="works_for">Works for</Toggle>
-                  <Toggle value="proof">Proof</Toggle>
-                </ToggleGroup>
-              </div>
+          />
+        </button>
 
-              <Input
-                size="compact"
-                placeholder="Filter goals & checks..."
-                value={linkSearch}
-                onChange={(e) => setLinkSearch(e.target.value)}
-              />
-
-              <div className="max-h-60 space-y-2 overflow-y-auto">
-                {pickerGroups.length === 0 ? (
-                  <p className="px-2 py-4 text-center text-xs text-muted-foreground">
-                    No active goal checks available.
-                  </p>
-                ) : (
-                  pickerGroups.map(({ projectName, projectColor, goal, checks }) => (
-                    <div key={goal.id} className="space-y-0.5">
-                      <div className="flex items-center gap-1.5 px-1.5 py-0.5 text-2xs font-medium text-muted-foreground">
-                        <ProjectMonogram name={projectName} color={projectColor} size="xs" />
-                        <span className="truncate">{goal.title}</span>
-                        {goal.status === "achieved" ? (
-                          <Badge variant="secondary" size="sm" className="shrink-0">
-                            Achieved
-                          </Badge>
-                        ) : null}
-                      </div>
-                      {checks.map((check) => {
-                        const isLinked = linkedCheckIds.has(check.id);
-                        return (
-                          <button
-                            key={check.id}
-                            type="button"
-                            disabled={linkBusy}
-                            className={cn(
-                              "flex w-full cursor-pointer items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left text-xs transition-colors hover:bg-accent",
-                              isLinked && "bg-accent/50",
-                            )}
-                            onClick={() => void handleLinkCheck(check.id)}
-                          >
-                            <span className="min-w-0 flex-1 truncate text-foreground">
-                              {check.text}
-                            </span>
-                            {isLinked ? (
-                              <span className="inline-flex shrink-0 items-center gap-1 text-2xs font-medium text-primary">
-                                <CheckIcon className="size-3" />
-                                <span>Linked</span>
-                              </span>
-                            ) : check.met ? (
-                              <Badge variant="success" size="sm">
-                                Met
-                              </Badge>
-                            ) : null}
-                          </button>
-                        );
-                      })}
-                    </div>
-                  ))
-                )}
-              </div>
-            </div>
-          </PopoverPopup>
-        </Popover>
-      </div>
-
-      {/* Right slot: pinned shrink-0 Open Action alert pill + Let Echo drive toggle */}
-      <div className="flex shrink-0 items-center gap-2.5">
-        {primaryOpenAction ? (
-          <button
-            type="button"
-            aria-label={
-              openActions.length > 1
-                ? `${openActions.length} Actions waiting: ${primaryOpenAction.ask}`
-                : primaryOpenAction.ask
-            }
-            className="inline-flex h-6 max-w-48 shrink-0 cursor-pointer items-center gap-1.5 rounded-full border border-warning/35 bg-warning-surface px-2.5 text-2xs font-medium text-warning-foreground transition-colors hover:bg-warning/20"
-            onClick={() =>
-              void navigate({
-                to: "/echo/actions/$actionId",
-                params: { actionId: primaryOpenAction.id },
-              })
-            }
+        {pickerOpen ? (
+          <div
+            data-echo-goal-picker=""
+            className="mt-1 mb-1.5 space-y-2 rounded-lg border border-border/70 bg-background/70 p-2"
           >
-            <AlertCircleIcon className="size-3 shrink-0 text-warning" />
-            <span className="truncate tabular-nums">
-              {openActions.length > 1
-                ? `${openActions.length} Actions waiting`
-                : primaryOpenAction.ask}
-            </span>
-          </button>
+            <ToggleGroup
+              variant="segmented"
+              value={[linkRole]}
+              onValueChange={(vals) => {
+                const next = vals[0] as ThreadLinkRole | undefined;
+                if (next) setLinkRole(next);
+              }}
+              className="w-full"
+            >
+              <Toggle value="works_for" className="flex-1 text-2xs">
+                Works for
+              </Toggle>
+              <Toggle value="proof" className="flex-1 text-2xs">
+                Proof
+              </Toggle>
+            </ToggleGroup>
+
+            <Input
+              size="compact"
+              placeholder="Filter goals & checks..."
+              value={linkSearch}
+              onChange={(e) => setLinkSearch(e.target.value)}
+            />
+
+            <div className="max-h-44 space-y-1.5 overflow-y-auto">
+              {pickerGroups.length === 0 ? (
+                <p className="px-2 py-3 text-center text-xs text-muted-foreground">
+                  No active goal checks available.
+                </p>
+              ) : (
+                pickerGroups.map(({ projectName, projectColor, goal, checks }) => (
+                  <div key={goal.id} className="space-y-0.5">
+                    <div className="flex items-center gap-1.5 px-1.5 py-0.5 text-2xs font-medium text-muted-foreground">
+                      <ProjectMonogram name={projectName} color={projectColor} size="xs" />
+                      <span className="truncate">{goal.title}</span>
+                      {goal.status === "achieved" ? (
+                        <Badge variant="secondary" size="sm" className="shrink-0">
+                          Achieved
+                        </Badge>
+                      ) : null}
+                    </div>
+                    {checks.map((check) => {
+                      const isLinked = linkedCheckIds.has(check.id);
+                      return (
+                        <button
+                          key={check.id}
+                          type="button"
+                          disabled={linkBusy}
+                          className={cn(
+                            "flex w-full cursor-pointer items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left text-xs transition-colors hover:bg-accent",
+                            isLinked && "bg-accent/50",
+                          )}
+                          onClick={() => void handleLinkCheck(check.id)}
+                        >
+                          <span className="min-w-0 flex-1 truncate text-foreground">
+                            {check.text}
+                          </span>
+                          {isLinked ? (
+                            <span className="inline-flex shrink-0 items-center gap-1 text-2xs font-medium text-primary">
+                              <CheckIcon className="size-3" />
+                              <span>Linked</span>
+                            </span>
+                          ) : check.met ? (
+                            <Badge variant="success" size="sm">
+                              Met
+                            </Badge>
+                          ) : null}
+                        </button>
+                      );
+                    })}
+                  </div>
+                ))
+              )}
+            </div>
+          </div>
         ) : null}
 
-        <label className="flex shrink-0 cursor-pointer items-center gap-1.5 text-muted-foreground select-none hover:text-foreground">
-          <span className="hidden sm:inline">Let Echo drive</span>
-          <span className="sm:hidden">Echo drive</span>
+        <label className="flex w-full min-w-0 cursor-pointer items-start justify-between gap-2.5 rounded-lg px-2.5 py-1.5 text-left transition-colors select-none hover:bg-black/[0.035] dark:hover:bg-white/[0.08]">
+          <div className="flex min-w-0 flex-1 items-start gap-2.5">
+            <BrainIcon className="mt-0.5 size-4 shrink-0 text-muted-foreground" />
+            <div className="min-w-0 flex-1">
+              <div className="text-[13px] font-medium leading-5 text-foreground/85">
+                Let orchestrator drive
+              </div>
+              <p className="text-[11px] leading-snug text-muted-foreground">
+                {isManaged
+                  ? "The orchestrator can follow up and steer this thread toward its goal."
+                  : "Allow the orchestrator to send follow-ups and steer this thread."}
+              </p>
+            </div>
+          </div>
           <Switch
             size="sm"
-            checked={Boolean(managed?.managed)}
+            className="mt-0.5 shrink-0"
+            checked={isManaged}
             disabled={toggleBusy}
-            aria-label="Let Echo drive this thread"
+            aria-label="Let orchestrator drive this thread"
             onCheckedChange={(checked) => void toggleManaged(Boolean(checked))}
           />
         </label>
       </div>
-    </div>
+    </section>
   );
 }

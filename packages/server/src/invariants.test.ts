@@ -21,6 +21,7 @@ import {
   type ProjectId,
   type RunId,
   type ThreadId,
+  type WidgetSlug,
 } from "@echo/contracts";
 import { EchoEngine } from "./api/EchoEngine.ts";
 import type { T3Gateway } from "./fleet/T3Gateway.ts";
@@ -333,7 +334,7 @@ describe("Echo Structural Invariants (I1–I13)", () => {
     ).rejects.toThrow(/Invariant I5/);
   });
 
-  it("I7 & I10: MCP tokens lock each orchestrator to its project; Home is read-only + echo_route; .mcp.json & tool denies written", async () => {
+  it("I7 & I10: 3-scope MCP isolation (Home, Project, Widget Builder); .mcp.json & locked permission settings written across all workspaces", async () => {
     const h = createTestHarness();
     cleanups.push(() => {
       h.engine.stop();
@@ -355,16 +356,65 @@ describe("Echo Structural Invariants (I1–I13)", () => {
     const g2 = h.engine.store.createGoal({ actor: "test", echoProjectId: p2.id, title: "P2 Goal" });
     const homeBinding = await h.engine.orchestratorThreads.ensureOrchestratorWorkspace(null);
     const p1Binding = await h.engine.orchestratorThreads.ensureOrchestratorWorkspace(p1.id);
-
-    // I10: workspace has standing brief, .mcp.json, and .claude/settings.local.json denying Bash/Write
-    expect(Fs.existsSync(Path.join(p1Binding.workspacePath, ".mcp.json"))).toBe(true);
-    const claudeSettings = JSON.parse(
-      Fs.readFileSync(Path.join(p1Binding.workspacePath, ".claude", "settings.local.json"), "utf8"),
+    const widgetBinding = await h.engine.orchestratorThreads.ensureWidgetBuilderWorkspace(
+      "i7-home-widget" as WidgetSlug,
+      { title: "Home Widget", targetBoardLabel: "Home · Board" },
     );
-    expect(claudeSettings.permissions.deny).toContain("Bash(*)");
-    expect(claudeSettings.permissions.deny).toContain("Write(*)");
 
-    // I7: Project 1 orchestrator cannot propose check on Project 2's goal
+    // Widget builder workspace lives under <echo-home>/widget-builders/<slug>, separate from orchestrators/
+    expect(widgetBinding.scope).toBe("widget");
+    expect(widgetBinding.widgetSlug).toBe("i7-home-widget");
+    expect(widgetBinding.workspacePath).toBe(
+      Path.join(h.tmpDir, "widget-builders", "i7-home-widget"),
+    );
+
+    // I10: Home, Project, AND Widget Builder workspaces all have .mcp.json and locked .claude/settings.local.json
+    const expectedDeniedTools = [
+      "Bash(*)",
+      "Edit(*)",
+      "Write(*)",
+      "MultiEdit(*)",
+      "NotebookEdit(*)",
+      "WebFetch(*)",
+      "WebSearch(*)",
+      "Read(*)",
+      "Glob(*)",
+      "Grep(*)",
+      "LS(*)",
+      "Agent(*)",
+      "Task(*)",
+    ];
+    for (const binding of [homeBinding, p1Binding, widgetBinding]) {
+      expect(Fs.existsSync(Path.join(binding.workspacePath, ".mcp.json"))).toBe(true);
+      const claudeSettings = JSON.parse(
+        Fs.readFileSync(Path.join(binding.workspacePath, ".claude", "settings.local.json"), "utf8"),
+      );
+      expect(claudeSettings.enableAllProjectMcpServers).toBe(true);
+      expect(claudeSettings.permissions.disableBypassPermissionsMode).toBe("disable");
+      expect(claudeSettings.permissions.disableAutoMode).toBe("disable");
+      expect(claudeSettings.permissions.allow).toEqual(["mcp__echo__*"]);
+      for (const denied of expectedDeniedTools) {
+        expect(claudeSettings.permissions.deny).toContain(denied);
+      }
+    }
+
+    // Orchestrator briefs direct widget requests to echo_build_widget (no inline SDK editing)
+    for (const binding of [homeBinding, p1Binding]) {
+      const brief = Fs.readFileSync(Path.join(binding.workspacePath, "CLAUDE.md"), "utf8");
+      expect(brief).toContain("echo_build_widget");
+      expect(brief).not.toContain("echo_upsert_widget");
+    }
+
+    // Widget Builder brief has full SDK guide locked to its slug + completed-only guidance
+    const widgetBrief = Fs.readFileSync(Path.join(widgetBinding.workspacePath, "CLAUDE.md"), "utf8");
+    expect(widgetBrief).toContain("i7-home-widget");
+    expect(widgetBrief).toContain("echo_read_widget");
+    expect(widgetBrief).toContain("echo_upsert_widget");
+    expect(widgetBrief).toContain("echo_check_widget");
+    expect(widgetBrief).toContain("ui.audio");
+    expect(widgetBrief).toContain("completed: true");
+
+    // I7: Project 1 orchestrator cannot propose check on Project 2's goal or edit widgets inline
     await expect(
       h.engine.mcpServer.callTool(p1Binding, "echo_propose_check", {
         goalId: g2.id,
@@ -372,13 +422,81 @@ describe("Echo Structural Invariants (I1–I13)", () => {
         decider: "human",
       }),
     ).rejects.toThrow(/Invariant I7/);
-
-    // I7: Home orchestrator cannot call mutating tools
     await expect(
-      h.engine.mcpServer.callTool(homeBinding, "echo_create_action", {
-        kind: "input",
-        ask: "Illegal",
-        summary: "Illegal",
+      h.engine.mcpServer.callTool(p1Binding, "echo_read_widget", { slug: "i7-home-widget" }),
+    ).rejects.toThrow(/Invariant I7/);
+
+    // I7: Home orchestrator cannot call project-mutating tools OR inline widget edit tools
+    for (const forbidden of [
+      ["echo_create_action", { kind: "input", ask: "Illegal", summary: "Illegal" }],
+      [
+        "echo_launch_thread",
+        { environmentId: "env_master", projectId: "t3p_1", prompt: "Illegal", purpose: "work" },
+      ],
+      [
+        "echo_merge_pr",
+        {
+          environmentId: "env_master",
+          projectId: "t3p_1",
+          pullRequestNumber: 1,
+          targetBranch: "main",
+          expectedHeadSha: "sha",
+          method: "squash",
+        },
+      ],
+      ["echo_read_widget", { slug: "i7-home-widget" }],
+      ["echo_check_widget", { slug: "i7-home-widget" }],
+    ] as const) {
+      await expect(
+        h.engine.mcpServer.callTool(homeBinding, forbidden[0], forbidden[1]),
+      ).rejects.toThrow(/Invariant I7/);
+    }
+
+    // Home orchestrator CAN call echo_route and echo_build_widget
+    const routed = (await h.engine.mcpServer.callTool(homeBinding, "echo_route", {
+      targetProjectId: p1.id,
+      message: "Check P1 status",
+    })) as { routed: boolean };
+    expect(routed.routed).toBe(true);
+
+    const buildStarted = (await h.engine.mcpServer.callTool(homeBinding, "echo_build_widget", {
+      prompt: "Create a simple home widget",
+      slug: "i7-home-widget",
+      placeOnHomeBoard: true,
+    })) as { slug: string; status: string; settingsPath: string };
+    expect(buildStarted.slug).toBe("i7-home-widget");
+    expect(buildStarted.status).toBe("building");
+    expect(buildStarted.settingsPath).toBe("/settings/widgets/i7-home-widget");
+
+    // Widget Builder token CAN upsert its own widget, and CANNOT access another slug or call orchestrator tools
+    const savedWidget = (await h.engine.mcpServer.callTool(widgetBinding, "echo_upsert_widget", {
+      slug: "i7-home-widget",
+      commitMessage: "Create home widget",
+      files: {
+        "widget.json": JSON.stringify({
+          schemaVersion: 1,
+          id: "i7-home-widget",
+          title: "Home Widget",
+          icon: "radio",
+          sizes: ["l"],
+          defaultSize: "l",
+          refreshSeconds: 60,
+          capabilities: {},
+        }),
+        "index.ts": `import { defineWidget, ui } from "@echo/widget-sdk"; export default defineWidget({ async read() { return {}; }, render() { return ui.empty("ok"); } });`,
+      },
+    })) as { slug: string; status: string; completed: boolean };
+    expect(savedWidget.slug).toBe("i7-home-widget");
+    expect(savedWidget.status).toBe("ok");
+    expect(savedWidget.completed).toBe(true);
+
+    await expect(
+      h.engine.mcpServer.callTool(widgetBinding, "echo_read_widget", { slug: "other-widget" }),
+    ).rejects.toThrow(/Invariant I7/);
+    await expect(
+      h.engine.mcpServer.callTool(widgetBinding, "echo_route", {
+        targetProjectId: p1.id,
+        message: "Nope",
       }),
     ).rejects.toThrow(/Invariant I7/);
 

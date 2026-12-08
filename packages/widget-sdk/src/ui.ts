@@ -1,5 +1,7 @@
 import type {
   WidgetAlertNode,
+  WidgetAudioNode,
+  WidgetAudioStation,
   WidgetBadgeNode,
   WidgetButtonNode,
   WidgetChartNode,
@@ -87,6 +89,27 @@ export const ui = {
       label,
       onPress,
       ...(variant === undefined ? {} : { variant }),
+    };
+  },
+  audio(input: {
+    readonly title: string;
+    readonly subtitle?: string;
+    readonly streamUrl: string;
+    readonly stations?: ReadonlyArray<WidgetAudioStation>;
+  }): WidgetAudioNode {
+    return {
+      type: "audio",
+      title: input.title,
+      streamUrl: input.streamUrl as WidgetAudioNode["streamUrl"],
+      ...(input.subtitle === undefined ? {} : { subtitle: input.subtitle }),
+      ...(input.stations === undefined
+        ? {}
+        : {
+            stations: input.stations.map((s) => ({
+              label: s.label,
+              streamUrl: s.streamUrl,
+            })),
+          }),
     };
   },
   stack(

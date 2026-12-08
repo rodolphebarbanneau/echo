@@ -22,6 +22,7 @@ import {
   mapToneToBadgeVariant,
   parseSafeHttpUrl,
 } from "./WidgetBlockRenderer.logic";
+import { AudioBlock } from "./blocks/AudioBlock";
 import { ChartBlock } from "./blocks/ChartBlock";
 import { KvBlock } from "./blocks/KvBlock";
 import { ListBlock } from "./blocks/ListBlock";
@@ -189,6 +190,8 @@ function RenderNode({
       return <ProgressBlock node={node} />;
     case "chart":
       return <ChartBlock node={node} />;
+    case "audio":
+      return <AudioBlock node={node} />;
     case "badge":
       return (
         <Badge variant={mapToneToBadgeVariant(node.tone)} size="sm">

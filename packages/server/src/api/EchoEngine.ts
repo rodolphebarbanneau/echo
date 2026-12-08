@@ -32,6 +32,7 @@ import {
   type ThreadLinkId,
   type VerifierConfig,
   type WidgetId,
+  type WidgetRecord,
   type WidgetSlug,
 } from "@echo/contracts";
 import { ActionFactory } from "../engine/ActionFactory.ts";
@@ -83,6 +84,57 @@ export interface EchoMetrics {
   fleetEventsObserved: number;
   actionsCreated: number;
   wakesEnqueued: number;
+}
+
+const WIDGET_SLUG_FILLER_WORDS = new Set<string>([
+  "build",
+  "create",
+  "make",
+  "me",
+  "a",
+  "an",
+  "the",
+  "widget",
+  "for",
+  "to",
+  "custom",
+  "echo",
+  "please",
+  "want",
+  "new",
+]);
+
+export function deriveWidgetSlug(
+  prompt: string,
+  existingWidgets: ReadonlyArray<WidgetRecord>,
+): WidgetSlug {
+  const taken = new Set<string>(existingWidgets.map((w) => w.slug));
+  const tokens = prompt
+    .normalize("NFKD")
+    .replace(/[\u0300-\u036f]/gu, "")
+    .toLowerCase()
+    .split(/[^a-z0-9]+/u)
+    .filter((token) => token.length > 0 && !WIDGET_SLUG_FILLER_WORDS.has(token));
+
+  let base = tokens.slice(0, 4).join("-").slice(0, 36).replace(/^-+|-+$/gu, "");
+  if (!base || !/^[a-z0-9]/u.test(base)) {
+    base = "custom-widget";
+  }
+  if (isBuiltinWidgetSlug(base)) {
+    base = `${base}-widget`.slice(0, 36).replace(/-+$/gu, "");
+  }
+  if (!taken.has(base) && !isBuiltinWidgetSlug(base)) {
+    return base as WidgetSlug;
+  }
+  for (let n = 2; n < 10_000; n += 1) {
+    const suffix = `-${n}`;
+    const trimmedBase = base.slice(0, Math.max(1, 63 - suffix.length)).replace(/-+$/gu, "");
+    const candidate = `${trimmedBase}${suffix}`;
+    if (!taken.has(candidate) && !isBuiltinWidgetSlug(candidate)) {
+      return candidate as WidgetSlug;
+    }
+  }
+  return `custom-widget-${Date.now().toString(36)}` as WidgetSlug;
 }
 
 function requireRpcString(payload: Record<string, unknown>, key: string): string {
@@ -230,6 +282,8 @@ export class EchoEngine {
       threads: this.orchestratorThreads,
       dispatcher: this.wakeDispatcher,
       widgets: this.widgetRunner,
+      widgetRepo: this.widgetRepo,
+      startWidgetBuild: (input) => this.startWidgetBuild(input),
     });
 
     this.wireFleetListeners();
@@ -239,29 +293,40 @@ export class EchoEngine {
     this.mirror.onEvent((event, thread) => {
       this.metrics.fleetEventsObserved += 1;
 
-      // Handle events from Echo's own Master orchestrator threads
+      // Handle events from Echo's own Master internal threads (Home/Project orchestrators + Widget Builder threads)
       const orchIds = this.orchestratorThreads.listOrchestratorThreadIds();
       if (
         event.environmentId === this.host.masterEnvironmentId &&
         event.threadId !== null &&
         orchIds.has(event.threadId)
       ) {
+        const matchingWidget = this.store
+          .getSnapshot()
+          .widgets.find((w) => w.builderThreadId === event.threadId);
         if (event.type === "run_settled") {
-          const matchingProject = this.store
-            .listProjects()
-            .find((p) => p.orchestratorThreadId === event.threadId);
-          this.wakeDispatcher.markWakeSettled(
-            matchingProject?.id ?? null,
-            event.payload.status === "failed" ? "failed" : "settled",
-          );
+          if (!matchingWidget) {
+            const matchingProject = this.store
+              .listProjects()
+              .find((p) => p.orchestratorThreadId === event.threadId);
+            const isHome = this.orchestratorThreads.getHomeThreadId() === event.threadId;
+            if (matchingProject || isHome) {
+              this.wakeDispatcher.markWakeSettled(
+                matchingProject?.id ?? null,
+                event.payload.status === "failed" ? "failed" : "settled",
+              );
+            }
+          }
         } else if (
           event.type === "needs_input" &&
           event.payload.kind === "approval" &&
           typeof event.payload.requestId === "string"
         ) {
-          // Spec 5.3: Master orchestrators NEVER get host tool approvals — auto-decline and log activity.
+          // Spec 5.3: Master orchestrators & widget builders NEVER get host tool approvals — auto-decline and log activity.
           const requestId = event.payload.requestId;
           const orchThreadId = event.threadId;
+          const rejectText = matchingWidget
+            ? "Host shell, file, and search tools are disabled on Echo widget builder threads. Use echo_read_widget, echo_upsert_widget, and echo_check_widget only."
+            : "Host shell, file, and search tools are disabled on Echo orchestrator threads. Use Echo MCP tools (echo_*) only — call echo_build_widget to create or update custom widgets in their dedicated builder thread.";
           this.store.commit(
             "system:orchestrator_guard",
             "orchestrator.approval_auto_declined",
@@ -284,7 +349,7 @@ export class EchoEngine {
                 requestId,
                 source: "t3_request",
                 decision: "reject",
-                text: "Echo orchestrator threads are restricted to Echo MCP tools and cannot approve host tool prompts.",
+                text: rejectText,
               },
               `echo:orch-decline:${event.id}`,
             )
@@ -381,6 +446,14 @@ export class EchoEngine {
     for (const project of this.store.listProjects()) {
       if (project.status === "active") {
         await this.orchestratorThreads.ensureOrchestratorWorkspace(project.id);
+      }
+    }
+    for (const widget of this.store.getSnapshot().widgets) {
+      if (widget.kind === "custom" && widget.builderThreadId) {
+        await this.orchestratorThreads.ensureWidgetBuilderWorkspace(widget.slug as WidgetSlug, {
+          title: widget.manifest?.title ?? widget.slug,
+          targetBoardLabel: this.describeBoardLabel(widget.pendingBoardId ?? null),
+        });
       }
     }
     await this.executor.recoverInFlightEffects();
@@ -555,6 +628,266 @@ export class EchoEngine {
       provider,
       model,
       ...(effort === undefined ? {} : { effort }),
+    };
+  }
+
+  private describeBoardLabel(boardId: BoardId | null): string | null {
+    if (!boardId) return null;
+    const board = this.store.getBoard(boardId);
+    if (!board) return null;
+    if (board.echoProjectId === null) {
+      return `Home · ${board.title}`;
+    }
+    const project = this.store.getProject(board.echoProjectId);
+    return `${project?.name ?? board.echoProjectId} · ${board.title}`;
+  }
+
+  private async ensureWidgetBuilderThreadInternal(
+    actor: string,
+    slug: WidgetSlug,
+  ): Promise<{
+    readonly environmentId: EnvironmentId;
+    readonly threadId: ThreadId;
+    readonly workspacePath: string;
+    readonly title: string;
+    readonly provider: string;
+    readonly model: string;
+    readonly effort?: string;
+    readonly widget: WidgetRecord;
+  }> {
+    const validSlug = this.assertCustomWidgetSlug(slug);
+    const widget = this.store.getWidgetBySlug(validSlug);
+    if (!widget) {
+      throw new EchoRpcError({
+        code: "not_found",
+        reason: `Custom widget not found: ${validSlug}`,
+      });
+    }
+    if (widget.kind !== "custom") {
+      throw new EchoRpcError({
+        code: "forbidden",
+        reason: `Built-in widget "${validSlug}" does not have a widget builder thread.`,
+      });
+    }
+
+    const displayTitle = widget.manifest?.title ?? validSlug;
+    const threadTitle = `Widget · ${displayTitle}`;
+    const targetBoardLabel = this.describeBoardLabel(widget.pendingBoardId ?? null);
+    const binding = await this.orchestratorThreads.ensureWidgetBuilderWorkspace(validSlug, {
+      title: displayTitle,
+      targetBoardLabel,
+    });
+
+    const homeProfile = this.store.getHomeOrchestratorProfile();
+    const provider = homeProfile.provider ?? DEFAULT_ORCHESTRATOR_PROFILE.provider;
+    const model = homeProfile.model ?? DEFAULT_ORCHESTRATOR_PROFILE.model;
+    const effort = homeProfile.effort;
+    const existingThreadId = widget.builderThreadId ?? null;
+
+    let threadId: ThreadId;
+    if (this.host.ensureMasterOrchestratorThread) {
+      const ensured = await this.host.ensureMasterOrchestratorThread({
+        workspacePath: binding.workspacePath,
+        title: threadTitle,
+        existingThreadId,
+        provider,
+        model,
+        ...(effort === undefined ? {} : { effort }),
+      });
+      threadId = ensured.threadId;
+    } else if (this.gateway.ensureMasterOrchestratorThread) {
+      const ensured = await this.gateway.ensureMasterOrchestratorThread({
+        existingThreadId,
+        workspacePath: binding.workspacePath,
+        title: threadTitle,
+        provider,
+        model,
+        ...(effort === undefined ? {} : { effort }),
+      });
+      threadId = ensured.threadId;
+    } else {
+      threadId = existingThreadId ?? (newId("thr") as ThreadId);
+    }
+
+    let persistedWidget = widget;
+    if (widget.builderThreadId !== threadId) {
+      persistedWidget = this.store.saveWidget(actor, {
+        ...widget,
+        builderThreadId: threadId,
+        updatedAt: nowIso(),
+      });
+    }
+
+    return {
+      environmentId: this.host.masterEnvironmentId,
+      threadId,
+      workspacePath: binding.workspacePath,
+      title: threadTitle,
+      provider,
+      model,
+      ...(effort === undefined ? {} : { effort }),
+      widget: persistedWidget,
+    };
+  }
+
+  async ensureWidgetBuilderThread(
+    actor: string,
+    slug: WidgetSlug,
+  ): Promise<{ readonly environmentId: EnvironmentId; readonly threadId: ThreadId }> {
+    const ensured = await this.ensureWidgetBuilderThreadInternal(actor, slug);
+    return {
+      environmentId: ensured.environmentId,
+      threadId: ensured.threadId,
+    };
+  }
+
+  async startWidgetBuild(input: {
+    readonly actor: string;
+    readonly prompt: string;
+    readonly slug?: WidgetSlug;
+    readonly targetBoardId?: BoardId | null;
+    readonly placeOnHomeBoard?: boolean;
+  }): Promise<{
+    readonly widget: WidgetRecord;
+    readonly environmentId: EnvironmentId;
+    readonly threadId: ThreadId;
+  }> {
+    const trimmedPrompt = input.prompt.trim();
+    if (!trimmedPrompt) {
+      throw new EchoRpcError({
+        code: "invalid_input",
+        reason: 'Missing or empty required field "prompt".',
+      });
+    }
+
+    const snap = this.store.getSnapshot();
+    let resolvedTargetBoardId: BoardId | null = null;
+    if (input.targetBoardId !== undefined && input.targetBoardId !== null) {
+      const board = this.store.getBoard(input.targetBoardId);
+      if (!board) {
+        throw new EchoRpcError({
+          code: "not_found",
+          reason: `Board not found: ${input.targetBoardId}`,
+        });
+      }
+      resolvedTargetBoardId = board.id;
+    } else if (input.placeOnHomeBoard === true) {
+      const homeBoards = snap.boards.filter((b) => b.echoProjectId === null);
+      const defaultHomeBoard = homeBoards.find((b) => b.slug === "board") ?? homeBoards[0] ?? null;
+      resolvedTargetBoardId = defaultHomeBoard?.id ?? null;
+    }
+
+    let isUpdate = false;
+    let widget: WidgetRecord;
+
+    if (input.slug !== undefined) {
+      const validSlug = this.assertCustomWidgetSlug(input.slug);
+      const existing = this.store.getWidgetBySlug(validSlug);
+      if (existing) {
+        if (existing.kind !== "custom") {
+          throw new EchoRpcError({
+            code: "forbidden",
+            reason: `Built-in widget "${validSlug}" cannot be modified.`,
+          });
+        }
+        isUpdate = existing.gitCommitSha !== null && existing.status !== "building";
+        const alreadyPlacedOnTarget =
+          resolvedTargetBoardId !== null &&
+          snap.boardWidgets.some(
+            (bw) =>
+              bw.boardId === resolvedTargetBoardId &&
+              bw.widgetId === existing.id &&
+              !bw.hidden,
+          );
+        const nextPendingBoardId =
+          resolvedTargetBoardId !== null && !alreadyPlacedOnTarget
+            ? resolvedTargetBoardId
+            : (existing.pendingBoardId ?? null);
+        widget = this.store.saveWidget(input.actor, {
+          ...existing,
+          pendingBoardId: nextPendingBoardId,
+          buildPrompt: trimmedPrompt,
+          updatedAt: nowIso(),
+        });
+      } else {
+        widget = this.store.saveWidget(input.actor, {
+          id: newId("wdg") as WidgetId,
+          kind: "custom",
+          slug: validSlug,
+          origin: "local",
+          status: "building",
+          manifest: null,
+          manifestDigest: "",
+          codeDigest: "",
+          gitCommitSha: null,
+          builderThreadId: null,
+          pendingBoardId: resolvedTargetBoardId,
+          buildPrompt: trimmedPrompt,
+          updatedAt: nowIso(),
+        });
+      }
+    } else {
+      const derivedSlug = deriveWidgetSlug(trimmedPrompt, snap.widgets);
+      widget = this.store.saveWidget(input.actor, {
+        id: newId("wdg") as WidgetId,
+        kind: "custom",
+        slug: derivedSlug,
+        origin: "local",
+        status: "building",
+        manifest: null,
+        manifestDigest: "",
+        codeDigest: "",
+        gitCommitSha: null,
+        builderThreadId: null,
+        pendingBoardId: resolvedTargetBoardId,
+        buildPrompt: trimmedPrompt,
+        updatedAt: nowIso(),
+      });
+    }
+
+    const ensured = await this.ensureWidgetBuilderThreadInternal(
+      input.actor,
+      widget.slug as WidgetSlug,
+    );
+    const targetBoardLabel = this.describeBoardLabel(ensured.widget.pendingBoardId ?? null);
+    const builderPrompt = [
+      isUpdate
+        ? `Update custom Echo widget \`${widget.slug}\` based on the user's request below.`
+        : `Build custom Echo widget \`${widget.slug}\` based on the user's request below.`,
+      "",
+      `User request: ${trimmedPrompt}`,
+      "",
+      `Target slug: ${widget.slug}`,
+      ...(targetBoardLabel
+        ? [`Target board (auto-placed once completed): ${targetBoardLabel}`]
+        : []),
+      isUpdate
+        ? `First inspect the current files with echo_read_widget({ slug: "${widget.slug}" }), then save your update with echo_upsert_widget and verify with echo_check_widget until echo_upsert_widget returns completed: true.`
+        : `Save valid @echo/widget-sdk files (widget.json + index.ts, NEVER raw HTML) using echo_upsert_widget({ slug: "${widget.slug}", ... }) and verify with echo_check_widget until echo_upsert_widget returns completed: true.`,
+    ].join("\n");
+
+    try {
+      await this.gateway.sendMasterOrchestratorWake({
+        orchestratorThreadId: ensured.threadId,
+        workspacePath: ensured.workspacePath,
+        title: ensured.title,
+        provider: ensured.provider,
+        model: ensured.model,
+        ...(ensured.effort === undefined ? {} : { effort: ensured.effort }),
+        prompt: builderPrompt,
+      });
+    } catch (err) {
+      throw new EchoRpcError({
+        code: "unavailable",
+        reason: err instanceof Error ? err.message : String(err),
+      });
+    }
+
+    const updatedWidget = this.store.getWidget(ensured.widget.id) ?? ensured.widget;
+    return {
+      widget: updatedWidget,
+      environmentId: ensured.environmentId,
+      threadId: ensured.threadId,
     };
   }
 
@@ -1370,8 +1703,15 @@ export class EchoEngine {
         if (!this.store.getBoard(boardId)) {
           throw new EchoRpcError({ code: "not_found", reason: `Board not found: ${boardId}` });
         }
-        if (!this.store.getWidget(widgetId)) {
+        const widget = this.store.getWidget(widgetId);
+        if (!widget) {
           throw new EchoRpcError({ code: "not_found", reason: `Widget not found: ${widgetId}` });
+        }
+        if (widget.status === "building") {
+          throw new EchoRpcError({
+            code: "conflict",
+            reason: "Widget is still building and will be placed once its build completes.",
+          });
         }
         const size = this.parseWidgetSize(payload.size);
         return this.store.placeBoardWidget(
@@ -1418,6 +1758,29 @@ export class EchoEngine {
       case ECHO_RPC_METHODS.widgetsReadFiles: {
         const slug = this.assertCustomWidgetSlug(requireRpcString(payload, "slug"));
         return this.widgetRepo.readFiles(slug);
+      }
+
+      case ECHO_RPC_METHODS.widgetsStartBuild: {
+        const prompt = requireRpcString(payload, "prompt");
+        const slug =
+          payload.slug === undefined || payload.slug === null
+            ? undefined
+            : this.assertCustomWidgetSlug(requireRpcString(payload, "slug"));
+        const targetBoardId =
+          payload.targetBoardId === undefined || payload.targetBoardId === null
+            ? null
+            : (requireRpcString(payload, "targetBoardId") as BoardId);
+        return this.startWidgetBuild({
+          actor,
+          prompt,
+          ...(slug === undefined ? {} : { slug }),
+          targetBoardId,
+        });
+      }
+
+      case ECHO_RPC_METHODS.widgetsEnsureBuilderThread: {
+        const slug = this.assertCustomWidgetSlug(requireRpcString(payload, "slug"));
+        return this.ensureWidgetBuilderThread(actor, slug);
       }
 
       case ECHO_RPC_METHODS.widgetsCreate: {
@@ -1510,11 +1873,10 @@ export class EchoEngine {
             reason: `Built-in widget "${widget.slug}" does not accept capability approval.`,
           });
         }
-        this.widgetRunner.approveWidget({
+        await this.widgetRunner.approveCapabilities({
           actor,
           widgetId,
           sessionId: user.sessionId,
-          includeExec: false,
         });
         const approval = this.store.getActiveWidgetApproval(widgetId);
         if (!approval) throw new EchoRpcError({ code: "internal", reason: "Approval not persisted." });
@@ -1544,11 +1906,10 @@ export class EchoEngine {
             requiredScope: AuthSettingsWriteScope,
           });
         }
-        this.widgetRunner.approveWidget({
+        await this.widgetRunner.approveExec({
           actor,
           widgetId,
           sessionId: user.sessionId,
-          includeExec: true,
         });
         const approval = this.store.getActiveWidgetApproval(widgetId);
         if (!approval) throw new EchoRpcError({ code: "internal", reason: "Approval not persisted." });

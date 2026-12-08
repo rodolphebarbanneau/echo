@@ -4,6 +4,7 @@ import { EvidenceReference } from "./evidence.ts";
 import { VerifierConfig } from "./goal.ts";
 import {
   ActionId,
+  BoardId,
   EchoProjectId,
   EnvironmentId,
   GoalCheckId,
@@ -151,10 +152,25 @@ export const EchoMcpMergePrInput = Schema.Struct({
   idempotencyKey: IdempotencyKey,
 });
 
+export const EchoMcpBuildWidgetInput = Schema.Struct({
+  prompt: TrimmedNonEmptyString,
+  slug: Schema.optionalKey(WidgetSlug),
+  targetBoardId: Schema.optionalKey(BoardId),
+  placeOnHomeBoard: Schema.optionalKey(Schema.Boolean),
+  idempotencyKey: IdempotencyKey,
+});
+
+export const EchoMcpReadWidgetInput = Schema.Struct({
+  slug: WidgetSlug,
+  idempotencyKey: IdempotencyKey,
+});
+
 export const EchoMcpUpsertWidgetInput = Schema.Struct({
   slug: WidgetSlug,
   files: Schema.Record(Schema.String, Schema.String),
   commitMessage: TrimmedNonEmptyString,
+  placeOnBoardId: Schema.optionalKey(BoardId),
+  placeOnHomeBoard: Schema.optionalKey(Schema.Boolean),
   idempotencyKey: IdempotencyKey,
 });
 
@@ -193,6 +209,8 @@ export const ECHO_MCP_TOOL_NAMES = [
   "echo_publish_branch",
   "echo_open_pr",
   "echo_merge_pr",
+  "echo_build_widget",
+  "echo_read_widget",
   "echo_upsert_widget",
   "echo_check_widget",
   "echo_route",

@@ -36,6 +36,7 @@ import { useEffect, useRef, useState } from "react";
 import { useEcho } from "../EchoProvider";
 import { EchoMark, ProjectMonogram, shortAge } from "../components/EchoBrand";
 import { EchoPageHeader } from "../components/EchoPageHeader";
+import { useShownWorkspacePathname } from "../routes/EchoRouteView";
 import { isEditableOrModalActive } from "../echoKeys";
 import { resolveEffectiveEchoProjectId } from "../sidebar/EchoSidebar.logic";
 import { useSidebarScopeStore } from "../stores/sidebarScopeStore";
@@ -335,14 +336,14 @@ export function ActionView({
   readonly selectedActionId?: ActionId | null;
 }) {
   const { state } = useEcho();
-  const location = useLocation();
+  const { pathname: shownPathname } = useShownWorkspacePathname();
   const t3Threads = useT3ThreadShells();
   const stickyProjectId = useSidebarScopeStore((s) => s.activeProjectId);
 
   const scopedProjectId =
     echoProjectId !== undefined
       ? echoProjectId
-      : resolveEffectiveEchoProjectId(location.pathname, stickyProjectId, state, t3Threads);
+      : resolveEffectiveEchoProjectId(shownPathname, stickyProjectId, state, t3Threads);
 
   const openActions = selectOpenActions(state, scopedProjectId);
   const activeActionId = selectedActionId

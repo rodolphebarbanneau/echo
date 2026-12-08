@@ -1823,47 +1823,79 @@ export class EchoStore {
   }
 
   saveWidget(actor: string, widget: WidgetRecord): WidgetRecord {
+    const existingById = this.getWidget(widget.id);
+    const existingBySlug = this.getWidgetBySlug(widget.slug);
+    const existing = existingById ?? existingBySlug;
     if (widget.kind === "custom") {
       if (isBuiltinWidgetSlug(widget.slug)) {
         throw new Error(`Cannot overwrite reserved built-in widget slug "${widget.slug}".`);
       }
-      const existingById = this.getWidget(widget.id);
       if (existingById?.kind === "builtin") {
         throw new Error(`Cannot overwrite built-in widget "${existingById.slug}".`);
       }
-      const existingBySlug = this.getWidgetBySlug(widget.slug);
       if (existingBySlug?.kind === "builtin") {
         throw new Error(`Cannot overwrite built-in widget "${existingBySlug.slug}".`);
       }
     }
-    return this.commit(actor, "widget.saved", "widget", widget.id, { slug: widget.slug, status: widget.status }, (emit) => {
-      this.db
-        .prepare(
-          `INSERT INTO widget (id, kind, slug, origin, status, manifest_json, manifest_digest, code_digest, git_commit_sha, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-           ON CONFLICT(id) DO UPDATE SET
-             status = excluded.status,
-             manifest_json = excluded.manifest_json,
-             manifest_digest = excluded.manifest_digest,
-             code_digest = excluded.code_digest,
-             git_commit_sha = excluded.git_commit_sha,
-             updated_at = excluded.updated_at`,
-        )
-        .run(
-          widget.id,
-          widget.kind,
-          widget.slug,
-          widget.origin,
-          widget.status,
-          widget.manifest ? JSON.stringify(widget.manifest) : null,
-          widget.manifestDigest,
-          widget.codeDigest,
-          widget.gitCommitSha,
-          widget.updatedAt,
-        );
-      emit({ kind: "widget", value: widget });
-      return widget;
-    });
+    const builderThreadId = Object.prototype.hasOwnProperty.call(widget, "builderThreadId")
+      ? (widget.builderThreadId ?? null)
+      : (existing?.builderThreadId ?? null);
+    const pendingBoardId = Object.prototype.hasOwnProperty.call(widget, "pendingBoardId")
+      ? (widget.pendingBoardId ?? null)
+      : (existing?.pendingBoardId ?? null);
+    const buildPrompt = Object.prototype.hasOwnProperty.call(widget, "buildPrompt")
+      ? (widget.buildPrompt ?? null)
+      : (existing?.buildPrompt ?? null);
+    const persisted: WidgetRecord = {
+      ...widget,
+      builderThreadId,
+      pendingBoardId,
+      buildPrompt,
+    };
+    return this.commit(
+      actor,
+      "widget.saved",
+      "widget",
+      persisted.id,
+      { slug: persisted.slug, status: persisted.status },
+      (emit) => {
+        this.db
+          .prepare(
+            `INSERT INTO widget (
+               id, kind, slug, origin, status, manifest_json, manifest_digest, code_digest, git_commit_sha,
+               builder_thread_id, pending_board_id, build_prompt, updated_at
+             )
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(id) DO UPDATE SET
+               status = excluded.status,
+               manifest_json = excluded.manifest_json,
+               manifest_digest = excluded.manifest_digest,
+               code_digest = excluded.code_digest,
+               git_commit_sha = excluded.git_commit_sha,
+               builder_thread_id = excluded.builder_thread_id,
+               pending_board_id = excluded.pending_board_id,
+               build_prompt = excluded.build_prompt,
+               updated_at = excluded.updated_at`,
+          )
+          .run(
+            persisted.id,
+            persisted.kind,
+            persisted.slug,
+            persisted.origin,
+            persisted.status,
+            persisted.manifest ? JSON.stringify(persisted.manifest) : null,
+            persisted.manifestDigest,
+            persisted.codeDigest,
+            persisted.gitCommitSha,
+            builderThreadId,
+            pendingBoardId,
+            buildPrompt,
+            persisted.updatedAt,
+          );
+        emit({ kind: "widget", value: persisted });
+        return persisted;
+      },
+    );
   }
 
   deleteWidget(actor: string, widgetId: WidgetId): boolean {
@@ -2330,6 +2362,9 @@ export class EchoStore {
       manifestDigest: String(r.manifest_digest),
       codeDigest: String(r.code_digest),
       gitCommitSha: (r.git_commit_sha as string | null) ?? null,
+      builderThreadId: (r.builder_thread_id as ThreadId | null) ?? null,
+      pendingBoardId: (r.pending_board_id as BoardId | null) ?? null,
+      buildPrompt: (r.build_prompt as string | null) ?? null,
       updatedAt: r.updated_at as IsoDateTime,
     };
   }

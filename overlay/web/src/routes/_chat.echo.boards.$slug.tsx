@@ -1,11 +1,6 @@
 import { createFileRoute } from "@tanstack/react-router";
-import { BoardView } from "../echo/boards/BoardView";
 
+// The _chat layout owns EchoRouteView so Settings/Usage keeps custom boards mounted behind the modal.
 export const Route = createFileRoute("/_chat/echo/boards/$slug")({
-  component: EchoHomeBoardSlugRoute,
+  component: () => null,
 });
-
-function EchoHomeBoardSlugRoute() {
-  const { slug } = Route.useParams();
-  return <BoardView echoProjectId={null} boardSlug={slug} />;
-}

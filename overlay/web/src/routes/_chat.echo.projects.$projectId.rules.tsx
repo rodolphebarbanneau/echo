@@ -1,12 +1,6 @@
-import type { EchoProjectId } from "@echo/contracts";
 import { createFileRoute } from "@tanstack/react-router";
-import { RulesView } from "../echo/rules/RulesView";
 
+// The _chat layout owns EchoRouteView so Settings/Usage keeps RulesView mounted behind the modal.
 export const Route = createFileRoute("/_chat/echo/projects/$projectId/rules")({
-  component: EchoProjectRulesRoute,
+  component: () => null,
 });
-
-function EchoProjectRulesRoute() {
-  const { projectId } = Route.useParams();
-  return <RulesView echoProjectId={projectId as EchoProjectId} />;
-}

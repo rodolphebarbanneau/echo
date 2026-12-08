@@ -1,4 +1,4 @@
-import type { WidgetTone } from "@echo/contracts";
+import type { WidgetAudioNode, WidgetAudioStation, WidgetTone } from "@echo/contracts";
 
 /**
  * Validates that a URL uses strictly `http:` or `https:`.
@@ -20,6 +20,52 @@ export function parseSafeHttpUrl(rawUrl: string): string | null {
 
 export function isSafeHttpUrl(rawUrl: string): boolean {
   return parseSafeHttpUrl(rawUrl) !== null;
+}
+
+/**
+ * Validates that an audio stream URL uses strictly `https:` or `http:`.
+ * Rejects `javascript:`, `data:`, `blob:`, `file:`, `ftp:`, and malformed URLs.
+ */
+export function parseSafeAudioUrl(rawUrl: string): string | null {
+  return parseSafeHttpUrl(rawUrl);
+}
+
+export function isSafeAudioUrl(rawUrl: string): boolean {
+  return parseSafeAudioUrl(rawUrl) !== null;
+}
+
+export interface ResolvedAudioStations {
+  readonly defaultStreamUrl: string | null;
+  readonly stations: ReadonlyArray<WidgetAudioStation>;
+}
+
+/**
+ * Normalizes and sanitizes stations for an audio block, keeping only valid `http:`/`https:` URLs
+ * and deduplicating by normalized stream URL.
+ */
+export function resolveAudioStations(node: WidgetAudioNode): ResolvedAudioStations {
+  const safePrimary = parseSafeAudioUrl(node.streamUrl);
+  const rawStations = node.stations ?? [];
+  const seen = new Set<string>();
+  const stations: Array<WidgetAudioStation> = [];
+
+  for (const station of rawStations) {
+    const safeUrl = parseSafeAudioUrl(station.streamUrl);
+    const label = station.label.trim();
+    if (!safeUrl || !label || seen.has(safeUrl)) continue;
+    seen.add(safeUrl);
+    stations.push({ label, streamUrl: safeUrl });
+  }
+
+  // Ensure the primary stream is selectable if multiple stations are provided and primary is distinct
+  if (safePrimary && stations.length > 0 && !seen.has(safePrimary)) {
+    stations.unshift({ label: node.title.trim() || "Default", streamUrl: safePrimary });
+  }
+
+  return {
+    defaultStreamUrl: safePrimary ?? stations[0]?.streamUrl ?? null,
+    stations,
+  };
 }
 
 export function mapToneToAlertVariant(

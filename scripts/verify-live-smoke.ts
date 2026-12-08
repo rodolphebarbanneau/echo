@@ -213,9 +213,15 @@ async function main(): Promise<void> {
       result: { tools: Array<{ name: string; inputSchema?: { properties?: Record<string, unknown> } }> };
     };
     const toolNames = mcpListBody.result.tools.map((t) => t.name);
+    assert(toolNames.length === 15, `Expected 15 project-scoped MCP tools, got ${toolNames.length}`);
     assert(toolNames.includes("echo_get_context"), "MCP tools/list missing echo_get_context");
+    assert(toolNames.includes("echo_build_widget"), "MCP tools/list missing echo_build_widget");
     assert(!toolNames.includes("echo_mark_check_met"), "I1 violation: echo_mark_check_met exposed!");
     assert(!toolNames.includes("echo_route"), "I7 violation: project token should not expose echo_route");
+    assert(
+      !toolNames.includes("echo_upsert_widget"),
+      "I7 violation: project token should not expose widget-builder-only echo_upsert_widget",
+    );
     const createActionTool = mcpListBody.result.tools.find((t) => t.name === "echo_create_action");
     assert(
       createActionTool?.inputSchema?.properties &&

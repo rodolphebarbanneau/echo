@@ -311,6 +311,8 @@ export class WidgetRunner {
     const synced: Array<WidgetRecord> = [];
     for (const slug of slugs) {
       if (isBuiltinWidgetSlug(slug)) continue;
+      const existing = this.store.getWidgetBySlug(slug);
+      if (existing?.status === "building") continue;
       const files = this.repo.readFiles(slug);
       const record = this.upsertRecordFromFiles(actor, slug, files, "local", null);
       synced.push(record);
@@ -460,6 +462,9 @@ export class WidgetRunner {
       manifestDigest,
       codeDigest,
       gitCommitSha: commitSha ?? existing?.gitCommitSha ?? null,
+      builderThreadId: existing?.builderThreadId ?? null,
+      pendingBoardId: existing?.pendingBoardId ?? null,
+      buildPrompt: existing?.buildPrompt ?? null,
       updatedAt: nowIso(),
     });
   }
@@ -497,6 +502,64 @@ export class WidgetRunner {
       status: "ok",
       updatedAt: nowIso(),
     });
+  }
+
+  async approveCapabilities(input: {
+    readonly actor: string;
+    readonly widgetId: WidgetId;
+    readonly sessionId: string;
+  }): Promise<WidgetRecord> {
+    return this.approveAndRefresh({ ...input, includeExec: false });
+  }
+
+  async approveExec(input: {
+    readonly actor: string;
+    readonly widgetId: WidgetId;
+    readonly sessionId: string;
+  }): Promise<WidgetRecord> {
+    return this.approveAndRefresh({ ...input, includeExec: true });
+  }
+
+  private async approveAndRefresh(input: {
+    readonly actor: string;
+    readonly widgetId: WidgetId;
+    readonly sessionId: string;
+    readonly includeExec: boolean;
+  }): Promise<WidgetRecord> {
+    const updated = this.approveWidget(input);
+    if (updated.status !== "ok" || !updated.manifest) {
+      return updated;
+    }
+
+    const defaultSize = updated.manifest.defaultSize;
+    const snapshot = await this.refreshWidget({
+      actor: input.actor,
+      widgetId: updated.id,
+      size: defaultSize,
+    }).catch(() => null);
+
+    const pendingBoardId = updated.pendingBoardId ?? null;
+    if (pendingBoardId !== null && snapshot !== null && snapshot.error === null) {
+      if (this.store.getBoard(pendingBoardId) !== null) {
+        const existingPlacement = this.store
+          .getSnapshot()
+          .boardWidgets.find(
+            (bw) => bw.boardId === pendingBoardId && bw.widgetId === updated.id,
+          );
+        if (!existingPlacement) {
+          this.store.placeBoardWidget(input.actor, pendingBoardId, updated.id, defaultSize);
+        } else if (existingPlacement.hidden) {
+          this.store.updateBoardWidget(input.actor, existingPlacement.id, { hidden: false });
+        }
+      }
+      return this.store.saveWidget(input.actor, {
+        ...updated,
+        pendingBoardId: null,
+        updatedAt: nowIso(),
+      });
+    }
+
+    return updated;
   }
 
   async checkWidget(slug: WidgetSlug): Promise<WidgetCheckResult> {

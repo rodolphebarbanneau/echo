@@ -8,38 +8,34 @@ import {
   type BoardWidget,
   type BuiltinWidgetSlug,
   type EchoProject,
+  type EchoRpcMethod,
+  type EnvironmentId,
+  type ThreadId,
   type WidgetRecord,
   type WidgetSize,
   type WidgetSlug,
 } from "@echo/contracts";
 import { useNavigate } from "@tanstack/react-router";
 import {
-  ArrowUpIcon,
+  ArrowUpRightIcon,
   EyeOffIcon,
-  MessageSquareIcon,
   MoreHorizontalIcon,
   PencilIcon,
   PlusIcon,
   PuzzleIcon,
   SearchIcon,
+  SparklesIcon,
   Trash2Icon,
   UploadIcon,
 } from "lucide-react";
 import { useState } from "react";
 import { useEcho } from "../EchoProvider";
-import {
-  WIDGET_SIZE_ORDER,
-  WIDGET_SIZE_SHORT,
-  slugifyWidgetTitle,
-} from "../boards/BoardView.logic";
+import { WIDGET_SIZE_ORDER, WIDGET_SIZE_SHORT } from "../boards/BoardView.logic";
 import {
   BUILTIN_WIDGET_META,
   BUILTIN_WIDGET_TITLES,
   BuiltinWidgetIcon,
 } from "../boards/BuiltinWidgets";
-import { ProjectMonogram } from "../components/EchoBrand";
-import { EchoPageHeader } from "../components/EchoPageHeader";
-import { useOrchestratorPanelStore } from "../stores/orchestratorPanelStore";
 import { useSidebarScopeStore } from "../stores/sidebarScopeStore";
 import {
   AlertDialog,
@@ -51,7 +47,6 @@ import {
   AlertDialogTitle,
   Badge,
   Button,
-  Checkbox,
   Dialog,
   DialogClose,
   DialogDescription,
@@ -73,53 +68,65 @@ import {
   SelectTrigger,
   SelectValue,
   SettingsGroup,
-  SidebarInset,
   Spinner,
+  Textarea,
   Toggle,
   ToggleGroup,
-  WorkspaceBreadcrumb,
-  WorkspaceBreadcrumbItem,
-  WorkspaceBreadcrumbSeparator,
-  WorkspaceBreadcrumbText,
-  cn,
   toastManager,
 } from "../t3";
 import { WidgetImportDialog } from "./WidgetImportDialog";
-import { isValidWidgetSlug } from "./widgetCapabilities";
 
-export type WidgetTemplateId = "status" | "prs" | "actions" | "blank";
+export const WIDGET_PROMPT_PLACEHOLDER =
+  'Describe a widget — e.g. "French FIP radio" or "Failing PRs"';
 
-export const WIDGET_TEMPLATES: ReadonlyArray<{
-  readonly id: WidgetTemplateId;
-  readonly name: string;
-  readonly description: string;
-  readonly defaultSize: WidgetSize;
-}> = [
-  {
-    id: "status",
-    name: "Live Status",
-    description: "KPI stat, key-value metrics, and quick refresh reading Echo state.",
-    defaultSize: "s",
-  },
-  {
-    id: "prs",
-    name: "Pull Request Tracker",
-    description: "Tracked pull requests with status badges and direct links.",
-    defaultSize: "l",
-  },
-  {
-    id: "actions",
-    name: "Action Queue",
-    description: "Open Actions waiting for review with 1-click navigation.",
-    defaultSize: "l",
-  },
-  {
-    id: "blank",
-    name: "Blank SDK",
-    description: "Minimal defineWidget({ read, render }) starter to build from scratch.",
-    defaultSize: "l",
-  },
-];
+export interface StartWidgetBuildResult {
+  readonly widget: WidgetRecord;
+  readonly environmentId: EnvironmentId;
+  readonly threadId: ThreadId;
+}
+
+/**
+ * Starts a dedicated widget build in its own isolated builder thread via `echo.widgets.startBuild`
+ * and opens the widget immediately in Widget Studio inside the Settings Overlay Dialog.
+ */
+export async function startWidgetBuildAndOpen({
+  mutate,
+  navigate,
+  prompt,
+  targetBoardId,
+  slug,
+}: {
+  readonly mutate: <TResult>(
+    method: EchoRpcMethod,
+    payload?: Record<string, unknown>,
+  ) => Promise<TResult>;
+  readonly navigate: ReturnType<typeof useNavigate>;
+  readonly prompt: string;
+  readonly targetBoardId?: BoardId | null | undefined;
+  readonly slug?: WidgetSlug | undefined;
+}): Promise<StartWidgetBuildResult | null> {
+  const trimmed = prompt.trim();
+  if (!trimmed) return null;
+  try {
+    const res = await mutate<StartWidgetBuildResult>(ECHO_RPC_METHODS.widgetsStartBuild, {
+      prompt: trimmed,
+      ...(slug ? { slug } : {}),
+      ...(targetBoardId !== undefined ? { targetBoardId } : {}),
+    });
+    void navigate({
+      to: "/settings/widgets/$slug",
+      params: { slug: res.widget.slug },
+    });
+    return res;
+  } catch (err) {
+    toastManager.add({
+      title: "Could not start widget build",
+      description: err instanceof Error ? err.message : String(err),
+      type: "error",
+    });
+    return null;
+  }
+}
 
 type LibraryFilter = "all" | "on_board" | "custom" | "builtin";
 
@@ -139,7 +146,7 @@ function getWidgetDescription(widget: WidgetRecord): string {
   return widget.kind === "builtin"
     ? (BUILTIN_WIDGET_META[widget.slug as BuiltinWidgetSlug]?.description ??
       "Built-in Echo panel")
-    : (widget.manifest?.description ?? widget.slug);
+    : (widget.manifest?.description ?? widget.buildPrompt ?? widget.slug);
 }
 
 function getActionableStatusBadge(
@@ -152,6 +159,7 @@ function getActionableStatusBadge(
       return { label: "Error", variant: "error" };
     case "disabled":
       return { label: "Disabled", variant: "secondary" };
+    case "building":
     case "ok":
       return null;
   }
@@ -177,102 +185,53 @@ function incompatibilityLabel(widget: WidgetRecord): string | null {
 }
 
 /**
- * Shared dialog for scaffolding a custom TypeScript SDK widget with 4 starter templates
- * and inline slug collision validation.
+ * Single-prompt dialog that launches a dedicated widget builder thread and opens Widget Studio.
  */
-export function CreateCustomWidgetDialog({
+function BuildWidgetDialog({
   open,
   onOpenChange,
-  targetBoard = null,
-  onCreated,
+  boardOptions,
+  defaultBoardId,
 }: {
   readonly open: boolean;
   readonly onOpenChange: (open: boolean) => void;
-  readonly targetBoard?: Board | null | undefined;
-  readonly onCreated?: ((widget: WidgetRecord) => void) | undefined;
+  readonly boardOptions: ReadonlyArray<BoardOption>;
+  readonly defaultBoardId: BoardId | null;
 }) {
-  const { state, mutate } = useEcho();
+  const { mutate } = useEcho();
   const navigate = useNavigate();
+  const [prompt, setPrompt] = useState("");
+  const [boardIdOverride, setBoardIdOverride] = useState<BoardId | null>(null);
+  const [submitting, setSubmitting] = useState(false);
 
-  const [title, setTitle] = useState("");
-  const [slugInput, setSlugInput] = useState("");
-  const [slugTouched, setSlugTouched] = useState(false);
-  const [description, setDescription] = useState("");
-  const [template, setTemplate] = useState<WidgetTemplateId>("status");
-  const [defaultSize, setDefaultSize] = useState<WidgetSize>("s");
-  const [placeOnBoard, setPlaceOnBoard] = useState(true);
-  const [creating, setCreating] = useState(false);
+  const selectedOption =
+    boardOptions.find((opt) => opt.board.id === (boardIdOverride ?? defaultBoardId)) ??
+    boardOptions[0] ??
+    null;
 
   const resetForm = () => {
-    setTitle("");
-    setSlugInput("");
-    setSlugTouched(false);
-    setDescription("");
-    setTemplate("status");
-    setDefaultSize("s");
-    setPlaceOnBoard(true);
+    setPrompt("");
+    setBoardIdOverride(null);
   };
 
-  const resolvedSlug = (slugTouched ? slugInput : title.trim() ? slugifyWidgetTitle(title) : "")
-    .trim()
-    .toLowerCase();
-  const slugValid = resolvedSlug.length > 0 && isValidWidgetSlug(resolvedSlug);
-  const existingSlugs = new Set([...state.widgets.values()].map((w) => w.slug.toLowerCase()));
-  const slugCollides = resolvedSlug.length > 0 && existingSlugs.has(resolvedSlug);
-
-  const canSubmit = Boolean(title.trim()) && slugValid && !slugCollides && !creating;
-
   const handleSubmit = async () => {
-    const trimmedTitle = title.trim();
-    if (!trimmedTitle || !slugValid || slugCollides || creating) return;
-    setCreating(true);
+    const trimmed = prompt.trim();
+    if (!trimmed || submitting) return;
+    setSubmitting(true);
     try {
-      const created = await mutate<WidgetRecord>(ECHO_RPC_METHODS.widgetsCreate, {
-        slug: resolvedSlug as WidgetSlug,
-        title: trimmedTitle,
-        ...(description.trim() ? { description: description.trim() } : {}),
-        template,
-        defaultSize,
+      const targetBoard = selectedOption?.board ?? null;
+      const result = await startWidgetBuildAndOpen({
+        mutate,
+        navigate,
+        prompt: trimmed,
+        targetBoardId: targetBoard?.id ?? null,
       });
-
-      if (placeOnBoard && targetBoard) {
-        try {
-          await mutate(ECHO_RPC_METHODS.boardsPlaceWidget, {
-            boardId: targetBoard.id,
-            widgetId: created.id,
-            size: defaultSize,
-          });
-        } catch (placeErr) {
-          toastManager.add({
-            title: "Widget created, but could not place on board",
-            description: placeErr instanceof Error ? placeErr.message : String(placeErr),
-            type: "error",
-          });
-        }
+      if (result) {
+        resetForm();
+        onOpenChange(false);
       }
-
-      toastManager.add({
-        title: `Created "${created.manifest?.title ?? created.slug}"`,
-        type: "success",
-      });
-      resetForm();
-      onOpenChange(false);
-      if (onCreated) {
-        onCreated(created);
-      } else {
-        void navigate({
-          to: "/echo/widgets/$slug",
-          params: { slug: created.slug },
-        });
-      }
-    } catch (err) {
-      toastManager.add({
-        title: "Could not create widget",
-        description: err instanceof Error ? err.message : String(err),
-        type: "error",
-      });
     } finally {
-      setCreating(false);
+      setSubmitting(false);
     }
   };
 
@@ -280,153 +239,96 @@ export function CreateCustomWidgetDialog({
     <Dialog
       open={open}
       onOpenChange={(nextOpen) => {
-        if (!nextOpen) resetForm();
+        if (!nextOpen && !submitting) resetForm();
         onOpenChange(nextOpen);
       }}
     >
       <DialogPopup className="max-w-lg">
         <DialogHeader>
-          <DialogTitle>Create custom widget</DialogTitle>
+          <DialogTitle>Build a widget</DialogTitle>
           <DialogDescription>
-            Start from a sandboxed TypeScript SDK template and customize it in Widget Studio.
+            Describe what you want and Echo will build, check, and place the widget once it is
+            ready.
           </DialogDescription>
         </DialogHeader>
 
         <DialogPanel>
-          <div className="grid gap-3 sm:grid-cols-2">
+          <div className="space-y-4">
             <div className="space-y-1.5">
               <Label
-                htmlFor="echo-create-widget-title"
+                htmlFor="echo-build-widget-prompt"
                 className="text-xs font-medium text-muted-foreground"
               >
-                Title
+                What should it show?
               </Label>
-              <Input
-                id="echo-create-widget-title"
+              <Textarea
+                id="echo-build-widget-prompt"
                 autoFocus
-                size="compact"
-                placeholder="e.g. Release Readiness"
-                value={title}
-                onChange={(e) => setTitle(e.target.value)}
-              />
-            </div>
-
-            <div className="space-y-1.5">
-              <Label
-                htmlFor="echo-create-widget-slug"
-                className="text-xs font-medium text-muted-foreground"
-              >
-                Slug
-              </Label>
-              <Input
-                id="echo-create-widget-slug"
-                size="compact"
-                font="mono"
-                placeholder="release-readiness"
-                value={slugTouched ? slugInput : title.trim() ? slugifyWidgetTitle(title) : ""}
-                aria-invalid={((slugTouched && !slugValid) || slugCollides) || undefined}
-                onChange={(e) => {
-                  setSlugTouched(true);
-                  setSlugInput(e.target.value);
+                rows={3}
+                disabled={submitting}
+                placeholder={WIDGET_PROMPT_PLACEHOLDER}
+                value={prompt}
+                onChange={(e) => setPrompt(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && !e.shiftKey) {
+                    e.preventDefault();
+                    if (prompt.trim() && !submitting) {
+                      void handleSubmit();
+                    }
+                  }
                 }}
               />
             </div>
-          </div>
 
-          {slugCollides ? (
-            <p className="text-2xs text-destructive-foreground">
-              A widget with slug <code className="font-mono">{resolvedSlug}</code> already exists.
-              Choose a different slug.
-            </p>
-          ) : slugTouched && !slugValid ? (
-            <p className="text-2xs text-destructive-foreground">
-              Use lowercase letters, numbers, and hyphens only (for example,{" "}
-              <code className="font-mono">release-readiness</code>).
-            </p>
-          ) : null}
-
-          <div className="space-y-1.5">
-            <Label
-              htmlFor="echo-create-widget-desc"
-              className="text-xs font-medium text-muted-foreground"
-            >
-              Description (optional)
-            </Label>
-            <Input
-              id="echo-create-widget-desc"
-              size="compact"
-              placeholder="What this widget tracks at a glance"
-              value={description}
-              onChange={(e) => setDescription(e.target.value)}
-            />
-          </div>
-
-          <div className="space-y-2">
-            <span className="text-xs font-medium text-muted-foreground">Starter template</span>
-            <div className="grid gap-2 sm:grid-cols-2">
-              {WIDGET_TEMPLATES.map((tpl) => {
-                const selected = template === tpl.id;
-                return (
-                  <button
-                    key={tpl.id}
-                    type="button"
-                    onClick={() => {
-                      setTemplate(tpl.id);
-                      setDefaultSize(tpl.defaultSize);
-                    }}
-                    className={cn(
-                      "flex cursor-pointer flex-col gap-1 rounded-xl border p-3 text-left transition-colors focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none",
-                      selected
-                        ? "border-primary bg-primary/6"
-                        : "border-border bg-card hover:border-foreground/25 hover:bg-accent",
-                    )}
+            {boardOptions.length > 0 && selectedOption ? (
+              <div className="space-y-1.5">
+                <Label
+                  htmlFor="echo-build-widget-board"
+                  className="text-xs font-medium text-muted-foreground"
+                >
+                  Place on board when ready
+                </Label>
+                <Select
+                  value={selectedOption.board.id}
+                  disabled={submitting}
+                  onValueChange={(val) => {
+                    if (typeof val === "string") {
+                      setBoardIdOverride(val as BoardId);
+                    }
+                  }}
+                >
+                  <SelectTrigger
+                    id="echo-build-widget-board"
+                    size="compact"
+                    className="w-full"
+                    aria-label="Target board"
                   >
-                    <span className="text-sm font-medium text-foreground">{tpl.name}</span>
-                    <span className="text-xs leading-snug text-muted-foreground">
-                      {tpl.description}
-                    </span>
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <div className="flex items-center gap-2">
-              <span className="text-xs font-medium text-muted-foreground">Default size</span>
-              <ToggleGroup
-                variant="segmented"
-                value={[defaultSize]}
-                onValueChange={(vals) => {
-                  const next = vals[0] as WidgetSize | undefined;
-                  if (next) setDefaultSize(next);
-                }}
-              >
-                {WIDGET_SIZE_ORDER.map((sz) => (
-                  <Toggle key={sz} value={sz} className="px-2.5 text-xs">
-                    {WIDGET_SIZE_SHORT[sz]}
-                  </Toggle>
-                ))}
-              </ToggleGroup>
-            </div>
-
-            {targetBoard ? (
-              <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-muted-foreground">
-                <Checkbox
-                  checked={placeOnBoard}
-                  onCheckedChange={(checked) => setPlaceOnBoard(Boolean(checked))}
-                />
-                <span>Add to &ldquo;{targetBoard.title}&rdquo;</span>
-              </label>
+                    <SelectValue>{selectedOption.label}</SelectValue>
+                  </SelectTrigger>
+                  <SelectPopup>
+                    {boardOptions.map((opt) => (
+                      <SelectItem key={opt.board.id} value={opt.board.id}>
+                        {opt.label}
+                      </SelectItem>
+                    ))}
+                  </SelectPopup>
+                </Select>
+              </div>
             ) : null}
           </div>
         </DialogPanel>
 
         <DialogFooter>
-          <DialogClose render={<Button variant="outline">Cancel</Button>} />
-          <Button disabled={!canSubmit} onClick={() => void handleSubmit()}>
-            {creating ? <Spinner size="xs" /> : <PlusIcon className="size-3.5" />}
-            <span>{creating ? "Creating..." : "Create & open Studio"}</span>
+          <DialogClose
+            render={
+              <Button variant="outline" disabled={submitting}>
+                Cancel
+              </Button>
+            }
+          />
+          <Button disabled={!prompt.trim() || submitting} onClick={() => void handleSubmit()}>
+            {submitting ? <Spinner size="xs" /> : <SparklesIcon className="size-3.5" />}
+            <span>{submitting ? "Starting..." : "Build it"}</span>
           </Button>
         </DialogFooter>
       </DialogPopup>
@@ -435,9 +337,9 @@ export function CreateCustomWidgetDialog({
 }
 
 /**
- * Full Widgets Library route (`/echo/widgets`).
- * Lets users manage built-in panels and custom widgets across all boards,
- * create or import widgets, and ask Echo to build a new custom widget.
+ * Widgets Library view rendered inside the Settings Overlay Dialog (`/settings/widgets`).
+ * Lets users manage built-in panels and custom widgets across boards, import bundles,
+ * and start dedicated custom widget builds.
  */
 export function WidgetsLibraryView() {
   const { state, mutate } = useEcho();
@@ -450,10 +352,11 @@ export function WidgetsLibraryView() {
   const [busyKey, setBusyKey] = useState<string | null>(null);
 
   const [importOpen, setImportOpen] = useState(false);
-  const [createOpen, setCreateOpen] = useState(false);
+  const [buildDialogOpen, setBuildDialogOpen] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState<WidgetRecord | null>(null);
   const [deleting, setDeleting] = useState(false);
   const [buildPrompt, setBuildPrompt] = useState("");
+  const [buildingPrompt, setBuildingPrompt] = useState(false);
 
   const activeProjects = selectActiveProjects(state);
   const scopedProject =
@@ -498,6 +401,8 @@ export function WidgetsLibraryView() {
   const targetPlacements = targetBoard ? selectBoardWidgets(state, targetBoard.id, true) : [];
   const placementByWidgetId = new Map<string, BoardWidget>();
   for (const bw of targetPlacements) {
+    const widget = state.widgets.get(bw.widgetId);
+    if (widget?.status === "building") continue;
     if (!placementByWidgetId.has(bw.widgetId)) {
       placementByWidgetId.set(bw.widgetId, bw);
     }
@@ -508,6 +413,7 @@ export function WidgetsLibraryView() {
   for (const bw of state.boardWidgets.values()) {
     if (bw.hidden) continue;
     if (!state.boards.has(bw.boardId)) continue;
+    if (state.widgets.get(bw.widgetId)?.status === "building") continue;
     visibleBoardCountByWidgetId.set(
       bw.widgetId,
       (visibleBoardCountByWidgetId.get(bw.widgetId) ?? 0) + 1,
@@ -535,7 +441,14 @@ export function WidgetsLibraryView() {
     .filter((bw) => !bw.hidden)
     .flatMap((bw) => {
       const widget = state.widgets.get(bw.widgetId);
-      if (!widget || !matchesQuery(widget) || !matchesKindFilter(widget)) return [];
+      if (
+        !widget ||
+        widget.status === "building" ||
+        !matchesQuery(widget) ||
+        !matchesKindFilter(widget)
+      ) {
+        return [];
+      }
       return [{ widget, placement: bw }];
     });
 
@@ -544,11 +457,18 @@ export function WidgetsLibraryView() {
     .filter((bw) => bw.hidden)
     .flatMap((bw) => {
       const widget = state.widgets.get(bw.widgetId);
-      if (!widget || !matchesQuery(widget) || !matchesKindFilter(widget)) return [];
+      if (
+        !widget ||
+        widget.status === "building" ||
+        !matchesQuery(widget) ||
+        !matchesKindFilter(widget)
+      ) {
+        return [];
+      }
       return [{ widget, placement: bw }];
     });
 
-  // Group 3: Custom widgets not currently placed on target board
+  // Group 3: Custom widgets not currently placed on target board (including building widgets)
   const unplacedCustomWidgets =
     filter === "on_board" || filter === "builtin"
       ? []
@@ -578,7 +498,7 @@ export function WidgetsLibraryView() {
           });
 
   const handlePlace = async (widget: WidgetRecord) => {
-    if (!targetBoard) return;
+    if (!targetBoard || widget.status === "building") return;
     const key = `place:${widget.id}`;
     setBusyKey(key);
     try {
@@ -607,6 +527,7 @@ export function WidgetsLibraryView() {
   };
 
   const handleRestore = async (bw: BoardWidget, widget: WidgetRecord) => {
+    if (widget.status === "building") return;
     const key = `restore:${bw.id}`;
     setBusyKey(key);
     try {
@@ -716,17 +637,28 @@ export function WidgetsLibraryView() {
     }
   };
 
-  const handleBuildWithEchoSubmit = () => {
+  const handleBuildWithEchoSubmit = async () => {
     const trimmed = buildPrompt.trim();
-    if (!trimmed) return;
-    useOrchestratorPanelStore
-      .getState()
-      .prefillPrompt(`Build a custom Echo widget: ${trimmed}`);
-    setBuildPrompt("");
+    if (!trimmed || buildingPrompt) return;
+    setBuildingPrompt(true);
+    try {
+      const result = await startWidgetBuildAndOpen({
+        mutate,
+        navigate,
+        prompt: trimmed,
+        targetBoardId: targetBoard?.id ?? null,
+      });
+      if (result) {
+        setBuildPrompt("");
+      }
+    } finally {
+      setBuildingPrompt(false);
+    }
   };
 
   const renderWidgetRow = (widget: WidgetRecord, placement: BoardWidget | null) => {
     const isCustom = widget.kind === "custom";
+    const isBuilding = isCustom && widget.status === "building";
     const title = getWidgetTitle(widget);
     const description = getWidgetDescription(widget);
     const visibleCount = visibleBoardCountByWidgetId.get(widget.id) ?? 0;
@@ -736,7 +668,8 @@ export function WidgetsLibraryView() {
     const compatible = isWidgetCompatibleWithBoard(widget, targetBoard);
     const rowBusy =
       busyKey !== null &&
-      (busyKey.endsWith(`:${widget.id}`) || (placement !== null && busyKey.endsWith(`:${placement.id}`)));
+      (busyKey.endsWith(`:${widget.id}`) ||
+        (placement !== null && busyKey.endsWith(`:${placement.id}`)));
 
     return (
       <div
@@ -753,23 +686,24 @@ export function WidgetsLibraryView() {
           </div>
           <div className="min-w-0 flex-1 space-y-0.5">
             <div className="flex flex-wrap items-center gap-2">
-              {isCustom ? (
-                <button
-                  type="button"
-                  className="cursor-pointer truncate text-sm font-medium text-foreground underline-offset-2 hover:underline focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
-                  onClick={() =>
-                    void navigate({
-                      to: "/echo/widgets/$slug",
-                      params: { slug: widget.slug },
-                    })
-                  }
-                >
-                  {title}
-                </button>
-              ) : (
-                <span className="truncate text-sm font-medium text-foreground">{title}</span>
-              )}
-              {statusBadge ? (
+              <button
+                type="button"
+                className="cursor-pointer truncate text-sm font-medium text-foreground underline-offset-2 hover:underline focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+                onClick={() =>
+                  void navigate({
+                    to: "/settings/widgets/$slug",
+                    params: { slug: widget.slug },
+                  })
+                }
+              >
+                {title}
+              </button>
+              {isBuilding ? (
+                <Badge variant="info" size="sm">
+                  <Spinner size="xs" />
+                  <span>Building...</span>
+                </Badge>
+              ) : statusBadge ? (
                 <Badge variant={statusBadge.variant} size="sm">
                   {statusBadge.label}
                 </Badge>
@@ -777,7 +711,7 @@ export function WidgetsLibraryView() {
             </div>
             <p className="truncate text-xs text-muted-foreground">{description}</p>
             <p className="text-2xs text-muted-foreground tabular-nums">
-              {formatPlacementSummary(visibleCount)}
+              {isBuilding ? "Building in Widget Studio" : formatPlacementSummary(visibleCount)}
             </p>
           </div>
         </div>
@@ -793,11 +727,7 @@ export function WidgetsLibraryView() {
                 }
               }}
             >
-              <SelectTrigger
-                size="compact"
-                className="w-24"
-                aria-label={`Size for ${title}`}
-              >
+              <SelectTrigger size="compact" className="w-24" aria-label={`Size for ${title}`}>
                 <SelectValue>{WIDGET_SIZE_SHORT[placement.size]}</SelectValue>
               </SelectTrigger>
               <SelectPopup>
@@ -816,17 +746,26 @@ export function WidgetsLibraryView() {
               variant="outline"
               onClick={() =>
                 void navigate({
-                  to: "/echo/widgets/$slug",
+                  to: "/settings/widgets/$slug",
                   params: { slug: widget.slug },
                 })
               }
             >
-              <PencilIcon className="size-3" />
-              <span>Edit</span>
+              {isBuilding ? (
+                <>
+                  <span>Open Studio</span>
+                  <ArrowUpRightIcon className="size-3" />
+                </>
+              ) : (
+                <>
+                  <PencilIcon className="size-3" />
+                  <span>Edit</span>
+                </>
+              )}
             </Button>
           ) : null}
 
-          {isVisibleOnTarget && placement ? (
+          {isBuilding ? null : isVisibleOnTarget && placement ? (
             isCustom ? (
               <Button
                 size="xs"
@@ -907,73 +846,35 @@ export function WidgetsLibraryView() {
     unplacedBuiltinWidgets.length > 0;
 
   return (
-    <SidebarInset className="flex h-dvh min-h-0 flex-col overflow-hidden bg-background [background-image:none]">
-      <EchoPageHeader
-        left={
-          <WorkspaceBreadcrumb ariaLabel="Widgets library breadcrumb">
-            <WorkspaceBreadcrumbItem>
-              <button
-                type="button"
-                className="inline-flex cursor-pointer items-center gap-1.5 rounded-md px-1 py-0.5 text-muted-foreground transition-colors hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
-                onClick={() => {
-                  if (scopedProject) {
-                    void navigate({
-                      to: "/echo/projects/$projectId/board",
-                      params: { projectId: scopedProject.id },
-                    });
-                  } else {
-                    void navigate({ to: "/echo/board" });
-                  }
-                }}
-              >
-                {scopedProject ? (
-                  <ProjectMonogram
-                    name={scopedProject.name}
-                    color={scopedProject.color}
-                    size="sm"
-                  />
-                ) : null}
-                <WorkspaceBreadcrumbText>
-                  {scopedProject ? scopedProject.name : "Home"}
-                </WorkspaceBreadcrumbText>
-              </button>
-            </WorkspaceBreadcrumbItem>
-            <WorkspaceBreadcrumbSeparator />
-            <WorkspaceBreadcrumbItem current>
-              <WorkspaceBreadcrumbText>Widgets</WorkspaceBreadcrumbText>
-            </WorkspaceBreadcrumbItem>
-          </WorkspaceBreadcrumb>
-        }
-        right={
-          <div className="flex items-center gap-1.5">
-            <Button variant="outline" size="sm" onClick={() => setImportOpen(true)}>
-              <UploadIcon className="size-3.5" />
-              <span>Import</span>
-            </Button>
-            <Button size="sm" onClick={() => setCreateOpen(true)}>
-              <PlusIcon className="size-3.5" />
-              <span>Create widget</span>
-            </Button>
-          </div>
-        }
-      />
-
+    <div className="flex min-h-0 flex-1 flex-col overflow-hidden bg-background text-foreground">
       <ScrollArea
         scrollFade
         focusRing={false}
         viewportTabIndex={-1}
         className="topbar-scroll-fade min-h-0 flex-1"
       >
-        <div className="mx-auto max-w-[960px] space-y-7 px-6 pt-8 pb-20 sm:px-10">
-          {/* Header */}
-          <header className="space-y-1.5">
-            <h1 className="text-2xl font-semibold tracking-[-0.022em] text-foreground">Widgets</h1>
-            <p className="max-w-[60ch] text-sm leading-relaxed text-muted-foreground">
-              Built-in panels and custom widgets across your boards.
-            </p>
+        <div className="mx-auto w-full max-w-[920px] space-y-6 px-6 py-6 pb-16 sm:px-8">
+          {/* Header row */}
+          <header className="flex flex-wrap items-start justify-between gap-4">
+            <div className="space-y-1">
+              <h1 className="text-xl font-semibold tracking-[-0.02em] text-foreground">Widgets</h1>
+              <p className="max-w-[56ch] text-sm leading-relaxed text-muted-foreground">
+                Built-in panels and custom widgets across your boards.
+              </p>
+            </div>
+            <div className="flex shrink-0 items-center gap-1.5">
+              <Button variant="outline" size="sm" onClick={() => setImportOpen(true)}>
+                <UploadIcon className="size-3.5" />
+                <span>Import</span>
+              </Button>
+              <Button size="sm" onClick={() => setBuildDialogOpen(true)}>
+                <PlusIcon className="size-3.5" />
+                <span>Build widget</span>
+              </Button>
+            </div>
           </header>
 
-          {/* Single clean toolbar */}
+          {/* Filter & board selector toolbar */}
           <div className="flex flex-wrap items-center gap-2.5">
             <div className="relative min-w-[200px] flex-1">
               <SearchIcon
@@ -1050,7 +951,7 @@ export function WidgetsLibraryView() {
                   {query
                     ? `No widgets match "${search.trim()}".`
                     : filter === "custom"
-                      ? "No custom widgets yet. Create one from a template or import a bundle."
+                      ? "No custom widgets yet. Describe one for Echo to build or import a bundle."
                       : filter === "on_board"
                         ? `No widgets are placed on ${targetBoardLabel} yet.`
                         : "No widgets available."}
@@ -1061,9 +962,9 @@ export function WidgetsLibraryView() {
                       <UploadIcon className="size-3" />
                       <span>Import</span>
                     </Button>
-                    <Button size="xs" onClick={() => setCreateOpen(true)}>
-                      <PlusIcon className="size-3" />
-                      <span>Create widget</span>
+                    <Button size="xs" onClick={() => setBuildDialogOpen(true)}>
+                      <SparklesIcon className="size-3" />
+                      <span>Build widget</span>
                     </Button>
                   </div>
                 ) : null}
@@ -1135,36 +1036,39 @@ export function WidgetsLibraryView() {
             </div>
           )}
 
-          {/* Bottom "Build a widget with Echo" SettingsGroup */}
+          {/* Bottom "A new one" SettingsGroup */}
           <section>
-            <h2 className="mb-2 text-xs font-medium text-muted-foreground">
-              Build a widget with Echo
-            </h2>
+            <h2 className="mb-2 text-xs font-medium text-muted-foreground">A new one</h2>
             <SettingsGroup>
               <form
                 className="flex flex-wrap items-center gap-2.5 px-4 py-3.5"
                 onSubmit={(e) => {
                   e.preventDefault();
-                  handleBuildWithEchoSubmit();
+                  void handleBuildWithEchoSubmit();
                 }}
               >
                 <div className="relative min-w-[220px] flex-1">
-                  <MessageSquareIcon
+                  <SparklesIcon
                     aria-hidden="true"
                     className="pointer-events-none absolute top-1/2 left-3 z-10 size-3.5 -translate-y-1/2 text-muted-foreground"
                   />
                   <Input
                     size="compact"
                     className="w-full [&_input]:pl-8"
-                    placeholder="Describe a custom widget to build (e.g. Deploy status from GitHub)..."
-                    aria-label="Describe a custom widget to build"
+                    placeholder={WIDGET_PROMPT_PLACEHOLDER}
+                    aria-label="Describe a widget"
+                    disabled={buildingPrompt}
                     value={buildPrompt}
                     onChange={(e) => setBuildPrompt(e.target.value)}
                   />
                 </div>
-                <Button type="submit" size="sm" disabled={!buildPrompt.trim()}>
-                  <ArrowUpIcon className="size-3.5" />
-                  <span>Ask Echo</span>
+                <Button type="submit" size="sm" disabled={!buildPrompt.trim() || buildingPrompt}>
+                  {buildingPrompt ? (
+                    <Spinner size="xs" />
+                  ) : (
+                    <SparklesIcon className="size-3.5" />
+                  )}
+                  <span>{buildingPrompt ? "Starting..." : "Build it"}</span>
                 </Button>
               </form>
             </SettingsGroup>
@@ -1172,17 +1076,18 @@ export function WidgetsLibraryView() {
         </div>
       </ScrollArea>
 
-      <CreateCustomWidgetDialog
-        open={createOpen}
-        onOpenChange={setCreateOpen}
-        targetBoard={targetBoard}
+      <BuildWidgetDialog
+        open={buildDialogOpen}
+        onOpenChange={setBuildDialogOpen}
+        boardOptions={boardOptions}
+        defaultBoardId={targetBoard?.id ?? null}
       />
 
       <WidgetImportDialog
         open={importOpen}
         onOpenChange={setImportOpen}
         onImported={(widget) =>
-          void navigate({ to: "/echo/widgets/$slug", params: { slug: widget.slug } })
+          void navigate({ to: "/settings/widgets/$slug", params: { slug: widget.slug } })
         }
       />
 
@@ -1203,7 +1108,13 @@ export function WidgetsLibraryView() {
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
-            <AlertDialogClose render={<Button variant="outline" disabled={deleting}>Cancel</Button>} />
+            <AlertDialogClose
+              render={
+                <Button variant="outline" disabled={deleting}>
+                  Cancel
+                </Button>
+              }
+            />
             <Button
               variant="destructive"
               disabled={deleting}
@@ -1215,6 +1126,6 @@ export function WidgetsLibraryView() {
           </AlertDialogFooter>
         </AlertDialogPopup>
       </AlertDialog>
-    </SidebarInset>
+    </div>
   );
 }

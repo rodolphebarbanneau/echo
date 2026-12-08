@@ -1,5 +1,8 @@
 import type { CSSProperties, SVGProps } from "react";
 import { cn } from "../t3";
+import { generateIdenticon } from "./identicon";
+
+export { generateIdenticon, type IdenticonSpec } from "./identicon";
 
 export const ECHO_PROJECT_COLORS = [
   "#6366f1",
@@ -11,6 +14,81 @@ export const ECHO_PROJECT_COLORS = [
   "#ec4899",
   "#8b5cf6",
 ] as const;
+
+/**
+ * Circular deterministic avatar seeded from the Echo environment alias/ID (or a future hosted user
+ * avatar image URL). Designed for the top-right account/workspace menu slot.
+ */
+export function EnvironmentAvatar({
+  seed,
+  avatarUrl,
+  label = "Workspace avatar",
+  size = 28,
+  className,
+}: {
+  readonly seed: string;
+  readonly avatarUrl?: string | null | undefined;
+  readonly label?: string | undefined;
+  readonly size?: number | undefined;
+  readonly className?: string | undefined;
+}) {
+  if (avatarUrl) {
+    return (
+      <img
+        src={avatarUrl}
+        alt={label}
+        width={size}
+        height={size}
+        data-echo-account-avatar=""
+        className={cn("shrink-0 rounded-full object-cover select-none", className)}
+        style={{ width: size, height: size }}
+      />
+    );
+  }
+
+  const { accent, cells } = generateIdenticon(seed);
+  const style = {
+    width: size,
+    height: size,
+    "--avatar-accent": accent,
+  } as CSSProperties;
+
+  return (
+    <span
+      aria-hidden="true"
+      data-echo-account-avatar=""
+      data-avatar-accent={accent}
+      style={style}
+      className={cn(
+        "relative inline-flex shrink-0 items-center justify-center overflow-hidden rounded-full select-none",
+        "bg-[color-mix(in_srgb,var(--avatar-accent)_16%,var(--color-card))]",
+        "shadow-[inset_0_0_0_1px_color-mix(in_srgb,var(--avatar-accent)_28%,transparent)]",
+        className,
+      )}
+    >
+      <svg
+        width={size}
+        height={size}
+        viewBox="0 0 28 28"
+        fill="none"
+        xmlns="http://www.w3.org/2000/svg"
+        className="size-full"
+      >
+        {cells.map(({ row, col }) => (
+          <rect
+            key={`${row}-${col}`}
+            x={6.65 + col * 3}
+            y={6.65 + row * 3}
+            width={2.65}
+            height={2.65}
+            rx={0.65}
+            fill={accent}
+          />
+        ))}
+      </svg>
+    </span>
+  );
+}
 
 /**
  * Echo geometric mark (mockup/docs/mark.md & brand/echo-mark.svg).

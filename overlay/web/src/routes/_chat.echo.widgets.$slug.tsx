@@ -1,12 +1,11 @@
-import type { WidgetSlug } from "@echo/contracts";
-import { createFileRoute } from "@tanstack/react-router";
-import { WidgetView } from "../echo/widgets/WidgetView";
+import { createFileRoute, redirect } from "@tanstack/react-router";
 
 export const Route = createFileRoute("/_chat/echo/widgets/$slug")({
-  component: EchoWidgetRoute,
+  beforeLoad: ({ params }) => {
+    throw redirect({
+      to: "/settings/widgets/$slug",
+      params: { slug: params.slug },
+      replace: true,
+    });
+  },
 });
-
-function EchoWidgetRoute() {
-  const { slug } = Route.useParams();
-  return <WidgetView slug={slug as WidgetSlug} />;
-}

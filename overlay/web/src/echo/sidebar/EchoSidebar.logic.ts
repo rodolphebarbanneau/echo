@@ -12,6 +12,7 @@ import type {
   ActionId,
   EchoProject,
   EchoProjectId,
+  EffectRecord,
   Goal,
   GoalCheck,
   GoalId,
@@ -79,9 +80,17 @@ export interface ProjectCardSummary extends ProjectSidebarSummary {
   readonly workingCount: number;
   readonly failedCount: number;
   readonly waitingCount: number;
+  readonly landedTodayCount: number;
+  readonly settleHoldReason: string | null;
   readonly pulseSquares: ReadonlyArray<ThreadPulseSquare>;
   readonly latestActivityAt: string;
   readonly isActive: boolean;
+}
+
+export interface PartitionedHomeProjects {
+  readonly active: ReadonlyArray<ProjectCardSummary>;
+  readonly idle: ReadonlyArray<ProjectCardSummary>;
+  readonly settled: ReadonlyArray<ProjectCardSummary>;
 }
 
 export interface EchoRouteContext {
@@ -236,13 +245,19 @@ export function collectOrchestratorThreadIds(state: EchoClientState): ReadonlySe
       ids.add(wake.orchestratorThreadId);
     }
   }
+  for (const widget of state.widgets.values()) {
+    if (widget.builderThreadId) {
+      ids.add(widget.builderThreadId);
+    }
+  }
   return ids;
 }
 
 /**
- * Filters out archived T3 projects and internal Master orchestrator workspaces
- * (`<echo-home>/orchestrators/*` or any project hosting a Home/Project/Wake orchestrator thread)
- * so repo pickers and "New thread" never expose or target internal orchestrator folders.
+ * Filters out archived T3 projects and internal Master orchestrator / widget-builder workspaces
+ * (`<echo-home>/orchestrators/*`, `<echo-home>/widget-builders/*`, or any project hosting a
+ * Home/Project/Wake orchestrator or Widget builder thread) so repo pickers and "New thread"
+ * never expose or target internal Echo folders.
  */
 export function filterWorkT3Projects<T extends SidebarT3Project>(
   state: EchoClientState,
@@ -277,7 +292,11 @@ export function filterWorkT3Projects<T extends SidebarT3Project>(
         root.includes("/orchestrators/") ||
         root.includes("\\orchestrators\\") ||
         root.endsWith("/orchestrators") ||
-        root.endsWith("\\orchestrators")
+        root.endsWith("\\orchestrators") ||
+        root.includes("/widget-builders/") ||
+        root.includes("\\widget-builders\\") ||
+        root.endsWith("/widget-builders") ||
+        root.endsWith("\\widget-builders")
       ) {
         return false;
       }
@@ -287,13 +306,53 @@ export function filterWorkT3Projects<T extends SidebarT3Project>(
   });
 }
 
-export function formatRepoSummary(repoCount: number, activeGoalCount = 0): string {
+export function formatRepoSummary(
+  repoCount: number,
+  activeGoalCount = 0,
+  environmentNames: ReadonlyArray<string> = [],
+): string {
   if (repoCount <= 0) {
     return activeGoalCount > 0
       ? `${activeGoalCount} ${activeGoalCount === 1 ? "goal" : "goals"}`
       : "No repos linked";
   }
-  return repoCount === 1 ? "1 repo" : `${repoCount} repos`;
+  const base = repoCount === 1 ? "1 repo" : `${repoCount} repos`;
+  const uniqueEnvNames: Array<string> = [];
+  const seen = new Set<string>();
+  for (const rawName of environmentNames) {
+    const name = rawName.trim();
+    if (!name || seen.has(name)) continue;
+    seen.add(name);
+    uniqueEnvNames.push(name);
+  }
+  return uniqueEnvNames.length > 0 ? `${base} · ${uniqueEnvNames.join(", ")}` : base;
+}
+
+export function formatProjectSettleHoldReason(counts: {
+  readonly workingCount: number;
+  readonly failedCount: number;
+  readonly waitingCount: number;
+  readonly openActionCount: number;
+}): string | null {
+  const parts: Array<string> = [];
+  if (counts.workingCount > 0) {
+    parts.push(
+      `${counts.workingCount} ${counts.workingCount === 1 ? "thread" : "threads"} working`,
+    );
+  }
+  if (counts.failedCount > 0) {
+    parts.push(
+      `${counts.failedCount} ${counts.failedCount === 1 ? "thread" : "threads"} failed`,
+    );
+  }
+  if (counts.waitingCount > 0) {
+    parts.push(`${counts.waitingCount} waiting`);
+  }
+  if (counts.openActionCount > 0) {
+    parts.push(`${counts.openActionCount} waiting on you`);
+  }
+  if (parts.length === 0) return null;
+  return `Can't settle yet: ${parts.join(", ")}`;
 }
 
 export function threadVisualStatus(thread: SidebarThreadShell): ThreadVisualStatus {
@@ -381,19 +440,74 @@ const PULSE_TONE_PRIORITY: Record<ThreadPulseSquare["tone"], number> = {
   idle: 4,
 };
 
+const MAX_PULSE_SQUARES = 14;
+
 function maxIso(a: string, b: string | null | undefined): string {
   if (!b) return a;
   return b > a ? b : a;
 }
 
-export function buildProjectCardSummaries(
+function isSameLocalCalendarDay(tsMs: number, nowMs: number): boolean {
+  const target = new Date(tsMs);
+  const now = new Date(nowMs);
+  return (
+    target.getFullYear() === now.getFullYear() &&
+    target.getMonth() === now.getMonth() &&
+    target.getDate() === now.getDate()
+  );
+}
+
+function resolveEffectEchoProjectId(
+  state: EchoClientState,
+  effect: EffectRecord,
+  memberMap: ReadonlyMap<string, EchoProjectId>,
+): EchoProjectId | null {
+  if (effect.actionId) {
+    const action = state.actions.get(effect.actionId);
+    if (action?.echoProjectId) return action.echoProjectId;
+  }
+  if (effect.wakeId) {
+    const wake = state.wakes.get(effect.wakeId);
+    if (wake?.echoProjectId) return wake.echoProjectId;
+  }
+  if ("projectId" in effect.payload) {
+    const byMember = memberMap.get(`${effect.payload.environmentId}:${effect.payload.projectId}`);
+    if (byMember) return byMember;
+  }
+  if ("threadId" in effect.payload && effect.payload.threadId) {
+    const managed = state.managedThreads.get(
+      managedThreadKey(effect.payload.environmentId, effect.payload.threadId),
+    );
+    if (managed?.echoProjectId) return managed.echoProjectId;
+  }
+  return null;
+}
+
+function compareProjectSummaries(
+  a: ProjectCardSummary,
+  b: ProjectCardSummary,
+  sortBy: SidebarSortMode,
+): number {
+  if (sortBy === "created") {
+    return (
+      b.project.createdAt.localeCompare(a.project.createdAt) ||
+      a.project.name.localeCompare(b.project.name)
+    );
+  }
+  return (
+    b.latestActivityAt.localeCompare(a.latestActivityAt) ||
+    a.project.name.localeCompare(b.project.name)
+  );
+}
+
+export function partitionHomeProjects(
   state: EchoClientState,
   threads: ReadonlyArray<SidebarThreadShell>,
   searchQuery: string,
   sortBy: SidebarSortMode = "recent",
   nowMs = Date.now(),
   t3Projects: ReadonlyArray<SidebarT3Project> = [],
-): ReadonlyArray<ProjectCardSummary> {
+): PartitionedHomeProjects {
   const orchestratorIds = collectOrchestratorThreadIds(state);
   const memberMap = buildMemberToProjectMap(state);
   const repoNameByKey = new Map(
@@ -401,14 +515,22 @@ export function buildProjectCardSummaries(
   );
   const q = searchQuery.trim().toLowerCase();
 
-  // Group open, non-orchestrator, non-settled threads by EchoProjectId
+  // Group open, non-orchestrator, non-settled threads by EchoProjectId,
+  // and track latest thread activity across all non-deleted project threads.
   const threadsByProject = new Map<EchoProjectId, Array<SidebarThreadShell>>();
+  const latestThreadAtByProject = new Map<EchoProjectId, string>();
   for (const thread of threads) {
     if (thread.deletedAt !== null) continue;
     if (orchestratorIds.has(thread.id as ThreadId)) continue;
-    if (isThreadSettled(thread) || isThreadSnoozed(thread, nowMs)) continue;
     const projectId = resolveThreadEchoProjectId(state, thread, memberMap);
     if (!projectId) continue;
+
+    latestThreadAtByProject.set(
+      projectId,
+      maxIso(latestThreadAtByProject.get(projectId) ?? "", thread.updatedAt),
+    );
+
+    if (isThreadSettled(thread) || isThreadSnoozed(thread, nowMs)) continue;
     const bucket = threadsByProject.get(projectId);
     if (bucket) {
       bucket.push(thread);
@@ -417,10 +539,39 @@ export function buildProjectCardSummaries(
     }
   }
 
-  const summaries: Array<ProjectCardSummary> = [];
-  for (const project of selectActiveProjects(state)) {
+  // Count completed merge_pr effects that landed today per Echo project.
+  const landedTodayByProject = new Map<EchoProjectId, { count: number; latestAt: string }>();
+  for (const effect of state.effects.values()) {
+    if (effect.kind !== "merge_pr" || effect.status !== "done") continue;
+    const landedAt = effect.finishedAt ?? effect.createdAt;
+    const ts = Date.parse(landedAt);
+    if (Number.isNaN(ts) || !isSameLocalCalendarDay(ts, nowMs)) continue;
+    const projectId = resolveEffectEchoProjectId(state, effect, memberMap);
+    if (!projectId) continue;
+    const existing = landedTodayByProject.get(projectId);
+    if (existing) {
+      existing.count += 1;
+      existing.latestAt = maxIso(existing.latestAt, landedAt);
+    } else {
+      landedTodayByProject.set(projectId, { count: 1, latestAt: landedAt });
+    }
+  }
+
+  const active: Array<ProjectCardSummary> = [];
+  const idle: Array<ProjectCardSummary> = [];
+  const settled: Array<ProjectCardSummary> = [];
+
+  for (const project of state.projects.values()) {
     const members = selectProjectMembers(state, project.id);
     const projectGoals = selectProjectGoals(state, project.id);
+
+    const envNames: Array<string> = [];
+    for (const member of members) {
+      const env = state.environments.get(member.environmentId);
+      if (env && env.status !== "removed" && env.name) {
+        envNames.push(env.name);
+      }
+    }
 
     if (q) {
       const nameMatches = project.name.toLowerCase().includes(q);
@@ -435,6 +586,8 @@ export function buildProjectCardSummaries(
     const leadGoal = selectLeadGoal(state, project.id);
     const leadGoalProgress = leadGoal ? selectGoalProgress(state, leadGoal.id) : null;
     const projectThreads = threadsByProject.get(project.id) ?? [];
+    const landedInfo = landedTodayByProject.get(project.id);
+    const landedTodayCount = landedInfo?.count ?? 0;
 
     const askedThreadKeys = new Set<string>();
     for (const action of openActions) {
@@ -446,7 +599,10 @@ export function buildProjectCardSummaries(
     let workingCount = 0;
     let failedCount = 0;
     let waitingCount = 0;
-    let latestActivityAt = project.createdAt;
+    let latestActivityAt = maxIso(project.createdAt, latestThreadAtByProject.get(project.id));
+    if (landedInfo) {
+      latestActivityAt = maxIso(latestActivityAt, landedInfo.latestAt);
+    }
 
     for (const action of openActions) {
       latestActivityAt = maxIso(latestActivityAt, action.createdAt);
@@ -482,34 +638,64 @@ export function buildProjectCardSummaries(
       : isActive
         ? "active"
         : "calm";
+    const settleHoldReason = formatProjectSettleHoldReason({
+      workingCount,
+      failedCount,
+      waitingCount,
+      openActionCount: openActions.length,
+    });
 
-    summaries.push({
+    const summary: ProjectCardSummary = {
       project,
       openActionCount: openActions.length,
       leadGoal,
       leadGoalProgress,
       pulse,
       repoCount: members.length,
-      repoSummary: formatRepoSummary(members.length, projectGoals.length),
+      repoSummary: formatRepoSummary(members.length, projectGoals.length, envNames),
       workingCount,
       failedCount,
       waitingCount,
-      pulseSquares: squares.slice(0, 10),
+      landedTodayCount,
+      settleHoldReason,
+      pulseSquares: squares.slice(0, MAX_PULSE_SQUARES),
       latestActivityAt,
       isActive,
-    });
+    };
+
+    if (project.status === "archived") {
+      settled.push(summary);
+    } else if (isActive) {
+      active.push(summary);
+    } else {
+      idle.push(summary);
+    }
   }
 
-  // Active/waiting projects always sort above calm/newly created projects within the Projects fold.
-  return summaries.sort((a, b) => {
-    if (a.isActive !== b.isActive) {
-      return a.isActive ? -1 : 1;
-    }
-    if (sortBy === "created") {
-      return b.project.createdAt.localeCompare(a.project.createdAt);
-    }
-    return b.latestActivityAt.localeCompare(a.latestActivityAt);
-  });
+  active.sort((a, b) => compareProjectSummaries(a, b, sortBy));
+  idle.sort((a, b) => compareProjectSummaries(a, b, sortBy));
+  settled.sort((a, b) => compareProjectSummaries(a, b, sortBy));
+
+  return { active, idle, settled };
+}
+
+export function buildProjectCardSummaries(
+  state: EchoClientState,
+  threads: ReadonlyArray<SidebarThreadShell>,
+  searchQuery: string,
+  sortBy: SidebarSortMode = "recent",
+  nowMs = Date.now(),
+  t3Projects: ReadonlyArray<SidebarT3Project> = [],
+): ReadonlyArray<ProjectCardSummary> {
+  const { active, idle } = partitionHomeProjects(
+    state,
+    threads,
+    searchQuery,
+    sortBy,
+    nowMs,
+    t3Projects,
+  );
+  return [...active, ...idle];
 }
 
 export function filterVisibleActions(
@@ -797,11 +983,16 @@ export function describeEchoRouteContext(
     return { kind: "fleet", label: "Environments" };
   }
 
-  if (pathname === "/echo/widgets" || pathname === "/echo/widgets/") {
+  if (
+    pathname === "/echo/widgets" ||
+    pathname === "/echo/widgets/" ||
+    pathname === "/settings/widgets" ||
+    pathname === "/settings/widgets/"
+  ) {
     return { kind: "widget", label: "Widgets" };
   }
 
-  const widgetMatch = /^\/echo\/widgets\/([^/]+)/.exec(pathname);
+  const widgetMatch = /^\/(?:echo|settings)\/widgets\/([^/]+)/.exec(pathname);
   if (widgetMatch?.[1]) {
     const slug = decodeURIComponent(widgetMatch[1]);
     const widget = state

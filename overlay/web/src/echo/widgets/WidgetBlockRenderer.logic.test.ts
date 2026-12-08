@@ -1,11 +1,15 @@
+import type { WidgetAudioNode } from "@echo/contracts";
 import { describe, expect, it } from "vite-plus/test";
 import {
   computeBarGeometry,
   formatChartValue,
+  isSafeAudioUrl,
   isSafeHttpUrl,
   mapToneToAlertVariant,
   mapToneToBadgeVariant,
+  parseSafeAudioUrl,
   parseSafeHttpUrl,
+  resolveAudioStations,
   statDeltaToneClass,
   statToneClass,
 } from "./WidgetBlockRenderer.logic";
@@ -37,6 +41,76 @@ describe("WidgetBlockRenderer.logic", () => {
       expect(parseSafeHttpUrl("/relative/path")).toBeNull();
       expect(parseSafeHttpUrl("")).toBeNull();
       expect(isSafeHttpUrl("javascript:alert(document.cookie)")).toBe(false);
+    });
+  });
+
+  describe("safe audio stream URL validation and stations", () => {
+    it("allows strictly http: and https: audio stream URLs and rejects unsafe schemes", () => {
+      expect(parseSafeAudioUrl("https://icecast.radiofrance.fr/fip-midfi.mp3")).toBe(
+        "https://icecast.radiofrance.fr/fip-midfi.mp3",
+      );
+      expect(isSafeAudioUrl("http://stream.example.org:8000/live.aac")).toBe(true);
+
+      expect(isSafeAudioUrl("javascript:alert(1)")).toBe(false);
+      expect(isSafeAudioUrl("data:audio/mpeg;base64,SUQz")).toBe(false);
+      expect(isSafeAudioUrl("blob:https://example.com/1234")).toBe(false);
+      expect(isSafeAudioUrl("file:///tmp/track.mp3")).toBe(false);
+      expect(isSafeAudioUrl("not a url")).toBe(false);
+      expect(parseSafeAudioUrl("   ")).toBeNull();
+    });
+
+    it("filters unsafe station URLs, deduplicates, and preserves primary stream", () => {
+      const node: WidgetAudioNode = {
+        type: "audio",
+        title: "FIP",
+        streamUrl: "https://icecast.radiofrance.fr/fip-midfi.mp3",
+        stations: [
+          { label: "FIP Live", streamUrl: "https://icecast.radiofrance.fr/fip-midfi.mp3" },
+          { label: "FIP Jazz", streamUrl: "https://icecast.radiofrance.fr/fipjazz-midfi.mp3" },
+          { label: "Bad JS", streamUrl: "javascript:alert(1)" },
+          { label: "Bad Data", streamUrl: "data:audio/mp3;base64,AAA" },
+          { label: "FIP Jazz Dup", streamUrl: "https://icecast.radiofrance.fr/fipjazz-midfi.mp3" },
+        ],
+      };
+
+      const resolved = resolveAudioStations(node);
+      expect(resolved.defaultStreamUrl).toBe("https://icecast.radiofrance.fr/fip-midfi.mp3");
+      expect(resolved.stations).toEqual([
+        { label: "FIP Live", streamUrl: "https://icecast.radiofrance.fr/fip-midfi.mp3" },
+        { label: "FIP Jazz", streamUrl: "https://icecast.radiofrance.fr/fipjazz-midfi.mp3" },
+      ]);
+    });
+
+    it("falls back to first safe station when primary streamUrl is invalid", () => {
+      const node: WidgetAudioNode = {
+        type: "audio",
+        title: "Radio",
+        streamUrl: "javascript:void(0)",
+        stations: [
+          { label: "Fallback", streamUrl: "https://streams.example.com/live.mp3" },
+        ],
+      };
+
+      const resolved = resolveAudioStations(node);
+      expect(resolved.defaultStreamUrl).toBe("https://streams.example.com/live.mp3");
+      expect(resolved.stations).toHaveLength(1);
+    });
+
+    it("prepends primary stream when stations omit it", () => {
+      const node: WidgetAudioNode = {
+        type: "audio",
+        title: "FIP Direct",
+        streamUrl: "https://icecast.radiofrance.fr/fip-midfi.mp3",
+        stations: [
+          { label: "FIP Rock", streamUrl: "https://icecast.radiofrance.fr/fiprock-midfi.mp3" },
+        ],
+      };
+
+      const resolved = resolveAudioStations(node);
+      expect(resolved.stations).toEqual([
+        { label: "FIP Direct", streamUrl: "https://icecast.radiofrance.fr/fip-midfi.mp3" },
+        { label: "FIP Rock", streamUrl: "https://icecast.radiofrance.fr/fiprock-midfi.mp3" },
+      ]);
     });
   });
 

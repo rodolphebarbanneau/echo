@@ -2,15 +2,29 @@
  * Sole adapter module importing upstream T3 Code web UI primitives, components, and state hooks (Spec 3.1, G14).
  * Every other file under `overlay/web/src/echo/` imports from `./t3` or `../t3` — NEVER directly from `~/components/*` or `~/state/*`.
  */
-export { cn } from "~/lib/utils";
+export { cn, normalizeSearchText } from "~/lib/utils";
+export { workspaceAreaProps } from "~/lib/workspaceFocus";
 export { isElectron } from "~/env";
 export { APP_DISPLAY_NAME, APP_VERSION, ECHO_TRADEMARK_NOTICE } from "~/branding";
 export { navigateHistory, useCanNavigateHistory } from "~/navigationHistory";
 export { useHandleNewThread } from "~/hooks/useHandleNewThread";
 export { useClientSettings } from "~/hooks/useSettings";
+export { useShownThreadRouteTarget } from "~/hooks/useShownThreadRouteTarget";
 export { useComposerDraftStore } from "~/composerDraftStore";
 export { ComposerHandleContext } from "~/composerHandleContext";
-export { BackgroundThreadContext } from "~/components/chat/backgroundThread";
+export {
+  BackgroundThreadContext,
+  HiddenThreadContext,
+} from "~/components/chat/backgroundThread";
+export { GlobalVoiceInputIndicator } from "~/components/chat/GlobalVoiceInputIndicator";
+export { retainThreadFindForRoute } from "~/components/chat/threadFindStore";
+export { ThreadLinkPrompt } from "~/components/promptLinks/ThreadLinkPrompt";
+export { ThreadRouteView } from "~/components/ThreadRouteView";
+export {
+  getAppModalReturnThreadTarget,
+  isAppModalPage,
+} from "~/components/sidebar/mainAppLocation";
+export { resolveThreadRouteTarget } from "~/threadRoutes";
 export { T3Wordmark } from "~/components/T3Wordmark";
 export { default as ChatView } from "~/components/ChatView";
 export { default as ChatMarkdown } from "~/components/ChatMarkdown";
@@ -25,6 +39,7 @@ export {
   ServerUpdatesAction,
   type ServerUpdateTarget,
 } from "~/components/ServerUpdateAction";
+export { AppRouteModal, AppRouteModalClose } from "~/components/AppRouteModal";
 export { WorkspacePageHeader } from "~/components/WorkspacePageHeader";
 export { WorkspacePageContainer } from "~/components/WorkspacePageContainer";
 export {
@@ -46,14 +61,46 @@ export { ProjectSettingsPanel } from "~/components/settings/ProjectSettingsPanel
 export { PullRequestRoutingSettings } from "~/components/settings/PullRequestRoutingSettings";
 export { SavedBackendListRow } from "~/components/settings/SavedEnvironmentRows";
 export { ScopedSwitch } from "~/components/settings/ScopedSwitch";
+export { SettingsBreadcrumb } from "~/components/settings/SettingsBreadcrumb";
 export { SettingsGroup } from "~/components/settings/SettingsGroup";
+export { useSettingsRestore } from "~/components/settings/SettingsPanels";
 export { SettingsScopeNotice } from "~/components/settings/SettingsScopeNotice";
-export { useSettingsScope } from "~/components/settings/SettingsScopeContext";
+export {
+  SettingsScopeProvider,
+  useSettingsScope,
+} from "~/components/settings/SettingsScopeContext";
+export { SETTINGS_DEVICE_ONLY_PATHS } from "~/components/settings/SettingsScopeSentence";
+export type { SettingsScopeSearch } from "~/components/settings/settingsScope";
+export {
+  retainSettingsScope,
+  validateSettingsRouteSearch,
+} from "~/components/settings/settingsScopeNavigation";
+export { handleSettingsSectionKeyDown } from "~/components/settings/settingsSectionNavigation";
 export {
   ALL_ENVIRONMENTS_VALUE,
   selectEnvironmentAxis,
 } from "~/components/settings/settingsScopeAxis";
-export { useSearchableSetting } from "~/components/settings/settingsSearch";
+export {
+  SETTINGS_NAV_LABELS,
+  SETTINGS_SECTION_LABELS,
+  getSettingsSearchTargetScope,
+  getThreadAutoSettlementSearchAvailability,
+  isSettingsSearchScopeAvailable,
+  movedSettingsPath,
+  revealSettingsSearchTarget,
+  searchSettings,
+  settingsNavGroups,
+  useSearchableSetting,
+  type SettingsPath,
+  type SettingsSearchItem,
+} from "~/components/settings/settingsSearch";
+export {
+  useAvailableSettingsSearchItems,
+  useHasMcpGatewayEnvironment,
+  useHasSecretProvidersEnvironment,
+} from "~/components/settings/useAvailableSettingsSearchItems";
+export { useRenderedSettingsPathname } from "~/components/settings/useRenderedSettingsPathname";
+export { useSettingsSectionPrefetch } from "~/components/settings/useSettingsSectionPrefetch";
 export {
   useScopedSettings,
   useScopedSettingsMixed,
@@ -66,6 +113,7 @@ export {
   SettingsPageContainer,
   SettingsRow,
   SettingsSection,
+  scrollToSettingsTarget,
 } from "~/components/settings/settingsLayout";
 export { Alert, AlertAction, AlertDescription, AlertTitle } from "~/components/ui/alert";
 export {
@@ -133,6 +181,7 @@ export {
   NumberFieldIncrement,
   NumberFieldInput,
 } from "~/components/ui/number-field";
+export { PickerRowContent } from "~/components/ui/picker-row-content";
 export {
   Popover,
   PopoverClose,
@@ -220,4 +269,6 @@ export {
   resolveEnvironmentMachineKind,
 } from "@t3tools/contracts";
 export { createModelSelection } from "@t3tools/shared/model";
+export { resolveEventKeys } from "@t3tools/shared/keybindings";
+export { useRightPanelStore } from "~/rightPanelStore";
 export type { SidebarRouteReveal } from "~/components/sidebar/routeReveal";

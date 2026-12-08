@@ -1,10 +1,7 @@
-import { createFileRoute } from "@tanstack/react-router";
-import { WidgetsLibraryView } from "../echo/widgets/WidgetsLibraryView";
+import { createFileRoute, redirect } from "@tanstack/react-router";
 
 export const Route = createFileRoute("/_chat/echo/widgets/")({
-  component: EchoWidgetsLibraryRoute,
+  beforeLoad: () => {
+    throw redirect({ to: "/settings/widgets", replace: true });
+  },
 });
-
-function EchoWidgetsLibraryRoute() {
-  return <WidgetsLibraryView />;
-}

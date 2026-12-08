@@ -3,7 +3,8 @@ import { create } from "zustand";
 
 export const ORCHESTRATOR_PANEL_DEFAULT_WIDTH = 380;
 export const ORCHESTRATOR_PANEL_MIN_WIDTH = 340;
-export const ORCHESTRATOR_PANEL_MAX_WIDTH = 640;
+export const ORCHESTRATOR_PANEL_MAX_WIDTH = 1400;
+export const ORCHESTRATOR_PANEL_MIN_MAIN_WIDTH = 360;
 export const ORCHESTRATOR_DESKTOP_BREAKPOINT_PX = 1280;
 
 const DESKTOP_MEDIA_QUERY = `(min-width: ${ORCHESTRATOR_DESKTOP_BREAKPOINT_PX}px)`;
@@ -40,7 +41,7 @@ export function useIsOrchestratorDesktop(): boolean {
   );
 }
 
-/** Routes where the Orchestrator rail / sheet is allowed (hidden on settings, pairing, onboarding, and usage pages). */
+/** Routes where the Echo Orchestrator is available (standalone on `/echo/*`, merged into thread right panel on thread routes). */
 export function isOrchestratorRouteAllowed(pathname: string): boolean {
   if (
     pathname === "/settings" ||
@@ -61,12 +62,34 @@ export function isOrchestratorRouteAllowed(pathname: string): boolean {
   return true;
 }
 
-export function clampOrchestratorWidth(width: number): number {
-  if (!Number.isFinite(width)) return ORCHESTRATOR_PANEL_DEFAULT_WIDTH;
-  return Math.min(
-    ORCHESTRATOR_PANEL_MAX_WIDTH,
-    Math.max(ORCHESTRATOR_PANEL_MIN_WIDTH, Math.round(width)),
+/**
+ * Routes where Echo renders its own standalone right-hand Orchestrator panel/sheet.
+ * On thread routes (`/:env/:threadId`, `/draft/:draftId`), Echo merges directly into T3's
+ * native thread right panel as the `Echo` surface tab so there is never a duplicate right panel.
+ */
+export function isStandaloneOrchestratorRoute(pathname: string): boolean {
+  return pathname === "/echo" || pathname.startsWith("/echo/");
+}
+
+export function getOrchestratorMaxWidth(viewportWidth?: number): number {
+  const vp =
+    viewportWidth ??
+    (typeof window !== "undefined" && typeof window.innerWidth === "number" && window.innerWidth > 0
+      ? window.innerWidth
+      : undefined);
+  if (vp === undefined || !Number.isFinite(vp)) {
+    return ORCHESTRATOR_PANEL_MAX_WIDTH;
+  }
+  return Math.max(
+    ORCHESTRATOR_PANEL_MIN_WIDTH,
+    Math.min(ORCHESTRATOR_PANEL_MAX_WIDTH, Math.floor(vp - ORCHESTRATOR_PANEL_MIN_MAIN_WIDTH)),
   );
+}
+
+export function clampOrchestratorWidth(width: number, viewportWidth?: number): number {
+  if (!Number.isFinite(width)) return ORCHESTRATOR_PANEL_DEFAULT_WIDTH;
+  const maxWidth = getOrchestratorMaxWidth(viewportWidth);
+  return Math.min(maxWidth, Math.max(ORCHESTRATOR_PANEL_MIN_WIDTH, Math.round(width)));
 }
 
 export function isOrchestratorDesktopViewport(): boolean {

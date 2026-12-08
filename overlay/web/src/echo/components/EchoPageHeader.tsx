@@ -1,9 +1,10 @@
-import { useLocation } from "@tanstack/react-router";
 import { PanelRightIcon } from "lucide-react";
 import type { ReactNode } from "react";
 import { EchoOfflineBanner } from "../EchoProvider";
+import { useShownWorkspacePathname } from "../routes/EchoRouteView";
 import {
   isOrchestratorRouteAllowed,
+  isStandaloneOrchestratorRoute,
   useIsOrchestratorDesktop,
   useOrchestratorPanelStore,
 } from "../stores/orchestratorPanelStore";
@@ -43,13 +44,14 @@ export function EchoPageHeader({
   readonly showOrchestratorToggle?: boolean;
   readonly className?: string;
 }) {
-  const location = useLocation();
+  const { pathname: shownPathname } = useShownWorkspacePathname();
   const isDesktop = useIsOrchestratorDesktop();
   const orchestratorOpen = useOrchestratorPanelStore((s) => s.open);
   const orchestratorMobileOpen = useOrchestratorPanelStore((s) => s.mobileOpen);
   const toggleOrchestrator = useOrchestratorPanelStore((s) => s.toggle);
 
-  const routeAllowed = isOrchestratorRouteAllowed(location.pathname);
+  const routeAllowed =
+    isOrchestratorRouteAllowed(shownPathname) && isStandaloneOrchestratorRoute(shownPathname);
   const isDockedDesktopOpen = isDesktop && orchestratorOpen && routeAllowed;
   const orchestratorVisible = isDesktop ? orchestratorOpen : orchestratorMobileOpen;
 

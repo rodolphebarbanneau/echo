@@ -1,17 +1,6 @@
-import type { EchoProjectId, GoalId } from "@echo/contracts";
 import { createFileRoute } from "@tanstack/react-router";
-import { GoalView } from "../echo/goals/GoalView";
 
+// The _chat layout owns EchoRouteView so Settings/Usage keeps GoalView mounted behind the modal.
 export const Route = createFileRoute("/_chat/echo/projects/$projectId/goals/$goalId")({
-  component: EchoProjectGoalRoute,
+  component: () => null,
 });
-
-function EchoProjectGoalRoute() {
-  const { projectId, goalId } = Route.useParams();
-  return (
-    <GoalView
-      echoProjectId={projectId as EchoProjectId}
-      goalId={goalId as GoalId}
-    />
-  );
-}

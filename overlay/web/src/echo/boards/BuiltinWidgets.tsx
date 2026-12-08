@@ -41,6 +41,7 @@ import {
   ServerIcon,
   ShieldAlertIcon,
   SlidersHorizontalIcon,
+  SquarePenIcon,
   SunIcon,
   TargetIcon,
 } from "lucide-react";
@@ -249,7 +250,7 @@ export function BuiltinWidgetIcon({
 
 type ThreadShell = ReturnType<typeof useT3ThreadShells>[number];
 
-const MASTER_ORCHESTRATOR_WORKSPACE_PATTERN = /(?:^|[\\/])orchestrators(?:[\\/]|$)/;
+const MASTER_ORCHESTRATOR_WORKSPACE_PATTERN = /(?:^|[\\/])(?:orchestrators|widget-builders)(?:[\\/]|$)/;
 
 function isMasterOrchestratorWorkspace(
   state: EchoClientState,
@@ -274,6 +275,9 @@ function collectOrchestratorIds(state: EchoClientState): ReadonlySet<ThreadId> {
   }
   for (const wake of state.wakes.values()) {
     if (wake.orchestratorThreadId) ids.add(wake.orchestratorThreadId);
+  }
+  for (const widget of state.widgets.values()) {
+    if (widget.builderThreadId) ids.add(widget.builderThreadId);
   }
   return ids;
 }
@@ -657,8 +661,20 @@ function BriefWidget({
 
   const primaryLine =
     openActions.length === 0
-      ? "All clear."
+      ? "Nothing waits on you."
       : `${openActions.length} ${openActions.length === 1 ? "thing waits" : "things wait"} on you.`;
+  const secondaryParts: Array<string> = [];
+  if (workingCount > 0) {
+    secondaryParts.push(`${workingCount} working`);
+  }
+  if (landedCount > 0) {
+    secondaryParts.push(`${landedCount} landed`);
+  }
+  if (handledCount > 0) {
+    secondaryParts.push(`${handledCount} handled for you`);
+  }
+  const secondaryLine =
+    secondaryParts.length > 0 ? `${secondaryParts.join(" · ")}.` : "Nothing is running.";
   const dateTimeLabel = formatBriefKickerDateTime(nowMs);
   const primaryActionLabel =
     openActions.length === 1 ? "See what waits" : "Start with the first";
@@ -681,22 +697,12 @@ function BriefWidget({
         <span className="tabular-nums">{dateTimeLabel}</span>
       </div>
 
-      <h1 className="mt-3 max-w-[28ch] text-[26px] leading-[1.16] font-semibold tracking-[-0.024em] text-balance text-foreground sm:text-[32px]">
-        {primaryLine}
+      <h1 className="mt-3.5 max-w-[26ch] text-[26px] leading-[1.16] font-semibold tracking-[-0.024em] text-balance text-foreground sm:text-[32px]">
+        {primaryLine}{" "}
+        <span className="block text-muted-foreground tabular-nums">{secondaryLine}</span>
       </h1>
-      <p className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-0.5 text-sm font-medium text-muted-foreground min-[420px]:gap-x-2 sm:text-[17px]">
-        <span className="whitespace-nowrap tabular-nums">{workingCount} working</span>
-        <span aria-hidden="true" className="hidden opacity-45 min-[420px]:inline">
-          ·
-        </span>
-        <span className="whitespace-nowrap tabular-nums">{landedCount} landed</span>
-        <span aria-hidden="true" className="hidden opacity-45 min-[420px]:inline">
-          ·
-        </span>
-        <span className="whitespace-nowrap tabular-nums">{handledCount} handled for you</span>
-      </p>
 
-      <div className="mt-4 flex flex-wrap items-center gap-2.5">
+      <div className="mt-5 flex flex-wrap items-center gap-2">
         {firstAction ? (
           <>
             <Button
@@ -713,13 +719,15 @@ function BriefWidget({
               </Kbd>
             </Button>
             <Button variant="outline" onClick={openAndFocusOrchestrator}>
-              Ask Echo something
+              <SquarePenIcon className="size-3.5" />
+              <span>Ask for something new</span>
             </Button>
           </>
         ) : (
           <>
             <Button variant="outline" onClick={openAndFocusOrchestrator}>
-              Ask Echo something
+              <SquarePenIcon className="size-3.5" />
+              <span>Ask for something new</span>
             </Button>
             {echoProjectId ? (
               <Button variant="outline" onClick={() => setCreateGoalOpen(true)}>

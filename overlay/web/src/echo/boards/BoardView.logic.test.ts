@@ -1,26 +1,39 @@
-import type { Board, BoardId, BoardSlug, BoardWidget, BoardWidgetId, WidgetId } from "@echo/contracts";
+import type {
+  Board,
+  BoardId,
+  BoardSlug,
+  BoardWidget,
+  BoardWidgetId,
+  WidgetId,
+  WidgetRecord,
+} from "@echo/contracts";
 import { describe, expect, it } from "vite-plus/test";
 import {
   WIDGET_SIZE_LABELS,
   WIDGET_SIZE_ORDER,
   WIDGET_SIZE_SHORT,
   applyOptimisticWidgetOrder,
+  computeDraggedWidgetSize,
   dedupeBoardSlug,
+  filterVisibleBoardWidgets,
+  hasWidgetOrderChanged,
   isDefaultBoard,
   nextWidgetSize,
   reorderWidgetIds,
   slugifyBoardTitle,
   slugifyWidgetTitle,
+  stepWidgetSize,
   widgetSizeColSpanClass,
 } from "./BoardView.logic";
 
-function makeBoard(slug: string): Board {
+function makeBoard(slug: string, overrides?: Partial<Board>): Board {
   return {
     id: "brd_1" as BoardId,
     echoProjectId: null,
     slug: slug as BoardSlug,
     title: "Board",
     position: 0,
+    ...overrides,
   };
 }
 
@@ -144,6 +157,86 @@ describe("BoardView.logic", () => {
       ]);
       expect(result.map((w) => w.id)).toEqual(["bw_3", "bw_1", "bw_2", "bw_4"]);
       expect(applyOptimisticWidgetOrder(widgets, null)).toBe(widgets);
+    });
+
+    it("detects whether widget order changed", () => {
+      const a = ["bw_1", "bw_2", "bw_3"] as Array<BoardWidgetId>;
+      const same = ["bw_1", "bw_2", "bw_3"] as Array<BoardWidgetId>;
+      const moved = ["bw_2", "bw_1", "bw_3"] as Array<BoardWidgetId>;
+      expect(hasWidgetOrderChanged(a, same)).toBe(false);
+      expect(hasWidgetOrderChanged(a, moved)).toBe(true);
+      expect(hasWidgetOrderChanged(a, ["bw_1", "bw_2"] as Array<BoardWidgetId>)).toBe(true);
+    });
+  });
+
+  describe("right-edge drag and keyboard sizing", () => {
+    it("steps widget sizes cleanly and clamps at s and xl", () => {
+      expect(stepWidgetSize("s", -1)).toBe("s");
+      expect(stepWidgetSize("s", 1)).toBe("l");
+      expect(stepWidgetSize("l", -1)).toBe("s");
+      expect(stepWidgetSize("l", 1)).toBe("xl");
+      expect(stepWidgetSize("xl", 1)).toBe("xl");
+      expect(stepWidgetSize("xl", -1)).toBe("l");
+    });
+
+    it("snaps horizontal right-edge drag across thresholds and rubber-bands past bounds", () => {
+      expect(computeDraggedWidgetSize("s", 0, 150)).toEqual({ size: "s", rubberBandPx: 0 });
+      expect(computeDraggedWidgetSize("s", 160, 150).size).toBe("l");
+      expect(computeDraggedWidgetSize("s", 310, 150).size).toBe("xl");
+      expect(computeDraggedWidgetSize("xl", -160, 150).size).toBe("l");
+      expect(computeDraggedWidgetSize("xl", -320, 150).size).toBe("s");
+
+      // Past upper bound: stays xl with bounded positive rubber-band
+      const overMax = computeDraggedWidgetSize("xl", 200, 150);
+      expect(overMax.size).toBe("xl");
+      expect(overMax.rubberBandPx).toBeGreaterThan(0);
+      expect(overMax.rubberBandPx).toBeLessThanOrEqual(14);
+
+      // Past lower bound: stays s with bounded negative rubber-band
+      const underMin = computeDraggedWidgetSize("s", -200, 150);
+      expect(underMin.size).toBe("s");
+      expect(underMin.rubberBandPx).toBeLessThan(0);
+      expect(underMin.rubberBandPx).toBeGreaterThanOrEqual(-14);
+    });
+  });
+
+  describe("filterVisibleBoardWidgets", () => {
+    it("excludes hidden placements and building custom widgets while preserving ready widgets", () => {
+      const ready = makeBoardWidget("bw_ready", 0);
+      const building = makeBoardWidget("bw_building", 1);
+      const hidden = { ...makeBoardWidget("bw_hidden", 2), hidden: true };
+      const needsApproval = makeBoardWidget("bw_approval", 3);
+      const invalid = makeBoardWidget("bw_invalid", 4);
+
+      const widgetsById = new Map<WidgetId, Pick<WidgetRecord, "status">>([
+        [ready.widgetId, { status: "ok" }],
+        [building.widgetId, { status: "building" }],
+        [hidden.widgetId, { status: "ok" }],
+        [needsApproval.widgetId, { status: "needs_approval" }],
+        [invalid.widgetId, { status: "invalid" }],
+      ]);
+
+      const visible = filterVisibleBoardWidgets(
+        [ready, building, hidden, needsApproval, invalid],
+        widgetsById,
+      );
+
+      expect(visible.map((bw) => bw.id)).toEqual(["bw_ready", "bw_approval", "bw_invalid"]);
+    });
+
+    it("reveals a widget once its status transitions from building to ok", () => {
+      const bw = makeBoardWidget("bw_custom", 0);
+      const whileBuilding = new Map<WidgetId, Pick<WidgetRecord, "status">>([
+        [bw.widgetId, { status: "building" }],
+      ]);
+      const afterComplete = new Map<WidgetId, Pick<WidgetRecord, "status">>([
+        [bw.widgetId, { status: "ok" }],
+      ]);
+
+      expect(filterVisibleBoardWidgets([bw], whileBuilding)).toEqual([]);
+      expect(filterVisibleBoardWidgets([bw], afterComplete).map((item) => item.id)).toEqual([
+        "bw_custom",
+      ]);
     });
   });
 });

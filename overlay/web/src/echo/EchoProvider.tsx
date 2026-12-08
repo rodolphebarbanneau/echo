@@ -16,6 +16,7 @@ import {
 import { useNavigate } from "@tanstack/react-router";
 import { RefreshCwIcon, WifiOffIcon } from "lucide-react";
 import { createContext, use, useEffect, useState, type ReactNode } from "react";
+import "./echo.css";
 import { Button } from "./t3";
 
 type RetryableEchoConnection = EchoConnection & {

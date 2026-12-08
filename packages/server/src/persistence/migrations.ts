@@ -303,6 +303,15 @@ export const ECHO_MIGRATIONS: ReadonlyArray<EchoMigration> = [
       );
     `,
   },
+  {
+    version: 3,
+    name: "003_widget_builder_thread",
+    sql: `
+      ALTER TABLE widget ADD COLUMN builder_thread_id TEXT;
+      ALTER TABLE widget ADD COLUMN pending_board_id TEXT;
+      ALTER TABLE widget ADD COLUMN build_prompt TEXT;
+    `,
+  },
 ];
 
 export const LATEST_SCHEMA_VERSION = ECHO_MIGRATIONS[ECHO_MIGRATIONS.length - 1]!.version;

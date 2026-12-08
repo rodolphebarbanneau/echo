@@ -43,7 +43,7 @@ export const ECHO_SPEC_SHORTCUT_ITEMS: ReadonlyArray<EchoShortcutReferenceItem> 
 ];
 
 const MODAL_OR_PALETTE_SELECTOR =
-  '[role="dialog"], [data-slot="dialog-popup"], [data-slot="sheet-popup"], [cmdk-root]';
+  '[data-app-modal], [role="dialog"], [data-slot="dialog-popup"], [data-slot="sheet-popup"], [cmdk-root]';
 
 const INTERACTIVE_ENTER_SELECTOR =
   'button, a[href], [role="button"], [role="menuitem"], [role="checkbox"], [role="option"], [role="tab"]';
@@ -69,6 +69,9 @@ function asElementLike(target: EventTarget | null): ElementLike | null {
 }
 
 export function isEditableOrModalActive(target: EventTarget | null): boolean {
+  if (typeof document !== "undefined" && document.querySelector("[data-app-modal]") !== null) {
+    return true;
+  }
   const el = asElementLike(target);
   if (!el) return false;
 

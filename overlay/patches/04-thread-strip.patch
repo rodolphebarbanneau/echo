@@ -1,19 +1,179 @@
+diff --git a/apps/web/src/closedViewStore.ts b/apps/web/src/closedViewStore.ts
+index 8b648230..347387b6 100644
+--- a/apps/web/src/closedViewStore.ts
++++ b/apps/web/src/closedViewStore.ts
+@@ -65,6 +65,7 @@ const isClosedViewEntry = (entry: unknown): entry is ClosedViewEntry => {
+     case "diff":
+     case "files":
+     case "pull-requests":
++    case "echo":
+       return surface.id === surface.kind;
+     case "preview":
+       return surface.resourceId === null || typeof surface.resourceId === "string";
 diff --git a/apps/web/src/components/ChatView.tsx b/apps/web/src/components/ChatView.tsx
+index 41cdf5e6..2bd2c00d 100644
 --- a/apps/web/src/components/ChatView.tsx
 +++ b/apps/web/src/components/ChatView.tsx
-@@ -345,6 +345,7 @@ import { ProviderSubagentBar } from "./chat/ProviderSubagentBar";
- import { getTriggerDisplayModelName } from "./chat/providerIconUtils";
- import { resolveScrollToEndClearance } from "./composerFooterLayout";
- import { ChatHeader } from "./chat/ChatHeader";
-+import { ThreadGoalStrip } from "../echo/goals/ThreadGoalStrip";
- import { useSideChat } from "./chat/useSideChat";
- import { sideThreadComposer, sideThreadKindOf } from "@t3tools/client-runtime/side-thread";
- import { useOpenSurfaceInMainView } from "../hooks/useOpenSurfaceInMainView";
-@@ -3849,6 +3850,7 @@ function ChatView({
-             />
-           </header>
-         )}
-+        {!embedded && isServerThread && activeThreadRef ? <ThreadGoalStrip threadRef={activeThreadRef} /> : null}
+@@ -4547,6 +4547,7 @@ export default function ChatView(props: ChatViewProps) {
+           onAddPullRequests={addPullRequestsSurfaceStable}
+           onAddDevice={addDeviceSurfaceStable}
+           onAddSideChat={sideChatsOffered ? openSideChatStable : undefined}
++          onAddEcho={activeThreadRef ? () => useRightPanelStore.getState().open(activeThreadRef, "echo") : undefined}
+           browserAvailable={canOperatePreview && browserAvailable}
+           terminalAvailable={activeProject !== null && canOperateTerminal}
+           diffAvailable={diffAvailable}
+diff --git a/apps/web/src/components/RightPanelTabs.tsx b/apps/web/src/components/RightPanelTabs.tsx
+index cee04e2f..aee0903e 100644
+--- a/apps/web/src/components/RightPanelTabs.tsx
++++ b/apps/web/src/components/RightPanelTabs.tsx
+@@ -113,6 +113,7 @@ import {
+ } from "~/state/pullRequests";
+ import { useEnvironmentQuery } from "~/state/query";
+ import { COLLAPSED_SIDEBAR_TITLEBAR_INSET_CLASS } from "~/workspaceTitlebar";
++import { EchoSurfaceIcon, EchoSurfaceTabIcon } from "../echo/orchestrator/OrchestratorPanel";
  
-         <div className="relative flex min-h-0 min-w-0 flex-1">
-           <ThreadFindCanvas
+ import { PreviewPanelShell, type PreviewPanelMode } from "./preview/PreviewPanelShell";
+ import { FaviconImage } from "./preview/PreviewFaviconIcon";
+@@ -178,6 +179,7 @@ export interface RightPanelTabsProps {
+   onAddDevice: () => void;
+   /** Absent where side chats are not offered. */
+   onAddSideChat?: (() => void) | undefined;
++  onAddEcho?: (() => void) | undefined;
+   browserAvailable: boolean;
+   terminalAvailable: boolean;
+   diffAvailable: boolean;
+@@ -362,6 +364,7 @@ function RightPanelEmptyState(props: {
+   onAddDevice: () => void;
+   /** Absent where side chats are not offered. */
+   onAddSideChat?: (() => void) | undefined;
++  onAddEcho?: (() => void) | undefined;
+   browserAvailable: boolean;
+   terminalAvailable: boolean;
+   diffAvailable: boolean;
+@@ -377,6 +380,9 @@ function RightPanelEmptyState(props: {
+   const [highlight, setHighlight] = useState(-1);
+ 
+   const actions = [
++    ...(props.onAddEcho
++      ? [{ label: msg("Orchestrator"), icon: EchoSurfaceIcon, shortcut: "O", available: true, disabledReason: "", onClick: props.onAddEcho }]
++      : []),
+     {
+       label: msg("Browser"),
+       icon: Globe2,
+@@ -647,6 +653,8 @@ function surfaceTitle(
+       return resolve(msg("Thread"));
+     case "workflow-run":
+       return surface.title;
++    case "echo":
++      return resolve(msg("Orchestrator"));
+     case "linked-thread":
+       return linkedThreadTitle(surface, resolve(msg`Thread on ${{ label: surface.label }}`));
+     case "preview": {
+@@ -745,6 +753,8 @@ function SurfaceIcon({
+       return <MessagesSquare className="size-3 shrink-0" />;
+     case "workflow-run":
+       return <WorkflowIcon className="size-3 shrink-0" />;
++    case "echo":
++      return <EchoSurfaceTabIcon />;
+     case "device":
+       return surface.target?.platform === "ios" ? (
+         <AppleIcon className="size-3 shrink-0" />
+@@ -1280,6 +1290,9 @@ export function RightPanelTabs({ ref, ...props }: RightPanelTabsProps) {
+   };
+ 
+   const addSurfaceActions = [
++    ...(props.onAddEcho
++      ? [{ label: msg("Orchestrator"), icon: EchoSurfaceIcon, shortcut: "O", available: true, disabledReason: "", onClick: props.onAddEcho }]
++      : []),
+     {
+       label: msg("Browser"),
+       icon: Globe2,
+@@ -1624,7 +1637,7 @@ export function RightPanelTabs({ ref, ...props }: RightPanelTabsProps) {
+       <div
+         className={cn(
+           "flex h-[var(--workspace-topbar-height)] min-h-[var(--workspace-topbar-height)] shrink-0 items-center gap-1 pl-2",
+-          props.mode === "inline" && !props.layoutControls ? "pr-28" : "pr-3",
++          props.mode === "inline" && !props.layoutControls ? "pr-36" : "pr-3",
+           ownsDesktopTitleBar && "drag-region",
+           ownsDesktopTitleBar && "wco:pr-(--workspace-native-controls-inset)",
+           props.mode === "inline" && props.maximized && COLLAPSED_SIDEBAR_TITLEBAR_INSET_CLASS,
+@@ -1852,6 +1865,7 @@ export function RightPanelTabs({ ref, ...props }: RightPanelTabsProps) {
+             onAddPullRequests={props.onAddPullRequests}
+             onAddDevice={props.onAddDevice}
+             onAddSideChat={props.onAddSideChat}
++            onAddEcho={props.onAddEcho}
+             browserAvailable={props.browserAvailable}
+             terminalAvailable={props.terminalAvailable}
+             diffAvailable={props.diffAvailable}
+diff --git a/apps/web/src/components/chat/RightPanelSurfaceContent.tsx b/apps/web/src/components/chat/RightPanelSurfaceContent.tsx
+index c016e21c..90702627 100644
+--- a/apps/web/src/components/chat/RightPanelSurfaceContent.tsx
++++ b/apps/web/src/components/chat/RightPanelSurfaceContent.tsx
+@@ -14,6 +14,7 @@ import type {
+ import { scopedThreadKey } from "@t3tools/client-runtime/environment";
+ import { lazy, Suspense } from "react";
+ import { LinkedThreadPane } from "./LinkedThreadPane";
++import { EchoOrchestratorSurface } from "../../echo/orchestrator/OrchestratorPanel";
+ import SideThreadPane from "./SideThreadPane";
+ import type { ComposerImageAttachment, DraftId } from "../../composerDraftStore";
+ import type { ShortcutMatchContext } from "../../keybindings";
+@@ -235,6 +236,8 @@ export function RightPanelSurfaceContent(props: {
+       );
+     case "pull-requests":
+       return <ThreadPullRequestsPanel threadRef={threadRef} />;
++    case "echo":
++      return <EchoOrchestratorSurface threadRef={threadRef} />;
+     case "thread":
+       // Not lazy: revealing a suspended tiptap editor tears down its view and crashes the composer.
+       return (
+diff --git a/apps/web/src/components/chat/ThreadDetailsPanel.tsx b/apps/web/src/components/chat/ThreadDetailsPanel.tsx
+index 8c65d87f..bf14c67d 100644
+--- a/apps/web/src/components/chat/ThreadDetailsPanel.tsx
++++ b/apps/web/src/components/chat/ThreadDetailsPanel.tsx
+@@ -53,6 +53,7 @@ import {
+   THREAD_DETAILS_PANEL_LABEL_CLASS,
+ } from "./threadDetailsPanelStyles";
+ import { Menu, MenuPopup } from "../ui/menu";
++import { ThreadEchoSection } from "../../echo/goals/ThreadGoalStrip";
+ 
+ interface ThreadDetailsPanelProps extends Pick<
+   ComponentProps<typeof ThreadDetailsCard>,
+@@ -326,6 +327,7 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
+           <>
+             <div className="group/details-items">
+               <ThreadDetailsBlocks order={order} blocks={blocks} density={density} />
++              <ThreadEchoSection threadRef={activeThreadRef} isServerThread={props.isServerThread} />
+ 
+               {/* Shown only when no section above has content, so an emptied card can be refilled. */}
+               <div className="p-2 group-has-[[data-thread-details-block]:not(:empty)]/details-items:hidden">
+diff --git a/apps/web/src/rightPanelStore.ts b/apps/web/src/rightPanelStore.ts
+index c37ed485..ab2adaf4 100644
+--- a/apps/web/src/rightPanelStore.ts
++++ b/apps/web/src/rightPanelStore.ts
+@@ -34,6 +34,7 @@ const RIGHT_PANEL_KINDS = [
+   "thread",
+   "linked-thread",
+   "workflow-run",
++  "echo",
+ ] as const;
+ export type RightPanelKind = (typeof RIGHT_PANEL_KINDS)[number];
+ 
+@@ -119,7 +120,8 @@ export type RightPanelSurface =
+       environmentId: string;
+       runId: string;
+       title: string;
+-    };
++    }
++  | { id: "echo"; kind: "echo" };
+ 
+ export type ThreadSurface = { id: `thread:${string}`; kind: "thread"; threadId: ThreadId };
+ 
+@@ -341,6 +343,8 @@ const singletonSurface = (
+       return { id: "pull-requests", kind };
+     case "device":
+       return { id: "device", kind };
++    case "echo":
++      return { id: "echo", kind };
+   }
+ };
+ 

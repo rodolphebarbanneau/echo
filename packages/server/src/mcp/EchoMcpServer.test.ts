@@ -8,6 +8,7 @@ import {
   type ProjectId,
   type RunId,
   type ThreadId,
+  type WidgetSlug,
 } from "@echo/contracts";
 import { EchoEngine } from "../api/EchoEngine.ts";
 import type { GatewayThreadShell, T3Gateway } from "../fleet/T3Gateway.ts";
@@ -71,8 +72,8 @@ function createMcpHarness() {
     runApprovedCommand: async () => ({ exitCode: 0, stdout: "", stderr: "" }),
     executeEffect: async () => ({ threadId: "thr_new" as ThreadId }),
     askSideChat: async () => ({ answer: "ok", sideChatThreadId: null }),
-    sendMasterOrchestratorWake: async () => ({
-      threadId: "thr_orch" as ThreadId,
+    sendMasterOrchestratorWake: async (input) => ({
+      threadId: input.orchestratorThreadId ?? ("thr_orch" as ThreadId),
       runId: "run_1" as RunId,
     }),
   };
@@ -92,15 +93,19 @@ function createMcpHarness() {
 }
 
 describe("EchoMcpServer protocol, schemas, validation, and Invariant I7", () => {
-  it("exposes real JSON Schema inputSchema with properties and required arrays for all 17 MCP tools", async () => {
+  it("exposes real JSON Schema inputSchema with properties and required arrays for all 19 MCP tools across Home, Project, and Widget Builder scopes", async () => {
     const h = createMcpHarness();
     await h.engine.start();
 
     const p1 = h.engine.store.createProject({ actor: "test", name: "Alpha", color: "#6366f1" });
     const homeBinding = await h.engine.orchestratorThreads.ensureOrchestratorWorkspace(null);
     const p1Binding = await h.engine.orchestratorThreads.ensureOrchestratorWorkspace(p1.id);
+    const widgetBinding = await h.engine.orchestratorThreads.ensureWidgetBuilderWorkspace(
+      "alpha-widget" as WidgetSlug,
+    );
 
-    // Verify every single tool in ECHO_MCP_TOOL_NAMES has a real schema
+    // Verify every single tool in ECHO_MCP_TOOL_NAMES (19 total) has a real schema
+    expect(ECHO_MCP_TOOL_NAMES).toHaveLength(19);
     expect(Object.keys(TOOL_INPUT_SCHEMAS).sort()).toEqual([...ECHO_MCP_TOOL_NAMES].sort());
     for (const name of ECHO_MCP_TOOL_NAMES) {
       const schema = TOOL_INPUT_SCHEMAS[name];
@@ -108,7 +113,7 @@ describe("EchoMcpServer protocol, schemas, validation, and Invariant I7", () => 
       expect(Object.keys(schema.properties).length).toBeGreaterThan(0);
     }
 
-    // tools/list for project scope returns 16 tools (all except echo_route) with real schemas
+    // tools/list for project scope returns 15 tools (includes echo_build_widget; excludes echo_route and widget-builder-only tools)
     const projList = await h.engine.mcpServer.handleRequest({
       bearerToken: p1Binding.token,
       isLoopback: true,
@@ -116,8 +121,13 @@ describe("EchoMcpServer protocol, schemas, validation, and Invariant I7", () => 
     });
     expect(projList.status).toBe(200);
     const projTools = (projList.response?.result as { tools: Array<{ name: string; inputSchema: { properties: Record<string, unknown>; required?: string[] } }> }).tools;
-    expect(projTools).toHaveLength(16);
-    expect(projTools.map((t) => t.name)).not.toContain("echo_route");
+    expect(projTools).toHaveLength(15);
+    const projNames = projTools.map((t) => t.name);
+    expect(projNames).toContain("echo_build_widget");
+    expect(projNames).not.toContain("echo_route");
+    expect(projNames).not.toContain("echo_read_widget");
+    expect(projNames).not.toContain("echo_upsert_widget");
+    expect(projNames).not.toContain("echo_check_widget");
 
     const createActionTool = projTools.find((t) => t.name === "echo_create_action")!;
     expect(createActionTool.inputSchema.required).toEqual(["kind", "ask", "summary"]);
@@ -128,20 +138,45 @@ describe("EchoMcpServer protocol, schemas, validation, and Invariant I7", () => 
     expect(mergePrTool.inputSchema.required).toContain("pullRequestNumber");
     expect(mergePrTool.inputSchema.required).toContain("expectedHeadSha");
 
-    // tools/list for Home scope returns only read-only + echo_route (3 tools)
+    // tools/list for Home scope returns 4 tools: read-only + echo_route + echo_build_widget
     const homeList = await h.engine.mcpServer.handleRequest({
       bearerToken: homeBinding.token,
       isLoopback: true,
       body: { jsonrpc: "2.0", id: 2, method: "tools/list" },
     });
-    const homeTools = (homeList.response?.result as { tools: Array<{ name: string; inputSchema: { required?: string[] } }> }).tools;
+    const homeTools = (homeList.response?.result as { tools: Array<{ name: string; inputSchema: { properties: Record<string, unknown>; required?: string[] } }> }).tools;
     expect(homeTools.map((t) => t.name).sort()).toEqual([
+      "echo_build_widget",
       "echo_get_context",
       "echo_read_thread",
       "echo_route",
     ]);
     const routeTool = homeTools.find((t) => t.name === "echo_route")!;
     expect(routeTool.inputSchema.required).toEqual(["targetProjectId", "message"]);
+    const buildWidgetTool = homeTools.find((t) => t.name === "echo_build_widget")!;
+    expect(buildWidgetTool.inputSchema.required).toEqual(["prompt"]);
+    expect(buildWidgetTool.inputSchema.properties).toHaveProperty("slug");
+    expect(buildWidgetTool.inputSchema.properties).toHaveProperty("targetBoardId");
+    expect(buildWidgetTool.inputSchema.properties).toHaveProperty("placeOnHomeBoard");
+
+    // tools/list for Widget Builder scope returns 4 widget-locked tools
+    const widgetList = await h.engine.mcpServer.handleRequest({
+      bearerToken: widgetBinding.token,
+      isLoopback: true,
+      body: { jsonrpc: "2.0", id: 3, method: "tools/list" },
+    });
+    const widgetTools = (widgetList.response?.result as { tools: Array<{ name: string; inputSchema: { properties: Record<string, unknown>; required?: string[] } }> }).tools;
+    expect(widgetTools.map((t) => t.name).sort()).toEqual([
+      "echo_check_widget",
+      "echo_get_context",
+      "echo_read_widget",
+      "echo_upsert_widget",
+    ]);
+    const upsertWidgetTool = widgetTools.find((t) => t.name === "echo_upsert_widget")!;
+    expect(upsertWidgetTool.inputSchema.properties).toHaveProperty("placeOnBoardId");
+    expect(upsertWidgetTool.inputSchema.properties).toHaveProperty("placeOnHomeBoard");
+    const readWidgetTool = widgetTools.find((t) => t.name === "echo_read_widget")!;
+    expect(readWidgetTool.inputSchema.required).toEqual(["slug"]);
   });
 
   it("handles MCP notifications/initialized (202) and ping (200 {}) cleanly", async () => {
@@ -477,5 +512,321 @@ describe("EchoMcpServer protocol, schemas, validation, and Invariant I7", () => 
     expect(resolvedCmd).toHaveLength(1);
     expect(resolvedCmd[0]?.provenance.source).toBe("orchestrator");
     expect(Buffer.byteLength(JSON.stringify(resolvedCmd), "utf8")).toBeLessThanOrEqual(256 * 1024);
+  });
+
+  it("enforces dedicated widget builder scope, completed-only board placement, cross-slug isolation, and orchestrator delegation via echo_build_widget", async () => {
+    const h = createMcpHarness();
+    await h.engine.start();
+
+    const p1 = h.engine.store.createProject({ actor: "test", name: "Audio Proj", color: "#ec4899" });
+    const homeBinding = await h.engine.orchestratorThreads.ensureOrchestratorWorkspace(null);
+    const p1Binding = await h.engine.orchestratorThreads.ensureOrchestratorWorkspace(p1.id);
+
+    const fipFiles = {
+      "widget.json": JSON.stringify(
+        {
+          schemaVersion: 1,
+          id: "fip-radio",
+          title: "FIP Radio",
+          description: "Live FIP stations",
+          icon: "radio",
+          sizes: ["s", "l", "xl"],
+          defaultSize: "l",
+          refreshSeconds: 60,
+          capabilities: {},
+        },
+        null,
+        2,
+      ),
+      "index.ts": `import { defineWidget, ui } from "@echo/widget-sdk";
+
+const STATIONS = [
+  { label: "FIP", streamUrl: "https://icecast.radiofrance.fr/fip-hifi.aac" },
+  { label: "FIP Jazz", streamUrl: "https://icecast.radiofrance.fr/fipjazz-hifi.aac" },
+  { label: "FIP Groove", streamUrl: "https://icecast.radiofrance.fr/fipgroove-hifi.aac" },
+];
+
+export default defineWidget({
+  async read(ctx) {
+    return { updatedAt: ctx.now };
+  },
+  render(_data, { size }) {
+    return ui.audio({
+      title: "FIP Radio",
+      subtitle: size === "s" ? "Live" : "Radio France live streams",
+      streamUrl: STATIONS[0].streamUrl,
+      stations: STATIONS,
+    });
+  },
+});
+`,
+    };
+
+    // 1. Home and Project orchestrators CANNOT call echo_upsert_widget directly (Invariant I7)
+    await expect(
+      h.engine.mcpServer.callTool(homeBinding, "echo_upsert_widget", {
+        slug: "fip-radio",
+        files: fipFiles,
+        commitMessage: "Inline edit blocked",
+      }),
+    ).rejects.toThrow(/Invariant I7/i);
+    await expect(
+      h.engine.mcpServer.callTool(p1Binding, "echo_upsert_widget", {
+        slug: "fip-radio",
+        files: fipFiles,
+        commitMessage: "Inline edit blocked",
+      }),
+    ).rejects.toThrow(/Invariant I7/i);
+
+    // 2. Project orchestrator CANNOT target Home board with echo_build_widget (Invariant I7)
+    await expect(
+      h.engine.mcpServer.callTool(p1Binding, "echo_build_widget", {
+        prompt: "Build a FIP Radio widget",
+        targetBoardId: "board_home_default",
+      }),
+    ).rejects.toThrow(/Invariant I7/i);
+    await expect(
+      h.engine.mcpServer.callTool(p1Binding, "echo_build_widget", {
+        prompt: "Build a FIP Radio widget",
+        placeOnHomeBoard: true,
+      }),
+    ).rejects.toThrow(/Invariant I7/i);
+
+    // 3. Home orchestrator delegates to dedicated Widget Builder thread via echo_build_widget
+    const started = (await h.engine.mcpServer.callTool(homeBinding, "echo_build_widget", {
+      prompt: "Build a FIP Radio widget",
+      slug: "fip-radio",
+      placeOnHomeBoard: true,
+    })) as {
+      widgetId: string;
+      slug: string;
+      status: string;
+      builderThreadId: string;
+      settingsPath: string;
+    };
+    expect(started.slug).toBe("fip-radio");
+    expect(started.status).toBe("building");
+    expect(started.builderThreadId).toBeTruthy();
+    expect(started.settingsPath).toBe("/settings/widgets/fip-radio");
+
+    // Widget starts OFF the Home board with pendingBoardId set
+    const buildingWidget = h.engine.store.getWidgetBySlug("fip-radio")!;
+    expect(buildingWidget.status).toBe("building");
+    expect(buildingWidget.pendingBoardId).toBe("board_home_default");
+    expect(
+      h.engine.store
+        .getSnapshot()
+        .boardWidgets.some((bw) => bw.widgetId === buildingWidget.id),
+    ).toBe(false);
+
+    const fipBinding = await h.engine.orchestratorThreads.ensureWidgetBuilderWorkspace(
+      "fip-radio" as WidgetSlug,
+    );
+    const otherBinding = await h.engine.orchestratorThreads.ensureWidgetBuilderWorkspace(
+      "other-widget" as WidgetSlug,
+    );
+
+    // 4. Widget builder echo_get_context returns scoped widget context
+    const widgetCtx = (await h.engine.mcpServer.callTool(fipBinding, "echo_get_context", {})) as {
+      scope: string;
+      widgetSlug: string;
+      widget: { slug: string; status: string; pendingBoardId: string | null } | null;
+      boards: Array<{ id: string }>;
+    };
+    expect(widgetCtx.scope).toBe("widget");
+    expect(widgetCtx.widgetSlug).toBe("fip-radio");
+    expect(widgetCtx.widget?.status).toBe("building");
+    expect(widgetCtx.widget?.pendingBoardId).toBe("board_home_default");
+    expect(widgetCtx.boards.some((b) => b.id === "board_home_default")).toBe(true);
+
+    // 5. Raw HTML without widget.json / index.ts is cleanly rejected
+    await expect(
+      h.engine.mcpServer.callTool(fipBinding, "echo_upsert_widget", {
+        slug: "fip-radio",
+        files: { "index.html": "<audio src='https://example.com/a.mp3'></audio>" },
+        commitMessage: "Try raw HTML",
+      }),
+    ).rejects.toThrow(/widget\.json/i);
+
+    // 6. Invalid widget.json keeps status === "building", completed === false, and stays OFF Home board!
+    const invalidRes = (await h.engine.mcpServer.callTool(fipBinding, "echo_upsert_widget", {
+      slug: "fip-radio",
+      files: {
+        "widget.json": JSON.stringify({
+          schemaVersion: 1,
+          id: "fip-radio",
+          title: "FIP Radio",
+          icon: "radio",
+          sizes: ["l"],
+          defaultSize: "l",
+          refreshSeconds: 5, // invalid: < 30
+          capabilities: {},
+        }),
+        "index.ts": fipFiles["index.ts"],
+      },
+      commitMessage: "Attempt invalid manifest",
+    })) as {
+      status: string;
+      completed: boolean;
+      placedOnBoardId: string | null;
+      checkOk: boolean;
+      validationErrors?: string[];
+    };
+    expect(invalidRes.completed).toBe(false);
+    expect(invalidRes.status).toBe("building");
+    expect(invalidRes.placedOnBoardId).toBeNull();
+    expect(invalidRes.checkOk).toBe(false);
+    expect(invalidRes.validationErrors?.length).toBeGreaterThan(0);
+    expect(h.engine.store.getWidgetBySlug("fip-radio")?.status).toBe("building");
+    expect(
+      h.engine.store
+        .getSnapshot()
+        .boardWidgets.some((bw) => bw.widgetId === buildingWidget.id),
+    ).toBe(false);
+
+    // 7. Failing render() keeps status === "building", completed === false, and STILL OFF Home board!
+    const brokenRenderRes = (await h.engine.mcpServer.callTool(fipBinding, "echo_upsert_widget", {
+      slug: "fip-radio",
+      files: {
+        "widget.json": fipFiles["widget.json"],
+        "index.ts": `import { defineWidget } from "@echo/widget-sdk"; export default defineWidget({ async read() { return {}; }, render() { throw new Error("boom in render"); } });`,
+      },
+      commitMessage: "Attempt broken render",
+    })) as {
+      status: string;
+      completed: boolean;
+      placedOnBoardId: string | null;
+      checkOk: boolean;
+      checkErrors?: string[];
+    };
+    expect(brokenRenderRes.completed).toBe(false);
+    expect(brokenRenderRes.status).toBe("building");
+    expect(brokenRenderRes.placedOnBoardId).toBeNull();
+    expect(brokenRenderRes.checkOk).toBe(false);
+    expect(brokenRenderRes.checkErrors?.some((e) => e.includes("boom in render"))).toBe(true);
+    expect(h.engine.store.getWidgetBySlug("fip-radio")?.status).toBe("building");
+    expect(
+      h.engine.store
+        .getSnapshot()
+        .boardWidgets.some((bw) => bw.widgetId === buildingWidget.id),
+    ).toBe(false);
+
+    // 8. Valid ui.audio FIP Radio widget completes, live-refreshes, auto-places onto pendingBoardId, and clears pendingBoardId!
+    const upserted = (await h.engine.mcpServer.callTool(fipBinding, "echo_upsert_widget", {
+      slug: "fip-radio",
+      files: fipFiles,
+      commitMessage: "Create FIP Radio audio widget",
+    })) as {
+      widgetId: string;
+      slug: string;
+      status: string;
+      completed: boolean;
+      placedOnBoardId: string | null;
+      refreshed: boolean;
+      checkOk: boolean;
+    };
+    expect(upserted.slug).toBe("fip-radio");
+    expect(upserted.status).toBe("ok");
+    expect(upserted.completed).toBe(true);
+    expect(upserted.checkOk).toBe(true);
+    expect(upserted.placedOnBoardId).toBe("board_home_default");
+    expect(upserted.refreshed).toBe(true);
+
+    // Verify placement, cleared pendingBoardId, and live rendered WidgetSnapshot in store
+    const snap = h.engine.store.getSnapshot();
+    expect(h.engine.store.getWidgetBySlug("fip-radio")?.pendingBoardId).toBeNull();
+    const placement = snap.boardWidgets.find(
+      (bw) => bw.boardId === "board_home_default" && bw.widgetId === upserted.widgetId,
+    );
+    expect(placement).toBeDefined();
+    expect(placement?.hidden).toBe(false);
+
+    const widgetSnapshot = snap.widgetSnapshots.find((s) => s.widgetId === upserted.widgetId);
+    expect(widgetSnapshot).toBeDefined();
+    expect(widgetSnapshot?.error).toBeNull();
+    expect(widgetSnapshot?.tree).toMatchObject({
+      type: "audio",
+      title: "FIP Radio",
+      streamUrl: "https://icecast.radiofrance.fr/fip-hifi.aac",
+    });
+
+    // 9. echo_read_widget & echo_check_widget succeed on own slug
+    const readRes = (await h.engine.mcpServer.callTool(fipBinding, "echo_read_widget", {
+      slug: "fip-radio",
+    })) as {
+      widget: { id: string; slug: string; title: string };
+      files: Record<string, string>;
+    };
+    expect(readRes.widget.slug).toBe("fip-radio");
+    expect(readRes.files["widget.json"]).toContain('"fip-radio"');
+    expect(readRes.files["index.ts"]).toContain("ui.audio");
+
+    const checkRes = (await h.engine.mcpServer.callTool(fipBinding, "echo_check_widget", {
+      slug: "fip-radio",
+    })) as { ok: boolean; errors: string[]; sizesChecked: string[] };
+    expect(checkRes.ok).toBe(true);
+    expect(checkRes.errors).toEqual([]);
+    expect(checkRes.sizesChecked).toEqual(["s", "l", "xl"]);
+
+    // 10. Cross-slug isolation: other-widget builder token CANNOT read, upsert, or check fip-radio (Invariant I7!)
+    await expect(
+      h.engine.mcpServer.callTool(otherBinding, "echo_read_widget", { slug: "fip-radio" }),
+    ).rejects.toThrow(/Invariant I7/i);
+    await expect(
+      h.engine.mcpServer.callTool(otherBinding, "echo_upsert_widget", {
+        slug: "fip-radio",
+        files: fipFiles,
+        commitMessage: "Cross-slug hijack attempt",
+      }),
+    ).rejects.toThrow(/Invariant I7/i);
+    await expect(
+      h.engine.mcpServer.callTool(otherBinding, "echo_check_widget", { slug: "fip-radio" }),
+    ).rejects.toThrow(/Invariant I7/i);
+
+    // 11. Widget builder token CANNOT call orchestrator tools (Invariant I7)
+    await expect(
+      h.engine.mcpServer.callTool(fipBinding, "echo_build_widget", { prompt: "Recursive" }),
+    ).rejects.toThrow(/Invariant I7/i);
+    await expect(
+      h.engine.mcpServer.callTool(fipBinding, "echo_route", { targetProjectId: p1.id, message: "Hi" }),
+    ).rejects.toThrow(/Invariant I7/i);
+
+    // 12. Project orchestrator CAN launch a build for its own project board via echo_build_widget
+    const p1Board = snap.boards.find((b) => b.echoProjectId === p1.id)!;
+    const projBuild = (await h.engine.mcpServer.callTool(p1Binding, "echo_build_widget", {
+      prompt: "Show project build velocity",
+      targetBoardId: p1Board.id,
+    })) as { slug: string; status: string; builderThreadId: string; settingsPath: string };
+    expect(projBuild.status).toBe("building");
+    expect(projBuild.builderThreadId).toBeTruthy();
+    expect(projBuild.settingsPath).toBe(`/settings/widgets/${projBuild.slug}`);
+    expect(h.engine.store.getWidgetBySlug(projBuild.slug)?.pendingBoardId).toBe(p1Board.id);
+
+    // 13. Home orchestrator is STILL blocked from project-mutating tools
+    await expect(
+      h.engine.mcpServer.callTool(homeBinding, "echo_launch_thread", {
+        environmentId: "env_master",
+        projectId: "t3p_1",
+        prompt: "Do work",
+        purpose: "work",
+      }),
+    ).rejects.toThrow(/Invariant I7/i);
+    await expect(
+      h.engine.mcpServer.callTool(homeBinding, "echo_create_action", {
+        kind: "input",
+        ask: "Blocked",
+        summary: "Blocked",
+      }),
+    ).rejects.toThrow(/Invariant I7/i);
+    await expect(
+      h.engine.mcpServer.callTool(homeBinding, "echo_merge_pr", {
+        environmentId: "env_master",
+        projectId: "t3p_1",
+        pullRequestNumber: 1,
+        targetBranch: "main",
+        expectedHeadSha: "abc",
+        method: "squash",
+      }),
+    ).rejects.toThrow(/Invariant I7/i);
   });
 });

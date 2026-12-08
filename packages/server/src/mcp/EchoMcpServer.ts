@@ -2,6 +2,7 @@ import {
   ECHO_MCP_TOOL_NAMES,
   type ActionId,
   type ActionOption,
+  type BoardId,
   type EchoMcpEffectResult,
   type EchoMcpToolName,
   type EchoProjectId,
@@ -12,6 +13,8 @@ import {
   type ProjectId,
   type ThreadId,
   type VerifierConfig,
+  type WidgetRecord,
+  type WidgetSize,
   type WidgetSlug,
 } from "@echo/contracts";
 import type { ActionFactory } from "../engine/ActionFactory.ts";
@@ -23,7 +26,8 @@ import { wrapUntrustedWorkerOutput } from "../engine/WakePacket.ts";
 import { enforceEvidenceByteCap, type EvidenceResolver } from "../evidence/EvidenceResolver.ts";
 import type { FleetMirror } from "../fleet/FleetMirror.ts";
 import type { T3Gateway } from "../fleet/T3Gateway.ts";
-import { newId, nowIso, type EchoStore } from "../persistence/EchoStore.ts";
+import { isBuiltinWidgetSlug, newId, nowIso, type EchoStore } from "../persistence/EchoStore.ts";
+import type { WidgetRepository } from "../widgets/WidgetRepository.ts";
 import type { WidgetRunner } from "../widgets/WidgetRunner.ts";
 
 export interface McpJsonRpcRequest {
@@ -47,7 +51,51 @@ export interface McpJsonSchema {
   readonly additionalProperties?: boolean;
 }
 
-const HOME_ALLOWED_TOOLS = new Set<string>(["echo_get_context", "echo_read_thread", "echo_route"]);
+const HOME_ALLOWED_TOOLS = new Set<string>([
+  "echo_get_context",
+  "echo_read_thread",
+  "echo_route",
+  "echo_build_widget",
+]);
+
+const WIDGET_BUILDER_ALLOWED_TOOLS = new Set<string>([
+  "echo_get_context",
+  "echo_read_widget",
+  "echo_upsert_widget",
+  "echo_check_widget",
+]);
+
+const PROJECT_DISALLOWED_TOOLS = new Set<string>([
+  "echo_route",
+  "echo_read_widget",
+  "echo_upsert_widget",
+  "echo_check_widget",
+]);
+
+function isToolAllowedForScope(
+  scope: OrchestratorTokenBinding["scope"],
+  toolName: string,
+): boolean {
+  switch (scope) {
+    case "home":
+      return HOME_ALLOWED_TOOLS.has(toolName);
+    case "widget":
+      return WIDGET_BUILDER_ALLOWED_TOOLS.has(toolName);
+    case "project":
+      return !PROJECT_DISALLOWED_TOOLS.has(toolName);
+  }
+}
+
+const WIDGET_ENTRYPOINT_FILES = [
+  "index.ts",
+  "index.tsx",
+  "index.js",
+  "widget.ts",
+  "widget.tsx",
+  "widget.js",
+] as const;
+
+const WIDGET_SLUG_RE = /^[a-z0-9][a-z0-9-]{0,62}$/u;
 
 function requireNonEmptyString(args: Record<string, unknown>, key: string): string {
   const val = args[key];
@@ -111,13 +159,40 @@ function sanitizeOrchestratorOptions(raw: unknown): Array<ActionOption> {
   return out;
 }
 
+export interface EchoMcpServerDeps {
+  readonly store: EchoStore;
+  readonly gateway: T3Gateway;
+  readonly mirror?: FleetMirror;
+  readonly budgets?: Budgets;
+  readonly actionFactory: ActionFactory;
+  readonly executor: EffectExecutor;
+  readonly evidence: EvidenceResolver;
+  readonly threads: OrchestratorThreads;
+  readonly dispatcher: WakeDispatcher;
+  readonly widgets: WidgetRunner;
+  readonly widgetRepo?: WidgetRepository;
+  readonly startWidgetBuild?: (input: {
+    readonly actor: string;
+    readonly prompt: string;
+    readonly slug?: WidgetSlug;
+    readonly targetBoardId?: BoardId | null;
+    readonly placeOnHomeBoard?: boolean;
+  }) => Promise<{
+    readonly widget: WidgetRecord;
+    readonly environmentId: EnvironmentId;
+    readonly threadId: ThreadId;
+  }>;
+}
+
 /**
- * Loopback-only Streamable HTTP MCP server for Master orchestrators (Spec 5.3, 7.1, I1, I7).
- * - Authenticates every request with a per-project bearer token bound at workspace setup.
- * - Enforces strict project scoping (I7): a project orchestrator can ONLY read/mutate its own project.
- * - Home orchestrator is read-only + `echo_route`.
+ * Loopback-only Streamable HTTP MCP server for Master orchestrators and dedicated Widget Builder threads (Spec 5.3, 7.1, I1, I7).
+ * - Authenticates every request with a scoped bearer token bound at workspace setup.
+ * - Enforces strict 3-scope isolation (I7):
+ *   - Home orchestrator: read-only visibility + `echo_route` + `echo_build_widget` (4 tools).
+ *   - Project orchestrator: project-scoped read/action/effect tools + `echo_build_widget` (15 tools; never edits widgets inline).
+ *   - Widget Builder thread: strictly locked to one widget slug with `echo_get_context`, `echo_read_widget`, `echo_upsert_widget`, `echo_check_widget` (4 tools).
  * - Exposes ZERO tools to set `check.met` (I1) or alter `ProjectPolicy`.
- * - Emits full JSON Schema `inputSchema` definitions for all 17 tools and validates required args.
+ * - Emits full JSON Schema `inputSchema` definitions for all 19 tools and validates required args.
  * - Deduplicates mutating tool calls using `idempotencyKey`.
  */
 export class EchoMcpServer {
@@ -131,20 +206,11 @@ export class EchoMcpServer {
   private readonly threads: OrchestratorThreads;
   private readonly dispatcher: WakeDispatcher;
   private readonly widgets: WidgetRunner;
+  private readonly widgetRepo: WidgetRepository | undefined;
+  private readonly startWidgetBuild: EchoMcpServerDeps["startWidgetBuild"];
   private readonly idempotencyCache = new Map<string, unknown>();
 
-  constructor(deps: {
-    readonly store: EchoStore;
-    readonly gateway: T3Gateway;
-    readonly mirror?: FleetMirror;
-    readonly budgets?: Budgets;
-    readonly actionFactory: ActionFactory;
-    readonly executor: EffectExecutor;
-    readonly evidence: EvidenceResolver;
-    readonly threads: OrchestratorThreads;
-    readonly dispatcher: WakeDispatcher;
-    readonly widgets: WidgetRunner;
-  }) {
+  constructor(deps: EchoMcpServerDeps) {
     this.store = deps.store;
     this.gateway = deps.gateway;
     this.mirror = deps.mirror;
@@ -155,6 +221,8 @@ export class EchoMcpServer {
     this.threads = deps.threads;
     this.dispatcher = deps.dispatcher;
     this.widgets = deps.widgets;
+    this.widgetRepo = deps.widgetRepo;
+    this.startWidgetBuild = deps.startWidgetBuild;
   }
 
   async handleRequest(input: {
@@ -231,7 +299,7 @@ export class EchoMcpServer {
 
       case "tools/list": {
         const tools = ECHO_MCP_TOOL_NAMES.filter((name) =>
-          binding.scope === "home" ? HOME_ALLOWED_TOOLS.has(name) : name !== "echo_route",
+          isToolAllowedForScope(binding.scope, name),
         ).map((name) => ({
           name,
           description: TOOL_DESCRIPTIONS[name],
@@ -298,21 +366,39 @@ export class EchoMcpServer {
   ): Promise<unknown> {
     if (binding.scope === "home" && !HOME_ALLOWED_TOOLS.has(toolName)) {
       throw new Error(
-        `Invariant I7: Home orchestrator is read-only and may only call ${[...HOME_ALLOWED_TOOLS].join(", ")}.`,
+        `Invariant I7: Home orchestrator cannot mutate project work or edit widgets inline and may only call ${[...HOME_ALLOWED_TOOLS].join(", ")}.`,
       );
     }
-    if (binding.scope === "project" && toolName === "echo_route") {
-      throw new Error("Only the Home orchestrator can call echo_route.");
+    if (binding.scope === "widget" && !WIDGET_BUILDER_ALLOWED_TOOLS.has(toolName)) {
+      throw new Error(
+        `Invariant I7: Widget builder thread may only call ${[...WIDGET_BUILDER_ALLOWED_TOOLS].join(", ")}.`,
+      );
+    }
+    if (binding.scope === "project") {
+      if (toolName === "echo_route") {
+        throw new Error("Only the Home orchestrator can call echo_route.");
+      }
+      if (PROJECT_DISALLOWED_TOOLS.has(toolName)) {
+        throw new Error(
+          `Invariant I7: Project orchestrator cannot edit widgets inline (${toolName}); call echo_build_widget instead.`,
+        );
+      }
     }
 
-    const budget = this.dispatcher.recordToolCall(binding.echoProjectId);
-    if (!budget.ok) {
-      throw new Error(budget.reason ?? "Tool call budget exceeded for this wake.");
+    if (binding.scope !== "widget") {
+      const budget = this.dispatcher.recordToolCall(binding.echoProjectId);
+      if (!budget.ok) {
+        throw new Error(budget.reason ?? "Tool call budget exceeded for this wake.");
+      }
     }
 
+    const scopeIdentity =
+      binding.scope === "widget"
+        ? (binding.widgetSlug ?? "unknown")
+        : (binding.echoProjectId ?? "home");
     const idempotencyKey =
       typeof args.idempotencyKey === "string" && args.idempotencyKey.trim().length > 0
-        ? `${binding.scope}:${binding.echoProjectId ?? "home"}:${toolName}:${args.idempotencyKey}`
+        ? `${binding.scope}:${scopeIdentity}:${toolName}:${args.idempotencyKey}`
         : null;
 
     if (idempotencyKey && this.idempotencyCache.has(idempotencyKey)) {
@@ -331,12 +417,45 @@ export class EchoMcpServer {
     toolName: string,
     args: Record<string, unknown>,
   ): Promise<unknown> {
-    const actor = `orchestrator:${binding.echoProjectId ?? "home"}`;
-    const activeWake = this.dispatcher.getActiveWake(binding.echoProjectId);
+    const actor =
+      binding.scope === "widget"
+        ? `widget_builder:${binding.widgetSlug ?? "unknown"}`
+        : `orchestrator:${binding.echoProjectId ?? "home"}`;
+    const activeWake =
+      binding.scope === "widget" ? null : this.dispatcher.getActiveWake(binding.echoProjectId);
 
     switch (toolName) {
       case "echo_get_context": {
         const snap = this.store.getSnapshot();
+        if (binding.scope === "widget") {
+          const widgetSlug = binding.widgetSlug ?? null;
+          const widget = widgetSlug ? this.store.getWidgetBySlug(widgetSlug) : null;
+          const boards = snap.boards.map((b) => ({
+            id: b.id,
+            slug: b.slug,
+            title: b.title,
+            echoProjectId: b.echoProjectId,
+          }));
+          return {
+            scope: "widget",
+            widgetSlug,
+            widget: widget
+              ? {
+                  id: widget.id,
+                  slug: widget.slug,
+                  title: widget.manifest?.title ?? widget.slug,
+                  status: widget.status,
+                  manifest: widget.manifest,
+                  gitCommitSha: widget.gitCommitSha,
+                  builderThreadId: widget.builderThreadId ?? null,
+                  pendingBoardId: widget.pendingBoardId ?? null,
+                  buildPrompt: widget.buildPrompt ?? null,
+                  updatedAt: widget.updatedAt,
+                }
+              : null,
+            boards,
+          };
+        }
         const pid = binding.echoProjectId;
         const policy = pid ? snap.policies.find((p) => p.echoProjectId === pid) ?? null : null;
         const remainingBudgets =
@@ -363,6 +482,24 @@ export class EchoMcpServer {
           )
           .slice(0, 20);
 
+        const widgets = snap.widgets
+          .filter((w) => w.kind === "custom")
+          .map((w) => ({
+            id: w.id,
+            slug: w.slug,
+            title: w.manifest?.title ?? w.slug,
+            status: w.status,
+            updatedAt: w.updatedAt,
+          }));
+        const boards = snap.boards
+          .filter((b) => pid === null || b.echoProjectId === pid)
+          .map((b) => ({
+            id: b.id,
+            slug: b.slug,
+            title: b.title,
+            echoProjectId: b.echoProjectId,
+          }));
+
         return {
           scope: binding.scope,
           project: pid ? snap.projects.find((p) => p.id === pid) ?? null : null,
@@ -385,6 +522,8 @@ export class EchoMcpServer {
           remainingBudgets,
           members: snap.members.filter((m) => pid === null || m.echoProjectId === pid),
           environments: snap.environments.filter((e) => e.status !== "removed"),
+          widgets,
+          boards,
         };
       }
 
@@ -818,31 +957,308 @@ export class EchoMcpServer {
         return formatEffectResult(res);
       }
 
-      case "echo_upsert_widget": {
-        this.requireProjectScope(binding);
+      case "echo_build_widget": {
+        if (binding.scope !== "home" && binding.scope !== "project") {
+          throw new Error("Only Home and Project orchestrators can call echo_build_widget.");
+        }
+        const prompt = requireNonEmptyString(args, "prompt");
+        const rawSlug = args.slug === undefined ? undefined : requireNonEmptyString(args, "slug");
+        if (rawSlug !== undefined) {
+          if (isBuiltinWidgetSlug(rawSlug)) {
+            throw new Error(`Built-in widget slug "${rawSlug}" is reserved and cannot be modified.`);
+          }
+          if (!WIDGET_SLUG_RE.test(rawSlug)) {
+            throw new Error(
+              `Invalid widget slug "${rawSlug}" (use lowercase letters, numbers, and hyphens).`,
+            );
+          }
+        }
+        const slug = rawSlug as WidgetSlug | undefined;
+        const requestedBoardId =
+          args.targetBoardId === undefined || args.targetBoardId === null
+            ? null
+            : (requireNonEmptyString(args, "targetBoardId") as BoardId);
+        const placeOnHomeBoard = args.placeOnHomeBoard === true;
+
+        if (requestedBoardId !== null) {
+          const board = this.store.getBoard(requestedBoardId);
+          if (!board) {
+            throw new Error(`Board not found: "${requestedBoardId}".`);
+          }
+          if (binding.scope === "project" && board.echoProjectId !== binding.echoProjectId) {
+            throw new Error(
+              `Invariant I7: Board "${requestedBoardId}" is outside project scope "${binding.echoProjectId}".`,
+            );
+          }
+        }
+        if (binding.scope === "project" && placeOnHomeBoard) {
+          throw new Error(
+            `Invariant I7: Project orchestrator "${binding.echoProjectId}" cannot place widgets on the Home board.`,
+          );
+        }
+
+        if (!this.startWidgetBuild) {
+          throw new Error("Widget build launcher is not configured on this Echo server.");
+        }
+        const res = await this.startWidgetBuild({
+          actor,
+          prompt,
+          ...(slug !== undefined ? { slug } : {}),
+          ...(requestedBoardId !== null ? { targetBoardId: requestedBoardId } : {}),
+          ...(placeOnHomeBoard ? { placeOnHomeBoard: true } : {}),
+        });
+        return {
+          widgetId: res.widget.id,
+          slug: res.widget.slug,
+          status: res.widget.status,
+          builderThreadId: res.threadId,
+          settingsPath: `/settings/widgets/${res.widget.slug}`,
+        };
+      }
+
+      case "echo_read_widget": {
         const slug = requireNonEmptyString(args, "slug") as WidgetSlug;
+        this.requireWidgetScope(binding, slug);
+        if (isBuiltinWidgetSlug(slug)) {
+          throw new Error(
+            `Built-in widget "${slug}" is not a custom widget and has no editable source files.`,
+          );
+        }
+        if (!WIDGET_SLUG_RE.test(slug)) {
+          throw new Error(
+            `Invalid widget slug "${slug}" (use lowercase letters, numbers, and hyphens).`,
+          );
+        }
+        const widget = this.store.getWidgetBySlug(slug);
+        const files = this.widgetRepo ? this.widgetRepo.readFiles(slug) : {};
+        if (!widget && Object.keys(files).length === 0) {
+          throw new Error(`Custom widget not found: "${slug}".`);
+        }
+        return {
+          widget: widget
+            ? {
+                id: widget.id,
+                slug: widget.slug,
+                title: widget.manifest?.title ?? widget.slug,
+                status: widget.status,
+                manifest: widget.manifest,
+                gitCommitSha: widget.gitCommitSha,
+                builderThreadId: widget.builderThreadId ?? null,
+                pendingBoardId: widget.pendingBoardId ?? null,
+                buildPrompt: widget.buildPrompt ?? null,
+                updatedAt: widget.updatedAt,
+              }
+            : null,
+          files,
+        };
+      }
+
+      case "echo_upsert_widget": {
+        const slug = requireNonEmptyString(args, "slug") as WidgetSlug;
+        this.requireWidgetScope(binding, slug);
+        if (isBuiltinWidgetSlug(slug)) {
+          throw new Error(`Built-in widget slug "${slug}" is reserved and cannot be modified.`);
+        }
+        if (!WIDGET_SLUG_RE.test(slug)) {
+          throw new Error(
+            `Invalid widget slug "${slug}" (use lowercase letters, numbers, and hyphens).`,
+          );
+        }
         const commitMessage = requireNonEmptyString(args, "commitMessage");
         if (!args.files || typeof args.files !== "object" || Array.isArray(args.files)) {
           throw new Error('Invalid or missing required argument "files" (expected string map).');
         }
-        const files = args.files as Record<string, string>;
+        const rawFiles = args.files as Record<string, unknown>;
+        const files: Record<string, string> = {};
+        for (const [filePath, content] of Object.entries(rawFiles)) {
+          if (typeof content !== "string") {
+            throw new Error(`Invalid content for widget file "${filePath}" (expected string).`);
+          }
+          files[filePath] = content;
+        }
+        if (typeof files["widget.json"] !== "string" || files["widget.json"].trim().length === 0) {
+          throw new Error(
+            'Widget files must include a non-empty "widget.json" manifest (use @echo/widget-sdk format, never raw HTML).',
+          );
+        }
+        const hasEntrypoint = WIDGET_ENTRYPOINT_FILES.some(
+          (name) => typeof files[name] === "string" && files[name].trim().length > 0,
+        );
+        if (!hasEntrypoint) {
+          throw new Error(
+            `Widget files must include an entrypoint (${WIDGET_ENTRYPOINT_FILES.join(", ")}) exporting defineWidget({ read, render }) from "@echo/widget-sdk" — never raw HTML.`,
+          );
+        }
+
+        const requestedBoardId =
+          args.placeOnBoardId === undefined
+            ? null
+            : (requireNonEmptyString(args, "placeOnBoardId") as BoardId);
+        const placeOnHomeBoard = args.placeOnHomeBoard === true;
+
+        let explicitBoardId: BoardId | null = null;
+        if (requestedBoardId !== null) {
+          const board = this.store.getBoard(requestedBoardId);
+          if (!board) {
+            throw new Error(`Board not found: "${requestedBoardId}".`);
+          }
+          explicitBoardId = board.id;
+        } else if (placeOnHomeBoard) {
+          const homeBoards = this.store
+            .getSnapshot()
+            .boards.filter((b) => b.echoProjectId === null);
+          const defaultHomeBoard =
+            homeBoards.find((b) => b.slug === "board") ?? homeBoards[0] ?? null;
+          if (defaultHomeBoard) {
+            explicitBoardId = defaultHomeBoard.id;
+          }
+        }
+
+        const existingBefore = this.store.getWidgetBySlug(slug);
+        const hadCompletedBefore = Boolean(
+          existingBefore &&
+            existingBefore.gitCommitSha !== null &&
+            existingBefore.status !== "building",
+        );
+        const pendingBoardId = existingBefore?.pendingBoardId ?? null;
+        const targetBoardId: BoardId | null = explicitBoardId ?? pendingBoardId;
+
         const record = this.widgets.saveWidgetFiles({
           actor,
           slug,
           files,
           commitMessage,
         });
+
+        const check = await this.widgets.checkWidget(slug).catch((err: unknown) => ({
+          ok: false,
+          errors: [err instanceof Error ? err.message : String(err)],
+          warnings: [],
+          sizesChecked: [] as ReadonlyArray<WidgetSize>,
+        }));
+
+        let refreshed = false;
+        let refreshError: string | null = null;
+        if (record.status === "ok" && check.ok) {
+          const defaultSize: WidgetSize = record.manifest?.defaultSize ?? "l";
+          const validSizes = new Set<WidgetSize>(record.manifest?.sizes ?? [defaultSize]);
+          const sizesToRefreshSet = new Set<WidgetSize>([defaultSize]);
+          const snapBeforePlace = this.store.getSnapshot();
+          for (const bw of snapBeforePlace.boardWidgets) {
+            if (
+              bw.widgetId === record.id &&
+              (!bw.hidden || bw.boardId === targetBoardId) &&
+              validSizes.has(bw.size)
+            ) {
+              sizesToRefreshSet.add(bw.size);
+            }
+          }
+
+          let allSucceeded = true;
+          for (const size of sizesToRefreshSet) {
+            const snapshot = await this.widgets
+              .refreshWidget({
+                actor,
+                widgetId: record.id,
+                size,
+              })
+              .catch((err: unknown) => {
+                refreshError = err instanceof Error ? err.message : String(err);
+                return null;
+              });
+            if (!snapshot || snapshot.error !== null) {
+              allSucceeded = false;
+              if (snapshot?.error) {
+                refreshError = snapshot.error;
+              }
+            }
+          }
+          refreshed = allSucceeded;
+        }
+
+        const completed = record.status === "ok" && check.ok && refreshed;
+
+        let placedOnBoardId: BoardId | null = null;
+        let finalRecord = record;
+
+        if (completed) {
+          if (targetBoardId !== null && this.store.getBoard(targetBoardId) !== null) {
+            const existingPlacement = this.store
+              .getSnapshot()
+              .boardWidgets.find(
+                (bw) => bw.boardId === targetBoardId && bw.widgetId === record.id,
+              );
+            if (!existingPlacement) {
+              this.store.placeBoardWidget(
+                actor,
+                targetBoardId,
+                record.id,
+                record.manifest?.defaultSize ?? "l",
+              );
+            } else if (existingPlacement.hidden) {
+              this.store.updateBoardWidget(actor, existingPlacement.id, { hidden: false });
+            }
+            placedOnBoardId = targetBoardId;
+          }
+          if (finalRecord.pendingBoardId !== null && finalRecord.pendingBoardId !== undefined) {
+            finalRecord = this.store.saveWidget(actor, {
+              ...finalRecord,
+              pendingBoardId: null,
+              updatedAt: nowIso(),
+            });
+          }
+        } else {
+          // NEVER place on any board while incomplete!
+          placedOnBoardId = null;
+          if (!hadCompletedBefore && (record.status !== "needs_approval" || !check.ok)) {
+            finalRecord = this.store.saveWidget(actor, {
+              ...record,
+              status: "building",
+              pendingBoardId: pendingBoardId ?? explicitBoardId,
+              updatedAt: nowIso(),
+            });
+          } else if (
+            record.status === "needs_approval" &&
+            check.ok &&
+            pendingBoardId === null &&
+            explicitBoardId !== null
+          ) {
+            finalRecord = this.store.saveWidget(actor, {
+              ...record,
+              pendingBoardId: explicitBoardId,
+              updatedAt: nowIso(),
+            });
+          }
+        }
+
+        let validationErrors: ReadonlyArray<string> | null = null;
+        if (record.status === "invalid") {
+          validationErrors =
+            check.errors.length > 0
+              ? check.errors
+              : [
+                  'widget.json must match { schemaVersion: 1, id: "<slug>", title, description?, icon, sizes: ["s"|"l"|"xl"], defaultSize, refreshSeconds: >=30, capabilities: {} }.',
+                ];
+        }
+
         return {
-          widgetId: record.id,
-          slug: record.slug,
-          status: record.status,
-          gitCommitSha: record.gitCommitSha,
+          widgetId: finalRecord.id,
+          slug: finalRecord.slug,
+          status: finalRecord.status,
+          completed,
+          gitCommitSha: finalRecord.gitCommitSha,
+          placedOnBoardId,
+          refreshed,
+          checkOk: check.ok,
+          ...(check.ok ? {} : { checkErrors: check.errors }),
+          ...(validationErrors !== null ? { validationErrors } : {}),
+          ...(refreshError !== null ? { refreshError } : {}),
         };
       }
 
       case "echo_check_widget": {
-        this.requireProjectScope(binding);
         const slug = requireNonEmptyString(args, "slug") as WidgetSlug;
+        this.requireWidgetScope(binding, slug);
         return this.widgets.checkWidget(slug);
       }
 
@@ -871,6 +1287,20 @@ export class EchoMcpServer {
       throw new Error("This tool requires a project-scoped orchestrator token.");
     }
     return binding.echoProjectId;
+  }
+
+  private requireWidgetScope(binding: OrchestratorTokenBinding, slug: WidgetSlug): WidgetSlug {
+    if (binding.scope !== "widget" || !binding.widgetSlug) {
+      throw new Error(
+        "Invariant I7: Only a dedicated widget builder thread may read, edit, or check custom widgets directly.",
+      );
+    }
+    if (slug !== binding.widgetSlug) {
+      throw new Error(
+        `Invariant I7: Widget builder thread is locked to "${binding.widgetSlug}" and cannot access "${slug}".`,
+      );
+    }
+    return binding.widgetSlug;
   }
 
   private assertCheckInProject(echoProjectId: EchoProjectId, checkId: GoalCheckId): void {
@@ -1233,15 +1663,71 @@ export const TOOL_INPUT_SCHEMAS: Record<EchoMcpToolName, McpJsonSchema> = {
       "method",
     ],
   },
+  echo_build_widget: {
+    type: "object",
+    properties: {
+      prompt: {
+        type: "string",
+        description:
+          "Clear description of the custom widget to create or the changes to make to an existing widget.",
+      },
+      slug: {
+        type: "string",
+        description:
+          "Optional lowercase hyphenated slug of an existing custom widget to update, or a desired slug for a new widget.",
+      },
+      targetBoardId: {
+        type: "string",
+        description:
+          "Optional board ID (from echo_get_context or the user's request) where the widget should appear automatically once its build completes.",
+      },
+      placeOnHomeBoard: {
+        type: "boolean",
+        description:
+          "Home orchestrator only: set true to place the widget on the default Home board automatically once its build completes.",
+      },
+      ...IDEMPOTENCY_PROP,
+    },
+    required: ["prompt"],
+  },
+  echo_read_widget: {
+    type: "object",
+    properties: {
+      slug: {
+        type: "string",
+        description: "Slug of the custom widget locked to this widget builder thread.",
+      },
+      ...IDEMPOTENCY_PROP,
+    },
+    required: ["slug"],
+  },
   echo_upsert_widget: {
     type: "object",
     properties: {
-      slug: { type: "string" },
+      slug: {
+        type: "string",
+        description: "Lowercase hyphenated custom widget slug locked to this widget builder thread (e.g. 'fip-radio').",
+      },
       files: {
         type: "object",
+        description:
+          "Map of relative filenames to UTF-8 contents. Must include 'widget.json' (WidgetManifest) and an entrypoint ('index.ts' exporting defineWidget({ read, render }) from '@echo/widget-sdk' — NEVER raw HTML).",
         additionalProperties: { type: "string" },
       },
-      commitMessage: { type: "string" },
+      commitMessage: {
+        type: "string",
+        description: "Short git commit message describing this widget update.",
+      },
+      placeOnBoardId: {
+        type: "string",
+        description:
+          "Optional board ID to place or unhide the widget on once completed === true (overrides pendingBoardId).",
+      },
+      placeOnHomeBoard: {
+        type: "boolean",
+        description:
+          "Optional: set true to place or unhide the widget on the default Home board once completed === true.",
+      },
       ...IDEMPOTENCY_PROP,
     },
     required: ["slug", "files", "commitMessage"],
@@ -1249,7 +1735,10 @@ export const TOOL_INPUT_SCHEMAS: Record<EchoMcpToolName, McpJsonSchema> = {
   echo_check_widget: {
     type: "object",
     properties: {
-      slug: { type: "string" },
+      slug: {
+        type: "string",
+        description: "Slug of the custom widget locked to this widget builder thread to validate and dry-run across declared sizes.",
+      },
       ...IDEMPOTENCY_PROP,
     },
     required: ["slug"],
@@ -1266,7 +1755,8 @@ export const TOOL_INPUT_SCHEMAS: Record<EchoMcpToolName, McpJsonSchema> = {
 };
 
 const TOOL_DESCRIPTIONS: Record<EchoMcpToolName, string> = {
-  echo_get_context: "Read this project's goals, checks, open Actions, policy, learned rules, budgets, and managed threads.",
+  echo_get_context:
+    "Read goals, checks, open Actions, policy, learned rules, budgets, managed threads, custom widgets, and boards in scope.",
   echo_read_thread: "Read a bounded digest of a worker thread's latest messages, pending requests, and PRs.",
   echo_create_action: "Create an Action for the user with crisp options and server-resolved evidence refs.",
   echo_update_action: "Enrich an open Action's summary, options, steps, or evidence.",
@@ -1280,7 +1770,13 @@ const TOOL_DESCRIPTIONS: Record<EchoMcpToolName, string> = {
   echo_publish_branch: "Request pushing a git branch on a worker (gated by ActionGate).",
   echo_open_pr: "Request opening or updating a pull request on a worker (gated by ActionGate).",
   echo_merge_pr: "Request merging a pull request (gated by ActionGate; verifies clean review & green CI).",
-  echo_upsert_widget: "Create or update a custom widget in Echo's git-backed local widget repository.",
-  echo_check_widget: "Validate and dry-run a custom widget across all declared sizes.",
+  echo_build_widget:
+    "Launch or message a custom widget's dedicated Widget Builder thread to create or update the widget. Returns /settings/widgets/<slug>; the widget appears on the target board automatically once its build completes.",
+  echo_read_widget:
+    "Widget builder only: read this custom widget's metadata and source files (widget.json, index.ts, helpers) before modifying it.",
+  echo_upsert_widget:
+    "Widget builder only: save this custom @echo/widget-sdk widget (widget.json + index.ts, NEVER raw HTML) in Echo's git-backed repository, validate all declared sizes, refresh its live snapshot, and auto-place it onto its target board ONLY when completed === true.",
+  echo_check_widget:
+    "Widget builder only: validate widget.json and dry-run this custom @echo/widget-sdk widget across all declared sizes (s/l/xl).",
   echo_route: "Home orchestrator only: forward a user request to a specific project orchestrator.",
 };

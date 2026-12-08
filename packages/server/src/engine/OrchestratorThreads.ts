@@ -1,16 +1,66 @@
 import * as Crypto from "node:crypto";
 import * as Fs from "node:fs";
 import * as Path from "node:path";
-import type { EchoProjectId, ThreadId } from "@echo/contracts";
+import type { EchoProjectId, ThreadId, WidgetSlug } from "@echo/contracts";
 import type { EchoHost } from "../host/EchoHost.ts";
-import type { EchoStore } from "../persistence/EchoStore.ts";
-import { buildHomeOrchestratorBrief, buildProjectOrchestratorBrief } from "./prompts.ts";
+import { isBuiltinWidgetSlug, type EchoStore } from "../persistence/EchoStore.ts";
+import {
+  buildHomeOrchestratorBrief,
+  buildProjectOrchestratorBrief,
+  buildWidgetBuilderBrief,
+} from "./prompts.ts";
 
 export interface OrchestratorTokenBinding {
   readonly token: string;
-  readonly scope: "home" | "project";
+  readonly scope: "home" | "project" | "widget";
   readonly echoProjectId: EchoProjectId | null;
+  readonly widgetSlug?: WidgetSlug | null;
   readonly workspacePath: string;
+}
+
+const LOCKED_CLAUDE_SETTINGS = {
+  enableAllProjectMcpServers: true,
+  permissions: {
+    disableBypassPermissionsMode: "disable",
+    disableAutoMode: "disable",
+    allow: ["mcp__echo__*"],
+    deny: [
+      "Bash(*)",
+      "Edit(*)",
+      "Write(*)",
+      "MultiEdit(*)",
+      "NotebookEdit(*)",
+      "WebFetch(*)",
+      "WebSearch(*)",
+      "Read(*)",
+      "Glob(*)",
+      "Grep(*)",
+      "LS(*)",
+      "Agent(*)",
+      "Task(*)",
+    ],
+  },
+} as const;
+
+const WIDGET_SLUG_RE = /^[a-z0-9][a-z0-9-]{0,62}$/u;
+
+function writeLockedWorkspaceFiles(workspacePath: string, briefContent: string): void {
+  Fs.mkdirSync(workspacePath, { recursive: true });
+
+  // Write standing brief for Claude (CLAUDE.md), Codex/OpenCode (AGENTS.md), and Gemini (GEMINI.md)
+  Fs.writeFileSync(Path.join(workspacePath, "CLAUDE.md"), briefContent, "utf8");
+  Fs.writeFileSync(Path.join(workspacePath, "AGENTS.md"), briefContent, "utf8");
+  Fs.writeFileSync(Path.join(workspacePath, "GEMINI.md"), briefContent, "utf8");
+
+  // Provider-side hard tool & permission mode restrictions (Spec 5.3, Control C1):
+  // Disable full-access / auto bypass modes and deny all host shell, file, search, web, and subagent tools.
+  const claudeDir = Path.join(workspacePath, ".claude");
+  Fs.mkdirSync(claudeDir, { recursive: true });
+  Fs.writeFileSync(
+    Path.join(claudeDir, "settings.local.json"),
+    JSON.stringify(LOCKED_CLAUDE_SETTINGS, null, 2),
+    "utf8",
+  );
 }
 
 interface ThreadRotationMeta {
@@ -78,13 +128,18 @@ export class OrchestratorThreads {
     return this.tokensByValue.get(bearerToken) ?? null;
   }
 
-  /** Returns all known orchestrator thread IDs so EchoSidebar can hide them from work thread lists (Spec 6.1). */
+  /** Returns all known internal Echo thread IDs (Home/Project orchestrators + custom widget builder threads) so Echo isolates them from worker thread lists & Actions (Spec 6.1). */
   listOrchestratorThreadIds(): ReadonlySet<ThreadId> {
     const ids = new Set<ThreadId>();
     if (this.homeThreadId) ids.add(this.homeThreadId);
     for (const project of this.store.listProjects()) {
       if (project.orchestratorThreadId) {
         ids.add(project.orchestratorThreadId);
+      }
+    }
+    for (const widget of this.store.getSnapshot().widgets) {
+      if (widget.builderThreadId) {
+        ids.add(widget.builderThreadId);
       }
     }
     return ids;
@@ -101,7 +156,6 @@ export class OrchestratorThreads {
     const key = echoProjectId ?? "home";
     const existing = this.tokensByScope.get(key);
     const workspacePath = Path.join(this.host.echoHome, "orchestrators", key);
-    Fs.mkdirSync(workspacePath, { recursive: true });
 
     const briefContent =
       echoProjectId === null
@@ -111,29 +165,7 @@ export class OrchestratorThreads {
             echoProjectId,
           });
 
-    // Write standing brief for Claude (CLAUDE.md), Codex/OpenCode (AGENTS.md), and Gemini (GEMINI.md)
-    Fs.writeFileSync(Path.join(workspacePath, "CLAUDE.md"), briefContent, "utf8");
-    Fs.writeFileSync(Path.join(workspacePath, "AGENTS.md"), briefContent, "utf8");
-    Fs.writeFileSync(Path.join(workspacePath, "GEMINI.md"), briefContent, "utf8");
-
-    // Provider-side hard tool restrictions: deny Bash, Edit, Write, WebFetch, WebSearch (Spec 5.3)
-    const claudeDir = Path.join(workspacePath, ".claude");
-    Fs.mkdirSync(claudeDir, { recursive: true });
-    Fs.writeFileSync(
-      Path.join(claudeDir, "settings.local.json"),
-      JSON.stringify(
-        {
-          enableAllProjectMcpServers: true,
-          permissions: {
-            allow: ["mcp__echo__*"],
-            deny: ["Bash(*)", "Edit(*)", "Write(*)", "MultiEdit(*)", "WebFetch(*)", "WebSearch(*)"],
-          },
-        },
-        null,
-        2,
-      ),
-      "utf8",
-    );
+    writeLockedWorkspaceFiles(workspacePath, briefContent);
 
     if (existing) {
       return existing;
@@ -144,6 +176,58 @@ export class OrchestratorThreads {
       token,
       scope: echoProjectId === null ? "home" : "project",
       echoProjectId,
+      widgetSlug: null,
+      workspacePath,
+    };
+    this.tokensByScope.set(key, binding);
+    this.tokensByValue.set(token, binding);
+
+    const mcpUrl = `${this.host.masterLoopbackUrl.replace(/\/+$/, "")}/api/echo/mcp`;
+    await this.host.registerOrchestratorMcp({
+      workspacePath,
+      mcpUrl,
+      bearerToken: token,
+    });
+
+    return binding;
+  }
+
+  /**
+   * Ensures `<echo-home>/widget-builders/<slug>/` exists with a dedicated widget builder brief,
+   * locked `.claude/settings.local.json`, and a dedicated widget-scoped MCP bearer token (I7, I10).
+   */
+  async ensureWidgetBuilderWorkspace(
+    slug: WidgetSlug,
+    meta?: {
+      readonly title?: string | null;
+      readonly targetBoardLabel?: string | null;
+    },
+  ): Promise<OrchestratorTokenBinding> {
+    if (isBuiltinWidgetSlug(slug) || !WIDGET_SLUG_RE.test(slug)) {
+      throw new Error(`Invalid or reserved widget slug for builder workspace: "${slug}".`);
+    }
+    const key = `widget:${slug}`;
+    const existing = this.tokensByScope.get(key);
+    const workspacePath = Path.join(this.host.echoHome, "widget-builders", slug);
+
+    const briefContent = buildWidgetBuilderBrief({
+      slug,
+      ...(meta?.title !== undefined ? { title: meta.title } : {}),
+      ...(meta?.targetBoardLabel !== undefined ? { targetBoardLabel: meta.targetBoardLabel } : {}),
+    });
+
+    writeLockedWorkspaceFiles(workspacePath, briefContent);
+
+    if (existing) {
+      return existing;
+    }
+
+    const token = `echo_mcp_${Crypto.randomBytes(24).toString("hex")}`;
+    const binding: OrchestratorTokenBinding = {
+      token,
+      scope: "widget",
+      echoProjectId: null,
+      widgetSlug: slug,
       workspacePath,
     };
     this.tokensByScope.set(key, binding);

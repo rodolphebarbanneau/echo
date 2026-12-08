@@ -8,6 +8,8 @@ import {
   type BuiltinWidgetSlug,
   type EchoProject,
   type EchoProjectId,
+  type EnvironmentId,
+  type ThreadId,
   type WidgetCheckResult,
   type WidgetHistoryEntry,
   type WidgetRecord,
@@ -16,8 +18,8 @@ import {
 } from "@echo/contracts";
 import { useNavigate } from "@tanstack/react-router";
 import {
+  AlertCircleIcon,
   AlertTriangleIcon,
-  ArrowUpIcon,
   BlocksIcon,
   BookOpenIcon,
   CheckCircle2Icon,
@@ -32,8 +34,8 @@ import {
   FileJsonIcon,
   GitCommitHorizontalIcon,
   LayoutGridIcon,
-  MessageSquareIcon,
   MoreHorizontalIcon,
+  PanelRightCloseIcon,
   PlayIcon,
   PlusIcon,
   PuzzleIcon,
@@ -42,6 +44,7 @@ import {
   SaveIcon,
   ShieldAlertIcon,
   ShieldCheckIcon,
+  SparklesIcon,
   Trash2Icon,
   Undo2Icon,
 } from "lucide-react";
@@ -55,12 +58,11 @@ import {
   BuiltinWidgetIcon,
 } from "../boards/BuiltinWidgets";
 import {
+  EchoMark,
   ProjectMonogram,
   formatShortDate,
   relativeTime,
 } from "../components/EchoBrand";
-import { EchoPageHeader } from "../components/EchoPageHeader";
-import { useOrchestratorPanelStore } from "../stores/orchestratorPanelStore";
 import {
   Alert,
   AlertDescription,
@@ -72,11 +74,14 @@ import {
   AlertDialogPopup,
   AlertDialogTitle,
   AlertTitle,
+  BackgroundThreadContext,
   Badge,
   Button,
+  ChatView,
   Collapsible,
   CollapsiblePanel,
   CollapsibleTrigger,
+  ComposerHandleContext,
   Empty,
   EmptyDescription,
   EmptyHeader,
@@ -98,18 +103,16 @@ import {
   SelectTrigger,
   SelectValue,
   SettingsGroup,
-  SidebarInset,
+  SharedTooltipTrigger,
   Skeleton,
   Spinner,
   Textarea,
   Toggle,
   ToggleGroup,
-  WorkspaceBreadcrumb,
-  WorkspaceBreadcrumbItem,
-  WorkspaceBreadcrumbSeparator,
-  WorkspaceBreadcrumbText,
   cn,
+  scopeThreadRef,
   toastManager,
+  useQuietThreadShell,
 } from "../t3";
 import { WidgetBlockRenderer } from "./WidgetBlockRenderer";
 import { extractCapabilityChips } from "./widgetCapabilities";
@@ -122,6 +125,16 @@ const STUDIO_TABS: ReadonlyArray<{ readonly id: StudioTab; readonly label: strin
   { id: "code", label: "Code" },
   { id: "history", label: "History" },
 ];
+
+const WIDGET_BUILDER_PERMISSIONS_LOCK_CSS = `
+[data-echo-orchestrator-chat] [data-resting-block="mode"],
+[data-echo-orchestrator-chat] [data-resting-controls-overflow],
+html[data-echo-orch-focus="true"] [data-composer-permissions-trigger],
+html[data-echo-orch-focus="true"] [data-slot="menu-popup"]:has([data-composer-permissions]),
+html[data-echo-orch-focus="true"] [data-slot="popover-popup"] div:has(> [data-composer-permissions-trigger]:only-child) {
+  display: none !important;
+}
+`;
 
 function formatRefreshInterval(seconds: number): string {
   if (seconds < 60) return `Every ${seconds}s`;
@@ -163,6 +176,7 @@ function getActionableStatusBadge(
       return { label: "Error", variant: "error" };
     case "disabled":
       return { label: "Disabled", variant: "secondary" };
+    case "building":
     case "ok":
       return null;
   }
@@ -178,16 +192,16 @@ function triggerFileDownload(blob: Blob, fileName: string): void {
 }
 
 /**
- * Widget Studio & Info page (`/echo/widgets/$slug`).
- * Strictly separates built-in panel info from the 4-tab custom Widget Studio.
- * Keyed on `slug` so switching between widgets cleanly resets state.
+ * Widget Studio & Info view rendered inside the Settings Overlay Dialog (`/settings/widgets/$slug`).
+ * Strictly separates built-in panel info from the 4-tab custom Widget Studio with its dedicated
+ * split Builder Thread pane. Keyed on `slug` so switching between widgets cleanly resets state.
  */
 export function WidgetView({ slug }: { readonly slug: WidgetSlug }) {
   return <WidgetViewInner key={slug} slug={slug} />;
 }
 
 function WidgetViewInner({ slug }: { readonly slug: WidgetSlug }) {
-  const { state, rpc, mutate } = useEcho();
+  const { state, status, error, rpc, mutate, retryConnection } = useEcho();
   const navigate = useNavigate();
 
   const [activeTab, setActiveTab] = useState<StudioTab>("preview");
@@ -202,13 +216,26 @@ function WidgetViewInner({ slug }: { readonly slug: WidgetSlug }) {
   const [checkResult, setCheckResult] = useState<WidgetCheckResult | null>(null);
   const [previewSizeOverride, setPreviewSizeOverride] = useState<WidgetSize | null>(null);
   const [previewProjectId, setPreviewProjectId] = useState<EchoProjectId | "home" | null>(null);
-  const [changePrompt, setChangePrompt] = useState("");
+  const [builderOpen, setBuilderOpen] = useState(
+    () => typeof window === "undefined" || window.innerWidth >= 1024,
+  );
+  const [ensuredBuilderThread, setEnsuredBuilderThread] = useState<{
+    readonly environmentId: EnvironmentId;
+    readonly threadId: ThreadId;
+  } | null>(null);
+  const [builderEnsureError, setBuilderEnsureError] = useState<string | null>(null);
+  const [builderRetryNonce, setBuilderRetryNonce] = useState(0);
   const [busy, setBusy] = useState(false);
   const [boardBusyId, setBoardBusyId] = useState<string | null>(null);
   const [deleteDialogOpen, setDeleteDialogOpen] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
-  const loadedCustomSlugRef = useRef<string | null>(null);
+
+  const loadedCommitRef = useRef<string | null | undefined>(undefined);
+  const hasUnsavedChangesRef = useRef(false);
+  const activeFileRef = useRef("index.ts");
+  const builderPaneRef = useRef<HTMLElement>(null);
+  const ensuringBuilderRef = useRef(false);
 
   useEffect(() => {
     const timer = window.setInterval(() => setNowMs(Date.now()), 30_000);
@@ -217,118 +244,208 @@ function WidgetViewInner({ slug }: { readonly slug: WidgetSlug }) {
 
   const widget = [...state.widgets.values()].find((w) => w.slug === slug) ?? null;
   const isCustom = widget?.kind === "custom";
+  const isBuilding = isCustom && widget.status === "building";
+  const widgetCommitSha = isCustom ? widget.gitCommitSha : undefined;
   const activeProjects = selectActiveProjects(state);
 
-  // Strictly only read git files & history for custom widgets — never call on built-in slugs
+  const hasUnsavedChanges = Object.keys(files).some((name) => files[name] !== savedFiles[name]);
+
   useEffect(() => {
-    if (!widget || widget.kind !== "custom") return;
-    if (loadedCustomSlugRef.current === slug) return;
+    hasUnsavedChangesRef.current = hasUnsavedChanges;
+  }, [hasUnsavedChanges]);
+
+  useEffect(() => {
+    activeFileRef.current = activeFile;
+  }, [activeFile]);
+
+  // Resolve the dedicated builder thread on Echo Master for custom widgets.
+  const masterEnv = [...state.environments.values()].find((e) => e.role === "master") ?? null;
+  const masterEnvId: EnvironmentId | null =
+    ensuredBuilderThread?.environmentId ??
+    state.hello?.masterEnvironmentId ??
+    masterEnv?.environmentId ??
+    null;
+  const syncedBuilderThreadId: ThreadId | null = isCustom ? (widget.builderThreadId ?? null) : null;
+  const builderThreadId: ThreadId | null =
+    syncedBuilderThreadId ?? ensuredBuilderThread?.threadId ?? null;
+  const builderThreadRef =
+    masterEnvId !== null && builderThreadId !== null
+      ? scopeThreadRef(masterEnvId, builderThreadId)
+      : null;
+  const builderThreadShell = useQuietThreadShell(builderThreadRef);
+
+  // Lazily ensure the dedicated builder thread when viewing a custom widget with the builder pane open.
+  useEffect(() => {
+    if (!isCustom || !builderOpen || status !== "connected") return;
+    if (builderThreadId !== null) return;
+    if (builderEnsureError !== null) return;
+    if (ensuringBuilderRef.current) return;
+    ensuringBuilderRef.current = true;
+    let active = true;
+    void mutate<{
+      readonly environmentId: EnvironmentId;
+      readonly threadId: ThreadId;
+    }>(ECHO_RPC_METHODS.widgetsEnsureBuilderThread, { slug })
+      .then((res) => {
+        if (!active) return;
+        setEnsuredBuilderThread({
+          environmentId: res.environmentId,
+          threadId: res.threadId,
+        });
+      })
+      .catch((err: unknown) => {
+        if (!active) return;
+        setBuilderEnsureError(err instanceof Error ? err.message : String(err));
+      })
+      .finally(() => {
+        ensuringBuilderRef.current = false;
+      });
+    return () => {
+      active = false;
+    };
+  }, [
+    isCustom,
+    builderOpen,
+    status,
+    builderThreadId,
+    builderEnsureError,
+    builderRetryNonce,
+    mutate,
+    slug,
+  ]);
+
+  // Scope portal-rendered Model Picker permission hiding strictly to interactions inside the
+  // Widget Builder pane so regular T3 work threads retain their full Permissions controls.
+  useEffect(() => {
+    if (!isCustom || !builderOpen) {
+      delete document.documentElement.dataset.echoOrchFocus;
+      return;
+    }
+    const handleGlobalInteraction = (event: Event) => {
+      const target = event.target;
+      const element =
+        target instanceof Element
+          ? target
+          : target instanceof Node
+            ? target.parentElement
+            : null;
+      if (element && builderPaneRef.current?.contains(element)) {
+        document.documentElement.dataset.echoOrchFocus = "true";
+        return;
+      }
+      if (element?.closest('[data-slot="popover-popup"], [data-slot="menu-popup"]')) {
+        return;
+      }
+      delete document.documentElement.dataset.echoOrchFocus;
+    };
+    window.addEventListener("pointerdown", handleGlobalInteraction, true);
+    window.addEventListener("focusin", handleGlobalInteraction, true);
+    return () => {
+      window.removeEventListener("pointerdown", handleGlobalInteraction, true);
+      window.removeEventListener("focusin", handleGlobalInteraction, true);
+      delete document.documentElement.dataset.echoOrchFocus;
+    };
+  }, [isCustom, builderOpen]);
+
+  // Strictly only read git files & history for custom widgets — never call on built-in slugs.
+  // Automatically reloads live whenever `widget.gitCommitSha` changes (e.g. after the builder thread commits),
+  // preserving unsaved local edits if `hasUnsavedChanges` is true.
+  useEffect(() => {
+    if (!isCustom || widgetCommitSha === undefined) return;
+    if (isBuilding && widgetCommitSha === null) {
+      setFilesLoading(false);
+      return;
+    }
+    if (loadedCommitRef.current === widgetCommitSha) return;
+    const isInitialLoad = loadedCommitRef.current === undefined;
     let active = true;
     const load = async () => {
-      setFilesLoading(true);
+      if (isInitialLoad) {
+        setFilesLoading(true);
+      }
       try {
         const [loadedFiles, loadedHistory] = await Promise.all([
           rpc<Record<string, string>>(ECHO_RPC_METHODS.widgetsReadFiles, { slug }),
           rpc<ReadonlyArray<WidgetHistoryEntry>>(ECHO_RPC_METHODS.widgetsListHistory, { slug }),
         ]);
         if (!active) return;
-        loadedCustomSlugRef.current = slug;
-        setFiles(loadedFiles);
+        loadedCommitRef.current = widgetCommitSha;
         setSavedFiles(loadedFiles);
         setHistory(loadedHistory);
-        const preferred =
-          Object.keys(loadedFiles).find((k) => k === "index.ts" || k === "index.tsx") ??
-          Object.keys(loadedFiles).find((k) => k === "widget.tsx" || k === "widget.ts") ??
-          Object.keys(loadedFiles).find((k) => k.startsWith("index.") || k.startsWith("widget.")) ??
-          Object.keys(loadedFiles)[0];
-        if (preferred) setActiveFile(preferred);
+        if (isInitialLoad || !hasUnsavedChangesRef.current) {
+          setFiles(loadedFiles);
+          if (isInitialLoad || !(activeFileRef.current in loadedFiles)) {
+            const preferred =
+              Object.keys(loadedFiles).find((k) => k === "index.ts" || k === "index.tsx") ??
+              Object.keys(loadedFiles).find((k) => k === "widget.tsx" || k === "widget.ts") ??
+              Object.keys(loadedFiles).find(
+                (k) => k.startsWith("index.") || k.startsWith("widget."),
+              ) ??
+              Object.keys(loadedFiles)[0];
+            if (preferred) setActiveFile(preferred);
+          }
+        }
       } catch (err) {
         if (!active) return;
-        loadedCustomSlugRef.current = slug;
-        toastManager.add({
-          title: "Could not load widget source files",
-          description: err instanceof Error ? err.message : String(err),
-          type: "error",
-        });
+        loadedCommitRef.current = widgetCommitSha;
+        if (!isBuilding) {
+          toastManager.add({
+            title: "Could not load widget source files",
+            description: err instanceof Error ? err.message : String(err),
+            type: "error",
+          });
+        }
       } finally {
-        if (active) setFilesLoading(false);
+        if (active && isInitialLoad) {
+          setFilesLoading(false);
+        }
       }
     };
     void load();
     return () => {
       active = false;
     };
-  }, [rpc, slug, widget]);
-
-  const renderBreadcrumb = (currentLabel: string) => (
-    <WorkspaceBreadcrumb ariaLabel="Widget path">
-      <WorkspaceBreadcrumbItem>
-        <button
-          type="button"
-          className="inline-flex cursor-pointer items-center gap-1.5 rounded-md px-1 py-0.5 text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
-          onClick={() => void navigate({ to: "/echo/widgets" })}
-        >
-          <BlocksIcon className="size-3.5 shrink-0" />
-          <WorkspaceBreadcrumbText>Widgets</WorkspaceBreadcrumbText>
-        </button>
-      </WorkspaceBreadcrumbItem>
-      <WorkspaceBreadcrumbSeparator />
-      <WorkspaceBreadcrumbItem current>
-        <WorkspaceBreadcrumbText>{currentLabel}</WorkspaceBreadcrumbText>
-      </WorkspaceBreadcrumbItem>
-    </WorkspaceBreadcrumb>
-  );
+  }, [isCustom, isBuilding, rpc, slug, widgetCommitSha]);
 
   if (!widget && state.status === "connecting") {
     return (
-      <SidebarInset className="flex h-dvh min-h-0 flex-col overflow-hidden bg-background [background-image:none]">
-        <EchoPageHeader
-          left={
-            <div className="flex items-center gap-2">
-              <Skeleton className="h-4 w-20" />
-              <Skeleton className="h-4 w-32" />
-            </div>
-          }
-        />
+      <div className="flex min-h-0 flex-1 flex-col overflow-hidden bg-background text-foreground">
         <ScrollArea
           scrollFade
           focusRing={false}
           viewportTabIndex={-1}
           className="topbar-scroll-fade min-h-0 flex-1"
         >
-          <div className="mx-auto max-w-[960px] space-y-6 px-6 pt-8 pb-20 sm:px-10">
+          <div className="mx-auto w-full max-w-[920px] space-y-6 px-6 py-6 sm:px-8">
             <Skeleton className="h-8 w-56 rounded-lg" />
             <Skeleton className="h-64 w-full rounded-xl" />
             <Skeleton className="h-36 w-full rounded-xl" />
           </div>
         </ScrollArea>
-      </SidebarInset>
+      </div>
     );
   }
 
   if (!widget) {
     return (
-      <SidebarInset className="flex h-dvh min-h-0 flex-col overflow-hidden bg-background [background-image:none]">
-        <EchoPageHeader left={renderBreadcrumb(slug)} />
-        <div className="flex flex-1 items-center justify-center p-6">
-          <Empty>
-            <EmptyHeader>
-              <EmptyTitle>Widget not found</EmptyTitle>
-              <EmptyDescription>
-                No widget with slug &ldquo;{slug}&rdquo; exists in this Echo workspace.
-              </EmptyDescription>
-            </EmptyHeader>
-            <Button
-              variant="outline"
-              size="sm"
-              onClick={() => void navigate({ to: "/echo/widgets" })}
-            >
-              <BlocksIcon className="size-3.5" />
-              <span>Browse Widgets</span>
-            </Button>
-          </Empty>
-        </div>
-      </SidebarInset>
+      <div className="flex min-h-0 flex-1 items-center justify-center bg-background p-6 text-foreground">
+        <Empty>
+          <EmptyHeader>
+            <EmptyTitle>Widget not found</EmptyTitle>
+            <EmptyDescription>
+              No widget with slug &ldquo;{slug}&rdquo; exists in this Echo workspace.
+            </EmptyDescription>
+          </EmptyHeader>
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={() => void navigate({ to: "/settings/widgets" })}
+          >
+            <BlocksIcon className="size-3.5" />
+            <span>Browse Widgets</span>
+          </Button>
+        </Empty>
+      </div>
     );
   }
 
@@ -374,6 +491,18 @@ function WidgetViewInner({ slug }: { readonly slug: WidgetSlug }) {
   const placementByBoardId = new Map(placements.map((p) => [p.board.id, p.bw]));
   const visiblePlacementCount = placements.filter((p) => !p.bw.hidden).length;
 
+  const pendingBoard = widget.pendingBoardId
+    ? (state.boards.get(widget.pendingBoardId) ?? null)
+    : null;
+  const pendingBoardProject = pendingBoard?.echoProjectId
+    ? (state.projects.get(pendingBoard.echoProjectId) ?? null)
+    : null;
+  const pendingBoardLabel = pendingBoard
+    ? pendingBoardProject
+      ? `${pendingBoardProject.name} · ${pendingBoard.title}`
+      : `Home · ${pendingBoard.title}`
+    : null;
+
   const navigateToBoard = (board: Board, project: EchoProject | null) => {
     if (project) {
       if (board.slug === "board") {
@@ -403,6 +532,7 @@ function WidgetViewInner({ slug }: { readonly slug: WidgetSlug }) {
     action: "place" | "restore" | "hide" | "remove",
     sizeOverride?: WidgetSize,
   ) => {
+    if (isBuilding && (action === "place" || action === "restore")) return;
     const existing = placementByBoardId.get(board.id);
     const label = project ? `${project.name} · ${board.title}` : `Home · ${board.title}`;
     setBoardBusyId(board.id);
@@ -482,20 +612,18 @@ function WidgetViewInner({ slug }: { readonly slug: WidgetSlug }) {
             : null;
 
     return (
-      <SidebarInset className="flex h-dvh min-h-0 flex-col overflow-hidden bg-background [background-image:none]">
-        <EchoPageHeader left={renderBreadcrumb(title)} />
-
+      <div className="flex min-h-0 flex-1 flex-col overflow-hidden bg-background text-foreground">
         <ScrollArea
           scrollFade
           focusRing={false}
           viewportTabIndex={-1}
           className="topbar-scroll-fade min-h-0 flex-1"
         >
-          <div className="mx-auto max-w-[960px] space-y-7 px-6 pt-8 pb-20 sm:px-10">
+          <div className="mx-auto w-full max-w-[920px] space-y-6 px-6 py-6 pb-16 sm:px-8">
             <header className="space-y-1.5">
               <div className="flex items-center gap-2.5">
                 <BuiltinWidgetIcon slug={builtinSlug} className="size-5" />
-                <h1 className="text-2xl font-semibold tracking-[-0.022em] text-foreground">
+                <h1 className="text-xl font-semibold tracking-[-0.02em] text-foreground">
                   {title}
                 </h1>
               </div>
@@ -506,7 +634,7 @@ function WidgetViewInner({ slug }: { readonly slug: WidgetSlug }) {
               ) : null}
             </header>
 
-            {/* Single preview toolbar */}
+            {/* Preview toolbar */}
             <div className="flex flex-wrap items-center gap-3">
               <div className="flex items-center gap-2">
                 <span className="text-xs font-medium text-muted-foreground">Size</span>
@@ -566,7 +694,7 @@ function WidgetViewInner({ slug }: { readonly slug: WidgetSlug }) {
               ) : null}
             </div>
 
-            {/* Single-layer preview stage with @container/tile */}
+            {/* Preview stage */}
             <div className="rounded-xl border border-border bg-card p-6">
               <div className={cn("@container/tile min-w-0", previewWidthClass(previewSize))}>
                 {!builtinMeta?.bare ? (
@@ -700,7 +828,7 @@ function WidgetViewInner({ slug }: { readonly slug: WidgetSlug }) {
             </section>
           </div>
         </ScrollArea>
-      </SidebarInset>
+      </div>
     );
   }
 
@@ -721,6 +849,15 @@ function WidgetViewInner({ slug }: { readonly slug: WidgetSlug }) {
   const activeApproval = selectWidgetApproval(state, widget.id);
   const statusBadge = getActionableStatusBadge(widget.status);
 
+  const builderRuntimeStatus = builderThreadShell?.runtime?.status;
+  const isBuilderRunning =
+    isBuilding ||
+    builderThreadShell?.remoteWorking === true ||
+    builderRuntimeStatus === "running" ||
+    builderRuntimeStatus === "starting" ||
+    builderRuntimeStatus === "preparing" ||
+    builderRuntimeStatus === "queued";
+
   const fileNames = Object.keys(files).sort((a, b) => {
     if (a.startsWith("index.t")) return -1;
     if (b.startsWith("index.t")) return 1;
@@ -730,7 +867,6 @@ function WidgetViewInner({ slug }: { readonly slug: WidgetSlug }) {
     if (b === "widget.json") return 1;
     return a.localeCompare(b);
   });
-  const hasUnsavedChanges = fileNames.some((name) => files[name] !== savedFiles[name]);
 
   const dataJsonText =
     widgetSnapshot?.data !== undefined
@@ -738,7 +874,9 @@ function WidgetViewInner({ slug }: { readonly slug: WidgetSlug }) {
       : JSON.stringify(
           {
             status: widget.status,
-            note: "No snapshot data yet. Click Run to execute this widget in the sandbox.",
+            note: isBuilding
+              ? "Widget is currently being built in its dedicated builder thread."
+              : "No snapshot data yet. Click Run to execute this widget in the sandbox.",
           },
           null,
           2,
@@ -801,7 +939,7 @@ function WidgetViewInner({ slug }: { readonly slug: WidgetSlug }) {
   };
 
   const handleCheck = async () => {
-    if (busy) return;
+    if (busy || isBuilding) return;
     setBusy(true);
     try {
       const res = await rpc<WidgetCheckResult>(ECHO_RPC_METHODS.widgetsCheck, { slug });
@@ -825,7 +963,7 @@ function WidgetViewInner({ slug }: { readonly slug: WidgetSlug }) {
     targetSize: WidgetSize,
     options?: { readonly silentSuccess?: boolean },
   ) => {
-    if (busy) return;
+    if (busy || isBuilding) return;
     setBusy(true);
     try {
       await mutate(ECHO_RPC_METHODS.widgetsRefresh, {
@@ -974,7 +1112,7 @@ function WidgetViewInner({ slug }: { readonly slug: WidgetSlug }) {
         title: `Deleted "${title}"`,
         type: "success",
       });
-      void navigate({ to: "/echo/widgets" });
+      void navigate({ to: "/settings/widgets" });
     } catch (err) {
       toastManager.add({
         title: "Could not delete widget",
@@ -991,7 +1129,7 @@ function WidgetViewInner({ slug }: { readonly slug: WidgetSlug }) {
       e.preventDefault();
       if (hasUnsavedChanges && !busy) {
         void handleSave(true);
-      } else if (!busy) {
+      } else if (!busy && !isBuilding) {
         void handleRefreshForSize(previewSize);
       }
       return;
@@ -1032,16 +1170,40 @@ function WidgetViewInner({ slug }: { readonly slug: WidgetSlug }) {
     }
   };
 
-  const handleDescribeChangeSubmit = () => {
-    const trimmed = changePrompt.trim();
-    if (!trimmed) return;
-    useOrchestratorPanelStore
-      .getState()
-      .prefillPrompt(`Update custom widget "${title}" (${widget.slug}): ${trimmed}`);
-    setChangePrompt("");
+  const markBuilderFocus = () => {
+    document.documentElement.dataset.echoOrchFocus = "true";
   };
 
   const renderCustomPreviewBody = () => {
+    if (isBuilding && !widgetSnapshot?.tree) {
+      return (
+        <div className="space-y-3 rounded-xl border border-border bg-card p-5">
+          <div className="flex items-center gap-2.5">
+            <Spinner size="sm" />
+            <h3 className="text-sm font-medium text-foreground">Building your widget...</h3>
+          </div>
+          {widget.buildPrompt ? (
+            <p className="rounded-lg border border-border bg-muted/60 px-3 py-2 text-xs leading-relaxed text-foreground">
+              &ldquo;{widget.buildPrompt}&rdquo;
+            </p>
+          ) : null}
+          <p className="text-xs leading-relaxed text-muted-foreground">
+            Working in this widget&apos;s dedicated builder thread. Once it passes checks, it will
+            appear live here
+            {pendingBoardLabel ? ` and on ${pendingBoardLabel}` : ""}.
+          </p>
+          {!builderOpen ? (
+            <div>
+              <Button size="xs" variant="outline" onClick={() => setBuilderOpen(true)}>
+                <SparklesIcon className="size-3" />
+                <span>Open Builder</span>
+              </Button>
+            </div>
+          ) : null}
+        </div>
+      );
+    }
+
     if (widgetSnapshot?.error && widgetSnapshot?.tree) {
       return (
         <div className="space-y-3">
@@ -1053,7 +1215,7 @@ function WidgetViewInner({ slug }: { readonly slug: WidgetSlug }) {
               <Button
                 size="xs"
                 variant="outline"
-                disabled={busy}
+                disabled={busy || isBuilding}
                 onClick={() => void handleRefreshForSize(previewSize)}
               >
                 <RefreshCwIcon className="size-3" />
@@ -1077,7 +1239,7 @@ function WidgetViewInner({ slug }: { readonly slug: WidgetSlug }) {
             <Button
               size="xs"
               variant="outline"
-              disabled={busy}
+              disabled={busy || isBuilding}
               onClick={() => void handleRefreshForSize(previewSize)}
             >
               <RefreshCwIcon className="size-3" />
@@ -1105,7 +1267,7 @@ function WidgetViewInner({ slug }: { readonly slug: WidgetSlug }) {
         <Button
           size="xs"
           variant="outline"
-          disabled={busy}
+          disabled={busy || isBuilding}
           onClick={() => void handleRefreshForSize(previewSize)}
         >
           <PlayIcon className="size-3" />
@@ -1116,68 +1278,81 @@ function WidgetViewInner({ slug }: { readonly slug: WidgetSlug }) {
   };
 
   return (
-    <SidebarInset className="flex h-dvh min-h-0 flex-col overflow-hidden bg-background [background-image:none]">
-      <EchoPageHeader
-        left={
-          <div className="flex min-w-0 items-center gap-2">
-            {renderBreadcrumb(title)}
-            {statusBadge ? (
-              <Badge variant={statusBadge.variant} size="sm">
-                {statusBadge.label}
-              </Badge>
-            ) : null}
+    <div className="flex min-h-0 flex-1 flex-col overflow-hidden bg-background text-foreground">
+      {/* Compact Studio toolbar directly below the Settings modal header */}
+      <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border bg-background px-5 py-2.5 text-foreground">
+        <div className="flex min-w-0 items-center gap-2">
+          <nav
+            aria-label="Widget Studio views"
+            className="flex items-center gap-1 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+          >
+            {STUDIO_TABS.map((tab) => {
+              const isActive = activeTab === tab.id;
+              return (
+                <button
+                  key={tab.id}
+                  type="button"
+                  aria-current={isActive ? "page" : undefined}
+                  onClick={() => setActiveTab(tab.id)}
+                  className={cn(
+                    "inline-flex h-7 shrink-0 cursor-pointer items-center gap-1.5 rounded-md px-2.5 text-xs font-medium whitespace-nowrap transition-colors focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none",
+                    isActive
+                      ? "bg-accent text-foreground"
+                      : "text-muted-foreground hover:bg-accent hover:text-foreground",
+                  )}
+                >
+                  <span>{tab.label}</span>
+                  {tab.id === "code" && hasUnsavedChanges ? (
+                    <span
+                      aria-label="Unsaved changes"
+                      className="size-1.5 rounded-full bg-warning"
+                    />
+                  ) : null}
+                  {tab.id === "history" && history.length > 0 ? (
+                    <span className="text-2xs text-muted-foreground tabular-nums">
+                      {history.length}
+                    </span>
+                  ) : null}
+                </button>
+              );
+            })}
+          </nav>
 
-            <span aria-hidden="true" className="mx-1 h-3.5 w-px shrink-0 bg-border" />
+          {isBuilding ? (
+            <Badge variant="info" size="sm">
+              <Spinner size="xs" />
+              <span>Building...</span>
+            </Badge>
+          ) : statusBadge ? (
+            <Badge variant={statusBadge.variant} size="sm">
+              {statusBadge.label}
+            </Badge>
+          ) : null}
+        </div>
 
-            <nav
-              aria-label="Widget Studio views"
-              className="flex items-center gap-1 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+        <div className="flex shrink-0 items-center gap-1.5">
+          <Button
+            variant="outline"
+            size="sm"
+            disabled={busy || isBuilding}
+            onClick={() => void handleRefreshForSize(previewSize)}
+          >
+            {busy ? <Spinner size="xs" /> : <PlayIcon className="size-3.5" />}
+            <span>Run</span>
+          </Button>
+
+          {isBuilding ? (
+            <SharedTooltipTrigger
+              label="Available once the widget build completes"
+              side="bottom"
+              render={<span className="inline-flex" />}
             >
-              {STUDIO_TABS.map((tab) => {
-                const isActive = activeTab === tab.id;
-                return (
-                  <button
-                    key={tab.id}
-                    type="button"
-                    aria-current={isActive ? "page" : undefined}
-                    onClick={() => setActiveTab(tab.id)}
-                    className={cn(
-                      "inline-flex h-7 shrink-0 cursor-pointer items-center gap-1.5 rounded-md px-2.5 text-xs font-medium whitespace-nowrap transition-colors focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none",
-                      isActive
-                        ? "bg-accent text-foreground"
-                        : "text-muted-foreground hover:bg-accent hover:text-foreground",
-                    )}
-                  >
-                    <span>{tab.label}</span>
-                    {tab.id === "code" && hasUnsavedChanges ? (
-                      <span
-                        aria-label="Unsaved changes"
-                        className="size-1.5 rounded-full bg-warning"
-                      />
-                    ) : null}
-                    {tab.id === "history" && history.length > 0 ? (
-                      <span className="text-2xs text-muted-foreground tabular-nums">
-                        {history.length}
-                      </span>
-                    ) : null}
-                  </button>
-                );
-              })}
-            </nav>
-          </div>
-        }
-        right={
-          <div className="flex items-center gap-1">
-            <Button
-              variant="outline"
-              size="sm"
-              disabled={busy}
-              onClick={() => void handleRefreshForSize(previewSize)}
-            >
-              {busy ? <Spinner size="xs" /> : <PlayIcon className="size-3.5" />}
-              <span>Run</span>
-            </Button>
-
+              <Button variant="ghost-muted" size="sm" disabled>
+                <LayoutGridIcon className="size-3.5" />
+                <span className="hidden sm:inline">Add to board</span>
+              </Button>
+            </SharedTooltipTrigger>
+          ) : (
             <Popover>
               <PopoverTrigger render={<Button variant="ghost-muted" size="sm" />}>
                 <LayoutGridIcon className="size-3.5" />
@@ -1293,572 +1468,605 @@ function WidgetViewInner({ slug }: { readonly slug: WidgetSlug }) {
                 </div>
               </PopoverPopup>
             </Popover>
+          )}
 
-            <Menu>
-              <MenuTrigger
-                render={
-                  <Button
-                    variant="ghost-muted"
-                    size="icon-sm"
-                    aria-label="More widget actions"
-                    disabled={busy}
-                  />
-                }
-              >
-                <MoreHorizontalIcon className="size-4" />
-              </MenuTrigger>
-              <MenuPopup align="end" sideOffset={4}>
-                <MenuItem onClick={() => void handleCheck()}>
-                  <CheckCircle2Icon className="size-3.5" />
-                  <span>Run check</span>
-                </MenuItem>
-                <MenuItem onClick={() => void handleExportZip()}>
-                  <FileArchiveIcon className="size-3.5" />
-                  <span>Export .zip</span>
-                </MenuItem>
-                <MenuItem onClick={() => void handleExportJson()}>
-                  <FileJsonIcon className="size-3.5" />
-                  <span>Export .json</span>
-                </MenuItem>
-                <MenuSeparator />
-                <MenuItem variant="destructive" onClick={() => setDeleteDialogOpen(true)}>
-                  <Trash2Icon className="size-3.5" />
-                  <span>Delete widget</span>
-                </MenuItem>
-              </MenuPopup>
-            </Menu>
-          </div>
-        }
-      />
+          <Button
+            variant={builderOpen ? "secondary" : "ghost-muted"}
+            size="sm"
+            aria-pressed={builderOpen}
+            onClick={() => setBuilderOpen((open) => !open)}
+          >
+            {isBuilderRunning && !builderOpen ? (
+              <Spinner size="xs" />
+            ) : (
+              <SparklesIcon className="size-3.5" />
+            )}
+            <span className="hidden sm:inline">Builder</span>
+          </Button>
 
-      <ScrollArea
-        scrollFade
-        focusRing={false}
-        viewportTabIndex={-1}
-        className="topbar-scroll-fade min-h-0 flex-1"
-      >
-        <div className="mx-auto max-w-[960px] space-y-7 px-6 pt-8 pb-20 sm:px-10">
-          {/* Capability approval banner */}
-          {widget.status === "needs_approval" && reqApproval ? (
-            <Alert variant="warning">
-              <ShieldAlertIcon className="size-4" />
-              <AlertTitle>Capability approval required</AlertTitle>
-              <AlertDescription className="mt-1.5 space-y-3">
-                <p className="text-xs leading-relaxed">
-                  This widget declares privileged capabilities bound to code digest{" "}
-                  <code className="rounded bg-background/50 px-1 py-0.5 font-mono text-2xs">
-                    {widget.codeDigest.slice(0, 12)}
-                  </code>
-                  . Any code edit invalidates approval until reviewed again.
-                </p>
+          <Menu>
+            <MenuTrigger
+              render={
+                <Button
+                  variant="ghost-muted"
+                  size="icon-sm"
+                  aria-label="More widget actions"
+                  disabled={busy}
+                />
+              }
+            >
+              <MoreHorizontalIcon className="size-4" />
+            </MenuTrigger>
+            <MenuPopup align="end" sideOffset={4}>
+              <MenuItem disabled={isBuilding} onClick={() => void handleCheck()}>
+                <CheckCircle2Icon className="size-3.5" />
+                <span>Run check</span>
+              </MenuItem>
+              <MenuItem disabled={isBuilding} onClick={() => void handleExportZip()}>
+                <FileArchiveIcon className="size-3.5" />
+                <span>Export .zip</span>
+              </MenuItem>
+              <MenuItem disabled={isBuilding} onClick={() => void handleExportJson()}>
+                <FileJsonIcon className="size-3.5" />
+                <span>Export .json</span>
+              </MenuItem>
+              <MenuSeparator />
+              <MenuItem variant="destructive" onClick={() => setDeleteDialogOpen(true)}>
+                <Trash2Icon className="size-3.5" />
+                <span>Delete widget</span>
+              </MenuItem>
+            </MenuPopup>
+          </Menu>
+        </div>
+      </div>
 
-                {capabilityChips.length > 0 ? (
-                  <div className="flex flex-wrap gap-1.5">
-                    {capabilityChips.map((chip) => (
-                      <Badge
-                        key={chip.key}
-                        variant={chip.variant === "secondary" ? "outline" : chip.variant}
-                        size="sm"
-                        className="font-mono"
-                      >
-                        {chip.label}
-                      </Badge>
-                    ))}
-                  </div>
-                ) : null}
+      {/* Split Workspace: Studio Content (Left) + Dedicated Widget Builder Thread (Right) */}
+      <div className="flex min-h-0 flex-1 overflow-hidden bg-background text-foreground">
+        {/* Left pane: Scrollable Studio Content */}
+        <div className="flex min-w-0 flex-1 flex-col overflow-hidden bg-background text-foreground">
+          <ScrollArea
+            scrollFade
+            focusRing={false}
+            viewportTabIndex={-1}
+            className="topbar-scroll-fade min-h-0 flex-1"
+          >
+            <div className="mx-auto w-full max-w-[880px] space-y-6 px-5 py-6 pb-16 sm:px-6">
+              {/* Capability approval banner */}
+              {widget.status === "needs_approval" && reqApproval ? (
+                <Alert variant="warning">
+                  <ShieldAlertIcon className="size-4" />
+                  <AlertTitle>Capability approval required</AlertTitle>
+                  <AlertDescription className="mt-1.5 space-y-3">
+                    <p className="text-xs leading-relaxed">
+                      This widget declares privileged capabilities bound to code digest{" "}
+                      <code className="rounded bg-background/50 px-1 py-0.5 font-mono text-2xs">
+                        {widget.codeDigest.slice(0, 12)}
+                      </code>
+                      . Any code edit invalidates approval until reviewed again.
+                    </p>
 
-                <div>
-                  {reqApproval.needsTerminalOperate ? (
-                    <Button size="xs" disabled={busy} onClick={() => void handleApprove(true)}>
-                      <ShieldCheckIcon className="size-3.5" />
-                      <span>Approve capabilities + exec</span>
-                    </Button>
-                  ) : (
-                    <Button size="xs" disabled={busy} onClick={() => void handleApprove(false)}>
-                      <ShieldCheckIcon className="size-3.5" />
-                      <span>Approve capabilities</span>
-                    </Button>
-                  )}
-                </div>
-              </AlertDescription>
-            </Alert>
-          ) : null}
-
-          {/* TAB 1: Preview */}
-          {activeTab === "preview" ? (
-            <div className="space-y-7">
-              <div className="flex flex-wrap items-center justify-between gap-3">
-                <div className="flex items-center gap-2">
-                  <span className="text-xs font-medium text-muted-foreground">Size</span>
-                  <ToggleGroup
-                    variant="segmented"
-                    value={[previewSize]}
-                    onValueChange={(vals) => {
-                      const next = vals[0] as WidgetSize | undefined;
-                      if (next) handlePreviewSizeChange(next);
-                    }}
-                  >
-                    {WIDGET_SIZE_ORDER.map((sz) => (
-                      <Toggle key={sz} value={sz} className="px-2.5 text-xs">
-                        {WIDGET_SIZE_SHORT[sz]}
-                      </Toggle>
-                    ))}
-                  </ToggleGroup>
-                </div>
-
-                <div className="flex flex-wrap items-center gap-3 text-xs text-muted-foreground tabular-nums">
-                  {showingFallbackSize && widgetSnapshot ? (
-                    <div className="flex items-center gap-1.5">
-                      <Badge variant="outline" size="sm">
-                        Cached from {WIDGET_SIZE_SHORT[widgetSnapshot.size]}
-                      </Badge>
-                      <Button
-                        size="xs"
-                        variant="ghost-muted"
-                        disabled={busy}
-                        onClick={() => void handleRefreshForSize(previewSize)}
-                      >
-                        <RefreshCwIcon className="size-3" />
-                        <span>Refresh for {WIDGET_SIZE_SHORT[previewSize]}</span>
-                      </Button>
-                    </div>
-                  ) : null}
-
-                  {widget.manifest ? (
-                    <span className="inline-flex items-center gap-1.5">
-                      <ClockIcon className="size-3.5" />
-                      <span>{formatRefreshInterval(widget.manifest.refreshSeconds)}</span>
-                    </span>
-                  ) : null}
-
-                  {widgetSnapshot ? (
-                    <span>
-                      Refreshed {relativeTime(widgetSnapshot.refreshedAt, nowMs)} ·{" "}
-                      {widgetSnapshot.durationMs}ms
-                    </span>
-                  ) : null}
-
-                  {widget.gitCommitSha ? (
-                    <span className="inline-flex items-center gap-1 font-mono text-2xs">
-                      <GitCommitHorizontalIcon className="size-3.5" />
-                      <span>{widget.gitCommitSha.slice(0, 7)}</span>
-                    </span>
-                  ) : null}
-                </div>
-              </div>
-
-              {/* Single-layer crisp preview stage */}
-              <div className="rounded-xl border border-border bg-code p-6">
-                <div className={cn("@container/tile min-w-0", previewWidthClass(previewSize))}>
-                  <header className="mb-3 flex h-7 items-center gap-2">
-                    <PuzzleIcon className="size-3.5 shrink-0 text-muted-foreground" />
-                    <h2 className="truncate text-sm font-medium text-foreground">{title}</h2>
-                  </header>
-                  {renderCustomPreviewBody()}
-                </div>
-              </div>
-
-              {/* Stacked SettingsGroup sections */}
-              <div className="space-y-6">
-                {/* Checks */}
-                <section>
-                  <div className="mb-2 flex items-center justify-between gap-2">
-                    <h2 className="text-xs font-medium text-muted-foreground">Checks</h2>
-                    <Button
-                      size="xs"
-                      variant="ghost-muted"
-                      disabled={busy}
-                      onClick={() => void handleCheck()}
-                    >
-                      <CheckCircle2Icon className="size-3" />
-                      <span>{checkResult ? "Re-run check" : "Run check"}</span>
-                    </Button>
-                  </div>
-                  <SettingsGroup>
-                    {checkResult ? (
-                      <>
-                        <div className="flex items-center justify-between gap-3 px-4 py-3 text-xs">
-                          <span className="inline-flex items-center gap-2 font-medium text-foreground">
-                            {checkResult.ok ? (
-                              <CheckIcon className="size-3.5 text-success" />
-                            ) : (
-                              <AlertTriangleIcon className="size-3.5 text-destructive" />
-                            )}
-                            <span>Sizes validated</span>
-                          </span>
-                          <span className="text-muted-foreground">
-                            {checkResult.sizesChecked.length > 0
-                              ? checkResult.sizesChecked
-                                  .map((s) => WIDGET_SIZE_SHORT[s])
-                                  .join(", ")
-                              : "None passed"}
-                          </span>
-                        </div>
-                        <div className="flex items-center justify-between gap-3 px-4 py-3 text-xs">
-                          <span className="inline-flex items-center gap-2 font-medium text-foreground">
-                            {checkResult.warnings.length === 0 ? (
-                              <CheckIcon className="size-3.5 text-success" />
-                            ) : (
-                              <ShieldAlertIcon className="size-3.5 text-warning" />
-                            )}
-                            <span>Capability gates</span>
-                          </span>
-                          <span className="text-muted-foreground">
-                            {checkResult.warnings.length === 0
-                              ? "No approval gates"
-                              : `${checkResult.warnings.length} warning${checkResult.warnings.length === 1 ? "" : "s"}`}
-                          </span>
-                        </div>
-                        {checkResult.errors.length > 0 ? (
-                          <div className="px-4 py-3">
-                            <Alert variant="error" size="compact">
-                              <AlertTitle>Validation errors</AlertTitle>
-                              <AlertDescription>
-                                <ul className="list-disc space-y-0.5 pl-4">
-                                  {checkResult.errors.map((errText) => (
-                                    <li key={errText}>{errText}</li>
-                                  ))}
-                                </ul>
-                              </AlertDescription>
-                            </Alert>
-                          </div>
-                        ) : null}
-                        {checkResult.warnings.length > 0 ? (
-                          <div className="px-4 py-3">
-                            <Alert variant="warning" size="compact">
-                              <AlertTitle>Notes</AlertTitle>
-                              <AlertDescription>
-                                <ul className="list-disc space-y-0.5 pl-4">
-                                  {checkResult.warnings.map((warnText) => (
-                                    <li key={warnText}>{warnText}</li>
-                                  ))}
-                                </ul>
-                              </AlertDescription>
-                            </Alert>
-                          </div>
-                        ) : null}
-                      </>
-                    ) : (
-                      <div className="px-4 py-3.5 text-xs text-muted-foreground">
-                        Dry-run this widget across{" "}
-                        {widget.manifest?.sizes.map((s) => WIDGET_SIZE_SHORT[s]).join(", ") ??
-                          "all sizes"}{" "}
-                        to verify its manifest, output schema, and sandbox limits.
+                    {capabilityChips.length > 0 ? (
+                      <div className="flex flex-wrap gap-1.5">
+                        {capabilityChips.map((chip) => (
+                          <Badge
+                            key={chip.key}
+                            variant={chip.variant === "secondary" ? "outline" : chip.variant}
+                            size="sm"
+                            className="font-mono"
+                          >
+                            {chip.label}
+                          </Badge>
+                        ))}
                       </div>
-                    )}
-                  </SettingsGroup>
-                </section>
+                    ) : null}
 
-                {/* Declared capabilities */}
-                <section>
-                  <div className="mb-2 flex items-center justify-between gap-2">
-                    <h2 className="text-xs font-medium text-muted-foreground">
-                      Declared capabilities
-                    </h2>
-                    <span className="font-mono text-2xs text-muted-foreground">
-                      {widget.codeDigest.slice(0, 8)}
-                    </span>
+                    <div>
+                      {reqApproval.needsTerminalOperate ? (
+                        <Button size="xs" disabled={busy} onClick={() => void handleApprove(true)}>
+                          <ShieldCheckIcon className="size-3.5" />
+                          <span>Approve capabilities + exec</span>
+                        </Button>
+                      ) : (
+                        <Button size="xs" disabled={busy} onClick={() => void handleApprove(false)}>
+                          <ShieldCheckIcon className="size-3.5" />
+                          <span>Approve capabilities</span>
+                        </Button>
+                      )}
+                    </div>
+                  </AlertDescription>
+                </Alert>
+              ) : null}
+
+              {/* TAB 1: Preview */}
+              {activeTab === "preview" ? (
+                <div className="space-y-6">
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div className="flex items-center gap-2">
+                      <span className="text-xs font-medium text-muted-foreground">Size</span>
+                      <ToggleGroup
+                        variant="segmented"
+                        value={[previewSize]}
+                        onValueChange={(vals) => {
+                          const next = vals[0] as WidgetSize | undefined;
+                          if (next) handlePreviewSizeChange(next);
+                        }}
+                      >
+                        {WIDGET_SIZE_ORDER.map((sz) => (
+                          <Toggle key={sz} value={sz} className="px-2.5 text-xs">
+                            {WIDGET_SIZE_SHORT[sz]}
+                          </Toggle>
+                        ))}
+                      </ToggleGroup>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-3 text-xs text-muted-foreground tabular-nums">
+                      {showingFallbackSize && widgetSnapshot ? (
+                        <div className="flex items-center gap-1.5">
+                          <Badge variant="outline" size="sm">
+                            Cached from {WIDGET_SIZE_SHORT[widgetSnapshot.size]}
+                          </Badge>
+                          <Button
+                            size="xs"
+                            variant="ghost-muted"
+                            disabled={busy || isBuilding}
+                            onClick={() => void handleRefreshForSize(previewSize)}
+                          >
+                            <RefreshCwIcon className="size-3" />
+                            <span>Refresh for {WIDGET_SIZE_SHORT[previewSize]}</span>
+                          </Button>
+                        </div>
+                      ) : null}
+
+                      {widget.manifest ? (
+                        <span className="inline-flex items-center gap-1.5">
+                          <ClockIcon className="size-3.5" />
+                          <span>{formatRefreshInterval(widget.manifest.refreshSeconds)}</span>
+                        </span>
+                      ) : null}
+
+                      {widgetSnapshot ? (
+                        <span>
+                          Refreshed {relativeTime(widgetSnapshot.refreshedAt, nowMs)} ·{" "}
+                          {widgetSnapshot.durationMs}ms
+                        </span>
+                      ) : null}
+
+                      {widget.gitCommitSha ? (
+                        <span className="inline-flex items-center gap-1 font-mono text-2xs">
+                          <GitCommitHorizontalIcon className="size-3.5" />
+                          <span>{widget.gitCommitSha.slice(0, 7)}</span>
+                        </span>
+                      ) : null}
+                    </div>
                   </div>
-                  <SettingsGroup>
-                    <div className="space-y-3 px-4 py-3.5">
-                      {capabilityChips.length > 0 ? (
-                        <>
-                          <div className="flex flex-wrap gap-1.5">
-                            {capabilityChips.map((chip) => (
-                              <Badge
-                                key={chip.key}
-                                variant={chip.variant === "secondary" ? "outline" : chip.variant}
-                                size="sm"
-                                className="font-mono"
-                              >
-                                {chip.label}
-                              </Badge>
-                            ))}
+
+                  {/* Preview stage */}
+                  <div className="rounded-xl border border-border bg-code p-6">
+                    <div className={cn("@container/tile min-w-0", previewWidthClass(previewSize))}>
+                      <header className="mb-3 flex h-7 items-center gap-2">
+                        <PuzzleIcon className="size-3.5 shrink-0 text-muted-foreground" />
+                        <h2 className="truncate text-sm font-medium text-foreground">{title}</h2>
+                      </header>
+                      {renderCustomPreviewBody()}
+                    </div>
+                  </div>
+
+                  {/* Stacked SettingsGroup sections */}
+                  <div className="space-y-6">
+                    {/* Checks */}
+                    <section>
+                      <div className="mb-2 flex items-center justify-between gap-2">
+                        <h2 className="text-xs font-medium text-muted-foreground">Checks</h2>
+                        <Button
+                          size="xs"
+                          variant="ghost-muted"
+                          disabled={busy || isBuilding}
+                          onClick={() => void handleCheck()}
+                        >
+                          <CheckCircle2Icon className="size-3" />
+                          <span>{checkResult ? "Re-run check" : "Run check"}</span>
+                        </Button>
+                      </div>
+                      <SettingsGroup>
+                        {checkResult ? (
+                          <>
+                            <div className="flex items-center justify-between gap-3 px-4 py-3 text-xs">
+                              <span className="inline-flex items-center gap-2 font-medium text-foreground">
+                                {checkResult.ok ? (
+                                  <CheckIcon className="size-3.5 text-success" />
+                                ) : (
+                                  <AlertTriangleIcon className="size-3.5 text-destructive" />
+                                )}
+                                <span>Sizes validated</span>
+                              </span>
+                              <span className="text-muted-foreground">
+                                {checkResult.sizesChecked.length > 0
+                                  ? checkResult.sizesChecked
+                                      .map((s) => WIDGET_SIZE_SHORT[s])
+                                      .join(", ")
+                                  : "None passed"}
+                              </span>
+                            </div>
+                            <div className="flex items-center justify-between gap-3 px-4 py-3 text-xs">
+                              <span className="inline-flex items-center gap-2 font-medium text-foreground">
+                                {checkResult.warnings.length === 0 ? (
+                                  <CheckIcon className="size-3.5 text-success" />
+                                ) : (
+                                  <ShieldAlertIcon className="size-3.5 text-warning" />
+                                )}
+                                <span>Capability gates</span>
+                              </span>
+                              <span className="text-muted-foreground">
+                                {checkResult.warnings.length === 0
+                                  ? "No approval gates"
+                                  : `${checkResult.warnings.length} warning${checkResult.warnings.length === 1 ? "" : "s"}`}
+                              </span>
+                            </div>
+                            {checkResult.errors.length > 0 ? (
+                              <div className="px-4 py-3">
+                                <Alert variant="error" size="compact">
+                                  <AlertTitle>Validation errors</AlertTitle>
+                                  <AlertDescription>
+                                    <ul className="list-disc space-y-0.5 pl-4">
+                                      {checkResult.errors.map((errText) => (
+                                        <li key={errText}>{errText}</li>
+                                      ))}
+                                    </ul>
+                                  </AlertDescription>
+                                </Alert>
+                              </div>
+                            ) : null}
+                            {checkResult.warnings.length > 0 ? (
+                              <div className="px-4 py-3">
+                                <Alert variant="warning" size="compact">
+                                  <AlertTitle>Notes</AlertTitle>
+                                  <AlertDescription>
+                                    <ul className="list-disc space-y-0.5 pl-4">
+                                      {checkResult.warnings.map((warnText) => (
+                                        <li key={warnText}>{warnText}</li>
+                                      ))}
+                                    </ul>
+                                  </AlertDescription>
+                                </Alert>
+                              </div>
+                            ) : null}
+                          </>
+                        ) : (
+                          <div className="px-4 py-3.5 text-xs text-muted-foreground">
+                            {isBuilding
+                              ? "Static and runtime checks will run automatically once the widget builder finishes."
+                              : `Dry-run this widget across ${widget.manifest?.sizes.map((s) => WIDGET_SIZE_SHORT[s]).join(", ") ?? "all sizes"} to verify its manifest, output schema, and sandbox limits.`}
                           </div>
-                          <p className="text-xs text-muted-foreground">
-                            {activeApproval
-                              ? `Approved ${relativeTime(activeApproval.approvedAt, nowMs)}${activeApproval.codeDigest ? ` for ${activeApproval.codeDigest.slice(0, 8)}` : ""}.`
-                              : reqApproval?.bindsCodeDigest
-                                ? "Requires explicit approval before sandbox execution."
-                                : "Read-only local capabilities, no approval gate required."}
-                          </p>
+                        )}
+                      </SettingsGroup>
+                    </section>
+
+                    {/* Declared capabilities */}
+                    <section>
+                      <div className="mb-2 flex items-center justify-between gap-2">
+                        <h2 className="text-xs font-medium text-muted-foreground">
+                          Declared capabilities
+                        </h2>
+                        {widget.codeDigest ? (
+                          <span className="font-mono text-2xs text-muted-foreground">
+                            {widget.codeDigest.slice(0, 8)}
+                          </span>
+                        ) : null}
+                      </div>
+                      <SettingsGroup>
+                        <div className="space-y-3 px-4 py-3.5">
+                          {capabilityChips.length > 0 ? (
+                            <>
+                              <div className="flex flex-wrap gap-1.5">
+                                {capabilityChips.map((chip) => (
+                                  <Badge
+                                    key={chip.key}
+                                    variant={chip.variant === "secondary" ? "outline" : chip.variant}
+                                    size="sm"
+                                    className="font-mono"
+                                  >
+                                    {chip.label}
+                                  </Badge>
+                                ))}
+                              </div>
+                              <p className="text-xs text-muted-foreground">
+                                {activeApproval
+                                  ? `Approved ${relativeTime(activeApproval.approvedAt, nowMs)}${activeApproval.codeDigest ? ` for ${activeApproval.codeDigest.slice(0, 8)}` : ""}.`
+                                  : reqApproval?.bindsCodeDigest
+                                    ? "Requires explicit approval before sandbox execution."
+                                    : "Read-only local capabilities, no approval gate required."}
+                              </p>
+                            </>
+                          ) : (
+                            <p className="flex items-center gap-1.5 text-xs text-muted-foreground">
+                              <ShieldCheckIcon className="size-3.5 text-success" />
+                              <span>
+                                {isBuilding
+                                  ? "Capabilities will appear here once widget.json is written."
+                                  : "Pure static widget, no capabilities requested."}
+                              </span>
+                            </p>
+                          )}
+                        </div>
+                      </SettingsGroup>
+                    </section>
+
+                    {/* Shown on */}
+                    <section>
+                      <div className="mb-2 flex items-center justify-between gap-2">
+                        <h2 className="text-xs font-medium text-muted-foreground">Shown on</h2>
+                        <span className="text-2xs text-muted-foreground tabular-nums">
+                          {placements.length} {placements.length === 1 ? "board" : "boards"}
+                        </span>
+                      </div>
+                      <SettingsGroup>
+                        {placements.length === 0 ? (
+                          <div className="px-4 py-3.5 text-xs text-muted-foreground">
+                            {isBuilding && pendingBoardLabel
+                              ? `Will be placed on ${pendingBoardLabel} automatically once the build completes.`
+                              : 'Not placed on any board yet. Use "Add to board" in the toolbar above to place it on Home or a project board.'}
+                          </div>
+                        ) : (
+                          placements.map(({ bw, board, project }) => (
+                            <button
+                              key={bw.id}
+                              type="button"
+                              className="flex w-full cursor-pointer items-center justify-between gap-3 px-4 py-3 text-left text-xs transition-colors hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+                              onClick={() => navigateToBoard(board, project)}
+                            >
+                              <div className="flex min-w-0 items-center gap-2.5">
+                                {project ? (
+                                  <ProjectMonogram
+                                    name={project.name}
+                                    color={project.color}
+                                    size="xs"
+                                  />
+                                ) : (
+                                  <LayoutGridIcon className="size-3.5 shrink-0 text-muted-foreground" />
+                                )}
+                                <span className="truncate text-sm font-medium text-foreground">
+                                  {project
+                                    ? `${project.name} · ${board.title}`
+                                    : `Home · ${board.title}`}
+                                </span>
+                              </div>
+                              <div className="flex shrink-0 items-center gap-1.5">
+                                {bw.hidden ? (
+                                  <Badge variant="outline" size="sm">
+                                    Hidden
+                                  </Badge>
+                                ) : null}
+                                <Badge variant="secondary" size="sm">
+                                  {WIDGET_SIZE_SHORT[bw.size]}
+                                </Badge>
+                              </div>
+                            </button>
+                          ))
+                        )}
+                      </SettingsGroup>
+                    </section>
+                  </div>
+                </div>
+              ) : null}
+
+              {/* TAB 2: Data */}
+              {activeTab === "data" ? (
+                <div className="space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-3 text-xs text-muted-foreground tabular-nums">
+                      {widgetSnapshot ? (
+                        <>
+                          <span>Refreshed {relativeTime(widgetSnapshot.refreshedAt, nowMs)}</span>
+                          <span>·</span>
+                          <span>Size {WIDGET_SIZE_SHORT[widgetSnapshot.size]}</span>
+                          <span>·</span>
+                          <span>Duration {widgetSnapshot.durationMs}ms</span>
                         </>
                       ) : (
-                        <p className="flex items-center gap-1.5 text-xs text-muted-foreground">
-                          <ShieldCheckIcon className="size-3.5 text-success" />
-                          <span>Pure static widget, no capabilities requested.</span>
-                        </p>
+                        <span>No snapshot recorded yet</span>
                       )}
                     </div>
-                  </SettingsGroup>
-                </section>
 
-                {/* Shown on */}
-                <section>
-                  <div className="mb-2 flex items-center justify-between gap-2">
-                    <h2 className="text-xs font-medium text-muted-foreground">Shown on</h2>
-                    <span className="text-2xs text-muted-foreground tabular-nums">
-                      {placements.length} {placements.length === 1 ? "board" : "boards"}
-                    </span>
-                  </div>
-                  <SettingsGroup>
-                    {placements.length === 0 ? (
-                      <div className="px-4 py-3.5 text-xs text-muted-foreground">
-                        Not placed on any board yet. Use &ldquo;Add to board&rdquo; in the top bar
-                        to place it on Home or a project board.
-                      </div>
-                    ) : (
-                      placements.map(({ bw, board, project }) => (
-                        <button
-                          key={bw.id}
-                          type="button"
-                          className="flex w-full cursor-pointer items-center justify-between gap-3 px-4 py-3 text-left text-xs transition-colors hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
-                          onClick={() => navigateToBoard(board, project)}
-                        >
-                          <div className="flex min-w-0 items-center gap-2.5">
-                            {project ? (
-                              <ProjectMonogram
-                                name={project.name}
-                                color={project.color}
-                                size="xs"
-                              />
-                            ) : (
-                              <LayoutGridIcon className="size-3.5 shrink-0 text-muted-foreground" />
-                            )}
-                            <span className="truncate text-sm font-medium text-foreground">
-                              {project
-                                ? `${project.name} · ${board.title}`
-                                : `Home · ${board.title}`}
-                            </span>
-                          </div>
-                          <div className="flex shrink-0 items-center gap-1.5">
-                            {bw.hidden ? (
-                              <Badge variant="outline" size="sm">
-                                Hidden
-                              </Badge>
-                            ) : null}
-                            <Badge variant="secondary" size="sm">
-                              {WIDGET_SIZE_SHORT[bw.size]}
-                            </Badge>
-                          </div>
-                        </button>
-                      ))
-                    )}
-                  </SettingsGroup>
-                </section>
-              </div>
-            </div>
-          ) : null}
-
-          {/* TAB 2: Data */}
-          {activeTab === "data" ? (
-            <div className="space-y-3">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex flex-wrap items-center gap-3 text-xs text-muted-foreground tabular-nums">
-                  {widgetSnapshot ? (
-                    <>
-                      <span>Refreshed {relativeTime(widgetSnapshot.refreshedAt, nowMs)}</span>
-                      <span>·</span>
-                      <span>Size {WIDGET_SIZE_SHORT[widgetSnapshot.size]}</span>
-                      <span>·</span>
-                      <span>Duration {widgetSnapshot.durationMs}ms</span>
-                    </>
-                  ) : (
-                    <span>No snapshot recorded yet</span>
-                  )}
-                </div>
-
-                <Button size="xs" variant="outline" onClick={() => void handleCopyJson()}>
-                  <CopyIcon className="size-3.5" />
-                  <span>Copy JSON</span>
-                </Button>
-              </div>
-
-              <pre className="max-h-[540px] overflow-auto rounded-xl border border-border bg-code p-4 font-mono text-xs leading-relaxed text-foreground">
-                {dataJsonText}
-              </pre>
-            </div>
-          ) : null}
-
-          {/* TAB 3: Code */}
-          {activeTab === "code" ? (
-            filesLoading ? (
-              <div className="space-y-3">
-                <Skeleton className="h-8 w-56 rounded-lg" />
-                <Skeleton className="h-96 w-full rounded-xl" />
-              </div>
-            ) : (
-              <div className="space-y-4">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex flex-wrap items-center gap-1">
-                    {fileNames.map((fileName) => {
-                      const dirty = files[fileName] !== savedFiles[fileName];
-                      return (
-                        <button
-                          key={fileName}
-                          type="button"
-                          onClick={() => setActiveFile(fileName)}
-                          className={cn(
-                            "inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-md px-2.5 font-mono text-xs transition-colors focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none",
-                            activeFile === fileName
-                              ? "bg-accent font-medium text-foreground"
-                              : "text-muted-foreground hover:bg-accent hover:text-foreground",
-                          )}
-                        >
-                          <span>{fileName}</span>
-                          {dirty ? (
-                            <span className="size-1.5 rounded-full bg-warning" />
-                          ) : null}
-                        </button>
-                      );
-                    })}
+                    <Button size="xs" variant="outline" onClick={() => void handleCopyJson()}>
+                      <CopyIcon className="size-3.5" />
+                      <span>Copy JSON</span>
+                    </Button>
                   </div>
 
-                  <ToggleGroup
-                    variant="segmented"
-                    value={[codeLayout]}
-                    onValueChange={(vals) => {
-                      const next = vals[0] as "editor" | "split" | undefined;
-                      if (next) setCodeLayout(next);
-                    }}
-                  >
-                    <Toggle value="editor">
-                      <Code2Icon className="size-3.5" />
-                      <span>Editor</span>
-                    </Toggle>
-                    <Toggle value="split">
-                      <Columns2Icon className="size-3.5" />
-                      <span>Split with Preview</span>
-                    </Toggle>
-                  </ToggleGroup>
+                  <pre className="max-h-[540px] overflow-auto rounded-xl border border-border bg-code p-4 font-mono text-xs leading-relaxed text-foreground">
+                    {dataJsonText}
+                  </pre>
                 </div>
+              ) : null}
 
-                <div
-                  className={cn(
-                    "grid gap-5",
-                    codeLayout === "split" ? "lg:grid-cols-2" : "grid-cols-1",
-                  )}
-                >
+              {/* TAB 3: Code */}
+              {activeTab === "code" ? (
+                filesLoading ? (
                   <div className="space-y-3">
-                    <Textarea
-                      rows={18}
-                      spellCheck={false}
-                      aria-label={`Source code for ${activeFile}`}
-                      className="bg-code [&_textarea]:max-h-[520px] [&_textarea]:min-h-[380px] [&_textarea]:overflow-y-auto [&_textarea]:font-mono [&_textarea]:text-xs [&_textarea]:leading-relaxed"
-                      value={files[activeFile] ?? ""}
-                      onChange={(e) =>
-                        setFiles((prev) => ({ ...prev, [activeFile]: e.target.value }))
-                      }
-                      onKeyDown={handleCodeEditorKeyDown}
-                    />
-
-                    <div className="flex flex-wrap items-center gap-2">
-                      <Input
-                        size="compact"
-                        className="min-w-[200px] flex-1"
-                        placeholder="Commit message (saved to widget git repo)"
-                        value={commitMessage}
-                        onChange={(e) => setCommitMessage(e.target.value)}
-                        onKeyDown={(e) => {
-                          if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
-                            e.preventDefault();
-                            if (hasUnsavedChanges && !busy) void handleSave(true);
-                          } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "s") {
-                            e.preventDefault();
-                            if (hasUnsavedChanges && !busy) void handleSave(false);
-                          }
-                        }}
-                      />
-                      <Button
-                        size="sm"
-                        variant="ghost-muted"
-                        disabled={!hasUnsavedChanges || busy}
-                        onClick={handleDiscardChanges}
-                      >
-                        <Undo2Icon className="size-3.5" />
-                        <span>Discard</span>
-                      </Button>
-                      <Button
-                        size="sm"
-                        variant="outline"
-                        disabled={!hasUnsavedChanges || busy}
-                        onClick={() => void handleSave(false)}
-                      >
-                        <SaveIcon className="size-3.5" />
-                        <span>Save</span>
-                      </Button>
-                      <Button
-                        size="sm"
-                        disabled={!hasUnsavedChanges || busy}
-                        onClick={() => void handleSave(true)}
-                      >
-                        {busy ? <Spinner size="xs" /> : <PlayIcon className="size-3.5" />}
-                        <span>Save &amp; Run</span>
-                      </Button>
-                    </div>
+                    <Skeleton className="h-8 w-56 rounded-lg" />
+                    <Skeleton className="h-96 w-full rounded-xl" />
                   </div>
-
-                  {codeLayout === "split" ? (
-                    <div className="flex flex-col rounded-xl border border-border bg-code p-5">
-                      <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
-                        <div className="flex items-center gap-2">
-                          <span className="text-xs font-medium text-muted-foreground">
-                            Live preview ({WIDGET_SIZE_SHORT[previewSize]})
-                          </span>
-                          {hasUnsavedChanges ? (
-                            <Badge variant="warning" size="sm">
-                              Unsaved changes
-                            </Badge>
-                          ) : null}
-                        </div>
-                        <ToggleGroup
-                          variant="segmented"
-                          value={[previewSize]}
-                          onValueChange={(vals) => {
-                            const next = vals[0] as WidgetSize | undefined;
-                            if (next) handlePreviewSizeChange(next);
-                          }}
-                        >
-                          {WIDGET_SIZE_ORDER.map((sz) => (
-                            <Toggle key={sz} value={sz} className="h-5.5 px-2 text-2xs">
-                              {WIDGET_SIZE_SHORT[sz]}
-                            </Toggle>
-                          ))}
-                        </ToggleGroup>
-                      </div>
-                      <div className="flex flex-1 items-start justify-start overflow-x-auto">
-                        <div
-                          className={cn(
-                            "@container/tile w-full min-w-0",
-                            splitPreviewWidthClass(previewSize),
-                          )}
-                        >
-                          {renderCustomPreviewBody()}
-                        </div>
-                      </div>
+                ) : fileNames.length === 0 && isBuilding ? (
+                  <SettingsGroup>
+                    <div className="flex items-center gap-2.5 px-4 py-5 text-xs text-muted-foreground">
+                      <Spinner size="xs" />
+                      <span>
+                        Waiting for the builder thread to save the initial widget source files...
+                      </span>
                     </div>
-                  ) : null}
-                </div>
+                  </SettingsGroup>
+                ) : (
+                  <div className="space-y-4">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-1">
+                        {fileNames.map((fileName) => {
+                          const dirty = files[fileName] !== savedFiles[fileName];
+                          return (
+                            <button
+                              key={fileName}
+                              type="button"
+                              onClick={() => setActiveFile(fileName)}
+                              className={cn(
+                                "inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-md px-2.5 font-mono text-xs transition-colors focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none",
+                                activeFile === fileName
+                                  ? "bg-accent font-medium text-foreground"
+                                  : "text-muted-foreground hover:bg-accent hover:text-foreground",
+                              )}
+                            >
+                              <span>{fileName}</span>
+                              {dirty ? (
+                                <span className="size-1.5 rounded-full bg-warning" />
+                              ) : null}
+                            </button>
+                          );
+                        })}
+                      </div>
 
-                {/* Collapsible SDK Reference */}
-                <Collapsible open={sdkRefOpen} onOpenChange={setSdkRefOpen}>
-                  <CollapsibleTrigger className="flex w-full items-center justify-between rounded-xl border border-border bg-card px-4 py-2.5 text-xs font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground">
-                    <span className="inline-flex items-center gap-2">
-                      <BookOpenIcon className="size-3.5" />
-                      <span>Widget SDK Reference (@echo/widget-sdk)</span>
-                    </span>
-                    <ChevronDownIcon
+                      <ToggleGroup
+                        variant="segmented"
+                        value={[codeLayout]}
+                        onValueChange={(vals) => {
+                          const next = vals[0] as "editor" | "split" | undefined;
+                          if (next) setCodeLayout(next);
+                        }}
+                      >
+                        <Toggle value="editor">
+                          <Code2Icon className="size-3.5" />
+                          <span>Editor</span>
+                        </Toggle>
+                        <Toggle value="split">
+                          <Columns2Icon className="size-3.5" />
+                          <span>Split with Preview</span>
+                        </Toggle>
+                      </ToggleGroup>
+                    </div>
+
+                    <div
                       className={cn(
-                        "size-3.5 transition-transform duration-150",
-                        sdkRefOpen && "rotate-180",
+                        "grid gap-5",
+                        codeLayout === "split" ? "lg:grid-cols-2" : "grid-cols-1",
                       )}
-                    />
-                  </CollapsibleTrigger>
-                  <CollapsiblePanel>
-                    <div className="mt-2 grid gap-4 rounded-xl border border-border bg-card p-4 text-xs md:grid-cols-2">
-                      <div className="space-y-2">
-                        <h4 className="font-medium text-foreground">Entry &amp; Context</h4>
-                        <pre className="overflow-x-auto rounded-lg border border-border bg-code p-3 font-mono text-2xs leading-relaxed text-foreground">
+                    >
+                      <div className="space-y-3">
+                        <Textarea
+                          rows={18}
+                          spellCheck={false}
+                          aria-label={`Source code for ${activeFile}`}
+                          className="bg-code [&_textarea]:max-h-[520px] [&_textarea]:min-h-[380px] [&_textarea]:overflow-y-auto [&_textarea]:font-mono [&_textarea]:text-xs [&_textarea]:leading-relaxed"
+                          value={files[activeFile] ?? ""}
+                          onChange={(e) =>
+                            setFiles((prev) => ({ ...prev, [activeFile]: e.target.value }))
+                          }
+                          onKeyDown={handleCodeEditorKeyDown}
+                        />
+
+                        <div className="flex flex-wrap items-center gap-2">
+                          <Input
+                            size="compact"
+                            className="min-w-[200px] flex-1"
+                            placeholder="Commit message (saved to widget git repo)"
+                            value={commitMessage}
+                            onChange={(e) => setCommitMessage(e.target.value)}
+                            onKeyDown={(e) => {
+                              if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+                                e.preventDefault();
+                                if (hasUnsavedChanges && !busy) void handleSave(true);
+                              } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "s") {
+                                e.preventDefault();
+                                if (hasUnsavedChanges && !busy) void handleSave(false);
+                              }
+                            }}
+                          />
+                          <Button
+                            size="sm"
+                            variant="ghost-muted"
+                            disabled={!hasUnsavedChanges || busy}
+                            onClick={handleDiscardChanges}
+                          >
+                            <Undo2Icon className="size-3.5" />
+                            <span>Discard</span>
+                          </Button>
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            disabled={!hasUnsavedChanges || busy}
+                            onClick={() => void handleSave(false)}
+                          >
+                            <SaveIcon className="size-3.5" />
+                            <span>Save</span>
+                          </Button>
+                          <Button
+                            size="sm"
+                            disabled={!hasUnsavedChanges || busy}
+                            onClick={() => void handleSave(true)}
+                          >
+                            {busy ? <Spinner size="xs" /> : <PlayIcon className="size-3.5" />}
+                            <span>Save &amp; Run</span>
+                          </Button>
+                        </div>
+                      </div>
+
+                      {codeLayout === "split" ? (
+                        <div className="flex flex-col rounded-xl border border-border bg-code p-5">
+                          <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
+                            <div className="flex items-center gap-2">
+                              <span className="text-xs font-medium text-muted-foreground">
+                                Live preview ({WIDGET_SIZE_SHORT[previewSize]})
+                              </span>
+                              {hasUnsavedChanges ? (
+                                <Badge variant="warning" size="sm">
+                                  Unsaved changes
+                                </Badge>
+                              ) : null}
+                            </div>
+                            <ToggleGroup
+                              variant="segmented"
+                              value={[previewSize]}
+                              onValueChange={(vals) => {
+                                const next = vals[0] as WidgetSize | undefined;
+                                if (next) handlePreviewSizeChange(next);
+                              }}
+                            >
+                              {WIDGET_SIZE_ORDER.map((sz) => (
+                                <Toggle key={sz} value={sz} className="h-5.5 px-2 text-2xs">
+                                  {WIDGET_SIZE_SHORT[sz]}
+                                </Toggle>
+                              ))}
+                            </ToggleGroup>
+                          </div>
+                          <div className="flex flex-1 items-start justify-start overflow-x-auto">
+                            <div
+                              className={cn(
+                                "@container/tile w-full min-w-0",
+                                splitPreviewWidthClass(previewSize),
+                              )}
+                            >
+                              {renderCustomPreviewBody()}
+                            </div>
+                          </div>
+                        </div>
+                      ) : null}
+                    </div>
+
+                    {/* Collapsible SDK Reference */}
+                    <Collapsible open={sdkRefOpen} onOpenChange={setSdkRefOpen}>
+                      <CollapsibleTrigger className="flex w-full items-center justify-between rounded-xl border border-border bg-card px-4 py-2.5 text-xs font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground">
+                        <span className="inline-flex items-center gap-2">
+                          <BookOpenIcon className="size-3.5" />
+                          <span>Widget SDK Reference (@echo/widget-sdk)</span>
+                        </span>
+                        <ChevronDownIcon
+                          className={cn(
+                            "size-3.5 transition-transform duration-150",
+                            sdkRefOpen && "rotate-180",
+                          )}
+                        />
+                      </CollapsibleTrigger>
+                      <CollapsiblePanel>
+                        <div className="mt-2 grid gap-4 rounded-xl border border-border bg-card p-4 text-xs md:grid-cols-2">
+                          <div className="space-y-2">
+                            <h4 className="font-medium text-foreground">Entry &amp; Context</h4>
+                            <pre className="overflow-x-auto rounded-lg border border-border bg-code p-3 font-mono text-2xs leading-relaxed text-foreground">
 {`import { defineWidget, ui, nav } from "@echo/widget-sdk";
 
 export default defineWidget({
@@ -1877,161 +2085,241 @@ export default defineWidget({
     ]);
   },
 });`}
-                        </pre>
-                      </div>
+                            </pre>
+                          </div>
 
-                      <div className="space-y-3">
-                        <div className="space-y-1">
-                          <h4 className="font-medium text-foreground">
-                            Context APIs (capabilities in widget.json)
-                          </h4>
-                          <ul className="space-y-1 font-mono text-2xs text-muted-foreground">
-                            <li>
-                              <span className="text-foreground">ctx.echo</span>: projects(),
-                              goals(), checks(), actions(), getState()
-                            </li>
-                            <li>
-                              <span className="text-foreground">ctx.t3</span>: threads(),
-                              pullRequests(), issues(), usage(), environments(), getState()
-                            </li>
-                            <li>
-                              <span className="text-foreground">ctx.http</span>: get(url, headers) /
-                              getJson(url) / getText(url)
-                            </li>
-                            <li>
-                              <span className="text-foreground">ctx.mcp</span>: call(server, tool,
-                              args)
-                            </li>
-                            <li>
-                              <span className="text-foreground">ctx.exec</span>: run(command, args)
-                            </li>
-                          </ul>
-                        </div>
+                          <div className="space-y-3">
+                            <div className="space-y-1">
+                              <h4 className="font-medium text-foreground">
+                                Context APIs (capabilities in widget.json)
+                              </h4>
+                              <ul className="space-y-1 font-mono text-2xs text-muted-foreground">
+                                <li>
+                                  <span className="text-foreground">ctx.echo</span>: projects(),
+                                  goals(), checks(), actions(), getState()
+                                </li>
+                                <li>
+                                  <span className="text-foreground">ctx.t3</span>: threads(),
+                                  pullRequests(), issues(), usage(), environments(), getState()
+                                </li>
+                                <li>
+                                  <span className="text-foreground">ctx.http</span>: get(url,
+                                  headers) / getJson(url) / getText(url)
+                                </li>
+                                <li>
+                                  <span className="text-foreground">ctx.mcp</span>: call(server,
+                                  tool, args)
+                                </li>
+                                <li>
+                                  <span className="text-foreground">ctx.exec</span>: run(command,
+                                  args)
+                                </li>
+                              </ul>
+                            </div>
 
-                        <div className="space-y-1">
-                          <h4 className="font-medium text-foreground">UI Blocks (ui.*)</h4>
-                          <p className="font-mono text-2xs leading-relaxed text-muted-foreground">
-                            stack · row · stat · kv · list · table · timeline · chart · progress ·
-                            badge · alert · empty · button
-                          </p>
-                        </div>
+                            <div className="space-y-1">
+                              <h4 className="font-medium text-foreground">UI Blocks (ui.*)</h4>
+                              <p className="font-mono text-2xs leading-relaxed text-muted-foreground">
+                                stack · row · stat · kv · list · table · timeline · chart · progress
+                                · audio · badge · alert · empty · button
+                              </p>
+                            </div>
 
-                        <div className="space-y-1">
-                          <h4 className="font-medium text-foreground">
-                            Navigation Actions (nav.*)
-                          </h4>
-                          <p className="font-mono text-2xs leading-relaxed text-muted-foreground">
-                            openThread · openAction · openGoal · openUrl (http/https only) ·
-                            refresh · askOrchestrator
-                          </p>
-                        </div>
+                            <div className="space-y-1">
+                              <h4 className="font-medium text-foreground">
+                                Navigation Actions (nav.*)
+                              </h4>
+                              <p className="font-mono text-2xs leading-relaxed text-muted-foreground">
+                                openThread · openAction · openGoal · openUrl (http/https only) ·
+                                refresh · askOrchestrator
+                              </p>
+                            </div>
 
-                        <div className="space-y-1">
-                          <h4 className="font-medium text-foreground">Shortcuts</h4>
-                          <p className="text-2xs text-muted-foreground">
-                            Cmd/Ctrl+S saves to git · Cmd/Ctrl+Enter saves &amp; runs preview
-                          </p>
+                            <div className="space-y-1">
+                              <h4 className="font-medium text-foreground">Shortcuts</h4>
+                              <p className="text-2xs text-muted-foreground">
+                                Cmd/Ctrl+S saves to git · Cmd/Ctrl+Enter saves &amp; runs preview
+                              </p>
+                            </div>
+                          </div>
                         </div>
-                      </div>
+                      </CollapsiblePanel>
+                    </Collapsible>
+                  </div>
+                )
+              ) : null}
+
+              {/* TAB 4: History */}
+              {activeTab === "history" ? (
+                filesLoading ? (
+                  <div className="space-y-2">
+                    <Skeleton className="h-14 w-full rounded-xl" />
+                    <Skeleton className="h-14 w-full rounded-xl" />
+                  </div>
+                ) : history.length === 0 ? (
+                  <SettingsGroup>
+                    <div className="px-4 py-5 text-xs text-muted-foreground">
+                      {isBuilding
+                        ? "Commits will appear here once the widget builder saves its first version."
+                        : "No git commits recorded for this widget yet. Save a change in the Code tab to create a version."}
                     </div>
-                  </CollapsiblePanel>
-                </Collapsible>
-              </div>
-            )
-          ) : null}
-
-          {/* TAB 4: History */}
-          {activeTab === "history" ? (
-            filesLoading ? (
-              <div className="space-y-2">
-                <Skeleton className="h-14 w-full rounded-xl" />
-                <Skeleton className="h-14 w-full rounded-xl" />
-              </div>
-            ) : history.length === 0 ? (
-              <SettingsGroup>
-                <div className="px-4 py-5 text-xs text-muted-foreground">
-                  No git commits recorded for this widget yet. Save a change in the Code tab to
-                  create a version.
-                </div>
-              </SettingsGroup>
-            ) : (
-              <SettingsGroup>
-                {history.map((entry, idx) => {
-                  const isHead =
-                    widget.gitCommitSha !== null
-                      ? entry.commitSha === widget.gitCommitSha
-                      : idx === 0;
-                  return (
-                    <div
-                      key={entry.commitSha}
-                      className="flex flex-wrap items-center gap-3 px-4 py-3 text-xs"
-                    >
-                      <code className="w-16 shrink-0 font-mono text-xs font-medium text-warning-foreground tabular-nums">
-                        {entry.commitSha.slice(0, 7)}
-                      </code>
-                      <div className="min-w-0 flex-1">
-                        <p className="truncate text-sm font-medium text-foreground">
-                          {entry.message}
-                        </p>
-                        <p className="mt-0.5 text-xs text-muted-foreground tabular-nums">
-                          {formatShortDate(entry.at)} · {relativeTime(entry.at, nowMs)}
-                        </p>
-                      </div>
-                      <div className="flex shrink-0 items-center gap-2">
-                        {isHead ? (
-                          <Badge variant="success" size="sm">
-                            In use
-                          </Badge>
-                        ) : (
-                          <Button
-                            size="xs"
-                            variant="outline"
-                            disabled={busy}
-                            onClick={() => void handleRestoreCommit(entry.commitSha)}
-                          >
-                            <RotateCcwIcon className="size-3" />
-                            <span>Restore</span>
-                          </Button>
-                        )}
-                      </div>
-                    </div>
-                  );
-                })}
-              </SettingsGroup>
-            )
-          ) : null}
+                  </SettingsGroup>
+                ) : (
+                  <SettingsGroup>
+                    {history.map((entry, idx) => {
+                      const isHead =
+                        widget.gitCommitSha !== null
+                          ? entry.commitSha === widget.gitCommitSha
+                          : idx === 0;
+                      return (
+                        <div
+                          key={entry.commitSha}
+                          className="flex flex-wrap items-center gap-3 px-4 py-3 text-xs"
+                        >
+                          <code className="w-16 shrink-0 font-mono text-xs font-medium text-warning-foreground tabular-nums">
+                            {entry.commitSha.slice(0, 7)}
+                          </code>
+                          <div className="min-w-0 flex-1">
+                            <p className="truncate text-sm font-medium text-foreground">
+                              {entry.message}
+                            </p>
+                            <p className="mt-0.5 text-xs text-muted-foreground tabular-nums">
+                              {formatShortDate(entry.at)} · {relativeTime(entry.at, nowMs)}
+                            </p>
+                          </div>
+                          <div className="flex shrink-0 items-center gap-2">
+                            {isHead ? (
+                              <Badge variant="success" size="sm">
+                                In use
+                              </Badge>
+                            ) : (
+                              <Button
+                                size="xs"
+                                variant="outline"
+                                disabled={busy}
+                                onClick={() => void handleRestoreCommit(entry.commitSha)}
+                              >
+                                <RotateCcwIcon className="size-3" />
+                                <span>Restore</span>
+                              </Button>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </SettingsGroup>
+                )
+              ) : null}
+            </div>
+          </ScrollArea>
         </div>
-      </ScrollArea>
 
-      {/* Docked bottom "Describe a change..." bar for custom widgets */}
-      <footer className="surface-glass shrink-0 border-t border-border px-6 py-3 sm:px-10">
-        <form
-          className="mx-auto flex max-w-[960px] items-center gap-2"
-          onSubmit={(e) => {
-            e.preventDefault();
-            handleDescribeChangeSubmit();
-          }}
-        >
-          <div className="relative flex flex-1 items-center">
-            <MessageSquareIcon className="pointer-events-none absolute left-3 z-10 size-3.5 text-muted-foreground" />
-            <Input
-              className="w-full [&_input]:pl-8"
-              placeholder={`Describe a change to "${title}"...`}
-              value={changePrompt}
-              onChange={(e) => setChangePrompt(e.target.value)}
-            />
-          </div>
-          <Button
-            type="submit"
-            size="sm"
-            disabled={!changePrompt.trim()}
-            aria-label="Draft change in orchestrator"
+        {/* Right pane: Dedicated Widget Builder Thread */}
+        {builderOpen ? (
+          <aside
+            ref={builderPaneRef}
+            aria-label="Widget builder"
+            data-side-chat-pane={builderThreadId ?? `widget-builder-${slug}`}
+            onPointerDownCapture={markBuilderFocus}
+            onFocusCapture={markBuilderFocus}
+            className="flex w-[340px] shrink-0 flex-col overflow-hidden border-s border-border bg-background text-foreground lg:w-[380px]"
           >
-            <ArrowUpIcon className="size-3.5" />
-            <span className="hidden sm:inline">Draft in orchestrator</span>
-          </Button>
-        </form>
-      </footer>
+            <style>{WIDGET_BUILDER_PERMISSIONS_LOCK_CSS}</style>
+
+            <header className="flex h-11 shrink-0 items-center justify-between gap-2 border-b border-border bg-background px-3.5 text-foreground">
+              <div className="flex min-w-0 items-center gap-2">
+                <EchoMark size={15} working={isBuilderRunning} />
+                <span className="truncate text-sm font-medium text-foreground">Widget builder</span>
+              </div>
+              <div className="flex shrink-0 items-center gap-1.5">
+                {isBuilderRunning ? (
+                  <span className="inline-flex items-center gap-1 rounded-md bg-info/14 px-1.5 py-0.5 text-2xs font-medium text-info-foreground">
+                    <Spinner size="xs" />
+                    <span>Building...</span>
+                  </span>
+                ) : null}
+                <Button
+                  type="button"
+                  variant="ghost-muted"
+                  size="icon-xs"
+                  aria-label="Hide widget builder"
+                  onClick={() => setBuilderOpen(false)}
+                >
+                  <PanelRightCloseIcon className="size-3.5" />
+                </Button>
+              </div>
+            </header>
+
+            <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden bg-background text-foreground">
+              {builderThreadRef !== null &&
+              builderThreadShell !== null &&
+              masterEnvId !== null &&
+              builderThreadId !== null ? (
+                <div
+                  data-side-chat-pane={builderThreadId}
+                  data-echo-orchestrator-chat=""
+                  className="flex min-h-0 flex-1 flex-col overflow-hidden bg-background text-foreground [&_.chat-composer-lane]:!px-3 [&_.messages-timeline-scroll]:!px-3 [&_[data-resting-block=mode]]:!hidden [&_[data-resting-controls-overflow]]:!hidden"
+                >
+                  <BackgroundThreadContext value>
+                    <ComposerHandleContext value={null}>
+                      <ChatView
+                        key={`${masterEnvId}:${builderThreadId}`}
+                        environmentId={masterEnvId}
+                        threadId={builderThreadId}
+                        routeKind="server"
+                        embedded={{
+                          hostRef: builderThreadRef,
+                          openToolDiff: () => {},
+                          runShellCommand: () => {},
+                        }}
+                      />
+                    </ComposerHandleContext>
+                  </BackgroundThreadContext>
+                </div>
+              ) : status === "unavailable" || builderEnsureError !== null ? (
+                <div className="flex flex-1 flex-col items-center justify-center bg-background px-5 py-6 text-center text-foreground">
+                  <AlertCircleIcon className="size-5 text-destructive-foreground" />
+                  <h3 className="mt-3 text-sm font-medium text-foreground">
+                    {status === "unavailable"
+                      ? "Echo Master is offline"
+                      : "Could not open widget builder"}
+                  </h3>
+                  <p className="mt-1 max-w-[30ch] text-xs leading-relaxed text-pretty text-muted-foreground">
+                    {status === "unavailable"
+                      ? (error ?? "Reconnect to Master to open this widget's builder thread.")
+                      : builderEnsureError}
+                  </p>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    className="mt-4"
+                    onClick={() => {
+                      if (status === "unavailable") {
+                        void retryConnection();
+                      } else {
+                        setBuilderEnsureError(null);
+                        setBuilderRetryNonce((n) => n + 1);
+                      }
+                    }}
+                  >
+                    <RefreshCwIcon className="size-3.5" />
+                    <span>Retry</span>
+                  </Button>
+                </div>
+              ) : (
+                <div className="flex flex-1 flex-col items-center justify-center gap-3 bg-background px-5 py-6 text-center text-foreground">
+                  <EchoMark size={30} working />
+                  <div className="inline-flex items-center gap-2 text-xs text-muted-foreground">
+                    <Spinner size="xs" />
+                    <span>Preparing widget builder...</span>
+                  </div>
+                </div>
+              )}
+            </div>
+          </aside>
+        ) : null}
+      </div>
 
       {/* Delete custom widget confirmation */}
       <AlertDialog
@@ -2067,6 +2355,6 @@ export default defineWidget({
           </AlertDialogFooter>
         </AlertDialogPopup>
       </AlertDialog>
-    </SidebarInset>
+    </div>
   );
 }

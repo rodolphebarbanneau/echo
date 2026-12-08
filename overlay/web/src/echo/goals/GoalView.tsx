@@ -137,7 +137,7 @@ import {
 const BREADCRUMB_BUTTON_CLASS =
   "inline-flex min-w-0 max-w-full cursor-pointer items-center gap-1.5 rounded-sm text-muted-foreground transition-colors hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring focus-visible:outline-hidden";
 
-const ORCHESTRATOR_WORKSPACE_SEGMENT = /(?:^|[\\/])orchestrators(?:[\\/]|$)/i;
+const ORCHESTRATOR_WORKSPACE_SEGMENT = /(?:^|[\\/])(?:orchestrators|widget-builders)(?:[\\/]|$)/i;
 
 const VERIFIER_KIND_LABELS: Record<VerifierKind, string> = {
   none: "None (manual)",

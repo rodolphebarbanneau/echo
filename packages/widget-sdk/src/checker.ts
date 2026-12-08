@@ -456,6 +456,25 @@ const IN_REALM_CHECKER_BOOTSTRAP = `(function() {
       onPress,
       ...(variant === undefined ? {} : { variant }),
     }),
+    audio: (input) => {
+      if (!input || typeof input !== "object") {
+        throw new _ErrorCtor("ui.audio(input) requires an object with title and streamUrl.");
+      }
+      const streamUrl = assertSafeHttpUrl(input.streamUrl);
+      const stations = Array.isArray(input.stations)
+        ? _ArrayFrom(input.stations, (s) => ({
+            label: _String(s?.label ?? "").trim(),
+            streamUrl: assertSafeHttpUrl(s?.streamUrl),
+          }))
+        : undefined;
+      return {
+        type: "audio",
+        title: _String(input.title ?? "").trim(),
+        streamUrl,
+        ...(input.subtitle === undefined ? {} : { subtitle: _String(input.subtitle) }),
+        ...(stations === undefined ? {} : { stations }),
+      };
+    },
   });
 
   const nav = _ObjectFreeze({

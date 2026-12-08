@@ -2,11 +2,13 @@ import * as Schema from "effect/Schema";
 import { BuiltinWidgetSlug, WidgetSize } from "./board.ts";
 import {
   ActionId,
+  BoardId,
   EchoProjectId,
   GoalId,
   IsoDateTime,
   NonNegativeInt,
   ScopedThreadRef,
+  ThreadId,
   TrimmedNonEmptyString,
   WidgetId,
   WidgetSlug,
@@ -182,6 +184,21 @@ export const WidgetButtonNode = Schema.Struct({
 });
 export type WidgetButtonNode = typeof WidgetButtonNode.Type;
 
+export const WidgetAudioStation = Schema.Struct({
+  label: TrimmedNonEmptyString,
+  streamUrl: SafeHttpUrl,
+});
+export type WidgetAudioStation = typeof WidgetAudioStation.Type;
+
+export const WidgetAudioNode = Schema.Struct({
+  type: Schema.Literal("audio"),
+  title: TrimmedNonEmptyString,
+  subtitle: Schema.optionalKey(Schema.String),
+  streamUrl: SafeHttpUrl,
+  stations: Schema.optionalKey(Schema.Array(WidgetAudioStation)),
+});
+export type WidgetAudioNode = typeof WidgetAudioNode.Type;
+
 export const WidgetLeafNode = Schema.Union([
   WidgetBadgeNode,
   WidgetStatNode,
@@ -194,6 +211,7 @@ export const WidgetLeafNode = Schema.Union([
   WidgetAlertNode,
   WidgetEmptyNode,
   WidgetButtonNode,
+  WidgetAudioNode,
 ]);
 export type WidgetLeafNode = typeof WidgetLeafNode.Type;
 
@@ -272,6 +290,7 @@ export const WidgetOrigin = Schema.Literals(["local", "imported"]);
 export type WidgetOrigin = typeof WidgetOrigin.Type;
 
 export const WidgetStatus = Schema.Literals([
+  "building",
   "ok",
   "needs_approval",
   "invalid",
@@ -292,6 +311,9 @@ export const WidgetRecord = Schema.Struct({
   manifestDigest: Schema.String,
   codeDigest: Schema.String,
   gitCommitSha: Schema.NullOr(Schema.String),
+  builderThreadId: Schema.optionalKey(Schema.NullOr(ThreadId)),
+  pendingBoardId: Schema.optionalKey(Schema.NullOr(BoardId)),
+  buildPrompt: Schema.optionalKey(Schema.NullOr(Schema.String)),
   updatedAt: IsoDateTime,
 });
 export type WidgetRecord = typeof WidgetRecord.Type;

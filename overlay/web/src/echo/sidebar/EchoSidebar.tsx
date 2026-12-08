@@ -3,10 +3,11 @@ import { managedThreadKey } from "@echo/client-runtime/sync";
 import {
   ECHO_RPC_METHODS,
   type Action,
+  type EchoProject,
   type EnvironmentId,
   type IsoDateTime,
 } from "@echo/contracts";
-import { useLocation, useNavigate, useRouter } from "@tanstack/react-router";
+import { useNavigate, useRouter } from "@tanstack/react-router";
 import {
   AlarmClockIcon,
   AlertCircleIcon,
@@ -25,6 +26,7 @@ import {
   MessageSquareIcon,
   PlusIcon,
   RefreshCwIcon,
+  RotateCcwIcon,
   SearchIcon,
   ServerIcon,
   ShieldAlertIcon,
@@ -45,6 +47,7 @@ import {
   isPastDue,
   shortAge,
 } from "../components/EchoBrand";
+import { useShownWorkspacePathname } from "../routes/EchoRouteView";
 import { useSidebarScopeStore } from "../stores/sidebarScopeStore";
 import {
   Button,
@@ -78,7 +81,6 @@ import {
   type SidebarRouteReveal,
 } from "../t3";
 import {
-  buildProjectCardSummaries,
   countElsewhereOpenActions,
   countOpenActionsForGoal,
   extractEchoProjectIdFromPath,
@@ -90,9 +92,11 @@ import {
   formatSnoozeWake,
   hasRunningWake,
   isEchoHomePath,
+  partitionHomeProjects,
   partitionSidebarThreads,
   resolveEffectiveEchoProjectId,
   threadVisualStatus,
+  type PartitionedHomeProjects,
   type ProjectCardSummary,
   type SidebarSortMode,
   type SidebarThreadShell,
@@ -102,6 +106,17 @@ import { ProjectSwitcher } from "./ProjectSwitcher";
 
 const IDLE_INITIAL_CAP = 8;
 const SETTLED_INITIAL_CAP = 10;
+const MAX_LANDED_SQUARES = 6;
+
+const EMPTY_HOME_PROJECTS: PartitionedHomeProjects = {
+  active: [],
+  idle: [],
+  settled: [],
+};
+
+type HomeListItem =
+  | { readonly kind: "project"; readonly summary: ProjectCardSummary }
+  | { readonly kind: "thread"; readonly thread: SidebarThreadShell };
 
 const ACTIVE_CARD_CLASS =
   "bg-sidebar-row-selected text-sidebar-foreground light:ring-1 light:ring-inset light:ring-sidebar-border/70";
@@ -209,7 +224,7 @@ export function EchoSidebar({
   readonly routeReveal?: SidebarRouteReveal;
 }) {
   const { state, mutate } = useEcho();
-  const location = useLocation();
+  const { pathname: shownPathname, modalOpen } = useShownWorkspacePathname();
   const navigate = useNavigate();
   const router = useRouter();
   const { isMobile, setOpenMobile } = useSidebarMobile();
@@ -230,8 +245,7 @@ export function EchoSidebar({
   const [showSnoozedSection, setShowSnoozedSection] = useState(true);
   const [showSettledSection, setShowSettledSection] = useState(true);
 
-  // Per-section fold state: Projects, Goals, Threads, Idle start OPEN; Snoozed & Settled start CLOSED
-  const [projectsOpen, setProjectsOpen] = useState(true);
+  // Per-section fold state: Goals, Threads, Idle start OPEN; Snoozed & Settled start CLOSED
   const [goalsOpen, setGoalsOpen] = useState(true);
   const [threadsOpen, setThreadsOpen] = useState(true);
   const [idleOpen, setIdleOpen] = useState(true);
@@ -249,9 +263,10 @@ export function EchoSidebar({
   const [createProjectOpen, setCreateProjectOpen] = useState(false);
   const [createGoalOpen, setCreateGoalOpen] = useState(false);
   const [mutatingActionId, setMutatingActionId] = useState<string | null>(null);
+  const [mutatingProjectId, setMutatingProjectId] = useState<string | null>(null);
 
   const activeProjectId = resolveEffectiveEchoProjectId(
-    location.pathname,
+    shownPathname,
     stickyProjectId,
     state,
     t3Threads,
@@ -259,14 +274,15 @@ export function EchoSidebar({
 
   // Persist active project scope across Action / Goal / Thread routes; reset on Home routes
   useEffect(() => {
-    const urlProjectId = extractEchoProjectIdFromPath(location.pathname);
+    if (modalOpen) return;
+    const urlProjectId = extractEchoProjectIdFromPath(shownPathname);
     if (urlProjectId !== null) {
       if (stickyProjectId !== urlProjectId) {
         setActiveProjectId(urlProjectId);
       }
       return;
     }
-    if (isEchoHomePath(location.pathname)) {
+    if (isEchoHomePath(shownPathname)) {
       if (stickyProjectId !== null) {
         clearScope();
       }
@@ -275,7 +291,7 @@ export function EchoSidebar({
     if (activeProjectId !== null && activeProjectId !== stickyProjectId) {
       setActiveProjectId(activeProjectId);
     }
-  }, [location.pathname, activeProjectId, stickyProjectId, setActiveProjectId, clearScope]);
+  }, [modalOpen, shownPathname, activeProjectId, stickyProjectId, setActiveProjectId, clearScope]);
 
   const closeMobile = () => {
     if (isMobile) setOpenMobile(false);
@@ -296,10 +312,10 @@ export function EchoSidebar({
     ? filterProjectGoals(state, activeProjectId, search)
     : [];
 
-  const allProjectCards =
+  const homeProjects: PartitionedHomeProjects =
     activeProjectId === null
-      ? buildProjectCardSummaries(state, t3Threads, search, sortBy, undefined, t3Projects)
-      : [];
+      ? partitionHomeProjects(state, t3Threads, search, sortBy, undefined, t3Projects)
+      : EMPTY_HOME_PROJECTS;
 
   const threadBuckets = partitionSidebarThreads(
     state,
@@ -386,6 +402,71 @@ export function EchoSidebar({
     }
   };
 
+  const handleSettleProject = async (project: EchoProject) => {
+    if (mutatingProjectId === project.id) return;
+    setMutatingProjectId(project.id);
+    try {
+      await mutate<EchoProject>(ECHO_RPC_METHODS.projectsUpdate, {
+        echoProjectId: project.id,
+        status: "archived",
+      });
+      if (stickyProjectId === project.id) {
+        clearScope();
+      }
+      const toastId = toastManager.add({
+        title: `Settled "${project.name}"`,
+        actionProps: {
+          children: "Undo",
+          onClick: () => {
+            toastManager.close(toastId);
+            void mutate<EchoProject>(ECHO_RPC_METHODS.projectsUpdate, {
+              echoProjectId: project.id,
+              status: "active",
+            })
+              .then(() => {
+                toastManager.add({ title: `Restored "${project.name}"`, type: "success" });
+              })
+              .catch((undoErr) => {
+                toastManager.add({
+                  title: "Could not restore project",
+                  description: undoErr instanceof Error ? undoErr.message : String(undoErr),
+                  type: "error",
+                });
+              });
+          },
+        },
+      });
+    } catch (err) {
+      toastManager.add({
+        title: "Could not settle project",
+        description: err instanceof Error ? err.message : String(err),
+        type: "error",
+      });
+    } finally {
+      setMutatingProjectId(null);
+    }
+  };
+
+  const handleUnsettleProject = async (project: EchoProject) => {
+    if (mutatingProjectId === project.id) return;
+    setMutatingProjectId(project.id);
+    try {
+      await mutate<EchoProject>(ECHO_RPC_METHODS.projectsUpdate, {
+        echoProjectId: project.id,
+        status: "active",
+      });
+      toastManager.add({ title: `Restored "${project.name}"`, type: "success" });
+    } catch (err) {
+      toastManager.add({
+        title: "Could not restore project",
+        description: err instanceof Error ? err.message : String(err),
+        type: "error",
+      });
+    } finally {
+      setMutatingProjectId(null);
+    }
+  };
+
   const openActionRoute = (actionId: Action["id"]) => {
     closeMobile();
     void navigate({
@@ -406,6 +487,7 @@ export function EchoSidebar({
   };
 
   const onCardKeyDown = (event: KeyboardEvent<HTMLDivElement>, activate: () => void) => {
+    if (event.target !== event.currentTarget) return;
     if (event.key === "Enter" || event.key === " ") {
       event.preventDefault();
       activate();
@@ -425,7 +507,7 @@ export function EchoSidebar({
       : null;
     const goal = findGoalForAction(state, action);
     const kind = actionKindMeta(action.kind);
-    const isActive = location.pathname === `/echo/actions/${action.id}`;
+    const isActive = shownPathname === `/echo/actions/${action.id}`;
     const hasDue = Boolean(goal?.dueAt);
     const pastDue = isPastDue(goal?.dueAt);
 
@@ -576,72 +658,150 @@ export function EchoSidebar({
   };
 
   const renderProjectCard = (summary: ProjectCardSummary) => {
-    const showLine3 = summary.leadGoal !== null || summary.pulseSquares.length > 0;
+    const isSettled = summary.project.status === "archived";
+    const isHeld = !isSettled && summary.settleHoldReason !== null;
+    const isMutating = mutatingProjectId === summary.project.id;
+    const visibleLandedCount = Math.min(summary.landedTodayCount, MAX_LANDED_SQUARES);
+    const hasPulseRow = summary.pulseSquares.length > 0 || visibleLandedCount > 0;
+    const showLine3 = summary.leadGoal !== null || hasPulseRow;
     const isActiveRoute =
-      location.pathname === `/echo/projects/${summary.project.id}` ||
-      location.pathname.startsWith(`/echo/projects/${summary.project.id}/`);
+      shownPathname === `/echo/projects/${summary.project.id}` ||
+      shownPathname.startsWith(`/echo/projects/${summary.project.id}/`);
 
-    return (
+    const openProject = () => {
+      closeMobile();
+      setActiveProjectId(summary.project.id);
+      void navigate({
+        to: "/echo/projects/$projectId",
+        params: { projectId: summary.project.id },
+      });
+    };
+
+    const settleButton = (
       <button
-        key={summary.project.id}
         type="button"
-        data-active={isActiveRoute ? "true" : undefined}
-        onClick={() => {
-          closeMobile();
-          setActiveProjectId(summary.project.id);
-          void navigate({
-            to: "/echo/projects/$projectId",
-            params: { projectId: summary.project.id },
-          });
+        aria-disabled={isHeld || isMutating ? "true" : undefined}
+        onClick={(e) => {
+          e.stopPropagation();
+          if (isHeld || isMutating) return;
+          void handleSettleProject(summary.project);
         }}
         className={cn(
-          "flex w-full cursor-pointer flex-col rounded-lg px-2.5 py-2 text-left text-sidebar-foreground transition-colors focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring focus-visible:outline-none",
+          "hidden items-center gap-1 rounded px-1.5 py-0.5 text-2xs font-medium transition-colors [@media(hover:hover)]:group-hover/card:inline-flex [@media(hover:hover)]:group-focus-within/card:inline-flex",
+          isHeld
+            ? "cursor-not-allowed text-sidebar-muted-foreground/45"
+            : "cursor-pointer text-sidebar-muted-foreground hover:bg-sidebar-row-hover hover:text-sidebar-foreground",
+          isMutating && "opacity-50",
+        )}
+      >
+        <CheckIcon className="size-3 shrink-0" />
+        <span>Settle</span>
+      </button>
+    );
+
+    return (
+      <div
+        key={summary.project.id}
+        role="button"
+        tabIndex={0}
+        data-active={isActiveRoute ? "true" : undefined}
+        onClick={openProject}
+        onKeyDown={(e) => onCardKeyDown(e, openProject)}
+        className={cn(
+          "group/card relative flex w-full cursor-pointer flex-col rounded-lg px-2.5 py-2 text-left text-sidebar-foreground transition-colors focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring focus-visible:outline-none",
           isActiveRoute ? ACTIVE_CARD_CLASS : "hover:bg-sidebar-row-hover",
         )}
       >
-        {/* Line 1: monogram + repo summary + live status or age */}
+        {/* Line 1: monogram + repo summary + live status or age (swaps for Settle / Unsettle on hover) */}
         <div className="flex h-5 items-center gap-1.5 text-xs text-sidebar-muted-foreground">
           <ProjectMonogram
             name={summary.project.name}
             color={summary.project.color}
             size="sm"
+            {...(isSettled ? { className: "opacity-60" } : {})}
           />
           <span className="min-w-0 flex-1 truncate">{summary.repoSummary}</span>
-          {summary.workingCount > 0 ? (
-            <span className="inline-flex shrink-0 items-center gap-1 text-2xs font-medium text-info-foreground tabular-nums">
-              <Spinner size="xs" />
-              <span>{summary.workingCount} working</span>
-            </span>
-          ) : summary.failedCount > 0 ? (
-            <span className="inline-flex shrink-0 items-center gap-1 text-2xs font-medium text-destructive-foreground tabular-nums">
-              <AlertCircleIcon className="size-3 shrink-0" />
-              <span>{summary.failedCount} failed</span>
-            </span>
-          ) : summary.waitingCount > 0 ? (
-            <span className="shrink-0 text-2xs text-sidebar-muted-foreground tabular-nums">
-              {summary.waitingCount} waiting
+
+          {isSettled ? (
+            <span className="flex shrink-0 items-center">
+              <span className="hidden text-2xs text-sidebar-muted-foreground tabular-nums [@media(hover:hover)]:inline-flex [@media(hover:hover)]:group-hover/card:hidden [@media(hover:hover)]:group-focus-within/card:hidden">
+                {shortAge(summary.latestActivityAt)}
+              </span>
+              <button
+                type="button"
+                disabled={isMutating}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  void handleUnsettleProject(summary.project);
+                }}
+                className="inline-flex cursor-pointer items-center gap-1 rounded px-1.5 py-0.5 text-2xs font-medium text-sidebar-muted-foreground transition-colors hover:bg-sidebar-row-hover hover:text-sidebar-foreground [@media(hover:hover)]:hidden [@media(hover:hover)]:group-hover/card:inline-flex [@media(hover:hover)]:group-focus-within/card:inline-flex"
+              >
+                <RotateCcwIcon className="size-3 shrink-0" />
+                <span>Unsettle</span>
+              </button>
             </span>
           ) : (
-            <span className="shrink-0 text-2xs text-sidebar-muted-foreground tabular-nums">
-              {shortAge(summary.latestActivityAt)}
+            <span className="flex shrink-0 items-center">
+              <span className="inline-flex shrink-0 items-center [@media(hover:hover)]:group-hover/card:hidden [@media(hover:hover)]:group-focus-within/card:hidden">
+                {summary.workingCount > 0 ? (
+                  <span className="inline-flex items-center gap-1 text-2xs font-medium text-info-foreground tabular-nums">
+                    <Spinner size="xs" />
+                    <span>{summary.workingCount} working</span>
+                  </span>
+                ) : summary.failedCount > 0 ? (
+                  <span className="inline-flex items-center gap-1 text-2xs font-medium text-destructive-foreground tabular-nums">
+                    <AlertCircleIcon className="size-3 shrink-0" />
+                    <span>{summary.failedCount} failed</span>
+                  </span>
+                ) : summary.waitingCount > 0 ? (
+                  <span className="text-2xs text-sidebar-muted-foreground tabular-nums">
+                    {summary.waitingCount} waiting
+                  </span>
+                ) : (
+                  <span className="text-2xs text-sidebar-muted-foreground tabular-nums">
+                    {shortAge(summary.latestActivityAt)}
+                  </span>
+                )}
+              </span>
+
+              {isHeld && summary.settleHoldReason ? (
+                <SharedTooltipTrigger
+                  render={settleButton}
+                  label={summary.settleHoldReason}
+                  side="bottom"
+                />
+              ) : (
+                settleButton
+              )}
             </span>
           )}
         </div>
 
         {/* Line 2: project name + open action count pill */}
         <div className="mt-0.5 flex items-center gap-1.5">
-          <span className="min-w-0 flex-1 truncate text-sm leading-5 font-medium text-sidebar-foreground">
+          <span
+            className={cn(
+              "min-w-0 flex-1 truncate text-sm leading-5 font-medium",
+              isSettled ? "text-sidebar-muted-foreground" : "text-sidebar-foreground",
+            )}
+          >
             {summary.project.name}
           </span>
           {summary.openActionCount > 0 ? (
-            <span className="inline-flex shrink-0 items-center gap-0.5 rounded bg-warning/16 px-1.5 py-0.5 text-2xs leading-none font-semibold text-warning-foreground tabular-nums">
+            <SharedTooltipTrigger
+              render={
+                <span className="inline-flex shrink-0 items-center gap-0.5 rounded bg-warning/16 px-1.5 py-0.5 text-2xs leading-none font-semibold text-warning-foreground tabular-nums" />
+              }
+              label={`${summary.openActionCount} ${summary.openActionCount === 1 ? "waits" : "wait"} on you`}
+              side="bottom"
+            >
               <InboxIcon className="size-2.5 shrink-0" />
               <span>{summary.openActionCount}</span>
-            </span>
+            </SharedTooltipTrigger>
           ) : null}
         </div>
 
-        {/* Line 3 (optional): lead goal meter + static thread pulse squares */}
+        {/* Line 3 (optional): lead goal meter + colored thread pulse squares + landed-today squares */}
         {showLine3 ? (
           <div className="mt-1 flex h-4 items-center justify-between gap-2 text-xs text-sidebar-muted-foreground">
             {summary.leadGoal ? (
@@ -649,14 +809,15 @@ export function EchoSidebar({
                 render={
                   <span className="inline-flex min-w-0 items-center gap-1.5 text-2xs text-sidebar-muted-foreground tabular-nums" />
                 }
-                label={summary.leadGoal.title}
+                label={
+                  summary.leadGoal.closeMode === "standing"
+                    ? `${summary.leadGoal.title} · Kept true`
+                    : summary.leadGoal.title
+                }
                 side="bottom"
               >
                 {summary.leadGoal.closeMode === "standing" ? (
-                  <>
-                    <RefreshCwIcon className="size-2.5 shrink-0" />
-                    <span className="truncate">Kept true</span>
-                  </>
+                  <RefreshCwIcon className="size-3 shrink-0" />
                 ) : summary.leadGoalProgress ? (
                   <>
                     <GoalMeter
@@ -674,26 +835,65 @@ export function EchoSidebar({
               <span />
             )}
 
-            {summary.pulseSquares.length > 0 ? (
+            {hasPulseRow ? (
               <span
-                aria-label={`${summary.pulseSquares.length} active threads`}
-                className="flex shrink-0 items-center gap-[3px]"
+                aria-label={[
+                  summary.pulseSquares.length > 0
+                    ? `${summary.pulseSquares.length} open ${summary.pulseSquares.length === 1 ? "thread" : "threads"}`
+                    : null,
+                  summary.landedTodayCount > 0
+                    ? `${summary.landedTodayCount} landed today`
+                    : null,
+                ]
+                  .filter(Boolean)
+                  .join(", ")}
+                className={cn(
+                  "flex min-w-0 shrink-0 items-center gap-[3px] overflow-hidden",
+                  isSettled && "opacity-60",
+                )}
               >
                 {summary.pulseSquares.map((sq) => (
-                  <span
+                  <SharedTooltipTrigger
                     key={sq.key}
-                    title={`${sq.title} · ${pulseSquareToneLabel(sq.tone)}`}
-                    className={cn(
-                      "inline-block size-2 rounded-[2px]",
-                      pulseSquareToneClass(sq.tone),
-                    )}
+                    render={
+                      <span
+                        className={cn(
+                          "inline-block size-2 shrink-0 rounded-[2px]",
+                          pulseSquareToneClass(sq.tone),
+                        )}
+                      />
+                    }
+                    label={`${sq.title} · ${pulseSquareToneLabel(sq.tone)}`}
+                    side="bottom"
+                  />
+                ))}
+
+                {summary.pulseSquares.length > 0 && visibleLandedCount > 0 ? (
+                  <span
+                    aria-hidden="true"
+                    className="mx-0.5 h-2 w-px shrink-0 bg-sidebar-border"
+                  />
+                ) : null}
+
+                {Array.from({ length: visibleLandedCount }, (_, idx) => (
+                  <SharedTooltipTrigger
+                    key={`landed-${idx}`}
+                    render={
+                      <span className="inline-block size-2 shrink-0 rounded-[2px] bg-success" />
+                    }
+                    label={
+                      summary.landedTodayCount > MAX_LANDED_SQUARES
+                        ? `Landed today (${summary.landedTodayCount} total)`
+                        : "Landed today"
+                    }
+                    side="bottom"
                   />
                 ))}
               </span>
             ) : null}
           </div>
         ) : null}
-      </button>
+      </div>
     );
   };
 
@@ -709,7 +909,7 @@ export function EchoSidebar({
     const isManagedFullAccess =
       Boolean(managed?.managed) && thread.runtimeMode === "full-access";
     const visualStatus = threadVisualStatus(thread);
-    const isActiveRoute = location.pathname === `/${thread.environmentId}/${thread.id}`;
+    const isActiveRoute = shownPathname === `/${thread.environmentId}/${thread.id}`;
     const showEnvBadge = Boolean(env?.name) && state.environments.size > 1;
     const hasMeta = Boolean(thread.branch) || showEnvBadge || isManagedFullAccess;
 
@@ -802,37 +1002,59 @@ export function EchoSidebar({
     );
   };
 
-  // Loose threads on Home (active + optional idle); active/idle threads on Project scope
-  const homeLooseIdleList = showIdleSection ? threadBuckets.idle : [];
-  const homeLooseTotalCount = threadBuckets.active.length + homeLooseIdleList.length;
+  // Unified Home lists: active/idle/settled projects paired with loose (no-project) threads
+  const homeActiveCount = homeProjects.active.length + threadBuckets.active.length;
 
-  const idleList = activeProjectId === null ? homeLooseIdleList : threadBuckets.idle;
+  const homeIdleItems: ReadonlyArray<HomeListItem> = [
+    ...homeProjects.idle.map((summary): HomeListItem => ({ kind: "project", summary })),
+    ...threadBuckets.idle.map((thread): HomeListItem => ({ kind: "thread", thread })),
+  ];
+  const idleTotalCount =
+    activeProjectId === null ? homeIdleItems.length : threadBuckets.idle.length;
   const idleExpandedAll = isSearching || expandedIdleScopes.has(scopeKey);
-  const idleVisibleLimit = idleExpandedAll ? idleList.length : IDLE_INITIAL_CAP;
-  const idleHiddenCount = Math.max(0, idleList.length - idleVisibleLimit);
+  const idleVisibleLimit = idleExpandedAll ? idleTotalCount : IDLE_INITIAL_CAP;
+  const idleHiddenCount = Math.max(0, idleTotalCount - idleVisibleLimit);
 
   const snoozedTotalCount = snoozedActions.length + threadBuckets.snoozed.length;
 
-  const settledTotalCount = threadBuckets.settled.length;
+  const homeSettledItems: ReadonlyArray<HomeListItem> = [
+    ...homeProjects.settled.map((summary): HomeListItem => ({ kind: "project", summary })),
+    ...threadBuckets.settled.map((thread): HomeListItem => ({ kind: "thread", thread })),
+  ];
+  const settledTotalCount =
+    activeProjectId === null ? homeSettledItems.length : threadBuckets.settled.length;
   const settledExpandedAll = isSearching || expandedSettledScopes.has(scopeKey);
   const settledVisibleLimit = settledExpandedAll ? settledTotalCount : SETTLED_INITIAL_CAP;
   const settledHiddenCount = Math.max(0, settledTotalCount - settledVisibleLimit);
 
-  const effectiveProjectsOpen = isSearching || projectsOpen;
   const effectiveGoalsOpen = isSearching || goalsOpen;
   const effectiveThreadsOpen = isSearching || threadsOpen;
   const effectiveIdleOpen = isSearching || idleOpen;
   const effectiveSnoozedOpen = (isSearching && snoozedTotalCount > 0) || snoozedOpen;
   const effectiveSettledOpen = (isSearching && settledTotalCount > 0) || settledOpen;
 
+  const isHomeEmpty =
+    activeProjectId === null &&
+    !isSearching &&
+    homeProjects.active.length === 0 &&
+    homeProjects.idle.length === 0 &&
+    threadBuckets.active.length === 0 &&
+    threadBuckets.idle.length === 0 &&
+    openActions.length === 0;
+
   const totalVisibleMatches =
-    openActions.length +
-    (showSnoozedSection ? snoozedTotalCount : 0) +
-    projectGoals.length +
-    allProjectCards.length +
-    threadBuckets.active.length +
-    (showIdleSection ? threadBuckets.idle.length : 0) +
-    (showSettledSection ? settledTotalCount : 0);
+    activeProjectId === null
+      ? openActions.length +
+        homeActiveCount +
+        (showIdleSection ? homeIdleItems.length : 0) +
+        (showSnoozedSection ? snoozedTotalCount : 0) +
+        (showSettledSection ? homeSettledItems.length : 0)
+      : openActions.length +
+        projectGoals.length +
+        threadBuckets.active.length +
+        (showIdleSection ? threadBuckets.idle.length : 0) +
+        (showSnoozedSection ? snoozedTotalCount : 0) +
+        (showSettledSection ? threadBuckets.settled.length : 0);
 
   return (
     <div className="flex h-full min-h-0 flex-col text-sidebar-foreground">
@@ -988,7 +1210,13 @@ export function EchoSidebar({
                 <MenuGroupLabel>Sections</MenuGroupLabel>
                 <MenuItem
                   closeOnClick={false}
-                  onClick={() => setShowIdleSection((v) => !v)}
+                  onClick={() => {
+                    setShowIdleSection((prev) => {
+                      const next = !prev;
+                      if (next) setIdleOpen(true);
+                      return next;
+                    });
+                  }}
                 >
                   <CheckIcon
                     className={cn(
@@ -1069,14 +1297,29 @@ export function EchoSidebar({
             </section>
           ) : null}
 
-          {/* 4.2 HOME: Projects fold (always visible on Home when not searching; shows quiet "+ New project" when empty) */}
-          {activeProjectId === null && (!isSearching || allProjectCards.length > 0) ? (
-            <section aria-label="Projects" className="mt-1">
+          {/* 4.2 HOME: Calm empty state when no active/idle projects, loose threads, or open actions exist */}
+          {isHomeEmpty ? (
+            <div className="px-3 py-3">
+              <p className="text-xs leading-5 text-sidebar-muted-foreground">No projects yet.</p>
+              <button
+                type="button"
+                onClick={() => setCreateProjectOpen(true)}
+                className="mt-2 inline-flex cursor-pointer items-center gap-1.5 rounded-md border border-sidebar-border/80 bg-sidebar-row-hover/60 px-2.5 py-1.5 text-xs font-medium text-sidebar-foreground transition-colors hover:bg-sidebar-row-hover focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring focus-visible:outline-none"
+              >
+                <PlusIcon className="size-3.5 shrink-0 text-(--sidebar-icon-color)" />
+                <span>New project</span>
+              </button>
+            </div>
+          ) : null}
+
+          {/* 4.3 HOME: Unified Threads fold (active Echo projects + active loose threads; trailing + opens New project) */}
+          {activeProjectId === null && homeActiveCount > 0 ? (
+            <section aria-label="Threads" className="mt-1">
               <SectionFoldRow
-                label="Projects"
-                count={allProjectCards.length}
-                open={effectiveProjectsOpen}
-                onToggle={() => setProjectsOpen((v) => !v)}
+                label="Threads"
+                count={homeActiveCount}
+                open={effectiveThreadsOpen}
+                onToggle={() => setThreadsOpen((v) => !v)}
                 trailing={
                   <SharedTooltipTrigger
                     render={
@@ -1095,59 +1338,34 @@ export function EchoSidebar({
                 }
               />
 
-              {effectiveProjectsOpen ? (
-                allProjectCards.length === 0 ? (
-                  <div className="px-2 pt-0.5 pb-1">
-                    <button
-                      type="button"
-                      onClick={() => setCreateProjectOpen(true)}
-                      className="flex w-full cursor-pointer items-center gap-1.5 rounded-lg px-2.5 py-2 text-left text-xs text-sidebar-muted-foreground transition-colors hover:bg-sidebar-row-hover hover:text-sidebar-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring focus-visible:outline-none"
-                    >
-                      <PlusIcon className="size-3.5 shrink-0" />
-                      <span>New project</span>
-                    </button>
-                  </div>
-                ) : (
-                  <div className="space-y-0.5 px-2 pt-0.5 pb-1">
-                    {allProjectCards.map((summary) => renderProjectCard(summary))}
-                  </div>
-                )
+              {effectiveThreadsOpen ? (
+                <div className="space-y-0.5 px-2 pt-0.5 pb-1">
+                  {homeProjects.active.map((summary) => renderProjectCard(summary))}
+                  {threadBuckets.active.map((thread) => renderThreadCard(thread))}
+                </div>
               ) : null}
             </section>
           ) : null}
 
-          {/* 4.3 HOME: Loose Threads fold (active + idle loose threads, idle capped at 8) */}
-          {activeProjectId === null && homeLooseTotalCount > 0 ? (
-            <section aria-label="Threads" className="mt-1.5">
+          {/* 4.4 HOME: Unified Idle fold (idle Echo projects + idle loose threads, starts OPEN, capped at 8) */}
+          {activeProjectId === null && showIdleSection && homeIdleItems.length > 0 ? (
+            <section aria-label="Idle" className="mt-1.5">
               <SectionFoldRow
-                label="Threads"
-                count={homeLooseTotalCount}
-                open={effectiveThreadsOpen}
-                onToggle={() => setThreadsOpen((v) => !v)}
-                trailing={
-                  <SharedTooltipTrigger
-                    render={
-                      <button
-                        type="button"
-                        aria-label="New thread"
-                        onClick={startNewThread}
-                        className="inline-flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-md text-(--sidebar-icon-color) transition-colors hover:bg-sidebar-row-hover hover:text-sidebar-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring focus-visible:outline-none"
-                      />
-                    }
-                    label="New thread"
-                    side="bottom"
-                  >
-                    <PlusIcon className="size-3.5" />
-                  </SharedTooltipTrigger>
-                }
+                label="Idle"
+                count={homeIdleItems.length}
+                open={effectiveIdleOpen}
+                onToggle={() => setIdleOpen((v) => !v)}
               />
 
-              {effectiveThreadsOpen ? (
+              {effectiveIdleOpen ? (
                 <div className="space-y-0.5 px-2 pt-0.5 pb-1">
-                  {threadBuckets.active.map((thread) => renderThreadCard(thread))}
-                  {homeLooseIdleList
+                  {homeIdleItems
                     .slice(0, idleVisibleLimit)
-                    .map((thread) => renderThreadCard(thread))}
+                    .map((item) =>
+                      item.kind === "project"
+                        ? renderProjectCard(item.summary)
+                        : renderThreadCard(item.thread),
+                    )}
 
                   {idleHiddenCount > 0 ? (
                     <button
@@ -1217,7 +1435,7 @@ export function EchoSidebar({
                       const total = checks.length;
                       const goalActionCount = countOpenActionsForGoal(state, goal.id);
                       const isActiveGoal =
-                        location.pathname ===
+                        shownPathname ===
                         `/echo/projects/${activeProjectId}/goals/${goal.id}`;
                       const kindLabel = goal.loopEnabled
                         ? "Loop"
@@ -1379,7 +1597,7 @@ export function EchoSidebar({
             </section>
           ) : null}
 
-          {/* 4.8 Settled (enabled by default, starts CLOSED, hidden if 0) */}
+          {/* 4.8 Settled (archived projects + settled loose threads on Home; settled project threads inside a Project) */}
           {showSettledSection && settledTotalCount > 0 ? (
             <section aria-label="Settled" className="mt-1.5">
               <SectionFoldRow
@@ -1391,9 +1609,17 @@ export function EchoSidebar({
 
               {effectiveSettledOpen ? (
                 <div className="space-y-0.5 px-2 pt-0.5 pb-1">
-                  {threadBuckets.settled
-                    .slice(0, settledVisibleLimit)
-                    .map((thread) => renderThreadCard(thread, { muted: true }))}
+                  {activeProjectId === null
+                    ? homeSettledItems
+                        .slice(0, settledVisibleLimit)
+                        .map((item) =>
+                          item.kind === "project"
+                            ? renderProjectCard(item.summary)
+                            : renderThreadCard(item.thread, { muted: true }),
+                        )
+                    : threadBuckets.settled
+                        .slice(0, settledVisibleLimit)
+                        .map((thread) => renderThreadCard(thread, { muted: true }))}
 
                   {settledHiddenCount > 0 ? (
                     <button

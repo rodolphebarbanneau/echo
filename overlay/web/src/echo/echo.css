@@ -1,0 +1,14 @@
+/* Prevent DialogPanel's inner ScrollArea from inheriting rounded-2xl corners when sandwiched
+   between DialogHeader and/or DialogFooter, which otherwise clips a curved bite out of the
+   scrollbar thumb and content edges. */
+[data-slot="dialog-popup"]:has([data-slot="dialog-header"]) :has(> [data-slot="scroll-area-viewport"]),
+[data-slot="dialog-popup"]:has([data-slot="dialog-header"]) [data-slot="scroll-area-viewport"] {
+  border-top-left-radius: 0;
+  border-top-right-radius: 0;
+}
+
+[data-slot="dialog-popup"]:has([data-slot="dialog-footer"]) :has(> [data-slot="scroll-area-viewport"]),
+[data-slot="dialog-popup"]:has([data-slot="dialog-footer"]) [data-slot="scroll-area-viewport"] {
+  border-bottom-left-radius: 0;
+  border-bottom-right-radius: 0;
+}

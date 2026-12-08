@@ -1,8 +1,10 @@
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- pure path boundary unit test.
 import * as Path from "node:path";
 import { describe, expect, it } from "vite-plus/test";
-import type { ProviderInstanceId } from "@t3tools/contracts";
+import type { CommandId, ProviderInstanceId, ThreadId } from "@t3tools/contracts";
 import {
+  LOCKED_ORCHESTRATOR_RUNTIME_MODE,
+  enforceOrchestratorThreadRuntimeMode,
   isPathWithinRoot,
   parseUnifiedDiff,
   resolveModelSelectionFromProviders,
@@ -120,5 +122,62 @@ describe("EchoHostLive security & bridge helpers", () => {
     ]);
     expect(parsed.additions).toBe(2);
     expect(parsed.deletions).toBe(2);
+  });
+
+  it("pins drifted Master orchestrator threads back to runtimeMode='approval-required'", async () => {
+    expect(LOCKED_ORCHESTRATOR_RUNTIME_MODE).toBe("approval-required");
+
+    const dispatched: Array<{
+      readonly type: string;
+      readonly commandId: string;
+      readonly threadId: string;
+      readonly runtimeMode: string;
+    }> = [];
+
+    // Already locked -> no-op (no command dispatched)
+    const noopResult = await enforceOrchestratorThreadRuntimeMode({
+      threadId: "thr_orch_1" as ThreadId,
+      currentRuntimeMode: "approval-required",
+      createCommandId: async () => "cmd_unused" as CommandId,
+      dispatch: async (cmd) => {
+        dispatched.push(cmd);
+      },
+    });
+    expect(noopResult).toBe(false);
+    expect(dispatched).toHaveLength(0);
+
+    // Drifted to full-access, auto, or auto-accept-edits -> dispatches thread.runtime-mode.set
+    for (const driftedMode of ["full-access", "auto", "auto-accept-edits"] as const) {
+      const pinned = await enforceOrchestratorThreadRuntimeMode({
+        threadId: "thr_orch_1" as ThreadId,
+        currentRuntimeMode: driftedMode,
+        createCommandId: async () => `cmd_pin_${driftedMode}` as CommandId,
+        dispatch: async (cmd) => {
+          dispatched.push(cmd);
+        },
+      });
+      expect(pinned).toBe(true);
+    }
+
+    expect(dispatched).toEqual([
+      {
+        type: "thread.runtime-mode.set",
+        commandId: "cmd_pin_full-access",
+        threadId: "thr_orch_1",
+        runtimeMode: "approval-required",
+      },
+      {
+        type: "thread.runtime-mode.set",
+        commandId: "cmd_pin_auto",
+        threadId: "thr_orch_1",
+        runtimeMode: "approval-required",
+      },
+      {
+        type: "thread.runtime-mode.set",
+        commandId: "cmd_pin_auto-accept-edits",
+        threadId: "thr_orch_1",
+        runtimeMode: "approval-required",
+      },
+    ]);
   });
 });

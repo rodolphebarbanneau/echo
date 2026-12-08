@@ -3,6 +3,8 @@ import type {
   BoardSlug,
   BoardWidget,
   BoardWidgetId,
+  WidgetId,
+  WidgetRecord,
   WidgetSize,
   WidgetSlug,
 } from "@echo/contracts";
@@ -43,6 +45,41 @@ export function nextWidgetSize(current: WidgetSize): WidgetSize {
   if (current === "s") return "l";
   if (current === "l") return "xl";
   return "s";
+}
+
+export function stepWidgetSize(current: WidgetSize, delta: -1 | 1): WidgetSize {
+  const index = WIDGET_SIZE_ORDER.indexOf(current);
+  const nextIndex = Math.max(0, Math.min(WIDGET_SIZE_ORDER.length - 1, index + delta));
+  return WIDGET_SIZE_ORDER[nextIndex] ?? current;
+}
+
+export interface DraggedWidgetSizeResult {
+  readonly size: WidgetSize;
+  readonly rubberBandPx: number;
+}
+
+/**
+ * Maps a horizontal right-edge drag distance (`deltaX`) into one of the three widget sizes
+ * (`"s"`, `"l"`, `"xl"`) with soft rubber-banding past the smallest or largest size.
+ */
+export function computeDraggedWidgetSize(
+  startSize: WidgetSize,
+  deltaX: number,
+  stepPx: number,
+): DraggedWidgetSizeResult {
+  const safeStep = Math.max(96, Number.isFinite(stepPx) ? stepPx : 140);
+  const startIndex = Math.max(0, WIDGET_SIZE_ORDER.indexOf(startSize));
+  const lastIndex = WIDGET_SIZE_ORDER.length - 1;
+  const rawIndex = startIndex + Math.round(deltaX / safeStep);
+  const clampedIndex = Math.max(0, Math.min(lastIndex, rawIndex));
+  let rest = deltaX - (clampedIndex - startIndex) * safeStep;
+  if ((clampedIndex === 0 && rest < 0) || (clampedIndex === lastIndex && rest > 0)) {
+    rest = Math.sign(rest) * Math.min(14, Math.abs(rest) * 0.14);
+  }
+  return {
+    size: WIDGET_SIZE_ORDER[clampedIndex] ?? startSize,
+    rubberBandPx: Math.round(rest * 10) / 10,
+  };
 }
 
 export function isDefaultBoard(board: Board): boolean {
@@ -130,4 +167,31 @@ export function applyOptimisticWidgetOrder(
     }
   }
   return ordered;
+}
+
+export function hasWidgetOrderChanged(
+  beforeIds: ReadonlyArray<BoardWidgetId>,
+  afterIds: ReadonlyArray<BoardWidgetId>,
+): boolean {
+  if (beforeIds.length !== afterIds.length) return true;
+  for (let i = 0; i < beforeIds.length; i += 1) {
+    if (beforeIds[i] !== afterIds[i]) return true;
+  }
+  return false;
+}
+
+/**
+ * Filters a board's placements down to visible, ready widgets: hides explicitly hidden tiles
+ * and excludes custom widgets whose initial build is still in progress (`status === "building"`).
+ */
+export function filterVisibleBoardWidgets(
+  boardWidgets: ReadonlyArray<BoardWidget>,
+  widgetsById: ReadonlyMap<WidgetId, Pick<WidgetRecord, "status">>,
+): ReadonlyArray<BoardWidget> {
+  return boardWidgets.filter((bw) => {
+    if (bw.hidden) return false;
+    const widget = widgetsById.get(bw.widgetId);
+    if (widget?.status === "building") return false;
+    return true;
+  });
 }

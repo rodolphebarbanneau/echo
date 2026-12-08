@@ -199,6 +199,11 @@ export function EchoEnvironmentsSettings() {
       orchestratorThreadIds.add(project.orchestratorThreadId);
     }
   }
+  for (const widget of state.widgets.values()) {
+    if (widget.builderThreadId) {
+      orchestratorThreadIds.add(widget.builderThreadId);
+    }
+  }
 
   const threadCountByEnv = new Map<string, number>();
   for (const t of t3Threads) {

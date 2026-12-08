@@ -33,7 +33,7 @@ import { OrchestratorThreads } from "../engine/OrchestratorThreads.ts";
 import { ReviewLoop } from "../engine/ReviewLoop.ts";
 import { WakeDispatcher } from "../engine/WakeDispatcher.ts";
 import { FleetMirror } from "../fleet/FleetMirror.ts";
-import type { T3Gateway } from "../fleet/T3Gateway.ts";
+import type { GatewayThreadShell, T3Gateway } from "../fleet/T3Gateway.ts";
 import type { EchoAuthenticatedUser, EchoHost } from "../host/EchoHost.ts";
 import { EchoDatabase } from "../persistence/EchoDatabase.ts";
 import { EchoStore } from "../persistence/EchoStore.ts";
@@ -69,7 +69,14 @@ afterEach(() => {
 
 function createEngineFixture() {
   const tmpDir = Fs.mkdtempSync(Path.join(Os.tmpdir(), "echo-hardening-"));
+  let shells: Array<GatewayThreadShell> = [];
   const executedEffects: Array<EffectPayload> = [];
+  const wakeDispatches: Array<{
+    readonly orchestratorThreadId: ThreadId | null;
+    readonly workspacePath: string;
+    readonly title?: string;
+    readonly prompt: string;
+  }> = [];
   const modelSelectionUpdates: Array<{
     readonly threadId: ThreadId;
     readonly provider: string;
@@ -110,7 +117,11 @@ function createEngineFixture() {
       sessionId: "ws_1",
     }),
     revokeWorkerSession: async () => true,
-    pollShellDelta: async (envId) => ({ environmentId: envId, cursor: 1, threads: [] }),
+    pollShellDelta: async (envId) => ({
+      environmentId: envId,
+      cursor: 1,
+      threads: shells.filter((s) => s.environmentId === envId),
+    }),
     readThreadDigest: async (envId, threadId) => ({
       environmentId: envId,
       threadId,
@@ -148,10 +159,18 @@ function createEngineFixture() {
       executedEffects.push(effect);
       return { threadId: "thr_1" as ThreadId };
     },
-    sendMasterOrchestratorWake: async (input) => ({
-      threadId: input.orchestratorThreadId ?? ("thr_orch_1" as ThreadId),
-      runId: "run_1" as any,
-    }),
+    sendMasterOrchestratorWake: async (input) => {
+      wakeDispatches.push({
+        orchestratorThreadId: input.orchestratorThreadId,
+        workspacePath: input.workspacePath,
+        ...(input.title === undefined ? {} : { title: input.title }),
+        prompt: input.prompt,
+      });
+      return {
+        threadId: input.orchestratorThreadId ?? ("thr_orch_1" as ThreadId),
+        runId: "run_1" as any,
+      };
+    },
     askSideChat: async () => ({ answer: "ok", sideChatThreadId: null }),
   };
 
@@ -174,7 +193,18 @@ function createEngineFixture() {
     Fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
-  return { tmpDir, engine, executedEffects, modelSelectionUpdates, host, gateway };
+  return {
+    tmpDir,
+    engine,
+    executedEffects,
+    wakeDispatches,
+    modelSelectionUpdates,
+    host,
+    gateway,
+    setShells: (next: Array<GatewayThreadShell>) => {
+      shells = next;
+    },
+  };
 }
 
 describe("EchoEngine P0/P1 hardening & new RPCs", () => {
@@ -753,5 +783,258 @@ describe("EchoEngine P0/P1 hardening & new RPCs", () => {
     expect(recovered).not.toBeNull();
     expect(wakeSends).toBe(2);
     dispatcher.stop();
+  });
+
+  it("upgrades existing orchestrator workspaces on ensureOrchestratorWorkspace to disable bypass/auto modes and deny all host tools", async () => {
+    const { engine } = createEngineFixture();
+    await engine.start();
+
+    const homeBinding = await engine.orchestratorThreads.ensureOrchestratorWorkspace(null);
+    const settingsPath = Path.join(homeBinding.workspacePath, ".claude", "settings.local.json");
+
+    // Simulate an older/weakened settings.local.json from a previous version
+    Fs.writeFileSync(
+      settingsPath,
+      JSON.stringify({ permissions: { allow: ["mcp__echo__*"], deny: ["Bash(*)"] } }),
+      "utf8",
+    );
+
+    // Re-ensuring the workspace MUST rewrite settings.local.json & standing briefs in place
+    await engine.orchestratorThreads.ensureOrchestratorWorkspace(null);
+    const upgraded = JSON.parse(Fs.readFileSync(settingsPath, "utf8"));
+    expect(upgraded.enableAllProjectMcpServers).toBe(true);
+    expect(upgraded.permissions.disableBypassPermissionsMode).toBe("disable");
+    expect(upgraded.permissions.disableAutoMode).toBe("disable");
+    expect(upgraded.permissions.allow).toEqual(["mcp__echo__*"]);
+    expect(upgraded.permissions.deny).toEqual(
+      expect.arrayContaining([
+        "Bash(*)",
+        "Edit(*)",
+        "Write(*)",
+        "MultiEdit(*)",
+        "NotebookEdit(*)",
+        "WebFetch(*)",
+        "WebSearch(*)",
+        "Read(*)",
+        "Glob(*)",
+        "Grep(*)",
+        "LS(*)",
+        "Agent(*)",
+        "Task(*)",
+      ]),
+    );
+
+    for (const briefFile of ["CLAUDE.md", "AGENTS.md", "GEMINI.md"]) {
+      const brief = Fs.readFileSync(Path.join(homeBinding.workspacePath, briefFile), "utf8");
+      expect(brief).toContain("echo_build_widget");
+      expect(brief).not.toContain("echo_upsert_widget");
+    }
+
+    // Widget builder workspaces also receive locked settings.local.json + SDK briefs
+    const builderBinding = await engine.orchestratorThreads.ensureWidgetBuilderWorkspace(
+      "fip-radio" as WidgetSlug,
+      { title: "FIP Radio", targetBoardLabel: "Home · Board" },
+    );
+    const builderSettings = JSON.parse(
+      Fs.readFileSync(Path.join(builderBinding.workspacePath, ".claude", "settings.local.json"), "utf8"),
+    );
+    expect(builderSettings.enableAllProjectMcpServers).toBe(true);
+    expect(builderSettings.permissions.disableBypassPermissionsMode).toBe("disable");
+    expect(builderSettings.permissions.disableAutoMode).toBe("disable");
+    expect(builderSettings.permissions.allow).toEqual(["mcp__echo__*"]);
+    expect(builderSettings.permissions.deny).toEqual(expect.arrayContaining(["Bash(*)", "Edit(*)", "Write(*)"]));
+    for (const briefFile of ["CLAUDE.md", "AGENTS.md", "GEMINI.md"]) {
+      const brief = Fs.readFileSync(Path.join(builderBinding.workspacePath, briefFile), "utf8");
+      expect(brief).toContain("fip-radio");
+      expect(brief).toContain("echo_read_widget");
+      expect(brief).toContain("echo_upsert_widget");
+      expect(brief).toContain("echo_check_widget");
+      expect(brief).toContain("ui.audio");
+      expect(brief).toContain("completed: true");
+    }
+  });
+
+  it("runs widgetsStartBuild in a dedicated widget builder thread, blocks premature placement while building, and auto-places only on completion or capability approval", async () => {
+    const { engine, wakeDispatches, executedEffects, setShells } = createEngineFixture();
+    await engine.start();
+
+    // Ensure Home & Project orchestrator threads exist first so we can verify builderThreadId is distinct!
+    const homeOrch = (await engine.handleRpc(ADMIN_A, ECHO_RPC_METHODS.orchestratorEnsureThread, {
+      mutationId: "ensure_home_wb",
+      echoProjectId: null,
+    })) as { threadId: ThreadId };
+    const proj = (await engine.handleRpc(ADMIN_A, ECHO_RPC_METHODS.projectsCreate, {
+      mutationId: "proj_wb",
+      name: "Widget Build Proj",
+      color: "#6366f1",
+    })) as { id: EchoProjectId };
+    const projOrch = (await engine.handleRpc(ADMIN_A, ECHO_RPC_METHODS.orchestratorEnsureThread, {
+      mutationId: "ensure_proj_wb",
+      echoProjectId: proj.id,
+    })) as { threadId: ThreadId };
+
+    // 1. Start build via echo.widgets.startBuild targeting the Home board
+    const buildRes = (await engine.handleRpc(ADMIN_A, ECHO_RPC_METHODS.widgetsStartBuild, {
+      mutationId: "wb_start_1",
+      prompt: "Build me a FIP Radio live audio widget please",
+      targetBoardId: "board_home_default",
+    })) as { widget: WidgetRecord; environmentId: EnvironmentId; threadId: ThreadId };
+
+    expect(buildRes.widget.slug).toBe("fip-radio-live-audio");
+    expect(buildRes.widget.status).toBe("building");
+    expect(buildRes.widget.pendingBoardId).toBe("board_home_default");
+    expect(buildRes.widget.buildPrompt).toBe("Build me a FIP Radio live audio widget please");
+    expect(buildRes.widget.builderThreadId).toBe(buildRes.threadId);
+    expect(buildRes.threadId).not.toBe(homeOrch.threadId);
+    expect(buildRes.threadId).not.toBe(projOrch.threadId);
+
+    // Builder thread is tracked as an internal Echo thread (isolated from Actions) and received the prompt
+    expect(engine.orchestratorThreads.listOrchestratorThreadIds().has(buildRes.threadId)).toBe(true);
+    expect(wakeDispatches).toHaveLength(1);
+    expect(wakeDispatches[0]?.orchestratorThreadId).toBe(buildRes.threadId);
+    expect(wakeDispatches[0]?.prompt).toContain("fip-radio-live-audio");
+
+    // ensureBuilderThread returns the same dedicated threadId
+    const ensuredRes = (await engine.handleRpc(ADMIN_A, ECHO_RPC_METHODS.widgetsEnsureBuilderThread, {
+      mutationId: "wb_ensure_1",
+      slug: buildRes.widget.slug,
+    })) as { environmentId: EnvironmentId; threadId: ThreadId };
+    expect(ensuredRes.threadId).toBe(buildRes.threadId);
+
+    // Widget is NOT placed on any board yet
+    expect(
+      engine.store.getSnapshot().boardWidgets.some((bw) => bw.widgetId === buildRes.widget.id),
+    ).toBe(false);
+
+    // 2. Manual echo.boards.placeWidget is blocked with conflict while status === "building"!
+    await expect(
+      engine.handleRpc(ADMIN_A, ECHO_RPC_METHODS.boardsPlaceWidget, {
+        mutationId: "wb_place_early",
+        boardId: "board_home_default",
+        widgetId: buildRes.widget.id,
+        size: "l",
+      }),
+    ).rejects.toMatchObject({ code: "conflict" });
+
+    // 3. Dedicated widget builder token completes echo_upsert_widget -> auto-places onto targetBoardId & clears pendingBoardId!
+    const builderBinding = await engine.orchestratorThreads.ensureWidgetBuilderWorkspace(
+      buildRes.widget.slug as WidgetSlug,
+    );
+    const doneRes = (await engine.mcpServer.callTool(builderBinding, "echo_upsert_widget", {
+      slug: buildRes.widget.slug,
+      commitMessage: "Implement widget",
+      files: {
+        "widget.json": JSON.stringify({
+          schemaVersion: 1,
+          id: buildRes.widget.slug,
+          title: "FIP Radio",
+          icon: "radio",
+          sizes: ["s", "l"],
+          defaultSize: "l",
+          refreshSeconds: 60,
+          capabilities: {},
+        }),
+        "index.ts": `import { defineWidget, ui } from "@echo/widget-sdk"; export default defineWidget({ async read() { return {}; }, render() { return ui.empty("ok"); } });`,
+      },
+    })) as { completed: boolean; status: string; placedOnBoardId: string | null };
+    expect(doneRes.completed).toBe(true);
+    expect(doneRes.status).toBe("ok");
+    expect(doneRes.placedOnBoardId).toBe("board_home_default");
+    expect(engine.store.getWidget(buildRes.widget.id)?.pendingBoardId).toBeNull();
+    expect(
+      engine.store
+        .getSnapshot()
+        .boardWidgets.some(
+          (bw) => bw.boardId === "board_home_default" && bw.widgetId === buildRes.widget.id,
+        ),
+    ).toBe(true);
+
+    // 4. Widget needing capability approval stays off board until widgetsApproveCapabilities runs, then auto-places!
+    const httpBuild = (await engine.handleRpc(ADMIN_A, ECHO_RPC_METHODS.widgetsStartBuild, {
+      mutationId: "wb_start_http",
+      prompt: "Weather widget using http",
+      slug: "weather-http",
+      targetBoardId: "board_home_default",
+    })) as { widget: WidgetRecord };
+    const httpBinding = await engine.orchestratorThreads.ensureWidgetBuilderWorkspace(
+      "weather-http" as WidgetSlug,
+    );
+    const pendingApprovalRes = (await engine.mcpServer.callTool(httpBinding, "echo_upsert_widget", {
+      slug: "weather-http",
+      commitMessage: "Save http widget",
+      files: {
+        "widget.json": JSON.stringify({
+          schemaVersion: 1,
+          id: "weather-http",
+          title: "Weather",
+          icon: "cloud",
+          sizes: ["l"],
+          defaultSize: "l",
+          refreshSeconds: 60,
+          capabilities: { http: ["https://api.weather.example"] },
+        }),
+        "index.ts": `import { defineWidget, ui } from "@echo/widget-sdk"; export default defineWidget({ async read() { return {}; }, render() { return ui.empty("sunny"); } });`,
+      },
+    })) as { completed: boolean; status: string; placedOnBoardId: string | null; checkOk: boolean };
+    expect(pendingApprovalRes.completed).toBe(false);
+    expect(pendingApprovalRes.checkOk).toBe(true);
+    expect(pendingApprovalRes.status).toBe("needs_approval");
+    expect(pendingApprovalRes.placedOnBoardId).toBeNull();
+    expect(engine.store.getWidget(httpBuild.widget.id)?.pendingBoardId).toBe("board_home_default");
+    expect(
+      engine.store.getSnapshot().boardWidgets.some((bw) => bw.widgetId === httpBuild.widget.id),
+    ).toBe(false);
+
+    // User approves capabilities -> refreshes & auto-places onto pendingBoardId + clears pendingBoardId!
+    await engine.handleRpc(ADMIN_A, ECHO_RPC_METHODS.widgetsApproveCapabilities, {
+      mutationId: "wb_approve_http",
+      widgetId: httpBuild.widget.id,
+    });
+    expect(engine.store.getWidget(httpBuild.widget.id)?.status).toBe("ok");
+    expect(engine.store.getWidget(httpBuild.widget.id)?.pendingBoardId).toBeNull();
+    expect(
+      engine.store
+        .getSnapshot()
+        .boardWidgets.some(
+          (bw) => bw.boardId === "board_home_default" && bw.widgetId === httpBuild.widget.id,
+        ),
+    ).toBe(true);
+    expect(executedEffects).toHaveLength(0);
+
+    // 5. Host tool approval on a widget builder thread is auto-declined (with widget-builder guidance) and NEVER creates an Action!
+    const actionsBefore = engine.store.getSnapshot().actions.length;
+    setShells([
+      {
+        environmentId: "env_master" as EnvironmentId,
+        threadId: buildRes.threadId,
+        projectId: "t3proj_orch" as ProjectId,
+        title: "Widget · FIP Radio",
+        status: "waiting",
+        latestRunId: "run_wb_1" as any,
+        branch: null,
+        pendingRequests: [
+          {
+            requestId: "req_wb_bash",
+            source: "t3_request",
+            kind: "approval",
+            title: "Run bash command",
+            detail: "Attempted bash",
+            command: "ls",
+          },
+        ],
+        updatedAt: new Date().toISOString(),
+      },
+    ]);
+    await engine.mirror.pollEnvironment("env_master" as EnvironmentId);
+    await new Promise((r) => setTimeout(r, 15));
+    expect(engine.store.getSnapshot().actions.length).toBe(actionsBefore);
+    expect(executedEffects).toHaveLength(1);
+    expect(executedEffects[0]).toMatchObject({
+      kind: "answer_request",
+      threadId: buildRes.threadId,
+      requestId: "req_wb_bash",
+      decision: "reject",
+    });
+    expect((executedEffects[0] as { text?: string }).text).toContain("widget builder threads");
   });
 });

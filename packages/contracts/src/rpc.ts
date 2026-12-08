@@ -220,6 +220,8 @@ export const ECHO_RPC_METHODS = {
   boardsRemoveWidget: "echo.boards.removeWidget",
   widgetsListHistory: "echo.widgets.listHistory",
   widgetsReadFiles: "echo.widgets.readFiles",
+  widgetsStartBuild: "echo.widgets.startBuild",
+  widgetsEnsureBuilderThread: "echo.widgets.ensureBuilderThread",
   widgetsCreate: "echo.widgets.create",
   widgetsSaveFiles: "echo.widgets.saveFiles",
   widgetsCheck: "echo.widgets.check",
@@ -290,6 +292,8 @@ export const ECHO_RPC_REQUIRED_SCOPES: Record<EchoRpcMethod, AuthEnvironmentScop
   [ECHO_RPC_METHODS.boardsRemoveWidget]: AuthOrchestrationOperateScope,
   [ECHO_RPC_METHODS.widgetsListHistory]: AuthOrchestrationReadScope,
   [ECHO_RPC_METHODS.widgetsReadFiles]: AuthOrchestrationReadScope,
+  [ECHO_RPC_METHODS.widgetsStartBuild]: AuthOrchestrationOperateScope,
+  [ECHO_RPC_METHODS.widgetsEnsureBuilderThread]: AuthOrchestrationOperateScope,
   [ECHO_RPC_METHODS.widgetsCreate]: AuthOrchestrationOperateScope,
   [ECHO_RPC_METHODS.widgetsSaveFiles]: AuthOrchestrationOperateScope,
   [ECHO_RPC_METHODS.widgetsCheck]: AuthOrchestrationReadScope,
@@ -720,6 +724,31 @@ export const EchoRpcs = RpcGroup.make(
   Rpc.make(ECHO_RPC_METHODS.widgetsReadFiles, {
     payload: Schema.Struct({ slug: WidgetSlug }),
     success: Schema.Record(Schema.String, Schema.String),
+    error: EchoRpcError,
+  }),
+  Rpc.make(ECHO_RPC_METHODS.widgetsStartBuild, {
+    payload: Schema.Struct({
+      mutationId: ClientMutationId,
+      prompt: TrimmedNonEmptyString,
+      slug: Schema.optionalKey(WidgetSlug),
+      targetBoardId: Schema.optionalKey(Schema.NullOr(BoardId)),
+    }),
+    success: Schema.Struct({
+      widget: WidgetRecord,
+      environmentId: EnvironmentId,
+      threadId: ThreadId,
+    }),
+    error: EchoRpcError,
+  }),
+  Rpc.make(ECHO_RPC_METHODS.widgetsEnsureBuilderThread, {
+    payload: Schema.Struct({
+      mutationId: ClientMutationId,
+      slug: WidgetSlug,
+    }),
+    success: Schema.Struct({
+      environmentId: EnvironmentId,
+      threadId: ThreadId,
+    }),
     error: EchoRpcError,
   }),
   Rpc.make(ECHO_RPC_METHODS.widgetsCreate, {

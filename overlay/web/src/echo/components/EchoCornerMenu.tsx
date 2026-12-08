@@ -1,5 +1,5 @@
 import { selectFleetEnvironments } from "@echo/client-runtime/state/fleet";
-import { useNavigate, useRouter } from "@tanstack/react-router";
+import { useNavigate } from "@tanstack/react-router";
 import {
   AlertTriangleIcon,
   BlocksIcon,
@@ -16,21 +16,20 @@ import {
   Kbd,
   Menu,
   MenuGroup,
-  MenuGroupLabel,
   MenuItem,
   MenuPopup,
   MenuSeparator,
   MenuTrigger,
   cn,
 } from "../t3";
-import { EchoMark } from "./EchoBrand";
+import { EnvironmentAvatar } from "./EchoBrand";
 import { openEchoShortcutsDialog } from "./EchoGlobalShortcuts";
 
 /**
- * Far top-right Echo status & navigation corner menu.
- * Mounted once at the true outer top-right corner of the app window:
- * inside `OrchestratorPanel`'s header when docked open on desktop,
- * or inside `EchoPageHeader` / the thread-route top-right anchor otherwise.
+ * Far top-right account / workspace avatar menu.
+ * Renders a deterministic GitHub-style identicon seeded from the active Master environment
+ * alias/ID (ready to display a user's profile picture when hosted accounts/VPS environments
+ * are enabled). Mounted once at the true outer top-right corner of the app window.
  */
 export function EchoCornerMenu({
   onSidebar = false,
@@ -40,11 +39,16 @@ export function EchoCornerMenu({
   readonly className?: string;
 }) {
   const navigate = useNavigate();
-  const router = useRouter();
   const { state, status, retryConnection } = useEcho();
   const clearScope = useSidebarScopeStore((s) => s.clearScope);
 
   const environments = selectFleetEnvironments(state);
+  const masterEnv = environments.find((e) => e.role === "master") ?? environments[0] ?? null;
+  const accountLabel = masterEnv?.name ?? "Echo workspace";
+  const avatarSeed = masterEnv
+    ? `${masterEnv.environmentId}:${masterEnv.name}`
+    : "echo-workspace";
+
   const connectedCount = environments.filter((e) => e.status === "connected").length;
   const offlineCount = environments.length - connectedCount;
   const warningCount = environments.filter((e) => e.versionWarning).length;
@@ -58,19 +62,20 @@ export function EchoCornerMenu({
           <button
             type="button"
             aria-label="Settings and environments"
+            title={`${accountLabel} · Settings and environments`}
             className={cn(
-              "relative inline-flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-full border border-border bg-card text-foreground transition-colors [-webkit-app-region:no-drag] hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none",
+              "relative inline-flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-full text-foreground transition-shadow [-webkit-app-region:no-drag] hover:ring-2 hover:ring-ring/40 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none",
               className,
             )}
           />
         }
       >
-        <EchoMark size={14} />
+        <EnvironmentAvatar seed={avatarSeed} label={accountLabel} size={28} />
         {hasBad || hasWarn ? (
           <span
             aria-hidden="true"
             className={cn(
-              "absolute -top-0.5 -right-0.5 size-2.5 rounded-[3px] border-2",
+              "absolute -top-0.5 -right-0.5 size-2.5 rounded-full border-2",
               onSidebar ? "border-sidebar" : "border-background",
               hasBad ? "bg-destructive" : "bg-warning",
             )}
@@ -80,14 +85,35 @@ export function EchoCornerMenu({
 
       <MenuPopup align="end" sideOffset={6} className="w-60">
         <MenuGroup>
-          <MenuGroupLabel>
-            Echo ·{" "}
-            {status === "connected"
-              ? "Connected"
-              : status === "connecting"
-                ? "Syncing..."
-                : "Offline"}
-          </MenuGroupLabel>
+          <div
+            className="flex items-center gap-2.5 px-2 py-1.5"
+            title={masterEnv ? `${masterEnv.name} (${masterEnv.environmentId})` : accountLabel}
+          >
+            <EnvironmentAvatar seed={avatarSeed} label={accountLabel} size={28} />
+            <div className="min-w-0 flex-1">
+              <div className="truncate text-xs font-medium text-foreground">{accountLabel}</div>
+              <div className="flex items-center gap-1.5 text-[11px] text-muted-foreground">
+                <span
+                  aria-hidden="true"
+                  className={cn(
+                    "size-1.5 shrink-0 rounded-full",
+                    hasBad ? "bg-destructive" : hasWarn ? "bg-warning" : "bg-success",
+                  )}
+                />
+                <span className="truncate">
+                  {status === "connected"
+                    ? accountLabel.toLowerCase() === "master"
+                      ? masterEnv
+                        ? `Connected · ${masterEnv.environmentId.slice(0, 8)}`
+                        : "Connected"
+                      : "Connected · Master"
+                    : status === "connecting"
+                      ? "Syncing..."
+                      : "Offline"}
+                </span>
+              </div>
+            </div>
+          </div>
           {status === "unavailable" ? (
             <MenuItem onClick={() => void retryConnection()}>
               <RefreshCwIcon className="size-3.5 text-destructive-foreground" />
@@ -125,7 +151,7 @@ export function EchoCornerMenu({
             <span className="flex-1">Home Board</span>
             <Kbd>B</Kbd>
           </MenuItem>
-          <MenuItem onClick={() => void router.navigate({ href: "/echo/widgets" })}>
+          <MenuItem onClick={() => void navigate({ to: "/settings/widgets" })}>
             <BlocksIcon className="size-3.5" />
             <span className="flex-1">Widgets</span>
           </MenuItem>

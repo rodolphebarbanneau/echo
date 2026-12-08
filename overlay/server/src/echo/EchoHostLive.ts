@@ -164,6 +164,37 @@ export function isPathWithinRoot(root: string, relativePath: string): boolean {
   return !rel.startsWith("..") && !NodePath.isAbsolute(rel);
 }
 
+export const LOCKED_ORCHESTRATOR_RUNTIME_MODE = "approval-required" as const;
+
+/**
+ * Enforces Spec 5.3 / Control C1: every Echo Master orchestrator thread MUST stay locked
+ * to `runtimeMode: "approval-required"`. Dispatches `thread.runtime-mode.set` whenever an
+ * existing thread drifted to another mode (e.g. `full-access` or `auto`).
+ */
+export async function enforceOrchestratorThreadRuntimeMode(input: {
+  readonly threadId: T3ThreadId;
+  readonly currentRuntimeMode: string | undefined;
+  readonly createCommandId: () => Promise<CommandId>;
+  readonly dispatch: (command: {
+    readonly type: "thread.runtime-mode.set";
+    readonly commandId: CommandId;
+    readonly threadId: T3ThreadId;
+    readonly runtimeMode: typeof LOCKED_ORCHESTRATOR_RUNTIME_MODE;
+  }) => Promise<unknown>;
+}): Promise<boolean> {
+  if (input.currentRuntimeMode === LOCKED_ORCHESTRATOR_RUNTIME_MODE) {
+    return false;
+  }
+  const commandId = await input.createCommandId();
+  await input.dispatch({
+    type: "thread.runtime-mode.set",
+    commandId,
+    threadId: input.threadId,
+    runtimeMode: LOCKED_ORCHESTRATOR_RUNTIME_MODE,
+  });
+  return true;
+}
+
 export interface ProviderCandidate {
   readonly instanceId: ProviderInstanceId;
   readonly driver?: string;
@@ -872,6 +903,12 @@ export const makeEchoHostLive = Effect.gen(function* () {
             .pipe(Effect.orElseSucceed(() => null)),
         );
         if (existingRec && existingRec.thread.deletedAt === null) {
+          await enforceOrchestratorThreadRuntimeMode({
+            threadId: existingRec.thread.id,
+            currentRuntimeMode: existingRec.thread.runtimeMode,
+            createCommandId: async () => `cmd_echo_mode_${await newUuid()}` as CommandId,
+            dispatch: (command) => runPromise(orchestrator.dispatch(command)),
+          });
           return {
             threadId: input.existingThreadId,
             projectId: existingRec.thread.projectId as unknown as ProjectId,
@@ -894,7 +931,7 @@ export const makeEchoHostLive = Effect.gen(function* () {
           title: input.title.trim() || "Echo Orchestrator",
           titleRenamed: true,
           modelSelection,
-          runtimeMode: "approval-required",
+          runtimeMode: LOCKED_ORCHESTRATOR_RUNTIME_MODE,
           interactionMode: "default",
           branch: null,
           worktreePath: null,

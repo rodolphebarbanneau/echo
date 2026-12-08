@@ -6,7 +6,9 @@ import {
   ORCHESTRATOR_PANEL_OPEN_STORAGE_KEY,
   ORCHESTRATOR_PANEL_WIDTH_STORAGE_KEY,
   clampOrchestratorWidth,
+  getOrchestratorMaxWidth,
   isOrchestratorRouteAllowed,
+  isStandaloneOrchestratorRoute,
   readPersistedOrchestratorOpen,
   useOrchestratorPanelStore,
 } from "./orchestratorPanelStore";
@@ -90,13 +92,19 @@ describe("orchestratorPanelStore", () => {
     expect(readPersistedOrchestratorOpen()).toBe(false);
   });
 
-  it("clamps width strictly between 340px and 640px and supports resetWidth", () => {
+  it("clamps width dynamically to viewport space up to 1400px and supports resetWidth", () => {
     expect(ORCHESTRATOR_PANEL_MIN_WIDTH).toBe(340);
     expect(ORCHESTRATOR_PANEL_DEFAULT_WIDTH).toBe(380);
-    expect(ORCHESTRATOR_PANEL_MAX_WIDTH).toBe(640);
+    expect(ORCHESTRATOR_PANEL_MAX_WIDTH).toBe(1400);
+
+    // At 1440px viewport, max width is 1440 - 360 = 1080px
+    expect(getOrchestratorMaxWidth(1440)).toBe(1080);
+    expect(getOrchestratorMaxWidth(2560)).toBe(1400);
 
     expect(clampOrchestratorWidth(200)).toBe(340);
-    expect(clampOrchestratorWidth(900)).toBe(640);
+    expect(clampOrchestratorWidth(900)).toBe(900);
+    expect(clampOrchestratorWidth(1500)).toBe(1080);
+    expect(clampOrchestratorWidth(1500, 2560)).toBe(1400);
     expect(clampOrchestratorWidth(412.6)).toBe(413);
     expect(clampOrchestratorWidth(Number.NaN)).toBe(380);
 
@@ -104,8 +112,11 @@ describe("orchestratorPanelStore", () => {
     expect(useOrchestratorPanelStore.getState().widthPx).toBe(340);
     expect(window.localStorage.getItem(ORCHESTRATOR_PANEL_WIDTH_STORAGE_KEY)).toBe("340");
 
-    useOrchestratorPanelStore.getState().setWidthPx(780);
-    expect(useOrchestratorPanelStore.getState().widthPx).toBe(640);
+    useOrchestratorPanelStore.getState().setWidthPx(860);
+    expect(useOrchestratorPanelStore.getState().widthPx).toBe(860);
+
+    useOrchestratorPanelStore.getState().setWidthPx(1600);
+    expect(useOrchestratorPanelStore.getState().widthPx).toBe(1080);
 
     useOrchestratorPanelStore.getState().resetWidth();
     expect(useOrchestratorPanelStore.getState().widthPx).toBe(380);
@@ -167,9 +178,18 @@ describe("orchestratorPanelStore", () => {
     expect(isOrchestratorRouteAllowed("/env_master/thr_1")).toBe(true);
     expect(isOrchestratorRouteAllowed("/draft/draft_1")).toBe(true);
 
+    expect(isStandaloneOrchestratorRoute("/echo")).toBe(true);
+    expect(isStandaloneOrchestratorRoute("/echo/projects/proj_1")).toBe(true);
+    expect(isStandaloneOrchestratorRoute("/echo/actions/act_1")).toBe(true);
+    expect(isStandaloneOrchestratorRoute("/env_master/thr_1")).toBe(false);
+    expect(isStandaloneOrchestratorRoute("/draft/draft_1")).toBe(false);
+    expect(isStandaloneOrchestratorRoute("/settings/widgets")).toBe(false);
+
     expect(isOrchestratorRouteAllowed("/settings")).toBe(false);
     expect(isOrchestratorRouteAllowed("/settings/general")).toBe(false);
     expect(isOrchestratorRouteAllowed("/settings/connections")).toBe(false);
+    expect(isOrchestratorRouteAllowed("/settings/widgets")).toBe(false);
+    expect(isOrchestratorRouteAllowed("/settings/widgets/fip-radio")).toBe(false);
     expect(isOrchestratorRouteAllowed("/pair")).toBe(false);
     expect(isOrchestratorRouteAllowed("/pair/complete")).toBe(false);
     expect(isOrchestratorRouteAllowed("/connect")).toBe(false);

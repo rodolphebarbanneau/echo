@@ -3,7 +3,7 @@ import { selectBoardsForScope } from "@echo/client-runtime/state/boards";
 import { selectProjectGoals } from "@echo/client-runtime/state/goals";
 import { selectActiveProjects, selectProjectMembers } from "@echo/client-runtime/state/projects";
 import type { Board, EchoProject, EchoProjectId } from "@echo/contracts";
-import { useLocation, useNavigate, useRouter } from "@tanstack/react-router";
+import { useNavigate, useRouter } from "@tanstack/react-router";
 import {
   CheckIcon,
   ChevronsUpDownIcon,
@@ -22,6 +22,7 @@ import { useEcho } from "../EchoProvider";
 import { CreateGoalDialog } from "../components/CreateGoalDialog";
 import { CreateProjectDialog } from "../components/CreateProjectDialog";
 import { ProjectMonogram } from "../components/EchoBrand";
+import { useShownWorkspacePathname } from "../routes/EchoRouteView";
 import { EditProjectDialog } from "../components/EditProjectDialog";
 import { useSidebarScopeStore } from "../stores/sidebarScopeStore";
 import {
@@ -61,7 +62,7 @@ export function ProjectSwitcher({
   readonly onOpenCreateProject?: () => void;
 }) {
   const { state } = useEcho();
-  const location = useLocation();
+  const { pathname: shownPathname } = useShownWorkspacePathname();
   const navigate = useNavigate();
   const router = useRouter();
   const { isMobile, setOpenMobile } = useSidebarMobile();
@@ -128,13 +129,13 @@ export function ProjectSwitcher({
     : rows.filter((r) => r.openActionCount === 0);
 
   const isDefaultBoardRoute =
-    location.pathname === `/echo/projects/${activeProject.id}` ||
-    location.pathname === `/echo/projects/${activeProject.id}/board` ||
-    location.pathname === `/echo/projects/${activeProject.id}/board/`;
-  const isRulesRoute = location.pathname.startsWith(`/echo/projects/${activeProject.id}/rules`);
+    shownPathname === `/echo/projects/${activeProject.id}` ||
+    shownPathname === `/echo/projects/${activeProject.id}/board` ||
+    shownPathname === `/echo/projects/${activeProject.id}/board/`;
+  const isRulesRoute = shownPathname.startsWith(`/echo/projects/${activeProject.id}/rules`);
 
   const isProjectBoardActive = (board: Board, index: number): boolean => {
-    if (location.pathname === `/echo/projects/${activeProject.id}/boards/${board.slug}`) {
+    if (shownPathname === `/echo/projects/${activeProject.id}/boards/${board.slug}`) {
       return true;
     }
     return (board.slug === "board" || index === 0) && isDefaultBoardRoute;
