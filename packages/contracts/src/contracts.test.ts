@@ -3,6 +3,8 @@ import * as Schema from "effect/Schema";
 import {
   ECHO_RPC_METHODS,
   ECHO_RPC_REQUIRED_SCOPES,
+  EchoSnapshot,
+  OrchestratorProfile,
   SafeHttpUrl,
   WidgetManifest,
   capabilitiesRequireApproval,
@@ -59,5 +61,105 @@ describe("@echo/contracts schemas & policy helpers", () => {
       capabilities: { echoRead: true },
     });
     expect(manifest.id).toBe("build-health");
+  });
+
+  it("decodes EchoSnapshot with underscore built-in widget slugs, custom hyphen slugs, and OrchestratorProfile effort", () => {
+    const decodeProfile = Schema.decodeUnknownSync(OrchestratorProfile);
+    expect(
+      decodeProfile({ provider: "claudeAgent", model: "claude-sonnet-4-6", effort: "high" }),
+    ).toEqual({
+      provider: "claudeAgent",
+      model: "claude-sonnet-4-6",
+      effort: "high",
+    });
+
+    const decodeSnapshot = Schema.decodeUnknownSync(EchoSnapshot);
+    const decoded = decodeSnapshot({
+      revision: 3,
+      homeOrchestratorThreadId: null,
+      projects: [],
+      members: [],
+      policies: [
+        {
+          echoProjectId: "proj_1",
+          handleSmallThings: true,
+          reviewEnabled: true,
+          reviewMaxRounds: 3,
+          landingMode: "ask",
+          landingBranches: [],
+          protectedBranches: ["main"],
+          threadRuntimeMode: "auto-accept-edits",
+          machines: [],
+          orchestratorProfile: { provider: "codex", model: "gpt-5.4", effort: "medium" },
+          budgets: {
+            orchestratorRunsPerHour: 12,
+            orchestratorRunsPerDay: 100,
+            maxAutoFollowUpsWithoutProgress: 3,
+            maxToolCallsPerRun: 25,
+          },
+          updatedAt: "2026-01-01T00:00:00.000Z",
+        },
+      ],
+      rules: [],
+      goals: [],
+      checks: [],
+      links: [],
+      actions: [],
+      effects: [],
+      wakes: [],
+      environments: [],
+      devices: [],
+      deviceGrants: [],
+      managedThreads: [],
+      boards: [],
+      boardWidgets: [],
+      widgets: [
+        {
+          id: "wdg_builtin_usage_and_limits",
+          kind: "builtin",
+          slug: "usage_and_limits",
+          origin: "local",
+          status: "ok",
+          manifest: null,
+          manifestDigest: "m1",
+          codeDigest: "c1",
+          gitCommitSha: null,
+          updatedAt: "2026-01-01T00:00:00.000Z",
+        },
+        {
+          id: "wdg_builtin_by_project",
+          kind: "builtin",
+          slug: "by_project",
+          origin: "local",
+          status: "ok",
+          manifest: null,
+          manifestDigest: "m2",
+          codeDigest: "c2",
+          gitCommitSha: null,
+          updatedAt: "2026-01-01T00:00:00.000Z",
+        },
+        {
+          id: "wdg_custom_1",
+          kind: "custom",
+          slug: "deploy-health",
+          origin: "local",
+          status: "ok",
+          manifest: null,
+          manifestDigest: "m3",
+          codeDigest: "c3",
+          gitCommitSha: null,
+          updatedAt: "2026-01-01T00:00:00.000Z",
+        },
+      ],
+      widgetApprovals: [],
+      widgetSnapshots: [],
+      recentActivity: [],
+    });
+    expect(decoded.widgets.map((w) => w.slug)).toEqual([
+      "usage_and_limits",
+      "by_project",
+      "deploy-health",
+    ]);
+    expect(decoded.policies[0]?.orchestratorProfile.effort).toBe("medium");
   });
 });

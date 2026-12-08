@@ -24,7 +24,9 @@ export function TimelineBlock({
   readonly onNav: (action: WidgetNavAction) => void;
 }) {
   if (node.items.length === 0) {
-    return <p className="py-2 text-xs text-muted-foreground">No recent events.</p>;
+    return (
+      <p className="border-t border-border py-3 text-xs text-muted-foreground">No recent events.</p>
+    );
   }
 
   return (
@@ -33,7 +35,7 @@ export function TimelineBlock({
         const isLast = idx === node.items.length - 1;
         const row = (
           <div className="flex items-start gap-3 py-1.5 text-left">
-            <time className="w-14 shrink-0 pt-0.5 text-right text-xs text-muted-foreground tabular-nums">
+            <time className="w-16 shrink-0 truncate pt-0.5 text-right text-2xs text-muted-foreground tabular-nums">
               {item.time}
             </time>
             <div className="relative flex flex-col items-center self-stretch pt-1.5">
@@ -42,14 +44,11 @@ export function TimelineBlock({
                 className={cn("z-10 size-2 shrink-0 rounded-full", dotToneClass(item.tone))}
               />
               {!isLast ? (
-                <span
-                  aria-hidden="true"
-                  className="mt-1 w-px flex-1 bg-border/80"
-                />
+                <span aria-hidden="true" className="mt-1 w-px flex-1 bg-border" />
               ) : null}
             </div>
             <div className="min-w-0 flex-1 pb-1">
-              <p className="truncate text-[13px] leading-snug font-medium text-foreground">
+              <p className="truncate text-sm leading-snug font-medium text-foreground">
                 {item.title}
               </p>
               {item.subtitle ? (
@@ -64,7 +63,7 @@ export function TimelineBlock({
             {item.onPress ? (
               <button
                 type="button"
-                className="-mx-1.5 block w-[calc(100%+0.75rem)] cursor-pointer rounded-lg px-1.5 transition-colors hover:bg-accent/50 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+                className="-mx-1.5 block w-[calc(100%+0.75rem)] cursor-pointer rounded-lg px-1.5 transition-colors hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
                 onClick={() => onNav(item.onPress!)}
               >
                 {row}

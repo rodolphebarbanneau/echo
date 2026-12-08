@@ -1,4 +1,5 @@
 import * as Fs from "node:fs";
+import * as Os from "node:os";
 import * as Path from "node:path";
 import Process from "node:process";
 import { spawn, type ChildProcess } from "node:child_process";
@@ -6,7 +7,7 @@ import { resolveVpBinary } from "./overlay.ts";
 
 const REPO_ROOT = Path.resolve(import.meta.dirname, "..");
 const BUILD_DIR = Path.join(REPO_ROOT, ".build", "t3code");
-const DEV_ROOT = Path.join(REPO_ROOT, ".echo", "dev");
+const DEV_ROOT = Path.join(Os.homedir(), ".echo", "dev");
 
 /**
  * Starts a dedicated Master Echo server and an isolated stock Worker T3 Code server
@@ -26,6 +27,7 @@ function main(): void {
   Fs.mkdirSync(workerT3Home, { recursive: true });
 
   const vp = resolveVpBinary();
+  const useShellOnWindows = Process.platform === "win32" && !vp.toLowerCase().endsWith(".exe");
   const children: Array<ChildProcess> = [];
 
   const shutdown = () => {
@@ -61,6 +63,7 @@ function main(): void {
     {
       cwd: BUILD_DIR,
       stdio: "inherit",
+      shell: useShellOnWindows,
       env: {
         ...Process.env,
         ECHO_ENABLED: "0",
@@ -74,6 +77,7 @@ function main(): void {
   const master = spawn(vp, ["run", "dev", "--", "--home-dir", masterT3Home, "--no-seed"], {
     cwd: BUILD_DIR,
     stdio: "inherit",
+    shell: useShellOnWindows,
     env: {
       ...Process.env,
       ECHO_ENABLED: "1",

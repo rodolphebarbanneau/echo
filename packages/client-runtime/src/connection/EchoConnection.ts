@@ -18,6 +18,13 @@ export interface EchoTransport {
   ) => () => void;
 }
 
+const RETRY_BASE_MS = 1_000;
+const RETRY_MAX_MS = 5_000;
+
+function computeRetryDelayMs(attempt: number): number {
+  return Math.min(RETRY_MAX_MS, RETRY_BASE_MS * 2 ** Math.max(0, attempt));
+}
+
 export function createMutationId(): ClientMutationId {
   const raw =
     typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
@@ -51,7 +58,20 @@ export function createHttpEchoTransport(options?: {
       });
       if (!response.ok) {
         const text = await response.text().catch(() => response.statusText);
-        throw new Error(`Echo RPC ${method} failed (${response.status}): ${text}`);
+        let parsedReason: string | null = null;
+        try {
+          const parsed = JSON.parse(text) as {
+            readonly error?: { readonly reason?: unknown };
+          };
+          if (typeof parsed?.error?.reason === "string" && parsed.error.reason.trim().length > 0) {
+            parsedReason = parsed.error.reason.trim();
+          }
+        } catch {
+          // non-JSON error body; fall back to raw text
+        }
+        throw new Error(
+          parsedReason ?? `Echo RPC ${method} failed (${response.status}): ${text}`,
+        );
       }
       const envelope = (await response.json()) as {
         readonly ok: boolean;
@@ -69,17 +89,22 @@ export function createHttpEchoTransport(options?: {
       let retryTimer: ReturnType<typeof setTimeout> | null = null;
       let eventSource: EventSource | null = null;
       let currentSince = since;
+      let retryAttempt = 0;
 
       const connect = () => {
         if (closed) return;
-        const query = currentSince !== undefined && currentSince > 0 ? `?since=${currentSince}` : "";
+        const query = currentSince !== undefined && currentSince >= 0 ? `?since=${currentSince}` : "";
         const url = `${baseUrl}/api/echo/events${query}`;
         if (typeof EventSource === "undefined") {
           onError(new Error("EventSource unavailable in this runtime"));
           return;
         }
         eventSource = new EventSource(url, { withCredentials: true });
+        eventSource.onopen = () => {
+          retryAttempt = 0;
+        };
         eventSource.onmessage = (msg) => {
+          retryAttempt = 0;
           try {
             const event = JSON.parse(msg.data as string) as EchoSyncEvent;
             if (event.type === "snapshot") {
@@ -96,7 +121,13 @@ export function createHttpEchoTransport(options?: {
           eventSource?.close();
           eventSource = null;
           if (!closed) {
-            retryTimer = setTimeout(connect, 2_000);
+            onError(new Error("Echo live event stream disconnected; reconnecting..."));
+            const delayMs = computeRetryDelayMs(retryAttempt);
+            retryAttempt += 1;
+            retryTimer = setTimeout(() => {
+              retryTimer = null;
+              connect();
+            }, delayMs);
           }
         };
       };
@@ -105,7 +136,10 @@ export function createHttpEchoTransport(options?: {
 
       return () => {
         closed = true;
-        if (retryTimer !== null) clearTimeout(retryTimer);
+        if (retryTimer !== null) {
+          clearTimeout(retryTimer);
+          retryTimer = null;
+        }
         eventSource?.close();
         eventSource = null;
       };
@@ -118,6 +152,11 @@ export class EchoConnection {
   private readonly listeners = new Set<EchoStateListener>();
   private unsubscribeStream: (() => void) | null = null;
   private readonly transport: EchoTransport;
+  private retryTimer: ReturnType<typeof setTimeout> | null = null;
+  private retryAttempt = 0;
+  private active = false;
+  private inFlightConnect: Promise<void> | null = null;
+  private detachWindowListeners: (() => void) | null = null;
 
   constructor(transport: EchoTransport) {
     this.transport = transport;
@@ -142,34 +181,136 @@ export class EchoConnection {
     }
   }
 
-  async start(): Promise<void> {
-    this.setState({ ...this.state, status: "connecting", error: null });
-    try {
-      const hello = await this.transport.call<EchoHello>("echo.hello", {});
-      this.setState({ ...this.state, hello });
-      const snapshot = await this.transport.call<EchoSnapshot>("echo.sync.snapshot", {});
-      this.setState(applySyncEvent({ ...this.state, hello }, { type: "snapshot", snapshot }));
-
-      this.unsubscribeStream?.();
-      this.unsubscribeStream = this.transport.subscribe(
-        snapshot.revision,
-        (event) => {
-          this.setState(applySyncEvent(this.state, event));
-        },
-        (error) => {
-          this.setState({ ...this.state, error: error.message });
-        },
-      );
-    } catch (error) {
-      this.setState({
-        ...this.state,
-        status: "unavailable",
-        error: error instanceof Error ? error.message : String(error),
-      });
+  private clearRetryTimer(): void {
+    if (this.retryTimer !== null) {
+      clearTimeout(this.retryTimer);
+      this.retryTimer = null;
     }
   }
 
+  private scheduleRetry(): void {
+    if (!this.active) return;
+    this.clearRetryTimer();
+    const delayMs = computeRetryDelayMs(this.retryAttempt);
+    this.retryAttempt += 1;
+    this.retryTimer = setTimeout(() => {
+      this.retryTimer = null;
+      if (this.active) {
+        void this.connectOnce();
+      }
+    }, delayMs);
+  }
+
+  private attachWindowListeners(): void {
+    if (this.detachWindowListeners !== null || typeof window === "undefined") {
+      return;
+    }
+    const handleWake = () => {
+      if (
+        this.active &&
+        (this.state.status === "unavailable" || this.state.status === "disconnected")
+      ) {
+        this.retryNow();
+      }
+    };
+    const handleVisibility = () => {
+      if (typeof document === "undefined" || document.visibilityState === "visible") {
+        handleWake();
+      }
+    };
+
+    window.addEventListener("focus", handleWake);
+    window.addEventListener("online", handleWake);
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", handleVisibility);
+    }
+
+    this.detachWindowListeners = () => {
+      window.removeEventListener("focus", handleWake);
+      window.removeEventListener("online", handleWake);
+      if (typeof document !== "undefined") {
+        document.removeEventListener("visibilitychange", handleVisibility);
+      }
+    };
+  }
+
+  private connectOnce(): Promise<void> {
+    if (this.inFlightConnect !== null) {
+      return this.inFlightConnect;
+    }
+    this.clearRetryTimer();
+
+    const run = (async () => {
+      if (!this.active) return;
+      this.setState({ ...this.state, status: "connecting", error: null });
+      try {
+        const hello = await this.transport.call<EchoHello>("echo.hello", {});
+        if (!this.active) return;
+        this.setState({ ...this.state, hello });
+        const snapshot = await this.transport.call<EchoSnapshot>("echo.sync.snapshot", {});
+        if (!this.active) return;
+        this.retryAttempt = 0;
+        this.setState(applySyncEvent({ ...this.state, hello }, { type: "snapshot", snapshot }));
+
+        this.unsubscribeStream?.();
+        this.unsubscribeStream = this.transport.subscribe(
+          snapshot.revision,
+          (event) => {
+            if (!this.active) return;
+            const applied = applySyncEvent(this.state, event);
+            this.setState(applied.error !== null ? { ...applied, error: null } : applied);
+          },
+          (error) => {
+            if (!this.active) return;
+            this.setState({ ...this.state, error: error.message });
+          },
+        );
+      } catch (error) {
+        if (!this.active) return;
+        this.setState({
+          ...this.state,
+          status: "unavailable",
+          error: error instanceof Error ? error.message : String(error),
+        });
+        this.scheduleRetry();
+      }
+    })().finally(() => {
+      if (this.inFlightConnect === run) {
+        this.inFlightConnect = null;
+      }
+    });
+
+    this.inFlightConnect = run;
+    return run;
+  }
+
+  async start(): Promise<void> {
+    this.active = true;
+    this.attachWindowListeners();
+    return this.connectOnce();
+  }
+
+  /**
+   * Immediately retries connecting when disconnected or unavailable (e.g. right after `/pair` completes
+   * or when the browser tab regains focus/connectivity).
+   */
+  retryNow(): void {
+    if (this.state.status === "connected" || this.state.status === "connecting") {
+      return;
+    }
+    this.clearRetryTimer();
+    this.retryAttempt = 0;
+    this.active = true;
+    this.attachWindowListeners();
+    void this.connectOnce();
+  }
+
   stop(): void {
+    this.active = false;
+    this.clearRetryTimer();
+    this.retryAttempt = 0;
+    this.detachWindowListeners?.();
+    this.detachWindowListeners = null;
     this.unsubscribeStream?.();
     this.unsubscribeStream = null;
     this.setState({ ...this.state, status: "disconnected" });

@@ -37,15 +37,40 @@ export class OrchestratorThreads {
   constructor(host: EchoHost, store: EchoStore) {
     this.host = host;
     this.store = store;
+    this.homeThreadId = this.store.getHomeOrchestratorThreadId();
   }
 
   getHomeThreadId(): ThreadId | null {
+    if (this.homeThreadId === null) {
+      this.homeThreadId = this.store.getHomeOrchestratorThreadId();
+    }
     return this.homeThreadId;
   }
 
-  setHomeThreadId(threadId: ThreadId): void {
+  setHomeThreadId(threadId: ThreadId, actor = "system:orchestrator"): void {
     this.homeThreadId = threadId;
-    this.rotationState.set("home", { threadId, createdAtMs: Date.now(), turns: 0 });
+    const existing = this.rotationState.get("home");
+    if (!existing || existing.threadId !== threadId) {
+      this.rotationState.set("home", { threadId, createdAtMs: Date.now(), turns: 0 });
+    }
+    if (this.store.getHomeOrchestratorThreadId() !== threadId) {
+      this.store.setHomeOrchestratorThreadId(actor, threadId);
+    }
+  }
+
+  setThreadId(echoProjectId: EchoProjectId | null, threadId: ThreadId, actor = "system:orchestrator"): void {
+    if (echoProjectId === null) {
+      this.setHomeThreadId(threadId, actor);
+      return;
+    }
+    const existing = this.rotationState.get(echoProjectId);
+    if (!existing || existing.threadId !== threadId) {
+      this.rotationState.set(echoProjectId, { threadId, createdAtMs: Date.now(), turns: 0 });
+    }
+    const project = this.store.getProject(echoProjectId);
+    if (project && project.orchestratorThreadId !== threadId) {
+      this.store.updateProject(actor, echoProjectId, { orchestratorThreadId: threadId });
+    }
   }
 
   /** Resolves a bearer token sent to `/api/echo/mcp` into its locked project scope (I7). */
@@ -98,6 +123,7 @@ export class OrchestratorThreads {
       Path.join(claudeDir, "settings.local.json"),
       JSON.stringify(
         {
+          enableAllProjectMcpServers: true,
           permissions: {
             allow: ["mcp__echo__*"],
             deny: ["Bash(*)", "Edit(*)", "Write(*)", "MultiEdit(*)", "WebFetch(*)", "WebSearch(*)"],
@@ -142,7 +168,7 @@ export class OrchestratorThreads {
     const meta = this.rotationState.get(key);
     const storedId =
       echoProjectId === null
-        ? this.homeThreadId
+        ? this.getHomeThreadId()
         : (this.store.getProject(echoProjectId)?.orchestratorThreadId ?? null);
 
     if (!storedId) return null;
@@ -167,6 +193,9 @@ export class OrchestratorThreads {
     }
     if (echoProjectId === null) {
       this.homeThreadId = threadId;
+      if (this.store.getHomeOrchestratorThreadId() !== threadId) {
+        this.store.setHomeOrchestratorThreadId("system:orchestrator", threadId);
+      }
     } else {
       const project = this.store.getProject(echoProjectId);
       if (project && project.orchestratorThreadId !== threadId) {

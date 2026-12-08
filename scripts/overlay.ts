@@ -40,18 +40,22 @@ function runInherit(cmd: string, args: ReadonlyArray<string>, cwd: string): void
 }
 
 export function resolveVpBinary(): string {
+  const pathDirs = (Process.env.PATH ?? "")
+    .split(Path.delimiter)
+    .map((entry) => entry.trim())
+    .filter((entry) => entry.length > 0);
+
   const candidates =
     Process.platform === "win32"
       ? [
           Path.join(Process.env.LOCALAPPDATA ?? "", "vite-plus", "bin", "vp.exe"),
           Path.join(Process.env.USERPROFILE ?? "", ".vite-plus", "bin", "vp.exe"),
-          "vp.exe",
-          "vp",
+          ...pathDirs.flatMap((dir) => [Path.join(dir, "vp.exe"), Path.join(dir, "vp.cmd")]),
         ]
       : [
           Path.join(Process.env.HOME ?? "", ".vite-plus", "bin", "vp"),
           Path.join(Process.env.HOME ?? "", ".local", "bin", "vp"),
-          "vp",
+          ...pathDirs.map((dir) => Path.join(dir, "vp")),
         ];
   for (const candidate of candidates) {
     if (candidate.includes(Path.sep) && Fs.existsSync(candidate)) {
@@ -189,12 +193,34 @@ function applyPatches(buildDir: string, manifest: OverlayManifest): void {
   );
 }
 
+function isEchoExclusiveDir(targetRel: string): boolean {
+  const norm = targetRel.replace(/\\/g, "/");
+  return (
+    norm.startsWith("packages/echo-") ||
+    norm === "apps/server/src/echo" ||
+    norm === "apps/web/src/echo"
+  );
+}
+
+function pruneStaleFiles(src: string, dest: string): void {
+  if (!Fs.existsSync(dest) || !Fs.statSync(dest).isDirectory()) return;
+  const srcSet = new Set(collectFiles(src));
+  for (const rel of collectFiles(dest)) {
+    if (!srcSet.has(rel)) {
+      Fs.rmSync(Path.join(dest, rel), { force: true });
+    }
+  }
+}
+
 function applyCopies(buildDir: string, manifest: OverlayManifest): void {
   for (const copy of manifest.copies) {
     const src = Path.join(REPO_ROOT, copy.from);
     const dest = Path.join(buildDir, copy.to);
     if (!Fs.existsSync(src)) {
       throw new Error(`Overlay copy source missing: ${copy.from}`);
+    }
+    if (Fs.statSync(src).isDirectory() && isEchoExclusiveDir(copy.to)) {
+      pruneStaleFiles(src, dest);
     }
     copyRecursive(src, dest);
   }
@@ -257,6 +283,14 @@ function checkOverlay(buildDir: string, manifest: OverlayManifest): void {
       } else if (hashFile(s) !== hashFile(d)) {
         drifts.push(`Drifted file: ${Path.join(copy.from, rel)} <-> ${Path.join(copy.to, rel)}`);
       }
+    }
+  }
+  for (const relPatch of manifest.patches) {
+    const patchPath = Path.join(REPO_ROOT, relPatch);
+    try {
+      run("git", ["apply", "--reverse", "--check", "--whitespace=nowarn", patchPath], buildDir);
+    } catch {
+      drifts.push(`Patch not applied cleanly in build tree: ${relPatch}`);
     }
   }
   if (drifts.length > 0) {

@@ -1,5 +1,7 @@
-import type { WidgetNavAction, WidgetTone, WidgetUiNode } from "@echo/contracts";
+import type { WidgetNavAction, WidgetUiNode } from "@echo/contracts";
 import { useNavigate } from "@tanstack/react-router";
+import { AlertTriangleIcon, RefreshCwIcon } from "lucide-react";
+import { Component, type ErrorInfo, type ReactNode } from "react";
 import { useOrchestratorPanelStore } from "../stores/orchestratorPanelStore";
 import {
   Alert,
@@ -15,6 +17,11 @@ import {
   TableRow,
   cn,
 } from "../t3";
+import {
+  mapToneToAlertVariant,
+  mapToneToBadgeVariant,
+  parseSafeHttpUrl,
+} from "./WidgetBlockRenderer.logic";
 import { ChartBlock } from "./blocks/ChartBlock";
 import { KvBlock } from "./blocks/KvBlock";
 import { ListBlock } from "./blocks/ListBlock";
@@ -22,33 +29,61 @@ import { ProgressBlock } from "./blocks/ProgressBlock";
 import { StatBlock } from "./blocks/StatBlock";
 import { TimelineBlock } from "./blocks/TimelineBlock";
 
-function mapToneToAlert(tone: WidgetTone): "default" | "info" | "success" | "warning" | "error" {
-  switch (tone) {
-    case "ok":
-      return "success";
-    case "warn":
-      return "warning";
-    case "bad":
-      return "error";
-    case "run":
-      return "info";
-    default:
-      return "default";
-  }
+interface WidgetErrorBoundaryProps {
+  readonly resetKey: WidgetUiNode;
+  readonly onRefresh?: (() => void) | undefined;
+  readonly children: ReactNode;
 }
 
-function mapToneToBadge(tone: WidgetTone): "secondary" | "success" | "info" | "warning" | "error" {
-  switch (tone) {
-    case "ok":
-      return "success";
-    case "warn":
-      return "warning";
-    case "bad":
-      return "error";
-    case "run":
-      return "info";
-    default:
-      return "secondary";
+interface WidgetErrorBoundaryState {
+  readonly error: Error | null;
+}
+
+class WidgetErrorBoundary extends Component<WidgetErrorBoundaryProps, WidgetErrorBoundaryState> {
+  override state: WidgetErrorBoundaryState = { error: null };
+
+  static getDerivedStateFromError(error: Error): WidgetErrorBoundaryState {
+    return { error };
+  }
+
+  override componentDidCatch(_error: Error, _info: ErrorInfo): void {
+    // Error captured in boundary state for inline display without crashing the board.
+  }
+
+  override componentDidUpdate(prevProps: WidgetErrorBoundaryProps): void {
+    if (this.state.error !== null && prevProps.resetKey !== this.props.resetKey) {
+      this.setState({ error: null });
+    }
+  }
+
+  override render(): ReactNode {
+    if (this.state.error) {
+      return (
+        <Alert variant="error" size="compact">
+          <AlertTriangleIcon className="size-3.5" />
+          <AlertTitle>Widget failed to render</AlertTitle>
+          <AlertDescription className="space-y-2">
+            <p className="text-xs leading-snug">
+              {this.state.error.message || "Unexpected widget tree structure."}
+            </p>
+            <div className="flex items-center gap-1.5">
+              <Button
+                size="xs"
+                variant="outline"
+                onClick={() => {
+                  this.setState({ error: null });
+                  this.props.onRefresh?.();
+                }}
+              >
+                <RefreshCwIcon className="size-3" />
+                <span>Retry</span>
+              </Button>
+            </div>
+          </AlertDescription>
+        </Alert>
+      );
+    }
+    return this.props.children;
   }
 }
 
@@ -90,13 +125,9 @@ export function WidgetBlockRenderer({
         });
         break;
       case "open_url": {
-        try {
-          const parsed = new URL(action.url);
-          if (parsed.protocol === "https:" || parsed.protocol === "http:") {
-            window.open(parsed.href, "_blank", "noopener,noreferrer");
-          }
-        } catch {
-          // Reject malformed or non-HTTP URLs silently
+        const safeHref = parseSafeHttpUrl(action.url);
+        if (safeHref) {
+          window.open(safeHref, "_blank", "noopener,noreferrer");
         }
         break;
       }
@@ -109,7 +140,11 @@ export function WidgetBlockRenderer({
     }
   };
 
-  return <RenderNode node={node} onNav={handleNav} />;
+  return (
+    <WidgetErrorBoundary resetKey={node} onRefresh={onRefresh}>
+      <RenderNode node={node} onNav={handleNav} />
+    </WidgetErrorBoundary>
+  );
 }
 
 function RenderNode({
@@ -126,13 +161,19 @@ function RenderNode({
           className={cn(
             "flex min-w-0",
             node.direction === "horizontal"
-              ? "flex-row flex-wrap items-center"
+              ? "flex-row flex-wrap items-start"
               : "flex-col",
-            node.gap === "md" ? "gap-3.5" : "gap-2",
+            node.direction === "horizontal"
+              ? node.gap === "md"
+                ? "gap-x-6 gap-y-3"
+                : "gap-x-3.5 gap-y-2"
+              : node.gap === "md"
+                ? "gap-3.5"
+                : "gap-2",
           )}
         >
           {node.children.map((child, idx) => (
-            <RenderNode key={idx} node={child} onNav={onNav} />
+            <RenderNode key={`${child.type}-${idx}`} node={child} onNav={onNav} />
           ))}
         </div>
       );
@@ -150,13 +191,13 @@ function RenderNode({
       return <ChartBlock node={node} />;
     case "badge":
       return (
-        <Badge variant={mapToneToBadge(node.tone)} size="sm">
+        <Badge variant={mapToneToBadgeVariant(node.tone)} size="sm">
           {node.label}
         </Badge>
       );
     case "alert":
       return (
-        <Alert variant={mapToneToAlert(node.tone)} size="compact">
+        <Alert variant={mapToneToAlertVariant(node.tone)} size="compact">
           <AlertTitle>{node.title}</AlertTitle>
           {node.description ? <AlertDescription>{node.description}</AlertDescription> : null}
         </Alert>
@@ -178,37 +219,39 @@ function RenderNode({
       );
     case "table":
       return (
-        <Table>
-          <TableHeader>
-            <TableRow className="border-border/70 hover:bg-transparent">
-              {node.columns.map((c, idx) => (
-                <TableHead
-                  key={`${c}-${idx}`}
-                  className="h-8 px-2 first:pl-0 last:pr-0 text-xs font-medium text-muted-foreground"
-                >
-                  {c}
-                </TableHead>
-              ))}
-            </TableRow>
-          </TableHeader>
-          <TableBody>
-            {node.rows.map((row, rIdx) => (
-              <TableRow key={rIdx} className="border-border/70">
-                {row.map((cell, cIdx) => (
-                  <TableCell
-                    key={cIdx}
-                    className={cn(
-                      "px-2 py-2 first:pl-0 last:pr-0 text-[13px] tabular-nums",
-                      cIdx === 0 ? "font-medium text-foreground" : "text-muted-foreground",
-                    )}
+        <div className="w-full overflow-x-auto">
+          <Table>
+            <TableHeader>
+              <TableRow className="border-border hover:bg-transparent">
+                {node.columns.map((c, idx) => (
+                  <TableHead
+                    key={`${c}-${idx}`}
+                    className="h-8 px-2 text-xs font-medium whitespace-nowrap text-muted-foreground first:pl-0 last:pr-0"
                   >
-                    {cell}
-                  </TableCell>
+                    {c}
+                  </TableHead>
                 ))}
               </TableRow>
-            ))}
-          </TableBody>
-        </Table>
+            </TableHeader>
+            <TableBody>
+              {node.rows.map((row, rIdx) => (
+                <TableRow key={`row-${rIdx}-${row[0] ?? ""}`} className="border-border">
+                  {row.map((cell, cIdx) => (
+                    <TableCell
+                      key={`cell-${rIdx}-${cIdx}`}
+                      className={cn(
+                        "max-w-[220px] truncate px-2 py-2 text-sm tabular-nums first:pl-0 last:pr-0",
+                        cIdx === 0 ? "font-medium text-foreground" : "text-muted-foreground",
+                      )}
+                    >
+                      {cell}
+                    </TableCell>
+                  ))}
+                </TableRow>
+              ))}
+            </TableBody>
+          </Table>
+        </div>
       );
   }
 }

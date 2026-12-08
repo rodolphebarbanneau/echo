@@ -269,5 +269,43 @@ describe("ActionGate deterministic policy truth table", () => {
         ciGreen: true,
       }).verdict,
     ).toBe("allow");
+
+    // Protected branch MUST NEVER auto-merge even when listed in landingBranches with green CI & clean review!
+    const protectedMainMerge: EffectPayload = { ...effect, targetBranch: "main" };
+    const mainDecision = evaluateActionGate(
+      protectedMainMerge,
+      makePolicy({
+        landingMode: "merge",
+        landingBranches: ["main", "staging"],
+        protectedBranches: ["main", "master", "release/*"],
+      }),
+      {
+        budgetsRemaining: true,
+        managedThread: null,
+        reviewClean: true,
+        ciGreen: true,
+      },
+    );
+    expect(mainDecision.verdict).toBe("ask");
+    expect(mainDecision.reason).toMatch(/protected/i);
+
+    // Glob pattern in protectedBranches (release/*) also blocks merge_pr!
+    const protectedReleaseMerge: EffectPayload = { ...effect, targetBranch: "release/2026-04" };
+    const releaseDecision = evaluateActionGate(
+      protectedReleaseMerge,
+      makePolicy({
+        landingMode: "merge",
+        landingBranches: ["release/2026-04"],
+        protectedBranches: ["main", "release/*"],
+      }),
+      {
+        budgetsRemaining: true,
+        managedThread: null,
+        reviewClean: true,
+        ciGreen: true,
+      },
+    );
+    expect(releaseDecision.verdict).toBe("ask");
+    expect(releaseDecision.reason).toMatch(/protected/i);
   });
 });

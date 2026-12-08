@@ -1,11 +1,14 @@
 import type {
+  ActivityEntry,
   DerivedCheckActivity,
   EnvironmentId,
+  Goal,
   GoalCheck,
   IsoDateTime,
   ProjectId,
   VerifierConfig,
   VerifierKind,
+  WakeRecord,
 } from "@echo/contracts";
 
 export interface ThreadShellStatusLike {
@@ -33,20 +36,179 @@ export const LOOP_SCHEDULE_PRESETS: ReadonlyArray<LoopSchedulePreset> = [
   { label: "Weekdays 09:00", value: "0 9 * * 1-5" },
 ];
 
+interface CronFieldSpec {
+  readonly name: string;
+  readonly min: number;
+  readonly max: number;
+}
+
+const CRON_FIELD_SPECS: ReadonlyArray<CronFieldSpec> = [
+  { name: "minute", min: 0, max: 59 },
+  { name: "hour", min: 0, max: 23 },
+  { name: "day of month", min: 1, max: 31 },
+  { name: "month", min: 1, max: 12 },
+  { name: "day of week", min: 0, max: 7 },
+];
+
+const WEEKDAY_NAMES: Readonly<Record<number, string>> = {
+  0: "Sunday",
+  1: "Monday",
+  2: "Tuesday",
+  3: "Wednesday",
+  4: "Thursday",
+  5: "Friday",
+  6: "Saturday",
+  7: "Sunday",
+};
+
+function parseStrictInt(raw: string): number | null {
+  if (!/^\d+$/.test(raw)) return null;
+  const n = Number.parseInt(raw, 10);
+  return Number.isSafeInteger(n) ? n : null;
+}
+
+function validateCronField(field: string, spec: CronFieldSpec): string | null {
+  if (!field) return `Missing ${spec.name} field.`;
+  const parts = field.split(",");
+  for (const part of parts) {
+    if (!part) return `Invalid empty list entry in ${spec.name} field.`;
+    const slashParts = part.split("/");
+    if (slashParts.length > 2) {
+      return `Invalid step syntax "${part}" in ${spec.name} field.`;
+    }
+    const base = slashParts[0]!;
+    const stepRaw = slashParts[1];
+    if (stepRaw !== undefined) {
+      const step = parseStrictInt(stepRaw);
+      if (step === null || step <= 0) {
+        return `Step must be a positive integer in ${spec.name} field.`;
+      }
+    }
+
+    if (base === "*") continue;
+
+    if (base.includes("-")) {
+      const bounds = base.split("-");
+      if (bounds.length !== 2) {
+        return `Invalid range "${base}" in ${spec.name} field.`;
+      }
+      const start = parseStrictInt(bounds[0]!);
+      const end = parseStrictInt(bounds[1]!);
+      if (
+        start === null ||
+        end === null ||
+        start < spec.min ||
+        end > spec.max ||
+        start > end
+      ) {
+        return `Range "${base}" must be between ${spec.min} and ${spec.max} in ${spec.name} field.`;
+      }
+      continue;
+    }
+
+    const single = parseStrictInt(base);
+    if (single === null || single < spec.min || single > spec.max) {
+      return `Value "${base}" must be between ${spec.min} and ${spec.max} in ${spec.name} field.`;
+    }
+  }
+  return null;
+}
+
+function pad2(n: number): string {
+  return String(n).padStart(2, "0");
+}
+
+function describeValidCron(parts: ReadonlyArray<string>): string {
+  const [min, hour, dom, month, dow] = parts as [string, string, string, string, string];
+  const normalized = parts.join(" ");
+
+  const preset = LOOP_SCHEDULE_PRESETS.find((p) => p.value === normalized);
+  if (preset) return preset.label;
+
+  if (hour === "*" && dom === "*" && month === "*" && dow === "*") {
+    if (min === "*") return "Every minute";
+    if (min.startsWith("*/")) {
+      const step = parseStrictInt(min.slice(2));
+      if (step === 1) return "Every minute";
+      if (step !== null) return `Every ${step} minutes`;
+    }
+    const m = parseStrictInt(min);
+    if (m !== null) return m === 0 ? "Every hour" : `Every hour at :${pad2(m)}`;
+  }
+
+  if (hour.startsWith("*/") && dom === "*" && month === "*" && dow === "*") {
+    const hStep = parseStrictInt(hour.slice(2));
+    const m = parseStrictInt(min);
+    if (hStep !== null && m !== null) {
+      const unit = hStep === 1 ? "hour" : `${hStep} hours`;
+      return m === 0 ? `Every ${unit}` : `Every ${unit} at :${pad2(m)}`;
+    }
+  }
+
+  const mVal = parseStrictInt(min);
+  const hVal = parseStrictInt(hour);
+  if (mVal !== null && hVal !== null && dom === "*" && month === "*") {
+    const time = `${pad2(hVal)}:${pad2(mVal)}`;
+    if (dow === "*") return `Daily at ${time}`;
+    if (dow === "1-5") return `Weekdays at ${time}`;
+    if (dow === "0,6" || dow === "6,0") return `Weekends at ${time}`;
+    const dVal = parseStrictInt(dow);
+    if (dVal !== null && WEEKDAY_NAMES[dVal]) {
+      return `Every ${WEEKDAY_NAMES[dVal]} at ${time}`;
+    }
+  }
+
+  return `Cron: ${normalized}`;
+}
+
+export type CronValidationResult =
+  | { readonly ok: true; readonly normalized: string; readonly summary: string }
+  | { readonly ok: false; readonly error: string };
+
+/**
+ * Validates a standard 5-field cron expression (`min hour dom month dow`)
+ * and returns a human-readable schedule summary when valid.
+ */
+export function validateCronExpression(expr: string): CronValidationResult {
+  const trimmed = expr.trim();
+  if (!trimmed) {
+    return { ok: false, error: "Enter a 5-field cron expression (e.g. */30 * * * *)." };
+  }
+  const fields = trimmed.split(/\s+/);
+  if (fields.length !== 5) {
+    return {
+      ok: false,
+      error: `Expected 5 fields (minute hour day month weekday), found ${fields.length}.`,
+    };
+  }
+  for (let i = 0; i < 5; i++) {
+    const err = validateCronField(fields[i]!, CRON_FIELD_SPECS[i]!);
+    if (err) {
+      return { ok: false, error: err };
+    }
+  }
+  const normalized = fields.join(" ");
+  return {
+    ok: true,
+    normalized,
+    summary: describeValidCron(fields),
+  };
+}
+
 export function activityLabel(activity: DerivedCheckActivity): string {
   switch (activity) {
     case "met":
       return "Met";
     case "working":
-      return "Working";
+      return "Work under way";
     case "waiting_you":
-      return "Waiting on you";
+      return "Waits on you";
     case "finished_unproven":
       return "Finished, unproven";
     case "stopped":
       return "Stopped";
     case "open":
-      return "Open";
+      return "Not yet";
   }
 }
 
@@ -141,10 +303,10 @@ export function formatActivityBreakdown(
 
   const parts: Array<string> = [];
   if (waitingYou > 0) parts.push(`${waitingYou} waiting on you`);
-  if (working > 0) parts.push(`${working} working`);
+  if (working > 0) parts.push(`${working} under way`);
   if (stopped > 0) parts.push(`${stopped} stopped`);
   if (unproven > 0) parts.push(`${unproven} unproven`);
-  if (open > 0) parts.push(`${open} open`);
+  if (open > 0) parts.push(`${open} not yet`);
 
   return { label: parts.join(" · "), allMet: false };
 }
@@ -178,8 +340,11 @@ export function formatVerifierSummary(config: VerifierConfig): string | null {
 
 export function formatLoopScheduleLabel(schedule: string | null): string {
   if (!schedule || !schedule.trim()) return "On events only";
-  const preset = LOOP_SCHEDULE_PRESETS.find((p) => p.value === schedule.trim());
-  return preset ? preset.label : schedule.trim();
+  const trimmed = schedule.trim();
+  const preset = LOOP_SCHEDULE_PRESETS.find((p) => p.value === trimmed);
+  if (preset) return preset.label;
+  const validated = validateCronExpression(trimmed);
+  return validated.ok ? validated.summary : trimmed;
 }
 
 export function isoToDateInputValue(iso: string | null): string {
@@ -210,6 +375,174 @@ export function latestVerifiedTimestamp(checks: ReadonlyArray<GoalCheck>): strin
     }
   }
   return latest;
+}
+
+export interface GoalLoopRunEntry {
+  readonly id: string;
+  readonly at: IsoDateTime;
+  readonly text: string;
+  readonly tone?: "neutral" | "info" | "success" | "error";
+}
+
+function formatActivityEntryText(
+  entry: ActivityEntry,
+  checkById: ReadonlyMap<string, GoalCheck>,
+): string {
+  const check = checkById.get(entry.subjectId);
+  const checkSuffix = check ? `: "${check.text}"` : "";
+  switch (entry.verb) {
+    case "goal.created":
+      return "Goal created";
+    case "goal.updated":
+      return "Goal settings updated";
+    case "goal.achieved":
+      return "Goal marked as achieved";
+    case "goal.reopened":
+      return "Goal reopened";
+    case "goal.loop_triggered":
+      return "Loop run triggered";
+    case "check.created":
+      return `Added check${checkSuffix}`;
+    case "check.met":
+      return `Check met${checkSuffix}`;
+    case "check.unmet":
+      return `Marked unmet and held open${checkSuffix}`;
+    case "check.verified":
+      return `Verified check${checkSuffix}`;
+    case "check.updated":
+      return `Updated check${checkSuffix}`;
+    default: {
+      const detailSummary =
+        typeof entry.detail.reason === "string"
+          ? entry.detail.reason
+          : typeof entry.detail.proofText === "string"
+            ? entry.detail.proofText
+            : null;
+      const cleanVerb = entry.verb.replaceAll(".", " ").replaceAll("_", " ");
+      return detailSummary ? `${cleanVerb}: ${detailSummary}` : `${cleanVerb}${checkSuffix}`;
+    }
+  }
+}
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function containsIdentifierToken(haystack: string, id: string): boolean {
+  const trimmed = id.trim();
+  if (!trimmed) return false;
+  const pattern = new RegExp(`(?:^|[^a-z0-9_-])${escapeRegExp(trimmed)}(?:$|[^a-z0-9_-])`, "i");
+  return pattern.test(haystack);
+}
+
+function wakeMatchesGoal(
+  reason: string,
+  goal: Goal,
+  checks: ReadonlyArray<GoalCheck>,
+): boolean {
+  // When a wake names an explicit `goal "<title>"`, match strictly against that target goal
+  // so wakes for sibling goals in the same project never leak into this timeline.
+  const quotedGoalMatch = /\bgoal\s+"([^"]+)"/i.exec(reason);
+  if (quotedGoalMatch?.[1]) {
+    const quotedTarget = quotedGoalMatch[1].trim().toLowerCase();
+    return (
+      quotedTarget === goal.title.trim().toLowerCase() ||
+      quotedTarget === goal.id.trim().toLowerCase()
+    );
+  }
+
+  if (containsIdentifierToken(reason, goal.id)) {
+    return true;
+  }
+
+  return checks.some((check) => containsIdentifierToken(reason, check.id));
+}
+
+export function humanizeGoalWakeReason(reason: string): string {
+  const trimmed = reason.trim();
+  if (!trimmed) return "Loop run";
+
+  const unmetMatch = /\bhas\s+(\d+)\s+unmet\s+check(?:\(s\)|s)?\b/i.exec(trimmed);
+  const unmetCount = unmetMatch?.[1] ? Number.parseInt(unmetMatch[1], 10) : null;
+  const unmetSuffix =
+    unmetCount !== null && Number.isFinite(unmetCount)
+      ? ` · ${unmetCount} unmet ${unmetCount === 1 ? "check" : "checks"}`
+      : "";
+
+  if (/^(?:goal_loop[:_]manual(?:_trigger)?|manual_loop)\b/i.test(trimmed)) {
+    return `Manual loop run${unmetSuffix}`;
+  }
+  if (/^goal_loop[:_]schedule\b/i.test(trimmed)) {
+    return `Scheduled loop run${unmetSuffix}`;
+  }
+  if (/^goal_updated\b/i.test(trimmed)) {
+    return `Re-evaluated after goal update${unmetSuffix}`;
+  }
+  if (/^check_changed\b/i.test(trimmed)) {
+    return `Re-evaluated after check update${unmetSuffix}`;
+  }
+  if (/^goal_loop\b/i.test(trimmed)) {
+    return `Loop run${unmetSuffix}`;
+  }
+
+  // Strip raw snake_case machine prefixes like `thread_settled:id:` before displaying.
+  const stripped = trimmed
+    .replace(/^[a-z]+(?:_[a-z]+)+(?:[:][a-z0-9_-]+)*:\s*/i, "")
+    .trim();
+  if (!stripped) return `Loop run${unmetSuffix}`;
+  return stripped.charAt(0).toUpperCase() + stripped.slice(1);
+}
+
+/**
+ * Combines relevant orchestrator wakes and goal/check activity entries into a
+ * concise newest-first "What the loop did" timeline.
+ */
+export function deriveGoalLoopRuns(input: {
+  readonly goal: Goal;
+  readonly checks: ReadonlyArray<GoalCheck>;
+  readonly wakes: Iterable<WakeRecord>;
+  readonly recentActivity: ReadonlyArray<ActivityEntry>;
+  readonly limit?: number;
+}): ReadonlyArray<GoalLoopRunEntry> {
+  const { goal, checks, wakes, recentActivity, limit = 8 } = input;
+  const checkById = new Map<string, GoalCheck>(checks.map((c) => [c.id, c]));
+
+  const entries: Array<GoalLoopRunEntry> = [];
+
+  for (const wake of wakes) {
+    if (wake.echoProjectId !== goal.echoProjectId) continue;
+    if (!wakeMatchesGoal(wake.reason, goal, checks)) continue;
+
+    const tone: GoalLoopRunEntry["tone"] =
+      wake.status === "failed"
+        ? "error"
+        : wake.status === "settled"
+          ? "success"
+          : wake.status === "queued" || wake.status === "delivered"
+            ? "info"
+            : "neutral";
+
+    entries.push({
+      id: `wake:${wake.id}`,
+      at: wake.settledAt ?? wake.createdAt,
+      text: humanizeGoalWakeReason(wake.reason),
+      tone,
+    });
+  }
+
+  for (const act of recentActivity) {
+    if (act.subjectId !== goal.id && !checkById.has(act.subjectId)) continue;
+    entries.push({
+      id: `act:${act.id}`,
+      at: act.at,
+      text: formatActivityEntryText(act, checkById),
+      tone: act.verb === "check.met" || act.verb === "goal.achieved" ? "success" : "neutral",
+    });
+  }
+
+  return entries
+    .sort((a, b) => b.at.localeCompare(a.at))
+    .slice(0, limit);
 }
 
 export interface VerifierDraftInput {

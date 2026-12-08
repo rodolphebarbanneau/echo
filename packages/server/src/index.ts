@@ -4,7 +4,7 @@ export { ActionFactory } from "./engine/ActionFactory.ts";
 export { evaluateActionGate, type GateDecision, type GateFacts } from "./engine/ActionGate.ts";
 export { Budgets, type BudgetCheckResult } from "./engine/Budgets.ts";
 export { EffectExecutor, type EffectRequestResult } from "./engine/EffectExecutor.ts";
-export { GoalLoop } from "./engine/GoalLoop.ts";
+export { GoalLoop, matchesCron } from "./engine/GoalLoop.ts";
 export {
   OrchestratorThreads,
   type OrchestratorTokenBinding,
@@ -17,10 +17,12 @@ export {
   wrapUntrustedWorkerOutput,
 } from "./engine/WakePacket.ts";
 export { buildHomeOrchestratorBrief, buildProjectOrchestratorBrief } from "./engine/prompts.ts";
-export { EvidenceResolver } from "./evidence/EvidenceResolver.ts";
+export { EvidenceResolver, enforceEvidenceByteCap } from "./evidence/EvidenceResolver.ts";
 export {
   DEFAULT_DEVICE_WORKER_SCOPES,
   FleetEnrolment,
+  devicePairingLabel,
+  legacyDevicePairingLabel,
 } from "./fleet/FleetEnrolment.ts";
 export { FleetMirror, type FleetMirrorListener } from "./fleet/FleetMirror.ts";
 export type {
@@ -40,7 +42,15 @@ export {
   type McpJsonRpcResponse,
 } from "./mcp/EchoMcpServer.ts";
 export { EchoDatabase, EchoDatabaseVersionError } from "./persistence/EchoDatabase.ts";
-export { EchoStore, canonicalJson, newId, nowIso, sha256Hex } from "./persistence/EchoStore.ts";
+export {
+  BUILTIN_WIDGET_SLUGS,
+  EchoStore,
+  canonicalJson,
+  isBuiltinWidgetSlug,
+  newId,
+  nowIso,
+  sha256Hex,
+} from "./persistence/EchoStore.ts";
 export { ECHO_MIGRATIONS, LATEST_SCHEMA_VERSION, type EchoMigration } from "./persistence/migrations.ts";
 export {
   CheckVerifier,
@@ -48,15 +58,23 @@ export {
   type VerificationResult,
 } from "./proof/CheckVerifier.ts";
 export {
+  WIDGET_JSON_BUNDLE_FORMAT,
+  createWidgetJsonBundle,
   createWidgetZipBase64,
+  parseWidgetJsonBundle,
   parseWidgetZipBase64,
   previewWidgetFromGitUrl,
   validateBundleEntryPath,
   validateImportedFiles,
   type ImportedWidgetPreview,
+  type WidgetJsonBundlePayload,
 } from "./widgets/WidgetBundle.ts";
 export { WidgetRepository } from "./widgets/WidgetRepository.ts";
-export { WidgetRunner } from "./widgets/WidgetRunner.ts";
+export {
+  WidgetRunner,
+  type CreateWidgetInput,
+  type WidgetTemplate,
+} from "./widgets/WidgetRunner.ts";
 export {
   SubprocessWidgetSandbox,
   assertAllowedHttpUrl,

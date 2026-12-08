@@ -47,7 +47,7 @@ async function main(): Promise<void> {
     Process.execPath,
     [SERVER_BIN, "--host", "127.0.0.1", "--port", String(port), "--base-dir", baseDir, "--no-browser"],
     {
-      cwd: Path.join(REPO_ROOT, ".build", "t3code", "apps", "server"),
+      cwd: tmpDir,
       env: {
         ...Process.env,
         ECHO_HOME: echoHome,
@@ -134,6 +134,31 @@ async function main(): Promise<void> {
     assert(helloBody.ok && helloBody.result.apiVersion === 1, "Invalid echo.hello response");
     console.log(`[smoke] PASS: echo.hello succeeded (masterEnvironmentId=${helloBody.result.masterEnvironmentId}).`);
 
+    // 4b. Verify Master environment reports status === "connected" (not "retrying")
+    let masterConnected = false;
+    for (let i = 0; i < 12; i++) {
+      const snapRes = await fetch(`${baseUrl}/api/echo/rpc`, {
+        method: "POST",
+        headers: { "content-type": "application/json", cookie: cookieHeader },
+        body: JSON.stringify({ method: "echo.sync.snapshot", payload: {} }),
+      });
+      assert(snapRes.ok, `echo.sync.snapshot failed (${snapRes.status})`);
+      const snapBody = (await snapRes.json()) as {
+        ok: boolean;
+        result: { environments: Array<{ environmentId: string; role: string; status: string }> };
+      };
+      const masterEnv = snapBody.result.environments.find(
+        (e) => e.environmentId === helloBody.result.masterEnvironmentId,
+      );
+      if (masterEnv?.status === "connected") {
+        masterConnected = true;
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 300));
+    }
+    assert(masterConnected, "Master environment did not reach status === 'connected' within 3.6s!");
+    console.log("[smoke] PASS: Master environment reports live status='connected' (1/1 online).");
+
     const createProjRes = await fetch(`${baseUrl}/api/echo/rpc`, {
       method: "POST",
       headers: { "content-type": "application/json", cookie: cookieHeader },
@@ -185,12 +210,18 @@ async function main(): Promise<void> {
     });
     assert(mcpListRes.ok, `MCP tools/list failed (${mcpListRes.status})`);
     const mcpListBody = (await mcpListRes.json()) as {
-      result: { tools: Array<{ name: string }> };
+      result: { tools: Array<{ name: string; inputSchema?: { properties?: Record<string, unknown> } }> };
     };
     const toolNames = mcpListBody.result.tools.map((t) => t.name);
     assert(toolNames.includes("echo_get_context"), "MCP tools/list missing echo_get_context");
     assert(!toolNames.includes("echo_mark_check_met"), "I1 violation: echo_mark_check_met exposed!");
     assert(!toolNames.includes("echo_route"), "I7 violation: project token should not expose echo_route");
+    const createActionTool = mcpListBody.result.tools.find((t) => t.name === "echo_create_action");
+    assert(
+      createActionTool?.inputSchema?.properties &&
+        Object.keys(createActionTool.inputSchema.properties).length >= 3,
+      "MCP tools/list must advertise real JSON Schema properties (not empty {})",
+    );
 
     const forwardedMcp = await fetch(`${baseUrl}/api/echo/mcp`, {
       method: "POST",
@@ -202,12 +233,84 @@ async function main(): Promise<void> {
       body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list" }),
     });
     assert(forwardedMcp.status === 403, `Expected 403 for forwarded non-loopback MCP, got ${forwardedMcp.status}`);
-    console.log(`[smoke] PASS: Live /api/echo/mcp verified (${toolNames.length} project-scoped tools, loopback-only enforced).`);
+    console.log(`[smoke] PASS: Live /api/echo/mcp verified (${toolNames.length} project-scoped tools with JSON schemas, loopback-only enforced).`);
+
+    // 7. Verify custom TS widget creation, live sandbox run, and ZIP/JSON export
+    const rpcCall = async <T,>(method: string, payload: Record<string, unknown>): Promise<T> => {
+      const res = await fetch(`${baseUrl}/api/echo/rpc`, {
+        method: "POST",
+        headers: { "content-type": "application/json", cookie: cookieHeader },
+        body: JSON.stringify({ method, payload }),
+      });
+      const body = (await res.json()) as { ok: boolean; result?: T; error?: { reason?: string } };
+      assert(res.ok && body.ok, `${method} failed (${res.status}): ${body.error?.reason ?? "unknown"}`);
+      return body.result as T;
+    };
+
+    const createdWidget = await rpcCall<{ id: string; slug: string; status: string }>("echo.widgets.create", {
+      mutationId: "smoke_widget_1",
+      slug: "smoke-status",
+      title: "Smoke Status",
+      template: "status",
+      defaultSize: "l",
+    });
+    assert(createdWidget.slug === "smoke-status", "Widget creation returned wrong slug");
+    const widgetSnap = await rpcCall<{ tree: unknown; error: string | null }>("echo.widgets.refresh", {
+      mutationId: "smoke_widget_ref_1",
+      widgetId: createdWidget.id,
+      size: "l",
+    });
+    assert(widgetSnap.error === null && widgetSnap.tree !== null, `Custom TS widget failed to run: ${widgetSnap.error}`);
+    const exported = await rpcCall<{ fileName: string; zipBase64: string; bundleJson?: string }>(
+      "echo.widgets.export",
+      { slug: "smoke-status" },
+    );
+    assert(exported.zipBase64.length > 20 && Boolean(exported.bundleJson), "Widget export missing ZIP or JSON");
+    console.log("[smoke] PASS: Custom TypeScript widget created, sandbox-executed, and exported (ZIP + JSON).");
+
+    // 8. Verify device enrollment & revocation never revokes admin's own session
+    const enrolled = await rpcCall<{ device: { id: string }; credentials: Array<{ pairingUrl: string }> }>(
+      "echo.fleet.enrolDevice",
+      { mutationId: "smoke_enrol_1", label: "Smoke Phone" },
+    );
+    assert(enrolled.credentials.length >= 1, "Enrol device must issue at least Master pairing credential");
+    await rpcCall("echo.fleet.revokeDevice", {
+      mutationId: "smoke_revoke_1",
+      deviceId: enrolled.device.id,
+    });
+    const helloAfterRevoke = await rpcCall<{ apiVersion: number }>("echo.hello", {});
+    assert(helloAfterRevoke.apiVersion === 1, "Revoking enrolled device broke admin session!");
+    console.log("[smoke] PASS: Device enrollment + revocation preserves admin session.");
 
     console.log("\n[smoke] ALL LIVE MASTER SERVER SMOKE CHECKS PASSED!");
   } finally {
-    child.kill("SIGKILL");
-    await new Promise((r) => setTimeout(r, 250));
+    if (child.exitCode === null && !child.killed) {
+      const exitPromise = new Promise<void>((resolve) => {
+        child.once("exit", () => resolve());
+      });
+      try {
+        child.kill("SIGTERM");
+      } catch {
+        // ignore already-exited child
+      }
+      let forceTimer: ReturnType<typeof setTimeout> | null = null;
+      await Promise.race([
+        exitPromise,
+        new Promise<void>((resolve) => {
+          forceTimer = setTimeout(() => {
+            if (child.exitCode === null) {
+              try {
+                child.kill("SIGKILL");
+              } catch {
+                // ignore
+              }
+            }
+            resolve();
+          }, 3_000);
+        }),
+      ]);
+      if (forceTimer !== null) clearTimeout(forceTimer);
+    }
     try {
       Fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
     } catch {

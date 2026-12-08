@@ -1,9 +1,15 @@
 import * as Path from "node:path";
+import { AuthSettingsWriteScope } from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
 import {
+  DEFAULT_ORCHESTRATOR_PROFILE,
   ECHO_RPC_METHODS,
   ECHO_RPC_REQUIRED_SCOPES,
   EchoRpcError,
+  OrchestratorProfile,
+  ProjectPolicyPatch,
+  WidgetSize,
+  capabilitiesRequireApproval,
   type Action,
   type ActionId,
   type ActionResolution,
@@ -22,12 +28,10 @@ import {
   type IsoDateTime,
   type LearnedRuleId,
   type ProjectId,
-  type ProjectPolicyPatch,
   type ThreadId,
   type ThreadLinkId,
   type VerifierConfig,
   type WidgetId,
-  type WidgetSize,
   type WidgetSlug,
 } from "@echo/contracts";
 import { ActionFactory } from "../engine/ActionFactory.ts";
@@ -45,17 +49,23 @@ import { T3GatewayLive } from "../fleet/T3GatewayLive.ts";
 import type { EchoAuthenticatedUser, EchoHost } from "../host/EchoHost.ts";
 import { EchoMcpServer } from "../mcp/EchoMcpServer.ts";
 import { EchoDatabase } from "../persistence/EchoDatabase.ts";
-import { EchoStore, nowIso } from "../persistence/EchoStore.ts";
+import { EchoStore, isBuiltinWidgetSlug, newId, nowIso } from "../persistence/EchoStore.ts";
 import { CheckVerifier, computeCommandApprovalDigest } from "../proof/CheckVerifier.ts";
 import {
+  createWidgetJsonBundle,
   createWidgetZipBase64,
+  parseWidgetJsonBundle,
   parseWidgetZipBase64,
   previewWidgetFromGitUrl,
 } from "../widgets/WidgetBundle.ts";
 import { WidgetRepository } from "../widgets/WidgetRepository.ts";
-import { WidgetRunner } from "../widgets/WidgetRunner.ts";
+import { WidgetRunner, type WidgetTemplate } from "../widgets/WidgetRunner.ts";
 import { SubprocessWidgetSandbox, type WidgetSandbox } from "../widgets/WidgetSandbox.ts";
 import { ChangeFeed } from "./ChangeFeed.ts";
+
+const decodeOrchestratorProfile = Schema.decodeUnknownSync(OrchestratorProfile);
+const decodeProjectPolicyPatch = Schema.decodeUnknownSync(ProjectPolicyPatch);
+const decodeWidgetSize = Schema.decodeUnknownSync(WidgetSize);
 
 export interface EchoEngineOptions {
   readonly host: EchoHost;
@@ -73,6 +83,39 @@ export interface EchoMetrics {
   fleetEventsObserved: number;
   actionsCreated: number;
   wakesEnqueued: number;
+}
+
+function requireRpcString(payload: Record<string, unknown>, key: string): string {
+  const val = payload[key];
+  if (typeof val !== "string" || val.trim().length === 0) {
+    throw new EchoRpcError({
+      code: "invalid_input",
+      reason: `Missing or invalid required field "${key}".`,
+    });
+  }
+  return val.trim();
+}
+
+function formatResolutionForForwarding(action: Action, resolution: ActionResolution): string | null {
+  const parts: Array<string> = [];
+  if (resolution.optionId) {
+    const opt = action.options.find((o) => o.id === resolution.optionId);
+    parts.push(`Selected option: ${opt?.label ?? resolution.optionId}`);
+  }
+  if (resolution.note && resolution.note.trim().length > 0) {
+    parts.push(`User response: ${resolution.note.trim()}`);
+  }
+  if (resolution.answers && Object.keys(resolution.answers).length > 0) {
+    const formattedAnswers = Object.entries(resolution.answers)
+      .map(([k, v]) => `- ${k}: ${typeof v === "string" ? v : JSON.stringify(v)}`)
+      .join("\n");
+    parts.push(`Answers:\n${formattedAnswers}`);
+  }
+  if (resolution.sideChatNote && resolution.sideChatNote.trim().length > 0) {
+    parts.push(`Side-chat note: ${resolution.sideChatNote.trim()}`);
+  }
+  if (parts.length === 0) return null;
+  return `Response to Action "${action.ask}":\n${parts.join("\n")}`;
 }
 
 /**
@@ -179,6 +222,8 @@ export class EchoEngine {
     this.mcpServer = new EchoMcpServer({
       store: this.store,
       gateway: this.gateway,
+      mirror: this.mirror,
+      budgets: this.budgets,
       actionFactory: this.actionFactory,
       executor: this.executor,
       evidence: this.evidence,
@@ -194,7 +239,7 @@ export class EchoEngine {
     this.mirror.onEvent((event, thread) => {
       this.metrics.fleetEventsObserved += 1;
 
-      // Ignore events from Echo's own Master orchestrator threads except marking wakes settled!
+      // Handle events from Echo's own Master orchestrator threads
       const orchIds = this.orchestratorThreads.listOrchestratorThreadIds();
       if (
         event.environmentId === this.host.masterEnvironmentId &&
@@ -209,8 +254,61 @@ export class EchoEngine {
             matchingProject?.id ?? null,
             event.payload.status === "failed" ? "failed" : "settled",
           );
+        } else if (
+          event.type === "needs_input" &&
+          event.payload.kind === "approval" &&
+          typeof event.payload.requestId === "string"
+        ) {
+          // Spec 5.3: Master orchestrators NEVER get host tool approvals — auto-decline and log activity.
+          const requestId = event.payload.requestId;
+          const orchThreadId = event.threadId;
+          this.store.commit(
+            "system:orchestrator_guard",
+            "orchestrator.approval_auto_declined",
+            "thread",
+            orchThreadId,
+            {
+              environmentId: event.environmentId,
+              requestId,
+              title: event.payload.title ?? null,
+              command: event.payload.command ?? null,
+            },
+            () => undefined,
+          );
+          void this.gateway
+            .executeEffect(
+              {
+                kind: "answer_request",
+                environmentId: event.environmentId,
+                threadId: orchThreadId,
+                requestId,
+                source: "t3_request",
+                decision: "reject",
+                text: "Echo orchestrator threads are restricted to Echo MCP tools and cannot approve host tool prompts.",
+              },
+              `echo:orch-decline:${event.id}`,
+            )
+            .catch(() => {
+              // ignore transient decline delivery errors
+            });
         }
         return;
+      }
+
+      // Wake any snoozed Actions associated with this thread as soon as new thread activity arrives
+      if (event.threadId !== null) {
+        const snoozedForThread = this.store
+          .listActions({ status: "snoozed" })
+          .filter(
+            (a) => a.environmentId === event.environmentId && a.threadId === event.threadId,
+          );
+        for (const snoozedAction of snoozedForThread) {
+          this.store.updateAction(
+            "system:fleet_mirror",
+            { ...snoozedAction, status: "open", snoozedUntil: null },
+            "action.woken",
+          );
+        }
       }
 
       // 1. Deterministic Action creation / external resolution (never waits on LLM)
@@ -230,12 +328,29 @@ export class EchoEngine {
 
       if (event.type === "run_settled" && event.threadId) {
         const status = (event.payload.status as "completed" | "failed" | "cancelled") ?? "completed";
-        void this.reviewLoop.onThreadSettled({
-          environmentId: event.environmentId,
-          threadId: event.threadId,
-          projectId: thread.projectId,
-          status,
+        void this.reviewLoop
+          .onThreadSettled({
+            environmentId: event.environmentId,
+            threadId: event.threadId,
+            projectId: thread.projectId,
+            status,
+          })
+          .catch((err) => {
+            this.store.commit(
+              "system:review_loop",
+              "review_loop.error",
+              "thread",
+              event.threadId ?? "unknown",
+              { error: err instanceof Error ? err.message : String(err) },
+              () => undefined,
+            );
+          });
+
+        // Verify deterministic checks promptly on settle (never let rejection bubble unhandled)
+        void this.checkVerifier.verifyAllActive().catch(() => {
+          // per-check errors are already isolated inside CheckVerifier
         });
+
         if (projectId) {
           this.goalLoop.evaluateProjectGoals(projectId, `thread_settled:${event.threadId}`);
           this.wakeDispatcher.enqueueWake({
@@ -272,9 +387,11 @@ export class EchoEngine {
     this.wakeSnoozedActions();
 
     if (!this.disableBackgroundTimers) {
+      void this.mirror.pollAll();
       this.mirror.start(2_500);
       this.checkVerifier.start(5 * 60 * 1000);
-      this.goalLoop.start(5 * 60 * 1000);
+      this.goalLoop.start(30_000);
+      this.widgetRunner.startRefreshScheduler();
       this.snoozeTimer = setInterval(() => this.wakeSnoozedActions(), 30_000);
       this.snoozeTimer.unref?.();
       this.backupTimer = setInterval(
@@ -295,6 +412,7 @@ export class EchoEngine {
     this.mirror.stop();
     this.checkVerifier.stop();
     this.goalLoop.stop();
+    this.widgetRunner.stopRefreshScheduler();
     this.wakeDispatcher.stop();
     if (this.snoozeTimer) clearInterval(this.snoozeTimer);
     if (this.backupTimer) clearInterval(this.backupTimer);
@@ -339,12 +457,13 @@ export class EchoEngine {
         });
       }
 
+      const actor = `user:${user.sessionId}`;
       const mutationId =
         typeof payload.mutationId === "string" && payload.mutationId.length > 0
           ? payload.mutationId
           : null;
       if (mutationId) {
-        const cached = this.store.getCachedMutation<unknown>(mutationId);
+        const cached = this.store.getCachedMutation<unknown>(mutationId, method, actor);
         if (cached !== null) {
           return cached;
         }
@@ -352,17 +471,91 @@ export class EchoEngine {
 
       const result = await this.dispatchRpc(user, method, payload);
       if (mutationId) {
-        this.store.saveCachedMutation(mutationId, method, result);
+        this.store.saveCachedMutation(mutationId, method, actor, result);
       }
       return result;
     } catch (err) {
       this.metrics.rpcErrors += 1;
       if (Schema.is(EchoRpcError)(err)) throw err;
       throw new EchoRpcError({
-        code: "invalid_input",
+        code: "internal",
         reason: err instanceof Error ? err.message : String(err),
       });
     }
+  }
+
+  private async ensureOrchestratorThreadInternal(
+    actor: string,
+    echoProjectId: EchoProjectId | null,
+  ): Promise<{
+    readonly environmentId: EnvironmentId;
+    readonly threadId: ThreadId;
+    readonly workspacePath: string;
+    readonly title: string;
+    readonly provider: string;
+    readonly model: string;
+    readonly effort?: string;
+  }> {
+    let title = "Echo Home Orchestrator";
+    let existingThreadId: ThreadId | null = this.orchestratorThreads.getHomeThreadId();
+    const homeProfile = this.store.getHomeOrchestratorProfile();
+    let provider: string = homeProfile.provider ?? DEFAULT_ORCHESTRATOR_PROFILE.provider;
+    let model: string = homeProfile.model ?? DEFAULT_ORCHESTRATOR_PROFILE.model;
+    let effort: string | undefined = homeProfile.effort;
+
+    if (echoProjectId !== null) {
+      const project = this.store.getProject(echoProjectId);
+      if (!project) {
+        throw new EchoRpcError({ code: "not_found", reason: `Project not found: ${echoProjectId}` });
+      }
+      title = `Echo Orchestrator — ${project.name}`;
+      existingThreadId = project.orchestratorThreadId;
+      const policy = this.store.getPolicy(echoProjectId);
+      if (policy) {
+        provider = policy.orchestratorProfile.provider;
+        model = policy.orchestratorProfile.model;
+        effort = policy.orchestratorProfile.effort;
+      }
+    }
+
+    const binding = await this.orchestratorThreads.ensureOrchestratorWorkspace(echoProjectId);
+    let threadId: ThreadId;
+
+    if (this.host.ensureMasterOrchestratorThread) {
+      const ensured = await this.host.ensureMasterOrchestratorThread({
+        workspacePath: binding.workspacePath,
+        title,
+        existingThreadId,
+        provider,
+        model,
+        ...(effort === undefined ? {} : { effort }),
+      });
+      threadId = ensured.threadId;
+    } else if (this.gateway.ensureMasterOrchestratorThread) {
+      const ensured = await this.gateway.ensureMasterOrchestratorThread({
+        existingThreadId,
+        workspacePath: binding.workspacePath,
+        title,
+        provider,
+        model,
+        ...(effort === undefined ? {} : { effort }),
+      });
+      threadId = ensured.threadId;
+    } else {
+      threadId = existingThreadId ?? (newId("thr") as ThreadId);
+    }
+
+    this.orchestratorThreads.setThreadId(echoProjectId, threadId, actor);
+
+    return {
+      environmentId: this.host.masterEnvironmentId,
+      threadId,
+      workspacePath: binding.workspacePath,
+      title,
+      provider,
+      model,
+      ...(effort === undefined ? {} : { effort }),
+    };
   }
 
   private async dispatchRpc(
@@ -399,7 +592,13 @@ export class EchoEngine {
 
       // ── Actions ─────────────────────────────────────────────────────────────
       case ECHO_RPC_METHODS.actionsResolve: {
-        const actionId = payload.actionId as ActionId;
+        const actionId = requireRpcString(payload, "actionId") as ActionId;
+        if (!payload.resolution || typeof payload.resolution !== "object" || Array.isArray(payload.resolution)) {
+          throw new EchoRpcError({
+            code: "invalid_input",
+            reason: 'Missing or invalid required field "resolution".',
+          });
+        }
         const resolution = payload.resolution as ActionResolution;
         const saveRuleText =
           typeof payload.saveRuleText === "string" ? payload.saveRuleText.trim() : "";
@@ -408,27 +607,36 @@ export class EchoEngine {
         if (!action) {
           throw new EchoRpcError({ code: "not_found", reason: `Action not found: ${actionId}` });
         }
+        if (action.status !== "open" && action.status !== "snoozed") {
+          throw new EchoRpcError({
+            code: "conflict",
+            reason: `Action "${actionId}" is already ${action.status} and cannot be resolved again.`,
+          });
+        }
 
-        // Determine effect to execute (either option-specific effect, action's primary effect, or freeform reply)
         const selectedOption = resolution.optionId
           ? action.options.find((o) => o.id === resolution.optionId)
           : undefined;
         let effectToRun: EffectPayload | null = selectedOption?.effect ?? null;
         let expectedDigest: string | null = null;
 
-        if (!effectToRun && action.effect && (!resolution.optionId || resolution.optionId === "approve")) {
-          effectToRun = action.effect;
-          expectedDigest = action.payloadDigest;
-        }
-
-        // If user answered a t3_request / t3_workflow input with freeform note or wizard step answers
+        // If user answered a t3_request / t3_workflow input with freeform note or multi-question answers
+        // (and did not pick an option with its own effect), build `answer_request` carrying their input
+        // BEFORE falling back to a blank default `action.effect`.
+        const trimmedNote =
+          typeof resolution.note === "string" && resolution.note.trim().length > 0
+            ? resolution.note.trim()
+            : undefined;
+        const hasAnswers =
+          resolution.answers !== undefined && Object.keys(resolution.answers).length > 0;
         if (
           !effectToRun &&
+          action.kind === "input" &&
           (action.source === "t3_request" || action.source === "t3_workflow") &&
           action.environmentId &&
           action.threadId &&
           action.sourceRef &&
-          (resolution.note || resolution.answers)
+          (trimmedNote !== undefined || hasAnswers)
         ) {
           effectToRun = {
             kind: "answer_request",
@@ -436,9 +644,41 @@ export class EchoEngine {
             threadId: action.threadId,
             requestId: action.sourceRef,
             source: action.source,
-            ...(resolution.note ? { text: resolution.note } : {}),
-            ...(resolution.answers ? { answers: resolution.answers } : {}),
+            ...(trimmedNote !== undefined ? { text: trimmedNote } : {}),
+            ...(hasAnswers ? { answers: resolution.answers } : {}),
           };
+        }
+
+        if (!effectToRun && action.effect) {
+          if (action.kind === "approval") {
+            // SAFETY: On an approval Action, NEVER auto-execute `decision: "approve"` when the user
+            // only submitted a freeform note without explicitly selecting an approving option!
+            if (resolution.optionId === "approve") {
+              effectToRun = action.effect;
+              expectedDigest = action.payloadDigest;
+            }
+          } else if (!resolution.optionId || resolution.optionId === "approve") {
+            effectToRun = action.effect;
+            expectedDigest = action.payloadDigest;
+          }
+        }
+
+        // Execute primary effect FIRST and abort resolution if execution fails!
+        let executedOnThread = false;
+        if (effectToRun) {
+          const execRes = await this.executor.executeUserApprovedEffect({
+            actor,
+            action,
+            payload: effectToRun,
+            expectedDigest,
+          });
+          if (execRes.effect.status === "failed") {
+            throw new EchoRpcError({
+              code: "unavailable",
+              reason: execRes.error ?? "Failed to execute approved effect on T3 server.",
+            });
+          }
+          executedOnThread = true;
         }
 
         // Special handling: verifier-ready human check Action
@@ -457,21 +697,77 @@ export class EchoEngine {
           });
         }
 
-        if (effectToRun) {
-          await this.executor.executeUserApprovedEffect({
-            actor,
-            action,
-            payload: effectToRun,
-            expectedDigest,
-          });
+        // Special handling: proposed goal Action from echo_propose_goal
+        if (action.sourceRef?.startsWith("goal_proposal:")) {
+          const proposedGoalId = action.sourceRef.slice("goal_proposal:".length) as GoalId;
+          const proposedGoal = this.store.getGoal(proposedGoalId);
+          if (proposedGoal) {
+            if (resolution.optionId === "accept_goal") {
+              this.store.updateGoal(actor, proposedGoalId, { status: "active" });
+              for (const c of this.store.listChecksForGoal(proposedGoalId)) {
+                if (c.status === "proposed") {
+                  this.store.updateCheck(actor, "user", c.id, { status: "active" });
+                }
+              }
+            } else if (resolution.optionId === "dismiss_goal") {
+              // Clean up the paused proposed goal and its checks/links
+              this.store.deleteGoal(actor, proposedGoalId);
+            }
+          }
+        }
+
+        // For orchestrator/engine Actions resolved with freeform text, multi-step answers, or side-chat note:
+        // forward response to the managed thread (through EffectExecutor) if managed, AND wake the project orchestrator!
+        const hasRichUserResponse = Boolean(
+          (resolution.note && resolution.note.trim().length > 0) ||
+            (resolution.answers && Object.keys(resolution.answers).length > 0) ||
+            (resolution.sideChatNote && resolution.sideChatNote.trim().length > 0),
+        );
+        if (
+          (action.source === "orchestrator" || action.source === "engine") &&
+          hasRichUserResponse
+        ) {
+          const forwardedMessage = formatResolutionForForwarding(action, resolution);
+          if (forwardedMessage) {
+            if (!executedOnThread && action.environmentId && action.threadId) {
+              const managed = this.store.getManagedThread(action.environmentId, action.threadId);
+              if (managed && managed.managed) {
+                const fwdRes = await this.executor.executeUserApprovedEffect({
+                  actor,
+                  action,
+                  payload: {
+                    kind: "send_message",
+                    environmentId: action.environmentId,
+                    threadId: action.threadId,
+                    message: forwardedMessage,
+                  },
+                  expectedDigest: null,
+                });
+                if (fwdRes.effect.status === "failed") {
+                  throw new EchoRpcError({
+                    code: "unavailable",
+                    reason: fwdRes.error ?? "Failed to forward response to managed thread.",
+                  });
+                }
+              }
+            }
+            if (action.echoProjectId) {
+              this.wakeDispatcher.enqueueWake({
+                echoProjectId: action.echoProjectId,
+                reason: `User resolved Action "${action.ask}": ${forwardedMessage.slice(0, 240)}`,
+              });
+              this.metrics.wakesEnqueued += 1;
+            }
+          }
         }
 
         if (saveRuleText && action.echoProjectId) {
           this.store.addLearnedRule(actor, action.echoProjectId, saveRuleText, action.id);
         }
 
+        const latestAction = this.store.getAction(actionId) ?? action;
         const resolved: Action = {
-          ...action,
+          ...latestAction,
           status: "resolved",
           snoozedUntil: null,
           resolvedBy: "user",
@@ -485,20 +781,39 @@ export class EchoEngine {
       }
 
       case ECHO_RPC_METHODS.actionsSnooze: {
-        const action = this.requireAction(payload.actionId as ActionId);
+        const action = this.requireAction(requireRpcString(payload, "actionId") as ActionId);
+        if (action.status !== "open" && action.status !== "snoozed") {
+          throw new EchoRpcError({
+            code: "conflict",
+            reason: `Action "${action.id}" is ${action.status} and cannot be snoozed.`,
+          });
+        }
+        const snoozedUntil = requireRpcString(payload, "snoozedUntil") as IsoDateTime;
+        if (!Number.isFinite(Date.parse(snoozedUntil))) {
+          throw new EchoRpcError({
+            code: "invalid_input",
+            reason: `Invalid ISO timestamp for "snoozedUntil": ${snoozedUntil}`,
+          });
+        }
         return this.store.updateAction(
           actor,
           {
             ...action,
             status: "snoozed",
-            snoozedUntil: payload.snoozedUntil as IsoDateTime,
+            snoozedUntil,
           },
           "action.snoozed",
         );
       }
 
       case ECHO_RPC_METHODS.actionsWake: {
-        const action = this.requireAction(payload.actionId as ActionId);
+        const action = this.requireAction(requireRpcString(payload, "actionId") as ActionId);
+        if (action.status === "resolved" || action.status === "dismissed") {
+          throw new EchoRpcError({
+            code: "conflict",
+            reason: `Action "${action.id}" is ${action.status} and cannot be woken; reopen it instead.`,
+          });
+        }
         return this.store.updateAction(
           actor,
           { ...action, status: "open", snoozedUntil: null },
@@ -507,7 +822,13 @@ export class EchoEngine {
       }
 
       case ECHO_RPC_METHODS.actionsDismiss: {
-        const action = this.requireAction(payload.actionId as ActionId);
+        const action = this.requireAction(requireRpcString(payload, "actionId") as ActionId);
+        if (action.status !== "open" && action.status !== "snoozed") {
+          throw new EchoRpcError({
+            code: "conflict",
+            reason: `Action "${action.id}" is already ${action.status} and cannot be dismissed.`,
+          });
+        }
         return this.store.updateAction(
           actor,
           {
@@ -522,22 +843,23 @@ export class EchoEngine {
       }
 
       case ECHO_RPC_METHODS.actionsReopen: {
-        const action = this.requireAction(payload.actionId as ActionId);
-        if (
-          payload.sendUndoToThread === true &&
-          action.environmentId &&
-          action.threadId &&
-          action.undo?.instruction
-        ) {
-          await this.gateway.executeEffect(
-            {
-              kind: "send_message",
-              environmentId: action.environmentId,
-              threadId: action.threadId,
-              message: `Undo previous automated decision: ${action.undo.instruction}`,
-            },
-            `echo:undo:${action.id}:${Date.now()}`,
-          );
+        const action = this.requireAction(requireRpcString(payload, "actionId") as ActionId);
+        if (payload.sendUndoToThread === true && action.environmentId && action.threadId) {
+          const undoInstruction =
+            action.undo?.instruction ??
+            action.undo?.description ??
+            "Please revert or adjust the previous automated decision.";
+          const undoRes = await this.executor.executeUndoMessage({
+            actor,
+            action,
+            message: `Undo previous automated decision: ${undoInstruction}`,
+          });
+          if (undoRes.outcome === "refused") {
+            throw new EchoRpcError({
+              code: undoRes.effect.gateVerdict === "refuse" ? "gate_refused" : "unavailable",
+              reason: undoRes.error ?? "Failed to send undo follow-up to thread.",
+            });
+          }
         }
         return this.store.updateAction(
           actor,
@@ -554,8 +876,8 @@ export class EchoEngine {
       }
 
       case ECHO_RPC_METHODS.actionsAskFirst: {
-        const action = this.requireAction(payload.actionId as ActionId);
-        const question = String(payload.question);
+        const action = this.requireAction(requireRpcString(payload, "actionId") as ActionId);
+        const question = requireRpcString(payload, "question");
         if (action.environmentId && action.threadId) {
           return this.gateway.askSideChat({
             environmentId: action.environmentId,
@@ -564,30 +886,39 @@ export class EchoEngine {
           });
         }
         return {
-          answer: `Action context: ${action.ask}\n\n${action.summary}`,
+          answer: `Re: "${question}"\n\nAction context: ${action.ask}\n\n${action.summary}`,
           sideChatThreadId: null,
         };
       }
 
       // ── Goals, Checks & Links ───────────────────────────────────────────────
-      case ECHO_RPC_METHODS.goalsCreate:
+      case ECHO_RPC_METHODS.goalsCreate: {
+        const echoProjectId = requireRpcString(payload, "echoProjectId") as EchoProjectId;
+        this.requireProject(echoProjectId);
+        const title = requireRpcString(payload, "title");
         return this.store.createGoal({
           actor,
-          echoProjectId: payload.echoProjectId as EchoProjectId,
-          title: String(payload.title),
+          echoProjectId,
+          title,
           dueAt: (payload.dueAt as IsoDateTime | null | undefined) ?? null,
-          closeMode: (payload.closeMode as "all_checks" | "manual" | "standing" | undefined) ?? "all_checks",
+          closeMode:
+            (payload.closeMode as "all_checks" | "manual" | "standing" | undefined) ?? "all_checks",
           loopEnabled: Boolean(payload.loopEnabled),
           loopSchedule: (payload.loopSchedule as string | null | undefined) ?? null,
         });
+      }
 
       case ECHO_RPC_METHODS.goalsUpdate: {
-        const goal = this.store.updateGoal(actor, payload.goalId as GoalId, {
-          ...(payload.title === undefined ? {} : { title: String(payload.title) }),
+        const goalId = requireRpcString(payload, "goalId") as GoalId;
+        this.requireGoal(goalId);
+        const goal = this.store.updateGoal(actor, goalId, {
+          ...(payload.title === undefined ? {} : { title: requireRpcString(payload, "title") }),
           ...(payload.dueAt === undefined ? {} : { dueAt: payload.dueAt as IsoDateTime | null }),
           ...(payload.closeMode === undefined ? {} : { closeMode: payload.closeMode as any }),
           ...(payload.loopEnabled === undefined ? {} : { loopEnabled: Boolean(payload.loopEnabled) }),
-          ...(payload.loopSchedule === undefined ? {} : { loopSchedule: payload.loopSchedule as string | null }),
+          ...(payload.loopSchedule === undefined
+            ? {}
+            : { loopSchedule: payload.loopSchedule as string | null }),
           ...(payload.status === undefined ? {} : { status: payload.status as "active" | "paused" }),
         });
         if (goal.loopEnabled && goal.status === "active") {
@@ -596,41 +927,72 @@ export class EchoEngine {
         return goal;
       }
 
-      case ECHO_RPC_METHODS.goalsAchieve:
-        return this.store.updateGoal(actor, payload.goalId as GoalId, {
+      case ECHO_RPC_METHODS.goalsAchieve: {
+        const goalId = requireRpcString(payload, "goalId") as GoalId;
+        this.requireGoal(goalId);
+        return this.store.updateGoal(actor, goalId, {
           status: "achieved",
           achievedAt: nowIso(),
         });
+      }
 
-      case ECHO_RPC_METHODS.goalsReopen:
-        return this.store.updateGoal(actor, payload.goalId as GoalId, {
+      case ECHO_RPC_METHODS.goalsReopen: {
+        const goalId = requireRpcString(payload, "goalId") as GoalId;
+        this.requireGoal(goalId);
+        return this.store.updateGoal(actor, goalId, {
           status: "active",
           achievedAt: null,
         });
+      }
 
-      case ECHO_RPC_METHODS.checksCreate:
+      case ECHO_RPC_METHODS.goalsDelete: {
+        const goalId = requireRpcString(payload, "goalId") as GoalId;
+        return { removed: this.store.deleteGoal(actor, goalId) };
+      }
+
+      case ECHO_RPC_METHODS.goalsRunLoopNow: {
+        const goalId = requireRpcString(payload, "goalId") as GoalId;
+        this.requireGoal(goalId);
+        await this.checkVerifier.verifyChecksForGoal(goalId);
+        const res = this.goalLoop.runGoalNow(goalId);
+        if (res.triggered) {
+          this.metrics.wakesEnqueued += 1;
+        }
+        return res;
+      }
+
+      case ECHO_RPC_METHODS.checksCreate: {
+        const goalId = requireRpcString(payload, "goalId") as GoalId;
+        this.requireGoal(goalId);
+        const text = requireRpcString(payload, "text");
         return this.store.createCheck({
           actor,
-          goalId: payload.goalId as GoalId,
-          text: String(payload.text),
+          goalId,
+          text,
           status: "active",
-          decider: payload.decider as "echo" | "human",
-          verifierConfig: payload.verifierConfig as VerifierConfig,
+          decider: (payload.decider as "echo" | "human" | undefined) ?? "human",
+          verifierConfig:
+            (payload.verifierConfig as VerifierConfig | undefined) ?? { kind: "none" },
           expectedProof: (payload.expectedProof as string | null | undefined) ?? null,
         });
+      }
 
-      case ECHO_RPC_METHODS.checksAcceptProposal:
-        return this.store.updateCheck(actor, "user", payload.checkId as GoalCheckId, {
-          status: "active",
-        });
+      case ECHO_RPC_METHODS.checksAcceptProposal: {
+        const checkId = requireRpcString(payload, "checkId") as GoalCheckId;
+        this.requireCheck(checkId);
+        return this.store.updateCheck(actor, "user", checkId, { status: "active" });
+      }
 
-      case ECHO_RPC_METHODS.checksDismissProposal:
-        return this.store.updateCheck(actor, "user", payload.checkId as GoalCheckId, {
-          status: "removed",
-        });
+      case ECHO_RPC_METHODS.checksDismissProposal: {
+        const checkId = requireRpcString(payload, "checkId") as GoalCheckId;
+        this.requireCheck(checkId);
+        return this.store.updateCheck(actor, "user", checkId, { status: "removed" });
+      }
 
-      case ECHO_RPC_METHODS.checksMarkMet:
-        return this.store.updateCheck(actor, "user", payload.checkId as GoalCheckId, {
+      case ECHO_RPC_METHODS.checksMarkMet: {
+        const checkId = requireRpcString(payload, "checkId") as GoalCheckId;
+        this.requireCheck(checkId);
+        return this.store.updateCheck(actor, "user", checkId, {
           met: true,
           heldOpen: false,
           proofKind: "attestation",
@@ -641,10 +1003,13 @@ export class EchoEngine {
           proofBy: user.subject,
           proofAt: nowIso(),
         });
+      }
 
-      case ECHO_RPC_METHODS.checksMarkUnmet:
+      case ECHO_RPC_METHODS.checksMarkUnmet: {
         // Invariant I3: "Not met after all" sets met=false AND heldOpen=true!
-        return this.store.updateCheck(actor, "user", payload.checkId as GoalCheckId, {
+        const checkId = requireRpcString(payload, "checkId") as GoalCheckId;
+        this.requireCheck(checkId);
+        return this.store.updateCheck(actor, "user", checkId, {
           met: false,
           heldOpen: true,
           proofKind: null,
@@ -652,18 +1017,21 @@ export class EchoEngine {
           proofBy: null,
           proofAt: null,
         });
+      }
 
       case ECHO_RPC_METHODS.checksClearHold: {
-        const cleared = this.store.updateCheck(actor, "user", payload.checkId as GoalCheckId, {
-          heldOpen: false,
-        });
+        const checkId = requireRpcString(payload, "checkId") as GoalCheckId;
+        this.requireCheck(checkId);
+        const cleared = this.store.updateCheck(actor, "user", checkId, { heldOpen: false });
         await this.checkVerifier.verifyCheck(cleared.id);
         return this.store.getCheck(cleared.id) ?? cleared;
       }
 
-      case ECHO_RPC_METHODS.checksUpdate:
-        return this.store.updateCheck(actor, "user", payload.checkId as GoalCheckId, {
-          ...(payload.text === undefined ? {} : { text: String(payload.text) }),
+      case ECHO_RPC_METHODS.checksUpdate: {
+        const checkId = requireRpcString(payload, "checkId") as GoalCheckId;
+        this.requireCheck(checkId);
+        return this.store.updateCheck(actor, "user", checkId, {
+          ...(payload.text === undefined ? {} : { text: requireRpcString(payload, "text") }),
           ...(payload.decider === undefined ? {} : { decider: payload.decider as "echo" | "human" }),
           ...(payload.verifierConfig === undefined
             ? {}
@@ -672,16 +1040,18 @@ export class EchoEngine {
             ? {}
             : { expectedProof: payload.expectedProof as string | null }),
         });
+      }
 
-      case ECHO_RPC_METHODS.checksRemove:
-        return this.store.updateCheck(actor, "user", payload.checkId as GoalCheckId, {
-          status: "removed",
-        });
+      case ECHO_RPC_METHODS.checksRemove: {
+        const checkId = requireRpcString(payload, "checkId") as GoalCheckId;
+        this.requireCheck(checkId);
+        return this.store.updateCheck(actor, "user", checkId, { status: "removed" });
+      }
 
       case ECHO_RPC_METHODS.checksApproveCommand: {
-        const checkId = payload.checkId as GoalCheckId;
-        const check = this.store.getCheck(checkId);
-        if (!check || check.verifierConfig.kind !== "command") {
+        const checkId = requireRpcString(payload, "checkId") as GoalCheckId;
+        const check = this.requireCheck(checkId);
+        if (check.verifierConfig.kind !== "command") {
           throw new EchoRpcError({
             code: "invalid_input",
             reason: `Check "${checkId}" does not have a command verifier.`,
@@ -694,20 +1064,28 @@ export class EchoEngine {
       }
 
       case ECHO_RPC_METHODS.checksVerifyNow: {
-        const checkId = payload.checkId as GoalCheckId;
+        const checkId = requireRpcString(payload, "checkId") as GoalCheckId;
+        this.requireCheck(checkId);
         await this.checkVerifier.verifyCheck(checkId);
-        const updated = this.store.getCheck(checkId);
-        if (!updated) throw new EchoRpcError({ code: "not_found", reason: `Check not found: ${checkId}` });
-        return updated;
+        return this.requireCheck(checkId);
       }
 
       case ECHO_RPC_METHODS.linksCreate: {
+        const checkId = requireRpcString(payload, "checkId") as GoalCheckId;
+        this.requireCheck(checkId);
+        const role = payload.role;
+        if (role !== "works_for" && role !== "proof") {
+          throw new EchoRpcError({
+            code: "invalid_input",
+            reason: 'Field "role" must be "works_for" or "proof".',
+          });
+        }
         const link = this.store.upsertThreadLink({
           actor,
-          checkId: payload.checkId as GoalCheckId,
-          environmentId: payload.environmentId as EnvironmentId,
-          threadId: payload.threadId as ThreadId,
-          role: payload.role as "works_for" | "proof",
+          checkId,
+          environmentId: requireRpcString(payload, "environmentId") as EnvironmentId,
+          threadId: requireRpcString(payload, "threadId") as ThreadId,
+          role,
           status: "linked",
           createdBy: "user",
         });
@@ -716,7 +1094,7 @@ export class EchoEngine {
       }
 
       case ECHO_RPC_METHODS.linksAcceptSuggestion: {
-        const existing = this.store.getThreadLink(payload.linkId as ThreadLinkId);
+        const existing = this.store.getThreadLink(requireRpcString(payload, "linkId") as ThreadLinkId);
         if (!existing) throw new EchoRpcError({ code: "not_found", reason: "Thread link not found." });
         return this.store.upsertThreadLink({
           actor,
@@ -730,7 +1108,7 @@ export class EchoEngine {
       }
 
       case ECHO_RPC_METHODS.linksDismissSuggestion: {
-        const existing = this.store.getThreadLink(payload.linkId as ThreadLinkId);
+        const existing = this.store.getThreadLink(requireRpcString(payload, "linkId") as ThreadLinkId);
         if (!existing) throw new EchoRpcError({ code: "not_found", reason: "Thread link not found." });
         return this.store.upsertThreadLink({
           actor,
@@ -744,52 +1122,69 @@ export class EchoEngine {
       }
 
       case ECHO_RPC_METHODS.linksRemove:
-        return { removed: this.store.removeThreadLink(actor, payload.linkId as ThreadLinkId) };
+        return { removed: this.store.removeThreadLink(actor, requireRpcString(payload, "linkId") as ThreadLinkId) };
 
-      // ── Projects & Policy ───────────────────────────────────────────────────
+      // ── Projects, Policy, Rules & Orchestrator ──────────────────────────────
       case ECHO_RPC_METHODS.projectsCreate: {
-        const project = this.store.createProject({
-          actor,
-          name: String(payload.name),
-          color: String(payload.color),
-        });
+        const name = requireRpcString(payload, "name");
+        const color = requireRpcString(payload, "color");
+        const project = this.store.createProject({ actor, name, color });
         await this.orchestratorThreads.ensureOrchestratorWorkspace(project.id);
         return project;
       }
 
-      case ECHO_RPC_METHODS.projectsUpdate:
-        return this.store.updateProject(actor, payload.echoProjectId as EchoProjectId, {
-          ...(payload.name === undefined ? {} : { name: String(payload.name) }),
-          ...(payload.color === undefined ? {} : { color: String(payload.color) }),
+      case ECHO_RPC_METHODS.projectsUpdate: {
+        const echoProjectId = requireRpcString(payload, "echoProjectId") as EchoProjectId;
+        this.requireProject(echoProjectId);
+        return this.store.updateProject(actor, echoProjectId, {
+          ...(payload.name === undefined ? {} : { name: requireRpcString(payload, "name") }),
+          ...(payload.color === undefined ? {} : { color: requireRpcString(payload, "color") }),
           ...(payload.status === undefined ? {} : { status: payload.status as "active" | "archived" }),
         });
+      }
 
-      case ECHO_RPC_METHODS.projectsAddMember:
+      case ECHO_RPC_METHODS.projectsDelete: {
+        const echoProjectId = requireRpcString(payload, "echoProjectId") as EchoProjectId;
+        return { removed: this.store.deleteProject(actor, echoProjectId) };
+      }
+
+      case ECHO_RPC_METHODS.projectsAddMember: {
+        const echoProjectId = requireRpcString(payload, "echoProjectId") as EchoProjectId;
+        const environmentId = requireRpcString(payload, "environmentId") as EnvironmentId;
+        this.requireProject(echoProjectId);
+        if (!this.store.getEnvironment(environmentId)) {
+          throw new EchoRpcError({
+            code: "not_found",
+            reason: `Environment not found: ${environmentId}`,
+          });
+        }
         return this.store.addProjectMember(
           actor,
-          payload.echoProjectId as EchoProjectId,
-          payload.environmentId as EnvironmentId,
-          payload.t3ProjectId as ProjectId,
+          echoProjectId,
+          environmentId,
+          requireRpcString(payload, "t3ProjectId") as ProjectId,
         );
+      }
 
       case ECHO_RPC_METHODS.projectsRemoveMember:
         return {
           removed: this.store.removeProjectMember(
             actor,
-            payload.echoProjectId as EchoProjectId,
-            payload.environmentId as EnvironmentId,
-            payload.t3ProjectId as ProjectId,
+            requireRpcString(payload, "echoProjectId") as EchoProjectId,
+            requireRpcString(payload, "environmentId") as EnvironmentId,
+            requireRpcString(payload, "t3ProjectId") as ProjectId,
           ),
         };
 
       case ECHO_RPC_METHODS.projectsSetThreadManaged: {
-        const envId = payload.environmentId as EnvironmentId;
-        const threadId = payload.threadId as ThreadId;
+        const envId = requireRpcString(payload, "environmentId") as EnvironmentId;
+        const threadId = requireRpcString(payload, "threadId") as ThreadId;
         const existing = this.store.getManagedThread(envId, threadId);
         return this.store.upsertManagedThread(actor, {
           environmentId: envId,
           threadId,
-          echoProjectId: (payload.echoProjectId as EchoProjectId | null) ?? existing?.echoProjectId ?? null,
+          echoProjectId:
+            (payload.echoProjectId as EchoProjectId | null) ?? existing?.echoProjectId ?? null,
           launchedByEcho: existing?.launchedByEcho ?? false,
           managed: Boolean(payload.managed),
           purpose: existing?.purpose ?? "work",
@@ -798,92 +1193,323 @@ export class EchoEngine {
         });
       }
 
-      case ECHO_RPC_METHODS.policyUpdate:
-        return this.store.updatePolicy(
-          actor,
-          payload.echoProjectId as EchoProjectId,
-          payload.patch as ProjectPolicyPatch,
-        );
+      case ECHO_RPC_METHODS.policyUpdate: {
+        const echoProjectId = requireRpcString(payload, "echoProjectId") as EchoProjectId;
+        this.requireProject(echoProjectId);
+        let patch: ProjectPolicyPatch;
+        try {
+          patch = decodeProjectPolicyPatch(payload.patch);
+        } catch (err) {
+          throw new EchoRpcError({
+            code: "invalid_input",
+            reason: `Invalid policy patch: ${err instanceof Error ? err.message : String(err)}`,
+          });
+        }
+        return this.store.updatePolicy(actor, echoProjectId, patch);
+      }
 
-      case ECHO_RPC_METHODS.rulesToggle:
-        return this.store.toggleLearnedRule(
-          actor,
-          payload.ruleId as LearnedRuleId,
-          Boolean(payload.enabled),
-        );
+      case ECHO_RPC_METHODS.rulesCreate: {
+        const echoProjectId = requireRpcString(payload, "echoProjectId") as EchoProjectId;
+        const text = requireRpcString(payload, "text");
+        this.requireProject(echoProjectId);
+        return this.store.addLearnedRule(actor, echoProjectId, text, null);
+      }
+
+      case ECHO_RPC_METHODS.rulesToggle: {
+        const ruleId = requireRpcString(payload, "ruleId") as LearnedRuleId;
+        if (!this.store.getLearnedRule(ruleId)) {
+          throw new EchoRpcError({ code: "not_found", reason: `Rule not found: ${ruleId}` });
+        }
+        return this.store.toggleLearnedRule(actor, ruleId, Boolean(payload.enabled));
+      }
 
       case ECHO_RPC_METHODS.rulesDelete:
-        return { removed: this.store.deleteLearnedRule(actor, payload.ruleId as LearnedRuleId) };
+        return { removed: this.store.deleteLearnedRule(actor, requireRpcString(payload, "ruleId") as LearnedRuleId) };
+
+      case ECHO_RPC_METHODS.orchestratorEnsureThread: {
+        const rawProjectId = payload.echoProjectId;
+        const echoProjectId =
+          rawProjectId === null || rawProjectId === undefined
+            ? null
+            : (requireRpcString(payload, "echoProjectId") as EchoProjectId);
+        const ensured = await this.ensureOrchestratorThreadInternal(actor, echoProjectId);
+        return {
+          environmentId: ensured.environmentId,
+          threadId: ensured.threadId,
+        };
+      }
+
+      case ECHO_RPC_METHODS.orchestratorSend: {
+        const rawProjectId = payload.echoProjectId;
+        const echoProjectId =
+          rawProjectId === null || rawProjectId === undefined
+            ? null
+            : (requireRpcString(payload, "echoProjectId") as EchoProjectId);
+        const message = requireRpcString(payload, "message");
+        const contextNote =
+          typeof payload.contextNote === "string" && payload.contextNote.trim().length > 0
+            ? payload.contextNote.trim()
+            : null;
+
+        const ensured = await this.ensureOrchestratorThreadInternal(actor, echoProjectId);
+        const prompt = contextNote
+          ? `[Context]\n${contextNote}\n\n[User message]\n${message}`
+          : message;
+
+        try {
+          const sent = await this.gateway.sendMasterOrchestratorWake({
+            orchestratorThreadId: ensured.threadId,
+            workspacePath: ensured.workspacePath,
+            title: ensured.title,
+            provider: ensured.provider,
+            model: ensured.model,
+            ...(ensured.effort === undefined ? {} : { effort: ensured.effort }),
+            prompt,
+          });
+          this.orchestratorThreads.recordWakeDelivered(echoProjectId, sent.threadId);
+          return {
+            environmentId: ensured.environmentId,
+            threadId: sent.threadId,
+            runId: sent.runId ?? null,
+          };
+        } catch (err) {
+          throw new EchoRpcError({
+            code: "unavailable",
+            reason: err instanceof Error ? err.message : String(err),
+          });
+        }
+      }
+
+      case ECHO_RPC_METHODS.orchestratorSetProfile: {
+        const rawProjectId = payload.echoProjectId;
+        const echoProjectId =
+          rawProjectId === null || rawProjectId === undefined
+            ? null
+            : (requireRpcString(payload, "echoProjectId") as EchoProjectId);
+        let decoded: OrchestratorProfile;
+        try {
+          decoded = decodeOrchestratorProfile(payload.profile);
+        } catch (err) {
+          throw new EchoRpcError({
+            code: "invalid_input",
+            reason: `Invalid orchestrator profile: ${err instanceof Error ? err.message : String(err)}`,
+          });
+        }
+        const trimmedEffort = decoded.effort?.trim();
+        const normalizedProfile: OrchestratorProfile = {
+          provider: decoded.provider.trim(),
+          model: decoded.model.trim(),
+          ...(trimmedEffort ? { effort: trimmedEffort } : {}),
+        };
+
+        let existingThreadId: ThreadId | null = null;
+        if (echoProjectId === null) {
+          this.store.setHomeOrchestratorProfile(actor, normalizedProfile);
+          existingThreadId = this.orchestratorThreads.getHomeThreadId();
+        } else {
+          const project = this.requireProject(echoProjectId);
+          this.store.updatePolicy(actor, echoProjectId, {
+            orchestratorProfile: normalizedProfile,
+          });
+          existingThreadId = project.orchestratorThreadId;
+        }
+
+        if (existingThreadId && this.host.setMasterOrchestratorModelSelection) {
+          await this.host.setMasterOrchestratorModelSelection({
+            threadId: existingThreadId,
+            provider: normalizedProfile.provider,
+            model: normalizedProfile.model,
+            ...(normalizedProfile.effort === undefined ? {} : { effort: normalizedProfile.effort }),
+          });
+        }
+
+        return normalizedProfile;
+      }
 
       // ── Boards & Widgets ────────────────────────────────────────────────────
-      case ECHO_RPC_METHODS.boardsCreate:
+      case ECHO_RPC_METHODS.boardsCreate: {
+        const rawProjectId = payload.echoProjectId;
+        const echoProjectId =
+          rawProjectId === null || rawProjectId === undefined
+            ? null
+            : (requireRpcString(payload, "echoProjectId") as EchoProjectId);
+        if (echoProjectId !== null) {
+          this.requireProject(echoProjectId);
+        }
         return this.store.createBoard(
           actor,
-          (payload.echoProjectId as EchoProjectId | null) ?? null,
-          payload.slug as BoardSlug,
-          String(payload.title),
+          echoProjectId,
+          requireRpcString(payload, "slug") as BoardSlug,
+          requireRpcString(payload, "title"),
         );
+      }
 
-      case ECHO_RPC_METHODS.boardsRename:
-        return this.store.renameBoard(actor, payload.boardId as BoardId, String(payload.title));
+      case ECHO_RPC_METHODS.boardsRename: {
+        const boardId = requireRpcString(payload, "boardId") as BoardId;
+        if (!this.store.getBoard(boardId)) {
+          throw new EchoRpcError({ code: "not_found", reason: `Board not found: ${boardId}` });
+        }
+        return this.store.renameBoard(actor, boardId, requireRpcString(payload, "title"));
+      }
 
-      case ECHO_RPC_METHODS.boardsDelete:
-        return { removed: this.store.deleteBoard(actor, payload.boardId as BoardId) };
+      case ECHO_RPC_METHODS.boardsDelete: {
+        const boardId = requireRpcString(payload, "boardId") as BoardId;
+        const board = this.store.getBoard(boardId);
+        if (board && (board.slug === "board" || board.id === "board_home_default")) {
+          throw new EchoRpcError({
+            code: "forbidden",
+            reason: "The default board cannot be deleted.",
+          });
+        }
+        return { removed: this.store.deleteBoard(actor, boardId) };
+      }
 
-      case ECHO_RPC_METHODS.boardsPlaceWidget:
+      case ECHO_RPC_METHODS.boardsPlaceWidget: {
+        const boardId = requireRpcString(payload, "boardId") as BoardId;
+        const widgetId = requireRpcString(payload, "widgetId") as WidgetId;
+        if (!this.store.getBoard(boardId)) {
+          throw new EchoRpcError({ code: "not_found", reason: `Board not found: ${boardId}` });
+        }
+        if (!this.store.getWidget(widgetId)) {
+          throw new EchoRpcError({ code: "not_found", reason: `Widget not found: ${widgetId}` });
+        }
+        const size = this.parseWidgetSize(payload.size);
         return this.store.placeBoardWidget(
           actor,
-          payload.boardId as BoardId,
-          payload.widgetId as WidgetId,
-          payload.size as WidgetSize,
+          boardId,
+          widgetId,
+          size,
           payload.position === undefined ? undefined : Number(payload.position),
         );
+      }
 
-      case ECHO_RPC_METHODS.boardsUpdateWidget:
-        return this.store.updateBoardWidget(actor, payload.boardWidgetId as BoardWidgetId, {
-          ...(payload.size === undefined ? {} : { size: payload.size as WidgetSize }),
+      case ECHO_RPC_METHODS.boardsUpdateWidget: {
+        const boardWidgetId = requireRpcString(payload, "boardWidgetId") as BoardWidgetId;
+        if (!this.store.getBoardWidget(boardWidgetId)) {
+          throw new EchoRpcError({
+            code: "not_found",
+            reason: `Board widget placement not found: ${boardWidgetId}`,
+          });
+        }
+        const size = payload.size === undefined ? undefined : this.parseWidgetSize(payload.size);
+        return this.store.updateBoardWidget(actor, boardWidgetId, {
+          ...(size === undefined ? {} : { size }),
           ...(payload.position === undefined ? {} : { position: Number(payload.position) }),
           ...(payload.hidden === undefined ? {} : { hidden: Boolean(payload.hidden) }),
-          ...(payload.config === undefined ? {} : { config: payload.config as Record<string, unknown> }),
+          ...(payload.config === undefined
+            ? {}
+            : { config: payload.config as Record<string, unknown> }),
         });
+      }
 
       case ECHO_RPC_METHODS.boardsRemoveWidget:
-        return { removed: this.store.removeBoardWidget(actor, payload.boardWidgetId as BoardWidgetId) };
+        return {
+          removed: this.store.removeBoardWidget(
+            actor,
+            requireRpcString(payload, "boardWidgetId") as BoardWidgetId,
+          ),
+        };
 
-      case ECHO_RPC_METHODS.widgetsListHistory:
-        return this.widgetRepo.listHistory(payload.slug as WidgetSlug);
+      case ECHO_RPC_METHODS.widgetsListHistory: {
+        const slug = this.assertCustomWidgetSlug(requireRpcString(payload, "slug"));
+        return this.widgetRepo.listHistory(slug);
+      }
 
-      case ECHO_RPC_METHODS.widgetsReadFiles:
-        return this.widgetRepo.readFiles(payload.slug as WidgetSlug);
+      case ECHO_RPC_METHODS.widgetsReadFiles: {
+        const slug = this.assertCustomWidgetSlug(requireRpcString(payload, "slug"));
+        return this.widgetRepo.readFiles(slug);
+      }
 
-      case ECHO_RPC_METHODS.widgetsSaveFiles:
+      case ECHO_RPC_METHODS.widgetsCreate: {
+        const slug = this.assertCustomWidgetSlug(requireRpcString(payload, "slug"));
+        const defaultSize =
+          payload.defaultSize === undefined
+            ? undefined
+            : this.parseWidgetSize(payload.defaultSize);
+        return this.widgetRunner.createWidget(actor, {
+          slug,
+          title: requireRpcString(payload, "title"),
+          ...(typeof payload.description === "string" ? { description: payload.description } : {}),
+          ...(typeof payload.template === "string"
+            ? { template: payload.template as WidgetTemplate }
+            : {}),
+          ...(defaultSize === undefined ? {} : { defaultSize }),
+        });
+      }
+
+      case ECHO_RPC_METHODS.widgetsSaveFiles: {
+        const slug = this.assertCustomWidgetSlug(requireRpcString(payload, "slug"));
+        if (!payload.files || typeof payload.files !== "object" || Array.isArray(payload.files)) {
+          throw new EchoRpcError({
+            code: "invalid_input",
+            reason: 'Field "files" must be a map of relative path to UTF-8 string.',
+          });
+        }
+        const filesMap: Record<string, string> = {};
+        for (const [k, v] of Object.entries(payload.files as Record<string, unknown>)) {
+          if (typeof v !== "string") {
+            throw new EchoRpcError({
+              code: "invalid_input",
+              reason: `Widget file "${k}" must have string content.`,
+            });
+          }
+          filesMap[k] = v;
+        }
         return this.widgetRunner.saveWidgetFiles({
           actor,
-          slug: payload.slug as WidgetSlug,
-          files: payload.files as Record<string, string>,
-          commitMessage: String(payload.commitMessage),
+          slug,
+          files: filesMap,
+          commitMessage: requireRpcString(payload, "commitMessage"),
         });
+      }
 
-      case ECHO_RPC_METHODS.widgetsCheck:
-        return this.widgetRunner.checkWidget(payload.slug as WidgetSlug);
+      case ECHO_RPC_METHODS.widgetsCheck: {
+        const slug = this.assertCustomWidgetSlug(requireRpcString(payload, "slug"));
+        return this.widgetRunner.checkWidget(slug);
+      }
 
-      case ECHO_RPC_METHODS.widgetsRefresh:
+      case ECHO_RPC_METHODS.widgetsRefresh: {
+        const widgetId = requireRpcString(payload, "widgetId") as WidgetId;
+        if (!this.store.getWidget(widgetId)) {
+          throw new EchoRpcError({ code: "not_found", reason: `Widget not found: ${widgetId}` });
+        }
+        const size = this.parseWidgetSize(payload.size);
         return this.widgetRunner.refreshWidget({
           actor,
-          widgetId: payload.widgetId as WidgetId,
-          size: payload.size as WidgetSize,
-          ...(payload.config === undefined ? {} : { config: payload.config as Record<string, unknown> }),
+          widgetId,
+          size,
+          ...(payload.config === undefined
+            ? {}
+            : { config: payload.config as Record<string, unknown> }),
         });
+      }
 
-      case ECHO_RPC_METHODS.widgetsRestore:
+      case ECHO_RPC_METHODS.widgetsRestore: {
+        const slug = this.assertCustomWidgetSlug(requireRpcString(payload, "slug"));
         return this.widgetRunner.restoreWidgetCommit(
           actor,
-          payload.slug as WidgetSlug,
-          String(payload.commitSha),
+          slug,
+          requireRpcString(payload, "commitSha"),
         );
+      }
+
+      case ECHO_RPC_METHODS.widgetsDelete: {
+        const slug = this.assertCustomWidgetSlug(requireRpcString(payload, "slug"));
+        return { removed: this.widgetRunner.deleteWidget(actor, slug) };
+      }
 
       case ECHO_RPC_METHODS.widgetsApproveCapabilities: {
-        const widgetId = payload.widgetId as WidgetId;
+        const widgetId = requireRpcString(payload, "widgetId") as WidgetId;
+        const widget = this.store.getWidget(widgetId);
+        if (!widget) {
+          throw new EchoRpcError({ code: "not_found", reason: `Widget not found: ${widgetId}` });
+        }
+        if (widget.kind === "builtin" || isBuiltinWidgetSlug(widget.slug)) {
+          throw new EchoRpcError({
+            code: "forbidden",
+            reason: `Built-in widget "${widget.slug}" does not accept capability approval.`,
+          });
+        }
         this.widgetRunner.approveWidget({
           actor,
           widgetId,
@@ -896,7 +1522,28 @@ export class EchoEngine {
       }
 
       case ECHO_RPC_METHODS.widgetsApproveExec: {
-        const widgetId = payload.widgetId as WidgetId;
+        const widgetId = requireRpcString(payload, "widgetId") as WidgetId;
+        const widget = this.store.getWidget(widgetId);
+        if (!widget || !widget.manifest) {
+          throw new EchoRpcError({
+            code: "not_found",
+            reason: `Widget not found or invalid manifest: ${widgetId}`,
+          });
+        }
+        if (widget.kind === "builtin" || isBuiltinWidgetSlug(widget.slug)) {
+          throw new EchoRpcError({
+            code: "forbidden",
+            reason: `Built-in widget "${widget.slug}" does not accept exec approval.`,
+          });
+        }
+        const req = capabilitiesRequireApproval(widget.manifest.capabilities);
+        if (req.needsSettingsWrite && !user.scopes.includes(AuthSettingsWriteScope)) {
+          throw new EchoRpcError({
+            code: "insufficient_scope",
+            reason: `Widget "${widget.slug}" also declares http/mcp capabilities and requires scope "${AuthSettingsWriteScope}".`,
+            requiredScope: AuthSettingsWriteScope,
+          });
+        }
         this.widgetRunner.approveWidget({
           actor,
           widgetId,
@@ -909,7 +1556,7 @@ export class EchoEngine {
       }
 
       case ECHO_RPC_METHODS.widgetsExport: {
-        const slug = payload.slug as WidgetSlug;
+        const slug = this.assertCustomWidgetSlug(requireRpcString(payload, "slug"));
         const files = this.widgetRepo.readFiles(slug);
         if (Object.keys(files).length === 0) {
           throw new EchoRpcError({ code: "not_found", reason: `Widget files not found for "${slug}".` });
@@ -917,20 +1564,23 @@ export class EchoEngine {
         return {
           fileName: `${slug}.echo-widget.zip`,
           zipBase64: createWidgetZipBase64(files),
+          bundleJson: createWidgetJsonBundle(slug, files),
         };
       }
 
       case ECHO_RPC_METHODS.widgetsPreviewImport: {
         const preview =
-          typeof payload.zipBase64 === "string"
-            ? parseWidgetZipBase64(payload.zipBase64)
-            : typeof payload.gitUrl === "string"
-              ? previewWidgetFromGitUrl(payload.gitUrl)
-              : null;
+          typeof payload.jsonBundle === "string" && payload.jsonBundle.trim().length > 0
+            ? parseWidgetJsonBundle(payload.jsonBundle)
+            : typeof payload.zipBase64 === "string" && payload.zipBase64.trim().length > 0
+              ? parseWidgetZipBase64(payload.zipBase64)
+              : typeof payload.gitUrl === "string" && payload.gitUrl.trim().length > 0
+                ? await previewWidgetFromGitUrl(payload.gitUrl)
+                : null;
         if (!preview) {
           throw new EchoRpcError({
             code: "invalid_input",
-            reason: "Provide either zipBase64 or gitUrl to preview a widget import.",
+            reason: "Provide zipBase64, jsonBundle, or gitUrl to preview a widget import.",
           });
         }
         return {
@@ -943,18 +1593,24 @@ export class EchoEngine {
 
       case ECHO_RPC_METHODS.widgetsCommitImport: {
         const preview =
-          typeof payload.zipBase64 === "string"
-            ? parseWidgetZipBase64(payload.zipBase64)
-            : typeof payload.gitUrl === "string"
-              ? previewWidgetFromGitUrl(payload.gitUrl)
-              : null;
+          typeof payload.jsonBundle === "string" && payload.jsonBundle.trim().length > 0
+            ? parseWidgetJsonBundle(payload.jsonBundle)
+            : typeof payload.zipBase64 === "string" && payload.zipBase64.trim().length > 0
+              ? parseWidgetZipBase64(payload.zipBase64)
+              : typeof payload.gitUrl === "string" && payload.gitUrl.trim().length > 0
+                ? await previewWidgetFromGitUrl(payload.gitUrl)
+                : null;
         if (!preview) {
           throw new EchoRpcError({
             code: "invalid_input",
-            reason: "Provide either zipBase64 or gitUrl to import a widget.",
+            reason: "Provide zipBase64, jsonBundle, or gitUrl to import a widget.",
           });
         }
-        const targetSlug = (payload.slugOverride as WidgetSlug | undefined) ?? preview.slug;
+        const rawTargetSlug =
+          typeof payload.slugOverride === "string" && payload.slugOverride.trim().length > 0
+            ? payload.slugOverride.trim()
+            : preview.slug;
+        const targetSlug = this.assertCustomWidgetSlug(rawTargetSlug);
         const files = { ...preview.files };
         if (targetSlug !== preview.slug) {
           files["widget.json"] = JSON.stringify({ ...preview.manifest, id: targetSlug }, null, 2);
@@ -972,24 +1628,31 @@ export class EchoEngine {
       case ECHO_RPC_METHODS.fleetAddWorker:
         return this.enrolment.addWorker(
           actor,
-          String(payload.pairingUrl),
+          requireRpcString(payload, "pairingUrl"),
           typeof payload.name === "string" ? payload.name : undefined,
         );
 
       case ECHO_RPC_METHODS.fleetRemoveWorker:
         return {
-          removed: await this.enrolment.removeWorker(actor, payload.environmentId as EnvironmentId),
+          removed: await this.enrolment.removeWorker(
+            actor,
+            requireRpcString(payload, "environmentId") as EnvironmentId,
+          ),
         };
 
       case ECHO_RPC_METHODS.fleetEnrolDevice:
         return this.enrolment.enrolDevice({
           actor,
-          label: String(payload.label),
-          masterSessionId: user.sessionId,
+          label: requireRpcString(payload, "label"),
+          callerScopes: user.scopes,
         });
 
       case ECHO_RPC_METHODS.fleetRevokeDevice: {
-        const res = await this.enrolment.revokeDevice(actor, payload.deviceId as DeviceId);
+        const res = await this.enrolment.revokeDevice(
+          actor,
+          requireRpcString(payload, "deviceId") as DeviceId,
+          { excludeSessionId: user.sessionId },
+        );
         return { revoked: res.device.revokedAt !== null };
       }
 
@@ -1007,5 +1670,57 @@ export class EchoEngine {
       throw new EchoRpcError({ code: "not_found", reason: `Action not found: ${actionId}` });
     }
     return action;
+  }
+
+  private requireProject(echoProjectId: EchoProjectId) {
+    const project = this.store.getProject(echoProjectId);
+    if (!project) {
+      throw new EchoRpcError({ code: "not_found", reason: `Project not found: ${echoProjectId}` });
+    }
+    return project;
+  }
+
+  private requireGoal(goalId: GoalId) {
+    const goal = this.store.getGoal(goalId);
+    if (!goal) {
+      throw new EchoRpcError({ code: "not_found", reason: `Goal not found: ${goalId}` });
+    }
+    return goal;
+  }
+
+  private requireCheck(checkId: GoalCheckId) {
+    const check = this.store.getCheck(checkId);
+    if (!check) {
+      throw new EchoRpcError({ code: "not_found", reason: `Check not found: ${checkId}` });
+    }
+    return check;
+  }
+
+  private parseWidgetSize(raw: unknown): WidgetSize {
+    try {
+      return decodeWidgetSize(raw);
+    } catch {
+      throw new EchoRpcError({
+        code: "invalid_input",
+        reason: `Invalid widget size: ${String(raw)} (expected "s", "l", or "xl").`,
+      });
+    }
+  }
+
+  private assertCustomWidgetSlug(rawSlug: string): WidgetSlug {
+    const slug = rawSlug.trim();
+    if (isBuiltinWidgetSlug(slug)) {
+      throw new EchoRpcError({
+        code: "forbidden",
+        reason: `Built-in widget "${slug}" is reserved and cannot be modified or deleted.`,
+      });
+    }
+    if (!/^[a-z0-9][a-z0-9-]{0,62}$/u.test(slug)) {
+      throw new EchoRpcError({
+        code: "invalid_input",
+        reason: `Invalid widget slug: "${slug}".`,
+      });
+    }
+    return slug as WidgetSlug;
   }
 }

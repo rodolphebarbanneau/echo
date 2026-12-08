@@ -1,0 +1,168 @@
+import { describe, expect, it } from "vite-plus/test";
+import {
+  computeBarGeometry,
+  formatChartValue,
+  isSafeHttpUrl,
+  mapToneToAlertVariant,
+  mapToneToBadgeVariant,
+  parseSafeHttpUrl,
+  statDeltaToneClass,
+  statToneClass,
+} from "./WidgetBlockRenderer.logic";
+import {
+  extractCapabilityChips,
+  isValidWidgetSlug,
+  parseManifestPreview,
+} from "./widgetCapabilities";
+
+describe("WidgetBlockRenderer.logic", () => {
+  describe("safe HTTP URL validation", () => {
+    it("allows valid https: and http: URLs", () => {
+      expect(parseSafeHttpUrl("https://github.com/org/repo/pull/42")).toBe(
+        "https://github.com/org/repo/pull/42",
+      );
+      expect(parseSafeHttpUrl("http://status.example.com/health?ok=1")).toBe(
+        "http://status.example.com/health?ok=1",
+      );
+      expect(isSafeHttpUrl("  https://example.com  ")).toBe(true);
+    });
+
+    it("rejects javascript:, data:, file:, ftp:, and malformed URLs", () => {
+      expect(parseSafeHttpUrl("javascript:alert(1)")).toBeNull();
+      expect(parseSafeHttpUrl("JAVASCRIPT:void(0)")).toBeNull();
+      expect(parseSafeHttpUrl("data:text/html,<script>alert(1)</script>")).toBeNull();
+      expect(parseSafeHttpUrl("vbscript:msgbox(1)")).toBeNull();
+      expect(parseSafeHttpUrl("file:///etc/passwd")).toBeNull();
+      expect(parseSafeHttpUrl("ftp://files.example.com/archive.zip")).toBeNull();
+      expect(parseSafeHttpUrl("/relative/path")).toBeNull();
+      expect(parseSafeHttpUrl("")).toBeNull();
+      expect(isSafeHttpUrl("javascript:alert(document.cookie)")).toBe(false);
+    });
+  });
+
+  describe("tone mapping and stat delta classes", () => {
+    it("maps WidgetTone values to Alert and Badge variants", () => {
+      expect(mapToneToAlertVariant("ok")).toBe("success");
+      expect(mapToneToAlertVariant("warn")).toBe("warning");
+      expect(mapToneToAlertVariant("bad")).toBe("error");
+      expect(mapToneToAlertVariant("run")).toBe("info");
+      expect(mapToneToAlertVariant("neutral")).toBe("default");
+      expect(mapToneToAlertVariant("muted")).toBe("default");
+
+      expect(mapToneToBadgeVariant("ok")).toBe("success");
+      expect(mapToneToBadgeVariant("warn")).toBe("warning");
+      expect(mapToneToBadgeVariant("bad")).toBe("error");
+      expect(mapToneToBadgeVariant("run")).toBe("info");
+      expect(mapToneToBadgeVariant("neutral")).toBe("secondary");
+      expect(mapToneToBadgeVariant("muted")).toBe("secondary");
+    });
+
+    it("styles stat deltas from explicit tone and defaults to muted neutral", () => {
+      expect(statDeltaToneClass(undefined)).toBe("bg-secondary text-muted-foreground");
+      expect(statDeltaToneClass("neutral")).toBe("bg-secondary text-muted-foreground");
+      expect(statDeltaToneClass("ok")).toContain("text-success-foreground");
+      expect(statDeltaToneClass("bad")).toContain("text-destructive-foreground");
+      expect(statToneClass("run")).toBe("text-info-foreground");
+      expect(statToneClass(undefined)).toBe("text-foreground");
+    });
+  });
+
+  describe("chart helpers", () => {
+    it("formats chart values with currency prefixes or unit suffixes", () => {
+      expect(formatChartValue(1250, "$")).toBe("$1,250");
+      expect(formatChartValue(42.5, "ms")).toBe("42.5 ms");
+      expect(formatChartValue(99, undefined)).toBe("99");
+    });
+
+    it("draws positive bars upward and negative bars downward from true zero baseline", () => {
+      const geo = computeBarGeometry([-10, 0, 20], 320, 120, 10);
+      expect(geo.hasNegative).toBe(true);
+      // domainSpan = 30, usableHeight = 100, zeroY = 10 + (20/30)*100 = 76.666...
+      expect(geo.zeroY).toBeCloseTo(76.67, 1);
+
+      const [negBar, zeroBar, posBar] = geo.bars;
+      expect(negBar!.isNegative).toBe(true);
+      expect(negBar!.y).toBeCloseTo(geo.zeroY, 2);
+      expect(negBar!.y + negBar!.height).toBeCloseTo(110, 1);
+
+      expect(zeroBar!.isNegative).toBe(false);
+      expect(zeroBar!.height).toBe(2);
+
+      expect(posBar!.isNegative).toBe(false);
+      expect(posBar!.y).toBeCloseTo(10, 1);
+      expect(posBar!.y + posBar!.height).toBeCloseTo(geo.zeroY, 2);
+    });
+
+    it("anchors all-negative bars downward from the top zero baseline", () => {
+      const geo = computeBarGeometry([-30, -10], 320, 120, 10);
+      expect(geo.hasNegative).toBe(true);
+      expect(geo.zeroY).toBe(10);
+      expect(geo.bars[0]!.y).toBe(10);
+      expect(geo.bars[0]!.height).toBe(100);
+      expect(geo.bars[1]!.y).toBe(10);
+      expect(geo.bars[1]!.height).toBeCloseTo(33.33, 1);
+    });
+
+    it("anchors all-positive bars upward from the bottom zero baseline", () => {
+      const geo = computeBarGeometry([10, 30], 320, 120, 10);
+      expect(geo.hasNegative).toBe(false);
+      expect(geo.zeroY).toBe(110);
+      expect(geo.bars[1]!.y).toBe(10);
+      expect(geo.bars[1]!.height).toBe(100);
+    });
+  });
+
+  describe("widgetCapabilities helpers", () => {
+    it("extracts trust-tiered capability chips for local read, http, mcp, and exec", () => {
+      const chips = extractCapabilityChips({
+        t3Read: true,
+        echoRead: true,
+        http: ["https://api.github.com/repos/org/app"],
+        mcp: [{ server: "github", tool: "list_prs" }],
+        exec: [{ command: "git", args: ["status"], timeoutMs: 5000, maxOutputBytes: 4096 }],
+      });
+
+      expect(chips).toEqual([
+        { key: "t3Read", label: "t3Read", variant: "secondary" },
+        { key: "echoRead", label: "echoRead", variant: "secondary" },
+        {
+          key: "http:https://api.github.com/repos/org/app",
+          label: "http: api.github.com",
+          variant: "warning",
+        },
+        { key: "mcp:github:list_prs", label: "mcp: github.list_prs", variant: "warning" },
+        { key: "exec:git", label: "exec: git", variant: "error" },
+      ]);
+      expect(extractCapabilityChips(undefined)).toEqual([]);
+    });
+
+    it("parses manifest JSON safely and tolerates invalid JSON", () => {
+      const ok = parseManifestPreview(
+        JSON.stringify({
+          title: "Deploy Radar",
+          description: "Tracks production rollouts",
+          capabilities: { echoRead: true, http: ["https://status.example.com/api"] },
+        }),
+      );
+      expect(ok.title).toBe("Deploy Radar");
+      expect(ok.description).toBe("Tracks production rollouts");
+      expect(ok.chips).toHaveLength(2);
+      expect(ok.chips[1]?.label).toBe("http: status.example.com");
+
+      expect(parseManifestPreview("{broken")).toEqual({
+        title: null,
+        description: null,
+        chips: [],
+      });
+    });
+
+    it("validates custom widget slugs strictly", () => {
+      expect(isValidWidgetSlug("release-readiness")).toBe(true);
+      expect(isValidWidgetSlug("a")).toBe(true);
+      expect(isValidWidgetSlug("by_project")).toBe(false);
+      expect(isValidWidgetSlug("-leading-dash")).toBe(false);
+      expect(isValidWidgetSlug("Upper")).toBe(false);
+      expect(isValidWidgetSlug("")).toBe(false);
+    });
+  });
+});

@@ -3,32 +3,36 @@ import {
   selectDeviceGrants,
   selectFleetEnvironments,
 } from "@echo/client-runtime/state/fleet";
+import { selectActiveProjects } from "@echo/client-runtime/state/projects";
 import {
   ECHO_RPC_METHODS,
   type Device,
   type EnrolmentCredential,
+  type EnvironmentId,
   type FleetEnvironment,
   type ThreadId,
 } from "@echo/contracts";
 import {
+  isAtomCommandInterrupted,
+  squashAtomCommandFailure,
+} from "@t3tools/client-runtime/state/runtime";
+import {
   AlertTriangleIcon,
   CheckIcon,
+  ChevronDownIcon,
+  ChevronRightIcon,
   CopyIcon,
-  CpuIcon,
-  KeyRoundIcon,
-  LaptopIcon,
+  HelpCircleIcon,
   PlusIcon,
   QrCodeIcon,
-  ServerIcon,
   ShieldOffIcon,
   Trash2Icon,
-  XIcon,
 } from "lucide-react";
-import { useRef, useState } from "react";
-import { formatShortDate, relativeTime } from "../components/EchoBrand";
-import { EchoPageHeader } from "../components/EchoPageHeader";
+import { useId, useState } from "react";
+import { ProjectMonogram, formatShortDate, relativeTime } from "../components/EchoBrand";
 import { useEcho } from "../EchoProvider";
 import {
+  AddEnvironmentDialog,
   Alert,
   AlertDescription,
   AlertDialog,
@@ -38,82 +42,267 @@ import {
   AlertDialogHeader,
   AlertDialogPopup,
   AlertDialogTitle,
+  AlertTitle,
   Badge,
   Button,
+  Collapsible,
+  CollapsiblePanel,
+  CollapsibleTrigger,
+  ConnectionStatusDot,
+  Dialog,
+  DialogClose,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogPanel,
+  DialogPopup,
+  DialogTitle,
+  EnvironmentRow,
+  FoldedSettingsSection,
   Input,
+  Label,
+  LoadBalancingSettings,
+  LocalEnvironmentSetting,
+  PullRequestRoutingSettings,
   QRCodeSvg,
-  ScrollArea,
-  SidebarInset,
+  SavedBackendListRow,
+  SettingsPageContainer,
+  SettingsRow,
+  SettingsSection,
+  Skeleton,
+  Spinner,
   cn,
+  connectionPhaseDotClassName,
+  environmentCatalog,
+  isDesktopLocalConnectionTarget,
+  isElectron,
+  requestConfirmDialog,
+  resolveEnvironmentMachineKind,
   toastManager,
+  useAtomCommand,
+  useEnvironments,
+  usePrimaryEnvironment,
+  useSearchableSetting,
   useT3ThreadShells,
+  type EnvironmentPresentation,
 } from "../t3";
 
-function statusMeta(status: FleetEnvironment["status"]): {
+function envStatusMeta(status: FleetEnvironment["status"]): {
   readonly label: string;
-  readonly variant: "success" | "warning" | "error";
   readonly dotClass: string;
+  readonly pingClass: string | null;
 } {
   switch (status) {
     case "connected":
-      return { label: "Connected", variant: "success", dotClass: "bg-success" };
+      return { label: "Connected", dotClass: "bg-success", pingClass: null };
     case "retrying":
-      return { label: "Retrying", variant: "warning", dotClass: "bg-warning" };
+      return {
+        label: "Connecting",
+        dotClass: "bg-warning",
+        pingClass: "bg-warning/60 duration-2000",
+      };
     case "auth_failed":
-    case "removed":
-      return { label: "Auth failed", variant: "error", dotClass: "bg-destructive" };
+      return { label: "Auth failed", dotClass: "bg-destructive", pingClass: null };
+    default:
+      return { label: "Offline", dotClass: "bg-muted-foreground/40", pingClass: null };
   }
 }
 
+function formatVersion(version: string | null | undefined): string | null {
+  if (!version) return null;
+  return version.startsWith("v") ? version : `v${version}`;
+}
+
+function makeUniqueDeviceLabel(rawLabel: string, existingDevices: ReadonlyArray<Device>): string {
+  const base = rawLabel.trim();
+  const existingLower = new Set(existingDevices.map((d) => d.label.trim().toLowerCase()));
+  if (!existingLower.has(base.toLowerCase())) {
+    return base;
+  }
+  let suffix = 2;
+  while (existingLower.has(`${base} (${suffix})`.toLowerCase())) {
+    suffix += 1;
+  }
+  return `${base} (${suffix})`;
+}
+
 /**
- * Fleet & Device Enrolment page (Spec 7.3, M1).
- * Connects stock T3 Code workers via pairing URL, shows worker version/health warnings,
- * and enrols/revokes browser devices with narrow worker scopes.
+ * Unified T3-native Settings → Environments page (`/settings/connections`).
+ * Lists Master, Echo worker servers, and any browser-only saved T3 environments in one
+ * `<SettingsPageContainer>` with zero flowchart clutter.
  */
-export function FleetView() {
+export function EchoEnvironmentsSettings() {
   const { state, mutate } = useEcho();
   const t3Threads = useT3ThreadShells();
+  const searchableSetting = useSearchableSetting();
+  const { environments: t3Environments } = useEnvironments();
+  const primaryEnvironment = usePrimaryEnvironment();
+  const removeEnvironment = useAtomCommand(environmentCatalog.remove, { reportFailure: false });
+  const setEnvironmentEnabled = useAtomCommand(environmentCatalog.setEnabled, {
+    reportFailure: false,
+  });
 
+  const addWorkerFormId = useId();
+  const [addWorkerDialogOpen, setAddWorkerDialogOpen] = useState(false);
   const [pairingUrl, setPairingUrl] = useState("");
   const [workerName, setWorkerName] = useState("");
-  const [deviceLabel, setDeviceLabel] = useState("");
-  const [enrolmentBundle, setEnrolmentBundle] = useState<ReadonlyArray<EnrolmentCredential> | null>(
-    null,
-  );
-  const [copiedEnvId, setCopiedEnvId] = useState<string | null>(null);
-  const [qrEnvId, setQrEnvId] = useState<string | null>(null);
-  const [removeWorkerTarget, setRemoveWorkerTarget] = useState<FleetEnvironment | null>(null);
-  const [revokeDeviceTarget, setRevokeDeviceTarget] = useState<Device | null>(null);
+  const [addWorkerError, setAddWorkerError] = useState<string | null>(null);
+  const [pairingHelpOpen, setPairingHelpOpen] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [removeWorkerTarget, setRemoveWorkerTarget] = useState<FleetEnvironment | null>(null);
 
-  const addWorkerSectionRef = useRef<HTMLElement>(null);
-  const pairingInputRef = useRef<HTMLInputElement>(null);
+  const [addBackendDialogOpen, setAddBackendDialogOpen] = useState(false);
+  const [routeTarget, setRouteTarget] = useState<EnvironmentPresentation | null>(null);
+  const [savedBackendError, setSavedBackendError] = useState<string | null>(null);
+  const [removingSavedEnvironmentId, setRemovingSavedEnvironmentId] =
+    useState<EnvironmentId | null>(null);
 
-  const environments = selectFleetEnvironments(state);
-  const devices = selectActiveDevices(state);
-  const onlineCount = environments.filter((e) => e.status === "connected").length;
+  const isConnecting = state.status === "connecting" || state.status === "disconnected";
+  const isOffline = state.status === "unavailable";
+  const desktopBridge = typeof window !== "undefined" ? window.desktopBridge : undefined;
 
-  // Count active non-orchestrator work threads per environment
+  const fleetEnvironments = selectFleetEnvironments(state);
+  const masterEnv = fleetEnvironments.find((e) => e.role === "master") ?? null;
+  const workerEnvs = fleetEnvironments.filter((e) => e.role === "worker");
+  const envMap = new Map<EnvironmentId, FleetEnvironment>(
+    fleetEnvironments.map((e) => [e.environmentId, e]),
+  );
+
+  const savedEnvironments = t3Environments.filter(
+    (environment) => environment.entry.target._tag !== "PrimaryConnectionTarget",
+  );
+  const listedEnvironments = savedEnvironments.filter(
+    (environment) => !isDesktopLocalConnectionTarget(environment.entry.target),
+  );
+  const fleetEnvIds = new Set<string>(fleetEnvironments.map((e) => e.environmentId));
+  const extraSavedEnvironments = listedEnvironments.filter(
+    (environment) => !fleetEnvIds.has(environment.environmentId),
+  );
+
+  const loadBalancingEnvironments = [
+    ...(primaryEnvironment ? [primaryEnvironment] : []),
+    ...savedEnvironments.filter((environment) => environment.entry.enabled),
+  ].filter((environment) => environment.connection.phase !== "unsupported");
+
+  const totalCount = fleetEnvironments.length + extraSavedEnvironments.length;
+  const onlineCount =
+    fleetEnvironments.filter((e) => e.status === "connected").length +
+    extraSavedEnvironments.filter((e) => e.connection.phase === "connected").length;
+
+  // Count only active, non-deleted, non-archived, non-orchestrator work threads per environment
   const orchestratorThreadIds = new Set<ThreadId>();
-  for (const project of state.projects.values()) {
-    if (project.orchestratorThreadId) orchestratorThreadIds.add(project.orchestratorThreadId);
+  if (state.homeOrchestratorThreadId) {
+    orchestratorThreadIds.add(state.homeOrchestratorThreadId);
   }
-  const workThreadCounts = new Map<string, number>();
-  for (const thread of t3Threads) {
-    if (orchestratorThreadIds.has(thread.id) || thread.deletedAt || thread.archivedAt) continue;
-    workThreadCounts.set(thread.environmentId, (workThreadCounts.get(thread.environmentId) ?? 0) + 1);
+  for (const project of state.projects.values()) {
+    if (project.orchestratorThreadId) {
+      orchestratorThreadIds.add(project.orchestratorThreadId);
+    }
   }
 
-  const focusAddWorker = () => {
-    addWorkerSectionRef.current?.scrollIntoView({ behavior: "smooth", block: "center" });
-    setTimeout(() => {
-      pairingInputRef.current?.focus();
-    }, 150);
+  const threadCountByEnv = new Map<string, number>();
+  for (const t of t3Threads) {
+    if (t.deletedAt || t.archivedAt || orchestratorThreadIds.has(t.id)) continue;
+    threadCountByEnv.set(t.environmentId, (threadCountByEnv.get(t.environmentId) ?? 0) + 1);
+  }
+
+  // Build "What runs where" mapping from active projects, members, and preferred machines
+  const activeProjects = selectActiveProjects(state);
+  const projectEnvironmentRows = activeProjects.map((project) => {
+    const repoCountByEnv = new Map<EnvironmentId, number>();
+    for (const member of state.members) {
+      if (member.echoProjectId !== project.id) continue;
+      repoCountByEnv.set(
+        member.environmentId,
+        (repoCountByEnv.get(member.environmentId) ?? 0) + 1,
+      );
+    }
+    const policyMachines = state.policies.get(project.id)?.machines ?? [];
+    const envIds: Array<EnvironmentId> = [];
+    const seen = new Set<EnvironmentId>();
+    for (const envId of policyMachines) {
+      if (!seen.has(envId)) {
+        seen.add(envId);
+        envIds.push(envId);
+      }
+    }
+    for (const envId of repoCountByEnv.keys()) {
+      if (!seen.has(envId)) {
+        seen.add(envId);
+        envIds.push(envId);
+      }
+    }
+    return {
+      project,
+      environments: envIds.map((envId) => ({
+        envId,
+        env: envMap.get(envId) ?? null,
+        repoCount: repoCountByEnv.get(envId) ?? 0,
+      })),
+    };
+  });
+
+  const handleAddBackendDialogOpenChange = (open: boolean) => {
+    setAddBackendDialogOpen(open);
+    if (open) {
+      setRouteTarget(null);
+    } else {
+      setSavedBackendError(null);
+    }
+  };
+
+  const openAddRoute = (target: EnvironmentPresentation) => {
+    setRouteTarget(target);
+    setSavedBackendError(null);
+    setAddBackendDialogOpen(true);
+  };
+
+  const handleSetSavedBackendEnabled = async (environmentId: EnvironmentId, enabled: boolean) => {
+    setSavedBackendError(null);
+    const result = await setEnvironmentEnabled({ environmentId, enabled });
+    if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
+      const error = squashAtomCommandFailure(result);
+      const message =
+        error instanceof Error
+          ? error.message
+          : enabled
+            ? "Failed to switch the environment on."
+            : "Failed to switch the environment off.";
+      setSavedBackendError(message);
+      toastManager.add({
+        type: "error",
+        title: enabled ? "Could not switch environment on" : "Could not switch environment off",
+        description: message,
+      });
+    }
+  };
+
+  const handleRemoveSavedBackend = async (environment: EnvironmentPresentation) => {
+    const confirmed = await requestConfirmDialog(
+      `Remove ${environment.label} from this device?\nThis forgets its pairing, credentials, and cached threads here. Switch it off instead to keep it saved.`,
+      { variant: "destructive" },
+    );
+    if (confirmed !== true) return;
+    setRemovingSavedEnvironmentId(environment.environmentId);
+    setSavedBackendError(null);
+    const result = await removeEnvironment(environment.environmentId);
+    setRemovingSavedEnvironmentId(null);
+    if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
+      const error = squashAtomCommandFailure(result);
+      const message = error instanceof Error ? error.message : "Failed to remove environment.";
+      setSavedBackendError(message);
+      toastManager.add({
+        type: "error",
+        title: "Could not remove environment",
+        description: message,
+      });
+    }
   };
 
   const handleAddWorker = async () => {
     const trimmed = pairingUrl.trim();
     if (!trimmed || busy) return;
+    setAddWorkerError(null);
     setBusy(true);
     try {
       await mutate(ECHO_RPC_METHODS.fleetAddWorker, {
@@ -122,11 +311,15 @@ export function FleetView() {
       });
       setPairingUrl("");
       setWorkerName("");
-      toastManager.add({ title: "Worker server connected", type: "success" });
+      setPairingHelpOpen(false);
+      setAddWorkerDialogOpen(false);
+      toastManager.add({ title: "Worker connected", type: "success" });
     } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setAddWorkerError(msg);
       toastManager.add({
-        title: "Failed to add worker",
-        description: err instanceof Error ? err.message : String(err),
+        title: "Couldn't connect worker",
+        description: msg,
         type: "error",
       });
     } finally {
@@ -143,10 +336,10 @@ export function FleetView() {
         environmentId: target.environmentId,
       });
       setRemoveWorkerTarget(null);
-      toastManager.add({ title: `Removed "${target.name}" from fleet` });
+      toastManager.add({ title: `Removed "${target.name}"` });
     } catch (err) {
       toastManager.add({
-        title: "Failed to remove worker",
+        title: "Couldn't save change",
         description: err instanceof Error ? err.message : String(err),
         type: "error",
       });
@@ -155,494 +348,400 @@ export function FleetView() {
     }
   };
 
-  const handleEnrolDevice = async () => {
-    if (busy) return;
-    const label = deviceLabel.trim() || "Browser device";
-    setBusy(true);
-    try {
-      const res = await mutate<{
-        readonly device: Device;
-        readonly credentials: ReadonlyArray<EnrolmentCredential>;
-      }>(ECHO_RPC_METHODS.fleetEnrolDevice, { label });
-      setEnrolmentBundle(res.credentials);
-      setQrEnvId(null);
-      setCopiedEnvId(null);
-      setDeviceLabel("");
-      toastManager.add({ title: `Enrolled "${res.device.label}"`, type: "success" });
-    } catch (err) {
-      toastManager.add({
-        title: "Device enrolment failed",
-        description: err instanceof Error ? err.message : String(err),
-        type: "error",
-      });
-    } finally {
-      setBusy(false);
-    }
-  };
+  const masterLabel = primaryEnvironment?.label ?? masterEnv?.name ?? "This machine";
+  const masterVersion = formatVersion(
+    masterEnv?.t3Version ?? primaryEnvironment?.serverConfig?.environment.serverVersion ?? null,
+  );
+  const masterStatusMeta = masterEnv
+    ? envStatusMeta(masterEnv.status)
+    : primaryEnvironment
+      ? {
+          label:
+            primaryEnvironment.connection.phase === "connected"
+              ? "Connected"
+              : primaryEnvironment.connection.phase === "connecting" ||
+                  primaryEnvironment.connection.phase === "reconnecting"
+                ? "Connecting"
+                : "Offline",
+          dotClass: connectionPhaseDotClassName(primaryEnvironment.connection.phase),
+          pingClass:
+            primaryEnvironment.connection.phase === "connecting" ||
+            primaryEnvironment.connection.phase === "reconnecting"
+              ? "bg-warning/60 duration-2000"
+              : null,
+        }
+      : {
+          label: isOffline ? "Offline" : "Connecting",
+          dotClass: isOffline ? "bg-muted-foreground/40" : "bg-warning",
+          pingClass: isOffline ? null : "bg-warning/60 duration-2000",
+        };
+  const masterWorkCount = masterEnv ? (threadCountByEnv.get(masterEnv.environmentId) ?? 0) : 0;
+  const masterSubtitleParts = [
+    "Master",
+    masterStatusMeta.label,
+    masterVersion,
+    masterEnv?.lastSeenAt ? `Seen ${relativeTime(masterEnv.lastSeenAt)}` : null,
+    "Orchestration",
+    masterWorkCount > 0
+      ? `${masterWorkCount} active ${masterWorkCount === 1 ? "thread" : "threads"}`
+      : null,
+  ].filter((part): part is string => part !== null);
 
-  const handleConfirmRevokeDevice = async () => {
-    if (!revokeDeviceTarget || busy) return;
-    const target = revokeDeviceTarget;
-    setBusy(true);
-    try {
-      await mutate(ECHO_RPC_METHODS.fleetRevokeDevice, { deviceId: target.id });
-      setRevokeDeviceTarget(null);
-      toastManager.add({ title: `Revoked "${target.label}"` });
-    } catch (err) {
-      toastManager.add({
-        title: "Failed to revoke device",
-        description: err instanceof Error ? err.message : String(err),
-        type: "error",
-      });
-    } finally {
-      setBusy(false);
-    }
-  };
+  const sectionDescription =
+    isConnecting && totalCount === 0
+      ? "Syncing environments… · Master orchestrates Echo across your machines."
+      : isOffline && totalCount === 0
+        ? "Echo Master is offline · Retrying connection automatically."
+        : `${onlineCount}/${totalCount} online · Master orchestrates Echo across your machines. Add stock T3 Code workers or direct server connections.`;
 
-  const handleCopyPairingUrl = async (cred: EnrolmentCredential) => {
-    try {
-      await navigator.clipboard.writeText(cred.pairingUrl);
-      setCopiedEnvId(cred.environmentId);
-      toastManager.add({ title: `Copied pairing URL for ${cred.environmentName}` });
-      setTimeout(() => {
-        setCopiedEnvId((prev) => (prev === cred.environmentId ? null : prev));
-      }, 2000);
-    } catch {
-      toastManager.add({
-        title: "Could not copy to clipboard",
-        type: "error",
-      });
-    }
-  };
+  const remoteEnvironmentsSearch = searchableSetting("remote-environments");
 
   return (
-    <SidebarInset className="flex h-dvh min-h-0 flex-1 flex-col overflow-hidden bg-background">
-      <EchoPageHeader
-        left={
-          <div className="flex min-w-0 items-center gap-2">
-            <span className="truncate text-sm font-medium text-foreground">
-              Fleet &amp; Devices
-            </span>
-            <Badge
-              variant={onlineCount === environments.length && environments.length > 0 ? "success" : "secondary"}
-              size="sm"
-              className="tabular-nums"
+    <SettingsPageContainer>
+      {isElectron && desktopBridge ? (
+        <SettingsSection id="this-app" title="This app">
+          <LocalEnvironmentSetting />
+        </SettingsSection>
+      ) : null}
+
+      <SettingsSection
+        id={remoteEnvironmentsSearch.id}
+        title={remoteEnvironmentsSearch.title}
+        description={sectionDescription}
+        headerAction={
+          <div className="flex items-center gap-1.5">
+            <AddEnvironmentDialog
+              open={addBackendDialogOpen}
+              routeTarget={routeTarget}
+              error={savedBackendError}
+              savedEnvironments={savedEnvironments}
+              onOpenChange={handleAddBackendDialogOpenChange}
+              onErrorChange={setSavedBackendError}
+            />
+            <Button
+              size="xs"
+              disabled={isOffline}
+              onClick={() => {
+                setAddWorkerError(null);
+                setAddWorkerDialogOpen(true);
+              }}
             >
-              {onlineCount}/{environments.length} online
-            </Badge>
+              <PlusIcon className="size-3" />
+              <span>Add worker</span>
+            </Button>
           </div>
         }
-        right={
-          <Button size="xs" onClick={focusAddWorker}>
-            <PlusIcon className="size-3.5" />
-            <span>Add worker</span>
-          </Button>
-        }
-      />
+      >
+        {isConnecting && fleetEnvironments.length === 0 && extraSavedEnvironments.length === 0 ? (
+          <div className="space-y-2.5 px-3 py-3 sm:px-4">
+            <Skeleton shape="block" className="h-4 w-44" />
+            <Skeleton shape="block" className="h-3.5 w-72" />
+          </div>
+        ) : isOffline && fleetEnvironments.length === 0 && extraSavedEnvironments.length === 0 ? (
+          <div className="px-3 py-3 sm:px-4">
+            <Alert variant="warning" size="compact">
+              <AlertTriangleIcon className="size-4" />
+              <AlertTitle>Echo Master is offline</AlertTitle>
+              <AlertDescription>
+                {state.error || "Unable to reach the Echo control plane. Retrying automatically."}
+              </AlertDescription>
+            </Alert>
+          </div>
+        ) : (
+          <>
+            {masterEnv || primaryEnvironment ? (
+              <EnvironmentRow
+                kind={resolveEnvironmentMachineKind(primaryEnvironment?.serverConfig ?? null)}
+                label={masterLabel}
+                subtitle={<span className="tabular-nums">{masterSubtitleParts.join(" · ")}</span>}
+                below={
+                  masterEnv?.versionWarning ? (
+                    <div className="mt-2">
+                      <Alert variant="warning" size="compact">
+                        <AlertTriangleIcon className="size-3.5" />
+                        <AlertDescription>{masterEnv.versionWarning}</AlertDescription>
+                      </Alert>
+                    </div>
+                  ) : null
+                }
+              >
+                <Badge variant="secondary" size="sm">
+                  Master
+                </Badge>
+                <ConnectionStatusDot
+                  tooltipText={`${masterLabel} · ${masterStatusMeta.label}`}
+                  dotClassName={masterStatusMeta.dotClass}
+                  pingClassName={masterStatusMeta.pingClass}
+                />
+              </EnvironmentRow>
+            ) : null}
 
-      <ScrollArea className="min-h-0 flex-1">
-        <div className="mx-auto max-w-[1040px] space-y-8 px-6 pt-8 pb-20 sm:px-10">
-          {/* Header */}
-          <header className="space-y-1.5">
-            <h1 className="text-2xl font-semibold tracking-[-0.022em] text-foreground tabular-nums">
-              {environments.length} {environments.length === 1 ? "server" : "servers"} ·{" "}
-              {devices.length} enrolled {devices.length === 1 ? "device" : "devices"}
-            </h1>
-            <p className="max-w-[66ch] text-sm text-muted-foreground">
-              Master runs orchestration only. Workers run stock T3 Code with zero Echo software
-              installed.
-            </p>
-          </header>
+            {workerEnvs.map((worker) => {
+              const statusMeta = envStatusMeta(worker.status);
+              const versionText = formatVersion(worker.t3Version);
+              const workCount = threadCountByEnv.get(worker.environmentId) ?? 0;
 
-          {/* Server Cards Grid */}
-          <section className="space-y-2.5">
-            <h2 className="text-xs font-medium text-muted-foreground">T3 Code servers</h2>
-            <div className="grid gap-4 md:grid-cols-2">
-              {environments.map((env) => {
-                const status = statusMeta(env.status);
-                const threadCount = workThreadCounts.get(env.environmentId) ?? 0;
-
-                return (
-                  <article
-                    key={env.environmentId}
-                    className="flex flex-col overflow-hidden rounded-xl border border-border bg-card"
-                  >
-                    {/* Card Header */}
-                    <div className="flex items-start justify-between gap-3 p-4">
-                      <div className="flex min-w-0 items-center gap-3">
-                        <span className="flex size-8 shrink-0 items-center justify-center rounded-lg border border-border/80 bg-secondary/60 text-foreground">
-                          {env.role === "master" ? (
-                            <CpuIcon className="size-4" />
-                          ) : (
-                            <ServerIcon className="size-4" />
-                          )}
-                        </span>
-                        <div className="min-w-0 space-y-1">
-                          <div className="flex flex-wrap items-center gap-1.5">
-                            <h3 className="truncate text-sm font-semibold text-foreground">
-                              {env.name}
-                            </h3>
-                            <Badge variant="outline" size="sm">
-                              {env.role === "master" ? "Master" : "Worker"}
-                            </Badge>
-                            <Badge variant={status.variant} size="sm" className="gap-1.5">
-                              <span
-                                aria-hidden="true"
-                                className={cn("size-1.5 rounded-full", status.dotClass)}
-                              />
-                              <span>{status.label}</span>
-                            </Badge>
-                          </div>
-                        </div>
-                      </div>
-
-                      {env.role === "worker" ? (
-                        <Button
-                          variant="ghost-destructive"
-                          size="xs"
-                          disabled={busy}
-                          onClick={() => setRemoveWorkerTarget(env)}
-                        >
-                          <Trash2Icon className="size-3.5" />
-                          <span>Remove</span>
-                        </Button>
+              return (
+                <EnvironmentRow
+                  key={worker.environmentId}
+                  kind="server"
+                  label={worker.name}
+                  subtitle={
+                    <span className="tabular-nums">
+                      <span className={cn(worker.status === "auth_failed" && "text-destructive")}>
+                        {statusMeta.label}
+                      </span>
+                      {worker.endpointUrl ? (
+                        <>
+                          {" · "}
+                          <span className="font-mono text-2xs">{worker.endpointUrl}</span>
+                        </>
                       ) : null}
-                    </div>
-
-                    {/* Version warning */}
-                    {env.versionWarning ? (
-                      <div className="px-4 pb-3">
-                        <Alert variant="warning" size="compact">
-                          <AlertTriangleIcon className="size-3.5" />
-                          <AlertDescription>{env.versionWarning}</AlertDescription>
-                        </Alert>
+                      {versionText ? ` · ${versionText}` : null}
+                      {worker.lastSeenAt ? ` · Seen ${relativeTime(worker.lastSeenAt)}` : null}
+                      {` · ${workCount} active ${workCount === 1 ? "thread" : "threads"}`}
+                    </span>
+                  }
+                  below={
+                    worker.status === "auth_failed" || worker.versionWarning ? (
+                      <div className="mt-2 space-y-1.5">
+                        {worker.status === "auth_failed" ? (
+                          <Alert variant="warning" size="compact">
+                            <AlertTriangleIcon className="size-3.5" />
+                            <AlertDescription>
+                              Session authentication failed for {worker.name}. Remove this worker
+                              and add it again with a fresh pairing URL from that server.
+                            </AlertDescription>
+                          </Alert>
+                        ) : null}
+                        {worker.versionWarning ? (
+                          <Alert variant="warning" size="compact">
+                            <AlertTriangleIcon className="size-3.5" />
+                            <AlertDescription>{worker.versionWarning}</AlertDescription>
+                          </Alert>
+                        ) : null}
                       </div>
-                    ) : null}
-
-                    {/* Structured KV rows */}
-                    <dl className="mt-auto divide-y divide-border/70 border-t border-border/70 text-xs">
-                      <div className="flex items-center justify-between gap-4 px-4 py-2.5">
-                        <dt className="shrink-0 text-muted-foreground">Endpoint</dt>
-                        <dd
-                          className="min-w-0 truncate font-mono text-[11px] text-foreground"
-                          title={env.endpointUrl}
-                        >
-                          {env.endpointUrl || "This machine"}
-                        </dd>
-                      </div>
-
-                      <div className="flex items-center justify-between gap-4 px-4 py-2.5">
-                        <dt className="shrink-0 text-muted-foreground">T3 Code version</dt>
-                        <dd className="font-mono text-[11px] text-foreground tabular-nums">
-                          {env.t3Version ? `v${env.t3Version}` : "Unknown"}
-                        </dd>
-                      </div>
-
-                      <div className="flex items-center justify-between gap-4 px-4 py-2.5">
-                        <dt className="shrink-0 text-muted-foreground">Last seen</dt>
-                        <dd className="text-foreground tabular-nums">
-                          {relativeTime(env.lastSeenAt)}
-                        </dd>
-                      </div>
-
-                      <div className="flex items-center justify-between gap-4 px-4 py-2.5">
-                        <dt className="shrink-0 text-muted-foreground">Work threads</dt>
-                        <dd className="text-foreground tabular-nums">
-                          {env.role === "master"
-                            ? "Orchestration only"
-                            : `${threadCount} ${threadCount === 1 ? "thread" : "threads"}`}
-                        </dd>
-                      </div>
-
-                      <div className="flex flex-col gap-2 px-4 py-2.5 sm:flex-row sm:items-start sm:justify-between">
-                        <dt className="shrink-0 pt-0.5 text-muted-foreground">
-                          Capabilities &amp; scopes
-                        </dt>
-                        <dd className="flex flex-wrap gap-1 sm:justify-end">
-                          {env.capabilities.length === 0 && env.scopes.length === 0 ? (
-                            <span className="text-muted-foreground">None reported</span>
-                          ) : (
-                            <>
-                              {env.capabilities.map((cap) => (
-                                <Badge key={`cap:${cap}`} variant="secondary" size="sm">
-                                  {cap}
-                                </Badge>
-                              ))}
-                              {env.scopes.map((scope) => (
-                                <Badge
-                                  key={`scope:${scope}`}
-                                  variant="outline"
-                                  size="sm"
-                                  className="font-mono text-[10px]"
-                                >
-                                  {scope}
-                                </Badge>
-                              ))}
-                            </>
-                          )}
-                        </dd>
-                      </div>
-                    </dl>
-                  </article>
-                );
-              })}
-            </div>
-          </section>
-
-          {/* Add Stock T3 Code Worker Card */}
-          <section ref={addWorkerSectionRef} className="space-y-2.5">
-            <h2 className="text-xs font-medium text-muted-foreground">
-              Add stock T3 Code worker
-            </h2>
-            <div className="space-y-3 rounded-xl border border-border bg-card p-5">
-              <p className="text-xs text-muted-foreground">
-                Run stock T3 Code on any machine and paste its pairing URL here.
-              </p>
-              <div className="grid gap-2.5 sm:grid-cols-[1fr_200px_auto]">
-                <Input
-                  ref={pairingInputRef}
-                  placeholder="Paste T3 Code worker pairing URL..."
-                  value={pairingUrl}
-                  onChange={(e) => setPairingUrl(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter") void handleAddWorker();
-                  }}
-                />
-                <Input
-                  placeholder="Optional label (e.g. GPU box)"
-                  value={workerName}
-                  onChange={(e) => setWorkerName(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter") void handleAddWorker();
-                  }}
-                />
-                <Button
-                  disabled={!pairingUrl.trim() || busy}
-                  onClick={() => void handleAddWorker()}
+                    ) : null
+                  }
                 >
-                  <PlusIcon className="size-4" />
-                  <span>Add worker</span>
-                </Button>
-              </div>
-            </div>
-          </section>
-
-          {/* Enrolled Browser Devices Section */}
-          <section className="space-y-2.5">
-            <h2 className="text-xs font-medium text-muted-foreground">
-              Enrolled browser devices
-            </h2>
-            <div className="overflow-hidden rounded-xl border border-border bg-card">
-              {/* Enrol bar */}
-              <div className="space-y-3 border-b border-border p-4">
-                <p className="text-xs text-muted-foreground">
-                  Each device receives narrow-scoped worker credentials without{" "}
-                  <code className="font-mono text-[11px] text-foreground">access.write</code>.
-                  Revoking a device ends its Master session and every worker grant in one step.
-                </p>
-                <div className="flex flex-col gap-2 sm:flex-row">
-                  <Input
-                    placeholder="Device label (e.g. MacBook Chrome, iPhone Safari)"
-                    value={deviceLabel}
-                    onChange={(e) => setDeviceLabel(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter") void handleEnrolDevice();
-                    }}
+                  <ConnectionStatusDot
+                    tooltipText={`${worker.name} · ${statusMeta.label}`}
+                    dotClassName={statusMeta.dotClass}
+                    pingClassName={statusMeta.pingClass}
                   />
-                  <Button disabled={busy} onClick={() => void handleEnrolDevice()}>
-                    <PlusIcon className="size-4" />
-                    <span>Enrol device</span>
+                  <Button
+                    variant="ghost-destructive"
+                    size="icon-xs"
+                    aria-label={`Remove ${worker.name}`}
+                    disabled={busy}
+                    onClick={() => setRemoveWorkerTarget(worker)}
+                  >
+                    <Trash2Icon className="size-3.5" />
                   </Button>
-                </div>
+                </EnvironmentRow>
+              );
+            })}
+
+            {extraSavedEnvironments.map((environment) => (
+              <SavedBackendListRow
+                key={environment.environmentId}
+                environment={environment}
+                removingEnvironmentId={removingSavedEnvironmentId}
+                onSetEnabled={handleSetSavedBackendEnabled}
+                onRemove={handleRemoveSavedBackend}
+                onAddRoute={openAddRoute}
+              />
+            ))}
+          </>
+        )}
+      </SettingsSection>
+
+      {/* Compact "What runs where" project-to-environment map */}
+      {state.status === "connected" && projectEnvironmentRows.length > 0 ? (
+        <SettingsSection
+          id="echo-what-runs-where"
+          title="What runs where"
+          description="Which servers hold repositories or preferred worker placement for each active project."
+        >
+          {projectEnvironmentRows.map(({ project, environments: mappedEnvs }) => (
+            <SettingsRow
+              key={project.id}
+              title={
+                <span className="inline-flex items-center gap-2">
+                  <ProjectMonogram name={project.name} color={project.color} size="xs" />
+                  <span>{project.name}</span>
+                </span>
+              }
+              control={
+                mappedEnvs.length === 0 ? (
+                  <span className="text-xs text-muted-foreground">Any connected server</span>
+                ) : (
+                  <div className="flex flex-wrap items-center justify-end gap-1.5">
+                    {mappedEnvs.map(({ envId, env, repoCount }) => {
+                      const dotClass = env
+                        ? envStatusMeta(env.status).dotClass
+                        : "bg-muted-foreground/40";
+                      return (
+                        <Badge key={envId} variant="outline" size="sm">
+                          <span className="inline-flex items-center gap-1.5 tabular-nums">
+                            <span
+                              aria-hidden="true"
+                              className={cn("size-1.5 rounded-full", dotClass)}
+                            />
+                            <span>{env?.name ?? envId}</span>
+                            {repoCount > 0 ? (
+                              <span className="text-muted-foreground">
+                                · {repoCount} {repoCount === 1 ? "repo" : "repos"}
+                              </span>
+                            ) : null}
+                          </span>
+                        </Badge>
+                      );
+                    })}
+                  </div>
+                )
+              }
+            />
+          ))}
+        </SettingsSection>
+      ) : null}
+
+      {loadBalancingEnvironments.length >= 2 ? (
+        <>
+          <LoadBalancingSettings environments={loadBalancingEnvironments} />
+          <PullRequestRoutingSettings environments={loadBalancingEnvironments} />
+        </>
+      ) : null}
+
+      <Dialog
+        open={addWorkerDialogOpen}
+        onOpenChange={(open) => {
+          if (busy) return;
+          setAddWorkerDialogOpen(open);
+          if (!open) {
+            setPairingUrl("");
+            setWorkerName("");
+            setAddWorkerError(null);
+            setPairingHelpOpen(false);
+          }
+        }}
+      >
+        <DialogPopup className="max-w-md">
+          <DialogHeader>
+            <DialogTitle>Add worker server</DialogTitle>
+            <DialogDescription>
+              Paste a one-time pairing URL from another machine on your local network, VPN, or
+              Tailscale.
+            </DialogDescription>
+          </DialogHeader>
+          <DialogPanel>
+            <form
+              id={addWorkerFormId}
+              className="grid gap-4"
+              onSubmit={(event) => {
+                event.preventDefault();
+                void handleAddWorker();
+              }}
+            >
+              <div className="grid gap-1.5">
+                <Label htmlFor="echo-worker-pairing-url">Pairing URL</Label>
+                <Input
+                  id="echo-worker-pairing-url"
+                  autoFocus
+                  spellCheck={false}
+                  aria-invalid={addWorkerError !== null}
+                  placeholder="https://box.ts.net/pair#token=..."
+                  value={pairingUrl}
+                  disabled={isOffline || busy}
+                  onChange={(e) => {
+                    setPairingUrl(e.target.value);
+                    if (addWorkerError) setAddWorkerError(null);
+                  }}
+                />
               </div>
 
-              {/* Newly issued credentials bundle (shown once) */}
-              {enrolmentBundle !== null ? (
-                <div className="space-y-3 border-b border-info/25 bg-info/[0.05] p-4">
-                  <div className="flex items-start justify-between gap-3">
-                    <div className="flex items-center gap-2">
-                      <KeyRoundIcon className="size-4 shrink-0 text-info" />
-                      <div>
-                        <p className="text-sm font-medium text-foreground">
-                          Worker enrolment credentials issued (shown once)
-                        </p>
-                        <p className="text-xs text-muted-foreground">
-                          Copy or scan these pairing links on the new device before dismissing.
-                        </p>
-                      </div>
-                    </div>
-                    <Button
-                      variant="ghost-muted"
-                      size="icon-xs"
-                      aria-label="Dismiss credentials panel"
-                      onClick={() => {
-                        setEnrolmentBundle(null);
-                        setQrEnvId(null);
-                      }}
-                    >
-                      <XIcon className="size-3.5" />
-                    </Button>
-                  </div>
+              <div className="grid gap-1.5">
+                <Label htmlFor="echo-worker-label">Label (optional)</Label>
+                <Input
+                  id="echo-worker-label"
+                  placeholder="Defaults to the remote server's name"
+                  value={workerName}
+                  disabled={isOffline || busy}
+                  onChange={(e) => setWorkerName(e.target.value)}
+                />
+              </div>
 
-                  {enrolmentBundle.length === 0 ? (
-                    <p className="text-xs text-muted-foreground">
-                      Master session enrolled. No remote workers are attached yet.
-                    </p>
-                  ) : (
-                    <div className="divide-y divide-border/70 rounded-lg border border-border bg-card">
-                      {enrolmentBundle.map((cred) => {
-                        const isQrOpen = qrEnvId === cred.environmentId;
-                        const isCopied = copiedEnvId === cred.environmentId;
-                        return (
-                          <div key={cred.environmentId} className="space-y-3 p-3">
-                            <div className="flex flex-wrap items-center justify-between gap-2">
-                              <div className="min-w-0 flex-1 space-y-0.5">
-                                <div className="flex flex-wrap items-center gap-1.5">
-                                  <span className="text-xs font-semibold text-foreground">
-                                    {cred.environmentName}
-                                  </span>
-                                  {cred.scopes.map((scope) => (
-                                    <Badge
-                                      key={scope}
-                                      variant="outline"
-                                      size="sm"
-                                      className="font-mono text-[10px]"
-                                    >
-                                      {scope}
-                                    </Badge>
-                                  ))}
-                                </div>
-                                <p
-                                  className="truncate font-mono text-[11px] text-muted-foreground"
-                                  title={cred.pairingUrl}
-                                >
-                                  {cred.pairingUrl}
-                                </p>
-                              </div>
-
-                              <div className="flex shrink-0 items-center gap-1.5">
-                                <Button
-                                  variant="outline"
-                                  size="xs"
-                                  onClick={() => void handleCopyPairingUrl(cred)}
-                                >
-                                  {isCopied ? (
-                                    <CheckIcon className="size-3.5 text-success" />
-                                  ) : (
-                                    <CopyIcon className="size-3.5" />
-                                  )}
-                                  <span>{isCopied ? "Copied" : "Copy"}</span>
-                                </Button>
-                                <Button
-                                  variant={isQrOpen ? "secondary" : "outline"}
-                                  size="xs"
-                                  onClick={() =>
-                                    setQrEnvId(isQrOpen ? null : cred.environmentId)
-                                  }
-                                >
-                                  <QrCodeIcon className="size-3.5" />
-                                  <span>{isQrOpen ? "Hide QR" : "QR code"}</span>
-                                </Button>
-                              </div>
-                            </div>
-
-                            {isQrOpen ? (
-                              <div className="flex flex-col items-center gap-2 rounded-lg border border-border/70 bg-background p-4">
-                                <div className="rounded-lg bg-white p-2.5 shadow-xs">
-                                  <QRCodeSvg
-                                    value={cred.pairingUrl}
-                                    size={156}
-                                    marginSize={1}
-                                    title={`Pairing QR code for ${cred.environmentName}`}
-                                  />
-                                </div>
-                                <p className="text-[11px] text-muted-foreground">
-                                  Scan with your phone to pair with {cred.environmentName}
-                                </p>
-                              </div>
-                            ) : null}
-                          </div>
-                        );
-                      })}
-                    </div>
-                  )}
-                </div>
+              {addWorkerError ? (
+                <Alert variant="error" size="compact">
+                  <AlertTriangleIcon className="size-3.5" />
+                  <AlertDescription>{addWorkerError}</AlertDescription>
+                </Alert>
               ) : null}
 
-              {/* Divided device list */}
-              <div className="divide-y divide-border">
-                {devices.length === 0 ? (
-                  <p className="px-4 py-6 text-center text-xs text-muted-foreground">
-                    No browser devices enrolled yet.
-                  </p>
-                ) : (
-                  devices.map((dev) => {
-                    const grantCount = selectDeviceGrants(state, dev.id).length;
-                    return (
-                      <div
-                        key={dev.id}
-                        className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 text-xs"
-                      >
-                        <div className="flex min-w-0 items-center gap-3">
-                          <span className="flex size-7 shrink-0 items-center justify-center rounded-md border border-border/70 bg-secondary/60 text-muted-foreground">
-                            <LaptopIcon className="size-3.5" />
-                          </span>
-                          <div className="min-w-0 space-y-0.5">
-                            <p className="truncate text-sm font-medium text-foreground">
-                              {dev.label}
-                            </p>
-                            <p className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-muted-foreground tabular-nums">
-                              <span>Enrolled {formatShortDate(dev.enrolledAt)}</span>
-                              <span aria-hidden="true">·</span>
-                              <span>
-                                {grantCount === 0
-                                  ? "Master only"
-                                  : `${grantCount} worker ${grantCount === 1 ? "grant" : "grants"}`}
-                              </span>
-                              {dev.lastSeenAt ? (
-                                <>
-                                  <span aria-hidden="true">·</span>
-                                  <span>Active {relativeTime(dev.lastSeenAt)}</span>
-                                </>
-                              ) : null}
-                            </p>
-                          </div>
-                        </div>
+              <Collapsible open={pairingHelpOpen} onOpenChange={setPairingHelpOpen}>
+                <CollapsibleTrigger className="inline-flex cursor-pointer items-center gap-1.5 text-xs text-muted-foreground transition-colors hover:text-foreground">
+                  <HelpCircleIcon className="size-3.5" />
+                  <span>How to get a pairing URL</span>
+                  {pairingHelpOpen ? (
+                    <ChevronDownIcon className="size-3.5" />
+                  ) : (
+                    <ChevronRightIcon className="size-3.5" />
+                  )}
+                </CollapsibleTrigger>
+                <CollapsiblePanel>
+                  <div className="mt-2 space-y-1.5 rounded-lg border border-border bg-card px-3 py-2.5 text-xs leading-relaxed text-muted-foreground">
+                    <p>
+                      1. On the remote machine, open{" "}
+                      <strong className="font-medium text-foreground">
+                        Settings → Sharing &amp; access
+                      </strong>{" "}
+                      and create a one-time pairing link (or copy the pairing URL printed at server
+                      startup).
+                    </p>
+                    <p>
+                      2. Make sure Master can reach the worker over LAN, VPN, or Tailscale, then
+                      paste the full URL above.
+                    </p>
+                  </div>
+                </CollapsiblePanel>
+              </Collapsible>
+            </form>
+          </DialogPanel>
+          <DialogFooter>
+            <DialogClose render={<Button variant="outline" disabled={busy} />}>Cancel</DialogClose>
+            <Button
+              type="submit"
+              form={addWorkerFormId}
+              disabled={!pairingUrl.trim() || isOffline || busy}
+            >
+              {busy ? (
+                <>
+                  <Spinner size="sm" />
+                  <span>Connecting…</span>
+                </>
+              ) : (
+                <>
+                  <PlusIcon className="size-3.5" />
+                  <span>Add worker</span>
+                </>
+              )}
+            </Button>
+          </DialogFooter>
+        </DialogPopup>
+      </Dialog>
 
-                        <Button
-                          variant="destructive-outline"
-                          size="xs"
-                          disabled={busy}
-                          onClick={() => setRevokeDeviceTarget(dev)}
-                        >
-                          <ShieldOffIcon className="size-3.5" />
-                          <span>Revoke</span>
-                        </Button>
-                      </div>
-                    );
-                  })
-                )}
-              </div>
-            </div>
-          </section>
-        </div>
-      </ScrollArea>
-
-      {/* Confirm remove worker AlertDialog */}
       <AlertDialog
         open={removeWorkerTarget !== null}
         onOpenChange={(open) => {
-          if (!open) setRemoveWorkerTarget(null);
+          if (!open && !busy) setRemoveWorkerTarget(null);
         }}
       >
         <AlertDialogPopup>
           <AlertDialogHeader>
-            <AlertDialogTitle>
-              Remove &ldquo;{removeWorkerTarget?.name}&rdquo;?
-            </AlertDialogTitle>
+            <AlertDialogTitle>Remove &ldquo;{removeWorkerTarget?.name}&rdquo;?</AlertDialogTitle>
             <AlertDialogDescription>
-              Echo will disconnect from this stock T3 Code worker and revoke its stored session
-              token. Repositories and existing threads on that machine will not be deleted.
+              Echo will disconnect from this worker server and revoke its stored session token.
+              Repositories and existing threads on that machine stay untouched.
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
@@ -659,22 +758,438 @@ export function FleetView() {
           </AlertDialogFooter>
         </AlertDialogPopup>
       </AlertDialog>
+    </SettingsPageContainer>
+  );
+}
 
-      {/* Confirm revoke device AlertDialog */}
+/**
+ * Native Settings section for Echo's enrolled browser and mobile devices (`/settings/access`).
+ * Uses T3's `<FoldedSettingsSection>` directly below `Authorized clients` for 100% cohesion.
+ */
+export function EchoDevicesSettingsSection() {
+  const { state, mutate } = useEcho();
+
+  const enrollFormId = useId();
+  const [enrollDialogOpen, setEnrollDialogOpen] = useState(false);
+  const [deviceLabel, setDeviceLabel] = useState("");
+  const [enrollmentBundle, setEnrollmentBundle] =
+    useState<ReadonlyArray<EnrolmentCredential> | null>(null);
+  const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [openQrId, setOpenQrId] = useState<string | null>(null);
+  const [expandedDeviceIds, setExpandedDeviceIds] = useState<ReadonlySet<string>>(() => new Set());
+  const [busy, setBusy] = useState(false);
+  const [revokeDeviceTarget, setRevokeDeviceTarget] = useState<Device | null>(null);
+
+  const isConnecting = state.status === "connecting" || state.status === "disconnected";
+  const isOffline = state.status === "unavailable";
+
+  const devices = selectActiveDevices(state);
+  const environments = selectFleetEnvironments(state);
+  const envMap = new Map<EnvironmentId, FleetEnvironment>(
+    environments.map((e) => [e.environmentId, e]),
+  );
+
+  const summary = isConnecting
+    ? "Syncing…"
+    : isOffline
+      ? "Offline"
+      : devices.length === 0
+        ? "No devices enrolled"
+        : `${devices.length} ${devices.length === 1 ? "device" : "devices"}`;
+
+  const toggleExpandedDevice = (deviceId: string) => {
+    setExpandedDeviceIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(deviceId)) {
+        next.delete(deviceId);
+      } else {
+        next.add(deviceId);
+      }
+      return next;
+    });
+  };
+
+  const handleCopyText = async (key: string, text: string, toastTitle = "Copied pairing link") => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedId(key);
+      toastManager.add({ title: toastTitle });
+      window.setTimeout(() => {
+        setCopiedId((cur) => (cur === key ? null : cur));
+      }, 1500);
+    } catch {
+      toastManager.add({ title: "Clipboard unavailable", type: "error" });
+    }
+  };
+
+  const handleEnrollDevice = async () => {
+    const trimmed = deviceLabel.trim();
+    if (!trimmed || busy) return;
+    const uniqueLabel = makeUniqueDeviceLabel(trimmed, devices);
+    setBusy(true);
+    try {
+      const res = await mutate<{
+        readonly device: Device;
+        readonly credentials: ReadonlyArray<EnrolmentCredential>;
+      }>(ECHO_RPC_METHODS.fleetEnrolDevice, { label: uniqueLabel });
+      setEnrollmentBundle(res.credentials);
+      setOpenQrId(null);
+      setDeviceLabel("");
+      setEnrollDialogOpen(false);
+      toastManager.add({ title: `Enrolled "${res.device.label}"`, type: "success" });
+    } catch (err) {
+      toastManager.add({
+        title: "Device enrollment failed",
+        description: err instanceof Error ? err.message : String(err),
+        type: "error",
+      });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleCopyAllCredentials = () => {
+    if (!enrollmentBundle || enrollmentBundle.length === 0) return;
+    const combined = enrollmentBundle
+      .map((cred) => `${cred.environmentName}: ${cred.pairingUrl}`)
+      .join("\n");
+    void handleCopyText("cred:all", combined, "Copied all pairing links");
+  };
+
+  const handleConfirmRevokeDevice = async () => {
+    if (!revokeDeviceTarget || busy) return;
+    const target = revokeDeviceTarget;
+    setBusy(true);
+    try {
+      await mutate(ECHO_RPC_METHODS.fleetRevokeDevice, { deviceId: target.id });
+      setRevokeDeviceTarget(null);
+      toastManager.add({ title: `Revoked "${target.label}"` });
+    } catch (err) {
+      toastManager.add({
+        title: "Couldn't save change",
+        description: err instanceof Error ? err.message : String(err),
+        type: "error",
+      });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const credentialsCard =
+    enrollmentBundle !== null ? (
+      <div className="px-3 py-3 sm:px-4">
+        <div className="space-y-2.5 rounded-lg border border-info/30 bg-card p-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <p className="text-xs font-medium text-foreground">Pairing links issued (shown once)</p>
+            {enrollmentBundle.length > 1 ? (
+              <Button variant="outline" size="xs" onClick={handleCopyAllCredentials}>
+                {copiedId === "cred:all" ? (
+                  <CheckIcon className="size-3 text-success-foreground" />
+                ) : (
+                  <CopyIcon className="size-3" />
+                )}
+                <span>{copiedId === "cred:all" ? "Copied all" : "Copy all"}</span>
+              </Button>
+            ) : null}
+          </div>
+
+          {enrollmentBundle.length === 0 ? (
+            <p className="text-xs text-muted-foreground">
+              Device enrolled on Master. Add a worker server in Environments to issue worker grants.
+            </p>
+          ) : (
+            <div className="divide-y divide-border/60 rounded-lg border border-border bg-card">
+              {enrollmentBundle.map((cred, index) => {
+                const key = `cred:${cred.environmentId}`;
+                const qrOpen = openQrId === key;
+                const env = envMap.get(cred.environmentId);
+                const isMaster = env ? env.role === "master" : index === 0;
+                return (
+                  <div key={cred.environmentId} className="space-y-2 p-2.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="min-w-0 flex-1 space-y-0.5">
+                        <div className="flex items-center gap-1.5">
+                          <p className="truncate text-xs font-medium text-foreground">
+                            {cred.environmentName}
+                          </p>
+                          <Badge variant={isMaster ? "secondary" : "outline"} size="sm">
+                            {isMaster ? "Master" : "Worker"}
+                          </Badge>
+                        </div>
+                        <p className="truncate font-mono text-2xs text-muted-foreground">
+                          {cred.pairingUrl}
+                        </p>
+                      </div>
+                      <div className="flex shrink-0 items-center gap-1">
+                        <Button
+                          variant="outline"
+                          size="xs"
+                          onClick={() => void handleCopyText(key, cred.pairingUrl)}
+                        >
+                          {copiedId === key ? (
+                            <CheckIcon className="size-3 text-success-foreground" />
+                          ) : (
+                            <CopyIcon className="size-3" />
+                          )}
+                          <span>{copiedId === key ? "Copied" : "Copy"}</span>
+                        </Button>
+                        <Button
+                          variant={qrOpen ? "secondary" : "outline"}
+                          size="xs"
+                          onClick={() => setOpenQrId(qrOpen ? null : key)}
+                        >
+                          <QrCodeIcon className="size-3" />
+                          <span>QR</span>
+                        </Button>
+                      </div>
+                    </div>
+                    {qrOpen ? (
+                      <div className="flex flex-col items-center gap-1.5 rounded-lg border border-border bg-card p-3">
+                        <div className="rounded-md bg-white p-2">
+                          <QRCodeSvg
+                            value={cred.pairingUrl}
+                            size={148}
+                            title={`Pairing QR for ${cred.environmentName}`}
+                          />
+                        </div>
+                        <p className="text-2xs text-muted-foreground">
+                          Scan on your phone to pair with {cred.environmentName}
+                        </p>
+                      </div>
+                    ) : null}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+            <p className="text-2xs text-muted-foreground">
+              Save these links before closing. They cannot be viewed again.
+            </p>
+            <Button
+              variant="outline"
+              size="xs"
+              onClick={() => {
+                setEnrollmentBundle(null);
+                setOpenQrId(null);
+              }}
+            >
+              <CheckIcon className="size-3" />
+              <span>I&apos;ve saved these credentials</span>
+            </Button>
+          </div>
+        </div>
+      </div>
+    ) : undefined;
+
+  return (
+    <>
+      <FoldedSettingsSection
+        id="echo-devices"
+        title="Fleet devices"
+        summary={summary}
+        control={
+          <Button size="xs" disabled={isOffline || busy} onClick={() => setEnrollDialogOpen(true)}>
+            <PlusIcon className="size-3" />
+            <span>Enroll device</span>
+          </Button>
+        }
+        collapsedContent={credentialsCard}
+      >
+        <p className="px-3 py-2.5 text-xs text-muted-foreground sm:px-4">
+          Issue narrow-scoped pairing links for a browser or phone across Master and workers.
+          Revoking a device terminates its Master session and worker grants together.
+        </p>
+
+        {credentialsCard}
+
+        {isConnecting && devices.length === 0 ? (
+          <div className="space-y-2.5 px-3 py-3 sm:px-4">
+            <Skeleton shape="block" className="h-4 w-44" />
+            <Skeleton shape="block" className="h-3.5 w-64" />
+          </div>
+        ) : isOffline && devices.length === 0 ? (
+          <div className="px-3 py-3 sm:px-4">
+            <Alert variant="warning" size="compact">
+              <AlertTriangleIcon className="size-4" />
+              <AlertTitle>Echo Master is offline</AlertTitle>
+              <AlertDescription>
+                {state.error || "Enrolled devices will appear once Echo Master reconnects."}
+              </AlertDescription>
+            </Alert>
+          </div>
+        ) : devices.length === 0 ? (
+          <p className="px-3 py-3 text-xs text-muted-foreground sm:px-4">
+            No devices enrolled yet. Click Enroll device to generate one-time Master and worker
+            pairing links.
+          </p>
+        ) : (
+          devices.map((dev) => {
+            const grants = selectDeviceGrants(state, dev.id);
+            const isExpanded = expandedDeviceIds.has(dev.id);
+            return (
+              <div key={dev.id} className="first:rounded-t-xl last:rounded-b-xl px-3 py-3 sm:px-4">
+                <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+                  <div className="min-w-0 flex-1 space-y-1">
+                    <div className="flex min-h-5 items-center gap-1.5">
+                      <ConnectionStatusDot
+                        tooltipText={
+                          dev.lastSeenAt
+                            ? `Active ${relativeTime(dev.lastSeenAt)}`
+                            : `Enrolled ${formatShortDate(dev.enrolledAt)}`
+                        }
+                        dotClassName="bg-success"
+                      />
+                      <h3 className="truncate text-sm font-medium text-foreground">{dev.label}</h3>
+                    </div>
+                    <p className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-xs text-muted-foreground tabular-nums">
+                      <span>Enrolled {formatShortDate(dev.enrolledAt)}</span>
+                      <span aria-hidden>·</span>
+                      {grants.length > 0 ? (
+                        <button
+                          type="button"
+                          aria-expanded={isExpanded}
+                          onClick={() => toggleExpandedDevice(dev.id)}
+                          className="inline-flex cursor-pointer items-center gap-1 font-medium text-foreground/85 transition-colors hover:text-foreground hover:underline"
+                        >
+                          <span>
+                            Master + {grants.length} worker{" "}
+                            {grants.length === 1 ? "grant" : "grants"}
+                          </span>
+                          {isExpanded ? (
+                            <ChevronDownIcon className="size-3" />
+                          ) : (
+                            <ChevronRightIcon className="size-3" />
+                          )}
+                        </button>
+                      ) : (
+                        <span>Master only</span>
+                      )}
+                      {dev.lastSeenAt ? (
+                        <>
+                          <span aria-hidden>·</span>
+                          <span>Active {relativeTime(dev.lastSeenAt)}</span>
+                        </>
+                      ) : null}
+                    </p>
+                  </div>
+                  <div className="flex w-full shrink-0 items-center gap-2 sm:w-auto sm:justify-end">
+                    <Button
+                      variant="destructive-outline"
+                      size="xs"
+                      disabled={busy}
+                      onClick={() => setRevokeDeviceTarget(dev)}
+                    >
+                      <ShieldOffIcon className="size-3" />
+                      <span>Revoke</span>
+                    </Button>
+                  </div>
+                </div>
+                {grants.length > 0 && isExpanded ? (
+                  <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
+                    {grants.map((grant) => {
+                      const env = envMap.get(grant.environmentId);
+                      const dotClass = env
+                        ? envStatusMeta(env.status).dotClass
+                        : "bg-muted-foreground/40";
+                      return (
+                        <Badge key={grant.environmentId} variant="outline" size="sm">
+                          <span className="inline-flex items-center gap-1.5 tabular-nums">
+                            <span
+                              aria-hidden="true"
+                              className={cn("size-1.5 rounded-full", dotClass)}
+                            />
+                            <span>{env?.name ?? grant.environmentId}</span>
+                            <span className="text-muted-foreground">
+                              · {grant.scopes.length}{" "}
+                              {grant.scopes.length === 1 ? "scope" : "scopes"}
+                            </span>
+                          </span>
+                        </Badge>
+                      );
+                    })}
+                  </div>
+                ) : null}
+              </div>
+            );
+          })
+        )}
+      </FoldedSettingsSection>
+
+      <Dialog
+        open={enrollDialogOpen}
+        onOpenChange={(open) => {
+          if (busy) return;
+          setEnrollDialogOpen(open);
+          if (!open) setDeviceLabel("");
+        }}
+      >
+        <DialogPopup className="max-w-md">
+          <DialogHeader>
+            <DialogTitle>Enroll a device</DialogTitle>
+            <DialogDescription>
+              Give the browser or phone a recognizable name so you can identify or revoke its Master
+              and worker access later.
+            </DialogDescription>
+          </DialogHeader>
+          <DialogPanel>
+            <form
+              id={enrollFormId}
+              className="grid gap-4"
+              onSubmit={(event) => {
+                event.preventDefault();
+                void handleEnrollDevice();
+              }}
+            >
+              <div className="grid gap-1.5">
+                <Label htmlFor="echo-enroll-device-label">Device name</Label>
+                <Input
+                  id="echo-enroll-device-label"
+                  autoFocus
+                  placeholder="e.g. MacBook Chrome, iPhone Safari"
+                  value={deviceLabel}
+                  disabled={isOffline || busy}
+                  onChange={(e) => setDeviceLabel(e.target.value)}
+                />
+              </div>
+            </form>
+          </DialogPanel>
+          <DialogFooter>
+            <DialogClose render={<Button variant="outline" disabled={busy} />}>Cancel</DialogClose>
+            <Button
+              type="submit"
+              form={enrollFormId}
+              disabled={!deviceLabel.trim() || isOffline || busy}
+            >
+              {busy ? (
+                <>
+                  <Spinner size="sm" />
+                  <span>Enrolling…</span>
+                </>
+              ) : (
+                <>
+                  <PlusIcon className="size-3.5" />
+                  <span>Enroll device</span>
+                </>
+              )}
+            </Button>
+          </DialogFooter>
+        </DialogPopup>
+      </Dialog>
+
       <AlertDialog
         open={revokeDeviceTarget !== null}
         onOpenChange={(open) => {
-          if (!open) setRevokeDeviceTarget(null);
+          if (!open && !busy) setRevokeDeviceTarget(null);
         }}
       >
         <AlertDialogPopup>
           <AlertDialogHeader>
-            <AlertDialogTitle>
-              Revoke &ldquo;{revokeDeviceTarget?.label}&rdquo;?
-            </AlertDialogTitle>
+            <AlertDialogTitle>Revoke &ldquo;{revokeDeviceTarget?.label}&rdquo;?</AlertDialogTitle>
             <AlertDialogDescription>
               This immediately terminates the device&apos;s Master session and revokes all of its
-              worker server grants. The device will need to be enrolled again to reconnect.
+              worker server grants. The device must enroll again to reconnect.
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
@@ -691,6 +1206,13 @@ export function FleetView() {
           </AlertDialogFooter>
         </AlertDialogPopup>
       </AlertDialog>
-    </SidebarInset>
+    </>
   );
+}
+
+/**
+ * Combined fallback view (used only if mounted standalone; `/echo/fleet` redirects to `/settings/connections`).
+ */
+export function FleetView() {
+  return <EchoEnvironmentsSettings />;
 }

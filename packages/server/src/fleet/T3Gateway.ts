@@ -98,7 +98,12 @@ export interface T3Gateway {
   readonly revokeWorkerSession: (
     environmentId: EnvironmentId,
     workerSessionId: string,
+    options?: {
+      readonly matchLabels?: ReadonlyArray<string>;
+    },
   ) => Promise<boolean>;
+
+  readonly revokeCurrentWorkerSession?: (environmentId: EnvironmentId) => Promise<boolean>;
 
   readonly pollShellDelta: (
     environmentId: EnvironmentId,
@@ -147,11 +152,22 @@ export interface T3Gateway {
     readonly question: string;
   }) => Promise<{ readonly answer: string; readonly sideChatThreadId: ThreadId | null }>;
 
+  readonly ensureMasterOrchestratorThread?: (input: {
+    readonly existingThreadId: ThreadId | null;
+    readonly workspacePath: string;
+    readonly title: string;
+    readonly provider?: string;
+    readonly model?: string;
+    readonly effort?: string;
+  }) => Promise<{ readonly threadId: ThreadId; readonly projectId: ProjectId }>;
+
   readonly sendMasterOrchestratorWake: (input: {
     readonly orchestratorThreadId: ThreadId | null;
     readonly workspacePath: string;
+    readonly title?: string;
     readonly provider: string;
     readonly model: string;
+    readonly effort?: string;
     readonly prompt: string;
   }) => Promise<{ readonly threadId: ThreadId; readonly runId: RunId }>;
 }

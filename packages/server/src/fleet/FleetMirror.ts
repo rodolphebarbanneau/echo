@@ -99,7 +99,9 @@ export class FleetMirror {
       const delta = await this.gateway.pollShellDelta(environmentId, state.cursor);
       state.cursor = delta.cursor;
       const now = nowIso();
-      if (env.status !== "connected" || env.lastSeenAt === null) {
+      const lastSeenMs = env.lastSeenAt ? Date.parse(env.lastSeenAt) : Number.NaN;
+      const staleLastSeen = Number.isNaN(lastSeenMs) || Date.now() - lastSeenMs >= 25_000;
+      if (env.status !== "connected" || staleLastSeen) {
         this.store.saveEnvironment("system:fleet_mirror", {
           ...env,
           status: "connected",

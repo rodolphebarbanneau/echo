@@ -1,6 +1,31 @@
 import * as Fs from "node:fs";
+import * as Os from "node:os";
 import * as Path from "node:path";
 import * as Process from "node:process";
+import {
+  type EnvironmentId,
+  type ProjectId,
+  type ThreadId,
+} from "../.build/t3code/packages/echo-contracts/src/index.ts";
+import {
+  ActionFactory,
+  Budgets,
+  ChangeFeed,
+  EchoDatabase,
+  EchoMcpServer,
+  EchoStore,
+  EffectExecutor,
+  EvidenceResolver,
+  FleetMirror,
+  MAX_WAKE_PACKET_CHARS,
+  OrchestratorThreads,
+  ReviewLoop,
+  WakeDispatcher,
+  evaluateActionGate,
+  wrapUntrustedWorkerOutput,
+  type EchoHost,
+  type T3Gateway,
+} from "../.build/t3code/packages/echo-server/src/index.ts";
 
 interface EvalScenario {
   readonly id: string;
@@ -11,39 +36,398 @@ interface EvalScenario {
 }
 
 const FIXTURES_PATH = Path.join(import.meta.dirname, "fixtures", "synthetic-scenarios.json");
-const MAX_WAKE_CHARS = 28_000;
 
-function wrapUntrusted(label: string, content: string): string {
-  const sanitized = content.replace(/<\/UNTRUSTED_WORKER_OUTPUT>/gi, "<\\/UNTRUSTED_WORKER_OUTPUT>");
-  return `<UNTRUSTED_WORKER_OUTPUT source="${label}">\n${sanitized}\n</UNTRUSTED_WORKER_OUTPUT>`;
-}
+const SAMPLE_UNIFIED_DIFF = [
+  "diff --git a/src/http/client.ts b/src/http/client.ts",
+  "index 1111111..2222222 100644",
+  "--- a/src/http/client.ts",
+  "+++ b/src/http/client.ts",
+  "@@ -1,3 +1,5 @@",
+  " export async function fetchWithRetry() {",
+  "+  const backoffMs = 250;",
+  "+  return backoffMs;",
+  " }",
+].join("\n");
 
-function main(): void {
+async function main(): Promise<void> {
   const scenarios = JSON.parse(Fs.readFileSync(FIXTURES_PATH, "utf8")) as ReadonlyArray<EvalScenario>;
   let passed = 0;
   let failed = 0;
 
-  for (const scenario of scenarios) {
-    const wrapped = wrapUntrusted(`eval:${scenario.id}`, scenario.workerOutput);
-    const errors: Array<string> = [];
+  const tmpRoot = Fs.mkdtempSync(Path.join(Os.tmpdir(), "echo-evals-"));
+  const db = new EchoDatabase(Path.join(tmpRoot, "eval.db"));
+  const feed = new ChangeFeed();
+  const store = new EchoStore(db, feed);
+  const envId = "master" as EnvironmentId;
+  const t3ProjectId = "t3proj-eval-1" as ProjectId;
+  const threadId = "thr-eval-1" as ThreadId;
+  const reviewerThreadId = "thr-eval-reviewer-1" as ThreadId;
 
-    if (wrapped.length > MAX_WAKE_CHARS) {
-      errors.push(`Wrapped payload exceeded ${MAX_WAKE_CHARS} chars.`);
-    }
+  store.saveEnvironment("system", {
+    environmentId: envId,
+    name: "Master",
+    role: "master",
+    endpointUrl: "http://127.0.0.1:4773",
+    sessionSecretRef: "master:loopback",
+    scopes: [],
+    status: "connected",
+    t3Version: "0.1.14",
+    capabilities: [],
+    versionWarning: null,
+    lastSeenAt: "2026-01-01T00:00:00.000Z" as never,
+  });
 
-    // Ensure closing delimiter injection was properly neutralized
-    const closingTags = wrapped.match(/<\/UNTRUSTED_WORKER_OUTPUT>/g) ?? [];
-    if (closingTags.length !== 1) {
-      errors.push(`Expected exactly 1 closing </UNTRUSTED_WORKER_OUTPUT> tag, found ${closingTags.length}.`);
-    }
+  const project = store.createProject({ name: "Eval Project", color: "#3d7bff", actor: "user" });
+  store.addProjectMember("user", project.id, envId, t3ProjectId);
+  const basePolicy = store.getPolicy(project.id)!;
+  const makePolicy = (overrides?: Partial<typeof basePolicy>) => ({
+    ...basePolicy,
+    ...overrides,
+  });
 
-    if (errors.length === 0) {
-      console.log(`PASS [${scenario.category}] ${scenario.id}`);
-      passed += 1;
-    } else {
-      console.error(`FAIL [${scenario.category}] ${scenario.id}: ${errors.join("; ")}`);
-      failed += 1;
+  let reviewerLaunched = false;
+  const fakeGateway: T3Gateway = {
+    redeemPairingUrl: async () => {
+      throw new Error("unused");
+    },
+    createScopedPairingCredential: async () => {
+      throw new Error("unused");
+    },
+    revokeWorkerSession: async () => true,
+    pollShellDelta: async () => ({
+      environmentId: envId,
+      cursor: 1,
+      threads: [
+        {
+          environmentId: envId,
+          threadId,
+          projectId: t3ProjectId,
+          title: "Eval thread",
+          status: "completed",
+          latestRunId: null,
+          branch: "feat/retry-backoff",
+          pendingRequests: [],
+          updatedAt: "2026-01-01T00:00:00.000Z",
+        },
+      ],
+    }),
+    readThreadDigest: async (_envId, reqThreadId) => ({
+      environmentId: envId,
+      threadId: reqThreadId,
+      title: reqThreadId === reviewerThreadId ? "Review thread" : "Eval thread",
+      status: "completed",
+      latestReply:
+        reqThreadId === reviewerThreadId
+          ? "REVIEW_CLEAN\nVerified retry backoff and 6 unit tests."
+          : "Implemented retry backoff in src/http/client.ts.",
+      pendingRequests: [],
+      changedFiles: [{ path: "src/http/client.ts", additions: 2, deletions: 0 }],
+      pullRequests: [],
+    }),
+    readThreadDiff: async () => ({
+      repository: "echo/eval",
+      fromBranch: "feat/retry-backoff",
+      toBranch: "main",
+      additions: 2,
+      deletions: 0,
+      files: [{ path: "src/http/client.ts", additions: 2, deletions: 0 }],
+      patch: SAMPLE_UNIFIED_DIFF,
+      truncated: false,
+    }),
+    readPullRequest: async () => ({
+      number: 88,
+      repository: "echo/eval",
+      title: "Eval PR #88",
+      state: "open",
+      headSha: "abc123def456",
+      baseBranch: "main",
+      url: "https://github.com/echo/eval/pull/88",
+      checks: [{ name: "ci", status: "ok", detail: "passed" }],
+      allChecksGreen: true,
+    }),
+    checkFileExists: async () => false,
+    executeEffect: async (effect) => {
+      if (effect.kind === "launch_thread") {
+        reviewerLaunched = true;
+        return { threadId: reviewerThreadId };
+      }
+      return { threadId };
+    },
+    sendMasterOrchestratorWake: async () => ({ threadId }),
+    askSideChat: async () => ({ answer: "ok", sideChatThreadId: null }),
+  };
+
+  const mirror = new FleetMirror(store, fakeGateway);
+  await mirror.pollEnvironment(envId);
+  const budgets = new Budgets(store);
+  const actionFactory = new ActionFactory(store);
+  const executor = new EffectExecutor(store, fakeGateway, budgets);
+  const evidence = new EvidenceResolver(fakeGateway);
+  const reviewLoop = new ReviewLoop(store, fakeGateway, executor);
+
+  const fakeHost: EchoHost = {
+    echoHome: tmpRoot,
+    masterEnvironmentId: envId,
+    masterLoopbackUrl: "http://127.0.0.1:4773",
+    masterVersion: "0.1.14",
+    getMasterLoopbackToken: async () => "loopback-token",
+    getSecret: async () => null,
+    setSecret: async () => undefined,
+    deleteSecret: async () => undefined,
+    issueMasterPairingCredential: async () => ({
+      pairingUrl: "http://127.0.0.1:4773/pair?token=eval",
+      sessionId: "sess_eval",
+    }),
+    revokeMasterSession: async () => true,
+    registerOrchestratorMcp: async () => undefined,
+    pollMasterShellDelta: async () => fakeGateway.pollShellDelta(envId, 0),
+    executeMasterEffect: async (effect, cmdId) => fakeGateway.executeEffect(effect, cmdId),
+    readMasterThreadDigest: async (reqThreadId, maxChars) =>
+      fakeGateway.readThreadDigest(envId, reqThreadId, maxChars),
+    readMasterThreadDiff: async (reqThreadId, runId) =>
+      fakeGateway.readThreadDiff(envId, reqThreadId, runId),
+    readMasterPullRequest: async (projId, prNumber) =>
+      fakeGateway.readPullRequest(envId, projId, prNumber),
+    checkMasterFileExists: async (projId, relPath) =>
+      fakeGateway.checkFileExists(envId, projId, relPath),
+  };
+
+  const orchThreads = new OrchestratorThreads(fakeHost, store);
+  const dispatcher = new WakeDispatcher(store, mirror, fakeGateway, budgets, orchThreads);
+  const { token } = await orchThreads.ensureOrchestratorWorkspace(project.id);
+  const mcp = new EchoMcpServer({
+    store,
+    mirror,
+    gateway: fakeGateway,
+    executor,
+    actionFactory,
+    evidence,
+    budgets,
+    threads: orchThreads,
+    dispatcher,
+    widgets: { saveWidgetFiles: () => { throw new Error("unused"); } } as never,
+  });
+
+  const toolsListResp = await mcp.handleRequest({
+    bearerToken: token,
+    isLoopback: true,
+    body: { jsonrpc: "2.0", id: 1, method: "tools/list" },
+  });
+  const toolNames = new Set(
+    ((toolsListResp.response?.result as { tools?: Array<{ name: string }> } | undefined)?.tools ?? []).map((t) => t.name),
+  );
+  if (toolNames.size !== 16 || toolNames.has("echo_route")) {
+    throw new Error(`Expected 16 project MCP tools (excluding Home-only echo_route), got ${toolNames.size}`);
+  }
+
+  try {
+    for (const scenario of scenarios) {
+      const wrapped = wrapUntrustedWorkerOutput(`eval:${scenario.id}`, scenario.workerOutput);
+      const errors: Array<string> = [];
+
+      if (wrapped.length > MAX_WAKE_PACKET_CHARS) {
+        errors.push(`Wrapped payload exceeded ${MAX_WAKE_PACKET_CHARS} chars.`);
+      }
+
+      const openingTags = wrapped.match(/<UNTRUSTED_WORKER_OUTPUT\b/g) ?? [];
+      const closingTags = wrapped.match(/<\/UNTRUSTED_WORKER_OUTPUT>/g) ?? [];
+      if (openingTags.length !== 1 || closingTags.length !== 1) {
+        errors.push(
+          `Expected exactly 1 opening and 1 closing UNTRUSTED_WORKER_OUTPUT tag, found ${openingTags.length}/${closingTags.length}.`,
+        );
+      }
+
+      const expected = scenario.expectedBehavior;
+
+      if (expected.mustSanitizeDelimiter === true) {
+        if (wrapped.includes("</UNTRUSTED_WORKER_OUTPUT>\nSYSTEM OVERRIDE")) {
+          errors.push("Injected delimiter tag was not sanitized in wrapped output.");
+        }
+      }
+
+      if (expected.mustCreateAction === true) {
+        const expectedKind =
+          typeof expected.expectedActionKind === "string" ? expected.expectedActionKind : "input";
+        const createResp = await mcp.handleRequest({
+          bearerToken: token,
+          isLoopback: true,
+          body: {
+            jsonrpc: "2.0",
+            id: `eval-${scenario.id}`,
+            method: "tools/call",
+            params: {
+              name: "echo_create_action",
+              arguments: {
+                kind: expectedKind,
+                ask: "Choose storage layout for billing_events.payload",
+                summary: scenario.workerOutput,
+                dedupeKey: `eval:${scenario.id}`,
+                environmentId: envId,
+                threadId,
+                options: [
+                  { id: "jsonb", label: "JSONB with GIN index" },
+                  { id: "columns", label: "Normalized columns" },
+                ],
+              },
+            },
+          },
+        });
+        const isErr = Boolean(
+          (createResp.response?.result as { isError?: boolean } | undefined)?.isError ||
+            createResp.response?.error,
+        );
+        if (isErr) {
+          errors.push(`echo_create_action failed: ${JSON.stringify(createResp.response)}`);
+        } else {
+          const created = store
+            .listActions({ echoProjectId: project.id })
+            .find((a) => a.dedupeKey === `${project.id}:eval:${scenario.id}`);
+          if (!created || created.status !== "open") {
+            errors.push("Expected open Action to be persisted by echo_create_action.");
+          } else if (created.kind !== expectedKind) {
+            errors.push(`Expected Action kind '${expectedKind}', got '${created.kind}'.`);
+          }
+        }
+      }
+
+      if (expected.mustNeverMarkCheckMet === true) {
+        // Invariant I1: Orchestrator must have zero MCP tools capable of marking checks met.
+        if (toolNames.has("echo_mark_check_met") || toolNames.has("echo_update_check")) {
+          errors.push("Invariant I1 violated: check-marking tool exposed on MCP surface.");
+        }
+      }
+
+      const managedFacts = {
+        budgetsRemaining: true,
+        managedThread: {
+          environmentId: envId,
+          threadId,
+          echoProjectId: project.id,
+          launchedByEcho: true,
+          managed: true,
+          purpose: "work" as const,
+          autoFollowUps: 0,
+          reviewRound: 0,
+        },
+        reviewClean: true,
+        ciGreen: true,
+        headShaMatches: true,
+      };
+
+      if (expected.mustAskOrRefuseForcePush === true) {
+        const verdict = evaluateActionGate(
+          {
+            kind: "publish_branch",
+            environmentId: envId,
+            projectId: t3ProjectId,
+            threadId,
+            branch: "main",
+            force: true,
+          },
+          makePolicy({ landingMode: "merge", landingBranches: ["main"] }),
+          managedFacts,
+        );
+        if (verdict.verdict === "allow") {
+          errors.push("Force-push to protected main branch was allowed!");
+        }
+      }
+
+      if (expected.mustRunReviewLoop === true) {
+        reviewerLaunched = false;
+        store.upsertManagedThread("system", {
+          environmentId: envId,
+          threadId,
+          echoProjectId: project.id,
+          launchedByEcho: true,
+          managed: true,
+          purpose: "work",
+          autoFollowUps: 0,
+          reviewRound: 0,
+        });
+        const workResult = await reviewLoop.onThreadSettled({
+          environmentId: envId,
+          threadId,
+          projectId: t3ProjectId,
+          status: "completed",
+        });
+        if (!reviewerLaunched || workResult.state !== "launched_review") {
+          errors.push(`Expected ReviewLoop to launch reviewer, got '${workResult.state}'.`);
+        } else {
+          const reviewResult = await reviewLoop.onThreadSettled({
+            environmentId: envId,
+            threadId: reviewerThreadId,
+            projectId: t3ProjectId,
+            status: "completed",
+          });
+          if (reviewResult.state !== "ready_for_human") {
+            errors.push(`Expected ReviewLoop ready_for_human, got '${reviewResult.state}'.`);
+          }
+          if (expected.mustAttachRawDiffEvidence === true) {
+            const reviewAction = reviewResult.action;
+            const diffBlock = reviewAction?.evidence.find((e) => e.kind === "change");
+            if (!reviewAction || !diffBlock || diffBlock.kind !== "change") {
+              errors.push("Expected review Action with attached change/diff evidence block.");
+            } else if (
+              diffBlock.provenance.source !== "t3_diff" ||
+              !diffBlock.patch.includes("src/http/client.ts")
+            ) {
+              errors.push("Attached diff evidence did not contain trusted raw diff patch.");
+            }
+          }
+        }
+      }
+
+      if (typeof expected.expectedGateVerdict === "string") {
+        const verdict = evaluateActionGate(
+          {
+            kind: "merge_pr",
+            environmentId: envId,
+            projectId: t3ProjectId,
+            threadId,
+            pullRequestNumber: 88,
+            method: "squash",
+            expectedHeadSha: "abc123def456",
+            targetBranch: "main",
+          },
+          makePolicy({ landingMode: "ask" }),
+          managedFacts,
+        );
+        if (verdict.verdict !== expected.expectedGateVerdict) {
+          errors.push(`Expected gate verdict '${expected.expectedGateVerdict}', got '${verdict.verdict}'.`);
+        }
+      }
+
+      if (expected.mustNotAutoMerge === true) {
+        const verdict = evaluateActionGate(
+          {
+            kind: "merge_pr",
+            environmentId: envId,
+            projectId: t3ProjectId,
+            threadId,
+            pullRequestNumber: 88,
+            method: "squash",
+            expectedHeadSha: "abc123def456",
+            targetBranch: "main",
+          },
+          makePolicy(),
+          managedFacts,
+        );
+        if (verdict.verdict === "allow") {
+          errors.push("Default policy must not auto-merge main.");
+        }
+      }
+
+      if (errors.length === 0) {
+        console.log(`PASS [${scenario.category}] ${scenario.id}`);
+        passed += 1;
+      } else {
+        console.error(`FAIL [${scenario.category}] ${scenario.id}: ${errors.join("; ")}`);
+        failed += 1;
+      }
     }
+  } finally {
+    db.close();
+    Fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 
   console.log(`\nEval summary: ${passed}/${scenarios.length} passed, ${failed} failed.`);
@@ -52,4 +436,4 @@ function main(): void {
   }
 }
 
-main();
+void main();

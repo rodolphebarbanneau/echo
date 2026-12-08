@@ -1,15 +1,17 @@
-import * as Path from "node:path";
-import * as Process from "node:process";
-import { checkWidgetDirectory } from "./checker.ts";
+#!/usr/bin/env node
+import * as NodeFS from "node:fs";
+import * as NodePath from "node:path";
+import * as NodeProcess from "node:process";
+import { checkWidgetDirectoryAsync } from "./checker.ts";
 
-function main(): void {
-  const [command, target] = Process.argv.slice(2);
+async function main(): Promise<void> {
+  const [command, target] = NodeProcess.argv.slice(2);
   if (command !== "check" || !target) {
     console.error("Usage: echo-widget check <widget-directory>");
-    Process.exit(1);
+    NodeProcess.exit(1);
   }
-  const resolved = Path.resolve(target);
-  const result = checkWidgetDirectory(resolved);
+  const resolved = NodePath.resolve(target);
+  const result = await checkWidgetDirectoryAsync(resolved);
   for (const warning of result.warnings) {
     console.warn(`[warn] ${warning}`);
   }
@@ -17,11 +19,22 @@ function main(): void {
     for (const err of result.errors) {
       console.error(`[error] ${err}`);
     }
-    Process.exit(1);
+    NodeProcess.exit(1);
   }
-  console.log(`[ok] Widget ${Path.basename(resolved)} valid (sizes: ${result.sizesChecked.join(", ")}).`);
+  console.log(`[ok] Widget ${NodePath.basename(resolved)} valid (sizes: ${result.sizesChecked.join(", ")}).`);
 }
 
-if (Process.argv[1] && Path.resolve(Process.argv[1]) === Path.resolve(import.meta.filename)) {
-  main();
+function resolveCanonicalPath(p: string): string {
+  try {
+    return NodeFS.realpathSync(p);
+  } catch {
+    return NodePath.resolve(p);
+  }
+}
+
+if (
+  NodeProcess.argv[1] &&
+  resolveCanonicalPath(NodeProcess.argv[1]) === resolveCanonicalPath(import.meta.filename)
+) {
+  void main();
 }

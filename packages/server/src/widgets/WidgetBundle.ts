@@ -1,11 +1,29 @@
-import { execFileSync } from "node:child_process";
-import * as Fs from "node:fs";
-import * as Os from "node:os";
-import * as Path from "node:path";
-import * as Zlib from "node:zlib";
-import { WIDGET_LIMITS, type WidgetManifest, type WidgetSlug } from "@echo/contracts";
+import * as NodeChildProcess from "node:child_process";
+import * as NodeFS from "node:fs";
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
+import * as NodeUtil from "node:util";
+import * as NodeZlib from "node:zlib";
+import {
+  WIDGET_LIMITS,
+  WidgetManifest as WidgetManifestSchema,
+  type WidgetManifest,
+  type WidgetSlug,
+} from "@echo/contracts";
 import * as Schema from "effect/Schema";
-import { WidgetManifest as WidgetManifestSchema } from "@echo/contracts";
+import { isBuiltinWidgetSlug } from "../persistence/EchoStore.ts";
+import { assertAllowedHttpUrl } from "./WidgetSandbox.ts";
+
+const execFileAsync = NodeUtil.promisify(NodeChildProcess.execFile);
+const decodeWidgetManifest = Schema.decodeUnknownSync(WidgetManifestSchema);
+
+export const WIDGET_JSON_BUNDLE_FORMAT = "echo-widget-bundle/v1" as const;
+
+export interface WidgetJsonBundlePayload {
+  readonly format: typeof WIDGET_JSON_BUNDLE_FORMAT;
+  readonly slug: string;
+  readonly files: Readonly<Record<string, string>>;
+}
 
 export interface ImportedWidgetPreview {
   readonly slug: WidgetSlug;
@@ -43,11 +61,24 @@ export function createWidgetZipBase64(files: Readonly<Record<string, string>>): 
   let offset = 0;
 
   const sortedEntries = Object.entries(files).sort(([a], [b]) => a.localeCompare(b));
+  if (sortedEntries.length > WIDGET_LIMITS.maxImportFiles) {
+    throw new Error(
+      `Widget archive contains ${sortedEntries.length} entries, exceeding the ${WIDGET_LIMITS.maxImportFiles}-file limit.`,
+    );
+  }
+
+  let totalRawBytes = 0;
   for (const [name, content] of sortedEntries) {
     const cleanName = validateBundleEntryPath(name);
     const nameBuf = Buffer.from(cleanName, "utf8");
     const rawBuf = Buffer.from(content, "utf8");
-    const compressed = Zlib.deflateRawSync(rawBuf);
+    totalRawBytes += rawBuf.length;
+    if (totalRawBytes > WIDGET_LIMITS.maxImportBytes) {
+      throw new Error(
+        `Widget archive uncompressed size exceeds the ${WIDGET_LIMITS.maxImportBytes}-byte limit.`,
+      );
+    }
+    const compressed = NodeZlib.deflateRawSync(rawBuf);
     const crc = crc32(rawBuf);
 
     const localHeader = Buffer.alloc(30);
@@ -103,6 +134,113 @@ export function createWidgetZipBase64(files: Readonly<Record<string, string>>): 
 }
 
 /**
+ * Exports widget files into a deterministic, human-readable `.echo-widget.json` portable bundle.
+ */
+export function createWidgetJsonBundle(
+  slug: WidgetSlug | string,
+  files: Readonly<Record<string, string>>,
+): string {
+  if (!/^[a-z0-9][a-z0-9-]{0,62}$/u.test(slug)) {
+    throw new Error(`Invalid widget slug for JSON bundle: "${slug}"`);
+  }
+  const sortedEntries = Object.entries(files).sort(([a], [b]) => a.localeCompare(b));
+  if (sortedEntries.length > WIDGET_LIMITS.maxImportFiles) {
+    throw new Error(
+      `Widget bundle contains ${sortedEntries.length} files, exceeding the ${WIDGET_LIMITS.maxImportFiles}-file limit.`,
+    );
+  }
+  const cleanFiles: Record<string, string> = {};
+  let totalBytes = 0;
+  for (const [name, content] of sortedEntries) {
+    const cleanName = validateBundleEntryPath(name);
+    totalBytes += Buffer.byteLength(content, "utf8");
+    if (totalBytes > WIDGET_LIMITS.maxImportBytes) {
+      throw new Error(
+        `Widget bundle exceeds the ${WIDGET_LIMITS.maxImportBytes}-byte limit.`,
+      );
+    }
+    cleanFiles[cleanName] = content;
+  }
+
+  const payload: WidgetJsonBundlePayload = {
+    format: WIDGET_JSON_BUNDLE_FORMAT,
+    slug,
+    files: cleanFiles,
+  };
+  return JSON.stringify(payload, null, 2);
+}
+
+/**
+ * Parses and validates a `.echo-widget.json` portable bundle.
+ * Enforces the exact same path-traversal, file-count, byte-size, and manifest validation rules as `.echo-widget.zip`.
+ */
+export function parseWidgetJsonBundle(rawJson: string): ImportedWidgetPreview {
+  if (Buffer.byteLength(rawJson, "utf8") > WIDGET_LIMITS.maxImportBytes * 4) {
+    throw new Error(
+      `Widget JSON bundle payload exceeds the ${WIDGET_LIMITS.maxImportBytes}-byte limit.`,
+    );
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawJson);
+  } catch (err) {
+    throw new Error(
+      `Invalid widget JSON bundle: ${err instanceof Error ? err.message : String(err)}`,
+      { cause: err },
+    );
+  }
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error("Invalid widget JSON bundle: expected a JSON object.");
+  }
+  const record = parsed as Record<string, unknown>;
+  if (record.format !== WIDGET_JSON_BUNDLE_FORMAT) {
+    throw new Error(
+      `Unsupported widget JSON bundle format: expected "${WIDGET_JSON_BUNDLE_FORMAT}".`,
+    );
+  }
+  if (record.slug !== undefined) {
+    if (typeof record.slug !== "string" || !/^[a-z0-9][a-z0-9-]{0,62}$/u.test(record.slug)) {
+      throw new Error(`Invalid widget slug in JSON bundle: "${String(record.slug)}"`);
+    }
+  }
+  if (record.files === null || typeof record.files !== "object" || Array.isArray(record.files)) {
+    throw new Error("Invalid widget JSON bundle: missing files map.");
+  }
+
+  const rawFiles = record.files as Record<string, unknown>;
+  const entries = Object.entries(rawFiles);
+  if (entries.length > WIDGET_LIMITS.maxImportFiles) {
+    throw new Error(
+      `Widget bundle contains ${entries.length} entries, exceeding the ${WIDGET_LIMITS.maxImportFiles}-file limit.`,
+    );
+  }
+
+  const files: Record<string, string> = {};
+  let totalBytes = 0;
+  for (const [rawName, rawContent] of entries) {
+    const cleanName = validateBundleEntryPath(rawName);
+    if (typeof rawContent !== "string") {
+      throw new Error(`Invalid file content for "${cleanName}": expected a UTF-8 string.`);
+    }
+    totalBytes += Buffer.byteLength(rawContent, "utf8");
+    if (totalBytes > WIDGET_LIMITS.maxImportBytes) {
+      throw new Error(
+        `Widget bundle uncompressed size exceeds the ${WIDGET_LIMITS.maxImportBytes}-byte limit.`,
+      );
+    }
+    files[cleanName] = rawContent;
+  }
+
+  const preview = validateImportedFiles(files);
+  if (record.slug !== undefined && record.slug !== preview.manifest.id) {
+    throw new Error(
+      `Widget JSON bundle slug "${record.slug}" does not match widget.json id "${preview.manifest.id}".`,
+    );
+  }
+  return preview;
+}
+
+/**
  * Parses and validates a `.echo-widget.zip` archive (Spec 8.4).
  * Rejects path traversal (`..`), absolute paths, symlinks, > 50 files, > 1 MB uncompressed.
  */
@@ -134,8 +272,17 @@ export function parseWidgetZipBase64(zipBase64: string): ImportedWidgetPreview {
     );
   }
 
+  if (
+    centralOffset > eocdOffset ||
+    centralOffset + centralSize > eocdOffset ||
+    centralOffset + centralSize > buf.length
+  ) {
+    throw new Error("Corrupted widget zip central directory bounds.");
+  }
+
   const files: Record<string, string> = {};
-  let totalUncompressed = 0;
+  let totalDeclaredUncompressed = 0;
+  let totalActualUncompressed = 0;
   let cursor = centralOffset;
   const end = centralOffset + centralSize;
 
@@ -144,6 +291,7 @@ export function parseWidgetZipBase64(zipBase64: string): ImportedWidgetPreview {
       throw new Error("Corrupted widget zip central directory.");
     }
     const method = buf.readUInt16LE(cursor + 10);
+    const expectedCrc = buf.readUInt32LE(cursor + 16);
     const compressedSize = buf.readUInt32LE(cursor + 20);
     const uncompressedSize = buf.readUInt32LE(cursor + 24);
     const nameLen = buf.readUInt16LE(cursor + 28);
@@ -152,19 +300,24 @@ export function parseWidgetZipBase64(zipBase64: string): ImportedWidgetPreview {
     const externalAttr = buf.readUInt32LE(cursor + 38);
     const localHeaderOffset = buf.readUInt32LE(cursor + 42);
 
+    const nextCursor = cursor + 46 + nameLen + extraLen + commentLen;
+    if (nextCursor > end || cursor + 46 + nameLen > buf.length) {
+      throw new Error("Corrupted widget zip central directory entry bounds.");
+    }
+
     const unixMode = (externalAttr >>> 16) & 0o170000;
     if (unixMode === 0o120000) {
       throw new Error("Widget archive contains a symlink, which is forbidden.");
     }
 
     const rawName = buf.subarray(cursor + 46, cursor + 46 + nameLen).toString("utf8");
-    cursor += 46 + nameLen + extraLen + commentLen;
+    cursor = nextCursor;
 
     if (rawName.endsWith("/")) continue; // directory entry
     const cleanName = validateBundleEntryPath(rawName);
 
-    totalUncompressed += uncompressedSize;
-    if (totalUncompressed > WIDGET_LIMITS.maxImportBytes) {
+    totalDeclaredUncompressed += uncompressedSize;
+    if (totalDeclaredUncompressed > WIDGET_LIMITS.maxImportBytes) {
       throw new Error(
         `Widget archive uncompressed size exceeds the ${WIDGET_LIMITS.maxImportBytes}-byte limit.`,
       );
@@ -176,15 +329,37 @@ export function parseWidgetZipBase64(zipBase64: string): ImportedWidgetPreview {
     const localNameLen = buf.readUInt16LE(localHeaderOffset + 26);
     const localExtraLen = buf.readUInt16LE(localHeaderOffset + 28);
     const dataStart = localHeaderOffset + 30 + localNameLen + localExtraLen;
+    if (dataStart > buf.length || dataStart + compressedSize > buf.length) {
+      throw new Error(`Corrupted widget zip entry bounds for ${cleanName}.`);
+    }
     const dataSlice = buf.subarray(dataStart, dataStart + compressedSize);
 
     let extracted: Buffer;
     if (method === 0) {
       extracted = dataSlice;
     } else if (method === 8) {
-      extracted = Zlib.inflateRawSync(dataSlice, { maxOutputLength: WIDGET_LIMITS.maxImportBytes });
+      extracted = NodeZlib.inflateRawSync(dataSlice, { maxOutputLength: WIDGET_LIMITS.maxImportBytes });
     } else {
       throw new Error(`Unsupported zip compression method (${method}) for ${cleanName}.`);
+    }
+
+    if (extracted.length !== uncompressedSize) {
+      throw new Error(
+        `Widget zip entry size mismatch for ${cleanName}: declared ${uncompressedSize}, actual ${extracted.length}.`,
+      );
+    }
+    const actualCrc = crc32(extracted);
+    if (actualCrc !== expectedCrc) {
+      throw new Error(
+        `Widget zip CRC-32 mismatch for ${cleanName}: expected 0x${expectedCrc.toString(16)}, got 0x${actualCrc.toString(16)}.`,
+      );
+    }
+
+    totalActualUncompressed += extracted.length;
+    if (totalActualUncompressed > WIDGET_LIMITS.maxImportBytes) {
+      throw new Error(
+        `Widget archive uncompressed size exceeds the ${WIDGET_LIMITS.maxImportBytes}-byte limit.`,
+      );
     }
 
     files[cleanName] = extracted.toString("utf8");
@@ -195,8 +370,9 @@ export function parseWidgetZipBase64(zipBase64: string): ImportedWidgetPreview {
 
 /**
  * Shallow-clones a widget from an `https://` Git URL and validates every file before committing (Spec 8.4).
+ * Enforces SSRF private/loopback IP blocking and disables `file://` git transport and interactive prompts.
  */
-export function previewWidgetFromGitUrl(gitUrl: string): ImportedWidgetPreview {
+export async function previewWidgetFromGitUrl(gitUrl: string): Promise<ImportedWidgetPreview> {
   let parsed: URL;
   try {
     parsed = new URL(gitUrl);
@@ -207,14 +383,30 @@ export function previewWidgetFromGitUrl(gitUrl: string): ImportedWidgetPreview {
     throw new Error("Only https:// Git URLs are allowed for widget import.");
   }
 
-  const tmpDir = Fs.mkdtempSync(Path.join(Os.tmpdir(), "echo-widget-git-"));
+  await assertAllowedHttpUrl(parsed.toString(), [parsed.origin]);
+
+  const tmpDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "echo-widget-git-"));
   try {
-    execFileSync(
+    await execFileAsync(
       "git",
-      ["clone", "--depth", "1", "--no-recurse-submodules", parsed.toString(), tmpDir],
+      [
+        "-c",
+        "protocol.file.allow=never",
+        "clone",
+        "--depth",
+        "1",
+        "--no-recurse-submodules",
+        "--",
+        parsed.toString(),
+        tmpDir,
+      ],
       {
-        stdio: ["ignore", "pipe", "pipe"],
         timeout: 20_000,
+        maxBuffer: 1024 * 1024,
+        env: {
+          ...process.env,
+          GIT_TERMINAL_PROMPT: "0",
+        },
       },
     );
 
@@ -222,9 +414,9 @@ export function previewWidgetFromGitUrl(gitUrl: string): ImportedWidgetPreview {
     let totalBytes = 0;
 
     const walk = (dir: string, relBase: string) => {
-      for (const entry of Fs.readdirSync(dir, { withFileTypes: true })) {
+      for (const entry of NodeFS.readdirSync(dir, { withFileTypes: true })) {
         if (entry.name === ".git") continue;
-        const abs = Path.join(dir, entry.name);
+        const abs = NodePath.join(dir, entry.name);
         const rel = relBase ? `${relBase}/${entry.name}` : entry.name;
         if (entry.isSymbolicLink()) {
           throw new Error(`Widget Git repo contains a symlink (${rel}), which is forbidden.`);
@@ -236,7 +428,7 @@ export function previewWidgetFromGitUrl(gitUrl: string): ImportedWidgetPreview {
             throw new Error(`Widget Git repo exceeds the ${WIDGET_LIMITS.maxImportFiles}-file limit.`);
           }
           const clean = validateBundleEntryPath(rel);
-          const content = Fs.readFileSync(abs);
+          const content = NodeFS.readFileSync(abs);
           totalBytes += content.length;
           if (totalBytes > WIDGET_LIMITS.maxImportBytes) {
             throw new Error(`Widget Git repo exceeds the ${WIDGET_LIMITS.maxImportBytes}-byte limit.`);
@@ -249,18 +441,18 @@ export function previewWidgetFromGitUrl(gitUrl: string): ImportedWidgetPreview {
     walk(tmpDir, "");
     return validateImportedFiles(files);
   } finally {
-    Fs.rmSync(tmpDir, { recursive: true, force: true });
+    NodeFS.rmSync(tmpDir, { recursive: true, force: true });
   }
 }
 
 export function validateBundleEntryPath(rawPath: string): string {
-  const normalized = rawPath.replace(/\\/g, "/");
+  const normalized = rawPath.replace(/\\/gu, "/");
   if (
     !normalized ||
     normalized.startsWith("/") ||
-    /^[a-zA-Z]:/.test(normalized) ||
+    /^[a-zA-Z]:/u.test(normalized) ||
     normalized.includes("\0") ||
-    normalized.split("/").some((seg) => seg === ".." || seg === ".")
+    normalized.split("/").some((seg) => seg === ".." || seg === "." || seg.length === 0)
   ) {
     throw new Error(`Rejected unsafe bundle path: "${rawPath}"`);
   }
@@ -285,7 +477,15 @@ export function validateImportedFiles(files: Record<string, string>): ImportedWi
   }
 
   const parsedJson = JSON.parse(manifestRaw) as unknown;
-  const manifest = Schema.decodeUnknownSync(WidgetManifestSchema)(parsedJson);
+  const manifest = decodeWidgetManifest(parsedJson);
+  if (isBuiltinWidgetSlug(manifest.id)) {
+    throw new Error(`Built-in widget slug "${manifest.id}" is reserved and cannot be imported.`);
+  }
+  if (!manifest.sizes.includes(manifest.defaultSize)) {
+    throw new Error(
+      `Invalid widget.json: defaultSize "${manifest.defaultSize}" must be included in sizes.`,
+    );
+  }
 
   const warnings: Array<string> = [];
   if ((manifest.capabilities.http?.length ?? 0) > 0) {

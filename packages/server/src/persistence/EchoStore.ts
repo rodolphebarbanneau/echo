@@ -7,6 +7,7 @@ import {
   type ActionId,
   type ActivityEntry,
   type ActivityId,
+  type AnyWidgetSlug,
   type Board,
   type BoardId,
   type BoardSlug,
@@ -34,6 +35,7 @@ import {
   type LearnedRule,
   type LearnedRuleId,
   type ManagedThread,
+  type OrchestratorProfile,
   type ProjectId,
   type ProjectMember,
   type ProjectPolicy,
@@ -93,14 +95,26 @@ const BUILTIN_WIDGET_DEFS: ReadonlyArray<{
   { slug: "handled_for_you", defaultSize: "l", homeDefault: true, projectDefault: true },
   { slug: "pull_requests", defaultSize: "l", homeDefault: true, projectDefault: true },
   { slug: "builds", defaultSize: "l", homeDefault: true, projectDefault: true },
-  { slug: "usage_and_limits", defaultSize: "s", homeDefault: true },
+  { slug: "usage_and_limits", defaultSize: "l", homeDefault: true },
   { slug: "where_it_works", defaultSize: "s", projectDefault: true },
   { slug: "rules", defaultSize: "s", projectDefault: true },
 ];
 
+export const BUILTIN_WIDGET_SLUGS: ReadonlySet<string> = new Set<string>(
+  BUILTIN_WIDGET_DEFS.map((d) => d.slug),
+);
+
+export function isBuiltinWidgetSlug(slug: string): boolean {
+  return BUILTIN_WIDGET_SLUGS.has(slug);
+}
+
+const MUTATION_CACHE_MAX_ROWS = 1_000;
+const MUTATION_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
+
 export class EchoStore {
   readonly database: EchoDatabase;
   readonly feed: ChangeFeed;
+  private mutationSavesSincePrune = 0;
 
   constructor(database: EchoDatabase, feed: ChangeFeed) {
     this.database = database;
@@ -158,22 +172,64 @@ export class EchoStore {
     return result;
   }
 
-  // ── Client mutation idempotency ─────────────────────────────────────────────
+  // ── Client mutation idempotency (scoped by mutationId + method + actor) ─────
 
-  getCachedMutation<T>(mutationId: string): T | null {
-    const row = this.db
-      .prepare(`SELECT response_json FROM client_mutation WHERE mutation_id = ?`)
-      .get(mutationId) as { readonly response_json: string } | undefined;
-    return row ? (JSON.parse(row.response_json) as T) : null;
+  private mutationCacheKey(mutationId: string, method: string, actor: string): string {
+    return `${actor}\u001f${method}\u001f${mutationId}`;
   }
 
-  saveCachedMutation(mutationId: string, method: string, response: unknown): void {
+  getCachedMutation<T>(mutationId: string, method: string, actor: string): T | null {
+    const scopedKey = this.mutationCacheKey(mutationId, method, actor);
+    const row = this.db
+      .prepare(
+        `SELECT response_json, created_at FROM client_mutation WHERE mutation_id = ? AND method = ?`,
+      )
+      .get(scopedKey, method) as
+      | { readonly response_json: string; readonly created_at: string }
+      | undefined;
+    if (!row) return null;
+    const createdAtMs = Date.parse(row.created_at);
+    if (Number.isFinite(createdAtMs) && Date.now() - createdAtMs > MUTATION_CACHE_TTL_MS) {
+      this.db.prepare(`DELETE FROM client_mutation WHERE mutation_id = ?`).run(scopedKey);
+      return null;
+    }
+    return JSON.parse(row.response_json) as T;
+  }
+
+  saveCachedMutation(
+    mutationId: string,
+    method: string,
+    actor: string,
+    response: unknown,
+  ): void {
+    const scopedKey = this.mutationCacheKey(mutationId, method, actor);
     this.db
       .prepare(
-        `INSERT OR IGNORE INTO client_mutation (mutation_id, method, response_json, created_at)
+        `INSERT OR REPLACE INTO client_mutation (mutation_id, method, response_json, created_at)
          VALUES (?, ?, ?, ?)`,
       )
-      .run(mutationId, method, JSON.stringify(response), nowIso());
+      .run(scopedKey, method, JSON.stringify(response), nowIso());
+    this.mutationSavesSincePrune += 1;
+    if (this.mutationSavesSincePrune >= 32) {
+      this.mutationSavesSincePrune = 0;
+      this.pruneCachedMutations();
+    }
+  }
+
+  pruneCachedMutations(nowMs = Date.now(), maxRows = MUTATION_CACHE_MAX_ROWS): number {
+    const cutoffIso = new Date(nowMs - MUTATION_CACHE_TTL_MS).toISOString();
+    const expiredRes = this.db
+      .prepare(`DELETE FROM client_mutation WHERE created_at < ?`)
+      .run(cutoffIso);
+    const excessRes = this.db
+      .prepare(
+        `DELETE FROM client_mutation
+         WHERE mutation_id NOT IN (
+           SELECT mutation_id FROM client_mutation ORDER BY created_at DESC LIMIT ?
+         )`,
+      )
+      .run(maxRows);
+    return Number(expiredRes.changes) + Number(excessRes.changes);
   }
 
   // ── Seeding built-in widgets and default Home board ─────────────────────────
@@ -382,6 +438,69 @@ export class EchoStore {
     });
   }
 
+  deleteProject(actor: string, id: EchoProjectId): boolean {
+    const existing = this.getProject(id);
+    if (!existing) return false;
+    return this.commit(actor, "project.deleted", "project", id, { name: existing.name }, (emit) => {
+      const boards = this.db
+        .prepare(`SELECT id FROM board WHERE echo_project_id = ?`)
+        .all(id) as Array<{ readonly id: string }>;
+      const boardWidgets = this.db
+        .prepare(
+          `SELECT bw.id FROM board_widget bw
+           JOIN board b ON b.id = bw.board_id
+           WHERE b.echo_project_id = ?`,
+        )
+        .all(id) as Array<{ readonly id: string }>;
+      const goals = this.db
+        .prepare(`SELECT id FROM goal WHERE echo_project_id = ?`)
+        .all(id) as Array<{ readonly id: string }>;
+      const links = this.db
+        .prepare(
+          `SELECT tl.id FROM thread_link tl
+           JOIN goal_check gc ON gc.id = tl.check_id
+           JOIN goal g ON g.id = gc.goal_id
+           WHERE g.echo_project_id = ?`,
+        )
+        .all(id) as Array<{ readonly id: string }>;
+      const rules = this.db
+        .prepare(`SELECT id FROM learned_rule WHERE echo_project_id = ?`)
+        .all(id) as Array<{ readonly id: string }>;
+      const members = this.db
+        .prepare(`SELECT environment_id, t3_project_id FROM project_member WHERE echo_project_id = ?`)
+        .all(id) as Array<{ readonly environment_id: string; readonly t3_project_id: string }>;
+
+      const res = this.db.prepare(`DELETE FROM echo_project WHERE id = ?`).run(id);
+      if (Number(res.changes) === 0) return false;
+
+      for (const bw of boardWidgets) {
+        emit({ kind: "board_widget_deleted", id: bw.id as BoardWidgetId });
+      }
+      for (const b of boards) {
+        emit({ kind: "board_deleted", id: b.id as BoardId });
+      }
+      for (const l of links) {
+        emit({ kind: "link_deleted", id: l.id as ThreadLinkId });
+      }
+      for (const g of goals) {
+        emit({ kind: "goal_deleted", id: g.id as GoalId });
+      }
+      for (const r of rules) {
+        emit({ kind: "rule_deleted", id: r.id as LearnedRuleId });
+      }
+      for (const m of members) {
+        emit({
+          kind: "member_deleted",
+          echoProjectId: id,
+          environmentId: m.environment_id as EnvironmentId,
+          t3ProjectId: m.t3_project_id as ProjectId,
+        });
+      }
+      emit({ kind: "project_deleted", id });
+      return true;
+    });
+  }
+
   addProjectMember(
     actor: string,
     echoProjectId: EchoProjectId,
@@ -515,6 +634,13 @@ export class EchoStore {
     });
   }
 
+  getLearnedRule(ruleId: LearnedRuleId): LearnedRule | null {
+    const row = this.db.prepare(`SELECT * FROM learned_rule WHERE id = ?`).get(ruleId) as
+      | Record<string, unknown>
+      | undefined;
+    return row ? this.mapRule(row) : null;
+  }
+
   toggleLearnedRule(actor: string, ruleId: LearnedRuleId, enabled: boolean): LearnedRule {
     const row = this.db.prepare(`SELECT * FROM learned_rule WHERE id = ?`).get(ruleId) as
       | Record<string, unknown>
@@ -558,6 +684,7 @@ export class EchoStore {
     readonly title: string;
     readonly dueAt?: IsoDateTime | null;
     readonly closeMode?: Goal["closeMode"];
+    readonly status?: Goal["status"];
     readonly loopEnabled?: boolean;
     readonly loopSchedule?: string | null;
   }): Goal {
@@ -567,7 +694,7 @@ export class EchoStore {
       title: input.title,
       dueAt: input.dueAt ?? null,
       closeMode: input.closeMode ?? "all_checks",
-      status: "active",
+      status: input.status ?? "active",
       loopEnabled: input.loopEnabled ?? false,
       loopSchedule: input.loopSchedule ?? null,
       createdAt: nowIso(),
@@ -629,6 +756,27 @@ export class EchoStore {
         );
       emit({ kind: "goal", value: updated });
       return updated;
+    });
+  }
+
+  deleteGoal(actor: string, goalId: GoalId): boolean {
+    const existing = this.getGoal(goalId);
+    if (!existing) return false;
+    return this.commit(actor, "goal.deleted", "goal", goalId, { title: existing.title }, (emit) => {
+      const links = this.db
+        .prepare(
+          `SELECT tl.id FROM thread_link tl
+           JOIN goal_check gc ON gc.id = tl.check_id
+           WHERE gc.goal_id = ?`,
+        )
+        .all(goalId) as Array<{ readonly id: string }>;
+      const res = this.db.prepare(`DELETE FROM goal WHERE id = ?`).run(goalId);
+      if (Number(res.changes) === 0) return false;
+      for (const l of links) {
+        emit({ kind: "link_deleted", id: l.id as ThreadLinkId });
+      }
+      emit({ kind: "goal_deleted", id: goalId });
+      return true;
     });
   }
 
@@ -995,6 +1143,13 @@ export class EchoStore {
 
     if (existingRow) {
       const existing = this.mapAction(existingRow);
+      // Do not resurrect already-dismissed or snoozed Actions when background loops re-upsert the same dedupeKey.
+      if (
+        input.status === "open" &&
+        (existing.status === "dismissed" || existing.status === "snoozed")
+      ) {
+        return existing;
+      }
       const updated: Action = {
         ...existing,
         ...input,
@@ -1218,6 +1373,13 @@ export class EchoStore {
     });
   }
 
+  getWake(wakeId: WakeId): WakeRecord | null {
+    const row = this.db.prepare(`SELECT * FROM wake WHERE id = ?`).get(wakeId) as
+      | Record<string, unknown>
+      | undefined;
+    return row ? this.mapWake(row) : null;
+  }
+
   countWakesSince(echoProjectId: EchoProjectId, sinceIso: string): number {
     const row = this.db
       .prepare(
@@ -1416,6 +1578,13 @@ export class EchoStore {
     return row ? this.mapDevice(row) : null;
   }
 
+  listDevices(): ReadonlyArray<Device> {
+    const rows = this.db.prepare(`SELECT * FROM device ORDER BY enrolled_at DESC`).all() as Array<
+      Record<string, unknown>
+    >;
+    return rows.map((r) => this.mapDevice(r));
+  }
+
   listDeviceGrants(deviceId: DeviceId): ReadonlyArray<DeviceGrant> {
     const rows = this.db
       .prepare(`SELECT * FROM device_grant WHERE device_id = ?`)
@@ -1423,7 +1592,77 @@ export class EchoStore {
     return rows.map((r) => this.mapDeviceGrant(r));
   }
 
+  listDeviceGrantsForEnvironment(environmentId: EnvironmentId): ReadonlyArray<DeviceGrant> {
+    const rows = this.db
+      .prepare(`SELECT * FROM device_grant WHERE environment_id = ?`)
+      .all(environmentId) as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapDeviceGrant(r));
+  }
+
+  cleanupWorkerEnvironment(actor: string, environmentId: EnvironmentId): {
+    readonly removedGrants: number;
+    readonly removedMembers: number;
+  } {
+    const now = nowIso();
+    return this.commit(
+      actor,
+      "environment.cleaned_up",
+      "environment",
+      environmentId,
+      {},
+      (emit) => {
+        const grants = this.listDeviceGrantsForEnvironment(environmentId);
+        const members = this.db
+          .prepare(
+            `SELECT echo_project_id, t3_project_id FROM project_member WHERE environment_id = ?`,
+          )
+          .all(environmentId) as Array<{
+          readonly echo_project_id: string;
+          readonly t3_project_id: string;
+        }>;
+
+        const grantRes = this.db
+          .prepare(`DELETE FROM device_grant WHERE environment_id = ?`)
+          .run(environmentId);
+        for (const grant of grants) {
+          emit({ kind: "device_grant", value: { ...grant, revokedAt: grant.revokedAt ?? now } });
+        }
+
+        const memberRes = this.db
+          .prepare(`DELETE FROM project_member WHERE environment_id = ?`)
+          .run(environmentId);
+        for (const member of members) {
+          emit({
+            kind: "member_deleted",
+            echoProjectId: member.echo_project_id as EchoProjectId,
+            environmentId,
+            t3ProjectId: member.t3_project_id as ProjectId,
+          });
+        }
+
+        return {
+          removedGrants: Number(grantRes.changes),
+          removedMembers: Number(memberRes.changes),
+        };
+      },
+    );
+  }
+
   // ── Boards & Widgets ────────────────────────────────────────────────────────
+
+  getBoard(boardId: BoardId): Board | null {
+    const row = this.db.prepare(`SELECT * FROM board WHERE id = ?`).get(boardId) as
+      | Record<string, unknown>
+      | undefined;
+    return row ? this.mapBoard(row) : null;
+  }
+
+  getBoardWidget(boardWidgetId: BoardWidgetId): BoardWidget | null {
+    const row = this.db.prepare(`SELECT * FROM board_widget WHERE id = ?`).get(boardWidgetId) as
+      | Record<string, unknown>
+      | undefined;
+    return row ? this.mapBoardWidget(row) : null;
+  }
 
   createBoard(
     actor: string,
@@ -1431,6 +1670,31 @@ export class EchoStore {
     slug: BoardSlug,
     title: string,
   ): Board {
+    const existingRows = this.db
+      .prepare(
+        echoProjectId === null
+          ? `SELECT slug FROM board WHERE echo_project_id IS NULL`
+          : `SELECT slug FROM board WHERE echo_project_id = ?`,
+      )
+      .all(...(echoProjectId === null ? [] : [echoProjectId])) as Array<{ readonly slug: string }>;
+    const existingSlugs = new Set<string>(existingRows.map((r) => r.slug));
+    // Reserve "board" exclusively for the default Home / project board.
+    existingSlugs.add("board");
+
+    let uniqueSlug: string = slug;
+    if (existingSlugs.has(uniqueSlug)) {
+      let suffix = 2;
+      while (true) {
+        const suffixText = `-${suffix}`;
+        const candidate = `${slug.slice(0, Math.max(1, 63 - suffixText.length))}${suffixText}`;
+        if (!existingSlugs.has(candidate)) {
+          uniqueSlug = candidate;
+          break;
+        }
+        suffix += 1;
+      }
+    }
+
     const maxRow = this.db
       .prepare(
         echoProjectId === null
@@ -1441,11 +1705,11 @@ export class EchoStore {
     const board: Board = {
       id: newId("brd") as BoardId,
       echoProjectId,
-      slug,
+      slug: uniqueSlug as BoardSlug,
       title,
       position: maxRow.maxPos + 1,
     };
-    return this.commit(actor, "board.created", "board", board.id, { slug, title }, (emit) => {
+    return this.commit(actor, "board.created", "board", board.id, { slug: board.slug, title }, (emit) => {
       this.db
         .prepare(`INSERT INTO board (id, echo_project_id, slug, title, position) VALUES (?, ?, ?, ?, ?)`)
         .run(board.id, board.echoProjectId, board.slug, board.title, board.position);
@@ -1468,9 +1732,20 @@ export class EchoStore {
   }
 
   deleteBoard(actor: string, boardId: BoardId): boolean {
+    const existing = this.getBoard(boardId);
+    if (!existing) return false;
+    if (existing.slug === "board" || existing.id === ("board_home_default" as BoardId)) {
+      throw new Error("Cannot delete the default board.");
+    }
     return this.commit(actor, "board.deleted", "board", boardId, {}, (emit) => {
+      const placements = this.db
+        .prepare(`SELECT id FROM board_widget WHERE board_id = ?`)
+        .all(boardId) as Array<{ readonly id: string }>;
       const res = this.db.prepare(`DELETE FROM board WHERE id = ?`).run(boardId);
       if (Number(res.changes) > 0) {
+        for (const p of placements) {
+          emit({ kind: "board_widget_deleted", id: p.id as BoardWidgetId });
+        }
         emit({ kind: "board_deleted", id: boardId });
         return true;
       }
@@ -1548,6 +1823,19 @@ export class EchoStore {
   }
 
   saveWidget(actor: string, widget: WidgetRecord): WidgetRecord {
+    if (widget.kind === "custom") {
+      if (isBuiltinWidgetSlug(widget.slug)) {
+        throw new Error(`Cannot overwrite reserved built-in widget slug "${widget.slug}".`);
+      }
+      const existingById = this.getWidget(widget.id);
+      if (existingById?.kind === "builtin") {
+        throw new Error(`Cannot overwrite built-in widget "${existingById.slug}".`);
+      }
+      const existingBySlug = this.getWidgetBySlug(widget.slug);
+      if (existingBySlug?.kind === "builtin") {
+        throw new Error(`Cannot overwrite built-in widget "${existingBySlug.slug}".`);
+      }
+    }
     return this.commit(actor, "widget.saved", "widget", widget.id, { slug: widget.slug, status: widget.status }, (emit) => {
       this.db
         .prepare(
@@ -1578,6 +1866,26 @@ export class EchoStore {
     });
   }
 
+  deleteWidget(actor: string, widgetId: WidgetId): boolean {
+    const existing = this.getWidget(widgetId);
+    if (!existing) return false;
+    if (existing.kind === "builtin" || isBuiltinWidgetSlug(existing.slug)) {
+      throw new Error(`Cannot delete built-in widget "${existing.slug}".`);
+    }
+    return this.commit(actor, "widget.deleted", "widget", widgetId, { slug: existing.slug }, (emit) => {
+      const placements = this.db
+        .prepare(`SELECT id FROM board_widget WHERE widget_id = ?`)
+        .all(widgetId) as Array<{ readonly id: string }>;
+      const res = this.db.prepare(`DELETE FROM widget WHERE id = ?`).run(widgetId);
+      if (Number(res.changes) === 0) return false;
+      for (const p of placements) {
+        emit({ kind: "board_widget_deleted", id: p.id as BoardWidgetId });
+      }
+      emit({ kind: "widget_deleted", id: widgetId });
+      return true;
+    });
+  }
+
   getWidget(widgetId: WidgetId): WidgetRecord | null {
     const row = this.db.prepare(`SELECT * FROM widget WHERE id = ?`).get(widgetId) as
       | Record<string, unknown>
@@ -1585,7 +1893,7 @@ export class EchoStore {
     return row ? this.mapWidget(row) : null;
   }
 
-  getWidgetBySlug(slug: WidgetSlug): WidgetRecord | null {
+  getWidgetBySlug(slug: AnyWidgetSlug | string): WidgetRecord | null {
     const row = this.db.prepare(`SELECT * FROM widget WHERE slug = ?`).get(slug) as
       | Record<string, unknown>
       | undefined;
@@ -1663,6 +1971,86 @@ export class EchoStore {
     );
   }
 
+  // ── Persistent Metadata (echo_meta) ─────────────────────────────────────────
+
+  getMeta<T>(key: string): T | null {
+    const row = this.db
+      .prepare(`SELECT value_json FROM echo_meta WHERE key = ?`)
+      .get(key) as { readonly value_json: string } | undefined;
+    if (!row) return null;
+    try {
+      return JSON.parse(row.value_json) as T;
+    } catch {
+      return null;
+    }
+  }
+
+  setMeta<T>(
+    actor: string,
+    key: string,
+    value: T,
+    extraDelta?: EchoDeltaEntity,
+  ): T {
+    return this.commit(actor, "meta.updated", "meta", key, { key }, (emit) => {
+      this.db
+        .prepare(
+          `INSERT INTO echo_meta (key, value_json, updated_at)
+           VALUES (?, ?, ?)
+           ON CONFLICT(key) DO UPDATE SET
+             value_json = excluded.value_json,
+             updated_at = excluded.updated_at`,
+        )
+        .run(key, JSON.stringify(value), nowIso());
+      if (extraDelta) {
+        emit(extraDelta);
+      }
+      return value;
+    });
+  }
+
+  getHomeOrchestratorThreadId(): ThreadId | null {
+    const value = this.getMeta<ThreadId | null>("home_orchestrator_thread_id");
+    return typeof value === "string" && value.length > 0 ? value : null;
+  }
+
+  setHomeOrchestratorThreadId(actor: string, threadId: ThreadId | null): ThreadId | null {
+    return this.setMeta(actor, "home_orchestrator_thread_id", threadId, {
+      kind: "home_orchestrator_thread",
+      threadId,
+    });
+  }
+
+  getHomeOrchestratorProfile(): OrchestratorProfile {
+    const stored = this.getMeta<OrchestratorProfile>("home_orchestrator_profile");
+    if (
+      stored &&
+      typeof stored.provider === "string" &&
+      stored.provider.trim().length > 0 &&
+      typeof stored.model === "string" &&
+      stored.model.trim().length > 0
+    ) {
+      return {
+        provider: stored.provider.trim(),
+        model: stored.model.trim(),
+        ...(typeof stored.effort === "string" && stored.effort.trim().length > 0
+          ? { effort: stored.effort.trim() }
+          : {}),
+      };
+    }
+    return { ...DEFAULT_ORCHESTRATOR_PROFILE };
+  }
+
+  setHomeOrchestratorProfile(actor: string, profile: OrchestratorProfile): OrchestratorProfile {
+    const normalized: OrchestratorProfile = {
+      provider: profile.provider.trim(),
+      model: profile.model.trim(),
+      ...(typeof profile.effort === "string" && profile.effort.trim().length > 0
+        ? { effort: profile.effort.trim() }
+        : {}),
+    };
+    return this.setMeta(actor, "home_orchestrator_profile", normalized);
+  }
+
   // ── Full Snapshot ───────────────────────────────────────────────────────────
 
   getSnapshot(): EchoSnapshot {
@@ -1670,6 +2058,7 @@ export class EchoStore {
       this.db.prepare(`SELECT * FROM ${table} ${order}`).all() as Array<Record<string, unknown>>;
     return {
       revision: this.database.getRevision(),
+      homeOrchestratorThreadId: this.getHomeOrchestratorThreadId(),
       projects: all("echo_project", "ORDER BY created_at ASC").map((r) => this.mapProject(r)),
       members: all("project_member").map((r) => this.mapMember(r)),
       policies: all("project_policy").map((r) => this.mapPolicy(r)),
@@ -1934,7 +2323,7 @@ export class EchoStore {
     return {
       id: r.id as WidgetId,
       kind: r.kind as WidgetRecord["kind"],
-      slug: r.slug as WidgetSlug,
+      slug: r.slug as AnyWidgetSlug,
       origin: r.origin as WidgetRecord["origin"],
       status: r.status as WidgetRecord["status"],
       manifest: r.manifest_json ? (JSON.parse(String(r.manifest_json)) as WidgetManifest) : null,

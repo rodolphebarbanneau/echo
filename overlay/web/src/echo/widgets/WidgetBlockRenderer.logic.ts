@@ -1,0 +1,188 @@
+import type { WidgetTone } from "@echo/contracts";
+
+/**
+ * Validates that a URL uses strictly `http:` or `https:`.
+ * Rejects `javascript:`, `data:`, `vbscript:`, `file:`, `ftp:`, and malformed URLs.
+ */
+export function parseSafeHttpUrl(rawUrl: string): string | null {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === "https:" || parsed.protocol === "http:") {
+      return parsed.href;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export function isSafeHttpUrl(rawUrl: string): boolean {
+  return parseSafeHttpUrl(rawUrl) !== null;
+}
+
+export function mapToneToAlertVariant(
+  tone: WidgetTone,
+): "default" | "info" | "success" | "warning" | "error" {
+  switch (tone) {
+    case "ok":
+      return "success";
+    case "warn":
+      return "warning";
+    case "bad":
+      return "error";
+    case "run":
+      return "info";
+    default:
+      return "default";
+  }
+}
+
+export function mapToneToBadgeVariant(
+  tone: WidgetTone,
+): "secondary" | "success" | "info" | "warning" | "error" {
+  switch (tone) {
+    case "ok":
+      return "success";
+    case "warn":
+      return "warning";
+    case "bad":
+      return "error";
+    case "run":
+      return "info";
+    default:
+      return "secondary";
+  }
+}
+
+export function statToneClass(tone: WidgetTone | undefined): string {
+  switch (tone) {
+    case "ok":
+      return "text-success-foreground";
+    case "warn":
+      return "text-warning-foreground";
+    case "bad":
+      return "text-destructive-foreground";
+    case "run":
+      return "text-info-foreground";
+    case "muted":
+      return "text-muted-foreground";
+    default:
+      return "text-foreground";
+  }
+}
+
+/**
+ * Styles a stat delta pill strictly from explicit semantic `tone` (never guessing red from `-`,
+ * since negative deltas like `-24ms` latency or `-3 errors` are often positive improvements).
+ */
+export function statDeltaToneClass(tone: WidgetTone | undefined): string {
+  switch (tone) {
+    case "ok":
+      return "bg-success/12 text-success-foreground";
+    case "warn":
+      return "bg-warning/12 text-warning-foreground";
+    case "bad":
+      return "bg-destructive/12 text-destructive-foreground";
+    case "run":
+      return "bg-info/12 text-info-foreground";
+    default:
+      return "bg-secondary text-muted-foreground";
+  }
+}
+
+export function formatChartValue(value: number, unit: string | undefined): string {
+  const formatted = Number.isInteger(value)
+    ? value.toLocaleString("en-US")
+    : value.toLocaleString("en-US", { maximumFractionDigits: 2 });
+  if (!unit) return formatted;
+  if (unit === "$" || unit === "€" || unit === "£") {
+    return `${unit}${formatted}`;
+  }
+  return `${formatted} ${unit}`;
+}
+
+export interface ChartBarRect {
+  readonly x: number;
+  readonly y: number;
+  readonly width: number;
+  readonly height: number;
+  readonly value: number;
+  readonly isNegative: boolean;
+}
+
+export interface ChartBarGeometry {
+  readonly zeroY: number;
+  readonly hasNegative: boolean;
+  readonly bars: ReadonlyArray<ChartBarRect>;
+}
+
+/**
+ * Computes bar geometry anchored to the true zero baseline so negative bars extend downward
+ * from `zeroY` and positive bars extend upward from `zeroY`.
+ */
+export function computeBarGeometry(
+  values: ReadonlyArray<number>,
+  width: number,
+  height: number,
+  padY: number,
+): ChartBarGeometry {
+  if (values.length === 0) {
+    return { zeroY: height - padY, hasNegative: false, bars: [] };
+  }
+
+  const count = values.length;
+  const minVal = Math.min(...values);
+  const maxVal = Math.max(...values);
+  const hasNegative = minVal < 0;
+  const domainMin = Math.min(0, minVal);
+  const domainMax = Math.max(0, maxVal);
+  const domainSpan = domainMax - domainMin;
+  const usableHeight = Math.max(1, height - padY * 2);
+
+  const zeroY =
+    domainSpan === 0
+      ? height - padY
+      : padY + ((domainMax - 0) / domainSpan) * usableHeight;
+
+  const gap = count > 20 ? 2 : 4;
+  const barWidth = Math.max(3, (width - gap * (count - 1)) / count);
+
+  const bars: Array<ChartBarRect> = values.map((val, idx) => {
+    const x = idx * (barWidth + gap);
+    if (domainSpan === 0 || val === 0) {
+      return {
+        x,
+        y: Math.max(padY, zeroY - 2),
+        width: barWidth,
+        height: 2,
+        value: val,
+        isNegative: false,
+      };
+    }
+
+    const rawHeight = (Math.abs(val) / domainSpan) * usableHeight;
+    const barHeight = Math.max(2, rawHeight);
+    if (val > 0) {
+      return {
+        x,
+        y: zeroY - barHeight,
+        width: barWidth,
+        height: barHeight,
+        value: val,
+        isNegative: false,
+      };
+    }
+    return {
+      x,
+      y: zeroY,
+      width: barWidth,
+      height: barHeight,
+      value: val,
+      isNegative: true,
+    };
+  });
+
+  return { zeroY, hasNegative, bars };
+}

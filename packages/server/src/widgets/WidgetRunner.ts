@@ -1,5 +1,7 @@
 import {
   WIDGET_LIMITS,
+  WidgetManifest as WidgetManifestSchema,
+  WidgetUiNode as WidgetUiNodeSchema,
   capabilitiesRequireApproval,
   type WidgetCapabilities,
   type WidgetCheckResult,
@@ -9,16 +11,278 @@ import {
   type WidgetSize,
   type WidgetSlug,
   type WidgetSnapshot,
+  type WidgetUiNode,
 } from "@echo/contracts";
 import * as Schema from "effect/Schema";
-import { WidgetManifest as WidgetManifestSchema } from "@echo/contracts";
-import { canonicalJson, newId, nowIso, sha256Hex, type EchoStore } from "../persistence/EchoStore.ts";
+import {
+  canonicalJson,
+  isBuiltinWidgetSlug,
+  newId,
+  nowIso,
+  sha256Hex,
+  type EchoStore,
+} from "../persistence/EchoStore.ts";
 import type { WidgetRepository } from "./WidgetRepository.ts";
 import type { WidgetHostBridge, WidgetSandbox } from "./WidgetSandbox.ts";
 
+const decodeWidgetManifest = Schema.decodeUnknownSync(WidgetManifestSchema);
+const decodeWidgetUiNode = Schema.decodeUnknownSync(WidgetUiNodeSchema);
+
+export type WidgetTemplate = "status" | "prs" | "actions" | "blank";
+
+export interface CreateWidgetInput {
+  readonly slug: WidgetSlug;
+  readonly title: string;
+  readonly description?: string;
+  readonly template?: WidgetTemplate;
+  readonly defaultSize?: WidgetSize;
+}
+
+function buildTemplateFiles(input: {
+  readonly slug: WidgetSlug;
+  readonly title: string;
+  readonly description?: string;
+  readonly template: WidgetTemplate;
+  readonly defaultSize: WidgetSize;
+}): Record<string, string> {
+  const safeTitle = JSON.stringify(input.title);
+  const safeDescription = JSON.stringify(
+    input.description?.trim() || "Edit index.ts to customize this widget.",
+  );
+
+  const iconByTemplate: Record<WidgetTemplate, string> = {
+    status: "activity",
+    prs: "git-pull-request",
+    actions: "inbox",
+    blank: "layout-grid",
+  };
+
+  const capabilitiesByTemplate: Record<WidgetTemplate, WidgetCapabilities> = {
+    status: { echoRead: true, t3Read: true },
+    prs: { t3Read: true },
+    actions: { echoRead: true },
+    blank: { echoRead: true },
+  };
+
+  const manifest: WidgetManifest = {
+    schemaVersion: 1,
+    id: input.slug,
+    title: input.title,
+    ...(input.description === undefined ? {} : { description: input.description }),
+    icon: iconByTemplate[input.template],
+    sizes: ["s", "l", "xl"],
+    defaultSize: input.defaultSize,
+    refreshSeconds: 60,
+    capabilities: capabilitiesByTemplate[input.template],
+  };
+
+  let indexTs: string;
+  switch (input.template) {
+    case "status":
+      indexTs = `import { defineWidget, ui, nav } from "@echo/widget-sdk";
+import type { WidgetContext, WidgetRenderOptions } from "@echo/widget-sdk";
+
+interface StatusData {
+  readonly projectsCount: number;
+  readonly activeGoalsCount: number;
+  readonly openActionsCount: number;
+  readonly workingThreadsCount: number;
+  readonly checkedAt: string;
+}
+
+export default defineWidget<StatusData>({
+  async read(ctx: WidgetContext): Promise<StatusData> {
+    const [projects, goals, openActions, threads] = await Promise.all([
+      ctx.echo?.projects() ?? Promise.resolve([]),
+      ctx.echo?.goals() ?? Promise.resolve([]),
+      ctx.echo?.actions({ status: "open" }) ?? Promise.resolve([]),
+      ctx.t3?.threads() ?? Promise.resolve([]),
+    ]);
+    return {
+      projectsCount: projects.length,
+      activeGoalsCount: goals.filter((goal) => goal.status === "active").length,
+      openActionsCount: openActions.length,
+      workingThreadsCount: threads.filter((thread) => thread.status === "working").length,
+      checkedAt: ctx.now.replace("T", " ").slice(0, 19) + " UTC",
+    };
+  },
+  render(data: StatusData, { size }: WidgetRenderOptions) {
+    const openActions = data.openActionsCount ?? 0;
+    const activeGoals = data.activeGoalsCount ?? 0;
+    const projects = data.projectsCount ?? 0;
+    const working = data.workingThreadsCount ?? 0;
+    if (size === "s") {
+      return ui.stat(String(openActions), "Open Actions", {
+        tone: openActions > 0 ? "warn" : "ok",
+      });
+    }
+    return ui.stack(
+      [
+        ui.row(
+          [
+            ui.stat(String(openActions), "Open Actions", {
+              tone: openActions > 0 ? "warn" : "ok",
+            }),
+            ui.stat(String(activeGoals), "Active Goals", { tone: "neutral" }),
+            ui.stat(String(working), "Working Threads", {
+              tone: working > 0 ? "run" : "muted",
+            }),
+          ],
+          "sm",
+        ),
+        ui.kv([
+          { key: "Projects", value: String(projects) },
+          { key: "Updated", value: data.checkedAt ?? "just now" },
+        ]),
+        ui.button("Refresh", nav.refresh(), "outline"),
+      ],
+      { direction: "vertical", gap: "sm" },
+    );
+  },
+});
+`;
+      break;
+
+    case "prs":
+      indexTs = `import { defineWidget, ui, nav } from "@echo/widget-sdk";
+import type {
+  WidgetContext,
+  WidgetPullRequestSummary,
+  WidgetRenderOptions,
+} from "@echo/widget-sdk";
+
+interface PullRequestsData {
+  readonly prs: ReadonlyArray<WidgetPullRequestSummary>;
+  readonly checkedAt: string;
+}
+
+export default defineWidget<PullRequestsData>({
+  async read(ctx: WidgetContext): Promise<PullRequestsData> {
+    const prs = (await ctx.t3?.pullRequests({ state: "open" })) ?? [];
+    return { prs, checkedAt: ctx.now };
+  },
+  render(data: PullRequestsData, { size }: WidgetRenderOptions) {
+    const prs = data.prs ?? [];
+    if (prs.length === 0) {
+      return ui.empty("No open pull requests.");
+    }
+    const limit = size === "s" ? 3 : size === "l" ? 6 : 12;
+    return ui.stack(
+      [
+        ui.list(
+          prs.slice(0, limit).map((pr) => ({
+            title: pr.title,
+            subtitle: \`\${pr.repository} #\${pr.number}\`,
+            badge: ui.badge(
+              pr.checksState,
+              pr.checksState === "fail" ? "bad" : pr.checksState === "ok" ? "ok" : "warn",
+            ),
+            ...(pr.url && /^https?:\\/\\//i.test(pr.url) ? { onPress: nav.openUrl(pr.url) } : {}),
+          })),
+        ),
+        ...(size === "s" ? [] : [ui.button("Refresh", nav.refresh(), "outline")]),
+      ],
+      { direction: "vertical", gap: "sm" },
+    );
+  },
+});
+`;
+      break;
+
+    case "actions":
+      indexTs = `import { defineWidget, ui, nav } from "@echo/widget-sdk";
+import type { WidgetContext, WidgetRenderOptions } from "@echo/widget-sdk";
+
+interface ActionSummaryItem {
+  readonly id: string;
+  readonly ask: string;
+  readonly summary: string;
+  readonly kind: string;
+}
+
+interface ActionsData {
+  readonly actions: ReadonlyArray<ActionSummaryItem>;
+  readonly checkedAt: string;
+}
+
+export default defineWidget<ActionsData>({
+  async read(ctx: WidgetContext): Promise<ActionsData> {
+    const actions = (await ctx.echo?.actions({ status: "open" })) ?? [];
+    return {
+      actions: actions.map((action) => ({
+        id: action.id,
+        ask: action.ask,
+        summary: action.summary,
+        kind: action.kind,
+      })),
+      checkedAt: ctx.now.replace("T", " ").slice(0, 19) + " UTC",
+    };
+  },
+  render(data: ActionsData, { size }: WidgetRenderOptions) {
+    const actions = data.actions ?? [];
+    if (actions.length === 0) {
+      return ui.empty("All clear. No open actions.");
+    }
+    const limit = size === "s" ? 3 : size === "l" ? 6 : 12;
+    return ui.stack(
+      [
+        ui.stat(String(actions.length), "Waiting on you", { tone: "warn" }),
+        ui.list(
+          actions.slice(0, limit).map((action) => ({
+            title: action.ask,
+            subtitle: action.summary,
+            badge: ui.badge(action.kind, action.kind === "failed" ? "bad" : "warn"),
+            onPress: nav.openAction(action.id as never),
+          })),
+        ),
+      ],
+      { direction: "vertical", gap: "sm" },
+    );
+  },
+});
+`;
+      break;
+
+    case "blank":
+      indexTs = `import { defineWidget, ui, nav } from "@echo/widget-sdk";
+import type { WidgetContext, WidgetRenderOptions } from "@echo/widget-sdk";
+
+interface BlankData {
+  readonly checkedAt: string;
+}
+
+export default defineWidget<BlankData>({
+  async read(ctx: WidgetContext): Promise<BlankData> {
+    return { checkedAt: ctx.now };
+  },
+  render(data: BlankData, { size }: WidgetRenderOptions) {
+    return ui.stack(
+      [
+        ui.alert("neutral", ${safeTitle}, ${safeDescription}),
+        ui.kv([
+          { key: "Size", value: size },
+          { key: "Updated", value: data.checkedAt ?? "just now" },
+        ]),
+        ui.button("Refresh", nav.refresh(), "outline"),
+      ],
+      { direction: "vertical", gap: "sm" },
+    );
+  },
+});
+`;
+      break;
+  }
+
+  return {
+    "widget.json": `${JSON.stringify(manifest, null, 2)}\n`,
+    "index.ts": indexTs,
+  };
+}
+
 /**
- * Runs custom widgets via `WidgetSandbox` while enforcing capability + code digest approvals
- * and limiting concurrency to at most 4 simultaneous refreshes (Spec 8.2).
+ * Runs custom widgets via `WidgetSandbox` while enforcing capability + code digest approvals,
+ * validating returned UI trees, preserving last good snapshots on error, scheduling periodic refreshes,
+ * and limiting concurrency to at most 4 simultaneous refreshes (Spec 5.6, 8.2).
  */
 export class WidgetRunner {
   private readonly store: EchoStore;
@@ -27,6 +291,8 @@ export class WidgetRunner {
   private readonly bridge: WidgetHostBridge;
   private activeCount = 0;
   private readonly waitQueue: Array<() => void> = [];
+  private refreshTimer: ReturnType<typeof setInterval> | null = null;
+  private readonly inFlightRefreshes = new Set<string>();
 
   constructor(
     store: EchoStore,
@@ -44,11 +310,56 @@ export class WidgetRunner {
     const slugs = this.repo.listSlugs();
     const synced: Array<WidgetRecord> = [];
     for (const slug of slugs) {
+      if (isBuiltinWidgetSlug(slug)) continue;
       const files = this.repo.readFiles(slug);
       const record = this.upsertRecordFromFiles(actor, slug, files, "local", null);
       synced.push(record);
     }
     return synced;
+  }
+
+  async createWidget(actor: string, input: CreateWidgetInput): Promise<WidgetRecord> {
+    if (isBuiltinWidgetSlug(input.slug)) {
+      throw new Error(`Built-in widget slug "${input.slug}" is reserved and cannot be used for a custom widget.`);
+    }
+    const title = input.title.trim();
+    if (title.length === 0) {
+      throw new Error("Widget title must be non-empty.");
+    }
+    if (
+      this.store.getWidgetBySlug(input.slug) !== null ||
+      Object.keys(this.repo.readFiles(input.slug)).length > 0
+    ) {
+      throw new Error(`Widget "${input.slug}" already exists.`);
+    }
+
+    const template: WidgetTemplate = input.template ?? "status";
+    const defaultSize: WidgetSize = input.defaultSize ?? "l";
+    const files = buildTemplateFiles({
+      slug: input.slug,
+      title,
+      ...(input.description === undefined ? {} : { description: input.description }),
+      template,
+      defaultSize,
+    });
+
+    const record = this.saveWidgetFiles({
+      actor,
+      slug: input.slug,
+      files,
+      commitMessage: `Create widget "${input.slug}" (${template})`,
+      origin: "local",
+    });
+
+    if (record.status === "ok") {
+      await this.refreshWidget({
+        actor,
+        widgetId: record.id,
+        size: defaultSize,
+      });
+    }
+
+    return record;
   }
 
   saveWidgetFiles(input: {
@@ -58,6 +369,9 @@ export class WidgetRunner {
     readonly commitMessage: string;
     readonly origin?: "local" | "imported";
   }): WidgetRecord {
+    if (isBuiltinWidgetSlug(input.slug)) {
+      throw new Error(`Built-in widget slug "${input.slug}" is reserved and cannot be modified.`);
+    }
     const saved = this.repo.saveFiles(input.slug, input.files, input.commitMessage);
     return this.upsertRecordFromFiles(
       input.actor,
@@ -69,8 +383,24 @@ export class WidgetRunner {
   }
 
   restoreWidgetCommit(actor: string, slug: WidgetSlug, commitSha: string): WidgetRecord {
+    if (isBuiltinWidgetSlug(slug)) {
+      throw new Error(`Built-in widget slug "${slug}" is reserved and cannot be restored.`);
+    }
     const restored = this.repo.restore(slug, commitSha);
     return this.upsertRecordFromFiles(actor, slug, restored.files, "local", restored.commitSha);
+  }
+
+  deleteWidget(actor: string, slug: WidgetSlug): boolean {
+    if (isBuiltinWidgetSlug(slug)) {
+      throw new Error(`Built-in widget "${slug}" cannot be deleted.`);
+    }
+    const existing = this.store.getWidgetBySlug(slug);
+    if (existing?.kind === "builtin") {
+      throw new Error(`Built-in widget "${slug}" cannot be deleted.`);
+    }
+    const removedFromRepo = this.repo.delete(slug);
+    const removedFromStore = existing ? this.store.deleteWidget(actor, existing.id) : false;
+    return removedFromRepo || removedFromStore;
   }
 
   private upsertRecordFromFiles(
@@ -80,7 +410,13 @@ export class WidgetRunner {
     origin: "local" | "imported",
     commitSha: string | null,
   ): WidgetRecord {
+    if (isBuiltinWidgetSlug(slug)) {
+      throw new Error(`Built-in widget slug "${slug}" is reserved and cannot be overwritten.`);
+    }
     const existing = this.store.getWidgetBySlug(slug);
+    if (existing?.kind === "builtin") {
+      throw new Error(`Built-in widget "${slug}" cannot be overwritten by a custom widget.`);
+    }
     const id = existing?.id ?? (newId("wdg") as WidgetId);
     const manifestRaw = files["widget.json"] ?? "";
     const manifestDigest = sha256Hex(manifestRaw);
@@ -94,7 +430,10 @@ export class WidgetRunner {
 
     try {
       const parsed = JSON.parse(manifestRaw) as unknown;
-      manifest = Schema.decodeUnknownSync(WidgetManifestSchema)(parsed);
+      manifest = decodeWidgetManifest(parsed);
+      if (!manifest.sizes.includes(manifest.defaultSize)) {
+        throw new Error(`defaultSize "${manifest.defaultSize}" must be included in sizes`);
+      }
       const req = capabilitiesRequireApproval(manifest.capabilities);
       if (req.needsSettingsWrite || req.needsTerminalOperate) {
         const approval = this.store.getActiveWidgetApproval(id);
@@ -135,6 +474,9 @@ export class WidgetRunner {
     if (!widget || !widget.manifest) {
       throw new Error(`Widget not found or invalid manifest: ${input.widgetId}`);
     }
+    if (widget.kind === "builtin" || isBuiltinWidgetSlug(widget.slug)) {
+      throw new Error(`Built-in widget "${widget.slug}" does not require or accept custom capability approval.`);
+    }
     const req = capabilitiesRequireApproval(widget.manifest.capabilities);
     if (req.needsTerminalOperate && !input.includeExec) {
       throw new Error("Widget declares exec capabilities; call widgets.approveExec (terminal.operate).");
@@ -158,6 +500,14 @@ export class WidgetRunner {
   }
 
   async checkWidget(slug: WidgetSlug): Promise<WidgetCheckResult> {
+    if (isBuiltinWidgetSlug(slug)) {
+      return {
+        ok: false,
+        errors: [`Built-in widget "${slug}" cannot be checked as a custom widget.`],
+        warnings: [],
+        sizesChecked: [],
+      };
+    }
     const files = this.repo.readFiles(slug);
     const errors: Array<string> = [];
     const warnings: Array<string> = [];
@@ -168,7 +518,15 @@ export class WidgetRunner {
     }
     let manifest: WidgetManifest;
     try {
-      manifest = Schema.decodeUnknownSync(WidgetManifestSchema)(JSON.parse(files["widget.json"]));
+      manifest = decodeWidgetManifest(JSON.parse(files["widget.json"]));
+      if (!manifest.sizes.includes(manifest.defaultSize)) {
+        return {
+          ok: false,
+          errors: [`defaultSize "${manifest.defaultSize}" must be included in sizes`],
+          warnings,
+          sizesChecked,
+        };
+      }
     } catch (err) {
       return {
         ok: false,
@@ -178,7 +536,7 @@ export class WidgetRunner {
       };
     }
 
-    // Dry-run each declared size using read-only capabilities (no outbound http/exec during check)
+    // Dry-run each declared size using read-only capabilities (no outbound http/mcp/exec during check)
     const dryCapabilities: WidgetCapabilities = {
       ...(manifest.capabilities.echoRead ? { echoRead: true } : {}),
       ...(manifest.capabilities.t3Read ? { t3Read: true } : {}),
@@ -186,7 +544,7 @@ export class WidgetRunner {
 
     for (const size of manifest.sizes) {
       try {
-        await this.withSlot(() =>
+        const result = await this.withSlot(() =>
           this.sandbox.run({
             slug,
             files,
@@ -197,6 +555,7 @@ export class WidgetRunner {
             bridge: this.bridge,
           }),
         );
+        decodeWidgetUiNode(result.tree);
         sizesChecked.push(size);
       } catch (err) {
         errors.push(`Size "${size}": ${err instanceof Error ? err.message : String(err)}`);
@@ -205,6 +564,9 @@ export class WidgetRunner {
 
     if ((manifest.capabilities.http?.length ?? 0) > 0) {
       warnings.push("Requires settings.write approval for http capabilities before live refresh.");
+    }
+    if ((manifest.capabilities.mcp?.length ?? 0) > 0) {
+      warnings.push("Requires settings.write approval for mcp capabilities before live refresh.");
     }
     if ((manifest.capabilities.exec?.length ?? 0) > 0) {
       warnings.push("Requires terminal.operate approval for exec capabilities before live refresh.");
@@ -215,6 +577,26 @@ export class WidgetRunner {
       errors,
       warnings,
       sizesChecked,
+    };
+  }
+
+  private getExistingSnapshotData(
+    widgetId: WidgetId,
+    size: WidgetSize,
+    configDigest: string,
+  ): { readonly tree: WidgetUiNode | null; readonly data: unknown } | null {
+    const row = this.store.database.db
+      .prepare(
+        `SELECT tree_json, data_json FROM widget_snapshot
+         WHERE widget_id = ? AND size = ? AND config_digest = ?`,
+      )
+      .get(widgetId, size, configDigest) as
+      | { readonly tree_json: string | null; readonly data_json: string | null }
+      | undefined;
+    if (!row) return null;
+    return {
+      tree: row.tree_json ? (JSON.parse(row.tree_json) as WidgetUiNode) : null,
+      data: row.data_json ? (JSON.parse(row.data_json) as unknown) : null,
     };
   }
 
@@ -248,7 +630,11 @@ export class WidgetRunner {
       }
     }
 
-    const files = this.repo.readFiles(widget.slug);
+    if (isBuiltinWidgetSlug(widget.slug)) {
+      throw new Error(`Built-in widget "${widget.slug}" cannot be refreshed via custom sandbox.`);
+    }
+    const customSlug = widget.slug as WidgetSlug;
+    const files = this.repo.readFiles(customSlug);
     const config = input.config ?? {};
     const configDigest = sha256Hex(canonicalJson(config));
     const startMs = Date.now();
@@ -265,28 +651,124 @@ export class WidgetRunner {
           bridge: this.bridge,
         }),
       );
+      const validatedTree = decodeWidgetUiNode(result.tree);
       return this.store.saveWidgetSnapshot(input.actor, {
         widgetId: widget.id,
         size: input.size,
         configDigest,
-        tree: result.tree,
+        tree: validatedTree,
         data: result.data,
         error: null,
         refreshedAt: nowIso(),
         durationMs: result.durationMs,
       });
     } catch (err) {
+      const previous = this.getExistingSnapshotData(widget.id, input.size, configDigest);
       return this.store.saveWidgetSnapshot(input.actor, {
         widgetId: widget.id,
         size: input.size,
         configDigest,
-        tree: null,
-        data: null,
+        tree: previous?.tree ?? null,
+        data: previous?.data ?? null,
         error: err instanceof Error ? err.message : String(err),
         refreshedAt: nowIso(),
         durationMs: Math.max(1, Date.now() - startMs),
       });
     }
+  }
+
+  /**
+   * Starts periodic background refresh checks for approved custom widgets placed on boards.
+   * Respects each widget's `manifest.refreshSeconds` (minimum 30s) and runs up to 4 concurrent refreshes.
+   */
+  startRefreshScheduler(pollMs = 15_000): void {
+    this.stopRefreshScheduler();
+    const interval = Math.max(1_000, pollMs);
+    this.refreshTimer = setInterval(() => {
+      void this.runScheduledRefreshes();
+    }, interval);
+    this.refreshTimer.unref?.();
+  }
+
+  stopRefreshScheduler(): void {
+    if (this.refreshTimer !== null) {
+      clearInterval(this.refreshTimer);
+      this.refreshTimer = null;
+    }
+  }
+
+  async runScheduledRefreshes(nowMs = Date.now()): Promise<number> {
+    const snap = this.store.getSnapshot();
+    const customWidgets = new Map<WidgetId, WidgetRecord>();
+    for (const widget of snap.widgets) {
+      if (widget.kind === "custom" && widget.status === "ok" && widget.manifest !== null) {
+        customWidgets.set(widget.id, widget);
+      }
+    }
+    if (customWidgets.size === 0) return 0;
+
+    const snapshotsByKey = new Map<string, WidgetSnapshot>();
+    for (const s of snap.widgetSnapshots) {
+      snapshotsByKey.set(`${s.widgetId}:${s.size}:${s.configDigest}`, s);
+    }
+
+    const dueTargets: Array<{
+      readonly key: string;
+      readonly widgetId: WidgetId;
+      readonly size: WidgetSize;
+      readonly config: Readonly<Record<string, unknown>>;
+    }> = [];
+    const seenKeys = new Set<string>();
+
+    for (const bw of snap.boardWidgets) {
+      if (bw.hidden) continue;
+      const widget = customWidgets.get(bw.widgetId);
+      if (!widget || !widget.manifest) continue;
+
+      const config = bw.config ?? {};
+      const configDigest = sha256Hex(canonicalJson(config));
+      const key = `${widget.id}:${bw.size}:${configDigest}`;
+      if (seenKeys.has(key) || this.inFlightRefreshes.has(key)) continue;
+      seenKeys.add(key);
+
+      const minIntervalMs =
+        Math.max(WIDGET_LIMITS.minRefreshSeconds, widget.manifest.refreshSeconds) * 1_000;
+      const existing = snapshotsByKey.get(key);
+      if (existing) {
+        const refreshedAtMs = Date.parse(existing.refreshedAt);
+        if (Number.isFinite(refreshedAtMs) && nowMs - refreshedAtMs < minIntervalMs) {
+          continue;
+        }
+      }
+
+      dueTargets.push({
+        key,
+        widgetId: widget.id,
+        size: bw.size,
+        config,
+      });
+    }
+
+    if (dueTargets.length === 0) return 0;
+
+    const tasks = dueTargets.map(async (target) => {
+      this.inFlightRefreshes.add(target.key);
+      try {
+        await this.refreshWidget({
+          actor: "system:widget-scheduler",
+          widgetId: target.widgetId,
+          size: target.size,
+          config: target.config,
+        });
+      } catch {
+        // Errors are captured in widget_snapshot or due to revoked approval
+      } finally {
+        this.inFlightRefreshes.delete(target.key);
+      }
+    });
+
+    await Promise.allSettled(tasks);
+    return dueTargets.length;
   }
 
   private async withSlot<T>(fn: () => Promise<T>): Promise<T> {

@@ -1,7 +1,8 @@
 /**
- * Keyboard triage shortcuts for `/echo/*` routes (Spec 6.7).
+ * Keyboard triage and navigation shortcuts for `/echo/*` routes (Spec 5.5).
  * Active ONLY when the current route starts with `/echo` AND no editable element,
- * dialog, sheet, or command palette has focus — never hijacks T3 Code thread shortcuts.
+ * dialog, sheet, or command palette has focus — never collides with T3 Code's
+ * modifier-key default bindings or native thread views.
  */
 export interface EchoKeyHandlers {
   readonly onNextAction?: (() => void) | undefined;
@@ -15,9 +16,31 @@ export interface EchoKeyHandlers {
   readonly onOpenThread?: (() => void) | undefined;
   readonly onOpenBoard?: (() => void) | undefined;
   readonly onToggleOrchestrator?: (() => void) | undefined;
+  readonly onFocusOrchestrator?: (() => void) | undefined;
+  /** @deprecated Legacy alias for `onFocusOrchestrator`. */
   readonly onFocusSearch?: (() => void) | undefined;
   readonly onToggleHelp?: (() => void) | undefined;
 }
+
+export interface EchoShortcutReferenceItem {
+  readonly keys: ReadonlyArray<string>;
+  readonly label: string;
+  readonly group: "Triage" | "Navigate";
+}
+
+export const ECHO_SPEC_SHORTCUT_ITEMS: ReadonlyArray<EchoShortcutReferenceItem> = [
+  { keys: ["J", "K"], label: "Next / previous Action", group: "Triage" },
+  { keys: ["1–9"], label: "Pick option", group: "Triage" },
+  { keys: ["Enter"], label: "Take recommended / first option", group: "Triage" },
+  { keys: ["R"], label: "Answer in your own words", group: "Triage" },
+  { keys: ["A"], label: "Ask first", group: "Triage" },
+  { keys: ["E"], label: "Snooze (set it for later)", group: "Triage" },
+  { keys: ["O"], label: "Open thread", group: "Triage" },
+  { keys: ["B"], label: "Home / Project Board", group: "Navigate" },
+  { keys: ["C"], label: "Toggle Orchestrator conversation", group: "Navigate" },
+  { keys: ["/"], label: "Focus Orchestrator composer", group: "Navigate" },
+  { keys: ["?"], label: "Toggle keyboard shortcuts", group: "Navigate" },
+];
 
 const MODAL_OR_PALETTE_SELECTOR =
   '[role="dialog"], [data-slot="dialog-popup"], [data-slot="sheet-popup"], [cmdk-root]';
@@ -25,17 +48,42 @@ const MODAL_OR_PALETTE_SELECTOR =
 const INTERACTIVE_ENTER_SELECTOR =
   'button, a[href], [role="button"], [role="menuitem"], [role="checkbox"], [role="option"], [role="tab"]';
 
+const EDITABLE_TAG_NAMES = new Set(["INPUT", "TEXTAREA", "SELECT"]);
+
+interface ElementLike {
+  readonly tagName?: string;
+  readonly isContentEditable?: boolean;
+  readonly getAttribute?: (name: string) => string | null;
+  readonly closest?: (selector: string) => unknown;
+}
+
+function asElementLike(target: EventTarget | null): ElementLike | null {
+  if (!target || typeof target !== "object") return null;
+  if (typeof Element !== "undefined" && target instanceof Element) {
+    return target;
+  }
+  if ("tagName" in target || "closest" in target || "isContentEditable" in target) {
+    return target as ElementLike;
+  }
+  return null;
+}
+
 export function isEditableOrModalActive(target: EventTarget | null): boolean {
-  if (!(target instanceof Element)) return false;
-  if (
-    target instanceof HTMLInputElement ||
-    target instanceof HTMLTextAreaElement ||
-    target instanceof HTMLSelectElement ||
-    (target instanceof HTMLElement && target.isContentEditable)
-  ) {
+  const el = asElementLike(target);
+  if (!el) return false;
+
+  const tag = typeof el.tagName === "string" ? el.tagName.toUpperCase() : "";
+  if (EDITABLE_TAG_NAMES.has(tag)) {
     return true;
   }
-  if (target.closest(MODAL_OR_PALETTE_SELECTOR)) {
+  if (el.isContentEditable === true) {
+    return true;
+  }
+  const contentEditableAttr = el.getAttribute?.("contenteditable");
+  if (contentEditableAttr === "" || contentEditableAttr === "true") {
+    return true;
+  }
+  if (el.closest?.(MODAL_OR_PALETTE_SELECTOR)) {
     return true;
   }
   return false;
@@ -46,11 +94,19 @@ export function dispatchEchoKey(
   pathname: string,
   handlers: EchoKeyHandlers,
 ): boolean {
+  if (event.defaultPrevented) return false;
+  if (event.isComposing) return false;
   if (!pathname.startsWith("/echo")) return false;
   if (event.metaKey || event.ctrlKey || event.altKey) return false;
   if (isEditableOrModalActive(event.target)) return false;
 
   const key = event.key;
+  if (key.length === 1 && key >= "1" && key <= "9") {
+    if (!handlers.onPickOption) return false;
+    handlers.onPickOption(Number(key) - 1);
+    return true;
+  }
+
   switch (key) {
     case "j":
     case "J":
@@ -62,28 +118,15 @@ export function dispatchEchoKey(
       if (!handlers.onPrevAction) return false;
       handlers.onPrevAction();
       return true;
-    case "1":
-      if (!handlers.onPickOption) return false;
-      handlers.onPickOption(0);
-      return true;
-    case "2":
-      if (!handlers.onPickOption) return false;
-      handlers.onPickOption(1);
-      return true;
-    case "3":
-      if (!handlers.onPickOption) return false;
-      handlers.onPickOption(2);
-      return true;
-    case "Enter":
-      if (
-        event.target instanceof Element &&
-        event.target.closest(INTERACTIVE_ENTER_SELECTOR)
-      ) {
+    case "Enter": {
+      const el = asElementLike(event.target);
+      if (el?.closest?.(INTERACTIVE_ENTER_SELECTOR)) {
         return false;
       }
       if (!handlers.onConfirmRecommended) return false;
       handlers.onConfirmRecommended();
       return true;
+    }
     case "r":
     case "R":
       if (!handlers.onFocusReply) return false;
@@ -94,15 +137,23 @@ export function dispatchEchoKey(
       if (!handlers.onToggleAskFirst) return false;
       handlers.onToggleAskFirst();
       return true;
-    case "s":
-    case "S":
-      if (!handlers.onSnooze) return false;
-      handlers.onSnooze();
-      return true;
     case "e":
     case "E":
-      if (!handlers.onToggleEvidence) return false;
-      handlers.onToggleEvidence();
+      // Spec 5.5: E is primary shortcut for snooze ("Set it for later").
+      if (handlers.onSnooze) {
+        handlers.onSnooze();
+        return true;
+      }
+      if (handlers.onToggleEvidence) {
+        handlers.onToggleEvidence();
+        return true;
+      }
+      return false;
+    case "s":
+    case "S":
+      // Secondary snooze alias for compatibility.
+      if (!handlers.onSnooze) return false;
+      handlers.onSnooze();
       return true;
     case "o":
     case "O":
@@ -119,10 +170,12 @@ export function dispatchEchoKey(
       if (!handlers.onToggleOrchestrator) return false;
       handlers.onToggleOrchestrator();
       return true;
-    case "/":
-      if (!handlers.onFocusSearch) return false;
-      handlers.onFocusSearch();
+    case "/": {
+      const focusHandler = handlers.onFocusOrchestrator ?? handlers.onFocusSearch;
+      if (!focusHandler) return false;
+      focusHandler();
       return true;
+    }
     case "?":
       if (!handlers.onToggleHelp) return false;
       handlers.onToggleHelp();

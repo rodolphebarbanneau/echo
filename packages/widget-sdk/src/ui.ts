@@ -100,4 +100,12 @@ export const ui = {
       children: [...children],
     };
   },
+  row(children: ReadonlyArray<WidgetUiNode>, gap?: "sm" | "md"): WidgetStackNode {
+    return {
+      type: "stack",
+      direction: "horizontal",
+      ...(gap === undefined ? {} : { gap }),
+      children: [...children],
+    };
+  },
 } as const;

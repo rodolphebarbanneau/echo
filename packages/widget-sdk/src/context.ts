@@ -47,6 +47,7 @@ export interface WidgetT3ReadContext {
   readonly issues: (filter?: { readonly state?: "open" | "closed" }) => Promise<ReadonlyArray<WidgetIssueSummary>>;
   readonly usage: () => Promise<ReadonlyArray<WidgetUsageSummary>>;
   readonly environments: () => Promise<ReadonlyArray<FleetEnvironment>>;
+  readonly getState?: () => Promise<Record<string, unknown>>;
 }
 
 export interface WidgetEchoReadContext {
@@ -54,6 +55,7 @@ export interface WidgetEchoReadContext {
   readonly goals: () => Promise<ReadonlyArray<Goal>>;
   readonly checks: () => Promise<ReadonlyArray<GoalCheck>>;
   readonly actions: (filter?: { readonly status?: Action["status"] }) => Promise<ReadonlyArray<Action>>;
+  readonly getState?: () => Promise<Record<string, unknown>>;
 }
 
 export interface WidgetHttpContext {
@@ -62,6 +64,8 @@ export interface WidgetHttpContext {
     readonly text: string;
     readonly json: () => unknown;
   }>;
+  readonly getJson?: (url: string, headers?: Record<string, string>) => Promise<unknown>;
+  readonly getText?: (url: string, headers?: Record<string, string>) => Promise<string>;
 }
 
 export interface WidgetMcpContext {
@@ -79,6 +83,7 @@ export interface WidgetExecContext {
 export interface WidgetContext<TConfig = Record<string, unknown>> {
   readonly config: TConfig;
   readonly now: string;
+  readonly size: WidgetSize;
   readonly t3?: WidgetT3ReadContext;
   readonly echo?: WidgetEchoReadContext;
   readonly http?: WidgetHttpContext;

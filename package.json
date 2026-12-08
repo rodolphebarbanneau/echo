@@ -16,6 +16,7 @@
     "tc": "node scripts/run-in-build.ts tc",
     "typecheck": "node scripts/run-in-build.ts tc",
     "test": "node scripts/run-in-build.ts test",
+    "test:e2e": "node scripts/test-e2e.ts",
     "lint": "node scripts/run-in-build.ts lint",
     "build": "node scripts/run-in-build.ts build",
     "evals": "node evals/run-evals.ts",

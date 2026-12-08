@@ -1,5 +1,5 @@
 import * as Schema from "effect/Schema";
-import { WidgetSize } from "./board.ts";
+import { BuiltinWidgetSlug, WidgetSize } from "./board.ts";
 import {
   ActionId,
   EchoProjectId,
@@ -279,10 +279,13 @@ export const WidgetStatus = Schema.Literals([
 ]);
 export type WidgetStatus = typeof WidgetStatus.Type;
 
+export const AnyWidgetSlug = Schema.Union([WidgetSlug, BuiltinWidgetSlug]);
+export type AnyWidgetSlug = typeof AnyWidgetSlug.Type;
+
 export const WidgetRecord = Schema.Struct({
   id: WidgetId,
   kind: WidgetKind,
-  slug: WidgetSlug,
+  slug: AnyWidgetSlug,
   origin: WidgetOrigin,
   status: WidgetStatus,
   manifest: Schema.NullOr(WidgetManifest),

@@ -1,4 +1,5 @@
 import * as Fs from "node:fs";
+import * as Os from "node:os";
 import * as Path from "node:path";
 import Process from "node:process";
 import { spawn } from "node:child_process";
@@ -17,7 +18,9 @@ function main(): void {
 
   const port = Process.env.ECHO_PORT ?? "4773";
   const host = Process.env.ECHO_HOST ?? "127.0.0.1";
-  const dataRoot = Process.env.ECHO_DATA_DIR ?? Path.join(REPO_ROOT, ".echo", "local");
+  // Keep Echo's isolated local state OUTSIDE any git repo and separate from ~/.t3/userdata
+  // so T3 Code enables loose threads ("Threads without a project") and never mounts apps/server as a workspace.
+  const dataRoot = Process.env.ECHO_DATA_DIR ?? Path.join(Os.homedir(), ".echo", "local");
   const t3BaseDir = Path.join(dataRoot, "t3");
   const echoHome = Process.env.ECHO_HOME ?? Path.join(dataRoot, "echo");
 
@@ -31,7 +34,7 @@ function main(): void {
     Process.execPath,
     [SERVER_BIN, "--host", host, "--port", port, "--base-dir", t3BaseDir],
     {
-      cwd: SERVER_DIR,
+      cwd: dataRoot,
       stdio: "inherit",
       env: {
         ...Process.env,

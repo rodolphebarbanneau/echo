@@ -104,12 +104,17 @@ export function deriveCheckActivity(
     }
   }
   const links = selectCheckLinks(state, check.id).filter((l) => l.status === "linked");
+  let sawWorking = false;
+  let sawFailed = false;
   let sawDone = false;
   for (const link of links) {
     const status = threadStatuses?.get(`${link.environmentId}:${link.threadId}`);
-    if (status === "working") return "working";
-    if (status === "failed") return "stopped";
+    if (status === "waiting") return "waiting_you";
+    if (status === "working") sawWorking = true;
+    if (status === "failed") sawFailed = true;
     if (status === "done") sawDone = true;
   }
+  if (sawWorking) return "working";
+  if (sawFailed) return "stopped";
   return sawDone ? "finished_unproven" : "open";
 }

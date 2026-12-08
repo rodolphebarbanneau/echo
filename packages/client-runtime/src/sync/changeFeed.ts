@@ -28,6 +28,7 @@ import type {
   ManagedThread,
   ProjectMember,
   ProjectPolicy,
+  ThreadId,
   ThreadLink,
   ThreadLinkId,
   WakeId,
@@ -43,6 +44,7 @@ export interface EchoClientState {
   readonly error: string | null;
   readonly hello: EchoHello | null;
   readonly revision: number;
+  readonly homeOrchestratorThreadId: ThreadId | null;
   readonly projects: ReadonlyMap<EchoProjectId, EchoProject>;
   readonly members: ReadonlyArray<ProjectMember>;
   readonly policies: ReadonlyMap<EchoProjectId, ProjectPolicy>;
@@ -79,6 +81,7 @@ export function emptyEchoState(): EchoClientState {
     error: null,
     hello: null,
     revision: 0,
+    homeOrchestratorThreadId: null,
     projects: new Map(),
     members: [],
     policies: new Map(),
@@ -111,6 +114,7 @@ export function applySnapshot(
     status: "connected",
     error: null,
     revision: snapshot.revision,
+    homeOrchestratorThreadId: snapshot.homeOrchestratorThreadId ?? null,
     projects: new Map(snapshot.projects.map((p) => [p.id, p])),
     members: [...snapshot.members],
     policies: new Map(snapshot.policies.map((p) => [p.echoProjectId, p])),
@@ -146,9 +150,68 @@ function applyDeltaEntity(state: EchoClientState, entity: EchoDeltaEntity): Echo
       return { ...state, projects: next };
     }
     case "project_deleted": {
-      const next = new Map(state.projects);
-      next.delete(entity.id);
-      return { ...state, projects: next };
+      const nextProjects = new Map(state.projects);
+      nextProjects.delete(entity.id);
+
+      const nextPolicies = new Map(state.policies);
+      nextPolicies.delete(entity.id);
+
+      const nextMembers = state.members.filter((m) => m.echoProjectId !== entity.id);
+
+      const nextRules = new Map(state.rules);
+      for (const [ruleId, rule] of state.rules) {
+        if (rule.echoProjectId === entity.id) nextRules.delete(ruleId);
+      }
+
+      const removedGoalIds = new Set<GoalId>();
+      const nextGoals = new Map(state.goals);
+      for (const [goalId, goal] of state.goals) {
+        if (goal.echoProjectId === entity.id) {
+          removedGoalIds.add(goalId);
+          nextGoals.delete(goalId);
+        }
+      }
+
+      const removedCheckIds = new Set<GoalCheckId>();
+      const nextChecks = new Map(state.checks);
+      for (const [checkId, check] of state.checks) {
+        if (removedGoalIds.has(check.goalId)) {
+          removedCheckIds.add(checkId);
+          nextChecks.delete(checkId);
+        }
+      }
+
+      const nextLinks = new Map(state.links);
+      for (const [linkId, link] of state.links) {
+        if (removedCheckIds.has(link.checkId)) nextLinks.delete(linkId);
+      }
+
+      const removedBoardIds = new Set<BoardId>();
+      const nextBoards = new Map(state.boards);
+      for (const [boardId, board] of state.boards) {
+        if (board.echoProjectId === entity.id) {
+          removedBoardIds.add(boardId);
+          nextBoards.delete(boardId);
+        }
+      }
+
+      const nextBoardWidgets = new Map(state.boardWidgets);
+      for (const [bwId, bw] of state.boardWidgets) {
+        if (removedBoardIds.has(bw.boardId)) nextBoardWidgets.delete(bwId);
+      }
+
+      return {
+        ...state,
+        projects: nextProjects,
+        policies: nextPolicies,
+        members: nextMembers,
+        rules: nextRules,
+        goals: nextGoals,
+        checks: nextChecks,
+        links: nextLinks,
+        boards: nextBoards,
+        boardWidgets: nextBoardWidgets,
+      };
     }
     case "member": {
       const filtered = state.members.filter(
@@ -193,6 +256,26 @@ function applyDeltaEntity(state: EchoClientState, entity: EchoDeltaEntity): Echo
       const next = new Map(state.goals);
       next.set(entity.value.id, entity.value);
       return { ...state, goals: next };
+    }
+    case "goal_deleted": {
+      const nextGoals = new Map(state.goals);
+      nextGoals.delete(entity.id);
+
+      const removedCheckIds = new Set<GoalCheckId>();
+      const nextChecks = new Map(state.checks);
+      for (const [checkId, check] of state.checks) {
+        if (check.goalId === entity.id) {
+          removedCheckIds.add(checkId);
+          nextChecks.delete(checkId);
+        }
+      }
+
+      const nextLinks = new Map(state.links);
+      for (const [linkId, link] of state.links) {
+        if (removedCheckIds.has(link.checkId)) nextLinks.delete(linkId);
+      }
+
+      return { ...state, goals: nextGoals, checks: nextChecks, links: nextLinks };
     }
     case "check": {
       const next = new Map(state.checks);
@@ -255,9 +338,13 @@ function applyDeltaEntity(state: EchoClientState, entity: EchoDeltaEntity): Echo
       return { ...state, boards: next };
     }
     case "board_deleted": {
-      const next = new Map(state.boards);
-      next.delete(entity.id);
-      return { ...state, boards: next };
+      const nextBoards = new Map(state.boards);
+      nextBoards.delete(entity.id);
+      const nextBoardWidgets = new Map(state.boardWidgets);
+      for (const [bwId, bw] of state.boardWidgets) {
+        if (bw.boardId === entity.id) nextBoardWidgets.delete(bwId);
+      }
+      return { ...state, boards: nextBoards, boardWidgets: nextBoardWidgets };
     }
     case "board_widget": {
       const next = new Map(state.boardWidgets);
@@ -273,6 +360,30 @@ function applyDeltaEntity(state: EchoClientState, entity: EchoDeltaEntity): Echo
       const next = new Map(state.widgets);
       next.set(entity.value.id, entity.value);
       return { ...state, widgets: next };
+    }
+    case "widget_deleted": {
+      const nextWidgets = new Map(state.widgets);
+      nextWidgets.delete(entity.id);
+
+      const nextBoardWidgets = new Map(state.boardWidgets);
+      for (const [bwId, bw] of state.boardWidgets) {
+        if (bw.widgetId === entity.id) nextBoardWidgets.delete(bwId);
+      }
+
+      const nextApprovals = state.widgetApprovals.filter((a) => a.widgetId !== entity.id);
+
+      const nextSnapshots = new Map(state.widgetSnapshots);
+      for (const [snapKey, snap] of state.widgetSnapshots) {
+        if (snap.widgetId === entity.id) nextSnapshots.delete(snapKey);
+      }
+
+      return {
+        ...state,
+        widgets: nextWidgets,
+        boardWidgets: nextBoardWidgets,
+        widgetApprovals: nextApprovals,
+        widgetSnapshots: nextSnapshots,
+      };
     }
     case "widget_approval": {
       const filtered = state.widgetApprovals.filter((a) => a.widgetId !== entity.value.widgetId);
@@ -291,6 +402,8 @@ function applyDeltaEntity(state: EchoClientState, entity: EchoDeltaEntity): Echo
     }
     case "fleet_event":
       return state;
+    case "home_orchestrator_thread":
+      return { ...state, homeOrchestratorThreadId: entity.threadId };
   }
 }
 

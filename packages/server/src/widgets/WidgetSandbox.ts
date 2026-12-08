@@ -1,13 +1,16 @@
-import { execFile, spawn } from "node:child_process";
-import * as Dns from "node:dns/promises";
-import * as Net from "node:net";
-import * as Os from "node:os";
-import * as Fs from "node:fs";
-import * as Path from "node:path";
-import * as Crypto from "node:crypto";
-import { promisify } from "node:util";
+import * as NodeChildProcess from "node:child_process";
+import * as NodeCrypto from "node:crypto";
+import * as NodeDnsPromises from "node:dns/promises";
+import * as NodeFS from "node:fs";
+import * as NodeNet from "node:net";
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
+import * as NodeProcess from "node:process";
+import * as NodeUtil from "node:util";
+import * as Schema from "effect/Schema";
 import {
   WIDGET_LIMITS,
+  WidgetUiNode as WidgetUiNodeSchema,
   countWidgetTreeNodes,
   type WidgetCapabilities,
   type WidgetManifest,
@@ -15,11 +18,66 @@ import {
   type WidgetUiNode,
 } from "@echo/contracts";
 
-const execFileAsync = promisify(execFile);
+const execFileAsync = NodeUtil.promisify(NodeChildProcess.execFile);
+const decodeWidgetUiNode = Schema.decodeUnknownSync(WidgetUiNodeSchema);
+
+const SAFE_EXEC_ENV_KEYS = new Set([
+  "PATH",
+  "SYSTEMROOT",
+  "COMSPEC",
+  "PATHEXT",
+  "WINDIR",
+  "TMP",
+  "TEMP",
+  "HOME",
+  "LANG",
+  "LC_ALL",
+]);
+
+const MINIMAL_CHILD_ENV_KEYS = new Set(["PATH", "SYSTEMROOT", "COMSPEC", "WINDIR"]);
+
+/**
+ * Builds a scrubbed environment containing ONLY safe OS plumbing variables
+ * (never user secrets, API keys, tokens, or Echo/T3 credentials).
+ */
+export function buildScrubbedSafeEnv(
+  sourceEnv: Readonly<Record<string, string | undefined>> = NodeProcess.env,
+): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const [key, value] of Object.entries(sourceEnv)) {
+    if (value === undefined) continue;
+    if (SAFE_EXEC_ENV_KEYS.has(key.toUpperCase())) {
+      out[key] = value;
+    }
+  }
+  return out;
+}
+
+/**
+ * Minimal OS environment for spawning the sandboxed child Node runtime
+ * so Windows crypto/DNS initialization succeeds while leaking zero secrets.
+ */
+export function buildMinimalChildEnv(
+  sourceEnv: Readonly<Record<string, string | undefined>> = NodeProcess.env,
+): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const [key, value] of Object.entries(sourceEnv)) {
+    if (value === undefined) continue;
+    if (MINIMAL_CHILD_ENV_KEYS.has(key.toUpperCase())) {
+      out[key] = value;
+    }
+  }
+  return out;
+}
 
 export interface WidgetHostBridge {
   readonly readEchoState: () => Promise<Record<string, unknown>>;
   readonly readT3State: () => Promise<Record<string, unknown>>;
+  readonly callMcpTool?: (
+    server: string,
+    tool: string,
+    args: Record<string, unknown>,
+  ) => Promise<unknown>;
 }
 
 export interface WidgetExecutionRequest {
@@ -45,31 +103,104 @@ export interface WidgetSandbox {
   readonly run: (request: WidgetExecutionRequest) => Promise<WidgetExecutionResult>;
 }
 
+export interface SubprocessWidgetSandboxOptions {
+  readonly scratchDir?: string;
+  readonly httpFetcher?: (
+    url: URL,
+    headers: Record<string, string>,
+    signal: AbortSignal,
+  ) => Promise<{ readonly status: number; readonly ok: boolean; readonly text: string }>;
+}
+
+function isPrivateOrLoopbackIpv4(ip: string): boolean {
+  const parts = ip.split(".").map(Number);
+  const a = parts[0] ?? 0;
+  const b = parts[1] ?? 0;
+  if (a === 10) return true; // 10.0.0.0/8
+  if (a === 127) return true; // 127.0.0.0/8 loopback
+  if (a === 0) return true; // 0.0.0.0/8
+  if (a === 169 && b === 254) return true; // 169.254.0.0/16 link-local / cloud metadata
+  if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12
+  if (a === 192 && b === 168) return true; // 192.168.0.0/16
+  if (a === 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10 CGNAT / Tailscale
+  if (a >= 224) return true; // 224.0.0.0/4 multicast + 240.0.0.0/4 reserved
+  return false;
+}
+
+function parseIpv6Groups(ip: string): ReadonlyArray<number> | null {
+  const lower = ip.toLowerCase();
+  const doubleColonParts = lower.split("::");
+  if (doubleColonParts.length > 2) return null;
+
+  const expandPart = (part: string): Array<number> | null => {
+    if (part.length === 0) return [];
+    const tokens = part.split(":");
+    const out: Array<number> = [];
+    for (let i = 0; i < tokens.length; i++) {
+      const token = tokens[i]!;
+      if (token.includes(".")) {
+        if (i !== tokens.length - 1 || !NodeNet.isIPv4(token)) return null;
+        const octets = token.split(".").map(Number);
+        out.push((((octets[0] ?? 0) << 8) | (octets[1] ?? 0)) & 0xffff);
+        out.push((((octets[2] ?? 0) << 8) | (octets[3] ?? 0)) & 0xffff);
+      } else {
+        if (!/^[0-9a-f]{1,4}$/.test(token)) return null;
+        out.push(Number.parseInt(token, 16));
+      }
+    }
+    return out;
+  };
+
+  const left = expandPart(doubleColonParts[0]!);
+  if (!left) return null;
+  if (doubleColonParts.length === 1) {
+    return left.length === 8 ? left : null;
+  }
+  const right = expandPart(doubleColonParts[1]!);
+  if (!right) return null;
+  const missing = 8 - (left.length + right.length);
+  if (missing < 1) return null;
+  return [...left, ...new Array<number>(missing).fill(0), ...right];
+}
+
 /**
  * Checks whether an IPv4 or IPv6 address is loopback, private, link-local, or reserved (SSRF protection).
  */
 export function isPrivateOrLoopbackIp(ip: string): boolean {
-  const normalized = ip.replace(/^::ffff:/i, "");
-  if (Net.isIPv4(normalized)) {
-    const parts = normalized.split(".").map(Number);
-    const a = parts[0] ?? 0;
-    const b = parts[1] ?? 0;
-    if (a === 10) return true; // 10.0.0.0/8
-    if (a === 127) return true; // 127.0.0.0/8 loopback
-    if (a === 0) return true; // 0.0.0.0/8
-    if (a === 169 && b === 254) return true; // 169.254.0.0/16 link-local / cloud metadata
-    if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12
-    if (a === 192 && b === 168) return true; // 192.168.0.0/16
-    if (a === 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10 CGNAT / Tailscale
-    return false;
+  const clean = ip.trim().replace(/^\[|\]$/g, "").split("%")[0] ?? "";
+  if (NodeNet.isIPv4(clean)) {
+    return isPrivateOrLoopbackIpv4(clean);
   }
-  if (Net.isIPv6(normalized)) {
-    const lower = normalized.toLowerCase();
-    if (lower === "::1" || lower === "::") return true;
-    if (lower.startsWith("fc") || lower.startsWith("fd")) return true; // ULA fc00::/7
-    if (lower.startsWith("fe80") || lower.startsWith("fe9") || lower.startsWith("fea") || lower.startsWith("feb")) {
-      return true; // link-local fe80::/10
+  if (NodeNet.isIPv6(clean)) {
+    const groups = parseIpv6Groups(clean);
+    if (!groups) return true;
+    const [g0 = 0, g1 = 0, g2 = 0, g3 = 0, g4 = 0, g5 = 0, g6 = 0, g7 = 0] = groups;
+    // Unspecified :: (0:0:0:0:0:0:0:0)
+    if (g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0 && g6 === 0 && g7 === 0) {
+      return true;
     }
+    // Loopback ::1 (0:0:0:0:0:0:0:1)
+    if (g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0 && g6 === 0 && g7 === 1) {
+      return true;
+    }
+    // IPv4-mapped ::ffff:0:0/96 and IPv4-compatible ::/96
+    if (g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && (g5 === 0xffff || g5 === 0)) {
+      const embedded = `${(g6 >>> 8) & 0xff}.${g6 & 0xff}.${(g7 >>> 8) & 0xff}.${g7 & 0xff}`;
+      return isPrivateOrLoopbackIpv4(embedded);
+    }
+    // NAT64 well-known prefix 64:ff9b::/96
+    if (g0 === 0x0064 && g1 === 0xff9b && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0) {
+      const embedded = `${(g6 >>> 8) & 0xff}.${g6 & 0xff}.${(g7 >>> 8) & 0xff}.${g7 & 0xff}`;
+      return isPrivateOrLoopbackIpv4(embedded);
+    }
+    // Unique local address fc00::/7
+    if ((g0 & 0xfe00) === 0xfc00) return true;
+    // Link-local fe80::/10 (fe80..febf)
+    if ((g0 & 0xffc0) === 0xfe80) return true;
+    // Deprecated site-local fec0::/10
+    if ((g0 & 0xffc0) === 0xfec0) return true;
+    // Multicast ff00::/8
+    if ((g0 & 0xff00) === 0xff00) return true;
     return false;
   }
   return true;
@@ -94,7 +225,10 @@ export async function assertAllowedHttpUrl(
   const allowed = allowedOrigins.some((entry) => {
     try {
       const a = new URL(entry);
-      return a.origin === parsed.origin && parsed.href.startsWith(entry);
+      if (a.origin !== parsed.origin) return false;
+      if (a.pathname === "/") return true;
+      const prefix = a.pathname.endsWith("/") ? a.pathname : `${a.pathname}/`;
+      return parsed.pathname === a.pathname || parsed.pathname.startsWith(prefix);
     } catch {
       return false;
     }
@@ -106,13 +240,13 @@ export async function assertAllowedHttpUrl(
   if (hostname === "localhost" || hostname.endsWith(".localhost") || hostname.endsWith(".local")) {
     throw new Error(`SSRF protection blocked loopback/local host: ${hostname}`);
   }
-  if (Net.isIP(hostname) !== 0) {
+  if (NodeNet.isIP(hostname) !== 0) {
     if (isPrivateOrLoopbackIp(hostname)) {
       throw new Error(`SSRF protection blocked private/loopback IP: ${hostname}`);
     }
     return parsed;
   }
-  const records = await Dns.lookup(hostname, { all: true });
+  const records = await NodeDnsPromises.lookup(hostname, { all: true });
   if (records.length === 0) {
     throw new Error(`DNS lookup returned no addresses for ${hostname}`);
   }
@@ -126,57 +260,145 @@ export async function assertAllowedHttpUrl(
   return parsed;
 }
 
+const MAX_CHILD_STDOUT_BUFFER_BYTES = 2 * 1024 * 1024; // 2 MB
+const MAX_CHILD_STDERR_BYTES = 64 * 1024; // 64 KB
+
 /**
- * Worker script executed inside an isolated Node child process (`--max-old-space-size=32`, empty `env: {}`).
- * User widget code runs inside a locked-down `vm.createContext` with ZERO ambient authority:
- * no `process`, no `require`, no `fs`, no `net`, no `fetch`, no `Buffer`, no `globalThis.process`.
- * Capability calls go strictly over NDJSON stdin/stdout RPC to the host broker.
+ * Isolated child-process harness (`--max-old-space-size=32`, minimal OS env, locked-down `vm` realm).
+ * Strips TS via `node:module`, bundles local `./` helpers from `msg.files`, brokers capabilities via NDJSON RPC.
+ * All widget-facing helpers (`defineWidget`, `ui`, `nav`, `console`, `ctx`) are constructed 100% INSIDE the VM realm;
+ * ONLY primitive strings/numbers cross the VM boundary so outer-realm `Function` is never reachable.
  */
-const SANDBOX_HARNESS_SOURCE = `
-import * as vm from "node:vm";
-import * as readline from "node:readline";
+const IN_REALM_BOOTSTRAP_SOURCE = `(function() {
+  const _sendRpc = globalThis.__echoHostSendRpc;
+  const _notifyReadDone = globalThis.__echoHostReadDone;
+  delete globalThis.__echoHostSendRpc;
+  delete globalThis.__echoHostReadDone;
 
-const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
-const pendingRpc = new Map();
-let rpcSeq = 0;
+  const _ObjectFreeze = Object.freeze;
+  const _PromiseCtor = Promise;
+  const _PromiseResolve = Promise.resolve.bind(Promise);
+  const _PromiseThen = Promise.prototype.then;
+  const _JSONParse = JSON.parse;
+  const _JSONStringify = JSON.stringify;
+  const _MapCtor = Map;
+  const _MapGet = Map.prototype.get;
+  const _MapSet = Map.prototype.set;
+  const _MapDelete = Map.prototype.delete;
+  const _ErrorCtor = Error;
+  const _String = String;
+  const _Number = Number;
+  const _MathMax = Math.max;
+  const _MathMin = Math.min;
+  const _ArrayFrom = Array.from;
 
-function hostCall(method, params) {
-  return new Promise((resolve, reject) => {
-    const id = ++rpcSeq;
-    pendingRpc.set(id, { resolve, reject });
-    process.stdout.write(JSON.stringify({ type: "rpc", id, method, params }) + "\\n");
-  });
-}
+  const pendingRpc = new _MapCtor();
+  let nextRpcId = 0;
 
-function sendResult(payload) {
-  process.stdout.write(JSON.stringify({ type: "result", ...payload }) + "\\n");
-}
+  function extractErrorMessage(err) {
+    try {
+      if (err && typeof err === "object" && typeof err.message === "string") {
+        return err.message;
+      }
+      return _String(err);
+    } catch {
+      return "Widget execution error";
+    }
+  }
 
-function makeUiHelpers() {
-  return Object.freeze({
+  function hostCall(method, params) {
+    return new _PromiseCtor((resolve, reject) => {
+      const id = ++nextRpcId;
+      let reqJson;
+      try {
+        reqJson = _JSONStringify({ method: _String(method), params: params ?? {} });
+      } catch (serErr) {
+        reject(new _ErrorCtor(extractErrorMessage(serErr)));
+        return;
+      }
+      _MapSet.call(pendingRpc, id, { resolve, reject });
+      const errMsg = _sendRpc(id, reqJson);
+      if (typeof errMsg === "string" && errMsg.length > 0) {
+        _MapDelete.call(pendingRpc, id);
+        reject(new _ErrorCtor(errMsg));
+      }
+    });
+  }
+
+  function deliverRpc(id, responseJson) {
+    const entry = _MapGet.call(pendingRpc, id);
+    if (!entry) return;
+    _MapDelete.call(pendingRpc, id);
+    try {
+      const parsed = _JSONParse(responseJson);
+      if (parsed && parsed.ok) {
+        entry.resolve(parsed.value);
+      } else {
+        entry.reject(new _ErrorCtor(_String((parsed && parsed.error) || "RPC call failed")));
+      }
+    } catch (parseErr) {
+      entry.reject(new _ErrorCtor(extractErrorMessage(parseErr)));
+    }
+  }
+
+  function assertSafeHttpUrl(url) {
+    if (typeof url !== "string") {
+      throw new _ErrorCtor("Widget URL must be a string.");
+    }
+    const match = /^([a-zA-Z][a-zA-Z0-9+.-]*):/.exec(url);
+    if (!match) {
+      throw new _ErrorCtor("Invalid widget URL: " + url);
+    }
+    const protocol = match[1].toLowerCase() + ":";
+    if (protocol !== "https:" && protocol !== "http:") {
+      throw new _ErrorCtor("Widget URLs must use http: or https:, received: " + protocol);
+    }
+    if (!/^https?:\\/\\/[^\\/\\s]+(?:\\/[^\\s]*)?$/i.test(url) || /[\\s\\r\\n\\0]/.test(url)) {
+      throw new _ErrorCtor("Invalid widget URL: " + url);
+    }
+    return url;
+  }
+
+  const ui = _ObjectFreeze({
     stack: (children, opts) => ({
       type: "stack",
       direction: opts?.direction ?? "vertical",
-      ...(opts?.gap ? { gap: opts.gap } : {}),
-      children,
+      ...(opts?.gap === undefined ? {} : { gap: opts.gap }),
+      children: _ArrayFrom(children),
     }),
     row: (children, gap) => ({
       type: "stack",
       direction: "horizontal",
-      ...(gap ? { gap } : {}),
-      children,
+      ...(gap === undefined ? {} : { gap }),
+      children: _ArrayFrom(children),
     }),
-    stat: (value, label, opts) => ({ type: "stat", value, label, ...(opts ?? {}) }),
+    stat: (value, label, opts) => ({
+      type: "stat",
+      value,
+      label,
+      ...(opts?.delta === undefined ? {} : { delta: opts.delta }),
+      ...(opts?.tone === undefined ? {} : { tone: opts.tone }),
+    }),
     kv: (items) => ({ type: "kv", items }),
     list: (items) => ({ type: "list", items }),
-    table: (columns, rows) => ({ type: "table", columns, rows }),
+    table: (columns, rows) => ({
+      type: "table",
+      columns: _ArrayFrom(columns),
+      rows: _ArrayFrom(rows, (row) => _ArrayFrom(row)),
+    }),
     timeline: (items) => ({ type: "timeline", items }),
-    chart: (variant, values, opts) => ({ type: "chart", variant, values, ...(opts ?? {}) }),
+    chart: (variant, values, opts) => ({
+      type: "chart",
+      variant,
+      values: _ArrayFrom(values),
+      ...(opts?.labels === undefined ? {} : { labels: _ArrayFrom(opts.labels) }),
+      ...(opts?.unit === undefined ? {} : { unit: opts.unit }),
+    }),
     badge: (label, tone = "neutral") => ({ type: "badge", label, tone }),
     progress: (label, value, detail) => ({
       type: "progress",
       label,
-      value,
+      value: _MathMax(0, _MathMin(100, value)),
       ...(detail === undefined ? {} : { detail }),
     }),
     alert: (tone, title, description) => ({
@@ -193,123 +415,610 @@ function makeUiHelpers() {
       ...(variant === undefined ? {} : { variant }),
     }),
   });
-}
 
-function makeNavHelpers() {
-  return Object.freeze({
-    openThread: (environmentId, threadId) => ({ kind: "open_thread", threadRef: { environmentId, threadId } }),
+  const nav = _ObjectFreeze({
+    openThread: (threadRefOrEnvId, maybeThreadId) => {
+      if (typeof threadRefOrEnvId === "string") {
+        if (!maybeThreadId) {
+          throw new _ErrorCtor("nav.openThread(environmentId, threadId) requires threadId");
+        }
+        return {
+          kind: "open_thread",
+          threadRef: { environmentId: threadRefOrEnvId, threadId: maybeThreadId },
+        };
+      }
+      return { kind: "open_thread", threadRef: threadRefOrEnvId };
+    },
     openAction: (actionId) => ({ kind: "open_action", actionId }),
     openGoal: (echoProjectId, goalId) => ({ kind: "open_goal", echoProjectId, goalId }),
-    openUrl: (url) => ({ kind: "open_url", url }),
+    openUrl: (url) => ({ kind: "open_url", url: assertSafeHttpUrl(url) }),
     refresh: () => ({ kind: "refresh" }),
-    askOrchestrator: (prompt) => ({ kind: "ask_orchestrator", prompt }),
+    askOrchestrator: (prompt) => {
+      const trimmed = _String(prompt ?? "").trim();
+      if (trimmed.length === 0) {
+        throw new _ErrorCtor("askOrchestrator prompt must be non-empty");
+      }
+      return { kind: "ask_orchestrator", prompt: trimmed };
+    },
   });
+
+  function defineWidget(def) {
+    return def;
+  }
+
+  globalThis.defineWidget = defineWidget;
+  globalThis.ui = ui;
+  globalThis.nav = nav;
+  globalThis.console = _ObjectFreeze({ log() {}, warn() {}, error() {} });
+
+  let widgetReadFn = null;
+  let widgetRenderFn = null;
+  let pendingReadMeta = null;
+  let pendingRenderDataJson = "null";
+  let pendingRenderOptsJson = "{}";
+
+  function registerWidgetDef(widgetDef) {
+    if (!widgetDef || typeof widgetDef.read !== "function" || typeof widgetDef.render !== "function") {
+      return "Widget must default-export defineWidget({ read, render }).";
+    }
+    widgetReadFn = widgetDef.read;
+    widgetRenderFn = widgetDef.render;
+    return "";
+  }
+
+  function prepareRead(metaJson) {
+    pendingReadMeta = _JSONParse(metaJson);
+  }
+
+  function buildContext(meta) {
+    const caps = meta.capabilities || {};
+    const frozenConfig = _ObjectFreeze({ ...(meta.config || {}) });
+    return _ObjectFreeze({
+      now: meta.now,
+      size: meta.size,
+      config: frozenConfig,
+      echo: caps.echoRead
+        ? _ObjectFreeze({
+            projects: () => hostCall("echo.projects", {}),
+            goals: () => hostCall("echo.goals", {}),
+            checks: () => hostCall("echo.checks", {}),
+            actions: (filter) => hostCall("echo.actions", { status: filter?.status }),
+            getState: () => hostCall("echo.getState", {}),
+          })
+        : undefined,
+      t3: caps.t3Read
+        ? _ObjectFreeze({
+            threads: (filter) => hostCall("t3.threads", { status: filter?.status }),
+            pullRequests: (filter) => hostCall("t3.pullRequests", { state: filter?.state }),
+            issues: (filter) => hostCall("t3.issues", { state: filter?.state }),
+            usage: () => hostCall("t3.usage", {}),
+            environments: () => hostCall("t3.environments", {}),
+            getState: () => hostCall("t3.getState", {}),
+          })
+        : undefined,
+      http: (caps.http?.length ?? 0) > 0
+        ? _ObjectFreeze({
+            get: async (url, headers) => {
+              const res = await hostCall("http.get", { url, headers });
+              const text = _String(res?.text ?? "");
+              return _ObjectFreeze({
+                status: _Number(res?.status ?? 0),
+                text,
+                json: () => _JSONParse(text),
+              });
+            },
+            getJson: (url, headers) => hostCall("http.getJson", { url, headers }),
+            getText: (url, headers) => hostCall("http.getText", { url, headers }),
+          })
+        : undefined,
+      mcp: (caps.mcp?.length ?? 0) > 0
+        ? _ObjectFreeze({
+            call: (server, tool, args) => hostCall("mcp.call", { server, tool, args }),
+          })
+        : undefined,
+      exec: (caps.exec?.length ?? 0) > 0
+        ? _ObjectFreeze({
+            run: (command, args) => hostCall("exec.run", { command, args }),
+          })
+        : undefined,
+    });
+  }
+
+  function invokeRead() {
+    delete globalThis.__echoRunRead;
+    let settled = false;
+    const finishRead = (errStr, dataJson) => {
+      if (settled) return;
+      settled = true;
+      _notifyReadDone(errStr, dataJson);
+    };
+    const ctx = buildContext(pendingReadMeta);
+    pendingReadMeta = null;
+    let readResult;
+    try {
+      readResult = widgetReadFn(ctx);
+    } catch (err) {
+      finishRead(extractErrorMessage(err), "");
+      return;
+    }
+    try {
+      _PromiseThen.call(
+        _PromiseResolve(readResult),
+        (val) => {
+          try {
+            const json = _JSONStringify(val === undefined ? null : val);
+            finishRead("", json === undefined ? "null" : json);
+          } catch (serErr) {
+            finishRead(extractErrorMessage(serErr), "");
+          }
+        },
+        (rejErr) => {
+          finishRead(extractErrorMessage(rejErr), "");
+        },
+      );
+    } catch (promErr) {
+      finishRead(extractErrorMessage(promErr), "");
+    }
+  }
+
+  function prepareRender(dataJson, optsJson) {
+    pendingRenderDataJson = dataJson;
+    pendingRenderOptsJson = optsJson;
+  }
+
+  function invokeRender() {
+    delete globalThis.__echoRunRender;
+    const data = _JSONParse(pendingRenderDataJson);
+    const parsedOpts = _JSONParse(pendingRenderOptsJson);
+    const renderOpts = _ObjectFreeze({
+      size: parsedOpts.size,
+      config: _ObjectFreeze({ ...(parsedOpts.config || {}) }),
+    });
+    const tree = widgetRenderFn(data, renderOpts);
+    if (tree !== null && typeof tree === "object" && typeof tree.then === "function") {
+      throw new _ErrorCtor("Widget render() must be synchronous and return a WidgetUiNode, not a Promise.");
+    }
+    const treeJson = _JSONStringify(tree === undefined ? null : tree);
+    return treeJson === undefined ? "null" : treeJson;
+  }
+
+  return _ObjectFreeze({
+    deliverRpc,
+    registerWidgetDef,
+    prepareRead,
+    invokeRead,
+    prepareRender,
+    invokeRender,
+  });
+})()`;
+
+const SANDBOX_HARNESS_SOURCE = `
+import { stripTypeScriptTypes } from "node:module";
+import * as vm from "node:vm";
+import * as readline from "node:readline";
+
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+let activeDeliverRpc = null;
+
+function sendResult(payload) {
+  process.stdout.write(JSON.stringify({ type: "result", ...payload }) + "\\n");
 }
 
-function transpileWidgetCode(rawSource) {
-  // Strip ESM imports from @echo/widget-sdk and TS type annotations cleanly for sandbox execution
-  let code = rawSource
-    .replace(/^\\s*import\\s+type\\s+[\\s\\S]*?from\\s+["'][^"']+["'];?\\s*$/gm, "")
-    .replace(/^\\s*import\\s+[\\s\\S]*?from\\s+["']@echo\\/widget-sdk["'];?\\s*$/gm, "")
-    .replace(/^\\s*export\\s+default\\s+/m, "const __widgetExport = ");
-  // Reject any remaining import statements (widgets cannot import arbitrary host modules)
-  if (/^\\s*import\\s+/m.test(code)) {
-    throw new Error("Custom widgets may only import from '@echo/widget-sdk'.");
+const IN_REALM_BOOTSTRAP = ${JSON.stringify(IN_REALM_BOOTSTRAP_SOURCE)};
+
+const ENTRY_CANDIDATES = [
+  "index.ts",
+  "index.tsx",
+  "index.js",
+  "widget.tsx",
+  "widget.ts",
+  "widget.js",
+];
+
+function resolveLocalModulePath(fromFile, specifier, files) {
+  if (specifier === "@echo/widget-sdk") {
+    return "@echo/widget-sdk";
   }
-  return code + "\\n__widgetExport;";
+  if (specifier.includes("\\\\") || specifier.includes("\\0")) {
+    throw new Error("Disallowed import path in widget: " + JSON.stringify(specifier));
+  }
+  const rawSegments = specifier.split("/");
+  if (rawSegments.includes("..")) {
+    throw new Error(
+      "Custom widgets may only import from '@echo/widget-sdk' or local './...' helper files (path traversal '..' blocked: " +
+        JSON.stringify(specifier) +
+        ").",
+    );
+  }
+  if (!specifier.startsWith("./")) {
+    throw new Error(
+      "Custom widgets may only import from '@echo/widget-sdk' or local './...' helper files (blocked: " +
+        JSON.stringify(specifier) +
+        ").",
+    );
+  }
+
+  const fromDirParts = fromFile.includes("/") ? fromFile.split("/").slice(0, -1) : [];
+  const relParts = specifier.slice(2).split("/").filter((seg) => seg.length > 0 && seg !== ".");
+  const basePath = [...fromDirParts, ...relParts].join("/");
+
+  const candidates = [
+    basePath,
+    basePath + ".ts",
+    basePath + ".tsx",
+    basePath + ".js",
+    basePath + "/index.ts",
+    basePath + "/index.js",
+  ];
+  for (const candidate of candidates) {
+    if (Object.prototype.hasOwnProperty.call(files, candidate)) {
+      return candidate;
+    }
+  }
+  throw new Error(
+    "Local widget helper module not found: " + JSON.stringify(specifier) + " (from " + fromFile + ")",
+  );
+}
+
+function mapImportBindings(specList) {
+  const out = [];
+  for (const part of specList.split(",")) {
+    const trimmed = part.trim();
+    if (!trimmed) continue;
+    const match = /^([A-Za-z_$][\\w$]*)(?:\\s+as\\s+([A-Za-z_$][\\w$]*))?$/.exec(trimmed);
+    if (match) {
+      out.push(match[2] ? match[1] + ": " + match[2] : match[1]);
+    }
+  }
+  return out.join(", ");
+}
+
+function parseExportList(specList) {
+  const out = [];
+  for (const part of specList.split(",")) {
+    const trimmed = part.trim();
+    if (!trimmed) continue;
+    const match = /^([A-Za-z_$][\\w$]*)(?:\\s+as\\s+([A-Za-z_$][\\w$]*))?$/.exec(trimmed);
+    if (match) {
+      out.push({ local: match[1], exported: match[2] ?? match[1] });
+    }
+  }
+  return out;
+}
+
+function transformSingleModule(fileName, rawSource, files) {
+  const jsSource = stripTypeScriptTypes(rawSource, { mode: "transform" });
+  const deps = new Set();
+  const namedExports = new Set();
+  let importSeq = 0;
+
+  const track = (specifier) => {
+    const resolved = resolveLocalModulePath(fileName, specifier, files);
+    if (resolved !== "@echo/widget-sdk") {
+      deps.add(resolved);
+    }
+    return resolved;
+  };
+
+  let code = jsSource;
+
+  code = code.replace(
+    /^import\\s+["']([^"']+)["'];?$/gm,
+    (_m, spec) => "__echoImport(" + JSON.stringify(track(spec)) + ");",
+  );
+  code = code.replace(
+    /^import\\s+\\*\\s+as\\s+([A-Za-z_$][\\w$]*)\\s+from\\s+["']([^"']+)["'];?$/gm,
+    (_m, ns, spec) => "const " + ns + " = __echoImport(" + JSON.stringify(track(spec)) + ");",
+  );
+  code = code.replace(
+    /^import\\s+([A-Za-z_$][\\w$]*)\\s*,\\s*\\*\\s+as\\s+([A-Za-z_$][\\w$]*)\\s+from\\s+["']([^"']+)["'];?$/gm,
+    (_m, def, ns, spec) =>
+      "const " + ns + " = __echoImport(" + JSON.stringify(track(spec)) + "); const " + def + " = " + ns + ".default;",
+  );
+  code = code.replace(
+    /^import\\s+([A-Za-z_$][\\w$]*)\\s*,\\s*\\{([\\s\\S]*?)\\}\\s+from\\s+["']([^"']+)["'];?$/gm,
+    (_m, def, bindings, spec) => {
+      const tmp = "__imp_" + (++importSeq);
+      const mapped = mapImportBindings(bindings);
+      const named = mapped ? " const { " + mapped + " } = " + tmp + ";" : "";
+      return "const " + tmp + " = __echoImport(" + JSON.stringify(track(spec)) + "); const " + def + " = " + tmp + ".default;" + named;
+    },
+  );
+  code = code.replace(
+    /^import\\s+\\{([\\s\\S]*?)\\}\\s+from\\s+["']([^"']+)["'];?$/gm,
+    (_m, bindings, spec) => {
+      const resolved = JSON.stringify(track(spec));
+      const mapped = mapImportBindings(bindings);
+      return mapped ? "const { " + mapped + " } = __echoImport(" + resolved + ");" : "__echoImport(" + resolved + ");";
+    },
+  );
+  code = code.replace(
+    /^import\\s+([A-Za-z_$][\\w$]*)\\s+from\\s+["']([^"']+)["'];?$/gm,
+    (_m, def, spec) => "const " + def + " = __echoImport(" + JSON.stringify(track(spec)) + ").default;",
+  );
+
+  if (/^\\s*import\\s+(?!\\()/m.test(code)) {
+    throw new Error("Custom widgets may only import from '@echo/widget-sdk' or local './...' helper files.");
+  }
+
+  code = code.replace(/^export\\s+default\\s+/gm, "__exports.default = ");
+  code = code.replace(
+    /^export\\s+\\*\\s+from\\s+["']([^"']+)["'];?$/gm,
+    (_m, spec) => "Object.assign(__exports, __echoImport(" + JSON.stringify(track(spec)) + "));",
+  );
+  code = code.replace(
+    /^export\\s+\\*\\s+as\\s+([A-Za-z_$][\\w$]*)\\s+from\\s+["']([^"']+)["'];?$/gm,
+    (_m, ns, spec) => "__exports." + ns + " = __echoImport(" + JSON.stringify(track(spec)) + ");",
+  );
+  code = code.replace(
+    /^export\\s+\\{([\\s\\S]*?)\\}\\s+from\\s+["']([^"']+)["'];?$/gm,
+    (_m, specs, spec) => {
+      const tmp = "__re_" + (++importSeq);
+      const entries = parseExportList(specs);
+      const assigns = entries.map((e) => "__exports." + e.exported + " = " + tmp + "." + e.local + ";").join(" ");
+      return "const " + tmp + " = __echoImport(" + JSON.stringify(track(spec)) + "); " + assigns;
+    },
+  );
+  code = code.replace(/^export\\s+\\{([\\s\\S]*?)\\};?$/gm, (_m, specs) => {
+    const entries = parseExportList(specs);
+    return entries.map((e) => "__exports." + e.exported + " = " + e.local + ";").join(" ");
+  });
+  code = code.replace(
+    /^export\\s+(async\\s+)?function\\s+([A-Za-z_$][\\w$]*)\\b/gm,
+    (_m, asyncKw, name) => {
+      namedExports.add(name);
+      return (asyncKw ?? "") + "function " + name;
+    },
+  );
+  code = code.replace(/^export\\s+class\\s+([A-Za-z_$][\\w$]*)\\b/gm, (_m, name) => {
+    namedExports.add(name);
+    return "class " + name;
+  });
+  code = code.replace(
+    /^export\\s+(const|let|var)\\s+\\{([^}]+)\\}/gm,
+    (_m, kind, bindings) => {
+      for (const part of bindings.split(",")) {
+        const trimmed = part.trim();
+        if (!trimmed) continue;
+        const colonIdx = trimmed.indexOf(":");
+        const target = (colonIdx >= 0 ? trimmed.slice(colonIdx + 1) : trimmed).split("=")[0]?.trim();
+        if (target && /^[A-Za-z_$][\\w$]*$/.test(target)) {
+          namedExports.add(target);
+        }
+      }
+      return kind + " {" + bindings + "}";
+    },
+  );
+  code = code.replace(
+    /^export\\s+(const|let|var)\\s+([A-Za-z_$][\\w$]*)\\b/gm,
+    (_m, kind, name) => {
+      namedExports.add(name);
+      return kind + " " + name;
+    },
+  );
+
+  if (namedExports.size > 0) {
+    const tail = [...namedExports].map((name) => "__exports." + name + " = " + name + ";").join("\\n");
+    code = code + "\\n" + tail;
+  }
+
+  return { code, dependencies: [...deps] };
+}
+
+function bundleWidgetFiles(files) {
+  const safeFiles = Object.create(null);
+  for (const [k, v] of Object.entries(files ?? {})) {
+    if (
+      typeof k === "string" &&
+      typeof v === "string" &&
+      !k.startsWith("/") &&
+      !k.includes("..") &&
+      !k.includes("\\\\") &&
+      !k.includes("\\0")
+    ) {
+      safeFiles[k] = v;
+    }
+  }
+  const entryFile = ENTRY_CANDIDATES.find((candidate) =>
+    Object.prototype.hasOwnProperty.call(safeFiles, candidate),
+  );
+  if (!entryFile) {
+    throw new Error("Widget bundle is missing index.ts / widget.tsx entry file.");
+  }
+
+  const compiled = new Map();
+  const queue = [entryFile];
+  while (queue.length > 0) {
+    const current = queue.shift();
+    if (compiled.has(current)) continue;
+    const raw = safeFiles[current];
+    if (raw === undefined) {
+      throw new Error("Missing widget source file: " + current);
+    }
+    const result = transformSingleModule(current, raw, safeFiles);
+    compiled.set(current, result.code);
+    for (const dep of result.dependencies) {
+      if (!compiled.has(dep)) queue.push(dep);
+    }
+  }
+
+  const factoryEntries = [...compiled.entries()]
+    .map(([fileName, body]) => JSON.stringify(fileName) + ": function(__echoImport, __exports) {\\n" + body + "\\n}")
+    .join(",\\n");
+
+  return (
+    "(function() {\\n" +
+    "  const __sdk = Object.freeze({ defineWidget, ui, nav });\\n" +
+    "  const __factories = {\\n" + factoryEntries + "\\n  };\\n" +
+    "  const __cache = Object.create(null);\\n" +
+    "  function __echoImport(spec) {\\n" +
+    "    if (spec === \\"@echo/widget-sdk\\") return __sdk;\\n" +
+    "    if (Object.prototype.hasOwnProperty.call(__cache, spec)) return __cache[spec];\\n" +
+    "    if (!Object.prototype.hasOwnProperty.call(__factories, spec)) {\\n" +
+    "      throw new Error(\\"Local widget module not found: \\" + spec);\\n" +
+    "    }\\n" +
+    "    const exportsObj = Object.create(null);\\n" +
+    "    __cache[spec] = exportsObj;\\n" +
+    "    __factories[spec](__echoImport, exportsObj);\\n" +
+    "    return exportsObj;\\n" +
+    "  }\\n" +
+    "  return __echoImport(" + JSON.stringify(entryFile) + ").default;\\n" +
+    "})()"
+  );
 }
 
 async function runPayload(msg) {
   const startMs = Date.now();
   try {
-    const entrySource =
-      msg.files["index.ts"] ??
-      msg.files["index.tsx"] ??
-      msg.files["index.js"] ??
-      msg.files["widget.tsx"] ??
-      msg.files["widget.ts"] ??
-      msg.files["widget.js"];
-    if (!entrySource) {
-      throw new Error("Widget bundle is missing index.ts / widget.tsx entry file.");
-    }
-    const ui = makeUiHelpers();
-    const nav = makeNavHelpers();
-    const defineWidget = (def) => def;
+    let resolveReadDone = null;
+    const readDonePromise = new Promise((resolve) => {
+      resolveReadDone = resolve;
+    });
 
-    // Isolated VM realm with zero ambient Node globals (no process, require, fetch, Buffer, fs, net)
+    const hostSendRpc = (id, reqJson) => {
+      try {
+        const parsed = JSON.parse(String(reqJson));
+        const method = String(parsed?.method ?? "");
+        const params =
+          parsed?.params && typeof parsed.params === "object" && !Array.isArray(parsed.params)
+            ? parsed.params
+            : {};
+        process.stdout.write(JSON.stringify({ type: "rpc", id: Number(id), method, params }) + "\\n");
+        return "";
+      } catch (err) {
+        return err instanceof Error ? err.message : String(err);
+      }
+    };
+
+    const hostReadDone = (errStr, dataJson) => {
+      try {
+        if (resolveReadDone) {
+          const fn = resolveReadDone;
+          resolveReadDone = null;
+          fn({ errStr: String(errStr ?? ""), dataJson: String(dataJson ?? "null") });
+        }
+      } catch {
+        // ignore
+      }
+    };
+
+    // Pure isolated VM realm: zero outer-realm builtins or functions on sandboxGlobals
     const sandboxGlobals = Object.create(null);
-    sandboxGlobals.defineWidget = defineWidget;
-    sandboxGlobals.ui = ui;
-    sandboxGlobals.nav = nav;
-    sandboxGlobals.JSON = JSON;
-    sandboxGlobals.Math = Math;
-    sandboxGlobals.Date = Date;
-    sandboxGlobals.Array = Array;
-    sandboxGlobals.Object = Object;
-    sandboxGlobals.String = String;
-    sandboxGlobals.Number = Number;
-    sandboxGlobals.Boolean = Boolean;
-    sandboxGlobals.RegExp = RegExp;
-    sandboxGlobals.Map = Map;
-    sandboxGlobals.Set = Set;
-    sandboxGlobals.Promise = Promise;
-    sandboxGlobals.Error = Error;
-    sandboxGlobals.TypeError = TypeError;
-    sandboxGlobals.URL = URL;
-    sandboxGlobals.URLSearchParams = URLSearchParams;
-    sandboxGlobals.Intl = Intl;
-    sandboxGlobals.console = Object.freeze({ log() {}, warn() {}, error() {} });
-
     const context = vm.createContext(sandboxGlobals, {
       codeGeneration: { strings: false, wasm: false },
     });
 
-    const jsCode = transpileWidgetCode(entrySource);
-    const script = new vm.Script(jsCode, { filename: msg.slug + "/widget.js" });
-    const widgetDef = script.runInContext(context, { timeout: msg.limits.readCpuMs });
-
-    if (!widgetDef || typeof widgetDef.read !== "function" || typeof widgetDef.render !== "function") {
-      throw new Error("Widget must default-export defineWidget({ read, render }).");
-    }
-
-    const ctx = Object.freeze({
-      size: msg.size,
-      config: Object.freeze({ ...(msg.config ?? {}) }),
-      echo: msg.capabilities.echoRead
-        ? Object.freeze({
-            getState: () => hostCall("echo.getState", {}),
-          })
-        : undefined,
-      t3: msg.capabilities.t3Read
-        ? Object.freeze({
-            getState: () => hostCall("t3.getState", {}),
-          })
-        : undefined,
-      http: (msg.capabilities.http?.length ?? 0) > 0
-        ? Object.freeze({
-            getJson: (url, headers) => hostCall("http.getJson", { url, headers }),
-            getText: (url, headers) => hostCall("http.getText", { url, headers }),
-          })
-        : undefined,
-      exec: (msg.capabilities.exec?.length ?? 0) > 0
-        ? Object.freeze({
-            run: (command, args) => hostCall("exec.run", { command, args }),
-          })
-        : undefined,
+    Object.defineProperty(sandboxGlobals, "__echoHostSendRpc", {
+      value: hostSendRpc,
+      configurable: true,
+      writable: false,
+      enumerable: false,
+    });
+    Object.defineProperty(sandboxGlobals, "__echoHostReadDone", {
+      value: hostReadDone,
+      configurable: true,
+      writable: false,
+      enumerable: false,
     });
 
-    const data = await widgetDef.read(ctx);
-    const dataJson = JSON.stringify(data ?? null);
+    let controller;
+    try {
+      controller = vm.runInContext(IN_REALM_BOOTSTRAP, context, {
+        filename: "__echo_bootstrap.js",
+        timeout: msg.limits.readCpuMs,
+      });
+    } finally {
+      delete sandboxGlobals.__echoHostSendRpc;
+      delete sandboxGlobals.__echoHostReadDone;
+    }
+
+    activeDeliverRpc = controller.deliverRpc;
+
+    const jsCode = bundleWidgetFiles(msg.files);
+    const script = new vm.Script(jsCode, { filename: msg.slug + "/widget.js" });
+    const widgetDef = script.runInContext(context, { timeout: msg.limits.readCpuMs });
+    const regError = controller.registerWidgetDef(widgetDef);
+    if (regError) {
+      throw new Error(regError);
+    }
+
+    controller.prepareRead(
+      JSON.stringify({
+        now: new Date().toISOString(),
+        size: msg.size,
+        config: msg.config ?? {},
+        capabilities: msg.capabilities ?? {},
+      }),
+    );
+
+    Object.defineProperty(sandboxGlobals, "__echoRunRead", {
+      value: controller.invokeRead,
+      configurable: true,
+      writable: false,
+      enumerable: false,
+    });
+    try {
+      vm.runInContext("__echoRunRead()", context, {
+        filename: msg.slug + "/read.js",
+        timeout: msg.limits.readCpuMs,
+      });
+    } catch (readErr) {
+      const errMsg = readErr instanceof Error ? readErr.message : String(readErr);
+      if (/timed out/i.test(errMsg)) {
+        throw new Error("Widget read() exceeded the " + msg.limits.readCpuMs + "ms CPU budget.");
+      }
+      throw readErr;
+    } finally {
+      delete sandboxGlobals.__echoRunRead;
+    }
+
+    const readOutcome = await readDonePromise;
+    if (readOutcome.errStr) {
+      throw new Error(readOutcome.errStr);
+    }
+    const dataJson = readOutcome.dataJson || "null";
     if (Buffer.byteLength(dataJson, "utf8") > msg.limits.dataBytes) {
       throw new Error("Widget read() data exceeded the 256 KB limit.");
     }
+    const data = JSON.parse(dataJson);
 
+    controller.prepareRender(
+      dataJson,
+      JSON.stringify({
+        size: msg.size,
+        config: msg.config ?? {},
+      }),
+    );
+
+    Object.defineProperty(sandboxGlobals, "__echoRunRender", {
+      value: controller.invokeRender,
+      configurable: true,
+      writable: false,
+      enumerable: false,
+    });
+
+    let treeJson;
     const renderStart = Date.now();
-    const tree = widgetDef.render(data, ctx);
+    try {
+      treeJson = vm.runInContext("__echoRunRender()", context, {
+        filename: msg.slug + "/render.js",
+        timeout: msg.limits.renderMs,
+      });
+    } catch (renderErr) {
+      const errMsg = renderErr instanceof Error ? renderErr.message : String(renderErr);
+      if (/timed out/i.test(errMsg)) {
+        throw new Error("Widget render() exceeded the " + msg.limits.renderMs + "ms budget.");
+      }
+      throw renderErr;
+    } finally {
+      delete sandboxGlobals.__echoRunRender;
+    }
+
     const renderDuration = Date.now() - renderStart;
     if (renderDuration > msg.limits.renderMs) {
       throw new Error("Widget render() exceeded the " + msg.limits.renderMs + "ms budget.");
     }
+    const tree = JSON.parse(String(treeJson ?? "null"));
 
     sendResult({
       ok: true,
@@ -337,11 +1046,11 @@ rl.on("line", (line) => {
   if (msg.type === "run") {
     void runPayload(msg).then(() => process.exit(0));
   } else if (msg.type === "rpc_response") {
-    const entry = pendingRpc.get(msg.id);
-    if (entry) {
-      pendingRpc.delete(msg.id);
-      if (msg.error) entry.reject(new Error(msg.error));
-      else entry.resolve(msg.value);
+    if (activeDeliverRpc) {
+      const payloadJson = msg.error
+        ? JSON.stringify({ ok: false, error: String(msg.error) })
+        : JSON.stringify({ ok: true, value: msg.value });
+      activeDeliverRpc(Number(msg.id), payloadJson);
     }
   }
 });
@@ -349,35 +1058,50 @@ rl.on("line", (line) => {
 
 /**
  * Default process-isolated + VM-hardened `WidgetSandbox` implementation (Spec 8.2, G15).
- * Runs widget code in a fresh child Node process with `--max-old-space-size=32`, empty env,
+ * Runs widget code in a fresh child Node process with `--max-old-space-size=32`, minimal scrubbed OS env,
  * wall-clock kill timeout, VM `codeGeneration: { strings: false, wasm: false }`, and
- * host-enforced capability brokerage (including SSRF private/loopback IP blocking).
+ * host-enforced capability brokerage (including SSRF private/loopback IP blocking and WidgetUiNode validation).
  */
 export class SubprocessWidgetSandbox implements WidgetSandbox {
   private readonly harnessPath: string;
+  private readonly httpFetcher: NonNullable<SubprocessWidgetSandboxOptions["httpFetcher"]>;
 
-  constructor(scratchDir?: string) {
-    const dir = scratchDir ?? Path.join(Os.tmpdir(), "echo-widget-sandbox");
-    Fs.mkdirSync(dir, { recursive: true });
-    const hash = Crypto.createHash("sha256").update(SANDBOX_HARNESS_SOURCE).digest("hex").slice(0, 12);
-    this.harnessPath = Path.join(dir, `harness-${hash}.mjs`);
-    if (!Fs.existsSync(this.harnessPath)) {
-      Fs.writeFileSync(this.harnessPath, SANDBOX_HARNESS_SOURCE, "utf8");
+  constructor(options?: string | SubprocessWidgetSandboxOptions) {
+    const opts: SubprocessWidgetSandboxOptions =
+      typeof options === "string" ? { scratchDir: options } : (options ?? {});
+    const dir = opts.scratchDir ?? NodePath.join(NodeOS.tmpdir(), "echo-widget-sandbox");
+    NodeFS.mkdirSync(dir, { recursive: true });
+    const hash = NodeCrypto.createHash("sha256").update(SANDBOX_HARNESS_SOURCE).digest("hex").slice(0, 12);
+    this.harnessPath = NodePath.join(dir, `harness-${hash}.mjs`);
+    if (!NodeFS.existsSync(this.harnessPath)) {
+      NodeFS.writeFileSync(this.harnessPath, SANDBOX_HARNESS_SOURCE, "utf8");
     }
+    this.httpFetcher =
+      opts.httpFetcher ??
+      (async (url, headers, signal) => {
+        const res = await fetch(url, {
+          method: "GET",
+          headers,
+          redirect: "error", // Prevent open-redirect SSRF bypass
+          signal,
+        });
+        const text = await res.text();
+        return { status: res.status, ok: res.ok, text };
+      });
   }
 
   async run(request: WidgetExecutionRequest): Promise<WidgetExecutionResult> {
     const startMs = Date.now();
-    const emptyCwd = Fs.mkdtempSync(Path.join(Os.tmpdir(), "echo-w-run-"));
+    const emptyCwd = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "echo-w-run-"));
 
     try {
       return await new Promise<WidgetExecutionResult>((resolve, reject) => {
-        const child = spawn(
-          process.execPath,
-          [`--max-old-space-size=32`, this.harnessPath],
+        const child = NodeChildProcess.spawn(
+          NodeProcess.execPath,
+          ["--max-old-space-size=32", "--disable-warning=ExperimentalWarning", this.harnessPath],
           {
             cwd: emptyCwd,
-            env: {}, // Zero ambient secrets or PATH leaked to sandbox process
+            env: buildMinimalChildEnv(),
             stdio: ["pipe", "pipe", "pipe"],
           },
         );
@@ -407,7 +1131,9 @@ export class SubprocessWidgetSandbox implements WidgetSandbox {
         };
 
         child.stderr.on("data", (chunk: Buffer) => {
-          stderrText += chunk.toString("utf8");
+          if (stderrText.length < MAX_CHILD_STDERR_BYTES) {
+            stderrText += chunk.toString("utf8").slice(0, MAX_CHILD_STDERR_BYTES - stderrText.length);
+          }
         });
 
         child.on("error", (err) => {
@@ -427,7 +1153,18 @@ export class SubprocessWidgetSandbox implements WidgetSandbox {
         });
 
         child.stdout.on("data", (chunk: Buffer) => {
+          if (settled) return;
           stdoutBuf += chunk.toString("utf8");
+          if (Buffer.byteLength(stdoutBuf, "utf8") > MAX_CHILD_STDOUT_BUFFER_BYTES) {
+            finish(() =>
+              reject(
+                new Error(
+                  `Widget "${request.slug}" exceeded sandbox IPC buffer limit (${MAX_CHILD_STDOUT_BUFFER_BYTES} bytes).`,
+                ),
+              ),
+            );
+            return;
+          }
           let newlineIndex = stdoutBuf.indexOf("\n");
           while (newlineIndex !== -1) {
             const line = stdoutBuf.slice(0, newlineIndex).trim();
@@ -469,8 +1206,8 @@ export class SubprocessWidgetSandbox implements WidgetSandbox {
                 finish(() => reject(new Error(String(msg.error ?? "Widget execution failed"))));
                 return;
               }
-              const tree = msg.tree as WidgetUiNode;
-              const treeBytes = Buffer.byteLength(JSON.stringify(tree ?? null), "utf8");
+              const rawTreeJson = JSON.stringify(msg.tree ?? null);
+              const treeBytes = Buffer.byteLength(rawTreeJson, "utf8");
               if (treeBytes > WIDGET_LIMITS.treeBytes) {
                 finish(() =>
                   reject(
@@ -481,7 +1218,22 @@ export class SubprocessWidgetSandbox implements WidgetSandbox {
                 );
                 return;
               }
-              const nodeCount = tree ? countWidgetTreeNodes(tree) : 0;
+              let validatedTree: WidgetUiNode;
+              try {
+                validatedTree = decodeWidgetUiNode(msg.tree);
+              } catch (validationErr) {
+                finish(() =>
+                  reject(
+                    new Error(
+                      `Widget "${request.slug}" returned an invalid WidgetUiNode tree: ${
+                        validationErr instanceof Error ? validationErr.message : String(validationErr)
+                      }`,
+                    ),
+                  ),
+                );
+                return;
+              }
+              const nodeCount = countWidgetTreeNodes(validatedTree);
               if (nodeCount > WIDGET_LIMITS.treeNodes) {
                 finish(() =>
                   reject(
@@ -495,7 +1247,7 @@ export class SubprocessWidgetSandbox implements WidgetSandbox {
               finish(() =>
                 resolve({
                   data: msg.data,
-                  tree,
+                  tree: validatedTree,
                   durationMs: Number(msg.durationMs ?? Math.max(1, Date.now() - startMs)),
                 }),
               );
@@ -517,12 +1269,12 @@ export class SubprocessWidgetSandbox implements WidgetSandbox {
       });
     } finally {
       try {
-        Fs.rmSync(emptyCwd, { recursive: true, force: true, maxRetries: 6, retryDelay: 40 });
+        NodeFS.rmSync(emptyCwd, { recursive: true, force: true, maxRetries: 6, retryDelay: 40 });
       } catch {
         // On Windows, a just-killed child process may briefly hold its cwd handle; clean up asynchronously.
         setTimeout(() => {
           try {
-            Fs.rmSync(emptyCwd, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+            NodeFS.rmSync(emptyCwd, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
           } catch {
             // ignore temp cleanup failure
           }
@@ -543,11 +1295,102 @@ export class SubprocessWidgetSandbox implements WidgetSandbox {
         return request.bridge.readEchoState();
       }
 
+      case "echo.projects": {
+        if (!caps.echoRead) throw new Error("Capability 'echoRead' is not approved.");
+        const state = await request.bridge.readEchoState();
+        return Array.isArray(state.projects) ? state.projects : [];
+      }
+
+      case "echo.goals": {
+        if (!caps.echoRead) throw new Error("Capability 'echoRead' is not approved.");
+        const state = await request.bridge.readEchoState();
+        return Array.isArray(state.goals) ? state.goals : [];
+      }
+
+      case "echo.checks": {
+        if (!caps.echoRead) throw new Error("Capability 'echoRead' is not approved.");
+        const state = await request.bridge.readEchoState();
+        return Array.isArray(state.checks) ? state.checks : [];
+      }
+
+      case "echo.actions": {
+        if (!caps.echoRead) throw new Error("Capability 'echoRead' is not approved.");
+        const state = await request.bridge.readEchoState();
+        const actions = Array.isArray(state.actions) ? state.actions : [];
+        const statusFilter = typeof params.status === "string" && params.status.length > 0 ? params.status : null;
+        if (!statusFilter) return actions;
+        return actions.filter(
+          (item) =>
+            item !== null &&
+            typeof item === "object" &&
+            (item as { readonly status?: unknown }).status === statusFilter,
+        );
+      }
+
       case "t3.getState": {
         if (!caps.t3Read) throw new Error("Capability 't3Read' is not approved.");
         return request.bridge.readT3State();
       }
 
+      case "t3.threads": {
+        if (!caps.t3Read) throw new Error("Capability 't3Read' is not approved.");
+        const state = await request.bridge.readT3State();
+        const threads = Array.isArray(state.threads) ? state.threads : [];
+        const statusFilter = typeof params.status === "string" && params.status.length > 0 ? params.status : null;
+        if (!statusFilter) return threads;
+        return threads.filter(
+          (item) =>
+            item !== null &&
+            typeof item === "object" &&
+            (item as { readonly status?: unknown }).status === statusFilter,
+        );
+      }
+
+      case "t3.pullRequests": {
+        if (!caps.t3Read) throw new Error("Capability 't3Read' is not approved.");
+        const state = await request.bridge.readT3State();
+        const prs = Array.isArray(state.pullRequests) ? state.pullRequests : [];
+        const stateFilter = typeof params.state === "string" && params.state.length > 0 ? params.state : null;
+        if (!stateFilter) return prs;
+        return prs.filter(
+          (item) =>
+            item !== null &&
+            typeof item === "object" &&
+            (item as { readonly state?: unknown }).state === stateFilter,
+        );
+      }
+
+      case "t3.issues": {
+        if (!caps.t3Read) throw new Error("Capability 't3Read' is not approved.");
+        const state = await request.bridge.readT3State();
+        const issues = Array.isArray(state.issues) ? state.issues : [];
+        const stateFilter = typeof params.state === "string" && params.state.length > 0 ? params.state : null;
+        if (!stateFilter) return issues;
+        return issues.filter(
+          (item) =>
+            item !== null &&
+            typeof item === "object" &&
+            (item as { readonly state?: unknown }).state === stateFilter,
+        );
+      }
+
+      case "t3.usage": {
+        if (!caps.t3Read) throw new Error("Capability 't3Read' is not approved.");
+        const state = await request.bridge.readT3State();
+        return Array.isArray(state.usage) ? state.usage : [];
+      }
+
+      case "t3.environments": {
+        if (!caps.t3Read) throw new Error("Capability 't3Read' is not approved.");
+        const t3State = await request.bridge.readT3State();
+        if (Array.isArray(t3State.environments)) {
+          return t3State.environments;
+        }
+        const echoState = await request.bridge.readEchoState();
+        return Array.isArray(echoState.environments) ? echoState.environments : [];
+      }
+
+      case "http.get":
       case "http.getJson":
       case "http.getText": {
         const allowed = caps.http ?? [];
@@ -557,26 +1400,45 @@ export class SubprocessWidgetSandbox implements WidgetSandbox {
         const timer = setTimeout(() => controller.abort(), 5_000);
         try {
           const headers =
-            params.headers && typeof params.headers === "object"
+            params.headers && typeof params.headers === "object" && !Array.isArray(params.headers)
               ? (params.headers as Record<string, string>)
               : {};
-          const res = await fetch(url, {
-            method: "GET",
-            headers,
-            redirect: "error", // Prevent open-redirect SSRF bypass
-            signal: controller.signal,
-          });
+          const res = await this.httpFetcher(url, headers, controller.signal);
+          if (Buffer.byteLength(res.text, "utf8") > WIDGET_LIMITS.dataBytes) {
+            throw new Error("HTTP response exceeded widget data limit.");
+          }
+          if (method === "http.get") {
+            return { status: res.status, text: res.text };
+          }
           if (!res.ok) {
             throw new Error(`HTTP ${res.status} from ${url.origin}`);
           }
-          const text = await res.text();
-          if (Buffer.byteLength(text, "utf8") > WIDGET_LIMITS.dataBytes) {
-            throw new Error("HTTP response exceeded widget data limit.");
-          }
-          return method === "http.getJson" ? JSON.parse(text) : text;
+          return method === "http.getJson" ? JSON.parse(res.text) : res.text;
         } finally {
           clearTimeout(timer);
         }
+      }
+
+      case "mcp.call": {
+        const allowed = caps.mcp ?? [];
+        const server = String(params.server ?? "");
+        const tool = String(params.tool ?? "");
+        const args =
+          params.args && typeof params.args === "object" && !Array.isArray(params.args)
+            ? (params.args as Record<string, unknown>)
+            : {};
+        const matched = allowed.some((spec) => spec.server === server && spec.tool === tool);
+        if (!matched) {
+          throw new Error(
+            `MCP tool "${server}:${tool}" is not declared in approved capabilities.mcp.`,
+          );
+        }
+        if (!request.bridge.callMcpTool) {
+          throw new Error(
+            `MCP tool bridge is not configured on this host (cannot call "${server}:${tool}").`,
+          );
+        }
+        return request.bridge.callMcpTool(server, tool, args);
       }
 
       case "exec.run": {
@@ -594,14 +1456,32 @@ export class SubprocessWidgetSandbox implements WidgetSandbox {
             `Exec command "${command} ${args.join(" ")}" is not in the approved capabilities.exec allowlist.`,
           );
         }
-        // Strictly non-shell execution (shell: false) with exact approved command & args
-        const { stdout, stderr } = await execFileAsync(matched.command, [...matched.args], {
-          shell: false,
-          timeout: matched.timeoutMs,
-          maxBuffer: matched.maxOutputBytes,
-          encoding: "utf8",
-        });
-        return { exitCode: 0, stdout, stderr };
+        // Strictly non-shell execution (shell: false) with exact approved command & args and scrubbed env
+        try {
+          const { stdout, stderr } = await execFileAsync(matched.command, [...matched.args], {
+            shell: false,
+            timeout: matched.timeoutMs,
+            maxBuffer: matched.maxOutputBytes,
+            encoding: "utf8",
+            env: buildScrubbedSafeEnv(),
+          });
+          return { exitCode: 0, stdout, stderr };
+        } catch (err) {
+          const execErr = err as {
+            readonly code?: unknown;
+            readonly killed?: boolean;
+            readonly stdout?: unknown;
+            readonly stderr?: unknown;
+          };
+          if (typeof execErr.code === "number" && !execErr.killed) {
+            return {
+              exitCode: execErr.code,
+              stdout: String(execErr.stdout ?? ""),
+              stderr: String(execErr.stderr ?? ""),
+            };
+          }
+          throw err;
+        }
       }
 
       default:

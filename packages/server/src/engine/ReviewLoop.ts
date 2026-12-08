@@ -1,11 +1,13 @@
-import type {
-  Action,
-  EchoProjectId,
-  EnvironmentId,
-  EvidenceBlock,
-  ProjectId,
-  ThreadId,
+import {
+  MAX_ACTION_EVIDENCE_BYTES,
+  type Action,
+  type EchoProjectId,
+  type EnvironmentId,
+  type EvidenceBlock,
+  type ProjectId,
+  type ThreadId,
 } from "@echo/contracts";
+import { enforceEvidenceByteCap } from "../evidence/EvidenceResolver.ts";
 import type { T3Gateway } from "../fleet/T3Gateway.ts";
 import { nowIso, type EchoStore } from "../persistence/EchoStore.ts";
 import type { EffectExecutor } from "./EffectExecutor.ts";
@@ -149,9 +151,14 @@ export class ReviewLoop {
     const policy = this.store.getPolicy(meta.echoProjectId);
     const digest = await this.gateway.readThreadDigest(reviewEnvironmentId, reviewThreadId, 8_000);
     const reply = digest.latestReply.trim();
-    const isClean = reply.startsWith("REVIEW_CLEAN") || !reply.includes("REVIEW_FINDINGS");
+    const isErrorOrEmpty =
+      reply.length === 0 ||
+      digest.status === "failed" ||
+      digest.status === "cancelled" ||
+      /^(?:error|exception|failed)\b/iu.test(reply);
+    const isClean = !isErrorOrEmpty && /^REVIEW_CLEAN\b/u.test(reply);
 
-    if (!isClean && policy && meta.round < policy.reviewMaxRounds) {
+    if (!isClean && !isErrorOrEmpty && policy && meta.round < policy.reviewMaxRounds) {
       const followUp = await this.executor.proposeAutomatedEffect({
         actor: "system:review_loop",
         echoProjectId: meta.echoProjectId,
@@ -172,7 +179,9 @@ export class ReviewLoop {
 
     const summary = isClean
       ? `Passed automated review after ${meta.round} round${meta.round === 1 ? "" : "s"}. Ready for your review.`
-      : `Completed ${meta.round} automated review rounds with remaining notes:\n\n${reply.slice(0, 1200)}`;
+      : isErrorOrEmpty
+        ? `Automated review round ${meta.round} did not produce a clean verdict (${reply ? reply.slice(0, 400) : "empty reply"}). Please review the changes directly.`
+        : `Completed ${meta.round} automated review rounds with remaining notes:\n\n${reply.slice(0, 1200)}`;
     const action = await this.openHumanReviewAction(
       meta.echoProjectId,
       meta.workEnvironmentId,
@@ -191,26 +200,30 @@ export class ReviewLoop {
     summary: string,
   ): Promise<Action> {
     const diff = await this.gateway.readThreadDiff(environmentId, threadId);
-    const evidence: Array<EvidenceBlock> = [
-      {
-        kind: "change",
-        repository: diff.repository,
-        fromBranch: diff.fromBranch,
-        toBranch: diff.toBranch,
-        additions: diff.additions,
-        deletions: diff.deletions,
-        files: [...diff.files],
-        patch: diff.patch,
-        truncated: diff.truncated,
-        provenance: {
-          source: "t3_diff",
-          environmentId,
-          threadId,
-          readAt: nowIso(),
+    const evidence = enforceEvidenceByteCap(
+      [
+        {
+          kind: "change",
+          repository: diff.repository,
+          fromBranch: diff.fromBranch,
+          toBranch: diff.toBranch,
+          additions: diff.additions,
+          deletions: diff.deletions,
+          files: [...diff.files],
+          patch: diff.patch,
+          truncated: diff.truncated,
+          provenance: {
+            source: "t3_diff",
+            environmentId,
+            threadId,
+            readAt: nowIso(),
+          },
         },
-      },
-    ];
+      ],
+      MAX_ACTION_EVIDENCE_BYTES,
+    );
 
+    const branchLabel = diff.fromBranch.trim() || threadId;
     const links = this.store.listLinksForThread(environmentId, threadId);
     return this.store.upsertAction("system:review_loop", {
       echoProjectId,
@@ -222,7 +235,7 @@ export class ReviewLoop {
       dedupeKey: `review:${environmentId}:${threadId}:r${roundCount}`,
       kind: "review",
       rank: 20,
-      ask: `Review changes from ${diff.fromBranch} (${roundCount} automated review round${roundCount === 1 ? "" : "s"})`,
+      ask: `Review changes from ${branchLabel} (${roundCount} automated review round${roundCount === 1 ? "" : "s"})`,
       summary,
       options: [
         { id: "approve_review", label: "Looks good — mark reviewed", recommended: true },
@@ -237,7 +250,7 @@ export class ReviewLoop {
         optionId: "approve_review",
         rationale: summary,
       },
-      evidence,
+      evidence: [...evidence],
       effect: null,
       status: "open",
       snoozedUntil: null,

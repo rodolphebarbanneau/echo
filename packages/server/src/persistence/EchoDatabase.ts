@@ -5,6 +5,8 @@ import { DatabaseSync } from "node:sqlite";
 import * as Schema from "effect/Schema";
 import { ECHO_MIGRATIONS, LATEST_SCHEMA_VERSION } from "./migrations.ts";
 
+export const SUPPORTED_SCHEMA_VERSION = LATEST_SCHEMA_VERSION;
+
 export class EchoDatabaseVersionError extends Schema.TaggedError<EchoDatabaseVersionError>()(
   "EchoDatabaseVersionError",
   {
@@ -65,10 +67,10 @@ export class EchoDatabase {
 
   private migrate(): void {
     const current = this.getCurrentSchemaVersion();
-    if (current > LATEST_SCHEMA_VERSION) {
+    if (current > SUPPORTED_SCHEMA_VERSION) {
       throw new EchoDatabaseVersionError({
         foundVersion: current,
-        supportedVersion: LATEST_SCHEMA_VERSION,
+        supportedVersion: SUPPORTED_SCHEMA_VERSION,
       });
     }
     const pending = ECHO_MIGRATIONS.filter((m) => m.version > current);
@@ -114,12 +116,14 @@ export class EchoDatabase {
   }
 
   transaction<T>(fn: () => T): T {
+    const savedRevision = this.revision;
     this.db.exec("BEGIN IMMEDIATE");
     try {
       const result = fn();
       this.db.exec("COMMIT");
       return result;
     } catch (error) {
+      this.revision = savedRevision;
       try {
         this.db.exec("ROLLBACK");
       } catch {
@@ -140,11 +144,21 @@ export class EchoDatabase {
     this.db.exec(`VACUUM INTO '${escaped}'`);
     const files = Fs.readdirSync(backupDir)
       .filter((name) => name.endsWith(".sqlite"))
-      .sort();
+      .map((name) => {
+        const fullPath = Path.join(backupDir, name);
+        let mtimeMs = 0;
+        try {
+          mtimeMs = Fs.statSync(fullPath).mtimeMs;
+        } catch {
+          mtimeMs = 0;
+        }
+        return { name, fullPath, mtimeMs };
+      })
+      .sort((a, b) => a.mtimeMs - b.mtimeMs || a.name.localeCompare(b.name));
     while (files.length > 7) {
       const oldest = files.shift();
       if (oldest) {
-        Fs.rmSync(Path.join(backupDir, oldest), { force: true });
+        Fs.rmSync(oldest.fullPath, { force: true });
       }
     }
     return targetPath;

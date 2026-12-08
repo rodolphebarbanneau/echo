@@ -8,9 +8,12 @@ export const MAX_WAKE_PACKET_CHARS = 28_000; // ~7,000 tokens, strictly under th
  * Wraps arbitrary worker-produced text with explicit untrusted-data boundaries (Spec C9).
  */
 export function wrapUntrustedWorkerOutput(label: string, content: string): string {
-  const sanitized = content.replace(/<\/UNTRUSTED_WORKER_OUTPUT>/gi, "<\\/UNTRUSTED_WORKER_OUTPUT>");
+  const safeLabel = label.replace(/["<>]/g, "_");
+  const sanitized = content
+    .replace(/<\/UNTRUSTED_WORKER_OUTPUT\b/gi, "<\\/UNTRUSTED_WORKER_OUTPUT")
+    .replace(/<UNTRUSTED_WORKER_OUTPUT\b/gi, "<\\UNTRUSTED_WORKER_OUTPUT");
   return [
-    `<UNTRUSTED_WORKER_OUTPUT source="${label}">`,
+    `<UNTRUSTED_WORKER_OUTPUT source="${safeLabel}">`,
     sanitized,
     `</UNTRUSTED_WORKER_OUTPUT>`,
   ].join("\n");

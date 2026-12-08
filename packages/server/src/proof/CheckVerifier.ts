@@ -64,7 +64,36 @@ export class CheckVerifier {
     const checks = this.store.listActiveVerifiableChecks();
     const results: Array<VerificationResult> = [];
     for (const check of checks) {
-      results.push(await this.verifyCheck(check.id));
+      try {
+        results.push(await this.verifyCheck(check.id));
+      } catch (err) {
+        results.push({
+          checkId: check.id,
+          verified: false,
+          proofText: `Verification failed: ${err instanceof Error ? err.message : String(err)}`,
+          skippedReason: "error",
+        });
+      }
+    }
+    return results;
+  }
+
+  async verifyChecksForGoal(goalId: GoalCheck["goalId"]): Promise<ReadonlyArray<VerificationResult>> {
+    const checks = this.store
+      .listChecksForGoal(goalId)
+      .filter((c) => c.status === "active" && c.verifierConfig.kind !== "none");
+    const results: Array<VerificationResult> = [];
+    for (const check of checks) {
+      try {
+        results.push(await this.verifyCheck(check.id));
+      } catch (err) {
+        results.push({
+          checkId: check.id,
+          verified: false,
+          proofText: `Verification failed: ${err instanceof Error ? err.message : String(err)}`,
+          skippedReason: "error",
+        });
+      }
     }
     return results;
   }
@@ -226,7 +255,12 @@ export class CheckVerifier {
 
       case "ci_green": {
         if (cfg.pullRequestNumber === undefined) {
-          return { verified: false, proofText: "CI verifier requires pullRequestNumber." };
+          return {
+            verified: false,
+            proofText: cfg.branch
+              ? `CI check on branch "${cfg.branch}" awaits an associated pull request number to verify CI status.`
+              : "CI verifier requires a pullRequestNumber (or branch with an open PR).",
+          };
         }
         const pr = await this.gateway.readPullRequest(
           cfg.environmentId,

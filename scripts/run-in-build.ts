@@ -30,6 +30,14 @@ function main(): void {
       cwd: BUILD_DIR,
       stdio: "inherit",
     });
+    execFileSync(vp, ["test", "run", "--project", "unit", "--passWithNoTests", "src/echo"], {
+      cwd: Path.join(BUILD_DIR, "apps", "web"),
+      stdio: "inherit",
+    });
+    execFileSync(vp, ["test", "run", "--passWithNoTests", "src/echo"], {
+      cwd: Path.join(BUILD_DIR, "apps", "server"),
+      stdio: "inherit",
+    });
     return;
   }
   if (cmd === "evals") {

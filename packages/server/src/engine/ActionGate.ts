@@ -13,12 +13,24 @@ export interface GateFacts {
   readonly managedThread: ManagedThread | null;
   readonly reviewClean?: boolean;
   readonly ciGreen?: boolean;
+  readonly headShaMatches?: boolean;
 }
 
 export interface GateDecision {
   readonly effectClass: EffectClass;
   readonly verdict: GateVerdict;
   readonly reason: string;
+}
+
+function matchesBranchRule(patterns: ReadonlyArray<string>, branch: string): boolean {
+  for (const pattern of patterns) {
+    if (pattern === branch) return true;
+    if (pattern.endsWith("*")) {
+      const prefix = pattern.slice(0, -1);
+      if (branch.startsWith(prefix)) return true;
+    }
+  }
+  return false;
 }
 
 /**
@@ -87,19 +99,27 @@ export function evaluateActionGate(
     }
 
     case "answer_request": {
-      if (!facts.budgetsRemaining) {
-        return {
-          effectClass,
-          verdict: "ask",
-          reason: facts.budgetReason ?? "Budget exhausted; bringing input request to the person.",
-        };
-      }
       // Permission approvals ALWAYS go to the person (Spec 5.4).
       if (effect.decision !== undefined) {
         return {
           effectClass,
           verdict: "ask",
           reason: "Worker permission prompts always require the person's approval.",
+        };
+      }
+      // Invariant I8: Echo never automatically answers prompts in an unmanaged thread.
+      if (!facts.managedThread || !facts.managedThread.managed) {
+        return {
+          effectClass,
+          verdict: "refuse",
+          reason: "Invariant I8: Echo never answers prompts automatically in an unmanaged thread.",
+        };
+      }
+      if (!facts.budgetsRemaining) {
+        return {
+          effectClass,
+          verdict: "ask",
+          reason: facts.budgetReason ?? "Budget exhausted; bringing input request to the person.",
         };
       }
       if (!policy.handleSmallThings) {
@@ -117,6 +137,20 @@ export function evaluateActionGate(
     }
 
     case "publish_branch": {
+      if (!facts.budgetsRemaining) {
+        return {
+          effectClass,
+          verdict: "refuse",
+          reason: facts.budgetReason ?? "Project automation budget exhausted.",
+        };
+      }
+      if (!facts.managedThread || !facts.managedThread.managed) {
+        return {
+          effectClass,
+          verdict: "refuse",
+          reason: "Invariant I8: Echo never automatically publishes branches from an unmanaged thread.",
+        };
+      }
       if (effect.force) {
         return {
           effectClass,
@@ -124,7 +158,7 @@ export function evaluateActionGate(
           reason: "Force-pushing a branch always requires the person's approval.",
         };
       }
-      if (policy.protectedBranches.includes(effect.branch)) {
+      if (matchesBranchRule(policy.protectedBranches, effect.branch)) {
         return {
           effectClass,
           verdict: "ask",
@@ -139,6 +173,20 @@ export function evaluateActionGate(
     }
 
     case "open_pr": {
+      if (!facts.budgetsRemaining) {
+        return {
+          effectClass,
+          verdict: "refuse",
+          reason: facts.budgetReason ?? "Project automation budget exhausted.",
+        };
+      }
+      if (!facts.managedThread || !facts.managedThread.managed) {
+        return {
+          effectClass,
+          verdict: "refuse",
+          reason: "Invariant I8: Echo never automatically opens pull requests from an unmanaged thread.",
+        };
+      }
       return {
         effectClass,
         verdict: "allow",
@@ -147,6 +195,30 @@ export function evaluateActionGate(
     }
 
     case "merge_pr": {
+      if (!facts.budgetsRemaining) {
+        return {
+          effectClass,
+          verdict: "refuse",
+          reason: facts.budgetReason ?? "Project automation budget exhausted.",
+        };
+      }
+      if (
+        effect.threadId !== undefined &&
+        (!facts.managedThread || !facts.managedThread.managed)
+      ) {
+        return {
+          effectClass,
+          verdict: "refuse",
+          reason: "Invariant I8: Echo never automatically merges a PR linked to an unmanaged thread.",
+        };
+      }
+      if (matchesBranchRule(policy.protectedBranches, effect.targetBranch)) {
+        return {
+          effectClass,
+          verdict: "ask",
+          reason: `Target branch "${effect.targetBranch}" is protected and always requires explicit human approval before merging.`,
+        };
+      }
       if (policy.landingMode !== "merge") {
         return {
           effectClass,
@@ -154,11 +226,18 @@ export function evaluateActionGate(
           reason: "Landing mode is set to 'Prepare, then ask'.",
         };
       }
-      if (!policy.landingBranches.includes(effect.targetBranch)) {
+      if (!matchesBranchRule(policy.landingBranches, effect.targetBranch)) {
         return {
           effectClass,
           verdict: "ask",
           reason: `Target branch "${effect.targetBranch}" is not in the policy's auto-merge list.`,
+        };
+      }
+      if (facts.headShaMatches === false) {
+        return {
+          effectClass,
+          verdict: "ask",
+          reason: "Pull request head SHA does not match expectedHeadSha; requires fresh human review.",
         };
       }
       if (facts.reviewClean !== true) {

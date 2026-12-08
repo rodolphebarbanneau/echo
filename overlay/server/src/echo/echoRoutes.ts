@@ -1,3 +1,4 @@
+import * as NodeNet from "node:net";
 import {
   type EchoRpcMethod,
   EchoRpcError,
@@ -9,6 +10,7 @@ import {
   type McpJsonRpcRequest,
 } from "@echo/server";
 import { isLocalLoopbackHost } from "@t3tools/shared/hostClassification";
+import * as Config from "effect/Config";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -19,20 +21,104 @@ import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http";
 import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
+import * as ProjectionStoreV2 from "../orchestration-v2/ProjectionStore.ts";
 import { requestUrl } from "../requestUrl.ts";
 import { makeEchoHostLive } from "./EchoHostLive.ts";
 
-function isLoopbackRequest(request: HttpServerRequest.HttpServerRequest): boolean {
+function isLoopbackIpAddress(rawAddress: string): boolean {
+  const trimmed = rawAddress.trim().replace(/^\[|\]$/g, "").split("%")[0] ?? "";
+  const normalized = trimmed.replace(/^::ffff:/i, "");
+  if (NodeNet.isIPv4(normalized)) {
+    return normalized.startsWith("127.");
+  }
+  if (NodeNet.isIPv6(normalized)) {
+    const lower = normalized.toLowerCase();
+    if (lower === "::1") return true;
+    const parts = lower.split("::");
+    if (parts.length === 1) {
+      const groups = lower.split(":");
+      if (groups.length !== 8) return false;
+      return (
+        groups.slice(0, 7).every((g) => /^0{1,4}$/.test(g)) &&
+        /^0{0,3}1$/.test(groups[7] ?? "")
+      );
+    }
+    if (parts.length === 2) {
+      const left = parts[0] ? parts[0].split(":") : [];
+      const right = parts[1] ? parts[1].split(":") : [];
+      if (left.length + right.length >= 8) return false;
+      if (right.length === 0) return false;
+      return (
+        left.every((g) => /^0{1,4}$/.test(g)) &&
+        right.slice(0, -1).every((g) => /^0{1,4}$/.test(g)) &&
+        /^0{0,3}1$/.test(right[right.length - 1] ?? "")
+      );
+    }
+  }
+  return false;
+}
+
+export function readRemoteAddressFromRequest(
+  request: HttpServerRequest.HttpServerRequest,
+): string | undefined {
+  const source = request.source;
+  if (!source || typeof source !== "object") {
+    return undefined;
+  }
+  const candidate = source as {
+    readonly remoteAddress?: string | null;
+    readonly socket?: {
+      readonly remoteAddress?: string | null;
+    };
+  };
+  const raw = candidate.socket?.remoteAddress ?? candidate.remoteAddress;
+  if (typeof raw !== "string") return undefined;
+  const trimmed = raw.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+/**
+ * Verifies a request arrived over a real local TCP loopback socket without proxy forwarding
+ * headers and with a loopback Host header. Never trusts the Host header alone.
+ */
+export function isLoopbackRequest(request: HttpServerRequest.HttpServerRequest): boolean {
+  const peerAddress = readRemoteAddressFromRequest(request);
+  if (!peerAddress || !isLoopbackIpAddress(peerAddress)) {
+    return false;
+  }
+  const xff = request.headers["x-forwarded-for"];
+  if (typeof xff === "string" && xff.trim().length > 0) {
+    return false;
+  }
+  const forwarded = request.headers.forwarded;
+  if (typeof forwarded === "string" && forwarded.trim().length > 0) {
+    return false;
+  }
   const url = requestUrl(request);
   const hostHeader = request.headers.host ?? "";
   const hostName = Option.isSome(url)
     ? url.value.hostname
     : hostHeader.replace(/:\d+$/, "");
-  const forwarded = request.headers["x-forwarded-for"];
-  if (forwarded && forwarded.trim().length > 0) {
+  if (hostName.length > 0 && !isLocalLoopbackHost(hostName)) {
     return false;
   }
-  return isLocalLoopbackHost(hostName);
+  return true;
+}
+
+export function parseBearerAuthorization(authHeader: string | undefined): string | null {
+  if (typeof authHeader !== "string") return null;
+  const match = /^bearer\s+(.+)$/i.exec(authHeader.trim());
+  if (!match) return null;
+  const token = match[1]?.trim() ?? "";
+  return token.length > 0 ? token : null;
+}
+
+export function parseSinceQueryParam(sinceParam: string | null): number | undefined {
+  if (sinceParam === null) return undefined;
+  const trimmed = sinceParam.trim();
+  if (trimmed.length === 0 || !/^\d+$/u.test(trimmed)) return undefined;
+  const parsed = Number(trimmed);
+  return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : undefined;
 }
 
 const authenticateEchoRequest = Effect.fn("authenticateEchoRequest")(function* (
@@ -48,7 +134,7 @@ const authenticateEchoRequest = Effect.fn("authenticateEchoRequest")(function* (
   return user;
 });
 
-function makeEchoRouterLayer(engine: EchoEngine) {
+export function makeEchoRouterLayer(engine: EchoEngine) {
   const rpcRoute = HttpRouter.add(
     "POST",
     "/api/echo/rpc",
@@ -102,9 +188,11 @@ function makeEchoRouterLayer(engine: EchoEngine) {
               ? 404
               : err.code === "conflict"
                 ? 409
-                : err.code === "internal"
-                  ? 500
-                  : 400;
+                : err.code === "unavailable"
+                  ? 503
+                  : err.code === "internal"
+                    ? 500
+                    : 400;
         return HttpServerResponse.jsonUnsafe(
           {
             ok: false,
@@ -137,8 +225,7 @@ function makeEchoRouterLayer(engine: EchoEngine) {
 
       const url = requestUrl(request);
       const sinceParam = Option.isSome(url) ? url.value.searchParams.get("since") : null;
-      const parsedSince = sinceParam !== null ? Number(sinceParam) : NaN;
-      const sinceRev = Number.isFinite(parsedSince) && parsedSince >= 0 ? parsedSince : undefined;
+      const sinceRev = parseSinceQueryParam(sinceParam);
 
       const encoder = new TextEncoder();
       const formatEvent = (event: unknown) =>
@@ -185,9 +272,23 @@ function makeEchoRouterLayer(engine: EchoEngine) {
     "/api/echo/mcp",
     Effect.gen(function* () {
       const request = yield* HttpServerRequest.HttpServerRequest;
+      // Reject any browser-originated request on the loopback-only MCP endpoint (DNS rebinding / CSRF defense)
+      if (request.headers.origin !== undefined) {
+        return HttpServerResponse.jsonUnsafe(
+          {
+            jsonrpc: "2.0",
+            id: null,
+            error: {
+              code: -32000,
+              message: "Browser Origin headers are rejected on /api/echo/mcp.",
+            },
+          },
+          { status: 403 },
+        );
+      }
+
       const loopback = isLoopbackRequest(request);
-      const authHeader = request.headers.authorization ?? "";
-      const bearerToken = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : null;
+      const bearerToken = parseBearerAuthorization(request.headers.authorization);
 
       const bodyResult = yield* request.json.pipe(Effect.result);
       if (
@@ -207,14 +308,32 @@ function makeEchoRouterLayer(engine: EchoEngine) {
         );
       }
 
-      const { status, response } = yield* Effect.promise(() =>
-        engine.mcpServer.handleRequest({
-          bearerToken,
-          isLoopback: loopback,
-          body: bodyResult.success as unknown as McpJsonRpcRequest,
-        }),
-      );
+      const rpcBody = bodyResult.success as unknown as McpJsonRpcRequest;
+      const mcpOutcome = yield* Effect.tryPromise({
+        try: () =>
+          engine.mcpServer.handleRequest({
+            bearerToken,
+            isLoopback: loopback,
+            body: rpcBody,
+          }),
+        catch: (err) => (err instanceof Error ? err.message : String(err)),
+      }).pipe(Effect.result);
 
+      if (mcpOutcome._tag === "Failure") {
+        return HttpServerResponse.jsonUnsafe(
+          {
+            jsonrpc: "2.0",
+            id: rpcBody.id ?? null,
+            error: { code: -32603, message: mcpOutcome.failure },
+          },
+          { status: 500 },
+        );
+      }
+
+      const { status, response } = mcpOutcome.success;
+      if (status === 202 && response === null) {
+        return HttpServerResponse.empty({ status: 202 });
+      }
       return HttpServerResponse.jsonUnsafe(response, { status });
     }),
   );
@@ -224,9 +343,16 @@ function makeEchoRouterLayer(engine: EchoEngine) {
 
 /**
  * Mounts Echo's HTTP RPC, SSE sync feed, and loopback-only MCP routes into T3 Code's Master server.
+ * When `ECHO_ENABLED=0`, returns an empty layer so stock worker T3 servers never boot Echo.
  */
 export const layer = Layer.unwrap(
   Effect.gen(function* () {
+    const enabled = yield* Config.option(Config.String("ECHO_ENABLED")).pipe(
+      Effect.orElseSucceed(() => Option.none<string>()),
+    );
+    if (Option.isSome(enabled) && enabled.value.trim() === "0") {
+      return Layer.empty;
+    }
     const host = yield* makeEchoHostLive;
     const engine = new EchoEngine({ host });
     yield* Effect.acquireRelease(
@@ -235,4 +361,4 @@ export const layer = Layer.unwrap(
     );
     return makeEchoRouterLayer(engine);
   }),
-);
+).pipe(Layer.provide(ProjectionStoreV2.layer));

@@ -46,19 +46,30 @@ afterEach(() => {
   while (cleanups.length > 0) cleanups.pop()?.();
 });
 
-function createScenarioHarness() {
+function createScenarioHarness(options?: { readonly dbPath?: string }) {
   const tmpDir = Fs.mkdtempSync(Path.join(Os.tmpdir(), "echo-scenarios-"));
   let shells: Array<GatewayThreadShell> = [];
   let reviewReplies: Array<string> = ["REVIEW_FINDINGS: missing null check", "REVIEW_CLEAN"];
   let launchedSeq = 0;
   let prState: "open" | "merged" = "open";
-  let revokedSessions: Array<string> = [];
+  let failNextEffect = false;
+  let failReadPrForNumbers = new Set<number>();
+  const revokedSessions: Array<string> = [];
+  const executedEffects: Array<{ kind: string; payload: unknown; commandId: string }> = [];
+  const orchestratorWakeCalls: Array<{
+    orchestratorThreadId: ThreadId | null;
+    prompt: string;
+    title?: string;
+  }> = [];
   const secrets = new Map<string, string>();
+  let masterPairSeq = 0;
+  let masterOrchSeq = 0;
 
   const host: EchoHost = {
     echoHome: tmpDir,
     masterEnvironmentId: "env_master" as EnvironmentId,
     masterLoopbackUrl: "http://127.0.0.1:3773",
+    masterVersion: "0.1.14",
     getMasterLoopbackToken: async () => "tok",
     getSecret: async (k) => secrets.get(k) ?? null,
     setSecret: async (k, v) => {
@@ -68,9 +79,26 @@ function createScenarioHarness() {
       secrets.delete(k);
     },
     registerOrchestratorMcp: async () => undefined,
+    issueMasterPairingCredential: async () => {
+      masterPairSeq += 1;
+      return {
+        pairingUrl: `http://127.0.0.1:3773/pair?token=master_pair_${masterPairSeq}`,
+        sessionId: `master_dev_sess_${masterPairSeq}`,
+      };
+    },
     revokeMasterSession: async (sid) => {
       revokedSessions.push(`master:${sid}`);
       return true;
+    },
+    ensureMasterOrchestratorThread: async (input) => {
+      if (input.existingThreadId) {
+        return { threadId: input.existingThreadId, projectId: "t3p_orch" as ProjectId };
+      }
+      masterOrchSeq += 1;
+      return {
+        threadId: `thr_master_orch_${masterOrchSeq}` as ThreadId,
+        projectId: "t3p_orch" as ProjectId,
+      };
     },
   };
 
@@ -117,20 +145,30 @@ function createScenarioHarness() {
       patch: "+export function checkout() {}",
       truncated: false,
     }),
-    readPullRequest: async () => ({
-      number: 101,
-      repository: "org/app",
-      title: "Checkout",
-      state: prState,
-      headSha: "1234567890",
-      baseBranch: "main",
-      url: "https://github.com/org/app/pull/101",
-      checks: [{ name: "tests", status: "ok", detail: "12 passed" }],
-      allChecksGreen: true,
-    }),
+    readPullRequest: async (_envId, _projId, prNumber) => {
+      if (failReadPrForNumbers.has(prNumber)) {
+        throw new Error(`Worker unreachable for PR #${prNumber}`);
+      }
+      return {
+        number: prNumber,
+        repository: "org/app",
+        title: `PR #${prNumber}`,
+        state: prState,
+        headSha: "1234567890",
+        baseBranch: "main",
+        url: `https://github.com/org/app/pull/${prNumber}`,
+        checks: [{ name: "tests", status: "ok", detail: "12 passed" }],
+        allChecksGreen: true,
+      };
+    },
     checkFileExists: async () => true,
     runApprovedCommand: async () => ({ exitCode: 0, stdout: "PASS", stderr: "" }),
-    executeEffect: async (eff) => {
+    executeEffect: async (eff, commandId) => {
+      executedEffects.push({ kind: eff.kind, payload: eff, commandId });
+      if (failNextEffect) {
+        failNextEffect = false;
+        throw new Error("T3 worker connection refused");
+      }
       if (eff.kind === "launch_thread") {
         launchedSeq += 1;
         return { threadId: `thr_auto_${launchedSeq}` as ThreadId };
@@ -138,34 +176,58 @@ function createScenarioHarness() {
       return {};
     },
     askSideChat: async () => ({ answer: "It only touches checkout.ts", sideChatThreadId: null }),
-    sendMasterOrchestratorWake: async () => ({
-      threadId: "thr_orch_1" as ThreadId,
-      runId: "run_orch_1" as RunId,
-    }),
+    sendMasterOrchestratorWake: async (input) => {
+      orchestratorWakeCalls.push({
+        orchestratorThreadId: input.orchestratorThreadId,
+        prompt: input.prompt,
+        ...(input.title === undefined ? {} : { title: input.title }),
+      });
+      return {
+        threadId: (input.orchestratorThreadId ?? "thr_orch_1") as ThreadId,
+        runId: "run_orch_1" as RunId,
+      };
+    },
   };
 
   const engine = new EchoEngine({
     host,
     gateway,
+    ...(options?.dbPath ? { dbPath: options.dbPath } : {}),
     disableBackgroundTimers: true,
     wakeCoalesceMs: 10,
     wakeMaxCoalesceMs: 20,
   });
 
   cleanups.push(() => {
-    engine.stop();
+    try {
+      engine.stop();
+    } catch {
+      // ignore if test already closed DB
+    }
     Fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
   return {
     engine,
+    tmpDir,
     secrets,
     revokedSessions,
+    executedEffects,
+    orchestratorWakeCalls,
     setShells: (next: Array<GatewayThreadShell>) => {
       shells = next;
     },
     setPrState: (next: "open" | "merged") => {
       prState = next;
+    },
+    setReviewReplies: (replies: Array<string>) => {
+      reviewReplies = [...replies];
+    },
+    setFailNextEffect: (v: boolean) => {
+      failNextEffect = v;
+    },
+    setFailReadPrForNumbers: (nums: ReadonlyArray<number>) => {
+      failReadPrForNumbers = new Set(nums);
     },
   };
 }
@@ -362,18 +424,473 @@ describe("EchoEngine End-to-End Scenarios", () => {
     });
     expect(h.secrets.get("echo.worker.token.env_worker_a")).toBe("secret_worker_tok");
 
-    // Device enrolment & single-step revocation across Master + worker
+    // Device enrolment & single-step revocation across Master + worker WITHOUT revoking caller admin session!
     const enrolled = (await h.engine.handleRpc(ADMIN_USER, ECHO_RPC_METHODS.fleetEnrolDevice, {
       mutationId: "dev_1",
       label: "Laptop",
-    })) as { readonly device: { readonly id: string }; readonly credentials: ReadonlyArray<unknown> };
-    expect(enrolled.credentials).toHaveLength(1);
+    })) as {
+      readonly device: { readonly id: string; readonly masterSessionId: string };
+      readonly credentials: ReadonlyArray<unknown>;
+    };
+    expect(enrolled.credentials).toHaveLength(2); // Master + Worker
+    expect(enrolled.device.masterSessionId).not.toBe(ADMIN_USER.sessionId);
 
     await h.engine.handleRpc(ADMIN_USER, ECHO_RPC_METHODS.fleetRevokeDevice, {
       mutationId: "dev_rev",
       deviceId: enrolled.device.id,
     });
-    expect(h.revokedSessions).toContain("master:sess_admin");
+    expect(h.revokedSessions).toContain(`master:${enrolled.device.masterSessionId}`);
+    expect(h.revokedSessions).not.toContain("master:sess_admin");
     expect(h.revokedSessions).toContain("env_worker_a:worker_sess_99");
+  });
+
+  it("keeps Action open and throws unavailable when effect execution fails", async () => {
+    const h = createScenarioHarness();
+    await h.engine.start();
+
+    const action = h.engine.store.upsertAction("test", {
+      echoProjectId: null,
+      checkId: null,
+      environmentId: "env_master" as EnvironmentId,
+      threadId: "thr_fail" as ThreadId,
+      source: "t3_request",
+      sourceRef: "req_fail_1",
+      dedupeKey: "req_fail_1",
+      kind: "approval",
+      rank: 10,
+      ask: "Approve command?",
+      summary: "Run deploy",
+      options: [
+        {
+          id: "approve",
+          label: "Approve",
+          effect: {
+            kind: "answer_request",
+            environmentId: "env_master" as EnvironmentId,
+            threadId: "thr_fail" as ThreadId,
+            requestId: "req_fail_1",
+            source: "t3_request",
+            decision: "approve",
+          },
+        },
+      ],
+      steps: [],
+      recommendation: null,
+      evidence: [],
+      effect: {
+        kind: "answer_request",
+        environmentId: "env_master" as EnvironmentId,
+        threadId: "thr_fail" as ThreadId,
+        requestId: "req_fail_1",
+        source: "t3_request",
+        decision: "approve",
+      },
+      status: "open",
+      snoozedUntil: null,
+      resolvedBy: null,
+      resolution: null,
+      undo: null,
+      resolvedAt: null,
+    });
+
+    h.setFailNextEffect(true);
+
+    await expect(
+      h.engine.handleRpc(ADMIN_USER, ECHO_RPC_METHODS.actionsResolve, {
+        mutationId: "res_fail",
+        actionId: action.id,
+        resolution: { optionId: "approve" },
+      }),
+    ).rejects.toThrow(/connection refused/i);
+
+    // Action MUST remain open (never falsely marked resolved on failure)!
+    expect(h.engine.store.getAction(action.id)?.status).toBe("open");
+  });
+
+  it("NEVER executes approve when a user submits only a freeform note on an approval Action", async () => {
+    const h = createScenarioHarness();
+    await h.engine.start();
+
+    const action = h.engine.store.upsertAction("test", {
+      echoProjectId: null,
+      checkId: null,
+      environmentId: "env_master" as EnvironmentId,
+      threadId: "thr_ap" as ThreadId,
+      source: "t3_request",
+      sourceRef: "req_ap_1",
+      dedupeKey: "req_ap_1",
+      kind: "approval",
+      rank: 10,
+      ask: "Run rm -rf build?",
+      summary: "Approval required",
+      options: [
+        {
+          id: "approve",
+          label: "Allow",
+          effect: {
+            kind: "answer_request",
+            environmentId: "env_master" as EnvironmentId,
+            threadId: "thr_ap" as ThreadId,
+            requestId: "req_ap_1",
+            source: "t3_request",
+            decision: "approve",
+          },
+        },
+      ],
+      steps: [],
+      recommendation: null,
+      evidence: [],
+      effect: {
+        kind: "answer_request",
+        environmentId: "env_master" as EnvironmentId,
+        threadId: "thr_ap" as ThreadId,
+        requestId: "req_ap_1",
+        source: "t3_request",
+        decision: "approve",
+      },
+      status: "open",
+      snoozedUntil: null,
+      resolvedBy: null,
+      resolution: null,
+      undo: null,
+      resolvedAt: null,
+    });
+
+    await h.engine.handleRpc(ADMIN_USER, ECHO_RPC_METHODS.actionsResolve, {
+      mutationId: "res_note_only",
+      actionId: action.id,
+      resolution: { note: "Wait, hold off on deleting that directory!" },
+    });
+
+    // ZERO approve effects executed!
+    expect(h.executedEffects).toHaveLength(0);
+  });
+
+  it("actionsReopen with sendUndoToThread enforces I4 (commits EFFECT row) and I8 (rejects unmanaged threads)", async () => {
+    const h = createScenarioHarness();
+    await h.engine.start();
+
+    const unmanagedAction = h.engine.store.upsertAction("test", {
+      echoProjectId: null,
+      checkId: null,
+      environmentId: "env_master" as EnvironmentId,
+      threadId: "thr_unmanaged" as ThreadId,
+      source: "orchestrator",
+      sourceRef: "eff_1",
+      dedupeKey: "undo_unmanaged",
+      kind: "input",
+      rank: 99,
+      ask: "Answered",
+      summary: "Answered",
+      options: [],
+      steps: [],
+      recommendation: null,
+      evidence: [],
+      effect: null,
+      status: "resolved",
+      snoozedUntil: null,
+      resolvedBy: "echo",
+      resolution: { note: "yes" },
+      undo: { description: "Undo", instruction: "Revert yes" },
+      resolvedAt: new Date().toISOString() as any,
+    });
+
+    // I8: Unmanaged thread MUST be refused without calling gateway.executeEffect!
+    await expect(
+      h.engine.handleRpc(ADMIN_USER, ECHO_RPC_METHODS.actionsReopen, {
+        mutationId: "undo_fail_i8",
+        actionId: unmanagedAction.id,
+        sendUndoToThread: true,
+      }),
+    ).rejects.toThrow(/Invariant I8/);
+    expect(h.executedEffects).toHaveLength(0);
+
+    // Now mark thread managed -> Undo succeeds AND records an EFFECT row (I4)!
+    h.engine.store.upsertManagedThread("test", {
+      environmentId: "env_master" as EnvironmentId,
+      threadId: "thr_unmanaged" as ThreadId,
+      echoProjectId: null,
+      launchedByEcho: true,
+      managed: true,
+      purpose: "work",
+      autoFollowUps: 0,
+      reviewRound: 0,
+    });
+
+    const reopened = (await h.engine.handleRpc(ADMIN_USER, ECHO_RPC_METHODS.actionsReopen, {
+      mutationId: "undo_ok",
+      actionId: unmanagedAction.id,
+      sendUndoToThread: true,
+    })) as { status: string };
+    expect(reopened.status).toBe("open");
+    expect(h.executedEffects).toHaveLength(1);
+    expect(h.executedEffects[0]?.kind).toBe("send_message");
+    const snap = h.engine.store.getSnapshot();
+    const undoEffects = snap.effects.filter((e) => e.actionId === unmanagedAction.id);
+    expect(undoEffects.some((e) => e.status === "done" && e.kind === "send_message")).toBe(true);
+  });
+
+  it("wakes snoozed Actions immediately on thread fleet events and auto-declines Master orchestrator approvals", async () => {
+    const h = createScenarioHarness();
+    await h.engine.start();
+
+    const snoozed = h.engine.store.upsertAction("test", {
+      echoProjectId: null,
+      checkId: null,
+      environmentId: "env_master" as EnvironmentId,
+      threadId: "thr_snooze" as ThreadId,
+      source: "orchestrator",
+      sourceRef: null,
+      dedupeKey: "snooze_wake_test",
+      kind: "input",
+      rank: 20,
+      ask: "Review later?",
+      summary: "Snoozed item",
+      options: [],
+      steps: [],
+      recommendation: null,
+      evidence: [],
+      effect: null,
+      status: "snoozed",
+      snoozedUntil: "2099-01-01T00:00:00.000Z" as any,
+      resolvedBy: null,
+      resolution: null,
+      undo: null,
+      resolvedAt: null,
+    });
+
+    // Persist Home orchestrator thread ID so FleetMirror recognizes it
+    h.engine.orchestratorThreads.setHomeThreadId("thr_home_orch" as ThreadId);
+
+    h.setShells([
+      {
+        environmentId: "env_master" as EnvironmentId,
+        threadId: "thr_snooze" as ThreadId,
+        projectId: "t3p_1" as ProjectId,
+        title: "Snoozed thread",
+        status: "completed",
+        latestRunId: "run_snooze_done" as RunId,
+        branch: "feat/s",
+        pendingRequests: [],
+        updatedAt: new Date().toISOString(),
+      },
+      {
+        environmentId: "env_master" as EnvironmentId,
+        threadId: "thr_home_orch" as ThreadId,
+        projectId: "t3p_orch" as ProjectId,
+        title: "Echo Home Orchestrator",
+        status: "waiting",
+        latestRunId: "run_orch_9" as RunId,
+        branch: null,
+        pendingRequests: [
+          {
+            requestId: "req_orch_bash",
+            source: "t3_request",
+            kind: "approval",
+            title: "Run bash?",
+            detail: "Attempted host tool",
+            command: "ls -la",
+          },
+        ],
+        updatedAt: new Date().toISOString(),
+      },
+    ]);
+
+    await h.engine.mirror.pollEnvironment("env_master" as EnvironmentId);
+
+    // 1. Snoozed Action was woken back to open!
+    expect(h.engine.store.getAction(snoozed.id)?.status).toBe("open");
+
+    // 2. Orchestrator approval was auto-declined via answer_request (decision: "reject") and logged!
+    const decline = h.executedEffects.find(
+      (e) => e.kind === "answer_request" && (e.payload as any).requestId === "req_orch_bash",
+    );
+    expect(decline).toBeDefined();
+    expect((decline?.payload as any).decision).toBe("reject");
+    const snap = h.engine.store.getSnapshot();
+    expect(snap.recentActivity.some((a) => a.verb === "orchestrator.approval_auto_declined")).toBe(true);
+  });
+
+  it("supports echo.rules.create, echo.goals.runLoopNow, echo.orchestrator.ensureThread/send, and persists homeOrchestratorThreadId across SQLite reopen", async () => {
+    const sharedDir = Fs.mkdtempSync(Path.join(Os.tmpdir(), "echo-persist-"));
+    const dbPath = Path.join(sharedDir, "echo.sqlite");
+    cleanups.push(() => Fs.rmSync(sharedDir, { recursive: true, force: true }));
+
+    const h1 = createScenarioHarness({ dbPath });
+    await h1.engine.start();
+
+    const proj = (await h1.engine.handleRpc(ADMIN_USER, ECHO_RPC_METHODS.projectsCreate, {
+      mutationId: "p_new_rpcs",
+      name: "Core",
+      color: "#6366f1",
+    })) as EchoProject;
+
+    // echo.rules.create
+    const rule = (await h1.engine.handleRpc(ADMIN_USER, ECHO_RPC_METHODS.rulesCreate, {
+      mutationId: "r_1",
+      echoProjectId: proj.id,
+      text: "Always prefer pnpm over npm",
+    })) as { id: string; text: string; enabled: boolean; sourceActionId: string | null };
+    expect(rule.text).toBe("Always prefer pnpm over npm");
+    expect(rule.enabled).toBe(true);
+    expect(rule.sourceActionId).toBeNull();
+
+    // echo.goals.runLoopNow
+    const goal = (await h1.engine.handleRpc(ADMIN_USER, ECHO_RPC_METHODS.goalsCreate, {
+      mutationId: "g_now",
+      echoProjectId: proj.id,
+      title: "Ship v1",
+      loopEnabled: true,
+    })) as Goal;
+    const runLoopRes = (await h1.engine.handleRpc(ADMIN_USER, ECHO_RPC_METHODS.goalsRunLoopNow, {
+      mutationId: "g_now_run",
+      goalId: goal.id,
+    })) as { triggered: boolean };
+    expect(runLoopRes.triggered).toBe(true);
+
+    // echo.orchestrator.ensureThread + echo.orchestrator.send for Home (null)
+    const ensuredHome = (await h1.engine.handleRpc(
+      ADMIN_USER,
+      ECHO_RPC_METHODS.orchestratorEnsureThread,
+      { mutationId: "ens_home", echoProjectId: null },
+    )) as { environmentId: string; threadId: ThreadId };
+    expect(ensuredHome.environmentId).toBe("env_master");
+    expect(ensuredHome.threadId).toBe("thr_master_orch_1");
+
+    const sentHome = (await h1.engine.handleRpc(ADMIN_USER, ECHO_RPC_METHODS.orchestratorSend, {
+      mutationId: "snd_home",
+      echoProjectId: null,
+      message: "What is blocked right now?",
+      contextNote: "Looking at Home board",
+    })) as { environmentId: string; threadId: ThreadId; runId: string | null };
+    expect(sentHome.threadId).toBe("thr_master_orch_1");
+    expect(sentHome.runId).toBe("run_orch_1");
+    expect(
+      h1.orchestratorWakeCalls.some(
+        (c) =>
+          c.prompt.includes("Looking at Home board") &&
+          c.prompt.includes("What is blocked right now?"),
+      ),
+    ).toBe(true);
+
+    expect(h1.engine.store.getSnapshot().homeOrchestratorThreadId).toBe("thr_master_orch_1");
+
+    // Close DB and reopen fresh EchoEngine pointing at the same SQLite file -> homeOrchestratorThreadId MUST persist!
+    h1.engine.stop();
+
+    const h2 = createScenarioHarness({ dbPath });
+    await h2.engine.start();
+    expect(h2.engine.store.getSnapshot().homeOrchestratorThreadId).toBe("thr_master_orch_1");
+    expect(h2.engine.orchestratorThreads.getHomeThreadId()).toBe("thr_master_orch_1");
+  });
+
+  it("isolates CheckVerifier per-check errors, treats empty ReviewLoop replies as non-clean, and alerts on daily wake budget exhaustion", async () => {
+    const h = createScenarioHarness();
+    await h.engine.start();
+
+    const proj = (await h.engine.handleRpc(ADMIN_USER, ECHO_RPC_METHODS.projectsCreate, {
+      mutationId: "p_iso",
+      name: "Resilience",
+      color: "#ef4444",
+    })) as EchoProject;
+    const goal = (await h.engine.handleRpc(ADMIN_USER, ECHO_RPC_METHODS.goalsCreate, {
+      mutationId: "g_iso",
+      echoProjectId: proj.id,
+      title: "Two PRs",
+    })) as Goal;
+
+    const cBad = (await h.engine.handleRpc(ADMIN_USER, ECHO_RPC_METHODS.checksCreate, {
+      mutationId: "c_bad",
+      goalId: goal.id,
+      text: "PR #500 (unreachable worker)",
+      decider: "echo",
+      verifierConfig: {
+        kind: "pr_merged",
+        environmentId: "env_master" as EnvironmentId,
+        projectId: "t3p_1" as ProjectId,
+        pullRequestNumber: 500,
+      },
+    })) as GoalCheck;
+    const cGood = (await h.engine.handleRpc(ADMIN_USER, ECHO_RPC_METHODS.checksCreate, {
+      mutationId: "c_good",
+      goalId: goal.id,
+      text: "PR #501 merged",
+      decider: "echo",
+      verifierConfig: {
+        kind: "pr_merged",
+        environmentId: "env_master" as EnvironmentId,
+        projectId: "t3p_1" as ProjectId,
+        pullRequestNumber: 501,
+      },
+    })) as GoalCheck;
+
+    h.setPrState("merged");
+    h.setFailReadPrForNumbers([500]);
+
+    const results = await h.engine.checkVerifier.verifyAllActive();
+    expect(results).toHaveLength(2);
+    expect(results.find((r) => r.checkId === cBad.id)?.skippedReason).toBe("error");
+    expect(results.find((r) => r.checkId === cGood.id)?.verified).toBe(true);
+    expect(h.engine.store.getCheck(cGood.id)?.met).toBe(true);
+
+    // ReviewLoop must NOT treat empty reply as clean!
+    h.engine.store.upsertManagedThread("test", {
+      environmentId: "env_master" as EnvironmentId,
+      threadId: "thr_empty_rev" as ThreadId,
+      echoProjectId: proj.id,
+      launchedByEcho: true,
+      managed: true,
+      purpose: "work",
+      autoFollowUps: 0,
+      reviewRound: 0,
+    });
+    h.setReviewReplies([""]);
+    const launched = await h.engine.reviewLoop.onThreadSettled({
+      environmentId: "env_master" as EnvironmentId,
+      threadId: "thr_empty_rev" as ThreadId,
+      projectId: "t3p_1" as ProjectId,
+      status: "completed",
+    });
+    const revDone = await h.engine.reviewLoop.onThreadSettled({
+      environmentId: "env_master" as EnvironmentId,
+      threadId: launched.reviewThreadId!,
+      projectId: "t3p_1" as ProjectId,
+      status: "completed",
+    });
+    expect(revDone.state).toBe("ready_for_human");
+    expect(revDone.action?.summary).toMatch(/did not produce a clean verdict/i);
+
+    // Daily wake budget exhaustion opens a deduped `failed` Action!
+    h.engine.store.updatePolicy("test", proj.id, {
+      budgets: {
+        orchestratorRunsPerHour: 100,
+        orchestratorRunsPerDay: 1,
+        maxAutoFollowUpsWithoutProgress: 3,
+        maxToolCallsPerRun: 40,
+      },
+    });
+    // Record 1 wake today so daily budget (1) is now exhausted
+    h.engine.store.saveWake("test", {
+      id: "wake_used_1" as any,
+      echoProjectId: proj.id,
+      reason: "prior wake",
+      eventIds: [],
+      status: "settled",
+      orchestratorThreadId: null,
+      runId: null,
+      toolCalls: 0,
+      createdAt: new Date().toISOString() as any,
+      settledAt: new Date().toISOString() as any,
+    });
+    h.engine.wakeDispatcher.enqueueWake({
+      echoProjectId: proj.id,
+      reason: "should trip daily budget",
+    });
+    const skipped = await h.engine.wakeDispatcher.flushScope(proj.id);
+    expect(skipped?.status).toBe("skipped");
+    const failedBudgetActions = h.engine.store
+      .listActions({ echoProjectId: proj.id, status: "open" })
+      .filter((a) => a.kind === "failed" && a.dedupeKey.startsWith(`budget_daily:${proj.id}:`));
+    expect(failedBudgetActions).toHaveLength(1);
   });
 });

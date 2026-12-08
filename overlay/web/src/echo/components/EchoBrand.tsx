@@ -14,7 +14,7 @@ export const ECHO_PROJECT_COLORS = [
 
 /**
  * Echo geometric mark (mockup/docs/mark.md & brand/echo-mark.svg).
- * Uses crisp 1px non-scaling-stroke for thin orbits below 44px, and strokeWidth=2 at >= 44px.
+ * Uses crisp 1px non-scaling-stroke for thin outer strokes below 44px, and strokeWidth=2 at >= 44px.
  */
 export function EchoMark({
   size = 16,
@@ -122,11 +122,9 @@ export function ProjectMonogram({
           ? "size-8 rounded-lg text-xs"
           : "size-4 rounded-[4px] text-[8.25px]";
 
-  const style: CSSProperties = {
-    backgroundColor: `color-mix(in srgb, ${color} 15%, transparent)`,
-    color: `color-mix(in srgb, ${color} 86%, var(--color-foreground))`,
-    boxShadow: `inset 0 0 0 1px color-mix(in srgb, ${color} 22%, transparent)`,
-  };
+  const style = {
+    "--monogram-accent": color,
+  } as CSSProperties;
 
   return (
     <span
@@ -134,6 +132,12 @@ export function ProjectMonogram({
       style={style}
       className={cn(
         "inline-flex shrink-0 items-center justify-center font-mono leading-none font-bold tracking-[-0.02em] select-none",
+        "bg-[color-mix(in_srgb,var(--monogram-accent)_16%,transparent)]",
+        "text-[color-mix(in_oklab,var(--monogram-accent)_66%,var(--color-foreground))]",
+        "shadow-[inset_0_0_0_1px_color-mix(in_srgb,var(--monogram-accent)_26%,transparent)]",
+        "dark:bg-[color-mix(in_srgb,var(--monogram-accent)_15%,transparent)]",
+        "dark:text-[color-mix(in_oklab,var(--monogram-accent)_84%,var(--color-foreground))]",
+        "dark:shadow-[inset_0_0_0_1px_color-mix(in_srgb,var(--monogram-accent)_24%,transparent)]",
         sizeClass,
         className,
       )}

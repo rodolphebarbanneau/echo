@@ -1,7 +1,9 @@
 import {
   ECHO_MCP_TOOL_NAMES,
   type ActionId,
+  type ActionOption,
   type EchoMcpEffectResult,
+  type EchoMcpToolName,
   type EchoProjectId,
   type EnvironmentId,
   type EvidenceReference,
@@ -13,11 +15,13 @@ import {
   type WidgetSlug,
 } from "@echo/contracts";
 import type { ActionFactory } from "../engine/ActionFactory.ts";
+import type { Budgets } from "../engine/Budgets.ts";
 import type { EffectExecutor } from "../engine/EffectExecutor.ts";
 import type { OrchestratorThreads, OrchestratorTokenBinding } from "../engine/OrchestratorThreads.ts";
 import type { WakeDispatcher } from "../engine/WakeDispatcher.ts";
 import { wrapUntrustedWorkerOutput } from "../engine/WakePacket.ts";
-import type { EvidenceResolver } from "../evidence/EvidenceResolver.ts";
+import { enforceEvidenceByteCap, type EvidenceResolver } from "../evidence/EvidenceResolver.ts";
+import type { FleetMirror } from "../fleet/FleetMirror.ts";
 import type { T3Gateway } from "../fleet/T3Gateway.ts";
 import { newId, nowIso, type EchoStore } from "../persistence/EchoStore.ts";
 import type { WidgetRunner } from "../widgets/WidgetRunner.ts";
@@ -36,7 +40,76 @@ export interface McpJsonRpcResponse {
   readonly error?: { readonly code: number; readonly message: string; readonly data?: unknown };
 }
 
+export interface McpJsonSchema {
+  readonly type: "object";
+  readonly properties: Readonly<Record<string, unknown>>;
+  readonly required?: ReadonlyArray<string>;
+  readonly additionalProperties?: boolean;
+}
+
 const HOME_ALLOWED_TOOLS = new Set<string>(["echo_get_context", "echo_read_thread", "echo_route"]);
+
+function requireNonEmptyString(args: Record<string, unknown>, key: string): string {
+  const val = args[key];
+  if (typeof val !== "string" || val.trim().length === 0) {
+    throw new Error(`Invalid or missing required argument "${key}" (expected non-empty string).`);
+  }
+  return val.trim();
+}
+
+function requireString(args: Record<string, unknown>, key: string): string {
+  const val = args[key];
+  if (typeof val !== "string") {
+    throw new Error(`Invalid or missing required argument "${key}" (expected string).`);
+  }
+  return val;
+}
+
+function requireInteger(args: Record<string, unknown>, key: string): number {
+  const val = args[key];
+  if (typeof val !== "number" || !Number.isInteger(val)) {
+    throw new Error(`Invalid or missing required argument "${key}" (expected integer).`);
+  }
+  return val;
+}
+
+function requireEnum<T extends string>(
+  args: Record<string, unknown>,
+  key: string,
+  allowed: ReadonlyArray<T>,
+): T {
+  const val = args[key];
+  if (typeof val !== "string" || !allowed.includes(val as T)) {
+    throw new Error(
+      `Invalid or missing required argument "${key}" (expected one of: ${allowed.join(", ")}).`,
+    );
+  }
+  return val as T;
+}
+
+/**
+ * Strips any `effect` payload from orchestrator-supplied ActionOption entries so an orchestrator
+ * can never smuggle un-gated side effects onto user option buttons (Invariants I4 / I5).
+ */
+function sanitizeOrchestratorOptions(raw: unknown): Array<ActionOption> {
+  if (!Array.isArray(raw)) return [];
+  const out: Array<ActionOption> = [];
+  for (const item of raw) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    const obj = item as Record<string, unknown>;
+    const id = typeof obj.id === "string" ? obj.id.trim() : "";
+    const label = typeof obj.label === "string" ? obj.label.trim() : "";
+    if (!id || !label) continue;
+    out.push({
+      id,
+      label,
+      ...(typeof obj.hint === "string" ? { hint: obj.hint } : {}),
+      ...(typeof obj.recommended === "boolean" ? { recommended: obj.recommended } : {}),
+      ...(typeof obj.replyTemplate === "string" ? { replyTemplate: obj.replyTemplate } : {}),
+    });
+  }
+  return out;
+}
 
 /**
  * Loopback-only Streamable HTTP MCP server for Master orchestrators (Spec 5.3, 7.1, I1, I7).
@@ -44,11 +117,14 @@ const HOME_ALLOWED_TOOLS = new Set<string>(["echo_get_context", "echo_read_threa
  * - Enforces strict project scoping (I7): a project orchestrator can ONLY read/mutate its own project.
  * - Home orchestrator is read-only + `echo_route`.
  * - Exposes ZERO tools to set `check.met` (I1) or alter `ProjectPolicy`.
+ * - Emits full JSON Schema `inputSchema` definitions for all 17 tools and validates required args.
  * - Deduplicates mutating tool calls using `idempotencyKey`.
  */
 export class EchoMcpServer {
   private readonly store: EchoStore;
   private readonly gateway: T3Gateway;
+  private readonly mirror: FleetMirror | undefined;
+  private readonly budgets: Budgets | undefined;
   private readonly actionFactory: ActionFactory;
   private readonly executor: EffectExecutor;
   private readonly evidence: EvidenceResolver;
@@ -60,6 +136,8 @@ export class EchoMcpServer {
   constructor(deps: {
     readonly store: EchoStore;
     readonly gateway: T3Gateway;
+    readonly mirror?: FleetMirror;
+    readonly budgets?: Budgets;
     readonly actionFactory: ActionFactory;
     readonly executor: EffectExecutor;
     readonly evidence: EvidenceResolver;
@@ -69,6 +147,8 @@ export class EchoMcpServer {
   }) {
     this.store = deps.store;
     this.gateway = deps.gateway;
+    this.mirror = deps.mirror;
+    this.budgets = deps.budgets;
     this.actionFactory = deps.actionFactory;
     this.executor = deps.executor;
     this.evidence = deps.evidence;
@@ -81,7 +161,7 @@ export class EchoMcpServer {
     readonly bearerToken: string | null;
     readonly isLoopback: boolean;
     readonly body: McpJsonRpcRequest;
-  }): Promise<{ readonly status: number; readonly response: McpJsonRpcResponse }> {
+  }): Promise<{ readonly status: number; readonly response: McpJsonRpcResponse | null }> {
     const reqId = input.body.id ?? null;
 
     if (!input.isLoopback) {
@@ -133,13 +213,29 @@ export class EchoMcpServer {
           },
         };
 
+      case "notifications/initialized":
+        return {
+          status: 202,
+          response: null,
+        };
+
+      case "ping":
+        return {
+          status: 200,
+          response: {
+            jsonrpc: "2.0",
+            id: reqId,
+            result: {},
+          },
+        };
+
       case "tools/list": {
         const tools = ECHO_MCP_TOOL_NAMES.filter((name) =>
           binding.scope === "home" ? HOME_ALLOWED_TOOLS.has(name) : name !== "echo_route",
         ).map((name) => ({
           name,
           description: TOOL_DESCRIPTIONS[name],
-          inputSchema: { type: "object", properties: {} },
+          inputSchema: TOOL_INPUT_SCHEMAS[name],
         }));
         return {
           status: 200,
@@ -149,8 +245,11 @@ export class EchoMcpServer {
 
       case "tools/call": {
         const params = input.body.params ?? {};
-        const name = String(params.name ?? "");
-        const args = (params.arguments as Record<string, unknown> | undefined) ?? {};
+        const name = typeof params.name === "string" ? params.name : "";
+        const args =
+          params.arguments && typeof params.arguments === "object" && !Array.isArray(params.arguments)
+            ? (params.arguments as Record<string, unknown>)
+            : {};
         try {
           const result = await this.callTool(binding, name, args);
           return {
@@ -239,11 +338,36 @@ export class EchoMcpServer {
       case "echo_get_context": {
         const snap = this.store.getSnapshot();
         const pid = binding.echoProjectId;
+        const policy = pid ? snap.policies.find((p) => p.echoProjectId === pid) ?? null : null;
+        const remainingBudgets =
+          this.budgets && pid && policy
+            ? this.budgets.getRemainingBudgets(pid, policy)
+            : this.budgets && pid === null
+              ? Object.fromEntries(
+                  snap.policies.map((p) => [
+                    p.echoProjectId,
+                    this.budgets!.getRemainingBudgets(p.echoProjectId, p),
+                  ]),
+                )
+              : null;
+
+        const managedThreads = snap.managedThreads.filter(
+          (t) => pid === null || t.echoProjectId === pid,
+        );
+        const recentlyHandledActions = snap.actions
+          .filter(
+            (a) =>
+              a.status === "resolved" &&
+              (a.resolvedBy === "echo" || a.resolvedBy === "user") &&
+              (pid === null || a.echoProjectId === pid),
+          )
+          .slice(0, 20);
+
         return {
           scope: binding.scope,
           project: pid ? snap.projects.find((p) => p.id === pid) ?? null : null,
           projects: pid ? undefined : snap.projects,
-          policy: pid ? snap.policies.find((p) => p.echoProjectId === pid) ?? null : null,
+          policy,
           rules: pid ? snap.rules.filter((r) => r.echoProjectId === pid && r.enabled) : [],
           goals: snap.goals.filter((g) => pid === null || g.echoProjectId === pid),
           checks: snap.checks.filter((c) => {
@@ -256,31 +380,56 @@ export class EchoMcpServer {
               (a.status === "open" || a.status === "snoozed") &&
               (pid === null || a.echoProjectId === pid),
           ),
+          recentlyHandledActions,
+          managedThreads,
+          remainingBudgets,
           members: snap.members.filter((m) => pid === null || m.echoProjectId === pid),
           environments: snap.environments.filter((e) => e.status !== "removed"),
         };
       }
 
       case "echo_read_thread": {
-        const environmentId = args.environmentId as EnvironmentId;
-        const threadId = args.threadId as ThreadId;
-        const maxChars = typeof args.maxChars === "number" ? Math.min(16_000, Math.max(500, args.maxChars)) : 8_000;
+        const environmentId = requireNonEmptyString(args, "environmentId") as EnvironmentId;
+        const threadId = requireNonEmptyString(args, "threadId") as ThreadId;
+        const maxChars =
+          typeof args.maxChars === "number"
+            ? Math.min(16_000, Math.max(500, Math.floor(args.maxChars)))
+            : 8_000;
         if (binding.echoProjectId !== null) {
           this.assertThreadInProject(binding.echoProjectId, environmentId, threadId);
         }
         const digest = await this.gateway.readThreadDigest(environmentId, threadId, maxChars);
         return {
           ...digest,
-          latestReply: wrapUntrustedWorkerOutput(`thread:${environmentId}:${threadId}`, digest.latestReply),
+          latestReply: wrapUntrustedWorkerOutput(
+            `thread:${environmentId}:${threadId}`,
+            digest.latestReply,
+          ),
         };
       }
 
       case "echo_create_action": {
         const pid = this.requireProjectScope(binding);
-        if (args.checkId) this.assertCheckInProject(pid, args.checkId as GoalCheckId);
-        const refs = (args.evidenceRefs as ReadonlyArray<EvidenceReference> | undefined) ?? [];
+        const kind = requireEnum(args, "kind", ["approval", "input", "review", "failed"] as const);
+        const ask = requireNonEmptyString(args, "ask");
+        const summary = requireString(args, "summary");
+        if (args.checkId !== undefined) {
+          this.assertCheckInProject(pid, requireNonEmptyString(args, "checkId") as GoalCheckId);
+        }
+        if (args.environmentId !== undefined && args.threadId !== undefined) {
+          this.assertThreadInProject(
+            pid,
+            requireNonEmptyString(args, "environmentId") as EnvironmentId,
+            requireNonEmptyString(args, "threadId") as ThreadId,
+          );
+        }
+        const refs = Array.isArray(args.evidenceRefs)
+          ? (args.evidenceRefs as ReadonlyArray<EvidenceReference>)
+          : [];
+        this.assertEvidenceRefsInProject(pid, refs);
         const evidenceBlocks = await this.evidence.resolve(refs);
-        const kind = (args.kind as "approval" | "input" | "review" | "failed") ?? "input";
+        const rawDedupe = typeof args.dedupeKey === "string" ? args.dedupeKey.trim() : "";
+        const dedupeKey = rawDedupe ? `${pid}:${rawDedupe}` : `orch:${pid}:${newId("key")}`;
         const action = this.store.upsertAction(actor, {
           echoProjectId: pid,
           checkId: (args.checkId as GoalCheckId | undefined) ?? null,
@@ -288,15 +437,15 @@ export class EchoMcpServer {
           threadId: (args.threadId as ThreadId | undefined) ?? null,
           source: "orchestrator",
           sourceRef: activeWake?.id ?? null,
-          dedupeKey:
-            typeof args.dedupeKey === "string" && args.dedupeKey.trim()
-              ? args.dedupeKey.trim()
-              : `orch:${pid}:${newId("key")}`,
+          dedupeKey,
           kind,
-          rank: this.actionFactory.computeRank({ kind, blocked: kind === "approval" || kind === "failed" }),
-          ask: String(args.ask),
-          summary: String(args.summary ?? ""),
-          options: Array.isArray(args.options) ? args.options : [],
+          rank: this.actionFactory.computeRank({
+            kind,
+            blocked: kind === "approval" || kind === "failed",
+          }),
+          ask,
+          summary,
+          options: sanitizeOrchestratorOptions(args.options),
           steps: Array.isArray(args.steps) ? args.steps : [],
           recommendation: (args.recommendation as any) ?? null,
           evidence: [...evidenceBlocks],
@@ -313,35 +462,54 @@ export class EchoMcpServer {
 
       case "echo_update_action": {
         const pid = this.requireProjectScope(binding);
-        const actionId = args.actionId as ActionId;
+        const actionId = requireNonEmptyString(args, "actionId") as ActionId;
         const existing = this.store.getAction(actionId);
         if (!existing || existing.echoProjectId !== pid) {
           throw new Error(`Invariant I7: Action "${actionId}" is outside project scope "${pid}".`);
         }
-        const extraEvidence = Array.isArray(args.evidenceRefs)
-          ? await this.evidence.resolve(args.evidenceRefs as ReadonlyArray<EvidenceReference>)
-          : null;
+        let extraEvidence: ReadonlyArray<typeof existing.evidence[number]> | null = null;
+        if (Array.isArray(args.evidenceRefs)) {
+          const refs = args.evidenceRefs as ReadonlyArray<EvidenceReference>;
+          this.assertEvidenceRefsInProject(pid, refs);
+          extraEvidence = await this.evidence.resolve(refs);
+        }
+        const mergedEvidence = extraEvidence
+          ? [...enforceEvidenceByteCap([...existing.evidence, ...extraEvidence])]
+          : existing.evidence;
         const updated = this.store.updateAction(actor, {
           ...existing,
           summary: typeof args.summary === "string" ? args.summary : existing.summary,
-          options: Array.isArray(args.options) ? args.options : existing.options,
+          options: Array.isArray(args.options)
+            ? sanitizeOrchestratorOptions(args.options)
+            : existing.options,
           steps: Array.isArray(args.steps) ? args.steps : existing.steps,
-          recommendation: args.recommendation !== undefined ? (args.recommendation as any) : existing.recommendation,
-          evidence: extraEvidence ? [...existing.evidence, ...extraEvidence] : existing.evidence,
+          recommendation:
+            args.recommendation !== undefined ? (args.recommendation as any) : existing.recommendation,
+          evidence: mergedEvidence,
         });
         return { actionId: updated.id, status: updated.status };
       }
 
       case "echo_note": {
         const pid = this.requireProjectScope(binding);
-        if (args.checkId) this.assertCheckInProject(pid, args.checkId as GoalCheckId);
+        const text = requireNonEmptyString(args, "text");
+        if (args.checkId !== undefined) {
+          this.assertCheckInProject(pid, requireNonEmptyString(args, "checkId") as GoalCheckId);
+        }
+        if (args.environmentId !== undefined && args.threadId !== undefined) {
+          this.assertThreadInProject(
+            pid,
+            requireNonEmptyString(args, "environmentId") as EnvironmentId,
+            requireNonEmptyString(args, "threadId") as ThreadId,
+          );
+        }
         this.store.commit(
           actor,
           "orchestrator.note",
           "project",
           pid,
           {
-            text: String(args.text),
+            text,
             checkId: args.checkId ?? null,
             environmentId: args.environmentId ?? null,
             threadId: args.threadId ?? null,
@@ -353,29 +521,86 @@ export class EchoMcpServer {
 
       case "echo_propose_goal": {
         const pid = this.requireProjectScope(binding);
+        const title = requireNonEmptyString(args, "title");
+        if (!Array.isArray(args.checks)) {
+          throw new Error('Invalid or missing required argument "checks" (expected array).');
+        }
+        const checksInput = args.checks as Array<Record<string, unknown>>;
+        for (let i = 0; i < checksInput.length; i++) {
+          const item = checksInput[i];
+          if (!item || typeof item !== "object") {
+            throw new Error(`Invalid check entry at checks[${i}].`);
+          }
+          requireNonEmptyString(item, "text");
+          requireEnum(item, "decider", ["echo", "human"] as const);
+        }
+
+        // Proposed goals start paused with proposed checks so they NEVER count as active progress until accepted!
         const goal = this.store.createGoal({
           actor,
           echoProjectId: pid,
-          title: String(args.title),
+          title,
+          status: "paused",
         });
-        const checks = Array.isArray(args.checks) ? args.checks : [];
-        const createdChecks = checks.map((c: Record<string, unknown>) =>
+        const createdChecks = checksInput.map((c) =>
           this.store.createCheck({
             actor,
             goalId: goal.id,
-            text: String(c.text),
+            text: String(c.text).trim(),
             status: "proposed",
             decider: c.decider === "echo" ? "echo" : "human",
             verifierConfig: (c.verifierConfig as VerifierConfig | undefined) ?? { kind: "none" },
             expectedProof: typeof c.expectedProof === "string" ? c.expectedProof : null,
           }),
         );
-        return { goalId: goal.id, checkIds: createdChecks.map((c) => c.id) };
+
+        const proposalAction = this.store.upsertAction(actor, {
+          echoProjectId: pid,
+          checkId: createdChecks[0]?.id ?? null,
+          environmentId: null,
+          threadId: null,
+          source: "orchestrator",
+          sourceRef: `goal_proposal:${goal.id}`,
+          dedupeKey: `goal_proposal:${goal.id}`,
+          kind: "input",
+          rank: this.actionFactory.computeRank({ kind: "input", blocked: false }),
+          ask: `Accept proposed goal "${title}"?`,
+          summary:
+            createdChecks.length > 0
+              ? `Proposed goal with ${createdChecks.length} check(s):\n${createdChecks.map((c) => `- ${c.text}`).join("\n")}`
+              : `Proposed goal "${title}" awaits your approval before becoming active.`,
+          options: [
+            { id: "accept_goal", label: "Accept goal and checks", recommended: true },
+            { id: "dismiss_goal", label: "Dismiss proposal" },
+          ],
+          steps: [],
+          recommendation: {
+            optionId: "accept_goal",
+            rationale: "Activates the goal and its proposed checks.",
+          },
+          evidence: [],
+          effect: null,
+          status: "open",
+          snoozedUntil: null,
+          resolvedBy: null,
+          resolution: null,
+          undo: null,
+          resolvedAt: null,
+        });
+
+        return {
+          goalId: goal.id,
+          status: goal.status,
+          checkIds: createdChecks.map((c) => c.id),
+          actionId: proposalAction.id,
+        };
       }
 
       case "echo_propose_check": {
         const pid = this.requireProjectScope(binding);
-        const goalId = args.goalId as GoalId;
+        const goalId = requireNonEmptyString(args, "goalId") as GoalId;
+        const text = requireNonEmptyString(args, "text");
+        const decider = requireEnum(args, "decider", ["echo", "human"] as const);
         const goal = this.store.getGoal(goalId);
         if (!goal || goal.echoProjectId !== pid) {
           throw new Error(`Invariant I7: Goal "${goalId}" is outside project scope "${pid}".`);
@@ -383,9 +608,9 @@ export class EchoMcpServer {
         const check = this.store.createCheck({
           actor,
           goalId,
-          text: String(args.text),
+          text,
           status: "proposed",
-          decider: args.decider === "echo" ? "echo" : "human",
+          decider,
           verifierConfig: (args.verifierConfig as VerifierConfig | undefined) ?? { kind: "none" },
           expectedProof: typeof args.expectedProof === "string" ? args.expectedProof : null,
         });
@@ -394,14 +619,18 @@ export class EchoMcpServer {
 
       case "echo_suggest_link": {
         const pid = this.requireProjectScope(binding);
-        const checkId = args.checkId as GoalCheckId;
+        const checkId = requireNonEmptyString(args, "checkId") as GoalCheckId;
+        const environmentId = requireNonEmptyString(args, "environmentId") as EnvironmentId;
+        const threadId = requireNonEmptyString(args, "threadId") as ThreadId;
+        const role = requireEnum(args, "role", ["works_for", "proof"] as const);
         this.assertCheckInProject(pid, checkId);
+        this.assertThreadInProject(pid, environmentId, threadId);
         const link = this.store.upsertThreadLink({
           actor,
           checkId,
-          environmentId: args.environmentId as EnvironmentId,
-          threadId: args.threadId as ThreadId,
-          role: args.role === "proof" ? "proof" : "works_for",
+          environmentId,
+          threadId,
+          role,
           status: "suggested",
           createdBy: "echo",
         });
@@ -413,10 +642,14 @@ export class EchoMcpServer {
 
       case "echo_launch_thread": {
         const pid = this.requireProjectScope(binding);
-        const environmentId = args.environmentId as EnvironmentId;
-        const projectId = args.projectId as ProjectId;
+        const environmentId = requireNonEmptyString(args, "environmentId") as EnvironmentId;
+        const projectId = requireNonEmptyString(args, "projectId") as ProjectId;
+        const prompt = requireNonEmptyString(args, "prompt");
+        const purpose = requireEnum(args, "purpose", ["work", "review", "helper"] as const);
         this.assertMemberInProject(pid, environmentId, projectId);
-        if (args.checkId) this.assertCheckInProject(pid, args.checkId as GoalCheckId);
+        if (args.checkId !== undefined) {
+          this.assertCheckInProject(pid, requireNonEmptyString(args, "checkId") as GoalCheckId);
+        }
         const policy = this.store.getPolicy(pid);
         const res = await this.executor.proposeAutomatedEffect({
           actor,
@@ -426,24 +659,25 @@ export class EchoMcpServer {
             kind: "launch_thread",
             environmentId,
             projectId,
-            prompt: String(args.prompt),
+            prompt,
             ...(typeof args.title === "string" ? { title: args.title } : {}),
-            purpose: (args.purpose as "work" | "review" | "helper") ?? "work",
+            purpose,
             ...(args.checkId ? { checkId: args.checkId as GoalCheckId } : {}),
             ...(policy ? { runtimeMode: policy.threadRuntimeMode } : {}),
             ...(typeof args.baseBranch === "string" ? { baseBranch: args.baseBranch } : {}),
             ...(typeof args.useWorktree === "boolean" ? { useWorktree: args.useWorktree } : {}),
           },
-          askTitle: `Launch thread "${String(args.title ?? "New worker thread")}"?`,
-          summary: String(args.prompt).slice(0, 300),
+          askTitle: `Launch thread "${typeof args.title === "string" && args.title.trim() ? args.title.trim() : "New worker thread"}"?`,
+          summary: prompt.slice(0, 300),
         });
         return formatEffectResult(res);
       }
 
       case "echo_send_message": {
         const pid = this.requireProjectScope(binding);
-        const environmentId = args.environmentId as EnvironmentId;
-        const threadId = args.threadId as ThreadId;
+        const environmentId = requireNonEmptyString(args, "environmentId") as EnvironmentId;
+        const threadId = requireNonEmptyString(args, "threadId") as ThreadId;
+        const message = requireNonEmptyString(args, "message");
         this.assertThreadInProject(pid, environmentId, threadId);
         const res = await this.executor.proposeAutomatedEffect({
           actor,
@@ -453,18 +687,22 @@ export class EchoMcpServer {
             kind: "send_message",
             environmentId,
             threadId,
-            message: String(args.message),
+            message,
           },
           askTitle: `Send follow-up message to thread ${threadId}?`,
-          summary: String(args.message).slice(0, 300),
+          summary: message.slice(0, 300),
         });
         return formatEffectResult(res);
       }
 
       case "echo_answer_input": {
         const pid = this.requireProjectScope(binding);
-        const environmentId = args.environmentId as EnvironmentId;
-        const threadId = args.threadId as ThreadId;
+        const environmentId = requireNonEmptyString(args, "environmentId") as EnvironmentId;
+        const threadId = requireNonEmptyString(args, "threadId") as ThreadId;
+        const requestId = requireNonEmptyString(args, "requestId");
+        const answer = requireNonEmptyString(args, "answer");
+        const rationale = requireNonEmptyString(args, "rationale");
+        const undoInstruction = requireNonEmptyString(args, "undoInstruction");
         this.assertThreadInProject(pid, environmentId, threadId);
         const res = await this.executor.proposeAutomatedEffect({
           actor,
@@ -474,23 +712,26 @@ export class EchoMcpServer {
             kind: "answer_request",
             environmentId,
             threadId,
-            requestId: String(args.requestId),
+            requestId,
             source: "t3_request",
-            text: String(args.answer),
+            text: answer,
           },
           askTitle: `Answer worker question on ${threadId}`,
-          summary: `Answered: "${String(args.answer)}"`,
-          rationale: String(args.rationale ?? ""),
-          undoInstruction: String(args.undoInstruction ?? ""),
+          summary: `Answered: "${answer}"`,
+          rationale,
+          undoInstruction,
         });
         return formatEffectResult(res);
       }
 
       case "echo_publish_branch": {
         const pid = this.requireProjectScope(binding);
-        const environmentId = args.environmentId as EnvironmentId;
-        const projectId = args.projectId as ProjectId;
+        const environmentId = requireNonEmptyString(args, "environmentId") as EnvironmentId;
+        const projectId = requireNonEmptyString(args, "projectId") as ProjectId;
+        const threadId = requireNonEmptyString(args, "threadId") as ThreadId;
+        const branch = requireNonEmptyString(args, "branch");
         this.assertMemberInProject(pid, environmentId, projectId);
+        this.assertThreadInProject(pid, environmentId, threadId);
         const res = await this.executor.proposeAutomatedEffect({
           actor,
           echoProjectId: pid,
@@ -499,21 +740,27 @@ export class EchoMcpServer {
             kind: "publish_branch",
             environmentId,
             projectId,
-            threadId: args.threadId as ThreadId,
-            branch: String(args.branch),
+            threadId,
+            branch,
             force: Boolean(args.force),
           },
-          askTitle: `Push branch "${String(args.branch)}"${args.force ? " (force)" : ""}?`,
-          summary: `Publish branch ${String(args.branch)} on project ${projectId}.`,
+          askTitle: `Push branch "${branch}"${args.force ? " (force)" : ""}?`,
+          summary: `Publish branch ${branch} on project ${projectId}.`,
         });
         return formatEffectResult(res);
       }
 
       case "echo_open_pr": {
         const pid = this.requireProjectScope(binding);
-        const environmentId = args.environmentId as EnvironmentId;
-        const projectId = args.projectId as ProjectId;
+        const environmentId = requireNonEmptyString(args, "environmentId") as EnvironmentId;
+        const projectId = requireNonEmptyString(args, "projectId") as ProjectId;
+        const threadId = requireNonEmptyString(args, "threadId") as ThreadId;
+        const branch = requireNonEmptyString(args, "branch");
+        const baseBranch = requireNonEmptyString(args, "baseBranch");
+        const title = requireNonEmptyString(args, "title");
+        const body = requireString(args, "body");
         this.assertMemberInProject(pid, environmentId, projectId);
+        this.assertThreadInProject(pid, environmentId, threadId);
         const res = await this.executor.proposeAutomatedEffect({
           actor,
           echoProjectId: pid,
@@ -522,24 +769,35 @@ export class EchoMcpServer {
             kind: "open_pr",
             environmentId,
             projectId,
-            threadId: args.threadId as ThreadId,
-            branch: String(args.branch),
-            baseBranch: String(args.baseBranch),
-            title: String(args.title),
-            body: String(args.body ?? ""),
+            threadId,
+            branch,
+            baseBranch,
+            title,
+            body,
             ...(typeof args.draft === "boolean" ? { draft: args.draft } : {}),
           },
-          askTitle: `Open pull request "${String(args.title)}"?`,
-          summary: `Open PR from ${String(args.branch)} into ${String(args.baseBranch)}.`,
+          askTitle: `Open pull request "${title}"?`,
+          summary: `Open PR from ${branch} into ${baseBranch}.`,
         });
         return formatEffectResult(res);
       }
 
       case "echo_merge_pr": {
         const pid = this.requireProjectScope(binding);
-        const environmentId = args.environmentId as EnvironmentId;
-        const projectId = args.projectId as ProjectId;
+        const environmentId = requireNonEmptyString(args, "environmentId") as EnvironmentId;
+        const projectId = requireNonEmptyString(args, "projectId") as ProjectId;
+        const pullRequestNumber = requireInteger(args, "pullRequestNumber");
+        const targetBranch = requireNonEmptyString(args, "targetBranch");
+        const expectedHeadSha = requireNonEmptyString(args, "expectedHeadSha");
+        const method = requireEnum(args, "method", ["merge", "squash", "rebase"] as const);
+        const threadId =
+          typeof args.threadId === "string" && args.threadId.trim()
+            ? (args.threadId.trim() as ThreadId)
+            : undefined;
         this.assertMemberInProject(pid, environmentId, projectId);
+        if (threadId !== undefined) {
+          this.assertThreadInProject(pid, environmentId, threadId);
+        }
         const res = await this.executor.proposeAutomatedEffect({
           actor,
           echoProjectId: pid,
@@ -548,23 +806,26 @@ export class EchoMcpServer {
             kind: "merge_pr",
             environmentId,
             projectId,
-            ...(args.threadId ? { threadId: args.threadId as ThreadId } : {}),
-            pullRequestNumber: Number(args.pullRequestNumber),
-            targetBranch: String(args.targetBranch),
-            expectedHeadSha: String(args.expectedHeadSha),
-            method: (args.method as "merge" | "squash" | "rebase") ?? "squash",
+            ...(threadId !== undefined ? { threadId } : {}),
+            pullRequestNumber,
+            targetBranch,
+            expectedHeadSha,
+            method,
           },
-          askTitle: `Merge PR #${Number(args.pullRequestNumber)} into ${String(args.targetBranch)}?`,
-          summary: `Merge PR #${Number(args.pullRequestNumber)} (head ${String(args.expectedHeadSha).slice(0, 7)}) into ${String(args.targetBranch)}.`,
+          askTitle: `Merge PR #${pullRequestNumber} into ${targetBranch}?`,
+          summary: `Merge PR #${pullRequestNumber} (head ${expectedHeadSha.slice(0, 7)}) into ${targetBranch}.`,
         });
         return formatEffectResult(res);
       }
 
       case "echo_upsert_widget": {
         this.requireProjectScope(binding);
-        const slug = args.slug as WidgetSlug;
+        const slug = requireNonEmptyString(args, "slug") as WidgetSlug;
+        const commitMessage = requireNonEmptyString(args, "commitMessage");
+        if (!args.files || typeof args.files !== "object" || Array.isArray(args.files)) {
+          throw new Error('Invalid or missing required argument "files" (expected string map).');
+        }
         const files = args.files as Record<string, string>;
-        const commitMessage = String(args.commitMessage ?? `Update widget ${slug}`);
         const record = this.widgets.saveWidgetFiles({
           actor,
           slug,
@@ -581,18 +842,20 @@ export class EchoMcpServer {
 
       case "echo_check_widget": {
         this.requireProjectScope(binding);
-        return this.widgets.checkWidget(args.slug as WidgetSlug);
+        const slug = requireNonEmptyString(args, "slug") as WidgetSlug;
+        return this.widgets.checkWidget(slug);
       }
 
       case "echo_route": {
-        const targetProjectId = args.targetProjectId as EchoProjectId;
+        const targetProjectId = requireNonEmptyString(args, "targetProjectId") as EchoProjectId;
+        const message = requireNonEmptyString(args, "message");
         const project = this.store.getProject(targetProjectId);
         if (!project) {
           throw new Error(`Target project not found: ${targetProjectId}`);
         }
         this.dispatcher.enqueueWake({
           echoProjectId: targetProjectId,
-          reason: `Routed from Home orchestrator: ${String(args.message)}`,
+          reason: `Routed from Home orchestrator: ${message}`,
           immediate: true,
         });
         return { routed: true, targetProjectId, at: nowIso() };
@@ -634,30 +897,84 @@ export class EchoMcpServer {
     }
   }
 
+  private assertEvidenceRefsInProject(
+    echoProjectId: EchoProjectId,
+    refs: ReadonlyArray<EvidenceReference>,
+  ): void {
+    for (const ref of refs) {
+      if (!ref || typeof ref !== "object") {
+        throw new Error("Invalid evidence reference in evidenceRefs.");
+      }
+      if (ref.kind === "thread_diff" || ref.kind === "thread_excerpt") {
+        const environmentId = requireNonEmptyString(
+          ref as unknown as Record<string, unknown>,
+          "environmentId",
+        ) as EnvironmentId;
+        const threadId = requireNonEmptyString(
+          ref as unknown as Record<string, unknown>,
+          "threadId",
+        ) as ThreadId;
+        this.assertThreadInProject(echoProjectId, environmentId, threadId);
+      } else if (ref.kind === "pull_request_checks") {
+        const environmentId = requireNonEmptyString(
+          ref as unknown as Record<string, unknown>,
+          "environmentId",
+        ) as EnvironmentId;
+        const projectId = requireNonEmptyString(
+          ref as unknown as Record<string, unknown>,
+          "projectId",
+        ) as ProjectId;
+        this.assertMemberInProject(echoProjectId, environmentId, projectId);
+      }
+    }
+  }
+
+  /**
+   * Enforces Invariant I7: a project-scoped orchestrator may ONLY access threads that
+   * are positively confirmed to belong to `echoProjectId` (via `managed_thread`,
+   * `thread_link`, or `project_member` resolved through `FleetMirror`).
+   */
   private assertThreadInProject(
     echoProjectId: EchoProjectId,
     environmentId: EnvironmentId,
     threadId: ThreadId,
   ): void {
     const managed = this.store.getManagedThread(environmentId, threadId);
-    if (managed && managed.echoProjectId && managed.echoProjectId !== echoProjectId) {
+    if (managed && managed.echoProjectId !== null) {
+      if (managed.echoProjectId === echoProjectId) {
+        return;
+      }
       throw new Error(
         `Invariant I7: Thread "${environmentId}/${threadId}" belongs to another project ("${managed.echoProjectId}").`,
       );
     }
+
     const links = this.store.listLinksForThread(environmentId, threadId);
     if (links.length > 0) {
-      const belongs = links.some((l) => {
+      const belongsViaLink = links.some((l) => {
         const check = this.store.getCheck(l.checkId);
         const goal = check ? this.store.getGoal(check.goalId) : null;
         return goal?.echoProjectId === echoProjectId;
       });
-      if (!belongs && (!managed || managed.echoProjectId !== echoProjectId)) {
-        throw new Error(
-          `Invariant I7: Thread "${environmentId}/${threadId}" is outside project "${echoProjectId}".`,
-        );
+      if (belongsViaLink) {
+        return;
+      }
+      throw new Error(
+        `Invariant I7: Thread "${environmentId}/${threadId}" is linked outside project "${echoProjectId}".`,
+      );
+    }
+
+    const shell = this.mirror?.getThreadShell(environmentId, threadId);
+    if (shell?.projectId) {
+      const memberOwner = this.store.findEchoProjectForMember(environmentId, shell.projectId);
+      if (memberOwner === echoProjectId) {
+        return;
       }
     }
+
+    throw new Error(
+      `Invariant I7: Thread "${environmentId}/${threadId}" is not confirmed to belong to project "${echoProjectId}".`,
+    );
   }
 }
 
@@ -677,13 +994,284 @@ function formatEffectResult(res: {
   };
 }
 
-const TOOL_DESCRIPTIONS: Record<(typeof ECHO_MCP_TOOL_NAMES)[number], string> = {
-  echo_get_context: "Read this project's goals, checks, open Actions, policy, learned rules, and linked threads.",
+const IDEMPOTENCY_PROP = {
+  idempotencyKey: {
+    type: "string",
+    description: "Optional idempotency key to safely deduplicate retried tool calls.",
+  },
+} as const;
+
+const VERIFIER_CONFIG_SCHEMA = {
+  type: "object",
+  description: "Deterministic check verifier configuration.",
+  properties: {
+    kind: { type: "string", enum: ["none", "pr_merged", "ci_green", "file_exists", "command"] },
+    environmentId: { type: "string" },
+    projectId: { type: "string" },
+    pullRequestNumber: { type: "integer" },
+    branch: { type: "string" },
+    relativePath: { type: "string" },
+    command: { type: "string" },
+    timeoutMs: { type: "integer" },
+  },
+  required: ["kind"],
+} as const;
+
+export const TOOL_INPUT_SCHEMAS: Record<EchoMcpToolName, McpJsonSchema> = {
+  echo_get_context: {
+    type: "object",
+    properties: {
+      ...IDEMPOTENCY_PROP,
+    },
+  },
+  echo_read_thread: {
+    type: "object",
+    properties: {
+      environmentId: { type: "string", description: "Target T3 environment ID." },
+      threadId: { type: "string", description: "Target T3 thread ID." },
+      maxChars: { type: "integer", minimum: 500, maximum: 16000, description: "Max reply characters to return." },
+      ...IDEMPOTENCY_PROP,
+    },
+    required: ["environmentId", "threadId"],
+  },
+  echo_create_action: {
+    type: "object",
+    properties: {
+      kind: { type: "string", enum: ["approval", "input", "review", "failed"] },
+      ask: { type: "string", description: "Crisp one-line question or decision for the user." },
+      summary: { type: "string", description: "Concise context supporting the ask." },
+      checkId: { type: "string" },
+      environmentId: { type: "string" },
+      threadId: { type: "string" },
+      options: {
+        type: "array",
+        items: {
+          type: "object",
+          properties: {
+            id: { type: "string" },
+            label: { type: "string" },
+            hint: { type: "string" },
+            recommended: { type: "boolean" },
+            replyTemplate: { type: "string" },
+          },
+          required: ["id", "label"],
+        },
+      },
+      steps: { type: "array", items: { type: "object" } },
+      recommendation: {
+        type: "object",
+        properties: {
+          optionId: { type: "string" },
+          rationale: { type: "string" },
+        },
+        required: ["rationale"],
+      },
+      evidenceRefs: { type: "array", items: { type: "object" } },
+      dedupeKey: { type: "string" },
+      ...IDEMPOTENCY_PROP,
+    },
+    required: ["kind", "ask", "summary"],
+  },
+  echo_update_action: {
+    type: "object",
+    properties: {
+      actionId: { type: "string" },
+      summary: { type: "string" },
+      options: { type: "array", items: { type: "object" } },
+      steps: { type: "array", items: { type: "object" } },
+      recommendation: {
+        type: "object",
+        properties: {
+          optionId: { type: "string" },
+          rationale: { type: "string" },
+        },
+        required: ["rationale"],
+      },
+      evidenceRefs: { type: "array", items: { type: "object" } },
+      ...IDEMPOTENCY_PROP,
+    },
+    required: ["actionId"],
+  },
+  echo_note: {
+    type: "object",
+    properties: {
+      text: { type: "string" },
+      checkId: { type: "string" },
+      environmentId: { type: "string" },
+      threadId: { type: "string" },
+      ...IDEMPOTENCY_PROP,
+    },
+    required: ["text"],
+  },
+  echo_propose_goal: {
+    type: "object",
+    properties: {
+      title: { type: "string" },
+      checks: {
+        type: "array",
+        items: {
+          type: "object",
+          properties: {
+            text: { type: "string" },
+            decider: { type: "string", enum: ["echo", "human"] },
+            verifierConfig: VERIFIER_CONFIG_SCHEMA,
+            expectedProof: { type: "string" },
+          },
+          required: ["text", "decider"],
+        },
+      },
+      ...IDEMPOTENCY_PROP,
+    },
+    required: ["title", "checks"],
+  },
+  echo_propose_check: {
+    type: "object",
+    properties: {
+      goalId: { type: "string" },
+      text: { type: "string" },
+      decider: { type: "string", enum: ["echo", "human"] },
+      verifierConfig: VERIFIER_CONFIG_SCHEMA,
+      expectedProof: { type: "string" },
+      ...IDEMPOTENCY_PROP,
+    },
+    required: ["goalId", "text", "decider"],
+  },
+  echo_suggest_link: {
+    type: "object",
+    properties: {
+      checkId: { type: "string" },
+      environmentId: { type: "string" },
+      threadId: { type: "string" },
+      role: { type: "string", enum: ["works_for", "proof"] },
+      ...IDEMPOTENCY_PROP,
+    },
+    required: ["checkId", "environmentId", "threadId", "role"],
+  },
+  echo_launch_thread: {
+    type: "object",
+    properties: {
+      environmentId: { type: "string" },
+      projectId: { type: "string" },
+      prompt: { type: "string" },
+      title: { type: "string" },
+      purpose: { type: "string", enum: ["work", "review", "helper"] },
+      checkId: { type: "string" },
+      baseBranch: { type: "string" },
+      useWorktree: { type: "boolean" },
+      ...IDEMPOTENCY_PROP,
+    },
+    required: ["environmentId", "projectId", "prompt", "purpose"],
+  },
+  echo_send_message: {
+    type: "object",
+    properties: {
+      environmentId: { type: "string" },
+      threadId: { type: "string" },
+      message: { type: "string" },
+      ...IDEMPOTENCY_PROP,
+    },
+    required: ["environmentId", "threadId", "message"],
+  },
+  echo_answer_input: {
+    type: "object",
+    properties: {
+      environmentId: { type: "string" },
+      threadId: { type: "string" },
+      requestId: { type: "string" },
+      answer: { type: "string" },
+      rationale: { type: "string" },
+      undoInstruction: { type: "string" },
+      ...IDEMPOTENCY_PROP,
+    },
+    required: ["environmentId", "threadId", "requestId", "answer", "rationale", "undoInstruction"],
+  },
+  echo_publish_branch: {
+    type: "object",
+    properties: {
+      environmentId: { type: "string" },
+      projectId: { type: "string" },
+      threadId: { type: "string" },
+      branch: { type: "string" },
+      force: { type: "boolean" },
+      ...IDEMPOTENCY_PROP,
+    },
+    required: ["environmentId", "projectId", "threadId", "branch"],
+  },
+  echo_open_pr: {
+    type: "object",
+    properties: {
+      environmentId: { type: "string" },
+      projectId: { type: "string" },
+      threadId: { type: "string" },
+      branch: { type: "string" },
+      baseBranch: { type: "string" },
+      title: { type: "string" },
+      body: { type: "string" },
+      draft: { type: "boolean" },
+      ...IDEMPOTENCY_PROP,
+    },
+    required: ["environmentId", "projectId", "threadId", "branch", "baseBranch", "title", "body"],
+  },
+  echo_merge_pr: {
+    type: "object",
+    properties: {
+      environmentId: { type: "string" },
+      projectId: { type: "string" },
+      threadId: { type: "string" },
+      pullRequestNumber: { type: "integer" },
+      targetBranch: { type: "string" },
+      expectedHeadSha: { type: "string" },
+      method: { type: "string", enum: ["merge", "squash", "rebase"] },
+      ...IDEMPOTENCY_PROP,
+    },
+    required: [
+      "environmentId",
+      "projectId",
+      "pullRequestNumber",
+      "targetBranch",
+      "expectedHeadSha",
+      "method",
+    ],
+  },
+  echo_upsert_widget: {
+    type: "object",
+    properties: {
+      slug: { type: "string" },
+      files: {
+        type: "object",
+        additionalProperties: { type: "string" },
+      },
+      commitMessage: { type: "string" },
+      ...IDEMPOTENCY_PROP,
+    },
+    required: ["slug", "files", "commitMessage"],
+  },
+  echo_check_widget: {
+    type: "object",
+    properties: {
+      slug: { type: "string" },
+      ...IDEMPOTENCY_PROP,
+    },
+    required: ["slug"],
+  },
+  echo_route: {
+    type: "object",
+    properties: {
+      targetProjectId: { type: "string" },
+      message: { type: "string" },
+      ...IDEMPOTENCY_PROP,
+    },
+    required: ["targetProjectId", "message"],
+  },
+};
+
+const TOOL_DESCRIPTIONS: Record<EchoMcpToolName, string> = {
+  echo_get_context: "Read this project's goals, checks, open Actions, policy, learned rules, budgets, and managed threads.",
   echo_read_thread: "Read a bounded digest of a worker thread's latest messages, pending requests, and PRs.",
   echo_create_action: "Create an Action for the user with crisp options and server-resolved evidence refs.",
   echo_update_action: "Enrich an open Action's summary, options, steps, or evidence.",
   echo_note: "Record an activity note in Echo's audit trail without interrupting the user.",
-  echo_propose_goal: "Propose a new Goal with proposed checks for user acceptance.",
+  echo_propose_goal: "Propose a new paused Goal with proposed checks and a proposal Action for user acceptance.",
   echo_propose_check: "Propose a new check on an existing Goal (starts as status='proposed').",
   echo_suggest_link: "Suggest linking a worker thread to a Goal check (respects user dismissals).",
   echo_launch_thread: "Request launching a new worker/review/helper thread (gated by ActionGate).",

@@ -15,6 +15,7 @@ export type LandingMode = typeof LandingMode.Type;
 export const OrchestratorProfile = Schema.Struct({
   provider: Schema.String,
   model: Schema.String,
+  effort: Schema.optionalKey(Schema.String),
 });
 export type OrchestratorProfile = typeof OrchestratorProfile.Type;
 

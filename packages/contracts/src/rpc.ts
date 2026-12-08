@@ -50,7 +50,7 @@ import {
   WidgetId,
   WidgetSlug,
 } from "./ids.ts";
-import { LearnedRule, ProjectPolicy, ProjectPolicyPatch } from "./policy.ts";
+import { LearnedRule, OrchestratorProfile, ProjectPolicy, ProjectPolicyPatch } from "./policy.ts";
 import { EchoProject, ManagedThread, ProjectMember } from "./project.ts";
 import {
   WidgetApproval,
@@ -90,6 +90,7 @@ export type EchoHello = typeof EchoHello.Type;
 
 export const EchoSnapshot = Schema.Struct({
   revision: NonNegativeInt,
+  homeOrchestratorThreadId: Schema.optionalKey(Schema.NullOr(ThreadId)),
   projects: Schema.Array(EchoProject),
   members: Schema.Array(ProjectMember),
   policies: Schema.Array(ProjectPolicy),
@@ -127,6 +128,7 @@ export const EchoDeltaEntity = Schema.Union([
   Schema.Struct({ kind: Schema.Literal("rule"), value: LearnedRule }),
   Schema.Struct({ kind: Schema.Literal("rule_deleted"), id: LearnedRuleId }),
   Schema.Struct({ kind: Schema.Literal("goal"), value: Goal }),
+  Schema.Struct({ kind: Schema.Literal("goal_deleted"), id: GoalId }),
   Schema.Struct({ kind: Schema.Literal("check"), value: GoalCheck }),
   Schema.Struct({ kind: Schema.Literal("link"), value: ThreadLink }),
   Schema.Struct({ kind: Schema.Literal("link_deleted"), id: ThreadLinkId }),
@@ -142,10 +144,15 @@ export const EchoDeltaEntity = Schema.Union([
   Schema.Struct({ kind: Schema.Literal("board_widget"), value: BoardWidget }),
   Schema.Struct({ kind: Schema.Literal("board_widget_deleted"), id: BoardWidgetId }),
   Schema.Struct({ kind: Schema.Literal("widget"), value: WidgetRecord }),
+  Schema.Struct({ kind: Schema.Literal("widget_deleted"), id: WidgetId }),
   Schema.Struct({ kind: Schema.Literal("widget_approval"), value: WidgetApproval }),
   Schema.Struct({ kind: Schema.Literal("widget_snapshot"), value: WidgetSnapshot }),
   Schema.Struct({ kind: Schema.Literal("activity"), value: ActivityEntry }),
   Schema.Struct({ kind: Schema.Literal("fleet_event"), value: FleetEvent }),
+  Schema.Struct({
+    kind: Schema.Literal("home_orchestrator_thread"),
+    threadId: Schema.NullOr(ThreadId),
+  }),
 ]);
 export type EchoDeltaEntity = typeof EchoDeltaEntity.Type;
 
@@ -176,6 +183,8 @@ export const ECHO_RPC_METHODS = {
   goalsUpdate: "echo.goals.update",
   goalsAchieve: "echo.goals.achieve",
   goalsReopen: "echo.goals.reopen",
+  goalsDelete: "echo.goals.delete",
+  goalsRunLoopNow: "echo.goals.runLoopNow",
   checksCreate: "echo.checks.create",
   checksAcceptProposal: "echo.checks.acceptProposal",
   checksDismissProposal: "echo.checks.dismissProposal",
@@ -192,12 +201,17 @@ export const ECHO_RPC_METHODS = {
   linksRemove: "echo.links.remove",
   projectsCreate: "echo.projects.create",
   projectsUpdate: "echo.projects.update",
+  projectsDelete: "echo.projects.delete",
   projectsAddMember: "echo.projects.addMember",
   projectsRemoveMember: "echo.projects.removeMember",
   projectsSetThreadManaged: "echo.projects.setThreadManaged",
   policyUpdate: "echo.policy.update",
+  rulesCreate: "echo.rules.create",
   rulesToggle: "echo.rules.toggle",
   rulesDelete: "echo.rules.delete",
+  orchestratorEnsureThread: "echo.orchestrator.ensureThread",
+  orchestratorSend: "echo.orchestrator.send",
+  orchestratorSetProfile: "echo.orchestrator.setProfile",
   boardsCreate: "echo.boards.create",
   boardsRename: "echo.boards.rename",
   boardsDelete: "echo.boards.delete",
@@ -206,6 +220,7 @@ export const ECHO_RPC_METHODS = {
   boardsRemoveWidget: "echo.boards.removeWidget",
   widgetsListHistory: "echo.widgets.listHistory",
   widgetsReadFiles: "echo.widgets.readFiles",
+  widgetsCreate: "echo.widgets.create",
   widgetsSaveFiles: "echo.widgets.saveFiles",
   widgetsCheck: "echo.widgets.check",
   widgetsRefresh: "echo.widgets.refresh",
@@ -215,6 +230,7 @@ export const ECHO_RPC_METHODS = {
   widgetsExport: "echo.widgets.export",
   widgetsPreviewImport: "echo.widgets.previewImport",
   widgetsCommitImport: "echo.widgets.commitImport",
+  widgetsDelete: "echo.widgets.delete",
   fleetAddWorker: "echo.fleet.addWorker",
   fleetRemoveWorker: "echo.fleet.removeWorker",
   fleetEnrolDevice: "echo.fleet.enrolDevice",
@@ -237,6 +253,8 @@ export const ECHO_RPC_REQUIRED_SCOPES: Record<EchoRpcMethod, AuthEnvironmentScop
   [ECHO_RPC_METHODS.goalsUpdate]: AuthOrchestrationOperateScope,
   [ECHO_RPC_METHODS.goalsAchieve]: AuthOrchestrationOperateScope,
   [ECHO_RPC_METHODS.goalsReopen]: AuthOrchestrationOperateScope,
+  [ECHO_RPC_METHODS.goalsDelete]: AuthOrchestrationOperateScope,
+  [ECHO_RPC_METHODS.goalsRunLoopNow]: AuthOrchestrationOperateScope,
   [ECHO_RPC_METHODS.checksCreate]: AuthOrchestrationOperateScope,
   [ECHO_RPC_METHODS.checksAcceptProposal]: AuthOrchestrationOperateScope,
   [ECHO_RPC_METHODS.checksDismissProposal]: AuthOrchestrationOperateScope,
@@ -253,12 +271,17 @@ export const ECHO_RPC_REQUIRED_SCOPES: Record<EchoRpcMethod, AuthEnvironmentScop
   [ECHO_RPC_METHODS.linksRemove]: AuthOrchestrationOperateScope,
   [ECHO_RPC_METHODS.projectsCreate]: AuthOrchestrationOperateScope,
   [ECHO_RPC_METHODS.projectsUpdate]: AuthOrchestrationOperateScope,
+  [ECHO_RPC_METHODS.projectsDelete]: AuthOrchestrationOperateScope,
   [ECHO_RPC_METHODS.projectsAddMember]: AuthOrchestrationOperateScope,
   [ECHO_RPC_METHODS.projectsRemoveMember]: AuthOrchestrationOperateScope,
   [ECHO_RPC_METHODS.projectsSetThreadManaged]: AuthOrchestrationOperateScope,
   [ECHO_RPC_METHODS.policyUpdate]: AuthSettingsWriteScope,
+  [ECHO_RPC_METHODS.rulesCreate]: AuthSettingsWriteScope,
   [ECHO_RPC_METHODS.rulesToggle]: AuthSettingsWriteScope,
   [ECHO_RPC_METHODS.rulesDelete]: AuthSettingsWriteScope,
+  [ECHO_RPC_METHODS.orchestratorEnsureThread]: AuthOrchestrationOperateScope,
+  [ECHO_RPC_METHODS.orchestratorSend]: AuthOrchestrationOperateScope,
+  [ECHO_RPC_METHODS.orchestratorSetProfile]: AuthSettingsWriteScope,
   [ECHO_RPC_METHODS.boardsCreate]: AuthOrchestrationOperateScope,
   [ECHO_RPC_METHODS.boardsRename]: AuthOrchestrationOperateScope,
   [ECHO_RPC_METHODS.boardsDelete]: AuthOrchestrationOperateScope,
@@ -267,6 +290,7 @@ export const ECHO_RPC_REQUIRED_SCOPES: Record<EchoRpcMethod, AuthEnvironmentScop
   [ECHO_RPC_METHODS.boardsRemoveWidget]: AuthOrchestrationOperateScope,
   [ECHO_RPC_METHODS.widgetsListHistory]: AuthOrchestrationReadScope,
   [ECHO_RPC_METHODS.widgetsReadFiles]: AuthOrchestrationReadScope,
+  [ECHO_RPC_METHODS.widgetsCreate]: AuthOrchestrationOperateScope,
   [ECHO_RPC_METHODS.widgetsSaveFiles]: AuthOrchestrationOperateScope,
   [ECHO_RPC_METHODS.widgetsCheck]: AuthOrchestrationReadScope,
   [ECHO_RPC_METHODS.widgetsRefresh]: AuthOrchestrationOperateScope,
@@ -276,6 +300,7 @@ export const ECHO_RPC_REQUIRED_SCOPES: Record<EchoRpcMethod, AuthEnvironmentScop
   [ECHO_RPC_METHODS.widgetsExport]: AuthOrchestrationReadScope,
   [ECHO_RPC_METHODS.widgetsPreviewImport]: AuthOrchestrationReadScope,
   [ECHO_RPC_METHODS.widgetsCommitImport]: AuthOrchestrationOperateScope,
+  [ECHO_RPC_METHODS.widgetsDelete]: AuthOrchestrationOperateScope,
   [ECHO_RPC_METHODS.fleetAddWorker]: AuthAccessWriteScope,
   [ECHO_RPC_METHODS.fleetRemoveWorker]: AuthAccessWriteScope,
   [ECHO_RPC_METHODS.fleetEnrolDevice]: AuthAccessWriteScope,
@@ -546,6 +571,15 @@ export const EchoRpcs = RpcGroup.make(
     success: ProjectPolicy,
     error: EchoRpcError,
   }),
+  Rpc.make(ECHO_RPC_METHODS.rulesCreate, {
+    payload: Schema.Struct({
+      mutationId: ClientMutationId,
+      echoProjectId: EchoProjectId,
+      text: TrimmedNonEmptyString,
+    }),
+    success: LearnedRule,
+    error: EchoRpcError,
+  }),
   Rpc.make(ECHO_RPC_METHODS.rulesToggle, {
     payload: Schema.Struct({
       mutationId: ClientMutationId,
@@ -557,6 +591,72 @@ export const EchoRpcs = RpcGroup.make(
   }),
   Rpc.make(ECHO_RPC_METHODS.rulesDelete, {
     payload: Schema.Struct({ mutationId: ClientMutationId, ruleId: LearnedRuleId }),
+    success: Schema.Struct({ removed: Schema.Boolean }),
+    error: EchoRpcError,
+  }),
+  Rpc.make(ECHO_RPC_METHODS.orchestratorEnsureThread, {
+    payload: Schema.Struct({
+      mutationId: ClientMutationId,
+      echoProjectId: Schema.NullOr(EchoProjectId),
+    }),
+    success: Schema.Struct({
+      environmentId: EnvironmentId,
+      threadId: ThreadId,
+    }),
+    error: EchoRpcError,
+  }),
+  Rpc.make(ECHO_RPC_METHODS.orchestratorSend, {
+    payload: Schema.Struct({
+      mutationId: ClientMutationId,
+      echoProjectId: Schema.NullOr(EchoProjectId),
+      message: TrimmedNonEmptyString,
+      contextNote: Schema.optionalKey(Schema.String),
+    }),
+    success: Schema.Struct({
+      environmentId: EnvironmentId,
+      threadId: ThreadId,
+      runId: Schema.NullOr(Schema.String),
+    }),
+    error: EchoRpcError,
+  }),
+  Rpc.make(ECHO_RPC_METHODS.goalsRunLoopNow, {
+    payload: Schema.Struct({
+      mutationId: ClientMutationId,
+      goalId: GoalId,
+    }),
+    success: Schema.Struct({ triggered: Schema.Boolean }),
+    error: EchoRpcError,
+  }),
+  Rpc.make(ECHO_RPC_METHODS.goalsDelete, {
+    payload: Schema.Struct({
+      mutationId: ClientMutationId,
+      goalId: GoalId,
+    }),
+    success: Schema.Struct({ removed: Schema.Boolean }),
+    error: EchoRpcError,
+  }),
+  Rpc.make(ECHO_RPC_METHODS.projectsDelete, {
+    payload: Schema.Struct({
+      mutationId: ClientMutationId,
+      echoProjectId: EchoProjectId,
+    }),
+    success: Schema.Struct({ removed: Schema.Boolean }),
+    error: EchoRpcError,
+  }),
+  Rpc.make(ECHO_RPC_METHODS.orchestratorSetProfile, {
+    payload: Schema.Struct({
+      mutationId: ClientMutationId,
+      echoProjectId: Schema.NullOr(EchoProjectId),
+      profile: OrchestratorProfile,
+    }),
+    success: OrchestratorProfile,
+    error: EchoRpcError,
+  }),
+  Rpc.make(ECHO_RPC_METHODS.widgetsDelete, {
+    payload: Schema.Struct({
+      mutationId: ClientMutationId,
+      slug: WidgetSlug,
+    }),
     success: Schema.Struct({ removed: Schema.Boolean }),
     error: EchoRpcError,
   }),
@@ -622,6 +722,18 @@ export const EchoRpcs = RpcGroup.make(
     success: Schema.Record(Schema.String, Schema.String),
     error: EchoRpcError,
   }),
+  Rpc.make(ECHO_RPC_METHODS.widgetsCreate, {
+    payload: Schema.Struct({
+      mutationId: ClientMutationId,
+      slug: WidgetSlug,
+      title: TrimmedNonEmptyString,
+      description: Schema.optionalKey(Schema.String),
+      template: Schema.optionalKey(Schema.Literals(["status", "prs", "actions", "blank"])),
+      defaultSize: Schema.optionalKey(WidgetSize),
+    }),
+    success: WidgetRecord,
+    error: EchoRpcError,
+  }),
   Rpc.make(ECHO_RPC_METHODS.widgetsSaveFiles, {
     payload: Schema.Struct({
       mutationId: ClientMutationId,
@@ -671,12 +783,14 @@ export const EchoRpcs = RpcGroup.make(
     success: Schema.Struct({
       fileName: Schema.String,
       zipBase64: Schema.String,
+      bundleJson: Schema.optionalKey(Schema.String),
     }),
     error: EchoRpcError,
   }),
   Rpc.make(ECHO_RPC_METHODS.widgetsPreviewImport, {
     payload: Schema.Struct({
       zipBase64: Schema.optionalKey(Schema.String),
+      jsonBundle: Schema.optionalKey(Schema.String),
       gitUrl: Schema.optionalKey(Schema.String),
     }),
     success: Schema.Struct({
@@ -691,6 +805,7 @@ export const EchoRpcs = RpcGroup.make(
     payload: Schema.Struct({
       mutationId: ClientMutationId,
       zipBase64: Schema.optionalKey(Schema.String),
+      jsonBundle: Schema.optionalKey(Schema.String),
       gitUrl: Schema.optionalKey(Schema.String),
       slugOverride: Schema.optionalKey(WidgetSlug),
     }),

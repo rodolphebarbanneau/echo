@@ -3,16 +3,16 @@ import type { SVGProps } from "react";
 /**
  * Echo mark replacing upstream's T3Wordmark (TRADEMARK.md compliance).
  * Geometry matches mockup/brand/echo-mark.svg with crisp 1px non-scaling-stroke
- * on the orbit and line-of-sight at small UI sizes, and currentColor ink for dark/light themes.
+ * on the outer arc and diagonal at small UI sizes, and currentColor ink for dark/light themes.
  */
 export function T3Wordmark(props: SVGProps<SVGSVGElement>) {
   return (
     <svg
+      aria-label="Echo"
       {...props}
       viewBox="17 17 86 86"
       fill="none"
       xmlns="http://www.w3.org/2000/svg"
-      aria-label="Echo"
     >
       <path d="M20 100L100 20" stroke="#ffb000" strokeWidth="1" vectorEffect="non-scaling-stroke" />
       <path

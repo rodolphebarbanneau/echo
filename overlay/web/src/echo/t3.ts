@@ -3,11 +3,28 @@
  * Every other file under `overlay/web/src/echo/` imports from `./t3` or `../t3` — NEVER directly from `~/components/*` or `~/state/*`.
  */
 export { cn } from "~/lib/utils";
-export { navigateHistory } from "~/navigationHistory";
+export { isElectron } from "~/env";
+export { APP_DISPLAY_NAME, APP_VERSION, ECHO_TRADEMARK_NOTICE } from "~/branding";
+export { navigateHistory, useCanNavigateHistory } from "~/navigationHistory";
+export { useHandleNewThread } from "~/hooks/useHandleNewThread";
+export { useClientSettings } from "~/hooks/useSettings";
+export { useComposerDraftStore } from "~/composerDraftStore";
+export { ComposerHandleContext } from "~/composerHandleContext";
+export { BackgroundThreadContext } from "~/components/chat/backgroundThread";
 export { T3Wordmark } from "~/components/T3Wordmark";
 export { default as ChatView } from "~/components/ChatView";
 export { default as ChatMarkdown } from "~/components/ChatMarkdown";
 export { CommandBlock } from "~/components/CommandBlock";
+export { ProviderModelPicker } from "~/components/chat/ProviderModelPicker";
+export { runtimeModeConfig, runtimeModeOptions } from "~/components/chat/runtimeModeConfig";
+export { StyledDiffCodeView } from "~/components/diffs/StyledDiffCodeView";
+export { EnvironmentMachineIcon } from "~/components/EnvironmentMachineIcon";
+export { ConnectionStatusDot, connectionPhaseDotClassName } from "~/components/ConnectionStatusDot";
+export {
+  ServerUpdateAction,
+  ServerUpdatesAction,
+  type ServerUpdateTarget,
+} from "~/components/ServerUpdateAction";
 export { WorkspacePageHeader } from "~/components/WorkspacePageHeader";
 export { WorkspacePageContainer } from "~/components/WorkspacePageContainer";
 export {
@@ -17,6 +34,39 @@ export {
   WorkspaceBreadcrumbText,
 } from "~/components/WorkspaceBreadcrumb";
 export { SidebarChromeFooter } from "~/components/sidebar/SidebarChrome";
+export { SidebarHeaderIconButton } from "~/components/sidebar/SidebarThreadHeader";
+export { ConnectionsSettings } from "~/components/settings/ConnectionsSettings";
+export { AddEnvironmentDialog } from "~/components/settings/AddEnvironmentDialog";
+export { EnvironmentRow, EnvironmentTransportLabel } from "~/components/settings/EnvironmentRow";
+export { FoldedSettingsSection } from "~/components/settings/FoldedSettingsSection";
+export { LoadBalancingSettings } from "~/components/settings/LoadBalancingSettings";
+export { LocalEnvironmentSetting } from "~/components/settings/LocalEnvironmentSetting";
+export { ProjectActionsSettings } from "~/components/settings/ProjectActionsSettings";
+export { ProjectSettingsPanel } from "~/components/settings/ProjectSettingsPanel";
+export { PullRequestRoutingSettings } from "~/components/settings/PullRequestRoutingSettings";
+export { SavedBackendListRow } from "~/components/settings/SavedEnvironmentRows";
+export { ScopedSwitch } from "~/components/settings/ScopedSwitch";
+export { SettingsGroup } from "~/components/settings/SettingsGroup";
+export { SettingsScopeNotice } from "~/components/settings/SettingsScopeNotice";
+export { useSettingsScope } from "~/components/settings/SettingsScopeContext";
+export {
+  ALL_ENVIRONMENTS_VALUE,
+  selectEnvironmentAxis,
+} from "~/components/settings/settingsScopeAxis";
+export { useSearchableSetting } from "~/components/settings/settingsSearch";
+export {
+  useScopedSettings,
+  useScopedSettingsMixed,
+  useUpdateScopedSettings,
+} from "~/components/settings/useScopedSettings";
+export { commitNumberFieldOnEnter } from "~/components/settings/commitNumberFieldOnEnter";
+export {
+  SETTINGS_PICKER_TRIGGER_CLASSNAME,
+  SettingResetButton,
+  SettingsPageContainer,
+  SettingsRow,
+  SettingsSection,
+} from "~/components/settings/settingsLayout";
 export { Alert, AlertAction, AlertDescription, AlertTitle } from "~/components/ui/alert";
 export {
   AlertDialog,
@@ -46,6 +96,7 @@ export {
   DialogDescription,
   DialogFooter,
   DialogHeader,
+  DialogPanel,
   DialogPopup,
   DialogTitle,
 } from "~/components/ui/dialog";
@@ -59,6 +110,7 @@ export {
 } from "~/components/ui/empty";
 export { Input } from "~/components/ui/input";
 export { Kbd, KbdGroup } from "~/components/ui/kbd";
+export { Label } from "~/components/ui/label";
 export {
   Menu,
   MenuGroup,
@@ -114,6 +166,7 @@ export {
   SidebarFooter,
   SidebarGroup,
   SidebarHeader,
+  SidebarInput,
   SidebarInset,
   SidebarMenu,
   SidebarMenuButton,
@@ -142,6 +195,29 @@ export {
   WizardPopup,
   WizardSteps,
 } from "~/components/ui/wizard";
-export { useProjects as useT3Projects, useThreadShells as useT3ThreadShells } from "~/state/entities";
-export { scopeThreadRef } from "@t3tools/client-runtime/environment";
+export {
+  useProjects as useT3Projects,
+  useQuietThreadShell,
+  useThreadShells as useT3ThreadShells,
+} from "~/state/entities";
+export {
+  type EnvironmentPresentation,
+  useEnvironmentProviders,
+  useEnvironments,
+  usePrimaryEnvironment,
+} from "~/state/environments";
+export { EMPTY_SERVER_PROVIDERS } from "~/state/server";
+export { useAtomCommand } from "~/state/use-atom-command";
+export { environmentCatalog } from "~/connection/catalog";
+export { isDesktopLocalConnectionTarget } from "~/connection/desktopLocal";
+export { requestConfirmDialog } from "~/confirmDialog";
+export { providerInstanceEntriesFor } from "~/providerInstances";
+export { getCustomModelOptionsByInstance } from "~/modelSelection";
+export { scopeProjectRef, scopeThreadRef } from "@t3tools/client-runtime/environment";
+export {
+  DEFAULT_WORKFLOW_SKIPPED_RUNS_KEPT,
+  MAX_WORKFLOW_SKIPPED_RUNS_KEPT,
+  resolveEnvironmentMachineKind,
+} from "@t3tools/contracts";
+export { createModelSelection } from "@t3tools/shared/model";
 export type { SidebarRouteReveal } from "~/components/sidebar/routeReveal";

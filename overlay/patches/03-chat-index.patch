@@ -6,7 +6,7 @@ diff --git a/apps/web/src/routes/_chat.index.tsx b/apps/web/src/routes/_chat.ind
  import { RefreshIcon } from "~/components/ui/refresh-icon";
  import { scopeProjectRef } from "@t3tools/client-runtime/environment";
 -import { createFileRoute, useRouter } from "@tanstack/react-router";
-+import { Navigate, createFileRoute, useRouter } from "@tanstack/react-router";
++import { Navigate, createFileRoute, redirect, useRouter } from "@tanstack/react-router";
  import { T, useGT } from "gt-react";
  import { useEffect, useEffectEvent, useRef, useState } from "react";
  
@@ -20,3 +20,14 @@ diff --git a/apps/web/src/routes/_chat.index.tsx b/apps/web/src/routes/_chat.ind
  }
  
  function IndexDraftLanding() {
+@@ -122,5 +123,10 @@ function DraftStartError({ onRetry }: { readonly onRetry: () => void }) {
+ }
+ 
+ export const Route = createFileRoute("/_chat/")({
++  beforeLoad: ({ location }) => {
++    if (!location.searchStr?.includes("draft=1")) {
++      throw redirect({ to: "/echo", replace: true });
++    }
++  },
+   component: ChatIndexRouteView,
+ });

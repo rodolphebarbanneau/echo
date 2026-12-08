@@ -1,6 +1,8 @@
 import {
+  AuthAccessWriteScope,
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
+  AuthSettingsWriteScope,
   AuthTerminalOperateScope,
   type AuthEnvironmentScope,
 } from "@t3tools/contracts";
@@ -22,6 +24,38 @@ export const DEFAULT_DEVICE_WORKER_SCOPES: ReadonlyArray<AuthEnvironmentScope> =
   AuthTerminalOperateScope,
 ];
 
+const FORBIDDEN_ENROLLED_DEVICE_SCOPES: ReadonlySet<AuthEnvironmentScope> = new Set([
+  AuthAccessWriteScope,
+  AuthSettingsWriteScope,
+]);
+
+export function devicePairingLabel(label: string, deviceId: DeviceId): string {
+  return `Echo device: ${label} [${deviceId}]`;
+}
+
+export function legacyDevicePairingLabel(label: string): string {
+  return `Echo device: ${label}`;
+}
+
+export function narrowDeviceScopes(
+  requestedScopes: ReadonlyArray<AuthEnvironmentScope> | undefined,
+  callerScopes: ReadonlyArray<AuthEnvironmentScope> | undefined,
+  environmentScopes: ReadonlyArray<AuthEnvironmentScope> | undefined,
+): ReadonlyArray<AuthEnvironmentScope> {
+  const base =
+    requestedScopes && requestedScopes.length > 0 ? requestedScopes : DEFAULT_DEVICE_WORKER_SCOPES;
+  const callerSet = callerScopes && callerScopes.length > 0 ? new Set(callerScopes) : null;
+  const envSet = environmentScopes && environmentScopes.length > 0 ? new Set(environmentScopes) : null;
+
+  const narrowed = base.filter(
+    (scope) =>
+      !FORBIDDEN_ENROLLED_DEVICE_SCOPES.has(scope) &&
+      (callerSet === null || callerSet.has(scope)) &&
+      (envSet === null || envSet.has(scope)),
+  );
+  return narrowed.length > 0 ? narrowed : [AuthOrchestrationReadScope];
+}
+
 /**
  * Worker registration and browser device enrolment (Spec 7.3, G13, M1).
  * Worker secrets live in Master's secret store (`EchoHost.setSecret`) — never in echo.sqlite.
@@ -40,7 +74,17 @@ export class FleetEnrolment {
 
   ensureMasterEnvironment(masterName = "Master"): FleetEnvironment {
     const existing = this.store.getEnvironment(this.host.masterEnvironmentId);
-    if (existing) return existing;
+    const detectedVersion = this.host.masterVersion ?? existing?.t3Version ?? "0.1.14";
+    if (existing) {
+      if (this.host.masterVersion && existing.t3Version !== this.host.masterVersion) {
+        return this.store.saveEnvironment("system:startup", {
+          ...existing,
+          t3Version: this.host.masterVersion,
+          lastSeenAt: nowIso(),
+        });
+      }
+      return existing;
+    }
     const masterEnv: FleetEnvironment = {
       environmentId: this.host.masterEnvironmentId,
       name: masterName,
@@ -49,7 +93,7 @@ export class FleetEnrolment {
       sessionSecretRef: "master:loopback",
       scopes: [...DEFAULT_DEVICE_WORKER_SCOPES],
       status: "connected",
-      t3Version: "0.1.14",
+      t3Version: detectedVersion,
       capabilities: ["threads", "projects", "workflows", "auth.sessions"],
       versionWarning: null,
       lastSeenAt: nowIso(),
@@ -85,7 +129,37 @@ export class FleetEnrolment {
     if (existing.role === "master") {
       throw new Error("Cannot remove the Master environment.");
     }
+
+    // 1. Best-effort revoke active device grants on this worker before dropping Echo's worker credential
+    const activeGrants = this.store
+      .listDeviceGrantsForEnvironment(environmentId)
+      .filter((g) => g.revokedAt === null);
+    for (const grant of activeGrants) {
+      const device = this.store.getDevice(grant.deviceId);
+      const matchLabels = device ? this.buildDeviceMatchLabels(device) : undefined;
+      try {
+        await this.gateway.revokeWorkerSession(
+          environmentId,
+          grant.workerSessionId,
+          matchLabels ? { matchLabels } : undefined,
+        );
+      } catch {
+        // Worker may already be offline; still proceed with cleanup
+      }
+    }
+
+    // 2. Best-effort revoke Echo's own worker session on the remote server
+    if (this.gateway.revokeCurrentWorkerSession) {
+      try {
+        await this.gateway.revokeCurrentWorkerSession(environmentId);
+      } catch {
+        // Ignore if worker is offline or rejects self-revocation
+      }
+    }
+
+    // 3. Delete stored credential, clean up device grants & project members, mark removed
     await this.host.deleteSecret(existing.sessionSecretRef);
+    this.store.cleanupWorkerEnvironment(actor, environmentId);
     this.store.saveEnvironment(actor, {
       ...existing,
       status: "removed",
@@ -96,59 +170,123 @@ export class FleetEnrolment {
   async enrolDevice(input: {
     readonly actor: string;
     readonly label: string;
-    readonly masterSessionId: string;
+    readonly callerScopes?: ReadonlyArray<AuthEnvironmentScope>;
     readonly environmentIds?: ReadonlyArray<EnvironmentId>;
     readonly scopes?: ReadonlyArray<AuthEnvironmentScope>;
   }): Promise<{ readonly device: Device; readonly credentials: ReadonlyArray<EnrolmentCredential> }> {
     const now = nowIso();
-    const device: Device = {
-      id: newId("dev") as DeviceId,
-      label: input.label,
-      masterSessionId: input.masterSessionId,
-      enrolledAt: now,
-      lastSeenAt: now,
-      revokedAt: null,
-    };
-    this.store.saveDevice(input.actor, device);
+    const masterEnv = this.ensureMasterEnvironment();
+    const deviceId = newId("dev") as DeviceId;
+    const pairingLabel = devicePairingLabel(input.label, deviceId);
+
+    // Narrow device scopes — strictly exclude access:write & settings:write and intersect callerScopes
+    const masterScopes = narrowDeviceScopes(input.scopes, input.callerScopes, undefined);
+
+    // Mint a fresh dedicated Master pairing credential — NEVER reuse the admin's own sessionId!
+    let issuedMaster: { readonly pairingUrl: string; readonly sessionId: string };
+    if (this.host.issueMasterPairingCredential) {
+      issuedMaster = await this.host.issueMasterPairingCredential({
+        label: pairingLabel,
+        scopes: masterScopes,
+      });
+    } else {
+      issuedMaster = {
+        pairingUrl: `${masterEnv.endpointUrl.replace(/\/$/u, "")}/pair?token=${encodeURIComponent(newId("mpair"))}`,
+        sessionId: newId("msess"),
+      };
+    }
 
     const targetEnvs = this.store
       .listEnvironments()
       .filter((e) => e.role === "worker" && e.status !== "removed")
       .filter((e) => !input.environmentIds || input.environmentIds.includes(e.environmentId));
 
-    // Narrow device scopes — never include access.write or settings.write on workers (Spec 7.3)
-    const allowedScopes: ReadonlyArray<AuthEnvironmentScope> =
-      input.scopes && input.scopes.length > 0 ? input.scopes : DEFAULT_DEVICE_WORKER_SCOPES;
+    const issuedWorkers: Array<{
+      readonly env: FleetEnvironment;
+      readonly scopes: ReadonlyArray<AuthEnvironmentScope>;
+      readonly issued: { readonly pairingUrl: string; readonly sessionId: string };
+    }> = [];
 
-    const credentials: Array<EnrolmentCredential> = [];
-    for (const env of targetEnvs) {
-      const issued = await this.gateway.createScopedPairingCredential({
-        environmentId: env.environmentId,
-        scopes: allowedScopes,
-        label: `Echo device: ${input.label}`,
-      });
+    try {
+      for (const env of targetEnvs) {
+        const workerScopes = narrowDeviceScopes(input.scopes, input.callerScopes, env.scopes);
+        const issued = await this.gateway.createScopedPairingCredential({
+          environmentId: env.environmentId,
+          scopes: workerScopes,
+          label: pairingLabel,
+        });
+        issuedWorkers.push({ env, scopes: workerScopes, issued });
+      }
+    } catch (err) {
+      // Rollback any credentials already minted before failing so zero orphaned links remain!
+      const callerSessionId = input.actor.startsWith("user:") ? input.actor.slice(5) : undefined;
+      try {
+        await this.host.revokeMasterSession(issuedMaster.sessionId, {
+          matchLabels: [pairingLabel],
+          ...(callerSessionId ? { excludeSessionId: callerSessionId } : {}),
+        });
+      } catch {
+        // best-effort rollback
+      }
+      for (const minted of issuedWorkers) {
+        try {
+          await this.gateway.revokeWorkerSession(minted.env.environmentId, minted.issued.sessionId, {
+            matchLabels: [pairingLabel],
+          });
+        } catch {
+          // best-effort rollback
+        }
+      }
+      throw err;
+    }
+
+    const device: Device = {
+      id: deviceId,
+      label: input.label,
+      masterSessionId: issuedMaster.sessionId,
+      enrolledAt: now,
+      lastSeenAt: now,
+      revokedAt: null,
+    };
+    this.store.saveDevice(input.actor, device);
+
+    const credentials: Array<EnrolmentCredential> = [
+      {
+        environmentId: masterEnv.environmentId,
+        environmentName: masterEnv.name,
+        endpointUrl: masterEnv.endpointUrl,
+        pairingUrl: issuedMaster.pairingUrl,
+        scopes: [...masterScopes],
+      },
+    ];
+
+    for (const minted of issuedWorkers) {
       const grant: DeviceGrant = {
         deviceId: device.id,
-        environmentId: env.environmentId,
-        workerSessionId: issued.sessionId,
-        scopes: [...allowedScopes],
+        environmentId: minted.env.environmentId,
+        workerSessionId: minted.issued.sessionId,
+        scopes: [...minted.scopes],
         issuedAt: now,
         revokedAt: null,
       };
       this.store.saveDeviceGrant(input.actor, grant);
       credentials.push({
-        environmentId: env.environmentId,
-        environmentName: env.name,
-        endpointUrl: env.endpointUrl,
-        pairingUrl: issued.pairingUrl,
-        scopes: [...allowedScopes],
+        environmentId: minted.env.environmentId,
+        environmentName: minted.env.name,
+        endpointUrl: minted.env.endpointUrl,
+        pairingUrl: minted.issued.pairingUrl,
+        scopes: [...minted.scopes],
       });
     }
 
     return { device, credentials };
   }
 
-  async revokeDevice(actor: string, deviceId: DeviceId): Promise<{
+  async revokeDevice(
+    actor: string,
+    deviceId: DeviceId,
+    options?: { readonly excludeSessionId?: string },
+  ): Promise<{
     readonly device: Device;
     readonly revokedWorkerCount: number;
     readonly failedWorkerIds: ReadonlyArray<EnvironmentId>;
@@ -158,7 +296,14 @@ export class FleetEnrolment {
       throw new Error(`Device not found: ${deviceId}`);
     }
     const now = nowIso();
-    await this.host.revokeMasterSession(device.masterSessionId);
+    const matchLabels = this.buildDeviceMatchLabels(device);
+    const excludeSessionId =
+      options?.excludeSessionId ?? (actor.startsWith("user:") ? actor.slice(5) : undefined);
+
+    await this.host.revokeMasterSession(device.masterSessionId, {
+      matchLabels,
+      ...(excludeSessionId ? { excludeSessionId } : {}),
+    });
 
     const grants = this.store.listDeviceGrants(deviceId).filter((g) => g.revokedAt === null);
     let revokedWorkerCount = 0;
@@ -166,7 +311,11 @@ export class FleetEnrolment {
 
     for (const grant of grants) {
       try {
-        const ok = await this.gateway.revokeWorkerSession(grant.environmentId, grant.workerSessionId);
+        const ok = await this.gateway.revokeWorkerSession(
+          grant.environmentId,
+          grant.workerSessionId,
+          { matchLabels },
+        );
         if (ok) {
           revokedWorkerCount += 1;
           this.store.saveDeviceGrant(actor, { ...grant, revokedAt: now });
@@ -183,6 +332,18 @@ export class FleetEnrolment {
       revokedAt: now,
     });
     return { device: updated, revokedWorkerCount, failedWorkerIds };
+  }
+
+  private buildDeviceMatchLabels(device: Device): ReadonlyArray<string> {
+    const labels = [devicePairingLabel(device.label, device.id)];
+    // Include legacy label format only when no other active device shares the exact same display label.
+    const otherActiveWithSameLabel = this.store
+      .listDevices()
+      .some((d) => d.id !== device.id && d.revokedAt === null && d.label === device.label);
+    if (!otherActiveWithSameLabel) {
+      labels.push(legacyDevicePairingLabel(device.label));
+    }
+    return labels;
   }
 }
 

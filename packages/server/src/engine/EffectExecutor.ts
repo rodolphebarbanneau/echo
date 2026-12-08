@@ -64,14 +64,21 @@ export class EffectExecutor {
       ...(input.ciGreen === undefined ? {} : { ciGreen: input.ciGreen }),
     });
 
-    // For merge_pr, always verify live CI from T3Gateway before evaluating gate (Spec 5.4).
-    if (input.payload.kind === "merge_pr" && facts.ciGreen === undefined) {
+    // For merge_pr, always verify live CI AND headSha from T3Gateway before evaluating gate (Spec 5.4).
+    if (input.payload.kind === "merge_pr") {
       const pr = await this.gateway.readPullRequest(
         input.payload.environmentId,
         input.payload.projectId,
         input.payload.pullRequestNumber,
       );
-      facts.ciGreen = pr !== null && pr.state === "open" && pr.allChecksGreen;
+      const headShaMatches =
+        pr !== null &&
+        pr.headSha.length > 0 &&
+        pr.headSha === input.payload.expectedHeadSha;
+      facts.headShaMatches = headShaMatches;
+      if (facts.ciGreen === undefined) {
+        facts.ciGreen = pr !== null && pr.state === "open" && pr.allChecksGreen;
+      }
     }
 
     const decision = evaluateActionGate(input.payload, policy, facts);
@@ -168,7 +175,9 @@ export class EffectExecutor {
       finishedAt: null,
     });
 
-    const executed = await this.executeCommittedEffect(input.actor, executing, input.echoProjectId);
+    const executed = await this.executeCommittedEffect(input.actor, executing, input.echoProjectId, {
+      countAutoFollowUp: true,
+    });
 
     // Record a "Handled for you" Action (resolvedBy = "echo") for transparency & undo (Spec 6.2)
     let handledAction: Action | undefined;
@@ -228,9 +237,9 @@ export class EffectExecutor {
     readonly action: Action;
     readonly payload: EffectPayload;
     readonly expectedDigest?: string | null;
-  }): Promise<{ readonly effect: EffectRecord; readonly threadId?: ThreadId }> {
+  }): Promise<{ readonly effect: EffectRecord; readonly threadId?: ThreadId; readonly error?: string }> {
     const actualDigest = sha256Hex(canonicalJson(input.payload));
-    const expected = input.expectedDigest ?? input.action.payloadDigest;
+    const expected = input.expectedDigest !== undefined ? input.expectedDigest : input.action.payloadDigest;
     if (expected !== null && actualDigest !== expected) {
       throw new Error(
         `Invariant I5 violation: approved effect payload digest (${actualDigest}) does not match stored Action digest (${expected}).`,
@@ -260,10 +269,94 @@ export class EffectExecutor {
       input.actor,
       executing,
       input.action.echoProjectId,
+      { countAutoFollowUp: false },
     );
     return {
       effect: result.record,
       ...(result.threadId === undefined ? {} : { threadId: result.threadId }),
+      ...(result.error === undefined ? {} : { error: result.error }),
+    };
+  }
+
+  /**
+   * Sends a user-requested undo follow-up message into a thread while enforcing
+   * Invariant I4 (EFFECT committed before execution) and Invariant I8 (thread must be managed).
+   */
+  async executeUndoMessage(input: {
+    readonly actor: string;
+    readonly action: Action;
+    readonly message: string;
+  }): Promise<{
+    readonly outcome: "executed" | "refused";
+    readonly effect: EffectRecord;
+    readonly threadId?: ThreadId;
+    readonly error?: string;
+  }> {
+    if (!input.action.environmentId || !input.action.threadId) {
+      throw new Error("Cannot send undo message: Action has no associated environment or thread.");
+    }
+    const payload: EffectPayload = {
+      kind: "send_message",
+      environmentId: input.action.environmentId,
+      threadId: input.action.threadId,
+      message: input.message,
+    };
+    const payloadDigest = sha256Hex(canonicalJson(payload));
+    const effectId = newId("eff") as EffectId;
+    const t3CommandId = `echo:undo:${input.action.id}:${effectId}`;
+
+    // Invariant I8: Echo never sends a message into a thread that is not managed.
+    const managed = this.store.getManagedThread(input.action.environmentId, input.action.threadId);
+    if (!managed || !managed.managed) {
+      const reason = "Invariant I8: Echo never sends a message into a thread that is not managed.";
+      const refused = this.store.recordEffect(input.actor, {
+        id: effectId,
+        actionId: input.action.id,
+        wakeId: null,
+        effectClass: effectClassOf(payload.kind),
+        kind: payload.kind,
+        payload,
+        payloadDigest,
+        gateVerdict: "refuse",
+        gateReason: reason,
+        status: "failed",
+        t3CommandId,
+        attempts: 0,
+        createdAt: nowIso(),
+        finishedAt: nowIso(),
+      });
+      return { outcome: "refused", effect: refused, error: reason };
+    }
+
+    // Invariant I4: commit EFFECT row BEFORE calling gateway.executeEffect
+    const executing = this.store.recordEffect(input.actor, {
+      id: effectId,
+      actionId: input.action.id,
+      wakeId: null,
+      effectClass: effectClassOf(payload.kind),
+      kind: payload.kind,
+      payload,
+      payloadDigest,
+      gateVerdict: "allow",
+      gateReason: "User-requested undo follow-up in a managed thread.",
+      status: "executing",
+      t3CommandId,
+      attempts: 1,
+      createdAt: nowIso(),
+      finishedAt: null,
+    });
+
+    const result = await this.executeCommittedEffect(
+      input.actor,
+      executing,
+      input.action.echoProjectId,
+      { countAutoFollowUp: false },
+    );
+    return {
+      outcome: result.record.status === "done" ? "executed" : "refused",
+      effect: result.record,
+      ...(result.threadId === undefined ? {} : { threadId: result.threadId }),
+      ...(result.error === undefined ? {} : { error: result.error }),
     };
   }
 
@@ -276,18 +369,65 @@ export class EffectExecutor {
         ...effect,
         attempts: effect.attempts + 1,
       });
-      await this.executeCommittedEffect("system:recovery", next, null);
+      const echoProjectId = this.resolveProjectForEffect(next);
+      await this.executeCommittedEffect("system:recovery", next, echoProjectId, {
+        countAutoFollowUp: next.actionId === null,
+      });
       recovered += 1;
     }
     return recovered;
+  }
+
+  private resolveProjectForEffect(effect: EffectRecord): EchoProjectId | null {
+    if (effect.actionId) {
+      const action = this.store.getAction(effect.actionId);
+      if (action?.echoProjectId) return action.echoProjectId;
+    }
+    if (effect.wakeId) {
+      const wake = this.store.getWake(effect.wakeId);
+      if (wake?.echoProjectId) return wake.echoProjectId;
+    }
+    if ("projectId" in effect.payload && effect.payload.projectId) {
+      const byMember = this.store.findEchoProjectForMember(
+        effect.payload.environmentId,
+        effect.payload.projectId,
+      );
+      if (byMember) return byMember;
+    }
+    if ("threadId" in effect.payload && effect.payload.threadId) {
+      const managed = this.store.getManagedThread(
+        effect.payload.environmentId,
+        effect.payload.threadId,
+      );
+      if (managed?.echoProjectId) return managed.echoProjectId;
+    }
+    return null;
   }
 
   private async executeCommittedEffect(
     actor: string,
     effect: EffectRecord,
     echoProjectId: EchoProjectId | null,
+    options?: { readonly countAutoFollowUp?: boolean },
   ): Promise<{ readonly record: EffectRecord; readonly threadId?: ThreadId; readonly error?: string }> {
     try {
+      if (effect.payload.kind === "merge_pr") {
+        const pr = await this.gateway.readPullRequest(
+          effect.payload.environmentId,
+          effect.payload.projectId,
+          effect.payload.pullRequestNumber,
+        );
+        if (
+          pr !== null &&
+          pr.headSha.length > 0 &&
+          pr.headSha !== effect.payload.expectedHeadSha
+        ) {
+          throw new Error(
+            `Refused merge_pr: PR #${effect.payload.pullRequestNumber} headSha (${pr.headSha}) does not match expectedHeadSha (${effect.payload.expectedHeadSha}).`,
+          );
+        }
+      }
+
       const result = await this.gateway.executeEffect(effect.payload, effect.t3CommandId);
       const done = this.store.recordEffect(actor, {
         ...effect,
@@ -318,7 +458,7 @@ export class EffectExecutor {
             createdBy: "echo",
           });
         }
-      } else if (effect.payload.kind === "send_message") {
+      } else if (effect.payload.kind === "send_message" && options?.countAutoFollowUp !== false) {
         const managed = this.store.getManagedThread(
           effect.payload.environmentId,
           effect.payload.threadId,
@@ -357,6 +497,7 @@ export class EffectExecutor {
     managedThread: GateFacts["managedThread"];
     reviewClean?: boolean;
     ciGreen?: boolean;
+    headShaMatches?: boolean;
   } {
     const wakeBudget = this.budgets.checkWakeBudget(echoProjectId, policy);
     let budgetsRemaining = wakeBudget.ok;

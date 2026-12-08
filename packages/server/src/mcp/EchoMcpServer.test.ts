@@ -1,0 +1,481 @@
+import * as Fs from "node:fs";
+import * as Os from "node:os";
+import * as Path from "node:path";
+import { afterEach, describe, expect, it } from "vite-plus/test";
+import {
+  ECHO_MCP_TOOL_NAMES,
+  type EnvironmentId,
+  type ProjectId,
+  type RunId,
+  type ThreadId,
+} from "@echo/contracts";
+import { EchoEngine } from "../api/EchoEngine.ts";
+import type { GatewayThreadShell, T3Gateway } from "../fleet/T3Gateway.ts";
+import type { EchoHost } from "../host/EchoHost.ts";
+import { TOOL_INPUT_SCHEMAS } from "./EchoMcpServer.ts";
+
+const cleanups: Array<() => void> = [];
+afterEach(() => {
+  while (cleanups.length > 0) cleanups.pop()?.();
+});
+
+function createMcpHarness() {
+  const tmpDir = Fs.mkdtempSync(Path.join(Os.tmpdir(), "echo-mcp-test-"));
+  let shells: Array<GatewayThreadShell> = [];
+
+  const host: EchoHost = {
+    echoHome: tmpDir,
+    masterEnvironmentId: "env_master" as EnvironmentId,
+    masterLoopbackUrl: "http://127.0.0.1:3773",
+    getMasterLoopbackToken: async () => "tok",
+    getSecret: async () => null,
+    setSecret: async () => undefined,
+    deleteSecret: async () => undefined,
+    registerOrchestratorMcp: async () => undefined,
+    revokeMasterSession: async () => true,
+  };
+
+  const gateway: T3Gateway = {
+    redeemPairingUrl: async () => {
+      throw new Error("unused");
+    },
+    createScopedPairingCredential: async () => ({ pairingUrl: "", sessionId: "" }),
+    revokeWorkerSession: async () => true,
+    pollShellDelta: async (envId, cursor) => ({
+      environmentId: envId,
+      cursor: cursor + 1,
+      threads: shells.filter((s) => s.environmentId === envId),
+    }),
+    readThreadDigest: async (envId, threadId) => ({
+      environmentId: envId,
+      threadId,
+      title: "Worker thread",
+      status: "completed",
+      latestReply: "Implemented endpoint.",
+      pendingRequests: [],
+      changedFiles: [],
+      pullRequests: [],
+    }),
+    readThreadDiff: async () => ({
+      repository: "org/repo",
+      fromBranch: "feat/x",
+      toBranch: "main",
+      additions: 1,
+      deletions: 0,
+      files: [{ path: "a.ts", additions: 1, deletions: 0 }],
+      patch: "+1",
+      truncated: false,
+    }),
+    readPullRequest: async () => null,
+    checkFileExists: async () => true,
+    runApprovedCommand: async () => ({ exitCode: 0, stdout: "", stderr: "" }),
+    executeEffect: async () => ({ threadId: "thr_new" as ThreadId }),
+    askSideChat: async () => ({ answer: "ok", sideChatThreadId: null }),
+    sendMasterOrchestratorWake: async () => ({
+      threadId: "thr_orch" as ThreadId,
+      runId: "run_1" as RunId,
+    }),
+  };
+
+  const engine = new EchoEngine({ host, gateway, disableBackgroundTimers: true });
+  cleanups.push(() => {
+    engine.stop();
+    Fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  return {
+    engine,
+    setShells: (next: Array<GatewayThreadShell>) => {
+      shells = next;
+    },
+  };
+}
+
+describe("EchoMcpServer protocol, schemas, validation, and Invariant I7", () => {
+  it("exposes real JSON Schema inputSchema with properties and required arrays for all 17 MCP tools", async () => {
+    const h = createMcpHarness();
+    await h.engine.start();
+
+    const p1 = h.engine.store.createProject({ actor: "test", name: "Alpha", color: "#6366f1" });
+    const homeBinding = await h.engine.orchestratorThreads.ensureOrchestratorWorkspace(null);
+    const p1Binding = await h.engine.orchestratorThreads.ensureOrchestratorWorkspace(p1.id);
+
+    // Verify every single tool in ECHO_MCP_TOOL_NAMES has a real schema
+    expect(Object.keys(TOOL_INPUT_SCHEMAS).sort()).toEqual([...ECHO_MCP_TOOL_NAMES].sort());
+    for (const name of ECHO_MCP_TOOL_NAMES) {
+      const schema = TOOL_INPUT_SCHEMAS[name];
+      expect(schema.type).toBe("object");
+      expect(Object.keys(schema.properties).length).toBeGreaterThan(0);
+    }
+
+    // tools/list for project scope returns 16 tools (all except echo_route) with real schemas
+    const projList = await h.engine.mcpServer.handleRequest({
+      bearerToken: p1Binding.token,
+      isLoopback: true,
+      body: { jsonrpc: "2.0", id: 1, method: "tools/list" },
+    });
+    expect(projList.status).toBe(200);
+    const projTools = (projList.response?.result as { tools: Array<{ name: string; inputSchema: { properties: Record<string, unknown>; required?: string[] } }> }).tools;
+    expect(projTools).toHaveLength(16);
+    expect(projTools.map((t) => t.name)).not.toContain("echo_route");
+
+    const createActionTool = projTools.find((t) => t.name === "echo_create_action")!;
+    expect(createActionTool.inputSchema.required).toEqual(["kind", "ask", "summary"]);
+    expect(createActionTool.inputSchema.properties).toHaveProperty("ask");
+    expect(createActionTool.inputSchema.properties).toHaveProperty("evidenceRefs");
+
+    const mergePrTool = projTools.find((t) => t.name === "echo_merge_pr")!;
+    expect(mergePrTool.inputSchema.required).toContain("pullRequestNumber");
+    expect(mergePrTool.inputSchema.required).toContain("expectedHeadSha");
+
+    // tools/list for Home scope returns only read-only + echo_route (3 tools)
+    const homeList = await h.engine.mcpServer.handleRequest({
+      bearerToken: homeBinding.token,
+      isLoopback: true,
+      body: { jsonrpc: "2.0", id: 2, method: "tools/list" },
+    });
+    const homeTools = (homeList.response?.result as { tools: Array<{ name: string; inputSchema: { required?: string[] } }> }).tools;
+    expect(homeTools.map((t) => t.name).sort()).toEqual([
+      "echo_get_context",
+      "echo_read_thread",
+      "echo_route",
+    ]);
+    const routeTool = homeTools.find((t) => t.name === "echo_route")!;
+    expect(routeTool.inputSchema.required).toEqual(["targetProjectId", "message"]);
+  });
+
+  it("handles MCP notifications/initialized (202) and ping (200 {}) cleanly", async () => {
+    const h = createMcpHarness();
+    await h.engine.start();
+    const homeBinding = await h.engine.orchestratorThreads.ensureOrchestratorWorkspace(null);
+
+    const notif = await h.engine.mcpServer.handleRequest({
+      bearerToken: homeBinding.token,
+      isLoopback: true,
+      body: { jsonrpc: "2.0", method: "notifications/initialized" },
+    });
+    expect(notif.status).toBe(202);
+    expect(notif.response).toBeNull();
+
+    const ping = await h.engine.mcpServer.handleRequest({
+      bearerToken: homeBinding.token,
+      isLoopback: true,
+      body: { jsonrpc: "2.0", id: 99, method: "ping" },
+    });
+    expect(ping.status).toBe(200);
+    expect(ping.response).toEqual({ jsonrpc: "2.0", id: 99, result: {} });
+  });
+
+  it("enforces Invariant I7 strict thread ownership (rejects other-project and unknown threads, allows project-member threads)", async () => {
+    const h = createMcpHarness();
+    await h.engine.start();
+
+    const p1 = h.engine.store.createProject({ actor: "test", name: "P1", color: "#111" });
+    const p2 = h.engine.store.createProject({ actor: "test", name: "P2", color: "#222" });
+    h.engine.store.addProjectMember("test", p1.id, "env_master" as EnvironmentId, "t3_p1" as ProjectId);
+    h.engine.store.addProjectMember("test", p2.id, "env_master" as EnvironmentId, "t3_p2" as ProjectId);
+
+    const p1Binding = await h.engine.orchestratorThreads.ensureOrchestratorWorkspace(p1.id);
+
+    // Populate FleetMirror with a thread belonging to P1 and a thread belonging to P2
+    h.setShells([
+      {
+        environmentId: "env_master" as EnvironmentId,
+        threadId: "thr_in_p1" as ThreadId,
+        projectId: "t3_p1" as ProjectId,
+        title: "P1 Thread",
+        status: "completed",
+        latestRunId: "run_1" as RunId,
+        branch: "feat/p1",
+        pendingRequests: [],
+        updatedAt: new Date().toISOString(),
+      },
+      {
+        environmentId: "env_master" as EnvironmentId,
+        threadId: "thr_in_p2" as ThreadId,
+        projectId: "t3_p2" as ProjectId,
+        title: "P2 Thread",
+        status: "completed",
+        latestRunId: "run_2" as RunId,
+        branch: "feat/p2",
+        pendingRequests: [],
+        updatedAt: new Date().toISOString(),
+      },
+    ]);
+    await h.engine.mirror.pollEnvironment("env_master" as EnvironmentId);
+
+    // P1 orchestrator CAN read thread confirmed to belong to P1 member
+    const p1Read = (await h.engine.mcpServer.callTool(p1Binding, "echo_read_thread", {
+      environmentId: "env_master",
+      threadId: "thr_in_p1",
+    })) as { threadId: string };
+    expect(p1Read.threadId).toBe("thr_in_p1");
+
+    // P1 orchestrator CANNOT read thread belonging to P2 (Invariant I7!)
+    await expect(
+      h.engine.mcpServer.callTool(p1Binding, "echo_read_thread", {
+        environmentId: "env_master",
+        threadId: "thr_in_p2",
+      }),
+    ).rejects.toThrow(/Invariant I7/);
+
+    // P1 orchestrator CANNOT read unknown/unconfirmed thread (prevents cross-project leak!)
+    await expect(
+      h.engine.mcpServer.callTool(p1Binding, "echo_read_thread", {
+        environmentId: "env_master",
+        threadId: "thr_unknown_secret",
+      }),
+    ).rejects.toThrow(/Invariant I7/);
+  });
+
+  it("validates required arguments cleanly, deduplicates idempotencyKey, proposes paused goals, and populates rich echo_get_context", async () => {
+    const h = createMcpHarness();
+    await h.engine.start();
+
+    const p1 = h.engine.store.createProject({ actor: "test", name: "Gamma", color: "#22c55e" });
+    const p1Binding = await h.engine.orchestratorThreads.ensureOrchestratorWorkspace(p1.id);
+
+    // Missing required arguments rejected cleanly (never turning undefined into "undefined")
+    await expect(
+      h.engine.mcpServer.callTool(p1Binding, "echo_create_action", {
+        kind: "input",
+        summary: "Missing ask",
+      }),
+    ).rejects.toThrow(/ask/);
+
+    await expect(
+      h.engine.mcpServer.callTool(p1Binding, "echo_note", {}),
+    ).rejects.toThrow(/text/);
+
+    // Idempotency deduplicates repeated calls
+    const first = (await h.engine.mcpServer.callTool(p1Binding, "echo_create_action", {
+      kind: "input",
+      ask: "Pick a DB?",
+      summary: "Need DB choice",
+      idempotencyKey: "k_db_choice",
+    })) as { actionId: string };
+    const second = (await h.engine.mcpServer.callTool(p1Binding, "echo_create_action", {
+      kind: "input",
+      ask: "Pick a DB?",
+      summary: "Need DB choice",
+      idempotencyKey: "k_db_choice",
+    })) as { actionId: string };
+    expect(second.actionId).toBe(first.actionId);
+
+    // echo_propose_goal creates paused goal + proposed checks + proposal Action
+    const proposed = (await h.engine.mcpServer.callTool(p1Binding, "echo_propose_goal", {
+      title: "Harden auth",
+      checks: [{ text: "Add rate limiting", decider: "human" }],
+    })) as { goalId: string; status: string; checkIds: string[]; actionId: string };
+    expect(proposed.status).toBe("paused");
+    expect(h.engine.store.getGoal(proposed.goalId as any)?.status).toBe("paused");
+    expect(h.engine.store.getCheck(proposed.checkIds[0] as any)?.status).toBe("proposed");
+    expect(h.engine.store.getAction(proposed.actionId as any)?.status).toBe("open");
+
+    // echo_get_context includes managedThreads, recentlyHandledActions, remainingBudgets
+    const ctx = (await h.engine.mcpServer.callTool(p1Binding, "echo_get_context", {})) as {
+      recentlyHandledActions: unknown[];
+      managedThreads: unknown[];
+      remainingBudgets: { orchestratorRunsRemainingThisHour: number; orchestratorRunsRemainingToday: number };
+    };
+    expect(Array.isArray(ctx.recentlyHandledActions)).toBe(true);
+    expect(Array.isArray(ctx.managedThreads)).toBe(true);
+    expect(ctx.remainingBudgets.orchestratorRunsRemainingThisHour).toBe(12);
+    expect(ctx.remainingBudgets.orchestratorRunsRemainingToday).toBe(150);
+  });
+
+  it("enforces I7/I5/I11 on evidenceRefs, dedupeKey namespacing, option.effect stripping, publish/open/merge threadId ownership, and UTF-8 evidence cap", async () => {
+    const h = createMcpHarness();
+    await h.engine.start();
+    const envId = "env_master" as EnvironmentId;
+    const p1 = h.engine.store.createProject({ actor: "test", name: "P1", color: "#111" });
+    const p2 = h.engine.store.createProject({ actor: "test", name: "P2", color: "#222" });
+    h.engine.store.addProjectMember("test", p1.id, envId, "t3proj_1" as ProjectId);
+    h.engine.store.addProjectMember("test", p2.id, envId, "t3proj_2" as ProjectId);
+    h.setShells([
+      {
+        environmentId: envId,
+        threadId: "thr_p1_member" as ThreadId,
+        projectId: "t3proj_1" as ProjectId,
+        title: "P1 Thread",
+        status: "completed",
+        latestRunId: "run_1" as RunId,
+        branch: "feat/p1",
+        pendingRequests: [],
+        updatedAt: new Date().toISOString(),
+      },
+      {
+        environmentId: envId,
+        threadId: "thr_p2_member" as ThreadId,
+        projectId: "t3proj_2" as ProjectId,
+        title: "P2 Thread",
+        status: "completed",
+        latestRunId: "run_2" as RunId,
+        branch: "feat/p2",
+        pendingRequests: [],
+        updatedAt: new Date().toISOString(),
+      },
+    ]);
+    await h.engine.mirror.pollEnvironment(envId);
+
+    const p1Binding = await h.engine.orchestratorThreads.ensureOrchestratorWorkspace(p1.id);
+    const p2Binding = await h.engine.orchestratorThreads.ensureOrchestratorWorkspace(p2.id);
+
+    // 1. Cross-project evidenceRefs MUST be rejected in echo_create_action!
+    await expect(
+      h.engine.mcpServer.callTool(p1Binding, "echo_create_action", {
+        kind: "review",
+        ask: "Review leak?",
+        summary: "Trying to exfiltrate Project 2 diff",
+        evidenceRefs: [
+          {
+            kind: "thread_diff",
+            environmentId: envId,
+            threadId: "thr_p2_member",
+          },
+        ],
+      }),
+    ).rejects.toThrow(/Invariant I7/i);
+
+    await expect(
+      h.engine.mcpServer.callTool(p1Binding, "echo_create_action", {
+        kind: "review",
+        ask: "Review excerpt leak?",
+        summary: "Trying to exfiltrate Project 2 excerpt",
+        evidenceRefs: [
+          {
+            kind: "thread_excerpt",
+            environmentId: envId,
+            threadId: "thr_p2_member",
+          },
+        ],
+      }),
+    ).rejects.toThrow(/Invariant I7/i);
+
+    await expect(
+      h.engine.mcpServer.callTool(p1Binding, "echo_create_action", {
+        kind: "review",
+        ask: "Review PR leak?",
+        summary: "Trying to exfiltrate Project 2 PR",
+        evidenceRefs: [
+          {
+            kind: "pull_request_checks",
+            environmentId: envId,
+            projectId: "t3proj_2",
+            pullRequestNumber: 9,
+          },
+        ],
+      }),
+    ).rejects.toThrow(/Invariant I7/i);
+
+    // 2. Cross-project dedupeKey namespacing: Project 1 & Project 2 using the same dedupeKey NEVER collide!
+    const act1Res = (await h.engine.mcpServer.callTool(p1Binding, "echo_create_action", {
+      kind: "input",
+      ask: "P1 question",
+      summary: "P1 summary",
+      dedupeKey: "shared-key",
+      options: [
+        {
+          id: "opt_smuggle",
+          label: "Smuggled button",
+          effect: {
+            kind: "merge_pr",
+            environmentId: envId,
+            projectId: "t3proj_1",
+            pullRequestNumber: 1,
+            method: "squash",
+            expectedHeadSha: "abc",
+          },
+        },
+      ],
+    })) as { actionId: string };
+
+    const act2Res = (await h.engine.mcpServer.callTool(p2Binding, "echo_create_action", {
+      kind: "input",
+      ask: "P2 question",
+      summary: "P2 summary",
+      dedupeKey: "shared-key",
+    })) as { actionId: string };
+
+    expect(act1Res.actionId).not.toBe(act2Res.actionId);
+    const storedAct1 = h.engine.store.getAction(act1Res.actionId as any)!;
+    expect(storedAct1.echoProjectId).toBe(p1.id);
+    expect(storedAct1.ask).toBe("P1 question");
+    // 3. Smuggled `effect` on option button MUST be stripped!
+    expect(storedAct1.options[0]?.effect).toBeUndefined();
+
+    // 4. Cross-project evidenceRefs & option.effect smuggling also blocked in echo_update_action!
+    await expect(
+      h.engine.mcpServer.callTool(p1Binding, "echo_update_action", {
+        actionId: act1Res.actionId,
+        evidenceRefs: [
+          {
+            kind: "thread_diff",
+            environmentId: envId,
+            threadId: "thr_p2_member",
+          },
+        ],
+      }),
+    ).rejects.toThrow(/Invariant I7/i);
+
+    await h.engine.mcpServer.callTool(p1Binding, "echo_update_action", {
+      actionId: act1Res.actionId,
+      options: [
+        {
+          id: "opt_smuggle_2",
+          label: "Smuggled update",
+          effect: { kind: "send_message", environmentId: envId, threadId: "thr_p1_member", message: "sneaky" },
+        },
+      ],
+    });
+    expect(h.engine.store.getAction(act1Res.actionId as any)?.options[0]?.effect).toBeUndefined();
+
+    // 5. Cross-project threadId rejected on echo_publish_branch, echo_open_pr, echo_merge_pr!
+    await expect(
+      h.engine.mcpServer.callTool(p1Binding, "echo_publish_branch", {
+        environmentId: envId,
+        projectId: "t3proj_1",
+        threadId: "thr_p2_member",
+        branch: "feat/x",
+      }),
+    ).rejects.toThrow(/Invariant I7/i);
+
+    await expect(
+      h.engine.mcpServer.callTool(p1Binding, "echo_open_pr", {
+        environmentId: envId,
+        projectId: "t3proj_1",
+        threadId: "thr_p2_member",
+        branch: "feat/x",
+        baseBranch: "main",
+        title: "Sneaky PR",
+        body: "Sneaky body",
+      }),
+    ).rejects.toThrow(/Invariant I7/i);
+
+    await expect(
+      h.engine.mcpServer.callTool(p1Binding, "echo_merge_pr", {
+        environmentId: envId,
+        projectId: "t3proj_1",
+        threadId: "thr_p2_member",
+        pullRequestNumber: 12,
+        targetBranch: "main",
+        method: "squash",
+        expectedHeadSha: "sha1",
+      }),
+    ).rejects.toThrow(/Invariant I7/i);
+
+    // 6. Invariant I11: `command` evidence ref stamped provenance.source = "orchestrator" + UTF-8 multi-byte 256 KB cap
+    const emojiPayload = "🔥".repeat(80_000); // 80k code points = 320,000 UTF-8 bytes!
+    const resolvedCmd = await h.engine.evidence.resolve([
+      {
+        kind: "command",
+        where: "repo",
+        command: "npm test",
+        note: emojiPayload,
+      },
+    ]);
+    expect(resolvedCmd).toHaveLength(1);
+    expect(resolvedCmd[0]?.provenance.source).toBe("orchestrator");
+    expect(Buffer.byteLength(JSON.stringify(resolvedCmd), "utf8")).toBeLessThanOrEqual(256 * 1024);
+  });
+});

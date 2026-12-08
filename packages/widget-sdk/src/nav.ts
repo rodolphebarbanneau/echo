@@ -1,9 +1,11 @@
 import type {
   ActionId,
   EchoProjectId,
+  EnvironmentId,
   GoalId,
   SafeHttpUrl,
   ScopedThreadRef,
+  ThreadId,
   WidgetNavAction,
 } from "@echo/contracts";
 
@@ -15,10 +17,36 @@ function assertSafeHttpUrl(url: string): SafeHttpUrl {
   return url as SafeHttpUrl;
 }
 
-export const nav = {
-  openThread(threadRef: ScopedThreadRef): WidgetNavAction {
-    return { kind: "open_thread", threadRef };
-  },
+export interface WidgetNavHelpers {
+  openThread(threadRef: ScopedThreadRef): WidgetNavAction;
+  openThread(environmentId: EnvironmentId, threadId: ThreadId): WidgetNavAction;
+  openAction(actionId: ActionId): WidgetNavAction;
+  openGoal(echoProjectId: EchoProjectId, goalId: GoalId): WidgetNavAction;
+  openUrl(url: string): WidgetNavAction;
+  refresh(): WidgetNavAction;
+  askOrchestrator(prompt: string): WidgetNavAction;
+}
+
+function openThread(threadRef: ScopedThreadRef): WidgetNavAction;
+function openThread(environmentId: EnvironmentId, threadId: ThreadId): WidgetNavAction;
+function openThread(
+  threadRefOrEnvId: ScopedThreadRef | EnvironmentId,
+  maybeThreadId?: ThreadId,
+): WidgetNavAction {
+  if (typeof threadRefOrEnvId === "string") {
+    if (!maybeThreadId) {
+      throw new Error("nav.openThread(environmentId, threadId) requires threadId");
+    }
+    return {
+      kind: "open_thread",
+      threadRef: { environmentId: threadRefOrEnvId, threadId: maybeThreadId },
+    };
+  }
+  return { kind: "open_thread", threadRef: threadRefOrEnvId };
+}
+
+export const nav: WidgetNavHelpers = Object.freeze({
+  openThread,
   openAction(actionId: ActionId): WidgetNavAction {
     return { kind: "open_action", actionId };
   },
@@ -38,4 +66,4 @@ export const nav = {
     }
     return { kind: "ask_orchestrator", prompt: trimmed };
   },
-} as const;
+});

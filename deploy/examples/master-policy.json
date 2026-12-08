@@ -8,14 +8,14 @@
   "protectedBranches": ["main", "master", "release/*"],
   "threadRuntimeMode": "auto",
   "orchestratorProfile": {
-    "provider": "claude",
+    "provider": "claudeAgent",
     "model": "claude-sonnet-4-6",
     "effort": "medium"
   },
   "budgets": {
     "orchestratorRunsPerHour": 12,
     "orchestratorRunsPerDay": 150,
-    "autoFollowUpsWithoutProgress": 3,
-    "toolCallsPerWake": 40
+    "maxAutoFollowUpsWithoutProgress": 3,
+    "maxToolCallsPerRun": 40
   }
 }

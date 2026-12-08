@@ -1,7 +1,13 @@
 import type { Action, ActionId, ActionKind, IsoDateTime } from "@echo/contracts";
 
 export interface SnoozePreset {
-  readonly id: "30m" | "2h" | "tomorrow_morning" | "next_week";
+  readonly id:
+    | "30m"
+    | "2h"
+    | "this_evening"
+    | "tomorrow_morning"
+    | "next_week"
+    | "before_due";
   readonly label: string;
   readonly timeLabel: string;
   readonly toastLabel: string;
@@ -16,13 +22,12 @@ export interface EchoShortcutItem {
 
 export const ECHO_SHORTCUT_ITEMS: ReadonlyArray<EchoShortcutItem> = [
   { keys: ["J", "K"], label: "Next / previous open Action", group: "Triage" },
-  { keys: ["1", "2", "3"], label: "Pick option 1, 2, or 3", group: "Triage" },
+  { keys: ["1–9"], label: "Pick an option", group: "Triage" },
   { keys: ["Enter"], label: "Confirm recommended option", group: "Triage" },
   { keys: ["R"], label: "Reply in your own words", group: "Triage" },
-  { keys: ["A"], label: "Ask before answering (side chat)", group: "Triage" },
-  { keys: ["S"], label: "Snooze Action", group: "Triage" },
-  { keys: ["E"], label: "Toggle evidence blocks", group: "Triage" },
-  { keys: ["O"], label: "Open raw thread in T3 Code", group: "Navigate" },
+  { keys: ["A"], label: "Ask before answering", group: "Triage" },
+  { keys: ["E"], label: "Snooze Action", group: "Triage" },
+  { keys: ["O"], label: "Open thread", group: "Navigate" },
   { keys: ["B"], label: "Open board", group: "Navigate" },
   { keys: ["C"], label: "Toggle Echo conversation", group: "Navigate" },
   { keys: ["?"], label: "Show keyboard shortcuts", group: "Navigate" },
@@ -79,23 +84,38 @@ function formatClock24(date: Date): string {
   return `${hh}:${mm}`;
 }
 
-export function buildSnoozePresets(now = new Date()): ReadonlyArray<SnoozePreset> {
+function formatCompactDayTime(target: Date, now: Date): string {
+  const time = formatClock24(target);
+  const sameDay =
+    target.getFullYear() === now.getFullYear() &&
+    target.getMonth() === now.getMonth() &&
+    target.getDate() === now.getDate();
+  if (sameDay) return `Today ${time}`;
+
+  const tomorrow = new Date(now);
+  tomorrow.setDate(tomorrow.getDate() + 1);
+  const isTomorrow =
+    target.getFullYear() === tomorrow.getFullYear() &&
+    target.getMonth() === tomorrow.getMonth() &&
+    target.getDate() === tomorrow.getDate();
+  if (isTomorrow) return `Tomorrow ${time}`;
+
+  const dayStr = target.toLocaleDateString(undefined, {
+    weekday: "short",
+    month: "short",
+    day: "numeric",
+  });
+  return `${dayStr} · ${time}`;
+}
+
+export function buildSnoozePresets(
+  now = new Date(),
+  options?: { readonly dueAt?: IsoDateTime | null | undefined },
+): ReadonlyArray<SnoozePreset> {
   const in30m = new Date(now.getTime() + 30 * 60 * 1000);
   const in2h = new Date(now.getTime() + 2 * 60 * 60 * 1000);
 
-  const tomorrowMorning = new Date(now);
-  tomorrowMorning.setDate(tomorrowMorning.getDate() + 1);
-  tomorrowMorning.setHours(9, 0, 0, 0);
-
-  const nextMonday = new Date(now);
-  const daysUntilNextMonday = ((8 - nextMonday.getDay()) % 7) || 7;
-  nextMonday.setDate(nextMonday.getDate() + daysUntilNextMonday);
-  nextMonday.setHours(9, 0, 0, 0);
-
-  const weekdayShort = nextMonday.toLocaleDateString(undefined, { weekday: "short" });
-  const dateShort = nextMonday.toLocaleDateString(undefined, { month: "short", day: "numeric" });
-
-  return [
+  const presets: Array<SnoozePreset> = [
     {
       id: "30m",
       label: "In 30 minutes",
@@ -110,24 +130,75 @@ export function buildSnoozePresets(now = new Date()): ReadonlyArray<SnoozePreset
       toastLabel: `until ${formatClock24(in2h)}`,
       snoozedUntil: in2h.toISOString() as IsoDateTime,
     },
-    {
-      id: "tomorrow_morning",
-      label: "Tomorrow morning",
-      timeLabel: "09:00",
-      toastLabel: "until tomorrow at 09:00",
-      snoozedUntil: tomorrowMorning.toISOString() as IsoDateTime,
-    },
-    {
-      id: "next_week",
-      label: "Next week",
-      timeLabel: `${weekdayShort}, ${dateShort} · 09:00`,
-      toastLabel: `until ${weekdayShort} ${dateShort} at 09:00`,
-      snoozedUntil: nextMonday.toISOString() as IsoDateTime,
-    },
   ];
+
+  if (now.getHours() < 18) {
+    const thisEvening = new Date(now);
+    thisEvening.setHours(18, 0, 0, 0);
+    if (thisEvening.getTime() > now.getTime()) {
+      presets.push({
+        id: "this_evening",
+        label: "This evening",
+        timeLabel: "18:00",
+        toastLabel: "until 18:00",
+        snoozedUntil: thisEvening.toISOString() as IsoDateTime,
+      });
+    }
+  }
+
+  const tomorrowMorning = new Date(now);
+  tomorrowMorning.setDate(tomorrowMorning.getDate() + 1);
+  tomorrowMorning.setHours(9, 0, 0, 0);
+  presets.push({
+    id: "tomorrow_morning",
+    label: "Tomorrow morning",
+    timeLabel: "09:00",
+    toastLabel: "until tomorrow at 09:00",
+    snoozedUntil: tomorrowMorning.toISOString() as IsoDateTime,
+  });
+
+  const nextMonday = new Date(now);
+  const daysUntilNextMonday = (8 - nextMonday.getDay()) % 7 || 7;
+  nextMonday.setDate(nextMonday.getDate() + daysUntilNextMonday);
+  nextMonday.setHours(9, 0, 0, 0);
+
+  const weekdayShort = nextMonday.toLocaleDateString(undefined, { weekday: "short" });
+  const dateShort = nextMonday.toLocaleDateString(undefined, { month: "short", day: "numeric" });
+  presets.push({
+    id: "next_week",
+    label: "Next week",
+    timeLabel: `${weekdayShort}, ${dateShort} · 09:00`,
+    toastLabel: `until ${weekdayShort} ${dateShort} at 09:00`,
+    snoozedUntil: nextMonday.toISOString() as IsoDateTime,
+  });
+
+  if (options?.dueAt) {
+    const dueMs = Date.parse(options.dueAt);
+    if (!Number.isNaN(dueMs) && dueMs > now.getTime()) {
+      const twoHoursBefore = dueMs - 2 * 60 * 60 * 1000;
+      const targetMs =
+        twoHoursBefore > now.getTime()
+          ? twoHoursBefore
+          : Math.min(dueMs - 60_000, now.getTime() + Math.floor((dueMs - now.getTime()) / 2));
+      const clampedMs = targetMs > now.getTime() ? targetMs : dueMs;
+      const targetDate = new Date(clampedMs);
+      presets.push({
+        id: "before_due",
+        label: "Before it is due",
+        timeLabel: formatCompactDayTime(targetDate, now),
+        toastLabel: "before it is due",
+        snoozedUntil: targetDate.toISOString() as IsoDateTime,
+      });
+    }
+  }
+
+  return presets;
 }
 
-export function formatSnoozedUntilLabel(iso: IsoDateTime | null | undefined, now = new Date()): string {
+export function formatSnoozedUntilLabel(
+  iso: IsoDateTime | null | undefined,
+  now = new Date(),
+): string {
   if (!iso) return "";
   const ts = Date.parse(iso);
   if (Number.isNaN(ts)) return "";
@@ -185,4 +256,110 @@ export function getNextActionAfterRemoval(
   if (remaining.length === 0) return null;
   const targetIndex = idx >= 0 ? Math.min(idx, remaining.length - 1) : 0;
   return remaining[targetIndex]?.id ?? null;
+}
+
+export interface FormattedResolvedAnswer {
+  readonly id: string;
+  readonly heading: string;
+  readonly answer: string;
+}
+
+/**
+ * Formats multi-step `resolution.answers` in step order using each step's heading
+ * and friendly confirm labels ("Confirmed" / "Declined").
+ */
+export function formatResolvedAnswers(action: Action): ReadonlyArray<FormattedResolvedAnswer> {
+  const answers = action.resolution?.answers;
+  if (!answers) return [];
+
+  const entries: Array<FormattedResolvedAnswer> = [];
+  const seen = new Set<string>();
+
+  for (const step of action.steps) {
+    const raw = answers[step.id];
+    if (raw === undefined) continue;
+    seen.add(step.id);
+    const trimmed = raw.trim();
+    const formatted =
+      step.kind === "confirm"
+        ? trimmed === "yes"
+          ? "Confirmed"
+          : trimmed === "no"
+            ? "Declined"
+            : trimmed
+        : trimmed;
+    entries.push({
+      id: step.id,
+      heading: step.heading,
+      answer: formatted,
+    });
+  }
+
+  for (const [key, raw] of Object.entries(answers)) {
+    if (seen.has(key)) continue;
+    entries.push({
+      id: key,
+      heading: key,
+      answer: raw.trim(),
+    });
+  }
+
+  return entries;
+}
+
+/**
+ * Truncates markdown excerpts without leaving unclosed fenced code blocks (` ``` ` or `~~~`).
+ */
+export function truncateMarkdownSafely(
+  markdown: string,
+  maxChars: number,
+): { readonly text: string; readonly truncated: boolean } {
+  if (markdown.length <= maxChars) {
+    return { text: markdown, truncated: false };
+  }
+
+  let cut = markdown.slice(0, maxChars);
+  const lastNewline = cut.lastIndexOf("\n");
+  if (lastNewline >= Math.floor(maxChars * 0.6)) {
+    cut = cut.slice(0, lastNewline);
+  }
+  cut = cut.trimEnd();
+
+  // Track open fenced code block state line by line
+  let openFenceChar: "`" | "~" | null = null;
+  let openFenceLen = 0;
+  let openFenceLineIndex = -1;
+  const lines = cut.split(/\r?\n/);
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]!;
+    const match = /^\s*(`{3,}|~{3,})(.*)$/.exec(line);
+    if (!match?.[1]) continue;
+    const fence = match[1];
+    const ch = fence[0] as "`" | "~";
+    const rest = (match[2] ?? "").trim();
+
+    if (openFenceChar === null) {
+      openFenceChar = ch;
+      openFenceLen = fence.length;
+      openFenceLineIndex = i;
+    } else if (ch === openFenceChar && fence.length >= openFenceLen && rest.length === 0) {
+      openFenceChar = null;
+      openFenceLen = 0;
+      openFenceLineIndex = -1;
+    }
+  }
+
+  if (openFenceChar !== null) {
+    const linesInsideFence = lines.length - 1 - openFenceLineIndex;
+    if (linesInsideFence <= 0) {
+      // Opening fence landed right at the truncation boundary — drop it cleanly
+      const beforeFence = lines.slice(0, openFenceLineIndex).join("\n").trimEnd();
+      return { text: beforeFence ? `${beforeFence}\n\n…` : "…", truncated: true };
+    }
+    const closingFence = openFenceChar.repeat(openFenceLen);
+    return { text: `${cut}\n${closingFence}\n\n…`, truncated: true };
+  }
+
+  return { text: `${cut}…`, truncated: true };
 }

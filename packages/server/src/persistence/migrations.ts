@@ -292,6 +292,17 @@ export const ECHO_MIGRATIONS: ReadonlyArray<EchoMigration> = [
       CREATE INDEX IF NOT EXISTS idx_fleet_event_unprocessed ON fleet_event(processed_at);
     `,
   },
+  {
+    version: 2,
+    name: "002_echo_meta",
+    sql: `
+      CREATE TABLE IF NOT EXISTS echo_meta (
+        key TEXT PRIMARY KEY,
+        value_json TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+    `,
+  },
 ];
 
 export const LATEST_SCHEMA_VERSION = ECHO_MIGRATIONS[ECHO_MIGRATIONS.length - 1]!.version;

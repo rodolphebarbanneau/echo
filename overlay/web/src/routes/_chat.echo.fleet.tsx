@@ -1,6 +1,9 @@
-import { createFileRoute } from "@tanstack/react-router";
-import { FleetView } from "../echo/fleet/FleetView";
+import { Navigate, createFileRoute } from "@tanstack/react-router";
 
 export const Route = createFileRoute("/_chat/echo/fleet")({
-  component: FleetView,
+  component: EchoFleetRedirectRoute,
 });
+
+function EchoFleetRedirectRoute() {
+  return <Navigate to="/settings/connections" replace />;
+}

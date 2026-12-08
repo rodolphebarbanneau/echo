@@ -1,4 +1,17 @@
-import type { AuthEnvironmentScope, EnvironmentId } from "@t3tools/contracts";
+import type {
+  AuthEnvironmentScope,
+  EnvironmentId,
+  ProjectId,
+  RunId,
+  ThreadId,
+} from "@t3tools/contracts";
+import type { EffectPayload } from "@echo/contracts";
+import type {
+  GatewayDiffSnapshot,
+  GatewayPullRequestState,
+  GatewayShellDelta,
+  GatewayThreadDigest,
+} from "../fleet/T3Gateway.ts";
 
 export interface EchoAuthenticatedUser {
   readonly sessionId: string;
@@ -14,6 +27,8 @@ export interface EchoHost {
   readonly echoHome: string;
   readonly masterEnvironmentId: EnvironmentId;
   readonly masterLoopbackUrl: string;
+  /** Real T3 Code server version read from ServerEnvironment descriptor / package metadata. */
+  readonly masterVersion?: string;
   readonly getMasterLoopbackToken: () => Promise<string>;
   readonly getSecret: (key: string) => Promise<string | null>;
   readonly setSecret: (key: string, value: string) => Promise<void>;
@@ -24,5 +39,69 @@ export interface EchoHost {
     readonly mcpUrl: string;
     readonly bearerToken: string;
   }) => Promise<void>;
-  readonly revokeMasterSession: (sessionId: string) => Promise<boolean>;
+  /** Issues a dedicated fresh Master pairing credential for an enrolled device (never reuses admin's own session). */
+  readonly issueMasterPairingCredential?: (input: {
+    readonly label: string;
+    readonly scopes: ReadonlyArray<AuthEnvironmentScope>;
+  }) => Promise<{ readonly pairingUrl: string; readonly sessionId: string }>;
+  readonly revokeMasterSession: (
+    sessionId: string,
+    options?: {
+      readonly matchLabels?: ReadonlyArray<string>;
+      readonly excludeSessionId?: string;
+    },
+  ) => Promise<boolean>;
+  /** In-process shell snapshot reader for the Master T3 Code server (including pending runtime request details). */
+  readonly pollMasterShellDelta?: (cursor: number) => Promise<GatewayShellDelta>;
+  /** In-process effect execution on Master via OrchestratorV2 / ThreadLaunchService / PullRequestService / GitWorkflowService. */
+  readonly executeMasterEffect?: (
+    effect: EffectPayload,
+    t3CommandId: string,
+  ) => Promise<{ readonly threadId?: ThreadId; readonly detail?: string }>;
+  /** Ensures a T3 project + thread exist on Master for an Echo orchestrator workspace. */
+  readonly ensureMasterOrchestratorThread?: (input: {
+    readonly workspacePath: string;
+    readonly title: string;
+    readonly existingThreadId: ThreadId | null;
+    readonly provider?: string;
+    readonly model?: string;
+    readonly effort?: string;
+  }) => Promise<{ readonly threadId: ThreadId; readonly projectId: ProjectId }>;
+  /** Dispatches `thread.model-selection.set` on an existing Master orchestrator thread. */
+  readonly setMasterOrchestratorModelSelection?: (input: {
+    readonly threadId: ThreadId;
+    readonly provider: string;
+    readonly model: string;
+    readonly effort?: string;
+  }) => Promise<void>;
+  /** Ensures the Master orchestrator thread exists and dispatches a turn prompt into it. */
+  readonly sendMasterOrchestratorMessage?: (input: {
+    readonly threadId: ThreadId | null;
+    readonly workspacePath: string;
+    readonly title: string;
+    readonly provider: string;
+    readonly model: string;
+    readonly effort?: string;
+    readonly prompt: string;
+  }) => Promise<{ readonly threadId: ThreadId; readonly runId: RunId | null }>;
+  /** In-process thread digest reader for Master. */
+  readonly readMasterThreadDigest?: (
+    threadId: ThreadId,
+    maxChars: number,
+  ) => Promise<GatewayThreadDigest>;
+  /** In-process thread diff reader for Master. */
+  readonly readMasterThreadDiff?: (
+    threadId: ThreadId,
+    runId?: RunId,
+  ) => Promise<GatewayDiffSnapshot>;
+  /** In-process pull request state reader for Master. */
+  readonly readMasterPullRequest?: (
+    projectId: ProjectId,
+    pullRequestNumber: number,
+  ) => Promise<GatewayPullRequestState | null>;
+  /** In-process workspace file existence check for Master. */
+  readonly checkMasterFileExists?: (
+    projectId: ProjectId,
+    relativePath: string,
+  ) => Promise<boolean>;
 }

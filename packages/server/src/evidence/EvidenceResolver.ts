@@ -6,11 +6,114 @@ import {
 import type { T3Gateway } from "../fleet/T3Gateway.ts";
 import { nowIso } from "../persistence/EchoStore.ts";
 
+function fitFieldToUtf8ByteBudget<T extends EvidenceBlock>(
+  block: T,
+  field: "patch" | "markdown" | "note",
+  suffix: string,
+  maxBytes: number,
+  mutate: (text: string) => T,
+): T | null {
+  const source = (block as unknown as Record<string, string>)[field] ?? "";
+  const emptyCandidate = mutate(suffix);
+  if (Buffer.byteLength(JSON.stringify(emptyCandidate), "utf8") > maxBytes) {
+    return null;
+  }
+  let low = 0;
+  let high = source.length;
+  let best = emptyCandidate;
+  while (low <= high) {
+    const mid = (low + high) >>> 1;
+    // Avoid splitting a UTF-16 surrogate pair
+    const safeMid =
+      mid > 0 &&
+      mid < source.length &&
+      source.charCodeAt(mid - 1) >= 0xd800 &&
+      source.charCodeAt(mid - 1) <= 0xdbff
+        ? mid - 1
+        : mid;
+    const candidate = mutate(`${source.slice(0, safeMid)}${suffix}`);
+    if (Buffer.byteLength(JSON.stringify(candidate), "utf8") <= maxBytes) {
+      best = candidate;
+      low = mid + 1;
+    } else {
+      high = mid - 1;
+    }
+  }
+  return best;
+}
+
+/**
+ * Enforces `MAX_ACTION_EVIDENCE_BYTES` over the exact UTF-8 serialized JSON byte length
+ * of an EvidenceBlock array (including brackets and commas).
+ */
+export function enforceEvidenceByteCap(
+  inputBlocks: ReadonlyArray<EvidenceBlock>,
+  maxBytes = MAX_ACTION_EVIDENCE_BYTES,
+): ReadonlyArray<EvidenceBlock> {
+  const blocks: Array<EvidenceBlock> = [];
+  // Account for JSON array framing `[]` = 2 bytes; each item after first adds 1 comma byte.
+  let usedBytes = 2;
+
+  for (const block of inputBlocks) {
+    const commaBytes = blocks.length > 0 ? 1 : 0;
+    const blockBytes = Buffer.byteLength(JSON.stringify(block), "utf8");
+    if (usedBytes + commaBytes + blockBytes <= maxBytes) {
+      blocks.push(block);
+      usedBytes += commaBytes + blockBytes;
+      continue;
+    }
+
+    const remainingBytes = maxBytes - usedBytes - commaBytes;
+    if (remainingBytes > 64) {
+      if (block.kind === "change") {
+        const fitted = fitFieldToUtf8ByteBudget(
+          block,
+          "patch",
+          "\n... [truncated to 256 KB evidence cap]",
+          remainingBytes,
+          (patch) => ({ ...block, patch, truncated: true }),
+        );
+        if (fitted) {
+          blocks.push(fitted);
+          usedBytes += commaBytes + Buffer.byteLength(JSON.stringify(fitted), "utf8");
+        }
+      } else if (block.kind === "excerpt" || block.kind === "note") {
+        const fitted = fitFieldToUtf8ByteBudget(
+          block,
+          "markdown",
+          "\n... [truncated]",
+          remainingBytes,
+          (markdown) => ({ ...block, markdown }),
+        );
+        if (fitted) {
+          blocks.push(fitted);
+          usedBytes += commaBytes + Buffer.byteLength(JSON.stringify(fitted), "utf8");
+        }
+      } else if (block.kind === "command" && typeof block.note === "string") {
+        const fitted = fitFieldToUtf8ByteBudget(
+          block,
+          "note",
+          "\n... [truncated]",
+          remainingBytes,
+          (note) => ({ ...block, note }),
+        );
+        if (fitted) {
+          blocks.push(fitted);
+          usedBytes += commaBytes + Buffer.byteLength(JSON.stringify(fitted), "utf8");
+        }
+      }
+    }
+    break;
+  }
+
+  return blocks;
+}
+
 /**
  * Resolves EvidenceReferences into concrete EvidenceBlocks (Spec 5.3, I11).
  * - Fetches diffs, PR checks, and thread excerpts directly from T3Gateway (never trusts LLM prose for raw evidence).
- * - Tags model-written blocks (`compare`, `plan`, `note`) with `provenance.source = "orchestrator"`.
- * - Enforces the 256 KB total serialized byte cap per Action.
+ * - Tags model-written blocks (`command`, `compare`, `plan`, `note`) with `provenance.source = "orchestrator"`.
+ * - Enforces the 256 KB total UTF-8 serialized byte cap per Action.
  */
 export class EvidenceResolver {
   private readonly gateway: T3Gateway;
@@ -20,42 +123,12 @@ export class EvidenceResolver {
   }
 
   async resolve(refs: ReadonlyArray<EvidenceReference>): Promise<ReadonlyArray<EvidenceBlock>> {
-    const blocks: Array<EvidenceBlock> = [];
-    let totalBytes = 0;
-
+    const resolved: Array<EvidenceBlock> = [];
     for (const ref of refs) {
       const block = await this.resolveOne(ref);
-      if (!block) continue;
-
-      const serialized = Buffer.byteLength(JSON.stringify(block), "utf8");
-      if (totalBytes + serialized <= MAX_ACTION_EVIDENCE_BYTES) {
-        blocks.push(block);
-        totalBytes += serialized;
-        continue;
-      }
-
-      // If a change or excerpt block overflows the cap, trim its payload to fit cleanly.
-      const remaining = MAX_ACTION_EVIDENCE_BYTES - totalBytes - 512;
-      if (remaining > 512) {
-        if (block.kind === "change") {
-          blocks.push({
-            ...block,
-            patch: `${block.patch.slice(0, remaining)}\n... [truncated to 256 KB evidence cap]`,
-            truncated: true,
-          });
-          totalBytes = MAX_ACTION_EVIDENCE_BYTES;
-        } else if (block.kind === "excerpt") {
-          blocks.push({
-            ...block,
-            markdown: `${block.markdown.slice(0, remaining)}\n... [truncated]`,
-          });
-          totalBytes = MAX_ACTION_EVIDENCE_BYTES;
-        }
-      }
-      break;
+      if (block) resolved.push(block);
     }
-
-    return blocks;
+    return enforceEvidenceByteCap(resolved, MAX_ACTION_EVIDENCE_BYTES);
   }
 
   private async resolveOne(ref: EvidenceReference): Promise<EvidenceBlock | null> {
@@ -132,13 +205,14 @@ export class EvidenceResolver {
       }
 
       case "command":
+        // Model-supplied command evidence references carry provenance.source = "orchestrator" (Invariant I11)
         return {
           kind: "command",
           where: ref.where,
           command: ref.command,
           ...(ref.note === undefined ? {} : { note: ref.note }),
           provenance: {
-            source: "t3_command",
+            source: "orchestrator",
             readAt: now,
           },
         };

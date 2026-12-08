@@ -1,19 +1,19 @@
-diff --git a/apps/web/src/components/ThreadRouteView.tsx b/apps/web/src/components/ThreadRouteView.tsx
---- a/apps/web/src/components/ThreadRouteView.tsx
-+++ b/apps/web/src/components/ThreadRouteView.tsx
-@@ -10,6 +10,7 @@ import { T, useMessages } from "gt-react";
- import { useEffect, useState } from "react";
- 
- import ChatView from "./ChatView";
+diff --git a/apps/web/src/components/ChatView.tsx b/apps/web/src/components/ChatView.tsx
+--- a/apps/web/src/components/ChatView.tsx
++++ b/apps/web/src/components/ChatView.tsx
+@@ -345,6 +345,7 @@ import { ProviderSubagentBar } from "./chat/ProviderSubagentBar";
+ import { getTriggerDisplayModelName } from "./chat/providerIconUtils";
+ import { resolveScrollToEndClearance } from "./composerFooterLayout";
+ import { ChatHeader } from "./chat/ChatHeader";
 +import { ThreadGoalStrip } from "../echo/goals/ThreadGoalStrip";
- import { BackgroundThreadContext, HiddenThreadContext } from "./chat/backgroundThread";
- import { Button } from "./ui/button";
- import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyTitle } from "./ui/empty";
-@@ -250,6 +251,7 @@ export function ThreadRouteView({
-       className="h-svh min-h-0 overflow-hidden overscroll-y-none md:h-dvh"
-       inert={background}
-     >
-+      {target.kind === "server" && !background ? <ThreadGoalStrip threadRef={target.threadRef} /> : null}
-       <BackgroundThreadContext value={background}>
-         <HiddenThreadContext value={background}>{view}</HiddenThreadContext>
-       </BackgroundThreadContext>
+ import { useSideChat } from "./chat/useSideChat";
+ import { sideThreadComposer, sideThreadKindOf } from "@t3tools/client-runtime/side-thread";
+ import { useOpenSurfaceInMainView } from "../hooks/useOpenSurfaceInMainView";
+@@ -3849,6 +3850,7 @@ function ChatView({
+             />
+           </header>
+         )}
++        {!embedded && isServerThread && activeThreadRef ? <ThreadGoalStrip threadRef={activeThreadRef} /> : null}
+ 
+         <div className="relative flex min-h-0 min-w-0 flex-1">
+           <ThreadFindCanvas

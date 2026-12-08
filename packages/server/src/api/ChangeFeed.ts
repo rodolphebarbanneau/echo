@@ -20,14 +20,28 @@ export class ChangeFeed {
       this.deltas.splice(0, this.deltas.length - MAX_RETAINED_DELTAS);
     }
     const event: EchoSyncEvent = { type: "delta", revision, changes };
-    for (const listener of this.listeners) {
-      listener(event);
+    for (const listener of [...this.listeners]) {
+      try {
+        listener(event);
+      } catch {
+        // Isolate failing/disconnected listeners so remaining subscribers still receive deltas.
+      }
     }
   }
 
-  getDeltasSince(since: number): ReadonlyArray<StoredDelta> | null {
-    if (this.deltas.length === 0) return [];
+  getDeltasSince(since: number, currentRevision?: number): ReadonlyArray<StoredDelta> | null {
+    if (this.deltas.length === 0) {
+      if (currentRevision !== undefined) {
+        return since === currentRevision ? [] : null;
+      }
+      return since === 0 ? [] : null;
+    }
     const oldest = this.deltas[0]!;
+    const latest = this.deltas[this.deltas.length - 1]!;
+    const effectiveRevision = currentRevision ?? latest.revision;
+    if (since > effectiveRevision) {
+      return null;
+    }
     if (since < oldest.revision - 1) {
       return null;
     }
@@ -39,12 +53,26 @@ export class ChangeFeed {
     getSnapshot: () => EchoSnapshot,
     listener: ChangeFeedListener,
   ): () => void {
-    const missed = since === undefined ? null : this.getDeltasSince(since);
-    if (missed === null) {
+    if (since === undefined) {
       listener({ type: "snapshot", snapshot: getSnapshot() });
+    } else if (this.deltas.length === 0) {
+      const snapshot = getSnapshot();
+      const missed = this.getDeltasSince(since, snapshot.revision);
+      if (missed === null) {
+        listener({ type: "snapshot", snapshot });
+      } else {
+        for (const delta of missed) {
+          listener({ type: "delta", revision: delta.revision, changes: delta.changes });
+        }
+      }
     } else {
-      for (const delta of missed) {
-        listener({ type: "delta", revision: delta.revision, changes: delta.changes });
+      const missed = this.getDeltasSince(since);
+      if (missed === null) {
+        listener({ type: "snapshot", snapshot: getSnapshot() });
+      } else {
+        for (const delta of missed) {
+          listener({ type: "delta", revision: delta.revision, changes: delta.changes });
+        }
       }
     }
     this.listeners.add(listener);

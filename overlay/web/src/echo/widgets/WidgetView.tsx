@@ -1,42 +1,53 @@
+import { selectBoardsForScope } from "@echo/client-runtime/state/boards";
+import { selectActiveProjects } from "@echo/client-runtime/state/projects";
 import { selectWidgetApproval } from "@echo/client-runtime/state/widgets";
 import {
   ECHO_RPC_METHODS,
   capabilitiesRequireApproval,
+  type Board,
   type BuiltinWidgetSlug,
-  type WidgetCapabilities,
+  type EchoProject,
+  type EchoProjectId,
   type WidgetCheckResult,
   type WidgetHistoryEntry,
+  type WidgetRecord,
   type WidgetSize,
   type WidgetSlug,
 } from "@echo/contracts";
 import { useNavigate } from "@tanstack/react-router";
 import {
+  AlertTriangleIcon,
   ArrowUpIcon,
+  BlocksIcon,
+  BookOpenIcon,
   CheckCircle2Icon,
+  CheckIcon,
+  ChevronDownIcon,
   ClockIcon,
   Code2Icon,
   Columns2Icon,
   CopyIcon,
-  DatabaseIcon,
-  DownloadIcon,
-  EyeIcon,
+  EyeOffIcon,
+  FileArchiveIcon,
+  FileJsonIcon,
   GitCommitHorizontalIcon,
-  HistoryIcon,
   LayoutGridIcon,
+  MessageSquareIcon,
+  MoreHorizontalIcon,
   PlayIcon,
+  PlusIcon,
   PuzzleIcon,
+  RefreshCwIcon,
   RotateCcwIcon,
   SaveIcon,
   ShieldAlertIcon,
   ShieldCheckIcon,
-  SparklesIcon,
+  Trash2Icon,
+  Undo2Icon,
 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState, type KeyboardEvent } from "react";
 import { useEcho } from "../EchoProvider";
-import {
-  WIDGET_SIZE_ORDER,
-  WIDGET_SIZE_SHORT,
-} from "../boards/BoardView.logic";
+import { WIDGET_SIZE_ORDER, WIDGET_SIZE_SHORT } from "../boards/BoardView.logic";
 import {
   BUILTIN_WIDGET_META,
   BUILTIN_WIDGET_TITLES,
@@ -53,16 +64,42 @@ import { useOrchestratorPanelStore } from "../stores/orchestratorPanelStore";
 import {
   Alert,
   AlertDescription,
+  AlertDialog,
+  AlertDialogClose,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogPopup,
+  AlertDialogTitle,
   AlertTitle,
   Badge,
   Button,
+  Collapsible,
+  CollapsiblePanel,
+  CollapsibleTrigger,
   Empty,
   EmptyDescription,
   EmptyHeader,
   EmptyTitle,
   Input,
+  Menu,
+  MenuItem,
+  MenuPopup,
+  MenuSeparator,
+  MenuTrigger,
+  Popover,
+  PopoverPopup,
+  PopoverTitle,
+  PopoverTrigger,
   ScrollArea,
+  Select,
+  SelectItem,
+  SelectPopup,
+  SelectTrigger,
+  SelectValue,
+  SettingsGroup,
   SidebarInset,
+  Skeleton,
   Spinner,
   Textarea,
   Toggle,
@@ -75,49 +112,16 @@ import {
   toastManager,
 } from "../t3";
 import { WidgetBlockRenderer } from "./WidgetBlockRenderer";
+import { extractCapabilityChips } from "./widgetCapabilities";
 
 type StudioTab = "preview" | "data" | "code" | "history";
 
-interface CapabilityChip {
-  readonly key: string;
-  readonly label: string;
-  readonly variant: "secondary" | "warning" | "error";
-}
-
-function extractCapabilityChips(caps: WidgetCapabilities | undefined): ReadonlyArray<CapabilityChip> {
-  if (!caps) return [];
-  const chips: Array<CapabilityChip> = [];
-  if (caps.t3Read) {
-    chips.push({ key: "t3Read", label: "t3Read", variant: "secondary" });
-  }
-  if (caps.echoRead) {
-    chips.push({ key: "echoRead", label: "echoRead", variant: "secondary" });
-  }
-  for (const url of caps.http ?? []) {
-    let host = url;
-    try {
-      host = new URL(url).host;
-    } catch {
-      // Keep original URL string
-    }
-    chips.push({ key: `http:${url}`, label: `http: ${host}`, variant: "warning" });
-  }
-  for (const mcp of caps.mcp ?? []) {
-    chips.push({
-      key: `mcp:${mcp.server}:${mcp.tool}`,
-      label: `mcp: ${mcp.server}.${mcp.tool}`,
-      variant: "warning",
-    });
-  }
-  for (const exec of caps.exec ?? []) {
-    chips.push({
-      key: `exec:${exec.command}`,
-      label: `exec: ${exec.command}`,
-      variant: "error",
-    });
-  }
-  return chips;
-}
+const STUDIO_TABS: ReadonlyArray<{ readonly id: StudioTab; readonly label: string }> = [
+  { id: "preview", label: "Preview" },
+  { id: "data", label: "Data" },
+  { id: "code", label: "Code" },
+  { id: "history", label: "History" },
+];
 
 function formatRefreshInterval(seconds: number): string {
   if (seconds < 60) return `Every ${seconds}s`;
@@ -127,101 +131,185 @@ function formatRefreshInterval(seconds: number): string {
   return `Every ${hrs}h`;
 }
 
-function previewStageSpanClass(size: WidgetSize): string {
+function previewWidthClass(size: WidgetSize): string {
   switch (size) {
     case "s":
-      return "col-span-12 @min-[620px]/studio-stage:col-span-6 @min-[1000px]/studio-stage:col-span-3";
+      return "max-w-[300px]";
     case "l":
-      return "col-span-12 @min-[800px]/studio-stage:col-span-6";
+      return "max-w-[520px]";
     case "xl":
-      return "col-span-12";
+      return "w-full";
   }
 }
 
+function splitPreviewWidthClass(size: WidgetSize): string {
+  switch (size) {
+    case "s":
+      return "max-w-[280px]";
+    case "l":
+      return "max-w-[460px]";
+    case "xl":
+      return "w-full";
+  }
+}
+
+function getActionableStatusBadge(
+  status: WidgetRecord["status"],
+): { readonly label: string; readonly variant: "warning" | "error" | "secondary" } | null {
+  switch (status) {
+    case "needs_approval":
+      return { label: "Needs approval", variant: "warning" };
+    case "invalid":
+      return { label: "Error", variant: "error" };
+    case "disabled":
+      return { label: "Disabled", variant: "secondary" };
+    case "ok":
+      return null;
+  }
+}
+
+function triggerFileDownload(blob: Blob, fileName: string): void {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = fileName;
+  a.click();
+  URL.revokeObjectURL(url);
+}
+
 /**
- * 4-Tab Widget Studio (`/echo/widgets/$slug`, Spec 8.3, 8.4).
- * Live preview across S / L / XL, snapshot Data JSON viewer, source Code editor with git commit
- * and Split Preview mode, Git History with one-click Restore, capability approval, and
- * docked "Describe a change..." prompt bar.
+ * Widget Studio & Info page (`/echo/widgets/$slug`).
+ * Strictly separates built-in panel info from the 4-tab custom Widget Studio.
+ * Keyed on `slug` so switching between widgets cleanly resets state.
  */
 export function WidgetView({ slug }: { readonly slug: WidgetSlug }) {
-  const { state, rpc, mutate, refreshSnapshot } = useEcho();
+  return <WidgetViewInner key={slug} slug={slug} />;
+}
+
+function WidgetViewInner({ slug }: { readonly slug: WidgetSlug }) {
+  const { state, rpc, mutate } = useEcho();
   const navigate = useNavigate();
 
   const [activeTab, setActiveTab] = useState<StudioTab>("preview");
   const [files, setFiles] = useState<Record<string, string>>({});
   const [savedFiles, setSavedFiles] = useState<Record<string, string>>({});
-  const [activeFile, setActiveFile] = useState("widget.tsx");
+  const [filesLoading, setFilesLoading] = useState(true);
+  const [activeFile, setActiveFile] = useState("index.ts");
   const [codeLayout, setCodeLayout] = useState<"editor" | "split">("editor");
+  const [sdkRefOpen, setSdkRefOpen] = useState(false);
   const [commitMessage, setCommitMessage] = useState("");
   const [history, setHistory] = useState<ReadonlyArray<WidgetHistoryEntry>>([]);
   const [checkResult, setCheckResult] = useState<WidgetCheckResult | null>(null);
-  const [previewSize, setPreviewSize] = useState<WidgetSize>("l");
+  const [previewSizeOverride, setPreviewSizeOverride] = useState<WidgetSize | null>(null);
+  const [previewProjectId, setPreviewProjectId] = useState<EchoProjectId | "home" | null>(null);
   const [changePrompt, setChangePrompt] = useState("");
   const [busy, setBusy] = useState(false);
-
-  const widget = [...state.widgets.values()].find((w) => w.slug === slug) ?? null;
-  const widgetSnapshot = widget
-    ? ([...state.widgetSnapshots.values()].find(
-        (s) => s.widgetId === widget.id && s.size === previewSize,
-      ) ??
-      [...state.widgetSnapshots.values()].find((s) => s.widgetId === widget.id) ??
-      null)
-    : null;
+  const [boardBusyId, setBoardBusyId] = useState<string | null>(null);
+  const [deleteDialogOpen, setDeleteDialogOpen] = useState(false);
+  const [deleting, setDeleting] = useState(false);
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  const loadedCustomSlugRef = useRef<string | null>(null);
 
   useEffect(() => {
+    const timer = window.setInterval(() => setNowMs(Date.now()), 30_000);
+    return () => window.clearInterval(timer);
+  }, []);
+
+  const widget = [...state.widgets.values()].find((w) => w.slug === slug) ?? null;
+  const isCustom = widget?.kind === "custom";
+  const activeProjects = selectActiveProjects(state);
+
+  // Strictly only read git files & history for custom widgets — never call on built-in slugs
+  useEffect(() => {
+    if (!widget || widget.kind !== "custom") return;
+    if (loadedCustomSlugRef.current === slug) return;
     let active = true;
     const load = async () => {
+      setFilesLoading(true);
       try {
         const [loadedFiles, loadedHistory] = await Promise.all([
           rpc<Record<string, string>>(ECHO_RPC_METHODS.widgetsReadFiles, { slug }),
           rpc<ReadonlyArray<WidgetHistoryEntry>>(ECHO_RPC_METHODS.widgetsListHistory, { slug }),
         ]);
         if (!active) return;
+        loadedCustomSlugRef.current = slug;
         setFiles(loadedFiles);
         setSavedFiles(loadedFiles);
         setHistory(loadedHistory);
         const preferred =
+          Object.keys(loadedFiles).find((k) => k === "index.ts" || k === "index.tsx") ??
           Object.keys(loadedFiles).find((k) => k === "widget.tsx" || k === "widget.ts") ??
-          Object.keys(loadedFiles).find((k) => k.startsWith("widget.")) ??
+          Object.keys(loadedFiles).find((k) => k.startsWith("index.") || k.startsWith("widget.")) ??
           Object.keys(loadedFiles)[0];
         if (preferred) setActiveFile(preferred);
-      } catch {
-        // Built-in widgets have no local git files
+      } catch (err) {
+        if (!active) return;
+        loadedCustomSlugRef.current = slug;
+        toastManager.add({
+          title: "Could not load widget source files",
+          description: err instanceof Error ? err.message : String(err),
+          type: "error",
+        });
+      } finally {
+        if (active) setFilesLoading(false);
       }
     };
     void load();
     return () => {
       active = false;
     };
-  }, [slug]);
+  }, [rpc, slug, widget]);
+
+  const renderBreadcrumb = (currentLabel: string) => (
+    <WorkspaceBreadcrumb ariaLabel="Widget path">
+      <WorkspaceBreadcrumbItem>
+        <button
+          type="button"
+          className="inline-flex cursor-pointer items-center gap-1.5 rounded-md px-1 py-0.5 text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+          onClick={() => void navigate({ to: "/echo/widgets" })}
+        >
+          <BlocksIcon className="size-3.5 shrink-0" />
+          <WorkspaceBreadcrumbText>Widgets</WorkspaceBreadcrumbText>
+        </button>
+      </WorkspaceBreadcrumbItem>
+      <WorkspaceBreadcrumbSeparator />
+      <WorkspaceBreadcrumbItem current>
+        <WorkspaceBreadcrumbText>{currentLabel}</WorkspaceBreadcrumbText>
+      </WorkspaceBreadcrumbItem>
+    </WorkspaceBreadcrumb>
+  );
+
+  if (!widget && state.status === "connecting") {
+    return (
+      <SidebarInset className="flex h-dvh min-h-0 flex-col overflow-hidden bg-background [background-image:none]">
+        <EchoPageHeader
+          left={
+            <div className="flex items-center gap-2">
+              <Skeleton className="h-4 w-20" />
+              <Skeleton className="h-4 w-32" />
+            </div>
+          }
+        />
+        <ScrollArea
+          scrollFade
+          focusRing={false}
+          viewportTabIndex={-1}
+          className="topbar-scroll-fade min-h-0 flex-1"
+        >
+          <div className="mx-auto max-w-[960px] space-y-6 px-6 pt-8 pb-20 sm:px-10">
+            <Skeleton className="h-8 w-56 rounded-lg" />
+            <Skeleton className="h-64 w-full rounded-xl" />
+            <Skeleton className="h-36 w-full rounded-xl" />
+          </div>
+        </ScrollArea>
+      </SidebarInset>
+    );
+  }
 
   if (!widget) {
     return (
-      <SidebarInset className="flex h-dvh min-h-0 flex-1 flex-col overflow-hidden bg-background">
-        <EchoPageHeader
-          left={
-            <WorkspaceBreadcrumb ariaLabel="Widget studio breadcrumb">
-              <WorkspaceBreadcrumbItem>
-                <button
-                  type="button"
-                  className="cursor-pointer transition-colors hover:text-foreground"
-                  onClick={() => void navigate({ to: "/echo/board" })}
-                >
-                  Boards
-                </button>
-              </WorkspaceBreadcrumbItem>
-              <WorkspaceBreadcrumbSeparator />
-              <WorkspaceBreadcrumbItem>
-                <WorkspaceBreadcrumbText>Widgets</WorkspaceBreadcrumbText>
-              </WorkspaceBreadcrumbItem>
-              <WorkspaceBreadcrumbSeparator />
-              <WorkspaceBreadcrumbItem current>
-                <WorkspaceBreadcrumbText>{slug}</WorkspaceBreadcrumbText>
-              </WorkspaceBreadcrumbItem>
-            </WorkspaceBreadcrumb>
-          }
-        />
+      <SidebarInset className="flex h-dvh min-h-0 flex-col overflow-hidden bg-background [background-image:none]">
+        <EchoPageHeader left={renderBreadcrumb(slug)} />
         <div className="flex flex-1 items-center justify-center p-6">
           <Empty>
             <EmptyHeader>
@@ -230,29 +318,51 @@ export function WidgetView({ slug }: { readonly slug: WidgetSlug }) {
                 No widget with slug &ldquo;{slug}&rdquo; exists in this Echo workspace.
               </EmptyDescription>
             </EmptyHeader>
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => void navigate({ to: "/echo/widgets" })}
+            >
+              <BlocksIcon className="size-3.5" />
+              <span>Browse Widgets</span>
+            </Button>
           </Empty>
         </div>
       </SidebarInset>
     );
   }
 
-  const isCustom = widget.kind === "custom";
   const builtinSlug = !isCustom ? (widget.slug as BuiltinWidgetSlug) : null;
+  const builtinMeta = builtinSlug ? BUILTIN_WIDGET_META[builtinSlug] : null;
   const title = isCustom
     ? (widget.manifest?.title ?? widget.slug)
     : builtinSlug
       ? (BUILTIN_WIDGET_TITLES[builtinSlug] ?? widget.slug)
       : widget.slug;
-  const effectiveTab: StudioTab =
-    !isCustom && (activeTab === "code" || activeTab === "history") ? "preview" : activeTab;
 
-  const reqApproval = widget.manifest
-    ? capabilitiesRequireApproval(widget.manifest.capabilities)
-    : null;
-  const capabilityChips = extractCapabilityChips(widget.manifest?.capabilities);
-  const activeApproval = selectWidgetApproval(state, widget.id);
+  const defaultPreviewSize: WidgetSize = isCustom
+    ? (widget.manifest?.defaultSize ?? "l")
+    : (builtinMeta?.defaultSize ?? "l");
+  const previewSize = previewSizeOverride ?? defaultPreviewSize;
 
-  // Find every board where this widget is placed
+  // Build list of compatible boards for placements
+  const compatibleBoards: Array<{
+    readonly board: Board;
+    readonly project: EchoProject | null;
+  }> = [];
+  if (!builtinMeta || builtinMeta.scopes === "both" || builtinMeta.scopes === "home") {
+    for (const board of selectBoardsForScope(state, null)) {
+      compatibleBoards.push({ board, project: null });
+    }
+  }
+  if (!builtinMeta || builtinMeta.scopes === "both" || builtinMeta.scopes === "project") {
+    for (const proj of activeProjects) {
+      for (const board of selectBoardsForScope(state, proj.id)) {
+        compatibleBoards.push({ board, project: proj });
+      }
+    }
+  }
+
   const placements = [...state.boardWidgets.values()].flatMap((bw) => {
     const board = state.boards.get(bw.boardId);
     if (bw.widgetId !== widget.id || !board) return [];
@@ -261,8 +371,359 @@ export function WidgetView({ slug }: { readonly slug: WidgetSlug }) {
       : null;
     return [{ bw, board, project }];
   });
+  const placementByBoardId = new Map(placements.map((p) => [p.board.id, p.bw]));
+  const visiblePlacementCount = placements.filter((p) => !p.bw.hidden).length;
+
+  const navigateToBoard = (board: Board, project: EchoProject | null) => {
+    if (project) {
+      if (board.slug === "board") {
+        void navigate({
+          to: "/echo/projects/$projectId/board",
+          params: { projectId: project.id },
+        });
+      } else {
+        void navigate({
+          to: "/echo/projects/$projectId/boards/$slug",
+          params: { projectId: project.id, slug: board.slug },
+        });
+      }
+    } else if (board.slug === "board") {
+      void navigate({ to: "/echo/board" });
+    } else {
+      void navigate({
+        to: "/echo/boards/$slug",
+        params: { slug: board.slug },
+      });
+    }
+  };
+
+  const handleToggleBoardPlacement = async (
+    board: Board,
+    project: EchoProject | null,
+    action: "place" | "restore" | "hide" | "remove",
+    sizeOverride?: WidgetSize,
+  ) => {
+    const existing = placementByBoardId.get(board.id);
+    const label = project ? `${project.name} · ${board.title}` : `Home · ${board.title}`;
+    setBoardBusyId(board.id);
+    try {
+      if (action === "place") {
+        const defaultSize = sizeOverride ?? defaultPreviewSize;
+        await mutate(ECHO_RPC_METHODS.boardsPlaceWidget, {
+          boardId: board.id,
+          widgetId: widget.id,
+          size: defaultSize,
+        });
+        toastManager.add({ title: `Added to ${label}`, type: "success" });
+      } else if (action === "restore" && existing) {
+        await mutate(ECHO_RPC_METHODS.boardsUpdateWidget, {
+          boardWidgetId: existing.id,
+          hidden: false,
+        });
+        toastManager.add({ title: `Restored on ${label}`, type: "success" });
+      } else if (action === "hide" && existing) {
+        await mutate(ECHO_RPC_METHODS.boardsUpdateWidget, {
+          boardWidgetId: existing.id,
+          hidden: true,
+        });
+        toastManager.add({ title: `Hidden from ${label}`, type: "success" });
+      } else if (action === "remove" && existing) {
+        await mutate(ECHO_RPC_METHODS.boardsRemoveWidget, {
+          boardWidgetId: existing.id,
+        });
+        toastManager.add({ title: `Removed from ${label}`, type: "success" });
+      }
+    } catch (err) {
+      toastManager.add({
+        title: `Could not update ${label}`,
+        description: err instanceof Error ? err.message : String(err),
+        type: "error",
+      });
+    } finally {
+      setBoardBusyId(null);
+    }
+  };
+
+  const handleResizeBoardPlacement = async (board: Board, nextSize: WidgetSize) => {
+    const existing = placementByBoardId.get(board.id);
+    if (!existing || existing.size === nextSize) return;
+    setBoardBusyId(board.id);
+    try {
+      await mutate(ECHO_RPC_METHODS.boardsUpdateWidget, {
+        boardWidgetId: existing.id,
+        size: nextSize,
+      });
+    } catch (err) {
+      toastManager.add({
+        title: "Could not resize placement",
+        description: err instanceof Error ? err.message : String(err),
+        type: "error",
+      });
+    } finally {
+      setBoardBusyId(null);
+    }
+  };
+
+  /* ── Built-in panel info view ─────────────────────────────────────────────── */
+  if (!isCustom && builtinSlug) {
+    const needsProjectScope = Boolean(builtinMeta && builtinMeta.scopes === "project");
+    const supportsProjectScope = Boolean(
+      builtinMeta &&
+        (builtinMeta.scopes === "project" ||
+          (builtinMeta.scopes === "both" && activeProjects.length > 0)),
+    );
+    const resolvedPreviewProjectId: EchoProjectId | null =
+      previewProjectId === "home"
+        ? null
+        : previewProjectId !== null && state.projects.has(previewProjectId)
+          ? previewProjectId
+          : needsProjectScope
+            ? (activeProjects[0]?.id ?? null)
+            : null;
+
+    return (
+      <SidebarInset className="flex h-dvh min-h-0 flex-col overflow-hidden bg-background [background-image:none]">
+        <EchoPageHeader left={renderBreadcrumb(title)} />
+
+        <ScrollArea
+          scrollFade
+          focusRing={false}
+          viewportTabIndex={-1}
+          className="topbar-scroll-fade min-h-0 flex-1"
+        >
+          <div className="mx-auto max-w-[960px] space-y-7 px-6 pt-8 pb-20 sm:px-10">
+            <header className="space-y-1.5">
+              <div className="flex items-center gap-2.5">
+                <BuiltinWidgetIcon slug={builtinSlug} className="size-5" />
+                <h1 className="text-2xl font-semibold tracking-[-0.022em] text-foreground">
+                  {title}
+                </h1>
+              </div>
+              {builtinMeta?.description ? (
+                <p className="max-w-[60ch] text-sm leading-relaxed text-muted-foreground">
+                  {builtinMeta.description}
+                </p>
+              ) : null}
+            </header>
+
+            {/* Single preview toolbar */}
+            <div className="flex flex-wrap items-center gap-3">
+              <div className="flex items-center gap-2">
+                <span className="text-xs font-medium text-muted-foreground">Size</span>
+                <ToggleGroup
+                  variant="segmented"
+                  value={[previewSize]}
+                  onValueChange={(vals) => {
+                    const next = vals[0] as WidgetSize | undefined;
+                    if (next) setPreviewSizeOverride(next);
+                  }}
+                >
+                  {WIDGET_SIZE_ORDER.map((sz) => (
+                    <Toggle key={sz} value={sz} className="px-2.5 text-xs">
+                      {WIDGET_SIZE_SHORT[sz]}
+                    </Toggle>
+                  ))}
+                </ToggleGroup>
+              </div>
+
+              {supportsProjectScope ? (
+                <div className="flex items-center gap-2">
+                  <span className="text-xs font-medium text-muted-foreground">Scope</span>
+                  <Select
+                    value={resolvedPreviewProjectId ?? "home"}
+                    onValueChange={(val) => {
+                      if (val === "home") {
+                        setPreviewProjectId("home");
+                      } else if (typeof val === "string") {
+                        setPreviewProjectId(val as EchoProjectId);
+                      }
+                    }}
+                  >
+                    <SelectTrigger
+                      size="compact"
+                      className="w-44"
+                      aria-label="Preview project scope"
+                    >
+                      <SelectValue>
+                        {resolvedPreviewProjectId
+                          ? (state.projects.get(resolvedPreviewProjectId)?.name ??
+                            "Select project")
+                          : "Home (all projects)"}
+                      </SelectValue>
+                    </SelectTrigger>
+                    <SelectPopup>
+                      {!needsProjectScope ? (
+                        <SelectItem value="home">Home (all projects)</SelectItem>
+                      ) : null}
+                      {activeProjects.map((proj) => (
+                        <SelectItem key={proj.id} value={proj.id}>
+                          {proj.name}
+                        </SelectItem>
+                      ))}
+                    </SelectPopup>
+                  </Select>
+                </div>
+              ) : null}
+            </div>
+
+            {/* Single-layer preview stage with @container/tile */}
+            <div className="rounded-xl border border-border bg-card p-6">
+              <div className={cn("@container/tile min-w-0", previewWidthClass(previewSize))}>
+                {!builtinMeta?.bare ? (
+                  <header className="mb-3 flex h-7 items-center gap-2">
+                    <BuiltinWidgetIcon slug={builtinSlug} />
+                    <h2 className="truncate text-sm font-medium text-foreground">{title}</h2>
+                  </header>
+                ) : null}
+                <BuiltinWidgetContent
+                  slug={builtinSlug}
+                  state={state}
+                  echoProjectId={resolvedPreviewProjectId}
+                />
+              </div>
+            </div>
+
+            {/* Shown on per-board controls */}
+            <section>
+              <div className="mb-2 flex items-center justify-between gap-2">
+                <h2 className="text-xs font-medium text-muted-foreground">Shown on</h2>
+                <span className="text-2xs text-muted-foreground tabular-nums">
+                  {visiblePlacementCount} {visiblePlacementCount === 1 ? "board" : "boards"}
+                </span>
+              </div>
+              <SettingsGroup>
+                {compatibleBoards.length === 0 ? (
+                  <p className="px-4 py-4 text-xs text-muted-foreground">
+                    No compatible boards yet. Create a project first to place this panel.
+                  </p>
+                ) : (
+                  compatibleBoards.map(({ board, project }) => {
+                    const existing = placementByBoardId.get(board.id);
+                    const isVisible = Boolean(existing && !existing.hidden);
+                    const isHidden = Boolean(existing && existing.hidden);
+                    const rowBusy = boardBusyId === board.id;
+                    const boardLabel = project
+                      ? `${project.name} · ${board.title}`
+                      : `Home · ${board.title}`;
+
+                    return (
+                      <div
+                        key={board.id}
+                        className="flex flex-wrap items-center justify-between gap-3 px-4 py-3"
+                      >
+                        <button
+                          type="button"
+                          className="flex min-w-0 cursor-pointer items-center gap-2.5 text-left transition-colors hover:underline focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+                          onClick={() => navigateToBoard(board, project)}
+                        >
+                          {project ? (
+                            <ProjectMonogram
+                              name={project.name}
+                              color={project.color}
+                              size="sm"
+                            />
+                          ) : (
+                            <LayoutGridIcon className="size-3.5 shrink-0 text-muted-foreground" />
+                          )}
+                          <span className="truncate text-sm font-medium text-foreground">
+                            {boardLabel}
+                          </span>
+                          {isHidden ? (
+                            <Badge variant="outline" size="sm">
+                              Hidden
+                            </Badge>
+                          ) : null}
+                        </button>
+
+                        <div className="flex shrink-0 items-center gap-1.5">
+                          {isVisible && existing ? (
+                            <>
+                              <Select
+                                value={existing.size}
+                                disabled={rowBusy}
+                                onValueChange={(val) => {
+                                  if (val === "s" || val === "l" || val === "xl") {
+                                    void handleResizeBoardPlacement(board, val);
+                                  }
+                                }}
+                              >
+                                <SelectTrigger
+                                  size="compact"
+                                  className="w-24"
+                                  aria-label={`Size on ${boardLabel}`}
+                                >
+                                  <SelectValue>{WIDGET_SIZE_SHORT[existing.size]}</SelectValue>
+                                </SelectTrigger>
+                                <SelectPopup>
+                                  {WIDGET_SIZE_ORDER.map((sz) => (
+                                    <SelectItem key={sz} value={sz}>
+                                      {WIDGET_SIZE_SHORT[sz]}
+                                    </SelectItem>
+                                  ))}
+                                </SelectPopup>
+                              </Select>
+                              <Button
+                                size="xs"
+                                variant="ghost-muted"
+                                disabled={rowBusy}
+                                onClick={() =>
+                                  void handleToggleBoardPlacement(board, project, "hide")
+                                }
+                              >
+                                <EyeOffIcon className="size-3" />
+                                <span>Hide</span>
+                              </Button>
+                            </>
+                          ) : (
+                            <Button
+                              size="xs"
+                              variant="outline"
+                              disabled={rowBusy}
+                              onClick={() =>
+                                void handleToggleBoardPlacement(
+                                  board,
+                                  project,
+                                  isHidden ? "restore" : "place",
+                                )
+                              }
+                            >
+                              <PlusIcon className="size-3" />
+                              <span>{isHidden ? "Restore" : "Add"}</span>
+                            </Button>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })
+                )}
+              </SettingsGroup>
+            </section>
+          </div>
+        </ScrollArea>
+      </SidebarInset>
+    );
+  }
+
+  /* ── Custom Widget Studio ─────────────────────────────────────────────────── */
+  const exactSizeSnapshot =
+    [...state.widgetSnapshots.values()].find(
+      (s) => s.widgetId === widget.id && s.size === previewSize,
+    ) ?? null;
+  const fallbackSnapshot =
+    [...state.widgetSnapshots.values()].find((s) => s.widgetId === widget.id) ?? null;
+  const widgetSnapshot = exactSizeSnapshot ?? fallbackSnapshot;
+  const showingFallbackSize = Boolean(widgetSnapshot && widgetSnapshot.size !== previewSize);
+
+  const reqApproval = widget.manifest
+    ? capabilitiesRequireApproval(widget.manifest.capabilities)
+    : null;
+  const capabilityChips = extractCapabilityChips(widget.manifest?.capabilities);
+  const activeApproval = selectWidgetApproval(state, widget.id);
+  const statusBadge = getActionableStatusBadge(widget.status);
 
   const fileNames = Object.keys(files).sort((a, b) => {
+    if (a.startsWith("index.t")) return -1;
+    if (b.startsWith("index.t")) return 1;
     if (a.startsWith("widget.t")) return -1;
     if (b.startsWith("widget.t")) return 1;
     if (a === "widget.json") return -1;
@@ -271,20 +732,23 @@ export function WidgetView({ slug }: { readonly slug: WidgetSlug }) {
   });
   const hasUnsavedChanges = fileNames.some((name) => files[name] !== savedFiles[name]);
 
-  const statusBadge =
-    widget.status === "ok"
-      ? { label: "ok", variant: "success" as const }
-      : widget.status === "needs_approval"
-        ? { label: "needs_approval", variant: "warning" as const }
-        : widget.status === "invalid"
-          ? { label: "error", variant: "error" as const }
-          : { label: "disabled", variant: "secondary" as const };
+  const dataJsonText =
+    widgetSnapshot?.data !== undefined
+      ? JSON.stringify(widgetSnapshot.data, null, 2)
+      : JSON.stringify(
+          {
+            status: widget.status,
+            note: "No snapshot data yet. Click Run to execute this widget in the sandbox.",
+          },
+          null,
+          2,
+        );
 
-  const handleSave = async () => {
-    if (!isCustom || busy) return;
+  const handleSave = async (runAfterSave = false) => {
+    if (busy || !hasUnsavedChanges) return;
     setBusy(true);
     try {
-      await mutate(ECHO_RPC_METHODS.widgetsSaveFiles, {
+      const updated = await mutate<{ readonly status?: string }>(ECHO_RPC_METHODS.widgetsSaveFiles, {
         slug,
         files,
         commitMessage: commitMessage.trim() || `Update ${slug}`,
@@ -296,7 +760,30 @@ export function WidgetView({ slug }: { readonly slug: WidgetSlug }) {
         { slug },
       );
       setHistory(updatedHistory);
-      toastManager.add({ title: "Saved & committed to widget repo", type: "success" });
+
+      if (runAfterSave && updated?.status !== "needs_approval" && updated?.status !== "invalid") {
+        try {
+          await mutate(ECHO_RPC_METHODS.widgetsRefresh, {
+            widgetId: widget.id,
+            size: previewSize,
+          });
+          toastManager.add({ title: "Saved, committed, and refreshed preview", type: "success" });
+        } catch (runErr) {
+          toastManager.add({
+            title: "Saved, but refresh failed",
+            description: runErr instanceof Error ? runErr.message : String(runErr),
+            type: "error",
+          });
+        }
+      } else {
+        toastManager.add({
+          title:
+            updated?.status === "needs_approval"
+              ? "Saved. Approve capabilities to run."
+              : "Saved & committed to widget repo",
+          type: "success",
+        });
+      }
     } catch (err) {
       toastManager.add({
         title: "Save failed",
@@ -308,19 +795,21 @@ export function WidgetView({ slug }: { readonly slug: WidgetSlug }) {
     }
   };
 
+  const handleDiscardChanges = () => {
+    setFiles({ ...savedFiles });
+    toastManager.add({ title: "Discarded unsaved edits" });
+  };
+
   const handleCheck = async () => {
     if (busy) return;
-    if (!isCustom) {
-      toastManager.add({
-        title: "Built-in widget valid across S, L, and XL",
-        type: "success",
-      });
-      return;
-    }
     setBusy(true);
     try {
       const res = await rpc<WidgetCheckResult>(ECHO_RPC_METHODS.widgetsCheck, { slug });
       setCheckResult(res);
+      toastManager.add({
+        title: res.ok ? "Widget checks passed" : "Widget checks reported issues",
+        type: res.ok ? "success" : "warning",
+      });
     } catch (err) {
       toastManager.add({
         title: "Check failed",
@@ -332,19 +821,20 @@ export function WidgetView({ slug }: { readonly slug: WidgetSlug }) {
     }
   };
 
-  const handleRefresh = async () => {
+  const handleRefreshForSize = async (
+    targetSize: WidgetSize,
+    options?: { readonly silentSuccess?: boolean },
+  ) => {
     if (busy) return;
     setBusy(true);
     try {
-      if (isCustom) {
-        await mutate(ECHO_RPC_METHODS.widgetsRefresh, {
-          widgetId: widget.id,
-          size: previewSize,
-        });
-      } else {
-        await refreshSnapshot();
+      await mutate(ECHO_RPC_METHODS.widgetsRefresh, {
+        widgetId: widget.id,
+        size: targetSize,
+      });
+      if (!options?.silentSuccess) {
+        toastManager.add({ title: "Widget refreshed", type: "success" });
       }
-      toastManager.add({ title: "Widget refreshed", type: "success" });
     } catch (err) {
       toastManager.add({
         title: "Refresh failed",
@@ -353,6 +843,17 @@ export function WidgetView({ slug }: { readonly slug: WidgetSlug }) {
       });
     } finally {
       setBusy(false);
+    }
+  };
+
+  const handlePreviewSizeChange = (nextSize: WidgetSize) => {
+    setPreviewSizeOverride(nextSize);
+    if (widget.status !== "ok" || busy) return;
+    const hasExact = [...state.widgetSnapshots.values()].some(
+      (s) => s.widgetId === widget.id && s.size === nextSize,
+    );
+    if (!hasExact) {
+      void handleRefreshForSize(nextSize, { silentSuccess: true });
     }
   };
 
@@ -381,20 +882,52 @@ export function WidgetView({ slug }: { readonly slug: WidgetSlug }) {
     }
   };
 
-  const handleExport = async () => {
+  const handleExportZip = async () => {
     try {
-      const res = await rpc<{ readonly fileName: string; readonly zipBase64: string }>(
-        ECHO_RPC_METHODS.widgetsExport,
-        { slug },
-      );
+      const res = await rpc<{
+        readonly fileName: string;
+        readonly zipBase64: string;
+        readonly bundleJson?: string;
+      }>(ECHO_RPC_METHODS.widgetsExport, { slug });
       const bytes = Uint8Array.from(atob(res.zipBase64), (c) => c.charCodeAt(0));
-      const blob = new Blob([bytes], { type: "application/zip" });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement("a");
-      a.href = url;
-      a.download = res.fileName;
-      a.click();
-      URL.revokeObjectURL(url);
+      triggerFileDownload(new Blob([bytes], { type: "application/zip" }), res.fileName);
+      toastManager.add({ title: `Exported ${res.fileName}`, type: "success" });
+    } catch (err) {
+      toastManager.add({
+        title: "Export failed",
+        description: err instanceof Error ? err.message : String(err),
+        type: "error",
+      });
+    }
+  };
+
+  const handleExportJson = async () => {
+    try {
+      const res = await rpc<{
+        readonly fileName: string;
+        readonly zipBase64: string;
+        readonly bundleJson?: string;
+      }>(ECHO_RPC_METHODS.widgetsExport, { slug });
+      const jsonContent =
+        typeof res.bundleJson === "string" && res.bundleJson.trim().length > 0
+          ? res.bundleJson
+          : JSON.stringify(
+              {
+                schemaVersion: 1,
+                slug,
+                files:
+                  Object.keys(savedFiles).length > 0
+                    ? savedFiles
+                    : await rpc<Record<string, string>>(ECHO_RPC_METHODS.widgetsReadFiles, {
+                        slug,
+                      }),
+              },
+              null,
+              2,
+            );
+      const fileName = `${slug}.echo-widget.json`;
+      triggerFileDownload(new Blob([jsonContent], { type: "application/json" }), fileName);
+      toastManager.add({ title: `Exported ${fileName}`, type: "success" });
     } catch (err) {
       toastManager.add({
         title: "Export failed",
@@ -431,6 +964,74 @@ export function WidgetView({ slug }: { readonly slug: WidgetSlug }) {
     }
   };
 
+  const handleDeleteWidget = async () => {
+    if (deleting) return;
+    setDeleting(true);
+    try {
+      await mutate(ECHO_RPC_METHODS.widgetsDelete, { slug });
+      setDeleteDialogOpen(false);
+      toastManager.add({
+        title: `Deleted "${title}"`,
+        type: "success",
+      });
+      void navigate({ to: "/echo/widgets" });
+    } catch (err) {
+      toastManager.add({
+        title: "Could not delete widget",
+        description: err instanceof Error ? err.message : String(err),
+        type: "error",
+      });
+    } finally {
+      setDeleting(false);
+    }
+  };
+
+  const handleCodeEditorKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
+    if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+      e.preventDefault();
+      if (hasUnsavedChanges && !busy) {
+        void handleSave(true);
+      } else if (!busy) {
+        void handleRefreshForSize(previewSize);
+      }
+      return;
+    }
+    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "s") {
+      e.preventDefault();
+      if (hasUnsavedChanges && !busy) {
+        void handleSave(false);
+      }
+      return;
+    }
+    if (e.key === "Tab") {
+      e.preventDefault();
+      const target = e.currentTarget;
+      const start = target.selectionStart ?? 0;
+      const end = target.selectionEnd ?? start;
+      const current = files[activeFile] ?? "";
+      const nextValue = `${current.slice(0, start)}  ${current.slice(end)}`;
+      setFiles((prev) => ({ ...prev, [activeFile]: nextValue }));
+      window.requestAnimationFrame(() => {
+        target.selectionStart = start + 2;
+        target.selectionEnd = start + 2;
+      });
+    }
+  };
+
+  const handleCopyJson = async () => {
+    try {
+      await navigator.clipboard.writeText(dataJsonText);
+      toastManager.add({ title: "Copied JSON to clipboard", type: "success" });
+    } catch (err) {
+      toastManager.add({
+        title: "Could not copy JSON",
+        description:
+          err instanceof Error ? err.message : "Clipboard access was denied by the browser.",
+        type: "error",
+      });
+    }
+  };
+
   const handleDescribeChangeSubmit = () => {
     const trimmed = changePrompt.trim();
     if (!trimmed) return;
@@ -440,48 +1041,49 @@ export function WidgetView({ slug }: { readonly slug: WidgetSlug }) {
     setChangePrompt("");
   };
 
-  const dataJsonText = isCustom
-    ? widgetSnapshot?.data !== undefined
-      ? JSON.stringify(widgetSnapshot.data, null, 2)
-      : JSON.stringify(
-          {
-            status: widget.status,
-            note: "No snapshot data yet. Click Run to execute this widget in the sandbox.",
-          },
-          null,
-          2,
-        )
-    : JSON.stringify(
-        {
-          widget: widget.slug,
-          kind: "builtin",
-          reactiveState: {
-            revision: state.revision,
-            projects: state.projects.size,
-            goals: state.goals.size,
-            openActions: [...state.actions.values()].filter((a) => a.status === "open").length,
-            environments: state.environments.size,
-          },
-        },
-        null,
-        2,
-      );
-
-  const renderPreviewBody = () => {
-    if (!isCustom && builtinSlug) {
+  const renderCustomPreviewBody = () => {
+    if (widgetSnapshot?.error && widgetSnapshot?.tree) {
       return (
-        <BuiltinWidgetContent
-          slug={builtinSlug}
-          state={state}
-          echoProjectId={null}
-        />
+        <div className="space-y-3">
+          <Alert variant="warning" size="compact">
+            <AlertTriangleIcon className="size-3.5" />
+            <AlertTitle>Showing last good result</AlertTitle>
+            <AlertDescription className="flex flex-wrap items-center justify-between gap-2">
+              <span>{widgetSnapshot.error}</span>
+              <Button
+                size="xs"
+                variant="outline"
+                disabled={busy}
+                onClick={() => void handleRefreshForSize(previewSize)}
+              >
+                <RefreshCwIcon className="size-3" />
+                <span>Retry</span>
+              </Button>
+            </AlertDescription>
+          </Alert>
+          <WidgetBlockRenderer
+            node={widgetSnapshot.tree}
+            onRefresh={() => void handleRefreshForSize(previewSize)}
+          />
+        </div>
       );
     }
     if (widgetSnapshot?.error) {
       return (
         <Alert variant="error" size="compact">
           <AlertTitle>Widget runtime error</AlertTitle>
-          <AlertDescription>{widgetSnapshot.error}</AlertDescription>
+          <AlertDescription className="space-y-2">
+            <p>{widgetSnapshot.error}</p>
+            <Button
+              size="xs"
+              variant="outline"
+              disabled={busy}
+              onClick={() => void handleRefreshForSize(previewSize)}
+            >
+              <RefreshCwIcon className="size-3" />
+              <span>Retry</span>
+            </Button>
+          </AlertDescription>
         </Alert>
       );
     }
@@ -489,7 +1091,7 @@ export function WidgetView({ slug }: { readonly slug: WidgetSlug }) {
       return (
         <WidgetBlockRenderer
           node={widgetSnapshot.tree}
-          onRefresh={() => void handleRefresh()}
+          onRefresh={() => void handleRefreshForSize(previewSize)}
         />
       );
     }
@@ -500,7 +1102,12 @@ export function WidgetView({ slug }: { readonly slug: WidgetSlug }) {
             ? "Approve declared capabilities above, then run this widget to preview its output."
             : "No snapshot yet. Run this widget in Echo's sandbox to render its live UI tree."}
         </p>
-        <Button size="xs" variant="outline" disabled={busy} onClick={() => void handleRefresh()}>
+        <Button
+          size="xs"
+          variant="outline"
+          disabled={busy}
+          onClick={() => void handleRefreshForSize(previewSize)}
+        >
           <PlayIcon className="size-3" />
           <span>Run now</span>
         </Button>
@@ -509,132 +1116,228 @@ export function WidgetView({ slug }: { readonly slug: WidgetSlug }) {
   };
 
   return (
-    <SidebarInset className="flex h-dvh min-h-0 flex-1 flex-col overflow-hidden bg-background">
+    <SidebarInset className="flex h-dvh min-h-0 flex-col overflow-hidden bg-background [background-image:none]">
       <EchoPageHeader
         left={
-          <div className="flex min-w-0 items-center gap-2.5">
-            <WorkspaceBreadcrumb ariaLabel="Widget studio breadcrumb">
-              <WorkspaceBreadcrumbItem>
-                <button
-                  type="button"
-                  className="cursor-pointer transition-colors hover:text-foreground"
-                  onClick={() => void navigate({ to: "/echo/board" })}
-                >
-                  Boards
-                </button>
-              </WorkspaceBreadcrumbItem>
-              <WorkspaceBreadcrumbSeparator />
-              <WorkspaceBreadcrumbItem>
-                <WorkspaceBreadcrumbText>Widgets</WorkspaceBreadcrumbText>
-              </WorkspaceBreadcrumbItem>
-              <WorkspaceBreadcrumbSeparator />
-              <WorkspaceBreadcrumbItem current>
-                <WorkspaceBreadcrumbText>{title}</WorkspaceBreadcrumbText>
-              </WorkspaceBreadcrumbItem>
-            </WorkspaceBreadcrumb>
-            <Badge variant={statusBadge.variant} size="sm">
-              {statusBadge.label}
-            </Badge>
-          </div>
-        }
-        right={
-          <div className="flex items-center gap-1">
-            <Button
-              variant="ghost-muted"
-              size="xs"
-              disabled={busy}
-              onClick={() => void handleCheck()}
-            >
-              <CheckCircle2Icon className="size-3.5" />
-              <span className="hidden sm:inline">Check</span>
-            </Button>
-            <Button
-              variant="outline"
-              size="xs"
-              disabled={busy}
-              onClick={() => void handleRefresh()}
-            >
-              {busy ? <Spinner size="xs" /> : <PlayIcon className="size-3.5" />}
-              <span>Run</span>
-            </Button>
-            {isCustom ? (
-              <Button
-                variant="ghost-muted"
-                size="xs"
-                disabled={busy}
-                onClick={() => void handleExport()}
-              >
-                <DownloadIcon className="size-3.5" />
-                <span className="hidden md:inline">Export .zip</span>
-              </Button>
+          <div className="flex min-w-0 items-center gap-2">
+            {renderBreadcrumb(title)}
+            {statusBadge ? (
+              <Badge variant={statusBadge.variant} size="sm">
+                {statusBadge.label}
+              </Badge>
             ) : null}
-          </div>
-        }
-      />
 
-      <ScrollArea className="min-h-0 flex-1">
-        <div className="mx-auto max-w-[1140px] space-y-6 px-5 pt-5 pb-12 sm:px-9">
-          {/* 4-Tab Segmented Mode Bar + metadata */}
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <ToggleGroup
-              variant="segmented"
-              value={[effectiveTab]}
-              onValueChange={(vals) => {
-                const next = vals[0] as StudioTab | undefined;
-                if (next) setActiveTab(next);
-              }}
+            <span aria-hidden="true" className="mx-1 h-3.5 w-px shrink-0 bg-border" />
+
+            <nav
+              aria-label="Widget Studio views"
+              className="flex items-center gap-1 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
             >
-              <Toggle value="preview">
-                <EyeIcon className="size-3.5" />
-                <span>Preview</span>
-              </Toggle>
-              <Toggle value="data">
-                <DatabaseIcon className="size-3.5" />
-                <span>Data</span>
-              </Toggle>
-              {isCustom ? (
-                <>
-                  <Toggle value="code">
-                    <Code2Icon className="size-3.5" />
-                    <span>Code</span>
-                    {hasUnsavedChanges ? (
+              {STUDIO_TABS.map((tab) => {
+                const isActive = activeTab === tab.id;
+                return (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    aria-current={isActive ? "page" : undefined}
+                    onClick={() => setActiveTab(tab.id)}
+                    className={cn(
+                      "inline-flex h-7 shrink-0 cursor-pointer items-center gap-1.5 rounded-md px-2.5 text-xs font-medium whitespace-nowrap transition-colors focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none",
+                      isActive
+                        ? "bg-accent text-foreground"
+                        : "text-muted-foreground hover:bg-accent hover:text-foreground",
+                    )}
+                  >
+                    <span>{tab.label}</span>
+                    {tab.id === "code" && hasUnsavedChanges ? (
                       <span
                         aria-label="Unsaved changes"
                         className="size-1.5 rounded-full bg-warning"
                       />
                     ) : null}
-                  </Toggle>
-                  <Toggle value="history">
-                    <HistoryIcon className="size-3.5" />
-                    <span>History</span>
-                    {history.length > 0 ? (
-                      <span className="text-[11px] text-muted-foreground tabular-nums">
+                    {tab.id === "history" && history.length > 0 ? (
+                      <span className="text-2xs text-muted-foreground tabular-nums">
                         {history.length}
                       </span>
                     ) : null}
-                  </Toggle>
-                </>
-              ) : null}
-            </ToggleGroup>
-
-            <div className="flex flex-wrap items-center gap-3 text-xs text-muted-foreground">
-              {widget.manifest ? (
-                <span className="inline-flex items-center gap-1.5">
-                  <ClockIcon className="size-3.5" />
-                  <span>{formatRefreshInterval(widget.manifest.refreshSeconds)}</span>
-                </span>
-              ) : (
-                <span>Reactive client state</span>
-              )}
-              {widget.gitCommitSha ? (
-                <span className="inline-flex items-center gap-1 font-mono text-[11px]">
-                  <GitCommitHorizontalIcon className="size-3.5" />
-                  <span>{widget.gitCommitSha.slice(0, 7)}</span>
-                </span>
-              ) : null}
-            </div>
+                  </button>
+                );
+              })}
+            </nav>
           </div>
+        }
+        right={
+          <div className="flex items-center gap-1">
+            <Button
+              variant="outline"
+              size="sm"
+              disabled={busy}
+              onClick={() => void handleRefreshForSize(previewSize)}
+            >
+              {busy ? <Spinner size="xs" /> : <PlayIcon className="size-3.5" />}
+              <span>Run</span>
+            </Button>
 
+            <Popover>
+              <PopoverTrigger render={<Button variant="ghost-muted" size="sm" />}>
+                <LayoutGridIcon className="size-3.5" />
+                <span className="hidden sm:inline">Add to board</span>
+                {visiblePlacementCount > 0 ? (
+                  <Badge variant="secondary" size="sm">
+                    {visiblePlacementCount}
+                  </Badge>
+                ) : null}
+              </PopoverTrigger>
+              <PopoverPopup align="end" width="md" padding="compact">
+                <div className="space-y-2.5">
+                  <div className="flex items-center justify-between gap-2 px-1">
+                    <PopoverTitle className="text-xs font-medium text-muted-foreground">
+                      Boards
+                    </PopoverTitle>
+                    <span className="text-2xs text-muted-foreground tabular-nums">
+                      {visiblePlacementCount} active
+                    </span>
+                  </div>
+
+                  {compatibleBoards.length === 0 ? (
+                    <p className="px-1 py-2 text-xs text-muted-foreground">
+                      No boards available yet.
+                    </p>
+                  ) : (
+                    <ul className="max-h-72 divide-y divide-border overflow-y-auto">
+                      {compatibleBoards.map(({ board, project }) => {
+                        const existing = placementByBoardId.get(board.id);
+                        const isVisible = Boolean(existing && !existing.hidden);
+                        const isHidden = Boolean(existing && existing.hidden);
+                        const rowBusy = boardBusyId === board.id;
+
+                        return (
+                          <li
+                            key={board.id}
+                            className="flex flex-col gap-2 px-1 py-2 text-xs"
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <div className="flex min-w-0 items-center gap-2">
+                                {project ? (
+                                  <ProjectMonogram
+                                    name={project.name}
+                                    color={project.color}
+                                    size="xs"
+                                  />
+                                ) : (
+                                  <LayoutGridIcon className="size-3.5 shrink-0 text-muted-foreground" />
+                                )}
+                                <span className="truncate font-medium text-foreground">
+                                  {project
+                                    ? `${project.name} · ${board.title}`
+                                    : `Home · ${board.title}`}
+                                </span>
+                              </div>
+
+                              {isVisible ? (
+                                <Button
+                                  size="xs"
+                                  variant="ghost-muted"
+                                  disabled={rowBusy}
+                                  onClick={() =>
+                                    void handleToggleBoardPlacement(board, project, "remove")
+                                  }
+                                >
+                                  <Trash2Icon className="size-3" />
+                                  <span>Remove</span>
+                                </Button>
+                              ) : (
+                                <Button
+                                  size="xs"
+                                  variant="outline"
+                                  disabled={rowBusy}
+                                  onClick={() =>
+                                    void handleToggleBoardPlacement(
+                                      board,
+                                      project,
+                                      isHidden ? "restore" : "place",
+                                    )
+                                  }
+                                >
+                                  <PlusIcon className="size-3" />
+                                  <span>{isHidden ? "Restore" : "Add"}</span>
+                                </Button>
+                              )}
+                            </div>
+
+                            {isVisible && existing ? (
+                              <div className="flex items-center justify-between gap-2 pl-5.5">
+                                <span className="text-2xs text-muted-foreground">Size</span>
+                                <ToggleGroup
+                                  variant="segmented"
+                                  value={[existing.size]}
+                                  disabled={rowBusy}
+                                  onValueChange={(vals) => {
+                                    const next = vals[0] as WidgetSize | undefined;
+                                    if (next) void handleResizeBoardPlacement(board, next);
+                                  }}
+                                >
+                                  {WIDGET_SIZE_ORDER.map((sz) => (
+                                    <Toggle key={sz} value={sz} className="h-5 px-2 text-2xs">
+                                      {WIDGET_SIZE_SHORT[sz]}
+                                    </Toggle>
+                                  ))}
+                                </ToggleGroup>
+                              </div>
+                            ) : null}
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  )}
+                </div>
+              </PopoverPopup>
+            </Popover>
+
+            <Menu>
+              <MenuTrigger
+                render={
+                  <Button
+                    variant="ghost-muted"
+                    size="icon-sm"
+                    aria-label="More widget actions"
+                    disabled={busy}
+                  />
+                }
+              >
+                <MoreHorizontalIcon className="size-4" />
+              </MenuTrigger>
+              <MenuPopup align="end" sideOffset={4}>
+                <MenuItem onClick={() => void handleCheck()}>
+                  <CheckCircle2Icon className="size-3.5" />
+                  <span>Run check</span>
+                </MenuItem>
+                <MenuItem onClick={() => void handleExportZip()}>
+                  <FileArchiveIcon className="size-3.5" />
+                  <span>Export .zip</span>
+                </MenuItem>
+                <MenuItem onClick={() => void handleExportJson()}>
+                  <FileJsonIcon className="size-3.5" />
+                  <span>Export .json</span>
+                </MenuItem>
+                <MenuSeparator />
+                <MenuItem variant="destructive" onClick={() => setDeleteDialogOpen(true)}>
+                  <Trash2Icon className="size-3.5" />
+                  <span>Delete widget</span>
+                </MenuItem>
+              </MenuPopup>
+            </Menu>
+          </div>
+        }
+      />
+
+      <ScrollArea
+        scrollFade
+        focusRing={false}
+        viewportTabIndex={-1}
+        className="topbar-scroll-fade min-h-0 flex-1"
+      >
+        <div className="mx-auto max-w-[960px] space-y-7 px-6 pt-8 pb-20 sm:px-10">
           {/* Capability approval banner */}
           {widget.status === "needs_approval" && reqApproval ? (
             <Alert variant="warning">
@@ -643,7 +1346,7 @@ export function WidgetView({ slug }: { readonly slug: WidgetSlug }) {
               <AlertDescription className="mt-1.5 space-y-3">
                 <p className="text-xs leading-relaxed">
                   This widget declares privileged capabilities bound to code digest{" "}
-                  <code className="rounded bg-background/50 px-1 py-0.5 font-mono text-[11px]">
+                  <code className="rounded bg-background/50 px-1 py-0.5 font-mono text-2xs">
                     {widget.codeDigest.slice(0, 12)}
                   </code>
                   . Any code edit invalidates approval until reviewed again.
@@ -652,7 +1355,12 @@ export function WidgetView({ slug }: { readonly slug: WidgetSlug }) {
                 {capabilityChips.length > 0 ? (
                   <div className="flex flex-wrap gap-1.5">
                     {capabilityChips.map((chip) => (
-                      <Badge key={chip.key} variant={chip.variant} size="sm">
+                      <Badge
+                        key={chip.key}
+                        variant={chip.variant === "secondary" ? "outline" : chip.variant}
+                        size="sm"
+                        className="font-mono"
+                      >
                         {chip.label}
                       </Badge>
                     ))}
@@ -676,369 +1384,585 @@ export function WidgetView({ slug }: { readonly slug: WidgetSlug }) {
             </Alert>
           ) : null}
 
-          {/* Check result banner */}
-          {checkResult ? (
-            <Alert variant={checkResult.ok ? "success" : "error"} size="compact">
-              <AlertTitle>
-                {checkResult.ok
-                  ? `All sizes valid (${checkResult.sizesChecked.map((s) => s.toUpperCase()).join(", ")})`
-                  : "Widget check failed"}
-              </AlertTitle>
-              {checkResult.errors.length > 0 || checkResult.warnings.length > 0 ? (
-                <AlertDescription>
-                  {[...checkResult.errors, ...checkResult.warnings].join(" · ")}
-                </AlertDescription>
-              ) : null}
-            </Alert>
-          ) : null}
-
           {/* TAB 1: Preview */}
-          {effectiveTab === "preview" ? (
-            <div className="space-y-6">
+          {activeTab === "preview" ? (
+            <div className="space-y-7">
               <div className="flex flex-wrap items-center justify-between gap-3">
-                <div className="flex items-center gap-2.5">
-                  <span className="text-xs font-medium text-muted-foreground">Board size</span>
+                <div className="flex items-center gap-2">
+                  <span className="text-xs font-medium text-muted-foreground">Size</span>
                   <ToggleGroup
                     variant="segmented"
                     value={[previewSize]}
                     onValueChange={(vals) => {
                       const next = vals[0] as WidgetSize | undefined;
-                      if (next) setPreviewSize(next);
+                      if (next) handlePreviewSizeChange(next);
                     }}
                   >
                     {WIDGET_SIZE_ORDER.map((sz) => (
-                      <Toggle key={sz} value={sz} className="px-2.5">
+                      <Toggle key={sz} value={sz} className="px-2.5 text-xs">
                         {WIDGET_SIZE_SHORT[sz]}
                       </Toggle>
                     ))}
                   </ToggleGroup>
                 </div>
 
-                {widgetSnapshot ? (
-                  <div className="flex items-center gap-3 text-xs text-muted-foreground tabular-nums">
-                    <span>Refreshed {relativeTime(widgetSnapshot.refreshedAt)}</span>
-                    <span>·</span>
-                    <span>{widgetSnapshot.durationMs}ms</span>
-                  </div>
-                ) : null}
-              </div>
+                <div className="flex flex-wrap items-center gap-3 text-xs text-muted-foreground tabular-nums">
+                  {showingFallbackSize && widgetSnapshot ? (
+                    <div className="flex items-center gap-1.5">
+                      <Badge variant="outline" size="sm">
+                        Cached from {WIDGET_SIZE_SHORT[widgetSnapshot.size]}
+                      </Badge>
+                      <Button
+                        size="xs"
+                        variant="ghost-muted"
+                        disabled={busy}
+                        onClick={() => void handleRefreshForSize(previewSize)}
+                      >
+                        <RefreshCwIcon className="size-3" />
+                        <span>Refresh for {WIDGET_SIZE_SHORT[previewSize]}</span>
+                      </Button>
+                    </div>
+                  ) : null}
 
-              {/* Real 12-column container-query preview stage */}
-              <div className="rounded-2xl border border-border/80 bg-muted/20 p-5 @container/studio-stage sm:p-7">
-                <div className="grid grid-cols-12">
-                  <div
-                    className={cn(
-                      "rounded-2xl border border-border/70 bg-background p-5 transition-all",
-                      previewStageSpanClass(previewSize),
-                    )}
-                  >
-                    {!(builtinSlug && BUILTIN_WIDGET_META[builtinSlug]?.bare) ? (
-                      <header className="mb-3 flex h-7 items-center gap-2">
-                        {builtinSlug ? (
-                          <BuiltinWidgetIcon slug={builtinSlug} />
-                        ) : (
-                          <PuzzleIcon className="size-3.5 shrink-0 text-muted-foreground" />
-                        )}
-                        <h2 className="truncate text-[13.5px] font-medium text-foreground">
-                          {title}
-                        </h2>
-                      </header>
-                    ) : null}
-                    {renderPreviewBody()}
-                  </div>
+                  {widget.manifest ? (
+                    <span className="inline-flex items-center gap-1.5">
+                      <ClockIcon className="size-3.5" />
+                      <span>{formatRefreshInterval(widget.manifest.refreshSeconds)}</span>
+                    </span>
+                  ) : null}
+
+                  {widgetSnapshot ? (
+                    <span>
+                      Refreshed {relativeTime(widgetSnapshot.refreshedAt, nowMs)} ·{" "}
+                      {widgetSnapshot.durationMs}ms
+                    </span>
+                  ) : null}
+
+                  {widget.gitCommitSha ? (
+                    <span className="inline-flex items-center gap-1 font-mono text-2xs">
+                      <GitCommitHorizontalIcon className="size-3.5" />
+                      <span>{widget.gitCommitSha.slice(0, 7)}</span>
+                    </span>
+                  ) : null}
                 </div>
               </div>
 
-              {/* 2-column summary: Capabilities + Checks & Placements */}
-              <div className="grid gap-6 md:grid-cols-2">
-                <section className="space-y-3 rounded-xl border border-border bg-card/30 p-4">
-                  <div className="flex items-center justify-between gap-2">
-                    <h3 className="text-xs font-medium text-muted-foreground">
-                      Declared capabilities
-                    </h3>
-                    {isCustom ? (
-                      <span className="font-mono text-[11px] text-muted-foreground">
-                        {widget.codeDigest.slice(0, 8)}
-                      </span>
-                    ) : null}
-                  </div>
+              {/* Single-layer crisp preview stage */}
+              <div className="rounded-xl border border-border bg-code p-6">
+                <div className={cn("@container/tile min-w-0", previewWidthClass(previewSize))}>
+                  <header className="mb-3 flex h-7 items-center gap-2">
+                    <PuzzleIcon className="size-3.5 shrink-0 text-muted-foreground" />
+                    <h2 className="truncate text-sm font-medium text-foreground">{title}</h2>
+                  </header>
+                  {renderCustomPreviewBody()}
+                </div>
+              </div>
 
-                  {!isCustom ? (
-                    <p className="text-xs leading-relaxed text-muted-foreground">
-                      Built into Echo. Reads reactive client state directly with zero sandbox
-                      overhead and no external network access.
-                    </p>
-                  ) : capabilityChips.length > 0 ? (
-                    <div className="space-y-3">
-                      <div className="flex flex-wrap gap-1.5">
-                        {capabilityChips.map((chip) => (
-                          <Badge key={chip.key} variant={chip.variant} size="sm">
-                            {chip.label}
-                          </Badge>
-                        ))}
+              {/* Stacked SettingsGroup sections */}
+              <div className="space-y-6">
+                {/* Checks */}
+                <section>
+                  <div className="mb-2 flex items-center justify-between gap-2">
+                    <h2 className="text-xs font-medium text-muted-foreground">Checks</h2>
+                    <Button
+                      size="xs"
+                      variant="ghost-muted"
+                      disabled={busy}
+                      onClick={() => void handleCheck()}
+                    >
+                      <CheckCircle2Icon className="size-3" />
+                      <span>{checkResult ? "Re-run check" : "Run check"}</span>
+                    </Button>
+                  </div>
+                  <SettingsGroup>
+                    {checkResult ? (
+                      <>
+                        <div className="flex items-center justify-between gap-3 px-4 py-3 text-xs">
+                          <span className="inline-flex items-center gap-2 font-medium text-foreground">
+                            {checkResult.ok ? (
+                              <CheckIcon className="size-3.5 text-success" />
+                            ) : (
+                              <AlertTriangleIcon className="size-3.5 text-destructive" />
+                            )}
+                            <span>Sizes validated</span>
+                          </span>
+                          <span className="text-muted-foreground">
+                            {checkResult.sizesChecked.length > 0
+                              ? checkResult.sizesChecked
+                                  .map((s) => WIDGET_SIZE_SHORT[s])
+                                  .join(", ")
+                              : "None passed"}
+                          </span>
+                        </div>
+                        <div className="flex items-center justify-between gap-3 px-4 py-3 text-xs">
+                          <span className="inline-flex items-center gap-2 font-medium text-foreground">
+                            {checkResult.warnings.length === 0 ? (
+                              <CheckIcon className="size-3.5 text-success" />
+                            ) : (
+                              <ShieldAlertIcon className="size-3.5 text-warning" />
+                            )}
+                            <span>Capability gates</span>
+                          </span>
+                          <span className="text-muted-foreground">
+                            {checkResult.warnings.length === 0
+                              ? "No approval gates"
+                              : `${checkResult.warnings.length} warning${checkResult.warnings.length === 1 ? "" : "s"}`}
+                          </span>
+                        </div>
+                        {checkResult.errors.length > 0 ? (
+                          <div className="px-4 py-3">
+                            <Alert variant="error" size="compact">
+                              <AlertTitle>Validation errors</AlertTitle>
+                              <AlertDescription>
+                                <ul className="list-disc space-y-0.5 pl-4">
+                                  {checkResult.errors.map((errText) => (
+                                    <li key={errText}>{errText}</li>
+                                  ))}
+                                </ul>
+                              </AlertDescription>
+                            </Alert>
+                          </div>
+                        ) : null}
+                        {checkResult.warnings.length > 0 ? (
+                          <div className="px-4 py-3">
+                            <Alert variant="warning" size="compact">
+                              <AlertTitle>Notes</AlertTitle>
+                              <AlertDescription>
+                                <ul className="list-disc space-y-0.5 pl-4">
+                                  {checkResult.warnings.map((warnText) => (
+                                    <li key={warnText}>{warnText}</li>
+                                  ))}
+                                </ul>
+                              </AlertDescription>
+                            </Alert>
+                          </div>
+                        ) : null}
+                      </>
+                    ) : (
+                      <div className="px-4 py-3.5 text-xs text-muted-foreground">
+                        Dry-run this widget across{" "}
+                        {widget.manifest?.sizes.map((s) => WIDGET_SIZE_SHORT[s]).join(", ") ??
+                          "all sizes"}{" "}
+                        to verify its manifest, output schema, and sandbox limits.
                       </div>
-                      <p className="text-xs text-muted-foreground">
-                        {activeApproval
-                          ? `Approved ${relativeTime(activeApproval.approvedAt)}${activeApproval.codeDigest ? ` for ${activeApproval.codeDigest.slice(0, 8)}` : ""}.`
-                          : reqApproval?.bindsCodeDigest
-                            ? "Requires explicit approval before sandbox execution."
-                            : "Read-only local capabilities — no approval gate required."}
-                      </p>
-                    </div>
-                  ) : (
-                    <p className="flex items-center gap-1.5 text-xs text-muted-foreground">
-                      <ShieldCheckIcon className="size-3.5 text-success" />
-                      <span>Pure static widget — no capabilities requested.</span>
-                    </p>
-                  )}
+                    )}
+                  </SettingsGroup>
                 </section>
 
-                <section className="space-y-3 rounded-xl border border-border bg-card/30 p-4">
-                  <div className="flex items-center justify-between gap-2">
-                    <h3 className="text-xs font-medium text-muted-foreground">
-                      Checks &amp; board placements
-                    </h3>
-                    <span className="text-xs text-muted-foreground tabular-nums">
+                {/* Declared capabilities */}
+                <section>
+                  <div className="mb-2 flex items-center justify-between gap-2">
+                    <h2 className="text-xs font-medium text-muted-foreground">
+                      Declared capabilities
+                    </h2>
+                    <span className="font-mono text-2xs text-muted-foreground">
+                      {widget.codeDigest.slice(0, 8)}
+                    </span>
+                  </div>
+                  <SettingsGroup>
+                    <div className="space-y-3 px-4 py-3.5">
+                      {capabilityChips.length > 0 ? (
+                        <>
+                          <div className="flex flex-wrap gap-1.5">
+                            {capabilityChips.map((chip) => (
+                              <Badge
+                                key={chip.key}
+                                variant={chip.variant === "secondary" ? "outline" : chip.variant}
+                                size="sm"
+                                className="font-mono"
+                              >
+                                {chip.label}
+                              </Badge>
+                            ))}
+                          </div>
+                          <p className="text-xs text-muted-foreground">
+                            {activeApproval
+                              ? `Approved ${relativeTime(activeApproval.approvedAt, nowMs)}${activeApproval.codeDigest ? ` for ${activeApproval.codeDigest.slice(0, 8)}` : ""}.`
+                              : reqApproval?.bindsCodeDigest
+                                ? "Requires explicit approval before sandbox execution."
+                                : "Read-only local capabilities, no approval gate required."}
+                          </p>
+                        </>
+                      ) : (
+                        <p className="flex items-center gap-1.5 text-xs text-muted-foreground">
+                          <ShieldCheckIcon className="size-3.5 text-success" />
+                          <span>Pure static widget, no capabilities requested.</span>
+                        </p>
+                      )}
+                    </div>
+                  </SettingsGroup>
+                </section>
+
+                {/* Shown on */}
+                <section>
+                  <div className="mb-2 flex items-center justify-between gap-2">
+                    <h2 className="text-xs font-medium text-muted-foreground">Shown on</h2>
+                    <span className="text-2xs text-muted-foreground tabular-nums">
                       {placements.length} {placements.length === 1 ? "board" : "boards"}
                     </span>
                   </div>
-
-                  {placements.length === 0 ? (
-                    <p className="text-xs text-muted-foreground">
-                      Not placed on any board yet. Add it from any board&apos;s widget gallery.
-                    </p>
-                  ) : (
-                    <ul className="divide-y divide-border/70 border-t border-border/70">
-                      {placements.map(({ bw, board, project }) => (
-                        <li key={bw.id}>
-                          <button
-                            type="button"
-                            className="-mx-1.5 flex w-[calc(100%+0.75rem)] cursor-pointer items-center justify-between gap-2 rounded-lg px-1.5 py-2 text-left text-xs transition-colors hover:bg-accent/45"
-                            onClick={() => {
-                              if (project) {
-                                if (board.slug === "board") {
-                                  void navigate({
-                                    to: "/echo/projects/$projectId/board",
-                                    params: { projectId: project.id },
-                                  });
-                                } else {
-                                  void navigate({
-                                    to: "/echo/projects/$projectId/boards/$slug",
-                                    params: { projectId: project.id, slug: board.slug },
-                                  });
-                                }
-                              } else if (board.slug === "board") {
-                                void navigate({ to: "/echo/board" });
-                              } else {
-                                void navigate({
-                                  to: "/echo/boards/$slug",
-                                  params: { slug: board.slug },
-                                });
-                              }
-                            }}
-                          >
-                            <div className="flex min-w-0 items-center gap-2">
-                              {project ? (
-                                <ProjectMonogram
-                                  name={project.name}
-                                  color={project.color}
-                                  size="xs"
-                                />
-                              ) : (
-                                <LayoutGridIcon className="size-3.5 shrink-0 text-muted-foreground" />
-                              )}
-                              <span className="truncate font-medium text-foreground">
-                                {project ? `${project.name} · ${board.title}` : `Home · ${board.title}`}
-                              </span>
-                            </div>
-                            <div className="flex shrink-0 items-center gap-1.5">
-                              {bw.hidden ? (
-                                <Badge variant="outline" size="sm">
-                                  Hidden
-                                </Badge>
-                              ) : null}
-                              <Badge variant="secondary" size="sm">
-                                {WIDGET_SIZE_SHORT[bw.size]}
+                  <SettingsGroup>
+                    {placements.length === 0 ? (
+                      <div className="px-4 py-3.5 text-xs text-muted-foreground">
+                        Not placed on any board yet. Use &ldquo;Add to board&rdquo; in the top bar
+                        to place it on Home or a project board.
+                      </div>
+                    ) : (
+                      placements.map(({ bw, board, project }) => (
+                        <button
+                          key={bw.id}
+                          type="button"
+                          className="flex w-full cursor-pointer items-center justify-between gap-3 px-4 py-3 text-left text-xs transition-colors hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+                          onClick={() => navigateToBoard(board, project)}
+                        >
+                          <div className="flex min-w-0 items-center gap-2.5">
+                            {project ? (
+                              <ProjectMonogram
+                                name={project.name}
+                                color={project.color}
+                                size="xs"
+                              />
+                            ) : (
+                              <LayoutGridIcon className="size-3.5 shrink-0 text-muted-foreground" />
+                            )}
+                            <span className="truncate text-sm font-medium text-foreground">
+                              {project
+                                ? `${project.name} · ${board.title}`
+                                : `Home · ${board.title}`}
+                            </span>
+                          </div>
+                          <div className="flex shrink-0 items-center gap-1.5">
+                            {bw.hidden ? (
+                              <Badge variant="outline" size="sm">
+                                Hidden
                               </Badge>
-                            </div>
-                          </button>
-                        </li>
-                      ))}
-                    </ul>
-                  )}
+                            ) : null}
+                            <Badge variant="secondary" size="sm">
+                              {WIDGET_SIZE_SHORT[bw.size]}
+                            </Badge>
+                          </div>
+                        </button>
+                      ))
+                    )}
+                  </SettingsGroup>
                 </section>
               </div>
             </div>
           ) : null}
 
           {/* TAB 2: Data */}
-          {effectiveTab === "data" ? (
+          {activeTab === "data" ? (
             <div className="space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex flex-wrap items-center gap-3 text-xs text-muted-foreground tabular-nums">
                   {widgetSnapshot ? (
                     <>
-                      <span>Refreshed {relativeTime(widgetSnapshot.refreshedAt)}</span>
+                      <span>Refreshed {relativeTime(widgetSnapshot.refreshedAt, nowMs)}</span>
                       <span>·</span>
-                      <span>Size {widgetSnapshot.size.toUpperCase()}</span>
+                      <span>Size {WIDGET_SIZE_SHORT[widgetSnapshot.size]}</span>
                       <span>·</span>
                       <span>Duration {widgetSnapshot.durationMs}ms</span>
                     </>
                   ) : (
-                    <span>{isCustom ? "No snapshot recorded yet" : "Live client state summary"}</span>
+                    <span>No snapshot recorded yet</span>
                   )}
                 </div>
 
-                <Button
-                  size="xs"
-                  variant="outline"
-                  onClick={() => {
-                    void navigator.clipboard.writeText(dataJsonText);
-                    toastManager.add({ title: "Copied JSON to clipboard", type: "success" });
-                  }}
-                >
+                <Button size="xs" variant="outline" onClick={() => void handleCopyJson()}>
                   <CopyIcon className="size-3.5" />
                   <span>Copy JSON</span>
                 </Button>
               </div>
 
-              <pre className="max-h-[520px] overflow-auto rounded-xl border border-border bg-code p-4 font-mono text-xs leading-relaxed text-foreground">
+              <pre className="max-h-[540px] overflow-auto rounded-xl border border-border bg-code p-4 font-mono text-xs leading-relaxed text-foreground">
                 {dataJsonText}
               </pre>
             </div>
           ) : null}
 
-          {/* TAB 3: Code (custom widgets) */}
-          {effectiveTab === "code" && isCustom ? (
-            <div className="space-y-4">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex flex-wrap items-center gap-1">
-                  {fileNames.map((fileName) => {
-                    const dirty = files[fileName] !== savedFiles[fileName];
-                    return (
-                      <button
-                        key={fileName}
-                        type="button"
-                        onClick={() => setActiveFile(fileName)}
-                        className={cn(
-                          "inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-[7px] px-2.5 font-mono text-xs transition-colors",
-                          activeFile === fileName
-                            ? "bg-accent font-medium text-foreground"
-                            : "text-muted-foreground hover:bg-accent/50 hover:text-foreground",
-                        )}
-                      >
-                        <span>{fileName}</span>
-                        {dirty ? (
-                          <span className="size-1.5 rounded-full bg-warning" />
-                        ) : null}
-                      </button>
-                    );
-                  })}
-                </div>
-
-                <ToggleGroup
-                  variant="segmented"
-                  value={[codeLayout]}
-                  onValueChange={(vals) => {
-                    const next = vals[0] as "editor" | "split" | undefined;
-                    if (next) setCodeLayout(next);
-                  }}
-                >
-                  <Toggle value="editor">
-                    <Code2Icon className="size-3.5" />
-                    <span>Editor</span>
-                  </Toggle>
-                  <Toggle value="split">
-                    <Columns2Icon className="size-3.5" />
-                    <span>Split with Preview</span>
-                  </Toggle>
-                </ToggleGroup>
-              </div>
-
-              <div
-                className={cn(
-                  "grid gap-5",
-                  codeLayout === "split" ? "lg:grid-cols-2" : "grid-cols-1",
-                )}
-              >
-                <div className="space-y-3">
-                  <Textarea
-                    rows={18}
-                    spellCheck={false}
-                    className="bg-code [&_textarea]:max-h-[520px] [&_textarea]:min-h-[380px] [&_textarea]:overflow-y-auto [&_textarea]:font-mono [&_textarea]:text-xs [&_textarea]:leading-relaxed"
-                    value={files[activeFile] ?? ""}
-                    onChange={(e) =>
-                      setFiles((prev) => ({ ...prev, [activeFile]: e.target.value }))
-                    }
-                  />
-
-                  <div className="flex flex-wrap items-center gap-2">
-                    <Input
-                      size="compact"
-                      className="min-w-[220px] flex-1"
-                      placeholder="Commit message (saved to widget git repo)"
-                      value={commitMessage}
-                      onChange={(e) => setCommitMessage(e.target.value)}
-                      onKeyDown={(e) => {
-                        if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
-                          e.preventDefault();
-                          void handleSave();
-                        }
-                      }}
-                    />
-                    <Button size="sm" disabled={busy} onClick={() => void handleSave()}>
-                      {busy ? <Spinner size="xs" /> : <SaveIcon className="size-3.5" />}
-                      <span>Save &amp; commit</span>
-                    </Button>
-                  </div>
-                </div>
-
-                {codeLayout === "split" ? (
-                  <div className="flex flex-col rounded-xl border border-border bg-muted/20 p-4">
-                    <div className="mb-3 flex items-center justify-between gap-2">
-                      <span className="text-xs font-medium text-muted-foreground">
-                        Live preview ({previewSize.toUpperCase()})
-                      </span>
-                      <ToggleGroup
-                        variant="segmented"
-                        value={[previewSize]}
-                        onValueChange={(vals) => {
-                          const next = vals[0] as WidgetSize | undefined;
-                          if (next) setPreviewSize(next);
-                        }}
-                      >
-                        {WIDGET_SIZE_ORDER.map((sz) => (
-                          <Toggle key={sz} value={sz} className="h-5.5 px-2 text-[11px]">
-                            {WIDGET_SIZE_SHORT[sz]}
-                          </Toggle>
-                        ))}
-                      </ToggleGroup>
-                    </div>
-                    <div className="rounded-xl border border-border/70 bg-background p-4">
-                      {renderPreviewBody()}
-                    </div>
-                  </div>
-                ) : null}
-              </div>
-            </div>
-          ) : null}
-
-          {/* TAB 4: History (custom widgets) */}
-          {effectiveTab === "history" && isCustom ? (
-            history.length === 0 ? (
-              <div className="rounded-xl border border-dashed border-input p-6 text-xs text-muted-foreground">
-                No git commits recorded for this widget yet. Save a change in the Code tab to create
-                a version.
+          {/* TAB 3: Code */}
+          {activeTab === "code" ? (
+            filesLoading ? (
+              <div className="space-y-3">
+                <Skeleton className="h-8 w-56 rounded-lg" />
+                <Skeleton className="h-96 w-full rounded-xl" />
               </div>
             ) : (
-              <ol className="divide-y divide-border/70 rounded-xl border border-border bg-card/30">
+              <div className="space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-1">
+                    {fileNames.map((fileName) => {
+                      const dirty = files[fileName] !== savedFiles[fileName];
+                      return (
+                        <button
+                          key={fileName}
+                          type="button"
+                          onClick={() => setActiveFile(fileName)}
+                          className={cn(
+                            "inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-md px-2.5 font-mono text-xs transition-colors focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none",
+                            activeFile === fileName
+                              ? "bg-accent font-medium text-foreground"
+                              : "text-muted-foreground hover:bg-accent hover:text-foreground",
+                          )}
+                        >
+                          <span>{fileName}</span>
+                          {dirty ? (
+                            <span className="size-1.5 rounded-full bg-warning" />
+                          ) : null}
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  <ToggleGroup
+                    variant="segmented"
+                    value={[codeLayout]}
+                    onValueChange={(vals) => {
+                      const next = vals[0] as "editor" | "split" | undefined;
+                      if (next) setCodeLayout(next);
+                    }}
+                  >
+                    <Toggle value="editor">
+                      <Code2Icon className="size-3.5" />
+                      <span>Editor</span>
+                    </Toggle>
+                    <Toggle value="split">
+                      <Columns2Icon className="size-3.5" />
+                      <span>Split with Preview</span>
+                    </Toggle>
+                  </ToggleGroup>
+                </div>
+
+                <div
+                  className={cn(
+                    "grid gap-5",
+                    codeLayout === "split" ? "lg:grid-cols-2" : "grid-cols-1",
+                  )}
+                >
+                  <div className="space-y-3">
+                    <Textarea
+                      rows={18}
+                      spellCheck={false}
+                      aria-label={`Source code for ${activeFile}`}
+                      className="bg-code [&_textarea]:max-h-[520px] [&_textarea]:min-h-[380px] [&_textarea]:overflow-y-auto [&_textarea]:font-mono [&_textarea]:text-xs [&_textarea]:leading-relaxed"
+                      value={files[activeFile] ?? ""}
+                      onChange={(e) =>
+                        setFiles((prev) => ({ ...prev, [activeFile]: e.target.value }))
+                      }
+                      onKeyDown={handleCodeEditorKeyDown}
+                    />
+
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Input
+                        size="compact"
+                        className="min-w-[200px] flex-1"
+                        placeholder="Commit message (saved to widget git repo)"
+                        value={commitMessage}
+                        onChange={(e) => setCommitMessage(e.target.value)}
+                        onKeyDown={(e) => {
+                          if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+                            e.preventDefault();
+                            if (hasUnsavedChanges && !busy) void handleSave(true);
+                          } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "s") {
+                            e.preventDefault();
+                            if (hasUnsavedChanges && !busy) void handleSave(false);
+                          }
+                        }}
+                      />
+                      <Button
+                        size="sm"
+                        variant="ghost-muted"
+                        disabled={!hasUnsavedChanges || busy}
+                        onClick={handleDiscardChanges}
+                      >
+                        <Undo2Icon className="size-3.5" />
+                        <span>Discard</span>
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        disabled={!hasUnsavedChanges || busy}
+                        onClick={() => void handleSave(false)}
+                      >
+                        <SaveIcon className="size-3.5" />
+                        <span>Save</span>
+                      </Button>
+                      <Button
+                        size="sm"
+                        disabled={!hasUnsavedChanges || busy}
+                        onClick={() => void handleSave(true)}
+                      >
+                        {busy ? <Spinner size="xs" /> : <PlayIcon className="size-3.5" />}
+                        <span>Save &amp; Run</span>
+                      </Button>
+                    </div>
+                  </div>
+
+                  {codeLayout === "split" ? (
+                    <div className="flex flex-col rounded-xl border border-border bg-code p-5">
+                      <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex items-center gap-2">
+                          <span className="text-xs font-medium text-muted-foreground">
+                            Live preview ({WIDGET_SIZE_SHORT[previewSize]})
+                          </span>
+                          {hasUnsavedChanges ? (
+                            <Badge variant="warning" size="sm">
+                              Unsaved changes
+                            </Badge>
+                          ) : null}
+                        </div>
+                        <ToggleGroup
+                          variant="segmented"
+                          value={[previewSize]}
+                          onValueChange={(vals) => {
+                            const next = vals[0] as WidgetSize | undefined;
+                            if (next) handlePreviewSizeChange(next);
+                          }}
+                        >
+                          {WIDGET_SIZE_ORDER.map((sz) => (
+                            <Toggle key={sz} value={sz} className="h-5.5 px-2 text-2xs">
+                              {WIDGET_SIZE_SHORT[sz]}
+                            </Toggle>
+                          ))}
+                        </ToggleGroup>
+                      </div>
+                      <div className="flex flex-1 items-start justify-start overflow-x-auto">
+                        <div
+                          className={cn(
+                            "@container/tile w-full min-w-0",
+                            splitPreviewWidthClass(previewSize),
+                          )}
+                        >
+                          {renderCustomPreviewBody()}
+                        </div>
+                      </div>
+                    </div>
+                  ) : null}
+                </div>
+
+                {/* Collapsible SDK Reference */}
+                <Collapsible open={sdkRefOpen} onOpenChange={setSdkRefOpen}>
+                  <CollapsibleTrigger className="flex w-full items-center justify-between rounded-xl border border-border bg-card px-4 py-2.5 text-xs font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground">
+                    <span className="inline-flex items-center gap-2">
+                      <BookOpenIcon className="size-3.5" />
+                      <span>Widget SDK Reference (@echo/widget-sdk)</span>
+                    </span>
+                    <ChevronDownIcon
+                      className={cn(
+                        "size-3.5 transition-transform duration-150",
+                        sdkRefOpen && "rotate-180",
+                      )}
+                    />
+                  </CollapsibleTrigger>
+                  <CollapsiblePanel>
+                    <div className="mt-2 grid gap-4 rounded-xl border border-border bg-card p-4 text-xs md:grid-cols-2">
+                      <div className="space-y-2">
+                        <h4 className="font-medium text-foreground">Entry &amp; Context</h4>
+                        <pre className="overflow-x-auto rounded-lg border border-border bg-code p-3 font-mono text-2xs leading-relaxed text-foreground">
+{`import { defineWidget, ui, nav } from "@echo/widget-sdk";
+
+export default defineWidget({
+  async read(ctx) {
+    // ctx.now, ctx.size ("s" | "l" | "xl"), ctx.config
+    // ctx.echo.* (requires capabilities.echoRead)
+    // ctx.t3.*   (requires capabilities.t3Read)
+    // ctx.http.get(url, headers) (allowlisted in widget.json)
+    // ctx.mcp.call(server, tool, args) (allowlisted in widget.json)
+    // ctx.exec.run(command, args) (requires exec approval)
+    return { updatedAt: ctx.now };
+  },
+  render(data, { size }) {
+    return ui.row([
+      ui.stat("OK", size === "s" ? "Healthy" : "All systems ready"),
+    ]);
+  },
+});`}
+                        </pre>
+                      </div>
+
+                      <div className="space-y-3">
+                        <div className="space-y-1">
+                          <h4 className="font-medium text-foreground">
+                            Context APIs (capabilities in widget.json)
+                          </h4>
+                          <ul className="space-y-1 font-mono text-2xs text-muted-foreground">
+                            <li>
+                              <span className="text-foreground">ctx.echo</span>: projects(),
+                              goals(), checks(), actions(), getState()
+                            </li>
+                            <li>
+                              <span className="text-foreground">ctx.t3</span>: threads(),
+                              pullRequests(), issues(), usage(), environments(), getState()
+                            </li>
+                            <li>
+                              <span className="text-foreground">ctx.http</span>: get(url, headers) /
+                              getJson(url) / getText(url)
+                            </li>
+                            <li>
+                              <span className="text-foreground">ctx.mcp</span>: call(server, tool,
+                              args)
+                            </li>
+                            <li>
+                              <span className="text-foreground">ctx.exec</span>: run(command, args)
+                            </li>
+                          </ul>
+                        </div>
+
+                        <div className="space-y-1">
+                          <h4 className="font-medium text-foreground">UI Blocks (ui.*)</h4>
+                          <p className="font-mono text-2xs leading-relaxed text-muted-foreground">
+                            stack · row · stat · kv · list · table · timeline · chart · progress ·
+                            badge · alert · empty · button
+                          </p>
+                        </div>
+
+                        <div className="space-y-1">
+                          <h4 className="font-medium text-foreground">
+                            Navigation Actions (nav.*)
+                          </h4>
+                          <p className="font-mono text-2xs leading-relaxed text-muted-foreground">
+                            openThread · openAction · openGoal · openUrl (http/https only) ·
+                            refresh · askOrchestrator
+                          </p>
+                        </div>
+
+                        <div className="space-y-1">
+                          <h4 className="font-medium text-foreground">Shortcuts</h4>
+                          <p className="text-2xs text-muted-foreground">
+                            Cmd/Ctrl+S saves to git · Cmd/Ctrl+Enter saves &amp; runs preview
+                          </p>
+                        </div>
+                      </div>
+                    </div>
+                  </CollapsiblePanel>
+                </Collapsible>
+              </div>
+            )
+          ) : null}
+
+          {/* TAB 4: History */}
+          {activeTab === "history" ? (
+            filesLoading ? (
+              <div className="space-y-2">
+                <Skeleton className="h-14 w-full rounded-xl" />
+                <Skeleton className="h-14 w-full rounded-xl" />
+              </div>
+            ) : history.length === 0 ? (
+              <SettingsGroup>
+                <div className="px-4 py-5 text-xs text-muted-foreground">
+                  No git commits recorded for this widget yet. Save a change in the Code tab to
+                  create a version.
+                </div>
+              </SettingsGroup>
+            ) : (
+              <SettingsGroup>
                 {history.map((entry, idx) => {
                   const isHead =
                     widget.gitCommitSha !== null
                       ? entry.commitSha === widget.gitCommitSha
                       : idx === 0;
                   return (
-                    <li
+                    <div
                       key={entry.commitSha}
                       className="flex flex-wrap items-center gap-3 px-4 py-3 text-xs"
                     >
@@ -1046,11 +1970,11 @@ export function WidgetView({ slug }: { readonly slug: WidgetSlug }) {
                         {entry.commitSha.slice(0, 7)}
                       </code>
                       <div className="min-w-0 flex-1">
-                        <p className="truncate text-[13.5px] font-medium text-foreground">
+                        <p className="truncate text-sm font-medium text-foreground">
                           {entry.message}
                         </p>
                         <p className="mt-0.5 text-xs text-muted-foreground tabular-nums">
-                          {formatShortDate(entry.at)} · {relativeTime(entry.at)}
+                          {formatShortDate(entry.at)} · {relativeTime(entry.at, nowMs)}
                         </p>
                       </div>
                       <div className="flex shrink-0 items-center gap-2">
@@ -1070,46 +1994,79 @@ export function WidgetView({ slug }: { readonly slug: WidgetSlug }) {
                           </Button>
                         )}
                       </div>
-                    </li>
+                    </div>
                   );
                 })}
-              </ol>
+              </SettingsGroup>
             )
           ) : null}
         </div>
       </ScrollArea>
 
       {/* Docked bottom "Describe a change..." bar for custom widgets */}
-      {isCustom ? (
-        <footer className="shrink-0 border-t border-border/70 bg-background/85 px-5 py-3 backdrop-blur-md sm:px-9">
-          <form
-            className="mx-auto flex max-w-[1140px] items-center gap-2"
-            onSubmit={(e) => {
-              e.preventDefault();
-              handleDescribeChangeSubmit();
-            }}
+      <footer className="surface-glass shrink-0 border-t border-border px-6 py-3 sm:px-10">
+        <form
+          className="mx-auto flex max-w-[960px] items-center gap-2"
+          onSubmit={(e) => {
+            e.preventDefault();
+            handleDescribeChangeSubmit();
+          }}
+        >
+          <div className="relative flex flex-1 items-center">
+            <MessageSquareIcon className="pointer-events-none absolute left-3 z-10 size-3.5 text-muted-foreground" />
+            <Input
+              className="w-full [&_input]:pl-8"
+              placeholder={`Describe a change to "${title}"...`}
+              value={changePrompt}
+              onChange={(e) => setChangePrompt(e.target.value)}
+            />
+          </div>
+          <Button
+            type="submit"
+            size="sm"
+            disabled={!changePrompt.trim()}
+            aria-label="Draft change in orchestrator"
           >
-            <div className="relative flex flex-1 items-center">
-              <SparklesIcon className="pointer-events-none absolute left-3 z-10 size-3.5 text-muted-foreground" />
-              <Input
-                className="w-full [&_input]:pl-8"
-                placeholder={`Describe a change to "${title}"...`}
-                value={changePrompt}
-                onChange={(e) => setChangePrompt(e.target.value)}
-              />
-            </div>
+            <ArrowUpIcon className="size-3.5" />
+            <span className="hidden sm:inline">Draft in orchestrator</span>
+          </Button>
+        </form>
+      </footer>
+
+      {/* Delete custom widget confirmation */}
+      <AlertDialog
+        open={deleteDialogOpen}
+        onOpenChange={(open) => {
+          if (!open && !deleting) setDeleteDialogOpen(false);
+        }}
+      >
+        <AlertDialogPopup>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Delete widget &ldquo;{title}&rdquo;?</AlertDialogTitle>
+            <AlertDialogDescription>
+              This permanently removes the custom widget, its local files, and all placements on
+              your boards.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogClose
+              render={
+                <Button variant="outline" disabled={deleting}>
+                  Cancel
+                </Button>
+              }
+            />
             <Button
-              type="submit"
-              size="sm"
-              disabled={!changePrompt.trim()}
-              aria-label="Draft change in orchestrator"
+              variant="destructive"
+              disabled={deleting}
+              onClick={() => void handleDeleteWidget()}
             >
-              <ArrowUpIcon className="size-3.5" />
-              <span className="hidden sm:inline">Draft in orchestrator</span>
+              {deleting ? <Spinner size="xs" /> : <Trash2Icon className="size-3.5" />}
+              <span>{deleting ? "Deleting..." : "Delete widget"}</span>
             </Button>
-          </form>
-        </footer>
-      ) : null}
+          </AlertDialogFooter>
+        </AlertDialogPopup>
+      </AlertDialog>
     </SidebarInset>
   );
 }

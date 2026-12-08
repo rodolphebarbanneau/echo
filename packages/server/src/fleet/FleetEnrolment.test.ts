@@ -1,0 +1,298 @@
+import { describe, expect, it } from "vite-plus/test";
+import {
+  AuthAccessWriteScope,
+  AuthOrchestrationOperateScope,
+  AuthOrchestrationReadScope,
+  AuthSettingsWriteScope,
+  AuthTerminalOperateScope,
+  type AuthEnvironmentScope,
+} from "@t3tools/contracts";
+import type { EnvironmentId } from "@echo/contracts";
+import { ChangeFeed } from "../api/ChangeFeed.ts";
+import type { EchoHost } from "../host/EchoHost.ts";
+import { EchoDatabase } from "../persistence/EchoDatabase.ts";
+import { EchoStore } from "../persistence/EchoStore.ts";
+import { FleetEnrolment, narrowDeviceScopes } from "./FleetEnrolment.ts";
+import type { T3Gateway } from "./T3Gateway.ts";
+
+describe("FleetEnrolment device isolation & scope narrowing", () => {
+  it("mints a dedicated fresh Master pairing credential, narrows scopes excluding access:write, and NEVER revokes admin session", async () => {
+    const db = new EchoDatabase(":memory:");
+    const feed = new ChangeFeed();
+    const store = new EchoStore(db, feed);
+    const secrets = new Map<string, string>();
+    const revokedMasterSessions: Array<string> = [];
+    const revokedWorkerSessions: Array<{ envId: EnvironmentId; sessionId: string }> = [];
+    const issuedWorkerScopes: Array<ReadonlyArray<AuthEnvironmentScope>> = [];
+    const issuedMasterScopes: Array<ReadonlyArray<AuthEnvironmentScope>> = [];
+
+    const host: EchoHost = {
+      echoHome: "/tmp/echo-fleet-test",
+      masterEnvironmentId: "env_master" as EnvironmentId,
+      masterLoopbackUrl: "http://127.0.0.1:3773",
+      masterVersion: "0.1.14-real",
+      getMasterLoopbackToken: async () => "master_loopback_tok",
+      getSecret: async (k) => secrets.get(k) ?? null,
+      setSecret: async (k, v) => {
+        secrets.set(k, v);
+      },
+      deleteSecret: async (k) => {
+        secrets.delete(k);
+      },
+      registerOrchestratorMcp: async () => undefined,
+      issueMasterPairingCredential: async (input) => {
+        issuedMasterScopes.push(input.scopes);
+        return {
+          pairingUrl: "http://127.0.0.1:3773/pair?token=fresh_master_pair_tok",
+          sessionId: "master_device_sess_42",
+        };
+      },
+      revokeMasterSession: async (sid) => {
+        revokedMasterSessions.push(sid);
+        return true;
+      },
+    };
+
+    const gateway = {
+      redeemPairingUrl: async () => ({
+        environmentId: "env_worker_1" as EnvironmentId,
+        endpointUrl: "http://10.0.0.9:3773",
+        name: "Build Box",
+        sessionToken: "worker_tok",
+        // Worker only has read + operate (NOT terminal:operate!)
+        scopes: [AuthOrchestrationReadScope, AuthOrchestrationOperateScope, AuthAccessWriteScope],
+        t3Version: "0.1.14",
+        capabilities: ["threads"],
+      }),
+      createScopedPairingCredential: async (input: {
+        environmentId: EnvironmentId;
+        scopes: ReadonlyArray<AuthEnvironmentScope>;
+        label: string;
+      }) => {
+        issuedWorkerScopes.push(input.scopes);
+        return {
+          pairingUrl: "http://10.0.0.9:3773/pair?token=worker_pair_tok",
+          sessionId: "worker_device_sess_77",
+        };
+      },
+      revokeWorkerSession: async (envId: EnvironmentId, sessionId: string) => {
+        revokedWorkerSessions.push({ envId, sessionId });
+        return true;
+      },
+    } as unknown as T3Gateway;
+
+    const enrolment = new FleetEnrolment(store, host, gateway);
+    const masterEnv = enrolment.ensureMasterEnvironment();
+    expect(masterEnv.t3Version).toBe("0.1.14-real");
+
+    await enrolment.addWorker("user:admin_sess_1", "http://10.0.0.9:3773/pair?token=bootstrap");
+
+    const callerAdminScopes: ReadonlyArray<AuthEnvironmentScope> = [
+      AuthOrchestrationReadScope,
+      AuthOrchestrationOperateScope,
+      AuthTerminalOperateScope,
+      AuthSettingsWriteScope,
+      AuthAccessWriteScope,
+    ];
+
+    const enrolled = await enrolment.enrolDevice({
+      actor: "user:admin_sess_1",
+      label: "iPad Pro",
+      callerScopes: callerAdminScopes,
+      // Even if caller requests access:write or settings:write, narrowDeviceScopes strips them!
+      scopes: [
+        AuthOrchestrationReadScope,
+        AuthOrchestrationOperateScope,
+        AuthTerminalOperateScope,
+        AuthSettingsWriteScope,
+        AuthAccessWriteScope,
+      ],
+    });
+
+    // Device has its OWN fresh Master session ID — NEVER the admin's session ID!
+    expect(enrolled.device.masterSessionId).toBe("master_device_sess_42");
+    expect(enrolled.device.masterSessionId).not.toBe("admin_sess_1");
+
+    // Credentials include BOTH Master + Worker
+    expect(enrolled.credentials).toHaveLength(2);
+    expect(enrolled.credentials[0]?.environmentId).toBe("env_master");
+    expect(enrolled.credentials[0]?.pairingUrl).toBe(
+      "http://127.0.0.1:3773/pair?token=fresh_master_pair_tok",
+    );
+    expect(enrolled.credentials[1]?.environmentId).toBe("env_worker_1");
+
+    // Master & Worker scopes strictly exclude access:write and settings:write
+    expect(issuedMasterScopes[0]).not.toContain(AuthAccessWriteScope);
+    expect(issuedMasterScopes[0]).not.toContain(AuthSettingsWriteScope);
+    // Worker scopes also intersected with worker's own scopes (no terminal:operate since worker didn't have it)
+    expect(issuedWorkerScopes[0]).toEqual([
+      AuthOrchestrationReadScope,
+      AuthOrchestrationOperateScope,
+    ]);
+
+    // Revoking device revokes ONLY the device's own Master session + worker session — NEVER admin_sess_1!
+    const revokeRes = await enrolment.revokeDevice("user:admin_sess_1", enrolled.device.id);
+    expect(revokeRes.revokedWorkerCount).toBe(1);
+    expect(revokedMasterSessions).toEqual(["master_device_sess_42"]);
+    expect(revokedMasterSessions).not.toContain("admin_sess_1");
+    expect(revokedWorkerSessions).toEqual([
+      { envId: "env_worker_1", sessionId: "worker_device_sess_77" },
+    ]);
+
+    // Direct helper check: caller with read-only scope cannot escalate worker grant to operate
+    expect(
+      narrowDeviceScopes(
+        undefined,
+        [AuthOrchestrationReadScope],
+        [AuthOrchestrationReadScope, AuthOrchestrationOperateScope],
+      ),
+    ).toEqual([AuthOrchestrationReadScope]);
+
+    db.close();
+  });
+
+  it("passes matchLabels & excludeSessionId on revokeDevice, rolls back partial worker enrolment, and cleans up on removeWorker", async () => {
+    const db = new EchoDatabase(":memory:");
+    const feed = new ChangeFeed();
+    const store = new EchoStore(db, feed);
+    const secrets = new Map<string, string>();
+    const revokedMasterCalls: Array<{
+      sessionId: string;
+      options?: { readonly matchLabels?: ReadonlyArray<string>; readonly excludeSessionId?: string } | undefined;
+    }> = [];
+    const revokedWorkerCalls: Array<{
+      envId: EnvironmentId;
+      sessionId: string;
+      options?: { readonly matchLabels?: ReadonlyArray<string> } | undefined;
+    }> = [];
+    const revokedCurrentWorkerEnvs: Array<EnvironmentId> = [];
+    let failSecondWorker = true;
+    let workerCallCount = 0;
+
+    const host: EchoHost = {
+      echoHome: "/tmp/echo-fleet-rollback",
+      masterEnvironmentId: "env_master" as EnvironmentId,
+      masterLoopbackUrl: "http://127.0.0.1:3773",
+      masterVersion: "0.1.14",
+      getMasterLoopbackToken: async () => "master_loopback_tok",
+      getSecret: async (k) => secrets.get(k) ?? null,
+      setSecret: async (k, v) => {
+        secrets.set(k, v);
+      },
+      deleteSecret: async (k) => {
+        secrets.delete(k);
+      },
+      registerOrchestratorMcp: async () => undefined,
+      issueMasterPairingCredential: async (input) => ({
+        pairingUrl: `http://127.0.0.1:3773/pair?label=${encodeURIComponent(input.label)}`,
+        sessionId: `master_sess_${workerCallCount}`,
+      }),
+      revokeMasterSession: async (sessionId, options) => {
+        revokedMasterCalls.push({ sessionId, options });
+        return true;
+      },
+    };
+
+    const gateway = {
+      redeemPairingUrl: async (url: string) => {
+        const isW2 = url.includes("worker2");
+        return {
+          environmentId: (isW2 ? "env_w2" : "env_w1") as EnvironmentId,
+          endpointUrl: isW2 ? "http://10.0.0.2:3773" : "http://10.0.0.1:3773",
+          name: isW2 ? "Worker 2" : "Worker 1",
+          sessionToken: isW2 ? "tok_w2" : "tok_w1",
+          scopes: [AuthOrchestrationReadScope, AuthOrchestrationOperateScope, AuthAccessWriteScope],
+          t3Version: "0.1.14",
+          capabilities: ["threads"],
+        };
+      },
+      createScopedPairingCredential: async (input: { environmentId: EnvironmentId; label: string }) => {
+        workerCallCount += 1;
+        if (failSecondWorker && input.environmentId === ("env_w2" as EnvironmentId)) {
+          throw new Error("Worker 2 offline during enrolment");
+        }
+        return {
+          pairingUrl: `http://worker/pair?env=${input.environmentId}`,
+          sessionId: `ws_${input.environmentId}_${workerCallCount}`,
+        };
+      },
+      revokeWorkerSession: async (
+        envId: EnvironmentId,
+        sessionId: string,
+        options?: { matchLabels?: ReadonlyArray<string> },
+      ) => {
+        revokedWorkerCalls.push({ envId, sessionId, options });
+        return true;
+      },
+      revokeCurrentWorkerSession: async (envId: EnvironmentId) => {
+        revokedCurrentWorkerEnvs.push(envId);
+        return true;
+      },
+    } as unknown as T3Gateway;
+
+    const enrolment = new FleetEnrolment(store, host, gateway);
+    enrolment.ensureMasterEnvironment();
+    await enrolment.addWorker("user:admin", "http://10.0.0.1:3773/pair?token=worker1");
+    await enrolment.addWorker("user:admin", "http://10.0.0.2:3773/pair?token=worker2");
+
+    // 1. Partial worker failure rolls back Master AND Worker 1 credentials and writes zero DB rows!
+    await expect(
+      enrolment.enrolDevice({
+        actor: "user:admin",
+        label: "Partial Phone",
+        callerScopes: [AuthOrchestrationReadScope, AuthOrchestrationOperateScope, AuthAccessWriteScope],
+      }),
+    ).rejects.toThrow(/Worker 2 offline/);
+    expect(store.listDevices()).toHaveLength(0);
+    expect(revokedMasterCalls).toHaveLength(1);
+    expect(revokedWorkerCalls).toHaveLength(1);
+    expect(revokedWorkerCalls[0]?.envId).toBe("env_w1");
+
+    // 2. Successful enrolment + revokeDevice forwards matchLabels (unique device tag + legacy) and excludeSessionId
+    revokedMasterCalls.length = 0;
+    revokedWorkerCalls.length = 0;
+    failSecondWorker = false;
+    const enrolled = await enrolment.enrolDevice({
+      actor: "user:admin",
+      label: "Travel Laptop",
+      callerScopes: [AuthOrchestrationReadScope, AuthOrchestrationOperateScope, AuthAccessWriteScope],
+    });
+    expect(enrolled.credentials).toHaveLength(3);
+
+    await enrolment.revokeDevice("user:admin", enrolled.device.id, {
+      excludeSessionId: "admin_current_session",
+    });
+    expect(revokedMasterCalls).toHaveLength(1);
+    expect(revokedMasterCalls[0]?.options?.excludeSessionId).toBe("admin_current_session");
+    expect(revokedMasterCalls[0]?.options?.matchLabels).toContain(
+      `Echo device: Travel Laptop [${enrolled.device.id}]`,
+    );
+    expect(revokedWorkerCalls).toHaveLength(2);
+    expect(revokedWorkerCalls[0]?.options?.matchLabels).toContain(
+      `Echo device: Travel Laptop [${enrolled.device.id}]`,
+    );
+
+    // 3. removeWorker revokes active device grants, calls revokeCurrentWorkerSession, removes secrets, grants, and project members
+    const proj = store.createProject({ actor: "user:admin", name: "Fleet Proj", color: "#3b82f6" });
+    store.addProjectMember("user:admin", proj.id, "env_w1" as EnvironmentId, "t3_p1" as any);
+    const activeDev = await enrolment.enrolDevice({
+      actor: "user:admin",
+      label: "Active Tablet",
+      callerScopes: [AuthOrchestrationReadScope, AuthOrchestrationOperateScope, AuthAccessWriteScope],
+    });
+    expect(store.listDeviceGrantsForEnvironment("env_w1" as EnvironmentId)).toHaveLength(2);
+
+    revokedWorkerCalls.length = 0;
+    const removed = await enrolment.removeWorker("user:admin", "env_w1" as EnvironmentId);
+    expect(removed).toBe(true);
+    expect(revokedCurrentWorkerEnvs).toEqual(["env_w1"]);
+    // Active grant for activeDev on env_w1 was revoked before removal
+    expect(revokedWorkerCalls.some((c) => c.envId === "env_w1")).toBe(true);
+    expect(store.listDeviceGrantsForEnvironment("env_w1" as EnvironmentId)).toHaveLength(0);
+    expect(store.getSnapshot().members.filter((m) => m.environmentId === "env_w1")).toHaveLength(0);
+    expect(store.getEnvironment("env_w1" as EnvironmentId)?.status).toBe("removed");
+    expect(activeDev.device.id).toBeTruthy();
+
+    db.close();
+  });
+});
