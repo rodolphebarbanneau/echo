@@ -22,7 +22,7 @@
   <meta property="og:image" content="https://echo.brbnn.com/assets/og-card.png" />
   <meta property="og:image:width" content="1200" />
   <meta property="og:image:height" content="630" />
-  <meta property="og:image:alt" content="Echo desktop app showing Overview and Action Inbox" />
+  <meta property="og:image:alt" content="Echo desktop app showing Overview and Actions" />
 
   <meta name="twitter:card" content="summary_large_image" />
   <meta name="twitter:title" content="Echo · Orchestrate every coding agent" />
@@ -63,12 +63,6 @@
           <a class="nav-link" href="#actions">Actions</a>
           <a class="nav-link" href="#goals">Goals</a>
           <a class="nav-link" href="#download">Download</a>
-          <a
-            class="nav-link"
-            href="https://github.com/rodolphebarbanneau/echo/blob/main/docs/specs.md"
-            target="_blank"
-            rel="noopener noreferrer"
-          >Specs</a>
           <a
             class="nav-stars"
             href="https://github.com/rodolphebarbanneau/echo"
@@ -164,7 +158,7 @@
                   aria-selected="true"
                   class="preview-tab"
                   data-preview-tab="orbit"
-                  data-caption="Spatial Overview with project rings, drag clustering, and pending Action marks. Press V anywhere to switch to Dashboard."
+                  data-caption="Live overview of every project with progress rings, clusters, and pending actions. Press V anytime to switch to Boards."
                 >Overview</button>
                 <button
                   type="button"
@@ -172,23 +166,23 @@
                   aria-selected="false"
                   class="preview-tab"
                   data-preview-tab="actions"
-                  data-caption="Action Inbox consolidates approvals, review verdicts, buried questions, and inline Ask-First side chat."
-                >Action Inbox</button>
+                  data-caption="Every approval, review, question, and failure in one queue with evidence attached and inline side chat."
+                >Actions</button>
                 <button
                   type="button"
                   role="tab"
                   aria-selected="false"
                   class="preview-tab"
                   data-preview-tab="dashboard"
-                  data-caption="Multi-board Dashboard with live project summaries, built-in reactive cards, custom TypeScript widgets, and a dedicated Orchestrator panel."
-                >Dashboard</button>
+                  data-caption="Customizable boards with live project summaries, custom TypeScript widgets, and the Orchestrator panel."
+                >Boards</button>
                 <button
                   type="button"
                   role="tab"
                   aria-selected="false"
                   class="preview-tab"
                   data-preview-tab="goals"
-                  data-caption="Goals measure progress through deterministic checks (PR merged, CI green, file exists, approved commands) and continuous wake loops."
+                  data-caption="Track real progress with automated checks (merged PRs, passing CI, files, commands) and scheduled wake loops."
                 >Goals</button>
               </div>
 
@@ -206,7 +200,7 @@
                 <img
                   data-preview-img="actions"
                   src="/assets/screenshots/action-inbox.png"
-                  alt="Echo Action Inbox showing a review verdict, inline Ask-First side chat, and docked answer composer"
+                  alt="Echo Actions showing a review verdict, inline side chat, and docked answer composer"
                   width="2160"
                   height="1350"
                   loading="lazy"
@@ -215,7 +209,7 @@
                 <img
                   data-preview-img="dashboard"
                   src="/assets/screenshots/dashboard-board.png"
-                  alt="Echo Home Dashboard Board with Action sidebar, By Project summary, and Orchestrator panel"
+                  alt="Echo Boards showing live project summaries, widgets, and the Orchestrator panel"
                   width="2160"
                   height="1350"
                   loading="lazy"
@@ -233,7 +227,7 @@
               </figure>
 
               <p class="preview-caption" id="preview-caption">
-                Spatial Overview with project rings, drag clustering, and pending Action marks. Press V anywhere to switch to Dashboard.
+                Live overview of every project with progress rings, clusters, and pending actions. Press V anytime to switch to Boards.
               </p>
             </div>
           </div>
@@ -417,22 +411,22 @@
 
           <div>
             <div class="section-head" style="margin-bottom: 0">
-              <h2>One calm inbox for every interruption.</h2>
+              <h2>One calm queue for every decision.</h2>
               <p>
-                Worker approvals, buried questions, review-until-clean verdicts, and failed runs arrive in one keyboard-driven queue with raw evidence attached.
+                Approvals, questions, code reviews, and failed runs arrive in one keyboard-first queue with full evidence attached.
               </p>
               <ul class="checklist">
                 <li>
                   <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12l5 5L20 6" /></svg>
-                  <span>Ask follow-up questions inline before unblocking the worker</span>
+                  <span>Ask clarifying questions inline before unblocking the worker</span>
                 </li>
                 <li>
                   <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12l5 5L20 6" /></svg>
-                  <span>Policy switches and protected branches enforced in TypeScript code</span>
+                  <span>Policies and protected branches enforced in code before side effects</span>
                 </li>
                 <li>
                   <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12l5 5L20 6" /></svg>
-                  <span>Turn any repeated answer into a standing rule, with one-click Undo</span>
+                  <span>Turn repeated decisions into standing rules, with one-click undo</span>
                 </li>
               </ul>
             </div>
@@ -444,22 +438,22 @@
         <div class="container split-inner split-inner--reverse">
           <div>
             <div class="section-head" style="margin-bottom: 0">
-              <h2>Deterministic proof. Spatial overview.</h2>
+              <h2>Real checks. Full overview.</h2>
               <p>
-                Measure progress in real checks rather than raw thread count. Watch every project orbit in Overview, or switch to customizable native widget boards anytime.
+                Measure progress with real checks instead of thread counts. Watch every project at a glance in Overview, or switch to customizable widget boards anytime.
               </p>
               <ul class="checklist">
                 <li>
                   <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12l5 5L20 6" /></svg>
-                  <span>Verifiers (<code>pr_merged</code>, <code>ci_green</code>, <code>file_exists</code>, commands) own check truth</span>
+                  <span>Automated verifiers (<code>pr_merged</code>, <code>ci_green</code>, <code>file_exists</code>, commands) own check status</span>
                 </li>
                 <li>
                   <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12l5 5L20 6" /></svg>
-                  <span>Drag projects into clusters in Overview, or press <code>V</code> for Dashboard</span>
+                  <span>Group projects into clusters in Overview, or press <code>V</code> to switch to Boards</span>
                 </li>
                 <li>
                   <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12l5 5L20 6" /></svg>
-                  <span>Sandboxed <code>@echo/widget-sdk</code> widgets stored in git-backed <code>~/.echo/widgets</code></span>
+                  <span>Build sandboxed TypeScript widgets stored locally in <code>~/.echo/widgets</code></span>
                 </li>
               </ul>
             </div>
@@ -534,7 +528,7 @@
       <section id="open">
         <div class="container">
           <div class="section-head open-head">
-            <h2>Clean overlay. Truly open.</h2>
+            <h2>Open source. Local first.</h2>
           </div>
 
           <div class="open-grid">
@@ -547,16 +541,15 @@
                 <button
                   type="button"
                   class="copy-mini"
-                  data-copy-text="git clone --recurse-submodules https://github.com/rodolphebarbanneau/echo.git && cd echo && npm run overlay:apply && npm run demo"
+                  data-copy-text="git clone https://github.com/rodolphebarbanneau/echo.git && cd echo && git submodule update --init upstream/t3code && npm run overlay:apply && npm run dev"
                 >Copy</button>
               </div>
               <div class="open-term-body">
-                <div><span class="prompt">$</span>git clone --recurse-submodules https://github.com/rodolphebarbanneau/echo.git</div>
-                <div class="dim">✓ Cloned echo with pinned upstream/t3code</div>
-                <div><span class="prompt">$</span>cd echo &amp;&amp; npm run overlay:apply</div>
-                <div class="dim">✓ Applied 8 overlay patches cleanly</div>
-                <div><span class="prompt">$</span>npm run demo</div>
-                <div class="dim">▲ Echo demo → <span class="accent">http://127.0.0.1:4774/echo/orbit</span></div>
+                <div><span class="prompt">$</span>git clone https://github.com/rodolphebarbanneau/echo.git &amp;&amp; cd echo</div>
+                <div><span class="prompt">$</span>git submodule update --init upstream/t3code</div>
+                <div class="dim">✓ Checked out pinned upstream/t3code</div>
+                <div><span class="prompt">$</span>npm run overlay:apply &amp;&amp; npm run dev</div>
+                <div class="dim">▲ Echo ready → <span class="accent">http://127.0.0.1:4774</span></div>
                 <div class="cursor"><span class="prompt">$</span><span class="caret"></span></div>
               </div>
             </div>
@@ -565,15 +558,15 @@
               <ul class="open-pitch-list">
                 <li>
                   <span class="open-pitch-mark" aria-hidden="true"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5" /></svg></span>
-                  <span><strong>Build-time overlay, not a fork.</strong> Upstream T3 Code stays pinned and untouched with 8 minimal patches.</span>
+                  <span><strong>Built on T3 Code.</strong> Stays cleanly in sync with upstream releases without maintaining a divergent fork.</span>
                 </li>
                 <li>
                   <span class="open-pitch-mark" aria-hidden="true"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5" /></svg></span>
-                  <span><strong>Coexists with stock T3 Code.</strong> Isolated app ID, Electron profile, and <code>~/.echo</code> state directory.</span>
+                  <span><strong>Runs alongside T3 Code.</strong> Isolated desktop profile and <code>~/.echo</code> state directory.</span>
                 </li>
                 <li>
                   <span class="open-pitch-mark" aria-hidden="true"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5" /></svg></span>
-                  <span><strong>Local-first and auditable.</strong> Loopback-safe MCP, SQLite persistence, and sandboxed custom widgets.</span>
+                  <span><strong>Local-first and auditable.</strong> SQLite storage, loopback-only MCP, and sandboxed custom widgets.</span>
                 </li>
               </ul>
 
@@ -697,7 +690,7 @@
         <div class="container">
           <h2 class="display cta-title">Start orchestrating.</h2>
           <p class="cta-sub">
-            Download Echo Desktop alongside your existing setup, or run the seeded demo locally in minutes.
+            Download Echo Desktop alongside your existing setup, or build from source in minutes.
           </p>
           <div class="cta-actions">
             <a id="cta-download-btn" class="btn btn-primary btn-lg" href="https://github.com/rodolphebarbanneau/echo/releases">
@@ -733,17 +726,10 @@
         <div class="footer-links">
           <a href="https://github.com/rodolphebarbanneau/echo" target="_blank" rel="noopener noreferrer">GitHub</a>
           <a href="https://github.com/rodolphebarbanneau/echo/releases" target="_blank" rel="noopener noreferrer">Releases</a>
-          <a href="https://github.com/rodolphebarbanneau/echo/blob/main/docs/specs.md" target="_blank" rel="noopener noreferrer">Specs</a>
           <a href="https://github.com/rodolphebarbanneau/echo/blob/main/CHANGELOG.md" target="_blank" rel="noopener noreferrer">Changelog</a>
           <a href="https://github.com/rodolphebarbanneau/echo/blob/main/LICENSE" target="_blank" rel="noopener noreferrer">License</a>
         </div>
       </div>
-
-      <p class="footer-unofficial">
-        Unofficial Notice: Echo is an independent open-source project built on the MIT-licensed
-        <a href="https://github.com/pingdotgg/t3code" target="_blank" rel="noopener noreferrer">T3 Code</a>
-        codebase and is not affiliated with or endorsed by Ping Labs / T3 Tools, Inc.
-      </p>
     </footer>
   </div>
 

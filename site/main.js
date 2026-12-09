@@ -39,10 +39,15 @@ function pickPrimaryAsset(assets, plat) {
     );
   }
   if (plat.os === "linux") {
-    const needle = plat.arch === "arm64" ? "arm64" : "x64";
     return (
-      findAssetUrl(assets, (n) => n.endsWith(".AppImage") && n.includes(needle)) ||
-      findAssetUrl(assets, (n) => n.endsWith(".AppImage"))
+      findAssetUrl(
+        assets,
+        (n) =>
+          n.endsWith(".AppImage") &&
+          (plat.arch === "arm64"
+            ? n.includes("arm64")
+            : n.includes("x86_64") || n.includes("x64")),
+      ) || findAssetUrl(assets, (n) => n.endsWith(".AppImage"))
     );
   }
   return null;

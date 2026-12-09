@@ -300,8 +300,6 @@ jobs:
           cat > release-notes.md <<'EOF'
           ## Echo ${{ needs.preflight.outputs.version }}
 
-          > **Unofficial Notice:** Echo is an independent open-source project built on top of the MIT-licensed T3 Code codebase and is not affiliated with Ping Labs / T3.
-
           ### Desktop Installers
           - **macOS (Apple Silicon):** `Echo-${{ needs.preflight.outputs.version }}-arm64.dmg` / `.zip`
           - **macOS (Intel):** `Echo-${{ needs.preflight.outputs.version }}-x64.dmg` / `.zip`

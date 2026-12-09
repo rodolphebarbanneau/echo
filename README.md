@@ -1,6 +1,6 @@
 <p align="center">
   <a href="https://echo.brbnn.com">
-    <img src="./assets/readme-banner.png" width="100%" alt="Echo desktop app showing Overview and Action Inbox" />
+    <img src="./assets/readme-banner.png" width="100%" alt="Echo desktop app showing Overview and Actions" />
   </a>
 </p>
 
@@ -13,23 +13,20 @@
 <p align="center">
   <a href="https://echo.brbnn.com"><strong>Website</strong></a> ·
   <a href="https://github.com/rodolphebarbanneau/echo/releases"><strong>Download</strong></a> ·
-  <a href="./docs/specs.md">Architecture</a> ·
   <a href="./CHANGELOG.md">Changelog</a> ·
   <a href="./LICENSE">MIT License</a>
 </p>
 
-> **Unofficial Notice:** Echo is an independent open-source project built on top of the MIT-licensed [T3 Code](https://github.com/pingdotgg/t3code) source code. Echo is **not** affiliated with, endorsed by, or sponsored by Ping Labs / T3 Tools, Inc.
-
-Echo layers a calm orchestration control plane directly onto your coding agents. Keep using your own subscriptions (Claude Code, Codex CLI, OpenCode, Antigravity, Grok Build, Muse Code, and any ACP agent) while Echo tracks goals against real checks, triages worker interruptions into one keyboard-driven inbox, and lets you switch instantly between **Overview** and customizable **Widget Boards**.
+Echo layers a calm orchestration control plane directly onto your coding agents. Keep using your own subscriptions (Claude Code, Codex CLI, OpenCode, Antigravity, Grok Build, Muse Code, and any ACP agent) while Echo tracks goals against real checks, collects worker decisions into one keyboard-first queue, and lets you switch instantly between **Overview** and customizable **Boards**.
 
 ## What you get
 
-- **Overview & Dashboard:** See every active project as a live progress ring with pending Action marks, drag projects into clusters, zoom into Project / Goal / Action stages, or flip to Dashboard boards anytime with `V`.
-- **Action Inbox & Inline Ask-First:** Consolidates worker approvals, buried questions, review-until-clean verdicts, and failed runs with raw evidence. Press `A` to interrogate the diff inline without unblocking the waiting worker, create standing rules, or hit one-click Undo on automated choices.
-- **Deterministic Goals & ActionGate:** Verifiers (`pr_merged`, `ci_green`, `file_exists`, approved commands) own check truth. Policy switches, protected branches, and budgets are enforced in TypeScript before every worker side effect.
-- **Native Widget Boards & `@echo/widget-sdk`:** Arrange 11 built-in reactive widgets across Home and project boards, or build sandboxed custom TypeScript widgets inside dedicated builder threads and Split Studio, stored in git-backed `~/.echo/widgets`.
-- **Master + Stock Workers:** Run Echo on your Master machine; remote worker machines stay 100% stock T3 Code over LAN or Tailscale.
-- **Clean Build-Time Overlay, Not a Fork:** Upstream T3 Code stays untouched in `upstream/t3code` with 8 minimal patches, and Echo Desktop ships with an isolated profile (`com.echo.desktop`, `~/.echo/userdata`) that installs cleanly alongside stock T3 Code.
+- **Overview & Boards:** See every active project as a live progress ring with pending actions, drag projects into clusters, zoom into Project / Goal / Action views, or switch to customizable Boards anytime with `V`.
+- **Actions:** Consolidates worker approvals, questions, code reviews, and failed runs with full evidence. Press `A` to ask clarifying questions inline without unblocking the worker, turn repeated calls into standing rules, or hit one-click undo.
+- **Goals & Checks:** Automated verifiers (`pr_merged`, `ci_green`, `file_exists`, commands) own check status, with policy guardrails and protected branches enforced in code before worker side effects.
+- **Widgets:** Arrange live widgets across Home and project boards, or build sandboxed custom TypeScript widgets stored locally in `~/.echo/widgets`.
+- **Multi-Machine:** Run Echo on your primary machine while remote workers stay stock T3 Code over LAN or Tailscale.
+- **Isolated & Local-First:** Echo Desktop ships with its own isolated profile (`com.echo.desktop`, `~/.echo/userdata`) so it installs cleanly alongside stock T3 Code.
 
 ## Download
 
@@ -64,22 +61,17 @@ sha256sum -c SHA256SUMS.txt --ignore-missing
 - Node.js 24+ and [Vite+ (`vp`)](https://vite.plus)
 - Rust (`cargo`) only when packaging native desktop installers
 
-### Try the seeded demo
-
-Launch Echo with pre-seeded projects, goals, deterministic checks, waiting Actions, and native widgets:
+### Quick start
 
 ```bash
-git clone --recurse-submodules https://github.com/rodolphebarbanneau/echo.git
+git clone https://github.com/rodolphebarbanneau/echo.git
 cd echo
+git submodule update --init upstream/t3code
 npm run overlay:apply
-npm run demo
-```
-
-Or run Echo in live development mode against your own repositories:
-
-```bash
 npm run dev
 ```
+
+Want to try Echo with sample data (projects, goals, checks, actions, and widgets)? Run `npm run demo` instead.
 
 <details>
 <summary>Verification suites, desktop packaging &amp; upstream sync</summary>
@@ -107,14 +99,6 @@ node scripts/sync-upstream.ts v0.1.15
 
 </details>
 
-## Documentation
+## License
 
-- [Architecture, Invariants & Verification Specs](./docs/specs.md)
-- [Changelog](./CHANGELOG.md)
-- [Website](https://echo.brbnn.com)
-
-## License & Attribution
-
-Echo is released under the [MIT License](./LICENSE).
-
-Built on top of the open-source [T3 Code](https://github.com/pingdotgg/t3code) codebase. All T3 Code names, logos, and trademarks belong to T3 Tools, Inc. Echo uses its own independent branding, icons, desktop app identity, and distribution channels.
+Echo is released under the [MIT License](./LICENSE), built on the open-source [T3 Code](https://github.com/pingdotgg/t3code) codebase.
