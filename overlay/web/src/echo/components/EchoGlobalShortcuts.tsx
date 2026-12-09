@@ -4,6 +4,7 @@ import { useEffect, useRef } from "react";
 import { create } from "zustand";
 import { useEcho } from "../EchoProvider";
 import { ECHO_SPEC_SHORTCUT_ITEMS, dispatchEchoKey } from "../echoKeys";
+import { orbitPathForDashboardPath } from "../routes/echoRoutes";
 import {
   extractActionIdFromPath,
   resolveEffectiveEchoProjectId,
@@ -121,23 +122,40 @@ export function EchoGlobalShortcuts() {
         }
       };
 
-      const handled = dispatchEchoKey(event, location.pathname, {
-        onNextAction: () => navigateToAdjacentAction(1),
-        onPrevAction: () => navigateToAdjacentAction(-1),
-        onOpenBoard: () => {
-          if (activeProjectId) {
-            void navigate({
-              to: "/echo/projects/$projectId",
-              params: { projectId: activeProjectId },
-            });
-          } else {
-            void navigate({ to: "/echo" });
-          }
-        },
-        onToggleOrchestrator: () => toggleOrchestrator(),
-        onFocusOrchestrator: () => requestFocusComposer(),
-        onToggleHelp: () => toggleShortcutsOpen(),
-      });
+      // On `/echo/orbit*`, OrbitView owns all Overview shortcuts (`V`, `W`, `F`, `C`, `J/K`, arrows, Esc),
+      // so GlobalShortcuts only handles `?` for the keyboard shortcuts help dialog.
+      const isOrbitRoute =
+        location.pathname === "/echo/orbit" || location.pathname.startsWith("/echo/orbit/");
+
+      const handled = dispatchEchoKey(
+        event,
+        location.pathname,
+        isOrbitRoute
+          ? {
+              onToggleHelp: () => toggleShortcutsOpen(),
+            }
+          : {
+              onNextAction: () => navigateToAdjacentAction(1),
+              onPrevAction: () => navigateToAdjacentAction(-1),
+              onOpenBoard: () => {
+                if (activeProjectId) {
+                  void navigate({
+                    to: "/echo/projects/$projectId",
+                    params: { projectId: activeProjectId },
+                  });
+                } else {
+                  void navigate({ to: "/echo" });
+                }
+              },
+              onToggleOrbit: () => {
+                const dest = orbitPathForDashboardPath(location.pathname);
+                void navigate({ to: dest as "/echo/orbit" });
+              },
+              onToggleOrchestrator: () => toggleOrchestrator(),
+              onFocusOrchestrator: () => requestFocusComposer(),
+              onToggleHelp: () => toggleShortcutsOpen(),
+            },
+      );
 
       if (handled) {
         event.preventDefault();

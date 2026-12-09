@@ -51,6 +51,20 @@ export function generateIdenticon(seed: string): IdenticonSpec {
     }
   }
 
+  // Ensure balanced vertical span so top and bottom halves both carry weight
+  const hasTopHalf = grid[0]!.some(Boolean) || grid[1]!.some(Boolean);
+  const hasBottomHalf = grid[3]!.some(Boolean) || grid[4]!.some(Boolean);
+  if (!hasTopHalf) {
+    grid[1]![1] = true;
+    grid[1]![3] = true;
+    filled += 2;
+  }
+  if (!hasBottomHalf) {
+    grid[3]![1] = true;
+    grid[3]![3] = true;
+    filled += 2;
+  }
+
   // Ensure recognizable balanced density (never blank, never a solid square)
   const fallbackCoords: ReadonlyArray<readonly [number, number]> = [
     [2, 2],

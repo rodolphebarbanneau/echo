@@ -130,6 +130,7 @@ import {
   BuiltinWidgetContent,
   BuiltinWidgetIcon,
   HomeGettingStartedCard,
+  OrbitBoardEmbedContext,
   getBuiltinWidgetHeaderCount,
 } from "./BuiltinWidgets";
 
@@ -222,15 +223,24 @@ function BoardTabRenameInput({
 export function BoardView({
   echoProjectId = null,
   boardSlug = null,
+  embeddedInOrbit = false,
+  onSelectBoardSlug,
+  onAskOrchestrator,
 }: {
   readonly echoProjectId?: EchoProjectId | null;
   readonly boardSlug?: string | null;
+  readonly embeddedInOrbit?: boolean | undefined;
+  readonly onSelectBoardSlug?: ((slug: string | null) => void) | undefined;
+  readonly onAskOrchestrator?: (() => void) | undefined;
 }) {
   return (
     <BoardViewInner
-      key={`${echoProjectId ?? "home"}:${boardSlug ?? ""}`}
+      key={`${echoProjectId ?? "home"}:${boardSlug ?? ""}:${embeddedInOrbit ? "orbit" : "page"}`}
       echoProjectId={echoProjectId}
       boardSlug={boardSlug}
+      embeddedInOrbit={embeddedInOrbit}
+      onSelectBoardSlug={onSelectBoardSlug}
+      onAskOrchestrator={onAskOrchestrator}
     />
   );
 }
@@ -238,9 +248,15 @@ export function BoardView({
 function BoardViewInner({
   echoProjectId,
   boardSlug,
+  embeddedInOrbit,
+  onSelectBoardSlug,
+  onAskOrchestrator,
 }: {
   readonly echoProjectId: EchoProjectId | null;
   readonly boardSlug: string | null;
+  readonly embeddedInOrbit: boolean;
+  readonly onSelectBoardSlug: ((slug: string | null) => void) | undefined;
+  readonly onAskOrchestrator: (() => void) | undefined;
 }) {
   const { state, mutate } = useEcho();
   const navigate = useNavigate();
@@ -248,6 +264,10 @@ function BoardViewInner({
   const editing = useBoardEditStore((s) => s.editing);
   const toggleEditing = useBoardEditStore((s) => s.toggleEditing);
   const setEditing = useBoardEditStore((s) => s.setEditing);
+  const pendingAddWidget = useBoardEditStore((s) => s.pendingAddWidget);
+  const pendingNewBoard = useBoardEditStore((s) => s.pendingNewBoard);
+  const consumeAddWidget = useBoardEditStore((s) => s.consumeAddWidget);
+  const consumeNewBoard = useBoardEditStore((s) => s.consumeNewBoard);
 
   const [newBoardOpen, setNewBoardOpen] = useState(false);
   const [newBoardTitle, setNewBoardTitle] = useState("");
@@ -285,6 +305,20 @@ function BoardViewInner({
     Map<BoardWidgetId, { readonly left: number; readonly top: number }>
   >(new Map());
   const flipCleanupTimersRef = useRef<Map<BoardWidgetId, number>>(new Map());
+
+  useEffect(() => {
+    if (!embeddedInOrbit) return;
+    if (pendingAddWidget && consumeAddWidget()) {
+      setAddWidgetOpen(true);
+    }
+  }, [embeddedInOrbit, pendingAddWidget, consumeAddWidget]);
+
+  useEffect(() => {
+    if (!embeddedInOrbit) return;
+    if (pendingNewBoard && consumeNewBoard()) {
+      setNewBoardOpen(true);
+    }
+  }, [embeddedInOrbit, pendingNewBoard, consumeNewBoard]);
 
   const sensors = useSensors(
     useSensor(PointerSensor, { activationConstraint: { distance: 6 } }),
@@ -451,6 +485,10 @@ function BoardViewInner({
   const navigateToBoard = (slug: string | null) => {
     setEditing(false);
     setSelectedTileId(null);
+    if (embeddedInOrbit && onSelectBoardSlug) {
+      onSelectBoardSlug(slug);
+      return;
+    }
     if (echoProjectId) {
       if (slug && slug !== "board") {
         void navigate({
@@ -921,8 +959,20 @@ function BoardViewInner({
   const customGalleryWidgets = allCustomGalleryWidgets.filter(matchesGalleryQuery);
 
   return (
-    <SidebarInset className="flex h-dvh min-h-0 flex-col overflow-hidden bg-background [background-image:none]">
-      <EchoPageHeader
+    <OrbitBoardEmbedContext
+      value={{
+        embeddedInOrbit,
+        ...(onAskOrchestrator ? { onAskOrchestrator } : {}),
+      }}
+    >
+      <SidebarInset
+        className={cn(
+          "flex min-h-0 flex-col overflow-hidden bg-background [background-image:none]",
+          embeddedInOrbit ? "h-full flex-1" : "h-dvh",
+        )}
+      >
+      {!embeddedInOrbit ? (
+        <EchoPageHeader
         left={
           <div className="flex min-w-0 items-center gap-1 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
             {boards.map((board) => {
@@ -1072,17 +1122,19 @@ function BoardViewInner({
           </div>
         }
       />
+      ) : null}
 
       <ScrollArea
-        scrollFade
+        scrollFade={!embeddedInOrbit}
         focusRing={false}
         viewportTabIndex={-1}
-        className="topbar-scroll-fade min-h-0 flex-1"
+        className={cn("min-h-0 flex-1", !embeddedInOrbit && "topbar-scroll-fade")}
       >
         <div
           className={cn(
-            "mx-auto max-w-[1280px] px-6 pb-20 @container/board sm:px-10",
-            editing ? "pt-10" : "pt-8",
+            "mx-auto max-w-[1280px] px-6 @container/board sm:px-10",
+            embeddedInOrbit ? "pb-36" : "pb-20",
+            embeddedInOrbit ? (editing ? "pt-6" : "pt-5") : editing ? "pt-10" : "pt-8",
           )}
         >
           {activeBoard ? (
@@ -1738,7 +1790,8 @@ function BoardViewInner({
           void navigate({ to: "/settings/widgets/$slug", params: { slug: widget.slug } })
         }
       />
-    </SidebarInset>
+      </SidebarInset>
+    </OrbitBoardEmbedContext>
   );
 }
 

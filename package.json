@@ -12,6 +12,8 @@
     "overlay:reset": "node scripts/overlay.ts reset",
     "sync:upstream": "node scripts/sync-upstream.ts",
     "start": "node scripts/start.ts",
+    "demo": "node scripts/demo.ts",
+    "start:demo": "node scripts/demo.ts",
     "dev": "node scripts/dev.ts",
     "tc": "node scripts/run-in-build.ts tc",
     "typecheck": "node scripts/run-in-build.ts tc",

@@ -45,7 +45,6 @@ import {
   Badge,
   Button,
   ChatMarkdown,
-  Kbd,
   StyledDiffCodeView,
   Table,
   TableBody,
@@ -830,7 +829,6 @@ function CompareEvidenceBody({ block }: { readonly block: CompareEvidenceBlock }
   }));
   const rowItems = block.rows.map((row, rowPos) => ({
     key: `row-${row[0] ?? ""}-${rowPos}`,
-    rowPos,
     cells: row.map((cell, colPos) => ({
       key: `cell-${rowPos}-${block.columns[colPos] ?? colPos}`,
       value: cell,
@@ -863,16 +861,7 @@ function CompareEvidenceBody({ block }: { readonly block: CompareEvidenceBlock }
                       cell.isFirst ? "font-medium text-foreground" : "text-muted-foreground",
                     )}
                   >
-                    {cell.isFirst && row.rowPos < 9 ? (
-                      <span className="inline-flex items-baseline gap-2">
-                        <Kbd variant="outline" className="shrink-0">
-                          {row.rowPos + 1}
-                        </Kbd>
-                        <span>{cell.value}</span>
-                      </span>
-                    ) : (
-                      cell.value
-                    )}
+                    {cell.value}
                   </TableCell>
                 ))}
               </TableRow>

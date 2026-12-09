@@ -1,6 +1,15 @@
 import type { ActionId, EchoProjectId, GoalId } from "@echo/contracts";
 import { create } from "zustand";
 
+export interface EchoOrbitRouteTarget {
+  readonly kind: "orbit";
+  readonly orbitLevel: "home" | "project" | "goal" | "action" | "loose";
+  readonly echoProjectId?: EchoProjectId | undefined;
+  readonly goalId?: GoalId | undefined;
+  readonly actionId?: ActionId | undefined;
+  readonly pathname: string;
+}
+
 export type EchoRouteTarget =
   | {
       readonly kind: "board";
@@ -18,7 +27,8 @@ export type EchoRouteTarget =
       readonly echoProjectId: EchoProjectId;
       readonly goalId: GoalId;
       readonly pathname: string;
-    };
+    }
+  | EchoOrbitRouteTarget;
 
 const SHELL_LESS_OR_MODAL_PREFIXES = [
   "/settings",
@@ -121,6 +131,45 @@ export function resolveEchoRouteTarget(pathname: string): EchoRouteTarget | null
     };
   }
 
+  if (normalized === "/echo/orbit") {
+    return { kind: "orbit", orbitLevel: "home", pathname: normalized };
+  }
+
+  if (normalized === "/echo/orbit/loose") {
+    return { kind: "orbit", orbitLevel: "loose", pathname: normalized };
+  }
+
+  const orbitActionMatch = /^\/echo\/orbit\/actions\/([^/]+)$/.exec(normalized);
+  if (orbitActionMatch?.[1]) {
+    return {
+      kind: "orbit",
+      orbitLevel: "action",
+      actionId: safeDecodeURIComponent(orbitActionMatch[1]) as ActionId,
+      pathname: normalized,
+    };
+  }
+
+  const orbitGoalMatch = /^\/echo\/orbit\/projects\/([^/]+)\/goals\/([^/]+)$/.exec(normalized);
+  if (orbitGoalMatch?.[1] && orbitGoalMatch[2]) {
+    return {
+      kind: "orbit",
+      orbitLevel: "goal",
+      echoProjectId: safeDecodeURIComponent(orbitGoalMatch[1]) as EchoProjectId,
+      goalId: safeDecodeURIComponent(orbitGoalMatch[2]) as GoalId,
+      pathname: normalized,
+    };
+  }
+
+  const orbitProjectMatch = /^\/echo\/orbit\/projects\/([^/]+)$/.exec(normalized);
+  if (orbitProjectMatch?.[1]) {
+    return {
+      kind: "orbit",
+      orbitLevel: "project",
+      echoProjectId: safeDecodeURIComponent(orbitProjectMatch[1]) as EchoProjectId,
+      pathname: normalized,
+    };
+  }
+
   const goalMatch = /^\/echo\/projects\/([^/]+)\/goals\/([^/]+)$/.exec(normalized);
   if (goalMatch?.[1] && goalMatch[2]) {
     return {
@@ -134,6 +183,51 @@ export function resolveEchoRouteTarget(pathname: string): EchoRouteTarget | null
   return null;
 }
 
+/** Maps a Dashboard Echo pathname to its matching Overview (Orbit) pathname for `V` toggle. */
+export function orbitPathForDashboardPath(pathname: string): string {
+  const normalized = normalizePathname(pathname);
+  const actionMatch = /^\/echo\/actions\/([^/]+)$/.exec(normalized);
+  if (actionMatch?.[1]) {
+    return `/echo/orbit/actions/${actionMatch[1]}`;
+  }
+  const goalMatch = /^\/echo\/projects\/([^/]+)\/goals\/([^/]+)$/.exec(normalized);
+  if (goalMatch?.[1] && goalMatch[2]) {
+    return `/echo/orbit/projects/${goalMatch[1]}/goals/${goalMatch[2]}`;
+  }
+  const projectMatch = /^\/echo\/projects\/([^/]+)(?:\/board|\/boards\/[^/]+)?$/.exec(normalized);
+  if (projectMatch?.[1]) {
+    return `/echo/orbit/projects/${projectMatch[1]}`;
+  }
+  return "/echo/orbit";
+}
+
+/** Maps an active Overview (Orbit) route target back to its corresponding Dashboard route for `V` toggle. */
+export function dashboardPathForOrbitTarget(
+  target: EchoOrbitRouteTarget,
+  boardSlug?: string | null,
+): string {
+  switch (target.orbitLevel) {
+    case "action":
+      return target.actionId ? `/echo/actions/${encodeURIComponent(target.actionId)}` : "/echo";
+    case "goal":
+      return target.echoProjectId && target.goalId
+        ? `/echo/projects/${encodeURIComponent(target.echoProjectId)}/goals/${encodeURIComponent(target.goalId)}`
+        : "/echo";
+    case "project":
+      if (!target.echoProjectId) return "/echo";
+      if (boardSlug && boardSlug !== "board") {
+        return `/echo/projects/${encodeURIComponent(target.echoProjectId)}/boards/${encodeURIComponent(boardSlug)}`;
+      }
+      return `/echo/projects/${encodeURIComponent(target.echoProjectId)}`;
+    case "home":
+    case "loose":
+      if (boardSlug && boardSlug !== "board") {
+        return `/echo/boards/${encodeURIComponent(boardSlug)}`;
+      }
+      return "/echo";
+  }
+}
+
 export function echoRouteTargetKey(target: EchoRouteTarget | null): string | null {
   if (!target) return null;
   switch (target.kind) {
@@ -143,27 +237,60 @@ export function echoRouteTargetKey(target: EchoRouteTarget | null): string | nul
       return `action:${target.actionId}`;
     case "goal":
       return `goal:${target.echoProjectId}:${target.goalId}`;
+    case "orbit":
+      return `orbit:${target.orbitLevel}:${target.echoProjectId ?? ""}:${target.goalId ?? ""}:${target.actionId ?? ""}`;
   }
+}
+
+export function serializeRouteSearch(search: unknown): string {
+  if (typeof search === "string") {
+    if (search.length === 0) return "";
+    return search.startsWith("?") ? search : `?${search}`;
+  }
+  if (!search || typeof search !== "object") return "";
+  const params = new URLSearchParams();
+  for (const [key, value] of Object.entries(search as Record<string, unknown>)) {
+    if (value === undefined || value === null) continue;
+    if (typeof value === "string" || typeof value === "number" || typeof value === "boolean") {
+      params.set(key, String(value));
+    }
+  }
+  const encoded = params.toString();
+  return encoded.length > 0 ? `?${encoded}` : "";
 }
 
 interface BackgroundRouteState {
   readonly lastWorkspacePathname: string | null;
-  readonly recordPathname: (pathname: string) => void;
+  readonly lastWorkspaceSearch: string;
+  readonly recordPathname: (pathname: string, search?: string) => void;
   readonly reset: () => void;
 }
 
 export const useBackgroundRouteStore = create<BackgroundRouteState>((set) => ({
   lastWorkspacePathname: null,
-  recordPathname: (pathname) => {
+  lastWorkspaceSearch: "",
+  recordPathname: (pathname, search) => {
     if (!isRecordableWorkspacePathname(pathname)) return;
     const normalized = normalizePathname(pathname);
-    set((state) =>
-      state.lastWorkspacePathname === normalized ? state : { lastWorkspacePathname: normalized },
-    );
+    set((state) => {
+      const nextSearch =
+        search !== undefined
+          ? search
+          : state.lastWorkspacePathname === normalized
+            ? state.lastWorkspaceSearch
+            : "";
+      if (state.lastWorkspacePathname === normalized && state.lastWorkspaceSearch === nextSearch) {
+        return state;
+      }
+      return {
+        lastWorkspacePathname: normalized,
+        lastWorkspaceSearch: nextSearch,
+      };
+    });
   },
-  reset: () => set({ lastWorkspacePathname: null }),
+  reset: () => set({ lastWorkspacePathname: null, lastWorkspaceSearch: "" }),
 }));
 
-export function recordBackgroundWorkspacePathname(pathname: string): void {
-  useBackgroundRouteStore.getState().recordPathname(pathname);
+export function recordBackgroundWorkspacePathname(pathname: string, search?: string): void {
+  useBackgroundRouteStore.getState().recordPathname(pathname, search);
 }

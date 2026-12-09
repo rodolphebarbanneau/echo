@@ -20,6 +20,7 @@ import {
   type EchoProjectId,
   type EffectRecord,
   type Goal,
+  type GoalId,
   type ThreadId,
   type WidgetSize,
 } from "@echo/contracts";
@@ -45,7 +46,7 @@ import {
   SunIcon,
   TargetIcon,
 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { createContext, useContext, useEffect, useState } from "react";
 import { useEcho } from "../EchoProvider";
 import { CreateGoalDialog } from "../components/CreateGoalDialog";
 import { CreateProjectDialog } from "../components/CreateProjectDialog";
@@ -196,6 +197,84 @@ function formatBriefKickerDateTime(nowMs: number): string {
   const hour = pick("hour");
   const minute = pick("minute");
   return `${weekday} ${day} ${month}, ${hour}:${minute}`;
+}
+
+export interface OrbitBoardEmbedContextValue {
+  readonly embeddedInOrbit: boolean;
+  readonly onAskOrchestrator?: (() => void) | undefined;
+}
+
+export const OrbitBoardEmbedContext = createContext<OrbitBoardEmbedContextValue>({
+  embeddedInOrbit: false,
+});
+
+function useBoardNavigation(overrides?: {
+  readonly embeddedInOrbit?: boolean | undefined;
+  readonly onAskOrchestrator?: (() => void) | undefined;
+}) {
+  const navigate = useNavigate();
+  const embed = useContext(OrbitBoardEmbedContext);
+  const embeddedInOrbit = overrides?.embeddedInOrbit ?? embed.embeddedInOrbit;
+  const onAskOrchestrator = overrides?.onAskOrchestrator ?? embed.onAskOrchestrator;
+
+  const openAction = (actionId: ActionId) => {
+    if (embeddedInOrbit) {
+      void navigate({
+        to: "/echo/orbit/actions/$actionId",
+        params: { actionId },
+      });
+    } else {
+      void navigate({
+        to: "/echo/actions/$actionId",
+        params: { actionId },
+      });
+    }
+  };
+
+  const openProject = (projectId: EchoProjectId) => {
+    if (embeddedInOrbit) {
+      void navigate({
+        to: "/echo/orbit/projects/$projectId",
+        params: { projectId },
+      });
+    } else {
+      void navigate({
+        to: "/echo/projects/$projectId",
+        params: { projectId },
+      });
+    }
+  };
+
+  const openGoal = (projectId: EchoProjectId, goalId: GoalId) => {
+    if (embeddedInOrbit) {
+      void navigate({
+        to: "/echo/orbit/projects/$projectId/goals/$goalId",
+        params: { projectId, goalId },
+      });
+    } else {
+      void navigate({
+        to: "/echo/projects/$projectId/goals/$goalId",
+        params: { projectId, goalId },
+      });
+    }
+  };
+
+  const askOrchestrator = () => {
+    if (embeddedInOrbit && onAskOrchestrator) {
+      onAskOrchestrator();
+    } else {
+      openAndFocusOrchestrator();
+    }
+  };
+
+  return {
+    navigate,
+    embeddedInOrbit,
+    openAction,
+    openProject,
+    openGoal,
+    askOrchestrator,
+  };
 }
 
 function openAndFocusOrchestrator(): void {
@@ -429,8 +508,20 @@ export function getBuiltinWidgetHeaderCount(
  * and no work threads yet. Surfaces `+ New project`, 1-click import for detected T3 repositories,
  * and a compact link to connect a worker machine.
  */
-export function HomeGettingStartedCard({ state }: { readonly state: EchoClientState }) {
-  const navigate = useNavigate();
+export function HomeGettingStartedCard({
+  state,
+  embeddedInOrbit,
+  onAskOrchestrator,
+}: {
+  readonly state: EchoClientState;
+  readonly embeddedInOrbit?: boolean | undefined;
+  readonly onAskOrchestrator?: (() => void) | undefined;
+}) {
+  const {
+    navigate,
+    embeddedInOrbit: isEmbedded,
+    openProject,
+  } = useBoardNavigation({ embeddedInOrbit, onAskOrchestrator });
   const { mutate } = useEcho();
   const t3Projects = useT3Projects();
   const [createProjectOpen, setCreateProjectOpen] = useState(false);
@@ -466,10 +557,7 @@ export function HomeGettingStartedCard({ state }: { readonly state: EchoClientSt
         description: "Linked repository and prepared its board.",
         type: "success",
       });
-      void navigate({
-        to: "/echo/projects/$projectId",
-        params: { projectId: created.id },
-      });
+      openProject(created.id);
     } catch (err) {
       toastManager.add({
         title: "Could not import repository",
@@ -557,7 +645,11 @@ export function HomeGettingStartedCard({ state }: { readonly state: EchoClientSt
         </div>
       </div>
 
-      <CreateProjectDialog open={createProjectOpen} onOpenChange={setCreateProjectOpen} />
+      <CreateProjectDialog
+        open={createProjectOpen}
+        onOpenChange={setCreateProjectOpen}
+        {...(isEmbedded ? { onCreated: (created) => openProject(created.id) } : {})}
+      />
     </>
   );
 }
@@ -571,42 +663,65 @@ export function BuiltinWidgetContent({
   state,
   echoProjectId,
   hideNewProjectCta = false,
+  embeddedInOrbit,
+  onAskOrchestrator,
 }: {
   readonly slug: BuiltinWidgetSlug;
   readonly state: EchoClientState;
   readonly echoProjectId: EchoProjectId | null;
   readonly hideNewProjectCta?: boolean | undefined;
+  readonly embeddedInOrbit?: boolean | undefined;
+  readonly onAskOrchestrator?: (() => void) | undefined;
 }) {
-  switch (slug) {
-    case "brief":
-      return (
-        <BriefWidget
-          state={state}
-          echoProjectId={echoProjectId}
-          hideNewProjectCta={hideNewProjectCta}
-        />
-      );
-    case "by_project":
-      return <ByProjectWidget state={state} />;
-    case "goals":
-      return <GoalsWidget state={state} echoProjectId={echoProjectId} />;
-    case "in_progress":
-      return <InProgressWidget state={state} echoProjectId={echoProjectId} />;
-    case "landed":
-      return <LandedWidget state={state} echoProjectId={echoProjectId} />;
-    case "handled_for_you":
-      return <HandledForYouWidget state={state} echoProjectId={echoProjectId} />;
-    case "pull_requests":
-      return <PullRequestsWidget state={state} echoProjectId={echoProjectId} />;
-    case "builds":
-      return <BuildsWidget state={state} echoProjectId={echoProjectId} />;
-    case "usage_and_limits":
-      return <UsageAndLimitsWidget state={state} echoProjectId={echoProjectId} />;
-    case "where_it_works":
-      return <WhereItWorksWidget state={state} echoProjectId={echoProjectId} />;
-    case "rules":
-      return <RulesWidget state={state} echoProjectId={echoProjectId} />;
+  const parentEmbed = useContext(OrbitBoardEmbedContext);
+  const content = (() => {
+    switch (slug) {
+      case "brief":
+        return (
+          <BriefWidget
+            state={state}
+            echoProjectId={echoProjectId}
+            hideNewProjectCta={hideNewProjectCta}
+          />
+        );
+      case "by_project":
+        return <ByProjectWidget state={state} />;
+      case "goals":
+        return <GoalsWidget state={state} echoProjectId={echoProjectId} />;
+      case "in_progress":
+        return <InProgressWidget state={state} echoProjectId={echoProjectId} />;
+      case "landed":
+        return <LandedWidget state={state} echoProjectId={echoProjectId} />;
+      case "handled_for_you":
+        return <HandledForYouWidget state={state} echoProjectId={echoProjectId} />;
+      case "pull_requests":
+        return <PullRequestsWidget state={state} echoProjectId={echoProjectId} />;
+      case "builds":
+        return <BuildsWidget state={state} echoProjectId={echoProjectId} />;
+      case "usage_and_limits":
+        return <UsageAndLimitsWidget state={state} echoProjectId={echoProjectId} />;
+      case "where_it_works":
+        return <WhereItWorksWidget state={state} echoProjectId={echoProjectId} />;
+      case "rules":
+        return <RulesWidget state={state} echoProjectId={echoProjectId} />;
+    }
+  })();
+
+  if (embeddedInOrbit === undefined && onAskOrchestrator === undefined) {
+    return content;
   }
+
+  const nextOnAsk = onAskOrchestrator ?? parentEmbed.onAskOrchestrator;
+  return (
+    <OrbitBoardEmbedContext
+      value={{
+        embeddedInOrbit: embeddedInOrbit ?? parentEmbed.embeddedInOrbit,
+        ...(nextOnAsk ? { onAskOrchestrator: nextOnAsk } : {}),
+      }}
+    >
+      {content}
+    </OrbitBoardEmbedContext>
+  );
 }
 
 /* ── 1. Brief (bare xl hero) ─────────────────────────────────────────────── */
@@ -620,7 +735,14 @@ function BriefWidget({
   readonly echoProjectId: EchoProjectId | null;
   readonly hideNewProjectCta?: boolean | undefined;
 }) {
-  const navigate = useNavigate();
+  const {
+    navigate,
+    embeddedInOrbit,
+    openAction,
+    openProject,
+    openGoal,
+    askOrchestrator,
+  } = useBoardNavigation();
   const t3Threads = useT3ThreadShells();
   const editing = useBoardEditStore((s) => s.editing);
   const nowMs = useClockMs(30_000);
@@ -643,6 +765,12 @@ function BriefWidget({
       }
       if (isEditableOrModalActive(event.target)) return;
       if (
+        typeof document !== "undefined" &&
+        document.querySelector("[data-orbit-conversation-sheet]") !== null
+      ) {
+        return;
+      }
+      if (
         event.target instanceof HTMLButtonElement ||
         event.target instanceof HTMLAnchorElement ||
         (event.target instanceof Element && event.target.closest("button, a, [role='menuitem']"))
@@ -650,14 +778,21 @@ function BriefWidget({
         return;
       }
       event.preventDefault();
-      void navigate({
-        to: "/echo/actions/$actionId",
-        params: { actionId: firstAction.id },
-      });
+      if (embeddedInOrbit) {
+        void navigate({
+          to: "/echo/orbit/actions/$actionId",
+          params: { actionId: firstAction.id },
+        });
+      } else {
+        void navigate({
+          to: "/echo/actions/$actionId",
+          params: { actionId: firstAction.id },
+        });
+      }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [editing, firstAction, navigate]);
+  }, [editing, embeddedInOrbit, firstAction, navigate]);
 
   const primaryLine =
     openActions.length === 0
@@ -705,27 +840,20 @@ function BriefWidget({
       <div className="mt-5 flex flex-wrap items-center gap-2">
         {firstAction ? (
           <>
-            <Button
-              onClick={() =>
-                void navigate({
-                  to: "/echo/actions/$actionId",
-                  params: { actionId: firstAction.id },
-                })
-              }
-            >
+            <Button onClick={() => openAction(firstAction.id)}>
               <span>{primaryActionLabel}</span>
               <Kbd className="ml-1 hidden border-transparent bg-primary-foreground/15 text-primary-foreground sm:inline-flex">
                 Enter
               </Kbd>
             </Button>
-            <Button variant="outline" onClick={openAndFocusOrchestrator}>
+            <Button variant="outline" onClick={askOrchestrator}>
               <SquarePenIcon className="size-3.5" />
               <span>Ask for something new</span>
             </Button>
           </>
         ) : (
           <>
-            <Button variant="outline" onClick={openAndFocusOrchestrator}>
+            <Button variant="outline" onClick={askOrchestrator}>
               <SquarePenIcon className="size-3.5" />
               <span>Ask for something new</span>
             </Button>
@@ -745,12 +873,19 @@ function BriefWidget({
       </div>
 
       {!echoProjectId ? (
-        <CreateProjectDialog open={createProjectOpen} onOpenChange={setCreateProjectOpen} />
+        <CreateProjectDialog
+          open={createProjectOpen}
+          onOpenChange={setCreateProjectOpen}
+          {...(embeddedInOrbit ? { onCreated: (created) => openProject(created.id) } : {})}
+        />
       ) : (
         <CreateGoalDialog
           echoProjectId={echoProjectId}
           open={createGoalOpen}
           onOpenChange={setCreateGoalOpen}
+          {...(embeddedInOrbit
+            ? { onCreated: (created) => openGoal(created.echoProjectId, created.id) }
+            : {})}
         />
       )}
     </div>
@@ -760,7 +895,7 @@ function BriefWidget({
 /* ── 2. By project (xl 5-column comparison Table + stacked mobile rows) ──── */
 
 function ByProjectWidget({ state }: { readonly state: EchoClientState }) {
-  const navigate = useNavigate();
+  const { embeddedInOrbit, openProject } = useBoardNavigation();
   const t3Threads = useT3ThreadShells();
   const [createProjectOpen, setCreateProjectOpen] = useState(false);
   const projects = selectActiveProjects(state);
@@ -777,7 +912,11 @@ function ByProjectWidget({ state }: { readonly state: EchoClientState }) {
             <span>New project</span>
           </Button>
         </div>
-        <CreateProjectDialog open={createProjectOpen} onOpenChange={setCreateProjectOpen} />
+        <CreateProjectDialog
+          open={createProjectOpen}
+          onOpenChange={setCreateProjectOpen}
+          {...(embeddedInOrbit ? { onCreated: (created) => openProject(created.id) } : {})}
+        />
       </>
     );
   }
@@ -794,12 +933,6 @@ function ByProjectWidget({ state }: { readonly state: EchoClientState }) {
     const leadProgress = leadGoal ? selectGoalProgress(state, leadGoal.id) : null;
     return { p, waitingCount, workingCount, activeGoalCount, leadGoal, leadProgress };
   });
-
-  const openProject = (projectId: EchoProjectId) =>
-    void navigate({
-      to: "/echo/projects/$projectId",
-      params: { projectId },
-    });
 
   return (
     <>
@@ -969,7 +1102,7 @@ function GoalsWidget({
   readonly state: EchoClientState;
   readonly echoProjectId: EchoProjectId | null;
 }) {
-  const navigate = useNavigate();
+  const { embeddedInOrbit, openGoal } = useBoardNavigation();
   const nowMs = useClockMs(60_000);
   const [createGoalOpen, setCreateGoalOpen] = useState(false);
 
@@ -1006,6 +1139,9 @@ function GoalsWidget({
             echoProjectId={echoProjectId}
             open={createGoalOpen}
             onOpenChange={setCreateGoalOpen}
+            {...(embeddedInOrbit
+              ? { onCreated: (created) => openGoal(created.echoProjectId, created.id) }
+              : {})}
           />
         ) : null}
       </>
@@ -1037,12 +1173,7 @@ function GoalsWidget({
               <button
                 type="button"
                 className="-mx-1.5 flex w-[calc(100%+0.75rem)] cursor-pointer items-center gap-4 rounded-lg px-1.5 py-2.5 text-left transition-colors hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
-                onClick={() =>
-                  void navigate({
-                    to: "/echo/projects/$projectId/goals/$goalId",
-                    params: { projectId: goal.echoProjectId, goalId: goal.id },
-                  })
-                }
+                onClick={() => openGoal(goal.echoProjectId, goal.id)}
               >
                 <div className="min-w-0 flex-1">
                   <p className="truncate text-sm font-medium text-foreground">{goal.title}</p>
@@ -1123,6 +1254,9 @@ function GoalsWidget({
             echoProjectId={echoProjectId}
             open={createGoalOpen}
             onOpenChange={setCreateGoalOpen}
+            {...(embeddedInOrbit
+              ? { onCreated: (created) => openGoal(created.echoProjectId, created.id) }
+              : {})}
           />
         </div>
       ) : null}
@@ -1240,7 +1374,7 @@ function LandedWidget({
   readonly state: EchoClientState;
   readonly echoProjectId: EchoProjectId | null;
 }) {
-  const navigate = useNavigate();
+  const { navigate, openAction } = useBoardNavigation();
   const t3Threads = useT3ThreadShells();
   const nowMs = useClockMs(60_000);
   const mergedEffects = selectScopedMergedEffects(state, echoProjectId).slice(0, 6);
@@ -1284,10 +1418,7 @@ function LandedWidget({
               params: { environmentId: envId, threadId },
             });
           } else if (eff.actionId) {
-            void navigate({
-              to: "/echo/actions/$actionId",
-              params: { actionId: eff.actionId },
-            });
+            openAction(eff.actionId);
           }
         };
 
@@ -1340,7 +1471,7 @@ function HandledForYouWidget({
   readonly state: EchoClientState;
   readonly echoProjectId: EchoProjectId | null;
 }) {
-  const navigate = useNavigate();
+  const { openAction } = useBoardNavigation();
   const { mutate } = useEcho();
   const nowMs = useClockMs(60_000);
   const [undoingId, setUndoingId] = useState<ActionId | null>(null);
@@ -1391,12 +1522,7 @@ function HandledForYouWidget({
             <button
               type="button"
               className="group min-w-0 flex-1 cursor-pointer text-left focus-visible:outline-none"
-              onClick={() =>
-                void navigate({
-                  to: "/echo/actions/$actionId",
-                  params: { actionId: act.id },
-                })
-              }
+              onClick={() => openAction(act.id)}
             >
               <p
                 className={cn(
@@ -1455,7 +1581,7 @@ function PullRequestsWidget({
   readonly state: EchoClientState;
   readonly echoProjectId: EchoProjectId | null;
 }) {
-  const navigate = useNavigate();
+  const { navigate, openGoal } = useBoardNavigation();
   const t3Threads = useT3ThreadShells();
   const nowMs = useClockMs(60_000);
   const memberKeys = echoProjectId ? memberKeySetForProject(state, echoProjectId) : null;
@@ -1580,11 +1706,7 @@ function PullRequestsWidget({
       badgeLabel: check.met ? "Merged" : "Pending",
       badgeVariant: check.met ? "success" : "warning",
       timestamp: check.lastVerifiedAt ?? check.proofAt,
-      onOpen: () =>
-        void navigate({
-          to: "/echo/projects/$projectId/goals/$goalId",
-          params: { projectId: goal.echoProjectId, goalId: goal.id },
-        }),
+      onOpen: () => openGoal(goal.echoProjectId, goal.id),
     });
   }
 
@@ -1653,7 +1775,7 @@ function BuildsWidget({
   readonly state: EchoClientState;
   readonly echoProjectId: EchoProjectId | null;
 }) {
-  const navigate = useNavigate();
+  const { openGoal } = useBoardNavigation();
   const nowMs = useClockMs(60_000);
 
   const verifiable = [...state.checks.values()]
@@ -1697,10 +1819,7 @@ function BuildsWidget({
               className="-mx-1.5 flex w-[calc(100%+0.75rem)] cursor-pointer items-center gap-2.5 rounded-lg px-1.5 py-2.5 text-left transition-colors hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
               onClick={() => {
                 if (!goal) return;
-                void navigate({
-                  to: "/echo/projects/$projectId/goals/$goalId",
-                  params: { projectId: goal.echoProjectId, goalId: goal.id },
-                });
+                openGoal(goal.echoProjectId, goal.id);
               }}
             >
               {check.met ? (

@@ -11,6 +11,7 @@ import {
   AlertCircleIcon,
   BrainIcon,
   InboxIcon,
+  OrbitIcon,
   PanelRightIcon,
   RefreshCwIcon,
 } from "lucide-react";
@@ -25,6 +26,7 @@ import { useEcho } from "../EchoProvider";
 import { EchoCornerMenu } from "../components/EchoCornerMenu";
 import { EchoGlobalShortcuts } from "../components/EchoGlobalShortcuts";
 import { useShownWorkspacePathname } from "../routes/EchoRouteView";
+import { orbitPathForDashboardPath } from "../routes/echoRoutes";
 import {
   extractThreadRouteRef,
   hasRunningWake,
@@ -131,16 +133,21 @@ export function EchoSurfaceTabIcon() {
 }
 
 /**
- * Shared live Orchestrator conversation body used both inside Echo's standalone right column
- * (on `/echo/*` routes) and inside T3 Code's native thread right panel (`EchoOrchestratorSurface`).
+ * Shared live Orchestrator conversation body used inside Echo's standalone right column
+ * (on `/echo/*` routes), inside T3 Code's native thread right panel (`EchoOrchestratorSurface`),
+ * and inside Orbit's rising conversation sheet (`OrbitComposer`).
  */
-function EchoOrchestratorBody({
+export function EchoOrchestratorBody({
   hostRef = null,
   background = false,
+  overrideProjectId,
+  hideWaitingPill = false,
   onNavigateToAction,
 }: {
   readonly hostRef?: ScopedThreadRef | null;
   readonly background?: boolean;
+  readonly overrideProjectId?: EchoProjectId | null | undefined;
+  readonly hideWaitingPill?: boolean | undefined;
   readonly onNavigateToAction?: (() => void) | undefined;
 }) {
   const { pathname: shownPathname } = useShownWorkspacePathname();
@@ -193,12 +200,10 @@ function EchoOrchestratorBody({
     };
   }, []);
 
-  const activeProjectId = resolveEffectiveEchoProjectId(
-    shownPathname,
-    stickyProjectId,
-    state,
-    t3Threads,
-  );
+  const activeProjectId =
+    overrideProjectId !== undefined
+      ? overrideProjectId
+      : resolveEffectiveEchoProjectId(shownPathname, stickyProjectId, state, t3Threads);
   const scopeKey = activeProjectId ?? "home";
   const project = activeProjectId ? (state.projects.get(activeProjectId) ?? null) : null;
   const projectReady = activeProjectId === null || project !== null;
@@ -338,14 +343,14 @@ function EchoOrchestratorBody({
     >
       <style>{ORCHESTRATOR_PERMISSIONS_LOCK_CSS}</style>
 
-      {scopeWakeRunning || firstOpenAction ? (
+      {scopeWakeRunning || (!hideWaitingPill && firstOpenAction) ? (
         <div className="flex shrink-0 flex-wrap items-center gap-1.5 px-3 pb-2.5 text-2xs text-muted-foreground">
           {scopeWakeRunning ? (
             <span className="inline-flex items-center gap-1 rounded-md bg-info/14 px-2 py-0.5 font-medium text-info-foreground">
               <Spinner size="xs" />
               <span>Thinking...</span>
             </span>
-          ) : firstOpenAction ? (
+          ) : !hideWaitingPill && firstOpenAction ? (
             <button
               type="button"
               onClick={() => {
@@ -496,6 +501,7 @@ export function EchoOrchestratorSurface({
  * the single far top-right `<EchoCornerMenu />` with zero duplicate right panel or toggle button.
  */
 export function OrchestratorPanel() {
+  const navigate = useNavigate();
   const { pathname: shownPathname, modalOpen } = useShownWorkspacePathname();
   const { state } = useEcho();
   const t3Threads = useT3ThreadShells();
@@ -523,9 +529,11 @@ export function OrchestratorPanel() {
 
   const routeAllowed = isOrchestratorRouteAllowed(shownPathname);
   const standaloneRoute = isStandaloneOrchestratorRoute(shownPathname);
+  const isOrbitRoute =
+    shownPathname === "/echo/orbit" || shownPathname.startsWith("/echo/orbit/");
   const activeOpen = isDesktop ? open : !modalOpen && mobileOpen;
   const visible = activeOpen && routeAllowed && standaloneRoute;
-  const showMergedCornerAnchor = routeAllowed && !standaloneRoute;
+  const showMergedCornerAnchor = routeAllowed && !standaloneRoute && !isOrbitRoute;
 
   const maxWidthPx = getOrchestratorMaxWidth(viewportWidth);
   const effectiveWidthPx = clampOrchestratorWidth(widthPx, viewportWidth);
@@ -644,6 +652,33 @@ export function OrchestratorPanel() {
         </div>
 
         <div className="flex shrink-0 items-center gap-1 [-webkit-app-region:no-drag]">
+          {isDesktop ? (
+            <SharedTooltipTrigger
+              render={
+                <Button
+                  variant="ghost-muted"
+                  size="icon-sm"
+                  data-echo-overview-trigger=""
+                  aria-label="Overview"
+                  className="shrink-0 [-webkit-app-region:no-drag]"
+                  onClick={() => {
+                    const dest = orbitPathForDashboardPath(shownPathname);
+                    void navigate({ to: dest as "/echo/orbit" });
+                  }}
+                />
+              }
+              label={
+                <span className="inline-flex items-center gap-1.5">
+                  <span>Overview</span>
+                  <Kbd>V</Kbd>
+                </span>
+              }
+              side="bottom"
+            >
+              <OrbitIcon className="size-4" />
+            </SharedTooltipTrigger>
+          ) : null}
+
           <SharedTooltipTrigger
             render={
               <span className="flex shrink-0" />

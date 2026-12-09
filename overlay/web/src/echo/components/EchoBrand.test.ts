@@ -13,6 +13,8 @@ describe("generateIdenticon", () => {
     for (const { row, col } of first.cells) {
       expect(cellSet.has(`${row},${4 - col}`)).toBe(true);
     }
+    expect(first.cells.some((c) => c.row <= 1)).toBe(true);
+    expect(first.cells.some((c) => c.row >= 3)).toBe(true);
   });
 
   it("produces distinct avatars across different environment seeds", () => {

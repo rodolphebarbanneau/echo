@@ -1,11 +1,14 @@
 import { describe, expect, it } from "vite-plus/test";
 import {
+  dashboardPathForOrbitTarget,
   echoRouteTargetKey,
   isEchoRedirectPathname,
   isRecordableWorkspacePathname,
+  orbitPathForDashboardPath,
   recordBackgroundWorkspacePathname,
   resolveEchoRouteTarget,
   useBackgroundRouteStore,
+  type EchoOrbitRouteTarget,
 } from "./echoRoutes";
 
 describe("echoRoutes", () => {
@@ -102,5 +105,60 @@ describe("echoRoutes", () => {
     expect(echoRouteTargetKey(resolveEchoRouteTarget("/echo/projects/proj_1/goals/g1"))).toBe(
       "goal:proj_1:g1",
     );
+  });
+
+  it("parses all Orbit routes and maps Dashboard <-> Overview paths bidirectionally", () => {
+    expect(resolveEchoRouteTarget("/echo/orbit")).toEqual({
+      kind: "orbit",
+      orbitLevel: "home",
+      pathname: "/echo/orbit",
+    });
+    expect(resolveEchoRouteTarget("/echo/orbit/")).toEqual({
+      kind: "orbit",
+      orbitLevel: "home",
+      pathname: "/echo/orbit",
+    });
+    expect(resolveEchoRouteTarget("/echo/orbit/loose")).toEqual({
+      kind: "orbit",
+      orbitLevel: "loose",
+      pathname: "/echo/orbit/loose",
+    });
+    expect(resolveEchoRouteTarget("/echo/orbit/projects/proj_1")).toEqual({
+      kind: "orbit",
+      orbitLevel: "project",
+      echoProjectId: "proj_1",
+      pathname: "/echo/orbit/projects/proj_1",
+    });
+    expect(resolveEchoRouteTarget("/echo/orbit/projects/proj_1/goals/goal_7")).toEqual({
+      kind: "orbit",
+      orbitLevel: "goal",
+      echoProjectId: "proj_1",
+      goalId: "goal_7",
+      pathname: "/echo/orbit/projects/proj_1/goals/goal_7",
+    });
+    expect(resolveEchoRouteTarget("/echo/orbit/actions/act_42")).toEqual({
+      kind: "orbit",
+      orbitLevel: "action",
+      actionId: "act_42",
+      pathname: "/echo/orbit/actions/act_42",
+    });
+
+    expect(isRecordableWorkspacePathname("/echo/orbit")).toBe(true);
+    expect(isRecordableWorkspacePathname("/echo/orbit/projects/proj_1")).toBe(true);
+    expect(orbitPathForDashboardPath("/echo")).toBe("/echo/orbit");
+    expect(orbitPathForDashboardPath("/echo/projects/proj_1")).toBe("/echo/orbit/projects/proj_1");
+    expect(orbitPathForDashboardPath("/echo/projects/proj_1/goals/g1")).toBe(
+      "/echo/orbit/projects/proj_1/goals/g1",
+    );
+    expect(orbitPathForDashboardPath("/echo/actions/act_1")).toBe("/echo/orbit/actions/act_1");
+
+    const projTarget = resolveEchoRouteTarget("/echo/orbit/projects/proj_1") as EchoOrbitRouteTarget;
+    expect(dashboardPathForOrbitTarget(projTarget)).toBe("/echo/projects/proj_1");
+    expect(dashboardPathForOrbitTarget(projTarget, "ops")).toBe(
+      "/echo/projects/proj_1/boards/ops",
+    );
+    const homeTarget = resolveEchoRouteTarget("/echo/orbit") as EchoOrbitRouteTarget;
+    expect(dashboardPathForOrbitTarget(homeTarget)).toBe("/echo");
+    expect(dashboardPathForOrbitTarget(homeTarget, "ops")).toBe("/echo/boards/ops");
   });
 });

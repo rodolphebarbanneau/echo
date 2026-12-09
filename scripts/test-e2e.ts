@@ -435,9 +435,10 @@ async function main(): Promise<void> {
       const resizeBar = resizeSep?.firstElementChild;
       const resizeUsesSidebarBorder = Boolean(resizeBar && resizeBar.className.includes('bg-sidebar-border') && !resizeBar.className.includes('bg-primary'));
       const cornerAvatar = cornerBtn?.querySelector('[data-echo-account-avatar]');
-      const cornerIdenticonRects = cornerAvatar?.querySelectorAll('svg rect').length ?? 0;
+      const cornerIdenticonPath = cornerAvatar?.querySelector('svg path')?.getAttribute('d') ?? '';
+      const cornerIdenticonCells = (cornerIdenticonPath.match(/Z/g)?.length ?? 0) + (cornerAvatar?.querySelectorAll('svg rect').length ?? 0);
       const cornerHasEchoLogo = Boolean(cornerBtn?.querySelector('circle[r="18"]'));
-      const cornerUsesAccountAvatar = Boolean(cornerAvatar && cornerIdenticonRects >= 8 && !cornerHasEchoLogo);
+      const cornerUsesAccountAvatar = Boolean(cornerAvatar && cornerIdenticonCells >= 8 && !cornerHasEchoLogo);
       const orchScopeAttr = aside?.getAttribute('data-echo-orch-scope');
       const orchHeaderNoScopeBadge = Boolean(
         orchHeader &&
@@ -572,8 +573,11 @@ async function main(): Promise<void> {
       const popups = Array.from(document.querySelectorAll('[data-slot="popover-popup"]'));
       const permTriggers = Array.from(document.querySelectorAll('[data-composer-permissions-trigger]'));
       const permTriggerVisible = permTriggers.some((el) => getComputedStyle(el).display !== 'none' && el.getBoundingClientRect().height > 0);
-      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
-      await new Promise((r) => setTimeout(r, 200));
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+      if (document.querySelector('[data-slot="popover-popup"]:not([data-closed])')) {
+        trigger.click();
+      }
+      await new Promise((r) => setTimeout(r, 250));
       return { opened: popups.length > 0, permTriggerVisible };
     })()`);
     assert(
@@ -2013,8 +2017,547 @@ export default defineWidget({
       page.consoleErrors.length === 0,
       `Uncaught browser console errors/exceptions:\n${page.consoleErrors.join("\n")}`,
     );
-    console.log("[e2e] PASS 10/10: Action detail view, clean thread header + Echo menu items, and merged Echo thread right-panel tab verified with 0 console errors.");
-    console.log("\n[e2e] ALL 10 END-TO-END CHECKS PASSED!");
+    console.log("[e2e] PASS 10/11: Action detail view, clean thread header + Echo menu items, and merged Echo thread right-panel tab verified with 0 console errors.");
+
+    // 11. Orbit / Overview complete experience (galaxy canvas, drag-cluster, layouts, Project/Goal/Action views, Board face, rising sheet, Settings backdrop, portrait/phone/light)
+    await page.setColorScheme("dark");
+    await page.resize(1440, 900, false);
+
+    // Seed 2 more projects + goals + an action attached to Loftline's check so Orbit has rich multi-project, cluster, goal-ring, and check-spine data
+    const orbitSeed = await page.eval<{
+      proj2Id: string;
+      proj3Id: string;
+      goal2Id: string;
+    }>(`(async () => {
+      const rpc = async (method, payload) => {
+        const res = await fetch('/api/echo/rpc', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ method, payload }),
+        });
+        const body = await res.json();
+        if (!body.ok) throw new Error(method + ' failed: ' + JSON.stringify(body.error));
+        return body.result;
+      };
+      const mut = (id) => ({ mutationId: 'e2e_orb_' + id + '_' + Date.now() });
+      const p2 = await rpc('echo.projects.create', {
+        ...mut('p2'),
+        name: 'Kestrel',
+        color: '#3d7bff',
+      });
+      const g2 = await rpc('echo.goals.create', {
+        ...mut('g2'),
+        echoProjectId: p2.id,
+        title: 'Zero-downtime deploy pipeline',
+        closeMode: 'all_checks',
+        loopEnabled: false,
+      });
+      await rpc('echo.checks.create', {
+        ...mut('c2a'),
+        goalId: g2.id,
+        text: 'Canary rollout verified in staging',
+        decider: 'human',
+      });
+      await rpc('echo.checks.create', {
+        ...mut('c2b'),
+        goalId: g2.id,
+        text: 'Rollback script passes smoke tests',
+        decider: 'human',
+      });
+      const p3 = await rpc('echo.projects.create', {
+        ...mut('p3'),
+        name: 'Vesper',
+        color: '#f59e0b',
+      });
+      return { proj2Id: p2.id, proj3Id: p3.id, goal2Id: g2.id };
+    })()`);
+
+    // Create a second Action linked directly to Loftline + its goal check so the Action stage displays the corner ring + check spine
+    const orbitActionRes = await fetch(`${baseUrl}/api/echo/mcp`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: authHeader,
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 2,
+        method: "tools/call",
+        params: {
+          name: "echo_create_action",
+          arguments: {
+            echoProjectId: seeded.projectId,
+            checkId: seeded.checkId,
+            kind: "approval",
+            ask: "Publish @loftline/viewport 2.4.0 to npm?",
+            summary: "All frame-budget checks passed across 500 WebGL2 frames. Ready to tag and publish.",
+            options: [
+              { id: "publish", label: "Publish 2.4.0", hint: "Tag v2.4.0 and publish to npm", recommended: true },
+              { id: "hold", label: "Hold release", hint: "Keep changes on main without publishing" },
+            ],
+            recommendation: {
+              optionId: "publish",
+              rationale: "Benchmarks improved 42% with zero regressions.",
+              suggestedRule: "Always run perf benchmarks before npm publish",
+            },
+            evidenceRefs: [
+              {
+                kind: "note",
+                tone: "info",
+                title: "Release readiness",
+                body: "Package tarball verified: 48 kB gzipped, zero extraneous files.",
+              },
+            ],
+          },
+        },
+      }),
+    });
+    const orbitActionJson = (await orbitActionRes.json()) as {
+      result?: { content?: Array<{ text?: string }> };
+    };
+    const parsedOrbitAction = JSON.parse(orbitActionJson.result?.content?.[0]?.text ?? "{}") as {
+      actionId?: string;
+      action?: { id?: string };
+      id?: string;
+    };
+    const orbitProjectActionId =
+      parsedOrbitAction.actionId ?? parsedOrbitAction.action?.id ?? parsedOrbitAction.id;
+    assert(orbitProjectActionId, `Failed to create project-linked Action for Orbit: ${JSON.stringify(orbitActionJson)}`);
+
+    // Ensure Kestrel's orchestrator workspace exists so we can read its scoped MCP token and seed an Action on Kestrel
+    await page.eval(`(async () => {
+      const res = await fetch('/api/echo/rpc', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          method: 'echo.orchestrator.ensureThread',
+          payload: { mutationId: 'e2e_orb_kestrel_orch_' + Date.now(), echoProjectId: '${orbitSeed.proj2Id}' },
+        }),
+      });
+      const body = await res.json();
+      if (!body.ok) throw new Error('ensureThread Kestrel failed: ' + JSON.stringify(body.error));
+    })()`);
+    const kestrelMcpFile = Path.join(echoHome, "orchestrators", orbitSeed.proj2Id, ".mcp.json");
+    assert(Fs.existsSync(kestrelMcpFile), `Expected Kestrel .mcp.json at ${kestrelMcpFile}`);
+    const kestrelMcpCfg = JSON.parse(Fs.readFileSync(kestrelMcpFile, "utf8")) as {
+      mcpServers?: { echo?: { headers?: { Authorization?: string } } };
+    };
+    const kestrelAuthHeader = kestrelMcpCfg.mcpServers?.echo?.headers?.Authorization ?? "";
+    assert(kestrelAuthHeader.startsWith("Bearer "), "Missing Kestrel MCP bearer token");
+
+    const kestrelActionRes = await fetch(`${baseUrl}/api/echo/mcp`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: kestrelAuthHeader,
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 3,
+        method: "tools/call",
+        params: {
+          name: "echo_create_action",
+          arguments: {
+            kind: "input",
+            ask: "Confirm canary traffic split percentage for staging?",
+            summary: "Defaulting to 10% canary split before ramping to 100%.",
+            options: [
+              { id: "10pct", label: "Start at 10%", recommended: true },
+              { id: "25pct", label: "Start at 25%" },
+            ],
+          },
+        },
+      }),
+    });
+    assert(kestrelActionRes.ok, "Failed to seed Kestrel open action for Orbit clustering test");
+
+    // Navigate to Home Board, wait for Overview button to mount, then click to enter Overview (Orbit)
+    await page.goto(`${baseUrl}/echo`, 1200);
+    const overviewBtnReady = await page.waitFor(
+      `Boolean(document.querySelector('[data-echo-overview-trigger]'))`,
+      8_000,
+    );
+    assert(overviewBtnReady, "Overview trigger button did not mount on Home Board");
+    await page.eval(`document.querySelector('[data-echo-overview-trigger]')?.click()`);
+    const orbitHomeReady = await page.waitFor(
+      `Boolean(document.querySelector('[data-echo-orbit-view][data-orbit-level="home"] [data-orbit-canvas]')) && document.documentElement.dataset.echoOrbit === 'true'`,
+      8_000,
+    );
+    assert(orbitHomeReady, "Clicking Overview trigger did not open Orbit Home with data-echo-orbit='true'");
+    await sleep(600);
+    await page.shot("e2e-15a-orbit-home-desktop");
+
+    const orbitHomeCheck = await page.eval<{
+      sidebarHidden: boolean;
+      noStandaloneOrch: boolean;
+      singleCornerMenu: boolean;
+      hasOverviewFaceTab: boolean;
+      noOrbitWordInUi: boolean;
+      hasNodes: boolean;
+      hasLayoutTrigger: boolean;
+      hasComposer: boolean;
+      overflowX: boolean;
+    }>(`(() => {
+      const sb = document.querySelector('[data-slot="sidebar"]');
+      const sidebarHidden = !sb || getComputedStyle(sb).display === 'none';
+      const noStandaloneOrch = !document.querySelector('aside[aria-label="Orchestrator"]');
+      const singleCornerMenu = document.querySelectorAll('button[aria-label="Settings and environments"]').length === 1;
+      const faces = document.querySelector('[data-orbit-faces]');
+      const hasOverviewFaceTab = Boolean(faces && faces.textContent?.includes('Overview'));
+      const visibleText = (document.querySelector('[data-echo-orbit-view]')?.innerText ?? '').toLowerCase();
+      const noOrbitWordInUi = !visibleText.includes('orbit');
+      const hasNodes = document.querySelectorAll('[data-orbit-project-id]').length >= 2;
+      const hasLayoutTrigger = Boolean(document.querySelector('[data-orbit-layout-trigger]'));
+      const hasComposer = Boolean(document.querySelector('[data-orbit-composer]'));
+      return {
+        sidebarHidden,
+        noStandaloneOrch,
+        singleCornerMenu,
+        hasOverviewFaceTab,
+        noOrbitWordInUi,
+        hasNodes,
+        hasLayoutTrigger,
+        hasComposer,
+        overflowX: document.documentElement.scrollWidth > window.innerWidth,
+      };
+    })()`);
+    assert(
+      orbitHomeCheck.sidebarHidden &&
+        orbitHomeCheck.noStandaloneOrch &&
+        orbitHomeCheck.singleCornerMenu &&
+        orbitHomeCheck.hasOverviewFaceTab &&
+        orbitHomeCheck.noOrbitWordInUi &&
+        orbitHomeCheck.hasNodes &&
+        orbitHomeCheck.hasLayoutTrigger &&
+        orbitHomeCheck.hasComposer &&
+        !orbitHomeCheck.overflowX,
+      `Orbit Home desktop check failed: ${JSON.stringify(orbitHomeCheck)}`,
+    );
+
+    // 11b. Single click Loftline project label -> Focus zoom + persistent action pill & suggestion bar
+    // (Clicking .ob-disc directly opens Project View per orbit-view.md!)
+    const loftlineLabelBox = await page.eval<{ x: number; y: number; hasNoProjectBead: boolean } | null>(`(() => {
+      const el = document.querySelector('[data-orbit-project-id="${seeded.projectId}"] .ob-node-label');
+      if (!el) return null;
+      const r = el.getBoundingClientRect();
+      const idleTexts = Array.from(document.querySelectorAll('.ob-idle-bead')).map((b) => b.textContent?.trim() ?? '');
+      return {
+        x: r.left + r.width / 2,
+        y: r.top + r.height / 2,
+        hasNoProjectBead: idleTexts.some((t) => t.includes('No project')),
+      };
+    })()`);
+    assert(loftlineLabelBox !== null, "Could not locate Loftline .ob-node-label on Orbit canvas");
+    assert(!loftlineLabelBox.hasNoProjectBead, "Internal .echo threads leaked a 'No project' bead into Idle!");
+    await page.mouse("mousePressed", loftlineLabelBox.x, loftlineLabelBox.y, { button: "left", buttons: 1, clickCount: 1 });
+    await page.mouse("mouseReleased", loftlineLabelBox.x, loftlineLabelBox.y, { button: "left", buttons: 0, clickCount: 1 });
+    await sleep(450);
+    await page.shot("e2e-15b-orbit-focus");
+
+    const focusCheck = await page.eval<{ focused: boolean; hasSug: boolean }>(`(() => ({
+      focused: Boolean(document.querySelector('[data-orbit-project-id="${seeded.projectId}"].is-focused')),
+      hasSug: Boolean(document.querySelector('.ob-sug')),
+    }))()`);
+    assert(focusCheck.focused, `Clicking Loftline label did not focus it: ${JSON.stringify(focusCheck)}`);
+
+    // Unfocus with Escape so we test drag-to-cluster cleanly
+    await page.eval(`window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))`);
+    await sleep(350);
+
+    // 11c. Drag Kestrel onto Loftline to form a Cluster -> inline rename '#obName' appears -> rename to "Core"
+    const dragPair = await page.eval<{
+      from: { x: number; y: number };
+      to: { x: number; y: number };
+    } | null>(`(() => {
+      const a = document.querySelector('[data-orbit-project-id="${orbitSeed.proj2Id}"] .ob-disc')
+        ?? document.querySelector('[data-orbit-project-id="${orbitSeed.proj2Id}"]');
+      const b = document.querySelector('[data-orbit-project-id="${seeded.projectId}"] .ob-disc')
+        ?? document.querySelector('[data-orbit-project-id="${seeded.projectId}"]');
+      if (!a || !b) return null;
+      const ra = a.getBoundingClientRect();
+      const rb = b.getBoundingClientRect();
+      return {
+        from: { x: ra.left + ra.width / 2, y: ra.top + ra.height / 2 },
+        to: { x: rb.left + rb.width / 2, y: rb.top + rb.height / 2 },
+      };
+    })()`);
+    assert(dragPair !== null, "Could not locate Kestrel & Loftline discs for drag-to-cluster test");
+    await page.mouse("mousePressed", dragPair.from.x, dragPair.from.y, { button: "left", buttons: 1, clickCount: 1 });
+    for (let step = 1; step <= 12; step++) {
+      const t = step / 12;
+      await page.mouse(
+        "mouseMoved",
+        dragPair.from.x + (dragPair.to.x - dragPair.from.x) * t,
+        dragPair.from.y + (dragPair.to.y - dragPair.from.y) * t,
+        { button: "left", buttons: 1 },
+      );
+      await sleep(25);
+    }
+    await sleep(120);
+    await page.mouse("mouseReleased", dragPair.to.x, dragPair.to.y, { button: "left", buttons: 0, clickCount: 1 });
+    const clusterFormed = await page.waitFor(`Boolean(document.querySelector('#obName'))`, 5_000);
+    assert(clusterFormed, "Dragging Kestrel onto Loftline did not form a cluster and open inline rename '#obName'");
+    await page.eval(`(() => {
+      const inp = document.querySelector('#obName');
+      if (!inp) return;
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+      setter?.call(inp, 'Core');
+      inp.dispatchEvent(new Event('input', { bubbles: true }));
+      inp.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+      inp.form?.requestSubmit();
+    })()`);
+    await sleep(450);
+    await page.shot("e2e-15c-orbit-cluster");
+
+    const clusterCheck = await page.eval<{ hasCoreHead: boolean; hasClusterArc: boolean }>(`(() => ({
+      hasCoreHead: (document.querySelector('.ob-head-btn')?.textContent ?? '').includes('Core'),
+      hasClusterArc: document.querySelectorAll('[data-orbit-arcs] path.ob-arc').length >= 1,
+    }))()`);
+    assert(
+      clusterCheck.hasCoreHead && clusterCheck.hasClusterArc,
+      `Cluster head/arc check failed after rename: ${JSON.stringify(clusterCheck)}`,
+    );
+
+    // 11d. Click cluster head 'Core' to zoom into Cluster view
+    await page.eval(`document.querySelector('.ob-head-btn')?.click()`);
+    const clusterZoomReady = await page.waitFor(
+      `Boolean(document.querySelector('[data-echo-orbit-view][data-orbit-level="cluster"]')) && Boolean(document.querySelector('.ob-cluster-back'))`,
+      6_000,
+    );
+    assert(clusterZoomReady, "Clicking cluster head did not open Cluster Zoom view with centered back button");
+    await sleep(450);
+    await page.shot("e2e-15d-orbit-cluster-zoom");
+
+    // Test Layout menu modes ("Needs you first", "In order", back to "Free") on Home — auto-closes on click!
+    await page.eval(`document.querySelector('.ob-cluster-back')?.click()`);
+    await page.waitFor(`Boolean(document.querySelector('[data-echo-orbit-view][data-orbit-level="home"]'))`, 5_000);
+    await sleep(300);
+    await page.eval(`document.querySelector('[data-orbit-layout-trigger]')?.click()`);
+    const layoutMenuOpen = await page.waitFor(
+      `Boolean(document.querySelector('[data-slot="menu-popup"]')) && (document.querySelector('[data-slot="menu-popup"]')?.textContent ?? '').includes('Needs you first')`,
+      4_000,
+    );
+    assert(layoutMenuOpen, "Orbit Layout menu did not open");
+    await page.eval(`Array.from(document.querySelectorAll('[data-slot="menu-popup"] [role="menuitem"], [data-slot="menu-popup"] [role="menuitemradio"]')).find((el) => el.textContent?.includes('Needs you first'))?.click()`);
+    const layoutMenuAutoClosed = await page.waitFor(`!document.querySelector('[data-slot="menu-popup"]')`, 4_000);
+    assert(layoutMenuAutoClosed, "Orbit Layout menu did not auto-close after selecting 'Needs you first'");
+    await sleep(350);
+    await page.eval(`document.querySelector('[data-orbit-layout-trigger]')?.click()`);
+    await page.waitFor(`Boolean(document.querySelector('[data-slot="menu-popup"]'))`, 4_000);
+    await page.eval(`Array.from(document.querySelectorAll('[data-slot="menu-popup"] [role="menuitem"], [data-slot="menu-popup"] [role="menuitemradio"]')).find((el) => el.textContent?.includes('Free'))?.click()`);
+    await page.waitFor(`!document.querySelector('[data-slot="menu-popup"]')`, 4_000);
+    await sleep(250);
+
+    // 11e. Project View (/echo/orbit/projects/$projectId) + Goals tab & zero-jump Goal View
+    await page.goto(`${baseUrl}/echo/orbit/projects/${seeded.projectId}`, 1300);
+    const orbitProjReady = await page.waitFor(
+      `Boolean(document.querySelector('[data-orbit-project-view]')) && Boolean(document.querySelector('#obList'))`,
+      6_000,
+    );
+    assert(orbitProjReady, "Orbit Project View did not render");
+    await sleep(350);
+    await page.shot("e2e-15e-orbit-project");
+
+    // Measure first goal ring geometry on Goals tab before entering Goal View
+    await page.eval(`Array.from(document.querySelectorAll('[role="tab"]')).find((b) => b.textContent?.includes('Goals'))?.click()`);
+    await sleep(300);
+    const projRingMetrics = await page.eval<{ sw: number; d: string } | null>(`(() => {
+      const seg = document.querySelector('[data-orbit-project-view] .ob-dial-seg');
+      if (!seg) return null;
+      return { sw: Number(seg.getAttribute('stroke-width') ?? 0), d: seg.getAttribute('d') ?? '' };
+    })()`);
+
+    // 11f. Goal View (/echo/orbit/projects/$projectId/goals/$goalId) + verify zero ring jump & ← Goals returns to Goals tab
+    await page.eval(`document.querySelector('#obList .ob-row')?.click()`);
+    const orbitGoalReady = await page.waitFor(
+      `Boolean(document.querySelector('[data-orbit-goal-view]')) && (document.querySelector('[data-orbit-goal-view]')?.innerText ?? '').includes('Per-frame render suite passes under 16ms')`,
+      6_000,
+    );
+    assert(orbitGoalReady, "Orbit Goal View did not render goal checks");
+    await sleep(350);
+    const goalRingMetrics = await page.eval<{ sw: number; hasInlineAddCheck: boolean }>(`(() => {
+      const seg = document.querySelector('[data-orbit-goal-view] .ob-dial-seg');
+      return {
+        sw: Number(seg?.getAttribute('stroke-width') ?? 0),
+        hasInlineAddCheck: Boolean(document.querySelector('[data-orbit-goal-view] input[aria-label="Add a check"]')),
+      };
+    })()`);
+    assert(
+      !projRingMetrics || Math.abs(projRingMetrics.sw - goalRingMetrics.sw) < 1.5,
+      `Goal ring thickness jumped between Project View (${projRingMetrics?.sw}) and Goal View (${goalRingMetrics.sw})`,
+    );
+    assert(goalRingMetrics.hasInlineAddCheck, "Orbit Goal View missing inline '+ Add a check' control");
+    await page.shot("e2e-15f-orbit-goal");
+    // Clicking ← Goals returns to Project View on the Goals tab!
+    await page.eval(`Array.from(document.querySelectorAll('[data-orbit-goal-view] button')).find((b) => b.textContent?.includes('Goals'))?.click()`);
+    const returnedToGoalsTab = await page.waitFor(
+      `Boolean(document.querySelector('[data-orbit-project-view] [role="tab"][aria-selected="true"]')?.textContent?.includes('Goals'))`,
+      5_000,
+    );
+    assert(returnedToGoalsTab, "Clicking '← Goals' from Goal View did not return to Project View on the Goals tab");
+    await sleep(200);
+
+    // 11g. Action Stage (/echo/orbit/actions/$actionId) + Snooze Escape + Explain (no dead scrim!)
+    await page.goto(`${baseUrl}/echo/orbit/actions/${orbitProjectActionId}`, 1300);
+    const orbitActionReady = await page.waitFor(
+      `Boolean(document.querySelector('[data-orbit-action-stage]')) && (document.querySelector('[data-orbit-action-stage]')?.innerText ?? '').includes('Publish @loftline/viewport 2.4.0')`,
+      6_000,
+    );
+    assert(orbitActionReady, "Orbit Action Stage did not render");
+    const actionStageCheck = await page.eval<{ hasCorner: boolean; hasSpine: boolean; hasChoices: boolean }>(`(() => ({
+      hasCorner: Boolean(document.querySelector('.ob-corner-svg')),
+      hasSpine: Boolean(document.querySelector('.ob-spine')),
+      hasChoices: document.querySelectorAll('.ob-choice').length >= 2,
+    }))()`);
+    assert(
+      actionStageCheck.hasCorner && actionStageCheck.hasSpine && actionStageCheck.hasChoices,
+      `Orbit Action Stage missing corner ring, check spine, or choices: ${JSON.stringify(actionStageCheck)}`,
+    );
+    // Snooze popover -> Escape must close ONLY the popover, NOT leave Action Stage!
+    await page.eval(`window.dispatchEvent(new KeyboardEvent('keydown', { key: 's', bubbles: true }))`);
+    const snoozeOpened = await page.waitFor(`Boolean(document.querySelector('[data-slot="popover-popup"]'))`, 4_000);
+    assert(snoozeOpened, "Pressing 'S' on Action Stage did not open Snooze popover");
+    await page.eval(`window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))`);
+    await sleep(250);
+    const snoozeEscapeCheck = await page.eval<{ stillOnStage: boolean; popoverClosed: boolean }>(`(() => ({
+      stillOnStage: Boolean(document.querySelector('[data-orbit-action-stage]')),
+      popoverClosed: !document.querySelector('[data-slot="popover-popup"]'),
+    }))()`);
+    assert(
+      snoozeEscapeCheck.stillOnStage && snoozeEscapeCheck.popoverClosed,
+      `Escape while Snooze popover was open misbehaved: ${JSON.stringify(snoozeEscapeCheck)}`,
+    );
+    // Explain [X] must NOT mount a dead dark .ob-scrim on Action Stage!
+    await page.eval(`window.dispatchEvent(new KeyboardEvent('keydown', { key: 'x', bubbles: true }))`);
+    await sleep(450);
+    const explainCheck = await page.eval<{ hasDeadScrim: boolean; hasCap: boolean }>(`(() => ({
+      hasDeadScrim: Boolean(document.querySelector('.ob-scrim')),
+      hasCap: Boolean(document.querySelector('.ob-cap')),
+    }))()`);
+    assert(!explainCheck.hasDeadScrim, "Triggering Explain [X] on Action Stage mounted a dead .ob-scrim!");
+    assert(explainCheck.hasCap, "Triggering Explain [X] on Action Stage did not render answer caption .ob-cap");
+    await page.shot("e2e-15g-orbit-action");
+
+    // 11h. Board Face Toggle inside Orbit ('W' key on Home)
+    await page.goto(`${baseUrl}/echo/orbit`, 1200);
+    await page.eval(`window.dispatchEvent(new KeyboardEvent('keydown', { key: 'w', bubbles: true }))`);
+    const orbitBoardFaceReady = await page.waitFor(
+      `Boolean(document.querySelector('[data-orbit-board-face] [data-board-grid]'))`,
+      6_000,
+    );
+    assert(orbitBoardFaceReady, "Pressing 'W' in Orbit Home did not switch to embedded Board face");
+    const boardFaceCheck = await page.eval<{ noDuplicateHeader: boolean; hasComposer: boolean }>(`(() => ({
+      noDuplicateHeader: document.querySelectorAll('[data-orbit-board-face] header[data-workspace-page-header]').length === 0,
+      hasComposer: Boolean(document.querySelector('[data-orbit-composer]')),
+    }))()`);
+    assert(
+      boardFaceCheck.noDuplicateHeader && boardFaceCheck.hasComposer,
+      `Orbit Board Face check failed: ${JSON.stringify(boardFaceCheck)}`,
+    );
+    await sleep(350);
+    await page.shot("e2e-15h-orbit-board-face");
+
+    // Toggle back to Overview face via 'W'
+    await page.eval(`window.dispatchEvent(new KeyboardEvent('keydown', { key: 'w', bubbles: true }))`);
+    await page.waitFor(`Boolean(document.querySelector('[data-orbit-canvas]'))`, 5_000);
+    await sleep(250);
+
+    // 11i. Rising Orchestrator Conversation Sheet via 'C' key
+    await page.eval(`window.dispatchEvent(new KeyboardEvent('keydown', { key: 'c', bubbles: true }))`);
+    const orbitSheetReady = await page.waitFor(
+      `Boolean(document.querySelector('[data-orbit-conversation-sheet] [contenteditable="true"]'))`,
+      12_000,
+    );
+    assert(orbitSheetReady, "Pressing 'C' in Orbit did not open rising live Orchestrator conversation sheet");
+    await sleep(350);
+    await page.shot("e2e-15i-orbit-sheet");
+    // Close sheet via Escape
+    await page.eval(`window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))`);
+    await page.waitFor(`!document.querySelector('[data-orbit-conversation-sheet]')`, 4_000);
+    await sleep(250);
+
+    // 11j. Settings overlay backdrop over Orbit preserves mounted Orbit shell inert with ZERO remount
+    await page.eval(`(() => {
+      const shell = document.querySelector('[data-echo-orbit-view]');
+      if (shell) shell.__e2eOrbitMarker = 'preserved_orbit';
+    })()`);
+    await page.eval(`document.querySelector('button[aria-label="Settings and environments"]')?.click()`);
+    await page.waitFor(`Boolean(document.querySelector('[data-slot="menu-popup"]'))`, 4_000);
+    await page.eval(`Array.from(document.querySelectorAll('[data-slot="menu-popup"] [role="menuitem"]')).find((el) => el.textContent?.trim() === 'Settings')?.click()`);
+    const settingsOverOrbitReady = await page.waitFor(
+      `Boolean(document.querySelector('[data-app-modal]')) && location.pathname.startsWith('/settings')`,
+      6_000,
+    );
+    assert(settingsOverOrbitReady, "Opening Settings from Orbit did not open Settings modal");
+    const orbitBackdropCheck = await page.eval<{ keptMounted: boolean; markerIntact: boolean; shellInert: boolean }>(`(() => {
+      const routeShell = document.querySelector('[data-echo-route-shell]');
+      const orbitEl = document.querySelector('[data-echo-orbit-view]');
+      return {
+        keptMounted: Boolean(orbitEl),
+        markerIntact: Boolean(orbitEl && orbitEl.__e2eOrbitMarker === 'preserved_orbit'),
+        shellInert: Boolean(routeShell?.hasAttribute('inert')),
+      };
+    })()`);
+    assert(
+      orbitBackdropCheck.keptMounted && orbitBackdropCheck.markerIntact && orbitBackdropCheck.shellInert,
+      `Orbit did not remain mounted & inert behind Settings modal: ${JSON.stringify(orbitBackdropCheck)}`,
+    );
+    await sleep(250);
+    await page.shot("e2e-15j-orbit-settings-backdrop");
+    // Close Settings modal
+    await page.eval(`document.querySelector('[data-app-modal] button[aria-label="Close settings"], [data-app-modal] button[aria-label="Close"]')?.click()`);
+    await page.waitFor(`!document.querySelector('[data-app-modal]')`, 5_000);
+    await sleep(250);
+
+    // 11k. Portrait Tablet (768x1024 -> .turn rotated world + collapsed .ob-allb faces)
+    await page.resize(768, 1024, false);
+    await sleep(450);
+    const tabletCheck = await page.eval<{ isTurn: boolean; hasCollapsedFaces: boolean; overflowX: boolean }>(`(() => ({
+      isTurn: Boolean(document.querySelector('.ob-root.turn')),
+      hasCollapsedFaces: Boolean(document.querySelector('[data-orbit-collapsed-faces]')),
+      overflowX: document.documentElement.scrollWidth > window.innerWidth,
+    }))()`);
+    assert(
+      tabletCheck.isTurn && tabletCheck.hasCollapsedFaces && !tabletCheck.overflowX,
+      `Orbit portrait tablet check failed: ${JSON.stringify(tabletCheck)}`,
+    );
+    await page.shot("e2e-15k-orbit-tablet-portrait");
+
+    // 11l. Phone (390x844 -> .turn.small)
+    await page.resize(390, 844, true);
+    await sleep(450);
+    const phoneCheck = await page.eval<{ isSmallTurn: boolean; overflowX: boolean }>(`(() => ({
+      isSmallTurn: Boolean(document.querySelector('.ob-root.turn.small')),
+      overflowX: document.documentElement.scrollWidth > window.innerWidth,
+    }))()`);
+    assert(
+      phoneCheck.isSmallTurn && !phoneCheck.overflowX,
+      `Orbit phone check failed: ${JSON.stringify(phoneCheck)}`,
+    );
+    await page.shot("e2e-15l-orbit-phone");
+
+    // 11m. Desktop Light Mode (1440x900)
+    await page.resize(1440, 900, false);
+    await page.setColorScheme("light");
+    await sleep(450);
+    await page.shot("e2e-15m-orbit-light");
+    await page.setColorScheme("dark");
+    await sleep(200);
+
+    // 11n. Bidirectional 'V' toggle back to Dashboard (/echo) restores T3 sidebar cleanly
+    await page.eval(`window.dispatchEvent(new KeyboardEvent('keydown', { key: 'v', bubbles: true }))`);
+    const backToDashReady = await page.waitFor(
+      `location.pathname === '/echo' && document.documentElement.dataset.echoOrbit === undefined`,
+      6_000,
+    );
+    assert(backToDashReady, "Pressing 'V' in Orbit did not return cleanly to Dashboard /echo and restore sidebar");
+
+    assert(
+      page.consoleErrors.length === 0,
+      `Uncaught browser console errors/exceptions during Orbit E2E:\n${page.consoleErrors.join("\n")}`,
+    );
+    console.log("[e2e] PASS 11/11: Complete Orbit / Overview experience verified (Home, Focus, Drag-Cluster, Cluster Zoom, Layouts, Project, Goal, Action Stage, Board Face, Rising Sheet, Settings Backdrop, Portrait/Phone/Light, V toggle) with 0 console errors.");
+    console.log("\n[e2e] ALL 11 END-TO-END CHECKS PASSED!");
   } finally {
     if (page) await page.close();
     srv.kill();

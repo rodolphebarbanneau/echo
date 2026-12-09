@@ -47,6 +47,31 @@ export function EnvironmentAvatar({
   }
 
   const { accent, cells } = generateIdenticon(seed);
+  let minRow = 4;
+  let maxRow = 0;
+  let minCol = 4;
+  let maxCol = 0;
+  for (const { row, col } of cells) {
+    if (row < minRow) minRow = row;
+    if (row > maxRow) maxRow = row;
+    if (col < minCol) minCol = col;
+    if (col > maxCol) maxCol = col;
+  }
+  const cellStep = 3;
+  const gridW = Math.max(1, maxCol - minCol + 1) * cellStep;
+  const gridH = Math.max(1, maxRow - minRow + 1) * cellStep;
+  const originX = (28 - gridW) / 2 - minCol * cellStep;
+  const originY = (28 - gridH) / 2 - minRow * cellStep;
+  // Single unified path prevents hairline seams between contiguous GitHub-style blocks
+  // while keeping the exact filled bounding box mathematically centered at (14, 14).
+  const pathD = cells
+    .map(({ row, col }) => {
+      const x = (originX + col * cellStep).toFixed(2);
+      const y = (originY + row * cellStep).toFixed(2);
+      return `M${x} ${y}h${cellStep}v${cellStep}h-${cellStep}Z`;
+    })
+    .join("");
+
   const style = {
     width: size,
     height: size,
@@ -72,19 +97,9 @@ export function EnvironmentAvatar({
         viewBox="0 0 28 28"
         fill="none"
         xmlns="http://www.w3.org/2000/svg"
-        className="size-full"
+        className="block size-full"
       >
-        {cells.map(({ row, col }) => (
-          <rect
-            key={`${row}-${col}`}
-            x={6.65 + col * 3}
-            y={6.65 + row * 3}
-            width={2.65}
-            height={2.65}
-            rx={0.65}
-            fill={accent}
-          />
-        ))}
+        <path d={pathD} fill={accent} />
       </svg>
     </span>
   );
@@ -195,10 +210,10 @@ export function ProjectMonogram({
     size === "xs"
       ? "size-3.5 rounded-[3px] text-[7px]"
       : size === "md"
-        ? "size-5 rounded-[5px] text-[9px]"
+        ? "size-5 rounded-[5px] text-[9.5px]"
         : size === "lg"
           ? "size-8 rounded-lg text-xs"
-          : "size-4 rounded-[4px] text-[8.25px]";
+          : "size-4 rounded-[4px] text-[8.5px]";
 
   const style = {
     "--monogram-accent": color,
@@ -209,7 +224,7 @@ export function ProjectMonogram({
       aria-hidden="true"
       style={style}
       className={cn(
-        "inline-flex shrink-0 items-center justify-center font-mono leading-none font-bold tracking-[-0.02em] select-none",
+        "mono inline-flex shrink-0 items-center justify-center font-mono leading-none font-bold tracking-normal select-none",
         "bg-[color-mix(in_srgb,var(--monogram-accent)_16%,transparent)]",
         "text-[color-mix(in_oklab,var(--monogram-accent)_66%,var(--color-foreground))]",
         "shadow-[inset_0_0_0_1px_color-mix(in_srgb,var(--monogram-accent)_26%,transparent)]",
@@ -220,7 +235,9 @@ export function ProjectMonogram({
         className,
       )}
     >
-      {projectInitials(name)}
+      <span className="block leading-none [text-box-edge:cap_alphabetic] [text-box-trim:trim-both]">
+        {projectInitials(name)}
+      </span>
     </span>
   );
 }

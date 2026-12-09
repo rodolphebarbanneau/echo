@@ -15,6 +15,7 @@ export interface EchoKeyHandlers {
   readonly onToggleEvidence?: (() => void) | undefined;
   readonly onOpenThread?: (() => void) | undefined;
   readonly onOpenBoard?: (() => void) | undefined;
+  readonly onToggleOrbit?: (() => void) | undefined;
   readonly onToggleOrchestrator?: (() => void) | undefined;
   readonly onFocusOrchestrator?: (() => void) | undefined;
   /** @deprecated Legacy alias for `onFocusOrchestrator`. */
@@ -34,16 +35,24 @@ export const ECHO_SPEC_SHORTCUT_ITEMS: ReadonlyArray<EchoShortcutReferenceItem> 
   { keys: ["Enter"], label: "Take recommended / first option", group: "Triage" },
   { keys: ["R"], label: "Answer in your own words", group: "Triage" },
   { keys: ["A"], label: "Ask first", group: "Triage" },
+  { keys: ["X"], label: "Explain Action", group: "Triage" },
   { keys: ["E"], label: "Snooze (set it for later)", group: "Triage" },
   { keys: ["O"], label: "Open thread", group: "Triage" },
   { keys: ["B"], label: "Home / Project Board", group: "Navigate" },
+  { keys: ["V"], label: "Switch between Dashboard and Overview", group: "Navigate" },
+  { keys: ["W"], label: "Switch between Overview and Board", group: "Navigate" },
+  { keys: ["F"], label: "Toggle full screen", group: "Navigate" },
   { keys: ["C"], label: "Toggle Orchestrator conversation", group: "Navigate" },
   { keys: ["/"], label: "Focus Orchestrator composer", group: "Navigate" },
+  { keys: ["Space"], label: "Hold to talk", group: "Navigate" },
   { keys: ["?"], label: "Toggle keyboard shortcuts", group: "Navigate" },
 ];
 
 const MODAL_OR_PALETTE_SELECTOR =
-  '[data-app-modal], [role="dialog"], [data-slot="dialog-popup"], [data-slot="sheet-popup"], [cmdk-root]';
+  '[data-app-modal], [role="dialog"], [data-slot="dialog-popup"], [data-slot="sheet-popup"], [data-slot="popover-popup"], [data-slot="menu-popup"], [data-slot="select-popup"], [cmdk-root]';
+
+const ACTIVE_OVERLAY_SELECTOR =
+  '[data-app-modal], [data-slot="popover-popup"]:not([data-closed]):not([hidden]), [data-slot="menu-popup"]:not([data-closed]):not([hidden]), [data-slot="select-popup"]:not([data-closed]):not([hidden])';
 
 const INTERACTIVE_ENTER_SELECTOR =
   'button, a[href], [role="button"], [role="menuitem"], [role="checkbox"], [role="option"], [role="tab"]';
@@ -69,7 +78,7 @@ function asElementLike(target: EventTarget | null): ElementLike | null {
 }
 
 export function isEditableOrModalActive(target: EventTarget | null): boolean {
-  if (typeof document !== "undefined" && document.querySelector("[data-app-modal]") !== null) {
+  if (typeof document !== "undefined" && document.querySelector(ACTIVE_OVERLAY_SELECTOR) !== null) {
     return true;
   }
   const el = asElementLike(target);
@@ -167,6 +176,11 @@ export function dispatchEchoKey(
     case "B":
       if (!handlers.onOpenBoard) return false;
       handlers.onOpenBoard();
+      return true;
+    case "v":
+    case "V":
+      if (!handlers.onToggleOrbit) return false;
+      handlers.onToggleOrbit();
       return true;
     case "c":
     case "C":

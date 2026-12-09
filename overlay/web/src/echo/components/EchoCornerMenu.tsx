@@ -5,12 +5,20 @@ import {
   BlocksIcon,
   HomeIcon,
   KeyboardIcon,
+  LayoutDashboardIcon,
+  OrbitIcon,
   PanelsTopLeftIcon,
   RefreshCwIcon,
   ServerIcon,
   SettingsIcon,
 } from "lucide-react";
 import { useEcho } from "../EchoProvider";
+import { useShownWorkspacePathname } from "../routes/EchoRouteView";
+import {
+  dashboardPathForOrbitTarget,
+  orbitPathForDashboardPath,
+  resolveEchoRouteTarget,
+} from "../routes/echoRoutes";
 import { useSidebarScopeStore } from "../stores/sidebarScopeStore";
 import {
   Kbd,
@@ -40,7 +48,11 @@ export function EchoCornerMenu({
 }) {
   const navigate = useNavigate();
   const { state, status, retryConnection } = useEcho();
+  const { pathname: shownPathname, search: shownSearch } = useShownWorkspacePathname();
   const clearScope = useSidebarScopeStore((s) => s.clearScope);
+
+  const shownTarget = resolveEchoRouteTarget(shownPathname);
+  const orbitTarget = shownTarget?.kind === "orbit" ? shownTarget : null;
 
   const environments = selectFleetEnvironments(state);
   const masterEnv = environments.find((e) => e.role === "master") ?? environments[0] ?? null;
@@ -151,6 +163,33 @@ export function EchoCornerMenu({
             <span className="flex-1">Home</span>
             <Kbd>B</Kbd>
           </MenuItem>
+          {orbitTarget ? (
+            <MenuItem
+              onClick={() => {
+                const params = new URLSearchParams(
+                  shownSearch.startsWith("?") ? shownSearch.slice(1) : shownSearch,
+                );
+                const slug = params.get("face") === "board" ? params.get("board") : null;
+                const dest = dashboardPathForOrbitTarget(orbitTarget, slug);
+                void navigate({ to: dest as "/echo" });
+              }}
+            >
+              <LayoutDashboardIcon className="size-3.5" />
+              <span className="flex-1">Dashboard</span>
+              <Kbd>V</Kbd>
+            </MenuItem>
+          ) : (
+            <MenuItem
+              onClick={() => {
+                const dest = orbitPathForDashboardPath(shownPathname);
+                void navigate({ to: dest as "/echo/orbit" });
+              }}
+            >
+              <OrbitIcon className="size-3.5" />
+              <span className="flex-1">Overview</span>
+              <Kbd>V</Kbd>
+            </MenuItem>
+          )}
         </MenuGroup>
 
         <MenuSeparator />

@@ -1,0 +1,833 @@
+import { spawn, type ChildProcess } from "node:child_process";
+import * as Fs from "node:fs";
+import * as Os from "node:os";
+import * as Path from "node:path";
+import Process from "node:process";
+
+const REPO_ROOT = Path.resolve(import.meta.dirname, "..");
+const SERVER_DIR = Path.join(REPO_ROOT, ".build", "t3code", "apps", "server");
+const SERVER_BIN = Path.join(SERVER_DIR, "dist", "bin.mjs");
+
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+interface DemoCliOptions {
+  readonly port: string;
+  readonly host: string;
+  readonly keep: boolean;
+  readonly openBrowser: boolean;
+  readonly smoke: boolean;
+  readonly dataRoot: string;
+}
+
+function parseArgs(argv: ReadonlyArray<string>): DemoCliOptions {
+  let port = Process.env.ECHO_DEMO_PORT ?? "4774";
+  let host = Process.env.ECHO_DEMO_HOST ?? "127.0.0.1";
+  let keep = false;
+  let openBrowser = true;
+  let smoke = false;
+  let dataRoot = Process.env.ECHO_DEMO_DATA_DIR ?? Path.join(Os.homedir(), ".echo", "demo");
+
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg === "--keep") {
+      keep = true;
+    } else if (arg === "--no-browser") {
+      openBrowser = false;
+    } else if (arg === "--smoke") {
+      smoke = true;
+      openBrowser = false;
+    } else if (arg === "--port" && argv[i + 1]) {
+      port = argv[i + 1]!;
+      i += 1;
+    } else if (arg === "--host" && argv[i + 1]) {
+      host = argv[i + 1]!;
+      i += 1;
+    } else if (arg === "--data-dir" && argv[i + 1]) {
+      dataRoot = Path.resolve(argv[i + 1]!);
+      i += 1;
+    }
+  }
+
+  return { port, host, keep, openBrowser, smoke, dataRoot };
+}
+
+function launchBrowserUrl(url: string): void {
+  try {
+    if (Process.platform === "win32") {
+      spawn("cmd", ["/c", "start", "", url], { detached: true, stdio: "ignore" }).unref();
+    } else if (Process.platform === "darwin") {
+      spawn("open", [url], { detached: true, stdio: "ignore" }).unref();
+    } else {
+      spawn("xdg-open", [url], { detached: true, stdio: "ignore" }).unref();
+    }
+  } catch {
+    // Non-fatal if OS browser launcher is unavailable
+  }
+}
+
+function createApiClient(baseUrl: string, sessionCookie: string) {
+  let seq = 0;
+  const mut = (tag: string) => ({ mutationId: `demo_${tag}_${Date.now()}_${++seq}` });
+
+  const rpc = async <T = unknown>(
+    method: string,
+    payload: Record<string, unknown> = {},
+  ): Promise<T> => {
+    const res = await fetch(`${baseUrl}/api/echo/rpc`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        cookie: sessionCookie,
+      },
+      body: JSON.stringify({ method, payload }),
+    });
+    const text = await res.text();
+    let body: { ok?: boolean; result?: T; error?: unknown };
+    try {
+      body = JSON.parse(text) as { ok?: boolean; result?: T; error?: unknown };
+    } catch {
+      throw new Error(`RPC ${method} returned non-JSON (${res.status}): ${text.slice(0, 300)}`);
+    }
+    if (!res.ok || !body.ok) {
+      throw new Error(`RPC ${method} failed (${res.status}): ${JSON.stringify(body.error ?? body)}`);
+    }
+    return body.result as T;
+  };
+
+  const readMcpBearer = (mcpFilePath: string): string => {
+    if (!Fs.existsSync(mcpFilePath)) {
+      throw new Error(`Expected MCP config at ${mcpFilePath}`);
+    }
+    const cfg = JSON.parse(Fs.readFileSync(mcpFilePath, "utf8")) as {
+      mcpServers?: { echo?: { headers?: { Authorization?: string } } };
+    };
+    const auth = cfg.mcpServers?.echo?.headers?.Authorization ?? "";
+    if (!auth.startsWith("Bearer ")) {
+      throw new Error(`Missing Bearer token in ${mcpFilePath}`);
+    }
+    return auth;
+  };
+
+  const mcpCall = async <T = unknown>(
+    authHeader: string,
+    toolName: string,
+    args: Record<string, unknown>,
+  ): Promise<T> => {
+    const res = await fetch(`${baseUrl}/api/echo/mcp`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: authHeader,
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: ++seq,
+        method: "tools/call",
+        params: {
+          name: toolName,
+          arguments: args,
+        },
+      }),
+    });
+    const body = (await res.json()) as {
+      error?: unknown;
+      result?: { isError?: boolean; content?: Array<{ text?: string }> };
+    };
+    if (!res.ok || body.error || body.result?.isError) {
+      throw new Error(
+        `MCP ${toolName} failed (${res.status}): ${JSON.stringify(body.error ?? body.result)}`,
+      );
+    }
+    const raw = body.result?.content?.[0]?.text ?? "{}";
+    return JSON.parse(raw) as T;
+  };
+
+  return { mut, rpc, readMcpBearer, mcpCall };
+}
+
+async function seedDemoWorkspace(
+  baseUrl: string,
+  echoHome: string,
+  sessionCookie: string,
+): Promise<{
+  readonly projects: number;
+  readonly goals: number;
+  readonly actions: number;
+  readonly boards: number;
+  readonly widgets: number;
+}> {
+  const { mut, rpc, readMcpBearer, mcpCall } = createApiClient(baseUrl, sessionCookie);
+
+  const isoFromNow = (hours: number) =>
+    new Date(Date.now() + hours * 60 * 60 * 1000).toISOString();
+
+  // 1. Seed 6 projects: 4 active (with rich goals, checks, actions, rules) + 2 idle (shown in Orbit's Idle bead string)
+  const loftline = await rpc<{ id: string }>("echo.projects.create", {
+    ...mut("proj_loftline"),
+    name: "Loftline",
+    color: "#2dd4bf",
+  });
+  const kestrel = await rpc<{ id: string }>("echo.projects.create", {
+    ...mut("proj_kestrel"),
+    name: "Kestrel",
+    color: "#3d7bff",
+  });
+  const atlas = await rpc<{ id: string }>("echo.projects.create", {
+    ...mut("proj_atlas"),
+    name: "Atlas API",
+    color: "#a855f7",
+  });
+  const northstar = await rpc<{ id: string }>("echo.projects.create", {
+    ...mut("proj_northstar"),
+    name: "Northstar",
+    color: "#f97316",
+  });
+  const vesper = await rpc<{ id: string }>("echo.projects.create", {
+    ...mut("proj_vesper"),
+    name: "Vesper",
+    color: "#f59e0b",
+  });
+  const harbor = await rpc<{ id: string }>("echo.projects.create", {
+    ...mut("proj_harbor"),
+    name: "Harbor Docs",
+    color: "#10b981",
+  });
+
+  // 2. Goals & Checks (mix of met, waiting_you via linked actions, stopped/failed, and open so rings render multi-segment arcs)
+  const loftGoal1 = await rpc<{ id: string }>("echo.goals.create", {
+    ...mut("g_loft1"),
+    echoProjectId: loftline.id,
+    title: "Viewer review: every finding fixed",
+    dueAt: isoFromNow(48),
+    closeMode: "all_checks",
+    loopEnabled: true,
+    loopSchedule: "0 */2 * * *",
+  });
+  const loftCheck1a = await rpc<{ id: string }>("echo.checks.create", {
+    ...mut("c_loft1a"),
+    goalId: loftGoal1.id,
+    text: "WebGL2 instanced mesh buffers pass leak audit",
+    decider: "human",
+  });
+  await rpc("echo.checks.markMet", {
+    ...mut("c_loft1a_met"),
+    checkId: loftCheck1a.id,
+    proofText: "500-frame Chromium heap snapshot confirmed 0 retained buffers.",
+  });
+  const loftCheck1b = await rpc<{ id: string }>("echo.checks.create", {
+    ...mut("c_loft1b"),
+    goalId: loftGoal1.id,
+    text: "Per-frame render suite passes under 16ms and publishes 2.4.0",
+    decider: "human",
+  });
+  await rpc("echo.checks.create", {
+    ...mut("c_loft1c"),
+    goalId: loftGoal1.id,
+    text: "Changelog and migration notes published to release tag",
+    decider: "human",
+  });
+
+  const loftGoal2 = await rpc<{ id: string }>("echo.goals.create", {
+    ...mut("g_loft2"),
+    echoProjectId: loftline.id,
+    title: "Zero-allocation camera spring pipeline",
+    dueAt: isoFromNow(96),
+    closeMode: "all_checks",
+    loopEnabled: false,
+  });
+  const loftCheck2a = await rpc<{ id: string }>("echo.checks.create", {
+    ...mut("c_loft2a"),
+    goalId: loftGoal2.id,
+    text: "Eliminate temporary Float32Array allocations in OrbitController",
+    decider: "human",
+  });
+  await rpc("echo.checks.markMet", {
+    ...mut("c_loft2a_met"),
+    checkId: loftCheck2a.id,
+    proofText: "Verified 0 heap allocations / frame across 500 frames.",
+  });
+  await rpc("echo.checks.create", {
+    ...mut("c_loft2b"),
+    goalId: loftGoal2.id,
+    text: "Desktop & mobile touch gesture regression tests green",
+    decider: "human",
+  });
+
+  const kestrelGoal = await rpc<{ id: string }>("echo.goals.create", {
+    ...mut("g_kestrel"),
+    echoProjectId: kestrel.id,
+    title: "Zero-downtime canary deploy pipeline",
+    dueAt: isoFromNow(30),
+    closeMode: "all_checks",
+    loopEnabled: true,
+    loopSchedule: "0 */4 * * *",
+  });
+  const kestrelCheckA = await rpc<{ id: string }>("echo.checks.create", {
+    ...mut("c_kestrel_a"),
+    goalId: kestrelGoal.id,
+    text: "Terraform blue/green target group module verified",
+    decider: "human",
+  });
+  await rpc("echo.checks.markMet", {
+    ...mut("c_kestrel_a_met"),
+    checkId: kestrelCheckA.id,
+    proofText: "Dry-run plan clean across eu-west-1 & us-east-1.",
+  });
+  const kestrelCheckB = await rpc<{ id: string }>("echo.checks.create", {
+    ...mut("c_kestrel_b"),
+    goalId: kestrelGoal.id,
+    text: "Staging canary rollout parameters approved",
+    decider: "human",
+  });
+  await rpc("echo.checks.create", {
+    ...mut("c_kestrel_c"),
+    goalId: kestrelGoal.id,
+    text: "Automated rollback drill completes in under 45s",
+    decider: "human",
+  });
+
+  const atlasGoal = await rpc<{ id: string }>("echo.goals.create", {
+    ...mut("g_atlas"),
+    echoProjectId: atlas.id,
+    title: "GraphQL v3 rate-limiting & schema cutover",
+    dueAt: isoFromNow(18),
+    closeMode: "all_checks",
+    loopEnabled: true,
+    loopSchedule: "0 * * * *",
+  });
+  const atlasCheckA = await rpc<{ id: string }>("echo.checks.create", {
+    ...mut("c_atlas_a"),
+    goalId: atlasGoal.id,
+    text: "Persisted query allow-list synced from web & iOS clients",
+    decider: "human",
+  });
+  await rpc("echo.checks.markMet", {
+    ...mut("c_atlas_a_met"),
+    checkId: atlasCheckA.id,
+    proofText: "312 operations validated against schema v3.4.",
+  });
+  const atlasCheckB = await rpc<{ id: string }>("echo.checks.create", {
+    ...mut("c_atlas_b"),
+    goalId: atlasGoal.id,
+    text: "Redis token-bucket soak test passes at 5k req/s",
+    decider: "human",
+  });
+  await rpc("echo.checks.create", {
+    ...mut("c_atlas_c"),
+    goalId: atlasGoal.id,
+    text: "Deprecated v2 mutation aliases emit Sunset headers",
+    decider: "human",
+  });
+
+  const northGoal = await rpc<{ id: string }>("echo.goals.create", {
+    ...mut("g_north"),
+    echoProjectId: northstar.id,
+    title: "Q4 billing webhook idempotency audit",
+    dueAt: isoFromNow(72),
+    closeMode: "all_checks",
+    loopEnabled: false,
+  });
+  const northCheckA = await rpc<{ id: string }>("echo.checks.create", {
+    ...mut("c_north_a"),
+    goalId: northGoal.id,
+    text: "Duplicate invoice.paid replays deduplicated atomically",
+    decider: "human",
+  });
+  await rpc("echo.checks.markMet", {
+    ...mut("c_north_a_met"),
+    checkId: northCheckA.id,
+    proofText: "PostgreSQL unique index + replay test suite green.",
+  });
+  const northCheckB = await rpc<{ id: string }>("echo.checks.create", {
+    ...mut("c_north_b"),
+    goalId: northGoal.id,
+    text: "Exponential backoff retry policy signed off",
+    decider: "human",
+  });
+
+  // Idle project goal (Vesper has a calm active goal with no open blockers, Harbor Docs is purely idle)
+  const vesperGoal = await rpc<{ id: string }>("echo.goals.create", {
+    ...mut("g_vesper"),
+    echoProjectId: vesper.id,
+    title: "Offline SQLite sync snapshot compression",
+    closeMode: "manual",
+    loopEnabled: false,
+  });
+  await rpc("echo.checks.create", {
+    ...mut("c_vesper_a"),
+    goalId: vesperGoal.id,
+    text: "Benchmark zstd dictionary compression on 50MB traces",
+    decider: "human",
+  });
+
+  // 3. Learned Project Rules
+  await rpc("echo.rules.create", {
+    ...mut("rule_loft1"),
+    echoProjectId: loftline.id,
+    text: "Always run typecheck and WebGL frame benchmarks before proposing a merge",
+  });
+  await rpc("echo.rules.create", {
+    ...mut("rule_atlas1"),
+    echoProjectId: atlas.id,
+    text: "Keep p99 API latency under 85ms on staging soak runs",
+  });
+  await rpc("echo.rules.create", {
+    ...mut("rule_north1"),
+    echoProjectId: northstar.id,
+    text: "Never modify Stripe webhook signing tolerance without explicit approval",
+  });
+
+  // 4. Ensure orchestrator workspaces exist so each project (and Home) has its scoped MCP token
+  for (const pid of [null, loftline.id, kestrel.id, atlas.id, northstar.id] as const) {
+    await rpc("echo.orchestrator.ensureThread", {
+      ...mut(`orch_${pid ?? "home"}`),
+      echoProjectId: pid,
+    });
+  }
+
+  const loftAuth = readMcpBearer(Path.join(echoHome, "orchestrators", loftline.id, ".mcp.json"));
+  const kestrelAuth = readMcpBearer(Path.join(echoHome, "orchestrators", kestrel.id, ".mcp.json"));
+  const atlasAuth = readMcpBearer(Path.join(echoHome, "orchestrators", atlas.id, ".mcp.json"));
+  const northAuth = readMcpBearer(Path.join(echoHome, "orchestrators", northstar.id, ".mcp.json"));
+
+  // 5. Rich Actions across all 4 kinds: approval, review, multi-step input wizard, failed, snoozed, and loose Home action
+  await mcpCall(loftAuth, "echo_create_action", {
+    kind: "approval",
+    checkId: loftCheck1b.id,
+    ask: "Publish @loftline/viewport 2.4.0 to npm?",
+    summary:
+      "All 48 renderer tests and 500-frame WebGL2 benchmarks passed with 0 heap allocations per frame. Package is ready to tag v2.4.0 and publish.",
+    options: [
+      { id: "publish", label: "Publish 2.4.0", hint: "Tag v2.4.0 and publish to npm", recommended: true },
+      { id: "canary", label: "Publish as @next", hint: "Release under the next dist-tag first" },
+      { id: "hold", label: "Hold release", hint: "Keep commits on main without publishing" },
+    ],
+    recommendation: {
+      optionId: "publish",
+      rationale: "Mean frame time dropped 42% (19.4ms → 11.2ms) with zero visual regressions.",
+      suggestedRule: "Always run WebGL perf benchmarks before npm publish",
+    },
+    evidenceRefs: [
+      {
+        kind: "compare",
+        title: "WebGL2 benchmark delta (500 frames)",
+        columns: ["Metric", "Before", "After"],
+        rows: [
+          ["Mean frame time", "19.4 ms", "11.2 ms"],
+          ["Heap allocations / frame", "34", "0"],
+          ["Renderer unit tests", "48 / 48", "48 / 48"],
+        ],
+        note: "Measured on desktop WebGL2 scene with 120k instanced vertices.",
+      },
+      {
+        kind: "command",
+        where: "loftline/viewport",
+        command: "pnpm --filter @loftline/viewport test:perf",
+        note: "All 48 renderer tests passed with 0 regressions.",
+      },
+      {
+        kind: "note",
+        tone: "info",
+        title: "Tarball verification",
+        body: "Packed @loftline/viewport@2.4.0 cleanly (48.2 kB gzipped, zero extraneous files).",
+      },
+    ],
+  });
+
+  await mcpCall(loftAuth, "echo_create_action", {
+    kind: "review",
+    ask: "Merge PR #48: eliminate per-frame allocations in WebGL viewport?",
+    summary:
+      "Second-agent review completed in 1 round with 0 remaining findings. Buffer pooling resets cleanly between resize events.",
+    options: [
+      { id: "merge", label: "Squash merge PR #48", hint: "Merge into main now", recommended: true },
+      { id: "revise", label: "Request changes", hint: "Send follow-up notes to worker" },
+      { id: "defer", label: "Leave open for now" },
+    ],
+    recommendation: {
+      optionId: "merge",
+      rationale: "Clean diff, green CI across Linux & Windows, and verified zero buffer leakage.",
+    },
+    evidenceRefs: [
+      {
+        kind: "note",
+        tone: "info",
+        title: "Review agent verdict",
+        body: "Checked ownership bounds and reset paths: buffer zeroing runs before reuse; no stale frame leakage possible.",
+      },
+    ],
+  });
+
+  // Multi-step Input Wizard Action on Kestrel!
+  await mcpCall(kestrelAuth, "echo_create_action", {
+    kind: "input",
+    checkId: kestrelCheckB.id,
+    ask: "Configure staging canary rollout parameters",
+    summary:
+      "The Terraform canary target group is ready. Confirm initial traffic split, soak duration, and auto-promote policy before running the first staging deployment.",
+    steps: [
+      {
+        id: "split",
+        kind: "choice",
+        heading: "Initial canary traffic",
+        question: "What percentage of staging traffic should route to the canary revision first?",
+        help: "10% is enough to catch 5xx spikes while limiting blast radius.",
+        choices: [
+          { label: "10% traffic", hint: "Recommended default for staging", recommended: true },
+          { label: "25% traffic", hint: "Faster signal on low-volume endpoints" },
+          { label: "5% traffic", hint: "Extra conservative ramp" },
+        ],
+      },
+      {
+        id: "soak_minutes",
+        kind: "value",
+        heading: "Soak window",
+        question: "How many minutes should the canary soak before promoting to 100%?",
+        help: "Enter a duration such as 15m or 30m.",
+        placeholder: "e.g. 20m",
+        draft: "20m",
+      },
+      {
+        id: "auto_promote",
+        kind: "confirm",
+        heading: "Auto-promotion",
+        question: "Allow Echo to promote staging to 100% automatically if error rate stays below 0.1%?",
+        help: "Production promotion will still always wait for your explicit approval.",
+      },
+    ],
+    evidenceRefs: [
+      {
+        kind: "command",
+        where: "kestrel/infra",
+        command: "terraform plan -var-file=staging.tfvars",
+        note: "Plan: 2 to add, 1 to change, 0 to destroy.",
+      },
+    ],
+  });
+
+  // Failed Action on Atlas API!
+  await mcpCall(atlasAuth, "echo_create_action", {
+    kind: "failed",
+    checkId: atlasCheckB.id,
+    ask: "Soak test failed: Redis connection pool exhausted at 4.2k req/s",
+    summary:
+      "The GraphQL v3 rate-limiter worker exhausted maxClients (64) during the 5k req/s soak run. Increasing pool size to 128 and enabling pipelined Lua evals resolves it locally.",
+    options: [
+      {
+        id: "apply_fix",
+        label: "Apply pool size 128 + pipeline fix & re-run soak",
+        hint: "Updates redis.config.ts and launches a fresh 5-minute soak run",
+        recommended: true,
+      },
+      {
+        id: "cap_target",
+        label: "Lower staging target to 3k req/s",
+        hint: "Keep current pool limits and re-verify",
+      },
+      { id: "investigate", label: "Pause and inspect traces manually" },
+    ],
+    recommendation: {
+      optionId: "apply_fix",
+      rationale: "Pipelining cuts round-trips by 3x and eliminates pool starvation under 5k req/s.",
+    },
+    evidenceRefs: [
+      {
+        kind: "command",
+        where: "atlas-api/loadtest",
+        command: "k6 run scripts/soak-v3.js --vus 250 --duration 5m",
+        note: "ERR: ioredis pool timeout after 5000ms (active=64/64, queued=189, p99=612ms).",
+      },
+    ],
+  });
+
+  // Approval Action on Northstar + a second snoozed Action so Snoozed tab is populated too
+  await mcpCall(northAuth, "echo_create_action", {
+    kind: "approval",
+    checkId: northCheckB.id,
+    ask: "Approve Stripe webhook retry policy change (exponential backoff)?",
+    summary:
+      "Switches webhook dead-letter retries from fixed 60s intervals to jittered exponential backoff (15s → 30m, max 8 attempts) with idempotency keys.",
+    options: [
+      { id: "approve", label: "Approve retry policy", hint: "Update staging & production config", recommended: true },
+      { id: "staging_only", label: "Staging only for now", hint: "Hold production rollout until Monday" },
+    ],
+    recommendation: {
+      optionId: "approve",
+      rationale: "Prevents thundering-herd spikes during upstream billing provider hiccups.",
+      suggestedRule: "Always require explicit approval before changing billing retry intervals",
+    },
+    evidenceRefs: [
+      {
+        kind: "note",
+        tone: "info",
+        title: "Idempotency verification",
+        body: "Replay suite verified 100 duplicate webhook deliveries produce exactly 1 ledger write.",
+      },
+    ],
+  });
+
+  const snoozedCreated = await mcpCall<{ actionId?: string; id?: string }>(
+    northAuth,
+    "echo_create_action",
+    {
+      kind: "review",
+      ask: "Review Q4 tax export CSV column ordering before month-end close?",
+      summary: "Finance requested moving invoice_currency ahead of tax_amount_cents.",
+      options: [
+        { id: "ship", label: "Approve CSV column update", recommended: true },
+        { id: "keep", label: "Keep existing format" },
+      ],
+    },
+  );
+  const snoozedId = snoozedCreated.actionId ?? snoozedCreated.id;
+  if (snoozedId) {
+    await rpc("echo.actions.snooze", {
+      ...mut("snz_north"),
+      actionId: snoozedId,
+      snoozedUntil: isoFromNow(18),
+    });
+  }
+
+  // Extra actions on Loftline (4 open total -> showcases Orbit's 2 + "+2" action overflow pile on focus!)
+  await mcpCall(loftAuth, "echo_create_action", {
+    kind: "input",
+    ask: "Drop WebGL1 fallback shim in @loftline/viewport 2.4?",
+    summary:
+      "Telemetry shows < 0.04% WebGL1 sessions over the last 90 days. Removing the shim trims 14 kB from the bundle.",
+    options: [
+      { id: "drop", label: "Drop WebGL1 shim", hint: "Saves 14 kB gzipped", recommended: true },
+      { id: "keep", label: "Keep until v3.0", hint: "Defer breaking change" },
+    ],
+  });
+
+  await mcpCall(loftAuth, "echo_create_action", {
+    kind: "review",
+    ask: "Review shader cache invalidation key PR #51?",
+    summary:
+      "Hashes vertex + fragment source with WebGL2 driver renderer string to prevent stale compiled programs across GPU updates.",
+    options: [
+      { id: "approve", label: "Approve & merge PR #51", recommended: true },
+      { id: "comment", label: "Leave review comments" },
+    ],
+  });
+
+  // 6. Extra Home Board + Extra Project Board + Custom Widget so Board Face tabs (`Overview | Board | Operations`) & Widgets Studio shine
+  const opsBoard = await rpc<{ id: string }>("echo.boards.create", {
+    ...mut("board_ops"),
+    echoProjectId: null,
+    slug: "operations",
+    title: "Operations",
+  });
+  await rpc("echo.boards.create", {
+    ...mut("board_loft_rel"),
+    echoProjectId: loftline.id,
+    slug: "releases",
+    title: "Releases",
+  });
+
+  const releaseWidget = await rpc<{ id: string }>("echo.widgets.create", {
+    ...mut("widget_rel"),
+    slug: "release-readiness",
+    title: "Release readiness",
+    description: "Live summary of release gates across active Echo projects.",
+    template: "status",
+    defaultSize: "l",
+  });
+  await rpc("echo.widgets.refresh", {
+    ...mut("widget_rel_refresh"),
+    widgetId: releaseWidget.id,
+    size: "l",
+  });
+  await rpc("echo.boards.placeWidget", {
+    ...mut("widget_rel_place"),
+    boardId: opsBoard.id,
+    widgetId: releaseWidget.id,
+    size: "l",
+  });
+
+  // 7. Enrolled demo device so Settings → Connections / Access isn't empty
+  await rpc("echo.fleet.enrolDevice", {
+    ...mut("dev_tablet"),
+    label: "Review Tablet",
+  });
+
+  // Keep vesper & harbor referenced cleanly in return summary
+  void harbor;
+
+  return {
+    projects: 6,
+    goals: 6,
+    actions: 8,
+    boards: 2,
+    widgets: 1,
+  };
+}
+
+async function main(): Promise<void> {
+  const opts = parseArgs(Process.argv.slice(2));
+
+  if (!Fs.existsSync(SERVER_BIN)) {
+    console.error(
+      `Built Echo Master server not found at ${SERVER_BIN}.\nRun:\n  npm run overlay:apply\n  npm run build`,
+    );
+    Process.exit(1);
+  }
+
+  if (!opts.keep && Fs.existsSync(opts.dataRoot)) {
+    Fs.rmSync(opts.dataRoot, { recursive: true, force: true });
+  }
+  const t3BaseDir = Path.join(opts.dataRoot, "t3");
+  const echoHome = Path.join(opts.dataRoot, "echo");
+  Fs.mkdirSync(t3BaseDir, { recursive: true });
+  Fs.mkdirSync(echoHome, { recursive: true });
+
+  const baseUrl = `http://${opts.host}:${opts.port}`;
+  let startupToken: string | null = null;
+  let startupLogs = "";
+
+  console.log(`[demo] Starting isolated Echo Master on ${baseUrl}...`);
+  console.log(`[demo] Isolated data dir: ${opts.dataRoot} (leaves ~/.t3/userdata and ~/.echo/local untouched)`);
+
+  const child: ChildProcess = spawn(
+    Process.execPath,
+    [SERVER_BIN, "--host", opts.host, "--port", opts.port, "--base-dir", t3BaseDir, "--no-browser"],
+    {
+      cwd: opts.dataRoot,
+      env: {
+        ...Process.env,
+        ECHO_HOME: echoHome,
+        T3CODE_NO_BROWSER: "1",
+      },
+      stdio: ["ignore", "pipe", "pipe"],
+    },
+  );
+
+  const shutdown = () => {
+    try {
+      child.kill("SIGTERM");
+    } catch {
+      // ignore
+    }
+  };
+  Process.on("SIGINT", () => {
+    shutdown();
+    Process.exit(0);
+  });
+  Process.on("SIGTERM", () => {
+    shutdown();
+    Process.exit(0);
+  });
+
+  const onChunk = (chunk: Buffer) => {
+    const text = chunk.toString("utf8");
+    startupLogs += text;
+    const match = /(?:#token=|token=)([A-Za-z0-9._-]{8,})/.exec(text);
+    if (match?.[1] && !startupToken) {
+      startupToken = match[1];
+    }
+  };
+  child.stdout?.on("data", onChunk);
+  child.stderr?.on("data", onChunk);
+
+  const deadline = Date.now() + 30_000;
+  while (Date.now() < deadline && !startupToken) {
+    if (child.exitCode !== null) {
+      console.error(`[demo] Echo Master exited early (code ${child.exitCode}).\n${startupLogs}`);
+      Process.exit(1);
+    }
+    await sleep(200);
+  }
+
+  if (!startupToken) {
+    shutdown();
+    console.error(`[demo] Timed out waiting for Echo Master pairing token.\n${startupLogs}`);
+    Process.exit(1);
+  }
+
+  // Exchange startup credential for a server session cookie so we can seed via live RPCs
+  const sessionRes = await fetch(`${baseUrl}/api/auth/browser-session`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ credential: startupToken }),
+  });
+  if (!sessionRes.ok) {
+    shutdown();
+    console.error(`[demo] Failed to authenticate demo seeder (${sessionRes.status}): ${await sessionRes.text()}`);
+    Process.exit(1);
+  }
+  const setCookies = sessionRes.headers.getSetCookie();
+  const sessionCookie = setCookies.map((c) => c.split(";", 1)[0]!).join("; ");
+
+  const alreadySeededFlag = Path.join(opts.dataRoot, ".demo-seeded");
+  if (!opts.keep || !Fs.existsSync(alreadySeededFlag)) {
+    console.log("[demo] Seeding realistic review dataset (projects, goals, checks, actions, boards, widget)...");
+    const summary = await seedDemoWorkspace(baseUrl, echoHome, sessionCookie);
+    Fs.writeFileSync(alreadySeededFlag, new Date().toISOString(), "utf8");
+    console.log(
+      `[demo] Seeded ${summary.projects} projects (4 active + 2 idle), ${summary.goals} goals, ${summary.actions} actions (approval/review/wizard/failed/snoozed), ${summary.boards} extra boards, and ${summary.widgets} custom widget.`,
+    );
+  } else {
+    console.log("[demo] Keeping existing demo data (--keep).");
+  }
+
+  // Mint a fresh full-scope one-click pairing link for the user's browser
+  const freshPairRes = await fetch(`${baseUrl}/api/auth/pairing-token`, {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      cookie: sessionCookie,
+    },
+    body: JSON.stringify({}),
+  });
+  let browserLaunchUrl = `${baseUrl}/pair#token=${startupToken}`;
+  if (freshPairRes.ok) {
+    const freshJson = (await freshPairRes.json()) as { credential?: string };
+    if (freshJson.credential) {
+      browserLaunchUrl = `${baseUrl}/pair#token=${freshJson.credential}`;
+    }
+  }
+
+  console.log("");
+  console.log("========================================================================");
+  console.log("  Echo Demo Workspace Ready!");
+  console.log("========================================================================");
+  console.log(`  One-click auto-pair URL : ${browserLaunchUrl}`);
+  console.log(`  Overview (Orbit) view   : ${baseUrl}/echo/orbit  (or press V anywhere)`);
+  console.log(`  Dashboard Home Board    : ${baseUrl}/echo`);
+  console.log("------------------------------------------------------------------------");
+  console.log("  Shortcuts: V = Overview/Dashboard · W = Board face · C = Orchestrator");
+  console.log("             Drag a project onto another to cluster · F = Fullscreen");
+  console.log("  Press Ctrl+C to stop the demo server.");
+  console.log("========================================================================");
+  console.log("");
+
+  if (opts.smoke) {
+    const snapRes = await fetch(`${baseUrl}/api/echo/rpc`, {
+      method: "POST",
+      headers: { "content-type": "application/json", cookie: sessionCookie },
+      body: JSON.stringify({ method: "echo.sync.snapshot", payload: {} }),
+    });
+    const snapJson = (await snapRes.json()) as {
+      ok?: boolean;
+      result?: { projects?: unknown[]; goals?: unknown[]; actions?: unknown[] };
+    };
+    const pCount = snapJson.result?.projects?.length ?? 0;
+    const gCount = snapJson.result?.goals?.length ?? 0;
+    const aCount = snapJson.result?.actions?.length ?? 0;
+    console.log(`[demo] Smoke verification OK: snapshot has ${pCount} projects, ${gCount} goals, ${aCount} actions.`);
+    shutdown();
+    await sleep(300);
+    if (pCount < 6 || gCount < 6 || aCount < 7) {
+      Process.exit(1);
+    }
+    Process.exit(0);
+  }
+
+  if (opts.openBrowser) {
+    launchBrowserUrl(browserLaunchUrl);
+  }
+
+  child.on("exit", (code) => Process.exit(code ?? 0));
+}
+
+await main();

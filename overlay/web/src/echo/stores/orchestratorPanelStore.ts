@@ -68,6 +68,9 @@ export function isOrchestratorRouteAllowed(pathname: string): boolean {
  * native thread right panel as the `Echo` surface tab so there is never a duplicate right panel.
  */
 export function isStandaloneOrchestratorRoute(pathname: string): boolean {
+  if (pathname === "/echo/orbit" || pathname.startsWith("/echo/orbit/")) {
+    return false;
+  }
   return pathname === "/echo" || pathname.startsWith("/echo/");
 }
 

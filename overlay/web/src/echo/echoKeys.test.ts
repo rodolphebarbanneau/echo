@@ -49,6 +49,7 @@ describe("echoKeys (Spec 5.5)", () => {
       onSnooze: vi.fn(),
       onOpenThread: vi.fn(),
       onOpenBoard: vi.fn(),
+      onToggleOrbit: vi.fn(),
       onToggleOrchestrator: vi.fn(),
       onFocusOrchestrator: vi.fn(),
       onToggleHelp: vi.fn(),
@@ -89,6 +90,10 @@ describe("echoKeys (Spec 5.5)", () => {
 
     expect(dispatchEchoKey(makeKeyEvent("b"), route, handlers)).toBe(true);
     expect(handlers.onOpenBoard).toHaveBeenCalledTimes(1);
+
+    expect(dispatchEchoKey(makeKeyEvent("v"), route, handlers)).toBe(true);
+    expect(dispatchEchoKey(makeKeyEvent("V"), route, handlers)).toBe(true);
+    expect(handlers.onToggleOrbit).toHaveBeenCalledTimes(2);
 
     expect(dispatchEchoKey(makeKeyEvent("c"), route, handlers)).toBe(true);
     expect(handlers.onToggleOrchestrator).toHaveBeenCalledTimes(1);

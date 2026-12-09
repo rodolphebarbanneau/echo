@@ -181,6 +181,9 @@ describe("orchestratorPanelStore", () => {
     expect(isStandaloneOrchestratorRoute("/echo")).toBe(true);
     expect(isStandaloneOrchestratorRoute("/echo/projects/proj_1")).toBe(true);
     expect(isStandaloneOrchestratorRoute("/echo/actions/act_1")).toBe(true);
+    expect(isStandaloneOrchestratorRoute("/echo/orbit")).toBe(false);
+    expect(isStandaloneOrchestratorRoute("/echo/orbit/projects/proj_1")).toBe(false);
+    expect(isStandaloneOrchestratorRoute("/echo/orbit/actions/act_1")).toBe(false);
     expect(isStandaloneOrchestratorRoute("/env_master/thr_1")).toBe(false);
     expect(isStandaloneOrchestratorRoute("/draft/draft_1")).toBe(false);
     expect(isStandaloneOrchestratorRoute("/settings/widgets")).toBe(false);

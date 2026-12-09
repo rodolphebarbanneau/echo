@@ -1,7 +1,9 @@
-import { PanelRightIcon } from "lucide-react";
+import { useNavigate } from "@tanstack/react-router";
+import { OrbitIcon, PanelRightIcon } from "lucide-react";
 import type { ReactNode } from "react";
 import { EchoOfflineBanner } from "../EchoProvider";
 import { useShownWorkspacePathname } from "../routes/EchoRouteView";
+import { orbitPathForDashboardPath } from "../routes/echoRoutes";
 import {
   isOrchestratorRouteAllowed,
   isStandaloneOrchestratorRoute,
@@ -9,6 +11,7 @@ import {
   useOrchestratorPanelStore,
 } from "../stores/orchestratorPanelStore";
 import {
+  Button,
   Kbd,
   SharedTooltipTrigger,
   Toggle,
@@ -44,6 +47,7 @@ export function EchoPageHeader({
   readonly showOrchestratorToggle?: boolean;
   readonly className?: string;
 }) {
+  const navigate = useNavigate();
   const { pathname: shownPathname } = useShownWorkspacePathname();
   const isDesktop = useIsOrchestratorDesktop();
   const orchestratorOpen = useOrchestratorPanelStore((s) => s.open);
@@ -71,6 +75,31 @@ export function EchoPageHeader({
 
           {!isDockedDesktopOpen ? (
             <>
+              <SharedTooltipTrigger
+                render={
+                  <Button
+                    variant="ghost-muted"
+                    size="icon-sm"
+                    data-echo-overview-trigger=""
+                    aria-label="Overview"
+                    className="shrink-0 [-webkit-app-region:no-drag]"
+                    onClick={() => {
+                      const dest = orbitPathForDashboardPath(shownPathname);
+                      void navigate({ to: dest as "/echo/orbit" });
+                    }}
+                  />
+                }
+                label={
+                  <span className="inline-flex items-center gap-1.5">
+                    <span>Overview</span>
+                    <Kbd>V</Kbd>
+                  </span>
+                }
+                side="bottom"
+              >
+                <OrbitIcon className="size-4" />
+              </SharedTooltipTrigger>
+
               {showOrchestratorToggle && routeAllowed && !orchestratorVisible ? (
                 <SharedTooltipTrigger
                   render={<span className="flex shrink-0" />}

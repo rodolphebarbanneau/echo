@@ -138,12 +138,12 @@ export function resolveHomeOrchestratorThreadId(state: EchoClientState): ThreadI
 }
 
 export function extractEchoProjectIdFromPath(pathname: string): EchoProjectId | null {
-  const match = /^\/echo\/projects\/([^/]+)/.exec(pathname);
+  const match = /^\/echo(?:\/orbit)?\/projects\/([^/]+)/.exec(pathname);
   return match?.[1] ? (decodeURIComponent(match[1]) as EchoProjectId) : null;
 }
 
 export function extractActionIdFromPath(pathname: string): ActionId | null {
-  const match = /^\/echo\/actions\/([^/]+)/.exec(pathname);
+  const match = /^\/echo(?:\/orbit)?\/actions\/([^/]+)/.exec(pathname);
   return match?.[1] ? (decodeURIComponent(match[1]) as ActionId) : null;
 }
 
@@ -164,6 +164,10 @@ export function isEchoHomePath(pathname: string): boolean {
   return (
     pathname === "/echo" ||
     pathname === "/echo/" ||
+    pathname === "/echo/orbit" ||
+    pathname === "/echo/orbit/" ||
+    pathname === "/echo/orbit/loose" ||
+    pathname === "/echo/orbit/loose/" ||
     pathname === "/echo/board" ||
     pathname === "/echo/board/" ||
     pathname.startsWith("/echo/boards/")

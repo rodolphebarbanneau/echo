@@ -1,3 +1,5 @@
+@import "./orbit/orbit.css";
+
 /* Prevent DialogPanel's inner ScrollArea from inheriting rounded-2xl corners when sandwiched
    between DialogHeader and/or DialogFooter, which otherwise clips a curved bite out of the
    scrollbar thumb and content edges. */
@@ -11,4 +13,13 @@
 [data-slot="dialog-popup"]:has([data-slot="dialog-footer"]) [data-slot="scroll-area-viewport"] {
   border-bottom-left-radius: 0;
   border-bottom-right-radius: 0;
+}
+
+/* Hide T3 Code's left sidebar and edge restore rails cleanly while Echo Overview (Orbit) is active,
+   without touching upstream T3 Code components or adding overlay patches. */
+html[data-echo-orbit="true"] [data-slot="sidebar"],
+html[data-echo-orbit="true"] [data-slot="sidebar-gap"],
+html[data-echo-orbit="true"] [data-slot="sidebar-restore-edge"],
+html[data-echo-orbit="true"] [data-sidebar-control] {
+  display: none !important;
 }

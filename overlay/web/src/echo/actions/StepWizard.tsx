@@ -1,6 +1,7 @@
 import type { ActionStep, EnvironmentId, ThreadId } from "@echo/contracts";
 import { useNavigate } from "@tanstack/react-router";
 import {
+  ArrowLeftIcon,
   CheckIcon,
   ExternalLinkIcon,
   KeyRoundIcon,
@@ -77,12 +78,14 @@ export function StepWizard({
   threadId,
   onSubmit,
   disabled,
+  variant = "default",
 }: {
   readonly steps: ReadonlyArray<ActionStep>;
   readonly environmentId: EnvironmentId | null;
   readonly threadId: ThreadId | null;
   readonly onSubmit: (answers: Record<string, string>) => Promise<void>;
   readonly disabled?: boolean | undefined;
+  readonly variant?: "default" | "orbit" | undefined;
 }) {
   const navigate = useNavigate();
   const [stepIndex, setStepIndex] = useState(0);
@@ -273,6 +276,343 @@ export function StepWizard({
   ]);
 
   if (!current) return null;
+
+  if (variant === "orbit") {
+    const submitLabel =
+      allStepsComplete && (isLast || nextUnansweredIndex === null)
+        ? "Send"
+        : isLast && currentDone && nextUnansweredIndex !== null
+          ? "Next unanswered"
+          : isLast
+            ? "Send"
+            : "Next";
+    const submitDisabled =
+      disabled ||
+      (allStepsComplete && (isLast || nextUnansweredIndex === null)
+        ? !allStepsComplete
+        : isLast && currentDone && nextUnansweredIndex !== null
+          ? false
+          : isLast
+            ? !allStepsComplete
+            : !currentDone);
+
+    return (
+      <div className="flex flex-col gap-3" data-step-wizard-orbit="">
+        {/* Compact clickable segmented progress bar */}
+        <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1.5">
+          <div className="flex items-center gap-1.5" role="tablist" aria-label="Wizard steps">
+            {steps.map((step, idx) => {
+              const done = isStepDone(step, answers, secretConfirmed);
+              const declined = isStepDeclined(step, answers);
+              const isNow = idx === stepIndex;
+              return (
+                <button
+                  key={step.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={isNow}
+                  aria-current={isNow ? "step" : undefined}
+                  aria-label={`Step ${idx + 1}: ${step.heading}`}
+                  title={`${idx + 1}. ${step.heading}`}
+                  disabled={disabled}
+                  onClick={() => goToStep(idx)}
+                  className={cn(
+                    "h-1.5 cursor-pointer rounded-full transition-colors duration-200 disabled:pointer-events-none disabled:opacity-50",
+                    steps.length <= 4 ? "w-8" : "w-5",
+                    isNow
+                      ? "bg-primary"
+                      : declined
+                        ? "bg-warning"
+                        : done
+                          ? "bg-foreground/70"
+                          : "bg-foreground/15 hover:bg-foreground/30",
+                  )}
+                />
+              );
+            })}
+          </div>
+          <span
+            className="min-w-0 truncate text-muted-foreground tabular-nums"
+            style={{ fontSize: "clamp(0.75rem, calc(var(--u, 10px) * 1.35), 0.88rem)" }}
+          >
+            <span>
+              Step {stepIndex + 1} / {steps.length}
+            </span>
+            {current.heading ? (
+              <>
+                <span aria-hidden="true" className="mx-1.5 opacity-45">
+                  ·
+                </span>
+                <strong className="font-medium text-foreground">{current.heading}</strong>
+              </>
+            ) : null}
+          </span>
+        </div>
+
+        {/* Step question & muted help line */}
+        <div className="space-y-1">
+          <h3
+            className="font-semibold tracking-[-0.018em] text-balance text-foreground"
+            style={{
+              fontSize: "clamp(1.02rem, calc(var(--u, 10px) * 2.2), 1.45rem)",
+              lineHeight: 1.2,
+            }}
+          >
+            {current.question}
+          </h3>
+          {current.help ? (
+            <p
+              className="leading-relaxed text-pretty text-muted-foreground"
+              style={{ fontSize: "clamp(0.76rem, calc(var(--u, 10px) * 1.42), 0.92rem)" }}
+            >
+              {current.help}
+            </p>
+          ) : null}
+        </div>
+
+        {/* Step body */}
+        {current.kind === "choice" && current.choices ? (
+          <div className="flex flex-col gap-2" role="radiogroup" aria-label={current.question}>
+            {current.choices.map((choice, idx) => {
+              const isSelected = currentAnswer === choice.label;
+              const isPicking = pickingChoice === choice.label;
+              const isChecked = isPicking || isSelected;
+              const showEnterHint = !currentDone && Boolean(choice.recommended);
+              return (
+                <button
+                  key={choice.label}
+                  type="button"
+                  role="radio"
+                  aria-checked={isChecked}
+                  disabled={disabled}
+                  onClick={() => pickWithFeedback(choice.label)}
+                  className={cn(
+                    "ob-choice",
+                    isChecked && "is-selected on",
+                    choice.recommended && "is-rec",
+                    disabled && "pointer-events-none opacity-60",
+                  )}
+                  style={{
+                    padding: "calc(var(--u, 10px) * 1.15) calc(var(--u, 10px) * 1.45)",
+                  }}
+                >
+                  {idx < 9 ? (
+                    <Kbd variant="outline" className="mt-0.5 shrink-0">
+                      {idx + 1}
+                    </Kbd>
+                  ) : null}
+
+                  <span className="min-w-0 flex-1 space-y-0.5">
+                    <span className="flex items-center justify-between gap-2">
+                      <span
+                        className="font-semibold tracking-[-0.012em] text-foreground"
+                        style={{
+                          fontSize: "clamp(0.88rem, calc(var(--u, 10px) * 1.72), 1.08rem)",
+                          lineHeight: 1.22,
+                        }}
+                      >
+                        {choice.label}
+                      </span>
+                      {showEnterHint ? (
+                        <Kbd variant="outline" className="shrink-0 text-[10px]">
+                          Enter
+                        </Kbd>
+                      ) : null}
+                    </span>
+
+                    {choice.recommended ? (
+                      <span
+                        className="inline-flex items-center gap-1 text-xs font-medium"
+                        style={{ color: "var(--ob-green-ink, var(--ob-green, #10b981))" }}
+                      >
+                        <SparklesIcon className="size-3" />
+                        <span>Recommended</span>
+                      </span>
+                    ) : null}
+
+                    {choice.hint && choice.hint !== choice.label ? (
+                      <span className="block text-xs leading-relaxed text-muted-foreground">
+                        {choice.hint}
+                      </span>
+                    ) : null}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+        ) : current.kind === "confirm" ? (
+          <div className="flex flex-col gap-2" role="radiogroup" aria-label={current.question}>
+            {(
+              [
+                {
+                  value: "yes",
+                  label: "Confirm",
+                  hint: "Approve this step and proceed",
+                  keyNum: 1,
+                },
+                {
+                  value: "no",
+                  label: "Decline",
+                  hint: "Do not proceed with this step",
+                  keyNum: 2,
+                },
+              ] as const
+            ).map((item) => {
+              const isSelected = currentAnswer === item.value;
+              const isPicking = pickingChoice === item.value;
+              const isChecked = isPicking || isSelected;
+              return (
+                <button
+                  key={item.value}
+                  type="button"
+                  role="radio"
+                  aria-checked={isChecked}
+                  disabled={disabled}
+                  onClick={() => pickWithFeedback(item.value)}
+                  className={cn(
+                    "ob-choice",
+                    isChecked && "is-selected on",
+                    disabled && "pointer-events-none opacity-60",
+                  )}
+                  style={{
+                    padding: "calc(var(--u, 10px) * 1.15) calc(var(--u, 10px) * 1.45)",
+                  }}
+                >
+                  <Kbd variant="outline" className="mt-0.5 shrink-0">
+                    {item.keyNum}
+                  </Kbd>
+                  <span className="min-w-0 flex-1 space-y-0.5">
+                    <span
+                      className="block font-semibold tracking-[-0.012em] text-foreground"
+                      style={{
+                        fontSize: "clamp(0.88rem, calc(var(--u, 10px) * 1.72), 1.08rem)",
+                        lineHeight: 1.22,
+                      }}
+                    >
+                      {item.label}
+                    </span>
+                    <span className="block text-xs leading-relaxed text-muted-foreground">
+                      {item.hint}
+                    </span>
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+        ) : current.kind === "secret" ? (
+          <div className="space-y-2.5">
+            <div className="space-y-2 rounded-xl border border-warning/30 bg-warning-surface/70 px-3.5 py-2.5 text-xs">
+              <div className="flex items-center gap-2 font-medium text-warning-foreground">
+                <KeyRoundIcon className="size-3.5 shrink-0" />
+                <span>{current.secretLabel ?? "Secret required in thread"}</span>
+              </div>
+              <p className="leading-relaxed text-muted-foreground">
+                Echo never reads or stores secrets. Enter this value directly in the worker thread,
+                then confirm below.
+              </p>
+              {environmentId && threadId ? (
+                <button
+                  type="button"
+                  onClick={() =>
+                    void navigate({
+                      to: "/$environmentId/$threadId",
+                      params: { environmentId, threadId },
+                    })
+                  }
+                  className="ob-btn inline-flex items-center gap-1.5 text-xs"
+                >
+                  <ExternalLinkIcon className="size-3" />
+                  <span>Open thread to enter secret</span>
+                </button>
+              ) : null}
+            </div>
+
+            <label className="flex cursor-pointer items-center gap-2.5 rounded-xl border border-border/70 bg-muted/40 px-3 py-2 text-xs text-foreground transition-colors hover:bg-muted/70">
+              <Checkbox
+                checked={Boolean(secretConfirmed[current.id])}
+                onCheckedChange={(checked) =>
+                  setSecretConfirmed((prev) => ({ ...prev, [current.id]: Boolean(checked) }))
+                }
+              />
+              <span>I&apos;ve entered this secret in the thread</span>
+            </label>
+          </div>
+        ) : current.kind === "text" ? (
+          <div className="space-y-1.5">
+            <Textarea
+              rows={3}
+              disabled={disabled}
+              placeholder={current.placeholder ?? "Write your answer..."}
+              value={currentAnswer}
+              onChange={(e) => setAnswer(current.id, e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && (e.metaKey || e.ctrlKey) && (currentDone || allStepsComplete)) {
+                  e.preventDefault();
+                  handleContinueOrSubmit();
+                }
+              }}
+            />
+            {current.draft ? (
+              <p className="text-2xs text-muted-foreground">
+                Prefilled from draft — edit as needed before continuing.
+              </p>
+            ) : null}
+          </div>
+        ) : (
+          <div>
+            <Input
+              disabled={disabled}
+              placeholder={current.placeholder ?? "Enter value..."}
+              value={currentAnswer}
+              onChange={(e) => setAnswer(current.id, e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && (currentDone || allStepsComplete)) {
+                  e.preventDefault();
+                  handleContinueOrSubmit();
+                }
+              }}
+            />
+          </div>
+        )}
+
+        {/* Compact Orbit step controls */}
+        <div className="flex items-center justify-between gap-2 pt-0.5">
+          <div>
+            {stepIndex > 0 ? (
+              <button
+                type="button"
+                disabled={disabled}
+                onClick={() => goToStep(stepIndex - 1)}
+                className="ob-btn-ghost inline-flex items-center gap-1.5 text-xs"
+              >
+                <ArrowLeftIcon className="size-3.5" />
+                <span>Back</span>
+              </button>
+            ) : isLast && !allStepsComplete && hasUnconfirmedSecret ? (
+              <span className="text-2xs text-muted-foreground">Confirm secret step first</span>
+            ) : null}
+          </div>
+
+          <button
+            type="button"
+            disabled={submitDisabled}
+            onClick={handleContinueOrSubmit}
+            className="ob-btn-primary"
+          >
+            <span>{submitLabel}</span>
+            {!submitDisabled ? (
+              <Kbd
+                variant="outline"
+                className="border-current/25 bg-current/10 text-[10px] text-current"
+              >
+                Enter
+              </Kbd>
+            ) : null}
+          </button>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="overflow-hidden rounded-xl border border-border bg-card shadow-xs">

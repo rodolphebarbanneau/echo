@@ -1,47 +1,68 @@
 import { useMatches } from "@tanstack/react-router";
+import { useEffect } from "react";
 import { ActionView } from "../actions/ActionView";
 import { BoardView } from "../boards/BoardView";
 import { GoalView } from "../goals/GoalView";
+import { OrbitView } from "../orbit/OrbitView";
 import { getAppModalReturnThreadTarget, isAppModalPage } from "../t3";
 import {
   resolveEchoRouteTarget,
+  serializeRouteSearch,
   useBackgroundRouteStore,
   type EchoRouteTarget,
 } from "./echoRoutes";
 
 /**
- * Returns the workspace pathname currently shown behind any open `AppRouteModal`
- * (`/settings/*`, `/usage`), or the live matched pathname when no modal is open.
- * Reads `useMatches` (not `useLocation`) so pathname and `modalOpen` stay atomic
- * across async route transitions, keeping Echo boards, views, header controls,
- * sidebar selection, and the docked Orchestrator rail mounted with zero remount.
+ * Returns the workspace pathname & query string currently shown behind any open
+ * `AppRouteModal` (`/settings/*`, `/usage`), or the live matched pathname/search
+ * when no modal is open.
+ * Reads `useMatches` (not `useLocation`) so pathname, search, and `modalOpen` stay
+ * atomic across async route transitions, keeping Echo boards, views, Orbit board/cluster
+ * state, header controls, sidebar selection, and the docked Orchestrator rail mounted
+ * with zero remount.
  */
 export function useShownWorkspacePathname(): {
   readonly pathname: string;
+  readonly search: string;
   readonly modalOpen: boolean;
 } {
   const matchedPathname = useMatches({
     select: (matches) => matches.at(-1)?.pathname ?? "/",
   });
+  const matchedSearch = useMatches({
+    select: (matches) => serializeRouteSearch(matches.at(-1)?.search),
+  });
   const modalOpen = useMatches({
     select: (matches) => matches.some((match) => isAppModalPage(match.pathname)),
   });
   const lastWorkspacePathname = useBackgroundRouteStore((s) => s.lastWorkspacePathname);
+  const lastWorkspaceSearch = useBackgroundRouteStore((s) => s.lastWorkspaceSearch);
+  const recordPathname = useBackgroundRouteStore((s) => s.recordPathname);
+
+  useEffect(() => {
+    if (!modalOpen && !isAppModalPage(matchedPathname)) {
+      recordPathname(matchedPathname, matchedSearch);
+    }
+  }, [modalOpen, matchedPathname, matchedSearch, recordPathname]);
 
   if (!modalOpen && !isAppModalPage(matchedPathname)) {
-    return { pathname: matchedPathname, modalOpen: false };
+    return { pathname: matchedPathname, search: matchedSearch, modalOpen: false };
   }
 
   if (lastWorkspacePathname !== null) {
-    return { pathname: lastWorkspacePathname, modalOpen: true };
+    return {
+      pathname: lastWorkspacePathname,
+      search: lastWorkspaceSearch,
+      modalOpen: true,
+    };
   }
 
   if (getAppModalReturnThreadTarget() !== null) {
-    return { pathname: matchedPathname, modalOpen: true };
+    return { pathname: matchedPathname, search: "", modalOpen: true };
   }
 
   // Cold load directly onto `/settings/*` or `/usage`: Home Board is Echo's landing page.
-  return { pathname: "/echo", modalOpen: true };
+  return { pathname: "/echo", search: "", modalOpen: true };
 }
 
 /**
@@ -92,6 +113,9 @@ export function EchoRouteView({
           goalId={target.goalId}
         />
       );
+      break;
+    case "orbit":
+      view = <OrbitView target={target} background={background} />;
       break;
   }
 
