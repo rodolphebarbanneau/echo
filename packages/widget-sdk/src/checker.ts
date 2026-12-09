@@ -168,7 +168,7 @@ function transformSingleModule(
   rawSource: string,
   files: Readonly<Record<string, string>>,
 ): { readonly code: string; readonly dependencies: ReadonlyArray<string> } {
-  const jsSource = NodeModule.stripTypeScriptTypes(rawSource, { mode: "transform" });
+  const jsSource = NodeModule.stripTypeScriptTypes(rawSource, { mode: "strip" });
   const deps = new Set<string>();
   const namedExports = new Set<string>();
   let importSeq = 0;
@@ -183,84 +183,95 @@ function transformSingleModule(
 
   let code = jsSource;
 
-  // 1. Rewrite import statements
+  // 1. Rewrite import statements (supports indentation & multiple statements per line under strip mode)
   code = code.replace(
-    /^import\s+["']([^"']+)["'];?$/gmu,
-    (_m, spec: string) => `__echoImport(${JSON.stringify(track(spec))});`,
+    /(^|;)[ \t]*import\s+["']([^"']+)["'][ \t]*(?:;|(?=\r?\n|$))/gmu,
+    (_m, sep: string, spec: string) => `${sep}__echoImport(${JSON.stringify(track(spec))});\n`,
   );
   code = code.replace(
-    /^import\s+\*\s+as\s+([A-Za-z_$][\w$]*)\s+from\s+["']([^"']+)["'];?$/gmu,
-    (_m, ns: string, spec: string) => `const ${ns} = __echoImport(${JSON.stringify(track(spec))});`,
+    /(^|;)[ \t]*import\s+\*\s+as\s+([A-Za-z_$][\w$]*)\s+from\s+["']([^"']+)["'][ \t]*(?:;|(?=\r?\n|$))/gmu,
+    (_m, sep: string, ns: string, spec: string) =>
+      `${sep}const ${ns} = __echoImport(${JSON.stringify(track(spec))});\n`,
   );
   code = code.replace(
-    /^import\s+([A-Za-z_$][\w$]*)\s*,\s*\*\s+as\s+([A-Za-z_$][\w$]*)\s+from\s+["']([^"']+)["'];?$/gmu,
-    (_m, def: string, ns: string, spec: string) =>
-      `const ${ns} = __echoImport(${JSON.stringify(track(spec))}); const ${def} = ${ns}.default;`,
+    /(^|;)[ \t]*import\s+([A-Za-z_$][\w$]*)\s*,\s*\*\s+as\s+([A-Za-z_$][\w$]*)\s+from\s+["']([^"']+)["'][ \t]*(?:;|(?=\r?\n|$))/gmu,
+    (_m, sep: string, def: string, ns: string, spec: string) =>
+      `${sep}const ${ns} = __echoImport(${JSON.stringify(track(spec))}); const ${def} = ${ns}.default;\n`,
   );
   code = code.replace(
-    /^import\s+([A-Za-z_$][\w$]*)\s*,\s*\{([\s\S]*?)\}\s+from\s+["']([^"']+)["'];?$/gmu,
-    (_m, def: string, bindings: string, spec: string) => {
+    /(^|;)[ \t]*import\s+([A-Za-z_$][\w$]*)\s*,\s*\{([\s\S]*?)\}\s+from\s+["']([^"']+)["'][ \t]*(?:;|(?=\r?\n|$))/gmu,
+    (_m, sep: string, def: string, bindings: string, spec: string) => {
       const tmp = `__imp_${++importSeq}`;
       const mapped = mapImportBindings(bindings);
       const named = mapped ? ` const { ${mapped} } = ${tmp};` : "";
-      return `const ${tmp} = __echoImport(${JSON.stringify(track(spec))}); const ${def} = ${tmp}.default;${named}`;
+      return `${sep}const ${tmp} = __echoImport(${JSON.stringify(track(spec))}); const ${def} = ${tmp}.default;${named}\n`;
     },
   );
   code = code.replace(
-    /^import\s+\{([\s\S]*?)\}\s+from\s+["']([^"']+)["'];?$/gmu,
-    (_m, bindings: string, spec: string) => {
+    /(^|;)[ \t]*import\s+\{([\s\S]*?)\}\s+from\s+["']([^"']+)["'][ \t]*(?:;|(?=\r?\n|$))/gmu,
+    (_m, sep: string, bindings: string, spec: string) => {
       const resolved = JSON.stringify(track(spec));
       const mapped = mapImportBindings(bindings);
-      return mapped ? `const { ${mapped} } = __echoImport(${resolved});` : `__echoImport(${resolved});`;
+      return mapped
+        ? `${sep}const { ${mapped} } = __echoImport(${resolved});\n`
+        : `${sep}__echoImport(${resolved});\n`;
     },
   );
   code = code.replace(
-    /^import\s+([A-Za-z_$][\w$]*)\s+from\s+["']([^"']+)["'];?$/gmu,
-    (_m, def: string, spec: string) => `const ${def} = __echoImport(${JSON.stringify(track(spec))}).default;`,
+    /(^|;)[ \t]*import\s+([A-Za-z_$][\w$]*)\s+from\s+["']([^"']+)["'][ \t]*(?:;|(?=\r?\n|$))/gmu,
+    (_m, sep: string, def: string, spec: string) =>
+      `${sep}const ${def} = __echoImport(${JSON.stringify(track(spec))}).default;\n`,
   );
 
   // Reject any remaining import statements
-  if (/^\s*import\s+(?!\()/mu.test(code)) {
+  if (/(?:^|;)[ \t]*import\s+(?!\()/mu.test(code)) {
     throw new Error("Custom widgets may only import from '@echo/widget-sdk' or local './...' helper files.");
   }
 
   // 2. Rewrite export statements
-  code = code.replace(/^export\s+default\s+/gmu, "__exports.default = ");
+  code = code.replace(/(^|;)[ \t]*export\s+default\s+/gmu, "$1__exports.default = ");
   code = code.replace(
-    /^export\s+\*\s+from\s+["']([^"']+)["'];?$/gmu,
-    (_m, spec: string) => `Object.assign(__exports, __echoImport(${JSON.stringify(track(spec))}));`,
+    /(^|;)[ \t]*export\s+\*\s+from\s+["']([^"']+)["'][ \t]*(?:;|(?=\r?\n|$))/gmu,
+    (_m, sep: string, spec: string) => `${sep}Object.assign(__exports, __echoImport(${JSON.stringify(track(spec))}));\n`,
   );
   code = code.replace(
-    /^export\s+\*\s+as\s+([A-Za-z_$][\w$]*)\s+from\s+["']([^"']+)["'];?$/gmu,
-    (_m, ns: string, spec: string) => `__exports.${ns} = __echoImport(${JSON.stringify(track(spec))});`,
+    /(^|;)[ \t]*export\s+\*\s+as\s+([A-Za-z_$][\w$]*)\s+from\s+["']([^"']+)["'][ \t]*(?:;|(?=\r?\n|$))/gmu,
+    (_m, sep: string, ns: string, spec: string) =>
+      `${sep}__exports.${ns} = __echoImport(${JSON.stringify(track(spec))});\n`,
   );
   code = code.replace(
-    /^export\s+\{([\s\S]*?)\}\s+from\s+["']([^"']+)["'];?$/gmu,
-    (_m, specs: string, spec: string) => {
+    /(^|;)[ \t]*export\s+\{([\s\S]*?)\}\s+from\s+["']([^"']+)["'][ \t]*(?:;|(?=\r?\n|$))/gmu,
+    (_m, sep: string, specs: string, spec: string) => {
       const tmp = `__re_${++importSeq}`;
       const entries = parseExportList(specs);
       const assigns = entries.map((e) => `__exports.${e.exported} = ${tmp}.${e.local};`).join(" ");
-      return `const ${tmp} = __echoImport(${JSON.stringify(track(spec))}); ${assigns}`;
+      return `${sep}const ${tmp} = __echoImport(${JSON.stringify(track(spec))}); ${assigns}\n`;
     },
   );
-  code = code.replace(/^export\s+\{([\s\S]*?)\};?$/gmu, (_m, specs: string) => {
-    const entries = parseExportList(specs);
-    return entries.map((e) => `__exports.${e.exported} = ${e.local};`).join(" ");
-  });
   code = code.replace(
-    /^export\s+(async\s+)?function\s+([A-Za-z_$][\w$]*)\b/gmu,
-    (_m, asyncKw: string | undefined, name: string) => {
+    /(^|;)[ \t]*export\s+\{([\s\S]*?)\}[ \t]*(?:;|(?=\r?\n|$))/gmu,
+    (_m, sep: string, specs: string) => {
+      const entries = parseExportList(specs);
+      return `${sep}${entries.map((e) => `__exports.${e.exported} = ${e.local};`).join(" ")}\n`;
+    },
+  );
+  code = code.replace(
+    /(^|;)[ \t]*export\s+(async\s+)?function\s+([A-Za-z_$][\w$]*)\b/gmu,
+    (_m, sep: string, asyncKw: string | undefined, name: string) => {
       namedExports.add(name);
-      return `${asyncKw ?? ""}function ${name}`;
+      return `${sep}${asyncKw ?? ""}function ${name}`;
     },
   );
-  code = code.replace(/^export\s+class\s+([A-Za-z_$][\w$]*)\b/gmu, (_m, name: string) => {
-    namedExports.add(name);
-    return `class ${name}`;
-  });
   code = code.replace(
-    /^export\s+(const|let|var)\s+\{([^}]+)\}/gmu,
-    (_m, kind: string, bindings: string) => {
+    /(^|;)[ \t]*export\s+class\s+([A-Za-z_$][\w$]*)\b/gmu,
+    (_m, sep: string, name: string) => {
+      namedExports.add(name);
+      return `${sep}class ${name}`;
+    },
+  );
+  code = code.replace(
+    /(^|;)[ \t]*export\s+(const|let|var)\s+\{([^}]+)\}/gmu,
+    (_m, sep: string, kind: string, bindings: string) => {
       for (const part of bindings.split(",")) {
         const trimmed = part.trim();
         if (!trimmed) continue;
@@ -270,14 +281,14 @@ function transformSingleModule(
           namedExports.add(target);
         }
       }
-      return `${kind} {${bindings}}`;
+      return `${sep}${kind} {${bindings}}`;
     },
   );
   code = code.replace(
-    /^export\s+(const|let|var)\s+([A-Za-z_$][\w$]*)\b/gmu,
-    (_m, kind: string, name: string) => {
+    /(^|;)[ \t]*export\s+(const|let|var)\s+([A-Za-z_$][\w$]*)\b/gmu,
+    (_m, sep: string, kind: string, name: string) => {
       namedExports.add(name);
-      return `${kind} ${name}`;
+      return `${sep}${kind} ${name}`;
     },
   );
 

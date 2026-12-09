@@ -3,7 +3,7 @@
   "version": "0.1.0-alpha.1",
   "private": true,
   "type": "module",
-  "description": "Goal-driven orchestration, Action inbox, Overview, and native widget boards on top of T3 Code",
+  "description": "The open-source orchestration layer for coding agents, built on T3 Code.",
   "scripts": {
     "overlay:apply": "node scripts/overlay.ts apply",
     "overlay:sync": "node scripts/overlay.ts sync",

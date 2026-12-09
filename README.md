@@ -1,13 +1,13 @@
 <p align="center">
   <a href="https://echo.brbnn.com">
-    <img src="./assets/readme-banner.png" width="100%" alt="Echo desktop app showing Overview (Orbit) and Action Inbox" />
+    <img src="./assets/readme-banner.png" width="100%" alt="Echo desktop app showing Overview and Action Inbox" />
   </a>
 </p>
 
 <h1 align="center">Echo</h1>
 
 <p align="center">
-  <strong>Goal-driven orchestration, spatial Overview, Action inbox, and native widget boards on top of T3 Code.</strong>
+  <strong>The open-source orchestration layer for coding agents, built on T3 Code.</strong>
 </p>
 
 <p align="center">
@@ -20,11 +20,11 @@
 
 > **Unofficial Notice:** Echo is an independent open-source project built on top of the MIT-licensed [T3 Code](https://github.com/pingdotgg/t3code) source code. Echo is **not** affiliated with, endorsed by, or sponsored by Ping Labs / T3 Tools, Inc.
 
-Echo layers a calm orchestration control plane directly onto your coding agents. Keep using your own subscriptions (Claude Code, Codex CLI, OpenCode, Antigravity, Grok Build, Muse Code, and any ACP agent) while Echo tracks goals against deterministic checks, triages worker interruptions into one keyboard-driven Action inbox, and lets you switch instantly between a spatial **Overview (Orbit)** and customizable **Widget Boards**.
+Echo layers a calm orchestration control plane directly onto your coding agents. Keep using your own subscriptions (Claude Code, Codex CLI, OpenCode, Antigravity, Grok Build, Muse Code, and any ACP agent) while Echo tracks goals against real checks, triages worker interruptions into one keyboard-driven inbox, and lets you switch instantly between **Overview** and customizable **Widget Boards**.
 
 ## What you get
 
-- **Overview (Orbit) + Dashboard:** See every active project as a live progress ring with color-coded Action marks, drag projects into clusters, zoom into Project / Goal / Action stages, or flip to Dashboard boards anytime with `V`.
+- **Overview & Dashboard:** See every active project as a live progress ring with pending Action marks, drag projects into clusters, zoom into Project / Goal / Action stages, or flip to Dashboard boards anytime with `V`.
 - **Action Inbox & Inline Ask-First:** Consolidates worker approvals, buried questions, review-until-clean verdicts, and failed runs with raw evidence. Press `A` to interrogate the diff inline without unblocking the waiting worker, create standing rules, or hit one-click Undo on automated choices.
 - **Deterministic Goals & ActionGate:** Verifiers (`pr_merged`, `ci_green`, `file_exists`, approved commands) own check truth. Policy switches, protected branches, and budgets are enforced in TypeScript before every worker side effect.
 - **Native Widget Boards & `@echo/widget-sdk`:** Arrange 11 built-in reactive widgets across Home and project boards, or build sandboxed custom TypeScript widgets inside dedicated builder threads and Split Studio, stored in git-backed `~/.echo/widgets`.
@@ -111,7 +111,7 @@ node scripts/sync-upstream.ts v0.1.15
 
 - [Architecture, Invariants & Verification Specs](./docs/specs.md)
 - [Changelog](./CHANGELOG.md)
-- [Website (`echo.brbnn.com`)](https://echo.brbnn.com)
+- [Website](https://echo.brbnn.com)
 
 ## License & Attribution
 
