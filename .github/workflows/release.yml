@@ -36,10 +36,14 @@ jobs:
       should_publish: ${{ steps.resolve.outputs.should_publish }}
       signed: ${{ steps.resolve.outputs.signed }}
     steps:
-      - name: Checkout repository with pinned upstream submodule
+      - name: Checkout repository
         uses: actions/checkout@v4
         with:
-          submodules: true
+          persist-credentials: false
+
+      - name: Checkout pinned upstream/t3code submodule (non-recursive)
+        shell: bash
+        run: git submodule update --init --depth=1 upstream/t3code
 
       - name: Resolve release metadata
         id: resolve
@@ -147,10 +151,14 @@ jobs:
             inline_smoke: false
             artifact_name: echo-desktop-windows-x64
     steps:
-      - name: Checkout repository with pinned upstream submodule
+      - name: Checkout repository
         uses: actions/checkout@v4
         with:
-          submodules: true
+          persist-credentials: false
+
+      - name: Checkout pinned upstream/t3code submodule (non-recursive)
+        shell: bash
+        run: git submodule update --init --depth=1 upstream/t3code
 
       - name: Ensure Rosetta for macOS x64 cross-build
         if: matrix.platform == 'mac' && matrix.arch == 'x64'
