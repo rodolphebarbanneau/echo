@@ -706,7 +706,7 @@ describe("EchoEngine End-to-End Scenarios", () => {
       (e) => e.kind === "answer_request" && (e.payload as any).requestId === "req_orch_bash",
     );
     expect(decline).toBeDefined();
-    expect((decline?.payload as any).decision).toBe("reject");
+    expect((decline?.payload as { decision?: string } | undefined)?.decision).toBe("reject");
     const snap = h.engine.store.getSnapshot();
     expect(snap.recentActivity.some((a) => a.verb === "orchestrator.approval_auto_declined")).toBe(true);
   });

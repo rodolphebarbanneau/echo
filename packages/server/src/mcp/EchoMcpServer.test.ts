@@ -113,6 +113,13 @@ describe("EchoMcpServer protocol, schemas, validation, and Invariant I7", () => 
       expect(Object.keys(schema.properties).length).toBeGreaterThan(0);
     }
 
+    type ToolListResult = {
+      tools: Array<{
+        name: string;
+        inputSchema: { properties: Record<string, unknown>; required?: string[] };
+      }>;
+    };
+
     // tools/list for project scope returns 15 tools (includes echo_build_widget; excludes echo_route and widget-builder-only tools)
     const projList = await h.engine.mcpServer.handleRequest({
       bearerToken: p1Binding.token,
@@ -120,7 +127,7 @@ describe("EchoMcpServer protocol, schemas, validation, and Invariant I7", () => 
       body: { jsonrpc: "2.0", id: 1, method: "tools/list" },
     });
     expect(projList.status).toBe(200);
-    const projTools = (projList.response?.result as { tools: Array<{ name: string; inputSchema: { properties: Record<string, unknown>; required?: string[] } }> }).tools;
+    const projTools = (projList.response?.result as ToolListResult | undefined)?.tools ?? [];
     expect(projTools).toHaveLength(15);
     const projNames = projTools.map((t) => t.name);
     expect(projNames).toContain("echo_build_widget");
@@ -144,7 +151,7 @@ describe("EchoMcpServer protocol, schemas, validation, and Invariant I7", () => 
       isLoopback: true,
       body: { jsonrpc: "2.0", id: 2, method: "tools/list" },
     });
-    const homeTools = (homeList.response?.result as { tools: Array<{ name: string; inputSchema: { properties: Record<string, unknown>; required?: string[] } }> }).tools;
+    const homeTools = (homeList.response?.result as ToolListResult | undefined)?.tools ?? [];
     expect(homeTools.map((t) => t.name).sort()).toEqual([
       "echo_build_widget",
       "echo_get_context",
@@ -165,7 +172,7 @@ describe("EchoMcpServer protocol, schemas, validation, and Invariant I7", () => 
       isLoopback: true,
       body: { jsonrpc: "2.0", id: 3, method: "tools/list" },
     });
-    const widgetTools = (widgetList.response?.result as { tools: Array<{ name: string; inputSchema: { properties: Record<string, unknown>; required?: string[] } }> }).tools;
+    const widgetTools = (widgetList.response?.result as ToolListResult | undefined)?.tools ?? [];
     expect(widgetTools.map((t) => t.name).sort()).toEqual([
       "echo_check_widget",
       "echo_get_context",

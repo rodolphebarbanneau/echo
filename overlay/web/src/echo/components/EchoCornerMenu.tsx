@@ -21,6 +21,7 @@ import {
 } from "../routes/echoRoutes";
 import { useSidebarScopeStore } from "../stores/sidebarScopeStore";
 import {
+  Button,
   Kbd,
   Menu,
   MenuGroup,
@@ -28,6 +29,7 @@ import {
   MenuPopup,
   MenuSeparator,
   MenuTrigger,
+  SharedTooltipTrigger,
   cn,
 } from "../t3";
 import { EnvironmentAvatar } from "./EchoBrand";
@@ -69,18 +71,25 @@ export function EchoCornerMenu({
 
   return (
     <Menu>
-      <MenuTrigger
+      <SharedTooltipTrigger
         render={
-          <button
-            type="button"
-            aria-label="Settings and environments"
-            title={`${accountLabel} · Settings and environments`}
-            className={cn(
-              "relative inline-flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-full text-foreground transition-shadow [-webkit-app-region:no-drag] hover:ring-2 hover:ring-ring/40 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none",
-              className,
-            )}
+          <MenuTrigger
+            render={
+              <Button
+                variant="ghost"
+                size="icon-sm"
+                data-echo-corner-menu=""
+                aria-label="Settings and environments"
+                className={cn(
+                  "rounded-full border-0 p-0 [-webkit-app-region:no-drag] hover:ring-2 hover:ring-ring/40",
+                  className,
+                )}
+              />
+            }
           />
         }
+        label={`${accountLabel} · Settings and environments`}
+        side="bottom"
       >
         <EnvironmentAvatar seed={avatarSeed} label={accountLabel} size={28} />
         {hasBad || hasWarn ? (
@@ -93,7 +102,7 @@ export function EchoCornerMenu({
             )}
           />
         ) : null}
-      </MenuTrigger>
+      </SharedTooltipTrigger>
 
       <MenuPopup align="end" sideOffset={6} className="w-60">
         <MenuGroup>
@@ -104,7 +113,7 @@ export function EchoCornerMenu({
             <EnvironmentAvatar seed={avatarSeed} label={accountLabel} size={28} />
             <div className="min-w-0 flex-1">
               <div className="truncate text-xs font-medium text-foreground">{accountLabel}</div>
-              <div className="flex items-center gap-1.5 text-[11px] text-muted-foreground">
+              <div className="flex items-center gap-1.5 text-2xs text-muted-foreground">
                 <span
                   aria-hidden="true"
                   className={cn(
@@ -120,7 +129,7 @@ export function EchoCornerMenu({
                         : "Connected"
                       : "Connected · Master"
                     : status === "connecting"
-                      ? "Syncing..."
+                      ? "Syncing…"
                       : "Offline"}
                 </span>
               </div>

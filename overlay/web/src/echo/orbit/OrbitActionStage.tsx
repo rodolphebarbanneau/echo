@@ -23,39 +23,54 @@ import {
   SparklesIcon,
   TargetIcon,
   XCircleIcon,
+  XIcon,
 } from "lucide-react";
-import { useEffect, useRef, useState, type CSSProperties } from "react";
+import {
+  useEffect,
+  useEffectEvent,
+  useRef,
+  useState,
+  type CSSProperties,
+} from "react";
 import { useEcho } from "../EchoProvider";
 import {
+  actionKindBadgeVariant,
   actionKindLabel,
-  buildSnoozePresets,
   formatResolvedAnswers,
   formatSnoozedUntilLabel,
   getNextActionAfterRemoval,
   resolveRecommendedOptionId,
   type SnoozePreset,
 } from "../actions/ActionView.logic";
+import { AskFirst, type ActionSideChatController } from "../actions/AskFirst";
 import { EvidenceBlocks } from "../actions/EvidenceBlocks";
+import { SnoozeMenu } from "../actions/SnoozeMenu";
 import { StepWizard } from "../actions/StepWizard";
 import { ProjectMonogram, shortAge } from "../components/EchoBrand";
 import { isEditableOrModalActive } from "../echoKeys";
 import {
   Badge,
+  Button,
   Checkbox,
   Empty,
   EmptyDescription,
   EmptyHeader,
   EmptyTitle,
+  Input,
   Kbd,
-  Popover,
-  PopoverPopup,
-  PopoverTrigger,
+  SharedTooltipTrigger,
   Spinner,
   cn,
   toastManager,
   useT3ThreadShells,
 } from "../t3";
-import { ORBIT_TONE_COLORS, ORBIT_TONE_INK_VARS, SEG_RANK, actionKindToTone } from "./orbitColors";
+import {
+  ORBIT_TONE_COLORS,
+  ORBIT_TONE_INK_VARS,
+  SEG_RANK,
+  actionKindToTone,
+  orbitToneBadgeInk,
+} from "./orbitColors";
 import { buildRingSegmentArcs, computeActionCornerGeometry } from "./orbitEngine";
 import {
   ORBIT_LOOSE_PROJECT_ID,
@@ -67,16 +82,35 @@ import {
   type OrbitWorldModel,
 } from "./orbitTypes";
 
+export interface OrbitActionSession {
+  readonly sideChat: ActionSideChatController;
+  readonly attachedNote: string | null;
+  readonly saveRule: boolean;
+  readonly onSaveRuleChange: (checked: boolean) => void;
+  readonly ruleText: string;
+  readonly onRuleTextChange: (text: string) => void;
+  readonly ruleError: boolean;
+  readonly onRuleErrorChange: (error: boolean) => void;
+  readonly focusRuleInput: () => void;
+  readonly scrollAskIntoView: () => void;
+  readonly validateRuleSelection: (
+    action: Action,
+  ) => { readonly ok: boolean; readonly text: string };
+  readonly resetAfterResolve: () => void;
+  readonly submitExplain: (action: Action) => void;
+}
+
 export interface OrbitActionStageProps {
   readonly action: Action | null;
   readonly world: OrbitWorldModel;
   readonly metrics: OrbitMetrics;
+  readonly actionAskMode: boolean;
+  readonly actionSession: OrbitActionSession;
   readonly onAdvanceAction: (nextActionId: ActionId | null) => void;
   readonly onOpenProject: (projectId: OrbitProjectNodeId) => void;
   readonly onOpenGoal: (projectId: EchoProjectId, goalId: GoalId) => void;
   readonly onOpenThread: (environmentId: EnvironmentId, threadId: ThreadId) => void;
   readonly onOpenInDashboard: (actionId: ActionId) => void;
-  readonly onExplainAction: (action: Action) => void;
   readonly onAskAboutAction: (action: Action) => void;
 }
 
@@ -136,12 +170,13 @@ export function OrbitActionStage(props: OrbitActionStageProps) {
       action={props.action}
       world={props.world}
       metrics={props.metrics}
+      actionAskMode={props.actionAskMode}
+      actionSession={props.actionSession}
       onAdvanceAction={props.onAdvanceAction}
       onOpenProject={props.onOpenProject}
       onOpenGoal={props.onOpenGoal}
       onOpenThread={props.onOpenThread}
       onOpenInDashboard={props.onOpenInDashboard}
-      onExplainAction={props.onExplainAction}
       onAskAboutAction={props.onAskAboutAction}
     />
   );
@@ -151,12 +186,13 @@ function OrbitActionStageContent({
   action,
   world,
   metrics,
+  actionAskMode,
+  actionSession,
   onAdvanceAction,
   onOpenProject,
   onOpenGoal,
   onOpenThread,
   onOpenInDashboard,
-  onExplainAction,
   onAskAboutAction,
 }: OrbitActionStageProps) {
   const { state, mutate } = useEcho();
@@ -174,9 +210,7 @@ function OrbitActionStageContent({
 
   const [highlightedIdx, setHighlightedIdx] = useState<number>(initialHighlightIdx);
   const [pickingOptionId, setPickingOptionId] = useState<string | null>(null);
-  const [saveSuggestedRule, setSaveSuggestedRule] = useState(false);
   const [snoozeOpen, setSnoozeOpen] = useState(false);
-  const [snoozeOpenedAtMs, setSnoozeOpenedAtMs] = useState<number>(() => Date.now());
   const [busy, setBusy] = useState(false);
 
   const pickTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -232,8 +266,6 @@ function OrbitActionStageContent({
   const canOpenThread = Boolean(action?.environmentId && action?.threadId);
 
   const suggestedRuleText = action?.recommendation?.suggestedRule?.trim() ?? "";
-  const canCreateSuggestedRule =
-    Boolean(suggestedRuleText) && action !== null && action.echoProjectId !== null;
 
   const advanceToNext = (currentAction: Action) => {
     const nextId = getNextActionAfterRemoval(allOpenActions, currentAction.id);
@@ -249,17 +281,25 @@ function OrbitActionStageContent({
     },
   ) => {
     if (busy) return;
+    const ruleCheck = actionSession.validateRuleSelection(targetAction);
+    if (!ruleCheck.ok) {
+      setPickingOptionId(null);
+      return;
+    }
+
     setBusy(true);
     try {
+      const resolution = {
+        ...payload,
+        ...(actionSession.attachedNote ? { sideChatNote: actionSession.attachedNote } : {}),
+      };
       await mutate<Action>(ECHO_RPC_METHODS.actionsResolve, {
         actionId: targetAction.id,
-        resolution: payload,
-        ...(saveSuggestedRule && suggestedRuleText && targetAction.echoProjectId !== null
-          ? { saveRuleText: suggestedRuleText }
-          : {}),
+        resolution,
+        ...(ruleCheck.text ? { saveRuleText: ruleCheck.text } : {}),
       });
 
-      setSaveSuggestedRule(false);
+      actionSession.resetAfterResolve();
       setPickingOptionId(null);
 
       const toastId = toastManager.add({
@@ -304,6 +344,8 @@ function OrbitActionStageContent({
 
   const pickOptionWithBeat = (targetAction: Action, optionId: string) => {
     if (busy || pickingOptionId !== null) return;
+    const ruleCheck = actionSession.validateRuleSelection(targetAction);
+    if (!ruleCheck.ok) return;
     if (pickTimerRef.current !== null) {
       clearTimeout(pickTimerRef.current);
     }
@@ -408,9 +450,50 @@ function OrbitActionStageContent({
     }
   };
 
+  const dismissAction = async (targetAction: Action) => {
+    if (busy) return;
+    setBusy(true);
+    try {
+      await mutate<Action>(ECHO_RPC_METHODS.actionsDismiss, { actionId: targetAction.id });
+      const toastId = toastManager.add({
+        title: "Action dismissed",
+        description: targetAction.ask,
+        actionProps: {
+          children: "Undo",
+          onClick: () => {
+            toastManager.close(toastId);
+            void mutate<Action>(ECHO_RPC_METHODS.actionsReopen, {
+              actionId: targetAction.id,
+              sendUndoToThread: false,
+            })
+              .then(() => {
+                onAdvanceAction(targetAction.id);
+                toastManager.add({ title: "Action reopened", description: targetAction.ask });
+              })
+              .catch((undoErr) => {
+                toastManager.add({
+                  title: "Couldn't reopen action",
+                  description: undoErr instanceof Error ? undoErr.message : String(undoErr),
+                  type: "error",
+                });
+              });
+          },
+        },
+      });
+      advanceToNext(targetAction);
+    } catch (err) {
+      toastManager.add({
+        title: "Couldn't dismiss action",
+        description: err instanceof Error ? err.message : String(err),
+        type: "error",
+      });
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const handleSnoozeOpenChange = (nextOpen: boolean) => {
     if (nextOpen) {
-      setSnoozeOpenedAtMs(Date.now());
       snoozeTriggerRef.current?.scrollIntoView({ block: "nearest" });
     }
     setSnoozeOpen(nextOpen);
@@ -429,135 +512,104 @@ function OrbitActionStageContent({
     return () => window.removeEventListener("keydown", onEscape, true);
   }, [snoozeOpen]);
 
-  // Ref-backed latest keyboard state for a single stable window listener
-  const keyStateRef = useRef({
-    action,
-    isOpenAction,
-    canPickDirectOptions,
-    canOpenThread,
-    snoozeOpen,
-    highlightedIdx,
-    recommendedOptionId,
-    pickOptionWithBeat,
-    onExplainAction,
-    onAskAboutAction,
-    onOpenThread,
-    handleSnoozeOpenChange,
-  });
-  keyStateRef.current = {
-    action,
-    isOpenAction,
-    canPickDirectOptions,
-    canOpenThread,
-    snoozeOpen,
-    highlightedIdx,
-    recommendedOptionId,
-    pickOptionWithBeat,
-    onExplainAction,
-    onAskAboutAction,
-    onOpenThread,
-    handleSnoozeOpenChange,
-  };
-
   // Scoped Action Stage keyboard shortcuts: 1-9, ArrowUp/Down, Enter, X, S, A, O
+  const onKeyDown = useEffectEvent((event: KeyboardEvent) => {
+    if (event.defaultPrevented || event.isComposing) return;
+    if (event.metaKey || event.ctrlKey || event.altKey) return;
+
+    const currentAction = action;
+    if (!currentAction) return;
+
+    const key = event.key;
+
+    if (snoozeOpen) {
+      if (key === "Escape") {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        handleSnoozeOpenChange(false);
+      } else if (key === "s" || key === "S" || key === "e" || key === "E") {
+        event.preventDefault();
+        handleSnoozeOpenChange(false);
+      }
+      return;
+    }
+
+    if (isEditableOrModalActive(event.target)) return;
+
+    // 1-9: pick option i directly
+    if (key.length === 1 && key >= "1" && key <= "9") {
+      if (!canPickDirectOptions) return;
+      const idx = Number.parseInt(key, 10) - 1;
+      const opt = currentAction.options[idx];
+      if (!opt) return;
+      event.preventDefault();
+      setHighlightedIdx(idx);
+      pickOptionWithBeat(currentAction, opt.id);
+      return;
+    }
+
+    // ArrowDown / ArrowUp: navigate options list
+    if (key === "ArrowDown" || key === "ArrowUp") {
+      if (!canPickDirectOptions || currentAction.options.length < 2) return;
+      event.preventDefault();
+      const delta = key === "ArrowDown" ? 1 : -1;
+      setHighlightedIdx(
+        (prev) => (prev + delta + currentAction.options.length) % currentAction.options.length,
+      );
+      return;
+    }
+
+    // Enter: confirm highlighted / recommended / first option
+    if (key === "Enter") {
+      if (event.target instanceof Element && event.target.closest(INTERACTIVE_ENTER_SELECTOR)) {
+        return;
+      }
+      if (!canPickDirectOptions) return;
+      const chosen =
+        currentAction.options[highlightedIdx] ??
+        (recommendedOptionId
+          ? currentAction.options.find((o) => o.id === recommendedOptionId)
+          : null) ??
+        currentAction.options[0];
+      if (!chosen) return;
+      event.preventDefault();
+      pickOptionWithBeat(currentAction, chosen.id);
+      return;
+    }
+
+    // X: explain action inline inside AskFirst
+    if (key === "x" || key === "X") {
+      if (!isOpenAction) return;
+      event.preventDefault();
+      actionSession.submitExplain(currentAction);
+      return;
+    }
+
+    // E or S: toggle snooze menu
+    if (key === "s" || key === "S" || key === "e" || key === "E") {
+      if (!isOpenAction) return;
+      event.preventDefault();
+      handleSnoozeOpenChange(!snoozeOpen);
+      return;
+    }
+
+    // A: focus ask/reply in Orbit composer
+    if (key === "a" || key === "A") {
+      if (!isOpenAction) return;
+      event.preventDefault();
+      onAskAboutAction(currentAction);
+      return;
+    }
+
+    // O: open thread
+    if (key === "o" || key === "O") {
+      if (!canOpenThread || !currentAction.environmentId || !currentAction.threadId) return;
+      event.preventDefault();
+      onOpenThread(currentAction.environmentId, currentAction.threadId);
+    }
+  });
+
   useEffect(() => {
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.defaultPrevented || event.isComposing) return;
-      if (event.metaKey || event.ctrlKey || event.altKey) return;
-
-      const cur = keyStateRef.current;
-      const currentAction = cur.action;
-      if (!currentAction) return;
-
-      const key = event.key;
-
-      if (cur.snoozeOpen) {
-        if (key === "Escape") {
-          event.preventDefault();
-          event.stopImmediatePropagation();
-          cur.handleSnoozeOpenChange(false);
-        } else if (key === "s" || key === "S" || key === "e" || key === "E") {
-          event.preventDefault();
-          cur.handleSnoozeOpenChange(false);
-        }
-        return;
-      }
-
-      if (isEditableOrModalActive(event.target)) return;
-
-      // 1-9: pick option i directly
-      if (key.length === 1 && key >= "1" && key <= "9") {
-        if (!cur.canPickDirectOptions) return;
-        const idx = Number.parseInt(key, 10) - 1;
-        const opt = currentAction.options[idx];
-        if (!opt) return;
-        event.preventDefault();
-        setHighlightedIdx(idx);
-        cur.pickOptionWithBeat(currentAction, opt.id);
-        return;
-      }
-
-      // ArrowDown / ArrowUp: navigate options list
-      if (key === "ArrowDown" || key === "ArrowUp") {
-        if (!cur.canPickDirectOptions || currentAction.options.length < 2) return;
-        event.preventDefault();
-        const delta = key === "ArrowDown" ? 1 : -1;
-        setHighlightedIdx(
-          (prev) => (prev + delta + currentAction.options.length) % currentAction.options.length,
-        );
-        return;
-      }
-
-      // Enter: confirm highlighted / recommended / first option
-      if (key === "Enter") {
-        if (event.target instanceof Element && event.target.closest(INTERACTIVE_ENTER_SELECTOR)) {
-          return;
-        }
-        if (!cur.canPickDirectOptions) return;
-        const chosen =
-          currentAction.options[cur.highlightedIdx] ??
-          (cur.recommendedOptionId
-            ? currentAction.options.find((o) => o.id === cur.recommendedOptionId)
-            : null) ??
-          currentAction.options[0];
-        if (!chosen) return;
-        event.preventDefault();
-        cur.pickOptionWithBeat(currentAction, chosen.id);
-        return;
-      }
-
-      // X: explain action
-      if (key === "x" || key === "X") {
-        if (!cur.isOpenAction) return;
-        event.preventDefault();
-        cur.onExplainAction(currentAction);
-        return;
-      }
-
-      // S or E: toggle snooze popover
-      if (key === "s" || key === "S" || key === "e" || key === "E") {
-        if (!cur.isOpenAction) return;
-        event.preventDefault();
-        cur.handleSnoozeOpenChange(!cur.snoozeOpen);
-        return;
-      }
-
-      // A: focus ask/reply in Orbit composer
-      if (key === "a" || key === "A") {
-        if (!cur.isOpenAction) return;
-        event.preventDefault();
-        cur.onAskAboutAction(currentAction);
-        return;
-      }
-
-      // O: open thread
-      if (key === "o" || key === "O") {
-        if (!cur.canOpenThread || !currentAction.environmentId || !currentAction.threadId) return;
-        event.preventDefault();
-        cur.onOpenThread(currentAction.environmentId, currentAction.threadId);
-      }
-    };
-
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, []);
@@ -570,37 +622,27 @@ function OrbitActionStageContent({
         data-orbit-action-stage=""
         className="ob-stage-wrap flex items-center justify-center p-6"
       >
-        <div className="w-full max-w-md rounded-2xl border border-border bg-card p-6 shadow-sm">
-          <Empty>
-            <EmptyHeader>
-              <EmptyTitle>{nextOpen ? "Action not found" : "All clear"}</EmptyTitle>
-              <EmptyDescription>
-                {nextOpen
-                  ? "This Action may have expired or already been resolved."
-                  : "No open Actions need your call right now."}
-              </EmptyDescription>
-            </EmptyHeader>
-            <div className="flex flex-wrap items-center justify-center gap-2">
-              {nextOpen ? (
-                <button
-                  type="button"
-                  onClick={() => onAdvanceAction(nextOpen.id)}
-                  className="ob-btn-primary"
-                >
-                  <span>Next open Action</span>
-                  <ArrowRightIcon className="size-3.5" />
-                </button>
-              ) : null}
-              <button
-                type="button"
-                onClick={() => onAdvanceAction(null)}
-                className="ob-btn"
-              >
-                <span>Return to Overview</span>
-              </button>
-            </div>
-          </Empty>
-        </div>
+        <Empty className="max-w-md">
+          <EmptyHeader>
+            <EmptyTitle>{nextOpen ? "Action not found" : "All clear"}</EmptyTitle>
+            <EmptyDescription>
+              {nextOpen
+                ? "This Action may have expired or already been resolved."
+                : "No open Actions need your call right now."}
+            </EmptyDescription>
+          </EmptyHeader>
+          <div className="flex flex-wrap items-center justify-center gap-2">
+            {nextOpen ? (
+              <Button size="sm" onClick={() => onAdvanceAction(nextOpen.id)}>
+                <span>Next open Action</span>
+                <ArrowRightIcon className="size-3.5" />
+              </Button>
+            ) : null}
+            <Button variant="outline" size="sm" onClick={() => onAdvanceAction(null)}>
+              <span>Return to Overview</span>
+            </Button>
+          </div>
+        </Empty>
       </section>
     );
   }
@@ -611,9 +653,6 @@ function OrbitActionStageContent({
   const actionToneInk = resolveToneInk(actionTone);
   const corner = computeActionCornerGeometry(metrics, orbitGoal, action.checkId);
   const showCornerAndSpine = !metrics.turn && metrics.W >= 1080 && corner.showCorner;
-  const snoozePresets = buildSnoozePresets(new Date(snoozeOpenedAtMs), {
-    dueAt: orbitGoal?.dueAt ?? null,
-  });
   const resolvedAnswers = formatResolvedAnswers(action);
   const nextAvailableOpen = world.openActions.find((item) => item.id !== action.id) ?? null;
 
@@ -700,24 +739,29 @@ function OrbitActionStageContent({
 
           {/* Accessible Corner Goal Ring Hit Target (positioned behind Project Disc button) */}
           {orbitGoal ? (
-            <button
-              type="button"
-              aria-label={`Open goal: ${orbitGoal.title}`}
-              title={orbitGoal.title}
-              onClick={() => onOpenGoal(orbitGoal.echoProjectId, orbitGoal.id)}
-              style={{
-                position: "absolute",
-                left: `${(corner.center[0] - cornerGoalHitDiameter / 2).toFixed(1)}px`,
-                top: `${(corner.center[1] - cornerGoalHitDiameter / 2).toFixed(1)}px`,
-                width: `${cornerGoalHitDiameter.toFixed(1)}px`,
-                height: `${cornerGoalHitDiameter.toFixed(1)}px`,
-                borderRadius: "50%",
-                background: "transparent",
-                border: 0,
-                padding: 0,
-                cursor: "pointer",
-                zIndex: 4,
-              }}
+            <SharedTooltipTrigger
+              side="right"
+              label={orbitGoal.title}
+              render={
+                <button
+                  type="button"
+                  aria-label={`Open goal: ${orbitGoal.title}`}
+                  onClick={() => onOpenGoal(orbitGoal.echoProjectId, orbitGoal.id)}
+                  style={{
+                    position: "absolute",
+                    left: `${(corner.center[0] - cornerGoalHitDiameter / 2).toFixed(1)}px`,
+                    top: `${(corner.center[1] - cornerGoalHitDiameter / 2).toFixed(1)}px`,
+                    width: `${cornerGoalHitDiameter.toFixed(1)}px`,
+                    height: `${cornerGoalHitDiameter.toFixed(1)}px`,
+                    borderRadius: "50%",
+                    background: "transparent",
+                    border: 0,
+                    padding: 0,
+                    cursor: "pointer",
+                    zIndex: 4,
+                  }}
+                />
+              }
             />
           ) : null}
 
@@ -766,7 +810,7 @@ function OrbitActionStageContent({
               width: `${badgeSize.toFixed(1)}px`,
               height: `${badgeSize.toFixed(1)}px`,
               background: actionToneColor,
-              color: "#0b0b0b",
+              color: orbitToneBadgeInk(actionTone),
               boxShadow: `0 0 0 ${(u * 0.35).toFixed(1)}px var(--ob-bg, var(--background))`,
               zIndex: 5,
             }}
@@ -778,36 +822,23 @@ function OrbitActionStageContent({
           <aside className="ob-spine" aria-label={orbitGoal ? "Goal checks" : "Project context"}>
             {orbitGoal ? (
               <>
-                <button
-                  type="button"
+                <Button
+                  variant="ghost"
+                  size="multiline"
                   onClick={() => onOpenGoal(orbitGoal.echoProjectId, orbitGoal.id)}
-                  className="ob-btn-ghost"
-                  style={{
-                    display: "flex",
-                    flexDirection: "column",
-                    alignItems: "flex-start",
-                    justifyContent: "flex-start",
-                    gap: "4px",
-                    width: "calc(100% + 20px)",
-                    padding: "8px 10px",
-                    margin: "-8px -10px",
-                    borderRadius: "12px",
-                    textAlign: "left",
-                  }}
+                  className="w-full flex-col items-start justify-start gap-1 rounded-xl px-2 py-2 text-left"
                 >
-                  <span className="text-[11px] font-semibold tracking-[0.16em] text-muted-foreground uppercase">
-                    Goal
-                  </span>
+                  <span className="text-xs font-medium text-muted-foreground">Goal</span>
                   <span
                     className="font-semibold tracking-[-0.014em] text-balance text-foreground"
                     style={{ fontSize: `calc(var(--u, 10px) * 2.05)`, lineHeight: 1.2 }}
                   >
                     {orbitGoal.title}
                   </span>
-                  <span className="text-xs text-muted-foreground tabular-nums">
+                  <span className="text-xs font-normal text-muted-foreground tabular-nums">
                     {orbitGoal.metCount} of {orbitGoal.totalCount} checks
                   </span>
-                </button>
+                </Button>
 
                 <ul>
                   {sortedSpineChecks.map((chk, idx) => {
@@ -855,15 +886,10 @@ function OrbitActionStageContent({
                             {chk.text}
                           </span>
                           <small
-                            className="text-[11px]"
+                            className={cn("text-xs", isNow && "font-medium")}
                             style={
                               isNow
-                                ? {
-                                    color: actionToneInk,
-                                    fontWeight: 600,
-                                    letterSpacing: "0.14em",
-                                    textTransform: "uppercase",
-                                  }
+                                ? { color: actionToneInk }
                                 : chk.tone === "you"
                                   ? { color: resolveToneInk("you") }
                                   : chk.tone === "bad"
@@ -882,34 +908,23 @@ function OrbitActionStageContent({
                 </ul>
               </>
             ) : project ? (
-              <button
-                type="button"
+              <Button
+                variant="ghost"
+                size="multiline"
                 onClick={() => onOpenProject(project.id)}
-                className="ob-btn-ghost"
-                style={{
-                  display: "flex",
-                  flexDirection: "column",
-                  alignItems: "flex-start",
-                  justifyContent: "flex-start",
-                  gap: "4px",
-                  width: "calc(100% + 20px)",
-                  padding: "8px 10px",
-                  margin: "-8px -10px",
-                  borderRadius: "12px",
-                  textAlign: "left",
-                }}
+                className="w-full flex-col items-start justify-start gap-1 rounded-xl px-2 py-2 text-left"
               >
-                <span className="text-[11px] font-semibold tracking-[0.16em] text-muted-foreground uppercase">
-                  Project
-                </span>
+                <span className="text-xs font-medium text-muted-foreground">Project</span>
                 <span
                   className="font-semibold tracking-[-0.014em] text-balance text-foreground"
                   style={{ fontSize: `calc(var(--u, 10px) * 2.05)`, lineHeight: 1.2 }}
                 >
                   {project.name}
                 </span>
-                <span className="text-xs text-muted-foreground">{project.statusLine}</span>
-              </button>
+                <span className="text-xs font-normal text-muted-foreground">
+                  {project.statusLine}
+                </span>
+              </Button>
             ) : null}
           </aside>
         </>
@@ -929,21 +944,12 @@ function OrbitActionStageContent({
         <div className="ob-stage-left">
           <div className="mx-auto w-full max-w-[780px] space-y-5">
             <header className="ob-stage-hd space-y-3">
-              {/* Kind Pill + Project / Goal / Thread Meta Strip */}
+              {/* Kind Badge + Project / Goal / Thread Meta Strip */}
               <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1.5 text-xs text-muted-foreground">
-                <span
-                  className="inline-flex items-center gap-1.5 rounded-full font-semibold tracking-[0.1em] uppercase"
-                  style={{
-                    padding: "3px 10px",
-                    fontSize: "11px",
-                    color: actionToneInk,
-                    border: `1px solid color-mix(in srgb, ${actionToneInk} 38%, transparent)`,
-                    background: `color-mix(in srgb, ${actionToneColor} 12%, transparent)`,
-                  }}
-                >
+                <Badge variant={actionKindBadgeVariant(action.kind)}>
                   <ActionKindGlyph kind={action.kind} className="size-3" />
                   <span>{actionKindLabel(action.kind)}</span>
-                </span>
+                </Badge>
 
                 {action.status !== "open" ? (
                   <Badge
@@ -1052,6 +1058,17 @@ function OrbitActionStageContent({
                 />
               </div>
             ) : null}
+
+            {/* Inline "Before you answer" side-chat thread directly below Evidence */}
+            {isOpenAction ? (
+              <div data-orbit-action-answer="">
+                <AskFirst
+                  sideChat={actionSession.sideChat}
+                  highlighted={actionAskMode}
+                  scrollMarginBottom={132}
+                />
+              </div>
+            ) : null}
           </div>
         </div>
 
@@ -1122,7 +1139,7 @@ function OrbitActionStageContent({
                             </span>
 
                             {isSelected ? (
-                              <Kbd variant="outline" className="shrink-0 text-[10px]">
+                              <Kbd variant="outline" className="shrink-0 text-3xs">
                                 Enter
                               </Kbd>
                             ) : null}
@@ -1163,136 +1180,129 @@ function OrbitActionStageContent({
                 </div>
               )}
 
-              {/* Suggested Rule Checkbox ("Also remember: <suggestedRule>") */}
-              {canCreateSuggestedRule ? (
-                <label className="flex cursor-pointer items-start gap-2.5 rounded-xl border border-border/70 bg-muted/40 px-3 py-2.5 text-xs text-muted-foreground transition-colors hover:bg-muted/70">
-                  <Checkbox
-                    checked={saveSuggestedRule}
-                    disabled={busy}
-                    onCheckedChange={(checked) => setSaveSuggestedRule(Boolean(checked))}
-                    className="mt-0.5"
-                  />
-                  <span className="leading-snug">
-                    Also remember:{" "}
-                    <strong className="font-medium text-foreground">{suggestedRuleText}</strong>
-                  </span>
-                </label>
-              ) : null}
-
-              {/* Footer Controls: Explain (X), Snooze (S), Open thread (O), Open in dashboard (V) */}
-              <div className="ob-tools flex flex-col border-t border-border/80 pt-2">
-                <button
-                  type="button"
-                  disabled={busy}
-                  onClick={() => onExplainAction(action)}
-                  className="ob-btn-ghost"
-                  style={{
-                    width: "100%",
-                    justifyContent: "flex-start",
-                    gap: "12px",
-                    padding: "9px 12px",
-                    borderRadius: "12px",
-                    textAlign: "left",
-                    fontSize: "clamp(0.82rem, calc(var(--u, 10px) * 1.55), 0.98rem)",
-                  }}
-                >
-                  <SparklesIcon className="size-4 shrink-0" />
-                  <span className="flex-1">Explain</span>
-                  <Kbd variant="outline">X</Kbd>
-                </button>
-
-                <Popover open={snoozeOpen} onOpenChange={handleSnoozeOpenChange}>
-                  <PopoverTrigger
-                    render={
-                      <button
-                        ref={snoozeTriggerRef}
-                        type="button"
+              {/* Rule checkbox ("Do this yourself next time") + optional editable rule input */}
+              {action.echoProjectId !== null ? (
+                <div className="space-y-2 rounded-xl border border-border/70 bg-muted/35 p-3">
+                  <label className="flex cursor-pointer items-start gap-2.5 text-xs text-muted-foreground transition-colors hover:text-foreground">
+                    <Checkbox
+                      checked={actionSession.saveRule}
+                      disabled={busy}
+                      onCheckedChange={(checked) => {
+                        const next = Boolean(checked);
+                        actionSession.onSaveRuleChange(next);
+                        actionSession.onRuleErrorChange(false);
+                        if (next && !suggestedRuleText) {
+                          actionSession.focusRuleInput();
+                        }
+                      }}
+                      className="mt-0.5"
+                    />
+                    <span className="min-w-0 leading-snug">
+                      <span className="font-medium text-foreground">
+                        Do this yourself next time
+                      </span>
+                      {suggestedRuleText ? (
+                        <span className="mt-0.5 block text-muted-foreground">
+                          {suggestedRuleText}
+                        </span>
+                      ) : null}
+                    </span>
+                  </label>
+                  {actionSession.saveRule ? (
+                    <div className="space-y-1">
+                      <Input
+                        data-orbit-rule-input=""
+                        size="compact"
+                        aria-invalid={actionSession.ruleError}
+                        placeholder={
+                          suggestedRuleText || "Describe the rule for future similar situations…"
+                        }
+                        value={actionSession.ruleText}
                         disabled={busy}
-                        className="ob-btn-ghost"
-                        style={{
-                          width: "100%",
-                          justifyContent: "flex-start",
-                          gap: "12px",
-                          padding: "9px 12px",
-                          borderRadius: "12px",
-                          textAlign: "left",
-                          fontSize: "clamp(0.82rem, calc(var(--u, 10px) * 1.55), 0.98rem)",
+                        onChange={(e) => {
+                          actionSession.onRuleTextChange(e.target.value);
+                          if (actionSession.ruleError && e.target.value.trim()) {
+                            actionSession.onRuleErrorChange(false);
+                          }
                         }}
                       />
-                    }
-                  >
-                    <ClockIcon className="size-4 shrink-0" />
-                    <span className="flex-1">Snooze</span>
-                    <Kbd variant="outline">S</Kbd>
-                  </PopoverTrigger>
-                  <PopoverPopup side="top" align="end" sideOffset={8} padding="compact" className="w-68">
-                    <div className="space-y-0.5">
-                      <p className="px-2 py-1 text-2xs font-medium text-muted-foreground">
-                        Snooze until
-                      </p>
-                      {snoozePresets.map((preset) => (
-                        <button
-                          key={preset.id}
-                          type="button"
-                          disabled={busy}
-                          onClick={() => {
-                            setSnoozeOpen(false);
-                            void snoozeAction(action, preset);
-                          }}
-                          className="flex w-full cursor-pointer items-center justify-between gap-3 rounded-md px-2 py-1.5 text-left text-xs transition-colors hover:bg-accent focus-visible:bg-accent focus-visible:outline-none disabled:pointer-events-none disabled:opacity-50"
-                        >
-                          <span className="font-medium text-foreground">{preset.label}</span>
-                          <span className="shrink-0 text-muted-foreground tabular-nums">
-                            {preset.timeLabel}
-                          </span>
-                        </button>
-                      ))}
-                      <p className="mt-1 border-t border-border/60 px-2 pt-2 pb-0.5 text-2xs leading-snug text-muted-foreground">
-                        Wakes automatically if the thread changes
-                      </p>
+                      {actionSession.ruleError ? (
+                        <p className="text-2xs text-destructive-foreground">
+                          Write a rule to save, or uncheck &ldquo;Do this yourself next time&rdquo;.
+                        </p>
+                      ) : null}
                     </div>
-                  </PopoverPopup>
-                </Popover>
+                  ) : null}
+                </div>
+              ) : null}
+
+              {/* Footer Controls: Explain (X), Snooze (E), Dismiss, Open thread (O), Open in dashboard (V) */}
+              <div className="ob-tools flex flex-col gap-0.5 border-t border-border/80 pt-2">
+                <Button
+                  variant="ghost-muted"
+                  size="sm"
+                  disabled={busy || actionSession.sideChat.loading}
+                  onClick={() => actionSession.submitExplain(action)}
+                  className="w-full justify-start gap-2.5"
+                >
+                  <SparklesIcon className="size-3.5 shrink-0" />
+                  <span className="flex-1 text-left">Explain</span>
+                  <Kbd variant="outline">X</Kbd>
+                </Button>
+
+                <SnoozeMenu
+                  open={snoozeOpen}
+                  onOpenChange={handleSnoozeOpenChange}
+                  disabled={busy}
+                  dueAt={orbitGoal?.dueAt ?? null}
+                  side="top"
+                  align="end"
+                  triggerRender={
+                    <Button
+                      ref={snoozeTriggerRef}
+                      variant="ghost-muted"
+                      size="sm"
+                      disabled={busy}
+                      className="w-full justify-start gap-2.5"
+                    />
+                  }
+                  onSelectPreset={(preset) => void snoozeAction(action, preset)}
+                />
+
+                <Button
+                  variant="ghost-muted"
+                  size="sm"
+                  disabled={busy}
+                  onClick={() => void dismissAction(action)}
+                  className="w-full justify-start gap-2.5"
+                >
+                  <XIcon className="size-3.5 shrink-0" />
+                  <span className="flex-1 text-left">Dismiss</span>
+                </Button>
 
                 {canOpenThread && action.environmentId && action.threadId ? (
-                  <button
-                    type="button"
+                  <Button
+                    variant="ghost-muted"
+                    size="sm"
                     onClick={() => onOpenThread(action.environmentId!, action.threadId!)}
-                    className="ob-btn-ghost"
-                    style={{
-                      width: "100%",
-                      justifyContent: "flex-start",
-                      gap: "12px",
-                      padding: "9px 12px",
-                      borderRadius: "12px",
-                      textAlign: "left",
-                      fontSize: "clamp(0.82rem, calc(var(--u, 10px) * 1.55), 0.98rem)",
-                    }}
+                    className="w-full justify-start gap-2.5"
                   >
-                    <ExternalLinkIcon className="size-4 shrink-0" />
-                    <span className="flex-1">Open thread</span>
+                    <ExternalLinkIcon className="size-3.5 shrink-0" />
+                    <span className="flex-1 text-left">Open thread</span>
                     <Kbd variant="outline">O</Kbd>
-                  </button>
+                  </Button>
                 ) : null}
 
-                <button
-                  type="button"
+                <Button
+                  variant="ghost-muted"
+                  size="sm"
                   onClick={() => onOpenInDashboard(action.id)}
-                  className="ob-btn-ghost"
-                  style={{
-                    width: "100%",
-                    justifyContent: "flex-start",
-                    gap: "12px",
-                    padding: "9px 12px",
-                    borderRadius: "12px",
-                    textAlign: "left",
-                    fontSize: "clamp(0.82rem, calc(var(--u, 10px) * 1.55), 0.98rem)",
-                  }}
+                  className="w-full justify-start gap-2.5"
                 >
-                  <LayoutDashboardIcon className="size-4 shrink-0" />
-                  <span className="flex-1">Open in dashboard</span>
+                  <LayoutDashboardIcon className="size-3.5 shrink-0" />
+                  <span className="flex-1 text-left">Open in dashboard</span>
                   <Kbd variant="outline">V</Kbd>
-                </button>
+                </Button>
               </div>
             </>
           ) : (
@@ -1360,87 +1370,62 @@ function OrbitActionStageContent({
 
                 <div className="flex flex-wrap items-center gap-2 pt-1">
                   {action.status === "snoozed" ? (
-                    <button
-                      type="button"
-                      disabled={busy}
-                      onClick={() => void wakeAction(action)}
-                      className="ob-btn-primary"
-                    >
+                    <Button size="sm" disabled={busy} onClick={() => void wakeAction(action)}>
                       <span>Wake now</span>
-                    </button>
+                    </Button>
                   ) : (
-                    <button
-                      type="button"
+                    <Button
+                      variant="outline"
+                      size="sm"
                       disabled={busy}
                       onClick={() => void reopenAction(action)}
-                      className="ob-btn"
                     >
                       <RotateCcwIcon className="size-3.5" />
                       <span>Reopen</span>
-                    </button>
+                    </Button>
                   )}
 
                   {nextAvailableOpen ? (
-                    <button
-                      type="button"
+                    <Button
+                      variant="outline"
+                      size="sm"
                       onClick={() => onAdvanceAction(nextAvailableOpen.id)}
-                      className="ob-btn"
                     >
                       <span>Next open Action</span>
                       <ArrowRightIcon className="size-3.5" />
-                    </button>
+                    </Button>
                   ) : null}
 
-                  <button
-                    type="button"
-                    onClick={() => onAdvanceAction(null)}
-                    className="ob-btn-ghost"
-                  >
+                  <Button variant="ghost-muted" size="sm" onClick={() => onAdvanceAction(null)}>
                     <span>Return to Overview</span>
-                  </button>
+                  </Button>
                 </div>
               </div>
 
-              <div className="ob-tools flex flex-col border-t border-border/80 pt-2">
+              <div className="ob-tools flex flex-col gap-0.5 border-t border-border/80 pt-2">
                 {canOpenThread && action.environmentId && action.threadId ? (
-                  <button
-                    type="button"
+                  <Button
+                    variant="ghost-muted"
+                    size="sm"
                     onClick={() => onOpenThread(action.environmentId!, action.threadId!)}
-                    className="ob-btn-ghost"
-                    style={{
-                      width: "100%",
-                      justifyContent: "flex-start",
-                      gap: "12px",
-                      padding: "9px 12px",
-                      borderRadius: "12px",
-                      textAlign: "left",
-                      fontSize: "clamp(0.82rem, calc(var(--u, 10px) * 1.55), 0.98rem)",
-                    }}
+                    className="w-full justify-start gap-2.5"
                   >
-                    <ExternalLinkIcon className="size-4 shrink-0" />
-                    <span className="flex-1">Open thread</span>
+                    <ExternalLinkIcon className="size-3.5 shrink-0" />
+                    <span className="flex-1 text-left">Open thread</span>
                     <Kbd variant="outline">O</Kbd>
-                  </button>
+                  </Button>
                 ) : null}
 
-                <button
-                  type="button"
+                <Button
+                  variant="ghost-muted"
+                  size="sm"
                   onClick={() => onOpenInDashboard(action.id)}
-                  className="ob-btn-ghost"
-                  style={{
-                    width: "100%",
-                    justifyContent: "flex-start",
-                    gap: "12px",
-                    padding: "9px 12px",
-                    borderRadius: "12px",
-                    textAlign: "left",
-                    fontSize: "clamp(0.82rem, calc(var(--u, 10px) * 1.55), 0.98rem)",
-                  }}
+                  className="w-full justify-start gap-2.5"
                 >
-                  <LayoutDashboardIcon className="size-4 shrink-0" />
-                  <span className="flex-1">Open in dashboard</span>
+                  <LayoutDashboardIcon className="size-3.5 shrink-0" />
+                  <span className="flex-1 text-left">Open in dashboard</span>
                   <Kbd variant="outline">V</Kbd>
-                </button>
+                </Button>
               </div>
             </div>
           )}

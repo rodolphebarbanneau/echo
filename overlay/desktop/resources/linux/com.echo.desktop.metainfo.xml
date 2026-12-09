@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>com.echo.desktop</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
+  <name>Echo</name>
+  <summary>Goal-driven orchestration, Action inbox, and native widget boards for coding agents</summary>
+  <developer id="com.echo">
+    <name>Echo Contributors</name>
+  </developer>
+  <description>
+    <p>
+      Echo is an open-source orchestration control plane built on top of T3 Code. Manage goals,
+      deterministic checks, consolidated Action approvals, Overview navigation, and native
+      widget boards across local and remote agent environments.
+    </p>
+  </description>
+  <launchable type="desktop-id">com.echo.Desktop.desktop</launchable>
+  <icon type="stock">echo-desktop</icon>
+  <provides>
+    <binary>echo-desktop</binary>
+  </provides>
+  <categories>
+    <category>Development</category>
+  </categories>
+  <url type="homepage">https://github.com/rodolphebarbanneau/echo</url>
+  <url type="bugtracker">https://github.com/rodolphebarbanneau/echo/issues</url>
+  <url type="vcs-browser">https://github.com/rodolphebarbanneau/echo</url>
+</component>

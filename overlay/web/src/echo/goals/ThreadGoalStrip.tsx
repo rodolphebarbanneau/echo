@@ -402,17 +402,27 @@ export function ThreadEchoSection({
               }}
               className="w-full"
             >
-              <Toggle value="works_for" className="flex-1 text-2xs">
+              <Toggle
+                value="works_for"
+                variant="segmented"
+                size="segmented"
+                className="flex-1 text-2xs"
+              >
                 Works for
               </Toggle>
-              <Toggle value="proof" className="flex-1 text-2xs">
+              <Toggle
+                value="proof"
+                variant="segmented"
+                size="segmented"
+                className="flex-1 text-2xs"
+              >
                 Proof
               </Toggle>
             </ToggleGroup>
 
             <Input
               size="compact"
-              placeholder="Filter goals & checks..."
+              placeholder="Filter goals & checks…"
               value={linkSearch}
               onChange={(e) => setLinkSearch(e.target.value)}
             />
@@ -477,7 +487,7 @@ export function ThreadEchoSection({
               <div className="text-[13px] font-medium leading-5 text-foreground/85">
                 Let orchestrator drive
               </div>
-              <p className="text-[11px] leading-snug text-muted-foreground">
+              <p className="text-2xs leading-snug text-muted-foreground">
                 {isManaged
                   ? "The orchestrator can follow up and steer this thread toward its goal."
                   : "Allow the orchestrator to send follow-ups and steer this thread."}

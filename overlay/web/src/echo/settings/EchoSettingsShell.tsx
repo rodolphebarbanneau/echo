@@ -866,13 +866,10 @@ function EchoSettingsContentLayout() {
 
   return (
     <AppRouteModal label="Settings">
-      <div className="relative flex min-h-0 flex-1 bg-background text-foreground">
+      <div className="relative flex min-h-0 flex-1">
         <EchoSettingsSidebarNav pathname={navPathname} />
-        <div
-          {...contentArea}
-          className="flex min-h-0 min-w-0 flex-1 flex-col bg-background text-foreground"
-        >
-          <header className="flex h-12 shrink-0 items-center gap-3 border-b border-border bg-background ps-5 pe-2 text-sm font-medium text-foreground">
+        <div {...contentArea} className="flex min-h-0 min-w-0 flex-1 flex-col">
+          <header className="flex h-12 shrink-0 items-center gap-3 border-b ps-5 pe-2">
             <EchoSettingsBreadcrumb pathname={pathname} />
             <div className="ms-auto flex shrink-0 items-center gap-1">
               {pathname === "/settings/general" ? (
@@ -883,10 +880,7 @@ function EchoSettingsContentLayout() {
               <AppRouteModalClose />
             </div>
           </header>
-          <div
-            key={`${contentScopeKey}:${restoreSignal}`}
-            className="flex min-h-0 flex-1 flex-col overflow-hidden bg-background text-foreground"
-          >
+          <div key={`${contentScopeKey}:${restoreSignal}`} className="min-h-0 flex flex-1 flex-col">
             <SettingsScopeBoundary pathname={pathname}>
               <Outlet />
             </SettingsScopeBoundary>

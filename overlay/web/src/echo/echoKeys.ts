@@ -26,7 +26,7 @@ export interface EchoKeyHandlers {
 export interface EchoShortcutReferenceItem {
   readonly keys: ReadonlyArray<string>;
   readonly label: string;
-  readonly group: "Triage" | "Navigate";
+  readonly group: "Triage" | "Navigate" | "Overview";
 }
 
 export const ECHO_SPEC_SHORTCUT_ITEMS: ReadonlyArray<EchoShortcutReferenceItem> = [
@@ -39,13 +39,15 @@ export const ECHO_SPEC_SHORTCUT_ITEMS: ReadonlyArray<EchoShortcutReferenceItem> 
   { keys: ["E"], label: "Snooze (set it for later)", group: "Triage" },
   { keys: ["O"], label: "Open thread", group: "Triage" },
   { keys: ["B"], label: "Home / Project Board", group: "Navigate" },
-  { keys: ["V"], label: "Switch between Dashboard and Overview", group: "Navigate" },
-  { keys: ["W"], label: "Switch between Overview and Board", group: "Navigate" },
-  { keys: ["F"], label: "Toggle full screen", group: "Navigate" },
+  { keys: ["V"], label: "Toggle Overview", group: "Navigate" },
   { keys: ["C"], label: "Toggle Orchestrator conversation", group: "Navigate" },
   { keys: ["/"], label: "Focus Orchestrator composer", group: "Navigate" },
   { keys: ["Space"], label: "Hold to talk", group: "Navigate" },
   { keys: ["?"], label: "Toggle keyboard shortcuts", group: "Navigate" },
+  { keys: ["W"], label: "Switch between Overview and Board", group: "Overview" },
+  { keys: ["F"], label: "Toggle full screen", group: "Overview" },
+  { keys: ["Arrow keys"], label: "Navigate Orbit", group: "Overview" },
+  { keys: ["Esc"], label: "Step out / Calm", group: "Overview" },
 ];
 
 const MODAL_OR_PALETTE_SELECTOR =

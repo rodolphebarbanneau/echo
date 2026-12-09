@@ -18,9 +18,11 @@ import {
   cn,
 } from "../t3";
 import {
+  assignStableKeys,
   mapToneToAlertVariant,
   mapToneToBadgeVariant,
   parseSafeHttpUrl,
+  widgetNodeKeySignature,
 } from "./WidgetBlockRenderer.logic";
 import { AudioBlock } from "./blocks/AudioBlock";
 import { ChartBlock } from "./blocks/ChartBlock";
@@ -38,23 +40,31 @@ interface WidgetErrorBoundaryProps {
 
 interface WidgetErrorBoundaryState {
   readonly error: Error | null;
+  readonly prevResetKey: WidgetUiNode;
 }
 
 class WidgetErrorBoundary extends Component<WidgetErrorBoundaryProps, WidgetErrorBoundaryState> {
-  override state: WidgetErrorBoundaryState = { error: null };
+  constructor(props: WidgetErrorBoundaryProps) {
+    super(props);
+    this.state = { error: null, prevResetKey: props.resetKey };
+  }
 
-  static getDerivedStateFromError(error: Error): WidgetErrorBoundaryState {
+  static getDerivedStateFromError(error: Error): Partial<WidgetErrorBoundaryState> {
     return { error };
+  }
+
+  static getDerivedStateFromProps(
+    props: WidgetErrorBoundaryProps,
+    state: WidgetErrorBoundaryState,
+  ): Partial<WidgetErrorBoundaryState> | null {
+    if (state.prevResetKey !== props.resetKey) {
+      return { error: null, prevResetKey: props.resetKey };
+    }
+    return null;
   }
 
   override componentDidCatch(_error: Error, _info: ErrorInfo): void {
     // Error captured in boundary state for inline display without crashing the board.
-  }
-
-  override componentDidUpdate(prevProps: WidgetErrorBoundaryProps): void {
-    if (this.state.error !== null && prevProps.resetKey !== this.props.resetKey) {
-      this.setState({ error: null });
-    }
   }
 
   override render(): ReactNode {
@@ -173,8 +183,8 @@ function RenderNode({
                 : "gap-2",
           )}
         >
-          {node.children.map((child, idx) => (
-            <RenderNode key={`${child.type}-${idx}`} node={child} onNav={onNav} />
+          {assignStableKeys(node.children, widgetNodeKeySignature).map(({ key, item }) => (
+            <RenderNode key={key} node={item} onNav={onNav} />
           ))}
         </div>
       );
@@ -220,41 +230,50 @@ function RenderNode({
           {node.label}
         </Button>
       );
-    case "table":
+    case "table": {
+      const keyedColumns = assignStableKeys(node.columns, (col) => col);
+      const keyedRows = assignStableKeys(node.rows, (row) => row.join("\0"));
       return (
         <div className="w-full overflow-x-auto">
           <Table>
             <TableHeader>
               <TableRow className="border-border hover:bg-transparent">
-                {node.columns.map((c, idx) => (
+                {keyedColumns.map(({ key: colKey, item: colLabel }) => (
                   <TableHead
-                    key={`${c}-${idx}`}
+                    key={colKey}
                     className="h-8 px-2 text-xs font-medium whitespace-nowrap text-muted-foreground first:pl-0 last:pr-0"
                   >
-                    {c}
+                    {colLabel}
                   </TableHead>
                 ))}
               </TableRow>
             </TableHeader>
             <TableBody>
-              {node.rows.map((row, rIdx) => (
-                <TableRow key={`row-${rIdx}-${row[0] ?? ""}`} className="border-border">
-                  {row.map((cell, cIdx) => (
-                    <TableCell
-                      key={`cell-${rIdx}-${cIdx}`}
-                      className={cn(
-                        "max-w-[220px] truncate px-2 py-2 text-sm tabular-nums first:pl-0 last:pr-0",
-                        cIdx === 0 ? "font-medium text-foreground" : "text-muted-foreground",
-                      )}
-                    >
-                      {cell}
-                    </TableCell>
-                  ))}
-                </TableRow>
-              ))}
+              {keyedRows.map(({ key: rowKey, item: row }) => {
+                const keyedCells = assignStableKeys(
+                  row.map((cell, pos) => ({ cell, colKey: keyedColumns[pos]?.key ?? "" })),
+                  (entry) => `${entry.colKey}\0${entry.cell}`,
+                );
+                return (
+                  <TableRow key={rowKey} className="border-border">
+                    {keyedCells.map(({ key: cellKey, item }, cIdx) => (
+                      <TableCell
+                        key={cellKey}
+                        className={cn(
+                          "max-w-[220px] truncate px-2 py-2 text-sm tabular-nums first:pl-0 last:pr-0",
+                          cIdx === 0 ? "font-medium text-foreground" : "text-muted-foreground",
+                        )}
+                      >
+                        {item.cell}
+                      </TableCell>
+                    ))}
+                  </TableRow>
+                );
+              })}
             </TableBody>
           </Table>
         </div>
       );
+    }
   }
 }

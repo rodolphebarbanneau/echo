@@ -5,30 +5,46 @@ on:
     branches: [main]
   pull_request:
 
+concurrency:
+  group: echo-ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   verify:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
     steps:
       - name: Checkout repository with pinned upstream submodule
         uses: actions/checkout@v4
         with:
           submodules: true
 
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
       - name: Install Vite+ (vp)
         run: |
           curl -fsSL https://vite.plus | bash
           echo "$HOME/.vite-plus/bin" >> "$GITHUB_PATH"
 
-      - name: Check branding & trademark hygiene (G12)
-        run: node scripts/check-branding.ts
-
       - name: Apply Echo overlay and install workspace
         run: node scripts/overlay.ts apply
+
+      - name: Verify branding & desktop identity hygiene (Gate G12)
+        run: node scripts/check-branding.ts
 
       - name: Verify overlay patch budget & boundary
         run: node scripts/overlay.ts check
 
-      - name: Typecheck Echo packages, web, and server
+      - name: Run Echo strict lint gate
+        run: node scripts/lint.ts
+
+      - name: Build Echo server and web bundle
+        run: node scripts/run-in-build.ts --filter t3 build
+
+      - name: Typecheck Echo packages, web, server, and desktop
         run: node scripts/run-in-build.ts tc
 
       - name: Run Echo unit, invariant, scenario, and sandbox tests
@@ -36,3 +52,6 @@ jobs:
 
       - name: Run synthetic orchestrator evals
         run: node evals/run-evals.ts
+
+      - name: Run browser end-to-end suite (11/11 checks)
+        run: node scripts/test-e2e.ts

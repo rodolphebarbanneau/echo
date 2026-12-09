@@ -11,7 +11,6 @@ import {
   InboxIcon,
   LayoutDashboardIcon,
   PlusIcon,
-  SearchIcon,
   Settings2Icon,
   SquarePenIcon,
   TargetIcon,
@@ -24,11 +23,14 @@ import { ProjectMonogram } from "../components/EchoBrand";
 import { useShownWorkspacePathname } from "../routes/EchoRouteView";
 import { useSidebarScopeStore } from "../stores/sidebarScopeStore";
 import {
-  Input,
-  Popover,
-  PopoverPopup,
-  PopoverTrigger,
-  Separator,
+  Menu,
+  MenuGroup,
+  MenuGroupLabel,
+  MenuItem,
+  MenuPopup,
+  MenuSearchInput,
+  MenuSeparator,
+  MenuTrigger,
   cn,
   scopeProjectRef,
   toastManager,
@@ -221,17 +223,13 @@ export function ProjectSwitcher({
   const renderProjectRow = ({ project, openActionCount }: ProjectSwitcherRow) => {
     const isCurrent = project.id === activeProject.id;
     return (
-      <button
+      <MenuItem
         key={project.id}
-        type="button"
         onClick={() => jumpToProject(project.id)}
-        className={cn(
-          "flex w-full cursor-pointer items-center gap-2 rounded-md px-2 py-1.5 text-left text-sm transition-colors hover:bg-accent focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring focus-visible:outline-none",
-          isCurrent && "bg-accent/70 font-medium",
-        )}
+        className={cn(isCurrent && "bg-accent/60 font-medium")}
       >
         <ProjectMonogram name={project.name} color={project.color} size="sm" />
-        <span className="min-w-0 flex-1 truncate text-foreground">{project.name}</span>
+        <span className="min-w-0 flex-1 truncate">{project.name}</span>
         {openActionCount > 0 ? (
           <span className="inline-flex shrink-0 items-center gap-0.5 rounded bg-warning/16 px-1.5 py-0.5 text-2xs leading-none font-semibold text-warning-foreground tabular-nums">
             <InboxIcon className="size-2.5" />
@@ -239,27 +237,21 @@ export function ProjectSwitcher({
           </span>
         ) : null}
         {isCurrent ? <CheckIcon className="size-3.5 shrink-0 text-primary" /> : null}
-      </button>
+      </MenuItem>
     );
   };
-
-  const rowButtonClass = (active: boolean) =>
-    cn(
-      "flex w-full cursor-pointer items-center gap-2 rounded-md px-2 py-1.5 text-left text-sm text-foreground transition-colors hover:bg-accent focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring focus-visible:outline-none",
-      active && "bg-accent/70 font-medium",
-    );
 
   return (
     <>
       <div className="px-2 pb-1">
-        <Popover
+        <Menu
           open={open}
           onOpenChange={(next) => {
             setOpen(next);
             if (!next) setQuery("");
           }}
         >
-          <PopoverTrigger
+          <MenuTrigger
             render={
               <button
                 type="button"
@@ -278,174 +270,140 @@ export function ProjectSwitcher({
               </span>
             </span>
             <ChevronsUpDownIcon className="size-3.5 shrink-0 text-(--sidebar-icon-color)" />
-          </PopoverTrigger>
+          </MenuTrigger>
 
-          <PopoverPopup
-            width="sm"
+          <MenuPopup
             align="start"
-            padding="none"
             sideOffset={4}
             className="w-(--anchor-width) min-w-60"
           >
-            <div className="flex flex-col">
-              {/* 1. Project pages (all boards + Settings and rules + Project settings) */}
-              <div className="space-y-0.5 p-1.5">
-                {projectBoards.length > 0 ? (
-                  projectBoards.map((board, index) => (
-                    <button
+            {/* 1. Project pages (all boards + Project settings) */}
+            <MenuGroup>
+              {projectBoards.length > 0 ? (
+                projectBoards.map((board, index) => {
+                  const active = isProjectBoardActive(board, index);
+                  return (
+                    <MenuItem
                       key={board.id}
-                      type="button"
-                      className={rowButtonClass(isProjectBoardActive(board, index))}
+                      className={cn(active && "bg-accent/60 font-medium")}
                       onClick={() => openProjectBoard(board)}
                     >
-                      <LayoutDashboardIcon className="size-3.5 shrink-0 text-muted-foreground" />
+                      <LayoutDashboardIcon className="size-3.5" />
                       <span className="min-w-0 flex-1 truncate">{board.title}</span>
-                    </button>
-                  ))
-                ) : (
-                  <button
-                    type="button"
-                    className={rowButtonClass(isDefaultBoardRoute)}
-                    onClick={() => {
-                      closeAll();
-                      void navigate({
-                        to: "/echo/projects/$projectId/board",
-                        params: { projectId: activeProject.id },
-                      });
-                    }}
-                  >
-                    <LayoutDashboardIcon className="size-3.5 shrink-0 text-muted-foreground" />
-                    <span className="min-w-0 flex-1 truncate">Board</span>
-                  </button>
-                )}
-
-                <button
-                  type="button"
-                  className={rowButtonClass(false)}
+                    </MenuItem>
+                  );
+                })
+              ) : (
+                <MenuItem
+                  className={cn(isDefaultBoardRoute && "bg-accent/60 font-medium")}
                   onClick={() => {
                     closeAll();
                     void navigate({
-                      to: "/settings/projects",
-                      search: { echoProject: activeProject.id },
+                      to: "/echo/projects/$projectId/board",
+                      params: { projectId: activeProject.id },
                     });
                   }}
                 >
-                  <Settings2Icon className="size-3.5 shrink-0 text-muted-foreground" />
-                  <span className="min-w-0 flex-1 truncate">Project settings</span>
-                </button>
-              </div>
+                  <LayoutDashboardIcon className="size-3.5" />
+                  <span className="min-w-0 flex-1 truncate">Board</span>
+                </MenuItem>
+              )}
 
-              <Separator />
+              <MenuItem
+                onClick={() => {
+                  closeAll();
+                  void navigate({
+                    to: "/settings/projects",
+                    search: { echoProject: activeProject.id },
+                  });
+                }}
+              >
+                <Settings2Icon className="size-3.5" />
+                <span className="min-w-0 flex-1 truncate">Project settings</span>
+              </MenuItem>
+            </MenuGroup>
 
-              {/* 2. Project actions */}
-              <div className="space-y-0.5 p-1.5">
-                <button
-                  type="button"
-                  className={rowButtonClass(false)}
-                  onClick={handleOpenGoalDialog}
-                >
-                  <TargetIcon className="size-3.5 shrink-0 text-muted-foreground" />
-                  <span className="min-w-0 flex-1 truncate">New goal</span>
-                </button>
+            <MenuSeparator />
 
-                <button
-                  type="button"
-                  className={rowButtonClass(false)}
-                  onClick={handleStartProjectThread}
-                >
-                  <SquarePenIcon className="size-3.5 shrink-0 text-muted-foreground" />
-                  <span className="min-w-0 flex-1 truncate">New thread</span>
-                </button>
-              </div>
+            {/* 2. Project actions */}
+            <MenuGroup>
+              <MenuItem onClick={handleOpenGoalDialog}>
+                <TargetIcon className="size-3.5" />
+                <span className="min-w-0 flex-1 truncate">New goal</span>
+              </MenuItem>
 
-              <Separator />
+              <MenuItem onClick={handleStartProjectThread}>
+                <SquarePenIcon className="size-3.5" />
+                <span className="min-w-0 flex-1 truncate">New thread</span>
+              </MenuItem>
+            </MenuGroup>
 
-              {/* 3. Searchable Project Jumper */}
-              <div className="p-1.5">
-                <div className="relative">
-                  <SearchIcon className="pointer-events-none absolute top-1/2 left-2.5 z-10 size-3.5 -translate-y-1/2 text-muted-foreground" />
-                  <Input
-                    autoFocus
-                    size="compact"
-                    placeholder="Switch project..."
-                    aria-label="Switch project"
-                    value={query}
-                    onChange={(e) => setQuery(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter" && rows.length > 0) {
-                        e.preventDefault();
-                        jumpToProject(rows[0]!.project.id);
-                      }
-                    }}
-                    className="[&_input]:ps-7.5"
-                  />
-                </div>
+            <MenuSeparator />
 
-                <div className="mt-1.5 max-h-56 space-y-2 overflow-y-auto">
-                  {rows.length === 0 ? (
-                    <p className="px-2 py-3 text-center text-xs text-muted-foreground">
-                      No project matches &ldquo;{query.trim()}&rdquo;.
-                    </p>
-                  ) : normalizedQuery ? (
-                    <div className="space-y-0.5">{rows.map(renderProjectRow)}</div>
-                  ) : (
-                    <>
-                      {waitingRows.length > 0 ? (
-                        <div className="space-y-0.5">
-                          <div className="px-2 pt-1 pb-0.5 text-2xs font-medium text-muted-foreground">
-                            Waiting on you
-                          </div>
-                          {waitingRows.map(renderProjectRow)}
-                        </div>
-                      ) : null}
+            {/* 3. Searchable Project Jumper */}
+            <MenuSearchInput
+              placeholder="Switch project…"
+              aria-label="Switch project"
+              value={query}
+              onChange={(e) => setQuery(e.currentTarget.value)}
+              onKeyDown={(e) => {
+                const firstRow = rows[0];
+                if (e.key === "Enter" && normalizedQuery && firstRow) {
+                  e.preventDefault();
+                  jumpToProject(firstRow.project.id);
+                }
+              }}
+            />
 
-                      {regularRows.length > 0 ? (
-                        <div className="space-y-0.5">
-                          <div className="px-2 pt-1 pb-0.5 text-2xs font-medium text-muted-foreground">
-                            Projects
-                          </div>
-                          {regularRows.map(renderProjectRow)}
-                        </div>
-                      ) : null}
-                    </>
-                  )}
-                </div>
-              </div>
+            {rows.length === 0 ? (
+              <MenuItem disabled>No project matches &ldquo;{query.trim()}&rdquo;.</MenuItem>
+            ) : normalizedQuery ? (
+              <MenuGroup>{rows.map(renderProjectRow)}</MenuGroup>
+            ) : (
+              <>
+                {waitingRows.length > 0 ? (
+                  <MenuGroup>
+                    <MenuGroupLabel>Waiting on you</MenuGroupLabel>
+                    {waitingRows.map(renderProjectRow)}
+                  </MenuGroup>
+                ) : null}
 
-              <Separator />
+                {regularRows.length > 0 ? (
+                  <MenuGroup>
+                    <MenuGroupLabel>Projects</MenuGroupLabel>
+                    {regularRows.map(renderProjectRow)}
+                  </MenuGroup>
+                ) : null}
+              </>
+            )}
 
-              {/* 4. Home & New project */}
-              <div className="space-y-0.5 p-1.5">
-                <button
-                  type="button"
-                  className={rowButtonClass(false)}
-                  onClick={() => {
-                    closeAll();
-                    clearScope();
-                    void navigate({ to: "/echo" });
-                  }}
-                >
-                  <HomeIcon className="size-3.5 shrink-0 text-muted-foreground" />
-                  <span className="min-w-0 flex-1 truncate">Home (all projects)</span>
-                  {elsewhereCount > 0 ? (
-                    <span className="text-xs text-muted-foreground tabular-nums">
-                      {elsewhereCount}
-                    </span>
-                  ) : null}
-                </button>
+            <MenuSeparator />
 
-                <button
-                  type="button"
-                  className={rowButtonClass(false)}
-                  onClick={handleOpenProjectDialog}
-                >
-                  <PlusIcon className="size-3.5 shrink-0 text-muted-foreground" />
-                  <span className="min-w-0 flex-1 truncate">New project</span>
-                </button>
-              </div>
-            </div>
-          </PopoverPopup>
-        </Popover>
+            {/* 4. Home & New project */}
+            <MenuGroup>
+              <MenuItem
+                onClick={() => {
+                  closeAll();
+                  clearScope();
+                  void navigate({ to: "/echo" });
+                }}
+              >
+                <HomeIcon className="size-3.5" />
+                <span className="min-w-0 flex-1 truncate">Home (all projects)</span>
+                {elsewhereCount > 0 ? (
+                  <span className="text-xs text-muted-foreground tabular-nums">
+                    {elsewhereCount}
+                  </span>
+                ) : null}
+              </MenuItem>
+
+              <MenuItem onClick={handleOpenProjectDialog}>
+                <PlusIcon className="size-3.5" />
+                <span className="min-w-0 flex-1 truncate">New project</span>
+              </MenuItem>
+            </MenuGroup>
+          </MenuPopup>
+        </Menu>
       </div>
 
       {!onOpenCreateGoal ? (

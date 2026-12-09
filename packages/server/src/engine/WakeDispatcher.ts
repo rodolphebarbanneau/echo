@@ -275,7 +275,7 @@ export class WakeDispatcher {
         title:
           echoProjectId === null
             ? "Echo Home Orchestrator"
-            : `Echo Orchestrator — ${project?.name ?? echoProjectId}`,
+            : `Echo Orchestrator - ${project?.name ?? echoProjectId}`,
         provider: profile.provider,
         model: profile.model,
         ...(profile.effort === undefined ? {} : { effort: profile.effort }),

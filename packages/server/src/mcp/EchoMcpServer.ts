@@ -2,6 +2,7 @@ import {
   ECHO_MCP_TOOL_NAMES,
   type ActionId,
   type ActionOption,
+  type ActionRecommendation,
   type BoardId,
   type EchoMcpEffectResult,
   type EchoMcpToolName,
@@ -157,6 +158,22 @@ function sanitizeOrchestratorOptions(raw: unknown): Array<ActionOption> {
     });
   }
   return out;
+}
+
+function sanitizeActionRecommendation(raw: unknown): ActionRecommendation | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const obj = raw as Record<string, unknown>;
+  if (typeof obj.rationale !== "string") return null;
+  const optionId = typeof obj.optionId === "string" ? obj.optionId : undefined;
+  const suggestedRule =
+    typeof obj.suggestedRule === "string" && obj.suggestedRule.trim().length > 0
+      ? obj.suggestedRule.trim()
+      : undefined;
+  return {
+    ...(optionId === undefined ? {} : { optionId }),
+    rationale: obj.rationale,
+    ...(suggestedRule === undefined ? {} : { suggestedRule }),
+  };
 }
 
 export interface EchoMcpServerDeps {
@@ -586,7 +603,7 @@ export class EchoMcpServer {
           summary,
           options: sanitizeOrchestratorOptions(args.options),
           steps: Array.isArray(args.steps) ? args.steps : [],
-          recommendation: (args.recommendation as any) ?? null,
+          recommendation: sanitizeActionRecommendation(args.recommendation),
           evidence: [...evidenceBlocks],
           effect: null,
           status: "open",
@@ -623,7 +640,9 @@ export class EchoMcpServer {
             : existing.options,
           steps: Array.isArray(args.steps) ? args.steps : existing.steps,
           recommendation:
-            args.recommendation !== undefined ? (args.recommendation as any) : existing.recommendation,
+            args.recommendation === undefined
+              ? existing.recommendation
+              : sanitizeActionRecommendation(args.recommendation),
           evidence: mergedEvidence,
         });
         return { actionId: updated.id, status: updated.status };
@@ -1086,7 +1105,7 @@ export class EchoMcpServer {
         );
         if (!hasEntrypoint) {
           throw new Error(
-            `Widget files must include an entrypoint (${WIDGET_ENTRYPOINT_FILES.join(", ")}) exporting defineWidget({ read, render }) from "@echo/widget-sdk" — never raw HTML.`,
+            `Widget files must include an entrypoint (${WIDGET_ENTRYPOINT_FILES.join(", ")}) exporting defineWidget({ read, render }) from "@echo/widget-sdk", never raw HTML.`,
           );
         }
 
@@ -1711,7 +1730,7 @@ export const TOOL_INPUT_SCHEMAS: Record<EchoMcpToolName, McpJsonSchema> = {
       files: {
         type: "object",
         description:
-          "Map of relative filenames to UTF-8 contents. Must include 'widget.json' (WidgetManifest) and an entrypoint ('index.ts' exporting defineWidget({ read, render }) from '@echo/widget-sdk' — NEVER raw HTML).",
+          "Map of relative filenames to UTF-8 contents. Must include 'widget.json' (WidgetManifest) and an entrypoint ('index.ts' exporting defineWidget({ read, render }) from '@echo/widget-sdk', NEVER raw HTML).",
         additionalProperties: { type: "string" },
       },
       commitMessage: {

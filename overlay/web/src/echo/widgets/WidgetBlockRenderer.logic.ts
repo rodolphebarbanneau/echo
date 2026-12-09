@@ -1,4 +1,65 @@
-import type { WidgetAudioNode, WidgetAudioStation, WidgetTone } from "@echo/contracts";
+import type {
+  WidgetAudioNode,
+  WidgetAudioStation,
+  WidgetTone,
+  WidgetUiNode,
+} from "@echo/contracts";
+
+export interface KeyedItem<T> {
+  readonly key: string;
+  readonly item: T;
+}
+
+/**
+ * Assigns deterministic, unique React keys derived strictly from item content (never array index),
+ * disambiguating duplicate content keys with a `#2`, `#3`, ... suffix.
+ */
+export function assignStableKeys<T>(
+  items: ReadonlyArray<T>,
+  getBaseKey: (item: T) => string,
+): ReadonlyArray<KeyedItem<T>> {
+  const counts = new Map<string, number>();
+  return items.map((item) => {
+    const base = getBaseKey(item);
+    const seen = (counts.get(base) ?? 0) + 1;
+    counts.set(base, seen);
+    return {
+      key: seen === 1 ? base : `${base}#${seen}`,
+      item,
+    };
+  });
+}
+
+export function widgetNodeKeySignature(node: WidgetUiNode): string {
+  switch (node.type) {
+    case "stack":
+      return `stack:${node.direction}:${node.gap ?? "sm"}:${node.children.length}`;
+    case "stat":
+      return `stat:${node.label}`;
+    case "kv":
+      return `kv:${node.items[0]?.key ?? ""}:${node.items.length}`;
+    case "list":
+      return `list:${node.items[0]?.title ?? ""}:${node.items.length}`;
+    case "timeline":
+      return `timeline:${node.items[0]?.time ?? ""}:${node.items[0]?.title ?? ""}:${node.items.length}`;
+    case "progress":
+      return `progress:${node.label}`;
+    case "chart":
+      return `chart:${node.variant}:${node.unit ?? ""}:${node.values.length}`;
+    case "audio":
+      return `audio:${node.title}:${node.streamUrl}`;
+    case "badge":
+      return `badge:${node.label}:${node.tone}`;
+    case "alert":
+      return `alert:${node.tone}:${node.title}`;
+    case "empty":
+      return `empty:${node.message}`;
+    case "button":
+      return `button:${node.label}:${node.onPress.kind}`;
+    case "table":
+      return `table:${node.columns.join(",")}:${node.rows.length}`;
+  }
+}
 
 /**
  * Validates that a URL uses strictly `http:` or `https:`.

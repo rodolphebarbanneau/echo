@@ -1,6 +1,7 @@
 import type { WidgetAudioNode } from "@echo/contracts";
 import { describe, expect, it } from "vite-plus/test";
 import {
+  assignStableKeys,
   computeBarGeometry,
   formatChartValue,
   isSafeAudioUrl,
@@ -12,6 +13,7 @@ import {
   resolveAudioStations,
   statDeltaToneClass,
   statToneClass,
+  widgetNodeKeySignature,
 } from "./WidgetBlockRenderer.logic";
 import {
   extractCapabilityChips,
@@ -237,6 +239,30 @@ describe("WidgetBlockRenderer.logic", () => {
       expect(isValidWidgetSlug("-leading-dash")).toBe(false);
       expect(isValidWidgetSlug("Upper")).toBe(false);
       expect(isValidWidgetSlug("")).toBe(false);
+    });
+  });
+
+  describe("stable render key helpers", () => {
+    it("derives content-based keys and disambiguates duplicates without array indices", () => {
+      const keyed = assignStableKeys(
+        ["alpha", "beta", "alpha", "alpha"],
+        (value) => value,
+      );
+      expect(keyed.map((entry) => entry.key)).toEqual(["alpha", "beta", "alpha#2", "alpha#3"]);
+      expect(keyed.map((entry) => entry.item)).toEqual(["alpha", "beta", "alpha", "alpha"]);
+    });
+
+    it("produces distinct signatures for heterogeneous widget nodes", () => {
+      expect(
+        widgetNodeKeySignature({ type: "stat", label: "Latency", value: "42ms" }),
+      ).toBe("stat:Latency");
+      expect(
+        widgetNodeKeySignature({
+          type: "table",
+          columns: ["Name", "State"],
+          rows: [["API", "OK"]],
+        }),
+      ).toBe("table:Name,State:1");
     });
   });
 });

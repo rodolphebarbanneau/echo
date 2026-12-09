@@ -16,14 +16,17 @@ import {
   CircleIcon,
   HelpCircleIcon,
   Loader2Icon,
+  MessageCircleQuestionIcon,
   MessageSquareIcon,
   MicIcon,
   MicOffIcon,
+  PaperclipIcon,
   ShieldAlertIcon,
   XIcon,
 } from "lucide-react";
 import {
   useEffect,
+  useEffectEvent,
   useLayoutEffect,
   useRef,
   useState,
@@ -32,7 +35,16 @@ import {
 import { useEcho } from "../EchoProvider";
 import { EchoOrchestratorBody } from "../orchestrator/OrchestratorPanel";
 import { useOrchestratorPanelStore } from "../stores/orchestratorPanelStore";
-import { ChatMarkdown, Kbd, SharedTooltipTrigger, cn, toastManager } from "../t3";
+import {
+  Button,
+  ComposerControl,
+  Kbd,
+  SharedTooltipTrigger,
+  Spinner,
+  cn,
+  toastManager,
+} from "../t3";
+import type { OrbitActionSession } from "./OrbitActionStage";
 import type {
   OrbitActionModel,
   OrbitCheckModel,
@@ -139,10 +151,10 @@ function formatSuggestionDue(
   if (diffDays === 0) return { label: "Due today", overdue: false };
   if (diffDays === 1) return { label: "Due tomorrow", overdue: false };
   if (diffDays <= 6) {
-    const weekday = dueDate.toLocaleDateString("en-US", { weekday: "long", timeZone: "UTC" });
+    const weekday = dueDate.toLocaleDateString(undefined, { weekday: "long", timeZone: "UTC" });
     return { label: `Due ${weekday}`, overdue: false };
   }
-  const shortDate = dueDate.toLocaleDateString("en-US", {
+  const shortDate = dueDate.toLocaleDateString(undefined, {
     month: "short",
     day: "numeric",
     timeZone: "UTC",
@@ -164,23 +176,18 @@ function formatThreadStatusShort(thread: OrbitThreadModel): string {
   }
 }
 
-export interface OrbitExplainPrompt {
-  readonly id: number;
-  readonly actionId: ActionId;
-  readonly question: string;
-}
-
 export interface OrbitComposerProps {
   readonly level: OrbitLevel;
   readonly face: OrbitFace;
   readonly metrics: OrbitMetrics;
   readonly activeProject: OrbitProjectModel | null;
   readonly activeAction: Action | null;
+  readonly actionSession?: OrbitActionSession | null | undefined;
+  readonly background?: boolean | undefined;
   readonly sheetOpen: boolean;
   readonly onSheetOpenChange: (open: boolean) => void;
   readonly actionAskMode: boolean;
   readonly onActionAskModeChange: (ask: boolean) => void;
-  readonly explainPrompt?: OrbitExplainPrompt | null | undefined;
   readonly focusedAction: OrbitActionModel | null;
   readonly focusedCheck: OrbitCheckModel | null;
   readonly focusedThread: OrbitThreadModel | null;
@@ -194,7 +201,6 @@ interface ExchangeCaption {
   readonly query: string;
   readonly reply: string | null;
   readonly sending: boolean;
-  readonly isActionAnswer: boolean;
 }
 
 const SPACE_SKIP_TARGET_SELECTOR =
@@ -203,9 +209,13 @@ const SPACE_SKIP_TARGET_SELECTOR =
 const SPACE_ACTIVE_OVERLAY_SELECTOR =
   '[data-app-modal], [role="dialog"], [data-slot="popover-popup"]:not([data-closed]):not([hidden]), [data-slot="menu-popup"]:not([data-closed]):not([hidden])';
 
-function syncTextareaHeight(el: HTMLTextAreaElement | null, expanded: boolean): void {
+function syncTextareaHeight(
+  el: HTMLTextAreaElement | null,
+  expanded: boolean,
+  text: string,
+): void {
   if (!el) return;
-  if (!expanded) {
+  if (!expanded || text.length === 0) {
     el.style.height = "";
     return;
   }
@@ -226,8 +236,8 @@ function syncTextareaHeight(el: HTMLTextAreaElement | null, expanded: boolean): 
  * - Rests as a compact 1-line frosted pill; expands smoothly upward on focus or text entry.
  * - On Home / Cluster / Project / Goal / Loose: talks directly to Echo's live Orchestrator
  *   and mounts the full `<EchoOrchestratorBody />` inside the rising `.ob-sheet` (`C`).
- * - On Action Stage (open/snoozed): switches into Answer / Ask about it first (`A`) wired to
- *   `actionsResolve` and `actionsAskFirst`, plus `Explain` (`X`) into a dismissible caption card.
+ * - On open Action Stage: switches into Answer / Ask first (`A`) wired to `actionsResolve`
+ *   and inline `<AskFirst />` side-chat below Evidence.
  * - Supports push-to-talk via Mic button or holding `Space` when no input/control/overlay is active.
  */
 export function OrbitComposer({
@@ -236,11 +246,12 @@ export function OrbitComposer({
   metrics,
   activeProject,
   activeAction,
+  actionSession = null,
+  background = false,
   sheetOpen,
   onSheetOpenChange,
   actionAskMode,
   onActionAskModeChange,
-  explainPrompt,
   focusedAction,
   focusedCheck,
   focusedThread,
@@ -250,24 +261,40 @@ export function OrbitComposer({
   onActionResolved,
 }: OrbitComposerProps) {
   const { state, mutate } = useEcho();
+  const draftPrompt = useOrchestratorPanelStore((s) => s.draftPrompt);
   const prefillPrompt = useOrchestratorPanelStore((s) => s.prefillPrompt);
 
-  const [draft, setDraft] = useState("");
+  const actionScopeId = activeAction?.id ?? null;
+  const captionScopeKey = `${level}\0${activeAction?.id ?? ""}\0${activeProject?.id ?? ""}`;
+
+  const [draftEntry, setDraftEntry] = useState<{
+    readonly actionId: ActionId | null;
+    readonly text: string;
+  }>({ actionId: actionScopeId, text: "" });
   const [focused, setFocused] = useState(false);
   const [sending, setSending] = useState(false);
   const [listening, setListening] = useState(false);
-  const [caption, setCaption] = useState<ExchangeCaption | null>(null);
+  const [captionEntry, setCaptionEntry] = useState<{
+    readonly scopeKey: string;
+    readonly value: ExchangeCaption;
+  } | null>(null);
+
+  const draft = draftEntry.actionId === actionScopeId ? draftEntry.text : "";
+  const setDraft = (text: string) => {
+    setDraftEntry({ actionId: actionScopeId, text });
+  };
+  const caption =
+    captionEntry !== null && captionEntry.scopeKey === captionScopeKey ? captionEntry.value : null;
+  const setCaption = (value: ExchangeCaption | null, scopeKey: string = captionScopeKey) => {
+    setCaptionEntry(value === null ? null : { scopeKey, value });
+  };
 
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
   const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
   const handledFocusNonceRef = useRef(focusInputNonce);
-  const handledExplainIdRef = useRef<number | null>(explainPrompt?.id ?? null);
-  const askRequestIdRef = useRef(0);
 
   const isActionLevel =
-    level === "action" &&
-    activeAction !== null &&
-    (activeAction.status === "open" || activeAction.status === "snoozed");
+    level === "action" && activeAction !== null && activeAction.status === "open";
   const showSheet = sheetOpen && !isActionLevel;
 
   const scopeProjectId: EchoProjectId | null =
@@ -275,7 +302,19 @@ export function OrbitComposer({
       ? (activeProject.id as EchoProjectId)
       : (activeAction?.echoProjectId ?? null);
 
-  const isExpanded = focused || draft.trim().length > 0 || listening;
+  const attachedNote = isActionLevel ? (actionSession?.attachedNote ?? null) : null;
+  const isAskLoading = isActionLevel && actionAskMode && Boolean(actionSession?.sideChat.loading);
+  const isExpanded = focused || draft.trim().length > 0 || listening || attachedNote !== null;
+
+  // Open the rising Orchestrator sheet when a custom widget prefilled a prompt while Orbit is active
+  const openSheetForDraftPrompt = useEffectEvent(() => {
+    onSheetOpenChange(true);
+  });
+
+  useEffect(() => {
+    if (background || !draftPrompt || isActionLevel || sheetOpen) return;
+    openSheetForDraftPrompt();
+  }, [background, draftPrompt, isActionLevel, sheetOpen]);
 
   // Focus textarea (or live ChatView composer when sheet is open) when parent requests focus (`/` or `A` or `R`)
   useEffect(() => {
@@ -292,20 +331,9 @@ export function OrbitComposer({
     }
   }, [focusInputNonce, showSheet]);
 
-  // Reset transient caption & cancel stale ask-first responses when switching levels or active entities
-  useEffect(() => {
-    askRequestIdRef.current += 1;
-    setCaption(null);
-  }, [level, activeAction?.id, activeProject?.id]);
-
-  // Clear draft whenever switching between Actions so an old answer never bleeds into the next Action
-  useEffect(() => {
-    setDraft("");
-  }, [activeAction?.id]);
-
   // Sync textarea auto-grow height smoothly when expanded (JS fallback when CSS field-sizing is absent)
   useLayoutEffect(() => {
-    syncTextareaHeight(inputRef.current, isExpanded);
+    syncTextareaHeight(inputRef.current, isExpanded, draft);
   }, [draft, isExpanded]);
 
   // Clean up speech recognition on unmount
@@ -319,73 +347,6 @@ export function OrbitComposer({
       recognitionRef.current = null;
     };
   }, []);
-
-  const dismissCaption = () => {
-    askRequestIdRef.current += 1;
-    setCaption(null);
-    setSending(false);
-  };
-
-  const runActionAskFirst = async (
-    actionId: ActionId,
-    question: string,
-    restoreDraftOnError: boolean,
-  ) => {
-    askRequestIdRef.current += 1;
-    const reqId = askRequestIdRef.current;
-    setSending(true);
-    setCaption({
-      query: question,
-      reply: null,
-      sending: true,
-      isActionAnswer: true,
-    });
-    try {
-      const res = await mutate<{
-        readonly answer?: string | undefined;
-        readonly reply?: string | undefined;
-      }>(ECHO_RPC_METHODS.actionsAskFirst, {
-        actionId,
-        question,
-      });
-      if (askRequestIdRef.current !== reqId) return;
-      const replyText =
-        res?.answer ??
-        res?.reply ??
-        "No additional details available from this thread yet.";
-      setCaption({
-        query: question,
-        reply: replyText,
-        sending: false,
-        isActionAnswer: true,
-      });
-    } catch (err) {
-      if (askRequestIdRef.current !== reqId) return;
-      setCaption(null);
-      if (restoreDraftOnError) {
-        setDraft(question);
-      }
-      toastManager.add({
-        title: "Could not ask about this Action",
-        description: err instanceof Error ? err.message : String(err),
-        type: "error",
-      });
-    } finally {
-      if (askRequestIdRef.current === reqId) {
-        setSending(false);
-      }
-    }
-  };
-
-  // Trigger Explain [X] immediately via actionsAskFirst into the dismissible caption card
-  const runExplainRef = useRef(runActionAskFirst);
-  runExplainRef.current = runActionAskFirst;
-  useEffect(() => {
-    if (!explainPrompt) return;
-    if (handledExplainIdRef.current === explainPrompt.id) return;
-    handledExplainIdRef.current = explainPrompt.id;
-    void runExplainRef.current(explainPrompt.actionId, explainPrompt.question, false);
-  }, [explainPrompt]);
 
   const startVoice = () => {
     if (listening) return;
@@ -447,81 +408,82 @@ export function OrbitComposer({
     setListening(false);
   };
 
-  // Ref-backed Spacebar hold-to-talk listener (stable mount/unmount, skips interactive controls & overlays)
-  const voiceKeyStateRef = useRef({
-    listening,
-    showSheet,
-    startVoice,
-    stopVoice,
+  // Spacebar hold-to-talk listener (stable mount/unmount, skips interactive controls & overlays)
+  const onSpaceKeyDown = useEffectEvent((event: globalThis.KeyboardEvent) => {
+    if (event.defaultPrevented || event.isComposing) return;
+    if (event.code !== "Space" || event.repeat) return;
+    if (event.metaKey || event.ctrlKey || event.altKey) return;
+    if (showSheet) return;
+    if (
+      typeof document !== "undefined" &&
+      document.querySelector(SPACE_ACTIVE_OVERLAY_SELECTOR) !== null
+    ) {
+      return;
+    }
+    const target = event.target instanceof Element ? event.target : null;
+    if (
+      target &&
+      ((target instanceof HTMLElement && target.isContentEditable) ||
+        target.matches(SPACE_SKIP_TARGET_SELECTOR) ||
+        target.closest(SPACE_SKIP_TARGET_SELECTOR) !== null)
+    ) {
+      return;
+    }
+    event.preventDefault();
+    startVoice();
   });
-  voiceKeyStateRef.current = {
-    listening,
-    showSheet,
-    startVoice,
-    stopVoice,
-  };
+
+  const onSpaceKeyUp = useEffectEvent((event: globalThis.KeyboardEvent) => {
+    if (event.code !== "Space") return;
+    if (listening) {
+      event.preventDefault();
+      stopVoice();
+      inputRef.current?.focus();
+    }
+  });
 
   useEffect(() => {
-    const onKeyDown = (event: globalThis.KeyboardEvent) => {
-      if (event.defaultPrevented || event.isComposing) return;
-      if (event.code !== "Space" || event.repeat) return;
-      if (event.metaKey || event.ctrlKey || event.altKey) return;
-      if (voiceKeyStateRef.current.showSheet) return;
-      if (
-        typeof document !== "undefined" &&
-        document.querySelector(SPACE_ACTIVE_OVERLAY_SELECTOR) !== null
-      ) {
-        return;
-      }
-      const target = event.target instanceof Element ? event.target : null;
-      if (
-        target &&
-        ((target instanceof HTMLElement && target.isContentEditable) ||
-          target.matches(SPACE_SKIP_TARGET_SELECTOR) ||
-          target.closest(SPACE_SKIP_TARGET_SELECTOR) !== null)
-      ) {
-        return;
-      }
-      event.preventDefault();
-      voiceKeyStateRef.current.startVoice();
-    };
-
-    const onKeyUp = (event: globalThis.KeyboardEvent) => {
-      if (event.code !== "Space") return;
-      if (voiceKeyStateRef.current.listening) {
-        event.preventDefault();
-        voiceKeyStateRef.current.stopVoice();
-        inputRef.current?.focus();
-      }
-    };
-
-    window.addEventListener("keydown", onKeyDown);
-    window.addEventListener("keyup", onKeyUp);
+    window.addEventListener("keydown", onSpaceKeyDown);
+    window.addEventListener("keyup", onSpaceKeyUp);
     return () => {
-      window.removeEventListener("keydown", onKeyDown);
-      window.removeEventListener("keyup", onKeyUp);
+      window.removeEventListener("keydown", onSpaceKeyDown);
+      window.removeEventListener("keyup", onSpaceKeyUp);
     };
   }, []);
 
   const handleSubmit = async () => {
     const text = draft.trim();
-    if (!text || sending) return;
+    if (!text || sending || isAskLoading) return;
 
     if (isActionLevel && activeAction) {
       if (actionAskMode) {
+        if (!actionSession) return;
         setDraft("");
-        await runActionAskFirst(activeAction.id, text, true);
+        actionSession.scrollAskIntoView();
+        const ok = await actionSession.sideChat.submitQuestion(text);
+        if (!ok) {
+          setDraft(text);
+        }
         return;
       }
 
+      const ruleCheck = actionSession?.validateRuleSelection(activeAction) ?? { ok: true, text: "" };
+      if (!ruleCheck.ok) return;
+
       const targetAction = activeAction;
+      const sideChatNote = actionSession?.attachedNote ?? null;
       setSending(true);
       setDraft("");
       try {
         await mutate<Action>(ECHO_RPC_METHODS.actionsResolve, {
           actionId: targetAction.id,
-          resolution: { note: text },
+          resolution: {
+            note: text,
+            ...(sideChatNote ? { sideChatNote } : {}),
+          },
+          ...(ruleCheck.text ? { saveRuleText: ruleCheck.text } : {}),
         });
+        actionSession?.resetAfterResolve();
         const toastId = toastManager.add({
           title: "Answer sent",
           description: targetAction.ask,
@@ -567,7 +529,7 @@ export function OrbitComposer({
 
     // General Orbit orchestrator send
     setSending(true);
-    setCaption({ query: text, reply: null, sending: true, isActionAnswer: false });
+    setCaption({ query: text, reply: null, sending: true });
     setDraft("");
     try {
       await mutate(ECHO_RPC_METHODS.orchestratorSend, {
@@ -653,9 +615,9 @@ export function OrbitComposer({
                 </span>
                 <SharedTooltipTrigger
                   render={
-                    <button
-                      type="button"
-                      className="ob-sh-close"
+                    <Button
+                      variant="ghost-muted"
+                      size="icon-sm"
                       aria-label="Close the conversation"
                       onClick={() => onSheetOpenChange(false)}
                     />
@@ -679,60 +641,20 @@ export function OrbitComposer({
                 />
               </div>
             </section>
-          ) : caption ? (
-            caption.isActionAnswer ? (
-              <div
-                className="ob-cap ob-cap-card w-full items-stretch text-left"
-                role="region"
-                aria-label="Action explanation"
-                data-orbit-caption=""
-                style={{ cursor: "default" }}
-              >
-                <div className="ob-cap-head">
-                  <p className="q min-w-0 flex-1 truncate text-left">{caption.query}</p>
-                  <button
-                    type="button"
-                    aria-label="Dismiss answer"
-                    onClick={dismissCaption}
-                    className="inline-flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
-                  >
-                    <XIcon className="size-3.5" />
-                  </button>
-                </div>
-                {caption.sending ? (
-                  <p className="ob-cap-body shimmer text-left text-sm">
-                    Looking at what this thread knows…
-                  </p>
-                ) : (
-                  <div
-                    className="ob-cap-body text-left text-sm [&_p]:mb-2 [&_p]:[text-wrap:pretty] [&_p:last-child]:mb-0"
-                    style={{
-                      maxHeight: "36vh",
-                      overflowY: "auto",
-                      textAlign: "left",
-                      userSelect: "text",
-                      WebkitUserSelect: "text",
-                    }}
-                  >
-                    <ChatMarkdown text={caption.reply ?? ""} cwd={undefined} />
-                  </div>
-                )}
-              </div>
-            ) : (
-              <button
-                type="button"
-                className="ob-cap tap"
-                onClick={() => onSheetOpenChange(true)}
-              >
-                <span className="ob-cap-hint">
-                  Open the conversation <Kbd>C</Kbd>
-                </span>
-                <p className="q">{caption.query}</p>
-                <p className={cn("a", caption.sending && "shimmer")}>
-                  {caption.sending ? "Looking at what your projects know…" : caption.reply}
-                </p>
-              </button>
-            )
+          ) : caption && !isActionLevel ? (
+            <button
+              type="button"
+              className="ob-cap tap"
+              onClick={() => onSheetOpenChange(true)}
+            >
+              <span className="ob-cap-hint">
+                Open the conversation <Kbd>C</Kbd>
+              </span>
+              <p className="q">{caption.query}</p>
+              <p className={cn("a", caption.sending && "shimmer")}>
+                {caption.sending ? "Looking at what your projects know…" : caption.reply}
+              </p>
+            </button>
           ) : showSuggestionBar ? (
             focusedAction ? (
               (() => {
@@ -836,6 +758,21 @@ export function OrbitComposer({
               }
             }}
           >
+            {attachedNote && actionSession ? (
+              <div className="mx-2.5 mt-2 flex items-center gap-2 rounded-lg border border-primary/25 bg-primary/[0.06] px-2.5 py-1 text-xs text-foreground">
+                <PaperclipIcon className="size-3 shrink-0 text-primary" />
+                <span className="min-w-0 flex-1 truncate">{attachedNote}</span>
+                <Button
+                  variant="ghost-muted"
+                  size="icon-micro"
+                  aria-label="Remove attached side-chat note"
+                  onClick={() => actionSession.sideChat.clearAttached()}
+                >
+                  <XIcon className="size-3" />
+                </Button>
+              </div>
+            ) : null}
+
             <textarea
               ref={inputRef}
               rows={1}
@@ -846,7 +783,7 @@ export function OrbitComposer({
               onBlur={() => setFocused(false)}
               onChange={(e) => {
                 setDraft(e.target.value);
-                syncTextareaHeight(e.currentTarget, true);
+                syncTextareaHeight(e.currentTarget, true, e.target.value);
               }}
               onKeyDown={handleKeyDown}
               className="ob-voice-input"
@@ -882,12 +819,21 @@ export function OrbitComposer({
               {isActionLevel ? (
                 <SharedTooltipTrigger
                   render={
-                    <button
-                      type="button"
-                      className={cn("ob-askb", actionAskMode && "on")}
+                    <ComposerControl
+                      size="xs"
                       aria-pressed={actionAskMode}
+                      data-action-composer-mode={actionAskMode ? "ask" : "answer"}
+                      className={cn(
+                        "rounded-full px-2.5",
+                        actionAskMode &&
+                          "bg-primary/15 text-primary hover:bg-primary/20 dark:text-primary",
+                      )}
                       onClick={() => {
-                        onActionAskModeChange(!actionAskMode);
+                        const next = !actionAskMode;
+                        onActionAskModeChange(next);
+                        if (next) {
+                          actionSession?.scrollAskIntoView();
+                        }
                         inputRef.current?.focus();
                       }}
                     />
@@ -900,8 +846,9 @@ export function OrbitComposer({
                   }
                   side="top"
                 >
-                  <MessageSquareIcon className="size-3.5" />
-                  <span>Ask about it</span>
+                  <MessageCircleQuestionIcon className="size-3.5" />
+                  <span>Ask first</span>
+                  <Kbd variant="outline">A</Kbd>
                 </SharedTooltipTrigger>
               ) : (
                 <SharedTooltipTrigger
@@ -929,12 +876,16 @@ export function OrbitComposer({
 
               <button
                 type="button"
-                className="ob-send-btn"
-                aria-label="Send"
-                disabled={!draft.trim() || sending}
+                className="ob-send-btn bg-message-action text-message-action-foreground hover:bg-message-action-hover disabled:bg-foreground/12 disabled:text-muted-foreground"
+                aria-label={isActionLevel && actionAskMode ? "Ask question" : "Send"}
+                disabled={!draft.trim() || sending || isAskLoading}
                 onClick={() => void handleSubmit()}
               >
-                <ArrowUpIcon className="size-3.5" />
+                {isAskLoading ? (
+                  <Spinner className="size-3.5" />
+                ) : (
+                  <ArrowUpIcon className="size-3.5" />
+                )}
               </button>
             </div>
           </div>

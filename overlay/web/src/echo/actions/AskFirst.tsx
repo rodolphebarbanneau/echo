@@ -1,71 +1,77 @@
 import { ECHO_RPC_METHODS, type ActionId, type ThreadId } from "@echo/contracts";
-import {
-  CheckIcon,
-  MessageCircleQuestionIcon,
-  PaperclipIcon,
-  SendIcon,
-} from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { CheckIcon, MessageCircleQuestionIcon, PaperclipIcon } from "lucide-react";
+import { useEffect, useRef, useState, type Ref } from "react";
 import { useEcho } from "../EchoProvider";
-import { EchoMark } from "../components/EchoBrand";
-import {
-  Button,
-  ChatMarkdown,
-  ScrollArea,
-  Sheet,
-  SheetDescription,
-  SheetHeader,
-  SheetPopup,
-  SheetTitle,
-  Textarea,
-  cn,
-  toastManager,
-} from "../t3";
+import { Button, ChatMarkdown, Spinner, cn, toastManager } from "../t3";
 
-interface SideChatExchange {
+export interface SideChatExchange {
   readonly id: string;
   readonly question: string;
   readonly answer: string;
 }
 
-interface SideChatSession {
+export interface SideChatSession {
   readonly history: ReadonlyArray<SideChatExchange>;
   readonly sideChatThreadId: ThreadId | null;
   readonly attachedId: string | null;
 }
 
-// Preserves side-chat conversation & thread reference per Action across back/forward navigation.
+// Preserves side-chat conversation & thread reference per Action across back/forward navigation
+// and between Overview (Orbit) and Dashboard Action views.
 const sideChatSessions = new Map<ActionId, SideChatSession>();
 
-const SUGGESTED_QUESTIONS: ReadonlyArray<string> = [
+export const ACTION_SUGGESTED_QUESTIONS: ReadonlyArray<string> = [
   "Why do you recommend this?",
   "What happens if I snooze or decline?",
   "What files or side effects does this touch?",
 ];
 
-/**
- * Ask-first slide-over side drawer on an Action.
- * Lets the developer question what the thread knows without committing a resolution,
- * and optionally attach (or detach) any reply back to their answer composer as `sideChatNote`.
- */
-export function AskFirst({
+export function appendActionSideChatExchange(
+  actionId: ActionId,
+  question: string,
+  answer: string,
+  sideChatThreadId?: ThreadId | null | undefined,
+): SideChatSession {
+  const existing = sideChatSessions.get(actionId);
+  const nextIndex = (existing?.history.length ?? 0) + 1;
+  const nextSession: SideChatSession = {
+    history: [
+      ...(existing?.history ?? []),
+      { id: `side-chat-${actionId}-${nextIndex}`, question, answer },
+    ],
+    sideChatThreadId: sideChatThreadId ?? existing?.sideChatThreadId ?? null,
+    attachedId: existing?.attachedId ?? null,
+  };
+  sideChatSessions.set(actionId, nextSession);
+  return nextSession;
+}
+
+export function getActionSideChatSession(actionId: ActionId): SideChatSession | undefined {
+  return sideChatSessions.get(actionId);
+}
+
+export interface ActionSideChatController {
+  readonly history: ReadonlyArray<SideChatExchange>;
+  readonly pendingQuestion: string | null;
+  readonly loading: boolean;
+  readonly remainingSuggestions: ReadonlyArray<string>;
+  readonly submitQuestion: (raw: string) => Promise<boolean>;
+  readonly isExchangeAttached: (item: SideChatExchange) => boolean;
+  readonly toggleAttach: (item: SideChatExchange) => void;
+  readonly clearAttached: () => void;
+}
+
+export function useActionSideChat({
   actionId,
-  actionAsk,
-  open,
-  onOpenChange,
   attachedNote,
   onAttachNote,
 }: {
-  readonly actionId: ActionId;
-  readonly actionAsk?: string | undefined;
-  readonly open: boolean;
-  readonly onOpenChange: (open: boolean) => void;
+  readonly actionId: ActionId | null;
   readonly attachedNote?: string | null | undefined;
   readonly onAttachNote?: ((note: string | null) => void) | undefined;
-}) {
+}): ActionSideChatController {
   const { mutate } = useEcho();
-  const initialSession = sideChatSessions.get(actionId);
-  const [question, setQuestion] = useState("");
+  const initialSession = actionId ? sideChatSessions.get(actionId) : undefined;
   const [pendingQuestion, setPendingQuestion] = useState<string | null>(null);
   const [history, setHistory] = useState<ReadonlyArray<SideChatExchange>>(
     () => initialSession?.history ?? [],
@@ -76,13 +82,12 @@ export function AskFirst({
   const [attachedId, setAttachedId] = useState<string | null>(
     () => initialSession?.attachedId ?? null,
   );
-  const bottomRef = useRef<HTMLDivElement>(null);
-  const textareaRef = useRef<HTMLTextAreaElement>(null);
   const nextExchangeIdRef = useRef(initialSession?.history.length ?? 0);
 
   const loading = pendingQuestion !== null;
 
   const persistSession = (next: SideChatSession) => {
+    if (!actionId) return;
     sideChatSessions.set(actionId, next);
   };
 
@@ -90,25 +95,11 @@ export function AskFirst({
   if (pendingQuestion) {
     askedSet.add(pendingQuestion);
   }
-  const remainingSuggestions = SUGGESTED_QUESTIONS.filter((chip) => !askedSet.has(chip));
+  const remainingSuggestions = ACTION_SUGGESTED_QUESTIONS.filter((chip) => !askedSet.has(chip));
 
-  useEffect(() => {
-    if (!open || (history.length === 0 && pendingQuestion === null)) return;
-    bottomRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
-  }, [open, history.length, pendingQuestion]);
-
-  useEffect(() => {
-    if (!open) return;
-    const raf = window.requestAnimationFrame(() => {
-      textareaRef.current?.focus();
-    });
-    return () => window.cancelAnimationFrame(raf);
-  }, [open]);
-
-  const submitQuestion = async (raw: string) => {
+  const submitQuestion = async (raw: string): Promise<boolean> => {
     const trimmed = raw.trim();
-    if (!trimmed || loading) return;
-    setQuestion("");
+    if (!actionId || !trimmed || loading) return false;
     setPendingQuestion(trimmed);
     try {
       const res = await mutate<{
@@ -131,13 +122,14 @@ export function AskFirst({
         });
         return nextHistory;
       });
+      return true;
     } catch (err) {
-      setQuestion(trimmed);
       toastManager.add({
         title: "Couldn't get an answer",
         description: err instanceof Error ? err.message : String(err),
         type: "error",
       });
+      return false;
     } finally {
       setPendingQuestion(null);
     }
@@ -151,7 +143,7 @@ export function AskFirst({
     return attachedId === item.id;
   };
 
-  const handleToggleAttach = (item: SideChatExchange) => {
+  const toggleAttach = (item: SideChatExchange) => {
     const currentlyAttached = isExchangeAttached(item);
     if (currentlyAttached) {
       onAttachNote?.(null);
@@ -173,152 +165,162 @@ export function AskFirst({
     });
   };
 
+  const clearAttached = () => {
+    onAttachNote?.(null);
+    setAttachedId(null);
+    persistSession({ history, sideChatThreadId, attachedId: null });
+  };
+
+  return {
+    history,
+    pendingQuestion,
+    loading,
+    remainingSuggestions,
+    submitQuestion,
+    isExchangeAttached,
+    toggleAttach,
+    clearAttached,
+  };
+}
+
+/**
+ * Inline "Before you answer" side-chat thread rendered directly below an Action's content.
+ * Questions what the thread knows without committing a resolution or overlapping the Orchestrator
+ * panel, and lets the user attach (or detach) any reply back into their Action answer composer.
+ */
+export function AskFirst({
+  sideChat,
+  highlighted = false,
+  canAttach = true,
+  scrollMarginBottom,
+  sectionRef,
+}: {
+  readonly sideChat: ActionSideChatController;
+  readonly highlighted?: boolean | undefined;
+  readonly canAttach?: boolean | undefined;
+  readonly scrollMarginBottom?: number | undefined;
+  readonly sectionRef?: Ref<HTMLElement | null> | undefined;
+}) {
+  const bottomRef = useRef<HTMLDivElement>(null);
+  const scrollSignal = `${sideChat.history.length}:${sideChat.pendingQuestion ?? ""}`;
+  const prevScrollSignalRef = useRef(scrollSignal);
+
+  useEffect(() => {
+    if (prevScrollSignalRef.current === scrollSignal) return;
+    prevScrollSignalRef.current = scrollSignal;
+    const raf = window.requestAnimationFrame(() => {
+      bottomRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [scrollSignal]);
+
+  const scrollMarginStyle = scrollMarginBottom
+    ? { scrollMarginBottom: `${scrollMarginBottom}px` }
+    : undefined;
+
   return (
-    <Sheet open={open} onOpenChange={onOpenChange}>
-      <SheetPopup side="right" className="z-[60] flex w-full max-w-md flex-col p-0">
-        <SheetHeader className="shrink-0 border-b border-border px-5 py-4 pr-12">
-          <SheetTitle className="flex items-center gap-2 text-base font-semibold">
-            <MessageCircleQuestionIcon className="size-4 shrink-0 text-primary" />
-            <span>Ask before answering</span>
-          </SheetTitle>
-          <SheetDescription className="text-xs leading-relaxed">
-            Side chat — the worker thread keeps waiting and sees nothing here unless you attach it.
-          </SheetDescription>
-          {actionAsk ? (
-            <div className="mt-1.5 truncate rounded-md border border-border bg-muted px-2.5 py-1 text-xs text-muted-foreground">
-              {actionAsk}
-            </div>
-          ) : null}
-        </SheetHeader>
+    <section
+      ref={sectionRef}
+      data-action-side-chat=""
+      aria-label="Before you answer"
+      style={scrollMarginStyle}
+      className="mt-9 border-t border-border pt-6"
+    >
+      <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
+        <h2 className="flex items-center gap-2 text-sm font-semibold text-foreground">
+          <MessageCircleQuestionIcon
+            className={cn(
+              "size-4 shrink-0 transition-colors",
+              highlighted ? "text-primary" : "text-muted-foreground",
+            )}
+          />
+          <span>Before you answer</span>
+        </h2>
+        <p className="text-xs text-muted-foreground">
+          Side chat. The thread keeps waiting unless you attach a reply.
+        </p>
+      </div>
 
-        <ScrollArea
-          scrollFade
-          focusRing={false}
-          viewportTabIndex={-1}
-          className="min-h-0 flex-1"
-        >
-          <div className="space-y-4 px-5 py-4">
-            {history.length === 0 && !loading ? (
-              <p className="py-1 text-xs leading-relaxed text-muted-foreground">
-                Ask a clarifying question about the diff, checks, or trade-offs before answering.
-              </p>
-            ) : null}
-
-            {history.map((item) => {
-              const isAttached = isExchangeAttached(item);
-              return (
-                <div key={item.id} className="space-y-3">
-                  {/* Right-aligned user bubble (native T3 bg-message token) */}
-                  <div className="flex justify-end">
-                    <div className="max-w-[85%] rounded-2xl bg-message px-3.5 py-2 text-sm whitespace-pre-wrap text-message-foreground">
-                      {item.question}
-                    </div>
-                  </div>
-
-                  {/* Left-aligned Echo reply */}
-                  <div className="space-y-2">
-                    <div className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
-                      <EchoMark size={13} />
-                      <span>Echo</span>
-                    </div>
-                    <div className="rounded-xl border border-border bg-card px-3.5 py-2.5 text-sm">
-                      <ChatMarkdown text={item.answer} cwd={undefined} />
-                    </div>
-                    {onAttachNote ? (
-                      <div className="flex items-center gap-1">
-                        <Button
-                          variant={isAttached ? "secondary" : "ghost-muted"}
-                          size="xs"
-                          aria-pressed={isAttached}
-                          onClick={() => handleToggleAttach(item)}
-                        >
-                          {isAttached ? (
-                            <>
-                              <CheckIcon className="size-3.5 text-success" />
-                              <span>Added to your answer</span>
-                            </>
-                          ) : (
-                            <>
-                              <PaperclipIcon className="size-3.5" />
-                              <span>Add to my answer</span>
-                            </>
-                          )}
-                        </Button>
-                      </div>
-                    ) : null}
-                  </div>
-                </div>
-              );
-            })}
-
-            {pendingQuestion ? (
-              <div className="space-y-3">
+      {sideChat.history.length > 0 || sideChat.pendingQuestion ? (
+        <div className="mt-4 space-y-4">
+          {sideChat.history.map((item) => {
+            const isAttached = sideChat.isExchangeAttached(item);
+            return (
+              <div key={item.id} className="space-y-3">
+                {/* Right-aligned user bubble (native T3 bg-message token) */}
                 <div className="flex justify-end">
                   <div className="max-w-[85%] rounded-2xl bg-message px-3.5 py-2 text-sm whitespace-pre-wrap text-message-foreground">
-                    {pendingQuestion}
+                    {item.question}
                   </div>
                 </div>
-                <div className="flex items-center gap-2 text-xs text-muted-foreground">
-                  <EchoMark size={14} working />
-                  <span>Looking at what the thread knows...</span>
+
+                {/* Left-aligned inline thread reply */}
+                <div className="max-w-[680px] rounded-xl border border-border bg-card px-3.5 py-2.5 text-sm">
+                  <ChatMarkdown text={item.answer} cwd={undefined} />
+                  {canAttach ? (
+                    <div className="mt-2 -mb-1 -ml-2 flex flex-wrap items-center gap-1">
+                      <Button
+                        variant={isAttached ? "secondary" : "ghost-muted"}
+                        size="xs"
+                        aria-pressed={isAttached}
+                        onClick={() => sideChat.toggleAttach(item)}
+                      >
+                        {isAttached ? (
+                          <>
+                            <CheckIcon className="size-3.5 text-success" />
+                            <span>Added to your answer</span>
+                          </>
+                        ) : (
+                          <>
+                            <PaperclipIcon className="size-3.5" />
+                            <span>Add to my answer</span>
+                          </>
+                        )}
+                      </Button>
+                    </div>
+                  ) : null}
                 </div>
               </div>
-            ) : null}
+            );
+          })}
 
-            {remainingSuggestions.length > 0 && !loading ? (
-              <div className="flex flex-wrap gap-1.5 pt-1">
-                {remainingSuggestions.map((chip) => (
-                  <button
-                    key={chip}
-                    type="button"
-                    onClick={() => void submitQuestion(chip)}
-                    className="cursor-pointer rounded-full border border-border bg-card px-3 py-1.5 text-left text-xs text-foreground transition-colors hover:border-input hover:bg-accent"
-                  >
-                    {chip}
-                  </button>
-                ))}
+          {sideChat.pendingQuestion ? (
+            <div className="space-y-3">
+              <div className="flex justify-end">
+                <div className="max-w-[85%] rounded-2xl bg-message px-3.5 py-2 text-sm whitespace-pre-wrap text-message-foreground">
+                  {sideChat.pendingQuestion}
+                </div>
               </div>
-            ) : null}
+              <div className="flex items-center gap-2 text-xs text-muted-foreground">
+                <Spinner className="size-3.5 shrink-0" />
+                <span>Looking at what the thread knows…</span>
+              </div>
+            </div>
+          ) : null}
+        </div>
+      ) : null}
 
-            <div ref={bottomRef} />
-          </div>
-        </ScrollArea>
-
-        <form
-          className="surface-glass flex shrink-0 items-end gap-2 border-t border-border px-4 py-3"
-          onSubmit={(e) => {
-            e.preventDefault();
-            void submitQuestion(question);
-          }}
+      {sideChat.remainingSuggestions.length > 0 && !sideChat.loading ? (
+        <div
+          className={cn(
+            "flex flex-wrap gap-1.5",
+            sideChat.history.length > 0 ? "mt-4" : "mt-3",
+          )}
         >
-          <Textarea
-            ref={textareaRef}
-            autoFocus
-            size="sm"
-            rows={1}
-            placeholder="Ask a question..."
-            value={question}
-            disabled={loading}
-            onChange={(e) => setQuestion(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === "Enter" && !e.shiftKey) {
-                e.preventDefault();
-                void submitQuestion(question);
-              }
-            }}
-            className="min-w-0 flex-1 [&_textarea]:max-h-32 [&_textarea]:[field-sizing:content]"
-          />
-          <Button
-            type="submit"
-            size="sm"
-            disabled={!question.trim() || loading}
-            className={cn("shrink-0")}
-          >
-            <SendIcon className="size-3.5" />
-            <span>Send</span>
-          </Button>
-        </form>
-      </SheetPopup>
-    </Sheet>
+          {sideChat.remainingSuggestions.map((chip) => (
+            <Button
+              key={chip}
+              variant="outline"
+              size="xs-pill"
+              onClick={() => void sideChat.submitQuestion(chip)}
+            >
+              {chip}
+            </Button>
+          ))}
+        </div>
+      ) : null}
+
+      <div ref={bottomRef} style={scrollMarginStyle} />
+    </section>
   );
 }

@@ -3,7 +3,9 @@ import * as Path from "node:path";
 import * as Process from "node:process";
 
 const REPO_ROOT = Path.resolve(import.meta.dirname, "..");
-const WEB_DIR = Path.join(REPO_ROOT, ".build", "t3code", "apps", "web");
+const BUILD_DIR = Path.join(REPO_ROOT, ".build", "t3code");
+const WEB_DIR = Path.join(BUILD_DIR, "apps", "web");
+const DESKTOP_DIR = Path.join(BUILD_DIR, "apps", "desktop");
 const BRANDING_DIR = Path.join(REPO_ROOT, "overlay", "branding");
 
 const CHECKS: ReadonlyArray<{
@@ -68,6 +70,101 @@ const CHECKS: ReadonlyArray<{
   },
 ];
 
+const DESKTOP_CHECKS: ReadonlyArray<{
+  readonly file: string;
+  readonly mustContain: ReadonlyArray<string>;
+  readonly mustNotContain: ReadonlyArray<string>;
+}> = [
+  {
+    file: "package.json",
+    mustContain: ['"productName": "Echo"'],
+    mustNotContain: ['"productName": "T3 Code'],
+  },
+  {
+    file: "src/app/DesktopStatePaths.ts",
+    mustContain: ['".echo"'],
+    mustNotContain: ['".t3"'],
+  },
+  {
+    file: "src/app/DesktopUserData.ts",
+    mustContain: ['"echo-v1"', '"echo-dev"'],
+    mustNotContain: ['"t3code-v2"', '"t3code-dev"', "T3 Code (Alpha)"],
+  },
+  {
+    file: "src/app/DesktopEnvironment.ts",
+    mustContain: ['APP_BASE_NAME = "Echo"', '"com.echo.desktop"', '"com.echo.desktop.dev"'],
+    mustNotContain: ['APP_BASE_NAME = "T3 Code"', '"com.t3tools.t3code"'],
+  },
+  {
+    file: "src/app/DesktopEarlyElectronStartup.ts",
+    mustContain: ['"com.echo.Desktop.desktop"', '"com.echo.Desktop.Development.desktop"'],
+    mustNotContain: ['"com.t3tools.T3Code.desktop"'],
+  },
+  {
+    file: "src/app/DesktopStartupRecovery.ts",
+    mustContain: [
+      "https://github.com/rodolphebarbanneau/echo/releases",
+      "Echo could not start",
+    ],
+    mustNotContain: ["pingdotgg/t3code", "T3 Code could not start"],
+  },
+  {
+    file: "src/compileCache.ts",
+    mustContain: ['NodePath.join(cacheRoot, "echo", "compile-cache")'],
+    mustNotContain: ['NodePath.join(cacheRoot, "t3code", "compile-cache")'],
+  },
+  {
+    file: "src/electron/ElectronProtocol.ts",
+    mustContain: ['DESKTOP_PRODUCTION_SCHEME = "echo"', 'DESKTOP_DEVELOPMENT_SCHEME = "echo-dev"'],
+    mustNotContain: ['DESKTOP_PRODUCTION_SCHEME = "t3code"', 'DESKTOP_DEVELOPMENT_SCHEME = "t3code-dev"'],
+  },
+  {
+    file: "src/updates/DesktopUpdatePolicy.ts",
+    mustContain: ["Echo cannot use the managed policy"],
+    mustNotContain: ["T3 Code cannot use the managed policy"],
+  },
+  {
+    file: "src/window/DesktopApplicationMenu.ts",
+    mustContain: ["A new version of Echo is available.", "Echo will restart to install it."],
+    mustNotContain: ["A new version of T3 Code", "T3 Code will restart"],
+  },
+  {
+    file: "resources/installer.nsh",
+    mustContain: ["ECHO_INSTALL_DIR", "'Echo'"],
+    mustNotContain: ["T3CODE_INSTALL_DIR", "'T3 Code"],
+  },
+  {
+    file: "resources/linux/com.echo.desktop.metainfo.xml",
+    mustContain: ["<id>com.echo.desktop</id>", "<binary>echo-desktop</binary>", "rodolphebarbanneau/echo"],
+    mustNotContain: ["com.t3tools.t3code", "pingdotgg/t3code"],
+  },
+  {
+    file: "resources/dmg/dmg-background-latest.svg",
+    mustContain: ["Drag Echo into Applications."],
+    mustNotContain: ["Drag T3 Code"],
+  },
+  {
+    file: "resources/dmg/dmg-background-nightly.svg",
+    mustContain: ["Drag Echo into Applications."],
+    mustNotContain: ["Drag T3 Code"],
+  },
+];
+
+const DESKTOP_BINARY_ASSETS: ReadonlyArray<{
+  readonly source: string;
+  readonly target: string;
+}> = [
+  { source: "desktop-macos-1024.png", target: "assets/prod/black-macos-1024.png" },
+  { source: "desktop-universal-1024.png", target: "assets/prod/black-universal-1024.png" },
+  { source: "desktop-windows.ico", target: "assets/prod/t3-black-windows.ico" },
+  { source: "desktop-macos-1024.png", target: "assets/dev/blueprint-macos-1024.png" },
+  { source: "desktop-universal-1024.png", target: "assets/dev/blueprint-universal-1024.png" },
+  { source: "desktop-windows.ico", target: "assets/dev/blueprint-windows.ico" },
+  { source: "desktop-macos-1024.png", target: "assets/nightly/nightly-macos-1024.png" },
+  { source: "desktop-universal-1024.png", target: "assets/nightly/nightly-universal-1024.png" },
+  { source: "desktop-windows.ico", target: "assets/nightly/nightly-windows.ico" },
+];
+
 const RASTER_BRANDING_ASSETS: ReadonlyArray<string> = [
   "favicon.ico",
   "favicon-16x16.png",
@@ -114,6 +211,75 @@ function main(): void {
     const deployedBytes = Fs.readFileSync(deployedPath);
     if (!expectedBytes.equals(deployedBytes)) {
       failures.push(`public/${asset} does not match overlay/branding/${asset}`);
+    }
+  }
+
+  for (const check of DESKTOP_CHECKS) {
+    const fullPath = Path.join(DESKTOP_DIR, check.file);
+    if (!Fs.existsSync(fullPath)) {
+      failures.push(`Missing desktop file: apps/desktop/${check.file}`);
+      continue;
+    }
+    const content = Fs.readFileSync(fullPath, "utf8");
+    for (const expected of check.mustContain) {
+      if (!content.includes(expected)) {
+        failures.push(`apps/desktop/${check.file} is missing expected Echo branding: ${expected}`);
+      }
+    }
+    for (const forbidden of check.mustNotContain) {
+      if (content.includes(forbidden)) {
+        failures.push(
+          `apps/desktop/${check.file} still contains upstream T3 Code branding: ${forbidden}`,
+        );
+      }
+    }
+  }
+
+  for (const asset of DESKTOP_BINARY_ASSETS) {
+    const expectedPath = Path.join(BRANDING_DIR, asset.source);
+    const deployedPath = Path.join(BUILD_DIR, asset.target);
+    if (!Fs.existsSync(expectedPath)) {
+      failures.push(`Missing source desktop icon asset: overlay/branding/${asset.source}`);
+      continue;
+    }
+    if (!Fs.existsSync(deployedPath)) {
+      failures.push(`Missing deployed desktop icon asset: ${asset.target}`);
+      continue;
+    }
+    if (!Fs.readFileSync(expectedPath).equals(Fs.readFileSync(deployedPath))) {
+      failures.push(`${asset.target} does not match overlay/branding/${asset.source}`);
+    }
+  }
+
+  const serverCorsPath = Path.join(BUILD_DIR, "apps", "server", "src", "httpCors.ts");
+  if (!Fs.existsSync(serverCorsPath)) {
+    failures.push("Missing server CORS file: apps/server/src/httpCors.ts");
+  } else {
+    const corsText = Fs.readFileSync(serverCorsPath, "utf8");
+    for (const expected of ['"echo://app"', '"echo-dev://app"']) {
+      if (!corsText.includes(expected)) {
+        failures.push(`apps/server/src/httpCors.ts is missing desktop origin: ${expected}`);
+      }
+    }
+  }
+
+  const returnUrlPath = Path.join(
+    BUILD_DIR,
+    "packages",
+    "shared",
+    "src",
+    "providerAuthReturnUrl.ts",
+  );
+  if (!Fs.existsSync(returnUrlPath)) {
+    failures.push("Missing shared file: packages/shared/src/providerAuthReturnUrl.ts");
+  } else {
+    const returnUrlText = Fs.readFileSync(returnUrlPath, "utf8");
+    for (const expected of ['"echo:"', '"echo-dev:"']) {
+      if (!returnUrlText.includes(expected)) {
+        failures.push(
+          `packages/shared/src/providerAuthReturnUrl.ts is missing desktop scheme: ${expected}`,
+        );
+      }
     }
   }
 

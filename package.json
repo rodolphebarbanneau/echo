@@ -1,9 +1,9 @@
 {
   "name": "echo",
-  "version": "0.1.0",
+  "version": "0.1.0-alpha.1",
   "private": true,
   "type": "module",
-  "description": "Goal-driven orchestration, Action inbox, and native widget boards on top of T3 Code",
+  "description": "Goal-driven orchestration, Action inbox, Overview, and native widget boards on top of T3 Code",
   "scripts": {
     "overlay:apply": "node scripts/overlay.ts apply",
     "overlay:sync": "node scripts/overlay.ts sync",
@@ -19,8 +19,10 @@
     "typecheck": "node scripts/run-in-build.ts tc",
     "test": "node scripts/run-in-build.ts test",
     "test:e2e": "node scripts/test-e2e.ts",
-    "lint": "node scripts/run-in-build.ts lint",
+    "lint": "node scripts/lint.ts",
     "build": "node scripts/run-in-build.ts build",
+    "build:desktop": "node scripts/build-desktop.ts",
+    "icons:desktop": "node scripts/generate-desktop-icons.ts",
     "evals": "node evals/run-evals.ts",
     "smoke": "node scripts/verify-live-smoke.ts",
     "check:branding": "node scripts/check-branding.ts"

@@ -64,7 +64,7 @@ export function EchoPageHeader({
       <WorkspacePageHeader
         electron={isElectron}
         reserveNativeControls={isDockedDesktopOpen ? false : isElectron}
-        className={cn("justify-between gap-2", !isDockedDesktopOpen && "pr-3", className)}
+        className={cn("justify-between gap-2", className)}
       >
         <div className="flex min-w-0 flex-1 items-center gap-2 [-webkit-app-region:no-drag]">
           {left}
@@ -117,7 +117,7 @@ export function EchoPageHeader({
                     pressed={false}
                     data-echo-right-panel-toggle=""
                     aria-label="Show conversation"
-                    className="shrink-0 [-webkit-app-region:no-drag]"
+                    className="shrink-0 text-muted-foreground hover:text-foreground data-pressed:text-foreground [-webkit-app-region:no-drag]"
                     onPressedChange={toggleOrchestrator}
                   >
                     <PanelRightIcon className="size-4" />

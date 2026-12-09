@@ -59,6 +59,7 @@ import {
   DialogTitle,
   EnvironmentRow,
   FoldedSettingsSection,
+  InlineButton,
   Input,
   Label,
   LoadBalancingSettings,
@@ -66,6 +67,7 @@ import {
   PullRequestRoutingSettings,
   QRCodeSvg,
   SavedBackendListRow,
+  SettingsGroup,
   SettingsPageContainer,
   SettingsRow,
   SettingsSection,
@@ -655,7 +657,7 @@ export function EchoEnvironmentsSettings() {
                   autoFocus
                   spellCheck={false}
                   aria-invalid={addWorkerError !== null}
-                  placeholder="https://box.ts.net/pair#token=..."
+                  placeholder="https://box.ts.net/pair#token=…"
                   value={pairingUrl}
                   disabled={isOffline || busy}
                   onChange={(e) => {
@@ -883,8 +885,8 @@ export function EchoDevicesSettingsSection() {
   const credentialsCard =
     enrollmentBundle !== null ? (
       <div className="px-3 py-3 sm:px-4">
-        <div className="space-y-2.5 rounded-lg border border-info/30 bg-card p-3">
-          <div className="flex flex-wrap items-center justify-between gap-2">
+        <SettingsGroup className="border-info/30 bg-muted/30 shadow-none">
+          <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2.5 sm:px-4">
             <p className="text-xs font-medium text-foreground">Pairing links issued (shown once)</p>
             {enrollmentBundle.length > 1 ? (
               <Button variant="outline" size="xs" onClick={handleCopyAllCredentials}>
@@ -899,76 +901,74 @@ export function EchoDevicesSettingsSection() {
           </div>
 
           {enrollmentBundle.length === 0 ? (
-            <p className="text-xs text-muted-foreground">
+            <p className="px-3 py-2.5 text-xs text-muted-foreground sm:px-4">
               Device enrolled on Master. Add a worker server in Environments to issue worker grants.
             </p>
           ) : (
-            <div className="divide-y divide-border/60 rounded-lg border border-border bg-card">
-              {enrollmentBundle.map((cred, index) => {
-                const key = `cred:${cred.environmentId}`;
-                const qrOpen = openQrId === key;
-                const env = envMap.get(cred.environmentId);
-                const isMaster = env ? env.role === "master" : index === 0;
-                return (
-                  <div key={cred.environmentId} className="space-y-2 p-2.5">
-                    <div className="flex items-center justify-between gap-2">
-                      <div className="min-w-0 flex-1 space-y-0.5">
-                        <div className="flex items-center gap-1.5">
-                          <p className="truncate text-xs font-medium text-foreground">
-                            {cred.environmentName}
-                          </p>
-                          <Badge variant={isMaster ? "secondary" : "outline"} size="sm">
-                            {isMaster ? "Master" : "Worker"}
-                          </Badge>
-                        </div>
-                        <p className="truncate font-mono text-2xs text-muted-foreground">
-                          {cred.pairingUrl}
-                        </p>
-                      </div>
-                      <div className="flex shrink-0 items-center gap-1">
-                        <Button
-                          variant="outline"
-                          size="xs"
-                          onClick={() => void handleCopyText(key, cred.pairingUrl)}
-                        >
-                          {copiedId === key ? (
-                            <CheckIcon className="size-3 text-success-foreground" />
-                          ) : (
-                            <CopyIcon className="size-3" />
-                          )}
-                          <span>{copiedId === key ? "Copied" : "Copy"}</span>
-                        </Button>
-                        <Button
-                          variant={qrOpen ? "secondary" : "outline"}
-                          size="xs"
-                          onClick={() => setOpenQrId(qrOpen ? null : key)}
-                        >
-                          <QrCodeIcon className="size-3" />
-                          <span>QR</span>
-                        </Button>
-                      </div>
+            enrollmentBundle.map((cred, index) => {
+              const key = `cred:${cred.environmentId}`;
+              const qrOpen = openQrId === key;
+              const env = envMap.get(cred.environmentId);
+              const isMaster = env ? env.role === "master" : index === 0;
+              return (
+                <SettingsRow
+                  key={cred.environmentId}
+                  title={
+                    <span className="inline-flex items-center gap-1.5">
+                      <span className="truncate">{cred.environmentName}</span>
+                      <Badge variant={isMaster ? "secondary" : "outline"} size="sm">
+                        {isMaster ? "Master" : "Worker"}
+                      </Badge>
+                    </span>
+                  }
+                  description={
+                    <span className="block truncate font-mono text-2xs">{cred.pairingUrl}</span>
+                  }
+                  control={
+                    <div className="flex shrink-0 items-center gap-1">
+                      <Button
+                        variant="outline"
+                        size="xs"
+                        onClick={() => void handleCopyText(key, cred.pairingUrl)}
+                      >
+                        {copiedId === key ? (
+                          <CheckIcon className="size-3 text-success-foreground" />
+                        ) : (
+                          <CopyIcon className="size-3" />
+                        )}
+                        <span>{copiedId === key ? "Copied" : "Copy"}</span>
+                      </Button>
+                      <Button
+                        variant={qrOpen ? "secondary" : "outline"}
+                        size="xs"
+                        onClick={() => setOpenQrId(qrOpen ? null : key)}
+                      >
+                        <QrCodeIcon className="size-3" />
+                        <span>QR</span>
+                      </Button>
                     </div>
-                    {qrOpen ? (
-                      <div className="flex flex-col items-center gap-1.5 rounded-lg border border-border bg-card p-3">
-                        <div className="rounded-md bg-white p-2">
-                          <QRCodeSvg
-                            value={cred.pairingUrl}
-                            size={148}
-                            title={`Pairing QR for ${cred.environmentName}`}
-                          />
-                        </div>
-                        <p className="text-2xs text-muted-foreground">
-                          Scan on your phone to pair with {cred.environmentName}
-                        </p>
+                  }
+                >
+                  {qrOpen ? (
+                    <div className="mt-2.5 flex flex-col items-center gap-1.5 border-t border-border/50 pt-3 pb-2">
+                      <div className="rounded-md bg-white p-2">
+                        <QRCodeSvg
+                          value={cred.pairingUrl}
+                          size={148}
+                          title={`Pairing QR for ${cred.environmentName}`}
+                        />
                       </div>
-                    ) : null}
-                  </div>
-                );
-              })}
-            </div>
+                      <p className="text-2xs text-muted-foreground">
+                        Scan on your phone to pair with {cred.environmentName}
+                      </p>
+                    </div>
+                  ) : null}
+                </SettingsRow>
+              );
+            })
           )}
 
-          <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+          <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2.5 sm:px-4">
             <p className="text-2xs text-muted-foreground">
               Save these links before closing. They cannot be viewed again.
             </p>
@@ -984,7 +984,7 @@ export function EchoDevicesSettingsSection() {
               <span>I&apos;ve saved these credentials</span>
             </Button>
           </div>
-        </div>
+        </SettingsGroup>
       </div>
     ) : undefined;
 
@@ -1052,11 +1052,10 @@ export function EchoDevicesSettingsSection() {
                       <span>Enrolled {formatShortDate(dev.enrolledAt)}</span>
                       <span aria-hidden>·</span>
                       {grants.length > 0 ? (
-                        <button
-                          type="button"
+                        <InlineButton
                           aria-expanded={isExpanded}
                           onClick={() => toggleExpandedDevice(dev.id)}
-                          className="inline-flex cursor-pointer items-center gap-1 font-medium text-foreground/85 transition-colors hover:text-foreground hover:underline"
+                          className="gap-1 text-foreground/85 hover:text-foreground"
                         >
                           <span>
                             Master + {grants.length} worker{" "}
@@ -1067,7 +1066,7 @@ export function EchoDevicesSettingsSection() {
                           ) : (
                             <ChevronRightIcon className="size-3" />
                           )}
-                        </button>
+                        </InlineButton>
                       ) : (
                         <span>Master only</span>
                       )}

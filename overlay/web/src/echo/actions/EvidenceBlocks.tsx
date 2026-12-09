@@ -45,6 +45,7 @@ import {
   Badge,
   Button,
   ChatMarkdown,
+  InlineButton,
   StyledDiffCodeView,
   Table,
   TableBody,
@@ -272,17 +273,16 @@ function ChangeEvidenceCard({
         </span>
 
         {isSafeHttpUrl(block.pullRequestUrl) ? (
-          <a
-            href={block.pullRequestUrl}
-            target="_blank"
-            rel="noreferrer"
-            className="inline-flex items-center gap-1 rounded-md border border-border bg-card px-1.5 py-0.5 text-2xs font-medium text-foreground transition-colors hover:bg-accent"
+          <Button
+            render={<a href={block.pullRequestUrl} target="_blank" rel="noopener noreferrer" />}
+            variant="outline"
+            size="micro"
           >
             <span>
               {block.pullRequestNumber ? `PR #${block.pullRequestNumber}` : "Pull request"}
             </span>
-            <ExternalLinkIcon className="size-3 text-muted-foreground" />
-          </a>
+            <ExternalLinkIcon className="size-3" />
+          </Button>
         ) : block.pullRequestNumber ? (
           <span className="font-mono text-2xs text-muted-foreground">
             PR #{block.pullRequestNumber}
@@ -346,10 +346,10 @@ function ChangeEvidenceCard({
           </ul>
           {block.files.length > DEFAULT_VISIBLE_FILES ? (
             <div className="border-t border-border bg-muted px-3.5 py-1.5">
-              <button
-                type="button"
+              <InlineButton
+                tone="muted"
                 onClick={() => setShowAllFiles((v) => !v)}
-                className="inline-flex cursor-pointer items-center gap-1 text-xs font-medium text-muted-foreground transition-colors hover:text-foreground"
+                className="gap-1 text-xs"
               >
                 {showAllFiles ? (
                   <>
@@ -365,7 +365,7 @@ function ChangeEvidenceCard({
                     </span>
                   </>
                 )}
-              </button>
+              </InlineButton>
             </div>
           ) : null}
         </div>
@@ -388,10 +388,10 @@ function ChangeEvidenceCard({
           />
           {pierreExceedsCompact ? (
             <div className="border-t border-border bg-muted px-3.5 py-1.5">
-              <button
-                type="button"
+              <InlineButton
+                tone="muted"
                 onClick={() => setShowFullDiff((v) => !v)}
-                className="inline-flex cursor-pointer items-center gap-1 text-xs font-medium text-muted-foreground transition-colors hover:text-foreground"
+                className="gap-1 text-xs"
               >
                 {showFullDiff ? (
                   <>
@@ -404,7 +404,7 @@ function ChangeEvidenceCard({
                     <span>Expand diff</span>
                   </>
                 )}
-              </button>
+              </InlineButton>
             </div>
           ) : null}
         </div>
@@ -429,10 +429,10 @@ function ChangeEvidenceCard({
           </div>
           {fallbackDiffLines.length > DEFAULT_VISIBLE_DIFF_LINES ? (
             <div className="border-t border-border bg-muted px-3.5 py-1.5">
-              <button
-                type="button"
+              <InlineButton
+                tone="muted"
                 onClick={() => setShowFullDiff((v) => !v)}
-                className="inline-flex cursor-pointer items-center gap-1 text-xs font-medium text-muted-foreground transition-colors hover:text-foreground"
+                className="gap-1 text-xs"
               >
                 {showFullDiff ? (
                   <>
@@ -448,7 +448,7 @@ function ChangeEvidenceCard({
                     </span>
                   </>
                 )}
-              </button>
+              </InlineButton>
             </div>
           ) : null}
         </div>
@@ -594,10 +594,10 @@ function CommandEvidenceCard({ block }: { readonly block: CommandEvidenceBlock }
             </pre>
             {hasLongOutput ? (
               <div className="border-t border-border bg-muted px-3 py-1.5">
-                <button
-                  type="button"
+                <InlineButton
+                  tone="muted"
                   onClick={() => setShowFullOutput((v) => !v)}
-                  className="inline-flex cursor-pointer items-center gap-1 text-xs font-medium text-muted-foreground transition-colors hover:text-foreground"
+                  className="gap-1 text-xs"
                 >
                   {showFullOutput ? (
                     <>
@@ -612,7 +612,7 @@ function CommandEvidenceCard({ block }: { readonly block: CommandEvidenceBlock }
                       </span>
                     </>
                   )}
-                </button>
+                </InlineButton>
               </div>
             ) : null}
           </div>
@@ -695,25 +695,24 @@ function CheckEvidenceItemRow({ row }: { readonly row: CheckEvidenceRow }) {
           </span>
         ) : null}
         {isCollapsible ? (
-          <button
-            type="button"
+          <InlineButton
+            tone="muted"
             aria-expanded={expanded}
             onClick={() => setExpanded((v) => !v)}
-            className="shrink-0 cursor-pointer text-2xs font-medium text-muted-foreground transition-colors hover:text-foreground"
+            className="text-2xs"
           >
             {expanded ? "Hide detail" : "Details"}
-          </button>
+          </InlineButton>
         ) : null}
         {isSafeHttpUrl(row.url) ? (
-          <a
-            href={row.url}
-            target="_blank"
-            rel="noreferrer"
+          <Button
+            render={<a href={row.url} target="_blank" rel="noopener noreferrer" />}
+            variant="ghost-muted"
+            size="icon-xs"
             aria-label={`Open ${row.name}`}
-            className="inline-flex size-6 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
           >
             <ExternalLinkIcon className="size-3.5" />
-          </a>
+          </Button>
         ) : null}
       </div>
 
@@ -799,10 +798,10 @@ function ExcerptEvidenceBody({ block }: { readonly block: ExcerptEvidenceBlock }
       <div className="rounded-r-lg border-l-2 border-l-input bg-muted px-3.5 py-2.5 text-sm">
         <ChatMarkdown text={shownMarkdown} cwd={undefined} />
         {truncatedResult.truncated ? (
-          <button
-            type="button"
+          <InlineButton
+            tone="muted"
             onClick={() => setExpanded((v) => !v)}
-            className="mt-2 inline-flex cursor-pointer items-center gap-1 text-xs font-medium text-muted-foreground transition-colors hover:text-foreground"
+            className="mt-2 gap-1 text-xs"
           >
             {expanded ? (
               <>
@@ -815,7 +814,7 @@ function ExcerptEvidenceBody({ block }: { readonly block: ExcerptEvidenceBlock }
                 <span>Show full excerpt</span>
               </>
             )}
-          </button>
+          </InlineButton>
         ) : null}
       </div>
     </div>

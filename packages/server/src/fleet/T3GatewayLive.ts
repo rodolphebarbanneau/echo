@@ -1572,14 +1572,14 @@ export class T3GatewayLive implements T3Gateway {
 
     const q = input.question.trim();
     const parts: Array<string> = [
-      `Re: "${q}" — Thread "${digest.title}" is currently ${digest.status}.`,
+      `Re: "${q}": Thread "${digest.title}" is currently ${digest.status}.`,
     ];
 
     if (digest.pendingRequests.length > 0) {
       const req = digest.pendingRequests[0]!;
       const reqDetail = req.command
         ? `Pending ${req.kind}: ${req.title} (command: \`${req.command}\`).`
-        : `Pending ${req.kind}: ${req.title}${req.detail ? ` — ${req.detail.slice(0, 300)}` : ""}.`;
+        : `Pending ${req.kind}: ${req.title}${req.detail ? `: ${req.detail.slice(0, 300)}` : ""}.`;
       parts.push(reqDetail);
     }
 

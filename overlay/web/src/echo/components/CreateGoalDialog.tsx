@@ -118,7 +118,7 @@ export function CreateGoalDialog({
     if (failedChecks > 0) {
       toastManager.add({
         title: `Goal "${created.title}" created`,
-        description: `${failedChecks} starter ${failedChecks === 1 ? "check" : "checks"} couldn't be added — add them from the goal page.`,
+        description: `${failedChecks} starter ${failedChecks === 1 ? "check" : "checks"} couldn't be added. Add them from the goal page.`,
         type: "warning",
       });
     } else {
@@ -175,13 +175,13 @@ export function CreateGoalDialog({
                 }}
                 className="grid w-full grid-cols-3"
               >
-                <Toggle value="all_checks" className="min-w-0 justify-center px-2 text-xs">
+                <Toggle value="all_checks" variant="segmented" size="segmented">
                   All checks
                 </Toggle>
-                <Toggle value="manual" className="min-w-0 justify-center px-2 text-xs">
+                <Toggle value="manual" variant="segmented" size="segmented">
                   When I say
                 </Toggle>
-                <Toggle value="standing" className="min-w-0 justify-center px-2 text-xs">
+                <Toggle value="standing" variant="segmented" size="segmented">
                   Standing
                 </Toggle>
               </ToggleGroup>
@@ -207,9 +207,7 @@ export function CreateGoalDialog({
 
             <div className="flex items-center justify-between gap-3 rounded-lg border border-border bg-muted px-3 py-2.5">
               <div className="space-y-0.5">
-                <Label htmlFor={loopSwitchId} className="text-xs">
-                  Continuous loop
-                </Label>
+                <Label htmlFor={loopSwitchId}>Continuous loop</Label>
                 <p className="text-2xs text-muted-foreground">
                   Let the orchestrator keep checking progress and launching work for unmet checks.
                 </p>
@@ -239,7 +237,7 @@ export function CreateGoalDialog({
         <DialogFooter>
           <DialogClose render={<Button type="button" variant="outline">Cancel</Button>} />
           <Button type="submit" form={formId} disabled={!title.trim() || submitting}>
-            {submitting ? "Creating..." : "Create goal"}
+            {submitting ? "Creating…" : "Create goal"}
           </Button>
         </DialogFooter>
       </DialogPopup>

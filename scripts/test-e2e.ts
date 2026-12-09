@@ -86,6 +86,7 @@ async function openBrowser(width = 1440, height = 900): Promise<CdpPage> {
     findBrowserExecutable(),
     [
       "--headless=new",
+      ...(Process.platform === "linux" ? ["--no-sandbox", "--disable-dev-shm-usage"] : []),
       "--disable-gpu",
       "--hide-scrollbars",
       "--disable-extensions",
@@ -1721,6 +1722,94 @@ export default defineWidget({
       `ActionView check failed: ${JSON.stringify(actionCheck)}`,
     );
 
+    // Verify inline "Before you answer" side-chat below Evidence (ZERO right slide-over <Sheet>)
+    const clickedAskFirst = await page.eval<boolean>(`(() => {
+      const btn = Array.from(document.querySelectorAll('main footer button')).find((el) =>
+        el.textContent?.includes('Ask first'),
+      );
+      if (!(btn instanceof HTMLElement)) return false;
+      btn.click();
+      return true;
+    })()`);
+    assert(clickedAskFirst, "Could not find Ask first button in ActionView footer");
+    await sleep(250);
+    const inlineAskModeCheck = await page.eval<{
+      noSheetPopup: boolean;
+      hasInlineThread: boolean;
+      modeIsAsk: boolean;
+      singleAskControl: boolean;
+      hasContextStrip: boolean;
+      hasAskPlaceholder: boolean;
+      hasSuggestions: boolean;
+    }>(`(() => {
+      const section = document.querySelector('main [data-action-side-chat]');
+      const ta = document.querySelector('main footer textarea');
+      const askButtons = Array.from(document.querySelectorAll('main footer button')).filter((el) =>
+        el.textContent?.includes('Ask first'),
+      );
+      return {
+        noSheetPopup: !document.querySelector('[data-slot="sheet-popup"]'),
+        hasInlineThread: Boolean(section && section.textContent?.includes('Before you answer')),
+        modeIsAsk: Boolean(document.querySelector('main footer [data-action-composer-mode="ask"]')),
+        singleAskControl: askButtons.length === 1,
+        hasContextStrip: Boolean(document.querySelector('main footer [data-slot="composer-context-strip"]')),
+        hasAskPlaceholder: Boolean(ta && ta.getAttribute('placeholder')?.includes('Ask about it first')),
+        hasSuggestions: Boolean(section && section.textContent?.includes('Why do you recommend this?')),
+      };
+    })()`);
+    assert(
+      inlineAskModeCheck.noSheetPopup &&
+        inlineAskModeCheck.hasInlineThread &&
+        inlineAskModeCheck.modeIsAsk &&
+        inlineAskModeCheck.singleAskControl &&
+        inlineAskModeCheck.hasContextStrip &&
+        inlineAskModeCheck.hasAskPlaceholder &&
+        inlineAskModeCheck.hasSuggestions,
+      `Inline Ask mode check failed: ${JSON.stringify(inlineAskModeCheck)}`,
+    );
+
+    const clickedSuggestion = await page.eval<boolean>(`(() => {
+      const chip = Array.from(document.querySelectorAll('main [data-action-side-chat] button')).find((el) =>
+        el.textContent?.includes('Why do you recommend this?'),
+      );
+      if (!(chip instanceof HTMLElement)) return false;
+      chip.click();
+      return true;
+    })()`);
+    assert(clickedSuggestion, "Could not click suggested question chip inside inline Before you answer");
+    const askReplyReady = await page.waitFor(
+      `Boolean(document.querySelector('main [data-action-side-chat]')?.textContent?.includes('Add to my answer'))`,
+      12_000,
+    );
+    assert(askReplyReady, "Inline Before you answer did not render a reply with 'Add to my answer'");
+    await sleep(300);
+    await page.shot("e2e-13-action-ask-inline");
+
+    await page.eval<void>(`(() => {
+      const attachBtn = Array.from(document.querySelectorAll('main [data-action-side-chat] button')).find((el) =>
+        el.textContent?.includes('Add to my answer'),
+      );
+      if (attachBtn instanceof HTMLElement) attachBtn.click();
+      const modeBtn = document.querySelector('main footer [data-action-composer-mode="ask"]');
+      if (modeBtn instanceof HTMLElement) modeBtn.click();
+    })()`);
+    await sleep(200);
+    const attachedAndReturned = await page.eval<{
+      stillNoSheet: boolean;
+      attachedChipVisible: boolean;
+      backToAnswerMode: boolean;
+    }>(`(() => ({
+      stillNoSheet: !document.querySelector('[data-slot="sheet-popup"]'),
+      attachedChipVisible: Boolean(document.querySelector('main footer button[aria-label="Remove attached side-chat note"]')),
+      backToAnswerMode: Boolean(document.querySelector('main footer [data-action-composer-mode="answer"]')),
+    }))()`);
+    assert(
+      attachedAndReturned.stillNoSheet &&
+        attachedAndReturned.attachedChipVisible &&
+        attachedAndReturned.backToAnswerMode,
+      `Inline Ask attach & mode toggle check failed: ${JSON.stringify(attachedAndReturned)}`,
+    );
+
     // Navigate to Home -> verify Loftline promoted from Idle to Threads (now that it has an open Action!)
     await page.goto(`${baseUrl}/echo`, 1200);
     await page.shot("e2e-13b-home-active-sidebar");
@@ -2359,8 +2448,13 @@ export default defineWidget({
     await page.shot("e2e-15e-orbit-project");
 
     // Measure first goal ring geometry on Goals tab before entering Goal View
-    await page.eval(`Array.from(document.querySelectorAll('[role="tab"]')).find((b) => b.textContent?.includes('Goals'))?.click()`);
-    await sleep(300);
+    await page.eval(`Array.from(document.querySelectorAll('[data-orbit-project-view] [role="tab"]')).find((b) => b.textContent?.includes('Goals'))?.click()`);
+    const goalsTabActive = await page.waitFor(
+      `Array.from(document.querySelectorAll('[data-orbit-project-view] [role="tab"]')).find((b) => b.textContent?.includes('Goals'))?.getAttribute('aria-selected') === 'true'`,
+      3_000,
+    );
+    assert(goalsTabActive, "Goals tab did not activate in Orbit Project View");
+    await sleep(200);
     const projRingMetrics = await page.eval<{ sw: number; d: string } | null>(`(() => {
       const seg = document.querySelector('[data-orbit-project-view] .ob-dial-seg');
       if (!seg) return null;
@@ -2413,29 +2507,34 @@ export default defineWidget({
       actionStageCheck.hasCorner && actionStageCheck.hasSpine && actionStageCheck.hasChoices,
       `Orbit Action Stage missing corner ring, check spine, or choices: ${JSON.stringify(actionStageCheck)}`,
     );
-    // Snooze popover -> Escape must close ONLY the popover, NOT leave Action Stage!
-    await page.eval(`window.dispatchEvent(new KeyboardEvent('keydown', { key: 's', bubbles: true }))`);
-    const snoozeOpened = await page.waitFor(`Boolean(document.querySelector('[data-slot="popover-popup"]'))`, 4_000);
-    assert(snoozeOpened, "Pressing 'S' on Action Stage did not open Snooze popover");
+    // Snooze menu -> Escape must close ONLY the menu, NOT leave Action Stage!
+    await page.eval(`window.dispatchEvent(new KeyboardEvent('keydown', { key: 'e', bubbles: true }))`);
+    const snoozeOpened = await page.waitFor(`Boolean(document.querySelector('[data-slot="menu-popup"]'))`, 4_000);
+    assert(snoozeOpened, "Pressing 'E' on Action Stage did not open Snooze menu");
     await page.eval(`window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))`);
     await sleep(250);
-    const snoozeEscapeCheck = await page.eval<{ stillOnStage: boolean; popoverClosed: boolean }>(`(() => ({
+    const snoozeEscapeCheck = await page.eval<{ stillOnStage: boolean; menuClosed: boolean }>(`(() => ({
       stillOnStage: Boolean(document.querySelector('[data-orbit-action-stage]')),
-      popoverClosed: !document.querySelector('[data-slot="popover-popup"]'),
+      menuClosed: !document.querySelector('[data-slot="menu-popup"]'),
     }))()`);
     assert(
-      snoozeEscapeCheck.stillOnStage && snoozeEscapeCheck.popoverClosed,
-      `Escape while Snooze popover was open misbehaved: ${JSON.stringify(snoozeEscapeCheck)}`,
+      snoozeEscapeCheck.stillOnStage && snoozeEscapeCheck.menuClosed,
+      `Escape while Snooze menu was open misbehaved: ${JSON.stringify(snoozeEscapeCheck)}`,
     );
-    // Explain [X] must NOT mount a dead dark .ob-scrim on Action Stage!
+    // Explain [X] must render inline below Evidence (ZERO dead .ob-scrim and ZERO floating .ob-cap-card overlay!)
     await page.eval(`window.dispatchEvent(new KeyboardEvent('keydown', { key: 'x', bubbles: true }))`);
-    await sleep(450);
-    const explainCheck = await page.eval<{ hasDeadScrim: boolean; hasCap: boolean }>(`(() => ({
+    const explainInlineReady = await page.waitFor(
+      `Boolean(document.querySelector('[data-orbit-action-answer] [data-action-side-chat]')?.textContent?.includes('Add to my answer'))`,
+      12_000,
+    );
+    const explainCheck = await page.eval<{ hasDeadScrim: boolean; hasFloatingCapCard: boolean; hasInlineAnswer: boolean }>(`(() => ({
       hasDeadScrim: Boolean(document.querySelector('.ob-scrim')),
-      hasCap: Boolean(document.querySelector('.ob-cap')),
+      hasFloatingCapCard: Boolean(document.querySelector('.ob-cap-card')),
+      hasInlineAnswer: Boolean(document.querySelector('[data-orbit-action-answer] [data-action-side-chat]')?.textContent?.includes('Add to my answer')),
     }))()`);
     assert(!explainCheck.hasDeadScrim, "Triggering Explain [X] on Action Stage mounted a dead .ob-scrim!");
-    assert(explainCheck.hasCap, "Triggering Explain [X] on Action Stage did not render answer caption .ob-cap");
+    assert(!explainCheck.hasFloatingCapCard, "Triggering Explain [X] on Action Stage rendered an overlapping .ob-cap-card over Evidence!");
+    assert(explainInlineReady && explainCheck.hasInlineAnswer, `Triggering Explain [X] on Action Stage did not render inline answer below Evidence: ${JSON.stringify(explainCheck)}`);
     await page.shot("e2e-15g-orbit-action");
 
     // 11h. Board Face Toggle inside Orbit ('W' key on Home)

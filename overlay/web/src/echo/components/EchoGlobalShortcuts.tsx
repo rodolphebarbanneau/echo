@@ -180,6 +180,13 @@ export function EchoGlobalShortcuts() {
 
   const triageItems = ECHO_SPEC_SHORTCUT_ITEMS.filter((i) => i.group === "Triage");
   const navigateItems = ECHO_SPEC_SHORTCUT_ITEMS.filter((i) => i.group === "Navigate");
+  const overviewItems = ECHO_SPEC_SHORTCUT_ITEMS.filter((i) => i.group === "Overview");
+
+  const shortcutGroups = [
+    { title: "Action triage", items: triageItems },
+    { title: "Navigate", items: navigateItems },
+    { title: "Overview", items: overviewItems },
+  ] as const;
 
   return (
     <Dialog open={shortcutsOpen} onOpenChange={setShortcutsOpen}>
@@ -192,47 +199,28 @@ export function EchoGlobalShortcuts() {
         </DialogHeader>
 
         <DialogPanel>
-          <div className="space-y-1.5">
-            <p className="text-2xs font-medium text-muted-foreground">Action triage</p>
-            <div className="divide-y divide-border/60 rounded-lg border border-border/80 bg-card/50">
-              {triageItems.map((item) => (
-                <div
-                  key={item.label}
-                  className="flex items-center justify-between gap-3 px-3 py-1.5 text-xs"
-                >
-                  <span className="text-foreground">{item.label}</span>
-                  <span className="flex shrink-0 items-center gap-1">
-                    {item.keys.map((k) => (
-                      <Kbd key={k} variant="outline">
-                        {k}
-                      </Kbd>
-                    ))}
-                  </span>
-                </div>
-              ))}
+          {shortcutGroups.map((section) => (
+            <div key={section.title} className="space-y-1.5">
+              <p className="text-2xs font-medium text-muted-foreground">{section.title}</p>
+              <div className="divide-y divide-border/60 rounded-lg border border-border/80 bg-card/50">
+                {section.items.map((item) => (
+                  <div
+                    key={item.label}
+                    className="flex items-center justify-between gap-3 px-3 py-1.5 text-xs"
+                  >
+                    <span className="text-foreground">{item.label}</span>
+                    <span className="flex shrink-0 items-center gap-1">
+                      {item.keys.map((k) => (
+                        <Kbd key={k} variant="outline">
+                          {k}
+                        </Kbd>
+                      ))}
+                    </span>
+                  </div>
+                ))}
+              </div>
             </div>
-          </div>
-
-          <div className="space-y-1.5">
-            <p className="text-2xs font-medium text-muted-foreground">Navigate</p>
-            <div className="divide-y divide-border/60 rounded-lg border border-border/80 bg-card/50">
-              {navigateItems.map((item) => (
-                <div
-                  key={item.label}
-                  className="flex items-center justify-between gap-3 px-3 py-1.5 text-xs"
-                >
-                  <span className="text-foreground">{item.label}</span>
-                  <span className="flex shrink-0 items-center gap-1">
-                    {item.keys.map((k) => (
-                      <Kbd key={k} variant="outline">
-                        {k}
-                      </Kbd>
-                    ))}
-                  </span>
-                </div>
-              ))}
-            </div>
-          </div>
+          ))}
         </DialogPanel>
 
         <DialogFooter>

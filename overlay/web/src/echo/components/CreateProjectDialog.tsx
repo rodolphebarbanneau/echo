@@ -115,7 +115,7 @@ export function CreateProjectDialog({
     if (failedRepos > 0) {
       toastManager.add({
         title: `Created "${created.name}"`,
-        description: `${failedRepos} ${failedRepos === 1 ? "repository" : "repositories"} couldn't be linked — link them in Project settings.`,
+        description: `${failedRepos} ${failedRepos === 1 ? "repository" : "repositories"} couldn't be linked. Link them in Project settings.`,
         type: "warning",
       });
     } else {
@@ -257,7 +257,7 @@ export function CreateProjectDialog({
         <DialogFooter>
           <DialogClose render={<Button type="button" variant="outline">Cancel</Button>} />
           <Button type="submit" form={formId} disabled={!name.trim() || submitting}>
-            {submitting ? "Creating..." : "Create project"}
+            {submitting ? "Creating…" : "Create project"}
           </Button>
         </DialogFooter>
       </DialogPopup>

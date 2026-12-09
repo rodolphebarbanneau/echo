@@ -181,7 +181,7 @@ function useClockMs(intervalMs = 30_000): number {
 
 function formatBriefKickerDateTime(nowMs: number): string {
   const date = new Date(nowMs);
-  const parts = new Intl.DateTimeFormat("en-GB", {
+  const parts = new Intl.DateTimeFormat(undefined, {
     weekday: "long",
     day: "numeric",
     month: "short",
@@ -634,7 +634,7 @@ export function HomeGettingStartedCard({
                         onClick={() => void handleQuickImportRepo(repo, idx)}
                       >
                         <PlusIcon className="size-3" />
-                        <span>{busy ? "Importing..." : "Create project"}</span>
+                        <span>{busy ? "Importing…" : "Create project"}</span>
                       </Button>
                     </li>
                   );
@@ -942,7 +942,7 @@ function ByProjectWidget({ state }: { readonly state: EchoClientState }) {
           <li key={p.id}>
             <button
               type="button"
-              className="-mx-1.5 flex w-[calc(100%+0.75rem)] cursor-pointer flex-col gap-1.5 rounded-lg px-1.5 py-2.5 text-left transition-colors hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+              className="flex w-full cursor-pointer flex-col gap-1.5 rounded-lg px-2 py-2.5 text-left transition-colors hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
               onClick={() => openProject(p.id)}
             >
               <div className="flex items-center justify-between gap-2">
@@ -1172,7 +1172,7 @@ function GoalsWidget({
             <li key={goal.id}>
               <button
                 type="button"
-                className="-mx-1.5 flex w-[calc(100%+0.75rem)] cursor-pointer items-center gap-4 rounded-lg px-1.5 py-2.5 text-left transition-colors hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+                className="flex w-full cursor-pointer items-center gap-4 rounded-lg px-2 py-2.5 text-left transition-colors hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
                 onClick={() => openGoal(goal.echoProjectId, goal.id)}
               >
                 <div className="min-w-0 flex-1">
@@ -1308,7 +1308,7 @@ function InProgressWidget({
           <li key={`${t.environmentId}:${t.id}`}>
             <button
               type="button"
-              className="-mx-1.5 flex w-[calc(100%+0.75rem)] cursor-pointer items-center gap-2.5 rounded-lg px-1.5 py-2.5 text-left transition-colors hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+              className="flex w-full cursor-pointer items-center gap-2.5 rounded-lg px-2 py-2.5 text-left transition-colors hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
               onClick={() =>
                 void navigate({
                   to: "/$environmentId/$threadId",
@@ -1447,7 +1447,7 @@ function LandedWidget({
             {clickable ? (
               <button
                 type="button"
-                className="-mx-1.5 block w-[calc(100%+0.75rem)] cursor-pointer rounded-lg px-1.5 transition-colors hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+                className="block w-full cursor-pointer rounded-lg px-2 transition-colors hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
                 onClick={handleOpen}
               >
                 {content}
@@ -1551,7 +1551,7 @@ function HandledForYouWidget({
                   disabled={undoingId === act.id}
                   onClick={() => void handleUndo(act.id)}
                 >
-                  {undoingId === act.id ? "Undoing..." : "Undo"}
+                  {undoingId === act.id ? "Undoing…" : "Undo"}
                 </Button>
               )}
             </div>
@@ -1751,7 +1751,7 @@ function PullRequestsWidget({
             {row.onOpen ? (
               <button
                 type="button"
-                className="-mx-1.5 block w-[calc(100%+0.75rem)] cursor-pointer rounded-lg px-1.5 transition-colors hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+                className="block w-full cursor-pointer rounded-lg px-2 transition-colors hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
                 onClick={row.onOpen}
               >
                 {inner}
@@ -1816,7 +1816,7 @@ function BuildsWidget({
           <li key={check.id}>
             <button
               type="button"
-              className="-mx-1.5 flex w-[calc(100%+0.75rem)] cursor-pointer items-center gap-2.5 rounded-lg px-1.5 py-2.5 text-left transition-colors hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+              className="flex w-full cursor-pointer items-center gap-2.5 rounded-lg px-2 py-2.5 text-left transition-colors hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
               onClick={() => {
                 if (!goal) return;
                 openGoal(goal.echoProjectId, goal.id);
@@ -2061,7 +2061,7 @@ function WhereItWorksWidget({
           <button
             key={env.environmentId}
             type="button"
-            className="-mx-1.5 flex min-h-[34px] w-[calc(100%+0.75rem)] cursor-pointer items-center gap-2 rounded-lg px-1.5 py-1.5 text-left transition-colors hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+            className="flex min-h-[34px] w-full cursor-pointer items-center gap-2 rounded-lg px-2 py-1.5 text-left transition-colors hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
             onClick={() => void navigate({ to: "/settings/connections" })}
           >
             <span aria-hidden="true" className={cn("size-1.5 shrink-0 rounded-full", dotClass)} />

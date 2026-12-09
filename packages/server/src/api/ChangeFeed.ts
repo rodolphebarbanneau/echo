@@ -20,7 +20,7 @@ export class ChangeFeed {
       this.deltas.splice(0, this.deltas.length - MAX_RETAINED_DELTAS);
     }
     const event: EchoSyncEvent = { type: "delta", revision, changes };
-    for (const listener of [...this.listeners]) {
+    for (const listener of this.listeners) {
       try {
         listener(event);
       } catch {

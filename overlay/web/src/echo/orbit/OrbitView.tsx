@@ -6,16 +6,27 @@ import {
   type GoalId,
   type ThreadId,
 } from "@echo/contracts";
-import { useMatches, useNavigate } from "@tanstack/react-router";
+import { useMatches, useNavigate, useRouter } from "@tanstack/react-router";
 import { FolderPlusIcon } from "lucide-react";
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
-import { useEcho } from "../EchoProvider";
+import {
+  useEffect,
+  useEffectEvent,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react";
+import { EchoOfflineBanner, useEcho } from "../EchoProvider";
 import { getNextActionAfterRemoval } from "../actions/ActionView.logic";
+import { getActionSideChatSession, useActionSideChat } from "../actions/AskFirst";
 import { BoardView } from "../boards/BoardView";
 import { CreateProjectDialog } from "../components/CreateProjectDialog";
 import { isEditableOrModalActive } from "../echoKeys";
 import {
   dashboardPathForOrbitTarget,
+  isRecordableWorkspacePathname,
+  normalizePathname,
+  resolveEchoRouteTarget,
   serializeRouteSearch,
   useBackgroundRouteStore,
   type EchoOrbitRouteTarget,
@@ -25,13 +36,18 @@ import { useOrbitLayoutStore } from "../stores/orbitLayoutStore";
 import { useSidebarScopeStore } from "../stores/sidebarScopeStore";
 import {
   Button,
+  Empty,
+  EmptyDescription,
+  EmptyHeader,
+  EmptyTitle,
   cn,
+  toastManager,
   useT3Projects,
   useT3ThreadShells,
 } from "../t3";
-import { OrbitActionStage } from "./OrbitActionStage";
+import { OrbitActionStage, type OrbitActionSession } from "./OrbitActionStage";
 import { OrbitCanvas } from "./OrbitCanvas";
-import { OrbitComposer, type OrbitExplainPrompt } from "./OrbitComposer";
+import { OrbitComposer } from "./OrbitComposer";
 import { OrbitProjectView } from "./OrbitProjectView";
 import { OrbitTopBar } from "./OrbitTopBar";
 import {
@@ -67,6 +83,132 @@ interface GoalBoardFaceState {
   readonly goalKey: string;
   readonly face: OrbitFace;
   readonly board: string | null;
+}
+
+interface OrbitTransientUiState {
+  readonly routeKey: string;
+  readonly focusedUnitId: string | null;
+  readonly focusedProjectId: OrbitProjectNodeId | null;
+  readonly selectedActionId: ActionId | null;
+  readonly selectedProjectItemId: string | null;
+  readonly clusterPage: number;
+  readonly renamingClusterId: string | null;
+  readonly sheetOpen: boolean;
+  readonly actionAskMode: boolean;
+}
+
+interface ProjectTabOverride {
+  readonly projectId: OrbitProjectNodeId;
+  readonly tab: OrbitProjectTab;
+  readonly searchTab: OrbitProjectTab | null;
+}
+
+function createEmptyTransientUiState(routeKey: string): OrbitTransientUiState {
+  return {
+    routeKey,
+    focusedUnitId: null,
+    focusedProjectId: null,
+    selectedActionId: null,
+    selectedProjectItemId: null,
+    clusterPage: 0,
+    renamingClusterId: null,
+    sheetOpen: false,
+    actionAskMode: false,
+  };
+}
+
+/**
+ * Keyed per `activeAction?.id` so `useActionSideChat`, attached side-chat note,
+ * and "Do this yourself next time" rule state reset cleanly on Action switches
+ * without effect-based state synchronization.
+ */
+function OrbitActionSessionScope({
+  actionId,
+  children,
+}: {
+  readonly actionId: ActionId | null;
+  readonly children: (session: OrbitActionSession) => ReactNode;
+}) {
+  const [attachedNote, setAttachedNote] = useState<string | null>(() => {
+    if (!actionId) return null;
+    const session = getActionSideChatSession(actionId);
+    if (!session?.attachedId) return null;
+    return session.history.find((item) => item.id === session.attachedId)?.answer ?? null;
+  });
+  const [saveRule, setSaveRule] = useState(false);
+  const [ruleText, setRuleText] = useState("");
+  const [ruleError, setRuleError] = useState(false);
+
+  const sideChat = useActionSideChat({
+    actionId,
+    attachedNote,
+    onAttachNote: setAttachedNote,
+  });
+
+  const focusRuleInput = () => {
+    requestAnimationFrame(() => {
+      document.querySelector<HTMLInputElement>("[data-orbit-rule-input]")?.focus();
+    });
+  };
+
+  const scrollAskIntoView = () => {
+    requestAnimationFrame(() => {
+      document
+        .querySelector<HTMLElement>("[data-orbit-action-answer]")
+        ?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    });
+  };
+
+  const validateRuleSelection = (
+    targetAction: Action,
+  ): { readonly ok: boolean; readonly text: string } => {
+    if (!saveRule || targetAction.echoProjectId === null) {
+      return { ok: true, text: "" };
+    }
+    const resolvedRule = ruleText.trim() || targetAction.recommendation?.suggestedRule?.trim() || "";
+    if (!resolvedRule) {
+      setRuleError(true);
+      focusRuleInput();
+      toastManager.add({
+        title: "Add a rule before answering",
+        description: 'Describe the rule to save, or uncheck "Do this yourself next time".',
+        type: "warning",
+      });
+      return { ok: false, text: "" };
+    }
+    setRuleError(false);
+    return { ok: true, text: resolvedRule };
+  };
+
+  const resetAfterResolve = () => {
+    setSaveRule(false);
+    setRuleText("");
+    setRuleError(false);
+    sideChat.clearAttached();
+  };
+
+  const submitExplain = (targetAction: Action) => {
+    scrollAskIntoView();
+    void sideChat.submitQuestion(
+      `Explain this Action in plain terms and what happens if I approve or decline it: "${targetAction.ask}"`,
+    );
+  };
+
+  return children({
+    sideChat,
+    attachedNote,
+    saveRule,
+    onSaveRuleChange: setSaveRule,
+    ruleText,
+    onRuleTextChange: setRuleText,
+    ruleError,
+    onRuleErrorChange: setRuleError,
+    focusRuleInput,
+    scrollAskIntoView,
+    validateRuleSelection,
+    resetAfterResolve,
+    submitExplain,
+  });
 }
 
 const SHEET_NESTED_OVERLAY_SELECTOR =
@@ -127,17 +269,18 @@ export function OrbitView({
 }) {
   const { state } = useEcho();
   const navigate = useNavigate();
+  const router = useRouter();
   const t3Threads = useT3ThreadShells();
   const t3Projects = useT3Projects();
 
   const clusters = useOrbitLayoutStore((s) => s.clusters);
   const pruneClusters = useOrbitLayoutStore((s) => s.pruneClusters);
   const setActiveProjectId = useSidebarScopeStore((s) => s.setActiveProjectId);
+  const boardEditing = useBoardEditStore((s) => s.editing);
 
   const rootRef = useRef<HTMLDivElement | null>(null);
   const laidRef = useRef<OrbitLaidResult | null>(null);
-  const lastProjectTabIdRef = useRef<OrbitProjectNodeId | null>(null);
-  const explainIdRef = useRef(0);
+  const lastHeadlineMeasureKeyRef = useRef<string>("");
 
   const [metrics, setMetrics] = useState<OrbitMetrics>(() =>
     computeOrbitMetrics(
@@ -155,45 +298,35 @@ export function OrbitView({
   const liveMatchSearchStr = useMatches({
     select: (matches) => serializeRouteSearch(matches.at(-1)?.search),
   });
-  const lastSearchRef = useRef<string>(
-    background ? useBackgroundRouteStore.getState().lastWorkspaceSearch : liveMatchSearchStr,
+  const backgroundWorkspaceSearch = useBackgroundRouteStore((s) => s.lastWorkspaceSearch);
+  const parsedSearch = parseSearchString(
+    background ? backgroundWorkspaceSearch : liveMatchSearchStr,
   );
-  if (!background) {
-    lastSearchRef.current = liveMatchSearchStr;
-  }
-  const parsedSearch = parseSearchString(background ? lastSearchRef.current : liveMatchSearchStr);
 
   // Interactive Orbit UI state
-  const [focusedUnitId, setFocusedUnitId] = useState<string | null>(null);
-  const [focusedProjectId, setFocusedProjectId] = useState<OrbitProjectNodeId | null>(null);
-  const [selectedActionId, setSelectedActionId] = useState<ActionId | null>(null);
-  const [selectedProjectItemId, setSelectedProjectItemId] = useState<string | null>(null);
-  const [projectTab, setProjectTab] = useState<OrbitProjectTab>(parsedSearch.tab ?? "actions");
+  const [projectTabOverride, setProjectTabOverride] = useState<ProjectTabOverride | null>(null);
   const [goalBoardFace, setGoalBoardFace] = useState<GoalBoardFaceState | null>(null);
-  const [clusterPage, setClusterPage] = useState(0);
-  const [renamingClusterId, setRenamingClusterId] = useState<string | null>(null);
-  const [sheetOpen, setSheetOpen] = useState(false);
-  const [actionAskMode, setActionAskMode] = useState(false);
-  const [explainPrompt, setExplainPrompt] = useState<OrbitExplainPrompt | null>(null);
   const [focusInputNonce, setFocusInputNonce] = useState(0);
 
   // Build derived world model
   const world = buildOrbitWorldModel(state, t3Threads, t3Projects, clusters);
 
   // Prune clusters pointing at deleted/archived projects once state is populated
+  const hasProjects = state.projects.size > 0;
   const activeProjectIdsKey = [...state.projects.values()]
     .filter((p) => p.status === "active")
     .map((p) => p.id)
     .sort()
     .join(",");
   useEffect(() => {
-    if (state.projects.size === 0) return;
-    const validIds = new Set<EchoProjectId>();
-    for (const p of state.projects.values()) {
-      if (p.status === "active") validIds.add(p.id);
-    }
+    if (!hasProjects) return;
+    const validIds = new Set<EchoProjectId>(
+      activeProjectIdsKey.length > 0
+        ? activeProjectIdsKey.split(",").map((id) => id as EchoProjectId)
+        : [],
+    );
     pruneClusters(validIds);
-  }, [activeProjectIdsKey, state.projects, pruneClusters]);
+  }, [hasProjects, activeProjectIdsKey, pruneClusters]);
 
   // Resolve active level, cluster (including synthetic g-idle Idle Zoom), project, goal, and action
   const activeCluster: OrbitCluster | null =
@@ -260,10 +393,98 @@ export function OrbitView({
         : parsedSearch.board
       : null;
 
+  const routeTransitionKey = `${target.pathname}\0${parsedSearch.cluster ?? ""}\0${level}\0${face}`;
+  const [transientState, setTransientState] = useState<OrbitTransientUiState>(() =>
+    createEmptyTransientUiState(routeTransitionKey),
+  );
+  const activeTransient =
+    transientState.routeKey === routeTransitionKey
+      ? transientState
+      : createEmptyTransientUiState(routeTransitionKey);
+
+  const {
+    focusedUnitId,
+    focusedProjectId,
+    selectedActionId,
+    selectedProjectItemId,
+    clusterPage,
+    renamingClusterId,
+    sheetOpen,
+    actionAskMode,
+  } = activeTransient;
+
+  const updateTransient = (
+    updater: (
+      prev: OrbitTransientUiState,
+    ) => Partial<Omit<OrbitTransientUiState, "routeKey">>,
+  ) => {
+    setTransientState((prev) => {
+      const base =
+        prev.routeKey === routeTransitionKey
+          ? prev
+          : createEmptyTransientUiState(routeTransitionKey);
+      return { ...base, ...updater(base) };
+    });
+  };
+
+  const setFocusedUnitId = (value: string | null) =>
+    updateTransient(() => ({ focusedUnitId: value }));
+  const setFocusedProjectId = (value: OrbitProjectNodeId | null) =>
+    updateTransient(() => ({ focusedProjectId: value }));
+  const setSelectedActionId = (value: ActionId | null) =>
+    updateTransient(() => ({ selectedActionId: value }));
+  const setSelectedProjectItemId = (value: string | null) =>
+    updateTransient(() => ({ selectedProjectItemId: value }));
+  const setClusterPage = (value: number) => updateTransient(() => ({ clusterPage: value }));
+  const setRenamingClusterId = (value: string | null) =>
+    updateTransient(() => ({ renamingClusterId: value }));
+  const setSheetOpen = (value: boolean | ((prev: boolean) => boolean)) =>
+    updateTransient((prev) => ({
+      sheetOpen: typeof value === "function" ? value(prev.sheetOpen) : value,
+    }));
+  const setActionAskMode = (value: boolean | ((prev: boolean) => boolean)) =>
+    updateTransient((prev) => ({
+      actionAskMode: typeof value === "function" ? value(prev.actionAskMode) : value,
+    }));
+
+  const defaultProjectTab: OrbitProjectTab =
+    activeProject && !activeProject.isLoose
+      ? activeProject.openActions.length > 0
+        ? "actions"
+        : activeProject.goals.length > 0
+          ? "goals"
+          : "threads"
+      : "actions";
+
+  const projectTab: OrbitProjectTab = (() => {
+    if ((level !== "project" && level !== "goal") || !activeProject || activeProject.isLoose) {
+      return parsedSearch.tab ?? "actions";
+    }
+    if (
+      projectTabOverride !== null &&
+      projectTabOverride.projectId === activeProject.id &&
+      (level === "goal" || projectTabOverride.searchTab === parsedSearch.tab)
+    ) {
+      return projectTabOverride.tab;
+    }
+    if (level === "project" && parsedSearch.tab) {
+      return parsedSearch.tab;
+    }
+    return defaultProjectTab;
+  })();
+
+  const setProjectTab = (nextTab: OrbitProjectTab, projectIdOverride?: OrbitProjectNodeId) => {
+    const pid = projectIdOverride ?? activeProject?.id ?? null;
+    if (!pid || pid === ORBIT_LOOSE_PROJECT_ID) return;
+    setProjectTabOverride({
+      projectId: pid,
+      tab: nextTab,
+      searchTab: parsedSearch.tab,
+    });
+  };
+
   const isActionComposer =
-    level === "action" &&
-    activeAction !== null &&
-    (activeAction.status === "open" || activeAction.status === "snoozed");
+    level === "action" && activeAction !== null && activeAction.status === "open";
   const showSheet = sheetOpen && !isActionComposer;
 
   // Keep sidebar sticky project scope aligned when navigating inside Orbit
@@ -276,51 +497,33 @@ export function OrbitView({
     }
   }, [background, level, activeProject, setActiveProjectId]);
 
-  // Reset transient per-level selection & rising sheet on route/level/face transitions
-  useEffect(() => {
-    setFocusedUnitId(null);
-    setFocusedProjectId(null);
-    setSelectedActionId(null);
-    setSelectedProjectItemId(null);
-    setActionAskMode(false);
-    setExplainPrompt(null);
-    setClusterPage(0);
-    setRenamingClusterId(null);
-    setSheetOpen(false);
-  }, [target.pathname, parsedSearch.cluster, level, face]);
-
-  // Clear local goal board face whenever leaving the active goal
-  useEffect(() => {
-    if (activeGoalKey === null) {
+  // Clear local goal board face and project tab override when router navigates to another workspace route
+  const onRouterResolved = useEffectEvent((pathname: string) => {
+    if (!isRecordableWorkspacePathname(pathname)) return;
+    const normalized = normalizePathname(pathname);
+    if (normalized !== target.pathname) {
       setGoalBoardFace(null);
-      return;
     }
-    setGoalBoardFace((prev) => (prev && prev.goalKey === activeGoalKey ? prev : null));
-  }, [activeGoalKey]);
+    const nextTarget = resolveEchoRouteTarget(normalized);
+    if (
+      !nextTarget ||
+      nextTarget.kind !== "orbit" ||
+      (nextTarget.orbitLevel !== "project" && nextTarget.orbitLevel !== "goal")
+    ) {
+      setProjectTabOverride(null);
+    } else if (
+      projectTabOverride !== null &&
+      nextTarget.echoProjectId !== projectTabOverride.projectId
+    ) {
+      setProjectTabOverride(null);
+    }
+  });
 
-  // Preserve projectTab across project <-> goal transitions; only default when switching projects
   useEffect(() => {
-    if (level !== "project" && level !== "goal") {
-      lastProjectTabIdRef.current = null;
-      return;
-    }
-    if (!activeProject || activeProject.isLoose) return;
-    if (level === "project" && parsedSearch.tab) {
-      lastProjectTabIdRef.current = activeProject.id;
-      setProjectTab(parsedSearch.tab);
-      return;
-    }
-    if (lastProjectTabIdRef.current !== activeProject.id) {
-      lastProjectTabIdRef.current = activeProject.id;
-      if (activeProject.openActions.length > 0) {
-        setProjectTab("actions");
-      } else if (activeProject.goals.length > 0) {
-        setProjectTab("goals");
-      } else {
-        setProjectTab("threads");
-      }
-    }
-  }, [level, activeProject?.id, parsedSearch.tab]);
+    return router.subscribe("onResolved", ({ toLocation }) => {
+      onRouterResolved(toLocation.pathname);
+    });
+  }, [router]);
 
   // Toggle `html[data-echo-orbit="true"]` to hide T3 sidebar edge-to-edge without extra overlay patches
   useLayoutEffect(() => {
@@ -363,11 +566,12 @@ export function OrbitView({
     };
   }, []);
 
+  const headlineMeasureKey = `${world.headline}\0${world.headlineLinks.length}`;
+
   // Measure headline & bottom composer kept boxes (NEVER .ob-sheet) with skirt-compatible snapping
   useLayoutEffect(() => {
     const el = rootRef.current;
     if (!el || face !== "orbit" || (level !== "home" && level !== "cluster")) {
-      setKeptRects(undefined);
       return;
     }
 
@@ -410,6 +614,7 @@ export function OrbitView({
         });
       }
 
+      lastHeadlineMeasureKeyRef.current = headlineMeasureKey;
       if (rects.length > 0) {
         setKeptRects((prev) => (areRectListsEqual(prev, rects) ? prev : rects));
       }
@@ -424,7 +629,10 @@ export function OrbitView({
       return () => ro.disconnect();
     }
     return undefined;
-  }, [metrics.W, metrics.H, metrics.u, level, face, world.headline, world.headlineLinks.length]);
+  }, [metrics.W, metrics.H, metrics.u, level, face, headlineMeasureKey]);
+
+  const activeKeptRects =
+    face === "orbit" && (level === "home" || level === "cluster") ? keptRects : undefined;
 
   // Track browser fullscreen state
   useEffect(() => {
@@ -545,17 +753,12 @@ export function OrbitView({
     setSelectedActionId(link.actionId);
   };
 
-  const handleExplainAction = (action: Action) => {
-    explainIdRef.current += 1;
-    setExplainPrompt({
-      id: explainIdRef.current,
-      actionId: action.id,
-      question: `Explain this Action in plain terms and what happens if I approve or decline it: "${action.ask}"`,
-    });
-  };
-
-  const handleAskAboutAction = () => {
-    setActionAskMode((prev) => !prev);
+  const handleAskAboutAction = (scrollAskIntoView?: (() => void) | undefined) => {
+    const nextAskMode = !actionAskMode;
+    setActionAskMode(nextAskMode);
+    if (nextAskMode) {
+      scrollAskIntoView?.();
+    }
     setFocusInputNonce((n) => n + 1);
   };
 
@@ -604,404 +807,335 @@ export function OrbitView({
     return null;
   })();
 
-  // Ref-backed latest keyboard context for a single stable window listener
-  const keyStateRef = useRef({
-    state,
-    world,
-    level,
-    face,
-    canBoard,
-    showSheet,
-    isActionComposer,
-    activeCluster,
-    activeProject,
-    activeGoal,
-    activeAction,
-    renamingClusterId,
-    focusedUnitId,
-    focusedProjectId,
-    selectedActionId,
-    selectedProjectItemId,
-    focusedActionModel,
-    focusedCheckModel,
-    focusedThreadModel,
-    goHome,
-    goProject,
-    goGoal,
-    goAction,
-    goThread,
-    handleSelectFace,
-    handleExitOrbit,
-    handleToggleFullscreen,
-  });
-  keyStateRef.current = {
-    state,
-    world,
-    level,
-    face,
-    canBoard,
-    showSheet,
-    isActionComposer,
-    activeCluster,
-    activeProject,
-    activeGoal,
-    activeAction,
-    renamingClusterId,
-    focusedUnitId,
-    focusedProjectId,
-    selectedActionId,
-    selectedProjectItemId,
-    focusedActionModel,
-    focusedCheckModel,
-    focusedThreadModel,
-    goHome,
-    goProject,
-    goGoal,
-    goAction,
-    goThread,
-    handleSelectFace,
-    handleExitOrbit,
-    handleToggleFullscreen,
-  };
-
   // Comprehensive Orbit keyboard navigation & shortcuts
-  useEffect(() => {
-    if (background) return;
+  const onWindowKeyDown = useEffectEvent((event: KeyboardEvent) => {
+    if (event.defaultPrevented || event.isComposing) return;
+    if (event.metaKey || event.ctrlKey || event.altKey) return;
 
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.defaultPrevented || event.isComposing) return;
-      if (event.metaKey || event.ctrlKey || event.altKey) return;
+    const key = event.key;
 
-      const cur = keyStateRef.current;
-      const key = event.key;
-
-      // When rising Orchestrator sheet is open: allow ONLY Escape (if no nested popup), C, and /
-      if (cur.showSheet) {
-        if (key === "Escape") {
-          if (
-            typeof document !== "undefined" &&
-            document.querySelector(SHEET_NESTED_OVERLAY_SELECTOR) !== null
-          ) {
-            return;
-          }
-          event.preventDefault();
-          setSheetOpen(false);
-          return;
-        }
-        if (isEditableOrModalActive(event.target)) return;
-        if (key === "c" || key === "C") {
-          event.preventDefault();
-          setSheetOpen(false);
-          return;
-        }
-        if (key === "/") {
-          event.preventDefault();
-          setFocusInputNonce((n) => n + 1);
-          return;
-        }
-        return;
-      }
-
-      // Escape navigation hierarchy
+    // When rising Orchestrator sheet is open: allow ONLY Escape (if no nested popup), C, and /
+    if (showSheet) {
       if (key === "Escape") {
-        if (isEditableOrModalActive(event.target)) return;
-        // Let BoardView's Escape listener exit edit mode instead of kicking back to Overview
-        if (cur.face === "board" && useBoardEditStore.getState().editing) {
-          return;
-        }
-        event.preventDefault();
-        if (cur.renamingClusterId) {
-          setRenamingClusterId(null);
-          return;
-        }
         if (
-          cur.focusedUnitId ||
-          cur.focusedProjectId ||
-          cur.selectedActionId ||
-          cur.selectedProjectItemId
+          typeof document !== "undefined" &&
+          document.querySelector(SHEET_NESTED_OVERLAY_SELECTOR) !== null
         ) {
-          setFocusedUnitId(null);
-          setFocusedProjectId(null);
-          setSelectedActionId(null);
-          setSelectedProjectItemId(null);
           return;
         }
-        if (cur.face === "board") {
-          cur.handleSelectFace("orbit");
-          return;
-        }
-        if (cur.level === "action") {
-          const action = cur.activeAction;
-          if (action) {
-            const linkedCheck = action.checkId
-              ? (cur.state.checks.get(action.checkId) ?? null)
-              : null;
-            const goalId = linkedCheck?.goalId ?? null;
-            const projectId = action.echoProjectId;
-            if (projectId && goalId && cur.state.goals.has(goalId)) {
-              cur.goGoal(projectId, goalId);
-              return;
-            }
-            if (projectId && cur.state.projects.has(projectId)) {
-              cur.goProject(projectId);
-              return;
-            }
-          }
-          cur.goHome();
-          return;
-        }
-        if (cur.level === "goal" && cur.activeProject && !cur.activeProject.isLoose) {
-          setProjectTab("goals");
-          cur.goProject(cur.activeProject.id as EchoProjectId);
-          return;
-        }
-        if (cur.level === "cluster" || cur.level === "project" || cur.level === "loose") {
-          cur.goHome();
-          return;
-        }
+        event.preventDefault();
+        setSheetOpen(false);
         return;
       }
-
       if (isEditableOrModalActive(event.target)) return;
-
-      // V: exit Orbit back to matching Dashboard view
-      if (key === "v" || key === "V") {
-        event.preventDefault();
-        cur.handleExitOrbit();
-        return;
-      }
-
-      // W: toggle Overview <-> Board face
-      if ((key === "w" || key === "W") && cur.canBoard) {
-        event.preventDefault();
-        cur.handleSelectFace(cur.face === "orbit" ? "board" : "orbit");
-        return;
-      }
-
-      // F: toggle fullscreen
-      if (key === "f" || key === "F") {
-        event.preventDefault();
-        cur.handleToggleFullscreen();
-        return;
-      }
-
-      // C: toggle rising Orchestrator conversation sheet
       if (key === "c" || key === "C") {
-        if (!cur.isActionComposer) {
-          event.preventDefault();
-          setSheetOpen((prev) => !prev);
-        }
+        event.preventDefault();
+        setSheetOpen(false);
         return;
       }
-
-      // /: focus bottom Orbit composer
       if (key === "/") {
         event.preventDefault();
         setFocusInputNonce((n) => n + 1);
         return;
       }
+      return;
+    }
 
-      // R: on open/snoozed Action stage focus answer composer
-      if ((key === "r" || key === "R") && cur.isActionComposer) {
+    // Escape navigation hierarchy
+    if (key === "Escape") {
+      if (isEditableOrModalActive(event.target)) return;
+      // Let BoardView's Escape listener exit edit mode instead of kicking back to Overview
+      if (face === "board" && boardEditing) {
+        return;
+      }
+      event.preventDefault();
+      if (renamingClusterId) {
+        setRenamingClusterId(null);
+        return;
+      }
+      if (focusedUnitId || focusedProjectId || selectedActionId || selectedProjectItemId) {
+        setFocusedUnitId(null);
+        setFocusedProjectId(null);
+        setSelectedActionId(null);
+        setSelectedProjectItemId(null);
+        return;
+      }
+      if (face === "board") {
+        handleSelectFace("orbit");
+        return;
+      }
+      if (level === "action") {
+        const action = activeAction;
+        if (action) {
+          const linkedCheck = action.checkId ? (state.checks.get(action.checkId) ?? null) : null;
+          const goalId = linkedCheck?.goalId ?? null;
+          const projectId = action.echoProjectId;
+          if (projectId && goalId && state.goals.has(goalId)) {
+            goGoal(projectId, goalId);
+            return;
+          }
+          if (projectId && state.projects.has(projectId)) {
+            goProject(projectId);
+            return;
+          }
+        }
+        goHome();
+        return;
+      }
+      if (level === "goal" && activeProject && !activeProject.isLoose) {
+        setProjectTab("goals", activeProject.id);
+        goProject(activeProject.id as EchoProjectId);
+        return;
+      }
+      if (level === "cluster" || level === "project" || level === "loose") {
+        goHome();
+        return;
+      }
+      return;
+    }
+
+    if (isEditableOrModalActive(event.target)) return;
+
+    // V: exit Orbit back to matching Dashboard view
+    if (key === "v" || key === "V") {
+      event.preventDefault();
+      handleExitOrbit();
+      return;
+    }
+
+    // W: toggle Overview <-> Board face
+    if ((key === "w" || key === "W") && canBoard) {
+      event.preventDefault();
+      handleSelectFace(face === "orbit" ? "board" : "orbit");
+      return;
+    }
+
+    // F: toggle fullscreen
+    if (key === "f" || key === "F") {
+      event.preventDefault();
+      handleToggleFullscreen();
+      return;
+    }
+
+    // C: toggle rising Orchestrator conversation sheet
+    if (key === "c" || key === "C") {
+      if (!isActionComposer) {
         event.preventDefault();
-        setActionAskMode(false);
-        setFocusInputNonce((n) => n + 1);
+        setSheetOpen((prev) => !prev);
+      }
+      return;
+    }
+
+    // /: focus bottom Orbit composer
+    if (key === "/") {
+      event.preventDefault();
+      setFocusInputNonce((n) => n + 1);
+      return;
+    }
+
+    // R: on open/snoozed Action stage focus answer composer
+    if ((key === "r" || key === "R") && isActionComposer) {
+      event.preventDefault();
+      setActionAskMode(false);
+      setFocusInputNonce((n) => n + 1);
+      return;
+    }
+
+    // J / K: next / previous open Action (ignored on Board face; scoped cleanly per level)
+    if (key === "j" || key === "J" || key === "k" || key === "K") {
+      if (face === "board") return;
+      const dir = key === "j" || key === "J" ? 1 : -1;
+
+      let scopeActions: ReadonlyArray<OrbitActionModel>;
+      if (level === "cluster" && activeCluster) {
+        const memberSet = new Set<OrbitProjectNodeId>(
+          activeCluster.id === ORBIT_IDLE_UNIT_ID
+            ? world.idleProjects.map((p) => p.id)
+            : activeCluster.projects,
+        );
+        scopeActions = world.openActions.filter((a) => memberSet.has(a.projectNodeId));
+      } else if (level === "loose") {
+        scopeActions =
+          world.looseProject?.openActions ??
+          world.openActions.filter((a) => a.echoProjectId === null);
+      } else if (level === "project" && activeProject) {
+        scopeActions = activeProject.openActions;
+      } else if (level === "goal" && activeProject && activeGoal) {
+        const goalActions = activeProject.openActions.filter((a) => a.goalId === activeGoal?.id);
+        scopeActions = goalActions.length > 0 ? goalActions : activeProject.openActions;
+      } else {
+        scopeActions = world.openActions;
+      }
+
+      if (scopeActions.length === 0) return;
+      event.preventDefault();
+
+      if (level === "action" && activeAction) {
+        const idx = scopeActions.findIndex((a) => a.id === activeAction?.id);
+        const nextIdx = idx < 0 ? 0 : (idx + dir + scopeActions.length) % scopeActions.length;
+        const nextAction = scopeActions[nextIdx];
+        if (nextAction) goAction(nextAction.id);
         return;
       }
 
-      // J / K: next / previous open Action (ignored on Board face; scoped cleanly per level)
-      if (key === "j" || key === "J" || key === "k" || key === "K") {
-        if (cur.face === "board") return;
-        const dir = key === "j" || key === "J" ? 1 : -1;
+      const curIdx = selectedActionId
+        ? scopeActions.findIndex((a) => a.id === selectedActionId)
+        : -1;
+      const nextIdx =
+        curIdx < 0
+          ? dir === 1
+            ? 0
+            : scopeActions.length - 1
+          : (curIdx + dir + scopeActions.length) % scopeActions.length;
+      const nextAction = scopeActions[nextIdx];
+      if (!nextAction) return;
 
-        let scopeActions: ReadonlyArray<OrbitActionModel>;
-        if (cur.level === "cluster" && cur.activeCluster) {
-          const memberSet = new Set<OrbitProjectNodeId>(
-            cur.activeCluster.id === ORBIT_IDLE_UNIT_ID
-              ? cur.world.idleProjects.map((p) => p.id)
-              : cur.activeCluster.projects,
-          );
-          scopeActions = cur.world.openActions.filter((a) => memberSet.has(a.projectNodeId));
-        } else if (cur.level === "loose") {
-          scopeActions =
-            cur.world.looseProject?.openActions ??
-            cur.world.openActions.filter((a) => a.echoProjectId === null);
-        } else if (cur.level === "project" && cur.activeProject) {
-          scopeActions = cur.activeProject.openActions;
-        } else if (cur.level === "goal" && cur.activeProject && cur.activeGoal) {
-          const goalActions = cur.activeProject.openActions.filter(
-            (a) => a.goalId === cur.activeGoal?.id,
-          );
-          scopeActions = goalActions.length > 0 ? goalActions : cur.activeProject.openActions;
-        } else {
-          scopeActions = cur.world.openActions;
+      if (level === "home" || level === "cluster") {
+        const parentCluster = world.clusters.find((c) =>
+          c.projects.includes(nextAction.projectNodeId as EchoProjectId),
+        );
+        setFocusedUnitId(
+          level === "home" && parentCluster ? parentCluster.id : nextAction.projectNodeId,
+        );
+        setFocusedProjectId(nextAction.projectNodeId);
+        setSelectedActionId(nextAction.id);
+      } else if (level === "project") {
+        setProjectTab("actions");
+        setSelectedActionId(nextAction.id);
+        setSelectedProjectItemId(`action:${nextAction.id}`);
+      } else if (level === "goal") {
+        setSelectedActionId(nextAction.id);
+        let matchingCheck: OrbitCheckModel | null = null;
+        if (activeGoal) {
+          if (nextAction.checkId) {
+            matchingCheck = activeGoal.checks.find((c) => c.id === nextAction.checkId) ?? null;
+          }
+          if (!matchingCheck) {
+            matchingCheck = activeGoal.checks.find((c) => c.actionId === nextAction.id) ?? null;
+          }
         }
+        setSelectedProjectItemId(
+          matchingCheck ? `check:${matchingCheck.id}` : `action:${nextAction.id}`,
+        );
+      } else if (level === "loose") {
+        setSelectedActionId(nextAction.id);
+        setSelectedProjectItemId(`action:${nextAction.id}`);
+      }
+      return;
+    }
 
-        if (scopeActions.length === 0) return;
-        event.preventDefault();
+    // Arrow keys: spatial neighbor navigation on Home & Cluster galaxy canvas
+    if (
+      (level === "home" || level === "cluster") &&
+      face === "orbit" &&
+      (key === "ArrowLeft" || key === "ArrowRight" || key === "ArrowUp" || key === "ArrowDown")
+    ) {
+      const laid = laidRef.current;
+      if (!laid || laid.units.length === 0) return;
+      event.preventDefault();
+      const dx = key === "ArrowRight" ? 1 : key === "ArrowLeft" ? -1 : 0;
+      const dy = key === "ArrowDown" ? 1 : key === "ArrowUp" ? -1 : 0;
+      const neighbor = findSpatialNeighbor(laid.units, focusedUnitId, dx, dy);
+      if (neighbor) {
+        const leadMember = neighbor.visibleMembers[0]?.projectId ?? null;
+        setFocusedUnitId(neighbor.id);
+        setFocusedProjectId(leadMember);
+        if (neighbor.kind === "cluster" || neighbor.kind === "idle") {
+          setSelectedActionId(null);
+        } else {
+          const p = leadMember ? world.projectsById.get(leadMember) : null;
+          setSelectedActionId(p?.openActions[0]?.id ?? null);
+        }
+      }
+      return;
+    }
 
-        if (cur.level === "action" && cur.activeAction) {
-          const idx = scopeActions.findIndex((a) => a.id === cur.activeAction?.id);
-          const nextIdx =
-            idx < 0 ? 0 : (idx + dir + scopeActions.length) % scopeActions.length;
-          const nextAction = scopeActions[nextIdx];
-          if (nextAction) cur.goAction(nextAction.id);
+    // Enter: activate focused item on Home/Cluster/Project/Goal/Loose views
+    if (key === "Enter" && face === "orbit") {
+      const el = event.target instanceof Element ? event.target : null;
+      if (el?.closest('button, a[href], [role="button"], [role="menuitem"], [role="option"]')) {
+        return;
+      }
+
+      if (level === "home" || level === "cluster") {
+        const focusedIsCluster =
+          focusedUnitId !== null &&
+          (focusedUnitId === ORBIT_IDLE_UNIT_ID ||
+            world.clusters.some((c) => c.id === focusedUnitId));
+
+        if (selectedActionId) {
+          event.preventDefault();
+          goAction(selectedActionId);
+          return;
+        }
+        if (focusedIsCluster && focusedUnitId) {
+          event.preventDefault();
+          goHome({ cluster: focusedUnitId });
+          return;
+        }
+        if (focusedProjectId) {
+          event.preventDefault();
+          goProject(focusedProjectId);
           return;
         }
 
-        const curIdx = cur.selectedActionId
-          ? scopeActions.findIndex((a) => a.id === cur.selectedActionId)
-          : -1;
-        const nextIdx =
-          curIdx < 0
-            ? dir === 1
-              ? 0
-              : scopeActions.length - 1
-            : (curIdx + dir + scopeActions.length) % scopeActions.length;
-        const nextAction = scopeActions[nextIdx];
-        if (!nextAction) return;
-
-        if (cur.level === "home" || cur.level === "cluster") {
-          const parentCluster = cur.world.clusters.find((c) =>
-            c.projects.includes(nextAction.projectNodeId as EchoProjectId),
+        // Calm Home / Cluster: 1st Enter focuses the lead open Action, 2nd Enter opens it
+        const leadAction =
+          level === "cluster" && activeCluster
+            ? (() => {
+                const memberSet = new Set<OrbitProjectNodeId>(
+                  activeCluster.id === ORBIT_IDLE_UNIT_ID
+                    ? world.idleProjects.map((p) => p.id)
+                    : activeCluster.projects,
+                );
+                return world.openActions.find((a) => memberSet.has(a.projectNodeId)) ?? null;
+              })()
+            : (world.openActions[0] ?? null);
+        if (leadAction) {
+          event.preventDefault();
+          const parentCluster = world.clusters.find((c) =>
+            c.projects.includes(leadAction.projectNodeId as EchoProjectId),
           );
           setFocusedUnitId(
-            cur.level === "home" && parentCluster ? parentCluster.id : nextAction.projectNodeId,
+            level === "home" && parentCluster ? parentCluster.id : leadAction.projectNodeId,
           );
-          setFocusedProjectId(nextAction.projectNodeId);
-          setSelectedActionId(nextAction.id);
-        } else if (cur.level === "project") {
-          setProjectTab("actions");
-          setSelectedActionId(nextAction.id);
-          setSelectedProjectItemId(`action:${nextAction.id}`);
-        } else if (cur.level === "goal") {
-          setSelectedActionId(nextAction.id);
-          const matchingCheck = cur.activeGoal
-            ? (nextAction.checkId
-                ? (cur.activeGoal.checks.find((c) => c.id === nextAction.checkId) ?? null)
-                : null) ??
-              (cur.activeGoal.checks.find((c) => c.actionId === nextAction.id) ?? null)
-            : null;
-          setSelectedProjectItemId(
-            matchingCheck ? `check:${matchingCheck.id}` : `action:${nextAction.id}`,
-          );
-        } else if (cur.level === "loose") {
-          setSelectedActionId(nextAction.id);
-          setSelectedProjectItemId(`action:${nextAction.id}`);
+          setFocusedProjectId(leadAction.projectNodeId);
+          setSelectedActionId(leadAction.id);
         }
         return;
       }
 
-      // Arrow keys: spatial neighbor navigation on Home & Cluster galaxy canvas
-      if (
-        (cur.level === "home" || cur.level === "cluster") &&
-        cur.face === "orbit" &&
-        (key === "ArrowLeft" || key === "ArrowRight" || key === "ArrowUp" || key === "ArrowDown")
-      ) {
-        const laid = laidRef.current;
-        if (!laid || laid.units.length === 0) return;
-        event.preventDefault();
-        const dx = key === "ArrowRight" ? 1 : key === "ArrowLeft" ? -1 : 0;
-        const dy = key === "ArrowDown" ? 1 : key === "ArrowUp" ? -1 : 0;
-        const neighbor = findSpatialNeighbor(laid.units, cur.focusedUnitId, dx, dy);
-        if (neighbor) {
-          const leadMember = neighbor.visibleMembers[0]?.projectId ?? null;
-          setFocusedUnitId(neighbor.id);
-          setFocusedProjectId(leadMember);
-          if (neighbor.kind === "cluster" || neighbor.kind === "idle") {
-            setSelectedActionId(null);
+      if (level === "project" || level === "goal" || level === "loose") {
+        if (focusedActionModel) {
+          event.preventDefault();
+          goAction(focusedActionModel.id);
+        } else if (focusedCheckModel) {
+          if (focusedCheckModel.actionId) {
+            event.preventDefault();
+            goAction(focusedCheckModel.actionId);
+          } else if (focusedCheckModel.linkedThreadIds[0]) {
+            event.preventDefault();
+            goThread(
+              focusedCheckModel.linkedThreadIds[0].environmentId,
+              focusedCheckModel.linkedThreadIds[0].threadId,
+            );
+          }
+        } else if (focusedThreadModel) {
+          event.preventDefault();
+          if (focusedThreadModel.actionId) {
+            goAction(focusedThreadModel.actionId);
           } else {
-            const p = leadMember ? cur.world.projectsById.get(leadMember) : null;
-            setSelectedActionId(p?.openActions[0]?.id ?? null);
-          }
-        }
-        return;
-      }
-
-      // Enter: activate focused item on Home/Cluster/Project/Goal/Loose views
-      if (key === "Enter" && cur.face === "orbit") {
-        const el = event.target instanceof Element ? event.target : null;
-        if (el?.closest('button, a[href], [role="button"], [role="menuitem"], [role="option"]')) {
-          return;
-        }
-
-        if (cur.level === "home" || cur.level === "cluster") {
-          const focusedIsCluster =
-            cur.focusedUnitId !== null &&
-            (cur.focusedUnitId === ORBIT_IDLE_UNIT_ID ||
-              cur.world.clusters.some((c) => c.id === cur.focusedUnitId));
-
-          if (cur.selectedActionId) {
-            event.preventDefault();
-            cur.goAction(cur.selectedActionId);
-            return;
-          }
-          if (focusedIsCluster && cur.focusedUnitId) {
-            event.preventDefault();
-            cur.goHome({ cluster: cur.focusedUnitId });
-            return;
-          }
-          if (cur.focusedProjectId) {
-            event.preventDefault();
-            cur.goProject(cur.focusedProjectId);
-            return;
-          }
-
-          // Calm Home / Cluster: 1st Enter focuses the lead open Action, 2nd Enter opens it
-          const leadAction =
-            cur.level === "cluster" && cur.activeCluster
-              ? (() => {
-                  const memberSet = new Set<OrbitProjectNodeId>(
-                    cur.activeCluster.id === ORBIT_IDLE_UNIT_ID
-                      ? cur.world.idleProjects.map((p) => p.id)
-                      : cur.activeCluster.projects,
-                  );
-                  return cur.world.openActions.find((a) => memberSet.has(a.projectNodeId)) ?? null;
-                })()
-              : (cur.world.openActions[0] ?? null);
-          if (leadAction) {
-            event.preventDefault();
-            const parentCluster = cur.world.clusters.find((c) =>
-              c.projects.includes(leadAction.projectNodeId as EchoProjectId),
-            );
-            setFocusedUnitId(
-              cur.level === "home" && parentCluster ? parentCluster.id : leadAction.projectNodeId,
-            );
-            setFocusedProjectId(leadAction.projectNodeId);
-            setSelectedActionId(leadAction.id);
-          }
-          return;
-        }
-
-        if (cur.level === "project" || cur.level === "goal" || cur.level === "loose") {
-          if (cur.focusedActionModel) {
-            event.preventDefault();
-            cur.goAction(cur.focusedActionModel.id);
-          } else if (cur.focusedCheckModel) {
-            if (cur.focusedCheckModel.actionId) {
-              event.preventDefault();
-              cur.goAction(cur.focusedCheckModel.actionId);
-            } else if (cur.focusedCheckModel.linkedThreadIds[0]) {
-              event.preventDefault();
-              cur.goThread(
-                cur.focusedCheckModel.linkedThreadIds[0].environmentId,
-                cur.focusedCheckModel.linkedThreadIds[0].threadId,
-              );
-            }
-          } else if (cur.focusedThreadModel) {
-            event.preventDefault();
-            if (cur.focusedThreadModel.actionId) {
-              cur.goAction(cur.focusedThreadModel.actionId);
-            } else {
-              cur.goThread(cur.focusedThreadModel.environmentId, cur.focusedThreadModel.threadId);
-            }
+            goThread(focusedThreadModel.environmentId, focusedThreadModel.threadId);
           }
         }
       }
-    };
+    }
+  });
 
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
+  useEffect(() => {
+    if (background) return;
+    window.addEventListener("keydown", onWindowKeyDown);
+    return () => window.removeEventListener("keydown", onWindowKeyDown);
   }, [background]);
 
   const boardScopeProjectId: EchoProjectId | null =
@@ -1039,7 +1173,7 @@ export function OrbitView({
         onGoCluster={(cid) => goHome({ cluster: cid })}
         onGoProject={(pid) => {
           if (level === "goal" && pid === activeProject?.id) {
-            setProjectTab("goals");
+            setProjectTab("goals", pid);
           }
           goProject(pid);
         }}
@@ -1049,148 +1183,165 @@ export function OrbitView({
         onExitOrbit={handleExitOrbit}
       />
 
-      {/* Main workspace body */}
-      <main className="ob-main">
-        {face === "board" && canBoard ? (
-          <div className="ob-board-host" data-orbit-board-face="">
-            <BoardView
-              echoProjectId={boardScopeProjectId}
-              boardSlug={boardSlug}
-              embeddedInOrbit
-              onSelectBoardSlug={(slug) => handleSelectFace("board", slug)}
-              onAskOrchestrator={() => setSheetOpen(true)}
-            />
-          </div>
-        ) : level === "home" && world.isEmptyHome ? (
-          <div className="ob-empty-home" data-orbit-empty-home="">
-            <div className="ob-empty-card">
-              <h1>Echo is ready on {world.masterEnvName}.</h1>
-              <p>
-                Create a project to group repositories, define goals with verifiable checks, and let
-                the orchestrator keep everything moving in orbit.
-              </p>
-              <Button size="sm" onClick={() => setCreateProjectOpen(true)}>
-                <FolderPlusIcon className="size-4" />
-                <span>New project</span>
-              </Button>
-            </div>
-          </div>
-        ) : level === "home" || level === "cluster" ? (
-          <OrbitCanvas
-            world={world}
-            metrics={metrics}
-            level={level}
-            clusterId={activeCluster?.id ?? null}
-            clusterPage={clusterPage}
-            onChangeClusterPage={setClusterPage}
-            focusedUnitId={focusedUnitId}
-            focusedProjectId={focusedProjectId}
-            selectedActionId={selectedActionId}
-            renamingClusterId={renamingClusterId}
-            onFocusChange={(uid, pid, aid) => {
-              setFocusedUnitId(uid);
-              setFocusedProjectId(pid);
-              setSelectedActionId(aid ?? null);
-            }}
-            onOpenProject={(pid) => goProject(pid)}
-            onOpenAction={(aid) => goAction(aid)}
-            onOpenThread={(envId, tid) => goThread(envId, tid)}
-            onOpenCluster={(cid) => goHome({ cluster: cid })}
-            onBackFromCluster={() => goHome()}
-            onStartRenameCluster={setRenamingClusterId}
-            onSelectHeadlineLink={handleSelectHeadlineLink}
-            onLaidChange={(nextLaid) => {
-              laidRef.current = nextLaid;
-            }}
-            keptRects={keptRects}
-          />
-        ) : level === "project" || level === "goal" || level === "loose" ? (
-          <OrbitProjectView
-            world={world}
-            metrics={metrics}
-            level={level}
-            project={activeProject}
-            goal={activeGoal}
-            tab={projectTab}
-            onTabChange={setProjectTab}
-            selectedItemId={selectedProjectItemId}
-            onSelectItem={(id) => {
-              setSelectedProjectItemId(id);
-              if (!id || !id.startsWith("action:")) {
-                setSelectedActionId(null);
-              }
-            }}
-            onOpenAction={(aid) => goAction(aid)}
-            onOpenGoal={(pid, gid) => goGoal(pid, gid)}
-            onBackToProject={(pid) => {
-              setProjectTab("goals");
-              goProject(pid);
-            }}
-            onOpenThread={(envId, tid) => goThread(envId, tid)}
-            onOpenDashboardGoal={(pid, gid) =>
-              void navigate({
-                to: "/echo/projects/$projectId/goals/$goalId",
-                params: { projectId: pid, goalId: gid },
-              })
-            }
-          />
-        ) : (
-          <OrbitActionStage
-            action={activeAction}
-            world={world}
-            metrics={metrics}
-            onAdvanceAction={(nextId) => {
-              if (nextId) {
-                goAction(nextId);
-              } else {
-                goHome();
-              }
-            }}
-            onOpenProject={(pid) => goProject(pid)}
-            onOpenGoal={(pid, gid) => goGoal(pid, gid)}
-            onOpenThread={(envId, tid) => goThread(envId, tid)}
-            onOpenInDashboard={(aid) =>
-              void navigate({
-                to: "/echo/actions/$actionId",
-                params: { actionId: aid },
-              })
-            }
-            onExplainAction={handleExplainAction}
-            onAskAboutAction={handleAskAboutAction}
-          />
-        )}
-      </main>
+      <div className="pointer-events-none absolute inset-x-0 top-[var(--workspace-topbar-height,52px)] z-30 [&>*]:pointer-events-auto">
+        <EchoOfflineBanner />
+      </div>
 
-      {/* Floating bottom composer & rising Orchestrator sheet */}
-      <OrbitComposer
-        level={level}
-        face={face}
-        metrics={metrics}
-        activeProject={activeProject}
-        activeAction={activeAction}
-        sheetOpen={sheetOpen}
-        onSheetOpenChange={setSheetOpen}
-        actionAskMode={actionAskMode}
-        onActionAskModeChange={setActionAskMode}
-        explainPrompt={explainPrompt}
-        focusedAction={focusedActionModel}
-        focusedCheck={focusedCheckModel}
-        focusedThread={focusedThreadModel}
-        focusInputNonce={focusInputNonce}
-        onOpenAction={(aid) => goAction(aid)}
-        onOpenThread={(envId, tid) => goThread(envId, tid)}
-        onActionResolved={(resolvedId) => {
-          const nextId = getNextActionAfterRemoval(
-            world.openActions.map((a) => a.action),
-            resolvedId,
-          );
-          if (nextId) {
-            goAction(nextId);
-          } else {
-            goHome();
-          }
-        }}
-      />
+      <OrbitActionSessionScope
+        key={activeAction?.id ?? "__none__"}
+        actionId={activeAction?.id ?? null}
+      >
+        {(actionSession) => (
+          <>
+            {/* Main workspace body */}
+            <main className="ob-main">
+              {face === "board" && canBoard ? (
+                <div className="ob-board-host" data-orbit-board-face="">
+                  <BoardView
+                    echoProjectId={boardScopeProjectId}
+                    boardSlug={boardSlug}
+                    embeddedInOrbit
+                    onSelectBoardSlug={(slug) => handleSelectFace("board", slug)}
+                    onAskOrchestrator={() => setSheetOpen(true)}
+                  />
+                </div>
+              ) : level === "home" && world.isEmptyHome ? (
+                <div className="ob-empty-home" data-orbit-empty-home="">
+                  <Empty className="max-w-lg">
+                    <EmptyHeader>
+                      <EmptyTitle>Echo is ready on {world.masterEnvName}.</EmptyTitle>
+                      <EmptyDescription>
+                        Create a project to group repositories, define goals with verifiable checks,
+                        and let the orchestrator keep everything moving in orbit.
+                      </EmptyDescription>
+                    </EmptyHeader>
+                    <Button size="sm" onClick={() => setCreateProjectOpen(true)}>
+                      <FolderPlusIcon className="size-4" />
+                      <span>New project</span>
+                    </Button>
+                  </Empty>
+                </div>
+              ) : level === "home" || level === "cluster" ? (
+                <OrbitCanvas
+                  world={world}
+                  metrics={metrics}
+                  level={level}
+                  clusterId={activeCluster?.id ?? null}
+                  clusterPage={clusterPage}
+                  onChangeClusterPage={setClusterPage}
+                  focusedUnitId={focusedUnitId}
+                  focusedProjectId={focusedProjectId}
+                  selectedActionId={selectedActionId}
+                  renamingClusterId={renamingClusterId}
+                  onFocusChange={(uid, pid, aid) => {
+                    setFocusedUnitId(uid);
+                    setFocusedProjectId(pid);
+                    setSelectedActionId(aid ?? null);
+                  }}
+                  onOpenProject={(pid) => goProject(pid)}
+                  onOpenAction={(aid) => goAction(aid)}
+                  onOpenThread={(envId, tid) => goThread(envId, tid)}
+                  onOpenCluster={(cid) => goHome({ cluster: cid })}
+                  onBackFromCluster={() => goHome()}
+                  onStartRenameCluster={setRenamingClusterId}
+                  onSelectHeadlineLink={handleSelectHeadlineLink}
+                  onLaidChange={(nextLaid) => {
+                    laidRef.current = nextLaid;
+                  }}
+                  keptRects={activeKeptRects}
+                />
+              ) : level === "project" || level === "goal" || level === "loose" ? (
+                <OrbitProjectView
+                  world={world}
+                  metrics={metrics}
+                  level={level}
+                  project={activeProject}
+                  goal={activeGoal}
+                  tab={projectTab}
+                  onTabChange={setProjectTab}
+                  selectedItemId={selectedProjectItemId}
+                  onSelectItem={(id) => {
+                    setSelectedProjectItemId(id);
+                    if (!id || !id.startsWith("action:")) {
+                      setSelectedActionId(null);
+                    }
+                  }}
+                  onOpenAction={(aid) => goAction(aid)}
+                  onOpenGoal={(pid, gid) => goGoal(pid, gid)}
+                  onBackToProject={(pid) => {
+                    setProjectTab("goals", pid);
+                    goProject(pid);
+                  }}
+                  onOpenThread={(envId, tid) => goThread(envId, tid)}
+                  onOpenDashboardGoal={(pid, gid) =>
+                    void navigate({
+                      to: "/echo/projects/$projectId/goals/$goalId",
+                      params: { projectId: pid, goalId: gid },
+                    })
+                  }
+                />
+              ) : (
+                <OrbitActionStage
+                  action={activeAction}
+                  world={world}
+                  metrics={metrics}
+                  actionAskMode={actionAskMode}
+                  actionSession={actionSession}
+                  onAdvanceAction={(nextId) => {
+                    if (nextId) {
+                      goAction(nextId);
+                    } else {
+                      goHome();
+                    }
+                  }}
+                  onOpenProject={(pid) => goProject(pid)}
+                  onOpenGoal={(pid, gid) => goGoal(pid, gid)}
+                  onOpenThread={(envId, tid) => goThread(envId, tid)}
+                  onOpenInDashboard={(aid) =>
+                    void navigate({
+                      to: "/echo/actions/$actionId",
+                      params: { actionId: aid },
+                    })
+                  }
+                  onAskAboutAction={() => handleAskAboutAction(actionSession.scrollAskIntoView)}
+                />
+              )}
+            </main>
+
+            {/* Floating bottom composer & rising Orchestrator sheet */}
+            <OrbitComposer
+              level={level}
+              face={face}
+              metrics={metrics}
+              activeProject={activeProject}
+              activeAction={activeAction}
+              actionSession={isActionComposer ? actionSession : null}
+              background={background}
+              sheetOpen={sheetOpen}
+              onSheetOpenChange={setSheetOpen}
+              actionAskMode={actionAskMode}
+              onActionAskModeChange={setActionAskMode}
+              focusedAction={focusedActionModel}
+              focusedCheck={focusedCheckModel}
+              focusedThread={focusedThreadModel}
+              focusInputNonce={focusInputNonce}
+              onOpenAction={(aid) => goAction(aid)}
+              onOpenThread={(envId, tid) => goThread(envId, tid)}
+              onActionResolved={(resolvedId) => {
+                const nextId = getNextActionAfterRemoval(
+                  world.openActions.map((a) => a.action),
+                  resolvedId,
+                );
+                if (nextId) {
+                  goAction(nextId);
+                } else {
+                  goHome();
+                }
+              }}
+            />
+          </>
+        )}
+      </OrbitActionSessionScope>
 
       <CreateProjectDialog
         open={createProjectOpen}

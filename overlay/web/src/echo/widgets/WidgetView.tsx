@@ -63,6 +63,7 @@ import {
   formatShortDate,
   relativeTime,
 } from "../components/EchoBrand";
+import { acquireLockedComposerFocus } from "../components/lockedComposerFocus";
 import {
   Alert,
   AlertDescription,
@@ -86,6 +87,7 @@ import {
   EmptyDescription,
   EmptyHeader,
   EmptyTitle,
+  InlineButton,
   Input,
   Menu,
   MenuItem,
@@ -103,12 +105,14 @@ import {
   SelectTrigger,
   SelectValue,
   SettingsGroup,
+  SettingsSection,
   SharedTooltipTrigger,
   Skeleton,
   Spinner,
   Textarea,
   Toggle,
   ToggleGroup,
+  WorkspacePageContainer,
   cn,
   scopeThreadRef,
   toastManager,
@@ -125,16 +129,6 @@ const STUDIO_TABS: ReadonlyArray<{ readonly id: StudioTab; readonly label: strin
   { id: "code", label: "Code" },
   { id: "history", label: "History" },
 ];
-
-const WIDGET_BUILDER_PERMISSIONS_LOCK_CSS = `
-[data-echo-orchestrator-chat] [data-resting-block="mode"],
-[data-echo-orchestrator-chat] [data-resting-controls-overflow],
-html[data-echo-orch-focus="true"] [data-composer-permissions-trigger],
-html[data-echo-orch-focus="true"] [data-slot="menu-popup"]:has([data-composer-permissions]),
-html[data-echo-orch-focus="true"] [data-slot="popover-popup"] div:has(> [data-composer-permissions-trigger]:only-child) {
-  display: none !important;
-}
-`;
 
 function formatRefreshInterval(seconds: number): string {
   if (seconds < 60) return `Every ${seconds}s`;
@@ -207,7 +201,7 @@ function WidgetViewInner({ slug }: { readonly slug: WidgetSlug }) {
   const [activeTab, setActiveTab] = useState<StudioTab>("preview");
   const [files, setFiles] = useState<Record<string, string>>({});
   const [savedFiles, setSavedFiles] = useState<Record<string, string>>({});
-  const [filesLoading, setFilesLoading] = useState(true);
+  const [hasLoadedInitialFiles, setHasLoadedInitialFiles] = useState(false);
   const [activeFile, setActiveFile] = useState("index.ts");
   const [codeLayout, setCodeLayout] = useState<"editor" | "split">("editor");
   const [sdkRefOpen, setSdkRefOpen] = useState(false);
@@ -224,7 +218,6 @@ function WidgetViewInner({ slug }: { readonly slug: WidgetSlug }) {
     readonly threadId: ThreadId;
   } | null>(null);
   const [builderEnsureError, setBuilderEnsureError] = useState<string | null>(null);
-  const [builderRetryNonce, setBuilderRetryNonce] = useState(0);
   const [busy, setBusy] = useState(false);
   const [boardBusyId, setBoardBusyId] = useState<string | null>(null);
   const [deleteDialogOpen, setDeleteDialogOpen] = useState(false);
@@ -236,6 +229,7 @@ function WidgetViewInner({ slug }: { readonly slug: WidgetSlug }) {
   const activeFileRef = useRef("index.ts");
   const builderPaneRef = useRef<HTMLElement>(null);
   const ensuringBuilderRef = useRef(false);
+  const releaseLockedFocusRef = useRef<(() => void) | null>(null);
 
   useEffect(() => {
     const timer = window.setInterval(() => setNowMs(Date.now()), 30_000);
@@ -246,6 +240,8 @@ function WidgetViewInner({ slug }: { readonly slug: WidgetSlug }) {
   const isCustom = widget?.kind === "custom";
   const isBuilding = isCustom && widget.status === "building";
   const widgetCommitSha = isCustom ? widget.gitCommitSha : undefined;
+  const waitingForInitialBuildCommit = isBuilding && widgetCommitSha === null;
+  const filesLoading = isCustom && !waitingForInitialBuildCommit && !hasLoadedInitialFiles;
   const activeProjects = selectActiveProjects(state);
 
   const hasUnsavedChanges = Object.keys(files).some((name) => files[name] !== savedFiles[name]);
@@ -309,16 +305,16 @@ function WidgetViewInner({ slug }: { readonly slug: WidgetSlug }) {
     status,
     builderThreadId,
     builderEnsureError,
-    builderRetryNonce,
     mutate,
     slug,
   ]);
 
   // Scope portal-rendered Model Picker permission hiding strictly to interactions inside the
-  // Widget Builder pane so regular T3 work threads retain their full Permissions controls.
+  // Widget Builder pane via ref-counted focus tracking so sibling panes never race.
   useEffect(() => {
     if (!isCustom || !builderOpen) {
-      delete document.documentElement.dataset.echoOrchFocus;
+      releaseLockedFocusRef.current?.();
+      releaseLockedFocusRef.current = null;
       return;
     }
     const handleGlobalInteraction = (event: Event) => {
@@ -330,20 +326,24 @@ function WidgetViewInner({ slug }: { readonly slug: WidgetSlug }) {
             ? target.parentElement
             : null;
       if (element && builderPaneRef.current?.contains(element)) {
-        document.documentElement.dataset.echoOrchFocus = "true";
+        if (!releaseLockedFocusRef.current) {
+          releaseLockedFocusRef.current = acquireLockedComposerFocus();
+        }
         return;
       }
       if (element?.closest('[data-slot="popover-popup"], [data-slot="menu-popup"]')) {
         return;
       }
-      delete document.documentElement.dataset.echoOrchFocus;
+      releaseLockedFocusRef.current?.();
+      releaseLockedFocusRef.current = null;
     };
     window.addEventListener("pointerdown", handleGlobalInteraction, true);
     window.addEventListener("focusin", handleGlobalInteraction, true);
     return () => {
       window.removeEventListener("pointerdown", handleGlobalInteraction, true);
       window.removeEventListener("focusin", handleGlobalInteraction, true);
-      delete document.documentElement.dataset.echoOrchFocus;
+      releaseLockedFocusRef.current?.();
+      releaseLockedFocusRef.current = null;
     };
   }, [isCustom, builderOpen]);
 
@@ -351,18 +351,11 @@ function WidgetViewInner({ slug }: { readonly slug: WidgetSlug }) {
   // Automatically reloads live whenever `widget.gitCommitSha` changes (e.g. after the builder thread commits),
   // preserving unsaved local edits if `hasUnsavedChanges` is true.
   useEffect(() => {
-    if (!isCustom || widgetCommitSha === undefined) return;
-    if (isBuilding && widgetCommitSha === null) {
-      setFilesLoading(false);
-      return;
-    }
+    if (!isCustom || widgetCommitSha === undefined || waitingForInitialBuildCommit) return;
     if (loadedCommitRef.current === widgetCommitSha) return;
     const isInitialLoad = loadedCommitRef.current === undefined;
     let active = true;
     const load = async () => {
-      if (isInitialLoad) {
-        setFilesLoading(true);
-      }
       try {
         const [loadedFiles, loadedHistory] = await Promise.all([
           rpc<Record<string, string>>(ECHO_RPC_METHODS.widgetsReadFiles, { slug }),
@@ -397,7 +390,7 @@ function WidgetViewInner({ slug }: { readonly slug: WidgetSlug }) {
         }
       } finally {
         if (active && isInitialLoad) {
-          setFilesLoading(false);
+          setHasLoadedInitialFiles(true);
         }
       }
     };
@@ -405,7 +398,7 @@ function WidgetViewInner({ slug }: { readonly slug: WidgetSlug }) {
     return () => {
       active = false;
     };
-  }, [isCustom, isBuilding, rpc, slug, widgetCommitSha]);
+  }, [isCustom, isBuilding, loadedCommitRef, rpc, slug, waitingForInitialBuildCommit, widgetCommitSha]);
 
   if (!widget && state.status === "connecting") {
     return (
@@ -414,13 +407,13 @@ function WidgetViewInner({ slug }: { readonly slug: WidgetSlug }) {
           scrollFade
           focusRing={false}
           viewportTabIndex={-1}
-          className="topbar-scroll-fade min-h-0 flex-1"
+          className="min-h-0 flex-1"
         >
-          <div className="mx-auto w-full max-w-[920px] space-y-6 px-6 py-6 sm:px-8">
+          <WorkspacePageContainer width="readable">
             <Skeleton className="h-8 w-56 rounded-lg" />
             <Skeleton className="h-64 w-full rounded-xl" />
             <Skeleton className="h-36 w-full rounded-xl" />
-          </div>
+          </WorkspacePageContainer>
         </ScrollArea>
       </div>
     );
@@ -617,10 +610,10 @@ function WidgetViewInner({ slug }: { readonly slug: WidgetSlug }) {
           scrollFade
           focusRing={false}
           viewportTabIndex={-1}
-          className="topbar-scroll-fade min-h-0 flex-1"
+          className="min-h-0 flex-1"
         >
-          <div className="mx-auto w-full max-w-[920px] space-y-6 px-6 py-6 pb-16 sm:px-8">
-            <header className="space-y-1.5">
+          <WorkspacePageContainer width="readable" className="gap-6 pb-16">
+            <header className="space-y-1.5 px-3 sm:px-4">
               <div className="flex items-center gap-2.5">
                 <BuiltinWidgetIcon slug={builtinSlug} className="size-5" />
                 <h1 className="text-xl font-semibold tracking-[-0.02em] text-foreground">
@@ -635,7 +628,7 @@ function WidgetViewInner({ slug }: { readonly slug: WidgetSlug }) {
             </header>
 
             {/* Preview toolbar */}
-            <div className="flex flex-wrap items-center gap-3">
+            <div className="flex flex-wrap items-center gap-3 px-3 sm:px-4">
               <div className="flex items-center gap-2">
                 <span className="text-xs font-medium text-muted-foreground">Size</span>
                 <ToggleGroup
@@ -647,7 +640,7 @@ function WidgetViewInner({ slug }: { readonly slug: WidgetSlug }) {
                   }}
                 >
                   {WIDGET_SIZE_ORDER.map((sz) => (
-                    <Toggle key={sz} value={sz} className="px-2.5 text-xs">
+                    <Toggle key={sz} value={sz} variant="segmented" size="segmented">
                       {WIDGET_SIZE_SHORT[sz]}
                     </Toggle>
                   ))}
@@ -695,7 +688,7 @@ function WidgetViewInner({ slug }: { readonly slug: WidgetSlug }) {
             </div>
 
             {/* Preview stage */}
-            <div className="rounded-xl border border-border bg-card p-6">
+            <div className="rounded-xl border border-border/60 bg-card p-6">
               <div className={cn("@container/tile min-w-0", previewWidthClass(previewSize))}>
                 {!builtinMeta?.bare ? (
                   <header className="mb-3 flex h-7 items-center gap-2">
@@ -712,121 +705,117 @@ function WidgetViewInner({ slug }: { readonly slug: WidgetSlug }) {
             </div>
 
             {/* Shown on per-board controls */}
-            <section>
-              <div className="mb-2 flex items-center justify-between gap-2">
-                <h2 className="text-xs font-medium text-muted-foreground">Shown on</h2>
-                <span className="text-2xs text-muted-foreground tabular-nums">
+            <SettingsSection
+              title="Shown on"
+              headerAction={
+                <span className="text-xs text-muted-foreground tabular-nums">
                   {visiblePlacementCount} {visiblePlacementCount === 1 ? "board" : "boards"}
                 </span>
-              </div>
-              <SettingsGroup>
-                {compatibleBoards.length === 0 ? (
-                  <p className="px-4 py-4 text-xs text-muted-foreground">
-                    No compatible boards yet. Create a project first to place this panel.
-                  </p>
-                ) : (
-                  compatibleBoards.map(({ board, project }) => {
-                    const existing = placementByBoardId.get(board.id);
-                    const isVisible = Boolean(existing && !existing.hidden);
-                    const isHidden = Boolean(existing && existing.hidden);
-                    const rowBusy = boardBusyId === board.id;
-                    const boardLabel = project
-                      ? `${project.name} · ${board.title}`
-                      : `Home · ${board.title}`;
+              }
+            >
+              {compatibleBoards.length === 0 ? (
+                <p className="px-4 py-4 text-xs text-muted-foreground">
+                  No compatible boards yet. Create a project first to place this panel.
+                </p>
+              ) : (
+                compatibleBoards.map(({ board, project }) => {
+                  const existing = placementByBoardId.get(board.id);
+                  const isVisible = Boolean(existing && !existing.hidden);
+                  const isHidden = Boolean(existing && existing.hidden);
+                  const rowBusy = boardBusyId === board.id;
+                  const boardLabel = project
+                    ? `${project.name} · ${board.title}`
+                    : `Home · ${board.title}`;
 
-                    return (
-                      <div
-                        key={board.id}
-                        className="flex flex-wrap items-center justify-between gap-3 px-4 py-3"
+                  return (
+                    <div
+                      key={board.id}
+                      className="flex flex-wrap items-center justify-between gap-3 px-4 py-3"
+                    >
+                      <InlineButton
+                        className="min-w-0 gap-2.5 text-left text-sm"
+                        onClick={() => navigateToBoard(board, project)}
                       >
-                        <button
-                          type="button"
-                          className="flex min-w-0 cursor-pointer items-center gap-2.5 text-left transition-colors hover:underline focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
-                          onClick={() => navigateToBoard(board, project)}
-                        >
-                          {project ? (
-                            <ProjectMonogram
-                              name={project.name}
-                              color={project.color}
-                              size="sm"
-                            />
-                          ) : (
-                            <LayoutGridIcon className="size-3.5 shrink-0 text-muted-foreground" />
-                          )}
-                          <span className="truncate text-sm font-medium text-foreground">
-                            {boardLabel}
-                          </span>
-                          {isHidden ? (
-                            <Badge variant="outline" size="sm">
-                              Hidden
-                            </Badge>
-                          ) : null}
-                        </button>
+                        {project ? (
+                          <ProjectMonogram
+                            name={project.name}
+                            color={project.color}
+                            size="sm"
+                          />
+                        ) : (
+                          <LayoutGridIcon className="size-3.5 shrink-0 text-muted-foreground" />
+                        )}
+                        <span className="truncate font-medium text-foreground">{boardLabel}</span>
+                        {isHidden ? (
+                          <Badge variant="outline" size="sm">
+                            Hidden
+                          </Badge>
+                        ) : null}
+                      </InlineButton>
 
-                        <div className="flex shrink-0 items-center gap-1.5">
-                          {isVisible && existing ? (
-                            <>
-                              <Select
-                                value={existing.size}
-                                disabled={rowBusy}
-                                onValueChange={(val) => {
-                                  if (val === "s" || val === "l" || val === "xl") {
-                                    void handleResizeBoardPlacement(board, val);
-                                  }
-                                }}
-                              >
-                                <SelectTrigger
-                                  size="compact"
-                                  className="w-24"
-                                  aria-label={`Size on ${boardLabel}`}
-                                >
-                                  <SelectValue>{WIDGET_SIZE_SHORT[existing.size]}</SelectValue>
-                                </SelectTrigger>
-                                <SelectPopup>
-                                  {WIDGET_SIZE_ORDER.map((sz) => (
-                                    <SelectItem key={sz} value={sz}>
-                                      {WIDGET_SIZE_SHORT[sz]}
-                                    </SelectItem>
-                                  ))}
-                                </SelectPopup>
-                              </Select>
-                              <Button
-                                size="xs"
-                                variant="ghost-muted"
-                                disabled={rowBusy}
-                                onClick={() =>
-                                  void handleToggleBoardPlacement(board, project, "hide")
+                      <div className="flex shrink-0 items-center gap-1.5">
+                        {isVisible && existing ? (
+                          <>
+                            <Select
+                              value={existing.size}
+                              disabled={rowBusy}
+                              onValueChange={(val) => {
+                                if (val === "s" || val === "l" || val === "xl") {
+                                  void handleResizeBoardPlacement(board, val);
                                 }
+                              }}
+                            >
+                              <SelectTrigger
+                                size="compact"
+                                className="w-24"
+                                aria-label={`Size on ${boardLabel}`}
                               >
-                                <EyeOffIcon className="size-3" />
-                                <span>Hide</span>
-                              </Button>
-                            </>
-                          ) : (
+                                <SelectValue>{WIDGET_SIZE_SHORT[existing.size]}</SelectValue>
+                              </SelectTrigger>
+                              <SelectPopup>
+                                {WIDGET_SIZE_ORDER.map((sz) => (
+                                  <SelectItem key={sz} value={sz}>
+                                    {WIDGET_SIZE_SHORT[sz]}
+                                  </SelectItem>
+                                ))}
+                              </SelectPopup>
+                            </Select>
                             <Button
                               size="xs"
-                              variant="outline"
+                              variant="ghost-muted"
                               disabled={rowBusy}
                               onClick={() =>
-                                void handleToggleBoardPlacement(
-                                  board,
-                                  project,
-                                  isHidden ? "restore" : "place",
-                                )
+                                void handleToggleBoardPlacement(board, project, "hide")
                               }
                             >
-                              <PlusIcon className="size-3" />
-                              <span>{isHidden ? "Restore" : "Add"}</span>
+                              <EyeOffIcon className="size-3" />
+                              <span>Hide</span>
                             </Button>
-                          )}
-                        </div>
+                          </>
+                        ) : (
+                          <Button
+                            size="xs"
+                            variant="outline"
+                            disabled={rowBusy}
+                            onClick={() =>
+                              void handleToggleBoardPlacement(
+                                board,
+                                project,
+                                isHidden ? "restore" : "place",
+                              )
+                            }
+                          >
+                            <PlusIcon className="size-3" />
+                            <span>{isHidden ? "Restore" : "Add"}</span>
+                          </Button>
+                        )}
                       </div>
-                    );
-                  })
-                )}
-              </SettingsGroup>
-            </section>
-          </div>
+                    </div>
+                  );
+                })
+              )}
+            </SettingsSection>
+          </WorkspacePageContainer>
         </ScrollArea>
       </div>
     );
@@ -1171,16 +1160,18 @@ function WidgetViewInner({ slug }: { readonly slug: WidgetSlug }) {
   };
 
   const markBuilderFocus = () => {
-    document.documentElement.dataset.echoOrchFocus = "true";
+    if (!releaseLockedFocusRef.current) {
+      releaseLockedFocusRef.current = acquireLockedComposerFocus();
+    }
   };
 
   const renderCustomPreviewBody = () => {
     if (isBuilding && !widgetSnapshot?.tree) {
       return (
-        <div className="space-y-3 rounded-xl border border-border bg-card p-5">
+        <div className="space-y-3 rounded-xl border border-border/60 bg-card/60 p-5">
           <div className="flex items-center gap-2.5">
             <Spinner size="sm" />
-            <h3 className="text-sm font-medium text-foreground">Building your widget...</h3>
+            <h3 className="text-sm font-medium text-foreground">Building your widget…</h3>
           </div>
           {widget.buildPrompt ? (
             <p className="rounded-lg border border-border bg-muted/60 px-3 py-2 text-xs leading-relaxed text-foreground">
@@ -1279,247 +1270,6 @@ function WidgetViewInner({ slug }: { readonly slug: WidgetSlug }) {
 
   return (
     <div className="flex min-h-0 flex-1 flex-col overflow-hidden bg-background text-foreground">
-      {/* Compact Studio toolbar directly below the Settings modal header */}
-      <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border bg-background px-5 py-2.5 text-foreground">
-        <div className="flex min-w-0 items-center gap-2">
-          <nav
-            aria-label="Widget Studio views"
-            className="flex items-center gap-1 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
-          >
-            {STUDIO_TABS.map((tab) => {
-              const isActive = activeTab === tab.id;
-              return (
-                <button
-                  key={tab.id}
-                  type="button"
-                  aria-current={isActive ? "page" : undefined}
-                  onClick={() => setActiveTab(tab.id)}
-                  className={cn(
-                    "inline-flex h-7 shrink-0 cursor-pointer items-center gap-1.5 rounded-md px-2.5 text-xs font-medium whitespace-nowrap transition-colors focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none",
-                    isActive
-                      ? "bg-accent text-foreground"
-                      : "text-muted-foreground hover:bg-accent hover:text-foreground",
-                  )}
-                >
-                  <span>{tab.label}</span>
-                  {tab.id === "code" && hasUnsavedChanges ? (
-                    <span
-                      aria-label="Unsaved changes"
-                      className="size-1.5 rounded-full bg-warning"
-                    />
-                  ) : null}
-                  {tab.id === "history" && history.length > 0 ? (
-                    <span className="text-2xs text-muted-foreground tabular-nums">
-                      {history.length}
-                    </span>
-                  ) : null}
-                </button>
-              );
-            })}
-          </nav>
-
-          {isBuilding ? (
-            <Badge variant="info" size="sm">
-              <Spinner size="xs" />
-              <span>Building...</span>
-            </Badge>
-          ) : statusBadge ? (
-            <Badge variant={statusBadge.variant} size="sm">
-              {statusBadge.label}
-            </Badge>
-          ) : null}
-        </div>
-
-        <div className="flex shrink-0 items-center gap-1.5">
-          <Button
-            variant="outline"
-            size="sm"
-            disabled={busy || isBuilding}
-            onClick={() => void handleRefreshForSize(previewSize)}
-          >
-            {busy ? <Spinner size="xs" /> : <PlayIcon className="size-3.5" />}
-            <span>Run</span>
-          </Button>
-
-          {isBuilding ? (
-            <SharedTooltipTrigger
-              label="Available once the widget build completes"
-              side="bottom"
-              render={<span className="inline-flex" />}
-            >
-              <Button variant="ghost-muted" size="sm" disabled>
-                <LayoutGridIcon className="size-3.5" />
-                <span className="hidden sm:inline">Add to board</span>
-              </Button>
-            </SharedTooltipTrigger>
-          ) : (
-            <Popover>
-              <PopoverTrigger render={<Button variant="ghost-muted" size="sm" />}>
-                <LayoutGridIcon className="size-3.5" />
-                <span className="hidden sm:inline">Add to board</span>
-                {visiblePlacementCount > 0 ? (
-                  <Badge variant="secondary" size="sm">
-                    {visiblePlacementCount}
-                  </Badge>
-                ) : null}
-              </PopoverTrigger>
-              <PopoverPopup align="end" width="md" padding="compact">
-                <div className="space-y-2.5">
-                  <div className="flex items-center justify-between gap-2 px-1">
-                    <PopoverTitle className="text-xs font-medium text-muted-foreground">
-                      Boards
-                    </PopoverTitle>
-                    <span className="text-2xs text-muted-foreground tabular-nums">
-                      {visiblePlacementCount} active
-                    </span>
-                  </div>
-
-                  {compatibleBoards.length === 0 ? (
-                    <p className="px-1 py-2 text-xs text-muted-foreground">
-                      No boards available yet.
-                    </p>
-                  ) : (
-                    <ul className="max-h-72 divide-y divide-border overflow-y-auto">
-                      {compatibleBoards.map(({ board, project }) => {
-                        const existing = placementByBoardId.get(board.id);
-                        const isVisible = Boolean(existing && !existing.hidden);
-                        const isHidden = Boolean(existing && existing.hidden);
-                        const rowBusy = boardBusyId === board.id;
-
-                        return (
-                          <li
-                            key={board.id}
-                            className="flex flex-col gap-2 px-1 py-2 text-xs"
-                          >
-                            <div className="flex items-center justify-between gap-2">
-                              <div className="flex min-w-0 items-center gap-2">
-                                {project ? (
-                                  <ProjectMonogram
-                                    name={project.name}
-                                    color={project.color}
-                                    size="xs"
-                                  />
-                                ) : (
-                                  <LayoutGridIcon className="size-3.5 shrink-0 text-muted-foreground" />
-                                )}
-                                <span className="truncate font-medium text-foreground">
-                                  {project
-                                    ? `${project.name} · ${board.title}`
-                                    : `Home · ${board.title}`}
-                                </span>
-                              </div>
-
-                              {isVisible ? (
-                                <Button
-                                  size="xs"
-                                  variant="ghost-muted"
-                                  disabled={rowBusy}
-                                  onClick={() =>
-                                    void handleToggleBoardPlacement(board, project, "remove")
-                                  }
-                                >
-                                  <Trash2Icon className="size-3" />
-                                  <span>Remove</span>
-                                </Button>
-                              ) : (
-                                <Button
-                                  size="xs"
-                                  variant="outline"
-                                  disabled={rowBusy}
-                                  onClick={() =>
-                                    void handleToggleBoardPlacement(
-                                      board,
-                                      project,
-                                      isHidden ? "restore" : "place",
-                                    )
-                                  }
-                                >
-                                  <PlusIcon className="size-3" />
-                                  <span>{isHidden ? "Restore" : "Add"}</span>
-                                </Button>
-                              )}
-                            </div>
-
-                            {isVisible && existing ? (
-                              <div className="flex items-center justify-between gap-2 pl-5.5">
-                                <span className="text-2xs text-muted-foreground">Size</span>
-                                <ToggleGroup
-                                  variant="segmented"
-                                  value={[existing.size]}
-                                  disabled={rowBusy}
-                                  onValueChange={(vals) => {
-                                    const next = vals[0] as WidgetSize | undefined;
-                                    if (next) void handleResizeBoardPlacement(board, next);
-                                  }}
-                                >
-                                  {WIDGET_SIZE_ORDER.map((sz) => (
-                                    <Toggle key={sz} value={sz} className="h-5 px-2 text-2xs">
-                                      {WIDGET_SIZE_SHORT[sz]}
-                                    </Toggle>
-                                  ))}
-                                </ToggleGroup>
-                              </div>
-                            ) : null}
-                          </li>
-                        );
-                      })}
-                    </ul>
-                  )}
-                </div>
-              </PopoverPopup>
-            </Popover>
-          )}
-
-          <Button
-            variant={builderOpen ? "secondary" : "ghost-muted"}
-            size="sm"
-            aria-pressed={builderOpen}
-            onClick={() => setBuilderOpen((open) => !open)}
-          >
-            {isBuilderRunning && !builderOpen ? (
-              <Spinner size="xs" />
-            ) : (
-              <SparklesIcon className="size-3.5" />
-            )}
-            <span className="hidden sm:inline">Builder</span>
-          </Button>
-
-          <Menu>
-            <MenuTrigger
-              render={
-                <Button
-                  variant="ghost-muted"
-                  size="icon-sm"
-                  aria-label="More widget actions"
-                  disabled={busy}
-                />
-              }
-            >
-              <MoreHorizontalIcon className="size-4" />
-            </MenuTrigger>
-            <MenuPopup align="end" sideOffset={4}>
-              <MenuItem disabled={isBuilding} onClick={() => void handleCheck()}>
-                <CheckCircle2Icon className="size-3.5" />
-                <span>Run check</span>
-              </MenuItem>
-              <MenuItem disabled={isBuilding} onClick={() => void handleExportZip()}>
-                <FileArchiveIcon className="size-3.5" />
-                <span>Export .zip</span>
-              </MenuItem>
-              <MenuItem disabled={isBuilding} onClick={() => void handleExportJson()}>
-                <FileJsonIcon className="size-3.5" />
-                <span>Export .json</span>
-              </MenuItem>
-              <MenuSeparator />
-              <MenuItem variant="destructive" onClick={() => setDeleteDialogOpen(true)}>
-                <Trash2Icon className="size-3.5" />
-                <span>Delete widget</span>
-              </MenuItem>
-            </MenuPopup>
-          </Menu>
-        </div>
-      </div>
-
       {/* Split Workspace: Studio Content (Left) + Dedicated Widget Builder Thread (Right) */}
       <div className="flex min-h-0 flex-1 overflow-hidden bg-background text-foreground">
         {/* Left pane: Scrollable Studio Content */}
@@ -1528,9 +1278,264 @@ function WidgetViewInner({ slug }: { readonly slug: WidgetSlug }) {
             scrollFade
             focusRing={false}
             viewportTabIndex={-1}
-            className="topbar-scroll-fade min-h-0 flex-1"
+            className="min-h-0 flex-1"
           >
-            <div className="mx-auto w-full max-w-[880px] space-y-6 px-5 py-6 pb-16 sm:px-6">
+            <WorkspacePageContainer width="readable" className="gap-6 pb-16">
+              {/* Unified page header row + segmented tab strip inside container (no stacked border-b bar) */}
+              <header className="space-y-4 px-3 sm:px-4">
+                <div className="flex flex-wrap items-start justify-between gap-3">
+                  <div className="min-w-0 flex-1 space-y-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <PuzzleIcon className="size-4.5 shrink-0 text-muted-foreground" />
+                      <h1 className="truncate text-xl font-semibold tracking-[-0.02em] text-foreground">
+                        {title}
+                      </h1>
+                      {isBuilding ? (
+                        <Badge variant="info" size="sm">
+                          <Spinner size="xs" />
+                          <span>Building…</span>
+                        </Badge>
+                      ) : statusBadge ? (
+                        <Badge variant={statusBadge.variant} size="sm">
+                          {statusBadge.label}
+                        </Badge>
+                      ) : null}
+                    </div>
+                    {widget.manifest?.description ? (
+                      <p className="max-w-[60ch] text-sm leading-relaxed text-muted-foreground">
+                        {widget.manifest.description}
+                      </p>
+                    ) : null}
+                  </div>
+
+                  <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      disabled={busy || isBuilding}
+                      onClick={() => void handleRefreshForSize(previewSize)}
+                    >
+                      {busy ? <Spinner size="xs" /> : <PlayIcon className="size-3.5" />}
+                      <span>Run</span>
+                    </Button>
+
+                    {isBuilding ? (
+                      <SharedTooltipTrigger
+                        label="Available once the widget build completes"
+                        side="bottom"
+                        render={<span className="inline-flex" />}
+                      >
+                        <Button variant="ghost-muted" size="sm" disabled>
+                          <LayoutGridIcon className="size-3.5" />
+                          <span className="hidden sm:inline">Add to board</span>
+                        </Button>
+                      </SharedTooltipTrigger>
+                    ) : (
+                      <Popover>
+                        <PopoverTrigger render={<Button variant="ghost-muted" size="sm" />}>
+                          <LayoutGridIcon className="size-3.5" />
+                          <span className="hidden sm:inline">Add to board</span>
+                          {visiblePlacementCount > 0 ? (
+                            <Badge variant="secondary" size="sm">
+                              {visiblePlacementCount}
+                            </Badge>
+                          ) : null}
+                        </PopoverTrigger>
+                        <PopoverPopup align="end" width="md" padding="compact">
+                          <div className="space-y-2.5">
+                            <div className="flex items-center justify-between gap-2 px-1">
+                              <PopoverTitle className="text-xs font-medium text-muted-foreground">
+                                Boards
+                              </PopoverTitle>
+                              <span className="text-2xs text-muted-foreground tabular-nums">
+                                {visiblePlacementCount} active
+                              </span>
+                            </div>
+
+                            {compatibleBoards.length === 0 ? (
+                              <p className="px-1 py-2 text-xs text-muted-foreground">
+                                No boards available yet.
+                              </p>
+                            ) : (
+                              <ul className="max-h-72 divide-y divide-border overflow-y-auto">
+                                {compatibleBoards.map(({ board, project }) => {
+                                  const existing = placementByBoardId.get(board.id);
+                                  const isVisible = Boolean(existing && !existing.hidden);
+                                  const isHidden = Boolean(existing && existing.hidden);
+                                  const rowBusy = boardBusyId === board.id;
+
+                                  return (
+                                    <li
+                                      key={board.id}
+                                      className="flex flex-col gap-2 px-1 py-2 text-xs"
+                                    >
+                                      <div className="flex items-center justify-between gap-2">
+                                        <div className="flex min-w-0 items-center gap-2">
+                                          {project ? (
+                                            <ProjectMonogram
+                                              name={project.name}
+                                              color={project.color}
+                                              size="xs"
+                                            />
+                                          ) : (
+                                            <LayoutGridIcon className="size-3.5 shrink-0 text-muted-foreground" />
+                                          )}
+                                          <span className="truncate font-medium text-foreground">
+                                            {project
+                                              ? `${project.name} · ${board.title}`
+                                              : `Home · ${board.title}`}
+                                          </span>
+                                        </div>
+
+                                        {isVisible ? (
+                                          <Button
+                                            size="xs"
+                                            variant="ghost-muted"
+                                            disabled={rowBusy}
+                                            onClick={() =>
+                                              void handleToggleBoardPlacement(
+                                                board,
+                                                project,
+                                                "remove",
+                                              )
+                                            }
+                                          >
+                                            <Trash2Icon className="size-3" />
+                                            <span>Remove</span>
+                                          </Button>
+                                        ) : (
+                                          <Button
+                                            size="xs"
+                                            variant="outline"
+                                            disabled={rowBusy}
+                                            onClick={() =>
+                                              void handleToggleBoardPlacement(
+                                                board,
+                                                project,
+                                                isHidden ? "restore" : "place",
+                                              )
+                                            }
+                                          >
+                                            <PlusIcon className="size-3" />
+                                            <span>{isHidden ? "Restore" : "Add"}</span>
+                                          </Button>
+                                        )}
+                                      </div>
+
+                                      {isVisible && existing ? (
+                                        <div className="flex items-center justify-between gap-2 pl-5.5">
+                                          <span className="text-2xs text-muted-foreground">
+                                            Size
+                                          </span>
+                                          <ToggleGroup
+                                            variant="segmented"
+                                            value={[existing.size]}
+                                            disabled={rowBusy}
+                                            onValueChange={(vals) => {
+                                              const next = vals[0] as WidgetSize | undefined;
+                                              if (next) void handleResizeBoardPlacement(board, next);
+                                            }}
+                                          >
+                                            {WIDGET_SIZE_ORDER.map((sz) => (
+                                              <Toggle
+                                                key={sz}
+                                                value={sz}
+                                                variant="segmented"
+                                                size="segmented"
+                                              >
+                                                {WIDGET_SIZE_SHORT[sz]}
+                                              </Toggle>
+                                            ))}
+                                          </ToggleGroup>
+                                        </div>
+                                      ) : null}
+                                    </li>
+                                  );
+                                })}
+                              </ul>
+                            )}
+                          </div>
+                        </PopoverPopup>
+                      </Popover>
+                    )}
+
+                    <Button
+                      variant={builderOpen ? "secondary" : "ghost-muted"}
+                      size="sm"
+                      aria-pressed={builderOpen}
+                      onClick={() => setBuilderOpen((open) => !open)}
+                    >
+                      {isBuilderRunning && !builderOpen ? (
+                        <Spinner size="xs" />
+                      ) : (
+                        <SparklesIcon className="size-3.5" />
+                      )}
+                      <span className="hidden sm:inline">Builder</span>
+                    </Button>
+
+                    <Menu>
+                      <MenuTrigger
+                        render={
+                          <Button
+                            variant="ghost-muted"
+                            size="icon-sm"
+                            aria-label="More widget actions"
+                            disabled={busy}
+                          />
+                        }
+                      >
+                        <MoreHorizontalIcon className="size-4" />
+                      </MenuTrigger>
+                      <MenuPopup align="end" sideOffset={4}>
+                        <MenuItem disabled={isBuilding} onClick={() => void handleCheck()}>
+                          <CheckCircle2Icon className="size-3.5" />
+                          <span>Run check</span>
+                        </MenuItem>
+                        <MenuItem disabled={isBuilding} onClick={() => void handleExportZip()}>
+                          <FileArchiveIcon className="size-3.5" />
+                          <span>Export .zip</span>
+                        </MenuItem>
+                        <MenuItem disabled={isBuilding} onClick={() => void handleExportJson()}>
+                          <FileJsonIcon className="size-3.5" />
+                          <span>Export .json</span>
+                        </MenuItem>
+                        <MenuSeparator />
+                        <MenuItem variant="destructive" onClick={() => setDeleteDialogOpen(true)}>
+                          <Trash2Icon className="size-3.5" />
+                          <span>Delete widget</span>
+                        </MenuItem>
+                      </MenuPopup>
+                    </Menu>
+                  </div>
+                </div>
+
+                <ToggleGroup
+                  variant="segmented"
+                  aria-label="Widget Studio views"
+                  value={[activeTab]}
+                  onValueChange={(vals) => {
+                    const next = vals[0] as StudioTab | undefined;
+                    if (next) setActiveTab(next);
+                  }}
+                >
+                  {STUDIO_TABS.map((tab) => (
+                    <Toggle key={tab.id} value={tab.id} variant="segmented" size="segmented">
+                      <span>{tab.label}</span>
+                      {tab.id === "code" && hasUnsavedChanges ? (
+                        <span
+                          aria-label="Unsaved changes"
+                          className="size-1.5 rounded-full bg-warning"
+                        />
+                      ) : null}
+                      {tab.id === "history" && history.length > 0 ? (
+                        <span className="text-2xs text-muted-foreground tabular-nums">
+                          {history.length}
+                        </span>
+                      ) : null}
+                    </Toggle>
+                  ))}
+                </ToggleGroup>
+              </header>
               {/* Capability approval banner */}
               {widget.status === "needs_approval" && reqApproval ? (
                 <Alert variant="warning">
@@ -1580,7 +1585,7 @@ function WidgetViewInner({ slug }: { readonly slug: WidgetSlug }) {
               {/* TAB 1: Preview */}
               {activeTab === "preview" ? (
                 <div className="space-y-6">
-                  <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex flex-wrap items-center justify-between gap-3 px-3 sm:px-4">
                     <div className="flex items-center gap-2">
                       <span className="text-xs font-medium text-muted-foreground">Size</span>
                       <ToggleGroup
@@ -1592,7 +1597,7 @@ function WidgetViewInner({ slug }: { readonly slug: WidgetSlug }) {
                         }}
                       >
                         {WIDGET_SIZE_ORDER.map((sz) => (
-                          <Toggle key={sz} value={sz} className="px-2.5 text-xs">
+                          <Toggle key={sz} value={sz} variant="segmented" size="segmented">
                             {WIDGET_SIZE_SHORT[sz]}
                           </Toggle>
                         ))}
@@ -1641,7 +1646,7 @@ function WidgetViewInner({ slug }: { readonly slug: WidgetSlug }) {
                   </div>
 
                   {/* Preview stage */}
-                  <div className="rounded-xl border border-border bg-code p-6">
+                  <div className="rounded-xl border border-border/60 bg-card p-6">
                     <div className={cn("@container/tile min-w-0", previewWidthClass(previewSize))}>
                       <header className="mb-3 flex h-7 items-center gap-2">
                         <PuzzleIcon className="size-3.5 shrink-0 text-muted-foreground" />
@@ -1651,12 +1656,12 @@ function WidgetViewInner({ slug }: { readonly slug: WidgetSlug }) {
                     </div>
                   </div>
 
-                  {/* Stacked SettingsGroup sections */}
+                  {/* Stacked SettingsSection groups */}
                   <div className="space-y-6">
                     {/* Checks */}
-                    <section>
-                      <div className="mb-2 flex items-center justify-between gap-2">
-                        <h2 className="text-xs font-medium text-muted-foreground">Checks</h2>
+                    <SettingsSection
+                      title="Checks"
+                      headerAction={
                         <Button
                           size="xs"
                           variant="ghost-muted"
@@ -1666,185 +1671,181 @@ function WidgetViewInner({ slug }: { readonly slug: WidgetSlug }) {
                           <CheckCircle2Icon className="size-3" />
                           <span>{checkResult ? "Re-run check" : "Run check"}</span>
                         </Button>
-                      </div>
-                      <SettingsGroup>
-                        {checkResult ? (
-                          <>
-                            <div className="flex items-center justify-between gap-3 px-4 py-3 text-xs">
-                              <span className="inline-flex items-center gap-2 font-medium text-foreground">
-                                {checkResult.ok ? (
-                                  <CheckIcon className="size-3.5 text-success" />
-                                ) : (
-                                  <AlertTriangleIcon className="size-3.5 text-destructive" />
-                                )}
-                                <span>Sizes validated</span>
-                              </span>
-                              <span className="text-muted-foreground">
-                                {checkResult.sizesChecked.length > 0
-                                  ? checkResult.sizesChecked
-                                      .map((s) => WIDGET_SIZE_SHORT[s])
-                                      .join(", ")
-                                  : "None passed"}
-                              </span>
-                            </div>
-                            <div className="flex items-center justify-between gap-3 px-4 py-3 text-xs">
-                              <span className="inline-flex items-center gap-2 font-medium text-foreground">
-                                {checkResult.warnings.length === 0 ? (
-                                  <CheckIcon className="size-3.5 text-success" />
-                                ) : (
-                                  <ShieldAlertIcon className="size-3.5 text-warning" />
-                                )}
-                                <span>Capability gates</span>
-                              </span>
-                              <span className="text-muted-foreground">
-                                {checkResult.warnings.length === 0
-                                  ? "No approval gates"
-                                  : `${checkResult.warnings.length} warning${checkResult.warnings.length === 1 ? "" : "s"}`}
-                              </span>
-                            </div>
-                            {checkResult.errors.length > 0 ? (
-                              <div className="px-4 py-3">
-                                <Alert variant="error" size="compact">
-                                  <AlertTitle>Validation errors</AlertTitle>
-                                  <AlertDescription>
-                                    <ul className="list-disc space-y-0.5 pl-4">
-                                      {checkResult.errors.map((errText) => (
-                                        <li key={errText}>{errText}</li>
-                                      ))}
-                                    </ul>
-                                  </AlertDescription>
-                                </Alert>
-                              </div>
-                            ) : null}
-                            {checkResult.warnings.length > 0 ? (
-                              <div className="px-4 py-3">
-                                <Alert variant="warning" size="compact">
-                                  <AlertTitle>Notes</AlertTitle>
-                                  <AlertDescription>
-                                    <ul className="list-disc space-y-0.5 pl-4">
-                                      {checkResult.warnings.map((warnText) => (
-                                        <li key={warnText}>{warnText}</li>
-                                      ))}
-                                    </ul>
-                                  </AlertDescription>
-                                </Alert>
-                              </div>
-                            ) : null}
-                          </>
-                        ) : (
-                          <div className="px-4 py-3.5 text-xs text-muted-foreground">
-                            {isBuilding
-                              ? "Static and runtime checks will run automatically once the widget builder finishes."
-                              : `Dry-run this widget across ${widget.manifest?.sizes.map((s) => WIDGET_SIZE_SHORT[s]).join(", ") ?? "all sizes"} to verify its manifest, output schema, and sandbox limits.`}
+                      }
+                    >
+                      {checkResult ? (
+                        <>
+                          <div className="flex items-center justify-between gap-3 px-4 py-3 text-xs">
+                            <span className="inline-flex items-center gap-2 font-medium text-foreground">
+                              {checkResult.ok ? (
+                                <CheckIcon className="size-3.5 text-success" />
+                              ) : (
+                                <AlertTriangleIcon className="size-3.5 text-destructive" />
+                              )}
+                              <span>Sizes validated</span>
+                            </span>
+                            <span className="text-muted-foreground">
+                              {checkResult.sizesChecked.length > 0
+                                ? checkResult.sizesChecked
+                                    .map((s) => WIDGET_SIZE_SHORT[s])
+                                    .join(", ")
+                                : "None passed"}
+                            </span>
                           </div>
-                        )}
-                      </SettingsGroup>
-                    </section>
+                          <div className="flex items-center justify-between gap-3 px-4 py-3 text-xs">
+                            <span className="inline-flex items-center gap-2 font-medium text-foreground">
+                              {checkResult.warnings.length === 0 ? (
+                                <CheckIcon className="size-3.5 text-success" />
+                              ) : (
+                                <ShieldAlertIcon className="size-3.5 text-warning" />
+                              )}
+                              <span>Capability gates</span>
+                            </span>
+                            <span className="text-muted-foreground">
+                              {checkResult.warnings.length === 0
+                                ? "No approval gates"
+                                : `${checkResult.warnings.length} warning${checkResult.warnings.length === 1 ? "" : "s"}`}
+                            </span>
+                          </div>
+                          {checkResult.errors.length > 0 ? (
+                            <div className="px-4 py-3">
+                              <Alert variant="error" size="compact">
+                                <AlertTitle>Validation errors</AlertTitle>
+                                <AlertDescription>
+                                  <ul className="list-disc space-y-0.5 pl-4">
+                                    {checkResult.errors.map((errText) => (
+                                      <li key={errText}>{errText}</li>
+                                    ))}
+                                  </ul>
+                                </AlertDescription>
+                              </Alert>
+                            </div>
+                          ) : null}
+                          {checkResult.warnings.length > 0 ? (
+                            <div className="px-4 py-3">
+                              <Alert variant="warning" size="compact">
+                                <AlertTitle>Notes</AlertTitle>
+                                <AlertDescription>
+                                  <ul className="list-disc space-y-0.5 pl-4">
+                                    {checkResult.warnings.map((warnText) => (
+                                      <li key={warnText}>{warnText}</li>
+                                    ))}
+                                  </ul>
+                                </AlertDescription>
+                              </Alert>
+                            </div>
+                          ) : null}
+                        </>
+                      ) : (
+                        <div className="px-4 py-3.5 text-xs text-muted-foreground">
+                          {isBuilding
+                            ? "Static and runtime checks will run automatically once the widget builder finishes."
+                            : `Dry-run this widget across ${widget.manifest?.sizes.map((s) => WIDGET_SIZE_SHORT[s]).join(", ") ?? "all sizes"} to verify its manifest, output schema, and sandbox limits.`}
+                        </div>
+                      )}
+                    </SettingsSection>
 
                     {/* Declared capabilities */}
-                    <section>
-                      <div className="mb-2 flex items-center justify-between gap-2">
-                        <h2 className="text-xs font-medium text-muted-foreground">
-                          Declared capabilities
-                        </h2>
-                        {widget.codeDigest ? (
+                    <SettingsSection
+                      title="Declared capabilities"
+                      headerAction={
+                        widget.codeDigest ? (
                           <span className="font-mono text-2xs text-muted-foreground">
                             {widget.codeDigest.slice(0, 8)}
                           </span>
-                        ) : null}
-                      </div>
-                      <SettingsGroup>
-                        <div className="space-y-3 px-4 py-3.5">
-                          {capabilityChips.length > 0 ? (
-                            <>
-                              <div className="flex flex-wrap gap-1.5">
-                                {capabilityChips.map((chip) => (
-                                  <Badge
-                                    key={chip.key}
-                                    variant={chip.variant === "secondary" ? "outline" : chip.variant}
-                                    size="sm"
-                                    className="font-mono"
-                                  >
-                                    {chip.label}
-                                  </Badge>
-                                ))}
-                              </div>
-                              <p className="text-xs text-muted-foreground">
-                                {activeApproval
-                                  ? `Approved ${relativeTime(activeApproval.approvedAt, nowMs)}${activeApproval.codeDigest ? ` for ${activeApproval.codeDigest.slice(0, 8)}` : ""}.`
-                                  : reqApproval?.bindsCodeDigest
-                                    ? "Requires explicit approval before sandbox execution."
-                                    : "Read-only local capabilities, no approval gate required."}
-                              </p>
-                            </>
-                          ) : (
-                            <p className="flex items-center gap-1.5 text-xs text-muted-foreground">
-                              <ShieldCheckIcon className="size-3.5 text-success" />
-                              <span>
-                                {isBuilding
-                                  ? "Capabilities will appear here once widget.json is written."
-                                  : "Pure static widget, no capabilities requested."}
-                              </span>
+                        ) : null
+                      }
+                    >
+                      <div className="space-y-3 px-4 py-3.5">
+                        {capabilityChips.length > 0 ? (
+                          <>
+                            <div className="flex flex-wrap gap-1.5">
+                              {capabilityChips.map((chip) => (
+                                <Badge
+                                  key={chip.key}
+                                  variant={chip.variant === "secondary" ? "outline" : chip.variant}
+                                  size="sm"
+                                  className="font-mono"
+                                >
+                                  {chip.label}
+                                </Badge>
+                              ))}
+                            </div>
+                            <p className="text-xs text-muted-foreground">
+                              {activeApproval
+                                ? `Approved ${relativeTime(activeApproval.approvedAt, nowMs)}${activeApproval.codeDigest ? ` for ${activeApproval.codeDigest.slice(0, 8)}` : ""}.`
+                                : reqApproval?.bindsCodeDigest
+                                  ? "Requires explicit approval before sandbox execution."
+                                  : "Read-only local capabilities, no approval gate required."}
                             </p>
-                          )}
-                        </div>
-                      </SettingsGroup>
-                    </section>
+                          </>
+                        ) : (
+                          <p className="flex items-center gap-1.5 text-xs text-muted-foreground">
+                            <ShieldCheckIcon className="size-3.5 text-success" />
+                            <span>
+                              {isBuilding
+                                ? "Capabilities will appear here once widget.json is written."
+                                : "Pure static widget, no capabilities requested."}
+                            </span>
+                          </p>
+                        )}
+                      </div>
+                    </SettingsSection>
 
                     {/* Shown on */}
-                    <section>
-                      <div className="mb-2 flex items-center justify-between gap-2">
-                        <h2 className="text-xs font-medium text-muted-foreground">Shown on</h2>
-                        <span className="text-2xs text-muted-foreground tabular-nums">
+                    <SettingsSection
+                      title="Shown on"
+                      headerAction={
+                        <span className="text-xs text-muted-foreground tabular-nums">
                           {placements.length} {placements.length === 1 ? "board" : "boards"}
                         </span>
-                      </div>
-                      <SettingsGroup>
-                        {placements.length === 0 ? (
-                          <div className="px-4 py-3.5 text-xs text-muted-foreground">
-                            {isBuilding && pendingBoardLabel
-                              ? `Will be placed on ${pendingBoardLabel} automatically once the build completes.`
-                              : 'Not placed on any board yet. Use "Add to board" in the toolbar above to place it on Home or a project board.'}
-                          </div>
-                        ) : (
-                          placements.map(({ bw, board, project }) => (
-                            <button
-                              key={bw.id}
-                              type="button"
-                              className="flex w-full cursor-pointer items-center justify-between gap-3 px-4 py-3 text-left text-xs transition-colors hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
-                              onClick={() => navigateToBoard(board, project)}
-                            >
-                              <div className="flex min-w-0 items-center gap-2.5">
-                                {project ? (
-                                  <ProjectMonogram
-                                    name={project.name}
-                                    color={project.color}
-                                    size="xs"
-                                  />
-                                ) : (
-                                  <LayoutGridIcon className="size-3.5 shrink-0 text-muted-foreground" />
-                                )}
-                                <span className="truncate text-sm font-medium text-foreground">
-                                  {project
-                                    ? `${project.name} · ${board.title}`
-                                    : `Home · ${board.title}`}
-                                </span>
-                              </div>
-                              <div className="flex shrink-0 items-center gap-1.5">
-                                {bw.hidden ? (
-                                  <Badge variant="outline" size="sm">
-                                    Hidden
-                                  </Badge>
-                                ) : null}
-                                <Badge variant="secondary" size="sm">
-                                  {WIDGET_SIZE_SHORT[bw.size]}
+                      }
+                    >
+                      {placements.length === 0 ? (
+                        <div className="px-4 py-3.5 text-xs text-muted-foreground">
+                          {isBuilding && pendingBoardLabel
+                            ? `Will be placed on ${pendingBoardLabel} automatically once the build completes.`
+                            : 'Not placed on any board yet. Use "Add to board" above to place it on Home or a project board.'}
+                        </div>
+                      ) : (
+                        placements.map(({ bw, board, project }) => (
+                          <Button
+                            key={bw.id}
+                            variant="ghost"
+                            size="multiline"
+                            className="w-full justify-between rounded-none border-0 px-4 py-3 text-left text-xs font-normal first:rounded-t-xl last:rounded-b-xl before:rounded-none"
+                            onClick={() => navigateToBoard(board, project)}
+                          >
+                            <div className="flex min-w-0 items-center gap-2.5">
+                              {project ? (
+                                <ProjectMonogram
+                                  name={project.name}
+                                  color={project.color}
+                                  size="xs"
+                                />
+                              ) : (
+                                <LayoutGridIcon className="size-3.5 shrink-0 text-muted-foreground" />
+                              )}
+                              <span className="truncate text-sm font-medium text-foreground">
+                                {project
+                                  ? `${project.name} · ${board.title}`
+                                  : `Home · ${board.title}`}
+                              </span>
+                            </div>
+                            <div className="flex shrink-0 items-center gap-1.5">
+                              {bw.hidden ? (
+                                <Badge variant="outline" size="sm">
+                                  Hidden
                                 </Badge>
-                              </div>
-                            </button>
-                          ))
-                        )}
-                      </SettingsGroup>
-                    </section>
+                              ) : null}
+                              <Badge variant="secondary" size="sm">
+                                {WIDGET_SIZE_SHORT[bw.size]}
+                              </Badge>
+                            </div>
+                          </Button>
+                        ))
+                      )}
+                    </SettingsSection>
                   </div>
                 </div>
               ) : null}
@@ -1891,36 +1892,40 @@ function WidgetViewInner({ slug }: { readonly slug: WidgetSlug }) {
                     <div className="flex items-center gap-2.5 px-4 py-5 text-xs text-muted-foreground">
                       <Spinner size="xs" />
                       <span>
-                        Waiting for the builder thread to save the initial widget source files...
+                        Waiting for the builder thread to save the initial widget source files…
                       </span>
                     </div>
                   </SettingsGroup>
                 ) : (
                   <div className="space-y-4">
                     <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div className="flex flex-wrap items-center gap-1">
+                      <ToggleGroup
+                        variant="segmented"
+                        aria-label="Widget source files"
+                        value={[activeFile]}
+                        onValueChange={(vals) => {
+                          const next = vals[0];
+                          if (next) setActiveFile(next);
+                        }}
+                      >
                         {fileNames.map((fileName) => {
                           const dirty = files[fileName] !== savedFiles[fileName];
                           return (
-                            <button
+                            <Toggle
                               key={fileName}
-                              type="button"
-                              onClick={() => setActiveFile(fileName)}
-                              className={cn(
-                                "inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-md px-2.5 font-mono text-xs transition-colors focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none",
-                                activeFile === fileName
-                                  ? "bg-accent font-medium text-foreground"
-                                  : "text-muted-foreground hover:bg-accent hover:text-foreground",
-                              )}
+                              value={fileName}
+                              variant="segmented"
+                              size="segmented"
+                              className="font-mono"
                             >
                               <span>{fileName}</span>
                               {dirty ? (
                                 <span className="size-1.5 rounded-full bg-warning" />
                               ) : null}
-                            </button>
+                            </Toggle>
                           );
                         })}
-                      </div>
+                      </ToggleGroup>
 
                       <ToggleGroup
                         variant="segmented"
@@ -1930,11 +1935,11 @@ function WidgetViewInner({ slug }: { readonly slug: WidgetSlug }) {
                           if (next) setCodeLayout(next);
                         }}
                       >
-                        <Toggle value="editor">
+                        <Toggle value="editor" variant="segmented" size="segmented">
                           <Code2Icon className="size-3.5" />
                           <span>Editor</span>
                         </Toggle>
-                        <Toggle value="split">
+                        <Toggle value="split" variant="segmented" size="segmented">
                           <Columns2Icon className="size-3.5" />
                           <span>Split with Preview</span>
                         </Toggle>
@@ -1949,10 +1954,9 @@ function WidgetViewInner({ slug }: { readonly slug: WidgetSlug }) {
                     >
                       <div className="space-y-3">
                         <Textarea
-                          rows={18}
                           spellCheck={false}
                           aria-label={`Source code for ${activeFile}`}
-                          className="bg-code [&_textarea]:max-h-[520px] [&_textarea]:min-h-[380px] [&_textarea]:overflow-y-auto [&_textarea]:font-mono [&_textarea]:text-xs [&_textarea]:leading-relaxed"
+                          className="bg-code [&_textarea]:[field-sizing:fixed] [&_textarea]:h-[460px] [&_textarea]:overflow-y-auto [&_textarea]:font-mono [&_textarea]:text-xs [&_textarea]:leading-relaxed"
                           value={files[activeFile] ?? ""}
                           onChange={(e) =>
                             setFiles((prev) => ({ ...prev, [activeFile]: e.target.value }))
@@ -1978,7 +1982,7 @@ function WidgetViewInner({ slug }: { readonly slug: WidgetSlug }) {
                             }}
                           />
                           <Button
-                            size="sm"
+                            size="compact"
                             variant="ghost-muted"
                             disabled={!hasUnsavedChanges || busy}
                             onClick={handleDiscardChanges}
@@ -1987,7 +1991,7 @@ function WidgetViewInner({ slug }: { readonly slug: WidgetSlug }) {
                             <span>Discard</span>
                           </Button>
                           <Button
-                            size="sm"
+                            size="compact"
                             variant="outline"
                             disabled={!hasUnsavedChanges || busy}
                             onClick={() => void handleSave(false)}
@@ -1996,7 +2000,7 @@ function WidgetViewInner({ slug }: { readonly slug: WidgetSlug }) {
                             <span>Save</span>
                           </Button>
                           <Button
-                            size="sm"
+                            size="compact"
                             disabled={!hasUnsavedChanges || busy}
                             onClick={() => void handleSave(true)}
                           >
@@ -2007,7 +2011,7 @@ function WidgetViewInner({ slug }: { readonly slug: WidgetSlug }) {
                       </div>
 
                       {codeLayout === "split" ? (
-                        <div className="flex flex-col rounded-xl border border-border bg-code p-5">
+                        <div className="flex flex-col rounded-xl border border-border/60 bg-card p-5">
                           <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
                             <div className="flex items-center gap-2">
                               <span className="text-xs font-medium text-muted-foreground">
@@ -2028,7 +2032,7 @@ function WidgetViewInner({ slug }: { readonly slug: WidgetSlug }) {
                               }}
                             >
                               {WIDGET_SIZE_ORDER.map((sz) => (
-                                <Toggle key={sz} value={sz} className="h-5.5 px-2 text-2xs">
+                                <Toggle key={sz} value={sz} variant="segmented" size="segmented">
                                   {WIDGET_SIZE_SHORT[sz]}
                                 </Toggle>
                               ))}
@@ -2210,7 +2214,7 @@ export default defineWidget({
                   </SettingsGroup>
                 )
               ) : null}
-            </div>
+            </WorkspacePageContainer>
           </ScrollArea>
         </div>
 
@@ -2224,9 +2228,7 @@ export default defineWidget({
             onFocusCapture={markBuilderFocus}
             className="flex w-[340px] shrink-0 flex-col overflow-hidden border-s border-border bg-background text-foreground lg:w-[380px]"
           >
-            <style>{WIDGET_BUILDER_PERMISSIONS_LOCK_CSS}</style>
-
-            <header className="flex h-11 shrink-0 items-center justify-between gap-2 border-b border-border bg-background px-3.5 text-foreground">
+            <header className="flex h-11 shrink-0 items-center justify-between gap-2 bg-background px-3.5 text-foreground">
               <div className="flex min-w-0 items-center gap-2">
                 <EchoMark size={15} working={isBuilderRunning} />
                 <span className="truncate text-sm font-medium text-foreground">Widget builder</span>
@@ -2235,7 +2237,7 @@ export default defineWidget({
                 {isBuilderRunning ? (
                   <span className="inline-flex items-center gap-1 rounded-md bg-info/14 px-1.5 py-0.5 text-2xs font-medium text-info-foreground">
                     <Spinner size="xs" />
-                    <span>Building...</span>
+                    <span>Building…</span>
                   </span>
                 ) : null}
                 <Button
@@ -2258,7 +2260,9 @@ export default defineWidget({
                 <div
                   data-side-chat-pane={builderThreadId}
                   data-echo-orchestrator-chat=""
-                  className="flex min-h-0 flex-1 flex-col overflow-hidden bg-background text-foreground [&_.chat-composer-lane]:!px-3 [&_.messages-timeline-scroll]:!px-3 [&_[data-resting-block=mode]]:!hidden [&_[data-resting-controls-overflow]]:!hidden"
+                  data-echo-widget-builder-chat=""
+                  data-echo-locked-composer=""
+                  className="flex min-h-0 flex-1 flex-col overflow-hidden bg-background text-foreground [&_.chat-composer-lane]:!px-3 [&_.messages-timeline-scroll]:!px-3"
                 >
                   <BackgroundThreadContext value>
                     <ComposerHandleContext value={null}>
@@ -2299,7 +2303,6 @@ export default defineWidget({
                         void retryConnection();
                       } else {
                         setBuilderEnsureError(null);
-                        setBuilderRetryNonce((n) => n + 1);
                       }
                     }}
                   >
@@ -2312,7 +2315,7 @@ export default defineWidget({
                   <EchoMark size={30} working />
                   <div className="inline-flex items-center gap-2 text-xs text-muted-foreground">
                     <Spinner size="xs" />
-                    <span>Preparing widget builder...</span>
+                    <span>Preparing widget builder…</span>
                   </div>
                 </div>
               )}
@@ -2350,7 +2353,7 @@ export default defineWidget({
               onClick={() => void handleDeleteWidget()}
             >
               {deleting ? <Spinner size="xs" /> : <Trash2Icon className="size-3.5" />}
-              <span>{deleting ? "Deleting..." : "Delete widget"}</span>
+              <span>{deleting ? "Deleting…" : "Delete widget"}</span>
             </Button>
           </AlertDialogFooter>
         </AlertDialogPopup>

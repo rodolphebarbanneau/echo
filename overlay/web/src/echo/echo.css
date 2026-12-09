@@ -23,3 +23,19 @@ html[data-echo-orbit="true"] [data-slot="sidebar-restore-edge"],
 html[data-echo-orbit="true"] [data-sidebar-control] {
   display: none !important;
 }
+
+/* Lock permissions UI inside Echo-owned Orchestrator and Widget Builder ChatView panes without
+   inline <style> tags or global attribute races across sibling panels. */
+[data-echo-locked-composer] [data-resting-block="mode"],
+[data-echo-locked-composer] [data-resting-controls-overflow],
+[data-echo-orchestrator-chat] [data-resting-block="mode"],
+[data-echo-orchestrator-chat] [data-resting-controls-overflow],
+[data-echo-widget-builder-chat] [data-resting-block="mode"],
+[data-echo-widget-builder-chat] [data-resting-controls-overflow],
+html[data-echo-locked-composer-focus="true"] [data-composer-permissions-trigger],
+html[data-echo-locked-composer-focus="true"] [data-slot="menu-popup"]:has([data-composer-permissions]),
+html[data-echo-locked-composer-focus="true"]
+  [data-slot="popover-popup"]
+  div:has(> [data-composer-permissions-trigger]:only-child) {
+  display: none !important;
+}

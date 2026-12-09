@@ -35,6 +35,15 @@ export interface EchoContextValue {
 
 const EchoContext = createContext<EchoContextValue | null>(null);
 
+async function retryEchoConnection(connection: EchoConnection): Promise<void> {
+  const conn = connection as RetryableEchoConnection;
+  if (typeof conn.retryNow === "function") {
+    await conn.retryNow();
+    return;
+  }
+  await connection.start();
+}
+
 export function EchoProvider({ children }: { readonly children: ReactNode }) {
   // Single-origin networking: always same origin as the served app (Spec 3.2)
   const [connection] = useState(
@@ -42,14 +51,7 @@ export function EchoProvider({ children }: { readonly children: ReactNode }) {
   );
   const [state, setState] = useState<EchoClientState>(() => emptyEchoState());
 
-  const retryConnection = async () => {
-    const conn = connection as RetryableEchoConnection;
-    if (typeof conn.retryNow === "function") {
-      await conn.retryNow();
-      return;
-    }
-    await connection.start();
-  };
+  const retryConnection = () => retryEchoConnection(connection);
 
   useEffect(() => {
     const unsub = connection.subscribe((next) => setState(next));
@@ -64,7 +66,7 @@ export function EchoProvider({ children }: { readonly children: ReactNode }) {
     if (typeof window === "undefined") return;
     const onOnline = () => {
       if (connection.getState().status === "unavailable") {
-        void retryConnection();
+        void retryEchoConnection(connection);
       }
     };
     window.addEventListener("online", onOnline);
@@ -154,7 +156,7 @@ export function EchoOfflineBanner() {
           onClick={() => void handleRetry()}
         >
           <RefreshCwIcon className={retrying ? "size-3 animate-spin" : "size-3"} />
-          <span>{retrying ? "Reconnecting..." : "Retry"}</span>
+          <span>{retrying ? "Reconnecting…" : "Retry"}</span>
         </Button>
         <Button
           size="xs"

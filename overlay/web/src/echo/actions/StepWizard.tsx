@@ -501,33 +501,35 @@ export function StepWizard({
           </div>
         ) : current.kind === "secret" ? (
           <div className="space-y-2.5">
-            <div className="space-y-2 rounded-xl border border-warning/30 bg-warning-surface/70 px-3.5 py-2.5 text-xs">
-              <div className="flex items-center gap-2 font-medium text-warning-foreground">
-                <KeyRoundIcon className="size-3.5 shrink-0" />
-                <span>{current.secretLabel ?? "Secret required in thread"}</span>
-              </div>
-              <p className="leading-relaxed text-muted-foreground">
-                Echo never reads or stores secrets. Enter this value directly in the worker thread,
-                then confirm below.
-              </p>
-              {environmentId && threadId ? (
-                <button
-                  type="button"
-                  onClick={() =>
-                    void navigate({
-                      to: "/$environmentId/$threadId",
-                      params: { environmentId, threadId },
-                    })
-                  }
-                  className="ob-btn inline-flex items-center gap-1.5 text-xs"
-                >
-                  <ExternalLinkIcon className="size-3" />
-                  <span>Open thread to enter secret</span>
-                </button>
-              ) : null}
-            </div>
+            <Alert variant="warning" controlAlignment="first-line">
+              <KeyRoundIcon className="size-4" />
+              <AlertTitle>{current.secretLabel ?? "Secret required in thread"}</AlertTitle>
+              <AlertDescription className="space-y-2.5">
+                <p>
+                  Echo never reads or stores secrets. Enter this value directly in the worker
+                  thread, then confirm below.
+                </p>
+                {environmentId && threadId ? (
+                  <div>
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      onClick={() =>
+                        void navigate({
+                          to: "/$environmentId/$threadId",
+                          params: { environmentId, threadId },
+                        })
+                      }
+                    >
+                      <ExternalLinkIcon className="size-3.5" />
+                      <span>Open thread to enter secret</span>
+                    </Button>
+                  </div>
+                ) : null}
+              </AlertDescription>
+            </Alert>
 
-            <label className="flex cursor-pointer items-center gap-2.5 rounded-xl border border-border/70 bg-muted/40 px-3 py-2 text-xs text-foreground transition-colors hover:bg-muted/70">
+            <label className="flex cursor-pointer items-center gap-2.5 rounded-xl border border-border/70 bg-card px-3 py-2 text-xs text-foreground transition-colors hover:bg-accent/50">
               <Checkbox
                 checked={Boolean(secretConfirmed[current.id])}
                 onCheckedChange={(checked) =>
@@ -542,7 +544,7 @@ export function StepWizard({
             <Textarea
               rows={3}
               disabled={disabled}
-              placeholder={current.placeholder ?? "Write your answer..."}
+              placeholder={current.placeholder ?? "Write your answer…"}
               value={currentAnswer}
               onChange={(e) => setAnswer(current.id, e.target.value)}
               onKeyDown={(e) => {
@@ -554,7 +556,7 @@ export function StepWizard({
             />
             {current.draft ? (
               <p className="text-2xs text-muted-foreground">
-                Prefilled from draft — edit as needed before continuing.
+                Prefilled from draft. Edit as needed before continuing.
               </p>
             ) : null}
           </div>
@@ -562,7 +564,7 @@ export function StepWizard({
           <div>
             <Input
               disabled={disabled}
-              placeholder={current.placeholder ?? "Enter value..."}
+              placeholder={current.placeholder ?? "Enter value…"}
               value={currentAnswer}
               onChange={(e) => setAnswer(current.id, e.target.value)}
               onKeyDown={(e) => {
@@ -579,26 +581,21 @@ export function StepWizard({
         <div className="flex items-center justify-between gap-2 pt-0.5">
           <div>
             {stepIndex > 0 ? (
-              <button
-                type="button"
-                disabled={disabled}
+              <Button
+                variant="ghost-muted"
+                size="sm"
+                disabled={Boolean(disabled)}
                 onClick={() => goToStep(stepIndex - 1)}
-                className="ob-btn-ghost inline-flex items-center gap-1.5 text-xs"
               >
                 <ArrowLeftIcon className="size-3.5" />
                 <span>Back</span>
-              </button>
+              </Button>
             ) : isLast && !allStepsComplete && hasUnconfirmedSecret ? (
               <span className="text-2xs text-muted-foreground">Confirm secret step first</span>
             ) : null}
           </div>
 
-          <button
-            type="button"
-            disabled={submitDisabled}
-            onClick={handleContinueOrSubmit}
-            className="ob-btn-primary"
-          >
+          <Button size="sm" disabled={Boolean(submitDisabled)} onClick={handleContinueOrSubmit}>
             <span>{submitLabel}</span>
             {!submitDisabled ? (
               <Kbd
@@ -608,7 +605,7 @@ export function StepWizard({
                 Enter
               </Kbd>
             ) : null}
-          </button>
+          </Button>
         </div>
       </div>
     );
@@ -741,7 +738,7 @@ export function StepWizard({
         </div>
 
         {current.kind === "choice" && current.choices ? (
-          <div className="space-y-2 pt-0.5" role="radiogroup" aria-label={current.question}>
+          <div className="space-y-1.5 pt-0.5" role="radiogroup" aria-label={current.question}>
             {current.choices.map((choice, idx) => {
               const isSelected = currentAnswer === choice.label;
               const isPicking = pickingChoice === choice.label;
@@ -755,25 +752,26 @@ export function StepWizard({
                   disabled={disabled}
                   onClick={() => pickWithFeedback(choice.label)}
                   className={cn(
-                    "group flex w-full cursor-pointer items-center gap-3 rounded-xl border px-3.5 py-2.5 text-left transition-all focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none disabled:pointer-events-none disabled:opacity-60",
+                    "group flex w-full cursor-pointer items-start gap-2.5 rounded-xl border px-3.5 py-2.5 text-left transition-colors focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring focus-visible:outline-none disabled:pointer-events-none disabled:opacity-60",
                     isPicking
-                      ? "border-primary bg-primary/[0.1] ring-2 ring-primary/25"
+                      ? "border-primary bg-primary/[0.08] ring-1 ring-primary/25"
                       : isSelected
-                        ? "border-primary/45 bg-primary/[0.05] hover:bg-primary/[0.08]"
-                        : "border-border bg-muted hover:border-input hover:bg-accent",
+                        ? "border-primary/45 bg-primary/[0.04] hover:bg-primary/[0.07]"
+                        : "border-border/70 bg-card hover:border-border hover:bg-accent/50",
                   )}
                 >
-                  <span
-                    className={cn(
-                      "flex size-4 shrink-0 items-center justify-center rounded-full border transition-colors",
-                      isChecked
-                        ? "border-primary bg-primary"
-                        : "border-foreground/35 bg-card group-hover:border-foreground/60",
-                    )}
-                  >
-                    {isChecked ? (
-                      <span className="size-1.5 rounded-full bg-primary-foreground" />
-                    ) : null}
+                  <span className="pointer-events-none flex h-5 shrink-0 items-center">
+                    <span
+                      aria-hidden="true"
+                      className={cn(
+                        "relative inline-flex size-4 shrink-0 items-center justify-center rounded-full border border-foreground/55 bg-background not-dark:bg-clip-padding dark:bg-input/32",
+                        isChecked ? "shadow-none" : "shadow-xs/5",
+                      )}
+                    >
+                      {isChecked ? (
+                        <span className="absolute -inset-px flex items-center justify-center rounded-full bg-primary before:size-1.5 before:rounded-full before:bg-primary-foreground" />
+                      ) : null}
+                    </span>
                   </span>
 
                   <span className="min-w-0 flex-1">
@@ -793,13 +791,17 @@ export function StepWizard({
                     ) : null}
                   </span>
 
-                  {idx < 9 ? <Kbd variant="outline">{idx + 1}</Kbd> : null}
+                  {idx < 9 ? (
+                    <span className="flex h-5 shrink-0 items-center">
+                      <Kbd>{idx + 1}</Kbd>
+                    </span>
+                  ) : null}
                 </button>
               );
             })}
           </div>
         ) : current.kind === "confirm" ? (
-          <div className="space-y-2 pt-0.5" role="radiogroup" aria-label={current.question}>
+          <div className="space-y-1.5 pt-0.5" role="radiogroup" aria-label={current.question}>
             {(
               [
                 {
@@ -828,31 +830,34 @@ export function StepWizard({
                   disabled={disabled}
                   onClick={() => pickWithFeedback(item.value)}
                   className={cn(
-                    "group flex w-full cursor-pointer items-center gap-3 rounded-xl border px-3.5 py-2.5 text-left transition-all focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none disabled:pointer-events-none disabled:opacity-60",
+                    "group flex w-full cursor-pointer items-start gap-2.5 rounded-xl border px-3.5 py-2.5 text-left transition-colors focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring focus-visible:outline-none disabled:pointer-events-none disabled:opacity-60",
                     isPicking
-                      ? "border-primary bg-primary/[0.1] ring-2 ring-primary/25"
+                      ? "border-primary bg-primary/[0.08] ring-1 ring-primary/25"
                       : isSelected
-                        ? "border-primary/45 bg-primary/[0.05]"
-                        : "border-border bg-muted hover:border-input hover:bg-accent",
+                        ? "border-primary/45 bg-primary/[0.04] hover:bg-primary/[0.07]"
+                        : "border-border/70 bg-card hover:border-border hover:bg-accent/50",
                   )}
                 >
-                  <span
-                    className={cn(
-                      "flex size-4 shrink-0 items-center justify-center rounded-full border transition-colors",
-                      isChecked
-                        ? "border-primary bg-primary"
-                        : "border-foreground/35 bg-card group-hover:border-foreground/60",
-                    )}
-                  >
-                    {isChecked ? (
-                      <span className="size-1.5 rounded-full bg-primary-foreground" />
-                    ) : null}
+                  <span className="pointer-events-none flex h-5 shrink-0 items-center">
+                    <span
+                      aria-hidden="true"
+                      className={cn(
+                        "relative inline-flex size-4 shrink-0 items-center justify-center rounded-full border border-foreground/55 bg-background not-dark:bg-clip-padding dark:bg-input/32",
+                        isChecked ? "shadow-none" : "shadow-xs/5",
+                      )}
+                    >
+                      {isChecked ? (
+                        <span className="absolute -inset-px flex items-center justify-center rounded-full bg-primary before:size-1.5 before:rounded-full before:bg-primary-foreground" />
+                      ) : null}
+                    </span>
                   </span>
                   <span className="min-w-0 flex-1">
                     <span className="block text-sm font-medium text-foreground">{item.label}</span>
                     <span className="mt-0.5 block text-xs text-muted-foreground">{item.hint}</span>
                   </span>
-                  <Kbd variant="outline">{item.keyNum}</Kbd>
+                  <span className="flex h-5 shrink-0 items-center">
+                    <Kbd>{item.keyNum}</Kbd>
+                  </span>
                 </button>
               );
             })}
@@ -887,7 +892,7 @@ export function StepWizard({
               </AlertDescription>
             </Alert>
 
-            <label className="flex cursor-pointer items-center gap-2.5 rounded-lg border border-border bg-muted px-3 py-2.5 text-xs text-foreground transition-colors hover:bg-accent">
+            <label className="flex cursor-pointer items-center gap-2.5 rounded-lg border border-border/70 bg-card px-3 py-2.5 text-xs text-foreground transition-colors hover:bg-accent/50">
               <Checkbox
                 checked={Boolean(secretConfirmed[current.id])}
                 onCheckedChange={(checked) =>
@@ -901,7 +906,7 @@ export function StepWizard({
           <div className="space-y-1.5 pt-0.5">
             <Textarea
               rows={4}
-              placeholder={current.placeholder ?? "Write your answer..."}
+              placeholder={current.placeholder ?? "Write your answer…"}
               value={currentAnswer}
               onChange={(e) => setAnswer(current.id, e.target.value)}
               onKeyDown={(e) => {
@@ -913,14 +918,14 @@ export function StepWizard({
             />
             {current.draft ? (
               <p className="text-2xs text-muted-foreground">
-                Prefilled from draft — edit as needed before continuing.
+                Prefilled from draft. Edit as needed before continuing.
               </p>
             ) : null}
           </div>
         ) : (
           <div className="pt-0.5">
             <Input
-              placeholder={current.placeholder ?? "Enter value..."}
+              placeholder={current.placeholder ?? "Enter value…"}
               value={currentAnswer}
               onChange={(e) => setAnswer(current.id, e.target.value)}
               onKeyDown={(e) => {

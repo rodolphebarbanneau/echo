@@ -53,7 +53,7 @@ import {
   isPastDue,
   relativeTime,
 } from "../components/EchoBrand";
-import { EchoPageHeader } from "../components/EchoPageHeader";
+import { ECHO_BREADCRUMB_LINK_CLASS, EchoPageHeader } from "../components/EchoPageHeader";
 import { useEcho } from "../EchoProvider";
 import { collectOrchestratorThreadIds } from "../sidebar/EchoSidebar.logic";
 import {
@@ -78,6 +78,7 @@ import {
   EmptyDescription,
   EmptyHeader,
   EmptyTitle,
+  InlineButton,
   Input,
   Label,
   Menu,
@@ -100,7 +101,7 @@ import {
   SelectPopup,
   SelectTrigger,
   SelectValue,
-  SettingsGroup,
+  SettingsSection,
   SharedTooltipTrigger,
   SidebarInset,
   Skeleton,
@@ -133,9 +134,6 @@ import {
   latestVerifiedTimestamp,
   validateCronExpression,
 } from "./GoalView.logic";
-
-const BREADCRUMB_BUTTON_CLASS =
-  "inline-flex min-w-0 max-w-full cursor-pointer items-center gap-1.5 rounded-sm text-muted-foreground transition-colors hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring focus-visible:outline-hidden";
 
 const ORCHESTRATOR_WORKSPACE_SEGMENT = /(?:^|[\\/])(?:orchestrators|widget-builders)(?:[\\/]|$)/i;
 
@@ -338,8 +336,12 @@ function VerifierFieldsForm({
               });
             }}
           >
-            <Toggle value="human">Only I can say</Toggle>
-            <Toggle value="echo">Echo verifies</Toggle>
+            <Toggle value="human" variant="segmented" size="segmented">
+              Only I can say
+            </Toggle>
+            <Toggle value="echo" variant="segmented" size="segmented">
+              Echo verifies
+            </Toggle>
           </ToggleGroup>
         </div>
 
@@ -681,10 +683,10 @@ function LinkThreadPopover({
               if (next) setRole(next);
             }}
           >
-            <Toggle value="works_for" className="h-5 px-2 text-2xs">
+            <Toggle value="works_for" variant="segmented" size="segmented">
               Works for
             </Toggle>
-            <Toggle value="proof" className="h-5 px-2 text-2xs">
+            <Toggle value="proof" variant="segmented" size="segmented">
               Proof
             </Toggle>
           </ToggleGroup>
@@ -692,7 +694,7 @@ function LinkThreadPopover({
 
         <Input
           size="compact"
-          placeholder="Filter threads..."
+          placeholder="Filter threads…"
           value={search}
           onChange={(e) => setSearch(e.target.value)}
         />
@@ -709,11 +711,12 @@ function LinkThreadPopover({
               const inProject = projectMemberKeys.has(`${thread.environmentId}:${thread.projectId}`);
               const envName = envNames.get(thread.environmentId);
               return (
-                <button
+                <Button
                   key={`${thread.environmentId}:${thread.id}`}
-                  type="button"
+                  variant="ghost"
+                  size="sm-multiline"
                   disabled={disabled}
-                  className="flex w-full cursor-pointer items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left text-xs transition-colors hover:bg-accent"
+                  className="w-full justify-between px-2 py-1.5 text-left text-xs font-normal"
                   onClick={() => {
                     setOpen(false);
                     void onLink({
@@ -734,7 +737,7 @@ function LinkThreadPopover({
                     {!inProject ? <span>Other repo</span> : null}
                     {envName && envNames.size > 1 ? <span>· {envName}</span> : null}
                   </span>
-                </button>
+                </Button>
               );
             })
           )}
@@ -837,7 +840,7 @@ export function GoalView({
           scrollFade
           focusRing={false}
           viewportTabIndex={-1}
-          className="topbar-scroll-fade min-h-0 flex-1"
+          className="min-h-0 flex-1"
         >
           <GoalViewSkeleton />
         </ScrollArea>
@@ -856,7 +859,7 @@ export function GoalView({
                   <WorkspaceBreadcrumbItem>
                     <button
                       type="button"
-                      className={BREADCRUMB_BUTTON_CLASS}
+                      className={ECHO_BREADCRUMB_LINK_CLASS}
                       onClick={() =>
                         void navigate({
                           to: "/echo/projects/$projectId",
@@ -868,9 +871,7 @@ export function GoalView({
                       <WorkspaceBreadcrumbText>{project.name}</WorkspaceBreadcrumbText>
                     </button>
                   </WorkspaceBreadcrumbItem>
-                  <WorkspaceBreadcrumbSeparator>
-                    <WorkspaceBreadcrumbText>/</WorkspaceBreadcrumbText>
-                  </WorkspaceBreadcrumbSeparator>
+                  <WorkspaceBreadcrumbSeparator />
                 </>
               ) : null}
               <WorkspaceBreadcrumbItem current>
@@ -1319,7 +1320,7 @@ export function GoalView({
             <WorkspaceBreadcrumbItem>
               <button
                 type="button"
-                className={BREADCRUMB_BUTTON_CLASS}
+                className={ECHO_BREADCRUMB_LINK_CLASS}
                 onClick={() =>
                   void navigate({
                     to: "/echo/projects/$projectId",
@@ -1333,9 +1334,7 @@ export function GoalView({
                 <WorkspaceBreadcrumbText>{project?.name ?? "Project"}</WorkspaceBreadcrumbText>
               </button>
             </WorkspaceBreadcrumbItem>
-            <WorkspaceBreadcrumbSeparator>
-              <WorkspaceBreadcrumbText>/</WorkspaceBreadcrumbText>
-            </WorkspaceBreadcrumbSeparator>
+            <WorkspaceBreadcrumbSeparator />
             <WorkspaceBreadcrumbItem current>
               <WorkspaceBreadcrumbText>{goal.title}</WorkspaceBreadcrumbText>
             </WorkspaceBreadcrumbItem>
@@ -1433,7 +1432,7 @@ export function GoalView({
         scrollFade
         focusRing={false}
         viewportTabIndex={-1}
-        className="topbar-scroll-fade min-h-0 flex-1"
+        className="min-h-0 flex-1"
       >
         <div className="mx-auto max-w-[840px] space-y-7 px-6 pt-8 pb-20 sm:px-10">
           {/* Header block: facts strip, editable H1 title, progress meter */}
@@ -1449,11 +1448,12 @@ export function GoalView({
               >
                 <PopoverTrigger
                   render={
-                    <button
-                      type="button"
+                    <Button
+                      variant="ghost"
+                      size="compact"
                       disabled={isPending("goal:due")}
                       className={cn(
-                        "-ml-1.5 inline-flex cursor-pointer items-center gap-1.5 rounded-md px-1.5 py-0.5 transition-colors hover:bg-accent",
+                        "-ml-2 h-6 px-1.5 font-normal",
                         pastDue
                           ? "font-medium text-destructive-foreground"
                           : goal.dueAt
@@ -1566,6 +1566,7 @@ export function GoalView({
               <div className="flex items-center gap-2">
                 <Input
                   autoFocus
+                  size="sm"
                   value={titleDraft}
                   onChange={(e) => setTitleDraft(e.target.value)}
                   onKeyDown={(e) => {
@@ -1600,7 +1601,7 @@ export function GoalView({
             {goal.closeMode === "standing" ? (
               <p className="inline-flex items-center gap-2 text-sm text-muted-foreground">
                 <RefreshCwIcon className="size-3.5 text-muted-foreground" />
-                <span>Standing goal — kept true continuously</span>
+                <span>Standing goal: kept true continuously</span>
               </p>
             ) : (
               <div className="flex flex-wrap items-center gap-3">
@@ -1627,132 +1628,126 @@ export function GoalView({
             )}
           </header>
 
-          {/* Waiting Actions Callout (neutral card rows; kind badge carries color) */}
+          {/* Waiting Actions Callout (neutral SettingsSection; kind badge carries color) */}
           {waitingActions.length > 0 ? (
-            <section aria-label="Waiting actions" className="space-y-2">
-              <h2 className="text-xs font-medium text-muted-foreground">Waiting on you</h2>
-              <div className="divide-y divide-border overflow-hidden rounded-xl border border-border bg-card">
-                {waitingActions.map((action) => (
-                  <button
-                    key={action.id}
-                    type="button"
-                    className="flex w-full cursor-pointer items-center justify-between gap-3 px-4 py-2.5 text-left transition-colors hover:bg-accent"
-                    onClick={() =>
-                      void navigate({
-                        to: "/echo/actions/$actionId",
-                        params: { actionId: action.id },
-                      })
-                    }
-                  >
-                    <div className="flex min-w-0 items-center gap-2.5">
-                      <Badge variant={actionKindBadgeVariant(action.kind)} size="sm">
-                        {actionKindLabel(action.kind)}
-                      </Badge>
-                      <span className="truncate text-sm font-medium text-foreground">
-                        {action.ask}
-                      </span>
-                    </div>
-                    <ChevronRightIcon className="size-4 shrink-0 text-muted-foreground" />
-                  </button>
-                ))}
-              </div>
-            </section>
+            <SettingsSection title="Waiting on you" aria-label="Waiting actions">
+              {waitingActions.map((action) => (
+                <Button
+                  key={action.id}
+                  variant="ghost"
+                  size="multiline"
+                  className="w-full justify-between rounded-none border-0 px-4 py-2.5 text-left font-normal first:rounded-t-xl last:rounded-b-xl before:rounded-none"
+                  onClick={() =>
+                    void navigate({
+                      to: "/echo/actions/$actionId",
+                      params: { actionId: action.id },
+                    })
+                  }
+                >
+                  <div className="flex min-w-0 items-center gap-2.5">
+                    <Badge variant={actionKindBadgeVariant(action.kind)} size="sm">
+                      {actionKindLabel(action.kind)}
+                    </Badge>
+                    <span className="truncate text-sm font-medium text-foreground">
+                      {action.ask}
+                    </span>
+                  </div>
+                  <ChevronRightIcon className="size-4 shrink-0 text-muted-foreground" />
+                </Button>
+              ))}
+            </SettingsSection>
           ) : null}
 
           {/* Proposed Checks Banner */}
           {proposedChecks.length > 0 ? (
-            <section aria-label="Proposed checks" className="space-y-2">
-              <div className="flex items-center gap-1.5">
-                <SparklesIcon className="size-3.5 text-info" />
-                <h2 className="text-xs font-medium text-muted-foreground">
-                  Proposed checks ({proposedChecks.length})
-                </h2>
-              </div>
-              <div className="divide-y divide-border overflow-hidden rounded-xl border border-border bg-card">
-                {proposedChecks.map((check) => {
-                  const summary = formatVerifierSummary(check.verifierConfig);
-                  const proposalPending = isPending(`proposal:${check.id}`);
-                  return (
-                    <div
-                      key={check.id}
-                      className="flex flex-wrap items-center justify-between gap-3 px-4 py-3"
-                    >
-                      <div className="min-w-0 flex-1 space-y-0.5">
-                        <p className="text-sm font-medium text-foreground">{check.text}</p>
-                        <p className="truncate text-xs text-muted-foreground">
-                          {check.decider === "human" ? "Only I can say" : "Echo verifies"}
-                          {summary ? ` · ${summary}` : ""}
-                          {check.expectedProof ? ` · Proof: ${check.expectedProof}` : ""}
-                        </p>
-                      </div>
-                      <div className="flex shrink-0 items-center gap-1.5">
-                        <Button
-                          size="xs"
-                          disabled={proposalPending}
-                          onClick={() =>
-                            void runMutation(
-                              `proposal:${check.id}`,
-                              "Proposed check accepted",
-                              () =>
-                                mutate(ECHO_RPC_METHODS.checksAcceptProposal, {
-                                  checkId: check.id,
-                                }),
-                            )
-                          }
-                        >
-                          <CheckIcon className="size-3.5" />
-                          <span>Accept</span>
-                        </Button>
-                        <Button
-                          variant="ghost"
-                          size="xs"
-                          disabled={proposalPending}
-                          onClick={() =>
-                            void runMutation(
-                              `proposal:${check.id}`,
-                              "Proposal dismissed",
-                              () =>
-                                mutate(ECHO_RPC_METHODS.checksDismissProposal, {
-                                  checkId: check.id,
-                                }),
-                            )
-                          }
-                        >
-                          Dismiss
-                        </Button>
-                      </div>
+            <SettingsSection
+              title={`Proposed checks (${proposedChecks.length})`}
+              icon={<SparklesIcon className="size-4 text-info" />}
+              aria-label="Proposed checks"
+            >
+              {proposedChecks.map((check) => {
+                const summary = formatVerifierSummary(check.verifierConfig);
+                const proposalPending = isPending(`proposal:${check.id}`);
+                return (
+                  <div
+                    key={check.id}
+                    className="flex flex-wrap items-center justify-between gap-3 px-4 py-3"
+                  >
+                    <div className="min-w-0 flex-1 space-y-0.5">
+                      <p className="text-sm font-medium text-foreground">{check.text}</p>
+                      <p className="truncate text-xs text-muted-foreground">
+                        {check.decider === "human" ? "Only I can say" : "Echo verifies"}
+                        {summary ? ` · ${summary}` : ""}
+                        {check.expectedProof ? ` · Proof: ${check.expectedProof}` : ""}
+                      </p>
                     </div>
-                  );
-                })}
-              </div>
-            </section>
+                    <div className="flex shrink-0 items-center gap-1.5">
+                      <Button
+                        size="xs"
+                        disabled={proposalPending}
+                        onClick={() =>
+                          void runMutation(
+                            `proposal:${check.id}`,
+                            "Proposed check accepted",
+                            () =>
+                              mutate(ECHO_RPC_METHODS.checksAcceptProposal, {
+                                checkId: check.id,
+                              }),
+                          )
+                        }
+                      >
+                        <CheckIcon className="size-3.5" />
+                        <span>Accept</span>
+                      </Button>
+                      <Button
+                        variant="ghost"
+                        size="xs"
+                        disabled={proposalPending}
+                        onClick={() =>
+                          void runMutation(
+                            `proposal:${check.id}`,
+                            "Proposal dismissed",
+                            () =>
+                              mutate(ECHO_RPC_METHODS.checksDismissProposal, {
+                                checkId: check.id,
+                              }),
+                          )
+                        }
+                      >
+                        Dismiss
+                      </Button>
+                    </div>
+                  </div>
+                );
+              })}
+            </SettingsSection>
           ) : null}
 
           {/* Checks Section ("Done when") */}
-          <section className="space-y-2.5">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-2.5">
-                <h2 className="text-xs font-medium text-muted-foreground">Done when</h2>
-                {latestVerifiedAt ? (
-                  <span className="text-xs text-muted-foreground/80 tabular-nums">
+          <div className="space-y-3">
+            <SettingsSection
+              title="Done when"
+              titleAction={
+                latestVerifiedAt ? (
+                  <span className="ml-1.5 text-xs text-muted-foreground/80 tabular-nums">
                     Last verified {relativeTime(latestVerifiedAt)}
                   </span>
-                ) : null}
-              </div>
-              {verifiableChecks.length > 0 ? (
-                <Button
-                  variant="ghost-muted"
-                  size="xs"
-                  disabled={isPending("checks:verifyAll")}
-                  onClick={() => void handleVerifyAll()}
-                >
-                  <RefreshCwIcon className="size-3.5" />
-                  <span>Verify all</span>
-                </Button>
-              ) : null}
-            </div>
-
-            <div className="divide-y divide-border overflow-hidden rounded-xl border border-border bg-card">
+                ) : null
+              }
+              headerAction={
+                verifiableChecks.length > 0 ? (
+                  <Button
+                    variant="ghost-muted"
+                    size="xs"
+                    disabled={isPending("checks:verifyAll")}
+                    onClick={() => void handleVerifyAll()}
+                  >
+                    <RefreshCwIcon className="size-3.5" />
+                    <span>Verify all</span>
+                  </Button>
+                ) : null
+              }
+            >
               {activeChecks.length === 0 ? (
                 <div className="px-4 py-6 text-center text-xs text-muted-foreground">
                   No checks yet. Add the first condition that must be true below.
@@ -2018,9 +2013,8 @@ export function GoalView({
                                 key={link.id}
                                 className="group/link flex items-center justify-between gap-2 rounded-lg border border-border bg-muted px-2.5 py-1.5 text-xs transition-colors hover:bg-accent"
                               >
-                                <button
-                                  type="button"
-                                  className="flex min-w-0 flex-1 cursor-pointer items-center gap-2 text-left"
+                                <InlineButton
+                                  className="min-w-0 flex-1 justify-start gap-2 text-left text-xs hover:no-underline"
                                   onClick={() =>
                                     void navigate({
                                       to: "/$environmentId/$threadId",
@@ -2045,7 +2039,7 @@ export function GoalView({
                                       Proof
                                     </Badge>
                                   ) : null}
-                                </button>
+                                </InlineButton>
                                 <Button
                                   variant="ghost-muted"
                                   size="xs"
@@ -2076,9 +2070,8 @@ export function GoalView({
                                 key={link.id}
                                 className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-dashed border-border bg-muted px-2.5 py-1.5 text-xs"
                               >
-                                <button
-                                  type="button"
-                                  className="flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 text-left hover:underline"
+                                <InlineButton
+                                  className="min-w-0 flex-1 justify-start gap-1.5 text-left text-xs"
                                   onClick={() =>
                                     void navigate({
                                       to: "/$environmentId/$threadId",
@@ -2101,7 +2094,7 @@ export function GoalView({
                                   >
                                     {displayTitle}
                                   </span>
-                                </button>
+                                </InlineButton>
                                 <div className="flex shrink-0 items-center gap-1">
                                   <Button
                                     size="xs"
@@ -2147,11 +2140,12 @@ export function GoalView({
                 })
               )}
 
-              {/* Crisp 1-line Add a check bar — expands verifier config ONLY via SlidersHorizontal button */}
+              {/* Crisp 1-line Add a check bar; expands verifier config ONLY via SlidersHorizontal button */}
               <div className="space-y-3 px-4 py-3">
                 <div className="flex items-center gap-2">
                   <Input
-                    placeholder='Add a check (e.g. "PR #42 merged and CI green")...'
+                    size="compact"
+                    placeholder='Add a check (e.g. "PR #42 merged and CI green")…'
                     value={newCheckText}
                     onChange={(e) => setNewCheckText(e.target.value)}
                     onKeyDown={(e) => {
@@ -2171,7 +2165,7 @@ export function GoalView({
                     <SlidersHorizontalIcon className="size-3.5" />
                   </Button>
                   <Button
-                    size="sm"
+                    size="compact"
                     disabled={!canSubmitNewCheck || isPending("check:create")}
                     onClick={() => void handleAddCheck()}
                   >
@@ -2196,10 +2190,10 @@ export function GoalView({
                   </div>
                 ) : null}
               </div>
-            </div>
+            </SettingsSection>
 
             {/* Achieved / Close Mode Row (includes Mark as achieved / Reopen action) */}
-            <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+            <div className="flex flex-wrap items-center justify-between gap-3 px-3 sm:px-4">
               <div className="flex flex-wrap items-center gap-3">
                 <span className="text-xs font-medium text-muted-foreground">Achieved</span>
                 <ToggleGroup
@@ -2217,9 +2211,15 @@ export function GoalView({
                     );
                   }}
                 >
-                  <Toggle value="all_checks">When every check is met</Toggle>
-                  <Toggle value="manual">When I say</Toggle>
-                  <Toggle value="standing">Standing</Toggle>
+                  <Toggle value="all_checks" variant="segmented" size="segmented">
+                    When every check is met
+                  </Toggle>
+                  <Toggle value="manual" variant="segmented" size="segmented">
+                    When I say
+                  </Toggle>
+                  <Toggle value="standing" variant="segmented" size="segmented">
+                    Standing
+                  </Toggle>
                 </ToggleGroup>
               </div>
 
@@ -2253,199 +2253,200 @@ export function GoalView({
                 </Button>
               ) : null}
             </div>
-          </section>
+          </div>
 
-          {/* Continuous Loop Card (neutral SettingsGroup; only loop icon gets text-info when enabled) */}
-          <section className="space-y-2">
-            <h2 className="text-xs font-medium text-muted-foreground">Continuous loop</h2>
-            <SettingsGroup className="bg-card">
-              <div className="flex flex-wrap items-start justify-between gap-4 px-4 py-3.5">
-                <div className="flex min-w-0 flex-1 items-start gap-3">
-                  <span className="mt-0.5 flex size-5 shrink-0 items-center justify-center">
-                    {goal.loopEnabled ? (
-                      <RefreshCwIcon className="size-4 text-info" />
-                    ) : (
-                      <PauseIcon className="size-4 text-muted-foreground" />
-                    )}
-                  </span>
-                  <div className="min-w-0 space-y-0.5">
-                    <p className="text-sm font-medium text-foreground">
-                      {goal.loopEnabled ? "Loop is active" : "Loop is off"}
-                    </p>
-                    <p className="text-xs text-muted-foreground">
-                      {goal.loopEnabled
-                        ? `Echo watches linked threads and wakes ${
-                            goal.loopSchedule
-                              ? `on schedule (${formatLoopScheduleLabel(goal.loopSchedule)})`
-                              : "on events only"
-                          } until every check is met.`
-                        : "Turn on to let Echo automatically re-evaluate checks and keep unmet work moving."}
-                    </p>
-                  </div>
-                </div>
-                <div className="flex shrink-0 items-center gap-2.5">
-                  {goal.status === "active" && goal.loopEnabled ? (
-                    <Button
-                      variant="outline"
-                      size="xs"
-                      disabled={isPending("loop:runNow")}
-                      onClick={() => void handleRunLoopNow()}
-                    >
-                      <PlayIcon className="size-3" />
-                      <span>Run now</span>
-                    </Button>
-                  ) : null}
-                  <Switch
-                    checked={goal.loopEnabled}
-                    disabled={isPending("loop:toggle")}
-                    aria-label="Toggle continuous loop"
-                    onCheckedChange={(checked) =>
-                      void runMutation(
-                        "loop:toggle",
-                        checked ? "Loop enabled" : "Loop paused",
-                        () =>
-                          mutate(ECHO_RPC_METHODS.goalsUpdate, {
-                            goalId: goal.id,
-                            loopEnabled: Boolean(checked),
-                          }),
-                      )
-                    }
-                  />
+          {/* Continuous Loop Card (neutral SettingsSection; only loop icon gets text-info when enabled) */}
+          <SettingsSection title="Continuous loop">
+            <div className="flex flex-wrap items-start justify-between gap-4 px-4 py-3.5">
+              <div className="flex min-w-0 flex-1 items-start gap-3">
+                <span className="mt-0.5 flex size-5 shrink-0 items-center justify-center">
+                  {goal.loopEnabled ? (
+                    <RefreshCwIcon className="size-4 text-info" />
+                  ) : (
+                    <PauseIcon className="size-4 text-muted-foreground" />
+                  )}
+                </span>
+                <div className="min-w-0 space-y-0.5">
+                  <p className="text-sm font-medium text-foreground">
+                    {goal.loopEnabled ? "Loop is active" : "Loop is off"}
+                  </p>
+                  <p className="text-xs text-muted-foreground">
+                    {goal.loopEnabled
+                      ? `Echo watches linked threads and wakes ${
+                          goal.loopSchedule
+                            ? `on schedule (${formatLoopScheduleLabel(goal.loopSchedule)})`
+                            : "on events only"
+                        } until every check is met.`
+                      : "Turn on to let Echo automatically re-evaluate checks and keep unmet work moving."}
+                  </p>
                 </div>
               </div>
-
-              {goal.loopEnabled ? (
-                <div className="space-y-3 px-4 py-3">
-                  <ToggleGroup
-                    variant="segmented"
-                    className="flex-wrap"
-                    value={[
-                      showCustomSchedule ? "__custom__" : (goal.loopSchedule ?? "__events__"),
-                    ]}
-                    disabled={isPending("loop:schedule")}
-                    onValueChange={(vals) => {
-                      const next = vals[0];
-                      if (!next) return;
-                      if (next === "__custom__") {
-                        setCustomScheduleOpenFor(goal.id);
-                        return;
-                      }
-                      const preset = LOOP_SCHEDULE_PRESETS.find(
-                        (p) => (p.value ?? "__events__") === next,
-                      );
-                      if (!preset) return;
-                      setCronDraft(null);
-                      setCustomScheduleOpenFor(null);
-                      void runMutation(
-                        "loop:schedule",
-                        `Loop schedule: ${preset.label}`,
-                        () =>
-                          mutate(ECHO_RPC_METHODS.goalsUpdate, {
-                            goalId: goal.id,
-                            loopSchedule: preset.value,
-                          }),
-                      );
-                    }}
+              <div className="flex shrink-0 items-center gap-2.5">
+                {goal.status === "active" && goal.loopEnabled ? (
+                  <Button
+                    variant="outline"
+                    size="xs"
+                    disabled={isPending("loop:runNow")}
+                    onClick={() => void handleRunLoopNow()}
                   >
-                    {LOOP_SCHEDULE_PRESETS.map((preset) => (
-                      <Toggle key={preset.label} value={preset.value ?? "__events__"}>
-                        {preset.label}
-                      </Toggle>
-                    ))}
-                    <Toggle value="__custom__">Custom…</Toggle>
-                  </ToggleGroup>
+                    <PlayIcon className="size-3" />
+                    <span>Run now</span>
+                  </Button>
+                ) : null}
+                <Switch
+                  checked={goal.loopEnabled}
+                  disabled={isPending("loop:toggle")}
+                  aria-label="Toggle continuous loop"
+                  onCheckedChange={(checked) =>
+                    void runMutation(
+                      "loop:toggle",
+                      checked ? "Loop enabled" : "Loop paused",
+                      () =>
+                        mutate(ECHO_RPC_METHODS.goalsUpdate, {
+                          goalId: goal.id,
+                          loopEnabled: Boolean(checked),
+                        }),
+                    )
+                  }
+                />
+              </div>
+            </div>
 
-                  {showCustomSchedule ? (
-                    <div className="space-y-1.5">
-                      <div className="flex items-center gap-2">
-                        <Input
-                          size="compact"
-                          font="mono"
-                          aria-label="Custom cron schedule"
-                          aria-invalid={cronValidation !== null && !cronValidation.ok}
-                          placeholder="Custom 5-field cron (e.g. */30 * * * *)"
-                          value={effectiveCronInput}
-                          onChange={(e) =>
-                            setCronDraft({ goalId: goal.id, value: e.target.value })
+            {goal.loopEnabled ? (
+              <div className="space-y-3 px-4 py-3">
+                <ToggleGroup
+                  variant="segmented"
+                  className="flex-wrap"
+                  value={[
+                    showCustomSchedule ? "__custom__" : (goal.loopSchedule ?? "__events__"),
+                  ]}
+                  disabled={isPending("loop:schedule")}
+                  onValueChange={(vals) => {
+                    const next = vals[0];
+                    if (!next) return;
+                    if (next === "__custom__") {
+                      setCustomScheduleOpenFor(goal.id);
+                      return;
+                    }
+                    const preset = LOOP_SCHEDULE_PRESETS.find(
+                      (p) => (p.value ?? "__events__") === next,
+                    );
+                    if (!preset) return;
+                    setCronDraft(null);
+                    setCustomScheduleOpenFor(null);
+                    void runMutation(
+                      "loop:schedule",
+                      `Loop schedule: ${preset.label}`,
+                      () =>
+                        mutate(ECHO_RPC_METHODS.goalsUpdate, {
+                          goalId: goal.id,
+                          loopSchedule: preset.value,
+                        }),
+                    );
+                  }}
+                >
+                  {LOOP_SCHEDULE_PRESETS.map((preset) => (
+                    <Toggle
+                      key={preset.label}
+                      value={preset.value ?? "__events__"}
+                      variant="segmented"
+                      size="segmented"
+                    >
+                      {preset.label}
+                    </Toggle>
+                  ))}
+                  <Toggle value="__custom__" variant="segmented" size="segmented">
+                    Custom…
+                  </Toggle>
+                </ToggleGroup>
+
+                {showCustomSchedule ? (
+                  <div className="space-y-1.5">
+                    <div className="flex items-center gap-2">
+                      <Input
+                        size="compact"
+                        font="mono"
+                        aria-label="Custom cron schedule"
+                        aria-invalid={cronValidation !== null && !cronValidation.ok}
+                        placeholder="Custom 5-field cron (e.g. */30 * * * *)"
+                        value={effectiveCronInput}
+                        onChange={(e) =>
+                          setCronDraft({ goalId: goal.id, value: e.target.value })
+                        }
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter" && canSaveCron) {
+                            e.preventDefault();
+                            handleSaveCronSchedule();
                           }
-                          onKeyDown={(e) => {
-                            if (e.key === "Enter" && canSaveCron) {
-                              e.preventDefault();
-                              handleSaveCronSchedule();
-                            }
-                          }}
-                        />
-                        <Button
-                          variant="outline"
-                          size="xs"
-                          disabled={!canSaveCron}
-                          onClick={handleSaveCronSchedule}
-                        >
-                          Save schedule
-                        </Button>
-                      </div>
-
-                      {cronValidation !== null ? (
-                        cronValidation.ok ? (
-                          <p className="text-2xs text-muted-foreground">
-                            Schedule preview:{" "}
-                            <span className="font-medium text-foreground">
-                              {cronValidation.summary}
-                            </span>
-                          </p>
-                        ) : (
-                          <p className="text-2xs text-destructive-foreground">
-                            {cronValidation.error}
-                          </p>
-                        )
-                      ) : null}
+                        }}
+                      />
+                      <Button
+                        variant="outline"
+                        size="compact"
+                        disabled={!canSaveCron}
+                        onClick={handleSaveCronSchedule}
+                      >
+                        Save schedule
+                      </Button>
                     </div>
-                  ) : null}
-                </div>
-              ) : null}
-            </SettingsGroup>
-          </section>
+
+                    {cronValidation !== null ? (
+                      cronValidation.ok ? (
+                        <p className="text-2xs text-muted-foreground">
+                          Schedule preview:{" "}
+                          <span className="font-medium text-foreground">
+                            {cronValidation.summary}
+                          </span>
+                        </p>
+                      ) : (
+                        <p className="text-2xs text-destructive-foreground">
+                          {cronValidation.error}
+                        </p>
+                      )
+                    ) : null}
+                  </div>
+                ) : null}
+              </div>
+            ) : null}
+          </SettingsSection>
 
           {/* What the loop did */}
-          <section className="space-y-2">
-            <h2 className="text-xs font-medium text-muted-foreground">What the loop did</h2>
-            <div className="rounded-xl border border-border bg-card">
-              {loopRuns.length === 0 ? (
-                <p className="px-4 py-4 text-xs text-muted-foreground">
-                  The loop hasn&apos;t run yet.
-                </p>
-              ) : (
-                <ol className="divide-y divide-border/70">
-                  {loopRuns.map((entry) => (
-                    <li
-                      key={entry.id}
-                      className="flex items-baseline gap-3 px-4 py-2.5 text-xs"
-                    >
-                      <span
-                        aria-hidden="true"
-                        className={cn(
-                          "size-1.5 shrink-0 translate-y-[-1px] rounded-full",
-                          entry.tone === "success"
-                            ? "bg-success"
-                            : entry.tone === "error"
-                              ? "bg-destructive"
-                              : entry.tone === "info"
-                                ? "bg-info"
-                                : "bg-muted-foreground/50",
-                        )}
-                      />
-                      <time className="min-w-18 shrink-0 whitespace-nowrap text-2xs text-muted-foreground tabular-nums">
-                        {relativeTime(entry.at)}
-                      </time>
-                      <span className="min-w-0 flex-1 leading-relaxed text-foreground/90">
-                        {entry.text}
-                      </span>
-                    </li>
-                  ))}
-                </ol>
-              )}
-            </div>
-          </section>
+          <SettingsSection title="What the loop did">
+            {loopRuns.length === 0 ? (
+              <p className="px-4 py-4 text-xs text-muted-foreground">
+                The loop hasn&apos;t run yet.
+              </p>
+            ) : (
+              <ol className="divide-y divide-border/50">
+                {loopRuns.map((entry) => (
+                  <li
+                    key={entry.id}
+                    className="flex items-baseline gap-3 px-4 py-2.5 text-xs"
+                  >
+                    <span
+                      aria-hidden="true"
+                      className={cn(
+                        "size-1.5 shrink-0 translate-y-[-1px] rounded-full",
+                        entry.tone === "success"
+                          ? "bg-success"
+                          : entry.tone === "error"
+                            ? "bg-destructive"
+                            : entry.tone === "info"
+                              ? "bg-info"
+                              : "bg-muted-foreground/50",
+                      )}
+                    />
+                    <time className="min-w-18 shrink-0 whitespace-nowrap text-2xs text-muted-foreground tabular-nums">
+                      {relativeTime(entry.at)}
+                    </time>
+                    <span className="min-w-0 flex-1 leading-relaxed text-foreground/90">
+                      {entry.text}
+                    </span>
+                  </li>
+                ))}
+              </ol>
+            )}
+          </SettingsSection>
         </div>
       </ScrollArea>
 
@@ -2463,20 +2464,17 @@ export function GoalView({
               Update what must be true and how this check is verified.
             </DialogDescription>
           </DialogHeader>
-          <form
-            onSubmit={(e) => {
-              e.preventDefault();
-              void handleSaveEditCheck();
-            }}
-          >
-            <DialogPanel>
+          <DialogPanel>
+            <form
+              id="echo-edit-check-form"
+              className="space-y-4"
+              onSubmit={(e) => {
+                e.preventDefault();
+                void handleSaveEditCheck();
+              }}
+            >
               <div className="space-y-1.5">
-                <Label
-                  htmlFor="echo-edit-check-text"
-                  className="text-xs font-medium text-muted-foreground"
-                >
-                  Check
-                </Label>
+                <Label htmlFor="echo-edit-check-text">Check</Label>
                 <Input
                   id="echo-edit-check-text"
                   autoFocus
@@ -2492,20 +2490,21 @@ export function GoalView({
                 validationError={!editVerifierDraftResult.ok ? editVerifierDraftResult.error : null}
                 onChange={setEditFields}
               />
-            </DialogPanel>
-            <DialogFooter>
-              <DialogClose render={<Button type="button" variant="outline">Cancel</Button>} />
-              <Button
-                type="submit"
-                disabled={
-                  !canSaveEditCheck ||
-                  (editingCheck !== null && isPending(`check:${editingCheck.id}`))
-                }
-              >
-                Save check
-              </Button>
-            </DialogFooter>
-          </form>
+            </form>
+          </DialogPanel>
+          <DialogFooter>
+            <DialogClose render={<Button type="button" variant="outline">Cancel</Button>} />
+            <Button
+              type="submit"
+              form="echo-edit-check-form"
+              disabled={
+                !canSaveEditCheck ||
+                (editingCheck !== null && isPending(`check:${editingCheck.id}`))
+              }
+            >
+              Save check
+            </Button>
+          </DialogFooter>
         </DialogPopup>
       </Dialog>
 
@@ -2524,20 +2523,17 @@ export function GoalView({
             <DialogTitle>Mark check as met</DialogTitle>
             <DialogDescription>{markMetTarget?.text}</DialogDescription>
           </DialogHeader>
-          <form
-            onSubmit={(e) => {
-              e.preventDefault();
-              void handleConfirmMarkMetWithNote();
-            }}
-          >
-            <DialogPanel>
+          <DialogPanel>
+            <form
+              id="echo-mark-met-form"
+              className="space-y-4"
+              onSubmit={(e) => {
+                e.preventDefault();
+                void handleConfirmMarkMetWithNote();
+              }}
+            >
               <div className="space-y-1.5">
-                <Label
-                  htmlFor="echo-mark-met-note"
-                  className="text-xs font-medium text-muted-foreground"
-                >
-                  Proof note (optional)
-                </Label>
+                <Label htmlFor="echo-mark-met-note">Proof note (optional)</Label>
                 <Textarea
                   id="echo-mark-met-note"
                   autoFocus
@@ -2545,23 +2541,24 @@ export function GoalView({
                   placeholder={
                     markMetTarget?.expectedProof
                       ? `Expected proof: ${markMetTarget.expectedProof}`
-                      : "Record what verified this check (link, commit, test result)..."
+                      : "Record what verified this check (link, commit, test result)…"
                   }
                   value={markMetNote}
                   onChange={(e) => setMarkMetNote(e.target.value)}
                 />
               </div>
-            </DialogPanel>
-            <DialogFooter>
-              <DialogClose render={<Button type="button" variant="outline">Cancel</Button>} />
-              <Button
-                type="submit"
-                disabled={markMetTarget !== null && isPending(`check:${markMetTarget.id}`)}
-              >
-                Mark met
-              </Button>
-            </DialogFooter>
-          </form>
+            </form>
+          </DialogPanel>
+          <DialogFooter>
+            <DialogClose render={<Button type="button" variant="outline">Cancel</Button>} />
+            <Button
+              type="submit"
+              form="echo-mark-met-form"
+              disabled={markMetTarget !== null && isPending(`check:${markMetTarget.id}`)}
+            >
+              Mark met
+            </Button>
+          </DialogFooter>
         </DialogPopup>
       </Dialog>
 

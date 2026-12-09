@@ -55,6 +55,12 @@ import {
   DialogPanel,
   DialogPopup,
   DialogTitle,
+  Empty,
+  EmptyContent,
+  EmptyDescription,
+  EmptyHeader,
+  EmptyTitle,
+  InlineButton,
   Input,
   Label,
   Menu,
@@ -67,17 +73,18 @@ import {
   SelectPopup,
   SelectTrigger,
   SelectValue,
-  SettingsGroup,
+  SettingsSection,
   Spinner,
   Textarea,
   Toggle,
   ToggleGroup,
+  WorkspacePageContainer,
   toastManager,
 } from "../t3";
 import { WidgetImportDialog } from "./WidgetImportDialog";
 
 export const WIDGET_PROMPT_PLACEHOLDER =
-  'Describe a widget — e.g. "French FIP radio" or "Failing PRs"';
+  'Describe a widget (e.g. "French FIP radio" or "Failing PRs")';
 
 export interface StartWidgetBuildResult {
   readonly widget: WidgetRecord;
@@ -255,12 +262,7 @@ function BuildWidgetDialog({
         <DialogPanel>
           <div className="space-y-4">
             <div className="space-y-1.5">
-              <Label
-                htmlFor="echo-build-widget-prompt"
-                className="text-xs font-medium text-muted-foreground"
-              >
-                What should it show?
-              </Label>
+              <Label htmlFor="echo-build-widget-prompt">What should it show?</Label>
               <Textarea
                 id="echo-build-widget-prompt"
                 autoFocus
@@ -282,12 +284,7 @@ function BuildWidgetDialog({
 
             {boardOptions.length > 0 && selectedOption ? (
               <div className="space-y-1.5">
-                <Label
-                  htmlFor="echo-build-widget-board"
-                  className="text-xs font-medium text-muted-foreground"
-                >
-                  Place on board when ready
-                </Label>
+                <Label htmlFor="echo-build-widget-board">Place on board when ready</Label>
                 <Select
                   value={selectedOption.board.id}
                   disabled={submitting}
@@ -328,7 +325,7 @@ function BuildWidgetDialog({
           />
           <Button disabled={!prompt.trim() || submitting} onClick={() => void handleSubmit()}>
             {submitting ? <Spinner size="xs" /> : <SparklesIcon className="size-3.5" />}
-            <span>{submitting ? "Starting..." : "Build it"}</span>
+            <span>{submitting ? "Starting…" : "Build it"}</span>
           </Button>
         </DialogFooter>
       </DialogPopup>
@@ -686,9 +683,8 @@ export function WidgetsLibraryView() {
           </div>
           <div className="min-w-0 flex-1 space-y-0.5">
             <div className="flex flex-wrap items-center gap-2">
-              <button
-                type="button"
-                className="cursor-pointer truncate text-sm font-medium text-foreground underline-offset-2 hover:underline focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+              <InlineButton
+                className="min-w-0 truncate text-left text-sm"
                 onClick={() =>
                   void navigate({
                     to: "/settings/widgets/$slug",
@@ -697,11 +693,11 @@ export function WidgetsLibraryView() {
                 }
               >
                 {title}
-              </button>
+              </InlineButton>
               {isBuilding ? (
                 <Badge variant="info" size="sm">
                   <Spinner size="xs" />
-                  <span>Building...</span>
+                  <span>Building…</span>
                 </Badge>
               ) : statusBadge ? (
                 <Badge variant={statusBadge.variant} size="sm">
@@ -839,6 +835,8 @@ export function WidgetsLibraryView() {
     );
   };
 
+  const hasCustomWidgets = allWidgets.some((w) => w.kind === "custom");
+
   const hasAnyResults =
     onBoardRows.length > 0 ||
     hiddenOnBoardRows.length > 0 ||
@@ -851,11 +849,11 @@ export function WidgetsLibraryView() {
         scrollFade
         focusRing={false}
         viewportTabIndex={-1}
-        className="topbar-scroll-fade min-h-0 flex-1"
+        className="min-h-0 flex-1"
       >
-        <div className="mx-auto w-full max-w-[920px] space-y-6 px-6 py-6 pb-16 sm:px-8">
+        <WorkspacePageContainer width="readable" className="gap-8 pb-16">
           {/* Header row */}
-          <header className="flex flex-wrap items-start justify-between gap-4">
+          <header className="flex flex-wrap items-start justify-between gap-4 px-3 sm:px-4">
             <div className="space-y-1">
               <h1 className="text-xl font-semibold tracking-[-0.02em] text-foreground">Widgets</h1>
               <p className="max-w-[56ch] text-sm leading-relaxed text-muted-foreground">
@@ -875,7 +873,7 @@ export function WidgetsLibraryView() {
           </header>
 
           {/* Filter & board selector toolbar */}
-          <div className="flex flex-wrap items-center gap-2.5">
+          <div className="flex flex-wrap items-center gap-2.5 px-3 sm:px-4">
             <div className="relative min-w-[200px] flex-1">
               <SearchIcon
                 aria-hidden="true"
@@ -883,7 +881,7 @@ export function WidgetsLibraryView() {
               />
               <Input
                 size="compact"
-                placeholder="Search widgets..."
+                placeholder="Search widgets…"
                 aria-label="Search widgets"
                 className="w-full [&_input]:pl-8"
                 value={search}
@@ -899,16 +897,16 @@ export function WidgetsLibraryView() {
                 if (next) setFilter(next);
               }}
             >
-              <Toggle value="all" className="px-2.5 text-xs">
+              <Toggle value="all" variant="segmented" size="segmented">
                 All
               </Toggle>
-              <Toggle value="on_board" className="px-2.5 text-xs">
+              <Toggle value="on_board" variant="segmented" size="segmented">
                 On board
               </Toggle>
-              <Toggle value="custom" className="px-2.5 text-xs">
+              <Toggle value="custom" variant="segmented" size="segmented">
                 Custom
               </Toggle>
-              <Toggle value="builtin" className="px-2.5 text-xs">
+              <Toggle value="builtin" variant="segmented" size="segmented">
                 Built-in
               </Toggle>
             </ToggleGroup>
@@ -945,101 +943,103 @@ export function WidgetsLibraryView() {
 
           {/* Grouped sections */}
           {!hasAnyResults ? (
-            <SettingsGroup>
-              <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-5 text-xs text-muted-foreground">
-                <span>
+            <Empty size="compact">
+              <EmptyHeader>
+                <EmptyTitle>
                   {query
-                    ? `No widgets match "${search.trim()}".`
+                    ? `No widgets match "${search.trim()}"`
                     : filter === "custom"
-                      ? "No custom widgets yet. Describe one for Echo to build or import a bundle."
+                      ? "No custom widgets yet"
                       : filter === "on_board"
-                        ? `No widgets are placed on ${targetBoardLabel} yet.`
-                        : "No widgets available."}
-                </span>
-                {filter === "custom" && !query ? (
+                        ? `No widgets placed on ${targetBoardLabel}`
+                        : "No widgets available"}
+                </EmptyTitle>
+                <EmptyDescription>
+                  {query
+                    ? "Try a different search term or switch filters."
+                    : filter === "custom"
+                      ? "Describe one for Echo to build or import a bundle."
+                      : filter === "on_board"
+                        ? "Add built-in panels or custom widgets to arrange this board."
+                        : "Build a custom widget or import a bundle to get started."}
+                </EmptyDescription>
+              </EmptyHeader>
+              {filter === "custom" && !query ? (
+                <EmptyContent>
                   <div className="flex items-center gap-2">
-                    <Button size="xs" variant="outline" onClick={() => setImportOpen(true)}>
-                      <UploadIcon className="size-3" />
+                    <Button size="sm" variant="outline" onClick={() => setImportOpen(true)}>
+                      <UploadIcon className="size-3.5" />
                       <span>Import</span>
                     </Button>
-                    <Button size="xs" onClick={() => setBuildDialogOpen(true)}>
-                      <SparklesIcon className="size-3" />
+                    <Button size="sm" onClick={() => setBuildDialogOpen(true)}>
+                      <SparklesIcon className="size-3.5" />
                       <span>Build widget</span>
                     </Button>
                   </div>
-                ) : null}
-              </div>
-            </SettingsGroup>
+                </EmptyContent>
+              ) : null}
+            </Empty>
           ) : (
-            <div className="space-y-6">
+            <div className="space-y-8">
               {onBoardRows.length > 0 ? (
-                <section>
-                  <div className="mb-2 flex items-center justify-between gap-2">
-                    <h2 className="text-xs font-medium text-muted-foreground">
-                      On {targetBoardLabel}
-                    </h2>
-                    <span className="text-2xs text-muted-foreground tabular-nums">
+                <SettingsSection
+                  title={`On ${targetBoardLabel}`}
+                  headerAction={
+                    <span className="text-xs text-muted-foreground tabular-nums">
                       {onBoardRows.length}
                     </span>
-                  </div>
-                  <SettingsGroup>
-                    {onBoardRows.map(({ widget, placement }) => renderWidgetRow(widget, placement))}
-                  </SettingsGroup>
-                </section>
+                  }
+                >
+                  {onBoardRows.map(({ widget, placement }) => renderWidgetRow(widget, placement))}
+                </SettingsSection>
               ) : null}
 
               {hiddenOnBoardRows.length > 0 ? (
-                <section>
-                  <div className="mb-2 flex items-center justify-between gap-2">
-                    <h2 className="text-xs font-medium text-muted-foreground">
-                      Hidden on {targetBoardLabel}
-                    </h2>
-                    <span className="text-2xs text-muted-foreground tabular-nums">
+                <SettingsSection
+                  title={`Hidden on ${targetBoardLabel}`}
+                  headerAction={
+                    <span className="text-xs text-muted-foreground tabular-nums">
                       {hiddenOnBoardRows.length}
                     </span>
-                  </div>
-                  <SettingsGroup>
-                    {hiddenOnBoardRows.map(({ widget, placement }) =>
-                      renderWidgetRow(widget, placement),
-                    )}
-                  </SettingsGroup>
-                </section>
+                  }
+                >
+                  {hiddenOnBoardRows.map(({ widget, placement }) =>
+                    renderWidgetRow(widget, placement),
+                  )}
+                </SettingsSection>
               ) : null}
 
               {unplacedCustomWidgets.length > 0 ? (
-                <section>
-                  <div className="mb-2 flex items-center justify-between gap-2">
-                    <h2 className="text-xs font-medium text-muted-foreground">Custom widgets</h2>
-                    <span className="text-2xs text-muted-foreground tabular-nums">
+                <SettingsSection
+                  title="Custom widgets"
+                  headerAction={
+                    <span className="text-xs text-muted-foreground tabular-nums">
                       {unplacedCustomWidgets.length}
                     </span>
-                  </div>
-                  <SettingsGroup>
-                    {unplacedCustomWidgets.map((widget) => renderWidgetRow(widget, null))}
-                  </SettingsGroup>
-                </section>
+                  }
+                >
+                  {unplacedCustomWidgets.map((widget) => renderWidgetRow(widget, null))}
+                </SettingsSection>
               ) : null}
 
               {unplacedBuiltinWidgets.length > 0 ? (
-                <section>
-                  <div className="mb-2 flex items-center justify-between gap-2">
-                    <h2 className="text-xs font-medium text-muted-foreground">Built into Echo</h2>
-                    <span className="text-2xs text-muted-foreground tabular-nums">
+                <SettingsSection
+                  title="Built into Echo"
+                  headerAction={
+                    <span className="text-xs text-muted-foreground tabular-nums">
                       {unplacedBuiltinWidgets.length}
                     </span>
-                  </div>
-                  <SettingsGroup>
-                    {unplacedBuiltinWidgets.map((widget) => renderWidgetRow(widget, null))}
-                  </SettingsGroup>
-                </section>
+                  }
+                >
+                  {unplacedBuiltinWidgets.map((widget) => renderWidgetRow(widget, null))}
+                </SettingsSection>
               ) : null}
             </div>
           )}
 
-          {/* Bottom "A new one" SettingsGroup */}
-          <section>
-            <h2 className="mb-2 text-xs font-medium text-muted-foreground">A new one</h2>
-            <SettingsGroup>
+          {/* Bottom quick-build form shown only when no custom widgets exist yet */}
+          {!hasCustomWidgets ? (
+            <SettingsSection title="A new one">
               <form
                 className="flex flex-wrap items-center gap-2.5 px-4 py-3.5"
                 onSubmit={(e) => {
@@ -1062,18 +1062,22 @@ export function WidgetsLibraryView() {
                     onChange={(e) => setBuildPrompt(e.target.value)}
                   />
                 </div>
-                <Button type="submit" size="sm" disabled={!buildPrompt.trim() || buildingPrompt}>
+                <Button
+                  type="submit"
+                  size="compact"
+                  disabled={!buildPrompt.trim() || buildingPrompt}
+                >
                   {buildingPrompt ? (
                     <Spinner size="xs" />
                   ) : (
                     <SparklesIcon className="size-3.5" />
                   )}
-                  <span>{buildingPrompt ? "Starting..." : "Build it"}</span>
+                  <span>{buildingPrompt ? "Starting…" : "Build it"}</span>
                 </Button>
               </form>
-            </SettingsGroup>
-          </section>
-        </div>
+            </SettingsSection>
+          ) : null}
+        </WorkspacePageContainer>
       </ScrollArea>
 
       <BuildWidgetDialog
@@ -1121,7 +1125,7 @@ export function WidgetsLibraryView() {
               onClick={() => void handleConfirmDeleteWidget()}
             >
               {deleting ? <Spinner size="xs" /> : <Trash2Icon className="size-3.5" />}
-              <span>{deleting ? "Deleting..." : "Delete widget"}</span>
+              <span>{deleting ? "Deleting…" : "Delete widget"}</span>
             </Button>
           </AlertDialogFooter>
         </AlertDialogPopup>

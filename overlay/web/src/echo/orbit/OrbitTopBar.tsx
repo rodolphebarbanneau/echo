@@ -18,7 +18,7 @@ import {
   Trash2Icon,
   XIcon,
 } from "lucide-react";
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useEcho } from "../EchoProvider";
 import { isDefaultBoard } from "../boards/BoardView.logic";
 import { EchoMark, ProjectMonogram } from "../components/EchoBrand";
@@ -34,6 +34,7 @@ import {
   AlertDialogPopup,
   AlertDialogTitle,
   Button,
+  Input,
   Kbd,
   Menu,
   MenuGroup,
@@ -111,8 +112,9 @@ function OrbitHistoryNavButtons({
     <span className="ob-nav !hidden md:!inline-flex">
       <SharedTooltipTrigger
         render={
-          <button
-            type="button"
+          <Button
+            variant="ghost-muted"
+            size="icon-sm"
             aria-label="Back"
             disabled={!canGoBack}
             onClick={onBack}
@@ -131,8 +133,9 @@ function OrbitHistoryNavButtons({
 
       <SharedTooltipTrigger
         render={
-          <button
-            type="button"
+          <Button
+            variant="ghost-muted"
+            size="icon-sm"
             aria-label="Forward"
             disabled={!canGoForward}
             onClick={onForward}
@@ -230,6 +233,84 @@ function formatFullscreenClock(now: Date): string {
   return `${day}, ${time}`;
 }
 
+function OrbitFullscreenClock() {
+  const [clockText, setClockText] = useState(() => formatFullscreenClock(new Date()));
+
+  useEffect(() => {
+    const id = window.setInterval(() => {
+      setClockText(formatFullscreenClock(new Date()));
+    }, 30_000);
+    return () => window.clearInterval(id);
+  }, []);
+
+  return (
+    <span className="ob-clock" aria-live="off">
+      {clockText}
+    </span>
+  );
+}
+
+function OrbitClusterRenameForm({
+  cluster,
+  onCommit,
+  onCancel,
+}: {
+  readonly cluster: OrbitCluster;
+  readonly onCommit: (name: string) => void;
+  readonly onCancel: () => void;
+}) {
+  const [draft, setDraft] = useState(cluster.name);
+  const inputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    const frameId = window.requestAnimationFrame(() => {
+      inputRef.current?.focus();
+      inputRef.current?.select();
+    });
+    return () => {
+      window.cancelAnimationFrame(frameId);
+    };
+  }, []);
+
+  const commit = () => {
+    const trimmed = draft.trim();
+    if (trimmed && trimmed !== cluster.name) {
+      onCommit(trimmed);
+    }
+    onCancel();
+  };
+
+  return (
+    <form
+      className="inline-flex items-center"
+      onSubmit={(e) => {
+        e.preventDefault();
+        commit();
+      }}
+    >
+      <Input
+        ref={inputRef}
+        id="obName"
+        size="compact"
+        type="text"
+        autoFocus
+        maxLength={24}
+        aria-label="Name of the cluster"
+        value={draft}
+        onChange={(e) => setDraft(e.target.value)}
+        onBlur={commit}
+        onKeyDown={(e) => {
+          if (e.key === "Escape") {
+            e.preventDefault();
+            onCancel();
+          }
+        }}
+        className="w-40"
+      />
+    </form>
+  );
+}
+
 function OrbitBoardRenameInline({
   board,
   onCommit,
@@ -257,36 +338,34 @@ function OrbitBoardRenameInline({
   };
 
   return (
-    <span className="inline-flex h-7 items-center gap-1 rounded-md border border-input bg-background px-2 text-xs font-medium text-foreground">
-      <PencilIcon className="size-3 shrink-0 text-muted-foreground" />
-      <span className="relative inline-flex items-center">
-        <span aria-hidden="true" className="invisible min-w-[2ch] whitespace-pre px-0.5 text-xs">
-          {draft || board.title || " "}
-        </span>
-        <input
-          type="text"
-          size={1}
-          maxLength={32}
-          data-orbit-inline-input=""
-          aria-label={`Rename board ${board.title}`}
-          value={draft}
-          disabled={saving}
-          onChange={(e) => setDraft(e.target.value)}
-          onBlur={() => void commit()}
-          onKeyDown={(e) => {
-            if (e.key === "Enter") {
-              e.preventDefault();
-              e.currentTarget.blur();
-            } else if (e.key === "Escape") {
-              e.preventDefault();
-              setDraft(board.title);
-              e.currentTarget.blur();
-            }
-          }}
-          className="absolute inset-0 w-full min-w-0 bg-transparent px-0.5 text-xs font-medium text-foreground outline-none"
-        />
-      </span>
-    </span>
+    <div className="relative inline-flex w-36 items-center">
+      <PencilIcon
+        aria-hidden="true"
+        className="pointer-events-none absolute top-1/2 left-2 z-10 size-3 -translate-y-1/2 text-muted-foreground"
+      />
+      <Input
+        size="compact"
+        type="text"
+        maxLength={32}
+        data-orbit-inline-input=""
+        aria-label={`Rename board ${board.title}`}
+        value={draft}
+        disabled={saving}
+        onChange={(e) => setDraft(e.target.value)}
+        onBlur={() => void commit()}
+        onKeyDown={(e) => {
+          if (e.key === "Enter") {
+            e.preventDefault();
+            e.currentTarget.blur();
+          } else if (e.key === "Escape") {
+            e.preventDefault();
+            setDraft(board.title);
+            e.currentTarget.blur();
+          }
+        }}
+        className="[&_input]:pl-6.5 [&_input]:font-medium"
+      />
+    </div>
   );
 }
 
@@ -332,8 +411,6 @@ export function OrbitTopBar({
   const clearPlaces = useOrbitLayoutStore((s) => s.clearPlaces);
   const renameCluster = useOrbitLayoutStore((s) => s.renameCluster);
 
-  const [clusterDraft, setClusterDraft] = useState(activeCluster?.name ?? "");
-  const [clockText, setClockText] = useState(() => formatFullscreenClock(new Date()));
   const [facesCollapsedByCollision, setFacesCollapsedByCollision] = useState(false);
   const [deleteBoardTarget, setDeleteBoardTarget] = useState<Board | null>(null);
 
@@ -341,28 +418,9 @@ export function OrbitTopBar({
   const facesRef = useRef<HTMLDivElement | null>(null);
   const rightRef = useRef<HTMLDivElement | null>(null);
   const lastFacesWidthRef = useRef<number>(280);
-  const clusterNameInputRef = useRef<HTMLInputElement | null>(null);
+  const lastMeasureKeyRef = useRef<string>("");
 
   const effectiveIdleZoom = isIdleZoom ?? activeCluster?.id === ORBIT_IDLE_UNIT_ID;
-
-  useEffect(() => {
-    if (activeCluster && !effectiveIdleZoom && renamingClusterId === activeCluster.id) {
-      setClusterDraft(activeCluster.name);
-      window.requestAnimationFrame(() => {
-        clusterNameInputRef.current?.focus();
-        clusterNameInputRef.current?.select();
-      });
-    }
-  }, [activeCluster?.id, activeCluster?.name, effectiveIdleZoom, renamingClusterId]);
-
-  useEffect(() => {
-    if (!isFullscreen) return;
-    setClockText(formatFullscreenClock(new Date()));
-    const id = window.setInterval(() => {
-      setClockText(formatFullscreenClock(new Date()));
-    }, 30_000);
-    return () => window.clearInterval(id);
-  }, [isFullscreen]);
 
   const canBoard =
     (level === "home" && !world.isEmptyHome) ||
@@ -402,34 +460,39 @@ export function OrbitTopBar({
   ].join("|");
 
   // Single-pass non-thrashing collision check using cached .ob-faces width
-  useLayoutEffect(() => {
-    if (!canBoard || isSmallWidth) {
-      setFacesCollapsedByCollision(false);
-      return;
-    }
-    const crumbEl = crumbRef.current;
-    const rightEl = rightRef.current;
-    if (!crumbEl || !rightEl) return;
+  useEffect(() => {
+    if (!canBoard || isSmallWidth) return;
+    const frameId = window.requestAnimationFrame(() => {
+      const crumbEl = crumbRef.current;
+      const rightEl = rightRef.current;
+      if (!crumbEl || !rightEl) return;
 
-    const facesEl = facesRef.current;
-    if (facesEl) {
-      const measured = facesEl.getBoundingClientRect().width;
-      if (measured > 0) {
-        lastFacesWidthRef.current = measured;
+      if (!facesCollapsedByCollision) {
+        const facesEl = facesRef.current;
+        if (facesEl) {
+          const measured = facesEl.getBoundingClientRect().width;
+          if (measured > 0) {
+            lastFacesWidthRef.current = measured;
+          }
+        }
       }
-    }
 
-    const crumbRect = crumbEl.getBoundingClientRect();
-    const rightRect = rightEl.getBoundingClientRect();
-    const headerRect = crumbEl.parentElement?.getBoundingClientRect();
-    const centerX = headerRect ? headerRect.left + headerRect.width / 2 : metrics.W / 2;
-    const availableHalf = Math.min(centerX - crumbRect.right, rightRect.left - centerX);
-    const neededHalf = lastFacesWidthRef.current / 2 + OB_FACES_GAP + OB_FACES_SIDE;
-    const shouldCollapse = availableHalf < neededHalf;
-    setFacesCollapsedByCollision((prev) => (prev === shouldCollapse ? prev : shouldCollapse));
-  }, [canBoard, isSmallWidth, measureKey, metrics.W, facesCollapsedByCollision]);
+      const crumbRect = crumbEl.getBoundingClientRect();
+      const rightRect = rightEl.getBoundingClientRect();
+      const headerRect = crumbEl.parentElement?.getBoundingClientRect();
+      const centerX = headerRect ? headerRect.left + headerRect.width / 2 : metrics.W / 2;
+      const availableHalf = Math.min(centerX - crumbRect.right, rightRect.left - centerX);
+      const neededHalf = lastFacesWidthRef.current / 2 + OB_FACES_GAP + OB_FACES_SIDE;
+      const shouldCollapse = availableHalf < neededHalf;
+      lastMeasureKeyRef.current = measureKey;
+      setFacesCollapsedByCollision((prev) => (prev === shouldCollapse ? prev : shouldCollapse));
+    });
+    return () => {
+      window.cancelAnimationFrame(frameId);
+    };
+  }, [canBoard, facesCollapsedByCollision, isSmallWidth, measureKey, metrics.W]);
 
-  const facesInMenu = isSmallWidth || facesCollapsedByCollision;
+  const facesInMenu = isSmallWidth || (canBoard && facesCollapsedByCollision);
 
   const handleRenameBoard = async (board: Board, trimmed: string) => {
     try {
@@ -466,15 +529,6 @@ export function OrbitTopBar({
     }
   };
 
-  const handleCommitClusterRename = () => {
-    if (!activeCluster || effectiveIdleZoom) return;
-    const trimmed = clusterDraft.trim();
-    if (trimmed && trimmed !== activeCluster.name) {
-      renameCluster(activeCluster.id, trimmed);
-    }
-    onStartRenameCluster(null);
-  };
-
   const handleTriggerNewBoard = () => {
     requestNewBoard();
     if (face !== "board") {
@@ -503,10 +557,10 @@ export function OrbitTopBar({
       <header
         data-orbit-topbar=""
         className={cn(
-          "ob-topbar",
+          "ob-topbar h-(--workspace-topbar-height)",
           isElectron && "drag-region",
           isElectron &&
-            "wco:!pl-(--workspace-controls-left) wco:!pr-(--workspace-native-controls-inset)",
+            "!pl-(--workspace-controls-left) wco:!pr-(--workspace-native-controls-inset)",
         )}
       >
         {/* Left: Echo mark + breadcrumb trail + Back/Forward history */}
@@ -552,33 +606,12 @@ export function OrbitTopBar({
                   <span className="here px-1.5">Idle</span>
                 )
               ) : renamingClusterId === activeCluster.id ? (
-                <form
-                  className="inline-flex items-center"
-                  onSubmit={(e) => {
-                    e.preventDefault();
-                    handleCommitClusterRename();
-                  }}
-                >
-                  <input
-                    ref={clusterNameInputRef}
-                    id="obName"
-                    type="text"
-                    autoFocus
-                    maxLength={24}
-                    aria-label="Name of the cluster"
-                    value={clusterDraft}
-                    onChange={(e) => setClusterDraft(e.target.value)}
-                    onBlur={handleCommitClusterRename}
-                    onKeyDown={(e) => {
-                      if (e.key === "Escape") {
-                        e.preventDefault();
-                        setClusterDraft(activeCluster.name);
-                        onStartRenameCluster(null);
-                      }
-                    }}
-                    className="ob-head-input"
-                  />
-                </form>
+                <OrbitClusterRenameForm
+                  key={`${activeCluster.id}:${activeCluster.name}`}
+                  cluster={activeCluster}
+                  onCommit={(name) => renameCluster(activeCluster.id, name)}
+                  onCancel={() => onStartRenameCluster(null)}
+                />
               ) : (
                 <SharedTooltipTrigger
                   render={
@@ -728,11 +761,10 @@ export function OrbitTopBar({
               <Menu>
                 <MenuTrigger
                   render={
-                    <button
-                      type="button"
-                      className="ob-face-icon"
+                    <Button
+                      variant="ghost-muted"
+                      size="icon-sm"
                       aria-label="More boards"
-                      title="More boards"
                     />
                   }
                 >
@@ -763,8 +795,9 @@ export function OrbitTopBar({
             ) : face === "board" ? (
               <SharedTooltipTrigger
                 render={
-                  <button
-                    type="button"
+                  <Button
+                    variant="ghost-muted"
+                    size="icon-sm"
                     className="ob-face-add"
                     aria-label="New board"
                     onClick={handleTriggerNewBoard}
@@ -785,11 +818,7 @@ export function OrbitTopBar({
           id="obTop"
           className="ob-top-right [-webkit-app-region:no-drag]"
         >
-          {isFullscreen ? (
-            <span className="ob-clock" aria-live="off">
-              {clockText}
-            </span>
-          ) : null}
+          {isFullscreen ? <OrbitFullscreenClock /> : null}
 
           {/* Inline board rename when editing while centered tabs are collapsed into menu */}
           {canBoard && face === "board" && editing && facesInMenu && activeBoard ? (
@@ -831,9 +860,10 @@ export function OrbitTopBar({
             <Menu>
               <MenuTrigger
                 render={
-                  <button
-                    type="button"
-                    className={cn("ob-allb", face === "board" && "on")}
+                  <Button
+                    variant="secondary"
+                    size="xs"
+                    className="max-w-44"
                     aria-label="Switch between Overview and boards"
                     data-orbit-collapsed-faces=""
                   />
@@ -992,7 +1022,7 @@ export function OrbitTopBar({
                         )}
                         <div className="flex min-w-0 flex-1 flex-col">
                           <span className="font-medium text-foreground">{option.title}</span>
-                          <span className="text-[11px] leading-snug text-muted-foreground">
+                          <span className="text-2xs leading-snug text-muted-foreground">
                             {option.description}
                           </span>
                         </div>

@@ -1,6 +1,6 @@
 import type { WidgetAudioNode } from "@echo/contracts";
 import { PauseIcon, PlayIcon, Volume2Icon, VolumeXIcon } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type CSSProperties } from "react";
 import {
   Button,
   Select,
@@ -19,9 +19,12 @@ import {
 
 type PlaybackState = "paused" | "buffering" | "playing" | "error";
 
-const EQ_BAR_DELAYS_MS = [0, -300, -600, -150] as const;
-const EQ_BAR_RESTING_SCALES = [0.25, 0.25, 0.25, 0.25] as const;
-const EQ_BAR_REDUCED_PLAYING_SCALES = [0.45, 0.9, 0.6, 0.75] as const;
+const EQ_BARS = [
+  { id: "eq-0", delayMs: 0, restingScale: 0.25, reducedPlayingScale: 0.45 },
+  { id: "eq-1", delayMs: -300, restingScale: 0.25, reducedPlayingScale: 0.9 },
+  { id: "eq-2", delayMs: -600, restingScale: 0.25, reducedPlayingScale: 0.6 },
+  { id: "eq-3", delayMs: -150, restingScale: 0.25, reducedPlayingScale: 0.75 },
+] as const;
 
 function stopAudioStream(audio: HTMLAudioElement | null): void {
   if (!audio) return;
@@ -98,7 +101,7 @@ export function AudioBlock({ node }: { readonly node: WidgetAudioNode }) {
           ],
           {
             duration: 900,
-            delay: EQ_BAR_DELAYS_MS[idx] ?? 0,
+            delay: EQ_BARS[idx]?.delayMs ?? 0,
             iterations: Number.POSITIVE_INFINITY,
             easing: "ease-in-out",
           },
@@ -192,12 +195,17 @@ export function AudioBlock({ node }: { readonly node: WidgetAudioNode }) {
         : playbackState === "buffering"
           ? "Buffering…"
           : playbackState === "error"
-            ? "Stream error — try another station"
+            ? "Stream error: try another station"
             : (node.subtitle ?? "Paused");
 
   const isPlaying = playbackState === "playing";
   const isBuffering = playbackState === "buffering";
   const isMutedEffective = muted || volume === 0;
+  const effectiveVolume = isMutedEffective ? 0 : volume;
+  const volumeSliderStyle = {
+    "--settings-slider-progress": `${effectiveVolume * 100}%`,
+    "--settings-slider-fill-offset": `${0.5 - effectiveVolume}rem`,
+  } as CSSProperties;
   const reducedMotion = prefersReducedMotion();
 
   return (
@@ -230,27 +238,23 @@ export function AudioBlock({ node }: { readonly node: WidgetAudioNode }) {
 
       {/* Primary transport row: Play/Pause circle, Title + Status, 4-bar equalizer */}
       <div className="flex items-center gap-3">
-        <button
+        <Button
           type="button"
+          size="icon-sm"
           disabled={!effectiveStreamUrl}
           aria-label={isPlaying || isBuffering ? `Pause ${node.title}` : `Play ${node.title}`}
           aria-pressed={isPlaying || isBuffering}
           onClick={handleTogglePlay}
-          className={cn(
-            "inline-flex size-9 shrink-0 items-center justify-center rounded-full transition-all focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none",
-            effectiveStreamUrl
-              ? "cursor-pointer bg-foreground text-background shadow-xs hover:bg-foreground/90 active:scale-95"
-              : "cursor-not-allowed bg-secondary text-muted-foreground opacity-60",
-          )}
+          className="rounded-full before:rounded-full"
         >
           {isBuffering ? (
             <Spinner size="xs" />
           ) : isPlaying ? (
-            <PauseIcon className="size-4 fill-current" />
+            <PauseIcon className="size-3.5 fill-current" />
           ) : (
-            <PlayIcon className="size-4 translate-x-[0.5px] fill-current" />
+            <PlayIcon className="size-3.5 translate-x-[0.5px] fill-current" />
           )}
-        </button>
+        </Button>
 
         <div className="min-w-0 flex-1">
           <p className="truncate text-sm leading-tight font-semibold text-foreground">
@@ -275,15 +279,15 @@ export function AudioBlock({ node }: { readonly node: WidgetAudioNode }) {
           aria-hidden="true"
           className="inline-flex h-4 shrink-0 items-end gap-[2px] px-0.5"
         >
-          {EQ_BAR_DELAYS_MS.map((_, idx) => {
+          {EQ_BARS.map((bar, idx) => {
             const scale = isPlaying
               ? reducedMotion
-                ? (EQ_BAR_REDUCED_PLAYING_SCALES[idx] ?? 0.6)
+                ? bar.reducedPlayingScale
                 : 0.25
-              : (EQ_BAR_RESTING_SCALES[idx] ?? 0.25);
+              : bar.restingScale;
             return (
               <span
-                key={idx}
+                key={bar.id}
                 ref={(el) => {
                   eqBarRefs.current[idx] = el;
                 }}
@@ -348,10 +352,11 @@ export function AudioBlock({ node }: { readonly node: WidgetAudioNode }) {
               min={0}
               max={1}
               step={0.05}
-              value={isMutedEffective ? 0 : volume}
+              value={effectiveVolume}
               aria-label="Volume"
+              style={volumeSliderStyle}
               onChange={(e) => handleVolumeChange(Number(e.target.value))}
-              className="h-1 w-16 cursor-pointer accent-foreground sm:w-20"
+              className="settings-slider w-16 sm:w-20"
             />
           </div>
         </div>

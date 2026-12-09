@@ -11,6 +11,11 @@ import {
   effectClassOf,
 } from "./index.ts";
 
+const decodeSafeHttpUrl = Schema.decodeUnknownSync(SafeHttpUrl);
+const decodeWidgetManifest = Schema.decodeSync(WidgetManifest);
+const decodeOrchestratorProfile = Schema.decodeUnknownSync(OrchestratorProfile);
+const decodeEchoSnapshot = Schema.decodeUnknownSync(EchoSnapshot);
+
 describe("@echo/contracts schemas & policy helpers", () => {
   it("maps every ECHO_RPC_METHOD to a required T3 scope", () => {
     for (const method of Object.values(ECHO_RPC_METHODS)) {
@@ -28,10 +33,9 @@ describe("@echo/contracts schemas & policy helpers", () => {
   });
 
   it("rejects javascript: and data: URLs in SafeHttpUrl", () => {
-    const decode = Schema.decodeUnknownSync(SafeHttpUrl);
-    expect(decode("https://example.com/status")).toBe("https://example.com/status");
-    expect(() => decode("javascript:alert(1)")).toThrow();
-    expect(() => decode("data:text/html,<script>1</script>")).toThrow();
+    expect(decodeSafeHttpUrl("https://example.com/status")).toBe("https://example.com/status");
+    expect(() => decodeSafeHttpUrl("javascript:alert(1)")).toThrow();
+    expect(() => decodeSafeHttpUrl("data:text/html,<script>1</script>")).toThrow();
   });
 
   it("detects privileged capabilities requiring settings.write or terminal.operate", () => {
@@ -50,7 +54,7 @@ describe("@echo/contracts schemas & policy helpers", () => {
       bindsCodeDigest: true,
     });
 
-    const manifest = Schema.decodeSync(WidgetManifest)({
+    const manifest = decodeWidgetManifest({
       schemaVersion: 1,
       id: "build-health",
       title: "Build Health",
@@ -64,17 +68,19 @@ describe("@echo/contracts schemas & policy helpers", () => {
   });
 
   it("decodes EchoSnapshot with underscore built-in widget slugs, custom hyphen slugs, and OrchestratorProfile effort", () => {
-    const decodeProfile = Schema.decodeUnknownSync(OrchestratorProfile);
     expect(
-      decodeProfile({ provider: "claudeAgent", model: "claude-sonnet-4-6", effort: "high" }),
+      decodeOrchestratorProfile({
+        provider: "claudeAgent",
+        model: "claude-sonnet-4-6",
+        effort: "high",
+      }),
     ).toEqual({
       provider: "claudeAgent",
       model: "claude-sonnet-4-6",
       effort: "high",
     });
 
-    const decodeSnapshot = Schema.decodeUnknownSync(EchoSnapshot);
-    const decoded = decodeSnapshot({
+    const decoded = decodeEchoSnapshot({
       revision: 3,
       homeOrchestratorThreadId: null,
       projects: [],

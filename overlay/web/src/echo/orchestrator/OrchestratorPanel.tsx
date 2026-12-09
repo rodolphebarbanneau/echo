@@ -25,6 +25,7 @@ import {
 import { useEcho } from "../EchoProvider";
 import { EchoCornerMenu } from "../components/EchoCornerMenu";
 import { EchoGlobalShortcuts } from "../components/EchoGlobalShortcuts";
+import { acquireLockedComposerFocus } from "../components/lockedComposerFocus";
 import { useShownWorkspacePathname } from "../routes/EchoRouteView";
 import { orbitPathForDashboardPath } from "../routes/echoRoutes";
 import {
@@ -79,15 +80,13 @@ const PROJECT_STARTER_PROMPTS = [
   "Check which threads need a nudge",
 ] as const;
 
-const ORCHESTRATOR_PERMISSIONS_LOCK_CSS = `
-[data-echo-orchestrator-chat] [data-resting-block="mode"],
-[data-echo-orchestrator-chat] [data-resting-controls-overflow],
-html[data-echo-orch-focus="true"] [data-composer-permissions-trigger],
-html[data-echo-orch-focus="true"] [data-slot="menu-popup"]:has([data-composer-permissions]),
-html[data-echo-orch-focus="true"] [data-slot="popover-popup"] div:has(> [data-composer-permissions-trigger]:only-child) {
-  display: none !important;
+function releaseLockedFocusRefHandle(ref: { current: (() => void) | null }): void {
+  const release = ref.current;
+  if (release !== null) {
+    ref.current = null;
+    release();
+  }
 }
-`;
 
 function parseServerThreadRefFromPath(pathname: string): ScopedThreadRef | null {
   const ref = extractThreadRouteRef(pathname);
@@ -168,13 +167,21 @@ export function EchoOrchestratorBody({
   );
 
   const containerRef = useRef<HTMLDivElement>(null);
+  const releaseLockedFocusRef = useRef<(() => void) | null>(null);
   const inFlightScopesRef = useRef<Set<string>>(new Set());
   const lastHandledFocusNonceRef = useRef<number>(focusComposerNonce);
 
+  const acquireLockedFocus = () => {
+    if (releaseLockedFocusRef.current === null) {
+      releaseLockedFocusRef.current = acquireLockedComposerFocus();
+    }
+  };
+
   // Scope portal-rendered Model Picker permission hiding strictly to interactions inside Echo
-  // orchestrator chat so regular T3 work threads retain their full Permissions controls.
+  // orchestrator chat using the shared ref-counted focus lock so sibling panes never race.
   useEffect(() => {
     const handleGlobalInteraction = (event: Event) => {
+      if (releaseLockedFocusRef.current === null) return;
       const target = event.target;
       const element =
         target instanceof Element
@@ -183,20 +190,19 @@ export function EchoOrchestratorBody({
             ? target.parentElement
             : null;
       if (element && containerRef.current?.contains(element)) {
-        document.documentElement.dataset.echoOrchFocus = "true";
         return;
       }
       if (element?.closest('[data-slot="popover-popup"], [data-slot="menu-popup"]')) {
         return;
       }
-      delete document.documentElement.dataset.echoOrchFocus;
+      releaseLockedFocusRefHandle(releaseLockedFocusRef);
     };
     window.addEventListener("pointerdown", handleGlobalInteraction, true);
     window.addEventListener("focusin", handleGlobalInteraction, true);
     return () => {
       window.removeEventListener("pointerdown", handleGlobalInteraction, true);
       window.removeEventListener("focusin", handleGlobalInteraction, true);
-      delete document.documentElement.dataset.echoOrchFocus;
+      releaseLockedFocusRefHandle(releaseLockedFocusRef);
     };
   }, []);
 
@@ -328,27 +334,36 @@ export function EchoOrchestratorBody({
   const sideChatPaneAttr = effectiveThreadId ?? "echo-orchestrator";
   const embeddedHostRef = hostRef ?? liveThreadRef;
 
-  const markOrchestratorFocus = () => {
-    document.documentElement.dataset.echoOrchFocus = "true";
-  };
-
   return (
     <div
       ref={containerRef}
       data-side-chat-pane={sideChatPaneAttr}
       data-echo-orch-scope={project ? project.id : "all"}
-      onPointerDownCapture={markOrchestratorFocus}
-      onFocusCapture={markOrchestratorFocus}
+      onPointerDownCapture={acquireLockedFocus}
+      onFocusCapture={acquireLockedFocus}
+      onBlurCapture={(event) => {
+        const next = event.relatedTarget;
+        if (next instanceof Node && containerRef.current?.contains(next)) {
+          return;
+        }
+        if (
+          next instanceof Element &&
+          next.closest('[data-slot="popover-popup"], [data-slot="menu-popup"]')
+        ) {
+          return;
+        }
+        if (next !== null) {
+          releaseLockedFocusRefHandle(releaseLockedFocusRef);
+        }
+      }}
       className="flex min-h-0 flex-1 flex-col overflow-hidden bg-background text-foreground"
     >
-      <style>{ORCHESTRATOR_PERMISSIONS_LOCK_CSS}</style>
-
       {scopeWakeRunning || (!hideWaitingPill && firstOpenAction) ? (
         <div className="flex shrink-0 flex-wrap items-center gap-1.5 px-3 pb-2.5 text-2xs text-muted-foreground">
           {scopeWakeRunning ? (
             <span className="inline-flex items-center gap-1 rounded-md bg-info/14 px-2 py-0.5 font-medium text-info-foreground">
               <Spinner size="xs" />
-              <span>Thinking...</span>
+              <span>Thinking…</span>
             </span>
           ) : !hideWaitingPill && firstOpenAction ? (
             <button
@@ -380,6 +395,7 @@ export function EchoOrchestratorBody({
             <div
               data-side-chat-pane={effectiveThreadId}
               data-echo-orchestrator-chat=""
+              data-echo-locked-composer=""
               className="flex min-h-0 flex-1 flex-col overflow-hidden [&_.chat-composer-lane]:!px-3 [&_.messages-timeline-scroll]:!px-3 [&_[data-resting-block=mode]]:!hidden [&_[data-resting-controls-overflow]]:!hidden"
             >
               <BackgroundThreadContext value>
@@ -402,32 +418,42 @@ export function EchoOrchestratorBody({
             </div>
 
             {isThreadEmpty ? (
-              <div className="pointer-events-none absolute inset-0 z-10 flex flex-col items-center justify-center bg-background px-5 pb-36 text-center">
-                <div className="inline-flex size-10 items-center justify-center rounded-xl border border-border bg-card text-muted-foreground">
-                  <BrainIcon className={cn("size-5", scopeWakeRunning && "text-info")} />
-                </div>
-                <h2 className="mt-4 text-sm font-semibold tracking-[-0.01em] text-foreground">
-                  {project ? `${project.name} orchestrator` : "Orchestrator"}
-                </h2>
-                <p className="mt-1.5 max-w-[32ch] text-xs leading-relaxed text-pretty text-muted-foreground">
-                  {project
-                    ? `Monitors ${project.name}'s goals, threads, and Actions — or tell it what to work on next.`
-                    : "Monitors your projects, tracks goals, and brings you only the Actions that need your call."}
-                </p>
+              <>
+                <div
+                  aria-hidden="true"
+                  className="pointer-events-none absolute inset-0 z-[9] bg-background"
+                />
+                <div className="scrollbar-gutter-both pointer-events-none absolute inset-x-0 top-0 bottom-36 z-10 flex flex-col items-center overflow-y-auto px-5 py-6 text-center">
+                  <div className="pointer-events-auto my-auto flex max-w-full flex-col items-center">
+                    <div className="inline-flex size-10 items-center justify-center rounded-xl border border-border bg-card text-muted-foreground">
+                      <BrainIcon className={cn("size-5", scopeWakeRunning && "text-info")} />
+                    </div>
+                    <h2 className="mt-4 text-sm font-semibold tracking-[-0.01em] text-foreground">
+                      {project ? `${project.name} orchestrator` : "Orchestrator"}
+                    </h2>
+                    <p className="mt-1.5 max-w-[32ch] text-xs leading-relaxed text-pretty text-muted-foreground">
+                      {project
+                        ? `Monitors ${project.name}'s goals, threads, and Actions, or tell it what to work on next.`
+                        : "Monitors your projects, tracks goals, and brings you only the Actions that need your call."}
+                    </p>
 
-                <div className="mt-5 flex flex-wrap justify-center gap-1.5">
-                  {starterPrompts.map((prompt) => (
-                    <button
-                      key={prompt}
-                      type="button"
-                      onClick={() => handlePickStarter(prompt)}
-                      className="pointer-events-auto cursor-pointer rounded-full border border-border bg-card px-3 py-1.5 text-xs text-muted-foreground transition-colors hover:border-input hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
-                    >
-                      {prompt}
-                    </button>
-                  ))}
+                    <div className="mt-5 flex flex-wrap justify-center gap-1.5">
+                      {starterPrompts.map((prompt) => (
+                        <Button
+                          key={prompt}
+                          type="button"
+                          variant="outline"
+                          size="xs-pill"
+                          className="h-auto max-w-full whitespace-normal px-2.5 py-1 text-center text-muted-foreground hover:text-foreground sm:h-auto"
+                          onClick={() => handlePickStarter(prompt)}
+                        >
+                          {prompt}
+                        </Button>
+                      ))}
+                    </div>
+                  </div>
                 </div>
-              </div>
+              </>
             ) : null}
           </>
         ) : status === "unavailable" || ensureError !== null ? (
@@ -465,7 +491,7 @@ export function EchoOrchestratorBody({
             <BrainIcon className="size-6 text-muted-foreground" />
             <div className="inline-flex items-center gap-2 text-xs text-muted-foreground">
               <Spinner size="xs" />
-              <span>Preparing orchestrator...</span>
+              <span>Preparing orchestrator…</span>
             </div>
           </div>
         )}
@@ -553,7 +579,7 @@ export function OrchestratorPanel() {
     if (showMergedCornerAnchor) {
       root.style.setProperty(
         "--workspace-controls-right",
-        "calc(max(env(safe-area-inset-right) + 0.75rem, var(--workspace-native-controls-inset)) + 2rem - 1px)",
+        "calc(max(var(--workspace-gutter-end), var(--workspace-native-controls-inset)) + 2rem - 1px)",
       );
     } else {
       root.style.removeProperty("--workspace-controls-right");
@@ -621,7 +647,7 @@ export function OrchestratorPanel() {
     <div
       data-echo-thread-corner-anchor=""
       inert={modalOpen}
-      className="fixed top-[var(--workspace-controls-top)] right-[calc(env(safe-area-inset-right)+0.75rem)] wco:right-(--workspace-native-controls-inset) z-40 flex h-[var(--workspace-topbar-height)] items-center [-webkit-app-region:no-drag]"
+      className="fixed top-[var(--workspace-controls-top)] right-(--workspace-gutter-end) wco:right-(--workspace-native-controls-inset) z-40 flex h-[var(--workspace-topbar-height)] items-center [-webkit-app-region:no-drag]"
     >
       <EchoCornerMenu />
     </div>
@@ -638,10 +664,10 @@ export function OrchestratorPanel() {
 
   const standaloneInner = (
     <div className="flex h-full min-h-0 flex-1 flex-col bg-background text-foreground">
-      {/* Borderless Topbar matching Board & Thread WorkspacePageHeader surface, height, and typography */}
+      {/* Borderless Topbar matching Board & Thread WorkspacePageHeader surface, height, and gutter */}
       <header
         className={cn(
-          "flex h-[var(--workspace-topbar-height)]! min-h-[var(--workspace-topbar-height)]! max-h-[var(--workspace-topbar-height)]! shrink-0 items-center justify-between gap-2 bg-background px-3",
+          "flex h-[var(--workspace-topbar-height)]! min-h-[var(--workspace-topbar-height)]! max-h-[var(--workspace-topbar-height)]! shrink-0 items-center justify-between gap-2 bg-background pl-3 pr-(--workspace-gutter-end)",
           isElectron && isDesktop && "drag-region",
           isDesktop && "wco:pr-(--workspace-native-controls-inset)",
         )}
@@ -697,7 +723,7 @@ export function OrchestratorPanel() {
               pressed
               data-echo-right-panel-toggle=""
               aria-label="Hide conversation"
-              className="shrink-0 [-webkit-app-region:no-drag]"
+              className="shrink-0 text-muted-foreground hover:text-foreground data-pressed:text-foreground [-webkit-app-region:no-drag]"
               onPressedChange={() => (isDesktop ? setOpen(false) : setMobileOpen(false))}
             >
               <PanelRightIcon className="size-4" />

@@ -318,11 +318,11 @@ export function WidgetImportDialog({
                 }}
                 className="w-full"
               >
-                <Toggle value="file" className="flex-1 text-xs">
+                <Toggle value="file" variant="segmented" size="segmented" className="flex-1">
                   <FileArchiveIcon className="size-3.5" />
                   <span>Bundle (.zip / .json)</span>
                 </Toggle>
-                <Toggle value="git" className="flex-1 text-xs">
+                <Toggle value="git" variant="segmented" size="segmented" className="flex-1">
                   <GitBranchIcon className="size-3.5" />
                   <span>Git URL</span>
                 </Toggle>
@@ -341,16 +341,9 @@ export function WidgetImportDialog({
                     }}
                   />
 
-                  <div
-                    role="button"
-                    tabIndex={0}
+                  <button
+                    type="button"
                     onClick={() => fileInputRef.current?.click()}
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter" || e.key === " ") {
-                        e.preventDefault();
-                        fileInputRef.current?.click();
-                      }
-                    }}
                     onDragOver={(e) => {
                       e.preventDefault();
                       setDragActive(true);
@@ -366,7 +359,7 @@ export function WidgetImportDialog({
                       void handleFileChange(file);
                     }}
                     className={cn(
-                      "flex cursor-pointer flex-col items-center justify-center gap-2 rounded-xl border border-dashed px-5 py-8 text-center transition-colors focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none",
+                      "flex w-full cursor-pointer flex-col items-center justify-center gap-2 rounded-xl border border-dashed px-5 py-8 text-center transition-colors focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none",
                       dragActive
                         ? "border-primary bg-primary/6"
                         : fileError
@@ -384,7 +377,7 @@ export function WidgetImportDialog({
                         or click to choose a file (max {formatBytes(WIDGET_LIMITS.maxImportBytes)})
                       </p>
                     </div>
-                  </div>
+                  </button>
 
                   {fileError ? (
                     <p className="text-xs text-destructive-foreground">{fileError}</p>
@@ -424,12 +417,7 @@ export function WidgetImportDialog({
                 </div>
               ) : (
                 <div className="space-y-1.5">
-                  <Label
-                    htmlFor="echo-widget-import-git-url"
-                    className="text-xs font-medium text-muted-foreground"
-                  >
-                    Repository URL
-                  </Label>
+                  <Label htmlFor="echo-widget-import-git-url">Repository URL</Label>
                   <Input
                     id="echo-widget-import-git-url"
                     autoFocus
@@ -470,10 +458,7 @@ export function WidgetImportDialog({
               </div>
 
               <div className="space-y-1.5">
-                <Label
-                  htmlFor="echo-widget-slug-override"
-                  className="text-xs font-medium text-muted-foreground"
-                >
+                <Label htmlFor="echo-widget-slug-override">
                   Widget slug (optional override)
                 </Label>
                 <Input
@@ -591,7 +576,7 @@ export function WidgetImportDialog({
                 onClick={() => void handleCommit()}
               >
                 {busy ? <Spinner size="xs" /> : <DownloadIcon className="size-3.5" />}
-                <span>{busy ? "Importing..." : "Import widget"}</span>
+                <span>{busy ? "Importing…" : "Import widget"}</span>
               </Button>
             </>
           ) : (
@@ -599,7 +584,7 @@ export function WidgetImportDialog({
               <DialogClose render={<Button variant="outline">Cancel</Button>} />
               <Button disabled={!canInspect} onClick={() => void handleInspect()}>
                 {busy ? <Spinner size="xs" /> : <UploadIcon className="size-3.5" />}
-                <span>{busy ? "Inspecting..." : "Inspect bundle"}</span>
+                <span>{busy ? "Inspecting…" : "Inspect bundle"}</span>
               </Button>
             </>
           )}

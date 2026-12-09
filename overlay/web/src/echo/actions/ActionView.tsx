@@ -7,17 +7,14 @@ import {
   type EchoProject,
   type EchoProjectId,
   type GoalId,
-  type IsoDateTime,
 } from "@echo/contracts";
 import { useLocation, useNavigate } from "@tanstack/react-router";
 import {
   AlertTriangleIcon,
   ArrowUpIcon,
   CheckCircle2Icon,
-  ChevronDownIcon,
   ChevronLeftIcon,
   ChevronRightIcon,
-  ChevronUpIcon,
   ClockIcon,
   ExternalLinkIcon,
   HelpCircleIcon,
@@ -35,7 +32,7 @@ import {
 import { useEffect, useRef, useState } from "react";
 import { useEcho } from "../EchoProvider";
 import { EchoMark, ProjectMonogram, shortAge } from "../components/EchoBrand";
-import { EchoPageHeader } from "../components/EchoPageHeader";
+import { ECHO_BREADCRUMB_LINK_CLASS, EchoPageHeader } from "../components/EchoPageHeader";
 import { useShownWorkspacePathname } from "../routes/EchoRouteView";
 import { isEditableOrModalActive } from "../echoKeys";
 import { resolveEffectiveEchoProjectId } from "../sidebar/EchoSidebar.logic";
@@ -44,19 +41,23 @@ import {
   Badge,
   Button,
   Checkbox,
+  Collapsible,
+  CollapsiblePanel,
+  CollapsibleTrigger,
+  ComposerBanner,
+  ComposerControl,
+  ComposerSurface,
   Empty,
   EmptyDescription,
   EmptyHeader,
   EmptyTitle,
   Input,
   Kbd,
-  Popover,
-  PopoverPopup,
-  PopoverTrigger,
   ScrollArea,
   SharedTooltipTrigger,
   SidebarInset,
   Skeleton,
+  Spinner,
   Textarea,
   Tooltip,
   TooltipPopup,
@@ -66,28 +67,46 @@ import {
   WorkspaceBreadcrumbSeparator,
   WorkspaceBreadcrumbText,
   cn,
+  composerMainSurfaceClassName,
   toastManager,
   useT3ThreadShells,
 } from "../t3";
 import {
   actionKindBadgeVariant,
   actionKindLabel,
-  buildSnoozePresets,
   formatResolvedAnswers,
   formatSnoozedUntilLabel,
   getNextActionAfterRemoval,
   resolveRecommendedOptionId,
   type SnoozePreset,
 } from "./ActionView.logic";
-import { AskFirst } from "./AskFirst";
+import {
+  AskFirst,
+  getActionSideChatSession,
+  useActionSideChat,
+} from "./AskFirst";
 import { EvidenceBlocks } from "./EvidenceBlocks";
+import { SnoozeMenu } from "./SnoozeMenu";
 import { StepWizard } from "./StepWizard";
 
 const INTERACTIVE_ENTER_SELECTOR =
   'button, a[href], [role="button"], [role="menuitem"], [role="checkbox"], [role="option"], [role="tab"]';
 
-const BREADCRUMB_BUTTON_CLASS =
-  "inline-flex min-w-0 max-w-full cursor-pointer items-center gap-1.5 rounded-sm text-muted-foreground transition-colors hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring focus-visible:outline-hidden";
+function ActionOptionRadio({ checked }: { readonly checked: boolean }) {
+  return (
+    <span
+      aria-hidden="true"
+      className={cn(
+        "relative inline-flex size-4 shrink-0 items-center justify-center rounded-full border border-foreground/55 bg-background not-dark:bg-clip-padding dark:bg-input/32",
+        checked ? "shadow-none" : "shadow-xs/5",
+      )}
+    >
+      {checked ? (
+        <span className="absolute -inset-px flex items-center justify-center rounded-full bg-primary before:size-1.5 before:rounded-full before:bg-primary-foreground" />
+      ) : null}
+    </span>
+  );
+}
 
 function ActionKindIcon({
   kind,
@@ -267,67 +286,6 @@ function ActionPager({
   );
 }
 
-function SnoozePopoverMenu({
-  open,
-  onOpenChange,
-  disabled,
-  dueAt,
-  onSelectPreset,
-  side = "top",
-}: {
-  readonly open: boolean;
-  readonly onOpenChange: (open: boolean) => void;
-  readonly disabled: boolean;
-  readonly dueAt?: IsoDateTime | null | undefined;
-  readonly onSelectPreset: (preset: SnoozePreset) => void;
-  readonly side?: "top" | "bottom";
-}) {
-  const [openedAtMs, setOpenedAtMs] = useState<number>(() => Date.now());
-  const presets = buildSnoozePresets(new Date(openedAtMs), { dueAt });
-
-  const handleOpenChange = (nextOpen: boolean) => {
-    if (nextOpen) {
-      setOpenedAtMs(Date.now());
-    }
-    onOpenChange(nextOpen);
-  };
-
-  return (
-    <Popover open={open} onOpenChange={handleOpenChange}>
-      <PopoverTrigger render={<Button variant="ghost-muted" size="xs" disabled={disabled} />}>
-        <ClockIcon className="size-3.5" />
-        <span>Snooze</span>
-        <Kbd variant="outline">E</Kbd>
-      </PopoverTrigger>
-      <PopoverPopup side={side} align="end" sideOffset={8} padding="compact" className="w-68">
-        <div className="space-y-0.5">
-          <p className="px-2 py-1 text-2xs font-medium text-muted-foreground">Snooze until</p>
-          {presets.map((preset) => (
-            <button
-              key={preset.id}
-              type="button"
-              disabled={disabled}
-              onClick={() => {
-                onOpenChange(false);
-                onSelectPreset(preset);
-              }}
-              className="flex w-full cursor-pointer items-center justify-between gap-3 rounded-md px-2 py-1.5 text-left text-xs transition-colors hover:bg-accent focus-visible:bg-accent focus-visible:outline-none disabled:pointer-events-none disabled:opacity-50"
-            >
-              <span className="font-medium text-foreground">{preset.label}</span>
-              <span className="shrink-0 text-muted-foreground tabular-nums">
-                {preset.timeLabel}
-              </span>
-            </button>
-          ))}
-          <p className="mt-1 border-t border-border/60 px-2 pt-2 pb-0.5 text-2xs leading-snug text-muted-foreground">
-            Wakes automatically if the thread changes
-          </p>
-        </div>
-      </PopoverPopup>
-    </Popover>
-  );
-}
-
 export function ActionView({
   echoProjectId,
   selectedActionId = null,
@@ -353,6 +311,7 @@ export function ActionView({
   return (
     <ActionViewContent
       key={activeActionId ?? "__empty__"}
+      initialActionId={activeActionId}
       scopedProjectId={scopedProjectId}
       selectedActionId={selectedActionId}
     />
@@ -360,9 +319,11 @@ export function ActionView({
 }
 
 function ActionViewContent({
+  initialActionId,
   scopedProjectId,
   selectedActionId,
 }: {
+  readonly initialActionId: ActionId | null;
   readonly scopedProjectId: EchoProjectId | null;
   readonly selectedActionId: ActionId | null;
 }) {
@@ -372,19 +333,29 @@ function ActionViewContent({
   const t3Threads = useT3ThreadShells();
 
   const [ownWords, setOwnWords] = useState("");
+  const [askDraft, setAskDraft] = useState("");
+  const [askMode, setAskMode] = useState(false);
   const [saveAsRule, setSaveAsRule] = useState(false);
   const [ruleText, setRuleText] = useState("");
   const [ruleError, setRuleError] = useState(false);
-  const [attachedSideChatNote, setAttachedSideChatNote] = useState<string | null>(null);
+  const [attachedSideChatNote, setAttachedSideChatNote] = useState<string | null>(() => {
+    if (!initialActionId) return null;
+    const session = getActionSideChatSession(initialActionId);
+    if (!session?.attachedId) return null;
+    return session.history.find((item) => item.id === session.attachedId)?.answer ?? null;
+  });
   const [pickingOptionId, setPickingOptionId] = useState<string | null>(null);
-  const [showAskFirst, setShowAskFirst] = useState(false);
   const [snoozeOpen, setSnoozeOpen] = useState(false);
   const [optionsExpanded, setOptionsExpanded] = useState(true);
   const [showEvidence, setShowEvidence] = useState(true);
   const [busy, setBusy] = useState(false);
+  const [footerHeight, setFooterHeight] = useState(220);
 
   const replyRef = useRef<HTMLTextAreaElement>(null);
   const ruleInputRef = useRef<HTMLInputElement>(null);
+  const footerRef = useRef<HTMLElement | null>(null);
+  const askSectionRef = useRef<HTMLElement | null>(null);
+  const optionsBeforeAskRef = useRef(true);
   const pickTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const isLoading = (status === "connecting" || status === "disconnected") && state.revision === 0;
@@ -441,6 +412,76 @@ function ActionViewContent({
   const isOpenAction = activeAction !== null && activeAction.status === "open";
   const isSingleStepOpen = isOpenAction && activeAction.steps.length === 0;
   const isMultiStepOpen = isOpenAction && activeAction.steps.length > 0;
+
+  const sideChat = useActionSideChat({
+    actionId: activeAction?.id ?? null,
+    attachedNote: attachedSideChatNote,
+    onAttachNote: setAttachedSideChatNote,
+  });
+
+  useEffect(() => {
+    if (!isOpenAction) return;
+    const node = footerRef.current;
+    if (!node) return;
+    const measure = () => {
+      const next = Math.ceil(node.getBoundingClientRect().height);
+      if (next > 0) {
+        setFooterHeight(next);
+      }
+    };
+    measure();
+    if (typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(measure);
+    ro.observe(node);
+    return () => ro.disconnect();
+  }, [isOpenAction]);
+
+  const enterAskMode = () => {
+    if (!isOpenAction) return;
+    if (!askMode) {
+      optionsBeforeAskRef.current = optionsExpanded;
+      if (isSingleStepOpen && optionsExpanded) {
+        setOptionsExpanded(false);
+      }
+      setAskMode(true);
+    }
+    requestAnimationFrame(() => {
+      askSectionRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+      replyRef.current?.focus();
+    });
+  };
+
+  const exitAskMode = (focusComposer = false) => {
+    if (askMode) {
+      setAskMode(false);
+      if (isSingleStepOpen && optionsBeforeAskRef.current) {
+        setOptionsExpanded(true);
+      }
+    }
+    if (focusComposer && isSingleStepOpen) {
+      requestAnimationFrame(() => {
+        replyRef.current?.focus();
+      });
+    }
+  };
+
+  const toggleAskMode = () => {
+    if (askMode) {
+      exitAskMode(isSingleStepOpen);
+    } else {
+      enterAskMode();
+    }
+  };
+
+  const submitAskDraft = async () => {
+    const trimmed = askDraft.trim();
+    if (!trimmed || sideChat.loading) return;
+    setAskDraft("");
+    const ok = await sideChat.submitQuestion(trimmed);
+    if (!ok) {
+      setAskDraft(trimmed);
+    }
+  };
 
   const recommendedOptionId = activeAction ? resolveRecommendedOptionId(activeAction) : null;
   const recommendedOption =
@@ -764,7 +805,6 @@ function ActionViewContent({
       if (event.defaultPrevented || event.isComposing) return;
       if (!location.pathname.startsWith("/echo")) return;
       if (event.metaKey || event.ctrlKey || event.altKey) return;
-      if (showAskFirst) return;
 
       const key = event.key;
 
@@ -801,15 +841,21 @@ function ActionViewContent({
       switch (key) {
         case "r":
         case "R":
-          if (!isSingleStepOpen) return;
+          if (!isSingleStepOpen) {
+            if (askMode) {
+              event.preventDefault();
+              exitAskMode(false);
+            }
+            return;
+          }
           event.preventDefault();
-          replyRef.current?.focus();
+          exitAskMode(true);
           break;
         case "a":
         case "A":
           if (!isOpenAction) return;
           event.preventDefault();
-          setShowAskFirst((v) => !v);
+          toggleAskMode();
           break;
         case "e":
         case "E":
@@ -832,7 +878,7 @@ function ActionViewContent({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [
     location.pathname,
-    showAskFirst,
+    askMode,
     snoozeOpen,
     canPickDirectOptions,
     activeAction,
@@ -842,6 +888,8 @@ function ActionViewContent({
     canOpenThread,
     pickOptionWithBeat,
     openThreadForAction,
+    exitAskMode,
+    toggleAskMode,
   ]);
 
   const handleToggleSaveRule = (checked: boolean) => {
@@ -864,7 +912,7 @@ function ActionViewContent({
                 params: { projectId: activeProject.id },
               })
             }
-            className={BREADCRUMB_BUTTON_CLASS}
+            className={ECHO_BREADCRUMB_LINK_CLASS}
           >
             <ProjectMonogram name={activeProject.name} color={activeProject.color} size="sm" />
             <WorkspaceBreadcrumbText className="max-w-[160px]">
@@ -875,7 +923,7 @@ function ActionViewContent({
           <button
             type="button"
             onClick={() => void navigate({ to: "/echo" })}
-            className={BREADCRUMB_BUTTON_CLASS}
+            className={ECHO_BREADCRUMB_LINK_CLASS}
           >
             <WorkspaceBreadcrumbText>Home</WorkspaceBreadcrumbText>
           </button>
@@ -884,9 +932,7 @@ function ActionViewContent({
 
       {activeAction?.environmentId && activeAction.threadId && resolvedThreadTitle ? (
         <>
-          <WorkspaceBreadcrumbSeparator>
-            <WorkspaceBreadcrumbText>/</WorkspaceBreadcrumbText>
-          </WorkspaceBreadcrumbSeparator>
+          <WorkspaceBreadcrumbSeparator />
           <WorkspaceBreadcrumbItem className="min-w-0 shrink">
             <SharedTooltipTrigger
               side="bottom"
@@ -900,7 +946,7 @@ function ActionViewContent({
                 <button
                   type="button"
                   onClick={() => openThreadForAction(activeAction)}
-                  className={BREADCRUMB_BUTTON_CLASS}
+                  className={ECHO_BREADCRUMB_LINK_CLASS}
                 />
               }
             >
@@ -912,14 +958,12 @@ function ActionViewContent({
         </>
       ) : linkedGoal && activeAction?.echoProjectId ? (
         <>
-          <WorkspaceBreadcrumbSeparator>
-            <WorkspaceBreadcrumbText>/</WorkspaceBreadcrumbText>
-          </WorkspaceBreadcrumbSeparator>
+          <WorkspaceBreadcrumbSeparator />
           <WorkspaceBreadcrumbItem className="min-w-0 shrink">
             <button
               type="button"
               onClick={() => openGoalForAction(activeAction.echoProjectId!, linkedGoal.id)}
-              className={BREADCRUMB_BUTTON_CLASS}
+              className={ECHO_BREADCRUMB_LINK_CLASS}
             >
               <TargetIcon className="size-3.5 shrink-0" />
               <WorkspaceBreadcrumbText className="max-w-[180px] sm:max-w-[220px]">
@@ -930,9 +974,7 @@ function ActionViewContent({
         </>
       ) : null}
 
-      <WorkspaceBreadcrumbSeparator>
-        <WorkspaceBreadcrumbText>/</WorkspaceBreadcrumbText>
-      </WorkspaceBreadcrumbSeparator>
+      <WorkspaceBreadcrumbSeparator />
       <WorkspaceBreadcrumbItem current className="min-w-0 flex-1">
         <WorkspaceBreadcrumbText className="max-w-[220px] sm:max-w-[360px]">
           {activeAction ? activeAction.ask : missingSelectedAction ? "Not found" : "Actions"}
@@ -961,12 +1003,12 @@ function ActionViewContent({
     <SidebarInset className="flex h-dvh min-h-0 w-auto flex-1 flex-col overflow-hidden [background-image:none]">
       <EchoPageHeader left={breadcrumbLeft} right={headerRight} />
 
-      <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+      <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
         <ScrollArea
           scrollFade
           focusRing={false}
           viewportTabIndex={-1}
-          className="topbar-scroll-fade min-h-0 flex-1"
+          className="min-h-0 flex-1"
         >
           {isLoading ? (
             <ActionViewSkeleton />
@@ -1001,7 +1043,12 @@ function ActionViewContent({
               </Empty>
             </div>
           ) : (
-            <div className="mx-auto max-w-[800px] px-6 pt-8 pb-20 sm:px-10">
+            <div
+              className="mx-auto max-w-[800px] px-6 pt-8 sm:px-10"
+              style={{
+                paddingBottom: isOpenAction ? `${footerHeight + 32}px` : "80px",
+              }}
+            >
               {!activeAction ? (
                 <div className="flex flex-wrap items-center gap-4 rounded-xl border border-border bg-card p-5 sm:flex-nowrap">
                   <div className="flex size-9 shrink-0 items-center justify-center rounded-full bg-success/15 text-success-foreground">
@@ -1322,287 +1369,363 @@ function ActionViewContent({
                       ) : null}
                     </section>
                   ) : null}
+
+                  {/* Inline "Before you answer" side-chat thread directly below Action content */}
+                  {isOpenAction ? (
+                    <AskFirst
+                      sideChat={sideChat}
+                      highlighted={askMode}
+                      scrollMarginBottom={footerHeight + 24}
+                      sectionRef={askSectionRef}
+                    />
+                  ) : null}
                 </article>
               )}
             </div>
           )}
         </ScrollArea>
 
-        {/* Docked Bottom Action Footer (aligned to 800px, fused glass surface) */}
+        {/* Native T3 ComposerSurface + ComposerBanner Floating Footer */}
         {isOpenAction && activeAction ? (
-          <footer className="shrink-0 px-6 pt-2 pb-4 sm:px-10">
-            <div className="mx-auto max-w-[800px] space-y-2">
-              {/* Fused glass surface for single-step options tray + reply composer */}
-              {isSingleStepOpen ? (
-                <div className="overflow-hidden rounded-2xl border border-black/8 bg-(--surface-raised)/(--glass-opacity) shadow-sm backdrop-blur-(--glass-blur) dark:border-white/5">
-                  {activeAction.options.length > 0 ? (
-                    <div className="border-b border-black/8 dark:border-white/5">
-                      <button
-                        type="button"
-                        aria-expanded={optionsExpanded}
-                        onClick={() => setOptionsExpanded((v) => !v)}
-                        className="flex w-full cursor-pointer items-center gap-2 px-3.5 py-2 text-left text-xs transition-colors hover:bg-accent focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring focus-visible:outline-none"
-                      >
-                        <span className="shrink-0 font-medium text-foreground">
-                          {actionKindLabel(activeAction.kind)}
-                        </span>
-                        <span aria-hidden="true" className="text-border">
-                          ·
-                        </span>
-                        <span className="min-w-0 flex-1 truncate text-muted-foreground">
-                          {optionsExpanded
-                            ? `${activeAction.options.length} ${activeAction.options.length === 1 ? "option" : "options"}`
-                            : activeAction.ask}
-                        </span>
-                        {optionsExpanded ? (
-                          <ChevronDownIcon className="size-3.5 shrink-0 text-muted-foreground" />
-                        ) : (
-                          <ChevronUpIcon className="size-3.5 shrink-0 text-muted-foreground" />
-                        )}
-                      </button>
-
-                      {optionsExpanded ? (
-                        <div
-                          className="space-y-1.5 border-t border-border/60 p-2"
-                          role="group"
-                          aria-label="Action options"
-                        >
-                          {activeAction.options.map((opt, idx) => {
-                            const isRecommended = opt.id === recommendedOptionId;
-                            const isPicking = pickingOptionId === opt.id;
-                            const subtitle = isRecommended
-                              ? (activeAction.recommendation?.rationale ||
-                                (opt.hint && opt.hint !== opt.label ? opt.hint : null))
-                              : opt.hint && opt.hint !== opt.label
-                                ? opt.hint
-                                : null;
-
-                            return (
-                              <button
-                                key={opt.id}
-                                type="button"
-                                disabled={busy || (pickingOptionId !== null && !isPicking)}
-                                onClick={() => pickOptionWithBeat(activeAction, opt.id)}
-                                className={cn(
-                                  "group flex w-full cursor-pointer items-center gap-3 rounded-lg border px-3 py-2 text-left transition-all focus-visible:border-primary focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none disabled:pointer-events-none disabled:opacity-60",
-                                  isPicking
-                                    ? "border-primary bg-primary/[0.1] ring-2 ring-primary/25"
-                                    : "border-border bg-muted hover:border-input hover:bg-accent",
-                                )}
+          <footer
+            ref={footerRef}
+            className="pointer-events-none absolute inset-x-0 bottom-0 z-20 px-4 sm:px-6"
+          >
+            <div className="pointer-events-auto mx-auto w-full max-w-[800px]">
+              <ComposerSurface.Shell contextRow className="max-w-none">
+                {isSingleStepOpen || askMode ? (
+                  <ComposerSurface.Host>
+                    <div className="relative z-10">
+                      {/* Attached Options Tray (single-step open actions with options) */}
+                      {isSingleStepOpen && activeAction.options.length > 0 ? (
+                        <ComposerBanner.Attachment>
+                          <ComposerBanner.Root variant="info">
+                            <Collapsible open={optionsExpanded} onOpenChange={setOptionsExpanded}>
+                              <CollapsibleTrigger
+                                render={<ComposerBanner.Row render={<button type="button" />} />}
+                                className="px-4 py-1.5"
                               >
-                                <span
-                                  className={cn(
-                                    "flex size-4 shrink-0 items-center justify-center rounded-full border transition-colors",
-                                    isPicking
-                                      ? "border-primary bg-primary"
-                                      : "border-foreground/35 bg-card group-hover:border-primary/70",
-                                  )}
-                                >
-                                  {isPicking ? (
-                                    <span className="size-1.5 rounded-full bg-primary-foreground" />
-                                  ) : null}
-                                </span>
-
-                                <span className="min-w-0 flex-1">
-                                  <span className="flex flex-wrap items-center gap-2">
-                                    <span className="text-sm font-medium text-foreground">
-                                      {opt.label}
-                                    </span>
-                                    {isRecommended ? (
-                                      <span className="inline-flex items-center gap-1 text-xs font-medium text-success-foreground">
-                                        <SparklesIcon className="size-3" />
-                                        <span>Recommended</span>
-                                      </span>
-                                    ) : null}
+                                <ComposerBanner.Content>
+                                  <span className="shrink-0 font-medium text-foreground">
+                                    {actionKindLabel(activeAction.kind)}
                                   </span>
-                                  {subtitle ? (
-                                    <span className="mt-0.5 block text-xs leading-relaxed text-pretty text-muted-foreground">
-                                      {subtitle}
-                                    </span>
-                                  ) : null}
-                                </span>
+                                  <ComposerBanner.Separator />
+                                  <span className="min-w-0 flex-1 truncate text-muted-foreground">
+                                    {optionsExpanded
+                                      ? `${activeAction.options.length} ${activeAction.options.length === 1 ? "option" : "options"}`
+                                      : activeAction.ask}
+                                  </span>
+                                </ComposerBanner.Content>
+                                <ComposerBanner.Actions className="gap-0">
+                                  <ComposerBanner.ToggleIcon expanded={optionsExpanded} />
+                                </ComposerBanner.Actions>
+                              </CollapsibleTrigger>
+                              <CollapsiblePanel>
+                                <ComposerBanner.Scroll>
+                                  <ComposerBanner.Body className="ps-4 pe-3 pb-1.5">
+                                    <div role="group" aria-label="Action options">
+                                      {activeAction.options.map((opt, idx) => {
+                                        const isRecommended = opt.id === recommendedOptionId;
+                                        const isPicking = pickingOptionId === opt.id;
+                                        const subtitle = isRecommended
+                                          ? (activeAction.recommendation?.rationale ||
+                                            (opt.hint && opt.hint !== opt.label ? opt.hint : null))
+                                          : opt.hint && opt.hint !== opt.label
+                                            ? opt.hint
+                                            : null;
 
-                                {idx < 9 ? (
-                                  <Kbd variant="outline" className="shrink-0">
-                                    {idx + 1}
-                                  </Kbd>
-                                ) : null}
-                              </button>
-                            );
-                          })}
-                        </div>
+                                        return (
+                                          <button
+                                            key={opt.id}
+                                            type="button"
+                                            aria-pressed={isPicking}
+                                            disabled={
+                                              busy || (pickingOptionId !== null && !isPicking)
+                                            }
+                                            onClick={() => pickOptionWithBeat(activeAction, opt.id)}
+                                            className={cn(
+                                              "group flex w-full cursor-pointer items-start gap-2.5 rounded-md bg-transparent px-2 py-1.5 text-left outline-none transition-colors hover:bg-muted/30 focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-primary/25 disabled:pointer-events-none disabled:opacity-50",
+                                              isPicking && "bg-muted/30 text-foreground",
+                                            )}
+                                          >
+                                            <span className="pointer-events-none flex h-5 shrink-0 items-center">
+                                              <ActionOptionRadio checked={isPicking} />
+                                            </span>
+                                            <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+                                              <span className="flex flex-wrap items-center gap-2">
+                                                <span className="text-sm font-medium text-foreground">
+                                                  {opt.label}
+                                                </span>
+                                                {isRecommended ? (
+                                                  <span className="inline-flex items-center gap-1 text-xs font-medium text-success-foreground">
+                                                    <SparklesIcon className="size-3" />
+                                                    <span>Recommended</span>
+                                                  </span>
+                                                ) : null}
+                                              </span>
+                                              {subtitle ? (
+                                                <span className="text-2xs leading-relaxed text-pretty text-muted-foreground">
+                                                  {subtitle}
+                                                </span>
+                                              ) : null}
+                                            </div>
+                                            {idx < 9 ? (
+                                              <span className="flex h-5 w-7 shrink-0 items-center justify-center sm:w-6">
+                                                <Kbd>{idx + 1}</Kbd>
+                                              </span>
+                                            ) : null}
+                                          </button>
+                                        );
+                                      })}
+                                    </div>
+                                  </ComposerBanner.Body>
+                                </ComposerBanner.Scroll>
+                              </CollapsiblePanel>
+                            </Collapsible>
+                          </ComposerBanner.Root>
+                        </ComposerBanner.Attachment>
                       ) : null}
-                    </div>
-                  ) : null}
 
-                  <div className="space-y-2 p-2.5">
-                    {attachedSideChatNote ? (
-                      <div className="flex items-center gap-2 rounded-lg border border-primary/25 bg-primary/[0.06] px-2.5 py-1.5 text-xs text-foreground">
-                        <PaperclipIcon className="size-3.5 shrink-0 text-primary" />
-                        <span className="min-w-0 flex-1 truncate">{attachedSideChatNote}</span>
-                        <button
-                          type="button"
-                          aria-label="Remove attached side-chat note"
-                          onClick={() => setAttachedSideChatNote(null)}
-                          className="inline-flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
-                        >
-                          <XIcon className="size-3" />
-                        </button>
+                      {/* Main Composer Surface */}
+                      <div className={composerMainSurfaceClassName()}>
+                        <div className="rounded-2xl">
+                          {attachedSideChatNote ? (
+                            <div className="px-3 pt-2.5">
+                              <div className="flex items-center gap-2 rounded-lg border border-primary/25 bg-primary/[0.06] px-2.5 py-1.5 text-xs text-foreground">
+                                <PaperclipIcon className="size-3.5 shrink-0 text-primary" />
+                                <span className="min-w-0 flex-1 truncate">
+                                  {attachedSideChatNote}
+                                </span>
+                                <Button
+                                  variant="ghost-muted"
+                                  size="icon-micro"
+                                  aria-label="Remove attached side-chat note"
+                                  onClick={() => sideChat.clearAttached()}
+                                >
+                                  <XIcon className="size-3" />
+                                </Button>
+                              </div>
+                            </div>
+                          ) : null}
+
+                          <div className="px-4 pt-3 pb-1.5">
+                            <Textarea
+                              ref={replyRef}
+                              unstyled
+                              size="sm"
+                              rows={1}
+                              placeholder={
+                                askMode
+                                  ? "Ask about it first. The thread keeps waiting…"
+                                  : "Answer in your own words (R)…"
+                              }
+                              value={askMode ? askDraft : ownWords}
+                              disabled={askMode ? sideChat.loading : busy}
+                              onChange={(e) => {
+                                if (askMode) {
+                                  setAskDraft(e.target.value);
+                                } else {
+                                  setOwnWords(e.target.value);
+                                }
+                              }}
+                              onKeyDown={(e) => {
+                                if (e.key === "Escape") {
+                                  e.preventDefault();
+                                  e.currentTarget.blur();
+                                  if (askMode) {
+                                    exitAskMode(false);
+                                  }
+                                  return;
+                                }
+                                if (e.key === "Enter" && !e.shiftKey) {
+                                  e.preventDefault();
+                                  if (askMode) {
+                                    void submitAskDraft();
+                                  } else {
+                                    const trimmed = ownWords.trim();
+                                    if (trimmed && !busy) {
+                                      void resolveAction(activeAction, { note: trimmed });
+                                    }
+                                  }
+                                }
+                              }}
+                              className="flex w-full min-w-0 text-sm text-foreground placeholder:text-muted-foreground [&_textarea]:block [&_textarea]:max-h-36 [&_textarea]:min-h-6 [&_textarea]:resize-none [&_textarea]:px-0 [&_textarea]:py-0.5 [&_textarea]:leading-5 [&_textarea]:[field-sizing:content]"
+                            />
+                          </div>
+
+                          <div className="flex items-center justify-between gap-2 px-2.5 pb-2">
+                            <div className="flex min-w-0 items-center gap-1">
+                              <SharedTooltipTrigger
+                                side="top"
+                                label={
+                                  <span className="inline-flex items-center gap-1.5">
+                                    <span>
+                                      {askMode
+                                        ? isSingleStepOpen
+                                          ? "Answer instead"
+                                          : "Close ask mode"
+                                        : "Ask about it first"}
+                                    </span>
+                                    <Kbd>{askMode ? (isSingleStepOpen ? "R" : "Esc") : "A"}</Kbd>
+                                  </span>
+                                }
+                                render={
+                                  <ComposerControl
+                                    size="sm"
+                                    data-action-composer-mode={askMode ? "ask" : "answer"}
+                                    aria-pressed={askMode}
+                                    onClick={
+                                      isSingleStepOpen ? toggleAskMode : () => exitAskMode(false)
+                                    }
+                                  />
+                                }
+                              >
+                                <MessageCircleQuestionIcon
+                                  className={cn("size-3.5", askMode && "text-foreground")}
+                                />
+                                <span>Ask first</span>
+                                <Kbd>A</Kbd>
+                              </SharedTooltipTrigger>
+                            </div>
+
+                            <button
+                              type="button"
+                              aria-label={askMode ? "Ask question" : "Send reply"}
+                              disabled={
+                                askMode
+                                  ? !askDraft.trim() || sideChat.loading
+                                  : !ownWords.trim() || busy
+                              }
+                              onClick={() => {
+                                if (askMode) {
+                                  void submitAskDraft();
+                                } else {
+                                  const trimmed = ownWords.trim();
+                                  if (trimmed) void resolveAction(activeAction, { note: trimmed });
+                                }
+                              }}
+                              className="flex size-8 shrink-0 items-center justify-center rounded-full bg-message-action text-message-action-foreground shadow-xs outline-none transition-all duration-150 focus-visible:ring-2 focus-visible:ring-ring enabled:cursor-pointer enabled:shadow-message-action/24 hover:bg-message-action-hover disabled:pointer-events-none disabled:bg-foreground/12 disabled:text-muted-foreground disabled:shadow-none"
+                            >
+                              {askMode && sideChat.loading ? (
+                                <Spinner size="sm" aria-hidden="true" />
+                              ) : (
+                                <ArrowUpIcon className="size-4" aria-hidden="true" />
+                              )}
+                            </button>
+                          </div>
+                        </div>
                       </div>
+                    </div>
+                  </ComposerSurface.Host>
+                ) : attachedSideChatNote ? (
+                  /* Attached side-chat note banner for multi-step Actions when Ask composer is closed */
+                  <ComposerBanner.Root detached variant="info" className="mb-1.5">
+                    <ComposerBanner.Row>
+                      <ComposerBanner.Icon className="text-primary">
+                        <PaperclipIcon />
+                      </ComposerBanner.Icon>
+                      <ComposerBanner.Content>
+                        <span className="min-w-0 flex-1 truncate text-foreground">
+                          {attachedSideChatNote}
+                        </span>
+                      </ComposerBanner.Content>
+                      <ComposerBanner.Actions>
+                        <ComposerBanner.Dismiss
+                          aria-label="Remove attached side-chat note"
+                          onClick={() => sideChat.clearAttached()}
+                        />
+                      </ComposerBanner.Actions>
+                    </ComposerBanner.Row>
+                  </ComposerBanner.Root>
+                ) : null}
+
+                {/* Rule refinement input when "Do this yourself next time" is checked */}
+                {saveAsRule && activeAction.echoProjectId !== null ? (
+                  <div className="surface-glass space-y-1 px-2 pt-2">
+                    <Input
+                      ref={ruleInputRef}
+                      size="compact"
+                      aria-invalid={ruleError}
+                      placeholder={
+                        activeAction.recommendation?.suggestedRule ??
+                        "Describe the rule for future similar situations…"
+                      }
+                      value={ruleText}
+                      disabled={busy}
+                      onChange={(e) => {
+                        setRuleText(e.target.value);
+                        if (ruleError && e.target.value.trim()) setRuleError(false);
+                      }}
+                    />
+                    {ruleError ? (
+                      <p className="text-2xs text-destructive-foreground">
+                        Write a rule to save, or uncheck &ldquo;Do this yourself next time&rdquo;.
+                      </p>
+                    ) : null}
+                  </div>
+                ) : null}
+
+                {/* Context Strip below Composer Card (native T3 surface-glass masks scrolled content) */}
+                <ComposerSurface.ContextStrip className="flex-wrap justify-between gap-y-1.5 py-2 pb-[calc(env(safe-area-inset-bottom)+0.75rem)] text-xs">
+                  {activeAction.echoProjectId !== null ? (
+                    <label className="flex min-w-0 cursor-pointer items-center gap-2 text-xs text-muted-foreground transition-colors hover:text-foreground">
+                      <Checkbox
+                        checked={saveAsRule}
+                        disabled={busy}
+                        onCheckedChange={(checked) => handleToggleSaveRule(Boolean(checked))}
+                      />
+                      <span className="truncate">
+                        Do this yourself next time
+                        {activeAction.recommendation?.suggestedRule ? (
+                          <span className="ml-1 text-foreground/75">
+                            · {activeAction.recommendation.suggestedRule}
+                          </span>
+                        ) : null}
+                      </span>
+                    </label>
+                  ) : (
+                    <span />
+                  )}
+
+                  <div className="flex shrink-0 flex-wrap items-center gap-1">
+                    {isMultiStepOpen && !askMode ? (
+                      <ComposerControl
+                        size="xs"
+                        data-action-composer-mode="answer"
+                        aria-pressed={false}
+                        onClick={toggleAskMode}
+                      >
+                        <MessageCircleQuestionIcon className="size-3.5" />
+                        <span>Ask first</span>
+                        <Kbd variant="outline">A</Kbd>
+                      </ComposerControl>
                     ) : null}
 
-                    <div className="flex items-end gap-2">
-                      <Textarea
-                        ref={replyRef}
-                        unstyled
-                        rows={1}
-                        placeholder="Answer in your own words (R)..."
-                        value={ownWords}
-                        disabled={busy}
-                        onChange={(e) => setOwnWords(e.target.value)}
-                        onKeyDown={(e) => {
-                          if (e.key === "Enter" && !e.shiftKey) {
-                            e.preventDefault();
-                            const trimmed = ownWords.trim();
-                            if (trimmed && !busy) {
-                              void resolveAction(activeAction, { note: trimmed });
-                            }
-                          }
-                        }}
-                        className="min-w-0 flex-1 px-1 text-sm text-foreground placeholder:text-muted-foreground [&_textarea]:max-h-36 [&_textarea]:resize-none [&_textarea]:[field-sizing:content]"
-                      />
-                      <button
-                        type="button"
-                        aria-label="Send reply"
-                        disabled={!ownWords.trim() || busy}
-                        onClick={() => {
-                          const trimmed = ownWords.trim();
-                          if (trimmed) void resolveAction(activeAction, { note: trimmed });
-                        }}
-                        className={cn(
-                          "inline-flex size-8 shrink-0 items-center justify-center rounded-full transition-all focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none",
-                          ownWords.trim() && !busy
-                            ? "cursor-pointer bg-primary text-primary-foreground shadow-xs hover:bg-primary/90 active:scale-95"
-                            : "cursor-not-allowed bg-secondary text-muted-foreground opacity-60",
-                        )}
-                      >
-                        <ArrowUpIcon className="size-4" />
-                      </button>
-                    </div>
-                  </div>
-                </div>
-              ) : attachedSideChatNote ? (
-                /* Attached side-chat note chip for multi-step Actions */
-                <div className="flex items-center gap-2 rounded-xl border border-primary/25 bg-primary/[0.06] px-3 py-2 text-xs text-foreground">
-                  <PaperclipIcon className="size-3.5 shrink-0 text-primary" />
-                  <span className="min-w-0 flex-1 truncate">{attachedSideChatNote}</span>
-                  <button
-                    type="button"
-                    aria-label="Remove attached side-chat note"
-                    onClick={() => setAttachedSideChatNote(null)}
-                    className="inline-flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
-                  >
-                    <XIcon className="size-3" />
-                  </button>
-                </div>
-              ) : null}
-
-              {/* Rule refinement input when "Do this yourself next time" is checked (single- & multi-step) */}
-              {saveAsRule && activeAction.echoProjectId !== null ? (
-                <div className="space-y-1">
-                  <Input
-                    ref={ruleInputRef}
-                    size="compact"
-                    aria-invalid={ruleError}
-                    placeholder={
-                      activeAction.recommendation?.suggestedRule ??
-                      "Describe the rule for future similar situations..."
-                    }
-                    value={ruleText}
-                    disabled={busy}
-                    onChange={(e) => {
-                      setRuleText(e.target.value);
-                      if (ruleError && e.target.value.trim()) setRuleError(false);
-                    }}
-                  />
-                  {ruleError ? (
-                    <p className="text-2xs text-destructive-foreground">
-                      Write a rule to save, or uncheck &ldquo;Do this yourself next time&rdquo;.
-                    </p>
-                  ) : null}
-                </div>
-              ) : null}
-
-              {/* Bottom controls strip (shared across single-step and multi-step Actions) */}
-              <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                {activeAction.echoProjectId !== null ? (
-                  <label className="flex min-w-0 cursor-pointer items-center gap-2 text-xs text-muted-foreground transition-colors hover:text-foreground">
-                    <Checkbox
-                      checked={saveAsRule}
+                    <SnoozeMenu
+                      open={snoozeOpen}
+                      onOpenChange={setSnoozeOpen}
                       disabled={busy}
-                      onCheckedChange={(checked) => handleToggleSaveRule(Boolean(checked))}
+                      dueAt={linkedGoal?.dueAt ?? null}
+                      side="top"
+                      onSelectPreset={(preset) => void snoozeAction(activeAction, preset)}
                     />
-                    <span className="truncate">
-                      Do this yourself next time
-                      {activeAction.recommendation?.suggestedRule ? (
-                        <span className="ml-1 text-foreground/75">
-                          · {activeAction.recommendation.suggestedRule}
-                        </span>
-                      ) : null}
-                    </span>
-                  </label>
-                ) : (
-                  <span />
-                )}
 
-                <div className="flex shrink-0 flex-wrap items-center gap-1">
-                  <Button
-                    variant={showAskFirst ? "secondary" : "ghost-muted"}
-                    size="xs"
-                    onClick={() => setShowAskFirst((v) => !v)}
-                  >
-                    <MessageCircleQuestionIcon className="size-3.5" />
-                    <span>Ask first</span>
-                    <Kbd variant="outline">A</Kbd>
-                  </Button>
-
-                  <SnoozePopoverMenu
-                    open={snoozeOpen}
-                    onOpenChange={setSnoozeOpen}
-                    disabled={busy}
-                    dueAt={linkedGoal?.dueAt ?? null}
-                    side="top"
-                    onSelectPreset={(preset) => void snoozeAction(activeAction, preset)}
-                  />
-
-                  <Button
-                    variant="ghost-muted"
-                    size="xs"
-                    disabled={busy}
-                    onClick={() => void dismissAction(activeAction)}
-                  >
-                    <XIcon className="size-3.5" />
-                    <span>Dismiss</span>
-                  </Button>
-                </div>
-              </div>
+                    <Button
+                      variant="ghost-muted"
+                      size="xs"
+                      disabled={busy}
+                      onClick={() => void dismissAction(activeAction)}
+                    >
+                      <XIcon className="size-3.5" />
+                      <span>Dismiss</span>
+                    </Button>
+                  </div>
+                </ComposerSurface.ContextStrip>
+              </ComposerSurface.Shell>
             </div>
           </footer>
         ) : null}
       </div>
-
-      {/* Ask-first side drawer (only mounted for open Actions so A cannot open on closed Actions) */}
-      {isOpenAction && activeAction ? (
-        <AskFirst
-          key={activeAction.id}
-          actionId={activeAction.id}
-          actionAsk={activeAction.ask}
-          open={showAskFirst}
-          onOpenChange={setShowAskFirst}
-          attachedNote={attachedSideChatNote}
-          onAttachNote={(note) => setAttachedSideChatNote(note)}
-        />
-      ) : null}
     </SidebarInset>
   );
 }

@@ -1,0 +1,856 @@
+/**
+ * Builds Echo desktop installers (Windows NSIS, macOS DMG+ZIP, Linux AppImage+DEB)
+ * from the pinned `.build/t3code` overlay without modifying `upstream/t3code` or
+ * exceeding the 8-patch overlay budget.
+ *
+ * Usage:
+ *   node scripts/build-desktop.ts [--platform win|mac|linux] [--arch x64|arm64|universal]
+ *                                 [--target nsis|dmg|zip|AppImage|deb|dir]
+ *                                 [--version 0.1.0-alpha.1] [--output-dir dist/desktop]
+ *                                 [--signed] [--skip-overlay] [--skip-build] [--smoke] [--verbose]
+ */
+import { execFileSync, spawn } from "node:child_process";
+import * as Crypto from "node:crypto";
+import * as Fs from "node:fs";
+import * as Net from "node:net";
+import * as Os from "node:os";
+import * as Path from "node:path";
+import * as Process from "node:process";
+import { resolveVpBinary } from "./overlay.ts";
+
+const REPO_ROOT = Path.resolve(import.meta.dirname, "..");
+const BUILD_DIR = Path.join(REPO_ROOT, ".build", "t3code");
+const ROOT_PKG = JSON.parse(
+  Fs.readFileSync(Path.join(REPO_ROOT, "package.json"), "utf8"),
+) as { readonly version: string };
+
+type Platform = "win" | "mac" | "linux";
+type Arch = "x64" | "arm64" | "universal";
+
+interface CliOptions {
+  readonly platform: Platform;
+  readonly arch: Arch;
+  readonly target: string | null;
+  readonly version: string;
+  readonly outputDir: string;
+  readonly keepUnpackedDir: string | null;
+  readonly smokeOnlyDir: string | null;
+  readonly smokeLocal: boolean;
+  readonly signed: boolean;
+  readonly skipOverlay: boolean;
+  readonly skipBuild: boolean;
+  readonly smoke: boolean;
+  readonly verbose: boolean;
+}
+
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+function detectHostPlatform(): Platform {
+  if (Process.platform === "win32") return "win";
+  if (Process.platform === "darwin") return "mac";
+  if (Process.platform === "linux") return "linux";
+  throw new Error(`Unsupported host platform: ${Process.platform}`);
+}
+
+function detectHostArch(): Arch {
+  return Process.arch === "arm64" ? "arm64" : "x64";
+}
+
+function parseArgs(argv: ReadonlyArray<string>): CliOptions {
+  let platform: Platform = detectHostPlatform();
+  let arch: Arch = detectHostArch();
+  let target: string | null = null;
+  let version = ROOT_PKG.version;
+  let outputDir = Path.join(REPO_ROOT, "dist", "desktop");
+  let keepUnpackedDir: string | null = null;
+  let smokeOnlyDir: string | null = null;
+  let smokeLocal = false;
+  let signed = false;
+  let skipOverlay = false;
+  let skipBuild = false;
+  let smoke = false;
+  let verbose = false;
+
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i]!;
+    const next = () => {
+      const value = argv[i + 1];
+      if (!value || value.startsWith("--")) {
+        throw new Error(`Missing value for flag ${arg}`);
+      }
+      i += 1;
+      return value;
+    };
+    switch (arg) {
+      case "--platform": {
+        const val = next();
+        if (val !== "win" && val !== "mac" && val !== "linux") {
+          throw new Error(`Invalid --platform: ${val} (expected win, mac, or linux)`);
+        }
+        platform = val;
+        break;
+      }
+      case "--arch": {
+        const val = next();
+        if (val !== "x64" && val !== "arm64" && val !== "universal") {
+          throw new Error(`Invalid --arch: ${val} (expected x64, arm64, or universal)`);
+        }
+        arch = val;
+        break;
+      }
+      case "--target":
+        target = next();
+        break;
+      case "--version":
+        version = next();
+        break;
+      case "--output-dir":
+        outputDir = Path.resolve(REPO_ROOT, next());
+        break;
+      case "--keep-unpacked-dir":
+        keepUnpackedDir = Path.resolve(REPO_ROOT, next());
+        break;
+      case "--smoke-only-dir":
+        smokeOnlyDir = Path.resolve(REPO_ROOT, next());
+        break;
+      case "--smoke-local":
+        smokeLocal = true;
+        break;
+      case "--signed":
+        signed = true;
+        break;
+      case "--skip-overlay":
+        skipOverlay = true;
+        break;
+      case "--skip-build":
+        skipBuild = true;
+        break;
+      case "--smoke":
+        smoke = true;
+        break;
+      case "--verbose":
+        verbose = true;
+        break;
+      default:
+        throw new Error(`Unknown flag: ${arg}`);
+    }
+  }
+
+  return {
+    platform,
+    arch,
+    target,
+    version,
+    outputDir,
+    keepUnpackedDir,
+    smokeOnlyDir,
+    smokeLocal,
+    signed,
+    skipOverlay,
+    skipBuild,
+    smoke,
+    verbose,
+  };
+}
+
+function replaceExactOrThrow(source: string, find: string, replace: string, label: string): string {
+  if (!source.includes(find)) {
+    throw new Error(
+      `[build-desktop] Upstream drift detected: expected snippet for "${label}" was not found in build-desktop-artifact.ts.`,
+    );
+  }
+  return source.replaceAll(find, replace);
+}
+
+/**
+ * Generates an Echo-branded ephemeral copy of upstream `build-desktop-artifact.ts` inside
+ * `.build/t3code/scripts/` so `upstream/t3code` stays untouched, `overlay/patches` stays at 8/8,
+ * and every Echo packaging identity & updater guard is asserted deterministically.
+ */
+function generateEchoDesktopArtifactScript(upstreamSource: string): string {
+  let src = upstreamSource;
+
+  // 1. App identity, artifact names, product names, and updater safety
+  src = replaceExactOrThrow(
+    src,
+    'const DESKTOP_APP_ID = "com.t3tools.t3code";',
+    'const DESKTOP_APP_ID = "com.echo.desktop";',
+    "DESKTOP_APP_ID",
+  );
+  src = replaceExactOrThrow(
+    src,
+    `export const resolveGitHubPublishConfig = Effect.fn("resolveGitHubPublishConfig")(function* (
+  updateChannel: "latest" | "nightly",
+) {
+  const env = yield* Config.all({
+    updateRepository: Config.String("T3CODE_DESKTOP_UPDATE_REPOSITORY").pipe(Config.option),
+    githubRepository: Config.String("GITHUB_REPOSITORY").pipe(Config.option),
+  });
+  const rawRepo = (
+    Option.getOrUndefined(env.updateRepository)?.trim() ||
+    Option.getOrUndefined(env.githubRepository)?.trim() ||
+    ""
+  ).trim();`,
+    `export const resolveGitHubPublishConfig = Effect.fn("resolveGitHubPublishConfig")(function* (
+  updateChannel: "latest" | "nightly",
+) {
+  // Unsigned alpha builds must never ship an auto-updater feed pointing at stock T3 Code or
+  // unsigned GitHub Releases. Only enable GitHub auto-update when ECHO_DESKTOP_UPDATE_REPOSITORY
+  // is explicitly configured (and reject pingdotgg/t3code unconditionally).
+  const env = yield* Config.all({
+    updateRepository: Config.String("ECHO_DESKTOP_UPDATE_REPOSITORY").pipe(Config.option),
+  });
+  const rawRepo = (Option.getOrUndefined(env.updateRepository)?.trim() || "").trim();
+  if (rawRepo.toLowerCase() === "pingdotgg/t3code") return undefined;`,
+    "resolveGitHubPublishConfig updater guard",
+  );
+  src = replaceExactOrThrow(
+    src,
+    `export function resolveDesktopProductName(version: string): string {
+  return resolveDesktopUpdateChannel(version) === "nightly"
+    ? "T3 Code (Nightly)"
+    : (desktopPackageJson.productName ?? "T3 Code");
+}`,
+    `export function resolveDesktopProductName(version: string): string {
+  return resolveDesktopUpdateChannel(version) === "nightly"
+    ? "Echo (Nightly)"
+    : (desktopPackageJson.productName ?? "Echo");
+}`,
+    "resolveDesktopProductName",
+  );
+  src = replaceExactOrThrow(
+    src,
+    'artifactName: "T3-Code-${version}-${arch}.${ext}",',
+    'artifactName: "Echo-${version}-${arch}.${ext}",',
+    "artifactName",
+  );
+
+  // 2. macOS Info.plist & URL schemes
+  src = replaceExactOrThrow(
+    src,
+    '"T3 Code connects to devices on your local network for remote environments and commands run by terminals and coding agents."',
+    '"Echo connects to devices on your local network for remote environments and commands run by terminals and coding agents."',
+    "NSLocalNetworkUsageDescription",
+  );
+  src = replaceExactOrThrow(
+    src,
+    '"Commands you run in T3 Code may need access to your calendars."',
+    '"Commands you run in Echo may need access to your calendars."',
+    "NSCalendarsUsageDescription",
+  );
+  src = replaceExactOrThrow(
+    src,
+    '"Commands you run in T3 Code may need to read and write your calendar events."',
+    '"Commands you run in Echo may need to read and write your calendar events."',
+    "NSCalendarsFullAccessUsageDescription",
+  );
+  src = replaceExactOrThrow(
+    src,
+    '"Commands you run in T3 Code may need to add events to your calendars."',
+    '"Commands you run in Echo may need to add events to your calendars."',
+    "NSCalendarsWriteOnlyAccessUsageDescription",
+  );
+  src = replaceExactOrThrow(
+    src,
+    '"T3 Code captures the active window when you use the window capture shortcut."',
+    '"Echo captures the active window when you use the window capture shortcut."',
+    "NSScreenCaptureUsageDescription",
+  );
+  src = replaceExactOrThrow(
+    src,
+    '"T3 Code lets commands run by terminals and coding agents use the camera."',
+    '"Echo lets commands run by terminals and coding agents use the camera."',
+    "NSCameraUsageDescription",
+  );
+  src = replaceExactOrThrow(
+    src,
+    '"T3 Code lets commands run by terminals and coding agents use the microphone."',
+    '"Echo lets commands run by terminals and coding agents use the microphone."',
+    "NSMicrophoneUsageDescription",
+  );
+  src = replaceExactOrThrow(
+    src,
+    '"T3 Code lets commands run by terminals and coding agents control other apps."',
+    '"Echo lets commands run by terminals and coding agents control other apps."',
+    "NSAppleEventsUsageDescription",
+  );
+  src = replaceExactOrThrow(
+    src,
+    '"T3 Code transcribes your dictation on this Mac when you choose Apple Speech."',
+    '"Echo transcribes your dictation on this Mac when you choose Apple Speech."',
+    "NSSpeechRecognitionUsageDescription",
+  );
+  src = replaceExactOrThrow(
+    src,
+    `          name: "T3 Code",
+          schemes: ["t3code", "t3code-dev"],`,
+    `          name: "Echo",
+          schemes: ["echo", "echo-dev"],`,
+    "protocol schemes",
+  );
+
+  // 3. Linux executable (echo-desktop so it NEVER shadows POSIX /bin/echo!), WM_CLASS, AppStream, maintainer
+  src = replaceExactOrThrow(
+    src,
+    'executableName: "t3code",',
+    'executableName: "echo-desktop",',
+    "linux executableName",
+  );
+  src = replaceExactOrThrow(
+    src,
+    'synopsis: "Desktop GUI for coding agents",',
+    'synopsis: "Goal-driven orchestration, Action inbox, and native widget boards for coding agents",',
+    "linux synopsis",
+  );
+  src = replaceExactOrThrow(
+    src,
+    'maintainer: "T3 Tools <hello@t3.codes>",',
+    'maintainer: "Echo Contributors <https://github.com/rodolphebarbanneau/echo>",',
+    "linux maintainer",
+  );
+  src = replaceExactOrThrow(
+    src,
+    'StartupWMClass: "com.t3tools.T3Code",',
+    'StartupWMClass: "com.echo.Desktop",',
+    "linux StartupWMClass",
+  );
+  src = replaceExactOrThrow(
+    src,
+    'updateChannel === "nightly" ? "T3-Code-Nightly-${arch}.${ext}" : "T3-Code-${arch}.${ext}",',
+    'updateChannel === "nightly" ? "Echo-Nightly-${arch}.${ext}" : "Echo-${arch}.${ext}",',
+    "linux appImage artifactName",
+  );
+  src = replaceExactOrThrow(
+    src,
+    '`${path.join(repoRoot, "apps/desktop/resources/linux/com.t3tools.t3code.metainfo.xml")}=/usr/share/metainfo/com.t3tools.t3code.metainfo.xml`,',
+    '`${path.join(repoRoot, "apps/desktop/resources/linux/com.echo.desktop.metainfo.xml")}=/usr/share/metainfo/com.echo.desktop.metainfo.xml`,',
+    "linux metainfo path",
+  );
+  src = replaceExactOrThrow(
+    src,
+    '`${path.join(repoRoot, "LICENSE")}=/usr/share/doc/t3code/copyright`,',
+    '`${path.join(repoRoot, "LICENSE")}=/usr/share/doc/echo-desktop/copyright`,',
+    "linux deb copyright path",
+  );
+
+  // 4. Staged package metadata & temp prefix
+  src = replaceExactOrThrow(
+    src,
+    'prefix: `t3code-desktop-${options.platform}-stage-`,',
+    'prefix: `echo-desktop-${options.platform}-stage-`,',
+    "stage temp prefix",
+  );
+  src = replaceExactOrThrow(
+    src,
+    `    name: "t3code",
+    version: appVersion,`,
+    `    name: "echo-desktop",
+    version: appVersion,`,
+    "stagePackageJson name",
+  );
+  src = replaceExactOrThrow(
+    src,
+    '"T3 Code is an open-source desktop app for coding agents. Work with your existing agent subscriptions, review code changes, and run commands in your projects. Connect from desktop, web, or mobile to continue working remotely."',
+    '"Echo is an open-source orchestration control plane built on top of T3 Code for managing goals, deterministic checks, consolidated Action approvals, Overview navigation, and native widget boards."',
+    "stagePackageJson description",
+  );
+  src = replaceExactOrThrow(
+    src,
+    'homepage: "https://t3.codes",',
+    'homepage: "https://github.com/rodolphebarbanneau/echo",',
+    "stagePackageJson homepage",
+  );
+  src = replaceExactOrThrow(
+    src,
+    'author: "T3 Tools",',
+    'author: "Echo Contributors",',
+    "stagePackageJson author",
+  );
+
+  return src;
+}
+
+function getFreePort(): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const server = Net.createServer();
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", () => {
+      const addr = server.address();
+      if (!addr || typeof addr === "string") {
+        server.close();
+        reject(new Error("Could not allocate free port"));
+        return;
+      }
+      const { port } = addr;
+      server.close(() => resolve(port));
+    });
+  });
+}
+
+function resolvePackagedPaths(
+  unpackedDir: string,
+  platform: Platform,
+): { readonly electronBin: string; readonly serverEntry: string } {
+  if (platform === "win") {
+    const winDir = Fs.readdirSync(unpackedDir).find(
+      (entry) => entry.startsWith("win") && entry.endsWith("-unpacked"),
+    );
+    if (!winDir) {
+      throw new Error(`Could not locate win*-unpacked inside ${unpackedDir}`);
+    }
+    const base = Path.join(unpackedDir, winDir);
+    const exeName = Fs.readdirSync(base).find(
+      (entry) => entry.endsWith(".exe") && !entry.toLowerCase().includes("uninstall"),
+    );
+    if (!exeName) {
+      throw new Error(`Could not locate Echo executable inside ${base}`);
+    }
+    return {
+      electronBin: Path.join(base, exeName),
+      serverEntry: Path.join(base, "resources", "server.asar", "apps", "server", "dist", "bin.mjs"),
+    };
+  }
+  if (platform === "mac") {
+    const macDir = Fs.readdirSync(unpackedDir).find((entry) => entry.startsWith("mac"));
+    if (!macDir) {
+      throw new Error(`Could not locate mac* unpacked directory inside ${unpackedDir}`);
+    }
+    const base = Path.join(unpackedDir, macDir);
+    const appBundle = Fs.readdirSync(base).find((entry) => entry.endsWith(".app"));
+    if (!appBundle) {
+      throw new Error(`Could not locate .app bundle inside ${base}`);
+    }
+    const macOsDir = Path.join(base, appBundle, "Contents", "MacOS");
+    const binName = Fs.readdirSync(macOsDir)[0];
+    if (!binName) {
+      throw new Error(`Could not locate Mach-O executable inside ${macOsDir}`);
+    }
+    return {
+      electronBin: Path.join(macOsDir, binName),
+      serverEntry: Path.join(
+        base,
+        appBundle,
+        "Contents",
+        "Resources",
+        "app.asar",
+        "apps",
+        "server",
+        "dist",
+        "bin.mjs",
+      ),
+    };
+  }
+  const linuxDir = Fs.readdirSync(unpackedDir).find(
+    (entry) => entry.startsWith("linux") && entry.endsWith("-unpacked"),
+  );
+  if (!linuxDir) {
+    throw new Error(`Could not locate linux*-unpacked inside ${unpackedDir}`);
+  }
+  const base = Path.join(unpackedDir, linuxDir);
+  return {
+    electronBin: Path.join(base, "echo-desktop"),
+    serverEntry: Path.join(base, "resources", "app.asar", "apps", "server", "dist", "bin.mjs"),
+  };
+}
+
+async function runElectronServerSmoke(
+  electronBin: string,
+  serverEntry: string,
+  label: string,
+): Promise<void> {
+  if (!Fs.existsSync(electronBin)) {
+    throw new Error(`[smoke] Electron binary missing: ${electronBin}`);
+  }
+  console.log(`[build-desktop] Smoke-testing ${label}: ${electronBin}`);
+  console.log(`[build-desktop] Server entry: ${serverEntry}`);
+
+  const port = await getFreePort();
+  const tmpRoot = Fs.mkdtempSync(Path.join(Os.tmpdir(), "echo-electron-smoke-"));
+  const baseDir = Path.join(tmpRoot, "t3");
+  const echoHome = Path.join(tmpRoot, "echo");
+  Fs.mkdirSync(baseDir, { recursive: true });
+  Fs.mkdirSync(echoHome, { recursive: true });
+
+  let combinedLogs = "";
+  let pairingToken: string | null = null;
+
+  const proc = spawn(
+    electronBin,
+    [
+      serverEntry,
+      "--host",
+      "127.0.0.1",
+      "--port",
+      String(port),
+      "--base-dir",
+      baseDir,
+      "--no-browser",
+    ],
+    {
+      cwd: tmpRoot,
+      env: {
+        ...Process.env,
+        ELECTRON_RUN_AS_NODE: "1",
+        ECHO_HOME: echoHome,
+        T3CODE_NO_BROWSER: "1",
+      },
+      stdio: ["ignore", "pipe", "pipe"],
+    },
+  );
+
+  const onChunk = (chunk: Buffer) => {
+    const text = chunk.toString("utf8");
+    combinedLogs = (combinedLogs + text).slice(-8000);
+    const match = /(?:#token=|token=)([A-Za-z0-9._-]{8,})/.exec(text);
+    if (match?.[1] && !pairingToken) {
+      pairingToken = match[1];
+    }
+  };
+  proc.stdout?.on("data", onChunk);
+  proc.stderr?.on("data", onChunk);
+
+  try {
+    const baseUrl = `http://127.0.0.1:${port}`;
+    let ready = false;
+    for (let attempt = 0; attempt < 100; attempt += 1) {
+      if (proc.exitCode !== null) {
+        throw new Error(
+          `[smoke] Echo server under Electron exited prematurely (code=${proc.exitCode}).\nLogs:\n${combinedLogs}`,
+        );
+      }
+      try {
+        const res = await fetch(`${baseUrl}/`);
+        if (res.ok) {
+          ready = true;
+          if (pairingToken) break;
+        }
+      } catch {
+        // retry while server boots
+      }
+      await sleep(250);
+    }
+
+    if (!ready) {
+      throw new Error(
+        `[smoke] Timed out waiting for Echo server under Electron.\nLogs:\n${combinedLogs}`,
+      );
+    }
+    if (!pairingToken) {
+      throw new Error(
+        `[smoke] Server started but did not emit startup pairing token.\nLogs:\n${combinedLogs}`,
+      );
+    }
+
+    // 1. Verify branded Echo SPA HTML is served
+    const htmlRes = await fetch(`${baseUrl}/`);
+    const html = await htmlRes.text();
+    if (!htmlRes.ok || !/<title>Echo\b/.test(html) || /<title>T3 Code\b/.test(html)) {
+      throw new Error(
+        `[smoke] Packaged server / index HTML failed Echo branding check (status=${htmlRes.status})`,
+      );
+    }
+
+    // 2. Verify unauthenticated RPC fails closed (401)
+    const unauthRpc = await fetch(`${baseUrl}/api/echo/rpc`, {
+      method: "POST",
+      headers: { "content-type": "application/json", origin: "echo://app" },
+      body: JSON.stringify({ method: "echo.hello", payload: {} }),
+    });
+    if (unauthRpc.status !== 401) {
+      throw new Error(`[smoke] Expected 401 on unauth /api/echo/rpc, got ${unauthRpc.status}`);
+    }
+
+    // 3. Exchange pairing token from packaged Electron desktop origin (`echo://app`)
+    const sessRes = await fetch(`${baseUrl}/api/auth/browser-session`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        origin: "echo://app",
+      },
+      body: JSON.stringify({ credential: pairingToken }),
+    });
+    if (!sessRes.ok) {
+      throw new Error(
+        `[smoke] /api/auth/browser-session failed (${sessRes.status}): ${await sessRes.text()}`,
+      );
+    }
+    const sessCors = sessRes.headers.get("access-control-allow-origin");
+    if (sessCors !== "echo://app" && sessCors !== "*") {
+      throw new Error(
+        `[smoke] Expected Access-Control-Allow-Origin: echo://app or * on /api/auth/browser-session, got: ${String(sessCors)}`,
+      );
+    }
+    const setCookie = sessRes.headers.get("set-cookie");
+    if (!setCookie) {
+      throw new Error("[smoke] Missing Set-Cookie from /api/auth/browser-session");
+    }
+    const cookieHeader = setCookie.split(";")[0]!;
+
+    // 4. Call authenticated Echo RPC with Origin: echo://app (verifies DESKTOP_RENDERER_ORIGINS in EnvironmentAuth!)
+    const rpcRes = await fetch(`${baseUrl}/api/echo/rpc`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        origin: "echo://app",
+        cookie: cookieHeader,
+      },
+      body: JSON.stringify({ method: "echo.hello", payload: {} }),
+    });
+    if (!rpcRes.ok) {
+      throw new Error(`[smoke] Authenticated /api/echo/rpc failed (${rpcRes.status}): ${await rpcRes.text()}`);
+    }
+    const rpcCors = rpcRes.headers.get("access-control-allow-origin");
+    if (rpcCors !== "echo://app" && rpcCors !== "*") {
+      throw new Error(
+        `[smoke] Expected Access-Control-Allow-Origin: echo://app or * on /api/echo/rpc, got: ${String(rpcCors)}`,
+      );
+    }
+    const rpcJson = (await rpcRes.json()) as { readonly ok?: boolean; readonly result?: Record<string, unknown> };
+    if (!rpcJson.ok || !rpcJson.result) {
+      throw new Error(`[smoke] Unexpected /api/echo/rpc echo.hello response: ${JSON.stringify(rpcJson)}`);
+    }
+
+    // 4b. Verify untrusted cross-origin cookie request is rejected with 401
+    const evilRpcRes = await fetch(`${baseUrl}/api/echo/rpc`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        origin: "https://evil.example",
+        cookie: cookieHeader,
+      },
+      body: JSON.stringify({ method: "echo.hello", payload: {} }),
+    });
+    if (evilRpcRes.status !== 401) {
+      throw new Error(
+        `[smoke] Expected 401 for untrusted Origin cookie request on /api/echo/rpc, got ${evilRpcRes.status}`,
+      );
+    }
+
+    // 5. Verify loopback-only MCP still rejects browser Origin headers with 403
+    const mcpOriginRes = await fetch(`${baseUrl}/api/echo/mcp`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        origin: "echo://app",
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+    });
+    if (mcpOriginRes.status !== 403) {
+      throw new Error(
+        `[smoke] Expected 403 when Origin header sent to /api/echo/mcp, got ${mcpOriginRes.status}`,
+      );
+    }
+
+    // 6. Verify Echo SQLite DB initialized cleanly via Electron's built-in node:sqlite
+    const echoSqlitePath = Path.join(echoHome, "echo.sqlite");
+    if (!Fs.existsSync(echoSqlitePath)) {
+      const files = Fs.readdirSync(echoHome);
+      throw new Error(
+        `[smoke] Expected echo.sqlite to be created inside ${echoHome}, found: ${files.join(", ")}`,
+      );
+    }
+
+    console.log(
+      `[build-desktop] SMOKE PASS (${label}): Electron + @echo/server + node:sqlite + echo://app CORS verified (rpc keys=${Object.keys(rpcJson.result).length}).`,
+    );
+  } finally {
+    try {
+      if (proc.exitCode === null) {
+        proc.kill();
+        await Promise.race([
+          new Promise<void>((resolve) => proc.once("exit", () => resolve())),
+          sleep(2500),
+        ]);
+      }
+      if (proc.exitCode === null) {
+        proc.kill("SIGKILL");
+        await Promise.race([
+          new Promise<void>((resolve) => proc.once("exit", () => resolve())),
+          sleep(1500),
+        ]);
+      }
+    } catch {
+      // ignore termination race
+    }
+    try {
+      Fs.rmSync(tmpRoot, { recursive: true, force: true, maxRetries: 8, retryDelay: 250 });
+    } catch {
+      // best-effort temp cleanup on Windows file locks
+    }
+  }
+}
+
+async function runPackagedElectronSmoke(unpackedDir: string, platform: Platform): Promise<void> {
+  const { electronBin, serverEntry } = resolvePackagedPaths(unpackedDir, platform);
+  await runElectronServerSmoke(electronBin, serverEntry, `packaged ${platform}`);
+}
+
+async function runLocalElectronSmoke(): Promise<void> {
+  const mainBundlePath = Path.join(BUILD_DIR, "apps", "desktop", "dist-electron", "main.cjs");
+  if (!Fs.existsSync(mainBundlePath)) {
+    throw new Error(`[smoke-local] Built desktop main bundle missing: ${mainBundlePath}`);
+  }
+  const mainBundle = Fs.readFileSync(mainBundlePath, "utf8");
+  for (const expected of ['"com.echo.desktop"', '"echo-v1"', '".echo"', '"echo-dev"']) {
+    if (!mainBundle.includes(expected)) {
+      throw new Error(`[smoke-local] dist-electron/main.cjs is missing Echo identity token: ${expected}`);
+    }
+  }
+  for (const forbidden of [
+    '"com.t3tools.t3code"',
+    '"t3code-v2"',
+    "https://github.com/pingdotgg/t3code/releases",
+  ]) {
+    if (mainBundle.includes(forbidden)) {
+      throw new Error(
+        `[smoke-local] dist-electron/main.cjs still contains forbidden upstream token: ${forbidden}`,
+      );
+    }
+  }
+  console.log("[build-desktop] Local dist-electron/main.cjs Echo identity audit PASSED.");
+
+  const electronDistDir = Path.join(
+    BUILD_DIR,
+    "apps",
+    "desktop",
+    "node_modules",
+    "electron",
+    "dist",
+  );
+  const electronBin =
+    Process.platform === "win32"
+      ? Path.join(electronDistDir, "electron.exe")
+      : Process.platform === "darwin"
+        ? Path.join(electronDistDir, "Electron.app", "Contents", "MacOS", "Electron")
+        : Path.join(electronDistDir, "electron");
+  const serverEntry = Path.join(BUILD_DIR, "apps", "server", "dist", "bin.mjs");
+  await runElectronServerSmoke(electronBin, serverEntry, `local Electron (${Process.platform})`);
+}
+
+function writeSha256Sums(outputDir: string): void {
+  const entries = Fs.readdirSync(outputDir, { withFileTypes: true })
+    .filter((entry) => entry.isFile() && entry.name !== "SHA256SUMS.txt")
+    .map((entry) => entry.name)
+    .sort();
+  if (entries.length === 0) return;
+
+  const lines: Array<string> = [];
+  for (const name of entries) {
+    const filePath = Path.join(outputDir, name);
+    const hash = Crypto.createHash("sha256").update(Fs.readFileSync(filePath)).digest("hex");
+    lines.push(`${hash}  ${name}`);
+  }
+  const sumsPath = Path.join(outputDir, "SHA256SUMS.txt");
+  Fs.writeFileSync(sumsPath, `${lines.join("\n")}\n`, "utf8");
+  console.log(`[build-desktop] Wrote ${sumsPath} (${entries.length} artifact(s)).`);
+}
+
+async function main(): Promise<void> {
+  const opts = parseArgs(Process.argv.slice(2));
+  if (opts.smokeLocal) {
+    await runLocalElectronSmoke();
+    return;
+  }
+  if (opts.smokeOnlyDir) {
+    await runPackagedElectronSmoke(opts.smokeOnlyDir, opts.platform);
+    return;
+  }
+
+  const vp = resolveVpBinary();
+
+  if (!opts.skipOverlay) {
+    console.log("[build-desktop] Ensuring Echo overlay is applied...");
+    const applyArgs = Fs.existsSync(Path.join(BUILD_DIR, "node_modules"))
+      ? ["scripts/overlay.ts", "apply", "--no-install"]
+      : ["scripts/overlay.ts", "apply"];
+    execFileSync(Process.execPath, applyArgs, { cwd: REPO_ROOT, stdio: "inherit" });
+  }
+
+  console.log("[build-desktop] Verifying Echo branding hygiene (Gate G12)...");
+  execFileSync(Process.execPath, ["scripts/check-branding.ts"], {
+    cwd: REPO_ROOT,
+    stdio: "inherit",
+  });
+
+  const upstreamScriptPath = Path.join(BUILD_DIR, "scripts", "build-desktop-artifact.ts");
+  const echoScriptPath = Path.join(BUILD_DIR, "scripts", "build-echo-desktop-artifact.ts");
+  const upstreamSource = Fs.readFileSync(upstreamScriptPath, "utf8");
+  const echoSource = generateEchoDesktopArtifactScript(upstreamSource);
+  Fs.writeFileSync(echoScriptPath, echoSource, "utf8");
+
+  const smokeDir =
+    opts.keepUnpackedDir ??
+    (opts.smoke ? Fs.mkdtempSync(Path.join(Os.tmpdir(), "echo-desktop-smoke-dir-")) : null);
+  const cleanupSmokeDir = opts.keepUnpackedDir === null && smokeDir !== null;
+
+  try {
+    const commonArgs = [
+      "exec",
+      "--",
+      "node",
+      "scripts/build-echo-desktop-artifact.ts",
+      "--platform",
+      opts.platform,
+      "--arch",
+      opts.arch,
+      "--build-version",
+      opts.version,
+      "--output-dir",
+      opts.outputDir,
+      ...(opts.target ? ["--target", opts.target] : []),
+      ...(opts.signed ? ["--signed"] : []),
+      ...(opts.skipBuild ? ["--skip-build"] : []),
+      ...(opts.verbose ? ["--verbose"] : []),
+    ];
+
+    console.log(
+      `[build-desktop] Building Echo ${opts.version} (${opts.platform}/${opts.arch}${opts.target ? `/${opts.target}` : ""}, signed=${opts.signed})...`,
+    );
+    execFileSync(vp, commonArgs, { cwd: BUILD_DIR, stdio: "inherit" });
+    writeSha256Sums(opts.outputDir);
+
+    if (smokeDir) {
+      if (opts.target === "dir") {
+        if (opts.smoke) {
+          await runPackagedElectronSmoke(opts.outputDir, opts.platform);
+        }
+      } else {
+        console.log(
+          "[build-desktop] Producing unpacked dir target (--skip-build) for packaged verification...",
+        );
+        execFileSync(
+          vp,
+          [
+            "exec",
+            "--",
+            "node",
+            "scripts/build-echo-desktop-artifact.ts",
+            "--platform",
+            opts.platform,
+            "--arch",
+            opts.arch,
+            "--target",
+            "dir",
+            "--build-version",
+            opts.version,
+            "--output-dir",
+            smokeDir,
+            "--skip-build",
+            ...(opts.verbose ? ["--verbose"] : []),
+          ],
+          { cwd: BUILD_DIR, stdio: "inherit" },
+        );
+        if (opts.smoke) {
+          await runPackagedElectronSmoke(smokeDir, opts.platform);
+        }
+      }
+    }
+  } finally {
+    Fs.rmSync(echoScriptPath, { force: true });
+    if (cleanupSmokeDir && smokeDir) {
+      Fs.rmSync(smokeDir, { recursive: true, force: true });
+    }
+  }
+}
+
+await main();

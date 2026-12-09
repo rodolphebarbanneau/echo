@@ -338,9 +338,9 @@ describe("orbitColors", () => {
     expect(ORBIT_TONE_INK_VARS).toEqual({
       ask: "var(--ob-amber-ink)",
       you: "var(--ob-amber-ink)",
-      bad: "var(--ob-red)",
+      bad: "var(--ob-red-ink)",
       ok: "var(--ob-green-ink)",
-      wait: "var(--ob-blue)",
+      wait: "var(--ob-blue-ink)",
       run: "var(--ob-fg)",
     });
 

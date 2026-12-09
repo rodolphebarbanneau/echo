@@ -157,7 +157,7 @@ export class CheckVerifier {
             dedupeKey: `verifier_ready:${check.id}`,
             kind: "input",
             rank: 25,
-            ask: `Check looks satisfied — mark "${check.text}" as met?`,
+            ask: `Check looks satisfied. Mark "${check.text}" as met?`,
             summary: `Deterministic verifier (${check.verifierKind}) passed: ${evaluation.proofText}`,
             options: [
               { id: "mark_met", label: "Mark as met", recommended: true },
@@ -316,12 +316,12 @@ export class CheckVerifier {
         if (res.exitCode === 0) {
           return {
             verified: true,
-            proofText: `Command exited 0: ${cfg.command}${snippet ? ` — ${snippet}` : ""}`,
+            proofText: `Command exited 0: ${cfg.command}${snippet ? ` (${snippet})` : ""}`,
           };
         }
         return {
           verified: false,
-          proofText: `Command exited ${res.exitCode}: ${cfg.command}${snippet ? ` — ${snippet}` : ""}`,
+          proofText: `Command exited ${res.exitCode}: ${cfg.command}${snippet ? ` (${snippet})` : ""}`,
         };
       }
     }

@@ -18,12 +18,16 @@ import {
 } from "lucide-react";
 import {
   useEffect,
+  useEffectEvent,
   useLayoutEffect,
   useRef,
   useState,
+  useSyncExternalStore,
   type CSSProperties,
+  type Dispatch,
   type MouseEvent as ReactMouseEvent,
   type PointerEvent as ReactPointerEvent,
+  type SetStateAction,
 } from "react";
 import { useOrbitLayoutStore } from "../stores/orbitLayoutStore";
 import { cn, toastManager } from "../t3";
@@ -61,9 +65,7 @@ import {
   type OrbitFrame,
   type OrbitHeadlineLink,
   type OrbitLaidResult,
-  type OrbitLayoutMode,
   type OrbitMetrics,
-  type OrbitPlace,
   type OrbitPlacedMember,
   type OrbitPlacedUnit,
   type OrbitProjectModel,
@@ -111,28 +113,70 @@ interface PickerRequest {
   readonly clusterName: string | null;
 }
 
-interface LaidCacheEntry {
-  readonly world: OrbitWorldModel;
-  readonly w: number;
-  readonly h: number;
-  readonly turn: boolean;
-  readonly small: boolean;
-  readonly u: number;
-  readonly k: number;
-  readonly level: "home" | "cluster";
-  readonly clusterId: string | null;
-  readonly clusterPage: number;
-  readonly layoutMode: OrbitLayoutMode;
-  readonly scopePlaces: Readonly<Record<string, OrbitPlace>>;
-  readonly scopeOrder: ReadonlyArray<string>;
-  readonly effFocusedUnitId: string | null;
-  readonly effFocusedProjectId: OrbitProjectNodeId | null;
-  readonly heldUnitId: string | null;
-  readonly heldWorldX: number | null;
-  readonly heldWorldY: number | null;
-  readonly excludedProjectId: OrbitProjectNodeId | null;
-  readonly keptKey: string;
-  readonly laid: OrbitLaidResult;
+interface SpringTargetEntry {
+  readonly x: number;
+  readonly y: number;
+  readonly s: number;
+  readonly immediate: boolean;
+}
+
+interface SpringSnapshotMember {
+  readonly x: number;
+  readonly y: number;
+  readonly s: number;
+}
+
+interface SpringRenderSnapshot {
+  readonly viewportKey: string;
+  readonly frame: OrbitFrame;
+  readonly members: ReadonlyMap<string, SpringSnapshotMember>;
+}
+
+interface CanvasInteractionState {
+  readonly scopeKey: string;
+  readonly dragState: OrbitDragState | null;
+  readonly picker: PickerRequest | null;
+  readonly hoveredUnitId: string | null;
+  readonly hoveredHeadUnitId: string | null;
+  readonly hoveredProjectId: OrbitProjectNodeId | null;
+  readonly hoveredActionId: ActionId | null;
+  readonly hoveredOverflowProjectId: OrbitProjectNodeId | null;
+  readonly hoveredIdleId: OrbitProjectNodeId | null;
+  readonly hoveredDotKey: string | null;
+}
+
+function createEmptyInteractionState(scopeKey: string): CanvasInteractionState {
+  return {
+    scopeKey,
+    dragState: null,
+    picker: null,
+    hoveredUnitId: null,
+    hoveredHeadUnitId: null,
+    hoveredProjectId: null,
+    hoveredActionId: null,
+    hoveredOverflowProjectId: null,
+    hoveredIdleId: null,
+    hoveredDotKey: null,
+  };
+}
+
+function subscribeReducedMotion(onStoreChange: () => void): () => void {
+  if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
+    return () => {};
+  }
+  const mq = window.matchMedia("(prefers-reduced-motion: reduce)");
+  mq.addEventListener("change", onStoreChange);
+  return () => mq.removeEventListener("change", onStoreChange);
+}
+
+function getReducedMotionSnapshot(): boolean {
+  return typeof window !== "undefined" && typeof window.matchMedia === "function"
+    ? window.matchMedia("(prefers-reduced-motion: reduce)").matches
+    : false;
+}
+
+function getReducedMotionServerSnapshot(): boolean {
+  return false;
 }
 
 const SPRING_EPS = 0.02;
@@ -182,12 +226,400 @@ interface OrbitDotEntry {
   readonly dim: number;
 }
 
+interface OrbitSimState {
+  viewportKey: string;
+  publishedViewportKey: string;
+  frame: SpringFrameState;
+  targetFrame: OrbitFrame;
+  members: Map<string, SpringPointState>;
+  targetMembers: ReadonlyMap<string, SpringTargetEntry>;
+  dots: ReadonlyArray<OrbitDotEntry>;
+  reducedMotion: boolean;
+  orbitElapsed: number;
+  rafId: number;
+  lastTs: number;
+  hadActiveSpring: boolean;
+  needsPublishSnapshot: boolean;
+}
+
+function createSnapshotFromSim(sim: OrbitSimState): SpringRenderSnapshot {
+  const members = new Map<string, SpringSnapshotMember>();
+  for (const [id, s] of sim.members) {
+    members.set(id, { x: s.x, y: s.y, s: s.s });
+  }
+  return {
+    viewportKey: sim.viewportKey,
+    frame: { c: [sim.frame.cx, sim.frame.cy], z: sim.frame.z },
+    members,
+  };
+}
+
+function isSimSpringActive(sim: OrbitSimState): boolean {
+  if (sim.reducedMotion) return false;
+  const f = sim.frame;
+  const tf = sim.targetFrame;
+  if (
+    Math.abs(f.cx - tf.c[0]) > SPRING_EPS ||
+    Math.abs(f.cy - tf.c[1]) > SPRING_EPS ||
+    Math.abs(f.z - tf.z) > 0.002 ||
+    Math.abs(f.vcx) > SPRING_EPS ||
+    Math.abs(f.vcy) > SPRING_EPS ||
+    Math.abs(f.vz) > 0.002
+  ) {
+    return true;
+  }
+  for (const [id, tgt] of sim.targetMembers) {
+    const cur = sim.members.get(id);
+    if (!cur) continue;
+    if (
+      Math.abs(cur.x - tgt.x) > SPRING_EPS ||
+      Math.abs(cur.y - tgt.y) > SPRING_EPS ||
+      Math.abs(cur.s - tgt.s) > SPRING_EPS ||
+      Math.abs(cur.vx) > SPRING_EPS ||
+      Math.abs(cur.vy) > SPRING_EPS ||
+      Math.abs(cur.vs) > SPRING_EPS
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function applyOrbitCanvasDotsToDom(
+  dots: ReadonlyArray<OrbitDotEntry>,
+  springs: ReadonlyMap<string, SpringPointState>,
+  elapsed: number,
+  dotElMap: ReadonlyMap<string, SVGCircleElement>,
+  dotHitMap: ReadonlyMap<string, HTMLDivElement>,
+): void {
+  for (const dot of dots) {
+    const live = springs.get(dot.projectId);
+    const cx = live ? live.x : dot.centerX;
+    const cy = live ? live.y : dot.centerY;
+    const angle = dot.phase + elapsed * dot.speed;
+    const dx = cx + dot.orbitRadius * Math.cos(angle);
+    const dy = cy + dot.orbitRadius * Math.sin(angle);
+    const el = dotElMap.get(dot.key);
+    if (el) {
+      el.setAttribute("cx", dx.toFixed(1));
+      el.setAttribute("cy", dy.toFixed(1));
+    }
+    const hitEl = dotHitMap.get(dot.key);
+    if (hitEl) {
+      hitEl.style.transform = `translate3d(${dx.toFixed(1)}px, ${dy.toFixed(1)}px, 0)`;
+    }
+  }
+}
+
+function snapshotAndSyncSim(sim: OrbitSimState): SpringRenderSnapshot {
+  const snap = createSnapshotFromSim(sim);
+  sim.publishedViewportKey = snap.viewportKey;
+  sim.needsPublishSnapshot = false;
+  return snap;
+}
+
+function stepOrStartSim(
+  sim: OrbitSimState,
+  currentViewportKey: string,
+  dotElMap: ReadonlyMap<string, SVGCircleElement>,
+  dotHitMap: ReadonlyMap<string, HTMLDivElement>,
+  setSpringSnapshot: Dispatch<SetStateAction<SpringRenderSnapshot>>,
+): void {
+  if (sim.orbitElapsed > 0 || sim.reducedMotion) {
+    applyOrbitCanvasDotsToDom(
+      sim.dots,
+      sim.members,
+      sim.reducedMotion ? 0 : sim.orbitElapsed,
+      dotElMap,
+      dotHitMap,
+    );
+  }
+
+  if (sim.reducedMotion) {
+    stopSimLoop(sim);
+    return;
+  }
+
+  const activeSpring = isSimSpringActive(sim);
+  const hasOrbitingDots = sim.dots.length > 0;
+  const needsSync = sim.publishedViewportKey !== currentViewportKey || sim.needsPublishSnapshot;
+  if (activeSpring) {
+    sim.hadActiveSpring = true;
+  }
+  if (activeSpring || hasOrbitingDots || needsSync) {
+    startSimLoop(sim, dotElMap, dotHitMap, setSpringSnapshot);
+  }
+}
+
+function stopSimLoop(sim: OrbitSimState): void {
+  if (sim.rafId !== 0) {
+    window.cancelAnimationFrame(sim.rafId);
+    sim.rafId = 0;
+    sim.lastTs = 0;
+  }
+}
+
+function syncSimState(
+  sim: OrbitSimState,
+  params: {
+    readonly viewportKey: string;
+    readonly targetFrame: OrbitFrame;
+    readonly targetMembers: ReadonlyMap<string, SpringTargetEntry>;
+    readonly dots: ReadonlyArray<OrbitDotEntry>;
+    readonly reducedMotion: boolean;
+    readonly isDragActive: boolean;
+  },
+): void {
+  const isViewportResize = sim.viewportKey !== params.viewportKey;
+  sim.viewportKey = params.viewportKey;
+  sim.targetFrame = params.targetFrame;
+  sim.targetMembers = params.targetMembers;
+  sim.dots = params.dots;
+  sim.reducedMotion = params.reducedMotion;
+
+  if (params.reducedMotion || params.isDragActive || isViewportResize) {
+    sim.frame.cx = params.targetFrame.c[0];
+    sim.frame.cy = params.targetFrame.c[1];
+    sim.frame.z = params.targetFrame.z;
+    sim.frame.vcx = 0;
+    sim.frame.vcy = 0;
+    sim.frame.vz = 0;
+  }
+
+  for (const [id, tgt] of params.targetMembers) {
+    const existing = sim.members.get(id);
+    if (!existing || tgt.immediate || params.reducedMotion || isViewportResize) {
+      sim.members.set(id, { x: tgt.x, y: tgt.y, vx: 0, vy: 0, s: tgt.s, vs: 0 });
+      if (!existing || isViewportResize) {
+        sim.needsPublishSnapshot = true;
+      }
+    }
+  }
+
+  for (const existingId of sim.members.keys()) {
+    if (!params.targetMembers.has(existingId)) {
+      sim.members.delete(existingId);
+    }
+  }
+}
+
+function createInitialSimState(
+  viewportKey: string,
+  targetFrame: OrbitFrame,
+  targetMembers: ReadonlyMap<string, SpringTargetEntry>,
+  dots: ReadonlyArray<OrbitDotEntry>,
+  reducedMotion: boolean,
+): OrbitSimState {
+  const members = new Map<string, SpringPointState>();
+  for (const [id, tgt] of targetMembers) {
+    members.set(id, { x: tgt.x, y: tgt.y, vx: 0, vy: 0, s: tgt.s, vs: 0 });
+  }
+  return {
+    viewportKey,
+    publishedViewportKey: viewportKey,
+    frame: {
+      cx: targetFrame.c[0],
+      cy: targetFrame.c[1],
+      z: targetFrame.z,
+      vcx: 0,
+      vcy: 0,
+      vz: 0,
+    },
+    targetFrame,
+    members,
+    targetMembers,
+    dots,
+    reducedMotion,
+    orbitElapsed: 0,
+    rafId: 0,
+    lastTs: 0,
+    hadActiveSpring: false,
+    needsPublishSnapshot: false,
+  };
+}
+
+function startSimLoop(
+  sim: OrbitSimState,
+  dotElMap: ReadonlyMap<string, SVGCircleElement>,
+  dotHitMap: ReadonlyMap<string, HTMLDivElement>,
+  setSpringSnapshot: Dispatch<SetStateAction<SpringRenderSnapshot>>,
+): void {
+  if (sim.rafId !== 0) return;
+  sim.lastTs = 0;
+
+  const tick = (now: number) => {
+    sim.rafId = 0;
+    const dtMs = sim.lastTs > 0 ? Math.min(64, Math.max(1, now - sim.lastTs)) : 16;
+    const dtSec = Math.min(0.034, dtMs / 1000);
+    sim.lastTs = now;
+
+    let anySpringActive = false;
+
+    // 1. Step camera frame spring
+    const f = sim.frame;
+    const tf = sim.targetFrame;
+    const rx = stepSpring(f.cx, f.vcx, tf.c[0], dtSec, SPRING);
+    const ry = stepSpring(f.cy, f.vcy, tf.c[1], dtSec, SPRING);
+    const rz = stepSpring(f.z, f.vz, tf.z, dtSec, SPRING);
+    f.cx = rx.value;
+    f.vcx = rx.velocity;
+    f.cy = ry.value;
+    f.vcy = ry.velocity;
+    f.z = rz.value;
+    f.vz = rz.velocity;
+    if (!rx.settled || !ry.settled || !rz.settled) {
+      anySpringActive = true;
+    }
+
+    // 2. Step member discs, cluster heads, +N buttons, action marks & overflow marks
+    for (const [id, tgt] of sim.targetMembers) {
+      const s = sim.members.get(id);
+      if (!s) continue;
+      if (tgt.immediate) {
+        s.x = tgt.x;
+        s.y = tgt.y;
+        s.s = tgt.s;
+        s.vx = 0;
+        s.vy = 0;
+        s.vs = 0;
+        continue;
+      }
+      const mx = stepSpring(s.x, s.vx, tgt.x, dtSec, SPRING);
+      const my = stepSpring(s.y, s.vy, tgt.y, dtSec, SPRING);
+      const ms = stepSpring(s.s, s.vs, tgt.s, dtSec, SPRING);
+      s.x = mx.value;
+      s.vx = mx.velocity;
+      s.y = my.value;
+      s.vy = my.velocity;
+      s.s = ms.value;
+      s.vs = ms.velocity;
+      if (!mx.settled || !my.settled || !ms.settled) {
+        anySpringActive = true;
+      }
+    }
+
+    // 3. Advance orbiting working thread dots & hit wrappers via direct DOM updates (zero React re-renders)
+    if (sim.dots.length > 0 && !sim.reducedMotion) {
+      sim.orbitElapsed += dtMs * 0.33;
+      applyOrbitCanvasDotsToDom(sim.dots, sim.members, sim.orbitElapsed, dotElMap, dotHitMap);
+    }
+
+    const shouldPublish =
+      anySpringActive ||
+      sim.hadActiveSpring ||
+      sim.needsPublishSnapshot ||
+      sim.publishedViewportKey !== sim.viewportKey;
+    if (shouldPublish) {
+      sim.hadActiveSpring = anySpringActive;
+      sim.needsPublishSnapshot = false;
+      sim.publishedViewportKey = sim.viewportKey;
+      setSpringSnapshot(createSnapshotFromSim(sim));
+    }
+
+    if (anySpringActive || (sim.dots.length > 0 && !sim.reducedMotion)) {
+      sim.rafId = window.requestAnimationFrame(tick);
+    } else {
+      sim.lastTs = 0;
+    }
+  };
+
+  sim.rafId = window.requestAnimationFrame(tick);
+}
+
+function buildRestSnapshot(
+  viewportKey: string,
+  laid: OrbitLaidResult,
+  world: OrbitWorldModel,
+  metrics: OrbitMetrics,
+): SpringRenderSnapshot {
+  const u = metrics.u;
+  const baseDiscSize = 4.6 * u;
+  const members = new Map<string, SpringSnapshotMember>();
+
+  for (const unit of laid.units) {
+    if (unit.headScreen) {
+      members.set(`head:${unit.id}`, {
+        x: unit.headScreen[0],
+        y: unit.headScreen[1],
+        s: 1,
+      });
+    }
+    if (unit.plusScreen && unit.overflowCount > 0) {
+      const plusSize =
+        unit.kind === "idle" ? 2.7 * u : 3.6 * u * (unit.dim < 1 ? OB_BACK : 1);
+      members.set(`plus:${unit.id}`, {
+        x: unit.plusScreen[0],
+        y: unit.plusScreen[1],
+        s: plusSize,
+      });
+    }
+    for (const member of unit.visibleMembers) {
+      members.set(member.projectId, {
+        x: member.screen[0],
+        y: member.screen[1],
+        s: member.size,
+      });
+      if (unit.kind === "idle") continue;
+      if (laid.solo && member.projectId !== laid.focusedProjectId) continue;
+      const project = world.projectsById.get(member.projectId);
+      if (!project) continue;
+      const isFocusedMember = member.projectId === laid.focusedProjectId;
+      const memberScale = member.size / baseDiscSize;
+      const isLeft = member.world.x < 0;
+      const fan = computeActionFanPlacements(
+        project,
+        member.screen,
+        member.size,
+        metrics,
+        memberScale,
+        isFocusedMember,
+        laid.lod,
+        isLeft,
+        laid.frame.c,
+      );
+      for (const mark of fan.marks) {
+        members.set(`act:${mark.action.id}`, {
+          x: mark.offset[0],
+          y: mark.offset[1],
+          s: mark.size,
+        });
+      }
+      if (fan.overflowCount > 0) {
+        const overflowSlot = computeOverflowFanScreen(
+          project,
+          member.screen,
+          member.size,
+          metrics,
+          memberScale,
+          isFocusedMember,
+          laid.lod,
+          fan.marks.length,
+          fan.overflowCount,
+          isLeft,
+          laid.frame.c,
+        );
+        members.set(`ovf:${project.id}`, {
+          x: overflowSlot.offset[0],
+          y: overflowSlot.offset[1],
+          s: overflowSlot.size,
+        });
+      }
+    }
+  }
+
+  return {
+    viewportKey,
+    frame: laid.frame,
+    members,
+  };
+}
+
 function ActionKindGlyph({
   kind,
   className,
 }: {
   readonly kind: ActionKind;
-  readonly className?: string;
+  readonly className?: string | undefined;
 }) {
   switch (kind) {
     case "approval":
@@ -420,45 +852,114 @@ export function OrbitCanvas({
   const renameCluster = useOrbitLayoutStore((s) => s.renameCluster);
   const moveCluster = useOrbitLayoutStore((s) => s.moveCluster);
 
+  const viewScopeKey = `${level}\0${clusterId ?? ""}`;
+  const currentViewportKey = `${Math.round(metrics.W)}x${Math.round(metrics.H)}:${metrics.turn ? 1 : 0}`;
+
   const canvasRef = useRef<HTMLDivElement | null>(null);
   const grabRef = useRef<GrabSession | null>(null);
-  const swallowUntilRef = useRef<number>(0);
-  const laidCacheRef = useRef<LaidCacheEntry | null>(null);
+  const swallowClicksRef = useRef<boolean>(false);
+  const swallowTimerRef = useRef<number | null>(null);
   const actionLeaveTimerRef = useRef<number | null>(null);
   const overflowLeaveTimerRef = useRef<number | null>(null);
+  const lastInteractionScopeRef = useRef<string>(viewScopeKey);
 
-  const [dragState, setDragState] = useState<OrbitDragState | null>(null);
-  const dragStateRef = useRef<OrbitDragState | null>(null);
-  dragStateRef.current = dragState;
+  const [interactionState, setInteractionState] = useState<CanvasInteractionState>(() =>
+    createEmptyInteractionState(viewScopeKey),
+  );
+  const activeInteraction =
+    interactionState.scopeKey === viewScopeKey
+      ? interactionState
+      : createEmptyInteractionState(viewScopeKey);
 
-  const [hoveredUnitId, setHoveredUnitId] = useState<string | null>(null);
-  const [hoveredHeadUnitId, setHoveredHeadUnitId] = useState<string | null>(null);
-  const [hoveredProjectId, setHoveredProjectId] = useState<OrbitProjectNodeId | null>(null);
-  const [hoveredActionId, setHoveredActionId] = useState<ActionId | null>(null);
-  const [hoveredOverflowProjectId, setHoveredOverflowProjectId] =
-    useState<OrbitProjectNodeId | null>(null);
-  const [hoveredIdleId, setHoveredIdleId] = useState<OrbitProjectNodeId | null>(null);
-  const [hoveredDotKey, setHoveredDotKey] = useState<string | null>(null);
-  const [picker, setPicker] = useState<PickerRequest | null>(null);
-  const [reducedMotion, setReducedMotion] = useState<boolean>(() =>
-    typeof window !== "undefined" && typeof window.matchMedia === "function"
-      ? window.matchMedia("(prefers-reduced-motion: reduce)").matches
-      : false,
+  const {
+    dragState,
+    picker,
+    hoveredUnitId,
+    hoveredHeadUnitId,
+    hoveredProjectId,
+    hoveredActionId,
+    hoveredOverflowProjectId,
+    hoveredIdleId,
+    hoveredDotKey,
+  } = activeInteraction;
+
+  const updateInteraction = (
+    updater: (prev: CanvasInteractionState) => Partial<Omit<CanvasInteractionState, "scopeKey">>,
+  ) => {
+    setInteractionState((prev) => {
+      const base =
+        prev.scopeKey === viewScopeKey ? prev : createEmptyInteractionState(viewScopeKey);
+      return { ...base, ...updater(base) };
+    });
+  };
+
+  const setDragState = (value: OrbitDragState | null) =>
+    updateInteraction(() => ({ dragState: value }));
+  const setPicker = (value: PickerRequest | null) =>
+    updateInteraction(() => ({ picker: value }));
+  const setHoveredUnitId = (
+    value: string | null | ((prev: string | null) => string | null),
+  ) =>
+    updateInteraction((prev) => ({
+      hoveredUnitId: typeof value === "function" ? value(prev.hoveredUnitId) : value,
+    }));
+  const setHoveredHeadUnitId = (
+    value: string | null | ((prev: string | null) => string | null),
+  ) =>
+    updateInteraction((prev) => ({
+      hoveredHeadUnitId: typeof value === "function" ? value(prev.hoveredHeadUnitId) : value,
+    }));
+  const setHoveredProjectId = (
+    value:
+      | OrbitProjectNodeId
+      | null
+      | ((prev: OrbitProjectNodeId | null) => OrbitProjectNodeId | null),
+  ) =>
+    updateInteraction((prev) => ({
+      hoveredProjectId: typeof value === "function" ? value(prev.hoveredProjectId) : value,
+    }));
+  const setHoveredActionId = (
+    value: ActionId | null | ((prev: ActionId | null) => ActionId | null),
+  ) =>
+    updateInteraction((prev) => ({
+      hoveredActionId: typeof value === "function" ? value(prev.hoveredActionId) : value,
+    }));
+  const setHoveredOverflowProjectId = (
+    value:
+      | OrbitProjectNodeId
+      | null
+      | ((prev: OrbitProjectNodeId | null) => OrbitProjectNodeId | null),
+  ) =>
+    updateInteraction((prev) => ({
+      hoveredOverflowProjectId:
+        typeof value === "function" ? value(prev.hoveredOverflowProjectId) : value,
+    }));
+  const setHoveredIdleId = (
+    value:
+      | OrbitProjectNodeId
+      | null
+      | ((prev: OrbitProjectNodeId | null) => OrbitProjectNodeId | null),
+  ) =>
+    updateInteraction((prev) => ({
+      hoveredIdleId: typeof value === "function" ? value(prev.hoveredIdleId) : value,
+    }));
+  const setHoveredDotKey = (
+    value: string | null | ((prev: string | null) => string | null),
+  ) =>
+    updateInteraction((prev) => ({
+      hoveredDotKey: typeof value === "function" ? value(prev.hoveredDotKey) : value,
+    }));
+
+  const reducedMotion = useSyncExternalStore(
+    subscribeReducedMotion,
+    getReducedMotionSnapshot,
+    getReducedMotionServerSnapshot,
   );
 
-  // Spring animation state & pure-DOM orbiting dot refs (auto-sleeping rAF)
-  const memberSpringsRef = useRef<Map<string, SpringPointState>>(new Map());
-  const frameSpringRef = useRef<SpringFrameState | null>(null);
-  const prevViewportRef = useRef<{
-    readonly w: number;
-    readonly h: number;
-    readonly turn: boolean;
-  } | null>(null);
+  // Spring physics simulation & pure-DOM orbiting dot refs (accessed ONLY in effects/rAF/handlers)
+  const simRef = useRef<OrbitSimState | null>(null);
   const dotElRefs = useRef<Map<string, SVGCircleElement>>(new Map());
   const dotHitRefs = useRef<Map<string, HTMLDivElement>>(new Map());
-  const dotEntriesRef = useRef<ReadonlyArray<OrbitDotEntry>>([]);
-  const orbitElapsedRef = useRef<number>(0);
-  const [, setSpringTick] = useState<number>(0);
 
   const cancelHoverTimers = () => {
     if (actionLeaveTimerRef.current !== null) {
@@ -473,13 +974,15 @@ export function OrbitCanvas({
 
   const clearAllHoverStates = () => {
     cancelHoverTimers();
-    setHoveredUnitId(null);
-    setHoveredHeadUnitId(null);
-    setHoveredProjectId(null);
-    setHoveredActionId(null);
-    setHoveredOverflowProjectId(null);
-    setHoveredIdleId(null);
-    setHoveredDotKey(null);
+    updateInteraction(() => ({
+      hoveredUnitId: null,
+      hoveredHeadUnitId: null,
+      hoveredProjectId: null,
+      hoveredActionId: null,
+      hoveredOverflowProjectId: null,
+      hoveredIdleId: null,
+      hoveredDotKey: null,
+    }));
   };
 
   const enterActionHover = (actionId: ActionId) => {
@@ -518,28 +1021,18 @@ export function OrbitCanvas({
     }, 110);
   };
 
-  useEffect(() => {
-    return () => {
-      cancelHoverTimers();
-    };
-  }, []);
-
-  useEffect(() => {
-    if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
-    const mq = window.matchMedia("(prefers-reduced-motion: reduce)");
-    const onChange = () => setReducedMotion(mq.matches);
-    setReducedMotion(mq.matches);
-    mq.addEventListener("change", onChange);
-    return () => mq.removeEventListener("change", onChange);
-  }, []);
-
-  // Close picker & transient drag/hover states on level or cluster switch
-  useEffect(() => {
-    setPicker(null);
-    setDragState(null);
+  // Cancel active grab session & hover timers when switching between Home and Cluster views
+  const resetScopeSession = useEffectEvent(() => {
     grabRef.current = null;
-    clearAllHoverStates();
-  }, [level, clusterId]);
+    cancelHoverTimers();
+  });
+
+  useEffect(() => {
+    if (lastInteractionScopeRef.current !== viewScopeKey) {
+      lastInteractionScopeRef.current = viewScopeKey;
+      resetScopeSession();
+    }
+  }, [viewScopeKey]);
 
   const scope = level === "cluster" && clusterId ? `cluster:${clusterId}` : "home";
   const scopePlaces = placesByScope[scope] ?? {};
@@ -557,111 +1050,42 @@ export function OrbitCanvas({
       : dragState.unitId
     : null;
   const heldWorld = dragState?.active ? dragState.world : null;
-  const keptKey = keptRects
-    ? keptRects
-        .map(
-          (r) =>
-            `${r.left.toFixed(1)},${r.top.toFixed(1)},${r.right.toFixed(1)},${r.bottom.toFixed(1)}`,
-        )
-        .join("|")
-    : "";
 
-  const cachedLaid = laidCacheRef.current;
-  let laid: OrbitLaidResult;
-  if (
-    cachedLaid &&
-    cachedLaid.world === world &&
-    cachedLaid.w === metrics.W &&
-    cachedLaid.h === metrics.H &&
-    cachedLaid.turn === metrics.turn &&
-    cachedLaid.small === metrics.small &&
-    cachedLaid.u === metrics.u &&
-    cachedLaid.k === metrics.k &&
-    cachedLaid.level === level &&
-    cachedLaid.clusterId === clusterId &&
-    cachedLaid.clusterPage === clusterPage &&
-    cachedLaid.layoutMode === layoutMode &&
-    cachedLaid.scopePlaces === scopePlaces &&
-    cachedLaid.scopeOrder === scopeOrder &&
-    cachedLaid.effFocusedUnitId === effFocusedUnitId &&
-    cachedLaid.effFocusedProjectId === effFocusedProjectId &&
-    cachedLaid.heldUnitId === heldUnitId &&
-    cachedLaid.heldWorldX === (heldWorld?.x ?? null) &&
-    cachedLaid.heldWorldY === (heldWorld?.y ?? null) &&
-    cachedLaid.excludedProjectId === excludedProjectId &&
-    cachedLaid.keptKey === keptKey
-  ) {
-    laid = cachedLaid.laid;
-  } else {
-    laid = computeOrbitLayout({
-      world,
-      metrics,
-      level,
-      clusterId,
-      clusterPage,
-      layoutMode,
-      places: scopePlaces,
-      order: scopeOrder,
-      focusedUnitId: effFocusedUnitId,
-      focusedProjectId: effFocusedProjectId,
-      heldUnitId,
-      heldWorld,
-      excludedProjectId,
-      kept: keptRects,
-    });
-    laidCacheRef.current = {
-      world,
-      w: metrics.W,
-      h: metrics.H,
-      turn: metrics.turn,
-      small: metrics.small,
-      u: metrics.u,
-      k: metrics.k,
-      level,
-      clusterId,
-      clusterPage,
-      layoutMode,
-      scopePlaces,
-      scopeOrder,
-      effFocusedUnitId,
-      effFocusedProjectId,
-      heldUnitId,
-      heldWorldX: heldWorld?.x ?? null,
-      heldWorldY: heldWorld?.y ?? null,
-      excludedProjectId,
-      keptKey,
-      laid,
-    };
-  }
+  const laid = computeOrbitLayout({
+    world,
+    metrics,
+    level,
+    clusterId,
+    clusterPage,
+    layoutMode,
+    places: scopePlaces,
+    order: scopeOrder,
+    focusedUnitId: effFocusedUnitId,
+    focusedProjectId: effFocusedProjectId,
+    heldUnitId,
+    heldWorld,
+    excludedProjectId,
+    kept: keptRects,
+  });
 
   // Notify parent whenever layout updates (for Arrow spatial navigation in OrbitView)
-  const onLaidChangeRef = useRef(onLaidChange);
-  onLaidChangeRef.current = onLaidChange;
+  const notifyLaidChange = useEffectEvent((nextLaid: OrbitLaidResult) => {
+    onLaidChange?.(nextLaid);
+  });
   useLayoutEffect(() => {
-    onLaidChangeRef.current?.(laid);
+    notifyLaidChange(laid);
   }, [laid]);
 
-  const isViewportResize =
-    prevViewportRef.current !== null &&
-    (Math.abs(prevViewportRef.current.w - metrics.W) >= 1 ||
-      Math.abs(prevViewportRef.current.h - metrics.H) >= 1 ||
-      prevViewportRef.current.turn !== metrics.turn);
-  prevViewportRef.current = { w: metrics.W, h: metrics.H, turn: metrics.turn };
+  // Immutable spring render snapshot (seeded from initial rest layout; stepped by rAF outside render)
+  const [springSnapshot, setSpringSnapshot] = useState<SpringRenderSnapshot>(() =>
+    buildRestSnapshot(currentViewportKey, laid, world, metrics),
+  );
 
-  // Initialize / snap camera frame spring first so activeFrame is available for fan geometry
-  if (!frameSpringRef.current || reducedMotion || dragState?.active || isViewportResize) {
-    frameSpringRef.current = {
-      cx: laid.frame.c[0],
-      cy: laid.frame.c[1],
-      z: laid.frame.z,
-      vcx: 0,
-      vcy: 0,
-      vz: 0,
-    };
-  }
-  const activeFrame: OrbitFrame = frameSpringRef.current
-    ? { c: [frameSpringRef.current.cx, frameSpringRef.current.cy], z: frameSpringRef.current.z }
-    : laid.frame;
+  const matchingSnapshot =
+    !reducedMotion && springSnapshot.viewportKey === currentViewportKey ? springSnapshot : null;
+
+  const activeFrame: OrbitFrame =
+    dragState?.active || matchingSnapshot === null ? laid.frame : matchingSnapshot.frame;
 
   const u = metrics.u;
   const baseDiscSize = 4.6 * u;
@@ -694,11 +1118,7 @@ export function OrbitCanvas({
   })();
 
   // Build target maps for spring interpolation (members, heads, +N buttons, action marks, overflow marks)
-  const targetMembers = new Map<
-    string,
-    { readonly x: number; readonly y: number; readonly s: number; readonly immediate: boolean }
-  >();
-  const memberSprings = memberSpringsRef.current;
+  const targetMembers = new Map<string, SpringTargetEntry>();
 
   for (const unit of laid.units) {
     const isDraggedUnit =
@@ -762,29 +1182,38 @@ export function OrbitCanvas({
     });
   }
 
-  // Pass 1: initialize/snap disc, head, and +N springs so animated disc sizes are ready for action fans
-  for (const [id, tgt] of targetMembers) {
-    const existing = memberSprings.get(id);
-    if (!existing || tgt.immediate || isViewportResize) {
-      memberSprings.set(id, { x: tgt.x, y: tgt.y, vx: 0, vy: 0, s: tgt.s, vs: 0 });
-    }
-  }
-
   const getAnimatedMember = (member: OrbitPlacedMember): {
     readonly x: number;
     readonly y: number;
     readonly size: number;
   } => {
-    const s = memberSprings.get(member.projectId);
+    const tgt = targetMembers.get(member.projectId);
+    if (tgt?.immediate || matchingSnapshot === null) {
+      return {
+        x: tgt?.x ?? member.screen[0],
+        y: tgt?.y ?? member.screen[1],
+        size: tgt?.s ?? member.size,
+      };
+    }
+    const s = matchingSnapshot.members.get(member.projectId);
     if (s) {
       return { x: s.x, y: s.y, size: s.s };
     }
-    return { x: member.screen[0], y: member.screen[1], size: member.size };
+    return {
+      x: tgt?.x ?? member.screen[0],
+      y: tgt?.y ?? member.screen[1],
+      size: tgt?.s ?? member.size,
+    };
   };
 
   const getAnimatedHead = (unit: OrbitPlacedUnit): OrbitScreenPoint | null => {
     if (!unit.headScreen) return null;
-    const s = memberSprings.get(`head:${unit.id}`);
+    const key = `head:${unit.id}`;
+    const tgt = targetMembers.get(key);
+    if (tgt?.immediate || matchingSnapshot === null) {
+      return tgt ? [tgt.x, tgt.y] : unit.headScreen;
+    }
+    const s = matchingSnapshot.members.get(key);
     return s ? [s.x, s.y] : unit.headScreen;
   };
 
@@ -792,9 +1221,16 @@ export function OrbitCanvas({
     unit: OrbitPlacedUnit,
   ): { readonly screen: OrbitScreenPoint; readonly size: number } | null => {
     if (!unit.plusScreen || unit.overflowCount <= 0) return null;
-    const s = memberSprings.get(`plus:${unit.id}`);
+    const key = `plus:${unit.id}`;
+    const tgt = targetMembers.get(key);
     const fallbackSize =
       unit.kind === "idle" ? 2.7 * u : 3.6 * u * (unit.dim < 1 ? OB_BACK : 1);
+    if (tgt?.immediate || matchingSnapshot === null) {
+      return tgt
+        ? { screen: [tgt.x, tgt.y], size: tgt.s }
+        : { screen: unit.plusScreen, size: fallbackSize };
+    }
+    const s = matchingSnapshot.members.get(key);
     return s
       ? { screen: [s.x, s.y], size: s.s }
       : { screen: unit.plusScreen, size: fallbackSize };
@@ -886,173 +1322,6 @@ export function OrbitCanvas({
     registerMemberActionTargets(floatingCarriedMember, false, true);
   }
 
-  // Pass 2: initialize/snap action & overflow springs and prune stale spring entries
-  for (const [id, tgt] of targetMembers) {
-    const existing = memberSprings.get(id);
-    if (!existing || tgt.immediate || isViewportResize) {
-      memberSprings.set(id, { x: tgt.x, y: tgt.y, vx: 0, vy: 0, s: tgt.s, vs: 0 });
-    }
-  }
-  for (const existingId of [...memberSprings.keys()]) {
-    if (!targetMembers.has(existingId)) {
-      memberSprings.delete(existingId);
-    }
-  }
-
-  // Determine whether springs need stepping or working thread dots need orbiting
-  const targetMembersRef = useRef(targetMembers);
-  targetMembersRef.current = targetMembers;
-  const targetFrameRef = useRef<OrbitFrame>(laid.frame);
-  targetFrameRef.current = laid.frame;
-
-  const hasWorkingDots =
-    laid.units.some((unit) => {
-      if (unit.kind === "idle") return false;
-      return unit.visibleMembers.some((member) => {
-        if (laid.solo && member.projectId !== laid.focusedProjectId) return false;
-        const p = world.projectsById.get(member.projectId);
-        return p !== undefined && p.workingCount > 0;
-      });
-    }) ||
-    (floatingCarriedMember !== null &&
-      (world.projectsById.get(floatingCarriedMember.projectId)?.workingCount ?? 0) > 0);
-
-  const needsSpringStep = (() => {
-    if (reducedMotion) return false;
-    const f = frameSpringRef.current;
-    if (
-      f &&
-      (Math.abs(f.cx - laid.frame.c[0]) > SPRING_EPS ||
-        Math.abs(f.cy - laid.frame.c[1]) > SPRING_EPS ||
-        Math.abs(f.z - laid.frame.z) > 0.002 ||
-        Math.abs(f.vcx) > SPRING_EPS ||
-        Math.abs(f.vcy) > SPRING_EPS ||
-        Math.abs(f.vz) > 0.002)
-    ) {
-      return true;
-    }
-    for (const [id, tgt] of targetMembers) {
-      const cur = memberSprings.get(id);
-      if (!cur) continue;
-      if (
-        Math.abs(cur.x - tgt.x) > SPRING_EPS ||
-        Math.abs(cur.y - tgt.y) > SPRING_EPS ||
-        Math.abs(cur.s - tgt.s) > SPRING_EPS ||
-        Math.abs(cur.vx) > SPRING_EPS ||
-        Math.abs(cur.vy) > SPRING_EPS ||
-        Math.abs(cur.vs) > SPRING_EPS
-      ) {
-        return true;
-      }
-    }
-    return false;
-  })();
-
-  const shouldRunRaf = needsSpringStep || (hasWorkingDots && !reducedMotion);
-
-  // Auto-sleeping rAF loop: steps springs and orbits working thread dots, stops completely at rest
-  useEffect(() => {
-    if (!shouldRunRaf) return;
-    let rafId = 0;
-    let lastTs = 0;
-    let hadActiveSpring = needsSpringStep;
-
-    const tick = (now: number) => {
-      const dtMs = lastTs > 0 ? Math.min(64, Math.max(1, now - lastTs)) : 16;
-      const dtSec = Math.min(0.034, dtMs / 1000);
-      lastTs = now;
-
-      let anySpringActive = false;
-
-      // 1. Step camera frame spring
-      const f = frameSpringRef.current;
-      const tf = targetFrameRef.current;
-      if (f) {
-        const rx = stepSpring(f.cx, f.vcx, tf.c[0], dtSec, SPRING);
-        const ry = stepSpring(f.cy, f.vcy, tf.c[1], dtSec, SPRING);
-        const rz = stepSpring(f.z, f.vz, tf.z, dtSec, SPRING);
-        f.cx = rx.value;
-        f.vcx = rx.velocity;
-        f.cy = ry.value;
-        f.vcy = ry.velocity;
-        f.z = rz.value;
-        f.vz = rz.velocity;
-        if (!rx.settled || !ry.settled || !rz.settled) {
-          anySpringActive = true;
-        }
-      }
-
-      // 2. Step member discs, cluster heads, +N buttons, action marks & overflow marks
-      const targets = targetMembersRef.current;
-      const springs = memberSpringsRef.current;
-      for (const [id, tgt] of targets) {
-        const s = springs.get(id);
-        if (!s) continue;
-        if (tgt.immediate) {
-          s.x = tgt.x;
-          s.y = tgt.y;
-          s.s = tgt.s;
-          s.vx = 0;
-          s.vy = 0;
-          s.vs = 0;
-          continue;
-        }
-        const rx = stepSpring(s.x, s.vx, tgt.x, dtSec, SPRING);
-        const ry = stepSpring(s.y, s.vy, tgt.y, dtSec, SPRING);
-        const rs = stepSpring(s.s, s.vs, tgt.s, dtSec, SPRING);
-        s.x = rx.value;
-        s.vx = rx.velocity;
-        s.y = ry.value;
-        s.vy = ry.velocity;
-        s.s = rs.value;
-        s.vs = rs.velocity;
-        if (!rx.settled || !ry.settled || !rs.settled) {
-          anySpringActive = true;
-        }
-      }
-
-      // 3. Advance orbiting working thread dots & hit wrappers via direct DOM updates (zero React re-renders)
-      const dots = dotEntriesRef.current;
-      if (dots.length > 0 && !reducedMotion) {
-        orbitElapsedRef.current += dtMs * 0.33;
-        const elapsed = orbitElapsedRef.current;
-        for (const dot of dots) {
-          const live = springs.get(dot.projectId);
-          const cx = live ? live.x : dot.centerX;
-          const cy = live ? live.y : dot.centerY;
-          const angle = dot.phase + elapsed * dot.speed;
-          const dx = cx + dot.orbitRadius * Math.cos(angle);
-          const dy = cy + dot.orbitRadius * Math.sin(angle);
-          const el = dotElRefs.current.get(dot.key);
-          if (el) {
-            el.setAttribute("cx", dx.toFixed(1));
-            el.setAttribute("cy", dy.toFixed(1));
-          }
-          const hitEl = dotHitRefs.current.get(dot.key);
-          if (hitEl) {
-            hitEl.style.transform = `translate3d(${dx.toFixed(1)}px, ${dy.toFixed(1)}px, 0)`;
-          }
-        }
-      }
-
-      if (anySpringActive || hadActiveSpring) {
-        hadActiveSpring = anySpringActive;
-        setSpringTick((n) => (n + 1) % 100000);
-      }
-
-      if (anySpringActive || (dots.length > 0 && !reducedMotion)) {
-        rafId = window.requestAnimationFrame(tick);
-      }
-    };
-
-    rafId = window.requestAnimationFrame(tick);
-    return () => {
-      if (rafId !== 0) {
-        window.cancelAnimationFrame(rafId);
-      }
-    };
-  }, [shouldRunRaf, reducedMotion]);
-
   // Helper: snapshot all currently placed unplaced units before Free-mode mutations so untouched projects stay put
   const snapshotUnplacedUnits = (
     baseLaid: OrbitLaidResult,
@@ -1073,10 +1342,6 @@ export function OrbitCanvas({
       snapshotPlaces(scope, entries);
     }
   };
-
-  // Global window pointer listeners while a grab session is active (prevents lost drags outside canvas)
-  const latestMoveHandlerRef = useRef<(event: globalThis.PointerEvent) => void>(() => {});
-  const latestEndHandlerRef = useRef<(event: globalThis.PointerEvent) => void>(() => {});
 
   const handleCarryMove = (clientX: number, clientY: number, pointerId: number) => {
     const grab = grabRef.current;
@@ -1149,8 +1414,19 @@ export function OrbitCanvas({
 
     if (!grab.active) return;
 
-    swallowUntilRef.current = performance.now() + 400;
-    const drag = dragStateRef.current;
+    swallowClicksRef.current = true;
+    if (swallowTimerRef.current !== null) {
+      window.clearTimeout(swallowTimerRef.current);
+    }
+    swallowTimerRef.current = window.setTimeout(() => {
+      swallowTimerRef.current = null;
+      swallowClicksRef.current = false;
+    }, 400);
+
+    const drag = dragState;
+    if (simRef.current) {
+      setSpringSnapshot(snapshotAndSyncSim(simRef.current));
+    }
     setDragState(null);
 
     if (cancelled || !drag) return;
@@ -1343,31 +1619,26 @@ export function OrbitCanvas({
     setPlace(scope, drag.unitId, unscaledWorld);
   };
 
-  latestMoveHandlerRef.current = (event) => {
-    handleCarryMove(event.clientX, event.clientY, event.pointerId);
-  };
-  latestEndHandlerRef.current = (event) => {
-    handleCarryEnd(event.pointerId, event.type === "pointercancel");
-  };
+  // Global window pointer listeners while a grab session is active (prevents lost drags outside canvas)
+  const onWindowPointerMove = useEffectEvent((event: globalThis.PointerEvent) => {
+    if (grabRef.current) {
+      handleCarryMove(event.clientX, event.clientY, event.pointerId);
+    }
+  });
+  const onWindowPointerEnd = useEffectEvent((event: globalThis.PointerEvent) => {
+    if (grabRef.current) {
+      handleCarryEnd(event.pointerId, event.type === "pointercancel");
+    }
+  });
 
   useEffect(() => {
-    const onMove = (event: globalThis.PointerEvent) => {
-      if (grabRef.current) {
-        latestMoveHandlerRef.current(event);
-      }
-    };
-    const onUp = (event: globalThis.PointerEvent) => {
-      if (grabRef.current) {
-        latestEndHandlerRef.current(event);
-      }
-    };
-    window.addEventListener("pointermove", onMove);
-    window.addEventListener("pointerup", onUp);
-    window.addEventListener("pointercancel", onUp);
+    window.addEventListener("pointermove", onWindowPointerMove);
+    window.addEventListener("pointerup", onWindowPointerEnd);
+    window.addEventListener("pointercancel", onWindowPointerEnd);
     return () => {
-      window.removeEventListener("pointermove", onMove);
-      window.removeEventListener("pointerup", onUp);
-      window.removeEventListener("pointercancel", onUp);
+      window.removeEventListener("pointermove", onWindowPointerMove);
+      window.removeEventListener("pointerup", onWindowPointerEnd);
+      window.removeEventListener("pointercancel", onWindowPointerEnd);
     };
   }, []);
 
@@ -1424,7 +1695,7 @@ export function OrbitCanvas({
     };
   };
 
-  const isClickSwallowed = (): boolean => performance.now() < swallowUntilRef.current;
+  const isClickSwallowed = (): boolean => swallowClicksRef.current;
 
   // Background click: calm/unfocus (or focus nearest project within 4u matching mockup OB_BESIDE)
   const handleCanvasBackgroundClick = (event: ReactMouseEvent<HTMLDivElement>) => {
@@ -1686,7 +1957,61 @@ export function OrbitCanvas({
   if (floatingCarriedMember) {
     collectMemberRingsAndDots(floatingCarriedMember.projectId, floatingCarriedMember, false, false);
   }
-  dotEntriesRef.current = nextDotEntries;
+
+  const isDragActive = dragState?.active === true;
+
+  // Sync physics simulation ref with render targets and drive auto-sleeping rAF outside render
+  useLayoutEffect(() => {
+    let sim = simRef.current;
+    if (!sim) {
+      sim = createInitialSimState(
+        currentViewportKey,
+        laid.frame,
+        targetMembers,
+        nextDotEntries,
+        reducedMotion,
+      );
+      simRef.current = sim;
+    } else {
+      syncSimState(sim, {
+        viewportKey: currentViewportKey,
+        targetFrame: laid.frame,
+        targetMembers,
+        dots: nextDotEntries,
+        reducedMotion,
+        isDragActive,
+      });
+    }
+
+    stepOrStartSim(sim, currentViewportKey, dotElRefs.current, dotHitRefs.current, setSpringSnapshot);
+  }, [
+    laid.frame,
+    targetMembers,
+    nextDotEntries,
+    currentViewportKey,
+    reducedMotion,
+    isDragActive,
+    dotElRefs,
+    dotHitRefs,
+  ]);
+
+  // Clear pending timers and active rAF on unmount
+  const cleanupOnUnmount = useEffectEvent(() => {
+    cancelHoverTimers();
+    if (swallowTimerRef.current !== null) {
+      window.clearTimeout(swallowTimerRef.current);
+      swallowTimerRef.current = null;
+    }
+    if (simRef.current) {
+      stopSimLoop(simRef.current);
+    }
+  });
+
+  useEffect(() => {
+    return () => {
+      cleanupOnUnmount();
+    };
+  }, []);
 
   // Open picker anchored at a DOM trigger rect
   const openPickerAt = (
@@ -1821,7 +2146,12 @@ export function OrbitCanvas({
     const hasSelectedMarkInFan =
       selectedActionId !== null && fan.marks.some((m) => m.action.id === selectedActionId);
 
-    const sprungOvf = memberSprings.get(`ovf:${project.id}`);
+    const ovfKey = `ovf:${project.id}`;
+    const ovfTgt = targetMembers.get(ovfKey);
+    const sprungOvf =
+      ovfTgt?.immediate || matchingSnapshot === null
+        ? ovfTgt
+        : (matchingSnapshot.members.get(ovfKey) ?? ovfTgt);
     const ovfDx = sprungOvf ? sprungOvf.x : (overflowSlot?.offset[0] ?? 0);
     const ovfDy = sprungOvf ? sprungOvf.y : (overflowSlot?.offset[1] ?? 0);
     const ovfSize = sprungOvf ? sprungOvf.s : (overflowSlot?.size ?? 28);
@@ -1941,7 +2271,12 @@ export function OrbitCanvas({
           const isHoveredMark = hoveredActionId === mark.action.id && !dragState?.active;
           const showPill = isFocusedMember || isHoveredMark;
 
-          const sprungAct = memberSprings.get(`act:${mark.action.id}`);
+          const actKey = `act:${mark.action.id}`;
+          const actTgt = targetMembers.get(actKey);
+          const sprungAct =
+            actTgt?.immediate || matchingSnapshot === null
+              ? actTgt
+              : (matchingSnapshot.members.get(actKey) ?? actTgt);
           const actDx = sprungAct ? sprungAct.x : mark.offset[0];
           const actDy = sprungAct ? sprungAct.y : mark.offset[1];
           const actSize = sprungAct ? sprungAct.s : mark.size;
@@ -2283,31 +2618,52 @@ export function OrbitCanvas({
                 if (!sprungHead) return null;
 
                 const screenR = unit.orbitRadius * u * activeFrame.z;
-                const stops: Array<{ readonly screen: OrbitScreenPoint; readonly gap: number }> = [
-                  { screen: sprungHead, gap: 1.3 * u },
-                ];
+                const stops: Array<{
+                  readonly id: string;
+                  readonly screen: OrbitScreenPoint;
+                  readonly gap: number;
+                }> = [{ id: "head", screen: sprungHead, gap: 1.3 * u }];
                 for (const member of unit.visibleMembers) {
                   const anim = getAnimatedMember(member);
                   const outer = memberOuterRadiusMap.get(member.projectId) ?? anim.size / 2;
-                  stops.push({ screen: [anim.x, anim.y], gap: outer + 1.5 * u });
+                  stops.push({
+                    id: member.projectId,
+                    screen: [anim.x, anim.y],
+                    gap: outer + 1.5 * u,
+                  });
                 }
                 const sprungPlus = getAnimatedPlus(unit);
                 if (sprungPlus) {
                   stops.push({
+                    id: "plus",
                     screen: sprungPlus.screen,
                     gap: sprungPlus.size / 2 + 1.2 * u,
                   });
                 }
 
-                const segPaths = buildClusterArcSegments(activeFrame.c, screenR, stops);
+                const arcSegments: Array<{ readonly key: string; readonly d: string }> = [];
+                for (let i = 0; i < stops.length - 1; i += 1) {
+                  const fromStop = stops[i]!;
+                  const toStop = stops[i + 1]!;
+                  const [segPath] = buildClusterArcSegments(activeFrame.c, screenR, [
+                    fromStop,
+                    toStop,
+                  ]);
+                  if (segPath) {
+                    arcSegments.push({
+                      key: `arc:${unit.id}:${fromStop.id}->${toStop.id}`,
+                      d: segPath,
+                    });
+                  }
+                }
                 const arcOpacity = 0.5 * getUnitEffectiveDim(unit);
                 return (
                   <g key={`arc:${unit.id}`}>
-                    {segPaths.map((d, idx) => (
+                    {arcSegments.map((seg) => (
                       <path
-                        key={`arc:${unit.id}:${idx}`}
+                        key={seg.key}
                         className="ob-arc"
-                        d={d}
+                        d={seg.d}
                         strokeOpacity={arcOpacity.toFixed(3)}
                       />
                     ))}
@@ -2368,10 +2724,14 @@ export function OrbitCanvas({
               key={ring.key}
               className={cn("ob-dial-group", ring.isMuted && "is-muted")}
             >
-              {ring.arcs.map((arc, idx) =>
-                arc.isFullCircle ? (
+              {ring.arcs.map((arc) => {
+                const arcKey =
+                  arc.checkIds.length > 0
+                    ? `${ring.key}:${arc.tone}:${arc.checkIds[0]}`
+                    : `${ring.key}:${arc.tone}:empty`;
+                return arc.isFullCircle ? (
                   <circle
-                    key={`${ring.key}:${idx}`}
+                    key={arcKey}
                     className={cn("ob-dial-seg", `sg-${arc.tone}`)}
                     cx={ring.x.toFixed(1)}
                     cy={ring.y.toFixed(1)}
@@ -2380,13 +2740,13 @@ export function OrbitCanvas({
                   />
                 ) : (
                   <path
-                    key={`${ring.key}:${idx}`}
+                    key={arcKey}
                     className={cn("ob-dial-seg", `sg-${arc.tone}`)}
                     d={arc.d}
                     strokeWidth={ring.width.toFixed(1)}
                   />
-                ),
-              )}
+                );
+              })}
             </g>
           ))}
         </g>
@@ -2394,10 +2754,8 @@ export function OrbitCanvas({
         {/* 5. Orbiting working thread dots */}
         <g data-orbit-dots="">
           {nextDotEntries.map((dot) => {
-            const elapsed = reducedMotion ? 0 : orbitElapsedRef.current;
-            const angle = dot.phase + elapsed * dot.speed;
-            const cx = dot.centerX + dot.orbitRadius * Math.cos(angle);
-            const cy = dot.centerY + dot.orbitRadius * Math.sin(angle);
+            const cx = dot.centerX + dot.orbitRadius * Math.cos(dot.phase);
+            const cy = dot.centerY + dot.orbitRadius * Math.sin(dot.phase);
             const isHovered = hoveredDotKey === dot.key && !dragState?.active;
             const toneClass = dot.thread.actionId
               ? "dt-amber"
@@ -2487,10 +2845,8 @@ export function OrbitCanvas({
         {/* Interactive Orbiting Working Thread Dot Hit Targets */}
         {!dragState?.active
           ? nextDotEntries.map((dot) => {
-              const elapsed = reducedMotion ? 0 : orbitElapsedRef.current;
-              const angle = dot.phase + elapsed * dot.speed;
-              const cx = dot.centerX + dot.orbitRadius * Math.cos(angle);
-              const cy = dot.centerY + dot.orbitRadius * Math.sin(angle);
+              const cx = dot.centerX + dot.orbitRadius * Math.cos(dot.phase);
+              const cy = dot.centerY + dot.orbitRadius * Math.sin(dot.phase);
               const isHovered = hoveredDotKey === dot.key;
               const statusText = dot.thread.actionId
                 ? "Waits on you"

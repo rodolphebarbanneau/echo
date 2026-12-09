@@ -88,6 +88,13 @@ import {
   DialogPanel,
   DialogPopup,
   DialogTitle,
+  Empty,
+  EmptyContent,
+  EmptyDescription,
+  EmptyHeader,
+  EmptyMedia,
+  EmptyTitle,
+  InlineButton,
   Input,
   Label,
   Menu,
@@ -155,6 +162,10 @@ const DRAG_DROP_ANIMATION: DropAnimation = {
   easing: FLIP_EASING,
 };
 
+function readDragTimestamp(): number {
+  return performance.now();
+}
+
 function BoardTabRenameInput({
   board,
   onCommit,
@@ -184,7 +195,7 @@ function BoardTabRenameInput({
   return (
     <div
       data-board-rename-input=""
-      className="inline-flex h-7 items-center gap-1.5 rounded-lg border border-input bg-background px-2 text-xs font-medium text-foreground shadow-xs transition-[border-color,box-shadow] focus-within:border-ring focus-within:ring-2 focus-within:ring-ring/25"
+      className="inline-flex h-7 items-center gap-1.5 rounded-md border border-input bg-background not-dark:bg-clip-padding px-2 text-xs font-medium text-foreground shadow-xs/5 ring-ring/24 transition-shadow has-focus-visible:border-ring has-focus-visible:shadow-none has-focus-visible:ring-[3px] has-focus-visible:ring-inset dark:bg-input/32"
     >
       <PencilIcon aria-hidden="true" className="size-3 shrink-0 text-muted-foreground" />
       <span className="relative inline-flex items-center">
@@ -194,11 +205,12 @@ function BoardTabRenameInput({
         >
           {draft || board.title || " "}
         </span>
-        <input
+        <Input
+          unstyled
+          size="compact"
           type="text"
-          size={1}
           aria-label={`Rename board ${board.title}`}
-          className="absolute inset-0 w-full min-w-0 bg-transparent px-0.5 text-xs font-medium text-foreground outline-none disabled:opacity-50"
+          className="absolute inset-0 inline-flex w-full [&_input]:!h-full [&_input]:!px-0.5 [&_input]:text-xs [&_input]:font-medium [&_input]:!leading-normal"
           value={draft}
           maxLength={32}
           disabled={submitting}
@@ -301,24 +313,28 @@ function BoardViewInner({
   const gridRef = useRef<HTMLDivElement | null>(null);
   const lastDragSwapAtRef = useRef<number>(0);
   const tileElementsRef = useRef<Map<BoardWidgetId, HTMLElement>>(new Map());
-  const prevTileRectsRef = useRef<
-    Map<BoardWidgetId, { readonly left: number; readonly top: number }>
-  >(new Map());
+  const flipStateRef = useRef<{
+    layoutKey: string;
+    rects: Map<BoardWidgetId, { readonly left: number; readonly top: number }>;
+  }>({ layoutKey: "", rects: new Map() });
   const flipCleanupTimersRef = useRef<Map<BoardWidgetId, number>>(new Map());
 
-  useEffect(() => {
-    if (!embeddedInOrbit) return;
-    if (pendingAddWidget && consumeAddWidget()) {
-      setAddWidgetOpen(true);
-    }
-  }, [embeddedInOrbit, pendingAddWidget, consumeAddWidget]);
+  const isNewBoardOpen = newBoardOpen || (embeddedInOrbit && pendingNewBoard);
+  const isAddWidgetOpen = addWidgetOpen || (embeddedInOrbit && pendingAddWidget);
 
-  useEffect(() => {
-    if (!embeddedInOrbit) return;
-    if (pendingNewBoard && consumeNewBoard()) {
-      setNewBoardOpen(true);
+  const setNewBoardDialogOpen = (open: boolean) => {
+    if (!open && embeddedInOrbit) {
+      consumeNewBoard();
     }
-  }, [embeddedInOrbit, pendingNewBoard, consumeNewBoard]);
+    setNewBoardOpen(open);
+  };
+
+  const setAddWidgetDialogOpen = (open: boolean) => {
+    if (!open && embeddedInOrbit) {
+      consumeAddWidget();
+    }
+    setAddWidgetOpen(open);
+  };
 
   const sensors = useSensors(
     useSensor(PointerSensor, { activationConstraint: { distance: 6 } }),
@@ -376,18 +392,24 @@ function BoardViewInner({
 
   useLayoutEffect(() => {
     const timers = flipCleanupTimersRef.current;
-    if (!editing) {
+    const tileElements = tileElementsRef.current;
+    const flipState = flipStateRef.current;
+    if (!editing || !flipLayoutKey) {
       for (const timerId of timers.values()) {
         window.clearTimeout(timerId);
       }
       timers.clear();
-      for (const el of tileElementsRef.current.values()) {
+      for (const el of tileElements.values()) {
         el.style.transition = "";
         el.style.transform = "";
       }
-      prevTileRectsRef.current.clear();
+      flipState.rects.clear();
+      flipState.layoutKey = "";
       return;
     }
+
+    const layoutChanged = flipState.layoutKey !== flipLayoutKey;
+    flipState.layoutKey = flipLayoutKey;
 
     const gridEl = gridRef.current;
     if (!gridEl) return;
@@ -398,7 +420,7 @@ function BoardViewInner({
       BoardWidgetId,
       { readonly left: number; readonly top: number }
     >();
-    for (const [id, el] of tileElementsRef.current) {
+    for (const [id, el] of tileElements) {
       if (timers.has(id)) {
         const rect = el.getBoundingClientRect();
         midFlightRects.set(id, {
@@ -409,7 +431,7 @@ function BoardViewInner({
     }
 
     // Clear in-flight transforms so we measure exact target CSS Grid rects
-    for (const [id, el] of tileElementsRef.current) {
+    for (const [id, el] of tileElements) {
       const timerId = timers.get(id);
       if (timerId !== undefined) {
         window.clearTimeout(timerId);
@@ -420,7 +442,7 @@ function BoardViewInner({
     }
 
     const nextRects = new Map<BoardWidgetId, { readonly left: number; readonly top: number }>();
-    for (const [id, el] of tileElementsRef.current) {
+    for (const [id, el] of tileElements) {
       const rect = el.getBoundingClientRect();
       nextRects.set(id, {
         left: rect.left - gridRect.left,
@@ -433,11 +455,11 @@ function BoardViewInner({
       typeof window.matchMedia === "function" &&
       window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 
-    if (!reducedMotion && prevTileRectsRef.current.size > 0) {
+    if (layoutChanged && !reducedMotion && flipState.rects.size > 0) {
       const moved: Array<{ readonly id: BoardWidgetId; readonly el: HTMLElement }> = [];
-      for (const [id, el] of tileElementsRef.current) {
+      for (const [id, el] of tileElements) {
         if (id === activeDragId) continue;
-        const prev = midFlightRects.get(id) ?? prevTileRectsRef.current.get(id);
+        const prev = midFlightRects.get(id) ?? flipState.rects.get(id);
         const next = nextRects.get(id);
         if (!prev || !next) continue;
         const dx = prev.left - next.left;
@@ -464,8 +486,8 @@ function BoardViewInner({
       }
     }
 
-    prevTileRectsRef.current = nextRects;
-  }, [editing, flipLayoutKey, activeDragId]);
+    flipState.rects = nextRects;
+  }, [editing, flipLayoutKey, activeDragId, tileElementsRef, flipStateRef]);
 
   // Escape exits edit mode when no modal, drag, resize, or text field is active
   useEffect(() => {
@@ -485,6 +507,10 @@ function BoardViewInner({
   const navigateToBoard = (slug: string | null) => {
     setEditing(false);
     setSelectedTileId(null);
+    if (embeddedInOrbit) {
+      consumeAddWidget();
+      consumeNewBoard();
+    }
     if (embeddedInOrbit && onSelectBoardSlug) {
       onSelectBoardSlug(slug);
       return;
@@ -529,7 +555,7 @@ function BoardViewInner({
     const overId = String(event.over.id) as BoardWidgetId;
     if (activeId === overId) return;
 
-    const now = performance.now();
+    const now = readDragTimestamp();
     if (now - lastDragSwapAtRef.current < DRAG_SWAP_COOLDOWN_MS) return;
 
     setDragOrder((prev) => {
@@ -647,7 +673,7 @@ function BoardViewInner({
       });
       if (result) {
         setGalleryBuildPrompt("");
-        setAddWidgetOpen(false);
+        setAddWidgetDialogOpen(false);
       }
     } finally {
       setBuildingWidget(false);
@@ -708,7 +734,7 @@ function BoardViewInner({
         title,
       });
       setNewBoardTitle("");
-      setNewBoardOpen(false);
+      setNewBoardDialogOpen(false);
       toastManager.add({ title: `Board "${created.title}" created`, type: "success" });
       navigateToBoard(created.slug);
     } catch (err) {
@@ -782,7 +808,7 @@ function BoardViewInner({
           type: "success",
         });
       }
-      setAddWidgetOpen(false);
+      setAddWidgetDialogOpen(false);
     } catch (err) {
       toastManager.add({
         title: "Could not add widget",
@@ -834,19 +860,20 @@ function BoardViewInner({
 
     if (widget.status === "needs_approval") {
       return (
-        <div className="space-y-2.5 rounded-xl border border-dashed border-warning/45 bg-warning/5 p-3.5 text-xs">
-          <div className="flex items-start gap-2 text-warning-foreground">
-            <ShieldAlertIcon className="mt-0.5 size-3.5 shrink-0" />
-            <p className="leading-snug">
-              Capabilities require your approval before this widget can run.
-            </p>
-          </div>
-          {openStudio ? (
-            <Button size="xs" variant="outline" onClick={openStudio}>
-              Review in Studio
-            </Button>
-          ) : null}
-        </div>
+        <Alert variant="warning" size="compact">
+          <ShieldAlertIcon className="size-3.5" />
+          <AlertTitle>Capabilities require approval</AlertTitle>
+          <AlertDescription>
+            <p>Capabilities require your approval before this widget can run.</p>
+            {openStudio ? (
+              <div>
+                <Button size="xs" variant="outline" onClick={openStudio}>
+                  Review in Studio
+                </Button>
+              </div>
+            ) : null}
+          </AlertDescription>
+        </Alert>
       );
     }
 
@@ -873,27 +900,26 @@ function BoardViewInner({
 
     if (snap?.error || widget.status === "invalid") {
       return (
-        <div className="space-y-2.5 rounded-xl border border-dashed border-destructive/45 bg-destructive/5 p-3.5 text-xs">
-          <div className="flex items-start gap-2 text-destructive-foreground">
-            <AlertTriangleIcon className="mt-0.5 size-3.5 shrink-0" />
-            <p className="leading-snug">
-              {snap?.error ?? "Widget manifest or bundle is invalid."}
-            </p>
-          </div>
-          <div className="flex items-center gap-1.5">
-            {refreshCustom ? (
-              <Button size="xs" variant="outline" onClick={refreshCustom}>
-                <RefreshCwIcon className="size-3" />
-                <span>Retry</span>
-              </Button>
-            ) : null}
-            {openStudio ? (
-              <Button size="xs" variant="ghost" onClick={openStudio}>
-                Edit in Studio
-              </Button>
-            ) : null}
-          </div>
-        </div>
+        <Alert variant="error" size="compact">
+          <AlertTriangleIcon className="size-3.5" />
+          <AlertTitle>Widget error</AlertTitle>
+          <AlertDescription>
+            <p>{snap?.error ?? "Widget manifest or bundle is invalid."}</p>
+            <div className="flex items-center gap-1.5">
+              {refreshCustom ? (
+                <Button size="xs" variant="outline" onClick={refreshCustom}>
+                  <RefreshCwIcon className="size-3" />
+                  <span>Retry</span>
+                </Button>
+              ) : null}
+              {openStudio ? (
+                <Button size="xs" variant="ghost" onClick={openStudio}>
+                  Edit in Studio
+                </Button>
+              ) : null}
+            </div>
+          </AlertDescription>
+        </Alert>
       );
     }
 
@@ -1128,13 +1154,19 @@ function BoardViewInner({
         scrollFade={!embeddedInOrbit}
         focusRing={false}
         viewportTabIndex={-1}
-        className={cn("min-h-0 flex-1", !embeddedInOrbit && "topbar-scroll-fade")}
+        className="min-h-0 flex-1"
       >
         <div
           className={cn(
-            "mx-auto max-w-[1280px] px-6 @container/board sm:px-10",
+            "mx-auto max-w-[1280px] @container/board",
             embeddedInOrbit ? "pb-36" : "pb-20",
-            embeddedInOrbit ? (editing ? "pt-6" : "pt-5") : editing ? "pt-10" : "pt-8",
+            editing
+              ? embeddedInOrbit
+                ? "px-7 pt-9 sm:px-10"
+                : "px-7 pt-10 sm:px-10"
+              : embeddedInOrbit
+                ? "px-6 pt-5 sm:px-10"
+                : "px-6 pt-8 sm:px-10",
           )}
         >
           {activeBoard ? (
@@ -1166,18 +1198,24 @@ function BoardViewInner({
                 </section>
               </div>
             ) : visibleBoardWidgets.length === 0 && !editing ? (
-              <div className="mt-4 flex flex-col items-start gap-2 rounded-xl border border-dashed border-input p-8">
-                <LayoutGridIcon className="size-5 text-muted-foreground" />
-                <h2 className="text-sm font-medium text-foreground">This board is empty</h2>
-                <p className="max-w-md text-xs text-muted-foreground">
-                  Add built-in status widgets or create and import custom widgets to arrange this
-                  board.
-                </p>
-                <Button className="mt-2" size="sm" onClick={() => setAddWidgetOpen(true)}>
-                  <PlusIcon className="size-3.5" />
-                  <span>Add a widget</span>
-                </Button>
-              </div>
+              <Empty size="compact" className="mt-4">
+                <EmptyHeader>
+                  <EmptyMedia variant="icon">
+                    <LayoutGridIcon />
+                  </EmptyMedia>
+                  <EmptyTitle>This board is empty</EmptyTitle>
+                  <EmptyDescription>
+                    Add built-in status widgets or create and import custom widgets to arrange this
+                    board.
+                  </EmptyDescription>
+                </EmptyHeader>
+                <EmptyContent>
+                  <Button size="sm" onClick={() => setAddWidgetOpen(true)}>
+                    <PlusIcon className="size-3.5" />
+                    <span>Add a widget</span>
+                  </Button>
+                </EmptyContent>
+              </Empty>
             ) : (
               <>
                 {visibleBoardWidgets.length > 0 ? (
@@ -1290,7 +1328,9 @@ function BoardViewInner({
                         const draggedSlug = draggedBuiltin
                           ? (draggedWidget.slug as BuiltinWidgetSlug)
                           : null;
-                        const draggedBare = draggedSlug === "brief";
+                        const draggedBare = Boolean(
+                          draggedSlug && BUILTIN_WIDGET_META[draggedSlug]?.bare,
+                        );
                         const draggedHeader = draggedSlug
                           ? getBuiltinWidgetHeaderCount(
                               draggedSlug,
@@ -1347,14 +1387,14 @@ function BoardViewInner({
                     </DragOverlay>
                   </DndContext>
                 ) : (
-                  <div className="mt-4 flex flex-col items-start gap-2 rounded-xl border border-dashed border-input p-6">
-                    <p className="text-sm font-medium text-foreground">
-                      All widgets on this board are currently hidden
-                    </p>
-                    <p className="text-xs text-muted-foreground">
-                      Restore hidden widgets below or add new ones from the gallery.
-                    </p>
-                  </div>
+                  <Empty size="compact" className="mt-4">
+                    <EmptyHeader>
+                      <EmptyTitle>All widgets on this board are currently hidden</EmptyTitle>
+                      <EmptyDescription>
+                        Restore hidden widgets below or add new ones from the gallery.
+                      </EmptyDescription>
+                    </EmptyHeader>
+                  </Empty>
                 )}
 
                 {/* Hidden on this board recovery tray (Edit mode only) */}
@@ -1409,7 +1449,7 @@ function BoardViewInner({
       </ScrollArea>
 
       {/* New board dialog */}
-      <Dialog open={newBoardOpen} onOpenChange={setNewBoardOpen}>
+      <Dialog open={isNewBoardOpen} onOpenChange={setNewBoardDialogOpen}>
         <DialogPopup className="max-w-md">
           <DialogHeader>
             <DialogTitle>New board</DialogTitle>
@@ -1419,12 +1459,7 @@ function BoardViewInner({
           </DialogHeader>
           <DialogPanel>
             <div className="space-y-1.5">
-              <Label
-                htmlFor="echo-new-board-title"
-                className="text-xs font-medium text-muted-foreground"
-              >
-                Board title
-              </Label>
+              <Label htmlFor="echo-new-board-title">Board title</Label>
               <Input
                 id="echo-new-board-title"
                 autoFocus
@@ -1474,9 +1509,9 @@ function BoardViewInner({
 
       {/* Widget Gallery dialog */}
       <Dialog
-        open={addWidgetOpen}
+        open={isAddWidgetOpen}
         onOpenChange={(open) => {
-          setAddWidgetOpen(open);
+          setAddWidgetDialogOpen(open);
           if (!open) {
             setGallerySearch("");
             setGalleryFilter("all");
@@ -1520,7 +1555,7 @@ function BoardViewInner({
                 </div>
                 <Button
                   type="submit"
-                  size="sm"
+                  size="compact"
                   disabled={!galleryBuildPrompt.trim() || buildingWidget}
                 >
                   {buildingWidget ? (
@@ -1528,7 +1563,7 @@ function BoardViewInner({
                   ) : (
                     <SparklesIcon className="size-3.5" />
                   )}
-                  <span>{buildingWidget ? "Starting..." : "Build it"}</span>
+                  <span>{buildingWidget ? "Starting…" : "Build it"}</span>
                 </Button>
               </form>
             </section>
@@ -1541,7 +1576,7 @@ function BoardViewInner({
                 />
                 <Input
                   size="compact"
-                  placeholder="Find a widget..."
+                  placeholder="Find a widget…"
                   aria-label="Find a widget"
                   className="w-full [&_input]:pl-8"
                   value={gallerySearch}
@@ -1557,13 +1592,13 @@ function BoardViewInner({
                   if (next) setGalleryFilter(next);
                 }}
               >
-                <Toggle value="all" className="px-2.5 text-xs">
+                <Toggle value="all" variant="segmented" size="segmented">
                   All
                 </Toggle>
-                <Toggle value="builtin" className="px-2.5 text-xs">
+                <Toggle value="builtin" variant="segmented" size="segmented">
                   Built-in ({allBuiltinGalleryWidgets.length})
                 </Toggle>
-                <Toggle value="custom" className="px-2.5 text-xs">
+                <Toggle value="custom" variant="segmented" size="segmented">
                   Built for you ({allCustomGalleryWidgets.length})
                 </Toggle>
               </ToggleGroup>
@@ -1675,7 +1710,7 @@ function BoardViewInner({
                                 {isBuilding ? (
                                   <Badge variant="info" size="sm">
                                     <Spinner size="xs" />
-                                    <span>Building...</span>
+                                    <span>Building…</span>
                                   </Badge>
                                 ) : (
                                   <Badge variant="outline" size="sm">
@@ -1699,7 +1734,7 @@ function BoardViewInner({
                                   size="xs"
                                   variant="outline"
                                   onClick={() => {
-                                    setAddWidgetOpen(false);
+                                    setAddWidgetDialogOpen(false);
                                     void navigate({
                                       to: "/settings/widgets/$slug",
                                       params: { slug: w.slug },
@@ -1712,11 +1747,11 @@ function BoardViewInner({
                               </>
                             ) : (
                               <>
-                                <button
-                                  type="button"
-                                  className="inline-flex cursor-pointer items-center gap-1 text-xs font-medium text-muted-foreground transition-colors hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+                                <InlineButton
+                                  tone="muted"
+                                  className="gap-1 text-xs"
                                   onClick={() => {
-                                    setAddWidgetOpen(false);
+                                    setAddWidgetDialogOpen(false);
                                     void navigate({
                                       to: "/settings/widgets/$slug",
                                       params: { slug: w.slug },
@@ -1725,7 +1760,7 @@ function BoardViewInner({
                                 >
                                   <span>Edit</span>
                                   <ArrowUpRightIcon className="size-3" />
-                                </button>
+                                </InlineButton>
 
                                 {isPlacedVisible ? (
                                   <span className="inline-flex items-center gap-1 text-xs font-medium text-success-foreground">
@@ -1760,7 +1795,7 @@ function BoardViewInner({
               size="sm"
               className="sm:mr-auto"
               onClick={() => {
-                setAddWidgetOpen(false);
+                setAddWidgetDialogOpen(false);
                 void navigate({ to: "/settings/widgets" });
               }}
             >
@@ -1771,14 +1806,14 @@ function BoardViewInner({
               variant="outline"
               size="sm"
               onClick={() => {
-                setAddWidgetOpen(false);
+                setAddWidgetDialogOpen(false);
                 setImportOpen(true);
               }}
             >
               <UploadIcon className="size-3.5" />
               <span>Import</span>
             </Button>
-            <DialogClose render={<Button variant="outline">Close</Button>} />
+            <DialogClose render={<Button variant="outline" size="sm">Close</Button>} />
           </DialogFooter>
         </DialogPopup>
       </Dialog>
@@ -1895,7 +1930,7 @@ function SortableWidgetTile({
               variant="ghost-muted"
               size="icon-xs"
               aria-label={`Options for ${title}`}
-              className="pointer-events-none opacity-0 transition-opacity group-hover/widget:pointer-events-auto group-hover/widget:opacity-100 focus-visible:pointer-events-auto focus-visible:opacity-100 data-popup-open:pointer-events-auto data-popup-open:opacity-100"
+              className="pointer-events-none opacity-0 transition-opacity pointer-coarse:pointer-events-auto pointer-coarse:opacity-100 group-hover/widget:pointer-events-auto group-hover/widget:opacity-100 focus-visible:pointer-events-auto focus-visible:opacity-100 data-popup-open:pointer-events-auto data-popup-open:opacity-100"
             />
           }
         >
@@ -2027,7 +2062,7 @@ function SortableWidgetTile({
             }}
           >
             {WIDGET_SIZE_ORDER.map((sz) => (
-              <Toggle key={sz} value={sz} className="h-5.5 px-2 text-2xs">
+              <Toggle key={sz} value={sz} variant="segmented" size="segmented">
                 {WIDGET_SIZE_SHORT[sz]}
               </Toggle>
             ))}
@@ -2071,74 +2106,81 @@ function SortableWidgetTile({
 
       {/* Right-edge interactive resize handle (drag horizontally to snap between Small, Wide, Full) */}
       {editing && !isAnyDragging ? (
-        <div
-          role="separator"
-          aria-orientation="vertical"
-          aria-label={`Resize ${title} horizontally`}
-          title="Drag edge to resize (Small / Wide / Full)"
-          onClick={(e) => e.stopPropagation()}
-          onPointerDown={(e) => {
-            if (e.button !== 0) return;
-            e.preventDefault();
-            e.stopPropagation();
-            e.currentTarget.setPointerCapture(e.pointerId);
-            const gridWidth =
-              e.currentTarget.closest("[data-board-grid]")?.getBoundingClientRect().width ?? 640;
-            const stepPx = Math.max(110, Math.round(gridWidth / 3.5));
-            resizeSessionRef.current = {
-              pointerId: e.pointerId,
-              startX: e.clientX,
-              startSize: effectiveSize,
-              currentSize: effectiveSize,
-              stepPx,
-            };
-            setResizeOffsetPx(0);
-            onSelect();
-            onResizePreview(effectiveSize);
-          }}
-          onPointerMove={(e) => {
-            const session = resizeSessionRef.current;
-            if (!session || session.pointerId !== e.pointerId) return;
-            e.stopPropagation();
-            const result = computeDraggedWidgetSize(
-              session.startSize,
-              e.clientX - session.startX,
-              session.stepPx,
-            );
-            setResizeOffsetPx(result.rubberBandPx);
-            if (result.size !== session.currentSize) {
-              session.currentSize = result.size;
-              onResizePreview(result.size);
-            }
-          }}
-          onPointerUp={(e) => {
-            const session = resizeSessionRef.current;
-            if (!session || session.pointerId !== e.pointerId) return;
-            e.stopPropagation();
-            if (e.currentTarget.hasPointerCapture(e.pointerId)) {
-              e.currentTarget.releasePointerCapture(e.pointerId);
-            }
-            resizeSessionRef.current = null;
-            setResizeOffsetPx(0);
-            onResizeCommit(session.startSize, session.currentSize);
-          }}
-          onPointerCancel={(e) => {
-            const session = resizeSessionRef.current;
-            if (!session || session.pointerId !== e.pointerId) return;
-            e.stopPropagation();
-            if (e.currentTarget.hasPointerCapture(e.pointerId)) {
-              e.currentTarget.releasePointerCapture(e.pointerId);
-            }
-            resizeSessionRef.current = null;
-            setResizeOffsetPx(0);
-            onResizeCancel();
-          }}
-          style={
-            resizeOffsetPx !== 0
-              ? { transform: `translateX(${Math.max(-24, Math.min(24, resizeOffsetPx))}px)` }
-              : undefined
+        <SharedTooltipTrigger
+          label="Drag edge to resize (Small / Wide / Full)"
+          side="top"
+          disabled={isResizing}
+          render={
+            <div
+              role="separator"
+              aria-orientation="vertical"
+              aria-label={`Resize ${title} horizontally`}
+              onClick={(e) => e.stopPropagation()}
+              onPointerDown={(e) => {
+                if (e.button !== 0) return;
+                e.preventDefault();
+                e.stopPropagation();
+                e.currentTarget.setPointerCapture(e.pointerId);
+                const gridWidth =
+                  e.currentTarget.closest("[data-board-grid]")?.getBoundingClientRect().width ??
+                  640;
+                const stepPx = Math.max(110, Math.round(gridWidth / 3.5));
+                resizeSessionRef.current = {
+                  pointerId: e.pointerId,
+                  startX: e.clientX,
+                  startSize: effectiveSize,
+                  currentSize: effectiveSize,
+                  stepPx,
+                };
+                setResizeOffsetPx(0);
+                onSelect();
+                onResizePreview(effectiveSize);
+              }}
+              onPointerMove={(e) => {
+                const session = resizeSessionRef.current;
+                if (!session || session.pointerId !== e.pointerId) return;
+                e.stopPropagation();
+                const result = computeDraggedWidgetSize(
+                  session.startSize,
+                  e.clientX - session.startX,
+                  session.stepPx,
+                );
+                setResizeOffsetPx(result.rubberBandPx);
+                if (result.size !== session.currentSize) {
+                  session.currentSize = result.size;
+                  onResizePreview(result.size);
+                }
+              }}
+              onPointerUp={(e) => {
+                const session = resizeSessionRef.current;
+                if (!session || session.pointerId !== e.pointerId) return;
+                e.stopPropagation();
+                if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+                  e.currentTarget.releasePointerCapture(e.pointerId);
+                }
+                resizeSessionRef.current = null;
+                setResizeOffsetPx(0);
+                onResizeCommit(session.startSize, session.currentSize);
+              }}
+              onPointerCancel={(e) => {
+                const session = resizeSessionRef.current;
+                if (!session || session.pointerId !== e.pointerId) return;
+                e.stopPropagation();
+                if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+                  e.currentTarget.releasePointerCapture(e.pointerId);
+                }
+                resizeSessionRef.current = null;
+                setResizeOffsetPx(0);
+                onResizeCancel();
+              }}
+              style={
+                resizeOffsetPx !== 0
+                  ? { transform: `translateX(${Math.max(-24, Math.min(24, resizeOffsetPx))}px)` }
+                  : undefined
+              }
+              className="group/rz absolute -top-3.5 -right-3 -bottom-3.5 z-20 flex w-4 cursor-ew-resize touch-none items-center justify-center"
+            />
           }
-          className="group/rz absolute -top-3.5 -right-5 -bottom-3.5 z-20 flex w-4 cursor-ew-resize touch-none items-center justify-center"
         >
           <span
             aria-hidden="true"
@@ -2156,7 +2198,7 @@ function SortableWidgetTile({
               {WIDGET_SIZE_SHORT[effectiveSize]}
             </span>
           ) : null}
-        </div>
+        </SharedTooltipTrigger>
       ) : null}
 
       {/* Frameless widget header (omitted for bare widgets like Brief) */}

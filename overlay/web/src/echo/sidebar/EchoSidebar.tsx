@@ -35,7 +35,7 @@ import {
   TargetIcon,
   XIcon,
 } from "lucide-react";
-import { useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { useEcho } from "../EchoProvider";
 import { CreateGoalDialog } from "../components/CreateGoalDialog";
 import { CreateProjectDialog } from "../components/CreateProjectDialog";
@@ -53,9 +53,9 @@ import {
   Button,
   CollapsibleSectionHeader,
   Menu,
+  MenuCheckboxItem,
   MenuGroup,
   MenuGroupLabel,
-  MenuItem,
   MenuPopup,
   MenuRadioGroup,
   MenuRadioItem,
@@ -486,14 +486,6 @@ export function EchoSidebar({
     });
   };
 
-  const onCardKeyDown = (event: KeyboardEvent<HTMLDivElement>, activate: () => void) => {
-    if (event.target !== event.currentTarget) return;
-    if (event.key === "Enter" || event.key === " ") {
-      event.preventDefault();
-      activate();
-    }
-  };
-
   const renderActionCard = (action: Action, snoozed: boolean) => {
     const project = action.echoProjectId
       ? (state.projects.get(action.echoProjectId) ?? null)
@@ -514,145 +506,151 @@ export function EchoSidebar({
     return (
       <div
         key={action.id}
-        role="button"
-        tabIndex={0}
         data-active={isActive ? "true" : undefined}
-        onClick={() => openActionRoute(action.id)}
-        onKeyDown={(e) => onCardKeyDown(e, () => openActionRoute(action.id))}
         className={cn(
-          "group/card relative flex w-full cursor-pointer flex-col rounded-lg px-2.5 py-2 text-left text-sidebar-foreground transition-colors focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring focus-visible:outline-none",
+          "group/card relative rounded-lg border text-sidebar-foreground transition-colors",
           isActive
-            ? ACTIVE_CARD_CLASS
+            ? cn("border-transparent", ACTIVE_CARD_CLASS)
             : snoozed
-              ? "hover:bg-sidebar-row-hover"
-              : "bg-zinc-100/90 hover:bg-zinc-200/70 dark:bg-white/[0.028] dark:hover:bg-white/[0.055]",
+              ? "border-transparent hover:bg-sidebar-row-hover"
+              : "border-sidebar-border bg-sidebar-control-surface hover:bg-sidebar-row-hover",
         )}
       >
-        {/* Line 1: origin + concise borderless kind + age (or snooze wake / Wake action) */}
-        <div className="flex h-5 items-center gap-1.5 text-xs text-sidebar-muted-foreground">
-          <span className="flex min-w-0 flex-1 items-center gap-1.5">
-            {activeProjectId === null ? (
-              project ? (
+        <button
+          type="button"
+          onClick={() => openActionRoute(action.id)}
+          className="flex w-full cursor-pointer flex-col rounded-lg px-2.5 py-2 text-left focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring focus-visible:outline-none"
+        >
+          {/* Line 1: origin + concise borderless kind + age (or snooze wake) */}
+          <div
+            className={cn(
+              "flex h-5 items-center gap-1.5 text-xs text-sidebar-muted-foreground",
+              snoozed &&
+                "[@media(hover:none)]:pr-14 [@media(hover:hover)]:group-hover/card:pr-14 [@media(hover:hover)]:group-focus-within/card:pr-14",
+            )}
+          >
+            <span className="flex min-w-0 flex-1 items-center gap-1.5">
+              {activeProjectId === null ? (
+                project ? (
+                  <>
+                    <ProjectMonogram name={project.name} color={project.color} size="sm" />
+                    <span className="truncate">{project.name}</span>
+                  </>
+                ) : (
+                  <>
+                    <SparklesIcon className="size-3.5 shrink-0 text-(--sidebar-icon-color)" />
+                    <span className="truncate">Echo</span>
+                  </>
+                )
+              ) : goal ? (
                 <>
-                  <ProjectMonogram name={project.name} color={project.color} size="sm" />
-                  <span className="truncate">{project.name}</span>
+                  <TargetIcon className="size-3.5 shrink-0 text-(--sidebar-icon-color)" />
+                  <span className="truncate">{goal.title}</span>
+                </>
+              ) : threadRepo ? (
+                <>
+                  <FolderGit2Icon className="size-3.5 shrink-0 text-(--sidebar-icon-color)" />
+                  <span className="truncate">{threadRepo.title}</span>
+                </>
+              ) : thread ? (
+                <>
+                  <MessageSquareIcon className="size-3.5 shrink-0 text-(--sidebar-icon-color)" />
+                  <span className="truncate">{thread.title || "Untitled thread"}</span>
                 </>
               ) : (
                 <>
                   <SparklesIcon className="size-3.5 shrink-0 text-(--sidebar-icon-color)" />
-                  <span className="truncate">Echo</span>
+                  <span className="truncate">Orchestrator</span>
                 </>
-              )
-            ) : goal ? (
-              <>
-                <TargetIcon className="size-3.5 shrink-0 text-(--sidebar-icon-color)" />
-                <span className="truncate">{goal.title}</span>
-              </>
-            ) : threadRepo ? (
-              <>
-                <FolderGit2Icon className="size-3.5 shrink-0 text-(--sidebar-icon-color)" />
-                <span className="truncate">{threadRepo.title}</span>
-              </>
-            ) : thread ? (
-              <>
-                <MessageSquareIcon className="size-3.5 shrink-0 text-(--sidebar-icon-color)" />
-                <span className="truncate">{thread.title || "Untitled thread"}</span>
-              </>
-            ) : (
-              <>
-                <SparklesIcon className="size-3.5 shrink-0 text-(--sidebar-icon-color)" />
-                <span className="truncate">Orchestrator</span>
-              </>
-            )}
-          </span>
+              )}
+            </span>
 
-          {snoozed ? (
-            <span className="flex shrink-0 items-center gap-1">
-              <span className="inline-flex items-center gap-1 text-2xs font-medium text-info-foreground tabular-nums [@media(hover:hover)]:group-hover/card:hidden [@media(hover:hover)]:group-focus-within/card:hidden">
+            {snoozed ? (
+              <span className="hidden shrink-0 items-center gap-1 text-2xs font-medium text-info-foreground tabular-nums [@media(hover:hover)]:inline-flex [@media(hover:hover)]:group-hover/card:hidden [@media(hover:hover)]:group-focus-within/card:hidden">
                 <AlarmClockIcon className="size-3 shrink-0" />
                 <span>{formatSnoozeWake(action.snoozedUntil)}</span>
               </span>
-              <button
-                type="button"
-                disabled={mutatingActionId === action.id}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  void handleWakeAction(action);
-                }}
-                className="inline-flex cursor-pointer items-center gap-1 rounded px-1.5 py-0.5 text-2xs font-medium text-info-foreground transition-colors hover:bg-info/16 [@media(hover:hover)]:hidden [@media(hover:hover)]:group-hover/card:inline-flex [@media(hover:hover)]:group-focus-within/card:inline-flex"
-              >
-                <AlarmClockIcon className="size-3 shrink-0" />
-                <span>Wake</span>
-              </button>
-            </span>
-          ) : (
-            <span className="flex shrink-0 items-center gap-1 text-2xs leading-none font-medium tabular-nums">
-              <span className={cn("inline-flex items-center gap-1", kind.className)}>
-                {kind.icon}
-                <span>{kind.label}</span>
-              </span>
-              <span className="font-normal text-sidebar-muted-foreground">
-                {shortAge(action.createdAt)}
-              </span>
-            </span>
-          )}
-        </div>
-
-        {/* Line 2: ask */}
-        <div className="mt-1 truncate text-sm leading-5 font-medium text-sidebar-foreground">
-          {action.ask}
-        </div>
-
-        {/* Line 3: thread / orchestrator source + due flag / touch-friendly Snooze */}
-        <div className="mt-0.5 flex h-4 items-center justify-between gap-2 text-xs text-sidebar-muted-foreground">
-          <span className="flex min-w-0 items-center gap-1.5">
-            {thread ? (
-              <>
-                <MessageSquareIcon className="size-3 shrink-0 text-(--sidebar-icon-color)" />
-                <span className="truncate">{thread.title || "Untitled thread"}</span>
-              </>
-            ) : activeProjectId === null && goal ? (
-              <>
-                <TargetIcon className="size-3 shrink-0 text-(--sidebar-icon-color)" />
-                <span className="truncate">{goal.title}</span>
-              </>
             ) : (
-              <>
-                <SparklesIcon className="size-3 shrink-0 text-(--sidebar-icon-color)" />
-                <span className="truncate">From orchestrator</span>
-              </>
-            )}
-          </span>
-
-          {!snoozed ? (
-            <span className="flex shrink-0 items-center gap-1">
-              {hasDue ? (
-                <span
-                  className={cn(
-                    "inline-flex items-center gap-1 text-2xs font-medium [@media(hover:hover)]:group-hover/card:hidden [@media(hover:hover)]:group-focus-within/card:hidden",
-                    pastDue ? "text-destructive-foreground" : "text-warning-foreground",
-                  )}
-                >
-                  <FlagIcon className="size-2.5 shrink-0" />
-                  <span>{formatShortDate(goal?.dueAt)}</span>
+              <span className="flex shrink-0 items-center gap-1 text-2xs leading-none font-medium tabular-nums">
+                <span className={cn("inline-flex items-center gap-1", kind.className)}>
+                  {kind.icon}
+                  <span>{kind.label}</span>
                 </span>
-              ) : null}
-              <button
-                type="button"
-                disabled={mutatingActionId === action.id}
-                aria-label="Snooze 1 hour"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  void handleQuickSnooze(action);
-                }}
-                className="inline-flex cursor-pointer items-center gap-1 rounded px-1.5 py-0.5 text-2xs font-medium text-sidebar-muted-foreground transition-colors hover:bg-sidebar-row-hover hover:text-sidebar-foreground [@media(hover:hover)]:hidden [@media(hover:hover)]:group-hover/card:inline-flex [@media(hover:hover)]:group-focus-within/card:inline-flex"
-              >
-                <AlarmClockIcon className="size-3 shrink-0" />
-                <span>Snooze</span>
-              </button>
+                <span className="font-normal text-sidebar-muted-foreground">
+                  {shortAge(action.createdAt)}
+                </span>
+              </span>
+            )}
+          </div>
+
+          {/* Line 2: ask */}
+          <div className="mt-1 truncate text-sm leading-5 font-medium text-sidebar-foreground">
+            {action.ask}
+          </div>
+
+          {/* Line 3: thread / orchestrator source + due flag */}
+          <div
+            className={cn(
+              "mt-0.5 flex h-4 items-center justify-between gap-2 text-xs text-sidebar-muted-foreground",
+              !snoozed &&
+                "[@media(hover:none)]:pr-16 [@media(hover:hover)]:group-hover/card:pr-16 [@media(hover:hover)]:group-focus-within/card:pr-16",
+            )}
+          >
+            <span className="flex min-w-0 items-center gap-1.5">
+              {thread ? (
+                <>
+                  <MessageSquareIcon className="size-3 shrink-0 text-(--sidebar-icon-color)" />
+                  <span className="truncate">{thread.title || "Untitled thread"}</span>
+                </>
+              ) : activeProjectId === null && goal ? (
+                <>
+                  <TargetIcon className="size-3 shrink-0 text-(--sidebar-icon-color)" />
+                  <span className="truncate">{goal.title}</span>
+                </>
+              ) : (
+                <>
+                  <SparklesIcon className="size-3 shrink-0 text-(--sidebar-icon-color)" />
+                  <span className="truncate">From orchestrator</span>
+                </>
+              )}
             </span>
-          ) : null}
-        </div>
+
+            {!snoozed && hasDue ? (
+              <span
+                className={cn(
+                  "inline-flex shrink-0 items-center gap-1 text-2xs font-medium [@media(hover:hover)]:group-hover/card:hidden [@media(hover:hover)]:group-focus-within/card:hidden",
+                  pastDue ? "text-destructive-foreground" : "text-warning-foreground",
+                )}
+              >
+                <FlagIcon className="size-2.5 shrink-0" />
+                <span>{formatShortDate(goal?.dueAt)}</span>
+              </span>
+            ) : null}
+          </div>
+        </button>
+
+        {snoozed ? (
+          <button
+            type="button"
+            disabled={mutatingActionId === action.id}
+            onClick={() => void handleWakeAction(action)}
+            className="absolute top-2 right-2.5 z-10 inline-flex h-5 cursor-pointer items-center gap-1 rounded px-1.5 text-2xs font-medium text-info-foreground transition-colors hover:bg-info/16 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring focus-visible:outline-none [@media(hover:hover)]:pointer-events-none [@media(hover:hover)]:opacity-0 [@media(hover:hover)]:group-hover/card:pointer-events-auto [@media(hover:hover)]:group-hover/card:opacity-100 [@media(hover:hover)]:group-focus-within/card:pointer-events-auto [@media(hover:hover)]:group-focus-within/card:opacity-100"
+          >
+            <AlarmClockIcon className="size-3 shrink-0" />
+            <span>Wake</span>
+          </button>
+        ) : (
+          <button
+            type="button"
+            disabled={mutatingActionId === action.id}
+            aria-label="Snooze 1 hour"
+            onClick={() => void handleQuickSnooze(action)}
+            className="absolute right-2.5 bottom-2 z-10 inline-flex h-4 cursor-pointer items-center gap-1 rounded px-1.5 text-2xs font-medium text-sidebar-muted-foreground transition-colors hover:bg-sidebar-row-hover hover:text-sidebar-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring focus-visible:outline-none [@media(hover:hover)]:pointer-events-none [@media(hover:hover)]:opacity-0 [@media(hover:hover)]:group-hover/card:pointer-events-auto [@media(hover:hover)]:group-hover/card:opacity-100 [@media(hover:hover)]:group-focus-within/card:pointer-events-auto [@media(hover:hover)]:group-focus-within/card:opacity-100"
+          >
+            <AlarmClockIcon className="size-3 shrink-0" />
+            <span>Snooze</span>
+          </button>
+        )}
       </div>
     );
   };
@@ -681,13 +679,12 @@ export function EchoSidebar({
       <button
         type="button"
         aria-disabled={isHeld || isMutating ? "true" : undefined}
-        onClick={(e) => {
-          e.stopPropagation();
+        onClick={() => {
           if (isHeld || isMutating) return;
           void handleSettleProject(summary.project);
         }}
         className={cn(
-          "hidden items-center gap-1 rounded px-1.5 py-0.5 text-2xs font-medium transition-colors [@media(hover:hover)]:group-hover/card:inline-flex [@media(hover:hover)]:group-focus-within/card:inline-flex",
+          "absolute top-2 right-2.5 z-10 hidden h-5 items-center gap-1 rounded px-1.5 text-2xs font-medium transition-colors focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring focus-visible:outline-none [@media(hover:hover)]:pointer-events-none [@media(hover:hover)]:inline-flex [@media(hover:hover)]:opacity-0 [@media(hover:hover)]:group-hover/card:pointer-events-auto [@media(hover:hover)]:group-hover/card:opacity-100 [@media(hover:hover)]:group-focus-within/card:pointer-events-auto [@media(hover:hover)]:group-focus-within/card:opacity-100",
           isHeld
             ? "cursor-not-allowed text-sidebar-muted-foreground/45"
             : "cursor-pointer text-sidebar-muted-foreground hover:bg-sidebar-row-hover hover:text-sidebar-foreground",
@@ -702,46 +699,39 @@ export function EchoSidebar({
     return (
       <div
         key={summary.project.id}
-        role="button"
-        tabIndex={0}
         data-active={isActiveRoute ? "true" : undefined}
-        onClick={openProject}
-        onKeyDown={(e) => onCardKeyDown(e, openProject)}
         className={cn(
-          "group/card relative flex w-full cursor-pointer flex-col rounded-lg px-2.5 py-2 text-left text-sidebar-foreground transition-colors focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring focus-visible:outline-none",
+          "group/card relative rounded-lg text-sidebar-foreground transition-colors",
           isActiveRoute ? ACTIVE_CARD_CLASS : "hover:bg-sidebar-row-hover",
         )}
       >
-        {/* Line 1: monogram + repo summary + live status or age (swaps for Settle / Unsettle on hover) */}
-        <div className="flex h-5 items-center gap-1.5 text-xs text-sidebar-muted-foreground">
-          <ProjectMonogram
-            name={summary.project.name}
-            color={summary.project.color}
-            size="sm"
-            {...(isSettled ? { className: "opacity-60" } : {})}
-          />
-          <span className="min-w-0 flex-1 truncate">{summary.repoSummary}</span>
+        <button
+          type="button"
+          onClick={openProject}
+          className="flex w-full cursor-pointer flex-col rounded-lg px-2.5 py-2 text-left focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring focus-visible:outline-none"
+        >
+          {/* Line 1: monogram + repo summary + live status or age (swaps for Settle / Unsettle on hover) */}
+          <div
+            className={cn(
+              "flex h-5 items-center gap-1.5 text-xs text-sidebar-muted-foreground",
+              isSettled
+                ? "[@media(hover:none)]:pr-16 [@media(hover:hover)]:group-hover/card:pr-16 [@media(hover:hover)]:group-focus-within/card:pr-16"
+                : "[@media(hover:hover)]:group-hover/card:pr-14 [@media(hover:hover)]:group-focus-within/card:pr-14",
+            )}
+          >
+            <ProjectMonogram
+              name={summary.project.name}
+              color={summary.project.color}
+              size="sm"
+              {...(isSettled ? { className: "opacity-60" } : {})}
+            />
+            <span className="min-w-0 flex-1 truncate">{summary.repoSummary}</span>
 
-          {isSettled ? (
-            <span className="flex shrink-0 items-center">
-              <span className="hidden text-2xs text-sidebar-muted-foreground tabular-nums [@media(hover:hover)]:inline-flex [@media(hover:hover)]:group-hover/card:hidden [@media(hover:hover)]:group-focus-within/card:hidden">
+            {isSettled ? (
+              <span className="hidden shrink-0 text-2xs text-sidebar-muted-foreground tabular-nums [@media(hover:hover)]:inline-flex [@media(hover:hover)]:group-hover/card:hidden [@media(hover:hover)]:group-focus-within/card:hidden">
                 {shortAge(summary.latestActivityAt)}
               </span>
-              <button
-                type="button"
-                disabled={isMutating}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  void handleUnsettleProject(summary.project);
-                }}
-                className="inline-flex cursor-pointer items-center gap-1 rounded px-1.5 py-0.5 text-2xs font-medium text-sidebar-muted-foreground transition-colors hover:bg-sidebar-row-hover hover:text-sidebar-foreground [@media(hover:hover)]:hidden [@media(hover:hover)]:group-hover/card:inline-flex [@media(hover:hover)]:group-focus-within/card:inline-flex"
-              >
-                <RotateCcwIcon className="size-3 shrink-0" />
-                <span>Unsettle</span>
-              </button>
-            </span>
-          ) : (
-            <span className="flex shrink-0 items-center">
+            ) : (
               <span className="inline-flex shrink-0 items-center [@media(hover:hover)]:group-hover/card:hidden [@media(hover:hover)]:group-focus-within/card:hidden">
                 {summary.workingCount > 0 ? (
                   <span className="inline-flex items-center gap-1 text-2xs font-medium text-info-foreground tabular-nums">
@@ -763,136 +753,146 @@ export function EchoSidebar({
                   </span>
                 )}
               </span>
-
-              {isHeld && summary.settleHoldReason ? (
-                <SharedTooltipTrigger
-                  render={settleButton}
-                  label={summary.settleHoldReason}
-                  side="bottom"
-                />
-              ) : (
-                settleButton
-              )}
-            </span>
-          )}
-        </div>
-
-        {/* Line 2: project name + open action count pill */}
-        <div className="mt-0.5 flex items-center gap-1.5">
-          <span
-            className={cn(
-              "min-w-0 flex-1 truncate text-sm leading-5 font-medium",
-              isSettled ? "text-sidebar-muted-foreground" : "text-sidebar-foreground",
             )}
-          >
-            {summary.project.name}
-          </span>
-          {summary.openActionCount > 0 ? (
-            <SharedTooltipTrigger
-              render={
-                <span className="inline-flex shrink-0 items-center gap-0.5 rounded bg-warning/16 px-1.5 py-0.5 text-2xs leading-none font-semibold text-warning-foreground tabular-nums" />
-              }
-              label={`${summary.openActionCount} ${summary.openActionCount === 1 ? "waits" : "wait"} on you`}
-              side="bottom"
-            >
-              <InboxIcon className="size-2.5 shrink-0" />
-              <span>{summary.openActionCount}</span>
-            </SharedTooltipTrigger>
-          ) : null}
-        </div>
+          </div>
 
-        {/* Line 3 (optional): lead goal meter + colored thread pulse squares + landed-today squares */}
-        {showLine3 ? (
-          <div className="mt-1 flex h-4 items-center justify-between gap-2 text-xs text-sidebar-muted-foreground">
-            {summary.leadGoal ? (
+          {/* Line 2: project name + open action count pill */}
+          <div className="mt-0.5 flex items-center gap-1.5">
+            <span
+              className={cn(
+                "min-w-0 flex-1 truncate text-sm leading-5 font-medium",
+                isSettled ? "text-sidebar-muted-foreground" : "text-sidebar-foreground",
+              )}
+            >
+              {summary.project.name}
+            </span>
+            {summary.openActionCount > 0 ? (
               <SharedTooltipTrigger
                 render={
-                  <span className="inline-flex min-w-0 items-center gap-1.5 text-2xs text-sidebar-muted-foreground tabular-nums" />
+                  <span className="inline-flex shrink-0 items-center gap-0.5 rounded bg-warning/16 px-1.5 py-0.5 text-2xs leading-none font-semibold text-warning-foreground tabular-nums" />
                 }
-                label={
-                  summary.leadGoal.closeMode === "standing"
-                    ? `${summary.leadGoal.title} · Kept true`
-                    : summary.leadGoal.title
-                }
+                label={`${summary.openActionCount} ${summary.openActionCount === 1 ? "waits" : "wait"} on you`}
                 side="bottom"
               >
-                {summary.leadGoal.closeMode === "standing" ? (
-                  <RefreshCwIcon className="size-3 shrink-0" />
-                ) : summary.leadGoalProgress ? (
-                  <>
-                    <GoalMeter
-                      met={summary.leadGoalProgress.met}
-                      total={summary.leadGoalProgress.total}
-                      widthClass="w-10"
-                    />
-                    <span>
-                      {summary.leadGoalProgress.met}/{summary.leadGoalProgress.total}
-                    </span>
-                  </>
-                ) : null}
+                <InboxIcon className="size-2.5 shrink-0" />
+                <span>{summary.openActionCount}</span>
               </SharedTooltipTrigger>
-            ) : (
-              <span />
-            )}
-
-            {hasPulseRow ? (
-              <span
-                aria-label={[
-                  summary.pulseSquares.length > 0
-                    ? `${summary.pulseSquares.length} open ${summary.pulseSquares.length === 1 ? "thread" : "threads"}`
-                    : null,
-                  summary.landedTodayCount > 0
-                    ? `${summary.landedTodayCount} landed today`
-                    : null,
-                ]
-                  .filter(Boolean)
-                  .join(", ")}
-                className={cn(
-                  "flex min-w-0 shrink-0 items-center gap-[3px] overflow-hidden",
-                  isSettled && "opacity-60",
-                )}
-              >
-                {summary.pulseSquares.map((sq) => (
-                  <SharedTooltipTrigger
-                    key={sq.key}
-                    render={
-                      <span
-                        className={cn(
-                          "inline-block size-2 shrink-0 rounded-[2px]",
-                          pulseSquareToneClass(sq.tone),
-                        )}
-                      />
-                    }
-                    label={`${sq.title} · ${pulseSquareToneLabel(sq.tone)}`}
-                    side="bottom"
-                  />
-                ))}
-
-                {summary.pulseSquares.length > 0 && visibleLandedCount > 0 ? (
-                  <span
-                    aria-hidden="true"
-                    className="mx-0.5 h-2 w-px shrink-0 bg-sidebar-border"
-                  />
-                ) : null}
-
-                {Array.from({ length: visibleLandedCount }, (_, idx) => (
-                  <SharedTooltipTrigger
-                    key={`landed-${idx}`}
-                    render={
-                      <span className="inline-block size-2 shrink-0 rounded-[2px] bg-success" />
-                    }
-                    label={
-                      summary.landedTodayCount > MAX_LANDED_SQUARES
-                        ? `Landed today (${summary.landedTodayCount} total)`
-                        : "Landed today"
-                    }
-                    side="bottom"
-                  />
-                ))}
-              </span>
             ) : null}
           </div>
-        ) : null}
+
+          {/* Line 3 (optional): lead goal meter + colored thread pulse squares + landed-today squares */}
+          {showLine3 ? (
+            <div className="mt-1 flex h-4 items-center justify-between gap-2 text-xs text-sidebar-muted-foreground">
+              {summary.leadGoal ? (
+                <SharedTooltipTrigger
+                  render={
+                    <span className="inline-flex min-w-0 items-center gap-1.5 text-2xs text-sidebar-muted-foreground tabular-nums" />
+                  }
+                  label={
+                    summary.leadGoal.closeMode === "standing"
+                      ? `${summary.leadGoal.title} · Kept true`
+                      : summary.leadGoal.title
+                  }
+                  side="bottom"
+                >
+                  {summary.leadGoal.closeMode === "standing" ? (
+                    <RefreshCwIcon className="size-3 shrink-0" />
+                  ) : summary.leadGoalProgress ? (
+                    <>
+                      <GoalMeter
+                        met={summary.leadGoalProgress.met}
+                        total={summary.leadGoalProgress.total}
+                        widthClass="w-10"
+                      />
+                      <span>
+                        {summary.leadGoalProgress.met}/{summary.leadGoalProgress.total}
+                      </span>
+                    </>
+                  ) : null}
+                </SharedTooltipTrigger>
+              ) : (
+                <span />
+              )}
+
+              {hasPulseRow ? (
+                <span
+                  aria-label={[
+                    summary.pulseSquares.length > 0
+                      ? `${summary.pulseSquares.length} open ${summary.pulseSquares.length === 1 ? "thread" : "threads"}`
+                      : null,
+                    summary.landedTodayCount > 0
+                      ? `${summary.landedTodayCount} landed today`
+                      : null,
+                  ]
+                    .filter(Boolean)
+                    .join(", ")}
+                  className={cn(
+                    "flex min-w-0 shrink-0 items-center gap-[3px] overflow-hidden",
+                    isSettled && "opacity-60",
+                  )}
+                >
+                  {summary.pulseSquares.map((sq) => (
+                    <SharedTooltipTrigger
+                      key={sq.key}
+                      render={
+                        <span
+                          className={cn(
+                            "inline-block size-2 shrink-0 rounded-[2px]",
+                            pulseSquareToneClass(sq.tone),
+                          )}
+                        />
+                      }
+                      label={`${sq.title} · ${pulseSquareToneLabel(sq.tone)}`}
+                      side="bottom"
+                    />
+                  ))}
+
+                  {summary.pulseSquares.length > 0 && visibleLandedCount > 0 ? (
+                    <span
+                      aria-hidden="true"
+                      className="mx-0.5 h-2 w-px shrink-0 bg-sidebar-border"
+                    />
+                  ) : null}
+
+                  {Array.from({ length: visibleLandedCount }, (_, idx) => (
+                    <SharedTooltipTrigger
+                      key={`landed-${idx}`}
+                      render={
+                        <span className="inline-block size-2 shrink-0 rounded-[2px] bg-success" />
+                      }
+                      label={
+                        summary.landedTodayCount > MAX_LANDED_SQUARES
+                          ? `Landed today (${summary.landedTodayCount} total)`
+                          : "Landed today"
+                      }
+                      side="bottom"
+                    />
+                  ))}
+                </span>
+              ) : null}
+            </div>
+          ) : null}
+        </button>
+
+        {isSettled ? (
+          <button
+            type="button"
+            disabled={isMutating}
+            onClick={() => void handleUnsettleProject(summary.project)}
+            className="absolute top-2 right-2.5 z-10 inline-flex h-5 cursor-pointer items-center gap-1 rounded px-1.5 text-2xs font-medium text-sidebar-muted-foreground transition-colors hover:bg-sidebar-row-hover hover:text-sidebar-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring focus-visible:outline-none [@media(hover:hover)]:pointer-events-none [@media(hover:hover)]:opacity-0 [@media(hover:hover)]:group-hover/card:pointer-events-auto [@media(hover:hover)]:group-hover/card:opacity-100 [@media(hover:hover)]:group-focus-within/card:pointer-events-auto [@media(hover:hover)]:group-focus-within/card:opacity-100"
+          >
+            <RotateCcwIcon className="size-3 shrink-0" />
+            <span>Unsettle</span>
+          </button>
+        ) : isHeld && summary.settleHoldReason ? (
+          <SharedTooltipTrigger
+            render={settleButton}
+            label={summary.settleHoldReason}
+            side="bottom"
+          />
+        ) : (
+          settleButton
+        )}
       </div>
     );
   };
@@ -1206,60 +1206,36 @@ export function EchoSidebar({
 
               <MenuGroup>
                 <MenuGroupLabel>Sections</MenuGroupLabel>
-                <MenuItem
+                <MenuCheckboxItem
+                  checked={showIdleSection}
                   closeOnClick={false}
-                  onClick={() => {
-                    setShowIdleSection((prev) => {
-                      const next = !prev;
-                      if (next) setIdleOpen(true);
-                      return next;
-                    });
+                  onCheckedChange={(checked) => {
+                    setShowIdleSection(checked);
+                    if (checked) setIdleOpen(true);
                   }}
                 >
-                  <CheckIcon
-                    className={cn(
-                      "size-3.5",
-                      showIdleSection ? "text-primary opacity-100" : "opacity-0",
-                    )}
-                  />
-                  <span className="flex-1">Idle</span>
-                </MenuItem>
-                <MenuItem
+                  Idle
+                </MenuCheckboxItem>
+                <MenuCheckboxItem
+                  checked={showSnoozedSection}
                   closeOnClick={false}
-                  onClick={() => {
-                    setShowSnoozedSection((prev) => {
-                      const next = !prev;
-                      if (next) setSnoozedOpen(true);
-                      return next;
-                    });
+                  onCheckedChange={(checked) => {
+                    setShowSnoozedSection(checked);
+                    if (checked) setSnoozedOpen(true);
                   }}
                 >
-                  <CheckIcon
-                    className={cn(
-                      "size-3.5",
-                      showSnoozedSection ? "text-primary opacity-100" : "opacity-0",
-                    )}
-                  />
-                  <span className="flex-1">Snoozed</span>
-                </MenuItem>
-                <MenuItem
+                  Snoozed
+                </MenuCheckboxItem>
+                <MenuCheckboxItem
+                  checked={showSettledSection}
                   closeOnClick={false}
-                  onClick={() => {
-                    setShowSettledSection((prev) => {
-                      const next = !prev;
-                      if (next) setSettledOpen(true);
-                      return next;
-                    });
+                  onCheckedChange={(checked) => {
+                    setShowSettledSection(checked);
+                    if (checked) setSettledOpen(true);
                   }}
                 >
-                  <CheckIcon
-                    className={cn(
-                      "size-3.5",
-                      showSettledSection ? "text-primary opacity-100" : "opacity-0",
-                    )}
-                  />
-                  <span className="flex-1">Settled</span>
-                </MenuItem>
+                  Settled
+                </MenuCheckboxItem>
               </MenuGroup>
             </MenuPopup>
           </Menu>
@@ -1282,7 +1258,6 @@ export function EchoSidebar({
       {/* 4. Scrollable List (fade edges, no divider hairlines, no uppercase headers) */}
       <ScrollArea
         scrollFade
-        hideScrollbars
         scrollFadePadding={false}
         viewportTabIndex={-1}
         className="min-h-0 flex-1 [&>[data-slot=scroll-area-viewport]]:[--fade-size:0.75rem]"
@@ -1299,18 +1274,20 @@ export function EchoSidebar({
           {isHomeEmpty ? (
             <div className="px-3 py-3">
               <p className="text-xs leading-5 text-sidebar-muted-foreground">No projects yet.</p>
-              <button
+              <Button
                 type="button"
+                variant="outline"
+                size="xs"
+                className="mt-2"
                 onClick={() => setCreateProjectOpen(true)}
-                className="mt-2 inline-flex cursor-pointer items-center gap-1.5 rounded-md border border-sidebar-border/80 bg-sidebar-row-hover/60 px-2.5 py-1.5 text-xs font-medium text-sidebar-foreground transition-colors hover:bg-sidebar-row-hover focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring focus-visible:outline-none"
               >
-                <PlusIcon className="size-3.5 shrink-0 text-(--sidebar-icon-color)" />
+                <PlusIcon className="size-3.5" />
                 <span>New project</span>
-              </button>
+              </Button>
             </div>
           ) : null}
 
-          {/* 4.3 HOME: Unified Threads fold (active Echo projects + active loose threads; trailing + opens New project) */}
+          {/* 4.3 HOME: Unified Threads fold (active Echo projects + active loose threads) */}
           {activeProjectId === null && homeActiveCount > 0 ? (
             <section aria-label="Threads" className="mt-1">
               <SectionFoldRow
@@ -1318,22 +1295,6 @@ export function EchoSidebar({
                 count={homeActiveCount}
                 open={effectiveThreadsOpen}
                 onToggle={() => setThreadsOpen((v) => !v)}
-                trailing={
-                  <SharedTooltipTrigger
-                    render={
-                      <button
-                        type="button"
-                        aria-label="New project"
-                        onClick={() => setCreateProjectOpen(true)}
-                        className="inline-flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-md text-(--sidebar-icon-color) transition-colors hover:bg-sidebar-row-hover hover:text-sidebar-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring focus-visible:outline-none"
-                      />
-                    }
-                    label="New project"
-                    side="bottom"
-                  >
-                    <PlusIcon className="size-3.5" />
-                  </SharedTooltipTrigger>
-                }
               />
 
               {effectiveThreadsOpen ? (

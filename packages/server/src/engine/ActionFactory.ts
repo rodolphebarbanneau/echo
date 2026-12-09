@@ -240,7 +240,7 @@ export class ActionFactory {
       dedupeKey: `failed:${event.environmentId}:${event.threadId}:${event.runId}`,
       kind: "failed",
       rank: this.computeRank({ kind: "failed", blocked: true }),
-      ask: `Thread "${threadTitle}" failed — retry or inspect?`,
+      ask: `Thread "${threadTitle}" failed: retry or inspect?`,
       summary: `Run ${event.runId} ended in a failed state on "${threadTitle}".`,
       options: [
         {

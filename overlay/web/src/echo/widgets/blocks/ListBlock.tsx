@@ -1,6 +1,7 @@
 import type { WidgetListNode, WidgetNavAction, WidgetTone } from "@echo/contracts";
 import { ChevronRightIcon } from "lucide-react";
 import { Badge } from "../../t3";
+import { assignStableKeys } from "../WidgetBlockRenderer.logic";
 
 function toneToBadgeVariant(
   tone: WidgetTone,
@@ -32,9 +33,14 @@ export function ListBlock({
     );
   }
 
+  const keyedItems = assignStableKeys(
+    node.items,
+    (item) => `${item.title}\0${item.subtitle ?? ""}`,
+  );
+
   return (
     <ul className="divide-y divide-border border-t border-border">
-      {node.items.map((item, idx) => {
+      {keyedItems.map(({ key, item }) => {
         const inner = (
           <div className="flex min-h-[38px] w-full items-center justify-between gap-3 py-2 text-left">
             <div className="min-w-0 flex-1">
@@ -62,11 +68,11 @@ export function ListBlock({
         );
 
         return (
-          <li key={`${item.title}-${idx}`}>
+          <li key={key}>
             {item.onPress ? (
               <button
                 type="button"
-                className="-mx-1.5 block w-[calc(100%+0.75rem)] cursor-pointer rounded-lg px-1.5 transition-colors hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+                className="block w-full cursor-pointer rounded-lg px-2 transition-colors hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
                 onClick={() => onNav(item.onPress!)}
               >
                 {inner}

@@ -1,5 +1,6 @@
 import type { WidgetNavAction, WidgetTimelineNode, WidgetTone } from "@echo/contracts";
 import { cn } from "../../t3";
+import { assignStableKeys } from "../WidgetBlockRenderer.logic";
 
 function dotToneClass(tone: WidgetTone | undefined): string {
   switch (tone) {
@@ -29,10 +30,15 @@ export function TimelineBlock({
     );
   }
 
+  const keyedItems = assignStableKeys(
+    node.items,
+    (item) => `${item.time}\0${item.title}\0${item.subtitle ?? ""}`,
+  );
+
   return (
     <ol className="relative space-y-0.5">
-      {node.items.map((item, idx) => {
-        const isLast = idx === node.items.length - 1;
+      {keyedItems.map(({ key, item }, idx) => {
+        const isLast = idx === keyedItems.length - 1;
         const row = (
           <div className="flex items-start gap-3 py-1.5 text-left">
             <time className="w-16 shrink-0 truncate pt-0.5 text-right text-2xs text-muted-foreground tabular-nums">
@@ -59,11 +65,11 @@ export function TimelineBlock({
         );
 
         return (
-          <li key={`${item.time}-${item.title}-${idx}`}>
+          <li key={key}>
             {item.onPress ? (
               <button
                 type="button"
-                className="-mx-1.5 block w-[calc(100%+0.75rem)] cursor-pointer rounded-lg px-1.5 transition-colors hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+                className="block w-full cursor-pointer rounded-lg px-2 transition-colors hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
                 onClick={() => onNav(item.onPress!)}
               >
                 {row}

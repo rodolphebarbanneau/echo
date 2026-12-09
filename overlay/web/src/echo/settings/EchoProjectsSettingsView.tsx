@@ -45,14 +45,15 @@ import {
   Menu,
   MenuGroup,
   MenuGroupLabel,
-  MenuItem,
   MenuPopup,
+  MenuRadioGroup,
+  MenuRadioItem,
+  MenuRadioItemIndicator,
   MenuSeparator,
   MenuTrigger,
   ProjectActionsSettings,
   ProjectFavicon,
   ProjectSettingsPanel,
-  SettingsGroup,
   SettingsRow,
   SettingsSection,
   WorkspacePageContainer,
@@ -273,16 +274,21 @@ function EchoProjectGeneralAndRepos({
           control={
             <div className="flex items-center gap-2">
               <ProjectMonogram name={nameDraft || project.name} color={project.color} size="md" />
-              <div className="flex items-center gap-1.5">
+              <div
+                role="radiogroup"
+                aria-label="Project color"
+                className="flex items-center gap-1.5"
+              >
                 {ECHO_PROJECT_COLORS.map((swatch) => {
                   const selected = (project.color || ECHO_PROJECT_COLORS[0]) === swatch;
                   return (
                     <button
                       key={swatch}
                       type="button"
+                      role="radio"
+                      aria-checked={selected}
                       disabled={savingColor}
                       aria-label={`Set project color ${swatch}`}
-                      aria-pressed={selected}
                       onClick={() => void handleSelectColor(swatch)}
                       className={cn(
                         "inline-flex size-5 cursor-pointer items-center justify-center rounded-full border transition-transform hover:scale-110 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none",
@@ -290,7 +296,7 @@ function EchoProjectGeneralAndRepos({
                       )}
                       style={{ backgroundColor: swatch }}
                     >
-                      {selected ? <CheckIcon className="size-3 text-white" /> : null}
+                      {selected ? <CheckIcon className="size-3 text-white" aria-hidden="true" /> : null}
                     </button>
                   );
                 })}
@@ -414,7 +420,7 @@ function EchoProjectGeneralAndRepos({
               disabled={archiving}
               onClick={() => void handleSetArchived(true)}
             >
-              {archiving ? "Archiving..." : "Archive project"}
+              {archiving ? "Archiving…" : "Archive project"}
             </Button>
           </AlertDialogFooter>
         </AlertDialogPopup>
@@ -528,8 +534,11 @@ export function EchoProjectsSettingsView({
     return (
       <div className="flex min-h-0 flex-1 flex-col">
         {linkedEchoProject ? (
-          <div className="shrink-0 border-b border-border bg-muted/30 px-6 py-2.5 sm:px-8">
-            <div className="mx-auto flex max-w-[720px] flex-wrap items-center justify-between gap-2 text-xs">
+          <div className="shrink-0 border-b border-border bg-muted/30">
+            <WorkspacePageContainer
+              width="readable"
+              className="flex-row flex-wrap items-center justify-between gap-2 py-2.5 text-xs"
+            >
               <div className="flex min-w-0 items-center gap-2 text-muted-foreground">
                 <ProjectMonogram
                   name={linkedEchoProject.name}
@@ -537,7 +546,8 @@ export function EchoProjectsSettingsView({
                   size="xs"
                 />
                 <span className="truncate">
-                  Part of <strong className="font-medium text-foreground">{linkedEchoProject.name}</strong>
+                  Part of{" "}
+                  <strong className="font-medium text-foreground">{linkedEchoProject.name}</strong>
                 </span>
               </div>
               <Button
@@ -549,7 +559,7 @@ export function EchoProjectsSettingsView({
                 <SlidersHorizontalIcon className="size-3" />
                 <span>Orchestrator &amp; rules</span>
               </Button>
-            </div>
+            </WorkspacePageContainer>
           </div>
         ) : null}
         <div className="flex min-h-0 flex-1 flex-col">
@@ -564,14 +574,8 @@ export function EchoProjectsSettingsView({
     );
   }
 
-  const selectorTriggerLabel = selectedEchoProject ? (
-    <span className="inline-flex min-w-0 items-center gap-1.5">
-      <ProjectMonogram name={selectedEchoProject.name} color={selectedEchoProject.color} size="xs" />
-      <span className="truncate">{selectedEchoProject.name}</span>
-    </span>
-  ) : (
-    <span>All projects</span>
-  );
+  const scopeMenuValue = selectedEchoProject ? `echo:${selectedEchoProject.id}` : "all";
+  const scopeLabel = selectedEchoProject ? selectedEchoProject.name : "All projects";
 
   return (
     <>
@@ -581,70 +585,100 @@ export function EchoProjectsSettingsView({
       >
         <WorkspacePageContainer width="readable" className="gap-8">
           {/* Unified Echo + Repository scope selector (never leaks internal Echo workspaces) */}
-          <div className="flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-1 px-1 text-sm text-muted-foreground">
+          <p className="flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-1 px-3 text-sm text-muted-foreground sm:px-4">
             <span className="shrink-0">Applying settings for</span>
             <Menu>
               <MenuTrigger
-                render={
-                  <Button
-                    type="button"
-                    variant="outline"
-                    size="xs"
-                    className="max-w-64 gap-1.5 font-medium text-foreground"
-                  />
-                }
+                aria-label={`Project scope: ${scopeLabel}`}
+                render={<Button type="button" variant="outline" size="sm" />}
+                className="min-w-0 max-w-[min(100%,18rem)]"
               >
-                {selectorTriggerLabel}
-                <ChevronDownIcon className="size-3.5 shrink-0 text-muted-foreground" />
+                {selectedEchoProject ? (
+                  <ProjectMonogram
+                    name={selectedEchoProject.name}
+                    color={selectedEchoProject.color}
+                    size="xs"
+                  />
+                ) : null}
+                <span className="min-w-0 truncate">{scopeLabel}</span>
+                <ChevronDownIcon
+                  aria-hidden
+                  strokeWidth={1.75}
+                  className="-me-0.5 size-3.5 shrink-0 text-muted-foreground opacity-70"
+                />
               </MenuTrigger>
-              <MenuPopup align="start" sideOffset={4} className="w-64">
-                <MenuItem onClick={() => openEchoProject(null)}>
-                  <LayersIcon className="size-3.5 text-muted-foreground" />
-                  <span className="flex-1 truncate">All projects</span>
-                  {!selectedEchoProject ? <CheckIcon className="size-3.5 text-primary" /> : null}
-                </MenuItem>
+              <MenuPopup align="start" sideOffset={4}>
+                <div className="w-72 max-w-full">
+                  <MenuRadioGroup
+                    value={scopeMenuValue}
+                    onValueChange={(next) => {
+                      if (typeof next !== "string") return;
+                      if (next === "all") {
+                        openEchoProject(null);
+                      } else if (next.startsWith("echo:")) {
+                        openEchoProject(next.slice("echo:".length) as EchoProjectId);
+                      } else if (next.startsWith("repo:")) {
+                        openRepoGroup(next.slice("repo:".length));
+                      }
+                    }}
+                  >
+                    <MenuRadioItem value="all" closeOnClick>
+                      <span className="flex min-w-0 items-center gap-2">
+                        <LayersIcon aria-hidden className="size-3.5 shrink-0 text-muted-foreground" />
+                        <span className="min-w-0 flex-1 truncate">All projects</span>
+                        <MenuRadioItemIndicator />
+                      </span>
+                    </MenuRadioItem>
 
-                {echoProjects.length > 0 ? (
-                  <>
-                    <MenuSeparator />
-                    <MenuGroup>
-                      <MenuGroupLabel>Echo projects</MenuGroupLabel>
-                      {echoProjects.map((proj) => (
-                        <MenuItem key={proj.id} onClick={() => openEchoProject(proj.id)}>
-                          <ProjectMonogram name={proj.name} color={proj.color} size="xs" />
-                          <span className="flex-1 truncate">{proj.name}</span>
-                          {proj.status === "archived" ? (
-                            <span className="text-2xs text-muted-foreground">Archived</span>
-                          ) : null}
-                          {selectedEchoProject?.id === proj.id ? (
-                            <CheckIcon className="size-3.5 text-primary" />
-                          ) : null}
-                        </MenuItem>
-                      ))}
-                    </MenuGroup>
-                  </>
-                ) : null}
+                    {echoProjects.length > 0 ? (
+                      <>
+                        <MenuSeparator />
+                        <MenuGroup>
+                          <MenuGroupLabel>Echo projects</MenuGroupLabel>
+                          {echoProjects.map((proj) => (
+                            <MenuRadioItem key={proj.id} value={`echo:${proj.id}`} closeOnClick>
+                              <span className="flex min-w-0 items-center gap-2">
+                                <ProjectMonogram name={proj.name} color={proj.color} size="xs" />
+                                <span className="min-w-0 flex-1 truncate">{proj.name}</span>
+                                {proj.status === "archived" ? (
+                                  <span className="shrink-0 text-2xs text-muted-foreground">
+                                    Archived
+                                  </span>
+                                ) : null}
+                                <MenuRadioItemIndicator />
+                              </span>
+                            </MenuRadioItem>
+                          ))}
+                        </MenuGroup>
+                      </>
+                    ) : null}
 
-                {workGroups.length > 0 ? (
-                  <>
-                    <MenuSeparator />
-                    <MenuGroup>
-                      <MenuGroupLabel>Repositories</MenuGroupLabel>
-                      {workGroups.map((group) => (
-                        <MenuItem
-                          key={group.projectKey}
-                          onClick={() => openRepoGroup(group.projectKey)}
-                        >
-                          <ProjectFavicon project={group} className="size-3.5 shrink-0" />
-                          <span className="flex-1 truncate">{group.displayName}</span>
-                        </MenuItem>
-                      ))}
-                    </MenuGroup>
-                  </>
-                ) : null}
+                    {workGroups.length > 0 ? (
+                      <>
+                        <MenuSeparator />
+                        <MenuGroup>
+                          <MenuGroupLabel>Repositories</MenuGroupLabel>
+                          {workGroups.map((group) => (
+                            <MenuRadioItem
+                              key={group.projectKey}
+                              value={`repo:${group.projectKey}`}
+                              closeOnClick
+                            >
+                              <span className="flex min-w-0 items-center gap-2">
+                                <ProjectFavicon project={group} className="size-3.5 shrink-0" />
+                                <span className="min-w-0 flex-1 truncate">{group.displayName}</span>
+                                <MenuRadioItemIndicator />
+                              </span>
+                            </MenuRadioItem>
+                          ))}
+                        </MenuGroup>
+                      </>
+                    ) : null}
+                  </MenuRadioGroup>
+                </div>
               </MenuPopup>
             </Menu>
-          </div>
+          </p>
 
           {selectedEchoProject ? (
             <>
@@ -662,15 +696,10 @@ export function EchoProjectsSettingsView({
           ) : (
             <>
               {/* Echo Projects list */}
-              <div className="space-y-2.5">
-                <div className="flex items-center justify-between gap-2 px-1">
-                  <div>
-                    <h2 className="text-sm font-medium text-foreground">Projects</h2>
-                    <p className="text-xs text-muted-foreground">
-                      Manage each project&apos;s repositories, orchestrator autonomy, review
-                      rounds, and learned rules.
-                    </p>
-                  </div>
+              <SettingsSection
+                title="Projects"
+                description="Manage each project's repositories, orchestrator autonomy, review rounds, and learned rules."
+                headerAction={
                   <Button
                     type="button"
                     variant="outline"
@@ -680,91 +709,81 @@ export function EchoProjectsSettingsView({
                     <PlusIcon className="size-3.5" />
                     <span>New project</span>
                   </Button>
-                </div>
-
+                }
+              >
                 {echoProjects.length === 0 ? (
-                  <SettingsGroup>
-                    <div className="px-4 py-4 text-sm text-muted-foreground">
-                      No Echo projects yet. Create a project to group repositories, goals, and
-                      orchestrator rules.
-                    </div>
-                  </SettingsGroup>
+                  <div className="px-4 py-4 text-sm text-muted-foreground">
+                    No Echo projects yet. Create a project to group repositories, goals, and
+                    orchestrator rules.
+                  </div>
                 ) : (
-                  <SettingsGroup>
-                    {echoProjects.map((proj) => (
+                  echoProjects.map((proj) => (
+                    <button
+                      key={proj.id}
+                      type="button"
+                      onClick={() => openEchoProject(proj.id)}
+                      className={cn(
+                        ITEM_ROW_CLASSNAME,
+                        "flex w-full min-w-0 cursor-pointer items-center gap-3 text-left outline-none hover:bg-accent/50 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
+                      )}
+                    >
+                      <ProjectMonogram name={proj.name} color={proj.color} size="md" />
+                      <span className="min-w-0 flex-1">
+                        <span className="flex items-center gap-2 text-sm font-medium text-foreground">
+                          <span className="truncate">{proj.name}</span>
+                          {proj.status === "archived" ? (
+                            <Badge variant="secondary" size="sm">
+                              Archived
+                            </Badge>
+                          ) : null}
+                        </span>
+                        <span className="block truncate text-xs text-muted-foreground">
+                          {summarizeEchoProjectRules(state, proj.id)}
+                        </span>
+                      </span>
+                      <ChevronRightIcon className="size-4 shrink-0 text-muted-foreground/70" />
+                    </button>
+                  ))
+                )}
+              </SettingsSection>
+
+              {/* Filtered T3 Repositories list (excludes internal Echo workspaces) */}
+              {workGroups.length > 0 ? (
+                <SettingsSection
+                  title="Repositories"
+                  description="Configure repository icon, default model, workspace, checkouts, and command actions."
+                >
+                  {workGroups.map((group) => {
+                    const linked = findLinkedEchoProjectForGroup(group);
+                    return (
                       <button
-                        key={proj.id}
+                        key={group.projectKey}
                         type="button"
-                        onClick={() => openEchoProject(proj.id)}
+                        onClick={() => openRepoGroup(group.projectKey)}
                         className={cn(
                           ITEM_ROW_CLASSNAME,
                           "flex w-full min-w-0 cursor-pointer items-center gap-3 text-left outline-none hover:bg-accent/50 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
                         )}
                       >
-                        <ProjectMonogram name={proj.name} color={proj.color} size="md" />
+                        <ProjectFavicon project={group} className="size-4 shrink-0" />
                         <span className="min-w-0 flex-1">
                           <span className="flex items-center gap-2 text-sm font-medium text-foreground">
-                            <span className="truncate">{proj.name}</span>
-                            {proj.status === "archived" ? (
+                            <span className="truncate">{group.displayName}</span>
+                            {linked ? (
                               <Badge variant="secondary" size="sm">
-                                Archived
+                                {linked.name}
                               </Badge>
                             ) : null}
                           </span>
-                          <span className="block truncate text-xs text-muted-foreground">
-                            {summarizeEchoProjectRules(state, proj.id)}
+                          <span className="block truncate font-mono text-xs text-muted-foreground">
+                            {group.workspaceRoot}
                           </span>
                         </span>
                         <ChevronRightIcon className="size-4 shrink-0 text-muted-foreground/70" />
                       </button>
-                    ))}
-                  </SettingsGroup>
-                )}
-              </div>
-
-              {/* Filtered T3 Repositories list (excludes internal Echo workspaces) */}
-              {workGroups.length > 0 ? (
-                <div className="space-y-2.5">
-                  <div className="px-1">
-                    <h2 className="text-sm font-medium text-foreground">Repositories</h2>
-                    <p className="text-xs text-muted-foreground">
-                      Configure repository icon, default model, workspace, checkouts, and command
-                      actions.
-                    </p>
-                  </div>
-                  <SettingsGroup>
-                    {workGroups.map((group) => {
-                      const linked = findLinkedEchoProjectForGroup(group);
-                      return (
-                        <button
-                          key={group.projectKey}
-                          type="button"
-                          onClick={() => openRepoGroup(group.projectKey)}
-                          className={cn(
-                            ITEM_ROW_CLASSNAME,
-                            "flex w-full min-w-0 cursor-pointer items-center gap-3 text-left outline-none hover:bg-accent/50 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
-                          )}
-                        >
-                          <ProjectFavicon project={group} className="size-4 shrink-0" />
-                          <span className="min-w-0 flex-1">
-                            <span className="flex items-center gap-2 text-sm font-medium text-foreground">
-                              <span className="truncate">{group.displayName}</span>
-                              {linked ? (
-                                <Badge variant="secondary" size="sm">
-                                  {linked.name}
-                                </Badge>
-                              ) : null}
-                            </span>
-                            <span className="block truncate font-mono text-xs text-muted-foreground">
-                              {group.workspaceRoot}
-                            </span>
-                          </span>
-                          <ChevronRightIcon className="size-4 shrink-0 text-muted-foreground/70" />
-                        </button>
-                      );
-                    })}
-                  </SettingsGroup>
-                </div>
+                    );
+                  })}
+                </SettingsSection>
               ) : null}
 
               {/* Global repository actions */}

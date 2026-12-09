@@ -25,6 +25,8 @@ import * as ProjectionStoreV2 from "../orchestration-v2/ProjectionStore.ts";
 import { requestUrl } from "../requestUrl.ts";
 import { makeEchoHostLive } from "./EchoHostLive.ts";
 
+const isEchoRpcError = Schema.is(EchoRpcError);
+
 function isLoopbackIpAddress(rawAddress: string): boolean {
   const trimmed = rawAddress.trim().replace(/^\[|\]$/g, "").split("%")[0] ?? "";
   const normalized = trimmed.replace(/^::ffff:/i, "");
@@ -171,7 +173,7 @@ export function makeEchoRouterLayer(engine: EchoEngine) {
       const outcome = yield* Effect.tryPromise({
         try: () => engine.handleRpc(user, raw.method as EchoRpcMethod, raw.payload ?? {}),
         catch: (err): EchoRpcError =>
-          Schema.is(EchoRpcError)(err)
+          isEchoRpcError(err)
             ? err
             : new EchoRpcError({
                 code: "internal",

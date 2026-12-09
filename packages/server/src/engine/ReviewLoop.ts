@@ -3,7 +3,6 @@ import {
   type Action,
   type EchoProjectId,
   type EnvironmentId,
-  type EvidenceBlock,
   type ProjectId,
   type ThreadId,
 } from "@echo/contracts";
@@ -238,7 +237,7 @@ export class ReviewLoop {
       ask: `Review changes from ${branchLabel} (${roundCount} automated review round${roundCount === 1 ? "" : "s"})`,
       summary,
       options: [
-        { id: "approve_review", label: "Looks good — mark reviewed", recommended: true },
+        { id: "approve_review", label: "Looks good, mark reviewed", recommended: true },
         {
           id: "request_changes",
           label: "Send follow-up changes",

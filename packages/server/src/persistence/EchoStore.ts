@@ -50,7 +50,6 @@ import {
   type WidgetManifest,
   type WidgetRecord,
   type WidgetSize,
-  type WidgetSlug,
   type WidgetSnapshot,
 } from "@echo/contracts";
 import type { ChangeFeed } from "../api/ChangeFeed.ts";

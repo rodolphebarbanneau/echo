@@ -1,7 +1,11 @@
 import type { WidgetChartNode } from "@echo/contracts";
 import { useState, type KeyboardEvent } from "react";
 import { cn } from "../../t3";
-import { computeBarGeometry, formatChartValue } from "../WidgetBlockRenderer.logic";
+import {
+  assignStableKeys,
+  computeBarGeometry,
+  formatChartValue,
+} from "../WidgetBlockRenderer.logic";
 
 export function ChartBlock({ node }: { readonly node: WidgetChartNode }) {
   const [hoveredIdx, setHoveredIdx] = useState<number | null>(null);
@@ -15,6 +19,10 @@ export function ChartBlock({ node }: { readonly node: WidgetChartNode }) {
   const values = node.values;
   const labels = node.labels ?? [];
   const count = values.length;
+  const keyedPoints = assignStableKeys(
+    values.map((value, pos) => ({ value, label: labels[pos] ?? "" })),
+    (point) => `${point.label}\0${point.value}`,
+  );
   const minVal = Math.min(...values);
   const maxVal = Math.max(...values);
   const range = maxVal - minVal;
@@ -64,6 +72,10 @@ export function ChartBlock({ node }: { readonly node: WidgetChartNode }) {
 
   if (node.variant === "bar") {
     const geometry = computeBarGeometry(values, width, height, padY);
+    const keyedBars = geometry.bars.map((bar, pos) => ({
+      bar,
+      key: `bar-${keyedPoints[pos]?.key ?? bar.x}`,
+    }));
 
     return (
       <div className="space-y-1.5">
@@ -98,11 +110,11 @@ export function ChartBlock({ node }: { readonly node: WidgetChartNode }) {
 
           {/* CSS-positioned bars keep crisp 2px corner radii at every container width (s / l / xl) */}
           <div aria-hidden="true" className="pointer-events-none absolute inset-0">
-            {geometry.bars.map((bar, idx) => {
+            {keyedBars.map(({ bar, key }, idx) => {
               const isHovered = activeIdx === idx;
               return (
                 <span
-                  key={`bar-${idx}-${bar.value}`}
+                  key={key}
                   className={cn(
                     "absolute transition-opacity duration-100",
                     bar.isNegative ? "rounded-b-[2px]" : "rounded-t-[2px]",
@@ -131,9 +143,9 @@ export function ChartBlock({ node }: { readonly node: WidgetChartNode }) {
 
           {/* Invisible column hit targets for smooth hover scrubbing */}
           <div className="absolute inset-0 flex">
-            {values.map((val, idx) => (
+            {keyedPoints.map(({ key }, idx) => (
               <div
-                key={`hit-${idx}-${val}`}
+                key={`hit-${key}`}
                 className="h-full flex-1 cursor-crosshair"
                 onMouseEnter={() => setHoveredIdx(idx)}
               />
@@ -184,7 +196,7 @@ export function ChartBlock({ node }: { readonly node: WidgetChartNode }) {
               ? `Line chart (${node.unit})`
               : "Line chart"
         }
-        className="relative w-full rounded-md focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+        className="relative w-full rounded-md px-2 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
         style={{ height: `${height}px` }}
         onFocus={() => setHoveredIdx((prev) => prev ?? lastIdx)}
         onBlur={() => setHoveredIdx(null)}
@@ -194,55 +206,57 @@ export function ChartBlock({ node }: { readonly node: WidgetChartNode }) {
         {/* Hover/focus value readout stays strictly inside the chart's top-right bounds */}
         {readoutBadge}
 
-        <svg
-          viewBox={`0 0 ${width} ${height}`}
-          preserveAspectRatio="none"
-          aria-hidden="true"
-          className="block size-full overflow-visible text-foreground"
-        >
-          {areaPath ? <path d={areaPath} fill="currentColor" opacity={0.08} /> : null}
-          <path
-            d={linePath}
-            fill="none"
-            stroke="currentColor"
-            strokeWidth={1.75}
-            vectorEffect="non-scaling-stroke"
-            strokeLinecap="round"
-            strokeLinejoin="round"
-          />
-        </svg>
+        <div className="relative size-full">
+          <svg
+            viewBox={`0 0 ${width} ${height}`}
+            preserveAspectRatio="none"
+            aria-hidden="true"
+            className="block size-full overflow-visible text-foreground"
+          >
+            {areaPath ? <path d={areaPath} fill="currentColor" opacity={0.08} /> : null}
+            <path
+              d={linePath}
+              fill="none"
+              stroke="currentColor"
+              strokeWidth={1.75}
+              vectorEffect="non-scaling-stroke"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            />
+          </svg>
 
-        {/* Interactive crosshair vertical guide */}
-        {activeIdx !== null ? (
+          {/* Interactive crosshair vertical guide */}
+          {activeIdx !== null ? (
+            <span
+              aria-hidden="true"
+              className="pointer-events-none absolute top-0 bottom-0 w-px bg-border"
+              style={{ left: `${focusXPct}%` }}
+            />
+          ) : null}
+
+          {/* Trailing endpoint dot or hovered point highlight */}
           <span
             aria-hidden="true"
-            className="pointer-events-none absolute top-0 bottom-0 w-px bg-border"
-            style={{ left: `${focusXPct}%` }}
+            className={cn(
+              "pointer-events-none absolute -translate-x-1/2 -translate-y-1/2 rounded-full ring-2 ring-card transition-transform",
+              activeIdx !== null ? "size-2.5 bg-primary" : "size-2 bg-foreground",
+            )}
+            style={{
+              left: `${activeIdx !== null ? focusXPct : count === 1 ? 50 : 100}%`,
+              top: `${activeIdx !== null ? focusYPct : (lastY / height) * 100}%`,
+            }}
           />
-        ) : null}
 
-        {/* Trailing endpoint dot or hovered point highlight */}
-        <span
-          aria-hidden="true"
-          className={cn(
-            "pointer-events-none absolute -translate-x-1/2 -translate-y-1/2 rounded-full ring-2 ring-background transition-transform",
-            activeIdx !== null ? "size-2.5 bg-primary" : "size-2 bg-foreground",
-          )}
-          style={{
-            left: `${activeIdx !== null ? focusXPct : count === 1 ? 50 : 100}%`,
-            top: `${activeIdx !== null ? focusYPct : (lastY / height) * 100}%`,
-          }}
-        />
-
-        {/* Scrub hit zones */}
-        <div className="absolute inset-0 flex">
-          {values.map((val, idx) => (
-            <div
-              key={`scrub-${idx}-${val}`}
-              className="h-full flex-1 cursor-crosshair"
-              onMouseEnter={() => setHoveredIdx(idx)}
-            />
-          ))}
+          {/* Scrub hit zones */}
+          <div className="absolute inset-0 flex">
+            {keyedPoints.map(({ key }, idx) => (
+              <div
+                key={`scrub-${key}`}
+                className="h-full flex-1 cursor-crosshair"
+                onMouseEnter={() => setHoveredIdx(idx)}
+              />
+            ))}
+          </div>
         </div>
       </div>
 

@@ -43,11 +43,19 @@ export const ORBIT_TONE_COLORS: Record<OrbitActionTone | OrbitRingTone, string> 
 export const ORBIT_TONE_INK_VARS: Record<OrbitActionTone | OrbitRingTone, string> = {
   ask: "var(--ob-amber-ink)",
   you: "var(--ob-amber-ink)",
-  bad: "var(--ob-red)",
+  bad: "var(--ob-red-ink)",
   ok: "var(--ob-green-ink)",
-  wait: "var(--ob-blue)",
+  wait: "var(--ob-blue-ink)",
   run: "var(--ob-fg)",
 };
+
+/**
+ * High-contrast icon ink inside filled circular Orbit tone badges.
+ * Uses crisp white on red (`bad`) and blue (`wait`) fills and dark ink on bright amber/green fills.
+ */
+export function orbitToneBadgeInk(tone: OrbitActionTone | OrbitRingTone): string {
+  return tone === "bad" || tone === "wait" ? "#ffffff" : "#0b0b0b";
+}
 
 const VIVID_CACHE = new Map<string, string>();
 

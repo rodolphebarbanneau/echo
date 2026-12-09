@@ -11,7 +11,6 @@ import {
 } from "@t3tools/contracts";
 import {
   ECHO_RPC_METHODS,
-  EchoRpcError,
   type Action,
   type BoardId,
   type BoardSlug,
@@ -20,7 +19,6 @@ import {
   type EffectPayload,
   type EnvironmentId,
   type GoalId,
-  type IsoDateTime,
   type ProjectId,
   type ThreadId,
   type WidgetRecord,

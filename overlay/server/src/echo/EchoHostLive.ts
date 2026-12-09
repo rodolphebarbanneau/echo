@@ -1020,6 +1020,7 @@ export const makeEchoHostLive = Effect.gen(function* () {
         const reason = err instanceof Error ? err.message : String(err);
         throw new Error(
           `Orchestrator thread ${ensured.threadId} is ready on Master, but dispatching the turn failed (ensure an AI provider is configured and signed in on Master): ${reason}`,
+          { cause: err },
         );
       }
     },

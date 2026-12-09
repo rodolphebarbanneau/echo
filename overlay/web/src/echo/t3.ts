@@ -28,6 +28,9 @@ export { resolveThreadRouteTarget } from "~/threadRoutes";
 export { T3Wordmark } from "~/components/T3Wordmark";
 export { default as ChatView } from "~/components/ChatView";
 export { default as ChatMarkdown } from "~/components/ChatMarkdown";
+export { ComposerBanner } from "~/components/chat/ComposerBanner";
+export { ComposerControl, ComposerControlIcon } from "~/components/chat/ComposerControl";
+export { ComposerSurface, composerMainSurfaceClassName } from "~/components/chat/ComposerSurface";
 export { CommandBlock } from "~/components/CommandBlock";
 export { ProviderModelPicker } from "~/components/chat/ProviderModelPicker";
 export { runtimeModeConfig, runtimeModeOptions } from "~/components/chat/runtimeModeConfig";
@@ -132,7 +135,20 @@ export {
 } from "~/components/ui/alert-dialog";
 export { Badge } from "~/components/ui/badge";
 export { Button, InlineButton } from "~/components/ui/button";
-export { Checkbox } from "~/components/ui/checkbox";
+export { Checkbox, CheckboxMark } from "~/components/ui/checkbox";
+export {
+  Combobox,
+  ComboboxClear,
+  ComboboxEmpty,
+  ComboboxInput,
+  ComboboxItem,
+  ComboboxList,
+  ComboboxPopup,
+  ComboboxSearchInput,
+  ComboboxStatus,
+  ComboboxTrigger,
+  useComboboxFilter,
+} from "~/components/ui/combobox";
 export {
   Collapsible,
   CollapsiblePanel,
@@ -165,6 +181,7 @@ export { Kbd, KbdGroup } from "~/components/ui/kbd";
 export { Label } from "~/components/ui/label";
 export {
   Menu,
+  MenuCheckboxItem,
   MenuGroup,
   MenuGroupLabel,
   MenuItem,
@@ -173,6 +190,7 @@ export {
   MenuPopup,
   MenuRadioGroup,
   MenuRadioItem,
+  MenuRadioItemIndicator,
   MenuSearchInput,
   MenuSeparator,
   MenuShortcut,

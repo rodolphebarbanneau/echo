@@ -35,7 +35,7 @@ import {
 } from "lucide-react";
 import { useState } from "react";
 import { ProjectMonogram, relativeTime } from "../components/EchoBrand";
-import { EchoPageHeader } from "../components/EchoPageHeader";
+import { ECHO_BREADCRUMB_LINK_CLASS, EchoPageHeader } from "../components/EchoPageHeader";
 import { useEcho } from "../EchoProvider";
 import {
   Alert,
@@ -48,6 +48,7 @@ import {
   EmptyDescription,
   EmptyHeader,
   EmptyTitle,
+  InlineButton,
   Input,
   Label,
   NumberField,
@@ -326,7 +327,7 @@ export function RulesView({
           scrollFade
           focusRing={false}
           viewportTabIndex={-1}
-          className="topbar-scroll-fade min-h-0 flex-1"
+          className="min-h-0 flex-1"
         >
           <RulesViewSkeleton />
         </ScrollArea>
@@ -762,53 +763,160 @@ export function RulesView({
                     void updatePolicy("landingMode", { landingMode: next });
                   }}
                 >
-                  <Toggle value="ask">Prepare, then ask</Toggle>
-                  <Toggle value="merge">Auto-merge listed</Toggle>
+                  <Toggle value="ask" variant="segmented" size="segmented">
+                    Prepare, then ask
+                  </Toggle>
+                  <Toggle value="merge" variant="segmented" size="segmented">
+                    Auto-merge listed
+                  </Toggle>
                 </ToggleGroup>
               }
             />
 
             {policy.landingMode === "merge" ? (
-              <div className="space-y-2.5 px-3 py-3.5 sm:px-4">
-                <div>
-                  <p className="text-xs font-medium text-foreground">Auto-merge target branches</p>
-                  <p className="text-2xs text-muted-foreground">
-                    Only pull requests targeting these branches can merge automatically.
-                  </p>
-                </div>
+              <SettingsRow
+                title="Auto-merge target branches"
+                description="Only pull requests targeting these branches can merge automatically."
+              >
+                <div className="space-y-2.5 pt-2.5 pb-2">
+                  <div className="flex flex-wrap gap-1.5">
+                    {policy.landingBranches.length === 0 ? (
+                      <span className="text-xs text-muted-foreground">
+                        No branches listed. Every merge will still ask first.
+                      </span>
+                    ) : (
+                      policy.landingBranches.map((branch) => {
+                        const isConflict = protectedBranchSet.has(branch);
+                        return (
+                          <Badge
+                            key={branch}
+                            variant={isConflict ? "warning" : "secondary"}
+                            className="gap-1 font-mono text-xs"
+                          >
+                            {isConflict ? <AlertTriangleIcon className="size-3" /> : null}
+                            <span>{branch}</span>
+                            <Button
+                              variant="ghost-muted"
+                              size="icon-tiny"
+                              disabled={isPending("landingBranches")}
+                              aria-label={`Remove ${branch} from auto-merge branches`}
+                              className="ml-0.5 rounded-xs"
+                              onClick={() =>
+                                void updatePolicy("landingBranches", {
+                                  landingBranches: policy.landingBranches.filter(
+                                    (b) => b !== branch,
+                                  ),
+                                })
+                              }
+                            >
+                              <XIcon className="size-3" />
+                            </Button>
+                          </Badge>
+                        );
+                      })
+                    )}
+                  </div>
 
-                <div className="flex flex-wrap gap-1.5">
-                  {policy.landingBranches.length === 0 ? (
-                    <span className="text-xs text-muted-foreground">
-                      No branches listed — every merge will still ask first.
-                    </span>
-                  ) : (
-                    policy.landingBranches.map((branch) => {
-                      const isConflict = protectedBranchSet.has(branch);
-                      return (
-                        <Badge
-                          key={branch}
-                          variant={isConflict ? "warning" : "secondary"}
-                          className="gap-1 font-mono text-xs"
-                        >
-                          {isConflict ? <AlertTriangleIcon className="size-3" /> : null}
-                          <span>{branch}</span>
-                          <button
-                            type="button"
+                  <div className="flex max-w-sm items-center gap-2">
+                    <Input
+                      size="compact"
+                      font="mono"
+                      placeholder="Add branch (e.g. staging)"
+                      value={landingBranchInput}
+                      onChange={(e) => setLandingBranchInput(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") handleAddLandingBranch();
+                      }}
+                    />
+                    <Button
+                      variant="outline"
+                      size="compact"
+                      disabled={!landingBranchInput.trim() || isPending("landingBranches")}
+                      onClick={handleAddLandingBranch}
+                    >
+                      <PlusIcon className="size-3.5" />
+                      <span>Add</span>
+                    </Button>
+                  </div>
+
+                  {conflictingBranches.length > 0 ? (
+                    <Alert variant="warning" size="compact">
+                      <AlertTriangleIcon className="size-4" />
+                      <AlertTitle>Protected branch override</AlertTitle>
+                      <AlertDescription className="space-y-2">
+                        <p>
+                          {conflictingBranches.map((b) => `"${b}"`).join(", ")}{" "}
+                          {conflictingBranches.length === 1 ? "is" : "are"} in both auto-merge and
+                          protected branches. Protection always wins, so merges targeting{" "}
+                          {conflictingBranches.length === 1 ? "this branch" : "these branches"} will
+                          still ask for your approval.
+                        </p>
+                        <div>
+                          <Button
+                            variant="outline"
+                            size="xs"
                             disabled={isPending("landingBranches")}
-                            aria-label={`Remove ${branch} from auto-merge branches`}
-                            className="ml-0.5 cursor-pointer rounded-xs opacity-65 transition-opacity hover:opacity-100"
                             onClick={() =>
-                              void updatePolicy("landingBranches", {
-                                landingBranches: policy.landingBranches.filter((b) => b !== branch),
-                              })
+                              void updatePolicy(
+                                "landingBranches",
+                                {
+                                  landingBranches: policy.landingBranches.filter(
+                                    (b) => !protectedBranchSet.has(b),
+                                  ),
+                                },
+                                "Removed protected branches from auto-merge",
+                              )
                             }
                           >
-                            <XIcon className="size-3" />
-                          </button>
-                        </Badge>
-                      );
-                    })
+                            Remove from auto-merge
+                          </Button>
+                        </div>
+                      </AlertDescription>
+                    </Alert>
+                  ) : null}
+                </div>
+              </SettingsRow>
+            ) : null}
+
+            {/* Protected branches (always visible, neutral styling) */}
+            <SettingsRow
+              title={
+                <span className="inline-flex items-center gap-1.5">
+                  <span>Protected branches</span>
+                  <LockIcon className="size-3.5 text-muted-foreground" />
+                </span>
+              }
+              description="Merges and pushes targeting these branches always open an Action for your explicit approval, even when auto-merge is enabled."
+            >
+              <div className="space-y-2.5 pt-2.5 pb-2">
+                <div className="flex flex-wrap gap-1.5">
+                  {policy.protectedBranches.length === 0 ? (
+                    <span className="text-xs text-muted-foreground">
+                      No protected branches configured.
+                    </span>
+                  ) : (
+                    policy.protectedBranches.map((branch) => (
+                      <Badge key={branch} variant="secondary" className="gap-1 font-mono text-xs">
+                        <LockIcon className="size-3 text-muted-foreground" />
+                        <span>{branch}</span>
+                        <Button
+                          variant="ghost-muted"
+                          size="icon-tiny"
+                          disabled={isPending("protectedBranches")}
+                          aria-label={`Unprotect ${branch}`}
+                          className="ml-0.5 rounded-xs"
+                          onClick={() =>
+                            void updatePolicy("protectedBranches", {
+                              protectedBranches: policy.protectedBranches.filter(
+                                (b) => b !== branch,
+                              ),
+                            })
+                          }
+                        >
+                          <XIcon className="size-3" />
+                        </Button>
+                      </Badge>
+                    ))
                   )}
                 </div>
 
@@ -816,135 +924,33 @@ export function RulesView({
                   <Input
                     size="compact"
                     font="mono"
-                    placeholder="Add branch (e.g. staging)"
-                    value={landingBranchInput}
-                    onChange={(e) => setLandingBranchInput(e.target.value)}
+                    placeholder="Add protected branch (e.g. production)"
+                    value={protectedBranchInput}
+                    onChange={(e) => setProtectedBranchInput(e.target.value)}
                     onKeyDown={(e) => {
-                      if (e.key === "Enter") handleAddLandingBranch();
+                      if (e.key === "Enter") handleAddProtectedBranch();
                     }}
                   />
                   <Button
                     variant="outline"
-                    size="xs"
-                    disabled={!landingBranchInput.trim() || isPending("landingBranches")}
-                    onClick={handleAddLandingBranch}
+                    size="compact"
+                    disabled={!protectedBranchInput.trim() || isPending("protectedBranches")}
+                    onClick={handleAddProtectedBranch}
                   >
                     <PlusIcon className="size-3.5" />
-                    <span>Add</span>
+                    <span>Protect</span>
                   </Button>
                 </div>
 
-                {conflictingBranches.length > 0 ? (
-                  <Alert variant="warning" size="compact">
-                    <AlertTriangleIcon className="size-4" />
-                    <AlertTitle>Protected branch override</AlertTitle>
-                    <AlertDescription className="space-y-2">
-                      <p>
-                        {conflictingBranches.map((b) => `"${b}"`).join(", ")}{" "}
-                        {conflictingBranches.length === 1 ? "is" : "are"} in both auto-merge and
-                        protected branches. Protection always wins, so merges targeting{" "}
-                        {conflictingBranches.length === 1 ? "this branch" : "these branches"} will
-                        still ask for your approval.
-                      </p>
-                      <div>
-                        <Button
-                          variant="outline"
-                          size="xs"
-                          disabled={isPending("landingBranches")}
-                          onClick={() =>
-                            void updatePolicy(
-                              "landingBranches",
-                              {
-                                landingBranches: policy.landingBranches.filter(
-                                  (b) => !protectedBranchSet.has(b),
-                                ),
-                              },
-                              "Removed protected branches from auto-merge",
-                            )
-                          }
-                        >
-                          Remove from auto-merge
-                        </Button>
-                      </div>
-                    </AlertDescription>
-                  </Alert>
+                {policy.landingMode !== "merge" && conflictingBranches.length > 0 ? (
+                  <p className="text-2xs text-warning-foreground">
+                    Note: {conflictingBranches.join(", ")}{" "}
+                    {conflictingBranches.length === 1 ? "is" : "are"} also listed in your saved
+                    auto-merge branches; protection always takes precedence.
+                  </p>
                 ) : null}
               </div>
-            ) : null}
-
-            {/* Protected branches (always visible, neutral styling) */}
-            <div className="space-y-2.5 px-3 py-3.5 sm:px-4">
-              <div className="space-y-0.5">
-                <p className="inline-flex items-center gap-1.5 text-sm font-medium text-foreground">
-                  <span>Protected branches</span>
-                  <LockIcon className="size-3.5 text-muted-foreground" />
-                </p>
-                <p className="text-xs leading-relaxed text-muted-foreground">
-                  Merges and pushes targeting these branches always open an Action for your
-                  explicit approval, even when auto-merge is enabled.
-                </p>
-              </div>
-
-              <div className="flex flex-wrap gap-1.5">
-                {policy.protectedBranches.length === 0 ? (
-                  <span className="text-xs text-muted-foreground">
-                    No protected branches configured.
-                  </span>
-                ) : (
-                  policy.protectedBranches.map((branch) => (
-                    <Badge key={branch} variant="secondary" className="gap-1 font-mono text-xs">
-                      <LockIcon className="size-3 text-muted-foreground" />
-                      <span>{branch}</span>
-                      <button
-                        type="button"
-                        disabled={isPending("protectedBranches")}
-                        aria-label={`Unprotect ${branch}`}
-                        className="ml-0.5 cursor-pointer rounded-xs opacity-70 transition-opacity hover:opacity-100"
-                        onClick={() =>
-                          void updatePolicy("protectedBranches", {
-                            protectedBranches: policy.protectedBranches.filter(
-                              (b) => b !== branch,
-                            ),
-                          })
-                        }
-                      >
-                        <XIcon className="size-3" />
-                      </button>
-                    </Badge>
-                  ))
-                )}
-              </div>
-
-              <div className="flex max-w-sm items-center gap-2">
-                <Input
-                  size="compact"
-                  font="mono"
-                  placeholder="Add protected branch (e.g. production)"
-                  value={protectedBranchInput}
-                  onChange={(e) => setProtectedBranchInput(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter") handleAddProtectedBranch();
-                  }}
-                />
-                <Button
-                  variant="outline"
-                  size="xs"
-                  disabled={!protectedBranchInput.trim() || isPending("protectedBranches")}
-                  onClick={handleAddProtectedBranch}
-                >
-                  <PlusIcon className="size-3.5" />
-                  <span>Protect</span>
-                </Button>
-              </div>
-
-              {policy.landingMode !== "merge" && conflictingBranches.length > 0 ? (
-                <p className="text-2xs text-warning-foreground">
-                  Note: {conflictingBranches.join(", ")}{" "}
-                  {conflictingBranches.length === 1 ? "is" : "are"} also listed in your saved
-                  auto-merge branches; protection always takes precedence.
-                </p>
-              ) : null}
-            </div>
+            </SettingsRow>
           </SettingsSection>
 
           {/* 4. Orchestrator & workers */}
@@ -1130,7 +1136,7 @@ export function RulesView({
                   </ol>
                 ) : (
                   <p className="text-xs text-muted-foreground">
-                    Automatic — Echo uses any connected server in your fleet.
+                    Automatic: Echo uses any connected server in your fleet.
                   </p>
                 )}
 
@@ -1218,7 +1224,7 @@ export function RulesView({
                 ? `Learned & manual rules (${rules.length})`
                 : "Learned & manual rules"
             }
-            description="Guides routine choices — never overrides safeguards set above."
+            description="Guides routine choices. Never overrides safeguards set above."
             headerAction={
               <Button
                 variant="outline"
@@ -1237,7 +1243,7 @@ export function RulesView({
             }
           >
             {showAddRule ? (
-              <div className="flex flex-col gap-2 bg-muted px-3 py-3 sm:flex-row sm:items-center sm:px-4">
+              <div className="flex flex-col gap-2 bg-muted/40 px-3 py-3 sm:flex-row sm:items-center sm:px-4">
                 <Input
                   autoFocus
                   size="compact"
@@ -1257,13 +1263,13 @@ export function RulesView({
                 />
                 <div className="flex shrink-0 items-center gap-1.5">
                   <Button
-                    size="xs"
+                    size="compact"
                     disabled={!newRuleInput.trim() || isPending("rule:create")}
                     onClick={() => void handleAddRule()}
                   >
                     Save rule
                   </Button>
-                  <Button variant="ghost-muted" size="xs" onClick={closeAddRuleForm}>
+                  <Button variant="ghost-muted" size="compact" onClick={closeAddRuleForm}>
                     Cancel
                   </Button>
                 </div>
@@ -1279,65 +1285,59 @@ export function RulesView({
               rules.map((rule) => {
                 const rulePending = isPending(`rule:${rule.id}`);
                 return (
-                  <div
+                  <SettingsRow
                     key={rule.id}
-                    className="flex items-center justify-between gap-3 px-3 py-3 sm:px-4"
-                  >
-                    <div className="flex min-w-0 flex-1 items-start gap-3">
-                      <Switch
-                        size="sm"
-                        className="mt-0.5"
-                        checked={rule.enabled}
-                        disabled={rulePending}
-                        aria-label={`Toggle rule: ${rule.text}`}
-                        onCheckedChange={(checked) =>
-                          void handleToggleRule(rule, Boolean(checked))
-                        }
-                      />
-                      <div className="min-w-0 flex-1 space-y-0.5">
-                        <p
-                          className={cn(
-                            "text-sm leading-snug",
-                            rule.enabled
-                              ? "text-foreground"
-                              : "text-muted-foreground line-through",
-                          )}
-                        >
-                          {rule.text}
-                        </p>
-                        <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-2xs text-muted-foreground tabular-nums">
-                          {rule.sourceActionId ? (
-                            <button
-                              type="button"
-                              onClick={() =>
-                                void navigate({
-                                  to: "/echo/actions/$actionId",
-                                  params: { actionId: rule.sourceActionId! },
-                                })
-                              }
-                              className="inline-flex cursor-pointer items-center gap-0.5 font-medium text-muted-foreground transition-colors hover:text-foreground hover:underline"
-                            >
-                              <span>From Action</span>
-                              <ArrowUpRightIcon className="size-3" />
-                            </button>
-                          ) : (
-                            <span>Added manually</span>
-                          )}
-                          <span aria-hidden="true">·</span>
-                          <span>{relativeTime(rule.createdAt)}</span>
-                        </div>
+                    title={
+                      <span className={cn(!rule.enabled && "text-muted-foreground line-through")}>
+                        {rule.text}
+                      </span>
+                    }
+                    status={
+                      <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-2xs text-muted-foreground tabular-nums">
+                        {rule.sourceActionId ? (
+                          <InlineButton
+                            tone="muted"
+                            className="text-2xs"
+                            onClick={() =>
+                              void navigate({
+                                to: "/echo/actions/$actionId",
+                                params: { actionId: rule.sourceActionId! },
+                              })
+                            }
+                          >
+                            <span>From Action</span>
+                            <ArrowUpRightIcon className="size-3" />
+                          </InlineButton>
+                        ) : (
+                          <span>Added manually</span>
+                        )}
+                        <span aria-hidden="true">·</span>
+                        <span>{relativeTime(rule.createdAt)}</span>
                       </div>
-                    </div>
-                    <Button
-                      variant="ghost-destructive"
-                      size="icon-xs"
-                      disabled={rulePending}
-                      aria-label={`Delete rule: ${rule.text}`}
-                      onClick={() => void handleDeleteRule(rule)}
-                    >
-                      <Trash2Icon className="size-3.5" />
-                    </Button>
-                  </div>
+                    }
+                    control={
+                      <div className="flex items-center gap-2">
+                        <Switch
+                          size="sm"
+                          checked={rule.enabled}
+                          disabled={rulePending}
+                          aria-label={`Toggle rule: ${rule.text}`}
+                          onCheckedChange={(checked) =>
+                            void handleToggleRule(rule, Boolean(checked))
+                          }
+                        />
+                        <Button
+                          variant="ghost-destructive"
+                          size="icon-xs"
+                          disabled={rulePending}
+                          aria-label={`Delete rule: ${rule.text}`}
+                          onClick={() => void handleDeleteRule(rule)}
+                        >
+                          <Trash2Icon className="size-3.5" />
+                        </Button>
+                      </div>
+                    }
+                  />
                 );
               })
             )}
@@ -1357,7 +1357,7 @@ export function RulesView({
             <WorkspaceBreadcrumbItem>
               <button
                 type="button"
-                className="inline-flex min-w-0 max-w-full cursor-pointer items-center gap-1.5 rounded-sm text-muted-foreground transition-colors hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring focus-visible:outline-hidden"
+                className={ECHO_BREADCRUMB_LINK_CLASS}
                 onClick={() =>
                   void navigate({
                     to: "/echo/projects/$projectId/board",
@@ -1371,9 +1371,7 @@ export function RulesView({
                 </WorkspaceBreadcrumbText>
               </button>
             </WorkspaceBreadcrumbItem>
-            <WorkspaceBreadcrumbSeparator>
-              <WorkspaceBreadcrumbText>/</WorkspaceBreadcrumbText>
-            </WorkspaceBreadcrumbSeparator>
+            <WorkspaceBreadcrumbSeparator />
             <WorkspaceBreadcrumbItem current>
               <WorkspaceBreadcrumbText>Rules</WorkspaceBreadcrumbText>
             </WorkspaceBreadcrumbItem>
@@ -1385,7 +1383,7 @@ export function RulesView({
         scrollFade
         focusRing={false}
         viewportTabIndex={-1}
-        className="topbar-scroll-fade min-h-0 flex-1"
+        className="min-h-0 flex-1"
       >
         <div className="mx-auto max-w-[840px] space-y-7 px-6 pt-8 pb-20 sm:px-10">
           {sectionsContent}

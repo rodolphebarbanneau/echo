@@ -6,6 +6,7 @@ import {
   ECHO_RPC_METHODS,
   ECHO_RPC_REQUIRED_SCOPES,
   EchoRpcError,
+  GoalCloseMode,
   OrchestratorProfile,
   ProjectPolicyPatch,
   WidgetSize,
@@ -64,6 +65,8 @@ import { WidgetRunner, type WidgetTemplate } from "../widgets/WidgetRunner.ts";
 import { SubprocessWidgetSandbox, type WidgetSandbox } from "../widgets/WidgetSandbox.ts";
 import { ChangeFeed } from "./ChangeFeed.ts";
 
+const isEchoRpcError = Schema.is(EchoRpcError);
+const decodeGoalCloseMode = Schema.decodeUnknownSync(GoalCloseMode);
 const decodeOrchestratorProfile = Schema.decodeUnknownSync(OrchestratorProfile);
 const decodeProjectPolicyPatch = Schema.decodeUnknownSync(ProjectPolicyPatch);
 const decodeWidgetSize = Schema.decodeUnknownSync(WidgetSize);
@@ -326,7 +329,7 @@ export class EchoEngine {
           const orchThreadId = event.threadId;
           const rejectText = matchingWidget
             ? "Host shell, file, and search tools are disabled on Echo widget builder threads. Use echo_read_widget, echo_upsert_widget, and echo_check_widget only."
-            : "Host shell, file, and search tools are disabled on Echo orchestrator threads. Use Echo MCP tools (echo_*) only — call echo_build_widget to create or update custom widgets in their dedicated builder thread.";
+            : "Host shell, file, and search tools are disabled on Echo orchestrator threads. Use Echo MCP tools (echo_*) only. Call echo_build_widget to create or update custom widgets in their dedicated builder thread.";
           this.store.commit(
             "system:orchestrator_guard",
             "orchestrator.approval_auto_declined",
@@ -549,7 +552,7 @@ export class EchoEngine {
       return result;
     } catch (err) {
       this.metrics.rpcErrors += 1;
-      if (Schema.is(EchoRpcError)(err)) throw err;
+      if (isEchoRpcError(err)) throw err;
       throw new EchoRpcError({
         code: "internal",
         reason: err instanceof Error ? err.message : String(err),
@@ -581,7 +584,7 @@ export class EchoEngine {
       if (!project) {
         throw new EchoRpcError({ code: "not_found", reason: `Project not found: ${echoProjectId}` });
       }
-      title = `Echo Orchestrator — ${project.name}`;
+      title = `Echo Orchestrator - ${project.name}`;
       existingThreadId = project.orchestratorThreadId;
       const policy = this.store.getPolicy(echoProjectId);
       if (policy) {
@@ -1218,8 +1221,31 @@ export class EchoEngine {
             question,
           });
         }
+        const parts: Array<string> = [];
+        if (action.summary.trim().length > 0) {
+          parts.push(action.summary.trim());
+        }
+        if (action.recommendation?.rationale) {
+          const recOpt = action.recommendation.optionId
+            ? action.options.find((opt) => opt.id === action.recommendation?.optionId)
+            : null;
+          parts.push(
+            recOpt
+              ? `**Recommended (${recOpt.label}):** ${action.recommendation.rationale}`
+              : `**Recommendation:** ${action.recommendation.rationale}`,
+          );
+        }
+        if (action.options.length > 0) {
+          const optionLines = action.options
+            .map((opt) => (opt.hint ? `- **${opt.label}**: ${opt.hint}` : `- **${opt.label}**`))
+            .join("\n");
+          parts.push(`**Options:**\n${optionLines}`);
+        }
+        parts.push(
+          "_No live worker thread is attached to this Action, so this summary is drawn from the Action context above._",
+        );
         return {
-          answer: `Re: "${question}"\n\nAction context: ${action.ask}\n\n${action.summary}`,
+          answer: parts.join("\n\n"),
           sideChatThreadId: null,
         };
       }
@@ -1247,7 +1273,9 @@ export class EchoEngine {
         const goal = this.store.updateGoal(actor, goalId, {
           ...(payload.title === undefined ? {} : { title: requireRpcString(payload, "title") }),
           ...(payload.dueAt === undefined ? {} : { dueAt: payload.dueAt as IsoDateTime | null }),
-          ...(payload.closeMode === undefined ? {} : { closeMode: payload.closeMode as any }),
+          ...(payload.closeMode === undefined
+            ? {}
+            : { closeMode: this.parseGoalCloseMode(payload.closeMode) }),
           ...(payload.loopEnabled === undefined ? {} : { loopEnabled: Boolean(payload.loopEnabled) }),
           ...(payload.loopSchedule === undefined
             ? {}
@@ -2055,6 +2083,17 @@ export class EchoEngine {
       throw new EchoRpcError({ code: "not_found", reason: `Check not found: ${checkId}` });
     }
     return check;
+  }
+
+  private parseGoalCloseMode(raw: unknown): GoalCloseMode {
+    try {
+      return decodeGoalCloseMode(raw);
+    } catch {
+      throw new EchoRpcError({
+        code: "invalid_input",
+        reason: `Invalid goal closeMode: ${String(raw)} (expected "all_checks", "manual", or "standing").`,
+      });
+    }
   }
 
   private parseWidgetSize(raw: unknown): WidgetSize {

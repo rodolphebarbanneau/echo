@@ -258,6 +258,7 @@ export function collectOrchestratorThreadIds(state: EchoClientState): ReadonlySe
 }
 
 const INTERNAL_ECHO_PATH_RE = /(?:^|[\\/])\.echo(?:[\\/]|$)/i;
+const INTERNAL_ORCHESTRATOR_TITLE_RE = /^Echo Orchestrator [-\u2014] /;
 
 /**
  * Returns true when a T3 project represents internal Echo Master machinery
@@ -284,8 +285,7 @@ export function isInternalEchoT3Project(
   const title = (project.title ?? "").trim();
   if (
     title === "Echo Home Orchestrator" ||
-    title.startsWith("Echo Orchestrator — ") ||
-    title.startsWith("Echo Orchestrator - ") ||
+    INTERNAL_ORCHESTRATOR_TITLE_RE.test(title) ||
     title.startsWith("Widget · ")
   ) {
     return true;

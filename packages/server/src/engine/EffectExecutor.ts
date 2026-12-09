@@ -1,7 +1,6 @@
 import {
   effectClassOf,
   type Action,
-  type ActionId,
   type EchoProjectId,
   type EffectId,
   type EffectPayload,
