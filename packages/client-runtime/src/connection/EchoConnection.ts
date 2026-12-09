@@ -34,22 +34,30 @@ export function createMutationId(): ClientMutationId {
 }
 
 /**
- * Single-origin HTTP + SSE transport against `/api/echo/rpc` and `/api/echo/events`.
- * Uses credentials: "include" so T3 Code browser session cookies work automatically,
- * and supports optional Bearer/DPoP headers for native/mobile clients.
+ * HTTP + SSE transport against `/api/echo/rpc` and `/api/echo/events`.
+ * Supports same-origin browser cookies (`credentials: "include"`) as well as cross-origin
+ * Electron Desktop / mobile Bearer auth (`credentials: "omit"` + `getAuthHeaders`, streaming
+ * SSE via `fetch` so `Authorization` headers work cleanly without leaking tokens in URLs).
  */
 export function createHttpEchoTransport(options?: {
   readonly baseUrl?: string;
+  readonly getBaseUrl?: () => string;
+  readonly credentials?: RequestCredentials;
   readonly getAuthHeaders?: () => Promise<Record<string, string>> | Record<string, string>;
 }): EchoTransport {
-  const baseUrl = (options?.baseUrl ?? "").replace(/\/$/u, "");
+  const credentials: RequestCredentials = options?.credentials ?? "include";
+  const resolveBaseUrl = (): string => {
+    const raw = options?.getBaseUrl ? options.getBaseUrl() : (options?.baseUrl ?? "");
+    return raw.replace(/\/+$/u, "");
+  };
 
   return {
     async call<TResult>(method: EchoRpcMethod, payload: unknown): Promise<TResult> {
+      const baseUrl = resolveBaseUrl();
       const authHeaders = (await options?.getAuthHeaders?.()) ?? {};
       const response = await fetch(`${baseUrl}/api/echo/rpc`, {
         method: "POST",
-        credentials: "include",
+        credentials,
         headers: {
           "content-type": "application/json",
           ...authHeaders,
@@ -88,31 +96,132 @@ export function createHttpEchoTransport(options?: {
       let closed = false;
       let retryTimer: ReturnType<typeof setTimeout> | null = null;
       let eventSource: EventSource | null = null;
+      let activeAbort: AbortController | null = null;
       let currentSince = since;
       let retryAttempt = 0;
 
-      const connect = () => {
+      const useFetchStream =
+        typeof options?.getAuthHeaders === "function" ||
+        credentials === "omit" ||
+        typeof EventSource === "undefined";
+
+      const handleParsedEvent = (rawData: string) => {
+        const event = JSON.parse(rawData) as EchoSyncEvent;
+        if (event.type === "snapshot") {
+          currentSince = event.snapshot.revision;
+        } else {
+          currentSince = event.revision;
+        }
+        onEvent(event);
+      };
+
+      const scheduleReconnect = (reconnectFn: () => void) => {
         if (closed) return;
+        const delayMs = computeRetryDelayMs(retryAttempt);
+        retryAttempt += 1;
+        retryTimer = setTimeout(() => {
+          retryTimer = null;
+          reconnectFn();
+        }, delayMs);
+      };
+
+      const connectFetchSse = async () => {
+        if (closed) return;
+        const controller = new AbortController();
+        activeAbort = controller;
+        try {
+          const baseUrl = resolveBaseUrl();
+          const authHeaders = (await options?.getAuthHeaders?.()) ?? {};
+          if (closed) return;
+          const query =
+            currentSince !== undefined && currentSince >= 0 ? `?since=${currentSince}` : "";
+          const url = `${baseUrl}/api/echo/events${query}`;
+          const response = await fetch(url, {
+            method: "GET",
+            credentials,
+            headers: {
+              accept: "text/event-stream",
+              ...authHeaders,
+            },
+            signal: controller.signal,
+          });
+          if (!response.ok) {
+            throw new Error(`Echo live event stream failed (${response.status})`);
+          }
+          if (!response.body) {
+            throw new Error("Echo live event stream response has no readable body");
+          }
+          retryAttempt = 0;
+          const reader = response.body.getReader();
+          const decoder = new TextDecoder("utf-8");
+          let buffer = "";
+
+          const flushFrame = (rawFrame: string) => {
+            const dataLines: Array<string> = [];
+            for (const line of rawFrame.split(/\r?\n/u)) {
+              if (line.length === 0 || line.startsWith(":")) continue;
+              if (line.startsWith("data:")) {
+                dataLines.push(line.slice(5).replace(/^ /u, ""));
+              }
+            }
+            if (dataLines.length === 0) return;
+            try {
+              handleParsedEvent(dataLines.join("\n"));
+            } catch (error) {
+              onError(error instanceof Error ? error : new Error(String(error)));
+            }
+          };
+
+          for (;;) {
+            if (closed) break;
+            const { done, value } = await reader.read();
+            if (done || closed) break;
+            buffer += decoder.decode(value, { stream: true });
+            const frames = buffer.split(/\r?\n\r?\n/u);
+            buffer = frames.pop() ?? "";
+            for (const frame of frames) {
+              if (frame.trim().length > 0) {
+                flushFrame(frame);
+              }
+            }
+          }
+          if (!closed) {
+            buffer += decoder.decode();
+            if (buffer.trim().length > 0) {
+              flushFrame(buffer);
+            }
+            throw new Error("Echo live event stream disconnected; reconnecting...");
+          }
+        } catch (error) {
+          if (closed || controller.signal.aborted) return;
+          onError(error instanceof Error ? error : new Error(String(error)));
+          scheduleReconnect(() => {
+            void connectFetchSse();
+          });
+        } finally {
+          if (activeAbort === controller) {
+            activeAbort = null;
+          }
+        }
+      };
+
+      const connectEventSource = () => {
+        if (closed) return;
+        const baseUrl = resolveBaseUrl();
         const query = currentSince !== undefined && currentSince >= 0 ? `?since=${currentSince}` : "";
         const url = `${baseUrl}/api/echo/events${query}`;
         if (typeof EventSource === "undefined") {
           onError(new Error("EventSource unavailable in this runtime"));
           return;
         }
-        eventSource = new EventSource(url, { withCredentials: true });
+        eventSource = new EventSource(url, { withCredentials: credentials === "include" });
         eventSource.onopen = () => {
           retryAttempt = 0;
         };
         eventSource.onmessage = (msg) => {
           retryAttempt = 0;
           try {
-            const event = JSON.parse(msg.data as string) as EchoSyncEvent;
-            if (event.type === "snapshot") {
-              currentSince = event.snapshot.revision;
-            } else {
-              currentSince = event.revision;
-            }
-            onEvent(event);
+            handleParsedEvent(msg.data as string);
           } catch (error) {
             onError(error instanceof Error ? error : new Error(String(error)));
           }
@@ -122,17 +231,16 @@ export function createHttpEchoTransport(options?: {
           eventSource = null;
           if (!closed) {
             onError(new Error("Echo live event stream disconnected; reconnecting..."));
-            const delayMs = computeRetryDelayMs(retryAttempt);
-            retryAttempt += 1;
-            retryTimer = setTimeout(() => {
-              retryTimer = null;
-              connect();
-            }, delayMs);
+            scheduleReconnect(connectEventSource);
           }
         };
       };
 
-      connect();
+      if (useFetchStream) {
+        void connectFetchSse();
+      } else {
+        connectEventSource();
+      }
 
       return () => {
         closed = true;
@@ -140,6 +248,8 @@ export function createHttpEchoTransport(options?: {
           clearTimeout(retryTimer);
           retryTimer = null;
         }
+        activeAbort?.abort();
+        activeAbort = null;
         eventSource?.close();
         eventSource = null;
       };

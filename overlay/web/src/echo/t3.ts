@@ -294,3 +294,5 @@ export { createModelSelection } from "@t3tools/shared/model";
 export { resolveEventKeys } from "@t3tools/shared/keybindings";
 export { useRightPanelStore } from "~/rightPanelStore";
 export type { SidebarRouteReveal } from "~/components/sidebar/routeReveal";
+export { resolvePrimaryEnvironmentHttpUrl } from "~/environments/primary/target";
+export { readDesktopPrimaryBearerToken } from "~/environments/primary/desktopAuth";

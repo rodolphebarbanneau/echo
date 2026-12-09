@@ -402,4 +402,95 @@ describe("EchoConnection lifecycle, /pair 401 retry & SSE transport", () => {
     expect(conn.getState().revision).toBe(2);
     conn.stop();
   });
+
+  it("supports dynamic getBaseUrl, credentials:'omit', Bearer auth headers, and fetch-based SSE streaming for Electron Desktop", async () => {
+    const encoder = new TextEncoder();
+    const fetchCalls: Array<{
+      readonly url: string;
+      readonly method: string;
+      readonly credentials: RequestCredentials | undefined;
+      readonly headers: Record<string, string>;
+    }> = [];
+
+    const sseBody = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(encoder.encode(": keepalive\n\n"));
+        controller.enqueue(
+          encoder.encode(
+            `data: ${JSON.stringify({
+              type: "delta",
+              revision: 4,
+              changes: [{ kind: "home_orchestrator_thread", threadId: "thr_desktop_4" }],
+            })}\n\n`,
+          ),
+        );
+      },
+    });
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string, init?: RequestInit) => {
+        fetchCalls.push({
+          url: input,
+          method: init?.method ?? "GET",
+          credentials: init?.credentials,
+          headers: (init?.headers ?? {}) as Record<string, string>,
+        });
+        if (input.endsWith("/api/echo/rpc")) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ ok: true, result: makeHello(3) }),
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          body: sseBody,
+        };
+      }),
+    );
+
+    let currentPort = 41234;
+    const transport = createHttpEchoTransport({
+      getBaseUrl: () => `http://127.0.0.1:${currentPort}/`,
+      credentials: "omit",
+      getAuthHeaders: async () => ({ authorization: "Bearer desktop-secret-token" }),
+    });
+
+    const hello = await transport.call<EchoHello>("echo.hello", {});
+    expect(hello.revision).toBe(3);
+    expect(fetchCalls[0]).toMatchObject({
+      url: "http://127.0.0.1:41234/api/echo/rpc",
+      method: "POST",
+      credentials: "omit",
+      headers: {
+        "content-type": "application/json",
+        authorization: "Bearer desktop-secret-token",
+      },
+    });
+
+    currentPort = 41235;
+    const received: Array<EchoSyncEvent> = [];
+    const unsubscribe = transport.subscribe(
+      3,
+      (ev) => received.push(ev),
+      () => {},
+    );
+
+    await vi.waitFor(() => {
+      expect(received).toHaveLength(1);
+    });
+    expect(fetchCalls[1]).toMatchObject({
+      url: "http://127.0.0.1:41235/api/echo/events?since=3",
+      method: "GET",
+      credentials: "omit",
+      headers: {
+        accept: "text/event-stream",
+        authorization: "Bearer desktop-secret-token",
+      },
+    });
+    expect(received[0]).toMatchObject({ type: "delta", revision: 4 });
+    unsubscribe();
+  });
 });

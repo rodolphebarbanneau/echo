@@ -569,6 +569,38 @@ async function runElectronServerSmoke(
       throw new Error(`[smoke] Expected 401 on unauth /api/echo/rpc, got ${unauthRpc.status}`);
     }
 
+    // 2b. Verify CORS preflight from Electron Desktop origin (`echo://app`) succeeds for RPC + SSE
+    for (const [pathname, method, reqHeaders] of [
+      ["/api/echo/rpc", "POST", "authorization,content-type"],
+      ["/api/echo/events", "GET", "authorization"],
+    ] as const) {
+      const preflightRes = await fetch(`${baseUrl}${pathname}`, {
+        method: "OPTIONS",
+        headers: {
+          origin: "echo://app",
+          "access-control-request-method": method,
+          "access-control-request-headers": reqHeaders,
+        },
+      });
+      if (!preflightRes.ok) {
+        throw new Error(
+          `[smoke] CORS preflight OPTIONS ${pathname} failed (${preflightRes.status})`,
+        );
+      }
+      const allowOrigin = preflightRes.headers.get("access-control-allow-origin");
+      const allowHeaders = (preflightRes.headers.get("access-control-allow-headers") ?? "").toLowerCase();
+      if (allowOrigin !== "echo://app" && allowOrigin !== "*") {
+        throw new Error(
+          `[smoke] Unexpected Access-Control-Allow-Origin on OPTIONS ${pathname}: ${String(allowOrigin)}`,
+        );
+      }
+      if (!allowHeaders.includes("authorization")) {
+        throw new Error(
+          `[smoke] OPTIONS ${pathname} missing 'authorization' in Access-Control-Allow-Headers: ${allowHeaders}`,
+        );
+      }
+    }
+
     // 3. Exchange pairing token from packaged Electron desktop origin (`echo://app`)
     const sessRes = await fetch(`${baseUrl}/api/auth/browser-session`, {
       method: "POST",

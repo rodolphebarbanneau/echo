@@ -17,7 +17,11 @@ import { useNavigate } from "@tanstack/react-router";
 import { RefreshCwIcon, WifiOffIcon } from "lucide-react";
 import { createContext, use, useEffect, useState, type ReactNode } from "react";
 import "./echo.css";
-import { Button } from "./t3";
+import {
+  Button,
+  readDesktopPrimaryBearerToken,
+  resolvePrimaryEnvironmentHttpUrl,
+} from "./t3";
 
 type RetryableEchoConnection = EchoConnection & {
   readonly retryNow?: () => Promise<void>;
@@ -44,11 +48,65 @@ async function retryEchoConnection(connection: EchoConnection): Promise<void> {
   await connection.start();
 }
 
+function isSameOriginBrowserPrimary(): boolean {
+  if (
+    typeof window === "undefined" ||
+    window.desktopBridge !== undefined ||
+    !window.location.origin.startsWith("http")
+  ) {
+    return false;
+  }
+  try {
+    return new URL(resolvePrimaryEnvironmentHttpUrl("/")).origin === window.location.origin;
+  } catch {
+    return true;
+  }
+}
+
+function resolveEchoMasterBaseUrl(): string {
+  if (typeof window === "undefined") {
+    return "";
+  }
+  if (window.desktopBridge !== undefined || !window.location.origin.startsWith("http")) {
+    try {
+      return resolvePrimaryEnvironmentHttpUrl("/").replace(/\/+$/u, "");
+    } catch (error) {
+      if (
+        error instanceof Error &&
+        error.name === "PrimaryEnvironmentProtocolUnsupportedError"
+      ) {
+        throw new Error("Waiting for local Echo Master backend...", { cause: error });
+      }
+      throw error;
+    }
+  }
+  try {
+    return resolvePrimaryEnvironmentHttpUrl("/").replace(/\/+$/u, "");
+  } catch {
+    return "";
+  }
+}
+
+function createPrimaryEchoTransport() {
+  if (isSameOriginBrowserPrimary()) {
+    return createHttpEchoTransport({
+      getBaseUrl: resolveEchoMasterBaseUrl,
+      credentials: "include",
+    });
+  }
+  return createHttpEchoTransport({
+    getBaseUrl: resolveEchoMasterBaseUrl,
+    credentials: "omit",
+    getAuthHeaders: async () => {
+      const token = await readDesktopPrimaryBearerToken();
+      return token ? { authorization: `Bearer ${token}` } : {};
+    },
+  });
+}
+
 export function EchoProvider({ children }: { readonly children: ReactNode }) {
-  // Single-origin networking: always same origin as the served app (Spec 3.2)
-  const [connection] = useState(
-    () => new EchoConnection(createHttpEchoTransport({ baseUrl: "" })),
-  );
+  // Resolves same-origin cookies in browsers and primary local httpBaseUrl + Bearer token in Electron Desktop.
+  const [connection] = useState(() => new EchoConnection(createPrimaryEchoTransport()));
   const [state, setState] = useState<EchoClientState>(() => emptyEchoState());
 
   const retryConnection = () => retryEchoConnection(connection);

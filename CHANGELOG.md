@@ -2,6 +2,12 @@
 
 All notable changes to Echo are documented in this file.
 
+## [0.1.0-alpha.2] - 2026-12-09
+
+### Fixed
+- **Electron Desktop Master Connection (`405` / CORS):** Resolved the primary local Echo Master `httpBaseUrl` dynamically via `window.desktopBridge` instead of posting to `echo://app/api/echo/rpc`, authenticated packaged desktop RPC requests with `credentials: "omit"` and `Authorization: Bearer <token>`, and streamed `/api/echo/events` SSE over `fetch` (`ReadableStream`) so live sync works seamlessly in packaged Windows, macOS, and Linux apps.
+- **Website & Release Hygiene:** Matched `echo.brbnn.com` favicon to the full-bleed adaptive Echo tab icon, fixed Linux x64 primary download asset detection (`x86_64.AppImage`), and cleaned up site/README navigation and naming.
+
 ## [0.1.0-alpha.1] - 2026-12-09
 
 First public alpha release of Echo built on pinned upstream T3 Code (`v0.1.14`).
