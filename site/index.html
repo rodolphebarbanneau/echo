@@ -6,10 +6,10 @@
   <title>Echo · Orchestrate every coding agent</title>
   <meta
     name="description"
-    content="Goal-driven orchestration, spatial Overview (Orbit), consolidated Action triage, and native widget boards layered cleanly on top of T3 Code."
+    content="Goal-driven orchestration, spatial Overview (Orbit), consolidated Action triage, and native widget boards built on top of T3 Code."
   />
   <link rel="canonical" href="https://echo.brbnn.com/" />
-  <meta name="theme-color" content="#07080b" />
+  <meta name="theme-color" content="#000000" />
 
   <meta property="og:type" content="website" />
   <meta property="og:site_name" content="Echo" />
@@ -17,7 +17,7 @@
   <meta property="og:title" content="Echo · Orchestrate every coding agent" />
   <meta
     property="og:description"
-    content="Answer only what needs your call. Spatial Overview, consolidated Action inbox, deterministic Goals and checks, and native widget boards built on top of T3 Code."
+    content="Spatial Overview, consolidated Action inbox, deterministic goals and checks, and native widget boards on top of T3 Code."
   />
   <meta property="og:image" content="https://echo.brbnn.com/assets/og-card.png" />
   <meta property="og:image:width" content="1200" />
@@ -28,7 +28,7 @@
   <meta name="twitter:title" content="Echo · Orchestrate every coding agent" />
   <meta
     name="twitter:description"
-    content="Goal-driven orchestration, spatial Overview (Orbit), Action Inbox, and native widget boards built on top of T3 Code."
+    content="Goal-driven orchestration, spatial Overview (Orbit), Action Inbox, and native widget boards on top of T3 Code."
   />
   <meta name="twitter:image" content="https://echo.brbnn.com/assets/og-card.png" />
 
@@ -43,641 +43,709 @@
     href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap"
   />
   <link rel="stylesheet" href="/styles.css" />
-  <script type="application/ld+json">
-    {
-      "@context": "https://schema.org",
-      "@type": "SoftwareApplication",
-      "name": "Echo",
-      "applicationCategory": "DeveloperApplication",
-      "operatingSystem": "macOS, Windows, Linux",
-      "url": "https://echo.brbnn.com/",
-      "downloadUrl": "https://github.com/rodolphebarbanneau/echo/releases",
-      "softwareVersion": "0.1.0-alpha.1",
-      "license": "https://github.com/rodolphebarbanneau/echo/blob/main/LICENSE",
-      "description": "Goal-driven orchestration, spatial Overview (Orbit), consolidated Action triage, and native widget boards layered cleanly on top of T3 Code."
-    }
-  </script>
 </head>
 <body>
-  <header class="nav">
-    <div class="nav-inner">
-      <a href="/" class="brand" aria-label="Echo home">
-        <svg class="brand-mark" viewBox="17 17 86 86" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
-          <path d="M20 100L100 20" stroke="#ffb000" stroke-width="2.2" />
-          <path d="M95.85 42.25A40 40 0 1 1 77.75 24.15" stroke="currentColor" stroke-width="2.2" />
-          <rect x="80.28" y="23.72" width="16" height="16" fill="#3d7bff" />
-          <path d="M60 44h16v16H60Z" fill="#ff4322" />
-          <circle cx="60" cy="60" r="18" stroke="currentColor" stroke-width="12" />
-        </svg>
-        <span class="brand-name">Echo</span>
-        <span class="brand-badge" data-release-version>v0.1.0-alpha.1</span>
-      </a>
-
-      <nav class="nav-links" aria-label="Primary navigation">
-        <a class="nav-link" href="#features">Features</a>
-        <a class="nav-link" href="#agents">Agents</a>
-        <a class="nav-link" href="#architecture">Architecture</a>
-        <a class="nav-link" href="#download">Download</a>
-        <a
-          class="nav-link"
-          href="https://github.com/rodolphebarbanneau/echo/blob/main/docs/specs.md"
-          target="_blank"
-          rel="noopener noreferrer"
-        >Specs</a>
-      </nav>
-
-      <div class="nav-actions">
-        <a
-          class="nav-gh"
-          href="https://github.com/rodolphebarbanneau/echo"
-          target="_blank"
-          rel="noopener noreferrer"
-          aria-label="Echo on GitHub"
-        >
-          <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-            <path d="M12 .5C5.65.5.5 5.65.5 12a11.5 11.5 0 007.86 10.93c.58.1.79-.25.79-.56v-2c-3.2.69-3.88-1.37-3.88-1.37-.52-1.33-1.27-1.69-1.27-1.69-1.04-.71.08-.7.08-.7 1.15.08 1.76 1.18 1.76 1.18 1.02 1.76 2.68 1.25 3.33.96.1-.75.4-1.25.72-1.54-2.55-.29-5.24-1.27-5.24-5.67 0-1.25.45-2.28 1.18-3.08-.12-.29-.51-1.45.11-3.02 0 0 .96-.31 3.15 1.18a10.96 10.96 0 015.74 0c2.19-1.49 3.15-1.18 3.15-1.18.62 1.57.23 2.73.11 3.02.74.8 1.18 1.83 1.18 3.08 0 4.41-2.7 5.38-5.27 5.66.41.36.78 1.06.78 2.13v3.16c0 .31.21.67.8.56A11.5 11.5 0 0023.5 12C23.5 5.65 18.35.5 12 .5z" />
-          </svg>
-          <span>GitHub</span>
-          <span class="nav-gh-stars" id="nav-stars" hidden>
-            <svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-              <path d="M12 2.3l2.9 5.88 6.49.94-4.7 4.58 1.11 6.47L12 17.12l-5.8 3.05 1.11-6.47-4.7-4.58 6.49-.94L12 2.3z" />
-            </svg>
-            <span id="nav-stars-count"></span>
-          </span>
-        </a>
-      </div>
-    </div>
-  </header>
-
-  <main>
-    <section class="hero">
-      <div class="hero-backdrop" aria-hidden="true"></div>
-      <div class="hero-grid" aria-hidden="true"></div>
-      <svg class="hero-rings" viewBox="0 0 1360 760" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
-        <circle cx="680" cy="430" r="280" stroke="rgba(255,255,255,0.065)" stroke-dasharray="4 8" stroke-width="1.2" />
-        <circle cx="680" cy="430" r="460" stroke="rgba(255,255,255,0.04)" stroke-width="1" />
-        <circle cx="680" cy="430" r="640" stroke="rgba(255,255,255,0.025)" stroke-width="1" />
-      </svg>
-
-      <div class="container hero-inner">
-        <a
-          class="hero-pill"
-          href="https://github.com/rodolphebarbanneau/echo/releases"
-          target="_blank"
-          rel="noopener noreferrer"
-        >
-          <span class="hero-pill-dot" aria-hidden="true"></span>
-          <span class="hero-pill-tag" data-release-version>v0.1.0-alpha.1</span>
-          <span>Open-source desktop alpha · Built on T3 Code</span>
-        </a>
-
-        <h1 class="hero-title">
-          Orchestrate every coding agent.
-          <span class="hero-title-accent">Answer only what needs your call.</span>
-        </h1>
-
-        <p class="hero-sub">
-          Echo turns your coding agent fleet into a calm, goal-driven control plane with spatial Overview, a consolidated Action inbox, deterministic checks, and native widget boards.
-        </p>
-
-        <div class="hero-actions">
-          <a
-            id="hero-download-btn"
-            class="btn btn-primary btn-lg"
-            href="https://github.com/rodolphebarbanneau/echo/releases"
-          >
-            <svg class="dl-icon dl-icon--apple" viewBox="0 0 814 1000" aria-hidden="true"><path fill="currentColor" d="M788.1 340.9c-5.8 4.5-108.2 62.2-108.2 190.5 0 148.4 130.3 200.9 134.2 202.2-.6 3.2-20.7 71.9-68.7 141.9-42.8 61.6-87.5 123.1-155.5 123.1s-85.5-39.5-164-39.5c-76.5 0-103.7 40.8-165.9 40.8s-105.6-57-155.5-127C46.7 790.7 0 663 0 541.8c0-194.4 126.4-297.5 250.8-297.5 66.1 0 121.2 43.4 162.7 43.4 39.5 0 101.1-46 176.3-46 28.5 0 130.9 2.6 198.3 99.2zm-234-181.5c31.1-36.9 53.1-88.1 53.1-139.3 0-7.1-.6-14.3-1.9-20.1-50.6 1.9-110.8 33.7-147.1 75.8-28.5 32.4-55.1 83.6-55.1 135.5 0 7.8 1.3 15.6 1.9 18.1 3.2.6 8.4 1.3 13.6 1.3 45.4 0 102.5-30.4 135.5-71.3z"/></svg>
-            <svg class="dl-icon dl-icon--windows" viewBox="0 0 88 88" aria-hidden="true"><path fill="currentColor" d="m0 12.402 35.687-4.86.016 34.423-35.67.203zm35.67 33.529.028 34.453L.028 75.48.026 45.7zm4.326-39.025L87.314 0v41.527l-47.318.376zm47.329 39.349-.011 41.34-47.318-6.678-.066-34.739z"/></svg>
-            <svg class="dl-icon dl-icon--linux" viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M12.504 0c-.155 0-.315.008-.48.021-4.226.333-3.105 4.807-3.17 6.298-.076 1.092-.3 1.953-1.05 3.02-.885 1.051-2.127 2.75-2.716 4.521-.278.832-.41 1.684-.287 2.489a.424.424 0 00-.11.135c-.26.268-.45.6-.663.839-.199.199-.485.267-.797.4-.313.136-.658.269-.864.68-.09.189-.136.394-.132.602 0 .199.027.4.055.536.058.399.116.728.04.97-.249.68-.28 1.145-.106 1.484.174.334.535.47.94.601.81.2 1.91.135 2.774.6.926.466 1.866.67 2.616.47.526-.116.97-.464 1.208-.946.587-.003 1.23-.269 2.26-.334.699-.058 1.574.267 2.577.2.025.134.063.198.114.333l.003.003c.391.778 1.113 1.132 1.884 1.071.771-.06 1.592-.536 2.257-1.306.631-.765 1.683-1.084 2.378-1.503.348-.199.629-.469.649-.853.023-.4-.2-.811-.714-1.376v-.097l-.003-.003c-.17-.2-.25-.535-.338-.926-.085-.401-.182-.786-.492-1.046h-.003c-.059-.054-.123-.067-.188-.135a.357.357 0 00-.19-.064c.431-1.278.264-2.55-.173-3.694-.533-1.41-1.465-2.638-2.175-3.483-.796-1.005-1.576-1.957-1.56-3.368.026-2.152.236-6.133-3.544-6.139z"/></svg>
-            <span id="hero-download-label">Download for macOS</span>
-          </a>
-          <a
-            class="btn btn-secondary btn-lg"
-            href="https://github.com/rodolphebarbanneau/echo"
-            target="_blank"
-            rel="noopener noreferrer"
-          >
-            View on GitHub
-          </a>
-          <a class="btn btn-ghost btn-lg" href="#architecture">Run live demo</a>
-        </div>
-
-        <p class="hero-subline">
-          <span>macOS (Apple Silicon &amp; Intel) · Windows x64 · Linux (AppImage &amp; deb)</span>
-          <span aria-hidden="true">·</span>
-          <a href="#download">All installers</a>
-          <span aria-hidden="true">·</span>
-          <span>MIT licensed</span>
-        </p>
-
-        <div class="showcase" id="showcase">
-          <div class="showcase-tabs" role="tablist" aria-label="Echo views">
-            <button
-              type="button"
-              role="tab"
-              aria-selected="true"
-              class="showcase-tab"
-              data-showcase-tab="orbit"
-              data-chrome="Echo · Overview (Orbit)"
-              data-caption="See every active project, ring progress, and waiting decision in one calm spatial view. Press V anywhere to toggle Overview and Dashboard."
-            >
-              <span class="tab-dot tab-dot--amber" aria-hidden="true"></span>
-              Overview (Orbit)
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected="false"
-              class="showcase-tab"
-              data-showcase-tab="actions"
-              data-chrome="Echo · Action Inbox"
-              data-caption="Review diffs, benchmark verdicts, and worker questions in one keyboard-driven inbox. Ask follow-up questions inline before answering."
-            >
-              <span class="tab-dot tab-dot--blue" aria-hidden="true"></span>
-              Action Inbox
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected="false"
-              class="showcase-tab"
-              data-showcase-tab="dashboard"
-              data-chrome="Echo · Dashboard &amp; Widgets"
-              data-caption="Customizable multi-board workspace with live project summaries, built-in reactive cards, custom TypeScript widgets, and a dedicated Orchestrator panel."
-            >
-              <span class="tab-dot tab-dot--red" aria-hidden="true"></span>
-              Dashboard &amp; Widgets
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected="false"
-              class="showcase-tab"
-              data-showcase-tab="goals"
-              data-chrome="Echo · Goals &amp; Deterministic Proof"
-              data-caption="Define outcomes as verifiable checks (PR merged, CI green, file exists, or approved commands) and let continuous wake loops drive work to completion."
-            >
-              <span class="tab-dot tab-dot--green" aria-hidden="true"></span>
-              Goals &amp; Proof
-            </button>
-          </div>
-
-          <div class="showcase-window">
-            <div class="showcase-chrome">
-              <div class="chrome-dots" aria-hidden="true">
-                <span></span><span></span><span></span>
-              </div>
-              <span class="chrome-title" id="showcase-chrome-title">Echo · Overview (Orbit)</span>
-              <span class="chrome-kbd">Press V to toggle</span>
-            </div>
-            <div class="showcase-stage">
-              <img
-                class="showcase-img is-active"
-                data-showcase-img="orbit"
-                src="/assets/screenshots/orbit-overview.png"
-                alt="Echo Overview (Orbit) showing active project rings and pending Actions"
-                width="2160"
-                height="1350"
-                loading="eager"
-                decoding="async"
-              />
-              <img
-                class="showcase-img"
-                data-showcase-img="actions"
-                src="/assets/screenshots/action-inbox.png"
-                alt="Echo Action Inbox showing a PR review verdict, inline Ask-First side chat, and docked answer composer"
-                width="2160"
-                height="1350"
-                loading="lazy"
-                decoding="async"
-              />
-              <img
-                class="showcase-img"
-                data-showcase-img="dashboard"
-                src="/assets/screenshots/dashboard-board.png"
-                alt="Echo Home Dashboard Board with Action triage sidebar, By Project summary, and Orchestrator panel"
-                width="2160"
-                height="1350"
-                loading="lazy"
-                decoding="async"
-              />
-              <img
-                class="showcase-img"
-                data-showcase-img="goals"
-                src="/assets/screenshots/goal-checks.png"
-                alt="Echo Goal detail page with deterministic checks and continuous wake loop controls"
-                width="2160"
-                height="1350"
-                loading="lazy"
-                decoding="async"
-              />
-            </div>
-          </div>
-
-          <p class="showcase-caption" id="showcase-caption">
-            See every active project, ring progress, and waiting decision in one calm spatial view. Press V anywhere to toggle Overview and Dashboard.
-          </p>
-        </div>
-      </div>
-    </section>
-
-    <section class="section" id="features" data-reveal>
-      <div class="container">
-        <div class="section-head">
-          <p class="eyebrow">Capabilities</p>
-          <h2>Everything between a running thread and a shipped goal.</h2>
-          <p>
-            T3 Code already gives you fast local and remote agent threads. Echo layers goal tracking, safe policy enforcement, spatial navigation, and customizable boards directly on top.
-          </p>
-        </div>
-
-        <div class="pillars-grid">
-          <article class="pillar-card">
-            <span class="pillar-icon pillar-icon--amber" aria-hidden="true">
-              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
-                <circle cx="12" cy="12" r="9" stroke-dasharray="3 3" />
-                <circle cx="12" cy="12" r="4" />
-                <circle cx="18.5" cy="6.5" r="2" fill="currentColor" stroke="none" />
-              </svg>
-            </span>
-            <h3>Overview (Orbit)</h3>
-            <p>
-              Every project sits in a calm spatial canvas with live ring progress and color-coded Action marks. Drag projects together into clusters, zoom into a project or goal stage, or flip to Dashboard instantly with <code>V</code>.
-            </p>
-            <div class="pillar-tags">
-              <span class="tag">Project rings</span>
-              <span class="tag">Drag clustering</span>
-              <span class="tag">Rising Orchestrator sheet</span>
-            </div>
-          </article>
-
-          <article class="pillar-card">
-            <span class="pillar-icon pillar-icon--blue" aria-hidden="true">
-              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-                <polyline points="22 12 16 12 14 15 10 15 8 12 2 12" />
-                <path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z" />
-              </svg>
-            </span>
-            <h3>Action Inbox &amp; Inline Ask-First</h3>
-            <p>
-              Worker approvals, buried questions, review-until-clean verdicts, and failed runs land in one triage queue with raw evidence. Toggle <strong>Ask first</strong> (<code>A</code>) to interrogate the diff inline without unblocking the waiting worker.
-            </p>
-            <div class="pillar-tags">
-              <span class="tag">Keyboard triage (1-9, A, E)</span>
-              <span class="tag">One-click Undo</span>
-              <span class="tag">Standing rules</span>
-            </div>
-          </article>
-
-          <article class="pillar-card">
-            <span class="pillar-icon pillar-icon--green" aria-hidden="true">
-              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-                <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
-                <path d="m9 12 2 2 4-4" />
-              </svg>
-            </span>
-            <h3>Deterministic Goals &amp; ActionGate</h3>
-            <p>
-              Progress is measured by deterministic verifiers (<code>pr_merged</code>, <code>ci_green</code>, <code>file_exists</code>, approved commands), never by an agent's self-report. Policy switches and protected branches are enforced in TypeScript before every side effect.
-            </p>
-            <div class="pillar-tags">
-              <span class="tag">Code-enforced guardrails</span>
-              <span class="tag">Continuous wake loops</span>
-              <span class="tag">Review-until-clean</span>
-            </div>
-          </article>
-
-          <article class="pillar-card">
-            <span class="pillar-icon pillar-icon--red" aria-hidden="true">
-              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-                <rect x="3" y="3" width="7" height="7" rx="1.5" />
-                <rect x="14" y="3" width="7" height="7" rx="1.5" />
-                <rect x="14" y="14" width="7" height="7" rx="1.5" />
-                <rect x="3" y="14" width="7" height="7" rx="1.5" />
-              </svg>
-            </span>
-            <h3>Native Widget Boards &amp; SDK</h3>
-            <p>
-              Arrange 11 built-in reactive widgets across Home and project boards, or build custom sandboxed TypeScript widgets with <code>@echo/widget-sdk</code> in dedicated builder threads. Stored in git-backed <code>~/.echo/widgets</code> with zip and Git import/export.
-            </p>
-            <div class="pillar-tags">
-              <span class="tag">Sandboxed @echo/widget-sdk</span>
-              <span class="tag">Split Studio</span>
-              <span class="tag">Git-backed storage</span>
-            </div>
-          </article>
-        </div>
-      </div>
-    </section>
-
-    <section class="section" id="agents" data-reveal>
-      <div class="container">
-        <div class="section-head">
-          <p class="eyebrow">Bring your own subscriptions</p>
-          <h2>One Master orchestrator. Every coding agent you already use.</h2>
-          <p>
-            Echo runs on top of T3 Code's multi-provider runtime. Keep using your existing agent logins with zero token markup, and attach stock T3 Code machines as workers without installing Echo on them.
-          </p>
-        </div>
-
-        <div class="harness-grid">
-          <div class="harness-card">
-            <div>
-              <div class="harness-name">Claude Code</div>
-              <div class="harness-cmd">claude auth login</div>
-            </div>
-            <span class="harness-chip">Supported</span>
-          </div>
-          <div class="harness-card">
-            <div>
-              <div class="harness-name">Codex CLI</div>
-              <div class="harness-cmd">codex login</div>
-            </div>
-            <span class="harness-chip">Supported</span>
-          </div>
-          <div class="harness-card">
-            <div>
-              <div class="harness-name">OpenCode</div>
-              <div class="harness-cmd">opencode auth</div>
-            </div>
-            <span class="harness-chip">Supported</span>
-          </div>
-          <div class="harness-card">
-            <div>
-              <div class="harness-name">Antigravity</div>
-              <div class="harness-cmd">Google sign-in</div>
-            </div>
-            <span class="harness-chip">Supported</span>
-          </div>
-          <div class="harness-card">
-            <div>
-              <div class="harness-name">Grok Build &amp; Muse Code</div>
-              <div class="harness-cmd">Native provider drivers</div>
-            </div>
-            <span class="harness-chip">Supported</span>
-          </div>
-          <div class="harness-card">
-            <div>
-              <div class="harness-name">Any ACP Agent</div>
-              <div class="harness-cmd">Agent Client Protocol</div>
-            </div>
-            <span class="harness-chip">Extensible</span>
-          </div>
-        </div>
-
-        <div class="check-strip">
-          <span class="check-item">
-            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5" /></svg>
-            No API resale or cloud lock-in
-          </span>
-          <span class="check-item">
-            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5" /></svg>
-            Stock T3 Code workers over LAN or Tailscale
-          </span>
-          <span class="check-item">
-            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5" /></svg>
-            Isolated ~/.echo profile coexists beside stock T3 Code
-          </span>
-        </div>
-      </div>
-    </section>
-
-    <section class="section" id="architecture" data-reveal>
-      <div class="container">
-        <div class="section-head">
-          <p class="eyebrow">Architecture</p>
-          <h2>A clean build-time overlay, not a diverging fork.</h2>
-          <p>
-            Echo pins upstream T3 Code as an untouched submodule and mounts <code>@echo/server</code> and the Echo UI through 8 minimal patches. Syncing upstream releases stays predictable and auditable.
-          </p>
-        </div>
-
-        <div class="arch-grid">
-          <div class="terminal-card">
-            <div class="terminal-head">
-              <div class="chrome-dots" aria-hidden="true">
-                <span></span><span></span><span></span>
-              </div>
-              <span class="chrome-title">Try Echo with seeded demo data</span>
-              <button
-                type="button"
-                class="copy-btn"
-                data-copy-text="git clone --recurse-submodules https://github.com/rodolphebarbanneau/echo.git && cd echo && npm run overlay:apply && npm run demo"
-              >
-                <span data-copy-label>Copy</span>
-              </button>
-            </div>
-            <div class="terminal-body">
-              <div class="term-line"><span class="term-prompt">$</span>git clone --recurse-submodules \</div>
-              <div class="term-line">    https://github.com/rodolphebarbanneau/echo.git</div>
-              <div class="term-line"><span class="term-prompt">$</span>cd echo &amp;&amp; npm run overlay:apply</div>
-              <div class="term-line term-out"><span class="term-ok">✓</span> Applied 8 Echo overlay patches onto pinned T3 Code</div>
-              <div class="term-line"><span class="term-prompt">$</span>npm run demo</div>
-              <div class="term-line term-out"><span class="term-ok">✓</span> Seeded 6 projects, 6 goals, 7 Actions, and native widgets</div>
-              <div class="term-line term-out">▲ Echo Demo Ready → <span class="term-accent">http://127.0.0.1:4774/echo/orbit</span></div>
-            </div>
-          </div>
-
-          <div class="arch-card">
-            <ul class="arch-list">
-              <li>
-                <span class="arch-mark" aria-hidden="true">
-                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5" /></svg>
-                </span>
-                <span><strong>Zero upstream sprawl.</strong> Upstream T3 Code stays clean in <code>upstream/t3code</code>; every Echo feature lives in <code>packages/</code> and <code>overlay/</code>.</span>
-              </li>
-              <li>
-                <span class="arch-mark" aria-hidden="true">
-                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5" /></svg>
-                </span>
-                <span><strong>Side-by-side desktop install.</strong> Separate app ID (<code>com.echo.desktop</code>), Electron profile (<code>echo-v1</code>), and state folder (<code>~/.echo</code>) never collide with <code>~/.t3</code>.</span>
-              </li>
-              <li>
-                <span class="arch-mark" aria-hidden="true">
-                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5" /></svg>
-                </span>
-                <span><strong>Loopback-safe MCP &amp; sandboxed widgets.</strong> Auth-gated RPC/SSE, strict Origin checks, and isolated widget execution budgets built in from day one.</span>
-              </li>
-              <li>
-                <span class="arch-mark" aria-hidden="true">
-                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5" /></svg>
-                </span>
-                <span><strong>Fully verified in CI.</strong> 212 unit &amp; scenario tests, synthetic orchestrator evals, Electron runtime smoke tests, and 11 browser E2E checks.</span>
-              </li>
-            </ul>
-
-            <div class="arch-footer">
-              <span>MIT License · Open Source</span>
-              <div class="arch-links">
-                <a href="https://github.com/rodolphebarbanneau/echo/blob/main/docs/specs.md" target="_blank" rel="noopener noreferrer">Architecture specs</a>
-                <a href="https://github.com/rodolphebarbanneau/echo/blob/main/CHANGELOG.md" target="_blank" rel="noopener noreferrer">Changelog</a>
-              </div>
-            </div>
-          </div>
-        </div>
-      </div>
-    </section>
-
-    <section class="section" id="download" data-reveal>
-      <div class="container">
-        <div class="section-head section-head--center">
-          <p class="eyebrow">Desktop Installers</p>
-          <h2>Download Echo Desktop</h2>
-          <p>
-            Prebuilt installers for macOS, Windows, and Linux published directly from GitHub Actions with verifiable SHA-256 checksums.
-          </p>
-        </div>
-
-        <div class="download-grid">
-          <div class="dl-card">
-            <div class="dl-card-head">
-              <span class="dl-card-icon" aria-hidden="true">
-                <svg width="18" height="18" viewBox="0 0 814 1000"><path fill="currentColor" d="M788.1 340.9c-5.8 4.5-108.2 62.2-108.2 190.5 0 148.4 130.3 200.9 134.2 202.2-.6 3.2-20.7 71.9-68.7 141.9-42.8 61.6-87.5 123.1-155.5 123.1s-85.5-39.5-164-39.5c-76.5 0-103.7 40.8-165.9 40.8s-105.6-57-155.5-127C46.7 790.7 0 663 0 541.8c0-194.4 126.4-297.5 250.8-297.5 66.1 0 121.2 43.4 162.7 43.4 39.5 0 101.1-46 176.3-46 28.5 0 130.9 2.6 198.3 99.2zm-234-181.5c31.1-36.9 53.1-88.1 53.1-139.3 0-7.1-.6-14.3-1.9-20.1-50.6 1.9-110.8 33.7-147.1 75.8-28.5 32.4-55.1 83.6-55.1 135.5 0 7.8 1.3 15.6 1.9 18.1 3.2.6 8.4 1.3 13.6 1.3 45.4 0 102.5-30.4 135.5-71.3z"/></svg>
-              </span>
-              <div>
-                <h3 class="dl-card-title">macOS</h3>
-                <p class="dl-card-sub">macOS 13+ · DMG &amp; ZIP</p>
-              </div>
-            </div>
-            <div class="dl-links">
-              <a class="dl-link" data-asset="mac-arm64-dmg" href="https://github.com/rodolphebarbanneau/echo/releases">
-                <span>Apple Silicon (arm64)</span>
-                <span class="dl-link-ext">.dmg</span>
-              </a>
-              <a class="dl-link" data-asset="mac-x64-dmg" href="https://github.com/rodolphebarbanneau/echo/releases">
-                <span>Intel (x64)</span>
-                <span class="dl-link-ext">.dmg</span>
-              </a>
-            </div>
-          </div>
-
-          <div class="dl-card">
-            <div class="dl-card-head">
-              <span class="dl-card-icon" aria-hidden="true">
-                <svg width="17" height="17" viewBox="0 0 88 88"><path fill="currentColor" d="m0 12.402 35.687-4.86.016 34.423-35.67.203zm35.67 33.529.028 34.453L.028 75.48.026 45.7zm4.326-39.025L87.314 0v41.527l-47.318.376zm47.329 39.349-.011 41.34-47.318-6.678-.066-34.739z"/></svg>
-              </span>
-              <div>
-                <h3 class="dl-card-title">Windows</h3>
-                <p class="dl-card-sub">Windows 10 / 11 · NSIS Installer</p>
-              </div>
-            </div>
-            <div class="dl-links">
-              <a class="dl-link" data-asset="win-x64-exe" href="https://github.com/rodolphebarbanneau/echo/releases">
-                <span>Windows 64-bit (x64)</span>
-                <span class="dl-link-ext">.exe</span>
-              </a>
-              <a class="dl-link" data-asset="checksums" href="https://github.com/rodolphebarbanneau/echo/releases">
-                <span>Release Checksums</span>
-                <span class="dl-link-ext">SHA256</span>
-              </a>
-            </div>
-          </div>
-
-          <div class="dl-card">
-            <div class="dl-card-head">
-              <span class="dl-card-icon" aria-hidden="true">
-                <svg width="18" height="18" viewBox="0 0 24 24"><path fill="currentColor" d="M12.504 0c-.155 0-.315.008-.48.021-4.226.333-3.105 4.807-3.17 6.298-.076 1.092-.3 1.953-1.05 3.02-.885 1.051-2.127 2.75-2.716 4.521-.278.832-.41 1.684-.287 2.489a.424.424 0 00-.11.135c-.26.268-.45.6-.663.839-.199.199-.485.267-.797.4-.313.136-.658.269-.864.68-.09.189-.136.394-.132.602 0 .199.027.4.055.536.058.399.116.728.04.97-.249.68-.28 1.145-.106 1.484.174.334.535.47.94.601.81.2 1.91.135 2.774.6.926.466 1.866.67 2.616.47.526-.116.97-.464 1.208-.946.587-.003 1.23-.269 2.26-.334.699-.058 1.574.267 2.577.2.025.134.063.198.114.333l.003.003c.391.778 1.113 1.132 1.884 1.071.771-.06 1.592-.536 2.257-1.306.631-.765 1.683-1.084 2.378-1.503.348-.199.629-.469.649-.853.023-.4-.2-.811-.714-1.376v-.097l-.003-.003c-.17-.2-.25-.535-.338-.926-.085-.401-.182-.786-.492-1.046h-.003c-.059-.054-.123-.067-.188-.135a.357.357 0 00-.19-.064c.431-1.278.264-2.55-.173-3.694-.533-1.41-1.465-2.638-2.175-3.483-.796-1.005-1.576-1.957-1.56-3.368.026-2.152.236-6.133-3.544-6.139z"/></svg>
-              </span>
-              <div>
-                <h3 class="dl-card-title">Linux</h3>
-                <p class="dl-card-sub">x64 &amp; arm64 · AppImage &amp; deb</p>
-              </div>
-            </div>
-            <div class="dl-links">
-              <a class="dl-link" data-asset="linux-x64-appimage" href="https://github.com/rodolphebarbanneau/echo/releases">
-                <span>Linux x64</span>
-                <span class="dl-link-ext">.AppImage</span>
-              </a>
-              <a class="dl-link" data-asset="linux-x64-deb" href="https://github.com/rodolphebarbanneau/echo/releases">
-                <span>Debian / Ubuntu x64</span>
-                <span class="dl-link-ext">.deb</span>
-              </a>
-              <a class="dl-link" data-asset="linux-arm64-appimage" href="https://github.com/rodolphebarbanneau/echo/releases">
-                <span>Linux arm64</span>
-                <span class="dl-link-ext">.AppImage</span>
-              </a>
-              <a class="dl-link" data-asset="linux-arm64-deb" href="https://github.com/rodolphebarbanneau/echo/releases">
-                <span>Debian / Ubuntu arm64</span>
-                <span class="dl-link-ext">.deb</span>
-              </a>
-            </div>
-          </div>
-        </div>
-
-        <div class="dl-note">
-          <div class="dl-note-left">
-            <strong>Unsigned alpha notice &amp; checksum verification</strong>
-            <span>
-              On macOS, right-click <code>Echo.app</code> and choose Open (or run <code>xattr -dr com.apple.quarantine /Applications/Echo.app</code>). On Windows, click More info then Run anyway in SmartScreen.
-            </span>
-          </div>
-          <button
-            type="button"
-            class="copy-btn"
-            data-copy-text="sha256sum -c SHA256SUMS.txt --ignore-missing"
-          >
-            <span data-copy-label>Copy verify cmd</span>
-          </button>
-        </div>
-      </div>
-    </section>
-
-    <section class="cta-band" data-reveal>
-      <div class="container">
-        <h2>Ready to orchestrate calmer?</h2>
-        <p>
-          Install Echo Desktop alongside your current workflow or launch the seeded demo locally in minutes.
-        </p>
-        <div class="cta-actions">
-          <a id="cta-download-btn" class="btn btn-primary btn-lg" href="https://github.com/rodolphebarbanneau/echo/releases">
-            <svg class="dl-icon dl-icon--apple" viewBox="0 0 814 1000" aria-hidden="true"><path fill="currentColor" d="M788.1 340.9c-5.8 4.5-108.2 62.2-108.2 190.5 0 148.4 130.3 200.9 134.2 202.2-.6 3.2-20.7 71.9-68.7 141.9-42.8 61.6-87.5 123.1-155.5 123.1s-85.5-39.5-164-39.5c-76.5 0-103.7 40.8-165.9 40.8s-105.6-57-155.5-127C46.7 790.7 0 663 0 541.8c0-194.4 126.4-297.5 250.8-297.5 66.1 0 121.2 43.4 162.7 43.4 39.5 0 101.1-46 176.3-46 28.5 0 130.9 2.6 198.3 99.2zm-234-181.5c31.1-36.9 53.1-88.1 53.1-139.3 0-7.1-.6-14.3-1.9-20.1-50.6 1.9-110.8 33.7-147.1 75.8-28.5 32.4-55.1 83.6-55.1 135.5 0 7.8 1.3 15.6 1.9 18.1 3.2.6 8.4 1.3 13.6 1.3 45.4 0 102.5-30.4 135.5-71.3z"/></svg>
-            <svg class="dl-icon dl-icon--windows" viewBox="0 0 88 88" aria-hidden="true"><path fill="currentColor" d="m0 12.402 35.687-4.86.016 34.423-35.67.203zm35.67 33.529.028 34.453L.028 75.48.026 45.7zm4.326-39.025L87.314 0v41.527l-47.318.376zm47.329 39.349-.011 41.34-47.318-6.678-.066-34.739z"/></svg>
-            <svg class="dl-icon dl-icon--linux" viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M12.504 0c-.155 0-.315.008-.48.021-4.226.333-3.105 4.807-3.17 6.298-.076 1.092-.3 1.953-1.05 3.02-.885 1.051-2.127 2.75-2.716 4.521-.278.832-.41 1.684-.287 2.489a.424.424 0 00-.11.135c-.26.268-.45.6-.663.839-.199.199-.485.267-.797.4-.313.136-.658.269-.864.68-.09.189-.136.394-.132.602 0 .199.027.4.055.536.058.399.116.728.04.97-.249.68-.28 1.145-.106 1.484.174.334.535.47.94.601.81.2 1.91.135 2.774.6.926.466 1.866.67 2.616.47.526-.116.97-.464 1.208-.946.587-.003 1.23-.269 2.26-.334.699-.058 1.574.267 2.577.2.025.134.063.198.114.333l.003.003c.391.778 1.113 1.132 1.884 1.071.771-.06 1.592-.536 2.257-1.306.631-.765 1.683-1.084 2.378-1.503.348-.199.629-.469.649-.853.023-.4-.2-.811-.714-1.376v-.097l-.003-.003c-.17-.2-.25-.535-.338-.926-.085-.401-.182-.786-.492-1.046h-.003c-.059-.054-.123-.067-.188-.135a.357.357 0 00-.19-.064c.431-1.278.264-2.55-.173-3.694-.533-1.41-1.465-2.638-2.175-3.483-.796-1.005-1.576-1.957-1.56-3.368.026-2.152.236-6.133-3.544-6.139z"/></svg>
-            <span id="cta-download-label">Download for macOS</span>
-          </a>
-          <a
-            class="btn btn-ghost btn-lg"
-            href="https://github.com/rodolphebarbanneau/echo/releases"
-            target="_blank"
-            rel="noopener noreferrer"
-          >
-            Browse all releases
-          </a>
-        </div>
-      </div>
-    </section>
-  </main>
-
-  <footer class="footer">
-    <div class="container">
-      <div class="footer-top">
-        <a href="/" class="brand">
-          <svg class="brand-mark" viewBox="17 17 86 86" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+  <div class="page">
+    <nav class="nav">
+      <div class="nav-inner">
+        <a href="/" class="nav-brand" aria-label="Echo home">
+          <svg class="nav-brand-mark" viewBox="17 17 86 86" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
             <path d="M20 100L100 20" stroke="#ffb000" stroke-width="2.2" />
             <path d="M95.85 42.25A40 40 0 1 1 77.75 24.15" stroke="currentColor" stroke-width="2.2" />
             <rect x="80.28" y="23.72" width="16" height="16" fill="#3d7bff" />
             <path d="M60 44h16v16H60Z" fill="#ff4322" />
             <circle cx="60" cy="60" r="18" stroke="currentColor" stroke-width="12" />
           </svg>
-          <span class="brand-name">Echo</span>
+          <span class="nav-brand-name">Echo</span>
         </a>
+
+        <div class="nav-right">
+          <a class="nav-link" href="#actions">Actions</a>
+          <a class="nav-link" href="#goals">Goals</a>
+          <a class="nav-link" href="#download">Download</a>
+          <a
+            class="nav-link"
+            href="https://github.com/rodolphebarbanneau/echo/blob/main/docs/specs.md"
+            target="_blank"
+            rel="noopener noreferrer"
+          >Specs</a>
+          <a
+            class="nav-stars"
+            href="https://github.com/rodolphebarbanneau/echo"
+            target="_blank"
+            rel="noopener noreferrer"
+            aria-label="Echo on GitHub"
+          >
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+              <path d="M12 2.3l2.9 5.88 6.49.94-4.7 4.58 1.11 6.47L12 17.12l-5.8 3.05 1.11-6.47-4.7-4.58 6.49-.94L12 2.3z" />
+            </svg>
+            <span>GitHub <strong id="nav-stars-count"></strong></span>
+          </a>
+        </div>
+      </div>
+    </nav>
+
+    <main>
+      <section class="hero">
+        <div class="hero-grid" aria-hidden="true"></div>
+
+        <div class="hero-float" aria-hidden="true">
+          <span class="hero-float-mark hf-opencode">
+            <span class="hero-float-card"><img src="/assets/harnesses/opencode-dark.svg" alt="" /></span>
+          </span>
+          <span class="hero-float-mark hf-antigravity">
+            <span class="hero-float-card"><img src="/assets/harnesses/antigravity.svg" alt="" /></span>
+          </span>
+          <span class="hero-float-mark hf-claude">
+            <span class="hero-float-card"><img src="/assets/harnesses/claude-ai-icon.svg" alt="" /></span>
+          </span>
+          <span class="hero-float-mark hf-codex">
+            <span class="hero-float-card"><img src="/assets/harnesses/openai_dark.svg" alt="" /></span>
+          </span>
+          <span class="hero-float-mark hf-grok">
+            <span class="hero-float-card"><img src="/assets/harnesses/grok-build-light.svg" alt="" /></span>
+          </span>
+          <span class="hero-float-mark hf-muse">
+            <span class="hero-float-card"><img src="/assets/harnesses/meta.svg" alt="" /></span>
+          </span>
+        </div>
+
+        <div class="container hero-inner">
+          <h1 class="hero-title display">
+            <span data-rise>Orchestrate every agent.</span>
+            <br />
+            <span data-rise style="--d: 90ms">Answer only what matters.</span>
+          </h1>
+
+          <p class="hero-sub" data-rise style="--d: 220ms">
+            Spatial Overview, consolidated Action triage, deterministic goals, and native widget boards on top of T3 Code. Your subscriptions, your machines.
+          </p>
+
+          <div class="hero-actions" data-rise style="--d: 320ms">
+            <a
+              id="download-btn"
+              href="https://github.com/rodolphebarbanneau/echo/releases"
+              class="btn btn-primary btn-lg"
+            >
+              <svg class="dl-icon dl-icon--apple" viewBox="0 0 814 1000" aria-hidden="true"><path fill="currentColor" d="M788.1 340.9c-5.8 4.5-108.2 62.2-108.2 190.5 0 148.4 130.3 200.9 134.2 202.2-.6 3.2-20.7 71.9-68.7 141.9-42.8 61.6-87.5 123.1-155.5 123.1s-85.5-39.5-164-39.5c-76.5 0-103.7 40.8-165.9 40.8s-105.6-57-155.5-127C46.7 790.7 0 663 0 541.8c0-194.4 126.4-297.5 250.8-297.5 66.1 0 121.2 43.4 162.7 43.4 39.5 0 101.1-46 176.3-46 28.5 0 130.9 2.6 198.3 99.2zm-234-181.5c31.1-36.9 53.1-88.1 53.1-139.3 0-7.1-.6-14.3-1.9-20.1-50.6 1.9-110.8 33.7-147.1 75.8-28.5 32.4-55.1 83.6-55.1 135.5 0 7.8 1.3 15.6 1.9 18.1 3.2.6 8.4 1.3 13.6 1.3 45.4 0 102.5-30.4 135.5-71.3z"/></svg>
+              <svg class="dl-icon dl-icon--windows" viewBox="0 0 88 88" aria-hidden="true"><path fill="currentColor" d="m0 12.402 35.687-4.86.016 34.423-35.67.203zm35.67 33.529.028 34.453L.028 75.48.026 45.7zm4.326-39.025L87.314 0v41.527l-47.318.376zm47.329 39.349-.011 41.34-47.318-6.678-.066-34.739z"/></svg>
+              <svg class="dl-icon dl-icon--linux" viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M12.504 0c-.155 0-.315.008-.48.021-4.226.333-3.105 4.807-3.17 6.298-.076 1.092-.3 1.953-1.05 3.02-.885 1.051-2.127 2.75-2.716 4.521-.278.832-.41 1.684-.287 2.489a.424.424 0 00-.11.135c-.26.268-.45.6-.663.839-.199.199-.485.267-.797.4-.313.136-.658.269-.864.68-.09.189-.136.394-.132.602 0 .199.027.4.055.536.058.399.116.728.04.97-.249.68-.28 1.145-.106 1.484.174.334.535.47.94.601.81.2 1.91.135 2.774.6.926.466 1.866.67 2.616.47.526-.116.97-.464 1.208-.946.587-.003 1.23-.269 2.26-.334.699-.058 1.574.267 2.577.2.025.134.063.198.114.333l.003.003c.391.778 1.113 1.132 1.884 1.071.771-.06 1.592-.536 2.257-1.306.631-.765 1.683-1.084 2.378-1.503.348-.199.629-.469.649-.853.023-.4-.2-.811-.714-1.376v-.097l-.003-.003c-.17-.2-.25-.535-.338-.926-.085-.401-.182-.786-.492-1.046h-.003c-.059-.054-.123-.067-.188-.135a.357.357 0 00-.19-.064c.431-1.278.264-2.55-.173-3.694-.533-1.41-1.465-2.638-2.175-3.483-.796-1.005-1.576-1.957-1.56-3.368.026-2.152.236-6.133-3.544-6.139z"/></svg>
+              <span id="download-label">Download for macOS</span>
+            </a>
+
+            <a
+              class="hero-source-link"
+              href="https://github.com/rodolphebarbanneau/echo"
+              target="_blank"
+              rel="noopener noreferrer"
+            >
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                <path d="M12 .5C5.65.5.5 5.65.5 12a11.5 11.5 0 007.86 10.93c.58.1.79-.25.79-.56v-2c-3.2.69-3.88-1.37-3.88-1.37-.52-1.33-1.27-1.69-1.27-1.69-1.04-.71.08-.7.08-.7 1.15.08 1.76 1.18 1.76 1.18 1.02 1.76 2.68 1.25 3.33.96.1-.75.4-1.25.72-1.54-2.55-.29-5.24-1.27-5.24-5.67 0-1.25.45-2.28 1.18-3.08-.12-.29-.51-1.45.11-3.02 0 0 .96-.31 3.15 1.18a10.96 10.96 0 015.74 0c2.19-1.49 3.15-1.18 3.15-1.18.62 1.57.23 2.73.11 3.02.74.8 1.18 1.83 1.18 3.08 0 4.41-2.7 5.38-5.27 5.66.41.36.78 1.06.78 2.13v3.16c0 .31.21.67.8.56A11.5 11.5 0 0023.5 12C23.5 5.65 18.35.5 12 .5z" />
+              </svg>
+              <span>View source on GitHub</span>
+              <svg class="hero-source-arrow" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 17L17 7M8 7h9v9" /></svg>
+            </a>
+
+            <p class="hero-meta-line">
+              <span data-release-version>v0.1.0-alpha.1</span>
+              <span aria-hidden="true">·</span>
+              <span>macOS, Windows &amp; Linux</span>
+              <span aria-hidden="true">·</span>
+              <a href="#download">All installers</a>
+            </p>
+          </div>
+
+          <div data-rise style="--d: 440ms">
+            <div class="hero-preview">
+              <div class="preview-switcher" role="tablist" aria-label="Echo desktop views">
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected="true"
+                  class="preview-tab"
+                  data-preview-tab="orbit"
+                  data-caption="Spatial Overview (Orbit) with project rings, drag clustering, and pending Action marks. Press V anywhere to switch to Dashboard."
+                >Overview</button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected="false"
+                  class="preview-tab"
+                  data-preview-tab="actions"
+                  data-caption="Action Inbox consolidates approvals, review verdicts, buried questions, and inline Ask-First side chat."
+                >Action Inbox</button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected="false"
+                  class="preview-tab"
+                  data-preview-tab="dashboard"
+                  data-caption="Multi-board Dashboard with live project summaries, built-in reactive cards, custom TypeScript widgets, and a dedicated Orchestrator panel."
+                >Dashboard</button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected="false"
+                  class="preview-tab"
+                  data-preview-tab="goals"
+                  data-caption="Goals measure progress through deterministic checks (PR merged, CI green, file exists, approved commands) and continuous wake loops."
+                >Goals</button>
+              </div>
+
+              <figure class="hero-screenshot-frame">
+                <img
+                  class="is-active"
+                  data-preview-img="orbit"
+                  src="/assets/screenshots/orbit-overview.png"
+                  alt="Echo Overview (Orbit) showing active project rings and pending Actions"
+                  width="2160"
+                  height="1350"
+                  loading="eager"
+                  decoding="async"
+                />
+                <img
+                  data-preview-img="actions"
+                  src="/assets/screenshots/action-inbox.png"
+                  alt="Echo Action Inbox showing a review verdict, inline Ask-First side chat, and docked answer composer"
+                  width="2160"
+                  height="1350"
+                  loading="lazy"
+                  decoding="async"
+                />
+                <img
+                  data-preview-img="dashboard"
+                  src="/assets/screenshots/dashboard-board.png"
+                  alt="Echo Home Dashboard Board with Action sidebar, By Project summary, and Orchestrator panel"
+                  width="2160"
+                  height="1350"
+                  loading="lazy"
+                  decoding="async"
+                />
+                <img
+                  data-preview-img="goals"
+                  src="/assets/screenshots/goal-checks.png"
+                  alt="Echo Goal detail page with deterministic checks and continuous wake loop"
+                  width="2160"
+                  height="1350"
+                  loading="lazy"
+                  decoding="async"
+                />
+              </figure>
+
+              <p class="preview-caption" id="preview-caption">
+                Spatial Overview (Orbit) with project rings, drag clustering, and pending Action marks. Press V anywhere to switch to Dashboard.
+              </p>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section id="harnesses">
+        <div class="container">
+          <div class="section-head">
+            <h2>Every agent you already pay for.</h2>
+            <p>
+              Echo does not resell tokens. It orchestrates the agents already signed in on your machine, and connects stock T3 Code workers over LAN or Tailscale.
+            </p>
+          </div>
+
+          <div class="harness-grid">
+            <div class="harness">
+              <div class="harness-mark"><img src="/assets/harnesses/claude-ai-icon.svg" alt="" /></div>
+              <div class="harness-meta">
+                <div class="harness-name">Claude Code</div>
+                <div class="harness-tag">claude auth login</div>
+              </div>
+            </div>
+            <div class="harness">
+              <div class="harness-mark"><img src="/assets/harnesses/openai_dark.svg" alt="" /></div>
+              <div class="harness-meta">
+                <div class="harness-name">Codex CLI</div>
+                <div class="harness-tag">codex login</div>
+              </div>
+            </div>
+            <div class="harness">
+              <div class="harness-mark"><img src="/assets/harnesses/opencode-dark.svg" alt="" /></div>
+              <div class="harness-meta">
+                <div class="harness-name">OpenCode</div>
+                <div class="harness-tag">opencode auth</div>
+              </div>
+            </div>
+            <div class="harness">
+              <div class="harness-mark"><img src="/assets/harnesses/grok-build-light.svg" alt="" /></div>
+              <div class="harness-meta">
+                <div class="harness-name">Grok Build</div>
+                <div class="harness-tag">@cursor/sdk</div>
+              </div>
+            </div>
+            <div class="harness">
+              <div class="harness-mark"><img src="/assets/harnesses/meta.svg" alt="" /></div>
+              <div class="harness-meta">
+                <div class="harness-name">Muse Code</div>
+                <div class="harness-tag">muse login</div>
+              </div>
+            </div>
+            <div class="harness">
+              <div class="harness-mark"><img src="/assets/harnesses/antigravity.svg" alt="" /></div>
+              <div class="harness-meta">
+                <div class="harness-name">Antigravity</div>
+                <div class="harness-tag">Google sign-in</div>
+              </div>
+            </div>
+          </div>
+
+          <div class="harness-footer">
+            <div class="harness-footer-item">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12l5 5L20 6" /></svg>
+              Zero token markup or cloud lock-in
+            </div>
+            <div class="harness-footer-item">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12l5 5L20 6" /></svg>
+              Remote workers stay 100% stock T3 Code
+            </div>
+            <div class="harness-footer-item">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12l5 5L20 6" /></svg>
+              Supports any ACP-compatible agent
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section id="actions">
+        <div class="container split-inner">
+          <div class="visual-stack">
+            <div class="tile action-card">
+              <div class="action-card-top">
+                <span class="action-kind-pill">
+                  <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5" /></svg>
+                  Review
+                </span>
+                <span class="action-meta-time">Loftline · waiting 4m</span>
+              </div>
+
+              <div class="action-card-title">Merge PR #48: eliminate per-frame allocations in WebGL viewport?</div>
+
+              <div class="action-evidence">
+                <div><span>Mean frame time</span><span class="val-ok">19.4 ms → 11.2 ms</span></div>
+                <div><span>Heap allocations / frame</span><span class="val-ok">34 → 0</span></div>
+                <div><span>Renderer unit tests</span><span>48 / 48 passed</span></div>
+              </div>
+
+              <div class="action-options" role="radiogroup" aria-label="Action decision options">
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked="true"
+                  class="action-opt"
+                  data-demo-opt
+                  data-commit-label="Approve &amp; squash merge"
+                >
+                  <span class="opt-radio" aria-hidden="true"></span>
+                  <span class="opt-copy">
+                    <span class="opt-label">Squash merge PR #48 <span class="opt-rec">Recommended</span></span>
+                    <span class="opt-desc">Second-agent review clean; CI green across Linux and Windows</span>
+                  </span>
+                  <span class="kbd">1</span>
+                </button>
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked="false"
+                  class="action-opt"
+                  data-demo-opt
+                  data-commit-label="Request follow-up changes"
+                >
+                  <span class="opt-radio" aria-hidden="true"></span>
+                  <span class="opt-copy">
+                    <span class="opt-label">Request changes</span>
+                    <span class="opt-desc">Send follow-up notes back to the worker thread</span>
+                  </span>
+                  <span class="kbd">2</span>
+                </button>
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked="false"
+                  class="action-opt"
+                  data-demo-opt
+                  data-commit-label="Leave PR open for now"
+                >
+                  <span class="opt-radio" aria-hidden="true"></span>
+                  <span class="opt-copy">
+                    <span class="opt-label">Leave open for now</span>
+                    <span class="opt-desc">Keep branch ready without merging</span>
+                  </span>
+                  <span class="kbd">3</span>
+                </button>
+              </div>
+
+              <div class="ask-drawer" id="demo-ask-drawer" hidden>
+                <div class="ask-drawer-q">Why do you recommend this?</div>
+                <div>
+                  Buffer pooling zeroes every slice before reuse, eliminating all 34 per-frame GC allocations with zero visual regressions across 500 frames.
+                </div>
+              </div>
+
+              <div class="action-card-foot">
+                <button
+                  type="button"
+                  class="ask-toggle"
+                  id="demo-ask-toggle"
+                  aria-pressed="false"
+                >
+                  <span>Ask first</span>
+                  <span class="kbd">A</span>
+                </button>
+                <span class="action-foot-hint">Side chat keeps the worker waiting</span>
+              </div>
+            </div>
+
+            <div class="trail" aria-hidden="true">
+              <div class="trail-dot"></div>
+              <div class="trail-line"></div>
+              <div class="trail-dot"></div>
+            </div>
+
+            <div class="commit-shell">
+              <span class="commit-pill">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5" /></svg>
+                <span id="action-commit-label">Approve &amp; squash merge</span>
+                <span id="action-commit-kbd" class="commit-pill-kbd">⌘⏎</span>
+              </span>
+            </div>
+          </div>
+
+          <div>
+            <div class="section-head" style="margin-bottom: 0">
+              <h2>One calm inbox for every interruption.</h2>
+              <p>
+                Worker approvals, buried questions, review-until-clean verdicts, and failed runs arrive in one keyboard-driven queue with raw evidence attached.
+              </p>
+              <ul class="checklist">
+                <li>
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12l5 5L20 6" /></svg>
+                  <span>Ask follow-up questions inline before unblocking the worker</span>
+                </li>
+                <li>
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12l5 5L20 6" /></svg>
+                  <span>Policy switches and protected branches enforced in TypeScript code</span>
+                </li>
+                <li>
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12l5 5L20 6" /></svg>
+                  <span>Turn any repeated answer into a standing rule, with one-click Undo</span>
+                </li>
+              </ul>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section id="goals">
+        <div class="container split-inner split-inner--reverse">
+          <div>
+            <div class="section-head" style="margin-bottom: 0">
+              <h2>Deterministic proof. Spatial overview.</h2>
+              <p>
+                Measure progress in real checks rather than raw thread count. Watch every project orbit in Overview, or switch to customizable native widget boards anytime.
+              </p>
+              <ul class="checklist">
+                <li>
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12l5 5L20 6" /></svg>
+                  <span>Verifiers (<code>pr_merged</code>, <code>ci_green</code>, <code>file_exists</code>, commands) own check truth</span>
+                </li>
+                <li>
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12l5 5L20 6" /></svg>
+                  <span>Drag projects into clusters in Overview, or press <code>V</code> for Dashboard</span>
+                </li>
+                <li>
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12l5 5L20 6" /></svg>
+                  <span>Sandboxed <code>@echo/widget-sdk</code> widgets stored in git-backed <code>~/.echo/widgets</code></span>
+                </li>
+              </ul>
+            </div>
+          </div>
+
+          <div class="tile goal-card">
+            <div class="goal-head">
+              <div class="goal-ring" aria-hidden="true">
+                <svg viewBox="0 0 56 56">
+                  <circle cx="28" cy="28" r="24" fill="none" stroke="#10b981" stroke-width="3.2" stroke-linecap="round" stroke-dasharray="43 108" stroke-dashoffset="0" />
+                  <circle cx="28" cy="28" r="24" fill="none" stroke="#10b981" stroke-width="3.2" stroke-linecap="round" stroke-dasharray="43 108" stroke-dashoffset="-50" />
+                  <circle id="demo-ring-seg-3" cx="28" cy="28" r="24" fill="none" stroke="#ffb000" stroke-width="3.2" stroke-linecap="round" stroke-dasharray="43 108" stroke-dashoffset="-100" />
+                </svg>
+                <span class="goal-ring-disc">LO</span>
+              </div>
+              <div class="goal-head-copy">
+                <div class="goal-title">Viewer review: every finding fixed</div>
+                <div class="goal-progress-text" id="demo-goal-progress">2 of 3 checks · 1 waits on you</div>
+              </div>
+            </div>
+
+            <div class="goal-checks">
+              <div class="goal-check-row is-met">
+                <span class="goal-check-left">
+                  <span class="check-dot check-dot--ok" aria-hidden="true">
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5" /></svg>
+                  </span>
+                  <span class="goal-check-label">WebGL2 instanced mesh buffers pass leak audit</span>
+                </span>
+                <span class="goal-check-state">Met</span>
+              </div>
+
+              <div class="goal-check-row is-met">
+                <span class="goal-check-left">
+                  <span class="check-dot check-dot--ok" aria-hidden="true">
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5" /></svg>
+                  </span>
+                  <span class="goal-check-label">PR #48 CI green across Linux &amp; Windows</span>
+                </span>
+                <span class="goal-check-state">Met</span>
+              </div>
+
+              <button type="button" class="goal-check-row" id="demo-goal-check">
+                <span class="goal-check-left">
+                  <span class="check-dot check-dot--wait" id="demo-goal-check-dot" aria-hidden="true"></span>
+                  <span class="goal-check-label">Per-frame render suite passes under 16ms</span>
+                </span>
+                <span class="goal-check-state goal-check-state--wait" id="demo-goal-check-state">Waits on you</span>
+              </button>
+            </div>
+
+            <div class="goal-foot">
+              <span class="goal-loop-label">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8" /><path d="M21 3v5h-5" /></svg>
+                <span id="demo-loop-text">Continuous loop · Every 2 hours</span>
+              </span>
+              <button
+                type="button"
+                role="switch"
+                aria-checked="true"
+                aria-label="Toggle continuous loop"
+                class="switch-btn"
+                id="demo-loop-switch"
+              >
+                <span class="switch-thumb"></span>
+              </button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section id="open">
+        <div class="container">
+          <div class="section-head open-head">
+            <h2>Clean overlay. Truly open.</h2>
+          </div>
+
+          <div class="open-grid">
+            <div class="tile open-term">
+              <div class="open-term-head">
+                <span class="open-term-dot"></span>
+                <span class="open-term-dot"></span>
+                <span class="open-term-dot"></span>
+                <span class="open-term-title">~/code/echo</span>
+                <button
+                  type="button"
+                  class="copy-mini"
+                  data-copy-text="git clone --recurse-submodules https://github.com/rodolphebarbanneau/echo.git && cd echo && npm run overlay:apply && npm run demo"
+                >Copy</button>
+              </div>
+              <div class="open-term-body">
+                <div><span class="prompt">$</span>git clone --recurse-submodules https://github.com/rodolphebarbanneau/echo.git</div>
+                <div class="dim">✓ Cloned echo with pinned upstream/t3code</div>
+                <div><span class="prompt">$</span>cd echo &amp;&amp; npm run overlay:apply</div>
+                <div class="dim">✓ Applied 8 overlay patches cleanly</div>
+                <div><span class="prompt">$</span>npm run demo</div>
+                <div class="dim">▲ Echo demo → <span class="accent">http://127.0.0.1:4774/echo/orbit</span></div>
+                <div class="cursor"><span class="prompt">$</span><span class="caret"></span></div>
+              </div>
+            </div>
+
+            <div class="tile open-pitch">
+              <ul class="open-pitch-list">
+                <li>
+                  <span class="open-pitch-mark" aria-hidden="true"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5" /></svg></span>
+                  <span><strong>Build-time overlay, not a fork.</strong> Upstream T3 Code stays pinned and untouched with 8 minimal patches.</span>
+                </li>
+                <li>
+                  <span class="open-pitch-mark" aria-hidden="true"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5" /></svg></span>
+                  <span><strong>Coexists with stock T3 Code.</strong> Isolated app ID, Electron profile, and <code>~/.echo</code> state directory.</span>
+                </li>
+                <li>
+                  <span class="open-pitch-mark" aria-hidden="true"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5" /></svg></span>
+                  <span><strong>Local-first and auditable.</strong> Loopback-safe MCP, SQLite persistence, and sandboxed custom widgets.</span>
+                </li>
+              </ul>
+
+              <div class="open-pitch-footer">
+                <div class="open-pitch-meta">
+                  <span>MIT Licensed</span>
+                  <span aria-hidden="true">·</span>
+                  <span data-release-version>v0.1.0-alpha.1</span>
+                </div>
+
+                <div class="open-pitch-actions">
+                  <a
+                    class="btn btn-primary"
+                    href="https://github.com/rodolphebarbanneau/echo/fork"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                  >
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="6" cy="5" r="2.2" /><circle cx="18" cy="5" r="2.2" /><circle cx="12" cy="19" r="2.2" /><path d="M6 7.2v2A3 3 0 009 12.2h6A3 3 0 0018 9.2v-2M12 14v2.8" /></svg>
+                    Fork on GitHub
+                  </a>
+                  <a
+                    class="open-source-link"
+                    href="https://github.com/rodolphebarbanneau/echo"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                  >
+                    Browse source
+                    <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 17L17 7M8 7h9v9" /></svg>
+                  </a>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section id="download">
+        <div class="container">
+          <div class="section-head">
+            <h2>Installers for every desktop.</h2>
+            <p>
+              Prebuilt packages published from GitHub Actions with verifiable SHA-256 checksums.
+            </p>
+          </div>
+
+          <div class="dl-table">
+            <div class="dl-col">
+              <div class="dl-col-head">
+                <span class="dl-col-name">macOS</span>
+                <span class="dl-col-sub">macOS 13+</span>
+              </div>
+              <div class="dl-col-list">
+                <a class="dl-item" data-asset="mac-arm64-dmg" href="https://github.com/rodolphebarbanneau/echo/releases">
+                  <span>Apple Silicon (arm64)</span>
+                  <span>.dmg</span>
+                </a>
+                <a class="dl-item" data-asset="mac-x64-dmg" href="https://github.com/rodolphebarbanneau/echo/releases">
+                  <span>Intel (x64)</span>
+                  <span>.dmg</span>
+                </a>
+              </div>
+            </div>
+
+            <div class="dl-col">
+              <div class="dl-col-head">
+                <span class="dl-col-name">Windows</span>
+                <span class="dl-col-sub">Windows 10 / 11</span>
+              </div>
+              <div class="dl-col-list">
+                <a class="dl-item" data-asset="win-x64-exe" href="https://github.com/rodolphebarbanneau/echo/releases">
+                  <span>Windows 64-bit (x64)</span>
+                  <span>.exe</span>
+                </a>
+                <a class="dl-item" data-asset="checksums" href="https://github.com/rodolphebarbanneau/echo/releases">
+                  <span>Checksums</span>
+                  <span>SHA256</span>
+                </a>
+              </div>
+            </div>
+
+            <div class="dl-col">
+              <div class="dl-col-head">
+                <span class="dl-col-name">Linux</span>
+                <span class="dl-col-sub">x64 &amp; arm64</span>
+              </div>
+              <div class="dl-col-list">
+                <a class="dl-item" data-asset="linux-x64-appimage" href="https://github.com/rodolphebarbanneau/echo/releases">
+                  <span>Linux x64 AppImage</span>
+                  <span>.AppImage</span>
+                </a>
+                <a class="dl-item" data-asset="linux-x64-deb" href="https://github.com/rodolphebarbanneau/echo/releases">
+                  <span>Debian / Ubuntu x64</span>
+                  <span>.deb</span>
+                </a>
+                <a class="dl-item" data-asset="linux-arm64-appimage" href="https://github.com/rodolphebarbanneau/echo/releases">
+                  <span>Linux arm64 AppImage</span>
+                  <span>.AppImage</span>
+                </a>
+                <a class="dl-item" data-asset="linux-arm64-deb" href="https://github.com/rodolphebarbanneau/echo/releases">
+                  <span>Debian / Ubuntu arm64</span>
+                  <span>.deb</span>
+                </a>
+              </div>
+            </div>
+          </div>
+
+          <div class="dl-verify-bar">
+            <span>
+              Unsigned alpha: on macOS right-click <code>Echo.app</code> → Open (or <code>xattr -dr com.apple.quarantine /Applications/Echo.app</code>); on Windows choose More info → Run anyway.
+            </span>
+            <button
+              type="button"
+              class="copy-mini"
+              data-copy-text="sha256sum -c SHA256SUMS.txt --ignore-missing"
+            >Copy SHA256 check</button>
+          </div>
+        </div>
+      </section>
+
+      <section class="sec-cta">
+        <div class="container">
+          <h2 class="display cta-title">Start orchestrating.</h2>
+          <p class="cta-sub">
+            Download Echo Desktop alongside your existing setup, or run the seeded demo locally in minutes.
+          </p>
+          <div class="cta-actions">
+            <a id="cta-download-btn" class="btn btn-primary btn-lg" href="https://github.com/rodolphebarbanneau/echo/releases">
+              <svg class="dl-icon dl-icon--apple" viewBox="0 0 814 1000" aria-hidden="true"><path fill="currentColor" d="M788.1 340.9c-5.8 4.5-108.2 62.2-108.2 190.5 0 148.4 130.3 200.9 134.2 202.2-.6 3.2-20.7 71.9-68.7 141.9-42.8 61.6-87.5 123.1-155.5 123.1s-85.5-39.5-164-39.5c-76.5 0-103.7 40.8-165.9 40.8s-105.6-57-155.5-127C46.7 790.7 0 663 0 541.8c0-194.4 126.4-297.5 250.8-297.5 66.1 0 121.2 43.4 162.7 43.4 39.5 0 101.1-46 176.3-46 28.5 0 130.9 2.6 198.3 99.2zm-234-181.5c31.1-36.9 53.1-88.1 53.1-139.3 0-7.1-.6-14.3-1.9-20.1-50.6 1.9-110.8 33.7-147.1 75.8-28.5 32.4-55.1 83.6-55.1 135.5 0 7.8 1.3 15.6 1.9 18.1 3.2.6 8.4 1.3 13.6 1.3 45.4 0 102.5-30.4 135.5-71.3z"/></svg>
+              <svg class="dl-icon dl-icon--windows" viewBox="0 0 88 88" aria-hidden="true"><path fill="currentColor" d="m0 12.402 35.687-4.86.016 34.423-35.67.203zm35.67 33.529.028 34.453L.028 75.48.026 45.7zm4.326-39.025L87.314 0v41.527l-47.318.376zm47.329 39.349-.011 41.34-47.318-6.678-.066-34.739z"/></svg>
+              <svg class="dl-icon dl-icon--linux" viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M12.504 0c-.155 0-.315.008-.48.021-4.226.333-3.105 4.807-3.17 6.298-.076 1.092-.3 1.953-1.05 3.02-.885 1.051-2.127 2.75-2.716 4.521-.278.832-.41 1.684-.287 2.489a.424.424 0 00-.11.135c-.26.268-.45.6-.663.839-.199.199-.485.267-.797.4-.313.136-.658.269-.864.68-.09.189-.136.394-.132.602 0 .199.027.4.055.536.058.399.116.728.04.97-.249.68-.28 1.145-.106 1.484.174.334.535.47.94.601.81.2 1.91.135 2.774.6.926.466 1.866.67 2.616.47.526-.116.97-.464 1.208-.946.587-.003 1.23-.269 2.26-.334.699-.058 1.574.267 2.577.2.025.134.063.198.114.333l.003.003c.391.778 1.113 1.132 1.884 1.071.771-.06 1.592-.536 2.257-1.306.631-.765 1.683-1.084 2.378-1.503.348-.199.629-.469.649-.853.023-.4-.2-.811-.714-1.376v-.097l-.003-.003c-.17-.2-.25-.535-.338-.926-.085-.401-.182-.786-.492-1.046h-.003c-.059-.054-.123-.067-.188-.135a.357.357 0 00-.19-.064c.431-1.278.264-2.55-.173-3.694-.533-1.41-1.465-2.638-2.175-3.483-.796-1.005-1.576-1.957-1.56-3.368.026-2.152.236-6.133-3.544-6.139z"/></svg>
+              <span id="cta-download-label">Download for macOS</span>
+            </a>
+            <a
+              class="btn btn-ghost btn-lg"
+              href="https://github.com/rodolphebarbanneau/echo/releases"
+              target="_blank"
+              rel="noopener noreferrer"
+            >Other platforms</a>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <footer class="footer">
+      <div class="footer-inner">
+        <div class="footer-brand">
+          <svg width="18" height="18" viewBox="17 17 86 86" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+            <path d="M20 100L100 20" stroke="#ffb000" stroke-width="2.2" />
+            <path d="M95.85 42.25A40 40 0 1 1 77.75 24.15" stroke="#f5f5f5" stroke-width="2.2" />
+            <rect x="80.28" y="23.72" width="16" height="16" fill="#3d7bff" />
+            <path d="M60 44h16v16H60Z" fill="#ff4322" />
+            <circle cx="60" cy="60" r="18" stroke="#f5f5f5" stroke-width="12" />
+          </svg>
+          <span>Echo · MIT Licensed</span>
+        </div>
 
         <div class="footer-links">
           <a href="https://github.com/rodolphebarbanneau/echo" target="_blank" rel="noopener noreferrer">GitHub</a>
           <a href="https://github.com/rodolphebarbanneau/echo/releases" target="_blank" rel="noopener noreferrer">Releases</a>
           <a href="https://github.com/rodolphebarbanneau/echo/blob/main/docs/specs.md" target="_blank" rel="noopener noreferrer">Specs</a>
           <a href="https://github.com/rodolphebarbanneau/echo/blob/main/CHANGELOG.md" target="_blank" rel="noopener noreferrer">Changelog</a>
-          <a href="https://github.com/rodolphebarbanneau/echo/blob/main/LICENSE" target="_blank" rel="noopener noreferrer">MIT License</a>
+          <a href="https://github.com/rodolphebarbanneau/echo/blob/main/LICENSE" target="_blank" rel="noopener noreferrer">License</a>
         </div>
       </div>
 
-      <p class="footer-notice">
-        <strong>Unofficial Notice:</strong> Echo is an independent open-source project built on top of the MIT-licensed
-        <a href="https://github.com/pingdotgg/t3code" target="_blank" rel="noopener noreferrer" style="text-decoration:underline">T3 Code</a>
-        source code. Echo is not affiliated with, endorsed by, or sponsored by Ping Labs / T3 Tools, Inc.
+      <p class="footer-unofficial">
+        Unofficial Notice: Echo is an independent open-source project built on the MIT-licensed
+        <a href="https://github.com/pingdotgg/t3code" target="_blank" rel="noopener noreferrer">T3 Code</a>
+        codebase and is not affiliated with or endorsed by Ping Labs / T3 Tools, Inc.
       </p>
-    </div>
-  </footer>
+    </footer>
+  </div>
 
   <script type="module" src="/main.js"></script>
 </body>

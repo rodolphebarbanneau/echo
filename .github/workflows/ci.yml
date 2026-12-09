@@ -23,15 +23,17 @@ jobs:
         shell: bash
         run: git submodule update --init --depth=1 upstream/t3code
 
-      - name: Setup Node.js 24
-        uses: actions/setup-node@v4
+      - name: Setup Vite+ (vp) and Node.js
+        uses: voidzero-dev/setup-vp@250f29ce396baf5e8f24498e17c0dfdebabc26eb
         with:
-          node-version: "24"
+          node-version-file: upstream/t3code/package.json
+          cache: false
+          run-install: false
 
-      - name: Install Vite+ (vp)
+      - name: Verify toolchain
         run: |
-          curl -fsSL https://vite.plus | bash
-          echo "$HOME/.vite-plus/bin" >> "$GITHUB_PATH"
+          node -v
+          vp --version
 
       - name: Apply Echo overlay and install workspace
         run: node scripts/overlay.ts apply

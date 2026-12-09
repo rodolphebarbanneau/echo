@@ -80,15 +80,17 @@ jobs:
           HAS_MAC_SIGNING: ${{ secrets.CSC_LINK != '' }}
           HAS_WIN_SIGNING: ${{ secrets.AZURE_TENANT_ID != '' }}
 
-      - name: Setup Node.js 24
-        uses: actions/setup-node@v4
+      - name: Setup Vite+ (vp) and Node.js
+        uses: voidzero-dev/setup-vp@250f29ce396baf5e8f24498e17c0dfdebabc26eb
         with:
-          node-version: "24"
+          node-version-file: upstream/t3code/package.json
+          cache: false
+          run-install: false
 
-      - name: Install Vite+ (vp)
+      - name: Verify toolchain
         run: |
-          curl -fsSL https://vite.plus | bash
-          echo "$HOME/.vite-plus/bin" >> "$GITHUB_PATH"
+          node -v
+          vp --version
 
       - name: Apply Echo overlay
         run: node scripts/overlay.ts apply
@@ -186,16 +188,18 @@ jobs:
             dpkg fakeroot rpm libsecret-1-dev pkg-config libgtk-3-0t64 libnss3 \
             libasound2t64 libgbm1 librsvg2-bin imagemagick
 
-      - name: Setup Node.js 24
-        uses: actions/setup-node@v4
+      - name: Setup Vite+ (vp) and Node.js
+        uses: voidzero-dev/setup-vp@250f29ce396baf5e8f24498e17c0dfdebabc26eb
         with:
-          node-version: "24"
+          node-version-file: upstream/t3code/package.json
+          cache: false
+          run-install: false
 
-      - name: Install Vite+ (vp)
+      - name: Verify toolchain
         shell: bash
         run: |
-          curl -fsSL https://vite.plus | bash
-          echo "$HOME/.vite-plus/bin" >> "$GITHUB_PATH"
+          node -v
+          vp --version
 
       - name: Apply Echo overlay
         shell: bash
