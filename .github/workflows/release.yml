@@ -136,11 +136,11 @@ jobs:
             inline_smoke: true
             artifact_name: echo-desktop-macos-arm64
           - label: macOS x64 (dmg + zip)
-            runner: macos-26
+            runner: macos-26-intel
             platform: mac
             arch: x64
             rust_target: x86_64-apple-darwin
-            inline_smoke: false
+            inline_smoke: true
             artifact_name: echo-desktop-macos-x64
           # Build Windows x64 natively on windows-2025 (preinstalled MSVC + Rust + NSIS)
           # and run the packaged Electron + server.asar + node:sqlite smoke test inline.

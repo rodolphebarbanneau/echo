@@ -367,6 +367,15 @@ function generateEchoDesktopArtifactScript(upstreamSource: string): string {
     "stagePackageJson author",
   );
 
+  // 5. Native Windows builds generate V8 server compile cache (~30 files inside resources/server-compile-cache),
+  // whereas upstream cross-builds Windows on Linux without compile cache (~76 files <= 80).
+  src = replaceExactOrThrow(
+    src,
+    "export const WINDOWS_PACKAGED_PAYLOAD_FILE_LIMIT = 80;",
+    "export const WINDOWS_PACKAGED_PAYLOAD_FILE_LIMIT = 160;",
+    "WINDOWS_PACKAGED_PAYLOAD_FILE_LIMIT",
+  );
+
   return src;
 }
 

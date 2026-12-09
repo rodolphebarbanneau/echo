@@ -101,7 +101,7 @@ async function openBrowser(width = 1440, height = 900): Promise<CdpPage> {
   );
 
   let wsUrl: string | null = null;
-  for (let i = 0; i < 80 && !wsUrl; i++) {
+  for (let i = 0; i < 200 && !wsUrl; i++) {
     await sleep(150);
     try {
       const debugPort = Fs.readFileSync(portFile, "utf8").split("\n")[0]?.trim();
