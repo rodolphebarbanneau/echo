@@ -35,6 +35,20 @@ function run(cmd: string, args: ReadonlyArray<string>, cwd: string): string {
   }).trim();
 }
 
+function runWithInput(
+  cmd: string,
+  args: ReadonlyArray<string>,
+  cwd: string,
+  input: string,
+): string {
+  return execFileSync(cmd, [...args], {
+    cwd,
+    input,
+    encoding: "utf8",
+    stdio: ["pipe", "pipe", "pipe"],
+  }).trim();
+}
+
 function runInherit(cmd: string, args: ReadonlyArray<string>, cwd: string): void {
   execFileSync(cmd, [...args], { cwd, stdio: "inherit" });
 }
@@ -132,10 +146,14 @@ function ensureBuildWorktree(buildDir: string, commit: string, forceReset: boole
 
   if (!Fs.existsSync(buildDir)) {
     Fs.mkdirSync(Path.dirname(buildDir), { recursive: true });
-    runInherit("git", ["worktree", "add", "--detach", buildDir, commit], UPSTREAM_DIR);
+    runInherit(
+      "git",
+      ["-c", "core.autocrlf=false", "worktree", "add", "--detach", buildDir, commit],
+      UPSTREAM_DIR,
+    );
   } else {
     // Reset tracked files and remove untracked Echo copies except node_modules
-    runInherit("git", ["reset", "--hard", commit], buildDir);
+    runInherit("git", ["-c", "core.autocrlf=false", "reset", "--hard", commit], buildDir);
     runInherit(
       "git",
       ["clean", "-fdx", "-e", "node_modules", "-e", "apps/*/node_modules", "-e", "packages/*/node_modules"],
@@ -169,14 +187,14 @@ function applyPatches(buildDir: string, manifest: OverlayManifest): void {
   }
   for (const relPatch of manifest.patches) {
     const patchPath = Path.join(REPO_ROOT, relPatch);
-    const patchText = Fs.readFileSync(patchPath, "utf8");
-    for (const line of patchText.split(/\r?\n/u)) {
+    const patchText = Fs.readFileSync(patchPath, "utf8").replace(/\r\n/g, "\n");
+    for (const line of patchText.split("\n")) {
       if ((line.startsWith("+") && !line.startsWith("+++")) || (line.startsWith("-") && !line.startsWith("---"))) {
         totalChangedLines += 1;
       }
     }
     try {
-      run("git", ["apply", "--whitespace=nowarn", patchPath], buildDir);
+      runWithInput("git", ["apply", "--whitespace=nowarn", "-"], buildDir, patchText);
     } catch (error) {
       throw new Error(
         `Failed to apply patch ${relPatch} against upstream ${manifest.upstreamPin} (${manifest.upstreamCommit}): ${
@@ -287,8 +305,9 @@ function checkOverlay(buildDir: string, manifest: OverlayManifest): void {
   }
   for (const relPatch of manifest.patches) {
     const patchPath = Path.join(REPO_ROOT, relPatch);
+    const patchText = Fs.readFileSync(patchPath, "utf8").replace(/\r\n/g, "\n");
     try {
-      run("git", ["apply", "--reverse", "--check", "--whitespace=nowarn", patchPath], buildDir);
+      runWithInput("git", ["apply", "--reverse", "--check", "--whitespace=nowarn", "-"], buildDir, patchText);
     } catch {
       drifts.push(`Patch not applied cleanly in build tree: ${relPatch}`);
     }

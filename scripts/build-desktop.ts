@@ -168,7 +168,7 @@ function replaceExactOrThrow(source: string, find: string, replace: string, labe
  * and every Echo packaging identity & updater guard is asserted deterministically.
  */
 function generateEchoDesktopArtifactScript(upstreamSource: string): string {
-  let src = upstreamSource;
+  let src = upstreamSource.replace(/\r\n/g, "\n");
 
   // 1. App identity, artifact names, product names, and updater safety
   src = replaceExactOrThrow(
