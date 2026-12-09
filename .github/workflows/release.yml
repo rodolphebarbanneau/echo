@@ -129,28 +129,27 @@ jobs:
             inline_smoke: true
             artifact_name: echo-desktop-linux-arm64
           - label: macOS arm64 (dmg + zip)
-            runner: macos-15
+            runner: macos-26
             platform: mac
             arch: arm64
             rust_target: aarch64-apple-darwin
             inline_smoke: true
             artifact_name: echo-desktop-macos-arm64
           - label: macOS x64 (dmg + zip)
-            runner: macos-15
+            runner: macos-26
             platform: mac
             arch: x64
             rust_target: x86_64-apple-darwin
             inline_smoke: false
             artifact_name: echo-desktop-macos-x64
-          # Cross-build Windows x64 on Linux with cargo-xwin (matching upstream T3 Code's release
-          # strategy) so no MSVC Spectre libraries are required on build runners; native Windows
-          # runtime verification runs in the `smoke-windows-x64` job below.
+          # Build Windows x64 natively on windows-2025 (preinstalled MSVC + Rust + NSIS)
+          # and run the packaged Electron + server.asar + node:sqlite smoke test inline.
           - label: Windows x64 (NSIS exe)
-            runner: ubuntu-24.04
+            runner: windows-2025
             platform: win
             arch: x64
             rust_target: x86_64-pc-windows-msvc
-            inline_smoke: false
+            inline_smoke: true
             artifact_name: echo-desktop-windows-x64
     steps:
       - name: Checkout repository
@@ -161,6 +160,19 @@ jobs:
       - name: Checkout pinned upstream/t3code submodule (non-recursive)
         shell: bash
         run: git submodule update --init --depth=1 upstream/t3code
+
+      - name: Ensure Xcode 26 SDK is active
+        if: matrix.platform == 'mac'
+        shell: bash
+        run: |
+          if ! xcodebuild -version | grep -Eq 'Xcode (2[6-9]|[3-9][0-9])\.'; then
+            XCODE26="$(ls -d /Applications/Xcode_26*.app /Applications/Xcode-26*.app 2>/dev/null | sort -V | tail -n 1 || true)"
+            if [[ -n "$XCODE26" ]]; then
+              sudo xcode-select -s "$XCODE26/Contents/Developer"
+            fi
+          fi
+          xcodebuild -version
+          xcrun --show-sdk-path
 
       - name: Ensure Rosetta for macOS x64 cross-build
         if: matrix.platform == 'mac' && matrix.arch == 'x64'
@@ -175,12 +187,8 @@ jobs:
         with:
           targets: ${{ matrix.rust_target }}
 
-      - name: Install cargo-xwin for Windows cross-build on Linux
-        if: matrix.platform == 'win'
-        uses: taiki-e/install-action@cargo-xwin
-
       - name: Install Linux packaging dependencies
-        if: matrix.platform == 'linux' || matrix.platform == 'win'
+        if: matrix.platform == 'linux'
         shell: bash
         run: |
           sudo apt-get update
@@ -205,15 +213,16 @@ jobs:
         shell: bash
         run: node scripts/overlay.ts apply
 
-      - name: Cross-compile Windows resource monitor helper via cargo-xwin
+      - name: Build Windows resource monitor helper natively (static MSVC CRT)
         if: matrix.platform == 'win'
+        working-directory: .build/t3code
         shell: bash
         run: |
-          cargo xwin build --locked --release \
-            --manifest-path .build/t3code/native/resource-monitor/Cargo.toml \
+          cargo build --locked --release \
+            --manifest-path native/resource-monitor/Cargo.toml \
             --target "${{ matrix.rust_target }}"
 
-      - name: Build (and smoke-test where native) Echo desktop installer
+      - name: Build and smoke-test Echo desktop installer
         shell: bash
         env:
           ECHO_VERSION: ${{ needs.preflight.outputs.version }}
@@ -236,9 +245,6 @@ jobs:
           if [[ "${{ matrix.inline_smoke }}" == "true" ]]; then
             EXTRA_ARGS+=(--smoke)
           fi
-          if [[ "${{ matrix.platform }}" == "win" ]]; then
-            EXTRA_ARGS+=(--keep-unpacked-dir "dist/desktop-unpacked-win-x64")
-          fi
           if [[ "${ECHO_SIGNED}" == "true" ]]; then
             if [[ "${{ matrix.platform }}" == "mac" && -n "${CSC_LINK}" ]]; then
               EXTRA_ARGS+=(--signed)
@@ -260,42 +266,9 @@ jobs:
           path: dist/desktop/${{ matrix.artifact_name }}/*
           if-no-files-found: error
 
-      - name: Upload unpacked Windows bundle for native Windows smoke check
-        if: matrix.platform == 'win'
-        uses: actions/upload-artifact@v4
-        with:
-          name: unpacked-win-x64
-          path: dist/desktop-unpacked-win-x64
-          if-no-files-found: error
-          retention-days: 1
-
-  smoke-windows-x64:
-    name: Native Windows x64 packaged smoke test
-    needs: [build-desktop]
-    runs-on: windows-latest
-    timeout-minutes: 15
-    steps:
-      - name: Checkout repository (smoke script only)
-        uses: actions/checkout@v4
-
-      - name: Setup Node.js 24
-        uses: actions/setup-node@v4
-        with:
-          node-version: "24"
-
-      - name: Download unpacked Windows Echo app
-        uses: actions/download-artifact@v4
-        with:
-          name: unpacked-win-x64
-          path: unpacked-win-x64
-
-      - name: Smoke-test packaged Echo.exe + server.asar + node:sqlite
-        shell: pwsh
-        run: node scripts/build-desktop.ts --platform win --smoke-only-dir unpacked-win-x64
-
   publish-release:
     name: Publish GitHub Release
-    needs: [preflight, build-desktop, smoke-windows-x64]
+    needs: [preflight, build-desktop]
     if: needs.preflight.outputs.should_publish == 'true'
     runs-on: ubuntu-24.04
     steps:
@@ -309,15 +282,15 @@ jobs:
           path: release-artifacts
           merge-multiple: true
 
-      - name: Remove intermediate unpacked Windows directory if present
+      - name: Prune intermediate build files
         shell: bash
-        run: rm -rf release-artifacts/win-unpacked
+        run: |
+          rm -rf release-artifacts/*-unpacked release-artifacts/builder-debug.yml release-artifacts/*.blockmap release-artifacts/SHA256SUMS.txt
 
       - name: Generate combined SHA256SUMS.txt
         shell: bash
         run: |
           cd release-artifacts
-          rm -f SHA256SUMS.txt
           find . -maxdepth 1 -type f ! -name 'SHA256SUMS.txt' -printf '%f\n' | sort | xargs -r sha256sum > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
@@ -333,7 +306,8 @@ jobs:
           - **macOS (Apple Silicon):** `Echo-${{ needs.preflight.outputs.version }}-arm64.dmg` / `.zip`
           - **macOS (Intel):** `Echo-${{ needs.preflight.outputs.version }}-x64.dmg` / `.zip`
           - **Windows (x64):** `Echo-${{ needs.preflight.outputs.version }}-x64.exe`
-          - **Linux (x64 & arm64):** `Echo-${{ needs.preflight.outputs.version }}-{x64,arm64}.AppImage` and `.deb`
+          - **Linux (x64):** `Echo-${{ needs.preflight.outputs.version }}-x86_64.AppImage` / `Echo-${{ needs.preflight.outputs.version }}-amd64.deb`
+          - **Linux (arm64):** `Echo-${{ needs.preflight.outputs.version }}-arm64.AppImage` / `Echo-${{ needs.preflight.outputs.version }}-arm64.deb`
 
           ### Verification
           Verify any download against `SHA256SUMS.txt`:
