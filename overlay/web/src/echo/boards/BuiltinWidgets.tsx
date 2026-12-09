@@ -2020,8 +2020,8 @@ function RulesWidget({
         className="mt-3"
         onClick={() =>
           void navigate({
-            to: "/echo/projects/$projectId/rules",
-            params: { projectId: echoProjectId },
+            to: "/settings/projects",
+            search: { echoProject: echoProjectId },
           })
         }
       >

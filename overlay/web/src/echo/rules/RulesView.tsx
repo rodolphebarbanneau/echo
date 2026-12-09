@@ -1,4 +1,3 @@
-import { selectBoardsForScope } from "@echo/client-runtime/state/boards";
 import { selectFleetEnvironments } from "@echo/client-runtime/state/fleet";
 import {
   selectProjectPolicy,
@@ -31,7 +30,6 @@ import {
   PlusIcon,
   RotateCcwIcon,
   ServerIcon,
-  SlidersHorizontalIcon,
   Trash2Icon,
   XIcon,
 } from "lucide-react";
@@ -249,10 +247,28 @@ function RulesViewSkeleton() {
 }
 
 /**
- * Project Rules & Policy page.
+ * Embedded Echo project rules & autonomy sections rendered directly inside
+ * Settings → Projects (`/settings/projects?echoProject=...`).
+ */
+export function EchoProjectRulesSections({
+  echoProjectId,
+}: {
+  readonly echoProjectId: EchoProjectId;
+}) {
+  return <RulesView echoProjectId={echoProjectId} embedded />;
+}
+
+/**
+ * Project Rules & Policy view (embedded inside Settings → Projects).
  * Configures project safeguards, orchestrator model, runtime, budgets, and learned rules.
  */
-export function RulesView({ echoProjectId }: { readonly echoProjectId: EchoProjectId }) {
+export function RulesView({
+  echoProjectId,
+  embedded = false,
+}: {
+  readonly echoProjectId: EchoProjectId;
+  readonly embedded?: boolean;
+}) {
   const { state, status, mutate } = useEcho();
   const navigate = useNavigate();
   const { environments: t3Environments } = useEnvironments();
@@ -271,7 +287,6 @@ export function RulesView({ echoProjectId }: { readonly echoProjectId: EchoProje
   const project = state.projects.get(echoProjectId) ?? null;
   const policy = selectProjectPolicy(state, echoProjectId);
   const rules = selectProjectRules(state, echoProjectId);
-  const projectBoards = selectBoardsForScope(state, echoProjectId);
   const environments = selectFleetEnvironments(state);
 
   const isPending = (key: string) => pendingKeys.has(key);
@@ -294,6 +309,14 @@ export function RulesView({ echoProjectId }: { readonly echoProjectId: EchoProje
   };
 
   if (isLoading) {
+    if (embedded) {
+      return (
+        <div className="space-y-6">
+          <Skeleton shape="card" className="h-32 w-full" />
+          <Skeleton shape="card" className="h-28 w-full" />
+        </div>
+      );
+    }
     return (
       <SidebarInset className="flex h-dvh min-h-0 w-auto flex-1 flex-col overflow-hidden [background-image:none]">
         <EchoPageHeader
@@ -312,6 +335,9 @@ export function RulesView({ echoProjectId }: { readonly echoProjectId: EchoProje
   }
 
   if (!project || !policy) {
+    if (embedded) {
+      return null;
+    }
     return (
       <SidebarInset className="flex h-dvh min-h-0 w-auto flex-1 flex-col overflow-hidden [background-image:none]">
         <EchoPageHeader
@@ -603,105 +629,21 @@ export function RulesView({ echoProjectId }: { readonly echoProjectId: EchoProje
   const ActiveRuntimeModeIcon = runtimeModeConfig[policy.threadRuntimeMode].icon;
   const activeRuntimeModeCopy = RUNTIME_MODE_COPY[policy.threadRuntimeMode];
 
-  return (
-    <SidebarInset className="flex h-dvh min-h-0 w-auto flex-1 flex-col overflow-hidden [background-image:none]">
-      <EchoPageHeader
-        left={
-          <div className="flex min-w-0 items-center gap-2">
-            <WorkspaceBreadcrumb ariaLabel="Project path" className="min-w-0 shrink-0">
-              <WorkspaceBreadcrumbItem>
-                <button
-                  type="button"
-                  className="inline-flex min-w-0 max-w-full cursor-pointer items-center gap-1.5 rounded-sm text-muted-foreground transition-colors hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring focus-visible:outline-hidden"
-                  onClick={() =>
-                    void navigate({
-                      to: "/echo/projects/$projectId/board",
-                      params: { projectId: echoProjectId },
-                    })
-                  }
-                >
-                  <ProjectMonogram name={project.name} color={project.color} size="sm" />
-                  <WorkspaceBreadcrumbText className="max-w-44">
-                    {project.name}
-                  </WorkspaceBreadcrumbText>
-                </button>
-              </WorkspaceBreadcrumbItem>
-              <WorkspaceBreadcrumbSeparator>
-                <WorkspaceBreadcrumbText>/</WorkspaceBreadcrumbText>
-              </WorkspaceBreadcrumbSeparator>
-            </WorkspaceBreadcrumb>
+  const sectionsContent = (
+    <>
+      {!embedded ? (
+        <header className="space-y-1.5">
+          <h1 className="text-2xl font-semibold tracking-[-0.022em] text-balance text-foreground">
+            How far the orchestrator goes by itself in {project.name}
+          </h1>
+          <p className="max-w-[66ch] text-sm leading-relaxed text-muted-foreground">
+            Choose what Echo can handle automatically and what always waits for your approval.
+            Learned preferences guide routine choices, but never bypass a safeguard set here.
+          </p>
+        </header>
+      ) : null}
 
-            <nav
-              aria-label="Project sections"
-              className="flex min-w-0 items-center gap-1 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
-            >
-              {projectBoards.length > 0 ? (
-                projectBoards.map((board) => (
-                  <button
-                    key={board.id}
-                    type="button"
-                    onClick={() =>
-                      board.slug && board.slug !== "board"
-                        ? void navigate({
-                            to: "/echo/projects/$projectId/boards/$slug",
-                            params: { projectId: echoProjectId, slug: board.slug },
-                          })
-                        : void navigate({
-                            to: "/echo/projects/$projectId/board",
-                            params: { projectId: echoProjectId },
-                          })
-                    }
-                    className="inline-flex h-7 shrink-0 cursor-pointer items-center rounded-md px-2.5 text-xs font-medium whitespace-nowrap text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
-                  >
-                    {board.title}
-                  </button>
-                ))
-              ) : (
-                <button
-                  type="button"
-                  onClick={() =>
-                    void navigate({
-                      to: "/echo/projects/$projectId/board",
-                      params: { projectId: echoProjectId },
-                    })
-                  }
-                  className="inline-flex h-7 shrink-0 cursor-pointer items-center rounded-md px-2.5 text-xs font-medium whitespace-nowrap text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
-                >
-                  Board
-                </button>
-              )}
-              <span aria-hidden="true" className="mx-1 h-3.5 w-px shrink-0 bg-border/80" />
-              <span
-                aria-current="page"
-                className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-md bg-accent px-2.5 text-xs font-medium whitespace-nowrap text-foreground"
-              >
-                <SlidersHorizontalIcon className="size-3.5" />
-                <span>Settings and rules</span>
-              </span>
-            </nav>
-          </div>
-        }
-      />
-
-      <ScrollArea
-        scrollFade
-        focusRing={false}
-        viewportTabIndex={-1}
-        className="topbar-scroll-fade min-h-0 flex-1"
-      >
-        <div className="mx-auto max-w-[840px] space-y-7 px-6 pt-8 pb-20 sm:px-10">
-          {/* Header */}
-          <header className="space-y-1.5">
-            <h1 className="text-2xl font-semibold tracking-[-0.022em] text-balance text-foreground">
-              How far the orchestrator goes by itself in {project.name}
-            </h1>
-            <p className="max-w-[66ch] text-sm leading-relaxed text-muted-foreground">
-              Choose what Echo can handle automatically and what always waits for your approval.
-              Learned preferences guide routine choices, but never bypass a safeguard set here.
-            </p>
-          </header>
-
-          {/* 1. Asking you */}
+      {/* 1. Asking you */}
           <SettingsSection title="Asking you">
             <SettingsRow
               title="Handle small things itself"
@@ -1400,6 +1342,53 @@ export function RulesView({ echoProjectId }: { readonly echoProjectId: EchoProje
               })
             )}
           </SettingsSection>
+    </>
+  );
+
+  if (embedded) {
+    return <div className="flex flex-col gap-8">{sectionsContent}</div>;
+  }
+
+  return (
+    <SidebarInset className="flex h-dvh min-h-0 w-auto flex-1 flex-col overflow-hidden [background-image:none]">
+      <EchoPageHeader
+        left={
+          <WorkspaceBreadcrumb ariaLabel="Project path" className="min-w-0 shrink-0">
+            <WorkspaceBreadcrumbItem>
+              <button
+                type="button"
+                className="inline-flex min-w-0 max-w-full cursor-pointer items-center gap-1.5 rounded-sm text-muted-foreground transition-colors hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring focus-visible:outline-hidden"
+                onClick={() =>
+                  void navigate({
+                    to: "/echo/projects/$projectId/board",
+                    params: { projectId: echoProjectId },
+                  })
+                }
+              >
+                <ProjectMonogram name={project.name} color={project.color} size="sm" />
+                <WorkspaceBreadcrumbText className="max-w-44">
+                  {project.name}
+                </WorkspaceBreadcrumbText>
+              </button>
+            </WorkspaceBreadcrumbItem>
+            <WorkspaceBreadcrumbSeparator>
+              <WorkspaceBreadcrumbText>/</WorkspaceBreadcrumbText>
+            </WorkspaceBreadcrumbSeparator>
+            <WorkspaceBreadcrumbItem current>
+              <WorkspaceBreadcrumbText>Rules</WorkspaceBreadcrumbText>
+            </WorkspaceBreadcrumbItem>
+          </WorkspaceBreadcrumb>
+        }
+      />
+
+      <ScrollArea
+        scrollFade
+        focusRing={false}
+        viewportTabIndex={-1}
+        className="topbar-scroll-fade min-h-0 flex-1"
+      >
+        <div className="mx-auto max-w-[840px] space-y-7 px-6 pt-8 pb-20 sm:px-10">
+          {sectionsContent}
         </div>
       </ScrollArea>
     </SidebarInset>

@@ -32,6 +32,7 @@ export { CommandBlock } from "~/components/CommandBlock";
 export { ProviderModelPicker } from "~/components/chat/ProviderModelPicker";
 export { runtimeModeConfig, runtimeModeOptions } from "~/components/chat/runtimeModeConfig";
 export { StyledDiffCodeView } from "~/components/diffs/StyledDiffCodeView";
+export { ProjectFavicon } from "~/components/ProjectFavicon";
 export { EnvironmentMachineIcon } from "~/components/EnvironmentMachineIcon";
 export { ConnectionStatusDot, connectionPhaseDotClassName } from "~/components/ConnectionStatusDot";
 export {
@@ -58,6 +59,9 @@ export { LoadBalancingSettings } from "~/components/settings/LoadBalancingSettin
 export { LocalEnvironmentSetting } from "~/components/settings/LocalEnvironmentSetting";
 export { ProjectActionsSettings } from "~/components/settings/ProjectActionsSettings";
 export { ProjectSettingsPanel } from "~/components/settings/ProjectSettingsPanel";
+export { useSettingsProjectGroups } from "~/components/settings/useSettingsProjectGroups";
+export { ITEM_ROW_CLASSNAME } from "~/components/settings/itemRows";
+export type { SidebarProjectSnapshot } from "~/sidebarProjectGrouping";
 export { PullRequestRoutingSettings } from "~/components/settings/PullRequestRoutingSettings";
 export { SavedBackendListRow } from "~/components/settings/SavedEnvironmentRows";
 export { ScopedSwitch } from "~/components/settings/ScopedSwitch";

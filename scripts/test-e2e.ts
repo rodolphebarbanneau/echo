@@ -438,14 +438,24 @@ async function main(): Promise<void> {
       const cornerIdenticonRects = cornerAvatar?.querySelectorAll('svg rect').length ?? 0;
       const cornerHasEchoLogo = Boolean(cornerBtn?.querySelector('circle[r="18"]'));
       const cornerUsesAccountAvatar = Boolean(cornerAvatar && cornerIdenticonRects >= 8 && !cornerHasEchoLogo);
-      const orchScopeBadge = aside?.querySelector('[data-echo-orch-scope="all"]');
-      const orchUsesBrainAndScopeBadge = Boolean(
+      const orchScopeAttr = aside?.getAttribute('data-echo-orch-scope');
+      const orchHeaderNoScopeBadge = Boolean(
         orchHeader &&
-        orchHeader.textContent?.includes('Orchestrator') &&
-        !orchHeader.textContent?.includes('All projects') &&
-        orchScopeBadge?.textContent?.trim() === 'All' &&
+        orchHeader.textContent?.trim() === 'Orchestrator' &&
+        !orchHeader.querySelector('[data-slot="badge"]') &&
+        orchScopeAttr === 'all' &&
         !aside?.querySelector('circle[r="18"]')
       );
+      const sidebarBackBtn = document.querySelector('[data-app-sidebar] button[aria-label="Go back"]');
+      const sidebarFwdBtn = document.querySelector('[data-app-sidebar] button[aria-label="Go forward"]');
+      const hasSidebarHistoryArrows = Boolean(
+        sidebarBackBtn &&
+        sidebarFwdBtn &&
+        sidebarBackBtn.getBoundingClientRect().width > 0 &&
+        sidebarFwdBtn.getBoundingClientRect().width > 0
+      );
+      const orchToggleEl = aside?.querySelector('[data-echo-right-panel-toggle]');
+      const orchToggleRect = orchToggleEl ? orchToggleEl.getBoundingClientRect() : null;
       const mainText = document.querySelector('main')?.innerText ?? '';
       const briefMatchesMockup =
         mainText.includes('Nothing waits on you.') &&
@@ -465,7 +475,16 @@ async function main(): Promise<void> {
         orchResizeMax,
         resizeUsesSidebarBorder,
         cornerUsesAccountAvatar,
-        orchUsesBrainAndScopeBadge,
+        orchHeaderNoScopeBadge,
+        hasSidebarHistoryArrows,
+        orchToggleRect: orchToggleRect
+          ? {
+              right: Math.round(orchToggleRect.right),
+              top: Math.round(orchToggleRect.top),
+              width: Math.round(orchToggleRect.width),
+              height: Math.round(orchToggleRect.height),
+            }
+          : null,
         briefMatchesMockup,
       };
     })()`);
@@ -487,8 +506,16 @@ async function main(): Promise<void> {
     assert(homeGeom.orchResizeMax >= 1000, `Orchestrator resize max too restrictive (${homeGeom.orchResizeMax} < 1000)`);
     assert(homeGeom.resizeUsesSidebarBorder, "Orchestrator resize handle must match left SidebarRail (bg-sidebar-border, not bg-primary)!");
     assert(homeGeom.cornerUsesAccountAvatar, "Top-right menu trigger must render a deterministic environment identicon avatar instead of the Echo logo!");
-    assert(homeGeom.orchUsesBrainAndScopeBadge, "Standalone Orchestrator must use BrainIcon + 'Orchestrator' + 'All' scope badge (no Echo logo or 'All projects' text)!");
+    assert(homeGeom.orchHeaderNoScopeBadge, "Standalone Orchestrator header must show BrainIcon + 'Orchestrator' with NO scope badge and no Echo logo!");
+    assert(homeGeom.hasSidebarHistoryArrows, "Sidebar header is missing Back/Forward history arrows to the right of Echo!");
+    assert(
+      homeGeom.orchToggleRect !== null &&
+        homeGeom.orchToggleRect.width === 28 &&
+        homeGeom.orchToggleRect.height === 28,
+      `Orchestrator right-panel toggle must be 28x28 matching T3 Code Toggle size='sm': ${JSON.stringify(homeGeom.orchToggleRect)}`,
+    );
     assert(homeGeom.briefMatchesMockup, "Brief widget must match mockup ('Nothing waits on you.' + 'Ask for something new', not 'Ask Echo something')!");
+    const homeRightToggleRect = homeGeom.orchToggleRect;
 
     // Open the top-right account/workspace avatar menu and capture it for visual inspection
     await page.eval(`document.querySelector('button[aria-label="Settings and environments"]')?.click()`);
@@ -497,6 +524,18 @@ async function main(): Promise<void> {
       5_000,
     );
     assert(cornerMenuReady, "Top-right account avatar menu did not render workspace avatar + status");
+    const cornerMenuItems = await page.eval<string[]>(
+      `Array.from(document.querySelectorAll('[data-slot="menu-popup"] [role="menuitem"]')).map((el) => el.textContent?.trim() ?? '')`,
+    );
+    assert(
+      cornerMenuItems.some((t) => t.startsWith("Home") && !t.includes("Home Board")) &&
+        cornerMenuItems.some((t) => t === "Settings") &&
+        cornerMenuItems.some((t) => t === "Projects") &&
+        cornerMenuItems.some((t) => t === "Widgets") &&
+        cornerMenuItems.some((t) => t.startsWith("Environments")) &&
+        !cornerMenuItems.some((t) => t.includes("Sharing & access")),
+      `User menu items should be cohesive ('Home', 'Settings', 'Projects', 'Widgets', 'Environments', 'Keyboard shortcuts'): ${JSON.stringify(cornerMenuItems)}`,
+    );
     await sleep(200);
     await page.shot("e2e-03b-corner-avatar-menu");
     await page.eval(`document.querySelector('button[aria-label="Settings and environments"]')?.click()`);
@@ -874,38 +913,137 @@ async function main(): Promise<void> {
     await page.waitFor(`!document.querySelector('[data-slot="dialog-popup"]')`, 3_000);
     await sleep(150);
 
-    // Verify Project Board + Settings & rules tab
+    // Verify Project Board has clean header (NO redundant project breadcrumb, NO 'Settings and rules' tab)
     await page.goto(`${baseUrl}/echo/projects/${seeded.projectId}/board`, 1400);
     await page.shot("e2e-04-project-board");
-    const projBoardText = await page.eval<string>("document.body.innerText");
-    assert(projBoardText.includes("Viewer review"), "Project board missing created goal");
+    const projBoardCheck = await page.eval<{
+      hasGoal: boolean;
+      headerText: string;
+    }>(`(() => ({
+      hasGoal: document.body.innerText.includes('Viewer review'),
+      headerText: document.querySelector('main header')?.innerText ?? '',
+    }))()`);
+    assert(projBoardCheck.hasGoal, "Project board missing created goal");
+    assert(
+      !projBoardCheck.headerText.includes("Settings and rules") &&
+        !projBoardCheck.headerText.includes("Loftline"),
+      `Project Board header still has redundant project prefix or 'Settings and rules' button: ${JSON.stringify(projBoardCheck)}`,
+    );
 
-    // Verify Rules page (zero ActionGate jargon, manual rule visible, scrolled bottom capture)
+    // Verify New Goal dialog layout (clean stacked Due date + non-overflowing segmented toggles!)
+    await page.eval(`Array.from(document.querySelectorAll('main button')).find((b) => b.textContent?.includes('New goal'))?.click()`);
+    const newGoalDialogReady = await page.waitFor(
+      `Boolean(document.querySelector('[data-slot="dialog-popup"] input#echo-new-goal-due'))`,
+      4_000,
+    );
+    assert(newGoalDialogReady, "New goal dialog did not open from Project Board");
+    await sleep(200);
+    await page.shot("e2e-06a-new-goal-dialog");
+    const newGoalLayout = await page.eval<{
+      togglesFit: boolean;
+      dueStackedCleanly: boolean;
+    }>(`(() => {
+      const popup = document.querySelector('[data-slot="dialog-popup"]');
+      const toggles = Array.from(popup?.querySelectorAll('[data-slot="toggle-group"] [data-slot="toggle"]') ?? []);
+      const togglesFit = toggles.length === 3 && toggles.every((el) => el.scrollWidth <= el.clientWidth + 1);
+      const dueLabel = popup?.querySelector('label[for="echo-new-goal-due"]');
+      const dueInput = popup?.querySelector('input#echo-new-goal-due');
+      const dueStackedCleanly = Boolean(
+        dueLabel && dueInput && dueInput.getBoundingClientRect().top >= dueLabel.getBoundingClientRect().bottom - 1
+      );
+      return { togglesFit, dueStackedCleanly };
+    })()`);
+    assert(
+      newGoalLayout.togglesFit && newGoalLayout.dueStackedCleanly,
+      `New goal dialog layout broken: ${JSON.stringify(newGoalLayout)}`,
+    );
+    await page.eval(`Array.from(document.querySelectorAll('[data-slot="dialog-popup"] button')).find((b) => b.textContent?.trim() === 'Cancel')?.click()`);
+    await page.waitFor(`!document.querySelector('[data-slot="dialog-popup"]')`, 3_000);
+    await sleep(150);
+
+    // Verify legacy /echo/projects/:id/rules redirects cleanly into Settings -> Projects overlay (with Rules embedded!)
     await page.goto(`${baseUrl}/echo/projects/${seeded.projectId}/rules`, 1400);
     await page.shot("e2e-05-rules");
+    const rulesRedirectInfo = await page.eval<{
+      pathname: string;
+      inSettingsModal: boolean;
+      breadcrumbText: string;
+      text: string;
+    }>(`(() => ({
+      pathname: location.pathname,
+      inSettingsModal: Boolean(document.querySelector('[data-app-modal]')),
+      breadcrumbText: document.querySelector('[data-app-modal] header nav')?.textContent ?? '',
+      text: document.querySelector('[data-app-modal]')?.innerText ?? '',
+    }))()`);
+    assert(
+      rulesRedirectInfo.pathname === "/settings/projects" &&
+        rulesRedirectInfo.inSettingsModal &&
+        rulesRedirectInfo.breadcrumbText.includes("Projects") &&
+        rulesRedirectInfo.breadcrumbText.includes("Loftline"),
+      `Project rules did not open inside Settings -> Projects overlay: ${JSON.stringify(rulesRedirectInfo)}`,
+    );
     await page.eval(`(() => {
-      const vp = document.querySelector('main [data-slot="scroll-area-viewport"], [data-slot="scroll-area-viewport"]');
+      const vp = document.querySelector('[data-app-modal] [data-settings-page-scroll]');
       if (vp) vp.scrollTop = vp.scrollHeight;
     })()`);
     await sleep(300);
     await page.shot("e2e-05b-rules-bottom");
-    const rulesText = await page.eval<string>("document.body.innerText");
-    assert(!rulesText.includes("ActionGate"), "Rules page still leaks 'ActionGate' jargon!");
-    assert(rulesText.includes("Handle small things itself"), "Rules page missing 'Handle small things itself'");
+    assert(!rulesRedirectInfo.text.includes("ActionGate"), "Rules in Settings -> Projects still leaks 'ActionGate' jargon!");
+    assert(rulesRedirectInfo.text.includes("Handle small things itself"), "Settings -> Projects missing 'Handle small things itself'");
     assert(
-      rulesText.includes("Always run typecheck before proposing a merge"),
-      "Manually created rule missing on Rules page",
+      rulesRedirectInfo.text.includes("Always run typecheck before proposing a merge"),
+      "Manually created rule missing in Settings -> Projects",
     );
 
-    // Verify Goal page (updated check text + loop timeline + Run now)
+    // Click 'Projects' in Settings breadcrumb -> overview shows Loftline and hides ALL internal Echo workspaces!
+    await page.eval(`Array.from(document.querySelectorAll('[data-app-modal] header button')).find((b) => b.textContent?.trim() === 'Projects')?.click()`);
+    await sleep(400);
+    await page.shot("e2e-05c-settings-projects");
+    const projectsOverviewText = await page.eval<string>("document.querySelector('[data-app-modal]')?.innerText ?? ''");
+    assert(
+      projectsOverviewText.includes("Loftline") &&
+        !projectsOverviewText.includes("Echo Home Orchestrator") &&
+        !projectsOverviewText.includes("Echo Orchestrator —") &&
+        !projectsOverviewText.includes("Widget · "),
+      `Settings -> Projects overview leaked internal Echo workspaces or missed Loftline: ${projectsOverviewText.slice(0, 400)}`,
+    );
+
+    // Verify Goal page (icon-only Pause + Edit + Options header, NO '0/0 met' badge, Edit -> Done works!)
     await page.goto(`${baseUrl}/echo/projects/${seeded.projectId}/goals/${seeded.goalId}`, 1400);
     await page.shot("e2e-06-goal");
-    const goalText = await page.eval<string>("document.body.innerText");
+    const goalHeaderCheck = await page.eval<{
+      hasCheckText: boolean;
+      hasRunNow: boolean;
+      headerHasMetBadge: boolean;
+      pauseBtnIconOnly: boolean;
+      editBtnIconOnly: boolean;
+      optionsBtn28: boolean;
+    }>(`(() => {
+      const header = document.querySelector('main header');
+      const pauseBtn = header?.querySelector('button[aria-label="Pause goal"], button[aria-label="Resume goal"]');
+      const editBtn = header?.querySelector('button[aria-label="Edit goal"]');
+      const optBtn = header?.querySelector('button[aria-label="Goal options"]');
+      const pr = pauseBtn?.getBoundingClientRect();
+      const er = editBtn?.getBoundingClientRect();
+      const or = optBtn?.getBoundingClientRect();
+      return {
+        hasCheckText: document.body.innerText.includes('Per-frame render suite passes under 16ms'),
+        hasRunNow: document.body.innerText.includes('Run now'),
+        headerHasMetBadge: /\\d+\\/\\d+\\s+met/i.test(header?.textContent ?? '') || Boolean(header?.querySelector('[data-slot="badge"]')),
+        pauseBtnIconOnly: Boolean(pauseBtn && (pauseBtn.textContent ?? '').trim() === '' && pr && Math.round(pr.width) === 28 && Math.round(pr.height) === 28),
+        editBtnIconOnly: Boolean(editBtn && (editBtn.textContent ?? '').trim() === '' && er && Math.round(er.width) === 28 && Math.round(er.height) === 28),
+        optionsBtn28: Boolean(optBtn && or && Math.round(or.width) === 28 && Math.round(or.height) === 28),
+      };
+    })()`);
     assert(
-      goalText.includes("Per-frame render suite passes under 16ms"),
-      "Edited check text missing on Goal page",
+      goalHeaderCheck.hasCheckText &&
+        goalHeaderCheck.hasRunNow &&
+        !goalHeaderCheck.headerHasMetBadge &&
+        goalHeaderCheck.pauseBtnIconOnly &&
+        goalHeaderCheck.editBtnIconOnly &&
+        goalHeaderCheck.optionsBtn28,
+      `Goal page header check failed: ${JSON.stringify(goalHeaderCheck)}`,
     );
-    assert(goalText.includes("Run now"), "Goal page missing 'Run now' button");
     console.log("[e2e] PASS 6/10: Project, Goal, Check edit, Rules, and Board flows verified end-to-end.");
 
     // 7. Dedicated Widget Builder Thread + Completed-Only Board Placement + Settings Overlay Widgets & Split Studio
@@ -1383,13 +1521,13 @@ export default defineWidget({
       await new Promise((r) => setTimeout(r, 600));
       const shellAfter = document.querySelector('[data-echo-route-shell]');
       const orchAfter = document.querySelector('aside[aria-label="Orchestrator"]');
-      const scopeBadge = orchAfter?.querySelector('[data-echo-orch-scope]')?.getAttribute('data-echo-orch-scope');
+      const scopeAttr = orchAfter?.getAttribute('data-echo-orch-scope');
       return {
         opened: Boolean(document.querySelector('[data-app-modal]')) && location.pathname.startsWith('/settings/'),
         sameShellNode: Boolean(shellBefore) && shellBefore === shellAfter,
         shellInert: Boolean(shellAfter?.inert),
         orchInert: Boolean(orchAfter?.inert),
-        orchScopeMatchesProject: scopeBadge === ${JSON.stringify(seeded.projectId)},
+        orchScopeMatchesProject: scopeAttr === ${JSON.stringify(seeded.projectId)},
       };
     })()`);
     await page.shot("e2e-08c-settings-over-project");
@@ -1787,21 +1925,18 @@ export default defineWidget({
       centerThreadModeVisible: boolean;
       tabbarClearsControls: boolean;
       noStandaloneOrchAside: boolean;
-      borderlessScopeBadge: boolean;
+      noScopeBadgeClutter: boolean;
+      threadRightToggleRect: { right: number; top: number; width: number; height: number } | null;
     }>(`(() => {
       const tabbar = document.querySelector('[data-right-panel-tabbar]');
       const orchTab = Array.from(tabbar?.querySelectorAll('[role="tab"], button') ?? []).find((el) =>
         el.textContent?.trim() === 'Orchestrator'
       );
       const surface = document.querySelector('[data-echo-thread-surface]');
-      const scopeStrip = surface?.querySelector('[data-echo-orch-scope-strip]');
-      const scopeBadge = surface?.querySelector('[data-echo-orch-scope="all"]');
-      const borderlessScopeBadge = Boolean(
-        scopeStrip &&
-        getComputedStyle(scopeStrip).borderBottomWidth === '0px' &&
-        scopeBadge?.textContent?.trim() === 'All' &&
-        !(scopeStrip.textContent ?? '').includes('All projects') &&
-        !surface?.querySelector('circle[r="18"]')
+      const noScopeBadgeClutter = Boolean(
+        surface &&
+        !surface.querySelector('[data-echo-orch-scope-strip]') &&
+        !surface.querySelector('circle[r="18"]')
       );
       const orchComposer = surface?.querySelector('[contenteditable="true"]');
       const orchVisibleModes = Array.from(
@@ -1816,6 +1951,8 @@ export default defineWidget({
       )?.getBoundingClientRect();
       const tabbarClearsControls =
         !orchTabRect || !fixedControls || orchTabRect.right <= fixedControls.left + 2;
+      const rightToggle = document.querySelector('[data-right-panel-toggle]');
+      const rtr = rightToggle ? rightToggle.getBoundingClientRect() : null;
       return {
         hasEchoTab: Boolean(orchTab) && !orchTab?.querySelector('circle[r="18"]'),
         hasLiveComposer: Boolean(orchComposer),
@@ -1823,7 +1960,15 @@ export default defineWidget({
         centerThreadModeVisible: !centerMode || getComputedStyle(centerMode).display !== 'none',
         tabbarClearsControls,
         noStandaloneOrchAside: !document.querySelector('aside[aria-label="Orchestrator"]'),
-        borderlessScopeBadge,
+        noScopeBadgeClutter,
+        threadRightToggleRect: rtr
+          ? {
+              right: Math.round(rtr.right),
+              top: Math.round(rtr.top),
+              width: Math.round(rtr.width),
+              height: Math.round(rtr.height),
+            }
+          : null,
       };
     })()`);
     assert(
@@ -1833,8 +1978,17 @@ export default defineWidget({
         echoTabCheck.centerThreadModeVisible &&
         echoTabCheck.tabbarClearsControls &&
         echoTabCheck.noStandaloneOrchAside &&
-        echoTabCheck.borderlessScopeBadge,
+        echoTabCheck.noScopeBadgeClutter,
       `Merged Orchestrator tab inside thread right panel failed checks: ${JSON.stringify(echoTabCheck)}`,
+    );
+    assert(
+      homeRightToggleRect !== null &&
+        echoTabCheck.threadRightToggleRect !== null &&
+        Math.abs(homeRightToggleRect.right - echoTabCheck.threadRightToggleRect.right) <= 2 &&
+        Math.abs(homeRightToggleRect.top - echoTabCheck.threadRightToggleRect.top) <= 2 &&
+        homeRightToggleRect.width === echoTabCheck.threadRightToggleRect.width &&
+        homeRightToggleRect.height === echoTabCheck.threadRightToggleRect.height,
+      `Right-panel toggle alignment diverged between Home Board (${JSON.stringify(homeRightToggleRect)}) and Thread (${JSON.stringify(echoTabCheck.threadRightToggleRect)})!`,
     );
 
     // Click the thread header top-right menu button while right panel is open -> verify popover opens with Link to a goal + Let Echo drive

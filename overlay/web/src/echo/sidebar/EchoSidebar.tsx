@@ -1097,42 +1097,40 @@ export function EchoSidebar({
             <EchoWordmark elsewhereCount={elsewhereCount} working={anyWakeRunning} />
           </SharedTooltipTrigger>
 
-          {isElectron ? (
-            <div className="hidden items-center [-webkit-app-region:no-drag] md:flex">
-              <SharedTooltipTrigger
-                render={
-                  <Button
-                    variant="ghost"
-                    size="icon-sm"
-                    aria-label="Back"
-                    disabled={!canGoBack}
-                    className="text-(--sidebar-icon-color) hover:text-sidebar-foreground"
-                    onClick={() => navigateHistory("back")}
-                  />
-                }
-                label="Back"
-                side="bottom"
-              >
-                <ArrowLeftIcon className="size-3.5" />
-              </SharedTooltipTrigger>
-              <SharedTooltipTrigger
-                render={
-                  <Button
-                    variant="ghost"
-                    size="icon-sm"
-                    aria-label="Forward"
-                    disabled={!canGoForward}
-                    className="text-(--sidebar-icon-color) hover:text-sidebar-foreground"
-                    onClick={() => navigateHistory("forward")}
-                  />
-                }
-                label="Forward"
-                side="bottom"
-              >
-                <ArrowRightIcon className="size-3.5" />
-              </SharedTooltipTrigger>
-            </div>
-          ) : null}
+          <div className="hidden items-center [-webkit-app-region:no-drag] md:flex">
+            <SharedTooltipTrigger
+              render={
+                <Button
+                  variant="ghost"
+                  size="icon-sm"
+                  aria-label="Go back"
+                  disabled={!canGoBack}
+                  className="text-(--sidebar-icon-color) hover:text-sidebar-foreground"
+                  onClick={() => navigateHistory("back")}
+                />
+              }
+              label="Go back"
+              side="bottom"
+            >
+              <ArrowLeftIcon className="size-3.5" />
+            </SharedTooltipTrigger>
+            <SharedTooltipTrigger
+              render={
+                <Button
+                  variant="ghost"
+                  size="icon-sm"
+                  aria-label="Go forward"
+                  disabled={!canGoForward}
+                  className="text-(--sidebar-icon-color) hover:text-sidebar-foreground"
+                  onClick={() => navigateHistory("forward")}
+                />
+              }
+              label="Go forward"
+              side="bottom"
+            >
+              <ArrowRightIcon className="size-3.5" />
+            </SharedTooltipTrigger>
+          </div>
         </div>
       </div>
 

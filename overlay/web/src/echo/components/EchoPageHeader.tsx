@@ -9,9 +9,9 @@ import {
   useOrchestratorPanelStore,
 } from "../stores/orchestratorPanelStore";
 import {
-  Button,
   Kbd,
   SharedTooltipTrigger,
+  Toggle,
   WorkspacePageHeader,
   cn,
   isElectron,
@@ -66,22 +66,14 @@ export function EchoPageHeader({
           {left}
         </div>
 
-        <div className="flex shrink-0 items-center gap-1.5 [-webkit-app-region:no-drag]">
+        <div className="flex shrink-0 items-center gap-1 [-webkit-app-region:no-drag]">
           {right}
 
           {!isDockedDesktopOpen ? (
             <>
               {showOrchestratorToggle && routeAllowed && !orchestratorVisible ? (
                 <SharedTooltipTrigger
-                  render={
-                    <Button
-                      variant="ghost-muted"
-                      size="icon-sm"
-                      aria-label="Show conversation"
-                      className="size-7"
-                      onClick={toggleOrchestrator}
-                    />
-                  }
+                  render={<span className="flex shrink-0" />}
                   label={
                     <span className="inline-flex items-center gap-1.5">
                       <span>Show conversation</span>
@@ -90,7 +82,17 @@ export function EchoPageHeader({
                   }
                   side="bottom"
                 >
-                  <PanelRightIcon className="size-4" />
+                  <Toggle
+                    variant="ghost"
+                    size="sm"
+                    pressed={false}
+                    data-echo-right-panel-toggle=""
+                    aria-label="Show conversation"
+                    className="shrink-0 [-webkit-app-region:no-drag]"
+                    onPressedChange={toggleOrchestrator}
+                  >
+                    <PanelRightIcon className="size-4" />
+                  </Toggle>
                 </SharedTooltipTrigger>
               ) : null}
 

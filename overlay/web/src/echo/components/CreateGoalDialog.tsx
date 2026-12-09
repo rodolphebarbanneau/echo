@@ -153,7 +153,7 @@ export function CreateGoalDialog({
 
         <DialogPanel>
           <form id={formId} onSubmit={handleSubmit} className="space-y-4">
-            <div className="space-y-1.5">
+            <div className="flex flex-col gap-1.5">
               <Label htmlFor="echo-new-goal-title">Goal</Label>
               <Input
                 id="echo-new-goal-title"
@@ -164,7 +164,7 @@ export function CreateGoalDialog({
               />
             </div>
 
-            <div className="space-y-1.5">
+            <div className="flex flex-col gap-1.5">
               <Label render={<span />}>Achieved when</Label>
               <ToggleGroup
                 variant="segmented"
@@ -173,28 +173,35 @@ export function CreateGoalDialog({
                   const next = vals[0] as GoalCloseMode | undefined;
                   if (next) setCloseMode(next);
                 }}
-                className="w-full"
+                className="grid w-full grid-cols-3"
               >
-                <Toggle value="all_checks" className="flex-1 text-xs">
-                  When every check is met
+                <Toggle value="all_checks" className="min-w-0 justify-center px-2 text-xs">
+                  All checks
                 </Toggle>
-                <Toggle value="manual" className="flex-1 text-xs">
+                <Toggle value="manual" className="min-w-0 justify-center px-2 text-xs">
                   When I say
                 </Toggle>
-                <Toggle value="standing" className="flex-1 text-xs">
+                <Toggle value="standing" className="min-w-0 justify-center px-2 text-xs">
                   Standing
                 </Toggle>
               </ToggleGroup>
+              <p className="text-2xs text-muted-foreground">
+                {closeMode === "all_checks"
+                  ? "Achieved automatically when every check is met."
+                  : closeMode === "manual"
+                    ? "Stays active until you mark it achieved."
+                    : "Kept true continuously without closing."}
+              </p>
             </div>
 
-            <div className="space-y-1.5">
+            <div className="flex flex-col gap-1.5">
               <Label htmlFor="echo-new-goal-due">Due date (optional)</Label>
               <Input
                 id="echo-new-goal-due"
                 type="date"
                 value={dueDate}
                 onChange={(e) => setDueDate(e.target.value)}
-                className="sm:max-w-52"
+                className="w-full sm:w-52"
               />
             </div>
 
@@ -214,7 +221,7 @@ export function CreateGoalDialog({
               />
             </div>
 
-            <div className="space-y-1.5">
+            <div className="flex flex-col gap-1.5">
               <Label htmlFor="echo-new-goal-checks">Checks (optional, one per line)</Label>
               <Textarea
                 id="echo-new-goal-checks"

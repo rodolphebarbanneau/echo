@@ -1,4 +1,4 @@
-import type { BuiltinWidgetSlug } from "@echo/contracts";
+import type { BuiltinWidgetSlug, EchoProjectId } from "@echo/contracts";
 import { Outlet, useLocation, useNavigate, useRouter } from "@tanstack/react-router";
 import { useMessages } from "gt-react";
 import {
@@ -79,6 +79,7 @@ import {
   useHasMcpGatewayEnvironment,
   useHasSecretProvidersEnvironment,
   useRenderedSettingsPathname,
+  useSettingsProjectGroups,
   useSettingsRestore,
   useSettingsScope,
   useSettingsSectionPrefetch,
@@ -338,6 +339,21 @@ function EchoSettingsSidebarNav({ pathname }: { readonly pathname: string }) {
         to: ECHO_WIDGETS_PATH,
         hash: "",
         replace: true,
+      });
+      return;
+    }
+    if (to === "/settings/projects") {
+      void navigate({
+        to: "/settings/projects",
+        search: () => ({
+          project: undefined,
+          machine: undefined,
+          checkout: undefined,
+          echoProject: undefined,
+        }),
+        hash: "",
+        replace: true,
+        hashScrollIntoView: false,
       });
       return;
     }
@@ -613,7 +629,64 @@ function EchoSettingsSidebarNav({ pathname }: { readonly pathname: string }) {
 function EchoSettingsBreadcrumb({ pathname }: { readonly pathname: string }) {
   const navigate = useNavigate();
   const { state } = useEcho();
+  const searchStr = useLocation({ select: (location) => location.searchStr });
+  const { search } = useSettingsScope();
+  const projectGroups = useSettingsProjectGroups();
   const normalizedPathname = normalizeSettingsPathname(pathname);
+
+  if (normalizedPathname === "/settings/projects") {
+    const echoProjectId = new URLSearchParams(searchStr).get("echoProject");
+    const matchedEchoProject = echoProjectId
+      ? (state.projects.get(echoProjectId as EchoProjectId) ?? null)
+      : null;
+    const matchedRepoGroup =
+      !matchedEchoProject && search.project
+        ? (projectGroups.find((g) => g.projectKey === search.project) ?? null)
+        : null;
+    const activeProjectLabel = matchedEchoProject?.name ?? matchedRepoGroup?.displayName ?? null;
+
+    if (activeProjectLabel) {
+      return (
+        <WorkspaceBreadcrumb ariaLabel="Settings breadcrumb">
+          <WorkspaceBreadcrumbItem>Settings</WorkspaceBreadcrumbItem>
+          <WorkspaceBreadcrumbSeparator />
+          <WorkspaceBreadcrumbItem>
+            <button
+              type="button"
+              className={ECHO_BREADCRUMB_LINK_CLASS}
+              onClick={() =>
+                void navigate({
+                  to: "/settings/projects",
+                  search: () => ({
+                    project: undefined,
+                    machine: undefined,
+                    checkout: undefined,
+                    echoProject: undefined,
+                  }),
+                })
+              }
+            >
+              Projects
+            </button>
+          </WorkspaceBreadcrumbItem>
+          <WorkspaceBreadcrumbSeparator />
+          <WorkspaceBreadcrumbItem current className="truncate">
+            <span className="truncate">{activeProjectLabel}</span>
+          </WorkspaceBreadcrumbItem>
+        </WorkspaceBreadcrumb>
+      );
+    }
+
+    return (
+      <WorkspaceBreadcrumb ariaLabel="Settings breadcrumb">
+        <WorkspaceBreadcrumbItem>Settings</WorkspaceBreadcrumbItem>
+        <WorkspaceBreadcrumbSeparator />
+        <WorkspaceBreadcrumbItem current className="truncate">
+          Projects
+        </WorkspaceBreadcrumbItem>
+      </WorkspaceBreadcrumb>
+    );
+  }
 
   if (normalizedPathname === ECHO_WIDGETS_PATH) {
     return (

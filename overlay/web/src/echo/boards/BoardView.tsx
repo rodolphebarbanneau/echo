@@ -51,7 +51,6 @@ import {
   SearchIcon,
   Settings2Icon,
   ShieldAlertIcon,
-  SlidersHorizontalIcon,
   SparklesIcon,
   Trash2Icon,
   UploadIcon,
@@ -65,7 +64,6 @@ import {
   type ReactNode,
 } from "react";
 import { useEcho } from "../EchoProvider";
-import { ProjectMonogram } from "../components/EchoBrand";
 import { EchoPageHeader } from "../components/EchoPageHeader";
 import { isEditableOrModalActive } from "../echoKeys";
 import { useBoardEditStore } from "../stores/boardEditStore";
@@ -926,23 +924,8 @@ function BoardViewInner({
     <SidebarInset className="flex h-dvh min-h-0 flex-col overflow-hidden bg-background [background-image:none]">
       <EchoPageHeader
         left={
-          <div className="flex min-w-0 items-center gap-2">
-            {project ? (
-              <>
-                <div className="flex min-w-0 items-center gap-2">
-                  <ProjectMonogram name={project.name} color={project.color} size="sm" />
-                  <span className="max-w-44 truncate text-sm font-medium text-foreground">
-                    {project.name}
-                  </span>
-                </div>
-                <span aria-hidden="true" className="text-muted-foreground/45 select-none">
-                  /
-                </span>
-              </>
-            ) : null}
-
-            <div className="flex min-w-0 items-center gap-1 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
-              {boards.map((board) => {
+          <div className="flex min-w-0 items-center gap-1 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+            {boards.map((board) => {
                 const isActive = activeBoard?.id === board.id;
                 const canDelete = !isDefaultBoard(board);
 
@@ -1015,28 +998,8 @@ function BoardViewInner({
                 label="New board"
                 side="bottom"
               >
-                <PlusIcon className="size-3.5" />
+                <PlusIcon className="size-4" />
               </SharedTooltipTrigger>
-
-              {project ? (
-                <>
-                  <span aria-hidden="true" className="mx-1 h-3.5 w-px shrink-0 bg-border" />
-                  <button
-                    type="button"
-                    className="inline-flex h-7 shrink-0 cursor-pointer items-center gap-1.5 rounded-md px-2.5 text-xs font-medium whitespace-nowrap text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
-                    onClick={() =>
-                      void navigate({
-                        to: "/echo/projects/$projectId/rules",
-                        params: { projectId: project.id },
-                      })
-                    }
-                  >
-                    <SlidersHorizontalIcon className="size-3.5" />
-                    <span>Settings and rules</span>
-                  </button>
-                </>
-              ) : null}
-            </div>
           </div>
         }
         right={

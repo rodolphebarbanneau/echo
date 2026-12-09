@@ -58,17 +58,13 @@ describe("echoRoutes", () => {
       goalId: "goal_7",
       pathname: "/echo/projects/proj_1/goals/goal_7",
     });
-    expect(resolveEchoRouteTarget("/echo/projects/proj_1/rules")).toEqual({
-      kind: "rules",
-      echoProjectId: "proj_1",
-      pathname: "/echo/projects/proj_1/rules",
-    });
   });
 
   it("ignores redirect, modal, auth, and non-Echo routes", () => {
     expect(resolveEchoRouteTarget("/echo/fleet")).toBeNull();
     expect(resolveEchoRouteTarget("/echo/widgets")).toBeNull();
     expect(resolveEchoRouteTarget("/echo/widgets/fip-radio")).toBeNull();
+    expect(resolveEchoRouteTarget("/echo/projects/proj_1/rules")).toBeNull();
     expect(resolveEchoRouteTarget("/settings/general")).toBeNull();
     expect(resolveEchoRouteTarget("/settings/widgets")).toBeNull();
     expect(resolveEchoRouteTarget("/usage")).toBeNull();
@@ -76,6 +72,7 @@ describe("echoRoutes", () => {
     expect(resolveEchoRouteTarget("/pull-requests")).toBeNull();
 
     expect(isEchoRedirectPathname("/echo/widgets/fip-radio")).toBe(true);
+    expect(isEchoRedirectPathname("/echo/projects/proj_1/rules")).toBe(true);
     expect(isEchoRedirectPathname("/echo/fleet")).toBe(true);
     expect(isEchoRedirectPathname("/echo")).toBe(false);
   });

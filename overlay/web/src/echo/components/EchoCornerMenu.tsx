@@ -3,12 +3,12 @@ import { useNavigate } from "@tanstack/react-router";
 import {
   AlertTriangleIcon,
   BlocksIcon,
+  HomeIcon,
   KeyboardIcon,
-  LayoutDashboardIcon,
+  PanelsTopLeftIcon,
   RefreshCwIcon,
   ServerIcon,
   SettingsIcon,
-  ShieldCheckIcon,
 } from "lucide-react";
 import { useEcho } from "../EchoProvider";
 import { useSidebarScopeStore } from "../stores/sidebarScopeStore";
@@ -147,9 +147,34 @@ export function EchoCornerMenu({
               void navigate({ to: "/echo" });
             }}
           >
-            <LayoutDashboardIcon className="size-3.5" />
-            <span className="flex-1">Home Board</span>
+            <HomeIcon className="size-3.5" />
+            <span className="flex-1">Home</span>
             <Kbd>B</Kbd>
+          </MenuItem>
+        </MenuGroup>
+
+        <MenuSeparator />
+
+        <MenuGroup>
+          <MenuItem onClick={() => void navigate({ to: "/settings/general" })}>
+            <SettingsIcon className="size-3.5" />
+            <span className="flex-1">Settings</span>
+          </MenuItem>
+          <MenuItem
+            onClick={() =>
+              void navigate({
+                to: "/settings/projects",
+                search: () => ({
+                  project: undefined,
+                  machine: undefined,
+                  checkout: undefined,
+                  echoProject: undefined,
+                }),
+              })
+            }
+          >
+            <PanelsTopLeftIcon className="size-3.5" />
+            <span className="flex-1">Projects</span>
           </MenuItem>
           <MenuItem onClick={() => void navigate({ to: "/settings/widgets" })}>
             <BlocksIcon className="size-3.5" />
@@ -161,14 +186,6 @@ export function EchoCornerMenu({
             <span className="text-xs text-muted-foreground tabular-nums">
               {connectedCount}/{environments.length}
             </span>
-          </MenuItem>
-          <MenuItem onClick={() => void navigate({ to: "/settings/access" })}>
-            <ShieldCheckIcon className="size-3.5" />
-            <span className="flex-1">Sharing &amp; access</span>
-          </MenuItem>
-          <MenuItem onClick={() => void navigate({ to: "/settings/general" })}>
-            <SettingsIcon className="size-3.5" />
-            <span className="flex-1">Settings</span>
           </MenuItem>
         </MenuGroup>
 

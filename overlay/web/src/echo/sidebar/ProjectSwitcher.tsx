@@ -13,7 +13,6 @@ import {
   PlusIcon,
   SearchIcon,
   Settings2Icon,
-  SlidersHorizontalIcon,
   SquarePenIcon,
   TargetIcon,
 } from "lucide-react";
@@ -23,7 +22,6 @@ import { CreateGoalDialog } from "../components/CreateGoalDialog";
 import { CreateProjectDialog } from "../components/CreateProjectDialog";
 import { ProjectMonogram } from "../components/EchoBrand";
 import { useShownWorkspacePathname } from "../routes/EchoRouteView";
-import { EditProjectDialog } from "../components/EditProjectDialog";
 import { useSidebarScopeStore } from "../stores/sidebarScopeStore";
 import {
   Input,
@@ -76,7 +74,6 @@ export function ProjectSwitcher({
   const [query, setQuery] = useState("");
   const [localCreateGoalOpen, setLocalCreateGoalOpen] = useState(false);
   const [localCreateProjectOpen, setLocalCreateProjectOpen] = useState(false);
-  const [editProjectOpen, setEditProjectOpen] = useState(false);
 
   if (activeProjectId === null) {
     return null;
@@ -132,7 +129,6 @@ export function ProjectSwitcher({
     shownPathname === `/echo/projects/${activeProject.id}` ||
     shownPathname === `/echo/projects/${activeProject.id}/board` ||
     shownPathname === `/echo/projects/${activeProject.id}/board/`;
-  const isRulesRoute = shownPathname.startsWith(`/echo/projects/${activeProject.id}/rules`);
 
   const isProjectBoardActive = (board: Board, index: number): boolean => {
     if (shownPathname === `/echo/projects/${activeProject.id}/boards/${board.slug}`) {
@@ -325,26 +321,13 @@ export function ProjectSwitcher({
 
                 <button
                   type="button"
-                  className={rowButtonClass(isRulesRoute)}
+                  className={rowButtonClass(false)}
                   onClick={() => {
                     closeAll();
                     void navigate({
-                      to: "/echo/projects/$projectId/rules",
-                      params: { projectId: activeProject.id },
+                      to: "/settings/projects",
+                      search: { echoProject: activeProject.id },
                     });
-                  }}
-                >
-                  <SlidersHorizontalIcon className="size-3.5 shrink-0 text-muted-foreground" />
-                  <span className="min-w-0 flex-1 truncate">Settings and rules</span>
-                </button>
-
-                <button
-                  type="button"
-                  className={rowButtonClass(false)}
-                  onClick={() => {
-                    setOpen(false);
-                    setQuery("");
-                    setEditProjectOpen(true);
                   }}
                 >
                   <Settings2Icon className="size-3.5 shrink-0 text-muted-foreground" />
@@ -464,12 +447,6 @@ export function ProjectSwitcher({
           </PopoverPopup>
         </Popover>
       </div>
-
-      <EditProjectDialog
-        project={activeProject}
-        open={editProjectOpen}
-        onOpenChange={setEditProjectOpen}
-      />
 
       {!onOpenCreateGoal ? (
         <CreateGoalDialog

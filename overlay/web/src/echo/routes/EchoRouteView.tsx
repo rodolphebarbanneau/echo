@@ -2,7 +2,6 @@ import { useMatches } from "@tanstack/react-router";
 import { ActionView } from "../actions/ActionView";
 import { BoardView } from "../boards/BoardView";
 import { GoalView } from "../goals/GoalView";
-import { RulesView } from "../rules/RulesView";
 import { getAppModalReturnThreadTarget, isAppModalPage } from "../t3";
 import {
   resolveEchoRouteTarget,
@@ -93,9 +92,6 @@ export function EchoRouteView({
           goalId={target.goalId}
         />
       );
-      break;
-    case "rules":
-      view = <RulesView key={target.echoProjectId} echoProjectId={target.echoProjectId} />;
       break;
   }
 

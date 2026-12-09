@@ -253,11 +253,47 @@ export function collectOrchestratorThreadIds(state: EchoClientState): ReadonlySe
   return ids;
 }
 
+const INTERNAL_ECHO_PATH_RE = /(?:^|[\\/])\.echo(?:[\\/]|$)/i;
+
+/**
+ * Returns true when a T3 project represents internal Echo Master machinery
+ * (the `.echo` state home, orchestrator workspaces, or widget builder workspaces)
+ * that should never appear in user-facing project lists or repo pickers.
+ */
+export function isInternalEchoT3Project(
+  project: Pick<SidebarT3Project, "title" | "workspaceRoot">,
+): boolean {
+  const root = project.workspaceRoot ?? "";
+  if (
+    INTERNAL_ECHO_PATH_RE.test(root) ||
+    root.includes("/orchestrators/") ||
+    root.includes("\\orchestrators\\") ||
+    root.endsWith("/orchestrators") ||
+    root.endsWith("\\orchestrators") ||
+    root.includes("/widget-builders/") ||
+    root.includes("\\widget-builders\\") ||
+    root.endsWith("/widget-builders") ||
+    root.endsWith("\\widget-builders")
+  ) {
+    return true;
+  }
+  const title = (project.title ?? "").trim();
+  if (
+    title === "Echo Home Orchestrator" ||
+    title.startsWith("Echo Orchestrator — ") ||
+    title.startsWith("Echo Orchestrator - ") ||
+    title.startsWith("Widget · ")
+  ) {
+    return true;
+  }
+  return false;
+}
+
 /**
  * Filters out archived T3 projects and internal Master orchestrator / widget-builder workspaces
- * (`<echo-home>/orchestrators/*`, `<echo-home>/widget-builders/*`, or any project hosting a
- * Home/Project/Wake orchestrator or Widget builder thread) so repo pickers and "New thread"
- * never expose or target internal Echo folders.
+ * (`<echo-home>/*`, `<echo-home>/orchestrators/*`, `<echo-home>/widget-builders/*`, or any project
+ * hosting a Home/Project/Wake orchestrator or Widget builder thread) so repo pickers, Settings →
+ * Projects, and "New thread" never expose or target internal Echo folders.
  */
 export function filterWorkT3Projects<T extends SidebarT3Project>(
   state: EchoClientState,
@@ -286,20 +322,8 @@ export function filterWorkT3Projects<T extends SidebarT3Project>(
     if (orchestratorProjectKeys.has(key)) return false;
 
     const isMaster = masterEnvIds.size === 0 || masterEnvIds.has(project.environmentId);
-    if (isMaster) {
-      const root = project.workspaceRoot ?? "";
-      if (
-        root.includes("/orchestrators/") ||
-        root.includes("\\orchestrators\\") ||
-        root.endsWith("/orchestrators") ||
-        root.endsWith("\\orchestrators") ||
-        root.includes("/widget-builders/") ||
-        root.includes("\\widget-builders\\") ||
-        root.endsWith("/widget-builders") ||
-        root.endsWith("\\widget-builders")
-      ) {
-        return false;
-      }
+    if (isMaster && isInternalEchoT3Project(project)) {
+      return false;
     }
 
     return true;

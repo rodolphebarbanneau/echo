@@ -11,7 +11,7 @@ import {
   AlertCircleIcon,
   BrainIcon,
   InboxIcon,
-  PanelRightCloseIcon,
+  PanelRightIcon,
   RefreshCwIcon,
 } from "lucide-react";
 import {
@@ -22,7 +22,6 @@ import {
   type PointerEvent,
 } from "react";
 import { useEcho } from "../EchoProvider";
-import { ProjectMonogram } from "../components/EchoBrand";
 import { EchoCornerMenu } from "../components/EchoCornerMenu";
 import { EchoGlobalShortcuts } from "../components/EchoGlobalShortcuts";
 import { useShownWorkspacePathname } from "../routes/EchoRouteView";
@@ -44,7 +43,6 @@ import {
 import { useSidebarScopeStore } from "../stores/sidebarScopeStore";
 import {
   BackgroundThreadContext,
-  Badge,
   Button,
   ChatView,
   ComposerHandleContext,
@@ -57,6 +55,7 @@ import {
   SheetPopup,
   SheetTitle,
   Spinner,
+  Toggle,
   cn,
   isElectron,
   scopeThreadRef,
@@ -137,12 +136,10 @@ export function EchoSurfaceTabIcon() {
  */
 function EchoOrchestratorBody({
   hostRef = null,
-  showCompactScopeStrip = false,
   background = false,
   onNavigateToAction,
 }: {
   readonly hostRef?: ScopedThreadRef | null;
-  readonly showCompactScopeStrip?: boolean;
   readonly background?: boolean;
   readonly onNavigateToAction?: (() => void) | undefined;
 }) {
@@ -334,61 +331,14 @@ function EchoOrchestratorBody({
     <div
       ref={containerRef}
       data-side-chat-pane={sideChatPaneAttr}
+      data-echo-orch-scope={project ? project.id : "all"}
       onPointerDownCapture={markOrchestratorFocus}
       onFocusCapture={markOrchestratorFocus}
       className="flex min-h-0 flex-1 flex-col overflow-hidden bg-background text-foreground"
     >
       <style>{ORCHESTRATOR_PERMISSIONS_LOCK_CSS}</style>
 
-      {/* Borderless compact scope row when rendered as a tab inside T3's thread right panel */}
-      {showCompactScopeStrip ? (
-        <div
-          data-echo-orch-scope-strip=""
-          className="flex shrink-0 items-center justify-between gap-2 bg-background px-3 pt-1.5 pb-1"
-        >
-          <div className="flex min-w-0 items-center gap-1.5">
-            {project ? (
-              <Badge
-                variant="outline"
-                data-echo-orch-scope={project.id}
-                className="max-w-full gap-1.5 rounded-md px-2"
-              >
-                <ProjectMonogram name={project.name} color={project.color} size="xs" />
-                <span className="truncate">{project.name}</span>
-              </Badge>
-            ) : (
-              <Badge
-                variant="outline"
-                data-echo-orch-scope="all"
-                className="rounded-md px-2 text-muted-foreground"
-              >
-                All
-              </Badge>
-            )}
-          </div>
-          {scopeWakeRunning ? (
-            <span className="inline-flex shrink-0 items-center gap-1 rounded-md bg-info/14 px-2 py-0.5 text-2xs font-medium text-info-foreground">
-              <Spinner size="xs" />
-              <span>Thinking...</span>
-            </span>
-          ) : firstOpenAction ? (
-            <button
-              type="button"
-              onClick={() => {
-                onNavigateToAction?.();
-                void navigate({
-                  to: "/echo/actions/$actionId",
-                  params: { actionId: firstOpenAction.id },
-                });
-              }}
-              className="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-md bg-warning/14 px-2 py-0.5 text-2xs font-medium text-warning-foreground tabular-nums transition-colors hover:bg-warning/22 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
-            >
-              <InboxIcon className="size-3 shrink-0" />
-              <span>{scopeOpenActions.length} waiting on you</span>
-            </button>
-          ) : null}
-        </div>
-      ) : scopeWakeRunning || firstOpenAction ? (
+      {scopeWakeRunning || firstOpenAction ? (
         <div className="flex shrink-0 flex-wrap items-center gap-1.5 px-3 pb-2.5 text-2xs text-muted-foreground">
           {scopeWakeRunning ? (
             <span className="inline-flex items-center gap-1 rounded-md bg-info/14 px-2 py-0.5 font-medium text-info-foreground">
@@ -534,7 +484,7 @@ export function EchoOrchestratorSurface({
       data-echo-thread-surface=""
       className="flex h-full min-h-0 flex-1 flex-col overflow-hidden bg-background"
     >
-      <EchoOrchestratorBody hostRef={threadRef} showCompactScopeStrip />
+      <EchoOrchestratorBody hostRef={threadRef} />
     </div>
   );
 }
@@ -595,7 +545,7 @@ export function OrchestratorPanel() {
     if (showMergedCornerAnchor) {
       root.style.setProperty(
         "--workspace-controls-right",
-        "calc(max(env(safe-area-inset-right) + 0.75rem, var(--workspace-native-controls-inset)) + 2.25rem)",
+        "calc(max(env(safe-area-inset-right) + 0.75rem, var(--workspace-native-controls-inset)) + 2rem - 1px)",
       );
     } else {
       root.style.removeProperty("--workspace-controls-right");
@@ -691,36 +641,12 @@ export function OrchestratorPanel() {
         <div className="flex min-w-0 items-center gap-2 [-webkit-app-region:no-drag]">
           <BrainIcon className="size-4 shrink-0 text-muted-foreground" />
           <span className="truncate text-sm font-medium text-foreground">Orchestrator</span>
-          {project ? (
-            <Badge
-              variant="outline"
-              data-echo-orch-scope={project.id}
-              className="max-w-36 shrink-0 gap-1.5 rounded-md px-2"
-            >
-              <ProjectMonogram name={project.name} color={project.color} size="xs" />
-              <span className="truncate">{project.name}</span>
-            </Badge>
-          ) : (
-            <Badge
-              variant="outline"
-              data-echo-orch-scope="all"
-              className="shrink-0 rounded-md px-2 text-muted-foreground"
-            >
-              All
-            </Badge>
-          )}
         </div>
 
-        <div className="flex shrink-0 items-center gap-1.5 [-webkit-app-region:no-drag]">
+        <div className="flex shrink-0 items-center gap-1 [-webkit-app-region:no-drag]">
           <SharedTooltipTrigger
             render={
-              <Button
-                variant="ghost-muted"
-                size="icon-sm"
-                aria-label="Hide conversation"
-                className="size-7"
-                onClick={() => (isDesktop ? setOpen(false) : setMobileOpen(false))}
-              />
+              <span className="flex shrink-0" />
             }
             label={
               <span className="inline-flex items-center gap-1.5">
@@ -730,7 +656,17 @@ export function OrchestratorPanel() {
             }
             side="bottom"
           >
-            <PanelRightCloseIcon className="size-4" />
+            <Toggle
+              variant="ghost"
+              size="sm"
+              pressed
+              data-echo-right-panel-toggle=""
+              aria-label="Hide conversation"
+              className="shrink-0 [-webkit-app-region:no-drag]"
+              onPressedChange={() => (isDesktop ? setOpen(false) : setMobileOpen(false))}
+            >
+              <PanelRightIcon className="size-4" />
+            </Toggle>
           </SharedTooltipTrigger>
 
           {isDesktop ? <EchoCornerMenu /> : null}
@@ -774,6 +710,7 @@ export function OrchestratorPanel() {
       <EchoGlobalShortcuts />
       <aside
         aria-label="Orchestrator"
+        data-echo-orch-scope={project ? project.id : "all"}
         inert={modalOpen}
         className="relative flex h-dvh shrink-0 flex-col border-l border-sidebar-border bg-background text-foreground"
         style={{ width: `${effectiveWidthPx}px` }}

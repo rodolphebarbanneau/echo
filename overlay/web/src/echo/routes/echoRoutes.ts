@@ -18,11 +18,6 @@ export type EchoRouteTarget =
       readonly echoProjectId: EchoProjectId;
       readonly goalId: GoalId;
       readonly pathname: string;
-    }
-  | {
-      readonly kind: "rules";
-      readonly echoProjectId: EchoProjectId;
-      readonly pathname: string;
     };
 
 const SHELL_LESS_OR_MODAL_PREFIXES = [
@@ -56,7 +51,8 @@ export function isEchoRedirectPathname(pathname: string): boolean {
   return (
     normalized === "/echo/fleet" ||
     normalized === "/echo/widgets" ||
-    normalized.startsWith("/echo/widgets/")
+    normalized.startsWith("/echo/widgets/") ||
+    /^\/echo\/projects\/[^/]+\/rules$/.test(normalized)
   );
 }
 
@@ -135,15 +131,6 @@ export function resolveEchoRouteTarget(pathname: string): EchoRouteTarget | null
     };
   }
 
-  const rulesMatch = /^\/echo\/projects\/([^/]+)\/rules$/.exec(normalized);
-  if (rulesMatch?.[1]) {
-    return {
-      kind: "rules",
-      echoProjectId: safeDecodeURIComponent(rulesMatch[1]) as EchoProjectId,
-      pathname: normalized,
-    };
-  }
-
   return null;
 }
 
@@ -156,8 +143,6 @@ export function echoRouteTargetKey(target: EchoRouteTarget | null): string | nul
       return `action:${target.actionId}`;
     case "goal":
       return `goal:${target.echoProjectId}:${target.goalId}`;
-    case "rules":
-      return `rules:${target.echoProjectId}`;
   }
 }
 

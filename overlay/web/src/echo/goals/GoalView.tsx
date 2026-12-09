@@ -1342,86 +1342,89 @@ export function GoalView({
           </WorkspaceBreadcrumb>
         }
         right={
-          <div className="flex items-center gap-1.5">
-            {goal.status === "achieved" ? (
-              <Badge variant="success" size="sm">
-                Achieved
-              </Badge>
-            ) : goal.status === "paused" ? (
-              <Badge variant="warning" size="sm">
-                Paused
-              </Badge>
-            ) : goal.closeMode === "standing" ? (
-              <Badge variant="secondary" size="sm">
-                Standing
-              </Badge>
-            ) : (
-              <Badge variant="secondary" size="sm" className="tabular-nums">
-                {progress.met}/{progress.total} met
-              </Badge>
-            )}
-
-            {goal.status !== "achieved" ? (
+          <div className="flex items-center gap-1">
+            {editingTitle ? (
               <Button
-                variant="ghost-muted"
-                size="xs"
-                disabled={isPending("goal:status")}
-                onClick={() =>
-                  void runMutation(
-                    "goal:status",
-                    goal.status === "paused" ? "Goal resumed" : "Goal paused",
-                    () =>
-                      mutate(ECHO_RPC_METHODS.goalsUpdate, {
-                        goalId: goal.id,
-                        status: goal.status === "paused" ? "active" : "paused",
-                      }),
-                  )
-                }
+                size="sm"
+                disabled={isPending("goal:title") || !titleDraft.trim()}
+                onClick={() => void handleSaveTitle()}
               >
-                {goal.status === "paused" ? (
-                  <>
-                    <PlayIcon className="size-3" />
-                    <span>Resume goal</span>
-                  </>
-                ) : (
-                  <>
-                    <PauseIcon className="size-3" />
-                    <span>Pause goal</span>
-                  </>
-                )}
+                Done
               </Button>
-            ) : null}
+            ) : (
+              <>
+                {goal.status !== "achieved" ? (
+                  <SharedTooltipTrigger
+                    render={
+                      <Button
+                        variant="ghost-muted"
+                        size="icon-sm"
+                        aria-label={goal.status === "paused" ? "Resume goal" : "Pause goal"}
+                        disabled={isPending("goal:status")}
+                        onClick={() =>
+                          void runMutation(
+                            "goal:status",
+                            goal.status === "paused" ? "Goal resumed" : "Goal paused",
+                            () =>
+                              mutate(ECHO_RPC_METHODS.goalsUpdate, {
+                                goalId: goal.id,
+                                status: goal.status === "paused" ? "active" : "paused",
+                              }),
+                          )
+                        }
+                      />
+                    }
+                    label={goal.status === "paused" ? "Resume goal" : "Pause goal"}
+                    side="bottom"
+                  >
+                    {goal.status === "paused" ? (
+                      <PlayIcon className="size-4" />
+                    ) : (
+                      <PauseIcon className="size-4" />
+                    )}
+                  </SharedTooltipTrigger>
+                ) : null}
 
-            <Menu>
-              <MenuTrigger
-                render={
-                  <Button
-                    variant="ghost-muted"
-                    size="icon-xs"
-                    aria-label="Goal options"
-                    disabled={isPending("goal:delete")}
-                  />
-                }
-              >
-                <MoreHorizontalIcon className="size-3.5" />
-              </MenuTrigger>
-              <MenuPopup align="end" sideOffset={4} className="w-44">
-                <MenuItem
-                  onClick={() => {
-                    setTitleDraft(goal.title);
-                    setEditingGoalId(goal.id);
-                  }}
+                <SharedTooltipTrigger
+                  render={
+                    <Button
+                      variant="ghost-muted"
+                      size="icon-sm"
+                      aria-label="Edit goal"
+                      onClick={() => {
+                        setTitleDraft(goal.title);
+                        setEditingGoalId(goal.id);
+                      }}
+                    />
+                  }
+                  label="Edit goal"
+                  side="bottom"
                 >
-                  <PencilIcon className="size-3.5" />
-                  <span>Rename goal</span>
-                </MenuItem>
-                <MenuSeparator />
-                <MenuItem variant="destructive" onClick={() => setDeleteGoalOpen(true)}>
-                  <Trash2Icon className="size-3.5" />
-                  <span>Delete goal</span>
-                </MenuItem>
-              </MenuPopup>
-            </Menu>
+                  <PencilIcon className="size-4" />
+                </SharedTooltipTrigger>
+
+                <Menu>
+                  <MenuTrigger
+                    render={
+                      <Button
+                        variant="ghost-muted"
+                        size="icon-sm"
+                        aria-label="Goal options"
+                        disabled={isPending("goal:delete")}
+                      />
+                    }
+                  >
+                    <MoreHorizontalIcon className="size-4" />
+                  </MenuTrigger>
+                  <MenuPopup align="end" sideOffset={4} className="w-44">
+                    <MenuItem variant="destructive" onClick={() => setDeleteGoalOpen(true)}>
+                      <Trash2Icon className="size-3.5" />
+                      <span>Delete goal</span>
+                    </MenuItem>
+                  </MenuPopup>
+                </Menu>
+              </>
+            )}
           </div>
         }
       />
@@ -1588,23 +1591,9 @@ export function GoalView({
                 </Button>
               </div>
             ) : (
-              <div className="group flex items-start gap-2">
-                <h1 className="text-2xl leading-[1.16] font-semibold tracking-[-0.024em] text-balance text-foreground sm:text-[30px]">
-                  {goal.title}
-                </h1>
-                <Button
-                  variant="ghost-muted"
-                  size="icon-xs"
-                  aria-label="Rename goal"
-                  className="mt-1 opacity-0 transition-opacity group-hover:opacity-100 focus-visible:opacity-100 pointer-coarse:opacity-100"
-                  onClick={() => {
-                    setTitleDraft(goal.title);
-                    setEditingGoalId(goal.id);
-                  }}
-                >
-                  <PencilIcon className="size-3.5" />
-                </Button>
-              </div>
+              <h1 className="text-2xl leading-[1.16] font-semibold tracking-[-0.024em] text-balance text-foreground sm:text-[30px]">
+                {goal.title}
+              </h1>
             )}
 
             {/* Progress Meter Row */}

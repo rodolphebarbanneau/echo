@@ -32,6 +32,7 @@ import {
   filterWorkT3Projects,
   formatProjectSettleHoldReason,
   formatRepoSummary,
+  isInternalEchoT3Project,
   partitionHomeProjects,
   partitionSidebarThreads,
   resolveEffectiveEchoProjectId,
@@ -692,6 +693,39 @@ describe("EchoSidebar.logic", () => {
 
       const filtered = filterWorkT3Projects(state, t3Projects, t3Threads);
       expect(filtered.map((p) => p.id)).toEqual([REPO_A, "t3_worker_repo"]);
+    });
+
+    it("identifies internal .echo home, orchestrator, and widget-builder workspaces without matching user repos named echo", () => {
+      expect(
+        isInternalEchoT3Project({
+          title: "local",
+          workspaceRoot: "C:\\Users\\rodol\\.echo\\local",
+        }),
+      ).toBe(true);
+      expect(
+        isInternalEchoT3Project({
+          title: "Echo Home Orchestrator",
+          workspaceRoot: "/tmp/anything",
+        }),
+      ).toBe(true);
+      expect(
+        isInternalEchoT3Project({
+          title: "Echo Orchestrator — Test",
+          workspaceRoot: "/tmp/anything",
+        }),
+      ).toBe(true);
+      expect(
+        isInternalEchoT3Project({
+          title: "Widget · FIP Radio",
+          workspaceRoot: "/tmp/anything",
+        }),
+      ).toBe(true);
+      expect(
+        isInternalEchoT3Project({
+          title: "echo",
+          workspaceRoot: "C:\\GitHub\\rodolphebarbanneau\\echo",
+        }),
+      ).toBe(false);
     });
   });
 
