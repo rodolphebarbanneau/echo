@@ -836,4 +836,208 @@ export default defineWidget({
       }),
     ).rejects.toThrow(/Invariant I7/i);
   });
+
+  it("supports Streamable HTTP MCP protocolVersion negotiation, notifications, empty list methods, tool annotations, and MCP isError results", async () => {
+    const h = createMcpHarness();
+    await h.engine.start();
+    const p1 = h.engine.store.createProject({ actor: "test", name: "X", color: "#000" });
+    const p1Binding = await h.engine.orchestratorThreads.ensureOrchestratorWorkspace(p1.id);
+
+    // 1. initialize negotiates supported protocol versions and falls back to 2025-06-18
+    for (const [requested, expected] of [
+      ["2025-06-18", "2025-06-18"],
+      ["2025-03-26", "2025-03-26"],
+      ["2024-11-05", "2024-11-05"],
+      ["2099-01-01", "2025-06-18"],
+      [undefined, "2025-06-18"],
+    ] as const) {
+      const init = await h.engine.mcpServer.handleRequest({
+        bearerToken: p1Binding.token,
+        isLoopback: true,
+        body: {
+          jsonrpc: "2.0",
+          id: 1,
+          method: "initialize",
+          ...(requested === undefined ? {} : { params: { protocolVersion: requested } }),
+        },
+      });
+      expect(init.status).toBe(200);
+      expect((init.response?.result as { protocolVersion?: string })?.protocolVersion).toBe(
+        expected,
+      );
+    }
+
+    // 2. Any JSON-RPC notification returns 202 with empty body (no -32601 error)
+    for (const notifMethod of [
+      "notifications/initialized",
+      "notifications/cancelled",
+      "notifications/roots/list_changed",
+    ]) {
+      const res = await h.engine.mcpServer.handleRequest({
+        bearerToken: p1Binding.token,
+        isLoopback: true,
+        body: { jsonrpc: "2.0", method: notifMethod },
+      });
+      expect(res.status).toBe(202);
+      expect(res.response).toBeNull();
+    }
+
+    // 3. resources/list, resources/templates/list, prompts/list return clean empty lists
+    const resources = await h.engine.mcpServer.handleRequest({
+      bearerToken: p1Binding.token,
+      isLoopback: true,
+      body: { jsonrpc: "2.0", id: 2, method: "resources/list" },
+    });
+    expect(resources.status).toBe(200);
+    expect(resources.response?.result).toEqual({ resources: [] });
+
+    const templates = await h.engine.mcpServer.handleRequest({
+      bearerToken: p1Binding.token,
+      isLoopback: true,
+      body: { jsonrpc: "2.0", id: 3, method: "resources/templates/list" },
+    });
+    expect(templates.status).toBe(200);
+    expect(templates.response?.result).toEqual({ resourceTemplates: [] });
+
+    const prompts = await h.engine.mcpServer.handleRequest({
+      bearerToken: p1Binding.token,
+      isLoopback: true,
+      body: { jsonrpc: "2.0", id: 4, method: "prompts/list" },
+    });
+    expect(prompts.status).toBe(200);
+    expect(prompts.response?.result).toEqual({ prompts: [] });
+
+    // 4. tools/list emits accurate MCP ToolAnnotations on read-only and governed tools
+    const listed = await h.engine.mcpServer.handleRequest({
+      bearerToken: p1Binding.token,
+      isLoopback: true,
+      body: { jsonrpc: "2.0", id: 5, method: "tools/list" },
+    });
+    const tools =
+      (
+        listed.response?.result as
+          | {
+              tools?: Array<{
+                name: string;
+                annotations?: {
+                  readOnlyHint?: boolean;
+                  destructiveHint?: boolean;
+                  idempotentHint?: boolean;
+                  openWorldHint?: boolean;
+                };
+              }>;
+            }
+          | undefined
+      )?.tools ?? [];
+    const getContextTool = tools.find((t) => t.name === "echo_get_context")!;
+    expect(getContextTool.annotations).toEqual({
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    });
+    const createActionTool = tools.find((t) => t.name === "echo_create_action")!;
+    expect(createActionTool.annotations).toEqual({
+      readOnlyHint: false,
+      destructiveHint: false,
+      openWorldHint: false,
+    });
+
+    // 5. Tool execution / validation failures return MCP CallToolResult { isError: true }
+    //    while unknown tool names return JSON-RPC -32602 Invalid Params.
+    const invalidArgs = await h.engine.mcpServer.handleRequest({
+      bearerToken: p1Binding.token,
+      isLoopback: true,
+      body: {
+        jsonrpc: "2.0",
+        id: 6,
+        method: "tools/call",
+        params: { name: "echo_create_action", arguments: { kind: "input" } },
+      },
+    });
+    expect(invalidArgs.status).toBe(200);
+    expect(invalidArgs.response?.error).toBeUndefined();
+    expect(invalidArgs.response?.result).toMatchObject({
+      isError: true,
+      content: [{ type: "text", text: expect.stringContaining("ask") }],
+    });
+
+    const unknownTool = await h.engine.mcpServer.handleRequest({
+      bearerToken: p1Binding.token,
+      isLoopback: true,
+      body: {
+        jsonrpc: "2.0",
+        id: 7,
+        method: "tools/call",
+        params: { name: "echo_nonexistent", arguments: {} },
+      },
+    });
+    expect(unknownTool.status).toBe(200);
+    expect(unknownTool.response?.error?.code).toBe(-32602);
+  });
+
+  it("retries OrchestratorThreads MCP registration cleanly after a transient host failure without poisoning cache", async () => {
+    const tmpDir = Fs.mkdtempSync(Path.join(Os.tmpdir(), "echo-mcp-retry-test-"));
+    let attempts = 0;
+    const registered: Array<{ workspacePath: string; bearerToken: string; title?: string }> = [];
+    const host: EchoHost = {
+      echoHome: tmpDir,
+      masterEnvironmentId: "env_master" as EnvironmentId,
+      masterLoopbackUrl: "http://127.0.0.1:41234",
+      getMasterLoopbackToken: async () => "tok",
+      getSecret: async () => null,
+      setSecret: async () => undefined,
+      deleteSecret: async () => undefined,
+      registerOrchestratorMcp: async (input) => {
+        attempts += 1;
+        if (attempts === 1) {
+          throw new Error("transient settings lock");
+        }
+        registered.push({
+          workspacePath: input.workspacePath,
+          bearerToken: input.bearerToken,
+          ...(input.title === undefined ? {} : { title: input.title }),
+        });
+      },
+      revokeMasterSession: async () => true,
+    };
+    const engine = new EchoEngine({ host, disableBackgroundTimers: true });
+    cleanups.push(() => {
+      engine.stop();
+      Fs.rmSync(tmpDir, { recursive: true, force: true });
+    });
+
+    await expect(engine.orchestratorThreads.ensureOrchestratorWorkspace(null)).rejects.toThrow(
+      /transient settings lock/,
+    );
+    const binding = await engine.orchestratorThreads.ensureOrchestratorWorkspace(null);
+    expect(attempts).toBe(2);
+    expect(registered).toHaveLength(1);
+    expect(registered[0]?.bearerToken).toBe(binding.token);
+    expect(registered[0]?.title).toBe("Echo Home Orchestrator");
+    expect(engine.orchestratorThreads.resolveMcpToken(binding.token)).toEqual(binding);
+
+    // Concurrent workspace initializations for the same scope single-flight into one registration
+    const proj = engine.store.createProject({ actor: "test", name: "Concurrent", color: "#00f" });
+    let projCalls = 0;
+    const origRegister = host.registerOrchestratorMcp;
+    (host as { registerOrchestratorMcp: EchoHost["registerOrchestratorMcp"] }).registerOrchestratorMcp =
+      async (input) => {
+        projCalls += 1;
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        return origRegister(input);
+      };
+    const results = await Promise.all([
+      engine.orchestratorThreads.ensureOrchestratorWorkspace(proj.id),
+      engine.orchestratorThreads.ensureOrchestratorWorkspace(proj.id),
+      engine.orchestratorThreads.ensureOrchestratorWorkspace(proj.id),
+      engine.orchestratorThreads.ensureOrchestratorWorkspace(proj.id),
+      engine.orchestratorThreads.ensureOrchestratorWorkspace(proj.id),
+    ]);
+    expect(projCalls).toBe(1);
+    for (const entry of results) {
+      expect(entry.token).toBe(results[0]!.token);
+    }
+    expect(engine.orchestratorThreads.resolveMcpToken(results[0]!.token)).toEqual(results[0]);
+  });
 });

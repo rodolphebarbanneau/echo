@@ -306,14 +306,14 @@ export function makeEchoRouterLayer(engine: EchoEngine) {
     }),
   );
 
-  const mcpRoute = HttpRouter.add(
-    "POST",
-    "/api/echo/mcp",
-    Effect.gen(function* () {
-      const request = yield* HttpServerRequest.HttpServerRequest;
-      // Reject any browser-originated request on the loopback-only MCP endpoint (DNS rebinding / CSRF defense)
-      if (request.headers.origin !== undefined) {
-        return HttpServerResponse.jsonUnsafe(
+  const MCP_NO_STORE_HEADERS = { "cache-control": "no-store" } as const;
+
+  const checkMcpAccess = (request: HttpServerRequest.HttpServerRequest) => {
+    // Reject any browser-originated request on the loopback-only MCP endpoint (DNS rebinding / CSRF defense)
+    if (request.headers.origin !== undefined) {
+      return {
+        ok: false as const,
+        response: HttpServerResponse.jsonUnsafe(
           {
             jsonrpc: "2.0",
             id: null,
@@ -322,12 +322,42 @@ export function makeEchoRouterLayer(engine: EchoEngine) {
               message: "Browser Origin headers are rejected on /api/echo/mcp.",
             },
           },
-          { status: 403 },
-        );
-      }
+          { status: 403, headers: MCP_NO_STORE_HEADERS },
+        ),
+      };
+    }
 
-      const loopback = isLoopbackRequest(request);
-      const bearerToken = parseBearerAuthorization(request.headers.authorization);
+    const loopback = isLoopbackRequest(request);
+    const bearerToken = parseBearerAuthorization(request.headers.authorization);
+    const auth = engine.mcpServer.authenticateRequest({
+      bearerToken,
+      isLoopback: loopback,
+    });
+    if (!auth.ok) {
+      return {
+        ok: false as const,
+        response: HttpServerResponse.jsonUnsafe(auth.response, {
+          status: auth.status,
+          headers:
+            auth.status === 401
+              ? { ...MCP_NO_STORE_HEADERS, "www-authenticate": "Bearer" }
+              : MCP_NO_STORE_HEADERS,
+        }),
+      };
+    }
+
+    return { ok: true as const, loopback, bearerToken };
+  };
+
+  const mcpPostRoute = HttpRouter.add(
+    "POST",
+    "/api/echo/mcp",
+    Effect.gen(function* () {
+      const request = yield* HttpServerRequest.HttpServerRequest;
+      const access = checkMcpAccess(request);
+      if (!access.ok) {
+        return access.response;
+      }
 
       const bodyResult = yield* request.json.pipe(Effect.result);
       if (
@@ -343,7 +373,7 @@ export function makeEchoRouterLayer(engine: EchoEngine) {
             id: null,
             error: { code: -32700, message: "Invalid JSON-RPC payload." },
           },
-          { status: 400 },
+          { status: 400, headers: MCP_NO_STORE_HEADERS },
         );
       }
 
@@ -351,8 +381,8 @@ export function makeEchoRouterLayer(engine: EchoEngine) {
       const mcpOutcome = yield* Effect.tryPromise({
         try: () =>
           engine.mcpServer.handleRequest({
-            bearerToken,
-            isLoopback: loopback,
+            bearerToken: access.bearerToken,
+            isLoopback: access.loopback,
             body: rpcBody,
           }),
         catch: (err) => (err instanceof Error ? err.message : String(err)),
@@ -365,19 +395,54 @@ export function makeEchoRouterLayer(engine: EchoEngine) {
             id: rpcBody.id ?? null,
             error: { code: -32603, message: mcpOutcome.failure },
           },
-          { status: 500 },
+          { status: 500, headers: MCP_NO_STORE_HEADERS },
         );
       }
 
       const { status, response } = mcpOutcome.success;
       if (status === 202 && response === null) {
-        return HttpServerResponse.empty({ status: 202 });
+        return HttpServerResponse.empty({ status: 202, headers: MCP_NO_STORE_HEADERS });
       }
-      return HttpServerResponse.jsonUnsafe(response, { status });
+      return HttpServerResponse.jsonUnsafe(response, { status, headers: MCP_NO_STORE_HEADERS });
     }),
   );
 
-  return Layer.mergeAll(rpcRoute, sseRoute, mcpRoute);
+  // MCP Streamable HTTP (2025-03-26 / 2025-06-18): explicitly answer GET with 405 Method Not Allowed
+  // so T3's `GET *` SPA catch-all never returns `200 text/html` (index.html) to MCP clients probing SSE.
+  const mcpGetRoute = HttpRouter.add(
+    "GET",
+    "/api/echo/mcp",
+    Effect.gen(function* () {
+      const request = yield* HttpServerRequest.HttpServerRequest;
+      const access = checkMcpAccess(request);
+      if (!access.ok) {
+        return access.response;
+      }
+      return HttpServerResponse.empty({
+        status: 405,
+        headers: {
+          allow: "POST, DELETE",
+          ...MCP_NO_STORE_HEADERS,
+        },
+      });
+    }),
+  );
+
+  // MCP Streamable HTTP session teardown: acknowledge DELETE cleanly on stateless endpoint.
+  const mcpDeleteRoute = HttpRouter.add(
+    "DELETE",
+    "/api/echo/mcp",
+    Effect.gen(function* () {
+      const request = yield* HttpServerRequest.HttpServerRequest;
+      const access = checkMcpAccess(request);
+      if (!access.ok) {
+        return access.response;
+      }
+      return HttpServerResponse.empty({ status: 204, headers: MCP_NO_STORE_HEADERS });
+    }),
+  );
+
+  return Layer.mergeAll(rpcRoute, sseRoute, mcpPostRoute, mcpGetRoute, mcpDeleteRoute);
 }
 
 /**

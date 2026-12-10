@@ -52,6 +52,54 @@ export interface McpJsonSchema {
   readonly additionalProperties?: boolean;
 }
 
+export interface McpToolAnnotations {
+  readonly readOnlyHint?: boolean;
+  readonly destructiveHint?: boolean;
+  readonly idempotentHint?: boolean;
+  readonly openWorldHint?: boolean;
+}
+
+const SUPPORTED_MCP_PROTOCOL_VERSIONS = [
+  "2025-06-18",
+  "2025-03-26",
+  "2024-11-05",
+] as const;
+
+const DEFAULT_MCP_PROTOCOL_VERSION = SUPPORTED_MCP_PROTOCOL_VERSIONS[0];
+
+const READ_ONLY_ECHO_MCP_TOOLS = new Set<EchoMcpToolName>([
+  "echo_get_context",
+  "echo_read_thread",
+  "echo_read_widget",
+  "echo_check_widget",
+]);
+
+function negotiateProtocolVersion(requested: unknown): string {
+  if (
+    typeof requested === "string" &&
+    (SUPPORTED_MCP_PROTOCOL_VERSIONS as ReadonlyArray<string>).includes(requested)
+  ) {
+    return requested;
+  }
+  return DEFAULT_MCP_PROTOCOL_VERSION;
+}
+
+function toolAnnotationsFor(name: EchoMcpToolName): McpToolAnnotations {
+  if (READ_ONLY_ECHO_MCP_TOOLS.has(name)) {
+    return {
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    };
+  }
+  return {
+    readOnlyHint: false,
+    destructiveHint: false,
+    openWorldHint: false,
+  };
+}
+
 const HOME_ALLOWED_TOOLS = new Set<string>([
   "echo_get_context",
   "echo_read_thread",
@@ -242,15 +290,21 @@ export class EchoMcpServer {
     this.startWidgetBuild = deps.startWidgetBuild;
   }
 
-  async handleRequest(input: {
+  /**
+   * Authenticates a loopback-only Streamable HTTP MCP request before protocol dispatch (I10).
+   * Shared across POST, GET, and DELETE `/api/echo/mcp` handlers.
+   */
+  authenticateRequest(input: {
     readonly bearerToken: string | null;
     readonly isLoopback: boolean;
-    readonly body: McpJsonRpcRequest;
-  }): Promise<{ readonly status: number; readonly response: McpJsonRpcResponse | null }> {
-    const reqId = input.body.id ?? null;
-
+    readonly reqId?: string | number | null;
+  }):
+    | { readonly ok: true; readonly binding: OrchestratorTokenBinding }
+    | { readonly ok: false; readonly status: 401 | 403; readonly response: McpJsonRpcResponse } {
+    const reqId = input.reqId ?? null;
     if (!input.isLoopback) {
       return {
+        ok: false,
         status: 403,
         response: {
           jsonrpc: "2.0",
@@ -259,9 +313,9 @@ export class EchoMcpServer {
         },
       };
     }
-
     if (!input.bearerToken) {
       return {
+        ok: false,
         status: 401,
         response: {
           jsonrpc: "2.0",
@@ -270,10 +324,10 @@ export class EchoMcpServer {
         },
       };
     }
-
     const binding = this.threads.resolveMcpToken(input.bearerToken);
     if (!binding) {
       return {
+        ok: false,
         status: 401,
         response: {
           jsonrpc: "2.0",
@@ -282,27 +336,52 @@ export class EchoMcpServer {
         },
       };
     }
+    return { ok: true, binding };
+  }
+
+  async handleRequest(input: {
+    readonly bearerToken: string | null;
+    readonly isLoopback: boolean;
+    readonly body: McpJsonRpcRequest;
+  }): Promise<{ readonly status: number; readonly response: McpJsonRpcResponse | null }> {
+    const hasId = input.body.id !== undefined;
+    const reqId = input.body.id ?? null;
+
+    const auth = this.authenticateRequest({
+      bearerToken: input.bearerToken,
+      isLoopback: input.isLoopback,
+      reqId,
+    });
+    if (!auth.ok) {
+      return { status: auth.status, response: auth.response };
+    }
+    const { binding } = auth;
+
+    // Any JSON-RPC notification (no id, or notifications/*) returns 202 Accepted with an empty body
+    // per the MCP Streamable HTTP specification (2025-03-26 & 2025-06-18).
+    if (!hasId || input.body.method.startsWith("notifications/")) {
+      return {
+        status: 202,
+        response: null,
+      };
+    }
 
     switch (input.body.method) {
-      case "initialize":
+      case "initialize": {
+        const requestedVersion = input.body.params?.protocolVersion;
         return {
           status: 200,
           response: {
             jsonrpc: "2.0",
             id: reqId,
             result: {
-              protocolVersion: "2025-03-26",
+              protocolVersion: negotiateProtocolVersion(requestedVersion),
               capabilities: { tools: {} },
               serverInfo: { name: "echo-orchestrator-mcp", version: "0.1.0" },
             },
           },
         };
-
-      case "notifications/initialized":
-        return {
-          status: 202,
-          response: null,
-        };
+      }
 
       case "ping":
         return {
@@ -314,6 +393,36 @@ export class EchoMcpServer {
           },
         };
 
+      case "resources/list":
+        return {
+          status: 200,
+          response: {
+            jsonrpc: "2.0",
+            id: reqId,
+            result: { resources: [] },
+          },
+        };
+
+      case "resources/templates/list":
+        return {
+          status: 200,
+          response: {
+            jsonrpc: "2.0",
+            id: reqId,
+            result: { resourceTemplates: [] },
+          },
+        };
+
+      case "prompts/list":
+        return {
+          status: 200,
+          response: {
+            jsonrpc: "2.0",
+            id: reqId,
+            result: { prompts: [] },
+          },
+        };
+
       case "tools/list": {
         const tools = ECHO_MCP_TOOL_NAMES.filter((name) =>
           isToolAllowedForScope(binding.scope, name),
@@ -321,6 +430,7 @@ export class EchoMcpServer {
           name,
           description: TOOL_DESCRIPTIONS[name],
           inputSchema: TOOL_INPUT_SCHEMAS[name],
+          annotations: toolAnnotationsFor(name),
         }));
         return {
           status: 200,
@@ -331,6 +441,19 @@ export class EchoMcpServer {
       case "tools/call": {
         const params = input.body.params ?? {};
         const name = typeof params.name === "string" ? params.name : "";
+        if (!name || !(ECHO_MCP_TOOL_NAMES as ReadonlyArray<string>).includes(name)) {
+          return {
+            status: 200,
+            response: {
+              jsonrpc: "2.0",
+              id: reqId,
+              error: {
+                code: -32602,
+                message: name ? `Unknown Echo MCP tool: ${name}` : 'Missing required "name" parameter.',
+              },
+            },
+          };
+        }
         const args =
           params.arguments && typeof params.arguments === "object" && !Array.isArray(params.arguments)
             ? (params.arguments as Record<string, unknown>)
@@ -354,9 +477,9 @@ export class EchoMcpServer {
             response: {
               jsonrpc: "2.0",
               id: reqId,
-              error: {
-                code: -32010,
-                message: err instanceof Error ? err.message : String(err),
+              result: {
+                isError: true,
+                content: [{ type: "text", text: err instanceof Error ? err.message : String(err) }],
               },
             },
           };

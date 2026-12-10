@@ -44,6 +44,8 @@ export interface EchoHost {
     readonly workspacePath: string;
     readonly mcpUrl: string;
     readonly bearerToken: string;
+    readonly title?: string;
+    readonly existingThreadId?: ThreadId | null;
   }) => Promise<void>;
   /** Issues a dedicated fresh Master pairing credential for an enrolled device (never reuses admin's own session). */
   readonly issueMasterPairingCredential?: (input: {

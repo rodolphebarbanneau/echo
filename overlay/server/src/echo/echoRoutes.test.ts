@@ -1,6 +1,7 @@
-// @effect-diagnostics nodeBuiltinImport:off globalFetch:off globalFetchInEffect:off abortControllerInEffect:off -- real HTTP boundary test.
+// @effect-diagnostics nodeBuiltinImport:off globalFetch:off globalFetchInEffect:off abortControllerInEffect:off globalTimers:off -- real HTTP & Codex CLI boundary test.
 import * as NodeHttpServer from "@effect/platform-node/NodeHttpServer";
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as ChildProcess from "node:child_process";
 import * as Fs from "node:fs";
 import * as Os from "node:os";
 import * as Path from "node:path";
@@ -18,6 +19,7 @@ import * as Layer from "effect/Layer";
 import * as HttpRouter from "effect/http/HttpRouter";
 import * as HttpServer from "effect/http/HttpServer";
 import type * as HttpServerRequest from "effect/http/HttpServerRequest";
+import * as HttpServerResponse from "effect/http/HttpServerResponse";
 import type * as NetAddress from "effect/net/NetAddress";
 import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
 import {
@@ -291,6 +293,321 @@ describe("echoRoutes loopback, auth header, query parsing & HTTP routes", () => 
           const text = new TextDecoder().decode(firstChunk.value);
           sseCtrl.abort();
           expect(text).toContain('"type":"snapshot"');
+        }).pipe(
+          Effect.provide(
+            Layer.mergeAll(mockAuthLayer, NodeHttpServer.layerTest, NodeServices.layer),
+          ),
+        ),
+      );
+
+      await Effect.runPromise(program);
+    } finally {
+      engine.stop();
+      Fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("handles full MCP Streamable HTTP lifecycle (GET 405 above SPA catch-all, DELETE 204, POST initialize/notifications/tools/call) and connects cleanly to real Codex app-server when installed", async () => {
+    const tmpDir = Fs.mkdtempSync(Path.join(Os.tmpdir(), "echo-mcp-streamable-http-"));
+    const host: EchoHost = {
+      echoHome: tmpDir,
+      masterEnvironmentId: "env_master" as EnvironmentId,
+      masterLoopbackUrl: "http://127.0.0.1:3773",
+      masterVersion: "0.1.14",
+      getMasterLoopbackToken: async () => "loopback-tok",
+      getSecret: async () => null,
+      setSecret: async () => undefined,
+      deleteSecret: async () => undefined,
+      registerOrchestratorMcp: async () => undefined,
+      revokeMasterSession: async () => true,
+    };
+    const engine = new EchoEngine({
+      host,
+      dbPath: Path.join(tmpDir, "echo.sqlite"),
+      disableBackgroundTimers: true,
+    });
+    await engine.start();
+
+    const project = engine.store.createProject({ actor: "test", name: "X", color: "#111" });
+    engine.store.createGoal({
+      actor: "test",
+      echoProjectId: project.id,
+      title: "Daily X posts about economics",
+      dueAt: null,
+      closeMode: "all_checks",
+      loopEnabled: true,
+      loopSchedule: null,
+    });
+    const projBinding = await engine.orchestratorThreads.ensureOrchestratorWorkspace(project.id);
+
+    const mockAuthLayer = Layer.succeed(EnvironmentAuth.EnvironmentAuth, {
+      authenticateHttpRequest: () => Effect.fail(new Error("Unauthorized") as never),
+    } as unknown as EnvironmentAuth.EnvironmentAuth["Service"]);
+
+    // Mount a realistic `GET /*` SPA fallback route (just like T3's layerStaticAndDevRoute!)
+    // to guarantee `GET /api/echo/mcp` returns 405 instead of `200 text/html` index.html.
+    const spaFallbackRoute = HttpRouter.add(
+      "GET",
+      "/*",
+      Effect.succeed(
+        HttpServerResponse.text("<!doctype html><html><body>SPA</body></html>", {
+          status: 200,
+          contentType: "text/html; charset=utf-8",
+        }),
+      ),
+    );
+
+    try {
+      const program = Effect.scoped(
+        Effect.gen(function* () {
+          const routerLayer = Layer.mergeAll(spaFallbackRoute, makeEchoRouterLayer(engine));
+          yield* Layer.build(
+            HttpRouter.serve(routerLayer, { disableLogger: true, disableListenLog: true }),
+          );
+          const server = yield* HttpServer.HttpServer;
+          const address = server.address as NetAddress.InetAddress;
+          const hostAddr = address._tag === "InetAddressV6" ? "[::1]" : "127.0.0.1";
+          const mcpUrl = `http://${hostAddr}:${address.port}/api/echo/mcp`;
+
+          // 1. GET /api/echo/mcp MUST return 405 (not 200 text/html from SPA fallback!)
+          const getRes = yield* Effect.promise(() =>
+            fetch(mcpUrl, {
+              method: "GET",
+              headers: {
+                accept: "text/event-stream",
+                authorization: `Bearer ${projBinding.token}`,
+              },
+            }),
+          );
+          expect(getRes.status).toBe(405);
+          expect(getRes.headers.get("allow")).toContain("POST");
+          expect(getRes.headers.get("cache-control")).toBe("no-store");
+
+          // Unauthenticated GET / DELETE rejected with 401 + WWW-Authenticate: Bearer; browser Origin rejected with 403
+          const unauthGetRes = yield* Effect.promise(() => fetch(mcpUrl, { method: "GET" }));
+          expect(unauthGetRes.status).toBe(401);
+          expect(unauthGetRes.headers.get("www-authenticate")).toBe("Bearer");
+          expect(
+            (
+              yield* Effect.promise(() =>
+                fetch(mcpUrl, {
+                  method: "GET",
+                  headers: {
+                    origin: "https://evil.example",
+                    authorization: `Bearer ${projBinding.token}`,
+                  },
+                }),
+              )
+            ).status,
+          ).toBe(403);
+
+          // 2. DELETE /api/echo/mcp returns 204 No Content
+          const delRes = yield* Effect.promise(() =>
+            fetch(mcpUrl, {
+              method: "DELETE",
+              headers: { authorization: `Bearer ${projBinding.token}` },
+            }),
+          );
+          expect(delRes.status).toBe(204);
+          expect(delRes.headers.get("cache-control")).toBe("no-store");
+
+          // 3. Full POST Streamable HTTP sequence
+          const postMcp = (payload: unknown) =>
+            Effect.promise(() =>
+              fetch(mcpUrl, {
+                method: "POST",
+                headers: {
+                  "content-type": "application/json",
+                  accept: "text/event-stream, application/json",
+                  authorization: `Bearer ${projBinding.token}`,
+                },
+                body: JSON.stringify(payload),
+              }),
+            );
+
+          const initRes = yield* postMcp({
+            jsonrpc: "2.0",
+            id: 1,
+            method: "initialize",
+            params: {
+              protocolVersion: "2025-06-18",
+              capabilities: {},
+              clientInfo: { name: "test-client", version: "1.0.0" },
+            },
+          });
+          expect(initRes.status).toBe(200);
+          expect(initRes.headers.get("cache-control")).toBe("no-store");
+          const initJson = (yield* Effect.promise(() => initRes.json())) as {
+            result: { protocolVersion: string; serverInfo: { name: string } };
+          };
+          expect(initJson.result.protocolVersion).toBe("2025-06-18");
+          expect(initJson.result.serverInfo.name).toBe("echo-orchestrator-mcp");
+
+          const notifRes = yield* postMcp({
+            jsonrpc: "2.0",
+            method: "notifications/initialized",
+          });
+          expect(notifRes.status).toBe(202);
+          expect(yield* Effect.promise(() => notifRes.text())).toBe("");
+
+          const callRes = yield* postMcp({
+            jsonrpc: "2.0",
+            id: 2,
+            method: "tools/call",
+            params: { name: "echo_get_context", arguments: {} },
+          });
+          expect(callRes.status).toBe(200);
+          const callJson = (yield* Effect.promise(() => callRes.json())) as {
+            result: {
+              structuredContent?: {
+                scope: string;
+                project?: { name: string };
+                goals: Array<{ title: string }>;
+              };
+            };
+          };
+          expect(callJson.result.structuredContent?.scope).toBe("project");
+          expect(callJson.result.structuredContent?.project?.name).toBe("X");
+          expect(callJson.result.structuredContent?.goals[0]?.title).toBe(
+            "Daily X posts about economics",
+          );
+
+          // 4. Real Codex app-server MCP handshake against live /api/echo/mcp when codex CLI is available
+          const codexBin = process.platform === "win32" ? "codex.exe" : "codex";
+          const codexAvailable =
+            ChildProcess.spawnSync(codexBin, ["--version"], { stdio: "ignore", timeout: 3000 })
+              .status === 0;
+          if (codexAvailable) {
+            const codexResult = yield* Effect.promise(
+              () =>
+                new Promise<{
+                  readonly status: Record<string, unknown>;
+                  readonly toolCall: Record<string, unknown>;
+                }>((resolve, reject) => {
+                  const child = ChildProcess.spawn(codexBin, ["app-server"], {
+                    stdio: ["pipe", "pipe", "pipe"],
+                  });
+                  let stdoutBuf = "";
+                  let nativeThreadId: string | null = null;
+                  let mcpStatus: Record<string, unknown> | null = null;
+                  const send = (msg: unknown) => {
+                    child.stdin.write(`${JSON.stringify(msg)}\n`);
+                  };
+                  const timer = setTimeout(() => {
+                    child.kill();
+                    reject(new Error("Timed out waiting for Codex app-server MCP handshake"));
+                  }, 15_000);
+
+                  child.on("error", (err) => {
+                    clearTimeout(timer);
+                    reject(err);
+                  });
+
+                  child.stdout.on("data", (chunk: Buffer) => {
+                    stdoutBuf += chunk.toString("utf8");
+                    let nl = stdoutBuf.indexOf("\n");
+                    while (nl !== -1) {
+                      const line = stdoutBuf.slice(0, nl).trim();
+                      stdoutBuf = stdoutBuf.slice(nl + 1);
+                      nl = stdoutBuf.indexOf("\n");
+                      if (!line) continue;
+                      let msg: { id?: number; result?: Record<string, unknown>; error?: unknown };
+                      try {
+                        msg = JSON.parse(line) as typeof msg;
+                      } catch {
+                        continue;
+                      }
+                      if (msg.id === 1) {
+                        send({ jsonrpc: "2.0", method: "initialized", params: {} });
+                        send({
+                          jsonrpc: "2.0",
+                          id: 2,
+                          method: "thread/start",
+                          params: {
+                            cwd: projBinding.workspacePath,
+                            config: {
+                              "mcp_servers.echo": {
+                                url: mcpUrl,
+                                http_headers: { Authorization: `Bearer ${projBinding.token}` },
+                              },
+                            },
+                          },
+                        });
+                      } else if (msg.id === 2) {
+                        nativeThreadId =
+                          (msg.result?.thread as { id?: string } | undefined)?.id ?? null;
+                        if (!nativeThreadId) {
+                          clearTimeout(timer);
+                          child.kill();
+                          reject(new Error(`Codex thread/start failed: ${JSON.stringify(msg)}`));
+                          return;
+                        }
+                        send({
+                          jsonrpc: "2.0",
+                          id: 3,
+                          method: "mcpServerStatus/list",
+                          params: {
+                            threadId: nativeThreadId,
+                            serverName: "echo",
+                            detail: "toolsAndAuthOnly",
+                          },
+                        });
+                      } else if (msg.id === 3) {
+                        mcpStatus = msg.result ?? {};
+                        send({
+                          jsonrpc: "2.0",
+                          id: 4,
+                          method: "mcpServer/tool/call",
+                          params: {
+                            threadId: nativeThreadId,
+                            server: "echo",
+                            tool: "echo_get_context",
+                            arguments: {},
+                          },
+                        });
+                      } else if (msg.id === 4) {
+                        clearTimeout(timer);
+                        child.kill();
+                        resolve({ status: mcpStatus ?? {}, toolCall: msg.result ?? {} });
+                      }
+                    }
+                  });
+
+                  send({
+                    jsonrpc: "2.0",
+                    id: 1,
+                    method: "initialize",
+                    params: { clientInfo: { name: "echo-test", version: "0.1.0" }, capabilities: {} },
+                  });
+                }),
+            );
+
+            const data = (codexResult.status.data as Array<{
+              name: string;
+              runtimeStatus: string;
+              toolsError: unknown;
+              tools: Record<string, unknown>;
+            }>) ?? [];
+            const echoServer = data.find((entry) => entry.name === "echo");
+            expect(echoServer?.runtimeStatus).toBe("connected");
+            expect(echoServer?.toolsError).toBeNull();
+            expect(Object.keys(echoServer?.tools ?? {}).length).toBe(15);
+            expect(echoServer?.tools).toHaveProperty("echo_get_context");
+            expect(echoServer?.tools).toHaveProperty("echo_create_action");
+            expect(echoServer?.tools).toHaveProperty("echo_launch_thread");
+            expect(echoServer?.tools).toHaveProperty("echo_build_widget");
+
+            const toolResult = codexResult.toolCall as {
+              structuredContent?: {
+                project?: { name: string };
+                goals?: Array<{ title: string }>;
+              };
+            };
+            expect(toolResult.structuredContent?.project?.name).toBe("X");
+            expect(toolResult.structuredContent?.goals?.[0]?.title).toBe(
+              "Daily X posts about economics",
+            );
+          }
         }).pipe(
           Effect.provide(
             Layer.mergeAll(mockAuthLayer, NodeHttpServer.layerTest, NodeServices.layer),

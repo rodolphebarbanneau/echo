@@ -691,6 +691,10 @@ async function main(): Promise<void> {
     // pairs Wide widgets in 2 cols, gives Orchestrator composer full rail width, uses prompt-first Add a widget dialog,
     // and supports distortion-free Board Edit Mode pointer DnD!
     await page.goto(`${baseUrl}/echo`, 1400);
+    await page.waitFor(
+      `Boolean(document.querySelector('aside[aria-label="Orchestrator"] [data-chat-composer-surface]'))`,
+      8_000,
+    );
     await page.shot("e2e-03-home-populated");
     const homePopInfo = await page.eval<{
       hasLoftline: boolean;
@@ -1082,6 +1086,69 @@ async function main(): Promise<void> {
     const homeAuthHeader = homeMcpCfg.mcpServers?.echo?.headers?.Authorization ?? "";
     assert(homeAuthHeader.startsWith("Bearer "), "Missing Home MCP bearer token");
 
+    // Verify Streamable HTTP MCP transport routes on real Master server:
+    // GET /api/echo/mcp MUST return 405 (never fall through to GET * SPA index.html!), DELETE MUST return 204.
+    const mcpGetRes = await fetch(`${baseUrl}/api/echo/mcp`, {
+      method: "GET",
+      headers: { accept: "text/event-stream", authorization: homeAuthHeader },
+    });
+    assert(
+      mcpGetRes.status === 405,
+      `Expected GET /api/echo/mcp to return 405 Method Not Allowed (not SPA index.html), got ${mcpGetRes.status}`,
+    );
+    const mcpDeleteRes = await fetch(`${baseUrl}/api/echo/mcp`, {
+      method: "DELETE",
+      headers: { authorization: homeAuthHeader },
+    });
+    assert(
+      mcpDeleteRes.status === 204,
+      `Expected DELETE /api/echo/mcp to return 204 No Content, got ${mcpDeleteRes.status}`,
+    );
+
+    // Verify Echo registered `mcpServers.echo` inside T3 Code's native per-project ServerSettings
+    // (required for Codex, Claude, ACP, Cursor, OpenCode) with bearer token redacted in settings.json.
+    const settingsJsonFile = [
+      Path.join(baseDir, "userdata", "settings.json"),
+      Path.join(baseDir, "settings.json"),
+    ].find((candidate) => Fs.existsSync(candidate));
+    assert(Boolean(settingsJsonFile), `Expected T3 settings.json under ${baseDir}`);
+    const settingsRawText = Fs.readFileSync(settingsJsonFile!, "utf8");
+    const homeRawToken = homeAuthHeader.replace(/^Bearer\s+/i, "");
+    assert(
+      !settingsRawText.includes(homeRawToken),
+      "T3 settings.json must NEVER store the Echo MCP bearer token in plaintext!",
+    );
+    const settingsParsed = JSON.parse(settingsRawText) as {
+      projectSettingsOverrides?: Record<
+        string,
+        {
+          mcpServers?: {
+            echo?: {
+              enabled?: boolean;
+              transport?: {
+                type?: string;
+                url?: string;
+                headers?: Array<{ name: string; value: string; sensitive?: boolean; valueRedacted?: boolean }>;
+              };
+            };
+          };
+        }
+      >;
+    };
+    const registeredEchoEntries = Object.values(settingsParsed.projectSettingsOverrides ?? {}).filter(
+      (entry) =>
+        entry.mcpServers?.echo?.enabled === true &&
+        entry.mcpServers.echo.transport?.type === "http" &&
+        entry.mcpServers.echo.transport.url === `${baseUrl}/api/echo/mcp` &&
+        entry.mcpServers.echo.transport.headers?.some(
+          (h) => h.name === "Authorization" && h.sensitive === true && h.valueRedacted === true && h.value === "",
+        ),
+    );
+    assert(
+      registeredEchoEntries.length >= 2,
+      `Expected at least Home + Project Echo MCP registrations in T3 settings.json, found ${registeredEchoEntries.length}: ${settingsRawText}`,
+    );
+
     const callMcp = async (auth: string, name: string, args: Record<string, unknown>, expectError = false) => {
       const res = await fetch(`${baseUrl}/api/echo/mcp`, {
         method: "POST",
@@ -1356,6 +1423,10 @@ export default defineWidget({
         Math.abs(studioBreadcrumbRects.widgets.height - libraryBreadcrumbRects.widgets.height) <= 0.5,
       `Settings/Widgets breadcrumb shifted between /settings/widgets/$slug and /settings/widgets: studio=${JSON.stringify(studioBreadcrumbRects)}, library=${JSON.stringify(libraryBreadcrumbRects)}`,
     );
+    await page.waitFor(
+      `(() => { const t = document.querySelector('[data-app-modal]')?.innerText ?? ''; return t.includes('Release pulse') && t.includes('FIP Radio') && t.includes('Build widget'); })()`,
+      5_000,
+    );
     const libText = await page.eval<string>("document.querySelector('[data-app-modal]')?.innerText ?? ''");
     assert(
       libText.includes("Widgets") &&
@@ -1363,7 +1434,7 @@ export default defineWidget({
         libText.includes("FIP Radio") &&
         libText.includes("By project") &&
         libText.includes("Build widget"),
-      "Settings Overlay Widgets Library (/settings/widgets) missing expected widgets or 'Build widget' control",
+      `Settings Overlay Widgets Library (/settings/widgets) missing expected widgets or 'Build widget' control: ${libText.slice(0, 600)}`,
     );
     const settingsNavOrder = await page.eval<{
       hasEchoHeading: boolean;
@@ -1835,6 +1906,10 @@ export default defineWidget({
 
     // Click the existing real T3 server thread in the sidebar to verify ZERO subheader bar,
     // native Echo items inside ThreadDetailsCard, and normal T3 thread Permissions
+    await page.waitFor(
+      `Array.from(document.querySelectorAll('[data-app-sidebar] button, [data-app-sidebar] [role="button"], [data-app-sidebar] a')).some((el) => el.textContent?.includes('New thread') && el.getAttribute('aria-label') !== 'New thread')`,
+      8_000,
+    );
     const clickedThread = await page.eval<boolean>(`(() => {
       const items = Array.from(document.querySelectorAll('[data-app-sidebar] button, [data-app-sidebar] [role="button"], [data-app-sidebar] a'));
       const threadItem = items.find((el) => el.textContent?.includes('New thread') && el.getAttribute('aria-label') !== 'New thread');

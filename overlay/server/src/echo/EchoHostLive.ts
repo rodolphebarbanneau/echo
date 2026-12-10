@@ -9,6 +9,7 @@ import {
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
   AuthSettingsWriteScope,
+  McpServerName,
   type AuthEnvironmentScope,
   type AuthGrantScope,
   type AuthSessionId,
@@ -36,7 +37,10 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import { HttpServer } from "effect/http";
+import * as NetAddress from "effect/net/NetAddress";
 import * as ServerConfig from "../config.ts";
+import * as ServerSettings from "../serverSettings.ts";
 import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
@@ -167,6 +171,60 @@ export function isPathWithinRoot(root: string, relativePath: string): boolean {
 }
 
 export const LOCKED_ORCHESTRATOR_RUNTIME_MODE = "approval-required" as const;
+
+export const ECHO_MCP_SERVER_NAME = McpServerName.make("echo");
+
+/**
+ * Builds the T3 Code project-scoped MCP server override for an Echo orchestrator workspace.
+ * Marks `Authorization` as `sensitive: true` so T3 persists the bearer token in `ServerSecretStore`
+ * (never plaintext in `settings.json` or WebSocket snapshots) while materializing it into every
+ * provider session (Codex, Claude, ACP/Antigravity, Cursor, OpenCode).
+ */
+export function buildEchoMcpProjectOverride(input: {
+  readonly mcpUrl: string;
+  readonly bearerToken: string;
+}) {
+  return {
+    enabled: true,
+    transport: {
+      type: "http" as const,
+      url: input.mcpUrl,
+      headers: [
+        {
+          name: "Authorization",
+          value: `Bearer ${input.bearerToken}`,
+          sensitive: true,
+        },
+      ],
+    },
+  };
+}
+
+/**
+ * Resolves the Master server's live loopback HTTP base URL from the bound `HttpServer` address
+ * (falling back to `config.port` when no `HttpServer` service is present, e.g. in unit tests).
+ * Always yields a loopback host (`127.0.0.1` or `[::1]`) to preserve Invariant I10 even when the
+ * server binds `0.0.0.0`, `::`, or an ephemeral `--port 0`.
+ */
+export function resolveMasterLoopbackUrl(
+  address: HttpServer.HttpServer["Service"]["address"] | undefined,
+  fallbackPort: number,
+): string {
+  if (address !== undefined && NetAddress.isInetAddress(address)) {
+    const ipText = NetAddress.formatIp(address.address);
+    const isLoopback =
+      NetAddress.isUnspecified(address.address) ||
+      ipText === "::1" ||
+      ipText === "0:0:0:0:0:0:0:1" ||
+      ipText.startsWith("127.");
+    const host =
+      NetAddress.isUnspecified(address.address) || !isLoopback
+        ? "127.0.0.1"
+        : NetAddress.formatUrlHostString(ipText);
+    return `http://${host}:${address.port}`;
+  }
+  return `http://127.0.0.1:${fallbackPort}`;
+}
 
 /**
  * Enforces Spec 5.3 / Control C1: every Echo Master orchestrator thread MUST stay locked
@@ -470,6 +528,8 @@ export function resolveMasterDisplayName(input: {
  */
 export const makeEchoHostLive = Effect.gen(function* () {
   const config = yield* ServerConfig.ServerConfig;
+  const serverSettings = yield* ServerSettings.ServerSettingsService;
+  const httpServerOpt = yield* Effect.serviceOption(HttpServer.HttpServer);
   const serverEnv = yield* ServerEnvironment.ServerEnvironment;
   const auth = yield* EnvironmentAuth.EnvironmentAuth;
   const secretStore = yield* ServerSecretStore.ServerSecretStore;
@@ -505,7 +565,10 @@ export const makeEchoHostLive = Effect.gen(function* () {
   });
   yield* fileSystem.makeDirectory(echoHome, { recursive: true }).pipe(Effect.ignore);
 
-  const masterLoopbackUrl = `http://127.0.0.1:${config.port}`;
+  const masterLoopbackUrl = resolveMasterLoopbackUrl(
+    Option.isSome(httpServerOpt) ? httpServerOpt.value.address : undefined,
+    config.port,
+  );
   const masterPublicUrl = normalizeHttpBaseUrl(Option.getOrUndefined(configuredPublicUrl));
   const masterName = resolveMasterDisplayName({
     configuredName: Option.getOrUndefined(configuredMasterName),
@@ -513,7 +576,29 @@ export const makeEchoHostLive = Effect.gen(function* () {
     hostname: NodeOS.hostname(),
   });
   let cachedLoopbackToken: string | null = null;
+  const registeredMcpByWorkspace = new Map<
+    string,
+    {
+      readonly mcpUrl: string;
+      readonly bearerToken: string;
+      readonly projectIds: Set<T3ProjectId>;
+    }
+  >();
   const newUuid = () => runPromise(randomUuidV4);
+
+  const upsertProjectEchoMcp = async (
+    projectId: T3ProjectId,
+    mcpUrl: string,
+    bearerToken: string,
+  ): Promise<void> => {
+    await runPromise(
+      serverSettings.updateProjectMcpServer(
+        projectId,
+        ECHO_MCP_SERVER_NAME,
+        buildEchoMcpProjectOverride({ mcpUrl, bearerToken }),
+      ),
+    );
+  };
 
   const encodeSecretName = (key: string) => key.replace(/[^a-zA-Z0-9._-]/g, "_");
 
@@ -630,7 +715,7 @@ export const makeEchoHostLive = Effect.gen(function* () {
     },
 
     registerOrchestratorMcp: async (input) => {
-      // Write workspace-scoped `.mcp.json` pointing to Master's loopback `/api/echo/mcp` with per-project bearer token (I7, I10)
+      // 1. Write workspace-scoped `.mcp.json` as defense-in-depth for external/local MCP discovery (I7, I10)
       const mcpConfigPath = path.join(input.workspacePath, ".mcp.json");
       const mcpConfig = {
         mcpServers: {
@@ -648,8 +733,39 @@ export const makeEchoHostLive = Effect.gen(function* () {
           Effect.andThen(
             fileSystem.writeFileString(mcpConfigPath, `${JSON.stringify(mcpConfig, null, 2)}\n`),
           ),
+          Effect.andThen(fileSystem.chmod(mcpConfigPath, 0o600).pipe(Effect.ignore)),
         ),
       );
+
+      // 2. Register `echo` in T3 Code's native per-project MCP server settings so EVERY provider
+      //    (Codex, Claude, ACP/Antigravity, Cursor, OpenCode) receives the live loopback URL and
+      //    per-scope bearer token via T3's official ProviderSessionManager / resolveAgentTools pipeline.
+      const workspaceProjectId = await ensureWorkspaceProject(
+        input.workspacePath,
+        input.title ?? "Echo Orchestrator",
+      );
+      const targetProjectIds = new Set<T3ProjectId>([workspaceProjectId]);
+
+      if (input.existingThreadId) {
+        const existingRec = await runPromise(
+          projections
+            .getThreadRecords(input.existingThreadId as unknown as T3ThreadId, [])
+            .pipe(Effect.orElseSucceed(() => null)),
+        );
+        if (existingRec && existingRec.thread.deletedAt === null) {
+          targetProjectIds.add(existingRec.thread.projectId);
+        }
+      }
+
+      for (const projectId of targetProjectIds) {
+        await upsertProjectEchoMcp(projectId, input.mcpUrl, input.bearerToken);
+      }
+
+      registeredMcpByWorkspace.set(path.resolve(input.workspacePath), {
+        mcpUrl: input.mcpUrl,
+        bearerToken: input.bearerToken,
+        projectIds: targetProjectIds,
+      });
     },
 
     issueMasterPairingCredential: async (input) => {
@@ -988,6 +1104,18 @@ export const makeEchoHostLive = Effect.gen(function* () {
 
     ensureMasterOrchestratorThread: async (input) => {
       const projectId = await ensureWorkspaceProject(input.workspacePath, input.title);
+      const workspaceRegistration = registeredMcpByWorkspace.get(path.resolve(input.workspacePath));
+      const ensureRegisteredOnProject = async (targetProjectId: T3ProjectId) => {
+        if (!workspaceRegistration || workspaceRegistration.projectIds.has(targetProjectId)) {
+          return;
+        }
+        await upsertProjectEchoMcp(
+          targetProjectId,
+          workspaceRegistration.mcpUrl,
+          workspaceRegistration.bearerToken,
+        );
+        workspaceRegistration.projectIds.add(targetProjectId);
+      };
 
       if (input.existingThreadId) {
         const existingRec = await runPromise(
@@ -996,6 +1124,7 @@ export const makeEchoHostLive = Effect.gen(function* () {
             .pipe(Effect.orElseSucceed(() => null)),
         );
         if (existingRec && existingRec.thread.deletedAt === null) {
+          await ensureRegisteredOnProject(existingRec.thread.projectId);
           await enforceOrchestratorThreadRuntimeMode({
             threadId: existingRec.thread.id,
             currentRuntimeMode: existingRec.thread.runtimeMode,
@@ -1008,6 +1137,8 @@ export const makeEchoHostLive = Effect.gen(function* () {
           };
         }
       }
+
+      await ensureRegisteredOnProject(projectId);
 
       const modelSelection = await resolveModelSelection(input.provider, input.model, input.effort);
       const threadId = `thr_echo_${await newUuid()}` as T3ThreadId;

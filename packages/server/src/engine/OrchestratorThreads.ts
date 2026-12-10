@@ -72,6 +72,10 @@ interface ThreadRotationMeta {
 const ROTATION_MAX_AGE_MS = 24 * 60 * 60 * 1000; // 24 hours (Spec 5.3)
 const ROTATION_MAX_TURNS = 24; // proxy for ~60% context budget
 
+function hashMcpToken(token: string): string {
+  return Crypto.createHash("sha256").update(token, "utf8").digest("hex");
+}
+
 /**
  * Manages Master-side orchestrator workspaces, standing briefs, restricted provider
  * tool permissions, per-project MCP bearer tokens (I7, I10), and thread rotation (Spec 5.3).
@@ -80,7 +84,8 @@ export class OrchestratorThreads {
   private readonly host: EchoHost;
   private readonly store: EchoStore;
   private readonly tokensByScope = new Map<string, OrchestratorTokenBinding>();
-  private readonly tokensByValue = new Map<string, OrchestratorTokenBinding>();
+  private readonly tokensByHash = new Map<string, OrchestratorTokenBinding>();
+  private readonly pendingWorkspaceInits = new Map<string, Promise<OrchestratorTokenBinding>>();
   private readonly rotationState = new Map<string, ThreadRotationMeta>();
   private homeThreadId: ThreadId | null = null;
 
@@ -125,7 +130,8 @@ export class OrchestratorThreads {
 
   /** Resolves a bearer token sent to `/api/echo/mcp` into its locked project scope (I7). */
   resolveMcpToken(bearerToken: string): OrchestratorTokenBinding | null {
-    return this.tokensByValue.get(bearerToken) ?? null;
+    if (!bearerToken) return null;
+    return this.tokensByHash.get(hashMcpToken(bearerToken)) ?? null;
   }
 
   /** Returns all known internal Echo thread IDs (Home/Project orchestrators + custom widget builder threads) so Echo isolates them from worker thread lists & Actions (Spec 6.1). */
@@ -171,25 +177,57 @@ export class OrchestratorThreads {
       return existing;
     }
 
-    const token = `echo_mcp_${Crypto.randomBytes(24).toString("hex")}`;
-    const binding: OrchestratorTokenBinding = {
-      token,
-      scope: echoProjectId === null ? "home" : "project",
-      echoProjectId,
-      widgetSlug: null,
-      workspacePath,
-    };
-    this.tokensByScope.set(key, binding);
-    this.tokensByValue.set(token, binding);
+    const inFlight = this.pendingWorkspaceInits.get(key);
+    if (inFlight) {
+      return inFlight;
+    }
 
-    const mcpUrl = `${this.host.masterLoopbackUrl.replace(/\/+$/, "")}/api/echo/mcp`;
-    await this.host.registerOrchestratorMcp({
-      workspacePath,
-      mcpUrl,
-      bearerToken: token,
-    });
+    const initPromise = (async (): Promise<OrchestratorTokenBinding> => {
+      const token = `echo_mcp_${Crypto.randomBytes(24).toString("hex")}`;
+      const tokenHash = hashMcpToken(token);
+      const binding: OrchestratorTokenBinding = {
+        token,
+        scope: echoProjectId === null ? "home" : "project",
+        echoProjectId,
+        widgetSlug: null,
+        workspacePath,
+      };
+      const project = echoProjectId === null ? null : this.store.getProject(echoProjectId);
+      const title =
+        echoProjectId === null
+          ? "Echo Home Orchestrator"
+          : `Echo Orchestrator - ${project?.name ?? echoProjectId}`;
+      const existingThreadId =
+        echoProjectId === null ? this.getHomeThreadId() : (project?.orchestratorThreadId ?? null);
 
-    return binding;
+      // Register token digest before calling host so any immediate probe succeeds;
+      // commit tokensByScope only after host registration completes so transient failures retry cleanly.
+      this.tokensByHash.set(tokenHash, binding);
+      const mcpUrl = `${this.host.masterLoopbackUrl.replace(/\/+$/, "")}/api/echo/mcp`;
+      try {
+        await this.host.registerOrchestratorMcp({
+          workspacePath,
+          mcpUrl,
+          bearerToken: token,
+          title,
+          existingThreadId,
+        });
+      } catch (err) {
+        this.tokensByHash.delete(tokenHash);
+        throw err;
+      }
+      this.tokensByScope.set(key, binding);
+      return binding;
+    })();
+
+    this.pendingWorkspaceInits.set(key, initPromise);
+    try {
+      return await initPromise;
+    } finally {
+      if (this.pendingWorkspaceInits.get(key) === initPromise) {
+        this.pendingWorkspaceInits.delete(key);
+      }
+    }
   }
 
   /**
@@ -222,25 +260,52 @@ export class OrchestratorThreads {
       return existing;
     }
 
-    const token = `echo_mcp_${Crypto.randomBytes(24).toString("hex")}`;
-    const binding: OrchestratorTokenBinding = {
-      token,
-      scope: "widget",
-      echoProjectId: null,
-      widgetSlug: slug,
-      workspacePath,
-    };
-    this.tokensByScope.set(key, binding);
-    this.tokensByValue.set(token, binding);
+    const inFlight = this.pendingWorkspaceInits.get(key);
+    if (inFlight) {
+      return inFlight;
+    }
 
-    const mcpUrl = `${this.host.masterLoopbackUrl.replace(/\/+$/, "")}/api/echo/mcp`;
-    await this.host.registerOrchestratorMcp({
-      workspacePath,
-      mcpUrl,
-      bearerToken: token,
-    });
+    const initPromise = (async (): Promise<OrchestratorTokenBinding> => {
+      const token = `echo_mcp_${Crypto.randomBytes(24).toString("hex")}`;
+      const tokenHash = hashMcpToken(token);
+      const binding: OrchestratorTokenBinding = {
+        token,
+        scope: "widget",
+        echoProjectId: null,
+        widgetSlug: slug,
+        workspacePath,
+      };
+      const existingWidget = this.store.getWidgetBySlug(slug);
+      const displayTitle = meta?.title?.trim() || existingWidget?.manifest?.title || slug;
+      const title = `Widget · ${displayTitle}`;
+      const existingThreadId = existingWidget?.builderThreadId ?? null;
 
-    return binding;
+      this.tokensByHash.set(tokenHash, binding);
+      const mcpUrl = `${this.host.masterLoopbackUrl.replace(/\/+$/, "")}/api/echo/mcp`;
+      try {
+        await this.host.registerOrchestratorMcp({
+          workspacePath,
+          mcpUrl,
+          bearerToken: token,
+          title,
+          existingThreadId,
+        });
+      } catch (err) {
+        this.tokensByHash.delete(tokenHash);
+        throw err;
+      }
+      this.tokensByScope.set(key, binding);
+      return binding;
+    })();
+
+    this.pendingWorkspaceInits.set(key, initPromise);
+    try {
+      return await initPromise;
+    } finally {
+      if (this.pendingWorkspaceInits.get(key) === initPromise) {
+        this.pendingWorkspaceInits.delete(key);
+      }
+    }
   }
 
   /**

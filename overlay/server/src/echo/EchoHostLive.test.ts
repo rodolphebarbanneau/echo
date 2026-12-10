@@ -1,14 +1,53 @@
-// @effect-diagnostics-next-line nodeBuiltinImport:off -- pure path boundary unit test.
+// @effect-diagnostics nodeBuiltinImport:off -- real T3 ServerSettings + EchoHostLive integration test.
+import * as Fs from "node:fs";
+import * as Os from "node:os";
 import * as Path from "node:path";
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "vite-plus/test";
-import type { CommandId, ProviderInstanceId, ThreadId } from "@t3tools/contracts";
 import {
+  EnvironmentId as T3EnvironmentId,
+  ProjectId as T3ProjectId,
+  ThreadId as T3ThreadId,
+  mcpServerVariableRecord,
+  type CommandId,
+  type ProviderInstanceId,
+  type ThreadId,
+} from "@t3tools/contracts";
+import type { WidgetSlug } from "@echo/contracts";
+import { EchoEngine } from "@echo/server";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+import { HttpServer } from "effect/http";
+import * as NetAddress from "effect/net/NetAddress";
+import * as ServerConfig from "../config.ts";
+import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
+import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
+import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
+import * as CheckpointDiffQuery from "../checkpointing/CheckpointDiffQuery.ts";
+import * as GitWorkflowService from "../git/GitWorkflowService.ts";
+import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
+import * as SqlitePersistence from "../persistence/Sqlite.ts";
+import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
+import * as ProjectionStoreV2 from "../orchestration-v2/ProjectionStore.ts";
+import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts";
+import * as ProjectService from "../project/ProjectService.ts";
+import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
+import * as PullRequestService from "../pullRequest/PullRequestService.ts";
+import * as ServerSettings from "../serverSettings.ts";
+import { resolveAgentTools } from "../mcp/resolveAgentTools.ts";
+import {
+  ECHO_MCP_SERVER_NAME,
   LOCKED_ORCHESTRATOR_RUNTIME_MODE,
+  buildEchoMcpProjectOverride,
   enforceOrchestratorThreadRuntimeMode,
   isPathWithinRoot,
+  makeEchoHostLive,
   normalizeHttpBaseUrl,
   parseUnifiedDiff,
   resolveMasterDisplayName,
+  resolveMasterLoopbackUrl,
   resolveModelSelectionFromProviders,
   resolvePublicPairingBaseUrl,
   type ProviderCandidate,
@@ -231,5 +270,314 @@ describe("EchoHostLive security & bridge helpers", () => {
         hostname: "eu-vps-01",
       }),
     ).toBe("eu-vps-01");
+  });
+
+  it("resolves live loopback URLs from HttpServer addresses including ephemeral ports and IPv6", () => {
+    const v4Loopback = NetAddress.inetAddressFromIpStringUnsafe("127.0.0.1", 51234);
+    const v4Any = NetAddress.inetAddressFromIpStringUnsafe("0.0.0.0", 54321);
+    const v4Lan = NetAddress.inetAddressFromIpStringUnsafe("100.64.0.10", 3773);
+    const v6Loopback = NetAddress.inetAddressFromIpStringUnsafe("::1", 55555);
+    const v6Any = NetAddress.inetAddressFromIpStringUnsafe("::", 56666);
+
+    expect(resolveMasterLoopbackUrl(v4Loopback, 3773)).toBe("http://127.0.0.1:51234");
+    expect(resolveMasterLoopbackUrl(v4Any, 3773)).toBe("http://127.0.0.1:54321");
+    // Non-loopback bind addresses stay pinned to loopback (Invariant I10) while keeping the live port
+    expect(resolveMasterLoopbackUrl(v4Lan, 3773)).toBe("http://127.0.0.1:3773");
+    expect(resolveMasterLoopbackUrl(v6Loopback, 3773)).toBe("http://[::1]:55555");
+    expect(resolveMasterLoopbackUrl(v6Any, 3773)).toBe("http://127.0.0.1:56666");
+    expect(resolveMasterLoopbackUrl(undefined, 4100)).toBe("http://127.0.0.1:4100");
+  });
+
+  it("registers per-scope Echo MCP servers into T3 ServerSettingsService + ServerSecretStore and resolves live credentials via resolveAgentTools across restarts", async () => {
+    const tmpRoot = Fs.mkdtempSync(Path.join(Os.tmpdir(), "echo-host-mcp-integration-"));
+    const baseDir = Path.join(tmpRoot, "base");
+    Fs.mkdirSync(baseDir, { recursive: true });
+
+    const projectsById = new Map<string, { id: T3ProjectId; title: string; workspaceRoot: string; deletedAt: null }>();
+    const projectsByRoot = new Map<string, T3ProjectId>();
+    const threadsById = new Map<string, { id: T3ThreadId; projectId: T3ProjectId; deletedAt: null; runtimeMode: string }>();
+
+    // Pre-seed a normal user repository project (must NEVER receive Echo MCP tools — I7)
+    const userRepoProjectId = T3ProjectId.make("proj_user_repo");
+    projectsById.set(userRepoProjectId, {
+      id: userRepoProjectId,
+      title: "my-app",
+      workspaceRoot: Path.join(tmpRoot, "my-app"),
+      deletedAt: null,
+    });
+    projectsByRoot.set(Path.resolve(Path.join(tmpRoot, "my-app")), userRepoProjectId);
+
+    // Pre-seed a legacy Alpha 3 thread on a distinct T3 project ID to prove upgrade-path registration
+    const legacyProjectId = T3ProjectId.make("proj_legacy_alpha3");
+    const legacyThreadId = T3ThreadId.make("thr_legacy_alpha3");
+    projectsById.set(legacyProjectId, {
+      id: legacyProjectId,
+      title: "Echo Orchestrator - Legacy",
+      workspaceRoot: Path.join(tmpRoot, "legacy-workspace"),
+      deletedAt: null,
+    });
+    threadsById.set(legacyThreadId, {
+      id: legacyThreadId,
+      projectId: legacyProjectId,
+      deletedAt: null,
+      runtimeMode: "approval-required",
+    });
+
+    const mockProjectService = Layer.succeed(ProjectService.ProjectService, {
+      getByWorkspaceRoot: (workspaceRoot: string) =>
+        Effect.sync(() => {
+          const id = projectsByRoot.get(Path.resolve(workspaceRoot));
+          const found = id ? projectsById.get(id) : undefined;
+          return found ? Option.some(found) : Option.none();
+        }),
+      getById: (id: T3ProjectId) =>
+        Effect.sync(() => {
+          const found = projectsById.get(id);
+          return found ? Option.some(found) : Option.none();
+        }),
+      bootstrap: (input: { projectId: T3ProjectId; title: string; workspaceRoot: string }) =>
+        Effect.sync(() => {
+          const resolved = Path.resolve(input.workspaceRoot);
+          const existingId = projectsByRoot.get(resolved);
+          if (existingId) {
+            return { project: projectsById.get(existingId)!, created: false };
+          }
+          const rec = {
+            id: input.projectId,
+            title: input.title,
+            workspaceRoot: resolved,
+            deletedAt: null,
+          };
+          projectsById.set(rec.id, rec);
+          projectsByRoot.set(resolved, rec.id);
+          return { project: rec, created: true };
+        }),
+    } as unknown as ProjectService.ProjectService["Service"]);
+
+    const mockProjections = Layer.succeed(ProjectionStoreV2.ProjectionStoreV2, {
+      getThreadRecords: (threadId: T3ThreadId) =>
+        Effect.sync(() => {
+          const found = threadsById.get(threadId);
+          if (!found) {
+            throw new Error(`Thread not found: ${threadId}`);
+          }
+          return { thread: found, runs: [], messages: [], turnItems: [], runtimeRequests: [], checkpoints: [] };
+        }),
+    } as unknown as ProjectionStoreV2.ProjectionStoreV2["Service"]);
+
+    const unusedService = <T>() => ({}) as T;
+
+    const stubServices = Layer.mergeAll(
+      Layer.succeed(ServerEnvironment.ServerEnvironment, {
+        getDescriptor: Effect.succeed({
+          environmentId: T3EnvironmentId.make("env_master_test"),
+          label: "Master Test",
+          serverVersion: "0.1.0-alpha.4",
+        }),
+      } as unknown as ServerEnvironment.ServerEnvironment["Service"]),
+      Layer.succeed(EnvironmentAuth.EnvironmentAuth, unusedService()),
+      mockProjections,
+      Layer.succeed(Orchestrator.OrchestratorV2, unusedService()),
+      Layer.succeed(ThreadLaunchService.ThreadLaunchService, unusedService()),
+      mockProjectService,
+      Layer.succeed(ProviderRegistry.ProviderRegistry, unusedService()),
+      Layer.succeed(PullRequestService.PullRequestService, unusedService()),
+      Layer.succeed(CheckpointDiffQuery.CheckpointDiffQuery, unusedService()),
+      Layer.succeed(GitWorkflowService.GitWorkflowService, unusedService()),
+    );
+
+    const makeRuntimeLayer = (port: number) => {
+      const serverConfigLayer = Layer.fresh(ServerConfig.layerTest(tmpRoot, baseDir));
+
+      const httpServerLayer = Layer.succeed(HttpServer.HttpServer, {
+        address: NetAddress.inetAddressFromIpStringUnsafe("127.0.0.1", port),
+      } as unknown as HttpServer.HttpServer["Service"]);
+
+      const sqliteLayer = Layer.fresh(SqlitePersistence.layerMemory);
+      const settingsLayer = ServerSettings.layer.pipe(
+        Layer.provideMerge(ServerSecretStore.layer),
+        Layer.provide(ManagedPolicy.layerTest()),
+        Layer.provideMerge(sqliteLayer),
+        Layer.provideMerge(serverConfigLayer),
+      );
+
+      return Layer.mergeAll(
+        settingsLayer,
+        httpServerLayer,
+        stubServices,
+      ).pipe(Layer.provideMerge(NodeCrypto.layer), Layer.provideMerge(NodeServices.layer));
+    };
+
+    try {
+      const program = Effect.gen(function* () {
+        const config = yield* ServerConfig.ServerConfig;
+        const settingsService = yield* ServerSettings.ServerSettingsService;
+        const host1 = yield* makeEchoHostLive;
+        // Proves live HttpServer port overrides ServerConfig.port === 0 (ephemeral Desktop port!)
+        expect(config.port).toBe(0);
+        expect(host1.masterLoopbackUrl).toBe("http://127.0.0.1:48111");
+
+        const engine1 = new EchoEngine({
+          host: host1,
+          dbPath: Path.join(host1.echoHome, "echo.sqlite"),
+          disableBackgroundTimers: true,
+        });
+        try {
+          yield* Effect.promise(() => engine1.start());
+
+          const projA = engine1.store.createProject({ actor: "test", name: "Project A", color: "#111" });
+          const projB = engine1.store.createProject({ actor: "test", name: "Project B", color: "#222" });
+          // Attach legacy Alpha 3 thread ID to Project B before registering its workspace
+          engine1.store.updateProject("test", projB.id, {
+            orchestratorThreadId: legacyThreadId as unknown as ThreadId,
+          });
+
+          const homeBinding = yield* Effect.promise(() =>
+            engine1.orchestratorThreads.ensureOrchestratorWorkspace(null),
+          );
+          const projABinding = yield* Effect.promise(() =>
+            engine1.orchestratorThreads.ensureOrchestratorWorkspace(projA.id),
+          );
+          const projBBinding = yield* Effect.promise(() =>
+            engine1.orchestratorThreads.ensureOrchestratorWorkspace(projB.id),
+          );
+          const widgetBinding = yield* Effect.promise(() =>
+            engine1.orchestratorThreads.ensureWidgetBuilderWorkspace("fip-radio" as WidgetSlug, {
+              title: "FIP Radio",
+            }),
+          );
+
+          const homeT3Id = projectsByRoot.get(Path.resolve(homeBinding.workspacePath))!;
+          const projAT3Id = projectsByRoot.get(Path.resolve(projABinding.workspacePath))!;
+          const projBT3Id = projectsByRoot.get(Path.resolve(projBBinding.workspacePath))!;
+          const widgetT3Id = projectsByRoot.get(Path.resolve(widgetBinding.workspacePath))!;
+
+          expect(homeT3Id).toBeTruthy();
+          expect(projAT3Id).toBeTruthy();
+          expect(projBT3Id).toBeTruthy();
+          expect(widgetT3Id).toBeTruthy();
+
+          // 1. Persisted settings.json on disk MUST redact sensitive Authorization values (never plaintext!)
+          const settingsJsonPath = config.settingsPath;
+          const rawSettingsText = Fs.readFileSync(settingsJsonPath, "utf8");
+          expect(rawSettingsText).not.toContain(homeBinding.token);
+          expect(rawSettingsText).not.toContain(projABinding.token);
+          expect(rawSettingsText).not.toContain(projBBinding.token);
+          expect(rawSettingsText).not.toContain(widgetBinding.token);
+          const rawSettings = JSON.parse(rawSettingsText) as {
+            projectSettingsOverrides?: Record<
+              string,
+              {
+                mcpServers?: Record<
+                  string,
+                  {
+                    enabled?: boolean;
+                    transport?: {
+                      type?: string;
+                      url?: string;
+                      headers?: Array<{ name: string; value: string; sensitive?: boolean; valueRedacted?: boolean }>;
+                    };
+                  }
+                >;
+              }
+            >;
+          };
+          expect(rawSettings.projectSettingsOverrides?.[projAT3Id]?.mcpServers?.echo?.enabled).toBe(true);
+          expect(rawSettings.projectSettingsOverrides?.[projAT3Id]?.mcpServers?.echo?.transport?.url).toBe(
+            "http://127.0.0.1:48111/api/echo/mcp",
+          );
+          expect(rawSettings.projectSettingsOverrides?.[projAT3Id]?.mcpServers?.echo?.transport?.headers).toEqual([
+            { name: "Authorization", value: "", sensitive: true, valueRedacted: true },
+          ]);
+
+          // 2. Materialized settings -> T3's REAL resolveAgentTools() provides live bearer tokens per scope
+          const materialized1 = yield* settingsService.getSettings;
+
+          const assertScopeTools = (t3Id: T3ProjectId, expectedToken: string, expectedPort: number) => {
+            const resolved = resolveAgentTools(materialized1, t3Id);
+            const echoServer = resolved.servers.find((s) => s.name === ECHO_MCP_SERVER_NAME);
+            expect(echoServer).toBeDefined();
+            expect(echoServer?.transport.type).toBe("http");
+            if (echoServer?.transport.type === "http") {
+              expect(echoServer.transport.url).toBe(`http://127.0.0.1:${expectedPort}/api/echo/mcp`);
+              expect(mcpServerVariableRecord(echoServer.transport.headers)).toEqual({
+                Authorization: `Bearer ${expectedToken}`,
+              });
+            }
+          };
+
+          assertScopeTools(homeT3Id, homeBinding.token, 48111);
+          assertScopeTools(projAT3Id, projABinding.token, 48111);
+          assertScopeTools(projBT3Id, projBBinding.token, 48111);
+          // Legacy Alpha 3 thread's distinct T3 project ID ALSO received Project B's live MCP config!
+          assertScopeTools(legacyProjectId, projBBinding.token, 48111);
+          assertScopeTools(widgetT3Id, widgetBinding.token, 48111);
+
+          // 3. Redacted client view MUST hide bearer tokens from WebSocket/UI clients
+          const redactedForClient = ServerSettings.redactServerSettingsForClient(materialized1, {
+            secretReferences: true,
+          });
+          const clientHeaders =
+            redactedForClient.projectSettingsOverrides[projAT3Id]?.mcpServers?.echo?.transport;
+          expect(clientHeaders?.type).toBe("http");
+          if (clientHeaders?.type === "http") {
+            expect(clientHeaders.headers).toEqual([
+              { name: "Authorization", value: "", sensitive: true, valueRedacted: true },
+            ]);
+          }
+
+          // 4. Normal user repository project MUST NOT receive the Echo orchestrator MCP server (I7)
+          const userRepoTools = resolveAgentTools(materialized1, userRepoProjectId);
+          expect(userRepoTools.servers.some((s) => s.name === ECHO_MCP_SERVER_NAME)).toBe(false);
+
+          // 5. Simulate restart on a new dynamic ephemeral port (e.g. Desktop reboot):
+          //    Engine #2 starts on port 59123, rotates tokens, and updates T3 ServerSettingsService atomically!
+          const host2 = yield* makeEchoHostLive.pipe(
+            Effect.provideService(HttpServer.HttpServer, {
+              address: NetAddress.inetAddressFromIpStringUnsafe("127.0.0.1", 59123),
+            } as unknown as HttpServer.HttpServer["Service"]),
+          );
+          expect(host2.masterLoopbackUrl).toBe("http://127.0.0.1:59123");
+
+          const engine2 = new EchoEngine({
+            host: host2,
+            dbPath: Path.join(host2.echoHome, "echo.sqlite"),
+            disableBackgroundTimers: true,
+          });
+          try {
+            yield* Effect.promise(() => engine2.start());
+            const projABindingAfterRestart = yield* Effect.promise(() =>
+              engine2.orchestratorThreads.ensureOrchestratorWorkspace(projA.id),
+            );
+            expect(projABindingAfterRestart.token).not.toBe(projABinding.token);
+
+            const materialized2 = yield* settingsService.getSettings;
+            const resolvedAfterRestart = resolveAgentTools(materialized2, projAT3Id);
+            const echoAfterRestart = resolvedAfterRestart.servers.find(
+              (s) => s.name === ECHO_MCP_SERVER_NAME,
+            );
+            expect(echoAfterRestart?.transport.type).toBe("http");
+            if (echoAfterRestart?.transport.type === "http") {
+              expect(echoAfterRestart.transport.url).toBe("http://127.0.0.1:59123/api/echo/mcp");
+              expect(mcpServerVariableRecord(echoAfterRestart.transport.headers)).toEqual({
+                Authorization: `Bearer ${projABindingAfterRestart.token}`,
+              });
+            }
+            // Old token from prior boot is rejected by the restarted EchoEngine
+            expect(engine2.orchestratorThreads.resolveMcpToken(projABinding.token)).toBeNull();
+            expect(engine2.orchestratorThreads.resolveMcpToken(projABindingAfterRestart.token)).not.toBeNull();
+          } finally {
+            engine2.stop();
+          }
+        } finally {
+          engine1.stop();
+        }
+      }).pipe(Effect.scoped, Effect.provide(makeRuntimeLayer(48111)));
+
+      await Effect.runPromise(program);
+      expect(buildEchoMcpProjectOverride({ mcpUrl: "http://127.0.0.1:3773/api/echo/mcp", bearerToken: "tok" }).enabled).toBe(true);
+    } finally {
+      Fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
   });
 });

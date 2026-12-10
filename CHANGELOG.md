@@ -2,6 +2,19 @@
 
 All notable changes to Echo are documented in this file.
 
+## [0.1.0-alpha.4] - 2026-12-10
+
+### Fixed
+- **Orchestrator MCP Tools Available Across All Providers (Codex, Claude, ACP/Antigravity, Cursor, OpenCode):**
+  - Registered each Home, Project, and Widget Builder orchestrator's `echo` HTTP MCP server natively inside T3 Code's per-project `ServerSettingsService` (`projectSettingsOverrides[t3ProjectId].mcpServers.echo`) with `Authorization` stored as `sensitive: true` in T3's `ServerSecretStore` (redacted in `settings.json` and client snapshots, materialized into every provider session, and strictly isolated from normal user repositories per Invariant I7).
+  - Resolved `masterLoopbackUrl` from the live bound `HttpServer.address` (preserving loopback-only Invariant I10 across dynamic `--port 0` Desktop restarts) and re-synced all active orchestrator workspaces on every startup, including pre-existing Alpha 3 orchestrator threads.
+  - Hardened `OrchestratorThreads` with SHA-256 token-digest lookups, single-flight concurrent workspace initialization, retry-safe registration without cache poisoning, and owner-only `0o600` permissions on `.mcp.json`.
+- **Full MCP Streamable HTTP Spec Compliance on `/api/echo/mcp`:**
+  - Mounted `GET /api/echo/mcp` (`405 Method Not Allowed` with `Allow: POST, DELETE`) and `DELETE /api/echo/mcp` (`204 No Content`) so T3's `GET *` SPA catch-all never serves `index.html` to MCP clients probing SSE, added `WWW-Authenticate: Bearer` on `401` and `Cache-Control: no-store` on all MCP responses.
+  - Added `protocolVersion` negotiation (`2025-06-18` / `2025-03-26` / `2024-11-05`), `202` empty responses for all JSON-RPC notifications, empty `resources/list` / `resources/templates/list` / `prompts/list` handlers, accurate MCP tool `annotations` on all 19 tools, and MCP-compliant `{ isError: true, content }` tool error results.
+- **Enterprise Integration & Protocol Test Coverage:**
+  - Added end-to-end integration tests against real T3 `ServerSettingsService` + `ServerSecretStore` + `resolveAgentTools` (covering 3-scope isolation, redacted disk persistence, legacy thread upgrades, and dynamic-port restarts), SPA catch-all route conflict tests, live `codex app-server` MCP handshake & `tools/call` verification, and production E2E assertions in `scripts/test-e2e.ts`.
+
 ## [0.1.0-alpha.3] - 2026-12-10
 
 ### Added
