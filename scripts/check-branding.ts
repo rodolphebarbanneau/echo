@@ -39,6 +39,14 @@ const CHECKS: ReadonlyArray<{
     mustNotContain: ["t3-black-web-apple-touch-180.png"],
   },
   {
+    file: "src/components/desktopUpdate.logic.ts",
+    mustContain: [
+      'DEFAULT_DESKTOP_RELEASE_REPOSITORY = "rodolphebarbanneau/echo"',
+      "restart Echo?",
+    ],
+    mustNotContain: ["pingdotgg/t3code", "T3 Code"],
+  },
+  {
     file: "src/components/ui/standalone-page.tsx",
     mustContain: ['aria-label="Echo"', ">Echo<"],
     mustNotContain: ['aria-label="T3 Code"', ">Code<"],
@@ -122,6 +130,16 @@ const DESKTOP_CHECKS: ReadonlyArray<{
     file: "src/updates/DesktopUpdatePolicy.ts",
     mustContain: ["Echo cannot use the managed policy"],
     mustNotContain: ["T3 Code cannot use the managed policy"],
+  },
+  {
+    file: "src/updates/EchoGitHubUpdates.ts",
+    mustContain: ['ECHO_GITHUB_REPOSITORY = "rodolphebarbanneau/echo"'],
+    mustNotContain: ["pingdotgg/t3code"],
+  },
+  {
+    file: "src/main.ts",
+    mustContain: ["EchoGitHubUpdates.decorate(DesktopUpdates.layer)"],
+    mustNotContain: [],
   },
   {
     file: "src/window/DesktopApplicationMenu.ts",

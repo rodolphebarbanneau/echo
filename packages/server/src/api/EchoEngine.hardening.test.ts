@@ -766,7 +766,7 @@ describe("EchoEngine P0/P1 hardening & new RPCs", () => {
     const dispatcher = new WakeDispatcher(store, mirror, wakeGw, budgets, orchThreads, {
       coalesceMs: 10_000,
       maxCoalesceMs: 60_000,
-      inFlightTtlMs: 25,
+      inFlightTtlMs: 150,
     });
     dispatcher.enqueueWake({ echoProjectId: proj.id, reason: "First wake" });
     await dispatcher.flushScope(proj.id);
@@ -776,7 +776,7 @@ describe("EchoEngine P0/P1 hardening & new RPCs", () => {
     const skipped = await dispatcher.flushScope(proj.id);
     expect(skipped).toBeNull();
     // Wait past TTL -> stale in-flight lock automatically cleared so next wake succeeds!
-    await new Promise((r) => setTimeout(r, 40));
+    await new Promise((r) => setTimeout(r, 200));
     const recovered = await dispatcher.flushScope(proj.id);
     expect(recovered).not.toBeNull();
     expect(wakeSends).toBe(2);

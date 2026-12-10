@@ -20,7 +20,10 @@ const BUILD_DIR = Path.join(REPO_ROOT, ".build", "t3code");
 
 const ECHO_LINT_PATHS: ReadonlyArray<string> = [
   "apps/web/src/echo",
+  "apps/web/src/routes/_chat.settings.about.tsx",
   "apps/server/src/echo",
+  "apps/desktop/src/updates/EchoGitHubUpdates.ts",
+  "apps/desktop/src/updates/EchoGitHubUpdates.test.ts",
   "packages/echo-contracts/src",
   "packages/echo-server/src",
   "packages/echo-client-runtime/src",
@@ -68,6 +71,7 @@ function scanNonTestAsAny(): Array<string> {
     Path.join(REPO_ROOT, "packages"),
     Path.join(REPO_ROOT, "overlay", "web", "src", "echo"),
     Path.join(REPO_ROOT, "overlay", "server", "src", "echo"),
+    Path.join(REPO_ROOT, "overlay", "desktop", "src", "updates"),
   ];
   const hits: Array<string> = [];
 

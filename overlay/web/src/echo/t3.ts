@@ -257,7 +257,22 @@ export {
   TableRow,
 } from "~/components/ui/table";
 export { Textarea } from "~/components/ui/textarea";
-export { toastManager } from "~/components/ui/toast";
+export { toastManager, stackedThreadToast } from "~/components/ui/toast";
+export {
+  canCheckForUpdate,
+  getDesktopUpdateActionError,
+  getDesktopUpdateButtonTooltip,
+  getDesktopUpdateDisabledReason,
+  getDesktopUpdateInstallConfirmationMessage,
+  installDesktopUpdate,
+  isDesktopUpdateButtonDisabled,
+  resolveDesktopUpdateButtonAction,
+} from "~/components/desktopUpdate.logic";
+export { downloadLocalUpdate } from "~/components/sidebar/SidebarUpdatePill";
+export { useDesktopUpdateState } from "~/state/desktopUpdate";
+export { ensureLocalApi } from "~/localApi";
+export { thrownErrorMessage } from "@t3tools/client-runtime/errors";
+export { m as resolveT3Message } from "~/i18n/messages";
 export { Toggle, ToggleGroup, ToggleGroupItem } from "~/components/ui/toggle-group";
 export { Tooltip, TooltipPopup, TooltipTrigger } from "~/components/ui/tooltip";
 export {

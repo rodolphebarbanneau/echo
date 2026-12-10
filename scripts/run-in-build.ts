@@ -52,6 +52,14 @@ function main(): void {
       cwd: Path.join(BUILD_DIR, "apps", "server"),
       stdio: "inherit",
     });
+    execFileSync(
+      vp,
+      ["test", "run", "--passWithNoTests", "src/updates/EchoGitHubUpdates.test.ts"],
+      {
+        cwd: Path.join(BUILD_DIR, "apps", "desktop"),
+        stdio: "inherit",
+      },
+    );
     return;
   }
   if (cmd === "evals") {
