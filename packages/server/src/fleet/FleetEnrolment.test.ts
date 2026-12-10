@@ -295,4 +295,53 @@ describe("FleetEnrolment device isolation & scope narrowing", () => {
 
     db.close();
   });
+
+  it("uses masterName, masterPublicUrl, and publicBaseUrl for remote VPS Master enrolment", async () => {
+    const db = new EchoDatabase(":memory:");
+    const feed = new ChangeFeed();
+    const store = new EchoStore(db, feed);
+
+    const issuedCalls: Array<{ readonly publicBaseUrl?: string | undefined }> = [];
+    const host: EchoHost = {
+      echoHome: "/tmp/echo-vps-master",
+      masterEnvironmentId: "env_vps_master" as EnvironmentId,
+      masterLoopbackUrl: "http://127.0.0.1:3773",
+      masterPublicUrl: "https://vps.example.ts.net",
+      masterName: "Production VPS",
+      masterVersion: "0.1.14",
+      getMasterLoopbackToken: async () => "tok",
+      getSecret: async () => null,
+      setSecret: async () => undefined,
+      deleteSecret: async () => undefined,
+      registerOrchestratorMcp: async () => undefined,
+      issueMasterPairingCredential: async (input) => {
+        issuedCalls.push({ publicBaseUrl: input.publicBaseUrl });
+        const origin = input.publicBaseUrl ?? "https://vps.example.ts.net";
+        return {
+          pairingUrl: `${origin}/pair?token=vps_tok_1`,
+          sessionId: "sess_vps_1",
+        };
+      },
+      revokeMasterSession: async () => true,
+    };
+
+    const gateway = {} as unknown as T3Gateway;
+    const enrolment = new FleetEnrolment(store, host, gateway);
+    const master = enrolment.ensureMasterEnvironment();
+    expect(master.name).toBe("Production VPS");
+    expect(master.endpointUrl).toBe("https://vps.example.ts.net");
+
+    const enrolled = await enrolment.enrolDevice({
+      actor: "user:admin",
+      label: "Laptop",
+      publicBaseUrl: "https://custom-proxy.example.com",
+    });
+    expect(issuedCalls).toEqual([{ publicBaseUrl: "https://custom-proxy.example.com" }]);
+    expect(enrolled.credentials[0]?.pairingUrl).toBe(
+      "https://custom-proxy.example.com/pair?token=vps_tok_1",
+    );
+    expect(enrolled.credentials[0]?.endpointUrl).toBe("https://custom-proxy.example.com");
+
+    db.close();
+  });
 });

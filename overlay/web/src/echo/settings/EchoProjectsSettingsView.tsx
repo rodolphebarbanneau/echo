@@ -13,6 +13,7 @@ import {
   ChevronDownIcon,
   ChevronRightIcon,
   FolderGit2Icon,
+  FolderPlusIcon,
   LayersIcon,
   PlusIcon,
   RotateCcwIcon,
@@ -22,6 +23,10 @@ import { useState } from "react";
 import { useEcho } from "../EchoProvider";
 import { CreateProjectDialog } from "../components/CreateProjectDialog";
 import { ECHO_PROJECT_COLORS, ProjectMonogram } from "../components/EchoBrand";
+import {
+  buildScratchRootsByEnvironment,
+  isT3ProjectScratch,
+} from "../hooks/useEchoNewThread";
 import { EchoProjectRulesSections } from "../rules/RulesView";
 import {
   filterWorkT3Projects,
@@ -58,21 +63,28 @@ import {
   SettingsSection,
   WorkspacePageContainer,
   cn,
+  openCommandPalette,
   selectEnvironmentAxis,
   toastManager,
   useSettingsProjectGroups,
   useSettingsScope,
   useT3Projects,
+  useT3ServerConfigs,
   useT3ThreadShells,
   type SidebarProjectSnapshot,
 } from "../t3";
 
-function isInternalProjectGroup(group: SidebarProjectSnapshot): boolean {
+function isHiddenProjectGroup(
+  group: SidebarProjectSnapshot,
+  scratchRootsByEnv: ReadonlyMap<string, string>,
+): boolean {
   if (isInternalEchoT3Project({ title: group.displayName, workspaceRoot: group.workspaceRoot })) {
     return true;
   }
-  return group.memberProjects.every((member) =>
-    isInternalEchoT3Project({ title: member.title, workspaceRoot: member.workspaceRoot }),
+  return group.memberProjects.every(
+    (member) =>
+      isInternalEchoT3Project({ title: member.title, workspaceRoot: member.workspaceRoot }) ||
+      isT3ProjectScratch(member, scratchRootsByEnv),
   );
 }
 
@@ -112,6 +124,7 @@ function EchoProjectGeneralAndRepos({
   const { state, mutate } = useEcho();
   const t3Projects = useT3Projects();
   const t3Threads = useT3ThreadShells();
+  const serverConfigs = useT3ServerConfigs();
   const clearScope = useSidebarScopeStore((s) => s.clearScope);
   const activeScopeId = useSidebarScopeStore((s) => s.activeProjectId);
 
@@ -122,9 +135,10 @@ function EchoProjectGeneralAndRepos({
   const [archiveConfirmOpen, setArchiveConfirmOpen] = useState(false);
   const [archiving, setArchiving] = useState(false);
 
+  const scratchRootsByEnv = buildScratchRootsByEnvironment(serverConfigs);
   const members = selectProjectMembers(state, project.id);
   const memberKeys = new Set(members.map((m) => `${m.environmentId}:${m.t3ProjectId}`));
-  const availableRepos = filterWorkT3Projects(state, t3Projects, t3Threads);
+  const availableRepos = filterWorkT3Projects(state, t3Projects, t3Threads, scratchRootsByEnv);
 
   const commitName = async () => {
     const trimmed = nameDraft.trim();
@@ -343,10 +357,33 @@ function EchoProjectGeneralAndRepos({
       <SettingsSection
         title="Repositories"
         description="Link local or remote repositories to this project, or open a repository's model, workspace, and action settings."
+        headerAction={
+          <Button
+            type="button"
+            variant="outline"
+            size="xs"
+            onClick={() => openCommandPalette({ open: "add-project" })}
+          >
+            <FolderPlusIcon className="size-3.5" />
+            <span>Add repository</span>
+          </Button>
+        }
       >
         {availableRepos.length === 0 ? (
-          <div className="px-4 py-3 text-sm text-muted-foreground">
-            No repositories available yet. Add a repository folder to link it to {project.name}.
+          <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 text-sm text-muted-foreground">
+            <span>
+              No repositories available yet. Add a local or remote folder to link it to{" "}
+              {project.name}.
+            </span>
+            <Button
+              type="button"
+              variant="outline"
+              size="xs"
+              onClick={() => openCommandPalette({ open: "add-project" })}
+            >
+              <FolderPlusIcon className="size-3.5" />
+              <span>Add repository</span>
+            </Button>
           </div>
         ) : (
           availableRepos.map((repo) => {
@@ -443,9 +480,11 @@ export function EchoProjectsSettingsView({
   const navigate = useNavigate();
   const { search: value, scope, selectScope } = useSettingsScope();
   const allGroups = useSettingsProjectGroups();
+  const serverConfigs = useT3ServerConfigs();
   const [createProjectOpen, setCreateProjectOpen] = useState(false);
 
-  const workGroups = allGroups.filter((group) => !isInternalProjectGroup(group));
+  const scratchRootsByEnv = buildScratchRootsByEnvironment(serverConfigs);
+  const workGroups = allGroups.filter((group) => !isHiddenProjectGroup(group, scratchRootsByEnv));
 
   const echoProjects = [...state.projects.values()].sort((a, b) => {
     if (a.status !== b.status) return a.status === "active" ? -1 : 1;
@@ -747,13 +786,39 @@ export function EchoProjectsSettingsView({
                 )}
               </SettingsSection>
 
-              {/* Filtered T3 Repositories list (excludes internal Echo workspaces) */}
-              {workGroups.length > 0 ? (
-                <SettingsSection
-                  title="Repositories"
-                  description="Configure repository icon, default model, workspace, checkouts, and command actions."
-                >
-                  {workGroups.map((group) => {
+              {/* T3 Repositories list (always visible with Add repository action, excludes internal Echo & scratch workspaces) */}
+              <SettingsSection
+                title="Repositories"
+                description="Add local or remote folders (including git clones or folders on your VPS), then configure icon, default model, workspace, checkouts, and actions."
+                headerAction={
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="xs"
+                    onClick={() => openCommandPalette({ open: "add-project" })}
+                  >
+                    <FolderPlusIcon className="size-3.5" />
+                    <span>Add repository</span>
+                  </Button>
+                }
+              >
+                {workGroups.length === 0 ? (
+                  <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-4 text-sm text-muted-foreground">
+                    <span>
+                      No repositories added yet. Add a folder from this computer or any connected
+                      remote server.
+                    </span>
+                    <Button
+                      type="button"
+                      size="xs"
+                      onClick={() => openCommandPalette({ open: "add-project" })}
+                    >
+                      <FolderPlusIcon className="size-3.5" />
+                      <span>Add repository</span>
+                    </Button>
+                  </div>
+                ) : (
+                  workGroups.map((group) => {
                     const linked = findLinkedEchoProjectForGroup(group);
                     return (
                       <button
@@ -782,9 +847,9 @@ export function EchoProjectsSettingsView({
                         <ChevronRightIcon className="size-4 shrink-0 text-muted-foreground/70" />
                       </button>
                     );
-                  })}
-                </SettingsSection>
-              ) : null}
+                  })
+                )}
+              </SettingsSection>
 
               {/* Global repository actions */}
               <ProjectActionsSettings />

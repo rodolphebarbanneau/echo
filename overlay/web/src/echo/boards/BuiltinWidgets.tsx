@@ -33,6 +33,7 @@ import {
   ChevronRightIcon,
   ClockIcon,
   FolderGit2Icon,
+  FolderPlusIcon,
   GaugeIcon,
   GitBranchIcon,
   LayoutGridIcon,
@@ -60,6 +61,11 @@ import {
   shortAge,
 } from "../components/EchoBrand";
 import { isEditableOrModalActive } from "../echoKeys";
+import {
+  buildScratchRootsByEnvironment,
+  isT3ProjectScratch,
+  useEchoNewThread,
+} from "../hooks/useEchoNewThread";
 import { useBoardEditStore } from "../stores/boardEditStore";
 import { useOrchestratorPanelStore } from "../stores/orchestratorPanelStore";
 import {
@@ -73,8 +79,10 @@ import {
   TableHeader,
   TableRow,
   cn,
+  openCommandPalette,
   toastManager,
   useT3Projects,
+  useT3ServerConfigs,
   useT3ThreadShells,
 } from "../t3";
 
@@ -523,15 +531,19 @@ export function HomeGettingStartedCard({
     openProject,
   } = useBoardNavigation({ embeddedInOrbit, onAskOrchestrator });
   const { mutate } = useEcho();
+  const { startNewThread } = useEchoNewThread();
   const t3Projects = useT3Projects();
+  const serverConfigs = useT3ServerConfigs();
   const [createProjectOpen, setCreateProjectOpen] = useState(false);
   const [importingKey, setImportingKey] = useState<string | null>(null);
 
+  const scratchRootsByEnv = buildScratchRootsByEnvironment(serverConfigs);
   const linkedKeys = new Set(state.members.map((m) => `${m.environmentId}:${m.t3ProjectId}`));
   const unlinkedRepos = t3Projects.filter(
     (repo) =>
       !linkedKeys.has(`${repo.environmentId}:${repo.id}`) &&
-      !isMasterOrchestratorWorkspace(state, repo),
+      !isMasterOrchestratorWorkspace(state, repo) &&
+      !isT3ProjectScratch(repo, scratchRootsByEnv),
   );
 
   const handleQuickImportRepo = async (
@@ -582,7 +594,19 @@ export function HomeGettingStartedCard({
               </p>
             </div>
             <div className="flex flex-wrap items-center gap-2">
-              <Button size="sm" onClick={() => setCreateProjectOpen(true)}>
+              <Button size="sm" onClick={() => void startNewThread()}>
+                <SquarePenIcon className="size-3.5" />
+                <span>New thread</span>
+              </Button>
+              <Button
+                size="sm"
+                variant="outline"
+                onClick={() => openCommandPalette({ open: "add-project" })}
+              >
+                <FolderPlusIcon className="size-3.5" />
+                <span>Add repository</span>
+              </Button>
+              <Button size="sm" variant="outline" onClick={() => setCreateProjectOpen(true)}>
                 <PlusIcon className="size-3.5" />
                 <span>New project</span>
               </Button>
@@ -592,7 +616,7 @@ export function HomeGettingStartedCard({
                 onClick={() => void navigate({ to: "/settings/connections" })}
               >
                 <ServerIcon className="size-3.5" />
-                <span>Connect worker</span>
+                <span>Master &amp; servers</span>
               </Button>
             </div>
           </div>

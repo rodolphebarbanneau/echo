@@ -315,7 +315,7 @@ jobs:
 
           ### Alpha Release Notes
           - Echo Desktop stores its own isolated Electron profile (`echo-v1`) and data directory (`~/.echo/userdata`), so it installs cleanly alongside stock T3 Code without colliding on `~/.t3`.
-          - Automatic updates are disabled in unsigned alpha builds so Echo Desktop never downloads upstream T3 Code binaries.
+          - Unsigned alpha builds check `rodolphebarbanneau/echo` GitHub Releases for newer Echo installers (and open the matching verified download) rather than auto-installing upstream T3 Code binaries.
           - If this build is unsigned:
             - **macOS:** Right-click `Echo.app` -> **Open** (or `xattr -dr com.apple.quarantine /Applications/Echo.app`).
             - **Windows:** Click **More info** -> **Run anyway** on the SmartScreen prompt.

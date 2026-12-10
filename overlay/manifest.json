@@ -61,6 +61,7 @@
     { "from": "overlay/desktop/src/updates/DesktopUpdatePolicy.ts", "to": "apps/desktop/src/updates/DesktopUpdatePolicy.ts" },
     { "from": "overlay/desktop/src/updates/EchoGitHubUpdates.ts", "to": "apps/desktop/src/updates/EchoGitHubUpdates.ts" },
     { "from": "overlay/desktop/src/updates/EchoGitHubUpdates.test.ts", "to": "apps/desktop/src/updates/EchoGitHubUpdates.test.ts" },
+    { "from": "overlay/desktop/src/echo", "to": "apps/desktop/src/echo" },
     { "from": "overlay/desktop/src/main.ts", "to": "apps/desktop/src/main.ts" },
     { "from": "overlay/desktop/src/window/DesktopApplicationMenu.ts", "to": "apps/desktop/src/window/DesktopApplicationMenu.ts" },
     { "from": "overlay/desktop/resources/installer.nsh", "to": "apps/desktop/resources/installer.nsh" },
@@ -78,8 +79,8 @@
     "overlay/patches/03-chat-index.patch",
     "overlay/patches/04-thread-strip.patch",
     "overlay/patches/05-server-mount.patch",
-    "overlay/patches/06-index-html-branding.patch",
-    "overlay/patches/07-vite-title-branding.patch",
+    "overlay/patches/06-web-branding.patch",
+    "overlay/patches/07-desktop-echo-role.patch",
     "overlay/patches/08-wordmark-branding.patch"
   ],
   "packageDependencies": {

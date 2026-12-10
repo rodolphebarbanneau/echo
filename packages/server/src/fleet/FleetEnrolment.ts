@@ -72,14 +72,34 @@ export class FleetEnrolment {
     this.gateway = gateway;
   }
 
-  ensureMasterEnvironment(masterName = "Master"): FleetEnvironment {
+  ensureMasterEnvironment(masterName?: string): FleetEnvironment {
     const existing = this.store.getEnvironment(this.host.masterEnvironmentId);
+    const resolvedName = masterName?.trim() || this.host.masterName?.trim() || "Master";
+    const resolvedEndpointUrl = this.host.masterPublicUrl?.trim() || this.host.masterLoopbackUrl;
     const detectedVersion = this.host.masterVersion ?? existing?.t3Version ?? "0.1.14";
     if (existing) {
-      if (this.host.masterVersion && existing.t3Version !== this.host.masterVersion) {
+      const nextVersion = this.host.masterVersion ?? existing.t3Version;
+      const configuredHostName = this.host.masterName?.trim();
+      const nextName =
+        configuredHostName && existing.name !== configuredHostName
+          ? configuredHostName
+          : existing.name === "Master" && resolvedName !== "Master"
+            ? resolvedName
+            : existing.name;
+      const nextEndpointUrl =
+        this.host.masterPublicUrl?.trim() && existing.endpointUrl !== resolvedEndpointUrl
+          ? resolvedEndpointUrl
+          : existing.endpointUrl;
+      if (
+        nextVersion !== existing.t3Version ||
+        nextName !== existing.name ||
+        nextEndpointUrl !== existing.endpointUrl
+      ) {
         return this.store.saveEnvironment("system:startup", {
           ...existing,
-          t3Version: this.host.masterVersion,
+          name: nextName,
+          endpointUrl: nextEndpointUrl,
+          t3Version: nextVersion,
           lastSeenAt: nowIso(),
         });
       }
@@ -87,9 +107,9 @@ export class FleetEnrolment {
     }
     const masterEnv: FleetEnvironment = {
       environmentId: this.host.masterEnvironmentId,
-      name: masterName,
+      name: resolvedName,
       role: "master",
-      endpointUrl: this.host.masterLoopbackUrl,
+      endpointUrl: resolvedEndpointUrl,
       sessionSecretRef: "master:loopback",
       scopes: [...DEFAULT_DEVICE_WORKER_SCOPES],
       status: "connected",
@@ -173,6 +193,7 @@ export class FleetEnrolment {
     readonly callerScopes?: ReadonlyArray<AuthEnvironmentScope>;
     readonly environmentIds?: ReadonlyArray<EnvironmentId>;
     readonly scopes?: ReadonlyArray<AuthEnvironmentScope>;
+    readonly publicBaseUrl?: string;
   }): Promise<{ readonly device: Device; readonly credentials: ReadonlyArray<EnrolmentCredential> }> {
     const now = nowIso();
     const masterEnv = this.ensureMasterEnvironment();
@@ -188,10 +209,12 @@ export class FleetEnrolment {
       issuedMaster = await this.host.issueMasterPairingCredential({
         label: pairingLabel,
         scopes: masterScopes,
+        ...(input.publicBaseUrl ? { publicBaseUrl: input.publicBaseUrl } : {}),
       });
     } else {
+      const baseEndpoint = (input.publicBaseUrl?.trim() || masterEnv.endpointUrl).replace(/\/+$/u, "");
       issuedMaster = {
-        pairingUrl: `${masterEnv.endpointUrl.replace(/\/$/u, "")}/pair?token=${encodeURIComponent(newId("mpair"))}`,
+        pairingUrl: `${baseEndpoint}/pair?token=${encodeURIComponent(newId("mpair"))}`,
         sessionId: newId("msess"),
       };
     }
@@ -250,11 +273,18 @@ export class FleetEnrolment {
     };
     this.store.saveDevice(input.actor, device);
 
+    let masterCredentialEndpoint = masterEnv.endpointUrl;
+    try {
+      masterCredentialEndpoint = new URL(issuedMaster.pairingUrl).origin;
+    } catch {
+      // keep masterEnv.endpointUrl fallback
+    }
+
     const credentials: Array<EnrolmentCredential> = [
       {
         environmentId: masterEnv.environmentId,
         environmentName: masterEnv.name,
-        endpointUrl: masterEnv.endpointUrl,
+        endpointUrl: masterCredentialEndpoint,
         pairingUrl: issuedMaster.pairingUrl,
         scopes: [...masterScopes],
       },

@@ -49,7 +49,7 @@ export function EchoCornerMenu({
   readonly className?: string;
 }) {
   const navigate = useNavigate();
-  const { state, status, retryConnection } = useEcho();
+  const { state, status, activeMasterLabel, activeMasterIsRemote, retryConnection } = useEcho();
   const { pathname: shownPathname, search: shownSearch } = useShownWorkspacePathname();
   const clearScope = useSidebarScopeStore((s) => s.clearScope);
 
@@ -58,10 +58,13 @@ export function EchoCornerMenu({
 
   const environments = selectFleetEnvironments(state);
   const masterEnv = environments.find((e) => e.role === "master") ?? environments[0] ?? null;
-  const accountLabel = masterEnv?.name ?? "Echo workspace";
+  const accountLabel =
+    activeMasterLabel && activeMasterLabel !== "No Echo Master"
+      ? activeMasterLabel
+      : (masterEnv?.name ?? "Echo workspace");
   const avatarSeed = masterEnv
-    ? `${masterEnv.environmentId}:${masterEnv.name}`
-    : "echo-workspace";
+    ? `${masterEnv.environmentId}:${accountLabel}`
+    : `echo-workspace:${accountLabel}`;
 
   const connectedCount = environments.filter((e) => e.status === "connected").length;
   const offlineCount = environments.length - connectedCount;
@@ -123,11 +126,13 @@ export function EchoCornerMenu({
                 />
                 <span className="truncate">
                   {status === "connected"
-                    ? accountLabel.toLowerCase() === "master"
-                      ? masterEnv
-                        ? `Connected · ${masterEnv.environmentId.slice(0, 8)}`
-                        : "Connected"
-                      : "Connected · Master"
+                    ? activeMasterIsRemote
+                      ? "Connected · Remote Master"
+                      : accountLabel.toLowerCase() === "master"
+                        ? masterEnv
+                          ? `Connected · ${masterEnv.environmentId.slice(0, 8)}`
+                          : "Connected"
+                        : "Connected · Master"
                     : status === "connecting"
                       ? "Syncing…"
                       : "Offline"}

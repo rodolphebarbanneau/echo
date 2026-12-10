@@ -3,10 +3,11 @@ import { selectBoardsForScope } from "@echo/client-runtime/state/boards";
 import { selectProjectGoals } from "@echo/client-runtime/state/goals";
 import { selectActiveProjects, selectProjectMembers } from "@echo/client-runtime/state/projects";
 import type { Board, EchoProject, EchoProjectId } from "@echo/contracts";
-import { useNavigate, useRouter } from "@tanstack/react-router";
+import { useNavigate } from "@tanstack/react-router";
 import {
   CheckIcon,
   ChevronsUpDownIcon,
+  FolderPlusIcon,
   HomeIcon,
   InboxIcon,
   LayoutDashboardIcon,
@@ -20,6 +21,7 @@ import { useEcho } from "../EchoProvider";
 import { CreateGoalDialog } from "../components/CreateGoalDialog";
 import { CreateProjectDialog } from "../components/CreateProjectDialog";
 import { ProjectMonogram } from "../components/EchoBrand";
+import { useEchoNewThread } from "../hooks/useEchoNewThread";
 import { useShownWorkspacePathname } from "../routes/EchoRouteView";
 import { useSidebarScopeStore } from "../stores/sidebarScopeStore";
 import {
@@ -32,18 +34,10 @@ import {
   MenuSeparator,
   MenuTrigger,
   cn,
-  scopeProjectRef,
-  toastManager,
-  useHandleNewThread,
+  openCommandPalette,
   useSidebarMobile,
-  useT3Projects,
-  useT3ThreadShells,
 } from "../t3";
-import {
-  countElsewhereOpenActions,
-  filterWorkT3Projects,
-  formatRepoSummary,
-} from "./EchoSidebar.logic";
+import { countElsewhereOpenActions, formatRepoSummary } from "./EchoSidebar.logic";
 
 interface ProjectSwitcherRow {
   readonly project: EchoProject;
@@ -64,11 +58,8 @@ export function ProjectSwitcher({
   const { state } = useEcho();
   const { pathname: shownPathname } = useShownWorkspacePathname();
   const navigate = useNavigate();
-  const router = useRouter();
   const { isMobile, setOpenMobile } = useSidebarMobile();
-  const { defaultProjectRef, handleNewThread } = useHandleNewThread();
-  const t3Projects = useT3Projects();
-  const t3Threads = useT3ThreadShells();
+  const { startNewThread } = useEchoNewThread();
   const setActiveProjectId = useSidebarScopeStore((s) => s.setActiveProjectId);
   const clearScope = useSidebarScopeStore((s) => s.clearScope);
 
@@ -182,33 +173,12 @@ export function ProjectSwitcher({
 
   const handleStartProjectThread = () => {
     closeAll();
-    const workRepos = filterWorkT3Projects(state, t3Projects, t3Threads);
-    const liveRepoKeys = new Set(workRepos.map((p) => `${p.environmentId}:${p.id}`));
-    const primaryMember =
-      members.find((m) => liveRepoKeys.has(`${m.environmentId}:${m.t3ProjectId}`)) ?? null;
-    const validDefaultRef =
-      defaultProjectRef &&
-      liveRepoKeys.has(`${defaultProjectRef.environmentId}:${defaultProjectRef.projectId}`)
-        ? defaultProjectRef
-        : null;
-    const firstAvailableRepo = workRepos[0] ?? null;
-    const targetRef = primaryMember
-      ? scopeProjectRef(primaryMember.environmentId, primaryMember.t3ProjectId)
-      : (validDefaultRef ??
-        (firstAvailableRepo
-          ? scopeProjectRef(firstAvailableRepo.environmentId, firstAvailableRepo.id)
-          : null));
+    void startNewThread({ echoProjectId: activeProject.id });
+  };
 
-    if (targetRef) {
-      void handleNewThread(targetRef);
-      return;
-    }
-
-    toastManager.add({
-      title: "Add a repository first",
-      description: "Link a folder in Settings → Projects to start a new thread.",
-    });
-    void router.navigate({ href: "/?draft=1" });
+  const handleAddRepository = () => {
+    closeAll();
+    openCommandPalette({ open: "add-project" });
   };
 
   const jumpToProject = (projectId: EchoProjectId) => {
@@ -335,6 +305,11 @@ export function ProjectSwitcher({
               <MenuItem onClick={handleStartProjectThread}>
                 <SquarePenIcon className="size-3.5" />
                 <span className="min-w-0 flex-1 truncate">New thread</span>
+              </MenuItem>
+
+              <MenuItem onClick={handleAddRepository}>
+                <FolderPlusIcon className="size-3.5" />
+                <span className="min-w-0 flex-1 truncate">Add repository</span>
               </MenuItem>
             </MenuGroup>
 

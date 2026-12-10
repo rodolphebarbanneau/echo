@@ -1,0 +1,89 @@
+diff --git a/packages/contracts/src/ipc.ts b/packages/contracts/src/ipc.ts
+--- a/packages/contracts/src/ipc.ts
++++ b/packages/contracts/src/ipc.ts
+@@ -1153,6 +1153,8 @@ export interface DesktopBridge {
+   getLocalEnvironmentBootstraps: () => readonly DesktopEnvironmentBootstrap[];
+   getLocalEnvironmentEnabled: () => boolean;
+   setLocalEnvironmentEnabled: (enabled: boolean) => Promise<void>;
++  getEchoLocalRole?: () => "master" | "worker" | "off";
++  setEchoLocalRole?: (role: "master" | "worker" | "off") => Promise<void>;
+   /** The environment ID recorded in this app's T3 home, such as its own machine's background service. */
+   getHostEnvironmentId?: () => Promise<string | null>;
+   getLocalEnvironmentBearerToken: () => Promise<string>;
+diff --git a/apps/desktop/src/preload.ts b/apps/desktop/src/preload.ts
+--- a/apps/desktop/src/preload.ts
++++ b/apps/desktop/src/preload.ts
+@@ -162,6 +162,8 @@ contextBridge.exposeInMainWorld("desktopBridge", {
+     ipcRenderer.sendSync(IpcChannels.GET_LOCAL_ENVIRONMENT_ENABLED_CHANNEL) !== false,
+   setLocalEnvironmentEnabled: (enabled) =>
+     ipcRenderer.invoke(IpcChannels.SET_LOCAL_ENVIRONMENT_ENABLED_CHANNEL, enabled),
++  getEchoLocalRole: () => (ipcRenderer.sendSync("echo:get-local-role") as "master" | "worker" | "off") || "master",
++  setEchoLocalRole: (role) => ipcRenderer.invoke("echo:set-local-role", role),
+   getHostEnvironmentId: () => ipcRenderer.invoke(IpcChannels.GET_HOST_ENVIRONMENT_ID_CHANNEL),
+   getClientSettings: () => ipcRenderer.invoke(IpcChannels.GET_CLIENT_SETTINGS_CHANNEL),
+   setClientSettings: (settings) =>
+diff --git a/apps/desktop/src/ipc/DesktopIpcHandlers.ts b/apps/desktop/src/ipc/DesktopIpcHandlers.ts
+--- a/apps/desktop/src/ipc/DesktopIpcHandlers.ts
++++ b/apps/desktop/src/ipc/DesktopIpcHandlers.ts
+@@ -16,6 +16,7 @@ import {
+   getLocalEnvironmentEnabled,
+   setLocalEnvironmentEnabled,
+ } from "./methods/localEnvironment.ts";
++import { registerEchoLocalRoleIpc } from "../echo/EchoLocalRole.ts";
+ import {
+   getAdvertisedEndpoints,
+   getServerExposureState,
+@@ -116,6 +117,7 @@ export const installDesktopIpcHandlers = Effect.fn("desktop.ipc.installHandlers"
+   yield* ipc.handleSync(getLocalEnvironmentBootstraps);
+   yield* ipc.handleSync(getLocalEnvironmentEnabled);
+   yield* ipc.handle(setLocalEnvironmentEnabled);
++  yield* registerEchoLocalRoleIpc;
+   yield* ipc.handle(getHostEnvironmentId);
+   yield* ipc.handle(getLocalEnvironmentBearerToken);
+ 
+diff --git a/apps/desktop/src/backend/DesktopBackendConfiguration.ts b/apps/desktop/src/backend/DesktopBackendConfiguration.ts
+--- a/apps/desktop/src/backend/DesktopBackendConfiguration.ts
++++ b/apps/desktop/src/backend/DesktopBackendConfiguration.ts
+@@ -33,6 +33,7 @@ import * as DesktopShellEnvironment from "../shell/DesktopShellEnvironment.ts";
+ import * as DesktopAppSettings from "../settings/DesktopAppSettings.ts";
+ import * as DesktopWslEnvironment from "../wsl/DesktopWslEnvironment.ts";
+ import * as DesktopWslServerTree from "../wsl/DesktopWslServerTree.ts";
++import { readLocalEchoMasterEnabledSync } from "../echo/EchoLocalRole.ts";
+ 
+ export class DesktopBackendObservabilitySettingsReadError extends Schema.TaggedError<DesktopBackendObservabilitySettingsReadError>()(
+   "DesktopBackendObservabilitySettingsReadError",
+@@ -581,6 +582,7 @@ const resolvePrimaryStartConfig = Effect.fn("desktop.backendConfiguration.resolv
+         T3CODE_DESKTOP_SHELL_DISCOVERY_PENDING: "1",
+         T3CODE_CLI_PATH: Option.getOrUndefined(input.cliPath),
+         [DESKTOP_HOST_SCOPE_ENV]: input.hostScope,
++        ECHO_ENABLED: readLocalEchoMasterEnabledSync(environment.stateDir) ? "1" : "0",
+       },
+       extendEnv: true,
+       bootstrap,
+@@ -602,6 +604,7 @@ const resolveWslStartConfig = Effect.fn("desktop.backendConfiguration.resolveWsl
+     readonly port: number;
+     readonly distro: string | null;
+     readonly readiness: LaunchReadiness;
++    readonly isPrimary?: boolean;
+   },
+ ): Effect.fn.Return<
+   DesktopBackendManager.DesktopBackendStartConfig,
+@@ -684,8 +687,8 @@ const resolveWslStartConfig = Effect.fn("desktop.backendConfiguration.resolveWsl
+   const httpBaseUrl = new URL(`http://${rendererHost}:${input.port}`);
+ 
+   const distroArgs = distroForConfig ? ["-d", distroForConfig] : [];
+-  const forwardedEnv: Record<string, string> = { [DESKTOP_HOST_SCOPE_ENV]: input.hostScope };
+-  const forwardedEnvNames: string[] = [DESKTOP_HOST_SCOPE_ENV];
++  const forwardedEnv: Record<string, string> = { [DESKTOP_HOST_SCOPE_ENV]: input.hostScope, ECHO_ENABLED: input.isPrimary && readLocalEchoMasterEnabledSync(environment.stateDir) ? "1" : "0" };
++  const forwardedEnvNames: string[] = [DESKTOP_HOST_SCOPE_ENV, "ECHO_ENABLED"];
+   for (const name of WSL_FORWARDED_ENV_NAMES) {
+     const value = env[name];
+     if (value !== undefined && value.length > 0) {
+@@ -855,6 +858,7 @@ export const make = Effect.gen(function* () {
+       port: backendExposure.port,
+       distro: persistedSettings.wslDistro,
+       readiness: yield* makeLaunchReadiness,
++      isPrimary: true,
+     }).pipe(
+       Effect.provideService(DesktopEnvironment.DesktopEnvironment, environment),
+       Effect.provideService(DesktopWslEnvironment.DesktopWslEnvironment, wslEnvironment),

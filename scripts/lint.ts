@@ -24,6 +24,7 @@ const ECHO_LINT_PATHS: ReadonlyArray<string> = [
   "apps/server/src/echo",
   "apps/desktop/src/updates/EchoGitHubUpdates.ts",
   "apps/desktop/src/updates/EchoGitHubUpdates.test.ts",
+  "apps/desktop/src/echo",
   "packages/echo-contracts/src",
   "packages/echo-server/src",
   "packages/echo-client-runtime/src",
@@ -72,6 +73,7 @@ function scanNonTestAsAny(): Array<string> {
     Path.join(REPO_ROOT, "overlay", "web", "src", "echo"),
     Path.join(REPO_ROOT, "overlay", "server", "src", "echo"),
     Path.join(REPO_ROOT, "overlay", "desktop", "src", "updates"),
+    Path.join(REPO_ROOT, "overlay", "desktop", "src", "echo"),
   ];
   const hits: Array<string> = [];
 

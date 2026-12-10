@@ -5,12 +5,28 @@
 export { cn, normalizeSearchText } from "~/lib/utils";
 export { workspaceAreaProps } from "~/lib/workspaceFocus";
 export { isElectron } from "~/env";
+export { isLocalEnvironmentDisabled } from "~/localEnvironment";
 export { APP_DISPLAY_NAME, APP_VERSION, ECHO_TRADEMARK_NOTICE } from "~/branding";
 export { navigateHistory, useCanNavigateHistory } from "~/navigationHistory";
 export { useHandleNewThread } from "~/hooks/useHandleNewThread";
+export { useScratchProject } from "~/hooks/useScratchProject";
+export { useThreadActions } from "~/hooks/useThreadActions";
 export { useClientSettings } from "~/hooks/useSettings";
 export { useShownThreadRouteTarget } from "~/hooks/useShownThreadRouteTarget";
-export { useComposerDraftStore } from "~/composerDraftStore";
+export {
+  composerDraftHasUserContent,
+  useComposerDraftStore,
+  type ComposerThreadDraftState,
+  type DraftId,
+  type DraftSessionState,
+} from "~/composerDraftStore";
+export { discardComposerDraft } from "~/lib/discardComposerDraft";
+export { copyThreadReference } from "~/lib/copyThreadReference";
+export { openCommandPalette } from "~/commandPaletteBus";
+export {
+  draftTerminalLabel,
+  useDraftTerminalLabels,
+} from "~/components/sidebar/SidebarDraftBlock";
 export { ComposerHandleContext } from "~/composerHandleContext";
 export {
   BackgroundThreadContext,
@@ -24,7 +40,7 @@ export {
   getAppModalReturnThreadTarget,
   isAppModalPage,
 } from "~/components/sidebar/mainAppLocation";
-export { resolveThreadRouteTarget } from "~/threadRoutes";
+export { buildThreadRouteParams, resolveThreadRouteTarget } from "~/threadRoutes";
 export { T3Wordmark } from "~/components/T3Wordmark";
 export { default as ChatView } from "~/components/ChatView";
 export { default as ChatMarkdown } from "~/components/ChatMarkdown";
@@ -284,14 +300,28 @@ export {
 export {
   useProjects as useT3Projects,
   useQuietThreadShell,
+  useServerConfigs as useT3ServerConfigs,
   useThreadShells as useT3ThreadShells,
 } from "~/state/entities";
 export {
   type EnvironmentPresentation,
+  readEnvironment,
+  readPrimaryEnvironmentId,
   useEnvironmentProviders,
   useEnvironments,
   usePrimaryEnvironment,
+  usePrimaryEnvironmentId,
 } from "~/state/environments";
+export { readPreparedConnection, usePreparedConnection } from "~/state/session";
+export { connectionAtomRuntime } from "~/connection/runtime";
+export { appAtomRegistry } from "~/rpc/atomRegistry";
+export { createRuntimeCommand, runAtomCommand } from "@t3tools/client-runtime/state/runtime";
+export { isScratchProject } from "@t3tools/client-runtime/state/projects";
+export { ManagedRelay } from "@t3tools/client-runtime/relay";
+export type {
+  PreparedConnection,
+  PreparedHttpAuthorization,
+} from "@t3tools/client-runtime/connection";
 export { EMPTY_SERVER_PROVIDERS } from "~/state/server";
 export { useAtomCommand } from "~/state/use-atom-command";
 export { environmentCatalog } from "~/connection/catalog";

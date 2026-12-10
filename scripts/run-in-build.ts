@@ -54,7 +54,7 @@ function main(): void {
     });
     execFileSync(
       vp,
-      ["test", "run", "--passWithNoTests", "src/updates/EchoGitHubUpdates.test.ts"],
+      ["test", "run", "--passWithNoTests", "src/updates/EchoGitHubUpdates.test.ts", "src/echo"],
       {
         cwd: Path.join(BUILD_DIR, "apps", "desktop"),
         stdio: "inherit",

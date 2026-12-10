@@ -1,5 +1,7 @@
+import * as NodeOS from "node:os";
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- pure path helper exported for direct unit testing.
 import * as NodePath from "node:path";
+import { isLocalLoopbackHost } from "@t3tools/shared/hostClassification";
 import { randomUuidV4 } from "@t3tools/provider-core/server/randomUuid";
 import {
   AuthAccessWriteScope,
@@ -391,6 +393,78 @@ function buildPendingRequestFromRecords(input: {
 }
 
 /**
+ * Validates and normalizes an HTTP(S) base URL (origin + optional path prefix without trailing slash).
+ * Rejects non-HTTP schemes (e.g. `echo://`, `javascript:`) and invalid URLs.
+ */
+export function normalizeHttpBaseUrl(raw: string | undefined | null): string | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return null;
+    }
+    const cleanPath = parsed.pathname.replace(/\/+$/u, "");
+    return cleanPath.length > 0 ? `${parsed.origin}${cleanPath}` : parsed.origin;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Resolves the reachable base URL used for Master device-enrolment pairing links:
+ * 1. Explicit `ECHO_PUBLIC_URL` when configured.
+ * 2. The incoming request's non-loopback HTTP(S) origin (e.g. Tailscale Serve / VPS domain / LAN IP).
+ * 3. Fallback to Master's local loopback URL.
+ */
+export function resolvePublicPairingBaseUrl(input: {
+  readonly configuredPublicUrl?: string | null | undefined;
+  readonly requestOrigin?: string | null | undefined;
+  readonly loopbackUrl: string;
+}): string {
+  const configured = normalizeHttpBaseUrl(input.configuredPublicUrl);
+  if (configured !== null) return configured;
+
+  const observed = normalizeHttpBaseUrl(input.requestOrigin);
+  if (observed !== null) {
+    try {
+      const host = new URL(observed).hostname;
+      if (!isLocalLoopbackHost(host)) {
+        return observed;
+      }
+    } catch {
+      // fall through to loopback
+    }
+  }
+
+  return input.loopbackUrl.replace(/\/+$/u, "");
+}
+
+const GENERIC_MASTER_LABELS = new Set(["local environment", "local", "windows", "master"]);
+
+export function resolveMasterDisplayName(input: {
+  readonly configuredName?: string | null | undefined;
+  readonly descriptorLabel?: string | null | undefined;
+  readonly hostname?: string | null | undefined;
+}): string {
+  const explicit = input.configuredName?.trim();
+  if (explicit) return explicit;
+
+  const descriptorLabel = input.descriptorLabel?.trim();
+  if (descriptorLabel && !GENERIC_MASTER_LABELS.has(descriptorLabel.toLowerCase())) {
+    return descriptorLabel;
+  }
+
+  const host = input.hostname?.trim();
+  if (host && host.toLowerCase() !== "localhost") {
+    return host;
+  }
+
+  return descriptorLabel || "Master";
+}
+
+/**
  * Sole adapter connecting `@echo/server` to the Master T3 Code server process (Spec 3.1, G14).
  * Implements `EchoHost` using T3's in-process services directly.
  */
@@ -419,6 +493,12 @@ export const makeEchoHostLive = Effect.gen(function* () {
   const configuredHome = yield* Config.option(Config.String("ECHO_HOME")).pipe(
     Effect.orElseSucceed(() => Option.none<string>()),
   );
+  const configuredPublicUrl = yield* Config.option(Config.String("ECHO_PUBLIC_URL")).pipe(
+    Effect.orElseSucceed(() => Option.none<string>()),
+  );
+  const configuredMasterName = yield* Config.option(Config.String("ECHO_MASTER_NAME")).pipe(
+    Effect.orElseSucceed(() => Option.none<string>()),
+  );
   const echoHome = Option.match(configuredHome, {
     onNone: () => path.join(config.stateDir, "echo"),
     onSome: (val) => (val.trim().length > 0 ? val.trim() : path.join(config.stateDir, "echo")),
@@ -426,6 +506,12 @@ export const makeEchoHostLive = Effect.gen(function* () {
   yield* fileSystem.makeDirectory(echoHome, { recursive: true }).pipe(Effect.ignore);
 
   const masterLoopbackUrl = `http://127.0.0.1:${config.port}`;
+  const masterPublicUrl = normalizeHttpBaseUrl(Option.getOrUndefined(configuredPublicUrl));
+  const masterName = resolveMasterDisplayName({
+    configuredName: Option.getOrUndefined(configuredMasterName),
+    descriptorLabel: descriptor.label,
+    hostname: NodeOS.hostname(),
+  });
   let cachedLoopbackToken: string | null = null;
   const newUuid = () => runPromise(randomUuidV4);
 
@@ -509,6 +595,8 @@ export const makeEchoHostLive = Effect.gen(function* () {
     echoHome,
     masterEnvironmentId,
     masterLoopbackUrl,
+    ...(masterPublicUrl ? { masterPublicUrl } : {}),
+    masterName,
     masterVersion,
 
     getMasterLoopbackToken: async () => {
@@ -577,8 +665,13 @@ export const makeEchoHostLive = Effect.gen(function* () {
           scopes: finalScopes,
         }),
       );
+      const pairingBaseUrl = resolvePublicPairingBaseUrl({
+        configuredPublicUrl: masterPublicUrl,
+        requestOrigin: input.publicBaseUrl,
+        loopbackUrl: masterLoopbackUrl,
+      });
       return {
-        pairingUrl: `${masterLoopbackUrl}/pair?token=${encodeURIComponent(issued.credential)}`,
+        pairingUrl: `${pairingBaseUrl}/pair?token=${encodeURIComponent(issued.credential)}`,
         sessionId: issued.id,
       };
     },

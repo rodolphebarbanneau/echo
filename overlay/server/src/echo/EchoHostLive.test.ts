@@ -6,8 +6,11 @@ import {
   LOCKED_ORCHESTRATOR_RUNTIME_MODE,
   enforceOrchestratorThreadRuntimeMode,
   isPathWithinRoot,
+  normalizeHttpBaseUrl,
   parseUnifiedDiff,
+  resolveMasterDisplayName,
   resolveModelSelectionFromProviders,
+  resolvePublicPairingBaseUrl,
   type ProviderCandidate,
 } from "./EchoHostLive.ts";
 
@@ -179,5 +182,54 @@ describe("EchoHostLive security & bridge helpers", () => {
         runtimeMode: "approval-required",
       },
     ]);
+  });
+
+  it("resolves non-loopback VPS/Tailscale pairing URLs and real master host names", () => {
+    expect(normalizeHttpBaseUrl("https://vps.example.com/")).toBe("https://vps.example.com");
+    expect(normalizeHttpBaseUrl("echo://app")).toBeNull();
+    expect(normalizeHttpBaseUrl("javascript:alert(1)")).toBeNull();
+
+    // Explicit ECHO_PUBLIC_URL always wins
+    expect(
+      resolvePublicPairingBaseUrl({
+        configuredPublicUrl: "https://echo.my-vps.ts.net/",
+        requestOrigin: "http://10.0.0.5:3773",
+        loopbackUrl: "http://127.0.0.1:3773",
+      }),
+    ).toBe("https://echo.my-vps.ts.net");
+
+    // Otherwise non-loopback incoming request origin is used instead of 127.0.0.1
+    expect(
+      resolvePublicPairingBaseUrl({
+        configuredPublicUrl: null,
+        requestOrigin: "https://vps.tailnet.ts.net",
+        loopbackUrl: "http://127.0.0.1:3773",
+      }),
+    ).toBe("https://vps.tailnet.ts.net");
+
+    // Loopback or desktop-scheme origins fall back cleanly to loopbackUrl
+    expect(
+      resolvePublicPairingBaseUrl({
+        configuredPublicUrl: null,
+        requestOrigin: "http://127.0.0.1:3773",
+        loopbackUrl: "http://127.0.0.1:3773",
+      }),
+    ).toBe("http://127.0.0.1:3773");
+
+    expect(
+      resolveMasterDisplayName({
+        configuredName: "Production VPS",
+        descriptorLabel: "Local environment",
+        hostname: "ubuntu-s-1",
+      }),
+    ).toBe("Production VPS");
+
+    expect(
+      resolveMasterDisplayName({
+        configuredName: null,
+        descriptorLabel: "Local environment",
+        hostname: "eu-vps-01",
+      }),
+    ).toBe("eu-vps-01");
   });
 });

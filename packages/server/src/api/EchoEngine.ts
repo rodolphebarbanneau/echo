@@ -2034,6 +2034,7 @@ export class EchoEngine {
           actor,
           label: requireRpcString(payload, "label"),
           callerScopes: user.scopes,
+          ...(user.requestOrigin ? { publicBaseUrl: user.requestOrigin } : {}),
         });
 
       case ECHO_RPC_METHODS.fleetRevokeDevice: {

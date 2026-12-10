@@ -215,6 +215,7 @@ function isEchoExclusiveDir(targetRel: string): boolean {
   const norm = targetRel.replace(/\\/g, "/");
   return (
     norm.startsWith("packages/echo-") ||
+    norm === "apps/desktop/src/echo" ||
     norm === "apps/server/src/echo" ||
     norm === "apps/web/src/echo"
   );

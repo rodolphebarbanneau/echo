@@ -22,15 +22,19 @@ import {
   ChevronDownIcon,
   ChevronRightIcon,
   CopyIcon,
+  CrownIcon,
   HelpCircleIcon,
   PlusIcon,
   QrCodeIcon,
+  RefreshCwIcon,
+  ServerIcon,
   ShieldOffIcon,
   Trash2Icon,
 } from "lucide-react";
 import { useId, useState } from "react";
 import { ProjectMonogram, formatShortDate, relativeTime } from "../components/EchoBrand";
 import { useEcho } from "../EchoProvider";
+import type { EchoLocalRole, EchoMasterProbeInfo } from "../stores/echoMasterStore";
 import {
   AddEnvironmentDialog,
   Alert,
@@ -63,16 +67,22 @@ import {
   Input,
   Label,
   LoadBalancingSettings,
-  LocalEnvironmentSetting,
   PullRequestRoutingSettings,
   QRCodeSvg,
   SavedBackendListRow,
+  Select,
+  SelectItem,
+  SelectPopup,
+  SelectTrigger,
+  SelectValue,
   SettingsGroup,
   SettingsPageContainer,
   SettingsRow,
   SettingsSection,
   Skeleton,
   Spinner,
+  Toggle,
+  ToggleGroup,
   cn,
   connectionPhaseDotClassName,
   environmentCatalog,
@@ -128,13 +138,192 @@ function makeUniqueDeviceLabel(rawLabel: string, existingDevices: ReadonlyArray<
   return `${base} (${suffix})`;
 }
 
+const AUTO_MASTER_VALUE = "__auto__";
+
+const LOCAL_ROLE_COPY: Record<
+  EchoLocalRole,
+  {
+    readonly label: string;
+    readonly description: string;
+    readonly confirmTitle: string;
+    readonly confirmBody: string;
+    readonly confirmCta: string;
+  }
+> = {
+  master: {
+    label: "Master",
+    description:
+      "Runs Echo Master (orchestration, projects, goals, rules) and local agents on this computer.",
+    confirmTitle: "Run Echo Master on this computer?",
+    confirmBody:
+      "Echo will restart and run Echo Master along with your local server on this computer.",
+    confirmCta: "Restart as Master",
+  },
+  worker: {
+    label: "Worker",
+    description:
+      "Runs local agents and repositories on this computer without booting a local Echo Master, so a remote VPS can own Echo Master.",
+    confirmTitle: "Switch this computer to Worker mode?",
+    confirmBody:
+      "Echo will restart with the local Echo Master disabled (ECHO_ENABLED=0). Your local repositories and agents stay available here while your remote server owns Echo Master.",
+    confirmCta: "Restart as Worker",
+  },
+  off: {
+    label: "Client only",
+    description:
+      "Runs no server on this computer. Echo Desktop acts purely as a client connected to your remote server(s).",
+    confirmTitle: "Switch to Client-only mode?",
+    confirmBody:
+      "Echo will restart without running a server on this computer. Any local agents and terminals running here will stop. Your remote servers and history are unaffected.",
+    confirmCta: "Restart as Client only",
+  },
+};
+
+function probeStatusLabel(probe: EchoMasterProbeInfo | undefined): string {
+  switch (probe?.status) {
+    case "master":
+      return "Echo Master ready";
+    case "worker_only":
+      return "Worker only (no Echo)";
+    case "checking":
+      return "Checking…";
+    case "auth_error":
+      return "Auth required";
+    case "offline":
+      return "Offline";
+    default:
+      return "Not checked";
+  }
+}
+
+function LocalMachineRoleSetting({
+  currentRole,
+  pendingRole,
+  onRequestRoleChange,
+  onCancelPendingRole,
+}: {
+  readonly currentRole: EchoLocalRole;
+  readonly pendingRole: EchoLocalRole | null;
+  readonly onRequestRoleChange: (role: EchoLocalRole) => void;
+  readonly onCancelPendingRole: () => void;
+}) {
+  const [isUpdating, setIsUpdating] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const desktopBridge = typeof window !== "undefined" ? window.desktopBridge : undefined;
+  const canSetRole = Boolean(
+    desktopBridge?.setEchoLocalRole || desktopBridge?.setLocalEnvironmentEnabled,
+  );
+  if (!canSetRole) return null;
+
+  const currentMeta = LOCAL_ROLE_COPY[currentRole];
+  const pendingMeta = pendingRole ? LOCAL_ROLE_COPY[pendingRole] : null;
+
+  const applyRoleChange = async () => {
+    if (!pendingRole || isUpdating) return;
+    setIsUpdating(true);
+    setError(null);
+    try {
+      if (desktopBridge?.setEchoLocalRole) {
+        await desktopBridge.setEchoLocalRole(pendingRole);
+      } else if (desktopBridge?.setLocalEnvironmentEnabled) {
+        await desktopBridge.setLocalEnvironmentEnabled(pendingRole !== "off");
+      }
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "Could not update local machine role.");
+      setIsUpdating(false);
+    }
+  };
+
+  return (
+    <>
+      <SettingsRow
+        title="Local server role"
+        description={currentMeta.description}
+        control={
+          <ToggleGroup
+            value={[currentRole]}
+            onValueChange={(next) => {
+              const chosen = next[0] as EchoLocalRole | undefined;
+              if (!chosen || chosen === currentRole) return;
+              setError(null);
+              onRequestRoleChange(chosen);
+            }}
+            variant="outline"
+            size="sm"
+          >
+            <Toggle value="master" disabled={isUpdating}>
+              Master
+            </Toggle>
+            <Toggle value="worker" disabled={isUpdating}>
+              Worker
+            </Toggle>
+            <Toggle value="off" disabled={isUpdating}>
+              Client only
+            </Toggle>
+          </ToggleGroup>
+        }
+      />
+
+      <AlertDialog
+        open={pendingRole !== null}
+        onOpenChange={(open) => {
+          if (isUpdating) return;
+          if (!open) {
+            setError(null);
+            onCancelPendingRole();
+          }
+        }}
+      >
+        <AlertDialogPopup>
+          <AlertDialogHeader>
+            <AlertDialogTitle>{pendingMeta?.confirmTitle}</AlertDialogTitle>
+            <AlertDialogDescription>{pendingMeta?.confirmBody}</AlertDialogDescription>
+          </AlertDialogHeader>
+          {error ? <p className="px-6 pb-4 text-sm text-destructive">{error}</p> : null}
+          <AlertDialogFooter>
+            <AlertDialogClose disabled={isUpdating} render={<Button variant="outline" />}>
+              Cancel
+            </AlertDialogClose>
+            <Button
+              variant={pendingRole === "off" ? "destructive" : "default"}
+              disabled={isUpdating}
+              onClick={() => void applyRoleChange()}
+            >
+              {isUpdating ? (
+                <>
+                  <Spinner size="sm" />
+                  <span>Restarting…</span>
+                </>
+              ) : (
+                pendingMeta?.confirmCta
+              )}
+            </Button>
+          </AlertDialogFooter>
+        </AlertDialogPopup>
+      </AlertDialog>
+    </>
+  );
+}
+
 /**
  * Unified T3-native Settings → Environments page (`/settings/connections`).
- * Lists Master, Echo worker servers, and any browser-only saved T3 environments in one
- * `<SettingsPageContainer>` with zero flowchart clutter.
+ * Lets the user choose which machine owns Echo Master (local vs remote VPS), configure this
+ * desktop's local role (Master / Worker / Client only), and manage connected servers & workers.
  */
 export function EchoEnvironmentsSettings() {
-  const { state, mutate } = useEcho();
+  const {
+    state,
+    mutate,
+    activeMasterEnvironmentId,
+    activeMasterLabel,
+    activeMasterIsRemote,
+    preferredMasterEnvironmentId,
+    setPreferredMasterEnvironmentId,
+    masterProbes,
+    localRole,
+    refreshMasterProbes,
+    retryConnection,
+  } = useEcho();
   const t3Threads = useT3ThreadShells();
   const searchableSetting = useSearchableSetting();
   const { environments: t3Environments } = useEnvironments();
@@ -151,6 +340,8 @@ export function EchoEnvironmentsSettings() {
   const [addWorkerError, setAddWorkerError] = useState<string | null>(null);
   const [pairingHelpOpen, setPairingHelpOpen] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [probingMasters, setProbingMasters] = useState(false);
+  const [pendingLocalRole, setPendingLocalRole] = useState<EchoLocalRole | null>(null);
   const [removeWorkerTarget, setRemoveWorkerTarget] = useState<FleetEnvironment | null>(null);
 
   const [addBackendDialogOpen, setAddBackendDialogOpen] = useState(false);
@@ -176,8 +367,12 @@ export function EchoEnvironmentsSettings() {
   const listedEnvironments = savedEnvironments.filter(
     (environment) => !isDesktopLocalConnectionTarget(environment.entry.target),
   );
-  const fleetEnvIds = new Set<string>(fleetEnvironments.map((e) => e.environmentId));
+  const workerEnvIds = new Set<string>(workerEnvs.map((e) => e.environmentId));
   const extraSavedEnvironments = listedEnvironments.filter(
+    (environment) => !workerEnvIds.has(environment.environmentId),
+  );
+  const fleetEnvIds = new Set<string>(fleetEnvironments.map((e) => e.environmentId));
+  const nonFleetSavedEnvironments = extraSavedEnvironments.filter(
     (environment) => !fleetEnvIds.has(environment.environmentId),
   );
 
@@ -186,10 +381,10 @@ export function EchoEnvironmentsSettings() {
     ...savedEnvironments.filter((environment) => environment.entry.enabled),
   ].filter((environment) => environment.connection.phase !== "unsupported");
 
-  const totalCount = fleetEnvironments.length + extraSavedEnvironments.length;
+  const totalCount = fleetEnvironments.length + nonFleetSavedEnvironments.length;
   const onlineCount =
     fleetEnvironments.filter((e) => e.status === "connected").length +
-    extraSavedEnvironments.filter((e) => e.connection.phase === "connected").length;
+    nonFleetSavedEnvironments.filter((e) => e.connection.phase === "connected").length;
 
   // Count only active, non-deleted, non-archived, non-orchestrator work threads per environment
   const orchestratorThreadIds = new Set<ThreadId>();
@@ -303,6 +498,10 @@ export function EchoEnvironmentsSettings() {
         title: "Could not remove environment",
         description: message,
       });
+      return;
+    }
+    if (preferredMasterEnvironmentId === environment.environmentId) {
+      setPreferredMasterEnvironmentId(null);
     }
   };
 
@@ -355,65 +554,316 @@ export function EchoEnvironmentsSettings() {
     }
   };
 
-  const masterLabel = primaryEnvironment?.label ?? masterEnv?.name ?? "This machine";
+  const activeMasterT3Env = activeMasterEnvironmentId
+    ? (t3Environments.find((e) => e.environmentId === activeMasterEnvironmentId) ?? null)
+    : null;
+  const masterLabel =
+    activeMasterT3Env?.label ??
+    (activeMasterLabel !== "No Echo Master" ? activeMasterLabel : null) ??
+    masterEnv?.name ??
+    "No Echo Master";
   const masterVersion = formatVersion(
-    masterEnv?.t3Version ?? primaryEnvironment?.serverConfig?.environment.serverVersion ?? null,
+    masterEnv?.t3Version ?? activeMasterT3Env?.serverConfig?.environment.serverVersion ?? null,
   );
-  const masterStatusMeta = masterEnv
-    ? envStatusMeta(masterEnv.status)
-    : primaryEnvironment
-      ? {
-          label:
-            primaryEnvironment.connection.phase === "connected"
-              ? "Connected"
-              : primaryEnvironment.connection.phase === "connecting" ||
-                  primaryEnvironment.connection.phase === "reconnecting"
-                ? "Connecting"
-                : "Offline",
-          dotClass: connectionPhaseDotClassName(primaryEnvironment.connection.phase),
-          pingClass:
-            primaryEnvironment.connection.phase === "connecting" ||
-            primaryEnvironment.connection.phase === "reconnecting"
-              ? "bg-warning/60 duration-2000"
-              : null,
-        }
-      : {
-          label: isOffline ? "Offline" : "Connecting",
-          dotClass: isOffline ? "bg-muted-foreground/40" : "bg-warning",
-          pingClass: isOffline ? null : "bg-warning/60 duration-2000",
-        };
+  const masterStatusMeta =
+    state.status === "connected" && masterEnv
+      ? envStatusMeta(masterEnv.status)
+      : state.status === "connecting"
+        ? {
+            label: "Connecting",
+            dotClass: "bg-warning",
+            pingClass: "bg-warning/60 duration-2000",
+          }
+        : activeMasterT3Env
+          ? {
+              label:
+                state.status === "unavailable"
+                  ? "Echo unavailable"
+                  : activeMasterT3Env.connection.phase === "connected"
+                    ? "Connected"
+                    : activeMasterT3Env.connection.phase === "connecting" ||
+                        activeMasterT3Env.connection.phase === "reconnecting"
+                      ? "Connecting"
+                      : "Offline",
+              dotClass:
+                state.status === "unavailable"
+                  ? "bg-destructive"
+                  : connectionPhaseDotClassName(activeMasterT3Env.connection.phase),
+              pingClass:
+                state.status !== "unavailable" &&
+                (activeMasterT3Env.connection.phase === "connecting" ||
+                  activeMasterT3Env.connection.phase === "reconnecting")
+                  ? "bg-warning/60 duration-2000"
+                  : null,
+            }
+          : {
+              label: isOffline ? "Offline" : "Connecting",
+              dotClass: isOffline ? "bg-muted-foreground/40" : "bg-warning",
+              pingClass: isOffline ? null : "bg-warning/60 duration-2000",
+            };
   const masterWorkCount = masterEnv ? (threadCountByEnv.get(masterEnv.environmentId) ?? 0) : 0;
+  const masterEndpointDisplay =
+    activeMasterT3Env?.displayUrl ??
+    (masterEnv?.endpointUrl && !masterEnv.endpointUrl.includes("127.0.0.1")
+      ? masterEnv.endpointUrl
+      : null);
   const masterSubtitleParts = [
-    "Master",
+    activeMasterIsRemote ? "Remote Master" : "Local Master",
     masterStatusMeta.label,
+    masterEndpointDisplay,
     masterVersion,
     masterEnv?.lastSeenAt ? `Seen ${relativeTime(masterEnv.lastSeenAt)}` : null,
-    "Orchestration",
     masterWorkCount > 0
       ? `${masterWorkCount} active ${masterWorkCount === 1 ? "thread" : "threads"}`
       : null,
   ].filter((part): part is string => part !== null);
 
+  const masterSelectValue = preferredMasterEnvironmentId ?? AUTO_MASTER_VALUE;
+  const selectableMasterEnvs = t3Environments.filter(
+    (env) => !isDesktopLocalConnectionTarget(env.entry.target),
+  );
+  const hasExplicitMissingMaster =
+    preferredMasterEnvironmentId !== null &&
+    !selectableMasterEnvs.some((e) => e.environmentId === preferredMasterEnvironmentId);
+
+  const handleRefreshProbes = async () => {
+    if (probingMasters) return;
+    setProbingMasters(true);
+    try {
+      await refreshMasterProbes();
+    } finally {
+      setProbingMasters(false);
+    }
+  };
+
+  const handleSelectMaster = (nextValue: string | null) => {
+    if (!nextValue) return;
+    if (nextValue === AUTO_MASTER_VALUE) {
+      setPreferredMasterEnvironmentId(null);
+      toastManager.add({
+        title: "Echo Master set to Auto",
+        description: "Uses local Master when enabled, or automatically connects to a remote Master.",
+      });
+      return;
+    }
+    const targetEnvId = nextValue as EnvironmentId;
+    const match = selectableMasterEnvs.find((e) => e.environmentId === targetEnvId);
+    setPreferredMasterEnvironmentId(targetEnvId);
+    toastManager.add({
+      title: `Echo Master switched to ${match?.label ?? targetEnvId}`,
+      type: "success",
+    });
+  };
+
   const sectionDescription =
     isConnecting && totalCount === 0
-      ? "Syncing environments… · Master orchestrates Echo across your machines."
-      : isOffline && totalCount === 0
-        ? "Echo Master is offline · Retrying connection automatically."
-        : `${onlineCount}/${totalCount} online · Master orchestrates Echo across your machines. Add stock T3 Code workers or direct server connections.`;
+      ? "Syncing servers… Connect remote VPS / Tailscale / SSH machines or register workers under your Echo Master."
+      : `${onlineCount}/${totalCount} online · Connect remote servers to this app or register workers so Echo Master can orchestrate across machines.`;
 
   const remoteEnvironmentsSearch = searchableSetting("remote-environments");
 
   return (
     <SettingsPageContainer>
+      {/* 1. Echo Master selection — first-class choice between local computer and any remote VPS */}
+      <SettingsSection
+        id="echo-master"
+        title="Echo Master"
+        description="Choose which server owns Echo's orchestrator, projects, goals, rules, and actions. Host Master on an always-on VPS or run it locally."
+        headerAction={
+          <div className="flex items-center gap-1.5">
+            <Button
+              size="xs"
+              variant="outline"
+              disabled={probingMasters}
+              onClick={() => void handleRefreshProbes()}
+            >
+              <RefreshCwIcon className={cn("size-3", probingMasters && "animate-spin")} />
+              <span>Check servers</span>
+            </Button>
+            <Button
+              size="xs"
+              variant="outline"
+              onClick={() => {
+                setRouteTarget(null);
+                setSavedBackendError(null);
+                setAddBackendDialogOpen(true);
+              }}
+            >
+              <ServerIcon className="size-3" />
+              <span>Connect remote server</span>
+            </Button>
+          </div>
+        }
+      >
+        <SettingsRow
+          title="Master server"
+          description="Pick Auto or pin a specific remote server (such as your VPS) to own Echo Master."
+          control={
+            <Select value={masterSelectValue} onValueChange={handleSelectMaster}>
+              <SelectTrigger
+                aria-label="Echo Master server"
+                size="sm"
+                className="w-full sm:w-64"
+              >
+                <SelectValue>
+                  {(val: string) => {
+                    if (val === AUTO_MASTER_VALUE) {
+                      return activeMasterEnvironmentId
+                        ? `Auto (${masterLabel})`
+                        : "Auto";
+                    }
+                    const match = selectableMasterEnvs.find((e) => e.environmentId === val);
+                    return match?.label ?? val;
+                  }}
+                </SelectValue>
+              </SelectTrigger>
+              <SelectPopup align="end">
+                <SelectItem value={AUTO_MASTER_VALUE}>
+                  Auto (local if Master, else remote VPS)
+                </SelectItem>
+                {selectableMasterEnvs.map((env) => {
+                  const isPrimaryEnv = env.entry.target._tag === "PrimaryConnectionTarget";
+                  const probe = masterProbes.get(env.environmentId);
+                  const statusNote =
+                    isPrimaryEnv && localRole === "worker"
+                      ? "Worker mode"
+                      : probeStatusLabel(probe);
+                  return (
+                    <SelectItem key={env.environmentId} value={env.environmentId}>
+                      {env.label} · {isPrimaryEnv ? "This computer" : "Remote"} ({statusNote})
+                    </SelectItem>
+                  );
+                })}
+                {hasExplicitMissingMaster && preferredMasterEnvironmentId ? (
+                  <SelectItem value={preferredMasterEnvironmentId}>
+                    {preferredMasterEnvironmentId} (disconnected)
+                  </SelectItem>
+                ) : null}
+              </SelectPopup>
+            </Select>
+          }
+        />
+
+        {activeMasterEnvironmentId ? (
+          <EnvironmentRow
+            kind={resolveEnvironmentMachineKind(activeMasterT3Env?.serverConfig ?? null)}
+            label={masterLabel}
+            subtitle={<span className="tabular-nums">{masterSubtitleParts.join(" · ")}</span>}
+            below={
+              <div className="mt-2 space-y-2">
+                {isOffline ? (
+                  <Alert variant="warning" size="compact">
+                    <AlertTriangleIcon className="size-3.5" />
+                    <AlertDescription className="flex flex-wrap items-center justify-between gap-2">
+                      <span>
+                        {state.error ||
+                          `Unable to reach Echo Master on ${masterLabel}. Make sure Echo is running there without ECHO_ENABLED=0.`}
+                      </span>
+                      <Button
+                        size="xs"
+                        variant="outline"
+                        onClick={() => void retryConnection()}
+                      >
+                        Retry
+                      </Button>
+                    </AlertDescription>
+                  </Alert>
+                ) : null}
+                {isElectron && activeMasterIsRemote && localRole === "master" ? (
+                  <Alert variant="info" size="compact">
+                    <ServerIcon className="size-3.5" />
+                    <AlertDescription className="flex flex-wrap items-center justify-between gap-2">
+                      <span>
+                        This computer is also running a local Echo Master. Switch it to Worker mode
+                        so only {masterLabel} orchestrates.
+                      </span>
+                      <Button
+                        size="xs"
+                        variant="outline"
+                        onClick={() => setPendingLocalRole("worker")}
+                      >
+                        Switch this computer to Worker
+                      </Button>
+                    </AlertDescription>
+                  </Alert>
+                ) : null}
+                {masterEnv?.versionWarning ? (
+                  <Alert variant="warning" size="compact">
+                    <AlertTriangleIcon className="size-3.5" />
+                    <AlertDescription>{masterEnv.versionWarning}</AlertDescription>
+                  </Alert>
+                ) : null}
+              </div>
+            }
+          >
+            <Badge variant="secondary" size="sm">
+              <CrownIcon className="mr-1 size-3" />
+              {activeMasterIsRemote ? "Remote Master" : "Master"}
+            </Badge>
+            <ConnectionStatusDot
+              tooltipText={`${masterLabel} · ${masterStatusMeta.label}`}
+              dotClassName={masterStatusMeta.dotClass}
+              pingClassName={masterStatusMeta.pingClass}
+            />
+          </EnvironmentRow>
+        ) : (
+          <div className="px-3 py-3 sm:px-4">
+            <Alert variant="warning" size="compact">
+              <AlertTriangleIcon className="size-4" />
+              <AlertTitle>No Echo Master connected</AlertTitle>
+              <AlertDescription className="space-y-2">
+                <p>
+                  {state.error ||
+                    "Connect a remote server running Echo Master (e.g. your VPS), or switch this computer back to Master mode below."}
+                </p>
+                <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                  <Button
+                    size="xs"
+                    onClick={() => {
+                      setRouteTarget(null);
+                      setSavedBackendError(null);
+                      setAddBackendDialogOpen(true);
+                    }}
+                  >
+                    <ServerIcon className="size-3" />
+                    <span>Connect remote Master</span>
+                  </Button>
+                  {isElectron && desktopBridge ? (
+                    <Button
+                      size="xs"
+                      variant="outline"
+                      onClick={() => setPendingLocalRole("master")}
+                    >
+                      Run Master on this computer
+                    </Button>
+                  ) : null}
+                </div>
+              </AlertDescription>
+            </Alert>
+          </div>
+        )}
+      </SettingsSection>
+
+      {/* 2. This computer role (Electron Desktop only: Master vs Worker vs Client only) */}
       {isElectron && desktopBridge ? (
-        <SettingsSection id="this-app" title="This app">
-          <LocalEnvironmentSetting />
+        <SettingsSection
+          id="this-app"
+          title="This computer"
+          description="Control whether this desktop app runs Echo Master locally, runs local agents only as a Worker, or connects purely as a thin client."
+        >
+          <LocalMachineRoleSetting
+            currentRole={localRole}
+            pendingRole={pendingLocalRole}
+            onRequestRoleChange={setPendingLocalRole}
+            onCancelPendingRole={() => setPendingLocalRole(null)}
+          />
         </SettingsSection>
       ) : null}
 
+      {/* 3. Connected servers & Echo workers */}
       <SettingsSection
         id={remoteEnvironmentsSearch.id}
-        title={remoteEnvironmentsSearch.title}
+        title="Connected servers & workers"
         description={sectionDescription}
         headerAction={
           <div className="flex items-center gap-1.5">
@@ -439,50 +889,21 @@ export function EchoEnvironmentsSettings() {
           </div>
         }
       >
-        {isConnecting && fleetEnvironments.length === 0 && extraSavedEnvironments.length === 0 ? (
+        {isConnecting && workerEnvs.length === 0 && extraSavedEnvironments.length === 0 ? (
           <div className="space-y-2.5 px-3 py-3 sm:px-4">
             <Skeleton shape="block" className="h-4 w-44" />
             <Skeleton shape="block" className="h-3.5 w-72" />
           </div>
-        ) : isOffline && fleetEnvironments.length === 0 && extraSavedEnvironments.length === 0 ? (
-          <div className="px-3 py-3 sm:px-4">
-            <Alert variant="warning" size="compact">
-              <AlertTriangleIcon className="size-4" />
-              <AlertTitle>Echo Master is offline</AlertTitle>
-              <AlertDescription>
-                {state.error || "Unable to reach the Echo control plane. Retrying automatically."}
-              </AlertDescription>
-            </Alert>
+        ) : workerEnvs.length === 0 && extraSavedEnvironments.length === 0 ? (
+          <div className="px-4 py-3 text-sm text-muted-foreground">
+            No additional remote servers or workers connected yet. Use{" "}
+            <strong className="font-medium text-foreground">Add environment</strong> to connect to a
+            remote VPS over HTTPS, Tailscale, or SSH, or{" "}
+            <strong className="font-medium text-foreground">Add worker</strong> to enrol a worker
+            under your active Echo Master.
           </div>
         ) : (
           <>
-            {masterEnv || primaryEnvironment ? (
-              <EnvironmentRow
-                kind={resolveEnvironmentMachineKind(primaryEnvironment?.serverConfig ?? null)}
-                label={masterLabel}
-                subtitle={<span className="tabular-nums">{masterSubtitleParts.join(" · ")}</span>}
-                below={
-                  masterEnv?.versionWarning ? (
-                    <div className="mt-2">
-                      <Alert variant="warning" size="compact">
-                        <AlertTriangleIcon className="size-3.5" />
-                        <AlertDescription>{masterEnv.versionWarning}</AlertDescription>
-                      </Alert>
-                    </div>
-                  ) : null
-                }
-              >
-                <Badge variant="secondary" size="sm">
-                  Master
-                </Badge>
-                <ConnectionStatusDot
-                  tooltipText={`${masterLabel} · ${masterStatusMeta.label}`}
-                  dotClassName={masterStatusMeta.dotClass}
-                  pingClassName={masterStatusMeta.pingClass}
-                />
-              </EnvironmentRow>
-            ) : null}
-
             {workerEnvs.map((worker) => {
               const statusMeta = envStatusMeta(worker.status);
               const versionText = formatVersion(worker.t3Version);
@@ -531,6 +952,9 @@ export function EchoEnvironmentsSettings() {
                     ) : null
                   }
                 >
+                  <Badge variant="outline" size="sm">
+                    Worker
+                  </Badge>
                   <ConnectionStatusDot
                     tooltipText={`${worker.name} · ${statusMeta.label}`}
                     dotClassName={statusMeta.dotClass}
@@ -549,16 +973,40 @@ export function EchoEnvironmentsSettings() {
               );
             })}
 
-            {extraSavedEnvironments.map((environment) => (
-              <SavedBackendListRow
-                key={environment.environmentId}
-                environment={environment}
-                removingEnvironmentId={removingSavedEnvironmentId}
-                onSetEnabled={handleSetSavedBackendEnabled}
-                onRemove={handleRemoveSavedBackend}
-                onAddRoute={openAddRoute}
-              />
-            ))}
+            {extraSavedEnvironments.map((environment) => {
+              const probe = masterProbes.get(environment.environmentId);
+              const isCurrentMaster = environment.environmentId === activeMasterEnvironmentId;
+              const canPromoteToMaster = !isCurrentMaster && probe?.status === "master";
+              return (
+                <div key={environment.environmentId} className="space-y-1">
+                  <SavedBackendListRow
+                    environment={environment}
+                    removingEnvironmentId={removingSavedEnvironmentId}
+                    onSetEnabled={handleSetSavedBackendEnabled}
+                    onRemove={handleRemoveSavedBackend}
+                    onAddRoute={openAddRoute}
+                  />
+                  {isCurrentMaster ? (
+                    <div className="flex items-center gap-1.5 px-4 pb-2 text-xs text-muted-foreground">
+                      <CrownIcon className="size-3 text-foreground" />
+                      <span>Currently serving as your active Echo Master.</span>
+                    </div>
+                  ) : canPromoteToMaster ? (
+                    <div className="flex items-center justify-between gap-2 px-4 pb-2 text-xs text-muted-foreground">
+                      <span>Echo Master detected on {environment.label}.</span>
+                      <Button
+                        size="xs"
+                        variant="outline"
+                        onClick={() => handleSelectMaster(environment.environmentId)}
+                      >
+                        <CrownIcon className="size-3" />
+                        <span>Use as Echo Master</span>
+                      </Button>
+                    </div>
+                  ) : null}
+                </div>
+              );
+            })}
           </>
         )}
       </SettingsSection>

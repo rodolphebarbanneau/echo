@@ -8,6 +8,11 @@ Type=simple
 WorkingDirectory=/opt/echo/.build/t3code
 Environment=NODE_ENV=production
 Environment=ECHO_HOME=/var/lib/echo
+# Set ECHO_PUBLIC_URL to your reachable HTTPS/Tailscale/VPS URL so device enrolment links work remotely.
+# Environment=ECHO_PUBLIC_URL=https://echo.your-tailnet.ts.net
+# Optional human-friendly label shown in Echo Desktop & Environments settings:
+# Environment=ECHO_MASTER_NAME=VPS Master
+# Set --host 0.0.0.0 to accept remote connections directly, or keep 127.0.0.1 behind Tailscale Serve / reverse proxy.
 ExecStart=/usr/local/bin/vp run --filter t3 start -- --host 127.0.0.1 --port 3773 --base-dir /var/lib/echo/t3 --no-browser
 Restart=on-failure
 RestartSec=5

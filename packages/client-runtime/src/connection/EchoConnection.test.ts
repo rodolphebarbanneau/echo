@@ -493,4 +493,52 @@ describe("EchoConnection lifecycle, /pair 401 retry & SSE transport", () => {
     expect(received[0]).toMatchObject({ type: "delta", revision: 4 });
     unsubscribe();
   });
+
+  it("passes per-request method and URL context to getAuthHeaders (DPoP) and reports 404 worker mode clearly", async () => {
+    const authContexts: Array<{ readonly method: string; readonly url: string }> = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string) => {
+        if (input.includes("worker.ts.net")) {
+          return {
+            ok: false,
+            status: 404,
+            statusText: "Not Found",
+            text: async () => "Not Found",
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ ok: true, result: makeHello(9) }),
+        };
+      }),
+    );
+
+    const vpsTransport = createHttpEchoTransport({
+      getBaseUrl: () => "https://vps.ts.net/",
+      getCredentials: () => "omit",
+      getAuthHeaders: async (ctx) => {
+        authContexts.push(ctx);
+        return {
+          authorization: "DPoP access-tok",
+          dpop: `proof:${ctx.method}:${ctx.url}`,
+        };
+      },
+    });
+
+    const hello = await vpsTransport.call<EchoHello>("echo.hello", {});
+    expect(hello.revision).toBe(9);
+    expect(authContexts).toEqual([
+      { method: "POST", url: "https://vps.ts.net/api/echo/rpc" },
+    ]);
+
+    const workerTransport = createHttpEchoTransport({
+      getBaseUrl: () => "https://worker.ts.net",
+      credentials: "omit",
+    });
+    await expect(workerTransport.call<EchoHello>("echo.hello", {})).rejects.toThrow(
+      /Worker mode/i,
+    );
+  });
 });

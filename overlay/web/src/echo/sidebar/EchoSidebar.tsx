@@ -1,4 +1,3 @@
-import { selectProjectMembers } from "@echo/client-runtime/state/projects";
 import { managedThreadKey } from "@echo/client-runtime/sync";
 import {
   ECHO_RPC_METHODS,
@@ -6,11 +5,13 @@ import {
   type EchoProject,
   type EnvironmentId,
   type IsoDateTime,
+  type ThreadId,
 } from "@echo/contracts";
-import { useNavigate, useRouter } from "@tanstack/react-router";
+import { useNavigate } from "@tanstack/react-router";
 import {
   AlarmClockIcon,
   AlertCircleIcon,
+  ArchiveIcon,
   ArrowLeftIcon,
   ArrowRightIcon,
   CheckCircle2Icon,
@@ -24,6 +25,7 @@ import {
   InboxIcon,
   ListFilterIcon,
   MessageSquareIcon,
+  MoreHorizontalIcon,
   PlusIcon,
   RefreshCwIcon,
   RotateCcwIcon,
@@ -33,6 +35,7 @@ import {
   SparklesIcon,
   SquarePenIcon,
   TargetIcon,
+  Trash2Icon,
   XIcon,
 } from "lucide-react";
 import { useEffect, useRef, useState, type ReactNode } from "react";
@@ -47,6 +50,7 @@ import {
   isPastDue,
   shortAge,
 } from "../components/EchoBrand";
+import { isT3ProjectScratch, useEchoNewThread } from "../hooks/useEchoNewThread";
 import { useShownWorkspacePathname } from "../routes/EchoRouteView";
 import { useSidebarScopeStore } from "../stores/sidebarScopeStore";
 import {
@@ -56,6 +60,7 @@ import {
   MenuCheckboxItem,
   MenuGroup,
   MenuGroupLabel,
+  MenuItem,
   MenuPopup,
   MenuRadioGroup,
   MenuRadioItem,
@@ -69,15 +74,23 @@ import {
   SidebarTrigger,
   Spinner,
   cn,
+  composerDraftHasUserContent,
+  discardComposerDraft,
+  draftTerminalLabel,
   isElectron,
   navigateHistory,
-  scopeProjectRef,
+  openCommandPalette,
+  scopeThreadRef,
   toastManager,
   useCanNavigateHistory,
-  useHandleNewThread,
+  useComposerDraftStore,
+  useDraftTerminalLabels,
   useSidebarMobile,
   useT3Projects,
   useT3ThreadShells,
+  useThreadActions,
+  type DraftId,
+  type DraftSessionState,
   type SidebarRouteReveal,
 } from "../t3";
 import {
@@ -87,11 +100,12 @@ import {
   filterProjectGoals,
   filterSnoozedActions,
   filterVisibleActions,
-  filterWorkT3Projects,
   findGoalForAction,
   formatSnoozeWake,
   hasRunningWake,
   isEchoHomePath,
+  isThreadSettled,
+  isThreadSnoozed,
   partitionHomeProjects,
   partitionSidebarThreads,
   resolveEffectiveEchoProjectId,
@@ -226,11 +240,14 @@ export function EchoSidebar({
   const { state, mutate } = useEcho();
   const { pathname: shownPathname, modalOpen } = useShownWorkspacePathname();
   const navigate = useNavigate();
-  const router = useRouter();
   const { isMobile, setOpenMobile } = useSidebarMobile();
   const t3Threads = useT3ThreadShells();
   const t3Projects = useT3Projects();
-  const { defaultProjectRef, handleNewThread } = useHandleNewThread();
+  const { startNewThread: launchEchoThread, scratchRootsByEnv } = useEchoNewThread();
+  const threadActions = useThreadActions();
+  const draftThreadsByThreadKey = useComposerDraftStore((s) => s.draftThreadsByThreadKey);
+  const draftsByThreadKey = useComposerDraftStore((s) => s.draftsByThreadKey);
+  const draftTerminalLabels = useDraftTerminalLabels();
   const canGoBack = useCanNavigateHistory("back");
   const canGoForward = useCanNavigateHistory("forward");
 
@@ -326,43 +343,56 @@ export function EchoSidebar({
     sortBy,
   );
 
-  const startNewThread = () => {
+  const startNewThread = (openPicker = false) => {
     closeMobile();
-    const workRepos = filterWorkT3Projects(state, t3Projects, t3Threads);
-    const liveRepoKeys = new Set(workRepos.map((p) => `${p.environmentId}:${p.id}`));
-    let targetRef =
-      defaultProjectRef &&
-      liveRepoKeys.has(`${defaultProjectRef.environmentId}:${defaultProjectRef.projectId}`)
-        ? defaultProjectRef
-        : null;
-
-    if (activeProjectId !== null) {
-      const members = selectProjectMembers(state, activeProjectId);
-      const primaryMember =
-        members.find((m) => liveRepoKeys.has(`${m.environmentId}:${m.t3ProjectId}`)) ?? null;
-      if (primaryMember) {
-        targetRef = scopeProjectRef(primaryMember.environmentId, primaryMember.t3ProjectId);
-      }
-    }
-
-    if (!targetRef) {
-      const firstRepo = workRepos[0] ?? null;
-      if (firstRepo) {
-        targetRef = scopeProjectRef(firstRepo.environmentId, firstRepo.id);
-      }
-    }
-
-    if (targetRef) {
-      void handleNewThread(targetRef);
-      return;
-    }
-
-    toastManager.add({
-      title: "Add a repository first",
-      description: "Add a folder in Settings → Projects to start a new thread.",
-    });
-    void router.navigate({ href: "/?draft=1" });
+    void launchEchoThread({ echoProjectId: activeProjectId, openPicker });
   };
+
+  // Visible unsent draft threads (active route draft OR drafts with user prompt/attachments/terminal)
+  const activeDraftIdFromRoute = (() => {
+    const match = /^\/draft\/([^/]+)\/?$/.exec(shownPathname);
+    return match?.[1] ? decodeURIComponent(match[1]) : null;
+  })();
+
+  const memberEchoProjectByRepoKey = new Map(
+    state.members.map((m) => [`${m.environmentId}:${m.t3ProjectId}`, m.echoProjectId] as const),
+  );
+
+  const visibleDrafts: ReadonlyArray<{
+    readonly draftId: DraftId;
+    readonly session: DraftSessionState;
+    readonly preview: string;
+    readonly isActive: boolean;
+  }> = Object.entries(draftThreadsByThreadKey)
+    .flatMap(([rawDraftId, session]) => {
+      if (session.promotedTo != null) return [];
+      const draftId = rawDraftId as DraftId;
+      const composer = draftsByThreadKey[rawDraftId];
+      const termLabel = draftTerminalLabel(session, draftTerminalLabels);
+      const isActive = activeDraftIdFromRoute === rawDraftId;
+      const hasContent =
+        (composer !== undefined && composerDraftHasUserContent(composer)) || termLabel !== null;
+      if (!isActive && !hasContent) return [];
+
+      const draftEchoProjectId =
+        memberEchoProjectByRepoKey.get(`${session.environmentId}:${session.projectId}`) ?? null;
+      if (activeProjectId !== null) {
+        if (!isActive && draftEchoProjectId !== activeProjectId) return [];
+      } else if (!isActive && draftEchoProjectId !== null) {
+        return [];
+      }
+
+      const promptLine = composer?.prompt.trim().split("\n", 1)[0] ?? "";
+      const preview = promptLine || termLabel || "New thread";
+      if (isSearching) {
+        const repo = t3ProjectByKey.get(`${session.environmentId}:${session.projectId}`);
+        const hay = `${preview} ${repo?.title ?? ""}`.toLowerCase();
+        if (!hay.includes(search.trim().toLowerCase())) return [];
+      }
+
+      return [{ draftId, session, preview, isActive }];
+    })
+    .sort((a, b) => b.session.createdAt.localeCompare(a.session.createdAt));
 
   const handleQuickSnooze = async (action: Action) => {
     if (mutatingActionId === action.id) return;
@@ -897,6 +927,77 @@ export function EchoSidebar({
     );
   };
 
+  const renderDraftCard = (draft: {
+    readonly draftId: DraftId;
+    readonly session: DraftSessionState;
+    readonly preview: string;
+    readonly isActive: boolean;
+  }) => {
+    const repo = t3ProjectByKey.get(`${draft.session.environmentId}:${draft.session.projectId}`) ?? null;
+    const isScratch = repo !== null && isT3ProjectScratch(repo, scratchRootsByEnv);
+
+    return (
+      <div key={`draft:${draft.draftId}`} className="group/card relative">
+        <button
+          type="button"
+          data-active={draft.isActive ? "true" : undefined}
+          onClick={() => {
+            closeMobile();
+            void navigate({
+              to: "/draft/$draftId",
+              params: { draftId: draft.draftId },
+            });
+          }}
+          className={cn(
+            "flex w-full cursor-pointer flex-col rounded-lg px-2.5 py-2 pr-8 text-left text-sidebar-foreground transition-colors focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring focus-visible:outline-none",
+            draft.isActive ? ACTIVE_CARD_CLASS : "hover:bg-sidebar-row-hover",
+          )}
+        >
+          <div className="flex h-5 items-center gap-1.5 text-xs text-sidebar-muted-foreground">
+            <SquarePenIcon className="size-3.5 shrink-0 text-(--sidebar-icon-color)" />
+            <span className="min-w-0 flex-1 truncate">
+              {repo && !isScratch ? repo.title : "No project"}
+            </span>
+            <span className="shrink-0 text-2xs font-medium text-sidebar-muted-foreground">
+              Draft
+            </span>
+          </div>
+          <div className="mt-0.5 truncate text-sm leading-5 font-medium text-sidebar-foreground">
+            {draft.preview}
+          </div>
+        </button>
+
+        <SharedTooltipTrigger
+          render={
+            <button
+              type="button"
+              aria-label="Discard draft"
+              onClick={(event) => {
+                event.stopPropagation();
+                discardComposerDraft(draft.draftId);
+                if (draft.isActive) {
+                  if (activeProjectId !== null) {
+                    void navigate({
+                      to: "/echo/projects/$projectId",
+                      params: { projectId: activeProjectId },
+                    });
+                  } else {
+                    void navigate({ to: "/echo" });
+                  }
+                }
+              }}
+              className="absolute top-2 right-1.5 z-10 inline-flex size-5 cursor-pointer items-center justify-center rounded text-sidebar-muted-foreground transition-colors hover:bg-sidebar-row-hover hover:text-sidebar-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring focus-visible:outline-none [@media(hover:hover)]:pointer-events-none [@media(hover:hover)]:opacity-0 [@media(hover:hover)]:group-hover/card:pointer-events-auto [@media(hover:hover)]:group-hover/card:opacity-100 [@media(hover:hover)]:group-focus-within/card:pointer-events-auto [@media(hover:hover)]:group-focus-within/card:opacity-100"
+            />
+          }
+          label="Discard draft"
+          side="bottom"
+        >
+          <XIcon className="size-3" />
+        </SharedTooltipTrigger>
+      </div>
+    );
+  };
+
   const renderThreadCard = (
     thread: SidebarThreadShell,
     options?: { readonly muted?: boolean; readonly snoozed?: boolean },
@@ -904,6 +1005,7 @@ export function EchoSidebar({
     const muted = options?.muted ?? false;
     const snoozed = options?.snoozed ?? false;
     const repo = t3ProjectByKey.get(`${thread.environmentId}:${thread.projectId}`) ?? null;
+    const isScratch = repo !== null && isT3ProjectScratch(repo, scratchRootsByEnv);
     const env = state.environments.get(thread.environmentId as EnvironmentId) ?? null;
     const managed = state.managedThreads.get(managedThreadKey(thread.environmentId, thread.id));
     const isManagedFullAccess =
@@ -912,98 +1014,181 @@ export function EchoSidebar({
     const isActiveRoute = shownPathname === `/${thread.environmentId}/${thread.id}`;
     const showEnvBadge = Boolean(env?.name) && state.environments.size > 1;
     const hasMeta = Boolean(thread.branch) || showEnvBadge || isManagedFullAccess;
+    const threadRef = scopeThreadRef(thread.environmentId as EnvironmentId, thread.id as ThreadId);
+    const threadSettled = isThreadSettled(thread);
+    const threadSnoozed = isThreadSnoozed(thread);
+    const threadArchived = thread.archivedAt !== null;
 
     return (
-      <button
-        key={`${thread.environmentId}:${thread.id}`}
-        type="button"
-        data-active={isActiveRoute ? "true" : undefined}
-        onClick={() => openThreadRoute(thread)}
-        className={cn(
-          "flex w-full cursor-pointer flex-col rounded-lg px-2.5 py-2 text-left text-sidebar-foreground transition-colors focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring focus-visible:outline-none",
-          isActiveRoute ? ACTIVE_CARD_CLASS : "hover:bg-sidebar-row-hover",
-          muted && !isActiveRoute && "opacity-70",
-        )}
-      >
-        {/* Line 1: repo or No project + status / snooze wake / age */}
-        <div className="flex h-5 items-center gap-1.5 text-xs text-sidebar-muted-foreground">
-          {repo ? (
-            <>
-              <FolderGit2Icon className="size-3.5 shrink-0 text-(--sidebar-icon-color)" />
-              <span className="min-w-0 flex-1 truncate">{repo.title}</span>
-            </>
-          ) : (
-            <>
-              <MessageSquareIcon className="size-3.5 shrink-0 text-(--sidebar-icon-color)" />
-              <span className="min-w-0 flex-1 truncate">No project</span>
-            </>
+      <div key={`${thread.environmentId}:${thread.id}`} className="group/card relative">
+        <button
+          type="button"
+          data-active={isActiveRoute ? "true" : undefined}
+          onClick={() => openThreadRoute(thread)}
+          className={cn(
+            "flex w-full cursor-pointer flex-col rounded-lg px-2.5 py-2 text-left text-sidebar-foreground transition-colors focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring focus-visible:outline-none",
+            isActiveRoute ? ACTIVE_CARD_CLASS : "hover:bg-sidebar-row-hover",
+            muted && !isActiveRoute && "opacity-70",
           )}
+        >
+          {/* Line 1: repo or No project + status / snooze wake / age */}
+          <div className="flex h-5 items-center gap-1.5 pr-6 text-xs text-sidebar-muted-foreground">
+            {repo && !isScratch ? (
+              <>
+                <FolderGit2Icon className="size-3.5 shrink-0 text-(--sidebar-icon-color)" />
+                <span className="min-w-0 flex-1 truncate">{repo.title}</span>
+              </>
+            ) : (
+              <>
+                <MessageSquareIcon className="size-3.5 shrink-0 text-(--sidebar-icon-color)" />
+                <span className="min-w-0 flex-1 truncate">No project</span>
+              </>
+            )}
 
-          {snoozed ? (
-            <span className="inline-flex shrink-0 items-center gap-1 text-2xs font-medium text-info-foreground tabular-nums">
-              <AlarmClockIcon className="size-3 shrink-0" />
-              <span>{formatSnoozeWake(thread.snoozedUntil)}</span>
-            </span>
-          ) : visualStatus === "working" ? (
-            <span className="inline-flex shrink-0 items-center gap-1 text-2xs font-medium text-info-foreground">
-              <Spinner size="xs" />
-              <span>Working</span>
-            </span>
-          ) : visualStatus === "failed" ? (
-            <span className="inline-flex shrink-0 items-center gap-1 text-2xs font-medium text-destructive-foreground">
-              <AlertCircleIcon className="size-3 shrink-0" />
-              <span>Failed</span>
-            </span>
-          ) : visualStatus === "waiting" ? (
-            <span className="shrink-0 text-2xs text-sidebar-muted-foreground">Waiting</span>
-          ) : (
-            <span className="shrink-0 text-2xs text-sidebar-muted-foreground tabular-nums">
-              {shortAge(thread.updatedAt)}
-            </span>
-          )}
-        </div>
-
-        {/* Line 2: thread title */}
-        <div className="mt-0.5 truncate text-sm leading-5 font-medium text-sidebar-foreground">
-          {thread.title || "Untitled thread"}
-        </div>
-
-        {/* Line 3: branch / machine (only in multi-environment fleets) + full-access warning marker */}
-        {hasMeta ? (
-          <div className="mt-0.5 flex h-4 items-center justify-between gap-2 text-xs text-sidebar-muted-foreground">
-            <span className="flex min-w-0 items-center gap-1.5">
-              {thread.branch ? (
-                <>
-                  <GitBranchIcon className="size-3 shrink-0 text-(--sidebar-icon-color)" />
-                  <span className="truncate font-mono text-2xs">{thread.branch}</span>
-                </>
-              ) : showEnvBadge && env ? (
-                <>
-                  <ServerIcon className="size-3 shrink-0 text-(--sidebar-icon-color)" />
-                  <span className="truncate text-2xs">{env.name}</span>
-                </>
-              ) : null}
-            </span>
-
-            {isManagedFullAccess ? (
-              <SharedTooltipTrigger
-                render={
-                  <span className="inline-flex shrink-0 items-center gap-0.5 text-2xs font-medium text-warning-foreground" />
-                }
-                label="Managed thread running with full-access"
-                side="bottom"
-              >
-                <ShieldAlertIcon className="size-3 shrink-0" />
-              </SharedTooltipTrigger>
-            ) : null}
+            {snoozed ? (
+              <span className="inline-flex shrink-0 items-center gap-1 text-2xs font-medium text-info-foreground tabular-nums">
+                <AlarmClockIcon className="size-3 shrink-0" />
+                <span>{formatSnoozeWake(thread.snoozedUntil)}</span>
+              </span>
+            ) : visualStatus === "working" ? (
+              <span className="inline-flex shrink-0 items-center gap-1 text-2xs font-medium text-info-foreground">
+                <Spinner size="xs" />
+                <span>Working</span>
+              </span>
+            ) : visualStatus === "failed" ? (
+              <span className="inline-flex shrink-0 items-center gap-1 text-2xs font-medium text-destructive-foreground">
+                <AlertCircleIcon className="size-3 shrink-0" />
+                <span>Failed</span>
+              </span>
+            ) : visualStatus === "waiting" ? (
+              <span className="shrink-0 text-2xs text-sidebar-muted-foreground">Waiting</span>
+            ) : (
+              <span className="shrink-0 text-2xs text-sidebar-muted-foreground tabular-nums">
+                {shortAge(thread.updatedAt)}
+              </span>
+            )}
           </div>
-        ) : null}
-      </button>
+
+          {/* Line 2: thread title */}
+          <div className="mt-0.5 truncate text-sm leading-5 font-medium text-sidebar-foreground">
+            {thread.title || "Untitled thread"}
+          </div>
+
+          {/* Line 3: branch / machine (only in multi-environment fleets) + full-access warning marker */}
+          {hasMeta ? (
+            <div className="mt-0.5 flex h-4 items-center justify-between gap-2 text-xs text-sidebar-muted-foreground">
+              <span className="flex min-w-0 items-center gap-1.5">
+                {thread.branch ? (
+                  <>
+                    <GitBranchIcon className="size-3 shrink-0 text-(--sidebar-icon-color)" />
+                    <span className="truncate font-mono text-2xs">{thread.branch}</span>
+                  </>
+                ) : showEnvBadge && env ? (
+                  <>
+                    <ServerIcon className="size-3 shrink-0 text-(--sidebar-icon-color)" />
+                    <span className="truncate text-2xs">{env.name}</span>
+                  </>
+                ) : null}
+              </span>
+
+              {isManagedFullAccess ? (
+                <SharedTooltipTrigger
+                  render={
+                    <span className="inline-flex shrink-0 items-center gap-0.5 text-2xs font-medium text-warning-foreground" />
+                  }
+                  label="Managed thread running with full-access"
+                  side="bottom"
+                >
+                  <ShieldAlertIcon className="size-3 shrink-0" />
+                </SharedTooltipTrigger>
+              ) : null}
+            </div>
+          ) : null}
+        </button>
+
+        <div className="absolute top-2 right-1.5 z-10 [@media(hover:hover)]:opacity-0 [@media(hover:hover)]:group-hover/card:opacity-100 [@media(hover:hover)]:group-focus-within/card:opacity-100 [&:has([data-popup-open])]:opacity-100">
+          <Menu>
+            <MenuTrigger
+              render={
+                <button
+                  type="button"
+                  aria-label={`Thread actions for ${thread.title || "Untitled thread"}`}
+                  onClick={(event) => event.stopPropagation()}
+                  className="inline-flex size-5 cursor-pointer items-center justify-center rounded text-sidebar-muted-foreground transition-colors hover:bg-sidebar-row-hover hover:text-sidebar-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring focus-visible:outline-none"
+                />
+              }
+            >
+              <MoreHorizontalIcon className="size-3.5" />
+            </MenuTrigger>
+            <MenuPopup align="end" sideOffset={4} className="w-44">
+              {!threadArchived ? (
+                threadSettled ? (
+                  <MenuItem onClick={() => void threadActions.unsettleThread(threadRef)}>
+                    <RotateCcwIcon className="size-3.5" />
+                    <span>Unsettle</span>
+                  </MenuItem>
+                ) : (
+                  <MenuItem onClick={() => void threadActions.settleThread(threadRef)}>
+                    <CheckIcon className="size-3.5" />
+                    <span>Settle</span>
+                  </MenuItem>
+                )
+              ) : null}
+
+              {!threadArchived ? (
+                threadSnoozed ? (
+                  <MenuItem onClick={() => void threadActions.unsnoozeThread(threadRef)}>
+                    <AlarmClockIcon className="size-3.5" />
+                    <span>Unsnooze</span>
+                  </MenuItem>
+                ) : (
+                  <MenuItem
+                    onClick={() =>
+                      void threadActions.snoozeThread(
+                        threadRef,
+                        new Date(Date.now() + 60 * 60 * 1000).toISOString(),
+                      )
+                    }
+                  >
+                    <AlarmClockIcon className="size-3.5" />
+                    <span>Snooze 1h</span>
+                  </MenuItem>
+                )
+              ) : null}
+
+              {threadArchived ? (
+                <MenuItem onClick={() => void threadActions.unarchiveThread(threadRef)}>
+                  <RotateCcwIcon className="size-3.5" />
+                  <span>Unarchive</span>
+                </MenuItem>
+              ) : (
+                <MenuItem onClick={() => void threadActions.archiveThread(threadRef)}>
+                  <ArchiveIcon className="size-3.5" />
+                  <span>Archive</span>
+                </MenuItem>
+              )}
+
+              <MenuSeparator />
+
+              <MenuItem
+                variant="destructive"
+                onClick={() =>
+                  void threadActions.confirmAndDeleteThread(threadRef, thread.title || undefined)
+                }
+              >
+                <Trash2Icon className="size-3.5" />
+                <span>Delete thread</span>
+              </MenuItem>
+            </MenuPopup>
+          </Menu>
+        </div>
+      </div>
     );
   };
 
-  // Unified Home lists: active/idle/settled projects paired with loose (no-project) threads
-  const homeActiveCount = homeProjects.active.length + threadBuckets.active.length;
+  // Unified Home lists: active/idle/settled projects paired with loose (no-project) threads + drafts
+  const homeActiveCount =
+    visibleDrafts.length + homeProjects.active.length + threadBuckets.active.length;
 
   const homeIdleItems: ReadonlyArray<HomeListItem> = [
     ...homeProjects.idle.map((summary): HomeListItem => ({ kind: "project", summary })),
@@ -1036,6 +1221,7 @@ export function EchoSidebar({
   const isHomeEmpty =
     activeProjectId === null &&
     !isSearching &&
+    visibleDrafts.length === 0 &&
     homeProjects.active.length === 0 &&
     homeProjects.idle.length === 0 &&
     threadBuckets.active.length === 0 &&
@@ -1051,6 +1237,7 @@ export function EchoSidebar({
         (showSettledSection ? homeSettledItems.length : 0)
       : openActions.length +
         projectGoals.length +
+        visibleDrafts.length +
         threadBuckets.active.length +
         (showIdleSection ? threadBuckets.idle.length : 0) +
         (showSnoozedSection ? snoozedTotalCount : 0) +
@@ -1240,16 +1427,42 @@ export function EchoSidebar({
             </MenuPopup>
           </Menu>
 
-          {/* New project */}
-          <SidebarHeaderIconButton
-            label="New project"
-            onClick={() => setCreateProjectOpen(true)}
-          >
-            <FolderPlusIcon className="size-4" />
-          </SidebarHeaderIconButton>
+          {/* Add repository / New project menu */}
+          <Menu>
+            <MenuTrigger
+              render={<SidebarHeaderIconButton label="Add repository or project" />}
+            >
+              <FolderPlusIcon className="size-4" />
+            </MenuTrigger>
+            <MenuPopup align="end" sideOffset={4} className="w-52">
+              <MenuGroup>
+                <MenuItem
+                  onClick={() => {
+                    closeMobile();
+                    openCommandPalette({ open: "add-project" });
+                  }}
+                >
+                  <FolderPlusIcon className="size-3.5" />
+                  <span>Add repository folder</span>
+                </MenuItem>
+                <MenuItem onClick={() => setCreateProjectOpen(true)}>
+                  <PlusIcon className="size-3.5" />
+                  <span>New Echo project</span>
+                </MenuItem>
+                <MenuSeparator />
+                <MenuItem onClick={() => startNewThread(true)}>
+                  <SquarePenIcon className="size-3.5" />
+                  <span>New thread in…</span>
+                </MenuItem>
+              </MenuGroup>
+            </MenuPopup>
+          </Menu>
 
-          {/* New thread */}
-          <SidebarHeaderIconButton label="New thread" onClick={startNewThread}>
+          {/* New thread (click starts immediately, Shift+click opens project picker) */}
+          <SidebarHeaderIconButton
+            label="New thread"
+            onClick={(event) => startNewThread(event.shiftKey)}
+          >
             <SquarePenIcon className="size-4" />
           </SidebarHeaderIconButton>
         </div>
@@ -1270,24 +1483,47 @@ export function EchoSidebar({
             </section>
           ) : null}
 
-          {/* 4.2 HOME: Calm empty state when no active/idle projects, loose threads, or open actions exist */}
+          {/* 4.2 HOME: Calm empty state with instant actions when fresh */}
           {isHomeEmpty ? (
-            <div className="px-3 py-3">
-              <p className="text-xs leading-5 text-sidebar-muted-foreground">No projects yet.</p>
-              <Button
-                type="button"
-                variant="outline"
-                size="xs"
-                className="mt-2"
-                onClick={() => setCreateProjectOpen(true)}
-              >
-                <PlusIcon className="size-3.5" />
-                <span>New project</span>
-              </Button>
+            <div className="space-y-2 px-3 py-3">
+              <p className="text-xs leading-5 text-sidebar-muted-foreground">
+                Start a thread right away, or add a repository folder.
+              </p>
+              <div className="flex flex-wrap items-center gap-1.5">
+                <Button
+                  type="button"
+                  size="xs"
+                  onClick={() => startNewThread(false)}
+                >
+                  <SquarePenIcon className="size-3.5" />
+                  <span>New thread</span>
+                </Button>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="xs"
+                  onClick={() => {
+                    closeMobile();
+                    openCommandPalette({ open: "add-project" });
+                  }}
+                >
+                  <FolderPlusIcon className="size-3.5" />
+                  <span>Add repo</span>
+                </Button>
+                <Button
+                  type="button"
+                  variant="ghost-muted"
+                  size="xs"
+                  onClick={() => setCreateProjectOpen(true)}
+                >
+                  <PlusIcon className="size-3.5" />
+                  <span>New project</span>
+                </Button>
+              </div>
             </div>
           ) : null}
 
-          {/* 4.3 HOME: Unified Threads fold (active Echo projects + active loose threads) */}
+          {/* 4.3 HOME: Unified Threads fold (unsent drafts + active Echo projects + active loose threads) */}
           {activeProjectId === null && homeActiveCount > 0 ? (
             <section aria-label="Threads" className="mt-1">
               <SectionFoldRow
@@ -1299,6 +1535,7 @@ export function EchoSidebar({
 
               {effectiveThreadsOpen ? (
                 <div className="space-y-0.5 px-2 pt-0.5 pb-1">
+                  {visibleDrafts.map((draft) => renderDraftCard(draft))}
                   {homeProjects.active.map((summary) => renderProjectCard(summary))}
                   {threadBuckets.active.map((thread) => renderThreadCard(thread))}
                 </div>
@@ -1464,12 +1701,12 @@ export function EchoSidebar({
             </section>
           ) : null}
 
-          {/* 4.5 PROJECT: Active Work Threads */}
-          {activeProjectId !== null && threadBuckets.active.length > 0 ? (
+          {/* 4.5 PROJECT: Active Work Threads & Unsent Drafts */}
+          {activeProjectId !== null && (visibleDrafts.length > 0 || threadBuckets.active.length > 0) ? (
             <section aria-label="Threads" className="mt-1.5">
               <SectionFoldRow
                 label="Threads"
-                count={threadBuckets.active.length}
+                count={visibleDrafts.length + threadBuckets.active.length}
                 open={effectiveThreadsOpen}
                 onToggle={() => setThreadsOpen((v) => !v)}
                 trailing={
@@ -1478,7 +1715,7 @@ export function EchoSidebar({
                       <button
                         type="button"
                         aria-label="New thread"
-                        onClick={startNewThread}
+                        onClick={() => startNewThread(false)}
                         className="inline-flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-md text-(--sidebar-icon-color) transition-colors hover:bg-sidebar-row-hover hover:text-sidebar-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring focus-visible:outline-none"
                       />
                     }
@@ -1492,6 +1729,7 @@ export function EchoSidebar({
 
               {effectiveThreadsOpen ? (
                 <div className="space-y-0.5 px-2 pt-0.5 pb-1">
+                  {visibleDrafts.map((draft) => renderDraftCard(draft))}
                   {threadBuckets.active.map((thread) => renderThreadCard(thread))}
                 </div>
               ) : null}

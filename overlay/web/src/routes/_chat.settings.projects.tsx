@@ -1,8 +1,20 @@
 import { createFileRoute } from "@tanstack/react-router";
 import { EchoProjectsSettingsView } from "../echo/settings/EchoProjectsSettingsView";
+import { validateSettingsRouteSearch, type SettingsScopeSearch } from "../echo/t3";
 
-interface ProjectsSettingsSearch {
+export interface ProjectsSettingsSearch extends SettingsScopeSearch {
   readonly echoProject?: string | undefined;
+}
+
+export function validateProjectsSettingsSearch(
+  raw: Record<string, unknown>,
+): ProjectsSettingsSearch {
+  const scopeSearch = validateSettingsRouteSearch(raw);
+  const echoProject =
+    typeof raw.echoProject === "string" && raw.echoProject.trim().length > 0
+      ? raw.echoProject.trim()
+      : undefined;
+  return echoProject ? { ...scopeSearch, echoProject } : scopeSearch;
 }
 
 function EchoProjectsSettingsRoute() {
@@ -11,12 +23,6 @@ function EchoProjectsSettingsRoute() {
 }
 
 export const Route = createFileRoute("/_chat/settings/projects")({
-  validateSearch: (raw: Record<string, unknown>): ProjectsSettingsSearch => {
-    const echoProject =
-      typeof raw.echoProject === "string" && raw.echoProject.trim().length > 0
-        ? raw.echoProject.trim()
-        : undefined;
-    return echoProject ? { echoProject } : {};
-  },
+  validateSearch: validateProjectsSettingsSearch,
   component: EchoProjectsSettingsRoute,
 });

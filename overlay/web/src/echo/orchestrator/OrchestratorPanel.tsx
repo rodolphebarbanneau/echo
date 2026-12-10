@@ -151,7 +151,7 @@ export function EchoOrchestratorBody({
 }) {
   const { pathname: shownPathname } = useShownWorkspacePathname();
   const navigate = useNavigate();
-  const { state, status, error, mutate, retryConnection } = useEcho();
+  const { state, status, error, activeMasterEnvironmentId, mutate, retryConnection } = useEcho();
   const t3Threads = useT3ThreadShells();
 
   const stickyProjectId = useSidebarScopeStore((s) => s.activeProjectId);
@@ -223,7 +223,7 @@ export function EchoOrchestratorBody({
   const effectiveEnvironmentId: EnvironmentId | null =
     syncedThreadId && masterEnv
       ? masterEnv.environmentId
-      : (ensuredThread?.environmentId ?? masterEnv?.environmentId ?? null);
+      : (ensuredThread?.environmentId ?? masterEnv?.environmentId ?? activeMasterEnvironmentId);
   const effectiveThreadId: ThreadId | null = syncedThreadId ?? ensuredThread?.threadId ?? null;
   const liveThreadRef =
     effectiveEnvironmentId !== null && effectiveThreadId !== null

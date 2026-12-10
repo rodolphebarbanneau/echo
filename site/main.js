@@ -251,7 +251,7 @@ async function hydrateGitHub(plat) {
         : null;
 
       if (latest) {
-        const tag = latest.tag_name || "v0.1.0-alpha.2";
+        const tag = latest.tag_name || "v0.1.0-alpha.3";
         for (const el of document.querySelectorAll("[data-release-version]")) {
           el.textContent = tag;
         }

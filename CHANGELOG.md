@@ -2,6 +2,22 @@
 
 All notable changes to Echo are documented in this file.
 
+## [0.1.0-alpha.3] - 2026-12-10
+
+### Added
+- **Flexible Echo Master Hosting (Remote VPS Master + Local Worker / Client-Only Desktop):**
+  - Choose which server owns Echo Master in **Settings → Environments** (`Auto` or pin any connected remote VPS/Tailscale/SSH server), with live server probing (`master` vs `worker_only`), one-click **Use as Echo Master**, and split-brain warnings.
+  - Added persisted **This computer** local desktop role (`Master` / `Worker` / `Client only`) so Echo Desktop can keep local repositories running as a Worker (`ECHO_ENABLED=0`) or act purely as a thin client while an always-on VPS hosts Echo Master. Secondary WSL backends also automatically pass `ECHO_ENABLED=0`.
+  - Added full remote Master transport support (Bearer, DPoP, and same-origin cookie auth), `ECHO_PUBLIC_URL` / `ECHO_MASTER_NAME` / reverse-proxy `X-Forwarded-*` pairing URL resolution, and updated VPS deployment guides (`deploy/README.md`, Docker, systemd).
+- **In-App GitHub Releases Update Checks (Stage 1):** Packaged Echo Desktop builds now check `rodolphebarbanneau/echo` GitHub Releases from **Settings → About** and open the matching verified installer download without touching upstream T3 Code feeds.
+- **Sidebar Draft Threads & Thread Actions:** Unsent composer drafts stay visible in the sidebar with discard controls, and every thread card now includes a `···` menu for Settle/Unsettle, Snooze 1h/Unsnooze, Archive/Unarchive, and Delete.
+
+### Fixed
+- **Instant "New Thread" Without Requiring a Repository First:** Clicking **New thread** immediately opens a Scratch thread (on local or any connected remote VPS) instead of blocking with `"Add a repository first"`, and project-scoped **New thread** inside a project with zero linked repos starts a clean Scratch thread rather than hijacking another project's repository.
+- **Electron Hash-History Redirect Loop (`/?draft=1`):** Fixed `_chat.index` to read TanStack Router's `useLocation().searchStr` instead of `window.location.search`, which was empty under Electron's `echo://app/#/?draft=1` hash routing.
+- **Native "Add Repository" Everywhere:** Always show the **Repositories** section in **Settings → Projects** (even when empty) with **Add repository** wired to T3's native `add-project` flow (local picker, remote VPS browser, Git clone, create repo, WSL), replaced dead-end settings redirects in `CreateProjectDialog`, preserved `project`/`machine`/`checkout` query params, and raised the Command Palette z-index (`z-60`) above the Settings modal (`z-50`).
+- **Workspace Picker Hygiene:** Filtered internal Echo orchestrator/widget-builder directories out of Command Palette lookups and filtered T3 Scratch workspaces out of repo import lists.
+
 ## [0.1.0-alpha.2] - 2026-12-09
 
 ### Fixed

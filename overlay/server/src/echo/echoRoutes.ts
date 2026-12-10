@@ -23,7 +23,7 @@ import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http";
 import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
 import * as ProjectionStoreV2 from "../orchestration-v2/ProjectionStore.ts";
 import { requestUrl } from "../requestUrl.ts";
-import { makeEchoHostLive } from "./EchoHostLive.ts";
+import { makeEchoHostLive, normalizeHttpBaseUrl } from "./EchoHostLive.ts";
 
 const isEchoRpcError = Schema.is(EchoRpcError);
 
@@ -123,15 +123,52 @@ export function parseSinceQueryParam(sinceParam: string | null): number | undefi
   return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : undefined;
 }
 
+export function resolveRequestOrigin(
+  request: HttpServerRequest.HttpServerRequest,
+): string | undefined {
+  const forwardedProtoRaw = request.headers["x-forwarded-proto"];
+  const forwardedHostRaw = request.headers["x-forwarded-host"];
+  const forwardedHost =
+    typeof forwardedHostRaw === "string"
+      ? forwardedHostRaw.split(",")[0]?.trim()
+      : undefined;
+  const hostHeader = typeof request.headers.host === "string" ? request.headers.host.trim() : "";
+  const effectiveHost = forwardedHost || hostHeader;
+  const parsedUrl = requestUrl(request);
+  const forwardedProto =
+    typeof forwardedProtoRaw === "string"
+      ? forwardedProtoRaw.split(",")[0]?.trim().toLowerCase()
+      : undefined;
+
+  if (effectiveHost) {
+    const scheme =
+      forwardedProto === "https" || forwardedProto === "http"
+        ? forwardedProto
+        : Option.isSome(parsedUrl) && parsedUrl.value.protocol === "https:"
+          ? "https"
+          : "http";
+    const normalized = normalizeHttpBaseUrl(`${scheme}://${effectiveHost}`);
+    if (normalized) return normalized;
+  }
+
+  if (Option.isSome(parsedUrl)) {
+    const normalized = normalizeHttpBaseUrl(parsedUrl.value.origin);
+    if (normalized) return normalized;
+  }
+  return undefined;
+}
+
 const authenticateEchoRequest = Effect.fn("authenticateEchoRequest")(function* (
   request: HttpServerRequest.HttpServerRequest,
 ) {
   const auth = yield* EnvironmentAuth.EnvironmentAuth;
   const session = yield* auth.authenticateHttpRequest(request);
+  const requestOrigin = resolveRequestOrigin(request);
   const user: EchoAuthenticatedUser = {
     sessionId: session.sessionId,
     subject: session.subject,
     scopes: session.scopes,
+    ...(requestOrigin ? { requestOrigin } : {}),
   };
   return user;
 });

@@ -26,3 +26,53 @@ diff --git a/apps/web/src/components/AppSidebarLayout.tsx b/apps/web/src/compone
          <BackgroundThreadAnnouncer />
          <SidebarControl showSidebar={showSidebar} />
          {isElectron ? <HistorySwipeNavigation /> : null}
+diff --git a/apps/web/src/components/CommandPaletteLookups.ts b/apps/web/src/components/CommandPaletteLookups.ts
+--- a/apps/web/src/components/CommandPaletteLookups.ts
++++ b/apps/web/src/components/CommandPaletteLookups.ts
+@@ -13,6 +13,7 @@ import { useEnvironments, usePrimaryEnvironmentId } from "../state/environments"
+ import { buildSidebarProjectSnapshots } from "../sidebarProjectGrouping";
+ import { legacyProjectCwdPreferenceKey, useUiStateStore } from "../uiStateStore";
+ import { orderItemsByPreferredIds, sortLogicalProjectsForSidebar } from "./Sidebar.logic";
++import { isInternalEchoT3Project } from "../echo/sidebar/EchoSidebar.logic";
+ 
+ // Each helper reads its own source hook so the compiler caches the derived value on that
+ // source. Taking the source as an argument instead leaves the helper hook-free, and the
+@@ -45,7 +46,7 @@ export function useEnvironmentLookups() {
+ }
+ 
+ export function useProjectLookups() {
+-  const projects = useProjects();
++  const projects = useProjects().filter((project) => !isInternalEchoT3Project(project));
+   const projectByKey = new Map(
+     projects.map((project) => [`${project.environmentId}:${project.id}`, project]),
+   );
+@@ -60,7 +61,7 @@ export const selectCommandPaletteClientSettings = (settings: ClientSettings) =>
+ });
+ 
+ export function useSortedProjectGroups(environmentLabelById: ReadonlyMap<EnvironmentId, string>) {
+-  const projects = useProjects();
++  const projects = useProjects().filter((project) => !isInternalEchoT3Project(project));
+   const threads = useVisibleThreadShells();
+   const projectOrder = useUiStateStore((store) => store.projectOrder);
+   const clientSettings = useClientSettings(selectCommandPaletteClientSettings);
+diff --git a/apps/web/src/components/ui/command.tsx b/apps/web/src/components/ui/command.tsx
+--- a/apps/web/src/components/ui/command.tsx
++++ b/apps/web/src/components/ui/command.tsx
+@@ -30,7 +30,7 @@ function CommandDialogTrigger(props: CommandDialogPrimitive.Trigger.Props) {
+ function CommandDialogBackdrop({ className, ...props }: CommandDialogPrimitive.Backdrop.Props) {
+   return (
+     <CommandDialogPrimitive.Backdrop
+-      className={cn(DIALOG_BACKDROP_CLASS, "data-ending-style:pointer-events-none", className)}
++      className={cn(DIALOG_BACKDROP_CLASS, "z-60 data-ending-style:pointer-events-none", className)}
+       data-slot="command-dialog-backdrop"
+       {...props}
+     />
+@@ -46,7 +46,7 @@ function CommandDialogViewport({ className, ...props }: CommandDialogPrimitive.V
+   return (
+     <CommandDialogPrimitive.Viewport
+       className={cn(
+-        "pointer-events-none fixed inset-0 z-50 flex flex-col items-center px-4 [-webkit-app-region:no-drag] pt-[max(--spacing(4),4vh,calc(var(--command-titlebar-height)+--spacing(2)))] pb-[max(--spacing(4),4vh)] sm:pt-[max(min(25vh,calc(90vh-26.25rem)),10vh,calc(var(--command-titlebar-height)+--spacing(2)))] sm:pb-[10vh]",
++        "pointer-events-none fixed inset-0 z-60 flex flex-col items-center px-4 [-webkit-app-region:no-drag] pt-[max(--spacing(4),4vh,calc(var(--command-titlebar-height)+--spacing(2)))] pb-[max(--spacing(4),4vh)] sm:pt-[max(min(25vh,calc(90vh-26.25rem)),10vh,calc(var(--command-titlebar-height)+--spacing(2)))] sm:pb-[10vh]",
+         className,
+       )}
+       data-slot="command-dialog-viewport"

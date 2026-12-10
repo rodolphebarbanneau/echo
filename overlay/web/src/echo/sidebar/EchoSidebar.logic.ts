@@ -293,8 +293,13 @@ export function isInternalEchoT3Project(
   return false;
 }
 
+function normalizeWorkspacePathForCompare(raw: string): string {
+  return raw.replace(/\\/gu, "/").replace(/\/+$/u, "").toLowerCase();
+}
+
 /**
- * Filters out archived T3 projects and internal Master orchestrator / widget-builder workspaces
+ * Filters out archived T3 projects, T3's built-in Scratch workspace (when `scratchRootsByEnv`
+ * is provided), and internal Master orchestrator / widget-builder workspaces
  * (`<echo-home>/*`, `<echo-home>/orchestrators/*`, `<echo-home>/widget-builders/*`, or any project
  * hosting a Home/Project/Wake orchestrator or Widget builder thread) so repo pickers, Settings →
  * Projects, and "New thread" never expose or target internal Echo folders.
@@ -303,6 +308,7 @@ export function filterWorkT3Projects<T extends SidebarT3Project>(
   state: EchoClientState,
   t3Projects: ReadonlyArray<T>,
   t3Threads: ReadonlyArray<Pick<SidebarThreadShell, "environmentId" | "id" | "projectId">> = [],
+  scratchRootsByEnv?: ReadonlyMap<string, string>,
 ): ReadonlyArray<T> {
   const masterEnvIds = new Set<string>();
   for (const env of state.environments.values()) {
@@ -324,6 +330,15 @@ export function filterWorkT3Projects<T extends SidebarT3Project>(
     if (project.archivedAt != null) return false;
     const key = `${project.environmentId}:${project.id}`;
     if (orchestratorProjectKeys.has(key)) return false;
+
+    const scratchRoot = scratchRootsByEnv?.get(project.environmentId);
+    if (
+      scratchRoot &&
+      normalizeWorkspacePathForCompare(project.workspaceRoot) ===
+        normalizeWorkspacePathForCompare(scratchRoot)
+    ) {
+      return false;
+    }
 
     const isMaster = masterEnvIds.size === 0 || masterEnvIds.has(project.environmentId);
     if (isMaster && isInternalEchoT3Project(project)) {

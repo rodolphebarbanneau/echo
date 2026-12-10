@@ -13,12 +13,13 @@ WORKDIR /app
 COPY . .
 
 RUN node scripts/overlay.ts apply
-RUN node scripts/run-in-build.ts run --filter @t3tools/web --filter t3 build
+RUN node scripts/run-in-build.ts --filter @t3tools/web --filter t3 build
 
 ENV NODE_ENV=production
 ENV ECHO_HOME=/data/echo
+# Optionally pass -e ECHO_PUBLIC_URL=https://echo.example.com -e ECHO_MASTER_NAME="VPS Master"
 VOLUME ["/data/echo"]
 EXPOSE 3773
 
 WORKDIR /app/.build/t3code
-CMD ["vp", "run", "--filter", "t3", "start", "--", "--host", "0.0.0.0", "--port", "3773", "--base-dir", "/data/echo/t3", "--no-browser"]
+CMD ["node", "apps/server/dist/bin.mjs", "--host", "0.0.0.0", "--port", "3773", "--base-dir", "/data/echo/t3", "--no-browser"]

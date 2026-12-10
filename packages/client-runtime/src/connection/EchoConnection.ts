@@ -33,19 +33,28 @@ export function createMutationId(): ClientMutationId {
   return raw as ClientMutationId;
 }
 
+export interface EchoTransportAuthContext {
+  readonly method: "GET" | "POST";
+  readonly url: string;
+}
+
 /**
  * HTTP + SSE transport against `/api/echo/rpc` and `/api/echo/events`.
  * Supports same-origin browser cookies (`credentials: "include"`) as well as cross-origin
- * Electron Desktop / mobile Bearer auth (`credentials: "omit"` + `getAuthHeaders`, streaming
- * SSE via `fetch` so `Authorization` headers work cleanly without leaking tokens in URLs).
+ * Electron Desktop / remote VPS Bearer and DPoP auth (`credentials: "omit"` + per-request
+ * `getAuthHeaders`, streaming SSE via `fetch` so auth headers never leak into URLs).
  */
 export function createHttpEchoTransport(options?: {
   readonly baseUrl?: string;
   readonly getBaseUrl?: () => string;
   readonly credentials?: RequestCredentials;
-  readonly getAuthHeaders?: () => Promise<Record<string, string>> | Record<string, string>;
+  readonly getCredentials?: () => RequestCredentials;
+  readonly getAuthHeaders?: (
+    context: EchoTransportAuthContext,
+  ) => Promise<Record<string, string>> | Record<string, string>;
 }): EchoTransport {
-  const credentials: RequestCredentials = options?.credentials ?? "include";
+  const resolveCredentials = (): RequestCredentials =>
+    options?.getCredentials ? options.getCredentials() : (options?.credentials ?? "include");
   const resolveBaseUrl = (): string => {
     const raw = options?.getBaseUrl ? options.getBaseUrl() : (options?.baseUrl ?? "");
     return raw.replace(/\/+$/u, "");
@@ -54,8 +63,10 @@ export function createHttpEchoTransport(options?: {
   return {
     async call<TResult>(method: EchoRpcMethod, payload: unknown): Promise<TResult> {
       const baseUrl = resolveBaseUrl();
-      const authHeaders = (await options?.getAuthHeaders?.()) ?? {};
-      const response = await fetch(`${baseUrl}/api/echo/rpc`, {
+      const url = `${baseUrl}/api/echo/rpc`;
+      const credentials = resolveCredentials();
+      const authHeaders = (await options?.getAuthHeaders?.({ method: "POST", url })) ?? {};
+      const response = await fetch(url, {
         method: "POST",
         credentials,
         headers: {
@@ -65,6 +76,11 @@ export function createHttpEchoTransport(options?: {
         body: JSON.stringify({ method, payload }),
       });
       if (!response.ok) {
+        if (response.status === 404 || response.status === 405) {
+          throw new Error(
+            "Echo Master is not enabled on this server (it is running in Worker mode or is a stock T3 Code server).",
+          );
+        }
         const text = await response.text().catch(() => response.statusText);
         let parsedReason: string | null = null;
         try {
@@ -102,7 +118,7 @@ export function createHttpEchoTransport(options?: {
 
       const useFetchStream =
         typeof options?.getAuthHeaders === "function" ||
-        credentials === "omit" ||
+        resolveCredentials() === "omit" ||
         typeof EventSource === "undefined";
 
       const handleParsedEvent = (rawData: string) => {
@@ -131,11 +147,12 @@ export function createHttpEchoTransport(options?: {
         activeAbort = controller;
         try {
           const baseUrl = resolveBaseUrl();
-          const authHeaders = (await options?.getAuthHeaders?.()) ?? {};
-          if (closed) return;
+          const credentials = resolveCredentials();
           const query =
             currentSince !== undefined && currentSince >= 0 ? `?since=${currentSince}` : "";
           const url = `${baseUrl}/api/echo/events${query}`;
+          const authHeaders = (await options?.getAuthHeaders?.({ method: "GET", url })) ?? {};
+          if (closed) return;
           const response = await fetch(url, {
             method: "GET",
             credentials,
@@ -208,6 +225,7 @@ export function createHttpEchoTransport(options?: {
       const connectEventSource = () => {
         if (closed) return;
         const baseUrl = resolveBaseUrl();
+        const credentials = resolveCredentials();
         const query = currentSince !== undefined && currentSince >= 0 ? `?since=${currentSince}` : "";
         const url = `${baseUrl}/api/echo/events${query}`;
         if (typeof EventSource === "undefined") {

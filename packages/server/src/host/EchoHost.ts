@@ -17,6 +17,8 @@ export interface EchoAuthenticatedUser {
   readonly sessionId: string;
   readonly subject: string;
   readonly scopes: ReadonlyArray<AuthEnvironmentScope>;
+  /** Reachable HTTP(S) origin observed on the incoming RPC request (e.g. a VPS or Tailscale URL). */
+  readonly requestOrigin?: string;
 }
 
 /**
@@ -27,6 +29,10 @@ export interface EchoHost {
   readonly echoHome: string;
   readonly masterEnvironmentId: EnvironmentId;
   readonly masterLoopbackUrl: string;
+  /** Reachable non-loopback URL advertised by Master when configured (e.g. `ECHO_PUBLIC_URL`). */
+  readonly masterPublicUrl?: string;
+  /** Human-friendly label for the Master host (e.g. `ECHO_MASTER_NAME`, server label, or hostname). */
+  readonly masterName?: string;
   /** Real T3 Code server version read from ServerEnvironment descriptor / package metadata. */
   readonly masterVersion?: string;
   readonly getMasterLoopbackToken: () => Promise<string>;
@@ -43,6 +49,7 @@ export interface EchoHost {
   readonly issueMasterPairingCredential?: (input: {
     readonly label: string;
     readonly scopes: ReadonlyArray<AuthEnvironmentScope>;
+    readonly publicBaseUrl?: string;
   }) => Promise<{ readonly pairingUrl: string; readonly sessionId: string }>;
   readonly revokeMasterSession: (
     sessionId: string,

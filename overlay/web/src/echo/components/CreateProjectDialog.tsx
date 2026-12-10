@@ -3,6 +3,7 @@ import { useNavigate } from "@tanstack/react-router";
 import { CheckIcon, FolderGit2Icon, FolderPlusIcon } from "lucide-react";
 import { useId, useState, type FormEvent } from "react";
 import { useEcho } from "../EchoProvider";
+import { buildScratchRootsByEnvironment } from "../hooks/useEchoNewThread";
 import { filterWorkT3Projects } from "../sidebar/EchoSidebar.logic";
 import { useSidebarScopeStore } from "../stores/sidebarScopeStore";
 import {
@@ -19,8 +20,10 @@ import {
   Input,
   Label,
   cn,
+  openCommandPalette,
   toastManager,
   useT3Projects,
+  useT3ServerConfigs,
   useT3ThreadShells,
 } from "../t3";
 import { ECHO_PROJECT_COLORS, ProjectMonogram } from "./EchoBrand";
@@ -43,6 +46,7 @@ export function CreateProjectDialog({
   const { state, mutate } = useEcho();
   const t3Projects = useT3Projects();
   const t3Threads = useT3ThreadShells();
+  const serverConfigs = useT3ServerConfigs();
   const setActiveProjectId = useSidebarScopeStore((s) => s.setActiveProjectId);
 
   const [name, setName] = useState("");
@@ -69,7 +73,8 @@ export function CreateProjectDialog({
     );
   };
 
-  const availableRepos = filterWorkT3Projects(state, t3Projects, t3Threads);
+  const scratchRootsByEnv = buildScratchRootsByEnvironment(serverConfigs);
+  const availableRepos = filterWorkT3Projects(state, t3Projects, t3Threads, scratchRootsByEnv);
 
   const handleCreate = async () => {
     const trimmed = name.trim();
@@ -204,7 +209,21 @@ export function CreateProjectDialog({
             </div>
 
             <div className="space-y-2">
-              <Label render={<span />}>Link repositories (optional)</Label>
+              <div className="flex items-center justify-between gap-2">
+                <Label render={<span />}>Link repositories (optional)</Label>
+                <Button
+                  type="button"
+                  size="xs"
+                  variant="ghost-muted"
+                  onClick={() => {
+                    handleOpenChange(false);
+                    openCommandPalette({ open: "add-project" });
+                  }}
+                >
+                  <FolderPlusIcon className="size-3.5" />
+                  <span>Add folder</span>
+                </Button>
+              </div>
               {availableRepos.length > 0 ? (
                 <div className="max-h-40 space-y-1 overflow-y-auto rounded-lg border border-border bg-muted p-1.5">
                   {availableRepos.map((repo) => {
@@ -233,7 +252,7 @@ export function CreateProjectDialog({
               ) : (
                 <div className="flex items-center justify-between gap-3 rounded-lg border border-border/80 bg-muted px-3 py-2.5 text-xs">
                   <p className="text-muted-foreground">
-                    No local repositories added yet. You can link repos now or later.
+                    No repositories added yet. Add a folder from this computer or any remote server.
                   </p>
                   <Button
                     type="button"
@@ -242,7 +261,7 @@ export function CreateProjectDialog({
                     className="shrink-0"
                     onClick={() => {
                       handleOpenChange(false);
-                      void navigate({ to: "/settings/projects" });
+                      openCommandPalette({ open: "add-project" });
                     }}
                   >
                     <FolderPlusIcon className="size-3.5" />
