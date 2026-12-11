@@ -38,6 +38,7 @@ export class WidgetRepository {
       cwd: this.repoRoot,
       encoding: "utf8",
       stdio: ["ignore", "pipe", "pipe"],
+      windowsHide: true,
     }).trim();
   }
 
@@ -217,6 +218,7 @@ export class WidgetRepository {
         cwd: this.repoRoot,
         encoding: "utf8",
         stdio: ["ignore", "pipe", "pipe"],
+        windowsHide: true,
       },
     );
     const treePaths = rawTreeList.split("\0").filter((entry) => entry.length > 0);
@@ -236,6 +238,7 @@ export class WidgetRepository {
           cwd: this.repoRoot,
           encoding: "utf8",
           stdio: ["ignore", "pipe", "pipe"],
+          windowsHide: true,
         },
       );
       files[rel] = content;

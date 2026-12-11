@@ -194,13 +194,18 @@ function generateEchoDesktopArtifactScript(upstreamSource: string): string {
     `export const resolveGitHubPublishConfig = Effect.fn("resolveGitHubPublishConfig")(function* (
   updateChannel: "latest" | "nightly",
 ) {
-  // Unsigned alpha builds must never ship an auto-updater feed pointing at stock T3 Code or
-  // unsigned GitHub Releases. Only enable GitHub auto-update when ECHO_DESKTOP_UPDATE_REPOSITORY
-  // is explicitly configured (and reject pingdotgg/t3code unconditionally).
+  // Always publish Echo updater metadata against rodolphebarbanneau/echo (or an explicit
+  // ECHO_DESKTOP_UPDATE_REPOSITORY override) and reject pingdotgg/t3code unconditionally so
+  // Echo Desktop ships native app-update.yml / latest*.yml / blockmaps aligned with T3 Code.
   const env = yield* Config.all({
     updateRepository: Config.String("ECHO_DESKTOP_UPDATE_REPOSITORY").pipe(Config.option),
+    disablePublish: Config.String("ECHO_DISABLE_UPDATE_PUBLISH").pipe(Config.option),
   });
-  const rawRepo = (Option.getOrUndefined(env.updateRepository)?.trim() || "").trim();
+  const disabled = (Option.getOrUndefined(env.disablePublish)?.trim() || "").toLowerCase();
+  if (disabled === "1" || disabled === "true") return undefined;
+  const rawRepo = (
+    Option.getOrUndefined(env.updateRepository)?.trim() || "rodolphebarbanneau/echo"
+  ).trim();
   if (rawRepo.toLowerCase() === "pingdotgg/t3code") return undefined;`,
     "resolveGitHubPublishConfig updater guard",
   );
@@ -225,7 +230,16 @@ function generateEchoDesktopArtifactScript(upstreamSource: string): string {
     "artifactName",
   );
 
-  // 2. macOS Info.plist & URL schemes
+  // 2. macOS Info.plist, unsigned marker & URL schemes
+  src = replaceExactOrThrow(
+    src,
+    '...(platform === "mac" ? MAC_APPLE_SPEECH_EXTRA_RESOURCES : []),',
+    `...(platform === "mac" ? MAC_APPLE_SPEECH_EXTRA_RESOURCES : []),
+      ...(platform === "mac" && !signed
+        ? [{ from: "apps/desktop/resources/echo-unsigned-macos", to: "echo-unsigned-macos" }]
+        : []),`,
+    "mac unsigned update marker extraResources",
+  );
   src = replaceExactOrThrow(
     src,
     '"T3 Code connects to devices on your local network for remote environments and commands run by terminals and coding agents."',
@@ -374,6 +388,20 @@ function generateEchoDesktopArtifactScript(upstreamSource: string): string {
     "export const WINDOWS_PACKAGED_PAYLOAD_FILE_LIMIT = 80;",
     "export const WINDOWS_PACKAGED_PAYLOAD_FILE_LIMIT = 160;",
     "WINDOWS_PACKAGED_PAYLOAD_FILE_LIMIT",
+  );
+
+  // 6. Unsigned Windows NSIS builds still verify SHA-512 against latest.yml in electron-updater,
+  // but must disable Authenticode signature verification until code-signing secrets are enabled.
+  src = replaceExactOrThrow(
+    src,
+    `      // Resource editing sets product icons even when code signing is disabled.
+      signAndEditExecutable: true,
+    };`,
+    `      // Resource editing sets product icons even when code signing is disabled.
+      signAndEditExecutable: true,
+      ...(signed ? {} : { verifyUpdateCodeSignature: false }),
+    };`,
+    "win unsigned verifyUpdateCodeSignature",
   );
 
   return src;
@@ -691,8 +719,66 @@ async function runElectronServerSmoke(
       );
     }
 
+    // 7. Verify custom TypeScript widget sandbox execution under real Electron binary (Issue #1 regression guard)
+    const callEchoRpc = async <T,>(method: string, payload: Record<string, unknown>): Promise<T> => {
+      const res = await fetch(`${baseUrl}/api/echo/rpc`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          origin: "echo://app",
+          cookie: cookieHeader,
+        },
+        body: JSON.stringify({ method, payload }),
+      });
+      const json = (await res.json()) as {
+        readonly ok?: boolean;
+        readonly result?: T;
+        readonly error?: { readonly reason?: string };
+      };
+      if (!res.ok || !json.ok || json.result === undefined) {
+        throw new Error(
+          `[smoke] ${method} failed under Electron (${res.status}): ${json.error?.reason ?? JSON.stringify(json)}`,
+        );
+      }
+      return json.result;
+    };
+
+    const createdWidget = await callEchoRpc<{ readonly id: string; readonly slug: string }>(
+      "echo.widgets.create",
+      {
+        mutationId: "electron_smoke_widget_create",
+        slug: "electron-smoke-widget",
+        title: "Electron Smoke Widget",
+        template: "status",
+        defaultSize: "l",
+      },
+    );
+    const widgetCheck = await callEchoRpc<{
+      readonly ok: boolean;
+      readonly errors: ReadonlyArray<string>;
+      readonly sizesChecked: ReadonlyArray<string>;
+    }>("echo.widgets.check", { slug: createdWidget.slug });
+    if (!widgetCheck.ok || widgetCheck.sizesChecked.length === 0) {
+      throw new Error(
+        `[smoke] Custom widget check failed under Electron: ${widgetCheck.errors.join("; ") || "no sizes checked"}`,
+      );
+    }
+    const widgetRefresh = await callEchoRpc<{
+      readonly tree: unknown;
+      readonly error: string | null;
+    }>("echo.widgets.refresh", {
+      mutationId: "electron_smoke_widget_refresh",
+      widgetId: createdWidget.id,
+      size: "l",
+    });
+    if (widgetRefresh.error !== null || widgetRefresh.tree === null) {
+      throw new Error(
+        `[smoke] Custom widget refresh failed under Electron: ${widgetRefresh.error ?? "null tree"}`,
+      );
+    }
+
     console.log(
-      `[build-desktop] SMOKE PASS (${label}): Electron + @echo/server + node:sqlite + echo://app CORS verified (rpc keys=${Object.keys(rpcJson.result).length}).`,
+      `[build-desktop] SMOKE PASS (${label}): Electron + @echo/server + node:sqlite + widget sandbox (${widgetCheck.sizesChecked.join("/")}) + echo://app CORS verified (rpc keys=${Object.keys(rpcJson.result).length}).`,
     );
   } finally {
     try {
@@ -848,6 +934,24 @@ async function main(): Promise<void> {
       `[build-desktop] Building Echo ${opts.version} (${opts.platform}/${opts.arch}${opts.target ? `/${opts.target}` : ""}, signed=${opts.signed})...`,
     );
     execFileSync(vp, commonArgs, { cwd: BUILD_DIR, stdio: "inherit" });
+    if (
+      opts.target !== "dir" &&
+      Process.env.ECHO_DISABLE_UPDATE_PUBLISH !== "1" &&
+      Process.env.ECHO_DISABLE_UPDATE_PUBLISH !== "true"
+    ) {
+      const producedFiles = Fs.readdirSync(opts.outputDir);
+      const hasUpdateManifest = producedFiles.some(
+        (name) => /^(?:latest|nightly)(?:-[a-z0-9-]+)?\.yml$/iu.test(name),
+      );
+      if (!hasUpdateManifest) {
+        throw new Error(
+          `[build-desktop] Expected electron-updater manifest (*.yml) in ${opts.outputDir}, found: ${producedFiles.join(", ")}`,
+        );
+      }
+      console.log(
+        `[build-desktop] Verified updater manifest(s): ${producedFiles.filter((n) => n.endsWith(".yml")).join(", ")}`,
+      );
+    }
     writeSha256Sums(opts.outputDir);
 
     if (smokeDir) {

@@ -1209,22 +1209,49 @@ export const makeEchoHostLive = Effect.gen(function* () {
 
       const commandId = `cmd_echo_msg_${await newUuid()}` as CommandId;
       const messageId = `msg_echo_${await newUuid()}` as MessageId;
+      const notificationSummary = input.notification?.summary.trim() ?? "";
+      const notificationDetail = input.notification?.detail?.trim() ?? "";
 
       try {
-        const dispatchRes = await runPromise(
-          orchestrator.dispatch({
-            type: "message.dispatch",
-            createdBy: "user",
-            creationSource: "server",
-            commandId,
-            threadId: t3ThreadId,
-            messageId,
-            text: input.prompt,
-            attachments: [],
-            deliveryIntent: "auto",
-            dispatchMode: hasActiveRun ? { type: "queue_after_active" } : { type: "start_immediately" },
-          }),
-        );
+        // Automated wakes use T3's native server notification contract (`createdBy: "agent"`,
+        // `queue_after_active`, no `deliveryIntent`) so they render as a compact system row in
+        // the chat timeline instead of a giant raw `# Wake Packet` user bubble (Issue #2) and
+        // never steer an active turn (Spec 5.3). Human composer sends stay `createdBy: "user"`.
+        const dispatchCommand =
+          input.notification !== undefined
+            ? ({
+                type: "message.dispatch" as const,
+                createdBy: "agent" as const,
+                creationSource: "server" as const,
+                commandId,
+                threadId: t3ThreadId,
+                messageId,
+                text: input.prompt,
+                attachments: [],
+                dispatchMode: { type: "queue_after_active" as const },
+                notification: {
+                  source: { kind: input.notification.source },
+                  outcome: input.notification.outcome,
+                  summary: notificationSummary || "Orchestrator update",
+                  ...(notificationDetail.length > 0 ? { detail: notificationDetail } : {}),
+                },
+              })
+            : ({
+                type: "message.dispatch" as const,
+                createdBy: "user" as const,
+                creationSource: "server" as const,
+                commandId,
+                threadId: t3ThreadId,
+                messageId,
+                text: input.prompt,
+                attachments: [],
+                deliveryIntent: "auto" as const,
+                dispatchMode: hasActiveRun
+                  ? ({ type: "queue_after_active" as const })
+                  : ({ type: "start_immediately" as const }),
+              });
+
+        const dispatchRes = await runPromise(orchestrator.dispatch(dispatchCommand));
 
         let runId: RunId | null = null;
         for (const ev of dispatchRes.storedEvents) {
@@ -1277,6 +1304,8 @@ export const makeEchoHostLive = Effect.gen(function* () {
         lastAssistantMsg?.text ??
         "";
 
+      const boundedFallbackReply =
+        rawReply.length > 1_500 ? `${rawReply.slice(0, 1_500)}…` : rawReply;
       const pendingRequests = rec.runtimeRequests
         .filter((r) => r.status === "pending")
         .map((r) =>
@@ -1285,7 +1314,7 @@ export const makeEchoHostLive = Effect.gen(function* () {
             rawKind: String(r.kind),
             threadTitle: title,
             isWorkflow,
-            fallbackText: rawReply,
+            fallbackText: boundedFallbackReply,
             turnItems,
           }),
         );

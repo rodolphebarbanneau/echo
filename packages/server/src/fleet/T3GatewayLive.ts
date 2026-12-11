@@ -916,12 +916,14 @@ export class T3GatewayLive implements T3Gateway {
       (typeof lastAssistantMessage?.text === "string" ? lastAssistantMessage.text : undefined) ??
       "";
 
+    const boundedFallbackReply =
+      rawReply.length > 1_500 ? `${rawReply.slice(0, 1_500)}…` : rawReply;
     const runtimeRequests = Array.isArray(projection.runtimeRequests)
       ? (projection.runtimeRequests as Array<Record<string, unknown>>)
       : [];
     const pendingRequests = runtimeRequests
       .filter((r) => r.status === "pending")
-      .map((r) => extractPendingRequestDetail(title, isWorkflow, r, projection, rawReply));
+      .map((r) => extractPendingRequestDetail(title, isWorkflow, r, projection, boundedFallbackReply));
 
     // Aggregate changed files from checkpoints or file_change turn items
     const fileMap = new Map<string, { path: string; additions: number; deletions: number }>();
@@ -1159,6 +1161,7 @@ export class T3GatewayLive implements T3Gateway {
         cwd: Path.resolve(cwd),
         timeout: timeoutMs,
         maxBuffer: 1024 * 1024,
+        windowsHide: true,
       });
       return { exitCode: 0, stdout, stderr };
     } catch (err) {
@@ -1534,6 +1537,7 @@ export class T3GatewayLive implements T3Gateway {
     readonly model: string;
     readonly effort?: string;
     readonly prompt: string;
+    readonly notification?: import("./T3Gateway.ts").OrchestratorWakeNotification;
   }): Promise<{ readonly threadId: ThreadId; readonly runId: RunId }> {
     if (!this.host.sendMasterOrchestratorMessage) {
       throw new Error(
@@ -1548,6 +1552,7 @@ export class T3GatewayLive implements T3Gateway {
       model: input.model,
       ...(input.effort === undefined ? {} : { effort: input.effort }),
       prompt: input.prompt,
+      ...(input.notification === undefined ? {} : { notification: input.notification }),
     });
     return {
       threadId: res.threadId,

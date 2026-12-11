@@ -20,7 +20,11 @@ import {
   type ThreadId,
 } from "@echo/contracts";
 import { EchoEngine } from "../api/EchoEngine.ts";
-import type { GatewayThreadShell, T3Gateway } from "../fleet/T3Gateway.ts";
+import type {
+  GatewayThreadShell,
+  OrchestratorWakeNotification,
+  T3Gateway,
+} from "../fleet/T3Gateway.ts";
 import type { EchoAuthenticatedUser, EchoHost } from "../host/EchoHost.ts";
 
 const ADMIN_USER: EchoAuthenticatedUser = {
@@ -60,6 +64,7 @@ function createScenarioHarness(options?: { readonly dbPath?: string }) {
     orchestratorThreadId: ThreadId | null;
     prompt: string;
     title?: string;
+    notification?: OrchestratorWakeNotification;
   }> = [];
   const secrets = new Map<string, string>();
   let masterPairSeq = 0;
@@ -181,6 +186,7 @@ function createScenarioHarness(options?: { readonly dbPath?: string }) {
         orchestratorThreadId: input.orchestratorThreadId,
         prompt: input.prompt,
         ...(input.title === undefined ? {} : { title: input.title }),
+        ...(input.notification === undefined ? {} : { notification: input.notification }),
       });
       return {
         threadId: (input.orchestratorThreadId ?? "thr_orch_1") as ThreadId,
@@ -892,5 +898,266 @@ describe("EchoEngine End-to-End Scenarios", () => {
       .listActions({ echoProjectId: proj.id, status: "open" })
       .filter((a) => a.kind === "failed" && a.dedupeKey.startsWith(`budget_daily:${proj.id}:`));
     expect(failedBudgetActions).toHaveLength(1);
+  });
+
+  it("filters non-actionable orchestrator wakes, attaches native T3 notification metadata, and emits compact delta wakes on warm threads (Issue #2)", async () => {
+    const h = createScenarioHarness();
+    await h.engine.start();
+
+    const proj = (await h.engine.handleRpc(ADMIN_USER, ECHO_RPC_METHODS.projectsCreate, {
+      mutationId: "p_wake_filter",
+      name: "Echo Core",
+      color: "#3b82f6",
+    })) as EchoProject;
+    h.engine.store.addProjectMember("test", proj.id, "env_master" as EnvironmentId, "t3p_core" as ProjectId);
+
+    // Register a Goal with loopEnabled=true + an active check so we also verify unmanaged solo threads don't fire GoalLoop
+    const goal = (await h.engine.handleRpc(ADMIN_USER, ECHO_RPC_METHODS.goalsCreate, {
+      mutationId: "g_wake_filter",
+      echoProjectId: proj.id,
+      title: "Ship Alpha 5",
+      loopEnabled: true,
+    })) as Goal;
+    const check = (await h.engine.handleRpc(ADMIN_USER, ECHO_RPC_METHODS.checksCreate, {
+      mutationId: "c_wake_filter",
+      goalId: goal.id,
+      text: "Fix wake noise",
+      decider: "human",
+      verifierConfig: { kind: "none" },
+    })) as GoalCheck;
+
+    // Seed managed threads (work + review)
+    h.engine.store.upsertManagedThread("test", {
+      environmentId: "env_master" as EnvironmentId,
+      threadId: "thr_managed_work" as ThreadId,
+      echoProjectId: proj.id,
+      launchedByEcho: true,
+      managed: true,
+      purpose: "work",
+      autoFollowUps: 0,
+      reviewRound: 0,
+    });
+    h.engine.store.upsertManagedThread("test", {
+      environmentId: "env_master" as EnvironmentId,
+      threadId: "thr_managed_review" as ThreadId,
+      echoProjectId: proj.id,
+      launchedByEcho: true,
+      managed: true,
+      purpose: "review",
+      autoFollowUps: 0,
+      reviewRound: 1,
+    });
+
+    // 1. Non-actionable events MUST NOT enqueue any orchestrator wakes:
+    //    - unmanaged solo completed thread
+    //    - unmanaged thread with needs_input (I8 forbids orchestrator answering)
+    //    - managed thread with approval needs_input (ActionGate human-only)
+    //    - managed thread cancelled by user
+    //    - managed review thread settled (handled deterministically by ReviewLoop)
+    h.setShells([
+      {
+        environmentId: "env_master" as EnvironmentId,
+        threadId: "thr_solo_unmanaged" as ThreadId,
+        projectId: "t3p_core" as ProjectId,
+        title: "Solo scratchpad",
+        status: "completed",
+        latestRunId: "run_solo_1" as RunId,
+        branch: "main",
+        pendingRequests: [],
+        updatedAt: new Date().toISOString(),
+      },
+      {
+        environmentId: "env_master" as EnvironmentId,
+        threadId: "thr_solo_question" as ThreadId,
+        projectId: "t3p_core" as ProjectId,
+        title: "Solo question",
+        status: "waiting",
+        latestRunId: "run_solo_q" as RunId,
+        branch: "main",
+        pendingRequests: [
+          {
+            requestId: "req_solo_q1",
+            source: "t3_request",
+            kind: "input",
+            title: "Which port?",
+            detail: "Pick a dev port",
+          },
+        ],
+        updatedAt: new Date().toISOString(),
+      },
+      {
+        environmentId: "env_master" as EnvironmentId,
+        threadId: "thr_managed_work" as ThreadId,
+        projectId: "t3p_core" as ProjectId,
+        title: "Managed worker",
+        status: "cancelled",
+        latestRunId: "run_cancelled_1" as RunId,
+        branch: "feat/work",
+        pendingRequests: [
+          {
+            requestId: "req_managed_approval",
+            source: "t3_request",
+            kind: "approval",
+            title: "Run rm -rf?",
+            detail: "Command approval",
+            command: "rm -rf dist",
+          },
+        ],
+        updatedAt: new Date().toISOString(),
+      },
+      {
+        environmentId: "env_master" as EnvironmentId,
+        threadId: "thr_managed_review" as ThreadId,
+        projectId: "t3p_core" as ProjectId,
+        title: "Review pass",
+        status: "completed",
+        latestRunId: "run_rev_1" as RunId,
+        branch: "feat/work",
+        pendingRequests: [],
+        updatedAt: new Date().toISOString(),
+      },
+    ]);
+
+    await h.engine.mirror.pollEnvironment("env_master" as EnvironmentId);
+    expect(await h.engine.wakeDispatcher.flushScope(proj.id)).toBeNull();
+    expect(h.orchestratorWakeCalls).toHaveLength(0);
+    // Deterministic Actions were still opened for the approval + solo question!
+    expect(h.engine.store.listActions({ status: "open" }).length).toBeGreaterThanOrEqual(2);
+
+    // 2. Managed work thread completes -> wakes orchestrator with native notification + FULL Wake Packet (cold thread)
+    h.setShells([
+      {
+        environmentId: "env_master" as EnvironmentId,
+        threadId: "thr_managed_work" as ThreadId,
+        projectId: "t3p_core" as ProjectId,
+        title: "Refactor auth middleware",
+        status: "completed",
+        latestRunId: "run_work_2" as RunId,
+        branch: "feat/auth",
+        pendingRequests: [],
+        updatedAt: new Date().toISOString(),
+      },
+    ]);
+    await h.engine.mirror.pollEnvironment("env_master" as EnvironmentId);
+    const wake1 = await h.engine.wakeDispatcher.flushScope(proj.id);
+    expect(wake1?.status).toBe("delivered");
+    expect(h.orchestratorWakeCalls).toHaveLength(1);
+    const call1 = h.orchestratorWakeCalls[0]!;
+    expect(call1.notification).toEqual({
+      source: "system",
+      outcome: "completed",
+      summary: 'Worker "Refactor auth middleware" finished',
+    });
+    expect(call1.prompt).toContain("# Wake Packet");
+    expect(call1.prompt).toContain("## Policy");
+    expect(call1.prompt).toContain("## Active Goals & Checks");
+
+    // Settle wake 1, then send a second managed wake on the SAME warm thread with UNCHANGED policy/goals/actions
+    h.engine.wakeDispatcher.markWakeSettled(proj.id, "settled");
+    h.setShells([
+      {
+        environmentId: "env_master" as EnvironmentId,
+        threadId: "thr_managed_work" as ThreadId,
+        projectId: "t3p_core" as ProjectId,
+        title: "Refactor auth middleware",
+        status: "completed",
+        latestRunId: "run_work_3" as RunId,
+        branch: "feat/auth",
+        pendingRequests: [],
+        updatedAt: new Date().toISOString(),
+      },
+    ]);
+    await h.engine.mirror.pollEnvironment("env_master" as EnvironmentId);
+    const wake2 = await h.engine.wakeDispatcher.flushScope(proj.id);
+    expect(wake2?.status).toBe("delivered");
+    expect(h.orchestratorWakeCalls).toHaveLength(2);
+    const call2 = h.orchestratorWakeCalls[1]!;
+    expect(call2.notification).toEqual({
+      source: "system",
+      outcome: "completed",
+      summary: 'Worker "Refactor auth middleware" finished',
+    });
+    // Compact delta wake omits repeated Policy / Goals dump while preserving untrusted boundaries
+    expect(call2.prompt).toContain("# Wake Update");
+    expect(call2.prompt).not.toContain("## Policy");
+    expect(call2.prompt).toContain("<UNTRUSTED_WORKER_OUTPUT");
+    expect(call2.prompt.length).toBeLessThan(call1.prompt.length);
+
+    // 3. Managed thread fails -> ActionFactory opens a new failed Action -> fingerprint changes -> full Wake Packet + outcome="failed"!
+    h.engine.wakeDispatcher.markWakeSettled(proj.id, "settled");
+    h.setShells([
+      {
+        environmentId: "env_master" as EnvironmentId,
+        threadId: "thr_managed_work" as ThreadId,
+        projectId: "t3p_core" as ProjectId,
+        title: "Refactor auth middleware",
+        status: "failed",
+        latestRunId: "run_work_4" as RunId,
+        branch: "feat/auth",
+        pendingRequests: [],
+        updatedAt: new Date().toISOString(),
+      },
+    ]);
+    await h.engine.mirror.pollEnvironment("env_master" as EnvironmentId);
+    const wake3 = await h.engine.wakeDispatcher.flushScope(proj.id);
+    expect(wake3?.status).toBe("delivered");
+    expect(h.orchestratorWakeCalls).toHaveLength(3);
+    const call3 = h.orchestratorWakeCalls[2]!;
+    expect(call3.notification).toEqual({
+      source: "system",
+      outcome: "failed",
+      summary: 'Worker "Refactor auth middleware" failed',
+    });
+    expect(call3.prompt).toContain("# Wake Packet");
+    expect(call3.prompt).toContain("## Open / Snoozed Actions");
+
+    // 4. Unmanaged thread linked to an active goal check ALSO wakes orchestrator,
+    //    and once state changes (new check added), full Wake Packet includes the new check!
+    h.engine.wakeDispatcher.markWakeSettled(proj.id, "settled");
+    h.engine.store.upsertThreadLink({
+      actor: "user",
+      checkId: check.id,
+      environmentId: "env_master" as EnvironmentId,
+      threadId: "thr_goal_linked" as ThreadId,
+      role: "works_for",
+      status: "linked",
+      createdBy: "user",
+    });
+    h.engine.store.createCheck({
+      actor: "user",
+      goalId: goal.id,
+      text: "Verify docs updated",
+      decider: "human",
+      verifierConfig: { kind: "none" },
+    });
+    h.setShells([
+      {
+        environmentId: "env_master" as EnvironmentId,
+        threadId: "thr_goal_linked" as ThreadId,
+        projectId: "t3p_core" as ProjectId,
+        title: "Goal worker",
+        status: "completed",
+        latestRunId: "run_linked_1" as RunId,
+        branch: "feat/goal",
+        pendingRequests: [],
+        updatedAt: new Date().toISOString(),
+      },
+    ]);
+    await h.engine.mirror.pollEnvironment("env_master" as EnvironmentId);
+    const wake4 = await h.engine.wakeDispatcher.flushScope(proj.id);
+    expect(wake4?.status).toBe("delivered");
+    expect(h.orchestratorWakeCalls).toHaveLength(4);
+    const call4 = h.orchestratorWakeCalls[3]!;
+    expect(call4.prompt).toContain("# Wake Packet");
+    expect(call4.prompt).toContain("Verify docs updated");
+
+    // 5. Human echo.orchestrator.send MUST NOT attach a system notification
+    await h.engine.handleRpc(ADMIN_USER, ECHO_RPC_METHODS.orchestratorSend, {
+      mutationId: "human_orch_msg",
+      echoProjectId: proj.id,
+      message: "Give me a quick status summary",
+    });
+    expect(h.orchestratorWakeCalls).toHaveLength(5);
+    expect(h.orchestratorWakeCalls[4]?.notification).toBeUndefined();
   });
 });

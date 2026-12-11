@@ -250,7 +250,11 @@ export class EchoEngine {
       },
     });
     this.widgetRepo = new WidgetRepository(this.host.echoHome);
-    const sandbox = options.sandbox ?? new SubprocessWidgetSandbox();
+    const sandbox =
+      options.sandbox ??
+      new SubprocessWidgetSandbox({
+        scratchDir: Path.join(this.host.echoHome, "cache", "widget-sandbox"),
+      });
     this.widgetRunner = new WidgetRunner(this.store, this.widgetRepo, sandbox, {
       readEchoState: async () => {
         const snap = this.store.getSnapshot();
@@ -385,14 +389,15 @@ export class EchoEngine {
         this.metrics.actionsCreated += 1;
       }
 
-      // 2. Resolve project scope for review loop, goal loop, and orchestrator wake
+      // 2. Resolve project scope & managed state for review loop, goal loop, and orchestrator wake
+      const managedThread = event.threadId
+        ? this.store.getManagedThread(event.environmentId, event.threadId)
+        : null;
       const projectId =
         (thread.projectId !== null
           ? this.store.findEchoProjectForMember(event.environmentId, thread.projectId)
           : null) ??
-        (event.threadId
-          ? (this.store.getManagedThread(event.environmentId, event.threadId)?.echoProjectId ?? null)
-          : null);
+        (managedThread?.echoProjectId ?? null);
 
       if (event.type === "run_settled" && event.threadId) {
         const status = (event.payload.status as "completed" | "failed" | "cancelled") ?? "completed";
@@ -420,26 +425,72 @@ export class EchoEngine {
         });
 
         if (projectId) {
-          this.goalLoop.evaluateProjectGoals(projectId, `thread_settled:${event.threadId}`);
-          this.wakeDispatcher.enqueueWake({
-            echoProjectId: projectId,
-            reason: `Thread "${thread.title}" settled (${status})`,
-            events: [event],
-          });
-          this.metrics.wakesEnqueued += 1;
+          const isManaged = managedThread?.managed === true;
+          const isReviewThread = managedThread?.purpose === "review";
+          const isLinkedToActiveGoal = this.isThreadLinkedToActiveGoal(
+            event.environmentId,
+            event.threadId,
+            projectId,
+          );
+          // Avoid waking the orchestrator or goal loop on cancelled runs, ReviewLoop-owned reviewer
+          // threads, or unmanaged solo developer threads unrelated to any active Goal (Issue #2).
+          const shouldWakeOrchestrator =
+            status !== "cancelled" && !isReviewThread && (isManaged || isLinkedToActiveGoal);
+          if (shouldWakeOrchestrator) {
+            this.goalLoop.evaluateProjectGoals(projectId, `thread_settled:${event.threadId}`);
+            this.wakeDispatcher.enqueueWake({
+              echoProjectId: projectId,
+              reason: `Thread "${thread.title}" settled (${status})`,
+              events: [event],
+            });
+            this.metrics.wakesEnqueued += 1;
+          }
         }
       } else if (
         (event.type === "needs_input" || event.type === "workflow_needs_input") &&
         projectId
       ) {
-        this.wakeDispatcher.enqueueWake({
-          echoProjectId: projectId,
-          reason: `Thread "${thread.title}" needs input`,
-          events: [event],
-        });
-        this.metrics.wakesEnqueued += 1;
+        // Tool approvals are strictly human-only (ActionGate) and unmanaged threads cannot be
+        // answered by the orchestrator (Invariant I8); ActionFactory already opened the Action.
+        const isApproval = event.payload.kind === "approval";
+        const isManaged = managedThread?.managed === true;
+        if (!isApproval && isManaged) {
+          this.wakeDispatcher.enqueueWake({
+            echoProjectId: projectId,
+            reason: `Thread "${thread.title}" needs input`,
+            events: [event],
+          });
+          this.metrics.wakesEnqueued += 1;
+        }
       }
     });
+  }
+
+  private isThreadLinkedToActiveGoal(
+    environmentId: EnvironmentId,
+    threadId: ThreadId,
+    echoProjectId: EchoProjectId,
+  ): boolean {
+    const snap = this.store.getSnapshot();
+    const activeGoalIds = new Set(
+      snap.goals
+        .filter((g) => g.echoProjectId === echoProjectId && g.status === "active")
+        .map((g) => g.id),
+    );
+    if (activeGoalIds.size === 0) return false;
+    const activeCheckIds = new Set(
+      snap.checks
+        .filter((c) => activeGoalIds.has(c.goalId) && c.status !== "removed")
+        .map((c) => c.id),
+    );
+    if (activeCheckIds.size === 0) return false;
+    return snap.links.some(
+      (link) =>
+        link.status !== "dismissed" &&
+        link.environmentId === environmentId &&
+        link.threadId === threadId &&
+        activeCheckIds.has(link.checkId),
+    );
   }
 
   async start(): Promise<void> {

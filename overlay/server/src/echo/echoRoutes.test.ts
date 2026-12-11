@@ -591,8 +591,9 @@ describe("echoRoutes loopback, auth header, query parsing & HTTP routes", () => 
             const echoServer = data.find((entry) => entry.name === "echo");
             expect(echoServer?.runtimeStatus).toBe("connected");
             expect(echoServer?.toolsError).toBeNull();
-            expect(Object.keys(echoServer?.tools ?? {}).length).toBe(15);
+            expect(Object.keys(echoServer?.tools ?? {}).length).toBe(16);
             expect(echoServer?.tools).toHaveProperty("echo_get_context");
+            expect(echoServer?.tools).toHaveProperty("echo_read_action");
             expect(echoServer?.tools).toHaveProperty("echo_create_action");
             expect(echoServer?.tools).toHaveProperty("echo_launch_thread");
             expect(echoServer?.tools).toHaveProperty("echo_build_widget");

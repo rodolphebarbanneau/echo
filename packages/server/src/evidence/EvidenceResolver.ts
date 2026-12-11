@@ -8,7 +8,7 @@ import { nowIso } from "../persistence/EchoStore.ts";
 
 function fitFieldToUtf8ByteBudget<T extends EvidenceBlock>(
   block: T,
-  field: "patch" | "markdown" | "note",
+  field: "patch" | "markdown" | "body" | "note" | "output" | "command",
   suffix: string,
   maxBytes: number,
   mutate: (text: string) => T,
@@ -77,7 +77,7 @@ export function enforceEvidenceByteCap(
           blocks.push(fitted);
           usedBytes += commaBytes + Buffer.byteLength(JSON.stringify(fitted), "utf8");
         }
-      } else if (block.kind === "excerpt" || block.kind === "note") {
+      } else if (block.kind === "excerpt") {
         const fitted = fitFieldToUtf8ByteBudget(
           block,
           "markdown",
@@ -89,17 +89,50 @@ export function enforceEvidenceByteCap(
           blocks.push(fitted);
           usedBytes += commaBytes + Buffer.byteLength(JSON.stringify(fitted), "utf8");
         }
-      } else if (block.kind === "command" && typeof block.note === "string") {
+      } else if (block.kind === "note") {
         const fitted = fitFieldToUtf8ByteBudget(
           block,
-          "note",
+          "body",
           "\n... [truncated]",
           remainingBytes,
-          (note) => ({ ...block, note }),
+          (body) => ({ ...block, body }),
         );
         if (fitted) {
           blocks.push(fitted);
           usedBytes += commaBytes + Buffer.byteLength(JSON.stringify(fitted), "utf8");
+        }
+      } else if (block.kind === "command") {
+        let candidate: EvidenceBlock | null = null;
+        if (typeof block.output === "string" && block.output.length > 0) {
+          candidate = fitFieldToUtf8ByteBudget(
+            block,
+            "output",
+            "\n... [truncated]",
+            remainingBytes,
+            (output) => ({ ...block, output }),
+          );
+        }
+        if (!candidate && typeof block.note === "string" && block.note.length > 0) {
+          candidate = fitFieldToUtf8ByteBudget(
+            block,
+            "note",
+            "\n... [truncated]",
+            remainingBytes,
+            (note) => ({ ...block, note }),
+          );
+        }
+        if (!candidate) {
+          candidate = fitFieldToUtf8ByteBudget(
+            block,
+            "command",
+            " ... [truncated]",
+            remainingBytes,
+            (command) => ({ ...block, command }),
+          );
+        }
+        if (candidate) {
+          blocks.push(candidate);
+          usedBytes += commaBytes + Buffer.byteLength(JSON.stringify(candidate), "utf8");
         }
       }
     }

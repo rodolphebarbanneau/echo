@@ -65,7 +65,7 @@ jobs:
             SIGNED="${INPUT_SIGNED:-false}"
           fi
           IS_PRERELEASE="false"
-          if [[ "${VERSION}" == *-* ]]; then
+          if [[ "${VERSION}" == *-nightly.* || "${VERSION}" == *-pr.* || "${VERSION}" == *-preview.* ]]; then
             IS_PRERELEASE="true"
           fi
           echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
@@ -227,6 +227,7 @@ jobs:
         env:
           ECHO_VERSION: ${{ needs.preflight.outputs.version }}
           ECHO_SIGNED: ${{ needs.preflight.outputs.signed }}
+          ECHO_DESKTOP_UPDATE_REPOSITORY: ${{ github.repository }}
           T3CODE_DESKTOP_REUSE_RESOURCE_MONITOR: ${{ matrix.platform == 'win' && 'true' || 'false' }}
           CSC_LINK: ${{ secrets.CSC_LINK }}
           CSC_KEY_PASSWORD: ${{ secrets.CSC_KEY_PASSWORD }}
@@ -259,6 +260,17 @@ jobs:
             --output-dir "dist/desktop/${{ matrix.artifact_name }}" \
             "${EXTRA_ARGS[@]}"
 
+      - name: Disambiguate macOS x64 updater manifest before artifact upload
+        if: matrix.platform == 'mac' && matrix.arch == 'x64'
+        shell: bash
+        run: |
+          OUT_DIR="dist/desktop/${{ matrix.artifact_name }}"
+          for MANIFEST in "${OUT_DIR}/latest-mac.yml" "${OUT_DIR}/nightly-mac.yml"; do
+            if [[ -f "${MANIFEST}" ]]; then
+              mv "${MANIFEST}" "${MANIFEST%.yml}-x64.yml"
+            fi
+          done
+
       - name: Upload installer artifacts
         uses: actions/upload-artifact@v4
         with:
@@ -274,6 +286,17 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Checkout pinned upstream/t3code submodule for manifest merger
+        shell: bash
+        run: git submodule update --init --depth=1 upstream/t3code
+
+      - name: Setup Node.js for updater manifest merge
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: upstream/t3code/package.json
 
       - name: Download all desktop installer artifacts
         uses: actions/download-artifact@v4
@@ -282,10 +305,42 @@ jobs:
           path: release-artifacts
           merge-multiple: true
 
-      - name: Prune intermediate build files
+      - name: Prune intermediate build files and merge multi-arch macOS manifest
         shell: bash
+        env:
+          ECHO_VERSION: ${{ needs.preflight.outputs.version }}
         run: |
-          rm -rf release-artifacts/*-unpacked release-artifacts/builder-debug.yml release-artifacts/*.blockmap release-artifacts/SHA256SUMS.txt
+          rm -rf release-artifacts/*-unpacked release-artifacts/builder-debug.yml release-artifacts/SHA256SUMS.txt
+          CHANNEL_PREFIX="latest"
+          if [[ "${ECHO_VERSION}" == *-nightly.* ]]; then
+            CHANNEL_PREFIX="nightly"
+          fi
+          MAC_PRIMARY="release-artifacts/${CHANNEL_PREFIX}-mac.yml"
+          MAC_X64="release-artifacts/${CHANNEL_PREFIX}-mac-x64.yml"
+          if [[ -f "${MAC_PRIMARY}" && -f "${MAC_X64}" ]]; then
+            node scripts/merge-update-manifests.ts mac "${MAC_PRIMARY}" "${MAC_X64}" "${MAC_PRIMARY}"
+            rm -f "${MAC_X64}"
+          fi
+          for REQUIRED in \
+            "release-artifacts/${CHANNEL_PREFIX}.yml" \
+            "release-artifacts/${CHANNEL_PREFIX}-mac.yml" \
+            "release-artifacts/${CHANNEL_PREFIX}-linux.yml" \
+            "release-artifacts/${CHANNEL_PREFIX}-linux-arm64.yml"; do
+            if [[ ! -f "${REQUIRED}" ]]; then
+              echo "ERROR: Missing required electron-updater manifest: ${REQUIRED}" >&2
+              ls -la release-artifacts >&2
+              exit 1
+            fi
+          done
+          if ! grep -q "arm64" "release-artifacts/${CHANNEL_PREFIX}-mac.yml" || ! grep -q "x64" "release-artifacts/${CHANNEL_PREFIX}-mac.yml"; then
+            echo "ERROR: Merged ${CHANNEL_PREFIX}-mac.yml must include both arm64 and x64 entries" >&2
+            cat "release-artifacts/${CHANNEL_PREFIX}-mac.yml" >&2
+            exit 1
+          fi
+          if ! ls release-artifacts/*.blockmap >/dev/null 2>&1; then
+            echo "ERROR: Missing *.blockmap delta files in release-artifacts" >&2
+            exit 1
+          fi
 
       - name: Generate combined SHA256SUMS.txt
         shell: bash
@@ -304,8 +359,8 @@ jobs:
           - **macOS (Apple Silicon):** `Echo-${{ needs.preflight.outputs.version }}-arm64.dmg` / `.zip`
           - **macOS (Intel):** `Echo-${{ needs.preflight.outputs.version }}-x64.dmg` / `.zip`
           - **Windows (x64):** `Echo-${{ needs.preflight.outputs.version }}-x64.exe`
-          - **Linux (x64):** `Echo-${{ needs.preflight.outputs.version }}-x86_64.AppImage` / `Echo-${{ needs.preflight.outputs.version }}-amd64.deb`
-          - **Linux (arm64):** `Echo-${{ needs.preflight.outputs.version }}-arm64.AppImage` / `Echo-${{ needs.preflight.outputs.version }}-arm64.deb`
+          - **Linux (x64):** `Echo-x86_64.AppImage` / `Echo-${{ needs.preflight.outputs.version }}-amd64.deb`
+          - **Linux (arm64):** `Echo-arm64.AppImage` / `Echo-${{ needs.preflight.outputs.version }}-arm64.deb`
 
           ### Verification
           Verify any download against `SHA256SUMS.txt`:
@@ -313,9 +368,9 @@ jobs:
           sha256sum -c SHA256SUMS.txt --ignore-missing
           ```
 
-          ### Alpha Release Notes
+          ### Release Notes
           - Echo Desktop stores its own isolated Electron profile (`echo-v1`) and data directory (`~/.echo/userdata`), so it installs cleanly alongside stock T3 Code without colliding on `~/.t3`.
-          - Unsigned alpha builds check `rodolphebarbanneau/echo` GitHub Releases for newer Echo installers (and open the matching verified download) rather than auto-installing upstream T3 Code binaries.
+          - Native in-app updates are enabled via `electron-updater` on Windows (NSIS), Linux (AppImage & `.deb`), and signed macOS. Unsigned macOS builds download and cryptographically verify the matching `.dmg` in-app and mount it directly in Finder.
           - If this build is unsigned:
             - **macOS:** Right-click `Echo.app` -> **Open** (or `xattr -dr com.apple.quarantine /Applications/Echo.app`).
             - **Windows:** Click **More info** -> **Run anyway** on the SmartScreen prompt.
@@ -328,4 +383,5 @@ jobs:
           name: Echo ${{ needs.preflight.outputs.version }}
           body_path: release-notes.md
           prerelease: ${{ needs.preflight.outputs.is_prerelease == 'true' }}
+          make_latest: ${{ needs.preflight.outputs.is_prerelease == 'true' && 'false' || 'true' }}
           files: release-artifacts/*

@@ -2,6 +2,7 @@ import {
   DEFAULT_ORCHESTRATOR_PROFILE,
   type EchoProjectId,
   type FleetEvent,
+  type ThreadId,
   type WakeId,
   type WakeRecord,
 } from "@echo/contracts";
@@ -10,7 +11,11 @@ import type { T3Gateway } from "../fleet/T3Gateway.ts";
 import { newId, nowIso, type EchoStore } from "../persistence/EchoStore.ts";
 import type { Budgets } from "./Budgets.ts";
 import type { OrchestratorThreads } from "./OrchestratorThreads.ts";
-import { buildWakePacket } from "./WakePacket.ts";
+import {
+  buildWakeNotification,
+  buildWakePacket,
+  computeWakeContextFingerprint,
+} from "./WakePacket.ts";
 
 interface PendingBucket {
   reason: string;
@@ -44,6 +49,10 @@ export class WakeDispatcher {
   private readonly inFlightTtlMs: number;
   private readonly buckets = new Map<string, PendingBucket>();
   private readonly inFlight = new Map<string, { readonly wake: WakeRecord; readonly startedAtMs: number }>();
+  private readonly lastDeliveredContext = new Map<
+    string,
+    { readonly threadId: ThreadId; readonly fingerprint: string }
+  >();
 
   constructor(
     store: EchoStore,
@@ -261,14 +270,29 @@ export class WakeDispatcher {
 
     try {
       const binding = await this.threads.ensureOrchestratorWorkspace(echoProjectId);
+      const fingerprint = computeWakeContextFingerprint({ store: this.store, echoProjectId });
+      const prevContext = this.lastDeliveredContext.get(key);
+      const compact =
+        activeThreadId !== null &&
+        prevContext !== undefined &&
+        prevContext.threadId === activeThreadId &&
+        prevContext.fingerprint === fingerprint;
       const prompt = buildWakePacket({
         store: this.store,
         mirror: this.mirror,
         echoProjectId,
         reason: bucket.reason,
         events: bucket.events,
+        compact,
       });
       const project = echoProjectId ? this.store.getProject(echoProjectId) : null;
+      const notification = buildWakeNotification({
+        echoProjectId,
+        projectName: project?.name ?? null,
+        reason: bucket.reason,
+        events: bucket.events,
+        mirror: this.mirror,
+      });
       const sent = await this.gateway.sendMasterOrchestratorWake({
         orchestratorThreadId: activeThreadId,
         workspacePath: binding.workspacePath,
@@ -280,8 +304,10 @@ export class WakeDispatcher {
         model: profile.model,
         ...(profile.effort === undefined ? {} : { effort: profile.effort }),
         prompt,
+        notification,
       });
       this.threads.recordWakeDelivered(echoProjectId, sent.threadId);
+      this.lastDeliveredContext.set(key, { threadId: sent.threadId, fingerprint });
       const delivered: WakeRecord = this.store.saveWake("system:wake_dispatcher", {
         ...queued,
         status: "delivered",

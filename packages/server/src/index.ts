@@ -13,7 +13,9 @@ export { ReviewLoop, type ReviewLoopResult } from "./engine/ReviewLoop.ts";
 export { WakeDispatcher, type WakeDispatcherOptions } from "./engine/WakeDispatcher.ts";
 export {
   MAX_WAKE_PACKET_CHARS,
+  buildWakeNotification,
   buildWakePacket,
+  computeWakeContextFingerprint,
   wrapUntrustedWorkerOutput,
 } from "./engine/WakePacket.ts";
 export { buildHomeOrchestratorBrief, buildProjectOrchestratorBrief } from "./engine/prompts.ts";
@@ -32,6 +34,7 @@ export type {
   GatewayShellDelta,
   GatewayThreadDigest,
   GatewayThreadShell,
+  OrchestratorWakeNotification,
   T3Gateway,
 } from "./fleet/T3Gateway.ts";
 export { T3GatewayLive } from "./fleet/T3GatewayLive.ts";
@@ -41,6 +44,16 @@ export {
   type McpJsonRpcRequest,
   type McpJsonRpcResponse,
 } from "./mcp/EchoMcpServer.ts";
+export {
+  MAX_MCP_RESULT_BYTES,
+  cutUtf16Safe,
+  enforceMcpByteBudget,
+  jsonUtf8ByteLength,
+  sliceUtf16Safe,
+  truncateChars,
+  truncateStringToUtf8Bytes,
+  utf8ByteLength,
+} from "./mcp/mcpResponseBudget.ts";
 export { EchoDatabase, EchoDatabaseVersionError } from "./persistence/EchoDatabase.ts";
 export {
   BUILTIN_WIDGET_SLUGS,

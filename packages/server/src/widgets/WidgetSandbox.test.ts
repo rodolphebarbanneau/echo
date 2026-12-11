@@ -1068,4 +1068,119 @@ describe("WidgetSandbox security, SDK parity & isolation (Spec 5.6, 8.2, 8.4)", 
     expect(store.getWidget(saved.id)).toBeNull();
     expect(repo.readFiles(slug)).toEqual({});
   });
+
+  it("sets ELECTRON_RUN_AS_NODE=1 in minimal child env without leaking it to exec.run, heals deleted harness files, and flushes large payloads cleanly (Issue #1)", async () => {
+    // 1. Minimal child env ALWAYS sets ELECTRON_RUN_AS_NODE=1 while scrubbing secrets
+    const minimalEnv = buildMinimalChildEnv({
+      PATH: "/usr/bin",
+      ANTHROPIC_API_KEY: "secret-key",
+      ECHO_TOKEN: "secret-tok",
+    });
+    expect(minimalEnv.ELECTRON_RUN_AS_NODE).toBe("1");
+    expect(minimalEnv.PATH).toBe("/usr/bin");
+    expect(minimalEnv.ANTHROPIC_API_KEY).toBeUndefined();
+    expect(minimalEnv.ECHO_TOKEN).toBeUndefined();
+
+    // Even if source env explicitly sets ELECTRON_RUN_AS_NODE=0, minimal child env forces "1"
+    expect(buildMinimalChildEnv({ ELECTRON_RUN_AS_NODE: "0" }).ELECTRON_RUN_AS_NODE).toBe("1");
+
+    // 2. Scrubbed exec.run env MUST NOT leak ELECTRON_RUN_AS_NODE to user commands
+    const execEnv = buildScrubbedSafeEnv({
+      PATH: "/usr/bin",
+      ELECTRON_RUN_AS_NODE: "1",
+      OPENAI_API_KEY: "secret",
+    });
+    expect(execEnv.ELECTRON_RUN_AS_NODE).toBeUndefined();
+    expect(execEnv.OPENAI_API_KEY).toBeUndefined();
+
+    // 3. Self-healing harness recreation if OS temp cleaner deletes scratchDir between runs
+    const scratchDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "echo-sandbox-heal-"));
+    cleanups.push(() => NodeFS.rmSync(scratchDir, { recursive: true, force: true }));
+    const sandbox = new SubprocessWidgetSandbox({ scratchDir });
+    // Wipe the harness file after construction to simulate OS temp cleaner
+    for (const entry of NodeFS.readdirSync(scratchDir)) {
+      NodeFS.rmSync(NodePath.join(scratchDir, entry), { force: true });
+    }
+    expect(NodeFS.readdirSync(scratchDir)).toHaveLength(0);
+
+    // 4. Large payload (>70 KiB data) + TS type stripping flushes cleanly before child exits
+    const largeWidgetFiles = {
+      "widget.json": JSON.stringify(BASE_MANIFEST),
+      "index.ts": `
+        import { defineWidget, ui } from "@echo/widget-sdk";
+        interface LargeData { readonly blob: string; readonly count: number; }
+        export default defineWidget({
+          async read(): Promise<LargeData> {
+            return { blob: "x".repeat(75_000), count: 75_000 };
+          },
+          render(data: LargeData, { size }) {
+            return ui.stat(String(data.count), "Size " + size, { tone: "ok" });
+          },
+        });
+      `,
+    };
+    for (const size of ["s", "l", "xl"] as const) {
+      const res = await sandbox.run({
+        slug: "demo-status",
+        manifest: BASE_MANIFEST,
+        approvedCapabilities: {},
+        size,
+        config: {},
+        bridge: RICH_BRIDGE,
+        files: largeWidgetFiles,
+      });
+      expect((res.data as { count: number; blob: string }).count).toBe(75_000);
+      expect((res.data as { blob: string }).blob.length).toBe(75_000);
+      expect(res.tree).toEqual({
+        type: "stat",
+        value: "75000",
+        label: `Size ${size}`,
+        tone: "ok",
+      });
+    }
+    expect(NodeFS.readdirSync(scratchDir).some((f) => f.endsWith(".mjs"))).toBe(true);
+
+    // 5. Real bundled Electron binary smoke test (when Electron dist is installed in workspace)
+    const candidateElectronBins = [
+      NodePath.resolve(
+        import.meta.dirname,
+        "../../../../apps/desktop/node_modules/electron/dist",
+        NodeProcess.platform === "win32"
+          ? "electron.exe"
+          : NodeProcess.platform === "darwin"
+            ? "Electron.app/Contents/MacOS/Electron"
+            : "electron",
+      ),
+      NodePath.resolve(
+        import.meta.dirname,
+        "../../../../.build/t3code/apps/desktop/node_modules/electron/dist",
+        NodeProcess.platform === "win32"
+          ? "electron.exe"
+          : NodeProcess.platform === "darwin"
+            ? "Electron.app/Contents/MacOS/Electron"
+            : "electron",
+      ),
+    ];
+    const electronBin = candidateElectronBins.find((candidate) => NodeFS.existsSync(candidate));
+    if (electronBin) {
+      const electronSandbox = new SubprocessWidgetSandbox({ scratchDir, execPath: electronBin });
+      for (const size of ["s", "l", "xl"] as const) {
+        const electronRes = await electronSandbox.run({
+          slug: "demo-status",
+          manifest: BASE_MANIFEST,
+          approvedCapabilities: {},
+          size,
+          config: {},
+          bridge: RICH_BRIDGE,
+          files: largeWidgetFiles,
+        });
+        expect(electronRes.tree).toEqual({
+          type: "stat",
+          value: "75000",
+          label: `Size ${size}`,
+          tone: "ok",
+        });
+      }
+    }
+  });
 });

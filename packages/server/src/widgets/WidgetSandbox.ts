@@ -56,6 +56,9 @@ export function buildScrubbedSafeEnv(
 /**
  * Minimal OS environment for spawning the sandboxed child Node runtime
  * so Windows crypto/DNS initialization succeeds while leaking zero secrets.
+ * Always sets `ELECTRON_RUN_AS_NODE=1` so packaged Echo Desktop (`process.execPath` = Echo.exe / Electron)
+ * runs the sandbox harness in headless Node mode instead of booting a second Electron GUI instance
+ * that trips the single-instance lock and exits with code 130 (Issue #1).
  */
 export function buildMinimalChildEnv(
   sourceEnv: Readonly<Record<string, string | undefined>> = NodeProcess.env,
@@ -67,6 +70,7 @@ export function buildMinimalChildEnv(
       out[key] = value;
     }
   }
+  out.ELECTRON_RUN_AS_NODE = "1";
   return out;
 }
 
@@ -105,6 +109,7 @@ export interface WidgetSandbox {
 
 export interface SubprocessWidgetSandboxOptions {
   readonly scratchDir?: string;
+  readonly execPath?: string;
   readonly httpFetcher?: (
     url: URL,
     headers: Record<string, string>,
@@ -620,7 +625,10 @@ const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity 
 let activeDeliverRpc = null;
 
 function sendResult(payload) {
-  process.stdout.write(JSON.stringify({ type: "result", ...payload }) + "\\n");
+  const serialized = JSON.stringify({ type: "result", ...payload }) + "\\n";
+  return new Promise((resolve) => {
+    process.stdout.write(serialized, () => resolve());
+  });
 }
 
 const IN_REALM_BOOTSTRAP = ${JSON.stringify(IN_REALM_BOOTSTRAP_SOURCE)};
@@ -1041,14 +1049,14 @@ async function runPayload(msg) {
     }
     const tree = JSON.parse(String(treeJson ?? "null"));
 
-    sendResult({
+    await sendResult({
       ok: true,
       data,
       tree,
       durationMs: Math.max(1, Date.now() - startMs),
     });
   } catch (err) {
-    sendResult({
+    await sendResult({
       ok: false,
       error: err instanceof Error ? err.message : String(err),
       durationMs: Math.max(1, Date.now() - startMs),
@@ -1065,7 +1073,7 @@ rl.on("line", (line) => {
     return;
   }
   if (msg.type === "run") {
-    void runPayload(msg).then(() => process.exit(0));
+    void runPayload(msg).finally(() => process.exit(0));
   } else if (msg.type === "rpc_response") {
     if (activeDeliverRpc) {
       const payloadJson = msg.error
@@ -1084,19 +1092,19 @@ rl.on("line", (line) => {
  * host-enforced capability brokerage (including SSRF private/loopback IP blocking and WidgetUiNode validation).
  */
 export class SubprocessWidgetSandbox implements WidgetSandbox {
+  private readonly scratchDir: string;
+  private readonly execPath: string;
   private readonly harnessPath: string;
   private readonly httpFetcher: NonNullable<SubprocessWidgetSandboxOptions["httpFetcher"]>;
 
   constructor(options?: string | SubprocessWidgetSandboxOptions) {
     const opts: SubprocessWidgetSandboxOptions =
       typeof options === "string" ? { scratchDir: options } : (options ?? {});
-    const dir = opts.scratchDir ?? NodePath.join(NodeOS.tmpdir(), "echo-widget-sandbox");
-    NodeFS.mkdirSync(dir, { recursive: true });
+    this.scratchDir = opts.scratchDir ?? NodePath.join(NodeOS.tmpdir(), "echo-widget-sandbox");
+    this.execPath = opts.execPath ?? NodeProcess.execPath;
     const hash = NodeCrypto.createHash("sha256").update(SANDBOX_HARNESS_SOURCE).digest("hex").slice(0, 12);
-    this.harnessPath = NodePath.join(dir, `harness-${hash}.mjs`);
-    if (!NodeFS.existsSync(this.harnessPath)) {
-      NodeFS.writeFileSync(this.harnessPath, SANDBOX_HARNESS_SOURCE, "utf8");
-    }
+    this.harnessPath = NodePath.join(this.scratchDir, `harness-${hash}.mjs`);
+    this.ensureHarnessFile();
     this.httpFetcher =
       opts.httpFetcher ??
       (async (url, headers, signal) => {
@@ -1111,30 +1119,80 @@ export class SubprocessWidgetSandbox implements WidgetSandbox {
       });
   }
 
+  private ensureHarnessFile(): string {
+    NodeFS.mkdirSync(this.scratchDir, { recursive: true });
+    if (!NodeFS.existsSync(this.harnessPath)) {
+      const tmpPath = `${this.harnessPath}.${NodeProcess.pid}.${NodeCrypto.randomBytes(6).toString("hex")}.tmp`;
+      try {
+        NodeFS.writeFileSync(tmpPath, SANDBOX_HARNESS_SOURCE, "utf8");
+        NodeFS.renameSync(tmpPath, this.harnessPath);
+      } catch (err) {
+        try {
+          NodeFS.rmSync(tmpPath, { force: true });
+        } catch {
+          // ignore temp cleanup failure
+        }
+        if (!NodeFS.existsSync(this.harnessPath)) {
+          throw err;
+        }
+      }
+    }
+    return this.harnessPath;
+  }
+
   async run(request: WidgetExecutionRequest): Promise<WidgetExecutionResult> {
     const startMs = Date.now();
+    const harnessPath = this.ensureHarnessFile();
     const emptyCwd = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "echo-w-run-"));
 
     try {
       return await new Promise<WidgetExecutionResult>((resolve, reject) => {
         const child = NodeChildProcess.spawn(
-          NodeProcess.execPath,
-          ["--max-old-space-size=32", "--disable-warning=ExperimentalWarning", this.harnessPath],
+          this.execPath,
+          ["--max-old-space-size=32", "--disable-warning=ExperimentalWarning", harnessPath],
           {
             cwd: emptyCwd,
             env: buildMinimalChildEnv(),
             stdio: ["pipe", "pipe", "pipe"],
+            windowsHide: true,
           },
         );
 
         let settled = false;
         let stderrText = "";
         let stdoutBuf = "";
+        let diagnosticStdout = "";
+
+        const appendDiagnosticStdout = (text: string) => {
+          if (diagnosticStdout.length >= MAX_CHILD_STDERR_BYTES) return;
+          const prefix = diagnosticStdout.length > 0 ? "\n" : "";
+          diagnosticStdout += `${prefix}${text}`.slice(0, MAX_CHILD_STDERR_BYTES - diagnosticStdout.length);
+        };
+
+        const safeWriteStdin = (payload: string) => {
+          if (settled || child.stdin.destroyed || !child.stdin.writable) return;
+          try {
+            child.stdin.write(payload);
+          } catch {
+            // Child closed stdin early; close/error handlers will report the failure cleanly.
+          }
+        };
+
+        // Guard pipe streams against EPIPE/ERR_STREAM_DESTROYED crashes when a child exits mid-write.
+        child.stdin.on("error", () => {});
+        child.stdout.on("error", () => {});
+        child.stderr.on("error", () => {});
 
         const wallTimer = setTimeout(() => {
           if (!settled) {
             settled = true;
-            child.kill("SIGKILL");
+            if (child.exitCode === null && child.signalCode === null) {
+              try {
+                child.kill("SIGKILL");
+              } catch {
+                // already exited
+              }
+            }
             reject(new Error(`Widget "${request.slug}" exceeded wall-clock limit (${WIDGET_LIMITS.readWallMs}ms).`));
           }
         }, WIDGET_LIMITS.readWallMs);
@@ -1143,10 +1201,12 @@ export class SubprocessWidgetSandbox implements WidgetSandbox {
           if (settled) return;
           settled = true;
           clearTimeout(wallTimer);
-          try {
-            child.kill("SIGKILL");
-          } catch {
-            // already exited
+          if (child.exitCode === null && child.signalCode === null) {
+            try {
+              child.kill("SIGKILL");
+            } catch {
+              // already exited
+            }
           }
           fn();
         };
@@ -1161,12 +1221,22 @@ export class SubprocessWidgetSandbox implements WidgetSandbox {
           finish(() => reject(err));
         });
 
-        child.on("close", (code) => {
+        child.on("close", (code, signal) => {
           if (!settled) {
+            const trailingStdout = stdoutBuf.trim();
+            if (trailingStdout) {
+              appendDiagnosticStdout(trailingStdout);
+            }
+            const detailParts: Array<string> = [];
+            if (stderrText.trim()) detailParts.push(stderrText.trim());
+            if (diagnosticStdout.trim()) detailParts.push(`stdout: ${diagnosticStdout.trim()}`);
+            const exitDescriptor = signal
+              ? `code=${code ?? "null"}, signal=${signal}`
+              : `code=${code ?? "null"}`;
             finish(() =>
               reject(
                 new Error(
-                  `Widget sandbox process exited unexpectedly (code=${code ?? "null"}): ${stderrText.trim() || "no output"}`,
+                  `Widget sandbox process exited unexpectedly (${exitDescriptor}): ${detailParts.join(" | ") || "no output"}`,
                 ),
               ),
             );
@@ -1197,6 +1267,7 @@ export class SubprocessWidgetSandbox implements WidgetSandbox {
             try {
               msg = JSON.parse(line) as Record<string, unknown>;
             } catch {
+              appendDiagnosticStdout(line);
               continue;
             }
 
@@ -1207,20 +1278,16 @@ export class SubprocessWidgetSandbox implements WidgetSandbox {
                 (msg.params as Record<string, unknown>) ?? {},
               )
                 .then((value) => {
-                  if (!settled && child.stdin.writable) {
-                    child.stdin.write(`${JSON.stringify({ type: "rpc_response", id: msg.id, value })}\n`);
-                  }
+                  safeWriteStdin(`${JSON.stringify({ type: "rpc_response", id: msg.id, value })}\n`);
                 })
                 .catch((err) => {
-                  if (!settled && child.stdin.writable) {
-                    child.stdin.write(
-                      `${JSON.stringify({
-                        type: "rpc_response",
-                        id: msg.id,
-                        error: err instanceof Error ? err.message : String(err),
-                      })}\n`,
-                    );
-                  }
+                  safeWriteStdin(
+                    `${JSON.stringify({
+                      type: "rpc_response",
+                      id: msg.id,
+                      error: err instanceof Error ? err.message : String(err),
+                    })}\n`,
+                  );
                 });
             } else if (msg.type === "result") {
               if (!msg.ok) {
@@ -1276,7 +1343,7 @@ export class SubprocessWidgetSandbox implements WidgetSandbox {
           }
         });
 
-        child.stdin.write(
+        safeWriteStdin(
           `${JSON.stringify({
             type: "run",
             slug: request.slug,
@@ -1485,6 +1552,7 @@ export class SubprocessWidgetSandbox implements WidgetSandbox {
             maxBuffer: matched.maxOutputBytes,
             encoding: "utf8",
             env: buildScrubbedSafeEnv(),
+            windowsHide: true,
           });
           return { exitCode: 0, stdout, stderr };
         } catch (err) {

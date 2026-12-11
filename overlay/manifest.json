@@ -65,6 +65,7 @@
     { "from": "overlay/desktop/src/main.ts", "to": "apps/desktop/src/main.ts" },
     { "from": "overlay/desktop/src/window/DesktopApplicationMenu.ts", "to": "apps/desktop/src/window/DesktopApplicationMenu.ts" },
     { "from": "overlay/desktop/resources/installer.nsh", "to": "apps/desktop/resources/installer.nsh" },
+    { "from": "overlay/desktop/resources/echo-unsigned-macos", "to": "apps/desktop/resources/echo-unsigned-macos" },
     { "from": "overlay/desktop/resources/linux/com.echo.desktop.metainfo.xml", "to": "apps/desktop/resources/linux/com.echo.desktop.metainfo.xml" },
     { "from": "overlay/desktop/resources/dmg/dmg-background-latest.svg", "to": "apps/desktop/resources/dmg/dmg-background-latest.svg" },
     { "from": "overlay/desktop/resources/dmg/dmg-background-nightly.svg", "to": "apps/desktop/resources/dmg/dmg-background-nightly.svg" },

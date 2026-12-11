@@ -54,9 +54,13 @@ function EchoAboutSettingsRoute() {
     download: "Download",
     install: "Install",
   };
+  const downloadingLabel =
+    typeof updateState?.downloadPercent === "number"
+      ? `Downloading (${Math.floor(updateState.downloadPercent)}%)…`
+      : "Downloading…";
   const statusLabel: Record<string, string> = {
     checking: "Checking…",
-    downloading: "Downloading…",
+    downloading: downloadingLabel,
     "up-to-date": "Up to Date",
   };
   const buttonLabel =
@@ -64,9 +68,15 @@ function EchoAboutSettingsRoute() {
 
   const disabledReason = hasDesktopBridge ? getDesktopUpdateDisabledReason(updateState) : null;
   const description =
-    action === "download" || action === "install"
-      ? "Update available."
-      : (disabledReason ?? ECHO_ABOUT_DESCRIPTION);
+    updateState?.status === "downloading"
+      ? typeof updateState.downloadPercent === "number"
+        ? `Downloading update (${Math.floor(updateState.downloadPercent)}%)…`
+        : "Downloading update…"
+      : action === "install"
+        ? `Update v${updateState?.downloadedVersion ?? updateState?.availableVersion ?? ""} ready to install.`
+        : action === "download"
+          ? `Update v${updateState?.availableVersion ?? ""} available.`
+          : (disabledReason ?? ECHO_ABOUT_DESCRIPTION);
 
   const handleUpdateButtonClick = async () => {
     const bridge = window.desktopBridge;

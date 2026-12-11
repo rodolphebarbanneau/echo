@@ -138,7 +138,7 @@ const DESKTOP_CHECKS: ReadonlyArray<{
   },
   {
     file: "src/main.ts",
-    mustContain: ["EchoGitHubUpdates.decorate(DesktopUpdates.layer)"],
+    mustContain: ["EchoGitHubUpdates.decorate(DesktopUpdates.layer"],
     mustNotContain: [],
   },
   {

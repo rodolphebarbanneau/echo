@@ -1,13 +1,16 @@
 import {
   ECHO_MCP_TOOL_NAMES,
+  type Action,
   type ActionId,
   type ActionOption,
   type ActionRecommendation,
   type BoardId,
+  type EchoMcpContextSection,
   type EchoMcpEffectResult,
   type EchoMcpToolName,
   type EchoProjectId,
   type EnvironmentId,
+  type EvidenceBlock,
   type EvidenceReference,
   type GoalCheckId,
   type GoalId,
@@ -30,6 +33,14 @@ import type { T3Gateway } from "../fleet/T3Gateway.ts";
 import { isBuiltinWidgetSlug, newId, nowIso, type EchoStore } from "../persistence/EchoStore.ts";
 import type { WidgetRepository } from "../widgets/WidgetRepository.ts";
 import type { WidgetRunner } from "../widgets/WidgetRunner.ts";
+import {
+  MAX_MCP_RESULT_BYTES,
+  enforceMcpByteBudget,
+  sliceUtf16Safe,
+  truncateChars,
+  truncateStringToUtf8Bytes,
+  utf8ByteLength,
+} from "./mcpResponseBudget.ts";
 
 export interface McpJsonRpcRequest {
   readonly jsonrpc?: string;
@@ -70,8 +81,25 @@ const DEFAULT_MCP_PROTOCOL_VERSION = SUPPORTED_MCP_PROTOCOL_VERSIONS[0];
 const READ_ONLY_ECHO_MCP_TOOLS = new Set<EchoMcpToolName>([
   "echo_get_context",
   "echo_read_thread",
+  "echo_read_action",
   "echo_read_widget",
   "echo_check_widget",
+]);
+
+const VALID_CONTEXT_SECTIONS: ReadonlySet<EchoMcpContextSection> = new Set([
+  "projects",
+  "policy",
+  "rules",
+  "goals",
+  "checks",
+  "openActions",
+  "recentlyHandledActions",
+  "managedThreads",
+  "remainingBudgets",
+  "members",
+  "environments",
+  "widgets",
+  "boards",
 ]);
 
 function negotiateProtocolVersion(requested: unknown): string {
@@ -103,6 +131,7 @@ function toolAnnotationsFor(name: EchoMcpToolName): McpToolAnnotations {
 const HOME_ALLOWED_TOOLS = new Set<string>([
   "echo_get_context",
   "echo_read_thread",
+  "echo_read_action",
   "echo_route",
   "echo_build_widget",
 ]);
@@ -253,11 +282,12 @@ export interface EchoMcpServerDeps {
  * Loopback-only Streamable HTTP MCP server for Master orchestrators and dedicated Widget Builder threads (Spec 5.3, 7.1, I1, I7).
  * - Authenticates every request with a scoped bearer token bound at workspace setup.
  * - Enforces strict 3-scope isolation (I7):
- *   - Home orchestrator: read-only visibility + `echo_route` + `echo_build_widget` (4 tools).
- *   - Project orchestrator: project-scoped read/action/effect tools + `echo_build_widget` (15 tools; never edits widgets inline).
+ *   - Home orchestrator: read-only visibility (`echo_get_context`, `echo_read_thread`, `echo_read_action`) + `echo_route` + `echo_build_widget` (5 tools).
+ *   - Project orchestrator: project-scoped read/action/effect tools + `echo_build_widget` (16 tools; never edits widgets inline).
  *   - Widget Builder thread: strictly locked to one widget slug with `echo_get_context`, `echo_read_widget`, `echo_upsert_widget`, `echo_check_widget` (4 tools).
  * - Exposes ZERO tools to set `check.met` (I1) or alter `ProjectPolicy`.
- * - Emits full JSON Schema `inputSchema` definitions for all 19 tools and validates required args.
+ * - Emits full JSON Schema `inputSchema` definitions for all 20 tools and validates required args.
+ * - Enforces a hard `MAX_MCP_RESULT_BYTES` (20 KB UTF-8) inline response budget across all tools.
  * - Deduplicates mutating tool calls using `idempotencyKey`.
  */
 export class EchoMcpServer {
@@ -460,14 +490,15 @@ export class EchoMcpServer {
             : {};
         try {
           const result = await this.callTool(binding, name, args);
+          const bounded = enforceMcpByteBudget(result, MAX_MCP_RESULT_BYTES);
           return {
             status: 200,
             response: {
               jsonrpc: "2.0",
               id: reqId,
               result: {
-                content: [{ type: "text", text: JSON.stringify(result) }],
-                structuredContent: result,
+                content: [{ type: "text", text: bounded.serialized }],
+                structuredContent: bounded.value,
               },
             },
           };
@@ -566,105 +597,11 @@ export class EchoMcpServer {
 
     switch (toolName) {
       case "echo_get_context": {
-        const snap = this.store.getSnapshot();
-        if (binding.scope === "widget") {
-          const widgetSlug = binding.widgetSlug ?? null;
-          const widget = widgetSlug ? this.store.getWidgetBySlug(widgetSlug) : null;
-          const boards = snap.boards.map((b) => ({
-            id: b.id,
-            slug: b.slug,
-            title: b.title,
-            echoProjectId: b.echoProjectId,
-          }));
-          return {
-            scope: "widget",
-            widgetSlug,
-            widget: widget
-              ? {
-                  id: widget.id,
-                  slug: widget.slug,
-                  title: widget.manifest?.title ?? widget.slug,
-                  status: widget.status,
-                  manifest: widget.manifest,
-                  gitCommitSha: widget.gitCommitSha,
-                  builderThreadId: widget.builderThreadId ?? null,
-                  pendingBoardId: widget.pendingBoardId ?? null,
-                  buildPrompt: widget.buildPrompt ?? null,
-                  updatedAt: widget.updatedAt,
-                }
-              : null,
-            boards,
-          };
-        }
-        const pid = binding.echoProjectId;
-        const policy = pid ? snap.policies.find((p) => p.echoProjectId === pid) ?? null : null;
-        const remainingBudgets =
-          this.budgets && pid && policy
-            ? this.budgets.getRemainingBudgets(pid, policy)
-            : this.budgets && pid === null
-              ? Object.fromEntries(
-                  snap.policies.map((p) => [
-                    p.echoProjectId,
-                    this.budgets!.getRemainingBudgets(p.echoProjectId, p),
-                  ]),
-                )
-              : null;
+        return this.handleGetContext(binding, args);
+      }
 
-        const managedThreads = snap.managedThreads.filter(
-          (t) => pid === null || t.echoProjectId === pid,
-        );
-        const recentlyHandledActions = snap.actions
-          .filter(
-            (a) =>
-              a.status === "resolved" &&
-              (a.resolvedBy === "echo" || a.resolvedBy === "user") &&
-              (pid === null || a.echoProjectId === pid),
-          )
-          .slice(0, 20);
-
-        const widgets = snap.widgets
-          .filter((w) => w.kind === "custom")
-          .map((w) => ({
-            id: w.id,
-            slug: w.slug,
-            title: w.manifest?.title ?? w.slug,
-            status: w.status,
-            updatedAt: w.updatedAt,
-          }));
-        const boards = snap.boards
-          .filter((b) => pid === null || b.echoProjectId === pid)
-          .map((b) => ({
-            id: b.id,
-            slug: b.slug,
-            title: b.title,
-            echoProjectId: b.echoProjectId,
-          }));
-
-        return {
-          scope: binding.scope,
-          project: pid ? snap.projects.find((p) => p.id === pid) ?? null : null,
-          projects: pid ? undefined : snap.projects,
-          policy,
-          rules: pid ? snap.rules.filter((r) => r.echoProjectId === pid && r.enabled) : [],
-          goals: snap.goals.filter((g) => pid === null || g.echoProjectId === pid),
-          checks: snap.checks.filter((c) => {
-            if (pid === null) return true;
-            const g = snap.goals.find((goal) => goal.id === c.goalId);
-            return g?.echoProjectId === pid;
-          }),
-          openActions: snap.actions.filter(
-            (a) =>
-              (a.status === "open" || a.status === "snoozed") &&
-              (pid === null || a.echoProjectId === pid),
-          ),
-          recentlyHandledActions,
-          managedThreads,
-          remainingBudgets,
-          members: snap.members.filter((m) => pid === null || m.echoProjectId === pid),
-          environments: snap.environments.filter((e) => e.status !== "removed"),
-          widgets,
-          boards,
-        };
+      case "echo_read_action": {
+        return this.handleReadAction(binding, args);
       }
 
       case "echo_read_thread": {
@@ -678,13 +615,66 @@ export class EchoMcpServer {
           this.assertThreadInProject(binding.echoProjectId, environmentId, threadId);
         }
         const digest = await this.gateway.readThreadDigest(environmentId, threadId, maxChars);
-        return {
-          ...digest,
-          latestReply: wrapUntrustedWorkerOutput(
-            `thread:${environmentId}:${threadId}`,
-            digest.latestReply,
-          ),
+        const MAX_CHANGED_FILES = 40;
+        const MAX_PULL_REQUESTS = 10;
+        const pendingRequests = digest.pendingRequests.slice(0, 10).map((req) => ({
+          ...req,
+          detail:
+            req.detail.length > 0
+              ? wrapUntrustedWorkerOutput(
+                  `request:${environmentId}:${threadId}:${req.requestId}`,
+                  truncateChars(req.detail, 1_000),
+                )
+              : "",
+          ...(req.command === undefined
+            ? {}
+            : {
+                command: wrapUntrustedWorkerOutput(
+                  `command:${environmentId}:${threadId}:${req.requestId}`,
+                  truncateChars(req.command, 500),
+                ),
+              }),
+        }));
+
+        let replySliceChars = maxChars;
+        const makePayload = (replyLimit: number, fileLimit: number) => {
+          const truncatedReply = digest.latestReply.length > replyLimit;
+          const slicedReply = sliceUtf16Safe(digest.latestReply, 0, replyLimit).slice;
+          return {
+            environmentId: digest.environmentId,
+            threadId: digest.threadId,
+            title: digest.title,
+            status: digest.status,
+            latestReply: wrapUntrustedWorkerOutput(
+              `thread:${environmentId}:${threadId}`,
+              slicedReply,
+            ),
+            ...(truncatedReply ? { latestReplyTruncated: true, latestReplyTotalChars: digest.latestReply.length } : {}),
+            pendingRequests,
+            changedFiles: digest.changedFiles.slice(0, fileLimit),
+            ...(digest.changedFiles.length > fileLimit
+              ? { changedFilesTotal: digest.changedFiles.length }
+              : {}),
+            pullRequests: digest.pullRequests.slice(0, MAX_PULL_REQUESTS),
+          };
         };
+
+        let resultObj = makePayload(replySliceChars, MAX_CHANGED_FILES);
+        const bounded = enforceMcpByteBudget(resultObj, MAX_MCP_RESULT_BYTES, [
+          () => {
+            replySliceChars = Math.min(replySliceChars, 12_000);
+            resultObj = Object.assign(resultObj, makePayload(replySliceChars, 25));
+          },
+          () => {
+            replySliceChars = Math.min(replySliceChars, 6_000);
+            resultObj = Object.assign(resultObj, makePayload(replySliceChars, 10));
+          },
+          () => {
+            replySliceChars = Math.min(replySliceChars, 2_500);
+            resultObj = Object.assign(resultObj, makePayload(replySliceChars, 5));
+          },
+        ]);
+        return bounded.value;
       }
 
       case "echo_create_action": {
@@ -1172,27 +1162,115 @@ export class EchoMcpServer {
           );
         }
         const widget = this.store.getWidgetBySlug(slug);
-        const files = this.widgetRepo ? this.widgetRepo.readFiles(slug) : {};
-        if (!widget && Object.keys(files).length === 0) {
+        const allFiles = this.widgetRepo ? this.widgetRepo.readFiles(slug) : {};
+        if (!widget && Object.keys(allFiles).length === 0) {
           throw new Error(`Custom widget not found: "${slug}".`);
         }
-        return {
-          widget: widget
-            ? {
-                id: widget.id,
-                slug: widget.slug,
-                title: widget.manifest?.title ?? widget.slug,
-                status: widget.status,
-                manifest: widget.manifest,
-                gitCommitSha: widget.gitCommitSha,
-                builderThreadId: widget.builderThreadId ?? null,
-                pendingBoardId: widget.pendingBoardId ?? null,
-                buildPrompt: widget.buildPrompt ?? null,
-                updatedAt: widget.updatedAt,
-              }
-            : null,
+
+        const widgetMeta = widget
+          ? {
+              id: widget.id,
+              slug: widget.slug,
+              title: widget.manifest?.title ?? widget.slug,
+              status: widget.status,
+              manifest: widget.manifest,
+              gitCommitSha: widget.gitCommitSha,
+              builderThreadId: widget.builderThreadId ?? null,
+              pendingBoardId: widget.pendingBoardId ?? null,
+              buildPrompt: widget.buildPrompt ? truncateChars(widget.buildPrompt, 1_000) : null,
+              updatedAt: widget.updatedAt,
+            }
+          : null;
+
+        const fileSizes = Object.fromEntries(
+          Object.entries(allFiles).map(([k, v]) => [k, utf8ByteLength(v)]),
+        );
+
+        const requestedFile =
+          typeof args.file === "string" && args.file.trim().length > 0 ? args.file.trim() : null;
+        if (requestedFile !== null) {
+          if (!(requestedFile in allFiles)) {
+            throw new Error(
+              `Widget file "${requestedFile}" not found in "${slug}" (available: ${Object.keys(allFiles).join(", ") || "none"}).`,
+            );
+          }
+          const rawContent = allFiles[requestedFile]!;
+          const textOffset =
+            typeof args.textOffset === "number" && Number.isFinite(args.textOffset)
+              ? Math.max(0, Math.floor(args.textOffset))
+              : 0;
+          const maxChars =
+            typeof args.maxChars === "number" && Number.isFinite(args.maxChars)
+              ? Math.min(16_000, Math.max(500, Math.floor(args.maxChars)))
+              : 12_000;
+          const sliced = sliceUtf16Safe(rawContent, textOffset, maxChars);
+          const singleFilePayload = {
+            widget: widgetMeta,
+            file: requestedFile,
+            content: sliced.slice,
+            totalChars: rawContent.length,
+            textOffset: sliced.startOffset,
+            nextTextOffset: sliced.nextOffset,
+            fileSizes,
+          };
+          return enforceMcpByteBudget(singleFilePayload, MAX_MCP_RESULT_BYTES, [
+            () => {
+              const smaller = sliceUtf16Safe(rawContent, textOffset, 6_000);
+              singleFilePayload.content = smaller.slice;
+              singleFilePayload.nextTextOffset = smaller.nextOffset;
+            },
+            () => {
+              const tiny = sliceUtf16Safe(rawContent, textOffset, 2_500);
+              singleFilePayload.content = tiny.slice;
+              singleFilePayload.nextTextOffset = tiny.nextOffset;
+            },
+          ]).value;
+        }
+
+        // Pack all widget files within MAX_MCP_RESULT_BYTES, keeping widget.json & entrypoint prioritized.
+        const sortedEntries = Object.entries(allFiles).sort(([a], [b]) => {
+          const priority = (name: string) =>
+            name === "widget.json"
+              ? 0
+              : (WIDGET_ENTRYPOINT_FILES as ReadonlyArray<string>).includes(name)
+                ? 1
+                : 2;
+          return priority(a) - priority(b) || a.localeCompare(b);
+        });
+        const files: Record<string, string> = {};
+        const truncatedFiles: Array<string> = [];
+        const baseOverhead = utf8ByteLength(JSON.stringify({ widget: widgetMeta, fileSizes, files: {}, truncatedFiles: [] }));
+        let remainingBytes = Math.max(2_000, MAX_MCP_RESULT_BYTES - baseOverhead - 512);
+        for (const [name, content] of sortedEntries) {
+          const fileBytes = utf8ByteLength(content);
+          if (fileBytes <= remainingBytes) {
+            files[name] = content;
+            remainingBytes -= fileBytes + utf8ByteLength(name) + 16;
+          } else if (remainingBytes > 512) {
+            const perFileCap = Math.max(256, Math.floor(remainingBytes * 0.7));
+            files[name] = truncateStringToUtf8Bytes(
+              content,
+              perFileCap,
+              `\n/* ... [truncated; call echo_read_widget({ slug: "${slug}", file: "${name}", textOffset }) to read more] */`,
+            );
+            truncatedFiles.push(name);
+            remainingBytes -= utf8ByteLength(files[name]!) + utf8ByteLength(name) + 16;
+          } else {
+            truncatedFiles.push(name);
+          }
+        }
+        const multiFilePayload: Record<string, unknown> = {
+          widget: widgetMeta,
           files,
+          ...(truncatedFiles.length > 0
+            ? {
+                fileSizes,
+                truncatedFiles,
+                hint: `Some files were truncated to stay under 20 KB. Call echo_read_widget({ slug: "${slug}", file, textOffset }) to read full contents.`,
+              }
+            : {}),
         };
+        return enforceMcpByteBudget(multiFilePayload, MAX_MCP_RESULT_BYTES).value;
       }
 
       case "echo_upsert_widget": {
@@ -1548,6 +1626,629 @@ export class EchoMcpServer {
       `Invariant I7: Thread "${environmentId}/${threadId}" is not confirmed to belong to project "${echoProjectId}".`,
     );
   }
+
+  private handleGetContext(
+    binding: OrchestratorTokenBinding,
+    args: Record<string, unknown>,
+  ): unknown {
+    const snap = this.store.getSnapshot();
+    if (binding.scope === "widget") {
+      const widgetSlug = binding.widgetSlug ?? null;
+      const widget = widgetSlug ? this.store.getWidgetBySlug(widgetSlug) : null;
+      const allBoards = snap.boards.map((b) => ({
+        id: b.id,
+        slug: b.slug,
+        title: b.title,
+        echoProjectId: b.echoProjectId,
+      }));
+      const widgetPayload = {
+        scope: "widget" as const,
+        widgetSlug,
+        widget: widget
+          ? {
+              id: widget.id,
+              slug: widget.slug,
+              title: widget.manifest?.title ?? widget.slug,
+              status: widget.status,
+              manifest: widget.manifest,
+              gitCommitSha: widget.gitCommitSha,
+              builderThreadId: widget.builderThreadId ?? null,
+              pendingBoardId: widget.pendingBoardId ?? null,
+              buildPrompt: widget.buildPrompt ? truncateChars(widget.buildPrompt, 1_000) : null,
+              updatedAt: widget.updatedAt,
+            }
+          : null,
+        boards: allBoards.slice(0, 20),
+        ...(allBoards.length > 20 ? { boardsTotal: allBoards.length } : {}),
+      };
+      return enforceMcpByteBudget(widgetPayload, MAX_MCP_RESULT_BYTES).value;
+    }
+
+    // Parse optional section filter
+    let requestedSections: ReadonlySet<EchoMcpContextSection> | null = null;
+    if (args.sections !== undefined) {
+      if (!Array.isArray(args.sections)) {
+        throw new Error('Invalid argument "sections" (expected array of section names).');
+      }
+      const next = new Set<EchoMcpContextSection>();
+      for (const raw of args.sections) {
+        if (typeof raw !== "string" || !VALID_CONTEXT_SECTIONS.has(raw as EchoMcpContextSection)) {
+          throw new Error(
+            `Invalid section "${String(raw)}" (expected one of: ${[...VALID_CONTEXT_SECTIONS].join(", ")}).`,
+          );
+        }
+        next.add(raw as EchoMcpContextSection);
+      }
+      requestedSections = next;
+    }
+    const wants = (section: EchoMcpContextSection) =>
+      requestedSections === null || requestedSections.has(section);
+
+    // Optional projectId filter (Home can narrow to one project; Project scope enforces I7)
+    let filterProjectId: EchoProjectId | null = binding.echoProjectId;
+    if (args.projectId !== undefined) {
+      const requestedPid = requireNonEmptyString(args, "projectId") as EchoProjectId;
+      if (binding.echoProjectId !== null && requestedPid !== binding.echoProjectId) {
+        throw new Error(
+          `Invariant I7: Cannot read context for project "${requestedPid}" from project scope "${binding.echoProjectId}".`,
+        );
+      }
+      filterProjectId = requestedPid;
+    }
+
+    const clampInt = (raw: unknown, fallback: number, min: number, max: number): number =>
+      typeof raw === "number" && Number.isFinite(raw)
+        ? Math.min(max, Math.max(min, Math.floor(raw)))
+        : fallback;
+
+    const includeCompletedChecks = args.includeCompletedChecks === true;
+    const includeAchievedGoals = args.includeAchievedGoals === true;
+    const openActionsLimit = clampInt(args.openActionsLimit, 15, 0, 50);
+    const recentlyHandledLimit = clampInt(args.recentlyHandledLimit, 5, 0, 25);
+    const checksLimit = clampInt(args.checksLimit, 30, 0, 100);
+    const managedThreadsLimit = clampInt(args.managedThreadsLimit, 15, 0, 50);
+
+    const pid = filterProjectId;
+    const inScopeProject = (projectId: EchoProjectId | null) => pid === null || projectId === pid;
+
+    const scopedProjects = snap.projects.filter((p) => pid === null || p.id === pid);
+    const scopedProjectIds = new Set(scopedProjects.map((p) => p.id));
+    const policy = pid ? snap.policies.find((p) => p.echoProjectId === pid) ?? null : null;
+    const enabledRules = pid
+      ? snap.rules
+          .filter((r) => r.echoProjectId === pid && r.enabled)
+          .map((r) => ({ id: r.id, text: truncateChars(r.text, 200), sourceActionId: r.sourceActionId }))
+      : [];
+
+    const allScopedGoals = snap.goals.filter((g) => inScopeProject(g.echoProjectId));
+    const filteredGoals = allScopedGoals.filter(
+      (g) => includeAchievedGoals || g.status !== "achieved",
+    );
+    const nonRemovedChecksByGoal = new Map<string, Array<(typeof snap.checks)[number]>>();
+    for (const check of snap.checks) {
+      if (check.status === "removed") continue;
+      const list = nonRemovedChecksByGoal.get(check.goalId);
+      if (list) list.push(check);
+      else nonRemovedChecksByGoal.set(check.goalId, [check]);
+    }
+    const projectedGoals = filteredGoals.map((g) => {
+      const gChecks = nonRemovedChecksByGoal.get(g.id) ?? [];
+      return {
+        id: g.id,
+        echoProjectId: g.echoProjectId,
+        title: truncateChars(g.title, 180),
+        status: g.status,
+        closeMode: g.closeMode,
+        loopEnabled: g.loopEnabled,
+        loopSchedule: g.loopSchedule,
+        dueAt: g.dueAt,
+        achievedAt: g.achievedAt,
+        activeChecksCount: gChecks.filter((c) => c.status === "active").length,
+        metChecksCount: gChecks.filter((c) => c.status === "active" && c.met).length,
+        proposedChecksCount: gChecks.filter((c) => c.status === "proposed").length,
+        heldOpenChecksCount: gChecks.filter((c) => c.status === "active" && c.heldOpen).length,
+      };
+    });
+
+    const scopedGoalIds = new Set(filteredGoals.map((g) => g.id));
+    const allEligibleChecks = snap.checks.filter((c) => {
+      if (c.status === "removed") return false;
+      if (!scopedGoalIds.has(c.goalId)) return false;
+      if (!includeCompletedChecks && c.met && !c.heldOpen) return false;
+      return true;
+    });
+    const projectedChecks = allEligibleChecks.slice(0, checksLimit).map((c) => ({
+      id: c.id,
+      goalId: c.goalId,
+      text: truncateChars(c.text, 200),
+      status: c.status,
+      decider: c.decider,
+      verifierKind: c.verifierKind,
+      met: c.met,
+      heldOpen: c.heldOpen,
+      proofKind: c.proofKind,
+      ...(c.proofText ? { proofText: truncateChars(c.proofText, 160) } : {}),
+      lastVerifiedAt: c.lastVerifiedAt,
+    }));
+
+    const allOpenActions = snap.actions
+      .filter(
+        (a) =>
+          (a.status === "open" || a.status === "snoozed") && inScopeProject(a.echoProjectId),
+      )
+      .sort((a, b) => a.rank - b.rank || b.createdAt.localeCompare(a.createdAt));
+    const projectedOpenActions = allOpenActions.slice(0, openActionsLimit).map((a) => ({
+      id: a.id,
+      echoProjectId: a.echoProjectId,
+      checkId: a.checkId,
+      environmentId: a.environmentId,
+      threadId: a.threadId,
+      kind: a.kind,
+      status: a.status,
+      rank: a.rank,
+      ask: truncateChars(a.ask, 200),
+      summary: truncateChars(a.summary, 240),
+      options: a.options.slice(0, 6).map((opt) => ({
+        id: opt.id,
+        label: truncateChars(opt.label, 80),
+        ...(opt.recommended ? { recommended: true } : {}),
+      })),
+      recommendation: a.recommendation
+        ? {
+            ...(a.recommendation.optionId === undefined ? {} : { optionId: a.recommendation.optionId }),
+            rationale: truncateChars(a.recommendation.rationale, 160),
+          }
+        : null,
+      evidenceCount: a.evidence.length,
+      evidenceKinds: a.evidence.map((ev) => ev.kind),
+      hasEffect: a.effect !== null,
+      createdAt: a.createdAt,
+      snoozedUntil: a.snoozedUntil,
+    }));
+
+    // Fix sort order (Issue #3): newest resolved first (EchoStore orders actions by rank ASC, created_at ASC)
+    const allRecentlyHandled = snap.actions
+      .filter(
+        (a) =>
+          a.status === "resolved" &&
+          (a.resolvedBy === "echo" || a.resolvedBy === "user") &&
+          inScopeProject(a.echoProjectId),
+      )
+      .sort((a, b) => (b.resolvedAt ?? b.createdAt).localeCompare(a.resolvedAt ?? a.createdAt));
+    const projectedRecentlyHandled = allRecentlyHandled.slice(0, recentlyHandledLimit).map((a) => ({
+      id: a.id,
+      echoProjectId: a.echoProjectId,
+      kind: a.kind,
+      ask: truncateChars(a.ask, 160),
+      status: a.status,
+      resolvedBy: a.resolvedBy,
+      resolutionOptionId: a.resolution?.optionId ?? null,
+      resolutionNote: a.resolution?.note ? truncateChars(a.resolution.note, 120) : null,
+      resolvedAt: a.resolvedAt,
+    }));
+
+    const allManagedThreads = snap.managedThreads.filter((t) => inScopeProject(t.echoProjectId));
+    const projectedManagedThreads = allManagedThreads.slice(0, managedThreadsLimit).map((t) => ({
+      environmentId: t.environmentId,
+      threadId: t.threadId,
+      echoProjectId: t.echoProjectId,
+      launchedByEcho: t.launchedByEcho,
+      managed: t.managed,
+      purpose: t.purpose,
+      autoFollowUps: t.autoFollowUps,
+      reviewRound: t.reviewRound,
+    }));
+
+    const remainingBudgets =
+      this.budgets && pid && policy
+        ? this.budgets.getRemainingBudgets(pid, policy)
+        : this.budgets && pid === null
+          ? Object.fromEntries(
+              snap.policies
+                .filter((p) => scopedProjectIds.has(p.echoProjectId))
+                .map((p) => [
+                  p.echoProjectId,
+                  this.budgets!.getRemainingBudgets(p.echoProjectId, p),
+                ]),
+            )
+          : null;
+
+    const allWidgets = snap.widgets
+      .filter((w) => w.kind === "custom")
+      .map((w) => ({
+        id: w.id,
+        slug: w.slug,
+        title: w.manifest?.title ?? w.slug,
+        status: w.status,
+        updatedAt: w.updatedAt,
+      }));
+    const allBoards = snap.boards
+      .filter((b) => inScopeProject(b.echoProjectId))
+      .map((b) => ({
+        id: b.id,
+        slug: b.slug,
+        title: b.title,
+        echoProjectId: b.echoProjectId,
+      }));
+    const allMembers = snap.members.filter((m) => inScopeProject(m.echoProjectId));
+    // Security hygiene: never expose internal `sessionSecretRef` or auth `scopes` in MCP context
+    const safeEnvironments = snap.environments
+      .filter((e) => e.status !== "removed")
+      .map((e) => ({
+        environmentId: e.environmentId,
+        name: e.name,
+        role: e.role,
+        status: e.status,
+        t3Version: e.t3Version,
+        versionWarning: e.versionWarning,
+        lastSeenAt: e.lastSeenAt,
+      }));
+
+    const omitted: Array<string> = [];
+    if (allEligibleChecks.length > projectedChecks.length) {
+      omitted.push(`checks (${projectedChecks.length}/${allEligibleChecks.length})`);
+    }
+    if (allOpenActions.length > projectedOpenActions.length) {
+      omitted.push(`openActions (${projectedOpenActions.length}/${allOpenActions.length})`);
+    }
+    if (allRecentlyHandled.length > projectedRecentlyHandled.length) {
+      omitted.push(`recentlyHandledActions (${projectedRecentlyHandled.length}/${allRecentlyHandled.length})`);
+    }
+    if (allManagedThreads.length > projectedManagedThreads.length) {
+      omitted.push(`managedThreads (${projectedManagedThreads.length}/${allManagedThreads.length})`);
+    }
+    if (allWidgets.length > 20) {
+      omitted.push(`widgets (20/${allWidgets.length})`);
+    }
+    if (allBoards.length > 20) {
+      omitted.push(`boards (20/${allBoards.length})`);
+    }
+
+    const leanProjects = scopedProjects.map((p) => ({
+      id: p.id,
+      name: p.name,
+      color: p.color,
+      status: p.status,
+      orchestratorThreadId: p.orchestratorThreadId,
+    }));
+
+    const payload: Record<string, unknown> = {
+      scope: binding.scope,
+      ...(pid !== null
+        ? { project: leanProjects.find((p) => p.id === pid) ?? null }
+        : wants("projects")
+          ? { projects: leanProjects }
+          : {}),
+      ...(wants("policy") ? { policy } : {}),
+      ...(wants("rules") ? { rules: enabledRules } : {}),
+      ...(wants("goals") ? { goals: projectedGoals } : {}),
+      ...(wants("checks") ? { checks: projectedChecks } : {}),
+      ...(wants("openActions") ? { openActions: projectedOpenActions } : {}),
+      ...(wants("recentlyHandledActions")
+        ? { recentlyHandledActions: projectedRecentlyHandled }
+        : {}),
+      ...(wants("managedThreads") ? { managedThreads: projectedManagedThreads } : {}),
+      ...(wants("remainingBudgets") ? { remainingBudgets } : {}),
+      ...(wants("members") ? { members: allMembers } : {}),
+      ...(wants("environments") ? { environments: safeEnvironments } : {}),
+      ...(wants("widgets") ? { widgets: allWidgets.slice(0, 20) } : {}),
+      ...(wants("boards") ? { boards: allBoards.slice(0, 20) } : {}),
+      counts: {
+        projects: scopedProjects.length,
+        goals: allScopedGoals.length,
+        activeGoals: allScopedGoals.filter((g) => g.status === "active").length,
+        checks: allEligibleChecks.length,
+        openActions: allOpenActions.length,
+        recentlyHandledActions: allRecentlyHandled.length,
+        managedThreads: allManagedThreads.length,
+        widgets: allWidgets.length,
+        boards: allBoards.length,
+      },
+      ...(omitted.length > 0
+        ? {
+            omitted,
+            hint: "Use echo_get_context({ projectId, sections, includeCompletedChecks }) for targeted reads, or echo_read_action({ actionId }) for full Action evidence and diffs.",
+          }
+        : {}),
+    };
+
+    const noteOmitted = (entry: string) => {
+      if (!omitted.includes(entry)) omitted.push(entry);
+      payload.omitted = [...omitted];
+      payload.hint =
+        "Payload trimmed to fit the 20 KB inline MCP budget. Narrow with echo_get_context({ projectId, sections }) or drill into Actions via echo_read_action({ actionId }).";
+    };
+
+    const trimArrayField = (key: string, maxItems: number, label: string) => {
+      const current = payload[key];
+      if (Array.isArray(current) && current.length > maxItems) {
+        payload[key] = current.slice(0, maxItems);
+        noteOmitted(`${label} (budget-trimmed to ${maxItems})`);
+      }
+    };
+
+    const shrinkSteps: Array<() => void> = [
+      () => trimArrayField("recentlyHandledActions", 0, "recentlyHandledActions"),
+      () => {
+        trimArrayField("widgets", 5, "widgets");
+        trimArrayField("boards", 5, "boards");
+      },
+      () => {
+        trimArrayField("widgets", 0, "widgets");
+        trimArrayField("boards", 0, "boards");
+        trimArrayField("managedThreads", 5, "managedThreads");
+      },
+      () => {
+        trimArrayField("managedThreads", 0, "managedThreads");
+        trimArrayField("checks", 15, "checks");
+      },
+      () => {
+        trimArrayField("checks", 5, "checks");
+        trimArrayField("openActions", 8, "openActions");
+      },
+      () => {
+        trimArrayField("checks", 0, "checks");
+        trimArrayField("openActions", 4, "openActions");
+        if (Array.isArray(payload.openActions)) {
+          payload.openActions = (payload.openActions as Array<Record<string, unknown>>).map((a) => ({
+            ...a,
+            summary: typeof a.summary === "string" ? truncateChars(a.summary, 100) : a.summary,
+          }));
+        }
+      },
+      () => {
+        trimArrayField("members", 15, "members");
+        trimArrayField("goals", 15, "goals");
+      },
+      () => {
+        trimArrayField("members", 0, "members");
+        trimArrayField("goals", 8, "goals");
+        trimArrayField("projects", 20, "projects");
+        if ("remainingBudgets" in payload && pid === null) {
+          delete payload.remainingBudgets;
+          noteOmitted("remainingBudgets (budget-trimmed)");
+        }
+      },
+      () => {
+        trimArrayField("goals", 3, "goals");
+        trimArrayField("openActions", 2, "openActions");
+        trimArrayField("projects", 10, "projects");
+      },
+    ];
+
+    return enforceMcpByteBudget(payload, MAX_MCP_RESULT_BYTES, shrinkSteps).value;
+  }
+
+  private handleReadAction(
+    binding: OrchestratorTokenBinding,
+    args: Record<string, unknown>,
+  ): unknown {
+    const actionId = requireNonEmptyString(args, "actionId") as ActionId;
+    const action = this.store.getAction(actionId);
+    if (!action) {
+      if (binding.echoProjectId !== null) {
+        throw new Error(
+          `Invariant I7: Action "${actionId}" is outside project scope "${binding.echoProjectId}".`,
+        );
+      }
+      throw new Error(`Action not found: "${actionId}".`);
+    }
+    if (binding.echoProjectId !== null && action.echoProjectId !== binding.echoProjectId) {
+      throw new Error(
+        `Invariant I7: Action "${actionId}" is outside project scope "${binding.echoProjectId}".`,
+      );
+    }
+
+    const includeEvidence = args.includeEvidence !== false;
+    const evidenceIndex =
+      args.evidenceIndex === undefined ? null : requireInteger(args, "evidenceIndex");
+    const textOffset =
+      typeof args.textOffset === "number" && Number.isFinite(args.textOffset)
+        ? Math.max(0, Math.floor(args.textOffset))
+        : 0;
+    const maxChars =
+      typeof args.maxChars === "number" && Number.isFinite(args.maxChars)
+        ? Math.min(16_000, Math.max(500, Math.floor(args.maxChars)))
+        : 8_000;
+
+    if (evidenceIndex !== null && (evidenceIndex < 0 || evidenceIndex >= action.evidence.length)) {
+      throw new Error(
+        `Invalid evidenceIndex ${evidenceIndex} for Action "${actionId}" (has ${action.evidence.length} evidence block(s)).`,
+      );
+    }
+
+    const buildResponse = (charBudget: number) => {
+      const formattedEvidence = includeEvidence
+        ? evidenceIndex !== null
+          ? [
+              formatEvidenceBlockForMcp(
+                action,
+                evidenceIndex,
+                action.evidence[evidenceIndex]!,
+                textOffset,
+                charBudget,
+              ),
+            ]
+          : action.evidence.map((block, idx) =>
+              formatEvidenceBlockForMcp(
+                action,
+                idx,
+                block,
+                0,
+                Math.max(400, Math.floor(charBudget / Math.max(1, action.evidence.length))),
+              ),
+            )
+        : [];
+
+      return {
+        action: {
+          id: action.id,
+          echoProjectId: action.echoProjectId,
+          checkId: action.checkId,
+          environmentId: action.environmentId,
+          threadId: action.threadId,
+          source: action.source,
+          sourceRef: action.sourceRef,
+          kind: action.kind,
+          status: action.status,
+          rank: action.rank,
+          ask: action.ask,
+          summary: truncateChars(action.summary, 1_500),
+          options: action.options.map((o) => ({
+            id: o.id,
+            label: o.label,
+            ...(o.hint === undefined ? {} : { hint: o.hint }),
+            ...(o.recommended === undefined ? {} : { recommended: o.recommended }),
+            ...(o.replyTemplate === undefined ? {} : { replyTemplate: o.replyTemplate }),
+            hasEffect: o.effect !== undefined,
+          })),
+          steps: action.steps,
+          recommendation: action.recommendation,
+          hasEffect: action.effect !== null,
+          effectKind: action.effect?.kind ?? null,
+          resolvedBy: action.resolvedBy,
+          resolution: action.resolution,
+          undo: action.undo,
+          createdAt: action.createdAt,
+          resolvedAt: action.resolvedAt,
+          snoozedUntil: action.snoozedUntil,
+          evidenceCount: action.evidence.length,
+          evidenceKinds: action.evidence.map((e) => e.kind),
+        },
+        evidence: formattedEvidence,
+      };
+    };
+
+    const result = buildResponse(maxChars);
+    return enforceMcpByteBudget(result, MAX_MCP_RESULT_BYTES, [
+      () => {
+        Object.assign(result, buildResponse(Math.min(maxChars, 8_000)));
+      },
+      () => {
+        Object.assign(result, buildResponse(Math.min(maxChars, 4_000)));
+      },
+      () => {
+        Object.assign(result, buildResponse(Math.min(maxChars, 1_500)));
+      },
+    ]).value;
+  }
+}
+
+function formatEvidenceBlockForMcp(
+  action: Action,
+  index: number,
+  block: EvidenceBlock,
+  textOffset: number,
+  maxChars: number,
+): Record<string, unknown> {
+  const isUntrustedWorkerData = block.provenance.source !== "orchestrator";
+  const wrapIfWorker = (label: string, text: string) =>
+    isUntrustedWorkerData ? wrapUntrustedWorkerOutput(label, text) : text;
+
+  switch (block.kind) {
+    case "change": {
+      const sliced = sliceUtf16Safe(block.patch, textOffset, maxChars);
+      return {
+        index,
+        kind: block.kind,
+        repository: block.repository,
+        fromBranch: block.fromBranch,
+        toBranch: block.toBranch,
+        ...(block.pullRequestNumber === undefined ? {} : { pullRequestNumber: block.pullRequestNumber }),
+        ...(block.pullRequestUrl === undefined ? {} : { pullRequestUrl: block.pullRequestUrl }),
+        additions: block.additions,
+        deletions: block.deletions,
+        files: block.files.slice(0, 40),
+        ...(block.files.length > 40 ? { filesTotal: block.files.length } : {}),
+        patch: wrapIfWorker(`action:${action.id}:change:${index}`, sliced.slice),
+        patchTotalChars: block.patch.length,
+        textOffset: sliced.startOffset,
+        nextTextOffset: sliced.nextOffset,
+        truncated: block.truncated || sliced.nextOffset !== null,
+        provenance: block.provenance,
+      };
+    }
+    case "excerpt": {
+      const sliced = sliceUtf16Safe(block.markdown, textOffset, maxChars);
+      return {
+        index,
+        kind: block.kind,
+        title: block.title,
+        markdown: wrapIfWorker(`action:${action.id}:excerpt:${index}`, sliced.slice),
+        totalChars: block.markdown.length,
+        textOffset: sliced.startOffset,
+        nextTextOffset: sliced.nextOffset,
+        provenance: block.provenance,
+      };
+    }
+    case "command": {
+      const rawOutput = block.output ?? "";
+      const slicedOutput = rawOutput ? sliceUtf16Safe(rawOutput, textOffset, maxChars) : null;
+      return {
+        index,
+        kind: block.kind,
+        where: block.where,
+        command: wrapIfWorker(`action:${action.id}:command:${index}`, truncateChars(block.command, 1_000)),
+        ...(slicedOutput
+          ? {
+              output: wrapIfWorker(`action:${action.id}:command_output:${index}`, slicedOutput.slice),
+              outputTotalChars: rawOutput.length,
+              textOffset: slicedOutput.startOffset,
+              nextTextOffset: slicedOutput.nextOffset,
+            }
+          : {}),
+        ...(block.exitCode === undefined ? {} : { exitCode: block.exitCode }),
+        ...(block.note === undefined ? {} : { note: truncateChars(block.note, 500) }),
+        provenance: block.provenance,
+      };
+    }
+    case "checks":
+      return {
+        index,
+        kind: block.kind,
+        title: block.title,
+        rows: block.rows.slice(0, 30).map((row) => ({
+          ...row,
+          detail: wrapIfWorker(`action:${action.id}:check:${index}`, truncateChars(row.detail, 300)),
+        })),
+        ...(block.rows.length > 30 ? { rowsTotal: block.rows.length } : {}),
+        provenance: block.provenance,
+      };
+    case "note": {
+      const sliced = sliceUtf16Safe(block.body, textOffset, maxChars);
+      return {
+        index,
+        kind: block.kind,
+        tone: block.tone,
+        title: block.title,
+        body: sliced.slice,
+        totalChars: block.body.length,
+        textOffset: sliced.startOffset,
+        nextTextOffset: sliced.nextOffset,
+        provenance: block.provenance,
+      };
+    }
+    case "compare":
+      return {
+        index,
+        kind: block.kind,
+        title: block.title,
+        columns: block.columns,
+        rows: block.rows.slice(0, 25),
+        ...(block.rows.length > 25 ? { rowsTotal: block.rows.length } : {}),
+        ...(block.note === undefined ? {} : { note: truncateChars(block.note, 500) }),
+        provenance: block.provenance,
+      };
+    case "plan":
+      return {
+        index,
+        kind: block.kind,
+        title: block.title,
+        threads: block.threads.slice(0, 25),
+        ...(block.threads.length > 25 ? { threadsTotal: block.threads.length } : {}),
+        provenance: block.provenance,
+      };
+  }
 }
 
 function formatEffectResult(res: {
@@ -1593,6 +2294,64 @@ export const TOOL_INPUT_SCHEMAS: Record<EchoMcpToolName, McpJsonSchema> = {
   echo_get_context: {
     type: "object",
     properties: {
+      sections: {
+        type: "array",
+        items: {
+          type: "string",
+          enum: [
+            "projects",
+            "policy",
+            "rules",
+            "goals",
+            "checks",
+            "openActions",
+            "recentlyHandledActions",
+            "managedThreads",
+            "remainingBudgets",
+            "members",
+            "environments",
+            "widgets",
+            "boards",
+          ],
+        },
+        description: "Optional list of sections to include (omitted = all sections in compact summary form).",
+      },
+      projectId: {
+        type: "string",
+        description: "Home orchestrator only: optional Echo project ID to narrow context to a single project.",
+      },
+      includeCompletedChecks: {
+        type: "boolean",
+        description: "Include already-met checks (default false; goal counts always summarize met progress).",
+      },
+      includeAchievedGoals: {
+        type: "boolean",
+        description: "Include already-achieved goals (default false).",
+      },
+      openActionsLimit: {
+        type: "integer",
+        minimum: 0,
+        maximum: 50,
+        description: "Max open/snoozed Actions to include (default 15).",
+      },
+      recentlyHandledLimit: {
+        type: "integer",
+        minimum: 0,
+        maximum: 25,
+        description: "Max most-recently-handled Actions to include (default 5).",
+      },
+      checksLimit: {
+        type: "integer",
+        minimum: 0,
+        maximum: 100,
+        description: "Max checks to include (default 30).",
+      },
+      managedThreadsLimit: {
+        type: "integer",
+        minimum: 0,
+        maximum: 50,
+        description: "Max managed threads to include (default 15).",
+      },
       ...IDEMPOTENCY_PROP,
     },
   },
@@ -1605,6 +2364,35 @@ export const TOOL_INPUT_SCHEMAS: Record<EchoMcpToolName, McpJsonSchema> = {
       ...IDEMPOTENCY_PROP,
     },
     required: ["environmentId", "threadId"],
+  },
+  echo_read_action: {
+    type: "object",
+    properties: {
+      actionId: { type: "string", description: "ID of the Action to inspect in detail." },
+      includeEvidence: {
+        type: "boolean",
+        description: "Include attached evidence blocks (default true).",
+      },
+      evidenceIndex: {
+        type: "integer",
+        minimum: 0,
+        maximum: 64,
+        description: "Optional zero-based index to inspect/paginate a single evidence block.",
+      },
+      textOffset: {
+        type: "integer",
+        minimum: 0,
+        description: "Optional character offset for paginating large diff patches or excerpts.",
+      },
+      maxChars: {
+        type: "integer",
+        minimum: 500,
+        maximum: 16000,
+        description: "Max characters of evidence text to return (default 8000).",
+      },
+      ...IDEMPOTENCY_PROP,
+    },
+    required: ["actionId"],
   },
   echo_create_action: {
     type: "object",
@@ -1839,6 +2627,21 @@ export const TOOL_INPUT_SCHEMAS: Record<EchoMcpToolName, McpJsonSchema> = {
         type: "string",
         description: "Slug of the custom widget locked to this widget builder thread.",
       },
+      file: {
+        type: "string",
+        description: "Optional relative file path to read/paginate a single widget file.",
+      },
+      textOffset: {
+        type: "integer",
+        minimum: 0,
+        description: "Optional character offset when reading a single widget file.",
+      },
+      maxChars: {
+        type: "integer",
+        minimum: 500,
+        maximum: 16000,
+        description: "Optional max characters when reading a single widget file.",
+      },
       ...IDEMPOTENCY_PROP,
     },
     required: ["slug"],
@@ -1898,8 +2701,10 @@ export const TOOL_INPUT_SCHEMAS: Record<EchoMcpToolName, McpJsonSchema> = {
 
 const TOOL_DESCRIPTIONS: Record<EchoMcpToolName, string> = {
   echo_get_context:
-    "Read goals, checks, open Actions, policy, learned rules, budgets, managed threads, custom widgets, and boards in scope.",
+    "Read a compact, 20 KB-bounded summary of goals, checks, open Actions, policy, learned rules, budgets, managed threads, custom widgets, and boards in scope (supports sections/projectId/limit filters).",
   echo_read_thread: "Read a bounded digest of a worker thread's latest messages, pending requests, and PRs.",
+  echo_read_action:
+    "Read full metadata, options, and paginated evidence (diffs, excerpts, command outputs, CI checks) for a single Action in scope.",
   echo_create_action: "Create an Action for the user with crisp options and server-resolved evidence refs.",
   echo_update_action: "Enrich an open Action's summary, options, steps, or evidence.",
   echo_note: "Record an activity note in Echo's audit trail without interrupting the user.",

@@ -75,6 +75,18 @@ export interface GatewayShellDelta {
 }
 
 /**
+ * Native T3 Code notification metadata for automated Echo orchestrator wakes (Issue #2).
+ * When present, T3 renders a compact borderless system row (`summary`) in the timeline while
+ * passing the full structured wake `prompt` to the orchestrator model.
+ */
+export interface OrchestratorWakeNotification {
+  readonly source: "system" | "background_task" | "monitor";
+  readonly outcome: "completed" | "failed" | "cancelled" | "updated" | "unknown";
+  readonly summary: string;
+  readonly detail?: string;
+}
+
+/**
  * Clean abstraction over T3 Code worker & Master servers.
  * Implemented by T3GatewayLive in production and FakeT3Gateway in scenario tests.
  */
@@ -169,5 +181,6 @@ export interface T3Gateway {
     readonly model: string;
     readonly effort?: string;
     readonly prompt: string;
+    readonly notification?: OrchestratorWakeNotification;
   }) => Promise<{ readonly threadId: ThreadId; readonly runId: RunId }>;
 }

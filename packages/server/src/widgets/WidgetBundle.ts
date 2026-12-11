@@ -403,6 +403,7 @@ export async function previewWidgetFromGitUrl(gitUrl: string): Promise<ImportedW
       {
         timeout: 20_000,
         maxBuffer: 1024 * 1024,
+        windowsHide: true,
         env: {
           ...process.env,
           GIT_TERMINAL_PROMPT: "0",

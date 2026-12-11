@@ -217,15 +217,16 @@ async function main(): Promise<void> {
     ((toolsListResp.response?.result as { tools?: Array<{ name: string }> } | undefined)?.tools ?? []).map((t) => t.name),
   );
   if (
-    toolNames.size !== 15 ||
+    toolNames.size !== 16 ||
     toolNames.has("echo_route") ||
     toolNames.has("echo_read_widget") ||
     toolNames.has("echo_upsert_widget") ||
     toolNames.has("echo_check_widget") ||
+    !toolNames.has("echo_read_action") ||
     !toolNames.has("echo_build_widget")
   ) {
     throw new Error(
-      `Expected 15 project MCP tools (including echo_build_widget; excluding Home-only echo_route and widget-builder-only tools), got ${toolNames.size}`,
+      `Expected 16 project MCP tools (including echo_read_action and echo_build_widget; excluding Home-only echo_route and widget-builder-only tools), got ${toolNames.size}`,
     );
   }
 

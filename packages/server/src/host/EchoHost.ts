@@ -11,6 +11,7 @@ import type {
   GatewayPullRequestState,
   GatewayShellDelta,
   GatewayThreadDigest,
+  OrchestratorWakeNotification,
 } from "../fleet/T3Gateway.ts";
 
 export interface EchoAuthenticatedUser {
@@ -92,6 +93,7 @@ export interface EchoHost {
     readonly model: string;
     readonly effort?: string;
     readonly prompt: string;
+    readonly notification?: OrchestratorWakeNotification;
   }) => Promise<{ readonly threadId: ThreadId; readonly runId: RunId | null }>;
   /** In-process thread digest reader for Master. */
   readonly readMasterThreadDigest?: (

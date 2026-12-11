@@ -221,7 +221,9 @@ const layerDesktopApplication = Layer.mergeAll(
 ).pipe(
   Layer.provideMerge(layerDesktopSnapShot),
   Layer.provideMerge(
-    EchoGitHubUpdates.decorate(DesktopUpdates.layer).pipe(
+    EchoGitHubUpdates.decorate(DesktopUpdates.layer, {
+      openLocalPath: (filePath) => Effect.promise(() => Electron.shell.openPath(filePath)),
+    }).pipe(
       Layer.provide(DesktopUpdatePolicy.layer),
       // The same layer as the foundation's, so the policy is still read once.
       Layer.provide(DesktopManagedPolicy.layer),

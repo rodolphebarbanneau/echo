@@ -17,7 +17,45 @@ import {
 
 const IdempotencyKey = Schema.optionalKey(TrimmedNonEmptyString);
 
+export const EchoMcpContextSection = Schema.Literals([
+  "projects",
+  "policy",
+  "rules",
+  "goals",
+  "checks",
+  "openActions",
+  "recentlyHandledActions",
+  "managedThreads",
+  "remainingBudgets",
+  "members",
+  "environments",
+  "widgets",
+  "boards",
+]);
+export type EchoMcpContextSection = typeof EchoMcpContextSection.Type;
+
 export const EchoMcpGetContextInput = Schema.Struct({
+  sections: Schema.optionalKey(Schema.Array(EchoMcpContextSection)),
+  projectId: Schema.optionalKey(EchoProjectId),
+  includeCompletedChecks: Schema.optionalKey(Schema.Boolean),
+  includeAchievedGoals: Schema.optionalKey(Schema.Boolean),
+  openActionsLimit: Schema.optionalKey(Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 50 }))),
+  recentlyHandledLimit: Schema.optionalKey(
+    Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 25 })),
+  ),
+  checksLimit: Schema.optionalKey(Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 100 }))),
+  managedThreadsLimit: Schema.optionalKey(
+    Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 50 })),
+  ),
+  idempotencyKey: IdempotencyKey,
+});
+
+export const EchoMcpReadActionInput = Schema.Struct({
+  actionId: ActionId,
+  includeEvidence: Schema.optionalKey(Schema.Boolean),
+  evidenceIndex: Schema.optionalKey(Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 64 }))),
+  textOffset: Schema.optionalKey(Schema.Int.check(Schema.isGreaterThanOrEqualTo(0))),
+  maxChars: Schema.optionalKey(Schema.Int.check(Schema.isBetween({ minimum: 500, maximum: 16_000 }))),
   idempotencyKey: IdempotencyKey,
 });
 
@@ -162,6 +200,9 @@ export const EchoMcpBuildWidgetInput = Schema.Struct({
 
 export const EchoMcpReadWidgetInput = Schema.Struct({
   slug: WidgetSlug,
+  file: Schema.optionalKey(TrimmedNonEmptyString),
+  textOffset: Schema.optionalKey(Schema.Int.check(Schema.isGreaterThanOrEqualTo(0))),
+  maxChars: Schema.optionalKey(Schema.Int.check(Schema.isBetween({ minimum: 500, maximum: 16_000 }))),
   idempotencyKey: IdempotencyKey,
 });
 
@@ -197,6 +238,7 @@ export type EchoMcpEffectResult = typeof EchoMcpEffectResult.Type;
 export const ECHO_MCP_TOOL_NAMES = [
   "echo_get_context",
   "echo_read_thread",
+  "echo_read_action",
   "echo_create_action",
   "echo_update_action",
   "echo_note",

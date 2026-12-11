@@ -580,4 +580,172 @@ describe("EchoHostLive security & bridge helpers", () => {
       Fs.rmSync(tmpRoot, { recursive: true, force: true });
     }
   });
+
+  it("dispatches automated orchestrator wakes as native T3 server notifications and human sends as user messages (Issue #2)", async () => {
+    const tmpRoot = Fs.mkdtempSync(Path.join(Os.tmpdir(), "echo-host-wake-notif-"));
+    const baseDir = Path.join(tmpRoot, "base");
+    Fs.mkdirSync(baseDir, { recursive: true });
+
+    const dispatchedCommands: Array<Record<string, unknown>> = [];
+    const projId = T3ProjectId.make("proj_orch_notif");
+    const thrId = T3ThreadId.make("thr_orch_notif");
+
+    const mockProjectService = Layer.succeed(ProjectService.ProjectService, {
+      getByWorkspaceRoot: () =>
+        Effect.succeedSome({
+          id: projId,
+          title: "Echo Orchestrator",
+          workspaceRoot: Path.join(tmpRoot, "orch"),
+          deletedAt: null,
+        }),
+      getById: () =>
+        Effect.succeedSome({
+          id: projId,
+          title: "Echo Orchestrator",
+          workspaceRoot: Path.join(tmpRoot, "orch"),
+          deletedAt: null,
+        }),
+      bootstrap: (input: { projectId: T3ProjectId; title: string; workspaceRoot: string }) =>
+        Effect.succeed({
+          project: { id: projId, title: input.title, workspaceRoot: input.workspaceRoot, deletedAt: null },
+          created: false,
+        }),
+    } as unknown as ProjectService.ProjectService["Service"]);
+
+    const mockProjections = Layer.succeed(ProjectionStoreV2.ProjectionStoreV2, {
+      getThreadRecords: () =>
+        Effect.succeed({
+          thread: { id: thrId, projectId: projId, deletedAt: null, runtimeMode: "approval-required" },
+          runs: [],
+          messages: [],
+          turnItems: [],
+          runtimeRequests: [],
+          checkpoints: [],
+        }),
+    } as unknown as ProjectionStoreV2.ProjectionStoreV2["Service"]);
+
+    const mockOrchestrator = Layer.succeed(Orchestrator.OrchestratorV2, {
+      dispatch: (command: Record<string, unknown>) =>
+        Effect.sync(() => {
+          dispatchedCommands.push(command);
+          return {
+            storedEvents: [
+              {
+                event: {
+                  type: "run.created",
+                  payload: { id: `run_test_${dispatchedCommands.length}` },
+                },
+              },
+            ],
+          };
+        }),
+    } as unknown as Orchestrator.OrchestratorV2["Service"]);
+
+    const mockProviderRegistry = Layer.succeed(ProviderRegistry.ProviderRegistry, {
+      listProviders: Effect.succeed([
+        {
+          instanceId: "claudeAgent" as ProviderInstanceId,
+          driver: "claudeAgent",
+          enabled: true,
+          status: "ready",
+          models: [{ slug: "claude-sonnet-4-6", capabilities: { optionDescriptors: [] } }],
+        },
+      ]),
+    } as unknown as ProviderRegistry.ProviderRegistry["Service"]);
+
+    const unusedService = <T>() => ({}) as T;
+    const serverConfigLayer = Layer.fresh(ServerConfig.layerTest(tmpRoot, baseDir));
+    const sqliteLayer = Layer.fresh(SqlitePersistence.layerMemory);
+    const settingsLayer = ServerSettings.layer.pipe(
+      Layer.provideMerge(ServerSecretStore.layer),
+      Layer.provide(ManagedPolicy.layerTest()),
+      Layer.provideMerge(sqliteLayer),
+      Layer.provideMerge(serverConfigLayer),
+    );
+    const runtimeLayer = Layer.mergeAll(
+      settingsLayer,
+      Layer.succeed(HttpServer.HttpServer, {
+        address: NetAddress.inetAddressFromIpStringUnsafe("127.0.0.1", 49123),
+      } as unknown as HttpServer.HttpServer["Service"]),
+      Layer.succeed(ServerEnvironment.ServerEnvironment, {
+        getDescriptor: Effect.succeed({
+          environmentId: T3EnvironmentId.make("env_master_notif"),
+          label: "Master",
+          serverVersion: "0.1.0-alpha.5",
+        }),
+      } as unknown as ServerEnvironment.ServerEnvironment["Service"]),
+      Layer.succeed(EnvironmentAuth.EnvironmentAuth, unusedService()),
+      mockProjections,
+      mockOrchestrator,
+      Layer.succeed(ThreadLaunchService.ThreadLaunchService, unusedService()),
+      mockProjectService,
+      mockProviderRegistry,
+      Layer.succeed(PullRequestService.PullRequestService, unusedService()),
+      Layer.succeed(CheckpointDiffQuery.CheckpointDiffQuery, unusedService()),
+      Layer.succeed(GitWorkflowService.GitWorkflowService, unusedService()),
+    ).pipe(Layer.provideMerge(NodeCrypto.layer), Layer.provideMerge(NodeServices.layer));
+
+    try {
+      const program = Effect.gen(function* () {
+        const host = yield* makeEchoHostLive;
+
+        // 1. Automated wake with notification -> createdBy="agent", queue_after_active, NO deliveryIntent, native notification
+        yield* Effect.promise(() =>
+          host.sendMasterOrchestratorMessage!({
+            threadId: thrId as unknown as ThreadId,
+            workspacePath: Path.join(tmpRoot, "orch"),
+            title: "Echo Orchestrator",
+            provider: "claudeAgent",
+            model: "claude-sonnet-4-6",
+            prompt: "# Wake Packet\nFull structured wake prompt",
+            notification: {
+              source: "system",
+              outcome: "completed",
+              summary: 'Worker "Fix widget sandbox" finished',
+            },
+          }),
+        );
+
+        // 2. Human composer message (no notification) -> createdBy="user", deliveryIntent="auto", start_immediately
+        yield* Effect.promise(() =>
+          host.sendMasterOrchestratorMessage!({
+            threadId: thrId as unknown as ThreadId,
+            workspacePath: Path.join(tmpRoot, "orch"),
+            title: "Echo Orchestrator",
+            provider: "claudeAgent",
+            model: "claude-sonnet-4-6",
+            prompt: "What is currently blocked?",
+          }),
+        );
+      }).pipe(Effect.scoped, Effect.provide(runtimeLayer));
+
+      await Effect.runPromise(program);
+
+      const messageDispatches = dispatchedCommands.filter((c) => c.type === "message.dispatch");
+      expect(messageDispatches).toHaveLength(2);
+
+      // Automated wake assertions (must satisfy Orchestrator.ts:8197-8212)
+      const wakeCmd = messageDispatches[0]!;
+      expect(wakeCmd.createdBy).toBe("agent");
+      expect(wakeCmd.creationSource).toBe("server");
+      expect(wakeCmd.dispatchMode).toEqual({ type: "queue_after_active" });
+      expect(wakeCmd.deliveryIntent).toBeUndefined();
+      expect(wakeCmd.notification).toEqual({
+        source: { kind: "system" },
+        outcome: "completed",
+        summary: 'Worker "Fix widget sandbox" finished',
+      });
+      expect(wakeCmd.text).toContain("# Wake Packet");
+
+      // Human send assertions
+      const humanCmd = messageDispatches[1]!;
+      expect(humanCmd.createdBy).toBe("user");
+      expect(humanCmd.creationSource).toBe("server");
+      expect(humanCmd.deliveryIntent).toBe("auto");
+      expect(humanCmd.dispatchMode).toEqual({ type: "start_immediately" });
+      expect(humanCmd.notification).toBeUndefined();
+    } finally {
+      Fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
 });
