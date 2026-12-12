@@ -3355,20 +3355,31 @@ export default defineWidget({
     })()`);
     await page.mouse("mousePressed", overviewPoint.x, overviewPoint.y);
     await page.mouse("mouseReleased", overviewPoint.x, overviewPoint.y);
-    const orbitRootReady = await page.waitFor(
-      `document.querySelector('[data-orbit-presentation="true"] [data-echo-orbit-view][data-orbit-level="root"] [data-orbit-canvas]')`,
-    );
+    // Sample the shell, lazy route and rendered canvas together. A route change
+    // can finish before the first layout on a cold headless browser.
+    const orbitEntry = `(() => {
+      const canvas = document.querySelector('[data-orbit-canvas]');
+      const view = canvas?.closest('[data-echo-orbit-view]');
+      const rect = canvas?.getBoundingClientRect();
+      return {
+        path: location.pathname,
+        level: view?.getAttribute('data-orbit-level'),
+        presentation: view?.closest('[data-orbit-presentation]')?.getAttribute('data-orbit-presentation'),
+        visible: Boolean(rect && rect.width && rect.height),
+        spaces: canvas?.querySelectorAll('[data-orbit-space-id]').length ?? 0,
+      };
+    })()`;
+    const orbitRootReady = await page.waitFor(`(() => {
+      const entry = ${orbitEntry};
+      return entry.path === '/echo/orbit' && entry.presentation === 'true' &&
+        entry.level === 'root' && entry.visible && entry.spaces >= 2;
+    })()`, 30_000);
     if (!orbitRootReady) {
       await page.shot("e2e-orbit-entry-failure");
-      const state = await page.eval(`({
-        path: location.pathname,
-        level: document.querySelector('[data-echo-orbit-view]')?.getAttribute('data-orbit-level'),
-        presentation: document.querySelector('[data-orbit-presentation]')?.getAttribute('data-orbit-presentation'),
-        canvas: Boolean(document.querySelector('[data-orbit-canvas]')),
-      })`);
+      const state = await page.eval(orbitEntry);
       throw new Error(`Overview failed to open Orbit Root: ${JSON.stringify(state)} ${page.consoleErrors.join("\n")}`);
     }
-    await sleep(600);
+    await page.eval("new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve(true))))");
     const orbitChromeGeom = await page.eval<{
       cornerRight: number;
       cornerTop: number;
