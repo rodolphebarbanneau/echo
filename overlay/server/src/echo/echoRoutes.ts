@@ -5,7 +5,7 @@ import {
 } from "@echo/contracts";
 import { AuthOrchestrationReadScope } from "@t3tools/contracts";
 import {
-  EchoEngine,
+  OrchestrationEngine,
   type EchoAuthenticatedUser,
   type McpJsonRpcRequest,
 } from "@echo/server";
@@ -173,7 +173,7 @@ const authenticateEchoRequest = Effect.fn("authenticateEchoRequest")(function* (
   return user;
 });
 
-export function makeEchoRouterLayer(engine: EchoEngine) {
+export function makeEchoRouterLayer(engine: OrchestrationEngine) {
   const rpcRoute = HttpRouter.add(
     "POST",
     "/api/echo/rpc",
@@ -458,7 +458,7 @@ export const layer = Layer.unwrap(
       return Layer.empty;
     }
     const host = yield* makeEchoHostLive;
-    const engine = new EchoEngine({ host });
+    const engine = new OrchestrationEngine({ host });
     yield* Effect.acquireRelease(
       Effect.promise(() => engine.start()),
       () => Effect.sync(() => engine.stop()),

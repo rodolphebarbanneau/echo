@@ -1,8 +1,10 @@
+// oxlint-disable effecttsgo/node-builtin-import -- Synchronous Git commits and same-filesystem renames protect unsaved widget files.
 import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 import type { IsoDateTime, WidgetHistoryEntry, WidgetSlug } from "@echo/contracts";
-import { canonicalJson, isBuiltinWidgetSlug, sha256Hex } from "../persistence/EchoStore.ts";
+import { isBuiltinWidgetSlug } from "../persistence/OrchestrationStore.ts";
+import { normalizeWidgetPath, widgetFileDigests, WidgetFilePaths } from "./WidgetFiles.ts";
 
 /**
  * Single writer to the git-backed local widget repository `<echo-home>/widgets/` (Spec 8.3).
@@ -29,7 +31,7 @@ export class WidgetRepository {
         "utf8",
       );
       this.git(["add", "README.md"]);
-      this.git(["commit", "-m", "Initialize Echo widget repository"]);
+      this.git(["commit", "-m", "Initialize Echo widget repository", "--", "README.md"]);
     }
   }
 
@@ -49,21 +51,12 @@ export class WidgetRepository {
     if (!/^[a-z0-9][a-z0-9-]{0,62}$/.test(slug)) {
       throw new Error(`Invalid widget slug: ${slug}`);
     }
-    return NodePath.join(this.repoRoot, slug);
-  }
-
-  private assertSafeRelPath(relPath: string): string {
-    const normalized = relPath.replace(/\\/gu, "/");
-    if (
-      !normalized ||
-      normalized.startsWith("/") ||
-      /^[a-zA-Z]:/u.test(normalized) ||
-      normalized.split("/").some((seg) => seg === ".." || seg === "." || seg.length === 0) ||
-      normalized.includes("\0")
-    ) {
-      throw new Error(`Unsafe widget file path rejected: ${relPath}`);
+    const dir = NodePath.join(this.repoRoot, slug);
+    const stat = NodeFS.lstatSync(dir, { throwIfNoEntry: false });
+    if (stat && !stat.isDirectory()) {
+      throw new Error(`Expected a widget directory at "${slug}".`);
     }
-    return normalized;
+    return dir;
   }
 
   private assertWithinDir(dir: string, target: string, rawRel: string): void {
@@ -90,7 +83,7 @@ export class WidgetRepository {
   readFiles(slug: WidgetSlug): Record<string, string> {
     const dir = this.widgetDir(slug);
     if (!NodeFS.existsSync(dir)) return {};
-    const out: Record<string, string> = {};
+    const out: Record<string, string> = Object.create(null);
     const walk = (current: string, relBase: string) => {
       for (const entry of NodeFS.readdirSync(current, { withFileTypes: true })) {
         if (entry.name === ".git") continue;
@@ -116,60 +109,70 @@ export class WidgetRepository {
     readonly commitSha: string;
     readonly manifestDigest: string;
     readonly codeDigest: string;
+    readonly files: Record<string, string>;
   } {
-    const dir = this.widgetDir(slug);
-    const resolvedDir = NodePath.resolve(dir);
-
-    // Validate EVERY entry BEFORE touching or deleting existing files on disk
-    const validatedEntries: Array<{
-      readonly rel: string;
-      readonly target: string;
-      readonly content: string;
-    }> = [];
-    for (const [rawRel, content] of Object.entries(files)) {
-      const rel = this.assertSafeRelPath(rawRel);
-      const target = NodePath.resolve(resolvedDir, rel);
-      this.assertWithinDir(resolvedDir, target, rawRel);
-      validatedEntries.push({ rel, target, content });
-    }
-
-    if (NodeFS.existsSync(dir)) {
-      NodeFS.rmSync(dir, { recursive: true, force: true });
-    }
-    NodeFS.mkdirSync(dir, { recursive: true });
-
+    const paths = new WidgetFilePaths();
     const safeFiles: Record<string, string> = {};
-    for (const entry of validatedEntries) {
-      NodeFS.mkdirSync(NodePath.dirname(entry.target), { recursive: true });
-      NodeFS.writeFileSync(entry.target, entry.content, "utf8");
-      safeFiles[entry.rel] = entry.content;
+    for (const [rawRel, content] of Object.entries(files)) {
+      const rel = paths.add(rawRel, "Unsafe widget file path rejected");
+      safeFiles[rel] = content;
+    }
+    if (Object.keys(safeFiles).length === 0) {
+      throw new Error("Cannot save an empty widget. Use delete to remove it.");
     }
 
-    this.git(["add", "-A", "--", slug]);
-    const status = this.git(["status", "--porcelain", "--", slug]);
-    if (status.length > 0) {
-      this.git(["commit", "-m", commitMessage]);
-    }
-    const commitSha = this.git(["rev-parse", "HEAD"]);
-    const manifestRaw = safeFiles["widget.json"] ?? "";
-    const manifestDigest = sha256Hex(manifestRaw);
-    const codeEntries = Object.fromEntries(
-      Object.entries(safeFiles).filter(([k]) => k !== "widget.json"),
-    );
-    const codeDigest = sha256Hex(canonicalJson(codeEntries));
-    return { commitSha, manifestDigest, codeDigest };
+    this.commitWidget(slug, safeFiles, commitMessage);
+    const commitSha = this.git(["log", "-1", "--format=%H", "--", slug]);
+    return { commitSha, files: safeFiles, ...widgetFileDigests(safeFiles) };
   }
 
   delete(slug: WidgetSlug): boolean {
-    const dir = this.widgetDir(slug);
-    if (!NodeFS.existsSync(dir)) return false;
-    NodeFS.rmSync(dir, { recursive: true, force: true });
-    this.git(["add", "-A", "--", slug]);
-    const status = this.git(["status", "--porcelain", "--", slug]);
-    if (status.length > 0) {
-      this.git(["commit", "-m", `Delete widget "${slug}"`]);
-    }
+    if (!NodeFS.existsSync(this.widgetDir(slug))) return false;
+    this.commitWidget(slug, null, `Delete widget "${slug}"`);
     return true;
+  }
+
+  private commitWidget(
+    slug: WidgetSlug,
+    files: Readonly<Record<string, string>> | null,
+    commitMessage: string,
+  ): void {
+    const dir = this.widgetDir(slug);
+    // Keep the previous directory on the same filesystem until Git confirms the change.
+    const staging = NodeFS.mkdtempSync(NodePath.join(this.repoRoot, ".save-"));
+    const next = NodePath.join(staging, "next");
+    const previous = NodePath.join(staging, "previous");
+    try {
+      for (const [rel, content] of Object.entries(files ?? {})) {
+        const target = NodePath.resolve(next, rel);
+        this.assertWithinDir(next, target, rel);
+        NodeFS.mkdirSync(NodePath.dirname(target), { recursive: true });
+        NodeFS.writeFileSync(target, content, { encoding: "utf8", flag: "wx" });
+      }
+      if (NodeFS.existsSync(dir)) NodeFS.renameSync(dir, previous);
+      let staged = false;
+      try {
+        if (files === null) {
+          this.git(["rm", "--cached", "-r", "-f", "--ignore-unmatch", "--", slug]);
+        } else {
+          NodeFS.renameSync(next, dir);
+          this.git(["add", "-f", "-A", "--", slug]);
+        }
+        staged = true;
+        if (this.git(["diff", "--cached", "--name-only", "--", slug])) {
+          this.git(["commit", "-m", commitMessage, "--", slug]);
+        }
+      } catch (error) {
+        if (NodeFS.existsSync(dir)) NodeFS.renameSync(dir, next);
+        if (NodeFS.existsSync(previous)) NodeFS.renameSync(previous, dir);
+        if (staged) this.git(["reset", "--quiet", "HEAD", "--", slug]);
+        throw error;
+      }
+      NodeFS.rmSync(previous, { recursive: true, force: true });
+    } finally {
+      // If rollback itself failed, keep the backup available for recovery.
+      if (!NodeFS.existsSync(previous)) NodeFS.rmSync(staging, { recursive: true, force: true });
+    }
   }
 
   listHistory(slug: WidgetSlug, limit = 30): ReadonlyArray<WidgetHistoryEntry> {
@@ -230,7 +233,7 @@ export class WidgetRepository {
     const files: Record<string, string> = {};
     for (const treePath of treePaths) {
       if (!treePath.startsWith(prefix)) continue;
-      const rel = this.assertSafeRelPath(treePath.slice(prefix.length));
+      const rel = normalizeWidgetPath(treePath.slice(prefix.length), "Unsafe widget file path rejected");
       const content = NodeChildProcess.execFileSync(
         "git",
         ["show", `${commitSha}:${treePath}`],
@@ -245,9 +248,6 @@ export class WidgetRepository {
     }
 
     const saved = this.saveFiles(slug, files, `Restore widget "${slug}" to ${commitSha.slice(0, 7)}`);
-    return {
-      ...saved,
-      files,
-    };
+    return saved;
   }
 }

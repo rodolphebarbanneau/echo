@@ -1,10 +1,13 @@
-import type {
-  ClientMutationId,
-  EchoHello,
-  EchoRpcMethod,
-  EchoSnapshot,
+// oxlint-disable effecttsgo/global-fetch, effecttsgo/global-timers, effecttsgo/crypto-random-uuid -- Browser transport owns the fetch and reconnect lifecycle outside an Effect runtime.
+import {
+  ECHO_API_VERSION,
+  type ClientMutationId,
+  type EchoHello,
+  type EchoRpcMethod,
+  type EchoSnapshot,
   EchoSyncEvent,
 } from "@echo/contracts";
+import * as Schema from "effect/Schema";
 import { applySyncEvent, emptyEchoState, type EchoClientState } from "../sync/changeFeed.ts";
 
 export type EchoStateListener = (state: EchoClientState) => void;
@@ -15,22 +18,24 @@ export interface EchoTransport {
     since: number | undefined,
     onEvent: (event: EchoSyncEvent) => void,
     onError: (error: Error) => void,
+    onOpen?: () => void,
   ) => () => void;
 }
 
 const RETRY_BASE_MS = 1_000;
 const RETRY_MAX_MS = 5_000;
+const isSyncEvent = Schema.is(EchoSyncEvent);
 
 function computeRetryDelayMs(attempt: number): number {
   return Math.min(RETRY_MAX_MS, RETRY_BASE_MS * 2 ** Math.max(0, attempt));
 }
 
 export function createMutationId(): ClientMutationId {
-  const raw =
-    typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
-      ? crypto.randomUUID()
-      : `mut_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
-  return raw as ClientMutationId;
+  if (typeof crypto.randomUUID === "function") return crypto.randomUUID() as ClientMutationId;
+  // Local network HTTP contexts expose getRandomValues but not randomUUID.
+  return Array.from(crypto.getRandomValues(new Uint8Array(16)), (n) =>
+    n.toString(16).padStart(2, "0"),
+  ).join("") as ClientMutationId;
 }
 
 export interface EchoTransportAuthContext {
@@ -76,11 +81,6 @@ export function createHttpEchoTransport(options?: {
         body: JSON.stringify({ method, payload }),
       });
       if (!response.ok) {
-        if (response.status === 404 || response.status === 405) {
-          throw new Error(
-            "Echo Master is not enabled on this server (it is running in Worker mode or is a stock T3 Code server).",
-          );
-        }
         const text = await response.text().catch(() => response.statusText);
         let parsedReason: string | null = null;
         try {
@@ -93,9 +93,13 @@ export function createHttpEchoTransport(options?: {
         } catch {
           // non-JSON error body; fall back to raw text
         }
-        throw new Error(
-          parsedReason ?? `Echo RPC ${method} failed (${response.status}): ${text}`,
-        );
+        if (parsedReason) throw new Error(parsedReason);
+        if (response.status === 404 || response.status === 405) {
+          throw new Error(
+            "Echo Master is not enabled on this server (it is running in Worker mode or is a stock T3 Code server).",
+          );
+        }
+        throw new Error(`Echo RPC ${method} failed (${response.status}): ${text}`);
       }
       const envelope = (await response.json()) as {
         readonly ok: boolean;
@@ -108,7 +112,7 @@ export function createHttpEchoTransport(options?: {
       return envelope.result as TResult;
     },
 
-    subscribe(since, onEvent, onError) {
+    subscribe(since, onEvent, onError, onOpen) {
       let closed = false;
       let retryTimer: ReturnType<typeof setTimeout> | null = null;
       let eventSource: EventSource | null = null;
@@ -122,13 +126,19 @@ export function createHttpEchoTransport(options?: {
         typeof EventSource === "undefined";
 
       const handleParsedEvent = (rawData: string) => {
-        const event = JSON.parse(rawData) as EchoSyncEvent;
-        if (event.type === "snapshot") {
-          currentSince = event.snapshot.revision;
-        } else {
-          currentSince = event.revision;
+        try {
+          const event: unknown = JSON.parse(rawData);
+          if (!isSyncEvent(event)) throw new Error("Invalid Echo live event.");
+          onEvent(event);
+          currentSince =
+            event.type === "snapshot"
+              ? event.snapshot.revision
+              : Math.max(currentSince ?? 0, event.revision);
+        } catch (error) {
+          // A bad frame cannot be skipped safely. Get a fresh snapshot on reconnect.
+          currentSince = undefined;
+          throw error;
         }
-        onEvent(event);
       };
 
       const scheduleReconnect = (reconnectFn: () => void) => {
@@ -162,13 +172,19 @@ export function createHttpEchoTransport(options?: {
             },
             signal: controller.signal,
           });
+          if (closed) return;
           if (!response.ok) {
             throw new Error(`Echo live event stream failed (${response.status})`);
+          }
+          const contentType = response.headers?.get("content-type");
+          if (contentType && !/^text\/event-stream(?:;|$)/iu.test(contentType)) {
+            throw new Error("Echo live event stream returned an unexpected content type.");
           }
           if (!response.body) {
             throw new Error("Echo live event stream response has no readable body");
           }
           retryAttempt = 0;
+          onOpen?.();
           const reader = response.body.getReader();
           const decoder = new TextDecoder("utf-8");
           let buffer = "";
@@ -182,11 +198,7 @@ export function createHttpEchoTransport(options?: {
               }
             }
             if (dataLines.length === 0) return;
-            try {
-              handleParsedEvent(dataLines.join("\n"));
-            } catch (error) {
-              onError(error instanceof Error ? error : new Error(String(error)));
-            }
+            handleParsedEvent(dataLines.join("\n"));
           };
 
           for (;;) {
@@ -197,20 +209,19 @@ export function createHttpEchoTransport(options?: {
             const frames = buffer.split(/\r?\n\r?\n/u);
             buffer = frames.pop() ?? "";
             for (const frame of frames) {
+              if (closed) break;
               if (frame.trim().length > 0) {
                 flushFrame(frame);
               }
             }
           }
           if (!closed) {
-            buffer += decoder.decode();
-            if (buffer.trim().length > 0) {
-              flushFrame(buffer);
-            }
+            // An unterminated SSE frame is incomplete. Resume from the last delivered event.
             throw new Error("Echo live event stream disconnected; reconnecting...");
           }
         } catch (error) {
           if (closed || controller.signal.aborted) return;
+          controller.abort();
           onError(error instanceof Error ? error : new Error(String(error)));
           scheduleReconnect(() => {
             void connectFetchSse();
@@ -226,32 +237,38 @@ export function createHttpEchoTransport(options?: {
         if (closed) return;
         const baseUrl = resolveBaseUrl();
         const credentials = resolveCredentials();
-        const query = currentSince !== undefined && currentSince >= 0 ? `?since=${currentSince}` : "";
+        const query =
+          currentSince !== undefined && currentSince >= 0 ? `?since=${currentSince}` : "";
         const url = `${baseUrl}/api/echo/events${query}`;
         if (typeof EventSource === "undefined") {
           onError(new Error("EventSource unavailable in this runtime"));
           return;
         }
-        eventSource = new EventSource(url, { withCredentials: credentials === "include" });
-        eventSource.onopen = () => {
-          retryAttempt = 0;
+        const source = new EventSource(url, { withCredentials: credentials === "include" });
+        eventSource = source;
+        const disconnect = (error: Error) => {
+          if (closed || eventSource !== source) return;
+          source.close();
+          eventSource = null;
+          onError(error);
+          scheduleReconnect(connectEventSource);
         };
-        eventSource.onmessage = (msg) => {
+        source.onopen = () => {
+          if (closed || eventSource !== source) return;
+          retryAttempt = 0;
+          onOpen?.();
+        };
+        source.onmessage = (msg) => {
+          if (closed || eventSource !== source) return;
           retryAttempt = 0;
           try {
             handleParsedEvent(msg.data as string);
           } catch (error) {
-            onError(error instanceof Error ? error : new Error(String(error)));
+            disconnect(error instanceof Error ? error : new Error(String(error)));
           }
         };
-        eventSource.onerror = () => {
-          eventSource?.close();
-          eventSource = null;
-          if (!closed) {
-            onError(new Error("Echo live event stream disconnected; reconnecting..."));
-            scheduleReconnect(connectEventSource);
-          }
-        };
+        source.onerror = () =>
+          disconnect(new Error("Echo live event stream disconnected; reconnecting..."));
       };
 
       if (useFetchStream) {
@@ -283,6 +300,7 @@ export class EchoConnection {
   private retryTimer: ReturnType<typeof setTimeout> | null = null;
   private retryAttempt = 0;
   private active = false;
+  private generation = 0;
   private inFlightConnect: Promise<void> | null = null;
   private detachWindowListeners: (() => void) | null = null;
 
@@ -368,33 +386,50 @@ export class EchoConnection {
     }
     this.clearRetryTimer();
 
+    const generation = this.generation;
+    const isCurrent = () => this.active && generation === this.generation;
     const run = (async () => {
-      if (!this.active) return;
+      if (!isCurrent()) return;
       this.setState({ ...this.state, status: "connecting", error: null });
       try {
         const hello = await this.transport.call<EchoHello>("echo.hello", {});
-        if (!this.active) return;
+        if (!isCurrent()) return;
+        if (hello.apiVersion !== ECHO_API_VERSION) {
+          this.setState({
+            ...emptyEchoState(),
+            status: "unavailable",
+            error: `Incompatible server API (${hello.apiVersion}). Update Echo on both devices to use API ${ECHO_API_VERSION}.`,
+          });
+          return;
+        }
         this.setState({ ...this.state, hello });
         const snapshot = await this.transport.call<EchoSnapshot>("echo.sync.snapshot", {});
-        if (!this.active) return;
+        if (!isCurrent()) return;
         this.retryAttempt = 0;
         this.setState(applySyncEvent({ ...this.state, hello }, { type: "snapshot", snapshot }));
+        if (!isCurrent()) return;
 
-        this.unsubscribeStream?.();
-        this.unsubscribeStream = this.transport.subscribe(
+        const unsubscribe = this.transport.subscribe(
           snapshot.revision,
           (event) => {
-            if (!this.active) return;
+            if (!isCurrent()) return;
             const applied = applySyncEvent(this.state, event);
             this.setState(applied.error !== null ? { ...applied, error: null } : applied);
           },
           (error) => {
-            if (!this.active) return;
+            if (!isCurrent()) return;
             this.setState({ ...this.state, error: error.message });
           },
+          () => {
+            if (isCurrent() && this.state.error !== null) {
+              this.setState({ ...this.state, error: null });
+            }
+          },
         );
+        if (isCurrent()) this.unsubscribeStream = unsubscribe;
+        else unsubscribe();
       } catch (error) {
-        if (!this.active) return;
+        if (!isCurrent()) return;
         this.setState({
           ...this.state,
           status: "unavailable",
@@ -413,6 +448,7 @@ export class EchoConnection {
   }
 
   async start(): Promise<void> {
+    if (this.active && this.state.status === "connected") return;
     this.active = true;
     this.attachWindowListeners();
     return this.connectOnce();
@@ -422,19 +458,25 @@ export class EchoConnection {
    * Immediately retries connecting when disconnected or unavailable (e.g. right after `/pair` completes
    * or when the browser tab regains focus/connectivity).
    */
-  retryNow(): void {
-    if (this.state.status === "connected" || this.state.status === "connecting") {
-      return;
-    }
+  async retryNow(): Promise<void> {
+    if (this.state.status === "connected") return;
     this.clearRetryTimer();
     this.retryAttempt = 0;
-    this.active = true;
-    this.attachWindowListeners();
-    void this.connectOnce();
+    return this.start();
+  }
+
+  async refreshSnapshot(): Promise<void> {
+    if (!this.active || this.state.status !== "connected") return;
+    const generation = this.generation;
+    const snapshot = await this.transport.call<EchoSnapshot>("echo.sync.snapshot", {});
+    if (generation !== this.generation || snapshot.revision < this.state.revision) return;
+    this.setState(applySyncEvent(this.state, { type: "snapshot", snapshot }));
   }
 
   stop(): void {
     this.active = false;
+    this.generation += 1;
+    this.inFlightConnect = null;
     this.clearRetryTimer();
     this.retryAttempt = 0;
     this.detachWindowListeners?.();

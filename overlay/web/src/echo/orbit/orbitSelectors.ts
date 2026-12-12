@@ -7,47 +7,47 @@ import {
   deriveCheckActivity,
   selectCheckLinks,
   selectGoalChecks,
-  selectProjectGoals,
+  selectSpaceGoals,
 } from "@echo/client-runtime/state/goals";
-import { selectActiveProjects } from "@echo/client-runtime/state/projects";
+import { selectActiveSpaces, selectThreadSpaceId } from "@echo/client-runtime/state/spaces";
 import { managedThreadKey, type EchoClientState } from "@echo/client-runtime/sync";
 import type {
   Action,
   ActionId,
   ActionKind,
-  EchoProject,
-  EchoProjectId,
+  Space,
+  SpaceId,
   EnvironmentId,
   GoalCheckId,
   GoalId,
   ThreadId,
 } from "@echo/contracts";
 import {
-  collectOrchestratorThreadIds,
+  internalThreadPredicate,
   findGoalForAction,
-  isInternalEchoT3Project,
   isThreadSettled,
   isThreadSnoozed,
-  resolveThreadEchoProjectId,
+  resolveThreadSpaceId,
   threadVisualStatus,
   type SidebarT3Project,
   type SidebarThreadShell,
-} from "../sidebar/EchoSidebar.logic";
+} from "../sidebar/scope";
+import { internalProjectKeys, projectKey } from "../sidebar/workspaces";
 import {
   SEG_RANK,
   actionKindToTone,
   checkActivityToRingTone,
-  resolveOrbitProjectColor,
+  resolveOrbitSpaceColor,
 } from "./orbitColors";
 import {
-  ORBIT_LOOSE_PROJECT_ID,
+  ORBIT_LOOSE_SPACE_ID,
   type OrbitActionModel,
   type OrbitCheckModel,
   type OrbitCluster,
   type OrbitGoalModel,
   type OrbitHeadlineLink,
-  type OrbitProjectModel,
-  type OrbitProjectNodeId,
+  type OrbitSpaceModel,
+  type OrbitSpaceNodeId,
   type OrbitRingSegment,
   type OrbitThreadModel,
   type OrbitWorldModel,
@@ -181,7 +181,7 @@ function computeActionUrgency(action: Action): number {
   return ACTION_KIND_URGENCY[action.kind] * 1000 + action.rank;
 }
 
-function computeProjectInitials(name: string): string {
+function computeSpaceInitials(name: string): string {
   const words = name
     .trim()
     .split(/[\s\-_/]+/)
@@ -214,7 +214,6 @@ function formatStatusLine(counts: {
   readonly working: number;
   readonly failed: number;
   readonly waiting: number;
-  readonly isIdle: boolean;
 }): string {
   const parts: Array<string> = [];
   if (counts.openActions > 0) {
@@ -230,7 +229,7 @@ function formatStatusLine(counts: {
     parts.push(`${counts.waiting} waiting`);
   }
   if (parts.length > 0) return parts.join(" · ");
-  return counts.isIdle ? "Idle" : "Nothing waiting";
+  return "Nothing waiting";
 }
 
 function resolveMasterEnvName(state: EchoClientState): string {
@@ -301,25 +300,19 @@ export function buildOrbitWorldModel(
   clusters: ReadonlyArray<OrbitCluster>,
   nowMs = Date.now(),
 ): OrbitWorldModel {
-  const activeEchoProjects = selectActiveProjects(state);
-  const activeEchoProjectIds = new Set<EchoProjectId>(activeEchoProjects.map((p) => p.id));
-  const orchestratorIds = collectOrchestratorThreadIds(state);
-
-  const memberMap = new Map<string, EchoProjectId>();
-  for (const member of state.members) {
-    memberMap.set(`${member.environmentId}:${member.t3ProjectId}`, member.echoProjectId);
-  }
-
+  const availableSpaces = selectActiveSpaces(state);
+  const availableSpaceIds = new Set<SpaceId>(availableSpaces.map((p) => p.id));
+  const isInternalThread = internalThreadPredicate(state);
   const t3ProjectByKey = new Map<string, SidebarT3Project>();
   for (const project of t3Projects) {
-    t3ProjectByKey.set(`${project.environmentId}:${project.id}`, project);
+    t3ProjectByKey.set(projectKey(project.environmentId, project.id), project);
   }
 
-  // Track T3 projects hosting any orchestrator / wake / widget-builder thread so sibling internal threads never leak into "No project".
-  const internalT3ProjectKeys = new Set<string>();
+  // Track T3 projects hosting any orchestrator / wake / widget-builder thread so sibling internal threads never leak into "No space".
+  const internalT3ProjectKeys = internalProjectKeys(t3Projects);
   for (const thread of t3Threads) {
-    if (orchestratorIds.has(thread.id as ThreadId)) {
-      internalT3ProjectKeys.add(`${thread.environmentId}:${thread.projectId}`);
+    if (isInternalThread(thread)) {
+      internalT3ProjectKeys.add(projectKey(thread.environmentId, thread.projectId));
     }
   }
 
@@ -332,7 +325,7 @@ export function buildOrbitWorldModel(
     if (link.status === "dismissed") continue;
     const check = state.checks.get(link.checkId);
     if (!check || check.status === "removed") continue;
-    const tKey = `${link.environmentId}:${link.threadId}`;
+    const tKey = managedThreadKey(link.environmentId, link.threadId);
     let entry = linksByThreadKey.get(tKey);
     if (!entry) {
       entry = { goalIds: new Set<GoalId>(), checkIds: new Set<GoalCheckId>() };
@@ -345,16 +338,14 @@ export function buildOrbitWorldModel(
   // Map open, snoozed, and past actions consistently.
   const toOrbitActionModel = (action: Action): OrbitActionModel => {
     const goal = findGoalForAction(state, action);
-    const projectNodeId: OrbitProjectNodeId = action.echoProjectId ?? ORBIT_LOOSE_PROJECT_ID;
+    const spaceNodeId: OrbitSpaceNodeId = action.spaceId ?? ORBIT_LOOSE_SPACE_ID;
     const recommendedOptionId =
-      action.recommendation?.optionId ??
-      action.options.find((o) => o.recommended)?.id ??
-      null;
+      action.recommendation?.optionId ?? action.options.find((o) => o.recommended)?.id ?? null;
     return {
       id: action.id,
       action,
-      echoProjectId: action.echoProjectId,
-      projectNodeId,
+      spaceId: action.spaceId,
+      spaceNodeId,
       checkId: action.checkId,
       goalId: goal?.id ?? null,
       kind: action.kind,
@@ -372,18 +363,18 @@ export function buildOrbitWorldModel(
   const rawOpenActions = selectOpenActions(state);
   const openActionModels: Array<OrbitActionModel> = [];
   const openActionByThreadKey = new Map<string, ActionId>();
-  const openActionsByNode = new Map<OrbitProjectNodeId, Array<OrbitActionModel>>();
+  const openActionsByNode = new Map<OrbitSpaceNodeId, Array<OrbitActionModel>>();
   const openActionByCheckId = new Map<GoalCheckId, ActionId>();
 
   for (const action of rawOpenActions) {
-    if (action.echoProjectId !== null && !activeEchoProjectIds.has(action.echoProjectId)) {
+    if (action.spaceId !== null && !availableSpaceIds.has(action.spaceId)) {
       continue;
     }
     const model = toOrbitActionModel(action);
     openActionModels.push(model);
 
     if (action.environmentId && action.threadId) {
-      const tKey = `${action.environmentId}:${action.threadId}`;
+      const tKey = managedThreadKey(action.environmentId, action.threadId);
       if (!openActionByThreadKey.has(tKey)) {
         openActionByThreadKey.set(tKey, action.id);
       }
@@ -392,67 +383,56 @@ export function buildOrbitWorldModel(
       openActionByCheckId.set(action.checkId, action.id);
     }
 
-    const bucket = openActionsByNode.get(model.projectNodeId);
+    const bucket = openActionsByNode.get(model.spaceNodeId);
     if (bucket) bucket.push(model);
-    else openActionsByNode.set(model.projectNodeId, [model]);
-  }
-
-  const compareActions = (a: OrbitActionModel, b: OrbitActionModel): number =>
-    a.urgency - b.urgency || a.createdAt.localeCompare(b.createdAt);
-
-  openActionModels.sort(compareActions);
-  for (const list of openActionsByNode.values()) {
-    list.sort(compareActions);
+    else openActionsByNode.set(model.spaceNodeId, [model]);
   }
 
   const snoozedActionModels: Array<OrbitActionModel> = [];
-  const snoozedActionsByNode = new Map<OrbitProjectNodeId, Array<OrbitActionModel>>();
+  const snoozedActionsByNode = new Map<OrbitSpaceNodeId, Array<OrbitActionModel>>();
   for (const action of selectSnoozedActions(state)) {
-    if (action.echoProjectId !== null && !activeEchoProjectIds.has(action.echoProjectId)) {
+    if (action.spaceId !== null && !availableSpaceIds.has(action.spaceId)) {
       continue;
     }
     const model = toOrbitActionModel(action);
     snoozedActionModels.push(model);
-    const bucket = snoozedActionsByNode.get(model.projectNodeId);
+    const bucket = snoozedActionsByNode.get(model.spaceNodeId);
     if (bucket) bucket.push(model);
-    else snoozedActionsByNode.set(model.projectNodeId, [model]);
+    else snoozedActionsByNode.set(model.spaceNodeId, [model]);
   }
 
   const pastActionModels: Array<OrbitActionModel> = [];
-  const pastActionsByNode = new Map<OrbitProjectNodeId, Array<OrbitActionModel>>();
+  const pastActionsByNode = new Map<OrbitSpaceNodeId, Array<OrbitActionModel>>();
   for (const action of selectPastActions(state)) {
-    if (action.echoProjectId !== null && !activeEchoProjectIds.has(action.echoProjectId)) {
+    if (action.spaceId !== null && !availableSpaceIds.has(action.spaceId)) {
       continue;
     }
     const model = toOrbitActionModel(action);
     pastActionModels.push(model);
-    const bucket = pastActionsByNode.get(model.projectNodeId);
+    const bucket = pastActionsByNode.get(model.spaceNodeId);
     if (bucket) bucket.push(model);
-    else pastActionsByNode.set(model.projectNodeId, [model]);
+    else pastActionsByNode.set(model.spaceNodeId, [model]);
   }
 
   // Map threads & build threadStatusMap for deriveCheckActivity.
   const threadStatusMap = new Map<string, "working" | "waiting" | "failed" | "done" | "idle">();
   const threadTitleByKey = new Map<string, string>();
-  const threadsByNode = new Map<OrbitProjectNodeId, Array<OrbitThreadModel>>();
+  const threadsByNode = new Map<OrbitSpaceNodeId, Array<OrbitThreadModel>>();
 
   for (const thread of t3Threads) {
     if (thread.deletedAt !== null || thread.archivedAt !== null) continue;
-    if (orchestratorIds.has(thread.id as ThreadId)) continue;
+    if (isInternalThread(thread)) continue;
 
-    const t3ProjectKey = `${thread.environmentId}:${thread.projectId}`;
+    const t3ProjectKey = projectKey(thread.environmentId, thread.projectId);
     if (internalT3ProjectKeys.has(t3ProjectKey)) continue;
     const t3Project = t3ProjectByKey.get(t3ProjectKey);
-    // Skip archived or internal Echo `.echo` / orchestrator / widget-builder projects so they never leak into "No project".
-    if (t3Project && (t3Project.archivedAt != null || isInternalEchoT3Project(t3Project))) continue;
+    if (t3Project?.archivedAt != null) continue;
 
-    const resolvedProjectId = resolveThreadEchoProjectId(state, thread, memberMap);
-    // Threads belonging to an archived/inactive Echo project stay out of both active projects and "No project".
-    if (resolvedProjectId !== null && !activeEchoProjectIds.has(resolvedProjectId)) {
-      continue;
-    }
-
-    const tKey = `${thread.environmentId}:${thread.id}`;
+    const resolvedSpaceId = resolveThreadSpaceId(state, thread);
+    const owner = selectThreadSpaceId(state, thread.environmentId, thread.id);
+    if (owner && !resolvedSpaceId) continue;
+    const tKey = managedThreadKey(thread.environmentId, thread.id);
+    const association = state.managedThreads.get(tKey);
     const status = threadVisualStatus(thread);
     const settled = isThreadSettled(thread);
     const snoozed = isThreadSnoozed(thread, nowMs);
@@ -460,17 +440,16 @@ export function buildOrbitWorldModel(
     threadStatusMap.set(tKey, settled && status === "idle" ? "done" : status);
     threadTitleByKey.set(tKey, thread.title || "Untitled thread");
 
-    const projectNodeId: OrbitProjectNodeId = resolvedProjectId ?? ORBIT_LOOSE_PROJECT_ID;
-    const managed =
-      state.managedThreads.get(managedThreadKey(thread.environmentId, thread.id))?.managed ?? false;
+    const spaceNodeId: OrbitSpaceNodeId = resolvedSpaceId ?? ORBIT_LOOSE_SPACE_ID;
+    const managed = association?.managed ?? false;
     const linkEntry = linksByThreadKey.get(tKey);
 
     const model: OrbitThreadModel = {
       key: tKey,
       environmentId: thread.environmentId as EnvironmentId,
       threadId: thread.id as ThreadId,
-      echoProjectId: resolvedProjectId,
-      projectNodeId,
+      spaceId: resolvedSpaceId,
+      spaceNodeId,
       title: thread.title || "Untitled thread",
       branch: thread.branch,
       repoTitle: t3Project?.title ?? null,
@@ -486,24 +465,22 @@ export function buildOrbitWorldModel(
       phase: deterministicPhase(tKey),
     };
 
-    const bucket = threadsByNode.get(projectNodeId);
+    const bucket = threadsByNode.get(spaceNodeId);
     if (bucket) bucket.push(model);
-    else threadsByNode.set(projectNodeId, [model]);
+    else threadsByNode.set(spaceNodeId, [model]);
   }
 
   for (const list of threadsByNode.values()) {
     list.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
   }
 
-  // Build project models for active Echo projects.
-  const projects: Array<OrbitProjectModel> = [];
-  const projectsById = new Map<OrbitProjectNodeId, OrbitProjectModel>();
-  const activeProjects: Array<OrbitProjectModel> = [];
-  const idleProjects: Array<OrbitProjectModel> = [];
+  // Build space models for active Spaces.
+  const spaces: Array<OrbitSpaceModel> = [];
+  const spacesById = new Map<OrbitSpaceNodeId, OrbitSpaceModel>();
 
-  const buildEchoProjectModel = (project: EchoProject): OrbitProjectModel => {
-    const projectActions = openActionsByNode.get(project.id) ?? [];
-    const allThreads = threadsByNode.get(project.id) ?? [];
+  const buildSpaceModel = (space: Space): OrbitSpaceModel => {
+    const spaceActions = openActionsByNode.get(space.id) ?? [];
+    const allThreads = threadsByNode.get(space.id) ?? [];
     const activeThreads = allThreads.filter((t) => !t.settled && !t.snoozed);
 
     let workingCount = 0;
@@ -517,7 +494,7 @@ export function buildOrbitWorldModel(
       else idleThreadCount += 1;
     }
 
-    const rawGoals = selectProjectGoals(state, project.id);
+    const rawGoals = selectSpaceGoals(state, space.id);
     const goalModels: Array<OrbitGoalModel> = rawGoals.map((goal) => {
       const rawChecks = selectGoalChecks(state, goal.id, false);
       const checkModels: Array<OrbitCheckModel> = rawChecks.map((check) => {
@@ -526,7 +503,7 @@ export function buildOrbitWorldModel(
         const linkedThreadIds = selectCheckLinks(state, check.id)
           .filter((l) => l.status === "linked")
           .map((link) => {
-            const key = `${link.environmentId}:${link.threadId}`;
+            const key = managedThreadKey(link.environmentId, link.threadId);
             return {
               environmentId: link.environmentId,
               threadId: link.threadId,
@@ -550,12 +527,12 @@ export function buildOrbitWorldModel(
 
       const segments = buildMergedRingSegments(checkModels);
       const metCount = checkModels.filter((c) => c.met).length;
-      const openActionCount = projectActions.filter((a) => a.goalId === goal.id).length;
+      const openActionCount = spaceActions.filter((a) => a.goalId === goal.id).length;
 
       return {
         id: goal.id,
         goal,
-        echoProjectId: project.id,
+        spaceId: space.id,
         title: goal.title,
         status: goal.status,
         dueAt: goal.dueAt,
@@ -572,49 +549,37 @@ export function buildOrbitWorldModel(
       };
     });
 
-    const hasRunningActiveGoal = goalModels.some(
-      (g) => g.status === "active" && (g.hasWorking || g.hasFailed),
-    );
-    const isActive =
-      projectActions.length > 0 ||
-      workingCount > 0 ||
-      waitingCount > 0 ||
-      failedCount > 0 ||
-      hasRunningActiveGoal;
-    const isIdle = !isActive;
-
     const minUrgency =
-      projectActions.length > 0 ? projectActions[0]!.urgency : Number.POSITIVE_INFINITY;
+      spaceActions.length > 0 ? spaceActions[0]!.urgency : Number.POSITIVE_INFINITY;
 
-    let latestActivityAt: string = project.createdAt;
+    let latestActivityAt: string = space.createdAt;
     for (const thread of allThreads) {
       latestActivityAt = maxIso(latestActivityAt, thread.updatedAt);
     }
-    for (const action of projectActions) {
+    for (const action of spaceActions) {
       latestActivityAt = maxIso(latestActivityAt, action.createdAt);
     }
 
-    const baseColor = project.color || "#9ca3af";
-    const vividColor = resolveOrbitProjectColor(project.id, project.name, project.color, false);
+    const baseColor = space.color || "#9ca3af";
+    const vividColor = resolveOrbitSpaceColor(space.id, space.name, space.color, false);
 
     return {
-      id: project.id,
+      id: space.id,
       isLoose: false,
-      echoProject: project,
-      name: project.name,
-      initials: computeProjectInitials(project.name),
+      record: space,
+      name: space.name,
+      initials: computeSpaceInitials(space.name),
       color: baseColor,
       vividColor,
       statusLine: formatStatusLine({
-        openActions: projectActions.length,
+        openActions: spaceActions.length,
         working: workingCount,
         failed: failedCount,
         waiting: waitingCount,
-        isIdle,
       }),
-      openActions: projectActions,
-      snoozedActions: snoozedActionsByNode.get(project.id) ?? [],
-      pastActions: pastActionsByNode.get(project.id) ?? [],
+      openActions: spaceActions,
+      snoozedActions: snoozedActionsByNode.get(space.id) ?? [],
+      pastActions: pastActionsByNode.get(space.id) ?? [],
       goals: goalModels,
       activeThreads,
       allThreads,
@@ -622,28 +587,24 @@ export function buildOrbitWorldModel(
       failedCount,
       waitingCount,
       idleThreadCount,
-      isActive,
-      isIdle,
       minUrgency,
       latestActivityAt,
-      createdAt: project.createdAt,
+      createdAt: space.createdAt,
     };
   };
 
-  for (const project of activeEchoProjects) {
-    const model = buildEchoProjectModel(project);
-    projects.push(model);
-    projectsById.set(model.id, model);
-    if (model.isActive) activeProjects.push(model);
-    else idleProjects.push(model);
+  for (const space of availableSpaces) {
+    const model = buildSpaceModel(space);
+    spaces.push(model);
+    spacesById.set(model.id, model);
   }
 
-  // Build synthetic "No project" (__loose__) node.
-  const looseActions = openActionsByNode.get(ORBIT_LOOSE_PROJECT_ID) ?? [];
-  const looseAllThreads = threadsByNode.get(ORBIT_LOOSE_PROJECT_ID) ?? [];
+  // Build synthetic "No space" (__loose__) node.
+  const looseActions = openActionsByNode.get(ORBIT_LOOSE_SPACE_ID) ?? [];
+  const looseAllThreads = threadsByNode.get(ORBIT_LOOSE_SPACE_ID) ?? [];
   const looseOpenThreads = looseAllThreads.filter((t) => !t.settled && !t.snoozed);
 
-  let looseProject: OrbitProjectModel | null = null;
+  let looseSpace: OrbitSpaceModel | null = null;
   if (looseActions.length > 0 || looseOpenThreads.length > 0) {
     let workingCount = 0;
     let failedCount = 0;
@@ -655,10 +616,6 @@ export function buildOrbitWorldModel(
       else if (thread.status === "waiting") waitingCount += 1;
       else idleThreadCount += 1;
     }
-
-    const isActive =
-      looseActions.length > 0 || workingCount > 0 || waitingCount > 0 || failedCount > 0;
-    const isIdle = !isActive;
 
     let latestActivityAt = "";
     let earliestCreatedAt = "";
@@ -675,18 +632,13 @@ export function buildOrbitWorldModel(
       }
     }
 
-    const neutralColor = resolveOrbitProjectColor(
-      ORBIT_LOOSE_PROJECT_ID,
-      "No project",
-      "#71717a",
-      true,
-    );
+    const neutralColor = resolveOrbitSpaceColor(ORBIT_LOOSE_SPACE_ID, "No space", "#71717a", true);
 
-    looseProject = {
-      id: ORBIT_LOOSE_PROJECT_ID,
+    looseSpace = {
+      id: ORBIT_LOOSE_SPACE_ID,
       isLoose: true,
-      echoProject: null,
-      name: "No project",
+      record: null,
+      name: "No space",
       initials: "NP",
       color: neutralColor,
       vividColor: neutralColor,
@@ -695,11 +647,10 @@ export function buildOrbitWorldModel(
         working: workingCount,
         failed: failedCount,
         waiting: waitingCount,
-        isIdle,
       }),
       openActions: looseActions,
-      snoozedActions: snoozedActionsByNode.get(ORBIT_LOOSE_PROJECT_ID) ?? [],
-      pastActions: pastActionsByNode.get(ORBIT_LOOSE_PROJECT_ID) ?? [],
+      snoozedActions: snoozedActionsByNode.get(ORBIT_LOOSE_SPACE_ID) ?? [],
+      pastActions: pastActionsByNode.get(ORBIT_LOOSE_SPACE_ID) ?? [],
       goals: [],
       activeThreads: looseOpenThreads,
       allThreads: looseAllThreads,
@@ -707,53 +658,48 @@ export function buildOrbitWorldModel(
       failedCount,
       waitingCount,
       idleThreadCount,
-      isActive,
-      isIdle,
       minUrgency: looseActions.length > 0 ? looseActions[0]!.urgency : Number.POSITIVE_INFINITY,
       latestActivityAt,
       createdAt: earliestCreatedAt,
     };
 
-    projects.push(looseProject);
-    projectsById.set(looseProject.id, looseProject);
-    if (looseProject.isActive) activeProjects.push(looseProject);
-    else idleProjects.push(looseProject);
+    spaces.push(looseSpace);
+    spacesById.set(looseSpace.id, looseSpace);
   }
 
-  // Filter clusters to active Echo projects only; clusters with < 2 active members dissolve.
-  const activeRealProjectIds = new Set<EchoProjectId>(
-    activeProjects.filter((p) => !p.isLoose).map((p) => p.id as EchoProjectId),
-  );
+  // Only permanent membership defines clusters. Archived Spaces stay in saved layouts.
+  const assigned = new Set<SpaceId>();
   const validClusters: Array<OrbitCluster> = [];
   for (const cluster of clusters) {
-    const seen = new Set<EchoProjectId>();
-    const filtered: Array<EchoProjectId> = [];
-    for (const id of cluster.projects) {
-      if ((id as string) === ORBIT_LOOSE_PROJECT_ID) continue;
-      if (!activeRealProjectIds.has(id) || seen.has(id)) continue;
+    const seen = new Set<SpaceId>();
+    const filtered: Array<SpaceId> = [];
+    for (const id of cluster.spaces) {
+      if ((id as string) === ORBIT_LOOSE_SPACE_ID) continue;
+      if (!availableSpaceIds.has(id) || assigned.has(id) || seen.has(id)) continue;
       seen.add(id);
       filtered.push(id);
     }
     if (filtered.length >= 2) {
+      for (const id of filtered) assigned.add(id);
       validClusters.push({
         ...cluster,
-        projects: filtered,
+        spaces: filtered,
       });
     }
   }
 
   let totalWorkingThreads = 0;
-  for (const project of projects) {
-    totalWorkingThreads += project.workingCount;
+  for (const space of spaces) {
+    totalWorkingThreads += space.workingCount;
   }
   const totalOpenActions = openActionModels.length;
   const totalSnoozedActions = snoozedActionModels.length;
-  const isEmptyHome = projects.length === 0;
+  const isEmptyRoot = spaces.length === 0;
   const masterEnvName = resolveMasterEnvName(state);
 
   let headline: string;
   let headlineSub: string | null = null;
-  if (isEmptyHome) {
+  if (isEmptyRoot) {
     headline = `Echo is ready on ${masterEnvName}.`;
   } else if (totalOpenActions > 0) {
     const datedActions: Array<{
@@ -795,26 +741,21 @@ export function buildOrbitWorldModel(
     headlineSub = `${totalWorkingThreads} ${totalWorkingThreads === 1 ? "thread" : "threads"} working`;
   } else {
     headline = "Nothing waits on you.";
-    if (idleProjects.length > 0 && activeProjects.length === 0) {
-      headlineSub = `${idleProjects.length} idle ${idleProjects.length === 1 ? "project" : "projects"}`;
-    }
   }
 
   const headlineLinks: ReadonlyArray<OrbitHeadlineLink> = openActionModels.slice(0, 3).map((a) => ({
     id: `hl:${a.id}`,
     actionId: a.id,
-    projectNodeId: a.projectNodeId,
-    projectName: projectsById.get(a.projectNodeId)?.name ?? "No project",
+    spaceNodeId: a.spaceNodeId,
+    spaceName: spacesById.get(a.spaceNodeId)?.name ?? "No space",
     label: shortActionLabel(a.ask),
     tone: a.tone,
   }));
 
   return {
-    projects,
-    projectsById,
-    activeProjects,
-    idleProjects,
-    looseProject,
+    spaces,
+    spacesById,
+    looseSpace,
     clusters: validClusters,
     openActions: openActionModels,
     snoozedActions: snoozedActionModels,
@@ -822,7 +763,7 @@ export function buildOrbitWorldModel(
     totalWorkingThreads,
     totalOpenActions,
     totalSnoozedActions,
-    isEmptyHome,
+    isEmptyRoot,
     masterEnvName,
     headline,
     headlineSub,
@@ -830,21 +771,21 @@ export function buildOrbitWorldModel(
   };
 }
 
-export function buildProjectHeadline(project: OrbitProjectModel): string {
-  if (project.isLoose) {
-    return buildLooseHeadline(project);
+export function buildSpaceHeadline(space: OrbitSpaceModel): string {
+  if (space.isLoose) {
+    return buildLooseHeadline(space);
   }
-  if (project.openActions.length > 0) {
-    const n = project.openActions.length;
+  if (space.openActions.length > 0) {
+    const n = space.openActions.length;
     return `${countThingsCap(n)} ${n === 1 ? "waits" : "wait"} on you.`;
   }
-  if (project.workingCount > 0) {
-    return `${project.workingCount} ${project.workingCount === 1 ? "thread is" : "threads are"} working in ${project.name}.`;
+  if (space.workingCount > 0) {
+    return `${space.workingCount} ${space.workingCount === 1 ? "thread is" : "threads are"} working in ${space.name}.`;
   }
-  if (project.failedCount > 0) {
-    return `${project.failedCount} ${project.failedCount === 1 ? "thread" : "threads"} failed in ${project.name}.`;
+  if (space.failedCount > 0) {
+    return `${space.failedCount} ${space.failedCount === 1 ? "thread" : "threads"} failed in ${space.name}.`;
   }
-  return `Nothing waits in ${project.name}.`;
+  return `Nothing waits in ${space.name}.`;
 }
 
 export function buildGoalHeadline(goal: OrbitGoalModel): string {
@@ -863,7 +804,7 @@ export function buildGoalHeadline(goal: OrbitGoalModel): string {
 
 export function buildClusterHeadline(
   cluster: OrbitCluster,
-  members: ReadonlyArray<OrbitProjectModel>,
+  members: ReadonlyArray<OrbitSpaceModel>,
 ): string {
   let openCount = 0;
   for (const member of members) {
@@ -872,20 +813,17 @@ export function buildClusterHeadline(
   if (openCount > 0) {
     return `${countThingsCap(openCount)} ${openCount === 1 ? "waits" : "wait"} on you in ${cluster.name}.`;
   }
-  if (members.length > 0 && members.every((m) => m.isIdle)) {
-    return `${members.length} idle ${members.length === 1 ? "project" : "projects"}.`;
-  }
   return `Nothing waits in ${cluster.name}.`;
 }
 
-export function buildLooseHeadline(loose: OrbitProjectModel | null): string {
+export function buildLooseHeadline(loose: OrbitSpaceModel | null): string {
   if (!loose) {
     return "No loose threads.";
   }
   if (loose.openActions.length > 0) {
     const n = loose.openActions.length;
-    return `${countThingsCap(n)} ${n === 1 ? "waits" : "wait"} on you with no project.`;
+    return `${countThingsCap(n)} ${n === 1 ? "waits" : "wait"} on you with no space.`;
   }
   const n = loose.activeThreads.length;
-  return `${n} ${n === 1 ? "thread" : "threads"} with no project.`;
+  return `${n} ${n === 1 ? "thread" : "threads"} with no space.`;
 }

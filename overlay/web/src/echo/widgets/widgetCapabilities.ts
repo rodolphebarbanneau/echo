@@ -1,4 +1,5 @@
-import type { WidgetCapabilities } from "@echo/contracts";
+import { WidgetManifest, type WidgetCapabilities } from "@echo/contracts";
+import * as Schema from "effect/Schema";
 
 export interface CapabilityChip {
   readonly key: string;
@@ -7,8 +8,7 @@ export interface CapabilityChip {
 }
 
 export interface ParsedManifestPreview {
-  readonly title: string | null;
-  readonly description: string | null;
+  readonly manifest: WidgetManifest;
   readonly chips: ReadonlyArray<CapabilityChip>;
 }
 
@@ -61,25 +61,14 @@ export function extractCapabilityChips(
   return chips;
 }
 
-/**
- * Safely extracts display metadata and declared capability chips from a raw `widget.json` string.
- */
-export function parseManifestPreview(manifestJson: string): ParsedManifestPreview {
+const decodeManifest = Schema.decodeUnknownSync(WidgetManifest);
+
+/** A malformed preview must never look like a widget with no privileged capabilities. */
+export function parseManifestPreview(manifestJson: string): ParsedManifestPreview | null {
   try {
-    const parsed = JSON.parse(manifestJson) as {
-      readonly title?: unknown;
-      readonly description?: unknown;
-      readonly capabilities?: WidgetCapabilities;
-    };
-    return {
-      title: typeof parsed.title === "string" && parsed.title.trim() ? parsed.title.trim() : null,
-      description:
-        typeof parsed.description === "string" && parsed.description.trim()
-          ? parsed.description.trim()
-          : null,
-      chips: extractCapabilityChips(parsed.capabilities),
-    };
+    const manifest = decodeManifest(JSON.parse(manifestJson));
+    return { manifest, chips: extractCapabilityChips(manifest.capabilities) };
   } catch {
-    return { title: null, description: null, chips: [] };
+    return null;
   }
 }

@@ -172,7 +172,7 @@ describe("orchestratorPanelStore", () => {
 
   it("allows Orchestrator on Echo and thread routes and hides it on settings, pairing, welcome, and usage routes", () => {
     expect(isOrchestratorRouteAllowed("/echo")).toBe(true);
-    expect(isOrchestratorRouteAllowed("/echo/projects/proj_1")).toBe(true);
+    expect(isOrchestratorRouteAllowed("/echo/spaces/proj_1")).toBe(true);
     expect(isOrchestratorRouteAllowed("/echo/actions/act_1")).toBe(true);
     expect(isOrchestratorRouteAllowed("/echo/widgets")).toBe(true);
     expect(isOrchestratorRouteAllowed("/echo/widgets/handled_for_you")).toBe(true);
@@ -180,10 +180,10 @@ describe("orchestratorPanelStore", () => {
     expect(isOrchestratorRouteAllowed("/draft/draft_1")).toBe(true);
 
     expect(isStandaloneOrchestratorRoute("/echo")).toBe(true);
-    expect(isStandaloneOrchestratorRoute("/echo/projects/proj_1")).toBe(true);
+    expect(isStandaloneOrchestratorRoute("/echo/spaces/proj_1")).toBe(true);
     expect(isStandaloneOrchestratorRoute("/echo/actions/act_1")).toBe(true);
     expect(isStandaloneOrchestratorRoute("/echo/orbit")).toBe(false);
-    expect(isStandaloneOrchestratorRoute("/echo/orbit/projects/proj_1")).toBe(false);
+    expect(isStandaloneOrchestratorRoute("/echo/orbit/spaces/proj_1")).toBe(false);
     expect(isStandaloneOrchestratorRoute("/echo/orbit/actions/act_1")).toBe(false);
     expect(isStandaloneOrchestratorRoute("/env_master/thr_1")).toBe(false);
     expect(isStandaloneOrchestratorRoute("/draft/draft_1")).toBe(false);
@@ -206,7 +206,7 @@ describe("orchestratorPanelStore", () => {
 
     expect(isFullStageOrchestratorRoute("/echo/orchestrator")).toBe(true);
     expect(isFullStageOrchestratorRoute("/echo/orchestrator/")).toBe(true);
-    expect(isFullStageOrchestratorRoute("/echo/projects/proj_1/orchestrator")).toBe(true);
+    expect(isFullStageOrchestratorRoute("/echo/spaces/proj_1/orchestrator")).toBe(true);
     expect(isFullStageOrchestratorRoute("/echo")).toBe(false);
     expect(isFullStageOrchestratorRoute("/echo/orbit")).toBe(false);
   });
@@ -214,44 +214,44 @@ describe("orchestratorPanelStore", () => {
   it("manages scope-keyed right panel surfaces, peer Action detail tabs, and actions filters independently", () => {
     const store = useOrchestratorPanelStore.getState();
 
-    expect(useOrchestratorPanelStore.getState().panelsByScope.home).toBeUndefined();
+    expect(useOrchestratorPanelStore.getState().panelsByScope.root).toBeUndefined();
     expect(DEFAULT_SCOPE_PANEL_STATE.open).toBe(false);
 
-    store.openScopePanel("home", {
+    store.openScopePanel("root", {
       surface: { id: "actions", kind: "actions" },
       actionsFilter: "by_you",
     });
-    const homeState = useOrchestratorPanelStore.getState().panelsByScope.home!;
-    expect(homeState.open).toBe(true);
-    expect(homeState.activeSurfaceId).toBe("actions");
-    expect(homeState.actionsFilter).toBe("by_you");
-    expect(homeState.surfaces.map((s) => s.id)).toEqual(["actions"]);
+    const rootState = useOrchestratorPanelStore.getState().panelsByScope.root!;
+    expect(rootState.open).toBe(true);
+    expect(rootState.activeSurfaceId).toBe("actions");
+    expect(rootState.actionsFilter).toBe("by_you");
+    expect(rootState.surfaces.map((s) => s.id)).toEqual(["actions"]);
 
-    store.openScopeActionDetail("home", "act_42" as never);
-    const withPeer = useOrchestratorPanelStore.getState().panelsByScope.home!;
+    store.openScopeActionDetail("root", "act_42" as never);
+    const withPeer = useOrchestratorPanelStore.getState().panelsByScope.root!;
     expect(withPeer.activeSurfaceId).toBe("action:act_42");
     expect(withPeer.surfaces.map((s) => s.id)).toEqual(["actions", "action:act_42"]);
 
-    store.setScopeMaximized("home", true);
-    expect(useOrchestratorPanelStore.getState().panelsByScope.home!.maximized).toBe(true);
+    store.setScopeMaximized("root", true);
+    expect(useOrchestratorPanelStore.getState().panelsByScope.root!.maximized).toBe(true);
 
     // Closing the peer Action tab falls back cleanly to Actions tab
-    store.closeScopeSurface("home", "action:act_42");
-    const afterClosePeer = useOrchestratorPanelStore.getState().panelsByScope.home!;
+    store.closeScopeSurface("root", "action:act_42");
+    const afterClosePeer = useOrchestratorPanelStore.getState().panelsByScope.root!;
     expect(afterClosePeer.open).toBe(true);
     expect(afterClosePeer.activeSurfaceId).toBe("actions");
     expect(afterClosePeer.surfaces.map((s) => s.id)).toEqual(["actions"]);
 
     // Closing the last surface closes the panel cleanly
-    store.closeScopeSurface("home", "actions");
-    expect(useOrchestratorPanelStore.getState().panelsByScope.home!.open).toBe(false);
-    expect(useOrchestratorPanelStore.getState().panelsByScope.home!.maximized).toBe(false);
+    store.closeScopeSurface("root", "actions");
+    expect(useOrchestratorPanelStore.getState().panelsByScope.root!.open).toBe(false);
+    expect(useOrchestratorPanelStore.getState().panelsByScope.root!.maximized).toBe(false);
 
     // Other scopes remain independent — toggling an empty scope opens the surface launcher without auto-adding tabs
     store.toggleScopePanel("proj_1");
     expect(useOrchestratorPanelStore.getState().panelsByScope.proj_1?.open).toBe(true);
     expect(useOrchestratorPanelStore.getState().panelsByScope.proj_1?.surfaces).toEqual([]);
     expect(useOrchestratorPanelStore.getState().panelsByScope.proj_1?.activeSurfaceId).toBeNull();
-    expect(useOrchestratorPanelStore.getState().panelsByScope.home?.open).toBe(false);
+    expect(useOrchestratorPanelStore.getState().panelsByScope.root?.open).toBe(false);
   });
 });

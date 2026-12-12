@@ -1,17 +1,11 @@
 import * as NodeOS from "node:os";
-// @effect-diagnostics-next-line nodeBuiltinImport:off -- pure path helper exported for direct unit testing.
+// oxlint-disable-next-line effecttsgo/node-builtin-import -- pure path helper exported for direct unit testing.
 import * as NodePath from "node:path";
 import { isLocalLoopbackHost } from "@t3tools/shared/hostClassification";
 import { randomUuidV4 } from "@t3tools/provider-core/server/randomUuid";
 import {
-  AuthAccessWriteScope,
   AuthAdministrativeClientScopes,
-  AuthOrchestrationOperateScope,
-  AuthOrchestrationReadScope,
-  AuthSettingsWriteScope,
   McpServerName,
-  type AuthEnvironmentScope,
-  type AuthGrantScope,
   type AuthSessionId,
   type CommandId,
   type EnvironmentId,
@@ -22,7 +16,18 @@ import {
   type RuntimeRequestId,
   type ThreadId as T3ThreadId,
 } from "@t3tools/contracts";
-import type { ProjectId, RunId, ThreadId } from "@echo/contracts";
+import {
+  ROOT_ORCHESTRATOR_TITLE,
+  type ProjectId,
+  type RunId,
+  type ThreadId,
+} from "@echo/contracts";
+import {
+  extractPendingRequestDetail,
+  narrowDeviceScopes,
+  resolveRequestResponse,
+  resolveWorkerModel,
+} from "@echo/server";
 import type {
   EchoHost,
   GatewayDiffSnapshot,
@@ -104,7 +109,11 @@ function unquoteGitDiffPath(rawPath: string): string {
 }
 
 export function parseUnifiedDiff(diffText: string): {
-  readonly files: ReadonlyArray<{ readonly path: string; readonly additions: number; readonly deletions: number }>;
+  readonly files: ReadonlyArray<{
+    readonly path: string;
+    readonly additions: number;
+    readonly deletions: number;
+  }>;
   readonly additions: number;
   readonly deletions: number;
 } {
@@ -117,7 +126,8 @@ export function parseUnifiedDiff(diffText: string): {
   for (const line of diffText.split(/\r?\n/u)) {
     if (line.startsWith("diff --git ")) {
       inHunk = false;
-      const quotedMatch = /^diff --git "(?:a\/)?((?:[^"\\]|\\.)+)" "(?:b\/)?((?:[^"\\]|\\.)+)"$/u.exec(line);
+      const quotedMatch =
+        /^diff --git "(?:a\/)?((?:[^"\\]|\\.)+)" "(?:b\/)?((?:[^"\\]|\\.)+)"$/u.exec(line);
       const plainMatch = /^diff --git a\/.+ b\/(.+)$/u.exec(line);
       const filePath = quotedMatch
         ? unquoteGitDiffPath(`"${quotedMatch[2]!}"`)
@@ -346,110 +356,6 @@ export function resolveModelSelectionFromProviders(
   };
 }
 
-function buildPendingRequestFromRecords(input: {
-  readonly requestId: string;
-  readonly rawKind: string;
-  readonly threadTitle: string;
-  readonly isWorkflow: boolean;
-  readonly fallbackText: string;
-  readonly turnItems: ReadonlyArray<Record<string, unknown>>;
-}): GatewayPendingRequest {
-  const isApproval =
-    input.rawKind === "command" ||
-    input.rawKind === "file-change" ||
-    input.rawKind === "file-read" ||
-    input.rawKind === "permission";
-  const source: GatewayPendingRequest["source"] = input.isWorkflow ? "t3_workflow" : "t3_request";
-
-  const matchingItem = input.turnItems.find(
-    (item) =>
-      (item.type === "approval_request" || item.type === "user_input_request") &&
-      String(item.requestId ?? "") === input.requestId,
-  );
-
-  if (matchingItem?.type === "approval_request") {
-    const prompt = typeof matchingItem.prompt === "string" ? matchingItem.prompt : "";
-    const reason = typeof matchingItem.reason === "string" ? matchingItem.reason : "";
-    const title =
-      typeof matchingItem.title === "string" && matchingItem.title.trim().length > 0
-        ? matchingItem.title.trim()
-        : prompt.slice(0, 140) || `Approval needed in ${input.threadTitle}`;
-    const detail = [prompt, reason].filter((s) => s.trim().length > 0).join("\n\n") || input.fallbackText;
-    const rawOptions = Array.isArray(matchingItem.options) ? matchingItem.options : [];
-    const options = rawOptions
-      .filter((o): o is Record<string, unknown> => Boolean(o && typeof o === "object"))
-      .map((o) => ({
-        id: String(o.decision ?? o.id ?? "accept"),
-        label: String(o.label ?? o.decision ?? "Approve"),
-        ...(typeof o.warning === "string" ? { hint: o.warning } : {}),
-      }));
-    const reqKind = String(matchingItem.requestKind ?? input.rawKind);
-    const command =
-      typeof matchingItem.command === "string" && matchingItem.command.trim().length > 0
-        ? matchingItem.command
-        : reqKind === "command" && prompt.trim().length > 0
-          ? prompt.trim()
-          : undefined;
-    return {
-      requestId: input.requestId,
-      source,
-      kind: "approval",
-      title,
-      detail,
-      ...(command !== undefined ? { command } : {}),
-      ...(options.length > 0 ? { options } : {}),
-    };
-  }
-
-  if (matchingItem?.type === "user_input_request") {
-    const questions = Array.isArray(matchingItem.questions)
-      ? matchingItem.questions.filter((q): q is Record<string, unknown> => Boolean(q && typeof q === "object"))
-      : [];
-    const first = questions[0];
-    const title =
-      (typeof first?.header === "string" && first.header.trim()) ||
-      (typeof first?.question === "string" && first.question.trim()) ||
-      `Input needed in ${input.threadTitle}`;
-    const detail =
-      questions
-        .map((q) => {
-          const header = typeof q.header === "string" && q.header.trim() ? `[${q.header.trim()}] ` : "";
-          return `${header}${String(q.question ?? "")}`;
-        })
-        .filter((s) => s.trim().length > 0)
-        .join("\n") || input.fallbackText;
-    const rawOpts = Array.isArray(first?.options) ? first.options : [];
-    const options = rawOpts
-      .filter((o): o is Record<string, unknown> => Boolean(o && typeof o === "object"))
-      .map((o) => ({
-        id: String(o.value ?? o.label ?? ""),
-        label: String(o.label ?? ""),
-        ...(typeof o.description === "string" && o.description.trim()
-          ? { hint: o.description.trim() }
-          : {}),
-      }))
-      .filter((o) => o.label.length > 0);
-    return {
-      requestId: input.requestId,
-      source,
-      kind: "input",
-      title,
-      detail,
-      ...(options.length > 0 ? { options } : {}),
-    };
-  }
-
-  return {
-    requestId: input.requestId,
-    source,
-    kind: isApproval ? "approval" : "input",
-    title: isApproval
-      ? `Approval needed in ${input.threadTitle}`
-      : `Input needed in ${input.threadTitle}`,
-    detail: input.fallbackText,
-  };
-}
-
 /**
  * Validates and normalizes an HTTP(S) base URL (origin + optional path prefix without trailing slash).
  * Rejects non-HTTP schemes (e.g. `echo://`, `javascript:`) and invalid URLs.
@@ -616,6 +522,57 @@ export const makeEchoHostLive = Effect.gen(function* () {
     );
   };
 
+  const renameThread = async (threadId: T3ThreadId, title: string) => {
+    await runPromise(
+      orchestrator.dispatch({
+        type: "thread.metadata.update",
+        threadId,
+        title,
+        commandId: `cmd_echo_title_${await newUuid()}` as CommandId,
+      }),
+    );
+  };
+
+  const syncProject = async (
+    project: { id: T3ProjectId; title: string; workspaceRoot: string },
+    title: string,
+    workspacePath: string,
+    existingThreadId?: ThreadId | null,
+  ) => {
+    const moved = path.relative(project.workspaceRoot, workspacePath) !== "";
+    if (moved || project.title !== title) {
+      await runPromise(
+        projectService.update({
+          projectId: project.id,
+          commandId: `cmd_echo_project_${await newUuid()}` as CommandId,
+          title,
+          ...(moved ? { workspaceRoot: workspacePath } : {}),
+        }),
+      );
+    }
+    // Include rotated conversations, even if the current thread is no longer available.
+    // Never rename a user thread just because it has the same display name.
+    const snapshot = await runPromise(projections.getShellSnapshot({ projectId: project.id }));
+    for (const thread of [...snapshot.threads, ...snapshot.archivedThreads]) {
+      if (
+        thread.projectId === project.id &&
+        thread.deletedAt === null &&
+        thread.title !== title &&
+        (thread.id === existingThreadId || thread.id.startsWith("thr_echo_"))
+      ) {
+        await renameThread(thread.id, title);
+      }
+    }
+  };
+
+  // Only a missing or deleted thread permits a replacement. Let read failures
+  // reach the caller so a retry keeps the original Master conversation.
+  const findLiveOrchestratorThread = async (id: ThreadId | null | undefined) => {
+    if (id == null) return null;
+    const thread = await runPromise(projections.findThread(id));
+    return thread?.deletedAt === null ? thread : null;
+  };
+
   const ensureWorkspaceProject = async (
     workspacePath: string,
     title: string,
@@ -623,23 +580,27 @@ export const makeEchoHostLive = Effect.gen(function* () {
     await runPromise(fileSystem.makeDirectory(workspacePath, { recursive: true }));
     const existingOpt = await runPromise(projectService.getByWorkspaceRoot(workspacePath));
     if (Option.isSome(existingOpt) && existingOpt.value.deletedAt === null) {
+      if (existingOpt.value.title !== title) {
+        await syncProject(existingOpt.value, title, workspacePath);
+      }
       return existingOpt.value.id;
     }
-    const projectId = `proj_${await newUuid()}` as T3ProjectId;
-    const commandId = `cmd_echo_proj_${await newUuid()}` as CommandId;
+    const projectId = `echo_internal_${await newUuid()}` as T3ProjectId;
+    const commandId = `cmd_echo_workspace_${await newUuid()}` as CommandId;
     try {
       const bootstrapped = await runPromise(
         projectService.bootstrap({
           commandId,
           projectId,
-          title: title.trim() || "Echo Orchestrator",
+          title: title.trim() || ROOT_ORCHESTRATOR_TITLE,
           workspaceRoot: workspacePath,
           createWorkspaceRootIfMissing: true,
         }),
       );
       return bootstrapped.project.id;
     } catch (err) {
-      const conflictId = (err as { conflictingProjectId?: T3ProjectId } | null)?.conflictingProjectId;
+      const conflictId = (err as { conflictingProjectId?: T3ProjectId } | null)
+        ?.conflictingProjectId;
       if (conflictId) return conflictId;
       const retryOpt = await runPromise(projectService.getByWorkspaceRoot(workspacePath));
       if (Option.isSome(retryOpt)) return retryOpt.value.id;
@@ -684,6 +645,13 @@ export const makeEchoHostLive = Effect.gen(function* () {
     masterName,
     masterVersion,
 
+    isInternalProject: async (id) => {
+      if (id.startsWith("echo_internal_")) return true;
+      const found = await runPromise(projectService.getById(id));
+      if (Option.isNone(found)) return false;
+      const relative = NodePath.relative(echoHome, found.value.workspaceRoot);
+      return ["orchestrators", "widget-builders"].includes(relative.split(NodePath.sep)[0] ?? "");
+    },
     getMasterLoopbackToken: async () => {
       if (cachedLoopbackToken) return cachedLoopbackToken;
       const issued = await runPromise(
@@ -714,7 +682,35 @@ export const makeEchoHostLive = Effect.gen(function* () {
       await runPromise(secretStore.remove(name));
     },
 
+    syncInternalThreadTitle: async ({
+      workspacePath,
+      previousWorkspacePath,
+      title,
+      existingThreadId,
+    }) => {
+      // The old folder may already have moved. A lookup by canonical path would
+      // fail on the missing source and could accidentally bootstrap a second Project.
+      const { projects } = await runPromise(projectService.snapshot);
+      const matches = projects.filter(
+        (project) =>
+          project.deletedAt === null &&
+          (path.relative(project.workspaceRoot, workspacePath) === "" ||
+            (previousWorkspacePath !== undefined &&
+              path.relative(project.workspaceRoot, previousWorkspacePath) === "")),
+      );
+      if (matches.length > 1) {
+        throw new Error(`Multiple native Projects claim the Echo workspace at ${workspacePath}.`);
+      }
+      const project = matches[0];
+      if (!project) return;
+      if (previousWorkspacePath) {
+        await runPromise(fileSystem.makeDirectory(workspacePath, { recursive: true }));
+      }
+      await syncProject(project, title, workspacePath, existingThreadId);
+    },
+
     registerOrchestratorMcp: async (input) => {
+      const existing = await findLiveOrchestratorThread(input.existingThreadId);
       // 1. Write workspace-scoped `.mcp.json` as defense-in-depth for external/local MCP discovery (I7, I10)
       const mcpConfigPath = path.join(input.workspacePath, ".mcp.json");
       const mcpConfig = {
@@ -729,12 +725,14 @@ export const makeEchoHostLive = Effect.gen(function* () {
         },
       };
       await runPromise(
-        fileSystem.makeDirectory(input.workspacePath, { recursive: true }).pipe(
-          Effect.andThen(
-            fileSystem.writeFileString(mcpConfigPath, `${JSON.stringify(mcpConfig, null, 2)}\n`),
+        fileSystem
+          .makeDirectory(input.workspacePath, { recursive: true })
+          .pipe(
+            Effect.andThen(
+              fileSystem.writeFileString(mcpConfigPath, `${JSON.stringify(mcpConfig, null, 2)}\n`),
+            ),
+            Effect.andThen(fileSystem.chmod(mcpConfigPath, 0o600).pipe(Effect.ignore)),
           ),
-          Effect.andThen(fileSystem.chmod(mcpConfigPath, 0o600).pipe(Effect.ignore)),
-        ),
       );
 
       // 2. Register `echo` in T3 Code's native per-project MCP server settings so EVERY provider
@@ -742,20 +740,11 @@ export const makeEchoHostLive = Effect.gen(function* () {
       //    per-scope bearer token via T3's official ProviderSessionManager / resolveAgentTools pipeline.
       const workspaceProjectId = await ensureWorkspaceProject(
         input.workspacePath,
-        input.title ?? "Echo Orchestrator",
+        input.title ?? ROOT_ORCHESTRATOR_TITLE,
       );
       const targetProjectIds = new Set<T3ProjectId>([workspaceProjectId]);
 
-      if (input.existingThreadId) {
-        const existingRec = await runPromise(
-          projections
-            .getThreadRecords(input.existingThreadId as unknown as T3ThreadId, [])
-            .pipe(Effect.orElseSucceed(() => null)),
-        );
-        if (existingRec && existingRec.thread.deletedAt === null) {
-          targetProjectIds.add(existingRec.thread.projectId);
-        }
-      }
+      if (existing) targetProjectIds.add(existing.projectId);
 
       for (const projectId of targetProjectIds) {
         await upsertProjectEchoMcp(projectId, input.mcpUrl, input.bearerToken);
@@ -769,16 +758,12 @@ export const makeEchoHostLive = Effect.gen(function* () {
     },
 
     issueMasterPairingCredential: async (input) => {
-      const safeScopes = input.scopes.filter(
-        (s): s is AuthGrantScope =>
-          s !== AuthAccessWriteScope && s !== AuthSettingsWriteScope && s !== ("review:write" as AuthEnvironmentScope),
-      );
-      const finalScopes: ReadonlyArray<AuthGrantScope> =
-        safeScopes.length > 0 ? safeScopes : [AuthOrchestrationReadScope, AuthOrchestrationOperateScope];
+      const scopes = narrowDeviceScopes(input.scopes, undefined, undefined);
+      if (scopes.length === 0) throw new Error("No grantable device scopes.");
       const issued = await runPromise(
         auth.issuePairingCredential({
           label: input.label,
-          scopes: finalScopes,
+          scopes,
         }),
       );
       const pairingBaseUrl = resolvePublicPairingBaseUrl({
@@ -812,7 +797,9 @@ export const makeEchoHostLive = Effect.gen(function* () {
       }
 
       const matchLabels = new Set(
-        (options?.matchLabels ?? []).map((label) => label.trim()).filter((label) => label.length > 0),
+        (options?.matchLabels ?? [])
+          .map((label) => label.trim())
+          .filter((label) => label.length > 0),
       );
       if (matchLabels.size > 0) {
         const activeSessions = await runPromise(
@@ -836,8 +823,12 @@ export const makeEchoHostLive = Effect.gen(function* () {
       return revokedAny;
     },
 
-    pollMasterShellDelta: async () => {
-      const snap = await runPromise(projections.getShellSnapshot());
+    pollMasterShellDelta: async (_cursor, probe, onlyThreadId) => {
+      const snap = await runPromise(
+        projections.getShellSnapshot(
+          onlyThreadId ? { threadIds: [onlyThreadId as unknown as T3ThreadId] } : undefined,
+        ),
+      );
       const threads: Array<GatewayThreadShell> = [];
 
       for (const thread of snap.threads) {
@@ -857,14 +848,13 @@ export const makeEchoHostLive = Effect.gen(function* () {
             // fallback to summary if projection read fails
           }
           pendingRequests.push(
-            buildPendingRequestFromRecords({
-              requestId: String(req.id),
-              rawKind: String(req.kind),
-              threadTitle: thread.title || "thread",
-              isWorkflow: Boolean(thread.workflowRun),
-              fallbackText: thread.latestVisibleMessage?.text ?? "",
-              turnItems,
-            }),
+            extractPendingRequestDetail(
+              thread.title || "thread",
+              Boolean(thread.workflowRun),
+              req,
+              { turnItems },
+              thread.latestVisibleMessage?.text,
+            ),
           );
         }
 
@@ -872,8 +862,21 @@ export const makeEchoHostLive = Effect.gen(function* () {
           environmentId: masterEnvironmentId,
           threadId: thread.id as unknown as ThreadId,
           projectId: thread.projectId as unknown as ProjectId,
+          createdAt: DateTime.formatIso(thread.createdAt),
+          ...(thread.group ? { group: thread.group } : {}),
           title: thread.title || "Untitled thread",
           status: mapShellStatus(thread.status),
+          hasPendingWork: Boolean(
+            thread.status === "queued" ||
+            thread.activityRunStatus ||
+            thread.activeRunId ||
+            thread.pendingBackgroundTasks?.length ||
+            thread.runningSubagentCount,
+          ),
+          settled: thread.settledAt != null,
+          ...(thread.latestVisibleMessage?.role === "assistant"
+            ? { latestReply: thread.latestVisibleMessage.text.slice(-1200) }
+            : {}),
           latestRunId: (thread.latestRunId as unknown as RunId | null) ?? null,
           branch: thread.branch ?? null,
           pendingRequests,
@@ -881,85 +884,83 @@ export const makeEchoHostLive = Effect.gen(function* () {
         });
       }
 
+      // An omitted row might be an archive or a partial read. The record APIs retain the native
+      // deletion timestamps. A failed or empty lookup must leave the Echo reference untouched.
+      const projectIds: ProjectId[] = [];
+      const threadIds: ThreadId[] = [];
+      if (probe) {
+        const visible = new Set([...snap.threads, ...snap.archivedThreads].map((t) => t.id));
+        for (const id of probe.projectIds) {
+          const project = await runPromise(
+            projectService
+              .getById(id, { includeDeleted: true })
+              .pipe(Effect.orElseSucceed(() => Option.none())),
+          );
+          if (
+            Option.isSome(project) &&
+            project.value.id === id &&
+            project.value.deletedAt != null
+          ) {
+            projectIds.push(id);
+          }
+        }
+        for (const id of probe.threadIds) {
+          if (visible.has(id)) continue;
+          const records = await runPromise(
+            projections.getThreadRecords(id, []).pipe(Effect.orElseSucceed(() => null)),
+          );
+          if (records?.thread.id === id && records.thread.deletedAt != null) threadIds.push(id);
+        }
+      }
       return {
         environmentId: masterEnvironmentId,
         cursor: snap.snapshotSequence,
         threads,
+        archivedThreads: snap.archivedThreads
+          .filter((t) => t.deletedAt === null)
+          .map((t) => ({
+            environmentId: masterEnvironmentId,
+            threadId: t.id as unknown as ThreadId,
+            projectId: t.projectId as unknown as ProjectId,
+            createdAt: DateTime.formatIso(t.createdAt),
+          })),
+        deletions: { projectIds, threadIds },
       };
     },
 
-    executeMasterEffect: async (effect, t3CommandId) => {
+    executeMasterEffect: async (effect, t3CommandId, workerModel) => {
       const commandId = t3CommandId as CommandId;
       switch (effect.kind) {
         case "answer_request": {
           const threadId = effect.threadId as unknown as T3ThreadId;
           const requestId = effect.requestId as unknown as RuntimeRequestId;
-          const hasExplicitAnswers =
-            effect.answers !== undefined && Object.keys(effect.answers).length > 0;
-          let answers: Record<string, string> | undefined;
-          let isUserInput = hasExplicitAnswers;
-
-          if (hasExplicitAnswers || effect.text !== undefined) {
-            try {
-              const rec = await runPromise(
-                projections.getThreadRecords(threadId, ["turnItems"], {
-                  turnItemRequestIds: [requestId],
-                }),
-              );
-              const items = rec.turnItems as unknown as ReadonlyArray<Record<string, unknown>>;
-              const inputItem = items.find(
-                (i) => i.type === "user_input_request" && String(i.requestId ?? "") === effect.requestId,
-              );
-              if (inputItem && Array.isArray(inputItem.questions)) {
-                isUserInput = true;
-                answers = {};
-                for (const q of inputItem.questions as Array<Record<string, unknown>>) {
-                  if (typeof q.id !== "string" || q.id.length === 0) continue;
-                  const explicit = effect.answers?.[q.id];
-                  if (explicit !== undefined) {
-                    answers[q.id] = typeof explicit === "string" ? explicit : JSON.stringify(explicit);
-                  } else if (effect.text !== undefined) {
-                    answers[q.id] = effect.text;
-                  }
-                }
-                if (effect.answers) {
-                  for (const [key, val] of Object.entries(effect.answers)) {
-                    if (!(key in answers)) {
-                      answers[key] = typeof val === "string" ? val : JSON.stringify(val);
-                    }
-                  }
-                }
-              }
-            } catch {
-              // proceed with best-effort payload below
-            }
-          }
-
-          if (!answers && hasExplicitAnswers && effect.answers) {
-            answers = Object.fromEntries(
-              Object.entries(effect.answers).map(([k, v]) => [
-                k,
-                typeof v === "string" ? v : JSON.stringify(v),
-              ]),
+          const response = await resolveRequestResponse(effect, async () => {
+            const rec = await runPromise(
+              projections.getThreadRecords(threadId, ["turnItems"], {
+                turnItemRequestIds: [requestId],
+              }),
             );
-          }
-
-          const mappedDecision =
-            effect.decision === "approve"
-              ? ("accept" as const)
-              : effect.decision === "reject"
-                ? ("decline" as const)
-                : undefined;
-
+            return { turnItems: rec.turnItems };
+          });
           await runPromise(
             orchestrator.dispatch({
               type: "runtime-request.respond",
               commandId,
               threadId,
               requestId,
-              ...(mappedDecision ? { decision: mappedDecision } : {}),
-              ...(effect.text !== undefined && !isUserInput ? { feedback: effect.text } : {}),
-              ...(answers ? { answers } : {}),
+              ...response,
+            }),
+          );
+          return { threadId: effect.threadId };
+        }
+
+        case "settle_thread": {
+          await runPromise(
+            orchestrator.dispatch({
+              type: "thread.settle",
+              commandId,
+              threadId: effect.threadId,
+              expectedLatestRunId: effect.expectedLatestRunId,
             }),
           );
           return { threadId: effect.threadId };
@@ -993,7 +994,9 @@ export const makeEchoHostLive = Effect.gen(function* () {
               text: effect.message,
               attachments: [],
               deliveryIntent: "auto",
-              dispatchMode: hasActiveRun ? { type: "queue_after_active" } : { type: "start_immediately" },
+              dispatchMode: hasActiveRun
+                ? { type: "queue_after_active" }
+                : { type: "start_immediately" },
             }),
           );
           return { threadId: effect.threadId };
@@ -1002,11 +1005,18 @@ export const makeEchoHostLive = Effect.gen(function* () {
         case "launch_thread": {
           const projectId = effect.projectId as unknown as T3ProjectId;
           const projectOpt = await runPromise(projectService.getById(projectId));
-          const modelSelection =
-            effect.provider || effect.model
-              ? await resolveModelSelection(effect.provider, effect.model)
-              : (Option.isSome(projectOpt) ? projectOpt.value.defaultModelSelection : null) ??
-                (await resolveModelSelection());
+          if (Option.isNone(projectOpt)) throw new Error("The worker Project no longer exists.");
+          const [providers, settings] = await Promise.all([
+            runPromise(providerRegistry.getProviders),
+            runPromise(serverSettings.getSettings),
+          ]);
+          const modelSelection = resolveWorkerModel({
+            launch: effect,
+            workerModel,
+            project: projectOpt.value,
+            providers,
+            settings,
+          });
           const trimmedBaseBranch = effect.baseBranch?.trim();
           const shouldUseWorktree =
             effect.useWorktree === true ||
@@ -1017,6 +1027,7 @@ export const makeEchoHostLive = Effect.gen(function* () {
               createdBy: "agent",
               creationSource: "server",
               projectId,
+              ...(effect.group ? { group: effect.group } : {}),
               title: effect.title?.trim() || effect.prompt.slice(0, 72).trim() || "Echo thread",
               modelSelection,
               runtimeMode: effect.runtimeMode ?? "auto-accept-edits",
@@ -1103,6 +1114,7 @@ export const makeEchoHostLive = Effect.gen(function* () {
     },
 
     ensureMasterOrchestratorThread: async (input) => {
+      const existing = await findLiveOrchestratorThread(input.existingThreadId);
       const projectId = await ensureWorkspaceProject(input.workspacePath, input.title);
       const workspaceRegistration = registeredMcpByWorkspace.get(path.resolve(input.workspacePath));
       const ensureRegisteredOnProject = async (targetProjectId: T3ProjectId) => {
@@ -1117,25 +1129,15 @@ export const makeEchoHostLive = Effect.gen(function* () {
         workspaceRegistration.projectIds.add(targetProjectId);
       };
 
-      if (input.existingThreadId) {
-        const existingRec = await runPromise(
-          projections
-            .getThreadRecords(input.existingThreadId as unknown as T3ThreadId, [])
-            .pipe(Effect.orElseSucceed(() => null)),
-        );
-        if (existingRec && existingRec.thread.deletedAt === null) {
-          await ensureRegisteredOnProject(existingRec.thread.projectId);
-          await enforceOrchestratorThreadRuntimeMode({
-            threadId: existingRec.thread.id,
-            currentRuntimeMode: existingRec.thread.runtimeMode,
-            createCommandId: async () => `cmd_echo_mode_${await newUuid()}` as CommandId,
-            dispatch: (command) => runPromise(orchestrator.dispatch(command)),
-          });
-          return {
-            threadId: input.existingThreadId,
-            projectId: existingRec.thread.projectId as unknown as ProjectId,
-          };
-        }
+      if (existing) {
+        await ensureRegisteredOnProject(existing.projectId);
+        await enforceOrchestratorThreadRuntimeMode({
+          threadId: existing.id,
+          currentRuntimeMode: existing.runtimeMode,
+          createCommandId: async () => `cmd_echo_mode_${await newUuid()}` as CommandId,
+          dispatch: (command) => runPromise(orchestrator.dispatch(command)),
+        });
+        return { threadId: existing.id, projectId: existing.projectId };
       }
 
       await ensureRegisteredOnProject(projectId);
@@ -1152,7 +1154,7 @@ export const makeEchoHostLive = Effect.gen(function* () {
           commandId,
           threadId,
           projectId,
-          title: input.title.trim() || "Echo Orchestrator",
+          title: input.title.trim() || ROOT_ORCHESTRATOR_TITLE,
           titleRenamed: true,
           modelSelection,
           runtimeMode: LOCKED_ORCHESTRATOR_RUNTIME_MODE,
@@ -1219,7 +1221,7 @@ export const makeEchoHostLive = Effect.gen(function* () {
         // never steer an active turn (Spec 5.3). Human composer sends stay `createdBy: "user"`.
         const dispatchCommand =
           input.notification !== undefined
-            ? ({
+            ? {
                 type: "message.dispatch" as const,
                 createdBy: "agent" as const,
                 creationSource: "server" as const,
@@ -1235,8 +1237,8 @@ export const makeEchoHostLive = Effect.gen(function* () {
                   summary: notificationSummary || "Orchestrator update",
                   ...(notificationDetail.length > 0 ? { detail: notificationDetail } : {}),
                 },
-              })
-            : ({
+              }
+            : {
                 type: "message.dispatch" as const,
                 createdBy: "user" as const,
                 creationSource: "server" as const,
@@ -1247,9 +1249,9 @@ export const makeEchoHostLive = Effect.gen(function* () {
                 attachments: [],
                 deliveryIntent: "auto" as const,
                 dispatchMode: hasActiveRun
-                  ? ({ type: "queue_after_active" as const })
-                  : ({ type: "start_immediately" as const }),
-              });
+                  ? { type: "queue_after_active" as const }
+                  : { type: "start_immediately" as const },
+              };
 
         const dispatchRes = await runPromise(orchestrator.dispatch(dispatchCommand));
 
@@ -1259,9 +1261,11 @@ export const makeEchoHostLive = Effect.gen(function* () {
             runId = ev.event.payload.id as unknown as RunId;
           }
         }
-        if (!runId) {
+        if (!runId && !hasActiveRun) {
           const rec = await runPromise(
-            projections.getThreadRecords(t3ThreadId, ["runs"]).pipe(Effect.orElseSucceed(() => null)),
+            projections
+              .getThreadRecords(t3ThreadId, ["runs"])
+              .pipe(Effect.orElseSucceed(() => null)),
           );
           const latest = rec?.runs[rec.runs.length - 1];
           runId = (latest?.id as unknown as RunId | undefined) ?? null;
@@ -1309,14 +1313,7 @@ export const makeEchoHostLive = Effect.gen(function* () {
       const pendingRequests = rec.runtimeRequests
         .filter((r) => r.status === "pending")
         .map((r) =>
-          buildPendingRequestFromRecords({
-            requestId: String(r.id),
-            rawKind: String(r.kind),
-            threadTitle: title,
-            isWorkflow,
-            fallbackText: boundedFallbackReply,
-            turnItems,
-          }),
+          extractPendingRequestDetail(title, isWorkflow, r, { turnItems }, boundedFallbackReply),
         );
 
       const fileMap = new Map<string, { path: string; additions: number; deletions: number }>();
@@ -1386,9 +1383,14 @@ export const makeEchoHostLive = Effect.gen(function* () {
       const toTurnCount = Math.max(1, targetRun?.ordinal ?? rec.runs.length);
 
       const diffRes = await runPromise(
-        checkpointDiffQuery
-          .getFullThreadDiff({ threadId: t3ThreadId, toTurnCount })
-          .pipe(Effect.orElseSucceed(() => ({ threadId: t3ThreadId, fromTurnCount: 0, toTurnCount, diff: "" }))),
+        checkpointDiffQuery.getFullThreadDiff({ threadId: t3ThreadId, toTurnCount }).pipe(
+          Effect.orElseSucceed(() => ({
+            threadId: t3ThreadId,
+            fromTurnCount: 0,
+            toTurnCount,
+            diff: "",
+          })),
+        ),
       );
       const stats = parseUnifiedDiff(diffRes.diff);
       return {
@@ -1407,13 +1409,12 @@ export const makeEchoHostLive = Effect.gen(function* () {
       projectId,
       pullRequestNumber,
     ): Promise<GatewayPullRequestState | null> => {
-      const t3ProjectId = projectId as unknown as T3ProjectId;
-      const repository = await resolveProjectRepository(t3ProjectId);
+      const repository = await resolveProjectRepository(projectId);
       if (!repository) return null;
       const detail = await runPromise(
         pullRequestService
           .detail({
-            projectId: t3ProjectId,
+            projectId,
             repository,
             number: pullRequestNumber,
           })
@@ -1443,9 +1444,9 @@ export const makeEchoHostLive = Effect.gen(function* () {
 
     checkMasterFileExists: async (projectId, relativePath): Promise<boolean> => {
       const projectOpt = await runPromise(
-        projectService.getById(projectId as unknown as T3ProjectId).pipe(
-          Effect.orElseSucceed(() => Option.none()),
-        ),
+        projectService
+          .getById(projectId as unknown as T3ProjectId)
+          .pipe(Effect.orElseSucceed(() => Option.none())),
       );
       if (Option.isNone(projectOpt)) return false;
       const root = path.resolve(projectOpt.value.workspaceRoot);

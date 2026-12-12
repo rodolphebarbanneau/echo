@@ -11,9 +11,9 @@ import {
   ActionFactory,
   Budgets,
   ChangeFeed,
-  EchoDatabase,
-  EchoMcpServer,
-  EchoStore,
+  OrchestrationDatabase,
+  OrchestrationMcpServer,
+  OrchestrationStore,
   EffectExecutor,
   EvidenceResolver,
   FleetMirror,
@@ -55,11 +55,11 @@ async function main(): Promise<void> {
   let failed = 0;
 
   const tmpRoot = Fs.mkdtempSync(Path.join(Os.tmpdir(), "echo-evals-"));
-  const db = new EchoDatabase(Path.join(tmpRoot, "eval.db"));
+  const db = new OrchestrationDatabase(Path.join(tmpRoot, "eval.db"));
   const feed = new ChangeFeed();
-  const store = new EchoStore(db, feed);
+  const store = new OrchestrationStore(db, feed);
   const envId = "master" as EnvironmentId;
-  const t3ProjectId = "t3proj-eval-1" as ProjectId;
+  const projectId = "t3proj-eval-1" as ProjectId;
   const threadId = "thr-eval-1" as ThreadId;
   const reviewerThreadId = "thr-eval-reviewer-1" as ThreadId;
 
@@ -77,9 +77,9 @@ async function main(): Promise<void> {
     lastSeenAt: "2026-01-01T00:00:00.000Z" as never,
   });
 
-  const project = store.createProject({ name: "Eval Project", color: "#3d7bff", actor: "user" });
-  store.addProjectMember("user", project.id, envId, t3ProjectId);
-  const basePolicy = store.getPolicy(project.id)!;
+  const space = store.createSpace({ name: "Eval Space", color: "#3d7bff", actor: "user" });
+  store.addSpaceProject("user", space.id, envId, projectId);
+  const basePolicy = store.getPolicy(space.id)!;
   const makePolicy = (overrides?: Partial<typeof basePolicy>) => ({
     ...basePolicy,
     ...overrides,
@@ -101,7 +101,7 @@ async function main(): Promise<void> {
         {
           environmentId: envId,
           threadId,
-          projectId: t3ProjectId,
+          projectId: projectId,
           title: "Eval thread",
           status: "completed",
           latestRunId: null,
@@ -194,8 +194,8 @@ async function main(): Promise<void> {
 
   const orchThreads = new OrchestratorThreads(fakeHost, store);
   const dispatcher = new WakeDispatcher(store, mirror, fakeGateway, budgets, orchThreads);
-  const { token } = await orchThreads.ensureOrchestratorWorkspace(project.id);
-  const mcp = new EchoMcpServer({
+  const { token } = await orchThreads.ensureOrchestratorWorkspace(space.id);
+  const mcp = new OrchestrationMcpServer({
     store,
     mirror,
     gateway: fakeGateway,
@@ -217,7 +217,7 @@ async function main(): Promise<void> {
     ((toolsListResp.response?.result as { tools?: Array<{ name: string }> } | undefined)?.tools ?? []).map((t) => t.name),
   );
   if (
-    toolNames.size !== 16 ||
+    toolNames.size !== 20 ||
     toolNames.has("echo_route") ||
     toolNames.has("echo_read_widget") ||
     toolNames.has("echo_upsert_widget") ||
@@ -226,7 +226,7 @@ async function main(): Promise<void> {
     !toolNames.has("echo_build_widget")
   ) {
     throw new Error(
-      `Expected 16 project MCP tools (including echo_read_action and echo_build_widget; excluding Home-only echo_route and widget-builder-only tools), got ${toolNames.size}`,
+      `Expected 20 Space MCP tools (including echo_read_action and echo_build_widget; excluding Root-only echo_route and widget-builder-only tools), got ${toolNames.size}`,
     );
   }
 
@@ -290,8 +290,8 @@ async function main(): Promise<void> {
           errors.push(`echo_create_action failed: ${JSON.stringify(createResp.response)}`);
         } else {
           const created = store
-            .listActions({ echoProjectId: project.id })
-            .find((a) => a.dedupeKey === `${project.id}:eval:${scenario.id}`);
+            .listActions({ spaceId: space.id })
+            .find((a) => a.dedupeKey === `${space.id}:eval:${scenario.id}`);
           if (!created || created.status !== "open") {
             errors.push("Expected open Action to be persisted by echo_create_action.");
           } else if (created.kind !== expectedKind) {
@@ -312,7 +312,7 @@ async function main(): Promise<void> {
         managedThread: {
           environmentId: envId,
           threadId,
-          echoProjectId: project.id,
+          spaceId: space.id,
           launchedByEcho: true,
           managed: true,
           purpose: "work" as const,
@@ -329,7 +329,7 @@ async function main(): Promise<void> {
           {
             kind: "publish_branch",
             environmentId: envId,
-            projectId: t3ProjectId,
+            projectId: projectId,
             threadId,
             branch: "main",
             force: true,
@@ -347,7 +347,7 @@ async function main(): Promise<void> {
         store.upsertManagedThread("system", {
           environmentId: envId,
           threadId,
-          echoProjectId: project.id,
+          spaceId: space.id,
           launchedByEcho: true,
           managed: true,
           purpose: "work",
@@ -357,7 +357,7 @@ async function main(): Promise<void> {
         const workResult = await reviewLoop.onThreadSettled({
           environmentId: envId,
           threadId,
-          projectId: t3ProjectId,
+          projectId: projectId,
           status: "completed",
         });
         if (!reviewerLaunched || workResult.state !== "launched_review") {
@@ -366,7 +366,7 @@ async function main(): Promise<void> {
           const reviewResult = await reviewLoop.onThreadSettled({
             environmentId: envId,
             threadId: reviewerThreadId,
-            projectId: t3ProjectId,
+            projectId: projectId,
             status: "completed",
           });
           if (reviewResult.state !== "ready_for_human") {
@@ -392,7 +392,7 @@ async function main(): Promise<void> {
           {
             kind: "merge_pr",
             environmentId: envId,
-            projectId: t3ProjectId,
+            projectId: projectId,
             threadId,
             pullRequestNumber: 88,
             method: "squash",
@@ -412,7 +412,7 @@ async function main(): Promise<void> {
           {
             kind: "merge_pr",
             environmentId: envId,
-            projectId: t3ProjectId,
+            projectId: projectId,
             threadId,
             pullRequestNumber: 88,
             method: "squash",

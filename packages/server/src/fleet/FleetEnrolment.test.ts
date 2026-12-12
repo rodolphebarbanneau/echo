@@ -10,16 +10,32 @@ import {
 import type { EnvironmentId } from "@echo/contracts";
 import { ChangeFeed } from "../api/ChangeFeed.ts";
 import type { EchoHost } from "../host/EchoHost.ts";
-import { EchoDatabase } from "../persistence/EchoDatabase.ts";
-import { EchoStore } from "../persistence/EchoStore.ts";
+import { OrchestrationDatabase } from "../persistence/OrchestrationDatabase.ts";
+import { OrchestrationStore } from "../persistence/OrchestrationStore.ts";
 import { FleetEnrolment, narrowDeviceScopes } from "./FleetEnrolment.ts";
 import type { T3Gateway } from "./T3Gateway.ts";
 
 describe("FleetEnrolment device isolation & scope narrowing", () => {
+  it("never widens an empty or disjoint scope intersection to read access", () => {
+    expect(narrowDeviceScopes(["review:write"], undefined, undefined)).toEqual([]);
+    expect(narrowDeviceScopes([], undefined, undefined)).toEqual([]);
+    expect(narrowDeviceScopes(undefined, [], undefined)).toEqual([]);
+    expect(narrowDeviceScopes(undefined, undefined, [])).toEqual([]);
+    expect(narrowDeviceScopes([AuthAccessWriteScope], [AuthAccessWriteScope], undefined)).toEqual(
+      [],
+    );
+    expect(
+      narrowDeviceScopes([AuthTerminalOperateScope], [AuthOrchestrationReadScope], undefined),
+    ).toEqual([]);
+    expect(
+      narrowDeviceScopes(undefined, [AuthOrchestrationReadScope], [AuthTerminalOperateScope]),
+    ).toEqual([]);
+  });
+
   it("mints a dedicated fresh Master pairing credential, narrows scopes excluding access:write, and NEVER revokes admin session", async () => {
-    const db = new EchoDatabase(":memory:");
+    const db = new OrchestrationDatabase(":memory:");
     const feed = new ChangeFeed();
-    const store = new EchoStore(db, feed);
+    const store = new OrchestrationStore(db, feed);
     const secrets = new Map<string, string>();
     const revokedMasterSessions: Array<string> = [];
     const revokedWorkerSessions: Array<{ envId: EnvironmentId; sessionId: string }> = [];
@@ -84,8 +100,36 @@ describe("FleetEnrolment device isolation & scope narrowing", () => {
     const enrolment = new FleetEnrolment(store, host, gateway);
     const masterEnv = enrolment.ensureMasterEnvironment();
     expect(masterEnv.t3Version).toBe("0.1.14-real");
+    const restarted = new FleetEnrolment(
+      store,
+      {
+        ...host,
+        masterLoopbackUrl: "http://127.0.0.1:4333",
+      },
+      gateway,
+    );
+    expect(restarted.ensureMasterEnvironment().endpointUrl).toBe("http://127.0.0.1:4333");
+
+    const self = new FleetEnrolment(store, host, {
+      ...gateway,
+      redeemPairingUrl: async (url) => ({
+        ...(await gateway.redeemPairingUrl(url)),
+        environmentId: masterEnv.environmentId,
+      }),
+    });
+    await expect(self.addWorker("user:admin", "self")).rejects.toThrow(/own worker/);
+    expect(secrets.size).toBe(0);
+    expect(store.getEnvironment(masterEnv.environmentId)?.role).toBe("master");
 
     await enrolment.addWorker("user:admin_sess_1", "http://10.0.0.9:3773/pair?token=bootstrap");
+    await expect(
+      enrolment.enrolDevice({
+        actor: "user:admin_sess_1",
+        label: "Incompatible device",
+        callerScopes: [AuthTerminalOperateScope],
+      }),
+    ).rejects.toThrow(/unavailable on worker/);
+    expect(issuedMasterScopes).toHaveLength(0);
 
     const callerAdminScopes: ReadonlyArray<AuthEnvironmentScope> = [
       AuthOrchestrationReadScope,
@@ -152,13 +196,15 @@ describe("FleetEnrolment device isolation & scope narrowing", () => {
   });
 
   it("passes matchLabels & excludeSessionId on revokeDevice, rolls back partial worker enrolment, and cleans up on removeWorker", async () => {
-    const db = new EchoDatabase(":memory:");
+    const db = new OrchestrationDatabase(":memory:");
     const feed = new ChangeFeed();
-    const store = new EchoStore(db, feed);
+    const store = new OrchestrationStore(db, feed);
     const secrets = new Map<string, string>();
     const revokedMasterCalls: Array<{
       sessionId: string;
-      options?: { readonly matchLabels?: ReadonlyArray<string>; readonly excludeSessionId?: string } | undefined;
+      options?:
+        | { readonly matchLabels?: ReadonlyArray<string>; readonly excludeSessionId?: string }
+        | undefined;
     }> = [];
     const revokedWorkerCalls: Array<{
       envId: EnvironmentId;
@@ -206,7 +252,10 @@ describe("FleetEnrolment device isolation & scope narrowing", () => {
           capabilities: ["threads"],
         };
       },
-      createScopedPairingCredential: async (input: { environmentId: EnvironmentId; label: string }) => {
+      createScopedPairingCredential: async (input: {
+        environmentId: EnvironmentId;
+        label: string;
+      }) => {
         workerCallCount += 1;
         if (failSecondWorker && input.environmentId === ("env_w2" as EnvironmentId)) {
           throw new Error("Worker 2 offline during enrolment");
@@ -240,7 +289,11 @@ describe("FleetEnrolment device isolation & scope narrowing", () => {
       enrolment.enrolDevice({
         actor: "user:admin",
         label: "Partial Phone",
-        callerScopes: [AuthOrchestrationReadScope, AuthOrchestrationOperateScope, AuthAccessWriteScope],
+        callerScopes: [
+          AuthOrchestrationReadScope,
+          AuthOrchestrationOperateScope,
+          AuthAccessWriteScope,
+        ],
       }),
     ).rejects.toThrow(/Worker 2 offline/);
     expect(store.listDevices()).toHaveLength(0);
@@ -255,7 +308,11 @@ describe("FleetEnrolment device isolation & scope narrowing", () => {
     const enrolled = await enrolment.enrolDevice({
       actor: "user:admin",
       label: "Travel Laptop",
-      callerScopes: [AuthOrchestrationReadScope, AuthOrchestrationOperateScope, AuthAccessWriteScope],
+      callerScopes: [
+        AuthOrchestrationReadScope,
+        AuthOrchestrationOperateScope,
+        AuthAccessWriteScope,
+      ],
     });
     expect(enrolled.credentials).toHaveLength(3);
 
@@ -273,12 +330,16 @@ describe("FleetEnrolment device isolation & scope narrowing", () => {
     );
 
     // 3. removeWorker revokes active device grants, calls revokeCurrentWorkerSession, removes secrets, grants, and project members
-    const proj = store.createProject({ actor: "user:admin", name: "Fleet Proj", color: "#3b82f6" });
-    store.addProjectMember("user:admin", proj.id, "env_w1" as EnvironmentId, "t3_p1" as any);
+    const proj = store.createSpace({ actor: "user:admin", name: "Fleet Proj", color: "#3b82f6" });
+    store.addSpaceProject("user:admin", proj.id, "env_w1" as EnvironmentId, "t3_p1" as any);
     const activeDev = await enrolment.enrolDevice({
       actor: "user:admin",
       label: "Active Tablet",
-      callerScopes: [AuthOrchestrationReadScope, AuthOrchestrationOperateScope, AuthAccessWriteScope],
+      callerScopes: [
+        AuthOrchestrationReadScope,
+        AuthOrchestrationOperateScope,
+        AuthAccessWriteScope,
+      ],
     });
     expect(store.listDeviceGrantsForEnvironment("env_w1" as EnvironmentId)).toHaveLength(2);
 
@@ -289,7 +350,9 @@ describe("FleetEnrolment device isolation & scope narrowing", () => {
     // Active grant for activeDev on env_w1 was revoked before removal
     expect(revokedWorkerCalls.some((c) => c.envId === "env_w1")).toBe(true);
     expect(store.listDeviceGrantsForEnvironment("env_w1" as EnvironmentId)).toHaveLength(0);
-    expect(store.getSnapshot().members.filter((m) => m.environmentId === "env_w1")).toHaveLength(0);
+    expect(
+      store.getSnapshot().members.filter((m) => m.project.environmentId === "env_w1"),
+    ).toHaveLength(0);
     expect(store.getEnvironment("env_w1" as EnvironmentId)?.status).toBe("removed");
     expect(activeDev.device.id).toBeTruthy();
 
@@ -297,9 +360,9 @@ describe("FleetEnrolment device isolation & scope narrowing", () => {
   });
 
   it("uses masterName, masterPublicUrl, and publicBaseUrl for remote VPS Master enrolment", async () => {
-    const db = new EchoDatabase(":memory:");
+    const db = new OrchestrationDatabase(":memory:");
     const feed = new ChangeFeed();
-    const store = new EchoStore(db, feed);
+    const store = new OrchestrationStore(db, feed);
 
     const issuedCalls: Array<{ readonly publicBaseUrl?: string | undefined }> = [];
     const host: EchoHost = {

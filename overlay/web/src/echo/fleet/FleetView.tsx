@@ -1,9 +1,10 @@
+import { SpaceIcon } from "../components/SpaceIcon";
 import {
   selectActiveDevices,
   selectDeviceGrants,
   selectFleetEnvironments,
 } from "@echo/client-runtime/state/fleet";
-import { selectActiveProjects } from "@echo/client-runtime/state/projects";
+import { selectActiveSpaces } from "@echo/client-runtime/state/spaces";
 import {
   ECHO_RPC_METHODS,
   type Device,
@@ -32,7 +33,7 @@ import {
   Trash2Icon,
 } from "lucide-react";
 import { useId, useState } from "react";
-import { ProjectMonogram, formatShortDate, relativeTime } from "../components/EchoBrand";
+import { formatShortDate, relativeTime } from "../components/EchoBrand";
 import { useEcho } from "../EchoProvider";
 import type { EchoLocalRole, EchoMasterProbeInfo } from "../stores/echoMasterStore";
 import {
@@ -62,6 +63,7 @@ import {
   DialogPopup,
   DialogTitle,
   EnvironmentRow,
+  useSetEnvironmentPinned,
   FoldedSettingsSection,
   InlineButton,
   Input,
@@ -153,7 +155,7 @@ const LOCAL_ROLE_COPY: Record<
   master: {
     label: "Master",
     description:
-      "Runs Echo Master (orchestration, projects, goals, rules) and local agents on this computer.",
+      "Runs Echo Master (orchestration, spaces, goals, rules) and local agents on this computer.",
     confirmTitle: "Run Echo Master on this computer?",
     confirmBody:
       "Echo will restart and run Echo Master along with your local server on this computer.",
@@ -328,6 +330,7 @@ export function EchoEnvironmentsSettings() {
   const searchableSetting = useSearchableSetting();
   const { environments: t3Environments } = useEnvironments();
   const primaryEnvironment = usePrimaryEnvironment();
+  const setPinned = useSetEnvironmentPinned();
   const removeEnvironment = useAtomCommand(environmentCatalog.remove, { reportFailure: false });
   const setEnvironmentEnabled = useAtomCommand(environmentCatalog.setEnabled, {
     reportFailure: false,
@@ -355,7 +358,7 @@ export function EchoEnvironmentsSettings() {
   const desktopBridge = typeof window !== "undefined" ? window.desktopBridge : undefined;
 
   const fleetEnvironments = selectFleetEnvironments(state);
-  const masterEnv = fleetEnvironments.find((e) => e.role === "master") ?? null;
+  const masterEnv = fleetEnvironments.find((e) => e.environmentId === activeMasterEnvironmentId) ?? null;
   const workerEnvs = fleetEnvironments.filter((e) => e.role === "worker");
   const envMap = new Map<EnvironmentId, FleetEnvironment>(
     fleetEnvironments.map((e) => [e.environmentId, e]),
@@ -388,12 +391,12 @@ export function EchoEnvironmentsSettings() {
 
   // Count only active, non-deleted, non-archived, non-orchestrator work threads per environment
   const orchestratorThreadIds = new Set<ThreadId>();
-  if (state.homeOrchestratorThreadId) {
-    orchestratorThreadIds.add(state.homeOrchestratorThreadId);
+  if (state.rootOrchestratorThreadId) {
+    orchestratorThreadIds.add(state.rootOrchestratorThreadId);
   }
-  for (const project of state.projects.values()) {
-    if (project.orchestratorThreadId) {
-      orchestratorThreadIds.add(project.orchestratorThreadId);
+  for (const space of state.spaces.values()) {
+    if (space.orchestratorThreadId) {
+      orchestratorThreadIds.add(space.orchestratorThreadId);
     }
   }
   for (const widget of state.widgets.values()) {
@@ -408,18 +411,18 @@ export function EchoEnvironmentsSettings() {
     threadCountByEnv.set(t.environmentId, (threadCountByEnv.get(t.environmentId) ?? 0) + 1);
   }
 
-  // Build "What runs where" mapping from active projects, members, and preferred machines
-  const activeProjects = selectActiveProjects(state);
-  const projectEnvironmentRows = activeProjects.map((project) => {
+  // Build "What runs where" mapping from active spaces, members, and preferred machines
+  const activeSpaces = selectActiveSpaces(state);
+  const spaceEnvironmentRows = activeSpaces.map((space) => {
     const repoCountByEnv = new Map<EnvironmentId, number>();
     for (const member of state.members) {
-      if (member.echoProjectId !== project.id) continue;
+      if (member.spaceId !== space.id) continue;
       repoCountByEnv.set(
-        member.environmentId,
-        (repoCountByEnv.get(member.environmentId) ?? 0) + 1,
+        member.project.environmentId,
+        (repoCountByEnv.get(member.project.environmentId) ?? 0) + 1,
       );
     }
-    const policyMachines = state.policies.get(project.id)?.machines ?? [];
+    const policyMachines = state.policies.get(space.id)?.machines ?? [];
     const envIds: Array<EnvironmentId> = [];
     const seen = new Set<EnvironmentId>();
     for (const envId of policyMachines) {
@@ -435,7 +438,7 @@ export function EchoEnvironmentsSettings() {
       }
     }
     return {
-      project,
+      space,
       environments: envIds.map((envId) => ({
         envId,
         env: envMap.get(envId) ?? null,
@@ -668,7 +671,7 @@ export function EchoEnvironmentsSettings() {
       <SettingsSection
         id="echo-master"
         title="Echo Master"
-        description="Choose which server owns Echo's orchestrator, projects, goals, rules, and actions. Host Master on an always-on VPS or run it locally."
+        description="Choose which server owns Echo's orchestrator, spaces, goals, rules, and actions. Host Master on an always-on VPS or run it locally."
         headerAction={
           <div className="flex items-center gap-1.5">
             <Button
@@ -983,6 +986,7 @@ export function EchoEnvironmentsSettings() {
                     environment={environment}
                     removingEnvironmentId={removingSavedEnvironmentId}
                     onSetEnabled={handleSetSavedBackendEnabled}
+                    onSetPinned={setPinned}
                     onRemove={handleRemoveSavedBackend}
                     onAddRoute={openAddRoute}
                   />
@@ -1011,20 +1015,20 @@ export function EchoEnvironmentsSettings() {
         )}
       </SettingsSection>
 
-      {/* Compact "What runs where" project-to-environment map */}
-      {state.status === "connected" && projectEnvironmentRows.length > 0 ? (
+      {/* Compact "What runs where" space-to-environment map */}
+      {state.status === "connected" && spaceEnvironmentRows.length > 0 ? (
         <SettingsSection
           id="echo-what-runs-where"
           title="What runs where"
-          description="Which servers hold repositories or preferred worker placement for each active project."
+          description="Which servers hold repositories or preferred worker placement for each active space."
         >
-          {projectEnvironmentRows.map(({ project, environments: mappedEnvs }) => (
+          {spaceEnvironmentRows.map(({ space, environments: mappedEnvs }) => (
             <SettingsRow
-              key={project.id}
+              key={space.id}
               title={
                 <span className="inline-flex items-center gap-2">
-                  <ProjectMonogram name={project.name} color={project.color} size="xs" />
-                  <span>{project.name}</span>
+                  <SpaceIcon space={space} size={14} />
+                  <span>{space.name}</span>
                 </span>
               }
               control={

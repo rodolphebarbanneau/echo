@@ -1,3 +1,4 @@
+import { EMPTY_WIDGET_CONFIG_DIGEST } from "@echo/contracts";
 import type {
   Board,
   BoardId,
@@ -29,7 +30,7 @@ import {
 function makeBoard(slug: string, overrides?: Partial<Board>): Board {
   return {
     id: "brd_1" as BoardId,
-    echoProjectId: null,
+    spaceId: null,
     slug: slug as BoardSlug,
     title: "Board",
     position: 0,
@@ -46,6 +47,7 @@ function makeBoardWidget(id: string, position: number): BoardWidget {
     position,
     hidden: false,
     config: {},
+    configDigest: EMPTY_WIDGET_CONFIG_DIGEST,
   };
 }
 

@@ -5,8 +5,8 @@ import { ChangeFeed } from "./ChangeFeed.ts";
 function makeSnapshot(revision: number): EchoSnapshot {
   return {
     revision,
-    homeOrchestratorThreadId: null,
-    projects: [],
+    rootOrchestratorThreadId: null,
+    spaces: [],
     members: [],
     policies: [],
     rules: [],
@@ -19,6 +19,7 @@ function makeSnapshot(revision: number): EchoSnapshot {
     environments: [],
     devices: [],
     deviceGrants: [],
+    threadAssignments: [],
     managedThreads: [],
     boards: [],
     boardWidgets: [],
@@ -37,7 +38,11 @@ describe("ChangeFeed restart desync and incremental delivery", () => {
     expect(feed.getDeltasSince(42, 42)).toEqual([]);
 
     const received: Array<EchoSyncEvent> = [];
-    const unsub = feed.subscribe(10, () => makeSnapshot(42), (ev) => received.push(ev));
+    const unsub = feed.subscribe(
+      10,
+      () => makeSnapshot(42),
+      (ev) => received.push(ev),
+    );
     expect(received).toHaveLength(1);
     expect(received[0]?.type).toBe("snapshot");
     if (received[0]?.type === "snapshot") {
@@ -49,10 +54,14 @@ describe("ChangeFeed restart desync and incremental delivery", () => {
   it("does not emit snapshot on empty buffer when client is already at currentRevision", () => {
     const feed = new ChangeFeed();
     const received: Array<EchoSyncEvent> = [];
-    const unsub = feed.subscribe(42, () => makeSnapshot(42), (ev) => received.push(ev));
+    const unsub = feed.subscribe(
+      42,
+      () => makeSnapshot(42),
+      (ev) => received.push(ev),
+    );
     expect(received).toHaveLength(0);
 
-    feed.publish(43, [{ kind: "home_orchestrator_thread", threadId: "thr_home" as ThreadId }]);
+    feed.publish(43, [{ kind: "root_orchestrator_thread", threadId: "thr_root" as ThreadId }]);
     expect(received).toHaveLength(1);
     expect(received[0]?.type).toBe("delta");
     if (received[0]?.type === "delta") {
@@ -63,26 +72,38 @@ describe("ChangeFeed restart desync and incremental delivery", () => {
 
   it("replays buffered deltas when since is within retained window and falls back to snapshot if too old or ahead", () => {
     const feed = new ChangeFeed();
-    feed.publish(10, [{ kind: "home_orchestrator_thread", threadId: "thr_1" as ThreadId }]);
-    feed.publish(11, [{ kind: "home_orchestrator_thread", threadId: "thr_2" as ThreadId }]);
-    feed.publish(12, [{ kind: "home_orchestrator_thread", threadId: "thr_3" as ThreadId }]);
+    feed.publish(10, [{ kind: "root_orchestrator_thread", threadId: "thr_1" as ThreadId }]);
+    feed.publish(11, [{ kind: "root_orchestrator_thread", threadId: "thr_2" as ThreadId }]);
+    feed.publish(12, [{ kind: "root_orchestrator_thread", threadId: "thr_3" as ThreadId }]);
 
     // Within window: receives revs 11 and 12
     const inWindow: Array<EchoSyncEvent> = [];
-    const u1 = feed.subscribe(10, () => makeSnapshot(12), (ev) => inWindow.push(ev));
+    const u1 = feed.subscribe(
+      10,
+      () => makeSnapshot(12),
+      (ev) => inWindow.push(ev),
+    );
     expect(inWindow.map((e) => (e.type === "delta" ? e.revision : "snap"))).toEqual([11, 12]);
     u1();
 
     // Too old (before oldest - 1 = 9): receives snapshot
     const tooOld: Array<EchoSyncEvent> = [];
-    const u2 = feed.subscribe(5, () => makeSnapshot(12), (ev) => tooOld.push(ev));
+    const u2 = feed.subscribe(
+      5,
+      () => makeSnapshot(12),
+      (ev) => tooOld.push(ev),
+    );
     expect(tooOld).toHaveLength(1);
     expect(tooOld[0]?.type).toBe("snapshot");
     u2();
 
     // Ahead of current revision (e.g., DB recreated): receives snapshot
     const ahead: Array<EchoSyncEvent> = [];
-    const u3 = feed.subscribe(99, () => makeSnapshot(12), (ev) => ahead.push(ev));
+    const u3 = feed.subscribe(
+      99,
+      () => makeSnapshot(12),
+      (ev) => ahead.push(ev),
+    );
     expect(ahead).toHaveLength(1);
     expect(ahead[0]?.type).toBe("snapshot");
     u3();

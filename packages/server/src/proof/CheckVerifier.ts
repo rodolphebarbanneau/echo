@@ -1,23 +1,31 @@
-import type { GoalCheck, GoalCheckId, VerifierConfig } from "@echo/contracts";
+// oxlint-disable effecttsgo/global-timers -- Background proof checks use a cancellable interval tied to verifier lifetime.
+import { nowIso } from "../time.ts";
+import type {
+  CommandVerificationResult,
+  EnvironmentId,
+  GoalCheck,
+  GoalCheckId,
+  ThreadId,
+  VerifierConfig,
+} from "@echo/contracts";
 import type { T3Gateway } from "../fleet/T3Gateway.ts";
-import { canonicalJson, nowIso, sha256Hex, type EchoStore } from "../persistence/EchoStore.ts";
+import {
+  canonicalJson,
+  sha256Hex,
+  type OrchestrationStore,
+} from "../persistence/OrchestrationStore.ts";
 
 export interface VerificationResult {
   readonly checkId: GoalCheckId;
   readonly verified: boolean;
   readonly proofText: string;
   readonly skippedReason?: string;
+  readonly lastCommandResult?: CommandVerificationResult;
 }
 
 export function computeCommandApprovalDigest(config: VerifierConfig): string | null {
   if (config.kind !== "command") return null;
-  return sha256Hex(
-    canonicalJson({
-      environmentId: config.environmentId,
-      projectId: config.projectId,
-      command: config.command,
-    }),
-  );
+  return sha256Hex(canonicalJson(config));
 }
 
 /**
@@ -30,13 +38,20 @@ export function computeCommandApprovalDigest(config: VerifierConfig): string | n
  * achieved `all_checks` Goal automatically.
  */
 export class CheckVerifier {
-  private readonly store: EchoStore;
+  private readonly store: OrchestrationStore;
   private readonly gateway: T3Gateway;
   private readonly onCheckChanged: ((check: GoalCheck) => void) | undefined;
   private timer: ReturnType<typeof setInterval> | null = null;
+  private readonly pending = new Map<
+    GoalCheckId,
+    {
+      readonly snapshot: string;
+      readonly result: Promise<VerificationResult>;
+    }
+  >();
 
   constructor(
-    store: EchoStore,
+    store: OrchestrationStore,
     gateway: T3Gateway,
     options?: { readonly onCheckChanged?: (check: GoalCheck) => void },
   ) {
@@ -61,29 +76,28 @@ export class CheckVerifier {
   }
 
   async verifyAllActive(): Promise<ReadonlyArray<VerificationResult>> {
-    const checks = this.store.listActiveVerifiableChecks();
-    const results: Array<VerificationResult> = [];
-    for (const check of checks) {
-      try {
-        results.push(await this.verifyCheck(check.id));
-      } catch (err) {
-        results.push({
-          checkId: check.id,
-          verified: false,
-          proofText: `Verification failed: ${err instanceof Error ? err.message : String(err)}`,
-          skippedReason: "error",
-        });
-      }
-    }
-    return results;
+    return this.verifyChecks(this.store.listActiveVerifiableChecks());
   }
 
-  async verifyChecksForGoal(goalId: GoalCheck["goalId"]): Promise<ReadonlyArray<VerificationResult>> {
-    const checks = this.store
-      .listChecksForGoal(goalId)
-      .filter((c) => c.status === "active" && c.verifierConfig.kind !== "none");
+  async verifyChecksForThread(environmentId: EnvironmentId, threadId: ThreadId) {
+    const links = this.store.listOwnedWorkLinks(environmentId, threadId, true);
+    if (links.length === 0) return [];
+    const checkIds = new Set(links.map((link) => link.checkId));
+    return this.verifyChecks(
+      this.store.listActiveVerifiableChecks().filter((c) => checkIds.has(c.id)),
+    );
+  }
+
+  async verifyChecksForGoal(
+    goalId: GoalCheck["goalId"],
+  ): Promise<ReadonlyArray<VerificationResult>> {
+    return this.verifyChecks(this.store.listChecksForGoal(goalId));
+  }
+
+  private async verifyChecks(checks: ReadonlyArray<GoalCheck>) {
     const results: Array<VerificationResult> = [];
     for (const check of checks) {
+      if (check.status !== "active" || check.verifierConfig.kind === "none") continue;
       try {
         results.push(await this.verifyCheck(check.id));
       } catch (err) {
@@ -103,7 +117,11 @@ export class CheckVerifier {
     if (!check) {
       throw new Error(`GoalCheck not found: ${checkId}`);
     }
-    if (check.status !== "active" || check.verifierConfig.kind === "none") {
+    if (
+      check.status !== "active" ||
+      check.verifierConfig.kind === "none" ||
+      !this.hasActiveSpace(check)
+    ) {
       return {
         checkId,
         verified: check.met,
@@ -112,8 +130,42 @@ export class CheckVerifier {
       };
     }
 
-    const evaluation = await this.evaluateConfig(check);
-    if (evaluation.skippedReason) {
+    const snapshot = canonicalJson(check);
+    const pending = this.pending.get(checkId);
+    if (pending?.snapshot === snapshot) return pending.result;
+    const result = this.verifySnapshot(check, snapshot);
+    this.pending.set(checkId, { snapshot, result });
+    try {
+      return await result;
+    } finally {
+      if (this.pending.get(checkId)?.result === result) this.pending.delete(checkId);
+    }
+  }
+
+  private hasActiveSpace(check: GoalCheck): boolean {
+    const goal = this.store.getGoal(check.goalId);
+    return !!goal && this.store.getSpace(goal.spaceId)?.status === "active";
+  }
+
+  private async verifySnapshot(check: GoalCheck, snapshot: string): Promise<VerificationResult> {
+    const checkId = check.id;
+    const evaluation: Omit<VerificationResult, "checkId"> = await this.evaluateConfig(check).catch(
+      (err: unknown) => ({
+        verified: false,
+        proofText: `Verification failed: ${err instanceof Error ? err.message : String(err)}`,
+        skippedReason: "error",
+      }),
+    );
+    // Checks can be edited, held, manually attested or deleted during the worker round trip.
+    if (canonicalJson(this.store.getCheck(checkId)) !== snapshot || !this.hasActiveSpace(check)) {
+      return {
+        checkId,
+        verified: false,
+        proofText: "Check changed during verification.",
+        skippedReason: "stale",
+      };
+    }
+    if (evaluation.skippedReason && evaluation.skippedReason !== "error") {
       return {
         checkId,
         verified: false,
@@ -124,12 +176,13 @@ export class CheckVerifier {
 
     const now = nowIso();
     const prevMet = check.met;
+    const run = { lastVerifiedAt: now, lastCommandResult: evaluation.lastCommandResult ?? null };
 
     if (evaluation.verified) {
       if (check.heldOpen) {
         // Invariant I3: heldOpen blocks automatic marking as met.
         this.store.updateCheck("system:check_verifier", "verifier", check.id, {
-          lastVerifiedAt: now,
+          ...run,
         });
         return {
           checkId,
@@ -143,11 +196,11 @@ export class CheckVerifier {
         // Spec 5.2: verifier turned true on human-decided check -> open input Action, don't flip met.
         const goal = this.store.getGoal(check.goalId);
         this.store.updateCheck("system:check_verifier", "verifier", check.id, {
-          lastVerifiedAt: now,
+          ...run,
         });
         if (!check.met && goal) {
           this.store.upsertAction("system:check_verifier", {
-            echoProjectId: goal.echoProjectId,
+            spaceId: goal.spaceId,
             checkId: check.id,
             environmentId:
               "environmentId" in check.verifierConfig ? check.verifierConfig.environmentId : null,
@@ -196,7 +249,7 @@ export class CheckVerifier {
         proofText: evaluation.proofText,
         proofBy: `verifier:${check.verifierKind}`,
         proofAt: now,
-        lastVerifiedAt: now,
+        ...run,
       });
       if (!prevMet) this.onCheckChanged?.(updated);
       return { checkId, verified: true, proofText: evaluation.proofText };
@@ -210,23 +263,20 @@ export class CheckVerifier {
         proofText: `Reopened: ${evaluation.proofText}`,
         proofBy: null,
         proofAt: null,
-        lastVerifiedAt: now,
+        ...run,
       });
       this.onCheckChanged?.(updated);
     } else {
       this.store.updateCheck("system:check_verifier", "verifier", check.id, {
-        lastVerifiedAt: now,
+        ...(!check.met ? { met: false } : {}),
+        ...run,
       });
     }
 
-    return { checkId, verified: false, proofText: evaluation.proofText };
+    return { checkId, ...evaluation };
   }
 
-  private async evaluateConfig(check: GoalCheck): Promise<{
-    readonly verified: boolean;
-    readonly proofText: string;
-    readonly skippedReason?: string;
-  }> {
+  private async evaluateConfig(check: GoalCheck): Promise<Omit<VerificationResult, "checkId">> {
     const cfg = check.verifierConfig;
     switch (cfg.kind) {
       case "none":
@@ -306,22 +356,18 @@ export class CheckVerifier {
             skippedReason: "command_unapproved",
           };
         }
-        const res = await this.gateway.runApprovedCommand(
-          cfg.environmentId,
-          cfg.projectId,
-          cfg.command,
-          cfg.timeoutMs,
-        );
-        const snippet = (res.stdout || res.stderr).trim().slice(0, 240);
-        if (res.exitCode === 0) {
-          return {
-            verified: true,
-            proofText: `Command exited 0: ${cfg.command}${snippet ? ` (${snippet})` : ""}`,
-          };
-        }
+        const result = await this.gateway.runApprovedCommand(cfg).catch((err: unknown) => ({
+          exitCode: null,
+          stderr: "",
+          stdout: "",
+          cwd: null,
+          durationMs: 0,
+          error: err instanceof Error ? err.message : "Command could not start.",
+        }));
         return {
-          verified: false,
-          proofText: `Command exited ${res.exitCode}: ${cfg.command}${snippet ? ` (${snippet})` : ""}`,
+          verified: result.exitCode === 0 && result.error === null,
+          proofText: result.error ?? `Command exited ${result.exitCode ?? "without a status"}.`,
+          lastCommandResult: result,
         };
       }
     }

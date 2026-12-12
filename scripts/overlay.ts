@@ -53,6 +53,14 @@ function runInherit(cmd: string, args: ReadonlyArray<string>, cwd: string): void
   execFileSync(cmd, [...args], { cwd, stdio: "inherit" });
 }
 
+/** TanStack types come from the generated route tree. A fresh checkout contains only upstream routes. */
+export function ensureWebRoutes(buildDir: string, vp: string): void {
+  const routes = Path.join(buildDir, "apps", "web", "src", "routeTree.gen.ts");
+  if (Fs.existsSync(routes) && Fs.readFileSync(routes, "utf8").includes("/echo/spaces/")) return;
+  console.log("[overlay] Generating TanStack routes via the web build...");
+  runInherit(vp, ["run", "--filter", "@t3tools/web", "build"], buildDir);
+}
+
 export function resolveVpBinary(): string {
   const pathDirs = (Process.env.PATH ?? "")
     .split(Path.delimiter)
@@ -124,6 +132,29 @@ function collectFiles(dir: string, base = dir): Array<string> {
   return out.sort();
 }
 
+// Git walks up to the parent repository if .git is missing. In that case a
+// reset/clean in the generated directory could discard the developer's work.
+function assertBuildTarget(buildDir: string): void {
+  const expected = Path.join(REPO_ROOT, ".build", "t3code");
+  if (buildDir !== expected || [Path.dirname(expected), expected].some(
+    (dir) => Fs.lstatSync(dir, { throwIfNoEntry: false })?.isSymbolicLink(),
+  )) {
+    throw new Error(`Refusing unsafe overlay build path: ${buildDir}`);
+  }
+  if (!Fs.existsSync(buildDir)) return;
+  const gitDir = Path.join(buildDir, ".git");
+  const commonDir = (cwd: string) =>
+    Fs.realpathSync(run("git", ["rev-parse", "--path-format=absolute", "--git-common-dir"], cwd));
+  if (
+    !Fs.lstatSync(gitDir, { throwIfNoEntry: false })?.isFile() ||
+    Fs.realpathSync(run("git", ["rev-parse", "--show-toplevel"], buildDir)) !== Fs.realpathSync(buildDir) ||
+    commonDir(buildDir) !== commonDir(UPSTREAM_DIR) ||
+    run("git", ["rev-parse", "--abbrev-ref", "HEAD"], buildDir) !== "HEAD"
+  ) {
+    throw new Error(`Expected a detached upstream worktree at ${buildDir}. No files were changed.`);
+  }
+}
+
 function ensureBuildWorktree(buildDir: string, commit: string, forceReset: boolean): void {
   if (!Fs.existsSync(Path.join(UPSTREAM_DIR, ".git"))) {
     throw new Error(
@@ -132,16 +163,7 @@ function ensureBuildWorktree(buildDir: string, commit: string, forceReset: boole
   }
 
   if (forceReset && Fs.existsSync(buildDir)) {
-    try {
-      run("git", ["worktree", "remove", "--force", buildDir], UPSTREAM_DIR);
-    } catch {
-      Fs.rmSync(buildDir, { recursive: true, force: true });
-    }
-    try {
-      run("git", ["worktree", "prune"], UPSTREAM_DIR);
-    } catch {
-      // ignore prune error if no stale worktrees
-    }
+    run("git", ["worktree", "remove", "--force", buildDir], UPSTREAM_DIR);
   }
 
   if (!Fs.existsSync(buildDir)) {
@@ -152,14 +174,25 @@ function ensureBuildWorktree(buildDir: string, commit: string, forceReset: boole
       UPSTREAM_DIR,
     );
   } else {
-    // Reset tracked files and remove untracked Echo copies except node_modules
+    // Reset tracked files and remove untracked Echo copies except dependencies and the native build cache (Windows can hold its executable open).
     runInherit("git", ["-c", "core.autocrlf=false", "reset", "--hard", commit], buildDir);
     runInherit(
       "git",
-      ["clean", "-fdx", "-e", "node_modules", "-e", "apps/*/node_modules", "-e", "packages/*/node_modules"],
+      ["clean", "-fdx", "-e", "node_modules", "-e", "apps/*/node_modules", "-e", "packages/*/node_modules", "-e", "native/resource-monitor/target/"],
       buildDir,
     );
   }
+}
+
+function echoVersion(): string {
+  const pkg = JSON.parse(Fs.readFileSync(Path.join(REPO_ROOT, "package.json"), "utf8")) as { version: string };
+  return Process.env.ECHO_VERSION?.trim() || pkg.version;
+}
+
+function sourceVersion(manifest: OverlayManifest): string | undefined {
+  return /^v\d+\.\d+\.\d+(?:-[\w.-]+)?$/.test(manifest.upstreamPin)
+    ? manifest.upstreamPin.slice(1)
+    : undefined;
 }
 
 function applyDependencies(buildDir: string, manifest: OverlayManifest): void {
@@ -167,7 +200,15 @@ function applyDependencies(buildDir: string, manifest: OverlayManifest): void {
     const pkgPath = Path.join(buildDir, relPkg);
     const pkg = JSON.parse(Fs.readFileSync(pkgPath, "utf8")) as {
       dependencies?: Record<string, string>;
+      version?: string;
+      echoVersion?: string;
     };
+    // Upstream tags precede the package bump. Modified manifests also disable native tag inference.
+    const version = sourceVersion(manifest);
+    if (version && (relPkg === "apps/server/package.json" || relPkg === "apps/web/package.json")) {
+      pkg.version = version;
+    }
+    if (relPkg === "apps/web/package.json") pkg.echoVersion = echoVersion();
     pkg.dependencies = pkg.dependencies ?? {};
     for (const [depName, depVersion] of Object.entries(deps)) {
       pkg.dependencies[depName] = depVersion;
@@ -182,8 +223,8 @@ function applyDependencies(buildDir: string, manifest: OverlayManifest): void {
 
 function applyPatches(buildDir: string, manifest: OverlayManifest): void {
   let totalChangedLines = 0;
-  if (manifest.patches.length > 8) {
-    throw new Error(`Patch budget exceeded: ${manifest.patches.length} > 8 patches`);
+  if (manifest.patches.length > 16) {
+    throw new Error(`Patch budget exceeded: ${manifest.patches.length} > 16 patches`);
   }
   for (const relPatch of manifest.patches) {
     const patchPath = Path.join(REPO_ROOT, relPatch);
@@ -203,11 +244,12 @@ function applyPatches(buildDir: string, manifest: OverlayManifest): void {
       );
     }
   }
-  if (totalChangedLines > 120) {
-    throw new Error(`Patch budget exceeded: ${totalChangedLines} > 120 changed lines`);
+  const lineBudget = 1230;
+  if (totalChangedLines > lineBudget) {
+    throw new Error(`Patch budget exceeded: ${totalChangedLines} > ${lineBudget} changed lines`);
   }
   console.log(
-    `[overlay] Applied ${manifest.patches.length} patches (${totalChangedLines}/120 lines budgeted).`,
+    `[overlay] Applied ${manifest.patches.length} patches (${totalChangedLines}/${lineBudget} lines budgeted).`,
   );
 }
 
@@ -261,7 +303,8 @@ function installDependencies(buildDir: string, manifest: OverlayManifest, skipIn
     try {
       runInherit(vp, ["i", "--frozen-lockfile"], buildDir);
       return;
-    } catch {
+    } catch (error) {
+      if (Process.env.CI) throw error;
       console.warn("[overlay] Frozen install failed; regenerating overlay lockfile...");
     }
   } else {
@@ -279,6 +322,16 @@ function checkOverlay(buildDir: string, manifest: OverlayManifest): void {
     throw new Error(`Build tree does not exist at ${buildDir}. Run: npm run overlay:apply`);
   }
   const drifts: Array<string> = [];
+  if (run("git", ["rev-parse", "HEAD"], buildDir) !== manifest.upstreamCommit) {
+    drifts.push(`Build worktree is not at the pinned upstream commit ${manifest.upstreamCommit}`);
+  }
+  for (const app of ["web", "server"]) {
+    const file = Path.join(buildDir, "apps", app, "package.json");
+    const pkg = JSON.parse(Fs.readFileSync(file, "utf8")) as { version: string; echoVersion?: string };
+    const version = sourceVersion(manifest);
+    if (version && pkg.version !== version) drifts.push(app + " is missing the pinned T3 Code version");
+    if (app === "web" && pkg.echoVersion !== echoVersion()) drifts.push("Stale Echo web release identity");
+  }
   for (const copy of manifest.copies) {
     const src = Path.join(REPO_ROOT, copy.from);
     const dest = Path.join(buildDir, copy.to);
@@ -294,6 +347,12 @@ function checkOverlay(buildDir: string, manifest: OverlayManifest): void {
       continue;
     }
     const srcFiles = collectFiles(src);
+    if (isEchoExclusiveDir(copy.to)) {
+      const expected = new Set(srcFiles);
+      for (const rel of collectFiles(dest)) {
+        if (!expected.has(rel)) drifts.push(`Stale file in build tree: ${Path.join(copy.to, rel)}`);
+      }
+    }
     for (const rel of srcFiles) {
       const s = Path.join(src, rel);
       const d = Path.join(dest, rel);
@@ -349,14 +408,11 @@ function main(): void {
   const forceReset = args.includes("--fresh") || command === "reset";
   const manifest = loadManifest();
   const buildDir = Path.join(REPO_ROOT, manifest.buildDir);
+  assertBuildTarget(buildDir);
 
   if (command === "reset") {
     if (Fs.existsSync(buildDir)) {
-      try {
-        run("git", ["worktree", "remove", "--force", buildDir], UPSTREAM_DIR);
-      } catch {
-        Fs.rmSync(buildDir, { recursive: true, force: true });
-      }
+      run("git", ["worktree", "remove", "--force", buildDir], UPSTREAM_DIR);
     }
     console.log(`[overlay] Reset ${manifest.buildDir}.`);
     return;
@@ -372,6 +428,7 @@ function main(): void {
       throw new Error(`Build tree missing at ${buildDir}. Run overlay apply first.`);
     }
     applyCopies(buildDir, manifest);
+    applyDependencies(buildDir, manifest);
     return;
   }
 

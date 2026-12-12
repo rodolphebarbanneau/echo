@@ -2,6 +2,46 @@
 
 All notable changes to Echo are documented in this file.
 
+## [0.1.0-alpha.6] - 2026-12-12
+
+**Before upgrading**, back up the Master and its native data, then follow the [Spaces upgrade guide](docs/space-upgrade.md). Update the Master and clients together for API 4 and SQLite schema 11. Custom widgets may require an offline migration.
+
+### Orchestration
+- Echo now starts planning new Goals by default, carries worker results and single-choice answers back to the orchestrator, retries missed deliveries and raises an Action if a Goal stalls.
+- Approval Actions can pause, resume or delete a Goal, save a preference, tighten a Space policy or request a supervised browser worker on a named machine. Sign-in and private values stay with the user.
+- Workers follow Space and native model preferences. Echo can settle its completed workers and reconcile confirmed native deletions. Native schedules support model, effort, workspace and permission controls.
+- Command checks now distinguish executable arguments from shell syntax and retain failure details. **Existing command checks need fresh approval.** Review the [upgrade guide](docs/space-upgrade.md).
+
+### Changed
+- Root brings together the full ranked Action queue, Spaces and native conversations. Collapsing the queue keeps your reading position. Deferred decisions are under Orchestrator → Actions → Snoozed.
+- Threads retain one assignment across shared Projects. Use **Move to Space…** to organize an existing thread.
+- Echo Projects are now Spaces. A Space can share native Projects with other Spaces and can exist without any Projects or active goals.
+- The global scope is now Root. Choose **Root** in the Space switcher or corner menu to return to it. The Master moves the workspace on first startup. Internal Project and thread titles now follow the Space or widget name, preserving conversation history.
+- Updated the upstream pin to T3 Code `v0.1.16` for native Thread groups. The Echo release controls the default sidebar and Send button artwork.
+- The sidebar now has a searchable Goals picker next to Projects inside a Space. Create a Space or Goal from its toolbar picker. The group headers keep their counts and collapse controls.
+- The Space picker now follows the native Project picker, including search, keyboard navigation, pinning and settings on each row.
+- Standard headers show the current workspace and open its orchestrator on click. Space settings appear at the top right. Shared Projects keep the selected Space in the thread path.
+- Restored the native settings shell and sidebar. Settings → Spaces includes appearance, uploaded images, Projects, policies, boards and lifecycle controls. Appearance controls both sidebar layouts and rows.
+- New Thread opens a destination picker with the current orchestrator first. Quiet Spaces stay visible at Root and in manual Orbit clusters.
+- Boards and Orbit share conversation controls. Orbit preserves navigation context when opening Issues and Pull Requests.
+
+### Fixed
+- An interrupted Orchestrator turn can no longer leave the Thinking indicator on indefinitely. Echo clears expired deliveries at startup and during idle periods.
+- Accepting a review or choosing manual inspection no longer starts another worker turn. Native permissions require an explicit Approve or Reject decision.
+- Space reordering accepts retried requests. Deleting a Space expires its pending proposals and keeps native worker requests available.
+- Widget approvals apply only to the reviewed code and manifest. Each placement displays data for its own configuration.
+- Projects created within the demo appear in native pickers and can be linked to Spaces. Restarting the demo preserves its workspace. Use `--fresh` for a separate sample.
+- Restored Action and Space cards with aligned hover controls. Root has dedicated Spaces and Projects controls. Space settings opens directly on a Space with a selector at the top.
+- Orbit uses the Echo breadcrumb and history arrows on Issues and Pull Requests. Action replies preserve drafts when switching between Ask first and Answer. Pending conversation requests open from a compact prompt on the Board.
+- Action approvals now require an explicit choice. Concurrent retries share the same operation, and delayed replies can no longer reopen a dismissed action.
+- Changes to a verifier invalidate its previous automated proof. Automated merges recheck the pull request head, target branch and CI status before execution.
+- Live sync recovers from malformed events and ignores responses from a previous connection. Removing a worker discards pending polls.
+- Device enrolment respects empty permission intersections. Echo keeps pairing links out of the SQLite response cache and clears previously cached links on startup.
+- Widget imports require fresh approvals for privileged capabilities. Studio detects conflicting edits, and stale refreshes can no longer replace newer widget state.
+- Echo restores the previous widget files if Git cannot commit an edit or deletion.
+- Desktop updates and website downloads check installer compatibility.
+- Service launchers use the configured Echo data directory and skip issuing pairing credentials at startup. Run the pair command to connect a device.
+
 ## [0.1.0-alpha.5] - 2026-12-12
 
 ### Added

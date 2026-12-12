@@ -1,6 +1,6 @@
 import * as Schema from "effect/Schema";
 import {
-  EchoProjectId,
+  SpaceId,
   EnvironmentId,
   GoalCheckId,
   GoalId,
@@ -20,7 +20,7 @@ export type GoalStatus = typeof GoalStatus.Type;
 
 export const Goal = Schema.Struct({
   id: GoalId,
-  echoProjectId: EchoProjectId,
+  spaceId: SpaceId,
   title: TrimmedNonEmptyString,
   dueAt: Schema.NullOr(IsoDateTime),
   closeMode: GoalCloseMode,
@@ -47,6 +47,39 @@ export const VerifierKind = Schema.Literals([
 ]);
 export type VerifierKind = typeof VerifierKind.Type;
 
+const commandTarget = {
+  kind: Schema.Literal("command"),
+  environmentId: EnvironmentId,
+  projectId: ProjectId,
+  timeoutMs: Schema.Int.check(Schema.isBetween({ minimum: 1000, maximum: 300_000 })),
+};
+
+// Arguments are opaque strings. Empty arguments and surrounding whitespace matter.
+export const CommandVerifierConfig = Schema.Union([
+  Schema.Struct({
+    ...commandTarget,
+    mode: Schema.Literal("exec"),
+    executable: TrimmedNonEmptyString.check(Schema.isPattern(/^[^\0\r\n]+$/u)),
+    args: Schema.Array(Schema.String.check(Schema.isPattern(/^[^\0]*$/u))),
+  }),
+  Schema.Struct({
+    ...commandTarget,
+    mode: Schema.Literal("shell"),
+    command: TrimmedNonEmptyString.check(Schema.isPattern(/^[^\0]+$/u)),
+  }),
+]);
+export type CommandVerifierConfig = typeof CommandVerifierConfig.Type;
+
+export const CommandVerificationResult = Schema.Struct({
+  exitCode: Schema.NullOr(Schema.Int),
+  stdout: Schema.String,
+  stderr: Schema.String,
+  cwd: Schema.NullOr(Schema.String),
+  durationMs: NonNegativeInt,
+  error: Schema.NullOr(Schema.String),
+});
+export type CommandVerificationResult = typeof CommandVerificationResult.Type;
+
 export const VerifierConfig = Schema.Union([
   Schema.Struct({
     kind: Schema.Literal("none"),
@@ -72,13 +105,7 @@ export const VerifierConfig = Schema.Union([
     projectId: ProjectId,
     relativePath: TrimmedNonEmptyString,
   }),
-  Schema.Struct({
-    kind: Schema.Literal("command"),
-    environmentId: EnvironmentId,
-    projectId: ProjectId,
-    command: TrimmedNonEmptyString,
-    timeoutMs: Schema.Int.check(Schema.isBetween({ minimum: 1000, maximum: 300_000 })),
-  }),
+  CommandVerifierConfig,
 ]);
 export type VerifierConfig = typeof VerifierConfig.Type;
 
@@ -103,6 +130,7 @@ export const GoalCheck = Schema.Struct({
   proofBy: Schema.NullOr(Schema.String),
   proofAt: Schema.NullOr(IsoDateTime),
   lastVerifiedAt: Schema.NullOr(IsoDateTime),
+  lastCommandResult: Schema.NullOr(CommandVerificationResult),
 });
 export type GoalCheck = typeof GoalCheck.Type;
 

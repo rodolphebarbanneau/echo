@@ -3,6 +3,7 @@ import * as Fs from "node:fs";
 import * as Os from "node:os";
 import * as Path from "node:path";
 import Process from "node:process";
+import { observeMaster } from "./server-process.ts";
 
 const REPO_ROOT = Path.resolve(import.meta.dirname, "..");
 const SERVER_DIR = Path.join(REPO_ROOT, ".build", "t3code", "apps", "server");
@@ -13,7 +14,7 @@ const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 interface DemoCliOptions {
   readonly port: string;
   readonly host: string;
-  readonly keep: boolean;
+  readonly fresh: boolean;
   readonly openBrowser: boolean;
   readonly smoke: boolean;
   readonly dataRoot: string;
@@ -22,15 +23,17 @@ interface DemoCliOptions {
 function parseArgs(argv: ReadonlyArray<string>): DemoCliOptions {
   let port = Process.env.ECHO_DEMO_PORT ?? "4774";
   let host = Process.env.ECHO_DEMO_HOST ?? "127.0.0.1";
-  let keep = false;
+  let fresh = false;
   let openBrowser = true;
   let smoke = false;
   let dataRoot = Process.env.ECHO_DEMO_DATA_DIR ?? Path.join(Os.homedir(), ".echo", "demo");
 
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
-    if (arg === "--keep") {
-      keep = true;
+    if (arg === "--fresh") {
+      fresh = true;
+    } else if (arg === "--keep") {
+      fresh = false;
     } else if (arg === "--no-browser") {
       openBrowser = false;
     } else if (arg === "--smoke") {
@@ -48,7 +51,7 @@ function parseArgs(argv: ReadonlyArray<string>): DemoCliOptions {
     }
   }
 
-  return { port, host, keep, openBrowser, smoke, dataRoot };
+  return { port, host, fresh, openBrowser, smoke, dataRoot: Path.resolve(dataRoot) };
 }
 
 function launchBrowserUrl(url: string): void {
@@ -150,7 +153,7 @@ async function seedDemoWorkspace(
   echoHome: string,
   sessionCookie: string,
 ): Promise<{
-  readonly projects: number;
+  readonly spaces: number;
   readonly goals: number;
   readonly actions: number;
   readonly boards: number;
@@ -161,33 +164,33 @@ async function seedDemoWorkspace(
   const isoFromNow = (hours: number) =>
     new Date(Date.now() + hours * 60 * 60 * 1000).toISOString();
 
-  // 1. Seed 6 projects: 4 active (with rich goals, checks, actions, rules) + 2 idle (shown in Orbit's Idle bead string)
-  const loftline = await rpc<{ id: string }>("echo.projects.create", {
+  // 1. Seed 6 spaces: 4 with goals, checks, actions and rules, plus 2 empty Spaces
+  const loftline = await rpc<{ id: string }>("echo.spaces.create", {
     ...mut("proj_loftline"),
     name: "Loftline",
     color: "#2dd4bf",
   });
-  const kestrel = await rpc<{ id: string }>("echo.projects.create", {
+  const kestrel = await rpc<{ id: string }>("echo.spaces.create", {
     ...mut("proj_kestrel"),
     name: "Kestrel",
     color: "#3d7bff",
   });
-  const atlas = await rpc<{ id: string }>("echo.projects.create", {
+  const atlas = await rpc<{ id: string }>("echo.spaces.create", {
     ...mut("proj_atlas"),
     name: "Atlas API",
     color: "#a855f7",
   });
-  const northstar = await rpc<{ id: string }>("echo.projects.create", {
+  const northstar = await rpc<{ id: string }>("echo.spaces.create", {
     ...mut("proj_northstar"),
     name: "Northstar",
     color: "#f97316",
   });
-  const vesper = await rpc<{ id: string }>("echo.projects.create", {
+  const vesper = await rpc<{ id: string }>("echo.spaces.create", {
     ...mut("proj_vesper"),
     name: "Vesper",
     color: "#f59e0b",
   });
-  const harbor = await rpc<{ id: string }>("echo.projects.create", {
+  const harbor = await rpc<{ id: string }>("echo.spaces.create", {
     ...mut("proj_harbor"),
     name: "Harbor Docs",
     color: "#10b981",
@@ -196,7 +199,7 @@ async function seedDemoWorkspace(
   // 2. Goals & Checks (mix of met, waiting_you via linked actions, stopped/failed, and open so rings render multi-segment arcs)
   const loftGoal1 = await rpc<{ id: string }>("echo.goals.create", {
     ...mut("g_loft1"),
-    echoProjectId: loftline.id,
+    spaceId: loftline.id,
     title: "Viewer review: every finding fixed",
     dueAt: isoFromNow(48),
     closeMode: "all_checks",
@@ -229,7 +232,7 @@ async function seedDemoWorkspace(
 
   const loftGoal2 = await rpc<{ id: string }>("echo.goals.create", {
     ...mut("g_loft2"),
-    echoProjectId: loftline.id,
+    spaceId: loftline.id,
     title: "Zero-allocation camera spring pipeline",
     dueAt: isoFromNow(96),
     closeMode: "all_checks",
@@ -255,7 +258,7 @@ async function seedDemoWorkspace(
 
   const kestrelGoal = await rpc<{ id: string }>("echo.goals.create", {
     ...mut("g_kestrel"),
-    echoProjectId: kestrel.id,
+    spaceId: kestrel.id,
     title: "Zero-downtime canary deploy pipeline",
     dueAt: isoFromNow(30),
     closeMode: "all_checks",
@@ -288,7 +291,7 @@ async function seedDemoWorkspace(
 
   const atlasGoal = await rpc<{ id: string }>("echo.goals.create", {
     ...mut("g_atlas"),
-    echoProjectId: atlas.id,
+    spaceId: atlas.id,
     title: "GraphQL v3 rate-limiting & schema cutover",
     dueAt: isoFromNow(18),
     closeMode: "all_checks",
@@ -321,7 +324,7 @@ async function seedDemoWorkspace(
 
   const northGoal = await rpc<{ id: string }>("echo.goals.create", {
     ...mut("g_north"),
-    echoProjectId: northstar.id,
+    spaceId: northstar.id,
     title: "Q4 billing webhook idempotency audit",
     dueAt: isoFromNow(72),
     closeMode: "all_checks",
@@ -345,10 +348,10 @@ async function seedDemoWorkspace(
     decider: "human",
   });
 
-  // Idle project goal (Vesper has a calm active goal with no open blockers, Harbor Docs is purely idle)
+  // Vesper has a goal with no open blockers. Harbor Docs has no active goals.
   const vesperGoal = await rpc<{ id: string }>("echo.goals.create", {
     ...mut("g_vesper"),
-    echoProjectId: vesper.id,
+    spaceId: vesper.id,
     title: "Offline SQLite sync snapshot compression",
     closeMode: "manual",
     loopEnabled: false,
@@ -360,28 +363,28 @@ async function seedDemoWorkspace(
     decider: "human",
   });
 
-  // 3. Learned Project Rules
+  // 3. Learned Space Rules
   await rpc("echo.rules.create", {
     ...mut("rule_loft1"),
-    echoProjectId: loftline.id,
+    spaceId: loftline.id,
     text: "Always run typecheck and WebGL frame benchmarks before proposing a merge",
   });
   await rpc("echo.rules.create", {
     ...mut("rule_atlas1"),
-    echoProjectId: atlas.id,
+    spaceId: atlas.id,
     text: "Keep p99 API latency under 85ms on staging soak runs",
   });
   await rpc("echo.rules.create", {
     ...mut("rule_north1"),
-    echoProjectId: northstar.id,
+    spaceId: northstar.id,
     text: "Never modify Stripe webhook signing tolerance without explicit approval",
   });
 
-  // 4. Ensure orchestrator workspaces exist so each project (and Home) has its scoped MCP token
+  // 4. Ensure orchestrator workspaces exist so each space (and Root) has its scoped MCP token
   for (const pid of [null, loftline.id, kestrel.id, atlas.id, northstar.id] as const) {
     await rpc("echo.orchestrator.ensureThread", {
-      ...mut(`orch_${pid ?? "home"}`),
-      echoProjectId: pid,
+      ...mut(`orch_${pid ?? "root"}`),
+      spaceId: pid,
     });
   }
 
@@ -390,7 +393,7 @@ async function seedDemoWorkspace(
   const atlasAuth = readMcpBearer(Path.join(echoHome, "orchestrators", atlas.id, ".mcp.json"));
   const northAuth = readMcpBearer(Path.join(echoHome, "orchestrators", northstar.id, ".mcp.json"));
 
-  // 5. Rich Actions across all 4 kinds: approval, review, multi-step input wizard, failed, snoozed, and loose Home action
+  // 5. Rich Actions across all 4 kinds: approval, review, multi-step input wizard, failed, snoozed, and loose Root action
   await mcpCall(loftAuth, "echo_create_action", {
     kind: "approval",
     checkId: loftCheck1b.id,
@@ -722,16 +725,16 @@ async function seedDemoWorkspace(
     });
   }
 
-  // 6. Extra Home Board + Extra Project Board + Custom Widget so Board Face tabs (`Overview | Board | Operations`) & Widgets Studio shine
+  // 6. Extra Root Board + Extra Space Board + Custom Widget so Board Face tabs (`Overview | Board | Operations`) & Widgets Studio shine
   const opsBoard = await rpc<{ id: string }>("echo.boards.create", {
     ...mut("board_ops"),
-    echoProjectId: null,
+    spaceId: null,
     slug: "operations",
     title: "Operations",
   });
   await rpc("echo.boards.create", {
     ...mut("board_loft_rel"),
-    echoProjectId: loftline.id,
+    spaceId: loftline.id,
     slug: "releases",
     title: "Releases",
   });
@@ -740,7 +743,7 @@ async function seedDemoWorkspace(
     ...mut("widget_rel"),
     slug: "release-readiness",
     title: "Release readiness",
-    description: "Live summary of release gates across active Echo projects.",
+    description: "Live summary of release gates across active Spaces.",
     template: "status",
     defaultSize: "l",
   });
@@ -766,12 +769,18 @@ async function seedDemoWorkspace(
   void harbor;
 
   return {
-    projects: 6,
+    spaces: 6,
     goals: 6,
     actions: 12,
     boards: 2,
     widgets: 1,
   };
+}
+
+export function prepareDemoRoot(directory: string, fresh: boolean): string {
+  // Native projects live in this directory and can contain user work. Never clear it on startup.
+  Fs.mkdirSync(directory, { recursive: true });
+  return fresh ? Fs.mkdtempSync(Path.join(directory, "fresh-")) : directory;
 }
 
 async function main(): Promise<void> {
@@ -784,29 +793,27 @@ async function main(): Promise<void> {
     Process.exit(1);
   }
 
-  if (!opts.keep && Fs.existsSync(opts.dataRoot)) {
-    Fs.rmSync(opts.dataRoot, { recursive: true, force: true });
-  }
-  const t3BaseDir = Path.join(opts.dataRoot, "t3");
-  const echoHome = Path.join(opts.dataRoot, "echo");
+  const dataRoot = prepareDemoRoot(opts.dataRoot, opts.fresh);
+  const t3BaseDir = Path.join(dataRoot, "t3");
+  const echoHome = Path.join(dataRoot, "echo");
   Fs.mkdirSync(t3BaseDir, { recursive: true });
   Fs.mkdirSync(echoHome, { recursive: true });
 
   const baseUrl = `http://${opts.host}:${opts.port}`;
-  let startupToken: string | null = null;
-  let startupLogs = "";
 
   console.log(`[demo] Starting isolated Echo Master on ${baseUrl}...`);
-  console.log(`[demo] Isolated data dir: ${opts.dataRoot} (leaves ~/.t3/userdata and ~/.echo/local untouched)`);
+  console.log(`[demo] Isolated data dir: ${dataRoot} (leaves ~/.t3/userdata and ~/.echo/local untouched)`);
 
   const child: ChildProcess = spawn(
     Process.execPath,
     [SERVER_BIN, "--host", opts.host, "--port", opts.port, "--base-dir", t3BaseDir, "--no-browser"],
     {
-      cwd: opts.dataRoot,
+      cwd: dataRoot,
       env: {
         ...Process.env,
         ECHO_HOME: echoHome,
+        // The launcher cwd is a data directory, never a project to index.
+        T3CODE_AUTO_BOOTSTRAP_PROJECT_FROM_CWD: "false",
         T3CODE_NO_BROWSER: "1",
       },
       stdio: ["ignore", "pipe", "pipe"],
@@ -820,6 +827,7 @@ async function main(): Promise<void> {
       // ignore
     }
   };
+  Process.once("exit", shutdown);
   Process.on("SIGINT", () => {
     shutdown();
     Process.exit(0);
@@ -829,31 +837,7 @@ async function main(): Promise<void> {
     Process.exit(0);
   });
 
-  const onChunk = (chunk: Buffer) => {
-    const text = chunk.toString("utf8");
-    startupLogs += text;
-    const match = /(?:#token=|token=)([A-Za-z0-9._-]{8,})/.exec(text);
-    if (match?.[1] && !startupToken) {
-      startupToken = match[1];
-    }
-  };
-  child.stdout?.on("data", onChunk);
-  child.stderr?.on("data", onChunk);
-
-  const deadline = Date.now() + 30_000;
-  while (Date.now() < deadline && !startupToken) {
-    if (child.exitCode !== null) {
-      console.error(`[demo] Echo Master exited early (code ${child.exitCode}).\n${startupLogs}`);
-      Process.exit(1);
-    }
-    await sleep(200);
-  }
-
-  if (!startupToken) {
-    shutdown();
-    console.error(`[demo] Timed out waiting for Echo Master pairing token.\n${startupLogs}`);
-    Process.exit(1);
-  }
+  const startupToken = await observeMaster(child).waitForPairing();
 
   // Exchange startup credential for a server session cookie so we can seed via live RPCs
   const sessionRes = await fetch(`${baseUrl}/api/auth/browser-session`, {
@@ -869,16 +853,16 @@ async function main(): Promise<void> {
   const setCookies = sessionRes.headers.getSetCookie();
   const sessionCookie = setCookies.map((c) => c.split(";", 1)[0]!).join("; ");
 
-  const alreadySeededFlag = Path.join(opts.dataRoot, ".demo-seeded");
-  if (!opts.keep || !Fs.existsSync(alreadySeededFlag)) {
-    console.log("[demo] Seeding realistic review dataset (projects, goals, checks, actions, boards, widget)...");
+  const alreadySeededFlag = Path.join(dataRoot, ".demo-seeded");
+  if (!Fs.existsSync(alreadySeededFlag)) {
+    console.log("[demo] Seeding realistic review dataset (spaces, goals, checks, actions, boards, widget)...");
     const summary = await seedDemoWorkspace(baseUrl, echoHome, sessionCookie);
     Fs.writeFileSync(alreadySeededFlag, new Date().toISOString(), "utf8");
     console.log(
-      `[demo] Seeded ${summary.projects} projects (4 active + 2 idle), ${summary.goals} goals, ${summary.actions} actions (approval/review/wizard/failed/snoozed), ${summary.boards} extra boards, and ${summary.widgets} custom widget.`,
+      `[demo] Seeded ${summary.spaces} spaces (4 with work + 2 empty), ${summary.goals} goals, ${summary.actions} actions (approval/review/wizard/failed/snoozed), ${summary.boards} extra boards, and ${summary.widgets} custom widget.`,
     );
   } else {
-    console.log("[demo] Keeping existing demo data (--keep).");
+    console.log("[demo] Using the existing demo. Pass --fresh to create a separate sample workspace.");
   }
 
   // Mint a fresh full-scope one-click pairing link for the user's browser
@@ -904,10 +888,10 @@ async function main(): Promise<void> {
   console.log("========================================================================");
   console.log(`  One-click auto-pair URL : ${browserLaunchUrl}`);
   console.log(`  Overview (Orbit) view   : ${baseUrl}/echo/orbit  (or press V anywhere)`);
-  console.log(`  Dashboard Home Board    : ${baseUrl}/echo`);
+  console.log(`  Dashboard Root Board    : ${baseUrl}/echo`);
   console.log("------------------------------------------------------------------------");
   console.log("  Shortcuts: V = Overview/Dashboard · W = Board face · C = Orchestrator");
-  console.log("             Drag a project onto another to cluster · F = Fullscreen");
+  console.log("             Drag a space onto another to cluster · F = Fullscreen");
   console.log("  Press Ctrl+C to stop the demo server.");
   console.log("========================================================================");
   console.log("");
@@ -920,12 +904,12 @@ async function main(): Promise<void> {
     });
     const snapJson = (await snapRes.json()) as {
       ok?: boolean;
-      result?: { projects?: unknown[]; goals?: unknown[]; actions?: unknown[] };
+      result?: { spaces?: unknown[]; goals?: unknown[]; actions?: unknown[] };
     };
-    const pCount = snapJson.result?.projects?.length ?? 0;
+    const pCount = snapJson.result?.spaces?.length ?? 0;
     const gCount = snapJson.result?.goals?.length ?? 0;
     const aCount = snapJson.result?.actions?.length ?? 0;
-    console.log(`[demo] Smoke verification OK: snapshot has ${pCount} projects, ${gCount} goals, ${aCount} actions.`);
+    console.log(`[demo] Smoke verification OK: snapshot has ${pCount} spaces, ${gCount} goals, ${aCount} actions.`);
     shutdown();
     await sleep(300);
     if (pCount < 6 || gCount < 6 || aCount < 7) {
@@ -941,4 +925,6 @@ async function main(): Promise<void> {
   child.on("exit", (code) => Process.exit(code ?? 0));
 }
 
-await main();
+if (Process.argv[1] && Path.resolve(Process.argv[1]) === import.meta.filename) {
+  await main();
+}

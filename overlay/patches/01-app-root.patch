@@ -6,20 +6,33 @@ diff --git a/apps/web/src/AppRoot.tsx b/apps/web/src/AppRoot.tsx
  import { AppAtomRegistryProvider } from "./rpc/atomRegistry";
  import type { AppRouter } from "./router";
 +import { EchoProvider } from "./echo/EchoProvider";
- 
+
  // Keep webviews outside the router but inside its atom registry so route changes preserve them.
  export function AppRoot({ router }: { readonly router: AppRouter }) {
    return (
      <I18nProvider>
        <AppAtomRegistryProvider>
 -        <RouterProvider router={router} />
--        <ElectronBrowserHost />
--        <QuitHoldOverlay />
 +        <EchoProvider>
 +          <RouterProvider router={router} />
-+          <ElectronBrowserHost />
-+          <QuitHoldOverlay />
 +        </EchoProvider>
+         <ElectronBrowserHost />
+         <QuitHoldOverlay />
        </AppAtomRegistryProvider>
      </I18nProvider>
    );
+diff --git a/apps/web/src/appInit.tsx b/apps/web/src/appInit.tsx
+--- a/apps/web/src/appInit.tsx
++++ b/apps/web/src/appInit.tsx
+@@ -6,4 +6,5 @@
+ import type { ScopedThreadRef } from "@t3tools/contracts";
+ import type { ClientSettings } from "@t3tools/contracts/settings";
++import { upgradeStartupLocation } from "./echo/routes/upgradeLocation";
+ import { createBrowserHistory, createHashHistory } from "@tanstack/react-router";
+ import * as Schema from "effect/Schema";
+@@ -281,4 +282,5 @@
+   // Ahead of the history: the provider auth code must leave the address before anything reads it.
+   startProviderAuthDelivery();
++  upgradeStartupLocation(isElectron);
+
+   // Electron loads the app from a file-backed shell, so hash history avoids path resolution issues.

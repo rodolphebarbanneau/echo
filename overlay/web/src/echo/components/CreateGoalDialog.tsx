@@ -1,12 +1,13 @@
 import {
   ECHO_RPC_METHODS,
-  type EchoProjectId,
+  type SpaceId,
   type Goal,
   type GoalCloseMode,
 } from "@echo/contracts";
 import { useNavigate } from "@tanstack/react-router";
 import { useId, useState, type FormEvent } from "react";
 import { useEcho } from "../EchoProvider";
+import { GoalDueDatePicker } from "../goals/GoalDueDatePicker";
 import {
   Button,
   Dialog,
@@ -30,12 +31,12 @@ import {
  * Dialog to create a new Goal (with optional starter checks, due date, close mode, and loop).
  */
 export function CreateGoalDialog({
-  echoProjectId,
+  spaceId,
   open,
   onOpenChange,
   onCreated,
 }: {
-  readonly echoProjectId: EchoProjectId;
+  readonly spaceId: SpaceId;
   readonly open: boolean;
   readonly onOpenChange: (open: boolean) => void;
   readonly onCreated?: (goal: Goal) => void;
@@ -46,15 +47,15 @@ export function CreateGoalDialog({
   const { mutate } = useEcho();
 
   const [title, setTitle] = useState("");
-  const [dueDate, setDueDate] = useState("");
+  const [dueDate, setDueDate] = useState<Goal["dueAt"]>(null);
   const [closeMode, setCloseMode] = useState<GoalCloseMode>("all_checks");
-  const [loopEnabled, setLoopEnabled] = useState(false);
+  const [loopEnabled, setLoopEnabled] = useState(true);
   const [starterChecks, setStarterChecks] = useState("");
   const [submitting, setSubmitting] = useState(false);
 
   const resetFields = () => {
     setTitle("");
-    setDueDate("");
+    setDueDate(null);
     setCloseMode("all_checks");
     setLoopEnabled(false);
     setStarterChecks("");
@@ -75,11 +76,11 @@ export function CreateGoalDialog({
     let created: Goal;
     try {
       created = await mutate<Goal>(ECHO_RPC_METHODS.goalsCreate, {
-        echoProjectId,
+        spaceId,
         title: trimmed,
         closeMode,
         loopEnabled,
-        ...(dueDate ? { dueAt: new Date(`${dueDate}T17:00:00`).toISOString() } : {}),
+        ...(dueDate ? { dueAt: dueDate } : {}),
       });
     } catch (err) {
       toastManager.add({
@@ -129,8 +130,8 @@ export function CreateGoalDialog({
       onCreated(created);
     } else {
       void navigate({
-        to: "/echo/projects/$projectId/goals/$goalId",
-        params: { projectId: echoProjectId, goalId: created.id },
+        to: "/echo/spaces/$spaceId/goals/$goalId",
+        params: { spaceId: spaceId, goalId: created.id },
       });
     }
   };
@@ -196,12 +197,12 @@ export function CreateGoalDialog({
 
             <div className="flex flex-col gap-1.5">
               <Label htmlFor="echo-new-goal-due">Due date (optional)</Label>
-              <Input
+              <GoalDueDatePicker
                 id="echo-new-goal-due"
-                type="date"
+                variant="field"
                 value={dueDate}
-                onChange={(e) => setDueDate(e.target.value)}
-                className="w-full sm:w-52"
+                onChange={setDueDate}
+                disabled={submitting}
               />
             </div>
 

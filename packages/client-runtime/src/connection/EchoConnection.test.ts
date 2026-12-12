@@ -1,23 +1,28 @@
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
+import { ECHO_API_VERSION } from "@echo/contracts";
 import type {
   EchoHello,
-  EchoProjectId,
+  SpaceId,
   EchoSnapshot,
   EchoSyncEvent,
   EnvironmentId,
   IsoDateTime,
   ThreadId,
 } from "@echo/contracts";
-import {
-  EchoConnection,
-  createHttpEchoTransport,
-  type EchoTransport,
-} from "./EchoConnection.ts";
+import { EchoConnection, createHttpEchoTransport, type EchoTransport } from "./EchoConnection.ts";
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
 
 function makeHello(revision = 0): EchoHello {
   return {
     serverVersion: "0.1.0",
-    apiVersion: 1,
+    apiVersion: ECHO_API_VERSION,
     capabilities: ["actions.inbox", "boards.core", "widgets.custom"],
     masterEnvironmentId: "env_master" as EnvironmentId,
     revision,
@@ -26,12 +31,12 @@ function makeHello(revision = 0): EchoHello {
 
 function makeSnapshot(
   revision = 0,
-  homeOrchestratorThreadId: ThreadId | null = null,
+  rootOrchestratorThreadId: ThreadId | null = null,
 ): EchoSnapshot {
   return {
     revision,
-    homeOrchestratorThreadId,
-    projects: [],
+    rootOrchestratorThreadId,
+    spaces: [],
     members: [],
     policies: [],
     rules: [],
@@ -44,6 +49,7 @@ function makeSnapshot(
     environments: [],
     devices: [],
     deviceGrants: [],
+    threadAssignments: [],
     managedThreads: [],
     boards: [],
     boardWidgets: [],
@@ -60,6 +66,124 @@ afterEach(() => {
 });
 
 describe("EchoConnection lifecycle, /pair 401 retry & SSE transport", () => {
+  it("stops before snapshot or stream on an incompatible server API", async () => {
+    const calls: string[] = [];
+    const subscribe = vi.fn(() => () => {});
+    const conn = new EchoConnection({
+      async call<TResult>(method: string) {
+        calls.push(method);
+        return { ...makeHello(1), apiVersion: ECHO_API_VERSION - 1 } as TResult;
+      },
+      subscribe,
+    });
+    await conn.start();
+    expect(calls).toEqual(["echo.hello"]);
+    expect(subscribe).not.toHaveBeenCalled();
+    expect(conn.getState()).toMatchObject({
+      status: "unavailable",
+      hydrated: false,
+      error: expect.stringContaining("Incompatible server API"),
+    });
+    conn.stop();
+  });
+
+  it("isolates pending requests and stream callbacks across stop and restart", async () => {
+    const first = deferred<EchoHello>();
+    let attempts = 0;
+    const streams: Array<(event: EchoSyncEvent) => void> = [];
+    const conn = new EchoConnection({
+      async call<TResult>(method: string) {
+        if (method === "echo.hello") {
+          attempts += 1;
+          return (attempts === 1 ? await first.promise : makeHello(attempts)) as TResult;
+        }
+        return makeSnapshot(attempts) as TResult;
+      },
+      subscribe(_since, emit) {
+        streams.push(emit);
+        return () => {};
+      },
+    });
+    const pending = conn.start();
+    conn.stop();
+    const restarted = conn.start();
+    first.resolve(makeHello(1));
+    await Promise.all([pending, restarted]);
+    await conn.start();
+    expect(conn.getState().hello?.revision).toBe(2);
+    expect(streams).toHaveLength(1);
+    conn.stop();
+    await conn.start();
+    streams[0]?.({ type: "snapshot", snapshot: makeSnapshot(99) });
+    expect(conn.getState().revision).toBe(3);
+    conn.stop();
+  });
+
+  it("applies manual snapshots to the live state without rolling back newer events", async () => {
+    const pending = deferred<EchoSnapshot>();
+    let calls = 0;
+    const streams: Array<(event: EchoSyncEvent) => void> = [];
+    const conn = new EchoConnection({
+      async call<TResult>(method: string) {
+        if (method === "echo.hello") return makeHello(1) as TResult;
+        calls += 1;
+        if (calls === 2) return (await pending.promise) as TResult;
+        return makeSnapshot(calls, "manual" as ThreadId) as TResult;
+      },
+      subscribe(_since, emit) {
+        streams.push(emit);
+        return () => {};
+      },
+    });
+    await conn.start();
+    const refresh = conn.refreshSnapshot();
+    streams[0]?.({ type: "delta", revision: 2, changes: [] });
+    pending.resolve(makeSnapshot(1));
+    await refresh;
+    expect(conn.getState().revision).toBe(2);
+    await conn.refreshSnapshot();
+    streams[0]?.({ type: "delta", revision: 4, changes: [] });
+    expect(conn.getState().rootOrchestratorThreadId).toBe("manual");
+    conn.stop();
+  });
+
+  it("resyncs after malformed SSE and discards later frames from the broken stream", async () => {
+    vi.useFakeTimers();
+    const delta = JSON.stringify({ type: "delta", revision: 7, changes: [] });
+    const fetch = vi.fn(
+      async (_url: string) =>
+        new Response(`data: {"type":"delta","revision":6}\n\ndata: ${delta}\n\n`, {
+          headers: { "content-type": "text/event-stream" },
+        }),
+    );
+    vi.stubGlobal("fetch", fetch);
+    const events = vi.fn();
+    const errors = vi.fn();
+    const transport = createHttpEchoTransport({ credentials: "omit" });
+    const unsubscribe = transport.subscribe(5, events, errors);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(events).not.toHaveBeenCalled();
+    expect(errors).toHaveBeenCalledOnce();
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(fetch.mock.calls.map(([url]) => url)).toEqual([
+      "/api/echo/events?since=5",
+      "/api/echo/events",
+    ]);
+    unsubscribe();
+  });
+
+  it("reports an Echo resource 404 separately from a missing Master endpoint", async () => {
+    vi.stubGlobal("fetch", async () =>
+      Response.json(
+        { ok: false, error: { code: "not_found", reason: "Goal not found." } },
+        { status: 404 },
+      ),
+    );
+    await expect(createHttpEchoTransport().call("echo.goals.update", {})).rejects.toThrow(
+      "Goal not found.",
+    );
+  });
+
   it("recovers from 401 on start() via bounded backoff (1s, 2s, 4s, capped 5s) and transitions to connected", async () => {
     vi.useFakeTimers();
 
@@ -78,7 +202,7 @@ describe("EchoConnection lifecycle, /pair 401 retry & SSE transport", () => {
           return makeHello(0) as TResult;
         }
         if (method === "echo.sync.snapshot") {
-          return makeSnapshot(0, "thr_home_1" as ThreadId) as TResult;
+          return makeSnapshot(0, "thr_root_1" as ThreadId) as TResult;
         }
         throw new Error(`Unexpected method: ${method}`);
       },
@@ -125,7 +249,7 @@ describe("EchoConnection lifecycle, /pair 401 retry & SSE transport", () => {
     expect(helloCalls).toBe(5);
     expect(conn.getState().status).toBe("connected");
     expect(conn.getState().error).toBeNull();
-    expect(conn.getState().homeOrchestratorThreadId).toBe("thr_home_1");
+    expect(conn.getState().rootOrchestratorThreadId).toBe("thr_root_1");
     expect(subscribedSince).toBe(0);
 
     // Incoming SSE delta applies cleanly
@@ -134,12 +258,17 @@ describe("EchoConnection lifecycle, /pair 401 retry & SSE transport", () => {
       revision: 1,
       changes: [
         {
-          kind: "project",
+          kind: "space",
           value: {
-            id: "proj_1" as EchoProjectId,
+            id: "proj_1" as SpaceId,
             name: "Alpha",
             color: "#3b82f6",
             status: "active",
+            description: "",
+            pinned: false,
+            position: 0,
+            icon: null,
+            updatedAt: "2026-01-01T00:00:00.000Z" as IsoDateTime,
             orchestratorThreadId: null,
             createdAt: "2026-01-01T00:00:00.000Z" as IsoDateTime,
           },
@@ -147,7 +276,7 @@ describe("EchoConnection lifecycle, /pair 401 retry & SSE transport", () => {
       ],
     });
     expect(conn.getState().revision).toBe(1);
-    expect(conn.getState().projects.size).toBe(1);
+    expect(conn.getState().spaces.size).toBe(1);
 
     conn.stop();
     expect(unsubscribeSpy).toHaveBeenCalledTimes(1);
@@ -324,7 +453,7 @@ describe("EchoConnection lifecycle, /pair 401 retry & SSE transport", () => {
       data: JSON.stringify({
         type: "delta",
         revision: 3,
-        changes: [{ kind: "home_orchestrator_thread", threadId: "thr_home_9" }],
+        changes: [{ kind: "root_orchestrator_thread", threadId: "thr_root_9" }],
       }),
     });
     expect(received.length).toBe(1);
@@ -396,7 +525,7 @@ describe("EchoConnection lifecycle, /pair 401 retry & SSE transport", () => {
     sink.emitEvent?.({
       type: "delta",
       revision: 2,
-      changes: [{ kind: "home_orchestrator_thread", threadId: "thr_recovered" as ThreadId }],
+      changes: [{ kind: "root_orchestrator_thread", threadId: "thr_recovered" as ThreadId }],
     });
     expect(conn.getState().error).toBeNull();
     expect(conn.getState().revision).toBe(2);
@@ -420,7 +549,7 @@ describe("EchoConnection lifecycle, /pair 401 retry & SSE transport", () => {
             `data: ${JSON.stringify({
               type: "delta",
               revision: 4,
-              changes: [{ kind: "home_orchestrator_thread", threadId: "thr_desktop_4" }],
+              changes: [{ kind: "root_orchestrator_thread", threadId: "thr_desktop_4" }],
             })}\n\n`,
           ),
         );
@@ -529,16 +658,12 @@ describe("EchoConnection lifecycle, /pair 401 retry & SSE transport", () => {
 
     const hello = await vpsTransport.call<EchoHello>("echo.hello", {});
     expect(hello.revision).toBe(9);
-    expect(authContexts).toEqual([
-      { method: "POST", url: "https://vps.ts.net/api/echo/rpc" },
-    ]);
+    expect(authContexts).toEqual([{ method: "POST", url: "https://vps.ts.net/api/echo/rpc" }]);
 
     const workerTransport = createHttpEchoTransport({
       getBaseUrl: () => "https://worker.ts.net",
       credentials: "omit",
     });
-    await expect(workerTransport.call<EchoHello>("echo.hello", {})).rejects.toThrow(
-      /Worker mode/i,
-    );
+    await expect(workerTransport.call<EchoHello>("echo.hello", {})).rejects.toThrow(/Worker mode/i);
   });
 });

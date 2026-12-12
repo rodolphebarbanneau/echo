@@ -1,7 +1,14 @@
+import { rootScopeMigration } from "./rootScopeMigration.ts";
+import { commandVerificationMigration } from "./commandVerificationMigration.ts";
+import { workerModelMigration } from "./workerModelMigration.ts";
+import type { DatabaseSync } from "node:sqlite";
+import { migrateSpaceDocuments } from "./spaceMigration.ts";
+
 export interface EchoMigration {
   readonly version: number;
   readonly name: string;
   readonly sql: string;
+  readonly migrateDocuments?: (db: DatabaseSync) => void;
 }
 
 export const ECHO_MIGRATIONS: ReadonlyArray<EchoMigration> = [
@@ -318,6 +325,149 @@ export const ECHO_MIGRATIONS: ReadonlyArray<EchoMigration> = [
     sql: `
       ALTER TABLE action ADD COLUMN side_chat_thread_id TEXT;
       ALTER TABLE action ADD COLUMN ask_history_json TEXT NOT NULL DEFAULT '[]';
+    `,
+  },
+  {
+    version: 5,
+    name: "005_spaces",
+    sql: `
+      ALTER TABLE echo_project RENAME TO space;
+      ALTER TABLE project_member RENAME TO space_project;
+      ALTER TABLE project_policy RENAME TO space_policy;
+      ALTER TABLE space_project RENAME COLUMN echo_project_id TO space_id;
+      ALTER TABLE space_project RENAME COLUMN t3_project_id TO project_id;
+      ALTER TABLE space_policy RENAME COLUMN echo_project_id TO space_id;
+      ALTER TABLE learned_rule RENAME COLUMN echo_project_id TO space_id;
+      ALTER TABLE goal RENAME COLUMN echo_project_id TO space_id;
+      ALTER TABLE action RENAME COLUMN echo_project_id TO space_id;
+      ALTER TABLE wake RENAME COLUMN echo_project_id TO space_id;
+      ALTER TABLE managed_thread RENAME COLUMN echo_project_id TO space_id;
+      ALTER TABLE board RENAME COLUMN echo_project_id TO space_id;
+      DROP INDEX idx_goal_project;
+      CREATE INDEX idx_goal_space ON goal(space_id);
+      CREATE INDEX idx_space_project_native ON space_project(environment_id, project_id);
+      -- Retain original authority for a pending effect across membership changes and restarts.
+      ALTER TABLE effect_row ADD COLUMN space_id TEXT;
+      UPDATE effect_row
+        SET space_id = coalesce(
+          (SELECT space_id FROM action WHERE action.id = effect_row.action_id),
+          (SELECT space_id FROM wake WHERE wake.id = effect_row.wake_id)
+        );
+      UPDATE action SET dedupe_key = 'effect:' || space_id || ':' || payload_digest
+        WHERE source = 'orchestrator' AND space_id IS NOT NULL AND dedupe_key = 'effect:' || payload_digest;
+      ALTER TABLE space ADD COLUMN description TEXT NOT NULL DEFAULT '';
+      ALTER TABLE space ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE space ADD COLUMN position INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE space ADD COLUMN icon_json TEXT;
+      ALTER TABLE space ADD COLUMN updated_at TEXT NOT NULL DEFAULT '';
+      WITH ordered AS (
+        SELECT id, ROW_NUMBER() OVER (ORDER BY created_at, rowid) - 1 AS position FROM space
+      )
+      UPDATE space SET position = ordered.position, updated_at = created_at
+      FROM ordered WHERE space.id = ordered.id;
+      CREATE TABLE space_image (
+        space_id TEXT PRIMARY KEY REFERENCES space(id) ON DELETE CASCADE,
+        digest TEXT NOT NULL,
+        png BLOB NOT NULL
+      );
+
+      -- Keep widget IDs stable so existing placements and configuration survive.
+      UPDATE widget SET slug = 'by_space' WHERE kind = 'builtin' AND slug = 'by_project';
+      UPDATE activity SET subject_type = 'space' WHERE subject_type = 'project';
+      UPDATE activity SET verb = 'space.' || substr(verb, 9) WHERE verb GLOB 'project.*';
+
+      -- Never replay a v1 response into a v2 client. Keep idempotency receipts for retries.
+      UPDATE client_mutation SET
+        mutation_id = replace(mutation_id, char(31) || 'echo.projects.', char(31) || 'echo.spaces.'),
+        method = replace(method, 'echo.projects.', 'echo.spaces.'),
+        response_json = 'null';
+      UPDATE schema_meta SET value = CAST(value AS INTEGER) + 1 WHERE key = 'revision';
+    `,
+    migrateDocuments: migrateSpaceDocuments,
+  },
+  commandVerificationMigration,
+  workerModelMigration,
+  {
+    version: 8,
+    name: "008_pending_wakes",
+    sql: `
+      ALTER TABLE action ADD COLUMN proposal_json TEXT;
+      CREATE TABLE pending_wake (
+        id TEXT PRIMARY KEY,
+        space_id TEXT NOT NULL REFERENCES space(id) ON DELETE CASCADE,
+        reason TEXT NOT NULL,
+        events_json TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX fleet_worker_results ON fleet_event(environment_id,thread_id) WHERE type='run_settled';
+      CREATE INDEX pending_wake_space ON pending_wake(space_id, created_at);
+    `,
+  },
+  rootScopeMigration,
+  {
+    version: 10,
+    name: "010_widget_appearance",
+    sql: "ALTER TABLE widget ADD COLUMN appearance_json TEXT;",
+  },
+  {
+    version: 11,
+    name: "011_thread_assignment",
+    sql: `
+      CREATE TABLE thread_assignment (
+        environment_id TEXT NOT NULL,
+        thread_id TEXT NOT NULL,
+        space_id TEXT REFERENCES space(id) ON DELETE SET NULL,
+        source TEXT NOT NULL CHECK (source IN ('migration','discovery','bind','move','worker')),
+        revision INTEGER NOT NULL,
+        PRIMARY KEY (environment_id, thread_id)
+      ) WITHOUT ROWID;
+      CREATE INDEX idx_thread_assignment_space ON thread_assignment(space_id);
+      -- Reject a delayed approval even if a thread has moved away and back.
+      ALTER TABLE action ADD COLUMN created_revision INTEGER NOT NULL DEFAULT 0;
+      -- Scope historical receipts with the same tuple encoding as new observations.
+      -- Use the stored IDs rather than splitting them on a character they can contain.
+      UPDATE fleet_event SET dedupe_key =
+        type || ':' || json_array(environment_id, thread_id) ||
+        substr(dedupe_key, length(type || ':' || environment_id || ':' || thread_id) + 1)
+      WHERE thread_id IS NOT NULL AND instr(dedupe_key, type || ':' || environment_id || ':' || thread_id || ':') = 1;
+      UPDATE action SET dedupe_key =
+        substr(dedupe_key, 1, instr(dedupe_key, ':')) || json_array(environment_id, thread_id) ||
+        substr(dedupe_key, instr(dedupe_key, ':') + length(environment_id || ':' || thread_id) + 1)
+      WHERE substr(dedupe_key, 1, instr(dedupe_key, ':')) IN ('t3_request:', 't3_workflow:', 'failed:', 'review:')
+        AND instr(substr(dedupe_key, instr(dedupe_key, ':') + 1), environment_id || ':' || thread_id || ':') = 1;
+      UPDATE schema_meta SET value = CAST(value AS INTEGER) + 1 WHERE key = 'revision';
+      -- Management was the only explicit assignment in v10. Even NULL is a known choice.
+      INSERT INTO thread_assignment
+        SELECT environment_id, thread_id, space_id, 'migration',
+          (SELECT value FROM schema_meta WHERE key = 'revision')
+        FROM managed_thread;
+      -- A confirmed work link is stronger than a Project association. Conflicting
+      -- work owners stay outside Spaces. Proof is never a steering relationship.
+      INSERT OR IGNORE INTO thread_assignment
+        SELECT l.environment_id, l.thread_id,
+          CASE WHEN COUNT(DISTINCT g.space_id) = 1 THEN MIN(g.space_id) END,
+          'migration', (SELECT value FROM schema_meta WHERE key = 'revision')
+        FROM thread_link l
+        JOIN goal_check c ON c.id = l.check_id JOIN goal g ON g.id = c.goal_id
+        WHERE l.role = 'works_for' AND l.status = 'linked'
+        GROUP BY l.environment_id, l.thread_id;
+
+      -- Native data is not in this database. Before any new membership changes,
+      -- preserve the eligible defaults for old threads on machines still offline.
+      CREATE TABLE thread_assignment_baseline (
+        environment_id TEXT NOT NULL,
+        project_id TEXT NOT NULL,
+        space_id TEXT REFERENCES space(id) ON DELETE SET NULL,
+        PRIMARY KEY (environment_id, project_id)
+      ) WITHOUT ROWID;
+      INSERT INTO thread_assignment_baseline
+        SELECT p.environment_id, p.project_id,
+          CASE WHEN COUNT(*) = 1 THEN MIN(p.space_id) END
+        FROM space_project p JOIN space s ON s.id = p.space_id AND s.status = 'active'
+        GROUP BY p.environment_id, p.project_id;
+      INSERT INTO schema_meta (key, value)
+        SELECT 'thread_assignment_cutover', strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+        FROM schema_meta WHERE key = 'revision';
     `,
   },
 ];

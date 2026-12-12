@@ -1,3 +1,6 @@
+import { threadRouteState } from "../sidebar/threadRouteState";
+import { useEffectiveSpaceId } from "../sidebar/useEffectiveSpaceId";
+import { useOpenAction } from "../actions/useActionOrigin";
 import type { WidgetNavAction, WidgetUiNode } from "@echo/contracts";
 import { useNavigate } from "@tanstack/react-router";
 import { AlertTriangleIcon, RefreshCwIcon } from "lucide-react";
@@ -110,6 +113,8 @@ export function WidgetBlockRenderer({
   readonly node: WidgetUiNode;
   readonly onRefresh?: (() => void) | undefined;
 }) {
+  const openAction = useOpenAction();
+  const originSpaceId = useEffectiveSpaceId();
   const navigate = useNavigate();
 
   const handleNav = (action: WidgetNavAction) => {
@@ -117,6 +122,7 @@ export function WidgetBlockRenderer({
       case "open_thread":
         void navigate({
           to: "/$environmentId/$threadId",
+          state: threadRouteState(originSpaceId),
           params: {
             environmentId: action.threadRef.environmentId,
             threadId: action.threadRef.threadId,
@@ -124,15 +130,12 @@ export function WidgetBlockRenderer({
         });
         break;
       case "open_action":
-        void navigate({
-          to: "/echo/actions/$actionId",
-          params: { actionId: action.actionId },
-        });
+        openAction(action.actionId, { spaceId: originSpaceId });
         break;
       case "open_goal":
         void navigate({
-          to: "/echo/projects/$projectId/goals/$goalId",
-          params: { projectId: action.echoProjectId, goalId: action.goalId },
+          to: "/echo/spaces/$spaceId/goals/$goalId",
+          params: { spaceId: action.spaceId, goalId: action.goalId },
         });
         break;
       case "open_url": {
@@ -171,9 +174,7 @@ function RenderNode({
         <div
           className={cn(
             "flex min-w-0",
-            node.direction === "horizontal"
-              ? "flex-row flex-wrap items-start"
-              : "flex-col",
+            node.direction === "horizontal" ? "flex-row flex-wrap items-start" : "flex-col",
             node.direction === "horizontal"
               ? node.gap === "md"
                 ? "gap-x-6 gap-y-3"
@@ -216,9 +217,7 @@ function RenderNode({
         </Alert>
       );
     case "empty":
-      return (
-        <p className="py-3 text-xs text-muted-foreground">{node.message}</p>
-      );
+      return <p className="py-3 text-xs text-muted-foreground">{node.message}</p>;
     case "button":
       return (
         <Button

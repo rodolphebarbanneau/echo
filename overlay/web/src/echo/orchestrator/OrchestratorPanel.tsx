@@ -1,42 +1,36 @@
-import {
-  selectActionsForThread,
-  selectOpenActions,
-} from "@echo/client-runtime/state/actions";
+import { useOrderedActions } from "../sidebar/useSidebarOutline";
+import { ComposerHost } from "./composerHost";
+import { ConversationToggle } from "./ConversationToggle";
+import { appendDraft, pendingConversationRequest } from "./threadSession";
+import { useOrchestratorSession } from "./useOrchestratorSession";
+import { selectActionsForThread, selectOpenActions } from "@echo/client-runtime/state/actions";
 import {
   ECHO_RPC_METHODS,
-  type EchoProjectId,
+  type SpaceId,
   type EnvironmentId,
   type ScopedThreadRef,
   type ThreadId,
 } from "@echo/contracts";
 import { useNavigate } from "@tanstack/react-router";
-import {
-  AlertCircleIcon,
-  BrainIcon,
-  InboxIcon,
-  RefreshCwIcon,
-} from "lucide-react";
+import { AlertCircleIcon, BrainIcon, InboxIcon, RefreshCwIcon } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { useEcho } from "../EchoProvider";
 import { ThreadActionsSurface } from "../actions/ActionsSurface";
-import { EchoMark } from "../components/EchoBrand";
+import { WorkspaceLoadingIndicator } from "../components/WorkspaceLoadingIndicator";
 import { EchoCornerMenu } from "../components/EchoCornerMenu";
 import { EchoGlobalShortcuts } from "../components/EchoGlobalShortcuts";
 import { acquireLockedComposerFocus } from "../components/lockedComposerFocus";
 import { useShownWorkspacePathname } from "../routes/EchoRouteView";
-import {
-  extractThreadRouteRef,
-  hasRunningWake,
-  resolveEffectiveEchoProjectId,
-  resolveHomeOrchestratorThreadId,
-} from "../sidebar/EchoSidebar.logic";
+import { extractThreadRouteRef, hasRunningWake } from "../sidebar/scope";
 import {
   isFullStageOrchestratorRoute,
   isOrchestratorRouteAllowed,
   isStandaloneOrchestratorRoute,
   useOrchestratorPanelStore,
 } from "../stores/orchestratorPanelStore";
-import { useSidebarScopeStore } from "../stores/sidebarScopeStore";
+import { useEffectiveSpaceId } from "../sidebar/useEffectiveSpaceId";
+import { DraftAssignmentBridge } from "../sidebar/DraftAssignmentBridge";
+import { useOpenAction } from "../actions/useActionOrigin";
 import {
   BackgroundThreadContext,
   Button,
@@ -49,18 +43,17 @@ import {
   t3Msg,
   toastManager,
   useComposerDraftStore,
-  useQuietThreadShell,
+  readComposerDraftPrompt,
   useRightPanelStore,
-  useT3ThreadShells,
 } from "../t3";
 
-const HOME_STARTER_PROMPTS = [
-  "What needs my attention across projects?",
+const ROOT_STARTER_PROMPTS = [
+  "What needs my attention across spaces?",
   "Summarize what the orchestrator handled today",
   "Which goals are behind schedule?",
 ] as const;
 
-const PROJECT_STARTER_PROMPTS = [
+const SPACE_STARTER_PROMPTS = [
   "Summarize what's blocking our goals",
   "Review open Actions and suggest rules",
   "Check which threads need a nudge",
@@ -126,8 +119,7 @@ export function EchoSurfaceTabIcon({
 }) {
   const { pathname: shownPathname } = useShownWorkspacePathname();
   const { state } = useEcho();
-  const t3Threads = useT3ThreadShells();
-  const stickyProjectId = useSidebarScopeStore((s) => s.activeProjectId);
+  const effective = useEffectiveSpaceId();
 
   if (kind === "echo-actions") {
     const threadRef = parseServerThreadRefFromPath(shownPathname);
@@ -149,14 +141,9 @@ export function EchoSurfaceTabIcon({
     );
   }
 
-  const activeProjectId = resolveEffectiveEchoProjectId(
-    shownPathname,
-    stickyProjectId,
-    state,
-    t3Threads,
-  );
-  const scopeWakeRunning = hasRunningWake(state, activeProjectId);
-  const hasWaitingActions = selectOpenActions(state, activeProjectId).length > 0;
+  const activeSpaceId = effective;
+  const scopeWakeRunning = hasRunningWake(state, activeSpaceId);
+  const hasWaitingActions = selectOpenActions(state, activeSpaceId).length > 0;
 
   return (
     <>
@@ -182,7 +169,7 @@ export function EchoSurfaceTabIcon({
 export function EchoOrchestratorBody({
   hostRef = null,
   background = false,
-  overrideProjectId,
+  overrideSpaceId,
   overrideThreadId,
   wideLayout = false,
   borderlessOrbit = false,
@@ -190,39 +177,31 @@ export function EchoOrchestratorBody({
   hideStatusStrip = false,
   onNavigateToAction,
   onWaitingPillClick,
+  onCloseConversation,
 }: {
   readonly hostRef?: ScopedThreadRef | null;
   readonly background?: boolean;
-  readonly overrideProjectId?: EchoProjectId | null | undefined;
+  readonly overrideSpaceId?: SpaceId | null | undefined;
   readonly overrideThreadId?: ThreadId | null | undefined;
   readonly wideLayout?: boolean | undefined;
   readonly borderlessOrbit?: boolean | undefined;
   readonly hideWaitingPill?: boolean | undefined;
   readonly hideStatusStrip?: boolean | undefined;
   readonly onNavigateToAction?: (() => void) | undefined;
+  readonly onCloseConversation?: (() => void) | undefined;
   readonly onWaitingPillClick?: (() => void) | undefined;
 }) {
-  const { pathname: shownPathname } = useShownWorkspacePathname();
-  const navigate = useNavigate();
-  const { state, status, error, activeMasterEnvironmentId, mutate, retryConnection } = useEcho();
-  const t3Threads = useT3ThreadShells();
+  const openAction = useOpenAction();
+  const { state, status, error, mutate, retryConnection } = useEcho();
 
-  const stickyProjectId = useSidebarScopeStore((s) => s.activeProjectId);
-  const draftPrompt = useOrchestratorPanelStore((s) => s.draftPrompt);
+  const effective = useEffectiveSpaceId();
   const focusComposerNonce = useOrchestratorPanelStore((s) => s.focusComposerNonce);
   const clearDraftPrompt = useOrchestratorPanelStore((s) => s.clearDraftPrompt);
 
-  const [ensuredThreadsByScope, setEnsuredThreadsByScope] = useState<
-    Readonly<Record<string, { readonly environmentId: EnvironmentId; readonly threadId: ThreadId }>>
-  >({});
-  const [ensureErrorByScope, setEnsureErrorByScope] = useState<Readonly<Record<string, string>>>(
-    {},
-  );
   const [sendingStarter, setSendingStarter] = useState<string | null>(null);
 
   const containerRef = useRef<HTMLDivElement>(null);
   const releaseLockedFocusRef = useRef<(() => void) | null>(null);
-  const inFlightScopesRef = useRef<Set<string>>(new Set());
   const lastHandledFocusNonceRef = useRef<number>(focusComposerNonce);
 
   const acquireLockedFocus = () => {
@@ -238,11 +217,7 @@ export function EchoOrchestratorBody({
       if (releaseLockedFocusRef.current === null) return;
       const target = event.target;
       const element =
-        target instanceof Element
-          ? target
-          : target instanceof Node
-            ? target.parentElement
-            : null;
+        target instanceof Element ? target : target instanceof Node ? target.parentElement : null;
       if (element && containerRef.current?.contains(element)) {
         return;
       }
@@ -260,100 +235,34 @@ export function EchoOrchestratorBody({
     };
   }, []);
 
-  const activeProjectId =
-    overrideProjectId !== undefined
-      ? overrideProjectId
-      : resolveEffectiveEchoProjectId(shownPathname, stickyProjectId, state, t3Threads);
-  const scopeKey = activeProjectId ?? "home";
-  const project = activeProjectId ? (state.projects.get(activeProjectId) ?? null) : null;
-  const projectReady = activeProjectId === null || project !== null;
-  const masterEnv = [...state.environments.values()].find((e) => e.role === "master") ?? null;
-
-  const syncedThreadId: ThreadId | null = project
-    ? (project.orchestratorThreadId ?? null)
-    : resolveHomeOrchestratorThreadId(state);
-
-  const ensuredThread = ensuredThreadsByScope[scopeKey] ?? null;
-  const effectiveEnvironmentId: EnvironmentId | null =
-    (overrideThreadId ?? syncedThreadId) && masterEnv
-      ? masterEnv.environmentId
-      : (ensuredThread?.environmentId ?? masterEnv?.environmentId ?? activeMasterEnvironmentId);
-  const effectiveThreadId: ThreadId | null =
-    overrideThreadId ?? syncedThreadId ?? ensuredThread?.threadId ?? null;
-  const liveThreadRef =
-    effectiveEnvironmentId !== null && effectiveThreadId !== null
-      ? scopeThreadRef(effectiveEnvironmentId, effectiveThreadId)
-      : null;
-  const threadShell = useQuietThreadShell(liveThreadRef);
-  const ensureError = ensureErrorByScope[scopeKey] ?? null;
-
-  const ensureThreadForScope = (
-    targetScopeKey: string,
-    targetProjectId: EchoProjectId | null,
-  ) => {
-    if (inFlightScopesRef.current.has(targetScopeKey)) return;
-    inFlightScopesRef.current.add(targetScopeKey);
-    setEnsureErrorByScope((prev) => {
-      if (!(targetScopeKey in prev)) return prev;
-      const next = { ...prev };
-      delete next[targetScopeKey];
-      return next;
-    });
-    void mutate<{
-      readonly environmentId: EnvironmentId;
-      readonly threadId: ThreadId;
-    }>(ECHO_RPC_METHODS.orchestratorEnsureThread, {
-      echoProjectId: targetProjectId,
-    })
-      .then((res) => {
-        setEnsuredThreadsByScope((prev) => ({
-          ...prev,
-          [targetScopeKey]: {
-            environmentId: res.environmentId,
-            threadId: res.threadId,
-          },
-        }));
-      })
-      .catch((err: unknown) => {
-        setEnsureErrorByScope((prev) => ({
-          ...prev,
-          [targetScopeKey]: err instanceof Error ? err.message : String(err),
-        }));
-      })
-      .finally(() => {
-        inFlightScopesRef.current.delete(targetScopeKey);
-      });
-  };
-
-  // Auto-ensure the real Master orchestrator thread whenever mounted and connected.
-  useEffect(() => {
-    if (overrideThreadId) return;
-    if (status !== "connected" || !projectReady) return;
-    if (liveThreadRef !== null) return;
-    if (ensureError !== null) return;
-    ensureThreadForScope(scopeKey, activeProjectId);
-  }, [
-    overrideThreadId,
-    status,
-    projectReady,
+  const activeSpaceId = overrideSpaceId !== undefined ? overrideSpaceId : effective;
+  const {
+    space,
+    spaceReady,
+    effectiveEnvironmentId,
+    effectiveThreadId,
     liveThreadRef,
+    threadShell,
     ensureError,
-    scopeKey,
-    activeProjectId,
-    ensureThreadForScope,
-  ]);
+    retry,
+  } = useOrchestratorSession(activeSpaceId, { background, overrideThreadId });
+  const draftPrompt = useOrchestratorPanelStore((s) =>
+    s.draftSpaceId === activeSpaceId ? s.draftPrompt : null,
+  );
 
   // Inject prefilled prompts into the live T3 composer once the thread shell is ready.
   useEffect(() => {
-    if (!draftPrompt || !liveThreadRef || !threadShell) return;
-    useComposerDraftStore.getState().setPrompt(liveThreadRef, draftPrompt);
+    if (background || overrideThreadId || !spaceReady || !draftPrompt || !liveThreadRef || !threadShell) return;
+    useComposerDraftStore
+      .getState()
+      .setPrompt(liveThreadRef, appendDraft(readComposerDraftPrompt(liveThreadRef), draftPrompt));
     clearDraftPrompt();
     const raf = window.requestAnimationFrame(() => {
       const editable = containerRef.current?.querySelector<HTMLElement>('[contenteditable="true"]');
       editable?.focus();
     });
     return () => window.cancelAnimationFrame(raf);
-  }, [draftPrompt, liveThreadRef, threadShell, clearDraftPrompt]);
+  }, [background, overrideThreadId, spaceReady, draftPrompt, liveThreadRef, threadShell, clearDraftPrompt]);
 
   // Focus the live T3 composer when `/` triggers `requestFocusComposer`.
   useEffect(() => {
@@ -367,12 +276,13 @@ export function EchoOrchestratorBody({
     return () => window.cancelAnimationFrame(raf);
   }, [focusComposerNonce, liveThreadRef, threadShell]);
 
-  const scopeWakeRunning = hasRunningWake(state, activeProjectId);
-  const scopeOpenActions = selectOpenActions(state, activeProjectId);
+  const scopeWakeRunning = hasRunningWake(state, activeSpaceId);
+  const scopeOpenActions = useOrderedActions(selectOpenActions(state, activeSpaceId),activeSpaceId);
   const firstOpenAction = scopeOpenActions[0] ?? null;
 
   const isThreadEmpty =
     threadShell !== null &&
+    pendingConversationRequest(threadShell) === null &&
     threadShell.visibleItemCount === 0 &&
     threadShell.latestRun === null &&
     threadShell.latestUserMessageAt === null &&
@@ -381,16 +291,13 @@ export function EchoOrchestratorBody({
   const handlePickStarter = async (prompt: string) => {
     if (sendingStarter !== null) return;
     setSendingStarter(prompt);
-    if (liveThreadRef) {
-      useComposerDraftStore.getState().setPrompt(liveThreadRef, "");
-    }
     try {
       await mutate<{
         readonly environmentId: EnvironmentId;
         readonly threadId: ThreadId;
         readonly runId: string | null;
       }>(ECHO_RPC_METHODS.orchestratorSend, {
-        echoProjectId: activeProjectId,
+        spaceId: activeSpaceId,
         message: prompt,
       });
     } catch (err) {
@@ -400,10 +307,13 @@ export function EchoOrchestratorBody({
         type: "error",
       });
       if (liveThreadRef) {
-        useComposerDraftStore.getState().setPrompt(liveThreadRef, prompt);
+        useComposerDraftStore
+          .getState()
+          .setPrompt(liveThreadRef, appendDraft(readComposerDraftPrompt(liveThreadRef), prompt));
         window.requestAnimationFrame(() => {
-          const editable =
-            containerRef.current?.querySelector<HTMLElement>('[contenteditable="true"]');
+          const editable = containerRef.current?.querySelector<HTMLElement>(
+            '[contenteditable="true"]',
+          );
           editable?.focus();
         });
       }
@@ -412,7 +322,7 @@ export function EchoOrchestratorBody({
     }
   };
 
-  const starterPrompts = project ? PROJECT_STARTER_PROMPTS : HOME_STARTER_PROMPTS;
+  const starterPrompts = space ? SPACE_STARTER_PROMPTS : ROOT_STARTER_PROMPTS;
   const sideChatPaneAttr = effectiveThreadId ?? "echo-orchestrator";
   const embeddedHostRef = hostRef ?? liveThreadRef;
 
@@ -420,7 +330,7 @@ export function EchoOrchestratorBody({
     <div
       ref={containerRef}
       data-side-chat-pane={sideChatPaneAttr}
-      data-echo-orch-scope={project ? project.id : "all"}
+      data-echo-orch-scope={space ? space.id : "all"}
       onPointerDownCapture={acquireLockedFocus}
       onFocusCapture={acquireLockedFocus}
       onBlurCapture={(event) => {
@@ -464,10 +374,7 @@ export function EchoOrchestratorBody({
                   return;
                 }
                 onNavigateToAction?.();
-                void navigate({
-                  to: "/echo/actions/$actionId",
-                  params: { actionId: firstOpenAction.id },
-                });
+                openAction(firstOpenAction.id, { spaceId: activeSpaceId });
               }}
               className="inline-flex cursor-pointer items-center gap-1 rounded-md bg-warning/14 px-2 py-0.5 font-medium text-warning-foreground tabular-nums transition-colors hover:bg-warning/22 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
             >
@@ -480,7 +387,8 @@ export function EchoOrchestratorBody({
 
       {/* Conversation Body — ALWAYS mounts the real embedded T3 Code ChatView */}
       <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
-        {liveThreadRef !== null &&
+        {spaceReady &&
+        liveThreadRef !== null &&
         embeddedHostRef !== null &&
         threadShell !== null &&
         effectiveEnvironmentId !== null &&
@@ -502,17 +410,30 @@ export function EchoOrchestratorBody({
               <BackgroundThreadContext value>
                 <HiddenThreadContext value={background}>
                   <ComposerHandleContext value={null}>
-                    <ChatView
-                      key={`${effectiveEnvironmentId}:${effectiveThreadId}`}
-                      environmentId={effectiveEnvironmentId}
-                      threadId={effectiveThreadId}
-                      routeKind="server"
-                      embedded={{
-                        hostRef: embeddedHostRef,
-                        openToolDiff: () => {},
-                        runShellCommand: () => {},
+                    <ComposerHost
+                      value={{
+                        floating: false,
+                        action: onCloseConversation ? (
+                          <ConversationToggle
+                            variant={borderlessOrbit ? "orbit" : "board"}
+                            expanded
+                            onToggle={onCloseConversation}
+                          />
+                        ) : null,
                       }}
-                    />
+                    >
+                      <ChatView
+                        key={`${effectiveEnvironmentId}:${effectiveThreadId}`}
+                        environmentId={effectiveEnvironmentId}
+                        threadId={effectiveThreadId}
+                        routeKind="server"
+                        embedded={{
+                          hostRef: embeddedHostRef,
+                          openToolDiff: () => {},
+                          runShellCommand: () => {},
+                        }}
+                      />
+                    </ComposerHost>
                   </ComposerHandleContext>
                 </HiddenThreadContext>
               </BackgroundThreadContext>
@@ -533,10 +454,7 @@ export function EchoOrchestratorBody({
                       wideLayout || borderlessOrbit ? "size-12" : "size-10",
                     )}
                   >
-                    <EchoMark
-                      size={wideLayout || borderlessOrbit ? 26 : 20}
-                      working={scopeWakeRunning}
-                    />
+                    <BrainIcon aria-hidden="true" size={wideLayout || borderlessOrbit ? 26 : 20} />
                   </div>
                   <h2
                     className={cn(
@@ -546,7 +464,7 @@ export function EchoOrchestratorBody({
                         : "mt-3.5 text-sm tracking-[-0.01em]",
                     )}
                   >
-                    {project ? `${project.name} orchestrator` : "Orchestrator"}
+                    {space ? `${space.name} orchestrator` : "Orchestrator"}
                   </h2>
                   <p
                     className={cn(
@@ -556,9 +474,9 @@ export function EchoOrchestratorBody({
                         : "mt-1.5 max-w-[30ch] text-xs",
                     )}
                   >
-                    {project
-                      ? `Monitors ${project.name}'s goals, threads, and Actions, or tell it what to work on next.`
-                      : "Monitors your projects, tracks goals, and brings you only the Actions that need your call."}
+                    {space
+                      ? `Monitors ${space.name}'s goals, threads, and Actions, or tell it what to work on next.`
+                      : "Monitors your spaces, tracks goals, and brings you only the Actions that need your call."}
                   </p>
 
                   <div
@@ -597,9 +515,7 @@ export function EchoOrchestratorBody({
           <div className="flex flex-1 flex-col items-center justify-center px-5 py-6 text-center">
             <AlertCircleIcon className="size-6 text-destructive-foreground" />
             <h2 className="mt-3 text-sm font-semibold text-foreground">
-              {status === "unavailable"
-                ? "Echo Master is offline"
-                : "Could not open orchestrator"}
+              {status === "unavailable" ? "Echo Master is offline" : "Could not open orchestrator"}
             </h2>
             <p className="mt-1 max-w-[30ch] text-xs leading-relaxed text-pretty text-muted-foreground">
               {status === "unavailable"
@@ -615,7 +531,7 @@ export function EchoOrchestratorBody({
                 if (status === "unavailable") {
                   void retryConnection();
                 } else {
-                  ensureThreadForScope(scopeKey, activeProjectId);
+                  retry();
                 }
               }}
             >
@@ -624,12 +540,8 @@ export function EchoOrchestratorBody({
             </Button>
           </div>
         ) : (
-          <div className="flex flex-1 flex-col items-center justify-center gap-3 px-5 py-6 text-center">
-            <EchoMark size={24} working />
-            <div className="inline-flex items-center gap-2 text-xs text-muted-foreground">
-              <Spinner size="xs" />
-              <span>Preparing orchestrator…</span>
-            </div>
+          <div className="flex flex-1 items-center justify-center px-5 py-6">
+            <WorkspaceLoadingIndicator message="Preparing orchestrator…" />
           </div>
         )}
       </div>
@@ -643,11 +555,7 @@ export function EchoOrchestratorBody({
  * the surface (with live status dot) and owns maximize/close controls, so the body flows
  * directly into the live conversation with zero extra stacked sub-headers.
  */
-export function EchoOrchestratorSurface({
-  threadRef,
-}: {
-  readonly threadRef: ScopedThreadRef;
-}) {
+export function EchoOrchestratorSurface({ threadRef }: { readonly threadRef: ScopedThreadRef }) {
   return (
     <div
       data-echo-thread-surface=""
@@ -683,24 +591,23 @@ export function EchoThreadSurface({
 export function OrchestratorPanel() {
   const navigate = useNavigate();
   const { pathname: shownPathname, modalOpen } = useShownWorkspacePathname();
-  const { state } = useEcho();
-  const t3Threads = useT3ThreadShells();
 
-  const stickyProjectId = useSidebarScopeStore((s) => s.activeProjectId);
-  const draftPrompt = useOrchestratorPanelStore((s) => s.draftPrompt);
+  const effective = useEffectiveSpaceId();
 
   const routeAllowed = isOrchestratorRouteAllowed(shownPathname);
   const standaloneRoute = isStandaloneOrchestratorRoute(shownPathname);
   const fullStageOrchestrator = isFullStageOrchestratorRoute(shownPathname);
-  const isOrbitRoute =
-    shownPathname === "/echo/orbit" || shownPathname.startsWith("/echo/orbit/");
-  const showMergedCornerAnchor = routeAllowed && !standaloneRoute && !isOrbitRoute;
+  const isOrbitRoute = shownPathname === "/echo/orbit" || shownPathname.startsWith("/echo/orbit/");
+  const showMergedCornerAnchor =
+    routeAllowed &&
+    !standaloneRoute &&
+    !isOrbitRoute &&
+    (shownPathname.startsWith("/draft/") || parseServerThreadRefFromPath(shownPathname) !== null);
 
-  const activeProjectId = resolveEffectiveEchoProjectId(
-    shownPathname,
-    stickyProjectId,
-    state,
-    t3Threads,
+  const activeSpaceId = effective;
+
+  const draftPrompt = useOrchestratorPanelStore((s) =>
+    s.draftSpaceId === activeSpaceId ? s.draftPrompt : null,
   );
 
   // Keep T3's fixed ChatView titlebar controls anchored cleanly to the left of the single
@@ -735,10 +642,10 @@ export function OrchestratorPanel() {
     if (modalOpen || !draftPrompt || !standaloneRoute || fullStageOrchestrator || isOrbitRoute) {
       return;
     }
-    if (activeProjectId) {
+    if (activeSpaceId) {
       void navigate({
-        to: "/echo/projects/$projectId/orchestrator",
-        params: { projectId: activeProjectId },
+        to: "/echo/spaces/$spaceId/orchestrator",
+        params: { spaceId: activeSpaceId },
       });
     } else {
       void navigate({ to: "/echo/orchestrator" });
@@ -749,12 +656,13 @@ export function OrchestratorPanel() {
     standaloneRoute,
     fullStageOrchestrator,
     isOrbitRoute,
-    activeProjectId,
+    activeSpaceId,
     navigate,
   ]);
 
   return (
     <>
+      <DraftAssignmentBridge />
       <EchoGlobalShortcuts />
       {showMergedCornerAnchor ? (
         <div

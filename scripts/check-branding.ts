@@ -53,7 +53,7 @@ const CHECKS: ReadonlyArray<{
   },
   {
     file: "src/components/sidebar/SidebarChrome.tsx",
-    mustContain: ["Echo home", '{"Echo"}'],
+    mustContain: ["aria-label={gt`Echo`}", '{"Echo"}'],
     mustNotContain: ["T3 Code home", '{"Code"}'],
   },
   {

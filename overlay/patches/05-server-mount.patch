@@ -1,19 +1,32 @@
 diff --git a/apps/server/src/server.ts b/apps/server/src/server.ts
 --- a/apps/server/src/server.ts
 +++ b/apps/server/src/server.ts
-@@ -269,6 +269,7 @@ import {
-   readTailscaleStatus,
- } from "@t3tools/tailscale";
+@@ -275,6 +275,7 @@
+ import * as RelayClient from "@t3tools/shared/relayClient";
+ import { manageTailscaleServe } from "@t3tools/tailscale";
  import * as ServerActivation from "./serverActivation.ts";
 +import * as EchoRoutes from "./echo/echoRoutes.ts";
- 
+
  // Escaped MCP handoff provenance can exceed find-my-way's 100-character segment default.
  const HTTP_ROUTER_CONFIG = {
-@@ -946,6 +947,7 @@ const layerMakeRoutes = Layer.mergeAll(
-     ServerHttp.layerStaticAndDevRoute,
+@@ -971,6 +972,7 @@
      Ws.layer,
      speechStreamRouteLayer,
+     SpeechSynthesisStreams.speechSynthesisAudioRouteLayer,
 +    EchoRoutes.layer,
    ),
    McpGatewayHttp.layer.pipe(
      Layer.provide(
+diff --git a/apps/server/src/startupAccess.ts b/apps/server/src/startupAccess.ts
+--- a/apps/server/src/startupAccess.ts
++++ b/apps/server/src/startupAccess.ts
+@@ -341,6 +341,9 @@
+   /** Ends with whether Tailscale Serve setup published this server. */
+   readonly awaitTailscaleServePublished?: Effect.Effect<boolean>;
+ }) {
++  if ((yield* HostProcess.Environment).ECHO_SERVICE === "1") {
++    return "Echo server is ready. Run the pair command to connect a device.\n";
++  }
+   if (!options.serviceManaged) {
+     return formatHeadlessServeOutput(
+       yield* issueHeadlessServeAccessInfo(

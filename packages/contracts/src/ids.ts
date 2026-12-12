@@ -1,4 +1,5 @@
 import * as Schema from "effect/Schema";
+import packageInfo from "../package.json" with { type: "json" };
 import {
   EnvironmentId,
   IsoDateTime,
@@ -27,8 +28,13 @@ export {
   TurnItemId,
 };
 
-export const EchoProjectId = TrimmedNonEmptyString.pipe(Schema.brand("EchoProjectId"));
-export type EchoProjectId = typeof EchoProjectId.Type;
+/** Preserve pair boundaries even when native identifiers contain punctuation. */
+export function scopedThreadIdentityKey(environmentId: string, threadId: string): string {
+  return JSON.stringify([environmentId, threadId]);
+}
+
+export const SpaceId = TrimmedNonEmptyString.pipe(Schema.brand("SpaceId"));
+export type SpaceId = typeof SpaceId.Type;
 
 export const GoalId = TrimmedNonEmptyString.pipe(Schema.brand("GoalId"));
 export type GoalId = typeof GoalId.Type;
@@ -72,18 +78,18 @@ export type ActivityId = typeof ActivityId.Type;
 export const ClientMutationId = TrimmedNonEmptyString.pipe(Schema.brand("ClientMutationId"));
 export type ClientMutationId = typeof ClientMutationId.Type;
 
-export const WidgetSlug = Schema.String.check(
-  Schema.isPattern(/^[a-z0-9][a-z0-9-]{0,62}$/),
-).pipe(Schema.brand("WidgetSlug"));
+export const WidgetSlug = Schema.String.check(Schema.isPattern(/^[a-z0-9][a-z0-9-]{0,62}$/)).pipe(
+  Schema.brand("WidgetSlug"),
+);
 export type WidgetSlug = typeof WidgetSlug.Type;
 
-export const BoardSlug = Schema.String.check(
-  Schema.isPattern(/^[a-z0-9][a-z0-9-]{0,62}$/),
-).pipe(Schema.brand("BoardSlug"));
+export const BoardSlug = Schema.String.check(Schema.isPattern(/^[a-z0-9][a-z0-9-]{0,62}$/)).pipe(
+  Schema.brand("BoardSlug"),
+);
 export type BoardSlug = typeof BoardSlug.Type;
 
-export const ECHO_API_VERSION = 1 as const;
-export const ECHO_SERVER_VERSION = "0.1.0" as const;
+export { ECHO_API_VERSION } from "./apiVersion.ts";
+export const ECHO_SERVER_VERSION = packageInfo.version;
 
 export const EchoCapability = Schema.Literals([
   "actions.inbox",

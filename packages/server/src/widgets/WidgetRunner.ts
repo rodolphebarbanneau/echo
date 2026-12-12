@@ -1,6 +1,7 @@
+// oxlint-disable effecttsgo/global-timers -- Widget refresh owns an unref'ed interval cancelled on shutdown.
+import { epochMillis, nowIso } from "../time.ts";
 import {
   WIDGET_LIMITS,
-  WidgetManifest as WidgetManifestSchema,
   WidgetUiNode as WidgetUiNodeSchema,
   capabilitiesRequireApproval,
   type WidgetCapabilities,
@@ -18,15 +19,26 @@ import {
   canonicalJson,
   isBuiltinWidgetSlug,
   newId,
-  nowIso,
   sha256Hex,
-  type EchoStore,
-} from "../persistence/EchoStore.ts";
+  widgetConfigDigest,
+  type OrchestrationStore,
+} from "../persistence/OrchestrationStore.ts";
 import type { WidgetRepository } from "./WidgetRepository.ts";
+import { decodeWidgetManifest, widgetFileDigests } from "./WidgetFiles.ts";
 import type { WidgetHostBridge, WidgetSandbox } from "./WidgetSandbox.ts";
 
-const decodeWidgetManifest = Schema.decodeUnknownSync(WidgetManifestSchema);
 const decodeWidgetUiNode = Schema.decodeUnknownSync(WidgetUiNodeSchema);
+
+function readManifest(slug: WidgetSlug, raw: string): WidgetManifest {
+  const manifest = decodeWidgetManifest(JSON.parse(raw));
+  if (manifest.id !== slug) {
+    throw new Error(`Manifest id "${manifest.id}" must match widget slug "${slug}".`);
+  }
+  if (!manifest.sizes.includes(manifest.defaultSize)) {
+    throw new Error(`defaultSize "${manifest.defaultSize}" must be included in sizes`);
+  }
+  return manifest;
+}
 
 export type WidgetTemplate = "status" | "prs" | "actions" | "blank";
 
@@ -56,6 +68,9 @@ function buildTemplateFiles(input: {
     actions: "inbox",
     blank: "layout-grid",
   };
+  if (!Object.hasOwn(iconByTemplate, input.template)) {
+    throw new Error(`Unknown widget template: ${input.template}`);
+  }
 
   const capabilitiesByTemplate: Record<WidgetTemplate, WidgetCapabilities> = {
     status: { echoRead: true, t3Read: true },
@@ -83,7 +98,7 @@ function buildTemplateFiles(input: {
 import type { WidgetContext, WidgetRenderOptions } from "@echo/widget-sdk";
 
 interface StatusData {
-  readonly projectsCount: number;
+  readonly spacesCount: number;
   readonly activeGoalsCount: number;
   readonly openActionsCount: number;
   readonly workingThreadsCount: number;
@@ -92,14 +107,14 @@ interface StatusData {
 
 export default defineWidget<StatusData>({
   async read(ctx: WidgetContext): Promise<StatusData> {
-    const [projects, goals, openActions, threads] = await Promise.all([
-      ctx.echo?.projects() ?? Promise.resolve([]),
+    const [spaces, goals, openActions, threads] = await Promise.all([
+      ctx.echo?.spaces() ?? Promise.resolve([]),
       ctx.echo?.goals() ?? Promise.resolve([]),
       ctx.echo?.actions({ status: "open" }) ?? Promise.resolve([]),
       ctx.t3?.threads() ?? Promise.resolve([]),
     ]);
     return {
-      projectsCount: projects.length,
+      spacesCount: spaces.length,
       activeGoalsCount: goals.filter((goal) => goal.status === "active").length,
       openActionsCount: openActions.length,
       workingThreadsCount: threads.filter((thread) => thread.status === "working").length,
@@ -109,7 +124,7 @@ export default defineWidget<StatusData>({
   render(data: StatusData, { size }: WidgetRenderOptions) {
     const openActions = data.openActionsCount ?? 0;
     const activeGoals = data.activeGoalsCount ?? 0;
-    const projects = data.projectsCount ?? 0;
+    const spaces = data.spacesCount ?? 0;
     const working = data.workingThreadsCount ?? 0;
     if (size === "s") {
       return ui.stat(String(openActions), "Open Actions", {
@@ -131,7 +146,7 @@ export default defineWidget<StatusData>({
           "sm",
         ),
         ui.kv([
-          { key: "Projects", value: String(projects) },
+          { key: "Spaces", value: String(spaces) },
           { key: "Updated", value: data.checkedAt ?? "just now" },
         ]),
         ui.button("Refresh", nav.refresh(), "outline"),
@@ -285,7 +300,7 @@ export default defineWidget<BlankData>({
  * and limiting concurrency to at most 4 simultaneous refreshes (Spec 5.6, 8.2).
  */
 export class WidgetRunner {
-  private readonly store: EchoStore;
+  private readonly store: OrchestrationStore;
   private readonly repo: WidgetRepository;
   private readonly sandbox: WidgetSandbox;
   private readonly bridge: WidgetHostBridge;
@@ -295,7 +310,7 @@ export class WidgetRunner {
   private readonly inFlightRefreshes = new Set<string>();
 
   constructor(
-    store: EchoStore,
+    store: OrchestrationStore,
     repo: WidgetRepository,
     sandbox: WidgetSandbox,
     bridge: WidgetHostBridge,
@@ -375,10 +390,15 @@ export class WidgetRunner {
       throw new Error(`Built-in widget slug "${input.slug}" is reserved and cannot be modified.`);
     }
     const saved = this.repo.saveFiles(input.slug, input.files, input.commitMessage);
+    // An explicit import replaces the trust decision, even for an identical bundle.
+    if (input.origin === "imported") {
+      const previous = this.store.getWidgetBySlug(input.slug);
+      if (previous) this.store.revokeWidgetApproval(input.actor, previous.id);
+    }
     return this.upsertRecordFromFiles(
       input.actor,
       input.slug,
-      input.files,
+      saved.files,
       input.origin ?? "local",
       saved.commitSha,
     );
@@ -405,6 +425,21 @@ export class WidgetRunner {
     return removedFromRepo || removedFromStore;
   }
 
+  private hasRequiredApproval(
+    id: WidgetId,
+    capabilities: WidgetCapabilities,
+    codeDigest: string,
+  ): boolean {
+    const req = capabilitiesRequireApproval(capabilities);
+    if (!req.needsSettingsWrite && !req.needsTerminalOperate) return true;
+    const approval = this.store.getActiveWidgetApproval(id);
+    return (
+      approval !== null &&
+      approval.capabilitiesDigest === sha256Hex(canonicalJson(capabilities)) &&
+      (!req.bindsCodeDigest || approval.codeDigest === codeDigest)
+    );
+  }
+
   private upsertRecordFromFiles(
     actor: string,
     slug: WidgetSlug,
@@ -420,43 +455,36 @@ export class WidgetRunner {
       throw new Error(`Built-in widget "${slug}" cannot be overwritten by a custom widget.`);
     }
     const id = existing?.id ?? (newId("wdg") as WidgetId);
-    const manifestRaw = files["widget.json"] ?? "";
-    const manifestDigest = sha256Hex(manifestRaw);
-    const codeEntries = Object.fromEntries(
-      Object.entries(files).filter(([k]) => k !== "widget.json"),
-    );
-    const codeDigest = sha256Hex(canonicalJson(codeEntries));
+    const source = origin === "imported" ? origin : (existing?.origin ?? origin);
+    const { manifestDigest, codeDigest } = widgetFileDigests(files);
 
     let manifest: WidgetManifest | null = null;
     let status: WidgetRecord["status"] = "invalid";
 
     try {
-      const parsed = JSON.parse(manifestRaw) as unknown;
-      manifest = decodeWidgetManifest(parsed);
-      if (!manifest.sizes.includes(manifest.defaultSize)) {
-        throw new Error(`defaultSize "${manifest.defaultSize}" must be included in sizes`);
-      }
-      const req = capabilitiesRequireApproval(manifest.capabilities);
-      if (req.needsSettingsWrite || req.needsTerminalOperate) {
-        const approval = this.store.getActiveWidgetApproval(id);
-        const capDigest = sha256Hex(canonicalJson(manifest.capabilities));
-        const approved =
-          approval !== null &&
-          approval.capabilitiesDigest === capDigest &&
-          (!req.bindsCodeDigest || approval.codeDigest === codeDigest);
-        status = approved ? "ok" : "needs_approval";
-      } else {
-        status = "ok";
-      }
+      manifest = readManifest(slug, files["widget.json"] ?? "");
     } catch {
-      status = "invalid";
+      // Keep invalid edits in history, but never expose them as approvable manifests.
+      manifest = null;
     }
+    if (manifest) {
+      status = this.hasRequiredApproval(id, manifest.capabilities, codeDigest) ? "ok" : "needs_approval";
+    }
+    if (existing?.status === "disabled") status = "disabled";
+    if (
+      existing &&
+      existing.origin === source &&
+      existing.status === status &&
+      existing.codeDigest === codeDigest &&
+      existing.manifestDigest === manifestDigest &&
+      (commitSha === null || commitSha === existing.gitCommitSha)
+    ) return existing;
 
     return this.store.saveWidget(actor, {
       id,
       kind: "custom",
       slug,
-      origin: existing?.origin ?? origin,
+      origin: source,
       status,
       manifest,
       manifestDigest,
@@ -467,6 +495,32 @@ export class WidgetRunner {
       buildPrompt: existing?.buildPrompt ?? null,
       updatedAt: nowIso(),
     });
+  }
+
+  /** Approvals and execution must refer to the exact same bytes, even after external edits. */
+  private readCurrentFiles(actor: string, widget: WidgetRecord): Record<string, string> {
+    const slug = widget.slug as WidgetSlug;
+    const files = this.repo.readFiles(slug);
+    const { codeDigest, manifestDigest } = widgetFileDigests(files);
+    if (codeDigest !== widget.codeDigest || manifestDigest !== widget.manifestDigest) {
+      this.upsertRecordFromFiles(actor, slug, files, widget.origin, null);
+      throw new Error(`Widget "${slug}" changed on disk. Review the current files before retrying.`);
+    }
+    return files;
+  }
+
+  requireCurrentWidget(widget: WidgetRecord): WidgetRecord {
+    const current = this.store.getWidget(widget.id);
+    if (
+      !current ||
+      current.status !== widget.status ||
+      current.gitCommitSha !== widget.gitCommitSha ||
+      current.manifestDigest !== widget.manifestDigest ||
+      current.codeDigest !== widget.codeDigest
+    ) {
+      throw new Error(`Widget "${widget.slug}" changed during refresh.`);
+    }
+    return current;
   }
 
   approveWidget(input: {
@@ -482,6 +536,10 @@ export class WidgetRunner {
     if (widget.kind === "builtin" || isBuiltinWidgetSlug(widget.slug)) {
       throw new Error(`Built-in widget "${widget.slug}" does not require or accept custom capability approval.`);
     }
+    if (widget.status !== "ok" && widget.status !== "needs_approval") {
+      throw new Error(`Cannot approve widget "${widget.slug}" while ${widget.status}.`);
+    }
+    this.readCurrentFiles(input.actor, widget);
     const req = capabilitiesRequireApproval(widget.manifest.capabilities);
     if (req.needsTerminalOperate && !input.includeExec) {
       throw new Error("Widget declares exec capabilities; call widgets.approveExec (terminal.operate).");
@@ -538,7 +596,8 @@ export class WidgetRunner {
       size: defaultSize,
     }).catch(() => null);
 
-    const pendingBoardId = updated.pendingBoardId ?? null;
+    const current = this.requireCurrentWidget(updated);
+    const pendingBoardId = current.pendingBoardId ?? null;
     if (pendingBoardId !== null && snapshot !== null && snapshot.error === null) {
       if (this.store.getBoard(pendingBoardId) !== null) {
         const existingPlacement = this.store
@@ -553,13 +612,13 @@ export class WidgetRunner {
         }
       }
       return this.store.saveWidget(input.actor, {
-        ...updated,
+        ...current,
         pendingBoardId: null,
         updatedAt: nowIso(),
       });
     }
 
-    return updated;
+    return current;
   }
 
   async checkWidget(slug: WidgetSlug): Promise<WidgetCheckResult> {
@@ -581,15 +640,7 @@ export class WidgetRunner {
     }
     let manifest: WidgetManifest;
     try {
-      manifest = decodeWidgetManifest(JSON.parse(files["widget.json"]));
-      if (!manifest.sizes.includes(manifest.defaultSize)) {
-        return {
-          ok: false,
-          errors: [`defaultSize "${manifest.defaultSize}" must be included in sizes`],
-          warnings,
-          sizesChecked,
-        };
-      }
+      manifest = readManifest(slug, files["widget.json"]);
     } catch (err) {
       return {
         ok: false,
@@ -674,70 +725,64 @@ export class WidgetRunner {
       throw new Error(`Custom widget not found or invalid: ${input.widgetId}`);
     }
 
-    const req = capabilitiesRequireApproval(widget.manifest.capabilities);
-    const capDigest = sha256Hex(canonicalJson(widget.manifest.capabilities));
-    const approval = this.store.getActiveWidgetApproval(widget.id);
-
-    if (req.needsSettingsWrite || req.needsTerminalOperate) {
-      const valid =
-        approval !== null &&
-        approval.capabilitiesDigest === capDigest &&
-        (!req.bindsCodeDigest || approval.codeDigest === widget.codeDigest);
-      if (!valid) {
-        if (widget.status !== "needs_approval") {
-          this.store.saveWidget(input.actor, { ...widget, status: "needs_approval", updatedAt: nowIso() });
-        }
-        throw new Error(
-          `Widget "${widget.slug}" requires fresh capability approval (code or capabilities changed).`,
-        );
-      }
-    }
-
     if (isBuiltinWidgetSlug(widget.slug)) {
       throw new Error(`Built-in widget "${widget.slug}" cannot be refreshed via custom sandbox.`);
     }
-    const customSlug = widget.slug as WidgetSlug;
-    const files = this.repo.readFiles(customSlug);
+    if (widget.status === "needs_approval") {
+      throw new Error(`Widget "${widget.slug}" requires fresh capability approval (code or capabilities changed).`);
+    }
+    if (widget.status !== "ok") {
+      throw new Error(`Cannot refresh widget "${widget.slug}" while ${widget.status}.`);
+    }
+    const manifest = widget.manifest;
     const config = input.config ?? {};
-    const configDigest = sha256Hex(canonicalJson(config));
-    const startMs = Date.now();
+    const configDigest = widgetConfigDigest(config);
+    const startMs = epochMillis();
 
-    try {
-      const result = await this.withSlot(() =>
-        this.sandbox.run({
+    return this.withSlot(async () => {
+      const current = this.requireCurrentWidget(widget);
+      const files = this.readCurrentFiles(input.actor, widget);
+      if (!this.hasRequiredApproval(widget.id, manifest.capabilities, widget.codeDigest)) {
+        this.store.saveWidget(input.actor, { ...current, status: "needs_approval", updatedAt: nowIso() });
+        throw new Error(`Widget "${widget.slug}" requires fresh capability approval (code or capabilities changed).`);
+      }
+      let snapshot: WidgetSnapshot;
+      try {
+        const result = await this.sandbox.run({
           slug: widget.slug,
           files,
-          manifest: widget.manifest!,
-          approvedCapabilities: widget.manifest!.capabilities,
+          manifest,
+          approvedCapabilities: manifest.capabilities,
           size: input.size,
           config,
           bridge: this.bridge,
-        }),
-      );
-      const validatedTree = decodeWidgetUiNode(result.tree);
-      return this.store.saveWidgetSnapshot(input.actor, {
-        widgetId: widget.id,
-        size: input.size,
-        configDigest,
-        tree: validatedTree,
-        data: result.data,
-        error: null,
-        refreshedAt: nowIso(),
-        durationMs: result.durationMs,
-      });
-    } catch (err) {
-      const previous = this.getExistingSnapshotData(widget.id, input.size, configDigest);
-      return this.store.saveWidgetSnapshot(input.actor, {
-        widgetId: widget.id,
-        size: input.size,
-        configDigest,
-        tree: previous?.tree ?? null,
-        data: previous?.data ?? null,
-        error: err instanceof Error ? err.message : String(err),
-        refreshedAt: nowIso(),
-        durationMs: Math.max(1, Date.now() - startMs),
-      });
-    }
+        });
+        snapshot = {
+          widgetId: widget.id,
+          size: input.size,
+          configDigest,
+          tree: decodeWidgetUiNode(result.tree),
+          data: result.data,
+          error: null,
+          refreshedAt: nowIso(),
+          durationMs: result.durationMs,
+        };
+      } catch (err) {
+        const previous = this.getExistingSnapshotData(widget.id, input.size, configDigest);
+        snapshot = {
+          widgetId: widget.id,
+          size: input.size,
+          configDigest,
+          tree: previous?.tree ?? null,
+          data: previous?.data ?? null,
+          error: err instanceof Error ? err.message : String(err),
+          refreshedAt: nowIso(),
+          durationMs: Math.max(1, epochMillis() - startMs),
+        };
+      }
+      this.requireCurrentWidget(widget);
+      return this.store.saveWidgetSnapshot(input.actor, snapshot);
+    });
   }
 
   /**
@@ -760,7 +805,7 @@ export class WidgetRunner {
     }
   }
 
-  async runScheduledRefreshes(nowMs = Date.now()): Promise<number> {
+  async runScheduledRefreshes(nowMs = epochMillis()): Promise<number> {
     const snap = this.store.getSnapshot();
     const customWidgets = new Map<WidgetId, WidgetRecord>();
     for (const widget of snap.widgets) {
@@ -789,8 +834,7 @@ export class WidgetRunner {
       if (!widget || !widget.manifest) continue;
 
       const config = bw.config ?? {};
-      const configDigest = sha256Hex(canonicalJson(config));
-      const key = `${widget.id}:${bw.size}:${configDigest}`;
+      const key = `${widget.id}:${bw.size}:${bw.configDigest}`;
       if (seenKeys.has(key) || this.inFlightRefreshes.has(key)) continue;
       seenKeys.add(key);
 
@@ -837,14 +881,16 @@ export class WidgetRunner {
   private async withSlot<T>(fn: () => Promise<T>): Promise<T> {
     if (this.activeCount >= WIDGET_LIMITS.maxConcurrentRefreshes) {
       await new Promise<void>((resolve) => this.waitQueue.push(resolve));
+    } else {
+      this.activeCount += 1;
     }
-    this.activeCount += 1;
     try {
       return await fn();
     } finally {
-      this.activeCount -= 1;
+      // Hand the reserved slot directly to the next waiter.
       const next = this.waitQueue.shift();
       if (next) next();
+      else this.activeCount -= 1;
     }
   }
 }

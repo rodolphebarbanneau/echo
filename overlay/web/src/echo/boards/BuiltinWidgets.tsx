@@ -1,3 +1,8 @@
+import { useOrderedActions } from "../sidebar/useSidebarOutline";
+import { threadRouteState } from "../sidebar/threadRouteState";
+import { filterThreadsForSpace } from "../sidebar/scope";
+import { SpaceIcon } from "../components/SpaceIcon";
+import { commandSummary } from "../goals/GoalView.logic";
 import {
   selectHandledForYouActions,
   selectOpenActions,
@@ -5,29 +10,29 @@ import {
 } from "@echo/client-runtime/state/actions";
 import { selectFleetEnvironments } from "@echo/client-runtime/state/fleet";
 import { selectGoalProgress, selectLeadGoal } from "@echo/client-runtime/state/goals";
-import { selectProjectPolicy, selectProjectRules } from "@echo/client-runtime/state/policy";
+import { selectSpacePolicy, selectSpaceRules } from "@echo/client-runtime/state/policy";
 import {
-  selectActiveProjects,
-  selectEchoProjectForT3Project,
-  selectProjectMembers,
-} from "@echo/client-runtime/state/projects";
+  selectActiveSpaces,
+  selectThreadSpaceId,
+  selectSpaceProjects,
+} from "@echo/client-runtime/state/spaces";
 import type { EchoClientState } from "@echo/client-runtime/sync";
 import {
-  DEFAULT_PROJECT_BUDGETS,
+  DEFAULT_SPACE_BUDGETS,
   ECHO_RPC_METHODS,
   type ActionId,
   type BuiltinWidgetSlug,
-  type EchoProject,
-  type EchoProjectId,
+  type Space,
+  type SpaceId,
   type EffectRecord,
   type Goal,
   type GoalId,
-  type ThreadId,
   type WidgetSize,
 } from "@echo/contracts";
 import { useNavigate } from "@tanstack/react-router";
 import {
   ActivityIcon,
+  BrainIcon,
   CheckCheckIcon,
   CheckCircle2Icon,
   CheckIcon,
@@ -48,25 +53,25 @@ import {
   SunIcon,
   TargetIcon,
 } from "lucide-react";
-import { createContext, useContext, useEffect, useState } from "react";
+import { createContext, type ReactNode, useContext, useEffect, useState } from "react";
 import { useEcho } from "../EchoProvider";
 import { CreateGoalDialog } from "../components/CreateGoalDialog";
-import { CreateProjectDialog } from "../components/CreateProjectDialog";
+import { CreateSpaceDialog } from "../components/CreateSpaceDialog";
 import {
-  ECHO_PROJECT_COLORS,
+  SPACE_COLORS,
   EchoMark,
   GoalMeter,
-  ProjectMonogram,
   formatShortDate,
   isPastDue,
   shortAge,
 } from "../components/EchoBrand";
-import { isEditableOrModalActive } from "../echoKeys";
+import { BoardActionContext, useOpenAction } from "../actions/useActionOrigin";
+import { isEditableOrModalActive, shouldIgnoreEchoKey } from "../echoKeys";
 import {
   buildScratchRootsByEnvironment,
   isT3ProjectScratch,
-  useEchoNewThread,
-} from "../hooks/useEchoNewThread";
+  startNewThread,
+} from "../sidebar/newThread";
 import { useBoardEditStore } from "../stores/boardEditStore";
 import {
   useOrchestratorPanelStore,
@@ -94,7 +99,7 @@ export interface BuiltinWidgetMeta {
   readonly title: string;
   readonly description: string;
   readonly defaultSize: WidgetSize;
-  readonly scopes: "both" | "home" | "project";
+  readonly scopes: "both" | "root" | "space";
   readonly bare?: boolean;
 }
 
@@ -106,17 +111,17 @@ export const BUILTIN_WIDGET_META: Record<BuiltinWidgetSlug, BuiltinWidgetMeta> =
     scopes: "both",
     bare: true,
   },
-  by_project: {
-    title: "By project",
-    description: "Each project in one line: waiting actions, active threads, and lead goal",
+  by_space: {
+    title: "By space",
+    description: "Each space in one line: waiting actions, active threads, and lead goal",
     defaultSize: "xl",
-    scopes: "home",
+    scopes: "root",
   },
   goals: {
     title: "Goals",
     description: "Every goal, check progress, due dates, and continuous loops",
     defaultSize: "xl",
-    scopes: "project",
+    scopes: "space",
   },
   in_progress: {
     title: "In progress",
@@ -132,7 +137,8 @@ export const BUILTIN_WIDGET_META: Record<BuiltinWidgetSlug, BuiltinWidgetMeta> =
   },
   handled_for_you: {
     title: "Recent decisions",
-    description: "Actions decided by you or handled automatically by Echo, each auditable and undoable",
+    description:
+      "Actions decided by you or handled automatically by Echo, each auditable and undoable",
     defaultSize: "l",
     scopes: "both",
   },
@@ -150,9 +156,9 @@ export const BUILTIN_WIDGET_META: Record<BuiltinWidgetSlug, BuiltinWidgetMeta> =
   },
   usage_and_limits: {
     title: "Usage & limits",
-    description: "Fleet connectivity, wake budgets, and project capacity",
+    description: "Fleet connectivity, wake budgets, and space capacity",
     defaultSize: "l",
-    scopes: "home",
+    scopes: "root",
   },
   where_it_works: {
     title: "Where it works",
@@ -161,16 +167,16 @@ export const BUILTIN_WIDGET_META: Record<BuiltinWidgetSlug, BuiltinWidgetMeta> =
     scopes: "both",
   },
   rules: {
-    title: "Project rules",
-    description: "How far the orchestrator goes by itself in this project",
+    title: "Space rules",
+    description: "How far the orchestrator goes by itself in this space",
     defaultSize: "s",
-    scopes: "project",
+    scopes: "space",
   },
 };
 
 export const BUILTIN_WIDGET_TITLES: Record<BuiltinWidgetSlug, string> = {
   brief: BUILTIN_WIDGET_META.brief.title,
-  by_project: BUILTIN_WIDGET_META.by_project.title,
+  by_space: BUILTIN_WIDGET_META.by_space.title,
   goals: BUILTIN_WIDGET_META.goals.title,
   in_progress: BUILTIN_WIDGET_META.in_progress.title,
   landed: BUILTIN_WIDGET_META.landed.title,
@@ -223,61 +229,54 @@ export const OrbitBoardEmbedContext = createContext<OrbitBoardEmbedContextValue>
 function useBoardNavigation(overrides?: {
   readonly embeddedInOrbit?: boolean | undefined;
   readonly onAskOrchestrator?: (() => void) | undefined;
-  readonly echoProjectId?: EchoProjectId | null | undefined;
+  readonly spaceId?: SpaceId | null | undefined;
 }) {
   const navigate = useNavigate();
   const embed = useContext(OrbitBoardEmbedContext);
   const embeddedInOrbit = overrides?.embeddedInOrbit ?? embed.embeddedInOrbit;
   const onAskOrchestrator = overrides?.onAskOrchestrator ?? embed.onAskOrchestrator;
-  const targetProjectId = overrides?.echoProjectId ?? null;
+  const targetSpaceId = overrides?.spaceId ?? null;
 
-  const openAction = (actionId: ActionId) => {
+  const launch = useOpenAction();
+  const openAction = (actionId: ActionId) =>
+    launch(actionId, {
+      spaceId: targetSpaceId,
+      presentation: embeddedInOrbit ? "orbit" : "standard",
+    });
+
+  const openSpace = (spaceId: SpaceId) => {
     if (embeddedInOrbit) {
       void navigate({
-        to: "/echo/orbit/actions/$actionId",
-        params: { actionId },
+        to: "/echo/orbit/spaces/$spaceId",
+        params: { spaceId },
       });
     } else {
       void navigate({
-        to: "/echo/actions/$actionId",
-        params: { actionId },
+        to: "/echo/spaces/$spaceId",
+        params: { spaceId },
       });
     }
   };
 
-  const openProject = (projectId: EchoProjectId) => {
+  const openGoal = (spaceId: SpaceId, goalId: GoalId) => {
     if (embeddedInOrbit) {
       void navigate({
-        to: "/echo/orbit/projects/$projectId",
-        params: { projectId },
+        to: "/echo/orbit/spaces/$spaceId/goals/$goalId",
+        params: { spaceId, goalId },
       });
     } else {
       void navigate({
-        to: "/echo/projects/$projectId",
-        params: { projectId },
-      });
-    }
-  };
-
-  const openGoal = (projectId: EchoProjectId, goalId: GoalId) => {
-    if (embeddedInOrbit) {
-      void navigate({
-        to: "/echo/orbit/projects/$projectId/goals/$goalId",
-        params: { projectId, goalId },
-      });
-    } else {
-      void navigate({
-        to: "/echo/projects/$projectId/goals/$goalId",
-        params: { projectId, goalId },
+        to: "/echo/spaces/$spaceId/goals/$goalId",
+        params: { spaceId, goalId },
       });
     }
   };
 
   const openOrchestratorRoute = () => {
-    if (targetProjectId) {
+    if (targetSpaceId) {
       void navigate({
-        to: "/echo/projects/$projectId/orchestrator",
-        params: { projectId: targetProjectId },
+        to: "/echo/spaces/$spaceId/orchestrator",
+        params: { spaceId: targetSpaceId },
       });
     } else {
       void navigate({ to: "/echo/orchestrator" });
@@ -295,17 +294,17 @@ function useBoardNavigation(overrides?: {
 
   const openActionsSurface = (filter: ActionsSurfaceFilter = "all") => {
     if (embeddedInOrbit) {
-      if (targetProjectId) {
+      if (targetSpaceId) {
         void navigate({
-          to: "/echo/orbit/projects/$projectId",
-          params: { projectId: targetProjectId },
+          to: "/echo/orbit/spaces/$spaceId",
+          params: { spaceId: targetSpaceId },
         });
       } else if (onAskOrchestrator) {
         onAskOrchestrator();
       }
       return;
     }
-    const scopeKey = targetProjectId ?? "home";
+    const scopeKey = targetSpaceId ?? "root";
     useOrchestratorPanelStore.getState().openScopePanel(scopeKey, {
       surface: { id: "actions", kind: "actions" },
       actionsFilter: filter,
@@ -317,7 +316,7 @@ function useBoardNavigation(overrides?: {
     navigate,
     embeddedInOrbit,
     openAction,
-    openProject,
+    openSpace,
     openGoal,
     askOrchestrator,
     openActionsSurface,
@@ -337,14 +336,12 @@ export function BuiltinWidgetIcon({
   switch (slug) {
     case "brief":
       return <SunIcon className={iconClass} />;
-    case "by_project":
+    case "by_space":
       return <LayoutGridIcon className={iconClass} />;
     case "goals":
       return <TargetIcon className={iconClass} />;
     case "in_progress":
-      return (
-        <LoaderCircleIcon className={cn(iconClass, spinning && "text-info")} />
-      );
+      return <LoaderCircleIcon className={cn(iconClass, spinning && "text-info")} />;
     case "landed":
       return <CheckIcon className={iconClass} />;
     case "handled_for_you":
@@ -364,7 +361,8 @@ export function BuiltinWidgetIcon({
 
 type ThreadShell = ReturnType<typeof useT3ThreadShells>[number];
 
-const MASTER_ORCHESTRATOR_WORKSPACE_PATTERN = /(?:^|[\\/])(?:orchestrators|widget-builders)(?:[\\/]|$)/;
+const MASTER_ORCHESTRATOR_WORKSPACE_PATTERN =
+  /(?:^|[\\/])(?:orchestrators|widget-builders)(?:[\\/]|$)/;
 
 function isMasterOrchestratorWorkspace(
   state: EchoClientState,
@@ -379,39 +377,17 @@ function isMasterOrchestratorWorkspace(
   return !env || env.role === "master";
 }
 
-function collectOrchestratorIds(state: EchoClientState): ReadonlySet<ThreadId> {
-  const ids = new Set<ThreadId>();
-  if (state.homeOrchestratorThreadId) {
-    ids.add(state.homeOrchestratorThreadId);
-  }
-  for (const project of state.projects.values()) {
-    if (project.orchestratorThreadId) ids.add(project.orchestratorThreadId);
-  }
-  for (const wake of state.wakes.values()) {
-    if (wake.orchestratorThreadId) ids.add(wake.orchestratorThreadId);
-  }
-  for (const widget of state.widgets.values()) {
-    if (widget.builderThreadId) ids.add(widget.builderThreadId);
-  }
-  return ids;
-}
-
 function isThreadRunning(thread: ThreadShell): boolean {
   if (thread.remoteWorking) return true;
   const status = thread.runtime?.status;
   return (
-    status === "running" ||
-    status === "starting" ||
-    status === "preparing" ||
-    status === "queued"
+    status === "running" || status === "starting" || status === "preparing" || status === "queued"
   );
 }
 
 function isThreadWaiting(thread: ThreadShell): boolean {
   return (
-    thread.runtime?.status === "waiting" ||
-    thread.hasPendingApprovals ||
-    thread.hasPendingUserInput
+    thread.runtime?.status === "waiting" || thread.hasPendingApprovals || thread.hasPendingUserInput
   );
 }
 
@@ -431,14 +407,11 @@ function isThreadLiveInProgress(thread: ThreadShell): boolean {
   return isThreadRunning(thread) || isThreadWaiting(thread) || isThreadFailed(thread);
 }
 
-function memberKeySetForProject(
-  state: EchoClientState,
-  echoProjectId: EchoProjectId,
-): ReadonlySet<string> {
+function memberKeySetForSpace(state: EchoClientState, spaceId: SpaceId): ReadonlySet<string> {
   const set = new Set<string>();
   for (const m of state.members) {
-    if (m.echoProjectId === echoProjectId) {
-      set.add(`${m.environmentId}:${m.t3ProjectId}`);
+    if (m.spaceId === spaceId) {
+      set.add(`${m.project.environmentId}:${m.project.projectId}`);
     }
   }
   return set;
@@ -447,20 +420,10 @@ function memberKeySetForProject(
 export function selectScopedWorkThreads(
   state: EchoClientState,
   t3Threads: ReadonlyArray<ThreadShell>,
-  echoProjectId: EchoProjectId | null,
+  spaceId: SpaceId | null,
 ): ReadonlyArray<ThreadShell> {
-  const orchestratorIds = collectOrchestratorIds(state);
-  const memberKeys = echoProjectId ? memberKeySetForProject(state, echoProjectId) : null;
-
-  return t3Threads
-    .filter((t) => {
-      if (t.deletedAt !== null || t.archivedAt !== null) return false;
-      if (orchestratorIds.has(t.id)) return false;
-      if (!memberKeys) return true;
-      if (memberKeys.has(`${t.environmentId}:${t.projectId}`)) return true;
-      const managed = state.managedThreads.get(`${t.environmentId}:${t.id}`);
-      return managed?.echoProjectId === echoProjectId;
-    })
+  return filterThreadsForSpace(state, t3Threads, spaceId, true)
+    .filter((thread) => thread.deletedAt === null && thread.archivedAt === null)
     .sort((a, b) => {
       const aRank = isThreadWorking(a) ? 2 : isThreadFailed(a) ? 1 : 0;
       const bRank = isThreadWorking(b) ? 2 : isThreadFailed(b) ? 1 : 0;
@@ -472,17 +435,17 @@ export function selectScopedWorkThreads(
 function effectMatchesScope(
   state: EchoClientState,
   effect: EffectRecord,
-  echoProjectId: EchoProjectId | null,
+  spaceId: SpaceId | null,
   memberKeys: ReadonlySet<string> | null,
 ): boolean {
-  if (echoProjectId === null) return true;
+  if (spaceId === null) return true;
   if (effect.actionId) {
     const act = state.actions.get(effect.actionId);
-    if (act) return act.echoProjectId === echoProjectId;
+    if (act) return act.spaceId === spaceId;
   }
   if (effect.wakeId) {
     const wake = state.wakes.get(effect.wakeId);
-    if (wake) return wake.echoProjectId === echoProjectId;
+    if (wake) return wake.spaceId === spaceId;
   }
   if ("projectId" in effect.payload && memberKeys) {
     return memberKeys.has(`${effect.payload.environmentId}:${effect.payload.projectId}`);
@@ -492,13 +455,13 @@ function effectMatchesScope(
 
 function selectScopedMergedEffects(
   state: EchoClientState,
-  echoProjectId: EchoProjectId | null,
+  spaceId: SpaceId | null,
 ): ReadonlyArray<EffectRecord> {
-  const memberKeys = echoProjectId ? memberKeySetForProject(state, echoProjectId) : null;
+  const memberKeys = spaceId ? memberKeySetForSpace(state, spaceId) : null;
   const out: Array<EffectRecord> = [];
   for (const eff of state.effects.values()) {
     if (eff.kind !== "merge_pr" || eff.status !== "done") continue;
-    if (!effectMatchesScope(state, eff, echoProjectId, memberKeys)) continue;
+    if (!effectMatchesScope(state, eff, spaceId, memberKeys)) continue;
     out.push(eff);
   }
   return out.sort((a, b) =>
@@ -509,27 +472,27 @@ function selectScopedMergedEffects(
 export function getBuiltinWidgetHeaderCount(
   slug: BuiltinWidgetSlug,
   state: EchoClientState,
-  echoProjectId: EchoProjectId | null,
+  spaceId: SpaceId | null,
   t3Threads: ReadonlyArray<ThreadShell>,
 ): { readonly count: number | null; readonly spinning: boolean } {
   switch (slug) {
     case "in_progress": {
-      const scoped = selectScopedWorkThreads(state, t3Threads, echoProjectId);
+      const scoped = selectScopedWorkThreads(state, t3Threads, spaceId);
       const live = scoped.filter(isThreadLiveInProgress);
       const working = scoped.filter(isThreadWorking).length;
       return { count: live.length > 0 ? live.length : null, spinning: working > 0 };
     }
     case "landed": {
-      const merged = selectScopedMergedEffects(state, echoProjectId).length;
+      const merged = selectScopedMergedEffects(state, spaceId).length;
       return { count: merged > 0 ? merged : null, spinning: false };
     }
     case "handled_for_you": {
-      const past = selectPastActions(state, echoProjectId).length;
+      const past = selectPastActions(state, spaceId).length;
       return { count: past > 0 ? past : null, spinning: false };
     }
     case "goals": {
       const goals = [...state.goals.values()].filter(
-        (g) => echoProjectId === null || g.echoProjectId === echoProjectId,
+        (g) => spaceId === null || g.spaceId === spaceId,
       );
       return { count: goals.length > 0 ? goals.length : null, spinning: false };
     }
@@ -539,11 +502,11 @@ export function getBuiltinWidgetHeaderCount(
 }
 
 /**
- * Calm first-run card shown on Home Board when the workspace has no projects, no open Actions,
- * and no work threads yet. Surfaces `+ New project`, 1-click import for detected T3 repositories,
+ * Calm first-run card shown on Root Board when the workspace has no spaces, no open Actions,
+ * and no work threads yet. Surfaces `+ New space`, 1-click import for detected T3 repositories,
  * and a compact link to connect a worker machine.
  */
-export function HomeGettingStartedCard({
+export function RootGettingStartedCard({
   state,
   embeddedInOrbit,
   onAskOrchestrator,
@@ -555,17 +518,18 @@ export function HomeGettingStartedCard({
   const {
     navigate,
     embeddedInOrbit: isEmbedded,
-    openProject,
+    openSpace,
   } = useBoardNavigation({ embeddedInOrbit, onAskOrchestrator });
   const { mutate } = useEcho();
-  const { startNewThread } = useEchoNewThread();
   const t3Projects = useT3Projects();
   const serverConfigs = useT3ServerConfigs();
-  const [createProjectOpen, setCreateProjectOpen] = useState(false);
+  const [createSpaceOpen, setCreateSpaceOpen] = useState(false);
   const [importingKey, setImportingKey] = useState<string | null>(null);
 
   const scratchRootsByEnv = buildScratchRootsByEnvironment(serverConfigs);
-  const linkedKeys = new Set(state.members.map((m) => `${m.environmentId}:${m.t3ProjectId}`));
+  const linkedKeys = new Set(
+    state.members.map((m) => `${m.project.environmentId}:${m.project.projectId}`),
+  );
   const unlinkedRepos = t3Projects.filter(
     (repo) =>
       !linkedKeys.has(`${repo.environmentId}:${repo.id}`) &&
@@ -573,30 +537,27 @@ export function HomeGettingStartedCard({
       !isT3ProjectScratch(repo, scratchRootsByEnv),
   );
 
-  const handleQuickImportRepo = async (
-    repo: (typeof t3Projects)[number],
-    colorIndex: number,
-  ) => {
+  const handleQuickImportRepo = async (repo: (typeof t3Projects)[number], colorIndex: number) => {
     const key = `${repo.environmentId}:${repo.id}`;
     if (importingKey) return;
     setImportingKey(key);
     try {
-      const color = ECHO_PROJECT_COLORS[colorIndex % ECHO_PROJECT_COLORS.length]!;
-      const created = await mutate<EchoProject>(ECHO_RPC_METHODS.projectsCreate, {
+      const color = SPACE_COLORS[colorIndex % SPACE_COLORS.length]!;
+      const created = await mutate<Space>(ECHO_RPC_METHODS.spacesCreate, {
         name: repo.title,
         color,
       });
-      await mutate(ECHO_RPC_METHODS.projectsAddMember, {
-        echoProjectId: created.id,
+      await mutate(ECHO_RPC_METHODS.spacesAddMember, {
+        spaceId: created.id,
         environmentId: repo.environmentId,
-        t3ProjectId: repo.id,
+        projectId: repo.id,
       });
       toastManager.add({
         title: `Created "${created.name}"`,
         description: "Linked repository and prepared its board.",
         type: "success",
       });
-      openProject(created.id);
+      openSpace(created.id);
     } catch (err) {
       toastManager.add({
         title: "Could not import repository",
@@ -616,12 +577,12 @@ export function HomeGettingStartedCard({
             <div className="space-y-1">
               <h2 className="text-sm font-medium text-foreground">Get started</h2>
               <p className="max-w-[56ch] text-xs leading-relaxed text-muted-foreground">
-                Group repositories, goals, and rules into a project so Echo can track progress and
+                Group repositories, goals, and rules into a space so Echo can track progress and
                 bring you only the Actions that need your call.
               </p>
             </div>
             <div className="flex flex-wrap items-center gap-2">
-              <Button size="sm" onClick={() => void startNewThread()}>
+              <Button size="sm" onClick={startNewThread}>
                 <SquarePenIcon className="size-3.5" />
                 <span>New thread</span>
               </Button>
@@ -633,9 +594,9 @@ export function HomeGettingStartedCard({
                 <FolderPlusIcon className="size-3.5" />
                 <span>Add repository</span>
               </Button>
-              <Button size="sm" variant="outline" onClick={() => setCreateProjectOpen(true)}>
+              <Button size="sm" variant="outline" onClick={() => setCreateSpaceOpen(true)}>
                 <PlusIcon className="size-3.5" />
-                <span>New project</span>
+                <span>New space</span>
               </Button>
               <Button
                 size="sm"
@@ -685,7 +646,7 @@ export function HomeGettingStartedCard({
                         onClick={() => void handleQuickImportRepo(repo, idx)}
                       >
                         <PlusIcon className="size-3" />
-                        <span>{busy ? "Importing…" : "Create project"}</span>
+                        <span>{busy ? "Importing…" : "Create space"}</span>
                       </Button>
                     </li>
                   );
@@ -696,10 +657,10 @@ export function HomeGettingStartedCard({
         </div>
       </div>
 
-      <CreateProjectDialog
-        open={createProjectOpen}
-        onOpenChange={setCreateProjectOpen}
-        {...(isEmbedded ? { onCreated: (created) => openProject(created.id) } : {})}
+      <CreateSpaceDialog
+        open={createSpaceOpen}
+        onOpenChange={setCreateSpaceOpen}
+        {...(isEmbedded ? { onCreated: (created) => openSpace(created.id) } : {})}
       />
     </>
   );
@@ -712,15 +673,17 @@ export function HomeGettingStartedCard({
 export function BuiltinWidgetContent({
   slug,
   state,
-  echoProjectId,
-  hideNewProjectCta = false,
+  spaceId,
+  hideNewSpaceCta = false,
+  optionsMenu,
   embeddedInOrbit,
   onAskOrchestrator,
 }: {
   readonly slug: BuiltinWidgetSlug;
   readonly state: EchoClientState;
-  readonly echoProjectId: EchoProjectId | null;
-  readonly hideNewProjectCta?: boolean | undefined;
+  readonly spaceId: SpaceId | null;
+  readonly hideNewSpaceCta?: boolean | undefined;
+  readonly optionsMenu?: ReactNode;
   readonly embeddedInOrbit?: boolean | undefined;
   readonly onAskOrchestrator?: (() => void) | undefined;
 }) {
@@ -731,30 +694,31 @@ export function BuiltinWidgetContent({
         return (
           <BriefWidget
             state={state}
-            echoProjectId={echoProjectId}
-            hideNewProjectCta={hideNewProjectCta}
+            spaceId={spaceId}
+            hideNewSpaceCta={hideNewSpaceCta}
+            optionsMenu={optionsMenu}
           />
         );
-      case "by_project":
-        return <ByProjectWidget state={state} />;
+      case "by_space":
+        return <BySpaceWidget state={state} />;
       case "goals":
-        return <GoalsWidget state={state} echoProjectId={echoProjectId} />;
+        return <GoalsWidget state={state} spaceId={spaceId} />;
       case "in_progress":
-        return <InProgressWidget state={state} echoProjectId={echoProjectId} />;
+        return <InProgressWidget state={state} spaceId={spaceId} />;
       case "landed":
-        return <LandedWidget state={state} echoProjectId={echoProjectId} />;
+        return <LandedWidget state={state} spaceId={spaceId} />;
       case "handled_for_you":
-        return <HandledForYouWidget state={state} echoProjectId={echoProjectId} />;
+        return <HandledForYouWidget state={state} spaceId={spaceId} />;
       case "pull_requests":
-        return <PullRequestsWidget state={state} echoProjectId={echoProjectId} />;
+        return <PullRequestsWidget state={state} spaceId={spaceId} />;
       case "builds":
-        return <BuildsWidget state={state} echoProjectId={echoProjectId} />;
+        return <BuildsWidget state={state} spaceId={spaceId} />;
       case "usage_and_limits":
-        return <UsageAndLimitsWidget state={state} echoProjectId={echoProjectId} />;
+        return <UsageAndLimitsWidget state={state} spaceId={spaceId} />;
       case "where_it_works":
-        return <WhereItWorksWidget state={state} echoProjectId={echoProjectId} />;
+        return <WhereItWorksWidget state={state} spaceId={spaceId} />;
       case "rules":
-        return <RulesWidget state={state} echoProjectId={echoProjectId} />;
+        return <RulesWidget state={state} spaceId={spaceId} />;
     }
   })();
 
@@ -779,42 +743,46 @@ export function BuiltinWidgetContent({
 
 function BriefWidget({
   state,
-  echoProjectId,
-  hideNewProjectCta = false,
+  spaceId,
+  hideNewSpaceCta = false,
+  optionsMenu,
 }: {
   readonly state: EchoClientState;
-  readonly echoProjectId: EchoProjectId | null;
-  readonly hideNewProjectCta?: boolean | undefined;
+  readonly spaceId: SpaceId | null;
+  readonly hideNewSpaceCta?: boolean | undefined;
+  readonly optionsMenu?: ReactNode;
 }) {
-  const {
-    navigate,
-    embeddedInOrbit,
-    openAction,
-    openProject,
-    openGoal,
-    askOrchestrator,
-  } = useBoardNavigation({ echoProjectId });
+  const { embeddedInOrbit, openAction, openSpace, openGoal, askOrchestrator } = useBoardNavigation({
+    spaceId,
+  });
   const t3Threads = useT3ThreadShells();
   const editing = useBoardEditStore((s) => s.editing);
   const nowMs = useClockMs(30_000);
-  const [createProjectOpen, setCreateProjectOpen] = useState(false);
+  const [createSpaceOpen, setCreateSpaceOpen] = useState(false);
   const [createGoalOpen, setCreateGoalOpen] = useState(false);
 
-  const project = echoProjectId ? (state.projects.get(echoProjectId) ?? null) : null;
-  const openActions = selectOpenActions(state, echoProjectId);
+  const space = spaceId ? (state.spaces.get(spaceId) ?? null) : null;
+  const workspaceActions = useOrderedActions(selectOpenActions(state, spaceId), spaceId);
+  const openActions = useContext(BoardActionContext)?.actions ?? workspaceActions;
   const firstAction = openActions[0] ?? null;
-  const scopedThreads = selectScopedWorkThreads(state, t3Threads, echoProjectId);
+  const scopedThreads = selectScopedWorkThreads(state, t3Threads, spaceId);
   const workingCount = scopedThreads.filter(isThreadWorking).length;
-  const landedCount = selectScopedMergedEffects(state, echoProjectId).length;
-  const handledCount = selectHandledForYouActions(state, echoProjectId).length;
+  const landedCount = selectScopedMergedEffects(state, spaceId).length;
+  const handledCount = selectHandledForYouActions(state, spaceId).length;
 
   useEffect(() => {
     if (!firstAction || editing) return;
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== "Enter" || event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) {
+      if (
+        event.key !== "Enter" ||
+        event.metaKey ||
+        event.ctrlKey ||
+        event.altKey ||
+        event.shiftKey
+      ) {
         return;
       }
-      if (isEditableOrModalActive(event.target)) return;
+      if (shouldIgnoreEchoKey(event) || isEditableOrModalActive(event.target)) return;
       if (
         typeof document !== "undefined" &&
         document.querySelector(
@@ -831,21 +799,11 @@ function BriefWidget({
         return;
       }
       event.preventDefault();
-      if (embeddedInOrbit) {
-        void navigate({
-          to: "/echo/orbit/actions/$actionId",
-          params: { actionId: firstAction.id },
-        });
-      } else {
-        void navigate({
-          to: "/echo/actions/$actionId",
-          params: { actionId: firstAction.id },
-        });
-      }
+      openAction(firstAction.id);
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [editing, embeddedInOrbit, firstAction, navigate]);
+  }, [editing, firstAction, openAction]);
 
   const primaryLine =
     openActions.length === 0
@@ -864,26 +822,28 @@ function BriefWidget({
   const secondaryLine =
     secondaryParts.length > 0 ? `${secondaryParts.join(" · ")}.` : "Nothing is running.";
   const dateTimeLabel = formatBriefKickerDateTime(nowMs);
-  const primaryActionLabel =
-    openActions.length === 1 ? "See what waits" : "Start with the first";
+  const primaryActionLabel = openActions.length === 1 ? "See what waits" : "Start with the first";
 
   return (
     <div className="pb-1">
-      <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
-        <EchoMark size={16} working={workingCount > 0} />
-        {project ? (
-          <>
-            <span className="inline-flex items-center gap-1.5 font-medium text-foreground/90">
-              <ProjectMonogram name={project.name} color={project.color} size="xs" />
-              <span>{project.name}</span>
-            </span>
-            <span aria-hidden="true" className="opacity-45">
-              ·
-            </span>
-          </>
-        ) : null}
-        <span className="tabular-nums">{dateTimeLabel}</span>
-      </div>
+      <header className="flex min-h-7 items-center justify-between gap-2">
+        <div className="flex min-w-0 flex-wrap items-center gap-2 text-xs text-muted-foreground">
+          <EchoMark size={16} working={workingCount > 0} />
+          {space ? (
+            <>
+              <span className="inline-flex min-w-0 max-w-full items-center gap-1.5 font-medium text-foreground/90">
+                <SpaceIcon space={space} size={14} />
+                <span className="truncate">{space.name}</span>
+              </span>
+              <span aria-hidden="true" className="opacity-45">
+                ·
+              </span>
+            </>
+          ) : null}
+          <span className="tabular-nums">{dateTimeLabel}</span>
+        </div>
+        {optionsMenu}
+      </header>
 
       <h1 className="mt-3.5 max-w-[26ch] text-[26px] leading-[1.16] font-semibold tracking-[-0.024em] text-balance text-foreground sm:text-[32px]">
         {primaryLine}{" "}
@@ -900,44 +860,44 @@ function BriefWidget({
               </Kbd>
             </Button>
             <Button variant="outline" onClick={askOrchestrator}>
-              <SquarePenIcon className="size-3.5" />
+              <BrainIcon className="size-3.5" />
               <span>Ask for something new</span>
             </Button>
           </>
         ) : (
           <>
             <Button variant="outline" onClick={askOrchestrator}>
-              <SquarePenIcon className="size-3.5" />
+              <BrainIcon className="size-3.5" />
               <span>Ask for something new</span>
             </Button>
-            {echoProjectId ? (
+            {spaceId ? (
               <Button variant="outline" onClick={() => setCreateGoalOpen(true)}>
                 <PlusIcon className="size-3.5" />
                 <span>New goal</span>
               </Button>
-            ) : !hideNewProjectCta ? (
-              <Button variant="outline" onClick={() => setCreateProjectOpen(true)}>
+            ) : !hideNewSpaceCta ? (
+              <Button variant="outline" onClick={() => setCreateSpaceOpen(true)}>
                 <PlusIcon className="size-3.5" />
-                <span>New project</span>
+                <span>New space</span>
               </Button>
             ) : null}
           </>
         )}
       </div>
 
-      {!echoProjectId ? (
-        <CreateProjectDialog
-          open={createProjectOpen}
-          onOpenChange={setCreateProjectOpen}
-          {...(embeddedInOrbit ? { onCreated: (created) => openProject(created.id) } : {})}
+      {!spaceId ? (
+        <CreateSpaceDialog
+          open={createSpaceOpen}
+          onOpenChange={setCreateSpaceOpen}
+          {...(embeddedInOrbit ? { onCreated: (created) => openSpace(created.id) } : {})}
         />
       ) : (
         <CreateGoalDialog
-          echoProjectId={echoProjectId}
+          spaceId={spaceId}
           open={createGoalOpen}
           onOpenChange={setCreateGoalOpen}
           {...(embeddedInOrbit
-            ? { onCreated: (created) => openGoal(created.echoProjectId, created.id) }
+            ? { onCreated: (created) => openGoal(created.spaceId, created.id) }
             : {})}
         />
       )}
@@ -945,42 +905,42 @@ function BriefWidget({
   );
 }
 
-/* ── 2. By project (xl 5-column comparison Table + stacked mobile rows) ──── */
+/* ── 2. By space (xl 5-column comparison Table + stacked mobile rows) ──── */
 
-function ByProjectWidget({ state }: { readonly state: EchoClientState }) {
-  const { embeddedInOrbit, openProject } = useBoardNavigation();
+function BySpaceWidget({ state }: { readonly state: EchoClientState }) {
+  const { embeddedInOrbit, openSpace } = useBoardNavigation();
   const t3Threads = useT3ThreadShells();
-  const [createProjectOpen, setCreateProjectOpen] = useState(false);
-  const projects = selectActiveProjects(state);
+  const [createSpaceOpen, setCreateSpaceOpen] = useState(false);
+  const spaces = selectActiveSpaces(state);
 
-  if (projects.length === 0) {
+  if (spaces.length === 0) {
     return (
       <>
         <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border py-3">
           <p className="text-xs text-muted-foreground">
-            No projects yet. Group repositories, goals, and rules into a project for Echo to track.
+            No spaces yet. Group repositories, goals, and rules into a space for Echo to track.
           </p>
-          <Button size="xs" variant="outline" onClick={() => setCreateProjectOpen(true)}>
+          <Button size="xs" variant="outline" onClick={() => setCreateSpaceOpen(true)}>
             <PlusIcon className="size-3.5" />
-            <span>New project</span>
+            <span>New space</span>
           </Button>
         </div>
-        <CreateProjectDialog
-          open={createProjectOpen}
-          onOpenChange={setCreateProjectOpen}
-          {...(embeddedInOrbit ? { onCreated: (created) => openProject(created.id) } : {})}
+        <CreateSpaceDialog
+          open={createSpaceOpen}
+          onOpenChange={setCreateSpaceOpen}
+          {...(embeddedInOrbit ? { onCreated: (created) => openSpace(created.id) } : {})}
         />
       </>
     );
   }
 
-  const rows = projects.map((p) => {
+  const rows = spaces.map((p) => {
     const waitingCount = selectOpenActions(state, p.id).length;
     const workingCount = selectScopedWorkThreads(state, t3Threads, p.id).filter(
       isThreadWorking,
     ).length;
     const activeGoalCount = [...state.goals.values()].filter(
-      (g) => g.echoProjectId === p.id && g.status === "active",
+      (g) => g.spaceId === p.id && g.status === "active",
     ).length;
     const leadGoal = selectLeadGoal(state, p.id);
     const leadProgress = leadGoal ? selectGoalProgress(state, leadGoal.id) : null;
@@ -996,17 +956,17 @@ function ByProjectWidget({ state }: { readonly state: EchoClientState }) {
             <button
               type="button"
               className="flex w-full cursor-pointer flex-col gap-1.5 rounded-lg px-2 py-2.5 text-left transition-colors hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
-              onClick={() => openProject(p.id)}
+              onClick={() => openSpace(p.id)}
             >
               <div className="flex items-center justify-between gap-2">
                 <div className="flex min-w-0 items-center gap-2">
-                  <ProjectMonogram name={p.name} color={p.color} size="sm" />
+                  <SpaceIcon space={p} size={16} />
                   <span className="truncate text-sm font-medium text-foreground">{p.name}</span>
                 </div>
                 <div className="flex shrink-0 items-center gap-2 tabular-nums">
                   {waitingCount > 0 ? (
                     <Badge variant="warning" size="sm">
-                      {waitingCount} {waitingCount === 1 ? "waits" : "wait"}
+                      {waitingCount} waiting
                     </Badge>
                   ) : null}
                   {workingCount > 0 ? (
@@ -1045,7 +1005,7 @@ function ByProjectWidget({ state }: { readonly state: EchoClientState }) {
           <TableHeader>
             <TableRow className="border-border hover:bg-transparent">
               <TableHead className="h-8 pl-0 whitespace-nowrap text-xs font-medium text-muted-foreground">
-                Project
+                Space
               </TableHead>
               <TableHead className="h-8 whitespace-nowrap text-xs font-medium text-muted-foreground">
                 Waiting
@@ -1069,17 +1029,17 @@ function ByProjectWidget({ state }: { readonly state: EchoClientState }) {
                   tabIndex={0}
                   role="link"
                   className="cursor-pointer border-border transition-colors hover:bg-accent focus-visible:bg-accent focus-visible:outline-none"
-                  onClick={() => openProject(p.id)}
+                  onClick={() => openSpace(p.id)}
                   onKeyDown={(event) => {
                     if (event.key === "Enter" || event.key === " ") {
                       event.preventDefault();
-                      openProject(p.id);
+                      openSpace(p.id);
                     }
                   }}
                 >
                   <TableCell className="py-2.5 pl-0 whitespace-nowrap">
                     <div className="flex items-center gap-2.5">
-                      <ProjectMonogram name={p.name} color={p.color} size="sm" />
+                      <SpaceIcon space={p} size={16} />
                       <span className="max-w-36 truncate text-sm font-medium text-foreground">
                         {p.name}
                       </span>
@@ -1088,7 +1048,7 @@ function ByProjectWidget({ state }: { readonly state: EchoClientState }) {
                   <TableCell className="py-2.5 whitespace-nowrap tabular-nums">
                     {waitingCount > 0 ? (
                       <span className="text-xs font-medium text-warning-foreground">
-                        {waitingCount} {waitingCount === 1 ? "waits" : "wait"}
+                        {waitingCount}
                       </span>
                     ) : (
                       <span className="text-xs text-muted-foreground">–</span>
@@ -1098,7 +1058,7 @@ function ByProjectWidget({ state }: { readonly state: EchoClientState }) {
                     {workingCount > 0 ? (
                       <span className="inline-flex items-center gap-1.5 text-xs font-medium text-info-foreground">
                         <span aria-hidden="true" className="size-1.5 rounded-full bg-info" />
-                        <span>{workingCount} working</span>
+                        <span>{workingCount}</span>
                       </span>
                     ) : (
                       <span className="text-xs text-muted-foreground">–</span>
@@ -1150,17 +1110,17 @@ function ByProjectWidget({ state }: { readonly state: EchoClientState }) {
 
 function GoalsWidget({
   state,
-  echoProjectId,
+  spaceId,
 }: {
   readonly state: EchoClientState;
-  readonly echoProjectId: EchoProjectId | null;
+  readonly spaceId: SpaceId | null;
 }) {
   const { embeddedInOrbit, openGoal } = useBoardNavigation();
   const nowMs = useClockMs(60_000);
   const [createGoalOpen, setCreateGoalOpen] = useState(false);
 
   const goals: Array<Goal> = [...state.goals.values()]
-    .filter((g) => echoProjectId === null || g.echoProjectId === echoProjectId)
+    .filter((g) => spaceId === null || g.spaceId === spaceId)
     .sort((a, b) => {
       const rank = (g: Goal) => (g.status === "active" ? 0 : g.status === "paused" ? 1 : 2);
       const diff = rank(a) - rank(b);
@@ -1174,7 +1134,7 @@ function GoalsWidget({
   if (goals.length === 0) {
     return (
       <>
-        {echoProjectId ? (
+        {spaceId ? (
           <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border py-3">
             <p className="text-xs text-muted-foreground">
               No goals yet. A goal is a sentence and the checks that prove it is done.
@@ -1187,13 +1147,13 @@ function GoalsWidget({
         ) : (
           <p className="border-t border-border py-3 text-xs text-muted-foreground">No goals yet.</p>
         )}
-        {echoProjectId ? (
+        {spaceId ? (
           <CreateGoalDialog
-            echoProjectId={echoProjectId}
+            spaceId={spaceId}
             open={createGoalOpen}
             onOpenChange={setCreateGoalOpen}
             {...(embeddedInOrbit
-              ? { onCreated: (created) => openGoal(created.echoProjectId, created.id) }
+              ? { onCreated: (created) => openGoal(created.spaceId, created.id) }
               : {})}
           />
         ) : null}
@@ -1218,7 +1178,7 @@ function GoalsWidget({
               waitingCount += 1;
             }
           }
-          const proj = echoProjectId === null ? state.projects.get(goal.echoProjectId) : null;
+          const proj = spaceId === null ? state.spaces.get(goal.spaceId) : null;
           const pastDue = goal.status === "active" && isPastDue(goal.dueAt, nowMs);
 
           return (
@@ -1226,7 +1186,7 @@ function GoalsWidget({
               <button
                 type="button"
                 className="flex w-full cursor-pointer items-center gap-4 rounded-lg px-2 py-2.5 text-left transition-colors hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
-                onClick={() => openGoal(goal.echoProjectId, goal.id)}
+                onClick={() => openGoal(goal.spaceId, goal.id)}
               >
                 <div className="min-w-0 flex-1">
                   <p className="truncate text-sm font-medium text-foreground">{goal.title}</p>
@@ -1234,7 +1194,7 @@ function GoalsWidget({
                     {proj ? (
                       <>
                         <span className="inline-flex items-center gap-1">
-                          <ProjectMonogram name={proj.name} color={proj.color} size="xs" />
+                          <SpaceIcon space={proj} size={14} />
                           <span className="truncate">{proj.name}</span>
                         </span>
                         <span className="opacity-50">·</span>
@@ -1297,18 +1257,18 @@ function GoalsWidget({
         })}
       </ul>
 
-      {echoProjectId ? (
+      {spaceId ? (
         <div className="mt-2.5">
           <Button size="xs" variant="ghost-muted" onClick={() => setCreateGoalOpen(true)}>
             <PlusIcon className="size-3.5" />
             <span>New goal</span>
           </Button>
           <CreateGoalDialog
-            echoProjectId={echoProjectId}
+            spaceId={spaceId}
             open={createGoalOpen}
             onOpenChange={setCreateGoalOpen}
             {...(embeddedInOrbit
-              ? { onCreated: (created) => openGoal(created.echoProjectId, created.id) }
+              ? { onCreated: (created) => openGoal(created.spaceId, created.id) }
               : {})}
           />
         </div>
@@ -1321,17 +1281,17 @@ function GoalsWidget({
 
 function InProgressWidget({
   state,
-  echoProjectId,
+  spaceId,
 }: {
   readonly state: EchoClientState;
-  readonly echoProjectId: EchoProjectId | null;
+  readonly spaceId: SpaceId | null;
 }) {
   const navigate = useNavigate();
   const t3Threads = useT3ThreadShells();
   const t3Projects = useT3Projects();
   const nowMs = useClockMs(60_000);
 
-  const scoped = selectScopedWorkThreads(state, t3Threads, echoProjectId);
+  const scoped = selectScopedWorkThreads(state, t3Threads, spaceId);
   const liveThreads = scoped.filter(isThreadLiveInProgress).slice(0, 7);
 
   if (liveThreads.length === 0) {
@@ -1348,14 +1308,11 @@ function InProgressWidget({
         const running = isThreadRunning(t);
         const waiting = isThreadWaiting(t);
         const failed = isThreadFailed(t);
-        const echoProj =
-          echoProjectId === null
-            ? selectEchoProjectForT3Project(state, t.environmentId, t.projectId)
-            : null;
+        const owner = selectThreadSpaceId(state, t.environmentId, t.id);
+        const echoProj = spaceId === null && owner ? state.spaces.get(owner) : null;
         const repoName =
-          t3Projects.find(
-            (p) => p.environmentId === t.environmentId && p.id === t.projectId,
-          )?.title ?? null;
+          t3Projects.find((p) => p.environmentId === t.environmentId && p.id === t.projectId)
+            ?.title ?? null;
 
         return (
           <li key={`${t.environmentId}:${t.id}`}>
@@ -1365,6 +1322,7 @@ function InProgressWidget({
               onClick={() =>
                 void navigate({
                   to: "/$environmentId/$threadId",
+                  state: threadRouteState(spaceId),
                   params: { environmentId: t.environmentId, threadId: t.id },
                 })
               }
@@ -1392,7 +1350,7 @@ function InProgressWidget({
                 <div className="mt-0.5 flex items-center gap-1.5 text-xs text-muted-foreground">
                   {echoProj ? (
                     <span className="inline-flex shrink-0 items-center gap-1">
-                      <ProjectMonogram name={echoProj.name} color={echoProj.color} size="xs" />
+                      <SpaceIcon space={echoProj} size={14} />
                       <span className="truncate">{echoProj.name}</span>
                     </span>
                   ) : null}
@@ -1422,15 +1380,15 @@ function InProgressWidget({
 
 function LandedWidget({
   state,
-  echoProjectId,
+  spaceId,
 }: {
   readonly state: EchoClientState;
-  readonly echoProjectId: EchoProjectId | null;
+  readonly spaceId: SpaceId | null;
 }) {
-  const { navigate, openAction } = useBoardNavigation();
+  const { navigate, openAction } = useBoardNavigation({ spaceId });
   const t3Threads = useT3ThreadShells();
   const nowMs = useClockMs(60_000);
-  const mergedEffects = selectScopedMergedEffects(state, echoProjectId).slice(0, 6);
+  const mergedEffects = selectScopedMergedEffects(state, spaceId).slice(0, 6);
 
   if (mergedEffects.length === 0) {
     return (
@@ -1468,6 +1426,7 @@ function LandedWidget({
           if (threadId) {
             void navigate({
               to: "/$environmentId/$threadId",
+              state: threadRouteState(spaceId),
               params: { environmentId: envId, threadId },
             });
           } else if (eff.actionId) {
@@ -1519,18 +1478,18 @@ function LandedWidget({
 
 function HandledForYouWidget({
   state,
-  echoProjectId,
+  spaceId,
 }: {
   readonly state: EchoClientState;
-  readonly echoProjectId: EchoProjectId | null;
+  readonly spaceId: SpaceId | null;
 }) {
-  const { openAction, openActionsSurface } = useBoardNavigation({ echoProjectId });
+  const { openAction, openActionsSurface } = useBoardNavigation({ spaceId });
   const { mutate } = useEcho();
   const nowMs = useClockMs(60_000);
   const [undoingId, setUndoingId] = useState<ActionId | null>(null);
   const [tab, setTab] = useState<"all" | "user" | "echo">("all");
 
-  const allPast = selectPastActions(state, echoProjectId);
+  const allPast = selectPastActions(state, spaceId);
   const filtered = allPast
     .filter((act) => {
       if (tab === "user") return act.status === "resolved" && act.resolvedBy === "user";
@@ -1667,7 +1626,13 @@ function HandledForYouWidget({
                   </p>
                   <div className="mt-0.5 flex items-center gap-1.5 text-xs text-muted-foreground">
                     <span className="shrink-0 font-medium text-foreground/70">
-                      {isEchoHandled ? "By Echo" : isDismissed ? "Dismissed" : "By you"}
+                      {isEchoHandled
+                        ? "By Echo"
+                        : act.status === "expired"
+                          ? "Expired"
+                          : isDismissed
+                            ? "Dismissed"
+                            : "By you"}
                     </span>
                     {rationale ? (
                       <>
@@ -1719,15 +1684,15 @@ interface PullRequestRow {
 
 function PullRequestsWidget({
   state,
-  echoProjectId,
+  spaceId,
 }: {
   readonly state: EchoClientState;
-  readonly echoProjectId: EchoProjectId | null;
+  readonly spaceId: SpaceId | null;
 }) {
   const { navigate, openGoal } = useBoardNavigation();
   const t3Threads = useT3ThreadShells();
   const nowMs = useClockMs(60_000);
-  const memberKeys = echoProjectId ? memberKeySetForProject(state, echoProjectId) : null;
+  const memberKeys = spaceId ? memberKeySetForSpace(state, spaceId) : null;
 
   const rows: Array<PullRequestRow> = [];
   const seenRepoPrKeys = new Set<string>();
@@ -1737,7 +1702,7 @@ function PullRequestsWidget({
     repo?.trim().toLowerCase() ?? "";
 
   // 1. Live pull requests attached to scoped T3 threads
-  for (const thread of selectScopedWorkThreads(state, t3Threads, echoProjectId)) {
+  for (const thread of selectScopedWorkThreads(state, t3Threads, spaceId)) {
     for (const pr of thread.pullRequests) {
       const repoKey = normalizeRepo(pr.repository);
       const repoPrKey = repoKey ? `${repoKey}#${pr.number}` : null;
@@ -1752,14 +1717,14 @@ function PullRequestsWidget({
         key: `thread-pr:${repoPrKey ?? projectPrKey}`,
         title: pr.snapshot?.title ?? `Pull request #${pr.number}`,
         subtitle: `${pr.repository} #${pr.number}`,
-        badgeLabel:
-          prState === "merged" ? "Merged" : prState === "closed" ? "Closed" : "Open",
+        badgeLabel: prState === "merged" ? "Merged" : prState === "closed" ? "Closed" : "Open",
         badgeVariant:
           prState === "merged" ? "success" : prState === "closed" ? "secondary" : "info",
         timestamp: pr.snapshot?.updatedAt ?? pr.linkedAt,
         onOpen: () =>
           void navigate({
             to: "/$environmentId/$threadId",
+            state: threadRouteState(spaceId),
             params: { environmentId: thread.environmentId, threadId: thread.id },
           }),
       });
@@ -1771,11 +1736,9 @@ function PullRequestsWidget({
     .filter(
       (e) =>
         (e.kind === "open_pr" || e.kind === "merge_pr") &&
-        effectMatchesScope(state, e, echoProjectId, memberKeys),
+        effectMatchesScope(state, e, spaceId, memberKeys),
     )
-    .sort((a, b) =>
-      (b.finishedAt ?? b.createdAt).localeCompare(a.finishedAt ?? a.createdAt),
-    );
+    .sort((a, b) => (b.finishedAt ?? b.createdAt).localeCompare(a.finishedAt ?? a.createdAt));
 
   for (const eff of prEffects) {
     if (eff.payload.kind === "merge_pr") {
@@ -1799,6 +1762,7 @@ function PullRequestsWidget({
               onOpen: () =>
                 void navigate({
                   to: "/$environmentId/$threadId",
+                  state: threadRouteState(spaceId),
                   params: { environmentId: envId, threadId },
                 }),
             }
@@ -1811,14 +1775,14 @@ function PullRequestsWidget({
         key: `eff:${eff.id}`,
         title: eff.payload.title,
         subtitle: `${eff.payload.branch} -> ${eff.payload.baseBranch}`,
-        badgeLabel:
-          eff.status === "done" ? "Open" : eff.status === "failed" ? "Failed" : "Pending",
+        badgeLabel: eff.status === "done" ? "Open" : eff.status === "failed" ? "Failed" : "Pending",
         badgeVariant:
           eff.status === "done" ? "info" : eff.status === "failed" ? "secondary" : "warning",
         timestamp: eff.finishedAt ?? eff.createdAt,
         onOpen: () =>
           void navigate({
             to: "/$environmentId/$threadId",
+            state: threadRouteState(spaceId),
             params: { environmentId: envId, threadId },
           }),
       });
@@ -1830,7 +1794,7 @@ function PullRequestsWidget({
     if (check.status === "removed" || check.verifierConfig.kind !== "pr_merged") continue;
     const goal = state.goals.get(check.goalId);
     if (!goal) continue;
-    if (echoProjectId !== null && goal.echoProjectId !== echoProjectId) continue;
+    if (spaceId !== null && goal.spaceId !== spaceId) continue;
     const num = check.verifierConfig.pullRequestNumber;
     const repoKey = normalizeRepo(check.verifierConfig.repository);
     const repoPrKey = repoKey ? `${repoKey}#${num}` : null;
@@ -1849,7 +1813,7 @@ function PullRequestsWidget({
       badgeLabel: check.met ? "Merged" : "Pending",
       badgeVariant: check.met ? "success" : "warning",
       timestamp: check.lastVerifiedAt ?? check.proofAt,
-      onOpen: () => openGoal(goal.echoProjectId, goal.id),
+      onOpen: () => openGoal(goal.spaceId, goal.id),
     });
   }
 
@@ -1913,10 +1877,10 @@ function PullRequestsWidget({
 
 function BuildsWidget({
   state,
-  echoProjectId,
+  spaceId,
 }: {
   readonly state: EchoClientState;
-  readonly echoProjectId: EchoProjectId | null;
+  readonly spaceId: SpaceId | null;
 }) {
   const { openGoal } = useBoardNavigation();
   const nowMs = useClockMs(60_000);
@@ -1925,9 +1889,9 @@ function BuildsWidget({
     .filter((c) => {
       if (c.status === "removed") return false;
       if (c.verifierKind !== "ci_green" && c.verifierKind !== "command") return false;
-      if (echoProjectId === null) return true;
+      if (spaceId === null) return true;
       const goal = state.goals.get(c.goalId);
-      return goal?.echoProjectId === echoProjectId;
+      return goal?.spaceId === spaceId;
     })
     .slice(0, 6);
 
@@ -1943,16 +1907,18 @@ function BuildsWidget({
     <ul className="divide-y divide-border border-t border-border">
       {verifiable.map((check) => {
         const goal = state.goals.get(check.goalId);
+        const lastRun = check.lastCommandResult;
+        const failed = !!lastRun && (lastRun.error !== null || lastRun.exitCode !== 0);
         const needsApproval =
           check.verifierConfig.kind === "command" && !check.verifierApprovalDigest;
         const subtitle =
           check.verifierConfig.kind === "command"
-            ? check.verifierConfig.command
+            ? commandSummary(check.verifierConfig)
             : check.verifierConfig.kind === "ci_green"
-              ? check.verifierConfig.branch ??
+              ? (check.verifierConfig.branch ??
                 (check.verifierConfig.pullRequestNumber
                   ? `PR #${check.verifierConfig.pullRequestNumber}`
-                  : (check.verifierConfig.repository ?? goal?.title ?? "CI check"))
+                  : (check.verifierConfig.repository ?? goal?.title ?? "CI check")))
               : (goal?.title ?? "");
 
         return (
@@ -1962,7 +1928,7 @@ function BuildsWidget({
               className="flex w-full cursor-pointer items-center gap-2.5 rounded-lg px-2 py-2.5 text-left transition-colors hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
               onClick={() => {
                 if (!goal) return;
-                openGoal(goal.echoProjectId, goal.id);
+                openGoal(goal.spaceId, goal.id);
               }}
             >
               {check.met ? (
@@ -1992,10 +1958,22 @@ function BuildsWidget({
                       ? "text-success-foreground"
                       : needsApproval
                         ? "text-warning-foreground"
-                        : "text-muted-foreground",
+                        : failed
+                          ? "text-destructive"
+                          : "text-muted-foreground",
                   )}
                 >
-                  {check.met ? "Passed" : needsApproval ? "Needs approval" : "Pending"}
+                  {check.met
+                    ? "Passed"
+                    : needsApproval
+                      ? "Needs approval"
+                      : failed
+                        ? lastRun.exitCode === null
+                          ? "Failed"
+                          : `Exit ${lastRun.exitCode}`
+                        : lastRun
+                          ? "Needs review"
+                          : "Pending"}
                 </span>
                 {check.lastVerifiedAt ? (
                   <span className="text-xs text-muted-foreground tabular-nums">
@@ -2052,10 +2030,10 @@ function UsageBarRow({
 
 function UsageAndLimitsWidget({
   state,
-  echoProjectId,
+  spaceId,
 }: {
   readonly state: EchoClientState;
-  readonly echoProjectId: EchoProjectId | null;
+  readonly spaceId: SpaceId | null;
 }) {
   const nowMs = useClockMs(60_000);
   const envs = selectFleetEnvironments(state);
@@ -2068,15 +2046,15 @@ function UsageAndLimitsWidget({
   let wakesLastHour = 0;
   let wakesLastDay = 0;
   for (const wake of state.wakes.values()) {
-    if (echoProjectId !== null && wake.echoProjectId !== echoProjectId) continue;
+    if (spaceId !== null && wake.spaceId !== spaceId) continue;
     const ts = Date.parse(wake.createdAt);
     if (Number.isNaN(ts)) continue;
     if (ts >= dayCutoff) wakesLastDay += 1;
     if (ts >= hourCutoff) wakesLastHour += 1;
   }
 
-  const activeProjects = selectActiveProjects(state);
-  const policy = echoProjectId ? selectProjectPolicy(state, echoProjectId) : null;
+  const activeSpaces = selectActiveSpaces(state);
+  const policy = spaceId ? selectSpacePolicy(state, spaceId) : null;
   let hourlyBudget = policy?.budgets.orchestratorRunsPerHour ?? 0;
   let dailyBudget = policy?.budgets.orchestratorRunsPerDay ?? 0;
   if (!policy) {
@@ -2086,8 +2064,8 @@ function UsageAndLimitsWidget({
         dailyBudget += p.budgets.orchestratorRunsPerDay;
       }
     } else {
-      hourlyBudget = DEFAULT_PROJECT_BUDGETS.orchestratorRunsPerHour;
-      dailyBudget = DEFAULT_PROJECT_BUDGETS.orchestratorRunsPerDay;
+      hourlyBudget = DEFAULT_SPACE_BUDGETS.orchestratorRunsPerHour;
+      dailyBudget = DEFAULT_SPACE_BUDGETS.orchestratorRunsPerDay;
     }
   }
 
@@ -2122,10 +2100,10 @@ function UsageAndLimitsWidget({
         percent={dayPct}
         tone={dayPct >= 95 ? "error" : dayPct >= 80 ? "warning" : "default"}
       />
-      {echoProjectId === null ? (
+      {spaceId === null ? (
         <div className="flex items-center justify-between gap-2 py-2 text-xs">
-          <span className="text-muted-foreground">Active projects</span>
-          <span className="font-medium text-foreground tabular-nums">{activeProjects.length}</span>
+          <span className="text-muted-foreground">Active spaces</span>
+          <span className="font-medium text-foreground tabular-nums">{activeSpaces.length}</span>
         </div>
       ) : null}
     </div>
@@ -2136,22 +2114,22 @@ function UsageAndLimitsWidget({
 
 function WhereItWorksWidget({
   state,
-  echoProjectId,
+  spaceId,
 }: {
   readonly state: EchoClientState;
-  readonly echoProjectId: EchoProjectId | null;
+  readonly spaceId: SpaceId | null;
 }) {
   const navigate = useNavigate();
   const t3Projects = useT3Projects();
   const allEnvs = selectFleetEnvironments(state);
-  const members = echoProjectId ? selectProjectMembers(state, echoProjectId) : [];
-  const policy = echoProjectId ? selectProjectPolicy(state, echoProjectId) : null;
+  const members = spaceId ? selectSpaceProjects(state, spaceId) : [];
+  const policy = spaceId ? selectSpacePolicy(state, spaceId) : null;
 
   let envs = allEnvs;
-  if (echoProjectId !== null) {
+  if (spaceId !== null) {
     const relevantEnvIds = new Set<string>();
     for (const member of members) {
-      relevantEnvIds.add(member.environmentId);
+      relevantEnvIds.add(member.project.environmentId);
     }
     for (const machineEnvId of policy?.machines ?? []) {
       relevantEnvIds.add(machineEnvId);
@@ -2173,12 +2151,13 @@ function WhereItWorksWidget({
     <div className="divide-y divide-border border-t border-border">
       {members.map((member) => {
         const t3Proj = t3Projects.find(
-          (p) => p.environmentId === member.environmentId && p.id === member.t3ProjectId,
+          (p) =>
+            p.environmentId === member.project.environmentId && p.id === member.project.projectId,
         );
-        const env = state.environments.get(member.environmentId);
+        const env = state.environments.get(member.project.environmentId);
         return (
           <div
-            key={`${member.environmentId}:${member.t3ProjectId}`}
+            key={`${member.project.environmentId}:${member.project.projectId}`}
             className="flex min-h-[34px] items-center gap-2 py-1.5 text-xs"
           >
             <FolderGit2Icon className="size-3.5 shrink-0 text-muted-foreground" />
@@ -2226,23 +2205,23 @@ function WhereItWorksWidget({
   );
 }
 
-/* ── 11. Project rules (s compact KV summary + Change the rules button) ──── */
+/* ── 11. Space rules (s compact KV summary + Change the rules button) ──── */
 
 function RulesWidget({
   state,
-  echoProjectId,
+  spaceId,
 }: {
   readonly state: EchoClientState;
-  readonly echoProjectId: EchoProjectId | null;
+  readonly spaceId: SpaceId | null;
 }) {
   const navigate = useNavigate();
-  const policy = echoProjectId ? selectProjectPolicy(state, echoProjectId) : null;
-  const rules = echoProjectId ? selectProjectRules(state, echoProjectId) : [];
+  const policy = spaceId ? selectSpacePolicy(state, spaceId) : null;
+  const rules = spaceId ? selectSpaceRules(state, spaceId) : [];
 
-  if (!echoProjectId || !policy) {
+  if (!spaceId || !policy) {
     return (
       <p className="border-t border-border py-3 text-xs text-muted-foreground">
-        Open a project to view its rules.
+        Open a space to view its rules.
       </p>
     );
   }
@@ -2282,8 +2261,8 @@ function RulesWidget({
         className="mt-3"
         onClick={() =>
           void navigate({
-            to: "/settings/projects",
-            search: { echoProject: echoProjectId },
+            to: "/settings/spaces",
+            search: { spaceId: spaceId },
           })
         }
       >

@@ -19,18 +19,15 @@ import {
   useSortable,
   type SortingStrategy,
 } from "@dnd-kit/sortable";
-import {
-  selectBoardWidgets,
-  selectBoardsForScope,
-} from "@echo/client-runtime/state/boards";
-import { selectAllWidgets } from "@echo/client-runtime/state/widgets";
+import { selectBoardWidgets, selectBoardsForScope } from "@echo/client-runtime/state/boards";
+import { selectAllWidgets, selectWidgetDisplaySnapshot } from "@echo/client-runtime/state/widgets";
 import {
   ECHO_RPC_METHODS,
   type Board,
   type BoardWidget,
   type BoardWidgetId,
   type BuiltinWidgetSlug,
-  type EchoProjectId,
+  type SpaceId,
   type WidgetRecord,
   type WidgetSize,
 } from "@echo/contracts";
@@ -46,12 +43,10 @@ import {
   MoreHorizontalIcon,
   PencilIcon,
   PlusIcon,
-  PuzzleIcon,
   RefreshCwIcon,
   SearchIcon,
   Settings2Icon,
   ShieldAlertIcon,
-  SparklesIcon,
   Trash2Icon,
   UploadIcon,
 } from "lucide-react";
@@ -64,8 +59,11 @@ import {
   type ReactNode,
 } from "react";
 import { useEcho } from "../EchoProvider";
-import { EchoMark } from "../components/EchoBrand";
-import { EchoPageHeader } from "../components/EchoPageHeader";
+import { WorkspaceLoadingIndicator } from "../components/WorkspaceLoadingIndicator";
+import { boardDestination } from "../routes/echoRoutes";
+import { BoardPath } from "../components/WorkspacePath";
+import { BoardTab, BoardTabRenameInput, NewBoardButton } from "../components/BoardTabs";
+import { PageHeader } from "../components/PageHeader";
 import { isEditableOrModalActive } from "../echoKeys";
 import { useBoardEditStore } from "../stores/boardEditStore";
 import {
@@ -113,12 +111,14 @@ import {
   toastManager,
   useT3ThreadShells,
 } from "../t3";
+import {
+  WidgetIcon,
+  widgetDescription,
+  widgetTitle as customWidgetTitle,
+} from "../widgets/WidgetAppearance";
 import { WidgetBlockRenderer } from "../widgets/WidgetBlockRenderer";
 import { WidgetImportDialog } from "../widgets/WidgetImportDialog";
-import {
-  WIDGET_PROMPT_PLACEHOLDER,
-  startWidgetBuildAndOpen,
-} from "../widgets/WidgetsLibraryView";
+import { InlineWidgetBuilder } from "../widgets/WidgetsLibraryView";
 import {
   WIDGET_SIZE_ORDER,
   WIDGET_SIZE_SHORT,
@@ -137,11 +137,11 @@ import {
   BUILTIN_WIDGET_TITLES,
   BuiltinWidgetContent,
   BuiltinWidgetIcon,
-  HomeGettingStartedCard,
+  RootGettingStartedCard,
   OrbitBoardEmbedContext,
   getBuiltinWidgetHeaderCount,
 } from "./BuiltinWidgets";
-import { BoardOrchestratorComposer } from "./BoardOrchestratorComposer";
+import { BoardOrchestratorComposer, useBoardConversation } from "./BoardOrchestratorComposer";
 
 /**
  * Never let @dnd-kit inject `scaleX`/`scaleY` or cross-span translate transforms onto mixed-span
@@ -149,6 +149,11 @@ import { BoardOrchestratorComposer } from "./BoardOrchestratorComposer";
  * our FLIP `useLayoutEffect` glides moved tiles with pure `translate3d`.
  */
 const NOOP_SORTING_STRATEGY: SortingStrategy = () => null;
+
+// Below the first split in widgetSizeColSpanClass every tile spans all 12 columns.
+// Eleven fixed gutters would still force a 396px minimum width on phones.
+const BOARD_GRID_CLASS =
+  "grid grid-flow-dense grid-cols-12 gap-y-10 max-sm:gap-y-8 @min-[600px]/board:gap-x-9";
 const DRAG_SWAP_COOLDOWN_MS = 100;
 const FLIP_DURATION_MS = 220;
 const FLIP_EASING = "cubic-bezier(0.2, 0.8, 0.2, 1)";
@@ -168,89 +173,34 @@ function readDragTimestamp(): number {
   return performance.now();
 }
 
-function BoardTabRenameInput({
-  board,
-  onCommit,
-}: {
-  readonly board: Board;
-  readonly onCommit: (board: Board, nextTitle: string) => Promise<void>;
-}) {
-  const [draft, setDraft] = useState(board.title);
-  const [submitting, setSubmitting] = useState(false);
-
-  const commit = async () => {
-    if (submitting) return;
-    const trimmed = draft.trim();
-    if (!trimmed) {
-      setDraft(board.title);
-      return;
-    }
-    if (trimmed === board.title) return;
-    setSubmitting(true);
-    try {
-      await onCommit(board, trimmed);
-    } finally {
-      setSubmitting(false);
-    }
-  };
-
-  return (
-    <div
-      data-board-rename-input=""
-      className="inline-flex h-7 items-center gap-1.5 rounded-md border border-input bg-background not-dark:bg-clip-padding px-2 text-xs font-medium text-foreground shadow-xs/5 ring-ring/24 transition-shadow has-focus-visible:border-ring has-focus-visible:shadow-none has-focus-visible:ring-[3px] has-focus-visible:ring-inset dark:bg-input/32"
-    >
-      <PencilIcon aria-hidden="true" className="size-3 shrink-0 text-muted-foreground" />
-      <span className="relative inline-flex items-center">
-        <span
-          aria-hidden="true"
-          className="invisible min-w-[2ch] whitespace-pre px-0.5 text-xs font-medium"
-        >
-          {draft || board.title || " "}
-        </span>
-        <Input
-          unstyled
-          size="compact"
-          type="text"
-          aria-label={`Rename board ${board.title}`}
-          className="absolute inset-0 inline-flex w-full [&_input]:!h-full [&_input]:!px-0.5 [&_input]:text-xs [&_input]:font-medium [&_input]:!leading-normal"
-          value={draft}
-          maxLength={32}
-          disabled={submitting}
-          onChange={(e) => setDraft(e.target.value)}
-          onBlur={() => void commit()}
-          onKeyDown={(e) => {
-            if (e.key === "Enter") {
-              e.preventDefault();
-              e.currentTarget.blur();
-            } else if (e.key === "Escape") {
-              e.preventDefault();
-              setDraft(board.title);
-              e.currentTarget.blur();
-            }
-          }}
-        />
-      </span>
-    </div>
-  );
-}
-
 export function BoardView({
-  echoProjectId = null,
+  spaceId = null,
   boardSlug = null,
   embeddedInOrbit = false,
   onSelectBoardSlug,
   onAskOrchestrator,
 }: {
-  readonly echoProjectId?: EchoProjectId | null;
+  readonly spaceId?: SpaceId | null;
   readonly boardSlug?: string | null;
   readonly embeddedInOrbit?: boolean | undefined;
   readonly onSelectBoardSlug?: ((slug: string | null) => void) | undefined;
   readonly onAskOrchestrator?: (() => void) | undefined;
 }) {
+  const { isInitialLoading } = useEcho();
+  if (isInitialLoading) {
+    return (
+      <SidebarInset className="flex min-h-0 flex-1 flex-col bg-background [background-image:none]">
+        {!embeddedInOrbit && <PageHeader />}
+        <div data-board-loading="" className="flex flex-1 items-center justify-center">
+          <WorkspaceLoadingIndicator />
+        </div>
+      </SidebarInset>
+    );
+  }
   return (
     <BoardViewInner
-      key={`${echoProjectId ?? "home"}:${boardSlug ?? ""}:${embeddedInOrbit ? "orbit" : "page"}`}
-      echoProjectId={echoProjectId}
+      key={`${spaceId ?? "root"}:${boardSlug ?? ""}:${embeddedInOrbit ? "orbit" : "page"}`}
+      spaceId={spaceId}
       boardSlug={boardSlug}
       embeddedInOrbit={embeddedInOrbit}
       onSelectBoardSlug={onSelectBoardSlug}
@@ -260,13 +210,13 @@ export function BoardView({
 }
 
 function BoardViewInner({
-  echoProjectId,
+  spaceId,
   boardSlug,
   embeddedInOrbit,
   onSelectBoardSlug,
   onAskOrchestrator,
 }: {
-  readonly echoProjectId: EchoProjectId | null;
+  readonly spaceId: SpaceId | null;
   readonly boardSlug: string | null;
   readonly embeddedInOrbit: boolean;
   readonly onSelectBoardSlug: ((slug: string | null) => void) | undefined;
@@ -274,6 +224,7 @@ function BoardViewInner({
 }) {
   const { state, mutate } = useEcho();
   const navigate = useNavigate();
+  const openConversation = useBoardConversation(spaceId);
   const t3Threads = useT3ThreadShells();
   const editing = useBoardEditStore((s) => s.editing);
   const toggleEditing = useBoardEditStore((s) => s.toggleEditing);
@@ -290,8 +241,6 @@ function BoardViewInner({
   const [addWidgetOpen, setAddWidgetOpen] = useState(false);
   const [gallerySearch, setGallerySearch] = useState("");
   const [galleryFilter, setGalleryFilter] = useState<"all" | "builtin" | "custom">("all");
-  const [galleryBuildPrompt, setGalleryBuildPrompt] = useState("");
-  const [buildingWidget, setBuildingWidget] = useState(false);
 
   const [activeDragId, setActiveDragId] = useState<BoardWidgetId | null>(null);
   const [activeDragRect, setActiveDragRect] = useState<{
@@ -343,8 +292,8 @@ function BoardViewInner({
     useSensor(KeyboardSensor, { coordinateGetter: sortableKeyboardCoordinates }),
   );
 
-  const project = echoProjectId ? (state.projects.get(echoProjectId) ?? null) : null;
-  const boards = selectBoardsForScope(state, echoProjectId);
+  const space = spaceId ? (state.spaces.get(spaceId) ?? null) : null;
+  const boards = selectBoardsForScope(state, spaceId);
   const activeBoard: Board | null =
     (boardSlug ? boards.find((b) => b.slug === boardSlug) : null) ?? boards[0] ?? null;
 
@@ -517,26 +466,7 @@ function BoardViewInner({
       onSelectBoardSlug(slug);
       return;
     }
-    if (echoProjectId) {
-      if (slug && slug !== "board") {
-        void navigate({
-          to: "/echo/projects/$projectId/boards/$slug",
-          params: { projectId: echoProjectId, slug },
-        });
-      } else {
-        void navigate({
-          to: "/echo/projects/$projectId/board",
-          params: { projectId: echoProjectId },
-        });
-      }
-    } else if (slug && slug !== "board") {
-      void navigate({
-        to: "/echo/boards/$slug",
-        params: { slug },
-      });
-    } else {
-      void navigate({ to: "/echo/board" });
-    }
+    void navigate(boardDestination(spaceId, slug, boards[0]?.slug));
   };
 
   const handleDragStart = (event: DragStartEvent) => {
@@ -662,26 +592,6 @@ function BoardViewInner({
     }
   };
 
-  const handleGalleryBuildSubmit = async () => {
-    const trimmed = galleryBuildPrompt.trim();
-    if (!trimmed || buildingWidget) return;
-    setBuildingWidget(true);
-    try {
-      const result = await startWidgetBuildAndOpen({
-        mutate,
-        navigate,
-        prompt: trimmed,
-        targetBoardId: activeBoard?.id ?? null,
-      });
-      if (result) {
-        setGalleryBuildPrompt("");
-        setAddWidgetDialogOpen(false);
-      }
-    } finally {
-      setBuildingWidget(false);
-    }
-  };
-
   const handleToggleHidden = async (bw: BoardWidget, widget: WidgetRecord) => {
     const nextHidden = !bw.hidden;
     try {
@@ -690,9 +600,7 @@ function BoardViewInner({
         hidden: nextHidden,
       });
       toastManager.add({
-        title: nextHidden
-          ? `Hidden "${widgetTitle(widget)}"`
-          : `Restored "${widgetTitle(widget)}"`,
+        title: nextHidden ? `Hidden "${widgetTitle(widget)}"` : `Restored "${widgetTitle(widget)}"`,
         type: "success",
       });
     } catch (err) {
@@ -731,7 +639,7 @@ function BoardViewInner({
         boards.map((b) => b.slug),
       );
       const created = await mutate<Board>(ECHO_RPC_METHODS.boardsCreate, {
-        echoProjectId,
+        spaceId,
         slug,
         title,
       });
@@ -742,22 +650,6 @@ function BoardViewInner({
     } catch (err) {
       toastManager.add({
         title: "Could not create board",
-        description: err instanceof Error ? err.message : String(err),
-        type: "error",
-      });
-    }
-  };
-
-  const handleCommitRename = async (board: Board, trimmed: string) => {
-    try {
-      await mutate<Board>(ECHO_RPC_METHODS.boardsRename, {
-        boardId: board.id,
-        title: trimmed,
-      });
-      toastManager.add({ title: `Renamed board to "${trimmed}"`, type: "success" });
-    } catch (err) {
-      toastManager.add({
-        title: "Could not rename board",
         description: err instanceof Error ? err.message : String(err),
         type: "error",
       });
@@ -834,6 +726,7 @@ function BoardViewInner({
     widget: WidgetRecord,
     effectiveSize: WidgetSize,
     interactive: boolean,
+    optionsMenu?: ReactNode,
   ): ReactNode => {
     const isBuiltin = widget.kind === "builtin";
     const builtinSlug = isBuiltin ? (widget.slug as BuiltinWidgetSlug) : null;
@@ -842,17 +735,13 @@ function BoardViewInner({
         <BuiltinWidgetContent
           slug={builtinSlug}
           state={state}
-          echoProjectId={echoProjectId}
+          spaceId={spaceId}
+          optionsMenu={optionsMenu}
         />
       );
     }
 
-    const snap =
-      [...state.widgetSnapshots.values()].find(
-        (s) => s.widgetId === widget.id && s.size === effectiveSize,
-      ) ??
-      [...state.widgetSnapshots.values()].find((s) => s.widgetId === widget.id) ??
-      null;
+    const snap = selectWidgetDisplaySnapshot(state, widget.id, effectiveSize, bw.configDigest);
     const refreshCustom = interactive ? () => void handleRefreshCustom(widget, bw) : undefined;
     const openStudio = interactive
       ? () =>
@@ -944,26 +833,90 @@ function BoardViewInner({
     );
   };
 
-  // Fresh Home detection: show calm getting-started state ONLY after initial snapshot hydration confirms no Echo projects exist yet
-  const isInitialLoading =
-    !state.hydrated && (state.status === "disconnected" || state.status === "connecting");
-  const hasCustomWidgetsOnBoard = visibleBoardWidgets.some(
-    (bw) => state.widgets.get(bw.widgetId)?.kind === "custom",
-  );
-  const showFreshHomeState =
+  // The getting-started layout uses the real placements too, so Hide and
+  // Restore persist. A moved or resized Brief uses the regular board grid.
+  const briefPlacement = allBoardWidgetsOnBoard[0];
+  const usagePlacement = allBoardWidgetsOnBoard.at(-1);
+  const brief = briefPlacement && state.widgets.get(briefPlacement.widgetId);
+  const usage = usagePlacement && state.widgets.get(usagePlacement.widgetId);
+  const showFreshRootState =
     state.hydrated &&
     !editing &&
-    echoProjectId === null &&
+    spaceId === null &&
     activeBoard !== null &&
     isDefaultBoard(activeBoard) &&
-    state.projects.size === 0 &&
-    !hasCustomWidgetsOnBoard;
+    state.spaces.size === 0 &&
+    briefPlacement &&
+    brief?.slug === "brief" &&
+    getEffectiveSize(briefPlacement) === BUILTIN_WIDGET_META.brief.defaultSize &&
+    usagePlacement &&
+    usage?.slug === "usage_and_limits" &&
+    getEffectiveSize(usagePlacement) === BUILTIN_WIDGET_META.usage_and_limits.defaultSize &&
+    !visibleBoardWidgets.some((bw) => state.widgets.get(bw.widgetId)?.kind === "custom");
 
   // Count duplicate widget placements on this board so extra copies can be removed cleanly
   const widgetPlacementCounts = new Map<string, number>();
   for (const bw of allBoardWidgetsOnBoard) {
     widgetPlacementCounts.set(bw.widgetId, (widgetPlacementCounts.get(bw.widgetId) ?? 0) + 1);
   }
+
+  const canRemoveWidget = (bw: BoardWidget, widget: WidgetRecord) =>
+    widget.kind === "custom" || (widgetPlacementCounts.get(bw.widgetId) ?? 0) > 1;
+
+  const renderOptionsMenu = (bw: BoardWidget, widget: WidgetRecord) => {
+    if (editing) return null;
+    const title = widgetTitle(widget);
+    return (
+      <Menu>
+        <MenuTrigger
+          render={
+            <Button
+              variant="ghost-muted"
+              size="icon-xs"
+              aria-label={`Options for ${title}`}
+              className="pointer-events-none opacity-0 transition-opacity pointer-coarse:pointer-events-auto pointer-coarse:opacity-100 group-hover/widget:pointer-events-auto group-hover/widget:opacity-100 focus-visible:pointer-events-auto focus-visible:opacity-100 data-popup-open:pointer-events-auto data-popup-open:opacity-100"
+            />
+          }
+        >
+          <MoreHorizontalIcon className="size-3.5" />
+        </MenuTrigger>
+        <MenuPopup align="end" sideOffset={4}>
+          {widget.kind === "custom" ? (
+            <>
+              <MenuItem
+                onClick={() =>
+                  void navigate({ to: "/settings/widgets/$slug", params: { slug: widget.slug } })
+                }
+              >
+                <Settings2Icon className="size-3.5" />
+                <span>Edit in Studio</span>
+              </MenuItem>
+              <MenuItem onClick={() => void handleRefreshCustom(widget, bw)}>
+                <RefreshCwIcon className="size-3.5" />
+                <span>Refresh</span>
+              </MenuItem>
+            </>
+          ) : null}
+          <MenuItem className="hidden sm:flex" onClick={() => setEditing(true)}>
+            <PencilIcon className="size-3.5" />
+            <span>Move or resize</span>
+          </MenuItem>
+          <MenuSeparator />
+          {canRemoveWidget(bw, widget) ? (
+            <MenuItem variant="destructive" onClick={() => void handleRemoveWidget(bw, widget)}>
+              <Trash2Icon className="size-3.5" />
+              <span>Remove from board</span>
+            </MenuItem>
+          ) : (
+            <MenuItem onClick={() => void handleToggleHidden(bw, widget)}>
+              <EyeOffIcon className="size-3.5" />
+              <span>Hide</span>
+            </MenuItem>
+          )}
+        </MenuPopup>
+      </Menu>
+    );
+  };
 
   // Categorize & filter widgets for Gallery Dialog
   const galleryQuery = gallerySearch.trim().toLowerCase();
@@ -974,9 +927,11 @@ function BoardViewInner({
     const desc = (
       w.kind === "builtin"
         ? (BUILTIN_WIDGET_META[w.slug as BuiltinWidgetSlug]?.description ?? "")
-        : (w.manifest?.description ?? "")
+        : widgetDescription(w)
     ).toLowerCase();
-    return title.includes(galleryQuery) || slug.includes(galleryQuery) || desc.includes(galleryQuery);
+    return (
+      title.includes(galleryQuery) || slug.includes(galleryQuery) || desc.includes(galleryQuery)
+    );
   };
 
   const allBuiltinGalleryWidgets = allWidgets.filter((w) => {
@@ -984,7 +939,7 @@ function BoardViewInner({
     const meta = BUILTIN_WIDGET_META[w.slug as BuiltinWidgetSlug];
     if (!meta) return true;
     if (meta.scopes === "both") return true;
-    return echoProjectId === null ? meta.scopes === "home" : meta.scopes === "project";
+    return spaceId === null ? meta.scopes === "root" : meta.scopes === "space";
   });
   const allCustomGalleryWidgets = allWidgets.filter((w) => w.kind === "custom");
 
@@ -1004,836 +959,791 @@ function BoardViewInner({
           embeddedInOrbit ? "h-full flex-1" : "h-dvh",
         )}
       >
-      {!embeddedInOrbit ? (
-        <EchoPageHeader
-        left={
-          <div className="flex min-w-0 items-center gap-1 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
-            {boards.map((board) => {
-                const isActive = activeBoard?.id === board.id;
+        {!embeddedInOrbit ? (
+          <PageHeader
+            space={space}
+            left={
+              <BoardPath space={spaceId ? (space ?? undefined) : null} onOpen={openConversation}>
+                {boards.map((board) => {
+                  const isActive = activeBoard?.id === board.id;
 
-                if (editing && isActive) {
+                  if (editing && isActive) {
+                    return (
+                      <BoardTabRenameInput
+                        key={`${board.id}:${board.title}`}
+                        board={board}
+                      />
+                    );
+                  }
+
                   return (
-                    <BoardTabRenameInput
-                      key={`${board.id}:${board.title}`}
-                      board={board}
-                      onCommit={handleCommitRename}
+                    <BoardTab
+                      key={board.id}
+                      title={board.title}
+                      active={isActive}
+                      onSelect={() => {
+                        if (!isActive) navigateToBoard(board.slug);
+                      }}
                     />
                   );
-                }
+                })}
 
-                return (
-                  <button
-                    key={board.id}
-                    type="button"
-                    className={cn(
-                      "inline-flex h-7 shrink-0 cursor-pointer items-center rounded-md px-2.5 text-xs font-medium whitespace-nowrap transition-colors focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none",
-                      isActive
-                        ? "bg-accent text-foreground"
-                        : "text-muted-foreground hover:bg-accent hover:text-foreground",
-                    )}
-                    onClick={() => {
-                      if (!isActive) {
-                        navigateToBoard(board.slug);
+                <NewBoardButton onClick={() => setNewBoardOpen(true)} />
+              </BoardPath>
+            }
+            right={
+              <div className="flex items-center gap-1">
+                {editing ? (
+                  <>
+                    <SharedTooltipTrigger
+                      render={
+                        <Button
+                          variant="ghost-muted"
+                          size="icon-sm"
+                          aria-label="Add a widget"
+                          onClick={() => setAddWidgetOpen(true)}
+                        />
                       }
-                    }}
-                  >
-                    {board.title}
-                  </button>
-                );
-              })}
+                      label="Add a widget"
+                      side="bottom"
+                    >
+                      <Grid2x2PlusIcon className="size-4" />
+                    </SharedTooltipTrigger>
 
-              <SharedTooltipTrigger
-                render={
-                  <Button
-                    size="icon-sm"
-                    variant="ghost-muted"
-                    aria-label="New board"
-                    onClick={() => setNewBoardOpen(true)}
-                  />
-                }
-                label="New board"
-                side="bottom"
-              >
-                <PlusIcon className="size-4" />
-              </SharedTooltipTrigger>
-          </div>
-        }
-        right={
-          <div className="flex items-center gap-1">
-            {editing ? (
-              <>
-                <SharedTooltipTrigger
-                  render={
-                    <Button
-                      variant="ghost-muted"
-                      size="icon-sm"
-                      aria-label="Add a widget"
-                      onClick={() => setAddWidgetOpen(true)}
-                    />
-                  }
-                  label="Add a widget"
-                  side="bottom"
-                >
-                  <Grid2x2PlusIcon className="size-4" />
-                </SharedTooltipTrigger>
+                    <SharedTooltipTrigger
+                      render={
+                        <Button
+                          variant="ghost-muted"
+                          size="icon-sm"
+                          aria-label="All widgets"
+                          onClick={() => {
+                            setSelectedTileId(null);
+                            setEditing(false);
+                            void navigate({ to: "/settings/widgets" });
+                          }}
+                        />
+                      }
+                      label="All widgets"
+                      side="bottom"
+                    >
+                      <BlocksIcon className="size-4" />
+                    </SharedTooltipTrigger>
 
-                <SharedTooltipTrigger
-                  render={
+                    {activeBoard && !isDefaultBoard(activeBoard) ? (
+                      <SharedTooltipTrigger
+                        render={
+                          <Button
+                            variant="ghost-muted"
+                            size="icon-sm"
+                            aria-label="Delete board"
+                            className="hover:text-destructive-foreground"
+                            onClick={() => setDeleteBoardTarget(activeBoard)}
+                          />
+                        }
+                        label="Delete board"
+                        side="bottom"
+                      >
+                        <Trash2Icon className="size-4" />
+                      </SharedTooltipTrigger>
+                    ) : null}
+
+                    {/* Edit mode hidden on phones (< sm / 640px per Spec 5.7) */}
                     <Button
-                      variant="ghost-muted"
-                      size="icon-sm"
-                      aria-label="All widgets"
+                      className="hidden sm:inline-flex"
+                      size="sm"
                       onClick={() => {
                         setSelectedTileId(null);
                         setEditing(false);
-                        void navigate({ to: "/settings/widgets" });
                       }}
-                    />
-                  }
-                  label="All widgets"
-                  side="bottom"
-                >
-                  <BlocksIcon className="size-4" />
-                </SharedTooltipTrigger>
-
-                {activeBoard && !isDefaultBoard(activeBoard) ? (
+                    >
+                      Done
+                    </Button>
+                  </>
+                ) : (
                   <SharedTooltipTrigger
                     render={
                       <Button
+                        className="hidden sm:inline-flex"
                         variant="ghost-muted"
                         size="icon-sm"
-                        aria-label="Delete board"
-                        className="hover:text-destructive-foreground"
-                        onClick={() => setDeleteBoardTarget(activeBoard)}
+                        aria-label="Edit the board"
+                        onClick={toggleEditing}
                       />
                     }
-                    label="Delete board"
+                    label="Edit the board"
                     side="bottom"
                   >
-                    <Trash2Icon className="size-4" />
+                    <PencilIcon className="size-4" />
                   </SharedTooltipTrigger>
-                ) : null}
-
-                {/* Edit mode hidden on phones (< sm / 640px per Spec 5.7) */}
-                <Button
-                  className="hidden sm:inline-flex"
-                  size="sm"
-                  onClick={() => {
-                    setSelectedTileId(null);
-                    setEditing(false);
-                  }}
-                >
-                  Done
-                </Button>
-              </>
-            ) : (
-              <SharedTooltipTrigger
-                render={
-                  <Button
-                    className="hidden sm:inline-flex"
-                    variant="ghost-muted"
-                    size="icon-sm"
-                    aria-label="Edit the board"
-                    onClick={toggleEditing}
-                  />
-                }
-                label="Edit the board"
-                side="bottom"
-              >
-                <PencilIcon className="size-4" />
-              </SharedTooltipTrigger>
-            )}
-          </div>
-        }
-      />
-      ) : null}
-
-      <ScrollArea
-        scrollFade={!embeddedInOrbit}
-        focusRing={false}
-        viewportTabIndex={-1}
-        className="min-h-0 flex-1"
-      >
-        <div
-          className={cn(
-            "mx-auto max-w-[1280px] @container/board",
-            embeddedInOrbit ? "pb-36" : "pb-28",
-            editing
-              ? embeddedInOrbit
-                ? "px-7 pt-9 sm:px-10"
-                : "px-7 pt-10 sm:px-10"
-              : embeddedInOrbit
-                ? "px-6 pt-5 sm:px-10"
-                : "px-6 pt-8 sm:px-10",
-          )}
-        >
-          {activeBoard ? (
-            showFreshHomeState ? (
-              <div className="grid grid-flow-dense grid-cols-12 gap-x-9 gap-y-10 max-sm:gap-y-8">
-                <div className="@container/tile col-span-12">
-                  <BuiltinWidgetContent
-                    slug="brief"
-                    state={state}
-                    echoProjectId={null}
-                    hideNewProjectCta
-                  />
-                </div>
-                <div className="col-span-12 @min-[800px]/board:col-span-8">
-                  <HomeGettingStartedCard state={state} />
-                </div>
-                <section className="@container/tile col-span-12 flex min-w-0 flex-col @min-[800px]/board:col-span-4">
-                  <header className="mb-2.5 flex h-7 items-center gap-2">
-                    <BuiltinWidgetIcon slug="usage_and_limits" />
-                    <h2 className="truncate text-sm font-medium text-foreground">
-                      {BUILTIN_WIDGET_TITLES.usage_and_limits}
-                    </h2>
-                  </header>
-                  <BuiltinWidgetContent
-                    slug="usage_and_limits"
-                    state={state}
-                    echoProjectId={null}
-                  />
-                </section>
+                )}
               </div>
-            ) : visibleBoardWidgets.length === 0 && !editing ? (
-              <Empty size="compact" className="mt-4">
-                <EmptyHeader>
-                  <EmptyMedia variant="icon">
-                    <LayoutGridIcon />
-                  </EmptyMedia>
-                  <EmptyTitle>This board is empty</EmptyTitle>
-                  <EmptyDescription>
-                    Add built-in status widgets or create and import custom widgets to arrange this
-                    board.
-                  </EmptyDescription>
-                </EmptyHeader>
-                <EmptyContent>
-                  <Button size="sm" onClick={() => setAddWidgetOpen(true)}>
-                    <PlusIcon className="size-3.5" />
-                    <span>Add a widget</span>
-                  </Button>
-                </EmptyContent>
-              </Empty>
-            ) : (
-              <>
-                {visibleBoardWidgets.length > 0 ? (
-                  <DndContext
-                    sensors={sensors}
-                    collisionDetection={bentoCollisionDetection}
-                    onDragStart={handleDragStart}
-                    onDragOver={handleDragOver}
-                    onDragEnd={(ev) => void handleDragEnd(ev)}
-                    onDragCancel={handleDragCancel}
+            }
+          />
+        ) : null}
+
+        <ScrollArea
+          data-board-scroll=""
+          scrollFade
+          focusRing={false}
+          viewportTabIndex={-1}
+          className="min-h-0 flex-1"
+        >
+          <div
+            className={cn(
+              "mx-auto max-w-[1280px] @container/board",
+              "pb-[calc(6rem+var(--echo-composer-bottom))]",
+              editing
+                ? embeddedInOrbit
+                  ? "px-7 pt-9 sm:px-10"
+                  : "px-7 pt-10 sm:px-10"
+                : embeddedInOrbit
+                  ? "px-6 pt-5 sm:px-10"
+                  : "px-6 pt-8 sm:px-10",
+            )}
+          >
+            {activeBoard ? (
+              showFreshRootState ? (
+                <div className={BOARD_GRID_CLASS}>
+                  {!briefPlacement.hidden && (
+                    <article className="group/widget @container/tile col-span-12 min-w-0">
+                      <BuiltinWidgetContent
+                        slug="brief"
+                        state={state}
+                        spaceId={null}
+                        hideNewSpaceCta
+                        optionsMenu={renderOptionsMenu(briefPlacement, brief)}
+                      />
+                    </article>
+                  )}
+                  <div
+                    className={cn(
+                      "col-span-12",
+                      !usagePlacement.hidden && "@min-[800px]/board:col-span-8",
+                    )}
                   >
-                    <SortableContext
-                      items={visibleBoardWidgets.map((bw) => bw.id)}
-                      strategy={NOOP_SORTING_STRATEGY}
+                    <RootGettingStartedCard state={state} />
+                  </div>
+                  {!usagePlacement.hidden && (
+                    <article className="group/widget @container/tile col-span-12 flex min-w-0 flex-col @min-[800px]/board:col-span-4">
+                      <header className="mb-2.5 flex h-7 items-center gap-2">
+                        <BuiltinWidgetIcon slug="usage_and_limits" />
+                        <h2 className="flex-1 truncate text-sm font-medium text-foreground">
+                          {BUILTIN_WIDGET_TITLES.usage_and_limits}
+                        </h2>
+                        {renderOptionsMenu(usagePlacement, usage)}
+                      </header>
+                      <BuiltinWidgetContent slug="usage_and_limits" state={state} spaceId={null} />
+                    </article>
+                  )}
+                </div>
+              ) : visibleBoardWidgets.length === 0 && !editing ? (
+                <Empty size="compact" className="mt-4">
+                  <EmptyHeader>
+                    <EmptyMedia variant="icon">
+                      <LayoutGridIcon />
+                    </EmptyMedia>
+                    <EmptyTitle>This board is empty</EmptyTitle>
+                    <EmptyDescription>
+                      Add built-in status widgets or create and import custom widgets to arrange
+                      this board.
+                    </EmptyDescription>
+                  </EmptyHeader>
+                  <EmptyContent>
+                    <Button size="sm" onClick={() => setAddWidgetOpen(true)}>
+                      <PlusIcon className="size-3.5" />
+                      <span>Add a widget</span>
+                    </Button>
+                  </EmptyContent>
+                </Empty>
+              ) : (
+                <>
+                  {visibleBoardWidgets.length > 0 ? (
+                    <DndContext
+                      sensors={sensors}
+                      collisionDetection={bentoCollisionDetection}
+                      onDragStart={handleDragStart}
+                      onDragOver={handleDragOver}
+                      onDragEnd={(ev) => void handleDragEnd(ev)}
+                      onDragCancel={handleDragCancel}
                     >
-                      <div
-                        ref={gridRef}
-                        data-board-grid=""
-                        className="grid grid-flow-dense grid-cols-12 gap-x-9 gap-y-10 max-sm:gap-y-8"
+                      <SortableContext
+                        items={visibleBoardWidgets.map((bw) => bw.id)}
+                        strategy={NOOP_SORTING_STRATEGY}
                       >
-                        {visibleBoardWidgets.map((bw) => {
+                        <div ref={gridRef} data-board-grid="" className={BOARD_GRID_CLASS}>
+                          {visibleBoardWidgets.map((bw) => {
+                            const widget = state.widgets.get(bw.widgetId);
+                            if (!widget) return null;
+
+                            const effectiveSize = getEffectiveSize(bw);
+                            const isBuiltin = widget.kind === "builtin";
+                            const builtinSlug = isBuiltin
+                              ? (widget.slug as BuiltinWidgetSlug)
+                              : null;
+                            const isBare = Boolean(
+                              builtinSlug && BUILTIN_WIDGET_META[builtinSlug]?.bare,
+                            );
+                            const optionsMenu = renderOptionsMenu(bw, widget);
+
+                            const headerMeta = builtinSlug
+                              ? getBuiltinWidgetHeaderCount(builtinSlug, state, spaceId, t3Threads)
+                              : { count: null, spinning: false };
+
+                            return (
+                              <SortableWidgetTile
+                                key={bw.id}
+                                boardWidget={bw}
+                                effectiveSize={effectiveSize}
+                                widget={widget}
+                                bare={isBare}
+                                editing={editing}
+                                canRemove={canRemoveWidget(bw, widget)}
+                                selected={editing && selectedTileId === bw.id}
+                                isAnyDragging={activeDragId !== null}
+                                isResizing={resizingTile?.id === bw.id}
+                                dimmed={
+                                  (activeDragId !== null && activeDragId !== bw.id) ||
+                                  (resizingTile !== null && resizingTile.id !== bw.id)
+                                }
+                                headerCount={headerMeta.count}
+                                headerSpinning={headerMeta.spinning}
+                                registerTileElement={(el) => {
+                                  if (el) {
+                                    tileElementsRef.current.set(bw.id, el);
+                                  } else {
+                                    tileElementsRef.current.delete(bw.id);
+                                  }
+                                }}
+                                onSelect={() => setSelectedTileId(bw.id)}
+                                onDeselect={() =>
+                                  setSelectedTileId((prev) => (prev === bw.id ? null : prev))
+                                }
+                                onSetSize={(size) => void handleSetSize(bw, size)}
+                                onResizePreview={(size) => setResizingTile({ id: bw.id, size })}
+                                onResizeCommit={(startSize, finalSize) => {
+                                  setResizingTile(null);
+                                  if (finalSize !== startSize) {
+                                    void handleSetSize(bw, finalSize);
+                                  }
+                                }}
+                                onResizeCancel={() => setResizingTile(null)}
+                                onToggleHidden={() => void handleToggleHidden(bw, widget)}
+                                onRemove={() => void handleRemoveWidget(bw, widget)}
+                                optionsMenu={isBare ? null : optionsMenu}
+                              >
+                                {renderWidgetBody(
+                                  bw,
+                                  widget,
+                                  effectiveSize,
+                                  true,
+                                  isBare ? optionsMenu : null,
+                                )}
+                              </SortableWidgetTile>
+                            );
+                          })}
+                        </div>
+                      </SortableContext>
+
+                      <DragOverlay dropAnimation={DRAG_DROP_ANIMATION}>
+                        {draggedBoardWidget && draggedWidget
+                          ? (() => {
+                              const draggedSize = getEffectiveSize(draggedBoardWidget);
+                              const draggedBuiltin = draggedWidget.kind === "builtin";
+                              const draggedSlug = draggedBuiltin
+                                ? (draggedWidget.slug as BuiltinWidgetSlug)
+                                : null;
+                              const draggedBare = Boolean(
+                                draggedSlug && BUILTIN_WIDGET_META[draggedSlug]?.bare,
+                              );
+                              const draggedHeader = draggedSlug
+                                ? getBuiltinWidgetHeaderCount(
+                                    draggedSlug,
+                                    state,
+                                    spaceId,
+                                    t3Threads,
+                                  )
+                                : { count: null, spinning: false };
+                              return (
+                                <article
+                                  data-drag-overlay-widget={draggedBoardWidget.id}
+                                  style={
+                                    activeDragRect
+                                      ? {
+                                          width: `${activeDragRect.width}px`,
+                                          minHeight: `${activeDragRect.height}px`,
+                                        }
+                                      : undefined
+                                  }
+                                  className="pointer-events-none relative isolate flex min-w-0 flex-col select-none"
+                                >
+                                  <div
+                                    aria-hidden="true"
+                                    className="pointer-events-none absolute -inset-x-3.5 -inset-y-3.5 -z-10 rounded-2xl border border-foreground/25 bg-card/95 shadow-2xl ring-1 ring-ring/25 backdrop-blur-sm"
+                                  />
+                                  {!draggedBare ? (
+                                    <header className="mb-2.5 flex h-7 items-center justify-between gap-2">
+                                      <div className="flex min-w-0 items-center gap-2">
+                                        {draggedBuiltin && draggedSlug ? (
+                                          <BuiltinWidgetIcon
+                                            slug={draggedSlug}
+                                            spinning={draggedHeader.spinning}
+                                          />
+                                        ) : (
+                                          <WidgetIcon widget={draggedWidget} size={14} />
+                                        )}
+                                        <h2 className="truncate text-sm font-medium text-foreground">
+                                          {widgetTitle(draggedWidget)}
+                                        </h2>
+                                        {draggedHeader.count !== null ? (
+                                          <span className="shrink-0 text-xs text-muted-foreground tabular-nums">
+                                            {draggedHeader.count}
+                                          </span>
+                                        ) : null}
+                                      </div>
+                                    </header>
+                                  ) : null}
+                                  <div className="@container/tile min-w-0 flex-1">
+                                    {renderWidgetBody(
+                                      draggedBoardWidget,
+                                      draggedWidget,
+                                      draggedSize,
+                                      false,
+                                    )}
+                                  </div>
+                                </article>
+                              );
+                            })()
+                          : null}
+                      </DragOverlay>
+                    </DndContext>
+                  ) : (
+                    <Empty size="compact" className="mt-4">
+                      <EmptyHeader>
+                        <EmptyTitle>All widgets on this board are currently hidden</EmptyTitle>
+                        <EmptyDescription>
+                          Restore hidden widgets below or add new ones from the gallery.
+                        </EmptyDescription>
+                      </EmptyHeader>
+                    </Empty>
+                  )}
+
+                  {/* Hidden on this board recovery tray (Edit mode only) */}
+                  {editing && hiddenBoardWidgets.length > 0 ? (
+                    <section className="mt-10 border-t border-dashed border-input pt-5">
+                      <div className="mb-3 flex items-center gap-2 text-xs font-medium text-muted-foreground">
+                        <EyeOffIcon className="size-3.5" />
+                        <span>Hidden on this board</span>
+                        <span className="tabular-nums opacity-75">{hiddenBoardWidgets.length}</span>
+                      </div>
+                      <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
+                        {hiddenBoardWidgets.map((bw) => {
                           const widget = state.widgets.get(bw.widgetId);
                           if (!widget) return null;
-
-                          const effectiveSize = getEffectiveSize(bw);
-                          const isBuiltin = widget.kind === "builtin";
-                          const builtinSlug = isBuiltin ? (widget.slug as BuiltinWidgetSlug) : null;
-                          const isBare = Boolean(
-                            builtinSlug && BUILTIN_WIDGET_META[builtinSlug]?.bare,
-                          );
-                          const canRemove =
-                            !isBuiltin || (widgetPlacementCounts.get(bw.widgetId) ?? 0) > 1;
-
-                          const headerMeta = builtinSlug
-                            ? getBuiltinWidgetHeaderCount(
-                                builtinSlug,
-                                state,
-                                echoProjectId,
-                                t3Threads,
-                              )
-                            : { count: null, spinning: false };
-
-                          const refreshCustom = !isBuiltin
-                            ? () => void handleRefreshCustom(widget, bw)
-                            : undefined;
-
-                          const openStudio = !isBuiltin
-                            ? () =>
-                                void navigate({
-                                  to: "/settings/widgets/$slug",
-                                  params: { slug: widget.slug },
-                                })
-                            : undefined;
-
+                          const desc =
+                            widget.kind === "builtin"
+                              ? (BUILTIN_WIDGET_META[widget.slug as BuiltinWidgetSlug]
+                                  ?.description ?? "Built-in Echo widget")
+                              : widgetDescription(widget);
                           return (
-                            <SortableWidgetTile
+                            <button
                               key={bw.id}
-                              boardWidget={bw}
-                              effectiveSize={effectiveSize}
-                              widget={widget}
-                              bare={isBare}
-                              editing={editing}
-                              canRemove={canRemove}
-                              selected={editing && selectedTileId === bw.id}
-                              isAnyDragging={activeDragId !== null}
-                              isResizing={resizingTile?.id === bw.id}
-                              dimmed={
-                                (activeDragId !== null && activeDragId !== bw.id) ||
-                                (resizingTile !== null && resizingTile.id !== bw.id)
-                              }
-                              headerCount={headerMeta.count}
-                              headerSpinning={headerMeta.spinning}
-                              registerTileElement={(el) => {
-                                if (el) {
-                                  tileElementsRef.current.set(bw.id, el);
-                                } else {
-                                  tileElementsRef.current.delete(bw.id);
-                                }
-                              }}
-                              onSelect={() => setSelectedTileId(bw.id)}
-                              onDeselect={() =>
-                                setSelectedTileId((prev) => (prev === bw.id ? null : prev))
-                              }
-                              onSetSize={(size) => void handleSetSize(bw, size)}
-                              onResizePreview={(size) => setResizingTile({ id: bw.id, size })}
-                              onResizeCommit={(startSize, finalSize) => {
-                                setResizingTile(null);
-                                if (finalSize !== startSize) {
-                                  void handleSetSize(bw, finalSize);
-                                }
-                              }}
-                              onResizeCancel={() => setResizingTile(null)}
-                              onToggleHidden={() => void handleToggleHidden(bw, widget)}
-                              onRemove={() => void handleRemoveWidget(bw, widget)}
-                              onEnterEdit={() => setEditing(true)}
-                              onEditStudio={openStudio}
-                              onRefresh={refreshCustom}
+                              type="button"
+                              onClick={() => void handleToggleHidden(bw, widget)}
+                              className="flex cursor-pointer items-center gap-3 rounded-xl border border-dashed border-input bg-card/70 px-3.5 py-2.5 text-left transition-colors hover:border-primary/60 hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
                             >
-                              {renderWidgetBody(bw, widget, effectiveSize, true)}
-                            </SortableWidgetTile>
+                              {widget.kind === "builtin" ? (
+                                <BuiltinWidgetIcon slug={widget.slug as BuiltinWidgetSlug} />
+                              ) : (
+                                <WidgetIcon widget={widget} size={14} />
+                              )}
+                              <div className="min-w-0 flex-1">
+                                <p className="truncate text-sm font-medium text-foreground">
+                                  {widgetTitle(widget)}
+                                </p>
+                                {desc ? (
+                                  <p className="truncate text-xs text-muted-foreground">{desc}</p>
+                                ) : null}
+                              </div>
+                              <span className="inline-flex shrink-0 items-center gap-1 text-xs font-medium text-primary">
+                                <PlusIcon className="size-3" />
+                                <span>Restore</span>
+                              </span>
+                            </button>
                           );
                         })}
                       </div>
-                    </SortableContext>
+                    </section>
+                  ) : null}
+                </>
+              )
+            ) : null}
+          </div>
+        </ScrollArea>
 
-                    <DragOverlay dropAnimation={DRAG_DROP_ANIMATION}>
-                      {draggedBoardWidget && draggedWidget ? (() => {
-                        const draggedSize = getEffectiveSize(draggedBoardWidget);
-                        const draggedBuiltin = draggedWidget.kind === "builtin";
-                        const draggedSlug = draggedBuiltin
-                          ? (draggedWidget.slug as BuiltinWidgetSlug)
-                          : null;
-                        const draggedBare = Boolean(
-                          draggedSlug && BUILTIN_WIDGET_META[draggedSlug]?.bare,
-                        );
-                        const draggedHeader = draggedSlug
-                          ? getBuiltinWidgetHeaderCount(
-                              draggedSlug,
-                              state,
-                              echoProjectId,
-                              t3Threads,
-                            )
-                          : { count: null, spinning: false };
-                        return (
-                          <article
-                            data-drag-overlay-widget={draggedBoardWidget.id}
-                            style={
-                              activeDragRect
-                                ? {
-                                    width: `${activeDragRect.width}px`,
-                                    minHeight: `${activeDragRect.height}px`,
-                                  }
-                                : undefined
-                            }
-                            className="pointer-events-none relative isolate flex min-w-0 flex-col select-none"
-                          >
-                            <div
-                              aria-hidden="true"
-                              className="pointer-events-none absolute -inset-x-3.5 -inset-y-3.5 -z-10 rounded-2xl border border-foreground/25 bg-card/95 shadow-2xl ring-1 ring-ring/25 backdrop-blur-sm"
-                            />
-                            {!draggedBare ? (
-                              <header className="mb-2.5 flex h-7 items-center justify-between gap-2">
-                                <div className="flex min-w-0 items-center gap-2">
-                                  {draggedBuiltin && draggedSlug ? (
-                                    <BuiltinWidgetIcon
-                                      slug={draggedSlug}
-                                      spinning={draggedHeader.spinning}
-                                    />
-                                  ) : (
-                                    <PuzzleIcon className="size-3.5 shrink-0 text-muted-foreground" />
-                                  )}
-                                  <h2 className="truncate text-sm font-medium text-foreground">
-                                    {widgetTitle(draggedWidget)}
-                                  </h2>
-                                  {draggedHeader.count !== null ? (
-                                    <span className="shrink-0 text-xs text-muted-foreground tabular-nums">
-                                      {draggedHeader.count}
-                                    </span>
-                                  ) : null}
-                                </div>
-                              </header>
-                            ) : null}
-                            <div className="@container/tile min-w-0 flex-1">
-                              {renderWidgetBody(draggedBoardWidget, draggedWidget, draggedSize, false)}
-                            </div>
-                          </article>
-                        );
-                      })() : null}
-                    </DragOverlay>
-                  </DndContext>
-                ) : (
-                  <Empty size="compact" className="mt-4">
-                    <EmptyHeader>
-                      <EmptyTitle>All widgets on this board are currently hidden</EmptyTitle>
-                      <EmptyDescription>
-                        Restore hidden widgets below or add new ones from the gallery.
-                      </EmptyDescription>
-                    </EmptyHeader>
-                  </Empty>
-                )}
+        {!embeddedInOrbit && !editing ? (
+          <BoardOrchestratorComposer spaceId={spaceId} onOpen={openConversation} />
+        ) : null}
 
-                {/* Hidden on this board recovery tray (Edit mode only) */}
-                {editing && hiddenBoardWidgets.length > 0 ? (
-                  <section className="mt-10 border-t border-dashed border-input pt-5">
-                    <div className="mb-3 flex items-center gap-2 text-xs font-medium text-muted-foreground">
-                      <EyeOffIcon className="size-3.5" />
-                      <span>Hidden on this board</span>
-                      <span className="tabular-nums opacity-75">{hiddenBoardWidgets.length}</span>
-                    </div>
-                    <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
-                      {hiddenBoardWidgets.map((bw) => {
-                        const widget = state.widgets.get(bw.widgetId);
-                        if (!widget) return null;
-                        const desc =
-                          widget.kind === "builtin"
-                            ? (BUILTIN_WIDGET_META[widget.slug as BuiltinWidgetSlug]?.description ??
-                              "Built-in Echo widget")
-                            : (widget.manifest?.description ?? widget.slug);
-                        return (
-                          <button
-                            key={bw.id}
-                            type="button"
-                            onClick={() => void handleToggleHidden(bw, widget)}
-                            className="flex cursor-pointer items-center gap-3 rounded-xl border border-dashed border-input bg-card/70 px-3.5 py-2.5 text-left transition-colors hover:border-primary/60 hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
-                          >
-                            {widget.kind === "builtin" ? (
-                              <BuiltinWidgetIcon slug={widget.slug as BuiltinWidgetSlug} />
-                            ) : (
-                              <PuzzleIcon className="size-3.5 shrink-0 text-muted-foreground" />
-                            )}
-                            <div className="min-w-0 flex-1">
-                              <p className="truncate text-sm font-medium text-foreground">
-                                {widgetTitle(widget)}
-                              </p>
-                              <p className="truncate text-xs text-muted-foreground">{desc}</p>
-                            </div>
-                            <span className="inline-flex shrink-0 items-center gap-1 text-xs font-medium text-primary">
-                              <PlusIcon className="size-3" />
-                              <span>Restore</span>
-                            </span>
-                          </button>
-                        );
-                      })}
-                    </div>
-                  </section>
-                ) : null}
-              </>
-            )
-          ) : isInitialLoading ? (
-            <div
-              data-board-loading=""
-              className="flex min-h-[50vh] items-center justify-center"
-            >
-              <EchoMark size={56} working aria-label="Loading Echo" />
-            </div>
-          ) : null}
-        </div>
-      </ScrollArea>
+        {/* New board dialog */}
+        <Dialog open={isNewBoardOpen} onOpenChange={setNewBoardDialogOpen}>
+          <DialogPopup className="max-w-md">
+            <DialogHeader>
+              <DialogTitle>New board</DialogTitle>
+              <DialogDescription>
+                Create an additional board tab for {space ? space.name : "Root"}.
+              </DialogDescription>
+            </DialogHeader>
+            <DialogPanel>
+              <div className="space-y-1.5">
+                <Label htmlFor="echo-new-board-title">Board title</Label>
+                <Input
+                  id="echo-new-board-title"
+                  autoFocus
+                  placeholder="e.g. Ops, Releases, Metrics"
+                  value={newBoardTitle}
+                  onChange={(e) => setNewBoardTitle(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") void handleCreateBoard();
+                  }}
+                />
+              </div>
+            </DialogPanel>
+            <DialogFooter>
+              <DialogClose render={<Button variant="outline">Cancel</Button>} />
+              <Button disabled={!newBoardTitle.trim()} onClick={() => void handleCreateBoard()}>
+                Create board
+              </Button>
+            </DialogFooter>
+          </DialogPopup>
+        </Dialog>
 
-      {!embeddedInOrbit && !editing ? (
-        <BoardOrchestratorComposer echoProjectId={echoProjectId} />
-      ) : null}
+        {/* Delete board confirmation */}
+        <AlertDialog
+          open={deleteBoardTarget !== null}
+          onOpenChange={(open) => {
+            if (!open) setDeleteBoardTarget(null);
+          }}
+        >
+          <AlertDialogPopup>
+            <AlertDialogHeader>
+              <AlertDialogTitle>
+                Delete board &ldquo;{deleteBoardTarget?.title}&rdquo;?
+              </AlertDialogTitle>
+              <AlertDialogDescription>
+                This removes the board tab and its widget placement. Built-in and custom widgets
+                themselves remain available.
+              </AlertDialogDescription>
+            </AlertDialogHeader>
+            <AlertDialogFooter>
+              <AlertDialogClose render={<Button variant="outline">Cancel</Button>} />
+              <Button variant="destructive" onClick={() => void handleConfirmDeleteBoard()}>
+                Delete board
+              </Button>
+            </AlertDialogFooter>
+          </AlertDialogPopup>
+        </AlertDialog>
 
-      {/* New board dialog */}
-      <Dialog open={isNewBoardOpen} onOpenChange={setNewBoardDialogOpen}>
-        <DialogPopup className="max-w-md">
-          <DialogHeader>
-            <DialogTitle>New board</DialogTitle>
-            <DialogDescription>
-              Create an additional board tab for {project ? project.name : "Home"}.
-            </DialogDescription>
-          </DialogHeader>
-          <DialogPanel>
-            <div className="space-y-1.5">
-              <Label htmlFor="echo-new-board-title">Board title</Label>
-              <Input
-                id="echo-new-board-title"
-                autoFocus
-                placeholder="e.g. Ops, Releases, Metrics"
-                value={newBoardTitle}
-                onChange={(e) => setNewBoardTitle(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter") void handleCreateBoard();
-                }}
-              />
-            </div>
-          </DialogPanel>
-          <DialogFooter>
-            <DialogClose render={<Button variant="outline">Cancel</Button>} />
-            <Button disabled={!newBoardTitle.trim()} onClick={() => void handleCreateBoard()}>
-              Create board
-            </Button>
-          </DialogFooter>
-        </DialogPopup>
-      </Dialog>
+        {/* Widget Gallery dialog */}
+        <Dialog
+          open={isAddWidgetOpen}
+          onOpenChange={(open) => {
+            setAddWidgetDialogOpen(open);
+            if (!open) {
+              setGallerySearch("");
+              setGalleryFilter("all");
+            }
+          }}
+        >
+          <DialogPopup className="max-h-[min(86dvh,780px)] max-w-2xl">
+            <DialogHeader>
+              <DialogTitle>Add a widget</DialogTitle>
+              <DialogDescription>
+                Describe a new widget for Echo to build, or place built-in panels and custom
+                widgets.
+              </DialogDescription>
+            </DialogHeader>
 
-      {/* Delete board confirmation */}
-      <AlertDialog
-        open={deleteBoardTarget !== null}
-        onOpenChange={(open) => {
-          if (!open) setDeleteBoardTarget(null);
-        }}
-      >
-        <AlertDialogPopup>
-          <AlertDialogHeader>
-            <AlertDialogTitle>
-              Delete board &ldquo;{deleteBoardTarget?.title}&rdquo;?
-            </AlertDialogTitle>
-            <AlertDialogDescription>
-              This removes the board tab and its widget placement. Built-in and custom widgets
-              themselves remain available.
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-          <AlertDialogFooter>
-            <AlertDialogClose render={<Button variant="outline">Cancel</Button>} />
-            <Button variant="destructive" onClick={() => void handleConfirmDeleteBoard()}>
-              Delete board
-            </Button>
-          </AlertDialogFooter>
-        </AlertDialogPopup>
-      </AlertDialog>
+            <DialogPanel>
+              {/* Top featured prompt-first custom widget builder */}
+              <section className="space-y-2 rounded-xl border border-border bg-card/80 p-3.5">
+                <h3 className="text-xs font-medium text-foreground">Build a new widget</h3>
+                <InlineWidgetBuilder
+                  targetBoardId={activeBoard?.id ?? null}
+                  onBuilt={() => setAddWidgetDialogOpen(false)}
+                />
+              </section>
 
-      {/* Widget Gallery dialog */}
-      <Dialog
-        open={isAddWidgetOpen}
-        onOpenChange={(open) => {
-          setAddWidgetDialogOpen(open);
-          if (!open) {
-            setGallerySearch("");
-            setGalleryFilter("all");
-            setGalleryBuildPrompt("");
-          }
-        }}
-      >
-        <DialogPopup className="max-h-[min(86dvh,780px)] max-w-2xl">
-          <DialogHeader>
-            <DialogTitle>Add a widget</DialogTitle>
-            <DialogDescription>
-              Describe a new widget for Echo to build, or place built-in panels and custom widgets.
-            </DialogDescription>
-          </DialogHeader>
-
-          <DialogPanel>
-            {/* Top featured prompt-first custom widget builder */}
-            <section className="space-y-2 rounded-xl border border-border bg-card/80 p-3.5">
-              <h3 className="text-xs font-medium text-foreground">Build a new widget</h3>
-              <form
-                className="flex flex-wrap items-center gap-2"
-                onSubmit={(e) => {
-                  e.preventDefault();
-                  void handleGalleryBuildSubmit();
-                }}
-              >
-                <div className="relative min-w-[220px] flex-1">
-                  <SparklesIcon
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="relative min-w-[200px] flex-1">
+                  <SearchIcon
                     aria-hidden="true"
-                    className="pointer-events-none absolute top-1/2 left-2.5 z-10 size-3.5 -translate-y-1/2 text-primary"
+                    className="pointer-events-none absolute top-1/2 left-2.5 z-10 size-3.5 -translate-y-1/2 text-muted-foreground"
                   />
                   <Input
                     size="compact"
-                    placeholder={WIDGET_PROMPT_PLACEHOLDER}
-                    aria-label="Describe a widget"
+                    placeholder="Find a widget…"
+                    aria-label="Find a widget"
                     className="w-full [&_input]:pl-8"
-                    disabled={buildingWidget}
-                    value={galleryBuildPrompt}
-                    onChange={(e) => setGalleryBuildPrompt(e.target.value)}
+                    value={gallerySearch}
+                    onChange={(e) => setGallerySearch(e.target.value)}
                   />
                 </div>
-                <Button
-                  type="submit"
-                  size="compact"
-                  disabled={!galleryBuildPrompt.trim() || buildingWidget}
-                >
-                  {buildingWidget ? (
-                    <Spinner size="xs" />
-                  ) : (
-                    <SparklesIcon className="size-3.5" />
-                  )}
-                  <span>{buildingWidget ? "Starting…" : "Build it"}</span>
-                </Button>
-              </form>
-            </section>
 
-            <div className="flex flex-wrap items-center gap-2">
-              <div className="relative min-w-[200px] flex-1">
-                <SearchIcon
-                  aria-hidden="true"
-                  className="pointer-events-none absolute top-1/2 left-2.5 z-10 size-3.5 -translate-y-1/2 text-muted-foreground"
-                />
-                <Input
-                  size="compact"
-                  placeholder="Find a widget…"
-                  aria-label="Find a widget"
-                  className="w-full [&_input]:pl-8"
-                  value={gallerySearch}
-                  onChange={(e) => setGallerySearch(e.target.value)}
-                />
+                <ToggleGroup
+                  variant="segmented"
+                  value={[galleryFilter]}
+                  onValueChange={(vals) => {
+                    const next = vals[0] as "all" | "builtin" | "custom" | undefined;
+                    if (next) setGalleryFilter(next);
+                  }}
+                >
+                  <Toggle value="all" variant="segmented" size="segmented">
+                    All
+                  </Toggle>
+                  <Toggle value="builtin" variant="segmented" size="segmented">
+                    Built-in ({allBuiltinGalleryWidgets.length})
+                  </Toggle>
+                  <Toggle value="custom" variant="segmented" size="segmented">
+                    Built for you ({allCustomGalleryWidgets.length})
+                  </Toggle>
+                </ToggleGroup>
               </div>
 
-              <ToggleGroup
-                variant="segmented"
-                value={[galleryFilter]}
-                onValueChange={(vals) => {
-                  const next = vals[0] as "all" | "builtin" | "custom" | undefined;
-                  if (next) setGalleryFilter(next);
-                }}
-              >
-                <Toggle value="all" variant="segmented" size="segmented">
-                  All
-                </Toggle>
-                <Toggle value="builtin" variant="segmented" size="segmented">
-                  Built-in ({allBuiltinGalleryWidgets.length})
-                </Toggle>
-                <Toggle value="custom" variant="segmented" size="segmented">
-                  Built for you ({allCustomGalleryWidgets.length})
-                </Toggle>
-              </ToggleGroup>
-            </div>
+              {galleryFilter !== "custom" ? (
+                <section className="space-y-2.5">
+                  <h3 className="text-xs font-medium text-muted-foreground">Built into Echo</h3>
+                  {builtinGalleryWidgets.length === 0 ? (
+                    <p className="text-xs text-muted-foreground">
+                      No built-in widgets match &ldquo;{gallerySearch.trim()}&rdquo;.
+                    </p>
+                  ) : (
+                    <div className="grid gap-2 sm:grid-cols-2">
+                      {builtinGalleryWidgets.map((w) => {
+                        const slug = w.slug as BuiltinWidgetSlug;
+                        const meta = BUILTIN_WIDGET_META[slug];
+                        const placement = allBoardWidgetsOnBoard.find((bw) => bw.widgetId === w.id);
+                        const isPlacedVisible = Boolean(placement && !placement.hidden);
+                        const isPlacedHidden = Boolean(placement && placement.hidden);
 
-            {galleryFilter !== "custom" ? (
-              <section className="space-y-2.5">
-                <h3 className="text-xs font-medium text-muted-foreground">Built into Echo</h3>
-                {builtinGalleryWidgets.length === 0 ? (
-                  <p className="text-xs text-muted-foreground">
-                    No built-in widgets match &ldquo;{gallerySearch.trim()}&rdquo;.
-                  </p>
-                ) : (
-                  <div className="grid gap-2 sm:grid-cols-2">
-                    {builtinGalleryWidgets.map((w) => {
-                      const slug = w.slug as BuiltinWidgetSlug;
-                      const meta = BUILTIN_WIDGET_META[slug];
-                      const placement = allBoardWidgetsOnBoard.find((bw) => bw.widgetId === w.id);
-                      const isPlacedVisible = Boolean(placement && !placement.hidden);
-                      const isPlacedHidden = Boolean(placement && placement.hidden);
-
-                      return (
-                        <div
-                          key={w.id}
-                          className={cn(
-                            "flex flex-col justify-between gap-2.5 rounded-xl border border-border bg-card p-3 transition-colors",
-                            isPlacedVisible && "opacity-75",
-                          )}
-                        >
-                          <div className="flex items-start gap-2.5">
-                            <BuiltinWidgetIcon slug={slug} className="mt-0.5" />
-                            <div className="min-w-0 flex-1">
-                              <div className="flex items-center gap-1.5">
-                                <span className="truncate text-sm font-medium text-foreground">
-                                  {meta?.title ?? w.slug}
-                                </span>
-                                <Badge variant="outline" size="sm">
-                                  {WIDGET_SIZE_SHORT[meta?.defaultSize ?? "l"]}
-                                </Badge>
-                              </div>
-                              <p className="mt-0.5 line-clamp-2 text-xs leading-snug text-muted-foreground">
-                                {meta?.description ?? "Built-in Echo panel"}
-                              </p>
-                            </div>
-                          </div>
-
-                          <div className="flex items-center justify-between gap-2 border-t border-border pt-2">
-                            <span className="text-2xs text-muted-foreground">Built into Echo</span>
-                            {isPlacedVisible ? (
-                              <span className="inline-flex items-center gap-1 text-xs font-medium text-success-foreground">
-                                <CheckIcon className="size-3" />
-                                <span>On board</span>
-                              </span>
-                            ) : (
-                              <Button
-                                size="xs"
-                                variant="outline"
-                                onClick={() => void handlePlaceWidget(w)}
-                              >
-                                <PlusIcon className="size-3" />
-                                <span>{isPlacedHidden ? "Restore" : "Add"}</span>
-                              </Button>
+                        return (
+                          <div
+                            key={w.id}
+                            className={cn(
+                              "flex flex-col justify-between gap-2.5 rounded-xl border border-border bg-card p-3 transition-colors",
+                              isPlacedVisible && "opacity-75",
                             )}
-                          </div>
-                        </div>
-                      );
-                    })}
-                  </div>
-                )}
-              </section>
-            ) : null}
-
-            {galleryFilter !== "builtin" ? (
-              <section className="space-y-2.5">
-                <h3 className="text-xs font-medium text-muted-foreground">
-                  Built for you ({customGalleryWidgets.length})
-                </h3>
-
-                {customGalleryWidgets.length === 0 ? (
-                  <div className="rounded-xl border border-dashed border-input px-4 py-5 text-xs text-muted-foreground">
-                    {galleryQuery
-                      ? `No custom widgets match "${gallerySearch.trim()}".`
-                      : "No custom widgets yet. Describe one above for Echo to build, or import a .zip, .json, or Git widget bundle below."}
-                  </div>
-                ) : (
-                  <div className="grid gap-2 sm:grid-cols-2">
-                    {customGalleryWidgets.map((w) => {
-                      const isBuilding = w.status === "building";
-                      const placement = allBoardWidgetsOnBoard.find((bw) => bw.widgetId === w.id);
-                      const isPlacedVisible = !isBuilding && Boolean(placement && !placement.hidden);
-                      const isPlacedHidden = !isBuilding && Boolean(placement && placement.hidden);
-                      const defaultSize = w.manifest?.defaultSize ?? "l";
-
-                      return (
-                        <div
-                          key={w.id}
-                          className={cn(
-                            "flex flex-col justify-between gap-2.5 rounded-xl border border-border bg-card p-3 transition-colors",
-                            isPlacedVisible && "opacity-75",
-                          )}
-                        >
-                          <div className="flex items-start gap-2.5">
-                            <PuzzleIcon className="mt-0.5 size-3.5 shrink-0 text-muted-foreground" />
-                            <div className="min-w-0 flex-1">
-                              <div className="flex items-center gap-1.5">
-                                <span className="truncate text-sm font-medium text-foreground">
-                                  {w.manifest?.title ?? w.slug}
-                                </span>
-                                {isBuilding ? (
-                                  <Badge variant="info" size="sm">
-                                    <Spinner size="xs" />
-                                    <span>Building…</span>
-                                  </Badge>
-                                ) : (
+                          >
+                            <div className="flex items-start gap-2.5">
+                              <BuiltinWidgetIcon slug={slug} className="mt-0.5" />
+                              <div className="min-w-0 flex-1">
+                                <div className="flex items-center gap-1.5">
+                                  <span className="truncate text-sm font-medium text-foreground">
+                                    {meta?.title ?? w.slug}
+                                  </span>
                                   <Badge variant="outline" size="sm">
-                                    {WIDGET_SIZE_SHORT[defaultSize]}
+                                    {WIDGET_SIZE_SHORT[meta?.defaultSize ?? "l"]}
                                   </Badge>
-                                )}
+                                </div>
+                                <p className="mt-0.5 line-clamp-2 text-xs leading-snug text-muted-foreground">
+                                  {meta?.description ?? "Built-in Echo panel"}
+                                </p>
                               </div>
-                              <p className="mt-0.5 line-clamp-2 text-xs leading-snug text-muted-foreground">
-                                {w.manifest?.description ?? w.buildPrompt ?? w.slug}
-                              </p>
                             </div>
-                          </div>
 
-                          <div className="flex items-center justify-between gap-2 border-t border-border pt-2">
-                            {isBuilding ? (
-                              <>
-                                <span className="text-2xs text-muted-foreground">
-                                  Building in Studio
+                            <div className="flex items-center justify-between gap-2 border-t border-border pt-2">
+                              <span className="text-2xs text-muted-foreground">
+                                Built into Echo
+                              </span>
+                              {isPlacedVisible ? (
+                                <span className="inline-flex items-center gap-1 text-xs font-medium text-success-foreground">
+                                  <CheckIcon className="size-3" />
+                                  <span>On board</span>
                                 </span>
+                              ) : (
                                 <Button
                                   size="xs"
                                   variant="outline"
-                                  onClick={() => {
-                                    setAddWidgetDialogOpen(false);
-                                    void navigate({
-                                      to: "/settings/widgets/$slug",
-                                      params: { slug: w.slug },
-                                    });
-                                  }}
+                                  onClick={() => void handlePlaceWidget(w)}
                                 >
-                                  <span>Open Studio</span>
-                                  <ArrowUpRightIcon className="size-3" />
+                                  <PlusIcon className="size-3" />
+                                  <span>{isPlacedHidden ? "Restore" : "Add"}</span>
                                 </Button>
-                              </>
-                            ) : (
-                              <>
-                                <InlineButton
-                                  tone="muted"
-                                  className="gap-1 text-xs"
-                                  onClick={() => {
-                                    setAddWidgetDialogOpen(false);
-                                    void navigate({
-                                      to: "/settings/widgets/$slug",
-                                      params: { slug: w.slug },
-                                    });
-                                  }}
-                                >
-                                  <span>Edit</span>
-                                  <ArrowUpRightIcon className="size-3" />
-                                </InlineButton>
+                              )}
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </section>
+              ) : null}
 
-                                {isPlacedVisible ? (
-                                  <span className="inline-flex items-center gap-1 text-xs font-medium text-success-foreground">
-                                    <CheckIcon className="size-3" />
-                                    <span>On board</span>
+              {galleryFilter !== "builtin" ? (
+                <section className="space-y-2.5">
+                  <h3 className="text-xs font-medium text-muted-foreground">
+                    Built for you ({customGalleryWidgets.length})
+                  </h3>
+
+                  {customGalleryWidgets.length === 0 ? (
+                    <div className="rounded-xl border border-dashed border-input px-4 py-5 text-xs text-muted-foreground">
+                      {galleryQuery
+                        ? `No custom widgets match "${gallerySearch.trim()}".`
+                        : "No custom widgets yet. Describe one above for Echo to build, or import a .zip, .json, or Git widget bundle below."}
+                    </div>
+                  ) : (
+                    <div className="grid gap-2 sm:grid-cols-2">
+                      {customGalleryWidgets.map((w) => {
+                        const isBuilding = w.status === "building";
+                        const placement = allBoardWidgetsOnBoard.find((bw) => bw.widgetId === w.id);
+                        const isPlacedVisible =
+                          !isBuilding && Boolean(placement && !placement.hidden);
+                        const isPlacedHidden =
+                          !isBuilding && Boolean(placement && placement.hidden);
+                        const defaultSize = w.manifest?.defaultSize ?? "l";
+                        const description = widgetDescription(w);
+
+                        return (
+                          <div
+                            key={w.id}
+                            data-widget-gallery-item={w.slug}
+                            className={cn(
+                              "flex flex-col justify-between gap-2.5 rounded-xl border border-border bg-card p-3 transition-colors",
+                              isPlacedVisible && "opacity-75",
+                            )}
+                          >
+                            <div className="flex items-start gap-2.5">
+                              <WidgetIcon widget={w} size={14} className="mt-0.5" />
+                              <div className="min-w-0 flex-1">
+                                <div className="flex items-center gap-1.5">
+                                  <span className="truncate text-sm font-medium text-foreground">
+                                    {customWidgetTitle(w)}
                                   </span>
-                                ) : (
+                                  {isBuilding ? (
+                                    <Badge variant="info" size="sm">
+                                      <Spinner size="xs" />
+                                      <span>Building…</span>
+                                    </Badge>
+                                  ) : (
+                                    <Badge variant="outline" size="sm">
+                                      {WIDGET_SIZE_SHORT[defaultSize]}
+                                    </Badge>
+                                  )}
+                                </div>
+                                {description ? (
+                                  <p className="mt-0.5 line-clamp-2 text-xs leading-snug text-muted-foreground">
+                                    {description}
+                                  </p>
+                                ) : null}
+                              </div>
+                            </div>
+
+                            <div className="flex items-center justify-between gap-2 border-t border-border pt-2">
+                              {isBuilding ? (
+                                <>
+                                  <span className="text-2xs text-muted-foreground">
+                                    Building in Studio
+                                  </span>
                                   <Button
                                     size="xs"
                                     variant="outline"
-                                    onClick={() => void handlePlaceWidget(w)}
+                                    onClick={() => {
+                                      setAddWidgetDialogOpen(false);
+                                      void navigate({
+                                        to: "/settings/widgets/$slug",
+                                        params: { slug: w.slug },
+                                      });
+                                    }}
                                   >
-                                    <PlusIcon className="size-3" />
-                                    <span>{isPlacedHidden ? "Restore" : "Add"}</span>
+                                    <span>Open Studio</span>
+                                    <ArrowUpRightIcon className="size-3" />
                                   </Button>
-                                )}
-                              </>
-                            )}
+                                </>
+                              ) : (
+                                <>
+                                  <InlineButton
+                                    tone="muted"
+                                    className="gap-1 text-xs"
+                                    onClick={() => {
+                                      setAddWidgetDialogOpen(false);
+                                      void navigate({
+                                        to: "/settings/widgets/$slug",
+                                        params: { slug: w.slug },
+                                      });
+                                    }}
+                                  >
+                                    <span>Edit</span>
+                                    <ArrowUpRightIcon className="size-3" />
+                                  </InlineButton>
+
+                                  {isPlacedVisible ? (
+                                    <span className="inline-flex items-center gap-1 text-xs font-medium text-success-foreground">
+                                      <CheckIcon className="size-3" />
+                                      <span>On board</span>
+                                    </span>
+                                  ) : (
+                                    <Button
+                                      size="xs"
+                                      variant="outline"
+                                      onClick={() => void handlePlaceWidget(w)}
+                                    >
+                                      <PlusIcon className="size-3" />
+                                      <span>{isPlacedHidden ? "Restore" : "Add"}</span>
+                                    </Button>
+                                  )}
+                                </>
+                              )}
+                            </div>
                           </div>
-                        </div>
-                      );
-                    })}
-                  </div>
-                )}
-              </section>
-            ) : null}
-          </DialogPanel>
+                        );
+                      })}
+                    </div>
+                  )}
+                </section>
+              ) : null}
+            </DialogPanel>
 
-          <DialogFooter>
-            <Button
-              variant="ghost"
-              size="sm"
-              className="sm:mr-auto"
-              onClick={() => {
-                setAddWidgetDialogOpen(false);
-                void navigate({ to: "/settings/widgets" });
-              }}
-            >
-              <BlocksIcon className="size-3.5" />
-              <span>All widgets</span>
-            </Button>
-            <Button
-              variant="outline"
-              size="sm"
-              onClick={() => {
-                setAddWidgetDialogOpen(false);
-                setImportOpen(true);
-              }}
-            >
-              <UploadIcon className="size-3.5" />
-              <span>Import</span>
-            </Button>
-            <DialogClose render={<Button variant="outline" size="sm">Close</Button>} />
-          </DialogFooter>
-        </DialogPopup>
-      </Dialog>
+            <DialogFooter>
+              <Button
+                variant="ghost"
+                size="sm"
+                className="sm:mr-auto"
+                onClick={() => {
+                  setAddWidgetDialogOpen(false);
+                  void navigate({ to: "/settings/widgets" });
+                }}
+              >
+                <BlocksIcon className="size-3.5" />
+                <span>All widgets</span>
+              </Button>
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => {
+                  setAddWidgetDialogOpen(false);
+                  setImportOpen(true);
+                }}
+              >
+                <UploadIcon className="size-3.5" />
+                <span>Import</span>
+              </Button>
+              <DialogClose
+                render={
+                  <Button variant="outline" size="sm">
+                    Close
+                  </Button>
+                }
+              />
+            </DialogFooter>
+          </DialogPopup>
+        </Dialog>
 
-      <WidgetImportDialog
-        open={importOpen}
-        onOpenChange={setImportOpen}
-        onImported={(widget) =>
-          void navigate({ to: "/settings/widgets/$slug", params: { slug: widget.slug } })
-        }
-      />
+        <WidgetImportDialog
+          open={importOpen}
+          onOpenChange={setImportOpen}
+          onImported={(widget) =>
+            void navigate({ to: "/settings/widgets/$slug", params: { slug: widget.slug } })
+          }
+        />
       </SidebarInset>
     </OrbitBoardEmbedContext>
   );
@@ -1842,7 +1752,7 @@ function BoardViewInner({
 function widgetTitle(widget: WidgetRecord): string {
   return widget.kind === "builtin"
     ? (BUILTIN_WIDGET_TITLES[widget.slug as BuiltinWidgetSlug] ?? widget.slug)
-    : (widget.manifest?.title ?? widget.slug);
+    : customWidgetTitle(widget);
 }
 
 function SortableWidgetTile({
@@ -1867,9 +1777,7 @@ function SortableWidgetTile({
   onResizeCancel,
   onToggleHidden,
   onRemove,
-  onEnterEdit,
-  onEditStudio,
-  onRefresh,
+  optionsMenu,
   children,
 }: {
   readonly boardWidget: BoardWidget;
@@ -1893,9 +1801,7 @@ function SortableWidgetTile({
   readonly onResizeCancel: () => void;
   readonly onToggleHidden: () => void;
   readonly onRemove: () => void;
-  readonly onEnterEdit: () => void;
-  readonly onEditStudio?: (() => void) | undefined;
-  readonly onRefresh?: (() => void) | undefined;
+  readonly optionsMenu: ReactNode;
   readonly children: ReactNode;
 }) {
   const { attributes, listeners, setNodeRef, isDragging } = useSortable({
@@ -1928,55 +1834,6 @@ function SortableWidgetTile({
   }, [isResizing, onResizeCancel]);
 
   const title = widgetTitle(widget);
-
-  // Non-bare tiles only: never render a floating "..." menu on bare hero widgets like Brief
-  const optionsMenu =
-    !editing && !bare ? (
-      <Menu>
-        <MenuTrigger
-          render={
-            <Button
-              variant="ghost-muted"
-              size="icon-xs"
-              aria-label={`Options for ${title}`}
-              className="pointer-events-none opacity-0 transition-opacity pointer-coarse:pointer-events-auto pointer-coarse:opacity-100 group-hover/widget:pointer-events-auto group-hover/widget:opacity-100 focus-visible:pointer-events-auto focus-visible:opacity-100 data-popup-open:pointer-events-auto data-popup-open:opacity-100"
-            />
-          }
-        >
-          <MoreHorizontalIcon className="size-3.5" />
-        </MenuTrigger>
-        <MenuPopup align="end" sideOffset={4}>
-          {onEditStudio ? (
-            <MenuItem onClick={onEditStudio}>
-              <Settings2Icon className="size-3.5" />
-              <span>Edit in Studio</span>
-            </MenuItem>
-          ) : null}
-          {onRefresh ? (
-            <MenuItem onClick={onRefresh}>
-              <RefreshCwIcon className="size-3.5" />
-              <span>Refresh</span>
-            </MenuItem>
-          ) : null}
-          <MenuItem className="hidden sm:flex" onClick={onEnterEdit}>
-            <PencilIcon className="size-3.5" />
-            <span>Move or resize</span>
-          </MenuItem>
-          <MenuSeparator />
-          {canRemove ? (
-            <MenuItem variant="destructive" onClick={onRemove}>
-              <Trash2Icon className="size-3.5" />
-              <span>Remove from board</span>
-            </MenuItem>
-          ) : (
-            <MenuItem onClick={onToggleHidden}>
-              <EyeOffIcon className="size-3.5" />
-              <span>Hide</span>
-            </MenuItem>
-          )}
-        </MenuPopup>
-      </Menu>
-    ) : null;
 
   const dndKeyDown = editing
     ? (listeners?.onKeyDown as ((event: ReactKeyboardEvent<HTMLElement>) => void) | undefined)
@@ -2226,7 +2083,7 @@ function SortableWidgetTile({
                 spinning={headerSpinning}
               />
             ) : (
-              <PuzzleIcon className="size-3.5 shrink-0 text-muted-foreground" />
+              <WidgetIcon widget={widget} size={14} />
             )}
             <h2 className="truncate text-sm font-medium text-foreground">{title}</h2>
             {headerCount !== null ? (

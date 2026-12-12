@@ -1,7 +1,8 @@
+import { ModelSelection } from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
 import {
   ActionId,
-  EchoProjectId,
+  SpaceId,
   EnvironmentId,
   IsoDateTime,
   LearnedRuleId,
@@ -19,24 +20,24 @@ export const OrchestratorProfile = Schema.Struct({
 });
 export type OrchestratorProfile = typeof OrchestratorProfile.Type;
 
-export const ProjectBudgets = Schema.Struct({
+export const SpaceBudgets = Schema.Struct({
   orchestratorRunsPerHour: Schema.Int.check(Schema.isGreaterThanOrEqualTo(1)),
   orchestratorRunsPerDay: Schema.Int.check(Schema.isGreaterThanOrEqualTo(1)),
   maxAutoFollowUpsWithoutProgress: Schema.Int.check(Schema.isGreaterThanOrEqualTo(1)),
   maxToolCallsPerRun: Schema.Int.check(Schema.isGreaterThanOrEqualTo(1)),
   dailyTokenBudget: Schema.optionalKey(Schema.Int.check(Schema.isGreaterThanOrEqualTo(1))),
 });
-export type ProjectBudgets = typeof ProjectBudgets.Type;
+export type SpaceBudgets = typeof SpaceBudgets.Type;
 
-export const DEFAULT_PROJECT_BUDGETS: ProjectBudgets = {
+export const DEFAULT_SPACE_BUDGETS: SpaceBudgets = {
   orchestratorRunsPerHour: 12,
   orchestratorRunsPerDay: 150,
   maxAutoFollowUpsWithoutProgress: 3,
   maxToolCallsPerRun: 40,
 };
 
-export const ProjectPolicy = Schema.Struct({
-  echoProjectId: EchoProjectId,
+export const SpacePolicy = Schema.Struct({
+  spaceId: SpaceId,
   handleSmallThings: Schema.Boolean,
   reviewEnabled: Schema.Boolean,
   reviewMaxRounds: Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 10 })),
@@ -44,14 +45,15 @@ export const ProjectPolicy = Schema.Struct({
   landingBranches: Schema.Array(TrimmedNonEmptyString),
   protectedBranches: Schema.Array(TrimmedNonEmptyString),
   threadRuntimeMode: RuntimeMode,
+  workerModelSelection: Schema.NullOr(ModelSelection),
   machines: Schema.Array(EnvironmentId),
   orchestratorProfile: OrchestratorProfile,
-  budgets: ProjectBudgets,
+  budgets: SpaceBudgets,
   updatedAt: IsoDateTime,
 });
-export type ProjectPolicy = typeof ProjectPolicy.Type;
+export type SpacePolicy = typeof SpacePolicy.Type;
 
-export const ProjectPolicyPatch = Schema.Struct({
+export const SpacePolicyPatch = Schema.Struct({
   handleSmallThings: Schema.optionalKey(Schema.Boolean),
   reviewEnabled: Schema.optionalKey(Schema.Boolean),
   reviewMaxRounds: Schema.optionalKey(
@@ -61,15 +63,16 @@ export const ProjectPolicyPatch = Schema.Struct({
   landingBranches: Schema.optionalKey(Schema.Array(TrimmedNonEmptyString)),
   protectedBranches: Schema.optionalKey(Schema.Array(TrimmedNonEmptyString)),
   threadRuntimeMode: Schema.optionalKey(RuntimeMode),
+  workerModelSelection: Schema.optionalKey(Schema.NullOr(ModelSelection)),
   machines: Schema.optionalKey(Schema.Array(EnvironmentId)),
   orchestratorProfile: Schema.optionalKey(OrchestratorProfile),
-  budgets: Schema.optionalKey(ProjectBudgets),
+  budgets: Schema.optionalKey(SpaceBudgets),
 });
-export type ProjectPolicyPatch = typeof ProjectPolicyPatch.Type;
+export type SpacePolicyPatch = typeof SpacePolicyPatch.Type;
 
 export const LearnedRule = Schema.Struct({
   id: LearnedRuleId,
-  echoProjectId: EchoProjectId,
+  spaceId: SpaceId,
   text: TrimmedNonEmptyString,
   enabled: Schema.Boolean,
   sourceActionId: Schema.NullOr(ActionId),

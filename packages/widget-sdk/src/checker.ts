@@ -1,3 +1,4 @@
+// oxlint-disable effecttsgo/node-builtin-import -- Synchronous filesystem and VM operations implement the standalone Node checker.
 import * as NodeFS from "node:fs";
 import * as NodeModule from "node:module";
 import * as NodePath from "node:path";
@@ -19,8 +20,8 @@ const ENTRY_CANDIDATES = [
   "index.ts",
   "index.tsx",
   "index.js",
-  "widget.ts",
   "widget.tsx",
+  "widget.ts",
   "widget.js",
 ] as const;
 
@@ -40,7 +41,7 @@ function defaultDryRunSampleData(): Record<string, unknown> {
     total: 0,
     checkedAt: "2026-01-01T00:00:00.000Z",
     config: {},
-    projects: [],
+    spaces: [],
     goals: [],
     checks: [],
     actions: [],
@@ -79,7 +80,7 @@ export function validateWidgetManifestJson(rawJson: string): {
 export function validateWidgetTree(tree: unknown): ReadonlyArray<string> {
   try {
     const decoded = decodeUiNode(tree);
-    const serialized = JSON.stringify(decoded);
+    const serialized = JSON.stringify(tree);
     const errors: Array<string> = [];
     if (Buffer.byteLength(serialized, "utf8") > WIDGET_LIMITS.treeBytes) {
       errors.push(`Widget tree exceeds ${WIDGET_LIMITS.treeBytes} bytes`);
@@ -502,7 +503,7 @@ const IN_REALM_CHECKER_BOOTSTRAP = `(function() {
       return { kind: "open_thread", threadRef: threadRefOrEnvId };
     },
     openAction: (actionId) => ({ kind: "open_action", actionId }),
-    openGoal: (echoProjectId, goalId) => ({ kind: "open_goal", echoProjectId, goalId }),
+    openGoal: (spaceId, goalId) => ({ kind: "open_goal", spaceId, goalId }),
     openUrl: (url) => ({ kind: "open_url", url: assertSafeHttpUrl(url) }),
     refresh: () => ({ kind: "refresh" }),
     askOrchestrator: (prompt) => {
@@ -551,11 +552,11 @@ const IN_REALM_CHECKER_BOOTSTRAP = `(function() {
       config: frozenConfig,
       echo: caps.echoRead
         ? _ObjectFreeze({
-            projects: () => _PromiseResolve([]),
+            spaces: () => _PromiseResolve([]),
             goals: () => _PromiseResolve([]),
             checks: () => _PromiseResolve([]),
             actions: () => _PromiseResolve([]),
-            getState: () => _PromiseResolve({ projects: [], goals: [], checks: [], actions: [] }),
+            getState: () => _PromiseResolve({ spaces: [], goals: [], checks: [], actions: [] }),
           })
         : undefined,
       t3: caps.t3Read
@@ -675,6 +676,7 @@ function createDryRunVmContext(
   const sandboxGlobals: Record<string, unknown> = Object.create(null);
   const context = NodeVM.createContext(sandboxGlobals, {
     codeGeneration: { strings: false, wasm: false },
+    microtaskMode: "afterEvaluate",
   });
 
   const safeNotify = (errStr: string, dataJson: string): void => {
@@ -734,10 +736,7 @@ function runRenderDryRun(
   }
 }
 
-export function checkWidgetFilesStatic(
-  files: Readonly<Record<string, string>>,
-  options?: CheckWidgetOptions,
-): WidgetCheckResult {
+function inspectWidgetFiles(files: Readonly<Record<string, string>>) {
   const errors: Array<string> = [];
   const warnings: Array<string> = [];
 
@@ -749,9 +748,9 @@ export function checkWidgetFilesStatic(
   let totalBytes = 0;
   for (const [name, content] of Object.entries(files)) {
     if (
-      name.startsWith("/") ||
-      /^[a-zA-Z]:/u.test(name) ||
-      name.includes("..") ||
+      name.split("/").some((part) => !part || /[. ]$/u.test(part) || part.toLowerCase() === ".git") ||
+      name.includes(":") ||
+      name === "__proto__" ||
       name.includes("\\") ||
       name.includes("\0")
     ) {
@@ -802,9 +801,16 @@ export function checkWidgetFilesStatic(
     }
   }
 
-  const sizesChecked: Array<WidgetSize> = [];
+  return { errors, warnings, manifest, entryFile };
+}
 
-  if (entryFile !== undefined) {
+export function checkWidgetFilesStatic(
+  files: Readonly<Record<string, string>>,
+  options?: CheckWidgetOptions,
+): WidgetCheckResult {
+  const { errors, warnings, manifest, entryFile } = inspectWidgetFiles(files);
+  const sizesChecked: Array<WidgetSize> = [];
+  if (errors.length === 0 && entryFile !== undefined) {
     try {
       const { bundledScript } = bundleWidgetFilesForVm(files);
       const { sandboxGlobals, context, controller } = createDryRunVmContext();
@@ -816,7 +822,7 @@ export function checkWidgetFilesStatic(
         errors.push(regError);
       } else {
         const targetSizes = options?.sizes ?? manifest?.sizes ?? ALL_WIDGET_SIZES;
-        const sampleData = options?.sampleData ?? defaultDryRunSampleData();
+        const sampleData = options?.sampleData === undefined ? defaultDryRunSampleData() : options.sampleData;
         const config = options?.config ?? {};
         for (const size of targetSizes) {
           try {
@@ -867,118 +873,73 @@ export async function checkWidgetFiles(
   files: Readonly<Record<string, string>>,
   options?: CheckWidgetOptions,
 ): Promise<WidgetCheckResult> {
-  const staticCheck = checkWidgetFilesStatic(files, options);
   if (options?.sampleData !== undefined) {
-    return staticCheck;
+    return checkWidgetFilesStatic(files, options);
   }
 
-  const manifestRaw = files["widget.json"];
-  const manifest = manifestRaw ? validateWidgetManifestJson(manifestRaw).manifest : null;
-  if (!manifest) return staticCheck;
-
-  const entryFile = ENTRY_CANDIDATES.find((candidate) =>
-    Object.prototype.hasOwnProperty.call(files, candidate),
-  );
-  if (!entryFile) return staticCheck;
+  const { errors, warnings, manifest, entryFile } = inspectWidgetFiles(files);
+  const sizesChecked: Array<WidgetSize> = [];
+  if (errors.length > 0 || !manifest || !entryFile) {
+    return { ok: false, errors, warnings, sizesChecked };
+  }
 
   const readTimeoutMs = Math.max(10, options?.readTimeoutMs ?? WIDGET_LIMITS.readWallMs);
-  let timeoutHandle: ReturnType<typeof setTimeout> | null = null;
+  const config = options?.config ?? {};
+  let script: NodeVM.Script;
   try {
     const { bundledScript } = bundleWidgetFilesForVm(files);
-    let resolveReadDone: ((outcome: { readonly errStr: string; readonly dataJson: string }) => void) | null =
-      null;
-    const readDonePromise = new Promise<{ readonly errStr: string; readonly dataJson: string }>(
-      (resolve) => {
-        resolveReadDone = resolve;
-      },
-    );
+    script = new NodeVM.Script(bundledScript, { filename: `${entryFile}.bundle.js` });
+  } catch (error) {
+    errors.push(error instanceof Error ? error.message : String(error));
+    return { ok: false, errors, warnings, sizesChecked };
+  }
 
-    const { sandboxGlobals, context, controller } = createDryRunVmContext((errStr, dataJson) => {
-      if (resolveReadDone) {
-        const fn = resolveReadDone;
-        resolveReadDone = null;
-        fn({ errStr, dataJson });
-      }
-    });
-
-    const script = new NodeVM.Script(bundledScript, { filename: `${entryFile}.bundle.js` });
-    const widgetDef = script.runInContext(context, { timeout: WIDGET_LIMITS.readCpuMs });
-    const regError = controller.registerWidgetDef(widgetDef);
-    if (regError) {
-      return staticCheck;
-    }
-
-    controller.prepareRead(
-      JSON.stringify({
-        now: "2026-01-01T00:00:00.000Z",
-        size: manifest.defaultSize,
-        config: options?.config ?? {},
-        capabilities: manifest.capabilities,
-      }),
-    );
-
-    Object.defineProperty(sandboxGlobals, "__echoCheckRunRead", {
-      value: controller.invokeRead,
-      configurable: true,
-      writable: false,
-      enumerable: false,
-    });
+  // Match a live refresh: each size gets its own VM and renders the data read for that size.
+  for (const size of options?.sizes ?? manifest.sizes) {
+    let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
     try {
+      const read = Promise.withResolvers<string>();
+      const { sandboxGlobals, context, controller } = createDryRunVmContext((errStr, dataJson) => {
+        if (errStr) read.reject(new Error(`Widget read() failed: ${errStr}`));
+        else read.resolve(dataJson);
+      });
+      const widgetDef = script.runInContext(context, { timeout: WIDGET_LIMITS.readCpuMs });
+      const regError = controller.registerWidgetDef(widgetDef);
+      if (regError) throw new Error(regError);
+
+      controller.prepareRead(
+        JSON.stringify({ now: "2026-01-01T00:00:00.000Z", size, config, capabilities: manifest.capabilities }),
+      );
+      Object.defineProperty(sandboxGlobals, "__echoCheckRunRead", {
+        value: controller.invokeRead,
+        configurable: true,
+        writable: false,
+        enumerable: false,
+      });
       NodeVM.runInContext("__echoCheckRunRead()", context, {
         filename: `${entryFile}.read.js`,
-        timeout: WIDGET_LIMITS.readCpuMs,
+        timeout: Math.min(readTimeoutMs, WIDGET_LIMITS.readCpuMs),
       });
-    } catch (readErr) {
-      const msg = readErr instanceof Error ? readErr.message : String(readErr);
-      if (/timed out/i.test(msg)) {
-        return {
-          ok: false,
-          errors: [`Widget read() exceeded the ${WIDGET_LIMITS.readCpuMs}ms CPU budget.`],
-          warnings: staticCheck.warnings,
-          sizesChecked: [],
-        };
-      }
-      return {
-        ok: false,
-        errors: [`Widget read() failed: ${msg}`],
-        warnings: staticCheck.warnings,
-        sizesChecked: [],
-      };
-    } finally {
-      delete sandboxGlobals.__echoCheckRunRead;
-    }
-
-    const timeoutPromise = new Promise<never>((_resolve, reject) => {
-      // @effect-diagnostics-next-line globalTimers:off -- plain Promise timeout guard outside Effect runtime.
+      // oxlint-disable-next-line effecttsgo/global-timers -- plain Promise timeout guard outside Effect runtime.
       timeoutHandle = setTimeout(() => {
-        reject(new Error(`Widget read() exceeded the ${readTimeoutMs}ms timeout.`));
+        read.reject(new Error(`Widget read() exceeded the ${readTimeoutMs}ms timeout.`));
       }, readTimeoutMs);
-    });
-
-    const outcome = await Promise.race([readDonePromise, timeoutPromise]);
-    if (outcome.errStr) {
-      return {
-        ok: false,
-        errors: [`Widget read() failed: ${outcome.errStr}`],
-        warnings: staticCheck.warnings,
-        sizesChecked: [],
-      };
-    }
-    const readData = JSON.parse(outcome.dataJson || "null") as unknown;
-    return checkWidgetFilesStatic(files, { ...options, sampleData: readData });
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    return {
-      ok: false,
-      errors: [msg],
-      warnings: staticCheck.warnings,
-      sizesChecked: [],
-    };
-  } finally {
-    if (timeoutHandle !== null) {
+      const dataJson = await read.promise;
+      if (Buffer.byteLength(dataJson, "utf8") > WIDGET_LIMITS.dataBytes) {
+        throw new Error(`Widget read() data exceeds ${WIDGET_LIMITS.dataBytes} bytes.`);
+      }
+      const tree = runRenderDryRun(controller, sandboxGlobals, context, JSON.parse(dataJson), size, config);
+      const treeErrors = validateWidgetTree(tree);
+      if (treeErrors.length === 0) sizesChecked.push(size);
+      for (const error of treeErrors) errors.push(`Size "${size}": ${error}`);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      errors.push(`Size "${size}": ${message}`);
+    } finally {
       clearTimeout(timeoutHandle);
     }
   }
+  return { ok: errors.length === 0, errors, warnings, sizesChecked };
 }
 
 function readWidgetDirectoryFiles(dirPath: string): {
@@ -988,9 +949,11 @@ function readWidgetDirectoryFiles(dirPath: string): {
   if (!NodeFS.existsSync(dirPath)) {
     return { files: null, error: `Directory does not exist: ${dirPath}` };
   }
-  const files: Record<string, string> = {};
+  const files: Record<string, string> = Object.create(null);
+  let totalBytes = 0;
   const walk = (current: string) => {
     for (const entry of NodeFS.readdirSync(current, { withFileTypes: true })) {
+      if (entry.name === ".git") continue;
       if (entry.isSymbolicLink()) {
         throw new Error(`Symlinks are not allowed in widget directories: ${entry.name}`);
       }
@@ -998,6 +961,14 @@ function readWidgetDirectoryFiles(dirPath: string): {
       if (entry.isDirectory()) {
         walk(full);
       } else {
+        if (!entry.isFile()) throw new Error(`Unsupported widget file: ${entry.name}`);
+        if (Object.keys(files).length >= WIDGET_LIMITS.maxImportFiles) {
+          throw new Error(`Widget bundle exceeds ${WIDGET_LIMITS.maxImportFiles} files`);
+        }
+        totalBytes += NodeFS.statSync(full).size;
+        if (totalBytes > WIDGET_LIMITS.maxImportBytes) {
+          throw new Error(`Widget bundle exceeds ${WIDGET_LIMITS.maxImportBytes} bytes`);
+        }
         const rel = NodePath.relative(dirPath, full).replace(/\\/gu, "/");
         files[rel] = NodeFS.readFileSync(full, "utf8");
       }

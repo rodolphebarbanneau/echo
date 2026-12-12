@@ -1,9 +1,11 @@
+import { SpaceSettingsButton } from "../components/WorkspacePath";
+import { BOARD_TAB_ROW, BoardTab, BoardTabRenameInput, NewBoardButton } from "../components/BoardTabs";
+import { ArrangeSpacesDialog } from "./ArrangeSpacesDialog";
+import { SpaceIcon } from "../components/SpaceIcon";
 import { selectBoardsForScope } from "@echo/client-runtime/state/boards";
-import { ECHO_RPC_METHODS, type Board, type EchoProjectId } from "@echo/contracts";
+import { ECHO_RPC_METHODS, type Board, type Space, type SpaceId } from "@echo/contracts";
 import { useNavigate } from "@tanstack/react-router";
 import {
-  ArrowLeftIcon,
-  ArrowRightIcon,
   BlocksIcon,
   Columns2Icon,
   Grid2x2PlusIcon,
@@ -16,14 +18,15 @@ import {
   PlusIcon,
   RotateCcwIcon,
   SlidersHorizontalIcon,
+  Settings2Icon,
   TargetIcon,
   Trash2Icon,
   XIcon,
 } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useEcho } from "../EchoProvider";
 import { isDefaultBoard } from "../boards/BoardView.logic";
-import { EchoMark, ProjectMonogram } from "../components/EchoBrand";
+import { OrbitHistoryNav, OrbitRootButton } from "./OrbitNavigationControls";
 import { EchoCornerMenu } from "../components/EchoCornerMenu";
 import { useBoardEditStore } from "../stores/boardEditStore";
 import { useOrbitLayoutStore } from "../stores/orbitLayoutStore";
@@ -51,25 +54,23 @@ import {
   SharedTooltipTrigger,
   cn,
   isElectron,
-  navigateHistory,
   toastManager,
-  useCanNavigateHistory,
+  useGT,
 } from "../t3";
 import {
-  ORBIT_IDLE_UNIT_ID,
   type OrbitCluster,
   type OrbitFace,
   type OrbitLayoutMode,
   type OrbitLevel,
   type OrbitMetrics,
-  type OrbitProjectModel,
+  type OrbitSpaceModel,
   type OrbitWorldModel,
 } from "./orbitTypes";
 
+const OB_COMPACT_TOOLS = 400;
 const OB_FACES_SMALL = 900;
 const OB_FACES_WIDE = 1536;
 const OB_FACES_GAP = 24;
-const OB_FACES_SIDE = 36;
 
 const LAYOUT_OPTIONS: ReadonlyArray<{
   readonly value: OrbitLayoutMode;
@@ -89,7 +90,7 @@ const LAYOUT_OPTIONS: ReadonlyArray<{
     value: "needs",
     radioValue: "needs",
     title: "Needs you first",
-    description: "Urgent projects nearest center",
+    description: "Urgent spaces nearest center",
     icon: TargetIcon,
   },
   {
@@ -101,154 +102,6 @@ const LAYOUT_OPTIONS: ReadonlyArray<{
   },
 ];
 
-function isMacPlatform(): boolean {
-  if (typeof navigator === "undefined") return false;
-  return /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent);
-}
-
-function OrbitHistoryNavButtons({
-  canGoBack,
-  canGoForward,
-  backLabel = "Back",
-  backShortcut,
-  forwardShortcut,
-  alwaysVisible = false,
-  backTestAttr = false,
-  onBack,
-  onForward,
-}: {
-  readonly canGoBack: boolean;
-  readonly canGoForward: boolean;
-  readonly backLabel?: string;
-  readonly backShortcut: string;
-  readonly forwardShortcut: string;
-  readonly alwaysVisible?: boolean;
-  readonly backTestAttr?: boolean;
-  readonly onBack: () => void;
-  readonly onForward: () => void;
-}) {
-  return (
-    <span className={cn("ob-nav", alwaysVisible ? "!inline-flex" : "!hidden md:!inline-flex")}>
-      <SharedTooltipTrigger
-        render={
-          <Button
-            variant="ghost-muted"
-            size="icon-sm"
-            aria-label={backLabel}
-            data-orbit-chat-back={backTestAttr ? "" : undefined}
-            disabled={!canGoBack}
-            onClick={onBack}
-          />
-        }
-        label={
-          <span className="inline-flex items-center gap-1.5">
-            <span>{backLabel}</span>
-            <Kbd>{backShortcut}</Kbd>
-          </span>
-        }
-        side="bottom"
-      >
-        <ArrowLeftIcon className="size-3.5" />
-      </SharedTooltipTrigger>
-
-      <SharedTooltipTrigger
-        render={
-          <Button
-            variant="ghost-muted"
-            size="icon-sm"
-            aria-label="Forward"
-            disabled={!canGoForward}
-            onClick={onForward}
-          />
-        }
-        label={
-          <span className="inline-flex items-center gap-1.5">
-            <span>Forward</span>
-            <Kbd>{forwardShortcut}</Kbd>
-          </span>
-        }
-        side="bottom"
-      >
-        <ArrowRightIcon className="size-3.5" />
-      </SharedTooltipTrigger>
-    </span>
-  );
-}
-
-function OrbitHistoryNavWithApi({
-  backShortcut,
-  forwardShortcut,
-}: {
-  readonly backShortcut: string;
-  readonly forwardShortcut: string;
-}) {
-  const canGoBack = useCanNavigateHistory("back");
-  const canGoForward = useCanNavigateHistory("forward");
-  return (
-    <OrbitHistoryNavButtons
-      canGoBack={canGoBack}
-      canGoForward={canGoForward}
-      backShortcut={backShortcut}
-      forwardShortcut={forwardShortcut}
-      onBack={() => navigateHistory("back")}
-      onForward={() => navigateHistory("forward")}
-    />
-  );
-}
-
-function OrbitHistoryNav({
-  chatOpen = false,
-  onCloseChat,
-}: {
-  readonly chatOpen?: boolean | undefined;
-  readonly onCloseChat?: (() => void) | undefined;
-}) {
-  const mac = isMacPlatform();
-  const backShortcut = mac ? "⌘[" : "Alt+←";
-  const forwardShortcut = mac ? "⌘]" : "Alt+→";
-
-  if (chatOpen && onCloseChat) {
-    return (
-      <OrbitHistoryNavButtons
-        canGoBack
-        canGoForward={false}
-        backLabel="Back to Overview"
-        backShortcut="Esc"
-        forwardShortcut={forwardShortcut}
-        alwaysVisible
-        backTestAttr
-        onBack={onCloseChat}
-        onForward={() => {}}
-      />
-    );
-  }
-
-  const hasNavApi =
-    typeof window !== "undefined" &&
-    "navigation" in window &&
-    Boolean((window as unknown as { navigation?: unknown }).navigation);
-
-  if (hasNavApi) {
-    return (
-      <OrbitHistoryNavWithApi
-        backShortcut={backShortcut}
-        forwardShortcut={forwardShortcut}
-      />
-    );
-  }
-
-  return (
-    <OrbitHistoryNavButtons
-      canGoBack
-      canGoForward
-      backShortcut={backShortcut}
-      forwardShortcut={forwardShortcut}
-      onBack={() => window.history.back()}
-      onForward={() => window.history.forward()}
-    />
-  );
-}
-
 export interface OrbitTopBarProps {
   readonly world: OrbitWorldModel;
   readonly metrics: OrbitMetrics;
@@ -256,16 +109,16 @@ export interface OrbitTopBarProps {
   readonly face: OrbitFace;
   readonly boardSlug: string | null;
   readonly activeCluster: OrbitCluster | null;
-  readonly activeProject: OrbitProjectModel | null;
-  readonly isIdleZoom?: boolean | undefined;
+  readonly activeSpace: OrbitSpaceModel | null;
+  readonly settingsSpace: Space | null;
   readonly renamingClusterId: string | null;
   readonly isFullscreen: boolean;
   readonly chatOpen?: boolean | undefined;
   readonly onCloseChat?: (() => void) | undefined;
-  readonly onGoHome: () => void;
+  readonly onGoRoot: () => void;
   readonly onCalm: () => void;
   readonly onGoCluster: (clusterId: string) => void;
-  readonly onGoProject: (projectId: EchoProjectId) => void;
+  readonly onGoSpace: (spaceId: SpaceId) => void;
   readonly onSelectFace: (face: OrbitFace, boardSlug?: string | null) => void;
   readonly onStartRenameCluster: (clusterId: string | null) => void;
   readonly onToggleFullscreen: () => void;
@@ -273,8 +126,16 @@ export interface OrbitTopBarProps {
 }
 
 function formatFullscreenClock(now: Date): string {
-  const day = now.toLocaleDateString(undefined, { weekday: "short", day: "numeric", month: "short" });
-  const time = now.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit", hour12: false });
+  const day = now.toLocaleDateString(undefined, {
+    weekday: "short",
+    day: "numeric",
+    month: "short",
+  });
+  const time = now.toLocaleTimeString(undefined, {
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: false,
+  });
   return `${day}, ${time}`;
 }
 
@@ -289,7 +150,7 @@ function OrbitFullscreenClock() {
   }, []);
 
   return (
-    <span className="ob-clock" aria-live="off">
+    <span className="ob-clock hidden sm:inline" aria-live="off">
       {clockText}
     </span>
   );
@@ -327,7 +188,7 @@ function OrbitClusterRenameForm({
 
   return (
     <form
-      className="inline-flex items-center"
+      className="inline-flex min-w-0 items-center"
       onSubmit={(e) => {
         e.preventDefault();
         commit();
@@ -350,67 +211,9 @@ function OrbitClusterRenameForm({
             onCancel();
           }
         }}
-        className="w-40"
+        className="w-40 max-w-full"
       />
     </form>
-  );
-}
-
-function OrbitBoardRenameInline({
-  board,
-  onCommit,
-}: {
-  readonly board: Board;
-  readonly onCommit: (board: Board, title: string) => Promise<void>;
-}) {
-  const [draft, setDraft] = useState(board.title);
-  const [saving, setSaving] = useState(false);
-
-  const commit = async () => {
-    if (saving) return;
-    const trimmed = draft.trim();
-    if (!trimmed) {
-      setDraft(board.title);
-      return;
-    }
-    if (trimmed === board.title) return;
-    setSaving(true);
-    try {
-      await onCommit(board, trimmed);
-    } finally {
-      setSaving(false);
-    }
-  };
-
-  return (
-    <div className="relative inline-flex w-36 items-center">
-      <PencilIcon
-        aria-hidden="true"
-        className="pointer-events-none absolute top-1/2 left-2 z-10 size-3 -translate-y-1/2 text-muted-foreground"
-      />
-      <Input
-        size="compact"
-        type="text"
-        maxLength={32}
-        data-orbit-inline-input=""
-        aria-label={`Rename board ${board.title}`}
-        value={draft}
-        disabled={saving}
-        onChange={(e) => setDraft(e.target.value)}
-        onBlur={() => void commit()}
-        onKeyDown={(e) => {
-          if (e.key === "Enter") {
-            e.preventDefault();
-            e.currentTarget.blur();
-          } else if (e.key === "Escape") {
-            e.preventDefault();
-            setDraft(board.title);
-            e.currentTarget.blur();
-          }
-        }}
-        className="[&_input]:pl-6.5 [&_input]:font-medium"
-      />
-    </div>
   );
 }
 
@@ -427,21 +230,22 @@ export function OrbitTopBar({
   face,
   boardSlug,
   activeCluster,
-  activeProject,
-  isIdleZoom,
+  activeSpace,
+  settingsSpace,
   renamingClusterId,
   isFullscreen,
   chatOpen = false,
   onCloseChat,
-  onGoHome,
+  onGoRoot,
   onCalm,
   onGoCluster,
-  onGoProject,
+  onGoSpace,
   onSelectFace,
   onStartRenameCluster,
   onToggleFullscreen,
   onExitOrbit,
 }: OrbitTopBarProps) {
+  const gt = useGT();
   const { state, mutate } = useEcho();
   const navigate = useNavigate();
   const editing = useBoardEditStore((s) => s.editing);
@@ -460,27 +264,24 @@ export function OrbitTopBar({
 
   const [facesCollapsedByCollision, setFacesCollapsedByCollision] = useState(false);
   const [deleteBoardTarget, setDeleteBoardTarget] = useState<Board | null>(null);
+  const [arrangeOpen, setArrangeOpen] = useState(false);
   const [previewLayoutMode, setPreviewLayoutMode] = useState<OrbitLayoutMode | null>(null);
 
-  const crumbRef = useRef<HTMLDivElement | null>(null);
-  const facesRef = useRef<HTMLDivElement | null>(null);
+  const crumbRef = useRef<HTMLElement | null>(null);
+  const facesRef = useRef<HTMLElement | null>(null);
   const rightRef = useRef<HTMLDivElement | null>(null);
   const lastFacesWidthRef = useRef<number>(280);
-  const lastMeasureKeyRef = useRef<string>("");
-
-  const effectiveIdleZoom = isIdleZoom ?? activeCluster?.id === ORBIT_IDLE_UNIT_ID;
 
   const canBoard =
     !chatOpen &&
-    ((level === "home" && !world.isEmptyHome) ||
+    ((level === "root" && !world.isEmptyRoot) ||
       level === "cluster" ||
-      level === "project" ||
-      level === "goal");
-  const boardScopeProjectId: EchoProjectId | null =
-    (level === "project" || level === "goal") && activeProject && !activeProject.isLoose
-      ? (activeProject.id as EchoProjectId)
+      ((level === "space" || level === "goal") && activeSpace !== null));
+  const boardScopeSpaceId: SpaceId | null =
+    (level === "space" || level === "goal") && activeSpace && !activeSpace.isLoose
+      ? (activeSpace.id as SpaceId)
       : null;
-  const boards = canBoard ? selectBoardsForScope(state, boardScopeProjectId) : [];
+  const boards = canBoard ? selectBoardsForScope(state, boardScopeSpaceId) : [];
   const activeBoard: Board | null =
     face === "board"
       ? ((boardSlug ? boards.find((b) => b.slug === boardSlug) : null) ?? boards[0] ?? null)
@@ -488,6 +289,7 @@ export function OrbitTopBar({
   const canDeleteActiveBoard = activeBoard !== null && !isDefaultBoard(activeBoard);
 
   const isSmallWidth = metrics.W < OB_FACES_SMALL;
+  const boardLabel = face === "board" && !editing && metrics.W >= 640 ? activeBoard?.title : null;
   const maxShownBoards = metrics.W >= OB_FACES_WIDE ? 5 : 3;
   const baseShown = boards.slice(0, maxShownBoards);
   const shownBoards: ReadonlyArray<Board> =
@@ -496,68 +298,44 @@ export function OrbitTopBar({
       : baseShown;
   const overflowBoards = boards.filter((b) => !shownBoards.some((s) => s.id === b.id));
 
-  const measureKey = [
-    Math.round(metrics.W),
-    level,
-    face,
-    editing ? "1" : "0",
-    activeBoard?.id ?? "",
-    activeCluster?.id ?? "",
-    activeCluster?.name ?? "",
-    activeProject?.id ?? "",
-    boards.map((b) => b.title).join("/"),
-  ].join("|");
-
-  // Single-pass non-thrashing collision check using cached .ob-faces width
-  useEffect(() => {
+  // Measure the rendered titles, controls and tabs, including font and localization changes.
+  // When the menu replaces the tabs, retain their last real width to avoid oscillation.
+  useLayoutEffect(() => {
     if (!canBoard || isSmallWidth) return;
-    const frameId = window.requestAnimationFrame(() => {
-      const crumbEl = crumbRef.current;
-      const rightEl = rightRef.current;
-      if (!crumbEl || !rightEl) return;
-
-      if (!facesCollapsedByCollision) {
-        const facesEl = facesRef.current;
-        if (facesEl) {
-          const measured = facesEl.getBoundingClientRect().width;
-          if (measured > 0) {
-            lastFacesWidthRef.current = measured;
-          }
-        }
-      }
-
-      const crumbRect = crumbEl.getBoundingClientRect();
-      const rightRect = rightEl.getBoundingClientRect();
-      const headerRect = crumbEl.parentElement?.getBoundingClientRect();
-      const centerX = headerRect ? headerRect.left + headerRect.width / 2 : metrics.W / 2;
-      const availableHalf = Math.min(centerX - crumbRect.right, rightRect.left - centerX);
-      const neededHalf = lastFacesWidthRef.current / 2 + OB_FACES_GAP + OB_FACES_SIDE;
-      const shouldCollapse = availableHalf < neededHalf;
-      lastMeasureKeyRef.current = measureKey;
-      setFacesCollapsedByCollision((prev) => (prev === shouldCollapse ? prev : shouldCollapse));
-    });
-    return () => {
-      window.cancelAnimationFrame(frameId);
+    const crumb = crumbRef.current;
+    const right = rightRef.current;
+    const header = crumb?.parentElement;
+    if (!crumb || !right || !header) return;
+    const tabs = facesCollapsedByCollision ? null : facesRef.current;
+    const measure = () => {
+      const width = tabs?.getBoundingClientRect().width;
+      if (width) lastFacesWidthRef.current = width;
+      const bounds = header.getBoundingClientRect();
+      const center = bounds.left + bounds.width / 2;
+      const available = Math.min(
+        center - crumb.getBoundingClientRect().right,
+        right.getBoundingClientRect().left - center,
+      );
+      setFacesCollapsedByCollision(
+        available < lastFacesWidthRef.current / 2 + OB_FACES_GAP,
+      );
     };
-  }, [canBoard, facesCollapsedByCollision, isSmallWidth, measureKey, metrics.W]);
+    measure();
+    const observer = new ResizeObserver(measure);
+    for (const element of [header, crumb, right, tabs]) {
+      if (element) observer.observe(element);
+    }
+    return () => observer.disconnect();
+  }, [canBoard, facesCollapsedByCollision, isSmallWidth]);
 
   const facesInMenu = isSmallWidth || (canBoard && facesCollapsedByCollision);
-
-  const handleRenameBoard = async (board: Board, trimmed: string) => {
-    try {
-      await mutate<Board>(ECHO_RPC_METHODS.boardsRename, {
-        boardId: board.id,
-        title: trimmed,
-      });
-      toastManager.add({ title: `Renamed board to "${trimmed}"`, type: "success" });
-    } catch (err) {
-      toastManager.add({
-        title: "Could not rename board",
-        description: err instanceof Error ? err.message : String(err),
-        type: "error",
-      });
-    }
-  };
+  // A Space board can have six controls. Keep the active Space readable on phones.
+  const toolsInMenu = canBoard && metrics.W < OB_COMPACT_TOOLS;
+  const fullscreenLabel = isFullscreen ? "Exit full screen" : "Full screen";
+  const FullscreenIcon = isFullscreen ? Minimize2Icon : Maximize2Icon;
+  const openSpaceSettings = settingsSpace
+    ? () => void navigate({ to: "/settings/spaces", search: { spaceId: settingsSpace.id } })
+    : undefined;
 
   const handleConfirmDeleteBoard = async () => {
     const targetBoard = deleteBoardTarget;
@@ -585,23 +363,50 @@ export function OrbitTopBar({
     }
   };
 
-  const parentClusterForProject: OrbitCluster | null =
-    activeProject && !activeProject.isLoose
-      ? (world.clusters.find((c) => c.projects.includes(activeProject.id as EchoProjectId)) ?? null)
+  // The compact board menu owns secondary actions so Done never moves off-screen.
+  const boardTools = [
+    {
+      label: gt`Add a widget`,
+      icon: Grid2x2PlusIcon,
+      action: () => requestAddWidget(),
+      destructive: false,
+    },
+    {
+      label: gt`All widgets`,
+      icon: BlocksIcon,
+      action: () => {
+        setEditing(false);
+        void navigate({ to: "/settings/widgets" });
+      },
+      destructive: false,
+    },
+    ...(canDeleteActiveBoard && activeBoard
+      ? [
+          {
+            label: gt`Delete board`,
+            icon: Trash2Icon,
+            action: () => setDeleteBoardTarget(activeBoard),
+            destructive: true,
+          },
+        ]
+      : []),
+  ];
+
+  const parentClusterForSpace: OrbitCluster | null =
+    activeSpace && !activeSpace.isLoose
+      ? (world.clusters.find((c) => c.spaces.includes(activeSpace.id as SpaceId)) ?? null)
       : null;
 
   const showLayoutMenu =
     !chatOpen &&
-    (level === "home" || level === "cluster") &&
+    (level === "root" || level === "cluster") &&
     face === "orbit" &&
-    world.projects.length > 0;
+    world.spaces.length > 0;
 
-  const layoutScope =
-    level === "cluster" && activeCluster ? `cluster:${activeCluster.id}` : "home";
+  const layoutScope = level === "cluster" && activeCluster ? `cluster:${activeCluster.id}` : "root";
   const hasCustomPlaces = Object.keys(placesByScope[layoutScope] ?? {}).length > 0;
   const hasCustomOrder = (orderByScope[layoutScope]?.length ?? 0) > 0;
-  const hasClusterAnchors =
-    layoutScope === "home" && storeClusters.some((c) => c.at !== undefined);
+  const hasClusterAnchors = layoutScope === "root" && storeClusters.some((c) => c.at !== undefined);
   const canResetPlaces = hasCustomPlaces || hasCustomOrder || hasClusterAnchors;
   const activeLayoutRadioValue: "free" | "needs" | "order" =
     layoutMode === "needs" ? "needs" : layoutMode === "order" ? "order" : "free";
@@ -615,85 +420,56 @@ export function OrbitTopBar({
         data-orbit-topbar=""
         className={cn(
           "ob-topbar h-(--workspace-topbar-height)",
-          isElectron && "drag-region",
-          isElectron &&
-            "!pl-(--workspace-controls-left) wco:!pr-(--workspace-native-controls-inset)",
+          isElectron && "drag-region wco:!pr-(--workspace-native-controls-inset)",
         )}
       >
         {/* Left: Echo mark + breadcrumb trail + Back/Forward history */}
-        <div ref={crumbRef} className="ob-crumb [-webkit-app-region:no-drag]">
-          <button
-            type="button"
-            className={cn("ob-home", !chatOpen && level === "home" && !activeCluster && "here")}
+        <nav ref={crumbRef} aria-label="Orbit path" className="ob-crumb [-webkit-app-region:no-drag]">
+          <OrbitRootButton
+            working={world.totalWorkingThreads > 0}
+            current={!chatOpen && level === "root" && !activeCluster}
             onClick={() => {
               if (chatOpen) {
                 onCloseChat?.();
                 return;
               }
-              if (level === "home" && !activeCluster && face === "orbit") {
+              if (level === "root" && !activeCluster && face === "orbit") {
                 onCalm();
               } else {
-                onGoHome();
+                onGoRoot();
               }
             }}
-            aria-label="Echo Overview Home"
-          >
-            <EchoMark size={16} working={world.totalWorkingThreads > 0} />
-            <b>Echo</b>
-          </button>
+          />
 
           {chatOpen ? (
             <>
-              {activeProject && !activeProject.isLoose ? (
+              {activeSpace && !activeSpace.isLoose ? (
                 <>
                   <span className="ob-crumb-sep" aria-hidden="true">
                     /
                   </span>
-                  <button
-                    type="button"
-                    onClick={() => onCloseChat?.()}
-                  >
-                    <ProjectMonogram
-                      name={activeProject.name}
-                      color={activeProject.color}
-                      size="sm"
-                    />
-                    <span>{activeProject.name}</span>
+                  <button type="button" className="ob-crumb-parent" onClick={() => onCloseChat?.()}>
+                    {activeSpace.record && <SpaceIcon space={activeSpace.record} size={20} />}
+                    <span className="ob-crumb-label">{activeSpace.name}</span>
                   </button>
                 </>
               ) : null}
               <span className="ob-crumb-sep" aria-hidden="true">
                 /
               </span>
-              <span className="here px-1.5">Orchestrator</span>
+              <span aria-current="page">
+                <span className="ob-crumb-label">{gt`Orchestrator`}</span>
+              </span>
             </>
           ) : null}
 
-          {/* Cluster / Idle segment */}
+          {/* Manual cluster */}
           {!chatOpen && level === "cluster" && activeCluster ? (
             <>
               <span className="ob-crumb-sep" aria-hidden="true">
                 /
               </span>
-              {effectiveIdleZoom ? (
-                face === "board" ? (
-                  <SharedTooltipTrigger
-                    render={
-                      <button
-                        type="button"
-                        className="here"
-                        onClick={() => onSelectFace("orbit")}
-                      />
-                    }
-                    label="Back to Overview"
-                    side="bottom"
-                  >
-                    <span>Idle</span>
-                  </SharedTooltipTrigger>
-                ) : (
-                  <span className="here px-1.5">Idle</span>
-                )
-              ) : renamingClusterId === activeCluster.id ? (
+              {renamingClusterId === activeCluster.id ? (
                 <OrbitClusterRenameForm
                   key={`${activeCluster.id}:${activeCluster.name}`}
                   cluster={activeCluster}
@@ -705,7 +481,7 @@ export function OrbitTopBar({
                   render={
                     <button
                       type="button"
-                      className="here ob-rn"
+                      aria-current="page"
                       onClick={() => {
                         if (face === "board") {
                           onSelectFace("orbit");
@@ -718,27 +494,28 @@ export function OrbitTopBar({
                   label={face === "board" ? "Back to Overview" : "Click to rename cluster"}
                   side="bottom"
                 >
-                  <span>{activeCluster.name}</span>
+                  <span className="ob-crumb-label">{activeCluster.name}</span>
                 </SharedTooltipTrigger>
               )}
             </>
           ) : null}
 
-          {/* Project / Goal / Action / Loose breadcrumb segments */}
+          {/* Space / Goal / Action / Loose breadcrumb segments */}
           {!chatOpen &&
-          (level === "project" || level === "goal" || level === "action" || level === "loose") &&
-          activeProject ? (
+          (level === "space" || level === "goal" || level === "action" || level === "loose") &&
+          activeSpace ? (
             <>
-              {parentClusterForProject ? (
+              {parentClusterForSpace ? (
                 <>
                   <span className="ob-crumb-sep" aria-hidden="true">
                     /
                   </span>
                   <button
                     type="button"
-                    onClick={() => onGoCluster(parentClusterForProject.id)}
+                    className="ob-crumb-parent"
+                    onClick={() => onGoCluster(parentClusterForSpace.id)}
                   >
-                    <span>{parentClusterForProject.name}</span>
+                    <span className="ob-crumb-label">{parentClusterForSpace.name}</span>
                   </button>
                 </>
               ) : null}
@@ -747,14 +524,14 @@ export function OrbitTopBar({
               </span>
               <button
                 type="button"
-                className="here"
+                aria-current="page"
                 onClick={() => {
-                  if (activeProject.isLoose) {
+                  if (activeSpace.isLoose) {
                     onCalm();
                     return;
                   }
-                  if (level !== "project") {
-                    onGoProject(activeProject.id as EchoProjectId);
+                  if (level !== "space") {
+                    onGoSpace(activeSpace.id as SpaceId);
                   } else if (face === "board") {
                     onSelectFace("orbit");
                   } else {
@@ -762,62 +539,47 @@ export function OrbitTopBar({
                   }
                 }}
               >
-                {!activeProject.isLoose ? (
-                  <ProjectMonogram
-                    name={activeProject.name}
-                    color={activeProject.color}
-                    size="sm"
-                  />
-                ) : null}
-                <span>{activeProject.name}</span>
+                {activeSpace.record && <SpaceIcon space={activeSpace.record} size={20} />}
+                <span className="ob-crumb-label">{activeSpace.name}</span>
               </button>
             </>
           ) : null}
 
           {/* Back & Forward arrows matching T3 Code desktop history (back closes Orbit Orchestrator when open) */}
-          <OrbitHistoryNav chatOpen={chatOpen} onCloseChat={onCloseChat} />
-        </div>
+          <OrbitHistoryNav onCloseChat={chatOpen ? onCloseChat : undefined} />
+        </nav>
 
         {/* Center: Strictly centered Overview + Board tabs (auto-collapses into right menu when narrow) */}
         {canBoard && !facesInMenu ? (
           <nav
             ref={facesRef}
             aria-label="View face"
-            className="ob-faces [-webkit-app-region:no-drag]"
+            className={cn(BOARD_TAB_ROW, "ob-faces [-webkit-app-region:no-drag]")}
             data-orbit-faces=""
           >
-            <button
-              type="button"
-              className={cn("ob-face", face === "orbit" && "on")}
-              data-n="Overview"
-              aria-current={face === "orbit" ? "page" : undefined}
-              onClick={() => onSelectFace("orbit")}
-            >
-              <span>Overview</span>
-            </button>
+            <BoardTab
+              title="Overview"
+              active={face === "orbit"}
+              onSelect={() => onSelectFace("orbit")}
+            />
 
             {shownBoards.map((board) => {
               const isActive = face === "board" && activeBoard?.id === board.id;
               if (isActive && editing) {
                 return (
-                  <OrbitBoardRenameInline
+                  <BoardTabRenameInput
                     key={`${board.id}:${board.title}`}
                     board={board}
-                    onCommit={handleRenameBoard}
                   />
                 );
               }
               return (
-                <button
+                <BoardTab
                   key={board.id}
-                  type="button"
-                  className={cn("ob-face", isActive && "on")}
-                  data-n={board.title}
-                  aria-current={isActive ? "page" : undefined}
-                  onClick={() => onSelectFace("board", board.slug)}
-                >
-                  <span>{board.title}</span>
-                </button>
+                  title={board.title}
+                  active={isActive}
+                  onSelect={() => onSelectFace("board", board.slug)}
+                />
               );
             })}
 
@@ -827,11 +589,7 @@ export function OrbitTopBar({
                   render={
                     <MenuTrigger
                       render={
-                        <Button
-                          variant="ghost-muted"
-                          size="icon-sm"
-                          aria-label="More boards"
-                        />
+                        <Button variant="ghost-muted" size="icon-sm" aria-label="More boards" />
                       }
                     />
                   }
@@ -872,41 +630,22 @@ export function OrbitTopBar({
                   </MenuItem>
                 </MenuPopup>
               </Menu>
-            ) : face === "board" ? (
-              <SharedTooltipTrigger
-                render={
-                  <Button
-                    variant="ghost-muted"
-                    size="icon-sm"
-                    className="ob-face-add"
-                    aria-label="New board"
-                    onClick={handleTriggerNewBoard}
-                  />
-                }
-                label="New board"
-                side="bottom"
-              >
-                <PlusIcon className="size-3.5" />
-              </SharedTooltipTrigger>
-            ) : null}
+            ) : (
+              <NewBoardButton onClick={handleTriggerNewBoard} />
+            )}
           </nav>
         ) : null}
 
         {/* Right controls (#obTop) */}
-        <div
-          ref={rightRef}
-          id="obTop"
-          className="ob-top-right [-webkit-app-region:no-drag]"
-        >
+        <div ref={rightRef} id="obTop" className="ob-top-right [-webkit-app-region:no-drag]">
           {isFullscreen ? <OrbitFullscreenClock /> : null}
 
           {/* Inline board rename when editing while centered tabs are collapsed into menu */}
           {canBoard && face === "board" && editing && facesInMenu && activeBoard ? (
             <div className="hidden items-center sm:inline-flex">
-              <OrbitBoardRenameInline
+              <BoardTabRenameInput
                 key={`${activeBoard.id}:${activeBoard.title}`}
                 board={activeBoard}
-                onCommit={handleRenameBoard}
               />
             </div>
           ) : null}
@@ -918,7 +657,7 @@ export function OrbitTopBar({
                 render={
                   <Button
                     variant="secondary"
-                    size="xs"
+                    size={boardLabel ? "xs" : "icon-sm"}
                     className="max-w-44"
                     aria-label="Switch between Overview and boards"
                     data-orbit-collapsed-faces=""
@@ -926,8 +665,8 @@ export function OrbitTopBar({
                 }
               >
                 <LayoutGridIcon className="size-3.5" />
-                {face === "board" && activeBoard ? (
-                  <span className="max-w-24 truncate">{activeBoard.title}</span>
+                {boardLabel ? (
+                  <span className="max-w-24 truncate">{boardLabel}</span>
                 ) : null}
               </MenuTrigger>
               <MenuPopup align="end" sideOffset={6} className="w-52">
@@ -976,11 +715,41 @@ export function OrbitTopBar({
                     </>
                   ) : null}
                 </MenuRadioGroup>
+                {isSmallWidth && face === "board" && editing && (
+                  <>
+                    <MenuSeparator />
+                    {boardTools.map(({ label, icon: Icon, action, destructive }) => (
+                      <MenuItem
+                        key={label}
+                        className={cn(destructive && "text-destructive-foreground")}
+                        onClick={action}
+                      >
+                        <Icon className="size-3.5" />
+                        <span>{label}</span>
+                      </MenuItem>
+                    ))}
+                  </>
+                )}
                 <MenuSeparator />
                 <MenuItem onClick={handleTriggerNewBoard}>
                   <PlusIcon className="size-3.5" />
                   <span>New board</span>
                 </MenuItem>
+                {toolsInMenu && (
+                  <>
+                    <MenuSeparator />
+                    {settingsSpace && (
+                      <MenuItem data-orbit-space-settings={settingsSpace.id} onClick={openSpaceSettings}>
+                        <Settings2Icon className="size-3.5" />
+                        <span>{gt`Space settings`}</span>
+                      </MenuItem>
+                    )}
+                    <MenuItem data-orbit-fullscreen-btn="" onClick={onToggleFullscreen}>
+                      <FullscreenIcon className="size-3.5" />
+                      <span>{fullscreenLabel}</span>
+                    </MenuItem>
+                  </>
+                )}
               </MenuPopup>
             </Menu>
           ) : null}
@@ -989,70 +758,32 @@ export function OrbitTopBar({
           {canBoard && face === "board" ? (
             editing ? (
               <>
-                <SharedTooltipTrigger
-                  render={
-                    <Button
-                      variant="ghost-muted"
-                      size="icon-sm"
-                      aria-label="Add a widget"
-                      onClick={() => requestAddWidget()}
-                    />
-                  }
-                  label="Add a widget"
-                  side="bottom"
-                >
-                  <Grid2x2PlusIcon className="size-4" />
-                </SharedTooltipTrigger>
-
-                <SharedTooltipTrigger
-                  render={
-                    <Button
-                      variant="ghost-muted"
-                      size="icon-sm"
-                      aria-label="All widgets"
-                      onClick={() => {
-                        setEditing(false);
-                        void navigate({ to: "/settings/widgets" });
-                      }}
-                    />
-                  }
-                  label="All widgets"
-                  side="bottom"
-                >
-                  <BlocksIcon className="size-4" />
-                </SharedTooltipTrigger>
-
-                {canDeleteActiveBoard && activeBoard ? (
+                {!isSmallWidth && boardTools.map(({ label, icon: Icon, action, destructive }) => (
                   <SharedTooltipTrigger
+                    key={label}
                     render={
                       <Button
                         variant="ghost-muted"
                         size="icon-sm"
-                        aria-label="Delete board"
-                        className="hover:text-destructive-foreground"
-                        onClick={() => setDeleteBoardTarget(activeBoard)}
+                        aria-label={label}
+                        className={cn(destructive && "hover:text-destructive-foreground")}
+                        onClick={action}
                       />
                     }
-                    label="Delete board"
+                    label={label}
                     side="bottom"
                   >
-                    <Trash2Icon className="size-4" />
+                    <Icon className="size-4" />
                   </SharedTooltipTrigger>
-                ) : null}
-
-                <Button
-                  className="hidden sm:inline-flex"
-                  size="sm"
-                  onClick={() => setEditing(false)}
-                >
-                  Done
+                ))}
+                <Button size="sm" onClick={() => setEditing(false)}>
+                  {gt`Done`}
                 </Button>
               </>
             ) : (
               <SharedTooltipTrigger
                 render={
                   <Button
-                    className="hidden sm:inline-flex"
                     variant="ghost-muted"
                     size="icon-sm"
                     aria-label="Edit the board"
@@ -1067,7 +798,11 @@ export function OrbitTopBar({
             )
           ) : null}
 
-          {/* Layout menu on Home/Cluster Overview */}
+          {settingsSpace && !chatOpen && !toolsInMenu && (
+            <SpaceSettingsButton space={settingsSpace} orbit />
+          )}
+
+          {/* Layout menu on Root/Cluster Overview */}
           {showLayoutMenu ? (
             <Menu
               onOpenChange={(open) => {
@@ -1141,14 +876,24 @@ export function OrbitTopBar({
                   </p>
                 </MenuGroup>
                 <MenuSeparator />
+                {world.spaces.some((space) => space.record) && (
+                  <MenuItem
+                    onClick={() => {
+                      onCalm();
+                      setArrangeOpen(true);
+                    }}
+                  >
+                    <LayoutGridIcon className="size-3.5" />
+                    <span>{gt`Arrange Spaces…`}</span>
+                  </MenuItem>
+                )}
                 <MenuItem
                   disabled={!canResetPlaces}
                   onClick={() => {
                     clearPlaces(layoutScope);
                     onCalm();
                     toastManager.add({
-                      title:
-                        layoutMode === "order" ? "Reset project order" : "Reset project places",
+                      title: layoutMode === "order" ? "Reset space order" : "Reset space places",
                       type: "success",
                     });
                   }}
@@ -1161,30 +906,28 @@ export function OrbitTopBar({
           ) : null}
 
           {/* Fullscreen toggle (F) */}
-          <SharedTooltipTrigger
-            render={
-              <Button
-                variant="ghost-muted"
-                size="icon-sm"
-                aria-label={isFullscreen ? "Exit full screen" : "Full screen"}
-                data-orbit-fullscreen-btn=""
-                onClick={onToggleFullscreen}
-              />
-            }
-            label={
-              <span className="inline-flex items-center gap-1.5">
-                <span>{isFullscreen ? "Exit full screen" : "Full screen"}</span>
-                <Kbd>F</Kbd>
-              </span>
-            }
-            side="bottom"
-          >
-            {isFullscreen ? (
-              <Minimize2Icon className="size-4" />
-            ) : (
-              <Maximize2Icon className="size-4" />
-            )}
-          </SharedTooltipTrigger>
+          {!toolsInMenu && (
+            <SharedTooltipTrigger
+              render={
+                <Button
+                  variant="ghost-muted"
+                  size="icon-sm"
+                  aria-label={fullscreenLabel}
+                  data-orbit-fullscreen-btn=""
+                  onClick={onToggleFullscreen}
+                />
+              }
+              label={
+                <span className="inline-flex items-center gap-1.5">
+                  <span>{fullscreenLabel}</span>
+                  <Kbd>F</Kbd>
+                </span>
+              }
+              side="bottom"
+            >
+              <FullscreenIcon className="size-4" />
+            </SharedTooltipTrigger>
+          )}
 
           {/* Exit Overview → Back to Dashboard (V) */}
           <SharedTooltipTrigger
@@ -1211,6 +954,14 @@ export function OrbitTopBar({
           <EchoCornerMenu className="ml-2" />
         </div>
       </header>
+
+      {arrangeOpen && (
+        <ArrangeSpacesDialog
+          world={world}
+          onClose={() => setArrangeOpen(false)}
+          onOpenSpace={onGoSpace}
+        />
+      )}
 
       {/* Delete board confirmation dialog for non-default Orbit boards */}
       <AlertDialog

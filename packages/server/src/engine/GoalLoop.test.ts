@@ -1,11 +1,12 @@
+// oxlint-disable effecttsgo/global-date -- Cron fixtures use explicit local calendar dates to exercise weekday rules in any time zone.
 import { describe, expect, it } from "vite-plus/test";
-import type { EchoProjectId, EnvironmentId, RunId, ThreadId } from "@echo/contracts";
+import type { SpaceId, EnvironmentId, RunId, ThreadId } from "@echo/contracts";
 import { ChangeFeed } from "../api/ChangeFeed.ts";
 import { FleetMirror } from "../fleet/FleetMirror.ts";
 import type { T3Gateway } from "../fleet/T3Gateway.ts";
 import type { EchoHost } from "../host/EchoHost.ts";
-import { EchoDatabase } from "../persistence/EchoDatabase.ts";
-import { EchoStore } from "../persistence/EchoStore.ts";
+import { OrchestrationDatabase } from "../persistence/OrchestrationDatabase.ts";
+import { OrchestrationStore } from "../persistence/OrchestrationStore.ts";
 import { Budgets } from "./Budgets.ts";
 import { GoalLoop, matchesCron } from "./GoalLoop.ts";
 import { OrchestratorThreads } from "./OrchestratorThreads.ts";
@@ -36,10 +37,10 @@ describe("GoalLoop cron matcher & scheduling", () => {
   });
 
   it("does NOT fire goals with loopSchedule=null on periodic schedule, fires matching cron once per minute, and supports runGoalNow", () => {
-    const db = new EchoDatabase(":memory:");
+    const db = new OrchestrationDatabase(":memory:");
     const feed = new ChangeFeed();
-    const store = new EchoStore(db, feed);
-    const enqueued: Array<{ echoProjectId: EchoProjectId | null; reason: string; immediate?: boolean }> = [];
+    const store = new OrchestrationStore(db, feed);
+    const enqueued: Array<{ spaceId: SpaceId | null; reason: string; immediate?: boolean }> = [];
 
     const fakeHost: EchoHost = {
       echoHome: "/tmp/echo-goalloop-test",
@@ -66,7 +67,7 @@ describe("GoalLoop cron matcher & scheduling", () => {
     const dispatcher = new WakeDispatcher(store, mirror, fakeGateway, budgets, threads);
     dispatcher.enqueueWake = (input) => {
       enqueued.push({
-        echoProjectId: input.echoProjectId,
+        spaceId: input.spaceId,
         reason: input.reason,
         ...(input.immediate === undefined ? {} : { immediate: input.immediate }),
       });
@@ -74,12 +75,12 @@ describe("GoalLoop cron matcher & scheduling", () => {
 
     const goalLoop = new GoalLoop(store, mirror, dispatcher);
 
-    const proj = store.createProject({ actor: "test", name: "Alpha", color: "#6366f1" });
+    const proj = store.createSpace({ actor: "test", name: "Alpha", color: "#6366f1" });
 
     // Goal 1: events-only (loopSchedule = null)
     const eventsOnlyGoal = store.createGoal({
       actor: "test",
-      echoProjectId: proj.id,
+      spaceId: proj.id,
       title: "Events Only Goal",
       loopEnabled: true,
       loopSchedule: null,
@@ -95,7 +96,7 @@ describe("GoalLoop cron matcher & scheduling", () => {
     // Goal 2: cron scheduled at :30 past 09:00
     const cronGoal = store.createGoal({
       actor: "test",
-      echoProjectId: proj.id,
+      spaceId: proj.id,
       title: "Morning Cron Goal",
       loopEnabled: true,
       loopSchedule: "30 9 * * *",

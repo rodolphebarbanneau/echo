@@ -1,9 +1,10 @@
+import { threadAssignmentKey } from "@echo/client-runtime/sync";
 import { emptyEchoState, type EchoClientState } from "@echo/client-runtime/sync";
 import type {
   Action,
   ActionId,
-  EchoProject,
-  EchoProjectId,
+  Space,
+  SpaceId,
   EnvironmentId,
   FleetEnvironment,
   Goal,
@@ -12,17 +13,17 @@ import type {
   GoalId,
   IsoDateTime,
   ProjectId,
-  ProjectMember,
+  SpaceProject,
   ThreadId,
   ThreadLink,
   ThreadLinkId,
 } from "@echo/contracts";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
-import type { SidebarT3Project, SidebarThreadShell } from "../sidebar/EchoSidebar.logic";
+import type { SidebarT3Project, SidebarThreadShell } from "../sidebar/scope";
 import {
-  ORBIT_LAYOUT_STORAGE_KEY,
+  orbitLayoutStorageKey,
   readPersistedOrbitLayout,
-  useOrbitLayoutStore,
+  createOrbitLayoutStore,
 } from "../stores/orbitLayoutStore";
 import {
   buildClusterHeadline,
@@ -30,20 +31,16 @@ import {
   buildLooseHeadline,
   buildMergedRingSegments,
   buildOrbitWorldModel,
-  buildProjectHeadline,
+  buildSpaceHeadline,
   truncateActionLabel,
 } from "./orbitSelectors";
-import {
-  ORBIT_LOOSE_PROJECT_ID,
-  type OrbitCheckModel,
-  type OrbitCluster,
-} from "./orbitTypes";
+import { ORBIT_LOOSE_SPACE_ID, type OrbitCheckModel, type OrbitCluster } from "./orbitTypes";
 
 const ENV_MASTER = "env_master" as EnvironmentId;
-const PROJ_A = "proj_alpha" as EchoProjectId;
-const PROJ_B = "proj_beta" as EchoProjectId;
-const PROJ_IDLE = "proj_idle" as EchoProjectId;
-const PROJ_ARCHIVED = "proj_archived" as EchoProjectId;
+const SPACE_A = "proj_alpha" as SpaceId;
+const SPACE_B = "proj_beta" as SpaceId;
+const SPACE_QUIET = "space_quiet" as SpaceId;
+const SPACE_ARCHIVED = "proj_archived" as SpaceId;
 const REPO_A = "t3_repo_a" as ProjectId;
 const REPO_B = "t3_repo_b" as ProjectId;
 const REPO_LOOSE = "t3_repo_loose" as ProjectId;
@@ -73,26 +70,24 @@ function createMemoryStorage(): Storage {
   };
 }
 
-function makeProject(
-  id: EchoProjectId,
-  name: string,
-  overrides: Partial<EchoProject> = {},
-): EchoProject {
+function makeSpace(id: SpaceId, name: string, overrides: Partial<Space> = {}): Space {
   return {
     id,
     name,
     color: "#3d7bff",
     status: "active",
     orchestratorThreadId: null,
+    description: "",
+    icon: null,
+    pinned: false,
+    position: 0,
+    updatedAt: "2026-01-01T00:00:00.000Z" as IsoDateTime,
     createdAt: "2026-01-01T00:00:00.000Z" as IsoDateTime,
     ...overrides,
   };
 }
 
-function makeThread(
-  id: string,
-  overrides: Partial<SidebarThreadShell> = {},
-): SidebarThreadShell {
+function makeThread(id: string, overrides: Partial<SidebarThreadShell> = {}): SidebarThreadShell {
   return {
     environmentId: ENV_MASTER,
     id,
@@ -115,13 +110,10 @@ function makeThread(
   };
 }
 
-function makeAction(
-  id: string,
-  overrides: Partial<Action> = {},
-): Action {
+function makeAction(id: string, overrides: Partial<Action> = {}): Action {
   return {
     id: id as ActionId,
-    echoProjectId: null,
+    spaceId: null,
     checkId: null,
     environmentId: ENV_MASTER,
     threadId: null,
@@ -149,10 +141,10 @@ function makeAction(
   };
 }
 
-function makeGoal(id: string, echoProjectId: EchoProjectId, title: string): Goal {
+function makeGoal(id: string, spaceId: SpaceId, title: string): Goal {
   return {
     id: id as GoalId,
-    echoProjectId,
+    spaceId,
     title,
     dueAt: null,
     closeMode: "all_checks",
@@ -188,6 +180,7 @@ function makeCheck(
     proofBy: null,
     proofAt: null,
     lastVerifiedAt: null,
+    lastCommandResult: null,
     ...overrides,
   };
 }
@@ -275,19 +268,19 @@ describe("buildOrbitWorldModel", () => {
     { environmentId: ENV_MASTER, id: REPO_LOOSE, title: "scratch", workspaceRoot: "/scratch" },
   ];
 
-  it("handles empty home with master environment name", () => {
+  it("handles empty root with master environment name", () => {
     const state = makeBaseState();
     const world = buildOrbitWorldModel(state, [], t3Projects, []);
-    expect(world.isEmptyHome).toBe(true);
+    expect(world.isEmptyRoot).toBe(true);
     expect(world.masterEnvName).toBe("Studio Mac");
     expect(world.headline).toBe("Echo is ready on Studio Mac.");
-    expect(world.looseProject).toBeNull();
+    expect(world.looseSpace).toBeNull();
     expect(world.headlineLinks).toEqual([]);
   });
 
-  it("classifies active vs idle projects, sorts actions by urgency, and filters clusters", () => {
+  it("includes quiet Spaces, respects archived membership, sorts actions and resolves overlapping clusters", () => {
     const base = makeBaseState();
-    const gA = makeGoal("goal_a", PROJ_A, "Ship v1");
+    const gA = makeGoal("goal_a", SPACE_A, "Ship v1");
     const chkA1 = makeCheck("chk_a1", gA.id, 0, { met: true });
     const chkA2 = makeCheck("chk_a2", gA.id, 1);
     const linkA: ThreadLink = {
@@ -301,47 +294,59 @@ describe("buildOrbitWorldModel", () => {
       createdAt: "2026-01-02T00:00:00.000Z" as IsoDateTime,
     };
 
-    const actReview = makeAction("act_rev", { echoProjectId: PROJ_A, kind: "review", rank: 1 });
-    const actFailed = makeAction("act_fail", { echoProjectId: PROJ_B, kind: "failed", rank: 5 });
+    const actReview = makeAction("act_rev", { spaceId: SPACE_A, kind: "review", rank: 1 });
+    const actFailed = makeAction("act_fail", { spaceId: SPACE_B, kind: "failed", rank: 5 });
     const actApproval = makeAction("act_app", {
-      echoProjectId: PROJ_A,
+      spaceId: SPACE_A,
       kind: "approval",
       rank: 2,
       checkId: chkA2.id,
     });
-    const actInput = makeAction("act_in", { echoProjectId: PROJ_B, kind: "input", rank: 1 });
+    const actInput = makeAction("act_in", { spaceId: SPACE_B, kind: "input", rank: 1 });
 
-    const members: ReadonlyArray<ProjectMember> = [
+    const members: ReadonlyArray<SpaceProject> = [
       {
-        echoProjectId: PROJ_A,
-        environmentId: ENV_MASTER,
-        t3ProjectId: REPO_A,
+        spaceId: SPACE_A,
+        project: { environmentId: ENV_MASTER, projectId: REPO_A },
         addedAt: "2026-01-01T00:00:00.000Z" as IsoDateTime,
       },
       {
-        echoProjectId: PROJ_B,
-        environmentId: ENV_MASTER,
-        t3ProjectId: REPO_B,
+        spaceId: SPACE_B,
+        project: { environmentId: ENV_MASTER, projectId: REPO_B },
         addedAt: "2026-01-01T00:00:00.000Z" as IsoDateTime,
       },
       {
-        echoProjectId: PROJ_ARCHIVED,
-        environmentId: ENV_MASTER,
-        t3ProjectId: REPO_ARCHIVED,
+        spaceId: SPACE_ARCHIVED,
+        project: { environmentId: ENV_MASTER, projectId: REPO_ARCHIVED },
         addedAt: "2026-01-01T00:00:00.000Z" as IsoDateTime,
       },
     ];
 
     const state: EchoClientState = {
       ...base,
-      homeOrchestratorThreadId: "thr_orch_home" as ThreadId,
-      projects: new Map([
-        [PROJ_A, makeProject(PROJ_A, "Alpha Engine")],
-        [PROJ_B, makeProject(PROJ_B, "Beta")],
-        [PROJ_IDLE, makeProject(PROJ_IDLE, "Quiet Archive")],
-        [PROJ_ARCHIVED, makeProject(PROJ_ARCHIVED, "Archived", { status: "archived" })],
+      rootOrchestratorThreadId: "thr_orch_root" as ThreadId,
+      spaces: new Map([
+        [SPACE_A, makeSpace(SPACE_A, "Alpha Engine")],
+        [SPACE_B, makeSpace(SPACE_B, "Beta")],
+        [SPACE_QUIET, makeSpace(SPACE_QUIET, "Quiet Archive")],
+        [SPACE_ARCHIVED, makeSpace(SPACE_ARCHIVED, "Archived", { status: "archived" })],
       ]),
       members,
+      threadAssignments: new Map(
+        [
+          ["thr_a_work", SPACE_A],
+          ["thr_arch", SPACE_ARCHIVED],
+        ].map(([id, space]) => [
+          threadAssignmentKey(ENV_MASTER, id!),
+          {
+            environmentId: ENV_MASTER,
+            threadId: id as ThreadId,
+            spaceId: space as SpaceId,
+            source: "bind",
+            revision: 1,
+          },
+        ]),
+      ),
       goals: new Map([[gA.id, gA]]),
       checks: new Map([
         [chkA1.id, chkA1],
@@ -358,40 +363,58 @@ describe("buildOrbitWorldModel", () => {
 
     const threads: ReadonlyArray<SidebarThreadShell> = [
       // Orchestrator thread must be excluded
-      makeThread("thr_orch_home", { projectId: REPO_LOOSE, runtime: { status: "running", lastError: null } }),
-      // Active working thread in PROJ_A
-      makeThread("thr_a_work", { projectId: REPO_A, runtime: { status: "running", lastError: null } }),
-      // Archived project thread must NOT leak into __loose__
-      makeThread("thr_arch", { projectId: REPO_ARCHIVED, runtime: { status: "running", lastError: null } }),
+      makeThread("thr_orch_root", {
+        projectId: REPO_LOOSE,
+        runtime: { status: "running", lastError: null },
+      }),
+      // Active working thread in SPACE_A
+      makeThread("thr_a_work", {
+        projectId: REPO_A,
+        runtime: { status: "running", lastError: null },
+      }),
+      // Archived space thread must NOT leak into __loose__
+      makeThread("thr_arch", {
+        projectId: REPO_ARCHIVED,
+        runtime: { status: "running", lastError: null },
+      }),
     ];
 
     const clusters: ReadonlyArray<OrbitCluster> = [
-      { id: "g-good", name: "Core", projects: [PROJ_A, PROJ_B] },
-      // Only 1 active Echo project (PROJ_IDLE is idle) -> must dissolve in derived world!
-      { id: "g-dissolve", name: "Mixed", projects: [PROJ_A, PROJ_IDLE] },
+      { id: "g-good", name: "Core", spaces: [SPACE_A, SPACE_B] },
+      // A stale duplicate must never draw a Space twice.
+      { id: "g-dissolve", name: "Mixed", spaces: [SPACE_A, SPACE_QUIET] },
     ];
 
     const world = buildOrbitWorldModel(state, threads, t3Projects, clusters);
 
-    expect(world.activeProjects.map((p) => p.id)).toEqual([PROJ_A, PROJ_B]);
-    expect(world.idleProjects.map((p) => p.id)).toEqual([PROJ_IDLE]);
-    expect(world.looseProject).toBeNull();
+    expect(new Set(world.spaces.map((s) => s.id))).toEqual(
+      new Set([SPACE_A, SPACE_B, SPACE_QUIET]),
+    );
+    const quietWorld = buildOrbitWorldModel(
+      { ...state, actions: new Map() },
+      [],
+      t3Projects,
+      clusters,
+    );
+    expect(quietWorld.clusters).toEqual([clusters[0]]);
+    expect(quietWorld.spaces).toHaveLength(3);
+    expect(world.looseSpace).toBeNull();
     expect(world.clusters.map((c) => c.id)).toEqual(["g-good"]);
 
-    // Actions sorted by urgency: failed < approval < input < review
+    // The same rank, age and ID order as the global sidebar.
     expect(world.openActions.map((a) => a.id)).toEqual([
-      "act_fail",
-      "act_app",
       "act_in",
       "act_rev",
+      "act_app",
+      "act_fail",
     ]);
     // Headline links capped at 3
     expect(world.headlineLinks).toHaveLength(3);
-    expect(world.headlineLinks[0]!.actionId).toBe("act_fail");
+    expect(world.headlineLinks[0]!.actionId).toBe("act_in");
     expect(world.headline).toBe("Four things wait on you.");
     expect(world.headlineSub).toBe("1 thread working");
 
-    const alpha = world.projectsById.get(PROJ_A)!;
+    const alpha = world.spacesById.get(SPACE_A)!;
     expect(alpha.initials).toBe("AE");
     expect(alpha.goals).toHaveLength(1);
     expect(alpha.goals[0]!.metCount).toBe(1);
@@ -400,16 +423,16 @@ describe("buildOrbitWorldModel", () => {
 
     // Headlines & consistent status copy
     expect(alpha.statusLine).toBe("2 waiting · 1 working");
-    expect(buildProjectHeadline(alpha)).toContain("Two things wait on you");
+    expect(buildSpaceHeadline(alpha)).toContain("Two things wait on you");
     expect(buildGoalHeadline(alpha.goals[0]!)).toBe("One thing waits on you.");
     expect(buildGoalHeadline(alpha.goals[0]!)).not.toContain("Ship v1");
-    expect(buildClusterHeadline(world.clusters[0]!, [alpha, world.projectsById.get(PROJ_B)!])).toContain(
-      "Core",
-    );
+    expect(
+      buildClusterHeadline(world.clusters[0]!, [alpha, world.spacesById.get(SPACE_B)!]),
+    ).toContain("Core");
     expect(buildLooseHeadline(null)).toBe("No loose threads.");
   });
 
-  it("filters internal Echo .echo/orchestrator/widget-builder threads from 'No project' loose node", () => {
+  it("filters internal Echo .echo/orchestrator/widget-builder threads from 'No space' loose node", () => {
     const base = makeBaseState();
     const internalRepoDotEcho = "t3_internal_echo" as ProjectId;
     const internalRepoWidget = "t3_internal_widget" as ProjectId;
@@ -418,13 +441,13 @@ describe("buildOrbitWorldModel", () => {
       {
         environmentId: ENV_MASTER,
         id: internalRepoDotEcho,
-        title: "Echo Home Orchestrator",
-        workspaceRoot: "/Users/dev/.echo/orchestrators/home",
+        title: "Echo Orchestrator",
+        workspaceRoot: "/Users/dev/.echo/orchestrators/root",
       },
       {
         environmentId: ENV_MASTER,
         id: internalRepoWidget,
-        title: "Widget · Sprint Health",
+        title: "Echo Widget - Sprint Health",
         workspaceRoot: "/Users/dev/.echo/widget-builders/w1",
       },
     ];
@@ -440,12 +463,11 @@ describe("buildOrbitWorldModel", () => {
     ];
 
     const world = buildOrbitWorldModel(base, threads, projectsWithInternal, []);
-    expect(world.looseProject).toBeNull();
-    expect(world.idleProjects).toHaveLength(0);
-    expect(world.activeProjects).toHaveLength(0);
+    expect(world.looseSpace).toBeNull();
+    expect(world.spaces).toHaveLength(0);
   });
 
-  it("truncates headline action labels on word boundaries and weaves nearest due date into Home headline", () => {
+  it("truncates headline action labels on word boundaries and weaves nearest due date into Root headline", () => {
     expect(truncateActionLabel("Fix Redis connection timeout in prod", 20)).toBe("Fix Redis…");
     expect(truncateActionLabel("Publish @loftline/viewer-core v2", 22)).toBe("Publish…");
     expect(truncateActionLabel("Approve deploy to staging now", 18)).toBe("Approve deploy to…");
@@ -454,22 +476,22 @@ describe("buildOrbitWorldModel", () => {
     const base = makeBaseState();
     const nowMs = Date.parse("2026-05-10T12:00:00.000Z");
     const goalDueTomorrow: Goal = {
-      ...makeGoal("goal_due", PROJ_A, "Release v2"),
+      ...makeGoal("goal_due", SPACE_A, "Release v2"),
       dueAt: "2026-05-11T18:00:00.000Z" as IsoDateTime,
     };
     const chkDue = makeCheck("chk_due", goalDueTomorrow.id, 0);
     const act1 = makeAction("act_due_1", {
-      echoProjectId: PROJ_A,
+      spaceId: SPACE_A,
       checkId: chkDue.id,
       ask: "Approve Redis connection pool expansion for cluster",
     });
     const act2 = makeAction("act_due_2", {
-      echoProjectId: PROJ_A,
+      spaceId: SPACE_A,
       ask: "Review @loftline/viewer-core dependency update",
     });
     const state: EchoClientState = {
       ...base,
-      projects: new Map([[PROJ_A, makeProject(PROJ_A, "Alpha")]]),
+      spaces: new Map([[SPACE_A, makeSpace(SPACE_A, "Alpha")]]),
       goals: new Map([[goalDueTomorrow.id, goalDueTomorrow]]),
       checks: new Map([[chkDue.id, chkDue]]),
       actions: new Map([
@@ -484,7 +506,7 @@ describe("buildOrbitWorldModel", () => {
     expect(world.headlineLinks[1]!.label).toBe("Review…");
   });
 
-  it("handles the synthetic 'No project' (__loose__) lifecycle: omitted, idle, and active", () => {
+  it("handles the synthetic 'No space' (__loose__) lifecycle: omitted, quiet, and active", () => {
     const base = makeBaseState();
 
     // 1. Omitted when all loose threads are settled
@@ -494,21 +516,19 @@ describe("buildOrbitWorldModel", () => {
       t3Projects,
       [],
     );
-    expect(settledOnly.looseProject).toBeNull();
+    expect(settledOnly.looseSpace).toBeNull();
 
-    // 2. Idle when only quiet open loose threads exist
-    const idleLoose = buildOrbitWorldModel(
+    // 2. Present when only quiet open loose threads exist
+    const quietLoose = buildOrbitWorldModel(
       base,
       [makeThread("t_quiet", { runtime: { status: "idle", lastError: null } })],
       t3Projects,
       [],
     );
-    expect(idleLoose.looseProject).not.toBeNull();
-    expect(idleLoose.looseProject!.id).toBe(ORBIT_LOOSE_PROJECT_ID);
-    expect(idleLoose.looseProject!.isIdle).toBe(true);
-    expect(idleLoose.looseProject!.isActive).toBe(false);
-    expect(idleLoose.idleProjects.some((p) => p.id === ORBIT_LOOSE_PROJECT_ID)).toBe(true);
-    expect(buildLooseHeadline(idleLoose.looseProject)).toBe("1 thread with no project.");
+    expect(quietLoose.looseSpace).not.toBeNull();
+    expect(quietLoose.looseSpace!.id).toBe(ORBIT_LOOSE_SPACE_ID);
+    expect(quietLoose.spaces.map((s) => s.id)).toEqual([ORBIT_LOOSE_SPACE_ID]);
+    expect(buildLooseHeadline(quietLoose.looseSpace)).toBe("1 thread with no space.");
 
     // 3. Active when a loose thread is working
     const activeByThread = buildOrbitWorldModel(
@@ -517,34 +537,32 @@ describe("buildOrbitWorldModel", () => {
       t3Projects,
       [],
     );
-    expect(activeByThread.looseProject!.isActive).toBe(true);
-    expect(activeByThread.activeProjects.some((p) => p.id === ORBIT_LOOSE_PROJECT_ID)).toBe(true);
+    expect(activeByThread.looseSpace!.workingCount).toBe(1);
 
-    // 4. Active when a project-less open action exists (even with zero threads)
-    const actLoose = makeAction("act_loose", { echoProjectId: null, kind: "input" });
+    // 4. Active when a space-less open action exists (even with zero threads)
+    const actLoose = makeAction("act_loose", { spaceId: null, kind: "input" });
     const activeByAction = buildOrbitWorldModel(
       { ...base, actions: new Map([[actLoose.id, actLoose]]) },
       [],
       t3Projects,
       [],
     );
-    expect(activeByAction.looseProject!.isActive).toBe(true);
-    expect(activeByAction.looseProject!.openActions).toHaveLength(1);
-    expect(buildLooseHeadline(activeByAction.looseProject)).toBe(
-      "One thing waits on you with no project.",
+    expect(activeByAction.looseSpace!.openActions).toHaveLength(1);
+    expect(buildLooseHeadline(activeByAction.looseSpace)).toBe(
+      "One thing waits on you with no space.",
     );
   });
 
-  it("includes snoozedActions and pastActions per project without cluttering Home headlineSub", () => {
+  it("includes snoozedActions and pastActions per space without cluttering Root headlineSub", () => {
     const base = makeBaseState();
-    const openAct = makeAction("act_open", { echoProjectId: PROJ_A, status: "open" });
+    const openAct = makeAction("act_open", { spaceId: SPACE_A, status: "open" });
     const snoozedAct = makeAction("act_snz", {
-      echoProjectId: PROJ_A,
+      spaceId: SPACE_A,
       status: "snoozed",
       snoozedUntil: "2026-06-01T09:00:00.000Z" as IsoDateTime,
     });
     const pastAct = makeAction("act_past", {
-      echoProjectId: PROJ_A,
+      spaceId: SPACE_A,
       status: "resolved",
       resolvedBy: "user",
       resolvedAt: "2026-05-09T12:00:00.000Z" as IsoDateTime,
@@ -552,7 +570,7 @@ describe("buildOrbitWorldModel", () => {
 
     const state: EchoClientState = {
       ...base,
-      projects: new Map([[PROJ_A, makeProject(PROJ_A, "Alpha")]]),
+      spaces: new Map([[SPACE_A, makeSpace(SPACE_A, "Alpha")]]),
       actions: new Map([
         [openAct.id, openAct],
         [snoozedAct.id, snoozedAct],
@@ -566,7 +584,7 @@ describe("buildOrbitWorldModel", () => {
     expect(world.pastActions.map((a) => a.id)).toEqual(["act_past"]);
     expect(world.headlineSub).toBeNull();
 
-    const alpha = world.projectsById.get(PROJ_A)!;
+    const alpha = world.spacesById.get(SPACE_A)!;
     expect(alpha.snoozedActions.map((a) => a.id)).toEqual(["act_snz"]);
     expect(alpha.pastActions.map((a) => a.id)).toEqual(["act_past"]);
   });
@@ -574,11 +592,12 @@ describe("buildOrbitWorldModel", () => {
 
 describe("orbitLayoutStore", () => {
   const originalWindow = globalThis.window;
+  let layoutStore: ReturnType<typeof createOrbitLayoutStore>;
 
   beforeEach(() => {
     const localStorage = createMemoryStorage();
     vi.stubGlobal("window", { localStorage });
-    useOrbitLayoutStore.getState().resetAll();
+    layoutStore = createOrbitLayoutStore(ENV_MASTER);
   });
 
   afterEach(() => {
@@ -589,113 +608,185 @@ describe("orbitLayoutStore", () => {
     }
   });
 
+  it("migrates manual layouts once, retaining a user cluster named Idle and removing synthetic entries", () => {
+    const storage = window.localStorage;
+    storage.removeItem(orbitLayoutStorageKey(ENV_MASTER));
+    const SPACE_C = "space_gamma" as SpaceId;
+    const position = { x: 32, y: 1, t: 17 };
+    storage.setItem(
+      "echo_orbit_layout_v1",
+      JSON.stringify({
+        layoutMode: "order",
+        placesByScope: {
+          home: { "g-idle": position, "g-user": position },
+          "cluster:g-idle": {},
+          "cluster:g-user": { [SPACE_A]: position },
+        },
+        orderByScope: { home: ["g-idle", "g-user", SPACE_C], "cluster:g-idle": [SPACE_C] },
+        clusters: [{ id: "g-user", name: "Idle", projects: [SPACE_A, SPACE_B] }],
+      }),
+    );
+    const migrated = readPersistedOrbitLayout(orbitLayoutStorageKey(ENV_MASTER));
+    expect(migrated.clusters).toEqual([{ id: "g-user", name: "Idle", spaces: [SPACE_A, SPACE_B] }]);
+    expect(migrated.orderByScope).toEqual({ root: ["g-user", SPACE_C] });
+    expect(migrated.placesByScope).toEqual({
+      root: { "g-user": position },
+      "cluster:g-user": { [SPACE_A]: position },
+    });
+    expect(migrated.layoutMode).toBe("order");
+    expect(readPersistedOrbitLayout(orbitLayoutStorageKey(ENV_MASTER))).toEqual(migrated);
+    expect(storage.getItem("echo_orbit_layout_v1")).toBeNull();
+  });
+
+  it("moves only the selected Master's scope keys and keeps existing root edits", () => {
+    const storage = window.localStorage;
+    const key = orbitLayoutStorageKey(ENV_MASTER);
+    const other = orbitLayoutStorageKey("another");
+    const position = { x: 32, y: 1, t: 17 };
+    const saved = JSON.stringify({
+      placesByScope: { home: { home: position }, "cluster:home": { [SPACE_A]: position } },
+      orderByScope: { home: [SPACE_A], root: [SPACE_B] },
+      clusters: [{ id: "home", name: "Home", spaces: [SPACE_A, SPACE_B] }],
+    });
+    storage.setItem(key, saved);
+    storage.setItem(other, saved);
+    const layout = readPersistedOrbitLayout(key);
+    expect(layout.orderByScope).toEqual({ root: [SPACE_B] });
+    expect(layout.placesByScope).toEqual({
+      root: { home: position },
+      "cluster:home": { [SPACE_A]: position },
+    });
+    expect(layout.clusters).toEqual([{ id: "home", name: "Home", spaces: [SPACE_A, SPACE_B] }]);
+    expect(JSON.parse(storage.getItem(key)!)).toEqual({
+      orderByScope: layout.orderByScope,
+      placesByScope: layout.placesByScope,
+      clusters: layout.clusters,
+    });
+    expect(storage.getItem(other)).toBe(saved);
+  });
+
+  it("keeps an unrelated Master from claiming or pruning another layout", () => {
+    window.localStorage.setItem(
+      "echo_orbit_layout_v1",
+      JSON.stringify({
+        clusters: [{ id: "g-team", name: "Team", projects: [SPACE_A, SPACE_B] }],
+      }),
+    );
+    const second = createOrbitLayoutStore("another", new Set([SPACE_QUIET]));
+    expect(second.getState().clusters).toEqual([]);
+    second.getState().setLayoutMode("needs");
+    const first = createOrbitLayoutStore(ENV_MASTER, new Set([SPACE_A, SPACE_B]));
+    expect(first.getState().clusters[0]?.spaces).toEqual([SPACE_A, SPACE_B]);
+    expect(first.getState().layoutMode).toBe("");
+    second.getState().pruneClusters(new Set([SPACE_QUIET]));
+    expect(createOrbitLayoutStore(ENV_MASTER).getState().clusters).toHaveLength(1);
+    expect(createOrbitLayoutStore("another").getState().layoutMode).toBe("needs");
+  });
+
   it("persists layoutMode, places, order, and cluster mutations to localStorage", () => {
-    const store = useOrbitLayoutStore.getState();
+    const store = layoutStore.getState();
 
     store.setLayoutMode("needs");
-    store.setPlace("home", PROJ_A, { x: 22.126, y: -11.444, t: 500 });
-    store.setOrder("home", [PROJ_A, PROJ_B]);
+    store.setPlace("root", SPACE_A, { x: 22.126, y: -11.444, t: 500 });
+    store.setOrder("root", [SPACE_A, SPACE_B]);
 
-    const raw = window.localStorage.getItem(ORBIT_LAYOUT_STORAGE_KEY);
+    const raw = window.localStorage.getItem(orbitLayoutStorageKey(ENV_MASTER));
     expect(raw).not.toBeNull();
-    const hydrated = readPersistedOrbitLayout();
+    const hydrated = readPersistedOrbitLayout(orbitLayoutStorageKey(ENV_MASTER));
     expect(hydrated.layoutMode).toBe("needs");
-    expect(hydrated.placesByScope.home?.[PROJ_A]).toEqual({ x: 22.13, y: -11.44, t: 500 });
-    expect(hydrated.orderByScope.home).toEqual([PROJ_A, PROJ_B]);
+    expect(hydrated.placesByScope.root?.[SPACE_A]).toEqual({ x: 22.13, y: -11.44, t: 500 });
+    expect(hydrated.orderByScope.root).toEqual([SPACE_A, SPACE_B]);
 
-    store.clearPlaces("home");
-    expect(useOrbitLayoutStore.getState().placesByScope.home).toBeUndefined();
-    expect(useOrbitLayoutStore.getState().orderByScope.home).toBeUndefined();
+    store.clearPlaces("root");
+    expect(layoutStore.getState().placesByScope.root).toBeUndefined();
+    expect(layoutStore.getState().orderByScope.root).toBeUndefined();
   });
 
   it("creates, edits, forbids __loose__, and auto-dissolves clusters when < 2 remain", () => {
-    const store = useOrbitLayoutStore.getState();
+    const store = layoutStore.getState();
 
     // Never allows __loose__ inside a cluster
-    const invalid = store.createCluster([
-      PROJ_A,
-      ORBIT_LOOSE_PROJECT_ID as unknown as EchoProjectId,
-    ]);
+    const invalid = store.createCluster([SPACE_A, ORBIT_LOOSE_SPACE_ID as unknown as SpaceId]);
     expect(invalid).toBeNull();
-    expect(useOrbitLayoutStore.getState().clusters).toHaveLength(0);
+    expect(layoutStore.getState().clusters).toHaveLength(0);
 
     // Valid cluster creation
-    const c1 = store.createCluster([PROJ_A, PROJ_B], { at: { x: -29.5, y: 4 } });
+    const c1 = store.createCluster([SPACE_A, SPACE_B], { at: { x: -29.5, y: 4 } });
     expect(c1).not.toBeNull();
     expect(c1!.name).toBe("Group 1");
-    expect(c1!.projects).toEqual([PROJ_A, PROJ_B]);
-    expect(useOrbitLayoutStore.getState().placesByScope.home?.[c1!.id]?.x).toBe(-29.5);
+    expect(c1!.spaces).toEqual([SPACE_A, SPACE_B]);
+    expect(layoutStore.getState().placesByScope.root?.[c1!.id]?.x).toBe(-29.5);
 
     // Blocking add of __loose__
-    store.addProjectToCluster(c1!.id, ORBIT_LOOSE_PROJECT_ID as unknown as EchoProjectId);
-    expect(useOrbitLayoutStore.getState().clusters[0]!.projects).toEqual([PROJ_A, PROJ_B]);
+    store.addSpaceToCluster(c1!.id, ORBIT_LOOSE_SPACE_ID as unknown as SpaceId);
+    expect(layoutStore.getState().clusters[0]!.spaces).toEqual([SPACE_A, SPACE_B]);
 
-    // Adding third project & renaming & moving
-    const PROJ_C = "proj_gamma" as EchoProjectId;
-    store.addProjectToCluster(c1!.id, PROJ_C, 1);
-    expect(useOrbitLayoutStore.getState().clusters[0]!.projects).toEqual([PROJ_A, PROJ_C, PROJ_B]);
+    // Adding third space & renaming & moving
+    const SPACE_C = "proj_gamma" as SpaceId;
+    store.addSpaceToCluster(c1!.id, SPACE_C, 1);
+    expect(layoutStore.getState().clusters[0]!.spaces).toEqual([SPACE_A, SPACE_C, SPACE_B]);
 
     store.renameCluster(c1!.id, "Apps");
-    expect(useOrbitLayoutStore.getState().clusters[0]!.name).toBe("Apps");
+    expect(layoutStore.getState().clusters[0]!.name).toBe("Apps");
 
     store.moveCluster(c1!.id, { x: -38, y: -6 });
-    expect(useOrbitLayoutStore.getState().clusters[0]!.at).toEqual({ x: -38, y: -6 });
-    expect(useOrbitLayoutStore.getState().placesByScope.home?.[c1!.id]?.x).toBe(-38);
+    expect(layoutStore.getState().clusters[0]!.at).toEqual({ x: -38, y: -6 });
+    expect(layoutStore.getState().placesByScope.root?.[c1!.id]?.x).toBe(-38);
 
-    // Removing one leaves 2 -> cluster survives, dropped project gets dropPlace
-    store.removeProjectFromCluster(c1!.id, PROJ_C, "home", { x: 48, y: 12 });
-    expect(useOrbitLayoutStore.getState().clusters).toHaveLength(1);
-    expect(useOrbitLayoutStore.getState().clusters[0]!.projects).toEqual([PROJ_A, PROJ_B]);
-    expect(useOrbitLayoutStore.getState().placesByScope.home?.[PROJ_C]?.x).toBe(48);
+    // Removing one leaves 2 -> cluster survives, dropped space gets dropPlace
+    store.removeSpaceFromCluster(c1!.id, SPACE_C, "root", { x: 48, y: 12 });
+    expect(layoutStore.getState().clusters).toHaveLength(1);
+    expect(layoutStore.getState().clusters[0]!.spaces).toEqual([SPACE_A, SPACE_B]);
+    expect(layoutStore.getState().placesByScope.root?.[SPACE_C]?.x).toBe(48);
 
     // Removing another leaves 1 -> cluster auto-dissolves & ALWAYS overwrites survivor's old pre-cluster place
-    store.setPlace("home", PROJ_A, { x: 11, y: 11, t: 50 }); // stale pre-cluster place
-    store.removeProjectFromCluster(c1!.id, PROJ_B, "home", { x: 22, y: 18 });
-    expect(useOrbitLayoutStore.getState().clusters).toHaveLength(0);
-    expect(useOrbitLayoutStore.getState().placesByScope.home?.[c1!.id]).toBeUndefined();
-    expect(useOrbitLayoutStore.getState().placesByScope.home?.[PROJ_A]?.x).toBe(-38);
-    expect(useOrbitLayoutStore.getState().placesByScope.home?.[PROJ_B]?.x).toBe(22);
+    store.setPlace("root", SPACE_A, { x: 11, y: 11, t: 50 }); // stale pre-cluster place
+    store.removeSpaceFromCluster(c1!.id, SPACE_B, "root", { x: 22, y: 18 });
+    expect(layoutStore.getState().clusters).toHaveLength(0);
+    expect(layoutStore.getState().placesByScope.root?.[c1!.id]).toBeUndefined();
+    expect(layoutStore.getState().placesByScope.root?.[SPACE_A]?.x).toBe(-38);
+    expect(layoutStore.getState().placesByScope.root?.[SPACE_B]?.x).toBe(22);
 
-    // Prune clusters safely preserves clusters when validProjectIds is empty, and prunes when populated
-    const c2 = store.createCluster([PROJ_A, PROJ_B], { name: "Work", at: { x: 29.5, y: 5 } });
+    // Prune clusters safely preserves clusters when validSpaceIds is empty, and prunes when populated
+    const c2 = store.createCluster([SPACE_A, SPACE_B], { name: "Work", at: { x: 29.5, y: 5 } });
     expect(c2).not.toBeNull();
     store.pruneClusters([]);
-    expect(useOrbitLayoutStore.getState().clusters).toHaveLength(1);
-    store.pruneClusters([PROJ_A]);
-    expect(useOrbitLayoutStore.getState().clusters).toHaveLength(0);
+    expect(layoutStore.getState().clusters).toHaveLength(1);
+    store.pruneClusters([SPACE_A]);
+    expect(layoutStore.getState().clusters).toHaveLength(0);
   });
 
   it("snapshots untouched places with t=0, bumps cluster priority on join, and resets cluster.at on clearPlaces", () => {
-    const store = useOrbitLayoutStore.getState();
-    store.setPlace("home", PROJ_A, { x: 22, y: 4, t: 999 });
+    const store = layoutStore.getState();
+    store.setPlace("root", SPACE_A, { x: 22, y: 4, t: 999 });
 
     // snapshotPlaces saves untouched entries with t=0 without overwriting existing saved places
-    store.snapshotPlaces("home", [
-      { id: PROJ_A, world: { x: -50, y: -50 } },
-      { id: PROJ_B, world: { x: -29.5, y: 6.234 } },
+    store.snapshotPlaces("root", [
+      { id: SPACE_A, world: { x: -50, y: -50 } },
+      { id: SPACE_B, world: { x: -29.5, y: 6.234 } },
     ]);
-    expect(useOrbitLayoutStore.getState().placesByScope.home?.[PROJ_A]).toEqual({
+    expect(layoutStore.getState().placesByScope.root?.[SPACE_A]).toEqual({
       x: 22,
       y: 4,
       t: 999,
     });
-    expect(useOrbitLayoutStore.getState().placesByScope.home?.[PROJ_B]).toEqual({
+    expect(layoutStore.getState().placesByScope.root?.[SPACE_B]).toEqual({
       x: -29.5,
       y: 6.23,
       t: 0,
     });
 
-    // addProjectToCluster bumps placesByScope.home[clusterId].t for settlement priority
-    const PROJ_C = "proj_gamma" as EchoProjectId;
-    const c = store.createCluster([PROJ_A, PROJ_B], { at: { x: -38, y: 2 } })!;
-    store.setPlace("home", c.id, { x: -38, y: 2, t: 100 });
-    store.addProjectToCluster(c.id, PROJ_C);
-    expect(useOrbitLayoutStore.getState().placesByScope.home?.[c.id]?.t).toBeGreaterThan(100);
+    // addSpaceToCluster bumps placesByScope.root[clusterId].t for settlement priority
+    const SPACE_C = "proj_gamma" as SpaceId;
+    const c = store.createCluster([SPACE_A, SPACE_B], { at: { x: -38, y: 2 } })!;
+    store.setPlace("root", c.id, { x: -38, y: 2, t: 100 });
+    store.addSpaceToCluster(c.id, SPACE_C);
+    expect(layoutStore.getState().placesByScope.root?.[c.id]?.t).toBeGreaterThan(100);
 
-    // clearPlaces("home") clears both placesByScope.home AND cluster.at / cluster.t
-    store.clearPlaces("home");
-    expect(useOrbitLayoutStore.getState().placesByScope.home).toBeUndefined();
-    const resetCluster = useOrbitLayoutStore.getState().clusters.find((x) => x.id === c.id)!;
+    // clearPlaces("root") clears both placesByScope.root AND cluster.at / cluster.t
+    store.clearPlaces("root");
+    expect(layoutStore.getState().placesByScope.root).toBeUndefined();
+    const resetCluster = layoutStore.getState().clusters.find((x) => x.id === c.id)!;
     expect(resetCluster.at).toBeUndefined();
     expect(resetCluster.t).toBeUndefined();
   });

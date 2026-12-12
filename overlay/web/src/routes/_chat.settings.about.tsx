@@ -1,10 +1,10 @@
+import { ECHO_SERVER_VERSION } from "@echo/contracts";
 import { Link, createFileRoute } from "@tanstack/react-router";
 import { ExternalLinkIcon } from "lucide-react";
 import { useState } from "react";
 import { EchoMark } from "../echo/components/EchoBrand";
 import {
   APP_DISPLAY_NAME,
-  APP_VERSION,
   Badge,
   Button,
   ECHO_TRADEMARK_NOTICE,
@@ -40,7 +40,7 @@ function EchoAboutSettingsRoute() {
   const [isUpdateActionPending, setIsUpdateActionPending] = useState(false);
 
   const hasDesktopBridge = typeof window !== "undefined" && Boolean(window.desktopBridge);
-  const displayVersion = updateState?.currentVersion ?? APP_VERSION;
+  const displayVersion = updateState?.currentVersion ?? ECHO_SERVER_VERSION;
   const formattedVersion = displayVersion.startsWith("v") ? displayVersion : `v${displayVersion}`;
 
   const action = updateState ? resolveDesktopUpdateButtonAction(updateState) : "none";

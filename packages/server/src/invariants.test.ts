@@ -1,3 +1,4 @@
+// oxlint-disable effecttsgo/node-builtin-import -- The integration fixture creates and removes isolated, on-disk state synchronously.
 import * as Fs from "node:fs";
 import * as Os from "node:os";
 import * as Path from "node:path";
@@ -14,7 +15,7 @@ import {
   ECHO_RPC_METHODS,
   MAX_ACTION_EVIDENCE_BYTES,
   type Action,
-  type EchoProject,
+  type Space,
   type EnvironmentId,
   type Goal,
   type GoalCheck,
@@ -23,7 +24,7 @@ import {
   type ThreadId,
   type WidgetSlug,
 } from "@echo/contracts";
-import { EchoEngine } from "./api/EchoEngine.ts";
+import { OrchestrationEngine } from "./api/OrchestrationEngine.ts";
 import type { T3Gateway } from "./fleet/T3Gateway.ts";
 import type { EchoAuthenticatedUser, EchoHost } from "./host/EchoHost.ts";
 
@@ -42,7 +43,8 @@ const FULL_USER: EchoAuthenticatedUser = {
 function createTestHarness() {
   const tmpDir = Fs.mkdtempSync(Path.join(Os.tmpdir(), "echo-invariants-"));
   const secrets = new Map<string, string>();
-  const executedCommands: Array<{ commandId: string; kind: string; preCommittedCount: number }> = [];
+  const executedCommands: Array<{ commandId: string; kind: string; preCommittedCount: number }> =
+    [];
   let prMerged = true;
 
   const host: EchoHost = {
@@ -68,7 +70,7 @@ function createTestHarness() {
     revokeMasterSession: async () => true,
   };
 
-  let engineRef: EchoEngine | null = null;
+  let engineRef: OrchestrationEngine | null = null;
 
   const gateway: T3Gateway = {
     redeemPairingUrl: async () => ({
@@ -118,7 +120,14 @@ function createTestHarness() {
       allChecksGreen: true,
     }),
     checkFileExists: async () => true,
-    runApprovedCommand: async () => ({ exitCode: 0, stdout: "ok", stderr: "" }),
+    runApprovedCommand: async () => ({
+      exitCode: 0,
+      stdout: "ok",
+      stderr: "",
+      cwd: "/test",
+      durationMs: 1,
+      error: null,
+    }),
     executeEffect: async (effect, t3CommandId) => {
       const preCommittedCount = engineRef ? engineRef.store.listExecutingEffects().length : 0;
       executedCommands.push({ commandId: t3CommandId, kind: effect.kind, preCommittedCount });
@@ -131,7 +140,7 @@ function createTestHarness() {
     }),
   };
 
-  const engine = new EchoEngine({ host, gateway, disableBackgroundTimers: true });
+  const engine = new OrchestrationEngine({ host, gateway, disableBackgroundTimers: true });
   engineRef = engine;
 
   return {
@@ -163,14 +172,14 @@ describe("Echo Structural Invariants (I1–I13)", () => {
     expect(ECHO_MCP_TOOL_NAMES).not.toContain("echo_mark_check_met");
     expect(ECHO_MCP_TOOL_NAMES).not.toContain("echo_update_policy");
 
-    const proj = (await h.engine.handleRpc(FULL_USER, ECHO_RPC_METHODS.projectsCreate, {
+    const proj = (await h.engine.handleRpc(FULL_USER, ECHO_RPC_METHODS.spacesCreate, {
       mutationId: "m1",
       name: "Alpha",
       color: "#6366f1",
-    })) as EchoProject;
+    })) as Space;
     const goal = (await h.engine.handleRpc(FULL_USER, ECHO_RPC_METHODS.goalsCreate, {
       mutationId: "m2",
-      echoProjectId: proj.id,
+      spaceId: proj.id,
       title: "Ship",
     })) as Goal;
     const check = (await h.engine.handleRpc(FULL_USER, ECHO_RPC_METHODS.checksCreate, {
@@ -194,8 +203,8 @@ describe("Echo Structural Invariants (I1–I13)", () => {
     });
     await h.engine.start();
 
-    const proj = h.engine.store.createProject({ actor: "test", name: "Beta", color: "#000" });
-    const goal = h.engine.store.createGoal({ actor: "test", echoProjectId: proj.id, title: "G" });
+    const proj = h.engine.store.createSpace({ actor: "test", name: "Beta", color: "#000" });
+    const goal = h.engine.store.createGoal({ actor: "test", spaceId: proj.id, title: "G" });
 
     expect(() =>
       h.engine.store.createCheck({
@@ -216,8 +225,8 @@ describe("Echo Structural Invariants (I1–I13)", () => {
     });
     await h.engine.start();
 
-    const proj = h.engine.store.createProject({ actor: "test", name: "Gamma", color: "#000" });
-    const goal = h.engine.store.createGoal({ actor: "test", echoProjectId: proj.id, title: "G" });
+    const proj = h.engine.store.createSpace({ actor: "test", name: "Gamma", color: "#000" });
+    const goal = h.engine.store.createGoal({ actor: "test", spaceId: proj.id, title: "G" });
     const check = h.engine.store.createCheck({
       actor: "test",
       goalId: goal.id,
@@ -265,10 +274,16 @@ describe("Echo Structural Invariants (I1–I13)", () => {
     });
     await h.engine.start();
 
-    const proj = h.engine.store.createProject({ actor: "test", name: "Delta", color: "#000" });
+    const proj = h.engine.store.createSpace({ actor: "test", name: "Delta", color: "#000" });
+    h.engine.store.addSpaceProject(
+      "test",
+      proj.id,
+      "env_master" as EnvironmentId,
+      "t3p_1" as ProjectId,
+    );
     const res = await h.engine.executor.proposeAutomatedEffect({
       actor: "orchestrator:delta",
-      echoProjectId: proj.id,
+      spaceId: proj.id,
       wakeId: null,
       payload: {
         kind: "launch_thread",
@@ -287,7 +302,7 @@ describe("Echo Structural Invariants (I1–I13)", () => {
 
     // I5: Tampered payload fails digest check
     const action: Action = h.engine.store.upsertAction("test", {
-      echoProjectId: proj.id,
+      spaceId: proj.id,
       checkId: null,
       environmentId: "env_master" as EnvironmentId,
       threadId: "thr_1" as ThreadId,
@@ -334,7 +349,7 @@ describe("Echo Structural Invariants (I1–I13)", () => {
     ).rejects.toThrow(/Invariant I5/);
   });
 
-  it("I7 & I10: 3-scope MCP isolation (Home, Project, Widget Builder); .mcp.json & locked permission settings written across all workspaces", async () => {
+  it("I7 & I10: 3-scope MCP isolation (Root, Space, Widget Builder); .mcp.json & locked permission settings written across all workspaces", async () => {
     const h = createTestHarness();
     cleanups.push(() => {
       h.engine.stop();
@@ -342,33 +357,33 @@ describe("Echo Structural Invariants (I1–I13)", () => {
     });
     await h.engine.start();
 
-    const p1 = (await h.engine.handleRpc(FULL_USER, ECHO_RPC_METHODS.projectsCreate, {
+    const p1 = (await h.engine.handleRpc(FULL_USER, ECHO_RPC_METHODS.spacesCreate, {
       mutationId: "p1",
-      name: "Project 1",
+      name: "Space 1",
       color: "#111",
-    })) as EchoProject;
-    const p2 = (await h.engine.handleRpc(FULL_USER, ECHO_RPC_METHODS.projectsCreate, {
+    })) as Space;
+    const p2 = (await h.engine.handleRpc(FULL_USER, ECHO_RPC_METHODS.spacesCreate, {
       mutationId: "p2",
-      name: "Project 2",
+      name: "Space 2",
       color: "#222",
-    })) as EchoProject;
+    })) as Space;
 
-    const g2 = h.engine.store.createGoal({ actor: "test", echoProjectId: p2.id, title: "P2 Goal" });
-    const homeBinding = await h.engine.orchestratorThreads.ensureOrchestratorWorkspace(null);
+    const g2 = h.engine.store.createGoal({ actor: "test", spaceId: p2.id, title: "P2 Goal" });
+    const rootBinding = await h.engine.orchestratorThreads.ensureOrchestratorWorkspace(null);
     const p1Binding = await h.engine.orchestratorThreads.ensureOrchestratorWorkspace(p1.id);
     const widgetBinding = await h.engine.orchestratorThreads.ensureWidgetBuilderWorkspace(
-      "i7-home-widget" as WidgetSlug,
-      { title: "Home Widget", targetBoardLabel: "Home · Board" },
+      "i7-root-widget" as WidgetSlug,
+      { title: "Root Widget", targetBoardLabel: "Root · Board" },
     );
 
     // Widget builder workspace lives under <echo-home>/widget-builders/<slug>, separate from orchestrators/
     expect(widgetBinding.scope).toBe("widget");
-    expect(widgetBinding.widgetSlug).toBe("i7-home-widget");
+    expect(widgetBinding.widgetSlug).toBe("i7-root-widget");
     expect(widgetBinding.workspacePath).toBe(
-      Path.join(h.tmpDir, "widget-builders", "i7-home-widget"),
+      Path.join(h.tmpDir, "widget-builders", "i7-root-widget"),
     );
 
-    // I10: Home, Project, AND Widget Builder workspaces all have .mcp.json and locked .claude/settings.local.json
+    // I10: Root, Space, AND Widget Builder workspaces all have .mcp.json and locked .claude/settings.local.json
     const expectedDeniedTools = [
       "Bash(*)",
       "Edit(*)",
@@ -384,7 +399,7 @@ describe("Echo Structural Invariants (I1–I13)", () => {
       "Agent(*)",
       "Task(*)",
     ];
-    for (const binding of [homeBinding, p1Binding, widgetBinding]) {
+    for (const binding of [rootBinding, p1Binding, widgetBinding]) {
       expect(Fs.existsSync(Path.join(binding.workspacePath, ".mcp.json"))).toBe(true);
       const claudeSettings = JSON.parse(
         Fs.readFileSync(Path.join(binding.workspacePath, ".claude", "settings.local.json"), "utf8"),
@@ -399,34 +414,37 @@ describe("Echo Structural Invariants (I1–I13)", () => {
     }
 
     // Orchestrator briefs direct widget requests to echo_build_widget (no inline SDK editing)
-    for (const binding of [homeBinding, p1Binding]) {
+    for (const binding of [rootBinding, p1Binding]) {
       const brief = Fs.readFileSync(Path.join(binding.workspacePath, "CLAUDE.md"), "utf8");
       expect(brief).toContain("echo_build_widget");
       expect(brief).not.toContain("echo_upsert_widget");
     }
 
     // Widget Builder brief has full SDK guide locked to its slug + completed-only guidance
-    const widgetBrief = Fs.readFileSync(Path.join(widgetBinding.workspacePath, "CLAUDE.md"), "utf8");
-    expect(widgetBrief).toContain("i7-home-widget");
+    const widgetBrief = Fs.readFileSync(
+      Path.join(widgetBinding.workspacePath, "CLAUDE.md"),
+      "utf8",
+    );
+    expect(widgetBrief).toContain("i7-root-widget");
     expect(widgetBrief).toContain("echo_read_widget");
     expect(widgetBrief).toContain("echo_upsert_widget");
     expect(widgetBrief).toContain("echo_check_widget");
     expect(widgetBrief).toContain("ui.audio");
     expect(widgetBrief).toContain("completed: true");
 
-    // I7: Project 1 orchestrator cannot propose check on Project 2's goal or edit widgets inline
+    // I7: Space 1 orchestrator cannot propose check on Space 2's goal or edit widgets inline
     await expect(
       h.engine.mcpServer.callTool(p1Binding, "echo_propose_check", {
         goalId: g2.id,
-        text: "Cross-project check",
+        text: "Cross-space check",
         decider: "human",
       }),
     ).rejects.toThrow(/Invariant I7/);
     await expect(
-      h.engine.mcpServer.callTool(p1Binding, "echo_read_widget", { slug: "i7-home-widget" }),
+      h.engine.mcpServer.callTool(p1Binding, "echo_read_widget", { slug: "i7-root-widget" }),
     ).rejects.toThrow(/Invariant I7/);
 
-    // I7: Home orchestrator cannot call project-mutating tools OR inline widget edit tools
+    // I7: Root orchestrator cannot call space-mutating tools OR inline widget edit tools
     for (const forbidden of [
       ["echo_create_action", { kind: "input", ask: "Illegal", summary: "Illegal" }],
       [
@@ -444,39 +462,42 @@ describe("Echo Structural Invariants (I1–I13)", () => {
           method: "squash",
         },
       ],
-      ["echo_read_widget", { slug: "i7-home-widget" }],
-      ["echo_check_widget", { slug: "i7-home-widget" }],
+      ["echo_read_widget", { slug: "i7-root-widget" }],
+      ["echo_check_widget", { slug: "i7-root-widget" }],
     ] as const) {
       await expect(
-        h.engine.mcpServer.callTool(homeBinding, forbidden[0], forbidden[1]),
+        h.engine.mcpServer.callTool(rootBinding, forbidden[0], forbidden[1]),
       ).rejects.toThrow(/Invariant I7/);
     }
 
-    // Home orchestrator CAN call echo_route and echo_build_widget
-    const routed = (await h.engine.mcpServer.callTool(homeBinding, "echo_route", {
-      targetProjectId: p1.id,
+    // Root orchestrator CAN call echo_route and echo_build_widget
+    const routed = (await h.engine.mcpServer.callTool(rootBinding, "echo_route", {
+      targetSpaceId: p1.id,
       message: "Check P1 status",
     })) as { routed: boolean };
     expect(routed.routed).toBe(true);
+    expect(h.engine.wakeDispatcher.getActiveWake(p1.id)?.reason).toBe(
+      "Routed from Root: Check P1 status",
+    );
 
-    const buildStarted = (await h.engine.mcpServer.callTool(homeBinding, "echo_build_widget", {
-      prompt: "Create a simple home widget",
-      slug: "i7-home-widget",
-      placeOnHomeBoard: true,
+    const buildStarted = (await h.engine.mcpServer.callTool(rootBinding, "echo_build_widget", {
+      prompt: "Create a simple root widget",
+      slug: "i7-root-widget",
+      placeOnRootBoard: true,
     })) as { slug: string; status: string; settingsPath: string };
-    expect(buildStarted.slug).toBe("i7-home-widget");
+    expect(buildStarted.slug).toBe("i7-root-widget");
     expect(buildStarted.status).toBe("building");
-    expect(buildStarted.settingsPath).toBe("/settings/widgets/i7-home-widget");
+    expect(buildStarted.settingsPath).toBe("/settings/widgets/i7-root-widget");
 
     // Widget Builder token CAN upsert its own widget, and CANNOT access another slug or call orchestrator tools
     const savedWidget = (await h.engine.mcpServer.callTool(widgetBinding, "echo_upsert_widget", {
-      slug: "i7-home-widget",
-      commitMessage: "Create home widget",
+      slug: "i7-root-widget",
+      commitMessage: "Create root widget",
       files: {
         "widget.json": JSON.stringify({
           schemaVersion: 1,
-          id: "i7-home-widget",
-          title: "Home Widget",
+          id: "i7-root-widget",
+          title: "Root Widget",
           icon: "radio",
           sizes: ["l"],
           defaultSize: "l",
@@ -486,7 +507,7 @@ describe("Echo Structural Invariants (I1–I13)", () => {
         "index.ts": `import { defineWidget, ui } from "@echo/widget-sdk"; export default defineWidget({ async read() { return {}; }, render() { return ui.empty("ok"); } });`,
       },
     })) as { slug: string; status: string; completed: boolean };
-    expect(savedWidget.slug).toBe("i7-home-widget");
+    expect(savedWidget.slug).toBe("i7-root-widget");
     expect(savedWidget.status).toBe("ok");
     expect(savedWidget.completed).toBe(true);
 
@@ -495,7 +516,7 @@ describe("Echo Structural Invariants (I1–I13)", () => {
     ).rejects.toThrow(/Invariant I7/);
     await expect(
       h.engine.mcpServer.callTool(widgetBinding, "echo_route", {
-        targetProjectId: p1.id,
+        targetSpaceId: p1.id,
         message: "Nope",
       }),
     ).rejects.toThrow(/Invariant I7/);
@@ -536,8 +557,8 @@ describe("Echo Structural Invariants (I1–I13)", () => {
     expect(totalBytes).toBeLessThanOrEqual(MAX_ACTION_EVIDENCE_BYTES);
 
     // I13: dismissed ThreadLink suggestion is never re-suggested
-    const proj = h.engine.store.createProject({ actor: "test", name: "I13", color: "#000" });
-    const goal = h.engine.store.createGoal({ actor: "test", echoProjectId: proj.id, title: "G" });
+    const proj = h.engine.store.createSpace({ actor: "test", name: "I13", color: "#000" });
+    const goal = h.engine.store.createGoal({ actor: "test", spaceId: proj.id, title: "G" });
     const check = h.engine.store.createCheck({
       actor: "test",
       goalId: goal.id,

@@ -1,15 +1,12 @@
-import type {
-  WidgetApproval,
-  WidgetId,
-  WidgetRecord,
-  WidgetSize,
-  WidgetSnapshot,
+import {
+  EMPTY_WIDGET_CONFIG_DIGEST,
+  type WidgetApproval,
+  type WidgetId,
+  type WidgetRecord,
+  type WidgetSize,
+  type WidgetSnapshot,
 } from "@echo/contracts";
 import { widgetSnapshotKey, type EchoClientState } from "../sync/changeFeed.ts";
-
-// SHA-256 hex digest of canonical JSON "{}" used by WidgetRunner for default empty config.
-const EMPTY_CONFIG_DIGEST =
-  "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a";
 
 export function selectAllWidgets(state: EchoClientState): ReadonlyArray<WidgetRecord> {
   return [...state.widgets.values()].sort((a, b) => a.slug.localeCompare(b.slug));
@@ -26,21 +23,24 @@ export function selectWidgetSnapshot(
   state: EchoClientState,
   widgetId: WidgetId,
   size: WidgetSize,
-  configDigest?: string,
+  configDigest = EMPTY_WIDGET_CONFIG_DIGEST,
 ): WidgetSnapshot | null {
-  if (configDigest !== undefined) {
-    const exact = state.widgetSnapshots.get(widgetSnapshotKey(widgetId, size, configDigest));
-    if (exact) return exact;
-  }
+  return state.widgetSnapshots.get(widgetSnapshotKey(widgetId, size, configDigest)) ?? null;
+}
 
-  const defaultMatch =
-    state.widgetSnapshots.get(widgetSnapshotKey(widgetId, size, EMPTY_CONFIG_DIGEST)) ??
-    state.widgetSnapshots.get(widgetSnapshotKey(widgetId, size, "default"));
-  if (defaultMatch) return defaultMatch;
-
+/** A different size can stand in during resize. A different configuration
+ * can refer to an entirely different Space or Project. */
+export function selectWidgetDisplaySnapshot(
+  state: EchoClientState,
+  widgetId: WidgetId,
+  size: WidgetSize,
+  configDigest = EMPTY_WIDGET_CONFIG_DIGEST,
+): WidgetSnapshot | null {
+  const exact = selectWidgetSnapshot(state, widgetId, size, configDigest);
+  if (exact) return exact;
   let fallback: WidgetSnapshot | null = null;
   for (const snapshot of state.widgetSnapshots.values()) {
-    if (snapshot.widgetId !== widgetId || snapshot.size !== size) continue;
+    if (snapshot.widgetId !== widgetId || snapshot.configDigest !== configDigest) continue;
     if (!fallback || snapshot.refreshedAt > fallback.refreshedAt) {
       fallback = snapshot;
     }

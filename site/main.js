@@ -1,57 +1,7 @@
-const REPO = "rodolphebarbanneau/echo";
-const RELEASES_PAGE = `https://github.com/${REPO}/releases`;
-const RELEASES_API = `https://api.github.com/repos/${REPO}/releases?per_page=10`;
-const REPO_API = `https://api.github.com/repos/${REPO}`;
+import { detectPlatform, installerUrls, primaryInstaller } from "./downloads.js";
 
-function detectPlatform() {
-  const raw = `${navigator.userAgent || ""} ${navigator.platform || ""}`.toLowerCase();
-  if (raw.includes("win")) {
-    return { os: "win", arch: "x64", label: "Download for Windows", shortcut: "Ctrl ⏎" };
-  }
-  if (raw.includes("mac") && !raw.includes("iphone") && !raw.includes("ipad")) {
-    return { os: "mac", arch: "arm64", label: "Download for macOS", shortcut: "⌘⏎" };
-  }
-  if (raw.includes("linux") && !raw.includes("android")) {
-    const isArm = raw.includes("aarch64") || raw.includes("arm64");
-    return {
-      os: "linux",
-      arch: isArm ? "arm64" : "x64",
-      label: "Download for Linux",
-      shortcut: "Ctrl ⏎",
-    };
-  }
-  return { os: "mac", arch: "arm64", label: "Download for macOS", shortcut: "⌘⏎" };
-}
-
-function findAssetUrl(assets, predicate) {
-  const match = assets.find((a) => typeof a?.name === "string" && predicate(a.name));
-  return match?.browser_download_url ?? null;
-}
-
-function pickPrimaryAsset(assets, plat) {
-  if (plat.os === "win") {
-    return findAssetUrl(assets, (n) => n.endsWith("-x64.exe") || n.endsWith(".exe"));
-  }
-  if (plat.os === "mac") {
-    return (
-      findAssetUrl(assets, (n) => n.endsWith("-arm64.dmg")) ||
-      findAssetUrl(assets, (n) => n.endsWith(".dmg"))
-    );
-  }
-  if (plat.os === "linux") {
-    return (
-      findAssetUrl(
-        assets,
-        (n) =>
-          n.endsWith(".AppImage") &&
-          (plat.arch === "arm64"
-            ? n.includes("arm64")
-            : n.includes("x86_64") || n.includes("x64")),
-      ) || findAssetUrl(assets, (n) => n.endsWith(".AppImage"))
-    );
-  }
-  return null;
-}
+const REPO_API = "https://api.github.com/repos/rodolphebarbanneau/echo";
+const RELEASES_API = `${REPO_API}/releases/latest`;
 
 function startScrollChrome() {
   const nav = document.querySelector(".nav");
@@ -244,44 +194,15 @@ async function hydrateGitHub(plat) {
   try {
     const res = await fetch(RELEASES_API, { headers: { Accept: "application/vnd.github+json" } });
     if (res.ok) {
-      const releases = await res.json();
-      const latest = Array.isArray(releases)
-        ? releases.find((r) => !r.draft && Array.isArray(r.assets) && r.assets.length > 0) ||
-          releases.find((r) => !r.draft)
-        : null;
-
-      if (latest) {
-        const tag = latest.tag_name || "v0.1.0-alpha.5";
+      const latest = await res.json();
+      if (latest?.tag_name && Array.isArray(latest.assets)) {
         for (const el of document.querySelectorAll("[data-release-version]")) {
-          el.textContent = tag;
+          el.textContent = latest.tag_name;
         }
-        const assets = latest.assets || [];
-        const primaryUrl = pickPrimaryAsset(assets, plat) || latest.html_url || RELEASES_PAGE;
+        const assetMap = installerUrls(latest.assets);
+        const primaryUrl = primaryInstaller(assetMap, plat);
         if (heroBtn) heroBtn.setAttribute("href", primaryUrl);
         if (ctaBtn) ctaBtn.setAttribute("href", primaryUrl);
-
-        const assetMap = {
-          "mac-arm64-dmg": findAssetUrl(assets, (n) => n.endsWith("-arm64.dmg")),
-          "mac-x64-dmg": findAssetUrl(assets, (n) => n.endsWith("-x64.dmg")),
-          "win-x64-exe": findAssetUrl(assets, (n) => n.endsWith("-x64.exe") || n.endsWith(".exe")),
-          "linux-x64-appimage": findAssetUrl(
-            assets,
-            (n) => n.endsWith(".AppImage") && (n.includes("x64") || n.includes("x86_64")),
-          ),
-          "linux-x64-deb": findAssetUrl(
-            assets,
-            (n) => n.endsWith(".deb") && (n.includes("amd64") || n.includes("x64")),
-          ),
-          "linux-arm64-appimage": findAssetUrl(
-            assets,
-            (n) => n.endsWith(".AppImage") && n.includes("arm64"),
-          ),
-          "linux-arm64-deb": findAssetUrl(
-            assets,
-            (n) => n.endsWith(".deb") && n.includes("arm64"),
-          ),
-          checksums: findAssetUrl(assets, (n) => n === "SHA256SUMS.txt"),
-        };
 
         for (const [key, url] of Object.entries(assetMap)) {
           const link = document.querySelector(`[data-asset="${key}"]`);
@@ -290,7 +211,7 @@ async function hydrateGitHub(plat) {
       }
     }
   } catch {
-    // Keep GitHub Releases fallback
+    // Keep the static installer list available when GitHub is unreachable.
   }
 
   try {
@@ -314,4 +235,4 @@ wirePreviewSwitcher();
 wireInteractiveActionCard();
 wireInteractiveGoalCard();
 wireCopyButtons();
-void hydrateGitHub(detectPlatform());
+void hydrateGitHub(detectPlatform(navigator));

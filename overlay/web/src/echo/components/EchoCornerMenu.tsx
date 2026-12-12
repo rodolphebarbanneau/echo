@@ -3,9 +3,8 @@ import { useNavigate } from "@tanstack/react-router";
 import {
   AlertTriangleIcon,
   BlocksIcon,
-  HomeIcon,
+  FolderRootIcon,
   KeyboardIcon,
-  LayoutDashboardIcon,
   OrbitIcon,
   PanelsTopLeftIcon,
   RefreshCwIcon,
@@ -14,11 +13,7 @@ import {
 } from "lucide-react";
 import { useEcho } from "../EchoProvider";
 import { useShownWorkspacePathname } from "../routes/EchoRouteView";
-import {
-  dashboardPathForOrbitTarget,
-  orbitPathForDashboardPath,
-  resolveEchoRouteTarget,
-} from "../routes/echoRoutes";
+import { orbitPathForDashboardPath, resolveEchoRouteTarget } from "../routes/echoRoutes";
 import { useSidebarScopeStore } from "../stores/sidebarScopeStore";
 import {
   Button,
@@ -49,15 +44,15 @@ export function EchoCornerMenu({
   readonly className?: string;
 }) {
   const navigate = useNavigate();
-  const { state, status, activeMasterLabel, activeMasterIsRemote, retryConnection } = useEcho();
-  const { pathname: shownPathname, search: shownSearch } = useShownWorkspacePathname();
+  const { state, status, activeMasterEnvironmentId, activeMasterLabel, activeMasterIsRemote, retryConnection } = useEcho();
+  const { pathname: shownPathname } = useShownWorkspacePathname();
   const clearScope = useSidebarScopeStore((s) => s.clearScope);
 
   const shownTarget = resolveEchoRouteTarget(shownPathname);
-  const orbitTarget = shownTarget?.kind === "orbit" ? shownTarget : null;
+  const inOrbit = shownTarget?.kind === "orbit";
 
   const environments = selectFleetEnvironments(state);
-  const masterEnv = environments.find((e) => e.role === "master") ?? environments[0] ?? null;
+  const masterEnv = environments.find((e) => e.environmentId === activeMasterEnvironmentId);
   const accountLabel =
     activeMasterLabel && activeMasterLabel !== "No Echo Master"
       ? activeMasterLabel
@@ -173,26 +168,11 @@ export function EchoCornerMenu({
               void navigate({ to: "/echo" });
             }}
           >
-            <HomeIcon className="size-3.5" />
-            <span className="flex-1">Home</span>
+            <FolderRootIcon className="size-3.5" />
+            <span className="flex-1">Root</span>
             <Kbd>B</Kbd>
           </MenuItem>
-          {orbitTarget ? (
-            <MenuItem
-              onClick={() => {
-                const params = new URLSearchParams(
-                  shownSearch.startsWith("?") ? shownSearch.slice(1) : shownSearch,
-                );
-                const slug = params.get("face") === "board" ? params.get("board") : null;
-                const dest = dashboardPathForOrbitTarget(orbitTarget, slug);
-                void navigate({ to: dest as "/echo" });
-              }}
-            >
-              <LayoutDashboardIcon className="size-3.5" />
-              <span className="flex-1">Dashboard</span>
-              <Kbd>V</Kbd>
-            </MenuItem>
-          ) : (
+          {!inOrbit && (
             <MenuItem
               onClick={() => {
                 const dest = orbitPathForDashboardPath(shownPathname);
@@ -216,18 +196,14 @@ export function EchoCornerMenu({
           <MenuItem
             onClick={() =>
               void navigate({
-                to: "/settings/projects",
-                search: () => ({
-                  project: undefined,
-                  machine: undefined,
-                  checkout: undefined,
-                  echoProject: undefined,
-                }),
+                to: "/settings/spaces",
+                search: shownTarget && "spaceId" in shownTarget && shownTarget.spaceId
+                  ? { spaceId: shownTarget.spaceId } : {},
               })
             }
           >
             <PanelsTopLeftIcon className="size-3.5" />
-            <span className="flex-1">Projects</span>
+            <span className="flex-1">Spaces</span>
           </MenuItem>
           <MenuItem onClick={() => void navigate({ to: "/settings/widgets" })}>
             <BlocksIcon className="size-3.5" />

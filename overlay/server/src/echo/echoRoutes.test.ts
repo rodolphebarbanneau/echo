@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off globalFetch:off globalFetchInEffect:off abortControllerInEffect:off globalTimers:off -- real HTTP & Codex CLI boundary test.
+// oxlint-disable effecttsgo/node-builtin-import, effecttsgo/global-fetch-in-effect, effecttsgo/abort-controller-in-effect, effecttsgo/global-timers -- real HTTP & Codex CLI boundary test.
 import * as NodeHttpServer from "@effect/platform-node/NodeHttpServer";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as ChildProcess from "node:child_process";
@@ -13,7 +13,7 @@ import {
   type AuthSessionId,
 } from "@t3tools/contracts";
 import type { EnvironmentId } from "@echo/contracts";
-import { EchoEngine, type EchoHost } from "@echo/server";
+import { OrchestrationEngine, type EchoHost } from "@echo/server";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as HttpRouter from "effect/http/HttpRouter";
@@ -143,7 +143,7 @@ describe("echoRoutes loopback, auth header, query parsing & HTTP routes", () => 
       registerOrchestratorMcp: async () => undefined,
       revokeMasterSession: async () => true,
     };
-    const engine = new EchoEngine({
+    const engine = new OrchestrationEngine({
       host,
       dbPath: Path.join(tmpDir, "echo.sqlite"),
       disableBackgroundTimers: true,
@@ -168,7 +168,7 @@ describe("echoRoutes loopback, auth header, query parsing & HTTP routes", () => 
           : Effect.fail(new Error("Unauthorized") as never),
     } as unknown as EnvironmentAuth.EnvironmentAuth["Service"]);
 
-    const homeBinding = await engine.orchestratorThreads.ensureOrchestratorWorkspace(null);
+    const rootBinding = await engine.orchestratorThreads.ensureOrchestratorWorkspace(null);
 
     try {
       const program = Effect.scoped(
@@ -189,7 +189,7 @@ describe("echoRoutes loopback, auth header, query parsing & HTTP routes", () => 
               headers: {
                 "content-type": "application/json",
                 origin: "https://evil.example",
-                authorization: `Bearer ${homeBinding.token}`,
+                authorization: `Bearer ${rootBinding.token}`,
               },
               body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
             }),
@@ -202,7 +202,7 @@ describe("echoRoutes loopback, auth header, query parsing & HTTP routes", () => 
               method: "POST",
               headers: {
                 "content-type": "application/json",
-                authorization: `bearer ${homeBinding.token}`,
+                authorization: `bearer ${rootBinding.token}`,
               },
               body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list" }),
             }),
@@ -224,7 +224,7 @@ describe("echoRoutes loopback, auth header, query parsing & HTTP routes", () => 
                 method: "POST",
                 headers: {
                   "content-type": "application/json",
-                  authorization: `Bearer ${homeBinding.token}`,
+                  authorization: `Bearer ${rootBinding.token}`,
                 },
                 body: JSON.stringify({ jsonrpc: "2.0", id: 3, method: "tools/list" }),
               }),
@@ -260,7 +260,7 @@ describe("echoRoutes loopback, auth header, query parsing & HTTP routes", () => 
               method: "POST",
               headers: { "content-type": "application/json" },
               body: JSON.stringify({
-                method: "echo.projects.create",
+                method: "echo.spaces.create",
                 payload: { mutationId: "m1", name: "Denied", color: "#000" },
               }),
             }),
@@ -321,24 +321,24 @@ describe("echoRoutes loopback, auth header, query parsing & HTTP routes", () => 
       registerOrchestratorMcp: async () => undefined,
       revokeMasterSession: async () => true,
     };
-    const engine = new EchoEngine({
+    const engine = new OrchestrationEngine({
       host,
       dbPath: Path.join(tmpDir, "echo.sqlite"),
       disableBackgroundTimers: true,
     });
     await engine.start();
 
-    const project = engine.store.createProject({ actor: "test", name: "X", color: "#111" });
+    const space = engine.store.createSpace({ actor: "test", name: "X", color: "#111" });
     engine.store.createGoal({
       actor: "test",
-      echoProjectId: project.id,
+      spaceId: space.id,
       title: "Daily X posts about economics",
       dueAt: null,
       closeMode: "all_checks",
       loopEnabled: true,
       loopSchedule: null,
     });
-    const projBinding = await engine.orchestratorThreads.ensureOrchestratorWorkspace(project.id);
+    const projBinding = await engine.orchestratorThreads.ensureOrchestratorWorkspace(space.id);
 
     const mockAuthLayer = Layer.succeed(EnvironmentAuth.EnvironmentAuth, {
       authenticateHttpRequest: () => Effect.fail(new Error("Unauthorized") as never),
@@ -461,13 +461,13 @@ describe("echoRoutes loopback, auth header, query parsing & HTTP routes", () => 
             result: {
               structuredContent?: {
                 scope: string;
-                project?: { name: string };
+                space?: { name: string };
                 goals: Array<{ title: string }>;
               };
             };
           };
-          expect(callJson.result.structuredContent?.scope).toBe("project");
-          expect(callJson.result.structuredContent?.project?.name).toBe("X");
+          expect(callJson.result.structuredContent?.scope).toBe("space");
+          expect(callJson.result.structuredContent?.space?.name).toBe("X");
           expect(callJson.result.structuredContent?.goals[0]?.title).toBe(
             "Daily X posts about economics",
           );
@@ -478,6 +478,8 @@ describe("echoRoutes loopback, auth header, query parsing & HTTP routes", () => 
             ChildProcess.spawnSync(codexBin, ["--version"], { stdio: "ignore", timeout: 3000 })
               .status === 0;
           if (codexAvailable) {
+            // Keep the handshake independent of the developer's installed MCP servers and history.
+            const codexHome = Fs.mkdtempSync(Path.join(tmpDir, "codex-"));
             const codexResult = yield* Effect.promise(
               () =>
                 new Promise<{
@@ -485,7 +487,10 @@ describe("echoRoutes loopback, auth header, query parsing & HTTP routes", () => 
                   readonly toolCall: Record<string, unknown>;
                 }>((resolve, reject) => {
                   const child = ChildProcess.spawn(codexBin, ["app-server"], {
-                    stdio: ["pipe", "pipe", "pipe"],
+                    cwd: Os.tmpdir(),
+                    env: { ...process.env, CODEX_HOME: codexHome },
+                    stdio: ["pipe", "pipe", "ignore"],
+                    windowsHide: true,
                   });
                   let stdoutBuf = "";
                   let nativeThreadId: string | null = null;
@@ -502,9 +507,16 @@ describe("echoRoutes loopback, auth header, query parsing & HTTP routes", () => 
                     clearTimeout(timer);
                     reject(err);
                   });
+                  let receivedResult = false;
+                  child.once("exit", (code) => {
+                    clearTimeout(timer);
+                    if (!receivedResult) {
+                      reject(new Error(`Codex app-server exited before the handshake (code ${code}).`));
+                    }
+                  });
 
-                  child.stdout.on("data", (chunk: Buffer) => {
-                    stdoutBuf += chunk.toString("utf8");
+                  child.stdout.setEncoding("utf8").on("data", (chunk: string) => {
+                    stdoutBuf += chunk;
                     let nl = stdoutBuf.indexOf("\n");
                     while (nl !== -1) {
                       const line = stdoutBuf.slice(0, nl).trim();
@@ -567,8 +579,14 @@ describe("echoRoutes loopback, auth header, query parsing & HTTP routes", () => 
                         });
                       } else if (msg.id === 4) {
                         clearTimeout(timer);
-                        child.kill();
-                        resolve({ status: mcpStatus ?? {}, toolCall: msg.result ?? {} });
+                        receivedResult = true;
+                        const shutdown = setTimeout(() => child.kill(), 3_000);
+                        child.once("exit", () => {
+                          clearTimeout(shutdown);
+                          resolve({ status: mcpStatus ?? {}, toolCall: msg.result ?? {} });
+                        });
+                        child.stdin.end();
+                        return;
                       }
                     }
                   });
@@ -591,7 +609,9 @@ describe("echoRoutes loopback, auth header, query parsing & HTTP routes", () => 
             const echoServer = data.find((entry) => entry.name === "echo");
             expect(echoServer?.runtimeStatus).toBe("connected");
             expect(echoServer?.toolsError).toBeNull();
-            expect(Object.keys(echoServer?.tools ?? {}).length).toBe(16);
+            const tools = Object.keys(echoServer?.tools ?? {});
+            expect(tools).toHaveLength(20);
+            expect(tools).toEqual(expect.arrayContaining(["echo_archive_thread", "echo_propose_goal_change", "echo_request_assistance", "echo_propose_rule"]));
             expect(echoServer?.tools).toHaveProperty("echo_get_context");
             expect(echoServer?.tools).toHaveProperty("echo_read_action");
             expect(echoServer?.tools).toHaveProperty("echo_create_action");
@@ -600,11 +620,11 @@ describe("echoRoutes loopback, auth header, query parsing & HTTP routes", () => 
 
             const toolResult = codexResult.toolCall as {
               structuredContent?: {
-                project?: { name: string };
+                space?: { name: string };
                 goals?: Array<{ title: string }>;
               };
             };
-            expect(toolResult.structuredContent?.project?.name).toBe("X");
+            expect(toolResult.structuredContent?.space?.name).toBe("X");
             expect(toolResult.structuredContent?.goals?.[0]?.title).toBe(
               "Daily X posts about economics",
             );
@@ -619,7 +639,7 @@ describe("echoRoutes loopback, auth header, query parsing & HTTP routes", () => 
       await Effect.runPromise(program);
     } finally {
       engine.stop();
-      Fs.rmSync(tmpDir, { recursive: true, force: true });
+      await Fs.promises.rm(tmpDir, { recursive: true, force: true, maxRetries: 5 });
     }
   });
 });

@@ -99,8 +99,8 @@ jobs:
         run: |
           node scripts/check-branding.ts
           node scripts/overlay.ts check
-          node scripts/lint.ts
           node scripts/run-in-build.ts --filter t3 build
+          node scripts/lint.ts
           node scripts/run-in-build.ts tc
           node scripts/run-in-build.ts test
           node evals/run-evals.ts
@@ -211,6 +211,8 @@ jobs:
 
       - name: Apply Echo overlay
         shell: bash
+        env:
+          ECHO_VERSION: ${{ needs.preflight.outputs.version }}
         run: node scripts/overlay.ts apply
 
       - name: Build Windows resource monitor helper natively (static MSVC CRT)
@@ -351,10 +353,16 @@ jobs:
 
       - name: Build release notes
         shell: bash
+        env:
+          ECHO_VERSION: ${{ needs.preflight.outputs.version }}
         run: |
-          cat > release-notes.md <<'EOF'
-          ## Echo ${{ needs.preflight.outputs.version }}
+          printf '## Echo %s\n\n' "$ECHO_VERSION" > release-notes.md
+          awk -v heading="## [$ECHO_VERSION]" '
+            /^## / { if (found) exit; found = index($0, heading) == 1; next }
+            found { print }
+          ' CHANGELOG.md | sed "s|(docs/|($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/blob/$GITHUB_SHA/docs/|g" >> release-notes.md
 
+          cat >> release-notes.md <<'EOF'
           ### Desktop Installers
           - **macOS (Apple Silicon):** `Echo-${{ needs.preflight.outputs.version }}-arm64.dmg` / `.zip`
           - **macOS (Intel):** `Echo-${{ needs.preflight.outputs.version }}-x64.dmg` / `.zip`
@@ -368,7 +376,7 @@ jobs:
           sha256sum -c SHA256SUMS.txt --ignore-missing
           ```
 
-          ### Release Notes
+          ### Installation and updates
           - Echo Desktop stores its own isolated Electron profile (`echo-v1`) and data directory (`~/.echo/userdata`), so it installs cleanly alongside stock T3 Code without colliding on `~/.t3`.
           - Native in-app updates are enabled via `electron-updater` on Windows (NSIS), Linux (AppImage & `.deb`), and signed macOS. Unsigned macOS builds download and cryptographically verify the matching `.dmg` in-app and mount it directly in Finder.
           - If this build is unsigned:

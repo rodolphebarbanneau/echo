@@ -33,7 +33,7 @@ function readNowMs(): number {
 
 /**
  * Shared native T3 Menu for snoozing (or re-snoozing) an Action across Dashboard (`ActionView`),
- * Overview (`OrbitActionStage`), `EchoSidebar`, and `ActionsSurface`.
+ * Overview (`OrbitActionStage`), `SidebarSections`, and `ActionsSurface`.
  * Uses T3 Code's configurable `snoozePresets`, Echo's "Before it is due" preset, and T3's
  * shared `CustomSnoozeDialog` ("Custom date & time…").
  */
@@ -140,7 +140,7 @@ export function SnoozeMenu({
         render={triggerRender ?? <Button variant="ghost-muted" size="xs" disabled={disabled} />}
       >
         <ClockIcon className="size-3.5 shrink-0" />
-        <span className="flex-1 text-left">{triggerLabel}</span>
+        {triggerLabel && <span className="flex-1 text-left">{triggerLabel}</span>}
         {showShortcut ? <Kbd variant="outline">E</Kbd> : null}
       </MenuTrigger>
       <MenuPopup

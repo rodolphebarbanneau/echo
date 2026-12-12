@@ -168,8 +168,7 @@ code {
   flex-shrink: 0;
 }
 
-html[data-platform="mac"] .dl-icon--apple,
-html:not([data-platform]) .dl-icon--apple {
+html[data-platform="mac"] .dl-icon--apple {
   display: block;
 }
 

@@ -1,6 +1,6 @@
-// @effect-diagnostics-next-line nodeBuiltinImport:off -- sync helper used by backend start config and unit tests.
+// oxlint-disable-next-line effecttsgo/node-builtin-import -- sync helper used by backend start config and unit tests.
 import * as NodeFs from "node:fs";
-// @effect-diagnostics-next-line nodeBuiltinImport:off -- pure path helper.
+// oxlint-disable-next-line effecttsgo/node-builtin-import -- pure path helper.
 import * as NodePath from "node:path";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";

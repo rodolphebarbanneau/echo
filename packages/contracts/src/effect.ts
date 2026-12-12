@@ -1,8 +1,9 @@
+import { ThreadGroup } from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
 import {
   ActionId,
   ActivityId,
-  EchoProjectId,
+  SpaceId,
   EffectId,
   EnvironmentId,
   GoalCheckId,
@@ -22,6 +23,7 @@ export type EffectClass = typeof EffectClass.Type;
 export const EffectKind = Schema.Literals([
   "launch_thread",
   "send_message",
+  "settle_thread",
   "answer_request",
   "publish_branch",
   "open_pr",
@@ -34,9 +36,11 @@ export const EffectPayload = Schema.Union([
     kind: Schema.Literal("launch_thread"),
     environmentId: EnvironmentId,
     projectId: ProjectId,
+    group: Schema.optionalKey(ThreadGroup),
     prompt: TrimmedNonEmptyString,
     title: Schema.optionalKey(Schema.String),
     purpose: Schema.Literals(["work", "review", "helper"]),
+    supervisedAssistance: Schema.optionalKey(Schema.Literal(true)),
     checkId: Schema.optionalKey(GoalCheckId),
     provider: Schema.optionalKey(Schema.String),
     model: Schema.optionalKey(Schema.String),
@@ -49,6 +53,12 @@ export const EffectPayload = Schema.Union([
     environmentId: EnvironmentId,
     threadId: ThreadId,
     message: TrimmedNonEmptyString,
+  }),
+  Schema.Struct({
+    kind: Schema.Literal("settle_thread"),
+    environmentId: EnvironmentId,
+    threadId: ThreadId,
+    expectedLatestRunId: RunId,
   }),
   Schema.Struct({
     kind: Schema.Literal("answer_request"),
@@ -127,7 +137,7 @@ export type WakeStatus = typeof WakeStatus.Type;
 
 export const WakeRecord = Schema.Struct({
   id: WakeId,
-  echoProjectId: Schema.NullOr(EchoProjectId),
+  spaceId: Schema.NullOr(SpaceId),
   reason: Schema.String,
   eventIds: Schema.Array(Schema.String),
   status: WakeStatus,
@@ -154,6 +164,7 @@ export function effectClassOf(kind: EffectKind): EffectClass {
   switch (kind) {
     case "launch_thread":
     case "send_message":
+    case "settle_thread":
     case "answer_request":
       return "steer";
     case "publish_branch":

@@ -1,9 +1,13 @@
+import { ActionImpact } from "../actions/ActionImpact";
+import { useActionQueue } from "../actions/useActionOrigin";
+import { ActionContinuation } from "../actions/ActionContinuation";
+import { SpaceIcon } from "../components/SpaceIcon";
 import {
   ECHO_RPC_METHODS,
   type Action,
   type ActionId,
   type ActionKind,
-  type EchoProjectId,
+  type SpaceId,
   type EnvironmentId,
   type GoalId,
   type ThreadId,
@@ -15,7 +19,8 @@ import {
   ClockIcon,
   ExternalLinkIcon,
   HelpCircleIcon,
-  LayoutDashboardIcon,
+  ListChecksIcon,
+  PaperclipIcon,
   MessageSquareIcon,
   RotateCcwIcon,
   ServerIcon,
@@ -25,33 +30,44 @@ import {
   XCircleIcon,
   XIcon,
 } from "lucide-react";
-import {
-  useEffect,
-  useEffectEvent,
-  useRef,
-  useState,
-  type CSSProperties,
-} from "react";
+import { useEffect, useEffectEvent, useRef, useState, type CSSProperties } from "react";
 import { useEcho } from "../EchoProvider";
 import {
   actionKindBadgeVariant,
   actionKindLabel,
   formatResolvedAnswers,
   formatSnoozedUntilLabel,
-  getNextActionAfterRemoval,
+  acceptsActionReply,
+  actionDecision,
+  isThreadDecision,
+  canReopenAction,
   resolveRecommendedOptionId,
   type SnoozePreset,
 } from "../actions/ActionView.logic";
-import { AskFirst, type ActionSideChatController } from "../actions/AskFirst";
+import {
+  AskFirst,
+  explainActionQuestion,
+  getActionSideChatSession,
+  useActionSideChat,
+} from "../actions/AskFirst";
+import { ActionDecisionPanel } from "../actions/ActionDecisionPanel";
+import { ActionModeToggle, ActionReply, useActionDrafts } from "../actions/ActionReply";
+import { FloatingComposerSurface } from "../orchestrator/FloatingComposerSurface";
 import { EvidenceBlocks } from "../actions/EvidenceBlocks";
 import { SnoozeMenu } from "../actions/SnoozeMenu";
 import { StepWizard } from "../actions/StepWizard";
-import { ProjectMonogram, shortAge } from "../components/EchoBrand";
-import { isEditableOrModalActive } from "../echoKeys";
+import { useStepWizard } from "../actions/useStepWizard";
+import { shortAge } from "../components/EchoBrand";
+import {
+  isEditableOrModalActive,
+  isInteractiveEnterTarget,
+  shouldIgnoreEchoKey,
+} from "../echoKeys";
 import {
   Badge,
   Button,
   Checkbox,
+  ComposerSurface,
   Empty,
   EmptyDescription,
   EmptyHeader,
@@ -61,58 +77,112 @@ import {
   Spinner,
   cn,
   toastManager,
+  useT3Projects,
   useT3ThreadShells,
 } from "../t3";
+import { ORBIT_TONE_COLORS, ORBIT_TONE_INK_VARS, SEG_RANK, actionKindToTone } from "./orbitColors";
 import {
-  ORBIT_TONE_COLORS,
-  ORBIT_TONE_INK_VARS,
-  SEG_RANK,
-  actionKindToTone,
-} from "./orbitColors";
-import {
-  ORBIT_LOOSE_PROJECT_ID,
+  ORBIT_LOOSE_SPACE_ID,
   type OrbitActionTone,
   type OrbitGoalModel,
   type OrbitMetrics,
-  type OrbitProjectNodeId,
+  type OrbitSpaceNodeId,
   type OrbitRingTone,
   type OrbitWorldModel,
 } from "./orbitTypes";
 
-export interface OrbitActionSession {
-  readonly sideChat: ActionSideChatController;
-  readonly attachedNote: string | null;
-  readonly saveRule: boolean;
-  readonly onSaveRuleChange: (checked: boolean) => void;
-  readonly ruleText: string;
-  readonly onRuleTextChange: (text: string) => void;
-  readonly ruleError: boolean;
-  readonly onRuleErrorChange: (error: boolean) => void;
-  readonly focusRuleInput: () => void;
-  readonly scrollAskIntoView: () => void;
-  readonly validateRuleSelection: (
-    action: Action,
-  ) => { readonly ok: boolean; readonly text: string };
-  readonly resetAfterResolve: () => void;
-  readonly submitExplain: (action: Action) => void;
+function useOrbitActionSession(actionId: ActionId | null) {
+  const { activeMasterEnvironmentId } = useEcho();
+  const [attachedNote, setAttachedNote] = useState<string | null>(() => {
+    if (!actionId) return null;
+    const session = getActionSideChatSession(activeMasterEnvironmentId, actionId);
+    if (!session?.attachedId) return null;
+    return session.history.find((item) => item.id === session.attachedId)?.answer ?? null;
+  });
+  const [saveRule, setSaveRule] = useState(false);
+  const [ruleText, setRuleText] = useState("");
+  const [ruleError, setRuleError] = useState(false);
+
+  const sideChat = useActionSideChat({
+    actionId,
+    attachedNote,
+    onAttachNote: setAttachedNote,
+  });
+
+  const focusRuleInput = () => {
+    requestAnimationFrame(() => {
+      document.querySelector<HTMLInputElement>("[data-orbit-rule-input]")?.focus();
+    });
+  };
+
+  const scrollAskIntoView = () => {
+    requestAnimationFrame(() => {
+      document
+        .querySelector<HTMLElement>("[data-orbit-action-answer]")
+        ?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    });
+  };
+
+  const validateRuleSelection = (
+    targetAction: Action,
+  ): { readonly ok: boolean; readonly text: string } => {
+    if (actionDecision(targetAction) || !saveRule || targetAction.spaceId === null) {
+      return { ok: true, text: "" };
+    }
+    const resolvedRule =
+      ruleText.trim() || targetAction.recommendation?.suggestedRule?.trim() || "";
+    if (!resolvedRule) {
+      setRuleError(true);
+      focusRuleInput();
+      toastManager.add({
+        title: "Add a rule before answering",
+        description: 'Describe the rule to save, or uncheck "Do this yourself next time".',
+        type: "warning",
+      });
+      return { ok: false, text: "" };
+    }
+    setRuleError(false);
+    return { ok: true, text: resolvedRule };
+  };
+
+  const resetAfterResolve = () => {
+    setSaveRule(false);
+    setRuleText("");
+    setRuleError(false);
+    sideChat.clearAttached();
+  };
+
+  const submitExplain = (targetAction: Action) => {
+    scrollAskIntoView();
+    void sideChat.submitQuestion(explainActionQuestion(targetAction));
+  };
+
+  return {
+    sideChat,
+    attachedNote,
+    saveRule,
+    onSaveRuleChange: setSaveRule,
+    ruleText,
+    onRuleTextChange: setRuleText,
+    ruleError,
+    onRuleErrorChange: setRuleError,
+    focusRuleInput,
+    scrollAskIntoView,
+    validateRuleSelection,
+    resetAfterResolve,
+    submitExplain,
+  };
 }
 
 export interface OrbitActionStageProps {
   readonly action: Action | null;
   readonly world: OrbitWorldModel;
   readonly metrics: OrbitMetrics;
-  readonly actionAskMode: boolean;
-  readonly actionSession: OrbitActionSession;
-  readonly onAdvanceAction: (nextActionId: ActionId | null) => void;
-  readonly onOpenProject: (projectId: OrbitProjectNodeId) => void;
-  readonly onOpenGoal: (projectId: EchoProjectId, goalId: GoalId) => void;
+  readonly background: boolean;
+  readonly onOpenSpace: (spaceId: OrbitSpaceNodeId) => void;
+  readonly onOpenGoal: (spaceId: SpaceId, goalId: GoalId) => void;
   readonly onOpenThread: (environmentId: EnvironmentId, threadId: ThreadId) => void;
-  readonly onOpenInDashboard: (actionId: ActionId) => void;
-  readonly onAskAboutAction: (action: Action) => void;
 }
-
-const INTERACTIVE_ENTER_SELECTOR =
-  'button, a[href], [role="button"], [role="menuitem"], [role="checkbox"], [role="option"], [role="tab"]';
 
 function resolveToneColor(tone: OrbitRingTone | OrbitActionTone): string {
   return ORBIT_TONE_COLORS[tone];
@@ -158,23 +228,13 @@ function spineCheckStateLabel(tone: OrbitRingTone, met: boolean): string {
 /**
  * Full Action Stage inside Orbit (`/echo/orbit/actions/$actionId`).
  * Reuses Echo's real `<EvidenceBlocks />`, `<StepWizard />`, and live RPC mutations,
- * wrapped in Orbit's corner project ring, vertical check spine, and 2-column `#obStage` layout.
+ * wrapped in Orbit's corner space ring, vertical check spine, and 2-column `#obStage` layout.
  */
 export function OrbitActionStage(props: OrbitActionStageProps) {
   return (
     <OrbitActionStageContent
-      key={props.action?.id ?? "__empty__"}
-      action={props.action}
-      world={props.world}
-      metrics={props.metrics}
-      actionAskMode={props.actionAskMode}
-      actionSession={props.actionSession}
-      onAdvanceAction={props.onAdvanceAction}
-      onOpenProject={props.onOpenProject}
-      onOpenGoal={props.onOpenGoal}
-      onOpenThread={props.onOpenThread}
-      onOpenInDashboard={props.onOpenInDashboard}
-      onAskAboutAction={props.onAskAboutAction}
+      key={JSON.stringify([props.action?.id, props.action?.payloadDigest])}
+      {...props}
     />
   );
 }
@@ -183,25 +243,24 @@ function OrbitActionStageContent({
   action,
   world,
   metrics,
-  actionAskMode,
-  actionSession,
-  onAdvanceAction,
-  onOpenProject,
+  background,
+  onOpenSpace,
   onOpenGoal,
   onOpenThread,
-  onOpenInDashboard,
-  onAskAboutAction,
 }: OrbitActionStageProps) {
   const { state, mutate } = useEcho();
   const t3Threads = useT3ThreadShells();
+  const actionSession = useOrbitActionSession(action?.id ?? null);
+  const [asking, setAsking] = useState(false);
+  const drafts = useActionDrafts(action);
+  const queue = useActionQueue(action, "orbit", world.clusters);
+  const wizardRef = useRef<HTMLDivElement>(null);
 
   const recommendedOptionId = action ? resolveRecommendedOptionId(action) : null;
   const initialHighlightIdx = action
     ? Math.max(
         0,
-        recommendedOptionId
-          ? action.options.findIndex((o) => o.id === recommendedOptionId)
-          : 0,
+        recommendedOptionId ? action.options.findIndex((o) => o.id === recommendedOptionId) : 0,
       )
     : 0;
 
@@ -223,51 +282,58 @@ function OrbitActionStageContent({
     };
   }, []);
 
-  // Resolve project, goal, check, thread, and environment context
-  const projectNodeId: OrbitProjectNodeId = action?.echoProjectId ?? ORBIT_LOOSE_PROJECT_ID;
-  const project = action ? (world.projectsById.get(projectNodeId) ?? null) : null;
+  // Resolve space, goal, check, thread, and environment context
+  const spaceNodeId: OrbitSpaceNodeId = action?.spaceId ?? ORBIT_LOOSE_SPACE_ID;
+  const space = action ? (world.spacesById.get(spaceNodeId) ?? null) : null;
 
   const linkedCheck = action?.checkId ? (state.checks.get(action.checkId) ?? null) : null;
   const orbitGoal: OrbitGoalModel | null = (() => {
-    if (!action || !project) return null;
+    if (!action || !space) return null;
     if (linkedCheck) {
-      const byGoalId = project.goals.find((g) => g.id === linkedCheck.goalId);
+      const byGoalId = space.goals.find((g) => g.id === linkedCheck.goalId);
       if (byGoalId) return byGoalId;
     }
     if (action.checkId) {
-      const byCheck = project.goals.find((g) =>
-        g.checks.some((c) => c.id === action.checkId),
-      );
+      const byCheck = space.goals.find((g) => g.checks.some((c) => c.id === action.checkId));
       if (byCheck) return byCheck;
     }
     return null;
   })();
 
-  const threadShell =
-    action?.environmentId && action.threadId
-      ? (t3Threads.find(
-          (t) => t.environmentId === action.environmentId && t.id === action.threadId,
-        ) ?? null)
-      : null;
+  const environmentId = action?.environmentId;
+  const threadId = action?.threadId;
+  const openThread =
+    environmentId && threadId ? () => onOpenThread(environmentId, threadId) : undefined;
+  const threadShell = openThread
+    ? t3Threads.find((t) => t.environmentId === environmentId && t.id === threadId)
+    : undefined;
+  const project = useT3Projects().find(
+    (item) =>
+      item.environmentId === threadShell?.environmentId && item.id === threadShell?.projectId,
+  );
   const threadTitle =
-    threadShell?.title.trim() || (action?.threadId ? `Thread ${action.threadId.slice(0, 8)}` : null);
+    threadShell?.title.trim() || (threadId ? `Thread ${threadId.slice(0, 8)}` : null);
+  const environment = environmentId ? (state.environments.get(environmentId) ?? null) : null;
 
-  const environment = action?.environmentId
-    ? (state.environments.get(action.environmentId) ?? null)
-    : null;
-
-  const allOpenActions = world.openActions.map((item) => item.action);
   const isOpenAction = action !== null && action.status === "open";
+  const decision = actionDecision(action);
+  const canAsk = isOpenAction && !isThreadDecision(decision);
   const hasSteps = action !== null && action.steps.length > 0;
+  const showDecision = Boolean(decision || hasSteps);
   const hasOptions = action !== null && action.options.length > 0;
-  const canPickDirectOptions = isOpenAction && !hasSteps && hasOptions;
-  const canOpenThread = Boolean(action?.environmentId && action?.threadId);
+  const canPickDirectOptions = isOpenAction && !showDecision && hasOptions && !asking;
 
   const suggestedRuleText = action?.recommendation?.suggestedRule?.trim() ?? "";
 
-  const advanceToNext = (currentAction: Action) => {
-    const nextId = getNextActionAfterRemoval(allOpenActions, currentAction.id);
-    onAdvanceAction(nextId);
+  const focusReply = (ask: boolean) => {
+    if (ask && !canAsk) return;
+    wizard.cancelPick();
+    setAsking(ask);
+    if (ask) actionSession.scrollAskIntoView();
+    requestAnimationFrame(() => {
+      if (drafts.inputRef.current) drafts.inputRef.current.focus();
+      else wizardRef.current?.focus();
+    });
   };
 
   const resolveAction = async (
@@ -278,28 +344,42 @@ function OrbitActionStageContent({
       readonly note?: string;
     },
   ) => {
-    if (busy) return;
+    if (busy || !acceptsActionReply(targetAction, payload)) return;
     const ruleCheck = actionSession.validateRuleSelection(targetAction);
     if (!ruleCheck.ok) {
       setPickingOptionId(null);
       return;
     }
 
+    if (!queue.begin(targetAction)) return;
     setBusy(true);
     try {
       const resolution = {
         ...payload,
-        ...(actionSession.attachedNote ? { sideChatNote: actionSession.attachedNote } : {}),
+        ...(!decision && actionSession.attachedNote
+          ? { sideChatNote: actionSession.attachedNote }
+          : {}),
       };
       await mutate<Action>(ECHO_RPC_METHODS.actionsResolve, {
         actionId: targetAction.id,
         resolution,
         ...(ruleCheck.text ? { saveRuleText: ruleCheck.text } : {}),
       });
+      if (!queue.isCurrent()) return;
 
       actionSession.resetAfterResolve();
+      drafts.clearAnswer();
       setPickingOptionId(null);
 
+      if (decision) {
+        toastManager.add({
+          title: "Decision recorded",
+          description: targetAction.ask,
+          type: "success",
+        });
+        queue.advance();
+        return;
+      }
       const toastId = toastManager.add({
         title: "Action resolved",
         description: targetAction.ask,
@@ -313,7 +393,7 @@ function OrbitActionStageContent({
               sendUndoToThread: Boolean(targetAction.undo?.instruction),
             })
               .then(() => {
-                onAdvanceAction(targetAction.id);
+                queue.go(targetAction.id);
                 toastManager.add({ title: "Action reopened", description: targetAction.ask });
               })
               .catch((undoErr) => {
@@ -327,7 +407,7 @@ function OrbitActionStageContent({
         },
       });
 
-      advanceToNext(targetAction);
+      queue.advance();
     } catch (err) {
       setPickingOptionId(null);
       toastManager.add({
@@ -336,9 +416,18 @@ function OrbitActionStageContent({
         type: "error",
       });
     } finally {
+      queue.end();
       setBusy(false);
     }
   };
+
+  const wizard = useStepWizard(
+    action,
+    drafts,
+    !isOpenAction || !!decision || busy || background || asking,
+    (target, answers) => resolveAction(target, { answers }),
+  );
+  const showComposer = canAsk && (asking || (!decision && (!hasSteps || wizard.editor !== null)));
 
   const pickOptionWithBeat = (targetAction: Action, optionId: string) => {
     if (busy || pickingOptionId !== null) return;
@@ -357,12 +446,14 @@ function OrbitActionStageContent({
   const snoozeAction = async (targetAction: Action, preset: SnoozePreset) => {
     if (busy) return;
     const wasSnoozed = targetAction.status === "snoozed";
+    if (!queue.begin(targetAction)) return;
     setBusy(true);
     try {
       await mutate<Action>(ECHO_RPC_METHODS.actionsSnooze, {
         actionId: targetAction.id,
         snoozedUntil: preset.snoozedUntil,
       });
+      if (!queue.isCurrent()) return;
 
       const toastId = toastManager.add({
         title: wasSnoozed ? "Snooze time updated" : "Action snoozed",
@@ -375,7 +466,7 @@ function OrbitActionStageContent({
               actionId: targetAction.id,
             })
               .then(() => {
-                onAdvanceAction(targetAction.id);
+                queue.go(targetAction.id);
                 toastManager.add({
                   title: "Action back in inbox",
                   description: targetAction.ask,
@@ -393,7 +484,7 @@ function OrbitActionStageContent({
       });
 
       if (!wasSnoozed) {
-        advanceToNext(targetAction);
+        queue.advance();
       }
     } catch (err) {
       toastManager.add({
@@ -402,15 +493,18 @@ function OrbitActionStageContent({
         type: "error",
       });
     } finally {
+      queue.end();
       setBusy(false);
     }
   };
 
   const wakeAction = async (targetAction: Action) => {
     if (busy) return;
+    if (!queue.begin(targetAction)) return;
     setBusy(true);
     try {
       await mutate<Action>(ECHO_RPC_METHODS.actionsWake, { actionId: targetAction.id });
+      if (!queue.isCurrent()) return;
       toastManager.add({
         title: "Action back in inbox",
         description: targetAction.ask,
@@ -423,18 +517,21 @@ function OrbitActionStageContent({
         type: "error",
       });
     } finally {
+      queue.end();
       setBusy(false);
     }
   };
 
   const reopenAction = async (targetAction: Action) => {
     if (busy) return;
+    if (!queue.begin(targetAction)) return;
     setBusy(true);
     try {
       await mutate<Action>(ECHO_RPC_METHODS.actionsReopen, {
         actionId: targetAction.id,
         sendUndoToThread: false,
       });
+      if (!queue.isCurrent()) return;
       toastManager.add({
         title: "Action reopened",
         description: targetAction.ask,
@@ -447,15 +544,23 @@ function OrbitActionStageContent({
         type: "error",
       });
     } finally {
+      queue.end();
       setBusy(false);
     }
   };
 
   const dismissAction = async (targetAction: Action) => {
     if (busy) return;
+    if (!queue.begin(targetAction)) return;
     setBusy(true);
     try {
       await mutate<Action>(ECHO_RPC_METHODS.actionsDismiss, { actionId: targetAction.id });
+      if (!queue.isCurrent()) return;
+      if (!canReopenAction({ ...targetAction, status: "dismissed" })) {
+        toastManager.add({ title: "Action dismissed", description: targetAction.ask });
+        queue.advance();
+        return;
+      }
       const toastId = toastManager.add({
         title: "Action dismissed",
         description: targetAction.ask,
@@ -468,7 +573,7 @@ function OrbitActionStageContent({
               sendUndoToThread: false,
             })
               .then(() => {
-                onAdvanceAction(targetAction.id);
+                queue.go(targetAction.id);
                 toastManager.add({ title: "Action reopened", description: targetAction.ask });
               })
               .catch((undoErr) => {
@@ -481,7 +586,7 @@ function OrbitActionStageContent({
           },
         },
       });
-      advanceToNext(targetAction);
+      queue.advance();
     } catch (err) {
       toastManager.add({
         title: "Couldn't dismiss action",
@@ -489,6 +594,7 @@ function OrbitActionStageContent({
         type: "error",
       });
     } finally {
+      queue.end();
       setBusy(false);
     }
   };
@@ -516,7 +622,7 @@ function OrbitActionStageContent({
 
   // Scoped Action Stage keyboard shortcuts: 1-9, ArrowUp/Down, Enter, X, S, A, O
   const onKeyDown = useEffectEvent((event: KeyboardEvent) => {
-    if (event.defaultPrevented || event.isComposing) return;
+    if (shouldIgnoreEchoKey(event)) return;
     if (event.metaKey || event.ctrlKey || event.altKey) return;
 
     const currentAction = action;
@@ -539,6 +645,17 @@ function OrbitActionStageContent({
     }
 
     if (isEditableOrModalActive(event.target)) return;
+
+    if (isOpenAction && (key === "r" || key === "R" || key === "/")) {
+      event.preventDefault();
+      focusReply(key === "/" && asking);
+      return;
+    }
+    if (isOpenAction && asking && key === "Escape") {
+      event.preventDefault();
+      focusReply(false);
+      return;
+    }
 
     // 1-9: pick option i directly
     if (key.length === 1 && key >= "1" && key <= "9") {
@@ -565,7 +682,7 @@ function OrbitActionStageContent({
 
     // Enter: confirm highlighted / recommended / first option
     if (key === "Enter") {
-      if (event.target instanceof Element && event.target.closest(INTERACTIVE_ENTER_SELECTOR)) {
+      if (isInteractiveEnterTarget(event.target)) {
         return;
       }
       if (!canPickDirectOptions) return;
@@ -583,7 +700,7 @@ function OrbitActionStageContent({
 
     // X: explain action inline inside AskFirst
     if (key === "x" || key === "X") {
-      if (!isOpenAction) return;
+      if (!canAsk) return;
       event.preventDefault();
       actionSession.submitExplain(currentAction);
       return;
@@ -606,28 +723,28 @@ function OrbitActionStageContent({
 
     // A: focus ask/reply in Orbit composer
     if (key === "a" || key === "A") {
-      if (!isOpenAction) return;
+      if (!canAsk) return;
       event.preventDefault();
-      onAskAboutAction(currentAction);
+      focusReply(!asking);
       return;
     }
 
     // O: open thread
-    if (key === "o" || key === "O") {
-      if (!canOpenThread || !currentAction.environmentId || !currentAction.threadId) return;
+    if (openThread && (key === "o" || key === "O")) {
       event.preventDefault();
-      onOpenThread(currentAction.environmentId, currentAction.threadId);
+      openThread();
     }
   });
 
   useEffect(() => {
+    if (background) return;
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, []);
+  }, [background]);
 
   // Empty / Not Found state
   if (!action) {
-    const nextOpen = world.openActions[0] ?? null;
+    const nextOpen = queue.actions[0] ?? null;
     return (
       <section
         data-orbit-action-stage=""
@@ -644,12 +761,12 @@ function OrbitActionStageContent({
           </EmptyHeader>
           <div className="flex flex-wrap items-center justify-center gap-2">
             {nextOpen ? (
-              <Button size="sm" onClick={() => onAdvanceAction(nextOpen.id)}>
+              <Button size="sm" onClick={() => queue.go(nextOpen.id)}>
                 <span>Next open Action</span>
                 <ArrowRightIcon className="size-3.5" />
               </Button>
             ) : null}
-            <Button variant="outline" size="sm" onClick={() => onAdvanceAction(null)}>
+            <Button variant="outline" size="sm" onClick={queue.leave}>
               <span>Return to Overview</span>
             </Button>
           </div>
@@ -664,151 +781,155 @@ function OrbitActionStageContent({
   const actionToneInk = resolveToneInk(actionTone);
   const showSpine = !metrics.turn && metrics.W >= 1080;
   const resolvedAnswers = formatResolvedAnswers(action);
-  const nextAvailableOpen = world.openActions.find((item) => item.id !== action.id) ?? null;
 
   const recommendedOption = recommendedOptionId
     ? (action.options.find((o) => o.id === recommendedOptionId) ?? null)
     : null;
   const showStandaloneRationale =
-    Boolean(action.recommendation?.rationale) && !(canPickDirectOptions && recommendedOption !== null);
+    !decision &&
+    Boolean(action.recommendation?.rationale) &&
+    !(canPickDirectOptions && recommendedOption !== null);
 
   const sortedSpineChecks = orbitGoal
     ? [...orbitGoal.checks].sort((a, b) => SEG_RANK[a.tone] - SEG_RANK[b.tone])
     : [];
 
+  const openThreadButton = openThread ? (
+    <Button
+      variant="ghost-muted"
+      size="sm"
+      onClick={openThread}
+      className="w-full justify-start gap-2.5"
+    >
+      <ExternalLinkIcon className="size-3.5 shrink-0" />
+      <span className="flex-1 text-left">Open thread</span>
+      <Kbd variant="outline">O</Kbd>
+    </Button>
+  ) : null;
+
   return (
     <section
       data-orbit-action-stage=""
       data-action-id={action.id}
+      data-answering={isOpenAction || undefined}
+      data-stacked={metrics.turn || metrics.W < 720 || undefined}
       className="ob-stage-wrap"
     >
-      {/* Top-left Vertical Check Spine (or Project Card when unattached to a Goal) */}
+      {/* Top-left Vertical Check Spine (or Space Card when unattached to a Goal) */}
       {showSpine ? (
-        <aside className="ob-spine" aria-label={orbitGoal ? "Goal checks" : "Project context"}>
-            {orbitGoal ? (
-              <>
-                <Button
-                  variant="ghost"
-                  size="multiline"
-                  onClick={() => onOpenGoal(orbitGoal.echoProjectId, orbitGoal.id)}
-                  className="w-full flex-col items-start justify-start gap-1 rounded-xl px-2 py-2 text-left"
-                >
-                  <span className="text-xs font-medium text-muted-foreground">Goal</span>
-                  <span
-                    className="font-semibold tracking-[-0.014em] text-balance text-foreground"
-                    style={{ fontSize: `calc(var(--u, 10px) * 2.05)`, lineHeight: 1.2 }}
-                  >
-                    {orbitGoal.title}
-                  </span>
-                  <span className="text-xs font-normal text-muted-foreground tabular-nums">
-                    {orbitGoal.metCount} of {orbitGoal.totalCount} checks
-                  </span>
-                </Button>
-
-                <ul>
-                  {sortedSpineChecks.map((chk, idx) => {
-                    const isNow = action.checkId !== null && chk.id === action.checkId;
-                    const prevMet = idx > 0 && Boolean(sortedSpineChecks[idx - 1]?.met);
-                    const nextMet =
-                      idx < sortedSpineChecks.length - 1 &&
-                      Boolean(sortedSpineChecks[idx + 1]?.met);
-                    const barStyle: CSSProperties = {
-                      ...(isNow ? { background: actionToneColor } : {}),
-                      ...(chk.met && prevMet
-                        ? { top: 0, borderTopLeftRadius: 0, borderTopRightRadius: 0 }
-                        : {}),
-                      ...(chk.met && nextMet
-                        ? { bottom: 0, borderBottomLeftRadius: 0, borderBottomRightRadius: 0 }
-                        : {}),
-                    };
-                    const targetActionId =
-                      chk.actionId && chk.actionId !== action.id ? chk.actionId : null;
-
-                    return (
-                      <li key={chk.id} className={cn(`s-${chk.tone}`, isNow && "now")}>
-                        <i style={barStyle} />
-                        <button
-                          type="button"
-                          onClick={() => {
-                            if (targetActionId) {
-                              onAdvanceAction(targetActionId);
-                            } else {
-                              onOpenGoal(orbitGoal.echoProjectId, orbitGoal.id);
-                            }
-                          }}
-                          className="flex w-full cursor-pointer flex-col gap-0.5 rounded-lg px-2 py-1 -mx-2 -my-1 text-left transition-colors hover:bg-[var(--ob-hover)]"
-                        >
-                          <span
-                            className={cn(
-                              "line-clamp-2",
-                              isNow
-                                ? "font-semibold text-foreground"
-                                : chk.met
-                                  ? "text-muted-foreground"
-                                  : "text-foreground/85",
-                            )}
-                          >
-                            {chk.text}
-                          </span>
-                          <small
-                            className={cn("text-xs", isNow && "font-medium")}
-                            style={
-                              isNow
-                                ? { color: actionToneInk }
-                                : chk.tone === "you"
-                                  ? { color: resolveToneInk("you") }
-                                  : chk.tone === "bad"
-                                    ? { color: resolveToneInk("bad") }
-                                    : undefined
-                            }
-                          >
-                            {isNow
-                              ? actionKindLabel(action.kind)
-                              : spineCheckStateLabel(chk.tone, chk.met)}
-                          </small>
-                        </button>
-                      </li>
-                    );
-                  })}
-                </ul>
-              </>
-            ) : project ? (
+        <aside className="ob-spine" aria-label={orbitGoal ? "Goal checks" : "Space context"}>
+          {orbitGoal ? (
+            <>
               <Button
                 variant="ghost"
                 size="multiline"
-                onClick={() => onOpenProject(project.id)}
+                onClick={() => onOpenGoal(orbitGoal.spaceId, orbitGoal.id)}
                 className="w-full flex-col items-start justify-start gap-1 rounded-xl px-2 py-2 text-left"
               >
-                <span className="text-xs font-medium text-muted-foreground">Project</span>
+                <span className="text-xs font-medium text-muted-foreground">Goal</span>
                 <span
                   className="font-semibold tracking-[-0.014em] text-balance text-foreground"
                   style={{ fontSize: `calc(var(--u, 10px) * 2.05)`, lineHeight: 1.2 }}
                 >
-                  {project.name}
+                  {orbitGoal.title}
                 </span>
-                <span className="text-xs font-normal text-muted-foreground">
-                  {project.statusLine}
+                <span className="text-xs font-normal text-muted-foreground tabular-nums">
+                  {orbitGoal.metCount} of {orbitGoal.totalCount} checks
                 </span>
               </Button>
-            ) : null}
-          </aside>
+
+              <ul>
+                {sortedSpineChecks.map((chk, idx) => {
+                  const isNow = action.checkId !== null && chk.id === action.checkId;
+                  const prevMet = idx > 0 && Boolean(sortedSpineChecks[idx - 1]?.met);
+                  const nextMet =
+                    idx < sortedSpineChecks.length - 1 && Boolean(sortedSpineChecks[idx + 1]?.met);
+                  const barStyle: CSSProperties = {
+                    ...(isNow ? { background: actionToneColor } : {}),
+                    ...(chk.met && prevMet
+                      ? { top: 0, borderTopLeftRadius: 0, borderTopRightRadius: 0 }
+                      : {}),
+                    ...(chk.met && nextMet
+                      ? { bottom: 0, borderBottomLeftRadius: 0, borderBottomRightRadius: 0 }
+                      : {}),
+                  };
+                  const targetActionId =
+                    chk.actionId && chk.actionId !== action.id ? chk.actionId : null;
+
+                  return (
+                    <li key={chk.id} className={cn(`s-${chk.tone}`, isNow && "now")}>
+                      <i style={barStyle} />
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (targetActionId) {
+                            queue.go(targetActionId);
+                          } else {
+                            onOpenGoal(orbitGoal.spaceId, orbitGoal.id);
+                          }
+                        }}
+                        className="flex w-full cursor-pointer flex-col gap-0.5 rounded-lg px-2 py-1 -mx-2 -my-1 text-left transition-colors hover:bg-[var(--ob-hover)]"
+                      >
+                        <span
+                          className={cn(
+                            "line-clamp-2",
+                            isNow
+                              ? "font-semibold text-foreground"
+                              : chk.met
+                                ? "text-muted-foreground"
+                                : "text-foreground/85",
+                          )}
+                        >
+                          {chk.text}
+                        </span>
+                        <small
+                          className={cn("text-xs", isNow && "font-medium")}
+                          style={
+                            isNow
+                              ? { color: actionToneInk }
+                              : chk.tone === "you"
+                                ? { color: resolveToneInk("you") }
+                                : chk.tone === "bad"
+                                  ? { color: resolveToneInk("bad") }
+                                  : undefined
+                          }
+                        >
+                          {isNow
+                            ? actionKindLabel(action.kind)
+                            : spineCheckStateLabel(chk.tone, chk.met)}
+                        </small>
+                      </button>
+                    </li>
+                  );
+                })}
+              </ul>
+            </>
+          ) : space ? (
+            <Button
+              variant="ghost"
+              size="multiline"
+              onClick={() => onOpenSpace(space.id)}
+              className="w-full flex-col items-start justify-start gap-1 rounded-xl px-2 py-2 text-left"
+            >
+              <span className="text-xs font-medium text-muted-foreground">Space</span>
+              <span
+                className="font-semibold tracking-[-0.014em] text-balance text-foreground"
+                style={{ fontSize: `calc(var(--u, 10px) * 2.05)`, lineHeight: 1.2 }}
+              >
+                {space.name}
+              </span>
+              <span className="text-xs font-normal text-muted-foreground">{space.statusLine}</span>
+            </Button>
+          ) : null}
+        </aside>
       ) : null}
 
-      {/* 2-Column #obStage */}
-      <div
-        id="obStage"
-        className="ob-stage"
-        style={
-          !metrics.turn && !showSpine
-            ? { left: "0", paddingLeft: `calc(var(--u, 10px) * 6)` }
-            : undefined
-        }
-      >
+      <div id="obStage" className="ob-stage">
         {/* Left Scrollable Column: Meta Strip, Ask Title, Summary, Real EvidenceBlocks */}
         <div className="ob-stage-left">
           <div className="mx-auto w-full max-w-[780px] space-y-5">
             <header className="ob-stage-hd space-y-3">
-              {/* Kind Badge + Project / Goal / Thread Meta Strip */}
+              {/* Kind Badge + Space / Goal / Thread Meta Strip */}
               <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1.5 text-xs text-muted-foreground">
                 <Badge variant={actionKindBadgeVariant(action.kind)}>
                   <ActionKindGlyph kind={action.kind} className="size-3" />
@@ -838,22 +959,22 @@ function OrbitActionStageContent({
                   </Badge>
                 ) : null}
 
-                {project ? (
+                {space ? (
                   <button
                     type="button"
-                    onClick={() => onOpenProject(project.id)}
+                    onClick={() => onOpenSpace(space.id)}
                     className="inline-flex items-center gap-1.5 rounded-md text-xs text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
                     style={{ padding: "2px 6px" }}
                   >
-                    <ProjectMonogram name={project.name} color={project.color} size="xs" />
-                    <span className="max-w-[160px] truncate font-medium">{project.name}</span>
+                    {space.record && <SpaceIcon space={space.record} size={16} />}
+                    <span className="max-w-[160px] truncate font-medium">{space.name}</span>
                   </button>
                 ) : null}
 
                 {orbitGoal ? (
                   <button
                     type="button"
-                    onClick={() => onOpenGoal(orbitGoal.echoProjectId, orbitGoal.id)}
+                    onClick={() => onOpenGoal(orbitGoal.spaceId, orbitGoal.id)}
                     className="inline-flex items-center gap-1 rounded-md text-xs text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
                     style={{ padding: "2px 6px" }}
                   >
@@ -862,10 +983,11 @@ function OrbitActionStageContent({
                   </button>
                 ) : null}
 
-                {canOpenThread && threadTitle && action.environmentId && action.threadId ? (
+                {project ? <span className="max-w-40 truncate">{project.title}</span> : null}
+                {openThread && threadTitle ? (
                   <button
                     type="button"
-                    onClick={() => onOpenThread(action.environmentId!, action.threadId!)}
+                    onClick={openThread}
                     className="inline-flex items-center gap-1 rounded-md text-xs text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
                     style={{ padding: "2px 6px" }}
                   >
@@ -902,6 +1024,8 @@ function OrbitActionStageContent({
               {/* Bold Ask Title */}
               <h1 className="font-semibold text-balance text-foreground">{action.ask}</h1>
 
+              <ActionContinuation action={action} queue={queue} drafts={drafts} busy={busy} />
+
               {/* Summary Paragraph */}
               {action.summary ? (
                 <p
@@ -910,7 +1034,11 @@ function OrbitActionStageContent({
                 >
                   {action.summary}
                 </p>
-              ) : null}
+              ) : (
+                <p className="text-sm text-muted-foreground">No additional context was supplied.</p>
+              )}
+
+              <ActionImpact action={action} />
 
               {/* Standalone Echo Recommendation Rationale */}
               {showStandaloneRationale && action.recommendation ? (
@@ -924,14 +1052,7 @@ function OrbitActionStageContent({
             {/* Real Verified EvidenceBlocks */}
             {action.evidence.length > 0 ? (
               <div className="pt-1">
-                <EvidenceBlocks
-                  blocks={action.evidence}
-                  onOpenThread={
-                    canOpenThread && action.environmentId && action.threadId
-                      ? () => onOpenThread(action.environmentId!, action.threadId!)
-                      : undefined
-                  }
-                />
+                <EvidenceBlocks blocks={action.evidence} onOpenThread={openThread} />
               </div>
             ) : null}
 
@@ -939,9 +1060,10 @@ function OrbitActionStageContent({
             <div data-orbit-action-answer="">
               <AskFirst
                 sideChat={actionSession.sideChat}
-                highlighted={actionAskMode}
-                readOnly={!isOpenAction}
-                scrollMarginBottom={132}
+                highlighted={asking}
+                readOnly={!canAsk}
+                canAttach={!decision}
+                scrollMarginBottom={isOpenAction ? 12 : 132}
               />
             </div>
           </div>
@@ -951,24 +1073,36 @@ function OrbitActionStageContent({
         <div className="ob-stage-right">
           {isOpenAction ? (
             <>
-              {hasSteps ? (
-                <StepWizard
-                  key={action.id}
-                  variant="orbit"
-                  steps={action.steps}
-                  environmentId={action.environmentId}
-                  threadId={action.threadId}
-                  disabled={busy}
-                  onSubmit={async (answers) => {
-                    await resolveAction(action, { answers });
-                  }}
-                />
-              ) : hasOptions ? (
+              {decision ? (
                 <div
-                  role="group"
-                  aria-label="Choices"
-                  className="flex flex-col gap-2.5"
+                  ref={wizardRef}
+                  tabIndex={-1}
+                  className="rounded-xl focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
                 >
+                  <ActionDecisionPanel
+                    action={action}
+                    disabled={busy || background || asking}
+                    onChoose={(optionId) => void resolveAction(action, { optionId })}
+                    onOpenThread={() => openThread?.()}
+                  />
+                </div>
+              ) : hasSteps ? (
+                <div
+                  ref={wizardRef}
+                  role="group"
+                  aria-label="Answer questions"
+                  tabIndex={-1}
+                  className="rounded-xl focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+                >
+                  <StepWizard
+                    wizard={wizard}
+                    variant="orbit"
+                    environmentId={action.environmentId}
+                    threadId={action.threadId}
+                  />
+                </div>
+              ) : hasOptions ? (
+                <div role="group" aria-label="Choices" className="flex flex-col gap-2.5">
                   {action.options.map((opt, idx) => {
                     const isRecommended = opt.id === recommendedOptionId;
                     const isSelected = highlightedIdx === idx;
@@ -1056,7 +1190,7 @@ function OrbitActionStageContent({
               )}
 
               {/* Rule checkbox ("Do this yourself next time") + optional editable rule input */}
-              {action.echoProjectId !== null ? (
+              {!decision && action.spaceId !== null ? (
                 <div className="space-y-2 rounded-xl border border-border/70 bg-muted/35 p-3">
                   <label className="flex cursor-pointer items-start gap-2.5 text-xs text-muted-foreground transition-colors hover:text-foreground">
                     <Checkbox
@@ -1111,19 +1245,20 @@ function OrbitActionStageContent({
                 </div>
               ) : null}
 
-              {/* Footer Controls: Explain (X), Snooze (E), Dismiss, Open thread (O), Open in dashboard (V) */}
               <div className="ob-tools flex flex-col gap-0.5 border-t border-border/80 pt-2">
-                <Button
-                  variant="ghost-muted"
-                  size="sm"
-                  disabled={busy || actionSession.sideChat.loading}
-                  onClick={() => actionSession.submitExplain(action)}
-                  className="w-full justify-start gap-2.5"
-                >
-                  <SparklesIcon className="size-3.5 shrink-0" />
-                  <span className="flex-1 text-left">Explain</span>
-                  <Kbd variant="outline">X</Kbd>
-                </Button>
+                {canAsk && (
+                  <Button
+                    variant="ghost-muted"
+                    size="sm"
+                    disabled={busy || actionSession.sideChat.loading}
+                    onClick={() => actionSession.submitExplain(action)}
+                    className="w-full justify-start gap-2.5"
+                  >
+                    <SparklesIcon className="size-3.5 shrink-0" />
+                    <span className="flex-1 text-left">Explain</span>
+                    <Kbd variant="outline">X</Kbd>
+                  </Button>
+                )}
 
                 <SnoozeMenu
                   open={snoozeOpen}
@@ -1156,29 +1291,7 @@ function OrbitActionStageContent({
                   <span className="flex-1 text-left">Dismiss</span>
                 </Button>
 
-                {canOpenThread && action.environmentId && action.threadId ? (
-                  <Button
-                    variant="ghost-muted"
-                    size="sm"
-                    onClick={() => onOpenThread(action.environmentId!, action.threadId!)}
-                    className="w-full justify-start gap-2.5"
-                  >
-                    <ExternalLinkIcon className="size-3.5 shrink-0" />
-                    <span className="flex-1 text-left">Open thread</span>
-                    <Kbd variant="outline">O</Kbd>
-                  </Button>
-                ) : null}
-
-                <Button
-                  variant="ghost-muted"
-                  size="sm"
-                  onClick={() => onOpenInDashboard(action.id)}
-                  className="w-full justify-start gap-2.5"
-                >
-                  <LayoutDashboardIcon className="size-3.5 shrink-0" />
-                  <span className="flex-1 text-left">Open in dashboard</span>
-                  <Kbd variant="outline">V</Kbd>
-                </Button>
+                {openThreadButton}
               </div>
             </>
           ) : (
@@ -1223,7 +1336,9 @@ function OrbitActionStageContent({
                         : action.status === "resolved"
                           ? (action.resolution?.rationale ??
                             "This Action has already been answered.")
-                          : "This Action is no longer active. Reopen it if it still needs your call."}
+                          : action.status === "dismissed"
+                            ? "This Action was dismissed without sending an answer."
+                            : "This Action is no longer active."}
                     </p>
                   </div>
                 </div>
@@ -1279,7 +1394,7 @@ function OrbitActionStageContent({
                         onSelectPreset={(preset) => void snoozeAction(action, preset)}
                       />
                     </>
-                  ) : (
+                  ) : action.status !== "expired" && canReopenAction(action) ? (
                     <Button
                       variant="outline"
                       size="sm"
@@ -1289,54 +1404,71 @@ function OrbitActionStageContent({
                       <RotateCcwIcon className="size-3.5" />
                       <span>Reopen</span>
                     </Button>
-                  )}
-
-                  {nextAvailableOpen ? (
-                    <Button
-                      variant="outline"
-                      size="sm"
-                      onClick={() => onAdvanceAction(nextAvailableOpen.id)}
-                    >
-                      <span>Next open Action</span>
-                      <ArrowRightIcon className="size-3.5" />
-                    </Button>
                   ) : null}
-
-                  <Button variant="ghost-muted" size="sm" onClick={() => onAdvanceAction(null)}>
-                    <span>Return to Overview</span>
-                  </Button>
                 </div>
               </div>
 
-              <div className="ob-tools flex flex-col gap-0.5 border-t border-border/80 pt-2">
-                {canOpenThread && action.environmentId && action.threadId ? (
-                  <Button
-                    variant="ghost-muted"
-                    size="sm"
-                    onClick={() => onOpenThread(action.environmentId!, action.threadId!)}
-                    className="w-full justify-start gap-2.5"
-                  >
-                    <ExternalLinkIcon className="size-3.5 shrink-0" />
-                    <span className="flex-1 text-left">Open thread</span>
-                    <Kbd variant="outline">O</Kbd>
-                  </Button>
-                ) : null}
-
-                <Button
-                  variant="ghost-muted"
-                  size="sm"
-                  onClick={() => onOpenInDashboard(action.id)}
-                  className="w-full justify-start gap-2.5"
-                >
-                  <LayoutDashboardIcon className="size-3.5 shrink-0" />
-                  <span className="flex-1 text-left">Open in dashboard</span>
-                  <Kbd variant="outline">V</Kbd>
-                </Button>
-              </div>
+              {openThreadButton ? (
+                <div className="ob-tools border-t border-border/80 pt-2">{openThreadButton}</div>
+              ) : null}
             </div>
           )}
         </div>
       </div>
+      {canAsk && (
+        <footer className="ob-action-footer" data-orbit-voice="">
+          <FloatingComposerSurface expanded={showComposer} orbit>
+            {!showComposer ? (
+              <div className="flex min-h-11 items-center gap-1.5 p-1.5 ps-4">
+                <button
+                  type="button"
+                  className="flex min-w-0 flex-1 cursor-pointer items-center gap-2 text-sm text-muted-foreground hover:text-foreground"
+                  onClick={() => focusReply(false)}
+                >
+                  <ListChecksIcon aria-hidden="true" className="size-4 shrink-0" />
+                  <span className="truncate">
+                    {decision ? "Review choices" : "Answer questions"}
+                  </span>
+                  <Kbd className="max-sm:hidden">R</Kbd>
+                </button>
+                {actionSession.attachedNote && (
+                  <Button
+                    size="icon-sm"
+                    variant="ghost"
+                    aria-label="Remove attached side-chat note"
+                    title={actionSession.attachedNote}
+                    onClick={actionSession.sideChat.clearAttached}
+                  >
+                    <PaperclipIcon className="size-4 text-primary" />
+                  </Button>
+                )}
+                <ActionModeToggle
+                  asking={false}
+                  onToggle={() => focusReply(true)}
+                  disabled={busy}
+                />
+              </div>
+            ) : (
+              <ComposerSurface.Shell>
+                <ComposerSurface.Host>
+                  <ActionReply
+                    action={action}
+                    editor={wizard.editor}
+                    drafts={drafts}
+                    asking={asking}
+                    onToggle={() => focusReply(!asking)}
+                    sideChat={actionSession.sideChat}
+                    attachedNote={actionSession.attachedNote}
+                    busy={busy || pickingOptionId !== null || background}
+                    onAnswer={(note) => resolveAction(action, { note })}
+                    orbit
+                  />
+                </ComposerSurface.Host>
+              </ComposerSurface.Shell>
+            )}
+          </FloatingComposerSurface>
+        </footer>
+      )}
     </section>
   );
 }

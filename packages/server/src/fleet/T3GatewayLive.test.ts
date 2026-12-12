@@ -1,3 +1,5 @@
+// oxlint-disable effecttsgo/node-builtin-import -- The fixture hosts a real HTTP and WebSocket endpoint with a native upgrade handshake.
+import { nowIso } from "../time.ts";
 import * as Crypto from "node:crypto";
 import * as Http from "node:http";
 import type { AddressInfo, Socket } from "node:net";
@@ -16,9 +18,58 @@ import {
 import type { EnvironmentId, ProjectId, RunId, ThreadId } from "@echo/contracts";
 import { ChangeFeed } from "../api/ChangeFeed.ts";
 import type { EchoHost } from "../host/EchoHost.ts";
-import { EchoDatabase } from "../persistence/EchoDatabase.ts";
-import { EchoStore } from "../persistence/EchoStore.ts";
-import { T3GatewayLive } from "./T3GatewayLive.ts";
+import { OrchestrationDatabase } from "../persistence/OrchestrationDatabase.ts";
+import { OrchestrationStore } from "../persistence/OrchestrationStore.ts";
+import { extractPendingRequestDetail, resolveRequestResponse, T3GatewayLive } from "./T3GatewayLive.ts";
+
+it("routes unsupported forms to T3 and never mirrors private questions or initial answers", () => {
+  const summary = { id: "request", kind: "user_input" };
+  const item = {
+    type: "user_input_request",
+    requestId: summary.id,
+    questions: [{
+      id: "target", header: "Target", question: "Select regions", initialAnswer: "Sensitive",
+      options: [{ label: "West", description: "Western region" }],
+    }],
+  };
+  const request = extractPendingRequestDetail("Worker", true, { ...summary, userOnly: true }, { turnItems: [item] });
+  expect(request).toMatchObject({ userOnly: true, source: "t3_workflow", detail: "" });
+  expect(request.steps).toBeUndefined();
+  const duplicate = extractPendingRequestDetail("Worker", false, summary, {
+    turnItems: [{ ...item, questions: [...item.questions, ...item.questions] }],
+  });
+  expect(duplicate).toMatchObject({ userOnly: true, nativeOnly: true });
+  for (const extra of [{ multiSelect: true }, { required: false }, { minSelections: 2 }]) {
+    const form = extractPendingRequestDetail("Worker", true, summary, {
+      turnItems: [{ ...item, questions: [{ ...item.questions[0], ...extra }] }],
+    });
+    expect(form).toMatchObject({ userOnly: true, nativeOnly: true, source: "t3_workflow" });
+    expect(form.steps).toBeUndefined();
+  }
+});
+
+it("preserves explicit provider values without another read and never fans out plain text", async () => {
+  const effect = {
+    kind: "answer_request",
+    environmentId: "env_master" as EnvironmentId,
+    threadId: "worker" as ThreadId,
+    requestId: "input",
+    source: "t3_request",
+  } as const;
+  const answers = { ["__proto__"]: "  as-is  ", name: "West" };
+  const response = await resolveRequestResponse({ ...effect, answers }, async () => {
+    throw new Error("No projection lookup is needed for explicit answers");
+  });
+  expect(response).toEqual({ answers });
+  const question = { header: "Region", question: "Which region?", options: [] };
+  await expect(resolveRequestResponse({ ...effect, text: "West" }, async () => ({
+    turnItems: [{
+      type: "user_input_request",
+      requestId: effect.requestId,
+      questions: [{ ...question, id: "one" }, { ...question, id: "two" }],
+    }],
+  }))).rejects.toThrow(/worker thread/);
+});
 
 interface RecordedRequest {
   readonly method: string;
@@ -150,8 +201,8 @@ async function startMockT3Server(
   return { baseUrl: `http://127.0.0.1:${port}`, requests };
 }
 
-describe("T3GatewayLive against real T3 Code v0.1.14 HTTP endpoints", () => {
-  it("calls exact T3 v0.1.14 endpoints for pairing exchange, pairing token, revoke, shell snapshot, and bounded thread digest", async () => {
+describe("T3GatewayLive against real T3 Code HTTP endpoints", () => {
+  it("calls exact T3 endpoints for pairing exchange, pairing token, revoke, shell snapshot, and bounded thread digest", async () => {
     let clientRevokeReturns = true;
 
     const { baseUrl, requests } = await startMockT3Server((req, res) => {
@@ -316,9 +367,9 @@ describe("T3GatewayLive against real T3 Code v0.1.14 HTTP endpoints", () => {
       res.end(JSON.stringify({ error: `Unexpected route ${req.method} ${req.url}` }));
     });
 
-    const db = new EchoDatabase(":memory:");
+    const db = new OrchestrationDatabase(":memory:");
     const feed = new ChangeFeed();
-    const store = new EchoStore(db, feed);
+    const store = new OrchestrationStore(db, feed);
     const secrets = new Map<string, string>();
     const masterWakeCalls: Array<unknown> = [];
 
@@ -366,7 +417,7 @@ describe("T3GatewayLive against real T3 Code v0.1.14 HTTP endpoints", () => {
       t3Version: redeemed.t3Version,
       capabilities: [...redeemed.capabilities],
       versionWarning: null,
-      lastSeenAt: new Date().toISOString() as any,
+      lastSeenAt: nowIso(),
     });
 
     // 2. createScopedPairingCredential -> POST /api/auth/pairing-token
@@ -420,7 +471,7 @@ describe("T3GatewayLive against real T3 Code v0.1.14 HTTP endpoints", () => {
     const wake = await gateway.sendMasterOrchestratorWake({
       orchestratorThreadId: null,
       workspacePath: "/tmp/orch",
-      title: "Echo Home Orchestrator",
+      title: "Echo Orchestrator",
       provider: "claudeAgent",
       model: "claude-sonnet-4-6",
       prompt: "Summarize fleet status",
@@ -513,9 +564,9 @@ describe("T3GatewayLive against real T3 Code v0.1.14 HTTP endpoints", () => {
       },
     );
 
-    const db = new EchoDatabase(":memory:");
+    const db = new OrchestrationDatabase(":memory:");
     const feed = new ChangeFeed();
-    const store = new EchoStore(db, feed);
+    const store = new OrchestrationStore(db, feed);
     const secrets = new Map<string, string>([["worker_ws_sec", "worker_ws_tok"]]);
 
     const host: EchoHost = {
@@ -546,7 +597,7 @@ describe("T3GatewayLive against real T3 Code v0.1.14 HTTP endpoints", () => {
       t3Version: "0.1.14",
       capabilities: ["threads"],
       versionWarning: null,
-      lastSeenAt: new Date().toISOString() as any,
+      lastSeenAt: nowIso(),
     });
 
     const gateway = new T3GatewayLive(host, store);
@@ -645,34 +696,34 @@ describe("T3GatewayLive against real T3 Code v0.1.14 HTTP endpoints", () => {
           );
           return;
         }
-        if (req.method === "GET" && req.url === "/api/server/config") {
-          res.end(
-            JSON.stringify({
-              providers: [
-                {
-                  instanceId: "claudeAgent",
-                  driver: "claudeAgent",
-                  enabled: true,
-                  status: "error",
-                  models: [{ slug: "claude-sonnet-4-6" }],
-                },
-                {
-                  instanceId: "codex",
-                  driver: "codex",
-                  enabled: true,
-                  status: "ready",
-                  models: [{ slug: "gpt-5.4" }],
-                },
-              ],
-            }),
-          );
-          return;
-        }
         res.statusCode = 404;
         res.end(JSON.stringify({ error: `Unexpected ${req.method} ${req.url}` }));
       },
       (tag, payload) => {
         wsCalls.push({ tag, payload });
+        if (tag === WS_METHODS.serverGetConfig) {
+          return {
+            settings: {
+              projectSettingsFolded: true,
+              projectSettingsOverrides: {
+                proj_r2: { defaultModelSelection: { instanceId: "codex", model: "gpt-5.4-mini" } },
+              },
+            },
+            providers: [{
+              instanceId: "codex",
+              driver: "codex",
+              enabled: true,
+              installed: true,
+              version: null,
+              status: "ready",
+              auth: { status: "authenticated" },
+              checkedAt: nowIso(),
+              models: ["gpt-5.4", "gpt-5.4-mini"].map((slug) => ({
+                slug, name: slug, isCustom: false, capabilities: null,
+              })),
+            }],
+          };
+        }
         if (tag === ORCHESTRATION_V2_WS_METHODS.launchThread) {
           return { threadId: "thr_launched_remote" };
         }
@@ -695,9 +746,9 @@ describe("T3GatewayLive against real T3 Code v0.1.14 HTTP endpoints", () => {
       },
     );
 
-    const db = new EchoDatabase(":memory:");
+    const db = new OrchestrationDatabase(":memory:");
     const feed = new ChangeFeed();
-    const store = new EchoStore(db, feed);
+    const store = new OrchestrationStore(db, feed);
     const secrets = new Map<string, string>([["w2_sec", "w2_tok"]]);
     const host: EchoHost = {
       echoHome: "/tmp/echo-gw-w2",
@@ -726,7 +777,7 @@ describe("T3GatewayLive against real T3 Code v0.1.14 HTTP endpoints", () => {
       t3Version: "0.1.14",
       capabilities: ["threads"],
       versionWarning: null,
-      lastSeenAt: new Date().toISOString() as any,
+      lastSeenAt: nowIso(),
     });
 
     const gateway = new T3GatewayLive(host, store);
@@ -745,13 +796,14 @@ describe("T3GatewayLive against real T3 Code v0.1.14 HTTP endpoints", () => {
     );
     expect(wsCalls[0]?.payload.answers).toEqual({ q_db: "postgres", q_cache: "redis" });
 
-    // 2. launch_thread forwards runtimeMode, provider/model, and useWorktree
+    // 2. The launch keeps the authorized native group alongside provider and workspace choices.
     await gateway.executeEffect(
       {
         kind: "launch_thread",
         environmentId: workerEnvId,
         projectId: "proj_r2" as ProjectId,
         prompt: "Build feature",
+        group: { id: "feature", name: "Feature" },
         purpose: "work",
         runtimeMode: "approval-required",
         provider: "codex",
@@ -763,8 +815,38 @@ describe("T3GatewayLive against real T3 Code v0.1.14 HTTP endpoints", () => {
     );
     const launchCall = wsCalls.find((c) => c.tag === ORCHESTRATION_V2_WS_METHODS.launchThread);
     expect(launchCall?.payload.runtimeMode).toBe("approval-required");
+    expect(launchCall?.payload.group).toEqual({ id: "feature", name: "Feature" });
     expect(launchCall?.payload.modelSelection).toEqual({ instanceId: "codex", model: "gpt-5.4" });
     expect(launchCall?.payload.workspaceStrategy).toEqual({ type: "worktree", baseRef: "main" });
+
+    await gateway.executeEffect(
+      {
+        kind: "launch_thread",
+        environmentId: workerEnvId,
+        projectId: "proj_r2" as ProjectId,
+        prompt: "Review feature",
+        purpose: "review",
+      },
+      "cmd_launch_inherited",
+    );
+    expect(wsCalls.filter((call) => call.tag === ORCHESTRATION_V2_WS_METHODS.launchThread)
+      .at(-1)?.payload.modelSelection).toEqual({ instanceId: "codex", model: "gpt-5.4-mini" });
+
+    await gateway.executeEffect({
+      kind: "settle_thread",
+      environmentId: workerEnvId,
+      threadId: "thr_wt" as ThreadId,
+      expectedLatestRunId: "run_1" as RunId,
+    }, "cmd_settle");
+    expect(wsCalls.at(-1)).toEqual({
+      tag: ORCHESTRATION_V2_WS_METHODS.dispatchCommand,
+      payload: {
+        type: "thread.settle",
+        commandId: "cmd_settle",
+        threadId: "thr_wt",
+        expectedLatestRunId: "run_1",
+      },
+    });
 
     // 3. publish_branch & open_pr use thread's worktreePath, NOT project.workspaceRoot
     await gateway.executeEffect(

@@ -2,16 +2,19 @@
  * Sole adapter module importing upstream T3 Code web UI primitives, components, and state hooks (Spec 3.1, G14).
  * Every other file under `overlay/web/src/echo/` imports from `./t3` or `../t3` — NEVER directly from `~/components/*` or `~/state/*`.
  */
+import { lazy } from "react";
+
 export { cn, newMessageId, newThreadId, normalizeSearchText, randomUUID } from "~/lib/utils";
 export { workspaceAreaProps } from "~/lib/workspaceFocus";
 export { isElectron } from "~/env";
 export { isLocalEnvironmentDisabled } from "~/localEnvironment";
 export { APP_DISPLAY_NAME, APP_VERSION, ECHO_TRADEMARK_NOTICE } from "~/branding";
 export { navigateHistory, useCanNavigateHistory } from "~/navigationHistory";
+export { useDelayedStatus } from "~/hooks/useDelayedStatus";
 export { useHandleNewThread } from "~/hooks/useHandleNewThread";
 export { useScratchProject } from "~/hooks/useScratchProject";
 export { useThreadActions } from "~/hooks/useThreadActions";
-export { useClientSettings } from "~/hooks/useSettings";
+export { getClientSettings, useClientSettings, updateClientSettings } from "~/hooks/useSettings";
 export { useShownThreadRouteTarget } from "~/hooks/useShownThreadRouteTarget";
 export {
   composerDraftHasUserContent,
@@ -24,6 +27,7 @@ export {
 export { discardComposerDraft } from "~/lib/discardComposerDraft";
 export { copyThreadReference } from "~/lib/copyThreadReference";
 export { openCommandPalette } from "~/commandPaletteBus";
+export { dispatchCommandPalette, isCommandPaletteMounted } from "~/commandPaletteStore";
 export {
   draftTerminalLabel,
   useDraftTerminalLabels,
@@ -50,6 +54,7 @@ export { ComposerControl, ComposerControlIcon } from "~/components/chat/Composer
 export { ComposerSurface, composerMainSurfaceClassName } from "~/components/chat/ComposerSurface";
 export { CommandBlock } from "~/components/CommandBlock";
 export { ProviderModelPicker } from "~/components/chat/ProviderModelPicker";
+export { TraitsPicker } from "~/components/chat/TraitsPicker";
 export { runtimeModeConfig, runtimeModeOptions } from "~/components/chat/runtimeModeConfig";
 export { StyledDiffCodeView } from "~/components/diffs/StyledDiffCodeView";
 export { ProjectFavicon } from "~/components/ProjectFavicon";
@@ -71,7 +76,16 @@ export {
   WorkspaceBreadcrumbSeparator,
   WorkspaceBreadcrumbText,
 } from "~/components/WorkspaceBreadcrumb";
+export { SidebarPointerSensor } from "~/components/Sidebar.pointer";
 export { SidebarChromeFooter } from "~/components/sidebar/SidebarChrome";
+export type { ResolvedKeybindingsConfig } from "@t3tools/contracts";
+export { shortcutLabelForCommand } from "~/keybindings";
+export { textDirection } from "~/textDirection";
+export { useOrderWhileOpen } from "~/hooks/useOrderWhileOpen";
+export { ProjectScopeRowIcon as ScopeRowIcon } from "~/components/sidebar/SidebarProjectScopeMenu";
+export { ProjectRowActions } from "~/components/ProjectComboboxRow";
+export { ProjectPinButton, isProjectPinShortcut } from "~/components/ProjectPinButton";
+export { useVirtualizedCombobox, VirtualizedComboboxList } from "~/components/VirtualizedComboboxList";
 export { SidebarHeaderIconButton } from "~/components/sidebar/SidebarThreadHeader";
 export { ConnectionsSettings } from "~/components/settings/ConnectionsSettings";
 export { AddEnvironmentDialog } from "~/components/settings/AddEnvironmentDialog";
@@ -93,9 +107,12 @@ export { useSettingsRestore } from "~/components/settings/SettingsPanels";
 export { SettingsScopeNotice } from "~/components/settings/SettingsScopeNotice";
 export {
   SettingsScopeProvider,
-  useSettingsScope,
 } from "~/components/settings/SettingsScopeContext";
-export { SETTINGS_DEVICE_ONLY_PATHS } from "~/components/settings/SettingsScopeSentence";
+export {
+  SETTINGS_DEVICE_ONLY_PATHS,
+  ScopeMenu as SettingsScopeMenu,
+} from "~/components/settings/SettingsScopeSentence";
+export { PageEmptyState } from "~/components/PageEmptyState";
 export type { SettingsScopeSearch } from "~/components/settings/settingsScope";
 export {
   retainSettingsScope,
@@ -154,6 +171,7 @@ export {
 } from "~/components/ui/alert-dialog";
 export { Badge } from "~/components/ui/badge";
 export { Button, InlineButton } from "~/components/ui/button";
+export { Calendar } from "~/components/ui/calendar";
 export { Checkbox, CheckboxMark } from "~/components/ui/checkbox";
 export {
   Combobox,
@@ -162,6 +180,7 @@ export {
   ComboboxInput,
   ComboboxItem,
   ComboboxList,
+  ComboboxListVirtualized,
   ComboboxPopup,
   ComboboxSearchInput,
   ComboboxStatus,
@@ -173,10 +192,7 @@ export {
   CollapsiblePanel,
   CollapsibleTrigger,
 } from "~/components/ui/collapsible";
-export {
-  CollapsibleSectionHeader,
-  SectionHeaderStatus,
-} from "~/components/ui/collapsible-section-header";
+export { CollapsibleSectionHeader } from "~/components/ui/collapsible-section-header";
 export {
   Dialog,
   DialogClose,
@@ -295,9 +311,11 @@ export { useDesktopUpdateState } from "~/state/desktopUpdate";
 export { ensureLocalApi } from "~/localApi";
 export { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 export { m as resolveT3Message } from "~/i18n/messages";
+export { useFormattingLocale } from "~/i18n/I18nProvider";
+export { formatShortTimestamp, weekStartsOn } from "~/timestampFormat";
 export { msg as t3Msg } from "gt-react";
 export { Toggle, ToggleGroup, ToggleGroupItem } from "~/components/ui/toggle-group";
-export { Tooltip, TooltipPopup, TooltipTrigger } from "~/components/ui/tooltip";
+export { Tooltip, TooltipPopup, TooltipScrollDismissArea, TooltipTrigger } from "~/components/ui/tooltip";
 export {
   WizardFooter,
   WizardHeader,
@@ -324,7 +342,7 @@ export {
   snoozeWakeLabel,
   type SnoozePreset as T3SnoozePreset,
 } from "~/components/Sidebar.snooze";
-export { requestCustomSnooze } from "~/components/CustomSnoozeDialog";
+export { requestCustomSnooze } from "~/components/customSnoozeDialogStore";
 export {
   type EnvironmentPresentation,
   readEnvironment,
@@ -358,9 +376,38 @@ export {
   MAX_WORKFLOW_SKIPPED_RUNS_KEPT,
   resolveEnvironmentMachineKind,
 } from "@t3tools/contracts";
-export { createModelSelection } from "@t3tools/shared/model";
+export { createModelSelection, pickModelSelection } from "@t3tools/shared/model";
 export { resolveEventKeys } from "@t3tools/shared/keybindings";
 export { useRightPanelStore } from "~/rightPanelStore";
 export type { SidebarRouteReveal } from "~/components/sidebar/routeReveal";
 export { resolvePrimaryEnvironmentHttpUrl } from "~/environments/primary/target";
 export { readDesktopPrimaryBearerToken } from "~/environments/primary/desktopAuth";
+
+export { useGT, useMessages } from "gt-react";
+export type {
+  CommandPaletteActionItem,
+  CommandPaletteGroup,
+  CommandPaletteOpenIntent,
+  CommandPaletteSubmenuItem,
+  CommandPaletteView,
+} from "~/components/CommandPalette.logic";
+export { readComposerDraftPrompt } from "~/composerDraftStore";
+export type { SidebarListItem, SidebarSection } from "~/components/Sidebar.logic";
+export const ProjectIconPickerDialog = lazy(() =>
+  import("~/components/settings/ProjectIconPickerDialog").then((module) => ({
+    default: module.ProjectIconPickerDialog,
+  })),
+);
+export { lucideIconByName } from "~/lib/lucideIconByName";
+export { projectIconColorClassName } from "~/projectIconColors";
+export { attachSidebarTree } from "~/lib/sidebarTree";
+export { contextMenuSourceOf } from "~/contextMenuSource";
+export { msg, T } from "gt-react";
+export { ProjectMonogram as NativeMonogram } from "~/components/ProjectMonogram";
+export { useSetEnvironmentPinned } from "~/hooks/useEnvironmentPin";
+export {
+  SpeechTextField,
+  TextFieldDictationCover,
+  TextFieldSpeechControls,
+  type TextFieldSpeech,
+} from "~/speech/useTextFieldSpeech";

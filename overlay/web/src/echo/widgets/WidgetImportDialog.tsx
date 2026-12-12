@@ -43,9 +43,10 @@ import {
   cn,
   toastManager,
 } from "../t3";
-import { isValidWidgetSlug, parseManifestPreview } from "./widgetCapabilities";
+import { WidgetIcon, widgetTitle } from "./WidgetAppearance";
+import { isValidWidgetSlug, parseManifestPreview, type ParsedManifestPreview } from "./widgetCapabilities";
 
-interface ImportPreviewState {
+interface ImportPreviewResponse {
   readonly slug: string;
   readonly manifestJson: string;
   readonly fileNames: ReadonlyArray<string>;
@@ -118,7 +119,7 @@ export function WidgetImportDialog({
   const [fileError, setFileError] = useState<string | null>(null);
   const [dragActive, setDragActive] = useState(false);
 
-  const [preview, setPreview] = useState<ImportPreviewState | null>(null);
+  const [preview, setPreview] = useState<(ImportPreviewResponse & ParsedManifestPreview) | null>(null);
   const [slugOverride, setSlugOverride] = useState("");
   const [manifestOpen, setManifestOpen] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -223,11 +224,13 @@ export function WidgetImportDialog({
     if (!canInspect) return;
     setBusy(true);
     try {
-      const res = await rpc<ImportPreviewState>(
+      const res = await rpc<ImportPreviewResponse>(
         ECHO_RPC_METHODS.widgetsPreviewImport,
         buildSourcePayload(),
       );
-      setPreview(res);
+      const parsed = parseManifestPreview(res.manifestJson);
+      if (!parsed) throw new Error("Cannot verify the widget manifest and its capabilities.");
+      setPreview({ ...res, ...parsed });
       setSlugOverride(res.slug);
       setManifestOpen(false);
     } catch (err) {
@@ -264,7 +267,7 @@ export function WidgetImportDialog({
           : {}),
       });
       toastManager.add({
-        title: `Imported "${widget.manifest?.title ?? widget.slug}"`,
+        title: `Imported "${widgetTitle(widget)}"`,
         description:
           widget.status === "needs_approval"
             ? "Review and approve its declared capabilities before running."
@@ -284,8 +287,6 @@ export function WidgetImportDialog({
       setBusy(false);
     }
   };
-
-  const parsedManifest = preview ? parseManifestPreview(preview.manifestJson) : null;
 
   return (
     <Dialog
@@ -443,12 +444,15 @@ export function WidgetImportDialog({
             /* Step 2: Inspect & confirm preview */
             <div className="space-y-4">
               <div className="flex items-start justify-between gap-3 rounded-xl border border-border bg-muted p-3.5">
-                <div className="min-w-0 space-y-0.5">
+                <WidgetIcon widget={preview} size={18} className="mt-0.5" />
+                <div className="min-w-0 flex-1 space-y-0.5">
                   <p className="truncate text-sm font-medium text-foreground">
-                    {parsedManifest?.title ?? preview.slug}
+                    {preview.manifest.title}
                   </p>
-                  {parsedManifest?.description ? (
-                    <p className="text-xs text-muted-foreground">{parsedManifest.description}</p>
+                  {preview.manifest.description ? (
+                    <p className="text-xs break-words text-muted-foreground">
+                      {preview.manifest.description}
+                    </p>
                   ) : null}
                   <p className="font-mono text-2xs text-muted-foreground">{preview.slug}</p>
                 </div>
@@ -494,9 +498,9 @@ export function WidgetImportDialog({
                 <span className="text-xs font-medium text-muted-foreground">
                   Declared capabilities
                 </span>
-                {parsedManifest && parsedManifest.chips.length > 0 ? (
+                {preview.chips.length > 0 ? (
                   <div className="flex flex-wrap gap-1.5">
-                    {parsedManifest.chips.map((chip) => (
+                    {preview.chips.map((chip) => (
                       <Badge key={chip.key} variant={chip.variant} size="sm">
                         {chip.label}
                       </Badge>

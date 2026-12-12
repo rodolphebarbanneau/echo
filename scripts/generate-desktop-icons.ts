@@ -8,7 +8,8 @@
  */
 import { spawn } from "node:child_process";
 import * as Fs from "node:fs";
-import * as Net from "node:net";
+import { getFreePort } from "./server-process.ts";
+import { findBrowserExecutable } from "./test-browser.ts";
 import * as Os from "node:os";
 import * as Path from "node:path";
 import * as Process from "node:process";
@@ -20,47 +21,6 @@ const BRANDING_DIR = Path.join(REPO_ROOT, "overlay", "branding");
 const ICO_SIZES = [16, 24, 32, 48, 64, 128, 256] as const;
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
-
-function getFreePort(): Promise<number> {
-  return new Promise((resolve, reject) => {
-    const server = Net.createServer();
-    server.once("error", reject);
-    server.listen(0, "127.0.0.1", () => {
-      const addr = server.address();
-      if (!addr || typeof addr === "string") {
-        server.close();
-        reject(new Error("Could not allocate free port"));
-        return;
-      }
-      const { port } = addr;
-      server.close(() => resolve(port));
-    });
-  });
-}
-
-function findBrowserExecutable(): string {
-  const env = Process.env;
-  const mac = (name: string) => `/Applications/${name}.app/Contents/MacOS/${name}`;
-  const candidates =
-    Process.platform === "win32"
-      ? [
-          [env["ProgramFiles(x86)"], "Microsoft/Edge/Application/msedge.exe"],
-          [env.ProgramFiles, "Microsoft/Edge/Application/msedge.exe"],
-          [env.ProgramFiles, "Google/Chrome/Application/chrome.exe"],
-          [env["ProgramFiles(x86)"], "Google/Chrome/Application/chrome.exe"],
-          [env.LOCALAPPDATA, "Google/Chrome/Application/chrome.exe"],
-        ]
-          .filter(([root]) => Boolean(root))
-          .map(([root, rel]) => Path.join(root!, rel!))
-      : Process.platform === "darwin"
-        ? [mac("Google Chrome"), mac("Chromium"), mac("Microsoft Edge")]
-        : ["/usr/bin/chromium", "/usr/bin/chromium-browser", "/usr/bin/google-chrome"];
-
-  for (const candidate of candidates) {
-    if (Fs.existsSync(candidate)) return candidate;
-  }
-  throw new Error("Could not find a Chromium/Edge browser binary to rasterize desktop icons.");
-}
 
 function packPngsIntoIco(frames: ReadonlyArray<{ readonly size: number; readonly png: Buffer }>): Buffer {
   const headerSize = 6;

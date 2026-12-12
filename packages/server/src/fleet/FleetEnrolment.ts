@@ -1,5 +1,8 @@
+import { is } from "effect/Schema";
+import { nowIso } from "../time.ts";
 import {
   AuthAccessWriteScope,
+  AuthGrantScope,
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
   AuthSettingsWriteScope,
@@ -15,7 +18,7 @@ import type {
   FleetEnvironment,
 } from "@echo/contracts";
 import type { EchoHost } from "../host/EchoHost.ts";
-import { newId, nowIso, type EchoStore } from "../persistence/EchoStore.ts";
+import { newId, type OrchestrationStore } from "../persistence/OrchestrationStore.ts";
 import type { T3Gateway } from "./T3Gateway.ts";
 
 export const DEFAULT_DEVICE_WORKER_SCOPES: ReadonlyArray<AuthEnvironmentScope> = [
@@ -24,6 +27,7 @@ export const DEFAULT_DEVICE_WORKER_SCOPES: ReadonlyArray<AuthEnvironmentScope> =
   AuthTerminalOperateScope,
 ];
 
+const isGrantScope = is(AuthGrantScope);
 const FORBIDDEN_ENROLLED_DEVICE_SCOPES: ReadonlySet<AuthEnvironmentScope> = new Set([
   AuthAccessWriteScope,
   AuthSettingsWriteScope,
@@ -41,19 +45,15 @@ export function narrowDeviceScopes(
   requestedScopes: ReadonlyArray<AuthEnvironmentScope> | undefined,
   callerScopes: ReadonlyArray<AuthEnvironmentScope> | undefined,
   environmentScopes: ReadonlyArray<AuthEnvironmentScope> | undefined,
-): ReadonlyArray<AuthEnvironmentScope> {
-  const base =
-    requestedScopes && requestedScopes.length > 0 ? requestedScopes : DEFAULT_DEVICE_WORKER_SCOPES;
-  const callerSet = callerScopes && callerScopes.length > 0 ? new Set(callerScopes) : null;
-  const envSet = environmentScopes && environmentScopes.length > 0 ? new Set(environmentScopes) : null;
-
-  const narrowed = base.filter(
-    (scope) =>
+): ReadonlyArray<AuthGrantScope> {
+  const base = new Set(requestedScopes ?? DEFAULT_DEVICE_WORKER_SCOPES);
+  return [...base].filter(
+    (scope): scope is AuthGrantScope =>
+      isGrantScope(scope) &&
       !FORBIDDEN_ENROLLED_DEVICE_SCOPES.has(scope) &&
-      (callerSet === null || callerSet.has(scope)) &&
-      (envSet === null || envSet.has(scope)),
+      (callerScopes === undefined || callerScopes.includes(scope)) &&
+      (environmentScopes === undefined || environmentScopes.includes(scope)),
   );
-  return narrowed.length > 0 ? narrowed : [AuthOrchestrationReadScope];
 }
 
 /**
@@ -62,11 +62,11 @@ export function narrowDeviceScopes(
  * Devices receive narrow-scoped worker credentials; revoking a device revokes Master + all worker grants.
  */
 export class FleetEnrolment {
-  private readonly store: EchoStore;
+  private readonly store: OrchestrationStore;
   private readonly host: EchoHost;
   private readonly gateway: T3Gateway;
 
-  constructor(store: EchoStore, host: EchoHost, gateway: T3Gateway) {
+  constructor(store: OrchestrationStore, host: EchoHost, gateway: T3Gateway) {
     this.store = store;
     this.host = host;
     this.gateway = gateway;
@@ -76,7 +76,7 @@ export class FleetEnrolment {
     const existing = this.store.getEnvironment(this.host.masterEnvironmentId);
     const resolvedName = masterName?.trim() || this.host.masterName?.trim() || "Master";
     const resolvedEndpointUrl = this.host.masterPublicUrl?.trim() || this.host.masterLoopbackUrl;
-    const detectedVersion = this.host.masterVersion ?? existing?.t3Version ?? "0.1.14";
+    const detectedVersion = this.host.masterVersion ?? existing?.t3Version ?? null;
     if (existing) {
       const nextVersion = this.host.masterVersion ?? existing.t3Version;
       const configuredHostName = this.host.masterName?.trim();
@@ -86,19 +86,18 @@ export class FleetEnrolment {
           : existing.name === "Master" && resolvedName !== "Master"
             ? resolvedName
             : existing.name;
-      const nextEndpointUrl =
-        this.host.masterPublicUrl?.trim() && existing.endpointUrl !== resolvedEndpointUrl
-          ? resolvedEndpointUrl
-          : existing.endpointUrl;
       if (
+        existing.role !== "master" ||
         nextVersion !== existing.t3Version ||
         nextName !== existing.name ||
-        nextEndpointUrl !== existing.endpointUrl
+        resolvedEndpointUrl !== existing.endpointUrl
       ) {
         return this.store.saveEnvironment("system:startup", {
           ...existing,
+          role: "master",
+          sessionSecretRef: "master:loopback",
           name: nextName,
-          endpointUrl: nextEndpointUrl,
+          endpointUrl: resolvedEndpointUrl,
           t3Version: nextVersion,
           lastSeenAt: nowIso(),
         });
@@ -121,8 +120,15 @@ export class FleetEnrolment {
     return this.store.saveEnvironment("system:startup", masterEnv);
   }
 
-  async addWorker(actor: string, pairingUrl: string, customName?: string): Promise<FleetEnvironment> {
+  async addWorker(
+    actor: string,
+    pairingUrl: string,
+    customName?: string,
+  ): Promise<FleetEnvironment> {
     const redeemed = await this.gateway.redeemPairingUrl(pairingUrl);
+    if (redeemed.environmentId === this.host.masterEnvironmentId) {
+      throw new Error("Cannot add the Master environment as its own worker.");
+    }
     const secretRef = `echo.worker.token.${redeemed.environmentId}`;
     await this.host.setSecret(secretRef, redeemed.sessionToken);
 
@@ -145,7 +151,7 @@ export class FleetEnrolment {
 
   async removeWorker(actor: string, environmentId: EnvironmentId): Promise<boolean> {
     const existing = this.store.getEnvironment(environmentId);
-    if (!existing) return false;
+    if (!existing || existing.status === "removed") return false;
     if (existing.role === "master") {
       throw new Error("Cannot remove the Master environment.");
     }
@@ -194,7 +200,10 @@ export class FleetEnrolment {
     readonly environmentIds?: ReadonlyArray<EnvironmentId>;
     readonly scopes?: ReadonlyArray<AuthEnvironmentScope>;
     readonly publicBaseUrl?: string;
-  }): Promise<{ readonly device: Device; readonly credentials: ReadonlyArray<EnrolmentCredential> }> {
+  }): Promise<{
+    readonly device: Device;
+    readonly credentials: ReadonlyArray<EnrolmentCredential>;
+  }> {
     const now = nowIso();
     const masterEnv = this.ensureMasterEnvironment();
     const deviceId = newId("dev") as DeviceId;
@@ -202,27 +211,30 @@ export class FleetEnrolment {
 
     // Narrow device scopes — strictly exclude access:write & settings:write and intersect callerScopes
     const masterScopes = narrowDeviceScopes(input.scopes, input.callerScopes, undefined);
-
-    // Mint a fresh dedicated Master pairing credential — NEVER reuse the admin's own sessionId!
-    let issuedMaster: { readonly pairingUrl: string; readonly sessionId: string };
-    if (this.host.issueMasterPairingCredential) {
-      issuedMaster = await this.host.issueMasterPairingCredential({
-        label: pairingLabel,
-        scopes: masterScopes,
-        ...(input.publicBaseUrl ? { publicBaseUrl: input.publicBaseUrl } : {}),
-      });
-    } else {
-      const baseEndpoint = (input.publicBaseUrl?.trim() || masterEnv.endpointUrl).replace(/\/+$/u, "");
-      issuedMaster = {
-        pairingUrl: `${baseEndpoint}/pair?token=${encodeURIComponent(newId("mpair"))}`,
-        sessionId: newId("msess"),
-      };
+    if (masterScopes.length === 0) {
+      throw new Error("The requested device scopes are unavailable on the Master.");
     }
 
+    // Mint a fresh dedicated Master pairing credential — NEVER reuse the admin's own sessionId!
+    if (!this.host.issueMasterPairingCredential) {
+      throw new Error("The Master does not support issuing device pairing credentials.");
+    }
     const targetEnvs = this.store
       .listEnvironments()
       .filter((e) => e.role === "worker" && e.status !== "removed")
-      .filter((e) => !input.environmentIds || input.environmentIds.includes(e.environmentId));
+      .filter((e) => !input.environmentIds || input.environmentIds.includes(e.environmentId))
+      .map((env) => {
+        const scopes = narrowDeviceScopes(masterScopes, undefined, env.scopes);
+        if (scopes.length === 0) {
+          throw new Error(`The requested device scopes are unavailable on worker "${env.name}".`);
+        }
+        return { env, scopes };
+      });
+    const issuedMaster = await this.host.issueMasterPairingCredential({
+      label: pairingLabel,
+      scopes: masterScopes,
+      ...(input.publicBaseUrl ? { publicBaseUrl: input.publicBaseUrl } : {}),
+    });
 
     const issuedWorkers: Array<{
       readonly env: FleetEnvironment;
@@ -231,14 +243,13 @@ export class FleetEnrolment {
     }> = [];
 
     try {
-      for (const env of targetEnvs) {
-        const workerScopes = narrowDeviceScopes(input.scopes, input.callerScopes, env.scopes);
+      for (const { env, scopes } of targetEnvs) {
         const issued = await this.gateway.createScopedPairingCredential({
           environmentId: env.environmentId,
-          scopes: workerScopes,
+          scopes,
           label: pairingLabel,
         });
-        issuedWorkers.push({ env, scopes: workerScopes, issued });
+        issuedWorkers.push({ env, scopes, issued });
       }
     } catch (err) {
       // Rollback any credentials already minted before failing so zero orphaned links remain!
@@ -253,9 +264,13 @@ export class FleetEnrolment {
       }
       for (const minted of issuedWorkers) {
         try {
-          await this.gateway.revokeWorkerSession(minted.env.environmentId, minted.issued.sessionId, {
-            matchLabels: [pairingLabel],
-          });
+          await this.gateway.revokeWorkerSession(
+            minted.env.environmentId,
+            minted.issued.sessionId,
+            {
+              matchLabels: [pairingLabel],
+            },
+          );
         } catch {
           // best-effort rollback
         }

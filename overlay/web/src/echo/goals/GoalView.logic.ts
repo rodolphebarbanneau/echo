@@ -1,5 +1,7 @@
+import { managedThreadKey } from "@echo/client-runtime/sync";
 import type {
   ActivityEntry,
+  CommandVerifierConfig,
   DerivedCheckActivity,
   EnvironmentId,
   Goal,
@@ -236,7 +238,7 @@ export function buildThreadStatusMap(
 ): Map<string, "working" | "waiting" | "failed" | "done" | "idle"> {
   const map = new Map<string, "working" | "waiting" | "failed" | "done" | "idle">();
   for (const shell of shells) {
-    const key = `${shell.environmentId}:${shell.id}`;
+    const key = managedThreadKey(shell.environmentId, shell.id);
     const runtimeStatus = shell.runtime?.status ?? null;
     if (shell.hasPendingApprovals || shell.hasPendingUserInput) {
       map.set(key, "waiting");
@@ -311,6 +313,13 @@ export function formatActivityBreakdown(
   return { label: parts.join(" · "), allMet: false };
 }
 
+export function commandSummary(config: CommandVerifierConfig): string {
+  if (config.mode === "shell") return config.command;
+  return [config.executable, ...config.args].map((part) =>
+    /^[\w./:@-]+$/u.test(part) ? part : JSON.stringify(part)
+  ).join(" ");
+}
+
 export function formatVerifierSummary(config: VerifierConfig): string | null {
   switch (config.kind) {
     case "none":
@@ -331,9 +340,9 @@ export function formatVerifierSummary(config: VerifierConfig): string | null {
     case "file_exists":
       return `File: ${config.relativePath}`;
     case "command": {
-      const compact = config.command.trim();
+      const compact = commandSummary(config);
       const short = compact.length > 36 ? `${compact.slice(0, 35)}…` : compact;
-      return `Cmd: ${short}`;
+      return `${config.mode === "exec" ? "Exec" : "Shell"} · ${short}`;
     }
   }
 }
@@ -347,23 +356,13 @@ export function formatLoopScheduleLabel(schedule: string | null): string {
   return validated.ok ? validated.summary : trimmed;
 }
 
-export function isoToDateInputValue(iso: string | null): string {
-  if (!iso) return "";
-  const ts = Date.parse(iso);
-  if (Number.isNaN(ts)) return "";
-  const d = new Date(ts);
-  const year = d.getFullYear();
-  const month = String(d.getMonth() + 1).padStart(2, "0");
-  const day = String(d.getDate()).padStart(2, "0");
-  return `${year}-${month}-${day}`;
-}
-
-export function dateInputValueToIso(val: string): IsoDateTime | null {
-  const trimmed = val.trim();
-  if (!trimmed) return null;
-  const parsed = new Date(`${trimmed}T17:00:00`);
-  if (Number.isNaN(parsed.getTime())) return null;
-  return parsed.toISOString() as IsoDateTime;
+/** A new date is due at 17:00 in the user's local zone. Selecting the current
+ * day again preserves any more precise deadline supplied by the orchestrator. */
+export function goalDeadline(day: Date, current: IsoDateTime | null): IsoDateTime {
+  if (current && new Date(current).toDateString() === day.toDateString()) return current;
+  const deadline = new Date(day.getTime());
+  deadline.setHours(17, 0, 0, 0);
+  return deadline.toISOString() as IsoDateTime;
 }
 
 export function latestVerifiedTimestamp(checks: ReadonlyArray<GoalCheck>): string | null {
@@ -441,7 +440,7 @@ function wakeMatchesGoal(
   checks: ReadonlyArray<GoalCheck>,
 ): boolean {
   // When a wake names an explicit `goal "<title>"`, match strictly against that target goal
-  // so wakes for sibling goals in the same project never leak into this timeline.
+  // so wakes for sibling goals in the same space never leak into this timeline.
   const quotedGoalMatch = /\bgoal\s+"([^"]+)"/i.exec(reason);
   if (quotedGoalMatch?.[1]) {
     const quotedTarget = quotedGoalMatch[1].trim().toLowerCase();
@@ -461,6 +460,9 @@ function wakeMatchesGoal(
 export function humanizeGoalWakeReason(reason: string): string {
   const trimmed = reason.trim();
   if (!trimmed) return "Loop run";
+  if (trimmed.startsWith("New Goal [")) return "New Goal ready to plan";
+  if (trimmed.startsWith("Action [")) return "You answered an Action";
+  if (trimmed.startsWith("follow_through:")) return "Checking the next step for your Goal";
 
   const unmetMatch = /\bhas\s+(\d+)\s+unmet\s+check(?:\(s\)|s)?\b/i.exec(trimmed);
   const unmetCount = unmetMatch?.[1] ? Number.parseInt(unmetMatch[1], 10) : null;
@@ -478,7 +480,7 @@ export function humanizeGoalWakeReason(reason: string): string {
   if (/^goal_updated\b/i.test(trimmed)) {
     return `Re-evaluated after goal update${unmetSuffix}`;
   }
-  if (/^check_changed\b/i.test(trimmed)) {
+  if (/^check_(?:changed|created)\b/i.test(trimmed)) {
     return `Re-evaluated after check update${unmetSuffix}`;
   }
   if (/^goal_loop\b/i.test(trimmed)) {
@@ -510,7 +512,7 @@ export function deriveGoalLoopRuns(input: {
   const entries: Array<GoalLoopRunEntry> = [];
 
   for (const wake of wakes) {
-    if (wake.echoProjectId !== goal.echoProjectId) continue;
+    if (wake.spaceId !== goal.spaceId) continue;
     if (!wakeMatchesGoal(wake.reason, goal, checks)) continue;
 
     const tone: GoalLoopRunEntry["tone"] =
@@ -545,7 +547,15 @@ export function deriveGoalLoopRuns(input: {
     .slice(0, limit);
 }
 
-export interface VerifierDraftInput {
+export interface CommandFields {
+  readonly commandMode: CommandVerifierConfig["mode"];
+  readonly executable: string;
+  readonly args: ReadonlyArray<{ readonly id: number; readonly value: string }>;
+  readonly command: string;
+  readonly timeoutMs: number;
+}
+
+export interface VerifierDraftInput extends CommandFields {
   readonly kind: VerifierKind;
   readonly environmentId: EnvironmentId | null;
   readonly projectId: ProjectId | null;
@@ -553,8 +563,6 @@ export interface VerifierDraftInput {
   readonly branch: string;
   readonly repository: string;
   readonly relativePath: string;
-  readonly command: string;
-  readonly timeoutMs: number;
 }
 
 export function buildVerifierConfigDraft(
@@ -625,21 +633,21 @@ export function buildVerifierConfigDraft(
       };
     }
     case "command": {
-      const cmd = draft.command.trim();
-      if (!cmd) {
-        return { ok: false, error: "Enter a shell command to verify." };
+      const target = {
+        kind: "command",
+        environmentId: draft.environmentId,
+        projectId: draft.projectId,
+        timeoutMs: Math.min(300_000, Math.max(1000, Math.round(draft.timeoutMs || 30_000))),
+      } as const;
+      if (draft.commandMode === "shell") {
+        const command = draft.command.trim();
+        if (!command) return { ok: false, error: "Enter a shell command to verify." };
+        return { ok: true, config: { ...target, mode: "shell", command } };
       }
-      const clampedTimeout = Math.min(300_000, Math.max(1000, Math.round(draft.timeoutMs || 30_000)));
-      return {
-        ok: true,
-        config: {
-          kind: "command",
-          environmentId: draft.environmentId,
-          projectId: draft.projectId,
-          command: cmd,
-          timeoutMs: clampedTimeout,
-        },
-      };
+      const executable = draft.executable.trim();
+      if (!executable) return { ok: false, error: "Enter an executable name or path." };
+      const args = draft.args.map((arg) => arg.value);
+      return { ok: true, config: { ...target, mode: "exec", executable, args } };
     }
   }
 }

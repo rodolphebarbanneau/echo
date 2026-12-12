@@ -1,6 +1,7 @@
 import { spawn } from "node:child_process";
 import * as Fs from "node:fs";
-import * as Net from "node:net";
+import { findBrowserExecutable } from "./test-browser.ts";
+import { getFreePort, observeMaster } from "./server-process.ts";
 import * as Os from "node:os";
 import * as Path from "node:path";
 import * as Process from "node:process";
@@ -17,55 +18,12 @@ function assert(cond: unknown, msg: string): asserts cond {
   }
 }
 
-function getFreePort(): Promise<number> {
-  return new Promise((resolve, reject) => {
-    const server = Net.createServer();
-    server.once("error", reject);
-    server.listen(0, "127.0.0.1", () => {
-      const addr = server.address();
-      if (!addr || typeof addr === "string") {
-        server.close();
-        reject(new Error("Could not allocate free port"));
-        return;
-      }
-      const { port } = addr;
-      server.close(() => resolve(port));
-    });
-  });
-}
-
-function findBrowserExecutable(): string {
-  const env = Process.env;
-  const mac = (name: string) => `/Applications/${name}.app/Contents/MacOS/${name}`;
-  const candidates =
-    Process.platform === "win32"
-      ? [
-          [env["ProgramFiles(x86)"], "Microsoft/Edge/Application/msedge.exe"],
-          [env.ProgramFiles, "Microsoft/Edge/Application/msedge.exe"],
-          [env.ProgramFiles, "Google/Chrome/Application/chrome.exe"],
-          [env.LOCALAPPDATA, "Google/Chrome/Application/chrome.exe"],
-        ]
-          .filter((parts): parts is [string, string] => Boolean(parts[0]))
-          .map(([root, rel]) => Path.join(root, rel))
-      : Process.platform === "darwin"
-        ? [mac("Google Chrome"), mac("Microsoft Edge"), mac("Chromium")]
-        : ["google-chrome", "chromium", "chromium-browser", "microsoft-edge"].map(
-            (name) => `/usr/bin/${name}`,
-          );
-  const override = env.ECHO_E2E_BROWSER;
-  const found =
-    (override && Fs.existsSync(override) ? override : null) ??
-    candidates.find((p) => Fs.existsSync(p));
-  if (!found) {
-    throw new Error("No headless Chromium/Edge/Chrome browser found. Set ECHO_E2E_BROWSER env var.");
-  }
-  return found;
-}
-
 interface CdpPage {
   readonly consoleErrors: Array<string>;
   readonly addInitScript: (source: string) => Promise<string>;
   readonly removeInitScript: (identifier: string) => Promise<void>;
+  readonly insertText: (text: string) => Promise<void>;
+  readonly pressEscape: () => Promise<void>;
   readonly goto: (url: string, waitMs?: number) => Promise<void>;
   readonly eval: <T = unknown>(expression: string) => Promise<T>;
   readonly waitFor: (expression: string, timeoutMs?: number) => Promise<boolean>;
@@ -203,6 +161,14 @@ async function openBrowser(width = 1440, height = 900): Promise<CdpPage> {
       if (!identifier) return;
       await send("Page.removeScriptToEvaluateOnNewDocument", { identifier });
     },
+    async insertText(text) {
+      await send("Input.insertText", { text });
+    },
+    async pressEscape() {
+      for (const type of ["rawKeyDown", "keyUp"]) {
+        await send("Input.dispatchKeyEvent", { type, key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+      }
+    },
     async goto(url, waitMs = 1200) {
       await send("Page.navigate", { url });
       await sleep(waitMs);
@@ -292,6 +258,749 @@ async function openBrowser(width = 1440, height = 900): Promise<CdpPage> {
   return page;
 }
 
+async function chooseThreadDestination(page: CdpPage, title: "Orchestrator" | "No project"): Promise<void> {
+  const selector = '[data-command-palette] [data-slot="command-item"]';
+  await page.eval(`document.querySelector('[data-app-sidebar] button[aria-label="New thread"]')?.click()`);
+  // Scratch depends on the native environment becoming ready, independently of Project rows.
+  assert(await page.waitFor(`Array.from(document.querySelectorAll('${selector}')).some((el) => el.innerText.includes("No project"))`, 15_000),
+    "New thread picker did not offer scratch on the connected environment");
+
+  const items = await page.eval<string[]>(`Array.from(document.querySelectorAll('${selector}'), (el) => el.innerText.trim())`);
+  assert(
+    items[0]?.includes("Orchestrator") && items[1]?.includes("No project") &&
+      !items.some((item) => /Echo Orchestrator|Echo Widget - /.test(item)),
+    `Wrong order or internal project leaked into New thread: ${JSON.stringify(items)}`,
+  );
+  await page.shot(title === "Orchestrator" ? "e2e-02-picker" : "e2e-03-picker");
+  await page.eval(`document.querySelectorAll('${selector}')[${title === "Orchestrator" ? 0 : 1}].click()`);
+}
+
+// Match the native chat stack spacer at each breakpoint. The tests use an
+// emulated viewport without device cutouts, so the safe-area inset is zero.
+const nativeComposerInset = `parseFloat(getComputedStyle(document.documentElement).fontSize) *
+  (matchMedia("(min-width: 40rem)").matches ? 1.25 : 1)`;
+
+async function verifyComposerDock(page: CdpPage, name: string, board = false) {
+  const ready = await page.waitFor(`(() => {
+    const host = document.querySelector('[data-echo-floating-composer]');
+    if (!host) return false;
+    const box = host.getBoundingClientRect();
+    const near = (a, b) => Math.abs(a - b) <= 1;
+    if (!box.height || !near(innerHeight - box.bottom, ${nativeComposerInset})) return false;
+    if (!${board}) return true;
+    const dock = host.closest('[data-echo-board-composer]');
+    const scroll = document.querySelector('[data-board-scroll]');
+    if (!dock || !scroll) return false;
+    const bounds = dock.getBoundingClientRect();
+    const view = scroll.getBoundingClientRect();
+    const style = getComputedStyle(dock);
+    return near(bounds.bottom, view.bottom) && near(bounds.left, view.left) &&
+      near(bounds.right, view.right) && near(box.top - bounds.top, parseFloat(style.paddingTop)) &&
+      parseFloat(style.paddingTop) > 0 && style.backgroundImage.includes("linear-gradient");
+  })()`, 4000);
+  assert(ready, name + " lost native bottom spacing or full-width Board coverage");
+}
+
+async function verifyActionFooter(page: CdpPage, name: string) {
+  const ready = await page.waitFor(`(() => {
+    const view = document.querySelector('[data-action-scroll] [data-slot="scroll-area-viewport"]');
+    const footer = document.querySelector('[data-action-footer]');
+    const strip = footer?.querySelector('[data-slot="composer-context-strip"]');
+    if (!view || !footer || !strip) return false;
+    const viewport = view.getBoundingClientRect();
+    const dock = footer.getBoundingClientRect();
+    return viewport.height > 0 && Math.abs(viewport.bottom - dock.top) <= 1 &&
+      Math.abs(innerHeight - dock.bottom) <= 1 &&
+      Math.abs(parseFloat(getComputedStyle(strip).paddingBottom) - (${nativeComposerInset})) <= 1 &&
+      getComputedStyle(view).maskImage.includes("linear-gradient") &&
+      strip.scrollWidth <= strip.clientWidth + 1;
+  })()`, 4000);
+  assert(ready, name + " should fade into the Action footer without overlap, gaps or clipping");
+}
+
+async function sampleComposerTransition(page: CdpPage, variant: "board" | "orbit"): Promise<void> {
+  await verifyComposerDock(page, variant + " resting", variant === "board");
+  const frames = await page.eval<Array<{ opaque: boolean; height: number; bottom: number; width: number }>>(`(async () => {
+    const host = document.querySelector('[data-echo-floating-composer]');
+    const toggle = host?.querySelector('[aria-label="Orchestrator conversation"]');
+    if (!host || !toggle || toggle.getAttribute('aria-pressed') !== 'false') throw Error('Collapsed toggle absent');
+    const sample = () => {
+      const box = host.getBoundingClientRect();
+      const color = getComputedStyle(host).backgroundColor;
+      const opaque = host.isConnected && color !== 'transparent' && !color.startsWith('rgba(') && !color.includes('/');
+      return { opaque, bottom: box.bottom, height: box.height, width: box.width };
+    };
+    const frames = [sample()];
+    host.querySelector('[data-echo-floating-composer-trigger]').click();
+    const start = performance.now();
+    do {
+      await new Promise(requestAnimationFrame);
+      frames.push(sample());
+    } while (performance.now() - start < 360);
+    return frames;
+  })()`);
+  const initial = frames[0];
+  const final = frames.at(-1);
+  assert(initial && final && final.height > initial.height && final.width >= initial.width &&
+    frames.every((frame) => frame.opaque && frame.height > 0 && Math.abs(frame.bottom - initial.bottom) < 2),
+    `${variant} composer lost its surface, anchor or dimensions: ${JSON.stringify(frames)}`);
+  await verifyComposerDock(page, variant + " expanded", variant === "board");
+}
+
+async function exerciseConversationToggle(page: CdpPage, variant: "board" | "orbit"): Promise<void> {
+  const selector = variant === "orbit" ? "[data-orbit-conv-toggle]" : "[data-board-orchestrator-open]";
+  const stage = variant === "orbit" ? "[data-orbit-conversation-canvas]" : "[data-echo-orchestrator-view]";
+  const draft = "Keep this unsent " + variant + " draft";
+  const before = await page.eval<string>("location.href");
+  const editable = '[data-echo-floating-composer] [contenteditable="true"]';
+  const checkAction = `(() => {
+    const host = document.querySelector('[data-echo-floating-composer]');
+    const button = host?.querySelector('${selector}[aria-pressed="false"]');
+    const chat = button?.getBoundingClientRect();
+    const send = host?.querySelector('button[type="submit"]')?.getBoundingClientRect();
+    return button?.querySelector("svg.lucide-bot-message-square") && chat && send &&
+      chat.width > 0 && send.width > 0 && chat.right <= send.left + 1 &&
+      send.left - chat.right < 24 && Math.abs(chat.top - send.top) < 8;
+  })()`;
+  assert(await page.waitFor(checkAction), variant + " conversation toggle is not beside the native submit button");
+  await page.eval(`document.querySelector('${editable}').focus()`);
+  await page.insertText(draft);
+  assert(await page.waitFor(`document.querySelector('${editable}')?.innerText.includes('${draft}') && ${checkAction}`), "Draft displaced the conversation toggle");
+  await page.eval(`document.querySelector('[data-echo-floating-composer] ${selector}')?.click()`);
+  assert(await page.waitFor(`document.querySelector('${stage} [contenteditable="true"]')?.innerText.includes('${draft}') &&
+    document.querySelector('${stage} ${selector}[aria-pressed="true"] svg.lucide-bot-message-square')`),
+    variant + " lost draft or pressed conversation toggle");
+  if (variant === "orbit") {
+    assert(await page.waitFor(`(() => {
+      const current = document.querySelector('[data-orbit-topbar] [aria-current="page"]');
+      return current?.textContent.trim() === 'Orchestrator' && !current.querySelector('svg');
+    })()`), "Orbit should show a text-only Orchestrator thread title");
+  }
+  await page.shot("e2e-" + variant + "-toggle-open");
+  await page.eval(`document.querySelector('${stage} ${selector}[aria-pressed="true"]').click()`);
+  assert(await page.waitFor(`location.href === ${JSON.stringify(before)} && !document.querySelector('${stage}') && document.querySelector('[data-echo-floating-composer]')`), "Conversation did not restore " + before);
+  await page.eval(`document.querySelector('[data-echo-floating-composer-trigger]')?.click()`);
+  assert(await page.waitFor(`document.querySelector('${editable}')?.innerText.trim() === '${draft}' && ${checkAction}`),
+    "Return should restore the unsent draft and unpressed toggle");
+  await page.eval(`(() => {
+    const editor = document.querySelector('${editable}');
+    editor.focus();
+    getSelection().selectAllChildren(editor);
+    document.execCommand('delete');
+  })()`);
+  assert(await page.waitFor(`!document.querySelector('${editable}')?.innerText.trim()`), "Could not clear the test draft");
+}
+
+async function verifySpacePath(page: CdpPage, kind: "Goal" | "Action", spaceId: string, icon: string) {
+  const valid = await page.waitFor(`(() => {
+    const nav = document.querySelector('nav[aria-label="${kind} path"]');
+    return nav?.querySelector('[data-echo-workspace="${spaceId}"] [data-space-icon]') &&
+      nav.querySelectorAll('li[aria-hidden]').length === 1 &&
+      Boolean(nav.querySelector('[aria-current="page"] svg[class*="${icon}"]')) &&
+      Boolean(nav.closest('header')?.querySelector('button[data-echo-space-settings="${spaceId}"]'));
+  })()`);
+  assert(valid, kind + " path must have its Space, kind icon, title and scoped settings");
+}
+
+async function verifyCompactWorkspacePath(page: CdpPage, title: "Action" | "Orchestrator"): Promise<void> {
+  await page.resize(320, 720, true);
+  if (title === "Action") await verifyActionFooter(page, "Compact reply");
+  const readable = await page.eval<boolean>(`(() => {
+    const nav = document.querySelector('nav[aria-label="${title} path"]');
+    const current = nav?.querySelector('[aria-current="page"] [data-slot="workspace-breadcrumb-text"]');
+    if (!current) return false;
+    const label = current.getBoundingClientRect();
+    const header = nav.closest('header').getBoundingClientRect();
+    return label.width >= 32 && label.right <= header.right && label.top >= header.top &&
+      label.bottom <= header.bottom && nav.scrollWidth <= nav.clientWidth + 1;
+  })()`);
+  await page.shot("e2e-compact-" + title.toLowerCase());
+  assert(readable, title + " header lost the current page on a small phone");
+  await page.resize(1440, 900, false);
+}
+
+// Measure rendered targets, not just container widths. A reset on a button can erase
+// its space around the label while the rest of the navigation still fits perfectly.
+async function measureBoardTabs(page: CdpPage, selector: string) {
+  const result = await page.eval<{ issues: string[]; style: string }>(`(() => {
+    const row = document.querySelector(${JSON.stringify(selector)});
+    const buttons = [...row.querySelectorAll("button")];
+    const active = row.querySelector('button[aria-pressed="true"]');
+    const plus = row.querySelector('button[aria-label="New board"]');
+    if (!active || !plus || buttons.at(-1) !== plus) throw Error("Missing selected board tab or add control");
+    const bounds = row.getBoundingClientRect();
+    const issues = [];
+    const near = (a, b) => Math.abs(a - b) <= 0.6;
+    const gap = parseFloat(getComputedStyle(row).columnGap);
+    if (!near(gap, 6)) issues.push("unexpected tab gap " + gap);
+    buttons.forEach((button, index) => {
+      const box = button.getBoundingClientRect();
+      const label = button.getAttribute("aria-label") ?? button.textContent;
+      if (!near(box.height, 28) || !near(box.top + box.height / 2, bounds.top + bounds.height / 2))
+        issues.push("misaligned " + label);
+      if (index && !near(box.left - buttons[index - 1].getBoundingClientRect().right, gap))
+        issues.push("uneven gap before " + label);
+      if (button === plus) {
+        if (!near(box.width, box.height) || !near(box.right, bounds.right)) issues.push("misplaced add button");
+      } else {
+        const text = button.querySelector('span').getBoundingClientRect();
+        if (!near(text.left - box.left, 10) || !near(box.right - text.right, 10))
+          issues.push("incorrect label insets for " + label);
+      }
+    });
+    const css = getComputedStyle(active);
+    if (css.backgroundColor === "rgba(0, 0, 0, 0)") issues.push("missing active background");
+    return {
+      issues,
+      style: [css.backgroundColor, css.color, css.fontSize, css.fontWeight, css.borderRadius, gap].join("|"),
+    };
+  })()`);
+  assert(!result.issues.length, `Invalid board tabs in ${selector}. ${result.issues.join(", ")}`);
+  return result.style;
+}
+
+async function verifyOrbitPath(page: CdpPage, context: string): Promise<void> {
+  const issues = await page.eval<string[]>(`(() => {
+    const nav = document.querySelector('[data-orbit-utility-header]') ?? document.querySelector('.ob-crumb');
+    if (!nav) return ['missing path'];
+    const errors = [];
+    const row = nav.querySelector(':scope > ol') ?? nav;
+    const rect = el => el.getBoundingClientRect();
+    const visible = el => getComputedStyle(el).display !== 'none' && !el.classList.contains('sr-only');
+    const items = Array.from(row.children).filter(visible);
+    const bounds = rect(row);
+    const center = r => (r.top + r.bottom) / 2;
+    const near = (a, b) => Math.abs(a - b) <= 0.6;
+    let edge = bounds.left;
+    for (const item of items) {
+      const target = item.querySelector('.ob-root-link, [data-orbit-history]') ?? item;
+      const r = rect(target);
+      const name = target.textContent.trim() || target.tagName;
+      if (!r.width || !near(center(r), center(bounds)) || r.left < edge - 0.6 || r.right > bounds.right + 0.6)
+        errors.push(name + ' outside path, misaligned or overlapping');
+      if (target.matches('[data-orbit-history]')) {
+        const arrows = Array.from(target.querySelectorAll('button')).map(rect);
+        if (!near(r.left - edge, 8) || arrows.length !== 2 || !near(arrows[1].left - arrows[0].right, 2) ||
+            arrows.some(a => a.width < 24 || !near(a.width, a.height) || !near(center(a), center(r))))
+          errors.push('history geometry ' + JSON.stringify({ gap: r.left - edge, arrows }));
+      } else if (target.matches('[aria-hidden="true"]')) {
+        if (!near(r.width, 12) || !near(edge, r.left)) errors.push('uneven separator');
+      } else {
+        const css = getComputedStyle(target);
+        if (css.paddingLeft !== '6px' || css.paddingRight !== '6px' || !near(edge, r.left) ||
+            (target.matches('button') && !near(r.height, 28)))
+          errors.push(name + ' target: ' + css.padding + ' at ' + (r.left - edge) + 'px gap, height ' + r.height);
+        for (const label of target.querySelectorAll('.ob-crumb-label, h1, input')) {
+          const box = rect(label);
+          if (!box.width || box.left < r.left + 5.4 || box.right > r.right - 5.4)
+            errors.push(name + ' label clipped or missing inset');
+        }
+      }
+      edge = r.right;
+    }
+    const header = nav.closest('header');
+    const history = row.querySelector('[data-orbit-history]');
+    if (!history || (!visible(history) && (row !== nav || innerWidth >= 768 || history.querySelector('[data-orbit-chat-back]'))))
+      errors.push('missing history');
+    for (const control of header.querySelectorAll('input, button')) {
+      if (!nav.contains(control) && rect(control).width && (rect(control).left < bounds.right || rect(control).right > innerWidth))
+        errors.push('header control outside available area');
+    }
+    for (const control of header.querySelectorAll('[data-orbit-faces], .ob-top-right')) {
+      if (rect(control).left < bounds.right + 7.4) errors.push('crowded header controls');
+    }
+    if (bounds.left < 0 || bounds.right > innerWidth || rect(header).right > innerWidth + 1)
+      errors.push('header overflow');
+    return errors;
+  })()`);
+  assert(!issues.length, `Invalid Orbit path in ${context}: ${issues.join(", ")}`);
+}
+
+async function verifyOrbitUtilities(page: CdpPage): Promise<void> {
+  const clean = `Boolean(document.querySelector('[data-orbit-presentation="true"]')) &&
+    !document.querySelector('[data-app-sidebar], [data-slot="sidebar-rail"], [data-slot="sidebar-gap"]')`;
+  const returnControl = '[data-orbit-utility-header] button[aria-label="Back"]';
+  const origin = await page.eval<string>("location.href");
+  const preference = await page.eval<string | null>("localStorage.getItem('chat_thread_sidebar_open')");
+  const restored = `location.href === ${JSON.stringify(origin)} && ${clean} &&
+    document.querySelector('[data-echo-orbit-view][data-orbit-level="cluster"]')`;
+  // Usage and Settings are native modals. They must preserve the live cluster behind them.
+  await page.eval(`document.querySelector('[data-orbit-footer-chrome] button[aria-label="Usage"]')?.click()`);
+  assert(await page.waitFor(`location.pathname === '/usage' && ${clean} &&
+    document.querySelector('[data-app-modal]') && document.querySelector('[data-echo-route-shell][inert] [data-orbit-level="cluster"]')`),
+    "Usage replaced the selected Orbit cluster or exposed the sidebar");
+  await page.eval(`document.querySelector('[data-app-modal] button[aria-label="Close"]').click()`);
+  assert(await page.waitFor(`!document.querySelector('[data-app-modal]') && ${restored}`), "Usage did not return to Orbit");
+  for (const [label, path] of [["Issues", "/issues"], ["Pull requests", "/pull-requests"]] as const) {
+    const selector = `[data-orbit-footer-chrome] button[aria-label="${label}"]`;
+    const available = await page.waitFor(`document.querySelector('${selector}')`, 1500);
+    if (!available && label === "Issues") {
+      console.log("[e2e] Server does not advertise the Issues capability.");
+      continue;
+    }
+    assert(available, "Missing " + label + " utility");
+    const result = await page.eval<{ clean: boolean; arrived: boolean }>(`(async () => {
+      const shown = () => location.pathname === '${path}' && document.querySelector('${returnControl}')?.getBoundingClientRect().width > 0;
+      const start = performance.now();
+      document.querySelector('${selector}').click();
+      let clean = true;
+      do {
+        await new Promise(requestAnimationFrame);
+        clean &&= (${clean});
+      } while ((!shown() || performance.now() - start < 420) && performance.now() - start < 6000);
+      return { clean, arrived: shown() };
+    })()`);
+    assert(result.arrived && result.clean, `${label} did not retain the Orbit presentation through navigation: ${JSON.stringify(result)}`);
+    const header = await page.eval<boolean>(`(() => {
+      const nav = document.querySelector('[data-orbit-utility-header]');
+      if (!nav?.textContent.includes('Echo') || !nav.textContent.toLowerCase().includes('${label.toLowerCase()}')) return false;
+      const items = Array.from(nav.querySelectorAll('ol > *')).map((el) => el.getBoundingClientRect()).filter((r) => r.width > 0);
+      return Boolean(nav.querySelector('button[aria-label="Forward"]')) &&
+        items.length >= 3 && items.every((r, i) => i === 0 || r.left >= items[i - 1].right - 1) &&
+        !document.querySelector('[data-orbit-utility-return]');
+    })()`);
+    assert(header, label + " must keep non-overlapping Echo, title and history controls");
+    await verifyOrbitPath(page, label);
+    await page.shot("e2e-15-" + path.slice(1));
+    await page.resize(390, 844, true);
+    await verifyOrbitPath(page, label + " on phone");
+    await page.shot("e2e-15-" + path.slice(1) + "-phone");
+    if (path === "/pull-requests") {
+      // Give the empty fixture scroll depth so the real condensed header mounts.
+      await page.eval(`(() => {
+        const list = document.querySelector('[data-workspace-area="pull-requests"] .topbar-scroll-fade');
+        list.firstElementChild.style.minHeight = "200vh";
+        list.scrollTop = 500;
+      })()`);
+      const search = 'header button[aria-label="Search pull requests"]';
+      assert(await page.waitFor(`document.querySelector('${search}')`), "PR header did not condense");
+      await verifyOrbitPath(page, "condensed pull requests");
+      await page.eval(`document.querySelector('${search}').click()`);
+      assert(await page.waitFor("document.querySelector('header input:focus')"), "PR search did not expand");
+      await page.resize(320, 720, true);
+      await verifyOrbitPath(page, "expanded PR search");
+      await page.shot("e2e-15-pr-search-phone");
+      await page.eval("document.activeElement?.blur()");
+    }
+    await page.resize(1440, 900, false);
+    await page.eval(`document.querySelector('${returnControl}').click()`);
+    assert(await page.waitFor(restored), "Back did not restore the exact Orbit cluster");
+    await page.eval("history.forward()");
+    assert(await page.waitFor(`location.pathname === '${path}' && ${clean} && document.querySelector('${returnControl}')`), "Forward exposed the normal sidebar");
+    await page.eval(`window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))`);
+    assert(await page.waitFor(restored), "Escape did not return to Orbit");
+    assert(await page.eval("localStorage.getItem('chat_thread_sidebar_open')") === preference, "Orbit utilities changed the saved sidebar preference");
+  }
+}
+
+async function verifySpacePicker(page: CdpPage, spaces: readonly string[], shot: string): Promise<void> {
+  const trigger = '[data-app-sidebar] [data-space-switcher]';
+  const picker = '[data-space-scope-picker]';
+  const input = `${picker} input[aria-label="Search spaces"]`;
+  const options = `${picker} [role="option"]`;
+  const expected = ["Orchestrator", "Board", "New goal", "Space settings", "Add space", "Root", ...spaces];
+  await page.eval(`document.querySelector('${trigger}').focus(); document.activeElement.click()`);
+  assert(
+    await page.waitFor(`document.querySelector('${input}:focus') && document.querySelectorAll('${options}').length === ${expected.length}`),
+    "Space picker did not focus its search field and show all destinations",
+  );
+  // Compare visual order even when a long list recycles nodes.
+  const rows = await page.eval<Array<{ label: string; selected: boolean; badge: boolean }>>(`
+    Array.from(document.querySelectorAll('${options}'))
+      .sort((a, b) => a.getBoundingClientRect().top - b.getBoundingClientRect().top)
+      .map(row => {
+        const label = row.cloneNode(true);
+        label.querySelectorAll('[aria-hidden="true"]').forEach(node => node.remove());
+        return {
+          label: label.textContent.trim(),
+          selected: row.getAttribute('aria-selected') === 'true',
+          badge: Boolean(row.querySelector('[data-space-icon]')?.parentElement.querySelector('svg.lucide-check')),
+        };
+      })`);
+  assert(
+    rows.length === expected.length && rows.every(({ label, selected, badge }, index) =>
+      label === expected[index] && selected === (label === "Loftline") && badge === selected),
+    `Unexpected Space picker order or selection: ${JSON.stringify(rows)}`,
+  );
+  assert(
+    await page.waitFor(`(() => {
+      const popup = document.querySelector('${picker}');
+      const search = popup.querySelector("input").getBoundingClientRect();
+      const rows = Array.from(popup.querySelectorAll('[role="option"]'));
+      const board = rows.find(row => row.textContent.trim() === 'Board');
+      const heading = board?.previousElementSibling;
+      const settings = rows.find(row => row.textContent.trim() === 'Space settings');
+      const addSpace = rows.find(row => row.textContent.trim() === 'Add space');
+      const bounds = popup.getBoundingClientRect();
+      return heading?.textContent.trim() === 'Boards' &&
+        addSpace?.previousElementSibling?.textContent.trim() !== 'Spaces' &&
+        settings.getBoundingClientRect().bottom <= search.top + 1 &&
+        addSpace.getBoundingClientRect().top >= search.bottom - 1 &&
+        heading.getBoundingClientRect().top >= rows[0].getBoundingClientRect().bottom - 1 &&
+        heading.getBoundingClientRect().bottom <= board.getBoundingClientRect().top + 1 &&
+        rows.every(row => {
+          const rect = row.getBoundingClientRect();
+          return rect.height > 0 && rect.top >= Math.max(0, bounds.top) - 1 &&
+            rect.bottom <= Math.min(innerHeight, bounds.bottom) + 1;
+        });
+    })()`),
+    "Show Space shortcuts above search and destinations below it without clipping",
+  );
+  await page.shot(shot);
+  await page.pressEscape();
+  assert(
+    await page.waitFor(`!document.querySelector('${picker}') && document.querySelector('${trigger}:focus')`),
+    "Escape did not dismiss the Space picker and return focus to its trigger",
+  );
+}
+
+const fipTitle = "FIP Radio Live";
+
+async function setBuildingWidgetAppearance(page: CdpPage): Promise<void> {
+  await page.eval(`document.querySelector('[data-widget-appearance-edit]').click()`);
+  const title = '[data-widget-appearance] input[data-widget-appearance-title]';
+  assert(await page.waitFor(`document.querySelector('${title}:enabled')`), "Cannot customize a building widget");
+  await page.eval(`document.querySelector('${title}').focus(); document.querySelector('${title}').select()`);
+  await page.insertText(fipTitle);
+  await page.eval(`document.querySelector('[data-widget-appearance] [data-widget-icon-picker]').click()`);
+
+  const music = 'button[aria-label="Music"][aria-pressed]';
+  const violet = '[aria-label="Icon color"] button[aria-label="Violet"]';
+  assert(await page.waitFor(`document.querySelector('${music}') && document.querySelector('${violet}')`),
+    "Widget editor did not open the native icon picker");
+  await page.eval(`document.querySelector('${music}').click(); document.querySelector('${violet}').click()`);
+  assert(await page.waitFor(`document.querySelector('${music}[aria-pressed="true"]') &&
+    document.querySelector('${violet}[aria-pressed="true"]')`), "Music icon and violet color were not selected");
+  await page.eval(`Array.from(document.querySelectorAll('button')).find(b => b.textContent.trim() === 'Save icon').click()`);
+  assert(await page.waitFor(`!document.querySelector('${violet}') &&
+    document.querySelector('${title}')?.value === '${fipTitle}' &&
+    document.querySelector('[data-widget-appearance] svg.lucide-music')`), "Widget appearance preview lost the title or icon");
+  await page.shot("e2e-07-studio-appearance");
+  await page.eval(`document.querySelector('[data-widget-appearance-save]').click()`);
+  assert(await page.waitFor(`!document.querySelector('[data-widget-appearance]') &&
+    document.querySelector('[data-app-modal] header:has(h1) svg.lucide-music') &&
+    document.body.innerText.includes('Building your widget')`), "Saving appearance must keep the widget in progress");
+}
+
+async function verifySidebarAppearance(page: CdpPage, baseUrl: string): Promise<void> {
+  await page.goto(baseUrl + "/settings/appearance");
+  const preset = '[aria-label="Sidebar layout preset"]';
+  const sections = '[data-app-sidebar] [data-sidebar-section="spaces"]';
+  assert(await page.waitFor(`document.querySelector('${preset}')?.innerText.includes('Echo') && document.querySelector('${sections}')`), "Default sidebar configuration is unavailable");
+  await page.eval(`document.querySelector('${preset}').scrollIntoView({ block: 'center', behavior: 'instant' })`);
+  await page.shot("e2e-05d-sidebar-appearance");
+  for (const name of ["Classic", "Echo"]) {
+    await page.eval(`document.querySelector('${preset}').click()`);
+    const option = `Array.from(document.querySelectorAll('[role=option]')).find((el) => el.innerText.trim() === '${name}')`;
+    assert(await page.waitFor(option), "Missing preset " + name);
+    await page.eval(`${option}.click()`);
+    assert(await page.waitFor(`document.querySelector('${preset}')?.innerText.includes('${name}') &&
+      Boolean(document.querySelector('${sections}')) === ${name === "Echo"}`), "The sidebar did not apply " + name);
+    if (name === "Classic") {
+      await page.goto(baseUrl + "/settings/appearance");
+      assert(await page.waitFor(`document.querySelector('${preset}')?.innerText.includes('Classic') && !document.querySelector('${sections}')`), "Classic preset did not persist across reload");
+    }
+  }
+}
+
+async function verifyBriefMenu(page: CdpPage, scope: string) {
+  const selector = JSON.stringify(scope + ' button[aria-label="Options for Brief"]');
+  const ready = await page.waitFor(`(() => {
+    const buttons = document.querySelectorAll(${selector});
+    if (buttons.length !== 1) return false;
+    const button = buttons[0];
+    const rect = button.getBoundingClientRect();
+    const tile = button.closest("article")?.getBoundingClientRect();
+    const label = button.closest("header")?.firstElementChild?.getBoundingClientRect();
+    return tile && label && rect.width > 0 && rect.right <= innerWidth &&
+      Math.abs(tile.right - rect.right) <= 1 && label.right < rect.left &&
+      Math.abs(label.top + label.bottom - rect.top - rect.bottom) <= 1;
+  })()`);
+  assert(ready, "Brief must have one right-aligned options button beside its date");
+  await page.eval(`document.querySelector(${selector}).click()`);
+  assert(await page.waitFor(`(() => {
+    const menu = document.querySelector('[data-slot="menu-popup"]');
+    return menu?.innerText.includes("Hide") &&
+      (innerWidth < 640 || menu.innerText.includes("Move or resize"));
+  })()`), "Brief must offer the same menu as other built-in widgets");
+  await page.pressEscape();
+  assert(await page.waitFor(`!document.querySelector('[data-slot="menu-popup"]') &&
+    document.querySelector(${selector})`), "Closing the Brief menu should keep its board open");
+}
+
+async function verifyOrbitImage(page: CdpPage, scope: string): Promise<void> {
+  const selector = JSON.stringify(scope + ' .ob-disc > [data-space-icon="image"] > img');
+  const ready = await page.waitFor(`(() => {
+    const img = document.querySelector(${selector});
+    if (img?.naturalWidth !== 256) return false;
+    const disc = img.closest('.ob-disc');
+    const target = disc.getBoundingClientRect();
+    const image = img.getBoundingClientRect();
+    const artwork = getComputedStyle(img);
+    const frame = getComputedStyle(img.parentElement);
+    return image.width > 0 && image.height > 0 &&
+      Math.abs(target.width - target.height) <= 1 &&
+      Math.abs(image.width - target.width) <= 1 &&
+      Math.abs(image.height - target.height) <= 1 &&
+      frame.borderRadius === "50%" && frame.overflow === "hidden" &&
+      artwork.borderRadius === "50%" && artwork.objectFit === "cover" &&
+      artwork.objectPosition === "50% 50%" &&
+      Math.abs(image.left + image.right - target.left - target.right) <= 1 &&
+      Math.abs(image.top + image.bottom - target.top - target.bottom) <= 1 &&
+      [disc, img.parentElement, img].every(el => {
+        const style = getComputedStyle(el);
+        return style.backgroundColor === 'rgba(0, 0, 0, 0)' &&
+          style.backgroundImage === 'none' && style.boxShadow === 'none';
+      });
+  })()`);
+  if (ready) return;
+  await page.shot("orbit-image-failure");
+  const detail = await page.eval(`(() => {
+    const disc = document.querySelector(${JSON.stringify(scope + " .ob-disc")});
+    const img = disc?.querySelector("img");
+    return {
+      path: location.pathname,
+      icon: disc?.querySelector("[data-space-icon]")?.getAttribute("data-space-icon"),
+      width: img?.naturalWidth,
+      image: img?.getBoundingClientRect(),
+      fit: img && getComputedStyle(img).objectFit,
+      crop: img && getComputedStyle(img.parentElement).borderRadius,
+      target: disc?.getBoundingClientRect(),
+      background: disc && getComputedStyle(disc).backgroundColor,
+    };
+  })()`);
+  throw new Error(`Expected a centered Orbit image filling a transparent circular disc in ${scope}. ${JSON.stringify(detail)}`);
+}
+
+async function verifyGoalDate(page: CdpPage, mode: "create" | "edit") {
+  const selector = mode === "create" ? "#echo-new-goal-due" : "main button[data-goal-due-date]";
+  const trigger = `document.querySelector('${selector}')`;
+  const editor = "document.querySelector('[data-goal-due-editor]')";
+  const action = (name: string) =>
+    `Array.from(${editor}.querySelectorAll('button')).find(b => b.textContent.trim() === '${name}')`;
+  const open = async () => {
+    await page.eval(`${trigger}.click()`);
+    const fits = await page.waitFor(`(() => {
+      const body = ${editor};
+      const viewport = body?.closest('[data-slot="popover-viewport"]');
+      const popup = viewport?.closest('[data-slot="popover-popup"]');
+      if (!popup || getComputedStyle(popup).opacity !== "1" || popup.getAnimations().length) return false;
+      const calendar = body?.querySelector('[data-slot="calendar"]')?.getBoundingClientRect();
+      const title = body?.querySelector('[data-slot="popover-title"]')?.getBoundingClientRect();
+      const save = ${action("Save")}?.getBoundingClientRect();
+      if (!viewport || !calendar || !title || !save) return false;
+      const bounds = viewport.getBoundingClientRect();
+      return bounds.left >= 0 && bounds.right <= innerWidth + 1 &&
+        viewport.scrollWidth <= viewport.clientWidth + 1 &&
+        title.left >= bounds.left + 8 && title.bottom + 6 <= calendar.top &&
+        save.top >= calendar.bottom + 8 && save.right <= bounds.right - 6;
+    })()`);
+    assert(fits, `Goal date editor should separate title, calendar and controls in ${mode} mode`);
+  };
+  await open();
+  const day = await page.eval<string>(`(() => {
+    const cell = ${editor}.querySelector('[data-day$="-16"]:not([data-outside])');
+    cell.querySelector("button").click();
+    return cell.dataset.day;
+  })()`);
+  assert(await page.waitFor(`!${action("Save")}.disabled`), "Selecting a day should enable Save");
+  await page.eval(`${action("Save")}.click()`);
+  assert(await page.waitFor(`!${editor} &&
+    ${trigger}?.dataset.goalDueDate === new Date('${day}T17:00:00').toISOString()`),
+    "The selected Goal deadline must preserve the local calendar day");
+  if (mode === "create") return;
+  await open();
+  assert(await page.eval(`${action("Save")}.disabled &&
+    Boolean(${editor}.querySelector('[data-selected][data-day="${day}"]'))`),
+    "Reopening the due date should show the saved selection without allowing a redundant write");
+  await page.shot("e2e-06b-goal-date");
+  await page.pressEscape();
+  assert(await page.waitFor(`!${editor}`), "Escape should close the calendar");
+  await page.resize(320, 720, true);
+  await open();
+  await page.shot("e2e-06c-goal-date-phone");
+  await page.eval(`${action("Clear")}.click()`);
+  assert(await page.waitFor(`!${editor} && ${trigger}?.dataset.goalDueDate === ''`),
+    "Clear should remove the Goal deadline");
+  await page.resize(320, 1400, true);
+  await page.shot("e2e-06d-goal-phone");
+  const narrowGoal = await page.eval<{ fits: boolean; fullText: boolean; selectors: number }>(`(() => {
+    const content = document.querySelector("[data-echo-goal-content]");
+    const rows = [...content.querySelectorAll("[data-goal-check-row]")];
+    const choices = [...content.querySelectorAll('[data-slot="select-trigger"]')]
+      .filter(el => ["Goal completion", "Loop schedule"].includes(el.ariaLabel));
+    return {
+      fits: content.scrollWidth <= content.clientWidth + 1 && content.getBoundingClientRect().right <= innerWidth,
+      fullText: rows.length > 0 && rows.every(row => row.firstElementChild.clientWidth >= row.clientWidth - 1),
+      selectors: choices.filter(el => el.clientWidth > 0 && el.getBoundingClientRect().right <= innerWidth).length,
+    };
+  })()`);
+  assert(narrowGoal.fits && narrowGoal.fullText && narrowGoal.selectors === 2,
+    `At 320px, check controls should wrap and both settings should fit. Received ${JSON.stringify(narrowGoal)}`);
+  await page.resize(1440, 900, false);
+  assert(await page.eval(`["Goal completion", "Loop schedule"].every(label =>
+    document.querySelector('[data-slot="toggle-group"][aria-label="' + label + '"]')?.clientWidth > 0)`),
+    "Wide Goal panes should restore the segmented settings");
+}
+
+async function verifySpaceSettingsOverview(page: CdpPage, baseUrl: string, spaceId: string) {
+  const scopeLayout = async (target: "Project" | "Space") => {
+    const first = `button[aria-label="${target} scope: All ${target.toLowerCase()}s"]`;
+    const environment = '[data-settings-page-scroll] button[aria-label^="Environment scope:"]';
+    assert(await page.waitFor(`document.querySelector('${first}')`), `Missing ${target} selector`);
+    assert(await page.eval<boolean>(`Boolean(document.querySelector('${environment}'))`) === (target === "Project"),
+      "The environment selector belongs only on native Project settings");
+    return page.eval<string>(`(async () => {
+      await document.fonts.ready;
+      const owner = document.querySelector('${first}');
+      const a = owner.getBoundingClientRect();
+      const style = getComputedStyle(owner);
+      return JSON.stringify([Math.round(a.x), Math.round(a.y), a.height,
+        style.fontSize, style.fontWeight, style.borderRadius]);
+    })()`);
+  };
+  await page.goto(baseUrl + "/settings/projects");
+  const projects = await scopeLayout("Project");
+  await page.goto(baseUrl + "/settings/spaces");
+  const spaces = await scopeLayout("Space");
+  assert(spaces === projects, `Space scope controls differ from Projects: ${spaces} vs ${projects}`);
+
+  const row = `[data-space-settings-choice="${spaceId}"]`;
+  const overview = `document.querySelector('${row}')?.innerText.includes('Loftline') &&
+    !document.querySelector('[data-space-settings-id]') && !new URLSearchParams(location.search).has('spaceId')`;
+  assert(await page.waitFor(overview), "Unscoped Space settings should list Spaces without selecting one");
+  assert(await page.eval(`(() => {
+    const content = document.querySelector('[data-settings-page-scroll]');
+    return ['Choose a space', 'Add space', 'Your spaces'].every(label => content.innerText.includes(label)) &&
+      content.querySelector('[data-slot="empty-media"]') && content.querySelector('${row} [data-space-icon]') &&
+      content.querySelector('${row} svg.lucide-chevron-right') !== null;
+  })()`), "Missing Space chooser, creation action, or list row affordances");
+  await page.shot("e2e-05c-settings-spaces");
+
+  await page.eval(`document.querySelector('${row}').click()`);
+  const details = `document.querySelector('[data-space-settings-id="${spaceId}"]') &&
+    new URLSearchParams(location.search).get('spaceId') === '${spaceId}'`;
+  assert(await page.waitFor(details), "Choosing a row did not open that Space");
+  await page.eval(`document.querySelector('button[aria-label="Space scope: Loftline"]').click()`);
+  const options = `Array.from(document.querySelectorAll('[role="menuitemradio"], [role="option"]'))`;
+  const all = `${options}.find(el => el.textContent.trim() === 'All spaces')`;
+  assert(await page.waitFor(all), "Missing All spaces option");
+  const labels = await page.eval<string>(`${options}.map(el => el.textContent).join(' ')`);
+  assert(labels.includes("Loftline") && !/Echo Orchestrator|Echo Widget - /u.test(labels),
+    `Unexpected Space scope choices: ${labels}`);
+  await page.eval(`${all}.click()`);
+  assert(await page.waitFor(overview), "All spaces did not return to the Space chooser");
+
+  // A stale native scope must survive a round trip through Master-owned Space settings.
+  const nativeScope = { project: "old-project", checkout: "old-checkout", machine: "old-environment" };
+  await page.goto(baseUrl + "/settings/spaces?" + new URLSearchParams(nativeScope));
+  assert(await page.waitFor(overview), "An unavailable native checkout hid the Space directory");
+  await page.eval(`document.querySelector('${row}').click()`);
+  assert(await page.waitFor(`${details} && document.querySelector('[aria-label="Space name"]:enabled')`),
+    "An unavailable native checkout blocked Space editing");
+  await page.eval(`document.querySelector('[data-settings-section="/settings/projects"]').click()`);
+  assert(await page.waitFor(`location.pathname === '/settings/projects' &&
+    document.querySelector('button[aria-label="Environment scope: Unavailable environment"]') &&
+    Object.entries(${JSON.stringify(nativeScope)}).every(([key, value]) => new URLSearchParams(location.search).get(key) === value)`),
+    "Navigating through a Space changed the native Project, environment or checkout scope");
+
+  // A settings search can target a section before the user has chosen a Space.
+  await page.goto(baseUrl + "/settings/spaces#space-boards");
+  assert(await page.waitFor(overview), "Unscoped settings target bypassed the Space chooser");
+  await page.eval(`document.querySelector('${row}').click()`);
+  assert(await page.waitFor(`${details} && !location.hash &&
+    document.querySelector('#space-boards')?.getBoundingClientRect().top < innerHeight - 80`),
+    "Selecting a Space lost the requested Boards section");
+}
+
+async function verifySpaceAppearance(page: CdpPage, baseUrl: string, spaceId: string): Promise<void> {
+  const description = "Desktop rendering and release readiness";
+  const editor = '[aria-label="Space description"]';
+  const button = (label: string) => `Array.from(document.querySelectorAll('[data-space-settings-id] button')).find((b) => b.innerText.trim() === '${label}' && !b.disabled)`;
+  const name = `document.querySelector('input[aria-label="Space name"]')`;
+  const rename = async (value: string, enter: boolean) => {
+    await page.eval(`${name}.focus(); ${name}.select()`);
+    await page.insertText(value);
+    await page.eval(enter
+      ? `${name}.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }))`
+      : `${name}.blur()`);
+    assert(await page.waitFor(`document.querySelector('button[aria-label="Space scope: ${value}"]') && !${name}.disabled`),
+      "Space name was not saved on " + (enter ? "Enter" : "blur"));
+  };
+  await rename("Loftline Labs", true);
+  await rename("Loftline", false);
+  await page.eval(`document.querySelector('${editor}').focus(); document.querySelector('${editor}').select()`);
+  await page.insertText(description);
+  await page.eval(`document.querySelector('${editor}').blur()`);
+  assert(await page.waitFor(`document.querySelector('${editor}')?.defaultValue === '${description}' && !document.querySelector('${editor}').disabled`),
+    "Space description was not saved on blur");
+  await page.eval(`(async () => {
+    const canvas = document.createElement('canvas');
+    canvas.width = 512;
+    canvas.height = 384;
+    const context = canvas.getContext('2d');
+    // Leave the center transparent so a tint behind the artwork is visible in screenshots.
+    context.strokeStyle = '#628dff';
+    context.lineWidth = 56;
+    context.strokeRect(48, 48, canvas.width - 96, canvas.height - 96);
+    const blob = await new Promise((resolve) => canvas.toBlob(resolve, 'image/png'));
+    const transfer = new DataTransfer();
+    transfer.items.add(new File([blob], 'space.png', {type:'image/png'}));
+    const input = document.querySelector('[data-space-image]');
+    input.files = transfer.files;
+    input.dispatchEvent(new Event('change', { bubbles:true }));
+  })()`);
+  assert(await page.waitFor(`${button("Save image")} && document.querySelector('img[alt="New Space image preview"]')`), "Space image preview failed");
+  await page.eval(`${button("Save image")}.click()`);
+  const loaded = `document.querySelector('[data-space-settings-id] [data-space-icon="image"] img')?.naturalWidth === 256`;
+  assert(await page.waitFor(loaded), "Space image did not resolve at the stored size");
+  await page.goto(baseUrl + "/settings/spaces?spaceId=" + spaceId);
+  assert(await page.waitFor(`${loaded} && document.querySelector('${editor}')?.value === '${description}'`), "Image or description did not survive reload");
+  await page.shot("e2e-05-space-image");
+  const color = `document.querySelector('button[aria-label="Choose an accent color"]')`;
+  await page.eval(`${color}.click()`);
+  const swatch = `document.querySelector('button[aria-label="Use color #ec4899"]')`;
+  assert(await page.waitFor(swatch), "Space accent palette did not open");
+  await page.eval(`${swatch}.click()`);
+  assert(await page.waitFor(`${color}.textContent.includes('#EC4899') && !${color}.disabled && ${loaded}`),
+    "Changing the Space accent did not preserve the image");
+  await page.eval(`document.querySelector('button[aria-label="Reset accent color to default"]').click()`);
+  assert(await page.waitFor(`${color}.textContent.includes('#6366F1') && !${color}.disabled && ${loaded}`),
+    "Resetting the accent did not preserve the image");
+  await page.goto(baseUrl + "/echo/spaces/" + spaceId);
+  const settings = 'button[data-echo-space-settings="' + spaceId + '"]';
+  assert(await page.waitFor(`document.querySelector('${settings}')`), "Space header has no settings entry");
+  await page.eval(`document.querySelector('${settings}').click()`);
+  const search = '[role="combobox"][aria-label="Search settings"]';
+  assert(await page.waitFor(`document.querySelector('${search}') && document.querySelector('[data-space-settings-id]')?.dataset.spaceSettingsId === '${spaceId}'`), "Space header opened the wrong settings");
+  await page.eval(`document.querySelector('${search}').focus()`);
+  await page.insertText("Space boards");
+  const result = '#settings-search-result-space-boards';
+  assert(await page.waitFor(`document.querySelector('${result}')`), "Space boards is missing from native settings search");
+  await page.eval(`document.querySelector('${result}').click()`);
+  const sectionOpened = await page.waitFor(`!location.hash && new URLSearchParams(location.search).get("spaceId") === '${spaceId}' &&
+    document.querySelector('#space-boards')?.getBoundingClientRect().top < innerHeight - 80`);
+  if (!sectionOpened) {
+    await page.shot("settings-search-failure");
+    const path = await page.eval("location.pathname + location.search + location.hash");
+    throw new Error("Native search lost the Space or did not scroll to its boards at " + path);
+  }
+  const dailyLimit = 'input#echo-budget-orchestratorRunsPerDay';
+  assert(await page.waitFor(`document.querySelector('${dailyLimit}')?.clientWidth > 0`), "Daily wake budget field is missing");
+  await page.shot("e2e-05-search-boards");
+  const budget = await page.eval<{ available: number; required: number } | null>(`(() => {
+    const input = document.querySelector('${dailyLimit}');
+    if (!input) return null;
+    const style = getComputedStyle(input);
+    const context = document.createElement('canvas').getContext('2d');
+    context.font = style.fontWeight + ' ' + style.fontSize + ' ' + style.fontFamily;
+    const available = input.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight);
+    return { available, required: context.measureText((2000).toLocaleString()).width };
+  })()`);
+  assert(budget, "Daily wake budget field is missing");
+  assert(budget.available >= budget.required, "Daily wake budget clips its maximum value " + JSON.stringify(budget));
+}
+
 async function main(): Promise<void> {
   assert(Fs.existsSync(SERVER_BIN), `Built server binary missing at ${SERVER_BIN}`);
   const port = await getFreePort();
@@ -302,8 +1011,6 @@ async function main(): Promise<void> {
   Fs.mkdirSync(echoHome, { recursive: true });
 
   const baseUrl = `http://127.0.0.1:${port}`;
-  let combinedLogs = "";
-  let pairingToken: string | null = null;
 
   console.log(`[e2e] Starting Echo Master on ${baseUrl}...`);
   const srv = spawn(
@@ -315,23 +1022,11 @@ async function main(): Promise<void> {
       stdio: ["ignore", "pipe", "pipe"],
     },
   );
-  const onChunk = (chunk: Buffer) => {
-    const text = chunk.toString("utf8");
-    combinedLogs += text;
-    const match = /(?:#token=|token=)([A-Za-z0-9._-]{8,})/.exec(text);
-    if (match?.[1] && !pairingToken) pairingToken = match[1];
-  };
-  srv.stdout.on("data", onChunk);
-  srv.stderr.on("data", onChunk);
-
-  const deadline = Date.now() + 30_000;
-  while (Date.now() < deadline && !pairingToken) {
-    await sleep(250);
-  }
-  assert(pairingToken !== null, `Did not receive pairing token within 30s.\nLogs:\n${combinedLogs}`);
-
+  const { waitForPairing, logTail } = observeMaster(srv);
   let page: CdpPage | null = null;
   try {
+    const pairingToken = await waitForPairing();
+
     // Verify Echo favicon and Inter Variable font stylesheet are served
     const favRes = await fetch(`${baseUrl}/favicon.ico`);
     assert(favRes.ok, `/favicon.ico returned ${favRes.status}`);
@@ -342,7 +1037,10 @@ async function main(): Promise<void> {
 
     // 1. Pairing screen branding check
     await page.goto(baseUrl, 1500);
-    const pairReady = await page.waitFor(`document.body.innerText.includes("Pair with this environment")`);
+    const pairReady = await page.waitFor(
+      `document.body.innerText.includes("Pair with this environment")`,
+      30_000,
+    );
     if (!pairReady) {
       const url = await page.eval<string>("location.href");
       const text = await page.eval<string>("document.body.innerText.slice(0, 500)");
@@ -356,7 +1054,7 @@ async function main(): Promise<void> {
     assert(pairText.includes("Echo"), "Pairing screen missing Echo branding");
     assert(!pairText.includes("T3 Code"), "Pairing screen leaked 'T3 Code'");
     await page.shot("e2e-01-pairing");
-    console.log("[e2e] PASS 1/10: Pairing screen carries clean Echo branding.");
+    console.log("[e2e] PASS 1/11: Pairing screen carries clean Echo branding.");
 
     // 2. Real in-browser pairing flow (no manual page reload!) -> auto-connects EchoConnection!
     await page.eval(`(() => {
@@ -383,28 +1081,27 @@ async function main(): Promise<void> {
     );
     assert(connectedAfterPair, "Echo did not auto-connect after in-browser pairing");
     await sleep(600);
-    await page.shot("e2e-02-home-empty");
-    console.log("[e2e] PASS 2/10: Real in-browser pairing auto-connects Echo without manual reload.");
+    await page.shot("e2e-02-root-empty");
+    console.log("[e2e] PASS 2/11: Real in-browser pairing auto-connects Echo without manual reload.");
 
     // 3. Desktop 1440px 2-column Board + floating Orchestrator composer + full-stage Orchestrator view + Actions surface
     const floatingComposerReady = await page.waitFor(
       `Boolean(document.querySelector('[data-board-orchestrator-composer] [data-board-orchestrator-input]'))`,
       12_000,
     );
-    assert(floatingComposerReady, "Home Board did not mount floating bottom Orchestrator composer");
+    assert(floatingComposerReady, "Root Board did not mount floating bottom Orchestrator composer");
     await sleep(400);
-    await page.shot("e2e-02-home-empty");
+    await page.shot("e2e-02-root-empty");
 
-    const homeGeom = await page.eval<{
+    const rootGeom = await page.eval<{
       overflowX: boolean;
       hasDockedAside: boolean;
       hasFloatingComposer: boolean;
       hasSidebarOrchRow: boolean;
       cornerRight: number | null;
-      hasBriefOverflow: boolean;
       headerIconOnly: boolean;
       cornerUsesAccountAvatar: boolean;
-      hasSidebarHistoryArrows: boolean;
+      hasNewThreadPicker: boolean;
       briefMatchesMockup: boolean;
     }>(`(() => {
       const dockedAside = document.querySelector('aside[aria-label="Orchestrator"]');
@@ -412,7 +1109,6 @@ async function main(): Promise<void> {
       const sidebarOrchRow = document.querySelector('[data-sidebar-orchestrator-row]');
       const cornerBtn = document.querySelector('button[aria-label="Settings and environments"]');
       const cornerRect = cornerBtn?.getBoundingClientRect();
-      const hasBriefOverflow = Boolean(document.querySelector('button[aria-label="Options for Brief"]'));
       const addWidgetBtn = document.querySelector('button[aria-label="Add a widget"]');
       const editBoardBtn = document.querySelector('button[aria-label="Edit the board"]');
       const boardHeader = editBoardBtn?.closest('header');
@@ -429,14 +1125,8 @@ async function main(): Promise<void> {
       const cornerIdenticonCells = (cornerIdenticonPath.match(/Z/g)?.length ?? 0) + (cornerAvatar?.querySelectorAll('svg rect').length ?? 0);
       const cornerHasEchoLogo = Boolean(cornerBtn?.querySelector('circle[r="18"]'));
       const cornerUsesAccountAvatar = Boolean(cornerAvatar && cornerIdenticonCells >= 8 && !cornerHasEchoLogo);
-      const sidebarBackBtn = document.querySelector('[data-app-sidebar] button[aria-label="Go back"]');
-      const sidebarFwdBtn = document.querySelector('[data-app-sidebar] button[aria-label="Go forward"]');
-      const hasSidebarHistoryArrows = Boolean(
-        sidebarBackBtn &&
-        sidebarFwdBtn &&
-        sidebarBackBtn.getBoundingClientRect().width > 0 &&
-        sidebarFwdBtn.getBoundingClientRect().width > 0
-      );
+      const newThread = document.querySelector('[data-app-sidebar] button[aria-label="New thread"]');
+      const hasNewThreadPicker = Boolean(newThread && newThread.getBoundingClientRect().width > 0);
       const mainText = document.querySelector('main')?.innerText ?? '';
       const briefMatchesMockup =
         mainText.includes('Nothing waits on you.') &&
@@ -448,26 +1138,25 @@ async function main(): Promise<void> {
         hasFloatingComposer: Boolean(floatingComposer),
         hasSidebarOrchRow: Boolean(sidebarOrchRow),
         cornerRight: cornerRect ? Math.round(cornerRect.right) : null,
-        hasBriefOverflow,
         headerIconOnly,
         cornerUsesAccountAvatar,
-        hasSidebarHistoryArrows,
+        hasNewThreadPicker,
         briefMatchesMockup,
       };
     })()`);
-    assert(!homeGeom.overflowX, "Home 1440px has horizontal overflow");
-    assert(!homeGeom.hasDockedAside, "Home Board must NOT render a permanent docked right-hand Orchestrator rail");
-    assert(homeGeom.hasFloatingComposer, "Home Board missing floating bottom Orchestrator composer");
-    assert(homeGeom.hasSidebarOrchRow, "Sidebar missing pinned Orchestrator row");
+    assert(!rootGeom.overflowX, "Root 1440px has horizontal overflow");
+    assert(!rootGeom.hasDockedAside, "Root Board must NOT render a permanent docked right-hand Orchestrator rail");
+    assert(rootGeom.hasFloatingComposer, "Root Board missing floating bottom Orchestrator composer");
+    assert(!rootGeom.hasSidebarOrchRow, "Pinned Orchestrator row still present in the native sidebar");
     assert(
-      homeGeom.cornerRight !== null && homeGeom.cornerRight >= 1390,
-      `Echo corner menu must sit at far top-right inside Board header (got right=${homeGeom.cornerRight})`,
+      rootGeom.cornerRight !== null && rootGeom.cornerRight >= 1390,
+      `Echo corner menu must sit at far top-right inside Board header (got right=${rootGeom.cornerRight})`,
     );
-    assert(!homeGeom.hasBriefOverflow, "Stray floating '...' menu button still present on Brief widget");
-    assert(homeGeom.headerIconOnly, "Board header must use icon-only Add a widget / Edit the board buttons");
-    assert(homeGeom.cornerUsesAccountAvatar, "Top-right menu trigger must render a deterministic environment identicon avatar instead of the Echo logo!");
-    assert(homeGeom.hasSidebarHistoryArrows, "Sidebar header is missing Back/Forward history arrows to the right of Echo!");
-    assert(homeGeom.briefMatchesMockup, "Brief widget must match mockup ('Nothing waits on you.' + 'Ask for something new', not 'Ask Echo something')!");
+    await verifyBriefMenu(page, "[data-board-scroll]");
+    assert(rootGeom.headerIconOnly, "Board header must use icon-only Add a widget / Edit the board buttons");
+    assert(rootGeom.cornerUsesAccountAvatar, "Top-right menu trigger must render a deterministic environment identicon avatar instead of the Echo logo!");
+    assert(rootGeom.hasNewThreadPicker, "Native sidebar header missing the New thread picker");
+    assert(rootGeom.briefMatchesMockup, "Brief widget must match mockup ('Nothing waits on you.' + 'Ask for something new', not 'Ask Echo something')!");
 
     // Open the top-right account/workspace avatar menu and capture it for visual inspection
     await page.eval(`document.querySelector('button[aria-label="Settings and environments"]')?.click()`);
@@ -480,13 +1169,13 @@ async function main(): Promise<void> {
       `Array.from(document.querySelectorAll('[data-slot="menu-popup"] [role="menuitem"]')).map((el) => el.textContent?.trim() ?? '')`,
     );
     assert(
-      cornerMenuItems.some((t) => t.startsWith("Home") && !t.includes("Home Board")) &&
+      cornerMenuItems.some((t) => t.startsWith("Root") && !t.includes("Root Board")) &&
         cornerMenuItems.some((t) => t === "Settings") &&
-        cornerMenuItems.some((t) => t === "Projects") &&
+        cornerMenuItems.some((t) => t === "Spaces") &&
         cornerMenuItems.some((t) => t === "Widgets") &&
         cornerMenuItems.some((t) => t.startsWith("Environments")) &&
         !cornerMenuItems.some((t) => t.includes("Sharing & access")),
-      `User menu items should be cohesive ('Home', 'Settings', 'Projects', 'Widgets', 'Environments', 'Keyboard shortcuts'): ${JSON.stringify(cornerMenuItems)}`,
+      `User menu items should be cohesive ('Root', 'Settings', 'Spaces', 'Widgets', 'Environments', 'Keyboard shortcuts'): ${JSON.stringify(cornerMenuItems)}`,
     );
     await sleep(200);
     await page.shot("e2e-03b-corner-avatar-menu");
@@ -494,8 +1183,8 @@ async function main(): Promise<void> {
     await page.waitFor(`!document.querySelector('[data-slot="menu-popup"]')`, 3_000);
     await sleep(150);
 
-    // Open full-stage Orchestrator via pinned sidebar row -> verify real T3 ChatView composer, locked permissions, and resizable Actions surface!
-    await page.eval(`document.querySelector('[data-sidebar-orchestrator-row]')?.click()`);
+    // Start the global Orchestrator using the native command palette.
+    await chooseThreadDestination(page, "Orchestrator");
     const fullOrchReady = await page.waitFor(
       `location.pathname === '/echo/orchestrator' && Boolean(document.querySelector('[data-echo-orchestrator-view] [data-echo-orchestrator-chat] [contenteditable="true"]'))`,
       12_000,
@@ -507,23 +1196,27 @@ async function main(): Promise<void> {
       orchModeHidden: boolean;
       orchScopeAll: boolean;
       hasBackBoardBtn: boolean;
-      hasBreadcrumbIcon: boolean;
+      hasThreadPath: boolean;
     }>(`(() => {
       const view = document.querySelector('[data-echo-orchestrator-view]');
       const modeBlocks = Array.from(view?.querySelectorAll('[data-resting-block="mode"], [data-resting-controls-overflow]') ?? []);
       const headerButtons = Array.from(view?.querySelectorAll('header button') ?? []);
       const crumb = view?.querySelector('nav[aria-label="Orchestrator path"]');
+      const current = crumb?.querySelector('[aria-current="page"]');
+      const root = crumb?.querySelector('[data-echo-workspace="root"]');
       return {
         orchModeHidden: modeBlocks.every((el) => getComputedStyle(el).display === 'none'),
         orchScopeAll: view?.getAttribute('data-echo-orch-scope') === 'all',
         hasBackBoardBtn: headerButtons.some((b) => (b.textContent ?? '').trim() === 'Board'),
-        hasBreadcrumbIcon: Boolean(crumb?.querySelector('svg')),
+        hasThreadPath: current?.textContent.trim() === 'Orchestrator' && !current.querySelector('svg') &&
+          root?.getAttribute('aria-label') === 'Switch Orchestrator' && !root.textContent.trim() &&
+          Boolean(root.querySelector('svg.lucide-folder-root') && root.querySelector('svg.lucide-chevron-down')),
       };
     })()`);
     assert(orchViewCheck.orchModeHidden, "Full-stage Orchestrator composer still exposes the T3 Permissions mode switcher!");
-    assert(orchViewCheck.orchScopeAll, "Full-stage Home Orchestrator missing data-echo-orch-scope='all'");
+    assert(orchViewCheck.orchScopeAll, "Full-stage Root Orchestrator missing data-echo-orch-scope='all'");
     assert(!orchViewCheck.hasBackBoardBtn, "OrchestratorView still renders an unwanted '← Board' header button");
-    assert(!orchViewCheck.hasBreadcrumbIcon, "OrchestratorView breadcrumb still renders an unwanted Brain icon");
+    assert(orchViewCheck.hasThreadPath, "Expected an icon-only Root button and a plain Orchestrator thread title");
 
     // Open right panel inside full-stage Orchestrator -> MUST show T3 "Open a surface" launcher (Actions & Goals), NOT auto-open Actions!
     await page.eval(`document.querySelector('[data-right-panel-toggle]')?.click()`);
@@ -642,38 +1335,32 @@ async function main(): Promise<void> {
       "Orchestrator Model Picker popover still exposes a visible Permissions trigger!",
     );
 
-    // Navigate back to Home Board via 'B' shortcut
+    // Navigate back to Root Board via 'B' shortcut
     await page.goto(`${baseUrl}/echo`, 800);
-    console.log("[e2e] PASS 3/10: 2-column Board + floating Orchestrator composer + full-stage Orchestrator + Actions surface verified.");
+    console.log("[e2e] PASS 3/11: 2-column Board + floating Orchestrator composer + full-stage Orchestrator + Actions surface verified.");
 
-    // 4. Global keyboard shortcuts (?) work on Home Board
+    // 4. Global keyboard shortcuts (?) work on Root Board
     await page.eval(`window.dispatchEvent(new KeyboardEvent('keydown', { key: '?', bubbles: true }))`);
     const shortcutsOpened = await page.waitFor(
       `document.body.innerText.includes('Keyboard shortcuts') && (document.body.innerText.includes('Toggle') || document.body.innerText.includes('conversation'))`,
       5_000,
     );
-    assert(shortcutsOpened, "Global '?' keyboard shortcuts dialog did not open on Home Board");
+    assert(shortcutsOpened, "Global '?' keyboard shortcuts dialog did not open on Root Board");
     await page.eval(`window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))`);
     await sleep(250);
-    console.log("[e2e] PASS 4/10: Global '?' keyboard shortcuts dialog works on Home Board.");
+    console.log("[e2e] PASS 4/11: Global '?' keyboard shortcuts dialog works on Root Board.");
 
-    // 5. Clicking sidebar "New thread" does NOT hit broken /new error page
-    const newThreadResult = await page.eval<string>(`(async () => {
-      const btn = document.querySelector('button[aria-label="New thread"]');
-      if (!btn) return 'missing';
-      btn.click();
-      await new Promise((r) => setTimeout(r, 700));
-      return document.body.innerText.includes('Could not open the link') ? 'broken_link_error' : location.pathname;
-    })()`);
-    assert(
-      newThreadResult !== "broken_link_error",
-      "Clicking sidebar 'New thread' crashed to 'Could not open the link'",
+    // Native scratch work should start a genuine draft without opening a conversation.
+    await chooseThreadDestination(page, "No project");
+    const scratchReady = await page.waitFor(
+      `location.pathname.includes('/draft') && !document.body.innerText.includes('Could not open the link')`,
     );
-    console.log(`[e2e] PASS 5/10: Sidebar 'New thread' works cleanly (${newThreadResult}).`);
+    assert(scratchReady, "No project did not open a native draft");
+    console.log("[e2e] PASS 5/11: Native New thread destination picker and scratch draft verified.");
 
-    // 6. Create real Project, Goal, Check, Manual Rule, and Custom TS Widget via live RPC
+    // 6. Create real Space, Goal, Check, Manual Rule, and Custom TS Widget via live RPC
     const seeded = await page.eval<{
-      projectId: string;
+      spaceId: string;
       goalId: string;
       checkId: string;
       ruleId: string;
@@ -693,14 +1380,14 @@ async function main(): Promise<void> {
         return body.result;
       };
       const mut = (id) => ({ mutationId: 'e2e_' + id + '_' + Date.now() });
-      const proj = await rpc('echo.projects.create', {
-        ...mut('proj'),
+      const space = await rpc('echo.spaces.create', {
+        ...mut('space'),
         name: 'Loftline',
         color: '#2dd4bf',
       });
       const goal = await rpc('echo.goals.create', {
         ...mut('goal'),
-        echoProjectId: proj.id,
+        spaceId: space.id,
         title: 'Viewer review: every finding fixed',
         closeMode: 'all_checks',
         loopEnabled: true,
@@ -719,21 +1406,21 @@ async function main(): Promise<void> {
       });
       const rule = await rpc('echo.rules.create', {
         ...mut('rule'),
-        echoProjectId: proj.id,
+        spaceId: space.id,
         text: 'Always run typecheck before proposing a merge',
       });
       const widget = await rpc('echo.widgets.create', {
         ...mut('widget'),
         slug: 'release-pulse',
         title: 'Release pulse',
-        description: 'Live project and goal readiness summary',
+        description: 'Live space and goal readiness summary',
         template: 'status',
         defaultSize: 'l',
       });
       const exported = await rpc('echo.widgets.export', { slug: widget.slug });
       const preview = await rpc('echo.widgets.previewImport', { jsonBundle: exported.bundleJson });
       return {
-        projectId: proj.id,
+        spaceId: space.id,
         goalId: goal.id,
         checkId: check.id,
         ruleId: rule.id,
@@ -746,7 +1433,7 @@ async function main(): Promise<void> {
     assert(seeded.exportHasZip && seeded.exportHasJson, "Widget export missing ZIP or JSON bundle");
     assert(seeded.importPreviewOk, "Widget JSON import preview failed");
 
-    // Verify Home Board shows unified sidebar (NO separate Projects section; idle Loftline under Idle),
+    // A quiet Space is visible once alongside the native sidebar sections. The Board
     // pairs Wide widgets in 2 cols, gives Orchestrator composer full rail width, uses prompt-first Add a widget dialog,
     // and supports distortion-free Board Edit Mode pointer DnD!
     await page.goto(`${baseUrl}/echo`, 1400);
@@ -754,23 +1441,17 @@ async function main(): Promise<void> {
       `Boolean(document.querySelector('[data-board-orchestrator-composer] [data-board-orchestrator-input]')) && document.body.innerText.includes('Loftline')`,
       8_000,
     );
-    await page.shot("e2e-03-home-populated");
-    const homePopInfo = await page.eval<{
+    await page.shot("e2e-03-root-populated");
+    const rootPopInfo = await page.eval<{
       hasLoftline: boolean;
-      hasRoboticEchoProjectLabel: boolean;
-      hasSeparateProjectsHeader: boolean;
-      loftlineUnderIdle: boolean;
+      quietSpaceCount: number;
+      hasIdleSection: boolean;
       twoColPairOk: boolean;
       composerWidth: number;
     }>(`(() => {
       const text = document.body.innerText;
       const sidebar = document.querySelector('[data-app-sidebar]');
-      const sidebarText = sidebar?.innerText ?? '';
-      const sidebarButtons = Array.from(sidebar?.querySelectorAll('button') ?? []);
-      const hasSeparateProjectsHeader = sidebarButtons.some((b) => /^Projects\s*\d*$/i.test(b.textContent?.trim() ?? ''));
-      const idleIdx = sidebarText.indexOf('Idle');
-      const loftlineIdx = sidebarText.indexOf('Loftline');
-      const loftlineUnderIdle = idleIdx >= 0 && loftlineIdx > idleIdx;
+      const quietSpaces = sidebar?.querySelectorAll('[data-sidebar-section="spaces"] [data-space-id="${seeded.spaceId}"]');
       const headings = Array.from(document.querySelectorAll('h2, h3, span, div')).filter(
         (el) => el.children.length === 0 && (el.textContent?.trim() === 'In progress' || el.textContent?.trim() === 'Landed')
       );
@@ -782,22 +1463,19 @@ async function main(): Promise<void> {
       const orchComposer = document.querySelector('[data-board-orchestrator-composer] > div')?.getBoundingClientRect();
       return {
         hasLoftline: text.includes('Loftline'),
-        hasRoboticEchoProjectLabel: text.includes('Echo project'),
-        hasSeparateProjectsHeader,
-        loftlineUnderIdle,
+        quietSpaceCount: quietSpaces?.length ?? 0,
+        hasIdleSection: Boolean(sidebar?.innerText.split(/\\n/).some((item) => /^Idle\\b/.test(item.trim()))),
         twoColPairOk,
         composerWidth: orchComposer ? Math.round(orchComposer.width) : 0,
       };
     })()`);
-    assert(homePopInfo.hasLoftline, "Populated Home missing Loftline project");
-    assert(!homePopInfo.hasRoboticEchoProjectLabel, "Sidebar still displays robotic 'Echo project' subtitle");
-    assert(!homePopInfo.hasSeparateProjectsHeader, "Home sidebar still has a separate 'Projects' fold header!");
-    assert(homePopInfo.loftlineUnderIdle, "Idle Loftline project did not appear under 'Idle' in unified Home sidebar");
-    assert(homePopInfo.twoColPairOk, "Home Board Wide widgets ('In progress' & 'Landed') did not pair side-by-side in 2 columns at 1440px");
-    assert(homePopInfo.composerWidth >= 330, `Floating Board Orchestrator composer was overly squeezed (${homePopInfo.composerWidth}px < 330px)`);
+    assert(rootPopInfo.hasLoftline, "Populated Root missing Loftline space");
+    assert(rootPopInfo.quietSpaceCount === 1 && !rootPopInfo.hasIdleSection, "Quiet Loftline Space should be listed once under Spaces");
+    assert(rootPopInfo.twoColPairOk, "Root Board Wide widgets ('In progress' & 'Landed') did not pair side-by-side in 2 columns at 1440px");
+    assert(rootPopInfo.composerWidth >= 330, `Floating Board Orchestrator composer was overly squeezed (${rootPopInfo.composerWidth}px < 330px)`);
 
     // Clicking the resting Board pill expands T3 Code's real ChatView composer; Escape collapses it cleanly back to the resting pill.
-    await page.eval(`document.querySelector('[data-board-orchestrator-composer] [data-board-orchestrator-input]')?.click()`);
+    await sampleComposerTransition(page, "board");
     const boardExpandedReady = await page.waitFor(
       `Boolean(document.querySelector('[data-board-orchestrator-composer] [data-echo-floating-composer-chat="true"] [contenteditable="true"]'))`,
       8_000,
@@ -836,6 +1514,7 @@ async function main(): Promise<void> {
         boardExpandedCheck.hostHeight <= 220,
       `Board expanded T3 composer check failed: ${JSON.stringify(boardExpandedCheck)}`,
     );
+    await exerciseConversationToggle(page, "board");
     await page.eval(`document.querySelector('[data-board-orchestrator-composer] [contenteditable="true"]')?.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))`);
     const boardCollapsedBack = await page.waitFor(
       `document.querySelector('[data-board-orchestrator-composer] [data-echo-floating-composer]')?.getAttribute('data-echo-floating-composer-state') === 'collapsed'`,
@@ -850,6 +1529,9 @@ async function main(): Promise<void> {
       5_000,
     );
     assert(editReady, "Board Edit mode did not activate with Add a widget and Done controls");
+    assert(await page.eval(`!document.querySelector('button[aria-label="Options for Brief"]') &&
+      document.querySelectorAll('[role="toolbar"][aria-label="Arrange Brief"]').length === 1`),
+      "Brief should have only the arrangement toolbar in edit mode");
     await sleep(250);
     await page.shot("e2e-03b2-board-edit-rest");
 
@@ -872,6 +1554,20 @@ async function main(): Promise<void> {
     })()`);
     assert(!addDialogCheck.hasBannedTemplates, "Add a widget dialog still shows banned starter templates!");
     assert(addDialogCheck.hasSections, "Add a widget dialog missing expected Built into Echo / Built for you / Build it UI");
+    assert(await page.eval(`document.querySelector('[data-slot="dialog-popup"] [data-widget-icon-picker]')?.getBoundingClientRect().width > 0`),
+      "Board widget builder is missing its icon picker");
+    await page.resize(390, 844, true);
+    assert(await page.eval(`(() => {
+      const row = document.querySelector('[data-widget-appearance]');
+      const picker = row?.querySelector('[data-widget-icon-picker]')?.getBoundingClientRect();
+      const name = row?.querySelector('[data-widget-appearance-title]')?.getBoundingClientRect();
+      return picker && name && picker.width > 0 && name.width > 80 &&
+        picker.left >= 0 && picker.right < name.left && name.right <= innerWidth &&
+        row.scrollWidth <= row.clientWidth + 1 &&
+        Math.abs(picker.y + picker.height / 2 - name.y - name.height / 2) <= 1;
+    })()`), "Widget icon and name must fit on one row at phone width");
+    await page.shot("e2e-03b-add-widget-phone");
+    await page.resize(1440, 900);
     await page.eval(`Array.from(document.querySelectorAll('[data-slot="dialog-popup"] button')).find((b) => b.textContent?.trim() === 'Close')?.click()`);
     const addDialogClosed = await page.waitFor(`!document.querySelector('[data-slot="dialog-popup"]')`, 5_000);
     assert(addDialogClosed, "Add a widget dialog did not close when clicking Close");
@@ -1076,60 +1772,31 @@ async function main(): Promise<void> {
     );
     assert(opsBoardDeleted, "Deleting custom board 'Ops' did not remove it and return to default Board");
 
-    // Verify Project Board has clean header (NO redundant project breadcrumb, NO 'Settings and rules' tab)
-    await page.goto(`${baseUrl}/echo/projects/${seeded.projectId}/board`, 1000);
+    // Scope, tabs and settings stay visible without adding a separate settings tab.
+    await page.goto(`${baseUrl}/echo/spaces/${seeded.spaceId}`, 1000);
     await page.waitFor(`document.body.innerText.includes('Viewer review')`, 8_000);
-    await page.shot("e2e-04-project-board");
-    const projBoardCheck = await page.eval<{
+    await page.shot("e2e-04-space-board");
+    const spaceBoardCheck = await page.eval<{
       hasGoal: boolean;
       headerText: string;
     }>(`(() => ({
       hasGoal: document.body.innerText.includes('Viewer review'),
-      headerText: document.querySelector('main header')?.innerText ?? '',
+      headerText: document.querySelector('nav[aria-label="Board path"]')?.innerText ?? '',
     }))()`);
-    assert(projBoardCheck.hasGoal, "Project board missing created goal");
+    assert(spaceBoardCheck.hasGoal, "Space board missing created goal");
     assert(
-      !projBoardCheck.headerText.includes("Settings and rules") &&
-        !projBoardCheck.headerText.includes("Loftline"),
-      `Project Board header still has redundant project prefix or 'Settings and rules' button: ${JSON.stringify(projBoardCheck)}`,
+      !spaceBoardCheck.headerText.includes("Settings and rules") &&
+        spaceBoardCheck.headerText.includes("Loftline") && !spaceBoardCheck.headerText.includes("/"),
+      `Expected Space identity followed by board tabs: ${JSON.stringify(spaceBoardCheck)}`,
     );
 
-    // Verify ProjectSwitcher order: Orchestrator first, Project settings below Add repository, NO "Waiting on you" group
-    await page.eval(`document.querySelector('button[aria-label$="pages and project switcher"]')?.click()`);
-    const switcherMenuReady = await page.waitFor(`Boolean(document.querySelector('[data-slot="menu-popup"]'))`, 4_000);
-    assert(switcherMenuReady, "ProjectSwitcher dropdown did not open");
-    await sleep(150);
-    await page.shot("e2e-04b-project-switcher");
-    const switcherCheck = await page.eval<{
-      items: Array<string>;
-      groupLabels: Array<string>;
-    }>(`(() => {
-      const popup = document.querySelector('[data-slot="menu-popup"]');
-      const items = Array.from(popup?.querySelectorAll('[role="menuitem"]') ?? []).map((el) => (el.textContent ?? '').trim());
-      const groupLabels = Array.from(popup?.querySelectorAll('[data-slot="menu-group-label"]') ?? []).map((el) => (el.textContent ?? '').trim());
-      return { items, groupLabels };
-    })()`);
-    assert(
-      switcherCheck.items[0] === "Orchestrator",
-      `ProjectSwitcher first item must be Orchestrator (got: ${JSON.stringify(switcherCheck.items)})`,
-    );
-    const addRepoIdx = switcherCheck.items.indexOf("Add repository");
-    const projSettingsIdx = switcherCheck.items.indexOf("Project settings");
-    assert(
-      addRepoIdx >= 0 && projSettingsIdx === addRepoIdx + 1,
-      `Project settings must sit directly after Add repository: ${JSON.stringify(switcherCheck.items)}`,
-    );
-    assert(
-      !switcherCheck.groupLabels.includes("Waiting on you"),
-      `ProjectSwitcher must not render a separate 'Waiting on you' section: ${JSON.stringify(switcherCheck.groupLabels)}`,
-    );
-    // Navigate via Orchestrator item in ProjectSwitcher & verify Project Orchestrator header + Actions surface + bottom-pinned sidebar shelf
-    await page.eval(`Array.from(document.querySelectorAll('[data-slot="menu-popup"] [role="menuitem"]')).find((el) => (el.textContent ?? '').trim() === 'Orchestrator')?.click()`);
-    const projOrchReady = await page.waitFor(
-      `Boolean(document.querySelector('[data-echo-orchestrator-view][data-echo-orch-scope="${seeded.projectId}"] [contenteditable="true"]'))`,
+    await verifySpacePicker(page, ["Loftline"], "e2e-04b-space-switcher");
+    await chooseThreadDestination(page, "Orchestrator");
+    const spaceOrchReady = await page.waitFor(
+      `Boolean(document.querySelector('[data-echo-orchestrator-view][data-echo-orch-scope="${seeded.spaceId}"] [contenteditable="true"]'))`,
       12_000,
     );
-    assert(projOrchReady, "Clicking Orchestrator in ProjectSwitcher did not open Project Orchestrator");
+    assert(spaceOrchReady, "Native picker did not resolve the Space Orchestrator");
     await page.eval(`(() => {
       const toggle = document.querySelector('[data-right-panel-toggle]');
       if (toggle && toggle.getAttribute('aria-pressed') !== 'true') toggle.click();
@@ -1138,9 +1805,9 @@ async function main(): Promise<void> {
     await page.eval(`document.querySelector('[data-echo-surface-option="actions"]')?.click()`);
     await page.waitFor(`Boolean(document.querySelector('[data-echo-orchestrator-right-panel] [data-echo-actions-surface]'))`, 5_000);
     await sleep(250);
-    const projOrchCheck = await page.eval<{
+    const spaceOrchCheck = await page.eval<{
       hasBackBoardBtn: boolean;
-      hasBrainIconInCrumb: boolean;
+      hasThreadCrumb: boolean;
       headerTop: number;
       tabbarTop: number;
       headerHeight: number;
@@ -1148,12 +1815,13 @@ async function main(): Promise<void> {
     }>(`(() => {
       const view = document.querySelector('[data-echo-orchestrator-view]');
       const header = view?.querySelector('header');
+      const current = header?.querySelector('nav[aria-label="Orchestrator path"] [aria-current="page"]');
       const tabbar = view?.querySelector('[data-right-panel-tabbar]');
       const hr = header?.getBoundingClientRect();
       const tr = tabbar?.getBoundingClientRect();
       return {
         hasBackBoardBtn: Array.from(header?.querySelectorAll('button') ?? []).some((b) => (b.textContent ?? '').trim() === 'Board'),
-        hasBrainIconInCrumb: Boolean(header?.querySelector('nav[aria-label="Orchestrator path"] svg')),
+        hasThreadCrumb: current?.textContent.trim() === 'Orchestrator' && !current.querySelector('svg'),
         headerTop: Math.round(hr?.top ?? -1),
         tabbarTop: Math.round(tr?.top ?? -1),
         headerHeight: Math.round(hr?.height ?? -1),
@@ -1161,24 +1829,24 @@ async function main(): Promise<void> {
       };
     })()`);
     assert(
-      !projOrchCheck.hasBackBoardBtn &&
-        !projOrchCheck.hasBrainIconInCrumb &&
-        projOrchCheck.headerTop === projOrchCheck.tabbarTop &&
-        Math.abs(projOrchCheck.headerHeight - projOrchCheck.tabbarHeight) <= 1,
-      `Project OrchestratorView header check failed: ${JSON.stringify(projOrchCheck)}`,
+      !spaceOrchCheck.hasBackBoardBtn &&
+        spaceOrchCheck.hasThreadCrumb &&
+        spaceOrchCheck.headerTop === spaceOrchCheck.tabbarTop &&
+        Math.abs(spaceOrchCheck.headerHeight - spaceOrchCheck.tabbarHeight) <= 1,
+      `Space OrchestratorView header check failed: ${JSON.stringify(spaceOrchCheck)}`,
     );
-    await page.shot("e2e-04c-project-orchestrator");
-    // Return to Project Board for remaining project board checks
-    await page.goto(`${baseUrl}/echo/projects/${seeded.projectId}/board`, 800);
+    await page.shot("e2e-04c-space-orchestrator");
+    // Return to Space Board for remaining space board checks
+    await page.goto(`${baseUrl}/echo/spaces/${seeded.spaceId}`, 800);
     await page.waitFor(`document.body.innerText.includes('Viewer review')`, 8_000);
 
     // Verify New Goal dialog layout (clean stacked Due date + non-overflowing segmented toggles!)
     await page.eval(`Array.from(document.querySelectorAll('main button')).find((b) => b.textContent?.includes('New goal'))?.click()`);
     const newGoalDialogReady = await page.waitFor(
-      `Boolean(document.querySelector('[data-slot="dialog-popup"] input#echo-new-goal-due'))`,
+      `Boolean(document.querySelector('[data-slot="dialog-popup"] button#echo-new-goal-due'))`,
       4_000,
     );
-    assert(newGoalDialogReady, "New goal dialog did not open from Project Board");
+    assert(newGoalDialogReady, "New goal dialog did not open from Space Board");
     await sleep(200);
     await page.shot("e2e-06a-new-goal-dialog");
     const newGoalLayout = await page.eval<{
@@ -1189,7 +1857,7 @@ async function main(): Promise<void> {
       const toggles = Array.from(popup?.querySelectorAll('[data-slot="toggle-group"] [data-slot="toggle"]') ?? []);
       const togglesFit = toggles.length === 3 && toggles.every((el) => el.scrollWidth <= el.clientWidth + 1);
       const dueLabel = popup?.querySelector('label[for="echo-new-goal-due"]');
-      const dueInput = popup?.querySelector('input#echo-new-goal-due');
+      const dueInput = popup?.querySelector('button#echo-new-goal-due');
       const dueStackedCleanly = Boolean(
         dueLabel && dueInput && dueInput.getBoundingClientRect().top >= dueLabel.getBoundingClientRect().bottom - 1
       );
@@ -1199,14 +1867,15 @@ async function main(): Promise<void> {
       newGoalLayout.togglesFit && newGoalLayout.dueStackedCleanly,
       `New goal dialog layout broken: ${JSON.stringify(newGoalLayout)}`,
     );
+    await verifyGoalDate(page, "create");
     await page.eval(`Array.from(document.querySelectorAll('[data-slot="dialog-popup"] button')).find((b) => b.textContent?.trim() === 'Cancel')?.click()`);
     await page.waitFor(`!document.querySelector('[data-slot="dialog-popup"]')`, 3_000);
     await sleep(150);
 
-    // Verify legacy /echo/projects/:id/rules redirects cleanly into Settings -> Projects overlay (with Rules embedded!)
-    await page.goto(`${baseUrl}/echo/projects/${seeded.projectId}/rules`, 1400);
+    // Space rules belong to the native Settings page alongside the rest of the Space configuration.
+    await page.goto(`${baseUrl}/settings/spaces?spaceId=${seeded.spaceId}`, 1400);
     await page.shot("e2e-05-rules");
-    const rulesRedirectInfo = await page.eval<{
+    const spaceSettingsInfo = await page.eval<{
       pathname: string;
       inSettingsModal: boolean;
       breadcrumbText: string;
@@ -1218,11 +1887,11 @@ async function main(): Promise<void> {
       text: document.querySelector('[data-app-modal]')?.innerText ?? '',
     }))()`);
     assert(
-      rulesRedirectInfo.pathname === "/settings/projects" &&
-        rulesRedirectInfo.inSettingsModal &&
-        rulesRedirectInfo.breadcrumbText.includes("Projects") &&
-        rulesRedirectInfo.breadcrumbText.includes("Loftline"),
-      `Project rules did not open inside Settings -> Projects overlay: ${JSON.stringify(rulesRedirectInfo)}`,
+      spaceSettingsInfo.pathname === "/settings/spaces" &&
+        spaceSettingsInfo.inSettingsModal &&
+        spaceSettingsInfo.breadcrumbText.includes("Spaces") &&
+        await page.eval<boolean>(`Boolean(document.querySelector('[data-space-settings-id="${seeded.spaceId}"]'))`),
+      `Space rules did not open inside Settings -> Spaces overlay: ${JSON.stringify(spaceSettingsInfo)}`,
     );
     await page.eval(`(() => {
       const vp = document.querySelector('[data-app-modal] [data-settings-page-scroll]');
@@ -1230,29 +1899,23 @@ async function main(): Promise<void> {
     })()`);
     await sleep(300);
     await page.shot("e2e-05b-rules-bottom");
-    assert(!rulesRedirectInfo.text.includes("ActionGate"), "Rules in Settings -> Projects still leaks 'ActionGate' jargon!");
-    assert(rulesRedirectInfo.text.includes("Handle small things itself"), "Settings -> Projects missing 'Handle small things itself'");
+    assert(!spaceSettingsInfo.text.includes("ActionGate"), "Rules in Settings -> Spaces still leaks 'ActionGate' jargon!");
+    assert(spaceSettingsInfo.text.includes("Handle small things itself"), "Settings -> Spaces missing 'Handle small things itself'");
     assert(
-      rulesRedirectInfo.text.includes("Always run typecheck before proposing a merge"),
-      "Manually created rule missing in Settings -> Projects",
+      spaceSettingsInfo.text.includes("Always run typecheck before proposing a merge"),
+      "Manually created rule missing in Settings -> Spaces",
     );
 
-    // Click 'Projects' in Settings breadcrumb -> overview shows Loftline and hides ALL internal Echo workspaces!
-    await page.eval(`Array.from(document.querySelectorAll('[data-app-modal] header button')).find((b) => b.textContent?.trim() === 'Projects')?.click()`);
-    await sleep(400);
-    await page.shot("e2e-05c-settings-projects");
-    const projectsOverviewText = await page.eval<string>("document.querySelector('[data-app-modal]')?.innerText ?? ''");
-    assert(
-      projectsOverviewText.includes("Loftline") &&
-        !projectsOverviewText.includes("Echo Home Orchestrator") &&
-        !projectsOverviewText.includes("Echo Orchestrator —") &&
-        !projectsOverviewText.includes("Widget · "),
-      `Settings -> Projects overview leaked internal Echo workspaces or missed Loftline: ${projectsOverviewText.slice(0, 400)}`,
-    );
+    await verifySpaceAppearance(page, baseUrl, seeded.spaceId);
+    await verifySidebarAppearance(page, baseUrl);
+
+    await verifySpaceSettingsOverview(page, baseUrl, seeded.spaceId);
 
     // Verify Goal page (clean icon-only Pause + Edit header with NO overflow menu; Delete goal lives strictly inside Edit mode!)
-    await page.goto(`${baseUrl}/echo/projects/${seeded.projectId}/goals/${seeded.goalId}`, 1400);
+    await page.goto(`${baseUrl}/echo/spaces/${seeded.spaceId}/goals/${seeded.goalId}`, 1400);
+    await verifySpacePath(page, "Goal", seeded.spaceId, "lucide-target");
     await page.shot("e2e-06-goal");
+    await verifyGoalDate(page, "edit");
     const goalHeaderCheck = await page.eval<{
       hasCheckText: boolean;
       hasRunNow: boolean;
@@ -1298,12 +1961,12 @@ async function main(): Promise<void> {
     assert(goalEditControlsReady, "Goal edit mode did not expose Delete goal and Done controls");
     await page.eval(`Array.from(document.querySelectorAll('main header button')).find((b) => (b.textContent ?? '').trim() === 'Done')?.click()`);
     await page.waitFor(`!document.querySelector('main header button[aria-label="Delete goal"]')`, 3_000);
-    console.log("[e2e] PASS 6/10: Project, Goal, Check edit, Rules, and Board flows verified end-to-end.");
+    console.log("[e2e] PASS 6/11: Space, Goal, Check edit, Rules, and Board flows verified end-to-end.");
 
     // 7. Dedicated Widget Builder Thread + Completed-Only Board Placement + Settings Overlay Widgets & Split Studio
-    const homeSettingsFile = Path.join(echoHome, "orchestrators", "home", ".claude", "settings.local.json");
-    assert(Fs.existsSync(homeSettingsFile), `Expected Home orchestrator settings at ${homeSettingsFile}`);
-    const homeClaudeSettings = JSON.parse(Fs.readFileSync(homeSettingsFile, "utf8")) as {
+    const rootSettingsFile = Path.join(echoHome, "orchestrators", "root", ".claude", "settings.local.json");
+    assert(Fs.existsSync(rootSettingsFile), `Expected Root orchestrator settings at ${rootSettingsFile}`);
+    const rootClaudeSettings = JSON.parse(Fs.readFileSync(rootSettingsFile, "utf8")) as {
       permissions?: {
         disableBypassPermissionsMode?: string;
         disableAutoMode?: string;
@@ -1312,30 +1975,30 @@ async function main(): Promise<void> {
       };
     };
     assert(
-      homeClaudeSettings.permissions?.disableBypassPermissionsMode === "disable" &&
-        homeClaudeSettings.permissions?.disableAutoMode === "disable",
-      `Home orchestrator .claude/settings.local.json missing locked bypass/auto mode disables: ${JSON.stringify(homeClaudeSettings)}`,
+      rootClaudeSettings.permissions?.disableBypassPermissionsMode === "disable" &&
+        rootClaudeSettings.permissions?.disableAutoMode === "disable",
+      `Root orchestrator .claude/settings.local.json missing locked bypass/auto mode disables: ${JSON.stringify(rootClaudeSettings)}`,
     );
     for (const deniedTool of ["Bash(*)", "Read(*)", "Grep(*)", "Edit(*)", "Write(*)"]) {
       assert(
-        homeClaudeSettings.permissions?.deny?.includes(deniedTool),
-        `Home orchestrator .claude/settings.local.json missing deny rule for ${deniedTool}`,
+        rootClaudeSettings.permissions?.deny?.includes(deniedTool),
+        `Root orchestrator .claude/settings.local.json missing deny rule for ${deniedTool}`,
       );
     }
 
-    const homeMcpFile = Path.join(echoHome, "orchestrators", "home", ".mcp.json");
-    assert(Fs.existsSync(homeMcpFile), `Expected Home .mcp.json at ${homeMcpFile}`);
-    const homeMcpCfg = JSON.parse(Fs.readFileSync(homeMcpFile, "utf8")) as {
+    const rootMcpFile = Path.join(echoHome, "orchestrators", "root", ".mcp.json");
+    assert(Fs.existsSync(rootMcpFile), `Expected Root .mcp.json at ${rootMcpFile}`);
+    const rootMcpCfg = JSON.parse(Fs.readFileSync(rootMcpFile, "utf8")) as {
       mcpServers?: { echo?: { headers?: { Authorization?: string } } };
     };
-    const homeAuthHeader = homeMcpCfg.mcpServers?.echo?.headers?.Authorization ?? "";
-    assert(homeAuthHeader.startsWith("Bearer "), "Missing Home MCP bearer token");
+    const rootAuthHeader = rootMcpCfg.mcpServers?.echo?.headers?.Authorization ?? "";
+    assert(rootAuthHeader.startsWith("Bearer "), "Missing Root MCP bearer token");
 
     // Verify Streamable HTTP MCP transport routes on real Master server:
     // GET /api/echo/mcp MUST return 405 (never fall through to GET * SPA index.html!), DELETE MUST return 204.
     const mcpGetRes = await fetch(`${baseUrl}/api/echo/mcp`, {
       method: "GET",
-      headers: { accept: "text/event-stream", authorization: homeAuthHeader },
+      headers: { accept: "text/event-stream", authorization: rootAuthHeader },
     });
     assert(
       mcpGetRes.status === 405,
@@ -1343,7 +2006,7 @@ async function main(): Promise<void> {
     );
     const mcpDeleteRes = await fetch(`${baseUrl}/api/echo/mcp`, {
       method: "DELETE",
-      headers: { authorization: homeAuthHeader },
+      headers: { authorization: rootAuthHeader },
     });
     assert(
       mcpDeleteRes.status === 204,
@@ -1358,9 +2021,9 @@ async function main(): Promise<void> {
     ].find((candidate) => Fs.existsSync(candidate));
     assert(Boolean(settingsJsonFile), `Expected T3 settings.json under ${baseDir}`);
     const settingsRawText = Fs.readFileSync(settingsJsonFile!, "utf8");
-    const homeRawToken = homeAuthHeader.replace(/^Bearer\s+/i, "");
+    const rootRawToken = rootAuthHeader.replace(/^Bearer\s+/i, "");
     assert(
-      !settingsRawText.includes(homeRawToken),
+      !settingsRawText.includes(rootRawToken),
       "T3 settings.json must NEVER store the Echo MCP bearer token in plaintext!",
     );
     const settingsParsed = JSON.parse(settingsRawText) as {
@@ -1391,7 +2054,7 @@ async function main(): Promise<void> {
     );
     assert(
       registeredEchoEntries.length >= 2,
-      `Expected at least Home + Project Echo MCP registrations in T3 settings.json, found ${registeredEchoEntries.length}: ${settingsRawText}`,
+      `Expected at least Root + Space Echo MCP registrations in T3 settings.json, found ${registeredEchoEntries.length}`,
     );
 
     const callMcp = async (auth: string, name: string, args: Record<string, unknown>, expectError = false) => {
@@ -1399,10 +2062,10 @@ async function main(): Promise<void> {
         method: "POST",
         headers: { "content-type": "application/json", authorization: auth },
         body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } }),
-        signal: AbortSignal.timeout(45_000),
+        signal: AbortSignal.timeout(name === "echo_upsert_widget" ? 90_000 : 45_000),
       }).catch((err) => {
         throw new Error(
-          `MCP ${name} fetch failed: ${err instanceof Error ? err.message : String(err)}\nServer logs tail:\n${combinedLogs.slice(-2000)}`,
+          `MCP ${name} fetch failed: ${err instanceof Error ? err.message : String(err)}\nServer logs tail:\n${logTail()}`,
         );
       });
       const json = (await res.json()) as {
@@ -1417,12 +2080,12 @@ async function main(): Promise<void> {
       return JSON.parse(json.result?.content?.[0]?.text ?? "{}") as Record<string, unknown>;
     };
 
-    // Home orchestrator MUST reject direct echo_upsert_widget and instead delegate via echo_build_widget!
-    await callMcp(homeAuthHeader, "echo_upsert_widget", { slug: "fip-radio", commitMessage: "nope", files: {} }, true);
-    const buildStarted = await callMcp(homeAuthHeader, "echo_build_widget", {
+    // Root orchestrator MUST reject direct echo_upsert_widget and instead delegate via echo_build_widget!
+    await callMcp(rootAuthHeader, "echo_upsert_widget", { slug: "fip-radio", commitMessage: "nope", files: {} }, true);
+    const buildStarted = await callMcp(rootAuthHeader, "echo_build_widget", {
       slug: "fip-radio",
       prompt: "Build a French FIP Radio live audio widget",
-      placeOnHomeBoard: true,
+      placeOnRootBoard: true,
     });
     assert(
       buildStarted.slug === "fip-radio" &&
@@ -1441,9 +2104,9 @@ async function main(): Promise<void> {
       (JSON.parse(Fs.readFileSync(builderMcpFile, "utf8")) as {
         mcpServers?: { echo?: { headers?: { Authorization?: string } } };
       }).mcpServers?.echo?.headers?.Authorization ?? "";
-    assert(builderAuthHeader.startsWith("Bearer ") && builderAuthHeader !== homeAuthHeader, "Widget builder must have its own isolated MCP token");
+    assert(builderAuthHeader.startsWith("Bearer ") && builderAuthHeader !== rootAuthHeader, "Widget builder must have its own isolated MCP token");
 
-    // CRITICAL: While status === "building", widget MUST NOT appear on Home Board AND boards.placeWidget MUST reject it!
+    // CRITICAL: While status === "building", widget MUST NOT appear on Root Board AND boards.placeWidget MUST reject it!
     await page.goto(`${baseUrl}/echo`, 1200);
     const buildingBoardCheck = await page.eval<{
       fipShownOnBoard: boolean;
@@ -1467,7 +2130,7 @@ async function main(): Promise<void> {
           method: 'echo.boards.placeWidget',
           payload: {
             mutationId: 'e2e_place_building_' + Date.now(),
-            boardId: 'board_home_default',
+            boardId: 'board_root_default',
             widgetId: fip.id,
             size: 'l',
           },
@@ -1476,7 +2139,7 @@ async function main(): Promise<void> {
       const placeJson = await placeRes.json();
       return {
         fipShownOnBoard: boardGridText.includes('FIP Radio') || boardGridText.includes('fip-radio'),
-        builderLeakedToSidebar: sidebarText.includes('Widget ·') || sidebarText.includes('fip-radio'),
+        builderLeakedToSidebar: sidebarText.includes('Echo Widget - ') || sidebarText.includes('fip-radio'),
         placeRejected: placeJson.ok === false,
         sidebarText: sidebarText.slice(0, 600),
       };
@@ -1484,7 +2147,7 @@ async function main(): Promise<void> {
     assert(!buildingBoardCheck.fipShownOnBoard, "Widget appeared on Board BEFORE build completed!");
     assert(
       !buildingBoardCheck.builderLeakedToSidebar,
-      `Dedicated widget builder thread leaked into Home sidebar! Sidebar text: ${JSON.stringify(buildingBoardCheck.sidebarText)}`,
+      `Dedicated widget builder thread leaked into Root sidebar! Sidebar text: ${JSON.stringify(buildingBoardCheck.sidebarText)}`,
     );
     assert(buildingBoardCheck.placeRejected, "boards.placeWidget did not reject a building widget!");
 
@@ -1497,6 +2160,7 @@ async function main(): Promise<void> {
     assert(studioBuildingReady, "Settings Overlay Widget Studio did not show building state for fip-radio");
     await sleep(400);
     await page.shot("e2e-07-studio-building");
+    await setBuildingWidgetAppearance(page);
 
     // Failed build attempt via widget builder token MUST stay 'building' and NOT appear on any board!
     const failedUpsert = await callMcp(builderAuthHeader, "echo_upsert_widget", {
@@ -1512,7 +2176,7 @@ async function main(): Promise<void> {
       `Broken build should remain building and off-board: ${JSON.stringify(failedUpsert)}`,
     );
 
-    // Complete build via dedicated widget builder token -> validates, refreshes, and auto-places on Home Board!
+    // Complete build via dedicated widget builder token -> validates, refreshes, and auto-places on Root Board!
     const fipUpsert = await callMcp(builderAuthHeader, "echo_upsert_widget", {
       slug: "fip-radio",
       commitMessage: "Create FIP Radio live audio widget",
@@ -1560,7 +2224,7 @@ export default defineWidget({
       fipUpsert.status === "ok" &&
         fipUpsert.completed === true &&
         fipUpsert.refreshed === true &&
-        fipUpsert.placedOnBoardId === "board_home_default",
+        fipUpsert.placedOnBoardId === "board_root_default",
       `Dedicated widget builder FIP Radio upsert failed: ${JSON.stringify(fipUpsert)}`,
     );
 
@@ -1573,6 +2237,19 @@ export default defineWidget({
       typeof fipFiles["index.ts"] === "string" && fipFiles["index.ts"].includes("ui.audio"),
       `Widget builder echo_read_widget missing index.ts: ${JSON.stringify(fipRead)}`,
     );
+    const sourceManifest = JSON.parse(fipFiles["widget.json"] ?? "{}");
+    assert(sourceManifest.title === "FIP Radio" && sourceManifest.icon === "radio", "Customization rewrote the builder's manifest");
+    const exportedAppearance = await page.eval<boolean>(`(async () => {
+      const response = await fetch('/api/echo/rpc', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ method: 'echo.widgets.export', payload: { slug: 'fip-radio' } }),
+      });
+      const bundle = JSON.parse((await response.json()).result.bundleJson);
+      const { title, icon } = JSON.parse(bundle.files['widget.json']);
+      return title === '${fipTitle}' && icon.kind === 'lucide' && icon.name === 'music' && icon.color === 'violet';
+    })()`);
+    assert(exportedAppearance, "Widget export lost the user's chosen title, icon or color");
 
     // Verify completed FIP Radio snaps LIVE inside Settings Overlay Split Studio (with embedded dedicated builder thread!)
     const fipStudioReady = await page.waitFor(
@@ -1580,6 +2257,9 @@ export default defineWidget({
       12_000,
     );
     assert(fipStudioReady, "Settings Overlay Split Studio did not render live FIP Radio audio + dedicated builder ChatView");
+    const customizedStudio = `Array.from(document.querySelectorAll('[data-app-modal] header h1')).some(h =>
+      h.textContent.trim() === '${fipTitle}' && h.closest('header').querySelector('svg.lucide-music')?.closest('[data-widget-icon="lucide"]'))`;
+    assert(await page.waitFor(customizedStudio), "Widget builder overwrote the custom Studio title or icon");
     await sleep(400);
     await page.shot("e2e-07b-fip-radio-widget");
     const fipStudio = await page.eval<{
@@ -1651,16 +2331,15 @@ export default defineWidget({
     );
 
     // Click 'Widgets' in Settings Overlay breadcrumb -> navigates cleanly to /settings/widgets inside Settings modal!
-    const widgetsCrumbWorked = await page.eval<boolean>(`(async () => {
-      const modal = document.querySelector('[data-app-modal]');
-      const btn = Array.from(modal?.querySelectorAll('header button') ?? []).find((b) => b.textContent?.trim() === 'Widgets');
-      if (!btn) return false;
-      btn.click();
-      await new Promise((r) => setTimeout(r, 500));
-      return location.pathname === '/settings/widgets';
-    })()`);
-    assert(widgetsCrumbWorked, "Clicking 'Widgets' breadcrumb in Settings Overlay Studio did not navigate to /settings/widgets");
-    await sleep(300);
+    await page.eval(`document.querySelector('[data-app-modal] header nav[aria-label="Settings breadcrumb"] button').click()`);
+    const widgetsCrumbWorked = await page.waitFor(`
+      location.pathname === '/settings/widgets' &&
+      document.querySelector('[data-app-modal] header nav[aria-label="Settings breadcrumb"] [aria-current="page"]')?.innerText.trim() === 'Widgets'`);
+    assert(widgetsCrumbWorked, "Clicking 'Widgets' did not render the Widgets library breadcrumb");
+    assert(await page.waitFor(`(() => {
+      const row = document.querySelector('[data-widget-row="fip-radio"]');
+      return row?.innerText.includes('${fipTitle}') && row.querySelector('svg.lucide-music');
+    })()`), "Widgets library lost the custom FIP title or icon");
     await page.shot("e2e-07a-widgets-library");
     const libraryBreadcrumbRects = await page.eval<{
       settings: { left: number; top: number; width: number; height: number };
@@ -1699,15 +2378,16 @@ export default defineWidget({
       libText.includes("Widgets") &&
         libText.includes("Release pulse") &&
         libText.includes("FIP Radio") &&
-        libText.includes("By project") &&
+        libText.includes("By space") &&
         libText.includes("Build widget"),
       `Settings Overlay Widgets Library (/settings/widgets) missing expected widgets or 'Build widget' control: ${libText.slice(0, 600)}`,
     );
     const settingsNavOrder = await page.eval<{
       hasEchoHeading: boolean;
       widgetsRightAfterSnapshots: boolean;
+      hasNativeAndSpaceSettings: boolean;
     }>(`(() => {
-      const nav = document.querySelector('[data-app-modal] nav[role="navigation"]');
+      const nav = document.querySelector('[data-app-modal]');
       const headings = Array.from(nav?.querySelectorAll('h3') ?? [])
         .filter((h) => !h.className.includes('sr-only'))
         .map((h) => h.textContent?.trim());
@@ -1718,32 +2398,51 @@ export default defineWidget({
       const widgIdx = sections.indexOf('/settings/widgets');
       return {
         hasEchoHeading: headings.includes('Echo'),
+        hasNativeAndSpaceSettings: sections.includes('/settings/spaces') && sections.includes('/settings/projects'),
         widgetsRightAfterSnapshots: snapIdx >= 0 && widgIdx === snapIdx + 1,
       };
     })()`);
     assert(
-      !settingsNavOrder.hasEchoHeading && settingsNavOrder.widgetsRightAfterSnapshots,
+      !settingsNavOrder.hasEchoHeading && settingsNavOrder.widgetsRightAfterSnapshots && settingsNavOrder.hasNativeAndSpaceSettings,
       `Settings sidebar must omit 'Echo' group heading and place Widgets directly below Snapshots: ${JSON.stringify(settingsNavOrder)}`,
     );
+    await page.eval(`Array.from(document.querySelectorAll('[data-app-modal] button')).find(b => b.textContent.trim() === 'Build widget').click()`);
+    assert(await page.waitFor(`document.querySelector('#echo-build-widget-prompt') &&
+      document.querySelector('[data-slot="dialog-popup"] [data-widget-icon-picker]')?.getBoundingClientRect().width > 0`),
+      "Widgets library builder is missing its icon picker");
+    await page.shot("e2e-07-library-build");
+    await page.pressEscape();
+    assert(await page.waitFor(`!document.querySelector('#echo-build-widget-prompt')`), "Cannot cancel the widget builder");
 
     // Verify legacy /echo/widgets/fip-radio cleanly redirects to /settings/widgets/fip-radio
-    await page.goto(`${baseUrl}/echo/widgets/fip-radio`, 1000);
+    await page.goto(`${baseUrl}/echo/widgets/fip-radio`, 0);
+    await page.waitFor("location.pathname === '/settings/widgets/fip-radio'");
     const redirectedPath = await page.eval<string>("location.pathname");
     assert(
       redirectedPath === "/settings/widgets/fip-radio",
       `Expected /echo/widgets/fip-radio to redirect to /settings/widgets/fip-radio, got ${redirectedPath}`,
     );
 
-    await page.goto(`${baseUrl}/settings/widgets/${seeded.widgetSlug}`, 1500);
+    await page.goto(`${baseUrl}/settings/widgets/${seeded.widgetSlug}`, 0);
+    await page.waitFor(`(() => {
+      const text = document.querySelector('[data-app-modal]')?.innerText ?? '';
+      return text.includes('Release pulse') && text.includes('Add to board');
+    })()`);
     await page.shot("e2e-07-widget-studio");
     const widgetText = await page.eval<string>("document.querySelector('[data-app-modal]')?.innerText ?? ''");
-    assert(widgetText.includes("Release pulse"), "Settings Overlay Widget Studio missing Release pulse");
+    assert(widgetText.includes("Release pulse"), `Settings Overlay Widget Studio missing Release pulse: ${widgetText.slice(0, 400)}`);
     assert(!widgetText.includes("needs_approval"), "Widget Studio leaked raw snake_case 'needs_approval'");
     assert(widgetText.includes("Add to board"), "Widget Studio missing 'Add to board' control");
 
-    // NOW visit Home Board -> completed FIP Radio widget IS automatically placed and playable on the Board!
-    await page.goto(`${baseUrl}/echo`, 1400);
-    await page.shot("e2e-07c-home-with-fip-radio");
+    // NOW visit Root Board -> completed FIP Radio widget IS automatically placed and playable on the Board!
+    await page.goto(`${baseUrl}/echo`, 0);
+    await page.waitFor(`location.pathname === '/echo' &&
+      document.body.innerText.includes('FIP — Radio France') &&
+      document.querySelector('audio') && document.querySelector('button[aria-label*="Play"]')`);
+    await page.shot("e2e-07c-root-with-fip-radio");
+    assert(await page.waitFor(`Array.from(document.querySelectorAll('[data-board-grid] header h2')).some(h =>
+      h.textContent.trim() === '${fipTitle}' && h.closest('header').querySelector('svg.lucide-music'))`),
+      "Placed widget did not retain the title and icon chosen while building");
     const fipBoardCheck = await page.eval<{ hasFipTitle: boolean; hasAudioEl: boolean; hasPlayBtn: boolean }>(`(() => ({
       hasFipTitle: document.body.innerText.includes('FIP Radio') && document.body.innerText.includes('FIP — Radio France'),
       hasAudioEl: Boolean(document.querySelector('audio')),
@@ -1751,118 +2450,89 @@ export default defineWidget({
     }))()`);
     assert(
       fipBoardCheck.hasFipTitle && fipBoardCheck.hasAudioEl && fipBoardCheck.hasPlayBtn,
-      `Completed FIP Radio widget did not appear live on Home Board: ${JSON.stringify(fipBoardCheck)}`,
+      `Completed FIP Radio widget did not appear live on Root Board: ${JSON.stringify(fipBoardCheck)}`,
     );
-    console.log("[e2e] PASS 7/10: Settings Overlay Widgets + Split Studio, dedicated widget builder thread, completed-only board placement, and FIP Radio verified.");
+    await page.goto(`${baseUrl}/settings/widgets/fip-radio`, 0);
+    assert(await page.waitFor(customizedStudio), "Widget appearance did not survive reloading Studio");
+    await page.eval(`document.querySelector('[data-widget-appearance-edit]').click()`);
+    assert(await page.waitFor(`document.querySelector('[data-widget-appearance-reset]:enabled')`), "Missing widget appearance reset");
+    await page.eval(`document.querySelector('[data-widget-appearance-reset]').click()`);
+    assert(await page.waitFor(`document.querySelector('[data-widget-appearance-save]:enabled')`), "Cannot save widget appearance reset");
+    await page.eval(`document.querySelector('[data-widget-appearance-save]').click()`);
+    const resetVisible = await page.waitFor(`!document.querySelector('[data-widget-appearance]') &&
+      Array.from(document.querySelectorAll('[data-app-modal] header h1')).some(h =>
+        h.textContent.trim() === 'FIP Radio' && h.closest('header').querySelector('svg.lucide-radio'))`);
+    if (!resetVisible) await page.shot("widget-reset-failure");
+    assert(resetVisible, "Reset did not restore the manifest title and radio icon");
+    await page.goto(`${baseUrl}/echo`, 0);
+    // Widget Studio can already show the updated board behind its modal while
+    // the navigation is pending. Wait for the new, interactive workspace.
+    assert(await page.waitFor(`location.pathname === '/echo' && !document.querySelector('[data-app-modal]') &&
+      document.querySelector('[data-echo-route-shell]:not([inert]) [data-board-grid] header svg.lucide-radio') &&
+      !document.querySelector('[data-board-grid]').innerText.includes('${fipTitle}')`), "Board kept the reset widget appearance");
+    console.log("[e2e] PASS 7/11: Widget Studio, builder isolation, completed-only board placement, and FIP Radio appearance and reset verified.");
 
     // 8. Settings Overlay backdrop preservation over Echo routes + Environments, Labs, Access & About
-    // Open Settings via SPA navigation from Home Board (/echo) and assert Home Board stays mounted in place!
-    const homeSettingsBackdrop = await page.eval<{
-      opened: boolean;
-      pathname: string;
-      sameShellNode: boolean;
-      shellInert: boolean;
+    // The address changes before the Settings chunk has loaded. Check the actual dialog
+    // and the live shell together, both on Root and on a scoped workspace.
+    const openSettingsOverWorkspace = async () => {
+      const trigger = 'button[aria-label="Settings and environments"]';
+      assert(await page.waitFor(`document.querySelector('[data-echo-route-shell]') &&
+        document.querySelector('${trigger}')`), "Missing workspace or settings menu");
+      await page.eval(`window.__echoBgShell = document.querySelector('[data-echo-route-shell]');
+        document.querySelector('${trigger}').click()`);
+      const settings = `Array.from(document.querySelectorAll('[role="menuitem"]')).find(
+        (el) => el.textContent?.trim() === 'Settings')`;
+      assert(await page.waitFor(settings), "Missing Settings menu item");
+      await page.eval(`${settings}.click()`);
+      const opened = await page.waitFor(`location.pathname === '/settings/general' &&
+        document.querySelector('[data-app-modal] button[aria-label="Close"]') &&
+        document.querySelector('[data-echo-route-shell][inert]')`);
+      if (!opened) await page.shot("e2e-08-settings-open-failed");
+      assert(opened, "Settings did not open over an inert Echo workspace");
+      assert(
+        await page.eval(`window.__echoBgShell === document.querySelector('[data-echo-route-shell]')`),
+        "Opening Settings replaced the workspace shell",
+      );
+    };
+
+    await openSettingsOverWorkspace();
+    const rootSettingsBackdrop = await page.eval<{
       shellWidth: number;
       shellHeight: number;
-      hasHomeContentBehind: boolean;
-    }>(`(async () => {
-      const shellBefore = document.querySelector('[data-echo-route-shell]');
-      window.__echoBgShell = shellBefore;
-      const menuBtn = document.querySelector('button[aria-label="Settings and environments"]');
-      if (!menuBtn) return { opened: false, pathname: location.pathname, sameShellNode: false, shellInert: false, shellWidth: 0, shellHeight: 0, hasHomeContentBehind: false };
-      menuBtn.click();
-      await new Promise((r) => setTimeout(r, 250));
-      const settingsItem = Array.from(document.querySelectorAll('[role="menuitem"]')).find((el) => el.textContent?.trim() === 'Settings');
-      if (!settingsItem) return { opened: false, pathname: location.pathname, sameShellNode: false, shellInert: false, shellWidth: 0, shellHeight: 0, hasHomeContentBehind: false };
-      settingsItem.click();
-      const deadline = Date.now() + 6000;
-      while (Date.now() < deadline && !document.querySelector('[data-app-modal]')) {
-        await new Promise((r) => setTimeout(r, 100));
-      }
-      await new Promise((r) => setTimeout(r, 150));
-      const modal = document.querySelector('[data-app-modal]');
-      const shellAfter = document.querySelector('[data-echo-route-shell]');
-      const shellRect = shellAfter ? shellAfter.getBoundingClientRect() : { width: 0, height: 0 };
-      const shellText = shellAfter?.textContent ?? '';
+      hasRootContentBehind: boolean;
+    }>(`(() => {
+      const { width, height } = window.__echoBgShell.getBoundingClientRect();
+      const text = window.__echoBgShell.textContent;
       return {
-        opened: Boolean(modal) && location.pathname.startsWith('/settings/'),
-        pathname: location.pathname,
-        sameShellNode: Boolean(shellBefore) && shellBefore === shellAfter,
-        shellInert: Boolean(shellAfter?.inert),
-        shellWidth: Math.round(shellRect.width),
-        shellHeight: Math.round(shellRect.height),
-        hasHomeContentBehind: shellText.includes('FIP Radio') && shellText.includes('By project'),
+        shellWidth: Math.round(width),
+        shellHeight: Math.round(height),
+        hasRootContentBehind: text.includes('FIP Radio') && text.includes('By space'),
       };
     })()`);
-    await page.shot("e2e-08a-settings-over-home");
+    await page.shot("e2e-08a-settings-over-root");
     assert(
-      homeSettingsBackdrop.opened &&
-        homeSettingsBackdrop.sameShellNode &&
-        homeSettingsBackdrop.shellInert &&
-        homeSettingsBackdrop.shellWidth > 400 &&
-        homeSettingsBackdrop.shellHeight > 400 &&
-        homeSettingsBackdrop.hasHomeContentBehind,
-      `Settings modal unmounted or hid Home Board backdrop: ${JSON.stringify(homeSettingsBackdrop)}`,
+      rootSettingsBackdrop.shellWidth > 400 &&
+        rootSettingsBackdrop.shellHeight > 400 &&
+        rootSettingsBackdrop.hasRootContentBehind,
+      `Settings modal hid Root Board backdrop: ${JSON.stringify(rootSettingsBackdrop)}`,
     );
 
-    const closedBackToHome = await page.eval<{
-      returnedHome: boolean;
-      sameShellNode: boolean;
-      shellActive: boolean;
-    }>(`(async () => {
-      const closeBtn = Array.from(document.querySelectorAll('[data-app-modal] header button')).at(-1);
-      if (!closeBtn) return { returnedHome: false, sameShellNode: false, shellActive: false };
-      closeBtn.click();
-      await new Promise((r) => setTimeout(r, 600));
-      const shellNow = document.querySelector('[data-echo-route-shell]');
-      return {
-        returnedHome: location.pathname === '/echo' && !document.querySelector('[data-app-modal]'),
-        sameShellNode: Boolean(shellNow) && shellNow === window.__echoBgShell,
-        shellActive: Boolean(shellNow) && !shellNow.inert,
-      };
-    })()`);
+    await page.eval(`document.querySelector('[data-app-modal] button[aria-label="Close"]').click()`);
     assert(
-      closedBackToHome.returnedHome &&
-        closedBackToHome.sameShellNode &&
-        closedBackToHome.shellActive,
-      `Closing Settings did not cleanly restore live Home Board without remounting: ${JSON.stringify(closedBackToHome)}`,
+      await page.waitFor(`location.pathname === '/echo' && !document.querySelector('[data-app-modal]') &&
+        window.__echoBgShell === document.querySelector('[data-echo-route-shell]') &&
+        !window.__echoBgShell.inert`),
+      "Closing Settings did not restore the live Root Board without remounting",
     );
 
-    // Also verify Project Orchestrator route stays mounted with project scope behind Settings!
-    await page.goto(`${baseUrl}/echo/projects/${seeded.projectId}/orchestrator`, 1200);
-    const projectSettingsBackdrop = await page.eval<{
-      opened: boolean;
-      sameShellNode: boolean;
-      shellInert: boolean;
-      orchScopeMatchesProject: boolean;
-    }>(`(async () => {
-      const shellBefore = document.querySelector('[data-echo-route-shell]');
-      const menuBtn = document.querySelector('button[aria-label="Settings and environments"]');
-      if (!menuBtn) return { opened: false, sameShellNode: false, shellInert: false, orchScopeMatchesProject: false };
-      menuBtn.click();
-      await new Promise((r) => setTimeout(r, 250));
-      const settingsItem = Array.from(document.querySelectorAll('[role="menuitem"]')).find((el) => el.textContent?.trim() === 'Settings');
-      if (!settingsItem) return { opened: false, sameShellNode: false, shellInert: false, orchScopeMatchesProject: false };
-      settingsItem.click();
-      await new Promise((r) => setTimeout(r, 600));
-      const shellAfter = document.querySelector('[data-echo-route-shell]');
-      const orchView = shellAfter?.querySelector('[data-echo-orchestrator-view]');
-      const scopeAttr = orchView?.getAttribute('data-echo-orch-scope');
-      return {
-        opened: Boolean(document.querySelector('[data-app-modal]')) && location.pathname.startsWith('/settings/'),
-        sameShellNode: Boolean(shellBefore) && shellBefore === shellAfter,
-        shellInert: Boolean(shellAfter?.inert),
-        orchScopeMatchesProject: scopeAttr === ${JSON.stringify(seeded.projectId)},
-      };
-    })()`);
-    await page.shot("e2e-08c-settings-over-project");
-    assert(
-      projectSettingsBackdrop.opened &&
-        projectSettingsBackdrop.sameShellNode &&
-        projectSettingsBackdrop.shellInert &&
-        projectSettingsBackdrop.orchScopeMatchesProject,
-      `Settings modal over Project Orchestrator lost background route or scope: ${JSON.stringify(projectSettingsBackdrop)}`,
-    );
+    await page.goto(`${baseUrl}/echo/spaces/${seeded.spaceId}/orchestrator`, 0);
+    const spaceOrchestrator = `document.querySelector('[data-echo-route-shell] [data-echo-orchestrator-view]')
+      ?.getAttribute('data-echo-orch-scope') === ${JSON.stringify(seeded.spaceId)}`;
+    assert(await page.waitFor(spaceOrchestrator), "Space Orchestrator did not load");
+    await openSettingsOverWorkspace();
+    await page.shot("e2e-08c-settings-over-space");
+    assert(await page.eval(spaceOrchestrator), "Settings lost the Space Orchestrator scope");
 
     await page.goto(`${baseUrl}/settings/connections`, 1000);
     await page.waitFor(
@@ -1875,7 +2545,7 @@ export default defineWidget({
       hasFlowchart: Boolean(document.querySelector('[data-fleet-scene]')) || document.body.innerText.includes('Find a machine'),
     }))()`);
     assert(connInfo.text.includes("1/1 online") && connInfo.text.includes("Connected"), "Master not showing 1/1 Connected in Settings");
-    assert(!connInfo.hasFlowchart, "Settings -> Environments still renders the ugly EnvironmentsMap flowchart!");
+    assert(!connInfo.hasFlowchart, "Settings -> Environments unexpectedly renders the EnvironmentsMap flowchart.");
 
     await page.goto(`${baseUrl}/settings/labs`, 1200);
     await page.shot("e2e-08b-settings-labs");
@@ -1916,7 +2586,7 @@ export default defineWidget({
       aboutText.includes("unofficial open-source project") && aboutText.includes("T3 Tools, Inc."),
       "Settings -> About is missing the mandatory Echo trademark notice (Spec 11.6)",
     );
-    console.log("[e2e] PASS 8/10: Settings Environments, safe Device Enrollment/Revoke, and About trademark verified.");
+    console.log("[e2e] PASS 8/11: Settings Environments, safe Device Enrollment/Revoke, and About trademark verified.");
 
     // 9. Multi-viewport responsive (1280px, 1024px, 390px mobile) & Light Mode checks
     await page.goto(`${baseUrl}/echo`, 1200);
@@ -1926,11 +2596,12 @@ export default defineWidget({
       ["mobile-390", 390, 844, true],
     ] as const) {
       await page.resize(w, h, mobile);
+      await verifyComposerDock(page, "Root " + label, true);
       const layout = await page.eval<{ overflow: boolean; hasSheetOpen: boolean }>(`(() => ({
         overflow: document.documentElement.scrollWidth > window.innerWidth,
         hasSheetOpen: Boolean(document.querySelector('[data-side-chat-pane]')),
       }))()`);
-      await page.shot(`e2e-11-home-${label}`);
+      await page.shot(`e2e-11-root-${label}`);
       assert(!layout.overflow, `Horizontal overflow detected at ${label} (${w}x${h})`);
       if (w < 1280) {
         assert(!layout.hasSheetOpen, `Orchestrator sheet auto-opened uninvited at ${label} (${w}x${h})`);
@@ -1938,18 +2609,18 @@ export default defineWidget({
     }
     await page.resize(1440, 900, false);
     await page.setColorScheme("light");
-    await page.shot("e2e-12-home-light");
+    await page.shot("e2e-12-root-light");
     await page.setColorScheme("dark");
-    console.log("[e2e] PASS 9/10: Responsive 1280px/1024px/390px, Light Mode, and clean narrow Sheet behavior verified.");
+    console.log("[e2e] PASS 9/11: Responsive 1280px/1024px/390px, Light Mode, and clean narrow Sheet behavior verified.");
 
     // 10. Real Action Detail View (via live MCP) + T3 Server Thread with ThreadGoalStrip (zero header collision!)
-    const mcpFile = Path.join(echoHome, "orchestrators", seeded.projectId, ".mcp.json");
-    assert(Fs.existsSync(mcpFile), `Expected project .mcp.json at ${mcpFile}`);
+    const mcpFile = Path.join(echoHome, "orchestrators", seeded.spaceId, ".mcp.json");
+    assert(Fs.existsSync(mcpFile), `Expected space .mcp.json at ${mcpFile}`);
     const mcpCfg = JSON.parse(Fs.readFileSync(mcpFile, "utf8")) as {
       mcpServers?: { echo?: { headers?: { Authorization?: string } } };
     };
     const authHeader = mcpCfg.mcpServers?.echo?.headers?.Authorization ?? "";
-    assert(authHeader.startsWith("Bearer "), "Missing project MCP bearer token");
+    assert(authHeader.startsWith("Bearer "), "Missing space MCP bearer token");
 
     const createActionRes = await fetch(`${baseUrl}/api/echo/mcp`, {
       method: "POST",
@@ -2018,7 +2689,10 @@ export default defineWidget({
     assert(createdActionId, `echo_create_action did not return action id: ${JSON.stringify(mcpActionJson)}`);
 
     await page.goto(`${baseUrl}/echo/actions/${createdActionId}`, 1500);
+    await verifySpacePath(page, "Action", seeded.spaceId, "lucide-circle-check");
+    await verifyActionFooter(page, "Reply");
     await page.shot("e2e-13-action-detail");
+    await verifyCompactWorkspacePath(page, "Action");
     await page.setColorScheme("light");
     await sleep(250);
     await page.shot("e2e-12b-action-light");
@@ -2056,6 +2730,7 @@ export default defineWidget({
     })()`);
     assert(clickedAskFirst, "Could not find Ask first button in ActionView footer");
     await sleep(250);
+    await verifyActionFooter(page, "Ask first");
     const inlineAskModeCheck = await page.eval<{
       noSheetPopup: boolean;
       hasInlineThread: boolean;
@@ -2067,14 +2742,12 @@ export default defineWidget({
     }>(`(() => {
       const section = document.querySelector('main [data-action-side-chat]');
       const ta = document.querySelector('main footer textarea');
-      const askButtons = Array.from(document.querySelectorAll('main footer button')).filter((el) =>
-        el.textContent?.includes('Ask first'),
-      );
+      const askButtons = document.querySelectorAll('main footer [data-action-composer-mode]');
       return {
         noSheetPopup: !document.querySelector('[data-slot="sheet-popup"]'),
         hasInlineThread: Boolean(section && section.textContent?.includes('Before you answer')),
         modeIsAsk: Boolean(document.querySelector('main footer [data-action-composer-mode="ask"]')),
-        singleAskControl: askButtons.length === 1,
+        singleAskControl: askButtons.length === 1 && askButtons[0].textContent.includes('Back to answer'),
         hasContextStrip: Boolean(document.querySelector('main footer [data-slot="composer-context-strip"]')),
         hasAskPlaceholder: Boolean(ta && ta.getAttribute('placeholder')?.includes('Ask about it first')),
         hasSuggestions: Boolean(section && section.textContent?.includes('Why do you recommend this?')),
@@ -2143,43 +2816,31 @@ export default defineWidget({
       `Inline Ask attach & mode toggle check failed: ${JSON.stringify(attachedAndReturned)}`,
     );
 
-    // Navigate to Home -> verify Loftline promoted from Idle to Threads (now that it has an open Action!)
+    // An open Action must never reclassify the Space or promote it to a thread.
     await page.goto(`${baseUrl}/echo`, 1200);
-    await page.shot("e2e-13b-home-active-sidebar");
+    await page.shot("e2e-13b-root-active-sidebar");
     const activeSidebarCheck = await page.eval<{
       hasActionCard: boolean;
-      loftlineUnderThreads: boolean;
+      hasStableSpace: boolean;
     }>(`(() => {
       const sidebar = document.querySelector('[data-app-sidebar]');
-      const text = sidebar?.innerText ?? '';
-      const threadsIdx = text.indexOf('Threads');
-      const idleIdx = text.indexOf('Idle');
-      const loftlineIdx = text.indexOf('Loftline', threadsIdx >= 0 ? threadsIdx : 0);
-      const loftlineUnderThreads = threadsIdx >= 0 && loftlineIdx > threadsIdx && (idleIdx < 0 || loftlineIdx < idleIdx);
       return {
-        hasActionCard: text.includes('Merge PR #48'),
-        loftlineUnderThreads,
+        hasActionCard: Boolean(sidebar?.querySelector('[data-sidebar-section="actions"]')?.innerText.includes('Merge PR #48')),
+        hasStableSpace: sidebar?.querySelectorAll('[data-sidebar-section="spaces"] [data-space-id="${seeded.spaceId}"]').length === 1,
       };
     })()`);
     assert(
-      activeSidebarCheck.hasActionCard && activeSidebarCheck.loftlineUnderThreads,
-      `Open Action did not surface in sidebar / promote Loftline to Threads: ${JSON.stringify(activeSidebarCheck)}`,
+      activeSidebarCheck.hasActionCard && activeSidebarCheck.hasStableSpace,
+      `Action and Space rows failed to coexist: ${JSON.stringify(activeSidebarCheck)}`,
     );
 
     // Click the existing real T3 server thread in the sidebar to verify ZERO subheader bar,
     // native Echo items inside ThreadDetailsCard, and normal T3 thread Permissions
-    await page.waitFor(
-      `Array.from(document.querySelectorAll('[data-app-sidebar] button, [data-app-sidebar] [role="button"], [data-app-sidebar] a')).some((el) => el.textContent?.includes('New thread') && el.getAttribute('aria-label') !== 'New thread')`,
-      8_000,
-    );
-    const clickedThread = await page.eval<boolean>(`(() => {
-      const items = Array.from(document.querySelectorAll('[data-app-sidebar] button, [data-app-sidebar] [role="button"], [data-app-sidebar] a'));
-      const threadItem = items.find((el) => el.textContent?.includes('New thread') && el.getAttribute('aria-label') !== 'New thread');
-      if (!threadItem) return false;
-      threadItem.click();
-      return true;
-    })()`);
-    assert(clickedThread, "Could not find Master server thread in sidebar");
+    await page.eval(`document.querySelector('[data-testid="sidebar-active-shelf-toggle"][aria-expanded="false"]')?.click()`);
+    const masterThread = `Array.from(document.querySelectorAll('[data-app-sidebar] [data-thread-item] [data-sidebar-row]'))
+      .find((el) => el.textContent?.includes('New thread'))`;
+    assert(await page.waitFor(masterThread, 8_000), "Could not find Master server thread in sidebar");
+    await page.eval(`${masterThread}.click()`);
     const threadReady = await page.waitFor(
       `Boolean(document.querySelector('header[data-chat-header]')) && Boolean(document.querySelector('[data-thread-details-card] [data-echo-thread-details-section]'))`,
       12_000,
@@ -2201,13 +2862,6 @@ export default defineWidget({
     }>(`(() => {
       const headerEl = document.querySelector('header[data-chat-header]');
       const header = headerEl?.getBoundingClientRect();
-      const afterHeader = headerEl?.nextElementSibling;
-      // Ensure NO Echo subheader bar exists directly under ChatHeader
-      const noThreadSubheaderBar =
-        Boolean(afterHeader) &&
-        !afterHeader.className.includes('h-8') &&
-        !(afterHeader.textContent ?? '').includes('Let Echo drive') ||
-        Boolean(afterHeader?.querySelector('[data-thread-details-card]'));
       const detailsCard = document.querySelector('[data-thread-details-card]');
       const echoSection = detailsCard?.querySelector('[data-echo-thread-details-section]');
       const sectionText = echoSection?.textContent ?? '';
@@ -2282,7 +2936,7 @@ export default defineWidget({
     })()`);
     await sleep(150);
 
-    // Open T3's unified thread right panel -> verify Echo appears in "Open a surface" with shortcut "E"
+    // Verify native surfaces and their Orchestrator (O) and Actions (A) shortcuts.
     const openedLauncher = await page.eval<boolean>(`(() => {
       if (document.querySelector('[aria-label="Open a surface"]')) return true;
       const toggle = document.querySelector('[data-right-panel-toggle]');
@@ -2452,14 +3106,14 @@ export default defineWidget({
     );
     console.log("[e2e] PASS 10/11: Action detail view, clean thread header + Echo menu items, and merged Echo thread right-panel tab verified with 0 console errors.");
 
-    // 11. Orbit / Overview complete experience (galaxy canvas, drag-cluster, layouts, Project/Goal/Action views, Board face, rising sheet, Settings backdrop, portrait/phone/light)
+    // 11. Orbit / Overview complete experience (galaxy canvas, drag-cluster, layouts, Space/Goal/Action views, Board face, rising sheet, Settings backdrop, portrait/phone/light)
     await page.setColorScheme("dark");
     await page.resize(1440, 900, false);
 
-    // Seed 2 more projects + goals + an action attached to Loftline's check so Orbit has rich multi-project, cluster, goal-ring, and check-spine data
+    // Seed 2 more spaces + goals + an action attached to Loftline's check so Orbit has rich multi-space, cluster, goal-ring, and check-spine data
     const orbitSeed = await page.eval<{
-      proj2Id: string;
-      proj3Id: string;
+      space2Id: string;
+      space3Id: string;
       goal2Id: string;
     }>(`(async () => {
       const rpc = async (method, payload) => {
@@ -2473,14 +3127,14 @@ export default defineWidget({
         return body.result;
       };
       const mut = (id) => ({ mutationId: 'e2e_orb_' + id + '_' + Date.now() });
-      const p2 = await rpc('echo.projects.create', {
+      const p2 = await rpc('echo.spaces.create', {
         ...mut('p2'),
         name: 'Kestrel',
         color: '#3d7bff',
       });
       const g2 = await rpc('echo.goals.create', {
         ...mut('g2'),
-        echoProjectId: p2.id,
+        spaceId: p2.id,
         title: 'Zero-downtime deploy pipeline',
         closeMode: 'all_checks',
         loopEnabled: false,
@@ -2497,12 +3151,12 @@ export default defineWidget({
         text: 'Rollback script passes smoke tests',
         decider: 'human',
       });
-      const p3 = await rpc('echo.projects.create', {
+      const p3 = await rpc('echo.spaces.create', {
         ...mut('p3'),
         name: 'Vesper',
         color: '#f59e0b',
       });
-      return { proj2Id: p2.id, proj3Id: p3.id, goal2Id: g2.id };
+      return { space2Id: p2.id, space3Id: p3.id, goal2Id: g2.id };
     })()`);
 
     // Create a second Action linked directly to Loftline + its goal check so the Action stage displays the corner ring + check spine
@@ -2519,7 +3173,7 @@ export default defineWidget({
         params: {
           name: "echo_create_action",
           arguments: {
-            echoProjectId: seeded.projectId,
+            spaceId: seeded.spaceId,
             checkId: seeded.checkId,
             kind: "approval",
             ask: "Publish @loftline/viewport 2.4.0 to npm?",
@@ -2553,9 +3207,9 @@ export default defineWidget({
       action?: { id?: string };
       id?: string;
     };
-    const orbitProjectActionId =
+    const orbitSpaceActionId =
       parsedOrbitAction.actionId ?? parsedOrbitAction.action?.id ?? parsedOrbitAction.id;
-    assert(orbitProjectActionId, `Failed to create project-linked Action for Orbit: ${JSON.stringify(orbitActionJson)}`);
+    assert(orbitSpaceActionId, `Failed to create space-linked Action for Orbit: ${JSON.stringify(orbitActionJson)}`);
 
     // Ensure Kestrel's orchestrator workspace exists so we can read its scoped MCP token and seed an Action on Kestrel
     await page.eval(`(async () => {
@@ -2564,13 +3218,13 @@ export default defineWidget({
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({
           method: 'echo.orchestrator.ensureThread',
-          payload: { mutationId: 'e2e_orb_kestrel_orch_' + Date.now(), echoProjectId: '${orbitSeed.proj2Id}' },
+          payload: { mutationId: 'e2e_orb_kestrel_orch_' + Date.now(), spaceId: '${orbitSeed.space2Id}' },
         }),
       });
       const body = await res.json();
       if (!body.ok) throw new Error('ensureThread Kestrel failed: ' + JSON.stringify(body.error));
     })()`);
-    const kestrelMcpFile = Path.join(echoHome, "orchestrators", orbitSeed.proj2Id, ".mcp.json");
+    const kestrelMcpFile = Path.join(echoHome, "orchestrators", orbitSeed.space2Id, ".mcp.json");
     assert(Fs.existsSync(kestrelMcpFile), `Expected Kestrel .mcp.json at ${kestrelMcpFile}`);
     const kestrelMcpCfg = JSON.parse(Fs.readFileSync(kestrelMcpFile, "utf8")) as {
       mcpServers?: { echo?: { headers?: { Authorization?: string } } };
@@ -2604,19 +3258,20 @@ export default defineWidget({
     });
     assert(kestrelActionRes.ok, "Failed to seed Kestrel open action for Orbit clustering test");
 
-    // Verify Project Orchestrator inline waiting badge, Actions surface, unified ProjectSwitcher (multi-project), and bottom-pinned Snoozed sidebar shelf
-    await page.goto(`${baseUrl}/echo/projects/${seeded.projectId}/orchestrator`, 1200);
+    // Verify Space Orchestrator inline waiting badge, Actions surface, unified SpaceSwitcher (multi-space), and Snoozed sidebar shelf
+    await page.goto(`${baseUrl}/echo/spaces/${seeded.spaceId}/orchestrator`, 1200);
     const waitingBadgeReady = await page.waitFor(
       `Boolean(document.querySelector('[data-echo-orchestrator-view] header [data-echo-orch-waiting-badge]'))`,
       8_000,
     );
-    assert(waitingBadgeReady, "Project Orchestrator header missing inline 'waiting on you' badge");
+    assert(waitingBadgeReady, "Space Orchestrator header missing inline 'waiting on you' badge");
+    await verifyCompactWorkspacePath(page, "Orchestrator");
     await page.eval(`document.querySelector('[data-echo-orchestrator-view] header [data-echo-orch-waiting-badge]')?.click()`);
     await page.waitFor(`Boolean(document.querySelector('[data-echo-orchestrator-right-panel] [data-echo-actions-surface]'))`, 5_000);
     await sleep(250);
-    await page.shot("e2e-14e-project-orch-waiting-actions");
+    await page.shot("e2e-14e-space-orch-waiting-actions");
 
-    // Temporarily snooze the Loftline action to verify bottom-pinned Snoozed shelf in EchoSidebar
+    // Snoozed decisions live in the orchestrator panel. The native Snoozed shelf is for threads.
     await page.eval(`(async () => {
       await fetch('/api/echo/rpc', {
         method: 'POST',
@@ -2625,34 +3280,20 @@ export default defineWidget({
           method: 'echo.actions.snooze',
           payload: {
             mutationId: 'e2e_snooze_check_' + Date.now(),
-            actionId: '${orbitProjectActionId}',
+            actionId: '${orbitSpaceActionId}',
             snoozedUntil: new Date(Date.now() + 3600_000).toISOString(),
           },
         }),
       });
     })()`);
-    const snoozedShelfReady = await page.waitFor(
-      `Boolean(document.querySelector('[data-sidebar-shelf="snoozed"]'))`,
-      6_000,
-    );
-    assert(snoozedShelfReady, "Snoozed shelf did not appear in EchoSidebar");
-    await sleep(200);
-    await page.shot("e2e-14f-sidebar-snoozed-bottom");
-    const snoozedShelfGeom = await page.eval<{ gapToFooter: number; shelfTop: number; footerTop: number }>(`(() => {
-      const shelf = document.querySelector('[data-sidebar-shelf="snoozed"]');
-      const footer = document.querySelector('[data-slot="sidebar"] [data-slot="sidebar-footer"]');
-      const sr = shelf?.getBoundingClientRect();
-      const fr = footer?.getBoundingClientRect();
-      return {
-        gapToFooter: sr && fr ? Math.round(fr.top - sr.bottom) : 9999,
-        shelfTop: Math.round(sr?.top ?? 0),
-        footerTop: Math.round(fr?.top ?? 0),
-      };
-    })()`);
-    assert(
-      snoozedShelfGeom.gapToFooter >= 0 && snoozedShelfGeom.gapToFooter <= 24,
-      `EchoSidebar Snoozed shelf is not pinned to bottom above footer: ${JSON.stringify(snoozedShelfGeom)}`,
-    );
+    const pendingRow = `[data-sidebar-section="actions"] [data-sidebar-row="action:${orbitSpaceActionId}"]`;
+    const snoozedAction = `[data-echo-actions-surface] [data-action-surface-row="${orbitSpaceActionId}"]`;
+    const snoozedTab = `Array.from(document.querySelectorAll('[data-echo-actions-surface] [role=tab]')).find(el=>el.textContent.includes('Snoozed'))`;
+    assert(await page.waitFor(`!document.querySelector('${pendingRow}') && Boolean(${snoozedTab})`), "Snoozed Action did not leave the queue");
+    assert(await page.eval(`!document.querySelector('[data-app-sidebar] [data-sidebar-row^="action:"][data-sidebar-parent="section:snoozed"]')`), "Action leaked into native Snoozed");
+    await page.eval(`${snoozedTab}.click()`);
+    assert(await page.waitFor(`Boolean(document.querySelector('${snoozedAction}'))`), "Snoozed Action is missing from Orchestrator");
+    await page.shot("e2e-14f-orchestrator-snoozed");
     // Wake the action back so Orbit tests see it as open
     await page.eval(`(async () => {
       await fetch('/api/echo/rpc', {
@@ -2662,33 +3303,27 @@ export default defineWidget({
           method: 'echo.actions.wake',
           payload: {
             mutationId: 'e2e_wake_check_' + Date.now(),
-            actionId: '${orbitProjectActionId}',
+            actionId: '${orbitSpaceActionId}',
           },
         }),
       });
     })()`);
-    await page.waitFor(`!document.querySelector('[data-sidebar-shelf="snoozed"]')`, 6_000);
+    assert(await page.waitFor(`!document.querySelector('${snoozedAction}') && document.querySelector('[data-sidebar-section="actions"] [data-sidebar-row="action:${orbitSpaceActionId}"]')`), "Waking an Action did not restore it to pending items");
 
-    // Also verify multi-project ProjectSwitcher dropdown has unified "Projects" (no "Waiting on you" split)
-    await page.eval(`document.querySelector('button[aria-label$="pages and project switcher"]')?.click()`);
-    await page.waitFor(`Boolean(document.querySelector('[data-slot="menu-popup"]'))`, 4_000);
-    await sleep(150);
-    await page.shot("e2e-14g-project-switcher-multi");
-    const multiSwitcherText = await page.eval<string>(`document.querySelector('[data-slot="menu-popup"]')?.innerText ?? ''`);
-    assert(
-      !multiSwitcherText.includes("Waiting on you") && multiSwitcherText.includes("Projects"),
-      `Multi-project ProjectSwitcher should use a single 'Projects' group without 'Waiting on you': ${JSON.stringify(multiSwitcherText)}`,
-    );
-    await page.eval(`document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))`);
-    await sleep(150);
+    await verifySpacePicker(page, ["Loftline", "Kestrel", "Vesper"], "e2e-14g-space-switcher-multi");
 
-    // Navigate to Home Board, measure Standard View corner & footer alignment, then click Overview to enter Orbit
+    // Navigate to Root Board, measure Standard View corner & footer alignment, then click Overview to enter Orbit
     await page.goto(`${baseUrl}/echo`, 1200);
+    // Every workspace header has an Overview button. Wait for the loaded Root Board
+    // before clicking, including when a previous Space is still being restored.
     const overviewBtnReady = await page.waitFor(
-      `Boolean(document.querySelector('[data-echo-overview-trigger]'))`,
-      8_000,
+      `location.pathname === '/echo' &&
+        document.querySelector('nav[aria-label="Board path"] [data-echo-workspace="root"]') &&
+        document.querySelector('[data-board-grid]') &&
+        document.querySelector('[data-echo-overview-trigger]')?.getBoundingClientRect().width > 0`,
     );
-    assert(overviewBtnReady, "Overview trigger button did not mount on Home Board");
+    assert(overviewBtnReady, "Overview trigger button did not mount on Root Board");
+    const standardTabStyle = await measureBoardTabs(page, "[data-echo-board-tabs]");
     const standardChromeGeom = await page.eval<{
       cornerRight: number;
       cornerTop: number;
@@ -2709,12 +3344,30 @@ export default defineWidget({
         footerSettingsBottom: Math.round(footerSettings?.bottom ?? -1),
       };
     })()`);
-    await page.eval(`document.querySelector('[data-echo-overview-trigger]')?.click()`);
-    const orbitHomeReady = await page.waitFor(
-      `Boolean(document.querySelector('[data-echo-orbit-view][data-orbit-level="home"] [data-orbit-canvas]')) && document.documentElement.dataset.echoOrbit === 'true'`,
-      8_000,
+    const overviewPoint = await page.eval<{ x: number; y: number }>(`(async () => {
+      await new Promise(requestAnimationFrame);
+      const button = document.querySelector('[data-echo-overview-trigger]');
+      const rect = button.getBoundingClientRect();
+      const x = rect.x + rect.width / 2;
+      const y = rect.y + rect.height / 2;
+      if (!button.contains(document.elementFromPoint(x, y))) throw Error('Overview button is covered');
+      return { x, y };
+    })()`);
+    await page.mouse("mousePressed", overviewPoint.x, overviewPoint.y);
+    await page.mouse("mouseReleased", overviewPoint.x, overviewPoint.y);
+    const orbitRootReady = await page.waitFor(
+      `document.querySelector('[data-orbit-presentation="true"] [data-echo-orbit-view][data-orbit-level="root"] [data-orbit-canvas]')`,
     );
-    assert(orbitHomeReady, "Clicking Overview trigger did not open Orbit Home with data-echo-orbit='true'");
+    if (!orbitRootReady) {
+      await page.shot("e2e-orbit-entry-failure");
+      const state = await page.eval(`({
+        path: location.pathname,
+        level: document.querySelector('[data-echo-orbit-view]')?.getAttribute('data-orbit-level'),
+        presentation: document.querySelector('[data-orbit-presentation]')?.getAttribute('data-orbit-presentation'),
+        canvas: Boolean(document.querySelector('[data-orbit-canvas]')),
+      })`);
+      throw new Error(`Overview failed to open Orbit Root: ${JSON.stringify(state)} ${page.consoleErrors.join("\n")}`);
+    }
     await sleep(600);
     const orbitChromeGeom = await page.eval<{
       cornerRight: number;
@@ -2758,9 +3411,10 @@ export default defineWidget({
           Math.abs(orbitChromeGeom.updateBtnRight - orbitChromeGeom.cornerRight) <= 4),
       `Orbit chrome does not align cleanly with Standard View chrome / 12px edge inset / avatar spacing: standard=${JSON.stringify(standardChromeGeom)} orbit=${JSON.stringify(orbitChromeGeom)}`,
     );
-    await page.shot("e2e-15a-orbit-home-desktop");
+    await verifyOrbitPath(page, "root-desktop");
+    await page.shot("e2e-15a-orbit-root-desktop");
 
-    const orbitHomeCheck = await page.eval<{
+    const orbitRootCheck = await page.eval<{
       sidebarHidden: boolean;
       noStandaloneOrch: boolean;
       singleCornerMenu: boolean;
@@ -2779,7 +3433,7 @@ export default defineWidget({
       const hasOverviewFaceTab = Boolean(faces && faces.textContent?.includes('Overview'));
       const visibleText = (document.querySelector('[data-echo-orbit-view]')?.innerText ?? '').toLowerCase();
       const noOrbitWordInUi = !visibleText.includes('orbit');
-      const hasNodes = document.querySelectorAll('[data-orbit-project-id]').length >= 2;
+      const hasNodes = document.querySelectorAll('[data-orbit-space-id]').length >= 2;
       const hasLayoutTrigger = Boolean(document.querySelector('[data-orbit-layout-trigger]'));
       const hasComposer = Boolean(document.querySelector('[data-orbit-composer]'));
       return {
@@ -2795,17 +3449,19 @@ export default defineWidget({
       };
     })()`);
     assert(
-      orbitHomeCheck.sidebarHidden &&
-        orbitHomeCheck.noStandaloneOrch &&
-        orbitHomeCheck.singleCornerMenu &&
-        orbitHomeCheck.hasOverviewFaceTab &&
-        orbitHomeCheck.noOrbitWordInUi &&
-        orbitHomeCheck.hasNodes &&
-        orbitHomeCheck.hasLayoutTrigger &&
-        orbitHomeCheck.hasComposer &&
-        !orbitHomeCheck.overflowX,
-      `Orbit Home desktop check failed: ${JSON.stringify(orbitHomeCheck)}`,
+      orbitRootCheck.sidebarHidden &&
+        orbitRootCheck.noStandaloneOrch &&
+        orbitRootCheck.singleCornerMenu &&
+        orbitRootCheck.hasOverviewFaceTab &&
+        orbitRootCheck.noOrbitWordInUi &&
+        orbitRootCheck.hasNodes &&
+        orbitRootCheck.hasLayoutTrigger &&
+        orbitRootCheck.hasComposer &&
+        !orbitRootCheck.overflowX,
+      `Orbit Root desktop check failed: ${JSON.stringify(orbitRootCheck)}`,
     );
+    assert(await measureBoardTabs(page, "[data-orbit-faces]") === standardTabStyle,
+      "Overview and standard board tabs use different styles");
 
     const orbitVisualSpec = await page.eval<{
       okSegCount: number;
@@ -2844,11 +3500,11 @@ export default defineWidget({
       `Orbit mockup ring / failed-badge centering check failed: ${JSON.stringify(orbitVisualSpec)}`,
     );
 
-    // Full browser reload on /echo/orbit MUST NEVER flash [data-orbit-empty-home] ("Echo is ready on...") while hydrating projects.
+    // Full browser reload on /echo/orbit MUST NEVER flash [data-orbit-empty-root] ("Echo is ready on...") while hydrating spaces.
     const reloadWatcherId = await page.addInitScript(`
       window.__echoEmptyFlashSeen = false;
       const checkEmptyFlash = () => {
-        if (document.querySelector('[data-orbit-empty-home]')) {
+        if (document.querySelector('[data-orbit-empty-root]')) {
           window.__echoEmptyFlashSeen = true;
         }
       };
@@ -2859,7 +3515,7 @@ export default defineWidget({
     try {
       await page.goto(`${baseUrl}/echo/orbit`, 600);
       const reloadedNodesReady = await page.waitFor(
-        `document.querySelectorAll('[data-orbit-project-id]').length >= 2`,
+        `document.querySelectorAll('[data-orbit-space-id]').length >= 2`,
         10_000,
       );
       const emptyFlashSeen = await page.eval<boolean>(`Boolean(window.__echoEmptyFlashSeen)`);
@@ -2871,8 +3527,8 @@ export default defineWidget({
       await page.removeInitScript(reloadWatcherId);
     }
 
-    // Clicking the resting Orbit pill expands the EXACT same real T3 ChatView composer; Escape collapses back without leaving Orbit Home.
-    await page.eval(`document.querySelector('[data-orbit-composer] [data-echo-floating-composer-trigger]')?.click()`);
+    // Clicking the resting Orbit pill expands the EXACT same real T3 ChatView composer; Escape collapses back without leaving Orbit Root.
+    await sampleComposerTransition(page, "orbit");
     const orbitExpandedReady = await page.waitFor(
       `Boolean(document.querySelector('[data-orbit-composer] [data-echo-floating-composer-chat="true"] [contenteditable="true"]'))`,
       8_000,
@@ -2911,6 +3567,7 @@ export default defineWidget({
         orbitExpandedCheck.hostHeight <= 220,
       `Orbit expanded T3 composer check failed: ${JSON.stringify(orbitExpandedCheck)}`,
     );
+    await exerciseConversationToggle(page, "orbit");
     await page.eval(`document.querySelector('[data-orbit-composer] [contenteditable="true"]')?.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))`);
     const orbitCollapsedBack = await page.waitFor(
       `document.querySelector('[data-orbit-composer]')?.getAttribute('data-echo-floating-composer-state') === 'collapsed'`,
@@ -2918,31 +3575,48 @@ export default defineWidget({
     );
     assert(orbitCollapsedBack, "Pressing Escape on empty expanded Orbit composer did not collapse back to resting pill");
 
-    // 11b. Single click Loftline project label -> Focus zoom + persistent action pill & suggestion bar
-    // (Clicking .ob-disc directly opens Project View per orbit-view.md!)
-    const loftlineLabelBox = await page.eval<{ x: number; y: number; hasNoProjectBead: boolean } | null>(`(() => {
-      const el = document.querySelector('[data-orbit-project-id="${seeded.projectId}"] .ob-node-label');
+    const orbitImageSpace = `[data-orbit-space-id="${seeded.spaceId}"]`;
+    await verifyOrbitImage(page, orbitImageSpace);
+    assert(await page.eval(`(() => {
+      const initials = document.querySelector('[data-orbit-space-id="${orbitSeed.space2Id}"] .ob-disc');
+      return initials && getComputedStyle(initials).backgroundColor !== 'rgba(0, 0, 0, 0)';
+    })()`), "Orbit initials lost their Space color");
+
+    // 11b. Single click Loftline space label -> Focus zoom + persistent action pill & suggestion bar
+    // (Clicking .ob-disc directly opens Space View per orbit-view.md!)
+    const loftlineLabelBox = await page.eval<{ x: number; y: number; noIdleGroup: boolean } | null>(`(() => {
+      const el = document.querySelector('[data-orbit-space-id="${seeded.spaceId}"] .ob-node-label');
       if (!el) return null;
       const r = el.getBoundingClientRect();
-      const idleTexts = Array.from(document.querySelectorAll('.ob-idle-bead')).map((b) => b.textContent?.trim() ?? '');
+      const noIdleGroup = !document.querySelector('.ob-idle-bead, [data-orbit-cluster-id="g-idle"]');
       return {
         x: r.left + r.width / 2,
         y: r.top + r.height / 2,
-        hasNoProjectBead: idleTexts.some((t) => t.includes('No project')),
+        noIdleGroup,
       };
     })()`);
     assert(loftlineLabelBox !== null, "Could not locate Loftline .ob-node-label on Orbit canvas");
-    assert(!loftlineLabelBox.hasNoProjectBead, "Internal .echo threads leaked a 'No project' bead into Idle!");
+    assert(loftlineLabelBox.noIdleGroup, "A removed synthetic Idle cluster is visible");
     await page.mouse("mousePressed", loftlineLabelBox.x, loftlineLabelBox.y, { button: "left", buttons: 1, clickCount: 1 });
     await page.mouse("mouseReleased", loftlineLabelBox.x, loftlineLabelBox.y, { button: "left", buttons: 0, clickCount: 1 });
     await sleep(450);
     await page.shot("e2e-15b-orbit-focus");
 
     const focusCheck = await page.eval<{ focused: boolean; hasSug: boolean }>(`(() => ({
-      focused: Boolean(document.querySelector('[data-orbit-project-id="${seeded.projectId}"].is-focused')),
+      focused: Boolean(document.querySelector('[data-orbit-space-id="${seeded.spaceId}"].is-focused')),
       hasSug: Boolean(document.querySelector('.ob-sug')),
     }))()`);
     assert(focusCheck.focused, `Clicking Loftline label did not focus it: ${JSON.stringify(focusCheck)}`);
+    await verifyOrbitImage(page, orbitImageSpace + ".is-focused");
+    await page.eval(`document.querySelector('[data-orbit-space-settings="${seeded.spaceId}"]')?.click()`);
+    assert(await page.waitFor(`location.pathname === '/settings/spaces' &&
+      new URLSearchParams(location.search).get('spaceId') === '${seeded.spaceId}' &&
+      document.querySelector('[data-app-modal] [data-space-settings-id="${seeded.spaceId}"]') &&
+      !document.querySelector('[data-app-sidebar]')`), "Focused Space settings opened the wrong context");
+    await page.eval(`document.querySelector('[data-app-modal] header button[aria-label="Close"]').click()`);
+    assert(await page.waitFor(`!document.querySelector('[data-app-modal]') &&
+      document.querySelector('[data-orbit-space-id="${seeded.spaceId}"].is-focused')`),
+      "Closing Space settings lost focus in Orbit");
 
     // Unfocus with Escape so we test drag-to-cluster cleanly
     await page.eval(`window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))`);
@@ -2953,10 +3627,10 @@ export default defineWidget({
       from: { x: number; y: number };
       to: { x: number; y: number };
     } | null>(`(() => {
-      const a = document.querySelector('[data-orbit-project-id="${orbitSeed.proj2Id}"] .ob-disc')
-        ?? document.querySelector('[data-orbit-project-id="${orbitSeed.proj2Id}"]');
-      const b = document.querySelector('[data-orbit-project-id="${seeded.projectId}"] .ob-disc')
-        ?? document.querySelector('[data-orbit-project-id="${seeded.projectId}"]');
+      const a = document.querySelector('[data-orbit-space-id="${orbitSeed.space2Id}"] .ob-disc')
+        ?? document.querySelector('[data-orbit-space-id="${orbitSeed.space2Id}"]');
+      const b = document.querySelector('[data-orbit-space-id="${seeded.spaceId}"] .ob-disc')
+        ?? document.querySelector('[data-orbit-space-id="${seeded.spaceId}"]');
       if (!a || !b) return null;
       const ra = a.getBoundingClientRect();
       const rb = b.getBoundingClientRect();
@@ -3010,15 +3684,22 @@ export default defineWidget({
     );
     assert(clusterZoomReady, "Clicking cluster head did not open clean Cluster Zoom view without center back button");
     await sleep(450);
+    await verifyOrbitPath(page, "cluster-zoom");
     await page.shot("e2e-15d-orbit-cluster-zoom");
+    await page.eval(`document.querySelector('.ob-crumb button[aria-current="page"]').click()`);
+    assert(await page.waitFor("document.querySelector('.ob-crumb form input:focus')"), "Group rename did not open");
+    await verifyOrbitPath(page, "group rename");
+    await page.eval("document.activeElement.blur()");
+    assert(await page.waitFor("!document.querySelector('.ob-crumb form')"), "Group rename did not close");
+    await verifyOrbitUtilities(page);
 
-    // Return to Home via top-left Echo breadcrumb, then test Layout menu modes ("Needs you first", "In order", back to "Free")
-    await page.eval(`document.querySelector('button[aria-label="Echo Overview Home"]')?.click()`);
-    await page.waitFor(`Boolean(document.querySelector('[data-echo-orbit-view][data-orbit-level="home"]'))`, 5_000);
+    // Return to Root via top-left Echo breadcrumb, then test Layout menu modes ("Needs you first", "In order", back to "Free")
+    await page.eval(`document.querySelector('button[aria-label="Echo Overview"]')?.click()`);
+    await page.waitFor(`Boolean(document.querySelector('[data-echo-orbit-view][data-orbit-level="root"]'))`, 5_000);
     await sleep(300);
     await page.eval(`document.querySelector('[data-orbit-layout-trigger]')?.click()`);
     const layoutMenuOpen = await page.waitFor(
-      `Boolean(document.querySelector('[data-orbit-layout-menu]')) && (document.querySelector('[data-orbit-layout-menu]')?.textContent ?? '').includes('Needs you first')`,
+      `['Needs you first', 'Arrange Spaces'].every((title) => document.querySelector('[data-orbit-layout-menu]')?.textContent?.includes(title))`,
       4_000,
     );
     assert(layoutMenuOpen, "Orbit Layout menu did not open");
@@ -3061,19 +3742,50 @@ export default defineWidget({
     await page.waitFor(`!document.querySelector('[data-orbit-layout-menu]')`, 4_000);
     await sleep(250);
 
-    // 11e. Project View (/echo/orbit/projects/$projectId) + Goals tab & zero-jump Goal View
-    await page.goto(`${baseUrl}/echo/orbit/projects/${seeded.projectId}`, 1300);
-    const orbitProjReady = await page.waitFor(
-      `Boolean(document.querySelector('[data-orbit-project-view]')) && Boolean(document.querySelector('#obList'))`,
+    // 11e. Space View (/echo/orbit/spaces/$spaceId) + Goals tab & zero-jump Goal View
+    await page.goto(`${baseUrl}/echo/orbit/spaces/${seeded.spaceId}`, 1300);
+    const orbitSpaceReady = await page.waitFor(
+      `Boolean(document.querySelector('[data-orbit-space-view]')) && Boolean(document.querySelector('#obList'))`,
       6_000,
     );
-    assert(orbitProjReady, "Orbit Project View did not render");
+    assert(orbitSpaceReady, "Orbit Space View did not render");
     await sleep(500);
-    await page.shot("e2e-15e-orbit-project");
+    await verifyOrbitPath(page, "space");
+    await verifyOrbitImage(page, "[data-orbit-space-view]");
+    assert(await page.eval(`document.querySelector('.ob-crumb-parent')?.innerText === "Core"`),
+      "Missing parent group in Orbit Space path");
+    await page.shot("e2e-15e-orbit-space");
+    await page.resize(390, 844, true);
+    await verifyOrbitPath(page, "grouped Space on phone");
+    await page.shot("e2e-15e-orbit-space-phone");
+    await page.resize(320, 720, true);
+    await page.eval(`window.dispatchEvent(new KeyboardEvent('keydown', { key: 'w', bubbles: true }))`);
+    assert(await page.waitFor("document.querySelector('[data-orbit-board-face]')"), "Missing Space board");
+    await verifyOrbitPath(page, "grouped Space board on small phone");
+    await verifyComposerDock(page, "Orbit Space Board on phone", true);
+    await verifyBriefMenu(page, "[data-orbit-board-face]");
+    await page.shot("e2e-15e-orbit-space-board-phone");
+    assert(await page.eval(`(() => {
+      const grid = document.querySelector('[data-orbit-board-face] [data-board-grid]');
+      const brief = grid?.querySelector('h1')?.parentElement;
+      const buttons = Array.from(brief?.querySelectorAll('button') ?? []);
+      return buttons.length >= 2 && buttons.every(button => {
+        const rect = button.getBoundingClientRect();
+        return rect.width && rect.left >= 0 && rect.right <= innerWidth;
+      });
+    })()`), "Space board actions extend off the phone screen");
+    await page.eval("document.querySelector('[data-orbit-collapsed-faces]').click()");
+    assert(await page.waitFor(`document.querySelector('[role="menu"] [data-orbit-space-settings]') &&
+      document.querySelector('[role="menu"] [data-orbit-fullscreen-btn]')`), "Compact board lost Space settings or fullscreen");
+    await page.eval("document.querySelector('[data-orbit-collapsed-faces]').click()");
+    assert(await page.waitFor("!document.querySelector('[role=menu]')"), "Compact toolbar did not close");
+    await page.eval(`window.dispatchEvent(new KeyboardEvent('keydown', { key: 'w', bubbles: true }))`);
+    assert(await page.waitFor("document.querySelector('[data-orbit-space-view]')"), "Space did not reopen");
+    await page.resize(1440, 900, false);
 
-    // Verify Project View uses the exact same centered top .ob-hd hero as Home/Cluster, has no snoozed subtitle,
+    // Verify Space View uses the exact same centered top .ob-hd hero as Root/Cluster, has no snoozed subtitle,
     // focuses the lead action mark on the left, and keeps right content cleanly below the hero.
-    const projHeroCheck = await page.eval<{
+    const spaceHeroCheck = await page.eval<{
       hasHero: boolean;
       centerDelta: number;
       sideGapBelowHero: number;
@@ -3082,12 +3794,12 @@ export default defineWidget({
       actionsRingSw: number;
       actionsMarkSize: number;
     }>(`(() => {
-      const hero = document.querySelector('[data-orbit-project-view] [data-orbit-headline]')?.getBoundingClientRect();
-      const side = document.querySelector('[data-orbit-project-view] [data-orbit-project-side]')?.getBoundingClientRect();
-      const subText = document.querySelector('[data-orbit-project-view] .ob-hd-sub')?.textContent ?? '';
-      const focusedActionCount = document.querySelectorAll('[data-orbit-project-view] .ob-act-mark.is-focused').length;
-      const seg = document.querySelector('[data-orbit-project-view] .ob-dial-seg');
-      const mark = document.querySelector('[data-orbit-project-view] .ob-act-mark');
+      const hero = document.querySelector('[data-orbit-space-view] [data-orbit-headline]')?.getBoundingClientRect();
+      const side = document.querySelector('[data-orbit-space-view] [data-orbit-space-side]')?.getBoundingClientRect();
+      const subText = document.querySelector('[data-orbit-space-view] .ob-hd-sub')?.textContent ?? '';
+      const focusedActionCount = document.querySelectorAll('[data-orbit-space-view] .ob-act-mark.is-focused').length;
+      const seg = document.querySelector('[data-orbit-space-view] .ob-dial-seg');
+      const mark = document.querySelector('[data-orbit-space-view] .ob-act-mark');
       if (!hero || !side) {
         return { hasHero: false, centerDelta: 999, sideGapBelowHero: -999, hasSnoozedSub: true, focusedActionCount: 0, actionsRingSw: 0, actionsMarkSize: 0 };
       }
@@ -3102,57 +3814,57 @@ export default defineWidget({
       };
     })()`);
     assert(
-      projHeroCheck.hasHero &&
-        projHeroCheck.centerDelta <= 4 &&
-        projHeroCheck.sideGapBelowHero >= 24 &&
-        !projHeroCheck.hasSnoozedSub &&
-        projHeroCheck.focusedActionCount === 1,
-      `Orbit Project hero/focus check failed: ${JSON.stringify(projHeroCheck)}`,
+      spaceHeroCheck.hasHero &&
+        spaceHeroCheck.centerDelta <= 4 &&
+        spaceHeroCheck.sideGapBelowHero >= 24 &&
+        !spaceHeroCheck.hasSnoozedSub &&
+        spaceHeroCheck.focusedActionCount === 1,
+      `Orbit Space hero/focus check failed: ${JSON.stringify(spaceHeroCheck)}`,
     );
 
     // Verify Actions tab does NOT leak "+ New goal" into its tab bar or panel, and Goals tab shows the contextual inline "+ New goal" row.
     const actionsTabNoNewGoal = await page.eval<boolean>(
-      `!Array.from(document.querySelectorAll('[data-orbit-project-view] button')).some((b) => b.textContent?.includes('New goal'))`,
+      `!Array.from(document.querySelectorAll('[data-orbit-space-view] button')).some((b) => b.textContent?.includes('New goal'))`,
     );
-    assert(actionsTabNoNewGoal, "Orbit Project Actions tab unexpectedly rendered a 'New goal' button");
+    assert(actionsTabNoNewGoal, "Orbit Space Actions tab unexpectedly rendered a 'New goal' button");
 
     // Measure first goal ring geometry on Goals tab before entering Goal View
-    await page.eval(`Array.from(document.querySelectorAll('[data-orbit-project-view] [role="tab"]')).find((b) => b.textContent?.includes('Goals'))?.click()`);
+    await page.eval(`Array.from(document.querySelectorAll('[data-orbit-space-view] [role="tab"]')).find((b) => b.textContent?.includes('Goals'))?.click()`);
     const goalsTabActive = await page.waitFor(
-      `Array.from(document.querySelectorAll('[data-orbit-project-view] [role="tab"]')).find((b) => b.textContent?.includes('Goals'))?.getAttribute('aria-selected') === 'true'`,
+      `Array.from(document.querySelectorAll('[data-orbit-space-view] [role="tab"]')).find((b) => b.textContent?.includes('Goals'))?.getAttribute('aria-selected') === 'true'`,
       3_000,
     );
-    assert(goalsTabActive, "Goals tab did not activate in Orbit Project View");
+    assert(goalsTabActive, "Goals tab did not activate in Orbit Space View");
     const goalsTabHasInlineNewGoal = await page.eval<boolean>(
-      `Boolean(document.querySelector('[data-orbit-project-view] [role="tabpanel"] [data-orbit-new-goal]'))`,
+      `Boolean(document.querySelector('[data-orbit-space-view] [role="tabpanel"] [data-orbit-new-goal]'))`,
     );
-    assert(goalsTabHasInlineNewGoal, "Orbit Project Goals tab missing contextual inline 'New goal' row");
+    assert(goalsTabHasInlineNewGoal, "Orbit Space Goals tab missing contextual inline 'New goal' row");
     await sleep(550);
-    await page.shot("e2e-15e2-orbit-project-goals");
-    const projRingMetrics = await page.eval<{ sw: number; d: string; tickCount: number; goalsMarkSize: number } | null>(`(() => {
-      const seg = document.querySelector('[data-orbit-project-view] .ob-dial-seg');
-      const mark = document.querySelector('[data-orbit-project-view] .ob-act-mark');
+    await page.shot("e2e-15e2-orbit-space-goals");
+    const spaceRingMetrics = await page.eval<{ sw: number; d: string; tickCount: number; goalsMarkSize: number } | null>(`(() => {
+      const seg = document.querySelector('[data-orbit-space-view] .ob-dial-seg');
+      const mark = document.querySelector('[data-orbit-space-view] .ob-act-mark');
       if (!seg) return null;
       return {
         sw: Number(seg.getAttribute('stroke-width') ?? 0),
         d: seg.getAttribute('d') ?? '',
-        tickCount: document.querySelectorAll('[data-orbit-project-view] .ob-tick-btn').length,
+        tickCount: document.querySelectorAll('[data-orbit-space-view] .ob-tick-btn').length,
         goalsMarkSize: mark ? Math.round(mark.getBoundingClientRect().width) : 0,
       };
     })()`);
     assert(
       Boolean(
-        projRingMetrics &&
-          projRingMetrics.sw > projHeroCheck.actionsRingSw + 2 &&
-          projHeroCheck.actionsMarkSize > projRingMetrics.goalsMarkSize + 4,
+        spaceRingMetrics &&
+          spaceRingMetrics.sw > spaceHeroCheck.actionsRingSw + 2 &&
+          spaceHeroCheck.actionsMarkSize > spaceRingMetrics.goalsMarkSize + 4,
       ),
-      `Orbit Project Goals tab focal animation check failed: actions=${JSON.stringify(projHeroCheck)} goals=${JSON.stringify(projRingMetrics)}`,
+      `Orbit Space Goals tab focal animation check failed: actions=${JSON.stringify(spaceHeroCheck)} goals=${JSON.stringify(spaceRingMetrics)}`,
     );
 
-    // 11f. Goal View (/echo/orbit/projects/$projectId/goals/$goalId) + verify zero ring jump & ← Goals returns to Goals tab
+    // 11f. Goal View (/echo/orbit/spaces/$spaceId/goals/$goalId) + verify zero ring jump & ← Goals returns to Goals tab
     const preGoalClickDiag = await page.eval(`(() => ({
       pathname: location.pathname,
-      activeTab: document.querySelector('[data-orbit-project-view] [role="tab"][aria-selected="true"]')?.textContent ?? null,
+      activeTab: document.querySelector('[data-orbit-space-view] [role="tab"][aria-selected="true"]')?.textContent ?? null,
       rowCount: document.querySelectorAll('#obList .ob-row').length,
       firstRowText: document.querySelector('#obList .ob-row')?.textContent?.trim() ?? null,
     }))()`);
@@ -3165,7 +3877,7 @@ export default defineWidget({
       const postGoalClickDiag = await page.eval(`(() => ({
         pathname: location.pathname,
         hasGoalView: Boolean(document.querySelector('[data-orbit-goal-view]')),
-        hasProjView: Boolean(document.querySelector('[data-orbit-project-view]')),
+        hasSpaceView: Boolean(document.querySelector('[data-orbit-space-view]')),
         goalViewText: (document.querySelector('[data-orbit-goal-view]')?.innerText ?? '').slice(0, 400),
         bodyText: (document.body.innerText ?? '').slice(0, 400),
       }))()`);
@@ -3183,27 +3895,31 @@ export default defineWidget({
       };
     })()`);
     assert(
-      !projRingMetrics || Math.abs(projRingMetrics.sw - goalRingMetrics.sw) < 1.5,
-      `Goal ring thickness jumped between Project View (${projRingMetrics?.sw}) and Goal View (${goalRingMetrics.sw})`,
+      !spaceRingMetrics || Math.abs(spaceRingMetrics.sw - goalRingMetrics.sw) < 1.5,
+      `Goal ring thickness jumped between Space View (${spaceRingMetrics?.sw}) and Goal View (${goalRingMetrics.sw})`,
     );
     assert(goalRingMetrics.hasInlineAddCheck, "Orbit Goal View missing inline '+ Add a check' control");
+    await verifyOrbitPath(page, "goal");
+    await verifyComposerDock(page, "Orbit Goal");
+    await verifyOrbitImage(page, "[data-orbit-goal-view]");
     await page.shot("e2e-15f-orbit-goal");
-    // Clicking ← Goals returns to Project View on the Goals tab!
+    // Clicking ← Goals returns to Space View on the Goals tab!
     await page.eval(`Array.from(document.querySelectorAll('[data-orbit-goal-view] button')).find((b) => b.textContent?.includes('Goals'))?.click()`);
     const returnedToGoalsTab = await page.waitFor(
-      `Boolean(document.querySelector('[data-orbit-project-view] [role="tab"][aria-selected="true"]')?.textContent?.includes('Goals'))`,
+      `Boolean(document.querySelector('[data-orbit-space-view] [role="tab"][aria-selected="true"]')?.textContent?.includes('Goals'))`,
       5_000,
     );
-    assert(returnedToGoalsTab, "Clicking '← Goals' from Goal View did not return to Project View on the Goals tab");
+    assert(returnedToGoalsTab, "Clicking '← Goals' from Goal View did not return to Space View on the Goals tab");
     await sleep(200);
 
     // 11g. Action Stage (/echo/orbit/actions/$actionId) + Snooze Escape + Explain (no dead scrim!)
-    await page.goto(`${baseUrl}/echo/orbit/actions/${orbitProjectActionId}`, 1300);
+    await page.goto(`${baseUrl}/echo/orbit/actions/${orbitSpaceActionId}`, 1300);
     const orbitActionReady = await page.waitFor(
       `Boolean(document.querySelector('[data-orbit-action-stage]')) && (document.querySelector('[data-orbit-action-stage]')?.innerText ?? '').includes('Publish @loftline/viewport 2.4.0')`,
       6_000,
     );
     assert(orbitActionReady, "Orbit Action Stage did not render");
+    await verifyComposerDock(page, "Orbit Action");
     const actionStageCheck = await page.eval<{
       hasCorner: boolean;
       hasSpine: boolean;
@@ -3260,18 +3976,20 @@ export default defineWidget({
     assert(!explainCheck.hasDeadScrim, "Triggering Explain [X] on Action Stage mounted a dead .ob-scrim!");
     assert(!explainCheck.hasFloatingCapCard, "Triggering Explain [X] on Action Stage rendered an overlapping .ob-cap-card over Evidence!");
     assert(explainInlineReady && explainCheck.hasInlineAnswer, `Triggering Explain [X] on Action Stage did not render inline answer below Evidence: ${JSON.stringify(explainCheck)}`);
+    await verifyOrbitPath(page, "action");
     await page.shot("e2e-15g-orbit-action");
 
-    // 11h. Board Face Toggle inside Orbit ('W' key on Home)
+    // 11h. Board Face Toggle inside Orbit ('W' key on Root)
     await page.goto(`${baseUrl}/echo/orbit`, 1200);
     await page.eval(`window.dispatchEvent(new KeyboardEvent('keydown', { key: 'w', bubbles: true }))`);
     const orbitBoardFaceReady = await page.waitFor(
       `Boolean(document.querySelector('[data-orbit-board-face] [data-board-grid]'))`,
       6_000,
     );
-    assert(orbitBoardFaceReady, "Pressing 'W' in Orbit Home did not switch to embedded Board face");
+    assert(orbitBoardFaceReady, "Pressing 'W' in Orbit Root did not switch to embedded Board face");
     const boardFaceCheck = await page.eval<{ noDuplicateHeader: boolean; hasComposer: boolean }>(`(() => ({
-      noDuplicateHeader: document.querySelectorAll('[data-orbit-board-face] header[data-workspace-page-header]').length === 0,
+      noDuplicateHeader: !document.querySelector('[data-orbit-board-face] [data-echo-overview-trigger]') &&
+        document.querySelectorAll('button[aria-label="Settings and environments"]').length === 1,
       hasComposer: Boolean(document.querySelector('[data-orbit-composer]')),
     }))()`);
     assert(
@@ -3279,6 +3997,11 @@ export default defineWidget({
       `Orbit Board Face check failed: ${JSON.stringify(boardFaceCheck)}`,
     );
     await sleep(350);
+    await verifyOrbitPath(page, "board-face");
+    assert(await measureBoardTabs(page, "[data-orbit-faces]") === standardTabStyle,
+      "Embedded and standard board tabs use different styles");
+    await verifyComposerDock(page, "Orbit Root Board", true);
+    await verifyBriefMenu(page, "[data-orbit-board-face]");
     await page.shot("e2e-15h-orbit-board-face");
 
     // Toggle back to Overview face via 'W'
@@ -3318,7 +4041,12 @@ export default defineWidget({
         orbitCanvasCheck.emptyPlaceholderHidden,
       `Orbit Open-Canvas check failed: ${JSON.stringify(orbitCanvasCheck)}`,
     );
+    await verifyOrbitPath(page, "sheet");
     await page.shot("e2e-15i-orbit-sheet");
+    await page.resize(320, 720, true);
+    await verifyOrbitPath(page, "conversation on small phone");
+    await page.shot("e2e-15i-orbit-sheet-phone");
+    await page.resize(1440, 900, false);
     // Close Open-Canvas via left Back arrow, then re-open via 'C' and verify Escape also closes it
     await page.eval(`document.querySelector('[data-orbit-chat-back]')?.click()`);
     const closedViaBackArrow = await page.waitFor(
@@ -3416,6 +4144,7 @@ export default defineWidget({
       tabletCheck.isTurn && tabletCheck.hasCollapsedFaces && !tabletCheck.overflowX,
       `Orbit portrait tablet check failed: ${JSON.stringify(tabletCheck)}`,
     );
+    await verifyOrbitPath(page, "tablet-portrait");
     await page.shot("e2e-15k-orbit-tablet-portrait");
 
     // 11l. Phone (390x844 -> .turn.small)
@@ -3429,12 +4158,15 @@ export default defineWidget({
       phoneCheck.isSmallTurn && !phoneCheck.overflowX,
       `Orbit phone check failed: ${JSON.stringify(phoneCheck)}`,
     );
+    await verifyOrbitPath(page, "phone");
     await page.shot("e2e-15l-orbit-phone");
 
     // 11m. Desktop Light Mode (1440x900)
     await page.resize(1440, 900, false);
     await page.setColorScheme("light");
     await sleep(450);
+    await verifyOrbitPath(page, "light");
+    await verifyOrbitImage(page, orbitImageSpace);
     await page.shot("e2e-15m-orbit-light");
     await page.setColorScheme("dark");
     await sleep(200);
@@ -3442,7 +4174,8 @@ export default defineWidget({
     // 11n. Bidirectional 'V' toggle back to Dashboard (/echo) restores T3 sidebar cleanly
     await page.eval(`window.dispatchEvent(new KeyboardEvent('keydown', { key: 'v', bubbles: true }))`);
     const backToDashReady = await page.waitFor(
-      `location.pathname === '/echo' && document.documentElement.dataset.echoOrbit === undefined`,
+      `location.pathname === '/echo' && !document.querySelector('[data-orbit-presentation="true"]') &&
+        document.querySelector('[data-app-sidebar] [data-space-switcher]')?.getBoundingClientRect().width > 0`,
       6_000,
     );
     assert(backToDashReady, "Pressing 'V' in Orbit did not return cleanly to Dashboard /echo and restore sidebar");
@@ -3451,7 +4184,7 @@ export default defineWidget({
       page.consoleErrors.length === 0,
       `Uncaught browser console errors/exceptions during Orbit E2E:\n${page.consoleErrors.join("\n")}`,
     );
-    console.log("[e2e] PASS 11/11: Complete Orbit / Overview experience verified (Home, Focus, Drag-Cluster, Cluster Zoom, Layouts, Project, Goal, Action Stage, Board Face, Unboxed Open-Canvas Chat, Settings Backdrop, Portrait/Phone/Light, V toggle) with 0 console errors.");
+    console.log("[e2e] PASS 11/11: Complete Orbit / Overview experience verified (Root, Focus, Drag-Cluster, Cluster Zoom, Layouts, Space, Goal, Action Stage, Board Face, Unboxed Open-Canvas Chat, Settings Backdrop, Portrait/Phone/Light, V toggle) with 0 console errors.");
     console.log("\n[e2e] ALL 11 END-TO-END CHECKS PASSED!");
   } finally {
     if (page) await page.close();

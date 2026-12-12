@@ -5,7 +5,7 @@ import { VerifierConfig } from "./goal.ts";
 import {
   ActionId,
   BoardId,
-  EchoProjectId,
+  SpaceId,
   EnvironmentId,
   GoalCheckId,
   GoalId,
@@ -17,8 +17,8 @@ import {
 
 const IdempotencyKey = Schema.optionalKey(TrimmedNonEmptyString);
 
-export const EchoMcpContextSection = Schema.Literals([
-  "projects",
+export const McpContextSection = Schema.Literals([
+  "spaces",
   "policy",
   "rules",
   "goals",
@@ -32,14 +32,16 @@ export const EchoMcpContextSection = Schema.Literals([
   "widgets",
   "boards",
 ]);
-export type EchoMcpContextSection = typeof EchoMcpContextSection.Type;
+export type McpContextSection = typeof McpContextSection.Type;
 
-export const EchoMcpGetContextInput = Schema.Struct({
-  sections: Schema.optionalKey(Schema.Array(EchoMcpContextSection)),
-  projectId: Schema.optionalKey(EchoProjectId),
+export const GetContextInput = Schema.Struct({
+  sections: Schema.optionalKey(Schema.Array(McpContextSection)),
+  spaceId: Schema.optionalKey(SpaceId),
   includeCompletedChecks: Schema.optionalKey(Schema.Boolean),
   includeAchievedGoals: Schema.optionalKey(Schema.Boolean),
-  openActionsLimit: Schema.optionalKey(Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 50 }))),
+  openActionsLimit: Schema.optionalKey(
+    Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 50 })),
+  ),
   recentlyHandledLimit: Schema.optionalKey(
     Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 25 })),
   ),
@@ -50,23 +52,29 @@ export const EchoMcpGetContextInput = Schema.Struct({
   idempotencyKey: IdempotencyKey,
 });
 
-export const EchoMcpReadActionInput = Schema.Struct({
+export const ReadActionInput = Schema.Struct({
   actionId: ActionId,
   includeEvidence: Schema.optionalKey(Schema.Boolean),
-  evidenceIndex: Schema.optionalKey(Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 64 }))),
+  evidenceIndex: Schema.optionalKey(
+    Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 64 })),
+  ),
   textOffset: Schema.optionalKey(Schema.Int.check(Schema.isGreaterThanOrEqualTo(0))),
-  maxChars: Schema.optionalKey(Schema.Int.check(Schema.isBetween({ minimum: 500, maximum: 16_000 }))),
+  maxChars: Schema.optionalKey(
+    Schema.Int.check(Schema.isBetween({ minimum: 500, maximum: 16_000 })),
+  ),
   idempotencyKey: IdempotencyKey,
 });
 
-export const EchoMcpReadThreadInput = Schema.Struct({
+export const ReadThreadInput = Schema.Struct({
   environmentId: EnvironmentId,
   threadId: ThreadId,
-  maxChars: Schema.optionalKey(Schema.Int.check(Schema.isBetween({ minimum: 500, maximum: 16_000 }))),
+  maxChars: Schema.optionalKey(
+    Schema.Int.check(Schema.isBetween({ minimum: 500, maximum: 16_000 })),
+  ),
   idempotencyKey: IdempotencyKey,
 });
 
-export const EchoMcpCreateActionInput = Schema.Struct({
+export const CreateActionInput = Schema.Struct({
   kind: ActionKind,
   ask: TrimmedNonEmptyString,
   summary: Schema.String,
@@ -81,7 +89,7 @@ export const EchoMcpCreateActionInput = Schema.Struct({
   idempotencyKey: IdempotencyKey,
 });
 
-export const EchoMcpUpdateActionInput = Schema.Struct({
+export const UpdateActionInput = Schema.Struct({
   actionId: ActionId,
   summary: Schema.optionalKey(Schema.String),
   options: Schema.optionalKey(Schema.Array(ActionOption)),
@@ -91,7 +99,7 @@ export const EchoMcpUpdateActionInput = Schema.Struct({
   idempotencyKey: IdempotencyKey,
 });
 
-export const EchoMcpNoteInput = Schema.Struct({
+export const NoteInput = Schema.Struct({
   text: TrimmedNonEmptyString,
   checkId: Schema.optionalKey(GoalCheckId),
   environmentId: Schema.optionalKey(EnvironmentId),
@@ -99,7 +107,7 @@ export const EchoMcpNoteInput = Schema.Struct({
   idempotencyKey: IdempotencyKey,
 });
 
-export const EchoMcpProposeGoalInput = Schema.Struct({
+export const ProposeGoalInput = Schema.Struct({
   title: TrimmedNonEmptyString,
   checks: Schema.Array(
     Schema.Struct({
@@ -112,7 +120,7 @@ export const EchoMcpProposeGoalInput = Schema.Struct({
   idempotencyKey: IdempotencyKey,
 });
 
-export const EchoMcpProposeCheckInput = Schema.Struct({
+export const ProposeCheckInput = Schema.Struct({
   goalId: GoalId,
   text: TrimmedNonEmptyString,
   decider: Schema.Literals(["echo", "human"]),
@@ -121,7 +129,7 @@ export const EchoMcpProposeCheckInput = Schema.Struct({
   idempotencyKey: IdempotencyKey,
 });
 
-export const EchoMcpSuggestLinkInput = Schema.Struct({
+export const SuggestLinkInput = Schema.Struct({
   checkId: GoalCheckId,
   environmentId: EnvironmentId,
   threadId: ThreadId,
@@ -129,9 +137,10 @@ export const EchoMcpSuggestLinkInput = Schema.Struct({
   idempotencyKey: IdempotencyKey,
 });
 
-export const EchoMcpLaunchThreadInput = Schema.Struct({
+export const LaunchThreadInput = Schema.Struct({
   environmentId: EnvironmentId,
   projectId: ProjectId,
+  groupWithThreadId: Schema.optionalKey(ThreadId),
   prompt: TrimmedNonEmptyString,
   title: Schema.optionalKey(Schema.String),
   purpose: Schema.Literals(["work", "review", "helper"]),
@@ -141,14 +150,14 @@ export const EchoMcpLaunchThreadInput = Schema.Struct({
   idempotencyKey: IdempotencyKey,
 });
 
-export const EchoMcpSendMessageInput = Schema.Struct({
+export const SendMessageInput = Schema.Struct({
   environmentId: EnvironmentId,
   threadId: ThreadId,
   message: TrimmedNonEmptyString,
   idempotencyKey: IdempotencyKey,
 });
 
-export const EchoMcpAnswerInputInput = Schema.Struct({
+export const AnswerInput = Schema.Struct({
   environmentId: EnvironmentId,
   threadId: ThreadId,
   requestId: TrimmedNonEmptyString,
@@ -158,7 +167,7 @@ export const EchoMcpAnswerInputInput = Schema.Struct({
   idempotencyKey: IdempotencyKey,
 });
 
-export const EchoMcpPublishBranchInput = Schema.Struct({
+export const PublishBranchInput = Schema.Struct({
   environmentId: EnvironmentId,
   projectId: ProjectId,
   threadId: ThreadId,
@@ -167,7 +176,7 @@ export const EchoMcpPublishBranchInput = Schema.Struct({
   idempotencyKey: IdempotencyKey,
 });
 
-export const EchoMcpOpenPrInput = Schema.Struct({
+export const OpenPrInput = Schema.Struct({
   environmentId: EnvironmentId,
   projectId: ProjectId,
   threadId: ThreadId,
@@ -179,7 +188,7 @@ export const EchoMcpOpenPrInput = Schema.Struct({
   idempotencyKey: IdempotencyKey,
 });
 
-export const EchoMcpMergePrInput = Schema.Struct({
+export const MergePrInput = Schema.Struct({
   environmentId: EnvironmentId,
   projectId: ProjectId,
   threadId: Schema.optionalKey(ThreadId),
@@ -190,50 +199,82 @@ export const EchoMcpMergePrInput = Schema.Struct({
   idempotencyKey: IdempotencyKey,
 });
 
-export const EchoMcpBuildWidgetInput = Schema.Struct({
+export const BuildWidgetInput = Schema.Struct({
   prompt: TrimmedNonEmptyString,
   slug: Schema.optionalKey(WidgetSlug),
   targetBoardId: Schema.optionalKey(BoardId),
-  placeOnHomeBoard: Schema.optionalKey(Schema.Boolean),
+  placeOnRootBoard: Schema.optionalKey(Schema.Boolean),
   idempotencyKey: IdempotencyKey,
 });
 
-export const EchoMcpReadWidgetInput = Schema.Struct({
+export const ReadWidgetInput = Schema.Struct({
   slug: WidgetSlug,
   file: Schema.optionalKey(TrimmedNonEmptyString),
   textOffset: Schema.optionalKey(Schema.Int.check(Schema.isGreaterThanOrEqualTo(0))),
-  maxChars: Schema.optionalKey(Schema.Int.check(Schema.isBetween({ minimum: 500, maximum: 16_000 }))),
+  maxChars: Schema.optionalKey(
+    Schema.Int.check(Schema.isBetween({ minimum: 500, maximum: 16_000 })),
+  ),
   idempotencyKey: IdempotencyKey,
 });
 
-export const EchoMcpUpsertWidgetInput = Schema.Struct({
+export const UpsertWidgetInput = Schema.Struct({
   slug: WidgetSlug,
   files: Schema.Record(Schema.String, Schema.String),
   commitMessage: TrimmedNonEmptyString,
   placeOnBoardId: Schema.optionalKey(BoardId),
-  placeOnHomeBoard: Schema.optionalKey(Schema.Boolean),
+  placeOnRootBoard: Schema.optionalKey(Schema.Boolean),
   idempotencyKey: IdempotencyKey,
 });
 
-export const EchoMcpCheckWidgetInput = Schema.Struct({
+export const CheckWidgetInput = Schema.Struct({
   slug: WidgetSlug,
   idempotencyKey: IdempotencyKey,
 });
 
-export const EchoMcpRouteInput = Schema.Struct({
-  targetProjectId: EchoProjectId,
+export const ProposeGoalChangeInput = Schema.Struct({
+  goalId: GoalId,
+  operation: Schema.Literals(["pause", "resume", "delete"]),
+  reason: TrimmedNonEmptyString,
+  idempotencyKey: IdempotencyKey,
+});
+export const ProposeRuleInput = Schema.Struct({
+  kind: Schema.Literals([
+    "preference",
+    "ask_before_steering",
+    "ask_before_merging",
+    "protect_branch",
+  ]),
+  text: TrimmedNonEmptyString,
+  branch: Schema.optionalKey(TrimmedNonEmptyString),
+  idempotencyKey: IdempotencyKey,
+});
+export const RequestAssistanceInput = Schema.Struct({
+  environmentId: EnvironmentId,
+  projectId: ProjectId,
+  task: TrimmedNonEmptyString,
+  checkId: Schema.optionalKey(GoalCheckId),
+  idempotencyKey: IdempotencyKey,
+});
+export const ArchiveThreadInput = Schema.Struct({
+  environmentId: EnvironmentId,
+  threadId: ThreadId,
+  idempotencyKey: IdempotencyKey,
+});
+
+export const RouteInput = Schema.Struct({
+  targetSpaceId: SpaceId,
   message: TrimmedNonEmptyString,
   idempotencyKey: IdempotencyKey,
 });
 
-export const EchoMcpEffectResult = Schema.Struct({
+export const McpEffectResult = Schema.Struct({
   outcome: Schema.Literals(["executed", "needs_approval", "refused"]),
   effectId: Schema.optionalKey(Schema.String),
   actionId: Schema.optionalKey(ActionId),
   reason: Schema.optionalKey(Schema.String),
   threadId: Schema.optionalKey(ThreadId),
 });
-export type EchoMcpEffectResult = typeof EchoMcpEffectResult.Type;
+export type McpEffectResult = typeof McpEffectResult.Type;
 
 export const ECHO_MCP_TOOL_NAMES = [
   "echo_get_context",
@@ -242,6 +283,10 @@ export const ECHO_MCP_TOOL_NAMES = [
   "echo_create_action",
   "echo_update_action",
   "echo_note",
+  "echo_propose_goal_change",
+  "echo_propose_rule",
+  "echo_request_assistance",
+  "echo_archive_thread",
   "echo_propose_goal",
   "echo_propose_check",
   "echo_suggest_link",
@@ -257,4 +302,4 @@ export const ECHO_MCP_TOOL_NAMES = [
   "echo_check_widget",
   "echo_route",
 ] as const;
-export type EchoMcpToolName = (typeof ECHO_MCP_TOOL_NAMES)[number];
+export type McpToolName = (typeof ECHO_MCP_TOOL_NAMES)[number];

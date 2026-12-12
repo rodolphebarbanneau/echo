@@ -6,24 +6,27 @@
   <string>dev.echo.master</string>
   <key>ProgramArguments</key>
   <array>
-    <string>/Users/USER/.vite-plus/bin/vp</string>
-    <string>run</string>
-    <string>--filter</string>
-    <string>t3</string>
-    <string>start</string>
-    <string>--</string>
+    <string>/usr/bin/env</string>
+    <string>node</string>
+    <string>/Users/USER/echo/.build/t3code/apps/server/dist/bin.mjs</string>
+    <string>serve</string>
     <string>--host</string>
     <string>127.0.0.1</string>
     <string>--port</string>
     <string>3773</string>
-    <string>--no-browser</string>
+    <string>--base-dir</string>
+    <string>/Users/USER/.echo/t3</string>
   </array>
   <key>WorkingDirectory</key>
-  <string>/Users/USER/echo/.build/t3code</string>
+  <string>/Users/USER/.echo</string>
   <key>EnvironmentVariables</key>
   <dict>
+    <key>PATH</key>
+    <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
     <key>NODE_ENV</key>
     <string>production</string>
+    <key>ECHO_SERVICE</key>
+    <string>1</string>
     <key>ECHO_HOME</key>
     <string>/Users/USER/.echo</string>
   </dict>

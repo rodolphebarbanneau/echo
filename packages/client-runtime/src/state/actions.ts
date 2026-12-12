@@ -1,29 +1,45 @@
-import type { Action, ActionId, EchoProjectId, EnvironmentId, GoalCheckId, ThreadId } from "@echo/contracts";
+import type {
+  Action,
+  ActionId,
+  SpaceId,
+  EnvironmentId,
+  GoalCheckId,
+  ThreadId,
+} from "@echo/contracts";
 import type { EchoClientState } from "../sync/changeFeed.ts";
+
+/** The same total order in every queue, including ties across machines and replay. */
+export function compareOpenActions(a: Action, b: Action): number {
+  return (
+    a.rank - b.rank ||
+    (a.createdAt < b.createdAt ? -1 : a.createdAt > b.createdAt ? 1 : 0) ||
+    (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)
+  );
+}
 
 export function selectOpenActions(
   state: EchoClientState,
-  echoProjectId?: EchoProjectId | null,
+  spaceId?: SpaceId | null,
 ): ReadonlyArray<Action> {
   const out: Array<Action> = [];
   for (const action of state.actions.values()) {
     if (action.status !== "open") continue;
-    if (echoProjectId !== undefined && echoProjectId !== null && action.echoProjectId !== echoProjectId) {
+    if (spaceId !== undefined && spaceId !== null && action.spaceId !== spaceId) {
       continue;
     }
     out.push(action);
   }
-  return out.sort((a, b) => a.rank - b.rank || a.createdAt.localeCompare(b.createdAt));
+  return out.sort(compareOpenActions);
 }
 
 export function selectSnoozedActions(
   state: EchoClientState,
-  echoProjectId?: EchoProjectId | null,
+  spaceId?: SpaceId | null,
 ): ReadonlyArray<Action> {
   const out: Array<Action> = [];
   for (const action of state.actions.values()) {
     if (action.status !== "snoozed") continue;
-    if (echoProjectId !== undefined && echoProjectId !== null && action.echoProjectId !== echoProjectId) {
+    if (spaceId !== undefined && spaceId !== null && action.spaceId !== spaceId) {
       continue;
     }
     out.push(action);
@@ -33,12 +49,12 @@ export function selectSnoozedActions(
 
 export function selectHandledForYouActions(
   state: EchoClientState,
-  echoProjectId?: EchoProjectId | null,
+  spaceId?: SpaceId | null,
 ): ReadonlyArray<Action> {
   const out: Array<Action> = [];
   for (const action of state.actions.values()) {
     if (action.status !== "resolved" || action.resolvedBy !== "echo") continue;
-    if (echoProjectId !== undefined && echoProjectId !== null && action.echoProjectId !== echoProjectId) {
+    if (spaceId !== undefined && spaceId !== null && action.spaceId !== spaceId) {
       continue;
     }
     out.push(action);
@@ -48,12 +64,12 @@ export function selectHandledForYouActions(
 
 export function selectRecentlyResolvedActions(
   state: EchoClientState,
-  echoProjectId?: EchoProjectId | null,
+  spaceId?: SpaceId | null,
 ): ReadonlyArray<Action> {
   const out: Array<Action> = [];
   for (const action of state.actions.values()) {
     if (action.status !== "resolved") continue;
-    if (echoProjectId !== undefined && echoProjectId !== null && action.echoProjectId !== echoProjectId) {
+    if (spaceId !== undefined && spaceId !== null && action.spaceId !== spaceId) {
       continue;
     }
     out.push(action);
@@ -63,14 +79,18 @@ export function selectRecentlyResolvedActions(
 
 export function selectPastActions(
   state: EchoClientState,
-  echoProjectId?: EchoProjectId | null,
+  spaceId?: SpaceId | null,
 ): ReadonlyArray<Action> {
   const out: Array<Action> = [];
   for (const action of state.actions.values()) {
-    if (action.status !== "resolved" && action.status !== "dismissed" && action.status !== "expired") {
+    if (
+      action.status !== "resolved" &&
+      action.status !== "dismissed" &&
+      action.status !== "expired"
+    ) {
       continue;
     }
-    if (echoProjectId !== undefined && echoProjectId !== null && action.echoProjectId !== echoProjectId) {
+    if (spaceId !== undefined && spaceId !== null && action.spaceId !== spaceId) {
       continue;
     }
     out.push(action);
@@ -88,28 +108,26 @@ const ACTION_STATUS_ORDER: Record<Action["status"], number> = {
   expired: 4,
 };
 
+function compareActions(a: Action, b: Action): number {
+  const orderDiff = ACTION_STATUS_ORDER[a.status] - ACTION_STATUS_ORDER[b.status];
+  if (orderDiff !== 0) return orderDiff;
+  if (a.status === "open") return compareOpenActions(a, b);
+  if (a.status === "snoozed") return (a.snoozedUntil ?? "").localeCompare(b.snoozedUntil ?? "");
+  return (b.resolvedAt ?? b.createdAt).localeCompare(a.resolvedAt ?? a.createdAt);
+}
+
 export function selectAllScopedActions(
   state: EchoClientState,
-  echoProjectId?: EchoProjectId | null,
+  spaceId?: SpaceId | null,
 ): ReadonlyArray<Action> {
   const out: Array<Action> = [];
   for (const action of state.actions.values()) {
-    if (echoProjectId !== undefined && echoProjectId !== null && action.echoProjectId !== echoProjectId) {
+    if (spaceId !== undefined && spaceId !== null && action.spaceId !== spaceId) {
       continue;
     }
     out.push(action);
   }
-  return out.sort((a, b) => {
-    const orderDiff = ACTION_STATUS_ORDER[a.status] - ACTION_STATUS_ORDER[b.status];
-    if (orderDiff !== 0) return orderDiff;
-    if (a.status === "open") {
-      return a.rank - b.rank || a.createdAt.localeCompare(b.createdAt);
-    }
-    if (a.status === "snoozed") {
-      return (a.snoozedUntil ?? "").localeCompare(b.snoozedUntil ?? "");
-    }
-    return (b.resolvedAt ?? b.createdAt).localeCompare(a.resolvedAt ?? a.createdAt);
-  });
+  return out.sort(compareActions);
 }
 
 export function selectActionsForThread(
@@ -122,17 +140,7 @@ export function selectActionsForThread(
     if (action.environmentId !== environmentId || action.threadId !== threadId) continue;
     out.push(action);
   }
-  return out.sort((a, b) => {
-    const orderDiff = ACTION_STATUS_ORDER[a.status] - ACTION_STATUS_ORDER[b.status];
-    if (orderDiff !== 0) return orderDiff;
-    if (a.status === "open") {
-      return a.rank - b.rank || a.createdAt.localeCompare(b.createdAt);
-    }
-    if (a.status === "snoozed") {
-      return (a.snoozedUntil ?? "").localeCompare(b.snoozedUntil ?? "");
-    }
-    return (b.resolvedAt ?? b.createdAt).localeCompare(a.resolvedAt ?? a.createdAt);
-  });
+  return out.sort(compareActions);
 }
 
 export function selectActionsForCheck(
@@ -144,11 +152,7 @@ export function selectActionsForCheck(
     if (action.checkId !== checkId) continue;
     out.push(action);
   }
-  return out.sort((a, b) => {
-    const orderDiff = ACTION_STATUS_ORDER[a.status] - ACTION_STATUS_ORDER[b.status];
-    if (orderDiff !== 0) return orderDiff;
-    return (b.resolvedAt ?? b.createdAt).localeCompare(a.resolvedAt ?? a.createdAt);
-  });
+  return out.sort(compareActions);
 }
 
 export function selectActionById(state: EchoClientState, actionId: ActionId): Action | null {
@@ -159,9 +163,9 @@ export function selectAdjacentActionId(
   state: EchoClientState,
   currentActionId: ActionId,
   direction: 1 | -1,
-  echoProjectId?: EchoProjectId | null,
+  spaceId?: SpaceId | null,
 ): ActionId | null {
-  const open = selectOpenActions(state, echoProjectId);
+  const open = selectOpenActions(state, spaceId);
   if (open.length === 0) return null;
   const idx = open.findIndex((a) => a.id === currentActionId);
   if (idx < 0) return open[0]?.id ?? null;

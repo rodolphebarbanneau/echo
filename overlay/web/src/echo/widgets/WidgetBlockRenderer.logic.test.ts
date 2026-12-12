@@ -212,30 +212,46 @@ describe("WidgetBlockRenderer.logic", () => {
       expect(extractCapabilityChips(undefined)).toEqual([]);
     });
 
-    it("parses manifest JSON safely and tolerates invalid JSON", () => {
-      const ok = parseManifestPreview(
-        JSON.stringify({
-          title: "Deploy Radar",
-          description: "Tracks production rollouts",
-          capabilities: { echoRead: true, http: ["https://status.example.com/api"] },
-        }),
-      );
-      expect(ok.title).toBe("Deploy Radar");
-      expect(ok.description).toBe("Tracks production rollouts");
-      expect(ok.chips).toHaveLength(2);
-      expect(ok.chips[1]?.label).toBe("http: status.example.com");
+    const manifest = {
+      schemaVersion: 1,
+      id: "deploy-radar",
+      title: "Deploy Radar",
+      description: "Tracks production rollouts",
+      icon: "radar",
+      sizes: ["s", "l"],
+      defaultSize: "s",
+      refreshSeconds: 60,
+      capabilities: { echoRead: true, http: ["https://status.example.com/api"] },
+    };
 
-      expect(parseManifestPreview("{broken")).toEqual({
-        title: null,
-        description: null,
-        chips: [],
-      });
+    it("previews the complete widget identity and its capabilities together", () => {
+      const preview = parseManifestPreview(JSON.stringify(manifest));
+      expect(preview?.manifest).toEqual(manifest);
+      expect(preview?.chips).toHaveLength(2);
+      expect(preview?.chips[1]?.label).toBe("http: status.example.com");
+
+      for (const icon of [
+        { kind: "lucide", name: "radar", color: "indigo" },
+        { kind: "emoji", emoji: "\u{1F680}" },
+        { kind: "monogram", text: "DR", color: "sky" },
+      ]) {
+        const styled = parseManifestPreview(JSON.stringify({ ...manifest, icon }));
+        expect(styled?.manifest.icon).toEqual(icon);
+        expect(styled?.chips).toEqual(preview?.chips);
+      }
+    });
+
+    it("rejects malformed or incomplete import previews", () => {
+      expect(parseManifestPreview("{broken")).toBeNull();
+      expect(parseManifestPreview(JSON.stringify({ title: "Unknown" }))).toBeNull();
+      const invalid = { ...manifest, icon: { kind: "lucide", name: "radar", color: "invalid" } };
+      expect(parseManifestPreview(JSON.stringify(invalid))).toBeNull();
     });
 
     it("validates custom widget slugs strictly", () => {
       expect(isValidWidgetSlug("release-readiness")).toBe(true);
       expect(isValidWidgetSlug("a")).toBe(true);
-      expect(isValidWidgetSlug("by_project")).toBe(false);
+      expect(isValidWidgetSlug("by_space")).toBe(false);
       expect(isValidWidgetSlug("-leading-dash")).toBe(false);
       expect(isValidWidgetSlug("Upper")).toBe(false);
       expect(isValidWidgetSlug("")).toBe(false);

@@ -1,18 +1,14 @@
-import { selectOpenActions } from "@echo/client-runtime/state/actions";
-import { selectGoalProgress, selectProjectGoals } from "@echo/client-runtime/state/goals";
-import {
-  type ActionId,
-  type EchoProjectId,
-  type ThreadId,
-} from "@echo/contracts";
-import { useNavigate } from "@tanstack/react-router";
+import { pendingActionCounts } from "../sidebar/spacePicker";
+import { SpaceIcon } from "../components/SpaceIcon";
+import { selectGoalProgress, selectSpaceGoals } from "@echo/client-runtime/state/goals";
+import { type ActionId, type SpaceId, type ThreadId } from "@echo/contracts";
+import { useNavigate, useRouter } from "@tanstack/react-router";
 import {
   ChevronDownIcon,
   HistoryIcon,
   InboxIcon,
   Maximize2Icon,
   Minimize2Icon,
-  OrbitIcon,
   PanelRightIcon,
   PlusIcon,
   TargetIcon,
@@ -28,21 +24,11 @@ import {
 } from "react";
 import { EchoOfflineBanner, useEcho } from "../EchoProvider";
 import { ActionDetailSurface, ActionsSurface } from "../actions/ActionsSurface";
-import {
-  GoalMeter,
-  ProjectMonogram,
-  formatShortDate,
-  shortAge,
-} from "../components/EchoBrand";
-import { EchoCornerMenu } from "../components/EchoCornerMenu";
-import { EchoBreadcrumb } from "../components/EchoPageHeader";
+import { GoalMeter, formatShortDate, shortAge } from "../components/EchoBrand";
+import { WorkspaceTools } from "../components/PageHeader";
+import { Breadcrumb } from "../components/WorkspacePath";
 import { isEditableOrModalActive } from "../echoKeys";
-import { useShownWorkspacePathname } from "../routes/EchoRouteView";
-import { orbitPathForDashboardPath } from "../routes/echoRoutes";
-import {
-  hasRunningWake,
-  resolveHomeOrchestratorThreadId,
-} from "../sidebar/EchoSidebar.logic";
+import { hasRunningWake, resolveOrchestratorThreadId } from "../sidebar/scope";
 import {
   DEFAULT_SCOPE_PANEL_STATE,
   ORCHESTRATOR_PANEL_MIN_WIDTH,
@@ -85,18 +71,15 @@ import {
   useT3ThreadShells,
 } from "../t3";
 import { EchoOrchestratorBody } from "./OrchestratorPanel";
+import { OrchestratorSpaceSwitcher } from "./OrchestratorSpaceSwitcher";
 
-function OrchestratorGoalsSurface({
-  echoProjectId,
-}: {
-  readonly echoProjectId: EchoProjectId | null;
-}) {
+function OrchestratorGoalsSurface({ spaceId }: { readonly spaceId: SpaceId | null }) {
   const { state } = useEcho();
   const navigate = useNavigate();
 
   const goals =
-    echoProjectId !== null
-      ? selectProjectGoals(state, echoProjectId)
+    spaceId !== null
+      ? selectSpaceGoals(state, spaceId)
       : [...state.goals.values()].sort((a, b) => b.createdAt.localeCompare(a.createdAt));
 
   return (
@@ -106,13 +89,13 @@ function OrchestratorGoalsSurface({
           <TargetIcon className="size-6 text-muted-foreground/60" />
           <p className="mt-3 text-xs font-medium text-foreground">No goals in this scope yet</p>
           <p className="mt-1 max-w-[28ch] text-2xs leading-relaxed text-muted-foreground">
-            Create a goal on a project board so Echo can track checks and progress.
+            Create a goal on a space board so Echo can track checks and progress.
           </p>
         </div>
       ) : (
         <ul className="divide-y divide-border/70">
           {goals.map((goal) => {
-            const proj = state.projects.get(goal.echoProjectId) ?? null;
+            const spaceRecord = state.spaces.get(goal.spaceId) ?? null;
             const progress = selectGoalProgress(state, goal.id);
             return (
               <li key={goal.id}>
@@ -120,8 +103,8 @@ function OrchestratorGoalsSurface({
                   type="button"
                   onClick={() =>
                     void navigate({
-                      to: "/echo/projects/$projectId/goals/$goalId",
-                      params: { projectId: goal.echoProjectId, goalId: goal.id },
+                      to: "/echo/spaces/$spaceId/goals/$goalId",
+                      params: { spaceId: goal.spaceId, goalId: goal.id },
                     })
                   }
                   className="flex w-full cursor-pointer flex-col gap-1.5 px-3.5 py-3 text-left transition-colors hover:bg-accent/50 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring focus-visible:outline-none"
@@ -130,10 +113,7 @@ function OrchestratorGoalsSurface({
                     <span className="truncate text-xs font-medium text-foreground">
                       {goal.title}
                     </span>
-                    <Badge
-                      variant={goal.status === "achieved" ? "success" : "secondary"}
-                      size="sm"
-                    >
+                    <Badge variant={goal.status === "achieved" ? "success" : "secondary"} size="sm">
                       {goal.status === "achieved"
                         ? "Achieved"
                         : goal.status === "paused"
@@ -142,10 +122,10 @@ function OrchestratorGoalsSurface({
                     </Badge>
                   </div>
                   <div className="flex flex-wrap items-center gap-2 text-2xs text-muted-foreground tabular-nums">
-                    {echoProjectId === null && proj ? (
+                    {spaceId === null && spaceRecord ? (
                       <span className="inline-flex items-center gap-1">
-                        <ProjectMonogram name={proj.name} color={proj.color} size="xs" />
-                        <span>{proj.name}</span>
+                        <SpaceIcon space={spaceRecord} size={16} />
+                        <span>{spaceRecord.name}</span>
                       </span>
                     ) : null}
                     {goal.closeMode === "standing" ? (
@@ -226,7 +206,9 @@ function OrchestratorRightPanelEmptyState({
     if (event.key === "ArrowUp" || event.key === "ArrowLeft") {
       event.preventDefault();
       setHighlight((prev) =>
-        prev <= 0 ? surfaceOptions.length - 1 : (prev - 1 + surfaceOptions.length) % surfaceOptions.length,
+        prev <= 0
+          ? surfaceOptions.length - 1
+          : (prev - 1 + surfaceOptions.length) % surfaceOptions.length,
       );
       return;
     }
@@ -294,28 +276,29 @@ function OrchestratorRightPanelEmptyState({
 }
 
 /**
- * Full-stage Orchestrator thread view (`/echo/orchestrator` & `/echo/projects/$projectId/orchestrator`).
+ * Full-stage Orchestrator thread view (`/echo/orchestrator` & `/echo/spaces/$spaceId/orchestrator`).
  * Treats the Orchestrator as a first-class conversation thread with a stable logical URL surviving
  * 24h/24-turn thread rotation, a subtle previous-sessions switcher, and a scope-keyed right panel
  * hosting the native `Actions` surface + closable peer Action detail tabs.
  */
 export function OrchestratorView({
-  echoProjectId = null,
+  spaceId = null,
   background = false,
 }: {
-  readonly echoProjectId?: EchoProjectId | null;
+  readonly spaceId?: SpaceId | null;
   readonly background?: boolean;
 }) {
-  const { state, activeMasterEnvironmentId } = useEcho();
+  const { state, activeMasterEnvironmentId: masterEnvId } = useEcho();
   const navigate = useNavigate();
-  const { pathname: shownPathname } = useShownWorkspacePathname();
   const t3Threads = useT3ThreadShells();
   const isDesktop = useIsOrchestratorDesktop();
 
-  const scopeKey = echoProjectId ?? "home";
-  const project = echoProjectId ? (state.projects.get(echoProjectId) ?? null) : null;
-  const scopeWakeRunning = hasRunningWake(state, echoProjectId);
-  const openActions = selectOpenActions(state, echoProjectId);
+  const router = useRouter();
+  const scopeKey = spaceId ?? "root";
+  const space = spaceId ? (state.spaces.get(spaceId) ?? null) : null;
+  const scopeWakeRunning = hasRunningWake(state, spaceId);
+  const pending = pendingActionCounts(state.actions.values());
+  const waiting = pending.get(spaceId) ?? 0;
 
   const panelState = useOrchestratorPanelStore(
     (s) => s.panelsByScope[scopeKey] ?? DEFAULT_SCOPE_PANEL_STATE,
@@ -353,11 +336,7 @@ export function OrchestratorView({
   }, []);
 
   // Discover current + previously rotated orchestrator sessions for this scope
-  const masterEnv = [...state.environments.values()].find((e) => e.role === "master") ?? null;
-  const masterEnvId = masterEnv?.environmentId ?? activeMasterEnvironmentId;
-  const liveThreadId: ThreadId | null = project
-    ? (project.orchestratorThreadId ?? null)
-    : resolveHomeOrchestratorThreadId(state);
+  const liveThreadId = resolveOrchestratorThreadId(state, spaceId);
 
   const liveThreadShell =
     masterEnvId && liveThreadId
@@ -392,7 +371,7 @@ export function OrchestratorView({
     }
   }
   for (const wake of state.wakes.values()) {
-    if (wake.echoProjectId !== echoProjectId || !wake.orchestratorThreadId) continue;
+    if (wake.spaceId !== spaceId || !wake.orchestratorThreadId) continue;
     const tid = wake.orchestratorThreadId;
     if (!sessionMap.has(tid)) {
       const shell = masterEnvId
@@ -463,10 +442,19 @@ export function OrchestratorView({
   };
 
   const openBoard = () => {
-    if (echoProjectId) {
+    const source = router.state.location.state.fromBoard;
+    if (source && source.spaceId === spaceId && /^\/echo(?:\/|\?|#|$)/.test(source.href)) {
+      if (router.state.location.state.__TSR_index === source.index + 1) {
+        router.history.back();
+      } else {
+        void navigate({ href: source.href, replace: true });
+      }
+      return;
+    }
+    if (spaceId) {
       void navigate({
-        to: "/echo/projects/$projectId",
-        params: { projectId: echoProjectId },
+        to: "/echo/spaces/$spaceId",
+        params: { spaceId },
       });
     } else {
       void navigate({ to: "/echo" });
@@ -490,7 +478,7 @@ export function OrchestratorView({
     if (!isDesktop) {
       closeScopePanel(scopeKey);
     }
-    prefillPrompt(prompt);
+    prefillPrompt(prompt, spaceId);
   };
 
   const inlineRightPanelOpen = isDesktop && rightPanelOpen;
@@ -516,41 +504,13 @@ export function OrchestratorView({
     </SharedTooltipTrigger>
   );
 
-  const overviewAndCornerControls = (
-    <>
-      <SharedTooltipTrigger
-        render={
-          <Button
-            variant="ghost-muted"
-            size="icon-sm"
-            data-echo-overview-trigger=""
-            aria-label="Overview"
-            className="shrink-0 [-webkit-app-region:no-drag]"
-            onClick={() => {
-              const dest = orbitPathForDashboardPath(shownPathname);
-              void navigate({ to: dest as "/echo/orbit" });
-            }}
-          />
-        }
-        label={
-          <span className="inline-flex items-center gap-1.5">
-            <span>Overview</span>
-            <Kbd>V</Kbd>
-          </span>
-        }
-        side="bottom"
-      >
-        <OrbitIcon className="size-4" />
-      </SharedTooltipTrigger>
-
-      <EchoCornerMenu className="ml-2" />
-    </>
-  );
+  const overviewAndCornerControls = <WorkspaceTools space={space} />;
 
   const renderRightPanelInner = (mode: "inline" | "sheet") => {
     const ownsDesktopTitleBar = isElectron && mode === "inline";
     return (
       <div
+        key={scopeKey}
         data-echo-orchestrator-right-panel=""
         className="flex h-full min-h-0 flex-1 flex-col overflow-hidden bg-background text-foreground"
       >
@@ -602,7 +562,7 @@ export function OrchestratorView({
                         {surface.kind === "actions" ? (
                           <>
                             <InboxIcon className="size-3 shrink-0" />
-                            {openActions.length > 0 ? (
+                            {waiting > 0 ? (
                               <span
                                 className="absolute -top-0.5 -right-0.5 size-1.5 rounded-full bg-warning"
                                 aria-hidden="true"
@@ -724,7 +684,7 @@ export function OrchestratorView({
           {activeSurface === null ? (
             <OrchestratorRightPanelEmptyState
               open={rightPanelOpen}
-              hasOpenActions={openActions.length > 0}
+              hasOpenActions={waiting > 0}
               onOpenActions={() =>
                 openScopePanel(scopeKey, { surface: { id: "actions", kind: "actions" } })
               }
@@ -734,7 +694,7 @@ export function OrchestratorView({
             />
           ) : activeSurface.kind === "actions" ? (
             <ActionsSurface
-              echoProjectId={echoProjectId}
+              spaceId={spaceId}
               filter={panelState.actionsFilter}
               onFilterChange={(next) => setScopeActionsFilter(scopeKey, next)}
               onSelectAction={(actionId: ActionId) => openScopeActionDetail(scopeKey, actionId)}
@@ -746,7 +706,7 @@ export function OrchestratorView({
               onDiscussInChat={handleDiscussInChat}
             />
           ) : activeSurface.kind === "goals" ? (
-            <OrchestratorGoalsSurface echoProjectId={echoProjectId} />
+            <OrchestratorGoalsSurface spaceId={spaceId} />
           ) : null}
         </div>
       </div>
@@ -754,30 +714,36 @@ export function OrchestratorView({
   };
 
   const headerLeft = (
-    <div className="flex min-w-0 items-center gap-2">
-      <EchoBreadcrumb
+    <div className="flex min-w-0 items-center gap-2 @max-[16rem]/header:flex-wrap @max-[16rem]/header:gap-y-0">
+      <Breadcrumb
         ariaLabel="Orchestrator path"
-        project={project}
-        fallbackRootLabel="Home"
-        onClickRoot={openBoard}
-        segments={[{ label: "Orchestrator" }]}
+        className="@max-[16rem]/header:basis-full"
+        workspace={
+          (spaceId === null || space !== null) && (
+            <OrchestratorSpaceSwitcher key={scopeKey} space={space} pending={pending} />
+          )
+        }
+        label="Orchestrator"
       />
 
       {/* Inline status badges directly to the right of Orchestrator */}
       {scopeWakeRunning ? (
         <span
           data-echo-orch-thinking-badge=""
+          role="status"
+          aria-label="Thinking"
           className="inline-flex shrink-0 items-center gap-1 rounded-md bg-info/14 px-2 py-0.5 text-2xs font-medium text-info-foreground"
         >
           <Spinner size="xs" />
-          <span>Thinking…</span>
+          <span className="hidden @lg/header:inline">Thinking…</span>
         </span>
       ) : null}
 
-      {openActions.length > 0 ? (
+      {waiting > 0 ? (
         <button
           type="button"
           data-echo-orch-waiting-badge=""
+          aria-label={`${waiting} waiting on you`}
           onClick={() =>
             openScopePanel(scopeKey, {
               surface: { id: "actions", kind: "actions" },
@@ -787,9 +753,26 @@ export function OrchestratorView({
           className="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-md bg-warning/14 px-2 py-0.5 text-2xs font-medium text-warning-foreground tabular-nums transition-colors hover:bg-warning/22 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
         >
           <InboxIcon className="size-3 shrink-0" />
-          <span>{openActions.length} waiting on you</span>
+          <span>
+            {waiting}
+            <span className="hidden @lg/header:inline"> waiting on you</span>
+          </span>
         </button>
-      ) : null}
+      ) : (
+        <Button
+          variant="ghost-muted"
+          size="xs"
+          onClick={() =>
+            openScopePanel(scopeKey, {
+              surface: { id: "actions", kind: "actions" },
+              actionsFilter: "snoozed",
+            })
+          }
+        >
+          <InboxIcon className="size-3.5" />
+          Snoozed
+        </Button>
+      )}
 
       {/* Subtle rotated-session switcher dropdown */}
       {sessions.length > 1 ? (
@@ -800,13 +783,16 @@ export function OrchestratorView({
                 variant="ghost-muted"
                 size="xs"
                 data-echo-orch-sessions-trigger=""
-                className="shrink-0 text-2xs"
+                aria-label={viewingHistorical ? "Previous session" : "Sessions"}
+                className="shrink-0 text-2xs @max-[16rem]/header:h-5"
               />
             }
           >
             <HistoryIcon className="size-3" />
-            <span>{viewingHistorical ? "Previous session" : "Sessions"}</span>
-            <ChevronDownIcon className="size-3 opacity-60" />
+            <span className="hidden @lg/header:inline">
+              {viewingHistorical ? "Previous session" : "Sessions"}
+            </span>
+            <ChevronDownIcon className="size-3 opacity-60 @max-[16rem]/header:hidden" />
           </MenuTrigger>
           <MenuPopup align="start" sideOffset={4} className="w-64">
             <MenuGroup>
@@ -814,9 +800,7 @@ export function OrchestratorView({
               <MenuRadioGroup
                 className="space-y-0.5"
                 value={
-                  viewingHistorical
-                    ? (selectedHistoricalThreadId ?? "")
-                    : (liveThreadId ?? "")
+                  viewingHistorical ? (selectedHistoricalThreadId ?? "") : (liveThreadId ?? "")
                 }
                 onValueChange={(nextThreadId) => {
                   const isLive = nextThreadId === liveThreadId;
@@ -853,7 +837,7 @@ export function OrchestratorView({
   return (
     <SidebarInset
       data-echo-orchestrator-view=""
-      data-echo-orch-scope={project ? project.id : "all"}
+      data-echo-orch-scope={spaceId ?? "all"}
       className="flex h-dvh min-h-0 w-auto flex-1 flex-row overflow-hidden [background-image:none]"
     >
       {/* Main Full-Stage Orchestrator Thread Column (mirrors T3 ChatView left column) */}
@@ -864,7 +848,7 @@ export function OrchestratorView({
             reserveNativeControls={isElectron && !inlineRightPanelOpen}
             className="justify-between gap-2"
           >
-            <div className="flex min-w-0 flex-1 items-center gap-2 [-webkit-app-region:no-drag]">
+            <div className="@container/header flex min-w-0 flex-1 items-center gap-2 [-webkit-app-region:no-drag]">
               {headerLeft}
             </div>
 
@@ -886,9 +870,7 @@ export function OrchestratorView({
               <Button
                 variant="outline"
                 size="xs"
-                onClick={() =>
-                  setSelectedSessionByScope((prev) => ({ ...prev, [scopeKey]: null }))
-                }
+                onClick={() => setSelectedSessionByScope((prev) => ({ ...prev, [scopeKey]: null }))}
               >
                 Return to live session
               </Button>
@@ -896,7 +878,9 @@ export function OrchestratorView({
           ) : null}
 
           <EchoOrchestratorBody
-            overrideProjectId={echoProjectId}
+            key={scopeKey}
+            overrideSpaceId={spaceId}
+            onCloseConversation={openBoard}
             overrideThreadId={viewingHistorical ? selectedHistoricalThreadId : undefined}
             background={background}
             wideLayout

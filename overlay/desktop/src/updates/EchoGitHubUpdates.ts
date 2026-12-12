@@ -1,4 +1,4 @@
-// @effect-diagnostics-next-line nodeBuiltinImport:off -- streaming SHA-512/SHA-256 verification of downloaded installers.
+// oxlint-disable-next-line effecttsgo/node-builtin-import -- streaming SHA-512/SHA-256 verification of downloaded installers.
 import * as NodeCrypto from "node:crypto";
 import type {
   DesktopRuntimeArch,
@@ -129,6 +129,11 @@ export interface EchoReleaseDownloadTarget {
 interface DownloadedInstallerRecord {
   readonly version: string;
   readonly filePath: string;
+  readonly downloadedBytes: number;
+  readonly checksum: {
+    readonly algorithm: "sha512" | "sha256";
+    readonly digest: string;
+  };
 }
 
 export function isTrustedEchoDownloadUrl(rawUrl: string | null | undefined): rawUrl is string {
@@ -158,6 +163,7 @@ export function selectNewestEchoRelease(
   releases: ReadonlyArray<EchoGitHubRelease>,
   currentVersion: string,
   channel: DesktopUpdateChannel,
+  options?: { readonly minimumVersion?: string | undefined; readonly allowDowngrade?: boolean },
 ): SelectedEchoRelease | null {
   const seenVersions = new Set<string>();
   const candidates: Array<{ readonly release: EchoGitHubRelease; readonly version: string }> = [];
@@ -167,7 +173,15 @@ export function selectNewestEchoRelease(
     const version = normalizeReleaseVersion(release.tag_name);
     if (version === null) continue;
     if (desktopUpdateChannelOf(version) !== channel) continue;
-    if (compareSemverVersions(version, currentVersion) <= 0) continue;
+    // Echo ships alpha tags on latest. Preview and PR builds have no public update feed.
+    if (channel === "latest" && (release.prerelease || /-(?:preview|pr|nightly)\./iu.test(version))) {
+      continue;
+    }
+    if (options?.minimumVersion !== undefined && compareSemverVersions(version, options.minimumVersion) < 0) {
+      continue;
+    }
+    const comparison = compareSemverVersions(version, currentVersion);
+    if (comparison === 0 || (comparison < 0 && !options?.allowDowngrade)) continue;
     if (seenVersions.has(version)) continue;
     seenVersions.add(version);
     candidates.push({ release, version });
@@ -234,16 +248,8 @@ export function pickEchoReleaseAsset(
         ? name.includes("arm64") || name.includes("aarch64")
         : name.includes("x86_64") || name.includes("amd64") || name.includes("x64");
 
-    if (target.isDebPackage) {
-      return (
-        findTrustedAsset(assets, (name) => name.endsWith(".deb") && matchesArch(name)) ??
-        findTrustedAsset(assets, (name) => name.endsWith(".deb"))
-      );
-    }
-    return (
-      findTrustedAsset(assets, (name) => name.endsWith(".appimage") && matchesArch(name)) ??
-      findTrustedAsset(assets, (name) => name.endsWith(".appimage"))
-    );
+    const suffix = target.isDebPackage ? ".deb" : ".appimage";
+    return findTrustedAsset(assets, (name) => name.endsWith(suffix) && matchesArch(name));
   }
   return null;
 }
@@ -380,7 +386,10 @@ function timingSafeStringEqual(actual: string, expected: string): boolean {
   return NodeCrypto.timingSafeEqual(left, right);
 }
 
-class GitHubReleaseFetchError extends Schema.TaggedError<GitHubReleaseFetchError>()(
+class GitHubReleaseFetchError extends Schema.TaggedError<
+  GitHubReleaseFetchError,
+  { readonly brand: unique symbol }
+>()(
   "GitHubReleaseFetchError",
   {
     userMessage: Schema.String,
@@ -392,7 +401,10 @@ class GitHubReleaseFetchError extends Schema.TaggedError<GitHubReleaseFetchError
   }
 }
 
-class InstallerDownloadError extends Schema.TaggedError<InstallerDownloadError>()(
+class InstallerDownloadError extends Schema.TaggedError<
+  InstallerDownloadError,
+  { readonly brand: unique symbol }
+>()(
   "InstallerDownloadError",
   {
     userMessage: Schema.String,
@@ -462,6 +474,8 @@ export const make = Effect.fn("echo.updates.make")(function* (
     Option.Option<"check" | "download" | "install" | "channel">
   >(Option.none());
   const lastCheckFailedRef = yield* Ref.make(false);
+  // Only a reviewed track switch supplies a minimum version. Never infer one after a restart.
+  const releaseFloorRef = yield* Ref.make<string | undefined>(undefined);
   const downloadTargetRef = yield* Ref.make<Option.Option<EchoReleaseDownloadTarget>>(
     Option.none(),
   );
@@ -676,7 +690,7 @@ export const make = Effect.fn("echo.updates.make")(function* (
       HttpClientRequest.setHeader("X-GitHub-Api-Version", "2022-11-28"),
     );
 
-    const responseOption = yield* httpClient.execute(request).pipe(
+    const response = yield* httpClient.execute(request).pipe(
       Effect.mapError(
         (error) =>
           new GitHubReleaseFetchError({
@@ -684,17 +698,7 @@ export const make = Effect.fn("echo.updates.make")(function* (
             detail: String(error),
           }),
       ),
-      Effect.timeoutOption(GITHUB_REQUEST_TIMEOUT),
     );
-
-    if (Option.isNone(responseOption)) {
-      return yield* new GitHubReleaseFetchError({
-        userMessage: "Timed out while checking GitHub Releases for updates.",
-        detail: "timeout after 15s",
-      });
-    }
-
-    const response = responseOption.value;
     if (response.status === 403 || response.status === 429) {
       return yield* new GitHubReleaseFetchError({
         userMessage: "GitHub API rate limit reached. Please try again later.",
@@ -727,11 +731,22 @@ export const make = Effect.fn("echo.updates.make")(function* (
           }),
       ),
     );
-  }).pipe(Effect.scoped);
+  }).pipe(
+    Effect.scoped,
+    Effect.timeoutOrElse({
+      duration: GITHUB_REQUEST_TIMEOUT,
+      orElse: () =>
+        Effect.fail(new GitHubReleaseFetchError({
+          userMessage: "Timed out while checking GitHub Releases for updates.",
+          detail: "timeout after 15s",
+        })),
+    }),
+  );
 
   const checkGitHubReleases = Effect.fn("echo.updates.checkGitHubReleases")(function* (
     reason: string,
     acquisition: "acquire" | "held" = "acquire",
+    allowDowngrade = false,
   ) {
     const current = yield* Ref.get(githubStateRef);
     if (!current.enabled || current.status === "disabled") {
@@ -753,6 +768,20 @@ export const make = Effect.fn("echo.updates.make")(function* (
 
     return yield* Effect.gen(function* () {
       const startedAt = yield* currentIsoTimestamp;
+      const minimumVersion = yield* Ref.get(releaseFloorRef);
+      const buildChannel = desktopUpdateChannelOf(environment.appVersion);
+      const crossing = buildChannel !== current.channel;
+      if (crossing && (!minimumVersion || desktopUpdateChannelOf(minimumVersion) !== current.channel)) {
+        const blocked = channelBlockedReason(buildChannel);
+        const state = reduceDesktopUpdateStateOnCheckFailure(
+          current,
+          Option.getOrElse(blocked, () => "Review the update track switch before installing from another track."),
+          startedAt,
+          Option.isNone(blocked) ? { buildChannel } : undefined,
+        );
+        yield* setGitHubState(state);
+        return { checked: true, state };
+      }
       if (!keepOfferedQuietly) {
         yield* setGitHubState(reduceDesktopUpdateStateOnCheckStart(current, startedAt));
       }
@@ -786,9 +815,30 @@ export const make = Effect.fn("echo.updates.make")(function* (
         outcome.success,
         environment.appVersion,
         stateBeforeApply.channel,
+        { minimumVersion, allowDowngrade: crossing && (allowDowngrade || keepOfferedQuietly) },
       );
 
-      if (selected === null) {
+      const isDebPackage = yield* Ref.get(isDebPackageRef);
+      // GitHub may expose a release while its installer assets are still uploading.
+      const candidates = selected?.newerReleases.flatMap(({ release, version }) => {
+        const asset = pickEchoReleaseAsset(release, {
+          platform: environment.platform,
+          hostArch: environment.runtimeInfo.hostArch,
+          isDebPackage,
+        });
+        if (!asset) return [];
+        const manifestUrl = findManifestAssetUrl(
+          release,
+          environment.platform,
+          environment.runtimeInfo.hostArch,
+          stateBeforeApply.channel,
+        );
+        const sha256SumsUrl = findSha256SumsAssetUrl(release);
+        if (!manifestUrl && !sha256SumsUrl) return [];
+        return [{ release, version, asset, manifestUrl, sha256SumsUrl }];
+      }) ?? [];
+      const newest = candidates[0];
+      if (!newest) {
         yield* Ref.set(downloadTargetRef, Option.none());
         const upToDateState = reduceDesktopUpdateStateOnNoUpdate(stateBeforeApply, completedAt);
         yield* setGitHubState(upToDateState);
@@ -800,59 +850,40 @@ export const make = Effect.fn("echo.updates.make")(function* (
         return { checked: true, state: upToDateState };
       }
 
-      const isDebPackage = yield* Ref.get(isDebPackageRef);
-      const matchedAsset = pickEchoReleaseAsset(selected.newest.release, {
-        platform: environment.platform,
-        hostArch: environment.runtimeInfo.hostArch,
-        isDebPackage,
-      });
-
-      if (matchedAsset !== null) {
-        yield* Ref.set(
-          downloadTargetRef,
-          Option.some({
-            version: selected.newest.version,
-            assetName: matchedAsset.name,
-            downloadUrl: matchedAsset.browser_download_url,
-            expectedSize:
-              typeof matchedAsset.size === "number" && matchedAsset.size > 0
-                ? matchedAsset.size
-                : null,
-            manifestUrl: findManifestAssetUrl(
-              selected.newest.release,
-              environment.platform,
-              environment.runtimeInfo.hostArch,
-              stateBeforeApply.channel,
-            ),
-            sha256SumsUrl: findSha256SumsAssetUrl(selected.newest.release),
-          }),
-        );
-      } else {
-        yield* Ref.set(downloadTargetRef, Option.none());
-      }
+      yield* Ref.set(
+        downloadTargetRef,
+        Option.some({
+          version: newest.version,
+          assetName: newest.asset.name,
+          downloadUrl: newest.asset.browser_download_url,
+          expectedSize: newest.asset.size && newest.asset.size > 0 ? newest.asset.size : null,
+          manifestUrl: newest.manifestUrl,
+          sha256SumsUrl: newest.sha256SumsUrl,
+        }),
+      );
 
       if (
         keepOfferedQuietly &&
-        (current.availableVersion === selected.newest.version ||
-          current.downloadedVersion === selected.newest.version) &&
+        (current.availableVersion === newest.version ||
+          current.downloadedVersion === newest.version) &&
         current.errorContext === null
       ) {
         return { checked: true, state: current };
       }
 
       const { releaseNotes, omittedReleaseCount } = normalizeDesktopUpdateReleaseNotes(
-        selected.newerReleases.map(({ release, version }) => ({
+        candidates.map(({ release, version }) => ({
           version,
           note: release.body ?? null,
         })),
-        selected.newest.version,
+        newest.version,
         stateBeforeApply.channel,
-        selected.newest.release.published_at ?? undefined,
+        newest.release.published_at ?? undefined,
       );
 
       const availableState = reduceDesktopUpdateStateOnUpdateAvailable(
         stateBeforeApply,
-        selected.newest.version,
+        newest.version,
         completedAt,
         releaseNotes,
         omittedReleaseCount,
@@ -861,8 +892,8 @@ export const make = Effect.fn("echo.updates.make")(function* (
       yield* logEchoUpdaterInfo("Echo update available on GitHub Releases", {
         reason,
         currentVersion: environment.appVersion,
-        availableVersion: selected.newest.version,
-        assetName: matchedAsset?.name ?? null,
+        availableVersion: newest.version,
+        assetName: newest.asset.name,
         releaseNoteGroups: releaseNotes.length,
       });
       return { checked: true, state: availableState };
@@ -1000,8 +1031,7 @@ export const make = Effect.fn("echo.updates.make")(function* (
             ),
           );
 
-          const sha512 = NodeCrypto.createHash("sha512");
-          const sha256 = NodeCrypto.createHash("sha256");
+          const hash = NodeCrypto.createHash(expectedChecksum.algorithm);
           let downloadedBytes = 0;
           let lastBroadcastPercent: number | null = 0;
 
@@ -1014,8 +1044,7 @@ export const make = Effect.fn("echo.updates.make")(function* (
                   detail: `exceeded ${MAX_INSTALLER_BYTES} bytes`,
                 });
               }
-              sha512.update(chunk);
-              sha256.update(chunk);
+              hash.update(chunk);
               yield* fileHandle.writeAll(chunk).pipe(
                 Effect.mapError(
                   (error) =>
@@ -1057,10 +1086,7 @@ export const make = Effect.fn("echo.updates.make")(function* (
             });
           }
 
-          const actualDigest =
-            expectedChecksum.algorithm === "sha512"
-              ? sha512.digest("base64")
-              : sha256.digest("hex").toLowerCase();
+          const actualDigest = hash.digest(expectedChecksum.algorithm === "sha512" ? "base64" : "hex");
           if (!timingSafeStringEqual(actualDigest, expectedChecksum.digest)) {
             return yield* new InstallerDownloadError({
               userMessage:
@@ -1069,14 +1095,20 @@ export const make = Effect.fn("echo.updates.make")(function* (
             });
           }
 
-          return {
-            downloadedBytes,
-            algorithm: expectedChecksum.algorithm,
-          };
+          return { downloadedBytes, checksum: expectedChecksum };
         }),
       );
 
-      const outcome = yield* downloadFlow.pipe(Effect.result);
+      const outcome = yield* downloadFlow.pipe(
+        Effect.timeoutOrElse({
+          duration: INSTALLER_DOWNLOAD_TIMEOUT,
+          orElse: () => Effect.fail(new InstallerDownloadError({
+            userMessage: "Timed out while downloading the Echo update.",
+            detail: "installer download did not finish in time",
+          })),
+        }),
+        Effect.result,
+      );
       if (outcome._tag === "Failure") {
         yield* fileSystem.remove(partPath, { force: true }).pipe(Effect.ignore);
         const error = outcome.failure;
@@ -1112,7 +1144,7 @@ export const make = Effect.fn("echo.updates.make")(function* (
       yield* pruneOldCachedInstallers(updatesDir, safeFileName);
       yield* Ref.set(
         downloadedInstallerRef,
-        Option.some({ version: target.version, filePath: finalPath }),
+        Option.some({ version: target.version, filePath: finalPath, ...outcome.success }),
       );
       const completedState = reduceDesktopUpdateStateOnDownloadComplete(
         yield* Ref.get(githubStateRef),
@@ -1123,7 +1155,7 @@ export const make = Effect.fn("echo.updates.make")(function* (
         version: target.version,
         assetName: target.assetName,
         bytes: outcome.success.downloadedBytes,
-        checksumAlgorithm: outcome.success.algorithm,
+        checksumAlgorithm: outcome.success.checksum.algorithm,
       });
       return { accepted: true, completed: true, state: completedState };
     }).pipe(Effect.ensuring(releaseAction("download")));
@@ -1153,14 +1185,31 @@ export const make = Effect.fn("echo.updates.make")(function* (
 
     return yield* Effect.gen(function* () {
       const record = downloadedOpt.value;
-      const stillExists = yield* fileSystem
-        .exists(record.filePath)
-        .pipe(Effect.orElseSucceed(() => false));
-      if (!stillExists) {
+      // The cache can change between download and install. Recheck the original digest
+      // without trusting new metadata or loading a large installer into memory.
+      const hash = NodeCrypto.createHash(record.checksum.algorithm);
+      let bytes = 0;
+      const verified = yield* Stream.runForEach(
+        fileSystem.stream(record.filePath, { bytesToRead: record.downloadedBytes + 1 }),
+        (chunk) => Effect.sync(() => {
+          bytes += chunk.byteLength;
+          hash.update(chunk);
+        }),
+      ).pipe(
+        Effect.map(() =>
+          bytes === record.downloadedBytes &&
+          timingSafeStringEqual(
+            hash.digest(record.checksum.algorithm === "sha512" ? "base64" : "hex"),
+            record.checksum.digest,
+          ),
+        ),
+        Effect.orElseSucceed(() => false),
+      );
+      if (!verified) {
         yield* Ref.set(downloadedInstallerRef, Option.none());
         const lostState = reduceDesktopUpdateStateOnDownloadLost(yield* Ref.get(githubStateRef));
         yield* setGitHubState(lostState);
-        yield* logEchoUpdaterWarning("Downloaded Echo installer was removed before install", {
+        yield* logEchoUpdaterWarning("Downloaded Echo installer is missing or changed before install", {
           version: record.version,
         });
         return { accepted: false, completed: false, failed: false, state: lostState };
@@ -1218,7 +1267,8 @@ export const make = Effect.fn("echo.updates.make")(function* (
     yield* Ref.set(isDebPackageRef, isDebPackage);
     yield* Ref.set(githubModeRef, true);
     const baseState = makeBaseGitHubState(settings.updateChannel);
-    yield* Ref.set(desktopState.canInstallUpdates, baseState.enabled);
+    // A policy-blocked Nightly track still permits a reviewed switch back to Stable.
+    yield* Ref.set(desktopState.canInstallUpdates, true);
     yield* setGitHubState(baseState);
 
     yield* logEchoUpdaterInfo("using Echo in-app verified GitHub Releases updater", {
@@ -1335,8 +1385,10 @@ export const make = Effect.fn("echo.updates.make")(function* (
         );
         yield* Ref.set(downloadTargetRef, Option.none());
         yield* Ref.set(downloadedInstallerRef, Option.none());
+        const minimum = setOptions?.minimumVersion;
+        yield* Ref.set(releaseFloorRef, minimum ? normalizeReleaseVersion(minimum) ?? undefined : undefined);
         yield* setGitHubState(makeBaseGitHubState(nextChannel));
-        const checked = yield* checkGitHubReleases("channel-change", "held");
+        const checked = yield* checkGitHubReleases("channel-change", "held", true);
         return checked.state;
       }).pipe(Effect.ensuring(releaseAction("channel")));
     }),
@@ -1344,7 +1396,7 @@ export const make = Effect.fn("echo.updates.make")(function* (
       if (!(yield* Ref.get(githubModeRef))) {
         return yield* upstream.check(reason, checkOptions);
       }
-      return yield* checkGitHubReleases(reason);
+      return yield* checkGitHubReleases(reason, "acquire", checkOptions?.allowDowngrade === true);
     }),
     download: Ref.get(githubModeRef).pipe(
       Effect.flatMap((isGitHub) => (isGitHub ? downloadGitHubRelease : upstream.download)),

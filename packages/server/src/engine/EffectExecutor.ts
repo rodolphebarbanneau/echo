@@ -1,16 +1,26 @@
+import { requireAssistanceTarget } from "./ActionProposals.ts";
+import * as Schema from "effect/Schema";
+import { nowIso } from "../time.ts";
 import {
   effectClassOf,
   type Action,
-  type EchoProjectId,
+  type SpaceId,
   type EffectId,
+  type EnvironmentId,
   type EffectPayload,
   type EffectRecord,
-  type ProjectPolicy,
+  type SpacePolicy,
   type ThreadId,
   type WakeId,
 } from "@echo/contracts";
 import type { T3Gateway } from "../fleet/T3Gateway.ts";
-import { canonicalJson, newId, nowIso, sha256Hex, type EchoStore } from "../persistence/EchoStore.ts";
+import { WorkerModelConfigurationError } from "../fleet/workerModel.ts";
+import {
+  canonicalJson,
+  newId,
+  sha256Hex,
+  type OrchestrationStore,
+} from "../persistence/OrchestrationStore.ts";
 import { evaluateActionGate, type GateFacts } from "./ActionGate.ts";
 import type { Budgets } from "./Budgets.ts";
 
@@ -22,16 +32,37 @@ export interface EffectRequestResult {
   readonly reason: string;
 }
 
+type WorkerLaunch = Extract<EffectPayload, { kind: "launch_thread" }>;
+const isWorkerModelConfigurationError = Schema.is(WorkerModelConfigurationError);
+
+function workerModelActionKey(spaceId: SpaceId, launch: WorkerLaunch): string {
+  return `worker-model:${sha256Hex(canonicalJson([spaceId, launch.environmentId, launch.projectId]))}`;
+}
+
 /**
  * Single gatekeeper & executor for all side effects on worker T3 servers (Spec 5.4, I4, I5, I6, I8).
  * Every effect commits an EFFECT row BEFORE execution and uses an idempotent `t3CommandId`.
  */
 export class EffectExecutor {
-  private readonly store: EchoStore;
+  private readonly store: OrchestrationStore;
   private readonly gateway: T3Gateway;
   private readonly budgets: Budgets;
 
-  constructor(store: EchoStore, gateway: T3Gateway, budgets: Budgets) {
+  private readonly onWorkerRegistered?:
+    | ((spaceId: SpaceId, environmentId: EnvironmentId, threadId: ThreadId) => void)
+    | undefined;
+
+  constructor(
+    store: OrchestrationStore,
+    gateway: T3Gateway,
+    budgets: Budgets,
+    onWorkerRegistered?: (
+      spaceId: SpaceId,
+      environmentId: EnvironmentId,
+      threadId: ThreadId,
+    ) => void,
+  ) {
+    this.onWorkerRegistered = onWorkerRegistered;
     this.store = store;
     this.gateway = gateway;
     this.budgets = budgets;
@@ -43,7 +74,7 @@ export class EffectExecutor {
    */
   async proposeAutomatedEffect(input: {
     readonly actor: string;
-    readonly echoProjectId: EchoProjectId;
+    readonly spaceId: SpaceId;
     readonly wakeId: WakeId | null;
     readonly payload: EffectPayload;
     readonly askTitle: string;
@@ -53,12 +84,16 @@ export class EffectExecutor {
     readonly reviewClean?: boolean;
     readonly ciGreen?: boolean;
   }): Promise<EffectRequestResult> {
-    const policy = this.store.getPolicy(input.echoProjectId);
+    if (this.store.getSpace(input.spaceId)?.status !== "active") {
+      throw new Error("Cannot automate work in a missing or archived Space.");
+    }
+    const policy = this.store.getPolicy(input.spaceId);
     if (!policy) {
-      throw new Error(`ProjectPolicy not found for project: ${input.echoProjectId}`);
+      throw new Error(`SpacePolicy not found for space: ${input.spaceId}`);
     }
 
-    const facts = this.buildFacts(input.echoProjectId, policy, input.payload, {
+    const facts = this.buildFacts(input.spaceId, policy, input.payload, {
+      wakeId: input.wakeId,
       ...(input.reviewClean === undefined ? {} : { reviewClean: input.reviewClean }),
       ...(input.ciGreen === undefined ? {} : { ciGreen: input.ciGreen }),
     });
@@ -71,13 +106,15 @@ export class EffectExecutor {
         input.payload.pullRequestNumber,
       );
       const headShaMatches =
-        pr !== null &&
-        pr.headSha.length > 0 &&
-        pr.headSha === input.payload.expectedHeadSha;
+        pr !== null && pr.headSha.length > 0 && pr.headSha === input.payload.expectedHeadSha;
       facts.headShaMatches = headShaMatches;
-      if (facts.ciGreen === undefined) {
-        facts.ciGreen = pr !== null && pr.state === "open" && pr.allChecksGreen;
-      }
+      facts.ciGreen =
+        facts.ciGreen !== false &&
+        pr !== null &&
+        pr.state === "open" &&
+        pr.number === input.payload.pullRequestNumber &&
+        pr.baseBranch === input.payload.targetBranch &&
+        pr.allChecksGreen;
     }
 
     const decision = evaluateActionGate(input.payload, policy, facts);
@@ -106,14 +143,19 @@ export class EffectExecutor {
     }
 
     if (decision.verdict === "ask") {
+      const assignment =
+        "threadId" in input.payload && input.payload.threadId
+          ? this.store.getThreadAssignment(input.payload.environmentId, input.payload.threadId)
+          : null;
+      const generation = assignment?.source === "move" ? `:${assignment.revision}` : "";
       const action = this.store.upsertAction(input.actor, {
-        echoProjectId: input.echoProjectId,
+        spaceId: input.spaceId,
         checkId: input.payload.kind === "launch_thread" ? (input.payload.checkId ?? null) : null,
         environmentId: input.payload.environmentId,
         threadId: "threadId" in input.payload ? (input.payload.threadId ?? null) : null,
         source: "orchestrator",
         sourceRef: effectId,
-        dedupeKey: `effect:${payloadDigest}`,
+        dedupeKey: `effect:${input.spaceId}:${payloadDigest}${generation}`,
         kind: input.payload.kind === "merge_pr" ? "review" : "approval",
         rank: 15,
         ask: input.askTitle,
@@ -157,29 +199,33 @@ export class EffectExecutor {
     }
 
     // Verdict === "allow": commit EFFECT row (I4) BEFORE calling T3Gateway
-    const executing = this.store.recordEffect(input.actor, {
-      id: effectId,
-      actionId: null,
-      wakeId: input.wakeId,
-      effectClass: decision.effectClass,
-      kind: input.payload.kind,
-      payload: input.payload,
-      payloadDigest,
-      gateVerdict: "allow",
-      gateReason: decision.reason,
-      status: "executing",
-      t3CommandId,
-      attempts: 1,
-      createdAt: nowIso(),
-      finishedAt: null,
-    });
+    const executing = this.store.recordEffect(
+      input.actor,
+      {
+        id: effectId,
+        actionId: null,
+        wakeId: input.wakeId,
+        effectClass: decision.effectClass,
+        kind: input.payload.kind,
+        payload: input.payload,
+        payloadDigest,
+        gateVerdict: "allow",
+        gateReason: decision.reason,
+        status: "executing",
+        t3CommandId,
+        attempts: 1,
+        createdAt: nowIso(),
+        finishedAt: null,
+      },
+      input.spaceId,
+    );
 
-    const executed = await this.executeCommittedEffect(input.actor, executing, input.echoProjectId, {
+    const executed = await this.executeCommittedEffect(input.actor, executing, input.spaceId, {
       countAutoFollowUp: true,
     });
 
     // Record a "Handled for you" Action (resolvedBy = "echo") for transparency & undo (Spec 6.2)
-    let handledAction: Action | undefined;
+    let handledAction = executed.action;
     if (
       executed.record.status === "done" &&
       (input.payload.kind === "answer_request" ||
@@ -187,7 +233,7 @@ export class EffectExecutor {
         input.payload.kind === "send_message")
     ) {
       handledAction = this.store.upsertAction(input.actor, {
-        echoProjectId: input.echoProjectId,
+        spaceId: input.spaceId,
         checkId: null,
         environmentId: input.payload.environmentId,
         threadId: "threadId" in input.payload ? (input.payload.threadId ?? null) : null,
@@ -211,7 +257,8 @@ export class EffectExecutor {
           ...(input.rationale === undefined ? {} : { rationale: input.rationale }),
         },
         undo: {
-          description: input.undoInstruction ?? "Reopen and send a corrective follow-up to the thread.",
+          description:
+            input.undoInstruction ?? "Reopen and send a corrective follow-up to the thread.",
           ...(input.undoInstruction === undefined ? {} : { instruction: input.undoInstruction }),
         },
         resolvedAt: nowIso(),
@@ -223,7 +270,10 @@ export class EffectExecutor {
       effect: executed.record,
       ...(handledAction === undefined ? {} : { action: handledAction }),
       ...(executed.threadId === undefined ? {} : { threadId: executed.threadId }),
-      reason: executed.record.status === "done" ? decision.reason : (executed.error ?? "Execution failed."),
+      reason:
+        executed.record.status === "done"
+          ? decision.reason
+          : (executed.error ?? "Execution failed."),
     };
   }
 
@@ -236,9 +286,14 @@ export class EffectExecutor {
     readonly action: Action;
     readonly payload: EffectPayload;
     readonly expectedDigest?: string | null;
-  }): Promise<{ readonly effect: EffectRecord; readonly threadId?: ThreadId; readonly error?: string }> {
+  }): Promise<{
+    readonly effect: EffectRecord;
+    readonly threadId?: ThreadId;
+    readonly error?: string;
+  }> {
     const actualDigest = sha256Hex(canonicalJson(input.payload));
-    const expected = input.expectedDigest !== undefined ? input.expectedDigest : input.action.payloadDigest;
+    const expected =
+      input.expectedDigest !== undefined ? input.expectedDigest : input.action.payloadDigest;
     if (expected !== null && actualDigest !== expected) {
       throw new Error(
         `Invariant I5 violation: approved effect payload digest (${actualDigest}) does not match stored Action digest (${expected}).`,
@@ -247,29 +302,30 @@ export class EffectExecutor {
 
     const effectId = newId("eff") as EffectId;
     const t3CommandId = `echo:user:${input.action.id}:${effectId}`;
-    const executing = this.store.recordEffect(input.actor, {
-      id: effectId,
-      actionId: input.action.id,
-      wakeId: null,
-      effectClass: effectClassOf(input.payload.kind),
-      kind: input.payload.kind,
-      payload: input.payload,
-      payloadDigest: actualDigest,
-      gateVerdict: "allow",
-      gateReason: "Explicit user approval on Action.",
-      status: "executing",
-      t3CommandId,
-      attempts: 1,
-      createdAt: nowIso(),
-      finishedAt: null,
-    });
-
-    const result = await this.executeCommittedEffect(
+    const executing = this.store.recordEffect(
       input.actor,
-      executing,
-      input.action.echoProjectId,
-      { countAutoFollowUp: false },
+      {
+        id: effectId,
+        actionId: input.action.id,
+        wakeId: null,
+        effectClass: effectClassOf(input.payload.kind),
+        kind: input.payload.kind,
+        payload: input.payload,
+        payloadDigest: actualDigest,
+        gateVerdict: "allow",
+        gateReason: "Explicit user approval on Action.",
+        status: "executing",
+        t3CommandId,
+        attempts: 1,
+        createdAt: nowIso(),
+        finishedAt: null,
+      },
+      input.action.spaceId,
     );
+
+    const result = await this.executeCommittedEffect(input.actor, executing, input.action.spaceId, {
+      countAutoFollowUp: false,
+    });
     return {
       effect: result.record,
       ...(result.threadId === undefined ? {} : { threadId: result.threadId }),
@@ -328,29 +384,30 @@ export class EffectExecutor {
     }
 
     // Invariant I4: commit EFFECT row BEFORE calling gateway.executeEffect
-    const executing = this.store.recordEffect(input.actor, {
-      id: effectId,
-      actionId: input.action.id,
-      wakeId: null,
-      effectClass: effectClassOf(payload.kind),
-      kind: payload.kind,
-      payload,
-      payloadDigest,
-      gateVerdict: "allow",
-      gateReason: "User-requested undo follow-up in a managed thread.",
-      status: "executing",
-      t3CommandId,
-      attempts: 1,
-      createdAt: nowIso(),
-      finishedAt: null,
-    });
-
-    const result = await this.executeCommittedEffect(
+    const executing = this.store.recordEffect(
       input.actor,
-      executing,
-      input.action.echoProjectId,
-      { countAutoFollowUp: false },
+      {
+        id: effectId,
+        actionId: input.action.id,
+        wakeId: null,
+        effectClass: effectClassOf(payload.kind),
+        kind: payload.kind,
+        payload,
+        payloadDigest,
+        gateVerdict: "allow",
+        gateReason: "User-requested undo follow-up in a managed thread.",
+        status: "executing",
+        t3CommandId,
+        attempts: 1,
+        createdAt: nowIso(),
+        finishedAt: null,
+      },
+      input.action.spaceId,
     );
+
+    const result = await this.executeCommittedEffect(input.actor, executing, input.action.spaceId, {
+      countAutoFollowUp: false,
+    });
     return {
       outcome: result.record.status === "done" ? "executed" : "refused",
       effect: result.record,
@@ -368,8 +425,8 @@ export class EffectExecutor {
         ...effect,
         attempts: effect.attempts + 1,
       });
-      const echoProjectId = this.resolveProjectForEffect(next);
-      await this.executeCommittedEffect("system:recovery", next, echoProjectId, {
+      const spaceId = this.resolveSpaceForEffect(next);
+      await this.executeCommittedEffect("system:recovery", next, spaceId, {
         countAutoFollowUp: next.actionId === null,
       });
       recovered += 1;
@@ -377,57 +434,190 @@ export class EffectExecutor {
     return recovered;
   }
 
-  private resolveProjectForEffect(effect: EffectRecord): EchoProjectId | null {
+  private resolveSpaceForEffect(effect: EffectRecord): SpaceId | null {
+    const recorded = this.store.getEffectSpace(effect.id);
+    if (recorded) return recorded;
     if (effect.actionId) {
       const action = this.store.getAction(effect.actionId);
-      if (action?.echoProjectId) return action.echoProjectId;
+      return action?.spaceId ?? null;
     }
     if (effect.wakeId) {
       const wake = this.store.getWake(effect.wakeId);
-      if (wake?.echoProjectId) return wake.echoProjectId;
+      if (wake?.spaceId) return wake.spaceId;
     }
-    if ("projectId" in effect.payload && effect.payload.projectId) {
-      const byMember = this.store.findEchoProjectForMember(
-        effect.payload.environmentId,
-        effect.payload.projectId,
-      );
-      if (byMember) return byMember;
-    }
-    if ("threadId" in effect.payload && effect.payload.threadId) {
-      const managed = this.store.getManagedThread(
-        effect.payload.environmentId,
-        effect.payload.threadId,
-      );
-      if (managed?.echoProjectId) return managed.echoProjectId;
-    }
+    // Never recover an old command using a worker’s current owner.
     return null;
   }
 
   private async executeCommittedEffect(
     actor: string,
     effect: EffectRecord,
-    echoProjectId: EchoProjectId | null,
+    spaceId: SpaceId | null,
     options?: { readonly countAutoFollowUp?: boolean },
-  ): Promise<{ readonly record: EffectRecord; readonly threadId?: ThreadId; readonly error?: string }> {
+  ): Promise<{
+    readonly record: EffectRecord;
+    readonly threadId?: ThreadId;
+    readonly error?: string;
+    readonly action?: Action;
+  }> {
     try {
+      if (effect.payload.kind === "send_message") {
+        const managed = this.store.getManagedThread(
+          effect.payload.environmentId,
+          effect.payload.threadId,
+        );
+        if (!managed?.managed || managed.spaceId !== spaceId) {
+          throw new Error("Invariant I8: The thread is no longer managed by this space.");
+        }
+      }
+      if (effect.payload.kind === "settle_thread") {
+        const payload = effect.payload;
+        const { environmentId, threadId, expectedLatestRunId } = payload;
+        // Both approvals and crash recovery may be delayed. Recheck the live shell,
+        // then ownership and policy after the asynchronous read. T3 also checks
+        // expectedLatestRunId atomically when dispatching thread.settle.
+        const snapshot = await this.gateway.pollShellDelta(environmentId, 0, undefined, threadId);
+        const shell = snapshot.threads.find(
+          (thread) => thread.environmentId === environmentId && thread.threadId === threadId,
+        );
+        if (
+          !shell ||
+          shell.latestRunId !== expectedLatestRunId ||
+          shell.status !== "completed" ||
+          shell.hasPendingWork ||
+          shell.pendingRequests.length > 0 ||
+          shell.settled
+        ) {
+          throw new Error(
+            "The worker has changed, is already archived, or still has pending work. Review its latest run before archiving.",
+          );
+        }
+        const policy = spaceId && this.store.getPolicy(spaceId);
+        if (!spaceId || !policy) throw new Error("The worker’s Space no longer exists.");
+        const gate = evaluateActionGate(
+          payload,
+          policy,
+          this.buildFacts(spaceId, policy, payload, { wakeId: effect.wakeId }),
+        );
+        if (gate.verdict === "refuse" || (gate.verdict === "ask" && !effect.actionId)) {
+          throw new Error(gate.reason);
+        }
+      }
       if (effect.payload.kind === "merge_pr") {
         const pr = await this.gateway.readPullRequest(
           effect.payload.environmentId,
           effect.payload.projectId,
           effect.payload.pullRequestNumber,
         );
-        if (
-          pr !== null &&
-          pr.headSha.length > 0 &&
-          pr.headSha !== effect.payload.expectedHeadSha
-        ) {
+        if (!pr || pr.state !== "open" || pr.number !== effect.payload.pullRequestNumber) {
+          throw new Error("Refused merge_pr: could not verify the open pull request.");
+        }
+        if (!pr.headSha || pr.headSha !== effect.payload.expectedHeadSha) {
           throw new Error(
             `Refused merge_pr: PR #${effect.payload.pullRequestNumber} headSha (${pr.headSha}) does not match expectedHeadSha (${effect.payload.expectedHeadSha}).`,
           );
         }
+        if (pr.baseBranch !== effect.payload.targetBranch) {
+          throw new Error("Refused merge_pr: the pull request target branch changed.");
+        }
+        if (effect.actionId === null && !pr.allChecksGreen) {
+          throw new Error("Refused automated merge_pr: CI is no longer green.");
+        }
       }
 
-      const result = await this.gateway.executeEffect(effect.payload, effect.t3CommandId);
+      // The user can explicitly undo a decision in a managed, unscoped worker.
+      // Never use this exception for an automated message or a retired Space.
+      const unscopedUndo =
+        spaceId === null &&
+        effect.actionId !== null &&
+        effect.payload.kind === "send_message" &&
+        effect.t3CommandId.startsWith("echo:undo:");
+      if (!unscopedUndo && (effect.payload.kind !== "answer_request" || !effect.actionId)) {
+        if (!spaceId || this.store.getSpace(spaceId)?.status !== "active") {
+          throw new Error("Cannot execute a worker operation outside an active Space.");
+        }
+      }
+      if (effect.payload.kind === "launch_thread") {
+        const payload = effect.payload;
+        if (!spaceId) throw new Error("A worker must belong to an active Space.");
+        const override = payload.provider !== undefined || payload.model !== undefined;
+        if (override) {
+          const approval = effect.actionId && this.store.getAction(effect.actionId);
+          if (
+            !approval ||
+            approval.spaceId !== spaceId ||
+            approval.kind !== "approval" ||
+            approval.payloadDigest !== effect.payloadDigest ||
+            approval.effect?.kind !== "launch_thread" ||
+            !payload.provider?.trim() ||
+            !payload.model?.trim()
+          ) {
+            throw new Error("The worker model override needs approval for this exact launch.");
+          }
+        }
+        if (payload.supervisedAssistance) {
+          if (
+            !effect.actionId ||
+            override ||
+            payload.runtimeMode !== "approval-required" ||
+            payload.purpose !== "helper"
+          ) {
+            throw new Error("This task requires a supervised worker and explicit approval.");
+          }
+          requireAssistanceTarget(this.store, spaceId, payload.environmentId, payload.projectId);
+        }
+        if (payload.checkId) {
+          const check = this.store.getCheck(payload.checkId);
+          if (!check || this.store.getGoal(check.goalId)?.spaceId !== spaceId)
+            throw new Error("This check is no longer available.");
+        }
+      }
+      // Check the bound decision again after asynchronous reads. A person's
+      // exact native answer is still theirs to give, independent of management.
+      const payload = effect.payload;
+      const approval = effect.actionId ? this.store.getAction(effect.actionId) : null;
+      const nativeAnswer =
+        payload.kind === "answer_request" &&
+        approval?.source === payload.source &&
+        approval.sourceRef === payload.requestId &&
+        approval.threadId === payload.threadId &&
+        approval.environmentId === payload.environmentId;
+      if ("threadId" in payload && payload.threadId && !nativeAnswer) {
+        const assignment = this.store.getThreadAssignment(payload.environmentId, payload.threadId);
+        if (
+          !assignment ||
+          assignment.spaceId !== spaceId ||
+          (effect.actionId && this.store.actionPredatesMove(effect.actionId, assignment))
+        ) {
+          throw new Error(
+            "The conversation’s Space changed. Request a fresh decision in its current Space.",
+          );
+        }
+        if (payload.kind === "answer_request") {
+          const managed = this.store.getManagedThread(payload.environmentId, payload.threadId);
+          if (!managed?.managed || managed.spaceId !== spaceId) {
+            throw new Error("Invariant I8: The thread is no longer managed by this Space.");
+          }
+        }
+      }
+      if (
+        "projectId" in payload &&
+        spaceId &&
+        !this.store.hasSpaceProject(spaceId, payload.environmentId, payload.projectId)
+      ) {
+        throw new Error("The target Project is no longer linked to this Space.");
+      }
+
+      // Apply the Space's worker preference to all launches, including reviews and retries.
+      const workerModel =
+        effect.payload.kind === "launch_thread" && spaceId
+          ? this.store.getPolicy(spaceId)?.workerModelSelection
+          : undefined;
+      const result = await this.gateway.executeEffect(
+        effect.payload,
+        effect.t3CommandId,
+        workerModel,
+      );
       const done = this.store.recordEffect(actor, {
         ...effect,
         status: "done",
@@ -436,10 +626,29 @@ export class EffectExecutor {
 
       // Bookkeeping on managed threads
       if (effect.payload.kind === "launch_thread" && result.threadId) {
+        if (spaceId && !effect.payload.model) {
+          const blocker = this.store.findActionByDedupeKey(
+            workerModelActionKey(spaceId, effect.payload),
+          );
+          if (blocker && (blocker.status === "open" || blocker.status === "snoozed")) {
+            this.store.updateAction(
+              actor,
+              {
+                ...blocker,
+                status: "resolved",
+                resolvedBy: "external",
+                snoozedUntil: null,
+                resolution: { note: "The configured worker model is available again." },
+                resolvedAt: nowIso(),
+              },
+              "action.resolved",
+            );
+          }
+        }
         this.store.upsertManagedThread(actor, {
           environmentId: effect.payload.environmentId,
           threadId: result.threadId,
-          echoProjectId,
+          spaceId,
           launchedByEcho: true,
           managed: true,
           purpose: effect.payload.purpose,
@@ -456,6 +665,9 @@ export class EffectExecutor {
             status: "linked",
             createdBy: "echo",
           });
+        }
+        if (spaceId) {
+          this.onWorkerRegistered?.(spaceId, effect.payload.environmentId, result.threadId);
         }
       } else if (effect.payload.kind === "send_message" && options?.countAutoFollowUp !== false) {
         const managed = this.store.getManagedThread(
@@ -481,15 +693,60 @@ export class EffectExecutor {
         status: "failed",
         finishedAt: nowIso(),
       });
+      if (
+        isWorkerModelConfigurationError(err) &&
+        effect.payload.kind === "launch_thread" &&
+        !effect.actionId &&
+        spaceId &&
+        this.store.getSpace(spaceId)?.status === "active"
+      ) {
+        const action = this.openWorkerModelAction(spaceId, effect.payload, message);
+        return { record: failed, error: message, action };
+      }
       return { record: failed, error: message };
     }
   }
 
+  private openWorkerModelAction(spaceId: SpaceId, launch: WorkerLaunch, reason: string): Action {
+    const machine = this.store.getEnvironment(launch.environmentId)?.name ?? launch.environmentId;
+    return this.store.upsertAction("system:worker_model", {
+      spaceId,
+      environmentId: launch.environmentId,
+      threadId: null,
+      checkId: launch.checkId ?? null,
+      source: "engine",
+      sourceRef: "worker-model",
+      dedupeKey: workerModelActionKey(spaceId, launch),
+      kind: "failed",
+      rank: 12,
+      ask: `Choose a worker model for ${machine}`,
+      summary: `${reason}\n\nEcho couldn’t start ${launch.title?.trim() || "a worker"} for Project ${launch.projectId}.`,
+      options: [
+        { id: "configured", label: "I’ve updated the model", hint: "Ask Echo to try again." },
+        { id: "skip", label: "Continue without this worker" },
+      ],
+      steps: [],
+      recommendation: null,
+      evidence: [],
+      effect: null,
+      status: "open",
+      snoozedUntil: null,
+      resolvedBy: null,
+      resolution: null,
+      undo: null,
+      resolvedAt: null,
+    });
+  }
+
   private buildFacts(
-    echoProjectId: EchoProjectId,
-    policy: ProjectPolicy,
+    spaceId: SpaceId,
+    policy: SpacePolicy,
     payload: EffectPayload,
-    overrides: { readonly reviewClean?: boolean; readonly ciGreen?: boolean },
+    overrides: {
+      readonly reviewClean?: boolean;
+      readonly ciGreen?: boolean;
+      readonly wakeId: WakeId | null;
+    },
   ): {
     budgetsRemaining: boolean;
     budgetReason?: string;
@@ -498,13 +755,23 @@ export class EffectExecutor {
     ciGreen?: boolean;
     headShaMatches?: boolean;
   } {
-    const wakeBudget = this.budgets.checkWakeBudget(echoProjectId, policy);
-    let budgetsRemaining = wakeBudget.ok;
-    let budgetReason = wakeBudget.reason;
+    // A delivered wake has already consumed one slot, including the last slot of the hour.
+    const wake = overrides.wakeId ? this.store.getWake(overrides.wakeId) : null;
+    const charged =
+      wake?.spaceId === spaceId && (wake.status === "delivered" || wake.status === "queued");
+    const wakeBudget = charged ? null : this.budgets.checkWakeBudget(spaceId, policy);
+    let budgetsRemaining = wakeBudget?.ok ?? true;
+    let budgetReason = wakeBudget?.reason;
 
     let managedThread: GateFacts["managedThread"] = null;
     if ("threadId" in payload && payload.threadId) {
-      managedThread = this.store.getManagedThread(payload.environmentId, payload.threadId);
+      const managed = this.store.getManagedThread(payload.environmentId, payload.threadId);
+      if (
+        managed?.spaceId === spaceId &&
+        this.store.resolveThreadSpace(payload.environmentId, payload.threadId) === spaceId
+      ) {
+        managedThread = managed;
+      }
       if (payload.kind === "send_message" && budgetsRemaining) {
         const followUpBudget = this.budgets.checkFollowUpBudget(
           payload.environmentId,

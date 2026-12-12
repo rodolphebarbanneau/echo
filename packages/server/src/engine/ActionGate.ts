@@ -4,7 +4,7 @@ import {
   type EffectPayload,
   type GateVerdict,
   type ManagedThread,
-  type ProjectPolicy,
+  type SpacePolicy,
 } from "@echo/contracts";
 
 export interface GateFacts {
@@ -35,30 +35,51 @@ function matchesBranchRule(patterns: ReadonlyArray<string>, branch: string): boo
 
 /**
  * Pure deterministic policy gate (Spec 5.4, P4, C2).
- * Reads typed effect fields, ProjectPolicy switches, and verified facts ONLY.
+ * Reads typed effect fields, SpacePolicy switches, and verified facts ONLY.
  * Never reads prose or LearnedRules (LearnedRules cannot unlock anything).
  */
 export function evaluateActionGate(
   effect: EffectPayload,
-  policy: ProjectPolicy,
+  policy: SpacePolicy,
   facts: GateFacts,
 ): GateDecision {
   const effectClass = effectClassOf(effect.kind);
 
   switch (effect.kind) {
     case "launch_thread": {
+      if (effect.supervisedAssistance) {
+        return {
+          effectClass,
+          verdict: "ask",
+          reason: "Supervised assistance requires explicit permission for each task.",
+        };
+      }
       if (!facts.budgetsRemaining) {
         return {
           effectClass,
           verdict: "refuse",
-          reason: facts.budgetReason ?? "Project automation budget exhausted.",
+          reason: facts.budgetReason ?? "Space automation budget exhausted.",
+        };
+      }
+      if (effect.provider !== undefined || effect.model !== undefined) {
+        if (!effect.provider?.trim() || !effect.model?.trim()) {
+          return {
+            effectClass,
+            verdict: "refuse",
+            reason: "A worker model override needs both a provider instance ID and a model.",
+          };
+        }
+        return {
+          effectClass,
+          verdict: "ask",
+          reason: `Use ${effect.provider} / ${effect.model} for this worker on ${effect.environmentId} instead of the configured model?`,
         };
       }
       if (!policy.handleSmallThings) {
         return {
           effectClass,
           verdict: "ask",
-          reason: "Project policy requires asking before steering or starting threads.",
+          reason: "Space policy requires asking before steering or starting threads.",
         };
       }
       return {
@@ -66,6 +87,41 @@ export function evaluateActionGate(
         verdict: "allow",
         reason: "Allowed under 'Decide small things itself' with remaining budget.",
       };
+    }
+
+    case "settle_thread": {
+      const thread = facts.managedThread;
+      if (
+        !thread?.managed ||
+        !thread.launchedByEcho ||
+        thread.spaceId !== policy.spaceId ||
+        thread.environmentId !== effect.environmentId ||
+        thread.threadId !== effect.threadId
+      ) {
+        return {
+          effectClass,
+          verdict: "refuse",
+          reason: "Only a worker launched and still managed by this Space can be archived.",
+        };
+      }
+      if (!facts.budgetsRemaining) {
+        return {
+          effectClass,
+          verdict: "refuse",
+          reason: facts.budgetReason ?? "Space automation budget exhausted.",
+        };
+      }
+      return policy.handleSmallThings
+        ? {
+            effectClass,
+            verdict: "allow",
+            reason: "Space policy allows archiving a completed worker.",
+          }
+        : {
+            effectClass,
+            verdict: "ask",
+            reason: "Space policy requires approval to archive this worker.",
+          };
     }
 
     case "send_message": {
@@ -81,20 +137,20 @@ export function evaluateActionGate(
         return {
           effectClass,
           verdict: "refuse",
-          reason: facts.budgetReason ?? "Project automation budget exhausted.",
+          reason: facts.budgetReason ?? "Space automation budget exhausted.",
         };
       }
       if (!policy.handleSmallThings) {
         return {
           effectClass,
           verdict: "ask",
-          reason: "Project policy requires asking before sending follow-up messages.",
+          reason: "Space policy requires asking before sending follow-up messages.",
         };
       }
       return {
         effectClass,
         verdict: "allow",
-        reason: "Allowed follow-up in a managed thread under project policy.",
+        reason: "Allowed follow-up in a managed thread under space policy.",
       };
     }
 
@@ -126,7 +182,7 @@ export function evaluateActionGate(
         return {
           effectClass,
           verdict: "ask",
-          reason: "Project policy has 'Decide small things itself' turned off.",
+          reason: "Space policy has 'Decide small things itself' turned off.",
         };
       }
       return {
@@ -141,14 +197,15 @@ export function evaluateActionGate(
         return {
           effectClass,
           verdict: "refuse",
-          reason: facts.budgetReason ?? "Project automation budget exhausted.",
+          reason: facts.budgetReason ?? "Space automation budget exhausted.",
         };
       }
       if (!facts.managedThread || !facts.managedThread.managed) {
         return {
           effectClass,
           verdict: "refuse",
-          reason: "Invariant I8: Echo never automatically publishes branches from an unmanaged thread.",
+          reason:
+            "Invariant I8: Echo never automatically publishes branches from an unmanaged thread.",
         };
       }
       if (effect.force) {
@@ -177,14 +234,15 @@ export function evaluateActionGate(
         return {
           effectClass,
           verdict: "refuse",
-          reason: facts.budgetReason ?? "Project automation budget exhausted.",
+          reason: facts.budgetReason ?? "Space automation budget exhausted.",
         };
       }
       if (!facts.managedThread || !facts.managedThread.managed) {
         return {
           effectClass,
           verdict: "refuse",
-          reason: "Invariant I8: Echo never automatically opens pull requests from an unmanaged thread.",
+          reason:
+            "Invariant I8: Echo never automatically opens pull requests from an unmanaged thread.",
         };
       }
       return {
@@ -199,17 +257,15 @@ export function evaluateActionGate(
         return {
           effectClass,
           verdict: "refuse",
-          reason: facts.budgetReason ?? "Project automation budget exhausted.",
+          reason: facts.budgetReason ?? "Space automation budget exhausted.",
         };
       }
-      if (
-        effect.threadId !== undefined &&
-        (!facts.managedThread || !facts.managedThread.managed)
-      ) {
+      if (effect.threadId !== undefined && (!facts.managedThread || !facts.managedThread.managed)) {
         return {
           effectClass,
           verdict: "refuse",
-          reason: "Invariant I8: Echo never automatically merges a PR linked to an unmanaged thread.",
+          reason:
+            "Invariant I8: Echo never automatically merges a PR linked to an unmanaged thread.",
         };
       }
       if (matchesBranchRule(policy.protectedBranches, effect.targetBranch)) {
@@ -233,11 +289,11 @@ export function evaluateActionGate(
           reason: `Target branch "${effect.targetBranch}" is not in the policy's auto-merge list.`,
         };
       }
-      if (facts.headShaMatches === false) {
+      if (facts.headShaMatches !== true) {
         return {
           effectClass,
           verdict: "ask",
-          reason: "Pull request head SHA does not match expectedHeadSha; requires fresh human review.",
+          reason: "The pull request head could not be verified against expectedHeadSha.",
         };
       }
       if (facts.reviewClean !== true) {

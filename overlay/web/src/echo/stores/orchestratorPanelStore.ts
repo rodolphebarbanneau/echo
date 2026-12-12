@@ -1,4 +1,5 @@
-import type { ActionId } from "@echo/contracts";
+import { useSidebarScopeStore } from "./sidebarScopeStore";
+import type { ActionId, SpaceId } from "@echo/contracts";
 import { useSyncExternalStore } from "react";
 import { create } from "zustand";
 
@@ -13,13 +14,7 @@ const DESKTOP_MEDIA_QUERY = `(min-width: ${ORCHESTRATOR_DESKTOP_BREAKPOINT_PX}px
 export const ORCHESTRATOR_PANEL_WIDTH_STORAGE_KEY = "echo_orchestrator_panel_width_px";
 export const ORCHESTRATOR_PANEL_OPEN_STORAGE_KEY = "echo_orchestrator_panel_open";
 
-export type ActionsSurfaceFilter =
-  | "all"
-  | "open"
-  | "snoozed"
-  | "by_you"
-  | "by_echo"
-  | "dismissed";
+export type ActionsSurfaceFilter = "all" | "open" | "snoozed" | "by_you" | "by_echo" | "dismissed";
 
 export type OrchestratorRightSurface =
   | { readonly id: "actions"; readonly kind: "actions" }
@@ -64,11 +59,7 @@ function getServerDesktopSnapshot(): boolean {
 
 /** Reactive media query hook for whether the viewport supports a docked desktop split panel (`>= 1280px`). */
 export function useIsOrchestratorDesktop(): boolean {
-  return useSyncExternalStore(
-    subscribeDesktopMedia,
-    getDesktopSnapshot,
-    getServerDesktopSnapshot,
-  );
+  return useSyncExternalStore(subscribeDesktopMedia, getDesktopSnapshot, getServerDesktopSnapshot);
 }
 
 /** Routes where the Echo Orchestrator is available (full-stage `/echo/orchestrator*`, floating board composer, or merged into thread right panel). */
@@ -108,8 +99,7 @@ export function isStandaloneOrchestratorRoute(pathname: string): boolean {
 export function isFullStageOrchestratorRoute(pathname: string): boolean {
   const normalized = pathname.replace(/\/+$/, "");
   return (
-    normalized === "/echo/orchestrator" ||
-    /^\/echo\/projects\/[^/]+\/orchestrator$/.test(normalized)
+    normalized === "/echo/orchestrator" || /^\/echo\/spaces\/[^/]+\/orchestrator$/.test(normalized)
   );
 }
 
@@ -199,8 +189,9 @@ export interface OrchestratorPanelState {
   readonly mobileOpen: boolean;
   readonly widthPx: number;
   readonly draftPrompt: string | null;
+  readonly draftSpaceId: SpaceId | null;
   readonly focusComposerNonce: number;
-  /** Scope-keyed (`"home"` or `echoProjectId`) right-panel surfaces inside full-stage OrchestratorView. */
+  /** Scope-keyed (`"root"` or `spaceId`) right-panel surfaces inside full-stage OrchestratorView. */
   readonly panelsByScope: Readonly<Record<string, OrchestratorScopePanelState>>;
   readonly setOpen: (open: boolean) => void;
   readonly setMobileOpen: (open: boolean) => void;
@@ -208,7 +199,7 @@ export interface OrchestratorPanelState {
   readonly setWidthPx: (width: number) => void;
   readonly resetWidth: () => void;
   /** Prefills the orchestrator composer without auto-sending (Spec 8.2 / nav.askOrchestrator). */
-  readonly prefillPrompt: (prompt: string) => void;
+  readonly prefillPrompt: (prompt: string, spaceId?: SpaceId | null) => void;
   readonly clearDraftPrompt: () => void;
   /** Focuses the active orchestrator composer (triggered by `/`). */
   readonly requestFocusComposer: () => void;
@@ -234,6 +225,7 @@ export const useOrchestratorPanelStore = create<OrchestratorPanelState>((set) =>
   mobileOpen: false,
   widthPx: readPersistedWidth(),
   draftPrompt: null,
+  draftSpaceId: null,
   focusComposerNonce: 0,
   panelsByScope: {},
   setOpen: (next) => {
@@ -263,13 +255,14 @@ export const useOrchestratorPanelStore = create<OrchestratorPanelState>((set) =>
     persistWidth(ORCHESTRATOR_PANEL_DEFAULT_WIDTH);
     set({ widthPx: ORCHESTRATOR_PANEL_DEFAULT_WIDTH });
   },
-  prefillPrompt: (prompt) => {
+  prefillPrompt: (prompt, spaceId = useSidebarScopeStore.getState().activeSpaceId) => {
     set((s) => ({
       draftPrompt: prompt,
+      draftSpaceId: spaceId,
       focusComposerNonce: s.focusComposerNonce + 1,
     }));
   },
-  clearDraftPrompt: () => set({ draftPrompt: null }),
+  clearDraftPrompt: () => set({ draftPrompt: null, draftSpaceId: null }),
   requestFocusComposer: () => {
     set((s) => ({
       focusComposerNonce: s.focusComposerNonce + 1,

@@ -1,10 +1,12 @@
 import { describe, expect, it } from "vite-plus/test";
+import { EMPTY_WIDGET_CONFIG_DIGEST } from "@echo/contracts";
 import type {
+  ActionId,
   BoardId,
   BoardSlug,
   BoardWidgetId,
-  EchoProject,
-  EchoProjectId,
+  Space,
+  SpaceId,
   EchoSnapshot,
   EnvironmentId,
   GoalCheckId,
@@ -12,15 +14,18 @@ import type {
   IsoDateTime,
   ThreadId,
   ThreadLinkId,
+  WakeId,
   WidgetId,
   WidgetSlug,
 } from "@echo/contracts";
 import { applySyncEvent, emptyEchoState } from "./changeFeed.ts";
+import { selectThreadAssignment, selectThreadSpaceId } from "../state/spaces.ts";
 
 function emptySnapshot(revision: number): EchoSnapshot {
   return {
     revision,
-    projects: [],
+    rootOrchestratorThreadId: null,
+    spaces: [],
     members: [],
     policies: [],
     rules: [],
@@ -33,6 +38,7 @@ function emptySnapshot(revision: number): EchoSnapshot {
     environments: [],
     devices: [],
     deviceGrants: [],
+    threadAssignments: [],
     managedThreads: [],
     boards: [],
     boardWidgets: [],
@@ -44,12 +50,59 @@ function emptySnapshot(revision: number): EchoSnapshot {
 }
 
 describe("Echo client-runtime changeFeed", () => {
+  it("distinguishes unknown and explicitly unassigned conversations across machines and replay", () => {
+    const first = {
+      environmentId: "env:one" as EnvironmentId,
+      threadId: "same" as ThreadId,
+      source: "bind" as const,
+      spaceId: null,
+      revision: 1,
+    };
+    const second = {
+      ...first,
+      environmentId: "env" as EnvironmentId,
+      threadId: "one:same" as ThreadId,
+      spaceId: "space" as SpaceId,
+    };
+    let state = applySyncEvent(emptyEchoState(), {
+      type: "snapshot",
+      snapshot: { ...emptySnapshot(1), threadAssignments: [first, second] },
+    });
+    expect(selectThreadAssignment(state, "env:one", "same")).toEqual(first);
+    expect(selectThreadSpaceId(state, "env", "one:same")).toBe("space");
+    const moved = { ...first, source: "move" as const, spaceId: "other" as SpaceId, revision: 2 };
+    state = applySyncEvent(state, {
+      type: "delta",
+      revision: 2,
+      changes: [{ kind: "thread_assignments", values: [moved] }],
+    });
+    state = applySyncEvent(state, {
+      type: "delta",
+      revision: 3,
+      changes: [
+        { kind: "thread_assignments", values: [first] },
+        {
+          kind: "thread_assignments_deleted",
+          environmentId: second.environmentId,
+          threadIds: [second.threadId],
+        },
+      ],
+    });
+    expect(selectThreadAssignment(state, "env", "one:same")).toBeNull();
+    expect(selectThreadSpaceId(state, "env:one", "same")).toBe("other");
+  });
+
   it("hydrates from snapshot, applies monotonic deltas, ignores stale revisions, and deletes entities", () => {
-    const project: EchoProject = {
-      id: "proj_1" as EchoProjectId,
+    const space: Space = {
+      id: "proj_1" as SpaceId,
       name: "Echo",
       color: "#6366f1",
       status: "active",
+      description: "",
+      pinned: false,
+      position: 0,
+      icon: null,
+      updatedAt: "2026-01-01T00:00:00.000Z" as IsoDateTime,
       orchestratorThreadId: null,
       createdAt: "2026-01-01T00:00:00.000Z" as IsoDateTime,
     };
@@ -61,37 +114,38 @@ describe("Echo client-runtime changeFeed", () => {
     expect(state.hydrated).toBe(true);
     expect(state.revision).toBe(1);
 
-    // Apply delta rev 2 adding project
+    // Apply delta rev 2 adding space
     state = applySyncEvent(state, {
       type: "delta",
       revision: 2,
-      changes: [{ kind: "project", value: project }],
+      changes: [{ kind: "space", value: space }],
     });
     expect(state.revision).toBe(2);
-    expect(state.projects.size).toBe(1);
+    expect(state.spaces.size).toBe(1);
 
     // Stale rev 2 ignored
     const afterStale = applySyncEvent(state, {
       type: "delta",
       revision: 2,
-      changes: [{ kind: "project_deleted", id: project.id }],
+      changes: [{ kind: "space_deleted", id: space.id }],
     });
-    expect(afterStale.projects.size).toBe(1);
+    expect(afterStale.spaces.size).toBe(1);
 
-    // Rev 3 deletes project
+    // Rev 3 deletes space
     state = applySyncEvent(state, {
       type: "delta",
       revision: 3,
-      changes: [{ kind: "project_deleted", id: project.id }],
+      changes: [{ kind: "space_deleted", id: space.id }],
     });
     expect(state.revision).toBe(3);
-    expect(state.projects.size).toBe(0);
+    expect(state.spaces.size).toBe(0);
   });
 
-  it("handles goal_deleted, widget_deleted, board_deleted orphan pruning, and project_deleted cascade", () => {
-    const projectId = "proj_c" as EchoProjectId;
+  it("handles goal_deleted, widget_deleted, board_deleted orphan pruning, and space_deleted cascade", () => {
+    const spaceId = "proj_c" as SpaceId;
     const goalId = "goal_c" as GoalId;
     const checkId = "chk_c" as GoalCheckId;
+    const actionId = "act_c" as ActionId;
     const linkId = "lnk_c" as ThreadLinkId;
     const boardId = "brd_c" as BoardId;
     const bwId = "bw_c" as BoardWidgetId;
@@ -102,12 +156,17 @@ describe("Echo client-runtime changeFeed", () => {
       type: "snapshot",
       snapshot: {
         ...emptySnapshot(5),
-        projects: [
+        spaces: [
           {
-            id: projectId,
+            id: spaceId,
             name: "Cascade",
             color: "#3b82f6",
             status: "active",
+            description: "",
+            pinned: false,
+            position: 0,
+            icon: null,
+            updatedAt: now,
             orchestratorThreadId: null,
             createdAt: now,
           },
@@ -115,7 +174,7 @@ describe("Echo client-runtime changeFeed", () => {
         goals: [
           {
             id: goalId,
-            echoProjectId: projectId,
+            spaceId: spaceId,
             title: "Ship",
             dueAt: null,
             closeMode: "all_checks",
@@ -145,6 +204,62 @@ describe("Echo client-runtime changeFeed", () => {
             proofBy: null,
             proofAt: null,
             lastVerifiedAt: null,
+            lastCommandResult: null,
+          },
+        ],
+        actions: [
+          {
+            id: actionId,
+            spaceId: spaceId,
+            checkId,
+            environmentId: null,
+            threadId: null,
+            source: "orchestrator",
+            sourceRef: null,
+            dedupeKey: "question",
+            kind: "input",
+            rank: 1,
+            ask: "Proceed?",
+            summary: "",
+            options: [],
+            steps: [],
+            recommendation: null,
+            evidence: [],
+            effect: null,
+            payloadDigest: null,
+            status: "resolved",
+            snoozedUntil: null,
+            resolvedBy: "user",
+            resolution: { note: "Yes" },
+            undo: null,
+            createdAt: now,
+            resolvedAt: now,
+          },
+        ],
+        managedThreads: [
+          {
+            environmentId: "env_master" as EnvironmentId,
+            threadId: "thr_1" as ThreadId,
+            spaceId: spaceId,
+            launchedByEcho: true,
+            managed: true,
+            purpose: "work",
+            autoFollowUps: 0,
+            reviewRound: 0,
+          },
+        ],
+        wakes: [
+          {
+            id: "wake_c" as WakeId,
+            spaceId: spaceId,
+            reason: "settled",
+            eventIds: [],
+            status: "settled",
+            orchestratorThreadId: null,
+            runId: null,
+            toolCalls: 0,
+            createdAt: now,
+            settledAt: now,
           },
         ],
         links: [
@@ -160,10 +275,13 @@ describe("Echo client-runtime changeFeed", () => {
           },
         ],
         boards: [
-          { id: boardId, echoProjectId: projectId, slug: "ops" as BoardSlug, title: "Ops", position: 1 },
+          { id: boardId, spaceId: spaceId, slug: "ops" as BoardSlug, title: "Ops", position: 1 },
         ],
         boardWidgets: [
-          { id: bwId, boardId, widgetId, size: "l", position: 0, hidden: false, config: {} },
+          {
+            id: bwId, boardId, widgetId, size: "l", position: 0, hidden: false,
+            config: {}, configDigest: EMPTY_WIDGET_CONFIG_DIGEST,
+          },
         ],
         widgets: [
           {
@@ -204,6 +322,33 @@ describe("Echo client-runtime changeFeed", () => {
       },
     });
 
+    const deleted = applySyncEvent(state, {
+      type: "delta",
+      revision: 6,
+      changes: [{ kind: "space_deleted", id: spaceId }],
+    });
+    expect(deleted.actions.get(actionId)).toMatchObject({
+      spaceId: null,
+      checkId: null,
+      resolution: { note: "Yes" },
+    });
+    expect(deleted.wakes.size).toBe(0);
+    expect(deleted.managedThreads.get(JSON.stringify(["env_master", "thr_1"]))?.spaceId).toBeNull();
+    expect(deleted.boardWidgets.size).toBe(0);
+    const removed = applySyncEvent(deleted, {
+      type: "delta",
+      revision: 7,
+      changes: [
+        {
+          kind: "managed_thread_deleted",
+          environmentId: "env_master" as EnvironmentId,
+          threadId: "thr_1" as ThreadId,
+        },
+      ],
+    });
+    expect(removed.managedThreads.size).toBe(0);
+    expect(state.actions.get(actionId)?.checkId).toBe(checkId);
+
     // 1. goal_deleted prunes goal, its checks, and their links
     state = applySyncEvent(state, {
       type: "delta",
@@ -213,6 +358,7 @@ describe("Echo client-runtime changeFeed", () => {
     expect(state.goals.size).toBe(0);
     expect(state.checks.size).toBe(0);
     expect(state.links.size).toBe(0);
+    expect(state.actions.get(actionId)).toMatchObject({ spaceId: spaceId, checkId: null });
 
     // 2. widget_deleted prunes widget, boardWidgets, approvals, and snapshots
     state = applySyncEvent(state, {
@@ -232,7 +378,10 @@ describe("Echo client-runtime changeFeed", () => {
       changes: [
         {
           kind: "board_widget",
-          value: { id: bwId, boardId, widgetId, size: "s", position: 0, hidden: false, config: {} },
+          value: {
+            id: bwId, boardId, widgetId, size: "s", position: 0, hidden: false,
+            config: {}, configDigest: EMPTY_WIDGET_CONFIG_DIGEST,
+          },
         },
       ],
     });

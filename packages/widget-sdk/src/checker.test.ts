@@ -41,6 +41,7 @@ describe("@echo/widget-sdk checker & helpers", () => {
         });
       `,
     });
+    expect(res.errors).toEqual([]);
     expect(res.ok).toBe(true);
     expect(res.sizesChecked).toEqual(["s", "l"]);
     expect(res.warnings.length).toBeGreaterThan(0);
@@ -176,8 +177,8 @@ describe("@echo/widget-sdk checker & helpers", () => {
         }
         export default defineWidget<CustomShape>({
           async read(ctx) {
-            const projects = (await ctx.echo?.projects()) ?? [];
-            return { customEntries: projects.map((p) => p.name) };
+            const spaces = (await ctx.echo?.spaces()) ?? [];
+            return { customEntries: spaces.map((p) => p.name) };
           },
           render({ customEntries }, { size }) {
             if (customEntries.length === 0) return ui.empty("Empty " + size);
@@ -188,6 +189,44 @@ describe("@echo/widget-sdk checker & helpers", () => {
     });
     expect(res.ok).toBe(true);
     expect(res.sizesChecked).toEqual(["s", "l", "xl"]);
+  });
+
+  it("reads each size independently and passes null through to render", async () => {
+    const result = await checkWidgetFiles({
+      "widget.json": SPEC_MANIFEST(),
+      "index.ts": `
+        import { defineWidget, ui } from "@echo/widget-sdk";
+        export default defineWidget({
+          async read({ size }) {
+            if (size === "xl") throw new Error("xl read failed");
+            return size === "s" ? null : size;
+          },
+          render(data, { size }) {
+            if (data !== (size === "s" ? null : size)) throw new Error("wrong data");
+            return ui.empty("Ready");
+          },
+        });
+      `,
+    });
+    expect(result.ok).toBe(false);
+    expect(result.sizesChecked).toEqual(["s", "l"]);
+    expect(result.errors).toEqual(['Size "xl": Widget read() failed: xl read failed']);
+  });
+
+  it("applies the live read data budget before rendering, measured in UTF-8 bytes", async () => {
+    const result = await checkWidgetFiles({
+      "widget.json": SPEC_MANIFEST({ sizes: ["l"] }),
+      "index.ts": `
+        import { defineWidget, ui } from "@echo/widget-sdk";
+        export default defineWidget({
+          async read() { return "界".repeat(90_000); },
+          render() { return ui.empty("Ready"); },
+        });
+      `,
+    });
+    expect(result.ok).toBe(false);
+    expect(result.errors.join(" ")).toContain("read() data exceeds");
+    expect(result.sizesChecked).toEqual([]);
   });
 
   it("validates UI trees built with sdk ui/nav helpers including both openThread forms", () => {

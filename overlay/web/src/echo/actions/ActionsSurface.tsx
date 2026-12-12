@@ -1,16 +1,15 @@
-import {
-  selectActionsForThread,
-  selectAllScopedActions,
-} from "@echo/client-runtime/state/actions";
+import { ActionImpact } from "./ActionImpact";
+import { SpaceIcon } from "../components/SpaceIcon";
+import { selectActionsForThread, selectAllScopedActions } from "@echo/client-runtime/state/actions";
 import {
   ECHO_RPC_METHODS,
   type Action,
   type ActionId,
   type ActionKind,
-  type EchoProjectId,
+  type SpaceId,
   type ScopedThreadRef,
 } from "@echo/contracts";
-import { useNavigate } from "@tanstack/react-router";
+import { useLocation, useNavigate } from "@tanstack/react-router";
 import {
   AlarmClockIcon,
   AlertTriangleIcon,
@@ -31,10 +30,13 @@ import {
   XCircleIcon,
   XIcon,
 } from "lucide-react";
-import { useState } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
+import { useEffectiveSpaceId } from "../sidebar/useEffectiveSpaceId";
+import { threadRouteState } from "../sidebar/threadRouteState";
+import { useOpenAction } from "./useActionOrigin";
 import { useEcho } from "../EchoProvider";
-import { EchoMark, ProjectMonogram, shortAge } from "../components/EchoBrand";
-import { findGoalForAction } from "../sidebar/EchoSidebar.logic";
+import { EchoMark, shortAge } from "../components/EchoBrand";
+import { findGoalForAction } from "../sidebar/scope";
 import {
   type ActionsSurfaceFilter,
   useOrchestratorPanelStore,
@@ -55,9 +57,14 @@ import {
   actionKindLabel,
   formatResolvedAnswers,
   formatSnoozedUntilLabel,
+  acceptsActionReply,
+  actionDecision,
+  isThreadDecision,
+  canReopenAction,
   resolveRecommendedOptionId,
   type SnoozePreset,
 } from "./ActionView.logic";
+import { ActionDecisionPanel } from "./ActionDecisionPanel";
 import { AskFirst, useActionSideChat } from "./AskFirst";
 import { EvidenceBlocks } from "./EvidenceBlocks";
 import { SnoozeMenu } from "./SnoozeMenu";
@@ -152,9 +159,7 @@ function actionResolutionSummary(action: Action): string | null {
         action.resolution.optionId)
       : null;
     if (optionLabel) {
-      return action.resolution?.savedRule
-        ? `${optionLabel} · Rule saved`
-        : optionLabel;
+      return action.resolution?.savedRule ? `${optionLabel} · Rule saved` : optionLabel;
     }
     if (action.resolution?.note) {
       return action.resolution.note;
@@ -165,7 +170,10 @@ function actionResolutionSummary(action: Action): string | null {
     if (answersCount > 0) {
       return `Answered ${answersCount} ${answersCount === 1 ? "step" : "steps"}`;
     }
-    return action.resolution?.rationale ?? (action.resolvedBy === "echo" ? "Handled for you" : "Resolved");
+    return (
+      action.resolution?.rationale ??
+      (action.resolvedBy === "echo" ? "Handled for you" : "Resolved")
+    );
   }
   if (action.status === "dismissed") {
     return "Dismissed without answering";
@@ -185,33 +193,77 @@ const FILTER_OPTIONS: ReadonlyArray<{
   { id: "snoozed", label: "Snoozed" },
   { id: "by_you", label: "By you" },
   { id: "by_echo", label: "By Echo" },
-  { id: "dismissed", label: "Dismissed" },
+  { id: "dismissed", label: "Dismissed or expired" },
 ];
 
+interface ListVisit {
+  search: string;
+  filter: ActionsSurfaceFilter;
+  scrollTop: number;
+}
+
+const listVisits = new Map<string, ListVisit>();
+const detailVisits = new Map<string, ActionId>();
+
+function useVisitKey(thread: ScopedThreadRef | null, spaceId: SpaceId | null) {
+  const { activeMasterEnvironmentId } = useEcho();
+  const entry = useLocation().state.__TSR_key;
+  return JSON.stringify([
+    activeMasterEnvironmentId,
+    entry,
+    spaceId,
+    thread?.environmentId,
+    thread?.threadId,
+  ]);
+}
+
 /**
- * Native `Actions` surface shared by full-stage `OrchestratorView` (Home / Project scope)
+ * Native `Actions` surface shared by full-stage `OrchestratorView` (Root / Space scope)
  * and worker thread right panels (`kind: "echo-actions"`, thread-scoped).
  * Lists open, snoozed, and past decisions with filter pills, search, and inline quick controls.
  */
 export function ActionsSurface({
-  echoProjectId = null,
+  spaceId = null,
   threadRef = null,
   filter: controlledFilter,
   onFilterChange,
   onSelectAction,
 }: {
-  readonly echoProjectId?: EchoProjectId | null | undefined;
+  readonly spaceId?: SpaceId | null | undefined;
   readonly threadRef?: ScopedThreadRef | null | undefined;
   readonly filter?: ActionsSurfaceFilter | undefined;
   readonly onFilterChange?: ((filter: ActionsSurfaceFilter) => void) | undefined;
   readonly onSelectAction: (actionId: ActionId) => void;
 }) {
   const { state, mutate } = useEcho();
-  const [uncontrolledFilter, setUncontrolledFilter] = useState<ActionsSurfaceFilter>("all");
-  const [search, setSearch] = useState("");
+  const key = useVisitKey(threadRef, spaceId);
+  const surface = useRef<HTMLDivElement>(null);
+  const [uncontrolledFilter, setUncontrolledFilter] = useState<ActionsSurfaceFilter>(
+    () => listVisits.get(key)?.filter ?? "all",
+  );
+  const [search, setSearch] = useState(() => listVisits.get(key)?.search ?? "");
   const [busyActionId, setBusyActionId] = useState<ActionId | null>(null);
 
   const filter = controlledFilter ?? uncontrolledFilter;
+  useLayoutEffect(() => {
+    const viewport = surface.current?.querySelector<HTMLElement>(
+      '[data-slot="scroll-area-viewport"]',
+    );
+    if (!viewport) return;
+    const previous = listVisits.get(key);
+    if (previous && previous.filter === filter && previous.search === search) {
+      viewport.scrollTop = previous.scrollTop;
+    } else {
+      viewport.scrollTop = 0;
+    }
+    const save = () => {
+      listVisits.set(key, { search, filter, scrollTop: viewport.scrollTop });
+      if (listVisits.size > 80) listVisits.delete(listVisits.keys().next().value!);
+    };
+    save();
+    viewport.addEventListener("scroll", save, { passive: true });
+    return () => viewport.removeEventListener("scroll", save);
+  }, [key, filter, search]);
   const setFilter = (next: ActionsSurfaceFilter) => {
     if (onFilterChange) {
       onFilterChange(next);
@@ -223,7 +275,7 @@ export function ActionsSurface({
   const scopedActions =
     threadRef !== null
       ? selectActionsForThread(state, threadRef.environmentId, threadRef.threadId)
-      : selectAllScopedActions(state, echoProjectId);
+      : selectAllScopedActions(state, spaceId);
 
   const countsByFilter: Record<ActionsSurfaceFilter, number> = {
     all: scopedActions.length,
@@ -248,14 +300,14 @@ export function ActionsSurface({
   const filteredActions = scopedActions.filter((action) => {
     if (!matchesActionsFilter(action, filter)) return false;
     if (!q) return true;
-    const projectName = action.echoProjectId
-      ? (state.projects.get(action.echoProjectId)?.name.toLowerCase() ?? "")
+    const spaceName = action.spaceId
+      ? (state.spaces.get(action.spaceId)?.name.toLowerCase() ?? "")
       : "";
     const optionMatch = action.options.some((opt) => opt.label.toLowerCase().includes(q));
     return (
       action.ask.toLowerCase().includes(q) ||
       action.summary.toLowerCase().includes(q) ||
-      projectName.includes(q) ||
+      spaceName.includes(q) ||
       (action.resolution?.note?.toLowerCase().includes(q) ?? false) ||
       (action.resolution?.rationale?.toLowerCase().includes(q) ?? false) ||
       (action.resolution?.savedRule?.toLowerCase().includes(q) ?? false) ||
@@ -336,6 +388,7 @@ export function ActionsSurface({
 
   return (
     <div
+      ref={surface}
       data-echo-actions-surface=""
       className="flex h-full min-h-0 flex-1 flex-col overflow-hidden bg-background text-foreground"
     >
@@ -365,7 +418,7 @@ export function ActionsSurface({
           {FILTER_OPTIONS.map((option) => {
             const count = countsByFilter[option.id];
             const active = filter === option.id;
-            if (option.id !== "all" && count === 0 && !active) {
+            if (option.id !== "all" && option.id !== "snoozed" && count === 0 && !active) {
               return null;
             }
             return (
@@ -415,9 +468,7 @@ export function ActionsSurface({
         ) : (
           <ul className="divide-y divide-border/50">
             {filteredActions.map((action) => {
-              const project = action.echoProjectId
-                ? (state.projects.get(action.echoProjectId) ?? null)
-                : null;
+              const space = action.spaceId ? (state.spaces.get(action.spaceId) ?? null) : null;
               const goal = findGoalForAction(state, action);
               const statusPill = actionStatusPill(action);
               const snippet = actionResolutionSummary(action);
@@ -451,10 +502,10 @@ export function ActionsSurface({
                         ) : null}
                         <span>{statusPill.label}</span>
                       </Badge>
-                      {echoProjectId === null && threadRef === null && project ? (
+                      {spaceId === null && threadRef === null && space ? (
                         <span className="inline-flex min-w-0 items-center gap-1 truncate">
-                          <ProjectMonogram name={project.name} color={project.color} size="xs" />
-                          <span className="truncate">{project.name}</span>
+                          <SpaceIcon space={space} size={14} />
+                          <span className="truncate">{space.name}</span>
                         </span>
                       ) : null}
                       {timestamp ? (
@@ -515,7 +566,8 @@ export function ActionsSurface({
                           onSelectPreset={(preset) => void handleSnooze(action, preset)}
                         />
                       </>
-                    ) : action.status === "resolved" && action.resolvedBy === "echo" ? (
+                    ) : !canReopenAction(action) ? null : action.status === "resolved" &&
+                      action.resolvedBy === "echo" ? (
                       !action.undo?.undoneAt ? (
                         <Button
                           variant="ghost-muted"
@@ -530,7 +582,7 @@ export function ActionsSurface({
                           <span>Undo</span>
                         </Button>
                       ) : null
-                    ) : (
+                    ) : action.status !== "expired" ? (
                       <Button
                         variant="ghost-muted"
                         size="xs"
@@ -543,7 +595,7 @@ export function ActionsSurface({
                         <RotateCcwIcon className="size-3" />
                         <span>Reopen</span>
                       </Button>
-                    )}
+                    ) : null}
                   </div>
                 </li>
               );
@@ -563,17 +615,30 @@ export function ActionsSurface({
  */
 export function ActionDetailSurface({
   actionId,
+  threadRef,
   onBack,
   onDiscussInChat,
 }: {
   readonly actionId: ActionId;
+  readonly threadRef?: ScopedThreadRef;
   readonly onBack?: (() => void) | undefined;
   readonly onDiscussInChat?: ((prompt: string) => void) | undefined;
 }) {
   const { state, mutate } = useEcho();
   const navigate = useNavigate();
+  const openAction = useOpenAction();
+  const spaceId = useEffectiveSpaceId();
+  const openFullPage = () =>
+    openAction(actionId, {
+      spaceId,
+      fromPanel: true,
+      collection: threadRef
+        ? { kind: "thread", environmentId: threadRef.environmentId, threadId: threadRef.threadId }
+        : { kind: "workspace" },
+    });
   const t3Threads = useT3ThreadShells();
   const [busy, setBusy] = useState(false);
+  const submitting = useRef(false);
 
   const action = state.actions.get(actionId) ?? null;
   const sideChat = useActionSideChat({ actionId: action?.id ?? null });
@@ -593,7 +658,7 @@ export function ActionDetailSurface({
     );
   }
 
-  const project = action.echoProjectId ? (state.projects.get(action.echoProjectId) ?? null) : null;
+  const space = action.spaceId ? (state.spaces.get(action.spaceId) ?? null) : null;
   const linkedCheck = action.checkId ? (state.checks.get(action.checkId) ?? null) : null;
   const linkedGoal = linkedCheck ? (state.goals.get(linkedCheck.goalId) ?? null) : null;
   const threadShell =
@@ -604,18 +669,22 @@ export function ActionDetailSurface({
       : null;
 
   const isOpen = action.status === "open";
+  const decision = actionDecision(action);
   const recommendedOptionId = resolveRecommendedOptionId(action);
   const resolvedAnswers = formatResolvedAnswers(action);
   const statusPill = actionStatusPill(action);
 
   const handleResolveOption = async (optionId: string) => {
-    if (busy) return;
+    if (busy || !acceptsActionReply(action, { optionId })) return;
+    if (submitting.current) return;
+    submitting.current = true;
     setBusy(true);
     try {
       await mutate<Action>(ECHO_RPC_METHODS.actionsResolve, {
         actionId: action.id,
         resolution: { optionId },
       });
+      sideChat.clearAttached();
       toastManager.add({ title: "Action resolved", description: action.ask, type: "success" });
     } catch (err) {
       toastManager.add({
@@ -624,6 +693,7 @@ export function ActionDetailSurface({
         type: "error",
       });
     } finally {
+      submitting.current = false;
       setBusy(false);
     }
   };
@@ -631,6 +701,8 @@ export function ActionDetailSurface({
   const handleSnooze = async (preset: SnoozePreset) => {
     if (busy) return;
     const wasSnoozed = action.status === "snoozed";
+    if (submitting.current) return;
+    submitting.current = true;
     setBusy(true);
     try {
       await mutate<Action>(ECHO_RPC_METHODS.actionsSnooze, {
@@ -648,12 +720,15 @@ export function ActionDetailSurface({
         type: "error",
       });
     } finally {
+      submitting.current = false;
       setBusy(false);
     }
   };
 
   const handleWake = async () => {
     if (busy) return;
+    if (submitting.current) return;
+    submitting.current = true;
     setBusy(true);
     try {
       await mutate<Action>(ECHO_RPC_METHODS.actionsWake, { actionId: action.id });
@@ -665,12 +740,15 @@ export function ActionDetailSurface({
         type: "error",
       });
     } finally {
+      submitting.current = false;
       setBusy(false);
     }
   };
 
   const handleDismiss = async () => {
     if (busy) return;
+    if (submitting.current) return;
+    submitting.current = true;
     setBusy(true);
     try {
       await mutate<Action>(ECHO_RPC_METHODS.actionsDismiss, { actionId: action.id });
@@ -682,12 +760,15 @@ export function ActionDetailSurface({
         type: "error",
       });
     } finally {
+      submitting.current = false;
       setBusy(false);
     }
   };
 
   const handleReopen = async (sendUndoToThread: boolean) => {
     if (busy) return;
+    if (submitting.current) return;
+    submitting.current = true;
     setBusy(true);
     try {
       await mutate<Action>(ECHO_RPC_METHODS.actionsReopen, {
@@ -705,21 +786,24 @@ export function ActionDetailSurface({
         type: "error",
       });
     } finally {
+      submitting.current = false;
       setBusy(false);
     }
   };
 
   const handleAskMeNextTime = async () => {
-    if (busy || !action.echoProjectId) return;
+    if (busy || !action.spaceId) return;
+    if (submitting.current) return;
+    submitting.current = true;
     setBusy(true);
     try {
       await mutate(ECHO_RPC_METHODS.rulesCreate, {
-        echoProjectId: action.echoProjectId,
+        spaceId: action.spaceId,
         text: `Ask me before handling: ${action.ask}`,
       });
       toastManager.add({
         title: "Echo will ask you next time",
-        description: "Added to this project's learned rules.",
+        description: "Added to this space's learned rules.",
         type: "success",
       });
     } catch (err) {
@@ -729,6 +813,7 @@ export function ActionDetailSurface({
         type: "error",
       });
     } finally {
+      submitting.current = false;
       setBusy(false);
     }
   };
@@ -770,16 +855,7 @@ export function ActionDetailSurface({
               <span>Discuss</span>
             </Button>
           ) : null}
-          <Button
-            variant="ghost-muted"
-            size="xs"
-            onClick={() =>
-              void navigate({
-                to: "/echo/actions/$actionId",
-                params: { actionId: action.id },
-              })
-            }
-          >
+          <Button variant="ghost-muted" size="xs" onClick={openFullPage}>
             <Maximize2Icon className="size-3" />
             <span>Full page</span>
           </Button>
@@ -818,10 +894,10 @@ export function ActionDetailSurface({
               </span>
             </span>
 
-            {project ? (
+            {space ? (
               <span className="inline-flex items-center gap-1">
-                <ProjectMonogram name={project.name} color={project.color} size="xs" />
-                <span>{project.name}</span>
+                <SpaceIcon space={space} size={14} />
+                <span>{space.name}</span>
               </span>
             ) : null}
           </div>
@@ -838,17 +914,19 @@ export function ActionDetailSurface({
             ) : null}
           </div>
 
+          <ActionImpact action={action} />
+
           {/* Links to Goal / Thread */}
-          {(linkedGoal && action.echoProjectId) || (action.environmentId && action.threadId) ? (
+          {(linkedGoal && action.spaceId) || (action.environmentId && action.threadId) ? (
             <div className="flex flex-wrap items-center gap-1.5">
-              {linkedGoal && action.echoProjectId ? (
+              {linkedGoal && action.spaceId ? (
                 <Button
                   variant="outline"
                   size="xs"
                   onClick={() =>
                     void navigate({
-                      to: "/echo/projects/$projectId/goals/$goalId",
-                      params: { projectId: action.echoProjectId!, goalId: linkedGoal.id },
+                      to: "/echo/spaces/$spaceId/goals/$goalId",
+                      params: { spaceId: action.spaceId!, goalId: linkedGoal.id },
                     })
                   }
                 >
@@ -863,6 +941,7 @@ export function ActionDetailSurface({
                   onClick={() =>
                     void navigate({
                       to: "/$environmentId/$threadId",
+                      state: threadRouteState(spaceId),
                       params: {
                         environmentId: action.environmentId!,
                         threadId: action.threadId!,
@@ -882,20 +961,27 @@ export function ActionDetailSurface({
           {/* Status / Decision Card */}
           {action.status === "open" ? (
             <div className="space-y-2.5 rounded-xl border border-border bg-card p-3">
-              {action.steps.length > 0 ? (
+              {decision ? (
+                <ActionDecisionPanel
+                  action={action}
+                  disabled={busy}
+                  onChoose={(id) => void handleResolveOption(id)}
+                  onOpenThread={() => {
+                    if (action.environmentId && action.threadId) {
+                      void navigate({
+                        to: "/$environmentId/$threadId",
+                        state: threadRouteState(spaceId),
+                        params: { environmentId: action.environmentId, threadId: action.threadId },
+                      });
+                    }
+                  }}
+                />
+              ) : action.steps.length > 0 ? (
                 <div className="flex items-center justify-between gap-2 text-xs">
                   <span className="text-muted-foreground">
                     This Action has {action.steps.length} steps to answer.
                   </span>
-                  <Button
-                    size="xs"
-                    onClick={() =>
-                      void navigate({
-                        to: "/echo/actions/$actionId",
-                        params: { actionId: action.id },
-                      })
-                    }
-                  >
+                  <Button size="xs" onClick={openFullPage}>
                     Answer in full view
                   </Button>
                 </div>
@@ -933,15 +1019,7 @@ export function ActionDetailSurface({
               ) : (
                 <div className="flex items-center justify-between gap-2 text-xs">
                   <span className="text-muted-foreground">Open in full view to type a reply.</span>
-                  <Button
-                    size="xs"
-                    onClick={() =>
-                      void navigate({
-                        to: "/echo/actions/$actionId",
-                        params: { actionId: action.id },
-                      })
-                    }
-                  >
+                  <Button size="xs" onClick={openFullPage}>
                     Open full view
                   </Button>
                 </div>
@@ -1063,58 +1141,62 @@ export function ActionDetailSurface({
                 </div>
               ) : null}
 
-              <div className="flex flex-wrap items-center gap-1.5 pt-1">
-                {action.resolvedBy === "echo" ? (
-                  <>
-                    {!action.undo?.undoneAt ? (
-                      <Button
-                        variant="outline"
-                        size="xs"
-                        disabled={busy}
-                        onClick={() => void handleReopen(Boolean(action.undo?.instruction))}
-                      >
-                        <RotateCcwIcon className="size-3" />
-                        <span>Undo</span>
-                      </Button>
-                    ) : null}
-                    {action.echoProjectId !== null ? (
-                      <Button
-                        variant="ghost-muted"
-                        size="xs"
-                        disabled={busy}
-                        onClick={() => void handleAskMeNextTime()}
-                      >
-                        Ask me next time
-                      </Button>
-                    ) : null}
-                  </>
-                ) : (
-                  <Button
-                    variant="outline"
-                    size="xs"
-                    disabled={busy}
-                    onClick={() => void handleReopen(false)}
-                  >
-                    <RotateCcwIcon className="size-3" />
-                    <span>Reopen</span>
-                  </Button>
-                )}
-              </div>
+              {!decision && (
+                <div className="flex flex-wrap items-center gap-1.5 pt-1">
+                  {action.resolvedBy === "echo" ? (
+                    <>
+                      {!action.undo?.undoneAt ? (
+                        <Button
+                          variant="outline"
+                          size="xs"
+                          disabled={busy}
+                          onClick={() => void handleReopen(Boolean(action.undo?.instruction))}
+                        >
+                          <RotateCcwIcon className="size-3" />
+                          <span>Undo</span>
+                        </Button>
+                      ) : null}
+                      {action.spaceId !== null ? (
+                        <Button
+                          variant="ghost-muted"
+                          size="xs"
+                          disabled={busy}
+                          onClick={() => void handleAskMeNextTime()}
+                        >
+                          Ask me next time
+                        </Button>
+                      ) : null}
+                    </>
+                  ) : (
+                    <Button
+                      variant="outline"
+                      size="xs"
+                      disabled={busy}
+                      onClick={() => void handleReopen(false)}
+                    >
+                      <RotateCcwIcon className="size-3" />
+                      <span>Reopen</span>
+                    </Button>
+                  )}
+                </div>
+              )}
             </div>
           ) : (
             <div className="space-y-2 rounded-xl border border-border bg-card p-3 text-xs">
               <p className="font-medium text-foreground">
                 {action.status === "dismissed" ? "Action dismissed" : "Action expired"}
               </p>
-              <Button
-                variant="outline"
-                size="xs"
-                disabled={busy}
-                onClick={() => void handleReopen(false)}
-              >
-                <RotateCcwIcon className="size-3" />
-                <span>Reopen</span>
-              </Button>
+              {action.status === "dismissed" && canReopenAction(action) ? (
+                <Button
+                  variant="outline"
+                  size="xs"
+                  disabled={busy}
+                  onClick={() => void handleReopen(false)}
+                >
+                  <RotateCcwIcon className="size-3" />
+                  <span>Reopen</span>
+                </Button>
+              ) : null}
             </div>
           )}
 
@@ -1129,7 +1211,11 @@ export function ActionDetailSurface({
           ) : null}
 
           {/* Persisted Ask-first Q&A + Thread Side-Chat link */}
-          <AskFirst sideChat={sideChat} readOnly={!isOpen} canAttach={false} />
+          <AskFirst
+            sideChat={sideChat}
+            readOnly={!isOpen || isThreadDecision(decision)}
+            canAttach={false}
+          />
         </div>
       </ScrollArea>
     </div>
@@ -1141,18 +1227,24 @@ export function ActionDetailSurface({
  * (`kind: "echo-actions"`). Shows open, snoozed, and past actions for this thread with inline
  * drill-down into `ActionDetailSurface` and `"Discuss in orchestrator"`.
  */
-export function ThreadActionsSurface({
-  threadRef,
-}: {
-  readonly threadRef: ScopedThreadRef;
-}) {
-  const [selectedActionId, setSelectedActionId] = useState<ActionId | null>(null);
+export function ThreadActionsSurface({ threadRef }: { readonly threadRef: ScopedThreadRef }) {
+  const key = useVisitKey(threadRef, null);
+  const [selectedActionId, setSelectedActionId] = useState<ActionId | null>(
+    () => detailVisits.get(key) ?? null,
+  );
+  useLayoutEffect(() => {
+    if (selectedActionId) detailVisits.set(key, selectedActionId);
+    else detailVisits.delete(key);
+    if (detailVisits.size > 80) detailVisits.delete(detailVisits.keys().next().value!);
+  }, [selectedActionId, key]);
   const prefillPrompt = useOrchestratorPanelStore((s) => s.prefillPrompt);
 
   if (selectedActionId) {
     return (
       <ActionDetailSurface
+        key={selectedActionId}
         actionId={selectedActionId}
+        threadRef={threadRef}
         onBack={() => setSelectedActionId(null)}
         onDiscussInChat={(prompt) => {
           prefillPrompt(prompt);

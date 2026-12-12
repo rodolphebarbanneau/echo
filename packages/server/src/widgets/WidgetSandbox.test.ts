@@ -1,3 +1,5 @@
+// oxlint-disable effecttsgo/node-builtin-import -- The integration fixture creates and removes isolated, on-disk state synchronously.
+import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
@@ -6,7 +8,7 @@ import { afterEach, describe, expect, it } from "vite-plus/test";
 import type {
   ActionId,
   BoardId,
-  EchoProjectId,
+  SpaceId,
   EnvironmentId,
   GoalCheckId,
   GoalId,
@@ -16,8 +18,8 @@ import type {
   WidgetSlug,
 } from "@echo/contracts";
 import { ChangeFeed } from "../api/ChangeFeed.ts";
-import { EchoDatabase } from "../persistence/EchoDatabase.ts";
-import { EchoStore } from "../persistence/EchoStore.ts";
+import { OrchestrationDatabase } from "../persistence/OrchestrationDatabase.ts";
+import { OrchestrationStore } from "../persistence/OrchestrationStore.ts";
 import { createWidgetZipBase64, parseWidgetZipBase64 } from "./WidgetBundle.ts";
 import { WidgetRepository } from "./WidgetRepository.ts";
 import { WidgetRunner } from "./WidgetRunner.ts";
@@ -27,6 +29,7 @@ import {
   buildMinimalChildEnv,
   buildScrubbedSafeEnv,
   isPrivateOrLoopbackIp,
+  type WidgetExecutionResult,
   type WidgetHostBridge,
 } from "./WidgetSandbox.ts";
 
@@ -49,9 +52,9 @@ const BASE_MANIFEST: WidgetManifest = {
 const RICH_BRIDGE: WidgetHostBridge = {
   readEchoState: async () => ({
     openActions: 3,
-    projects: [
+    spaces: [
       {
-        id: "proj_1" as EchoProjectId,
+        id: "proj_1" as SpaceId,
         name: "Echo Core",
         color: "#6366f1",
         status: "active",
@@ -62,7 +65,7 @@ const RICH_BRIDGE: WidgetHostBridge = {
     goals: [
       {
         id: "goal_1" as GoalId,
-        echoProjectId: "proj_1" as EchoProjectId,
+        spaceId: "proj_1" as SpaceId,
         title: "Ship Widget Runtime",
         dueAt: null,
         closeMode: "auto",
@@ -92,12 +95,13 @@ const RICH_BRIDGE: WidgetHostBridge = {
         proofBy: null,
         proofAt: null,
         lastVerifiedAt: null,
+        lastCommandResult: null,
       },
     ],
     actions: [
       {
         id: "act_open" as ActionId,
-        echoProjectId: "proj_1" as EchoProjectId,
+        spaceId: "proj_1" as SpaceId,
         checkId: null,
         environmentId: "env_master" as EnvironmentId,
         threadId: "thr_1" as ThreadId,
@@ -124,7 +128,7 @@ const RICH_BRIDGE: WidgetHostBridge = {
       },
       {
         id: "act_done" as ActionId,
-        echoProjectId: "proj_1" as EchoProjectId,
+        spaceId: "proj_1" as SpaceId,
         checkId: null,
         environmentId: null,
         threadId: null,
@@ -233,6 +237,10 @@ const RICH_BRIDGE: WidgetHostBridge = {
   }),
 };
 
+// These integration cases launch multiple real Git, Node or Electron processes.
+// The sandbox's own per-execution limits remain unchanged.
+const processIntegration = { timeout: 20_000 };
+
 describe("WidgetSandbox security, SDK parity & isolation (Spec 5.6, 8.2, 8.4)", () => {
   it("executes a valid widget in an isolated subprocess and renders declarative UI tree", async () => {
     const sandbox = new SubprocessWidgetSandbox();
@@ -304,7 +312,7 @@ describe("WidgetSandbox security, SDK parity & isolation (Spec 5.6, 8.2, 8.4)", 
           interface SpecData {
             readonly now: string;
             readonly ctxSize: string;
-            readonly projectCount: number;
+            readonly spaceCount: number;
             readonly goalCount: number;
             readonly checkCount: number;
             readonly openActionCount: number;
@@ -322,7 +330,7 @@ describe("WidgetSandbox security, SDK parity & isolation (Spec 5.6, 8.2, 8.4)", 
 
           export default defineWidget<SpecData, { readonly maxItems?: number }>({
             async read(ctx: WidgetContext<{ readonly maxItems?: number }>): Promise<SpecData> {
-              const projects = await ctx.echo!.projects();
+              const spaces = await ctx.echo!.spaces();
               const goals = await ctx.echo!.goals();
               const checks = await ctx.echo!.checks();
               const openActions = await ctx.echo!.actions({ status: "open" });
@@ -337,7 +345,7 @@ describe("WidgetSandbox security, SDK parity & isolation (Spec 5.6, 8.2, 8.4)", 
               return {
                 now: ctx.now,
                 ctxSize: ctx.size,
-                projectCount: projects.length,
+                spaceCount: spaces.length,
                 goalCount: goals.length,
                 checkCount: checks.length,
                 openActionCount: openActions.length,
@@ -384,7 +392,7 @@ describe("WidgetSandbox security, SDK parity & isolation (Spec 5.6, 8.2, 8.4)", 
     expect(typeof data.now).toBe("string");
     expect((data.now as string).endsWith("Z")).toBe(true);
     expect(data.ctxSize).toBe("l");
-    expect(data.projectCount).toBe(1);
+    expect(data.spaceCount).toBe(1);
     expect(data.goalCount).toBe(1);
     expect(data.checkCount).toBe(1);
     expect(data.openActionCount).toBe(1);
@@ -439,7 +447,7 @@ describe("WidgetSandbox security, SDK parity & isolation (Spec 5.6, 8.2, 8.4)", 
           import { formatTag } from "./lib/format";
           export interface CountInput { readonly n: number; }
           export function summarize(input: CountInput): string {
-            return formatTag("Projects", input.n);
+            return formatTag("Spaces", input.n);
           }
         `,
         "lib/format.ts": `
@@ -452,8 +460,8 @@ describe("WidgetSandbox security, SDK parity & isolation (Spec 5.6, 8.2, 8.4)", 
           import { summarize, type CountInput } from "./helper";
           export default defineWidget({
             async read(ctx) {
-              const projects = await ctx.echo!.projects();
-              const input: CountInput = { n: projects.length };
+              const spaces = await ctx.echo!.spaces();
+              const input: CountInput = { n: spaces.length };
               return { label: summarize(input) };
             },
             render(data) {
@@ -463,7 +471,7 @@ describe("WidgetSandbox security, SDK parity & isolation (Spec 5.6, 8.2, 8.4)", 
         `,
       },
     });
-    expect(okRes.tree).toEqual({ type: "badge", label: "Projects: 1", tone: "ok" });
+    expect(okRes.tree).toEqual({ type: "badge", label: "Spaces: 1", tone: "ok" });
 
     // Blocked: node:fs
     await expect(
@@ -741,16 +749,16 @@ describe("WidgetSandbox security, SDK parity & isolation (Spec 5.6, 8.2, 8.4)", 
     ).rejects.toThrow(/2000-node limit|131072-byte limit/);
   });
 
-  it("WidgetRunner.createWidget runs all 4 templates, preserves last good snapshot on error, and schedules periodic refreshes", async () => {
+  it("runs all four templates, preserves good snapshots and schedules refreshes", processIntegration, async () => {
     const tmpDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "echo-wrunner-"));
-    const db = new EchoDatabase(":memory:");
+    const db = new OrchestrationDatabase(":memory:");
     cleanups.push(() => {
       db.close();
       NodeFS.rmSync(tmpDir, { recursive: true, force: true });
     });
 
     const feed = new ChangeFeed();
-    const store = new EchoStore(db, feed);
+    const store = new OrchestrationStore(db, feed);
     const repo = new WidgetRepository(tmpDir);
     const sandbox = new SubprocessWidgetSandbox();
     const runner = new WidgetRunner(store, repo, sandbox, RICH_BRIDGE);
@@ -833,7 +841,15 @@ describe("WidgetSandbox security, SDK parity & isolation (Spec 5.6, 8.2, 8.4)", 
     expect(failedSnap.data).toEqual(beforeFailure.data);
 
     // 3. Scheduler respects refreshSeconds for placed visible board widgets
-    store.placeBoardWidget("user:test", "board_home_default" as BoardId, createdPrs.id, "l");
+    const placement = store.placeBoardWidget(
+      "user:test",
+      "board_root_default" as BoardId,
+      createdPrs.id,
+      "l",
+    );
+    expect(placement.configDigest).toBe(
+      snapAfterCreate.widgetSnapshots.find((s) => s.widgetId === createdPrs.id)!.configDigest,
+    );
     const freshlyRefreshedCount = await runner.runScheduledRefreshes(
       Date.parse(snapAfterCreate.widgetSnapshots.find((s) => s.widgetId === createdPrs.id)!.refreshedAt) + 10_000,
     );
@@ -843,10 +859,21 @@ describe("WidgetSandbox security, SDK parity & isolation (Spec 5.6, 8.2, 8.4)", 
       Date.parse(snapAfterCreate.widgetSnapshots.find((s) => s.widgetId === createdPrs.id)!.refreshedAt) + 120_000,
     );
     expect(dueCount).toBe(1);
+    // A changed configuration must refresh even when the previous placement was fresh.
+    const changed = store.updateBoardWidget("user:test", placement.id, {
+      config: { filter: "mine", count: 5 },
+    });
+    expect(changed.configDigest).not.toBe(placement.configDigest);
+    expect(store.getBoardWidget(placement.id)?.configDigest).toBe(changed.configDigest);
+    expect(await runner.runScheduledRefreshes()).toBe(1);
+    const snapshots = store.getSnapshot().widgetSnapshots.filter((s) => s.widgetId === createdPrs.id);
+    expect(snapshots.map((s) => s.configDigest).sort()).toEqual(
+      [placement.configDigest, changed.configDigest].sort(),
+    );
     runner.stopRefreshScheduler();
   });
 
-  it("persists widget commits in git repository, restores history, and round-trips .echo-widget.zip safely", () => {
+  it("persists widget commits, restores history and round-trips .echo-widget.zip", processIntegration, () => {
     const tmpDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "echo-wrepo-"));
     cleanups.push(() => NodeFS.rmSync(tmpDir, { recursive: true, force: true }));
 
@@ -888,6 +915,123 @@ describe("WidgetSandbox security, SDK parity & isolation (Spec 5.6, 8.2, 8.4)", 
     ).toThrow(/unsafe bundle path/i);
   });
 
+  it("preserves widget files and allows retry after a failed Git edit or deletion", processIntegration, () => {
+    const tmpDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "echo-widget-rollback-"));
+    cleanups.push(() => NodeFS.rmSync(tmpDir, { recursive: true, force: true }));
+    const repo = new WidgetRepository(tmpDir);
+    const slug = "demo-status" as WidgetSlug;
+    const original = { "widget.json": JSON.stringify(BASE_MANIFEST), "index.ts": "original" };
+    const saved = repo.saveFiles(slug, original, "Initial widget");
+    const lock = NodePath.join(repo.repoRoot, ".git", "HEAD.lock");
+    NodeFS.writeFileSync(lock, "", { flag: "wx" });
+    expect(() => repo.saveFiles(slug, { ...original, "index.ts": "changed" }, "Update")).toThrow();
+    expect(repo.readFiles(slug)).toEqual(original);
+    expect(() => repo.delete(slug)).toThrow();
+    expect(repo.readFiles(slug)).toEqual(original);
+    expect(repo.listHistory(slug).map((entry) => entry.commitSha)).toEqual([saved.commitSha]);
+    NodeFS.unlinkSync(lock);
+    expect(repo.delete(slug)).toBe(true);
+    expect(repo.delete(slug)).toBe(false);
+    expect(repo.readFiles(slug)).toEqual({});
+  });
+
+  it("checks files before approval and refresh and discards results after an edit", processIntegration, async () => {
+    const tmpDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "echo-widget-approval-"));
+    const db = new OrchestrationDatabase(":memory:");
+    cleanups.push(() => {
+      db.close();
+      NodeFS.rmSync(tmpDir, { recursive: true, force: true });
+    });
+    const store = new OrchestrationStore(db, new ChangeFeed());
+    const repo = new WidgetRepository(tmpDir);
+    const result = Promise.withResolvers<WidgetExecutionResult>();
+    let runs = 0;
+    const runner = new WidgetRunner(store, repo, {
+      run: () => {
+        runs++;
+        return result.promise;
+      },
+    }, RICH_BRIDGE);
+    const slug = BASE_MANIFEST.id;
+    const actor = "user:test";
+    const manifest = { ...BASE_MANIFEST, capabilities: { http: ["https://example.com"] } };
+    const save = (code: string, id = slug) =>
+      runner.saveWidgetFiles({
+        actor,
+        slug,
+        files: {
+          "widget.json": JSON.stringify({ ...manifest, id }),
+          "index.ts": code,
+          "lib\\helper.ts": "export const count = 1;",
+        },
+        commitMessage: "Save widget",
+      });
+
+    const initial = save("v1");
+    const approval = { actor, widgetId: initial.id, sessionId: "test", includeExec: false };
+    const refresh = { actor, widgetId: initial.id, size: "s" as const };
+    expect(initial.status).toBe("needs_approval");
+    expect(runner.approveWidget(approval).status).toBe("ok");
+    NodeFS.writeFileSync(NodePath.join(repo.repoRoot, slug, "lib", "helper.ts"), "edited");
+    await expect(runner.refreshWidget(refresh)).rejects.toThrow(/changed on disk/);
+    expect(store.getWidget(initial.id)?.status).toBe("needs_approval");
+    expect(runs).toBe(0);
+    NodeFS.writeFileSync(NodePath.join(repo.repoRoot, slug, "index.ts"), "another edit");
+    expect(() => runner.approveWidget(approval)).toThrow(/changed on disk/);
+    expect(store.getWidget(initial.id)?.status).toBe("needs_approval");
+
+    runner.approveWidget(approval);
+    const inFlight = runner.refreshWidget(refresh);
+    expect(runs).toBe(1);
+    const revised = save("v2");
+    result.resolve({ data: 1, tree: { type: "empty", message: "old" }, durationMs: 1 });
+    await expect(inFlight).rejects.toThrow(/changed during refresh/);
+    expect(store.getWidget(initial.id)).toEqual(revised);
+    expect(store.getSnapshot().widgetSnapshots).toHaveLength(0);
+
+    const invalid = save("v3", "wrong-id" as WidgetSlug);
+    expect(invalid.status).toBe("invalid");
+    expect(invalid.manifest).toBeNull();
+    expect(() => runner.approveWidget(approval)).toThrow(/invalid manifest/);
+    expect((await runner.checkWidget(slug)).errors.join(" ")).toContain("must match widget slug");
+    expect(runs).toBe(1);
+  });
+
+  it("resets approvals on replacement import and retains them on sync and restore", processIntegration, () => {
+    const tmpDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "echo-widget-reimport-"));
+    const db = new OrchestrationDatabase(":memory:");
+    cleanups.push(() => {
+      db.close();
+      NodeFS.rmSync(tmpDir, { recursive: true, force: true });
+    });
+    const store = new OrchestrationStore(db, new ChangeFeed());
+    const runner = new WidgetRunner(store, new WidgetRepository(tmpDir), new SubprocessWidgetSandbox(), RICH_BRIDGE);
+    const actor = "user:test";
+    const slug = BASE_MANIFEST.id;
+    const files = {
+      "widget.json": JSON.stringify({ ...BASE_MANIFEST, capabilities: { http: ["https://example.com"] } }),
+      "index.ts": "export default defineWidget({ read: async () => 1, render: () => ui.empty('ok') });",
+    };
+    const saved = runner.saveWidgetFiles({ actor, slug, files, commitMessage: "Local widget" });
+    const approval = { actor, widgetId: saved.id, sessionId: "test", includeExec: false };
+    expect(runner.approveWidget(approval).status).toBe("ok");
+
+    const imported = runner.saveWidgetFiles({
+      actor, slug, files, commitMessage: "Import replacement", origin: "imported",
+    });
+    expect(imported.id).toBe(saved.id);
+    expect(store.getWidget(saved.id)).toMatchObject({ status: "needs_approval", origin: "imported" });
+    expect(store.getActiveWidgetApproval(saved.id)).toBeNull();
+
+    const trusted = runner.approveWidget(approval);
+    expect(trusted.status).toBe("ok");
+    runner.syncRepoToStore();
+    expect(store.getWidget(saved.id)).toEqual(trusted);
+    const restored = runner.restoreWidgetCommit(actor, slug, saved.gitCommitSha!);
+    expect(restored).toMatchObject({ status: "ok", origin: "imported" });
+    expect(store.getActiveWidgetApproval(saved.id)?.codeDigest).toBe(saved.codeDigest);
+  });
+
   it("blocks outer-realm VM escapes (ui.stat.constructor, nav.openUrl.constructor, thenable resolve.constructor)", async () => {
     const sandbox = new SubprocessWidgetSandbox();
 
@@ -916,7 +1060,7 @@ describe("WidgetSandbox security, SDK parity & isolation (Spec 5.6, 8.2, 8.4)", 
       }),
     ).rejects.toThrow(/Code generation from strings disallowed/i);
 
-    // 2. Escape attempt via nav.openUrl.constructor & ctx.echo.projects.constructor
+    // 2. Escape attempt via nav.openUrl.constructor & ctx.echo.spaces.constructor
     await expect(
       sandbox.run({
         slug: "escape-ctx",
@@ -931,7 +1075,7 @@ describe("WidgetSandbox security, SDK parity & isolation (Spec 5.6, 8.2, 8.4)", 
             import { defineWidget, ui, nav } from "@echo/widget-sdk";
             export default defineWidget({
               async read(ctx) {
-                const fn = (ctx.echo!.projects as any).constructor("return process");
+                const fn = (ctx.echo!.spaces as any).constructor("return process");
                 return { ok: Boolean(fn()) };
               },
               render() { return ui.button("go", nav.refresh()); },
@@ -986,16 +1130,16 @@ describe("WidgetSandbox security, SDK parity & isolation (Spec 5.6, 8.2, 8.4)", 
     expect(isPrivateOrLoopbackIp("2606:4700:4700::1111")).toBe(false);
   });
 
-  it("protects built-in widget slugs, validates saveFiles atomically, and removes newer files on restore", async () => {
+  it("protects built-in slugs, validates saves atomically and removes newer files on restore", processIntegration, async () => {
     const tmpDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "echo-wharden-"));
-    const db = new EchoDatabase(":memory:");
+    const db = new OrchestrationDatabase(":memory:");
     cleanups.push(() => {
       db.close();
       NodeFS.rmSync(tmpDir, { recursive: true, force: true });
     });
 
     const feed = new ChangeFeed();
-    const store = new EchoStore(db, feed);
+    const store = new OrchestrationStore(db, feed);
     const repo = new WidgetRepository(tmpDir);
     const sandbox = new SubprocessWidgetSandbox();
     const runner = new WidgetRunner(store, repo, sandbox, RICH_BRIDGE);
@@ -1038,6 +1182,19 @@ describe("WidgetSandbox security, SDK parity & isolation (Spec 5.6, 8.2, 8.4)", 
     ).toThrow(/Unsafe widget file path/i);
     // Original v1 files must remain completely intact!
     expect(repo.readFiles(slug)["index.ts"]).toContain("v1");
+    expect(() =>
+      repo.saveFiles(slug, { lib: "file", "lib/helper.ts": "nested" }, "Conflicting paths"),
+    ).toThrow(/Conflicting widget path/);
+    expect(() =>
+      repo.saveFiles(slug, { "index.ts": "uncommitted" }, ""),
+    ).toThrow();
+    expect(repo.readFiles(slug)["index.ts"]).toContain("v1");
+
+    const git = (...args: Array<string>) =>
+      NodeChildProcess.execFileSync("git", args, { cwd: repo.repoRoot, encoding: "utf8", windowsHide: true }).trim();
+    expect(git("status", "--porcelain")).toBe("");
+    NodeFS.writeFileSync(NodePath.join(repo.repoRoot, "unrelated.txt"), "staged change");
+    git("add", "unrelated.txt");
 
     // 3. restore removes files that were added in later commits
     repo.saveFiles(
@@ -1050,6 +1207,7 @@ describe("WidgetSandbox security, SDK parity & isolation (Spec 5.6, 8.2, 8.4)", 
       "v2 with extra file",
     );
     expect(repo.readFiles(slug)["extra-later.ts"]).toContain("later");
+    expect(git("diff", "--cached", "--name-only")).toBe("unrelated.txt");
 
     const restored = repo.restore(slug, v1.commitSha);
     expect(restored.files["index.ts"]).toContain("v1");
@@ -1069,7 +1227,7 @@ describe("WidgetSandbox security, SDK parity & isolation (Spec 5.6, 8.2, 8.4)", 
     expect(repo.readFiles(slug)).toEqual({});
   });
 
-  it("sets ELECTRON_RUN_AS_NODE=1 in minimal child env without leaking it to exec.run, heals deleted harness files, and flushes large payloads cleanly (Issue #1)", async () => {
+  it("isolates Electron mode, restores the harness and flushes large payloads", processIntegration, async () => {
     // 1. Minimal child env ALWAYS sets ELECTRON_RUN_AS_NODE=1 while scrubbing secrets
     const minimalEnv = buildMinimalChildEnv({
       PATH: "/usr/bin",
@@ -1111,7 +1269,7 @@ describe("WidgetSandbox security, SDK parity & isolation (Spec 5.6, 8.2, 8.4)", 
         interface LargeData { readonly blob: string; readonly count: number; }
         export default defineWidget({
           async read(): Promise<LargeData> {
-            return { blob: "x".repeat(75_000), count: 75_000 };
+            return { blob: "界".repeat(75_000), count: 75_000 };
           },
           render(data: LargeData, { size }) {
             return ui.stat(String(data.count), "Size " + size, { tone: "ok" });
@@ -1130,7 +1288,7 @@ describe("WidgetSandbox security, SDK parity & isolation (Spec 5.6, 8.2, 8.4)", 
         files: largeWidgetFiles,
       });
       expect((res.data as { count: number; blob: string }).count).toBe(75_000);
-      expect((res.data as { blob: string }).blob.length).toBe(75_000);
+      expect((res.data as { blob: string }).blob).toBe("界".repeat(75_000));
       expect(res.tree).toEqual({
         type: "stat",
         value: "75000",

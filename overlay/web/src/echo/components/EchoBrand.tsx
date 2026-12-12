@@ -4,7 +4,7 @@ import { generateIdenticon } from "./identicon";
 
 export { generateIdenticon, type IdenticonSpec } from "./identicon";
 
-export const ECHO_PROJECT_COLORS = [
+export const SPACE_COLORS = [
   "#6366f1",
   "#3d7bff",
   "#0ea5e9",
@@ -182,65 +182,22 @@ export function EchoWordmark({
   );
 }
 
-export function projectInitials(name: string): string {
+const graphemes = new Intl.Segmenter(undefined, { granularity: "grapheme" });
+
+export function spaceInitials(name: string): string {
   const words = name
     .trim()
     .split(/[\s\-_/]+/)
     .filter(Boolean);
-  if (words.length >= 2) {
-    return `${words[0]![0] ?? ""}${words[1]![0] ?? ""}`.toUpperCase();
-  }
-  return name.trim().slice(0, 2).toUpperCase() || "EC";
-}
-
-/**
- * Compact monospace project monogram matching mockup `.mono` / `.m14` / `.big`.
- */
-export function ProjectMonogram({
-  name,
-  color,
-  size = "sm",
-  className,
-}: {
-  readonly name: string;
-  readonly color: string;
-  readonly size?: "xs" | "sm" | "md" | "lg";
-  readonly className?: string;
-}) {
-  const sizeClass =
-    size === "xs"
-      ? "size-3.5 rounded-[3px] text-[7px]"
-      : size === "md"
-        ? "size-5 rounded-[5px] text-[9.5px]"
-        : size === "lg"
-          ? "size-8 rounded-lg text-xs"
-          : "size-4 rounded-[4px] text-[8.5px]";
-
-  const style = {
-    "--monogram-accent": color,
-  } as CSSProperties;
-
+  const initials = (word: string, count: number) =>
+    Array.from(graphemes.segment(word), (part) => part.segment)
+      .slice(0, count)
+      .join("");
   return (
-    <span
-      aria-hidden="true"
-      style={style}
-      className={cn(
-        "mono inline-flex shrink-0 items-center justify-center font-mono leading-none font-bold tracking-normal select-none",
-        "bg-[color-mix(in_srgb,var(--monogram-accent)_16%,transparent)]",
-        "text-[color-mix(in_oklab,var(--monogram-accent)_66%,var(--color-foreground))]",
-        "shadow-[inset_0_0_0_1px_color-mix(in_srgb,var(--monogram-accent)_26%,transparent)]",
-        "dark:bg-[color-mix(in_srgb,var(--monogram-accent)_15%,transparent)]",
-        "dark:text-[color-mix(in_oklab,var(--monogram-accent)_84%,var(--color-foreground))]",
-        "dark:shadow-[inset_0_0_0_1px_color-mix(in_srgb,var(--monogram-accent)_24%,transparent)]",
-        sizeClass,
-        className,
-      )}
-    >
-      <span className="block leading-none [text-box-edge:cap_alphabetic] [text-box-trim:trim-both]">
-        {projectInitials(name)}
-      </span>
-    </span>
-  );
+    words.length >= 2
+      ? initials(words[0]!, 1) + initials(words[1]!, 1)
+      : initials(words[0] ?? "", 2) || "S"
+  ).toUpperCase();
 }
 
 /**

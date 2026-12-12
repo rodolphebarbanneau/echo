@@ -1,5 +1,6 @@
 import type {
   AuthEnvironmentScope,
+  ModelSelection,
   EnvironmentId,
   ProjectId,
   RunId,
@@ -7,6 +8,7 @@ import type {
 } from "@t3tools/contracts";
 import type { EffectPayload } from "@echo/contracts";
 import type {
+  GatewayDeletionProbe,
   GatewayDiffSnapshot,
   GatewayPullRequestState,
   GatewayShellDelta,
@@ -36,10 +38,19 @@ export interface EchoHost {
   readonly masterName?: string;
   /** Real T3 Code server version read from ServerEnvironment descriptor / package metadata. */
   readonly masterVersion?: string;
+  /** Includes workspaces registered before internal Projects used reserved IDs. */
+  readonly isInternalProject?: (projectId: ProjectId) => Promise<boolean>;
   readonly getMasterLoopbackToken: () => Promise<string>;
   readonly getSecret: (key: string) => Promise<string | null>;
   readonly setSecret: (key: string, value: string) => Promise<void>;
   readonly deleteSecret: (key: string) => Promise<void>;
+  /** Reconcile an existing internal Project and its conversations without creating a thread. */
+  readonly syncInternalThreadTitle?: (input: {
+    readonly workspacePath: string;
+    readonly previousWorkspacePath?: string;
+    readonly title: string;
+    readonly existingThreadId: ThreadId | null;
+  }) => Promise<void>;
   /** Registers or updates Echo's loopback MCP server entry for an orchestrator workspace in Master settings (I10). */
   readonly registerOrchestratorMcp: (input: {
     readonly workspacePath: string;
@@ -62,11 +73,16 @@ export interface EchoHost {
     },
   ) => Promise<boolean>;
   /** In-process shell snapshot reader for the Master T3 Code server (including pending runtime request details). */
-  readonly pollMasterShellDelta?: (cursor: number) => Promise<GatewayShellDelta>;
+  readonly pollMasterShellDelta?: (
+    cursor: number,
+    probe?: GatewayDeletionProbe,
+    onlyThreadId?: ThreadId,
+  ) => Promise<GatewayShellDelta>;
   /** In-process effect execution on Master via OrchestratorV2 / ThreadLaunchService / PullRequestService / GitWorkflowService. */
   readonly executeMasterEffect?: (
     effect: EffectPayload,
     t3CommandId: string,
+    workerModel?: ModelSelection | null,
   ) => Promise<{ readonly threadId?: ThreadId; readonly detail?: string }>;
   /** Ensures a T3 project + thread exist on Master for an Echo orchestrator workspace. */
   readonly ensureMasterOrchestratorThread?: (input: {
@@ -111,8 +127,5 @@ export interface EchoHost {
     pullRequestNumber: number,
   ) => Promise<GatewayPullRequestState | null>;
   /** In-process workspace file existence check for Master. */
-  readonly checkMasterFileExists?: (
-    projectId: ProjectId,
-    relativePath: string,
-  ) => Promise<boolean>;
+  readonly checkMasterFileExists?: (projectId: ProjectId, relativePath: string) => Promise<boolean>;
 }

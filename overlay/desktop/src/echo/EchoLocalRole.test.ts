@@ -1,7 +1,7 @@
-// @effect-diagnostics-next-line nodeBuiltinImport:off -- temp-dir unit test for local role persistence.
+// oxlint-disable-next-line effecttsgo/node-builtin-import -- temp-dir unit test for local role persistence.
 import * as NodeFs from "node:fs";
 import * as NodeOs from "node:os";
-// @effect-diagnostics-next-line nodeBuiltinImport:off -- temp-dir unit test.
+// oxlint-disable-next-line effecttsgo/node-builtin-import -- temp-dir unit test.
 import * as NodePath from "node:path";
 import { afterEach, describe, expect, it } from "vite-plus/test";
 import {

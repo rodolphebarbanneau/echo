@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vite-plus/test";
+import { EMPTY_WIDGET_CONFIG_DIGEST } from "@echo/contracts";
 import type {
   Action,
   ActionId,
@@ -9,8 +10,8 @@ import type {
   Device,
   DeviceGrant,
   DeviceId,
-  EchoProject,
-  EchoProjectId,
+  Space,
+  SpaceId,
   EchoSnapshot,
   EnvironmentId,
   FleetEnvironment,
@@ -23,8 +24,8 @@ import type {
   LearnedRuleId,
   ManagedThread,
   ProjectId,
-  ProjectMember,
-  ProjectPolicy,
+  SpaceProject,
+  SpacePolicy,
   ThreadId,
   ThreadLink,
   ThreadLinkId,
@@ -34,7 +35,7 @@ import type {
   WidgetSlug,
   WidgetSnapshot,
 } from "@echo/contracts";
-import { applySyncEvent, emptyEchoState } from "../sync/changeFeed.ts";
+import { applySyncEvent, emptyEchoState, managedThreadKey } from "../sync/changeFeed.ts";
 import {
   selectActionById,
   selectActionsForCheck,
@@ -61,29 +62,27 @@ import {
   selectGoalProgress,
   selectLeadGoal,
   selectLinksForThread,
-  selectProjectGoals,
+  selectSpaceGoals,
 } from "./goals.ts";
-import { selectProjectPolicy, selectProjectRules } from "./policy.ts";
+import { selectSpacePolicy, selectSpaceRules } from "./policy.ts";
 import {
-  selectActiveProjects,
-  selectEchoProjectForT3Project,
+  selectActiveSpaces,
+  selectSpaceForProject,
   selectManagedThread,
-  selectProjectMembers,
-} from "./projects.ts";
+  selectSpaceProjects,
+} from "./spaces.ts";
 import {
   selectAllWidgets,
   selectWidgetApproval,
   selectWidgetById,
+  selectWidgetDisplaySnapshot,
   selectWidgetSnapshot,
 } from "./widgets.ts";
-
-const EMPTY_CONFIG_DIGEST =
-  "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a";
 
 function makeBaseAction(overrides: Partial<Action>): Action {
   return {
     id: "act_1" as ActionId,
-    echoProjectId: "proj_a" as EchoProjectId,
+    spaceId: "proj_a" as SpaceId,
     checkId: null,
     environmentId: "env_master" as EnvironmentId,
     threadId: "thr_1" as ThreadId,
@@ -130,45 +129,60 @@ function makeBaseCheck(overrides: Partial<GoalCheck>): GoalCheck {
     proofBy: null,
     proofAt: null,
     lastVerifiedAt: null,
+    lastCommandResult: null,
     ...overrides,
   };
 }
 
 function buildFullSnapshot(): EchoSnapshot {
-  const projA: EchoProject = {
-    id: "proj_a" as EchoProjectId,
+  const projA: Space = {
+    id: "proj_a" as SpaceId,
     name: "Bravo",
     color: "#6366f1",
     status: "active",
+    description: "",
+    pinned: false,
+    position: 0,
+    icon: null,
+    updatedAt: "2026-01-01T00:00:00.000Z" as IsoDateTime,
     orchestratorThreadId: "thr_orch_a" as ThreadId,
     createdAt: "2026-01-01T00:00:00.000Z" as IsoDateTime,
   };
-  const projB: EchoProject = {
-    id: "proj_b" as EchoProjectId,
+  const projB: Space = {
+    id: "proj_b" as SpaceId,
     name: "Alpha",
     color: "#10b981",
     status: "active",
+    description: "",
+    pinned: false,
+    position: 0,
+    icon: null,
+    updatedAt: "2026-01-02T00:00:00.000Z" as IsoDateTime,
     orchestratorThreadId: null,
     createdAt: "2026-01-02T00:00:00.000Z" as IsoDateTime,
   };
-  const projArchived: EchoProject = {
-    id: "proj_arch" as EchoProjectId,
+  const projArchived: Space = {
+    id: "proj_arch" as SpaceId,
     name: "Archived",
     color: "#94a3b8",
     status: "archived",
+    description: "",
+    pinned: false,
+    position: 0,
+    icon: null,
+    updatedAt: "2026-01-03T00:00:00.000Z" as IsoDateTime,
     orchestratorThreadId: null,
     createdAt: "2026-01-03T00:00:00.000Z" as IsoDateTime,
   };
 
-  const member: ProjectMember = {
-    echoProjectId: projA.id,
-    environmentId: "env_master" as EnvironmentId,
-    t3ProjectId: "t3proj_1" as ProjectId,
+  const member: SpaceProject = {
+    spaceId: projA.id,
+    project: { environmentId: "env_master" as EnvironmentId, projectId: "t3proj_1" as ProjectId },
     addedAt: "2026-01-01T00:00:00.000Z" as IsoDateTime,
   };
 
-  const policy: ProjectPolicy = {
-    echoProjectId: projA.id,
+  const policy: SpacePolicy = {
+    spaceId: projA.id,
     handleSmallThings: true,
     reviewEnabled: true,
     reviewMaxRounds: 3,
@@ -176,6 +190,7 @@ function buildFullSnapshot(): EchoSnapshot {
     landingBranches: [],
     protectedBranches: ["main"],
     threadRuntimeMode: "auto",
+    workerModelSelection: null,
     machines: [],
     orchestratorProfile: { provider: "anthropic", model: "claude" },
     budgets: {
@@ -190,7 +205,7 @@ function buildFullSnapshot(): EchoSnapshot {
   const rules: Array<LearnedRule> = [
     {
       id: "rule_1" as LearnedRuleId,
-      echoProjectId: projA.id,
+      spaceId: projA.id,
       text: "Always run unit tests",
       enabled: true,
       sourceActionId: null,
@@ -198,7 +213,7 @@ function buildFullSnapshot(): EchoSnapshot {
     },
     {
       id: "rule_2" as LearnedRuleId,
-      echoProjectId: projA.id,
+      spaceId: projA.id,
       text: "Prefer small diffs",
       enabled: false,
       sourceActionId: null,
@@ -209,7 +224,7 @@ function buildFullSnapshot(): EchoSnapshot {
   const goals: Array<Goal> = [
     {
       id: "goal_standing" as GoalId,
-      echoProjectId: projA.id,
+      spaceId: projA.id,
       title: "Keep CI green",
       dueAt: null,
       closeMode: "standing",
@@ -221,7 +236,7 @@ function buildFullSnapshot(): EchoSnapshot {
     },
     {
       id: "goal_1" as GoalId,
-      echoProjectId: projA.id,
+      spaceId: projA.id,
       title: "Ship v1",
       dueAt: null,
       closeMode: "all_checks",
@@ -234,8 +249,18 @@ function buildFullSnapshot(): EchoSnapshot {
   ];
 
   const checks: Array<GoalCheck> = [
-    makeBaseCheck({ id: "chk_1" as GoalCheckId, goalId: "goal_1" as GoalId, position: 0, met: true }),
-    makeBaseCheck({ id: "chk_2" as GoalCheckId, goalId: "goal_1" as GoalId, position: 1, met: false }),
+    makeBaseCheck({
+      id: "chk_1" as GoalCheckId,
+      goalId: "goal_1" as GoalId,
+      position: 0,
+      met: true,
+    }),
+    makeBaseCheck({
+      id: "chk_2" as GoalCheckId,
+      goalId: "goal_1" as GoalId,
+      position: 1,
+      met: false,
+    }),
     makeBaseCheck({
       id: "chk_prop" as GoalCheckId,
       goalId: "goal_1" as GoalId,
@@ -311,7 +336,7 @@ function buildFullSnapshot(): EchoSnapshot {
     }),
     makeBaseAction({
       id: "act_other_proj" as ActionId,
-      echoProjectId: projB.id,
+      spaceId: projB.id,
       rank: 0,
     }),
     makeBaseAction({
@@ -417,7 +442,7 @@ function buildFullSnapshot(): EchoSnapshot {
     {
       environmentId: "env_master" as EnvironmentId,
       threadId: "thr_working" as ThreadId,
-      echoProjectId: projA.id,
+      spaceId: projA.id,
       launchedByEcho: true,
       managed: true,
       purpose: "work",
@@ -428,24 +453,24 @@ function buildFullSnapshot(): EchoSnapshot {
 
   const boards: Array<Board> = [
     {
-      id: "brd_home_2" as BoardId,
-      echoProjectId: null,
+      id: "brd_root_2" as BoardId,
+      spaceId: null,
       slug: "ops" as Board["slug"],
       title: "Ops",
       position: 1,
     },
     {
-      id: "brd_home_1" as BoardId,
-      echoProjectId: null,
+      id: "brd_root_1" as BoardId,
+      spaceId: null,
       slug: "board" as Board["slug"],
-      title: "Home",
+      title: "Root",
       position: 0,
     },
     {
       id: "brd_proj_a" as BoardId,
-      echoProjectId: projA.id,
+      spaceId: projA.id,
       slug: "board" as Board["slug"],
-      title: "Project Board",
+      title: "Space Board",
       position: 0,
     },
   ];
@@ -453,30 +478,33 @@ function buildFullSnapshot(): EchoSnapshot {
   const boardWidgets: Array<BoardWidget> = [
     {
       id: "bw_2" as BoardWidgetId,
-      boardId: "brd_home_1" as BoardId,
+      boardId: "brd_root_1" as BoardId,
       widgetId: "wdg_b" as WidgetId,
       size: "l",
       position: 1,
       hidden: false,
       config: {},
+      configDigest: EMPTY_WIDGET_CONFIG_DIGEST,
     },
     {
       id: "bw_1" as BoardWidgetId,
-      boardId: "brd_home_1" as BoardId,
+      boardId: "brd_root_1" as BoardId,
       widgetId: "wdg_a" as WidgetId,
       size: "s",
       position: 0,
       hidden: false,
       config: {},
+      configDigest: EMPTY_WIDGET_CONFIG_DIGEST,
     },
     {
       id: "bw_hidden" as BoardWidgetId,
-      boardId: "brd_home_1" as BoardId,
+      boardId: "brd_root_1" as BoardId,
       widgetId: "wdg_b" as WidgetId,
       size: "xl",
       position: 2,
       hidden: true,
       config: {},
+      configDigest: EMPTY_WIDGET_CONFIG_DIGEST,
     },
   ];
 
@@ -530,7 +558,7 @@ function buildFullSnapshot(): EchoSnapshot {
     {
       widgetId: "wdg_a" as WidgetId,
       size: "l",
-      configDigest: EMPTY_CONFIG_DIGEST,
+      configDigest: EMPTY_WIDGET_CONFIG_DIGEST,
       tree: { type: "empty", message: "default empty config snapshot" },
       data: { kind: "empty-cfg" },
       error: null,
@@ -561,8 +589,8 @@ function buildFullSnapshot(): EchoSnapshot {
 
   return {
     revision: 10,
-    homeOrchestratorThreadId: "thr_home_initial" as ThreadId,
-    projects: [projA, projB, projArchived],
+    rootOrchestratorThreadId: "thr_root_initial" as ThreadId,
+    spaces: [projA, projB, projArchived],
     members: [member],
     policies: [policy],
     rules,
@@ -575,6 +603,7 @@ function buildFullSnapshot(): EchoSnapshot {
     environments,
     devices,
     deviceGrants,
+    threadAssignments: [],
     managedThreads,
     boards,
     boardWidgets,
@@ -585,27 +614,44 @@ function buildFullSnapshot(): EchoSnapshot {
   };
 }
 
-describe("@echo/client-runtime state selectors & homeOrchestratorThreadId sync", () => {
-  it("hydrates and updates homeOrchestratorThreadId via snapshot and delta", () => {
+describe("@echo/client-runtime state selectors & rootOrchestratorThreadId sync", () => {
+  it("hydrates and updates rootOrchestratorThreadId via snapshot and delta", () => {
     let state = emptyEchoState();
-    expect(state.homeOrchestratorThreadId).toBeNull();
+    expect(state.rootOrchestratorThreadId).toBeNull();
 
     state = applySyncEvent(state, { type: "snapshot", snapshot: buildFullSnapshot() });
-    expect(state.homeOrchestratorThreadId).toBe("thr_home_initial");
+    expect(state.rootOrchestratorThreadId).toBe("thr_root_initial");
 
     state = applySyncEvent(state, {
       type: "delta",
       revision: 11,
-      changes: [{ kind: "home_orchestrator_thread", threadId: "thr_home_updated" as ThreadId }],
+      changes: [{ kind: "root_orchestrator_thread", threadId: "thr_root_updated" as ThreadId }],
     });
-    expect(state.homeOrchestratorThreadId).toBe("thr_home_updated");
+    expect(state.rootOrchestratorThreadId).toBe("thr_root_updated");
 
     state = applySyncEvent(state, {
       type: "delta",
       revision: 12,
-      changes: [{ kind: "home_orchestrator_thread", threadId: null }],
+      changes: [{ kind: "root_orchestrator_thread", threadId: null }],
     });
-    expect(state.homeOrchestratorThreadId).toBeNull();
+    expect(state.rootOrchestratorThreadId).toBeNull();
+  });
+
+  it("requires an explicit Space when more than one contains a Project", () => {
+    const snapshot = buildFullSnapshot();
+    const [linked, other] = snapshot.spaces;
+    const member = snapshot.members[0]!;
+    const state = applySyncEvent(emptyEchoState(), {
+      type: "snapshot",
+      snapshot: {
+        ...snapshot,
+        members: [member, { ...member, spaceId: other!.id }],
+      },
+    });
+    const { environmentId, projectId } = member.project;
+    expect(selectSpaceForProject(state, environmentId, projectId)).toBeNull();
+    expect(selectSpaceForProject(state, environmentId, projectId, linked!.id)).toBe(linked);
+    expect(selectSpaceForProject(state, environmentId, projectId, other!.id)).toBe(other);
   });
 
   it("selects actions cleanly across open, snoozed, handled-for-you, resolved, and adjacent navigation", () => {
@@ -617,7 +663,7 @@ describe("@echo/client-runtime state selectors & homeOrchestratorThreadId sync",
     const allOpen = selectOpenActions(state);
     expect(allOpen.map((a) => a.id)).toEqual(["act_other_proj", "act_open_1", "act_open_2"]);
 
-    const projAOpen = selectOpenActions(state, "proj_a" as EchoProjectId);
+    const projAOpen = selectOpenActions(state, "proj_a" as SpaceId);
     expect(projAOpen.map((a) => a.id)).toEqual(["act_open_1", "act_open_2"]);
 
     expect(selectSnoozedActions(state).map((a) => a.id)).toEqual(["act_snoozed"]);
@@ -627,18 +673,18 @@ describe("@echo/client-runtime state selectors & homeOrchestratorThreadId sync",
       "act_echo_handled",
     ]);
     expect(selectActionById(state, "act_open_1" as ActionId)?.kind).toBe("failed");
-    expect(selectAdjacentActionId(state, "act_open_1" as ActionId, 1, "proj_a" as EchoProjectId)).toBe(
+    expect(selectAdjacentActionId(state, "act_open_1" as ActionId, 1, "proj_a" as SpaceId)).toBe(
       "act_open_2",
     );
-    expect(selectAdjacentActionId(state, "act_open_1" as ActionId, -1, "proj_a" as EchoProjectId)).toBe(
+    expect(selectAdjacentActionId(state, "act_open_1" as ActionId, -1, "proj_a" as SpaceId)).toBe(
       "act_open_2",
     );
 
-    expect(selectPastActions(state, "proj_a" as EchoProjectId).map((a) => a.id)).toEqual([
+    expect(selectPastActions(state, "proj_a" as SpaceId).map((a) => a.id)).toEqual([
       "act_user_resolved",
       "act_echo_handled",
     ]);
-    expect(selectAllScopedActions(state, "proj_a" as EchoProjectId).map((a) => a.id)).toEqual([
+    expect(selectAllScopedActions(state, "proj_a" as SpaceId).map((a) => a.id)).toEqual([
       "act_open_1",
       "act_open_2",
       "act_snoozed",
@@ -658,10 +704,10 @@ describe("@echo/client-runtime state selectors & homeOrchestratorThreadId sync",
       type: "snapshot",
       snapshot: buildFullSnapshot(),
     });
-    const projA = "proj_a" as EchoProjectId;
+    const projA = "proj_a" as SpaceId;
     const goal1 = "goal_1" as GoalId;
 
-    expect(selectProjectGoals(state, projA).map((g) => g.id)).toEqual(["goal_standing", "goal_1"]);
+    expect(selectSpaceGoals(state, projA).map((g) => g.id)).toEqual(["goal_standing", "goal_1"]);
     // Lead goal prefers active non-standing goal
     expect(selectLeadGoal(state, projA)?.id).toBe("goal_1");
 
@@ -692,55 +738,70 @@ describe("@echo/client-runtime state selectors & homeOrchestratorThreadId sync",
     ).toEqual(["chk_work"]);
 
     const threadStatuses = new Map<string, "working" | "waiting" | "failed" | "done" | "idle">([
-      ["env_master:thr_working", "working"],
-      ["env_master:thr_done", "done"],
+      [managedThreadKey("env_master", "thr_working"), "working"],
+      [managedThreadKey("env_master", "thr_done"), "done"],
     ]);
 
-    expect(deriveCheckActivity(state, state.checks.get("chk_1" as GoalCheckId)!, threadStatuses)).toBe("met");
-    expect(deriveCheckActivity(state, state.checks.get("chk_fail" as GoalCheckId)!, threadStatuses)).toBe("stopped");
-    expect(deriveCheckActivity(state, state.checks.get("chk_2" as GoalCheckId)!, threadStatuses)).toBe("waiting_you");
-    expect(deriveCheckActivity(state, state.checks.get("chk_work" as GoalCheckId)!, threadStatuses)).toBe("working");
-    expect(deriveCheckActivity(state, state.checks.get("chk_done" as GoalCheckId)!, threadStatuses)).toBe("finished_unproven");
-    expect(deriveCheckActivity(state, state.checks.get("chk_prop" as GoalCheckId)!, threadStatuses)).toBe("open");
+    expect(
+      deriveCheckActivity(state, state.checks.get("chk_1" as GoalCheckId)!, threadStatuses),
+    ).toBe("met");
+    expect(
+      deriveCheckActivity(state, state.checks.get("chk_fail" as GoalCheckId)!, threadStatuses),
+    ).toBe("stopped");
+    expect(
+      deriveCheckActivity(state, state.checks.get("chk_2" as GoalCheckId)!, threadStatuses),
+    ).toBe("waiting_you");
+    expect(
+      deriveCheckActivity(state, state.checks.get("chk_work" as GoalCheckId)!, threadStatuses),
+    ).toBe("working");
+    expect(
+      deriveCheckActivity(state, state.checks.get("chk_done" as GoalCheckId)!, threadStatuses),
+    ).toBe("finished_unproven");
+    expect(
+      deriveCheckActivity(state, state.checks.get("chk_prop" as GoalCheckId)!, threadStatuses),
+    ).toBe("open");
 
     // Linked thread in "waiting" status maps cleanly to "waiting_you"
     const waitingStatuses = new Map<string, "working" | "waiting" | "failed" | "done" | "idle">([
-      ["env_master:thr_working", "waiting"],
+      [managedThreadKey("env_master", "thr_working"), "waiting"],
     ]);
-    expect(deriveCheckActivity(state, state.checks.get("chk_work" as GoalCheckId)!, waitingStatuses)).toBe(
-      "waiting_you",
-    );
+    expect(
+      deriveCheckActivity(state, state.checks.get("chk_work" as GoalCheckId)!, waitingStatuses),
+    ).toBe("waiting_you");
   });
 
-  it("selects projects, policies, rules, boards, widgets (including snapshot fallback), and fleet", () => {
+  it("selects spaces, policies, rules, boards, widgets (including snapshot fallback), and fleet", () => {
     const state = applySyncEvent(emptyEchoState(), {
       type: "snapshot",
       snapshot: buildFullSnapshot(),
     });
-    const projA = "proj_a" as EchoProjectId;
+    const projA = "proj_a" as SpaceId;
 
     // Projects
-    expect(selectActiveProjects(state).map((p) => p.name)).toEqual(["Alpha", "Bravo"]);
-    expect(selectProjectMembers(state, projA).length).toBe(1);
+    expect(selectActiveSpaces(state).map((p) => p.name)).toEqual(["Alpha", "Bravo"]);
+    expect(selectSpaceProjects(state, projA).length).toBe(1);
     expect(
-      selectEchoProjectForT3Project(state, "env_master" as EnvironmentId, "t3proj_1" as ProjectId)?.id,
+      selectSpaceForProject(state, "env_master" as EnvironmentId, "t3proj_1" as ProjectId)?.id,
     ).toBe(projA);
     expect(
       selectManagedThread(state, "env_master" as EnvironmentId, "thr_working" as ThreadId)?.managed,
     ).toBe(true);
 
     // Policy & rules
-    expect(selectProjectPolicy(state, projA)?.landingMode).toBe("ask");
-    expect(selectProjectRules(state, projA).map((r) => r.id)).toEqual(["rule_2", "rule_1"]);
+    expect(selectSpacePolicy(state, projA)?.landingMode).toBe("ask");
+    expect(selectSpaceRules(state, projA).map((r) => r.id)).toEqual(["rule_2", "rule_1"]);
 
     // Boards & board widgets
-    expect(selectBoardsForScope(state, null).map((b) => b.id)).toEqual(["brd_home_1", "brd_home_2"]);
+    expect(selectBoardsForScope(state, null).map((b) => b.id)).toEqual([
+      "brd_root_1",
+      "brd_root_2",
+    ]);
     expect(selectBoardsForScope(state, projA).map((b) => b.id)).toEqual(["brd_proj_a"]);
-    expect(selectBoardWidgets(state, "brd_home_1" as BoardId).map((bw) => bw.id)).toEqual([
+    expect(selectBoardWidgets(state, "brd_root_1" as BoardId).map((bw) => bw.id)).toEqual([
       "bw_1",
       "bw_2",
     ]);
-    expect(selectBoardWidgets(state, "brd_home_1" as BoardId, true).map((bw) => bw.id)).toEqual([
+    expect(selectBoardWidgets(state, "brd_root_1" as BoardId, true).map((bw) => bw.id)).toEqual([
       "bw_1",
       "bw_2",
       "bw_hidden",
@@ -759,16 +820,19 @@ describe("@echo/client-runtime state selectors & homeOrchestratorThreadId sync",
     expect(selectWidgetSnapshot(state, "wdg_a" as WidgetId, "l")?.data).toEqual({
       kind: "empty-cfg",
     });
-    // 3) Unknown digest -> falls back cleanly to default empty `{}` snapshot
-    expect(selectWidgetSnapshot(state, "wdg_a" as WidgetId, "l", "missing_digest")?.data).toEqual({
+    // Neither Studio nor another placement may display a different configuration.
+    expect(selectWidgetSnapshot(state, "wdg_a" as WidgetId, "l", "missing_digest")).toBeNull();
+    expect(selectWidgetSnapshot(state, "wdg_b" as WidgetId, "s")).toBeNull();
+    expect(selectWidgetDisplaySnapshot(state, "wdg_b" as WidgetId, "s")).toBeNull();
+    expect(selectWidgetDisplaySnapshot(state, "wdg_a" as WidgetId, "xl", "missing")).toBeNull();
+    // A temporary size fallback must also respect the placement's configuration.
+    expect(selectWidgetSnapshot(state, "wdg_a" as WidgetId, "xl", "custom_digest_abc")).toBeNull();
+    expect(selectWidgetDisplaySnapshot(state, "wdg_a" as WidgetId, "xl")?.data).toEqual({
       kind: "empty-cfg",
     });
-    // 4) Widget with only a custom digest -> falls back to matching (widgetId, size)
-    expect(selectWidgetSnapshot(state, "wdg_b" as WidgetId, "s")?.configDigest).toBe(
-      "only_custom_digest",
-    );
-    // 5) Missing size -> null
-    expect(selectWidgetSnapshot(state, "wdg_b" as WidgetId, "xl")).toBeNull();
+    expect(
+      selectWidgetDisplaySnapshot(state, "wdg_a" as WidgetId, "xl", "custom_digest_abc")?.data,
+    ).toEqual({ kind: "custom-cfg" });
 
     // Fleet
     expect(selectFleetEnvironments(state).map((e) => e.environmentId)).toEqual([
@@ -777,8 +841,8 @@ describe("@echo/client-runtime state selectors & homeOrchestratorThreadId sync",
     ]);
     expect(selectWorkerEnvironments(state).map((e) => e.environmentId)).toEqual(["env_worker_b"]);
     expect(selectActiveDevices(state).map((d) => d.id)).toEqual(["dev_active"]);
-    expect(selectDeviceGrants(state, "dev_active" as DeviceId).map((g) => g.workerSessionId)).toEqual([
-      "ws_1",
-    ]);
+    expect(
+      selectDeviceGrants(state, "dev_active" as DeviceId).map((g) => g.workerSessionId),
+    ).toEqual(["ws_1"]);
   });
 });

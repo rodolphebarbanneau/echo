@@ -1,8 +1,8 @@
 import type {
   Action,
   ActionId,
-  EchoProject,
-  EchoProjectId,
+  Space,
+  SpaceId,
   Goal,
   GoalCheck,
   GoalCheckId,
@@ -18,12 +18,11 @@ import {
   actionKindToTone,
   checkActivityToRingTone,
   obVivid,
-  resolveOrbitProjectColor,
+  resolveOrbitSpaceColor,
 } from "./orbitColors";
 import {
   CLUSTER_PAGE_SIZE,
   OB_BACK,
-  OB_BEADS,
   OB_BIG,
   OB_DIM,
   OB_GRID,
@@ -34,16 +33,17 @@ import {
   buildRingSegmentArcs,
   computeActionCornerGeometry,
   computeActionFanPlacements,
-  computeHomeCenter,
-  computeHomeGoalRings,
+  computeRootCenter,
+  computeRootGoalRings,
   computeOrbitLayout,
   computeOrbitMetrics,
-  computeProjectDiscSize,
-  computeProjectViewGeometry,
+  computeSpaceDiscSize,
+  computeSpaceViewGeometry,
   describeArcPath,
   evaluateCarryDrop,
   findNearestPlacedMember,
   findSpatialNeighbor,
+  rootLayoutOrder,
   obAt,
   obPx,
   obRide,
@@ -52,29 +52,28 @@ import {
 } from "./orbitEngine";
 import { buildMergedRingSegments } from "./orbitSelectors";
 import {
-  ORBIT_IDLE_UNIT_ID,
-  ORBIT_LOOSE_PROJECT_ID,
+  ORBIT_LOOSE_SPACE_ID,
   type OrbitActionModel,
   type OrbitCheckModel,
   type OrbitCluster,
   type OrbitGoalModel,
   type OrbitPlace,
   type OrbitPlacedUnit,
-  type OrbitProjectModel,
-  type OrbitProjectNodeId,
+  type OrbitSpaceModel,
+  type OrbitSpaceNodeId,
   type OrbitRect,
   type OrbitWorldModel,
 } from "./orbitTypes";
 
 function makeAction(
   id: string,
-  projectNodeId: OrbitProjectNodeId,
+  spaceNodeId: OrbitSpaceNodeId,
   overrides: Partial<OrbitActionModel> = {},
 ): OrbitActionModel {
   const kind = overrides.kind ?? "approval";
   const rawAction: Action = {
     id: id as ActionId,
-    echoProjectId: projectNodeId === ORBIT_LOOSE_PROJECT_ID ? null : (projectNodeId as EchoProjectId),
+    spaceId: spaceNodeId === ORBIT_LOOSE_SPACE_ID ? null : (spaceNodeId as SpaceId),
     checkId: overrides.checkId ?? null,
     environmentId: null,
     threadId: null,
@@ -102,8 +101,8 @@ function makeAction(
   return {
     id: id as ActionId,
     action: rawAction,
-    echoProjectId: rawAction.echoProjectId,
-    projectNodeId,
+    spaceId: rawAction.spaceId,
+    spaceNodeId,
     checkId: overrides.checkId ?? null,
     goalId: overrides.goalId ?? null,
     kind,
@@ -120,13 +119,13 @@ function makeAction(
 
 function makeGoal(
   id: string,
-  projectId: EchoProjectId,
+  spaceId: SpaceId,
   checkTones: ReadonlyArray<OrbitCheckModel["tone"]>,
   status: Goal["status"] = "active",
 ): OrbitGoalModel {
   const rawGoal: Goal = {
     id: id as GoalId,
-    echoProjectId: projectId,
+    spaceId,
     title: `Goal ${id}`,
     dueAt: null,
     closeMode: "all_checks",
@@ -165,6 +164,7 @@ function makeGoal(
       proofBy: null,
       proofAt: null,
       lastVerifiedAt: null,
+      lastCommandResult: null,
     };
     return {
       id: rawCheck.id,
@@ -183,7 +183,7 @@ function makeGoal(
   return {
     id: rawGoal.id,
     goal: rawGoal,
-    echoProjectId: projectId,
+    spaceId,
     title: rawGoal.title,
     status,
     dueAt: null,
@@ -200,35 +200,38 @@ function makeGoal(
   };
 }
 
-function makeProjectNode(
-  id: OrbitProjectNodeId,
+function makeSpaceNode(
+  id: OrbitSpaceNodeId,
   name: string,
   options: {
     readonly actions?: ReadonlyArray<OrbitActionModel>;
     readonly goals?: ReadonlyArray<OrbitGoalModel>;
     readonly workingCount?: number;
-    readonly isIdle?: boolean;
   } = {},
-): OrbitProjectModel {
-  const isLoose = id === ORBIT_LOOSE_PROJECT_ID;
+): OrbitSpaceModel {
+  const isLoose = id === ORBIT_LOOSE_SPACE_ID;
   const openActions = options.actions ?? [];
   const goals = options.goals ?? [];
   const workingCount = options.workingCount ?? 0;
-  const isIdle = options.isIdle ?? (openActions.length === 0 && workingCount === 0);
-  const echoProject: EchoProject | null = isLoose
+  const record: Space | null = isLoose
     ? null
     : {
-        id: id as EchoProjectId,
+        id: id as SpaceId,
         name,
         color: "#3d7bff",
         status: "active",
         orchestratorThreadId: null,
+        description: "",
+        icon: null,
+        pinned: false,
+        position: 0,
+        updatedAt: "2026-01-01T00:00:00.000Z" as IsoDateTime,
         createdAt: "2026-01-01T00:00:00.000Z" as IsoDateTime,
       };
   return {
     id,
     isLoose,
-    echoProject,
+    record,
     name,
     initials: name.slice(0, 2).toUpperCase(),
     color: isLoose ? "#71717a" : "#3d7bff",
@@ -238,9 +241,7 @@ function makeProjectNode(
         ? `${openActions.length} waiting`
         : workingCount > 0
           ? `${workingCount} working`
-          : isIdle
-            ? "Idle"
-            : "Nothing waiting",
+          : "Nothing waiting",
     openActions,
     snoozedActions: [],
     pastActions: [],
@@ -251,8 +252,6 @@ function makeProjectNode(
     failedCount: 0,
     waitingCount: 0,
     idleThreadCount: 0,
-    isActive: !isIdle,
-    isIdle,
     minUrgency: openActions.length > 0 ? Math.min(...openActions.map((a) => a.urgency)) : Infinity,
     latestActivityAt: "2026-01-01T00:00:00.000Z",
     createdAt: "2026-01-01T00:00:00.000Z",
@@ -260,30 +259,24 @@ function makeProjectNode(
 }
 
 function makeWorld(
-  projects: ReadonlyArray<OrbitProjectModel>,
+  spaces: ReadonlyArray<OrbitSpaceModel>,
   clusters: ReadonlyArray<OrbitCluster> = [],
 ): OrbitWorldModel {
-  const projectsById = new Map<OrbitProjectNodeId, OrbitProjectModel>(
-    projects.map((p) => [p.id, p]),
-  );
-  const activeProjects = projects.filter((p) => p.isActive);
-  const idleProjects = projects.filter((p) => p.isIdle);
-  const openActions = projects.flatMap((p) => p.openActions);
-  const looseProject = projects.find((p) => p.isLoose) ?? null;
+  const spacesById = new Map<OrbitSpaceNodeId, OrbitSpaceModel>(spaces.map((p) => [p.id, p]));
+  const openActions = spaces.flatMap((p) => p.openActions);
+  const looseSpace = spaces.find((p) => p.isLoose) ?? null;
   return {
-    projects,
-    projectsById,
-    activeProjects,
-    idleProjects,
-    looseProject,
+    spaces,
+    spacesById,
+    looseSpace,
     clusters,
     openActions,
     snoozedActions: [],
     pastActions: [],
-    totalWorkingThreads: projects.reduce((acc, p) => acc + p.workingCount, 0),
+    totalWorkingThreads: spaces.reduce((acc, p) => acc + p.workingCount, 0),
     totalOpenActions: openActions.length,
     totalSnoozedActions: 0,
-    isEmptyHome: projects.length === 0,
+    isEmptyRoot: spaces.length === 0,
     masterEnvName: "MacBook",
     headline: "Test headline",
     headlineSub: null,
@@ -361,10 +354,10 @@ describe("orbitColors", () => {
     // Caching returns exact same string
     expect(obVivid(muted)).toBe(vivid);
 
-    // Grey project gets deterministic vivid OB_HUES color; loose stays neutral
-    const greyProjColor = resolveOrbitProjectColor("proj_grey", "Grey", "#9ca3af", false);
+    // Grey space gets deterministic vivid OB_HUES color; loose stays neutral
+    const greyProjColor = resolveOrbitSpaceColor("proj_grey", "Grey", "#9ca3af", false);
     expect(greyProjColor).not.toBe("#9ca3af");
-    expect(resolveOrbitProjectColor(ORBIT_LOOSE_PROJECT_ID, "No project", "#71717a", true)).toBe(
+    expect(resolveOrbitSpaceColor(ORBIT_LOOSE_SPACE_ID, "No space", "#71717a", true)).toBe(
       "#71717a",
     );
   });
@@ -375,7 +368,7 @@ describe("orbitEngine coordinates & grid", () => {
     const landscape = computeOrbitMetrics(1440, 900);
     expect(landscape.turn).toBe(false);
     expect(landscape.small).toBe(false);
-    const frameL = { c: computeHomeCenter(landscape), z: 1.12 };
+    const frameL = { c: computeRootCenter(landscape), z: 1.12 };
     const worldPt = { x: -29.5, y: 14.2 };
     const pxL = obPx(worldPt, frameL, landscape);
     const backL = obAt(pxL, frameL, landscape);
@@ -385,7 +378,7 @@ describe("orbitEngine coordinates & grid", () => {
     const portrait = computeOrbitMetrics(390, 844);
     expect(portrait.turn).toBe(true);
     expect(portrait.small).toBe(true);
-    const frameP = { c: computeHomeCenter(portrait), z: 1 };
+    const frameP = { c: computeRootCenter(portrait), z: 1 };
     const pxP = obPx(worldPt, frameP, portrait);
     // Left on wide page (x < 0) sits above center on portrait (screenY < c[1])
     expect(pxP[1]).toBeLessThan(frameP.c[1]);
@@ -413,35 +406,35 @@ describe("orbitEngine coordinates & grid", () => {
 
 describe("orbitEngine layouts & invariants", () => {
   const sampleWorld = (() => {
-    const p1 = makeProjectNode("p1" as EchoProjectId, "Loftline", {
-      actions: [makeAction("a1", "p1" as EchoProjectId, { urgency: 1001 })],
-      goals: [makeGoal("g1", "p1" as EchoProjectId, ["ok", "run", "you"])],
+    const p1 = makeSpaceNode("p1" as SpaceId, "Loftline", {
+      actions: [makeAction("a1", "p1" as SpaceId, { urgency: 1001 })],
+      goals: [makeGoal("g1", "p1" as SpaceId, ["ok", "run", "you"])],
       workingCount: 2,
     });
-    const p2 = makeProjectNode("p2" as EchoProjectId, "Banter", {
+    const p2 = makeSpaceNode("p2" as SpaceId, "Banter", {
       actions: [
-        makeAction("a2", "p2" as EchoProjectId, { urgency: 1002 }),
-        makeAction("a3", "p2" as EchoProjectId, { urgency: 2001, kind: "input" }),
+        makeAction("a2", "p2" as SpaceId, { urgency: 1002 }),
+        makeAction("a3", "p2" as SpaceId, { urgency: 2001, kind: "input" }),
       ],
-      goals: [makeGoal("g2", "p2" as EchoProjectId, ["ok", "you", "wait"])],
+      goals: [makeGoal("g2", "p2" as SpaceId, ["ok", "you", "wait"])],
     });
-    const p3 = makeProjectNode("p3" as EchoProjectId, "Accounting", {
-      actions: [makeAction("a4", "p3" as EchoProjectId, { urgency: 5, kind: "failed" })],
+    const p3 = makeSpaceNode("p3" as SpaceId, "Accounting", {
+      actions: [makeAction("a4", "p3" as SpaceId, { urgency: 5, kind: "failed" })],
     });
-    const p4 = makeProjectNode("p4" as EchoProjectId, "Trip", {
+    const p4 = makeSpaceNode("p4" as SpaceId, "Trip", {
       workingCount: 1,
     });
-    const loose = makeProjectNode(ORBIT_LOOSE_PROJECT_ID, "No project", {
+    const loose = makeSpaceNode(ORBIT_LOOSE_SPACE_ID, "No space", {
       workingCount: 1,
     });
-    const idle1 = makeProjectNode("idle1" as EchoProjectId, "Archive A", { isIdle: true });
-    const idle2 = makeProjectNode("idle2" as EchoProjectId, "Archive B", { isIdle: true });
+    const quiet1 = makeSpaceNode("quiet1" as SpaceId, "Archive A");
+    const quiet2 = makeSpaceNode("quiet2" as SpaceId, "Archive B");
     const cluster: OrbitCluster = {
       id: "g-apps",
       name: "Apps",
-      projects: ["p1" as EchoProjectId, "p2" as EchoProjectId],
+      spaces: ["p1" as SpaceId, "p2" as SpaceId],
     };
-    return makeWorld([p1, p2, p3, p4, loose, idle1, idle2], [cluster]);
+    return makeWorld([p1, p2, p3, p4, loose, quiet1, quiet2], [cluster]);
   })();
 
   it.each([
@@ -454,12 +447,12 @@ describe("orbitEngine layouts & invariants", () => {
       const laid = computeOrbitLayout({
         world: sampleWorld,
         metrics,
-        level: "home",
+        level: "root",
         layoutMode: mode,
         places: {},
         order: [],
         focusedUnitId: null,
-        focusedProjectId: null,
+        focusedSpaceId: null,
       });
 
       expect(laid.units.length).toBeGreaterThan(0);
@@ -470,7 +463,6 @@ describe("orbitEngine layouts & invariants", () => {
       }
       if (mode === "needs" && w === 1440) {
         for (const unit of laid.units) {
-          if (unit.kind === "idle") continue;
           expect(ORBITS.some((r) => Math.abs(r - unit.orbitRadius) < 0.05)).toBe(true);
         }
       }
@@ -482,23 +474,23 @@ describe("orbitEngine layouts & invariants", () => {
 
     for (const count of [2, 3, 4, 5, 10]) {
       const members = Array.from({ length: count }, (_, idx) =>
-        makeProjectNode(`c_${idx}` as EchoProjectId, `Client ${idx}`, { workingCount: 1 }),
+        makeSpaceNode(`c_${idx}` as SpaceId, `Client ${idx}`, { workingCount: 1 }),
       );
       const cluster: OrbitCluster = {
         id: "g-clients",
         name: "Clients",
-        projects: members.map((m) => m.id as EchoProjectId),
+        spaces: members.map((m) => m.id as SpaceId),
       };
       const world = makeWorld(members, [cluster]);
       const laid = computeOrbitLayout({
         world,
         metrics,
-        level: "home",
+        level: "root",
         layoutMode: "",
         places: {},
         order: [],
         focusedUnitId: null,
-        focusedProjectId: null,
+        focusedSpaceId: null,
       });
 
       const unit = laid.units.find((u) => u.id === "g-clients")!;
@@ -522,57 +514,86 @@ describe("orbitEngine layouts & invariants", () => {
 
     // Focusing an overflow member promotes it into the 3 visible slots
     const tenMembers = Array.from({ length: 10 }, (_, idx) =>
-      makeProjectNode(`m_${idx}` as EchoProjectId, `App ${idx}`, { workingCount: 1 }),
+      makeSpaceNode(`m_${idx}` as SpaceId, `App ${idx}`, { workingCount: 1 }),
     );
     const bigCluster: OrbitCluster = {
       id: "g-big",
       name: "Big",
-      projects: tenMembers.map((m) => m.id as EchoProjectId),
+      spaces: tenMembers.map((m) => m.id as SpaceId),
     };
     const bigWorld = makeWorld(tenMembers, [bigCluster]);
     const focused = computeOrbitLayout({
       world: bigWorld,
       metrics,
-      level: "home",
+      level: "root",
       layoutMode: "",
       places: {},
       order: [],
       focusedUnitId: "g-big",
-      focusedProjectId: "m_8" as EchoProjectId,
+      focusedSpaceId: "m_8" as SpaceId,
     });
     const bigUnit = focused.units.find((u) => u.id === "g-big")!;
     expect(bigUnit.visibleMembers).toHaveLength(3);
-    expect(bigUnit.visibleMembers.some((m) => m.projectId === "m_8")).toBe(true);
+    expect(bigUnit.visibleMembers.some((m) => m.spaceId === "m_8")).toBe(true);
     expect(bigUnit.overflowCount).toBe(7);
-    expect(bigUnit.overflowIds.includes("m_8" as EchoProjectId)).toBe(false);
-    expect(bigUnit.visibleMembers.find((m) => m.projectId === "m_8")!.scale).toBe(OB_BIG);
+    expect(bigUnit.overflowIds.includes("m_8" as SpaceId)).toBe(false);
+    expect(bigUnit.visibleMembers.find((m) => m.spaceId === "m_8")!.scale).toBe(OB_BIG);
   });
 
-  it("caps idle bead string at OB_BEADS (7) with overflow count", () => {
-    const idles = Array.from({ length: 12 }, (_, idx) =>
-      makeProjectNode(`i_${idx}` as EchoProjectId, `Idle ${idx}`, { isIdle: true }),
+  it.each([1, 12, 72])("keeps all %i quiet Spaces reachable exactly once", (count) => {
+    const spaces = Array.from({ length: count }, (_, i) =>
+      makeSpaceNode(String(i) as SpaceId, "Quiet " + i),
     );
-    const world = makeWorld(idles);
+    const cluster = {
+      id: "g-quiet",
+      name: "Idle",
+      spaces: spaces.slice(0, 5).map((s) => s.id as SpaceId),
+    };
+    const world = makeWorld(spaces, count < 5 ? [] : [cluster]);
     const laid = computeOrbitLayout({
       world,
       metrics: computeOrbitMetrics(1440, 900),
-      level: "home",
+      level: "root",
       layoutMode: "",
       places: {},
       order: [],
       focusedUnitId: null,
-      focusedProjectId: null,
+      focusedSpaceId: null,
     });
-    const idleUnit = laid.units.find((u) => u.id === ORBIT_IDLE_UNIT_ID)!;
-    expect(idleUnit.kind).toBe("idle");
-    expect(idleUnit.visibleMembers).toHaveLength(OB_BEADS);
-    expect(idleUnit.overflowCount).toBe(5);
-    expect(idleUnit.plusScreen).toBeDefined();
+    const ids = [...laid.units.flatMap((unit) => unit.memberIds), ...laid.lost];
+    expect(ids.sort()).toEqual(spaces.map((s) => s.id).sort());
+    assertZeroUnitFootprintOverlaps(laid.units);
+    if (count >= 5)
+      expect(laid.units.find((unit) => unit.id === cluster.id)?.memberIds).toEqual(cluster.spaces);
+  });
+
+  it("keeps activity changes out of free layout and preserves manual cluster order", () => {
+    const spaces = ["A", "B", "C", "D"].map((id) => makeSpaceNode(id as SpaceId, id));
+    const cluster = { id: "g-team", name: "Team", spaces: ["B" as SpaceId, "C" as SpaceId] };
+    const quiet = makeWorld(spaces, [cluster]);
+    const working = makeWorld(
+      spaces.map((s) => (s.id === "D" ? { ...s, workingCount: 1 } : s)),
+      [cluster],
+    );
+    const positions = (world: OrbitWorldModel) =>
+      computeOrbitLayout({
+        world,
+        metrics: computeOrbitMetrics(1440, 900),
+        level: "root",
+        layoutMode: "",
+        places: {},
+        order: [],
+        focusedUnitId: null,
+        focusedSpaceId: null,
+      }).units.map((unit) => [unit.id, unit.anchorWorld]);
+    expect(positions(working)).toEqual(positions(quiet));
+    expect(rootLayoutOrder(working, ["D", "g-team", "A"])).toEqual(["D", "g-team", "A"]);
+    expect(rootLayoutOrder(quiet, [])).toEqual(["A", "g-team", "D"]);
   });
 
   it("sidesteps older units without mutating saved places", () => {
-    const pA = makeProjectNode("pA" as EchoProjectId, "Alpha", { workingCount: 1 });
-    const pB = makeProjectNode("pB" as EchoProjectId, "Beta", { workingCount: 1 });
+    const pA = makeSpaceNode("pA" as SpaceId, "Alpha", { workingCount: 1 });
+    const pB = makeSpaceNode("pB" as SpaceId, "Beta", { workingCount: 1 });
     const world = makeWorld([pA, pB]);
     const places: Record<string, OrbitPlace> = {
       pA: { x: 29.5, y: 0, t: 1000 },
@@ -583,12 +604,12 @@ describe("orbitEngine layouts & invariants", () => {
     const laid = computeOrbitLayout({
       world,
       metrics: computeOrbitMetrics(1440, 900),
-      level: "home",
+      level: "root",
       layoutMode: "",
       places,
       order: [],
       focusedUnitId: null,
-      focusedProjectId: null,
+      focusedSpaceId: null,
     });
 
     // places object was not mutated
@@ -603,22 +624,22 @@ describe("orbitEngine layouts & invariants", () => {
     expect(Math.hypot(unitA.anchorWorld.x - 29.5, unitA.anchorWorld.y)).toBeGreaterThan(2);
   });
 
-  it("progresses LOD and collects lost[] when too many projects crowd a tiny viewport", () => {
+  it("progresses LOD and collects lost[] when too many spaces crowd a tiny viewport", () => {
     const many = Array.from({ length: 28 }, (_, idx) =>
-      makeProjectNode(`crowd_${idx}` as EchoProjectId, `Project Number ${idx}`, {
-        actions: [makeAction(`ca_${idx}`, `crowd_${idx}` as EchoProjectId)],
+      makeSpaceNode(`crowd_${idx}` as SpaceId, `Space Number ${idx}`, {
+        actions: [makeAction(`ca_${idx}`, `crowd_${idx}` as SpaceId)],
       }),
     );
     const world = makeWorld(many);
     const laid = computeOrbitLayout({
       world,
       metrics: computeOrbitMetrics(390, 844),
-      level: "home",
+      level: "root",
       layoutMode: "",
       places: {},
       order: [],
       focusedUnitId: null,
-      focusedProjectId: null,
+      focusedSpaceId: null,
     });
 
     expect(laid.lod).toBeGreaterThan(0);
@@ -632,15 +653,15 @@ describe("orbitEngine layouts & invariants", () => {
     const phoneLaid = computeOrbitLayout({
       world: sampleWorld,
       metrics: computeOrbitMetrics(390, 844),
-      level: "home",
+      level: "root",
       layoutMode: "",
       places: {},
       order: [],
       focusedUnitId: "p3",
-      focusedProjectId: "p3" as EchoProjectId,
+      focusedSpaceId: "p3" as SpaceId,
     });
     expect(phoneLaid.solo).toBe(true);
-    expect(phoneLaid.focusedProjectId).toBe("p3");
+    expect(phoneLaid.focusedSpaceId).toBe("p3");
     const phoneP3 = phoneLaid.units.find((u) => u.id === "p3")!;
     expect(phoneP3.focused).toBe(true);
     expect(phoneP3.orbitRadius).toBeGreaterThanOrEqual(13.25);
@@ -652,31 +673,31 @@ describe("orbitEngine layouts & invariants", () => {
     const desktopLaid = computeOrbitLayout({
       world: sampleWorld,
       metrics: computeOrbitMetrics(1440, 900),
-      level: "home",
+      level: "root",
       layoutMode: "",
       places: {},
       order: [],
       focusedUnitId: "g-apps",
-      focusedProjectId: "p1" as EchoProjectId,
+      focusedSpaceId: "p1" as SpaceId,
     });
     expect(desktopLaid.solo).toBe(false);
     expect(desktopLaid.frame.z).toBeGreaterThanOrEqual(1);
     const appsUnit = desktopLaid.units.find((u) => u.id === "g-apps")!;
-    expect(appsUnit.visibleMembers.find((m) => m.projectId === "p1")!.scale).toBe(OB_BIG);
-    expect(appsUnit.visibleMembers.find((m) => m.projectId === "p2")!.dim).toBe(OB_DIM[0]);
+    expect(appsUnit.visibleMembers.find((m) => m.spaceId === "p1")!.scale).toBe(OB_BIG);
+    expect(appsUnit.visibleMembers.find((m) => m.spaceId === "p2")!.dim).toBe(OB_DIM[0]);
     const p3Unit = desktopLaid.units.find((u) => u.id === "p3")!;
     expect(p3Unit.dim).toBe(OB_DIM[1]);
     expect(p3Unit.visibleMembers[0]!.scale).toBe(OB_BACK);
   });
 
-  it("paginates cluster zoom view by 12 projects per page around an open center (>= 15.5u)", () => {
+  it("paginates cluster zoom view by 12 spaces per page around an open center (>= 15.5u)", () => {
     const members = Array.from({ length: 20 }, (_, idx) =>
-      makeProjectNode(`cl_${idx}` as EchoProjectId, `Site ${idx}`, { workingCount: 1 }),
+      makeSpaceNode(`cl_${idx}` as SpaceId, `Site ${idx}`, { workingCount: 1 }),
     );
     const cluster: OrbitCluster = {
       id: "g-sites",
       name: "Sites",
-      projects: members.map((m) => m.id as EchoProjectId),
+      spaces: members.map((m) => m.id as SpaceId),
     };
     const world = makeWorld(members, [cluster]);
     const metrics = computeOrbitMetrics(1440, 900);
@@ -691,7 +712,7 @@ describe("orbitEngine layouts & invariants", () => {
       places: {},
       order: [],
       focusedUnitId: null,
-      focusedProjectId: null,
+      focusedSpaceId: null,
     });
     expect(page0.units.length + page0.lost.length).toBe(CLUSTER_PAGE_SIZE);
     const center = page0.frame.c;
@@ -718,36 +739,36 @@ describe("orbitEngine layouts & invariants", () => {
       places: {},
       order: [],
       focusedUnitId: null,
-      focusedProjectId: null,
+      focusedSpaceId: null,
     });
     expect(page1.units.length + page1.lost.length).toBe(8);
   });
 
-  it("evaluates carry drop: join-project, join-cluster, loose prohibition, snapback, and order insert", () => {
+  it("evaluates carry drop: join-space, join-cluster, loose prohibition, snapback, and order insert", () => {
     const metrics = computeOrbitMetrics(1440, 900);
     const laid = computeOrbitLayout({
       world: sampleWorld,
       metrics,
-      level: "home",
+      level: "root",
       layoutMode: "",
       places: {},
       order: [],
       focusedUnitId: null,
-      focusedProjectId: null,
+      focusedSpaceId: null,
     });
 
     const p3Unit = laid.units.find((u) => u.id === "p3")!;
     const p4Unit = laid.units.find((u) => u.id === "p4")!;
     const appsUnit = laid.units.find((u) => u.id === "g-apps")!;
 
-    // Join standalone project p3 by dropping p4 slightly above vs below it
+    // Join standalone space p3 by dropping p4 slightly above vs below it
     const p3Screen = p3Unit.visibleMembers[0]!.screen;
     const joinProjAbove = evaluateCarryDrop({
       laid,
       world: sampleWorld,
-      dragKind: "project",
+      dragKind: "space",
       unitId: "p4",
-      projectId: "p4" as EchoProjectId,
+      spaceId: "p4" as SpaceId,
       fromClusterId: null,
       pointerScreen: [p3Screen[0], p3Screen[1] - 4],
       startScreen: p4Unit.visibleMembers[0]!.screen,
@@ -755,8 +776,8 @@ describe("orbitEngine layouts & invariants", () => {
       places: {},
     });
     expect(joinProjAbove.joinTarget).toEqual({
-      kind: "project",
-      projectId: "p3",
+      kind: "space",
+      spaceId: "p3",
       screen: p3Screen,
       insertAfter: false,
     });
@@ -765,9 +786,9 @@ describe("orbitEngine layouts & invariants", () => {
     const joinProjBelow = evaluateCarryDrop({
       laid,
       world: sampleWorld,
-      dragKind: "project",
+      dragKind: "space",
       unitId: "p4",
-      projectId: "p4" as EchoProjectId,
+      spaceId: "p4" as SpaceId,
       fromClusterId: null,
       pointerScreen: [p3Screen[0], p3Screen[1] + 6],
       startScreen: p4Unit.visibleMembers[0]!.screen,
@@ -775,8 +796,8 @@ describe("orbitEngine layouts & invariants", () => {
       places: {},
     });
     expect(joinProjBelow.joinTarget).toEqual({
-      kind: "project",
-      projectId: "p3",
+      kind: "space",
+      spaceId: "p3",
       screen: p3Screen,
       insertAfter: true,
     });
@@ -787,9 +808,9 @@ describe("orbitEngine layouts & invariants", () => {
     const joinCluster = evaluateCarryDrop({
       laid,
       world: sampleWorld,
-      dragKind: "project",
+      dragKind: "space",
       unitId: "p4",
-      projectId: "p4" as EchoProjectId,
+      spaceId: "p4" as SpaceId,
       fromClusterId: null,
       pointerScreen: [p1Screen[0], p1Screen[1] - 4],
       startScreen: p4Unit.visibleMembers[0]!.screen,
@@ -806,13 +827,13 @@ describe("orbitEngine layouts & invariants", () => {
       expect(slotDist).toBeGreaterThan(appsUnit.visibleMembers[0]!.size);
     }
 
-    // Loose project NEVER joins another project or cluster
+    // Loose space NEVER joins another space or cluster
     const looseDrop = evaluateCarryDrop({
       laid,
       world: sampleWorld,
-      dragKind: "project",
-      unitId: ORBIT_LOOSE_PROJECT_ID,
-      projectId: ORBIT_LOOSE_PROJECT_ID,
+      dragKind: "space",
+      unitId: ORBIT_LOOSE_SPACE_ID,
+      spaceId: ORBIT_LOOSE_SPACE_ID,
       fromClusterId: null,
       pointerScreen: p3Unit.visibleMembers[0]!.screen,
       startScreen: [100, 100],
@@ -825,9 +846,9 @@ describe("orbitEngine layouts & invariants", () => {
     const needsSnap = evaluateCarryDrop({
       laid,
       world: sampleWorld,
-      dragKind: "project",
+      dragKind: "space",
       unitId: "p4",
-      projectId: "p4" as EchoProjectId,
+      spaceId: "p4" as SpaceId,
       fromClusterId: null,
       pointerScreen: [120, 450],
       startScreen: p4Unit.visibleMembers[0]!.screen,
@@ -842,9 +863,9 @@ describe("orbitEngine layouts & invariants", () => {
     const offscreenSnap = evaluateCarryDrop({
       laid,
       world: sampleWorld,
-      dragKind: "project",
+      dragKind: "space",
       unitId: "p4",
-      projectId: "p4" as EchoProjectId,
+      spaceId: "p4" as SpaceId,
       fromClusterId: null,
       pointerScreen: [-2000, -2000],
       startScreen: p4Unit.visibleMembers[0]!.screen,
@@ -858,9 +879,9 @@ describe("orbitEngine layouts & invariants", () => {
     const orderDrop = evaluateCarryDrop({
       laid,
       world: sampleWorld,
-      dragKind: "project",
+      dragKind: "space",
       unitId: "p4",
-      projectId: "p4" as EchoProjectId,
+      spaceId: "p4" as SpaceId,
       fromClusterId: null,
       pointerScreen: [120, 450],
       startScreen: p4Unit.visibleMembers[0]!.screen,
@@ -874,12 +895,12 @@ describe("orbitEngine layouts & invariants", () => {
 
   it("supports Cluster Zoom drag drops without false snapback and respects >= 15.5u center clearance", () => {
     const members = Array.from({ length: 5 }, (_, idx) =>
-      makeProjectNode(`cz_${idx}` as EchoProjectId, `Cluster Proj ${idx}`, { workingCount: 1 }),
+      makeSpaceNode(`cz_${idx}` as SpaceId, `Cluster Space ${idx}`, { workingCount: 1 }),
     );
     const cluster: OrbitCluster = {
       id: "g-zoom",
       name: "ZoomGroup",
-      projects: members.map((m) => m.id as EchoProjectId),
+      spaces: members.map((m) => m.id as SpaceId),
     };
     const world = makeWorld(members, [cluster]);
     const metrics = computeOrbitMetrics(1440, 900);
@@ -894,7 +915,7 @@ describe("orbitEngine layouts & invariants", () => {
       places: {},
       order: [],
       focusedUnitId: null,
-      focusedProjectId: null,
+      focusedSpaceId: null,
     });
 
     const first = clusterLaid.units[0]!;
@@ -903,9 +924,9 @@ describe("orbitEngine layouts & invariants", () => {
     const drop = evaluateCarryDrop({
       laid: clusterLaid,
       world,
-      dragKind: "project",
+      dragKind: "space",
       unitId: first.id,
-      projectId: first.id as EchoProjectId,
+      spaceId: first.id as SpaceId,
       fromClusterId: null,
       pointerScreen: dropPx,
       startScreen: first.visibleMembers[0]!.screen,
@@ -922,59 +943,59 @@ describe("orbitEngine layouts & invariants", () => {
     expect(drop.orbitRadius).toBeGreaterThanOrEqual(ORBITS[0]);
   });
 
-  it("tears a project out of a cluster using single-project footprint and excludes it from source cluster", () => {
-    const m0 = makeProjectNode("t0" as EchoProjectId, "Tear Zero", { workingCount: 1 });
-    const m1 = makeProjectNode("t1" as EchoProjectId, "Tear One", { workingCount: 1 });
-    const m2 = makeProjectNode("t2" as EchoProjectId, "Tear Two", { workingCount: 1 });
+  it("tears a space out of a cluster using single-space footprint and excludes it from source cluster", () => {
+    const m0 = makeSpaceNode("t0" as SpaceId, "Tear Zero", { workingCount: 1 });
+    const m1 = makeSpaceNode("t1" as SpaceId, "Tear One", { workingCount: 1 });
+    const m2 = makeSpaceNode("t2" as SpaceId, "Tear Two", { workingCount: 1 });
     const cluster: OrbitCluster = {
       id: "g-tear",
       name: "Trio",
-      projects: [m0.id as EchoProjectId, m1.id as EchoProjectId, m2.id as EchoProjectId],
+      spaces: [m0.id as SpaceId, m1.id as SpaceId, m2.id as SpaceId],
       at: { x: -29.5, y: 0 },
     };
     const world = makeWorld([m0, m1, m2], [cluster]);
     const metrics = computeOrbitMetrics(1440, 900);
 
-    // Passing excludedProjectId shrinks the source cluster to 2 members and emits t1 standalone
+    // Passing excludedSpaceId shrinks the source cluster to 2 members and emits t1 standalone
     const shrunk = computeOrbitLayout({
       world,
       metrics,
-      level: "home",
+      level: "root",
       layoutMode: "",
       places: { "g-tear": { x: -29.5, y: 0, t: 100 } },
       order: [],
       focusedUnitId: null,
-      focusedProjectId: null,
-      excludedProjectId: m1.id,
+      focusedSpaceId: null,
+      excludedSpaceId: m1.id,
       heldUnitId: m1.id,
       heldWorld: { x: 29.5, y: 6 },
     });
     const shrunkCluster = shrunk.units.find((u) => u.id === "g-tear")!;
     expect(shrunkCluster.memberIds).toEqual(["t0", "t2"]);
-    expect(shrunk.units.some((u) => u.id === "t1" && u.kind === "project")).toBe(true);
+    expect(shrunk.units.some((u) => u.id === "t1" && u.kind === "space")).toBe(true);
 
     // Base layout before tear-out
     const baseLaid = computeOrbitLayout({
       world,
       metrics,
-      level: "home",
+      level: "root",
       layoutMode: "",
       places: { "g-tear": { x: -29.5, y: 0, t: 100 } },
       order: [],
       focusedUnitId: null,
-      focusedProjectId: null,
+      focusedSpaceId: null,
     });
     const baseCluster = baseLaid.units.find((u) => u.id === "g-tear")!;
-    const t1Start = baseCluster.visibleMembers.find((m) => m.projectId === "t1")!.screen;
+    const t1Start = baseCluster.visibleMembers.find((m) => m.spaceId === "t1")!.screen;
 
     // Tear t1 out onto open right orbit (even if unitId is passed as the cluster id)
     const openRightPx = obPx({ x: 32.33, y: 8 }, baseLaid.frame, metrics);
     const tearDrop = evaluateCarryDrop({
       laid: baseLaid,
       world,
-      dragKind: "project",
+      dragKind: "space",
       unitId: "g-tear",
-      projectId: "t1" as EchoProjectId,
+      spaceId: "t1" as SpaceId,
       fromClusterId: "g-tear",
       pointerScreen: openRightPx,
       startScreen: t1Start,
@@ -989,9 +1010,9 @@ describe("orbitEngine layouts & invariants", () => {
     expect(Math.hypot(tearDrop.world.x - 32.33, tearDrop.world.y - 8)).toBeLessThan(2);
   });
 
-  it("computes Home fan/rings, Project View geometry, Action Corner, navigation, spring, and SVG arcs", () => {
+  it("computes Root fan/rings, Space View geometry, Action Corner, navigation, spring, and SVG arcs", () => {
     const metrics = computeOrbitMetrics(1440, 900);
-    const projId = "proj_pv" as EchoProjectId;
+    const projId = "proj_pv" as SpaceId;
     const goals = Array.from({ length: 10 }, (_, idx) =>
       makeGoal(`g_${idx}`, projId, ["ok", "ok", "run", "you", "wait"]),
     );
@@ -1001,27 +1022,27 @@ describe("orbitEngine layouts & invariants", () => {
         checkId: idx === 0 ? goals[0]!.checks[3]!.id : null,
       }),
     );
-    const project = makeProjectNode(projId, "Loftline", { actions, goals, workingCount: 2 });
+    const space = makeSpaceNode(projId, "Loftline", { actions, goals, workingCount: 2 });
 
-    const discSize = computeProjectDiscSize(metrics);
+    const discSize = computeSpaceDiscSize(metrics);
     expect(discSize).toBeCloseTo(4.6 * metrics.u, 3);
 
-    const homeRings = computeHomeGoalRings(project, discSize, metrics, 1);
-    expect(homeRings).toHaveLength(3);
-    expect(homeRings[1]!.radius).toBeGreaterThan(homeRings[0]!.radius);
+    const rootRings = computeRootGoalRings(space, discSize, metrics, 1);
+    expect(rootRings).toHaveLength(3);
+    expect(rootRings[1]!.radius).toBeGreaterThan(rootRings[0]!.radius);
 
-    const fan = computeActionFanPlacements(project, [300, 450], discSize, metrics, 1, false, 0);
+    const fan = computeActionFanPlacements(space, [300, 450], discSize, metrics, 1, false, 0);
     expect(fan.marks).toHaveLength(2);
     expect(fan.overflowCount).toBe(3);
     expect(fan.pillSide).toBe(1);
 
-    const fanLod2 = computeActionFanPlacements(project, [300, 450], discSize, metrics, 1, false, 2);
+    const fanLod2 = computeActionFanPlacements(space, [300, 450], discSize, metrics, 1, false, 2);
     expect(fanLod2.marks).toHaveLength(0);
     expect(fanLod2.overflowCount).toBe(5);
 
     // Explicit isLeft prevents fan from flipping onto label when panned past screen center
     const pannedLeftFan = computeActionFanPlacements(
-      project,
+      space,
       [820, 450],
       discSize,
       metrics,
@@ -1037,10 +1058,10 @@ describe("orbitEngine layouts & invariants", () => {
     }
 
     // Zero ring radius / thickness / center jump across actions, goals, threads, and Goal View
-    const pvActions = computeProjectViewGeometry(project, metrics, "actions", 0, null);
-    const pvGoals = computeProjectViewGeometry(project, metrics, "goals", 0, null);
-    const pvThreads = computeProjectViewGeometry(project, metrics, "threads", 0, null);
-    const pvFocusedGoal = computeProjectViewGeometry(project, metrics, "goals", 0, goals[0]!.id);
+    const pvActions = computeSpaceViewGeometry(space, metrics, "actions", 0, null);
+    const pvGoals = computeSpaceViewGeometry(space, metrics, "goals", 0, null);
+    const pvThreads = computeSpaceViewGeometry(space, metrics, "threads", 0, null);
+    const pvFocusedGoal = computeSpaceViewGeometry(space, metrics, "goals", 0, goals[0]!.id);
     // Center stays rock-steady across all tabs and Goal View so the right column never shifts.
     expect(pvActions.center).toEqual(pvGoals.center);
     expect(pvGoals.center).toEqual(pvThreads.center);
@@ -1058,7 +1079,7 @@ describe("orbitEngine layouts & invariants", () => {
     expect(pvFocusedGoal.rings[0]!.opacity).toBe(1);
     expect(pvFocusedGoal.rings[1]!.opacity).toBe(0.32);
 
-    const pv = computeProjectViewGeometry(project, metrics, "goals", 0, goals[9]!.id);
+    const pv = computeSpaceViewGeometry(space, metrics, "goals", 0, goals[9]!.id);
     expect(pv.visibleGoalCount).toBe(8);
     expect(pv.visibleGoalWindowStart).toBe(2); // auto-windowed to show goal index 9
     expect(pv.actions).toHaveLength(5);
@@ -1069,41 +1090,39 @@ describe("orbitEngine layouts & invariants", () => {
     const cornerP = computeActionCornerGeometry(computeOrbitMetrics(390, 844), goals[0]!, null);
     expect(cornerP.showCorner).toBe(false);
 
-    // Spatial neighbor & nearest member (skipping idle units & measuring from outerRadius)
+    // Spatial neighbor and nearest member measured from outerRadius.
     const laid = computeOrbitLayout({
       world: sampleWorld,
       metrics,
-      level: "home",
+      level: "root",
       layoutMode: "order",
       places: {},
       order: [],
       focusedUnitId: null,
-      focusedProjectId: null,
+      focusedSpaceId: null,
     });
-    const activeUnit = laid.units.find((u) => u.kind !== "idle")!;
+    const activeUnit = laid.units[0]!;
     const activeMember = activeUnit.visibleMembers[0]!;
     const hit = findNearestPlacedMember(laid.units, activeMember.screen, 20);
     expect(hit?.unit.id).toBe(activeUnit.id);
-    // Clicking 3u outside the outer goal rings still hits the project reliably
+    // Clicking 3u outside the outer goal rings still hits the space reliably
     const outsideRingPx: readonly [number, number] = [
       activeMember.screen[0] + (activeMember.outerRadius ?? activeMember.size / 2) + 3 * metrics.u,
       activeMember.screen[1],
     ];
-    expect(findNearestPlacedMember(laid.units, outsideRingPx, 4 * metrics.u)?.member.projectId).toBe(
-      activeMember.projectId,
+    expect(findNearestPlacedMember(laid.units, outsideRingPx, 4 * metrics.u)?.member.spaceId).toBe(
+      activeMember.spaceId,
     );
     expect(findNearestPlacedMember(laid.units, [-9999, -9999], 20)).toBeNull();
 
-    // Idle units are never focused by nearest member or arrow spatial navigation
-    const idleOnlyUnit = laid.units.find((u) => u.kind === "idle")!;
-    expect(findNearestPlacedMember([idleOnlyUnit], idleOnlyUnit.visibleMembers[0]!.screen, 40)).toBeNull();
-    expect(findSpatialNeighbor([idleOnlyUnit], null, 1, 0)).toBeNull();
+    const quiet = laid.units.find((unit) => unit.id === "quiet1")!;
+    expect(findNearestPlacedMember([quiet], quiet.visibleMembers[0]!.screen, 40)?.unit.id).toBe(
+      "quiet1",
+    );
 
     const rightNeighbor = findSpatialNeighbor(laid.units, activeUnit.id, 1, 0);
     const downNeighbor = findSpatialNeighbor(laid.units, activeUnit.id, 0, 1);
     expect(rightNeighbor !== null || downNeighbor !== null).toBe(true);
-    if (rightNeighbor) expect(rightNeighbor.kind).not.toBe("idle");
-    if (downNeighbor) expect(downNeighbor.kind).not.toBe("idle");
 
     // Critically damped spring settles smoothly without overshoot explosion
     let val = 0;

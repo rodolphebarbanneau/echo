@@ -1,3 +1,5 @@
+import { threadRouteState } from "../sidebar/threadRouteState";
+import { useEffectiveSpaceId } from "../sidebar/useEffectiveSpaceId";
 import type {
   ChangeEvidenceBlock,
   CheckEvidenceRow,
@@ -16,6 +18,7 @@ import { useNavigate } from "@tanstack/react-router";
 import {
   AlertTriangleIcon,
   ArrowRightIcon,
+  BrainIcon,
   CheckCircle2Icon,
   CheckIcon,
   ChevronDownIcon,
@@ -31,7 +34,6 @@ import {
   InfoIcon,
   LayersIcon,
   ListChecksIcon,
-  SparklesIcon,
   TableIcon,
   TerminalIcon,
   XCircleIcon,
@@ -113,7 +115,7 @@ function sourceHeaderMeta(block: EvidenceBlock): {
 
 function SourceHeaderIcon({ block }: { readonly block: EvidenceBlock }) {
   if (block.provenance.source === "orchestrator") {
-    return <SparklesIcon className="size-3.5 shrink-0 text-primary" />;
+    return <BrainIcon className="size-3.5 shrink-0 text-primary" />;
   }
   switch (block.kind) {
     case "change":
@@ -197,6 +199,7 @@ function ChangeEvidenceCard({
   readonly onOpenThread?: (() => void) | undefined;
 }) {
   const navigate = useNavigate();
+  const originSpaceId = useEffectiveSpaceId();
   const appearance = useSyncExternalStore(
     subscribeDocumentAppearance,
     getDocumentAppearance,
@@ -244,6 +247,7 @@ function ChangeEvidenceCard({
     if (block.provenance.environmentId && block.provenance.threadId) {
       void navigate({
         to: "/$environmentId/$threadId",
+        state: threadRouteState(originSpaceId),
         params: {
           environmentId: block.provenance.environmentId,
           threadId: block.provenance.threadId,
@@ -303,7 +307,7 @@ function ChangeEvidenceCard({
             size="sm"
             className="tabular-nums"
           >
-            {isOrchestrator ? <SparklesIcon className="size-3 text-primary" /> : null}
+            {isOrchestrator ? <BrainIcon className="size-3 text-primary" /> : null}
             <span>
               {meta.sourceTag}
               {readAge ? ` · ${readAge}` : ""}
@@ -531,7 +535,7 @@ function CommandEvidenceCard({ block }: { readonly block: CommandEvidenceBlock }
       <header className="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-muted px-3.5 py-2 text-xs">
         <div className="flex min-w-0 items-center gap-1.5">
           {isOrchestrator ? (
-            <SparklesIcon className="size-3.5 shrink-0 text-primary" />
+            <BrainIcon className="size-3.5 shrink-0 text-primary" />
           ) : (
             <TerminalIcon className="size-3.5 shrink-0 text-muted-foreground" />
           )}
@@ -939,7 +943,7 @@ function NoteEvidenceAlert({ block }: { readonly block: NoteEvidenceBlock }) {
       <AlertTitle className="flex flex-wrap items-center justify-between gap-2">
         <span>{block.title}</span>
         <span className="inline-flex items-center gap-1 text-2xs font-normal text-muted-foreground tabular-nums">
-          {isOrchestrator ? <SparklesIcon className="size-3 text-primary" /> : null}
+          {isOrchestrator ? <BrainIcon className="size-3 text-primary" /> : null}
           <span>{isOrchestrator ? "Echo's reading" : "Verified"}</span>
           {readAge ? <span>· {readAge}</span> : null}
         </span>

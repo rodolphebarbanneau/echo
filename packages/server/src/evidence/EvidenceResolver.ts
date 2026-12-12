@@ -1,10 +1,10 @@
+import { nowIso } from "../time.ts";
 import {
   MAX_ACTION_EVIDENCE_BYTES,
   type EvidenceBlock,
   type EvidenceReference,
 } from "@echo/contracts";
 import type { T3Gateway } from "../fleet/T3Gateway.ts";
-import { nowIso } from "../persistence/EchoStore.ts";
 
 function fitFieldToUtf8ByteBudget<T extends EvidenceBlock>(
   block: T,

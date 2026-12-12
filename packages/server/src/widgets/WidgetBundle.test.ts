@@ -86,6 +86,17 @@ function buildRawZipWithEntry(
 }
 
 describe("WidgetBundle (.echo-widget.zip & .echo-widget.json)", () => {
+  it("validates structured icons before importing a widget", () => {
+    const read = (icon: unknown) => parseWidgetZipBase64(createWidgetZipBase64({
+      ...VALID_FILES,
+      "widget.json": JSON.stringify({ ...VALID_MANIFEST, icon }),
+    }));
+    const emoji = { kind: "emoji", emoji: "\u{1f469}\u200d\u{1f4bb}" };
+    expect(read(emoji).manifest.icon).toEqual(emoji);
+    expect(() => read({ kind: "monogram", text: "XYZ", color: "blue" })).toThrow(/two characters/);
+    expect(() => read({ kind: "lucide", name: "bad name", color: "blue" })).toThrow();
+  });
+
   it("round-trips .echo-widget.zip cleanly with nested helpers and capability warnings", () => {
     const zipBase64 = createWidgetZipBase64(VALID_FILES);
     const preview = parseWidgetZipBase64(zipBase64);
@@ -156,6 +167,22 @@ describe("WidgetBundle (.echo-widget.zip & .echo-widget.json)", () => {
       files: VALID_FILES,
     });
     expect(() => parseWidgetJsonBundle(wrongFormat)).toThrow(/Unsupported widget JSON bundle format/);
+  });
+
+  it("rejects ambiguous normalized names and file/directory conflicts in portable bundles", () => {
+    for (const extra of [
+      { "lib\\format.ts": "duplicate helper" },
+      { "INDEX.ts": "case conflict" },
+      { lib: "file and directory" },
+      { "index.ts/child": "file and directory" },
+    ]) {
+      const files = { ...VALID_FILES, ...extra };
+      expect(() => createWidgetZipBase64(files)).toThrow(/conflicting widget path/i);
+      expect(() => createWidgetJsonBundle("deploy-monitor", files)).toThrow(/conflicting widget path/i);
+      const raw = JSON.stringify({ format: WIDGET_JSON_BUNDLE_FORMAT, files });
+      expect(() => parseWidgetJsonBundle(raw)).toThrow(/conflicting widget path/i);
+    }
+    expect(() => createWidgetZipBase64({ ".git/config": "x" })).toThrow(/unsafe bundle path/i);
   });
 
   it("enforces the 50-file and 1 MB limits on both zip and json bundles", () => {

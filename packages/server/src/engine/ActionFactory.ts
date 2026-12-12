@@ -1,17 +1,20 @@
+import { epochMillis, nowIso } from "../time.ts";
+import { ActionStep, scopedThreadIdentityKey } from "@echo/contracts";
+import * as Schema from "effect/Schema";
 import type {
   Action,
   ActionKind,
   ActionOption,
-  EchoProjectId,
-  EffectPayload,
+  SpaceId,
   EnvironmentId,
   EvidenceBlock,
   FleetEvent,
   GoalCheckId,
-  ProjectId,
   ThreadId,
 } from "@echo/contracts";
-import { nowIso, type EchoStore } from "../persistence/EchoStore.ts";
+import type { OrchestrationStore } from "../persistence/OrchestrationStore.ts";
+
+const isActionSteps = Schema.is(Schema.Array(ActionStep));
 
 /**
  * Deterministic Action creation, ranking, and external reconciliation (Spec 5.1, 6.2).
@@ -19,9 +22,9 @@ import { nowIso, type EchoStore } from "../persistence/EchoStore.ts";
  * BEFORE any orchestrator LLM wakes, so nothing is ever lost if the orchestrator is slow or offline.
  */
 export class ActionFactory {
-  private readonly store: EchoStore;
+  private readonly store: OrchestrationStore;
 
-  constructor(store: EchoStore) {
+  constructor(store: OrchestrationStore) {
     this.store = store;
   }
 
@@ -35,7 +38,7 @@ export class ActionFactory {
     if (input.kind === "approval") base -= 5;
     if (input.kind === "failed") base -= 3;
     if (input.dueAt) {
-      const hoursLeft = (Date.parse(input.dueAt) - Date.now()) / (1000 * 60 * 60);
+      const hoursLeft = (Date.parse(input.dueAt) - epochMillis()) / (1000 * 60 * 60);
       if (hoursLeft < 24) base -= 4;
       else if (hoursLeft < 72) base -= 2;
     }
@@ -43,16 +46,11 @@ export class ActionFactory {
   }
 
   handleFleetEvent(event: FleetEvent): Action | null {
-    const projectId = (event.payload.projectId as ProjectId | null | undefined) ?? null;
-    const echoProjectId =
-      projectId !== null
-        ? this.store.findEchoProjectForMember(event.environmentId, projectId)
-        : this.resolveProjectFromThread(event.environmentId, event.threadId);
-
-    const checkId = this.resolveCheckFromThread(event.environmentId, event.threadId);
+    const spaceId = this.store.resolveThreadSpace(event.environmentId, event.threadId);
+    const checkId = this.resolveCheckFromThread(event.environmentId, event.threadId, spaceId);
 
     if (event.type === "needs_input" || event.type === "workflow_needs_input") {
-      return this.createFromPendingRequest(event, echoProjectId, checkId);
+      return this.createFromPendingRequest(event, spaceId, checkId);
     }
 
     if (event.type === "input_resolved") {
@@ -60,7 +58,7 @@ export class ActionFactory {
     }
 
     if (event.type === "run_settled" && event.payload.status === "failed") {
-      return this.createFromFailedRun(event, echoProjectId, checkId);
+      return this.createFromFailedRun(event, spaceId, checkId);
     }
 
     return null;
@@ -68,7 +66,7 @@ export class ActionFactory {
 
   private createFromPendingRequest(
     event: FleetEvent,
-    echoProjectId: EchoProjectId | null,
+    spaceId: SpaceId | null,
     checkId: GoalCheckId | null,
   ): Action | null {
     if (!event.threadId) return null;
@@ -77,6 +75,9 @@ export class ActionFactory {
 
     const source = event.type === "workflow_needs_input" ? "t3_workflow" : "t3_request";
     const reqKind = event.payload.kind === "approval" ? "approval" : "input";
+    const steps =
+      reqKind === "input" && isActionSteps(event.payload.steps) ? event.payload.steps : [];
+    const nativeOnly = event.payload.nativeOnly === true;
     const title = String(event.payload.title ?? "Worker needs input");
     const detail = String(event.payload.detail ?? "");
     const command = event.payload.command ? String(event.payload.command) : null;
@@ -90,7 +91,6 @@ export class ActionFactory {
             {
               id: "approve",
               label: "Approve",
-              recommended: true,
               effect: {
                 kind: "answer_request",
                 environmentId: event.environmentId,
@@ -156,42 +156,38 @@ export class ActionFactory {
       });
     }
 
-    const defaultEffect: EffectPayload =
-      reqKind === "approval"
-        ? {
-            kind: "answer_request",
-            environmentId: event.environmentId,
-            threadId: event.threadId,
-            requestId,
-            source,
-            decision: "approve",
-          }
-        : {
-            kind: "answer_request",
-            environmentId: event.environmentId,
-            threadId: event.threadId,
-            requestId,
-            source,
-            text: rawOptions[0]?.label ?? "",
-          };
-
     return this.store.upsertAction("system:action_factory", {
-      echoProjectId,
+      spaceId,
       checkId,
       environmentId: event.environmentId,
       threadId: event.threadId,
       source,
       sourceRef: requestId,
-      dedupeKey: `${source}:${event.environmentId}:${event.threadId}:${requestId}`,
+      dedupeKey: `${source}:${scopedThreadIdentityKey(event.environmentId, event.threadId)}:${requestId}`,
       kind: reqKind,
       rank: this.computeRank({ kind: reqKind, blocked: true }),
-      ask: title,
-      summary: detail || title,
-      options,
-      steps: [],
+      ask: event.payload.userOnly ? "Continue in the worker thread" : title,
+      summary: event.payload.userOnly
+        ? "This step can only be completed directly in T3. Echo will pick up the result automatically."
+        : detail || title,
+      options: event.payload.userOnly || steps.length ? [] : options,
+      steps: event.payload.userOnly
+        ? [
+            {
+              id: "native",
+              kind: nativeOnly ? "native" : "secret",
+              heading: nativeOnly ? "Worker question" : "Private step",
+              question: "Open the thread to continue.",
+            },
+          ]
+        : steps,
       recommendation: null,
-      evidence,
-      effect: defaultEffect,
+      evidence: event.payload.userOnly ? [] : evidence,
+      // Only a permission approval carries a proposed effect. Input effects
+      // are built from the answers at resolution time, never from a suggestion.
+      effect: !event.payload.userOnly && reqKind === "approval"
+        ? options.find((option) => option.id === "approve")?.effect ?? null
+        : null,
       status: "open",
       snoozedUntil: null,
       resolvedBy: null,
@@ -205,7 +201,7 @@ export class ActionFactory {
     if (!event.threadId) return null;
     const requestId = String(event.payload.requestId ?? "");
     const source = event.payload.source === "t3_workflow" ? "t3_workflow" : "t3_request";
-    const dedupeKey = `${source}:${event.environmentId}:${event.threadId}:${requestId}`;
+    const dedupeKey = `${source}:${scopedThreadIdentityKey(event.environmentId, event.threadId)}:${requestId}`;
     const existing = this.store.findActionByDedupeKey(dedupeKey);
     if (!existing || (existing.status !== "open" && existing.status !== "snoozed")) {
       return null;
@@ -215,6 +211,7 @@ export class ActionFactory {
       {
         ...existing,
         status: "resolved",
+        snoozedUntil: null,
         resolvedBy: "external",
         resolution: { note: "Answered directly in T3 Code." },
         resolvedAt: nowIso(),
@@ -225,39 +222,42 @@ export class ActionFactory {
 
   private createFromFailedRun(
     event: FleetEvent,
-    echoProjectId: EchoProjectId | null,
+    spaceId: SpaceId | null,
     checkId: GoalCheckId | null,
   ): Action | null {
     if (!event.threadId || !event.runId) return null;
     const threadTitle = String(event.payload.threadTitle ?? event.threadId);
+    const managed = this.store.getManagedThread(event.environmentId, event.threadId);
+    const canRetry = managed?.managed && managed.spaceId === spaceId;
+    const options: Array<ActionOption> = [];
+    if (canRetry) {
+      options.push({
+        id: "retry",
+        label: "Retry last step",
+        effect: {
+          kind: "send_message",
+          environmentId: event.environmentId,
+          threadId: event.threadId,
+          message: "The previous run failed. Inspect the error, fix the root cause, and retry.",
+        },
+      });
+    }
+    options.push({ id: "dismiss", label: "I'll inspect it in T3 Code" });
     return this.store.upsertAction("system:action_factory", {
-      echoProjectId,
+      spaceId,
       checkId,
       environmentId: event.environmentId,
       threadId: event.threadId,
       source: "engine",
       sourceRef: event.runId,
-      dedupeKey: `failed:${event.environmentId}:${event.threadId}:${event.runId}`,
+      dedupeKey: `failed:${scopedThreadIdentityKey(event.environmentId, event.threadId)}:${event.runId}`,
       kind: "failed",
       rank: this.computeRank({ kind: "failed", blocked: true }),
-      ask: `Thread "${threadTitle}" failed: retry or inspect?`,
+      ask: canRetry
+        ? `Thread "${threadTitle}" failed: retry or inspect?`
+        : `Thread "${threadTitle}" failed`,
       summary: `Run ${event.runId} ended in a failed state on "${threadTitle}".`,
-      options: [
-        {
-          id: "retry",
-          label: "Retry last step",
-          effect: {
-            kind: "send_message",
-            environmentId: event.environmentId,
-            threadId: event.threadId,
-            message: "The previous run failed. Inspect the error, fix the root cause, and retry.",
-          },
-        },
-        {
-          id: "dismiss",
-          label: "I'll inspect it in T3 Code",
-        },
-      ],
+      options,
       steps: [],
       recommendation: null,
       evidence: [],
@@ -271,21 +271,13 @@ export class ActionFactory {
     });
   }
 
-  private resolveProjectFromThread(
-    environmentId: EnvironmentId,
-    threadId: ThreadId | null,
-  ): EchoProjectId | null {
-    if (!threadId) return null;
-    const managed = this.store.getManagedThread(environmentId, threadId);
-    return managed?.echoProjectId ?? null;
-  }
-
   private resolveCheckFromThread(
     environmentId: EnvironmentId,
     threadId: ThreadId | null,
+    spaceId: SpaceId | null,
   ): GoalCheckId | null {
-    if (!threadId) return null;
-    const links = this.store.listLinksForThread(environmentId, threadId);
-    return links[0]?.checkId ?? null;
+    if (!threadId || !spaceId) return null;
+    const links = this.store.listOwnedWorkLinks(environmentId, threadId);
+    return links.length === 1 ? links[0]!.checkId : null;
   }
 }

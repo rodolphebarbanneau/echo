@@ -1,20 +1,20 @@
-import type { EchoProjectId, LearnedRule, ProjectPolicy } from "@echo/contracts";
+import type { SpaceId, LearnedRule, SpacePolicy } from "@echo/contracts";
 import type { EchoClientState } from "../sync/changeFeed.ts";
 
-export function selectProjectPolicy(
+export function selectSpacePolicy(
   state: EchoClientState,
-  echoProjectId: EchoProjectId,
-): ProjectPolicy | null {
-  return state.policies.get(echoProjectId) ?? null;
+  spaceId: SpaceId,
+): SpacePolicy | null {
+  return state.policies.get(spaceId) ?? null;
 }
 
-export function selectProjectRules(
+export function selectSpaceRules(
   state: EchoClientState,
-  echoProjectId: EchoProjectId,
+  spaceId: SpaceId,
 ): ReadonlyArray<LearnedRule> {
   const out: Array<LearnedRule> = [];
   for (const rule of state.rules.values()) {
-    if (rule.echoProjectId === echoProjectId) out.push(rule);
+    if (rule.spaceId === spaceId) out.push(rule);
   }
   return out.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
 }

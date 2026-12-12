@@ -1,10 +1,5 @@
-import type {
-  ActionId,
-  ActionKind,
-  EchoProjectId,
-  EnvironmentId,
-  ThreadId,
-} from "@echo/contracts";
+import { OrbitDiscIcon } from "./OrbitDiscIcon";
+import type { ActionId, ActionKind, SpaceId, EnvironmentId, ThreadId } from "@echo/contracts";
 import {
   AlertTriangleIcon,
   CheckCircle2Icon,
@@ -44,9 +39,9 @@ import {
   buildClusterArcSegments,
   buildRingSegmentArcs,
   computeActionFanPlacements,
-  computeHomeGoalRings,
+  computeRootGoalRings,
   computeOrbitLayout,
-  computeProjectDiscSize,
+  computeSpaceDiscSize,
   evaluateCarryDrop,
   findNearestPlacedMember,
   obAt,
@@ -55,8 +50,7 @@ import {
 } from "./orbitEngine";
 import { buildClusterHeadline } from "./orbitSelectors";
 import {
-  ORBIT_IDLE_UNIT_ID,
-  ORBIT_LOOSE_PROJECT_ID,
+  ORBIT_LOOSE_SPACE_ID,
   type OrbitActionModel,
   type OrbitActionTone,
   type OrbitCluster,
@@ -67,8 +61,8 @@ import {
   type OrbitMetrics,
   type OrbitPlacedMember,
   type OrbitPlacedUnit,
-  type OrbitProjectModel,
-  type OrbitProjectNodeId,
+  type OrbitSpaceModel,
+  type OrbitSpaceNodeId,
   type OrbitRect,
   type OrbitScreenPoint,
   type OrbitThreadModel,
@@ -79,20 +73,20 @@ import {
 export interface OrbitCanvasProps {
   readonly world: OrbitWorldModel;
   readonly metrics: OrbitMetrics;
-  readonly level: "home" | "cluster";
+  readonly level: "root" | "cluster";
   readonly clusterId: string | null;
   readonly clusterPage: number;
   readonly onChangeClusterPage: (page: number) => void;
   readonly focusedUnitId: string | null;
-  readonly focusedProjectId: OrbitProjectNodeId | null;
+  readonly focusedSpaceId: OrbitSpaceNodeId | null;
   readonly selectedActionId: ActionId | null;
   readonly renamingClusterId: string | null;
   readonly onFocusChange: (
     unitId: string | null,
-    projectId: OrbitProjectNodeId | null,
+    spaceId: OrbitSpaceNodeId | null,
     actionId?: ActionId | null,
   ) => void;
-  readonly onOpenProject: (projectId: OrbitProjectNodeId) => void;
+  readonly onOpenSpace: (spaceId: OrbitSpaceNodeId) => void;
   readonly onOpenAction: (actionId: ActionId) => void;
   readonly onOpenThread?: ((environmentId: EnvironmentId, threadId: ThreadId) => void) | undefined;
   readonly onOpenCluster: (clusterId: string) => void;
@@ -100,14 +94,14 @@ export interface OrbitCanvasProps {
   readonly onSelectHeadlineLink: (link: OrbitHeadlineLink) => void;
   readonly onLaidChange?: ((laid: OrbitLaidResult) => void) | undefined;
   readonly keptRects?: ReadonlyArray<OrbitRect> | undefined;
-  readonly highlightedProjectIds?: ReadonlySet<OrbitProjectNodeId> | undefined;
+  readonly highlightedSpaceIds?: ReadonlySet<OrbitSpaceNodeId> | undefined;
 }
 
 interface PickerRequest {
   readonly title: string;
   readonly anchor: OrbitScreenPoint;
   readonly anchorRect: OrbitRect;
-  readonly projectIds: ReadonlyArray<OrbitProjectNodeId>;
+  readonly spaceIds: ReadonlyArray<OrbitSpaceNodeId>;
   readonly clusterId: string | null;
   readonly clusterName: string | null;
 }
@@ -137,10 +131,9 @@ interface CanvasInteractionState {
   readonly picker: PickerRequest | null;
   readonly hoveredUnitId: string | null;
   readonly hoveredHeadUnitId: string | null;
-  readonly hoveredProjectId: OrbitProjectNodeId | null;
+  readonly hoveredSpaceId: OrbitSpaceNodeId | null;
   readonly hoveredActionId: ActionId | null;
-  readonly hoveredOverflowProjectId: OrbitProjectNodeId | null;
-  readonly hoveredIdleId: OrbitProjectNodeId | null;
+  readonly hoveredOverflowSpaceId: OrbitSpaceNodeId | null;
   readonly hoveredDotKey: string | null;
 }
 
@@ -151,10 +144,9 @@ function createEmptyInteractionState(scopeKey: string): CanvasInteractionState {
     picker: null,
     hoveredUnitId: null,
     hoveredHeadUnitId: null,
-    hoveredProjectId: null,
+    hoveredSpaceId: null,
     hoveredActionId: null,
-    hoveredOverflowProjectId: null,
-    hoveredIdleId: null,
+    hoveredOverflowSpaceId: null,
     hoveredDotKey: null,
   };
 }
@@ -182,9 +174,9 @@ const SPRING_EPS = 0.02;
 
 interface GrabSession {
   readonly pointerId: number;
-  readonly kind: "project" | "cluster";
+  readonly kind: "space" | "cluster";
   readonly unitId: string;
-  readonly projectId: OrbitProjectNodeId | null;
+  readonly spaceId: OrbitSpaceNodeId | null;
   readonly fromClusterId: string | null;
   readonly startClient: OrbitScreenPoint;
   readonly startScreen: OrbitScreenPoint;
@@ -214,7 +206,7 @@ interface SpringFrameState {
 interface OrbitDotEntry {
   readonly key: string;
   readonly unitId: string;
-  readonly projectId: OrbitProjectNodeId;
+  readonly spaceId: OrbitSpaceNodeId;
   readonly thread: OrbitThreadModel;
   readonly centerX: number;
   readonly centerY: number;
@@ -292,7 +284,7 @@ function applyOrbitCanvasDotsToDom(
   dotHitMap: ReadonlyMap<string, HTMLDivElement>,
 ): void {
   for (const dot of dots) {
-    const live = springs.get(dot.projectId);
+    const live = springs.get(dot.spaceId);
     const cx = live ? live.x : dot.centerX;
     const cy = live ? live.y : dot.centerY;
     const angle = dot.phase + elapsed * dot.speed;
@@ -544,8 +536,7 @@ function buildRestSnapshot(
       });
     }
     if (unit.plusScreen && unit.overflowCount > 0) {
-      const plusSize =
-        unit.kind === "idle" ? 2.7 * u : 3.6 * u * (unit.dim < 1 ? OB_BACK : 1);
+      const plusSize = 3.6 * u * (unit.dim < 1 ? OB_BACK : 1);
       members.set(`plus:${unit.id}`, {
         x: unit.plusScreen[0],
         y: unit.plusScreen[1],
@@ -553,20 +544,19 @@ function buildRestSnapshot(
       });
     }
     for (const member of unit.visibleMembers) {
-      members.set(member.projectId, {
+      members.set(member.spaceId, {
         x: member.screen[0],
         y: member.screen[1],
         s: member.size,
       });
-      if (unit.kind === "idle") continue;
-      if (laid.solo && member.projectId !== laid.focusedProjectId) continue;
-      const project = world.projectsById.get(member.projectId);
-      if (!project) continue;
-      const isFocusedMember = member.projectId === laid.focusedProjectId;
+      if (laid.solo && member.spaceId !== laid.focusedSpaceId) continue;
+      const space = world.spacesById.get(member.spaceId);
+      if (!space) continue;
+      const isFocusedMember = member.spaceId === laid.focusedSpaceId;
       const memberScale = member.size / baseDiscSize;
       const isLeft = member.world.x < 0;
       const fan = computeActionFanPlacements(
-        project,
+        space,
         member.screen,
         member.size,
         metrics,
@@ -585,7 +575,7 @@ function buildRestSnapshot(
       }
       if (fan.overflowCount > 0) {
         const overflowSlot = computeOverflowFanScreen(
-          project,
+          space,
           member.screen,
           member.size,
           metrics,
@@ -597,7 +587,7 @@ function buildRestSnapshot(
           isLeft,
           laid.frame.c,
         );
-        members.set(`ovf:${project.id}`, {
+        members.set(`ovf:${space.id}`, {
           x: overflowSlot.offset[0],
           y: overflowSlot.offset[1],
           s: overflowSlot.size,
@@ -643,7 +633,7 @@ function degToRad(deg: number): number {
 }
 
 function computeOverflowFanScreen(
-  project: OrbitProjectModel,
+  space: OrbitSpaceModel,
   center: OrbitScreenPoint,
   discSize: number,
   metrics: OrbitMetrics,
@@ -661,7 +651,7 @@ function computeOverflowFanScreen(
 } {
   const u = metrics.u;
   const effLod: 0 | 1 | 2 = focused ? 0 : lod;
-  const rings = computeHomeGoalRings(project, discSize, metrics, memberScale);
+  const rings = computeRootGoalRings(space, discSize, metrics, memberScale);
   const outer = rings.length > 0 ? rings[rings.length - 1]!.radius : discSize / 2;
 
   const n = marksCount + (overflowCount > 0 ? 1 : 0);
@@ -700,11 +690,11 @@ function computeOrderSlotPreviewScreen(
   activeFrame: OrbitFrame,
   metrics: OrbitMetrics,
 ): OrbitScreenPoint | null {
-  if (dragState.orderInsertIndex === null || dragState.unitId === ORBIT_IDLE_UNIT_ID) {
+  if (dragState.orderInsertIndex === null) {
     return null;
   }
   const others = laid.units.filter(
-    (u) => u.kind !== "idle" && !(u.id === dragState.unitId && dragState.fromClusterId === null),
+    (u) => !(u.id === dragState.unitId && dragState.fromClusterId === null),
   );
   if (others.length === 0) {
     return activeFrame.c;
@@ -726,7 +716,7 @@ function computeOrderSlotPreviewScreen(
   }
   const prev = others[idx - 1]!;
   const next = others[idx]!;
-  if ((prev.anchorWorld.x < 0) === (next.anchorWorld.x < 0)) {
+  if (prev.anchorWorld.x < 0 === next.anchorWorld.x < 0) {
     const midWorld: OrbitWorldPoint = {
       x: (prev.anchorWorld.x + next.anchorWorld.x) / 2,
       y: (prev.anchorWorld.y + next.anchorWorld.y) / 2,
@@ -811,9 +801,9 @@ function ClusterInlineRenameInput({
 }
 
 /**
- * Interactive Orbit Galaxy Canvas for Home (`level === "home"`) and Cluster Zoom (`level === "cluster"`).
+ * Interactive Orbit Galaxy Canvas for Root (`level === "root"`) and Cluster Zoom (`level === "cluster"`).
  * Renders ridden-only dashed orbit rings, solid cluster arcs, goal dials, orbiting working thread dots,
- * critically-damped spring transitions, action fans/piles/pills, idle beads, pointer carry/clustering,
+ * critically-damped spring transitions, action fans/piles/pills, pointer carry/clustering,
  * inline cluster rename, cluster pagination, headline quick-links, and overflow picker.
  */
 export function OrbitCanvas({
@@ -824,11 +814,11 @@ export function OrbitCanvas({
   clusterPage,
   onChangeClusterPage,
   focusedUnitId,
-  focusedProjectId,
+  focusedSpaceId,
   selectedActionId,
   renamingClusterId,
   onFocusChange,
-  onOpenProject,
+  onOpenSpace,
   onOpenAction,
   onOpenThread,
   onOpenCluster,
@@ -836,7 +826,7 @@ export function OrbitCanvas({
   onSelectHeadlineLink,
   onLaidChange,
   keptRects,
-  highlightedProjectIds,
+  highlightedSpaceIds,
 }: OrbitCanvasProps) {
   const layoutMode = useOrbitLayoutStore((s) => s.layoutMode);
   const placesByScope = useOrbitLayoutStore((s) => s.placesByScope);
@@ -846,8 +836,8 @@ export function OrbitCanvas({
   const snapshotPlaces = useOrbitLayoutStore((s) => s.snapshotPlaces);
   const setOrder = useOrbitLayoutStore((s) => s.setOrder);
   const createCluster = useOrbitLayoutStore((s) => s.createCluster);
-  const addProjectToCluster = useOrbitLayoutStore((s) => s.addProjectToCluster);
-  const removeProjectFromCluster = useOrbitLayoutStore((s) => s.removeProjectFromCluster);
+  const addSpaceToCluster = useOrbitLayoutStore((s) => s.addSpaceToCluster);
+  const removeSpaceFromCluster = useOrbitLayoutStore((s) => s.removeSpaceFromCluster);
   const renameCluster = useOrbitLayoutStore((s) => s.renameCluster);
   const moveCluster = useOrbitLayoutStore((s) => s.moveCluster);
 
@@ -875,10 +865,9 @@ export function OrbitCanvas({
     picker,
     hoveredUnitId,
     hoveredHeadUnitId,
-    hoveredProjectId,
+    hoveredSpaceId,
     hoveredActionId,
-    hoveredOverflowProjectId,
-    hoveredIdleId,
+    hoveredOverflowSpaceId,
     hoveredDotKey,
   } = activeInteraction;
 
@@ -894,28 +883,20 @@ export function OrbitCanvas({
 
   const setDragState = (value: OrbitDragState | null) =>
     updateInteraction(() => ({ dragState: value }));
-  const setPicker = (value: PickerRequest | null) =>
-    updateInteraction(() => ({ picker: value }));
-  const setHoveredUnitId = (
-    value: string | null | ((prev: string | null) => string | null),
-  ) =>
+  const setPicker = (value: PickerRequest | null) => updateInteraction(() => ({ picker: value }));
+  const setHoveredUnitId = (value: string | null | ((prev: string | null) => string | null)) =>
     updateInteraction((prev) => ({
       hoveredUnitId: typeof value === "function" ? value(prev.hoveredUnitId) : value,
     }));
-  const setHoveredHeadUnitId = (
-    value: string | null | ((prev: string | null) => string | null),
-  ) =>
+  const setHoveredHeadUnitId = (value: string | null | ((prev: string | null) => string | null)) =>
     updateInteraction((prev) => ({
       hoveredHeadUnitId: typeof value === "function" ? value(prev.hoveredHeadUnitId) : value,
     }));
-  const setHoveredProjectId = (
-    value:
-      | OrbitProjectNodeId
-      | null
-      | ((prev: OrbitProjectNodeId | null) => OrbitProjectNodeId | null),
+  const setHoveredSpaceId = (
+    value: OrbitSpaceNodeId | null | ((prev: OrbitSpaceNodeId | null) => OrbitSpaceNodeId | null),
   ) =>
     updateInteraction((prev) => ({
-      hoveredProjectId: typeof value === "function" ? value(prev.hoveredProjectId) : value,
+      hoveredSpaceId: typeof value === "function" ? value(prev.hoveredSpaceId) : value,
     }));
   const setHoveredActionId = (
     value: ActionId | null | ((prev: ActionId | null) => ActionId | null),
@@ -923,28 +904,14 @@ export function OrbitCanvas({
     updateInteraction((prev) => ({
       hoveredActionId: typeof value === "function" ? value(prev.hoveredActionId) : value,
     }));
-  const setHoveredOverflowProjectId = (
-    value:
-      | OrbitProjectNodeId
-      | null
-      | ((prev: OrbitProjectNodeId | null) => OrbitProjectNodeId | null),
+  const setHoveredOverflowSpaceId = (
+    value: OrbitSpaceNodeId | null | ((prev: OrbitSpaceNodeId | null) => OrbitSpaceNodeId | null),
   ) =>
     updateInteraction((prev) => ({
-      hoveredOverflowProjectId:
-        typeof value === "function" ? value(prev.hoveredOverflowProjectId) : value,
+      hoveredOverflowSpaceId:
+        typeof value === "function" ? value(prev.hoveredOverflowSpaceId) : value,
     }));
-  const setHoveredIdleId = (
-    value:
-      | OrbitProjectNodeId
-      | null
-      | ((prev: OrbitProjectNodeId | null) => OrbitProjectNodeId | null),
-  ) =>
-    updateInteraction((prev) => ({
-      hoveredIdleId: typeof value === "function" ? value(prev.hoveredIdleId) : value,
-    }));
-  const setHoveredDotKey = (
-    value: string | null | ((prev: string | null) => string | null),
-  ) =>
+  const setHoveredDotKey = (value: string | null | ((prev: string | null) => string | null)) =>
     updateInteraction((prev) => ({
       hoveredDotKey: typeof value === "function" ? value(prev.hoveredDotKey) : value,
     }));
@@ -976,10 +943,9 @@ export function OrbitCanvas({
     updateInteraction(() => ({
       hoveredUnitId: null,
       hoveredHeadUnitId: null,
-      hoveredProjectId: null,
+      hoveredSpaceId: null,
       hoveredActionId: null,
-      hoveredOverflowProjectId: null,
-      hoveredIdleId: null,
+      hoveredOverflowSpaceId: null,
       hoveredDotKey: null,
     }));
   };
@@ -1002,25 +968,25 @@ export function OrbitCanvas({
     }, 110);
   };
 
-  const enterOverflowHover = (projectId: OrbitProjectNodeId) => {
+  const enterOverflowHover = (spaceId: OrbitSpaceNodeId) => {
     if (overflowLeaveTimerRef.current !== null) {
       window.clearTimeout(overflowLeaveTimerRef.current);
       overflowLeaveTimerRef.current = null;
     }
-    setHoveredOverflowProjectId(projectId);
+    setHoveredOverflowSpaceId(spaceId);
   };
 
-  const leaveOverflowHover = (projectId: OrbitProjectNodeId) => {
+  const leaveOverflowHover = (spaceId: OrbitSpaceNodeId) => {
     if (overflowLeaveTimerRef.current !== null) {
       window.clearTimeout(overflowLeaveTimerRef.current);
     }
     overflowLeaveTimerRef.current = window.setTimeout(() => {
       overflowLeaveTimerRef.current = null;
-      setHoveredOverflowProjectId((prev) => (prev === projectId ? null : prev));
+      setHoveredOverflowSpaceId((prev) => (prev === spaceId ? null : prev));
     }, 110);
   };
 
-  // Cancel active grab session & hover timers when switching between Home and Cluster views
+  // Cancel active grab session & hover timers when switching between Root and Cluster views
   const resetScopeSession = useEffectEvent(() => {
     grabRef.current = null;
     cancelHoverTimers();
@@ -1033,19 +999,19 @@ export function OrbitCanvas({
     }
   }, [viewScopeKey]);
 
-  const scope = level === "cluster" && clusterId ? `cluster:${clusterId}` : "home";
+  const scope = level === "cluster" && clusterId ? `cluster:${clusterId}` : "root";
   const scopePlaces = placesByScope[scope] ?? {};
   const scopeOrder = orderByScope[scope] ?? [];
 
-  // Pass heldUnitId/heldWorld into layout for all active carries (including projects torn out of a cluster,
-  // where excludedProjectId splits the project into its own held unit so the rest of the galaxy stays calm).
+  // Pass heldUnitId/heldWorld into layout for all active carries (including spaces torn out of a cluster,
+  // where excludedSpaceId splits the space into its own held unit so the rest of the galaxy stays calm).
   const effFocusedUnitId = dragState?.active ? null : focusedUnitId;
-  const effFocusedProjectId = dragState?.active ? null : focusedProjectId;
-  const excludedProjectId: OrbitProjectNodeId | null =
-    dragState?.active && dragState.fromClusterId ? dragState.projectId : null;
+  const effFocusedSpaceId = dragState?.active ? null : focusedSpaceId;
+  const excludedSpaceId: OrbitSpaceNodeId | null =
+    dragState?.active && dragState.fromClusterId ? dragState.spaceId : null;
   const heldUnitId = dragState?.active
-    ? dragState.kind === "project" && dragState.fromClusterId !== null
-      ? dragState.projectId
+    ? dragState.kind === "space" && dragState.fromClusterId !== null
+      ? dragState.spaceId
       : dragState.unitId
     : null;
   const heldWorld = dragState?.active ? dragState.world : null;
@@ -1060,10 +1026,10 @@ export function OrbitCanvas({
     places: scopePlaces,
     order: scopeOrder,
     focusedUnitId: effFocusedUnitId,
-    focusedProjectId: effFocusedProjectId,
+    focusedSpaceId: effFocusedSpaceId,
     heldUnitId,
     heldWorld,
-    excludedProjectId,
+    excludedSpaceId,
     kept: keptRects,
   });
 
@@ -1089,28 +1055,26 @@ export function OrbitCanvas({
   const u = metrics.u;
   const baseDiscSize = 4.6 * u;
 
-  // Check if a project being torn out of a cluster was excluded from laid.units (render it smoothly under hand)
-  const tornOutProjectId: OrbitProjectNodeId | null =
+  // Check if a space being torn out of a cluster was excluded from laid.units (render it smoothly under hand)
+  const tornOutSpaceId: OrbitSpaceNodeId | null =
     dragState?.active &&
-    dragState.kind === "project" &&
+    dragState.kind === "space" &&
     dragState.fromClusterId !== null &&
-    dragState.projectId !== null &&
-    !laid.units.some((unit) =>
-      unit.visibleMembers.some((m) => m.projectId === dragState.projectId),
-    )
-      ? dragState.projectId
+    dragState.spaceId !== null &&
+    !laid.units.some((unit) => unit.visibleMembers.some((m) => m.spaceId === dragState.spaceId))
+      ? dragState.spaceId
       : null;
 
   const floatingCarriedMember: OrbitPlacedMember | null = (() => {
-    if (!tornOutProjectId || !dragState?.active) return null;
+    if (!tornOutSpaceId || !dragState?.active) return null;
     const carryPx = obPx(dragState.world, activeFrame, metrics);
     const scale = laid.lod > 1 ? OB_LEAST : 1;
     return {
-      projectId: tornOutProjectId,
+      spaceId: tornOutSpaceId,
       angle: Math.atan2(carryPx[1] - activeFrame.c[1], carryPx[0] - activeFrame.c[0]),
       world: dragState.world,
       screen: carryPx,
-      size: computeProjectDiscSize(metrics, 1, scale),
+      size: computeSpaceDiscSize(metrics, 1, scale),
       dim: 1,
       scale,
     };
@@ -1121,9 +1085,7 @@ export function OrbitCanvas({
 
   for (const unit of laid.units) {
     const isDraggedUnit =
-      dragState?.active === true &&
-      dragState.kind === "cluster" &&
-      dragState.unitId === unit.id;
+      dragState?.active === true && dragState.kind === "cluster" && dragState.unitId === unit.id;
 
     if (unit.headScreen) {
       targetMembers.set(`head:${unit.id}`, {
@@ -1135,8 +1097,7 @@ export function OrbitCanvas({
     }
 
     if (unit.plusScreen && unit.overflowCount > 0) {
-      const plusSize =
-        unit.kind === "idle" ? 2.7 * u : 3.6 * u * (unit.dim < 1 ? OB_BACK : 1);
+      const plusSize = 3.6 * u * (unit.dim < 1 ? OB_BACK : 1);
       targetMembers.set(`plus:${unit.id}`, {
         x: unit.plusScreen[0],
         y: unit.plusScreen[1],
@@ -1148,22 +1109,17 @@ export function OrbitCanvas({
     for (const member of unit.visibleMembers) {
       const isDraggedMember =
         dragState?.active === true &&
-        ((dragState.kind === "project" && dragState.projectId === member.projectId) ||
-          isDraggedUnit);
+        ((dragState.kind === "space" && dragState.spaceId === member.spaceId) || isDraggedUnit);
 
       let tx = member.screen[0];
       let ty = member.screen[1];
-      if (
-        dragState?.active &&
-        dragState.kind === "project" &&
-        dragState.projectId === member.projectId
-      ) {
+      if (dragState?.active && dragState.kind === "space" && dragState.spaceId === member.spaceId) {
         const carryPx = obPx(dragState.world, activeFrame, metrics);
         tx = carryPx[0];
         ty = carryPx[1];
       }
 
-      targetMembers.set(member.projectId, {
+      targetMembers.set(member.spaceId, {
         x: tx,
         y: ty,
         s: member.size,
@@ -1173,7 +1129,7 @@ export function OrbitCanvas({
   }
 
   if (floatingCarriedMember) {
-    targetMembers.set(floatingCarriedMember.projectId, {
+    targetMembers.set(floatingCarriedMember.spaceId, {
       x: floatingCarriedMember.screen[0],
       y: floatingCarriedMember.screen[1],
       s: floatingCarriedMember.size,
@@ -1181,12 +1137,14 @@ export function OrbitCanvas({
     });
   }
 
-  const getAnimatedMember = (member: OrbitPlacedMember): {
+  const getAnimatedMember = (
+    member: OrbitPlacedMember,
+  ): {
     readonly x: number;
     readonly y: number;
     readonly size: number;
   } => {
-    const tgt = targetMembers.get(member.projectId);
+    const tgt = targetMembers.get(member.spaceId);
     if (tgt?.immediate || matchingSnapshot === null) {
       return {
         x: tgt?.x ?? member.screen[0],
@@ -1194,7 +1152,7 @@ export function OrbitCanvas({
         size: tgt?.s ?? member.size,
       };
     }
-    const s = matchingSnapshot.members.get(member.projectId);
+    const s = matchingSnapshot.members.get(member.spaceId);
     if (s) {
       return { x: s.x, y: s.y, size: s.s };
     }
@@ -1222,22 +1180,19 @@ export function OrbitCanvas({
     if (!unit.plusScreen || unit.overflowCount <= 0) return null;
     const key = `plus:${unit.id}`;
     const tgt = targetMembers.get(key);
-    const fallbackSize =
-      unit.kind === "idle" ? 2.7 * u : 3.6 * u * (unit.dim < 1 ? OB_BACK : 1);
+    const fallbackSize = 3.6 * u * (unit.dim < 1 ? OB_BACK : 1);
     if (tgt?.immediate || matchingSnapshot === null) {
       return tgt
         ? { screen: [tgt.x, tgt.y], size: tgt.s }
         : { screen: unit.plusScreen, size: fallbackSize };
     }
     const s = matchingSnapshot.members.get(key);
-    return s
-      ? { screen: [s.x, s.y], size: s.s }
-      : { screen: unit.plusScreen, size: fallbackSize };
+    return s ? { screen: [s.x, s.y], size: s.s } : { screen: unit.plusScreen, size: fallbackSize };
   };
 
   // Compute action fans & overflow slots with continuous animated memberScale + canonical isLeft + activeFrame.c
   const memberFanMap = new Map<
-    OrbitProjectNodeId,
+    OrbitSpaceNodeId,
     {
       readonly fan: ReturnType<typeof computeActionFanPlacements>;
       readonly overflowSlot: ReturnType<typeof computeOverflowFanScreen> | null;
@@ -1249,13 +1204,13 @@ export function OrbitCanvas({
     isFocusedMember: boolean,
     immediate: boolean,
   ) => {
-    const project = world.projectsById.get(member.projectId);
-    if (!project) return;
+    const space = world.spacesById.get(member.spaceId);
+    if (!space) return;
     const anim = getAnimatedMember(member);
     const memberScale = anim.size / baseDiscSize;
     const isLeft = member.world.x < 0;
     const fan = computeActionFanPlacements(
-      project,
+      space,
       [anim.x, anim.y],
       anim.size,
       metrics,
@@ -1268,7 +1223,7 @@ export function OrbitCanvas({
     const overflowSlot =
       fan.overflowCount > 0
         ? computeOverflowFanScreen(
-            project,
+            space,
             [anim.x, anim.y],
             anim.size,
             metrics,
@@ -1281,7 +1236,7 @@ export function OrbitCanvas({
             activeFrame.c,
           )
         : null;
-    memberFanMap.set(project.id, { fan, overflowSlot });
+    memberFanMap.set(space.id, { fan, overflowSlot });
 
     for (const mark of fan.marks) {
       targetMembers.set(`act:${mark.action.id}`, {
@@ -1292,7 +1247,7 @@ export function OrbitCanvas({
       });
     }
     if (overflowSlot) {
-      targetMembers.set(`ovf:${project.id}`, {
+      targetMembers.set(`ovf:${space.id}`, {
         x: overflowSlot.offset[0],
         y: overflowSlot.offset[1],
         s: overflowSlot.size,
@@ -1302,18 +1257,14 @@ export function OrbitCanvas({
   };
 
   for (const unit of laid.units) {
-    if (unit.kind === "idle") continue;
     const isDraggedUnit =
-      dragState?.active === true &&
-      dragState.kind === "cluster" &&
-      dragState.unitId === unit.id;
+      dragState?.active === true && dragState.kind === "cluster" && dragState.unitId === unit.id;
     for (const member of unit.visibleMembers) {
-      if (laid.solo && member.projectId !== laid.focusedProjectId) continue;
-      const isFocusedMember = member.projectId === laid.focusedProjectId;
+      if (laid.solo && member.spaceId !== laid.focusedSpaceId) continue;
+      const isFocusedMember = member.spaceId === laid.focusedSpaceId;
       const isDraggedMember =
         dragState?.active === true &&
-        ((dragState.kind === "project" && dragState.projectId === member.projectId) ||
-          isDraggedUnit);
+        ((dragState.kind === "space" && dragState.spaceId === member.spaceId) || isDraggedUnit);
       registerMemberActionTargets(member, isFocusedMember, isDraggedMember);
     }
   }
@@ -1321,11 +1272,8 @@ export function OrbitCanvas({
     registerMemberActionTargets(floatingCarriedMember, false, true);
   }
 
-  // Helper: snapshot all currently placed unplaced units before Free-mode mutations so untouched projects stay put
-  const snapshotUnplacedUnits = (
-    baseLaid: OrbitLaidResult,
-    excludeIds: ReadonlySet<string>,
-  ) => {
+  // Helper: snapshot all currently placed unplaced units before Free-mode mutations so untouched spaces stay put
+  const snapshotUnplacedUnits = (baseLaid: OrbitLaidResult, excludeIds: ReadonlySet<string>) => {
     if (layoutMode !== "") return;
     const k = metrics.k || 1;
     const entries: Array<{ readonly id: string; readonly world: OrbitWorldPoint }> = [];
@@ -1353,7 +1301,7 @@ export function OrbitCanvas({
       if (dist < 0.9 * metrics.u) return;
       grab.active = true;
       clearAllHoverStates();
-      if (focusedUnitId !== null || focusedProjectId !== null || selectedActionId !== null) {
+      if (focusedUnitId !== null || focusedSpaceId !== null || selectedActionId !== null) {
         onFocusChange(null, null, null);
       }
       if (renamingClusterId !== null) {
@@ -1378,7 +1326,7 @@ export function OrbitCanvas({
       world,
       dragKind: grab.kind,
       unitId: grab.unitId,
-      projectId: grab.projectId,
+      spaceId: grab.spaceId,
       fromClusterId: grab.fromClusterId,
       pointerScreen,
       startScreen: grab.startScreen,
@@ -1388,7 +1336,7 @@ export function OrbitCanvas({
       level,
       clusterId,
       clusterPage,
-      excludedProjectId: grab.fromClusterId ? grab.projectId : null,
+      excludedSpaceId: grab.fromClusterId ? grab.spaceId : null,
     });
 
     // Inside cluster zoom view, disable creating/joining sub-clusters
@@ -1432,26 +1380,26 @@ export function OrbitCanvas({
 
     const k = metrics.k || 1;
 
-    // 1. Project dropped onto another real project -> create a new cluster & start inline rename
+    // 1. Space dropped onto another real space -> create a new cluster & start inline rename
     if (
-      level === "home" &&
-      drag.joinTarget?.kind === "project" &&
-      drag.projectId &&
-      drag.projectId !== ORBIT_LOOSE_PROJECT_ID
+      level === "root" &&
+      drag.joinTarget?.kind === "space" &&
+      drag.spaceId &&
+      drag.spaceId !== ORBIT_LOOSE_SPACE_ID
     ) {
-      const targetProjectId = drag.joinTarget.projectId;
+      const targetSpaceId = drag.joinTarget.spaceId;
       const targetUnit = grab.baseLaid.units.find((u) =>
-        u.visibleMembers.some((m) => m.projectId === targetProjectId),
+        u.visibleMembers.some((m) => m.spaceId === targetSpaceId),
       );
-      const exclude = new Set<string>([targetProjectId, drag.projectId, drag.unitId]);
+      const exclude = new Set<string>([targetSpaceId, drag.spaceId, drag.unitId]);
       if (targetUnit) exclude.add(targetUnit.id);
       snapshotUnplacedUnits(grab.baseLaid, exclude);
 
       const anchorWorld = targetUnit?.anchorWorld ?? drag.world;
-      const orderedPair: ReadonlyArray<EchoProjectId> =
+      const orderedPair: ReadonlyArray<SpaceId> =
         drag.joinTarget.insertAfter === false
-          ? [drag.projectId as EchoProjectId, targetProjectId]
-          : [targetProjectId, drag.projectId as EchoProjectId];
+          ? [drag.spaceId as SpaceId, targetSpaceId]
+          : [targetSpaceId, drag.spaceId as SpaceId];
       const created = createCluster(orderedPair, {
         at: { x: anchorWorld.x / k, y: anchorWorld.y / k },
         scope,
@@ -1462,17 +1410,17 @@ export function OrbitCanvas({
       return;
     }
 
-    // 2. Project dropped onto an existing cluster -> add to cluster (computed in landscape world y)
+    // 2. Space dropped onto an existing cluster -> add to cluster (computed in landscape world y)
     if (
-      level === "home" &&
+      level === "root" &&
       drag.joinTarget?.kind === "cluster" &&
-      drag.projectId &&
-      drag.projectId !== ORBIT_LOOSE_PROJECT_ID
+      drag.spaceId &&
+      drag.spaceId !== ORBIT_LOOSE_SPACE_ID
     ) {
       const targetClusterId = drag.joinTarget.clusterId;
       snapshotUnplacedUnits(
         grab.baseLaid,
-        new Set<string>([drag.unitId, drag.projectId, targetClusterId]),
+        new Set<string>([drag.unitId, drag.spaceId, targetClusterId]),
       );
 
       const targetUnit = grab.baseLaid.units.find((u) => u.id === targetClusterId);
@@ -1489,29 +1437,25 @@ export function OrbitCanvas({
           insertIndex = undefined;
         } else {
           const slotWorld = obAt(drag.joinTarget.slotScreen, grab.baseLaid.frame, metrics);
-          const otherVisible = targetUnit.visibleMembers.filter(
-            (m) => m.projectId !== drag.projectId,
-          );
+          const otherVisible = targetUnit.visibleMembers.filter((m) => m.spaceId !== drag.spaceId);
           const visIdx = otherVisible.findIndex((m) => slotWorld.y < m.world.y);
           if (visIdx >= 0) {
-            const beforeProjectId = otherVisible[visIdx]!.projectId;
+            const beforeSpaceId = otherVisible[visIdx]!.spaceId;
             if (targetCluster) {
-              const otherClusterProjects = targetCluster.projects.filter(
-                (pid) => pid !== drag.projectId,
-              );
-              const clusterIdx = otherClusterProjects.indexOf(beforeProjectId as EchoProjectId);
+              const otherClusterSpaces = targetCluster.spaces.filter((pid) => pid !== drag.spaceId);
+              const clusterIdx = otherClusterSpaces.indexOf(beforeSpaceId as SpaceId);
               insertIndex = clusterIdx >= 0 ? clusterIdx : visIdx;
             } else {
               insertIndex = visIdx;
             }
           } else {
             insertIndex = targetCluster
-              ? targetCluster.projects.filter((pid) => pid !== drag.projectId).length
+              ? targetCluster.spaces.filter((pid) => pid !== drag.spaceId).length
               : otherVisible.length;
           }
         }
       }
-      addProjectToCluster(targetClusterId, drag.projectId as EchoProjectId, insertIndex, scope);
+      addSpaceToCluster(targetClusterId, drag.spaceId as SpaceId, insertIndex, scope);
       return;
     }
 
@@ -1519,7 +1463,7 @@ export function OrbitCanvas({
     if (layoutMode === "needs") {
       toastManager.add({
         title: "This layout keeps what needs you nearest the centre.",
-        description: "Switch to Free layout to drag and place projects by hand.",
+        description: "Switch to Free layout to drag and place spaces by hand.",
         actionProps: {
           children: "Place by hand",
           onClick: () => {
@@ -1531,51 +1475,44 @@ export function OrbitCanvas({
     }
 
     if (layoutMode === "order") {
-      // Idle bead string is excluded from reordering
-      if (drag.unitId === ORBIT_IDLE_UNIT_ID) {
-        return;
-      }
-
       const isTearingOut =
-        drag.kind === "project" &&
+        drag.kind === "space" &&
         drag.fromClusterId !== null &&
-        drag.projectId !== null &&
-        drag.projectId !== ORBIT_LOOSE_PROJECT_ID;
+        drag.spaceId !== null &&
+        drag.spaceId !== ORBIT_LOOSE_SPACE_ID;
 
       const sourceCluster =
         isTearingOut && drag.fromClusterId
           ? (world.clusters.find((c) => c.id === drag.fromClusterId) ?? null)
           : null;
       const remainingAfterTear =
-        sourceCluster && drag.projectId
-          ? sourceCluster.projects.filter((id) => id !== drag.projectId)
+        sourceCluster && drag.spaceId
+          ? sourceCluster.spaces.filter((id) => id !== drag.spaceId)
           : [];
 
-      if (isTearingOut && drag.fromClusterId && drag.projectId) {
-        removeProjectFromCluster(drag.fromClusterId, drag.projectId as EchoProjectId);
+      if (isTearingOut && drag.fromClusterId && drag.spaceId) {
+        removeSpaceFromCluster(drag.fromClusterId, drag.spaceId as SpaceId);
       }
 
       if (drag.orderInsertIndex !== null) {
-        const draggedId =
-          isTearingOut && drag.projectId ? drag.projectId : drag.unitId;
-        const nonIdleIds: Array<string> = [];
+        const draggedId = isTearingOut && drag.spaceId ? drag.spaceId : drag.unitId;
+        const orderedIds: Array<string> = [];
         for (const u of grab.baseLaid.units) {
-          if (u.kind === "idle") continue;
           if (isTearingOut && u.id === drag.fromClusterId) {
-            // Keep still-living cluster ID in place, or replace dissolved 2-project cluster with its survivor
+            // Keep still-living cluster ID in place, or replace dissolved 2-space cluster with its survivor
             if (remainingAfterTear.length >= 2) {
-              nonIdleIds.push(u.id);
+              orderedIds.push(u.id);
             } else if (remainingAfterTear.length === 1 && remainingAfterTear[0]) {
-              nonIdleIds.push(remainingAfterTear[0]);
+              orderedIds.push(remainingAfterTear[0]);
             }
             continue;
           }
           if (u.id === draggedId) continue;
-          nonIdleIds.push(u.id);
+          orderedIds.push(u.id);
         }
-        const clampedIdx = Math.max(0, Math.min(nonIdleIds.length, drag.orderInsertIndex));
-        nonIdleIds.splice(clampedIdx, 0, draggedId);
-        setOrder(scope, nonIdleIds);
+        const clampedIdx = Math.max(0, Math.min(orderedIds.length, drag.orderInsertIndex));
+        orderedIds.splice(clampedIdx, 0, draggedId);
+        setOrder(scope, orderedIds);
       }
       return;
     }
@@ -1587,31 +1524,18 @@ export function OrbitCanvas({
     }
 
     const excludeSnapshot = new Set<string>([drag.unitId]);
-    if (drag.projectId) excludeSnapshot.add(drag.projectId);
+    if (drag.spaceId) excludeSnapshot.add(drag.spaceId);
     snapshotUnplacedUnits(grab.baseLaid, excludeSnapshot);
 
     const commitWorld = drag.landWorld ?? drag.world;
     const unscaledWorld = { x: commitWorld.x / k, y: commitWorld.y / k };
     if (drag.kind === "cluster") {
-      if (drag.unitId === ORBIT_IDLE_UNIT_ID) {
-        setPlace(scope, ORBIT_IDLE_UNIT_ID, unscaledWorld);
-      } else {
-        moveCluster(drag.unitId, unscaledWorld, scope);
-      }
+      moveCluster(drag.unitId, unscaledWorld, scope);
       return;
     }
 
-    if (
-      drag.fromClusterId &&
-      drag.projectId &&
-      drag.projectId !== ORBIT_LOOSE_PROJECT_ID
-    ) {
-      removeProjectFromCluster(
-        drag.fromClusterId,
-        drag.projectId as EchoProjectId,
-        scope,
-        unscaledWorld,
-      );
+    if (drag.fromClusterId && drag.spaceId && drag.spaceId !== ORBIT_LOOSE_SPACE_ID) {
+      removeSpaceFromCluster(drag.fromClusterId, drag.spaceId as SpaceId, scope, unscaledWorld);
       return;
     }
 
@@ -1644,9 +1568,9 @@ export function OrbitCanvas({
   const beginGrab = (
     event: ReactPointerEvent<HTMLElement>,
     opts: {
-      readonly kind: "project" | "cluster";
+      readonly kind: "space" | "cluster";
       readonly unitId: string;
-      readonly projectId: OrbitProjectNodeId | null;
+      readonly spaceId: OrbitSpaceNodeId | null;
       readonly fromClusterId: string | null;
       readonly itemScreen: OrbitScreenPoint;
     },
@@ -1655,13 +1579,10 @@ export function OrbitCanvas({
     const canvasEl = canvasRef.current;
     if (!canvasEl) return;
     const rect = canvasEl.getBoundingClientRect();
-    const pointerInCanvas: OrbitScreenPoint = [
-      event.clientX - rect.left,
-      event.clientY - rect.top,
-    ];
+    const pointerInCanvas: OrbitScreenPoint = [event.clientX - rect.left, event.clientY - rect.top];
     // Recompute calm rest layout if starting a drag while focused so drop targets & slots never misalign
     const calmBaseLaid =
-      laid.focusedUnitId !== null || laid.focusedProjectId !== null
+      laid.focusedUnitId !== null || laid.focusedSpaceId !== null
         ? computeOrbitLayout({
             world,
             metrics,
@@ -1672,7 +1593,7 @@ export function OrbitCanvas({
             places: scopePlaces,
             order: scopeOrder,
             focusedUnitId: null,
-            focusedProjectId: null,
+            focusedSpaceId: null,
             kept: keptRects,
           })
         : laid;
@@ -1681,7 +1602,7 @@ export function OrbitCanvas({
       pointerId: event.pointerId,
       kind: opts.kind,
       unitId: opts.unitId,
-      projectId: opts.projectId,
+      spaceId: opts.spaceId,
       fromClusterId: opts.fromClusterId,
       startClient: [event.clientX, event.clientY],
       startScreen: opts.itemScreen,
@@ -1696,7 +1617,7 @@ export function OrbitCanvas({
 
   const isClickSwallowed = (): boolean => swallowClicksRef.current;
 
-  // Background click: calm/unfocus (or focus nearest project within 4u matching mockup OB_BESIDE)
+  // Background click: calm/unfocus (or focus nearest space within 4u matching mockup OB_BESIDE)
   const handleCanvasBackgroundClick = (event: ReactMouseEvent<HTMLDivElement>) => {
     if (isClickSwallowed()) return;
     const target = event.target as HTMLElement | null;
@@ -1709,20 +1630,16 @@ export function OrbitCanvas({
       const rect = canvasEl.getBoundingClientRect();
       const pt: OrbitScreenPoint = [event.clientX - rect.left, event.clientY - rect.top];
       const nearby = findNearestPlacedMember(laid.units, pt, 4 * metrics.u);
-      if (nearby && nearby.unit.kind !== "idle") {
-        if (nearby.member.projectId !== focusedProjectId) {
-          const p = world.projectsById.get(nearby.member.projectId);
-          onFocusChange(
-            nearby.unit.id,
-            nearby.member.projectId,
-            p?.openActions[0]?.id ?? null,
-          );
+      if (nearby) {
+        if (nearby.member.spaceId !== focusedSpaceId) {
+          const p = world.spacesById.get(nearby.member.spaceId);
+          onFocusChange(nearby.unit.id, nearby.member.spaceId, p?.openActions[0]?.id ?? null);
           return;
         }
       }
     }
 
-    if (focusedUnitId !== null || focusedProjectId !== null || selectedActionId !== null) {
+    if (focusedUnitId !== null || focusedSpaceId !== null || selectedActionId !== null) {
       onFocusChange(null, null, null);
     }
     if (renamingClusterId !== null) {
@@ -1732,43 +1649,31 @@ export function OrbitCanvas({
 
   // Compute active cluster metadata when level === "cluster"
   const activeCluster: OrbitCluster | null =
-    level === "cluster" && clusterId && clusterId !== ORBIT_IDLE_UNIT_ID
+    level === "cluster" && clusterId
       ? (world.clusters.find((c) => c.id === clusterId) ?? null)
       : null;
 
-  const clusterMembers: ReadonlyArray<OrbitProjectModel> =
-    level === "cluster"
-      ? clusterId === ORBIT_IDLE_UNIT_ID
-        ? world.idleProjects
-        : activeCluster
-          ? activeCluster.projects
-              .map((pid) => world.projectsById.get(pid))
-              .filter((p): p is OrbitProjectModel => p !== undefined)
-          : []
-      : [];
+  const clusterMembers: ReadonlyArray<OrbitSpaceModel> = activeCluster
+    ? activeCluster.spaces
+        .map((id) => world.spacesById.get(id))
+        .filter((space): space is OrbitSpaceModel => space !== undefined)
+    : [];
 
   const totalClusterPages = Math.max(1, Math.ceil(clusterMembers.length / CLUSTER_PAGE_SIZE));
   const safeClusterPage = Math.max(0, Math.min(clusterPage, totalClusterPages - 1));
   const pageStart = safeClusterPage * CLUSTER_PAGE_SIZE;
   const pageEnd = Math.min(clusterMembers.length, pageStart + CLUSTER_PAGE_SIZE);
 
-  // Headline & quick-links for Home vs Cluster view
-  const headlineText =
-    level === "cluster"
-      ? activeCluster
-        ? buildClusterHeadline(activeCluster, clusterMembers)
-        : clusterId === ORBIT_IDLE_UNIT_ID
-          ? `${clusterMembers.length} idle ${clusterMembers.length === 1 ? "project" : "projects"}.`
-          : world.headline
-      : world.headline;
+  // Headline & quick-links for Root vs Cluster view
+  const headlineText = activeCluster
+    ? buildClusterHeadline(activeCluster, clusterMembers)
+    : world.headline;
 
   const headlineSub =
     level === "cluster"
       ? (() => {
           const working = clusterMembers.reduce((sum, p) => sum + p.workingCount, 0);
-          return working > 0
-            ? `${working} ${working === 1 ? "thread" : "threads"} working`
-            : null;
+          return working > 0 ? `${working} ${working === 1 ? "thread" : "threads"} working` : null;
         })()
       : world.headlineSub;
 
@@ -1776,7 +1681,7 @@ export function OrbitCanvas({
     level === "cluster"
       ? (() => {
           const memberIdSet = new Set(clusterMembers.map((p) => p.id));
-          return world.openActions.filter((a) => memberIdSet.has(a.projectNodeId));
+          return world.openActions.filter((a) => memberIdSet.has(a.spaceNodeId));
         })()
       : world.openActions;
 
@@ -1785,8 +1690,8 @@ export function OrbitCanvas({
       ? scopedOpenActions.slice(0, 3).map((a) => ({
           id: `hl:${a.id}`,
           actionId: a.id,
-          projectNodeId: a.projectNodeId,
-          projectName: world.projectsById.get(a.projectNodeId)?.name ?? "No project",
+          spaceNodeId: a.spaceNodeId,
+          spaceName: world.spacesById.get(a.spaceNodeId)?.name ?? "No space",
           label: shortActionLabel(a.ask, 28),
           tone: a.tone,
         }))
@@ -1818,10 +1723,7 @@ export function OrbitCanvas({
     : null;
 
   const isHeadHoverDimActive =
-    !laid.focusedUnitId &&
-    !laid.solo &&
-    !dragState?.active &&
-    hoveredHeadUnitId !== null;
+    !laid.focusedUnitId && !laid.solo && !dragState?.active && hoveredHeadUnitId !== null;
 
   const getUnitEffectiveDim = (unit: OrbitPlacedUnit): number => {
     if (hoveredUnitId === unit.id || hoveredHeadUnitId === unit.id) return 1;
@@ -1854,11 +1756,7 @@ export function OrbitCanvas({
     ) {
       opacity = Math.max(opacity, OB_RING.hand);
     }
-    if (
-      focusedUnit &&
-      !laid.solo &&
-      Math.abs(focusedUnit.orbitRadius - radius) < 0.06
-    ) {
+    if (focusedUnit && !laid.solo && Math.abs(focusedUnit.orbitRadius - radius) < 0.06) {
       opacity = Math.max(opacity, OB_RING.focus);
     }
     if (hoveredUnit && Math.abs(hoveredUnit.orbitRadius - radius) < 0.06) {
@@ -1878,7 +1776,7 @@ export function OrbitCanvas({
     readonly arcs: ReturnType<typeof buildRingSegmentArcs>;
   }> = [];
   const nextDotEntries: Array<OrbitDotEntry> = [];
-  const memberOuterRadiusMap = new Map<OrbitProjectNodeId, number>();
+  const memberOuterRadiusMap = new Map<OrbitSpaceNodeId, number>();
 
   const collectMemberRingsAndDots = (
     unitId: string,
@@ -1886,14 +1784,14 @@ export function OrbitCanvas({
     isFocusedMember: boolean,
     includeWorkingDots: boolean,
   ) => {
-    const project = world.projectsById.get(member.projectId);
-    if (!project) return;
+    const space = world.spacesById.get(member.spaceId);
+    if (!space) return;
 
     const anim = getAnimatedMember(member);
     const ringScale = anim.size / baseDiscSize;
-    const goalRings = computeHomeGoalRings(project, anim.size, metrics, ringScale);
+    const goalRings = computeRootGoalRings(space, anim.size, metrics, ringScale);
     const memberDim = getMemberEffectiveDim(unitId, member, isFocusedMember);
-    const isHovered = hoveredProjectId === project.id || hoveredHeadUnitId === unitId;
+    const isHovered = hoveredSpaceId === space.id || hoveredHeadUnitId === unitId;
     const isMuted = !isFocusedMember && !isHovered && memberDim < 0.99;
 
     let outerRadius = anim.size / 2;
@@ -1908,7 +1806,7 @@ export function OrbitCanvas({
         ring.width,
       );
       goalRingDrawList.push({
-        key: `dial:${project.id}:${ring.goal.id}`,
+        key: `dial:${space.id}:${ring.goal.id}`,
         x: anim.x,
         y: anim.y,
         radius: ring.radius,
@@ -1917,17 +1815,15 @@ export function OrbitCanvas({
         arcs,
       });
     }
-    memberOuterRadiusMap.set(project.id, outerRadius);
+    memberOuterRadiusMap.set(space.id, outerRadius);
 
     if (includeWorkingDots) {
-      const workingThreads = project.activeThreads
-        .filter((t) => t.status === "working")
-        .slice(0, 5);
+      const workingThreads = space.activeThreads.filter((t) => t.status === "working").slice(0, 5);
       workingThreads.forEach((thread, idx) => {
         nextDotEntries.push({
-          key: `dot:${project.id}:${thread.key}`,
+          key: `dot:${space.id}:${thread.key}`,
           unitId,
-          projectId: project.id,
+          spaceId: space.id,
           thread,
           centerX: anim.x,
           centerY: anim.y,
@@ -1942,19 +1838,13 @@ export function OrbitCanvas({
   };
 
   for (const unit of laid.units) {
-    if (unit.kind === "idle") continue;
     for (const member of unit.visibleMembers) {
-      if (laid.solo && member.projectId !== laid.focusedProjectId) continue;
-      collectMemberRingsAndDots(
-        unit.id,
-        member,
-        member.projectId === laid.focusedProjectId,
-        true,
-      );
+      if (laid.solo && member.spaceId !== laid.focusedSpaceId) continue;
+      collectMemberRingsAndDots(unit.id, member, member.spaceId === laid.focusedSpaceId, true);
     }
   }
   if (floatingCarriedMember) {
-    collectMemberRingsAndDots(floatingCarriedMember.projectId, floatingCarriedMember, false, false);
+    collectMemberRingsAndDots(floatingCarriedMember.spaceId, floatingCarriedMember, false, false);
   }
 
   const isDragActive = dragState?.active === true;
@@ -1982,7 +1872,13 @@ export function OrbitCanvas({
       });
     }
 
-    stepOrStartSim(sim, currentViewportKey, dotElRefs.current, dotHitRefs.current, setSpringSnapshot);
+    stepOrStartSim(
+      sim,
+      currentViewportKey,
+      dotElRefs.current,
+      dotHitRefs.current,
+      setSpringSnapshot,
+    );
   }, [
     laid.frame,
     targetMembers,
@@ -2016,7 +1912,7 @@ export function OrbitCanvas({
   const openPickerAt = (
     rect: OrbitRect,
     title: string,
-    projectIds: ReadonlyArray<OrbitProjectNodeId>,
+    spaceIds: ReadonlyArray<OrbitSpaceNodeId>,
     opts?: {
       readonly anchor?: OrbitScreenPoint | undefined;
       readonly clusterId?: string | null | undefined;
@@ -2032,23 +1928,23 @@ export function OrbitCanvas({
         top: rect.top,
         bottom: rect.bottom,
       },
-      projectIds,
+      spaceIds,
       clusterId: opts?.clusterId ?? null,
       clusterName: opts?.clusterName ?? null,
     });
   };
 
-  const hoverDiscSize = computeProjectDiscSize(metrics, activeFrame.z, 1);
+  const hoverDiscSize = computeSpaceDiscSize(metrics, activeFrame.z, 1);
 
   const showFreeLandGhost = Boolean(
     dragState?.active &&
-      !dragState.joinTarget &&
-      layoutMode === "" &&
-      dragState.landWorld &&
-      Math.hypot(
-        dragState.landWorld.x - dragState.world.x,
-        dragState.landWorld.y - dragState.world.y,
-      ) > 0.8,
+    !dragState.joinTarget &&
+    layoutMode === "" &&
+    dragState.landWorld &&
+    Math.hypot(
+      dragState.landWorld.x - dragState.world.x,
+      dragState.landWorld.y - dragState.world.y,
+    ) > 0.8,
   );
   const freeLandGhostScreen: OrbitScreenPoint | null =
     showFreeLandGhost && dragState?.landWorld
@@ -2059,38 +1955,35 @@ export function OrbitCanvas({
     dragState?.active &&
     !dragState.joinTarget &&
     layoutMode === "order" &&
-    dragState.orderInsertIndex !== null &&
-    dragState.unitId !== ORBIT_IDLE_UNIT_ID
+    dragState.orderInsertIndex !== null
       ? computeOrderSlotPreviewScreen(laid, dragState, activeFrame, metrics)
       : null;
 
-  // Shared active project node renderer (handles regular placed members and floating torn-out project)
-  const renderActiveProjectNode = (
+  // Shared active space node renderer (handles regular placed members and floating torn-out space)
+  const renderActiveSpaceNode = (
     unitId: string,
     isClusterUnit: boolean,
     unitClusterId: string | undefined,
     member: OrbitPlacedMember,
     forceDragging = false,
   ) => {
-    if (!forceDragging && laid.solo && member.projectId !== laid.focusedProjectId) return null;
-    const project = world.projectsById.get(member.projectId);
-    if (!project) return null;
+    if (!forceDragging && laid.solo && member.spaceId !== laid.focusedSpaceId) return null;
+    const space = world.spacesById.get(member.spaceId);
+    if (!space) return null;
 
     const anim = getAnimatedMember(member);
-    const isFocusedMember = !forceDragging && member.projectId === laid.focusedProjectId;
+    const isFocusedMember = !forceDragging && member.spaceId === laid.focusedSpaceId;
     const isDraggingMember =
       forceDragging ||
       (dragState?.active === true &&
-        ((dragState.kind === "project" && dragState.projectId === project.id) ||
+        ((dragState.kind === "space" && dragState.spaceId === space.id) ||
           (dragState.kind === "cluster" && dragState.unitId === unitId)));
     const memberDim = forceDragging ? 1 : getMemberEffectiveDim(unitId, member, isFocusedMember);
     const isDim = !isFocusedMember && memberDim < 0.99;
 
-    const outerRadius = memberOuterRadiusMap.get(project.id) ?? anim.size / 2;
+    const outerRadius = memberOuterRadiusMap.get(space.id) ?? anim.size / 2;
     const labelGap =
-      outerRadius -
-      anim.size / 2 +
-      OB_NAME[isFocusedMember ? 0 : 1] * (metrics.turn ? 0.5 : 1) * u;
+      outerRadius - anim.size / 2 + OB_NAME[isFocusedMember ? 0 : 1] * (metrics.turn ? 0.5 : 1) * u;
     const isLeft = member.world.x < 0;
     const labelSideClass = metrics.turn
       ? isLeft
@@ -2100,12 +1993,12 @@ export function OrbitCanvas({
         ? "side-l"
         : "side-r";
 
-    const cachedFan = memberFanMap.get(project.id);
+    const cachedFan = memberFanMap.get(space.id);
     const memberScale = anim.size / baseDiscSize;
     const fan =
       cachedFan?.fan ??
       computeActionFanPlacements(
-        project,
+        space,
         [anim.x, anim.y],
         anim.size,
         metrics,
@@ -2121,7 +2014,7 @@ export function OrbitCanvas({
         ? cachedFan.overflowSlot
         : fan.overflowCount > 0
           ? computeOverflowFanScreen(
-              project,
+              space,
               [anim.x, anim.y],
               anim.size,
               metrics,
@@ -2136,7 +2029,7 @@ export function OrbitCanvas({
           : null;
 
     const overflowActions: ReadonlyArray<OrbitActionModel> =
-      fan.overflowCount > 0 ? project.openActions.slice(fan.marks.length) : [];
+      fan.overflowCount > 0 ? space.openActions.slice(fan.marks.length) : [];
     const selectedOverflowAction =
       isFocusedMember && selectedActionId !== null
         ? (overflowActions.find((a) => a.id === selectedActionId) ?? null)
@@ -2145,7 +2038,7 @@ export function OrbitCanvas({
     const hasSelectedMarkInFan =
       selectedActionId !== null && fan.marks.some((m) => m.action.id === selectedActionId);
 
-    const ovfKey = `ovf:${project.id}`;
+    const ovfKey = `ovf:${space.id}`;
     const ovfTgt = targetMembers.get(ovfKey);
     const sprungOvf =
       ovfTgt?.immediate || matchingSnapshot === null
@@ -2154,13 +2047,13 @@ export function OrbitCanvas({
     const ovfDx = sprungOvf ? sprungOvf.x : (overflowSlot?.offset[0] ?? 0);
     const ovfDy = sprungOvf ? sprungOvf.y : (overflowSlot?.offset[1] ?? 0);
     const ovfSize = sprungOvf ? sprungOvf.s : (overflowSlot?.size ?? 28);
-    const isHoveredOverflow = hoveredOverflowProjectId === project.id && !dragState?.active;
+    const isHoveredOverflow = hoveredOverflowSpaceId === space.id && !dragState?.active;
 
-    const isAmbientHighlighted = Boolean(highlightedProjectIds?.has(project.id));
+    const isAmbientHighlighted = Boolean(highlightedSpaceIds?.has(space.id));
 
     return (
       <div
-        key={forceDragging ? `drag:${project.id}` : project.id}
+        key={forceDragging ? `drag:${space.id}` : space.id}
         className={cn(
           "ob-node",
           isFocusedMember && "is-focused",
@@ -2170,37 +2063,37 @@ export function OrbitCanvas({
           effectiveLod === 1 && "is-lod1",
           effectiveLod === 2 && "is-lod2",
         )}
-        data-orbit-project-id={project.id}
+        data-orbit-space-id={space.id}
         style={
           {
             transform: `translate3d(${anim.x.toFixed(1)}px, ${anim.y.toFixed(1)}px, 0)`,
             "--s": `${anim.size.toFixed(1)}px`,
             "--g": `${labelGap.toFixed(1)}px`,
-            "--c": project.vividColor,
+            "--c": space.vividColor,
             "--ob-dim": memberDim.toFixed(2),
           } as CSSProperties
         }
         onMouseEnter={() => {
           if (dragState?.active) return;
           setHoveredUnitId(unitId);
-          setHoveredProjectId(project.id);
+          setHoveredSpaceId(space.id);
         }}
         onMouseLeave={() => {
           setHoveredUnitId((prev) => (prev === unitId ? null : prev));
-          setHoveredProjectId((prev) => (prev === project.id ? null : prev));
+          setHoveredSpaceId((prev) => (prev === space.id ? null : prev));
         }}
       >
-        {/* Project Disc: clicking ALWAYS opens the project (never flees under cursor) */}
+        {/* Space Disc: clicking ALWAYS opens the space (never flees under cursor) */}
         <button
           type="button"
-          className={cn("ob-disc", project.isLoose && "is-loose")}
-          aria-label={`Open ${project.name}`}
+          className={cn("ob-disc", space.isLoose && "is-loose")}
+          aria-label={`Open ${space.name}`}
           onPointerDown={(event) => {
             event.stopPropagation();
             beginGrab(event, {
-              kind: "project",
-              unitId: isClusterUnit ? unitId : project.id,
-              projectId: project.id,
+              kind: "space",
+              unitId: isClusterUnit ? unitId : space.id,
+              spaceId: space.id,
               fromClusterId: isClusterUnit ? (unitClusterId ?? null) : null,
               itemScreen: [anim.x, anim.y],
             });
@@ -2208,59 +2101,47 @@ export function OrbitCanvas({
           onClick={(event) => {
             event.stopPropagation();
             if (isClickSwallowed()) return;
-            onOpenProject(project.id);
+            onOpenSpace(space.id);
           }}
         >
-          {project.isLoose ? (
+          {space.isLoose ? (
             <MessageSquareIcon className="size-[44%]" aria-hidden="true" />
           ) : (
-            <span>{project.initials}</span>
+            <OrbitDiscIcon space={space} diameter={anim.size} />
           )}
         </button>
 
-        {/* Project Name & Status Label: 1st click focuses, 2nd click opens */}
-        <div
-          role="button"
-          tabIndex={0}
+        {/* Space Name & Status Label: 1st click focuses, 2nd click opens */}
+        <button
+          type="button"
+          aria-pressed={isFocusedMember}
           className={cn("ob-node-label", labelSideClass)}
           onClick={(event) => {
             event.stopPropagation();
             if (isClickSwallowed()) return;
             if (isFocusedMember) {
-              onOpenProject(project.id);
+              onOpenSpace(space.id);
             } else {
-              onFocusChange(unitId, project.id, project.openActions[0]?.id ?? null);
-            }
-          }}
-          onKeyDown={(event) => {
-            if (event.key === "Enter" || event.key === " ") {
-              event.preventDefault();
-              event.stopPropagation();
-              if (isFocusedMember) {
-                onOpenProject(project.id);
-              } else {
-                onFocusChange(unitId, project.id, project.openActions[0]?.id ?? null);
-              }
+              onFocusChange(unitId, space.id, space.openActions[0]?.id ?? null);
             }
           }}
         >
-          <b>{project.name}</b>
+          <b>{space.name}</b>
           {effectiveLod === 0 ? (
             <small>
-              {project.openActions.length > 0 ? (
+              {space.openActions.length > 0 ? (
                 <span className="t-amber">
-                  {project.openActions.length}{" "}
-                  {project.openActions.length === 1 ? "waits" : "wait"}
+                  {space.openActions.length} {space.openActions.length === 1 ? "waits" : "wait"}
                 </span>
               ) : null}
-              {project.openActions.length > 0 && project.workingCount > 0 ? <i>·</i> : null}
-              {project.workingCount > 0 ? <span>{project.workingCount} working</span> : null}
-              {project.openActions.length === 0 && project.workingCount === 0 ? (
-                <span>{project.statusLine}</span>
+              {space.openActions.length > 0 && space.workingCount > 0 ? <i>·</i> : null}
+              {space.workingCount > 0 ? <span>{space.workingCount} working</span> : null}
+              {space.openActions.length === 0 && space.workingCount === 0 ? (
+                <span>{space.statusLine}</span>
               ) : null}
             </small>
           ) : null}
-        </div>
+        </button>
 
         {/* Action Fan Marks + Persistent/Hover .ob-tt Pills (positioned via outer wrapper; zero hover teleport!) */}
         {fan.marks.map((mark, markIdx) => {
@@ -2332,11 +2213,11 @@ export function OrbitCanvas({
                   event.stopPropagation();
                   if (isClickSwallowed()) return;
                   if (!isFocusedMember) {
-                    onFocusChange(unitId, project.id, mark.action.id);
+                    onFocusChange(unitId, space.id, mark.action.id);
                   } else if (isSelected || isLead) {
                     onOpenAction(mark.action.id);
                   } else {
-                    onFocusChange(unitId, project.id, mark.action.id);
+                    onFocusChange(unitId, space.id, mark.action.id);
                   }
                 }}
               >
@@ -2365,7 +2246,7 @@ export function OrbitCanvas({
                     if (isFocusedMember) {
                       onOpenAction(mark.action.id);
                     } else {
-                      onFocusChange(unitId, project.id, mark.action.id);
+                      onFocusChange(unitId, space.id, mark.action.id);
                     }
                   }}
                 >
@@ -2382,8 +2263,8 @@ export function OrbitCanvas({
             <button
               type="button"
               className={cn("ob-act-pile", isOverflowSelected && "is-lead is-selected")}
-              data-orbit-action-pile={project.id}
-              aria-label={`${fan.overflowCount} more actions in ${project.name}`}
+              data-orbit-action-pile={space.id}
+              aria-label={`${fan.overflowCount} more actions in ${space.name}`}
               style={
                 {
                   "--ps": `${ovfSize.toFixed(1)}px`,
@@ -2400,7 +2281,7 @@ export function OrbitCanvas({
                 if (selectedOverflowAction) {
                   onOpenAction(selectedOverflowAction.id);
                 } else {
-                  onOpenProject(project.id);
+                  onOpenSpace(space.id);
                 }
               }}
             >
@@ -2432,21 +2313,21 @@ export function OrbitCanvas({
               <button
                 type="button"
                 className={cn("ob-act-badge", effectiveLod === 2 && "is-all")}
-                data-orbit-action-badge={project.id}
+                data-orbit-action-badge={space.id}
                 aria-label={
                   effectiveLod === 2
-                    ? `${fan.overflowCount} actions in ${project.name}`
-                    : `${fan.overflowCount} more actions in ${project.name}`
+                    ? `${fan.overflowCount} actions in ${space.name}`
+                    : `${fan.overflowCount} more actions in ${space.name}`
                 }
                 style={{ "--bs": `${ovfSize.toFixed(1)}px` } as CSSProperties}
                 onMouseEnter={() => {
-                  if (!dragState?.active) enterOverflowHover(project.id);
+                  if (!dragState?.active) enterOverflowHover(space.id);
                 }}
-                onMouseLeave={() => leaveOverflowHover(project.id)}
+                onMouseLeave={() => leaveOverflowHover(space.id)}
                 onClick={(event) => {
                   event.stopPropagation();
                   if (isClickSwallowed()) return;
-                  onFocusChange(unitId, project.id, project.openActions[0]?.id ?? null);
+                  onFocusChange(unitId, space.id, space.openActions[0]?.id ?? null);
                 }}
               >
                 {effectiveLod === 2 ? fan.overflowCount : `+${fan.overflowCount}`}
@@ -2479,12 +2360,12 @@ export function OrbitCanvas({
                             transform: "translate(-100%, -50%)",
                           }
                   }
-                  onMouseEnter={() => enterOverflowHover(project.id)}
-                  onMouseLeave={() => leaveOverflowHover(project.id)}
+                  onMouseEnter={() => enterOverflowHover(space.id)}
+                  onMouseLeave={() => leaveOverflowHover(space.id)}
                   onClick={(event) => {
                     event.stopPropagation();
                     if (isClickSwallowed()) return;
-                    onFocusChange(unitId, project.id, project.openActions[0]?.id ?? null);
+                    onFocusChange(unitId, space.id, space.openActions[0]?.id ?? null);
                   }}
                 >
                   <span className="ob-tt-text">
@@ -2551,9 +2432,8 @@ export function OrbitCanvas({
                       onSelectHeadlineLink({
                         id: `hl:${nextAction.id}`,
                         actionId: nextAction.id,
-                        projectNodeId: nextAction.projectNodeId,
-                        projectName:
-                          world.projectsById.get(nextAction.projectNodeId)?.name ?? "No project",
+                        spaceNodeId: nextAction.spaceNodeId,
+                        spaceName: world.spacesById.get(nextAction.spaceNodeId)?.name ?? "No space",
                         label: shortActionLabel(nextAction.ask, 28),
                         tone: nextAction.tone,
                       });
@@ -2576,14 +2456,14 @@ export function OrbitCanvas({
             onClick={(event) => {
               event.stopPropagation();
               const rect = event.currentTarget.getBoundingClientRect();
-              openPickerAt(rect, "More projects", laid.lost, {
+              openPickerAt(rect, "More spaces", laid.lost, {
                 anchor: [rect.right, rect.bottom + 8],
               });
             }}
           >
             <MoreHorizontalIcon className="size-3.5" aria-hidden="true" />
             <span>
-              {laid.lost.length} more {laid.lost.length === 1 ? "project" : "projects"}
+              {laid.lost.length} more {laid.lost.length === 1 ? "space" : "spaces"}
             </span>
           </button>
         ) : null}
@@ -2611,7 +2491,7 @@ export function OrbitCanvas({
 
         {/* 2. Solid cluster arcs broken cleanly around member discs (computed from sprung positions) */}
         <g data-orbit-arcs="">
-          {level === "home" && !laid.solo
+          {level === "root" && !laid.solo
             ? laid.units.map((unit) => {
                 if (unit.kind !== "cluster" || unit.visibleMembers.length === 0) {
                   return null;
@@ -2627,9 +2507,9 @@ export function OrbitCanvas({
                 }> = [{ id: "head", screen: sprungHead, gap: 1.3 * u }];
                 for (const member of unit.visibleMembers) {
                   const anim = getAnimatedMember(member);
-                  const outer = memberOuterRadiusMap.get(member.projectId) ?? anim.size / 2;
+                  const outer = memberOuterRadiusMap.get(member.spaceId) ?? anim.size / 2;
                   stops.push({
-                    id: member.projectId,
+                    id: member.spaceId,
                     screen: [anim.x, anim.y],
                     gap: outer + 1.5 * u,
                   });
@@ -2682,7 +2562,7 @@ export function OrbitCanvas({
           orderSlotScreen !== null) ? (
           <g data-orbit-slots="">
             {dragState.joinTarget ? (
-              dragState.joinTarget.kind === "project" ? (
+              dragState.joinTarget.kind === "space" ? (
                 <circle
                   className="ob-slot"
                   cx={dragState.joinTarget.screen[0].toFixed(1)}
@@ -2703,9 +2583,7 @@ export function OrbitCanvas({
                 data-orbit-land-slot=""
                 cx={freeLandGhostScreen[0].toFixed(1)}
                 cy={freeLandGhostScreen[1].toFixed(1)}
-                r={(
-                  (dragState.unitId === ORBIT_IDLE_UNIT_ID ? 2.7 * u : hoverDiscSize) / 2
-                ).toFixed(1)}
+                r={(hoverDiscSize / 2).toFixed(1)}
               />
             ) : orderSlotScreen ? (
               <circle
@@ -2719,13 +2597,10 @@ export function OrbitCanvas({
           </g>
         ) : null}
 
-        {/* 4. Goal rings around each active project disc (CSS .ob-dial-seg.sg-* + .is-muted single source of truth) */}
+        {/* 4. Goal rings around each active space disc (CSS .ob-dial-seg.sg-* + .is-muted single source of truth) */}
         <g data-orbit-dials="">
           {goalRingDrawList.map((ring) => (
-            <g
-              key={ring.key}
-              className={cn("ob-dial-group", ring.isMuted && "is-muted")}
-            >
+            <g key={ring.key} className={cn("ob-dial-group", ring.isMuted && "is-muted")}>
               {ring.arcs.map((arc) => {
                 const arcKey =
                   arc.checkIds.length > 0
@@ -2797,7 +2672,7 @@ export function OrbitCanvas({
           >
             <button
               type="button"
-              aria-label="Previous projects"
+              aria-label="Previous spaces"
               disabled={safeClusterPage <= 0}
               onClick={() => onChangeClusterPage(Math.max(0, safeClusterPage - 1))}
             >
@@ -2808,7 +2683,7 @@ export function OrbitCanvas({
             </em>
             <button
               type="button"
-              aria-label="Next projects"
+              aria-label="Next spaces"
               disabled={safeClusterPage >= totalClusterPages - 1}
               onClick={() =>
                 onChangeClusterPage(Math.min(totalClusterPages - 1, safeClusterPage + 1))
@@ -2861,7 +2736,7 @@ export function OrbitCanvas({
                       if (onOpenThread) {
                         onOpenThread(dot.thread.environmentId, dot.thread.threadId);
                       } else {
-                        onFocusChange(dot.unitId, dot.projectId, dot.thread.actionId ?? null);
+                        onFocusChange(dot.unitId, dot.spaceId, dot.thread.actionId ?? null);
                       }
                     }}
                   />
@@ -2893,179 +2768,7 @@ export function OrbitCanvas({
 
         {/* Placed Units */}
         {laid.units.map((unit) => {
-          // Idle bead string unit (g-idle)
-          if (unit.kind === "idle") {
-            if (laid.solo) return null;
-            const unitDim = getUnitEffectiveDim(unit);
-            const headSideLeft = !metrics.turn && unit.anchorWorld.x < 0;
-            const sprungHead = getAnimatedHead(unit);
-            const sprungPlus = getAnimatedPlus(unit);
-
-            return (
-              <div key={unit.id} data-orbit-unit-id={unit.id}>
-                {sprungHead ? (
-                  <button
-                    type="button"
-                    className={cn("ob-head-btn", headSideLeft && "side-l")}
-                    data-orbit-idle-head=""
-                    aria-label={`Open Idle projects (${unit.memberIds.length} projects)`}
-                    style={{
-                      left: `${sprungHead[0].toFixed(1)}px`,
-                      top: `${sprungHead[1].toFixed(1)}px`,
-                      opacity: unitDim,
-                    }}
-                    onMouseEnter={() => {
-                      if (dragState?.active) return;
-                      setHoveredUnitId(unit.id);
-                      setHoveredHeadUnitId(unit.id);
-                    }}
-                    onMouseLeave={() => {
-                      setHoveredUnitId((prev) => (prev === unit.id ? null : prev));
-                      setHoveredHeadUnitId((prev) => (prev === unit.id ? null : prev));
-                    }}
-                    onPointerDown={(event) => {
-                      event.stopPropagation();
-                      beginGrab(event, {
-                        kind: "cluster",
-                        unitId: unit.id,
-                        projectId: null,
-                        fromClusterId: null,
-                        itemScreen: sprungHead,
-                      });
-                    }}
-                    onClick={(event) => {
-                      event.stopPropagation();
-                      if (isClickSwallowed()) return;
-                      onOpenCluster(ORBIT_IDLE_UNIT_ID);
-                    }}
-                  >
-                    <i className="ob-head-knot" aria-hidden="true" />
-                    <span className="ob-head-name">Idle</span>
-                    <em className="ob-head-count">{unit.memberIds.length}</em>
-                  </button>
-                ) : null}
-
-                {unit.visibleMembers.map((member) => {
-                  const project = world.projectsById.get(member.projectId);
-                  if (!project) return null;
-                  const anim = getAnimatedMember(member);
-                  const isHovered = hoveredIdleId === project.id && !dragState?.active;
-                  return (
-                    <div
-                      key={project.id}
-                      data-orbit-project-id={project.id}
-                      style={{
-                        position: "absolute",
-                        left: 0,
-                        top: 0,
-                        transform: `translate3d(${anim.x.toFixed(1)}px, ${anim.y.toFixed(1)}px, 0)`,
-                        opacity: isHovered ? 1 : unitDim,
-                        zIndex: isHovered ? 12 : 3,
-                      }}
-                    >
-                      <button
-                        type="button"
-                        className={cn("ob-idle-bead", project.isLoose && "is-loose")}
-                        aria-label={`${project.name} (${project.statusLine})`}
-                        style={
-                          {
-                            "--bs": `${anim.size.toFixed(1)}px`,
-                            "--c": project.vividColor,
-                          } as CSSProperties
-                        }
-                        onMouseEnter={() => {
-                          if (dragState?.active) return;
-                          setHoveredUnitId(unit.id);
-                          setHoveredIdleId(project.id);
-                        }}
-                        onMouseLeave={() => {
-                          setHoveredUnitId((prev) => (prev === unit.id ? null : prev));
-                          setHoveredIdleId((prev) => (prev === project.id ? null : prev));
-                        }}
-                        onClick={(event) => {
-                          event.stopPropagation();
-                          if (isClickSwallowed()) return;
-                          onOpenProject(project.id);
-                        }}
-                      >
-                        {project.isLoose ? (
-                          <MessageSquareIcon className="size-3" aria-hidden="true" />
-                        ) : (
-                          <span>{project.initials}</span>
-                        )}
-                      </button>
-
-                      {isHovered ? (
-                        <div
-                          className="ob-tip"
-                          style={
-                            anim.x > metrics.W * 0.65
-                              ? {
-                                  right: `${(anim.size / 2 + 8).toFixed(1)}px`,
-                                  top: 0,
-                                  transform: "translateY(-50%)",
-                                }
-                              : {
-                                  left: `${(anim.size / 2 + 8).toFixed(1)}px`,
-                                  top: 0,
-                                  transform: "translateY(-50%)",
-                                }
-                          }
-                        >
-                          <b>{project.name}</b>
-                          <small>{project.statusLine}</small>
-                        </div>
-                      ) : null}
-                    </div>
-                  );
-                })}
-
-                {sprungPlus ? (
-                  <div
-                    style={{
-                      position: "absolute",
-                      left: 0,
-                      top: 0,
-                      transform: `translate3d(${sprungPlus.screen[0].toFixed(1)}px, ${sprungPlus.screen[1].toFixed(1)}px, 0)`,
-                      opacity: unitDim,
-                      zIndex: 3,
-                    }}
-                  >
-                    <button
-                      type="button"
-                      className="ob-idle-bead is-more"
-                      aria-label={`${unit.overflowCount} more idle projects`}
-                      data-orbit-idle-more=""
-                      style={{ "--bs": `${sprungPlus.size.toFixed(1)}px` } as CSSProperties}
-                      onMouseEnter={() => {
-                        if (!dragState?.active) setHoveredUnitId(unit.id);
-                      }}
-                      onMouseLeave={() =>
-                        setHoveredUnitId((prev) => (prev === unit.id ? null : prev))
-                      }
-                      onClick={(event) => {
-                        event.stopPropagation();
-                        if (isClickSwallowed()) return;
-                        openPickerAt(
-                          event.currentTarget.getBoundingClientRect(),
-                          "Idle",
-                          unit.memberIds,
-                          {
-                            clusterId: ORBIT_IDLE_UNIT_ID,
-                            clusterName: "Idle",
-                          },
-                        );
-                      }}
-                    >
-                      +{unit.overflowCount}
-                    </button>
-                  </div>
-                ) : null}
-              </div>
-            );
-          }
-
-          // Active Project or Cluster Unit
+          // Active Space or Cluster Unit
           const isClusterUnit = unit.kind === "cluster" && unit.clusterId !== undefined;
           const isJoinClusterTarget =
             dragState?.active === true &&
@@ -3109,7 +2812,7 @@ export function OrbitCanvas({
                       isJoinClusterTarget && "is-join-target",
                     )}
                     data-orbit-cluster-head={unit.clusterId}
-                    aria-label={`Open cluster ${unit.label} (${unit.memberIds.length} projects)`}
+                    aria-label={`Open cluster ${unit.label} (${unit.memberIds.length} spaces)`}
                     style={{
                       left: `${sprungHead[0].toFixed(1)}px`,
                       top: `${sprungHead[1].toFixed(1)}px`,
@@ -3129,7 +2832,7 @@ export function OrbitCanvas({
                       beginGrab(event, {
                         kind: "cluster",
                         unitId: unit.id,
-                        projectId: null,
+                        spaceId: null,
                         fromClusterId: null,
                         itemScreen: sprungHead,
                       });
@@ -3149,9 +2852,9 @@ export function OrbitCanvas({
                 )
               ) : null}
 
-              {/* Visible Project Members */}
+              {/* Visible Space Members */}
               {unit.visibleMembers.map((member) =>
-                renderActiveProjectNode(unit.id, isClusterUnit, unit.clusterId, member, false),
+                renderActiveSpaceNode(unit.id, isClusterUnit, unit.clusterId, member, false),
               )}
 
               {/* Cluster +N Overflow Button */}
@@ -3164,7 +2867,7 @@ export function OrbitCanvas({
                     isJoinClusterTarget && "is-join-target",
                   )}
                   data-orbit-cluster-plus={unit.clusterId}
-                  aria-label={`Show all ${unit.memberIds.length} projects in ${unit.label}`}
+                  aria-label={`Show all ${unit.memberIds.length} spaces in ${unit.label}`}
                   aria-haspopup="dialog"
                   style={
                     {
@@ -3177,9 +2880,7 @@ export function OrbitCanvas({
                   onMouseEnter={() => {
                     if (!dragState?.active) setHoveredUnitId(unit.id);
                   }}
-                  onMouseLeave={() =>
-                    setHoveredUnitId((prev) => (prev === unit.id ? null : prev))
-                  }
+                  onMouseLeave={() => setHoveredUnitId((prev) => (prev === unit.id ? null : prev))}
                   onClick={(event) => {
                     event.stopPropagation();
                     if (isClickSwallowed()) return;
@@ -3194,9 +2895,7 @@ export function OrbitCanvas({
                     );
                   }}
                 >
-                  <span
-                    className={cn("ob-plus-circle", unit.overflowCount > 99 && "is-long")}
-                  >
+                  <span className={cn("ob-plus-circle", unit.overflowCount > 99 && "is-long")}>
                     +{unit.overflowCount}
                   </span>
                   <span className="ob-plus-meta">
@@ -3205,7 +2904,7 @@ export function OrbitCanvas({
                       let waits = 0;
                       let working = 0;
                       for (const pid of unit.overflowIds) {
-                        const m = world.projectsById.get(pid);
+                        const m = world.spacesById.get(pid);
                         if (!m) continue;
                         waits += m.openActions.length;
                         working += m.workingCount;
@@ -3230,10 +2929,10 @@ export function OrbitCanvas({
           );
         })}
 
-        {/* Floating carried project when torn out of a cluster (excluded from laid.units) */}
+        {/* Floating carried space when torn out of a cluster (excluded from laid.units) */}
         {floatingCarriedMember
-          ? renderActiveProjectNode(
-              floatingCarriedMember.projectId,
+          ? renderActiveSpaceNode(
+              floatingCarriedMember.spaceId,
               false,
               undefined,
               floatingCarriedMember,
@@ -3242,20 +2941,20 @@ export function OrbitCanvas({
           : null}
       </div>
 
-      {/* Anchored Searchable Cluster / Idle / Lost Overflow Picker */}
+      {/* Anchored Searchable Cluster / Lost Overflow Picker */}
       <OrbitClusterPicker
         open={picker !== null}
         anchor={picker?.anchor ?? null}
         anchorRect={picker?.anchorRect ?? null}
         title={picker?.title ?? ""}
-        projectIds={picker?.projectIds ?? []}
+        spaceIds={picker?.spaceIds ?? []}
         world={world}
         clusterId={picker?.clusterId}
         clusterName={picker?.clusterName}
         onClose={() => setPicker(null)}
-        onSelectProject={(projectId) => {
+        onSelectSpace={(spaceId) => {
           setPicker(null);
-          onOpenProject(projectId);
+          onOpenSpace(spaceId);
         }}
         onOpenCluster={(cid) => {
           setPicker(null);

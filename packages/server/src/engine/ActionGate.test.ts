@@ -1,27 +1,28 @@
 import { describe, expect, it } from "vite-plus/test";
 import {
   DEFAULT_ORCHESTRATOR_PROFILE,
-  DEFAULT_PROJECT_BUDGETS,
+  DEFAULT_SPACE_BUDGETS,
   DEFAULT_PROTECTED_BRANCHES,
-  type EchoProjectId,
+  type SpaceId,
   type EffectPayload,
   type EnvironmentId,
   type IsoDateTime,
   type ManagedThread,
   type ProjectId,
-  type ProjectPolicy,
+  type RunId,
+  type SpacePolicy,
   type ThreadId,
 } from "@echo/contracts";
 import { evaluateActionGate } from "./ActionGate.ts";
 
 const ENV_ID = "env_1" as EnvironmentId;
 const PROJ_ID = "proj_t3_1" as ProjectId;
-const ECHO_PROJ_ID = "proj_echo_1" as EchoProjectId;
+const ECHO_PROJ_ID = "proj_echo_1" as SpaceId;
 const THREAD_ID = "thr_1" as ThreadId;
 
-function makePolicy(overrides: Partial<ProjectPolicy> = {}): ProjectPolicy {
+function makePolicy(overrides: Partial<SpacePolicy> = {}): SpacePolicy {
   return {
-    echoProjectId: ECHO_PROJ_ID,
+    spaceId: ECHO_PROJ_ID,
     handleSmallThings: true,
     reviewEnabled: true,
     reviewMaxRounds: 3,
@@ -29,9 +30,10 @@ function makePolicy(overrides: Partial<ProjectPolicy> = {}): ProjectPolicy {
     landingBranches: [],
     protectedBranches: [...DEFAULT_PROTECTED_BRANCHES],
     threadRuntimeMode: "auto",
+    workerModelSelection: null,
     machines: [],
     orchestratorProfile: { ...DEFAULT_ORCHESTRATOR_PROFILE },
-    budgets: { ...DEFAULT_PROJECT_BUDGETS },
+    budgets: { ...DEFAULT_SPACE_BUDGETS },
     updatedAt: "2026-01-01T00:00:00.000Z" as IsoDateTime,
     ...overrides,
   };
@@ -41,7 +43,7 @@ function makeManagedThread(managed: boolean): ManagedThread {
   return {
     environmentId: ENV_ID,
     threadId: THREAD_ID,
-    echoProjectId: ECHO_PROJ_ID,
+    spaceId: ECHO_PROJ_ID,
     launchedByEcho: managed,
     managed,
     purpose: "work",
@@ -66,6 +68,12 @@ describe("ActionGate deterministic policy truth table", () => {
       }).verdict,
     ).toBe("allow");
 
+    const facts = { budgetsRemaining: true, managedThread: null };
+    expect(evaluateActionGate({ ...effect, model: "custom" }, makePolicy(), facts).verdict)
+      .toBe("refuse");
+    expect(evaluateActionGate({ ...effect, provider: "account", model: "custom" }, makePolicy(), facts))
+      .toMatchObject({ verdict: "ask", reason: expect.stringContaining("account / custom") });
+
     expect(
       evaluateActionGate(effect, makePolicy({ handleSmallThings: false }), {
         budgetsRemaining: true,
@@ -80,6 +88,26 @@ describe("ActionGate deterministic policy truth table", () => {
         managedThread: null,
       }).verdict,
     ).toBe("refuse");
+  });
+
+  it("can only archive this Space’s own managed workers", () => {
+    const effect: EffectPayload = {
+      kind: "settle_thread",
+      environmentId: ENV_ID,
+      threadId: THREAD_ID,
+      expectedLatestRunId: "run" as RunId,
+    };
+    const worker = makeManagedThread(true);
+    const facts = { budgetsRemaining: true, managedThread: worker };
+    for (const managedThread of [
+      null, { ...worker, managed: false }, { ...worker, launchedByEcho: false },
+      { ...worker, spaceId: "elsewhere" as SpaceId }, { ...worker, threadId: "elsewhere" as ThreadId },
+    ]) {
+      expect(evaluateActionGate(effect, makePolicy(), { ...facts, managedThread }).verdict).toBe("refuse");
+    }
+    expect(evaluateActionGate(effect, makePolicy(), { ...facts, budgetsRemaining: false }).verdict).toBe("refuse");
+    expect(evaluateActionGate(effect, makePolicy({ handleSmallThings: false }), facts).verdict).toBe("ask");
+    expect(evaluateActionGate(effect, makePolicy(), facts).verdict).toBe("allow");
   });
 
   it("send_message: enforces Invariant I8 (unmanaged thread is ALWAYS refused)", () => {
@@ -247,6 +275,7 @@ describe("ActionGate deterministic policy truth table", () => {
         managedThread: null,
         reviewClean: false,
         ciGreen: true,
+        headShaMatches: true,
       }).verdict,
     ).toBe("ask");
 
@@ -257,16 +286,27 @@ describe("ActionGate deterministic policy truth table", () => {
         managedThread: null,
         reviewClean: true,
         ciGreen: false,
+        headShaMatches: true,
       }).verdict,
     ).toBe("ask");
 
-    // All four satisfied -> allow
+    // Missing live head verification must also ask.
     expect(
       evaluateActionGate(effect, makePolicy({ landingMode: "merge", landingBranches: ["staging"] }), {
         budgetsRemaining: true,
         managedThread: null,
         reviewClean: true,
         ciGreen: true,
+      }).verdict,
+    ).toBe("ask");
+
+    expect(
+      evaluateActionGate(effect, makePolicy({ landingMode: "merge", landingBranches: ["staging"] }), {
+        budgetsRemaining: true,
+        managedThread: null,
+        reviewClean: true,
+        ciGreen: true,
+        headShaMatches: true,
       }).verdict,
     ).toBe("allow");
 

@@ -1,18 +1,21 @@
-import { selectActionsForCheck } from "@echo/client-runtime/state/actions";
+import { managedThreadKey } from "@echo/client-runtime/sync";
+import { useOpenAction } from "../actions/useActionOrigin";
+import { selectActionsForCheck, selectOpenActions } from "@echo/client-runtime/state/actions";
 import {
   deriveCheckActivity,
   selectCheckLinks,
   selectGoalChecks,
   selectGoalProgress,
 } from "@echo/client-runtime/state/goals";
-import { selectProjectMembers } from "@echo/client-runtime/state/projects";
+import { selectSpaceProjects } from "@echo/client-runtime/state/spaces";
 import {
   ECHO_RPC_METHODS,
   type Action,
   type CheckDecider,
   type DerivedCheckActivity,
-  type EchoProjectId,
+  type SpaceId,
   type EnvironmentId,
+  type Goal,
   type GoalCheck,
   type GoalCheckId,
   type GoalCloseMode,
@@ -28,7 +31,6 @@ import {
   CheckIcon,
   ChevronRightIcon,
   CircleIcon,
-  FlagIcon,
   HistoryIcon,
   Link2Icon,
   LockIcon,
@@ -40,9 +42,9 @@ import {
   PlusIcon,
   RefreshCwIcon,
   RotateCcwIcon,
-  ShieldAlertIcon,
   SlidersHorizontalIcon,
   SparklesIcon,
+  TargetIcon,
   Trash2Icon,
   XCircleIcon,
   XIcon,
@@ -54,9 +56,12 @@ import {
   isPastDue,
   relativeTime,
 } from "../components/EchoBrand";
-import { EchoBreadcrumb, EchoPageHeader } from "../components/EchoPageHeader";
+import { PageHeader } from "../components/PageHeader";
+import { Breadcrumb } from "../components/WorkspacePath";
 import { useEcho } from "../EchoProvider";
-import { collectOrchestratorThreadIds } from "../sidebar/EchoSidebar.logic";
+import { internalThreadPredicate } from "../sidebar/scope";
+import { projectKey } from "../sidebar/workspaces";
+import { threadRouteState } from "../sidebar/threadRouteState";
 import {
   AlertDialog,
   AlertDialogClose,
@@ -87,11 +92,6 @@ import {
   MenuPopup,
   MenuSeparator,
   MenuTrigger,
-  NumberField,
-  NumberFieldDecrement,
-  NumberFieldGroup,
-  NumberFieldIncrement,
-  NumberFieldInput,
   Popover,
   PopoverPopup,
   PopoverTitle,
@@ -112,27 +112,84 @@ import {
   Toggle,
   ToggleGroup,
   cn,
-  commitNumberFieldOnEnter,
   toastManager,
   useT3Projects,
   useT3ThreadShells,
 } from "../t3";
+import { CommandEditor, CommandApproval, LastCommandRun } from "./CommandCheck";
+import { GoalDueDatePicker } from "./GoalDueDatePicker";
 import {
+  type CommandFields,
   LOOP_SCHEDULE_PRESETS,
   activityLabel,
   buildThreadStatusMap,
   buildVerifierConfigDraft,
-  dateInputValueToIso,
   deriveGoalLoopRuns,
   formatActivityBreakdown,
   formatLoopScheduleLabel,
   formatVerifierSummary,
-  isoToDateInputValue,
   latestVerifiedTimestamp,
   validateCronExpression,
 } from "./GoalView.logic";
 
 const ORCHESTRATOR_WORKSPACE_SEGMENT = /(?:^|[\\/])(?:orchestrators|widget-builders)(?:[\\/]|$)/i;
+
+const CLOSE_MODES = [
+  { value: "all_checks", label: "When every check is met" },
+  { value: "manual", label: "When I say" },
+  { value: "standing", label: "Standing" },
+] as const satisfies readonly { value: GoalCloseMode; label: string }[];
+
+const SCHEDULE_OPTIONS = [
+  ...LOOP_SCHEDULE_PRESETS.map(({ value, label }) => ({ value: value ?? "__events__", label })),
+  { value: "__custom__", label: "Custom…" },
+];
+
+// Keep each set of choices on one row, even in a narrow split pane.
+function GoalOptions<Value extends string>({
+  label,
+  value,
+  options,
+  disabled,
+  onChange,
+}: {
+  readonly label: string;
+  readonly value: Value;
+  readonly options: readonly { value: Value; label: string }[];
+  readonly disabled: boolean;
+  readonly onChange: (value: Value) => void;
+}) {
+  const change = (next: string | null | undefined) => {
+    const option = options.find((entry) => entry.value === next);
+    if (option && option.value !== value) onChange(option.value);
+  };
+  return (
+    <>
+      <Select value={value} disabled={disabled} onValueChange={change}>
+        <SelectTrigger aria-label={label} size="sm" className="min-w-0 @min-[34rem]/goal:hidden">
+          <SelectValue>{options.find((entry) => entry.value === value)?.label}</SelectValue>
+        </SelectTrigger>
+        <SelectPopup alignItemWithTrigger={false}>
+          {options.map((option) => (
+            <SelectItem key={option.value} value={option.value}>{option.label}</SelectItem>
+          ))}
+        </SelectPopup>
+      </Select>
+      <ToggleGroup
+        aria-label={label}
+        variant="segmented"
+        className="hidden @min-[34rem]/goal:flex"
+        value={[value]}
+        disabled={disabled}
+        onValueChange={(values) => change(values[0])}
+      >
+        {options.map((option) => (
+          <Toggle key={option.value} value={option.value}>{option.label}</Toggle>
+        ))}
+      </ToggleGroup>
+    </>
+  );
+}
 
 const VERIFIER_KIND_LABELS: Record<VerifierKind, string> = {
   none: "None (manual)",
@@ -194,7 +251,7 @@ interface TargetRepoOption {
   readonly isMember: boolean;
 }
 
-interface VerifierFieldsState {
+interface VerifierFieldsState extends CommandFields {
   readonly decider: CheckDecider;
   readonly verifierKind: VerifierKind;
   readonly targetKey: string | null;
@@ -202,8 +259,6 @@ interface VerifierFieldsState {
   readonly branch: string;
   readonly repository: string;
   readonly relativePath: string;
-  readonly command: string;
-  readonly timeoutMs: number;
   readonly expectedProof: string;
 }
 
@@ -216,6 +271,9 @@ function defaultVerifierFieldsState(): VerifierFieldsState {
     branch: "",
     repository: "",
     relativePath: "",
+    commandMode: "exec",
+    executable: "",
+    args: [],
     command: "",
     timeoutMs: 30_000,
     expectedProof: "",
@@ -227,11 +285,14 @@ function verifierFieldsFromCheck(check: GoalCheck): VerifierFieldsState {
   const base: VerifierFieldsState = {
     decider: check.decider,
     verifierKind: cfg.kind,
-    targetKey: cfg.kind === "none" ? null : `${cfg.environmentId}:${cfg.projectId}`,
+    targetKey: cfg.kind === "none" ? null : projectKey(cfg.environmentId, cfg.projectId),
     prNumber: "",
     branch: "",
     repository: "",
     relativePath: "",
+    commandMode: "exec",
+    executable: "",
+    args: [],
     command: "",
     timeoutMs: 30_000,
     expectedProof: check.expectedProof ?? "",
@@ -260,15 +321,21 @@ function verifierFieldsFromCheck(check: GoalCheck): VerifierFieldsState {
     case "command":
       return {
         ...base,
-        command: cfg.command,
+        commandMode: cfg.mode,
+        ...(cfg.mode === "shell"
+          ? { command: cfg.command }
+          : { executable: cfg.executable, args: cfg.args.map((value, id) => ({ id, value })) }),
         timeoutMs: cfg.timeoutMs,
       };
   }
 }
 
+const GOAL_CONTENT_CLASS =
+  "@container/goal mx-auto max-w-[840px] space-y-7 px-4 pt-6 pb-20 wrap-anywhere sm:px-10 sm:pt-8";
+
 function GoalViewSkeleton() {
   return (
-    <div className="mx-auto max-w-[840px] space-y-7 px-6 pt-8 pb-20 sm:px-10">
+    <div className={GOAL_CONTENT_CLASS}>
       <div className="space-y-4">
         <div className="flex items-center gap-3">
           <Skeleton shape="block" className="h-4 w-24" />
@@ -306,10 +373,9 @@ function VerifierFieldsForm({
   readonly validationError: string | null;
   readonly onChange: (next: VerifierFieldsState) => void;
 }) {
-  const effectiveTarget =
-    (value.targetKey ? targetOptions.find((o) => o.key === value.targetKey) : null) ??
-    targetOptions[0] ??
-    null;
+  const effectiveTarget = value.targetKey
+    ? targetOptions.find((o) => o.key === value.targetKey)
+    : targetOptions[0];
 
   return (
     <div className="space-y-3">
@@ -399,7 +465,7 @@ function VerifierFieldsForm({
               </Select>
             ) : (
               <p className="py-1 text-xs text-warning-foreground">
-                No repositories available yet. Link a repository to this project to enable automated
+                No repositories available yet. Link a repository to this space to enable automated
                 verifiers.
               </p>
             )}
@@ -519,54 +585,11 @@ function VerifierFieldsForm({
       ) : null}
 
       {value.verifierKind === "command" ? (
-        <div className="space-y-2">
-          <div className="grid gap-2.5 sm:grid-cols-[1fr_160px]">
-            <div className="space-y-1">
-              <Label
-                htmlFor={`${idPrefix}-cmd`}
-                className="text-2xs font-medium text-muted-foreground"
-              >
-                Command
-              </Label>
-              <Input
-                id={`${idPrefix}-cmd`}
-                size="compact"
-                font="mono"
-                placeholder="e.g. pnpm test"
-                value={value.command}
-                onChange={(e) => onChange({ ...value, command: e.target.value })}
-              />
-            </div>
-            <div className="space-y-1">
-              <Label
-                htmlFor={`${idPrefix}-timeout`}
-                className="text-2xs font-medium text-muted-foreground"
-              >
-                Timeout (ms)
-              </Label>
-              <NumberField
-                id={`${idPrefix}-timeout`}
-                size="sm"
-                min={1000}
-                max={300_000}
-                step={5000}
-                value={value.timeoutMs}
-                onValueChange={(val) => {
-                  if (val !== null) onChange({ ...value, timeoutMs: val });
-                }}
-              >
-                <NumberFieldGroup>
-                  <NumberFieldDecrement aria-label="Decrease timeout" />
-                  <NumberFieldInput onKeyDown={commitNumberFieldOnEnter} />
-                  <NumberFieldIncrement aria-label="Increase timeout" />
-                </NumberFieldGroup>
-              </NumberField>
-            </div>
-          </div>
-          <p className="text-2xs text-muted-foreground">
-            Command verifiers require one-time approval on this check before Echo can run them.
-          </p>
-        </div>
+        <CommandEditor
+          idPrefix={idPrefix}
+          value={value}
+          onChange={(changes) => onChange({ ...value, ...changes })}
+        />
       ) : null}
 
       <div className="space-y-1">
@@ -596,7 +619,7 @@ function LinkThreadPopover({
   checkId,
   existingThreadKeys,
   threads,
-  projectMemberKeys,
+  spaceMemberKeys,
   envNames,
   disabled,
   onLink,
@@ -610,7 +633,7 @@ function LinkThreadPopover({
     readonly title: string;
     readonly branch: string | null;
   }>;
-  readonly projectMemberKeys: ReadonlySet<string>;
+  readonly spaceMemberKeys: ReadonlySet<string>;
   readonly envNames: ReadonlyMap<string, string>;
   readonly disabled: boolean;
   readonly onLink: (input: {
@@ -627,15 +650,15 @@ function LinkThreadPopover({
   const query = search.trim().toLowerCase();
   const candidates = threads
     .filter((t) => {
-      if (existingThreadKeys.has(`${t.environmentId}:${t.id}`)) return false;
+      if (existingThreadKeys.has(managedThreadKey(t.environmentId, t.id))) return false;
       if (!query) return true;
       const title = t.title.toLowerCase();
       const branch = (t.branch ?? "").toLowerCase();
       return title.includes(query) || branch.includes(query);
     })
     .sort((a, b) => {
-      const aIn = projectMemberKeys.has(`${a.environmentId}:${a.projectId}`) ? 0 : 1;
-      const bIn = projectMemberKeys.has(`${b.environmentId}:${b.projectId}`) ? 0 : 1;
+      const aIn = spaceMemberKeys.has(projectKey(a.environmentId, a.projectId)) ? 0 : 1;
+      const bIn = spaceMemberKeys.has(projectKey(b.environmentId, b.projectId)) ? 0 : 1;
       return aIn - bIn;
     });
 
@@ -659,7 +682,7 @@ function LinkThreadPopover({
                 disabled={disabled}
                 aria-label="Link thread"
                 className={cn(
-                  "transition-opacity focus-visible:opacity-100 pointer-coarse:opacity-100",
+                  "transition-opacity focus-visible:opacity-100 pointer-coarse:opacity-100 @max-[30rem]/goal:opacity-100",
                   open ? "opacity-100" : "opacity-0 group-hover/check:opacity-100",
                 )}
               />
@@ -705,11 +728,11 @@ function LinkThreadPopover({
             </p>
           ) : (
             candidates.slice(0, 24).map((thread) => {
-              const inProject = projectMemberKeys.has(`${thread.environmentId}:${thread.projectId}`);
+              const inSpace = spaceMemberKeys.has(projectKey(thread.environmentId, thread.projectId));
               const envName = envNames.get(thread.environmentId);
               return (
                 <Button
-                  key={`${thread.environmentId}:${thread.id}`}
+                  key={managedThreadKey(thread.environmentId, thread.id)}
                   variant="ghost"
                   size="sm-multiline"
                   disabled={disabled}
@@ -731,7 +754,7 @@ function LinkThreadPopover({
                     </span>
                   </span>
                   <span className="flex shrink-0 items-center gap-1 text-2xs text-muted-foreground">
-                    {!inProject ? <span>Other repo</span> : null}
+                    {!inSpace ? <span>Other repo</span> : null}
                     {envName && envNames.size > 1 ? <span>· {envName}</span> : null}
                   </span>
                 </Button>
@@ -745,13 +768,14 @@ function LinkThreadPopover({
 }
 
 export function GoalView({
-  echoProjectId,
+  spaceId,
   goalId,
 }: {
-  readonly echoProjectId: EchoProjectId;
+  readonly spaceId: SpaceId;
   readonly goalId: GoalId;
 }) {
-  const { state, status, mutate } = useEcho();
+  const { state, isInitialLoading: isLoading, mutate } = useEcho();
+  const openAction = useOpenAction();
   const navigate = useNavigate();
   const t3Threads = useT3ThreadShells();
   const t3Projects = useT3Projects();
@@ -762,10 +786,6 @@ export function GoalView({
   // Title inline rename state (scoped to current goalId)
   const [editingGoalId, setEditingGoalId] = useState<GoalId | null>(null);
   const [titleDraft, setTitleDraft] = useState("");
-
-  // Due date popover state
-  const [dueOpen, setDueOpen] = useState(false);
-  const [dueDraft, setDueDraft] = useState("");
 
   // Continuous loop custom cron draft & disclosure (null = follow server value)
   const [cronDraft, setCronDraft] = useState<{
@@ -795,8 +815,7 @@ export function GoalView({
   // Delete goal confirmation dialog state
   const [deleteGoalOpen, setDeleteGoalOpen] = useState(false);
 
-  const isLoading = !state.hydrated && (status === "connecting" || status === "disconnected");
-  const project = state.projects.get(echoProjectId) ?? null;
+  const space = state.spaces.get(spaceId) ?? null;
   const goal = state.goals.get(goalId) ?? null;
 
   const isPending = (key: string) => pendingKeys.has(key);
@@ -824,9 +843,10 @@ export function GoalView({
   if (isLoading) {
     return (
       <SidebarInset className="flex h-dvh min-h-0 w-auto flex-1 flex-col overflow-hidden [background-image:none]">
-        <EchoPageHeader
+        <PageHeader
+          space={space}
           left={
-            <EchoBreadcrumb ariaLabel="Goal path" segments={[{ label: "Goal" }]} />
+            <Breadcrumb ariaLabel="Goal path" space={space ?? undefined} label="Goal" icon={<TargetIcon />} />
           }
         />
         <ScrollArea
@@ -844,44 +864,32 @@ export function GoalView({
   if (!goal) {
     return (
       <SidebarInset className="flex h-dvh min-h-0 w-auto flex-1 flex-col overflow-hidden [background-image:none]">
-        <EchoPageHeader
+        <PageHeader
+          space={space}
           left={
-            <EchoBreadcrumb
-              ariaLabel="Goal path"
-              project={project}
-              onClickRoot={
-                project
-                  ? () =>
-                      void navigate({
-                        to: "/echo/projects/$projectId",
-                        params: { projectId: echoProjectId },
-                      })
-                  : undefined
-              }
-              segments={[{ label: "Goal" }]}
-            />
+            <Breadcrumb ariaLabel="Goal path" space={space ?? undefined} label="Goal" icon={<TargetIcon />} />
           }
         />
         <Empty className="flex-1">
           <EmptyHeader>
             <EmptyTitle>Goal not found</EmptyTitle>
             <EmptyDescription>
-              This goal may have been removed or belongs to another project.
+              This goal may have been removed or belongs to another space.
             </EmptyDescription>
           </EmptyHeader>
           <Button
             variant="outline"
             size="sm"
             onClick={() =>
-              project
+              space
                 ? void navigate({
-                    to: "/echo/projects/$projectId",
-                    params: { projectId: echoProjectId },
+                    to: "/echo/spaces/$spaceId",
+                    params: { spaceId: spaceId },
                   })
                 : void navigate({ to: "/echo" })
             }
           >
-            Back to {project ? project.name : "Echo"}
+            Back to {space ? space.name : "Root"}
           </Button>
         </Empty>
       </SidebarInset>
@@ -894,15 +902,15 @@ export function GoalView({
   const progress = selectGoalProgress(state, goal.id);
 
   // Lookup tables for thread shells, orchestrator threads, and environments
-  const orchestratorThreadIds = collectOrchestratorThreadIds(state);
+  const isInternalThread = internalThreadPredicate(state);
   const orchestratorProjectKeys = new Set<string>();
 
   const threadShellMap = new Map<string, (typeof t3Threads)[number]>();
   const linkableThreads: Array<(typeof t3Threads)[number]> = [];
   for (const shell of t3Threads) {
-    threadShellMap.set(`${shell.environmentId}:${shell.id}`, shell);
-    if (orchestratorThreadIds.has(shell.id)) {
-      orchestratorProjectKeys.add(`${shell.environmentId}:${shell.projectId}`);
+    threadShellMap.set(managedThreadKey(shell.environmentId, shell.id), shell);
+    if (isInternalThread(shell)) {
+      orchestratorProjectKeys.add(projectKey(shell.environmentId, shell.projectId));
       continue;
     }
     if (!shell.deletedAt && !shell.archivedAt) {
@@ -921,10 +929,9 @@ export function GoalView({
   );
   const activityBreakdown = formatActivityBreakdown(activeCheckActivities);
 
-  const activeCheckIdSet = new Set(activeChecks.map((c) => c.id));
-  const waitingActions = [...state.actions.values()]
-    .filter((a) => a.status === "open" && a.checkId !== null && activeCheckIdSet.has(a.checkId))
-    .sort((a, b) => a.rank - b.rank || a.createdAt.localeCompare(b.createdAt));
+  const waitingActions = selectOpenActions(state).filter(
+    (action) => action.checkId && state.checks.get(action.checkId)?.goalId === goal.id,
+  );
 
   const latestVerifiedAt = latestVerifiedTimestamp(activeChecks);
   const verifiableChecks = activeChecks.filter((c) => c.verifierKind !== "none");
@@ -937,28 +944,28 @@ export function GoalView({
   });
 
   // Resolve target repository options for structured verifier creation/editing
-  const projectMembers = selectProjectMembers(state, echoProjectId);
-  const projectMemberKeys = new Set(
-    projectMembers.map((m) => `${m.environmentId}:${m.t3ProjectId}`),
+  const spaceMembers = selectSpaceProjects(state, spaceId);
+  const spaceMemberKeys = new Set(
+    spaceMembers.map((m) => projectKey(m.project.environmentId, m.project.projectId)),
   );
   const t3ProjectLookup = new Map<string, (typeof t3Projects)[number]>();
   for (const tp of t3Projects) {
-    t3ProjectLookup.set(`${tp.environmentId}:${tp.id}`, tp);
+    t3ProjectLookup.set(projectKey(tp.environmentId, tp.id), tp);
   }
 
   const targetOptions: Array<TargetRepoOption> = [];
   const seenTargets = new Set<string>();
-  for (const member of projectMembers) {
-    const key = `${member.environmentId}:${member.t3ProjectId}`;
+  for (const member of spaceMembers) {
+    const key = projectKey(member.project.environmentId, member.project.projectId);
     if (seenTargets.has(key)) continue;
     seenTargets.add(key);
     const tp = t3ProjectLookup.get(key);
-    const envLabel = envNames.get(member.environmentId);
-    const baseLabel = tp?.title ?? member.t3ProjectId;
+    const envLabel = envNames.get(member.project.environmentId);
+    const baseLabel = tp?.title ?? member.project.projectId;
     targetOptions.push({
       key,
-      environmentId: member.environmentId,
-      projectId: member.t3ProjectId,
+      environmentId: member.project.environmentId,
+      projectId: member.project.projectId,
       label: envLabel && envNames.size > 1 ? `${baseLabel} · ${envLabel}` : baseLabel,
       isMember: true,
     });
@@ -966,7 +973,7 @@ export function GoalView({
   if (targetOptions.length === 0) {
     for (const tp of t3Projects) {
       if (tp.archivedAt != null) continue;
-      const key = `${tp.environmentId}:${tp.id}`;
+      const key = projectKey(tp.environmentId, tp.id);
       if (seenTargets.has(key)) continue;
       // Filter Master orchestrator workspaces out of fallback target repository options
       if (
@@ -988,10 +995,12 @@ export function GoalView({
   }
 
   const resolveVerifierDraft = (fields: VerifierFieldsState) => {
-    const target =
-      (fields.targetKey ? targetOptions.find((o) => o.key === fields.targetKey) : null) ??
-      targetOptions[0] ??
-      null;
+    const target = fields.targetKey
+      ? targetOptions.find((o) => o.key === fields.targetKey)
+      : targetOptions[0];
+    if (fields.verifierKind === "command" && target && state.environments.get(target.environmentId)?.role !== "master") {
+      return { ok: false, error: "Commands run on the Master. Select a Master repository or use a CI verifier." } as const;
+    }
     return buildVerifierConfigDraft({
       kind: fields.verifierKind,
       environmentId: target?.environmentId ?? null,
@@ -1000,6 +1009,9 @@ export function GoalView({
       branch: fields.branch,
       repository: fields.repository,
       relativePath: fields.relativePath,
+      commandMode: fields.commandMode,
+      executable: fields.executable,
+      args: fields.args,
       command: fields.command,
       timeoutMs: fields.timeoutMs,
     });
@@ -1043,14 +1055,9 @@ export function GoalView({
     setEditingGoalId(null);
   };
 
-  const handleSaveDueDate = async (nextIso: string | null) => {
-    await runMutation("goal:due", nextIso ? "Due date updated" : "Due date cleared", () =>
-      mutate(ECHO_RPC_METHODS.goalsUpdate, {
-        goalId: goal.id,
-        dueAt: nextIso,
-      }),
-    );
-    setDueOpen(false);
+  const handleSaveDueDate = async (dueAt: Goal["dueAt"]) => {
+    await mutate(ECHO_RPC_METHODS.goalsUpdate, { goalId: goal.id, dueAt });
+    toastManager.add({ title: dueAt ? "Due date updated" : "Due date cleared" });
   };
 
   const handleVerifyAll = async () => {
@@ -1233,10 +1240,10 @@ export function GoalView({
         await mutate(ECHO_RPC_METHODS.goalsDelete, { goalId: goal.id });
         setDeleteGoalOpen(false);
         toastManager.add({ title: "Goal deleted" });
-        if (project) {
+        if (space) {
           void navigate({
-            to: "/echo/projects/$projectId/board",
-            params: { projectId: echoProjectId },
+            to: "/echo/spaces/$spaceId/board",
+            params: { spaceId: spaceId },
           });
         } else {
           void navigate({ to: "/echo" });
@@ -1296,20 +1303,10 @@ export function GoalView({
 
   return (
     <SidebarInset className="flex h-dvh min-h-0 w-auto flex-1 flex-col overflow-hidden [background-image:none]">
-      <EchoPageHeader
+      <PageHeader
+        space={space}
         left={
-          <EchoBreadcrumb
-            ariaLabel="Goal path"
-            project={project}
-            fallbackRootLabel="Project"
-            onClickRoot={() =>
-              void navigate({
-                to: "/echo/projects/$projectId",
-                params: { projectId: echoProjectId },
-              })
-            }
-            segments={[{ label: goal.title }]}
-          />
+          <Breadcrumb ariaLabel="Goal path" space={space ?? undefined} label={goal.title} icon={<TargetIcon />} />
         }
         right={
           <div className="flex items-center gap-1">
@@ -1403,85 +1400,17 @@ export function GoalView({
         viewportTabIndex={-1}
         className="min-h-0 flex-1"
       >
-        <div className="mx-auto max-w-[840px] space-y-7 px-6 pt-8 pb-20 sm:px-10">
+        <div data-echo-goal-content="" className={GOAL_CONTENT_CLASS}>
           {/* Header block: facts strip, editable H1 title, progress meter */}
           <header className="space-y-4">
             <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 text-xs text-muted-foreground">
-              {/* Editable Due Date Popover */}
-              <Popover
-                open={dueOpen}
-                onOpenChange={(next) => {
-                  if (next) setDueDraft(isoToDateInputValue(goal.dueAt));
-                  setDueOpen(next);
-                }}
-              >
-                <PopoverTrigger
-                  render={
-                    <Button
-                      variant="ghost"
-                      size="compact"
-                      disabled={isPending("goal:due")}
-                      className={cn(
-                        "-ml-2 h-6 px-1.5 font-normal",
-                        pastDue
-                          ? "font-medium text-destructive-foreground"
-                          : goal.dueAt
-                            ? "font-medium text-foreground"
-                            : "text-muted-foreground hover:text-foreground",
-                      )}
-                    />
-                  }
-                >
-                  <FlagIcon
-                    className={cn(
-                      "size-3.5",
-                      pastDue
-                        ? "text-destructive"
-                        : goal.dueAt
-                          ? "text-warning"
-                          : "text-muted-foreground/70",
-                    )}
-                  />
-                  {goal.dueAt ? (
-                    <span className="tabular-nums">
-                      {pastDue ? "Overdue · " : "Due "}
-                      {formatShortDate(goal.dueAt)}
-                    </span>
-                  ) : (
-                    <span>+ Set due date</span>
-                  )}
-                </PopoverTrigger>
-                <PopoverPopup align="start" width="sm" padding="compact" className="space-y-3">
-                  <PopoverTitle className="text-xs">Due date</PopoverTitle>
-                  <Input
-                    size="compact"
-                    type="date"
-                    value={dueDraft}
-                    onChange={(e) => setDueDraft(e.target.value)}
-                  />
-                  <div className="flex items-center justify-between gap-2">
-                    {goal.dueAt ? (
-                      <Button
-                        variant="ghost-muted"
-                        size="xs"
-                        disabled={isPending("goal:due")}
-                        onClick={() => void handleSaveDueDate(null)}
-                      >
-                        Clear
-                      </Button>
-                    ) : (
-                      <span />
-                    )}
-                    <Button
-                      size="xs"
-                      disabled={isPending("goal:due") || !dueDraft}
-                      onClick={() => void handleSaveDueDate(dateInputValueToIso(dueDraft))}
-                    >
-                      Save
-                    </Button>
-                  </div>
-                </PopoverPopup>
-              </Popover>
+              <GoalDueDatePicker
+                key={goal.id}
+                variant="inline"
+                overdue={pastDue}
+                value={goal.dueAt}
+                onChange={handleSaveDueDate}
+              />
 
               <span aria-hidden="true" className="text-border">
                 ·
@@ -1607,10 +1536,7 @@ export function GoalView({
                   size="multiline"
                   className="w-full justify-between rounded-none border-0 px-4 py-2.5 text-left font-normal first:rounded-t-xl last:rounded-b-xl before:rounded-none"
                   onClick={() =>
-                    void navigate({
-                      to: "/echo/actions/$actionId",
-                      params: { actionId: action.id },
-                    })
+                    openAction(action.id, { spaceId, collection: { kind: "goal", goalId } })
                   }
                 >
                   <div className="flex min-w-0 items-center gap-2.5">
@@ -1642,7 +1568,7 @@ export function GoalView({
                     key={check.id}
                     className="flex flex-wrap items-center justify-between gap-3 px-4 py-3"
                   >
-                    <div className="min-w-0 flex-1 space-y-0.5">
+                    <div className="min-w-0 flex-[1_1_12rem] space-y-0.5">
                       <p className="text-sm font-medium text-foreground">{check.text}</p>
                       <p className="truncate text-xs text-muted-foreground">
                         {check.decider === "human" ? "Only I can say" : "Echo verifies"}
@@ -1731,7 +1657,7 @@ export function GoalView({
                   const linkedLinks = links.filter((l) => l.status === "linked");
                   const suggestedLinks = links.filter((l) => l.status === "suggested");
                   const existingKeys = new Set(
-                    links.map((l) => `${l.environmentId}:${l.threadId}`),
+                    links.map((l) => managedThreadKey(l.environmentId, l.threadId)),
                   );
                   const verifierSummary = formatVerifierSummary(check.verifierConfig);
                   const needsCmdApproval =
@@ -1762,9 +1688,8 @@ export function GoalView({
 
                   return (
                     <div key={check.id} className="group/check space-y-2 px-4 py-3.5">
-                      {/* Clean de-cluttered check row */}
-                      <div className="flex items-start justify-between gap-3">
-                        <div className="flex min-w-0 flex-1 items-start gap-2.5">
+                      <div data-goal-check-row="" className="flex flex-wrap items-start justify-between gap-x-3 gap-y-2">
+                        <div className="flex min-w-0 flex-[1_1_14rem] items-start gap-2.5">
                           <span className="mt-0.5 flex size-4 shrink-0 items-center justify-center">
                             {activity === "met" ? (
                               <CheckCircle2Icon className="size-4 text-success" />
@@ -1811,8 +1736,7 @@ export function GoalView({
                           </div>
                         </div>
 
-                        {/* Concise right-aligned state text preserved beside primary action + hover link + ... menu */}
-                        <div className="flex shrink-0 items-center gap-2">
+                        <div className="ms-auto flex max-w-full flex-wrap items-center justify-end gap-2">
                           {showActiveStatusLabel ? (
                             <span
                               className={cn(
@@ -1824,25 +1748,23 @@ export function GoalView({
                             </span>
                           ) : null}
 
-                          {needsCmdApproval ? (
-                            <Button
-                              variant="warning-outline"
-                              size="xs"
+                          {needsCmdApproval && check.verifierConfig.kind === "command" ? (
+                            <CommandApproval
+                              config={check.verifierConfig}
+                              project={t3ProjectLookup.get(projectKey(check.verifierConfig.environmentId, check.verifierConfig.projectId))}
+                              environment={envNames.get(check.verifierConfig.environmentId)}
                               disabled={checkPending}
-                              onClick={() =>
+                              onApprove={(verifierConfig) =>
                                 void runMutation(
                                   `check:${check.id}`,
                                   "Command verifier approved",
-                                  () =>
-                                    mutate(ECHO_RPC_METHODS.checksApproveCommand, {
-                                      checkId: check.id,
-                                    }),
+                                  () => mutate(ECHO_RPC_METHODS.checksApproveCommand, {
+                                    checkId: check.id,
+                                    verifierConfig,
+                                  }),
                                 )
                               }
-                            >
-                              <ShieldAlertIcon className="size-3.5" />
-                              <span>Approve command</span>
-                            </Button>
+                            />
                           ) : showInlineMarkMet ? (
                             <Button
                               variant={activity === "waiting_you" ? "default" : "outline"}
@@ -1862,7 +1784,7 @@ export function GoalView({
                             checkId={check.id}
                             existingThreadKeys={existingKeys}
                             threads={linkableThreads}
-                            projectMemberKeys={projectMemberKeys}
+                            spaceMemberKeys={spaceMemberKeys}
                             envNames={envNames}
                             disabled={isPending(`link:${check.id}`)}
                             onLink={handleLinkThread}
@@ -1969,6 +1891,10 @@ export function GoalView({
                         </div>
                       </div>
 
+                      {check.lastCommandResult && (
+                        <LastCommandRun result={check.lastCommandResult} at={check.lastVerifiedAt} />
+                      )}
+
                       {/* Linked threads, suggested links, and past decisions */}
                       {linkedLinks.length > 0 ||
                       suggestedLinks.length > 0 ||
@@ -1981,10 +1907,7 @@ export function GoalView({
                                   key={act.id}
                                   type="button"
                                   onClick={() =>
-                                    void navigate({
-                                      to: "/echo/actions/$actionId",
-                                      params: { actionId: act.id },
-                                    })
+                                    openAction(act.id, { spaceId, collection: { kind: "goal", goalId } })
                                   }
                                   className="inline-flex max-w-full cursor-pointer items-center gap-1.5 rounded-md border border-border/80 bg-card/60 px-2 py-0.5 text-2xs text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
                                 >
@@ -2005,7 +1928,7 @@ export function GoalView({
                           ) : null}
                           {linkedLinks.map((link) => {
                             const shell = threadShellMap.get(
-                              `${link.environmentId}:${link.threadId}`,
+                              managedThreadKey(link.environmentId, link.threadId),
                             );
                             const displayTitle = shell
                               ? shell.title.trim() || "Untitled thread"
@@ -2021,6 +1944,7 @@ export function GoalView({
                                   onClick={() =>
                                     void navigate({
                                       to: "/$environmentId/$threadId",
+                                      state: threadRouteState(spaceId),
                                       params: {
                                         environmentId: link.environmentId,
                                         threadId: link.threadId,
@@ -2062,7 +1986,7 @@ export function GoalView({
 
                           {suggestedLinks.map((link) => {
                             const shell = threadShellMap.get(
-                              `${link.environmentId}:${link.threadId}`,
+                              managedThreadKey(link.environmentId, link.threadId),
                             );
                             const displayTitle = shell
                               ? shell.title.trim() || "Untitled thread"
@@ -2078,6 +2002,7 @@ export function GoalView({
                                   onClick={() =>
                                     void navigate({
                                       to: "/$environmentId/$threadId",
+                                      state: threadRouteState(spaceId),
                                       params: {
                                         environmentId: link.environmentId,
                                         threadId: link.threadId,
@@ -2143,12 +2068,12 @@ export function GoalView({
                 })
               )}
 
-              {/* Crisp 1-line Add a check bar; expands verifier config ONLY via SlidersHorizontal button */}
               <div className="space-y-3 px-4 py-3">
                 <div className="flex items-center gap-2">
                   <Input
                     size="compact"
-                    placeholder='Add a check (e.g. "PR #42 merged and CI green")…'
+                    aria-label="Add a check"
+                    placeholder="Add a check…"
                     value={newCheckText}
                     onChange={(e) => setNewCheckText(e.target.value)}
                     onKeyDown={(e) => {
@@ -2197,15 +2122,14 @@ export function GoalView({
 
             {/* Achieved / Close Mode Row (includes Mark as achieved / Reopen action) */}
             <div className="flex flex-wrap items-center justify-between gap-3 px-3 sm:px-4">
-              <div className="flex flex-wrap items-center gap-3">
+              <div className="flex w-full min-w-0 flex-wrap items-center gap-x-3 gap-y-2 @min-[34rem]/goal:w-auto">
                 <span className="text-xs font-medium text-muted-foreground">Achieved</span>
-                <ToggleGroup
-                  variant="segmented"
-                  value={[goal.closeMode]}
+                <GoalOptions
+                  label="Goal completion"
+                  options={CLOSE_MODES}
+                  value={goal.closeMode}
                   disabled={isPending("goal:closeMode")}
-                  onValueChange={(vals) => {
-                    const next = vals[0] as GoalCloseMode | undefined;
-                    if (!next || next === goal.closeMode) return;
+                  onChange={(next) => {
                     void runMutation("goal:closeMode", "Close mode updated", () =>
                       mutate(ECHO_RPC_METHODS.goalsUpdate, {
                         goalId: goal.id,
@@ -2213,17 +2137,7 @@ export function GoalView({
                       }),
                     );
                   }}
-                >
-                  <Toggle value="all_checks" variant="segmented" size="segmented">
-                    When every check is met
-                  </Toggle>
-                  <Toggle value="manual" variant="segmented" size="segmented">
-                    When I say
-                  </Toggle>
-                  <Toggle value="standing" variant="segmented" size="segmented">
-                    Standing
-                  </Toggle>
-                </ToggleGroup>
+                />
               </div>
 
               {goal.status === "achieved" ? (
@@ -2261,7 +2175,7 @@ export function GoalView({
           {/* Continuous Loop Card (neutral SettingsSection; only loop icon gets text-info when enabled) */}
           <SettingsSection title="Continuous loop">
             <div className="flex flex-wrap items-start justify-between gap-4 px-4 py-3.5">
-              <div className="flex min-w-0 flex-1 items-start gap-3">
+              <div className="flex min-w-0 flex-[1_1_14rem] items-start gap-3">
                 <span className="mt-0.5 flex size-5 shrink-0 items-center justify-center">
                   {goal.loopEnabled ? (
                     <RefreshCwIcon className="size-4 text-info" />
@@ -2284,7 +2198,7 @@ export function GoalView({
                   </p>
                 </div>
               </div>
-              <div className="flex shrink-0 items-center gap-2.5">
+              <div className="ms-auto flex shrink-0 items-center gap-2.5">
                 {goal.status === "active" && goal.loopEnabled ? (
                   <Button
                     variant="outline"
@@ -2317,16 +2231,12 @@ export function GoalView({
 
             {goal.loopEnabled ? (
               <div className="space-y-3 px-4 py-3">
-                <ToggleGroup
-                  variant="segmented"
-                  className="flex-wrap"
-                  value={[
-                    showCustomSchedule ? "__custom__" : (goal.loopSchedule ?? "__events__"),
-                  ]}
+                <GoalOptions
+                  label="Loop schedule"
+                  options={SCHEDULE_OPTIONS}
+                  value={showCustomSchedule ? "__custom__" : (goal.loopSchedule ?? "__events__")}
                   disabled={isPending("loop:schedule")}
-                  onValueChange={(vals) => {
-                    const next = vals[0];
-                    if (!next) return;
+                  onChange={(next) => {
                     if (next === "__custom__") {
                       setCustomScheduleOpenFor(goal.id);
                       return;
@@ -2347,25 +2257,11 @@ export function GoalView({
                         }),
                     );
                   }}
-                >
-                  {LOOP_SCHEDULE_PRESETS.map((preset) => (
-                    <Toggle
-                      key={preset.label}
-                      value={preset.value ?? "__events__"}
-                      variant="segmented"
-                      size="segmented"
-                    >
-                      {preset.label}
-                    </Toggle>
-                  ))}
-                  <Toggle value="__custom__" variant="segmented" size="segmented">
-                    Custom…
-                  </Toggle>
-                </ToggleGroup>
+                />
 
                 {showCustomSchedule ? (
                   <div className="space-y-1.5">
-                    <div className="flex items-center gap-2">
+                    <div className="flex flex-col items-end gap-2 @min-[26rem]/goal:flex-row @min-[26rem]/goal:items-center">
                       <Input
                         size="compact"
                         font="mono"
@@ -2424,7 +2320,7 @@ export function GoalView({
                 {loopRuns.map((entry) => (
                   <li
                     key={entry.id}
-                    className="flex items-baseline gap-3 px-4 py-2.5 text-xs"
+                    className="grid grid-cols-[auto_1fr] items-baseline gap-x-3 gap-y-1 px-4 py-2.5 text-xs @min-[26rem]/goal:grid-cols-[auto_auto_1fr]"
                   >
                     <span
                       aria-hidden="true"
@@ -2442,7 +2338,7 @@ export function GoalView({
                     <time className="min-w-18 shrink-0 whitespace-nowrap text-2xs text-muted-foreground tabular-nums">
                       {relativeTime(entry.at)}
                     </time>
-                    <span className="min-w-0 flex-1 leading-relaxed text-foreground/90">
+                    <span className="col-start-2 min-w-0 leading-relaxed text-foreground/90 @min-[26rem]/goal:col-start-3">
                       {entry.text}
                     </span>
                   </li>

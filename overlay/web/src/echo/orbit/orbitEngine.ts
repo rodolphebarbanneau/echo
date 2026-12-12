@@ -1,8 +1,7 @@
-import type { EchoProjectId, GoalCheckId, GoalId } from "@echo/contracts";
+import type { SpaceId, GoalCheckId, GoalId } from "@echo/contracts";
 import { SEG_RANK } from "./orbitColors";
 import {
-  ORBIT_IDLE_UNIT_ID,
-  ORBIT_LOOSE_PROJECT_ID,
+  ORBIT_LOOSE_SPACE_ID,
   type OrbitActionMarkPlacement,
   type OrbitCluster,
   type OrbitDragState,
@@ -14,11 +13,11 @@ import {
   type OrbitPlace,
   type OrbitPlacedMember,
   type OrbitPlacedUnit,
-  type OrbitProjectActionPlacement,
-  type OrbitProjectCheckTick,
-  type OrbitProjectModel,
-  type OrbitProjectNodeId,
-  type OrbitProjectTab,
+  type OrbitSpaceActionPlacement,
+  type OrbitSpaceCheckTick,
+  type OrbitSpaceModel,
+  type OrbitSpaceNodeId,
+  type OrbitSpaceTab,
   type OrbitRect,
   type OrbitRingSegment,
   type OrbitRingTone,
@@ -51,8 +50,6 @@ export const OB_BACK = 0.8;
 export const OB_LEAST = 0.8;
 export const OB_DIM = [0.8, 0.42] as const;
 export const OB_SLOTS = 4;
-export const OB_BEADS = 7;
-export const OB_BEAD = 3.3;
 export const OB_GAP = 1.4;
 export const OB_HEAD = 4.4;
 export const OB_REACH = [6.6, 4.6] as const;
@@ -64,7 +61,7 @@ export const OB_JOIN = { on: 2.4, own: 7, along: 3.6, past: 2 } as const;
 export const OB_ASIDE = [8, 24] as const;
 export const OB_LAND_TRIES = 140;
 export const SPRING = 13;
-export const ZOOM_TARGET = { project: 2.5, action: 6.5, cluster: 2.6 } as const;
+export const ZOOM_TARGET = { space: 2.5, action: 6.5, cluster: 2.6 } as const;
 export const CLUSTER_PAGE_SIZE = 12;
 
 const OB_REST = 2.5;
@@ -146,14 +143,14 @@ function shortActionName(ask: string, maxLen = 22): string {
   return `${slice.trimEnd()}…`;
 }
 
-function getRingedGoals(project: OrbitProjectModel): ReadonlyArray<OrbitGoalModel> {
-  const open = project.goals.filter((g) => g.status !== "achieved");
-  return open.length > 0 ? open : project.goals;
+function getRingedGoals(space: OrbitSpaceModel): ReadonlyArray<OrbitGoalModel> {
+  const open = space.goals.filter((g) => g.status !== "achieved");
+  return open.length > 0 ? open : space.goals;
 }
 
-function projectPress(project: OrbitProjectModel): number {
-  if (project.openActions.length > 0) return project.minUrgency;
-  if (project.workingCount > 0 || project.failedCount > 0 || project.waitingCount > 0) {
+function spacePress(space: OrbitSpaceModel): number {
+  if (space.openActions.length > 0) return space.minUrgency;
+  if (space.workingCount > 0 || space.failedCount > 0 || space.waitingCount > 0) {
     return 10_000_000;
   }
   return 20_000_000;
@@ -208,8 +205,8 @@ function buildSkirtedKeptBoxes(
   return out;
 }
 
-/** Computes the gravity center of Home/Cluster views (centered between headline & composer on portrait screens). */
-export function computeHomeCenter(
+/** Computes the gravity center of Root/Cluster views (centered between headline & composer on portrait screens). */
+export function computeRootCenter(
   metrics: OrbitMetrics,
   kept?: ReadonlyArray<OrbitRect>,
 ): OrbitScreenPoint {
@@ -233,12 +230,11 @@ function getClusterMemberCount(
   clusterId: string | null | undefined,
 ): number {
   if (!clusterId) return 0;
-  if (clusterId === ORBIT_IDLE_UNIT_ID) return world.idleProjects.length;
   const cluster = world.clusters.find((c) => c.id === clusterId);
   if (!cluster) return 0;
   let count = 0;
-  for (const id of cluster.projects) {
-    if (world.projectsById.has(id)) count += 1;
+  for (const id of cluster.spaces) {
+    if (world.spacesById.has(id)) count += 1;
   }
   return count;
 }
@@ -246,30 +242,30 @@ function getClusterMemberCount(
 function buildEffectiveKeptBoxes(
   metrics: OrbitMetrics,
   kept: ReadonlyArray<OrbitRect> | undefined,
-  level: "home" | "cluster",
+  level: "root" | "cluster",
   clusterMemberCount: number,
-): { readonly homeCenter: OrbitScreenPoint; readonly keptBoxes: ReadonlyArray<OrbitRect> } {
+): { readonly rootCenter: OrbitScreenPoint; readonly keptBoxes: ReadonlyArray<OrbitRect> } {
   const baseKeptBoxes = buildSkirtedKeptBoxes(metrics, kept);
-  const homeCenter = computeHomeCenter(metrics, baseKeptBoxes);
+  const rootCenter = computeRootCenter(metrics, baseKeptBoxes);
   if (level !== "cluster") {
-    return { homeCenter, keptBoxes: baseKeptBoxes };
+    return { rootCenter, keptBoxes: baseKeptBoxes };
   }
   const hasPager = clusterMemberCount > CLUSTER_PAGE_SIZE;
   const centerKeepout: OrbitRect = hasPager
     ? {
-        left: homeCenter[0] - 11 * metrics.u,
-        right: homeCenter[0] + 11 * metrics.u,
-        top: homeCenter[1] - 3.6 * metrics.u,
-        bottom: homeCenter[1] + 8.5 * metrics.u,
+        left: rootCenter[0] - 11 * metrics.u,
+        right: rootCenter[0] + 11 * metrics.u,
+        top: rootCenter[1] - 3.6 * metrics.u,
+        bottom: rootCenter[1] + 8.5 * metrics.u,
       }
     : {
-        left: homeCenter[0] - 3.6 * metrics.u,
-        right: homeCenter[0] + 3.6 * metrics.u,
-        top: homeCenter[1] - 3.6 * metrics.u,
-        bottom: homeCenter[1] + 3.6 * metrics.u,
+        left: rootCenter[0] - 3.6 * metrics.u,
+        right: rootCenter[0] + 3.6 * metrics.u,
+        top: rootCenter[1] - 3.6 * metrics.u,
+        bottom: rootCenter[1] + 3.6 * metrics.u,
       };
   return {
-    homeCenter,
+    rootCenter,
     keptBoxes: [...baseKeptBoxes, centerKeepout],
   };
 }
@@ -337,19 +333,23 @@ export function obSnap(world: OrbitWorldPoint, least = 0): OrbitWorldPoint {
   return r < 0.01 ? { x: to, y: 0 } : { x: (world.x * to) / r, y: (world.y * to) / r };
 }
 
-/** Computes project disc diameter in screen pixels. */
-export function computeProjectDiscSize(metrics: OrbitMetrics, z = 1, scale = 1): number {
+/** Computes space disc diameter in screen pixels. */
+export function computeSpaceDiscSize(metrics: OrbitMetrics, z = 1, scale = 1): number {
   return 4.6 * metrics.u * z * scale;
 }
 
-/** Computes up to 3 thin concentric goal rings around a project disc in Home/Cluster views. */
-export function computeHomeGoalRings(
-  project: OrbitProjectModel,
+/** Computes up to 3 thin concentric goal rings around a space disc in Root/Cluster views. */
+export function computeRootGoalRings(
+  space: OrbitSpaceModel,
   discSize: number,
   metrics: OrbitMetrics,
   z: number,
-): ReadonlyArray<{ readonly goal: OrbitGoalModel; readonly radius: number; readonly width: number }> {
-  const goals = getRingedGoals(project).slice(0, 3);
+): ReadonlyArray<{
+  readonly goal: OrbitGoalModel;
+  readonly radius: number;
+  readonly width: number;
+}> {
+  const goals = getRingedGoals(space).slice(0, 3);
   const u = metrics.u;
   return goals.map((goal, j) => ({
     goal,
@@ -360,7 +360,7 @@ export function computeHomeGoalRings(
 
 /** Computes Action fan mark placements (and `+N` overflow count) pointing toward the empty center. */
 export function computeActionFanPlacements(
-  project: OrbitProjectModel,
+  space: OrbitSpaceModel,
   center: OrbitScreenPoint,
   discSize: number,
   metrics: OrbitMetrics,
@@ -376,31 +376,26 @@ export function computeActionFanPlacements(
 } {
   const u = metrics.u;
   const effLod: 0 | 1 | 2 = focused ? 0 : lod;
-  const every = project.openActions;
+  const every = space.openActions;
   const items = effLod > 1 ? [] : every.length > 3 ? every.slice(0, 2) : every;
   const overflowCount = every.length - items.length;
 
   const ringZ = focused ? Math.max(z, OB_BIG) : z * (effLod > 1 ? OB_LEAST : 1);
-  const rings = computeHomeGoalRings(project, discSize, metrics, ringZ);
+  const rings = computeRootGoalRings(space, discSize, metrics, ringZ);
   const outer = rings.length > 0 ? rings[rings.length - 1]!.radius : discSize / 2;
 
   const n = items.length + (overflowCount > 0 ? 1 : 0);
-  const aimCenter = frameCenter ?? computeHomeCenter(metrics);
+  const aimCenter = frameCenter ?? computeRootCenter(metrics);
   const tall = metrics.turn;
   const top =
-    isLeft !== undefined
-      ? isLeft
-      : tall
-        ? center[1] < aimCenter[1]
-        : center[0] < aimCenter[0];
+    isLeft !== undefined ? isLeft : tall ? center[1] < aimCenter[1] : center[0] < aimCenter[0];
   const pillSide: 1 | -1 = top ? 1 : -1;
 
   if (items.length === 0) {
     return { marks: [], overflowCount, pillSide };
   }
 
-  const aimDeg =
-    (Math.atan2(aimCenter[1] - center[1], aimCenter[0] - center[0]) * 180) / Math.PI;
+  const aimDeg = (Math.atan2(aimCenter[1] - center[1], aimCenter[0] - center[0]) * 180) / Math.PI;
   const flatDeg = tall ? (top ? 90 : -90) : top ? 0 : 180;
   const deltaDeg = ((aimDeg - flatDeg + 540) % 360) - 180;
   const baseDeg = flatDeg + Math.max(-OB_TILT, Math.min(OB_TILT, deltaDeg));
@@ -430,11 +425,11 @@ export function computeActionFanPlacements(
   return { marks, overflowCount, pillSide };
 }
 
-/** Computes Project / Goal view concentric rings, thread orbit, and de-overlapped outer action marks. */
-export function computeProjectViewGeometry(
-  project: OrbitProjectModel,
+/** Computes Space / Goal view concentric rings, thread orbit, and de-overlapped outer action marks. */
+export function computeSpaceViewGeometry(
+  space: OrbitSpaceModel,
   metrics: OrbitMetrics,
-  tab: OrbitProjectTab,
+  tab: OrbitSpaceTab,
   goalWindowStart: number,
   focusedGoalId: GoalId | null,
 ): {
@@ -448,18 +443,18 @@ export function computeProjectViewGeometry(
   }>;
   readonly threadRadius: number;
   readonly threadDotRadius: number;
-  readonly actions: ReadonlyArray<OrbitProjectActionPlacement>;
-  readonly ticks: ReadonlyArray<OrbitProjectCheckTick>;
+  readonly actions: ReadonlyArray<OrbitSpaceActionPlacement>;
+  readonly ticks: ReadonlyArray<OrbitSpaceCheckTick>;
   readonly maxOuterExtent: number;
   readonly visibleGoalWindowStart: number;
   readonly visibleGoalCount: number;
 } {
   const u = metrics.u;
-  const sel = focusedGoalId ? (project.goals.find((g) => g.id === focusedGoalId) ?? null) : null;
+  const sel = focusedGoalId ? (space.goals.find((g) => g.id === focusedGoalId) ?? null) : null;
   const ringed =
     sel && sel.status === "achieved"
-      ? project.goals.filter((g) => g.status === "achieved")
-      : getRingedGoals(project);
+      ? space.goals.filter((g) => g.status === "achieved")
+      : getRingedGoals(space);
 
   const maxStart = Math.max(0, ringed.length - 8);
   let windowStart = Math.max(0, Math.min(Math.floor(goalWindowStart), maxStart));
@@ -472,7 +467,7 @@ export function computeProjectViewGeometry(
   const visibleGoals = ringed.slice(windowStart, windowStart + 8);
   const m = visibleGoals.length;
 
-  // Faithful mockup `obLayers` + `obProject` tab-aware focal scaling (`mockup/js/orbit.js:726-743`):
+  // Faithful mockup `obLayers` + `obSpace` tab-aware focal scaling (`mockup/js/orbit.js:726-743`):
   // - Actions tab: goal rings contract & thin (0.78 / 0.45x) while action marks grow prominent (5.2u)
   // - Goals tab & Goal View: goal rings bloom & thicken (1.1 / 1.1x) while action marks step back (3.2u / 4.2u)
   // - Threads tab: goal rings stay quiet (0.78 / 0.45x) while orbiting thread dots grow to 0.95u
@@ -482,14 +477,15 @@ export function computeProjectViewGeometry(
   const baseWd = m > 1 ? Math.max(0.9 * u, Math.min(2 * u, baseDr * 0.56)) : 2 * u;
   const baseOuter = m > 0 ? baseR0 + (m - 1) * baseDr + baseWd / 2 : 6 * u;
 
-  const effTab: OrbitProjectTab = sel ? "goals" : tab;
+  const effTab: OrbitSpaceTab = sel ? "goals" : tab;
   const isGoalFocus = sel !== null || effTab === "goals";
-  const zr = (metrics.turn && (sel !== null || metrics.small) ? 0.78 : isGoalFocus ? 1.1 : 0.78) * f;
+  const zr =
+    (metrics.turn && (sel !== null || metrics.small) ? 0.78 : isGoalFocus ? 1.1 : 0.78) * f;
   const outer = baseOuter * zr;
   const ringWd = baseWd * (isGoalFocus ? 1.1 : 0.45) * f;
 
   const actionSize = (sel !== null ? 4.2 : effTab === "actions" ? 5.2 : 3.2) * u * f;
-  const every = project.openActions;
+  const every = space.openActions;
   const R = Math.max(
     outer + actionSize / 2 + 4.8 * u * f,
     (Math.min(14, every.length) * (actionSize * 1.08 + 1.3 * u * f)) / (2 * Math.PI),
@@ -547,7 +543,7 @@ export function computeProjectViewGeometry(
       readonly angleDeg: number;
     }
   >();
-  const ticks: Array<OrbitProjectCheckTick> = [];
+  const ticks: Array<OrbitSpaceCheckTick> = [];
   visibleGoals.forEach((goal, k) => {
     const ordered = [...goal.checks].sort((a, b) => SEG_RANK[a.tone] - SEG_RANK[b.tone]);
     const count = ordered.length;
@@ -614,7 +610,7 @@ export function computeProjectViewGeometry(
     }
   }
 
-  const actions: ReadonlyArray<OrbitProjectActionPlacement> = spots.map(({ action, t, a }) => {
+  const actions: ReadonlyArray<OrbitSpaceActionPlacement> = spots.map(({ action, t, a }) => {
     const angle = degToRad(a);
     return {
       action,
@@ -657,9 +653,7 @@ export function computeActionCornerGeometry(
 } {
   const u = metrics.u;
   const showCorner = !metrics.turn;
-  const center: OrbitScreenPoint = metrics.turn
-    ? [metrics.W / 2, metrics.H * 1.2]
-    : [0, metrics.H];
+  const center: OrbitScreenPoint = metrics.turn ? [metrics.W / 2, metrics.H * 1.2] : [0, metrics.H];
   const discSize = 36 * u;
   const ringRadius = 24 * u;
   const ringWidth = 1.15 * u;
@@ -691,9 +685,9 @@ interface InternalUnit {
   readonly id: string;
   readonly kind: OrbitUnitKind;
   readonly label: string;
-  readonly all: ReadonlyArray<OrbitProjectModel>;
-  readonly shown: ReadonlyArray<OrbitProjectModel>;
-  readonly rest: ReadonlyArray<OrbitProjectModel>;
+  readonly all: ReadonlyArray<OrbitSpaceModel>;
+  readonly shown: ReadonlyArray<OrbitSpaceModel>;
+  readonly rest: ReadonlyArray<OrbitSpaceModel>;
   readonly clusterId: string | undefined;
   readonly clusterAnchor: OrbitWorldPoint | undefined;
   readonly clusterT: number | undefined;
@@ -704,7 +698,6 @@ interface UnitForm {
   readonly r: number;
   readonly at: OrbitWorldPoint;
   readonly pts: ReadonlyArray<OrbitWorldPoint>;
-  readonly allPts: ReadonlyArray<OrbitWorldPoint>;
   readonly more: OrbitWorldPoint | null;
   readonly head: OrbitWorldPoint | null;
 }
@@ -718,7 +711,7 @@ interface SettledUnit {
 }
 
 type LookFn = (
-  p: OrbitProjectModel,
+  p: OrbitSpaceModel,
   un: InternalUnit,
 ) => { readonly big: boolean; readonly z: number };
 
@@ -726,13 +719,13 @@ function unitPress(un: InternalUnit): number {
   if (un.all.length === 0) return 20_000_000;
   let min = Number.POSITIVE_INFINITY;
   for (const p of un.all) {
-    const v = projectPress(p);
+    const v = spacePress(p);
     if (v < min) min = v;
   }
   return min;
 }
 
-function obNameWide(p: OrbitProjectModel, big: boolean, lod: 0 | 1 | 2): number {
+function obNameWide(p: OrbitSpaceModel, big: boolean, lod: 0 | 1 | 2): number {
   const [a, b, most] = OB_SAY[big ? 0 : lod];
   const nameLen = p.name.length;
   const subLen = p.statusLine.length;
@@ -744,7 +737,7 @@ function obNameWide(p: OrbitProjectModel, big: boolean, lod: 0 | 1 | 2): number 
   );
 }
 
-function obHalf(p: OrbitProjectModel, big: boolean, lod: 0 | 1 | 2, turn: boolean): number {
+function obHalf(p: OrbitSpaceModel, big: boolean, lod: 0 | 1 | 2, turn: boolean): number {
   const effLod: 0 | 1 | 2 = big ? 0 : lod;
   const z = big ? OB_BIG : 1;
   const n = effLod > 1 ? Math.min(1, p.openActions.length) : Math.min(3, p.openActions.length);
@@ -764,7 +757,7 @@ function obHalf(p: OrbitProjectModel, big: boolean, lod: 0 | 1 | 2, turn: boolea
 }
 
 function obShape(
-  p: OrbitProjectModel,
+  p: OrbitSpaceModel,
   dir: 1 | -1,
   z: number,
   big: boolean,
@@ -794,12 +787,7 @@ function obShape(
   if (metrics.turn) {
     const deep =
       n > 0
-        ? outer +
-          (big
-            ? OB_REACH[0] + 2.3 + 4.4
-            : effLod > 1
-              ? 3.4 * zz
-              : (OB_REACH[1] + 1.7) * zz)
+        ? outer + (big ? OB_REACH[0] + 2.3 + 4.4 : effLod > 1 ? 3.4 * zz : (OB_REACH[1] + 1.7) * zz)
         : outer + 0.4;
     const near = outer + OB_NAME[big ? 0 : 1] * 0.5;
     const far = near + nameH * 2 + 0.3;
@@ -825,11 +813,7 @@ function obShape(
     const inner =
       n > 0
         ? outer +
-          (big
-            ? OB_REACH[0] + 2.3 + said
-            : effLod > 1
-              ? 3.4 * zz
-              : (OB_REACH[1] + 1.7) * zz)
+          (big ? OB_REACH[0] + 2.3 + said : effLod > 1 ? 3.4 * zz : (OB_REACH[1] + 1.7) * zz)
         : outer + 2.1 * zz;
     const far = (outer + OB_NAME[big ? 0 : 1] + text) * u;
     const a0 = Math.min(dir * -inner * u, 0);
@@ -853,14 +837,14 @@ function obHeadRoom(un: InternalUnit, turn: boolean): number {
 
 function obLookOf(
   units: ReadonlyArray<InternalUnit>,
-  hotProjectId: OrbitProjectNodeId | null,
+  hotSpaceId: OrbitSpaceNodeId | null,
   flat: boolean,
 ): LookFn {
-  const own = hotProjectId
-    ? units.find((un) => un.shown.some((p) => p.id === hotProjectId)) ?? null
+  const own = hotSpaceId
+    ? (units.find((un) => un.shown.some((p) => p.id === hotSpaceId)) ?? null)
     : null;
   return (p, un) => ({
-    big: own !== null && p.id === hotProjectId,
+    big: own !== null && p.id === hotSpaceId,
     z: own !== null && un !== own && !flat ? OB_BACK : 1,
   });
 }
@@ -868,7 +852,7 @@ function obLookOf(
 function obForm(
   un: InternalUnit,
   at: OrbitWorldPoint,
-  hotProjectId: OrbitProjectNodeId | null,
+  hotSpaceId: OrbitSpaceNodeId | null,
   lod: 0 | 1 | 2,
   turn: boolean,
   minRadius = 0,
@@ -876,31 +860,6 @@ function obForm(
   const s: 0 | 1 = at.x < 0 ? 1 : 0;
   const dir: 1 | -1 = s ? -1 : 1;
   const r0 = Math.hypot(at.x, at.y);
-
-  if (un.kind === "idle") {
-    const allCount = un.all.length;
-    const shownCount = Math.min(OB_BEADS, allCount);
-    const hasMore = allCount > OB_BEADS;
-    const n = shownCount + (hasMore ? 1 : 0);
-    const r = obRide(r0, Math.max(14, minRadius));
-    const a0 = Math.atan2(at.y, r0 > 0 ? at.x : 1);
-    const step = (OB_BEAD / r) * dir;
-    const on = (j: number): OrbitWorldPoint => ({
-      x: r * Math.cos(a0 + j * step),
-      y: r * Math.sin(a0 + j * step),
-    });
-    const allPts = Array.from({ length: n }, (_, j) => on(j - (n - 1) / 2));
-    const head = on(-(n - 1) / 2 - 1.1);
-    return {
-      s,
-      r,
-      at: { x: r * Math.cos(a0), y: r * Math.sin(a0) },
-      pts: allPts.slice(0, shownCount),
-      allPts,
-      more: hasMore ? allPts[n - 1] ?? null : null,
-      head,
-    };
-  }
 
   if (un.shown.length < 2) {
     const to = obSnap(at, minRadius);
@@ -910,7 +869,6 @@ function obForm(
       r,
       at: to,
       pts: [to],
-      allPts: [to],
       more: null,
       head: null,
     };
@@ -928,21 +886,16 @@ function obForm(
   const moreHalf = hasMore ? [turn ? 7.5 : OB_REST] : [];
   const lead = obHeadRoom(un, turn);
   const hs0 = [...un.shown.map((p) => obHalf(p, false, lod, turn)), ...moreHalf];
-  const hs = [...un.shown.map((p) => obHalf(p, p.id === hotProjectId, lod, turn)), ...moreHalf];
+  const hs = [...un.shown.map((p) => obHalf(p, p.id === hotSpaceId, lod, turn)), ...moreHalf];
   const last = hs.length - 1;
-  const k = un.shown.findIndex((p) => p.id === hotProjectId);
+  const k = un.shown.findIndex((p) => p.id === hotSpaceId);
 
   const off0 = run(hs0);
   const off = run(hs);
-  const rel = off.map(
-    (v, j) => -off0[last]! / 2 + (k < 0 ? off0[j]! : off0[k]! + v - off[k]!),
-  );
+  const rel = off.map((v, j) => -off0[last]! / 2 + (k < 0 ? off0[j]! : off0[k]! + v - off[k]!));
   const a = rel[0]! - hs[0]! - lead;
   const b = rel[last]! + hs[last]!;
-  const r = obRide(
-    r0,
-    Math.max(minRadius, (b - a) / 1.8, (at.y + b) / 0.9, (-at.y - a) / 0.9),
-  );
+  const r = obRide(r0, Math.max(minRadius, (b - a) / 1.8, (at.y + b) / 0.9, (-at.y - a) / 0.9));
   const reach = 0.9 * r;
   const y = Math.max(-reach - a, Math.min(reach - b, at.y));
   const on = (yy: number): OrbitWorldPoint => ({
@@ -958,8 +911,7 @@ function obForm(
     r,
     at: { x: anchor.x, y },
     pts: allPts.slice(0, un.shown.length),
-    allPts,
-    more: hasMore ? allPts[last] ?? null : null,
+    more: hasMore ? (allPts[last] ?? null) : null,
     head,
   };
 }
@@ -977,26 +929,18 @@ function obFeet(
   const dir: 1 | -1 = form.s ? -1 : 1;
   const boxes: Array<OrbitRect> = [];
 
-  if (un.kind === "idle") {
-    const pad = 1.8 * u;
-    for (const pt of form.allPts) {
-      const [x, y] = obPx(pt, frame, metrics);
-      boxes.push({ left: x - pad, top: y - pad, right: x + pad, bottom: y + pad });
-    }
-  } else {
-    for (let j = 0; j < un.shown.length; j += 1) {
-      const p = un.shown[j]!;
-      const pt = form.pts[j]!;
-      const [x, y] = obPx(pt, frame, metrics);
-      const how = look(p, un);
-      for (const b of obShape(p, dir, how.z, how.big, lod, metrics, shapeCache)) {
-        boxes.push({
-          left: b.left + x,
-          top: b.top + y,
-          right: b.right + x,
-          bottom: b.bottom + y,
-        });
-      }
+  for (let j = 0; j < un.shown.length; j += 1) {
+    const p = un.shown[j]!;
+    const pt = form.pts[j]!;
+    const [x, y] = obPx(pt, frame, metrics);
+    const how = look(p, un);
+    for (const b of obShape(p, dir, how.z, how.big, lod, metrics, shapeCache)) {
+      boxes.push({
+        left: b.left + x,
+        top: b.top + y,
+        right: b.right + x,
+        bottom: b.bottom + y,
+      });
     }
   }
 
@@ -1011,7 +955,7 @@ function obFeet(
     );
   }
 
-  if (form.more && un.kind !== "idle") {
+  if (form.more) {
     const [x, y] = obPx(form.more, frame, metrics);
     const disc = 2.2 * u;
     const wide = 16 * u;
@@ -1062,11 +1006,52 @@ function obNearby(w: OrbitWorldPoint, minRadius = 0): ReadonlyArray<NearbyEntry>
   return out;
 }
 
+/** A single Space has two fixed footprints, mirrored at the central axis. Reject
+ * occupied candidates on the orbital grid without repeatedly allocating a form,
+ * snapping an already snapped coordinate or recalculating the label geometry. */
+function singleSpaceProbe(
+  unit: InternalUnit,
+  look: LookFn,
+  frame: OrbitFrame,
+  lod: 0 | 1 | 2,
+  metrics: OrbitMetrics,
+  shapeCache: Map<string, ReadonlyArray<OrbitRect>>,
+  kept: readonly OrbitRect[],
+  taken: readonly OrbitRect[],
+  pad: number,
+) {
+  const space = unit.shown[0];
+  if (!space || unit.shown.length > 1) return null;
+  const { big, z } = look(space, unit);
+  const left = obShape(space, -1, z, big, lod, metrics, shapeCache);
+  const right = obShape(space, 1, z, big, lod, metrics, shapeCache);
+  const scale = metrics.u * frame.z;
+  const box = { left: 0, top: 0, right: 0, bottom: 0 };
+  const fits = (x: number, y: number) => {
+    const screenX = frame.c[0] + (metrics.turn ? -y : x) * scale;
+    const screenY = frame.c[1] + (metrics.turn ? x : y) * scale;
+    for (const shape of x < 0 ? left : right) {
+      box.left = shape.left + screenX;
+      box.top = shape.top + screenY;
+      box.right = shape.right + screenX;
+      box.bottom = shape.bottom + screenY;
+      if (!isBoxFree(box, metrics, kept)) return false;
+      for (const other of taken) {
+        if (rectsOverlap(box, other, pad)) return false;
+      }
+    }
+    return true;
+  };
+  // In one placement pass occupied space can only grow. Equivalent footprints
+  // can skip every position already rejected for an earlier Space.
+  return { fits, signature: JSON.stringify(right) };
+}
+
 function obSettle(
   units: ReadonlyArray<InternalUnit>,
   want: (un: InternalUnit) => OrbitWorldPoint,
   frame: OrbitFrame,
-  hotProjectId: OrbitProjectNodeId | null,
+  hotSpaceId: OrbitSpaceNodeId | null,
   heldUnitId: string | null,
   lod: 0 | 1 | 2,
   metrics: OrbitMetrics,
@@ -1078,7 +1063,7 @@ function obSettle(
   const pad = 0.7 * metrics.u;
   const takenFeet: Array<OrbitRect> = [];
   const out = new Map<string, SettledUnit>();
-  const look = obLookOf(units, hotProjectId, flat);
+  const look = obLookOf(units, hotSpaceId, flat);
 
   const meetsAny = (feet: ReadonlyArray<OrbitRect>): boolean => {
     for (const f of feet) {
@@ -1089,25 +1074,43 @@ function obSettle(
     return false;
   };
 
+  const nextCandidate = new Map<string, number>();
   for (const un of units) {
     const w = want(un);
     let found: SettledUnit | null = null;
     if (un.id !== heldUnitId) {
-      for (const [x, y] of obNearby(w, minRadius)) {
-        const form = obForm(un, { x, y }, hotProjectId, lod, metrics.turn, minRadius);
+      const probe = singleSpaceProbe(
+        un,
+        look,
+        frame,
+        lod,
+        metrics,
+        shapeCache,
+        keptBoxes,
+        takenFeet,
+        pad,
+      );
+      const key = probe ? [w.x, w.y, probe.signature].join("|") : null;
+      const candidates = obNearby(w, minRadius);
+      let index = key ? (nextCandidate.get(key) ?? 0) : 0;
+      for (; index < candidates.length; index += 1) {
+        const [x, y] = candidates[index]!;
+        if (probe && !probe.fits(x, y)) continue;
+        const form = obForm(un, { x, y }, hotSpaceId, lod, metrics.turn, minRadius);
         const feet = obFeet(un, form, look, frame, lod, metrics, shapeCache);
         if (feet.every((b) => isBoxFree(b, metrics, keptBoxes)) && !meetsAny(feet)) {
           found = { form, feet, box: unionRects(feet), free: true, wantedAt: w };
           break;
         }
       }
+      if (key) nextCandidate.set(key, index + 1);
     }
     if (!found) {
-      const form = obForm(un, w, hotProjectId, lod, metrics.turn, minRadius);
+      const form = obForm(un, w, hotSpaceId, lod, metrics.turn, minRadius);
       const feet = obFeet(un, form, look, frame, lod, metrics, shapeCache);
       found = { form, feet, box: unionRects(feet), free: false, wantedAt: w };
     }
-    if (un.id !== heldUnitId) {
+    if (found.free) {
       takenFeet.push(...found.feet);
     }
     out.set(un.id, found);
@@ -1118,7 +1121,7 @@ function obSettle(
 
 function obArrange(
   units: ReadonlyArray<InternalUnit>,
-  mode: "needs" | "order",
+  mode: "free" | "needs" | "order",
   given: ReadonlyMap<string, OrbitWorldPoint>,
   lod: 0 | 1 | 2,
   metrics: OrbitMetrics,
@@ -1128,7 +1131,7 @@ function obArrange(
   shapeCache: Map<string, ReadonlyArray<OrbitRect>>,
 ): Map<string, OrbitWorldPoint> {
   const pad = 0.9 * metrics.u;
-  const frame: OrbitFrame = { c: computeHomeCenter(metrics, keptBoxes), z: 1 };
+  const frame: OrbitFrame = { c: computeRootCenter(metrics, keptBoxes), z: 1 };
   const look = obLookOf(units, null, flat);
   const takenFeet: Array<OrbitRect> = [];
   const out = new Map<string, OrbitWorldPoint>();
@@ -1144,9 +1147,24 @@ function obArrange(
   };
 
   const feetAt = (un: InternalUnit, at: OrbitWorldPoint): ReadonlyArray<OrbitRect> =>
-    obFeet(un, obForm(un, at, null, lod, metrics.turn, minRadius), look, frame, lod, metrics, shapeCache);
+    obFeet(
+      un,
+      obForm(un, at, null, lod, metrics.turn, minRadius),
+      look,
+      frame,
+      lod,
+      metrics,
+      shapeCache,
+    );
 
-  const fits = (un: InternalUnit, at: OrbitWorldPoint): ReadonlyArray<OrbitRect> | null => {
+  const probeFor = (un: InternalUnit) =>
+    singleSpaceProbe(un, look, frame, lod, metrics, shapeCache, keptBoxes, takenFeet, pad);
+  const fits = (
+    un: InternalUnit,
+    at: OrbitWorldPoint,
+    probe: ReturnType<typeof probeFor>,
+  ): ReadonlyArray<OrbitRect> | null => {
+    if (probe && !probe.fits(at.x, at.y)) return null;
     const feet = feetAt(un, at);
     return feet.every((b) => isBoxFree(b, metrics, keptBoxes)) && !meetsAny(feet) ? feet : null;
   };
@@ -1169,7 +1187,7 @@ function obArrange(
     if (at) take(un, at, feetAt(un, at));
   }
 
-  const rest = units.filter((un) => !out.has(un.id) && un.kind !== "idle");
+  const rest = units.filter((un) => !out.has(un.id));
 
   if (mode === "order") {
     const tall = new Map<string, number>();
@@ -1220,27 +1238,28 @@ function obArrange(
       const height = heightOf(col);
       let y = Math.max(-top, -height / 2 + (tall.get(col[0]!.id) ?? 0) / 2 - 1);
       for (const un of col) {
+        const probe = probeFor(un);
         for (; y <= top && !out.has(un.id); y += 0.5) {
           const at = on(r, s, y);
-          const feet = fits(un, at);
+          const feet = fits(un, at, probe);
           if (feet) take(un, at, feet);
         }
       }
     });
   } else {
-    const ranked = [...rest].sort((a, b) => unitPress(a) - unitPress(b));
+    const ranked = mode === "needs" ? [...rest].sort((a, b) => unitPress(a) - unitPress(b)) : rest;
     const n = ranked.length;
+    const filledRings = new Map<string, Set<number>>();
     ranked.forEach((un, j) => {
+      const probe = probeFor(un);
+      const filled = probe ? (filledRings.get(probe.signature) ?? new Set<number>()) : null;
+      if (probe && filled) filledRings.set(probe.signature, filled);
       const from =
-        j < Math.max(1, Math.round(n * 0.3))
-          ? 1
-          : j < Math.max(2, Math.round(n * 0.65))
-            ? 2
-            : 3;
+        j < Math.max(1, Math.round(n * 0.3)) ? 1 : j < Math.max(2, Math.round(n * 0.65)) ? 2 : 3;
       const pref: 0 | 1 = load[1] < load[0] ? 1 : 0;
       const tryOrbit = (k: number): boolean => {
         const r = ORBITS[k]!;
-        if (r < minRadius - 0.01) return false;
+        if (r < minRadius - 0.01 || filled?.has(k)) return false;
         const top = Math.floor(0.86 * r);
         let best: {
           readonly at: OrbitWorldPoint;
@@ -1254,7 +1273,7 @@ function obArrange(
               const at = on(r, s, y);
               const cost = d + (s === pref ? 0 : 5);
               if (best && best.cost <= cost) continue;
-              const feet = fits(un, at);
+              const feet = fits(un, at, probe);
               if (feet) best = { at, feet, cost };
             }
           }
@@ -1263,6 +1282,7 @@ function obArrange(
           take(un, best.at, best.feet);
           return true;
         }
+        filled?.add(k);
         return false;
       };
 
@@ -1288,6 +1308,14 @@ function obArrange(
   }
 
   return out;
+}
+
+export function rootLayoutOrder(
+  world: OrbitWorldModel,
+  order: readonly string[],
+): readonly string[] {
+  const units = buildInternalUnits({ world, level: "root", focusedSpaceId: null });
+  return obOrderUnits(units, order).map((unit) => unit.id);
 }
 
 function obOrderUnits(
@@ -1334,13 +1362,13 @@ function computeWants(
   const k = metrics.k || 1;
   const rawSaved = new Map<string, OrbitWorldPoint>();
   for (const un of units) {
-    // When a 2-project cluster temporarily dissolves during a tear-out drag, keep the survivor at the cluster anchor.
+    // When a 2-space cluster temporarily dissolves during a tear-out drag, keep the survivor at the cluster anchor.
     const p =
-      un.kind === "project" && un.clusterAnchor !== undefined
+      un.kind === "space" && un.clusterAnchor !== undefined
         ? un.clusterAnchor
         : (places[un.id] ?? un.clusterAnchor);
     if (!p) continue;
-    const snapped = k === 1 && un.kind !== "idle" ? obSnap(p, minRadius) : p;
+    const snapped = k === 1 ? obSnap(p, minRadius) : p;
     rawSaved.set(un.id, snapped);
   }
 
@@ -1349,7 +1377,7 @@ function computeWants(
     const virtualCache = new Map<string, ReadonlyArray<OrbitRect>>();
     const seeded = obArrange(
       units,
-      "needs",
+      "free",
       rawSaved,
       0,
       VIRTUAL_DESKTOP_METRICS,
@@ -1376,7 +1404,7 @@ function computeWants(
 function obNear(
   units: ReadonlyArray<InternalUnit>,
   rest: ReadonlyMap<string, SettledUnit>,
-  hotProjectId: OrbitProjectNodeId,
+  hotSpaceId: OrbitSpaceNodeId,
   lod: 0 | 1 | 2,
   metrics: OrbitMetrics,
   keptBoxes: ReadonlyArray<OrbitRect>,
@@ -1385,25 +1413,23 @@ function obNear(
   shapeCache: Map<string, ReadonlyArray<OrbitRect>>,
 ): OrbitFrame {
   const u = metrics.u;
-  const calm: OrbitFrame = { c: computeHomeCenter(metrics, keptBoxes), z: 1 };
+  const calm: OrbitFrame = { c: computeRootCenter(metrics, keptBoxes), z: 1 };
   const c = calm.c;
-  const own = units.find((un) => un.shown.some((p) => p.id === hotProjectId)) ?? null;
+  const own = units.find((un) => un.shown.some((p) => p.id === hotSpaceId)) ?? null;
   if (!own) return calm;
 
   const mine = rest.get(own.id);
   if (!mine) return calm;
-  const memberIdx = own.shown.findIndex((p) => p.id === hotProjectId);
+  const memberIdx = own.shown.findIndex((p) => p.id === hotSpaceId);
   if (memberIdx < 0) return calm;
 
   const P = obPx(mine.form.pts[memberIdx]!, calm, metrics);
   const d0 = Math.hypot(P[0] - c[0], P[1] - c[1]);
   if (d0 <= 0.5 * u) return calm;
 
-  const look = obLookOf(units, hotProjectId, flat);
-  const others = units
-    .filter((un) => un !== own)
-    .map((un) => [un, rest.get(un.id)!] as const);
-  const big = obForm(own, mine.form.at, hotProjectId, lod, metrics.turn, minRadius);
+  const look = obLookOf(units, hotSpaceId, flat);
+  const others = units.filter((un) => un !== own).map((un) => [un, rest.get(un.id)!] as const);
+  const big = obForm(own, mine.form.at, hotSpaceId, lod, metrics.turn, minRadius);
 
   const k = Math.max(OB_ZOOM.near, Math.min(1, (OB_ZOOM.least * u) / d0));
   const aim: OrbitScreenPoint = [(c[0] - P[0]) * (1 - k), (c[1] - P[1]) * (1 - k)];
@@ -1460,19 +1486,19 @@ function obNear(
 }
 
 function buildShownSlice(
-  all: ReadonlyArray<OrbitProjectModel>,
-  focusedProjectId: OrbitProjectNodeId | null,
-  heldProjectId: OrbitProjectNodeId | null,
+  all: ReadonlyArray<OrbitSpaceModel>,
+  focusedSpaceId: OrbitSpaceNodeId | null,
+  heldSpaceId: OrbitSpaceNodeId | null,
 ): {
-  readonly shown: ReadonlyArray<OrbitProjectModel>;
-  readonly rest: ReadonlyArray<OrbitProjectModel>;
+  readonly shown: ReadonlyArray<OrbitSpaceModel>;
+  readonly rest: ReadonlyArray<OrbitSpaceModel>;
 } {
   if (all.length <= OB_SLOTS) {
     return { shown: all, rest: [] };
   }
-  const must = new Set<OrbitProjectNodeId>();
-  if (focusedProjectId) must.add(focusedProjectId);
-  if (heldProjectId) must.add(heldProjectId);
+  const must = new Set<OrbitSpaceNodeId>();
+  if (focusedSpaceId) must.add(focusedSpaceId);
+  if (heldSpaceId) must.add(heldSpaceId);
 
   const list = all.filter((p, j) => j < OB_SLOTS - 1 || must.has(p.id));
   for (let j = list.length - 1; j >= 0 && list.length > OB_SLOTS - 1; j -= 1) {
@@ -1487,12 +1513,12 @@ function buildShownSlice(
 
 function buildInternalUnits(input: {
   readonly world: OrbitWorldModel;
-  readonly level: "home" | "cluster";
+  readonly level: "root" | "cluster";
   readonly clusterId?: string | null | undefined;
   readonly clusterPage?: number | undefined;
-  readonly focusedProjectId: OrbitProjectNodeId | null;
+  readonly focusedSpaceId: OrbitSpaceNodeId | null;
   readonly heldUnitId?: string | null | undefined;
-  readonly excludedProjectId?: OrbitProjectNodeId | null | undefined;
+  readonly excludedSpaceId?: OrbitSpaceNodeId | null | undefined;
   readonly places?: Readonly<Record<string, OrbitPlace>> | undefined;
 }): ReadonlyArray<InternalUnit> {
   const {
@@ -1500,26 +1526,24 @@ function buildInternalUnits(input: {
     level,
     clusterId,
     clusterPage,
-    focusedProjectId,
+    focusedSpaceId,
     heldUnitId,
-    excludedProjectId = null,
+    excludedSpaceId = null,
     places,
   } = input;
-  const heldProjectId =
-    heldUnitId && world.projectsById.has(heldUnitId as OrbitProjectNodeId)
-      ? (heldUnitId as OrbitProjectNodeId)
+  const heldSpaceId =
+    heldUnitId && world.spacesById.has(heldUnitId as OrbitSpaceNodeId)
+      ? (heldUnitId as OrbitSpaceNodeId)
       : null;
 
   if (level === "cluster") {
-    let members: ReadonlyArray<OrbitProjectModel> = [];
-    if (clusterId === ORBIT_IDLE_UNIT_ID) {
-      members = world.idleProjects;
-    } else if (clusterId) {
+    let members: ReadonlyArray<OrbitSpaceModel> = [];
+    if (clusterId) {
       const cluster = world.clusters.find((c) => c.id === clusterId);
       if (cluster) {
-        members = cluster.projects
-          .map((id) => world.projectsById.get(id))
-          .filter((p): p is OrbitProjectModel => p !== undefined);
+        members = cluster.spaces
+          .map((id) => world.spacesById.get(id))
+          .filter((p): p is OrbitSpaceModel => p !== undefined);
       }
     }
     const maxPage = Math.max(0, Math.ceil(members.length / CLUSTER_PAGE_SIZE) - 1);
@@ -1527,7 +1551,7 @@ function buildInternalUnits(input: {
     const pageItems = members.slice(page * CLUSTER_PAGE_SIZE, (page + 1) * CLUSTER_PAGE_SIZE);
     return pageItems.map((p) => ({
       id: p.id,
-      kind: "project",
+      kind: "space",
       label: p.name,
       all: [p],
       shown: [p],
@@ -1538,32 +1562,32 @@ function buildInternalUnits(input: {
     }));
   }
 
-  // Home level
-  const clusterByProject = new Map<OrbitProjectNodeId, OrbitCluster>();
+  // Root level
+  const clusterBySpace = new Map<OrbitSpaceNodeId, OrbitCluster>();
   for (const cluster of world.clusters) {
-    for (const pid of cluster.projects) {
-      clusterByProject.set(pid, cluster);
+    for (const pid of cluster.spaces) {
+      clusterBySpace.set(pid, cluster);
     }
   }
 
-  const activeSet = new Set<OrbitProjectNodeId>(world.activeProjects.map((p) => p.id));
-  const seen = new Set<OrbitProjectNodeId>();
+  const activeSet = new Set<OrbitSpaceNodeId>(world.spaces.map((p) => p.id));
+  const seen = new Set<OrbitSpaceNodeId>();
   const units: Array<InternalUnit> = [];
 
-  for (const project of world.activeProjects) {
-    if (seen.has(project.id)) continue;
-    const isExcluded = excludedProjectId !== null && project.id === excludedProjectId;
-    const cluster = project.isLoose || isExcluded ? undefined : clusterByProject.get(project.id);
+  for (const space of world.spaces) {
+    if (seen.has(space.id)) continue;
+    const isExcluded = excludedSpaceId !== null && space.id === excludedSpaceId;
+    const cluster = space.isLoose || isExcluded ? undefined : clusterBySpace.get(space.id);
     let dissolvedAnchor: OrbitWorldPoint | undefined;
     let dissolvedT: number | undefined;
     if (cluster) {
-      const all = cluster.projects
-        .filter((pid) => activeSet.has(pid) && pid !== excludedProjectId)
-        .map((pid) => world.projectsById.get(pid))
-        .filter((p): p is OrbitProjectModel => p !== undefined);
+      const all = cluster.spaces
+        .filter((pid) => activeSet.has(pid) && pid !== excludedSpaceId)
+        .map((pid) => world.spacesById.get(pid))
+        .filter((p): p is OrbitSpaceModel => p !== undefined);
       if (all.length > 1) {
         for (const m of all) seen.add(m.id);
-        const { shown, rest } = buildShownSlice(all, focusedProjectId, heldProjectId);
+        const { shown, rest } = buildShownSlice(all, focusedSpaceId, heldSpaceId);
         units.push({
           id: cluster.id,
           kind: "cluster",
@@ -1577,7 +1601,7 @@ function buildInternalUnits(input: {
         });
         continue;
       }
-      if (all.length === 1 && excludedProjectId !== null) {
+      if (all.length === 1 && excludedSpaceId !== null) {
         const savedClusterPlace = places?.[cluster.id];
         dissolvedAnchor = savedClusterPlace
           ? { x: savedClusterPlace.x, y: savedClusterPlace.y }
@@ -1585,13 +1609,13 @@ function buildInternalUnits(input: {
         dissolvedT = savedClusterPlace?.t ?? cluster.t;
       }
     }
-    seen.add(project.id);
+    seen.add(space.id);
     units.push({
-      id: project.id,
-      kind: "project",
-      label: project.name,
-      all: [project],
-      shown: [project],
+      id: space.id,
+      kind: "space",
+      label: space.name,
+      all: [space],
+      shown: [space],
       rest: [],
       clusterId: undefined,
       clusterAnchor: dissolvedAnchor,
@@ -1599,44 +1623,30 @@ function buildInternalUnits(input: {
     });
   }
 
-  if (world.idleProjects.length > 0) {
-    units.push({
-      id: ORBIT_IDLE_UNIT_ID,
-      kind: "idle",
-      label: "Idle",
-      all: world.idleProjects,
-      shown: world.idleProjects.slice(0, OB_BEADS),
-      rest: world.idleProjects.slice(OB_BEADS),
-      clusterId: undefined,
-      clusterAnchor: undefined,
-      clusterT: undefined,
-    });
-  }
-
   return units;
 }
 
 /**
- * Computes a complete frame of the Orbit Home or Cluster canvas:
- * layout modes (`""` Free, `"needs"`, `"order"`), clusters, idle bead string,
+ * Computes a complete frame of the Orbit Root or Cluster canvas:
+ * layout modes (`""` Free, `"needs"`, `"order"`), manual clusters,
  * collision settlement, progressive LOD (`0 -> 1 -> 2`), `lost[]`, focus camera (`obNear`),
  * and Solo Focus. Pure function — never mutates `places` or DOM.
  */
 export function computeOrbitLayout(input: {
   readonly world: OrbitWorldModel;
   readonly metrics: OrbitMetrics;
-  readonly level: "home" | "cluster";
+  readonly level: "root" | "cluster";
   readonly clusterId?: string | null | undefined;
   readonly clusterPage?: number | undefined;
   readonly layoutMode: OrbitLayoutMode;
   readonly places: Readonly<Record<string, OrbitPlace>>;
   readonly order: ReadonlyArray<string>;
   readonly focusedUnitId: string | null;
-  readonly focusedProjectId: OrbitProjectNodeId | null;
+  readonly focusedSpaceId: OrbitSpaceNodeId | null;
   readonly heldUnitId?: string | null | undefined;
   readonly heldWorld?: OrbitWorldPoint | null | undefined;
   readonly kept?: ReadonlyArray<OrbitRect> | undefined;
-  readonly excludedProjectId?: OrbitProjectNodeId | null | undefined;
+  readonly excludedSpaceId?: OrbitSpaceNodeId | null | undefined;
   readonly fixedLod?: 0 | 1 | 2 | undefined;
 }): OrbitLaidResult {
   const {
@@ -1649,31 +1659,31 @@ export function computeOrbitLayout(input: {
     places,
     order,
     focusedUnitId,
-    focusedProjectId,
+    focusedSpaceId,
     heldUnitId = null,
     heldWorld = null,
     kept,
-    excludedProjectId = null,
+    excludedSpaceId = null,
     fixedLod,
   } = input;
 
   const isClusterLevel = level === "cluster";
   const minRadius = isClusterLevel ? ORBITS[0] : 0;
   const clusterMemberCount = isClusterLevel ? getClusterMemberCount(world, clusterId) : 0;
-  const { homeCenter, keptBoxes } = buildEffectiveKeptBoxes(
+  const { rootCenter, keptBoxes } = buildEffectiveKeptBoxes(
     metrics,
     kept,
     level,
     clusterMemberCount,
   );
 
-  const calmFrame: OrbitFrame = { c: homeCenter, z: 1 };
+  const calmFrame: OrbitFrame = { c: rootCenter, z: 1 };
 
-  // Resolve effective focused project id (disabled while dragging).
-  let effectiveHotProjectId: OrbitProjectNodeId | null = heldUnitId ? null : focusedProjectId;
-  if (!heldUnitId && !effectiveHotProjectId && focusedUnitId) {
-    if (world.projectsById.has(focusedUnitId as OrbitProjectNodeId)) {
-      effectiveHotProjectId = focusedUnitId as OrbitProjectNodeId;
+  // Resolve effective focused space id (disabled while dragging).
+  let effectiveHotSpaceId: OrbitSpaceNodeId | null = heldUnitId ? null : focusedSpaceId;
+  if (!heldUnitId && !effectiveHotSpaceId && focusedUnitId) {
+    if (world.spacesById.has(focusedUnitId as OrbitSpaceNodeId)) {
+      effectiveHotSpaceId = focusedUnitId as OrbitSpaceNodeId;
     }
   }
 
@@ -1684,9 +1694,9 @@ export function computeOrbitLayout(input: {
     level,
     clusterId,
     clusterPage,
-    focusedProjectId: effectiveHotProjectId,
+    focusedSpaceId: effectiveHotSpaceId,
     heldUnitId,
-    excludedProjectId,
+    excludedSpaceId,
     places: activePlaces,
   });
 
@@ -1700,13 +1710,12 @@ export function computeOrbitLayout(input: {
       units: [],
       lost: [],
       focusedUnitId: null,
-      focusedProjectId: null,
+      focusedSpaceId: null,
     };
   }
 
   const priorityOf = (un: InternalUnit): number => {
     if (heldUnitId && heldUnitId === un.id) return -2;
-    if (un.kind === "idle") return 2;
     const saved = activePlaces[un.id];
     if (saved && saved.t > 0) return -saved.t / 1e14;
     if (un.clusterT && un.clusterT > 0 && layoutMode === "") return -un.clusterT / 1e14;
@@ -1745,7 +1754,8 @@ export function computeOrbitLayout(input: {
       );
     const settled = obSettle(
       rankUnits(list),
-      (un) => (heldUnitId === un.id && heldWorld ? heldWorld : wants.get(un.id) ?? { x: 54, y: 27 }),
+      (un) =>
+        heldUnitId === un.id && heldWorld ? heldWorld : (wants.get(un.id) ?? { x: 54, y: 27 }),
       calmFrame,
       null,
       heldUnitId,
@@ -1765,7 +1775,9 @@ export function computeOrbitLayout(input: {
   if (fixedLod === undefined) {
     for (const lod of [0, 1, 2] as const) {
       chosenLod = lod;
-      if (lod > 0) attempt = settleAtLod(allUnits, lod);
+      // Free positions are seeded at fixed detail and are independent of this attempt.
+      if (lod > 0)
+        attempt = settleAtLod(allUnits, lod, layoutMode === "" ? attempt.wants : undefined);
       let allFree = true;
       for (const v of attempt.settled.values()) {
         if (!v.free) {
@@ -1777,44 +1789,35 @@ export function computeOrbitLayout(input: {
     }
   }
 
-  let rest = attempt.settled;
-  const baseWants = attempt.wants;
-  let visibleUnits: ReadonlyArray<InternalUnit> = allUnits;
-  const lostUnits: Array<InternalUnit> = [];
-
-  if (fixedLod === undefined) {
-    for (let pass = 0; pass < allUnits.length; pass += 1) {
-      const unplaced = visibleUnits.filter((un) => !rest.get(un.id)?.free && un.id !== heldUnitId);
-      if (unplaced.length === 0) break;
-      lostUnits.push(...unplaced);
-      const lostSet = new Set(unplaced.map((un) => un.id));
-      visibleUnits = visibleUnits.filter((un) => !lostSet.has(un.id));
-      if (visibleUnits.length === 0) {
-        rest = new Map();
-        break;
-      }
-      rest = settleAtLod(visibleUnits, chosenLod, baseWants).settled;
+  // Unplaced units do not take up any footprint, so removing them never requires
+  // a second settlement pass. Keep held and fixed-detail drag trials intact.
+  const rest = attempt.settled;
+  const visibleUnits: InternalUnit[] = [];
+  const lostUnits: InternalUnit[] = [];
+  for (const unit of allUnits) {
+    if (fixedLod !== undefined || unit.id === heldUnitId || rest.get(unit.id)?.free) {
+      visibleUnits.push(unit);
+    } else {
+      lostUnits.push(unit);
     }
   }
 
-  const lost: ReadonlyArray<OrbitProjectNodeId> = lostUnits.flatMap((un) =>
-    un.all.map((p) => p.id),
-  );
+  const lost: ReadonlyArray<OrbitSpaceNodeId> = lostUnits.flatMap((un) => un.all.map((p) => p.id));
 
   const rankedVisible = rankUnits(visibleUnits);
 
   // Focus camera & Solo Focus logic.
-  const own = effectiveHotProjectId
-    ? visibleUnits.find((un) => un.shown.some((p) => p.id === effectiveHotProjectId)) ?? null
+  const own = effectiveHotSpaceId
+    ? (visibleUnits.find((un) => un.shown.some((p) => p.id === effectiveHotSpaceId)) ?? null)
     : null;
 
   let solo = Boolean(own && (metrics.small || chosenLod > 0));
   let frame: OrbitFrame =
-    own && !solo && effectiveHotProjectId
+    own && !solo && effectiveHotSpaceId
       ? obNear(
           visibleUnits,
           rest,
-          effectiveHotProjectId,
+          effectiveHotSpaceId,
           chosenLod,
           metrics,
           keptBoxes,
@@ -1825,12 +1828,12 @@ export function computeOrbitLayout(input: {
       : calmFrame;
 
   let laid =
-    own && !solo && effectiveHotProjectId
+    own && !solo && effectiveHotSpaceId
       ? obSettle(
           [own, ...rankedVisible.filter((un) => un !== own)],
           (un) => rest.get(un.id)!.form.at,
           frame,
-          effectiveHotProjectId,
+          effectiveHotSpaceId,
           null,
           chosenLod,
           metrics,
@@ -1852,7 +1855,7 @@ export function computeOrbitLayout(input: {
     laid = rest;
   }
 
-  const look = obLookOf(visibleUnits, own ? effectiveHotProjectId : null, isClusterLevel);
+  const look = obLookOf(visibleUnits, own ? effectiveHotSpaceId : null, isClusterLevel);
 
   // Assemble public OrbitPlacedUnit array.
   const placedUnits: Array<OrbitPlacedUnit> = visibleUnits.map((un) => {
@@ -1861,34 +1864,27 @@ export function computeOrbitLayout(input: {
     const form = current.form;
     const isFocusedUnit = own !== null && un.id === own.id;
 
-    // Determine solo override for the focused project member.
+    // Determine solo override for the focused space member.
     let soloWorld: OrbitWorldPoint | null = null;
-    if (solo && isFocusedUnit && effectiveHotProjectId) {
+    if (solo && isFocusedUnit && effectiveHotSpaceId) {
       const r = obRide(Math.max(13.25, Math.min(17.75, form.r)), minRadius);
       soloWorld = { x: (form.s ? -1 : 1) * r, y: 0 };
     }
 
     const visibleMembers: ReadonlyArray<OrbitPlacedMember> = un.shown.map((p, j) => {
-      const isFocusedMember = own !== null && p.id === effectiveHotProjectId;
+      const isFocusedMember = own !== null && p.id === effectiveHotSpaceId;
       const worldPt = soloWorld && isFocusedMember ? soloWorld : form.pts[j]!;
       const screenPt = obPx(worldPt, frame, metrics);
       const angle = Math.atan2(screenPt[1] - frame.c[1], screenPt[0] - frame.c[0]);
 
-      let scale: number;
-      let size: number;
-      let outerRadius: number;
-      if (un.kind === "idle") {
-        scale = 2.7 / 4.6;
-        size = 2.7 * metrics.u;
-        outerRadius = size / 2;
-      } else {
-        const how = look(p, un);
-        scale = how.big ? OB_BIG : how.z * (chosenLod > 1 ? OB_LEAST : 1);
-        size = computeProjectDiscSize(metrics, 1, scale);
-        const goalRings = computeHomeGoalRings(p, size, metrics, scale);
-        const lastRing = goalRings[goalRings.length - 1];
-        outerRadius = lastRing ? Math.max(size / 2, lastRing.radius + lastRing.width / 2) : size / 2;
-      }
+      const how = look(p, un);
+      const scale = how.big ? OB_BIG : how.z * (chosenLod > 1 ? OB_LEAST : 1);
+      const size = computeSpaceDiscSize(metrics, 1, scale);
+      const goalRings = computeRootGoalRings(p, size, metrics, scale);
+      const lastRing = goalRings[goalRings.length - 1];
+      const outerRadius = lastRing
+        ? Math.max(size / 2, lastRing.radius + lastRing.width / 2)
+        : size / 2;
 
       let dim = 1;
       if (own !== null) {
@@ -1904,7 +1900,7 @@ export function computeOrbitLayout(input: {
       }
 
       return {
-        projectId: p.id,
+        spaceId: p.id,
         angle,
         world: worldPt,
         screen: screenPt,
@@ -1984,67 +1980,67 @@ export function computeOrbitLayout(input: {
     units: placedUnits,
     lost,
     focusedUnitId: own ? own.id : null,
-    focusedProjectId: own ? effectiveHotProjectId : null,
+    focusedSpaceId: own ? effectiveHotSpaceId : null,
   };
 }
 
 /**
  * Evaluates a live carry (pointer drag) over the Orbit canvas: snaps to the orbital grid,
- * detects join-project / join-cluster drop targets, computes `"order"` insert index,
+ * detects join-space / join-cluster drop targets, computes `"order"` insert index,
  * and checks collision / layout-mode snapback rules (`obBind` + cached `obLanding`).
  */
 export function evaluateCarryDrop(input: {
   readonly laid: OrbitLaidResult;
   readonly world: OrbitWorldModel;
-  readonly dragKind: "project" | "cluster";
+  readonly dragKind: "space" | "cluster";
   readonly unitId: string;
-  readonly projectId: OrbitProjectNodeId | null;
+  readonly spaceId: OrbitSpaceNodeId | null;
   readonly fromClusterId: string | null;
   readonly pointerScreen: OrbitScreenPoint;
   readonly startScreen: OrbitScreenPoint;
   readonly layoutMode: OrbitLayoutMode;
   readonly places: Readonly<Record<string, OrbitPlace>>;
   readonly kept?: ReadonlyArray<OrbitRect> | undefined;
-  readonly level?: "home" | "cluster" | undefined;
+  readonly level?: "root" | "cluster" | undefined;
   readonly clusterId?: string | null | undefined;
   readonly clusterPage?: number | undefined;
-  readonly excludedProjectId?: OrbitProjectNodeId | null | undefined;
+  readonly excludedSpaceId?: OrbitSpaceNodeId | null | undefined;
 }): OrbitDragState {
   const {
     laid,
     world,
     dragKind,
     unitId,
-    projectId,
+    spaceId,
     fromClusterId,
     pointerScreen,
     startScreen,
     layoutMode,
     places,
     kept,
-    level = "home",
+    level = "root",
     clusterId = null,
     clusterPage = 0,
-    excludedProjectId,
+    excludedSpaceId,
   } = input;
 
   const isClusterLevel = level === "cluster";
   const minRadius = isClusterLevel ? ORBITS[0] : 0;
   const metrics = laid.metrics;
   const clusterMemberCount = isClusterLevel ? getClusterMemberCount(world, clusterId) : 0;
-  const { homeCenter, keptBoxes } = buildEffectiveKeptBoxes(
+  const { rootCenter, keptBoxes } = buildEffectiveKeptBoxes(
     metrics,
     kept,
     level,
     clusterMemberCount,
   );
-  const calmFrame: OrbitFrame = { c: homeCenter, z: 1 };
+  const calmFrame: OrbitFrame = { c: rootCenter, z: 1 };
   const raw = obAt(pointerScreen, calmFrame, metrics);
   const snapped = layoutMode === "" ? obSnap(raw, minRadius) : raw;
 
-  const isTearOut = dragKind === "project" && fromClusterId !== null && projectId !== null;
-  const effectiveExcludedProjectId: OrbitProjectNodeId | null =
-    excludedProjectId !== undefined ? excludedProjectId : isTearOut ? projectId : null;
+  const isTearOut = dragKind === "space" && fromClusterId !== null && spaceId !== null;
+  const effectiveExcludedSpaceId: OrbitSpaceNodeId | null =
+    excludedSpaceId !== undefined ? excludedSpaceId : isTearOut ? spaceId : null;
 
   let carryWorld: OrbitWorldPoint = snapped;
   const shapeCache = new Map<string, ReadonlyArray<OrbitRect>>();
@@ -2053,9 +2049,9 @@ export function evaluateCarryDrop(input: {
     level,
     clusterId,
     clusterPage,
-    focusedProjectId: null,
+    focusedSpaceId: null,
     heldUnitId: null,
-    excludedProjectId: effectiveExcludedProjectId,
+    excludedSpaceId: effectiveExcludedSpaceId,
     places: layoutMode === "" ? places : {},
   });
 
@@ -2065,52 +2061,42 @@ export function evaluateCarryDrop(input: {
     if (clusterUnit) {
       const r0 = Math.hypot(snapped.x, snapped.y) || 1;
       const dir: 1 | -1 = snapped.x < 0 ? -1 : 1;
-      if (clusterUnit.kind === "idle") {
-        const allCount = clusterUnit.all.length;
-        const n = Math.min(OB_BEADS, allCount) + (allCount > OB_BEADS ? 1 : 0);
-        const r = obRide(r0, Math.max(14, minRadius));
-        const a = Math.atan2(snapped.y, snapped.x) + ((n - 1) / 2 + 1.1) * (OB_BEAD / r) * dir;
-        carryWorld = { x: r * Math.cos(a), y: r * Math.sin(a) };
-      } else {
-        const flat = obForm(
-          clusterUnit,
-          { x: dir * 89, y: 0 },
-          null,
-          laid.lod,
-          metrics.turn,
-          minRadius,
-        );
-        if (flat.head) {
-          const y = snapped.y - (flat.head.y - flat.at.y);
-          const onR = (r: number): OrbitWorldPoint =>
-            Math.abs(y) < r
-              ? { x: dir * Math.sqrt(r * r - y * y), y }
-              : { x: dir * 0.01, y: Math.sign(y || 1) * r };
-          const fitted = obForm(clusterUnit, onR(r0), null, laid.lod, metrics.turn, minRadius);
-          carryWorld = onR(fitted.r);
-        }
+      const flat = obForm(
+        clusterUnit,
+        { x: dir * 89, y: 0 },
+        null,
+        laid.lod,
+        metrics.turn,
+        minRadius,
+      );
+      if (flat.head) {
+        const y = snapped.y - (flat.head.y - flat.at.y);
+        const onR = (r: number): OrbitWorldPoint =>
+          Math.abs(y) < r
+            ? { x: dir * Math.sqrt(r * r - y * y), y }
+            : { x: dir * 0.01, y: Math.sign(y || 1) * r };
+        const fitted = obForm(clusterUnit, onR(r0), null, laid.lod, metrics.turn, minRadius);
+        carryWorld = onR(fitted.r);
       }
     }
   }
 
   let joinTarget: OrbitDragState["joinTarget"] = null;
 
-  // Evaluate join-project / join-cluster targets (Home only; never for clusters or `__loose__`).
+  // Evaluate join-space / join-cluster targets (Root only; never for clusters or `__loose__`).
   if (
     !isClusterLevel &&
-    dragKind === "project" &&
-    projectId !== null &&
-    projectId !== ORBIT_LOOSE_PROJECT_ID
+    dragKind === "space" &&
+    spaceId !== null &&
+    spaceId !== ORBIT_LOOSE_SPACE_ID
   ) {
-    const draggedProject = world.projectsById.get(projectId);
-    const draggedHalf = draggedProject
-      ? obHalf(draggedProject, false, laid.lod, metrics.turn)
-      : 4;
+    const draggedSpace = world.spacesById.get(spaceId);
+    const draggedHalf = draggedSpace ? obHalf(draggedSpace, false, laid.lod, metrics.turn) : 4;
     const fromCluster = fromClusterId
       ? world.clusters.find((c) => c.id === fromClusterId)
       : undefined;
-    const mates = new Set<OrbitProjectNodeId>(
-      fromCluster ? fromCluster.projects.filter((id) => id !== projectId) : [],
+    const mates = new Set<OrbitSpaceNodeId>(
+      fromCluster ? fromCluster.spaces.filter((id) => id !== spaceId) : [],
     );
 
     const r = Math.hypot(snapped.x, snapped.y);
@@ -2123,13 +2109,12 @@ export function evaluateCarryDrop(input: {
     } | null = null;
 
     for (const unit of laid.units) {
-      if (unit.kind === "idle") continue;
       if (unit.visibleMembers.length === 0) continue;
 
       const ys = unit.visibleMembers.map((m) => m.world.y);
-      const firstProj = world.projectsById.get(unit.visibleMembers[0]!.projectId);
-      const lastProj = world.projectsById.get(
-        unit.visibleMembers[unit.visibleMembers.length - 1]!.projectId,
+      const firstProj = world.spacesById.get(unit.visibleMembers[0]!.spaceId);
+      const lastProj = world.spacesById.get(
+        unit.visibleMembers[unit.visibleMembers.length - 1]!.spaceId,
       );
       const firstHalf = firstProj ? obHalf(firstProj, false, laid.lod, metrics.turn) : 4;
       const lastHalf = lastProj ? obHalf(lastProj, false, laid.lod, metrics.turn) : 4;
@@ -2138,21 +2123,21 @@ export function evaluateCarryDrop(input: {
 
       const along =
         unit.kind === "cluster" &&
-        (snapped.x < 0) === (s === 1) &&
+        snapped.x < 0 === (s === 1) &&
         Math.abs(r - unit.orbitRadius) < OB_JOIN.along &&
         snapped.y > ys[0]! - firstHalf - headRoom - OB_JOIN.past &&
         snapped.y < ys[ys.length - 1]! + lastHalf + OB_GAP + 2 * draggedHalf + OB_JOIN.past;
 
       for (const member of unit.visibleMembers) {
-        if (member.projectId === projectId || member.projectId === ORBIT_LOOSE_PROJECT_ID) {
+        if (member.spaceId === spaceId || member.spaceId === ORBIT_LOOSE_SPACE_ID) {
           continue;
         }
-        const memberProj = world.projectsById.get(member.projectId);
+        const memberProj = world.spacesById.get(member.spaceId);
         const memberHalf = memberProj ? obHalf(memberProj, false, laid.lod, metrics.turn) : 4;
         const d = Math.hypot(snapped.x - member.world.x, snapped.y - member.world.y);
         const reach = along
           ? Number.POSITIVE_INFINITY
-          : mates.has(member.projectId)
+          : mates.has(member.spaceId)
             ? OB_JOIN.own
             : memberHalf * 0.6 + OB_JOIN.on;
         if (d < reach && d < bestDist) {
@@ -2183,20 +2168,17 @@ export function evaluateCarryDrop(input: {
         if (bestHit.last && bestHit.unit.plusScreen) {
           slotScreen = bestHit.unit.plusScreen;
         } else {
-          const memberProj = world.projectsById.get(bestHit.member.projectId);
+          const memberProj = world.spacesById.get(bestHit.member.spaceId);
           const memberRings = memberProj ? Math.min(3, getRingedGoals(memberProj).length) : 0;
           const memberOuter = 2.3 + (memberRings > 0 ? 1.1 + (memberRings - 1) * 0.85 : 0);
           const stepY = memberOuter + draggedHalf + OB_GAP;
           const members = bestHit.unit.visibleMembers;
-          const hitIdx = members.findIndex((m) => m.projectId === bestHit.member.projectId);
+          const hitIdx = members.findIndex((m) => m.spaceId === bestHit.member.spaceId);
           const neighbor =
-            hitIdx >= 0
-              ? bestHit.after
-                ? members[hitIdx + 1]
-                : members[hitIdx - 1]
-              : undefined;
+            hitIdx >= 0 ? (bestHit.after ? members[hitIdx + 1] : members[hitIdx - 1]) : undefined;
           const rawSlotY =
-            neighbor !== undefined && Math.abs(neighbor.world.y - bestHit.member.world.y) < stepY * 2
+            neighbor !== undefined &&
+            Math.abs(neighbor.world.y - bestHit.member.world.y) < stepY * 2
               ? (bestHit.member.world.y + neighbor.world.y) / 2
               : bestHit.member.world.y + (bestHit.after ? stepY : -stepY);
           const clampedY = Math.max(-0.9 * orbitR, Math.min(0.9 * orbitR, rawSlotY));
@@ -2217,10 +2199,10 @@ export function evaluateCarryDrop(input: {
           slotAngle,
           slotScreen,
         };
-      } else if (bestHit.member.projectId !== ORBIT_LOOSE_PROJECT_ID) {
+      } else if (bestHit.member.spaceId !== ORBIT_LOOSE_SPACE_ID) {
         joinTarget = {
-          kind: "project",
-          projectId: bestHit.member.projectId as EchoProjectId,
+          kind: "space",
+          spaceId: bestHit.member.spaceId as SpaceId,
           screen: bestHit.member.screen,
           insertAfter: bestHit.after,
         };
@@ -2231,8 +2213,7 @@ export function evaluateCarryDrop(input: {
   // Evaluate reorder insertion index in `"order"` mode.
   let orderInsertIndex: number | null = null;
   if (layoutMode === "order" && joinTarget === null) {
-    const nonIdle = laid.units.filter((u) => u.kind !== "idle");
-    const others = nonIdle.filter((u) => u.id !== unitId);
+    const others = laid.units.filter((u) => u.id !== unitId);
     let nearest: OrbitPlacedUnit | null = null;
     let nearestDist = Number.POSITIVE_INFINITY;
     for (const candidate of others) {
@@ -2257,22 +2238,22 @@ export function evaluateCarryDrop(input: {
       willSnapBack = true;
       landWorld = null;
     } else if (layoutMode === "") {
-      const targetId = dragKind === "project" && projectId ? projectId : unitId;
+      const targetId = dragKind === "space" && spaceId ? spaceId : unitId;
 
-      // When dragging a single project (including tearing out of a cluster), always use a single-project footprint.
+      // When dragging a single space (including tearing out of a cluster), always use a single-space footprint.
       const carriedUnit: InternalUnit | undefined =
-        dragKind === "project" && projectId !== null
+        dragKind === "space" && spaceId !== null
           ? (() => {
-              const foundUnit = allUnits.find((u) => u.id === projectId && u.kind === "project");
+              const foundUnit = allUnits.find((u) => u.id === spaceId && u.kind === "space");
               if (foundUnit) return foundUnit;
-              const proj = world.projectsById.get(projectId);
-              if (!proj) return undefined;
+              const spaceRecord = world.spacesById.get(spaceId);
+              if (!spaceRecord) return undefined;
               return {
-                id: projectId,
-                kind: "project" as const,
-                label: proj.name,
-                all: [proj],
-                shown: [proj],
+                id: spaceId,
+                kind: "space" as const,
+                label: spaceRecord.name,
+                all: [spaceRecord],
+                shown: [spaceRecord],
                 rest: [],
                 clusterId: undefined,
                 clusterAnchor: undefined,
@@ -2295,7 +2276,7 @@ export function evaluateCarryDrop(input: {
             return `${k}:${p.x.toFixed(1)},${p.y.toFixed(1)}`;
           })
           .join(",");
-        const cacheKey = `${level}|${clusterId ?? ""}|${clusterPage}|${unitId}|${projectId ?? ""}|${fromClusterId ?? ""}|${carryWorld.x.toFixed(2)}|${carryWorld.y.toFixed(2)}|${laid.lod}|${metrics.W}x${metrics.H}|${sceneSig}|${placesSig}`;
+        const cacheKey = `${level}|${clusterId ?? ""}|${clusterPage}|${unitId}|${spaceId ?? ""}|${fromClusterId ?? ""}|${carryWorld.x.toFixed(2)}|${carryWorld.y.toFixed(2)}|${laid.lod}|${metrics.W}x${metrics.H}|${sceneSig}|${placesSig}`;
 
         if (LANDING_CACHE.has(cacheKey)) {
           const cached = LANDING_CACHE.get(cacheKey) ?? null;
@@ -2320,9 +2301,9 @@ export function evaluateCarryDrop(input: {
             if (u.free) roomy.add(u.id);
             if (isTearOut && u.id === fromClusterId) {
               for (const m of u.visibleMembers) {
-                if (m.projectId !== projectId) {
-                  before.set(m.projectId, m.world);
-                  if (u.free) roomy.add(m.projectId);
+                if (m.spaceId !== spaceId) {
+                  before.set(m.spaceId, m.world);
+                  if (u.free) roomy.add(m.spaceId);
                 }
               }
             }
@@ -2367,9 +2348,9 @@ export function evaluateCarryDrop(input: {
               places: trialPlaces,
               order: [],
               focusedUnitId: null,
-              focusedProjectId: null,
+              focusedSpaceId: null,
               kept,
-              excludedProjectId: effectiveExcludedProjectId,
+              excludedSpaceId: effectiveExcludedSpaceId,
               fixedLod: laid.lod,
             });
 
@@ -2388,7 +2369,6 @@ export function evaluateCarryDrop(input: {
                 }
                 continue;
               }
-              if (other.kind === "idle") continue;
               const d = worldDist(other.anchorWorld, before.get(other.id)!);
               if (d > maxPush) maxPush = d;
             }
@@ -2430,7 +2410,7 @@ export function evaluateCarryDrop(input: {
     active: true,
     kind: dragKind,
     unitId,
-    projectId,
+    spaceId,
     fromClusterId,
     startScreen,
     pointerScreen,
@@ -2445,19 +2425,18 @@ export function evaluateCarryDrop(input: {
 
 /** Finds the best directional neighbor unit for arrow-key spatial navigation (`obMove`). */
 export function findSpatialNeighbor(
-  units: ReadonlyArray<OrbitPlacedUnit>,
+  candidates: ReadonlyArray<OrbitPlacedUnit>,
   fromUnitId: string | null,
   dx: number,
   dy: number,
 ): OrbitPlacedUnit | null {
-  const candidates = units.filter((u) => u.kind !== "idle");
   if (candidates.length === 0) return null;
   const mag = Math.hypot(dx, dy);
   if (mag === 0) return null;
   const nx = dx / mag;
   const ny = dy / mag;
 
-  const fromUnit = fromUnitId ? candidates.find((u) => u.id === fromUnitId) ?? null : null;
+  const fromUnit = fromUnitId ? (candidates.find((u) => u.id === fromUnitId) ?? null) : null;
   let fromX = 0;
   let fromY = 0;
   if (fromUnit) {
@@ -2501,7 +2480,6 @@ export function findNearestPlacedMember(
   let bestEdgeDist = maxDistPx;
   let bestCenterDist = Number.POSITIVE_INFINITY;
   for (const unit of units) {
-    if (unit.kind === "idle") continue;
     for (const member of unit.visibleMembers) {
       const centerDist = Math.hypot(screen[0] - member.screen[0], screen[1] - member.screen[1]);
       const outerRadius = member.outerRadius ?? member.size / 2;

@@ -1,6 +1,6 @@
 {
-  "upstreamPin": "v0.1.14",
-  "upstreamCommit": "c0eed7328db2609e5a535be704e90638aef1c111",
+  "upstreamPin": "v0.1.16",
+  "upstreamCommit": "64fe9a63cd58b36bf61ef950796c1a2f7fcfcbff",
   "buildDir": ".build/t3code",
   "copies": [
     { "from": "packages/contracts", "to": "packages/echo-contracts" },
@@ -15,6 +15,8 @@
     { "from": "overlay/branding/T3Wordmark.tsx", "to": "apps/web/src/components/T3Wordmark.tsx" },
     { "from": "overlay/branding/T3AppIcon.tsx", "to": "apps/web/src/components/T3AppIcon.tsx" },
     { "from": "overlay/branding/desktopUpdate.logic.ts", "to": "apps/web/src/components/desktopUpdate.logic.ts" },
+    { "from": "overlay/branding/release.ts", "to": "apps/web/src/echoRelease.ts" },
+    { "from": "overlay/branding/release.ts", "to": "apps/desktop/src/app/echoRelease.ts" },
     { "from": "overlay/branding/branding.ts", "to": "apps/web/src/branding.ts" },
     { "from": "overlay/branding/manifest.webmanifest", "to": "apps/web/public/manifest.webmanifest" },
     { "from": "overlay/branding/favicon.ico", "to": "apps/web/public/favicon.ico" },
@@ -82,7 +84,13 @@
     "overlay/patches/05-server-mount.patch",
     "overlay/patches/06-web-branding.patch",
     "overlay/patches/07-desktop-echo-role.patch",
-    "overlay/patches/08-wordmark-branding.patch"
+    "overlay/patches/08-wordmark-branding.patch",
+    "overlay/patches/09-new-thread.patch",
+    "overlay/patches/10-orbit-layout.patch",
+    "overlay/patches/11-composer-actions.patch",
+    "overlay/patches/12-sidebar-appearance.patch",
+    "overlay/patches/13-settings.patch",
+    "overlay/patches/14-scheduled-tasks.patch"
   ],
   "packageDependencies": {
     "apps/server/package.json": {

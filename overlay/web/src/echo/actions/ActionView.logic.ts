@@ -1,4 +1,4 @@
-import type { Action, ActionId, ActionKind, IsoDateTime } from "@echo/contracts";
+import type { Action, ActionId, ActionKind, EffectPayload, IsoDateTime } from "@echo/contracts";
 
 export interface SnoozePreset {
   readonly id: string;
@@ -7,25 +7,6 @@ export interface SnoozePreset {
   readonly toastLabel: string;
   readonly snoozedUntil: IsoDateTime;
 }
-
-export interface EchoShortcutItem {
-  readonly keys: ReadonlyArray<string>;
-  readonly label: string;
-  readonly group: "Triage" | "Navigate";
-}
-
-export const ECHO_SHORTCUT_ITEMS: ReadonlyArray<EchoShortcutItem> = [
-  { keys: ["J", "K"], label: "Next / previous open Action", group: "Triage" },
-  { keys: ["1–9"], label: "Pick an option", group: "Triage" },
-  { keys: ["Enter"], label: "Confirm recommended option", group: "Triage" },
-  { keys: ["R"], label: "Reply in your own words", group: "Triage" },
-  { keys: ["A"], label: "Ask before answering", group: "Triage" },
-  { keys: ["E"], label: "Snooze Action", group: "Triage" },
-  { keys: ["O"], label: "Open thread", group: "Navigate" },
-  { keys: ["B"], label: "Open board", group: "Navigate" },
-  { keys: ["C"], label: "Toggle Echo conversation", group: "Navigate" },
-  { keys: ["?"], label: "Show keyboard shortcuts", group: "Navigate" },
-];
 
 export function actionKindLabel(kind: ActionKind): string {
   switch (kind) {
@@ -40,9 +21,7 @@ export function actionKindLabel(kind: ActionKind): string {
   }
 }
 
-export function actionKindBadgeVariant(
-  kind: ActionKind,
-): "warning" | "info" | "success" | "error" {
+export function actionKindBadgeVariant(kind: ActionKind): "warning" | "info" | "success" | "error" {
   switch (kind) {
     case "approval":
       return "warning";
@@ -113,9 +92,9 @@ export function buildBeforeDueSnoozePreset(
   const targetMs =
     twoHoursBefore > now.getTime()
       ? twoHoursBefore
-      : Math.min(dueMs - 60_000, now.getTime() + Math.floor((dueMs - now.getTime()) / 2));
-  const clampedMs = targetMs > now.getTime() ? targetMs : dueMs;
-  const targetDate = new Date(clampedMs);
+      : now.getTime() + Math.floor((dueMs - now.getTime()) / 2);
+  if (targetMs <= now.getTime()) return null;
+  const targetDate = new Date(targetMs);
   return {
     id: "before_due",
     label: "Before it is due",
@@ -228,7 +207,105 @@ export function formatSnoozedUntilLabel(
   return `${dayStr} · ${time}`;
 }
 
+/** These decisions always require a deliberate choice. A T3-only step is never answered by Echo. */
+/** Derive consent copy from the typed operation. Never expose a prompt,
+ * request body, provider answer, or message as part of this summary. */
+export function describeActionEffect(effect: EffectPayload): string {
+  switch (effect.kind) {
+    case "launch_thread":
+      return (
+        [
+          effect.supervisedAssistance ? "Start a supervised worker" : "Start a worker",
+          effect.useWorktree ? "in a new worktree" : "",
+          effect.baseBranch ? "from " + effect.baseBranch : "",
+        ]
+          .filter(Boolean)
+          .join(" ") + "."
+      );
+    case "send_message":
+      return "Send a message to the worker.";
+    case "settle_thread":
+      return "Move the worker thread to Settled.";
+    case "answer_request":
+      if (effect.decision === "approve") return "Approve the worker request.";
+      if (effect.decision === "reject") return "Reject the worker request.";
+      return "Send the response to the worker.";
+    case "publish_branch":
+      return (effect.force ? "Force-push " : "Publish ") + effect.branch + ".";
+    case "open_pr":
+      return `Open a ${effect.draft ? "draft " : ""}pull request from ${effect.branch} into ${effect.baseBranch}.`;
+    case "merge_pr":
+      return `Merge #${effect.pullRequestNumber} into ${effect.targetBranch} using ${effect.method} at ${effect.expectedHeadSha.slice(0, 12)}.`;
+  }
+}
+
+export function actionDecision(action: Action | null) {
+  if (!action) return null;
+  if (
+    (action.source === "t3_request" || action.source === "t3_workflow") &&
+    action.steps.some((step) => step.kind === "secret")
+  ) {
+    return "private";
+  }
+  if (action.steps.some((step) => step.kind === "native")) return "native";
+  if (
+    action.kind === "approval" &&
+    (action.source === "t3_request" || action.source === "t3_workflow")
+  )
+    return "permission";
+  if (action.effect?.kind === "launch_thread" && action.effect.supervisedAssistance)
+    return "assistance";
+  return action.proposal ? "proposal" : null;
+}
+
+export function isThreadDecision(decision: ReturnType<typeof actionDecision>) {
+  return decision === "native" || decision === "private";
+}
+
+export function canReopenAction(action: Action): boolean {
+  const decision = actionDecision(action);
+  return (
+    !decision ||
+    (action.status === "dismissed" && (isThreadDecision(decision) || decision === "permission"))
+  );
+}
+
+/** Option feedback is delayed briefly. Reject an earlier click if the
+ * decision was replaced, settled elsewhere, or is already being submitted. */
+export function canBeginAction(
+  current: Action | null | undefined,
+  scheduled: Action,
+  pending: boolean,
+): boolean {
+  return (
+    !pending &&
+    current?.id === scheduled.id &&
+    current.status === scheduled.status &&
+    current.payloadDigest === scheduled.payloadDigest &&
+    current.createdAt === scheduled.createdAt
+  );
+}
+
+export function acceptsActionReply(
+  action: Action,
+  reply: {
+    readonly optionId?: string;
+    readonly answers?: Record<string, string>;
+    readonly note?: string;
+  },
+): boolean {
+  const decision = actionDecision(action);
+  if (!decision) return true;
+  if (isThreadDecision(decision) || reply.note !== undefined || reply.answers !== undefined)
+    return false;
+  const id = reply.optionId;
+  if (!action.options.some((option) => option.id === id)) return false;
+  if (decision === "permission") return id === "approve" || id === "reject";
+  return id === "approve" || id === "decline" || (decision === "assistance" && id === "manual");
+}
+
 export function resolveRecommendedOptionId(action: Action): string | null {
+  if (actionDecision(action)) return null;
   const fromRec = action.recommendation?.optionId;
   if (fromRec && action.options.some((o) => o.id === fromRec)) {
     return fromRec;
@@ -252,18 +329,42 @@ export function getAdjacentActionId(
 export function getNextActionAfterRemoval(
   openActions: ReadonlyArray<Action>,
   removedActionId: ActionId,
+  eligible: ReadonlyArray<Action> = openActions,
 ): ActionId | null {
-  const idx = openActions.findIndex((a) => a.id === removedActionId);
-  const remaining = openActions.filter((a) => a.id !== removedActionId);
-  if (remaining.length === 0) return null;
-  const targetIndex = idx >= 0 ? Math.min(idx, remaining.length - 1) : 0;
-  return remaining[targetIndex]?.id ?? null;
+  const available = new Set(eligible.map((action) => action.id));
+  available.delete(removedActionId);
+  const index = openActions.findIndex((action) => action.id === removedActionId);
+  // Preserve the reader's place even if neighbors disappear or priorities change.
+  for (let i = index + 1; i < openActions.length; i++) {
+    const id = openActions[i]!.id;
+    if (available.has(id)) return id;
+  }
+  for (let i = index - 1; i >= 0; i--) {
+    const id = openActions[i]!.id;
+    if (available.has(id)) return id;
+  }
+  return available.values().next().value ?? null;
 }
 
 export interface FormattedResolvedAnswer {
   readonly id: string;
   readonly heading: string;
   readonly answer: string;
+}
+
+export function resolveAttachedExchangeId(
+  history: ReadonlyArray<{ readonly id: string; readonly answer: string }>,
+  attachedId: string | null,
+  attachedNote: string | null | undefined,
+): string | null {
+  if (attachedNote === undefined) return attachedId;
+  if (attachedNote === null) return null;
+  if (history.some((item) => item.id === attachedId && item.answer === attachedNote)) {
+    return attachedId;
+  }
+  // Older Masters omit exchange IDs from the RPC response. The live feed replaces
+  // the temporary ID, so match at most one answer when reconciling that response.
+  return history.find((item) => item.answer === attachedNote)?.id ?? null;
 }
 
 /**
@@ -278,9 +379,10 @@ export function formatResolvedAnswers(action: Action): ReadonlyArray<FormattedRe
   const seen = new Set<string>();
 
   for (const step of action.steps) {
-    const raw = answers[step.id];
-    if (raw === undefined) continue;
     seen.add(step.id);
+    if (step.kind === "secret" || step.kind === "native") continue;
+    const raw = answers[step.id];
+    if (typeof raw !== "string") continue;
     const trimmed = raw.trim();
     const formatted =
       step.kind === "confirm"
@@ -289,7 +391,9 @@ export function formatResolvedAnswers(action: Action): ReadonlyArray<FormattedRe
           : trimmed === "no"
             ? "Declined"
             : trimmed
-        : trimmed;
+        : step.kind === "choice"
+          ? step.choices?.find((choice) => choice.value === raw)?.label ?? trimmed
+          : trimmed;
     entries.push({
       id: step.id,
       heading: step.heading,
@@ -298,7 +402,7 @@ export function formatResolvedAnswers(action: Action): ReadonlyArray<FormattedRe
   }
 
   for (const [key, raw] of Object.entries(answers)) {
-    if (seen.has(key)) continue;
+    if (seen.has(key) || typeof raw !== "string") continue;
     entries.push({
       id: key,
       heading: key,

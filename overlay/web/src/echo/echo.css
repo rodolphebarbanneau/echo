@@ -3,6 +3,182 @@
 /* Unified outer right-edge chrome inset matching left-edge chrome symmetry (12px + safe area). */
 :root {
   --echo-chrome-edge-end: calc(env(safe-area-inset-right) + 0.75rem);
+  /* Match ChatView's stack spacer, including the phone's safe area. */
+  --echo-composer-bottom: calc(env(safe-area-inset-bottom) + 1rem);
+}
+
+@media (min-width: 40rem) {
+  :root {
+    --echo-composer-bottom: calc(env(safe-area-inset-bottom) + 1.25rem);
+  }
+}
+
+/* The drop line sits in the gap between rows and never changes hit testing. */
+[data-echo-drop="before"]::after,
+[data-echo-drop="after"]::after {
+  content: "";
+  position: absolute;
+  pointer-events: none;
+  inset-inline: 0;
+  height: 2px;
+  border-radius: 9999px;
+  background: var(--primary);
+}
+
+[data-echo-drop="before"]::after {
+  top: -4px;
+}
+
+[data-echo-drop="after"]::after {
+  bottom: -4px;
+}
+
+/* Bound the workspace by the width left after the toolbar, including in split views. */
+.echo-board-path > ol {
+  gap: 16px;
+}
+
+[data-echo-workspace] {
+  max-width: min(100%, 28cqi, 13rem);
+}
+
+[data-echo-workspace] > :first-child {
+  flex-shrink: 0;
+}
+
+/* Preserve the icon, chevron and hit area when the workspace name collapses. */
+[data-echo-orchestrator-switcher] {
+  min-width: 2.875rem;
+  max-width: min(100%, calc(28cqi + 1.875rem), 15rem);
+}
+
+.echo-board-path [data-echo-workspace] {
+  max-width: min(100%, 45cqi, 15rem);
+  color: var(--foreground);
+  font-weight: 600;
+}
+
+.echo-board-path > ol > li:first-child,
+.echo-path > ol > li:first-child:not([aria-current]) {
+  flex-shrink: 0;
+}
+
+.echo-board-path > ol > li:last-child {
+  min-width: 0;
+  flex-shrink: 1;
+}
+
+/* When the native controls live in the header, let flex reserve their actual width.
+   Split and maximized panels mount the controls elsewhere and keep T3's positioning. */
+[data-chat-header] > [data-workspace-titlebar-controls] {
+  position: relative;
+  inset: auto;
+  order: 1;
+  flex-shrink: 0;
+  margin-inline-end: max(0px, calc(var(--workspace-controls-right) + 1px - var(--workspace-gutter-end)));
+}
+
+.wco [data-chat-header] > [data-workspace-titlebar-controls] {
+  margin-inline-end: max(0px, calc(var(--workspace-controls-right) + 1px - var(--workspace-native-controls-inset)));
+}
+
+[data-workspace-titlebar-controls] [data-echo-space-settings] {
+  margin-inline-end: 0.25rem;
+}
+
+[data-chat-header]:has(> [data-workspace-titlebar-controls]) > div:has(> nav) {
+  padding-inline-end: 0.5rem;
+}
+
+[data-chat-header] nav:has([data-echo-workspace]) {
+  container: thread-path / inline-size;
+}
+
+@container thread-path (max-width: 25rem) {
+  ol:has([data-echo-workspace]) {
+    gap: 0.375rem;
+  }
+  [data-echo-workspace] {
+    max-width: min(24cqi, 6rem);
+  }
+}
+
+@container thread-path (max-width: 16rem) {
+  li:has(> [data-echo-workspace]) {
+    flex-shrink: 0;
+  }
+  [data-echo-workspace] [data-slot="workspace-breadcrumb-text"] {
+    position: absolute;
+    clip-path: inset(50%);
+    width: 1px;
+  }
+}
+
+/* The smallest phones need the desktop button dimensions to leave room for a title. */
+@media (max-width: 22rem) {
+  [data-chat-header] [data-panel-layout-controls] {
+    gap: 0.125rem;
+  }
+  [data-chat-header] [data-echo-space-settings] {
+    margin-inline-end: 0.125rem;
+  }
+  [data-chat-header] [data-workspace-titlebar-controls] button {
+    min-width: 1.75rem;
+    width: 1.75rem;
+    height: 1.75rem;
+  }
+}
+
+/* Preserve the native Project button and its accessible name when only its icon fits. */
+@container thread-path (max-width: 12rem) {
+  ol:has([data-echo-workspace]) {
+    gap: 0.25rem;
+  }
+  li:has(> [data-echo-workspace]) + li + li:not([aria-current]) {
+    flex-shrink: 0;
+  }
+  li:has(> [data-echo-workspace]) + li + li:not([aria-current]) [data-slot="workspace-breadcrumb-text"] {
+    display: none;
+  }
+  li[aria-current] {
+    min-width: 0;
+  }
+}
+
+@container header (max-width: 15rem) {
+  .echo-path > ol {
+    gap: 0.375rem;
+  }
+  .echo-path [data-echo-workspace] [data-slot="workspace-breadcrumb-text"] {
+    position: absolute;
+    clip-path: inset(50%);
+    width: 1px;
+  }
+}
+
+@container header (max-width: 7rem) {
+  .echo-path [aria-current] > svg {
+    display: none;
+  }
+}
+
+/* The native setup action uses a full label even when the model picker is collapsed.
+   Let translated labels wrap within the space between Attach and the send controls. */
+[data-chat-composer-footer-controls] [data-chat-provider-unavailable] {
+  flex-shrink: 1;
+  max-width: 100%;
+  height: auto;
+  min-height: 1.75rem;
+  white-space: normal;
+  text-wrap: balance;
+  overflow-wrap: anywhere;
+  line-height: 1.2;
+}
+
+@media (max-width: 22rem) {
+  [data-chat-composer-footer-controls] [data-chat-provider-unavailable] {
+    font-size: 0.875rem;
+  }
 }
 
 /* Prevent DialogPanel's inner ScrollArea from inheriting rounded-2xl corners when sandwiched
@@ -18,15 +194,6 @@
 [data-slot="dialog-popup"]:has([data-slot="dialog-footer"]) [data-slot="scroll-area-viewport"] {
   border-bottom-left-radius: 0;
   border-bottom-right-radius: 0;
-}
-
-/* Hide T3 Code's left sidebar and edge restore rails cleanly while Echo Overview (Orbit) is active,
-   without touching upstream T3 Code components or adding overlay patches. */
-html[data-echo-orbit="true"] [data-slot="sidebar"],
-html[data-echo-orbit="true"] [data-slot="sidebar-gap"],
-html[data-echo-orbit="true"] [data-slot="sidebar-restore-edge"],
-html[data-echo-orbit="true"] [data-sidebar-control] {
-  display: none !important;
 }
 
 /* Lock permissions UI inside Echo-owned Orchestrator and Widget Builder ChatView panes without
@@ -53,9 +220,22 @@ html[data-echo-locked-composer-focus="true"]
   pointer-events: none;
 }
 
-/* Unified floating Orchestrator composer shared by Standard Board and Orbit View.
-   When expanded/focused, mounts T3 Code's real ChatView composer cleanly without its timeline. */
+/* Both Board hosts paint the full width through the safe area. The fade ends
+   where the composer starts, regardless of the height of the current draft. */
+[data-echo-board-composer] {
+  padding-block: 2rem var(--echo-composer-bottom);
+  background-image: linear-gradient(to bottom, transparent, var(--background) 2rem);
+}
+
+/* One bottom-anchored surface shared by the pill, offline input and native composer. */
 [data-echo-floating-composer] {
+  isolation: isolate;
+  flex-shrink: 0;
+  max-width: min(540px, calc(100vw - 32px));
+  border-radius: 24px;
+  background-color: var(--background);
+  background-image: linear-gradient(var(--surface-raised, var(--card)), var(--surface-raised, var(--card)));
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--foreground) 12%, transparent), var(--shadow-composer, 0 12px 32px -18px rgb(0 0 0 / 45%));
   font-size: 14px;
   line-height: normal;
   text-align: left;
@@ -63,48 +243,41 @@ html[data-echo-locked-composer-focus="true"]
   -webkit-user-select: text;
 }
 
-[data-echo-floating-composer-chat="true"] {
-  width: 100%;
-  background: transparent !important;
-  overflow: visible !important;
-  animation: echoFloatingComposerIn 0.16s cubic-bezier(0.2, 0.7, 0.2, 1) both;
+[data-echo-floating-composer-state="expanded"] {
+  max-width: min(680px, calc(100vw - 32px));
+  border-radius: 16px;
 }
 
-[data-echo-floating-composer-chat="true"] > div,
-[data-echo-floating-composer-chat="true"] [data-chat-column],
-[data-echo-floating-composer-chat="true"] [data-chat-column] > div,
-[data-echo-floating-composer-chat="true"] [data-chat-workspace-drop-target="true"] {
-  width: 100% !important;
-  height: auto !important;
-  min-height: 0 !important;
-  background: transparent !important;
-  overflow: visible !important;
+[data-echo-floating-composer]:focus-within {
+  outline: 1px solid color-mix(in srgb, var(--ring) 60%, transparent);
 }
 
-[data-echo-floating-composer-chat="true"] [data-workspace-area="conversation"],
-[data-echo-floating-composer-chat="true"] [data-slot="composer-context-strip"] {
-  display: none !important;
+[data-echo-floating-composer] [data-floating-content] {
+  position: absolute;
+  inset-inline: 0;
+  bottom: 0;
+  border-radius: inherit;
 }
 
-[data-echo-floating-composer-chat="true"] [data-chat-composer-overlay="true"] {
-  position: relative !important;
-  inset: auto !important;
-  width: 100% !important;
-  padding: 0 !important;
-  pointer-events: auto !important;
-}
-
-[data-echo-floating-composer-chat="true"] .chat-composer-lane {
-  padding: 0 !important;
-}
-
-@keyframes echoFloatingComposerIn {
-  from {
-    opacity: 0;
-    transform: translateY(4px) scale(0.992);
+/* Clip only while the host is resizing. Native menus, banners and voice controls
+   remain free to extend beyond the shell when it settles. */
+@media (prefers-reduced-motion: no-preference) {
+  [data-echo-floating-composer] {
+    transition: height 180ms ease-out, max-width 180ms ease-out, border-radius 180ms ease-out;
   }
-  to {
-    opacity: 1;
-    transform: translateY(0) scale(1);
-  }
+  [data-echo-floating-composer][data-resizing] { overflow: clip; }
 }
+
+[data-echo-floating-composer] [data-slot="composer-host"] { box-shadow: none; }
+[data-echo-floating-composer] [data-slot="composer-shell"]::before,
+[data-echo-floating-composer] [data-slot="composer-host"]::after { display: none; }
+
+[data-echo-floating-composer-chat],
+[data-echo-floating-composer-chat] > div {
+  border-radius: inherit;
+  background: inherit;
+}
+
+[data-echo-floating-composer-chat] [data-chat-column],
+[data-echo-floating-composer-chat] > div,
+[data-echo-floating-composer-chat] [data-chat-workspace-drop-target] { overflow: visible; }

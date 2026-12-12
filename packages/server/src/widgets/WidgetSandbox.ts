@@ -1,3 +1,7 @@
+// oxlint-disable effecttsgo/node-builtin-import -- Subprocess isolation requires native pipes, executable paths and process termination.
+// oxlint-disable effecttsgo/global-timers -- Native kill deadlines must outlive a hung widget subprocess and cancel pending fetches.
+// oxlint-disable effecttsgo/global-fetch -- The host fetch bridge enforces redirect restrictions and abort deadlines for sandbox requests.
+import { epochMillis } from "../time.ts";
 import * as NodeChildProcess from "node:child_process";
 import * as NodeCrypto from "node:crypto";
 import * as NodeDnsPromises from "node:dns/promises";
@@ -454,7 +458,7 @@ const IN_REALM_BOOTSTRAP_SOURCE = `(function() {
       return { kind: "open_thread", threadRef: threadRefOrEnvId };
     },
     openAction: (actionId) => ({ kind: "open_action", actionId }),
-    openGoal: (echoProjectId, goalId) => ({ kind: "open_goal", echoProjectId, goalId }),
+    openGoal: (spaceId, goalId) => ({ kind: "open_goal", spaceId, goalId }),
     openUrl: (url) => ({ kind: "open_url", url: assertSafeHttpUrl(url) }),
     refresh: () => ({ kind: "refresh" }),
     askOrchestrator: (prompt) => {
@@ -503,7 +507,7 @@ const IN_REALM_BOOTSTRAP_SOURCE = `(function() {
       config: frozenConfig,
       echo: caps.echoRead
         ? _ObjectFreeze({
-            projects: () => hostCall("echo.projects", {}),
+            spaces: () => hostCall("echo.spaces", {}),
             goals: () => hostCall("echo.goals", {}),
             checks: () => hostCall("echo.checks", {}),
             actions: (filter) => hostCall("echo.actions", { status: filter?.status }),
@@ -1141,7 +1145,7 @@ export class SubprocessWidgetSandbox implements WidgetSandbox {
   }
 
   async run(request: WidgetExecutionRequest): Promise<WidgetExecutionResult> {
-    const startMs = Date.now();
+    const startMs = epochMillis();
     const harnessPath = this.ensureHarnessFile();
     const emptyCwd = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "echo-w-run-"));
 
@@ -1211,9 +1215,9 @@ export class SubprocessWidgetSandbox implements WidgetSandbox {
           fn();
         };
 
-        child.stderr.on("data", (chunk: Buffer) => {
+        child.stderr.setEncoding("utf8").on("data", (chunk: string) => {
           if (stderrText.length < MAX_CHILD_STDERR_BYTES) {
-            stderrText += chunk.toString("utf8").slice(0, MAX_CHILD_STDERR_BYTES - stderrText.length);
+            stderrText += chunk.slice(0, MAX_CHILD_STDERR_BYTES - stderrText.length);
           }
         });
 
@@ -1243,9 +1247,10 @@ export class SubprocessWidgetSandbox implements WidgetSandbox {
           }
         });
 
-        child.stdout.on("data", (chunk: Buffer) => {
+        // A multibyte character can straddle pipe chunks in either data or an RPC payload.
+        child.stdout.setEncoding("utf8").on("data", (chunk: string) => {
           if (settled) return;
-          stdoutBuf += chunk.toString("utf8");
+          stdoutBuf += chunk;
           if (Buffer.byteLength(stdoutBuf, "utf8") > MAX_CHILD_STDOUT_BUFFER_BYTES) {
             finish(() =>
               reject(
@@ -1336,7 +1341,7 @@ export class SubprocessWidgetSandbox implements WidgetSandbox {
                 resolve({
                   data: msg.data,
                   tree: validatedTree,
-                  durationMs: Number(msg.durationMs ?? Math.max(1, Date.now() - startMs)),
+                  durationMs: Number(msg.durationMs ?? Math.max(1, epochMillis() - startMs)),
                 }),
               );
             }
@@ -1383,10 +1388,10 @@ export class SubprocessWidgetSandbox implements WidgetSandbox {
         return request.bridge.readEchoState();
       }
 
-      case "echo.projects": {
+      case "echo.spaces": {
         if (!caps.echoRead) throw new Error("Capability 'echoRead' is not approved.");
         const state = await request.bridge.readEchoState();
-        return Array.isArray(state.projects) ? state.projects : [];
+        return Array.isArray(state.spaces) ? state.spaces : [];
       }
 
       case "echo.goals": {

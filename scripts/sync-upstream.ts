@@ -2,7 +2,6 @@ import * as Fs from "node:fs";
 import * as Path from "node:path";
 import * as Process from "node:process";
 import { execFileSync } from "node:child_process";
-import { resolveVpBinary } from "./overlay.ts";
 
 const REPO_ROOT = Path.resolve(import.meta.dirname, "..");
 const UPSTREAM_DIR = Path.join(REPO_ROOT, "upstream", "t3code");
@@ -31,7 +30,6 @@ function main(): void {
   const manifest = JSON.parse(Fs.readFileSync(MANIFEST_PATH, "utf8")) as {
     upstreamPin: string;
     upstreamCommit: string;
-    buildDir: string;
   };
   manifest.upstreamPin = targetRef;
   manifest.upstreamCommit = sha;
@@ -39,9 +37,7 @@ function main(): void {
   console.log(`[sync-upstream] Pinned manifest to ${targetRef} (${sha}).`);
 
   runInherit("node", ["scripts/overlay.ts", "apply", "--fresh"], REPO_ROOT);
-  const buildDir = Path.join(REPO_ROOT, manifest.buildDir);
-  const vp = resolveVpBinary();
-  runInherit(vp, ["run", "tc"], buildDir);
+  runInherit(Process.execPath, ["scripts/run-in-build.ts", "tc"], REPO_ROOT);
   runInherit("node", ["scripts/check-branding.ts"], REPO_ROOT);
   console.log(`[sync-upstream] Successfully verified pin ${targetRef} (${sha}).`);
 }

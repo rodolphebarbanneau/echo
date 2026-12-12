@@ -1,3 +1,4 @@
+// oxlint-disable effecttsgo/node-builtin-import -- Archive validation and Git imports require native byte, path and process APIs.
 import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
@@ -6,16 +7,14 @@ import * as NodeUtil from "node:util";
 import * as NodeZlib from "node:zlib";
 import {
   WIDGET_LIMITS,
-  WidgetManifest as WidgetManifestSchema,
   type WidgetManifest,
   type WidgetSlug,
 } from "@echo/contracts";
-import * as Schema from "effect/Schema";
-import { isBuiltinWidgetSlug } from "../persistence/EchoStore.ts";
+import { isBuiltinWidgetSlug } from "../persistence/OrchestrationStore.ts";
+import { decodeWidgetManifest, normalizeWidgetPath, WidgetFilePaths } from "./WidgetFiles.ts";
 import { assertAllowedHttpUrl } from "./WidgetSandbox.ts";
 
 const execFileAsync = NodeUtil.promisify(NodeChildProcess.execFile);
-const decodeWidgetManifest = Schema.decodeUnknownSync(WidgetManifestSchema);
 
 export const WIDGET_JSON_BUNDLE_FORMAT = "echo-widget-bundle/v1" as const;
 
@@ -68,8 +67,9 @@ export function createWidgetZipBase64(files: Readonly<Record<string, string>>): 
   }
 
   let totalRawBytes = 0;
+  const paths = new WidgetFilePaths();
   for (const [name, content] of sortedEntries) {
-    const cleanName = validateBundleEntryPath(name);
+    const cleanName = paths.add(name);
     const nameBuf = Buffer.from(cleanName, "utf8");
     const rawBuf = Buffer.from(content, "utf8");
     totalRawBytes += rawBuf.length;
@@ -150,9 +150,10 @@ export function createWidgetJsonBundle(
     );
   }
   const cleanFiles: Record<string, string> = {};
+  const paths = new WidgetFilePaths();
   let totalBytes = 0;
   for (const [name, content] of sortedEntries) {
-    const cleanName = validateBundleEntryPath(name);
+    const cleanName = paths.add(name);
     totalBytes += Buffer.byteLength(content, "utf8");
     if (totalBytes > WIDGET_LIMITS.maxImportBytes) {
       throw new Error(
@@ -216,9 +217,10 @@ export function parseWidgetJsonBundle(rawJson: string): ImportedWidgetPreview {
   }
 
   const files: Record<string, string> = {};
+  const paths = new WidgetFilePaths();
   let totalBytes = 0;
   for (const [rawName, rawContent] of entries) {
-    const cleanName = validateBundleEntryPath(rawName);
+    const cleanName = paths.add(rawName);
     if (typeof rawContent !== "string") {
       throw new Error(`Invalid file content for "${cleanName}": expected a UTF-8 string.`);
     }
@@ -281,6 +283,7 @@ export function parseWidgetZipBase64(zipBase64: string): ImportedWidgetPreview {
   }
 
   const files: Record<string, string> = {};
+  const paths = new WidgetFilePaths();
   let totalDeclaredUncompressed = 0;
   let totalActualUncompressed = 0;
   let cursor = centralOffset;
@@ -314,7 +317,7 @@ export function parseWidgetZipBase64(zipBase64: string): ImportedWidgetPreview {
     cursor = nextCursor;
 
     if (rawName.endsWith("/")) continue; // directory entry
-    const cleanName = validateBundleEntryPath(rawName);
+    const cleanName = paths.add(rawName);
 
     totalDeclaredUncompressed += uncompressedSize;
     if (totalDeclaredUncompressed > WIDGET_LIMITS.maxImportBytes) {
@@ -412,6 +415,7 @@ export async function previewWidgetFromGitUrl(gitUrl: string): Promise<ImportedW
     );
 
     const files: Record<string, string> = {};
+    const paths = new WidgetFilePaths();
     let totalBytes = 0;
 
     const walk = (dir: string, relBase: string) => {
@@ -428,7 +432,10 @@ export async function previewWidgetFromGitUrl(gitUrl: string): Promise<ImportedW
           if (Object.keys(files).length >= WIDGET_LIMITS.maxImportFiles) {
             throw new Error(`Widget Git repo exceeds the ${WIDGET_LIMITS.maxImportFiles}-file limit.`);
           }
-          const clean = validateBundleEntryPath(rel);
+          const clean = paths.add(rel);
+          if (NodeFS.statSync(abs).size > WIDGET_LIMITS.maxImportBytes - totalBytes) {
+            throw new Error(`Widget Git repo exceeds the ${WIDGET_LIMITS.maxImportBytes}-byte limit.`);
+          }
           const content = NodeFS.readFileSync(abs);
           totalBytes += content.length;
           if (totalBytes > WIDGET_LIMITS.maxImportBytes) {
@@ -447,17 +454,7 @@ export async function previewWidgetFromGitUrl(gitUrl: string): Promise<ImportedW
 }
 
 export function validateBundleEntryPath(rawPath: string): string {
-  const normalized = rawPath.replace(/\\/gu, "/");
-  if (
-    !normalized ||
-    normalized.startsWith("/") ||
-    /^[a-zA-Z]:/u.test(normalized) ||
-    normalized.includes("\0") ||
-    normalized.split("/").some((seg) => seg === ".." || seg === "." || seg.length === 0)
-  ) {
-    throw new Error(`Rejected unsafe bundle path: "${rawPath}"`);
-  }
-  return normalized;
+  return normalizeWidgetPath(rawPath, "Rejected unsafe bundle path");
 }
 
 export function validateImportedFiles(files: Record<string, string>): ImportedWidgetPreview {

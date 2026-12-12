@@ -1,15 +1,6 @@
 import { EchoConnection, createMutationId } from "@echo/client-runtime/connection";
-import {
-  applySnapshot,
-  emptyEchoState,
-  type EchoClientState,
-} from "@echo/client-runtime/sync";
-import {
-  ECHO_RPC_METHODS,
-  type EchoRpcMethod,
-  type EchoSnapshot,
-  type EnvironmentId,
-} from "@echo/contracts";
+import { emptyEchoState, type EchoClientState } from "@echo/client-runtime/sync";
+import type { EchoRpcMethod, EnvironmentId } from "@echo/contracts";
 import { useNavigate } from "@tanstack/react-router";
 import * as Option from "effect/Option";
 import { RefreshCwIcon, ServerIcon, WifiOffIcon } from "lucide-react";
@@ -47,13 +38,11 @@ import {
   usePrimaryEnvironmentId,
 } from "./t3";
 
-type RetryableEchoConnection = EchoConnection & {
-  readonly retryNow?: () => Promise<void> | void;
-};
-
 export interface EchoContextValue {
   readonly state: EchoClientState;
   readonly status: EchoClientState["status"];
+  /** True only while awaiting the first workspace snapshot, never on a reconnect with cached data. */
+  readonly isInitialLoading: boolean;
   readonly error: string | null;
   /** The T3 EnvironmentId currently acting as this client's Echo Master (local or remote VPS). */
   readonly activeMasterEnvironmentId: EnvironmentId | null;
@@ -78,15 +67,6 @@ export interface EchoContextValue {
 }
 
 const EchoContext = createContext<EchoContextValue | null>(null);
-
-async function retryEchoConnection(connection: EchoConnection): Promise<void> {
-  const conn = connection as RetryableEchoConnection;
-  if (typeof conn.retryNow === "function") {
-    await conn.retryNow();
-    return;
-  }
-  await connection.start();
-}
 
 function targetDescriptorKey(target: ResolvedEchoMasterTarget): string {
   switch (target.kind) {
@@ -207,36 +187,19 @@ function EchoConnectionSession({
       (connection.getState().status === "unavailable" ||
         connection.getState().status === "disconnected")
     ) {
-      void retryEchoConnection(connection);
+      void connection.retryNow();
     }
   }, [connection, activeTargetPreparedUrl]);
 
-  useEffect(() => {
-    if (typeof window === "undefined") return;
-    const onOnline = () => {
-      if (connection.getState().status === "unavailable") {
-        void retryEchoConnection(connection);
-      }
-    };
-    window.addEventListener("online", onOnline);
-    return () => window.removeEventListener("online", onOnline);
-  }, [connection]);
-
-  const retryConnection = () => retryEchoConnection(connection);
-
-  const rpc = <TResult,>(method: EchoRpcMethod, payload: Record<string, unknown> = {}) =>
-    connection.call<TResult>(method, payload);
-
-  const mutate = <TResult,>(method: EchoRpcMethod, payload: Record<string, unknown> = {}) =>
-    connection.call<TResult>(method, {
-      mutationId: createMutationId(),
-      ...payload,
-    });
-
-  const refreshSnapshot = async () => {
-    const snapshot = await connection.call<EchoSnapshot>(ECHO_RPC_METHODS.syncSnapshot, {});
-    setState((prev) => applySnapshot(prev, snapshot));
-  };
+  // Keep command identities stable for effects that load data when the Master changes.
+  const [commands] = useState(() => ({
+    retryConnection: () => connection.retryNow(),
+    refreshSnapshot: () => connection.refreshSnapshot(),
+    rpc: <TResult,>(method: EchoRpcMethod, payload: Record<string, unknown> = {}) =>
+      connection.call<TResult>(method, payload),
+    mutate: <TResult,>(method: EchoRpcMethod, payload: Record<string, unknown> = {}) =>
+      connection.call<TResult>(method, { mutationId: createMutationId(), ...payload }),
+  }));
 
   const activeMasterEnvironmentId: EnvironmentId | null =
     state.hello?.masterEnvironmentId ??
@@ -266,6 +229,8 @@ function EchoConnectionSession({
       value={{
         state,
         status: state.status,
+        isInitialLoading:
+          !state.hydrated && (state.status === "disconnected" || state.status === "connecting"),
         error: state.error,
         activeMasterEnvironmentId,
         activeMasterLabel,
@@ -275,10 +240,7 @@ function EchoConnectionSession({
         masterProbes,
         localRole,
         refreshMasterProbes,
-        rpc,
-        mutate,
-        refreshSnapshot,
-        retryConnection,
+        ...commands,
       }}
     >
       {children}
@@ -383,8 +345,13 @@ export function EchoProvider({ children }: { readonly children: ReactNode }) {
   );
 }
 
+/** Native thread headers can also render outside the main application shell. */
+export function useOptionalEcho() {
+  return use(EchoContext);
+}
+
 export function useEcho(): EchoContextValue {
-  const ctx = use(EchoContext);
+  const ctx = useOptionalEcho();
   if (!ctx) {
     throw new Error("useEcho must be used inside <EchoProvider>.");
   }

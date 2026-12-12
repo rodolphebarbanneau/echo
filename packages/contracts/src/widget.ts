@@ -1,9 +1,10 @@
+import { ProjectIconOverride, TrimmedString } from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
 import { BuiltinWidgetSlug, WidgetSize } from "./board.ts";
 import {
   ActionId,
   BoardId,
-  EchoProjectId,
+  SpaceId,
   GoalId,
   IsoDateTime,
   NonNegativeInt,
@@ -25,6 +26,8 @@ export const WIDGET_LIMITS = {
   minRefreshSeconds: 30,
   defaultRefreshSeconds: 300,
   maxConcurrentRefreshes: 4,
+  maxTitleLength: 100,
+  maxDescriptionLength: 300,
   maxImportFiles: 50,
   maxImportBytes: 1024 * 1024,
 } as const;
@@ -65,7 +68,7 @@ export const WidgetNavAction = Schema.Union([
   }),
   Schema.Struct({
     kind: Schema.Literal("open_goal"),
-    echoProjectId: EchoProjectId,
+    spaceId: SpaceId,
     goalId: GoalId,
   }),
   Schema.Struct({
@@ -268,12 +271,24 @@ export const WidgetCapabilities = Schema.Struct({
 });
 export type WidgetCapabilities = typeof WidgetCapabilities.Type;
 
+/** User presentation overrides are independent of builder-owned files and capability grants. */
+export const WidgetAppearance = Schema.Struct({
+  icon: Schema.optionalKey(ProjectIconOverride),
+  title: Schema.optionalKey(
+    TrimmedNonEmptyString.check(Schema.isMaxLength(WIDGET_LIMITS.maxTitleLength)),
+  ),
+  description: Schema.optionalKey(
+    TrimmedString.check(Schema.isMaxLength(WIDGET_LIMITS.maxDescriptionLength)),
+  ),
+});
+export type WidgetAppearance = typeof WidgetAppearance.Type;
+
 export const WidgetManifest = Schema.Struct({
   schemaVersion: Schema.Literal(1),
   id: WidgetSlug,
   title: TrimmedNonEmptyString,
   description: Schema.optionalKey(Schema.String),
-  icon: Schema.String,
+  icon: Schema.Union([Schema.String, ProjectIconOverride]),
   sizes: Schema.Array(WidgetSize),
   defaultSize: WidgetSize,
   refreshSeconds: Schema.Int.check(
@@ -308,6 +323,7 @@ export const WidgetRecord = Schema.Struct({
   origin: WidgetOrigin,
   status: WidgetStatus,
   manifest: Schema.NullOr(WidgetManifest),
+  appearance: Schema.optionalKey(Schema.NullOr(WidgetAppearance)),
   manifestDigest: Schema.String,
   codeDigest: Schema.String,
   gitCommitSha: Schema.NullOr(Schema.String),
@@ -317,6 +333,10 @@ export const WidgetRecord = Schema.Struct({
   updatedAt: IsoDateTime,
 });
 export type WidgetRecord = typeof WidgetRecord.Type;
+
+export function widgetDisplayTitle(widget: WidgetRecord): string {
+  return widget.appearance?.title ?? widget.manifest?.title ?? widget.slug;
+}
 
 export const WidgetApproval = Schema.Struct({
   widgetId: WidgetId,

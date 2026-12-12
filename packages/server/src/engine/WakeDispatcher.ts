@@ -1,14 +1,18 @@
+// oxlint-disable effecttsgo/global-timers -- Wake buckets cancel their native coalescing timers on removal and shutdown.
+import { epochMillis, nowIso } from "../time.ts";
 import {
   DEFAULT_ORCHESTRATOR_PROFILE,
-  type EchoProjectId,
+  orchestratorTitle,
+  type SpaceId,
   type FleetEvent,
   type ThreadId,
+  type RunId,
   type WakeId,
   type WakeRecord,
 } from "@echo/contracts";
 import type { FleetMirror } from "../fleet/FleetMirror.ts";
 import type { T3Gateway } from "../fleet/T3Gateway.ts";
-import { newId, nowIso, type EchoStore } from "../persistence/EchoStore.ts";
+import { newId, type OrchestrationStore } from "../persistence/OrchestrationStore.ts";
 import type { Budgets } from "./Budgets.ts";
 import type { OrchestratorThreads } from "./OrchestratorThreads.ts";
 import {
@@ -18,8 +22,7 @@ import {
 } from "./WakePacket.ts";
 
 interface PendingBucket {
-  reason: string;
-  events: Array<FleetEvent>;
+  requests: Array<{ reason: string; events: readonly FleetEvent[]; receipt: string | null }>;
   firstEnqueuedAtMs: number;
   timer: ReturnType<typeof setTimeout> | null;
 }
@@ -28,18 +31,20 @@ export interface WakeDispatcherOptions {
   readonly coalesceMs?: number;
   readonly maxCoalesceMs?: number;
   readonly inFlightTtlMs?: number;
+  /** Share first conversation creation with interactive opens in the same scope. */
+  readonly ensureInitialThread?: (spaceId: SpaceId | null) => Promise<ThreadId>;
 }
 
 const DEFAULT_IN_FLIGHT_TTL_MS = 15 * 60 * 1000;
 
 /**
- * Coalesced, single-in-flight wake dispatcher for project & Home orchestrators (Spec 5.3, 9.2).
+ * Coalesced, single-in-flight wake dispatcher for space & Root orchestrators (Spec 5.3, 9.2).
  * - Coalesces events for 5s (max 30s).
- * - Guarantees at most one in-flight wake per project; never steers a running orchestrator turn.
- * - Enforces per-project hourly & daily wake budgets before waking.
+ * - Guarantees at most one in-flight wake per space; never steers a running orchestrator turn.
+ * - Enforces per-space hourly & daily wake budgets before waking.
  */
 export class WakeDispatcher {
-  private readonly store: EchoStore;
+  private readonly store: OrchestrationStore;
   private readonly mirror: FleetMirror;
   private readonly gateway: T3Gateway;
   private readonly budgets: Budgets;
@@ -47,15 +52,19 @@ export class WakeDispatcher {
   private readonly coalesceMs: number;
   private readonly maxCoalesceMs: number;
   private readonly inFlightTtlMs: number;
-  private readonly buckets = new Map<string, PendingBucket>();
-  private readonly inFlight = new Map<string, { readonly wake: WakeRecord; readonly startedAtMs: number }>();
+  private readonly ensureInitialThread: WakeDispatcherOptions["ensureInitialThread"];
+  private readonly buckets = new Map<SpaceId | null, PendingBucket>();
+  private readonly inFlight = new Map<
+    SpaceId | null,
+    { readonly wake: WakeRecord; readonly startedAtMs: number }
+  >();
   private readonly lastDeliveredContext = new Map<
-    string,
+    SpaceId | null,
     { readonly threadId: ThreadId; readonly fingerprint: string }
   >();
 
   constructor(
-    store: EchoStore,
+    store: OrchestrationStore,
     mirror: FleetMirror,
     gateway: T3Gateway,
     budgets: Budgets,
@@ -70,9 +79,10 @@ export class WakeDispatcher {
     this.coalesceMs = options?.coalesceMs ?? 5_000;
     this.maxCoalesceMs = options?.maxCoalesceMs ?? 30_000;
     this.inFlightTtlMs = options?.inFlightTtlMs ?? DEFAULT_IN_FLIGHT_TTL_MS;
+    this.ensureInitialThread = options?.ensureInitialThread;
   }
 
-  private clearStaleInFlight(key: string, nowMs = Date.now()): void {
+  private clearStaleInFlight(key: SpaceId | null, nowMs = epochMillis()): void {
     const entry = this.inFlight.get(key);
     if (!entry) return;
     if (nowMs - entry.startedAtMs >= this.inFlightTtlMs) {
@@ -86,43 +96,96 @@ export class WakeDispatcher {
     }
   }
 
-  getActiveWake(echoProjectId: EchoProjectId | null): WakeRecord | null {
-    const key = echoProjectId ?? "home";
-    this.clearStaleInFlight(key);
-    return this.inFlight.get(key)?.wake ?? null;
+  getActiveWake(spaceId: SpaceId | null): WakeRecord | null {
+    this.clearStaleInFlight(spaceId);
+    return this.inFlight.get(spaceId)?.wake ?? null;
+  }
+
+  /** A delivered wake can lose its completion without another event ever arriving. */
+  expireDeliveredWakes(nowMs = epochMillis()): void {
+    for (const [key, entry] of this.inFlight) {
+      if (entry.wake.status === "delivered") this.clearStaleInFlight(key, nowMs);
+    }
+  }
+
+  restorePending(): void {
+    // Restore the native run binding before the first shell poll. Replaying a
+    // delivered prompt would start a second turn on the same thread.
+    for (const wake of this.store.unfinishedWakes()) {
+      const key = wake.spaceId;
+      const space = wake.spaceId ? this.store.getSpace(wake.spaceId) : null;
+      const owner = wake.spaceId ? space?.orchestratorThreadId : this.threads.getRootThreadId();
+      const startedAtMs = Date.parse(wake.createdAt);
+      if (
+        wake.status === "delivered" &&
+        owner &&
+        owner === wake.orchestratorThreadId &&
+        (!wake.spaceId || space?.status === "active") &&
+        !this.inFlight.has(key) &&
+        epochMillis() - startedAtMs < this.inFlightTtlMs
+      ) {
+        this.inFlight.set(key, { wake, startedAtMs });
+      } else if (this.inFlight.get(key)?.wake.id !== wake.id) {
+        this.store.saveWake("system:wake_dispatcher", {
+          ...wake,
+          status: "failed",
+          settledAt: nowIso(),
+        });
+      }
+    }
+    for (const request of this.store.pendingWakes()) {
+      if (this.store.getSpace(request.spaceId)?.status !== "active") {
+        this.store.discardPendingWakes(request.spaceId);
+        continue;
+      }
+      if (!this.buckets.get(request.spaceId)?.requests.some((r) => r.receipt === request.receipt)) {
+        this.enqueueWake(request);
+      }
+    }
+  }
+
+  private schedule(spaceId: SpaceId | null, bucket: PendingBucket, afterMs: number): void {
+    if (bucket.timer) clearTimeout(bucket.timer);
+    bucket.timer = setTimeout(
+      () => {
+        bucket.timer = null;
+        void this.flushScope(spaceId);
+      },
+      Math.max(1, afterMs),
+    );
+    bucket.timer.unref?.();
   }
 
   enqueueWake(input: {
-    readonly echoProjectId: EchoProjectId | null;
+    readonly spaceId: SpaceId | null;
     readonly reason: string;
     readonly eventIds?: ReadonlyArray<string>;
     readonly events?: ReadonlyArray<FleetEvent>;
     readonly immediate?: boolean;
+    readonly receipt?: string;
   }): void {
-    const key = input.echoProjectId ?? "home";
-    const now = Date.now();
-    let bucket = this.buckets.get(key);
-    if (!bucket) {
-      bucket = {
-        reason: input.reason,
-        events: [],
-        firstEnqueuedAtMs: now,
-        timer: null,
-      };
-      this.buckets.set(key, bucket);
-    } else {
-      bucket.reason = `${bucket.reason}; ${input.reason}`.slice(0, 300);
+    if (input.spaceId && this.store.getSpace(input.spaceId)?.status !== "active") return;
+    const key = input.spaceId;
+    const now = epochMillis();
+    const bucket: PendingBucket = this.buckets.get(key) ?? {
+      requests: [],
+      firstEnqueuedAtMs: now,
+      timer: null,
+    };
+    this.buckets.set(key, bucket);
+    const events = input.events ?? [];
+    for (let i = 0; i < Math.max(1, events.length); i += 10) {
+      const batch = events.slice(i, i + 10);
+      const receipt =
+        input.receipt ??
+        (input.spaceId ? this.store.queueWake(input.spaceId, input.reason, batch) : null);
+      bucket.requests.push({ reason: input.reason, events: batch, receipt });
     }
-
-    if (input.events) {
-      bucket.events.push(...input.events);
-    }
-
-    // Clear stale in-flight wake past TTL before checking lock
     this.clearStaleInFlight(key, now);
-
-    // If a wake is already in flight, queue until it settles (never steer a running orchestrator).
-    if (this.inFlight.has(key)) {
+    const active = this.inFlight.get(key);
+    if (active) {
+      // A missed native completion must never require another user prompt to unblock this queue.
+      this.schedule(input.spaceId, bucket, active.startedAtMs + this.inFlightTtlMs - now + 100);
       return;
     }
 
@@ -131,71 +194,91 @@ export class WakeDispatcher {
         clearTimeout(bucket.timer);
         bucket.timer = null;
       }
-      void this.flushScope(input.echoProjectId);
+      void this.flushScope(input.spaceId);
       return;
     }
 
     const elapsed = now - bucket.firstEnqueuedAtMs;
     const delay = Math.max(0, Math.min(this.coalesceMs, this.maxCoalesceMs - elapsed));
-    if (bucket.timer) clearTimeout(bucket.timer);
-    bucket.timer = setTimeout(() => {
-      void this.flushScope(input.echoProjectId);
-    }, delay);
-    bucket.timer.unref?.();
+    this.schedule(input.spaceId, bucket, delay);
   }
 
-  markWakeSettled(echoProjectId: EchoProjectId | null, status: "settled" | "failed" = "settled"): void {
-    const key = echoProjectId ?? "home";
-    const entry = this.inFlight.get(key);
+  markWakeSettled(
+    spaceId: SpaceId | null,
+    status: "settled" | "failed" = "settled",
+    runId?: RunId | null,
+  ): WakeRecord | null {
+    const entry = this.inFlight.get(spaceId);
     if (entry) {
-      this.inFlight.delete(key);
+      if (
+        runId &&
+        (entry.wake.status === "queued" || (entry.wake.runId && entry.wake.runId !== runId))
+      )
+        return null;
+      this.inFlight.delete(spaceId);
       this.store.saveWake("system:wake_dispatcher", {
         ...entry.wake,
         status,
         settledAt: nowIso(),
       });
     }
-    if (this.buckets.has(key)) {
-      void this.flushScope(echoProjectId);
+    if (this.buckets.has(spaceId)) {
+      void this.flushScope(spaceId);
+      return null;
     }
+    return entry?.wake ?? null;
   }
 
-  recordToolCall(echoProjectId: EchoProjectId | null): { readonly ok: boolean; readonly reason?: string } {
-    const key = echoProjectId ?? "home";
-    this.clearStaleInFlight(key);
-    const entry = this.inFlight.get(key);
+  recordToolCall(spaceId: SpaceId | null): { readonly ok: boolean; readonly reason?: string } {
+    this.clearStaleInFlight(spaceId);
+    const entry = this.inFlight.get(spaceId);
     if (!entry) return { ok: true };
     const active = entry.wake;
-    if (echoProjectId !== null) {
-      const policy = this.store.getPolicy(echoProjectId);
+    if (spaceId !== null) {
+      const policy = this.store.getPolicy(spaceId);
       if (policy) {
         const budget = this.budgets.checkToolCallBudget(active.toolCalls, policy);
         if (!budget.ok) return budget;
       }
     }
     const updated: WakeRecord = { ...active, toolCalls: active.toolCalls + 1 };
-    this.inFlight.set(key, { wake: updated, startedAtMs: entry.startedAtMs });
+    this.inFlight.set(spaceId, { wake: updated, startedAtMs: entry.startedAtMs });
     this.store.saveWake("system:wake_dispatcher", updated);
     return { ok: true };
   }
 
-  async flushScope(echoProjectId: EchoProjectId | null): Promise<WakeRecord | null> {
-    const key = echoProjectId ?? "home";
-    this.clearStaleInFlight(key);
-    if (this.inFlight.has(key)) return null;
+  async flushScope(spaceId: SpaceId | null): Promise<WakeRecord | null> {
+    if (spaceId && this.store.getSpace(spaceId)?.status !== "active") {
+      this.forgetSpace(spaceId);
+      return null;
+    }
+    this.clearStaleInFlight(spaceId);
+    const pending = this.buckets.get(spaceId);
+    if (!pending || this.inFlight.has(spaceId)) return null;
+    if (pending.timer) clearTimeout(pending.timer);
+    pending.timer = null;
+    const batch = [];
+    let size = 0;
+    for (const request of pending.requests) {
+      size += Math.max(1, request.events.length);
+      if (size > 10) break;
+      batch.push(request);
+    }
+    const bucket = {
+      reason: batch.map((item) => item.reason.slice(0, 300)).join("; "),
+      events: batch.flatMap((item) => item.events),
+    };
+    const retry = (delay: number) => {
+      if (this.buckets.get(spaceId) === pending) this.schedule(spaceId, pending, delay);
+    };
 
-    const bucket = this.buckets.get(key);
-    if (!bucket) return null;
-    if (bucket.timer) clearTimeout(bucket.timer);
-    this.buckets.delete(key);
-
-    const policy = echoProjectId ? this.store.getPolicy(echoProjectId) : null;
-    if (echoProjectId && policy) {
-      const budget = this.budgets.checkWakeBudget(echoProjectId, policy);
+    const policy = spaceId ? this.store.getPolicy(spaceId) : null;
+    if (spaceId && policy) {
+      const budget = this.budgets.checkWakeBudget(spaceId, policy);
       if (!budget.ok) {
         if (budget.limitKind === "daily") {
           const dayStamp = nowIso().slice(0, 10);
-          const dedupeKey = `budget_daily:${echoProjectId}:${dayStamp}`;
+          const dedupeKey = `budget_daily:${spaceId}:${dayStamp}`;
           const existingBudgetAction = this.store.findActionByDedupeKey(dedupeKey);
           const shouldAlert =
             !existingBudgetAction ||
@@ -203,9 +286,9 @@ export class WakeDispatcher {
               existingBudgetAction.status !== "resolved" &&
               existingBudgetAction.status !== "snoozed");
           if (shouldAlert) {
-            const project = this.store.getProject(echoProjectId);
+            const space = this.store.getSpace(spaceId);
             this.store.upsertAction("system:wake_dispatcher", {
-              echoProjectId,
+              spaceId,
               checkId: null,
               environmentId: null,
               threadId: null,
@@ -214,8 +297,8 @@ export class WakeDispatcher {
               dedupeKey,
               kind: "failed",
               rank: 15,
-              ask: `Daily orchestrator budget reached for ${project?.name ?? echoProjectId}`,
-              summary: `${budget.reason ?? "Daily wake limit reached."} Automated orchestrator wakes are paused for today. Increase the daily budget in Project Policy or dismiss once reviewed.`,
+              ask: `Daily orchestrator budget reached for ${space?.name ?? spaceId}`,
+              summary: `${budget.reason ?? "Daily wake limit reached."} Automated orchestrator wakes are paused for today. Increase the daily budget in Space Policy or dismiss once reviewed.`,
               options: [{ id: "acknowledge", label: "Acknowledge", recommended: true }],
               steps: [],
               recommendation: null,
@@ -232,7 +315,7 @@ export class WakeDispatcher {
         }
         const skipped = this.store.saveWake("system:wake_dispatcher", {
           id: newId("wake") as WakeId,
-          echoProjectId,
+          spaceId,
           reason: `${bucket.reason} [SKIPPED: ${budget.reason ?? "budget"}]`,
           eventIds: bucket.events.map((e) => e.id),
           status: "skipped",
@@ -242,20 +325,21 @@ export class WakeDispatcher {
           createdAt: nowIso(),
           settledAt: nowIso(),
         });
+        retry(5 * 60_000);
         return skipped;
       }
     }
 
-    const activeThreadId = this.threads.getActiveThreadIdOrRotate(echoProjectId);
+    const activeThreadId = this.threads.getActiveThreadIdOrRotate(spaceId);
     const profile =
-      echoProjectId === null
-        ? this.store.getHomeOrchestratorProfile()
+      spaceId === null
+        ? this.store.getRootOrchestratorProfile()
         : (policy?.orchestratorProfile ?? DEFAULT_ORCHESTRATOR_PROFILE);
 
-    const startedAtMs = Date.now();
+    const startedAtMs = epochMillis();
     const queued: WakeRecord = this.store.saveWake("system:wake_dispatcher", {
       id: newId("wake") as WakeId,
-      echoProjectId,
+      spaceId,
       reason: bucket.reason,
       eventIds: bucket.events.map((e) => e.id),
       status: "queued",
@@ -266,12 +350,36 @@ export class WakeDispatcher {
       settledAt: null,
     });
     // Set in-flight lock BEFORE any async await to prevent concurrent flushScope races!
-    this.inFlight.set(key, { wake: queued, startedAtMs });
+    this.inFlight.set(spaceId, { wake: queued, startedAtMs });
 
     try {
-      const binding = await this.threads.ensureOrchestratorWorkspace(echoProjectId);
-      const fingerprint = computeWakeContextFingerprint({ store: this.store, echoProjectId });
-      const prevContext = this.lastDeliveredContext.get(key);
+      // A scheduled rotation intentionally starts fresh. Only an empty scope shares
+      // its first thread allocation with the New Thread picker and composer.
+      let targetThreadId = activeThreadId;
+      if (!targetThreadId && this.ensureInitialThread) {
+        const prior =
+          spaceId === null
+            ? this.threads.getRootThreadId()
+            : this.store.getSpace(spaceId)?.orchestratorThreadId;
+        if (!prior) targetThreadId = await this.ensureInitialThread(spaceId);
+        if (this.inFlight.get(spaceId)?.wake.id !== queued.id) return null;
+      }
+      const binding = await this.threads.ensureOrchestratorWorkspace(spaceId);
+      if (this.inFlight.get(spaceId)?.wake.id !== queued.id) return null;
+      // Requests may survive a restart or wait behind another run. Do not fetch
+      // fresh worker output for a former owner when a queued wake finally runs.
+      const currentEvents = bucket.events.filter(
+        (event) =>
+          !spaceId ||
+          !event.threadId ||
+          this.store.resolveThreadSpace(event.environmentId, event.threadId) === spaceId,
+      );
+      const reason =
+        currentEvents.length === bucket.events.length
+          ? bucket.reason
+          : "A conversation left this Space. Review the remaining work before continuing.";
+      const fingerprint = computeWakeContextFingerprint({ store: this.store, spaceId });
+      const prevContext = this.lastDeliveredContext.get(spaceId);
       const compact =
         activeThreadId !== null &&
         prevContext !== undefined &&
@@ -280,55 +388,84 @@ export class WakeDispatcher {
       const prompt = buildWakePacket({
         store: this.store,
         mirror: this.mirror,
-        echoProjectId,
-        reason: bucket.reason,
-        events: bucket.events,
+        spaceId,
+        reason,
+        events: currentEvents,
         compact,
       });
-      const project = echoProjectId ? this.store.getProject(echoProjectId) : null;
+      const space = spaceId ? this.store.getSpace(spaceId) : null;
       const notification = buildWakeNotification({
-        echoProjectId,
-        projectName: project?.name ?? null,
-        reason: bucket.reason,
-        events: bucket.events,
+        spaceId,
+        spaceName: space?.name ?? null,
+        reason,
+        events: currentEvents,
         mirror: this.mirror,
       });
       const sent = await this.gateway.sendMasterOrchestratorWake({
-        orchestratorThreadId: activeThreadId,
+        orchestratorThreadId: targetThreadId,
         workspacePath: binding.workspacePath,
-        title:
-          echoProjectId === null
-            ? "Echo Home Orchestrator"
-            : `Echo Orchestrator - ${project?.name ?? echoProjectId}`,
+        title: orchestratorTitle(space?.name ?? spaceId),
         provider: profile.provider,
         model: profile.model,
         ...(profile.effort === undefined ? {} : { effort: profile.effort }),
         prompt,
         notification,
       });
-      this.threads.recordWakeDelivered(echoProjectId, sent.threadId);
-      this.lastDeliveredContext.set(key, { threadId: sent.threadId, fingerprint });
+      // Delivery may complete after a TTL, settlement, space removal or shutdown.
+      const current = this.inFlight.get(spaceId)?.wake;
+      if (current?.id !== queued.id) return null;
+      this.threads.recordWakeDelivered(spaceId, sent.threadId);
+      this.lastDeliveredContext.set(spaceId, { threadId: sent.threadId, fingerprint });
       const delivered: WakeRecord = this.store.saveWake("system:wake_dispatcher", {
-        ...queued,
+        ...current,
         status: "delivered",
         orchestratorThreadId: sent.threadId,
         runId: sent.runId ?? null,
       });
-      this.inFlight.set(key, { wake: delivered, startedAtMs });
-      for (const ev of bucket.events) {
-        this.store.markFleetEventProcessed(ev.id);
+      this.inFlight.set(spaceId, { wake: delivered, startedAtMs });
+      this.store.completeDelivery(
+        batch.flatMap((item) => (item.receipt ? [item.receipt] : [])),
+        bucket.events,
+      );
+      pending.requests.splice(0, batch.length);
+      if (pending.requests.length === 0) {
+        if (pending.timer) clearTimeout(pending.timer);
+        this.buckets.delete(spaceId);
+      } else {
+        retry(this.inFlightTtlMs + 100);
       }
       return delivered;
     } catch (error) {
-      this.inFlight.delete(key);
+      const current = this.inFlight.get(spaceId)?.wake;
+      if (current?.id !== queued.id) return null;
+      this.inFlight.delete(spaceId);
       const failed = this.store.saveWake("system:wake_dispatcher", {
-        ...queued,
+        ...current,
         status: "failed",
         reason: `${queued.reason} [ERROR: ${error instanceof Error ? error.message : String(error)}]`,
         settledAt: nowIso(),
       });
+      retry(30_000);
       return failed;
     }
+  }
+
+  forgetSpace(spaceId: SpaceId): void {
+    this.store.discardPendingWakes(spaceId);
+    const bucket = this.buckets.get(spaceId);
+    if (bucket?.timer) clearTimeout(bucket.timer);
+    this.buckets.delete(spaceId);
+    const wake = this.inFlight.get(spaceId)?.wake;
+    this.inFlight.delete(spaceId);
+    if (wake && this.store.getWake(wake.id)) {
+      this.store.saveWake("system:wake_dispatcher", {
+        ...wake,
+        status: "failed",
+        reason: `${wake.reason} [SPACE_ARCHIVED]`,
+        settledAt: nowIso(),
+      });
+    }
+    this.lastDeliveredContext.delete(spaceId);
   }
 
   stop(): void {
@@ -336,5 +473,7 @@ export class WakeDispatcher {
       if (bucket.timer) clearTimeout(bucket.timer);
     }
     this.buckets.clear();
+    this.inFlight.clear();
+    this.lastDeliveredContext.clear();
   }
 }

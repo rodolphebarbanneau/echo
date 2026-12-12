@@ -1,0 +1,94 @@
+diff --git a/apps/web/src/components/AppSidebarLayout.tsx b/apps/web/src/components/AppSidebarLayout.tsx
+--- a/apps/web/src/components/AppSidebarLayout.tsx
++++ b/apps/web/src/components/AppSidebarLayout.tsx
+@@ -1,3 +1,4 @@
++import { EchoWorkspace, useOrbitPresentation } from "../echo/orbit/OrbitPresentation";
+ import { useAtomValue } from "@effect/atom-react";
+ import { useGT } from "gt-react";
+ import * as Schema from "effect/Schema";
+@@ -421,7 +422,7 @@
+
+ export function AppSidebarLayout({
+   children,
+-  showSidebar = true,
++  showSidebar: sidebarEnabled = true,
+ }: {
+   children: ReactNode;
+   showSidebar?: boolean;
+@@ -437,6 +438,8 @@
+   // The rendered route, not the location: a navigation moves the location one commit before
+   // its route renders, and suppressing from there rendered the outgoing thread once more.
+   const renderedPathname = useMatches({ select: (matches) => matches.at(-1)?.pathname ?? "" });
++  const presentation = useOrbitPresentation(renderedPathname);
++  const showSidebar = sidebarEnabled && !presentation.orbit;
+   const panelAnimationsSuppressed = usePanelNavigationSuppression(
+     renderedPathname,
+     panelAnimationsActive,
+@@ -478,6 +481,7 @@
+       <SidebarProvider
+         className="h-dvh! min-h-0!"
+         data-panel-animations={routePanelAnimationsActive ? "true" : "false"}
++        data-orbit-presentation={presentation.orbit ? "true" : undefined}
+         storageKey="chat_thread_sidebar_open"
+         style={sidebarProviderStyle}
+       >
+@@ -508,7 +512,7 @@
+             </Sidebar>
+           </>
+         ) : null}
+-        {children}
++        <EchoWorkspace utility={presentation.utility}>{children}</EchoWorkspace>
+         <BackgroundThreadAnnouncer />
+         <SidebarControl showSidebar={showSidebar} />
+         {isElectron ? <HistorySwipeNavigation /> : null}
+diff --git a/apps/web/src/components/WorkspaceBreadcrumb.tsx b/apps/web/src/components/WorkspaceBreadcrumb.tsx
+--- a/apps/web/src/components/WorkspaceBreadcrumb.tsx
++++ b/apps/web/src/components/WorkspaceBreadcrumb.tsx
+@@ -1,4 +1,5 @@
+ import type { ComponentProps, ReactNode } from "react";
++import { useOrbitUtility } from "../echo/orbit/OrbitUtilityContext";
+
+ import { cn } from "../lib/utils";
+
+@@ -9,10 +10,13 @@
+ }
+
+ export function WorkspaceBreadcrumb({ ariaLabel, children, className }: WorkspaceBreadcrumbProps) {
++  const orbit = useOrbitUtility();
+   return (
+-    <nav aria-label={ariaLabel} className={cn("min-w-0", className)}>
++    <nav aria-label={ariaLabel} data-orbit-utility-header={orbit ? "" : undefined} className={cn("min-w-0", className)}>
+       <ol className="m-0 flex min-w-0 list-none items-center gap-2 p-0 text-sm sm:gap-3">
++        {orbit && <><WorkspaceBreadcrumbItem className="[-webkit-app-region:no-drag]">{orbit.root}</WorkspaceBreadcrumbItem><WorkspaceBreadcrumbSeparator /></>}
+         {children}
++        {orbit && <WorkspaceBreadcrumbItem className="[-webkit-app-region:no-drag]">{orbit.history}</WorkspaceBreadcrumbItem>}
+       </ol>
+     </nav>
+   );
+diff --git a/apps/web/src/components/sidebar/mainAppLocation.ts b/apps/web/src/components/sidebar/mainAppLocation.ts
+--- a/apps/web/src/components/sidebar/mainAppLocation.ts
++++ b/apps/web/src/components/sidebar/mainAppLocation.ts
+@@ -1,5 +1,6 @@
+ import { useNavigate, useRouter, type AnyRouter } from "@tanstack/react-router";
+
++import { orbitReturnHref, rememberOrbitNavigation } from "../../echo/orbit/orbitNavigation";
+ import { GUEST_PAGE_PATH } from "../../guestPage";
+ import { withoutAssistantCitationHash } from "../../lib/assistantCitationNavigation";
+ import { resolveThreadRouteTarget, type ThreadRouteTarget } from "../../threadRoutes";
+@@ -88,6 +89,7 @@ export function startMainAppLocationTracking(router: AnyRouter): () => void {
+   record();
+   // Forward onto a dismissed modal returns to the page it closed to instead of reopening it.
+   const unsubscribeLoad = router.subscribe("onBeforeLoad", ({ fromLocation, toLocation }) => {
++    rememberOrbitNavigation(fromLocation, toLocation);
+     const key = toLocation.state.__TSR_key;
+     if (fromLocation && key && readDismissedAppModalEntryKeys().includes(key)) {
+       router.history.go(fromLocation.state.__TSR_index - toLocation.state.__TSR_index);
+@@ -115,7 +117,7 @@ export function useCloseAppModal() {
+   const navigate = useNavigate();
+   const router = useRouter();
+   return () => {
+-    const href = appModalReturnHref ?? mainAppHref ?? "/";
++    const href = appModalReturnHref ?? orbitReturnHref(router.state.location) ?? mainAppHref ?? "/";
+     const returnIndex = appModalReturnHistoryIndex ?? Number.NaN;
+     const steps = router.state.location.state.__TSR_index - returnIndex;
+     // Written as a negated comparison so a missing (NaN) history index also falls back to

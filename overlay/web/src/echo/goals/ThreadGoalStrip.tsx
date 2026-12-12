@@ -1,17 +1,24 @@
+import { assignDraft, intentFor, useDraftIntents } from "../sidebar/draftAssignment";
+import { indexSpaces, internalThreadPredicate } from "../sidebar/scope";
+import { projectKey } from "../sidebar/workspaces";
+import { useEffectiveSpaceId } from "../sidebar/useEffectiveSpaceId";
+import { useOpenAction } from "../actions/useActionOrigin";
+import type { Space } from "@echo/contracts";
+import { SpaceIcon } from "../components/SpaceIcon";
 import { selectActionsForThread } from "@echo/client-runtime/state/actions";
 import {
   selectGoalChecks,
   selectLinksForThread,
-  selectProjectGoals,
+  selectSpaceGoals,
 } from "@echo/client-runtime/state/goals";
 import {
-  selectActiveProjects,
-  selectEchoProjectForT3Project,
+  selectActiveSpaces,
+  selectThreadSpaceId,
   selectManagedThread,
-} from "@echo/client-runtime/state/projects";
+} from "@echo/client-runtime/state/spaces";
 import {
   ECHO_RPC_METHODS,
-  type EchoProjectId,
+  type SpaceId,
   type Goal,
   type GoalCheck,
   type GoalCheckId,
@@ -34,7 +41,7 @@ import {
   TargetIcon,
 } from "lucide-react";
 import { useState } from "react";
-import { ProjectMonogram, shortAge } from "../components/EchoBrand";
+import { shortAge } from "../components/EchoBrand";
 import { useEcho } from "../EchoProvider";
 import {
   Badge,
@@ -46,7 +53,12 @@ import {
   cn,
   toastManager,
   useRightPanelStore,
-  useT3ThreadShells,
+  Select,
+  SelectItem,
+  SelectPopup,
+  SelectTrigger,
+  SelectValue,
+  useGT,
 } from "../t3";
 
 interface LinkedGoalGroup {
@@ -71,8 +83,9 @@ export function ThreadEchoSection({
   readonly isServerThread?: boolean | undefined;
 }) {
   const { state, mutate } = useEcho();
+  const openAction = useOpenAction();
+  const originSpaceId = useEffectiveSpaceId();
   const navigate = useNavigate();
-  const t3Threads = useT3ThreadShells();
 
   const [toggleBusy, setToggleBusy] = useState(false);
   const [linkBusy, setLinkBusy] = useState(false);
@@ -80,26 +93,18 @@ export function ThreadEchoSection({
   const [linkSearch, setLinkSearch] = useState("");
   const [linkRole, setLinkRole] = useState<ThreadLinkRole>("works_for");
 
-  if (!isServerThread) return null;
-  if (state.status !== "connected") return null;
-  if (state.homeOrchestratorThreadId === threadRef.threadId) return null;
-  for (const project of state.projects.values()) {
-    if (project.orchestratorThreadId === threadRef.threadId) return null;
-  }
-  for (const widget of state.widgets.values()) {
-    if (widget.builderThreadId === threadRef.threadId) return null;
-  }
+  if (!isServerThread) return <DraftSpacePicker thread={threadRef} />;
+  if (
+    state.status !== "connected" ||
+    internalThreadPredicate(state)({
+      id: threadRef.threadId,
+      environmentId: threadRef.environmentId,
+    })
+  )
+    return null;
 
   const managed = selectManagedThread(state, threadRef.environmentId, threadRef.threadId);
-  const threadShell = t3Threads.find(
-    (t) => t.environmentId === threadRef.environmentId && t.id === threadRef.threadId,
-  );
-  const mappedEchoProject = threadShell
-    ? selectEchoProjectForT3Project(state, threadRef.environmentId, threadShell.projectId)
-    : null;
-  const threadEchoProjectId: EchoProjectId | null =
-    managed?.echoProjectId ?? mappedEchoProject?.id ?? null;
-
+  const threadSpaceId = selectThreadSpaceId(state, threadRef.environmentId, threadRef.threadId);
   const threadActions = selectActionsForThread(state, threadRef.environmentId, threadRef.threadId);
   const openActions = threadActions.filter((a) => a.status === "open");
   const snoozedThreadActions = threadActions.filter((a) => a.status === "snoozed");
@@ -131,23 +136,22 @@ export function ThreadEchoSection({
     linkedEntries.map((e) => [e.check.id, e.link.id]),
   );
 
-  const activeProjects = selectActiveProjects(state);
-  const sortedProjects = [...activeProjects].sort((a, b) => {
-    if (a.id === threadEchoProjectId) return -1;
-    if (b.id === threadEchoProjectId) return 1;
+  const activeSpaces = selectActiveSpaces(state);
+  const sortedSpaces = [...activeSpaces].sort((a, b) => {
+    if (a.id === threadSpaceId) return -1;
+    if (b.id === threadSpaceId) return 1;
     return a.name.localeCompare(b.name);
   });
 
   const query = linkSearch.trim().toLowerCase();
   const pickerGroups: Array<{
-    readonly projectName: string;
-    readonly projectColor: string;
+    readonly space: Space;
     readonly goal: Goal;
     readonly checks: ReadonlyArray<GoalCheck>;
   }> = [];
 
-  for (const proj of sortedProjects) {
-    const goals = selectProjectGoals(state, proj.id).filter(
+  for (const proj of sortedSpaces) {
+    const goals = selectSpaceGoals(state, proj.id).filter(
       (g) => g.status !== "achieved" || linkedGoalIds.has(g.id),
     );
     for (const goal of goals) {
@@ -162,8 +166,7 @@ export function ThreadEchoSection({
       });
       if (checks.length > 0) {
         pickerGroups.push({
-          projectName: proj.name,
-          projectColor: proj.color,
+          space: proj,
           goal,
           checks,
         });
@@ -174,10 +177,10 @@ export function ThreadEchoSection({
   const toggleManaged = async (next: boolean) => {
     setToggleBusy(true);
     try {
-      await mutate(ECHO_RPC_METHODS.projectsSetThreadManaged, {
+      await mutate(ECHO_RPC_METHODS.spacesSetThreadManaged, {
         environmentId: threadRef.environmentId,
         threadId: threadRef.threadId,
-        echoProjectId: threadEchoProjectId ?? linkedGoalGroups[0]?.goal.echoProjectId ?? null,
+        spaceId: threadSpaceId,
         managed: next,
       });
       toastManager.add({
@@ -261,9 +264,13 @@ export function ThreadEchoSection({
             }
             className="mb-1 flex min-h-8 w-full min-w-0 cursor-pointer items-center gap-2.5 rounded-lg border border-warning/35 bg-warning-surface px-2.5 py-1.5 text-left text-xs font-medium text-warning-foreground transition-colors hover:bg-warning/20"
             onClick={() =>
-              void navigate({
-                to: "/echo/actions/$actionId",
-                params: { actionId: primaryOpenAction.id },
+              openAction(primaryOpenAction.id, {
+                spaceId: originSpaceId,
+                collection: {
+                  kind: "thread",
+                  environmentId: threadRef.environmentId,
+                  threadId: threadRef.threadId,
+                },
               })
             }
           >
@@ -277,11 +284,9 @@ export function ThreadEchoSection({
         ) : null}
 
         {linkedGoalGroups.map(({ goal, entries }) => {
-          const goalProject = state.projects.get(goal.echoProjectId) ?? null;
-          const isCrossProject =
-            Boolean(goalProject) &&
-            threadEchoProjectId !== null &&
-            goal.echoProjectId !== threadEchoProjectId;
+          const goalSpace = state.spaces.get(goal.spaceId) ?? null;
+          const isCrossSpace =
+            Boolean(goalSpace) && threadSpaceId !== null && goal.spaceId !== threadSpaceId;
           const metCount = entries.filter((e) => e.check.met).length;
           const allMet = metCount === entries.length;
           return (
@@ -292,23 +297,20 @@ export function ThreadEchoSection({
               className={MENU_ROW_CLASS}
               onClick={() =>
                 void navigate({
-                  to: "/echo/projects/$projectId/goals/$goalId",
-                  params: { projectId: goal.echoProjectId, goalId: goal.id },
+                  to: "/echo/spaces/$spaceId/goals/$goalId",
+                  params: { spaceId: goal.spaceId, goalId: goal.id },
                 })
               }
             >
-              {isCrossProject && goalProject ? (
-                <ProjectMonogram name={goalProject.name} color={goalProject.color} size="xs" />
+              {isCrossSpace && goalSpace ? (
+                <SpaceIcon space={goalSpace} size={14} />
               ) : (
                 <TargetIcon className="size-4 shrink-0 text-primary" />
               )}
               <span className="min-w-0 flex-1 truncate text-foreground">{goal.title}</span>
               <span
                 aria-hidden="true"
-                className={cn(
-                  "size-1.5 shrink-0 rounded-full",
-                  allMet ? "bg-success" : "bg-info",
-                )}
+                className={cn("size-1.5 shrink-0 rounded-full", allMet ? "bg-success" : "bg-info")}
               />
               {entries.length > 1 ? (
                 <span className="shrink-0 text-2xs text-muted-foreground tabular-nums">
@@ -332,9 +334,9 @@ export function ThreadEchoSection({
               className="block w-full min-w-0 cursor-pointer truncate text-left font-medium text-foreground hover:underline"
               onClick={() =>
                 void navigate({
-                  to: "/echo/projects/$projectId/goals/$goalId",
+                  to: "/echo/spaces/$spaceId/goals/$goalId",
                   params: {
-                    projectId: firstSuggestion.goal.echoProjectId,
+                    spaceId: firstSuggestion.goal.spaceId,
                     goalId: firstSuggestion.goal.id,
                   },
                 })
@@ -436,10 +438,10 @@ export function ThreadEchoSection({
                   No active goal checks available.
                 </p>
               ) : (
-                pickerGroups.map(({ projectName, projectColor, goal, checks }) => (
+                pickerGroups.map(({ space, goal, checks }) => (
                   <div key={goal.id} className="space-y-0.5">
                     <div className="flex items-center gap-1.5 px-1.5 py-0.5 text-2xs font-medium text-muted-foreground">
-                      <ProjectMonogram name={projectName} color={projectColor} size="xs" />
+                      <SpaceIcon space={space} size={14} />
                       <span className="truncate">{goal.title}</span>
                       {goal.status === "achieved" ? (
                         <Badge variant="secondary" size="sm" className="shrink-0">
@@ -507,9 +509,13 @@ export function ThreadEchoSection({
                 key={act.id}
                 type="button"
                 onClick={() =>
-                  void navigate({
-                    to: "/echo/actions/$actionId",
-                    params: { actionId: act.id },
+                  openAction(act.id, {
+                    spaceId: originSpaceId,
+                    collection: {
+                      kind: "thread",
+                      environmentId: threadRef.environmentId,
+                      threadId: threadRef.threadId,
+                    },
                   })
                 }
                 className="flex w-full cursor-pointer items-center gap-2 rounded-md px-1.5 py-1 text-left text-xs transition-colors hover:bg-accent"
@@ -521,9 +527,7 @@ export function ThreadEchoSection({
                 )}
                 <span className="min-w-0 flex-1 truncate text-foreground">{act.ask}</span>
                 <span className="shrink-0 text-2xs text-muted-foreground tabular-nums">
-                  {act.status === "snoozed"
-                    ? "Snoozed"
-                    : shortAge(act.resolvedAt ?? act.createdAt)}
+                  {act.status === "snoozed" ? "Snoozed" : shortAge(act.resolvedAt ?? act.createdAt)}
                 </span>
               </button>
             ))}
@@ -555,5 +559,43 @@ export function ThreadEchoSection({
         </label>
       </div>
     </section>
+  );
+}
+
+function DraftSpacePicker({ thread }: { readonly thread: ScopedThreadRef }) {
+  const { state, activeMasterEnvironmentId } = useEcho();
+  const gt = useGT();
+  const entry = useDraftIntents((s) => intentFor(s.drafts, activeMasterEnvironmentId, thread));
+  if (!entry) return null;
+  const eligible = indexSpaces(state).get(projectKey(entry.environmentId, entry.projectId));
+  if (!eligible?.size && entry.spaceId === null) return null;
+  const options = [
+    { value: "", label: gt`Outside Spaces` },
+    ...selectActiveSpaces(state)
+      .filter((space) => eligible?.has(space.id))
+      .map((space) => ({ value: space.id, label: space.name })),
+  ];
+  return (
+    <div className="flex items-center justify-between gap-2 px-2.5 py-1 text-[13px]">
+      {gt`Space`}
+      <Select
+        items={options}
+        value={entry.spaceId ?? ""}
+        onValueChange={(value) => {
+          if (value !== null) assignDraft(entry, value ? (value as SpaceId) : null);
+        }}
+      >
+        <SelectTrigger aria-label={gt`Assign new thread to Space`} className="max-w-48">
+          <SelectValue />
+        </SelectTrigger>
+        <SelectPopup>
+          {options.map(({ value, label }) => (
+            <SelectItem key={value} value={value}>
+              {label}
+            </SelectItem>
+          ))}
+        </SelectPopup>
+      </Select>
+    </div>
   );
 }

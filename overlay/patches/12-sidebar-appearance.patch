@@ -1,0 +1,158 @@
+diff --git a/apps/web/src/components/settings/AppearanceSettingsPanel.tsx b/apps/web/src/components/settings/AppearanceSettingsPanel.tsx
+--- a/apps/web/src/components/settings/AppearanceSettingsPanel.tsx
++++ b/apps/web/src/components/settings/AppearanceSettingsPanel.tsx
+@@ -38,6 +38,7 @@
+ import { PanelAnimationsPreview } from "./PanelAnimationsPreview";
+ import { TypographySection } from "./TypographySettings";
+ import { ThreadDetailsItemsRow } from "./ThreadDetailsItemsRow";
++import { SidebarAppearanceSettings } from "../../echo/sidebar/SidebarAppearanceSettings";
+ import { SidebarRowLayoutRow } from "./SidebarRowLayoutRow";
+
+ const ENVIRONMENT_IDENTIFICATION_LABELS: Record<EnvironmentIdentificationMode, string> = {
+@@ -343,7 +344,6 @@
+           }
+         />
+         <ThreadDetailsItemsRow />
+-        <SidebarRowLayoutRow />
+         <SettingsRow
+           {...searchableSetting("effort-display")}
+           description={gt`Show reasoning effort in the composer as its name, such as High, or as bars.`}
+@@ -532,6 +532,8 @@
+         </AdvancedSettings>
+       </SettingsSection>
+
++      <SidebarAppearanceSettings><SidebarRowLayoutRow /></SidebarAppearanceSettings>
++
+       <TypographySection />
+     </SettingsPageContainer>
+   );
+diff --git a/apps/web/src/components/settings/SettingsPanels.tsx b/apps/web/src/components/settings/SettingsPanels.tsx
+--- a/apps/web/src/components/settings/SettingsPanels.tsx
++++ b/apps/web/src/components/settings/SettingsPanels.tsx
+@@ -588,6 +588,7 @@ export function useSettingsRestore(onRestored?: () => void) {
+       ? [gt`Composer context`]
+       : []),
+     ...getChangedTypographySettingLabels(settings, messages),
++    ...(Object.keys(settings.spaceSidebar).length > 0 ? [gt`Sidebar layout`] : []),
+     ...(!isDefaultSidebarRowLayout(resolveSidebarRowLayout(settings.sidebarRowLayout))
+       ? [gt`Sidebar thread rows`]
+       : []),
+@@ -786,6 +787,7 @@ export function useSettingsRestore(onRestored?: () => void) {
+       confirmQuit: DEFAULT_UNIFIED_SETTINGS.confirmQuit,
+       textGenerationModelSelection: DEFAULT_UNIFIED_SETTINGS.textGenerationModelSelection,
+       threadTitleInstructions: DEFAULT_UNIFIED_SETTINGS.threadTitleInstructions,
++      spaceSidebar: DEFAULT_UNIFIED_SETTINGS.spaceSidebar,
+       sidebarRowLayout: DEFAULT_UNIFIED_SETTINGS.sidebarRowLayout,
+       ...RESET_THREAD_DETAILS_ITEMS,
+       fontFamilySans: DEFAULT_UNIFIED_SETTINGS.fontFamilySans,
+diff --git a/apps/web/src/components/settings/SidebarRowLayoutRow.tsx b/apps/web/src/components/settings/SidebarRowLayoutRow.tsx
+--- a/apps/web/src/components/settings/SidebarRowLayoutRow.tsx
++++ b/apps/web/src/components/settings/SidebarRowLayoutRow.tsx
+@@ -8,6 +8,7 @@
+   useSensors,
+ } from "@dnd-kit/core";
+ import { T, useGT, useMessages } from "gt-react";
++import { threadFieldIcons } from "../../echo/sidebar/ThreadFields";
+ import {
+   BotIcon,
+   ChevronDownIcon,
+@@ -845,6 +846,7 @@
+
+ const ITEM_ICONS: Record<Exclude<SidebarRowItemId, "spacer">, typeof TypeIcon> = {
+   title: TypeIcon,
++  ...threadFieldIcons,
+   projectIcon: SquareDashedIcon,
+   projectName: FolderIcon,
+   environment: LaptopIcon,
+diff --git a/apps/web/src/components/sidebar/SidebarThreadRow.tsx b/apps/web/src/components/sidebar/SidebarThreadRow.tsx
+--- a/apps/web/src/components/sidebar/SidebarThreadRow.tsx
++++ b/apps/web/src/components/sidebar/SidebarThreadRow.tsx
+@@ -94,6 +94,8 @@
+   useEnvironmentScopeDenied,
+ } from "../../state/session";
+ import { formatRelativeTime, parseTimestampDate } from "../../timestampFormat";
++import { isThreadField, threadField } from "../../echo/sidebar/ThreadFields";
++import type { ThreadMetadata } from "../../echo/sidebar/threadMetadata";
+ import type { SidebarThreadSummary } from "../../types";
+ import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
+ import { cn } from "~/lib/utils";
+@@ -675,6 +677,7 @@
+ }
+
+ type SidebarThreadRowProps = {
++  metadata?: ThreadMetadata | undefined;
+   thread: SidebarThreadSummary;
+   // "folder" is a one-line row inside a boring sidebar project folder;
+   // "folder-multiline" adds the card's top and bottom line items under it.
+@@ -1562,6 +1565,7 @@
+     )
+   ) : null;
+   const itemNode = (token: SidebarRowToken): ReactNode => {
++    if (isThreadField(token.id)) return threadField(token.id, props.metadata, props.preview);
+     switch (token.id) {
+       case "projectIcon":
+         return projectFavicon;
+diff --git a/packages/client-runtime/src/threadRowLayout.ts b/packages/client-runtime/src/threadRowLayout.ts
+--- a/packages/client-runtime/src/threadRowLayout.ts
++++ b/packages/client-runtime/src/threadRowLayout.ts
+@@ -8,6 +8,12 @@ export const SIDEBAR_ROW_ITEMS = [
+   { id: "title", label: msg("Thread title") },
+   { id: "projectIcon", label: msg("Project icon") },
+   { id: "projectName", label: msg("Project name") },
++  { id: "spaceIcon", label: msg("Space icon") },
++  { id: "spaceName", label: msg("Space name") },
++  { id: "linkedGoal", label: msg("Linked goals") },
++  { id: "managed", label: msg("Managed thread") },
++  { id: "pendingActions", label: msg("Pending actions") },
++  { id: "review", label: msg("Review state") },
+   { id: "environment", label: msg("Environment") },
+   { id: "branch", label: msg("Branch and worktree") },
+   { id: "terminals", label: msg("Running terminals") },
+@@ -76,6 +82,7 @@ type DefaultStoredLayout = Readonly<Record<SidebarRowLine, ReadonlyArray<string>
+ // Stored as "id" or "id:form". Spacers may repeat; every other item appears once.
+ // The card as it looked before rows could be arranged, so nobody's sidebar changes until they edit
+ // it. Running subagents is new; it only shows while a thread runs some.
++const SPACE_FIELDS = ["spaceIcon", "spaceName", "linkedGoal", "managed", "pendingActions", "review"];
+ const DEFAULT_STORED_LAYOUT: DefaultStoredLayout = {
+   top: ["projectIcon", "projectName", "spacer", "time"],
+   middle: ["title"],
+@@ -88,7 +95,7 @@ const DEFAULT_STORED_LAYOUT: DefaultStoredLayout = {
+     "issues",
+     "agents",
+   ],
+-  hidden: ["branch:wide"],
++  hidden: ["branch:wide", ...SPACE_FIELDS],
+ };
+
+ const ITEM_IDS = new Set<string>(SIDEBAR_ROW_ITEMS.map((item) => item.id));
+@@ -108,7 +115,7 @@ export const MOBILE_DEFAULT_STORED_LAYOUT: DefaultStoredLayout = {
+   top: ["projectIcon", "title:wrap", "time"],
+   middle: [],
+   bottom: ["environment:wide", "spacer", "pullRequest", "agents"],
+-  hidden: ["projectName", "branch:wide", "terminals", "subagents", "issues"],
++  hidden: ["projectName", "branch:wide", "terminals", "subagents", "issues", ...SPACE_FIELDS],
+   keep: ["middle", "bottom"],
+ };
+
+diff --git a/packages/contracts/src/settings.ts b/packages/contracts/src/settings.ts
+--- a/packages/contracts/src/settings.ts
++++ b/packages/contracts/src/settings.ts
+@@ -595,6 +595,10 @@ export const ClientSettingsSchema = Schema.Struct({
+   sidebarRowLayout: Schema.Record(Schema.String, Schema.Array(Schema.String)).pipe(
+     Schema.withDecodingDefault(Effect.succeed({})),
+   ),
++  // Device-only Space sidebar composition. Native thread layouts are stored independently.
++  spaceSidebar: Schema.Record(Schema.String, Schema.Array(Schema.String)).pipe(
++    Schema.withDecodingDefault(Effect.succeed({})),
++  ),
+   sidebarWorkingShelfEnabled: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
+   sidebarProjectGroupingMode: SidebarProjectGroupingMode.pipe(
+     Schema.withDecodingDefault(Effect.succeed(DEFAULT_SIDEBAR_PROJECT_GROUPING_MODE)),
+@@ -2538,6 +2542,7 @@ export const ClientSettingsPatch = Schema.Struct({
+   threadDetailsItems: Schema.optionalKey(Schema.Record(Schema.String, Schema.Boolean)),
+   threadDetailsOrder: Schema.optionalKey(Schema.Array(Schema.String)),
+   sidebarRowLayout: Schema.optionalKey(Schema.Record(Schema.String, Schema.Array(Schema.String))),
++  spaceSidebar: Schema.optionalKey(Schema.Record(Schema.String, Schema.Array(Schema.String))),
+   sidebarWorkingShelfEnabled: Schema.optionalKey(Schema.Boolean),
+   sidebarProjectGroupingMode: Schema.optionalKey(SidebarProjectGroupingMode),
+   sidebarProjectGroupingOverrides: Schema.optionalKey(

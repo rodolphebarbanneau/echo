@@ -1,0 +1,290 @@
+import {
+  EchoRpcError,
+  type Action,
+  type ActionProposal,
+  type EffectPayload,
+  type EnvironmentId,
+  type Goal,
+  type GoalCheckId,
+  type GoalCheck,
+  type ProjectId,
+  type SpaceId,
+} from "@echo/contracts";
+import { redactCredentials } from "../redaction.ts";
+import {
+  canonicalJson,
+  newId,
+  sha256Hex,
+  type OrchestrationStore,
+} from "../persistence/OrchestrationStore.ts";
+
+function goalDigest(store: OrchestrationStore, goal: Goal): string {
+  return sha256Hex(canonicalJson({ goal, checks: store.listChecksForGoal(goal.id) }));
+}
+
+export function proposeGoalChange(
+  store: OrchestrationStore,
+  actor: string,
+  spaceId: SpaceId,
+  goal: Goal | null,
+  operation: "pause" | "resume" | "delete",
+  reason: string,
+) {
+  if (!goal || goal.spaceId !== spaceId) throw new Error("Choose a Goal in this Space.");
+  const pending = store.findActionByDedupeKey(`goal_proposal:${goal.id}`);
+  if (pending && (pending.status === "open" || pending.status === "snoozed")) {
+    throw new Error("Resolve the pending Goal proposal first.");
+  }
+  if (
+    (operation === "pause" && goal.status !== "active") ||
+    (operation === "resume" && goal.status !== "paused")
+  ) {
+    throw new Error(`Cannot ${operation} a ${goal.status} Goal.`);
+  }
+  const verb = { pause: "Pause", resume: "Resume", delete: "Delete" }[operation];
+  return createProposal(store, actor, spaceId, {
+    proposal: { kind: "goal", goalId: goal.id, operation, expectedDigest: goalDigest(store, goal) },
+    ask: `${verb} “${goal.title}”?`,
+    summary:
+      operation === "delete"
+        ? `This permanently removes the Goal, its checks and their links. Worker threads are kept.\n\n${reason}`
+        : reason,
+    confirm: `${verb} Goal`,
+  });
+}
+
+export function proposeCheckDecision(
+  store: OrchestrationStore,
+  actor: string,
+  goal: Goal,
+  check: GoalCheck,
+) {
+  const proposal: ActionProposal = {
+    kind: "check",
+    checkId: check.id,
+    expectedDigest: sha256Hex(canonicalJson(check)),
+  };
+  return createProposal(store, actor, goal.spaceId, {
+    proposal,
+    ask: `Add this check to “${goal.title}”?`,
+    summary: [
+      check.text,
+      check.expectedProof,
+      check.verifierKind === "command"
+        ? "The command needs separate approval before it can run."
+        : check.decider === "human"
+          ? "You decide when this check is met."
+          : `Verified by Echo using ${check.verifierKind.replaceAll("_", " ")}.`,
+    ]
+      .filter(Boolean)
+      .join("\n\n"),
+    confirm: "Add check",
+  });
+}
+
+export function proposeRule(
+  store: OrchestrationStore,
+  actor: string,
+  spaceId: SpaceId,
+  rule: Exclude<ActionProposal, { kind: "goal" | "check" }>,
+  reason: string,
+) {
+  if (rule.kind === "protect_branch" && /[\s\u0000-\u001f]/u.test(rule.branch)) {
+    throw new Error("Choose a valid branch or branch pattern.");
+  }
+  const ask =
+    rule.kind === "preference"
+      ? "Save this Space preference?"
+      : rule.kind === "protect_branch"
+        ? `Protect branch “${rule.branch}” in this Space?`
+        : rule.kind === "ask_before_steering"
+          ? "Require approval before Echo starts or steers workers?"
+          : "Require approval before Echo merges pull requests?";
+  return createProposal(store, actor, spaceId, {
+    proposal: rule,
+    ask,
+    summary:
+      rule.kind === "preference"
+        ? `${rule.text}\n\nThis guides the orchestrator. It cannot change permissions.`
+        : `This changes the enforced Space policy.\n\n${reason}`,
+    confirm: rule.kind === "preference" ? "Save preference" : "Apply restriction",
+  });
+}
+
+export function requireAssistanceTarget(
+  store: OrchestrationStore,
+  spaceId: SpaceId,
+  environmentId: EnvironmentId,
+  projectId: ProjectId,
+) {
+  const machine = store.getEnvironment(environmentId);
+  const policy = store.getPolicy(spaceId);
+  if (
+    !machine ||
+    machine.status !== "connected" ||
+    !policy ||
+    (policy.machines.length && !policy.machines.includes(environmentId)) ||
+    !store.hasSpaceProject(spaceId, environmentId, projectId) ||
+    store.getSpace(spaceId)?.status !== "active"
+  ) {
+    throw new Error("Choose a connected machine and a current Project in this Space.");
+  }
+  return machine;
+}
+
+export function proposeAssistance(
+  store: OrchestrationStore,
+  actor: string,
+  spaceId: SpaceId,
+  environmentId: EnvironmentId,
+  projectId: ProjectId,
+  task: string,
+  checkId?: GoalCheckId,
+) {
+  const machine = requireAssistanceTarget(store, spaceId, environmentId, projectId);
+  if (redactCredentials(task) !== task)
+    throw new Error(
+      "Keep private values out of the task. Complete sign-in directly in the browser.",
+    );
+  if (task.length > 1000) throw new Error("Describe one task in 1,000 characters or fewer.");
+  const effect: EffectPayload = {
+    kind: "launch_thread",
+    purpose: "helper",
+    supervisedAssistance: true,
+    environmentId,
+    projectId,
+    runtimeMode: "approval-required",
+    ...(checkId ? { checkId } : {}),
+    title: "Supervised assistance",
+    prompt: [
+      "Help the user with this one task on this machine through the native, visible browser tools, if available.",
+      "Ask for approval before any external change. Never request, read or report secrets, cookies or authentication codes.",
+      "For sign-in, tokens or two-factor authentication, hand control to the user in the browser. Wait for them to finish.",
+      "If browser access is unavailable, stop and report the blocker. Return a short result and verification without sensitive values.",
+      "Task approved by the user:",
+      task,
+    ].join("\n"),
+  };
+  return createProposal(store, actor, spaceId, {
+    effect,
+    ask: `Let Echo help on ${machine.name}?`,
+    summary: `${task}\n\nMachine: ${machine.name} (${environmentId}) · Project: ${projectId}\nA supervised worker will use the available browser tools for this task. You handle sign-in and private values directly.`,
+    confirm: `Let Echo help on ${machine.name}`,
+  });
+}
+
+function createProposal(
+  store: OrchestrationStore,
+  actor: string,
+  spaceId: SpaceId,
+  input: { ask: string; summary: string; confirm: string } & (
+    | { proposal: ActionProposal; effect?: never }
+    | { effect: Extract<EffectPayload, { kind: "launch_thread" }>; proposal?: never }
+  ),
+) {
+  const sourceRef = `proposal:${spaceId}:${sha256Hex(canonicalJson(input.proposal ?? input.effect))}`;
+  // A later pause after a resume needs fresh consent and its own history.
+  const prior = store.findPendingProposal(spaceId, sourceRef);
+  if (prior) return { actionId: prior.id, status: prior.status };
+  const checkId =
+    input.proposal?.kind === "check" ? input.proposal.checkId : (input.effect?.checkId ?? null);
+  const dedupeKey =
+    input.proposal?.kind === "check"
+      ? `check_proposal:${checkId}`
+      : `${sourceRef}:${newId("request")}`;
+  const action = store.upsertAction(actor, {
+    spaceId,
+    checkId,
+    environmentId: input.effect?.environmentId ?? null,
+    threadId: null,
+    source: "engine",
+    sourceRef,
+    dedupeKey,
+    kind: "approval",
+    rank: 15,
+    ask: input.ask,
+    summary: input.summary,
+    ...(input.proposal ? { proposal: input.proposal } : {}),
+    options: [
+      { id: "approve", label: input.confirm, ...(input.effect ? { effect: input.effect } : {}) },
+      ...(input.effect ? [{ id: "manual", label: "I’ll do it myself" }] : []),
+      { id: "decline", label: "Decline" },
+    ],
+    steps: [],
+    recommendation: null,
+    evidence: [],
+    effect: input.effect ?? null,
+    status: "open",
+    snoozedUntil: null,
+    resolvedBy: null,
+    resolution: null,
+    undo: null,
+    resolvedAt: null,
+  });
+  return { actionId: action.id, status: action.status };
+}
+
+export function applyProposal(store: OrchestrationStore, actor: string, action: Action) {
+  const { spaceId, proposal } = action;
+  if (
+    !proposal ||
+    !spaceId ||
+    action.source !== "engine" ||
+    store.getSpace(spaceId)?.status !== "active"
+  ) {
+    throw new EchoRpcError({ code: "conflict", reason: "This proposal is no longer available." });
+  }
+  switch (proposal.kind) {
+    case "check": {
+      const check = store.getCheck(proposal.checkId);
+      if (
+        !check ||
+        check.status !== "proposed" ||
+        store.getGoal(check.goalId)?.spaceId !== spaceId ||
+        sha256Hex(canonicalJson(check)) !== proposal.expectedDigest
+      ) {
+        throw new EchoRpcError({
+          code: "conflict",
+          reason: "Review the current check before deciding.",
+        });
+      }
+      store.updateCheck(actor, "user", check.id, { status: "active" });
+      break;
+    }
+    case "goal": {
+      const goal = store.getGoal(proposal.goalId);
+      if (
+        !goal ||
+        goal.spaceId !== spaceId ||
+        goalDigest(store, goal) !== proposal.expectedDigest
+      ) {
+        throw new EchoRpcError({
+          code: "conflict",
+          reason: "The Goal or its checks changed. Review the current Goal before proceeding.",
+        });
+      }
+      if (proposal.operation === "delete") store.deleteGoal(actor, goal.id);
+      else
+        store.updateGoal(actor, goal.id, {
+          status: proposal.operation === "pause" ? "paused" : "active",
+        });
+      break;
+    }
+    case "preference":
+      store.addLearnedRule(actor, spaceId, proposal.text, action.id);
+      break;
+    case "ask_before_steering":
+      store.updatePolicy(actor, spaceId, { handleSmallThings: false });
+      break;
+    case "ask_before_merging":
+      store.updatePolicy(actor, spaceId, { landingMode: "ask" });
+      break;
+    case "protect_branch": {
+      const branches = store.getPolicy(spaceId)?.protectedBranches ?? [];
+      store.updatePolicy(actor, spaceId, {
+        protectedBranches: [...new Set([...branches, proposal.branch])],
+      });
+      break;
+    }
+  }
+}

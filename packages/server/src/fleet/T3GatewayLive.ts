@@ -1,8 +1,11 @@
+// oxlint-disable effecttsgo/node-builtin-import -- The native Git bridge and socket transport use Node paths, processes and hashes.
+// oxlint-disable effecttsgo/global-timers -- The native WebSocket promise cancels its deadline when the socket settles.
+// oxlint-disable effecttsgo/global-fetch -- The pairing and session token transport uses the host fetch API and AbortSignal.
+import { nowIso } from "../time.ts";
 import * as Crypto from "node:crypto";
-import { execFile } from "node:child_process";
-import * as Fs from "node:fs";
+import { runCommandVerifier } from "../proof/runCommandVerifier.ts";
 import * as Path from "node:path";
-import { promisify } from "node:util";
+import * as Schema from "effect/Schema";
 import {
   AuthAccessTokenType,
   AuthEnvironmentBootstrapTokenType,
@@ -10,29 +13,62 @@ import {
   ORCHESTRATION_PROTOCOL_HEADER,
   ORCHESTRATION_PROTOCOL_VERSION_TEXT,
   ORCHESTRATION_V2_WS_METHODS,
+  OrchestrationV2UserInputQuestion,
+  ThreadGroup,
   WS_METHODS,
   type AuthEnvironmentScope,
+  type ModelSelection,
 } from "@t3tools/contracts";
+import { ROOT_ORCHESTRATOR_TITLE, acceptsStepAnswer } from "@echo/contracts";
 import type {
+  ActionStep,
+  CommandVerifierConfig,
   EffectPayload,
   EnvironmentId,
   ProjectId,
   RunId,
   ThreadId,
 } from "@echo/contracts";
+import { workerDeletions, type WorkerSnapshot } from "./workerDeletions.ts";
 import type { EchoHost } from "../host/EchoHost.ts";
-import type { EchoStore } from "../persistence/EchoStore.ts";
+import { readRemoteWorkerConfig, resolveWorkerModel } from "./workerModel.ts";
+import type { OrchestrationStore } from "../persistence/OrchestrationStore.ts";
 import type {
+  GatewayDeletionProbe,
   GatewayDiffSnapshot,
   GatewayPendingRequest,
   GatewayPullRequestState,
   GatewayShellDelta,
   GatewayThreadDigest,
   GatewayThreadShell,
+  NativeThreadIdentity,
   T3Gateway,
 } from "./T3Gateway.ts";
 
-const execFileAsync = promisify(execFile);
+const isThreadGroup = Schema.is(ThreadGroup);
+const isInputQuestions = Schema.is(Schema.Array(OrchestrationV2UserInputQuestion));
+
+function nativeIdentity(
+  environmentId: EnvironmentId,
+  record: Record<string, unknown>,
+): NativeThreadIdentity | null {
+  const threadId = record.id ?? record.threadId;
+  const projectId = record.projectId;
+  // A partial response is not proof of an explicit null Project.
+  if (
+    record.deletedAt != null ||
+    typeof threadId !== "string" ||
+    !threadId ||
+    (projectId !== null && (typeof projectId !== "string" || !projectId))
+  )
+    return null;
+  return {
+    environmentId,
+    threadId: threadId as ThreadId,
+    projectId: projectId as ProjectId | null,
+    ...(typeof record.createdAt === "string" ? { createdAt: record.createdAt } : {}),
+  };
+}
 
 const HTTP_FETCH_TIMEOUT_MS = 15_000;
 const WS_RPC_TIMEOUT_MS = 30_000;
@@ -82,7 +118,11 @@ function extractUnifiedDiffPath(line: string): string | null {
 }
 
 export function parseUnifiedDiffStats(diffText: string): {
-  readonly files: ReadonlyArray<{ readonly path: string; readonly additions: number; readonly deletions: number }>;
+  readonly files: ReadonlyArray<{
+    readonly path: string;
+    readonly additions: number;
+    readonly deletions: number;
+  }>;
   readonly additions: number;
   readonly deletions: number;
 } {
@@ -134,7 +174,9 @@ export function parseUnifiedDiffStats(diffText: string): {
   return { files, additions: totalAdditions, deletions: totalDeletions };
 }
 
-function collectTurnItems(projection: Record<string, unknown> | undefined): ReadonlyArray<Record<string, unknown>> {
+function collectTurnItems(
+  projection: Record<string, unknown> | undefined,
+): ReadonlyArray<Record<string, unknown>> {
   if (!projection) return [];
   const items: Array<Record<string, unknown>> = [];
   const seenIds = new Set<string>();
@@ -159,6 +201,70 @@ function collectTurnItems(projection: Record<string, unknown> | undefined): Read
   return items;
 }
 
+/** Echo steps hold one string each. Leave richer forms to the native provider
+ * instead of flattening them to the first option or answering several fields alike. */
+function inputSteps(raw: unknown): readonly ActionStep[] | null {
+  if (!isInputQuestions(raw) || !raw.length) return null;
+  const steps: ActionStep[] = [];
+  const ids = new Set<string>();
+  for (const q of raw) {
+    if (
+      ids.has(q.id) ||
+      q.multiSelect ||
+      q.minSelections !== undefined ||
+      q.required === false ||
+      (!q.options.length && q.allowCustomAnswer === false) ||
+      new Set(q.options.map((option) => option.value ?? option.label)).size !== q.options.length
+    ) {
+      return null;
+    }
+    ids.add(q.id);
+    steps.push({
+      id: q.id,
+      heading: q.header,
+      question: q.question,
+      kind: q.options.length ? "choice" : "text",
+      ...(q.initialAnswer !== undefined && q.allowCustomAnswer !== false
+        ? { draft: q.initialAnswer }
+        : {}),
+      ...(q.allowCustomAnswer !== undefined ? { allowCustomAnswer: q.allowCustomAnswer } : {}),
+      ...(q.options.length
+        ? {
+            choices: q.options.map((option) => ({
+              label: option.label,
+              hint: option.description,
+              ...(option.value !== undefined ? { value: option.value } : {}),
+            })),
+          }
+        : {}),
+    });
+  }
+  return steps;
+}
+
+/** A keyed answer already identifies each field. Only a plain-text response
+ * needs a projection lookup to distinguish feedback from a single question. */
+export async function resolveRequestResponse(
+  effect: Extract<EffectPayload, { kind: "answer_request" }>,
+  readProjection: () => Promise<Record<string, unknown> | undefined>,
+) {
+  if (effect.decision) {
+    const decision = effect.decision === "approve" ? ("accept" as const) : ("decline" as const);
+    return { decision, ...(effect.text !== undefined ? { feedback: effect.text } : {}) };
+  }
+  if (effect.answers && Object.keys(effect.answers).length) return { answers: effect.answers };
+  if (effect.text === undefined) return {};
+  const item = collectTurnItems(await readProjection()).find(
+    (row) => row.type === "user_input_request" && row.requestId === effect.requestId,
+  );
+  if (!item) return { feedback: effect.text };
+  const steps = inputSteps(item.questions);
+  if (!steps || steps.length !== 1 || !acceptsStepAnswer(steps[0]!, effect.text)) {
+    throw new Error("Complete the form in the worker thread.");
+  }
+  return { answers: { [steps[0]!.id]: effect.text } };
+}
+
 export function extractPendingRequestDetail(
   threadTitle: string,
   isWorkflow: boolean,
@@ -177,6 +283,10 @@ export function extractPendingRequestDetail(
   const kind: GatewayPendingRequest["kind"] = isApproval ? "approval" : "input";
   const source: GatewayPendingRequest["source"] = isWorkflow ? "t3_workflow" : "t3_request";
 
+  if (pendingSummary.userOnly === true || rawKind === "secret_request" || rawKind === "link_request") {
+    return { requestId, source, kind, userOnly: true, title: "Complete this step in T3", detail: "" };
+  }
+
   const items = collectTurnItems(projection);
   const matchingItem = items.find((item) => {
     const type = item.type;
@@ -187,10 +297,12 @@ export function extractPendingRequestDetail(
   if (matchingItem?.type === "approval_request") {
     const prompt = typeof matchingItem.prompt === "string" ? matchingItem.prompt : "";
     const reason = typeof matchingItem.reason === "string" ? matchingItem.reason : "";
-    const itemTitle = typeof matchingItem.title === "string" && matchingItem.title.trim().length > 0
-      ? matchingItem.title.trim()
-      : prompt.slice(0, 140) || `Approval needed in ${threadTitle}`;
-    const detail = [prompt, reason].filter((s) => s.trim().length > 0).join("\n\n") || fallbackMessageText || "";
+    const itemTitle =
+      typeof matchingItem.title === "string" && matchingItem.title.trim().length > 0
+        ? matchingItem.title.trim()
+        : prompt.slice(0, 140) || `Approval needed in ${threadTitle}`;
+    const detail =
+      [prompt, reason].filter((s) => s.trim().length > 0).join("\n\n") || fallbackMessageText || "";
     const rawOptions = Array.isArray(matchingItem.options) ? matchingItem.options : [];
     const options = rawOptions
       .filter((o): o is Record<string, unknown> => Boolean(o && typeof o === "object"))
@@ -218,41 +330,26 @@ export function extractPendingRequestDetail(
     };
   }
 
-  if (matchingItem?.type === "user_input_request") {
-    const questions = Array.isArray(matchingItem.questions)
-      ? matchingItem.questions.filter((q): q is Record<string, unknown> => Boolean(q && typeof q === "object"))
-      : [];
-    const first = questions[0];
-    const title =
-      (typeof first?.header === "string" && first.header.trim()) ||
-      (typeof first?.question === "string" && first.question.trim()) ||
-      `Input needed in ${threadTitle}`;
-    const detail = questions
-      .map((q) => {
-        const header = typeof q.header === "string" && q.header.trim() ? `[${q.header.trim()}] ` : "";
-        return `${header}${String(q.question ?? "")}`;
-      })
-      .filter((s) => s.trim().length > 0)
-      .join("\n") || fallbackMessageText || "";
-    const rawOpts = Array.isArray(first?.options) ? first.options : [];
-    const options = rawOpts
-      .filter((o): o is Record<string, unknown> => Boolean(o && typeof o === "object"))
-      .map((o) => ({
-        id: String(o.value ?? o.label ?? ""),
-        label: String(o.label ?? ""),
-        ...(typeof o.description === "string" && o.description.trim()
-          ? { hint: o.description.trim() }
-          : {}),
-      }))
-      .filter((o) => o.label.length > 0);
-
+  if (matchingItem?.type === "user_input_request" || rawKind === "user_input") {
+    const steps = inputSteps(matchingItem?.questions);
+    if (!steps) {
+      return {
+        requestId,
+        source,
+        kind: "input",
+        userOnly: true,
+        nativeOnly: true,
+        title: "Continue in the worker thread",
+        detail: "",
+      };
+    }
     return {
       requestId,
       source,
       kind: "input",
-      title,
-      detail,
-      ...(options.length > 0 ? { options } : {}),
+      title: steps[0]!.heading,
+      detail: steps.map((step) => `[${step.heading}] ${step.question}`).join("\n"),
+      steps,
     };
   }
 
@@ -269,7 +366,7 @@ export function extractPendingRequestDetail(
     detail:
       typeof pendingSummary.detail === "string" && pendingSummary.detail.trim().length > 0
         ? pendingSummary.detail
-        : fallbackMessageText ?? "",
+        : (fallbackMessageText ?? ""),
     ...(typeof pendingSummary.command === "string" ? { command: pendingSummary.command } : {}),
   };
 }
@@ -310,14 +407,14 @@ function mapPullRequestCheckStatus(status: string): "ok" | "warn" | "fail" | "pe
 }
 
 /**
- * Live gateway talking to stock worker T3 Code servers (v0.1.14 HTTP + WebSocket RPC)
+ * Live gateway talking to stock worker T3 Code servers (HTTP + WebSocket RPC)
  * and the Master T3 Code server (in-process via EchoHost).
  */
 export class T3GatewayLive implements T3Gateway {
   private readonly host: EchoHost;
-  private readonly store: EchoStore;
+  private readonly store: OrchestrationStore;
 
-  constructor(host: EchoHost, store: EchoStore) {
+  constructor(host: EchoHost, store: OrchestrationStore) {
     this.host = host;
     this.store = store;
   }
@@ -338,7 +435,9 @@ export class T3GatewayLive implements T3Gateway {
     }
     const token = await this.host.getSecret(env.sessionSecretRef);
     if (!token) {
-      throw new Error(`Missing stored session credential for worker ${env.name} (${environmentId})`);
+      throw new Error(
+        `Missing stored session credential for worker ${env.name} (${environmentId})`,
+      );
     }
     return { endpointUrl: env.endpointUrl.replace(/\/$/u, ""), token };
   }
@@ -380,6 +479,7 @@ export class T3GatewayLive implements T3Gateway {
     options?: {
       readonly stream?: boolean;
       readonly firstChunkOnly?: boolean;
+      readonly untilShellSynchronized?: boolean;
       readonly timeoutMs?: number;
     },
   ): Promise<T> {
@@ -387,7 +487,11 @@ export class T3GatewayLive implements T3Gateway {
       endpointUrl,
       "/api/auth/websocket-ticket",
       token,
-      { method: "POST", body: JSON.stringify({}) },
+      {
+        method: "POST",
+        body: JSON.stringify({}),
+        ...(options?.timeoutMs ? { signal: AbortSignal.timeout(options.timeoutMs) } : {}),
+      },
     );
     if (!ticketRes.ticket) {
       throw new Error(`T3 server at ${endpointUrl} did not return a WebSocket ticket.`);
@@ -466,6 +570,15 @@ export class T3GatewayLive implements T3Gateway {
           if (msg._tag === "Chunk") {
             if (Array.isArray(msg.values)) {
               chunks.push(...msg.values);
+              if (
+                options?.untilShellSynchronized &&
+                msg.values.some(
+                  (item) => item?.kind === "synchronized" || item?.kind === "snapshot-required",
+                )
+              ) {
+                finish(() => resolve(chunks as T));
+                return;
+              }
               if (options?.firstChunkOnly && chunks.length > 0) {
                 finish(() => resolve(chunks[0] as T));
                 return;
@@ -491,7 +604,9 @@ export class T3GatewayLive implements T3Gateway {
       });
 
       ws.addEventListener("error", () => {
-        finish(() => reject(new Error(`WebSocket RPC "${tag}" connection error on ${endpointUrl}`)));
+        finish(() =>
+          reject(new Error(`WebSocket RPC "${tag}" connection error on ${endpointUrl}`)),
+        );
       });
 
       ws.addEventListener("close", (ev) => {
@@ -512,15 +627,15 @@ export class T3GatewayLive implements T3Gateway {
     endpointUrl: string,
     token: string,
   ): Promise<ReadonlyArray<Record<string, unknown>>> {
-    const snap = await this.fetchJson<{ readonly projects?: ReadonlyArray<Record<string, unknown>> }>(
-      endpointUrl,
-      "/api/projects",
-      token,
-    );
+    const snap = await this.fetchJson<{
+      readonly projects?: ReadonlyArray<Record<string, unknown>>;
+    }>(endpointUrl, "/api/projects", token);
     return snap.projects ?? [];
   }
 
-  private resolveRepositoryFromProject(project: Record<string, unknown> | undefined): string | null {
+  private resolveRepositoryFromProject(
+    project: Record<string, unknown> | undefined,
+  ): string | null {
     if (!project) return null;
     const identity = project.repositoryIdentity as Record<string, unknown> | null | undefined;
     if (!identity) return null;
@@ -639,13 +754,11 @@ export class T3GatewayLive implements T3Gateway {
   private async listWorkerClientSessions(
     endpointUrl: string,
     token: string,
-  ): Promise<
-    ReadonlyArray<{
-      readonly sessionId: string;
-      readonly current?: boolean;
-      readonly client?: { readonly label?: string };
-    }> | null
-  > {
+  ): Promise<ReadonlyArray<{
+    readonly sessionId: string;
+    readonly current?: boolean;
+    readonly client?: { readonly label?: string };
+  }> | null> {
     // 1. Primary path: stock T3 Code WS RPC `subscribeAuthAccess` first snapshot chunk
     try {
       const event = await this.callWorkerWsRpc<{
@@ -657,10 +770,16 @@ export class T3GatewayLive implements T3Gateway {
             readonly client?: { readonly label?: string };
           }>;
         };
-      }>(endpointUrl, token, WS_METHODS.subscribeAuthAccess, {}, {
-        firstChunkOnly: true,
-        timeoutMs: 8_000,
-      });
+      }>(
+        endpointUrl,
+        token,
+        WS_METHODS.subscribeAuthAccess,
+        {},
+        {
+          firstChunkOnly: true,
+          timeoutMs: 8_000,
+        },
+      );
       if (Array.isArray(event?.payload?.clientSessions)) {
         return event.payload.clientSessions;
       }
@@ -801,26 +920,37 @@ export class T3GatewayLive implements T3Gateway {
     }
   }
 
-  async pollShellDelta(environmentId: EnvironmentId, cursor: number): Promise<GatewayShellDelta> {
+  async pollShellDelta(
+    environmentId: EnvironmentId,
+    cursor: number,
+    probe?: GatewayDeletionProbe,
+    onlyThreadId?: ThreadId,
+  ): Promise<GatewayShellDelta> {
     if (environmentId === this.host.masterEnvironmentId && this.host.pollMasterShellDelta) {
-      return this.host.pollMasterShellDelta(cursor);
+      return this.host.pollMasterShellDelta(cursor, probe, onlyThreadId);
     }
     const { endpointUrl, token } = await this.resolveEndpoint(environmentId);
-    const snap = await this.fetchJson<{
-      readonly snapshotSequence?: number;
-      readonly threads?: ReadonlyArray<Record<string, unknown>>;
-    }>(endpointUrl, "/api/orchestration/shell", token, {
-      headers: {
-        [ORCHESTRATION_PROTOCOL_HEADER]: ORCHESTRATION_PROTOCOL_VERSION_TEXT,
+    const snap = await this.fetchJson<WorkerSnapshot>(
+      endpointUrl,
+      "/api/orchestration/shell",
+      token,
+      {
+        headers: {
+          [ORCHESTRATION_PROTOCOL_HEADER]: ORCHESTRATION_PROTOCOL_VERSION_TEXT,
+        },
       },
-    });
+    );
 
     const threads: Array<GatewayThreadShell> = [];
     for (const t of snap.threads ?? []) {
-      if (t.deletedAt !== null && t.deletedAt !== undefined) continue;
-      const threadId = String(t.id ?? t.threadId) as ThreadId;
+      const identity = nativeIdentity(environmentId, t);
+      if (!identity || (onlyThreadId && identity.threadId !== onlyThreadId)) continue;
+      const { threadId } = identity;
       const title = String(t.title ?? "Untitled thread");
-      const latestVisible = t.latestVisibleMessage as { readonly text?: string } | null | undefined;
+      const latestVisible = t.latestVisibleMessage as
+        | { readonly text?: string; readonly role?: string }
+        | null
+        | undefined;
       const isWorkflow = Boolean(t.workflowRun);
       const pendingRequests: Array<GatewayPendingRequest> = [];
 
@@ -854,22 +984,46 @@ export class T3GatewayLive implements T3Gateway {
       }
 
       threads.push({
-        environmentId,
-        threadId,
-        projectId: (t.projectId as ProjectId | null) ?? null,
+        ...identity,
+        ...(isThreadGroup(t.group) ? { group: t.group } : {}),
         title,
         status: mapT3ShellStatus(typeof t.status === "string" ? t.status : undefined),
+        hasPendingWork: Boolean(
+          t.status === "queued" ||
+          t.activityRunStatus ||
+          t.activeRunId ||
+          (Array.isArray(t.pendingBackgroundTasks) && t.pendingBackgroundTasks.length) ||
+          t.runningSubagentCount,
+        ),
+        settled: t.settledAt != null,
+        ...(latestVisible?.role === "assistant" && latestVisible.text
+          ? { latestReply: latestVisible.text.slice(-1200) }
+          : {}),
         latestRunId: (t.latestRunId as RunId | null) ?? null,
         branch: (t.branch as string | null) ?? null,
         pendingRequests,
-        updatedAt: String(t.updatedAt ?? new Date().toISOString()),
+        updatedAt: String(t.updatedAt ?? nowIso()),
       });
     }
 
+    const confirmed = await workerDeletions(snap, probe, endpointUrl, token, (afterSequence) =>
+      this.callWorkerWsRpc(
+        endpointUrl,
+        token,
+        ORCHESTRATION_V2_WS_METHODS.subscribeShell,
+        { afterSequence, requestCompletionMarker: true, httpSnapshotFallback: true },
+        { stream: true, untilShellSynchronized: true, timeoutMs: 2500 },
+      ),
+    );
     return {
       environmentId,
       cursor: snap.snapshotSequence ?? cursor,
       threads,
+      archivedThreads: (snap.archivedThreads ?? []).flatMap((record) => {
+        const identity = nativeIdentity(environmentId, record);
+        return identity && (!onlyThreadId || identity.threadId === onlyThreadId) ? [identity] : [];
+      }),
+      ...confirmed,
     };
   }
 
@@ -895,7 +1049,9 @@ export class T3GatewayLive implements T3Gateway {
     const title = typeof thread.title === "string" && thread.title.trim() ? thread.title : threadId;
     const isWorkflow = Boolean(thread.workflowRun);
 
-    const runs = Array.isArray(projection.runs) ? (projection.runs as Array<Record<string, unknown>>) : [];
+    const runs = Array.isArray(projection.runs)
+      ? (projection.runs as Array<Record<string, unknown>>)
+      : [];
     const latestRun = runs[runs.length - 1];
     const status = mapT3ShellStatus(
       typeof latestRun?.status === "string" ? latestRun.status : undefined,
@@ -923,7 +1079,9 @@ export class T3GatewayLive implements T3Gateway {
       : [];
     const pendingRequests = runtimeRequests
       .filter((r) => r.status === "pending")
-      .map((r) => extractPendingRequestDetail(title, isWorkflow, r, projection, boundedFallbackReply));
+      .map((r) =>
+        extractPendingRequestDetail(title, isWorkflow, r, projection, boundedFallbackReply),
+      );
 
     // Aggregate changed files from checkpoints or file_change turn items
     const fileMap = new Map<string, { path: string; additions: number; deletions: number }>();
@@ -1007,7 +1165,9 @@ export class T3GatewayLive implements T3Gateway {
     );
     const projection = bounded.projection ?? {};
     const thread = (projection.thread as Record<string, unknown> | undefined) ?? {};
-    const runs = Array.isArray(projection.runs) ? (projection.runs as Array<Record<string, unknown>>) : [];
+    const runs = Array.isArray(projection.runs)
+      ? (projection.runs as Array<Record<string, unknown>>)
+      : [];
     const targetRun = runId ? runs.find((r) => String(r.id) === runId) : undefined;
     if (runs.length === 0 && !targetRun) {
       return {
@@ -1136,131 +1296,76 @@ export class T3GatewayLive implements T3Gateway {
     }
   }
 
-  async runApprovedCommand(
-    environmentId: EnvironmentId,
-    projectId: ProjectId,
-    command: string,
-    timeoutMs: number,
-  ): Promise<{ readonly exitCode: number; readonly stdout: string; readonly stderr: string }> {
-    const { endpointUrl, token } = await this.resolveEndpoint(environmentId);
-    const projects = await this.listRemoteProjects(endpointUrl, token);
-    const project = projects.find((p) => String(p.id) === projectId);
-    const cwd = typeof project?.workspaceRoot === "string" ? project.workspaceRoot : null;
+  async runApprovedCommand(config: CommandVerifierConfig) {
+    const { environmentId, projectId } = config;
     if (environmentId !== this.host.masterEnvironmentId) {
       throw new Error(
-        `Remote command verifier execution on worker ${environmentId} is not supported by stock T3 HTTP APIs. Run command checks on Master or use pr_merged / ci_green / file_exists checks.`,
+        "Command checks run on the Master. Use a Master project or a remote CI check.",
       );
     }
-    if (!cwd || !Fs.existsSync(cwd)) {
+    const { endpointUrl, token } = await this.resolveEndpoint(environmentId);
+    const projects = await this.listRemoteProjects(endpointUrl, token);
+    const project = projects.find((p) => String(p.id) === projectId && p.archivedAt == null);
+    const cwd = project?.workspaceRoot;
+    if (typeof cwd !== "string" || !Path.isAbsolute(cwd)) {
       throw new Error(`Project workspace not found on Master for ${projectId}.`);
     }
-    const shell = process.platform === "win32" ? "cmd.exe" : "/bin/sh";
-    const shellArgs = process.platform === "win32" ? ["/d", "/s", "/c", command] : ["-lc", command];
-    try {
-      const { stdout, stderr } = await execFileAsync(shell, shellArgs, {
-        cwd: Path.resolve(cwd),
-        timeout: timeoutMs,
-        maxBuffer: 1024 * 1024,
-        windowsHide: true,
-      });
-      return { exitCode: 0, stdout, stderr };
-    } catch (err) {
-      const e = err as { code?: number | string; stdout?: string; stderr?: string; message?: string };
-      return {
-        exitCode: typeof e.code === "number" ? e.code : 1,
-        stdout: typeof e.stdout === "string" ? e.stdout : "",
-        stderr: typeof e.stderr === "string" ? e.stderr : (e.message ?? String(err)),
-      };
-    }
+    return runCommandVerifier(config, Path.resolve(cwd));
   }
 
   async executeEffect(
     effect: EffectPayload,
     t3CommandId: string,
+    workerModel?: ModelSelection | null,
   ): Promise<{ readonly threadId?: ThreadId; readonly detail?: string }> {
     if (effect.environmentId === this.host.masterEnvironmentId && this.host.executeMasterEffect) {
-      return this.host.executeMasterEffect(effect, t3CommandId);
+      return this.host.executeMasterEffect(effect, t3CommandId, workerModel);
     }
 
     const { endpointUrl, token } = await this.resolveEndpoint(effect.environmentId);
 
     switch (effect.kind) {
       case "answer_request": {
-        let answers: Record<string, string> | undefined;
-        let isUserInput = false;
-        const providedAnswers: Record<string, string> = {};
-        if (effect.answers && typeof effect.answers === "object") {
-          for (const [k, v] of Object.entries(effect.answers)) {
-            if (typeof v === "string") {
-              providedAnswers[k] = v;
-            } else if (v !== undefined && v !== null) {
-              providedAnswers[k] = JSON.stringify(v);
-            }
-          }
-        }
-        const hasProvidedAnswers = Object.keys(providedAnswers).length > 0;
-
-        if (effect.text !== undefined || hasProvidedAnswers) {
-          try {
-            const bounded = await this.fetchJson<{ readonly projection?: Record<string, unknown> }>(
-              endpointUrl,
-              `/api/orchestration/threads/${encodeURIComponent(effect.threadId)}/bounded`,
-              token,
-              {
-                headers: {
-                  [ORCHESTRATION_PROTOCOL_HEADER]: ORCHESTRATION_PROTOCOL_VERSION_TEXT,
-                },
+        const response = await resolveRequestResponse(effect, async () => {
+          const bounded = await this.fetchJson<{ readonly projection?: Record<string, unknown> }>(
+            endpointUrl,
+            `/api/orchestration/threads/${encodeURIComponent(effect.threadId)}/bounded`,
+            token,
+            {
+              headers: {
+                [ORCHESTRATION_PROTOCOL_HEADER]: ORCHESTRATION_PROTOCOL_VERSION_TEXT,
               },
-            );
-            const items = collectTurnItems(bounded.projection);
-            const inputItem = items.find(
-              (item) =>
-                item.type === "user_input_request" &&
-                String(item.requestId ?? "") === effect.requestId,
-            );
-            if (inputItem && Array.isArray(inputItem.questions)) {
-              isUserInput = true;
-              answers = {};
-              for (const q of inputItem.questions as Array<Record<string, unknown>>) {
-                if (typeof q.id === "string" && q.id.length > 0) {
-                  if (Object.prototype.hasOwnProperty.call(providedAnswers, q.id)) {
-                    answers[q.id] = providedAnswers[q.id]!;
-                  } else if (effect.text !== undefined) {
-                    answers[q.id] = effect.text;
-                  }
-                }
-              }
-              for (const [k, v] of Object.entries(providedAnswers)) {
-                if (!Object.prototype.hasOwnProperty.call(answers, k)) {
-                  answers[k] = v;
-                }
-              }
-            } else if (hasProvidedAnswers) {
-              isUserInput = true;
-              answers = providedAnswers;
-            }
-          } catch {
-            if (hasProvidedAnswers) {
-              isUserInput = true;
-              answers = providedAnswers;
-            }
-          }
-        }
-        const mappedDecision =
-          effect.decision === "approve"
-            ? "accept"
-            : effect.decision === "reject"
-              ? "decline"
-              : undefined;
-        await this.callWorkerWsRpc(endpointUrl, token, ORCHESTRATION_V2_WS_METHODS.dispatchCommand, {
-          type: "runtime-request.respond",
-          commandId: t3CommandId,
-          threadId: effect.threadId,
-          requestId: effect.requestId,
-          ...(mappedDecision ? { decision: mappedDecision } : {}),
-          ...(effect.text !== undefined && !isUserInput ? { feedback: effect.text } : {}),
-          ...(answers ? { answers } : {}),
+            },
+          );
+          return bounded.projection;
         });
+        await this.callWorkerWsRpc(
+          endpointUrl,
+          token,
+          ORCHESTRATION_V2_WS_METHODS.dispatchCommand,
+          {
+            type: "runtime-request.respond",
+            commandId: t3CommandId,
+            threadId: effect.threadId,
+            requestId: effect.requestId,
+            ...response,
+          },
+        );
+        return { threadId: effect.threadId };
+      }
+
+      case "settle_thread": {
+        await this.callWorkerWsRpc(
+          endpointUrl,
+          token,
+          ORCHESTRATION_V2_WS_METHODS.dispatchCommand,
+          {
+            type: "thread.settle",
+            commandId: t3CommandId,
+            threadId: effect.threadId,
+            expectedLatestRunId: effect.expectedLatestRunId,
+          },
+        );
         return { threadId: effect.threadId };
       }
 
@@ -1291,86 +1396,43 @@ export class T3GatewayLive implements T3Gateway {
         } catch {
           // default to start_immediately
         }
-        await this.callWorkerWsRpc(endpointUrl, token, ORCHESTRATION_V2_WS_METHODS.dispatchCommand, {
-          type: "message.dispatch",
-          createdBy: "user",
-          creationSource: "server",
-          commandId: t3CommandId,
-          threadId: effect.threadId,
-          messageId: `msg_${t3CommandId}`,
-          text: effect.message,
-          attachments: [],
-          deliveryIntent: "auto",
-          dispatchMode: hasActiveRun ? { type: "queue_after_active" } : { type: "start_immediately" },
-        });
+        await this.callWorkerWsRpc(
+          endpointUrl,
+          token,
+          ORCHESTRATION_V2_WS_METHODS.dispatchCommand,
+          {
+            type: "message.dispatch",
+            createdBy: "user",
+            creationSource: "server",
+            commandId: t3CommandId,
+            threadId: effect.threadId,
+            messageId: `msg_${t3CommandId}`,
+            text: effect.message,
+            attachments: [],
+            deliveryIntent: "auto",
+            dispatchMode: hasActiveRun
+              ? { type: "queue_after_active" }
+              : { type: "start_immediately" },
+          },
+        );
         return { threadId: effect.threadId };
       }
 
       case "launch_thread": {
         const projects = await this.listRemoteProjects(endpointUrl, token);
         const project = projects.find((p) => String(p.id) === effect.projectId);
-        let modelSelection = (
-          effect.provider || effect.model
-            ? null
-            : (project?.defaultModelSelection as
-                | { readonly instanceId: string; readonly model: string }
-                | null
-                | undefined)
+        if (!project) throw new Error("The worker Project no longer exists.");
+        const config = await this.callWorkerWsRpc<unknown>(
+          endpointUrl,
+          token,
+          WS_METHODS.serverGetConfig,
+          {},
         );
-
-        if (!modelSelection) {
-          const cfg = await this.callWorkerWsRpc<{
-            readonly providers?: ReadonlyArray<{
-              readonly instanceId?: string;
-              readonly driver?: string;
-              readonly provider?: string;
-              readonly enabled?: boolean;
-              readonly status?: string;
-              readonly models?: ReadonlyArray<{ readonly slug?: string }>;
-            }>;
-          }>(endpointUrl, token, WS_METHODS.serverGetConfig, {});
-          const providers = cfg?.providers ?? [];
-          const normalizedPref = effect.provider === "claude" ? "claudeAgent" : effect.provider;
-          const matchesPref = (p: (typeof providers)[number]) =>
-            Boolean(
-              normalizedPref &&
-                (p.instanceId === normalizedPref ||
-                  p.driver === normalizedPref ||
-                  p.provider === normalizedPref),
-            );
-          const picked =
-            (normalizedPref
-              ? providers.find(
-                  (p) =>
-                    matchesPref(p) &&
-                    p.enabled !== false &&
-                    p.status === "ready" &&
-                    (p.models?.length ?? 0) > 0,
-                )
-              : undefined) ??
-            providers.find(
-              (p) => p.enabled !== false && p.status === "ready" && (p.models?.length ?? 0) > 0,
-            ) ??
-            (normalizedPref
-              ? providers.find(
-                  (p) => matchesPref(p) && p.enabled !== false && (p.models?.length ?? 0) > 0,
-                )
-              : undefined) ??
-            providers.find((p) => p.enabled !== false && (p.models?.length ?? 0) > 0) ??
-            providers[0];
-          const matchedModel = effect.model
-            ? picked?.models?.find((m) => m.slug === effect.model)?.slug
-            : undefined;
-          modelSelection = {
-            instanceId:
-              picked?.instanceId ??
-              picked?.driver ??
-              picked?.provider ??
-              normalizedPref ??
-              "claudeAgent",
-            model: matchedModel ?? picked?.models?.[0]?.slug ?? effect.model ?? "claude-sonnet-4-6",
-          };
-        }
+        const modelSelection = resolveWorkerModel({
+          launch: effect,
+          workerModel,
+          ...readRemoteWorkerConfig(config, project),
+        });
 
         const workspaceStrategy =
           effect.useWorktree === false
@@ -1388,7 +1450,8 @@ export class T3GatewayLive implements T3Gateway {
             commandId: t3CommandId,
             creationSource: "server",
             projectId: effect.projectId,
-            title: (effect.title?.trim() || effect.prompt.slice(0, 72).trim() || "Echo thread"),
+            ...(effect.group ? { group: effect.group } : {}),
+            title: effect.title?.trim() || effect.prompt.slice(0, 72).trim() || "Echo thread",
             modelSelection,
             runtimeMode: effect.runtimeMode ?? "auto-accept-edits",
             interactionMode: "default",
@@ -1455,7 +1518,9 @@ export class T3GatewayLive implements T3Gateway {
         const project = projects.find((p) => String(p.id) === effect.projectId);
         const repository = this.resolveRepositoryFromProject(project);
         if (!repository) {
-          throw new Error(`Repository identity unavailable on worker for project ${effect.projectId}`);
+          throw new Error(
+            `Repository identity unavailable on worker for project ${effect.projectId}`,
+          );
         }
         const expectedHeadSha =
           effect.expectedHeadSha ||
@@ -1538,7 +1603,7 @@ export class T3GatewayLive implements T3Gateway {
     readonly effort?: string;
     readonly prompt: string;
     readonly notification?: import("./T3Gateway.ts").OrchestratorWakeNotification;
-  }): Promise<{ readonly threadId: ThreadId; readonly runId: RunId }> {
+  }): Promise<{ readonly threadId: ThreadId; readonly runId: RunId | null }> {
     if (!this.host.sendMasterOrchestratorMessage) {
       throw new Error(
         "Master host does not implement sendMasterOrchestratorMessage; cannot dispatch orchestrator turn.",
@@ -1547,7 +1612,7 @@ export class T3GatewayLive implements T3Gateway {
     const res = await this.host.sendMasterOrchestratorMessage({
       threadId: input.orchestratorThreadId,
       workspacePath: input.workspacePath,
-      title: input.title ?? "Echo Orchestrator",
+      title: input.title ?? ROOT_ORCHESTRATOR_TITLE,
       provider: input.provider,
       model: input.model,
       ...(input.effort === undefined ? {} : { effort: input.effort }),
@@ -1556,7 +1621,7 @@ export class T3GatewayLive implements T3Gateway {
     });
     return {
       threadId: res.threadId,
-      runId: (res.runId ?? `run_${Crypto.randomUUID()}`) as RunId,
+      runId: res.runId ?? null,
     };
   }
 
@@ -1593,12 +1658,15 @@ export class T3GatewayLive implements T3Gateway {
         .slice(0, 5)
         .map((f) => `${f.path} (+${f.additions}/-${f.deletions})`)
         .join(", ");
-      const more = digest.changedFiles.length > 5 ? ` (+${digest.changedFiles.length - 5} more)` : "";
+      const more =
+        digest.changedFiles.length > 5 ? ` (+${digest.changedFiles.length - 5} more)` : "";
       parts.push(`Changed files: ${summary}${more}.`);
     }
 
     if (digest.pullRequests.length > 0) {
-      const prs = digest.pullRequests.map((p) => `#${p.number} (${p.state}): ${p.title}`).join("; ");
+      const prs = digest.pullRequests
+        .map((p) => `#${p.number} (${p.state}): ${p.title}`)
+        .join("; ");
       parts.push(`Linked PRs: ${prs}.`);
     }
 

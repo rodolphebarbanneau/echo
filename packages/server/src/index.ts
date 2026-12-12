@@ -1,5 +1,6 @@
+export { nowIso } from "./time.ts";
 export { ChangeFeed } from "./api/ChangeFeed.ts";
-export { EchoEngine, type EchoEngineOptions, type EchoMetrics } from "./api/EchoEngine.ts";
+export { OrchestrationEngine, type OrchestrationEngineOptions, type OrchestrationMetrics } from "./api/OrchestrationEngine.ts";
 export { ActionFactory } from "./engine/ActionFactory.ts";
 export { evaluateActionGate, type GateDecision, type GateFacts } from "./engine/ActionGate.ts";
 export { Budgets, type BudgetCheckResult } from "./engine/Budgets.ts";
@@ -18,13 +19,14 @@ export {
   computeWakeContextFingerprint,
   wrapUntrustedWorkerOutput,
 } from "./engine/WakePacket.ts";
-export { buildHomeOrchestratorBrief, buildProjectOrchestratorBrief } from "./engine/prompts.ts";
+export { buildRootOrchestratorBrief, buildSpaceOrchestratorBrief } from "./engine/prompts.ts";
 export { EvidenceResolver, enforceEvidenceByteCap } from "./evidence/EvidenceResolver.ts";
 export {
   DEFAULT_DEVICE_WORKER_SCOPES,
   FleetEnrolment,
   devicePairingLabel,
   legacyDevicePairingLabel,
+  narrowDeviceScopes,
 } from "./fleet/FleetEnrolment.ts";
 export { FleetMirror, type FleetMirrorListener } from "./fleet/FleetMirror.ts";
 export type {
@@ -37,13 +39,14 @@ export type {
   OrchestratorWakeNotification,
   T3Gateway,
 } from "./fleet/T3Gateway.ts";
-export { T3GatewayLive } from "./fleet/T3GatewayLive.ts";
+export { extractPendingRequestDetail, resolveRequestResponse, T3GatewayLive } from "./fleet/T3GatewayLive.ts";
+export { resolveWorkerModel } from "./fleet/workerModel.ts";
 export type { EchoAuthenticatedUser, EchoHost } from "./host/EchoHost.ts";
 export {
-  EchoMcpServer,
+  OrchestrationMcpServer,
   type McpJsonRpcRequest,
   type McpJsonRpcResponse,
-} from "./mcp/EchoMcpServer.ts";
+} from "./mcp/OrchestrationMcpServer.ts";
 export {
   MAX_MCP_RESULT_BYTES,
   cutUtf16Safe,
@@ -54,16 +57,15 @@ export {
   truncateStringToUtf8Bytes,
   utf8ByteLength,
 } from "./mcp/mcpResponseBudget.ts";
-export { EchoDatabase, EchoDatabaseVersionError } from "./persistence/EchoDatabase.ts";
+export { OrchestrationDatabase, OrchestrationDatabaseVersionError } from "./persistence/OrchestrationDatabase.ts";
 export {
   BUILTIN_WIDGET_SLUGS,
-  EchoStore,
+  OrchestrationStore,
   canonicalJson,
   isBuiltinWidgetSlug,
   newId,
-  nowIso,
   sha256Hex,
-} from "./persistence/EchoStore.ts";
+} from "./persistence/OrchestrationStore.ts";
 export { ECHO_MIGRATIONS, LATEST_SCHEMA_VERSION, type EchoMigration } from "./persistence/migrations.ts";
 export {
   CheckVerifier,

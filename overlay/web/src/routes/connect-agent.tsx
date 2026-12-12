@@ -5,7 +5,7 @@ import { Button } from "../echo/t3";
 
 function EchoConnectAgentDisabledRoute() {
   return (
-    <div className="flex h-dvh items-center justify-center overflow-y-auto bg-background px-4 py-10 text-foreground sm:px-6">
+    <div className="flex h-dvh items-center justify-center overflow-y-auto scrollbar-gutter-both bg-background px-4 py-10 text-foreground sm:px-6">
       <section className="w-full max-w-lg rounded-2xl border border-border bg-card p-6 shadow-sm">
         <div className="flex items-center gap-2.5">
           <EchoMark size={22} />

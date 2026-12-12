@@ -3,6 +3,7 @@ import {
   ECHO_SPEC_SHORTCUT_ITEMS,
   dispatchEchoKey,
   isEditableOrModalActive,
+  shouldIgnoreEchoKey,
   type EchoKeyHandlers,
 } from "./echoKeys";
 
@@ -22,6 +23,8 @@ function makeKeyEvent(
     readonly shiftKey?: boolean;
     readonly defaultPrevented?: boolean;
     readonly isComposing?: boolean;
+    readonly repeat?: boolean;
+    readonly keyCode?: number;
     readonly target?: MockTarget | null;
   } = {},
 ): KeyboardEvent {
@@ -33,19 +36,22 @@ function makeKeyEvent(
     shiftKey: overrides.shiftKey ?? false,
     defaultPrevented: overrides.defaultPrevented ?? false,
     isComposing: overrides.isComposing ?? false,
+    repeat: overrides.repeat ?? false,
+    keyCode: overrides.keyCode ?? 0,
     target: overrides.target ?? { tagName: "BODY", closest: () => null },
   } as unknown as KeyboardEvent;
 }
 
 describe("echoKeys (Spec 5.5)", () => {
   it("dispatches all Spec 5.5 triage and navigation shortcuts on /echo/* routes", () => {
-    const handlers: Required<Omit<EchoKeyHandlers, "onToggleEvidence" | "onFocusSearch">> = {
+    const handlers: Required<Omit<EchoKeyHandlers, "onToggleEvidence">> = {
       onNextAction: vi.fn(),
       onPrevAction: vi.fn(),
       onPickOption: vi.fn(),
       onConfirmRecommended: vi.fn(),
       onFocusReply: vi.fn(),
       onToggleAskFirst: vi.fn(),
+      onExplainAction: vi.fn(),
       onSnooze: vi.fn(),
       onOpenThread: vi.fn(),
       onOpenBoard: vi.fn(),
@@ -79,6 +85,9 @@ describe("echoKeys (Spec 5.5)", () => {
 
     expect(dispatchEchoKey(makeKeyEvent("a"), route, handlers)).toBe(true);
     expect(handlers.onToggleAskFirst).toHaveBeenCalledTimes(1);
+
+    expect(dispatchEchoKey(makeKeyEvent("X"), route, handlers)).toBe(true);
+    expect(handlers.onExplainAction).toHaveBeenCalledTimes(1);
 
     // E is primary snooze shortcut per Spec 5.5; S stays as secondary alias
     expect(dispatchEchoKey(makeKeyEvent("e"), route, handlers)).toBe(true);
@@ -114,9 +123,12 @@ describe("echoKeys (Spec 5.5)", () => {
       { tagName: "TEXTAREA", closest: () => null },
       { tagName: "SELECT", closest: () => null },
       { tagName: "DIV", isContentEditable: true, closest: () => null },
+      { tagName: "DIV", closest: (sel) => (sel.includes('[role="textbox"]') ? {} : null) },
+      { tagName: "DIV", closest: (sel) => (sel.includes('[role="alertdialog"]') ? {} : null) },
       { tagName: "DIV", getAttribute: (name) => (name === "contenteditable" ? "true" : null), closest: () => null },
       { tagName: "DIV", closest: (sel) => (sel.includes('[role="dialog"]') ? {} : null) },
       { tagName: "DIV", closest: (sel) => (sel.includes('[data-slot="sheet-popup"]') ? {} : null) },
+      { tagName: "DIV", closest: (sel) => (sel.includes('[data-slot="combobox-popup"]') ? {} : null) },
       { tagName: "DIV", closest: (sel) => (sel.includes("[cmdk-root]") ? {} : null) },
     ];
 
@@ -125,6 +137,19 @@ describe("echoKeys (Spec 5.5)", () => {
       expect(dispatchEchoKey(makeKeyEvent("c", { target }), "/echo", handlers)).toBe(false);
     }
     expect(onToggleOrchestrator).not.toHaveBeenCalled();
+  });
+
+  it("allows held navigation keys but never confirms another action from a held or IME key", () => {
+    const handlers = { onConfirmRecommended: vi.fn(), onPickOption: vi.fn(), onNextAction: vi.fn() };
+    const route = "/echo/actions/a1";
+    for (const key of ["Enter", "1"]) {
+      expect(dispatchEchoKey(makeKeyEvent(key, { repeat: true }), route, handlers)).toBe(false);
+      expect(dispatchEchoKey(makeKeyEvent(key, { keyCode: 229 }), route, handlers)).toBe(false);
+    }
+    expect(handlers.onConfirmRecommended).not.toHaveBeenCalled();
+    expect(handlers.onPickOption).not.toHaveBeenCalled();
+    expect(dispatchEchoKey(makeKeyEvent("j", { repeat: true }), route, handlers)).toBe(true);
+    expect(shouldIgnoreEchoKey(makeKeyEvent("ArrowDown", { repeat: true }))).toBe(false);
   });
 
   it("does not fire Enter when focus is on an interactive button or link", () => {
@@ -154,6 +179,7 @@ describe("echoKeys (Spec 5.5)", () => {
 
     // Native T3 Code thread & settings routes are untouched
     expect(dispatchEchoKey(makeKeyEvent("c"), "/env_1/thr_1", handlers)).toBe(false);
+    expect(dispatchEchoKey(makeKeyEvent("c"), "/echo-worker/thr_1", handlers)).toBe(false);
     expect(dispatchEchoKey(makeKeyEvent("b"), "/settings/general", handlers)).toBe(false);
     expect(dispatchEchoKey(makeKeyEvent("/"), "/draft/draft_1", handlers)).toBe(false);
 

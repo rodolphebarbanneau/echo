@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off -- real T3 ServerSettings + EchoHostLive integration test.
+// oxlint-disable effecttsgo/node-builtin-import -- real T3 ServerSettings + EchoHostLive integration test.
 import * as Fs from "node:fs";
 import * as Os from "node:os";
 import * as Path from "node:path";
@@ -15,7 +15,7 @@ import {
   type ThreadId,
 } from "@t3tools/contracts";
 import type { WidgetSlug } from "@echo/contracts";
-import { EchoEngine } from "@echo/server";
+import { OrchestrationEngine } from "@echo/server";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -295,7 +295,15 @@ describe("EchoHostLive security & bridge helpers", () => {
 
     const projectsById = new Map<string, { id: T3ProjectId; title: string; workspaceRoot: string; deletedAt: null }>();
     const projectsByRoot = new Map<string, T3ProjectId>();
-    const threadsById = new Map<string, { id: T3ThreadId; projectId: T3ProjectId; deletedAt: null; runtimeMode: string }>();
+    const threadsById = new Map<string, {
+      id: T3ThreadId;
+      projectId: T3ProjectId;
+      title: string;
+      deletedAt: null;
+      runtimeMode: string;
+      archived?: boolean;
+    }>();
+    const renamedThreads: T3ThreadId[] = [];
 
     // Pre-seed a normal user repository project (must NEVER receive Echo MCP tools — I7)
     const userRepoProjectId = T3ProjectId.make("proj_user_repo");
@@ -319,11 +327,22 @@ describe("EchoHostLive security & bridge helpers", () => {
     threadsById.set(legacyThreadId, {
       id: legacyThreadId,
       projectId: legacyProjectId,
+      title: "Echo Orchestrator - Legacy",
       deletedAt: null,
       runtimeMode: "approval-required",
     });
 
     const mockProjectService = Layer.succeed(ProjectService.ProjectService, {
+      snapshot: Effect.sync(() => ({ projects: [...projectsById.values()] })),
+      update: (input: { projectId: T3ProjectId; workspaceRoot?: string; title: string }) =>
+        Effect.sync(() => {
+          const project = projectsById.get(input.projectId)!;
+          projectsByRoot.delete(project.workspaceRoot);
+          project.workspaceRoot = input.workspaceRoot ?? project.workspaceRoot;
+          project.title = input.title;
+          projectsByRoot.set(project.workspaceRoot, project.id);
+          return project;
+        }),
       getByWorkspaceRoot: (workspaceRoot: string) =>
         Effect.sync(() => {
           const id = projectsByRoot.get(Path.resolve(workspaceRoot));
@@ -355,6 +374,11 @@ describe("EchoHostLive security & bridge helpers", () => {
     } as unknown as ProjectService.ProjectService["Service"]);
 
     const mockProjections = Layer.succeed(ProjectionStoreV2.ProjectionStoreV2, {
+      getShellSnapshot: () => Effect.sync(() => ({
+        threads: [...threadsById.values()].filter((thread) => !thread.archived),
+        archivedThreads: [...threadsById.values()].filter((thread) => thread.archived),
+      })),
+      findThread: (id: T3ThreadId) => Effect.sync(() => threadsById.get(id) ?? null),
       getThreadRecords: (threadId: T3ThreadId) =>
         Effect.sync(() => {
           const found = threadsById.get(threadId);
@@ -377,7 +401,14 @@ describe("EchoHostLive security & bridge helpers", () => {
       } as unknown as ServerEnvironment.ServerEnvironment["Service"]),
       Layer.succeed(EnvironmentAuth.EnvironmentAuth, unusedService()),
       mockProjections,
-      Layer.succeed(Orchestrator.OrchestratorV2, unusedService()),
+      Layer.succeed(Orchestrator.OrchestratorV2, {
+        dispatch: (command: { type: string; threadId: T3ThreadId; title: string }) =>
+          Effect.sync(() => {
+            expect(command.type).toBe("thread.metadata.update");
+            renamedThreads.push(command.threadId);
+            threadsById.get(command.threadId)!.title = command.title;
+          }),
+      } as unknown as Orchestrator.OrchestratorV2["Service"]),
       Layer.succeed(ThreadLaunchService.ThreadLaunchService, unusedService()),
       mockProjectService,
       Layer.succeed(ProviderRegistry.ProviderRegistry, unusedService()),
@@ -417,22 +448,50 @@ describe("EchoHostLive security & bridge helpers", () => {
         expect(config.port).toBe(0);
         expect(host1.masterLoopbackUrl).toBe("http://127.0.0.1:48111");
 
-        const engine1 = new EchoEngine({
+        const engine1 = new OrchestrationEngine({
           host: host1,
           dbPath: Path.join(host1.echoHome, "echo.sqlite"),
           disableBackgroundTimers: true,
         });
         try {
+          // A stopped Master with an existing Project and a rotated thread. The database
+          // step can also have been completed separately by the offline migration.
+          const previous = Path.join(host1.echoHome, "orchestrators", "home");
+          Fs.mkdirSync(previous, { recursive: true });
+          const originalProject = T3ProjectId.make("echo_internal_original");
+          const originalThread = T3ThreadId.make("thr_echo_current");
+          const archivedThread = T3ThreadId.make("thr_echo_rotated");
+          const userThread = T3ThreadId.make("thr_personal");
+          projectsByRoot.set(previous, originalProject);
+          projectsById.set(originalProject, {
+            id: originalProject, title: "Echo Home Orchestrator", workspaceRoot: previous, deletedAt: null,
+          });
+          for (const id of [originalThread, archivedThread, userThread]) {
+            threadsById.set(id, {
+              id, projectId: originalProject, deletedAt: null, archived: id === archivedThread,
+              title: "Echo Home Orchestrator", runtimeMode: "approval-required",
+            });
+          }
+          engine1.store.setRootOrchestratorThreadId("test", originalThread);
+          engine1.store.database.db.exec("INSERT INTO schema_meta VALUES ('root_workspace_pending', '1')");
           yield* Effect.promise(() => engine1.start());
+          expect(projectsByRoot.has(previous)).toBe(false);
+          expect(projectsById.get(originalProject)).toMatchObject({
+            title: "Echo Orchestrator", workspaceRoot: Path.join(host1.echoHome, "orchestrators", "root"),
+          });
+          expect(renamedThreads).toEqual([originalThread, archivedThread]);
+          expect(threadsById.get(originalThread)?.title).toBe("Echo Orchestrator");
+          expect(threadsById.get(archivedThread)?.title).toBe("Echo Orchestrator");
+          expect(threadsById.get(userThread)?.title).toBe("Echo Home Orchestrator");
 
-          const projA = engine1.store.createProject({ actor: "test", name: "Project A", color: "#111" });
-          const projB = engine1.store.createProject({ actor: "test", name: "Project B", color: "#222" });
+          const projA = engine1.store.createSpace({ actor: "test", name: "Project A", color: "#111" });
+          const projB = engine1.store.createSpace({ actor: "test", name: "Project B", color: "#222" });
           // Attach legacy Alpha 3 thread ID to Project B before registering its workspace
-          engine1.store.updateProject("test", projB.id, {
+          engine1.store.updateSpace("test", projB.id, {
             orchestratorThreadId: legacyThreadId as unknown as ThreadId,
           });
 
-          const homeBinding = yield* Effect.promise(() =>
+          const rootBinding = yield* Effect.promise(() =>
             engine1.orchestratorThreads.ensureOrchestratorWorkspace(null),
           );
           const projABinding = yield* Effect.promise(() =>
@@ -447,12 +506,14 @@ describe("EchoHostLive security & bridge helpers", () => {
             }),
           );
 
-          const homeT3Id = projectsByRoot.get(Path.resolve(homeBinding.workspacePath))!;
+          const rootT3Id = projectsByRoot.get(Path.resolve(rootBinding.workspacePath))!;
           const projAT3Id = projectsByRoot.get(Path.resolve(projABinding.workspacePath))!;
           const projBT3Id = projectsByRoot.get(Path.resolve(projBBinding.workspacePath))!;
           const widgetT3Id = projectsByRoot.get(Path.resolve(widgetBinding.workspacePath))!;
 
-          expect(homeT3Id).toBeTruthy();
+          expect(rootT3Id).toBe(originalProject);
+          expect(projectsById.get(widgetT3Id)?.title).toBe("Echo Widget - FIP Radio");
+          expect(projectsById.get(projAT3Id)?.title).toBe("Echo Orchestrator - Project A");
           expect(projAT3Id).toBeTruthy();
           expect(projBT3Id).toBeTruthy();
           expect(widgetT3Id).toBeTruthy();
@@ -460,7 +521,7 @@ describe("EchoHostLive security & bridge helpers", () => {
           // 1. Persisted settings.json on disk MUST redact sensitive Authorization values (never plaintext!)
           const settingsJsonPath = config.settingsPath;
           const rawSettingsText = Fs.readFileSync(settingsJsonPath, "utf8");
-          expect(rawSettingsText).not.toContain(homeBinding.token);
+          expect(rawSettingsText).not.toContain(rootBinding.token);
           expect(rawSettingsText).not.toContain(projABinding.token);
           expect(rawSettingsText).not.toContain(projBBinding.token);
           expect(rawSettingsText).not.toContain(widgetBinding.token);
@@ -506,7 +567,7 @@ describe("EchoHostLive security & bridge helpers", () => {
             }
           };
 
-          assertScopeTools(homeT3Id, homeBinding.token, 48111);
+          assertScopeTools(rootT3Id, rootBinding.token, 48111);
           assertScopeTools(projAT3Id, projABinding.token, 48111);
           assertScopeTools(projBT3Id, projBBinding.token, 48111);
           // Legacy Alpha 3 thread's distinct T3 project ID ALSO received Project B's live MCP config!
@@ -539,13 +600,15 @@ describe("EchoHostLive security & bridge helpers", () => {
           );
           expect(host2.masterLoopbackUrl).toBe("http://127.0.0.1:59123");
 
-          const engine2 = new EchoEngine({
+          const engine2 = new OrchestrationEngine({
             host: host2,
             dbPath: Path.join(host2.echoHome, "echo.sqlite"),
             disableBackgroundTimers: true,
           });
           try {
             yield* Effect.promise(() => engine2.start());
+            expect(renamedThreads).toEqual([originalThread, archivedThread]);
+            expect(engine2.store.getRootOrchestratorThreadId()).toBe(originalThread);
             const projABindingAfterRestart = yield* Effect.promise(() =>
               engine2.orchestratorThreads.ensureOrchestratorWorkspace(projA.id),
             );
@@ -563,7 +626,7 @@ describe("EchoHostLive security & bridge helpers", () => {
                 Authorization: `Bearer ${projABindingAfterRestart.token}`,
               });
             }
-            // Old token from prior boot is rejected by the restarted EchoEngine
+            // Old token from prior boot is rejected by the restarted OrchestrationEngine
             expect(engine2.orchestratorThreads.resolveMcpToken(projABinding.token)).toBeNull();
             expect(engine2.orchestratorThreads.resolveMcpToken(projABindingAfterRestart.token)).not.toBeNull();
           } finally {
@@ -581,7 +644,7 @@ describe("EchoHostLive security & bridge helpers", () => {
     }
   });
 
-  it("dispatches automated orchestrator wakes as native T3 server notifications and human sends as user messages (Issue #2)", async () => {
+  it("preserves Master conversations across read failures and routes automated wakes and human messages", async () => {
     const tmpRoot = Fs.mkdtempSync(Path.join(Os.tmpdir(), "echo-host-wake-notif-"));
     const baseDir = Path.join(tmpRoot, "base");
     Fs.mkdirSync(baseDir, { recursive: true });
@@ -589,6 +652,11 @@ describe("EchoHostLive security & bridge helpers", () => {
     const dispatchedCommands: Array<Record<string, unknown>> = [];
     const projId = T3ProjectId.make("proj_orch_notif");
     const thrId = T3ThreadId.make("thr_orch_notif");
+    const deletedProject = T3ProjectId.make("deleted-project");
+    const deletedThread = T3ThreadId.make("deleted-thread");
+    const missingThread = T3ThreadId.make("missing-thread");
+    const archivedThread = T3ThreadId.make("archived-thread");
+    const unavailableThread = T3ThreadId.make("unavailable-thread");
 
     const mockProjectService = Layer.succeed(ProjectService.ProjectService, {
       getByWorkspaceRoot: () =>
@@ -598,12 +666,12 @@ describe("EchoHostLive security & bridge helpers", () => {
           workspaceRoot: Path.join(tmpRoot, "orch"),
           deletedAt: null,
         }),
-      getById: () =>
+      getById: (id: T3ProjectId, options?: { includeDeleted?: boolean }) =>
         Effect.succeedSome({
-          id: projId,
+          id,
           title: "Echo Orchestrator",
           workspaceRoot: Path.join(tmpRoot, "orch"),
-          deletedAt: null,
+          deletedAt: id === deletedProject && options?.includeDeleted ? "2026-03-16T08:00:00Z" : null,
         }),
       bootstrap: (input: { projectId: T3ProjectId; title: string; workspaceRoot: string }) =>
         Effect.succeed({
@@ -612,16 +680,35 @@ describe("EchoHostLive security & bridge helpers", () => {
         }),
     } as unknown as ProjectService.ProjectService["Service"]);
 
+    const readFailure = { _tag: "TemporarilyUnavailable" } as const;
+    let readUnavailable = true;
+    const threadRecord = (id: T3ThreadId) => ({
+      id,
+      projectId: projId,
+      runtimeMode: "approval-required",
+      deletedAt: id === deletedThread ? "2026-03-16T08:00:00Z" : null,
+    });
     const mockProjections = Layer.succeed(ProjectionStoreV2.ProjectionStoreV2, {
-      getThreadRecords: () =>
-        Effect.succeed({
-          thread: { id: thrId, projectId: projId, deletedAt: null, runtimeMode: "approval-required" },
+      getShellSnapshot: () => Effect.succeed({
+        snapshotSequence: 6, threads: [], archivedThreads: [{ id: archivedThread }],
+      }),
+      findThread: (id: T3ThreadId) =>
+        id === unavailableThread && readUnavailable
+          ? Effect.fail(readFailure)
+          : Effect.succeed(id === missingThread ? null : threadRecord(id)),
+      getThreadRecords: (id: T3ThreadId) => {
+        if (id === unavailableThread && readUnavailable) {
+          return Effect.fail(readFailure);
+        }
+        return Effect.succeed({
+          thread: threadRecord(id),
           runs: [],
           messages: [],
           turnItems: [],
           runtimeRequests: [],
           checkpoints: [],
-        }),
+        });
+      },
     } as unknown as ProjectionStoreV2.ProjectionStoreV2["Service"]);
 
     const mockOrchestrator = Layer.succeed(Orchestrator.OrchestratorV2, {
@@ -642,7 +729,7 @@ describe("EchoHostLive security & bridge helpers", () => {
     } as unknown as Orchestrator.OrchestratorV2["Service"]);
 
     const mockProviderRegistry = Layer.succeed(ProviderRegistry.ProviderRegistry, {
-      listProviders: Effect.succeed([
+      getProviders: Effect.succeed([
         {
           instanceId: "claudeAgent" as ProviderInstanceId,
           driver: "claudeAgent",
@@ -688,6 +775,44 @@ describe("EchoHostLive security & bridge helpers", () => {
     try {
       const program = Effect.gen(function* () {
         const host = yield* makeEchoHostLive;
+        const shell = yield* Effect.promise(() => host.pollMasterShellDelta!(0, {
+          afterSequence: 0, offset: 0, projectIds: [projId, deletedProject],
+          threadIds: [thrId, archivedThread, unavailableThread, deletedThread],
+        }));
+        expect(shell.deletions).toEqual({ projectIds: [deletedProject], threadIds: [deletedThread] });
+
+        yield* Effect.promise(async () => {
+          const workspacePath = Path.join(tmpRoot, "orch");
+          const ensure = (existingThreadId: T3ThreadId) =>
+            host.ensureMasterOrchestratorThread!({
+              workspacePath,
+              title: "Echo Orchestrator",
+              existingThreadId,
+            });
+          await expect(
+            host.registerOrchestratorMcp({
+              workspacePath,
+              existingThreadId: unavailableThread,
+              mcpUrl: "http://127.0.0.1:49123/api/echo/mcp",
+              bearerToken: "test",
+            }),
+          ).rejects.toEqual(readFailure);
+          await expect(ensure(unavailableThread)).rejects.toEqual(readFailure);
+          readUnavailable = false;
+          expect((await ensure(unavailableThread)).threadId).toBe(unavailableThread);
+          expect(dispatchedCommands).toEqual([]);
+
+          for (const id of [deletedThread, missingThread]) {
+            const replacement = await ensure(id);
+            expect(replacement.threadId).not.toBe(id);
+            expect(dispatchedCommands.at(-1)).toMatchObject({
+              type: "thread.create",
+              threadId: replacement.threadId,
+              projectId: projId,
+            });
+          }
+          expect(dispatchedCommands).toHaveLength(2);
+        });
 
         // 1. Automated wake with notification -> createdBy="agent", queue_after_active, NO deliveryIntent, native notification
         yield* Effect.promise(() =>

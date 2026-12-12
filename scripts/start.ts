@@ -39,6 +39,8 @@ function main(): void {
       env: {
         ...Process.env,
         ECHO_HOME: echoHome,
+        // The launcher cwd is a data directory, never a project to index.
+        T3CODE_AUTO_BOOTSTRAP_PROJECT_FROM_CWD: "false",
       },
     },
   );

@@ -3,9 +3,10 @@ import { EffectPayload } from "./effect.ts";
 import { EvidenceBlock } from "./evidence.ts";
 import {
   ActionId,
-  EchoProjectId,
+  SpaceId,
   EnvironmentId,
   GoalCheckId,
+  GoalId,
   IsoDateTime,
   ThreadId,
   TrimmedNonEmptyString,
@@ -44,11 +45,14 @@ export const ActionOption = Schema.Struct({
 });
 export type ActionOption = typeof ActionOption.Type;
 
-export const ActionStepKind = Schema.Literals(["value", "choice", "text", "confirm", "secret"]);
+// Native steps refer to a T3 form that cannot be represented by a scalar answer.
+export const ActionStepKind = Schema.Literals(["value", "choice", "text", "confirm", "secret", "native"]);
 export type ActionStepKind = typeof ActionStepKind.Type;
 
 export const ActionStepChoice = Schema.Struct({
   label: TrimmedNonEmptyString,
+  /** Opaque provider value. Only use the label if the value is absent. */
+  value: Schema.optionalKey(Schema.String),
   hint: Schema.optionalKey(Schema.String),
   recommended: Schema.optionalKey(Schema.Boolean),
 });
@@ -63,11 +67,23 @@ export const ActionStep = Schema.Struct({
   placeholder: Schema.optionalKey(Schema.String),
   draft: Schema.optionalKey(Schema.String),
   choices: Schema.optionalKey(Schema.Array(ActionStepChoice)),
+  /** Choice steps accept a typed alternative by default, just like T3 questions. */
+  allowCustomAnswer: Schema.optionalKey(Schema.Boolean),
   /** For `secret` steps: links to T3 Code's native secret request on the worker; Echo never holds the value (I9). */
   secretRequestId: Schema.optionalKey(Schema.String),
   secretLabel: Schema.optionalKey(Schema.String),
 });
 export type ActionStep = typeof ActionStep.Type;
+
+export function acceptsStepAnswer(step: ActionStep, answer: string): boolean {
+  if (step.kind === "secret" || step.kind === "native") return false;
+  if (step.kind === "confirm") return answer === "yes" || answer === "no";
+  if (step.kind === "choice") {
+    if (step.choices?.some((choice) => (choice.value ?? choice.label) === answer)) return true;
+    if (step.allowCustomAnswer === false) return false;
+  }
+  return answer.trim().length > 0;
+}
 
 export const ActionRecommendation = Schema.Struct({
   optionId: Schema.optionalKey(Schema.String),
@@ -101,9 +117,28 @@ export const ActionAskExchange = Schema.Struct({
 });
 export type ActionAskExchange = typeof ActionAskExchange.Type;
 
+export const ActionProposal = Schema.Union([
+  Schema.Struct({
+    kind: Schema.Literal("check"),
+    checkId: GoalCheckId,
+    expectedDigest: TrimmedNonEmptyString,
+  }),
+  Schema.Struct({
+    kind: Schema.Literal("goal"),
+    goalId: GoalId,
+    operation: Schema.Literals(["pause", "resume", "delete"]),
+    expectedDigest: TrimmedNonEmptyString,
+  }),
+  Schema.Struct({ kind: Schema.Literal("preference"), text: TrimmedNonEmptyString }),
+  Schema.Struct({ kind: Schema.Literals(["ask_before_steering", "ask_before_merging"]) }),
+  Schema.Struct({ kind: Schema.Literal("protect_branch"), branch: TrimmedNonEmptyString }),
+]);
+export type ActionProposal = typeof ActionProposal.Type;
+
 export const Action = Schema.Struct({
+  proposal: Schema.optionalKey(ActionProposal),
   id: ActionId,
-  echoProjectId: Schema.NullOr(EchoProjectId),
+  spaceId: Schema.NullOr(SpaceId),
   checkId: Schema.NullOr(GoalCheckId),
   environmentId: Schema.NullOr(EnvironmentId),
   threadId: Schema.NullOr(ThreadId),

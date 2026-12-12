@@ -1,6 +1,6 @@
 import type {
   ActionId,
-  EchoProjectId,
+  SpaceId,
   EnvironmentId,
   GoalId,
   SafeHttpUrl,
@@ -21,7 +21,7 @@ export interface WidgetNavHelpers {
   openThread(threadRef: ScopedThreadRef): WidgetNavAction;
   openThread(environmentId: EnvironmentId, threadId: ThreadId): WidgetNavAction;
   openAction(actionId: ActionId): WidgetNavAction;
-  openGoal(echoProjectId: EchoProjectId, goalId: GoalId): WidgetNavAction;
+  openGoal(spaceId: SpaceId, goalId: GoalId): WidgetNavAction;
   openUrl(url: string): WidgetNavAction;
   refresh(): WidgetNavAction;
   askOrchestrator(prompt: string): WidgetNavAction;
@@ -50,8 +50,8 @@ export const nav: WidgetNavHelpers = Object.freeze({
   openAction(actionId: ActionId): WidgetNavAction {
     return { kind: "open_action", actionId };
   },
-  openGoal(echoProjectId: EchoProjectId, goalId: GoalId): WidgetNavAction {
-    return { kind: "open_goal", echoProjectId, goalId };
+  openGoal(spaceId: SpaceId, goalId: GoalId): WidgetNavAction {
+    return { kind: "open_goal", spaceId, goalId };
   },
   openUrl(url: string): WidgetNavAction {
     return { kind: "open_url", url: assertSafeHttpUrl(url) };

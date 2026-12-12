@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off -- tests verify real streamed file bytes and SHA-512/SHA-256 digests on disk.
+// oxlint-disable effecttsgo/node-builtin-import -- tests verify real streamed file bytes and SHA-512/SHA-256 digests on disk.
 import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
@@ -192,7 +192,8 @@ function makeEchoUpdatesHarness(options?: {
     on: () => Effect.void,
   } satisfies ElectronUpdater.ElectronUpdater["Service"]);
 
-  const layerPowerMonitor = Layer.mock(ElectronPowerMonitor.ElectronPowerMonitor, {
+  const layerPowerMonitor = Layer.succeed(ElectronPowerMonitor.ElectronPowerMonitor, {
+    ...ElectronPowerMonitor.make,
     onSimpleEvent: (eventName, listener) =>
       Effect.acquireRelease(
         Effect.sync(() => {
@@ -224,7 +225,12 @@ function makeEchoUpdatesHarness(options?: {
     syncAllAppearance: () => Effect.void,
   } satisfies ElectronWindow.ElectronWindow["Service"]);
 
-  const layerSshEnvironment = Layer.mock(DesktopSshEnvironment.DesktopSshEnvironment, {
+  const layerSshEnvironment = Layer.succeed(DesktopSshEnvironment.DesktopSshEnvironment, {
+    discoverHosts: () => Effect.succeed([]),
+    resolveHost: () => Effect.die("unexpected SSH resolution"),
+    ensureEnvironment: () => Effect.die("unexpected SSH connection"),
+    finishTunnelClaim: () => Effect.die("unexpected SSH claim"),
+    disconnectEnvironment: () => Effect.die("unexpected SSH disconnect"),
     closeAllTunnels: Effect.void,
   });
 
@@ -418,6 +424,8 @@ describe("EchoGitHubUpdates helpers", () => {
     const selected = EchoGitHubUpdates.selectNewestEchoRelease(
       [
         { tag_name: "v0.1.0-alpha.10", draft: true },
+        { tag_name: "v0.2.0-preview.20261211.1", prerelease: true },
+        { tag_name: "v0.2.0-pr.42", prerelease: false },
         { tag_name: "v0.1.0-alpha.2", draft: false },
         { tag_name: "v0.1.0-alpha.5", draft: false, body: "- fix: alpha 5" },
         { tag_name: "v0.1.0-alpha.4", draft: false, body: "- feat: alpha 4" },
@@ -469,9 +477,98 @@ describe("EchoGitHubUpdates helpers", () => {
       "https://github.com/rodolphebarbanneau/echo/releases/download/v0.1.0-alpha.5/Echo-0.1.0-alpha.5-arm64.deb",
     );
   });
+
+  it("never substitutes a Linux installer built for another CPU", () => {
+    const release = {
+      ...SAMPLE_RELEASE_ALPHA_5,
+      assets: SAMPLE_RELEASE_ALPHA_5.assets!.filter((asset) => asset.name.includes("arm64")),
+    };
+    for (const isDebPackage of [true, false]) {
+      assert.isNull(EchoGitHubUpdates.pickEchoReleaseAsset(release, {
+        platform: "linux", hostArch: "x64", isDebPackage,
+      }));
+    }
+  });
 });
 
 describe("EchoGitHubUpdates native delegation and unsigned macOS in-app installer", () => {
+  it.effect("honors the reviewed release floor and guards track switches on unsigned macOS", () => {
+    const harness = makeEchoUpdatesHarness({
+      appVersion: "0.2.0-nightly.20261211.1",
+      platform: "darwin",
+      withUnsignedMacMarker: true,
+    });
+    return Effect.scoped(
+      Effect.gen(function* () {
+        const updates = yield* DesktopUpdates.DesktopUpdates;
+        yield* updates.configure;
+        const unreviewed = yield* updates.setChannel("latest");
+        assert.isNull(unreviewed.availableVersion);
+        assert.deepEqual(unreviewed.trackMismatch, { buildChannel: "nightly" });
+
+        const tooOld = yield* updates.setChannel("latest", { minimumVersion: "0.1.0-alpha.6" });
+        assert.isNull(tooOld.availableVersion);
+        const retry = yield* updates.check("remote-update", { allowDowngrade: true });
+        assert.isNull(retry.state.availableVersion);
+
+        const reviewed = yield* updates.setChannel("latest", { minimumVersion: "0.1.0-alpha.5" });
+        assert.equal(reviewed.availableVersion, "0.1.0-alpha.5");
+        const rechecked = yield* updates.check("remote-update", { allowDowngrade: true });
+        assert.equal(rechecked.state.availableVersion, "0.1.0-alpha.5");
+        assert.isTrue((yield* updates.download).completed);
+      }),
+    ).pipe(Effect.provide(Layer.merge(TestClock.layer(), harness.layer)));
+  });
+
+  it.effect("offers the newest release with a matching installer and checksum metadata", () => {
+    const releases = [
+      { ...SAMPLE_RELEASE_ALPHA_5, tag_name: "v0.1.0-alpha.7", assets: [] },
+      {
+        ...SAMPLE_RELEASE_ALPHA_5,
+        tag_name: "v0.1.0-alpha.6",
+        assets: SAMPLE_RELEASE_ALPHA_5.assets!.filter((asset) => asset.name.endsWith(".dmg")),
+      },
+      SAMPLE_RELEASE_ALPHA_5,
+    ];
+    const harness = makeEchoUpdatesHarness({
+      platform: "darwin",
+      withUnsignedMacMarker: true,
+      httpHandler: (request) => Effect.succeed(
+        HttpClientResponse.fromWeb(request, new Response(JSON.stringify(releases))),
+      ),
+    });
+    return Effect.scoped(
+      Effect.gen(function* () {
+        const updates = yield* DesktopUpdates.DesktopUpdates;
+        yield* updates.configure;
+        assert.equal((yield* updates.check("web-ui")).state.availableVersion, "0.1.0-alpha.5");
+        releases.pop();
+        const missing = yield* updates.check("web-ui");
+        assert.isNull(missing.state.availableVersion);
+        assert.isFalse((yield* updates.download).accepted);
+      }),
+    ).pipe(Effect.provide(Layer.merge(TestClock.layer(), harness.layer)));
+  });
+
+  it.effect("refuses a cached DMG replaced with different bytes after verification", () => {
+    const harness = makeEchoUpdatesHarness({ platform: "darwin", withUnsignedMacMarker: true });
+    return Effect.scoped(
+      Effect.gen(function* () {
+        const updates = yield* DesktopUpdates.DesktopUpdates;
+        yield* updates.configure;
+        yield* updates.check("web-ui");
+        assert.isTrue((yield* updates.download).completed);
+        const dmgPath = NodePath.join(harness.baseDir, "updates", "Echo-0.1.0-alpha.5-x64.dmg");
+        NodeFS.writeFileSync(dmgPath, Buffer.alloc(SAMPLE_DMG_BYTES.byteLength));
+        const result = yield* updates.installPrepared("0.1.0-alpha.5");
+        assert.isFalse(result.accepted);
+        assert.isNull(result.state.downloadedVersion);
+        assert.equal(result.state.status, "available");
+        assert.deepEqual(harness.openedLocalPaths, []);
+      }),
+    ).pipe(Effect.provide(Layer.merge(TestClock.layer(), harness.layer)));
+  });
+
   it.effect(
     "delegates 100% natively to upstream electron-updater on Windows NSIS, Linux AppImage/.deb, and signed macOS when app-update.yml is present",
     () =>

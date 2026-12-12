@@ -26,6 +26,7 @@ describe("@echo/contracts schemas & policy helpers", () => {
   it("classifies all 6 effect kinds strictly into steer | publish | land (I6)", () => {
     expect(effectClassOf("launch_thread")).toBe("steer");
     expect(effectClassOf("send_message")).toBe("steer");
+    expect(effectClassOf("settle_thread")).toBe("steer");
     expect(effectClassOf("answer_request")).toBe("steer");
     expect(effectClassOf("publish_branch")).toBe("publish");
     expect(effectClassOf("open_pr")).toBe("publish");
@@ -82,12 +83,12 @@ describe("@echo/contracts schemas & policy helpers", () => {
 
     const decoded = decodeEchoSnapshot({
       revision: 3,
-      homeOrchestratorThreadId: null,
-      projects: [],
+      rootOrchestratorThreadId: null,
+      spaces: [],
       members: [],
       policies: [
         {
-          echoProjectId: "proj_1",
+          spaceId: "proj_1",
           handleSmallThings: true,
           reviewEnabled: true,
           reviewMaxRounds: 3,
@@ -95,6 +96,7 @@ describe("@echo/contracts schemas & policy helpers", () => {
           landingBranches: [],
           protectedBranches: ["main"],
           threadRuntimeMode: "auto-accept-edits",
+          workerModelSelection: { instanceId: "codex", model: "gpt-5.4-mini" },
           machines: [],
           orchestratorProfile: { provider: "codex", model: "gpt-5.4", effort: "medium" },
           budgets: {
@@ -116,6 +118,7 @@ describe("@echo/contracts schemas & policy helpers", () => {
       environments: [],
       devices: [],
       deviceGrants: [],
+      threadAssignments: [],
       managedThreads: [],
       boards: [],
       boardWidgets: [],
@@ -133,9 +136,9 @@ describe("@echo/contracts schemas & policy helpers", () => {
           updatedAt: "2026-01-01T00:00:00.000Z",
         },
         {
-          id: "wdg_builtin_by_project",
+          id: "wdg_builtin_by_space",
           kind: "builtin",
-          slug: "by_project",
+          slug: "by_space",
           origin: "local",
           status: "ok",
           manifest: null,
@@ -163,7 +166,7 @@ describe("@echo/contracts schemas & policy helpers", () => {
     });
     expect(decoded.widgets.map((w) => w.slug)).toEqual([
       "usage_and_limits",
-      "by_project",
+      "by_space",
       "deploy-health",
     ]);
     expect(decoded.policies[0]?.orchestratorProfile.effort).toBe("medium");

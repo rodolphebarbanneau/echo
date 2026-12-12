@@ -1,19 +1,18 @@
-import { selectOpenActions } from "@echo/client-runtime/state/actions";
+import { useOrderedActions } from "../sidebar/useSidebarOutline";
+import { selectActionQueue, type ActionOrigin } from "../actions/actionOrigin";
+import { useActionOrigin, useNavigateAction, useOpenAction } from "../actions/useActionOrigin";
+import { useEffectiveSpaceId } from "../sidebar/useEffectiveSpaceId";
 import { useLocation, useNavigate } from "@tanstack/react-router";
 import { useEffect, useRef } from "react";
 import { create } from "zustand";
 import { useEcho } from "../EchoProvider";
-import { ECHO_SPEC_SHORTCUT_ITEMS, dispatchEchoKey } from "../echoKeys";
-import { orbitPathForDashboardPath } from "../routes/echoRoutes";
-import {
-  extractActionIdFromPath,
-  resolveEffectiveEchoProjectId,
-} from "../sidebar/EchoSidebar.logic";
+import { ECHO_SPEC_SHORTCUT_ITEMS, dispatchEchoKey, shouldIgnoreEchoKey } from "../echoKeys";
+import { orbitPathForDashboardPath, resolveEchoRouteTarget } from "../routes/echoRoutes";
+import { extractActionIdFromPath } from "../sidebar/scope";
 import {
   isFullStageOrchestratorRoute,
   useOrchestratorPanelStore,
 } from "../stores/orchestratorPanelStore";
-import { useSidebarScopeStore } from "../stores/sidebarScopeStore";
 import {
   Button,
   Dialog,
@@ -25,7 +24,6 @@ import {
   DialogPopup,
   DialogTitle,
   Kbd,
-  useT3ThreadShells,
 } from "../t3";
 
 interface ShortcutsDialogState {
@@ -52,12 +50,12 @@ export function openEchoShortcutsDialog(): void {
  * and auto-retries the Echo Master connection when transitioning from `/pair` to `/echo`.
  */
 export function EchoGlobalShortcuts() {
-  const { state, retryConnection } = useEcho();
+  const { state, retryConnection, activeMasterEnvironmentId } = useEcho();
   const location = useLocation();
   const navigate = useNavigate();
-  const t3Threads = useT3ThreadShells();
-
-  const stickyProjectId = useSidebarScopeStore((s) => s.activeProjectId);
+  const openAction = useOpenAction();
+  const goTo = useNavigateAction();
+  const origin = useActionOrigin();
   const requestFocusComposer = useOrchestratorPanelStore((s) => s.requestFocusComposer);
   const shortcutsOpen = useEchoShortcutsDialogStore((s) => s.open);
   const setShortcutsOpen = useEchoShortcutsDialogStore((s) => s.setOpen);
@@ -75,25 +73,24 @@ export function EchoGlobalShortcuts() {
     }
   }, [location.pathname, retryConnection]);
 
-  const activeProjectId = resolveEffectiveEchoProjectId(
-    location.pathname,
-    stickyProjectId,
-    state,
-    t3Threads,
-  );
-  const openActions = selectOpenActions(state, activeProjectId);
+  const activeSpaceId = useEffectiveSpaceId();
+  const route = resolveEchoRouteTarget(location.pathname);
+  const scope: ActionOrigin = {
+    masterId: activeMasterEnvironmentId,
+    spaceId: activeSpaceId,
+    presentation: "standard",
+    returnTo: null,
+    collection:
+      route?.kind === "goal" ? { kind: "goal", goalId: route.goalId } : { kind: "workspace" },
+  };
+  const openActions = useOrderedActions(selectActionQueue(state, scope).actions, scope.spaceId);
   const currentActionId = extractActionIdFromPath(location.pathname);
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
+      if (shouldIgnoreEchoKey(event)) return;
       // Allow `?` to close the shortcuts dialog when it is already open
-      if (
-        shortcutsOpen &&
-        event.key === "?" &&
-        !event.metaKey &&
-        !event.ctrlKey &&
-        !event.altKey
-      ) {
+      if (shortcutsOpen && event.key === "?" && !event.metaKey && !event.ctrlKey && !event.altKey) {
         event.preventDefault();
         event.stopImmediatePropagation();
         setShortcutsOpen(false);
@@ -101,27 +98,8 @@ export function EchoGlobalShortcuts() {
       }
 
       const navigateToAdjacentAction = (direction: 1 | -1) => {
-        if (openActions.length === 0) return;
-        if (!currentActionId) {
-          const target = direction === 1 ? openActions[0] : openActions[openActions.length - 1];
-          if (target) {
-            void navigate({ to: "/echo/actions/$actionId", params: { actionId: target.id } });
-          }
-          return;
-        }
-        const idx = openActions.findIndex((a) => a.id === currentActionId);
-        if (idx < 0) {
-          const target = openActions[0];
-          if (target) {
-            void navigate({ to: "/echo/actions/$actionId", params: { actionId: target.id } });
-          }
-          return;
-        }
-        const nextIdx = idx + direction;
-        const target = openActions[nextIdx];
-        if (target) {
-          void navigate({ to: "/echo/actions/$actionId", params: { actionId: target.id } });
-        }
+        const target = direction === 1 ? openActions[0] : openActions[openActions.length - 1];
+        if (target) openAction(target.id, scope);
       };
 
       // On `/echo/orbit*`, OrbitView owns all Overview shortcuts (`V`, `W`, `F`, `C`, `J/K`, arrows, Esc),
@@ -137,36 +115,40 @@ export function EchoGlobalShortcuts() {
               onToggleHelp: () => toggleShortcutsOpen(),
             }
           : {
-              onNextAction: () => navigateToAdjacentAction(1),
-              onPrevAction: () => navigateToAdjacentAction(-1),
+              onNextAction: currentActionId ? undefined : () => navigateToAdjacentAction(1),
+              onPrevAction: currentActionId ? undefined : () => navigateToAdjacentAction(-1),
               onOpenBoard: () => {
-                if (activeProjectId) {
+                if (activeSpaceId) {
                   void navigate({
-                    to: "/echo/projects/$projectId",
-                    params: { projectId: activeProjectId },
+                    to: "/echo/spaces/$spaceId",
+                    params: { spaceId: activeSpaceId },
                   });
                 } else {
                   void navigate({ to: "/echo" });
                 }
               },
               onToggleOrbit: () => {
+                if (currentActionId && origin) {
+                  goTo(currentActionId, { ...origin, presentation: "orbit" });
+                  return;
+                }
                 const dest = orbitPathForDashboardPath(location.pathname);
-                void navigate({ to: dest as "/echo/orbit" });
+                void navigate({ href: dest });
               },
               onToggleOrchestrator: () => {
                 if (isFullStageOrchestratorRoute(location.pathname)) {
-                  if (activeProjectId) {
+                  if (activeSpaceId) {
                     void navigate({
-                      to: "/echo/projects/$projectId",
-                      params: { projectId: activeProjectId },
+                      to: "/echo/spaces/$spaceId",
+                      params: { spaceId: activeSpaceId },
                     });
                   } else {
                     void navigate({ to: "/echo" });
                   }
-                } else if (activeProjectId) {
+                } else if (activeSpaceId) {
                   void navigate({
-                    to: "/echo/projects/$projectId/orchestrator",
-                    params: { projectId: activeProjectId },
+                    to: "/echo/spaces/$spaceId/orchestrator",
+                    params: { spaceId: activeSpaceId },
                   });
                 } else {
                   void navigate({ to: "/echo/orchestrator" });
@@ -174,7 +156,7 @@ export function EchoGlobalShortcuts() {
               },
               onFocusOrchestrator: () => {
                 const boardEditable = document.querySelector<HTMLElement>(
-                  '[data-board-orchestrator-composer] [contenteditable="true"]',
+                  '[data-board-orchestrator-composer] [contenteditable="true"], [data-board-orchestrator-composer] textarea',
                 );
                 if (boardEditable) {
                   boardEditable.focus();
@@ -188,10 +170,10 @@ export function EchoGlobalShortcuts() {
                   return;
                 }
                 if (!isFullStageOrchestratorRoute(location.pathname)) {
-                  if (activeProjectId) {
+                  if (activeSpaceId) {
                     void navigate({
-                      to: "/echo/projects/$projectId/orchestrator",
-                      params: { projectId: activeProjectId },
+                      to: "/echo/spaces/$spaceId/orchestrator",
+                      params: { spaceId: activeSpaceId },
                     });
                   } else {
                     void navigate({ to: "/echo/orchestrator" });
@@ -216,9 +198,13 @@ export function EchoGlobalShortcuts() {
     setShortcutsOpen,
     toggleShortcutsOpen,
     location.pathname,
-    activeProjectId,
+    activeSpaceId,
     openActions,
     currentActionId,
+    scope,
+    origin,
+    openAction,
+    goTo,
     navigate,
     requestFocusComposer,
   ]);
@@ -269,7 +255,13 @@ export function EchoGlobalShortcuts() {
         </DialogPanel>
 
         <DialogFooter>
-          <DialogClose render={<Button type="button" variant="outline">Done</Button>} />
+          <DialogClose
+            render={
+              <Button type="button" variant="outline">
+                Done
+              </Button>
+            }
+          />
         </DialogFooter>
       </DialogPopup>
     </Dialog>

@@ -1,5 +1,6 @@
 import {
   AuthAccessWriteScope,
+  ProjectIconOverride,
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
   AuthSettingsWriteScope,
@@ -12,16 +13,11 @@ import * as Schema from "effect/Schema";
 import { Action, ActionResolution } from "./action.ts";
 import { Board, BoardWidget, WidgetSize } from "./board.ts";
 import { ActivityEntry, EffectRecord, WakeRecord } from "./effect.ts";
-import {
-  Device,
-  DeviceGrant,
-  EnrolmentCredential,
-  FleetEnvironment,
-  FleetEvent,
-} from "./fleet.ts";
+import { Device, DeviceGrant, EnrolmentCredential, FleetEnvironment, FleetEvent } from "./fleet.ts";
 import {
   CheckDecider,
   Goal,
+  CommandVerifierConfig,
   GoalCheck,
   GoalCloseMode,
   ThreadLink,
@@ -36,7 +32,7 @@ import {
   ClientMutationId,
   DeviceId,
   EchoCapability,
-  EchoProjectId,
+  SpaceId,
   EnvironmentId,
   GoalCheckId,
   GoalId,
@@ -50,9 +46,10 @@ import {
   WidgetId,
   WidgetSlug,
 } from "./ids.ts";
-import { LearnedRule, OrchestratorProfile, ProjectPolicy, ProjectPolicyPatch } from "./policy.ts";
-import { EchoProject, ManagedThread, ProjectMember } from "./project.ts";
+import { LearnedRule, OrchestratorProfile, SpacePolicy, SpacePolicyPatch } from "./policy.ts";
+import { Space, ManagedThread, SpaceProject, ThreadAssignment } from "./space.ts";
 import {
+  WidgetAppearance,
   WidgetApproval,
   WidgetCheckResult,
   WidgetHistoryEntry,
@@ -60,7 +57,10 @@ import {
   WidgetSnapshot,
 } from "./widget.ts";
 
-export class EchoRpcError extends Schema.TaggedError<EchoRpcError>()("EchoRpcError", {
+export class EchoRpcError extends Schema.TaggedError<
+  EchoRpcError,
+  { readonly brand: unique symbol }
+>()("EchoRpcError", {
   code: Schema.Literals([
     "not_found",
     "invalid_input",
@@ -90,10 +90,10 @@ export type EchoHello = typeof EchoHello.Type;
 
 export const EchoSnapshot = Schema.Struct({
   revision: NonNegativeInt,
-  homeOrchestratorThreadId: Schema.optionalKey(Schema.NullOr(ThreadId)),
-  projects: Schema.Array(EchoProject),
-  members: Schema.Array(ProjectMember),
-  policies: Schema.Array(ProjectPolicy),
+  rootOrchestratorThreadId: Schema.NullOr(ThreadId),
+  spaces: Schema.Array(Space),
+  members: Schema.Array(SpaceProject),
+  policies: Schema.Array(SpacePolicy),
   rules: Schema.Array(LearnedRule),
   goals: Schema.Array(Goal),
   checks: Schema.Array(GoalCheck),
@@ -104,6 +104,7 @@ export const EchoSnapshot = Schema.Struct({
   environments: Schema.Array(FleetEnvironment),
   devices: Schema.Array(Device),
   deviceGrants: Schema.Array(DeviceGrant),
+  threadAssignments: Schema.Array(ThreadAssignment),
   managedThreads: Schema.Array(ManagedThread),
   boards: Schema.Array(Board),
   boardWidgets: Schema.Array(BoardWidget),
@@ -115,16 +116,16 @@ export const EchoSnapshot = Schema.Struct({
 export type EchoSnapshot = typeof EchoSnapshot.Type;
 
 export const EchoDeltaEntity = Schema.Union([
-  Schema.Struct({ kind: Schema.Literal("project"), value: EchoProject }),
-  Schema.Struct({ kind: Schema.Literal("project_deleted"), id: EchoProjectId }),
-  Schema.Struct({ kind: Schema.Literal("member"), value: ProjectMember }),
+  Schema.Struct({ kind: Schema.Literal("space"), value: Space }),
+  Schema.Struct({ kind: Schema.Literal("space_deleted"), id: SpaceId }),
+  Schema.Struct({ kind: Schema.Literal("member"), value: SpaceProject }),
   Schema.Struct({
     kind: Schema.Literal("member_deleted"),
-    echoProjectId: EchoProjectId,
+    spaceId: SpaceId,
     environmentId: EnvironmentId,
-    t3ProjectId: ProjectId,
+    projectId: ProjectId,
   }),
-  Schema.Struct({ kind: Schema.Literal("policy"), value: ProjectPolicy }),
+  Schema.Struct({ kind: Schema.Literal("policy"), value: SpacePolicy }),
   Schema.Struct({ kind: Schema.Literal("rule"), value: LearnedRule }),
   Schema.Struct({ kind: Schema.Literal("rule_deleted"), id: LearnedRuleId }),
   Schema.Struct({ kind: Schema.Literal("goal"), value: Goal }),
@@ -138,7 +139,21 @@ export const EchoDeltaEntity = Schema.Union([
   Schema.Struct({ kind: Schema.Literal("environment"), value: FleetEnvironment }),
   Schema.Struct({ kind: Schema.Literal("device"), value: Device }),
   Schema.Struct({ kind: Schema.Literal("device_grant"), value: DeviceGrant }),
+  Schema.Struct({
+    kind: Schema.Literal("thread_assignments"),
+    values: Schema.Array(ThreadAssignment),
+  }),
+  Schema.Struct({
+    kind: Schema.Literal("thread_assignments_deleted"),
+    environmentId: EnvironmentId,
+    threadIds: Schema.Array(ThreadId),
+  }),
   Schema.Struct({ kind: Schema.Literal("managed_thread"), value: ManagedThread }),
+  Schema.Struct({
+    kind: Schema.Literal("managed_thread_deleted"),
+    environmentId: EnvironmentId,
+    threadId: ThreadId,
+  }),
   Schema.Struct({ kind: Schema.Literal("board"), value: Board }),
   Schema.Struct({ kind: Schema.Literal("board_deleted"), id: BoardId }),
   Schema.Struct({ kind: Schema.Literal("board_widget"), value: BoardWidget }),
@@ -150,7 +165,7 @@ export const EchoDeltaEntity = Schema.Union([
   Schema.Struct({ kind: Schema.Literal("activity"), value: ActivityEntry }),
   Schema.Struct({ kind: Schema.Literal("fleet_event"), value: FleetEvent }),
   Schema.Struct({
-    kind: Schema.Literal("home_orchestrator_thread"),
+    kind: Schema.Literal("root_orchestrator_thread"),
     threadId: Schema.NullOr(ThreadId),
   }),
 ]);
@@ -200,12 +215,16 @@ export const ECHO_RPC_METHODS = {
   linksAcceptSuggestion: "echo.links.acceptSuggestion",
   linksDismissSuggestion: "echo.links.dismissSuggestion",
   linksRemove: "echo.links.remove",
-  projectsCreate: "echo.projects.create",
-  projectsUpdate: "echo.projects.update",
-  projectsDelete: "echo.projects.delete",
-  projectsAddMember: "echo.projects.addMember",
-  projectsRemoveMember: "echo.projects.removeMember",
-  projectsSetThreadManaged: "echo.projects.setThreadManaged",
+  spacesCreate: "echo.spaces.create",
+  spacesUpdate: "echo.spaces.update",
+  spacesSetImage: "echo.spaces.setImage",
+  spacesGetImage: "echo.spaces.getImage",
+  boardsReorder: "echo.boards.reorder",
+  spacesDelete: "echo.spaces.delete",
+  spacesAddMember: "echo.spaces.addMember",
+  spacesRemoveMember: "echo.spaces.removeMember",
+  spacesAssignThread: "echo.spaces.assignThread",
+  spacesSetThreadManaged: "echo.spaces.setThreadManaged",
   policyUpdate: "echo.policy.update",
   rulesCreate: "echo.rules.create",
   rulesToggle: "echo.rules.toggle",
@@ -222,6 +241,7 @@ export const ECHO_RPC_METHODS = {
   widgetsListHistory: "echo.widgets.listHistory",
   widgetsReadFiles: "echo.widgets.readFiles",
   widgetsStartBuild: "echo.widgets.startBuild",
+  widgetsSetAppearance: "echo.widgets.setAppearance",
   widgetsEnsureBuilderThread: "echo.widgets.ensureBuilderThread",
   widgetsCreate: "echo.widgets.create",
   widgetsSaveFiles: "echo.widgets.saveFiles",
@@ -273,12 +293,16 @@ export const ECHO_RPC_REQUIRED_SCOPES: Record<EchoRpcMethod, AuthEnvironmentScop
   [ECHO_RPC_METHODS.linksAcceptSuggestion]: AuthOrchestrationOperateScope,
   [ECHO_RPC_METHODS.linksDismissSuggestion]: AuthOrchestrationOperateScope,
   [ECHO_RPC_METHODS.linksRemove]: AuthOrchestrationOperateScope,
-  [ECHO_RPC_METHODS.projectsCreate]: AuthOrchestrationOperateScope,
-  [ECHO_RPC_METHODS.projectsUpdate]: AuthOrchestrationOperateScope,
-  [ECHO_RPC_METHODS.projectsDelete]: AuthOrchestrationOperateScope,
-  [ECHO_RPC_METHODS.projectsAddMember]: AuthOrchestrationOperateScope,
-  [ECHO_RPC_METHODS.projectsRemoveMember]: AuthOrchestrationOperateScope,
-  [ECHO_RPC_METHODS.projectsSetThreadManaged]: AuthOrchestrationOperateScope,
+  [ECHO_RPC_METHODS.spacesCreate]: AuthOrchestrationOperateScope,
+  [ECHO_RPC_METHODS.spacesUpdate]: AuthOrchestrationOperateScope,
+  [ECHO_RPC_METHODS.spacesSetImage]: AuthOrchestrationOperateScope,
+  [ECHO_RPC_METHODS.spacesGetImage]: AuthOrchestrationReadScope,
+  [ECHO_RPC_METHODS.boardsReorder]: AuthOrchestrationOperateScope,
+  [ECHO_RPC_METHODS.spacesDelete]: AuthOrchestrationOperateScope,
+  [ECHO_RPC_METHODS.spacesAddMember]: AuthOrchestrationOperateScope,
+  [ECHO_RPC_METHODS.spacesRemoveMember]: AuthOrchestrationOperateScope,
+  [ECHO_RPC_METHODS.spacesAssignThread]: AuthOrchestrationOperateScope,
+  [ECHO_RPC_METHODS.spacesSetThreadManaged]: AuthOrchestrationOperateScope,
   [ECHO_RPC_METHODS.policyUpdate]: AuthSettingsWriteScope,
   [ECHO_RPC_METHODS.rulesCreate]: AuthSettingsWriteScope,
   [ECHO_RPC_METHODS.rulesToggle]: AuthSettingsWriteScope,
@@ -295,6 +319,7 @@ export const ECHO_RPC_REQUIRED_SCOPES: Record<EchoRpcMethod, AuthEnvironmentScop
   [ECHO_RPC_METHODS.widgetsListHistory]: AuthOrchestrationReadScope,
   [ECHO_RPC_METHODS.widgetsReadFiles]: AuthOrchestrationReadScope,
   [ECHO_RPC_METHODS.widgetsStartBuild]: AuthOrchestrationOperateScope,
+  [ECHO_RPC_METHODS.widgetsSetAppearance]: AuthOrchestrationOperateScope,
   [ECHO_RPC_METHODS.widgetsEnsureBuilderThread]: AuthOrchestrationOperateScope,
   [ECHO_RPC_METHODS.widgetsCreate]: AuthOrchestrationOperateScope,
   [ECHO_RPC_METHODS.widgetsSaveFiles]: AuthOrchestrationOperateScope,
@@ -312,6 +337,13 @@ export const ECHO_RPC_REQUIRED_SCOPES: Record<EchoRpcMethod, AuthEnvironmentScop
   [ECHO_RPC_METHODS.fleetEnrolDevice]: AuthAccessWriteScope,
   [ECHO_RPC_METHODS.fleetRevokeDevice]: AuthAccessWriteScope,
 };
+
+const WidgetApprovalRequest = Schema.Struct({
+  mutationId: ClientMutationId,
+  widgetId: WidgetId,
+  codeDigest: TrimmedNonEmptyString,
+  manifestDigest: TrimmedNonEmptyString,
+});
 
 export const EchoRpcs = RpcGroup.make(
   Rpc.make(ECHO_RPC_METHODS.hello, {
@@ -383,6 +415,7 @@ export const EchoRpcs = RpcGroup.make(
     success: Schema.Struct({
       answer: Schema.String,
       sideChatThreadId: Schema.NullOr(ThreadId),
+      exchangeId: Schema.optionalKey(Schema.String),
     }),
     error: EchoRpcError,
   }),
@@ -398,7 +431,7 @@ export const EchoRpcs = RpcGroup.make(
   Rpc.make(ECHO_RPC_METHODS.goalsCreate, {
     payload: Schema.Struct({
       mutationId: ClientMutationId,
-      echoProjectId: EchoProjectId,
+      spaceId: SpaceId,
       title: TrimmedNonEmptyString,
       dueAt: Schema.optionalKey(Schema.NullOr(IsoDateTime)),
       closeMode: Schema.optionalKey(GoalCloseMode),
@@ -491,7 +524,11 @@ export const EchoRpcs = RpcGroup.make(
     error: EchoRpcError,
   }),
   Rpc.make(ECHO_RPC_METHODS.checksApproveCommand, {
-    payload: Schema.Struct({ mutationId: ClientMutationId, checkId: GoalCheckId }),
+    payload: Schema.Struct({
+      mutationId: ClientMutationId,
+      checkId: GoalCheckId,
+      verifierConfig: CommandVerifierConfig,
+    }),
     success: GoalCheck,
     error: EchoRpcError,
   }),
@@ -526,52 +563,97 @@ export const EchoRpcs = RpcGroup.make(
     success: Schema.Struct({ removed: Schema.Boolean }),
     error: EchoRpcError,
   }),
-  Rpc.make(ECHO_RPC_METHODS.projectsCreate, {
+  Rpc.make(ECHO_RPC_METHODS.spacesCreate, {
     payload: Schema.Struct({
       mutationId: ClientMutationId,
       name: TrimmedNonEmptyString,
       color: Schema.String,
+      description: Schema.optionalKey(Schema.String),
     }),
-    success: EchoProject,
+    success: Space,
     error: EchoRpcError,
   }),
-  Rpc.make(ECHO_RPC_METHODS.projectsUpdate, {
+  Rpc.make(ECHO_RPC_METHODS.spacesUpdate, {
     payload: Schema.Struct({
       mutationId: ClientMutationId,
-      echoProjectId: EchoProjectId,
+      spaceId: SpaceId,
       name: Schema.optionalKey(TrimmedNonEmptyString),
       color: Schema.optionalKey(Schema.String),
+      description: Schema.optionalKey(Schema.String),
+      pinned: Schema.optionalKey(Schema.Boolean),
+      position: Schema.optionalKey(NonNegativeInt),
+      swapWith: Schema.optionalKey(SpaceId),
+      icon: Schema.optionalKey(Schema.NullOr(ProjectIconOverride)),
       status: Schema.optionalKey(Schema.Literals(["active", "archived"])),
     }),
-    success: EchoProject,
+    success: Space,
     error: EchoRpcError,
   }),
-  Rpc.make(ECHO_RPC_METHODS.projectsAddMember, {
+  Rpc.make(ECHO_RPC_METHODS.spacesSetImage, {
     payload: Schema.Struct({
       mutationId: ClientMutationId,
-      echoProjectId: EchoProjectId,
-      environmentId: EnvironmentId,
-      t3ProjectId: ProjectId,
+      spaceId: SpaceId,
+      pngBase64: Schema.String.check(Schema.isMaxLength(436908)),
     }),
-    success: ProjectMember,
+    success: Space,
     error: EchoRpcError,
   }),
-  Rpc.make(ECHO_RPC_METHODS.projectsRemoveMember, {
+  Rpc.make(ECHO_RPC_METHODS.spacesGetImage, {
+    payload: Schema.Struct({
+      spaceId: SpaceId,
+      digest: Schema.String.check(Schema.isPattern(/^[a-f0-9]{64}$/)),
+    }),
+    success: Schema.NullOr(Schema.Struct({ pngBase64: Schema.String })),
+    error: EchoRpcError,
+  }),
+  Rpc.make(ECHO_RPC_METHODS.boardsReorder, {
     payload: Schema.Struct({
       mutationId: ClientMutationId,
-      echoProjectId: EchoProjectId,
+      spaceId: Schema.NullOr(SpaceId),
+      boardIds: Schema.Array(BoardId),
+    }),
+    success: Schema.Array(Board),
+    error: EchoRpcError,
+  }),
+  Rpc.make(ECHO_RPC_METHODS.spacesAddMember, {
+    payload: Schema.Struct({
+      mutationId: ClientMutationId,
+      spaceId: SpaceId,
       environmentId: EnvironmentId,
-      t3ProjectId: ProjectId,
+      projectId: ProjectId,
+    }),
+    success: SpaceProject,
+    error: EchoRpcError,
+  }),
+  Rpc.make(ECHO_RPC_METHODS.spacesRemoveMember, {
+    payload: Schema.Struct({
+      mutationId: ClientMutationId,
+      spaceId: SpaceId,
+      environmentId: EnvironmentId,
+      projectId: ProjectId,
     }),
     success: Schema.Struct({ removed: Schema.Boolean }),
     error: EchoRpcError,
   }),
-  Rpc.make(ECHO_RPC_METHODS.projectsSetThreadManaged, {
+  Rpc.make(ECHO_RPC_METHODS.spacesAssignThread, {
     payload: Schema.Struct({
       mutationId: ClientMutationId,
       environmentId: EnvironmentId,
       threadId: ThreadId,
-      echoProjectId: Schema.NullOr(EchoProjectId),
+      projectId: Schema.NullOr(ProjectId),
+      spaceId: Schema.NullOr(SpaceId),
+      mode: Schema.Literals(["bind", "move"]),
+      expectedRevision: Schema.optionalKey(NonNegativeInt),
+    }),
+    success: ThreadAssignment,
+    error: EchoRpcError,
+  }),
+  Rpc.make(ECHO_RPC_METHODS.spacesSetThreadManaged, {
+    payload: Schema.Struct({
+      mutationId: ClientMutationId,
+      environmentId: EnvironmentId,
+      threadId: ThreadId,
+      spaceId: Schema.NullOr(SpaceId),
       managed: Schema.Boolean,
     }),
     success: ManagedThread,
@@ -580,16 +662,16 @@ export const EchoRpcs = RpcGroup.make(
   Rpc.make(ECHO_RPC_METHODS.policyUpdate, {
     payload: Schema.Struct({
       mutationId: ClientMutationId,
-      echoProjectId: EchoProjectId,
-      patch: ProjectPolicyPatch,
+      spaceId: SpaceId,
+      patch: SpacePolicyPatch,
     }),
-    success: ProjectPolicy,
+    success: SpacePolicy,
     error: EchoRpcError,
   }),
   Rpc.make(ECHO_RPC_METHODS.rulesCreate, {
     payload: Schema.Struct({
       mutationId: ClientMutationId,
-      echoProjectId: EchoProjectId,
+      spaceId: SpaceId,
       text: TrimmedNonEmptyString,
     }),
     success: LearnedRule,
@@ -612,7 +694,7 @@ export const EchoRpcs = RpcGroup.make(
   Rpc.make(ECHO_RPC_METHODS.orchestratorEnsureThread, {
     payload: Schema.Struct({
       mutationId: ClientMutationId,
-      echoProjectId: Schema.NullOr(EchoProjectId),
+      spaceId: Schema.NullOr(SpaceId),
     }),
     success: Schema.Struct({
       environmentId: EnvironmentId,
@@ -623,7 +705,7 @@ export const EchoRpcs = RpcGroup.make(
   Rpc.make(ECHO_RPC_METHODS.orchestratorSend, {
     payload: Schema.Struct({
       mutationId: ClientMutationId,
-      echoProjectId: Schema.NullOr(EchoProjectId),
+      spaceId: Schema.NullOr(SpaceId),
       message: TrimmedNonEmptyString,
       contextNote: Schema.optionalKey(Schema.String),
     }),
@@ -650,10 +732,10 @@ export const EchoRpcs = RpcGroup.make(
     success: Schema.Struct({ removed: Schema.Boolean }),
     error: EchoRpcError,
   }),
-  Rpc.make(ECHO_RPC_METHODS.projectsDelete, {
+  Rpc.make(ECHO_RPC_METHODS.spacesDelete, {
     payload: Schema.Struct({
       mutationId: ClientMutationId,
-      echoProjectId: EchoProjectId,
+      spaceId: SpaceId,
     }),
     success: Schema.Struct({ removed: Schema.Boolean }),
     error: EchoRpcError,
@@ -661,7 +743,7 @@ export const EchoRpcs = RpcGroup.make(
   Rpc.make(ECHO_RPC_METHODS.orchestratorSetProfile, {
     payload: Schema.Struct({
       mutationId: ClientMutationId,
-      echoProjectId: Schema.NullOr(EchoProjectId),
+      spaceId: Schema.NullOr(SpaceId),
       profile: OrchestratorProfile,
     }),
     success: OrchestratorProfile,
@@ -678,7 +760,7 @@ export const EchoRpcs = RpcGroup.make(
   Rpc.make(ECHO_RPC_METHODS.boardsCreate, {
     payload: Schema.Struct({
       mutationId: ClientMutationId,
-      echoProjectId: Schema.NullOr(EchoProjectId),
+      spaceId: Schema.NullOr(SpaceId),
       slug: BoardSlug,
       title: TrimmedNonEmptyString,
     }),
@@ -742,6 +824,7 @@ export const EchoRpcs = RpcGroup.make(
       mutationId: ClientMutationId,
       prompt: TrimmedNonEmptyString,
       slug: Schema.optionalKey(WidgetSlug),
+      appearance: Schema.optionalKey(WidgetAppearance),
       targetBoardId: Schema.optionalKey(Schema.NullOr(BoardId)),
     }),
     success: Schema.Struct({
@@ -749,6 +832,15 @@ export const EchoRpcs = RpcGroup.make(
       environmentId: EnvironmentId,
       threadId: ThreadId,
     }),
+    error: EchoRpcError,
+  }),
+  Rpc.make(ECHO_RPC_METHODS.widgetsSetAppearance, {
+    payload: Schema.Struct({
+      mutationId: ClientMutationId,
+      widgetId: WidgetId,
+      appearance: Schema.NullOr(WidgetAppearance),
+    }),
+    success: WidgetRecord,
     error: EchoRpcError,
   }),
   Rpc.make(ECHO_RPC_METHODS.widgetsEnsureBuilderThread, {
@@ -780,6 +872,7 @@ export const EchoRpcs = RpcGroup.make(
       slug: WidgetSlug,
       files: Schema.Record(Schema.String, Schema.String),
       commitMessage: TrimmedNonEmptyString,
+      baseCommitSha: Schema.optionalKey(Schema.String),
     }),
     success: WidgetRecord,
     error: EchoRpcError,
@@ -809,12 +902,12 @@ export const EchoRpcs = RpcGroup.make(
     error: EchoRpcError,
   }),
   Rpc.make(ECHO_RPC_METHODS.widgetsApproveCapabilities, {
-    payload: Schema.Struct({ mutationId: ClientMutationId, widgetId: WidgetId }),
+    payload: WidgetApprovalRequest,
     success: WidgetApproval,
     error: EchoRpcError,
   }),
   Rpc.make(ECHO_RPC_METHODS.widgetsApproveExec, {
-    payload: Schema.Struct({ mutationId: ClientMutationId, widgetId: WidgetId }),
+    payload: WidgetApprovalRequest,
     success: WidgetApproval,
     error: EchoRpcError,
   }),

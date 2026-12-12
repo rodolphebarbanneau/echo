@@ -11,6 +11,7 @@ export interface EchoKeyHandlers {
   readonly onConfirmRecommended?: (() => void) | undefined;
   readonly onFocusReply?: (() => void) | undefined;
   readonly onToggleAskFirst?: (() => void) | undefined;
+  readonly onExplainAction?: (() => void) | undefined;
   readonly onSnooze?: (() => void) | undefined;
   readonly onToggleEvidence?: (() => void) | undefined;
   readonly onOpenThread?: (() => void) | undefined;
@@ -18,8 +19,6 @@ export interface EchoKeyHandlers {
   readonly onToggleOrbit?: (() => void) | undefined;
   readonly onToggleOrchestrator?: (() => void) | undefined;
   readonly onFocusOrchestrator?: (() => void) | undefined;
-  /** @deprecated Legacy alias for `onFocusOrchestrator`. */
-  readonly onFocusSearch?: (() => void) | undefined;
   readonly onToggleHelp?: (() => void) | undefined;
 }
 
@@ -38,7 +37,7 @@ export const ECHO_SPEC_SHORTCUT_ITEMS: ReadonlyArray<EchoShortcutReferenceItem> 
   { keys: ["X"], label: "Explain Action", group: "Triage" },
   { keys: ["E"], label: "Snooze (set it for later)", group: "Triage" },
   { keys: ["O"], label: "Open thread", group: "Triage" },
-  { keys: ["B"], label: "Home / Project Board", group: "Navigate" },
+  { keys: ["B"], label: "Open board", group: "Navigate" },
   { keys: ["V"], label: "Toggle Overview", group: "Navigate" },
   { keys: ["C"], label: "Toggle Orchestrator conversation", group: "Navigate" },
   { keys: ["/"], label: "Focus Orchestrator composer", group: "Navigate" },
@@ -50,14 +49,17 @@ export const ECHO_SPEC_SHORTCUT_ITEMS: ReadonlyArray<EchoShortcutReferenceItem> 
   { keys: ["Esc"], label: "Step out / Calm", group: "Overview" },
 ];
 
+const POPUP_SELECTOR =
+  '[data-slot="popover-popup"], [data-slot="menu-popup"], [data-slot="select-popup"], [data-slot="combobox-popup"]';
+
 const MODAL_OR_PALETTE_SELECTOR =
-  '[data-app-modal], [role="dialog"], [data-slot="dialog-popup"], [data-slot="sheet-popup"], [data-slot="popover-popup"], [data-slot="menu-popup"], [data-slot="select-popup"], [cmdk-root]';
+  `[data-app-modal], [role="dialog"], [role="alertdialog"], [data-slot="dialog-popup"], [data-slot="sheet-popup"], ${POPUP_SELECTOR}, [cmdk-root]`;
 
 const ACTIVE_OVERLAY_SELECTOR =
-  '[data-app-modal], [data-slot="popover-popup"]:not([data-closed]):not([hidden]), [data-slot="menu-popup"]:not([data-closed]):not([hidden]), [data-slot="select-popup"]:not([data-closed]):not([hidden])';
+  `[data-app-modal], :is(${POPUP_SELECTOR}):not([data-closed]):not([hidden])`;
 
 const INTERACTIVE_ENTER_SELECTOR =
-  'button, a[href], [role="button"], [role="menuitem"], [role="checkbox"], [role="option"], [role="tab"]';
+  'button, a[href], summary, [role="button"], [role="menuitem"], [role="checkbox"], [role="option"], [role="tab"], [role="switch"], [role="radio"]';
 
 const EDITABLE_TAG_NAMES = new Set(["INPUT", "TEXTAREA", "SELECT"]);
 
@@ -94,13 +96,24 @@ export function isEditableOrModalActive(target: EventTarget | null): boolean {
     return true;
   }
   const contentEditableAttr = el.getAttribute?.("contenteditable");
-  if (contentEditableAttr === "" || contentEditableAttr === "true") {
+  if (contentEditableAttr === "" || contentEditableAttr === "true" || contentEditableAttr === "plaintext-only") {
     return true;
   }
-  if (el.closest?.(MODAL_OR_PALETTE_SELECTOR)) {
+  if (el.closest?.('[role="textbox"], [role="combobox"], [role="searchbox"]') || el.closest?.(MODAL_OR_PALETTE_SELECTOR)) {
     return true;
   }
   return false;
+}
+
+export function isInteractiveEnterTarget(target: EventTarget | null): boolean {
+  return Boolean(asElementLike(target)?.closest?.(INTERACTIVE_ENTER_SELECTOR));
+}
+
+// Holding Enter or an option key must never submit the next Action or wizard step.
+// keyCode 229 covers the final IME keydown in browsers that already cleared isComposing.
+export function shouldIgnoreEchoKey(event: KeyboardEvent): boolean {
+  if (event.defaultPrevented || event.isComposing || event.keyCode === 229) return true;
+  return event.repeat && !/^(?:[jk]|Arrow(?:Left|Right|Up|Down))$/iu.test(event.key);
 }
 
 export function dispatchEchoKey(
@@ -108,9 +121,8 @@ export function dispatchEchoKey(
   pathname: string,
   handlers: EchoKeyHandlers,
 ): boolean {
-  if (event.defaultPrevented) return false;
-  if (event.isComposing) return false;
-  if (!pathname.startsWith("/echo")) return false;
+  if (shouldIgnoreEchoKey(event)) return false;
+  if (pathname !== "/echo" && !pathname.startsWith("/echo/")) return false;
   if (event.metaKey || event.ctrlKey || event.altKey) return false;
   if (isEditableOrModalActive(event.target)) return false;
 
@@ -133,8 +145,7 @@ export function dispatchEchoKey(
       handlers.onPrevAction();
       return true;
     case "Enter": {
-      const el = asElementLike(event.target);
-      if (el?.closest?.(INTERACTIVE_ENTER_SELECTOR)) {
+      if (isInteractiveEnterTarget(event.target)) {
         return false;
       }
       if (!handlers.onConfirmRecommended) return false;
@@ -150,6 +161,11 @@ export function dispatchEchoKey(
     case "A":
       if (!handlers.onToggleAskFirst) return false;
       handlers.onToggleAskFirst();
+      return true;
+    case "x":
+    case "X":
+      if (!handlers.onExplainAction) return false;
+      handlers.onExplainAction();
       return true;
     case "e":
     case "E":
@@ -190,7 +206,7 @@ export function dispatchEchoKey(
       handlers.onToggleOrchestrator();
       return true;
     case "/": {
-      const focusHandler = handlers.onFocusOrchestrator ?? handlers.onFocusSearch;
+      const focusHandler = handlers.onFocusOrchestrator;
       if (!focusHandler) return false;
       focusHandler();
       return true;

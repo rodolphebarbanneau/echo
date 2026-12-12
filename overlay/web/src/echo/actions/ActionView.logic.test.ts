@@ -1,6 +1,19 @@
 import { describe, expect, it } from "vite-plus/test";
-import type { Action, ActionId, IsoDateTime } from "@echo/contracts";
+import type {
+  Action,
+  ActionId,
+  EnvironmentId,
+  GoalId,
+  IsoDateTime,
+  ProjectId,
+  ThreadId,
+} from "@echo/contracts";
 import {
+  acceptsActionReply,
+  actionDecision,
+  describeActionEffect,
+  canReopenAction,
+  canBeginAction,
   actionKindBadgeVariant,
   actionKindLabel,
   actionKindPillClass,
@@ -9,17 +22,15 @@ import {
   formatSnoozedUntilLabel,
   getAdjacentActionId,
   getNextActionAfterRemoval,
+  resolveAttachedExchangeId,
   resolveRecommendedOptionId,
   truncateMarkdownSafely,
 } from "./ActionView.logic";
 
-function makeAction(
-  id: string,
-  overrides: Partial<Action> = {},
-): Action {
+function makeAction(id: string, overrides: Partial<Action> = {}): Action {
   return {
     id: id as ActionId,
-    echoProjectId: null,
+    spaceId: null,
     checkId: null,
     environmentId: null,
     threadId: null,
@@ -126,6 +137,15 @@ describe("ActionView.logic", () => {
         ),
       ).toBe(false);
     });
+
+    it("never schedules a before-due reminder at the deadline, even in the final minute", () => {
+      const now = new Date(2026, 4, 11, 10);
+      const due = new Date(now.getTime() + 30_000);
+      const beforeDue = buildSnoozePresets(now, { dueAt: due.toISOString() as IsoDateTime }).find(
+        (preset) => preset.id === "before_due",
+      );
+      expect(Date.parse(beforeDue!.snoozedUntil)).toBe(now.getTime() + 15_000);
+    });
   });
 
   describe("formatSnoozedUntilLabel", () => {
@@ -141,7 +161,9 @@ describe("ActionView.logic", () => {
       expect(formatSnoozedUntilLabel(tomorrow.toISOString() as IsoDateTime, now)).toBe(
         "tomorrow at 09:00",
       );
-      expect(formatSnoozedUntilLabel(nextWeek.toISOString() as IsoDateTime, now)).toContain("09:30");
+      expect(formatSnoozedUntilLabel(nextWeek.toISOString() as IsoDateTime, now)).toContain(
+        "09:30",
+      );
       expect(formatSnoozedUntilLabel(null, now)).toBe("");
       expect(formatSnoozedUntilLabel("not-a-date" as IsoDateTime, now)).toBe("");
     });
@@ -166,6 +188,146 @@ describe("ActionView.logic", () => {
       expect(getNextActionAfterRemoval(actions, "a3" as ActionId)).toBe("a2");
       expect(getNextActionAfterRemoval([makeAction("only")], "only" as ActionId)).toBeNull();
       expect(getNextActionAfterRemoval(actions, "missing" as ActionId)).toBe("a1");
+    });
+  });
+
+  it("describes the actual target and operation without echoing private worker content", () => {
+    const target = {
+      environmentId: "env:office" as EnvironmentId,
+      projectId: "project" as ProjectId,
+      threadId: "worker" as ThreadId,
+    };
+    expect(
+      describeActionEffect({ ...target, kind: "publish_branch", branch: "deploy", force: true }),
+    ).toBe("Force-push deploy.");
+    expect(
+      describeActionEffect({
+        ...target,
+        kind: "merge_pr",
+        targetBranch: "stable",
+        method: "rebase",
+        pullRequestNumber: 14,
+        expectedHeadSha: "0123456789abcdef",
+      }),
+    ).toContain("#14 into stable using rebase at 0123456789ab");
+    expect(
+      describeActionEffect({
+        ...target,
+        kind: "answer_request",
+        source: "t3_request",
+        requestId: "request",
+        text: "private worker reply",
+      }),
+    ).not.toContain("private worker reply");
+  });
+
+  it("blocks duplicate submissions and stale option clicks but allows a retry after a failed write", () => {
+    const pending = makeAction("request");
+    expect(canBeginAction(pending, pending, false)).toBe(true);
+    expect(canBeginAction(pending, pending, true)).toBe(false);
+    expect(canBeginAction({ ...pending, rank: 0 }, pending, false)).toBe(true);
+    expect(canBeginAction(makeAction("different"), pending, false)).toBe(false);
+    expect(canBeginAction({ ...pending, payloadDigest: "changed" }, pending, false)).toBe(false);
+    for (const status of ["resolved", "expired", "snoozed", "dismissed"] as const) {
+      expect(canBeginAction({ ...pending, status }, pending, false)).toBe(false);
+    }
+    expect(canBeginAction(undefined, pending, false)).toBe(false);
+  });
+
+  describe("explicit decisions", () => {
+    const suggested = {
+      options: [
+        { id: "approve", label: "Approve", recommended: true },
+        { id: "decline", label: "Decline" },
+      ],
+      recommendation: { optionId: "approve", rationale: "Suggested" },
+    };
+
+    it("never treats a suggestion or a freeform note as a policy or Goal decision", () => {
+      for (const proposal of [
+        { kind: "goal", operation: "delete", goalId: "goal" as GoalId, expectedDigest: "snapshot" },
+        { kind: "ask_before_merging" },
+        { kind: "ask_before_steering" },
+        { kind: "protect_branch", branch: "main" },
+        { kind: "preference", text: "Prefer short summaries" },
+      ] as const) {
+        const action = makeAction("decision", { ...suggested, proposal });
+        expect(actionDecision(action)).toBe("proposal");
+        expect(canReopenAction({ ...action, status: "dismissed" })).toBe(false);
+        expect(resolveRecommendedOptionId(action)).toBeNull();
+        expect(acceptsActionReply(action, { note: "yes" })).toBe(false);
+        expect(acceptsActionReply(action, {})).toBe(false);
+        expect(acceptsActionReply(action, { optionId: "approve" })).toBe(true);
+        expect(acceptsActionReply(action, { optionId: "decline" })).toBe(true);
+        expect(acceptsActionReply(action, { optionId: "manual" })).toBe(false);
+      }
+    });
+
+    it("allows explicit handoff choices only when offered by the supervised Action", () => {
+      const action = makeAction("supervised", {
+        ...suggested,
+        effect: {
+          kind: "launch_thread",
+          supervisedAssistance: true,
+          purpose: "helper",
+          environmentId: "office" as EnvironmentId,
+          projectId: "test" as ProjectId,
+          prompt: "Help",
+        },
+      });
+      expect(actionDecision(action)).toBe("assistance");
+      expect(resolveRecommendedOptionId(action)).toBeNull();
+      expect(acceptsActionReply(action, { answers: { choice: "approve" } })).toBe(false);
+      expect(acceptsActionReply(action, { optionId: "manual" })).toBe(false);
+      const handoff = {
+        ...action,
+        options: [...action.options, { id: "manual", label: "I’ll do it" }],
+      };
+      expect(acceptsActionReply(handoff, { optionId: "manual" })).toBe(true);
+      expect(acceptsActionReply(handoff, { optionId: "approve", note: "yes" })).toBe(false);
+    });
+
+    it("requires a deliberate choice on native permissions, even for an old suggestion", () => {
+      for (const source of ["t3_request", "t3_workflow"] as const) {
+        const action = makeAction("permission", {
+          ...suggested,
+          source,
+          options: [...suggested.options, { id: "reject", label: "Reject" }],
+        });
+        expect(actionDecision(action)).toBe("permission");
+        expect(resolveRecommendedOptionId(action)).toBeNull();
+        expect(acceptsActionReply(action, { note: "yes" })).toBe(false);
+        expect(acceptsActionReply(action, { optionId: "approve", answers: {} })).toBe(false);
+        expect(acceptsActionReply(action, { optionId: "decline" })).toBe(false);
+        expect(acceptsActionReply(action, { optionId: "approve" })).toBe(true);
+        expect(acceptsActionReply(action, { optionId: "reject" })).toBe(true);
+        expect(canReopenAction({ ...action, status: "dismissed" })).toBe(true);
+        expect(canReopenAction({ ...action, status: "resolved" })).toBe(false);
+        expect(actionDecision({ ...action, kind: "input" })).toBeNull();
+      }
+    });
+
+    it("keeps structured native forms in the worker thread", () => {
+      const action = makeAction("form", {
+        source: "t3_workflow",
+        steps: [{ id: "form", kind: "native", heading: "Choose", question: "Open thread" }],
+      });
+      expect(actionDecision(action)).toBe("native");
+      expect(acceptsActionReply(action, { answers: { form: "yes" } })).toBe(false);
+      expect(acceptsActionReply(action, { note: "yes" })).toBe(false);
+    });
+
+    it("does not let Echo answer native private prompts, even with an empty answer", () => {
+      const action = makeAction("native", {
+        source: "t3_request",
+        steps: [{ id: "native", kind: "secret", heading: "Private", question: "Open thread" }],
+      });
+      expect(actionDecision(action)).toBe("private");
+      expect(canReopenAction({ ...action, status: "dismissed" })).toBe(true);
+      expect(canReopenAction({ ...action, status: "resolved" })).toBe(false);
+      expect(acceptsActionReply(action, { answers: {} })).toBe(false);
+      expect(acceptsActionReply(action, { note: "done" })).toBe(false);
+      expect(acceptsActionReply(action, { optionId: "approve" })).toBe(false);
     });
   });
 
@@ -219,6 +381,16 @@ describe("ActionView.logic", () => {
     });
   });
 
+  it("keeps the selected exchange attached when two side-chat answers are identical", () => {
+    const history = [
+      { id: "one", answer: "Same" },
+      { id: "two", answer: "Same" },
+    ];
+    expect(resolveAttachedExchangeId(history, "two", "Same")).toBe("two");
+    expect(resolveAttachedExchangeId(history, "temporary", "Same")).toBe("one");
+    expect(resolveAttachedExchangeId(history, "two", null)).toBeNull();
+  });
+
   describe("formatResolvedAnswers", () => {
     it("formats multi-step answers in step order with friendly confirm labels", () => {
       const action = makeAction("a_multi", {
@@ -262,6 +434,16 @@ describe("ActionView.logic", () => {
 
     it("returns an empty array when resolution.answers is absent", () => {
       expect(formatResolvedAnswers(makeAction("a_none"))).toEqual([]);
+    });
+
+    it("does not display legacy answers for secret steps, including in the extra-answer list", () => {
+      const action = makeAction("a_secret", {
+        steps: [{ id: "key", kind: "secret", heading: "Key", question: "Enter in thread" }],
+        resolution: { answers: { key: "hidden", note: "done" } },
+      });
+      expect(formatResolvedAnswers(action)).toEqual([
+        { id: "note", heading: "note", answer: "done" },
+      ]);
     });
   });
 

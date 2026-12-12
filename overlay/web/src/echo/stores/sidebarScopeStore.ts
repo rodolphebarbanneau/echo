@@ -1,25 +1,37 @@
-import type { EchoProjectId } from "@echo/contracts";
+import type { SpaceId } from "@echo/contracts";
 import { create } from "zustand";
 
-const SCOPE_STORAGE_KEY = "echo_sidebar_scope_project_id";
+const SCOPE_STORAGE_KEY = "echo_sidebar_scope_space_id";
 
-function readPersistedScope(): EchoProjectId | null {
+/** Alpha 5 scope was tab-local, so each tab consumes and removes its old key on first read. */
+export function migrateTabScope(
+  storage: Pick<Storage, "getItem" | "setItem" | "removeItem">,
+): string | null {
+  const priorKey = "echo_sidebar_scope_project_id";
+  const current = storage.getItem(SCOPE_STORAGE_KEY);
+  const old = storage.getItem(priorKey);
+  if (old && current === null) storage.setItem(SCOPE_STORAGE_KEY, old);
+  if (old !== null) storage.removeItem(priorKey);
+  return current ?? old;
+}
+
+function readPersistedScope(): SpaceId | null {
   try {
     if (typeof window === "undefined") return null;
-    const raw = window.sessionStorage?.getItem(SCOPE_STORAGE_KEY);
-    return raw ? (raw as EchoProjectId) : null;
+    const raw = migrateTabScope(window.sessionStorage);
+    return raw ? (raw as SpaceId) : null;
   } catch {
     return null;
   }
 }
 
-function persistScope(projectId: EchoProjectId | null): void {
+function persistScope(spaceId: SpaceId | null): void {
   try {
     if (typeof window === "undefined") return;
-    if (projectId === null) {
+    if (spaceId === null) {
       window.sessionStorage?.removeItem(SCOPE_STORAGE_KEY);
     } else {
-      window.sessionStorage?.setItem(SCOPE_STORAGE_KEY, projectId);
+      window.sessionStorage?.setItem(SCOPE_STORAGE_KEY, spaceId);
     }
   } catch {
     // Ignore storage quota / privacy mode errors.
@@ -27,25 +39,25 @@ function persistScope(projectId: EchoProjectId | null): void {
 }
 
 export interface SidebarScopeState {
-  readonly activeProjectId: EchoProjectId | null;
-  readonly setActiveProjectId: (projectId: EchoProjectId | null) => void;
+  readonly activeSpaceId: SpaceId | null;
+  readonly setActiveSpaceId: (spaceId: SpaceId | null) => void;
   readonly clearScope: () => void;
 }
 
 /**
- * Sticky Echo project scope for the sidebar & orchestrator panel.
- * Keeps the active project pinned when opening an Action (`/echo/actions/$actionId`),
- * Goal, or Thread belonging to a project, and resets cleanly back to Home when the user
- * clicks the Echo logo or "Home (all projects)".
+ * Sticky Space scope for the sidebar & orchestrator panel.
+ * Keeps the active Space pinned when opening an Action (`/echo/actions/$actionId`),
+ * Goal, or Thread belonging to a Space, and resets cleanly back to Root when the user
+ * selects Echo.
  */
 export const useSidebarScopeStore = create<SidebarScopeState>((set) => ({
-  activeProjectId: readPersistedScope(),
-  setActiveProjectId: (activeProjectId) => {
-    persistScope(activeProjectId);
-    set({ activeProjectId });
+  activeSpaceId: readPersistedScope(),
+  setActiveSpaceId: (activeSpaceId) => {
+    persistScope(activeSpaceId);
+    set({ activeSpaceId });
   },
   clearScope: () => {
     persistScope(null);
-    set({ activeProjectId: null });
+    set({ activeSpaceId: null });
   },
 }));

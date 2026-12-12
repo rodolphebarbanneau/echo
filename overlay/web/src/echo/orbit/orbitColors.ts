@@ -1,7 +1,7 @@
 import type { ActionKind, DerivedCheckActivity } from "@echo/contracts";
 import type { OrbitActionTone, OrbitRingTone } from "./orbitTypes";
 
-/** 12 vivid project hues used as deterministic fallbacks for grey/uncolored projects. */
+/** 12 vivid space hues used as deterministic fallbacks for grey/uncolored spaces. */
 export const OB_HUES = [
   "#ff6b3d",
   "#ffb000",
@@ -177,10 +177,10 @@ export function obVivid(hex: string): string {
 }
 
 /**
- * Resolves a project's vivid Orbit disc color from its Echo color, falling back
+ * Resolves a space's vivid Orbit disc color from its Echo color, falling back
  * to a deterministic vivid hue from `OB_HUES` when the source color is grey/neutral.
  */
-export function resolveOrbitProjectColor(
+export function resolveOrbitSpaceColor(
   id: string,
   name: string,
   rawColor: string | null | undefined,

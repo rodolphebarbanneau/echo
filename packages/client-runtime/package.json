@@ -1,6 +1,6 @@
 {
   "name": "@echo/client-runtime",
-  "version": "0.1.0-alpha.5",
+  "version": "0.1.0-alpha.6",
   "license": "MIT",
   "private": true,
   "type": "module",
@@ -29,9 +29,9 @@
       "types": "./src/state/goals.ts",
       "import": "./src/state/goals.ts"
     },
-    "./state/projects": {
-      "types": "./src/state/projects.ts",
-      "import": "./src/state/projects.ts"
+    "./state/spaces": {
+      "types": "./src/state/spaces.ts",
+      "import": "./src/state/spaces.ts"
     },
     "./state/policy": {
       "types": "./src/state/policy.ts",

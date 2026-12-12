@@ -1,6 +1,6 @@
 import type {
   DerivedCheckActivity,
-  EchoProjectId,
+  SpaceId,
   EnvironmentId,
   Goal,
   GoalCheck,
@@ -9,15 +9,12 @@ import type {
   ThreadId,
   ThreadLink,
 } from "@echo/contracts";
-import type { EchoClientState } from "../sync/changeFeed.ts";
+import { managedThreadKey, type EchoClientState } from "../sync/changeFeed.ts";
 
-export function selectProjectGoals(
-  state: EchoClientState,
-  echoProjectId: EchoProjectId,
-): ReadonlyArray<Goal> {
+export function selectSpaceGoals(state: EchoClientState, spaceId: SpaceId): ReadonlyArray<Goal> {
   const out: Array<Goal> = [];
   for (const goal of state.goals.values()) {
-    if (goal.echoProjectId === echoProjectId) out.push(goal);
+    if (goal.spaceId === spaceId) out.push(goal);
   }
   return out.sort((a, b) => a.createdAt.localeCompare(b.createdAt));
 }
@@ -50,11 +47,8 @@ export function selectGoalProgress(
   };
 }
 
-export function selectLeadGoal(
-  state: EchoClientState,
-  echoProjectId: EchoProjectId,
-): Goal | null {
-  const goals = selectProjectGoals(state, echoProjectId);
+export function selectLeadGoal(state: EchoClientState, spaceId: SpaceId): Goal | null {
+  const goals = selectSpaceGoals(state, spaceId);
   return (
     goals.find((g) => g.status === "active" && g.closeMode !== "standing") ??
     goals.find((g) => g.status === "active") ??
@@ -79,7 +73,8 @@ export function selectLinksForThread(
   environmentId: EnvironmentId,
   threadId: ThreadId,
 ): ReadonlyArray<{ readonly link: ThreadLink; readonly check: GoalCheck; readonly goal: Goal }> {
-  const out: Array<{ readonly link: ThreadLink; readonly check: GoalCheck; readonly goal: Goal }> = [];
+  const out: Array<{ readonly link: ThreadLink; readonly check: GoalCheck; readonly goal: Goal }> =
+    [];
   for (const link of state.links.values()) {
     if (link.environmentId !== environmentId || link.threadId !== threadId) continue;
     if (link.status === "dismissed") continue;
@@ -108,7 +103,7 @@ export function deriveCheckActivity(
   let sawFailed = false;
   let sawDone = false;
   for (const link of links) {
-    const status = threadStatuses?.get(`${link.environmentId}:${link.threadId}`);
+    const status = threadStatuses?.get(managedThreadKey(link.environmentId, link.threadId));
     if (status === "waiting") return "waiting_you";
     if (status === "working") sawWorking = true;
     if (status === "failed") sawFailed = true;

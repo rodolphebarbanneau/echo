@@ -1,3 +1,7 @@
+import { choiceValue, isStepDone } from "./actionSteps";
+import type { useStepWizard } from "./useStepWizard";
+import { threadRouteState } from "../sidebar/threadRouteState";
+import { useEffectiveSpaceId } from "../sidebar/useEffectiveSpaceId";
 import type { ActionStep, EnvironmentId, ThreadId } from "@echo/contracts";
 import { useNavigate } from "@tanstack/react-router";
 import {
@@ -8,33 +12,13 @@ import {
   SparklesIcon,
   XIcon,
 } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
-import { isEditableOrModalActive } from "../echoKeys";
+import { useEffect } from "react";
 import {
-  Alert,
-  AlertDescription,
-  AlertTitle,
-  Button,
-  Checkbox,
-  Input,
-  Kbd,
-  Textarea,
-  cn,
-} from "../t3";
-
-const INTERACTIVE_ENTER_SELECTOR =
-  'button, a[href], [role="button"], [role="menuitem"], [role="checkbox"], [role="option"], [role="tab"]';
-
-function isStepDone(
-  step: ActionStep,
-  answers: Record<string, string>,
-  secretConfirmed: Record<string, boolean>,
-): boolean {
-  if (step.kind === "secret") {
-    return Boolean(secretConfirmed[step.id]);
-  }
-  return (answers[step.id] ?? "").trim().length > 0;
-}
+  isEditableOrModalActive,
+  isInteractiveEnterTarget,
+  shouldIgnoreEchoKey,
+} from "../echoKeys";
+import { Alert, AlertDescription, AlertTitle, Button, Checkbox, Kbd, cn } from "../t3";
 
 function isStepDeclined(step: ActionStep, answers: Record<string, string>): boolean {
   return step.kind === "confirm" && (answers[step.id] ?? "").trim() === "no";
@@ -43,16 +27,21 @@ function isStepDeclined(step: ActionStep, answers: Record<string, string>): bool
 function stepPreviewText(
   step: ActionStep,
   answers: Record<string, string>,
-  secretConfirmed: Record<string, boolean>,
+  secretConfirmed: ReadonlySet<string>,
 ): string {
   if (step.kind === "secret") {
-    return secretConfirmed[step.id] ? "Confirmed in thread" : "Enter directly in thread";
+    return secretConfirmed.has(step.id) ? "Confirmed in thread" : "Enter directly in thread";
   }
-  const value = (answers[step.id] ?? "").trim();
+  const value = answers[step.id] ?? "";
+  if (step.kind === "choice" && Object.hasOwn(answers, step.id)) {
+    return step.choices?.find((choice) => choiceValue(choice) === value)?.label ?? value;
+  }
   if (!value) {
     switch (step.kind) {
       case "choice":
-        return "Choose an option";
+        return step.allowCustomAnswer === false ? "Choose an option" : "Choose or type an answer";
+      case "native":
+        return "Open worker thread";
       case "confirm":
         return "Confirm or decline";
       case "value":
@@ -73,145 +62,57 @@ function stepPreviewText(
  * Secret steps direct the user to enter the value directly in the worker thread's native prompt.
  */
 export function StepWizard({
-  steps,
+  wizard,
   environmentId,
   threadId,
-  onSubmit,
-  disabled,
   variant = "default",
 }: {
-  readonly steps: ReadonlyArray<ActionStep>;
+  readonly wizard: ReturnType<typeof useStepWizard>;
   readonly environmentId: EnvironmentId | null;
   readonly threadId: ThreadId | null;
-  readonly onSubmit: (answers: Record<string, string>) => Promise<void>;
-  readonly disabled?: boolean | undefined;
-  readonly variant?: "default" | "orbit" | undefined;
+  readonly variant?: "default" | "orbit";
 }) {
   const navigate = useNavigate();
-  const [stepIndex, setStepIndex] = useState(0);
-  const [pickingChoice, setPickingChoice] = useState<string | null>(null);
-  const [secretConfirmed, setSecretConfirmed] = useState<Record<string, boolean>>({});
-  const [answers, setAnswers] = useState<Record<string, string>>(() => {
-    const initial: Record<string, string> = {};
-    for (const s of steps) {
-      if (s.kind !== "secret" && s.draft) {
-        initial[s.id] = s.draft;
-      }
-    }
-    return initial;
-  });
-  const advanceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-
-  useEffect(() => {
-    return () => {
-      if (advanceTimerRef.current !== null) {
-        clearTimeout(advanceTimerRef.current);
-      }
-    };
-  }, []);
-
-  const current = steps[stepIndex];
-  const currentKind = current?.kind ?? null;
+  const originSpaceId = useEffectiveSpaceId();
+  const {
+    steps,
+    stepIndex,
+    current,
+    answers,
+    currentDone,
+    isLast,
+    allStepsComplete,
+    disabled,
+    editor,
+    secretConfirmed,
+    setSecretConfirmed,
+    pickWithFeedback,
+    pickingChoice,
+    goToStep,
+    advance,
+    canContinue,
+  } = wizard;
+  const currentKind = current?.kind;
   const currentChoices = current?.kind === "choice" ? current.choices : undefined;
-
-  const currentAnswer = current ? (answers[current.id] ?? "") : "";
-  const isLast = stepIndex === steps.length - 1;
+  const currentAnswer = current ? answers[current.id] : undefined;
   const completedCount = steps.filter((s) => isStepDone(s, answers, secretConfirmed)).length;
-  const allStepsComplete = steps.every((s) => isStepDone(s, answers, secretConfirmed));
-  const hasUnconfirmedSecret = steps.some(
-    (s) => s.kind === "secret" && !secretConfirmed[s.id],
-  );
-  const currentDone = current ? isStepDone(current, answers, secretConfirmed) : false;
-
-  const goToStep = (nextIdx: number) => {
-    if (advanceTimerRef.current !== null) {
-      clearTimeout(advanceTimerRef.current);
-      advanceTimerRef.current = null;
-    }
-    setPickingChoice(null);
-    const clamped = Math.max(0, Math.min(steps.length - 1, nextIdx));
-    setStepIndex(clamped);
-  };
-
-  const setAnswer = (stepId: string, val: string) => {
-    setAnswers((prev) => ({ ...prev, [stepId]: val }));
-  };
-
-  const findNextUnansweredIndex = (
-    nextAnswers: Record<string, string>,
-    nextSecrets: Record<string, boolean>,
-    fromIdx: number,
-  ): number | null => {
-    for (let i = fromIdx + 1; i < steps.length; i++) {
-      const candidate = steps[i];
-      if (candidate && !isStepDone(candidate, nextAnswers, nextSecrets)) {
-        return i;
-      }
-    }
-    for (let i = 0; i < fromIdx; i++) {
-      const candidate = steps[i];
-      if (candidate && !isStepDone(candidate, nextAnswers, nextSecrets)) {
-        return i;
-      }
-    }
-    return null;
-  };
-
-  const nextUnansweredIndex = findNextUnansweredIndex(answers, secretConfirmed, stepIndex);
-
-  const pickWithFeedback = (value: string) => {
-    if (!current || disabled || pickingChoice !== null) return;
-    const nextAnswers = { ...answers, [current.id]: value };
-    setAnswers(nextAnswers);
-    setPickingChoice(value);
-
-    const nextUnanswered = findNextUnansweredIndex(nextAnswers, secretConfirmed, stepIndex);
-    advanceTimerRef.current = setTimeout(() => {
-      advanceTimerRef.current = null;
-      setPickingChoice(null);
-      if (nextUnanswered !== null) {
-        setStepIndex(nextUnanswered);
-      } else if (stepIndex < steps.length - 1) {
-        setStepIndex(stepIndex + 1);
-      }
-    }, 180);
-  };
-
-  const handleSubmitAll = async () => {
-    if (disabled || !allStepsComplete) return;
-    // Strip any secret step keys defensively so Echo never submits secret values.
-    const sanitized: Record<string, string> = {};
-    for (const s of steps) {
-      if (s.kind === "secret") continue;
-      const val = answers[s.id];
-      if (val !== undefined) {
-        sanitized[s.id] = val;
-      }
-    }
-    await onSubmit(sanitized);
-  };
-
-  const handleContinueOrSubmit = () => {
-    if (disabled) return;
-    if (allStepsComplete && (isLast || nextUnansweredIndex === null)) {
-      void handleSubmitAll();
-      return;
-    }
-    if (currentDone && nextUnansweredIndex !== null) {
-      goToStep(nextUnansweredIndex);
-      return;
-    }
-    if (currentDone && stepIndex < steps.length - 1) {
-      goToStep(stepIndex + 1);
-    }
+  const hasUnconfirmedSecret = steps.some((s) => s.kind === "secret" && !secretConfirmed.has(s.id));
+  const confirmSecret = (id: string, checked: boolean) => {
+    setSecretConfirmed((prev) => {
+      const confirmed = new Set(prev);
+      if (checked) confirmed.add(id);
+      else confirmed.delete(id);
+      return confirmed;
+    });
   };
 
   // Keyboard 1-9 selection for choice/confirm, plus Enter and Cmd/Ctrl+Enter to advance or submit
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.defaultPrevented || event.isComposing || disabled) return;
+      if (shouldIgnoreEchoKey(event) || disabled || isEditableOrModalActive(event.target)) return;
 
-      // Cmd/Ctrl+Enter advances or submits from anywhere in the wizard (outside open dialogs)
+      // The wizard's own fields handle Cmd/Ctrl+Enter locally. Never submit while
+      // the user is typing in another field, e.g. a rule or side-chat question.
       if (event.key === "Enter" && (event.metaKey || event.ctrlKey) && !event.altKey) {
         if (
           document.querySelector(
@@ -222,29 +123,28 @@ export function StepWizard({
         }
         if (currentDone || allStepsComplete) {
           event.preventDefault();
-          handleContinueOrSubmit();
+          void advance();
         }
         return;
       }
 
       if (event.metaKey || event.ctrlKey || event.altKey) return;
-      if (isEditableOrModalActive(event.target)) return;
 
       if (event.key === "Enter") {
-        if (event.target instanceof Element && event.target.closest(INTERACTIVE_ENTER_SELECTOR)) {
+        if (isInteractiveEnterTarget(event.target)) {
           return;
         }
         if (currentKind === "choice" && currentChoices && !currentDone) {
           const recommended = currentChoices.find((c) => c.recommended);
           if (recommended) {
             event.preventDefault();
-            pickWithFeedback(recommended.label);
+            pickWithFeedback(choiceValue(recommended));
             return;
           }
         }
         if (currentDone || allStepsComplete) {
           event.preventDefault();
-          handleContinueOrSubmit();
+          void advance();
         }
         return;
       }
@@ -257,7 +157,7 @@ export function StepWizard({
         const choice = currentChoices[num - 1];
         if (choice) {
           event.preventDefault();
-          pickWithFeedback(choice.label);
+          pickWithFeedback(choiceValue(choice));
         }
       } else if (currentKind === "confirm") {
         if (num === 1) {
@@ -278,30 +178,17 @@ export function StepWizard({
     currentDone,
     allStepsComplete,
     pickWithFeedback,
-    handleContinueOrSubmit,
+    advance,
   ]);
 
   if (!current) return null;
 
   if (variant === "orbit") {
-    const submitLabel =
-      allStepsComplete && (isLast || nextUnansweredIndex === null)
-        ? "Send"
-        : isLast && currentDone && nextUnansweredIndex !== null
-          ? "Next unanswered"
-          : isLast
-            ? "Send"
-            : "Next";
-    const submitDisabled =
-      disabled ||
-      (allStepsComplete && (isLast || nextUnansweredIndex === null)
-        ? !allStepsComplete
-        : isLast && currentDone && nextUnansweredIndex !== null
-          ? false
-          : isLast
-            ? !allStepsComplete
-            : !currentDone);
-
+    const submitLabel = allStepsComplete
+      ? "Send"
+      : isLast && currentDone
+        ? "Next unanswered"
+        : "Next";
     return (
       <div className="flex flex-col gap-3" data-step-wizard-orbit="">
         {/* Compact clickable segmented progress bar */}
@@ -358,7 +245,9 @@ export function StepWizard({
         {/* Step question & muted help line */}
         <div className="space-y-1">
           <h3
-            className="font-semibold tracking-[-0.018em] text-balance text-foreground"
+            ref={wizard.questionRef}
+            id={wizard.questionId}
+            className="scroll-mt-12 scroll-mb-40 font-semibold tracking-[-0.018em] text-balance text-foreground"
             style={{
               fontSize: "clamp(1.02rem, calc(var(--u, 10px) * 2.2), 1.45rem)",
               lineHeight: 1.2,
@@ -380,18 +269,18 @@ export function StepWizard({
         {current.kind === "choice" && current.choices ? (
           <div className="flex flex-col gap-2" role="radiogroup" aria-label={current.question}>
             {current.choices.map((choice, idx) => {
-              const isSelected = currentAnswer === choice.label;
-              const isPicking = pickingChoice === choice.label;
+              const isSelected = currentAnswer === choiceValue(choice);
+              const isPicking = pickingChoice === choiceValue(choice);
               const isChecked = isPicking || isSelected;
               const showEnterHint = !currentDone && Boolean(choice.recommended);
               return (
                 <button
-                  key={choice.label}
+                  key={choiceValue(choice)}
                   type="button"
                   role="radio"
                   aria-checked={isChecked}
                   disabled={disabled}
-                  onClick={() => pickWithFeedback(choice.label)}
+                  onClick={() => pickWithFeedback(choiceValue(choice))}
                   className={cn(
                     "ob-choice",
                     isChecked && "is-selected on",
@@ -523,6 +412,7 @@ export function StepWizard({
                       onClick={() =>
                         void navigate({
                           to: "/$environmentId/$threadId",
+                          state: threadRouteState(originSpaceId),
                           params: { environmentId, threadId },
                         })
                       }
@@ -537,82 +427,45 @@ export function StepWizard({
 
             <label className="flex cursor-pointer items-center gap-2.5 rounded-xl border border-border/70 bg-card px-3 py-2 text-xs text-foreground transition-colors hover:bg-accent/50">
               <Checkbox
-                checked={Boolean(secretConfirmed[current.id])}
-                onCheckedChange={(checked) =>
-                  setSecretConfirmed((prev) => ({ ...prev, [current.id]: Boolean(checked) }))
-                }
+                checked={secretConfirmed.has(current.id)}
+                onCheckedChange={(checked) => confirmSecret(current.id, Boolean(checked))}
               />
               <span>I&apos;ve entered this secret in the thread</span>
             </label>
           </div>
-        ) : current.kind === "text" ? (
-          <div className="space-y-1.5">
-            <Textarea
-              rows={3}
-              disabled={disabled}
-              placeholder={current.placeholder ?? "Write your answer…"}
-              value={currentAnswer}
-              onChange={(e) => setAnswer(current.id, e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === "Enter" && (e.metaKey || e.ctrlKey) && (currentDone || allStepsComplete)) {
-                  e.preventDefault();
-                  handleContinueOrSubmit();
-                }
-              }}
-            />
-            {current.draft ? (
-              <p className="text-2xs text-muted-foreground">
-                Prefilled from draft. Edit as needed before continuing.
-              </p>
-            ) : null}
-          </div>
-        ) : (
-          <div>
-            <Input
-              disabled={disabled}
-              placeholder={current.placeholder ?? "Enter value…"}
-              value={currentAnswer}
-              onChange={(e) => setAnswer(current.id, e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === "Enter" && (currentDone || allStepsComplete)) {
-                  e.preventDefault();
-                  handleContinueOrSubmit();
-                }
-              }}
-            />
+        ) : null}
+
+        {!editor && (
+          <div className="flex items-center justify-between gap-2 pt-0.5">
+            <div>
+              {stepIndex > 0 ? (
+                <Button
+                  variant="ghost-muted"
+                  size="sm"
+                  disabled={Boolean(disabled)}
+                  onClick={() => goToStep(stepIndex - 1)}
+                >
+                  <ArrowLeftIcon className="size-3.5" />
+                  <span>Back</span>
+                </Button>
+              ) : isLast && !allStepsComplete && hasUnconfirmedSecret ? (
+                <span className="text-2xs text-muted-foreground">Confirm secret step first</span>
+              ) : null}
+            </div>
+
+            <Button size="sm" disabled={!canContinue} onClick={() => void advance()}>
+              <span>{submitLabel}</span>
+              {canContinue ? (
+                <Kbd
+                  variant="outline"
+                  className="border-current/25 bg-current/10 text-[10px] text-current"
+                >
+                  Enter
+                </Kbd>
+              ) : null}
+            </Button>
           </div>
         )}
-
-        {/* Compact Orbit step controls */}
-        <div className="flex items-center justify-between gap-2 pt-0.5">
-          <div>
-            {stepIndex > 0 ? (
-              <Button
-                variant="ghost-muted"
-                size="sm"
-                disabled={Boolean(disabled)}
-                onClick={() => goToStep(stepIndex - 1)}
-              >
-                <ArrowLeftIcon className="size-3.5" />
-                <span>Back</span>
-              </Button>
-            ) : isLast && !allStepsComplete && hasUnconfirmedSecret ? (
-              <span className="text-2xs text-muted-foreground">Confirm secret step first</span>
-            ) : null}
-          </div>
-
-          <Button size="sm" disabled={Boolean(submitDisabled)} onClick={handleContinueOrSubmit}>
-            <span>{submitLabel}</span>
-            {!submitDisabled ? (
-              <Kbd
-                variant="outline"
-                className="border-current/25 bg-current/10 text-[10px] text-current"
-              >
-                Enter
-              </Kbd>
-            ) : null}
-          </Button>
-        </div>
       </div>
     );
   }
@@ -733,7 +586,11 @@ export function StepWizard({
       {/* Active Step panel */}
       <div className="space-y-3.5 p-4 sm:p-5">
         <div className="space-y-1">
-          <h3 className="text-base leading-snug font-semibold tracking-[-0.012em] text-balance text-foreground">
+          <h3
+            ref={wizard.questionRef}
+            id={wizard.questionId}
+            className="scroll-mt-12 scroll-mb-40 text-base leading-snug font-semibold tracking-[-0.012em] text-balance text-foreground"
+          >
             {current.question}
           </h3>
           {current.help ? (
@@ -746,17 +603,17 @@ export function StepWizard({
         {current.kind === "choice" && current.choices ? (
           <div className="space-y-1.5 pt-0.5" role="radiogroup" aria-label={current.question}>
             {current.choices.map((choice, idx) => {
-              const isSelected = currentAnswer === choice.label;
-              const isPicking = pickingChoice === choice.label;
+              const isSelected = currentAnswer === choiceValue(choice);
+              const isPicking = pickingChoice === choiceValue(choice);
               const isChecked = isPicking || isSelected;
               return (
                 <button
-                  key={choice.label}
+                  key={choiceValue(choice)}
                   type="button"
                   role="radio"
                   aria-checked={isChecked}
                   disabled={disabled}
-                  onClick={() => pickWithFeedback(choice.label)}
+                  onClick={() => pickWithFeedback(choiceValue(choice))}
                   className={cn(
                     "group flex w-full cursor-pointer items-start gap-2.5 rounded-xl border px-3.5 py-2.5 text-left transition-colors focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring focus-visible:outline-none disabled:pointer-events-none disabled:opacity-60",
                     isPicking
@@ -886,6 +743,7 @@ export function StepWizard({
                       onClick={() =>
                         void navigate({
                           to: "/$environmentId/$threadId",
+                          state: threadRouteState(originSpaceId),
                           params: { environmentId, threadId },
                         })
                       }
@@ -900,103 +758,46 @@ export function StepWizard({
 
             <label className="flex cursor-pointer items-center gap-2.5 rounded-lg border border-border/70 bg-card px-3 py-2.5 text-xs text-foreground transition-colors hover:bg-accent/50">
               <Checkbox
-                checked={Boolean(secretConfirmed[current.id])}
-                onCheckedChange={(checked) =>
-                  setSecretConfirmed((prev) => ({ ...prev, [current.id]: Boolean(checked) }))
-                }
+                checked={secretConfirmed.has(current.id)}
+                onCheckedChange={(checked) => confirmSecret(current.id, Boolean(checked))}
               />
               <span>I&apos;ve entered this secret in the thread</span>
             </label>
           </div>
-        ) : current.kind === "text" ? (
-          <div className="space-y-1.5 pt-0.5">
-            <Textarea
-              rows={4}
-              placeholder={current.placeholder ?? "Write your answer…"}
-              value={currentAnswer}
-              onChange={(e) => setAnswer(current.id, e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === "Enter" && (e.metaKey || e.ctrlKey) && (currentDone || allStepsComplete)) {
-                  e.preventDefault();
-                  handleContinueOrSubmit();
-                }
-              }}
-            />
-            {current.draft ? (
-              <p className="text-2xs text-muted-foreground">
-                Prefilled from draft. Edit as needed before continuing.
-              </p>
+        ) : null}
+      </div>
+
+      {!editor && (
+        <div className="flex flex-wrap items-center justify-between gap-3 border-t border-border bg-muted px-4 py-3">
+          <div className="flex items-center gap-3">
+            <Button
+              variant="outline"
+              size="sm"
+              disabled={stepIndex === 0 || disabled}
+              onClick={() => goToStep(stepIndex - 1)}
+            >
+              Back
+            </Button>
+            {isLast && !allStepsComplete ? (
+              <span className="text-xs text-muted-foreground">
+                {hasUnconfirmedSecret
+                  ? "Confirm each secret step before submitting"
+                  : "Complete remaining steps to submit"}
+              </span>
             ) : null}
           </div>
-        ) : (
-          <div className="pt-0.5">
-            <Input
-              placeholder={current.placeholder ?? "Enter value…"}
-              value={currentAnswer}
-              onChange={(e) => setAnswer(current.id, e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === "Enter" && (currentDone || allStepsComplete)) {
-                  e.preventDefault();
-                  handleContinueOrSubmit();
-                }
-              }}
-            />
-          </div>
-        )}
-      </div>
 
-      {/* Consistent aligned footer bar */}
-      <div className="flex flex-wrap items-center justify-between gap-3 border-t border-border bg-muted px-4 py-3">
-        <div className="flex items-center gap-3">
-          <Button
-            variant="outline"
-            size="sm"
-            disabled={stepIndex === 0 || disabled}
-            onClick={() => goToStep(stepIndex - 1)}
-          >
-            Back
+          <Button size="sm" disabled={!canContinue} onClick={() => void advance()}>
+            {allStepsComplete || (isLast && !currentDone)
+              ? steps.length === 1
+                ? "Submit answer"
+                : `Submit all ${steps.length} answers`
+              : isLast
+                ? "Next unanswered"
+                : "Continue"}
           </Button>
-          {isLast && !allStepsComplete ? (
-            <span className="text-xs text-muted-foreground">
-              {hasUnconfirmedSecret
-                ? "Confirm each secret step before submitting"
-                : "Complete remaining steps to submit"}
-            </span>
-          ) : null}
         </div>
-
-        <div className="flex items-center gap-2">
-          {allStepsComplete && (isLast || nextUnansweredIndex === null) ? (
-            <Button
-              size="sm"
-              disabled={!allStepsComplete || disabled}
-              onClick={() => void handleSubmitAll()}
-            >
-              {steps.length === 1 ? "Submit answer" : `Submit all ${steps.length} answers`}
-            </Button>
-          ) : isLast && currentDone && nextUnansweredIndex !== null ? (
-            <Button size="sm" disabled={disabled} onClick={handleContinueOrSubmit}>
-              Next unanswered
-            </Button>
-          ) : isLast ? (
-            <Button
-              size="sm"
-              disabled={!allStepsComplete || disabled}
-              onClick={() => void handleSubmitAll()}
-            >
-              {steps.length === 1 ? "Submit answer" : `Submit all ${steps.length} answers`}
-            </Button>
-          ) : (
-            <Button
-              size="sm"
-              disabled={!currentDone || disabled}
-              onClick={handleContinueOrSubmit}
-            >
-              Continue
-            </Button>
-          )}
-        </div>
-      </div>
+      )}
     </div>
   );
 }

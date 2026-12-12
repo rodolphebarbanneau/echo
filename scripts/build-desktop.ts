@@ -1,7 +1,6 @@
 /**
  * Builds Echo desktop installers (Windows NSIS, macOS DMG+ZIP, Linux AppImage+DEB)
- * from the pinned `.build/t3code` overlay without modifying `upstream/t3code` or
- * exceeding the 8-patch overlay budget.
+ * from the pinned `.build/t3code` overlay without modifying `upstream/t3code`.
  *
  * Usage:
  *   node scripts/build-desktop.ts [--platform win|mac|linux] [--arch x64|arm64|universal]
@@ -12,7 +11,8 @@
 import { execFileSync, spawn } from "node:child_process";
 import * as Crypto from "node:crypto";
 import * as Fs from "node:fs";
-import * as Net from "node:net";
+import { getFreePort, observeMaster } from "./server-process.ts";
+import { ECHO_API_VERSION } from "../packages/contracts/src/apiVersion.ts";
 import * as Os from "node:os";
 import * as Path from "node:path";
 import * as Process from "node:process";
@@ -20,9 +20,9 @@ import { resolveVpBinary } from "./overlay.ts";
 
 const REPO_ROOT = Path.resolve(import.meta.dirname, "..");
 const BUILD_DIR = Path.join(REPO_ROOT, ".build", "t3code");
-const ROOT_PKG = JSON.parse(
-  Fs.readFileSync(Path.join(REPO_ROOT, "package.json"), "utf8"),
-) as { readonly version: string };
+const ROOT_PKG = JSON.parse(Fs.readFileSync(Path.join(REPO_ROOT, "package.json"), "utf8")) as {
+  readonly version: string;
+};
 
 type Platform = "win" | "mac" | "linux";
 type Arch = "x64" | "arm64" | "universal";
@@ -164,7 +164,7 @@ function replaceExactOrThrow(source: string, find: string, replace: string, labe
 
 /**
  * Generates an Echo-branded ephemeral copy of upstream `build-desktop-artifact.ts` inside
- * `.build/t3code/scripts/` so `upstream/t3code` stays untouched, `overlay/patches` stays at 8/8,
+ * `.build/t3code/scripts/` so `upstream/t3code` stays untouched
  * and every Echo packaging identity & updater guard is asserted deterministically.
  */
 function generateEchoDesktopArtifactScript(upstreamSource: string): string {
@@ -350,8 +350,8 @@ function generateEchoDesktopArtifactScript(upstreamSource: string): string {
   // 4. Staged package metadata & temp prefix
   src = replaceExactOrThrow(
     src,
-    'prefix: `t3code-desktop-${options.platform}-stage-`,',
-    'prefix: `echo-desktop-${options.platform}-stage-`,',
+    "prefix: `t3code-desktop-${options.platform}-stage-`,",
+    "prefix: `echo-desktop-${options.platform}-stage-`,",
     "stage temp prefix",
   );
   src = replaceExactOrThrow(
@@ -365,7 +365,7 @@ function generateEchoDesktopArtifactScript(upstreamSource: string): string {
   src = replaceExactOrThrow(
     src,
     '"T3 Code is an open-source desktop app for coding agents. Work with your existing agent subscriptions, review code changes, and run commands in your projects. Connect from desktop, web, or mobile to continue working remotely."',
-    '"Echo is an open-source orchestration control plane built on top of T3 Code for managing goals, deterministic checks, consolidated Action approvals, Overview navigation, and native widget boards."',
+    '"Echo brings Spaces, goals, checks, approvals, and widget boards to T3 Code."',
     "stagePackageJson description",
   );
   src = replaceExactOrThrow(
@@ -404,24 +404,25 @@ function generateEchoDesktopArtifactScript(upstreamSource: string): string {
     "win unsigned verifyUpdateCodeSignature",
   );
 
+  // The self-containment probe requires a tree with no ancestor node_modules. Keep the ASAR
+  // stage in the system temp directory because its native-addon globs skip hidden parents.
+  if (!isIsolatedBuildDirectory(Os.tmpdir())) {
+    const probeDirectory = [Path.dirname(BUILD_DIR), Path.dirname(REPO_ROOT)].find(
+      isIsolatedBuildDirectory,
+    );
+    if (!probeDirectory) {
+      throw new Error(
+        "Set TMPDIR (TEMP on Windows) to a directory with no node_modules in it or its parents.",
+      );
+    }
+    src = replaceExactOrThrow(
+      src,
+      'prefix: "t3code-bundle-selfcheck-",',
+      `directory: ${JSON.stringify(probeDirectory)}, prefix: "echo-bundle-selfcheck-",`,
+      "isolated packaged dependency probe",
+    );
+  }
   return src;
-}
-
-function getFreePort(): Promise<number> {
-  return new Promise((resolve, reject) => {
-    const server = Net.createServer();
-    server.once("error", reject);
-    server.listen(0, "127.0.0.1", () => {
-      const addr = server.address();
-      if (!addr || typeof addr === "string") {
-        server.close();
-        reject(new Error("Could not allocate free port"));
-        return;
-      }
-      const { port } = addr;
-      server.close(() => resolve(port));
-    });
-  });
 }
 
 function resolvePackagedPaths(
@@ -508,9 +509,6 @@ async function runElectronServerSmoke(
   Fs.mkdirSync(baseDir, { recursive: true });
   Fs.mkdirSync(echoHome, { recursive: true });
 
-  let combinedLogs = "";
-  let pairingToken: string | null = null;
-
   const proc = spawn(
     electronBin,
     [
@@ -527,56 +525,30 @@ async function runElectronServerSmoke(
       cwd: tmpRoot,
       env: {
         ...Process.env,
+        HOME: tmpRoot,
+        USERPROFILE: tmpRoot,
+        APPDATA: Path.join(tmpRoot, "appdata"),
+        LOCALAPPDATA: Path.join(tmpRoot, "local"),
+        XDG_CONFIG_HOME: Path.join(tmpRoot, "config"),
+        XDG_DATA_HOME: Path.join(tmpRoot, "data"),
+        XDG_CACHE_HOME: Path.join(tmpRoot, "cache"),
+        CODEX_HOME: Path.join(tmpRoot, ".codex"),
+        CLAUDE_CONFIG_DIR: Path.join(tmpRoot, ".claude"),
         ELECTRON_RUN_AS_NODE: "1",
         ECHO_HOME: echoHome,
+        T3CODE_HOME: baseDir,
+        T3CODE_DISABLE_AUTO_UPDATE: "true",
+        T3CODE_TELEMETRY_ENABLED: "false",
         T3CODE_NO_BROWSER: "1",
       },
+      windowsHide: true,
       stdio: ["ignore", "pipe", "pipe"],
     },
   );
 
-  const onChunk = (chunk: Buffer) => {
-    const text = chunk.toString("utf8");
-    combinedLogs = (combinedLogs + text).slice(-8000);
-    const match = /(?:#token=|token=)([A-Za-z0-9._-]{8,})/.exec(text);
-    if (match?.[1] && !pairingToken) {
-      pairingToken = match[1];
-    }
-  };
-  proc.stdout?.on("data", onChunk);
-  proc.stderr?.on("data", onChunk);
-
   try {
     const baseUrl = `http://127.0.0.1:${port}`;
-    let ready = false;
-    for (let attempt = 0; attempt < 100; attempt += 1) {
-      if (proc.exitCode !== null) {
-        throw new Error(
-          `[smoke] Echo server under Electron exited prematurely (code=${proc.exitCode}).\nLogs:\n${combinedLogs}`,
-        );
-      }
-      try {
-        const res = await fetch(`${baseUrl}/`);
-        if (res.ok) {
-          ready = true;
-          if (pairingToken) break;
-        }
-      } catch {
-        // retry while server boots
-      }
-      await sleep(250);
-    }
-
-    if (!ready) {
-      throw new Error(
-        `[smoke] Timed out waiting for Echo server under Electron.\nLogs:\n${combinedLogs}`,
-      );
-    }
-    if (!pairingToken) {
-      throw new Error(
-        `[smoke] Server started but did not emit startup pairing token.\nLogs:\n${combinedLogs}`,
-      );
-    }
+    const pairingToken = await observeMaster(proc).waitForPairing();
 
     // 1. Verify branded Echo SPA HTML is served
     const htmlRes = await fetch(`${baseUrl}/`);
@@ -616,7 +588,9 @@ async function runElectronServerSmoke(
         );
       }
       const allowOrigin = preflightRes.headers.get("access-control-allow-origin");
-      const allowHeaders = (preflightRes.headers.get("access-control-allow-headers") ?? "").toLowerCase();
+      const allowHeaders = (
+        preflightRes.headers.get("access-control-allow-headers") ?? ""
+      ).toLowerCase();
       if (allowOrigin !== "echo://app" && allowOrigin !== "*") {
         throw new Error(
           `[smoke] Unexpected Access-Control-Allow-Origin on OPTIONS ${pathname}: ${String(allowOrigin)}`,
@@ -666,7 +640,9 @@ async function runElectronServerSmoke(
       body: JSON.stringify({ method: "echo.hello", payload: {} }),
     });
     if (!rpcRes.ok) {
-      throw new Error(`[smoke] Authenticated /api/echo/rpc failed (${rpcRes.status}): ${await rpcRes.text()}`);
+      throw new Error(
+        `[smoke] Authenticated /api/echo/rpc failed (${rpcRes.status}): ${await rpcRes.text()}`,
+      );
     }
     const rpcCors = rpcRes.headers.get("access-control-allow-origin");
     if (rpcCors !== "echo://app" && rpcCors !== "*") {
@@ -674,9 +650,14 @@ async function runElectronServerSmoke(
         `[smoke] Expected Access-Control-Allow-Origin: echo://app or * on /api/echo/rpc, got: ${String(rpcCors)}`,
       );
     }
-    const rpcJson = (await rpcRes.json()) as { readonly ok?: boolean; readonly result?: Record<string, unknown> };
-    if (!rpcJson.ok || !rpcJson.result) {
-      throw new Error(`[smoke] Unexpected /api/echo/rpc echo.hello response: ${JSON.stringify(rpcJson)}`);
+    const rpcJson = (await rpcRes.json()) as {
+      readonly ok?: boolean;
+      readonly result?: Record<string, unknown>;
+    };
+    if (!rpcJson.ok || rpcJson.result?.apiVersion !== ECHO_API_VERSION) {
+      throw new Error(
+        `[smoke] Unexpected /api/echo/rpc echo.hello response: ${JSON.stringify(rpcJson)}`,
+      );
     }
 
     // 4b. Verify untrusted cross-origin cookie request is rejected with 401
@@ -720,7 +701,7 @@ async function runElectronServerSmoke(
     }
 
     // 7. Verify custom TypeScript widget sandbox execution under real Electron binary (Issue #1 regression guard)
-    const callEchoRpc = async <T,>(method: string, payload: Record<string, unknown>): Promise<T> => {
+    const callEchoRpc = async <T>(method: string, payload: Record<string, unknown>): Promise<T> => {
       const res = await fetch(`${baseUrl}/api/echo/rpc`, {
         method: "POST",
         headers: {
@@ -742,6 +723,19 @@ async function runElectronServerSmoke(
       }
       return json.result;
     };
+
+    const space = await callEchoRpc<{ id: string }>("echo.spaces.create", {
+      mutationId: "electron_smoke_space",
+      name: "Desktop Smoke",
+      color: "#1267cb",
+    });
+    const { spaces } = await callEchoRpc<{ spaces: Array<{ id: string }> }>(
+      "echo.sync.snapshot",
+      {},
+    );
+    if (!spaces.some(({ id }) => id === space.id)) {
+      throw new Error("[smoke] Created Space missing from authenticated snapshot.");
+    }
 
     const createdWidget = await callEchoRpc<{ readonly id: string; readonly slug: string }>(
       "echo.widgets.create",
@@ -820,7 +814,9 @@ async function runLocalElectronSmoke(): Promise<void> {
   const mainBundle = Fs.readFileSync(mainBundlePath, "utf8");
   for (const expected of ['"com.echo.desktop"', '"echo-v1"', '".echo"', '"echo-dev"']) {
     if (!mainBundle.includes(expected)) {
-      throw new Error(`[smoke-local] dist-electron/main.cjs is missing Echo identity token: ${expected}`);
+      throw new Error(
+        `[smoke-local] dist-electron/main.cjs is missing Echo identity token: ${expected}`,
+      );
     }
   }
   for (const forbidden of [
@@ -872,6 +868,41 @@ function writeSha256Sums(outputDir: string): void {
   console.log(`[build-desktop] Wrote ${sumsPath} (${entries.length} artifact(s)).`);
 }
 
+// Match the Windows release job. Cargo verifies the target, compiler and locked dependencies
+// directly, and both the installer and the unpacked smoke build reuse the resulting binary.
+function packagingEnvironment(options: CliOptions): NodeJS.ProcessEnv {
+  if (
+    Process.platform !== "win32" ||
+    options.platform !== "win" ||
+    options.signed ||
+    Process.env.T3CODE_DESKTOP_REUSE_RESOURCE_MONITOR !== undefined
+  )
+    return Process.env;
+  if (options.arch === "universal") throw new Error("Windows requires --arch x64 or arm64.");
+  const target = options.arch === "arm64" ? "aarch64-pc-windows-msvc" : "x86_64-pc-windows-msvc";
+  execFileSync(
+    "cargo",
+    [
+      "build",
+      "--locked",
+      "--release",
+      "--manifest-path",
+      "native/resource-monitor/Cargo.toml",
+      "--target",
+      target,
+    ],
+    { cwd: BUILD_DIR, stdio: "inherit", windowsHide: true },
+  );
+  return { ...Process.env, T3CODE_DESKTOP_REUSE_RESOURCE_MONITOR: "true" };
+}
+
+function isIsolatedBuildDirectory(directory: string): boolean {
+  for (let path = Path.resolve(directory); ; path = Path.dirname(path)) {
+    if (Fs.existsSync(Path.join(path, "node_modules"))) return false;
+    if (Path.dirname(path) === path) return true;
+  }
+}
+
 async function main(): Promise<void> {
   const opts = parseArgs(Process.argv.slice(2));
   if (opts.smokeLocal) {
@@ -890,7 +921,11 @@ async function main(): Promise<void> {
     const applyArgs = Fs.existsSync(Path.join(BUILD_DIR, "node_modules"))
       ? ["scripts/overlay.ts", "apply", "--no-install"]
       : ["scripts/overlay.ts", "apply"];
-    execFileSync(Process.execPath, applyArgs, { cwd: REPO_ROOT, stdio: "inherit" });
+    execFileSync(Process.execPath, applyArgs, {
+      cwd: REPO_ROOT,
+      stdio: "inherit",
+      env: { ...Process.env, ECHO_VERSION: opts.version },
+    });
   }
 
   console.log("[build-desktop] Verifying Echo branding hygiene (Gate G12)...");
@@ -903,6 +938,7 @@ async function main(): Promise<void> {
   const echoScriptPath = Path.join(BUILD_DIR, "scripts", "build-echo-desktop-artifact.ts");
   const upstreamSource = Fs.readFileSync(upstreamScriptPath, "utf8");
   const echoSource = generateEchoDesktopArtifactScript(upstreamSource);
+  const env = packagingEnvironment(opts);
   Fs.writeFileSync(echoScriptPath, echoSource, "utf8");
 
   const smokeDir =
@@ -933,15 +969,15 @@ async function main(): Promise<void> {
     console.log(
       `[build-desktop] Building Echo ${opts.version} (${opts.platform}/${opts.arch}${opts.target ? `/${opts.target}` : ""}, signed=${opts.signed})...`,
     );
-    execFileSync(vp, commonArgs, { cwd: BUILD_DIR, stdio: "inherit" });
+    execFileSync(vp, commonArgs, { cwd: BUILD_DIR, env, stdio: "inherit", windowsHide: true });
     if (
       opts.target !== "dir" &&
       Process.env.ECHO_DISABLE_UPDATE_PUBLISH !== "1" &&
       Process.env.ECHO_DISABLE_UPDATE_PUBLISH !== "true"
     ) {
       const producedFiles = Fs.readdirSync(opts.outputDir);
-      const hasUpdateManifest = producedFiles.some(
-        (name) => /^(?:latest|nightly)(?:-[a-z0-9-]+)?\.yml$/iu.test(name),
+      const hasUpdateManifest = producedFiles.some((name) =>
+        /^(?:latest|nightly)(?:-[a-z0-9-]+)?\.yml$/iu.test(name),
       );
       if (!hasUpdateManifest) {
         throw new Error(
@@ -983,7 +1019,7 @@ async function main(): Promise<void> {
             "--skip-build",
             ...(opts.verbose ? ["--verbose"] : []),
           ],
-          { cwd: BUILD_DIR, stdio: "inherit" },
+          { cwd: BUILD_DIR, env, stdio: "inherit", windowsHide: true },
         );
         if (opts.smoke) {
           await runPackagedElectronSmoke(smokeDir, opts.platform);

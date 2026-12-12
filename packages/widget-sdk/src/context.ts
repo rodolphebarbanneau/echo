@@ -1,6 +1,6 @@
 import type {
   Action,
-  EchoProject,
+  Space,
   EnvironmentId,
   FleetEnvironment,
   Goal,
@@ -51,7 +51,7 @@ export interface WidgetT3ReadContext {
 }
 
 export interface WidgetEchoReadContext {
-  readonly projects: () => Promise<ReadonlyArray<EchoProject>>;
+  readonly spaces: () => Promise<ReadonlyArray<Space>>;
   readonly goals: () => Promise<ReadonlyArray<Goal>>;
   readonly checks: () => Promise<ReadonlyArray<GoalCheck>>;
   readonly actions: (filter?: { readonly status?: Action["status"] }) => Promise<ReadonlyArray<Action>>;

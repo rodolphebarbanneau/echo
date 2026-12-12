@@ -13,14 +13,16 @@ import { spawnSync } from "node:child_process";
 import * as Fs from "node:fs";
 import * as Path from "node:path";
 import * as Process from "node:process";
-import { resolveVpBinary } from "./overlay.ts";
+import { ensureWebRoutes, resolveVpBinary } from "./overlay.ts";
 
 const REPO_ROOT = Path.resolve(import.meta.dirname, "..");
 const BUILD_DIR = Path.join(REPO_ROOT, ".build", "t3code");
 
 const ECHO_LINT_PATHS: ReadonlyArray<string> = [
   "apps/web/src/echo",
-  "apps/web/src/routes/_chat.settings.about.tsx",
+  ...Fs.readdirSync(Path.join(REPO_ROOT, "overlay", "web", "src", "routes"))
+    .filter((name) => name.endsWith(".tsx"))
+    .map((name) => "apps/web/src/routes/" + name),
   "apps/server/src/echo",
   "apps/desktop/src/updates/EchoGitHubUpdates.ts",
   "apps/desktop/src/updates/EchoGitHubUpdates.test.ts",
@@ -114,21 +116,26 @@ function main(): void {
   }
 
   const vp = resolveVpBinary();
+  ensureWebRoutes(BUILD_DIR, vp);
   const useShell = Process.platform === "win32" && !vp.toLowerCase().endsWith(".exe");
-  const result = spawnSync(vp, ["lint", "--format", "json", ...ECHO_LINT_PATHS], {
-    cwd: BUILD_DIR,
-    encoding: "utf8",
-    maxBuffer: 64 * 1024 * 1024,
-    shell: useShell,
-  });
+  const result = spawnSync(
+    vp,
+    ["exec", "--", "effect-tsgo", "vp", "lint", "--format", "json", ...ECHO_LINT_PATHS],
+    {
+      cwd: BUILD_DIR,
+      encoding: "utf8",
+      maxBuffer: 64 * 1024 * 1024,
+      shell: useShell,
+    },
+  );
 
   if (result.error) {
     throw result.error;
   }
 
   const rawStdout = (result.stdout ?? "").trim();
-  if (!rawStdout) {
-    console.error("[echo-lint] vp lint produced no JSON output.");
+  if (!rawStdout.startsWith("{") && !rawStdout.startsWith("[")) {
+    console.error("[echo-lint] Unable to read lint results.", rawStdout.slice(0, 2000));
     if (result.stderr) console.error(result.stderr);
     Process.exit(1);
   }

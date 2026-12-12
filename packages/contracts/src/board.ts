@@ -3,7 +3,7 @@ import {
   BoardId,
   BoardSlug,
   BoardWidgetId,
-  EchoProjectId,
+  SpaceId,
   NonNegativeInt,
   TrimmedNonEmptyString,
   WidgetId,
@@ -14,7 +14,7 @@ export type WidgetSize = typeof WidgetSize.Type;
 
 export const BuiltinWidgetSlug = Schema.Literals([
   "brief",
-  "by_project",
+  "by_space",
   "goals",
   "in_progress",
   "landed",
@@ -29,12 +29,16 @@ export type BuiltinWidgetSlug = typeof BuiltinWidgetSlug.Type;
 
 export const Board = Schema.Struct({
   id: BoardId,
-  echoProjectId: Schema.NullOr(EchoProjectId),
+  spaceId: Schema.NullOr(SpaceId),
   slug: BoardSlug,
   title: TrimmedNonEmptyString,
   position: NonNegativeInt,
 });
 export type Board = typeof Board.Type;
+
+// SHA-256 of canonical JSON "{}". Studio previews run with this configuration.
+export const EMPTY_WIDGET_CONFIG_DIGEST =
+  "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a";
 
 export const BoardWidget = Schema.Struct({
   id: BoardWidgetId,
@@ -44,5 +48,6 @@ export const BoardWidget = Schema.Struct({
   position: NonNegativeInt,
   hidden: Schema.Boolean,
   config: Schema.Record(Schema.String, Schema.Unknown),
+  configDigest: TrimmedNonEmptyString,
 });
 export type BoardWidget = typeof BoardWidget.Type;

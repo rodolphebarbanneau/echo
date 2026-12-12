@@ -1,5 +1,6 @@
-import type { EchoProjectId, EnvironmentId, ProjectPolicy, ThreadId } from "@echo/contracts";
-import type { EchoStore } from "../persistence/EchoStore.ts";
+import { epochMillis, isoAt } from "../time.ts";
+import type { SpaceId, EnvironmentId, SpacePolicy, ThreadId } from "@echo/contracts";
+import type { OrchestrationStore } from "../persistence/OrchestrationStore.ts";
 
 export interface BudgetCheckResult {
   readonly ok: boolean;
@@ -15,25 +16,25 @@ export interface RemainingBudgets {
 }
 
 /**
- * Per-project circuit breakers & budgets (Spec 5.7, 9.2).
+ * Per-space circuit breakers & budgets (Spec 5.7, 9.2).
  * Defaults: 12 orchestrator wakes/hour, 150/day, 3 auto-follow-ups without progress, 40 tool calls/wake.
  */
 export class Budgets {
-  private readonly store: EchoStore;
+  private readonly store: OrchestrationStore;
 
-  constructor(store: EchoStore) {
+  constructor(store: OrchestrationStore) {
     this.store = store;
   }
 
   getRemainingBudgets(
-    echoProjectId: EchoProjectId,
-    policy: ProjectPolicy,
-    now = Date.now(),
+    spaceId: SpaceId,
+    policy: SpacePolicy,
+    now = epochMillis(),
   ): RemainingBudgets {
-    const oneHourAgo = new Date(now - 60 * 60 * 1000).toISOString();
-    const oneDayAgo = new Date(now - 24 * 60 * 60 * 1000).toISOString();
-    const hourCount = this.store.countWakesSince(echoProjectId, oneHourAgo);
-    const dayCount = this.store.countWakesSince(echoProjectId, oneDayAgo);
+    const oneHourAgo = isoAt(now - 60 * 60 * 1000);
+    const oneDayAgo = isoAt(now - 24 * 60 * 60 * 1000);
+    const hourCount = this.store.countWakesSince(spaceId, oneHourAgo);
+    const dayCount = this.store.countWakesSince(spaceId, oneDayAgo);
     return {
       orchestratorRunsRemainingThisHour: Math.max(
         0,
@@ -48,9 +49,9 @@ export class Budgets {
     };
   }
 
-  checkWakeBudget(echoProjectId: EchoProjectId, policy: ProjectPolicy, now = Date.now()): BudgetCheckResult {
-    const oneDayAgo = new Date(now - 24 * 60 * 60 * 1000).toISOString();
-    const dayCount = this.store.countWakesSince(echoProjectId, oneDayAgo);
+  checkWakeBudget(spaceId: SpaceId, policy: SpacePolicy, now = epochMillis()): BudgetCheckResult {
+    const oneDayAgo = isoAt(now - 24 * 60 * 60 * 1000);
+    const dayCount = this.store.countWakesSince(spaceId, oneDayAgo);
     if (dayCount >= policy.budgets.orchestratorRunsPerDay) {
       return {
         ok: false,
@@ -59,8 +60,8 @@ export class Budgets {
       };
     }
 
-    const oneHourAgo = new Date(now - 60 * 60 * 1000).toISOString();
-    const hourCount = this.store.countWakesSince(echoProjectId, oneHourAgo);
+    const oneHourAgo = isoAt(now - 60 * 60 * 1000);
+    const hourCount = this.store.countWakesSince(spaceId, oneHourAgo);
     if (hourCount >= policy.budgets.orchestratorRunsPerHour) {
       return {
         ok: false,
@@ -75,7 +76,7 @@ export class Budgets {
   checkFollowUpBudget(
     environmentId: EnvironmentId,
     threadId: ThreadId,
-    policy: ProjectPolicy,
+    policy: SpacePolicy,
   ): BudgetCheckResult {
     const managed = this.store.getManagedThread(environmentId, threadId);
     if (!managed) return { ok: true };
@@ -89,7 +90,7 @@ export class Budgets {
     return { ok: true };
   }
 
-  checkToolCallBudget(toolCallsUsed: number, policy: ProjectPolicy): BudgetCheckResult {
+  checkToolCallBudget(toolCallsUsed: number, policy: SpacePolicy): BudgetCheckResult {
     if (toolCallsUsed >= policy.budgets.maxToolCallsPerRun) {
       return {
         ok: false,

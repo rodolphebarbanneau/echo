@@ -1,13 +1,20 @@
+import { boardDestination } from "../routes/echoRoutes";
+import { BoardTarget, boardTargetLabel, type BoardOption } from "./BoardTarget";
 import { selectBoardsForScope } from "@echo/client-runtime/state/boards";
-import { selectActiveProjects } from "@echo/client-runtime/state/projects";
-import { selectWidgetApproval } from "@echo/client-runtime/state/widgets";
+import { selectActiveSpaces } from "@echo/client-runtime/state/spaces";
+import {
+  selectWidgetApproval,
+  selectWidgetDisplaySnapshot,
+  selectWidgetSnapshot,
+} from "@echo/client-runtime/state/widgets";
 import {
   ECHO_RPC_METHODS,
   capabilitiesRequireApproval,
+  widgetDisplayTitle,
   type Board,
   type BuiltinWidgetSlug,
-  type EchoProject,
-  type EchoProjectId,
+  type Space,
+  type SpaceId,
   type EnvironmentId,
   type ThreadId,
   type WidgetCheckResult,
@@ -39,7 +46,6 @@ import {
   PanelRightIcon,
   PlayIcon,
   PlusIcon,
-  PuzzleIcon,
   RefreshCwIcon,
   RotateCcwIcon,
   SaveIcon,
@@ -49,9 +55,9 @@ import {
   Trash2Icon,
   Undo2Icon,
 } from "lucide-react";
-import { useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
+import { useEffect, useEffectEvent, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import { useEcho } from "../EchoProvider";
-import { useEchoSettingsModalChrome } from "../settings/EchoSettingsShell";
+import { useStudioChrome } from "../settings/StudioChrome";
 import { WIDGET_SIZE_ORDER, WIDGET_SIZE_SHORT } from "../boards/BoardView.logic";
 import {
   BUILTIN_WIDGET_META,
@@ -59,12 +65,8 @@ import {
   BuiltinWidgetContent,
   BuiltinWidgetIcon,
 } from "../boards/BuiltinWidgets";
-import {
-  EchoMark,
-  ProjectMonogram,
-  formatShortDate,
-  relativeTime,
-} from "../components/EchoBrand";
+import { formatShortDate, relativeTime } from "../components/EchoBrand";
+import { WorkspaceLoadingIndicator } from "../components/WorkspaceLoadingIndicator";
 import { acquireLockedComposerFocus } from "../components/lockedComposerFocus";
 import {
   Alert,
@@ -120,7 +122,9 @@ import {
   toastManager,
   useQuietThreadShell,
 } from "../t3";
+import { EditWidgetAppearance, WidgetIcon } from "./WidgetAppearance";
 import { WidgetBlockRenderer } from "./WidgetBlockRenderer";
+import { mergeWidgetFiles, selectWidgetSourceFile } from "./WidgetView.logic";
 import { extractCapabilityChips } from "./widgetCapabilities";
 
 type StudioTab = "preview" | "data" | "code" | "history";
@@ -197,9 +201,9 @@ export function WidgetView({ slug }: { readonly slug: WidgetSlug }) {
 }
 
 function WidgetViewInner({ slug }: { readonly slug: WidgetSlug }) {
-  const { state, status, error, rpc, mutate, retryConnection } = useEcho();
+  const { state, status, error, rpc, mutate, retryConnection, activeMasterEnvironmentId } = useEcho();
   const navigate = useNavigate();
-  const settingsChrome = useEchoSettingsModalChrome();
+  const settingsChrome = useStudioChrome();
 
   const renderModalTopBar = (rightControls?: ReactNode) =>
     settingsChrome ? (
@@ -215,7 +219,12 @@ function WidgetViewInner({ slug }: { readonly slug: WidgetSlug }) {
   const [activeTab, setActiveTab] = useState<StudioTab>("preview");
   const [files, setFiles] = useState<Record<string, string>>({});
   const [savedFiles, setSavedFiles] = useState<Record<string, string>>({});
-  const [hasLoadedInitialFiles, setHasLoadedInitialFiles] = useState(false);
+  const [loadedCommit, setLoadedCommit] = useState<string | null | undefined>(undefined);
+  const [conflicts, setConflicts] = useState<ReadonlyArray<string>>([]);
+  const [sourceFailure, setSourceFailure] = useState<{
+    readonly commit: string | null;
+    readonly message: string;
+  } | null>(null);
   const [activeFile, setActiveFile] = useState("index.ts");
   const [codeLayout, setCodeLayout] = useState<"editor" | "split">("editor");
   const [sdkRefOpen, setSdkRefOpen] = useState(false);
@@ -223,7 +232,7 @@ function WidgetViewInner({ slug }: { readonly slug: WidgetSlug }) {
   const [history, setHistory] = useState<ReadonlyArray<WidgetHistoryEntry>>([]);
   const [checkResult, setCheckResult] = useState<WidgetCheckResult | null>(null);
   const [previewSizeOverride, setPreviewSizeOverride] = useState<WidgetSize | null>(null);
-  const [previewProjectId, setPreviewProjectId] = useState<EchoProjectId | "home" | null>(null);
+  const [previewSpaceId, setPreviewSpaceId] = useState<SpaceId | "root" | null>(null);
   const [builderOpen, setBuilderOpen] = useState(
     () => typeof window === "undefined" || window.innerWidth >= 1024,
   );
@@ -238,9 +247,6 @@ function WidgetViewInner({ slug }: { readonly slug: WidgetSlug }) {
   const [deleting, setDeleting] = useState(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
 
-  const loadedCommitRef = useRef<string | null | undefined>(undefined);
-  const hasUnsavedChangesRef = useRef(false);
-  const activeFileRef = useRef("index.ts");
   const builderPaneRef = useRef<HTMLElement>(null);
   const ensuringBuilderRef = useRef(false);
   const releaseLockedFocusRef = useRef<(() => void) | null>(null);
@@ -254,27 +260,20 @@ function WidgetViewInner({ slug }: { readonly slug: WidgetSlug }) {
   const isCustom = widget?.kind === "custom";
   const isBuilding = isCustom && widget.status === "building";
   const widgetCommitSha = isCustom ? widget.gitCommitSha : undefined;
+  const sourceError = sourceFailure && sourceFailure.commit === widgetCommitSha
+    ? sourceFailure.message
+    : null;
   const waitingForInitialBuildCommit = isBuilding && widgetCommitSha === null;
-  const filesLoading = isCustom && !waitingForInitialBuildCommit && !hasLoadedInitialFiles;
-  const activeProjects = selectActiveProjects(state);
+  const filesLoading = isCustom && !waitingForInitialBuildCommit && loadedCommit === undefined;
+  const activeSpaces = selectActiveSpaces(state);
 
   const hasUnsavedChanges = Object.keys(files).some((name) => files[name] !== savedFiles[name]);
 
-  useEffect(() => {
-    hasUnsavedChangesRef.current = hasUnsavedChanges;
-  }, [hasUnsavedChanges]);
-
-  useEffect(() => {
-    activeFileRef.current = activeFile;
-  }, [activeFile]);
+  const canSave = hasUnsavedChanges && !busy && loadedCommit !== undefined &&
+    loadedCommit === widgetCommitSha && conflicts.length === 0 && !sourceError;
 
   // Resolve the dedicated builder thread on Echo Master for custom widgets.
-  const masterEnv = [...state.environments.values()].find((e) => e.role === "master") ?? null;
-  const masterEnvId: EnvironmentId | null =
-    ensuredBuilderThread?.environmentId ??
-    state.hello?.masterEnvironmentId ??
-    masterEnv?.environmentId ??
-    null;
+  const masterEnvId = activeMasterEnvironmentId ?? ensuredBuilderThread?.environmentId ?? null;
   const syncedBuilderThreadId: ThreadId | null = isCustom ? (widget.builderThreadId ?? null) : null;
   const builderThreadId: ThreadId | null =
     syncedBuilderThreadId ?? ensuredBuilderThread?.threadId ?? null;
@@ -290,29 +289,25 @@ function WidgetViewInner({ slug }: { readonly slug: WidgetSlug }) {
     if (builderThreadId !== null) return;
     if (builderEnsureError !== null) return;
     if (ensuringBuilderRef.current) return;
+    // WidgetViewInner is keyed by slug. A panel toggle or Strict Mode effect
+    // replay must not detach the sole listener to the in-flight request.
     ensuringBuilderRef.current = true;
-    let active = true;
     void mutate<{
       readonly environmentId: EnvironmentId;
       readonly threadId: ThreadId;
     }>(ECHO_RPC_METHODS.widgetsEnsureBuilderThread, { slug })
       .then((res) => {
-        if (!active) return;
         setEnsuredBuilderThread({
           environmentId: res.environmentId,
           threadId: res.threadId,
         });
       })
       .catch((err: unknown) => {
-        if (!active) return;
         setBuilderEnsureError(err instanceof Error ? err.message : String(err));
       })
       .finally(() => {
         ensuringBuilderRef.current = false;
       });
-    return () => {
-      active = false;
-    };
   }, [
     isCustom,
     builderOpen,
@@ -361,58 +356,42 @@ function WidgetViewInner({ slug }: { readonly slug: WidgetSlug }) {
     };
   }, [isCustom, builderOpen]);
 
-  // Strictly only read git files & history for custom widgets — never call on built-in slugs.
-  // Automatically reloads live whenever `widget.gitCommitSha` changes (e.g. after the builder thread commits),
-  // preserving unsaved local edits if `hasUnsavedChanges` is true.
+  const receiveSource = useEffectEvent((
+    incoming: Record<string, string>,
+    incomingHistory: ReadonlyArray<WidgetHistoryEntry>,
+    commit: string | null,
+  ) => {
+    const merged = mergeWidgetFiles(savedFiles, files, incoming, conflicts);
+    setSavedFiles(incoming);
+    setFiles(merged.files);
+    setConflicts(merged.conflicts);
+    setActiveFile(selectWidgetSourceFile(merged.files, activeFile));
+    setHistory(incomingHistory);
+    setLoadedCommit(commit);
+    setSourceFailure(null);
+  });
+
   useEffect(() => {
     if (!isCustom || widgetCommitSha === undefined || waitingForInitialBuildCommit) return;
-    if (loadedCommitRef.current === widgetCommitSha) return;
-    const isInitialLoad = loadedCommitRef.current === undefined;
+    if (sourceError !== null || loadedCommit === widgetCommitSha || status !== "connected" || busy) return;
     let active = true;
-    const load = async () => {
-      try {
-        const [loadedFiles, loadedHistory] = await Promise.all([
-          rpc<Record<string, string>>(ECHO_RPC_METHODS.widgetsReadFiles, { slug }),
-          rpc<ReadonlyArray<WidgetHistoryEntry>>(ECHO_RPC_METHODS.widgetsListHistory, { slug }),
-        ]);
-        if (!active) return;
-        loadedCommitRef.current = widgetCommitSha;
-        setSavedFiles(loadedFiles);
-        setHistory(loadedHistory);
-        if (isInitialLoad || !hasUnsavedChangesRef.current) {
-          setFiles(loadedFiles);
-          if (isInitialLoad || !(activeFileRef.current in loadedFiles)) {
-            const preferred =
-              Object.keys(loadedFiles).find((k) => k === "index.ts" || k === "index.tsx") ??
-              Object.keys(loadedFiles).find((k) => k === "widget.tsx" || k === "widget.ts") ??
-              Object.keys(loadedFiles).find(
-                (k) => k.startsWith("index.") || k.startsWith("widget."),
-              ) ??
-              Object.keys(loadedFiles)[0];
-            if (preferred) setActiveFile(preferred);
-          }
-        }
-      } catch (err) {
-        if (!active) return;
-        loadedCommitRef.current = widgetCommitSha;
-        if (!isBuilding) {
-          toastManager.add({
-            title: "Could not load widget source files",
-            description: err instanceof Error ? err.message : String(err),
-            type: "error",
-          });
-        }
-      } finally {
-        if (active && isInitialLoad) {
-          setHasLoadedInitialFiles(true);
-        }
+    void Promise.all([
+      rpc<Record<string, string>>(ECHO_RPC_METHODS.widgetsReadFiles, { slug }),
+      rpc<ReadonlyArray<WidgetHistoryEntry>>(ECHO_RPC_METHODS.widgetsListHistory, { slug }),
+    ]).then(([incoming, incomingHistory]) => {
+      if (active) receiveSource(incoming, incomingHistory, widgetCommitSha);
+    }).catch((err: unknown) => {
+      if (active) {
+        setSourceFailure({
+          commit: widgetCommitSha,
+          message: (err instanceof Error ? err.message : String(err)) || "Source unavailable",
+        });
       }
-    };
-    void load();
+    });
     return () => {
       active = false;
     };
-  }, [isCustom, isBuilding, loadedCommitRef, rpc, slug, waitingForInitialBuildCommit, widgetCommitSha]);
+  }, [busy, isCustom, loadedCommit, rpc, slug, sourceError, status, waitingForInitialBuildCommit, widgetCommitSha]);
 
   if (!widget && state.status === "connecting") {
     return (
@@ -463,30 +442,28 @@ function WidgetViewInner({ slug }: { readonly slug: WidgetSlug }) {
   const builtinSlug = !isCustom ? (widget.slug as BuiltinWidgetSlug) : null;
   const builtinMeta = builtinSlug ? BUILTIN_WIDGET_META[builtinSlug] : null;
   const title = isCustom
-    ? (widget.manifest?.title ?? widget.slug)
+    ? widgetDisplayTitle(widget)
     : builtinSlug
       ? (BUILTIN_WIDGET_TITLES[builtinSlug] ?? widget.slug)
       : widget.slug;
 
+  const description = widget.appearance?.description ?? widget.manifest?.description;
   const defaultPreviewSize: WidgetSize = isCustom
     ? (widget.manifest?.defaultSize ?? "l")
     : (builtinMeta?.defaultSize ?? "l");
   const previewSize = previewSizeOverride ?? defaultPreviewSize;
 
   // Build list of compatible boards for placements
-  const compatibleBoards: Array<{
-    readonly board: Board;
-    readonly project: EchoProject | null;
-  }> = [];
-  if (!builtinMeta || builtinMeta.scopes === "both" || builtinMeta.scopes === "home") {
+  const compatibleBoards: BoardOption[] = [];
+  if (!builtinMeta || builtinMeta.scopes === "both" || builtinMeta.scopes === "root") {
     for (const board of selectBoardsForScope(state, null)) {
-      compatibleBoards.push({ board, project: null });
+      compatibleBoards.push({ board, space: null });
     }
   }
-  if (!builtinMeta || builtinMeta.scopes === "both" || builtinMeta.scopes === "project") {
-    for (const proj of activeProjects) {
+  if (!builtinMeta || builtinMeta.scopes === "both" || builtinMeta.scopes === "space") {
+    for (const proj of activeSpaces) {
       for (const board of selectBoardsForScope(state, proj.id)) {
-        compatibleBoards.push({ board, project: proj });
+        compatibleBoards.push({ board, space: proj });
       }
     }
   }
@@ -494,10 +471,10 @@ function WidgetViewInner({ slug }: { readonly slug: WidgetSlug }) {
   const placements = [...state.boardWidgets.values()].flatMap((bw) => {
     const board = state.boards.get(bw.boardId);
     if (bw.widgetId !== widget.id || !board) return [];
-    const project = board.echoProjectId
-      ? (state.projects.get(board.echoProjectId) ?? null)
+    const space = board.spaceId
+      ? (state.spaces.get(board.spaceId) ?? null)
       : null;
-    return [{ bw, board, project }];
+    return [{ bw, board, space }];
   });
   const placementByBoardId = new Map(placements.map((p) => [p.board.id, p.bw]));
   const visiblePlacementCount = placements.filter((p) => !p.bw.hidden).length;
@@ -505,47 +482,28 @@ function WidgetViewInner({ slug }: { readonly slug: WidgetSlug }) {
   const pendingBoard = widget.pendingBoardId
     ? (state.boards.get(widget.pendingBoardId) ?? null)
     : null;
-  const pendingBoardProject = pendingBoard?.echoProjectId
-    ? (state.projects.get(pendingBoard.echoProjectId) ?? null)
+  const pendingBoardSpace = pendingBoard?.spaceId
+    ? (state.spaces.get(pendingBoard.spaceId) ?? null)
     : null;
   const pendingBoardLabel = pendingBoard
-    ? pendingBoardProject
-      ? `${pendingBoardProject.name} · ${pendingBoard.title}`
-      : `Home · ${pendingBoard.title}`
+    ? boardTargetLabel({ board: pendingBoard, space: pendingBoardSpace })
     : null;
 
-  const navigateToBoard = (board: Board, project: EchoProject | null) => {
-    if (project) {
-      if (board.slug === "board") {
-        void navigate({
-          to: "/echo/projects/$projectId/board",
-          params: { projectId: project.id },
-        });
-      } else {
-        void navigate({
-          to: "/echo/projects/$projectId/boards/$slug",
-          params: { projectId: project.id, slug: board.slug },
-        });
-      }
-    } else if (board.slug === "board") {
-      void navigate({ to: "/echo/board" });
-    } else {
-      void navigate({
-        to: "/echo/boards/$slug",
-        params: { slug: board.slug },
-      });
-    }
+  const navigateToBoard = (board: Board, space: Space | null) => {
+    const spaceId = space?.id ?? null;
+    const first = selectBoardsForScope(state, spaceId)[0];
+    void navigate(boardDestination(spaceId, board.slug, first?.slug));
   };
 
   const handleToggleBoardPlacement = async (
     board: Board,
-    project: EchoProject | null,
+    space: Space | null,
     action: "place" | "restore" | "hide" | "remove",
     sizeOverride?: WidgetSize,
   ) => {
     if (isBuilding && (action === "place" || action === "restore")) return;
     const existing = placementByBoardId.get(board.id);
-    const label = project ? `${project.name} · ${board.title}` : `Home · ${board.title}`;
+    const label = boardTargetLabel({ board, space });
     setBoardBusyId(board.id);
     try {
       if (action === "place") {
@@ -607,19 +565,19 @@ function WidgetViewInner({ slug }: { readonly slug: WidgetSlug }) {
 
   /* ── Built-in panel info view ─────────────────────────────────────────────── */
   if (!isCustom && builtinSlug) {
-    const needsProjectScope = Boolean(builtinMeta && builtinMeta.scopes === "project");
-    const supportsProjectScope = Boolean(
+    const needsSpaceScope = Boolean(builtinMeta && builtinMeta.scopes === "space");
+    const supportsSpaceScope = Boolean(
       builtinMeta &&
-        (builtinMeta.scopes === "project" ||
-          (builtinMeta.scopes === "both" && activeProjects.length > 0)),
+        (builtinMeta.scopes === "space" ||
+          (builtinMeta.scopes === "both" && activeSpaces.length > 0)),
     );
-    const resolvedPreviewProjectId: EchoProjectId | null =
-      previewProjectId === "home"
+    const resolvedPreviewSpaceId: SpaceId | null =
+      previewSpaceId === "root"
         ? null
-        : previewProjectId !== null && state.projects.has(previewProjectId)
-          ? previewProjectId
-          : needsProjectScope
-            ? (activeProjects[0]?.id ?? null)
+        : previewSpaceId !== null && state.spaces.has(previewSpaceId)
+          ? previewSpaceId
+          : needsSpaceScope
+            ? (activeSpaces[0]?.id ?? null)
             : null;
 
     return (
@@ -666,36 +624,36 @@ function WidgetViewInner({ slug }: { readonly slug: WidgetSlug }) {
                 </ToggleGroup>
               </div>
 
-              {supportsProjectScope ? (
+              {supportsSpaceScope ? (
                 <div className="flex items-center gap-2">
                   <span className="text-xs font-medium text-muted-foreground">Scope</span>
                   <Select
-                    value={resolvedPreviewProjectId ?? "home"}
+                    value={resolvedPreviewSpaceId ?? "root"}
                     onValueChange={(val) => {
-                      if (val === "home") {
-                        setPreviewProjectId("home");
+                      if (val === "root") {
+                        setPreviewSpaceId("root");
                       } else if (typeof val === "string") {
-                        setPreviewProjectId(val as EchoProjectId);
+                        setPreviewSpaceId(val as SpaceId);
                       }
                     }}
                   >
                     <SelectTrigger
                       size="compact"
                       className="w-44"
-                      aria-label="Preview project scope"
+                      aria-label="Preview space scope"
                     >
                       <SelectValue>
-                        {resolvedPreviewProjectId
-                          ? (state.projects.get(resolvedPreviewProjectId)?.name ??
-                            "Select project")
-                          : "Home (all projects)"}
+                        {resolvedPreviewSpaceId
+                          ? (state.spaces.get(resolvedPreviewSpaceId)?.name ??
+                            "Select space")
+                          : "All Spaces"}
                       </SelectValue>
                     </SelectTrigger>
                     <SelectPopup>
-                      {!needsProjectScope ? (
-                        <SelectItem value="home">Home (all projects)</SelectItem>
+                      {!needsSpaceScope ? (
+                        <SelectItem value="root">All Spaces</SelectItem>
                       ) : null}
-                      {activeProjects.map((proj) => (
+                      {activeSpaces.map((proj) => (
                         <SelectItem key={proj.id} value={proj.id}>
                           {proj.name}
                         </SelectItem>
@@ -718,7 +676,7 @@ function WidgetViewInner({ slug }: { readonly slug: WidgetSlug }) {
                 <BuiltinWidgetContent
                   slug={builtinSlug}
                   state={state}
-                  echoProjectId={resolvedPreviewProjectId}
+                  spaceId={resolvedPreviewSpaceId}
                 />
               </div>
             </div>
@@ -734,17 +692,14 @@ function WidgetViewInner({ slug }: { readonly slug: WidgetSlug }) {
             >
               {compatibleBoards.length === 0 ? (
                 <p className="px-4 py-4 text-xs text-muted-foreground">
-                  No compatible boards yet. Create a project first to place this panel.
+                  No compatible boards yet. Create a space first to place this panel.
                 </p>
               ) : (
-                compatibleBoards.map(({ board, project }) => {
+                compatibleBoards.map(({ board, space }) => {
                   const existing = placementByBoardId.get(board.id);
                   const isVisible = Boolean(existing && !existing.hidden);
                   const isHidden = Boolean(existing && existing.hidden);
                   const rowBusy = boardBusyId === board.id;
-                  const boardLabel = project
-                    ? `${project.name} · ${board.title}`
-                    : `Home · ${board.title}`;
 
                   return (
                     <div
@@ -752,19 +707,10 @@ function WidgetViewInner({ slug }: { readonly slug: WidgetSlug }) {
                       className="flex flex-wrap items-center justify-between gap-3 px-4 py-3"
                     >
                       <InlineButton
-                        className="min-w-0 gap-2.5 text-left text-sm"
-                        onClick={() => navigateToBoard(board, project)}
+                        className="min-w-0 gap-2.5 text-left text-sm font-medium text-foreground"
+                        onClick={() => navigateToBoard(board, space)}
                       >
-                        {project ? (
-                          <ProjectMonogram
-                            name={project.name}
-                            color={project.color}
-                            size="sm"
-                          />
-                        ) : (
-                          <LayoutGridIcon className="size-3.5 shrink-0 text-muted-foreground" />
-                        )}
-                        <span className="truncate font-medium text-foreground">{boardLabel}</span>
+                        <BoardTarget board={board} space={space} />
                         {isHidden ? (
                           <Badge variant="outline" size="sm">
                             Hidden
@@ -787,7 +733,7 @@ function WidgetViewInner({ slug }: { readonly slug: WidgetSlug }) {
                               <SelectTrigger
                                 size="compact"
                                 className="w-24"
-                                aria-label={`Size on ${boardLabel}`}
+                                aria-label={`Size on ${boardTargetLabel({ board, space })}`}
                               >
                                 <SelectValue>{WIDGET_SIZE_SHORT[existing.size]}</SelectValue>
                               </SelectTrigger>
@@ -804,7 +750,7 @@ function WidgetViewInner({ slug }: { readonly slug: WidgetSlug }) {
                               variant="ghost-muted"
                               disabled={rowBusy}
                               onClick={() =>
-                                void handleToggleBoardPlacement(board, project, "hide")
+                                void handleToggleBoardPlacement(board, space, "hide")
                               }
                             >
                               <EyeOffIcon className="size-3" />
@@ -819,7 +765,7 @@ function WidgetViewInner({ slug }: { readonly slug: WidgetSlug }) {
                             onClick={() =>
                               void handleToggleBoardPlacement(
                                 board,
-                                project,
+                                space,
                                 isHidden ? "restore" : "place",
                               )
                             }
@@ -841,13 +787,7 @@ function WidgetViewInner({ slug }: { readonly slug: WidgetSlug }) {
   }
 
   /* ── Custom Widget Studio ─────────────────────────────────────────────────── */
-  const exactSizeSnapshot =
-    [...state.widgetSnapshots.values()].find(
-      (s) => s.widgetId === widget.id && s.size === previewSize,
-    ) ?? null;
-  const fallbackSnapshot =
-    [...state.widgetSnapshots.values()].find((s) => s.widgetId === widget.id) ?? null;
-  const widgetSnapshot = exactSizeSnapshot ?? fallbackSnapshot;
+  const widgetSnapshot = selectWidgetDisplaySnapshot(state, widget.id, previewSize);
   const showingFallbackSize = Boolean(widgetSnapshot && widgetSnapshot.size !== previewSize);
 
   const reqApproval = widget.manifest
@@ -891,21 +831,18 @@ function WidgetViewInner({ slug }: { readonly slug: WidgetSlug }) {
         );
 
   const handleSave = async (runAfterSave = false) => {
-    if (busy || !hasUnsavedChanges) return;
+    if (!canSave) return;
     setBusy(true);
     try {
       const updated = await mutate<{ readonly status?: string }>(ECHO_RPC_METHODS.widgetsSaveFiles, {
         slug,
+        baseCommitSha: loadedCommit,
         files,
         commitMessage: commitMessage.trim() || `Update ${slug}`,
       });
       setSavedFiles({ ...files });
       setCommitMessage("");
-      const updatedHistory = await rpc<ReadonlyArray<WidgetHistoryEntry>>(
-        ECHO_RPC_METHODS.widgetsListHistory,
-        { slug },
-      );
-      setHistory(updatedHistory);
+      // The new commit triggers a source and history refresh through the live feed.
 
       if (runAfterSave && updated?.status !== "needs_approval" && updated?.status !== "invalid") {
         try {
@@ -943,6 +880,8 @@ function WidgetViewInner({ slug }: { readonly slug: WidgetSlug }) {
 
   const handleDiscardChanges = () => {
     setFiles({ ...savedFiles });
+    setActiveFile(selectWidgetSourceFile(savedFiles, activeFile));
+    setConflicts([]);
     toastManager.add({ title: "Discarded unsaved edits" });
   };
 
@@ -995,10 +934,7 @@ function WidgetViewInner({ slug }: { readonly slug: WidgetSlug }) {
   const handlePreviewSizeChange = (nextSize: WidgetSize) => {
     setPreviewSizeOverride(nextSize);
     if (widget.status !== "ok" || busy) return;
-    const hasExact = [...state.widgetSnapshots.values()].some(
-      (s) => s.widgetId === widget.id && s.size === nextSize,
-    );
-    if (!hasExact) {
+    if (!selectWidgetSnapshot(state, widget.id, nextSize)) {
       void handleRefreshForSize(nextSize, { silentSuccess: true });
     }
   };
@@ -1011,7 +947,11 @@ function WidgetViewInner({ slug }: { readonly slug: WidgetSlug }) {
         includeExec
           ? ECHO_RPC_METHODS.widgetsApproveExec
           : ECHO_RPC_METHODS.widgetsApproveCapabilities,
-        { widgetId: widget.id },
+        {
+          widgetId: widget.id,
+          codeDigest: widget.codeDigest,
+          manifestDigest: widget.manifestDigest,
+        },
       );
       toastManager.add({
         title: "Capabilities approved for current code digest",
@@ -1084,17 +1024,10 @@ function WidgetViewInner({ slug }: { readonly slug: WidgetSlug }) {
   };
 
   const handleRestoreCommit = async (commitSha: string) => {
-    if (busy) return;
+    if (busy || hasUnsavedChanges) return;
     setBusy(true);
     try {
       await mutate(ECHO_RPC_METHODS.widgetsRestore, { slug, commitSha });
-      const [restoredFiles, updatedHistory] = await Promise.all([
-        rpc<Record<string, string>>(ECHO_RPC_METHODS.widgetsReadFiles, { slug }),
-        rpc<ReadonlyArray<WidgetHistoryEntry>>(ECHO_RPC_METHODS.widgetsListHistory, { slug }),
-      ]);
-      setFiles(restoredFiles);
-      setSavedFiles(restoredFiles);
-      setHistory(updatedHistory);
       toastManager.add({
         title: `Restored ${commitSha.slice(0, 7)}`,
         type: "success",
@@ -1335,10 +1268,11 @@ function WidgetViewInner({ slug }: { readonly slug: WidgetSlug }) {
                 <div className="space-y-1.5">
                   <div className="flex min-h-8 flex-wrap items-center justify-between gap-x-3 gap-y-2">
                     <div className="flex min-w-0 items-center gap-2">
-                      <PuzzleIcon className="size-4.5 shrink-0 text-muted-foreground" />
+                      <WidgetIcon widget={widget} size={18} />
                       <h1 className="truncate text-lg leading-7 font-semibold tracking-[-0.02em] text-foreground">
                         {title}
                       </h1>
+                      <EditWidgetAppearance key={widget.id} widget={widget} />
                       {isBuilding ? (
                         <Badge variant="info" size="sm">
                           <Spinner size="xs" />
@@ -1401,7 +1335,7 @@ function WidgetViewInner({ slug }: { readonly slug: WidgetSlug }) {
                               </p>
                             ) : (
                               <ul className="max-h-72 divide-y divide-border overflow-y-auto">
-                                {compatibleBoards.map(({ board, project }) => {
+                                {compatibleBoards.map(({ board, space }) => {
                                   const existing = placementByBoardId.get(board.id);
                                   const isVisible = Boolean(existing && !existing.hidden);
                                   const isHidden = Boolean(existing && existing.hidden);
@@ -1413,21 +1347,8 @@ function WidgetViewInner({ slug }: { readonly slug: WidgetSlug }) {
                                       className="flex flex-col gap-2 px-1 py-2 text-xs"
                                     >
                                       <div className="flex items-center justify-between gap-2">
-                                        <div className="flex min-w-0 items-center gap-2">
-                                          {project ? (
-                                            <ProjectMonogram
-                                              name={project.name}
-                                              color={project.color}
-                                              size="xs"
-                                            />
-                                          ) : (
-                                            <LayoutGridIcon className="size-3.5 shrink-0 text-muted-foreground" />
-                                          )}
-                                          <span className="truncate font-medium text-foreground">
-                                            {project
-                                              ? `${project.name} · ${board.title}`
-                                              : `Home · ${board.title}`}
-                                          </span>
+                                        <div className="min-w-0 font-medium text-foreground">
+                                          <BoardTarget board={board} space={space} />
                                         </div>
 
                                         {isVisible ? (
@@ -1438,7 +1359,7 @@ function WidgetViewInner({ slug }: { readonly slug: WidgetSlug }) {
                                             onClick={() =>
                                               void handleToggleBoardPlacement(
                                                 board,
-                                                project,
+                                                space,
                                                 "remove",
                                               )
                                             }
@@ -1454,7 +1375,7 @@ function WidgetViewInner({ slug }: { readonly slug: WidgetSlug }) {
                                             onClick={() =>
                                               void handleToggleBoardPlacement(
                                                 board,
-                                                project,
+                                                space,
                                                 isHidden ? "restore" : "place",
                                               )
                                             }
@@ -1537,9 +1458,9 @@ function WidgetViewInner({ slug }: { readonly slug: WidgetSlug }) {
                     </Menu>
                   </div>
                   </div>
-                  {widget.manifest?.description ? (
-                    <p className="max-w-[62ch] text-sm leading-relaxed text-muted-foreground">
-                      {widget.manifest.description}
+                  {description ? (
+                    <p className="max-w-[62ch] text-sm leading-relaxed wrap-anywhere text-muted-foreground">
+                      {description}
                     </p>
                   ) : null}
                 </div>
@@ -1571,6 +1492,37 @@ function WidgetViewInner({ slug }: { readonly slug: WidgetSlug }) {
                   ))}
                 </ToggleGroup>
               </header>
+              {sourceError && (activeTab === "code" || activeTab === "history") ? (
+                <Alert variant="warning">
+                  <AlertTitle>Could not load widget source</AlertTitle>
+                  <AlertDescription>
+                    <p>{sourceError}</p>
+                    <Button
+                      size="xs"
+                      variant="outline"
+                      onClick={() => setSourceFailure(null)}
+                    >
+                      Retry
+                    </Button>
+                  </AlertDescription>
+                </Alert>
+              ) : null}
+              {activeTab === "code" && conflicts.length > 0 ? (
+                <Alert variant="warning">
+                  <AlertTitle>Files changed while you were editing</AlertTitle>
+                  <AlertDescription>
+                    <p>Saving will replace the latest version of {conflicts.join(", ")}.</p>
+                    <div className="flex gap-2">
+                      <Button size="xs" variant="outline" onClick={() => setConflicts([])}>
+                        Keep my edits
+                      </Button>
+                      <Button size="xs" variant="outline" onClick={handleDiscardChanges}>
+                        Discard all edits
+                      </Button>
+                    </div>
+                  </AlertDescription>
+                </Alert>
+              ) : null}
               {/* Capability approval banner */}
               {widget.status === "needs_approval" && reqApproval ? (
                 <Alert variant="warning">
@@ -1684,7 +1636,7 @@ function WidgetViewInner({ slug }: { readonly slug: WidgetSlug }) {
                   <div className="rounded-xl border border-border/60 bg-card p-6">
                     <div className={cn("@container/tile min-w-0", previewWidthClass(previewSize))}>
                       <header className="mb-3 flex h-7 items-center gap-2">
-                        <PuzzleIcon className="size-3.5 shrink-0 text-muted-foreground" />
+                        <WidgetIcon widget={widget} />
                         <h2 className="truncate text-sm font-medium text-foreground">{title}</h2>
                       </header>
                       {renderCustomPreviewBody()}
@@ -1840,32 +1792,19 @@ function WidgetViewInner({ slug }: { readonly slug: WidgetSlug }) {
                         <div className="px-4 py-3.5 text-xs text-muted-foreground">
                           {isBuilding && pendingBoardLabel
                             ? `Will be placed on ${pendingBoardLabel} automatically once the build completes.`
-                            : 'Not placed on any board yet. Use "Add to board" above to place it on Home or a project board.'}
+                            : 'Not placed on any board yet. Use "Add to board" above to place it on a board.'}
                         </div>
                       ) : (
-                        placements.map(({ bw, board, project }) => (
+                        placements.map(({ bw, board, space }) => (
                           <Button
                             key={bw.id}
                             variant="ghost"
                             size="multiline"
                             className="w-full justify-between rounded-none border-0 px-4 py-3 text-left text-xs font-normal first:rounded-t-xl last:rounded-b-xl before:rounded-none"
-                            onClick={() => navigateToBoard(board, project)}
+                            onClick={() => navigateToBoard(board, space)}
                           >
-                            <div className="flex min-w-0 items-center gap-2.5">
-                              {project ? (
-                                <ProjectMonogram
-                                  name={project.name}
-                                  color={project.color}
-                                  size="xs"
-                                />
-                              ) : (
-                                <LayoutGridIcon className="size-3.5 shrink-0 text-muted-foreground" />
-                              )}
-                              <span className="truncate text-sm font-medium text-foreground">
-                                {project
-                                  ? `${project.name} · ${board.title}`
-                                  : `Home · ${board.title}`}
-                              </span>
+                            <div className="min-w-0 text-sm font-medium text-foreground">
+                              <BoardTarget board={board} space={space} />
                             </div>
                             <div className="flex shrink-0 items-center gap-1.5">
                               {bw.hidden ? (
@@ -1916,7 +1855,7 @@ function WidgetViewInner({ slug }: { readonly slug: WidgetSlug }) {
               ) : null}
 
               {/* TAB 3: Code */}
-              {activeTab === "code" ? (
+              {activeTab === "code" && !(filesLoading && sourceError) ? (
                 filesLoading ? (
                   <div className="space-y-3">
                     <Skeleton className="h-8 w-56 rounded-lg" />
@@ -1990,6 +1929,7 @@ function WidgetViewInner({ slug }: { readonly slug: WidgetSlug }) {
                       <div className="space-y-3">
                         <Textarea
                           spellCheck={false}
+                          disabled={busy}
                           aria-label={`Source code for ${activeFile}`}
                           className="bg-code [&_textarea]:[field-sizing:fixed] [&_textarea]:h-[460px] [&_textarea]:overflow-y-auto [&_textarea]:font-mono [&_textarea]:text-xs [&_textarea]:leading-relaxed"
                           value={files[activeFile] ?? ""}
@@ -2028,7 +1968,7 @@ function WidgetViewInner({ slug }: { readonly slug: WidgetSlug }) {
                           <Button
                             size="compact"
                             variant="outline"
-                            disabled={!hasUnsavedChanges || busy}
+                            disabled={!canSave}
                             onClick={() => void handleSave(false)}
                           >
                             <SaveIcon className="size-3.5" />
@@ -2036,7 +1976,7 @@ function WidgetViewInner({ slug }: { readonly slug: WidgetSlug }) {
                           </Button>
                           <Button
                             size="compact"
-                            disabled={!hasUnsavedChanges || busy}
+                            disabled={!canSave}
                             onClick={() => void handleSave(true)}
                           >
                             {busy ? <Spinner size="xs" /> : <PlayIcon className="size-3.5" />}
@@ -2134,7 +2074,7 @@ export default defineWidget({
                               </h4>
                               <ul className="space-y-1 font-mono text-2xs text-muted-foreground">
                                 <li>
-                                  <span className="text-foreground">ctx.echo</span>: projects(),
+                                  <span className="text-foreground">ctx.echo</span>: spaces(),
                                   goals(), checks(), actions(), getState()
                                 </li>
                                 <li>
@@ -2189,7 +2129,7 @@ export default defineWidget({
               ) : null}
 
               {/* TAB 4: History */}
-              {activeTab === "history" ? (
+              {activeTab === "history" && !(filesLoading && sourceError) ? (
                 filesLoading ? (
                   <div className="space-y-2">
                     <Skeleton className="h-14 w-full rounded-xl" />
@@ -2235,7 +2175,8 @@ export default defineWidget({
                               <Button
                                 size="xs"
                                 variant="outline"
-                                disabled={busy}
+                                disabled={busy || hasUnsavedChanges}
+                                title={hasUnsavedChanges ? "Save or discard edits before restoring" : undefined}
                                 onClick={() => void handleRestoreCommit(entry.commitSha)}
                               >
                                 <RotateCcwIcon className="size-3" />
@@ -2352,12 +2293,8 @@ export default defineWidget({
                   </Button>
                 </div>
               ) : (
-                <div className="flex flex-1 flex-col items-center justify-center gap-3 bg-background px-5 py-6 text-center text-foreground">
-                  <EchoMark size={30} working />
-                  <div className="inline-flex items-center gap-2 text-xs text-muted-foreground">
-                    <Spinner size="xs" />
-                    <span>Preparing widget builder…</span>
-                  </div>
+                <div className="flex flex-1 items-center justify-center bg-background px-5 py-6">
+                  <WorkspaceLoadingIndicator message="Preparing widget builder…" />
                 </div>
               )}
             </div>

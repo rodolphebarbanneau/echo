@@ -1,0 +1,595 @@
+diff --git a/apps/web/src/components/CommandPalette.browser.test.tsx b/apps/web/src/components/CommandPalette.browser.test.tsx
+--- a/apps/web/src/components/CommandPalette.browser.test.tsx
++++ b/apps/web/src/components/CommandPalette.browser.test.tsx
+@@ -11,6 +11,7 @@
+ import type { Project, Thread } from "../types";
+ import { CommandPalette } from "./CommandPalette";
+
++vi.mock("../echo/EchoProvider", () => import("../echo/sidebar/emptyProvider.fixture"));
+ const entities = vi.hoisted(() => ({
+   projects: [] as ReadonlyArray<Project>,
+   threads: [] as ReadonlyArray<Thread>,
+diff --git a/apps/web/src/components/CommandPalette.composition.browser.test.tsx b/apps/web/src/components/CommandPalette.composition.browser.test.tsx
+--- a/apps/web/src/components/CommandPalette.composition.browser.test.tsx
++++ b/apps/web/src/components/CommandPalette.composition.browser.test.tsx
+@@ -14,6 +14,7 @@
+ import { projectEnvironment } from "../state/projects";
+ import { sourceControlEnvironment } from "../state/sourceControl";
+
++vi.mock("../echo/EchoProvider", () => import("../echo/sidebar/emptyProvider.fixture"));
+ const createdProject = {
+   _tag: "Success",
+   value: { projectId: "project-created", workspaceRoot: "/workspace/new-project" },
+diff --git a/apps/web/src/components/CommandPalette.tsx b/apps/web/src/components/CommandPalette.tsx
+--- a/apps/web/src/components/CommandPalette.tsx
++++ b/apps/web/src/components/CommandPalette.tsx
+@@ -109,6 +109,8 @@
+ import { type DraftId, useComposerDraftStore } from "../composerDraftStore";
+ import { isDesktopLocalConnectionTarget } from "../connection/desktopLocal";
+ import { useDesktopLocalBootstraps } from "../connection/useDesktopLocalBootstraps";
++import { useSpaceCommands } from "../echo/sidebar/useSpaceCommands";
++import { currentThreadProject } from "../echo/sidebar/threadDestinations";
+ import { useHandleNewThread } from "../hooks/useHandleNewThread";
+ import { useActiveCopyReferenceTarget } from "../hooks/useActiveCopyReferenceTarget";
+ import { copyActiveReference } from "../lib/copyThreadReference";
+@@ -750,8 +752,11 @@
+     defaultProjectRef,
+     handleNewThread,
+   });
++  const spaceCommands = useSpaceCommands(threads, activeDraftThread, projectGroups, {
++    projects, environments, intent: props.openIntent, views: viewStack,
++  });
+   const projectPickerEntries = buildSidebarProjectPickerEntries({
+-    groups: pickableProjectGroups(projectGroups),
++    groups: spaceCommands.splitGroups(pickableProjectGroups(projectGroups)),
+     preferredProjectRef: contextualProjectRef,
+   });
+   const pickerProjects = projectPickerEntries.map(({ group, targetProject }) => ({
+@@ -770,7 +775,7 @@
+   const rowOrderKey = (prefix: string) => (item: CommandPaletteActionItem) =>
+     projectGroupByTargetKey.get(item.value.slice(prefix.length + 1))?.projectKey ?? item.value;
+   const projectPin = (project: CommandPaletteProject) => {
+-    const group = projectGroupByTargetKey.get(`${project.environmentId}:${project.id}`);
++    const group = spaceCommands.pinGroup(project);
+     return group && canPinProjectGroup(group)
+       ? {
+           name: group.displayName,
+@@ -794,6 +799,7 @@
+   };
+   const addProjectEnvironmentOptions = (() => {
+     const options = environments
++      .filter((environment) => spaceCommands.allowsMachine(environment.environmentId))
+       .filter((environment) => canCreateProjectInEnvironment(environment.connection.phase))
+       .map((environment): AddProjectEnvironmentOption => {
+         const isPrimary = environment.entry.target._tag === "PrimaryConnectionTarget";
+@@ -890,6 +896,7 @@
+         )
+       : "";
+   const canBrowsePaths =
++    !spaceCommands.pickingProject &&
+     browseEnvironmentId !== null && !isRemoteProjectRepositoryStep && newProjectFlow === null;
+   const browsePath = getFilesystemBrowsePath(query, browseEnvironmentPlatform, canBrowsePaths);
+   const isBrowsing = browsePath.isBrowsing;
+@@ -1394,6 +1401,7 @@
+       });
+     }
+
++    if (spaceCommands.assigning) return spaceCommands.cloneSources(environmentId, sourceItems);
+     return [{ value: `sources:${environmentId}`, label: gt`Sources`, items: sourceItems }];
+   };
+
+@@ -1550,13 +1558,13 @@
+
+   const actionItems: Array<CommandPaletteActionItem | CommandPaletteSubmenuItem> = [];
+
+-  if (projects.length > 0) {
++  {
+     const activeProjectTitle =
+       projectPickerEntries.find((entry) => entry.isPreferred)?.group.displayName ??
+       currentProject?.title ??
+       null;
+
+-    if (activeProjectTitle) {
++    if (activeProjectTitle && currentThreadProject({ activeThread, activeDraftThread }, projects)) {
+       actionItems.push({
+         kind: "action",
+         value: "action:new-thread",
+@@ -1586,6 +1594,7 @@
+     actionItems.push({
+       kind: "submenu",
+       value: "action:new-thread-in",
++      shortcutCommand: "chat.new",
+       searchTerms: ["new thread", "project", "pick", "choose", "select"],
+       title: gt`New thread in...`,
+       icon: <SquarePenIcon className={ITEM_ICON_CLASS} />,
+@@ -1924,7 +1933,8 @@
+       openAddProjectFlow();
+     },
+   };
+-  actionItems.push(addProjectAction);
++  actionItems.push(spaceCommands.addProjectAction(addProjectAction), ...spaceCommands.actions);
++  if (deferredQuery.trim()) actionItems.push(...spaceCommands.searchItems);
+
+   if (wslAddProjectEnvironmentOption) {
+     actionItems.push({
+@@ -2139,18 +2149,14 @@
+           buildPaletteRemoteSourceReadiness(sourceControlDiscovery.data, messages),
+         )
+       : currentView?.groups[0]?.value === ADD_PROJECT_ENTRY_GROUP
+-        ? addProjectEntryGroups()
++        ? spaceCommands.addProjectGroups(addProjectEntryGroups, orderedAddProjectEnvironmentOptions, {
++            browse: startAddProjectBrowse, clone: startAddProjectSourceSelection,
++            create: newProjectEnvironmentOptions.length ? openNewProjectFlow : null,
++          })
+         : currentView?.groups[0]?.value === "environments"
+           ? addProjectEnvironmentGroups
+           : currentView?.groups[0]?.value === NEW_THREAD_IN_GROUP
+-            ? [
+-                {
+-                  value: NEW_THREAD_IN_GROUP,
+-                  label: gt`Projects`,
+-                  // Every project archived and no "No project" home leaves only adding one.
+-                  items: projectThreadItems.length > 0 ? projectThreadItems : [addProjectAction],
+-                },
+-              ]
++            ? spaceCommands.threadGroups(projectThreadItems, addProjectAction)
+             : currentView?.groups[0]?.value.startsWith(PORT_FORWARD_GROUP_PREFIX) && portForwardItem
+               ? portForwardItem.groups
+               : currentView?.groups[0]?.value === "themes"
+@@ -2166,7 +2172,7 @@
+       activeGroups,
+       query: deferredQuery,
+       isInSubmenu: currentView !== null,
+-      ...(deferredQuery.trim().length > 0
++      ...(!spaceCommands.assigning && deferredQuery.trim().length > 0
+         ? {
+             allOptions: {
+               rootGroups,
+@@ -2207,7 +2213,7 @@
+   );
+   // Jump shortcuts number the project rows as shown, so a pin cannot move a number to another row.
+   const filteredGroups = searchedGroups.map((group) => {
+-    if (group.value !== NEW_THREAD_IN_GROUP) return group;
++    if (group.value !== NEW_THREAD_IN_GROUP && group.value !== "other-projects") return group;
+     const jumpItems = new Map(
+       enumerateCommandPaletteItems(
+         group.items.filter(
+@@ -2346,6 +2352,8 @@
+           input: { projectId: existing.id, archived: false },
+         }).then((result) => reportProjectFailure(gt`Failed to unarchive project`, result));
+       }
++      const existingRef = scopeProjectRef(existing.environmentId, existing.id);
++      if (await spaceCommands.linkAddedProject(existingRef, existing.workspaceRoot)) return closeProjectView();
+       if (await moveDraftToAddedProject(existing, router.latestLocation.pathname)) {
+         closeProjectView();
+         return;
+@@ -2419,6 +2427,7 @@
+       return;
+     }
+
++    if (await spaceCommands.linkAddedProject(scopeProjectRef(input.environmentId, projectId), createResult.value.workspaceRoot)) return closeProjectView();
+     const navigationResult = await settlePromise(() =>
+       openAddedProject(
+         scopeProjectRef(input.environmentId, projectId),
+@@ -2536,6 +2545,7 @@
+           publishTo: newProjectPublishes ? newProjectPublishTarget : null,
+         },
+         (projectRef, project) => openSyncedProject(projectRef, project, projectOpen),
++        spaceCommands.linkAddedProject,
+       ),
+     );
+     newProjectSubmittingRef.current = false;
+@@ -2711,6 +2721,7 @@
+       return;
+     }
+
++    const closeProjectView = captureProjectViewClose();
+     const paletteAtStart = useCommandPaletteStore.getState();
+     const flowGeneration = cloneLookupGeneration.current;
+     using projectOpen = captureProjectOpen();
+@@ -2742,6 +2753,8 @@
+       addProjectCloneFlow.environmentId,
+       addProjectCloneFlow.remoteUrl,
+     );
++    const clonedRef = scopeProjectRef(addProjectCloneFlow.environmentId, startResult.value.projectId);
++    if (await spaceCommands.linkAddedProject(clonedRef, startResult.value.cwd)) return closeProjectView();
+     const palette = useCommandPaletteStore.getState();
+     if (
+       palette.session !== paletteAtStart.session ||
+@@ -2839,6 +2852,7 @@
+     newProjectsRoot === null ? null : getNewProjectPathPreview(newProjectsRoot, newProjectName);
+   const newProjectPublishToggleValue = "new-project:publish";
+   const showExistingProjectSources = (environmentId: EnvironmentId) => {
++    if (spaceCommands.assigning) return popView();
+     const sourcesEnvironmentId = newProjectFlow?.sourcesEnvironmentId ?? null;
+     if (sourcesEnvironmentId === environmentId) {
+       popView();
+@@ -2982,6 +2996,7 @@
+     !isBrowsing && !isRemoteProjectCloneFlow && newProjectFlow === null;
+
+   const inputPlaceholder =
++    spaceCommands.pickingProject ? gt`Name, machine or path…` :
+     workspaceFolder !== null
+       ? gt`Choose a workspace folder`
+       : newProjectFlow !== null
+diff --git a/apps/web/src/components/Sidebar.browser.test.tsx b/apps/web/src/components/Sidebar.browser.test.tsx
+--- a/apps/web/src/components/Sidebar.browser.test.tsx
++++ b/apps/web/src/components/Sidebar.browser.test.tsx
+@@ -61,6 +61,7 @@
+ import { SortableThreadRow } from "./sidebar/SidebarThreadRow";
+ import { SidebarProvider } from "./ui/sidebar";
+
++vi.mock("../echo/EchoProvider", () => import("../echo/sidebar/emptyProvider.fixture"));
+ vi.mock(import("../state/olderSettledShelf"), async (original) => {
+   const actual = await original();
+   return { ...actual, useOlderSettledShelf: vi.fn(actual.useOlderSettledShelf) };
+@@ -113,7 +114,8 @@
+ describe("sidebar header new thread", () => {
+   it.each([
+     { mode: "normal", count: 2, shift: false, picker: true },
+-    { mode: "boring", count: 1, shift: false, picker: false },
++    { mode: "boring", count: 1, shift: false, picker: true },
++    { mode: "normal", count: 2, shift: true, picker: false },
+   ] as const)("$mode sidebar, $count projects, shift=$shift: picker=$picker", async (scenario) => {
+     using stack = new DisposableStack();
+     const previousSettings = getClientSettings();
+@@ -131,7 +133,7 @@
+     vi.mocked(useProjects).mockReturnValue(projects);
+     vi.mocked(useHandleNewThread).mockReturnValue({
+       activeDraftThread: null,
+-      activeThread: null,
++      activeThread: scenario.shift ? makeThreadFixture(currentProjectRef) : null,
+       defaultProjectRef: currentProjectRef,
+       defaultProjectFallbackReady: true,
+       handleNewThread: startThread,
+diff --git a/apps/web/src/shortcuts/chatRouteCommands.browser.test.ts b/apps/web/src/shortcuts/chatRouteCommands.browser.test.ts
+--- a/apps/web/src/shortcuts/chatRouteCommands.browser.test.ts
++++ b/apps/web/src/shortcuts/chatRouteCommands.browser.test.ts
+@@ -3,7 +3,7 @@ import type { AnyRouter } from "@tanstack/react-router";
+ import { describe, expect, it, vi } from "vite-plus/test";
+
+ import { subscribePreviewAction, type PreviewAction } from "../components/preview/previewActionBus";
+-import * as chatThreadActions from "../lib/chatThreadActions";
++import * as commandPalette from "../commandPaletteBus";
+ import { isMacPlatform } from "../lib/utils";
+ import { appAtomRegistry } from "../rpc/atomRegistry";
+ import { primaryServerKeybindingsAtom } from "../state/server";
+@@ -12,7 +12,7 @@ import { useThreadSelectionStore } from "../threadSelectionStore";
+ import { installChatRouteCommands } from "./chatRouteCommands";
+
+ vi.mock(import("../state/session"), { spy: true });
+-vi.mock(import("../lib/chatThreadActions"), { spy: true });
++vi.mock(import("../commandPaletteBus"), { spy: true });
+
+ type Match = {
+   readonly routeId: string;
+@@ -159,15 +159,13 @@ describe("chat route commands", () => {
+       .spyOn(appAtomRegistry, "get")
+       .mockImplementation(((atom: Parameters<typeof get>[0]) =>
+         atom === primaryServerKeybindingsAtom ? keybindings : get(atom)) as typeof get);
+-    using startNewThread = vi
+-      .spyOn(chatThreadActions, "startNewThreadFromContext")
+-      .mockResolvedValue(true);
++    using openPicker = vi.spyOn(commandPalette, "openCommandPalette").mockImplementation(() => {});
+     using stack = new DisposableStack();
+     stack.defer(installChatRouteCommands(router));
+     (document.activeElement as HTMLElement | null)?.blur();
+
+     expect(pressMod("j").defaultPrevented).toBe(true);
+-    expect(startNewThread).toHaveBeenCalledOnce();
++    expect(openPicker).toHaveBeenCalledExactlyOnceWith({ open: "new-thread-in" });
+
+     navigate([
+       ...CHAT,
+@@ -178,6 +176,6 @@ describe("chat route commands", () => {
+       },
+     ]);
+     expect(pressMod("j").defaultPrevented).toBe(false);
+-    expect(startNewThread).toHaveBeenCalledOnce();
++    expect(openPicker).toHaveBeenCalledExactlyOnceWith({ open: "new-thread-in" });
+   });
+ });
+diff --git a/apps/web/src/shortcuts/chatRouteCommands.test.ts b/apps/web/src/shortcuts/chatRouteCommands.test.ts
+--- a/apps/web/src/shortcuts/chatRouteCommands.test.ts
++++ b/apps/web/src/shortcuts/chatRouteCommands.test.ts
+@@ -6,11 +6,9 @@ import * as commandPalette from "../commandPaletteBus";
+ import * as newThread from "../hooks/useHandleNewThread";
+ import * as settings from "../hooks/useSettings";
+ import * as storage from "../hooks/useLocalStorage";
+-import * as threadActions from "../lib/chatThreadActions";
++import { makeThreadFixture } from "../test-fixtures";
+ import * as entities from "../state/entities";
+-import * as projectsState from "../state/projects";
+ import { useUiStateStore } from "../uiStateStore";
+-import { Atom } from "effect/reactivity";
+ import type { Project } from "../types";
+ import { buildSidebarProjectSnapshots } from "../sidebarProjectGrouping";
+ import { selectProjectGroupingSettings } from "@t3tools/client-runtime/state/project-grouping";
+@@ -34,7 +32,8 @@ function project(id: string): Project {
+ describe("new thread commands", () => {
+   it.each([
+     { mode: "normal", count: 2, command: "chat.new", picker: true },
+-    { mode: "boring", count: 1, command: "chat.new", picker: false },
++    { mode: "boring", count: 0, command: "chat.new", picker: true },
++    { mode: "boring", count: 1, command: "chat.new", picker: true },
+     { mode: "boring", count: 2, command: "chat.newLocal", picker: false },
+   ] as const)("$mode sidebar, $count projects, $command: picker=$picker", (scenario) => {
+     using _settings = vi.spyOn(settings, "getClientSettings").mockReturnValue({
+@@ -44,14 +43,18 @@ describe("new thread commands", () => {
+     using _projects = vi
+       .spyOn(entities, "readProjects")
+       .mockReturnValue([project("active"), project("idle")].slice(0, scenario.count));
+-    using _ready = vi
+-      .spyOn(projectsState, "defaultProjectFallbackReadyAtom")
+-      .mockReturnValue(Atom.make(true));
++    const thread = makeThreadFixture({
++      environmentId: EnvironmentId.make("local"),
++      projectId: ProjectId.make("active"),
++    });
++    using _thread = vi.spyOn(entities, "readThreadShell").mockReturnValue(thread);
+     using storedProject = vi.spyOn(storage, "getLocalStorageItem").mockReturnValue("local:active");
+     using openPicker = vi.spyOn(commandPalette, "openCommandPalette").mockImplementation(() => {});
+-    using startLocal = vi.spyOn(threadActions, "startNewThreadFromContext").mockResolvedValue(true);
++    const startLocal = vi.fn(async () => null);
++    using _handler = vi.spyOn(newThread, "createNewThreadHandler").mockReturnValue(startLocal);
+     using register = vi.spyOn(dispatcher, "registerCommands").mockReturnValue(() => {});
+-    const router = { state: { matches: [] } } as unknown as AnyRouter;
++    const params = { environmentId: thread.environmentId, threadId: thread.id };
++    const router = { state: { matches: [{ params }] } } as unknown as AnyRouter;
+     using stack = new DisposableStack();
+     stack.defer(installChatRouteCommands(router));
+     const commands = register.mock.calls[0]![0];
+@@ -69,14 +72,14 @@ describe("new thread commands", () => {
+     } else {
+       expect(openPicker).not.toHaveBeenCalled();
+       expect(startLocal).toHaveBeenCalledOnce();
+-      expect(startLocal.mock.calls[0]![0].defaultProjectRef).toEqual({
++      expect(startLocal).toHaveBeenCalledWith({
+         environmentId: "local",
+-        projectId: scenario.count === 1 ? "active" : "idle",
++        projectId: "active",
+       });
+     }
+   });
+
+-  it("starts in the project the sidebar is filtered to without opening the picker", () => {
++  it("keeps the picker available with a sidebar filter and no current thread", () => {
+     using _settings = vi
+       .spyOn(settings, "getClientSettings")
+       .mockReturnValue(DEFAULT_CLIENT_SETTINGS);
+@@ -107,7 +110,7 @@ describe("new thread commands", () => {
+       stopPropagation: vi.fn(),
+     } as unknown as KeyboardEvent);
+
+-    expect(openPicker).not.toHaveBeenCalled();
+-    expect(handleNewThread).toHaveBeenCalledWith({ environmentId: "local", projectId: "idle" });
++    expect(openPicker).toHaveBeenCalledExactlyOnceWith({ open: "new-thread-in" });
++    expect(handleNewThread).not.toHaveBeenCalled();
+   });
+ });
+diff --git a/apps/web/src/shortcuts/chatRouteCommands.ts b/apps/web/src/shortcuts/chatRouteCommands.ts
+--- a/apps/web/src/shortcuts/chatRouteCommands.ts
++++ b/apps/web/src/shortcuts/chatRouteCommands.ts
+@@ -10,37 +10,18 @@ import { useComposerDraftStore } from "../composerDraftStore";
+ import { dispatchPreviewAction, type PreviewAction } from "../components/preview/previewActionBus";
+ import { isAppModalPage } from "../components/sidebar/mainAppLocation";
+ import { isBrowserSurfaceFocused, isPanelFindAvailable } from "../lib/previewFocus";
+-import {
+-  resolveScopedNewThreadProjectRef,
+-  shouldCreateNewThreadInCurrentProject,
+-} from "../components/Sidebar.logic";
+-import {
+-  createNewThreadHandler,
+-  readLastUsedProjectKey,
+-  resolveDefaultProjectRef,
+-} from "../hooks/useHandleNewThread";
++import { currentThreadProject } from "../echo/sidebar/threadDestinations";
++import { createNewThreadHandler } from "../hooks/useHandleNewThread";
+ import { createScratchProjectActions } from "../hooks/useScratchProject";
+-import { getClientSettings } from "../hooks/useSettings";
+-import { startNewThreadFromContext } from "../lib/chatThreadActions";
+-import {
+-  pickableProjectGroups,
+-  selectProjectGroupingSettings,
+-} from "@t3tools/client-runtime/state/project-grouping";
+ import { isRightPanelOpen, selectActiveRightPanel, useRightPanelStore } from "../rightPanelStore";
+ import { appAtomRegistry } from "../rpc/atomRegistry";
+-import {
+-  buildSidebarProjectSnapshots,
+-  resolveSidebarProjectScopeKeys,
+-} from "../sidebarProjectGrouping";
+ import { readProjects, readThreadShell } from "../state/entities";
+-import { defaultProjectFallbackReadyAtom } from "../state/projects";
+ import { environmentPresentations } from "../state/presentation";
+ import { primaryEnvironmentIdAtom } from "../state/primaryEnvironment";
+ import { readEnvironmentScope } from "../state/session";
+ import { selectThreadTerminalUiState, useTerminalUiStateStore } from "../terminalUiStateStore";
+ import { useThreadSelectionStore } from "../threadSelectionStore";
+ import { resolveThreadRouteTarget } from "../threadRoutes";
+-import { useUiStateStore } from "../uiStateStore";
+ import { type CommandHandler, registerCommands } from "./dispatcher";
+
+ const CHAT_ROUTE_ID = "/_chat";
+@@ -83,7 +64,6 @@ export function installChatRouteCommands(router: AnyRouter): () => void {
+       : false;
+   };
+   const readThreadContext = () => {
+-    const lastUsedProjectKey = readLastUsedProjectKey();
+     const target = readRouteTarget();
+     const drafts = useComposerDraftStore.getState();
+     const activeThread = target?.kind === "server" ? readThreadShell(target.threadRef) : null;
+@@ -95,25 +75,8 @@ export function installChatRouteCommands(router: AnyRouter): () => void {
+     return {
+       activeDraftThread,
+       activeThread: activeThread ?? undefined,
+-      defaultProjectRef: resolveDefaultProjectRef(
+-        readProjects(),
+-        useUiStateStore.getState().projectOrder,
+-        lastUsedProjectKey,
+-        appAtomRegistry.get(defaultProjectFallbackReadyAtom(lastUsedProjectKey)),
+-        selectProjectGroupingSettings(getClientSettings()),
+-      ),
+-      handleNewThread,
+     };
+   };
+-  // Grouped like the sidebar, so the shortcut and the New thread button agree.
+-  const readProjectGroups = () =>
+-    buildSidebarProjectSnapshots({
+-      projects: readProjects(),
+-      groupScratchProjects: true,
+-      settings: selectProjectGroupingSettings(getClientSettings()),
+-      primaryEnvironmentId: appAtomRegistry.get(primaryEnvironmentIdAtom),
+-      resolveEnvironmentLabel: () => null,
+-    });
+   const canOperatePreview = (environmentId: EnvironmentId) =>
+     readEnvironmentScope(environmentId, AuthPreviewOperateScope);
+
+@@ -124,10 +87,9 @@ export function installChatRouteCommands(router: AnyRouter): () => void {
+
+   const startNewLocal: CommandHandler = (event) => {
+     claim(event);
+-    // With no current or open project, such as when every project is archived, pick one.
+-    void startNewThreadFromContext(readThreadContext()).then((started) => {
+-      if (!started) openCommandPalette({ open: "new-thread-in" });
+-    });
++    const current = currentThreadProject(readThreadContext(), readProjects());
++    if (current) void handleNewThread(current);
++    else openCommandPalette({ open: "new-thread-in" });
+   };
+
+   const previewCommand =
+@@ -152,39 +114,8 @@ export function installChatRouteCommands(router: AnyRouter): () => void {
+         void scratch.startScratchThread(environmentId);
+       },
+       "chat.new": (event) => {
+-        const groups = readProjectGroups();
+-        const settings = getClientSettings();
+-        const scopeKeys = resolveSidebarProjectScopeKeys({
+-          groups,
+-          keys: useUiStateStore.getState().sidebarProjectScopeKeys,
+-          settings: selectProjectGroupingSettings(settings),
+-        });
+-        const { activeThread, activeDraftThread } = readThreadContext();
+-        const scopedProjectRef = resolveScopedNewThreadProjectRef({
+-          shiftKey: false,
+-          // The folder sidebar's header button always opens the picker.
+-          scopedProjectGroups: settings.boringSidebarEnabled
+-            ? []
+-            : pickableProjectGroups(groups).filter((group) => scopeKeys.includes(group.projectKey)),
+-          viewed: activeThread ?? activeDraftThread,
+-        });
+-        if (scopedProjectRef) {
+-          claim(event);
+-          void handleNewThread(scopedProjectRef);
+-          return;
+-        }
+-        if (
+-          !shouldCreateNewThreadInCurrentProject(
+-            false,
+-            groups.filter((group) => !group.archived).length,
+-            groups.length,
+-          )
+-        ) {
+-          claim(event);
+-          openCommandPalette({ open: "new-thread-in" });
+-          return;
+-        }
+-        startNewLocal(event);
++        claim(event);
++        openCommandPalette({ open: "new-thread-in" });
+       },
+       "preview.toggle": (event) => {
+         claim(event);
+diff --git a/apps/web/src/components/CommandPalette.logic.ts b/apps/web/src/components/CommandPalette.logic.ts
+--- a/apps/web/src/components/CommandPalette.logic.ts
++++ b/apps/web/src/components/CommandPalette.logic.ts
+@@ -1,3 +1,4 @@
++import type { SpaceId } from "@echo/contracts";
+ import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
+ import {
+   foldSearchQuery,
+@@ -94,6 +95,7 @@
+   | { readonly kind: "change-workspace-folder"; readonly target: WorkspaceFolderPickerTarget }
+   | {
+       readonly kind: "add-project";
++      readonly spaceId?: SpaceId;
+       /** The draft a project is being picked for; one with user content moves to it. */
+       readonly draftId?: DraftId;
+     }
+@@ -122,7 +124,7 @@
+       readonly query: string;
+       readonly linkedThreads?: CommandPaletteLinkedThreads;
+     }
+-  | { readonly _tag: "OpenAddProject"; readonly draftId?: DraftId }
++  | { readonly _tag: "OpenAddProject"; readonly draftId?: DraftId; readonly spaceId?: SpaceId }
+   | { readonly _tag: "OpenNewThreadIn" }
+   | { readonly _tag: "OpenWorkspaceFolder"; readonly target: WorkspaceFolderPickerTarget }
+   | { readonly _tag: "OpenChangeTheme" }
+@@ -185,6 +187,7 @@
+     case "OpenAddProject":
+       return openWithIntent({
+         kind: "add-project",
++        ...(action.spaceId ? { spaceId: action.spaceId } : {}),
+         ...(action.draftId ? { draftId: action.draftId } : {}),
+       });
+     case "OpenWorkspaceFolder":
+diff --git a/apps/web/src/hooks/useNewProject.ts b/apps/web/src/hooks/useNewProject.ts
+--- a/apps/web/src/hooks/useNewProject.ts
++++ b/apps/web/src/hooks/useNewProject.ts
+@@ -77,6 +77,7 @@
+       readonly publishTo: NewProjectPublishTarget | null;
+     },
+     openProject: (projectRef: ScopedProjectRef, project: EnvironmentProject) => Promise<void>,
++    onCreated?: (ref: ScopedProjectRef, path: string) => Promise<boolean>,
+   ): Promise<boolean> => {
+     const result = await createNew({
+       environmentId: input.environmentId,
+@@ -122,6 +123,7 @@
+     }
+
+     const projectRef = scopeProjectRef(input.environmentId, projectId);
++    if (await onCreated?.(projectRef, workspaceRoot)) return true;
+     // Wait for the stored project path; drafts use it as their key.
+     const project = await waitForProject(projectRef).catch((error: unknown) => {
+       toastManager.add(
+diff --git a/apps/web/src/hooks/useHandleNewThread.ts b/apps/web/src/hooks/useHandleNewThread.ts
+--- a/apps/web/src/hooks/useHandleNewThread.ts
++++ b/apps/web/src/hooks/useHandleNewThread.ts
+@@ -1,3 +1,4 @@
++import { canReuseDraft } from "../echo/sidebar/draftAssignment";
+ import {
+   scopedProjectKey,
+   scopeProjectRef,
+@@ -290,6 +291,7 @@
+     }
+     const emptyStoredDraftThread =
+       reusableStoredDraftThread &&
++      canReuseDraft(reusableStoredDraftThread.draftId) &&
+       !composerDraftHasUserContent(getComposerDraft(reusableStoredDraftThread.draftId))
+         ? reusableStoredDraftThread
+         : null;
+diff --git a/apps/web/src/components/ThreadRouteView.tsx b/apps/web/src/components/ThreadRouteView.tsx
+--- a/apps/web/src/components/ThreadRouteView.tsx
++++ b/apps/web/src/components/ThreadRouteView.tsx
+@@ -1,3 +1,5 @@
++import { threadRouteState } from "../echo/sidebar/threadRouteState";
++import { useSidebarScopeStore } from "../echo/stores/sidebarScopeStore";
+ import { useAtomValue } from "@effect/atom-react";
+ import { parseScopedThreadKey, scopedThreadKey } from "@t3tools/client-runtime/environment";
+ import { parseThreadKey, threadKey } from "@t3tools/client-runtime/state/entities";
+@@ -220,6 +222,7 @@
+         <Navigate
+           to="/$environmentId/$threadId"
+           params={buildThreadRouteParams(draftRedirect)}
++          state={threadRouteState(useSidebarScopeStore.getState().activeSpaceId)}
+           replace
+         />
+       );
+@@ -237,6 +240,7 @@
+         <Navigate
+           to="/$environmentId/$threadId"
+           params={buildThreadRouteParams(draftRedirect)}
++          state={threadRouteState(useSidebarScopeStore.getState().activeSpaceId)}
+           replace
+         />
+       );

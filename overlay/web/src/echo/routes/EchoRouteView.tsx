@@ -1,4 +1,6 @@
-import { useMatches } from "@tanstack/react-router";
+import { readActionEntry } from "../actions/actionOrigin";
+import { orbitReturnHref } from "../orbit/orbitNavigation";
+import { useMatches, useRouter } from "@tanstack/react-router";
 import { useEffect } from "react";
 import { ActionView } from "../actions/ActionView";
 import { BoardView } from "../boards/BoardView";
@@ -27,6 +29,7 @@ export function useShownWorkspacePathname(): {
   readonly search: string;
   readonly modalOpen: boolean;
 } {
+  const router = useRouter();
   const matchedPathname = useMatches({
     select: (matches) => matches.at(-1)?.pathname ?? "/",
   });
@@ -58,11 +61,23 @@ export function useShownWorkspacePathname(): {
     };
   }
 
+  const action = readActionEntry(router.state.location);
+  if (action) {
+    const base = action.origin.presentation === "orbit" ? "/echo/orbit/actions/" : "/echo/actions/";
+    return { pathname: base + encodeURIComponent(action.id), search: "", modalOpen: true };
+  }
+
+  const orbitHref = orbitReturnHref(router.state.location);
+  if (orbitHref) {
+    const url = new URL(orbitHref, "http://localhost");
+    return { pathname: url.pathname, search: url.search, modalOpen: true };
+  }
+
   if (getAppModalReturnThreadTarget() !== null) {
     return { pathname: matchedPathname, search: "", modalOpen: true };
   }
 
-  // Cold load directly onto `/settings/*` or `/usage`: Home Board is Echo's landing page.
+  // Cold load directly onto `/settings/*` or `/usage`: Root Board is Echo's landing page.
   return { pathname: "/echo", search: "", modalOpen: true };
 }
 
@@ -99,9 +114,7 @@ export function EchoRouteView({
   let view = null;
   switch (target.kind) {
     case "board":
-      view = (
-        <BoardView echoProjectId={target.echoProjectId} boardSlug={target.boardSlug ?? null} />
-      );
+      view = <BoardView spaceId={target.spaceId} boardSlug={target.boardSlug ?? null} />;
       break;
     case "action":
       view = <ActionView selectedActionId={target.actionId} />;
@@ -109,8 +122,8 @@ export function EchoRouteView({
     case "goal":
       view = (
         <GoalView
-          key={`${target.echoProjectId}:${target.goalId}`}
-          echoProjectId={target.echoProjectId}
+          key={`${target.spaceId}:${target.goalId}`}
+          spaceId={target.spaceId}
           goalId={target.goalId}
         />
       );
@@ -119,7 +132,7 @@ export function EchoRouteView({
       view = <OrbitView target={target} background={background} />;
       break;
     case "orchestrator":
-      view = <OrchestratorView echoProjectId={target.echoProjectId} background={background} />;
+      view = <OrchestratorView spaceId={target.spaceId} background={background} />;
       break;
   }
 

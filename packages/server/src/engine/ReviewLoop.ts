@@ -1,14 +1,16 @@
+import { nowIso } from "../time.ts";
 import {
   MAX_ACTION_EVIDENCE_BYTES,
+  scopedThreadIdentityKey,
   type Action,
-  type EchoProjectId,
+  type SpaceId,
   type EnvironmentId,
   type ProjectId,
   type ThreadId,
 } from "@echo/contracts";
 import { enforceEvidenceByteCap } from "../evidence/EvidenceResolver.ts";
 import type { T3Gateway } from "../fleet/T3Gateway.ts";
-import { nowIso, type EchoStore } from "../persistence/EchoStore.ts";
+import type { OrchestrationStore } from "../persistence/OrchestrationStore.ts";
 import type { EffectExecutor } from "./EffectExecutor.ts";
 
 export interface ReviewLoopResult {
@@ -27,13 +29,13 @@ export interface ReviewLoopResult {
  *      - Otherwise opens a `review` Action for the user with the live diff and round count.
  */
 export class ReviewLoop {
-  private readonly store: EchoStore;
+  private readonly store: OrchestrationStore;
   private readonly gateway: T3Gateway;
   private readonly executor: EffectExecutor;
   private readonly activeReviews = new Map<
     string,
     {
-      readonly echoProjectId: EchoProjectId;
+      readonly spaceId: SpaceId;
       readonly workEnvironmentId: EnvironmentId;
       readonly workThreadId: ThreadId;
       readonly workProjectId: ProjectId;
@@ -41,10 +43,23 @@ export class ReviewLoop {
     }
   >();
 
-  constructor(store: EchoStore, gateway: T3Gateway, executor: EffectExecutor) {
+  constructor(store: OrchestrationStore, gateway: T3Gateway, executor: EffectExecutor) {
     this.store = store;
     this.gateway = gateway;
     this.executor = executor;
+  }
+
+  ownsReview(environmentId: EnvironmentId, threadId: ThreadId): boolean {
+    return this.activeReviews.has(scopedThreadIdentityKey(environmentId, threadId));
+  }
+
+  isReviewing(environmentId: EnvironmentId, threadId: ThreadId): boolean {
+    return (
+      this.ownsReview(environmentId, threadId) ||
+      [...this.activeReviews.values()].some(
+        (review) => review.workEnvironmentId === environmentId && review.workThreadId === threadId,
+      )
+    );
   }
 
   async onThreadSettled(input: {
@@ -54,30 +69,39 @@ export class ReviewLoop {
     readonly status: "completed" | "failed" | "cancelled";
   }): Promise<ReviewLoopResult> {
     if (input.status !== "completed") {
+      this.activeReviews.delete(scopedThreadIdentityKey(input.environmentId, input.threadId));
       return { state: "skipped", round: 0 };
     }
 
-    const reviewKey = `${input.environmentId}:${input.threadId}`;
+    const reviewKey = scopedThreadIdentityKey(input.environmentId, input.threadId);
     const pendingReview = this.activeReviews.get(reviewKey);
     if (pendingReview) {
       this.activeReviews.delete(reviewKey);
+      if (this.store.getSpace(pendingReview.spaceId)?.status !== "active") {
+        return { state: "skipped", round: pendingReview.round };
+      }
       return this.handleReviewCompleted(pendingReview, input.environmentId, input.threadId);
     }
 
     const managed = this.store.getManagedThread(input.environmentId, input.threadId);
-    if (!managed || !managed.managed || managed.purpose !== "work" || !managed.echoProjectId) {
+    if (!managed || !managed.managed || managed.purpose !== "work" || !managed.spaceId) {
       return { state: "skipped", round: 0 };
     }
 
-    const policy = this.store.getPolicy(managed.echoProjectId);
-    if (!policy || !policy.reviewEnabled || !input.projectId) {
+    const policy = this.store.getPolicy(managed.spaceId);
+    if (
+      !policy ||
+      !policy.reviewEnabled ||
+      !input.projectId ||
+      this.store.getSpace(managed.spaceId)?.status !== "active"
+    ) {
       return { state: "skipped", round: managed.reviewRound };
     }
 
     const nextRound = managed.reviewRound + 1;
     if (nextRound > policy.reviewMaxRounds) {
       const action = await this.openHumanReviewAction(
-        managed.echoProjectId,
+        managed.spaceId,
         input.environmentId,
         input.threadId,
         managed.reviewRound,
@@ -90,10 +114,22 @@ export class ReviewLoop {
     if (diff.files.length === 0 && diff.additions === 0 && diff.deletions === 0) {
       return { state: "skipped", round: managed.reviewRound };
     }
+    // Both the diff read and the launch can outlive a worker reassignment.
+    // Never restore another Space's launch authority from a stale record.
+    const currentWorker = () => {
+      const current = this.store.getManagedThread(input.environmentId, input.threadId);
+      return current?.managed &&
+        current.spaceId === managed.spaceId &&
+        current.purpose === "work" &&
+        current.reviewRound === managed.reviewRound
+        ? current
+        : null;
+    };
+    if (!currentWorker()) return { state: "skipped", round: managed.reviewRound };
 
     const launchRes = await this.executor.proposeAutomatedEffect({
       actor: "system:review_loop",
-      echoProjectId: managed.echoProjectId,
+      spaceId: managed.spaceId,
       wakeId: null,
       payload: {
         kind: "launch_thread",
@@ -115,12 +151,14 @@ export class ReviewLoop {
     });
 
     if (launchRes.outcome === "executed" && launchRes.threadId) {
+      const current = currentWorker();
+      if (!current) return { state: "skipped", round: managed.reviewRound };
       this.store.upsertManagedThread("system:review_loop", {
-        ...managed,
+        ...current,
         reviewRound: nextRound,
       });
-      this.activeReviews.set(`${input.environmentId}:${launchRes.threadId}`, {
-        echoProjectId: managed.echoProjectId,
+      this.activeReviews.set(scopedThreadIdentityKey(input.environmentId, launchRes.threadId), {
+        spaceId: managed.spaceId,
         workEnvironmentId: input.environmentId,
         workThreadId: input.threadId,
         workProjectId: input.projectId,
@@ -138,7 +176,7 @@ export class ReviewLoop {
 
   private async handleReviewCompleted(
     meta: {
-      readonly echoProjectId: EchoProjectId;
+      readonly spaceId: SpaceId;
       readonly workEnvironmentId: EnvironmentId;
       readonly workThreadId: ThreadId;
       readonly workProjectId: ProjectId;
@@ -147,7 +185,7 @@ export class ReviewLoop {
     reviewEnvironmentId: EnvironmentId,
     reviewThreadId: ThreadId,
   ): Promise<ReviewLoopResult> {
-    const policy = this.store.getPolicy(meta.echoProjectId);
+    const policy = this.store.getPolicy(meta.spaceId);
     const digest = await this.gateway.readThreadDigest(reviewEnvironmentId, reviewThreadId, 8_000);
     const reply = digest.latestReply.trim();
     const isErrorOrEmpty =
@@ -160,7 +198,7 @@ export class ReviewLoop {
     if (!isClean && !isErrorOrEmpty && policy && meta.round < policy.reviewMaxRounds) {
       const followUp = await this.executor.proposeAutomatedEffect({
         actor: "system:review_loop",
-        echoProjectId: meta.echoProjectId,
+        spaceId: meta.spaceId,
         wakeId: null,
         payload: {
           kind: "send_message",
@@ -182,7 +220,7 @@ export class ReviewLoop {
         ? `Automated review round ${meta.round} did not produce a clean verdict (${reply ? reply.slice(0, 400) : "empty reply"}). Please review the changes directly.`
         : `Completed ${meta.round} automated review rounds with remaining notes:\n\n${reply.slice(0, 1200)}`;
     const action = await this.openHumanReviewAction(
-      meta.echoProjectId,
+      meta.spaceId,
       meta.workEnvironmentId,
       meta.workThreadId,
       meta.round,
@@ -192,7 +230,7 @@ export class ReviewLoop {
   }
 
   private async openHumanReviewAction(
-    echoProjectId: EchoProjectId,
+    spaceId: SpaceId,
     environmentId: EnvironmentId,
     threadId: ThreadId,
     roundCount: number,
@@ -223,15 +261,18 @@ export class ReviewLoop {
     );
 
     const branchLabel = diff.fromBranch.trim() || threadId;
-    const links = this.store.listLinksForThread(environmentId, threadId);
+    if (this.store.resolveThreadSpace(environmentId, threadId) !== spaceId) {
+      throw new Error("The worker moved while its review was loading.");
+    }
+    const links = this.store.listOwnedWorkLinks(environmentId, threadId);
     return this.store.upsertAction("system:review_loop", {
-      echoProjectId,
-      checkId: links[0]?.checkId ?? null,
+      spaceId,
+      checkId: links.length === 1 ? links[0]!.checkId : null,
       environmentId,
       threadId,
       source: "engine",
       sourceRef: `review:${threadId}:r${roundCount}`,
-      dedupeKey: `review:${environmentId}:${threadId}:r${roundCount}`,
+      dedupeKey: `review:${scopedThreadIdentityKey(environmentId, threadId)}:r${roundCount}`,
       kind: "review",
       rank: 20,
       ask: `Review changes from ${branchLabel} (${roundCount} automated review round${roundCount === 1 ? "" : "s"})`,

@@ -1,5 +1,8 @@
-import type { AuthEnvironmentScope } from "@t3tools/contracts";
+import type { AuthEnvironmentScope, ModelSelection, ThreadGroup } from "@t3tools/contracts";
 import type {
+  ActionStep,
+  CommandVerificationResult,
+  CommandVerifierConfig,
   EffectPayload,
   EnvironmentId,
   ProjectId,
@@ -7,13 +10,21 @@ import type {
   ThreadId,
 } from "@echo/contracts";
 
-export interface GatewayThreadShell {
+export interface NativeThreadIdentity {
   readonly environmentId: EnvironmentId;
   readonly threadId: ThreadId;
   readonly projectId: ProjectId | null;
+  readonly createdAt?: string;
+}
+
+export interface GatewayThreadShell extends NativeThreadIdentity {
+  readonly group?: ThreadGroup | null;
   readonly title: string;
   readonly status: "idle" | "working" | "waiting" | "completed" | "failed" | "cancelled";
   readonly latestRunId: RunId | null;
+  readonly latestReply?: string;
+  readonly hasPendingWork?: boolean;
+  readonly settled?: boolean;
   readonly branch: string | null;
   readonly pendingRequests: ReadonlyArray<GatewayPendingRequest>;
   readonly updatedAt: string;
@@ -21,12 +32,20 @@ export interface GatewayThreadShell {
 
 export interface GatewayPendingRequest {
   readonly requestId: string;
+  readonly userOnly?: boolean;
+  /** Native-only forms, unlike private requests, need not contain sensitive data. */
+  readonly nativeOnly?: boolean;
+  readonly steps?: ReadonlyArray<ActionStep>;
   readonly source: "t3_request" | "t3_workflow";
   readonly kind: "approval" | "input";
   readonly title: string;
   readonly detail: string;
   readonly command?: string;
-  readonly options?: ReadonlyArray<{ readonly id: string; readonly label: string; readonly hint?: string }>;
+  readonly options?: ReadonlyArray<{
+    readonly id: string;
+    readonly label: string;
+    readonly hint?: string;
+  }>;
 }
 
 export interface GatewayThreadDigest {
@@ -36,8 +55,17 @@ export interface GatewayThreadDigest {
   readonly status: string;
   readonly latestReply: string;
   readonly pendingRequests: ReadonlyArray<GatewayPendingRequest>;
-  readonly changedFiles: ReadonlyArray<{ readonly path: string; readonly additions: number; readonly deletions: number }>;
-  readonly pullRequests: ReadonlyArray<{ readonly number: number; readonly title: string; readonly state: string; readonly url: string }>;
+  readonly changedFiles: ReadonlyArray<{
+    readonly path: string;
+    readonly additions: number;
+    readonly deletions: number;
+  }>;
+  readonly pullRequests: ReadonlyArray<{
+    readonly number: number;
+    readonly title: string;
+    readonly state: string;
+    readonly url: string;
+  }>;
 }
 
 export interface GatewayPullRequestState {
@@ -63,15 +91,34 @@ export interface GatewayDiffSnapshot {
   readonly toBranch: string;
   readonly additions: number;
   readonly deletions: number;
-  readonly files: ReadonlyArray<{ readonly path: string; readonly additions: number; readonly deletions: number }>;
+  readonly files: ReadonlyArray<{
+    readonly path: string;
+    readonly additions: number;
+    readonly deletions: number;
+  }>;
   readonly patch: string;
   readonly truncated: boolean;
 }
 
+export interface GatewayNativeReferences {
+  readonly projectIds: ReadonlyArray<ProjectId>;
+  readonly threadIds: ReadonlyArray<ThreadId>;
+}
+
+export interface GatewayDeletionProbe extends GatewayNativeReferences {
+  readonly afterSequence: number;
+  readonly offset: number;
+}
+
 export interface GatewayShellDelta {
+  /** Positive deletion records only. Shell snapshots can omit live or archived rows. */
+  readonly deletions?: GatewayNativeReferences;
+  readonly retryReplay?: boolean;
   readonly environmentId: EnvironmentId;
   readonly cursor: number;
   readonly threads: ReadonlyArray<GatewayThreadShell>;
+  /** Archived identities participate in assignment, never in the worker event stream. */
+  readonly archivedThreads?: ReadonlyArray<NativeThreadIdentity>;
 }
 
 /**
@@ -120,6 +167,8 @@ export interface T3Gateway {
   readonly pollShellDelta: (
     environmentId: EnvironmentId,
     cursor: number,
+    probe?: GatewayDeletionProbe,
+    onlyThreadId?: ThreadId,
   ) => Promise<GatewayShellDelta>;
 
   readonly readThreadDigest: (
@@ -147,15 +196,13 @@ export interface T3Gateway {
   ) => Promise<boolean>;
 
   readonly runApprovedCommand: (
-    environmentId: EnvironmentId,
-    projectId: ProjectId,
-    command: string,
-    timeoutMs: number,
-  ) => Promise<{ readonly exitCode: number; readonly stdout: string; readonly stderr: string }>;
+    config: CommandVerifierConfig,
+  ) => Promise<CommandVerificationResult>;
 
   readonly executeEffect: (
     effect: EffectPayload,
     t3CommandId: string,
+    workerModel?: ModelSelection | null,
   ) => Promise<{ readonly threadId?: ThreadId; readonly detail?: string }>;
 
   readonly askSideChat: (input: {
@@ -182,5 +229,5 @@ export interface T3Gateway {
     readonly effort?: string;
     readonly prompt: string;
     readonly notification?: OrchestratorWakeNotification;
-  }) => Promise<{ readonly threadId: ThreadId; readonly runId: RunId }>;
+  }) => Promise<{ readonly threadId: ThreadId; readonly runId: RunId | null }>;
 }

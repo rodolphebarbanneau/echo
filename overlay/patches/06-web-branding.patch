@@ -1,7 +1,7 @@
 diff --git a/apps/web/index.html b/apps/web/index.html
 --- a/apps/web/index.html
 +++ b/apps/web/index.html
-@@ -7,8 +7,9 @@
+@@ -7,9 +7,10 @@
        content="width=device-width, initial-scale=1.0, viewport-fit=cover, interactive-widget=resizes-content"
      />
      <meta name="theme-color" content="#000000" />
@@ -13,7 +13,8 @@ diff --git a/apps/web/index.html b/apps/web/index.html
 +    <link rel="stylesheet" href="/fonts/inter.css" />
      <script>
        (() => {
-@@ -690,13 +690,13 @@
+         const LIGHT_BACKGROUND = "#ffffff";
+@@ -690,13 +691,16 @@
        if (desktopDisplayName) document.title = desktopDisplayName;
      </script>
      <!-- vite.config.ts stamps the web build's channel into this title. -->
@@ -25,20 +26,114 @@ diff --git a/apps/web/index.html b/apps/web/index.html
        <div id="boot-shell">
 -        <div id="boot-shell-card" aria-label="T3 Code splash screen">
 -          <img id="boot-shell-logo" src="/apple-touch-icon.png" alt="T3 Code" />
-+        <div id="boot-shell-card" aria-label="Echo splash screen">
-+          <svg id="boot-shell-logo" viewBox="17 17 86 86" fill="none" role="img" aria-label="Echo" style="width:76px;height:76px;overflow:visible"><style>#boot-shell-logo .w{transform-box:view-box;transform-origin:60px 60px;animation:bootStep 4.8s steps(8) infinite}@keyframes bootStep{to{transform:rotate(360deg)}}@media(prefers-reduced-motion:reduce){#boot-shell-logo .w{animation:none}}</style><path d="M20 100L100 20" stroke="#ffb000" stroke-width="2"/><path d="M95.85 42.25A40 40 0 1 1 77.75 24.15" stroke="currentColor" stroke-width="2"/><rect x="80.28" y="23.72" width="16" height="16" fill="#3d7bff"/><path class="w" d="M60 44h16v16H60Z" fill="#ff4322"/><circle cx="60" cy="60" r="18" stroke="currentColor" stroke-width="12"/></svg>
++        <div id="boot-shell-card" aria-label="Echo splash screen" style="width: 80px; height: 80px; border-radius: 18px; background: #0f0f0d">
++          <svg id="boot-shell-logo" style="width: 52px; height: 52px; color: #f5f5f5" viewBox="17 17 86 86" fill="none" role="img" aria-label="Echo">
++            <style>#boot-shell-logo .w{transform-box:view-box;transform-origin:60px 60px;animation:bootStep 4.8s steps(8) infinite}@keyframes bootStep{to{transform:rotate(360deg)}}@media(prefers-reduced-motion:reduce){#boot-shell-logo .w{animation:none}}</style>
++            <path d="M20 100L100 20" stroke="#ffb000" stroke-width="2"/><path d="M95.85 42.25A40 40 0 1 1 77.75 24.15" stroke="currentColor" stroke-width="2"/><rect x="80.28" y="23.72" width="16" height="16" fill="#3d7bff"/><path class="w" d="M60 44h16v16H60Z" fill="#ff4322"/><circle cx="60" cy="60" r="18" stroke="currentColor" stroke-width="12"/>
++          </svg>
            <p id="boot-shell-progress" role="status" aria-live="polite"></p>
          </div>
        </div>
 diff --git a/apps/web/vite.config.ts b/apps/web/vite.config.ts
 --- a/apps/web/vite.config.ts
 +++ b/apps/web/vite.config.ts
-@@ -380,7 +380,7 @@ function bootstrapTitlePlugin(): Plugin {
-         hostedAppChannel: configuredHostedAppChannel,
-         development,
-       });
+@@ -21,7 +21,8 @@
+ import { desktopFrontendPlugin } from "./vite/desktopFrontend";
+ import { tailwindPlugins } from "./vite/tailwind";
+ import { warmBundledDevPlugin } from "./vite/warmBundledDev";
+-import { formatAppDisplayName, resolveWebAppStageLabel } from "./src/branding.logic";
++import { resolveEchoStage } from "./src/echoRelease";
++import { formatAppDisplayName } from "./src/branding.logic";
+
+ const repoEnv = loadRepoEnv();
+ Object.assign(process.env, repoEnv);
+@@ -377,11 +378,8 @@
+       development = !config.isProduction;
+     },
+     transformIndexHtml(html) {
+-      const stageLabel = resolveWebAppStageLabel({
+-        hostedAppChannel: configuredHostedAppChannel,
+-        development,
+-      });
 -      const title = formatAppDisplayName({ baseName: "T3 Code", stageLabel });
++      const stageLabel = resolveEchoStage(pkg.echoVersion, development);
 +      const title = formatAppDisplayName({ baseName: "Echo", stageLabel });
        return html.replace(/<title>[^<]*<\/title>/, `<title>${title}</title>`);
      },
    };
+diff --git a/apps/web/src/appInit.tsx b/apps/web/src/appInit.tsx
+--- a/apps/web/src/appInit.tsx
++++ b/apps/web/src/appInit.tsx
+@@ -33,8 +33,8 @@
+ import { startSlowRpcRequestToasts } from "./components/SlowRpcRequestToastCoordinator";
+ import { startThreadNotifications } from "./components/ThreadNotificationCoordinator";
+ import { startGuideRunNotifications } from "./components/pullRequest/guide/PullRequestGuideRunCoordinator";
+-import { APP_BASE_NAME, APP_DISPLAY_NAME, APP_STAGE_LABEL } from "./branding";
+-import { resolveServerBackedAppDisplayName, resolveWindowTitle } from "./branding.logic";
++import { APP_DISPLAY_NAME } from "./branding";
++import { resolveWindowTitle } from "./branding.logic";
+ import { isElectron } from "./env";
+ import {
+   subscribeComposerDraftModelReconciliation,
+@@ -64,7 +64,7 @@
+ import { useThreadPopoutStore } from "./threadPopoutStore";
+ import { appAtomRegistry } from "./rpc/atomRegistry";
+ import { environmentProjects } from "./state/projects";
+-import { primaryRelayTracingAllowedAtom, primaryServerConfigAtom } from "./state/server";
++import { primaryRelayTracingAllowedAtom } from "./state/server";
+ import { environmentShell } from "./state/shell";
+ import { installChatRouteCommands } from "./shortcuts/chatRouteCommands";
+ import { startWorkspaceFocus } from "./lib/workspaceFocus";
+@@ -178,13 +178,7 @@
+             ),
+           );
+     const title = resolveWindowTitle({
+-      appDisplayName: resolveServerBackedAppDisplayName({
+-        baseName: APP_BASE_NAME,
+-        fallbackDisplayName: APP_DISPLAY_NAME,
+-        fallbackStageLabel: APP_STAGE_LABEL,
+-        primaryServerVersion:
+-          appAtomRegistry.get(primaryServerConfigAtom)?.environment.serverVersion ?? null,
+-      }),
++      appDisplayName: APP_DISPLAY_NAME,
+       projectTitle: project?.isScratch ? m(msg("No project")) : (project?.title ?? null),
+       threadTitle: thread?.title ?? null,
+       ...(getClientSettings().screenReaderWindowTitle && {
+@@ -225,7 +219,7 @@
+     write();
+   };
+   watchOpenThread();
+-  appAtomRegistry.subscribe(primaryServerConfigAtom, write, { immediate: true });
++  write();
+   appAtomRegistry.subscribe(environmentProjects.projectsAtom, write);
+   subscribeClientSettings(write);
+   onCurrentMessagesChange(write);
+diff --git a/apps/web/src/components/SidebarStageBackdrop.tsx b/apps/web/src/components/SidebarStageBackdrop.tsx
+--- a/apps/web/src/components/SidebarStageBackdrop.tsx
++++ b/apps/web/src/components/SidebarStageBackdrop.tsx
+@@ -1,10 +1,7 @@
+-import { useAtomValue } from "@effect/atom-react";
+ import type { EnvironmentIdentificationMode } from "@t3tools/contracts";
+ import { useId } from "react";
+
+ import { APP_STAGE_LABEL } from "../branding";
+-import { resolveServerBackedAppStageLabel } from "../branding.logic";
+-import { primaryServerConfigAtom } from "../state/server";
+
+ export type SidebarStageBackdropVariant = "nightly" | "dev";
+ export type EnvironmentIdentificationPillLabel = "Dev" | "Nightly";
+@@ -36,13 +33,7 @@
+ }
+
+ export function useEnvironmentStageLabel(): string {
+-  const primaryServerVersion =
+-    useAtomValue(primaryServerConfigAtom)?.environment.serverVersion ?? null;
+-
+-  return resolveServerBackedAppStageLabel({
+-    primaryServerVersion,
+-    fallbackStageLabel: APP_STAGE_LABEL,
+-  });
++  return APP_STAGE_LABEL;
+ }
+
+ export function useSidebarStageBackdropVariant(
