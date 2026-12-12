@@ -43,7 +43,6 @@ html[data-echo-orbit="true"] [data-slot="sidebar-restore-edge"] {
   --ob-red-ink: var(--destructive-foreground);
   --ob-green: #10d67a;
   --ob-green-ink: var(--success-foreground);
-  --ob-ok-ring: var(--ob-green);
   --ob-emerald: #10d67a;
   --ob-blue: #3d7bff;
   --ob-blue-ink: var(--info-foreground);
@@ -92,7 +91,6 @@ html[data-echo-orbit="true"] [data-slot="sidebar-restore-edge"] {
     .ob-head-btn,
     .ob-plus-btn,
     .ob-idle-bead,
-    .ob-cluster-back,
     .ob-pgl button,
     .ob-tab,
     .ob-tabs button,
@@ -105,7 +103,7 @@ html[data-echo-orbit="true"] [data-slot="sidebar-restore-edge"] {
     .ob-voice-btn,
     .ob-askb,
     .ob-send-btn
-  ) {
+  ):not([data-slot="button"]) {
   font: inherit;
   color: inherit;
   background: none;
@@ -115,9 +113,9 @@ html[data-echo-orbit="true"] [data-slot="sidebar-restore-edge"] {
   cursor: pointer;
 }
 
-.ob-root button:not([data-slot="button"]):not([data-action-composer-mode]):focus-visible,
-.ob-root input:not(.ob-head-input):not([data-orbit-inline-input]):not([data-slot="input"]):focus-visible,
-.ob-root textarea:not(.ob-voice-input):focus-visible {
+.ob-root button:not([data-slot="button"]):not([data-action-composer-mode]):not([data-echo-floating-composer] *):focus-visible,
+.ob-root input:not(.ob-head-input):not([data-orbit-inline-input]):not([data-slot="input"]):not([data-echo-floating-composer] *):focus-visible,
+.ob-root textarea:not(.ob-voice-input):not([data-echo-floating-composer] *):focus-visible {
   outline: 2px solid var(--ob-ring);
   outline-offset: 2px;
 }
@@ -150,6 +148,18 @@ html[data-echo-orbit="true"] [data-slot="sidebar-restore-edge"] {
   height: 100%;
   min-height: 0;
   overflow: hidden;
+  transition:
+    opacity 0.32s var(--ob-ease),
+    filter 0.32s var(--ob-ease),
+    transform 0.32s var(--ob-ease);
+}
+
+.ob-root.is-chat-open .ob-main {
+  opacity: 0.2;
+  filter: blur(18px);
+  transform: scale(0.985);
+  pointer-events: none;
+  user-select: none;
 }
 
 .ob-board-host {
@@ -277,7 +287,7 @@ html[data-echo-orbit="true"] [data-slot="sidebar-restore-edge"] {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 0 12px;
+  padding: 0 var(--echo-chrome-edge-end, 12px) 0 12px;
   pointer-events: none;
   user-select: none;
   -webkit-user-select: none;
@@ -690,6 +700,8 @@ html[data-echo-orbit="true"] [data-slot="sidebar-restore-edge"] {
   stroke-opacity: 0.55;
 }
 
+/* Rings: working is brightest; done and not-yet step back into ink; only amber and red speak.
+   A ring that steps back loses its colours altogether, matching mockup/css/orbit.css. */
 .ob-dial-seg {
   fill: none;
   stroke-linecap: round;
@@ -697,18 +709,18 @@ html[data-echo-orbit="true"] [data-slot="sidebar-restore-edge"] {
 }
 
 .ob-dial-seg.sg-ok {
-  stroke: var(--ob-ok-ring, var(--ob-green));
-  opacity: 0.92;
+  stroke: var(--ob-fg);
+  opacity: 0.4;
 }
 
 .ob-dial-seg.sg-wait {
   stroke: var(--ob-fg);
-  opacity: 0.22;
+  opacity: 0.11;
 }
 
 .ob-dial-seg.sg-run {
   stroke: var(--ob-fg);
-  opacity: 0.88;
+  opacity: 1;
 }
 
 .ob-dial-seg.sg-you {
@@ -723,16 +735,17 @@ html[data-echo-orbit="true"] [data-slot="sidebar-restore-edge"] {
 
 .ob-dial-group.is-muted .ob-dial-seg {
   stroke: var(--ob-fg);
-  opacity: 0.28;
+  opacity: 0.16;
 }
 
-.ob-dial-group.is-muted .ob-dial-seg.sg-wait {
-  opacity: 0.12;
+.ob-dial-group.is-muted .ob-dial-seg.sg-ok,
+.ob-dial-group.is-muted .ob-dial-seg.sg-run {
+  opacity: 0.3;
 }
 
 .ob-dial-group.is-tied .ob-dial-seg:not(.is-lit) {
   stroke: var(--ob-fg);
-  opacity: 0.22;
+  opacity: 0.1;
 }
 
 .ob-dial-group .ob-dial-seg.is-lit,
@@ -743,6 +756,58 @@ html[data-echo-orbit="true"] [data-slot="sidebar-restore-edge"] {
 .ob-thread-dot {
   fill: var(--ob-fg);
   transition: r 0.16s ease, opacity 0.18s ease;
+}
+
+.ob-thread-dot.is-spring {
+  transition: opacity 0.18s ease;
+}
+
+.ob-tick-btn {
+  position: absolute;
+  left: 0;
+  top: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 50%;
+  background: none;
+  border: 0;
+  padding: 0;
+  margin: 0;
+  pointer-events: auto;
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity 0.16s ease, transform 0.18s cubic-bezier(0.2, 0.8, 0.2, 1);
+  z-index: 4;
+}
+
+.ob-tick-btn::after {
+  content: "";
+  width: 34%;
+  height: 34%;
+  border-radius: 50%;
+  background: var(--ob-fg);
+  box-shadow: 0 0 0 calc(var(--u) * 0.22) var(--ob-bg);
+}
+
+.ob-tick-btn.is-ring-hovered {
+  opacity: 0.42;
+}
+
+.ob-tick-btn:hover,
+.ob-tick-btn.is-active {
+  opacity: 1;
+  transform: scale(1.16);
+}
+
+.ob-disc.is-back {
+  cursor: pointer;
+  transition: transform 0.18s cubic-bezier(0.2, 0.8, 0.2, 1), box-shadow 0.18s ease;
+}
+
+.ob-disc.is-back:hover {
+  box-shadow: inset 0 0 0 1.5px var(--ob-fg) !important;
+  transform: scale(1.04);
 }
 
 .ob-thread-dot.dt-amber {
@@ -843,6 +908,17 @@ html[data-echo-orbit="true"] [data-slot="sidebar-restore-edge"] {
 
 .ob-node.is-focused .ob-disc {
   --tint: 24%;
+}
+
+.ob-node.is-ambient-match {
+  z-index: 9;
+}
+
+.ob-node.is-ambient-match .ob-disc {
+  --tint: 28%;
+  box-shadow:
+    0 0 0 3px color-mix(in srgb, var(--c) 48%, transparent),
+    0 0 28px 2px color-mix(in srgb, var(--c) 34%, transparent);
 }
 
 .ob-node.is-dragging .ob-disc {
@@ -996,6 +1072,9 @@ html[data-echo-orbit="true"] [data-slot="sidebar-restore-edge"] {
   height: var(--ms, 34px);
   margin-left: calc(var(--ms, 34px) / -2);
   margin-top: calc(var(--ms, 34px) / -2);
+  padding: 0;
+  border: 0;
+  line-height: 0;
   border-radius: 50%;
   display: inline-flex;
   align-items: center;
@@ -1009,6 +1088,8 @@ html[data-echo-orbit="true"] [data-slot="sidebar-restore-edge"] {
 }
 
 .ob-act-mark svg {
+  display: block;
+  flex: none;
   width: 54%;
   height: 54%;
   color: #0b0b0b;
@@ -1041,8 +1122,8 @@ html[data-echo-orbit="true"] [data-slot="sidebar-restore-edge"] {
   border-radius: 50%;
 }
 
-.ob-act-mark:hover,
-.ob-act-mark.is-selected {
+.ob-act-mark:not(.is-spring):hover,
+.ob-act-mark:not(.is-spring).is-selected {
   transform: scale(1.07);
 }
 
@@ -1050,6 +1131,8 @@ html[data-echo-orbit="true"] [data-slot="sidebar-restore-edge"] {
   transform: scale(0.95);
 }
 
+.ob-act-mark:hover::before,
+.ob-act-mark.is-focused::before,
 .ob-act-mark.is-selected::before,
 .ob-act-mark.is-lead::before {
   opacity: 0.95;
@@ -1097,6 +1180,8 @@ html[data-echo-orbit="true"] [data-slot="sidebar-restore-edge"] {
 }
 
 .ob-act-pile-dot svg {
+  display: block;
+  flex: none;
   width: 52%;
   height: 52%;
   color: #0b0b0b;
@@ -1528,50 +1613,7 @@ html[data-echo-orbit="true"] [data-slot="sidebar-restore-edge"] {
   cursor: pointer;
 }
 
-/* Cluster Zoom Center Back Button & Pagination Strip */
-.ob-cluster-back-wrap {
-  position: absolute;
-  left: 0;
-  top: 0;
-  width: 0;
-  height: 0;
-  pointer-events: none;
-  z-index: 5;
-}
-
-.ob-cluster-back {
-  position: absolute;
-  left: 0;
-  top: 0;
-  width: calc(var(--u) * 4.8);
-  height: calc(var(--u) * 4.8);
-  margin-left: calc(var(--u) * -2.4);
-  margin-top: calc(var(--u) * -2.4);
-  border-radius: 50%;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  color: var(--ob-mfg);
-  background: color-mix(in srgb, var(--ob-fg) 4%, var(--ob-bg));
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--ob-fg) 24%, transparent);
-  pointer-events: auto;
-  cursor: pointer;
-  z-index: 5;
-  transition: transform 0.16s cubic-bezier(0.2, 0.8, 0.2, 1), color 0.15s ease, background 0.15s ease, box-shadow 0.15s ease;
-}
-
-.ob-cluster-back:hover {
-  transform: scale(1.06);
-  color: var(--ob-fg);
-  background: color-mix(in srgb, var(--ob-fg) 10%, var(--ob-bg));
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--ob-fg) 50%, transparent);
-}
-
-.ob-cluster-back svg {
-  width: 40%;
-  height: 40%;
-}
-
+/* Cluster Zoom Pagination Strip */
 .ob-pgl {
   position: absolute;
   display: inline-flex;
@@ -1579,7 +1621,7 @@ html[data-echo-orbit="true"] [data-slot="sidebar-restore-edge"] {
   gap: calc(var(--u) * 1);
   font-size: calc(var(--u) * 1.42);
   color: var(--ob-label);
-  transform: translateX(-50%);
+  transform: translate(-50%, -50%);
   pointer-events: auto;
   z-index: 5;
   white-space: nowrap;
@@ -1895,6 +1937,36 @@ html[data-echo-orbit="true"] [data-slot="sidebar-restore-edge"] {
   line-height: 1.35;
 }
 
+.ob-row.ob-row-add {
+  align-items: center;
+  padding: calc(var(--u) * 0.9) calc(var(--u) * 1.4);
+  font-size: calc(var(--u) * 1.48);
+  font-weight: 500;
+  color: var(--ob-label);
+  transition: background 0.16s ease, color 0.16s ease;
+}
+
+.ob-row.ob-row-add:hover {
+  color: var(--ob-fg);
+}
+
+.ob-row-add-ring {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: calc(var(--u) * 2.5);
+  height: calc(var(--u) * 2.5);
+  border-radius: 50%;
+  border: 1px dashed color-mix(in srgb, var(--ob-fg) 26%, transparent);
+  color: inherit;
+  transition: border-color 0.16s ease;
+}
+
+.ob-row.ob-row-add:hover .ob-row-add-ring {
+  border-color: color-mix(in srgb, var(--ob-fg) 48%, transparent);
+}
+
 /* ==========================================================================
    Action Stage (.ob-stage-wrap, .ob-stage, .ob-spine, .ob-choice)
    ========================================================================== */
@@ -1989,7 +2061,7 @@ html[data-echo-orbit="true"] [data-slot="sidebar-restore-edge"] {
   left: calc(var(--u) * 2.4);
   top: calc(var(--u) * 9.5);
   width: calc(var(--u) * 28);
-  max-height: calc(100% - var(--u) * 36);
+  max-height: calc(100% - var(--workspace-topbar-height, 52px) - var(--u) * 14);
   overflow-y: auto;
   scrollbar-width: none;
   z-index: 7;
@@ -2191,11 +2263,11 @@ html[data-echo-orbit="true"] [data-slot="sidebar-restore-edge"] {
 .ob-voice-wrap {
   position: absolute;
   left: 50%;
-  bottom: calc(var(--u) * 2.4);
+  bottom: 16px;
   transform: translateX(-50%);
   z-index: 32;
-  width: min(calc(var(--u) * 66), calc(100vw - 32px));
-  max-height: calc(100% - var(--workspace-topbar-height, 52px) - var(--u) * 3.2);
+  width: min(680px, calc(100vw - 32px));
+  max-height: calc(100% - var(--workspace-topbar-height, 52px) - 24px);
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -2417,6 +2489,121 @@ html[data-echo-orbit="true"] [data-slot="sidebar-restore-edge"] {
   opacity: 1;
 }
 
+/* Step 1: Borderless Ambient Quick Reply (soft bottom gradient, no card frame) */
+.ob-ambient-backdrop {
+  position: absolute;
+  inset: 0;
+  z-index: 26;
+  background: linear-gradient(
+    to top,
+    color-mix(in srgb, var(--ob-bg) 96%, transparent) 0%,
+    color-mix(in srgb, var(--ob-bg) 82%, transparent) 30%,
+    color-mix(in srgb, var(--ob-bg) 28%, transparent) 60%,
+    transparent 85%
+  );
+  animation: obScrimIn 0.24s var(--ob-ease) both;
+}
+
+.ob-ambient-reply {
+  width: min(680px, calc(100vw - 32px));
+  display: flex;
+  flex-direction: column;
+  gap: calc(var(--u) * 0.9);
+  padding: calc(var(--u) * 1.4) calc(var(--u) * 1.6) calc(var(--u) * 0.8);
+  font-size: initial;
+  line-height: normal;
+  text-align: left;
+  color: var(--ob-fg);
+  user-select: text;
+  -webkit-user-select: text;
+  animation: obSheetIn 0.24s var(--ob-ease) both;
+}
+
+.ob-ambient-body {
+  max-height: min(36vh, 300px);
+  overflow-y: auto;
+  scrollbar-width: thin;
+  font-size: 14px;
+  line-height: 1.55;
+  color: var(--ob-fg);
+  mask-image: linear-gradient(
+    to bottom,
+    transparent 0,
+    #000 10px,
+    #000 calc(100% - 14px),
+    transparent 100%
+  );
+  -webkit-mask-image: linear-gradient(
+    to bottom,
+    transparent 0,
+    #000 10px,
+    #000 calc(100% - 14px),
+    transparent 100%
+  );
+  padding: 6px 0 8px;
+}
+
+.ob-ambient-shimmer {
+  margin: 0;
+  font-size: 14px;
+  color: transparent;
+  background-image: linear-gradient(
+    90deg,
+    var(--ob-label) 0%,
+    var(--ob-label) 35%,
+    var(--ob-fg) 50%,
+    var(--ob-label) 65%,
+    var(--ob-label) 100%
+  );
+  background-size: 220% 100%;
+  -webkit-background-clip: text;
+  background-clip: text;
+  animation: obShimmer 1.8s linear infinite;
+}
+
+/* Step 2: Unboxed Open-Canvas Takeover (full-height centered reading stream, zero modal box) */
+.ob-chat-canvas-layer {
+  position: absolute;
+  inset: var(--workspace-topbar-height, 52px) 0 0 0;
+  z-index: 28;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  padding: 0 20px 16px;
+  font-size: initial;
+  line-height: normal;
+  background: radial-gradient(
+    ellipse 85% 75% at 50% 45%,
+    color-mix(in srgb, var(--ob-bg) 74%, transparent) 0%,
+    color-mix(in srgb, var(--ob-bg) 90%, transparent) 100%
+  );
+  user-select: text;
+  -webkit-user-select: text;
+  animation: obSheetIn 0.26s var(--ob-ease) both;
+}
+
+.ob-chat-canvas > div,
+.ob-chat-canvas [data-workspace-area="conversation"] {
+  background: transparent !important;
+}
+
+.ob-chat-canvas .messages-timeline-scroll {
+  mask-image: linear-gradient(
+    to bottom,
+    transparent 0,
+    #000 24px,
+    #000 calc(100% - 20px),
+    transparent 100%
+  );
+  -webkit-mask-image: linear-gradient(
+    to bottom,
+    transparent 0,
+    #000 24px,
+    #000 calc(100% - 20px),
+    transparent 100%
+  );
+}
+
 .ob-sheet {
   width: min(calc(var(--u) * 66), calc(100vw - 32px));
   height: min(calc(var(--u) * 64), calc(100vh - var(--u) * 26));
@@ -2471,48 +2658,58 @@ html[data-echo-orbit="true"] [data-slot="sidebar-restore-edge"] {
 }
 
 .ob-voice-pill {
-  --h: calc(var(--u) * 5.4);
-  --hi: calc(var(--h) - 2px);
-  --b: calc(var(--u) * 3.8);
-  --tx: max(14px, calc(var(--u) * 1.65));
-  --lh: calc(var(--tx) * 1.45);
+  --h: 44px;
+  --hi: 42px;
+  --b: 32px;
+  --tx: 14px;
+  --lh: 20px;
+  --chat-composer-glass-surface: var(--card);
+  --chat-composer-outline: rgb(0 0 0 / 8%);
+  --chat-composer-contrast-outline: color-mix(
+    in srgb,
+    var(--chat-composer-outline),
+    var(--foreground) var(--appearance-contrast-border-boost, 0%)
+  );
   position: relative;
-  width: min(max(calc(var(--u) * 54), 400px), calc(100vw - 32px));
-  border-radius: calc(var(--h) / 2);
-  border: 1px solid var(--ob-outline);
-  background: color-mix(in srgb, var(--card) var(--glass-opacity, 82%), transparent);
+  width: min(560px, calc(100vw - 32px));
+  border-radius: 9999px;
+  border: 1px solid var(--chat-composer-contrast-outline);
+  background: color-mix(
+    in srgb,
+    var(--chat-composer-glass-surface) var(--glass-opacity, 86%),
+    transparent
+  );
   -webkit-backdrop-filter: blur(var(--glass-blur, 18px)) saturate(var(--glass-saturation, 1.35));
   backdrop-filter: blur(var(--glass-blur, 18px)) saturate(var(--glass-saturation, 1.35));
-  box-shadow: 0 14px 32px -18px rgb(0 0 0 / 72%);
+  box-shadow: var(--shadow-composer, 0 14px 32px -18px rgb(0 0 0 / 60%));
   overflow: hidden;
-  transition: width 0.3s var(--ob-ease), border-color 0.2s ease, box-shadow 0.3s var(--ob-ease);
+  transition: width 0.24s var(--ob-ease), border-radius 0.24s var(--ob-ease), border-color 0.2s ease, box-shadow 0.24s var(--ob-ease);
 }
 
 :root.dark .ob-voice-pill,
 .dark .ob-voice-pill {
-  background: color-mix(in srgb, var(--surface-raised, var(--card)) var(--glass-opacity, 80%), transparent);
+  --chat-composer-glass-surface: var(--surface-raised, var(--card));
+  --chat-composer-outline: color-mix(in srgb, var(--color-white, #fff) 8%, transparent);
+  --chat-composer-highlight: rgb(255 255 255 / 3%);
+  box-shadow: inset 0 1px 0 var(--chat-composer-highlight);
 }
 
 @supports not ((-webkit-backdrop-filter: blur(1px)) or (backdrop-filter: blur(1px))) {
   .ob-voice-pill,
   :root.dark .ob-voice-pill,
   .dark .ob-voice-pill {
-    background: var(--popover);
+    background: var(--chat-composer-glass-surface);
   }
 }
 
 .ob-voice-pill.is-open {
-  width: min(max(calc(var(--u) * 66), 460px), calc(100vw - 32px));
-  border-color: var(--ob-input);
-  box-shadow: 0 28px 64px -26px rgb(0 0 0 / 88%);
+  width: min(680px, calc(100vw - 32px));
+  border-radius: 16px;
+  border-color: color-mix(in srgb, var(--foreground) 16%, transparent);
 }
 
 .ob-voice-pill.is-listening {
   border-color: color-mix(in srgb, var(--ob-blue) 70%, var(--ob-outline));
-}
-
-:root:not(.dark) .ob-root {
-  --ob-ok-ring: var(--ob-green-ink);
 }
 
 :root:not(.dark) .ob-root .ob-sheet {
@@ -2689,6 +2886,59 @@ html[data-echo-orbit="true"] [data-slot="sidebar-restore-edge"] {
 
 .ob-send-btn:not(:disabled):active {
   transform: scale(0.94);
+}
+
+/* ==========================================================================
+   Bottom T3 Code Utility Footer Chrome (.ob-footer-chrome)
+   Utility icons (Settings, PRs, Issues, Usage) sit bottom-left aligned
+   pixel-for-pixel with T3 Code's SidebarFooter (`--sidebar-content-inset`).
+   The Update pill (`ml-auto`) anchors symmetrically in the bottom-right
+   corner aligned with the top-right chrome (`--workspace-gutter-end`).
+   ========================================================================== */
+
+.ob-footer-chrome {
+  position: absolute;
+  left: var(--sidebar-content-inset, 0.5rem);
+  right: var(--echo-chrome-edge-end, 12px);
+  bottom: var(--sidebar-content-inset, 0.5rem);
+  z-index: 33;
+  font-size: 14px;
+  line-height: normal;
+  pointer-events: none;
+}
+
+.ob-footer-chrome [data-slot="sidebar-footer"] {
+  padding: 0;
+  gap: 0.5rem;
+  background: transparent;
+  pointer-events: none;
+}
+
+.ob-footer-chrome [data-slot="sidebar-footer"] > :not([data-slot="sidebar-menu"]) {
+  max-width: var(--sidebar-width, 16rem);
+  align-self: flex-end;
+  pointer-events: auto;
+}
+
+.ob-footer-chrome [data-slot="sidebar-menu"] {
+  width: 100%;
+  pointer-events: none;
+}
+
+.ob-footer-chrome [data-slot="sidebar-menu-item"],
+.ob-footer-chrome [role="alert"] {
+  pointer-events: auto;
+}
+
+.ob-root.small .ob-footer-chrome,
+.ob-root.turn .ob-footer-chrome {
+  display: none;
+}
+
+@media (max-width: 900px) {
+  .ob-footer-chrome {
+    display: none;
+  }
 }
 
 /* ==========================================================================

@@ -1155,6 +1155,8 @@ export class EchoStore {
         id: existing.id,
         createdAt: existing.createdAt,
         payloadDigest,
+        sideChatThreadId: input.sideChatThreadId ?? existing.sideChatThreadId ?? null,
+        askHistory: input.askHistory ?? existing.askHistory ?? [],
       };
       return this.commit(
         actor,
@@ -1174,6 +1176,8 @@ export class EchoStore {
       ...input,
       id: input.id ?? (newId("act") as ActionId),
       payloadDigest,
+      sideChatThreadId: input.sideChatThreadId ?? null,
+      askHistory: input.askHistory ?? [],
       createdAt: nowIso(),
     };
     return this.commit(
@@ -1197,8 +1201,8 @@ export class EchoStore {
           id, echo_project_id, check_id, environment_id, thread_id, source, source_ref, dedupe_key,
           kind, rank, ask, summary, options_json, steps_json, recommendation_json, evidence_json,
           effect_json, payload_digest, status, snoozed_until, resolved_by, resolution_json,
-          undo_json, created_at, resolved_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          undo_json, side_chat_thread_id, ask_history_json, created_at, resolved_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET
           echo_project_id = excluded.echo_project_id,
           check_id = excluded.check_id,
@@ -1217,6 +1221,8 @@ export class EchoStore {
           resolved_by = excluded.resolved_by,
           resolution_json = excluded.resolution_json,
           undo_json = excluded.undo_json,
+          side_chat_thread_id = excluded.side_chat_thread_id,
+          ask_history_json = excluded.ask_history_json,
           resolved_at = excluded.resolved_at`,
       )
       .run(
@@ -1243,6 +1249,8 @@ export class EchoStore {
         a.resolvedBy,
         a.resolution ? JSON.stringify(a.resolution) : null,
         a.undo ? JSON.stringify(a.undo) : null,
+        a.sideChatThreadId ?? null,
+        JSON.stringify(a.askHistory ?? []),
         a.createdAt,
         a.resolvedAt,
       );
@@ -2238,6 +2246,8 @@ export class EchoStore {
       resolvedBy: (r.resolved_by as Action["resolvedBy"]) ?? null,
       resolution: r.resolution_json ? JSON.parse(String(r.resolution_json)) : null,
       undo: r.undo_json ? JSON.parse(String(r.undo_json)) : null,
+      sideChatThreadId: (r.side_chat_thread_id as ThreadId | null) ?? null,
+      askHistory: r.ask_history_json ? JSON.parse(String(r.ask_history_json)) : [],
       createdAt: r.created_at as IsoDateTime,
       resolvedAt: (r.resolved_at as IsoDateTime | null) ?? null,
     };

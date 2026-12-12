@@ -534,6 +534,42 @@ describe("buildOrbitWorldModel", () => {
       "One thing waits on you with no project.",
     );
   });
+
+  it("includes snoozedActions and pastActions per project without cluttering Home headlineSub", () => {
+    const base = makeBaseState();
+    const openAct = makeAction("act_open", { echoProjectId: PROJ_A, status: "open" });
+    const snoozedAct = makeAction("act_snz", {
+      echoProjectId: PROJ_A,
+      status: "snoozed",
+      snoozedUntil: "2026-06-01T09:00:00.000Z" as IsoDateTime,
+    });
+    const pastAct = makeAction("act_past", {
+      echoProjectId: PROJ_A,
+      status: "resolved",
+      resolvedBy: "user",
+      resolvedAt: "2026-05-09T12:00:00.000Z" as IsoDateTime,
+    });
+
+    const state: EchoClientState = {
+      ...base,
+      projects: new Map([[PROJ_A, makeProject(PROJ_A, "Alpha")]]),
+      actions: new Map([
+        [openAct.id, openAct],
+        [snoozedAct.id, snoozedAct],
+        [pastAct.id, pastAct],
+      ]),
+    };
+
+    const world = buildOrbitWorldModel(state, [], t3Projects, []);
+    expect(world.totalSnoozedActions).toBe(1);
+    expect(world.snoozedActions.map((a) => a.id)).toEqual(["act_snz"]);
+    expect(world.pastActions.map((a) => a.id)).toEqual(["act_past"]);
+    expect(world.headlineSub).toBeNull();
+
+    const alpha = world.projectsById.get(PROJ_A)!;
+    expect(alpha.snoozedActions.map((a) => a.id)).toEqual(["act_snz"]);
+    expect(alpha.pastActions.map((a) => a.id)).toEqual(["act_past"]);
+  });
 });
 
 describe("orbitLayoutStore", () => {

@@ -1,13 +1,7 @@
 import type { Action, ActionId, ActionKind, IsoDateTime } from "@echo/contracts";
 
 export interface SnoozePreset {
-  readonly id:
-    | "30m"
-    | "2h"
-    | "this_evening"
-    | "tomorrow_morning"
-    | "next_week"
-    | "before_due";
+  readonly id: string;
   readonly label: string;
   readonly timeLabel: string;
   readonly toastLabel: string;
@@ -108,6 +102,29 @@ function formatCompactDayTime(target: Date, now: Date): string {
   return `${dayStr} · ${time}`;
 }
 
+export function buildBeforeDueSnoozePreset(
+  now: Date,
+  dueAt: IsoDateTime | null | undefined,
+): SnoozePreset | null {
+  if (!dueAt) return null;
+  const dueMs = Date.parse(dueAt);
+  if (Number.isNaN(dueMs) || dueMs <= now.getTime()) return null;
+  const twoHoursBefore = dueMs - 2 * 60 * 60 * 1000;
+  const targetMs =
+    twoHoursBefore > now.getTime()
+      ? twoHoursBefore
+      : Math.min(dueMs - 60_000, now.getTime() + Math.floor((dueMs - now.getTime()) / 2));
+  const clampedMs = targetMs > now.getTime() ? targetMs : dueMs;
+  const targetDate = new Date(clampedMs);
+  return {
+    id: "before_due",
+    label: "Before it is due",
+    timeLabel: formatCompactDayTime(targetDate, now),
+    toastLabel: "before it is due",
+    snoozedUntil: targetDate.toISOString() as IsoDateTime,
+  };
+}
+
 export function buildSnoozePresets(
   now = new Date(),
   options?: { readonly dueAt?: IsoDateTime | null | undefined },
@@ -172,24 +189,9 @@ export function buildSnoozePresets(
     snoozedUntil: nextMonday.toISOString() as IsoDateTime,
   });
 
-  if (options?.dueAt) {
-    const dueMs = Date.parse(options.dueAt);
-    if (!Number.isNaN(dueMs) && dueMs > now.getTime()) {
-      const twoHoursBefore = dueMs - 2 * 60 * 60 * 1000;
-      const targetMs =
-        twoHoursBefore > now.getTime()
-          ? twoHoursBefore
-          : Math.min(dueMs - 60_000, now.getTime() + Math.floor((dueMs - now.getTime()) / 2));
-      const clampedMs = targetMs > now.getTime() ? targetMs : dueMs;
-      const targetDate = new Date(clampedMs);
-      presets.push({
-        id: "before_due",
-        label: "Before it is due",
-        timeLabel: formatCompactDayTime(targetDate, now),
-        toastLabel: "before it is due",
-        snoozedUntil: targetDate.toISOString() as IsoDateTime,
-      });
-    }
+  const beforeDue = buildBeforeDueSnoozePreset(now, options?.dueAt);
+  if (beforeDue) {
+    presets.push(beforeDue);
   }
 
   return presets;

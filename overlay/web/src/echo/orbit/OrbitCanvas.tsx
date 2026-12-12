@@ -7,7 +7,6 @@ import type {
 } from "@echo/contracts";
 import {
   AlertTriangleIcon,
-  ArrowLeftIcon,
   CheckCircle2Icon,
   ChevronDownIcon,
   ChevronUpIcon,
@@ -97,11 +96,11 @@ export interface OrbitCanvasProps {
   readonly onOpenAction: (actionId: ActionId) => void;
   readonly onOpenThread?: ((environmentId: EnvironmentId, threadId: ThreadId) => void) | undefined;
   readonly onOpenCluster: (clusterId: string) => void;
-  readonly onBackFromCluster: () => void;
   readonly onStartRenameCluster: (clusterId: string | null) => void;
   readonly onSelectHeadlineLink: (link: OrbitHeadlineLink) => void;
   readonly onLaidChange?: ((laid: OrbitLaidResult) => void) | undefined;
   readonly keptRects?: ReadonlyArray<OrbitRect> | undefined;
+  readonly highlightedProjectIds?: ReadonlySet<OrbitProjectNodeId> | undefined;
 }
 
 interface PickerRequest {
@@ -629,7 +628,7 @@ function ActionKindGlyph({
     case "review":
       return <CheckCircle2Icon className={className} />;
     case "failed":
-      return <AlertTriangleIcon className={className} />;
+      return <AlertTriangleIcon className={cn("-translate-y-[8%]", className)} />;
   }
 }
 
@@ -833,11 +832,11 @@ export function OrbitCanvas({
   onOpenAction,
   onOpenThread,
   onOpenCluster,
-  onBackFromCluster,
   onStartRenameCluster,
   onSelectHeadlineLink,
   onLaidChange,
   keptRects,
+  highlightedProjectIds,
 }: OrbitCanvasProps) {
   const layoutMode = useOrbitLayoutStore((s) => s.layoutMode);
   const placesByScope = useOrbitLayoutStore((s) => s.placesByScope);
@@ -2157,14 +2156,17 @@ export function OrbitCanvas({
     const ovfSize = sprungOvf ? sprungOvf.s : (overflowSlot?.size ?? 28);
     const isHoveredOverflow = hoveredOverflowProjectId === project.id && !dragState?.active;
 
+    const isAmbientHighlighted = Boolean(highlightedProjectIds?.has(project.id));
+
     return (
       <div
         key={forceDragging ? `drag:${project.id}` : project.id}
         className={cn(
           "ob-node",
           isFocusedMember && "is-focused",
+          isAmbientHighlighted && "is-ambient-match",
           isDraggingMember && "is-dragging",
-          isDim && "is-dim",
+          isDim && !isAmbientHighlighted && "is-dim",
           effectiveLod === 1 && "is-lod1",
           effectiveLod === 2 && "is-lod2",
         )}
@@ -2286,18 +2288,18 @@ export function OrbitCanvas({
                 left: "0px",
                 top:
                   fan.pillSide > 0
-                    ? `${(actSize / 2 + u * 0.85).toFixed(1)}px`
-                    : `${(-actSize / 2 - u * 0.85).toFixed(1)}px`,
+                    ? `${(actSize / 2 + u * 1.35).toFixed(1)}px`
+                    : `${(-actSize / 2 - u * 1.35).toFixed(1)}px`,
                 transform: fan.pillSide > 0 ? "translateX(-50%)" : "translate(-50%, -100%)",
               }
             : fan.pillSide > 0
               ? {
-                  left: `${(actSize / 2 + u * 1.1).toFixed(1)}px`,
+                  left: `${(actSize / 2 + u * 1.8).toFixed(1)}px`,
                   top: "0px",
                   transform: "translateY(-50%)",
                 }
               : {
-                  left: `${(-actSize / 2 - u * 1.1).toFixed(1)}px`,
+                  left: `${(-actSize / 2 - u * 1.8).toFixed(1)}px`,
                   top: "0px",
                   transform: "translate(-100%, -50%)",
                 };
@@ -2389,7 +2391,7 @@ export function OrbitCanvas({
                   top: `${ovfDy.toFixed(1)}px`,
                   transform: fan.pillSide < 0 ? "translate(-100%, -50%)" : "translateY(-50%)",
                   flexDirection: fan.pillSide < 0 ? "row-reverse" : "row",
-                  gap: `${(u * 0.7).toFixed(1)}px`,
+                  gap: `${(u * 1.0).toFixed(1)}px`,
                 } as CSSProperties
               }
               onClick={(event) => {
@@ -2460,19 +2462,19 @@ export function OrbitCanvas({
                           left: "0px",
                           top:
                             fan.pillSide > 0
-                              ? `${(ovfSize / 2 + u * 0.85).toFixed(1)}px`
-                              : `${(-ovfSize / 2 - u * 0.85).toFixed(1)}px`,
+                              ? `${(ovfSize / 2 + u * 1.1).toFixed(1)}px`
+                              : `${(-ovfSize / 2 - u * 1.1).toFixed(1)}px`,
                           transform:
                             fan.pillSide > 0 ? "translateX(-50%)" : "translate(-50%, -100%)",
                         }
                       : fan.pillSide > 0
                         ? {
-                            left: `${(ovfSize / 2 + u * 1.1).toFixed(1)}px`,
+                            left: `${(ovfSize / 2 + u * 1.4).toFixed(1)}px`,
                             top: "0px",
                             transform: "translateY(-50%)",
                           }
                         : {
-                            left: `${(-ovfSize / 2 - u * 1.1).toFixed(1)}px`,
+                            left: `${(-ovfSize / 2 - u * 1.4).toFixed(1)}px`,
                             top: "0px",
                             transform: "translate(-100%, -50%)",
                           }
@@ -2782,64 +2784,39 @@ export function OrbitCanvas({
 
       {/* Interactive Nodes Layer (.ob-nodes) */}
       <div className="ob-nodes">
-        {/* Cluster Zoom Center Back Button + Pagination (.ob-pgl) */}
-        {level === "cluster" ? (
-          <>
-            <div
-              className="ob-cluster-back-wrap"
-              style={{
-                transform: `translate3d(${activeFrame.c[0].toFixed(1)}px, ${activeFrame.c[1].toFixed(1)}px, 0)`,
-              }}
+        {/* Cluster Zoom Pagination (.ob-pgl) when a cluster exceeds one page */}
+        {level === "cluster" && clusterMembers.length > CLUSTER_PAGE_SIZE ? (
+          <div
+            className="ob-pgl"
+            data-orbit-cluster-pager=""
+            style={{
+              left: `${activeFrame.c[0].toFixed(1)}px`,
+              top: `${activeFrame.c[1].toFixed(1)}px`,
+            }}
+            onClick={(event) => event.stopPropagation()}
+          >
+            <button
+              type="button"
+              aria-label="Previous projects"
+              disabled={safeClusterPage <= 0}
+              onClick={() => onChangeClusterPage(Math.max(0, safeClusterPage - 1))}
             >
-              <button
-                type="button"
-                className="ob-cluster-back"
-                aria-label="Back to Echo"
-                title="Back to Echo (Esc)"
-                data-orbit-cluster-back=""
-                onClick={(event) => {
-                  event.stopPropagation();
-                  onBackFromCluster();
-                }}
-              >
-                <ArrowLeftIcon aria-hidden="true" />
-              </button>
-            </div>
-
-            {clusterMembers.length > CLUSTER_PAGE_SIZE ? (
-              <div
-                className="ob-pgl"
-                data-orbit-cluster-pager=""
-                style={{
-                  left: `${activeFrame.c[0].toFixed(1)}px`,
-                  top: `${(activeFrame.c[1] + 4.3 * u).toFixed(1)}px`,
-                }}
-                onClick={(event) => event.stopPropagation()}
-              >
-                <button
-                  type="button"
-                  aria-label="Previous projects"
-                  disabled={safeClusterPage <= 0}
-                  onClick={() => onChangeClusterPage(Math.max(0, safeClusterPage - 1))}
-                >
-                  <ChevronUpIcon aria-hidden="true" />
-                </button>
-                <em>
-                  {pageStart + 1} to {pageEnd} of {clusterMembers.length}
-                </em>
-                <button
-                  type="button"
-                  aria-label="Next projects"
-                  disabled={safeClusterPage >= totalClusterPages - 1}
-                  onClick={() =>
-                    onChangeClusterPage(Math.min(totalClusterPages - 1, safeClusterPage + 1))
-                  }
-                >
-                  <ChevronDownIcon aria-hidden="true" />
-                </button>
-              </div>
-            ) : null}
-          </>
+              <ChevronUpIcon aria-hidden="true" />
+            </button>
+            <em>
+              {pageStart + 1} to {pageEnd} of {clusterMembers.length}
+            </em>
+            <button
+              type="button"
+              aria-label="Next projects"
+              disabled={safeClusterPage >= totalClusterPages - 1}
+              onClick={() =>
+                onChangeClusterPage(Math.min(totalClusterPages - 1, safeClusterPage + 1))
+              }
+            >
+              <ChevronDownIcon aria-hidden="true" />
+            </button>
+          </div>
         ) : null}
 
         {/* Interactive Orbiting Working Thread Dot Hit Targets */}

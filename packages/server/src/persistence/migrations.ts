@@ -312,6 +312,14 @@ export const ECHO_MIGRATIONS: ReadonlyArray<EchoMigration> = [
       ALTER TABLE widget ADD COLUMN build_prompt TEXT;
     `,
   },
+  {
+    version: 4,
+    name: "004_action_ask_history",
+    sql: `
+      ALTER TABLE action ADD COLUMN side_chat_thread_id TEXT;
+      ALTER TABLE action ADD COLUMN ask_history_json TEXT NOT NULL DEFAULT '[]';
+    `,
+  },
 ];
 
 export const LATEST_SCHEMA_VERSION = ECHO_MIGRATIONS[ECHO_MIGRATIONS.length - 1]!.version;

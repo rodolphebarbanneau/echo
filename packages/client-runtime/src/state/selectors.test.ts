@@ -37,9 +37,13 @@ import type {
 import { applySyncEvent, emptyEchoState } from "../sync/changeFeed.ts";
 import {
   selectActionById,
+  selectActionsForCheck,
+  selectActionsForThread,
   selectAdjacentActionId,
+  selectAllScopedActions,
   selectHandledForYouActions,
   selectOpenActions,
+  selectPastActions,
   selectRecentlyResolvedActions,
   selectSnoozedActions,
 } from "./actions.ts";
@@ -629,6 +633,24 @@ describe("@echo/client-runtime state selectors & homeOrchestratorThreadId sync",
     expect(selectAdjacentActionId(state, "act_open_1" as ActionId, -1, "proj_a" as EchoProjectId)).toBe(
       "act_open_2",
     );
+
+    expect(selectPastActions(state, "proj_a" as EchoProjectId).map((a) => a.id)).toEqual([
+      "act_user_resolved",
+      "act_echo_handled",
+    ]);
+    expect(selectAllScopedActions(state, "proj_a" as EchoProjectId).map((a) => a.id)).toEqual([
+      "act_open_1",
+      "act_open_2",
+      "act_snoozed",
+      "act_user_resolved",
+      "act_echo_handled",
+    ]);
+    expect(
+      selectActionsForThread(state, "env_master" as EnvironmentId, "thr_1" as ThreadId).length,
+    ).toBe(6);
+    expect(selectActionsForCheck(state, "chk_fail" as GoalCheckId).map((a) => a.id)).toEqual([
+      "act_open_1",
+    ]);
   });
 
   it("selects goals, checks, progress, links, and derives check activity accurately", () => {

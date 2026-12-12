@@ -1,6 +1,7 @@
-import type { IsoDateTime } from "@echo/contracts";
-import { ClockIcon } from "lucide-react";
+import type { EnvironmentId, IsoDateTime } from "@echo/contracts";
+import { CalendarIcon, ClockIcon } from "lucide-react";
 import { useState, type ReactElement } from "react";
+import { useEcho } from "../EchoProvider";
 import {
   Button,
   Kbd,
@@ -12,71 +13,194 @@ import {
   MenuPopup,
   MenuSeparator,
   MenuTrigger,
+  pickT3SnoozePreset,
+  requestCustomSnooze,
+  resolveT3SnoozePresets,
+  useClientSettings,
+  usePrimaryEnvironmentId,
+  type T3SnoozePreset,
 } from "../t3";
-import { buildSnoozePresets, type SnoozePreset } from "./ActionView.logic";
+import {
+  buildBeforeDueSnoozePreset,
+  buildSnoozePresets,
+  formatSnoozedUntilLabel,
+  type SnoozePreset,
+} from "./ActionView.logic";
+
+function readNowMs(): number {
+  return Date.now();
+}
 
 /**
- * Shared native T3 Menu for snoozing an Action across Dashboard (`ActionView`) and
- * Overview (`OrbitActionStage`). Standardizes the `E` keyboard hint and automatic wake note.
+ * Shared native T3 Menu for snoozing (or re-snoozing) an Action across Dashboard (`ActionView`),
+ * Overview (`OrbitActionStage`), `EchoSidebar`, and `ActionsSurface`.
+ * Uses T3 Code's configurable `snoozePresets`, Echo's "Before it is due" preset, and T3's
+ * shared `CustomSnoozeDialog` ("Custom date & time…").
  */
 export function SnoozeMenu({
   open,
   onOpenChange,
   disabled,
   dueAt,
+  environmentId,
   onSelectPreset,
   side = "top",
   align = "end",
   triggerRender,
   triggerLabel = "Snooze",
+  showShortcut = true,
+  stopTriggerPropagation = false,
 }: {
-  readonly open: boolean;
-  readonly onOpenChange: (open: boolean) => void;
+  readonly open?: boolean | undefined;
+  readonly onOpenChange?: ((open: boolean) => void) | undefined;
   readonly disabled: boolean;
   readonly dueAt?: IsoDateTime | null | undefined;
+  readonly environmentId?: EnvironmentId | null | undefined;
   readonly onSelectPreset: (preset: SnoozePreset) => void;
   readonly side?: "top" | "bottom" | undefined;
   readonly align?: "start" | "center" | "end" | undefined;
   readonly triggerRender?: ReactElement | undefined;
   readonly triggerLabel?: string | undefined;
+  readonly showShortcut?: boolean | undefined;
+  readonly stopTriggerPropagation?: boolean | undefined;
 }) {
-  const [openedAtMs, setOpenedAtMs] = useState<number>(() => Date.now());
-  const presets = buildSnoozePresets(new Date(openedAtMs), { dueAt });
+  const { activeMasterEnvironmentId } = useEcho();
+  const primaryEnvId = usePrimaryEnvironmentId();
+  const timestampFormat = useClientSettings((s) => s.timestampFormat);
 
-  const handleOpenChange = (nextOpen: boolean) => {
+  const [uncontrolledOpen, setUncontrolledOpen] = useState(false);
+  const [openedAtMs, setOpenedAtMs] = useState<number>(readNowMs);
+
+  const isControlled = open !== undefined;
+  const effectiveOpen = isControlled ? open : uncontrolledOpen;
+
+  const setOpen = (nextOpen: boolean) => {
     if (nextOpen) {
-      setOpenedAtMs(Date.now());
+      setOpenedAtMs(readNowMs());
     }
-    onOpenChange(nextOpen);
+    if (!isControlled) {
+      setUncontrolledOpen(nextOpen);
+    }
+    onOpenChange?.(nextOpen);
+  };
+
+  const resolvedEnvId = environmentId ?? activeMasterEnvironmentId ?? primaryEnvId ?? null;
+  const openedDate = new Date(openedAtMs);
+
+  const t3Presets: ReadonlyArray<T3SnoozePreset> =
+    effectiveOpen && resolvedEnvId !== null
+      ? resolveT3SnoozePresets(openedDate, timestampFormat, resolvedEnvId)
+      : [];
+
+  const fallbackPresets =
+    effectiveOpen && t3Presets.length === 0
+      ? buildSnoozePresets(openedDate, { dueAt })
+      : [];
+
+  const beforeDuePreset =
+    effectiveOpen && t3Presets.length > 0
+      ? buildBeforeDueSnoozePreset(openedDate, dueAt)
+      : null;
+
+  const handlePickT3Preset = (preset: T3SnoozePreset) => {
+    setOpen(false);
+    if (!resolvedEnvId) return;
+    const picked = pickT3SnoozePreset(t3Presets, preset.id, timestampFormat, resolvedEnvId);
+    if (!picked) return;
+    const snoozedUntil = picked.snoozedUntil as IsoDateTime;
+    onSelectPreset({
+      id: picked.id,
+      label: picked.label,
+      timeLabel: picked.whenLabel,
+      toastLabel: formatSnoozedUntilLabel(snoozedUntil) || picked.whenLabel,
+      snoozedUntil,
+    });
+  };
+
+  const handlePickCustom = async () => {
+    setOpen(false);
+    const choice = await requestCustomSnooze();
+    if (!choice) return;
+    const snoozedUntil = choice.snoozedUntil as IsoDateTime;
+    const formatted = formatSnoozedUntilLabel(snoozedUntil);
+    onSelectPreset({
+      id: "custom",
+      label: "Custom",
+      timeLabel: formatted,
+      toastLabel: formatted || "at custom time",
+      snoozedUntil,
+    });
   };
 
   return (
-    <Menu open={open} onOpenChange={handleOpenChange}>
+    <Menu open={effectiveOpen} onOpenChange={setOpen}>
       <MenuTrigger
         disabled={disabled}
+        onClick={stopTriggerPropagation ? (event) => event.stopPropagation() : undefined}
         render={triggerRender ?? <Button variant="ghost-muted" size="xs" disabled={disabled} />}
       >
-        <ClockIcon className="size-3.5" />
+        <ClockIcon className="size-3.5 shrink-0" />
         <span className="flex-1 text-left">{triggerLabel}</span>
-        <Kbd variant="outline">E</Kbd>
+        {showShortcut ? <Kbd variant="outline">E</Kbd> : null}
       </MenuTrigger>
-      <MenuPopup side={side} align={align} sideOffset={8} className="w-64">
+      <MenuPopup
+        side={side}
+        align={align}
+        sideOffset={8}
+        className="w-64"
+        onClick={stopTriggerPropagation ? (event) => event.stopPropagation() : undefined}
+      >
         <MenuGroup>
           <MenuGroupLabel>Snooze until</MenuGroupLabel>
-          {presets.map((preset) => (
+          {t3Presets.length > 0
+            ? t3Presets.map((preset) => (
+                <MenuItem
+                  key={preset.id}
+                  disabled={disabled}
+                  onClick={() => handlePickT3Preset(preset)}
+                >
+                  <span className="min-w-0 flex-1 truncate">{preset.label}</span>
+                  <MenuItemDetail className="shrink-0 tabular-nums">
+                    {preset.whenLabel}
+                  </MenuItemDetail>
+                </MenuItem>
+              ))
+            : fallbackPresets.map((preset) => (
+                <MenuItem
+                  key={preset.id}
+                  disabled={disabled}
+                  onClick={() => {
+                    setOpen(false);
+                    onSelectPreset(preset);
+                  }}
+                >
+                  <span className="min-w-0 flex-1 truncate">{preset.label}</span>
+                  <MenuItemDetail className="shrink-0 tabular-nums">
+                    {preset.timeLabel}
+                  </MenuItemDetail>
+                </MenuItem>
+              ))}
+          {beforeDuePreset ? (
             <MenuItem
-              key={preset.id}
+              key={beforeDuePreset.id}
               disabled={disabled}
               onClick={() => {
-                onOpenChange(false);
-                onSelectPreset(preset);
+                setOpen(false);
+                onSelectPreset(beforeDuePreset);
               }}
             >
-              <span className="min-w-0 flex-1 truncate">{preset.label}</span>
-              <MenuItemDetail className="shrink-0 tabular-nums">{preset.timeLabel}</MenuItemDetail>
+              <span className="min-w-0 flex-1 truncate">{beforeDuePreset.label}</span>
+              <MenuItemDetail className="shrink-0 tabular-nums">
+                {beforeDuePreset.timeLabel}
+              </MenuItemDetail>
             </MenuItem>
-          ))}
+          ) : null}
         </MenuGroup>
+        <MenuSeparator />
+        <MenuItem disabled={disabled} onClick={() => void handlePickCustom()}>
+          <CalendarIcon className="size-3.5 shrink-0" />
+          <span className="min-w-0 flex-1 truncate">Custom date &amp; time…</span>
+        </MenuItem>
         <MenuSeparator />
         <p className="px-2.5 py-1.5 text-2xs leading-snug text-muted-foreground">
           Wakes automatically if the thread changes

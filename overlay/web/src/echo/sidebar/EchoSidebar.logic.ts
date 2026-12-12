@@ -164,6 +164,8 @@ export function isEchoHomePath(pathname: string): boolean {
   return (
     pathname === "/echo" ||
     pathname === "/echo/" ||
+    pathname === "/echo/orchestrator" ||
+    pathname === "/echo/orchestrator/" ||
     pathname === "/echo/orbit" ||
     pathname === "/echo/orbit/" ||
     pathname === "/echo/orbit/loose" ||
@@ -553,6 +555,7 @@ export function partitionHomeProjects(
 ): PartitionedHomeProjects {
   const orchestratorIds = collectOrchestratorThreadIds(state);
   const memberMap = buildMemberToProjectMap(state);
+  const t3ProjectByKey = new Map(t3Projects.map((p) => [`${p.environmentId}:${p.id}`, p]));
   const repoNameByKey = new Map(
     t3Projects.map((p) => [`${p.environmentId}:${p.id}`, p.title.toLowerCase()]),
   );
@@ -565,6 +568,9 @@ export function partitionHomeProjects(
   for (const thread of threads) {
     if (thread.deletedAt !== null) continue;
     if (orchestratorIds.has(thread.id as ThreadId)) continue;
+    const t3Project = t3ProjectByKey.get(`${thread.environmentId}:${thread.projectId}`);
+    if (t3Project && isInternalEchoT3Project(t3Project)) continue;
+    if (!t3Project && isInternalEchoT3Project({ title: thread.title, workspaceRoot: "" })) continue;
     const projectId = resolveThreadEchoProjectId(state, thread, memberMap);
     if (!projectId) continue;
 
@@ -824,6 +830,7 @@ export function partitionSidebarThreads<T extends SidebarThreadShell>(
 } {
   const orchestratorIds = collectOrchestratorThreadIds(state);
   const memberMap = buildMemberToProjectMap(state);
+  const t3ProjectByKey = new Map(t3Projects.map((p) => [`${p.environmentId}:${p.id}`, p]));
   const repoNameByKey = new Map(t3Projects.map((p) => [`${p.environmentId}:${p.id}`, p.title]));
   const q = searchQuery.trim().toLowerCase();
 
@@ -845,8 +852,11 @@ export function partitionSidebarThreads<T extends SidebarThreadShell>(
 
   for (const thread of threads) {
     if (thread.deletedAt !== null) continue;
-    // Filter out Echo's own Home + Project orchestrator threads from work thread lists (Spec 6.1)
+    // Filter out Echo's own Home + Project orchestrator & widget-builder threads from work thread lists (Spec 6.1)
     if (orchestratorIds.has(thread.id as ThreadId)) continue;
+    const t3Project = t3ProjectByKey.get(`${thread.environmentId}:${thread.projectId}`);
+    if (t3Project && isInternalEchoT3Project(t3Project)) continue;
+    if (!t3Project && isInternalEchoT3Project({ title: thread.title, workspaceRoot: "" })) continue;
 
     const echoProjectId = resolveThreadEchoProjectId(state, thread, memberMap);
     if (activeProjectId !== null) {
@@ -905,16 +915,6 @@ export function hasRunningWake(
     if (wake.echoProjectId === echoProjectId) return true;
   }
   return false;
-}
-
-export function countElsewhereOpenActions(
-  state: EchoClientState,
-  activeProjectId: EchoProjectId | null,
-): number {
-  if (!activeProjectId) return 0;
-  const totalOpen = selectOpenActions(state, null).length;
-  const inProject = selectOpenActions(state, activeProjectId).length;
-  return Math.max(0, totalOpen - inProject);
 }
 
 export function formatSnoozeWake(iso: string | null | undefined, nowMs = Date.now()): string {

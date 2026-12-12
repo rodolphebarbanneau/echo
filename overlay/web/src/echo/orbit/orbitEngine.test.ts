@@ -242,6 +242,8 @@ function makeProjectNode(
             ? "Idle"
             : "Nothing waiting",
     openActions,
+    snoozedActions: [],
+    pastActions: [],
     goals,
     activeThreads: [],
     allThreads: [],
@@ -276,8 +278,11 @@ function makeWorld(
     looseProject,
     clusters,
     openActions,
+    snoozedActions: [],
+    pastActions: [],
     totalWorkingThreads: projects.reduce((acc, p) => acc + p.workingCount, 0),
     totalOpenActions: openActions.length,
+    totalSnoozedActions: 0,
     isEmptyHome: projects.length === 0,
     masterEnvName: "MacBook",
     headline: "Test headline",
@@ -1036,15 +1041,20 @@ describe("orbitEngine layouts & invariants", () => {
     const pvGoals = computeProjectViewGeometry(project, metrics, "goals", 0, null);
     const pvThreads = computeProjectViewGeometry(project, metrics, "threads", 0, null);
     const pvFocusedGoal = computeProjectViewGeometry(project, metrics, "goals", 0, goals[0]!.id);
+    // Center stays rock-steady across all tabs and Goal View so the right column never shifts.
     expect(pvActions.center).toEqual(pvGoals.center);
     expect(pvGoals.center).toEqual(pvThreads.center);
     expect(pvGoals.center).toEqual(pvFocusedGoal.center);
-    expect(pvActions.rings.map((r) => [r.radius, r.width])).toEqual(
-      pvGoals.rings.map((r) => [r.radius, r.width]),
-    );
-    expect(pvGoals.rings.map((r) => [r.radius, r.width])).toEqual(
-      pvFocusedGoal.rings.map((r) => [r.radius, r.width]),
-    );
+    // Mockup focal shift: Goals tab expands & thickens rings; Actions tab enlarges action marks; Threads tab enlarges thread dots.
+    expect(pvGoals.rings[0]!.radius).toBeGreaterThan(pvActions.rings[0]!.radius);
+    expect(pvGoals.rings[0]!.width).toBeGreaterThan(pvActions.rings[0]!.width);
+    expect(pvActions.actions[0]!.size).toBeGreaterThan(pvGoals.actions[0]!.size);
+    expect(pvThreads.threadDotRadius).toBeGreaterThan(pvActions.threadDotRadius);
+    expect(pvGoals.ticks.length).toBeGreaterThan(0);
+    // Goal View keeps the focused ring's exact Goals-tab radius & width (zero jump) while thinning siblings to 0.4x.
+    expect(pvFocusedGoal.rings[0]!.radius).toBeCloseTo(pvGoals.rings[0]!.radius, 3);
+    expect(pvFocusedGoal.rings[0]!.width).toBeCloseTo(pvGoals.rings[0]!.width, 3);
+    expect(pvFocusedGoal.rings[1]!.width).toBeCloseTo(pvGoals.rings[1]!.width * 0.4, 3);
     expect(pvFocusedGoal.rings[0]!.opacity).toBe(1);
     expect(pvFocusedGoal.rings[1]!.opacity).toBe(0.32);
 

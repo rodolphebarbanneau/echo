@@ -1035,4 +1035,73 @@ describe("EchoEngine P0/P1 hardening & new RPCs", () => {
     });
     expect((executedEffects[0] as { text?: string }).text).toContain("widget builder threads");
   });
+
+  it("persists actionsAskFirst history, supports actionsAttachSideChat, and allows re-snoozing snoozed Actions", async () => {
+    const { engine } = createEngineFixture();
+    await engine.start();
+
+    const proj = engine.store.createProject({ actor: "user", name: "Audit Proj", color: "#10b981" });
+    const action = engine.store.upsertAction("system", {
+      echoProjectId: proj.id,
+      checkId: null,
+      environmentId: "env_master" as EnvironmentId,
+      threadId: "thr_audit_1" as ThreadId,
+      source: "orchestrator",
+      sourceRef: null,
+      dedupeKey: "audit:ask_history_1",
+      kind: "approval",
+      rank: 2,
+      ask: "Deploy v2.4 to staging?",
+      summary: "All tests pass.",
+      options: [{ id: "deploy", label: "Deploy", recommended: true }],
+      steps: [],
+      recommendation: null,
+      evidence: [],
+      effect: null,
+      status: "open",
+      snoozedUntil: null,
+      resolvedBy: null,
+      resolution: null,
+      undo: null,
+      resolvedAt: null,
+    });
+
+    // 1. Ask-first persists exchange into action.askHistory in SQLite
+    const askRes = (await engine.handleRpc(ADMIN_A, ECHO_RPC_METHODS.actionsAskFirst, {
+      actionId: action.id,
+      question: "Did staging smoke tests pass?",
+    })) as { answer: string };
+    expect(askRes.answer.length).toBeGreaterThan(0);
+
+    const afterAsk = engine.store.getAction(action.id);
+    expect(afterAsk?.askHistory).toHaveLength(1);
+    expect(afterAsk?.askHistory?.[0]?.question).toBe("Did staging smoke tests pass?");
+    expect(afterAsk?.askHistory?.[0]?.answer).toBe(askRes.answer);
+
+    // 2. Attach side-chat thread persists sideChatThreadId without losing askHistory
+    const attached = (await engine.handleRpc(ADMIN_A, ECHO_RPC_METHODS.actionsAttachSideChat, {
+      mutationId: "attach_sc_1",
+      actionId: action.id,
+      sideChatThreadId: "thr_sidechat_99",
+    })) as { sideChatThreadId?: string | null; askHistory?: ReadonlyArray<unknown> };
+    expect(attached.sideChatThreadId).toBe("thr_sidechat_99");
+    expect(attached.askHistory).toHaveLength(1);
+
+    // 3. Re-snoozing an already-snoozed Action updates snoozedUntil cleanly
+    const snoozed1 = (await engine.handleRpc(ADMIN_A, ECHO_RPC_METHODS.actionsSnooze, {
+      mutationId: "snz_1",
+      actionId: action.id,
+      snoozedUntil: "2027-01-01T10:00:00.000Z",
+    })) as { status: string; snoozedUntil: string | null };
+    expect(snoozed1.status).toBe("snoozed");
+    expect(snoozed1.snoozedUntil).toBe("2027-01-01T10:00:00.000Z");
+
+    const snoozed2 = (await engine.handleRpc(ADMIN_A, ECHO_RPC_METHODS.actionsSnooze, {
+      mutationId: "snz_2",
+      actionId: action.id,
+      snoozedUntil: "2027-01-02T15:00:00.000Z",
+    })) as { status: string; snoozedUntil: string | null };
+    expect(snoozed2.status).toBe("snoozed");
+    expect(snoozed2.snoozedUntil).toBe("2027-01-02T15:00:00.000Z");
+  });
 });

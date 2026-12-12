@@ -64,6 +64,7 @@ import {
   type ReactNode,
 } from "react";
 import { useEcho } from "../EchoProvider";
+import { EchoMark } from "../components/EchoBrand";
 import { EchoPageHeader } from "../components/EchoPageHeader";
 import { isEditableOrModalActive } from "../echoKeys";
 import { useBoardEditStore } from "../stores/boardEditStore";
@@ -140,6 +141,7 @@ import {
   OrbitBoardEmbedContext,
   getBuiltinWidgetHeaderCount,
 } from "./BuiltinWidgets";
+import { BoardOrchestratorComposer } from "./BoardOrchestratorComposer";
 
 /**
  * Never let @dnd-kit inject `scaleX`/`scaleY` or cross-span translate transforms onto mixed-span
@@ -769,6 +771,8 @@ function BoardViewInner({
     try {
       await mutate(ECHO_RPC_METHODS.boardsDelete, { boardId: target.id });
       toastManager.add({ title: `Deleted board "${target.title}"`, type: "success" });
+      setSelectedTileId(null);
+      setEditing(false);
       const fallback = boards.find((b) => b.id !== target.id) ?? null;
       navigateToBoard(fallback?.slug ?? null);
     } catch (err) {
@@ -940,11 +944,14 @@ function BoardViewInner({
     );
   };
 
-  // Fresh Home detection: show calm getting-started state whenever no Echo projects exist yet
+  // Fresh Home detection: show calm getting-started state ONLY after initial snapshot hydration confirms no Echo projects exist yet
+  const isInitialLoading =
+    !state.hydrated && (state.status === "disconnected" || state.status === "connecting");
   const hasCustomWidgetsOnBoard = visibleBoardWidgets.some(
     (bw) => state.widgets.get(bw.widgetId)?.kind === "custom",
   );
   const showFreshHomeState =
+    state.hydrated &&
     !editing &&
     echoProjectId === null &&
     activeBoard !== null &&
@@ -993,7 +1000,7 @@ function BoardViewInner({
     >
       <SidebarInset
         className={cn(
-          "flex min-h-0 flex-col overflow-hidden bg-background [background-image:none]",
+          "relative flex min-h-0 flex-col overflow-hidden bg-background [background-image:none]",
           embeddedInOrbit ? "h-full flex-1" : "h-dvh",
         )}
       >
@@ -1003,41 +1010,14 @@ function BoardViewInner({
           <div className="flex min-w-0 items-center gap-1 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
             {boards.map((board) => {
                 const isActive = activeBoard?.id === board.id;
-                const canDelete = !isDefaultBoard(board);
 
                 if (editing && isActive) {
                   return (
-                    <div key={board.id} className="inline-flex shrink-0 items-center gap-0.5">
-                      <BoardTabRenameInput
-                        key={`${board.id}:${board.title}`}
-                        board={board}
-                        onCommit={handleCommitRename}
-                      />
-                      {canDelete ? (
-                        <Menu>
-                          <MenuTrigger
-                            render={
-                              <Button
-                                variant="ghost-muted"
-                                size="icon-xs"
-                                aria-label={`Board options for ${board.title}`}
-                              />
-                            }
-                          >
-                            <MoreHorizontalIcon className="size-3.5" />
-                          </MenuTrigger>
-                          <MenuPopup align="start" sideOffset={4}>
-                            <MenuItem
-                              variant="destructive"
-                              onClick={() => setDeleteBoardTarget(board)}
-                            >
-                              <Trash2Icon className="size-3.5" />
-                              <span>Delete board</span>
-                            </MenuItem>
-                          </MenuPopup>
-                        </Menu>
-                      ) : null}
-                    </div>
+                    <BoardTabRenameInput
+                      key={`${board.id}:${board.title}`}
+                      board={board}
+                      onCommit={handleCommitRename}
+                    />
                   );
                 }
 
@@ -1080,23 +1060,23 @@ function BoardViewInner({
         }
         right={
           <div className="flex items-center gap-1">
-            <SharedTooltipTrigger
-              render={
-                <Button
-                  variant="ghost-muted"
-                  size="icon-sm"
-                  aria-label="Add a widget"
-                  onClick={() => setAddWidgetOpen(true)}
-                />
-              }
-              label="Add a widget"
-              side="bottom"
-            >
-              <Grid2x2PlusIcon className="size-4" />
-            </SharedTooltipTrigger>
-
             {editing ? (
               <>
+                <SharedTooltipTrigger
+                  render={
+                    <Button
+                      variant="ghost-muted"
+                      size="icon-sm"
+                      aria-label="Add a widget"
+                      onClick={() => setAddWidgetOpen(true)}
+                    />
+                  }
+                  label="Add a widget"
+                  side="bottom"
+                >
+                  <Grid2x2PlusIcon className="size-4" />
+                </SharedTooltipTrigger>
+
                 <SharedTooltipTrigger
                   render={
                     <Button
@@ -1115,6 +1095,24 @@ function BoardViewInner({
                 >
                   <BlocksIcon className="size-4" />
                 </SharedTooltipTrigger>
+
+                {activeBoard && !isDefaultBoard(activeBoard) ? (
+                  <SharedTooltipTrigger
+                    render={
+                      <Button
+                        variant="ghost-muted"
+                        size="icon-sm"
+                        aria-label="Delete board"
+                        className="hover:text-destructive-foreground"
+                        onClick={() => setDeleteBoardTarget(activeBoard)}
+                      />
+                    }
+                    label="Delete board"
+                    side="bottom"
+                  >
+                    <Trash2Icon className="size-4" />
+                  </SharedTooltipTrigger>
+                ) : null}
 
                 {/* Edit mode hidden on phones (< sm / 640px per Spec 5.7) */}
                 <Button
@@ -1159,7 +1157,7 @@ function BoardViewInner({
         <div
           className={cn(
             "mx-auto max-w-[1280px] @container/board",
-            embeddedInOrbit ? "pb-36" : "pb-20",
+            embeddedInOrbit ? "pb-36" : "pb-28",
             editing
               ? embeddedInOrbit
                 ? "px-7 pt-9 sm:px-10"
@@ -1444,9 +1442,20 @@ function BoardViewInner({
                 ) : null}
               </>
             )
+          ) : isInitialLoading ? (
+            <div
+              data-board-loading=""
+              className="flex min-h-[50vh] items-center justify-center"
+            >
+              <EchoMark size={56} working aria-label="Loading Echo" />
+            </div>
           ) : null}
         </div>
       </ScrollArea>
+
+      {!embeddedInOrbit && !editing ? (
+        <BoardOrchestratorComposer echoProjectId={echoProjectId} />
+      ) : null}
 
       {/* New board dialog */}
       <Dialog open={isNewBoardOpen} onOpenChange={setNewBoardDialogOpen}>

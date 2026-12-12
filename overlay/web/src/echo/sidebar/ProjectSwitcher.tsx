@@ -5,6 +5,7 @@ import { selectActiveProjects, selectProjectMembers } from "@echo/client-runtime
 import type { Board, EchoProject, EchoProjectId } from "@echo/contracts";
 import { useNavigate } from "@tanstack/react-router";
 import {
+  BrainIcon,
   CheckIcon,
   ChevronsUpDownIcon,
   FolderPlusIcon,
@@ -37,7 +38,7 @@ import {
   openCommandPalette,
   useSidebarMobile,
 } from "../t3";
-import { countElsewhereOpenActions, formatRepoSummary } from "./EchoSidebar.logic";
+import { formatRepoSummary } from "./EchoSidebar.logic";
 
 interface ProjectSwitcherRow {
   readonly project: EchoProject;
@@ -101,8 +102,6 @@ export function ProjectSwitcher({
       ? `${baseRepoLabel} · ${machineNames.join(", ")}`
       : baseRepoLabel;
 
-  const elsewhereCount = countElsewhereOpenActions(state, activeProject.id);
-
   const normalizedQuery = query.trim().toLowerCase();
   const rows: ReadonlyArray<ProjectSwitcherRow> = activeProjects
     .filter((p) => !normalizedQuery || p.name.toLowerCase().includes(normalizedQuery))
@@ -111,12 +110,9 @@ export function ProjectSwitcher({
       openActionCount: selectOpenActions(state, project.id).length,
     }));
 
-  const waitingRows = normalizedQuery
-    ? []
-    : rows.filter((r) => r.openActionCount > 0);
-  const regularRows = normalizedQuery
-    ? rows
-    : rows.filter((r) => r.openActionCount === 0);
+  const isOrchestratorRoute =
+    shownPathname === `/echo/projects/${activeProject.id}/orchestrator` ||
+    shownPathname === `/echo/projects/${activeProject.id}/orchestrator/`;
 
   const isDefaultBoardRoute =
     shownPathname === `/echo/projects/${activeProject.id}` ||
@@ -247,8 +243,22 @@ export function ProjectSwitcher({
             sideOffset={4}
             className="w-(--anchor-width) min-w-60"
           >
-            {/* 1. Project pages (all boards + Project settings) */}
+            {/* 1. Project pages (Orchestrator first, then all boards) */}
             <MenuGroup>
+              <MenuItem
+                className={cn(isOrchestratorRoute && "bg-accent/60 font-medium")}
+                onClick={() => {
+                  closeAll();
+                  void navigate({
+                    to: "/echo/projects/$projectId/orchestrator",
+                    params: { projectId: activeProject.id },
+                  });
+                }}
+              >
+                <BrainIcon className="size-3.5" />
+                <span className="min-w-0 flex-1 truncate">Orchestrator</span>
+              </MenuItem>
+
               {projectBoards.length > 0 ? (
                 projectBoards.map((board, index) => {
                   const active = isProjectBoardActive(board, index);
@@ -278,22 +288,9 @@ export function ProjectSwitcher({
                   <span className="min-w-0 flex-1 truncate">Board</span>
                 </MenuItem>
               )}
-
-              <MenuItem
-                onClick={() => {
-                  closeAll();
-                  void navigate({
-                    to: "/settings/projects",
-                    search: { echoProject: activeProject.id },
-                  });
-                }}
-              >
-                <Settings2Icon className="size-3.5" />
-                <span className="min-w-0 flex-1 truncate">Project settings</span>
-              </MenuItem>
             </MenuGroup>
 
-            <MenuSeparator />
+            <MenuSeparator className="h-0 border-t border-border/70 bg-transparent" />
 
             {/* 2. Project actions */}
             <MenuGroup>
@@ -311,9 +308,22 @@ export function ProjectSwitcher({
                 <FolderPlusIcon className="size-3.5" />
                 <span className="min-w-0 flex-1 truncate">Add repository</span>
               </MenuItem>
+
+              <MenuItem
+                onClick={() => {
+                  closeAll();
+                  void navigate({
+                    to: "/settings/projects",
+                    search: { echoProject: activeProject.id },
+                  });
+                }}
+              >
+                <Settings2Icon className="size-3.5" />
+                <span className="min-w-0 flex-1 truncate">Project settings</span>
+              </MenuItem>
             </MenuGroup>
 
-            <MenuSeparator />
+            <MenuSeparator className="h-0 border-t border-border/70 bg-transparent" />
 
             {/* 3. Searchable Project Jumper */}
             <MenuSearchInput
@@ -335,24 +345,13 @@ export function ProjectSwitcher({
             ) : normalizedQuery ? (
               <MenuGroup>{rows.map(renderProjectRow)}</MenuGroup>
             ) : (
-              <>
-                {waitingRows.length > 0 ? (
-                  <MenuGroup>
-                    <MenuGroupLabel>Waiting on you</MenuGroupLabel>
-                    {waitingRows.map(renderProjectRow)}
-                  </MenuGroup>
-                ) : null}
-
-                {regularRows.length > 0 ? (
-                  <MenuGroup>
-                    <MenuGroupLabel>Projects</MenuGroupLabel>
-                    {regularRows.map(renderProjectRow)}
-                  </MenuGroup>
-                ) : null}
-              </>
+              <MenuGroup>
+                <MenuGroupLabel>Projects</MenuGroupLabel>
+                {rows.map(renderProjectRow)}
+              </MenuGroup>
             )}
 
-            <MenuSeparator />
+            <MenuSeparator className="h-0 border-t border-border/70 bg-transparent" />
 
             {/* 4. Home & New project */}
             <MenuGroup>
@@ -364,12 +363,7 @@ export function ProjectSwitcher({
                 }}
               >
                 <HomeIcon className="size-3.5" />
-                <span className="min-w-0 flex-1 truncate">Home (all projects)</span>
-                {elsewhereCount > 0 ? (
-                  <span className="text-xs text-muted-foreground tabular-nums">
-                    {elsewhereCount}
-                  </span>
-                ) : null}
+                <span className="min-w-0 flex-1 truncate">Home</span>
               </MenuItem>
 
               <MenuItem onClick={handleOpenProjectDialog}>

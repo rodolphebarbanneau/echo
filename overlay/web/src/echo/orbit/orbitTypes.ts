@@ -202,6 +202,8 @@ export interface OrbitProjectModel {
   /** Short status subtitle shown in tooltips/pickers. */
   readonly statusLine: string;
   readonly openActions: ReadonlyArray<OrbitActionModel>;
+  readonly snoozedActions: ReadonlyArray<OrbitActionModel>;
+  readonly pastActions: ReadonlyArray<OrbitActionModel>;
   readonly goals: ReadonlyArray<OrbitGoalModel>;
   readonly activeThreads: ReadonlyArray<OrbitThreadModel>;
   readonly allThreads: ReadonlyArray<OrbitThreadModel>;
@@ -236,8 +238,11 @@ export interface OrbitWorldModel {
   readonly looseProject: OrbitProjectModel | null;
   readonly clusters: ReadonlyArray<OrbitCluster>;
   readonly openActions: ReadonlyArray<OrbitActionModel>;
+  readonly snoozedActions: ReadonlyArray<OrbitActionModel>;
+  readonly pastActions: ReadonlyArray<OrbitActionModel>;
   readonly totalWorkingThreads: number;
   readonly totalOpenActions: number;
+  readonly totalSnoozedActions: number;
   readonly isEmptyHome: boolean;
   readonly masterEnvName: string;
   readonly headline: string;
@@ -385,4 +390,18 @@ export interface OrbitProjectActionPlacement {
   readonly size: number;
   /** Goal index (`0..7`) if linked to a visible goal ring, else `null`. */
   readonly ringIndex: number | null;
+  /** Visible goal ID if linked to a goal ring, else `null`. */
+  readonly tiedGoalId: GoalId | null;
+  /** Specific check ID on that goal ring linked to this action, else `null`. */
+  readonly tiedCheckId: GoalCheckId | null;
+}
+
+/** Interactive check tick rendered directly on a goal ring in Project View's Goals tab. */
+export interface OrbitProjectCheckTick {
+  readonly goalId: GoalId;
+  readonly check: OrbitCheckModel;
+  readonly ringIndex: number;
+  readonly angle: number;
+  readonly radius: number;
+  readonly screen: OrbitScreenPoint;
 }

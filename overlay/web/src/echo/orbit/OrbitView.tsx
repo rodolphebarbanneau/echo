@@ -7,7 +7,7 @@ import {
   type ThreadId,
 } from "@echo/contracts";
 import { useMatches, useNavigate, useRouter } from "@tanstack/react-router";
-import { FolderPlusIcon } from "lucide-react";
+import { FolderPlusIcon, RefreshCwIcon, ServerIcon } from "lucide-react";
 import {
   useEffect,
   useEffectEvent,
@@ -21,6 +21,7 @@ import { getNextActionAfterRemoval } from "../actions/ActionView.logic";
 import { getActionSideChatSession, useActionSideChat } from "../actions/AskFirst";
 import { BoardView } from "../boards/BoardView";
 import { CreateProjectDialog } from "../components/CreateProjectDialog";
+import { EchoMark } from "../components/EchoBrand";
 import { isEditableOrModalActive } from "../echoKeys";
 import {
   dashboardPathForOrbitTarget,
@@ -40,6 +41,7 @@ import {
   EmptyDescription,
   EmptyHeader,
   EmptyTitle,
+  SidebarChromeFooter,
   cn,
   toastManager,
   useT3Projects,
@@ -212,7 +214,7 @@ function OrbitActionSessionScope({
 }
 
 const SHEET_NESTED_OVERLAY_SELECTOR =
-  '[data-app-modal], [role="dialog"], [data-slot="dialog-popup"], [data-slot="popover-popup"]:not([data-closed]):not([hidden]), [data-slot="menu-popup"]:not([data-closed]):not([hidden]), [data-slot="select-popup"]:not([data-closed]):not([hidden])';
+  '[data-app-modal], [role="dialog"]:not([aria-modal="false"]):not([data-slot="toast-popup"]):not([data-closed]):not([hidden]):not([aria-hidden="true"]), [data-slot="dialog-popup"]:not([data-closed]):not([hidden]), [data-slot="popover-popup"]:not([data-closed]):not([hidden]), [data-slot="menu-popup"]:not([data-closed]):not([hidden]), [data-slot="select-popup"]:not([data-closed]):not([hidden]), [data-composer-command-drawer="true"]';
 
 function parseSearchString(searchStr: string): ParsedOrbitSearch {
   const params = new URLSearchParams(searchStr.startsWith("?") ? searchStr.slice(1) : searchStr);
@@ -267,7 +269,13 @@ export function OrbitView({
   readonly target: EchoOrbitRouteTarget;
   readonly background?: boolean;
 }) {
-  const { state } = useEcho();
+  const {
+    state,
+    error,
+    activeMasterEnvironmentId,
+    activeMasterLabel,
+    retryConnection,
+  } = useEcho();
   const navigate = useNavigate();
   const router = useRouter();
   const t3Threads = useT3ThreadShells();
@@ -307,6 +315,11 @@ export function OrbitView({
   const [projectTabOverride, setProjectTabOverride] = useState<ProjectTabOverride | null>(null);
   const [goalBoardFace, setGoalBoardFace] = useState<GoalBoardFaceState | null>(null);
   const [focusInputNonce, setFocusInputNonce] = useState(0);
+  const [ambientActive, setAmbientActive] = useState(false);
+  const [ambientHighlightedProjects, setAmbientHighlightedProjects] = useState<
+    ReadonlySet<OrbitProjectNodeId>
+  >(() => new Set());
+  const [dismissAmbientNonce, setDismissAmbientNonce] = useState(0);
 
   // Build derived world model
   const world = buildOrbitWorldModel(state, t3Threads, t3Projects, clusters);
@@ -614,6 +627,47 @@ export function OrbitView({
         });
       }
 
+      const footerChromeEl = el.querySelector<HTMLElement>("[data-orbit-footer-chrome]");
+      if (footerChromeEl) {
+        const items = footerChromeEl.querySelectorAll<HTMLElement>(
+          '[data-slot="sidebar-menu-item"]',
+        );
+        let leftMaxRight = 0;
+        let leftMinTop = metrics.H;
+        let rightMinLeft = metrics.W;
+        let rightMinTop = metrics.H;
+        for (const item of items) {
+          const r = item.getBoundingClientRect();
+          if (r.width <= 0 || r.height <= 0) continue;
+          const itemLeft = r.left - rootRect.left;
+          const itemRight = r.right - rootRect.left;
+          const itemTop = r.top - rootRect.top;
+          if (itemLeft + r.width / 2 < metrics.W / 2) {
+            leftMaxRight = Math.max(leftMaxRight, itemRight);
+            leftMinTop = Math.min(leftMinTop, itemTop);
+          } else {
+            rightMinLeft = Math.min(rightMinLeft, itemLeft);
+            rightMinTop = Math.min(rightMinTop, itemTop);
+          }
+        }
+        if (leftMaxRight > 0) {
+          rects.push({
+            left: 0,
+            right: leftMaxRight + 4 * u,
+            top: leftMinTop - 4 * u,
+            bottom: metrics.H,
+          });
+        }
+        if (rightMinLeft < metrics.W) {
+          rects.push({
+            left: rightMinLeft - 4 * u,
+            right: metrics.W,
+            top: rightMinTop - 4 * u,
+            bottom: metrics.H,
+          });
+        }
+      }
+
       lastHeadlineMeasureKeyRef.current = headlineMeasureKey;
       if (rects.length > 0) {
         setKeptRects((prev) => (areRectListsEqual(prev, rects) ? prev : rects));
@@ -851,6 +905,10 @@ export function OrbitView({
       event.preventDefault();
       if (renamingClusterId) {
         setRenamingClusterId(null);
+        return;
+      }
+      if (ambientActive) {
+        setDismissAmbientNonce((n) => n + 1);
         return;
       }
       if (focusedUnitId || focusedProjectId || selectedActionId || selectedProjectItemId) {
@@ -1143,6 +1201,30 @@ export function OrbitView({
       ? (activeProject.id as EchoProjectId)
       : null;
 
+  const isInitialLoading =
+    !state.hydrated && (state.status === "disconnected" || state.status === "connecting");
+  const isInitialUnavailable = !state.hydrated && state.status === "unavailable";
+
+  if (isInitialLoading) {
+    return (
+      <div
+        ref={rootRef}
+        data-echo-orbit-view=""
+        data-orbit-level={level}
+        data-orbit-face={face}
+        data-orbit-loading=""
+        className={cn(
+          "ob-root flex items-center justify-center",
+          metrics.turn && "turn",
+          metrics.small && "small",
+          isFullscreen && "fs",
+        )}
+      >
+        <EchoMark size={76} working aria-label="Loading Echo" />
+      </div>
+    );
+  }
+
   return (
     <div
       ref={rootRef}
@@ -1155,6 +1237,7 @@ export function OrbitView({
         metrics.small && "small",
         isFullscreen && "fs",
         face === "board" && "board-mode",
+        showSheet && "is-chat-open",
       )}
     >
       <OrbitTopBar
@@ -1168,6 +1251,8 @@ export function OrbitView({
         isIdleZoom={isIdleZoom}
         renamingClusterId={renamingClusterId}
         isFullscreen={isFullscreen}
+        chatOpen={showSheet}
+        onCloseChat={() => setSheetOpen(false)}
         onGoHome={() => goHome()}
         onCalm={handleCalm}
         onGoCluster={(cid) => goHome({ cluster: cid })}
@@ -1183,9 +1268,11 @@ export function OrbitView({
         onExitOrbit={handleExitOrbit}
       />
 
-      <div className="pointer-events-none absolute inset-x-0 top-[var(--workspace-topbar-height,52px)] z-30 [&>*]:pointer-events-auto">
-        <EchoOfflineBanner />
-      </div>
+      {!isInitialUnavailable ? (
+        <div className="pointer-events-none absolute inset-x-0 top-[var(--workspace-topbar-height,52px)] z-30 [&>*]:pointer-events-auto">
+          <EchoOfflineBanner />
+        </div>
+      ) : null}
 
       <OrbitActionSessionScope
         key={activeAction?.id ?? "__none__"}
@@ -1195,7 +1282,37 @@ export function OrbitView({
           <>
             {/* Main workspace body */}
             <main className="ob-main">
-              {face === "board" && canBoard ? (
+              {isInitialUnavailable ? (
+                <div className="ob-empty-home" data-orbit-unavailable="">
+                  <Empty className="max-w-lg">
+                    <EmptyHeader>
+                      <EmptyTitle>
+                        {activeMasterEnvironmentId === null
+                          ? "No Echo Master connected"
+                          : `${activeMasterLabel} is unreachable`}
+                      </EmptyTitle>
+                      <EmptyDescription>
+                        {error ??
+                          "Echo couldn't reach your Master server yet. Retry or choose another Master."}
+                      </EmptyDescription>
+                    </EmptyHeader>
+                    <div className="flex flex-wrap items-center justify-center gap-2">
+                      <Button size="sm" onClick={() => void retryConnection()}>
+                        <RefreshCwIcon className="size-3.5" />
+                        <span>Retry</span>
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        onClick={() => void navigate({ to: "/settings/connections" })}
+                      >
+                        <ServerIcon className="size-3.5" />
+                        <span>Choose Master</span>
+                      </Button>
+                    </div>
+                  </Empty>
+                </div>
+              ) : face === "board" && canBoard ? (
                 <div className="ob-board-host" data-orbit-board-face="">
                   <BoardView
                     echoProjectId={boardScopeProjectId}
@@ -1242,13 +1359,15 @@ export function OrbitView({
                   onOpenAction={(aid) => goAction(aid)}
                   onOpenThread={(envId, tid) => goThread(envId, tid)}
                   onOpenCluster={(cid) => goHome({ cluster: cid })}
-                  onBackFromCluster={() => goHome()}
                   onStartRenameCluster={setRenamingClusterId}
                   onSelectHeadlineLink={handleSelectHeadlineLink}
                   onLaidChange={(nextLaid) => {
                     laidRef.current = nextLaid;
                   }}
                   keptRects={activeKeptRects}
+                  highlightedProjectIds={
+                    ambientHighlightedProjects.size > 0 ? ambientHighlightedProjects : undefined
+                  }
                 />
               ) : level === "project" || level === "goal" || level === "loose" ? (
                 <OrbitProjectView
@@ -1308,11 +1427,12 @@ export function OrbitView({
               )}
             </main>
 
-            {/* Floating bottom composer & rising Orchestrator sheet */}
+            {/* Floating bottom composer & unboxed two-step Orchestrator conversation */}
             <OrbitComposer
               level={level}
               face={face}
               metrics={metrics}
+              projects={world.projects}
               activeProject={activeProject}
               activeAction={activeAction}
               actionSession={isActionComposer ? actionSession : null}
@@ -1326,7 +1446,13 @@ export function OrbitView({
               focusedThread={focusedThreadModel}
               focusInputNonce={focusInputNonce}
               onOpenAction={(aid) => goAction(aid)}
+              onOpenProject={(pid) => goProject(pid)}
               onOpenThread={(envId, tid) => goThread(envId, tid)}
+              onAmbientStateChange={(active, ids) => {
+                setAmbientActive(active);
+                setAmbientHighlightedProjects(ids);
+              }}
+              dismissAmbientNonce={dismissAmbientNonce}
               onActionResolved={(resolvedId) => {
                 const nextId = getNextActionAfterRemoval(
                   world.openActions.map((a) => a.action),
@@ -1342,6 +1468,11 @@ export function OrbitView({
           </>
         )}
       </OrbitActionSessionScope>
+
+      {/* Native T3 Code sidebar footer utility icons (Settings, PRs, Issues, Usage, Updates) */}
+      <div className="ob-footer-chrome" data-orbit-footer-chrome="">
+        <SidebarChromeFooter />
+      </div>
 
       <CreateProjectDialog
         open={createProjectOpen}

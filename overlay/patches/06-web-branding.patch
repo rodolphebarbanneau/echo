@@ -26,7 +26,7 @@ diff --git a/apps/web/index.html b/apps/web/index.html
 -        <div id="boot-shell-card" aria-label="T3 Code splash screen">
 -          <img id="boot-shell-logo" src="/apple-touch-icon.png" alt="T3 Code" />
 +        <div id="boot-shell-card" aria-label="Echo splash screen">
-+          <img id="boot-shell-logo" src="/echo-app-icon.svg" alt="Echo" />
++          <svg id="boot-shell-logo" viewBox="17 17 86 86" fill="none" role="img" aria-label="Echo" style="width:76px;height:76px;overflow:visible"><style>#boot-shell-logo .w{transform-box:view-box;transform-origin:60px 60px;animation:bootStep 4.8s steps(8) infinite}@keyframes bootStep{to{transform:rotate(360deg)}}@media(prefers-reduced-motion:reduce){#boot-shell-logo .w{animation:none}}</style><path d="M20 100L100 20" stroke="#ffb000" stroke-width="2"/><path d="M95.85 42.25A40 40 0 1 1 77.75 24.15" stroke="currentColor" stroke-width="2"/><rect x="80.28" y="23.72" width="16" height="16" fill="#3d7bff"/><path class="w" d="M60 44h16v16H60Z" fill="#ff4322"/><circle cx="60" cy="60" r="18" stroke="currentColor" stroke-width="12"/></svg>
            <p id="boot-shell-progress" role="status" aria-live="polite"></p>
          </div>
        </div>

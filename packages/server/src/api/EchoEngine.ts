@@ -1265,40 +1265,68 @@ export class EchoEngine {
       case ECHO_RPC_METHODS.actionsAskFirst: {
         const action = this.requireAction(requireRpcString(payload, "actionId") as ActionId);
         const question = requireRpcString(payload, "question");
+        let answer: string;
+        let sideChatThreadId: ThreadId | null = action.sideChatThreadId ?? null;
         if (action.environmentId && action.threadId) {
-          return this.gateway.askSideChat({
+          const reply = await this.gateway.askSideChat({
             environmentId: action.environmentId,
             threadId: action.threadId,
             question,
           });
-        }
-        const parts: Array<string> = [];
-        if (action.summary.trim().length > 0) {
-          parts.push(action.summary.trim());
-        }
-        if (action.recommendation?.rationale) {
-          const recOpt = action.recommendation.optionId
-            ? action.options.find((opt) => opt.id === action.recommendation?.optionId)
-            : null;
+          answer = reply.answer;
+          sideChatThreadId = reply.sideChatThreadId ?? sideChatThreadId;
+        } else {
+          const parts: Array<string> = [];
+          if (action.summary.trim().length > 0) {
+            parts.push(action.summary.trim());
+          }
+          if (action.recommendation?.rationale) {
+            const recOpt = action.recommendation.optionId
+              ? action.options.find((opt) => opt.id === action.recommendation?.optionId)
+              : null;
+            parts.push(
+              recOpt
+                ? `**Recommended (${recOpt.label}):** ${action.recommendation.rationale}`
+                : `**Recommendation:** ${action.recommendation.rationale}`,
+            );
+          }
+          if (action.options.length > 0) {
+            const optionLines = action.options
+              .map((opt) => (opt.hint ? `- **${opt.label}**: ${opt.hint}` : `- **${opt.label}**`))
+              .join("\n");
+            parts.push(`**Options:**\n${optionLines}`);
+          }
           parts.push(
-            recOpt
-              ? `**Recommended (${recOpt.label}):** ${action.recommendation.rationale}`
-              : `**Recommendation:** ${action.recommendation.rationale}`,
+            "_No live worker thread is attached to this Action, so this summary is drawn from the Action context above._",
           );
+          answer = parts.join("\n\n");
         }
-        if (action.options.length > 0) {
-          const optionLines = action.options
-            .map((opt) => (opt.hint ? `- **${opt.label}**: ${opt.hint}` : `- **${opt.label}**`))
-            .join("\n");
-          parts.push(`**Options:**\n${optionLines}`);
-        }
-        parts.push(
-          "_No live worker thread is attached to this Action, so this summary is drawn from the Action context above._",
-        );
-        return {
-          answer: parts.join("\n\n"),
-          sideChatThreadId: null,
+        const exchange = {
+          id: newId("ask"),
+          question,
+          answer,
+          createdAt: nowIso(),
         };
+        const updatedAction: Action = {
+          ...action,
+          sideChatThreadId,
+          askHistory: [...(action.askHistory ?? []), exchange],
+        };
+        this.store.updateAction(actor, updatedAction, "action.asked");
+        return {
+          answer,
+          sideChatThreadId,
+        };
+      }
+
+      case ECHO_RPC_METHODS.actionsAttachSideChat: {
+        const action = this.requireAction(requireRpcString(payload, "actionId") as ActionId);
+        const sideChatThreadId = requireRpcString(payload, "sideChatThreadId") as ThreadId;
+        const updatedAction: Action = {
+          ...action,
+          sideChatThreadId,
+        };
+        return this.store.updateAction(actor, updatedAction, "action.side_chat_linked");
       }
 
       // ── Goals, Checks & Links ───────────────────────────────────────────────

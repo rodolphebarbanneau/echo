@@ -34,8 +34,8 @@ import {
   XIcon,
 } from "lucide-react";
 import { useState } from "react";
-import { ProjectMonogram, relativeTime } from "../components/EchoBrand";
-import { ECHO_BREADCRUMB_LINK_CLASS, EchoPageHeader } from "../components/EchoPageHeader";
+import { relativeTime } from "../components/EchoBrand";
+import { EchoBreadcrumb, EchoPageHeader } from "../components/EchoPageHeader";
 import { useEcho } from "../EchoProvider";
 import {
   Alert,
@@ -74,10 +74,6 @@ import {
   Tooltip,
   TooltipPopup,
   TooltipTrigger,
-  WorkspaceBreadcrumb,
-  WorkspaceBreadcrumbItem,
-  WorkspaceBreadcrumbSeparator,
-  WorkspaceBreadcrumbText,
   cn,
   commitNumberFieldOnEnter,
   getCustomModelOptionsByInstance,
@@ -284,7 +280,7 @@ export function RulesView({
   // Per-field pending keys eliminate page-wide disable flicker
   const [pendingKeys, setPendingKeys] = useState<ReadonlySet<string>>(() => new Set());
 
-  const isLoading = (status === "connecting" || status === "disconnected") && state.revision === 0;
+  const isLoading = !state.hydrated && (status === "connecting" || status === "disconnected");
   const project = state.projects.get(echoProjectId) ?? null;
   const policy = selectProjectPolicy(state, echoProjectId);
   const rules = selectProjectRules(state, echoProjectId);
@@ -1353,29 +1349,17 @@ export function RulesView({
     <SidebarInset className="flex h-dvh min-h-0 w-auto flex-1 flex-col overflow-hidden [background-image:none]">
       <EchoPageHeader
         left={
-          <WorkspaceBreadcrumb ariaLabel="Project path" className="min-w-0 shrink-0">
-            <WorkspaceBreadcrumbItem>
-              <button
-                type="button"
-                className={ECHO_BREADCRUMB_LINK_CLASS}
-                onClick={() =>
-                  void navigate({
-                    to: "/echo/projects/$projectId/board",
-                    params: { projectId: echoProjectId },
-                  })
-                }
-              >
-                <ProjectMonogram name={project.name} color={project.color} size="sm" />
-                <WorkspaceBreadcrumbText className="max-w-44">
-                  {project.name}
-                </WorkspaceBreadcrumbText>
-              </button>
-            </WorkspaceBreadcrumbItem>
-            <WorkspaceBreadcrumbSeparator />
-            <WorkspaceBreadcrumbItem current>
-              <WorkspaceBreadcrumbText>Rules</WorkspaceBreadcrumbText>
-            </WorkspaceBreadcrumbItem>
-          </WorkspaceBreadcrumb>
+          <EchoBreadcrumb
+            ariaLabel="Project path"
+            project={project}
+            onClickRoot={() =>
+              void navigate({
+                to: "/echo/projects/$projectId/board",
+                params: { projectId: echoProjectId },
+              })
+            }
+            segments={[{ label: "Rules" }]}
+          />
         }
       />
 

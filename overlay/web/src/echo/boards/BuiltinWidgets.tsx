@@ -1,6 +1,7 @@
 import {
   selectHandledForYouActions,
   selectOpenActions,
+  selectPastActions,
 } from "@echo/client-runtime/state/actions";
 import { selectFleetEnvironments } from "@echo/client-runtime/state/fleet";
 import { selectGoalProgress, selectLeadGoal } from "@echo/client-runtime/state/goals";
@@ -67,7 +68,10 @@ import {
   useEchoNewThread,
 } from "../hooks/useEchoNewThread";
 import { useBoardEditStore } from "../stores/boardEditStore";
-import { useOrchestratorPanelStore } from "../stores/orchestratorPanelStore";
+import {
+  useOrchestratorPanelStore,
+  type ActionsSurfaceFilter,
+} from "../stores/orchestratorPanelStore";
 import {
   Badge,
   Button,
@@ -127,8 +131,8 @@ export const BUILTIN_WIDGET_META: Record<BuiltinWidgetSlug, BuiltinWidgetMeta> =
     scopes: "both",
   },
   handled_for_you: {
-    title: "Handled for you",
-    description: "Small actions resolved automatically, each one undoable",
+    title: "Recent decisions",
+    description: "Actions decided by you or handled automatically by Echo, each auditable and undoable",
     defaultSize: "l",
     scopes: "both",
   },
@@ -219,11 +223,13 @@ export const OrbitBoardEmbedContext = createContext<OrbitBoardEmbedContextValue>
 function useBoardNavigation(overrides?: {
   readonly embeddedInOrbit?: boolean | undefined;
   readonly onAskOrchestrator?: (() => void) | undefined;
+  readonly echoProjectId?: EchoProjectId | null | undefined;
 }) {
   const navigate = useNavigate();
   const embed = useContext(OrbitBoardEmbedContext);
   const embeddedInOrbit = overrides?.embeddedInOrbit ?? embed.embeddedInOrbit;
   const onAskOrchestrator = overrides?.onAskOrchestrator ?? embed.onAskOrchestrator;
+  const targetProjectId = overrides?.echoProjectId ?? null;
 
   const openAction = (actionId: ActionId) => {
     if (embeddedInOrbit) {
@@ -267,12 +273,44 @@ function useBoardNavigation(overrides?: {
     }
   };
 
+  const openOrchestratorRoute = () => {
+    if (targetProjectId) {
+      void navigate({
+        to: "/echo/projects/$projectId/orchestrator",
+        params: { projectId: targetProjectId },
+      });
+    } else {
+      void navigate({ to: "/echo/orchestrator" });
+    }
+  };
+
   const askOrchestrator = () => {
     if (embeddedInOrbit && onAskOrchestrator) {
       onAskOrchestrator();
     } else {
-      openAndFocusOrchestrator();
+      openOrchestratorRoute();
+      useOrchestratorPanelStore.getState().requestFocusComposer();
     }
+  };
+
+  const openActionsSurface = (filter: ActionsSurfaceFilter = "all") => {
+    if (embeddedInOrbit) {
+      if (targetProjectId) {
+        void navigate({
+          to: "/echo/orbit/projects/$projectId",
+          params: { projectId: targetProjectId },
+        });
+      } else if (onAskOrchestrator) {
+        onAskOrchestrator();
+      }
+      return;
+    }
+    const scopeKey = targetProjectId ?? "home";
+    useOrchestratorPanelStore.getState().openScopePanel(scopeKey, {
+      surface: { id: "actions", kind: "actions" },
+      actionsFilter: filter,
+    });
+    openOrchestratorRoute();
   };
 
   return {
@@ -282,19 +320,8 @@ function useBoardNavigation(overrides?: {
     openProject,
     openGoal,
     askOrchestrator,
+    openActionsSurface,
   };
-}
-
-function openAndFocusOrchestrator(): void {
-  useOrchestratorPanelStore.getState().setOpen(true);
-  window.requestAnimationFrame(() => {
-    window.requestAnimationFrame(() => {
-      const target = document.querySelector<HTMLElement>(
-        '[aria-label="Orchestrator"] textarea, [aria-label="Orchestrator"] [contenteditable="true"], [aria-label="Orchestrator"] input, [aria-label="Orchestrator"] button',
-      );
-      target?.focus();
-    });
-  });
 }
 
 export function BuiltinWidgetIcon({
@@ -497,8 +524,8 @@ export function getBuiltinWidgetHeaderCount(
       return { count: merged > 0 ? merged : null, spinning: false };
     }
     case "handled_for_you": {
-      const handled = selectHandledForYouActions(state, echoProjectId).length;
-      return { count: handled > 0 ? handled : null, spinning: false };
+      const past = selectPastActions(state, echoProjectId).length;
+      return { count: past > 0 ? past : null, spinning: false };
     }
     case "goals": {
       const goals = [...state.goals.values()].filter(
@@ -766,7 +793,7 @@ function BriefWidget({
     openProject,
     openGoal,
     askOrchestrator,
-  } = useBoardNavigation();
+  } = useBoardNavigation({ echoProjectId });
   const t3Threads = useT3ThreadShells();
   const editing = useBoardEditStore((s) => s.editing);
   const nowMs = useClockMs(30_000);
@@ -790,7 +817,9 @@ function BriefWidget({
       if (isEditableOrModalActive(event.target)) return;
       if (
         typeof document !== "undefined" &&
-        document.querySelector("[data-orbit-conversation-sheet]") !== null
+        document.querySelector(
+          "[data-orbit-conversation-sheet], [data-orbit-conversation-canvas]",
+        ) !== null
       ) {
         return;
       }
@@ -1486,7 +1515,7 @@ function LandedWidget({
   );
 }
 
-/* ── 6. Handled for you (l resolvedBy === "echo" list with inline Undo) ──── */
+/* ── 6. Recent decisions (user-resolved, Echo-handled & dismissed Actions) ── */
 
 function HandledForYouWidget({
   state,
@@ -1495,20 +1524,20 @@ function HandledForYouWidget({
   readonly state: EchoClientState;
   readonly echoProjectId: EchoProjectId | null;
 }) {
-  const { openAction } = useBoardNavigation();
+  const { openAction, openActionsSurface } = useBoardNavigation({ echoProjectId });
   const { mutate } = useEcho();
   const nowMs = useClockMs(60_000);
   const [undoingId, setUndoingId] = useState<ActionId | null>(null);
+  const [tab, setTab] = useState<"all" | "user" | "echo">("all");
 
-  const handled = selectHandledForYouActions(state, echoProjectId).slice(0, 6);
-
-  if (handled.length === 0) {
-    return (
-      <p className="border-t border-border py-3 text-xs text-muted-foreground">
-        Nothing handled for you yet.
-      </p>
-    );
-  }
+  const allPast = selectPastActions(state, echoProjectId);
+  const filtered = allPast
+    .filter((act) => {
+      if (tab === "user") return act.status === "resolved" && act.resolvedBy === "user";
+      if (tab === "echo") return act.status === "resolved" && act.resolvedBy === "echo";
+      return true;
+    })
+    .slice(0, 6);
 
   const handleUndo = async (actionId: ActionId) => {
     setUndoingId(actionId);
@@ -1533,56 +1562,146 @@ function HandledForYouWidget({
     }
   };
 
-  return (
-    <ul className="divide-y divide-border border-t border-border">
-      {handled.map((act) => {
-        const undone = Boolean(act.undo?.undoneAt);
-        const rationale =
-          act.resolution?.rationale ?? act.recommendation?.rationale ?? act.summary;
+  if (allPast.length === 0) {
+    return (
+      <div className="flex items-center justify-between gap-2 border-t border-border py-3 text-xs text-muted-foreground">
+        <span>No recent decisions yet.</span>
+        <button
+          type="button"
+          onClick={() => openActionsSurface("all")}
+          className="cursor-pointer font-medium text-foreground/80 transition-colors hover:text-foreground"
+        >
+          View all
+        </button>
+      </div>
+    );
+  }
 
-        return (
-          <li key={act.id} className="flex items-center gap-2.5 py-2.5">
-            <EchoMark size={14} className="shrink-0" />
+  const tabs: ReadonlyArray<{ readonly id: "all" | "user" | "echo"; readonly label: string }> = [
+    { id: "all", label: "All" },
+    { id: "user", label: "By you" },
+    { id: "echo", label: "By Echo" },
+  ];
+
+  const surfaceFilterForTab: ActionsSurfaceFilter =
+    tab === "user" ? "by_you" : tab === "echo" ? "by_echo" : "all";
+
+  return (
+    <div className="border-t border-border">
+      <div className="flex items-center justify-between gap-2 py-2">
+        <div className="flex items-center gap-1">
+          {tabs.map((item) => (
             <button
+              key={item.id}
               type="button"
-              className="group min-w-0 flex-1 cursor-pointer text-left focus-visible:outline-none"
-              onClick={() => openAction(act.id)}
-            >
-              <p
-                className={cn(
-                  "truncate text-sm leading-snug font-medium underline-offset-2 group-hover:underline",
-                  undone ? "text-muted-foreground line-through" : "text-foreground",
-                )}
-              >
-                {act.ask}
-              </p>
-              {rationale ? (
-                <p className="mt-0.5 truncate text-xs text-muted-foreground">{rationale}</p>
-              ) : null}
-            </button>
-            <div className="flex shrink-0 items-center gap-2">
-              {act.resolvedAt ? (
-                <span className="hidden text-xs text-muted-foreground tabular-nums sm:inline">
-                  {shortAge(act.resolvedAt, nowMs)}
-                </span>
-              ) : null}
-              {undone ? (
-                <span className="text-xs text-muted-foreground">Undone</span>
-              ) : (
-                <Button
-                  size="xs"
-                  variant="outline"
-                  disabled={undoingId === act.id}
-                  onClick={() => void handleUndo(act.id)}
-                >
-                  {undoingId === act.id ? "Undoing…" : "Undo"}
-                </Button>
+              onClick={() => setTab(item.id)}
+              className={cn(
+                "cursor-pointer rounded-md px-2 py-0.5 text-2xs font-medium transition-colors",
+                tab === item.id
+                  ? "bg-accent text-foreground"
+                  : "text-muted-foreground hover:bg-accent/50 hover:text-foreground",
               )}
-            </div>
-          </li>
-        );
-      })}
-    </ul>
+            >
+              {item.label}
+            </button>
+          ))}
+        </div>
+
+        <button
+          type="button"
+          data-recent-decisions-view-all=""
+          onClick={() => openActionsSurface(surfaceFilterForTab)}
+          className="inline-flex cursor-pointer items-center gap-0.5 text-2xs font-medium text-muted-foreground transition-colors hover:text-foreground"
+        >
+          <span>View all</span>
+          <ChevronRightIcon className="size-3" />
+        </button>
+      </div>
+
+      {filtered.length === 0 ? (
+        <p className="py-3 text-xs text-muted-foreground">
+          {tab === "echo"
+            ? "Nothing handled automatically by Echo yet."
+            : "No decisions by you yet."}
+        </p>
+      ) : (
+        <ul className="divide-y divide-border">
+          {filtered.map((act) => {
+            const undone = Boolean(act.undo?.undoneAt);
+            const isEchoHandled = act.status === "resolved" && act.resolvedBy === "echo";
+            const isDismissed = act.status === "dismissed" || act.status === "expired";
+            const pickedChoice = act.resolution?.optionId
+              ? (act.options.find((o) => o.id === act.resolution?.optionId)?.label ?? null)
+              : null;
+            const rationale =
+              pickedChoice ??
+              act.resolution?.note ??
+              act.resolution?.rationale ??
+              act.recommendation?.rationale ??
+              act.summary;
+
+            return (
+              <li key={act.id} className="flex items-center gap-2.5 py-2.5">
+                {isEchoHandled ? (
+                  <EchoMark size={14} className="shrink-0" />
+                ) : (
+                  <CheckCircle2Icon
+                    className={cn(
+                      "size-3.5 shrink-0",
+                      isDismissed ? "text-muted-foreground" : "text-success",
+                    )}
+                  />
+                )}
+                <button
+                  type="button"
+                  className="group min-w-0 flex-1 cursor-pointer text-left focus-visible:outline-none"
+                  onClick={() => openAction(act.id)}
+                >
+                  <p
+                    className={cn(
+                      "truncate text-sm leading-snug font-medium underline-offset-2 group-hover:underline",
+                      undone ? "text-muted-foreground line-through" : "text-foreground",
+                    )}
+                  >
+                    {act.ask}
+                  </p>
+                  <div className="mt-0.5 flex items-center gap-1.5 text-xs text-muted-foreground">
+                    <span className="shrink-0 font-medium text-foreground/70">
+                      {isEchoHandled ? "By Echo" : isDismissed ? "Dismissed" : "By you"}
+                    </span>
+                    {rationale ? (
+                      <>
+                        <span className="opacity-50">·</span>
+                        <span className="truncate">{rationale}</span>
+                      </>
+                    ) : null}
+                  </div>
+                </button>
+                <div className="flex shrink-0 items-center gap-2">
+                  {act.resolvedAt ? (
+                    <span className="hidden text-xs text-muted-foreground tabular-nums sm:inline">
+                      {shortAge(act.resolvedAt, nowMs)}
+                    </span>
+                  ) : null}
+                  {undone ? (
+                    <span className="text-xs text-muted-foreground">Undone</span>
+                  ) : isEchoHandled ? (
+                    <Button
+                      size="xs"
+                      variant="outline"
+                      disabled={undoingId === act.id}
+                      onClick={() => void handleUndo(act.id)}
+                    >
+                      {undoingId === act.id ? "Undoing…" : "Undo"}
+                    </Button>
+                  ) : null}
+                </div>
+              </li>
+            );
+          })}
+        </ul>
+      )}
+    </div>
   );
 }
 

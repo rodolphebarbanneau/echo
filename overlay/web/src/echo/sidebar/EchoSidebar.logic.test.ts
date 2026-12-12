@@ -400,6 +400,60 @@ describe("EchoSidebar.logic", () => {
       expect(projBuckets.active).toEqual([]);
       expect(projBuckets.idle.map((t) => t.id)).toEqual(["thr_proj_real"]);
     });
+
+    it("excludes internal orchestrator and widget-builder threads even before Echo state hydrates", () => {
+      const emptyState = makeState();
+      const internalProjects: ReadonlyArray<SidebarT3Project> = [
+        ...t3Projects,
+        {
+          environmentId: ENV_MASTER,
+          id: "t3p_widget_builder",
+          title: "Widget · fip-radio",
+          workspaceRoot: "/home/user/.echo/widget-builders/fip-radio",
+        },
+        {
+          environmentId: ENV_MASTER,
+          id: "t3p_home_orch",
+          title: "Echo Home Orchestrator",
+          workspaceRoot: "/home/user/.echo/orchestrators/home",
+        },
+      ];
+      const threads: ReadonlyArray<SidebarThreadShell> = [
+        makeThread({
+          id: "thr_builder_unhydrated",
+          projectId: "t3p_widget_builder",
+          title: "Widget · fip-radio",
+          runtime: { status: "running", lastError: null },
+        }),
+        makeThread({
+          id: "thr_home_orch_unhydrated",
+          projectId: "t3p_home_orch",
+          title: "Echo Home Orchestrator",
+        }),
+        makeThread({
+          id: "thr_orphan_title_only",
+          projectId: "t3p_missing_project",
+          title: "Widget · weather",
+        }),
+        makeThread({
+          id: "thr_loose_real",
+          projectId: REPO_LOOSE,
+          title: "Real loose thread",
+        }),
+      ];
+
+      const buckets = partitionSidebarThreads(
+        emptyState,
+        threads,
+        internalProjects,
+        null,
+        "",
+        "recent",
+        nowMs,
+      );
+      expect(buckets.active).toEqual([]);
+      expect(buckets.idle.map((t) => t.id)).toEqual(["thr_loose_real"]);
+    });
   });
 
   describe("buildProjectCardSummaries", () => {
@@ -574,8 +628,9 @@ describe("EchoSidebar.logic", () => {
       expect(resolveEffectiveEchoProjectId("/echo/actions/act_1", PROJ_A, state, threads)).toBe(PROJ_A);
       // Resolves thread's project even if sticky scope was null
       expect(resolveEffectiveEchoProjectId(`/${ENV_MASTER}/thr_a`, null, state, threads)).toBe(PROJ_A);
-      // Resets to Home on /echo
+      // Resets to Home on /echo and /echo/orchestrator
       expect(resolveEffectiveEchoProjectId("/echo", PROJ_A, state, threads)).toBeNull();
+      expect(resolveEffectiveEchoProjectId("/echo/orchestrator", PROJ_A, state, threads)).toBeNull();
       expect(resolveEffectiveEchoProjectId("/echo/boards/custom", PROJ_A, state, threads)).toBeNull();
     });
   });

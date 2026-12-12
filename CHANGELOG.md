@@ -2,6 +2,29 @@
 
 All notable changes to Echo are documented in this file.
 
+## [0.1.0-alpha.5] - 2026-12-12
+
+### Added
+- **Full-Stage Orchestrator Thread & Unified Floating Composer:**
+  - Replaced the docked right-side Orchestrator rail with a unified floating Orchestrator composer on Standard Boards and Orbit Overview (expanding cleanly into T3 Code's native composer on focus) plus full-stage `/echo/orchestrator` and `/echo/projects/$projectId/orchestrator` thread routes aligned to native T3 Code thread headers and right-hand surfaces (`Actions`, `Goals`).
+  - Added the **Orchestrator** surface tab inside normal worker threads' right-hand panel alongside T3 Code's native surfaces, plus an unboxed open-canvas Orchestrator conversation experience in Orbit View.
+- **Action History & Snooze Controls:**
+  - Added full Actions history auditability (`Resolved`, `Snoozed`, and `Recent decisions` access) so users can revisit past decisions, inspect resolutions, and reopen or wake snoozed actions in both Standard View (`Actions` surface & Action detail) and Orbit Project View.
+  - Added T3-aligned action snoozing (`echo.actions.snooze` / `echo.actions.wake` with persisted `snoozedUntil` presets, custom date/time picker, and automatic wake scheduling) across Action detail, Actions surfaces, and Orbit Project View.
+- **T3-Aligned Desktop Auto-Updates & Native Wake Notifications:**
+  - Aligned desktop auto-update packaging and release CI with T3 Code (`app-update.yml`, merged multi-arch `latest*.yml`, `.blockmap` preservation, `electron-updater` on Windows/Linux/signed macOS, and verified DMG download + Finder mount on unsigned macOS).
+  - Dispatched automated orchestrator wakes via T3 native `OrchestrationV2Notification` with compact fingerprinted delta wakes and noise filtering.
+
+### Fixed
+- **Orbit Overview & Project View Polish:**
+  - Restored mockup-faithful Project Orbit View left-side 60fps critically-damped spring animations (`SPRING = 14`), tab-aware focal scaling (`Actions` / `Goals` / `Threads` / `Goal View` with zero-jump selected ring and steady center/right column), action/goal/thread focus lens, linked check-segment lighting, and interactive ring check ticks.
+  - Redesigned the Orbit **Layout** menu (and aligned sibling board/session menus) with T3 Code's native `<MenuRadioGroup>` / `<MenuRadioItemIndicator />`, semantic leading icons, and single-line hover/focus preview captions.
+  - Fixed Orbit failed-badge icon centering, mockup-exact goal ring colors, focused action pill clearance, contextual inline `New goal` inside the `Goals` tab, zero-flash hydration on page reload (animated `EchoMark` boot logo), symmetrical 12px outer chrome insets, removed redundant cluster center back buttons, removed noisy `"N snoozed"` hero subtitles, and switched the Action detail pager (`< N of M >`) to borderless ghost buttons.
+- **Standard View & Sidebar UX Cohesion:**
+  - Aligned sidebar `Snoozed` / `Settled` sections to the bottom (matching T3 Code), placed `Orchestrator` first in the project switcher, aligned Edit-mode board/goal deletion & add-widget controls, cleaned up worker-thread right-panel Orchestrator surface headers, and aligned Widget Builder header styling.
+- **Widget Sandbox & MCP Budget Hardening:**
+  - Fixed widget sandbox execution under Electron (`ELECTRON_RUN_AS_NODE=1`, self-healing harness cache, stdout flush, `windowsHide`) and enforced a universal 20 KB UTF-8 MCP response budget with paginated `echo_read_action` and lean `echo_get_context`.
+
 ## [0.1.0-alpha.4] - 2026-12-10
 
 ### Fixed

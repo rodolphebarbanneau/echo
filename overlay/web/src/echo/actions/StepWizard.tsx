@@ -213,7 +213,13 @@ export function StepWizard({
 
       // Cmd/Ctrl+Enter advances or submits from anywhere in the wizard (outside open dialogs)
       if (event.key === "Enter" && (event.metaKey || event.ctrlKey) && !event.altKey) {
-        if (document.querySelector('[role="dialog"], [role="alertdialog"]')) return;
+        if (
+          document.querySelector(
+            '[role="dialog"]:not([aria-modal="false"]):not([data-slot="toast-popup"]):not([data-closed]):not([hidden]), [role="alertdialog"]:not([data-closed]):not([hidden])',
+          )
+        ) {
+          return;
+        }
         if (currentDone || allStepsComplete) {
           event.preventDefault();
           handleContinueOrSubmit();

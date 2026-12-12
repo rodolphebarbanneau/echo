@@ -58,7 +58,6 @@ import {
   EmptyTitle,
   Input,
   Kbd,
-  SharedTooltipTrigger,
   Spinner,
   cn,
   toastManager,
@@ -69,9 +68,7 @@ import {
   ORBIT_TONE_INK_VARS,
   SEG_RANK,
   actionKindToTone,
-  orbitToneBadgeInk,
 } from "./orbitColors";
-import { buildRingSegmentArcs, computeActionCornerGeometry } from "./orbitEngine";
 import {
   ORBIT_LOOSE_PROJECT_ID,
   type OrbitActionTone,
@@ -211,6 +208,7 @@ function OrbitActionStageContent({
   const [highlightedIdx, setHighlightedIdx] = useState<number>(initialHighlightIdx);
   const [pickingOptionId, setPickingOptionId] = useState<string | null>(null);
   const [snoozeOpen, setSnoozeOpen] = useState(false);
+  const [resnoozeOpen, setResnoozeOpen] = useState(false);
   const [busy, setBusy] = useState(false);
 
   const pickTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -358,6 +356,7 @@ function OrbitActionStageContent({
 
   const snoozeAction = async (targetAction: Action, preset: SnoozePreset) => {
     if (busy) return;
+    const wasSnoozed = targetAction.status === "snoozed";
     setBusy(true);
     try {
       await mutate<Action>(ECHO_RPC_METHODS.actionsSnooze, {
@@ -366,10 +365,10 @@ function OrbitActionStageContent({
       });
 
       const toastId = toastManager.add({
-        title: "Action snoozed",
+        title: wasSnoozed ? "Snooze time updated" : "Action snoozed",
         description: `Returns ${preset.toastLabel}.`,
         actionProps: {
-          children: "Undo",
+          children: wasSnoozed ? "Wake now" : "Undo",
           onClick: () => {
             toastManager.close(toastId);
             void mutate<Action>(ECHO_RPC_METHODS.actionsWake, {
@@ -393,7 +392,9 @@ function OrbitActionStageContent({
         },
       });
 
-      advanceToNext(targetAction);
+      if (!wasSnoozed) {
+        advanceToNext(targetAction);
+      }
     } catch (err) {
       toastManager.add({
         title: "Couldn't snooze action",
@@ -501,16 +502,17 @@ function OrbitActionStageContent({
 
   // Capture Escape while Snooze popover is open so it closes the popover without exiting Action Stage
   useEffect(() => {
-    if (!snoozeOpen) return;
+    if (!snoozeOpen && !resnoozeOpen) return;
     const onEscape = (event: KeyboardEvent) => {
       if (event.key !== "Escape") return;
       event.preventDefault();
       event.stopImmediatePropagation();
       setSnoozeOpen(false);
+      setResnoozeOpen(false);
     };
     window.addEventListener("keydown", onEscape, true);
     return () => window.removeEventListener("keydown", onEscape, true);
-  }, [snoozeOpen]);
+  }, [snoozeOpen, resnoozeOpen]);
 
   // Scoped Action Stage keyboard shortcuts: 1-9, ArrowUp/Down, Enter, X, S, A, O
   const onKeyDown = useEffectEvent((event: KeyboardEvent) => {
@@ -522,14 +524,16 @@ function OrbitActionStageContent({
 
     const key = event.key;
 
-    if (snoozeOpen) {
+    if (snoozeOpen || resnoozeOpen) {
       if (key === "Escape") {
         event.preventDefault();
         event.stopImmediatePropagation();
         handleSnoozeOpenChange(false);
+        setResnoozeOpen(false);
       } else if (key === "s" || key === "S" || key === "e" || key === "E") {
         event.preventDefault();
         handleSnoozeOpenChange(false);
+        setResnoozeOpen(false);
       }
       return;
     }
@@ -587,9 +591,16 @@ function OrbitActionStageContent({
 
     // E or S: toggle snooze menu
     if (key === "s" || key === "S" || key === "e" || key === "E") {
-      if (!isOpenAction) return;
-      event.preventDefault();
-      handleSnoozeOpenChange(!snoozeOpen);
+      if (isOpenAction) {
+        event.preventDefault();
+        handleSnoozeOpenChange(!snoozeOpen);
+        return;
+      }
+      if (currentAction.status === "snoozed") {
+        event.preventDefault();
+        setResnoozeOpen((v) => !v);
+        return;
+      }
       return;
     }
 
@@ -651,8 +662,7 @@ function OrbitActionStageContent({
   const actionTone = actionKindToTone(action.kind);
   const actionToneColor = resolveToneColor(actionTone);
   const actionToneInk = resolveToneInk(actionTone);
-  const corner = computeActionCornerGeometry(metrics, orbitGoal, action.checkId);
-  const showCornerAndSpine = !metrics.turn && metrics.W >= 1080 && corner.showCorner;
+  const showSpine = !metrics.turn && metrics.W >= 1080;
   const resolvedAnswers = formatResolvedAnswers(action);
   const nextAvailableOpen = world.openActions.find((item) => item.id !== action.id) ?? null;
 
@@ -662,31 +672,9 @@ function OrbitActionStageContent({
   const showStandaloneRationale =
     Boolean(action.recommendation?.rationale) && !(canPickDirectOptions && recommendedOption !== null);
 
-  const cornerArcs =
-    showCornerAndSpine && orbitGoal
-      ? buildRingSegmentArcs(
-          corner.center[0],
-          corner.center[1],
-          corner.ringRadius,
-          orbitGoal.segments,
-          corner.rotationDeg,
-          corner.ringWidth,
-        )
-      : [];
-  const hasMatchingCornerArc =
-    action.checkId !== null && cornerArcs.some((arc) => arc.checkIds.includes(action.checkId!));
   const sortedSpineChecks = orbitGoal
     ? [...orbitGoal.checks].sort((a, b) => SEG_RANK[a.tone] - SEG_RANK[b.tone])
     : [];
-
-  // Position of action focus badge just outside the corner ring at -45 deg
-  const badgeDist = orbitGoal
-    ? corner.ringRadius + corner.ringWidth / 2 + u * 4.1
-    : corner.discSize / 2 + u * 5.2;
-  const badgeX = corner.center[0] + badgeDist * Math.SQRT1_2;
-  const badgeY = corner.center[1] - badgeDist * Math.SQRT1_2;
-  const badgeSize = u * 5.2;
-  const cornerGoalHitDiameter = (corner.ringRadius + corner.ringWidth / 2 + 8) * 2;
 
   return (
     <section
@@ -694,132 +682,9 @@ function OrbitActionStageContent({
       data-action-id={action.id}
       className="ob-stage-wrap"
     >
-      {/* Corner Project Disc & Rotated Goal Ring (wide landscape only, hidden when metrics.turn or W < 1080) */}
-      {showCornerAndSpine ? (
-        <>
-          <svg className="ob-corner-svg" aria-hidden="true">
-            {orbitGoal ? (
-              <g className={cn("ob-dial-group", hasMatchingCornerArc && "is-tied")}>
-                {cornerArcs.map((arc, idx) => {
-                  const isActiveArc =
-                    action.checkId !== null && arc.checkIds.includes(action.checkId);
-                  const key = `${orbitGoal.id}:corner:${idx}:${arc.tone}`;
-                  const segClass = cn(
-                    "ob-dial-seg",
-                    `sg-${arc.tone}`,
-                    isActiveArc && "is-lit",
-                  );
-                  if (arc.isFullCircle) {
-                    return (
-                      <circle
-                        key={key}
-                        cx={corner.center[0]}
-                        cy={corner.center[1]}
-                        r={corner.ringRadius}
-                        fill="none"
-                        strokeWidth={corner.ringWidth}
-                        className={segClass}
-                      />
-                    );
-                  }
-                  return (
-                    <path
-                      key={key}
-                      d={arc.d}
-                      fill="none"
-                      strokeWidth={corner.ringWidth}
-                      strokeLinecap="round"
-                      className={segClass}
-                    />
-                  );
-                })}
-              </g>
-            ) : null}
-          </svg>
-
-          {/* Accessible Corner Goal Ring Hit Target (positioned behind Project Disc button) */}
-          {orbitGoal ? (
-            <SharedTooltipTrigger
-              side="right"
-              label={orbitGoal.title}
-              render={
-                <button
-                  type="button"
-                  aria-label={`Open goal: ${orbitGoal.title}`}
-                  onClick={() => onOpenGoal(orbitGoal.echoProjectId, orbitGoal.id)}
-                  style={{
-                    position: "absolute",
-                    left: `${(corner.center[0] - cornerGoalHitDiameter / 2).toFixed(1)}px`,
-                    top: `${(corner.center[1] - cornerGoalHitDiameter / 2).toFixed(1)}px`,
-                    width: `${cornerGoalHitDiameter.toFixed(1)}px`,
-                    height: `${cornerGoalHitDiameter.toFixed(1)}px`,
-                    borderRadius: "50%",
-                    background: "transparent",
-                    border: 0,
-                    padding: 0,
-                    cursor: "pointer",
-                    zIndex: 4,
-                  }}
-                />
-              }
-            />
-          ) : null}
-
-          {/* Bottom-left Project Corner Disc */}
-          {project ? (
-            <button
-              type="button"
-              aria-label={`Open ${project.name}`}
-              onClick={() => onOpenProject(project.id)}
-              className={cn("ob-disc", project.isLoose && "is-loose")}
-              style={
-                {
-                  position: "absolute",
-                  left: `${(corner.center[0] - corner.discSize / 2).toFixed(1)}px`,
-                  top: `${(corner.center[1] - corner.discSize / 2).toFixed(1)}px`,
-                  width: `${corner.discSize.toFixed(1)}px`,
-                  height: `${corner.discSize.toFixed(1)}px`,
-                  zIndex: 5,
-                  "--c": project.vividColor,
-                  "--tint": "20%",
-                } as CSSProperties
-              }
-            >
-              <span
-                style={{
-                  position: "absolute",
-                  left: `calc(50% + ${(u * 3).toFixed(1)}px)`,
-                  bottom: `calc(50% + ${(u * 3).toFixed(1)}px)`,
-                  fontSize: `${(u * 3.4).toFixed(1)}px`,
-                  lineHeight: 0.78,
-                  fontWeight: 700,
-                }}
-              >
-                {project.initials}
-              </span>
-            </button>
-          ) : null}
-
-          {/* Action Focus Badge at -45 deg outside the corner ring */}
-          <div
-            aria-hidden="true"
-            className="pointer-events-none absolute flex items-center justify-center rounded-full"
-            style={{
-              left: `${(badgeX - badgeSize / 2).toFixed(1)}px`,
-              top: `${(badgeY - badgeSize / 2).toFixed(1)}px`,
-              width: `${badgeSize.toFixed(1)}px`,
-              height: `${badgeSize.toFixed(1)}px`,
-              background: actionToneColor,
-              color: orbitToneBadgeInk(actionTone),
-              boxShadow: `0 0 0 ${(u * 0.35).toFixed(1)}px var(--ob-bg, var(--background))`,
-              zIndex: 5,
-            }}
-          >
-            <ActionKindGlyph kind={action.kind} className="size-[54%] stroke-[2.4]" />
-          </div>
-
-          {/* Top-left Vertical Check Spine (or Project Card when unattached to a Goal) */}
-          <aside className="ob-spine" aria-label={orbitGoal ? "Goal checks" : "Project context"}>
+      {/* Top-left Vertical Check Spine (or Project Card when unattached to a Goal) */}
+      {showSpine ? (
+        <aside className="ob-spine" aria-label={orbitGoal ? "Goal checks" : "Project context"}>
             {orbitGoal ? (
               <>
                 <Button
@@ -927,7 +792,6 @@ function OrbitActionStageContent({
               </Button>
             ) : null}
           </aside>
-        </>
       ) : null}
 
       {/* 2-Column #obStage */}
@@ -935,7 +799,7 @@ function OrbitActionStageContent({
         id="obStage"
         className="ob-stage"
         style={
-          !metrics.turn && !showCornerAndSpine
+          !metrics.turn && !showSpine
             ? { left: "0", paddingLeft: `calc(var(--u, 10px) * 6)` }
             : undefined
         }
@@ -1019,7 +883,19 @@ function OrbitActionStageContent({
 
                 <span className="inline-flex items-center gap-1 tabular-nums">
                   <ClockIcon className="size-3 shrink-0" />
-                  <span>{shortAge(action.createdAt) || "now"}</span>
+                  <span>
+                    {action.status === "open"
+                      ? shortAge(action.createdAt) || "now"
+                      : action.status === "snoozed"
+                        ? action.snoozedUntil
+                          ? `Returns ${formatSnoozedUntilLabel(action.snoozedUntil)}`
+                          : "Snoozed"
+                        : action.status === "resolved"
+                          ? `${action.resolvedBy === "echo" ? "Handled" : "Resolved"} ${shortAge(action.resolvedAt ?? action.createdAt) || "just now"}`
+                          : action.status === "dismissed"
+                            ? `Dismissed ${shortAge(action.resolvedAt ?? action.createdAt) || "just now"}`
+                            : `Expired ${shortAge(action.resolvedAt ?? action.createdAt) || "just now"}`}
+                  </span>
                 </span>
               </div>
 
@@ -1059,16 +935,15 @@ function OrbitActionStageContent({
               </div>
             ) : null}
 
-            {/* Inline "Before you answer" side-chat thread directly below Evidence */}
-            {isOpenAction ? (
-              <div data-orbit-action-answer="">
-                <AskFirst
-                  sideChat={actionSession.sideChat}
-                  highlighted={actionAskMode}
-                  scrollMarginBottom={132}
-                />
-              </div>
-            ) : null}
+            {/* Inline "Before you answer" side-chat thread (also visible read-only on past Actions for audit) */}
+            <div data-orbit-action-answer="">
+              <AskFirst
+                sideChat={actionSession.sideChat}
+                highlighted={actionAskMode}
+                readOnly={!isOpenAction}
+                scrollMarginBottom={132}
+              />
+            </div>
           </div>
         </div>
 
@@ -1255,6 +1130,7 @@ function OrbitActionStageContent({
                   onOpenChange={handleSnoozeOpenChange}
                   disabled={busy}
                   dueAt={orbitGoal?.dueAt ?? null}
+                  environmentId={action.environmentId}
                   side="top"
                   align="end"
                   triggerRender={
@@ -1368,11 +1244,41 @@ function OrbitActionStageContent({
                   </dl>
                 ) : null}
 
+                {action.resolution?.savedRule ? (
+                  <div className="rounded-lg border border-border/70 bg-muted/60 px-3 py-2 text-xs">
+                    <span className="font-medium text-foreground">Saved rule: </span>
+                    <span className="text-muted-foreground">{action.resolution.savedRule}</span>
+                  </div>
+                ) : null}
+
+                {action.resolution?.sideChatNote ? (
+                  <div className="rounded-lg border border-border/70 bg-muted/60 px-3 py-2 text-xs">
+                    <span className="font-medium text-foreground">Attached context: </span>
+                    <span className="whitespace-pre-wrap text-muted-foreground">
+                      {action.resolution.sideChatNote}
+                    </span>
+                  </div>
+                ) : null}
+
                 <div className="flex flex-wrap items-center gap-2 pt-1">
                   {action.status === "snoozed" ? (
-                    <Button size="sm" disabled={busy} onClick={() => void wakeAction(action)}>
-                      <span>Wake now</span>
-                    </Button>
+                    <>
+                      <Button size="sm" disabled={busy} onClick={() => void wakeAction(action)}>
+                        <span>Wake now</span>
+                      </Button>
+                      <SnoozeMenu
+                        open={resnoozeOpen}
+                        onOpenChange={setResnoozeOpen}
+                        disabled={busy}
+                        dueAt={orbitGoal?.dueAt ?? null}
+                        environmentId={action.environmentId}
+                        side="top"
+                        align="start"
+                        triggerLabel="Change time"
+                        triggerRender={<Button variant="outline" size="sm" disabled={busy} />}
+                        onSelectPreset={(preset) => void snoozeAction(action, preset)}
+                      />
+                    </>
                   ) : (
                     <Button
                       variant="outline"

@@ -2,7 +2,7 @@
  * Sole adapter module importing upstream T3 Code web UI primitives, components, and state hooks (Spec 3.1, G14).
  * Every other file under `overlay/web/src/echo/` imports from `./t3` or `../t3` — NEVER directly from `~/components/*` or `~/state/*`.
  */
-export { cn, normalizeSearchText } from "~/lib/utils";
+export { cn, newMessageId, newThreadId, normalizeSearchText, randomUUID } from "~/lib/utils";
 export { workspaceAreaProps } from "~/lib/workspaceFocus";
 export { isElectron } from "~/env";
 export { isLocalEnvironmentDisabled } from "~/localEnvironment";
@@ -16,6 +16,7 @@ export { useShownThreadRouteTarget } from "~/hooks/useShownThreadRouteTarget";
 export {
   composerDraftHasUserContent,
   useComposerDraftStore,
+  useThreadHasUnsentDraft,
   type ComposerThreadDraftState,
   type DraftId,
   type DraftSessionState,
@@ -61,6 +62,8 @@ export {
 } from "~/components/ServerUpdateAction";
 export { AppRouteModal, AppRouteModalClose } from "~/components/AppRouteModal";
 export { WorkspacePageHeader } from "~/components/WorkspacePageHeader";
+export { COLLAPSED_SIDEBAR_TITLEBAR_INSET_CLASS } from "~/workspaceTitlebar";
+export { PanelTabCloseButton } from "~/components/ui/panel-tab-close-button";
 export { WorkspacePageContainer } from "~/components/WorkspacePageContainer";
 export {
   WorkspaceBreadcrumb,
@@ -210,6 +213,9 @@ export {
   MenuSearchInput,
   MenuSeparator,
   MenuShortcut,
+  MenuSub,
+  MenuSubPopup,
+  MenuSubTrigger,
   MenuTrigger,
 } from "~/components/ui/menu";
 export {
@@ -289,6 +295,7 @@ export { useDesktopUpdateState } from "~/state/desktopUpdate";
 export { ensureLocalApi } from "~/localApi";
 export { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 export { m as resolveT3Message } from "~/i18n/messages";
+export { msg as t3Msg } from "gt-react";
 export { Toggle, ToggleGroup, ToggleGroupItem } from "~/components/ui/toggle-group";
 export { Tooltip, TooltipPopup, TooltipTrigger } from "~/components/ui/tooltip";
 export {
@@ -298,11 +305,26 @@ export {
   WizardSteps,
 } from "~/components/ui/wizard";
 export {
+  readThreadShell,
+  useAssistantMessageText,
   useProjects as useT3Projects,
   useQuietThreadShell,
   useServerConfigs as useT3ServerConfigs,
+  useThreadShell,
   useThreadShells as useT3ThreadShells,
+  useThreadStatus,
+  useThreadVisibleTurnItems,
+  waitForThreadShell,
 } from "~/state/entities";
+export { threadEnvironment } from "~/state/threads";
+export { useOrchestrationCommand } from "~/state/use-orchestration-command";
+export {
+  pickSnoozePreset as pickT3SnoozePreset,
+  resolveSnoozePresets as resolveT3SnoozePresets,
+  snoozeWakeLabel,
+  type SnoozePreset as T3SnoozePreset,
+} from "~/components/Sidebar.snooze";
+export { requestCustomSnooze } from "~/components/CustomSnoozeDialog";
 export {
   type EnvironmentPresentation,
   readEnvironment,
@@ -331,6 +353,7 @@ export { providerInstanceEntriesFor } from "~/providerInstances";
 export { getCustomModelOptionsByInstance } from "~/modelSelection";
 export { scopeProjectRef, scopeThreadRef } from "@t3tools/client-runtime/environment";
 export {
+  CommandId,
   DEFAULT_WORKFLOW_SKIPPED_RUNS_KEPT,
   MAX_WORKFLOW_SKIPPED_RUNS_KEPT,
   resolveEnvironmentMachineKind,

@@ -1,4 +1,8 @@
-import { selectOpenActions } from "@echo/client-runtime/state/actions";
+import {
+  selectOpenActions,
+  selectPastActions,
+  selectSnoozedActions,
+} from "@echo/client-runtime/state/actions";
 import {
   deriveCheckActivity,
   selectCheckLinks,
@@ -338,24 +342,15 @@ export function buildOrbitWorldModel(
     entry.goalIds.add(check.goalId);
   }
 
-  // Map open actions & sort by urgency then creation time.
-  const rawOpenActions = selectOpenActions(state);
-  const openActionModels: Array<OrbitActionModel> = [];
-  const openActionByThreadKey = new Map<string, ActionId>();
-  const openActionsByNode = new Map<OrbitProjectNodeId, Array<OrbitActionModel>>();
-  const openActionByCheckId = new Map<GoalCheckId, ActionId>();
-
-  for (const action of rawOpenActions) {
-    if (action.echoProjectId !== null && !activeEchoProjectIds.has(action.echoProjectId)) {
-      continue;
-    }
+  // Map open, snoozed, and past actions consistently.
+  const toOrbitActionModel = (action: Action): OrbitActionModel => {
     const goal = findGoalForAction(state, action);
     const projectNodeId: OrbitProjectNodeId = action.echoProjectId ?? ORBIT_LOOSE_PROJECT_ID;
     const recommendedOptionId =
       action.recommendation?.optionId ??
       action.options.find((o) => o.recommended)?.id ??
       null;
-    const model: OrbitActionModel = {
+    return {
       id: action.id,
       action,
       echoProjectId: action.echoProjectId,
@@ -372,6 +367,19 @@ export function buildOrbitWorldModel(
       threadId: action.threadId,
       createdAt: action.createdAt,
     };
+  };
+
+  const rawOpenActions = selectOpenActions(state);
+  const openActionModels: Array<OrbitActionModel> = [];
+  const openActionByThreadKey = new Map<string, ActionId>();
+  const openActionsByNode = new Map<OrbitProjectNodeId, Array<OrbitActionModel>>();
+  const openActionByCheckId = new Map<GoalCheckId, ActionId>();
+
+  for (const action of rawOpenActions) {
+    if (action.echoProjectId !== null && !activeEchoProjectIds.has(action.echoProjectId)) {
+      continue;
+    }
+    const model = toOrbitActionModel(action);
     openActionModels.push(model);
 
     if (action.environmentId && action.threadId) {
@@ -384,9 +392,9 @@ export function buildOrbitWorldModel(
       openActionByCheckId.set(action.checkId, action.id);
     }
 
-    const bucket = openActionsByNode.get(projectNodeId);
+    const bucket = openActionsByNode.get(model.projectNodeId);
     if (bucket) bucket.push(model);
-    else openActionsByNode.set(projectNodeId, [model]);
+    else openActionsByNode.set(model.projectNodeId, [model]);
   }
 
   const compareActions = (a: OrbitActionModel, b: OrbitActionModel): number =>
@@ -395,6 +403,32 @@ export function buildOrbitWorldModel(
   openActionModels.sort(compareActions);
   for (const list of openActionsByNode.values()) {
     list.sort(compareActions);
+  }
+
+  const snoozedActionModels: Array<OrbitActionModel> = [];
+  const snoozedActionsByNode = new Map<OrbitProjectNodeId, Array<OrbitActionModel>>();
+  for (const action of selectSnoozedActions(state)) {
+    if (action.echoProjectId !== null && !activeEchoProjectIds.has(action.echoProjectId)) {
+      continue;
+    }
+    const model = toOrbitActionModel(action);
+    snoozedActionModels.push(model);
+    const bucket = snoozedActionsByNode.get(model.projectNodeId);
+    if (bucket) bucket.push(model);
+    else snoozedActionsByNode.set(model.projectNodeId, [model]);
+  }
+
+  const pastActionModels: Array<OrbitActionModel> = [];
+  const pastActionsByNode = new Map<OrbitProjectNodeId, Array<OrbitActionModel>>();
+  for (const action of selectPastActions(state)) {
+    if (action.echoProjectId !== null && !activeEchoProjectIds.has(action.echoProjectId)) {
+      continue;
+    }
+    const model = toOrbitActionModel(action);
+    pastActionModels.push(model);
+    const bucket = pastActionsByNode.get(model.projectNodeId);
+    if (bucket) bucket.push(model);
+    else pastActionsByNode.set(model.projectNodeId, [model]);
   }
 
   // Map threads & build threadStatusMap for deriveCheckActivity.
@@ -579,6 +613,8 @@ export function buildOrbitWorldModel(
         isIdle,
       }),
       openActions: projectActions,
+      snoozedActions: snoozedActionsByNode.get(project.id) ?? [],
+      pastActions: pastActionsByNode.get(project.id) ?? [],
       goals: goalModels,
       activeThreads,
       allThreads,
@@ -662,6 +698,8 @@ export function buildOrbitWorldModel(
         isIdle,
       }),
       openActions: looseActions,
+      snoozedActions: snoozedActionsByNode.get(ORBIT_LOOSE_PROJECT_ID) ?? [],
+      pastActions: pastActionsByNode.get(ORBIT_LOOSE_PROJECT_ID) ?? [],
       goals: [],
       activeThreads: looseOpenThreads,
       allThreads: looseAllThreads,
@@ -709,6 +747,7 @@ export function buildOrbitWorldModel(
     totalWorkingThreads += project.workingCount;
   }
   const totalOpenActions = openActionModels.length;
+  const totalSnoozedActions = snoozedActionModels.length;
   const isEmptyHome = projects.length === 0;
   const masterEnvName = resolveMasterEnvName(state);
 
@@ -778,8 +817,11 @@ export function buildOrbitWorldModel(
     looseProject,
     clusters: validClusters,
     openActions: openActionModels,
+    snoozedActions: snoozedActionModels,
+    pastActions: pastActionModels,
     totalWorkingThreads,
     totalOpenActions,
+    totalSnoozedActions,
     isEmptyHome,
     masterEnvName,
     headline,

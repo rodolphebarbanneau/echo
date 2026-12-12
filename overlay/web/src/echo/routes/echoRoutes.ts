@@ -28,6 +28,11 @@ export type EchoRouteTarget =
       readonly goalId: GoalId;
       readonly pathname: string;
     }
+  | {
+      readonly kind: "orchestrator";
+      readonly echoProjectId: EchoProjectId | null;
+      readonly pathname: string;
+    }
   | EchoOrbitRouteTarget;
 
 const SHELL_LESS_OR_MODAL_PREFIXES = [
@@ -122,6 +127,19 @@ export function resolveEchoRouteTarget(pathname: string): EchoRouteTarget | null
     };
   }
 
+  if (normalized === "/echo/orchestrator") {
+    return { kind: "orchestrator", echoProjectId: null, pathname: normalized };
+  }
+
+  const projectOrchestratorMatch = /^\/echo\/projects\/([^/]+)\/orchestrator$/.exec(normalized);
+  if (projectOrchestratorMatch?.[1]) {
+    return {
+      kind: "orchestrator",
+      echoProjectId: safeDecodeURIComponent(projectOrchestratorMatch[1]) as EchoProjectId,
+      pathname: normalized,
+    };
+  }
+
   const actionMatch = /^\/echo\/actions\/([^/]+)$/.exec(normalized);
   if (actionMatch?.[1]) {
     return {
@@ -194,7 +212,8 @@ export function orbitPathForDashboardPath(pathname: string): string {
   if (goalMatch?.[1] && goalMatch[2]) {
     return `/echo/orbit/projects/${goalMatch[1]}/goals/${goalMatch[2]}`;
   }
-  const projectMatch = /^\/echo\/projects\/([^/]+)(?:\/board|\/boards\/[^/]+)?$/.exec(normalized);
+  const projectMatch =
+    /^\/echo\/projects\/([^/]+)(?:\/board|\/boards\/[^/]+|\/orchestrator)?$/.exec(normalized);
   if (projectMatch?.[1]) {
     return `/echo/orbit/projects/${projectMatch[1]}`;
   }
@@ -237,6 +256,8 @@ export function echoRouteTargetKey(target: EchoRouteTarget | null): string | nul
       return `action:${target.actionId}`;
     case "goal":
       return `goal:${target.echoProjectId}:${target.goalId}`;
+    case "orchestrator":
+      return `orchestrator:${target.echoProjectId ?? "home"}`;
     case "orbit":
       return `orbit:${target.orbitLevel}:${target.echoProjectId ?? ""}:${target.goalId ?? ""}:${target.actionId ?? ""}`;
   }

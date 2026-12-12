@@ -147,7 +147,15 @@ export function EchoMark({
         d="M60 44h16v16H60Z"
         fill="#ff4322"
         className={working ? "origin-[60px_60px] motion-safe:animate-spin" : undefined}
-        style={working ? { animationDuration: "4.8s", animationTimingFunction: "steps(8)" } : undefined}
+        style={
+          working
+            ? {
+                transformBox: "view-box",
+                animationDuration: "4.8s",
+                animationTimingFunction: "steps(8)",
+              }
+            : undefined
+        }
       />
       <circle cx="60" cy="60" r="18" stroke="currentColor" strokeWidth="12" />
     </svg>
@@ -155,14 +163,12 @@ export function EchoMark({
 }
 
 /**
- * Top-left sidebar lockup: 16px Echo mark + crisp "Echo" wordmark + optional muted elsewhere count.
+ * Top-left sidebar lockup: 16px Echo mark + crisp "Echo" wordmark.
  */
 export function EchoWordmark({
-  elsewhereCount = 0,
   working = false,
   className,
 }: {
-  readonly elsewhereCount?: number;
   readonly working?: boolean;
   readonly className?: string;
 }) {
@@ -172,11 +178,6 @@ export function EchoWordmark({
       <span className="text-sm leading-none font-semibold tracking-[-0.01em] text-foreground">
         Echo
       </span>
-      {elsewhereCount > 0 ? (
-        <span className="text-xs leading-none font-normal text-muted-foreground tabular-nums">
-          {elsewhereCount}
-        </span>
-      ) : null}
     </span>
   );
 }

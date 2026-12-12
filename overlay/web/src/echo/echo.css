@@ -1,5 +1,10 @@
 @import "./orbit/orbit.css";
 
+/* Unified outer right-edge chrome inset matching left-edge chrome symmetry (12px + safe area). */
+:root {
+  --echo-chrome-edge-end: calc(env(safe-area-inset-right) + 0.75rem);
+}
+
 /* Prevent DialogPanel's inner ScrollArea from inheriting rounded-2xl corners when sandwiched
    between DialogHeader and/or DialogFooter, which otherwise clips a curved bite out of the
    scrollbar thumb and content edges. */
@@ -38,4 +43,68 @@ html[data-echo-locked-composer-focus="true"]
   [data-slot="popover-popup"]
   div:has(> [data-composer-permissions-trigger]:only-child) {
   display: none !important;
+}
+
+/* Hide T3 Code's default empty-timeline placeholder while Echo renders its scoped empty state,
+   so it never bleeds through behind transparent Orbit Open-Canvas or Standard Orchestrator views. */
+[data-echo-orchestrator-chat][data-echo-orchestrator-empty="true"]
+  [data-workspace-area="conversation"] {
+  visibility: hidden;
+  pointer-events: none;
+}
+
+/* Unified floating Orchestrator composer shared by Standard Board and Orbit View.
+   When expanded/focused, mounts T3 Code's real ChatView composer cleanly without its timeline. */
+[data-echo-floating-composer] {
+  font-size: 14px;
+  line-height: normal;
+  text-align: left;
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+[data-echo-floating-composer-chat="true"] {
+  width: 100%;
+  background: transparent !important;
+  overflow: visible !important;
+  animation: echoFloatingComposerIn 0.16s cubic-bezier(0.2, 0.7, 0.2, 1) both;
+}
+
+[data-echo-floating-composer-chat="true"] > div,
+[data-echo-floating-composer-chat="true"] [data-chat-column],
+[data-echo-floating-composer-chat="true"] [data-chat-column] > div,
+[data-echo-floating-composer-chat="true"] [data-chat-workspace-drop-target="true"] {
+  width: 100% !important;
+  height: auto !important;
+  min-height: 0 !important;
+  background: transparent !important;
+  overflow: visible !important;
+}
+
+[data-echo-floating-composer-chat="true"] [data-workspace-area="conversation"],
+[data-echo-floating-composer-chat="true"] [data-slot="composer-context-strip"] {
+  display: none !important;
+}
+
+[data-echo-floating-composer-chat="true"] [data-chat-composer-overlay="true"] {
+  position: relative !important;
+  inset: auto !important;
+  width: 100% !important;
+  padding: 0 !important;
+  pointer-events: auto !important;
+}
+
+[data-echo-floating-composer-chat="true"] .chat-composer-lane {
+  padding: 0 !important;
+}
+
+@keyframes echoFloatingComposerIn {
+  from {
+    opacity: 0;
+    transform: translateY(4px) scale(0.992);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
 }

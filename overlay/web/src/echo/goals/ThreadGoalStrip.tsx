@@ -1,3 +1,4 @@
+import { selectActionsForThread } from "@echo/client-runtime/state/actions";
 import {
   selectGoalChecks,
   selectLinksForThread,
@@ -21,16 +22,19 @@ import {
 import type { ScopedThreadRef } from "@t3tools/contracts";
 import { useNavigate } from "@tanstack/react-router";
 import {
+  AlarmClockIcon,
   AlertCircleIcon,
   BrainIcon,
+  CheckCircle2Icon,
   CheckIcon,
   ChevronDownIcon,
+  InboxIcon,
   Link2Icon,
   PlusIcon,
   TargetIcon,
 } from "lucide-react";
 import { useState } from "react";
-import { ProjectMonogram } from "../components/EchoBrand";
+import { ProjectMonogram, shortAge } from "../components/EchoBrand";
 import { useEcho } from "../EchoProvider";
 import {
   Badge,
@@ -41,6 +45,7 @@ import {
   ToggleGroup,
   cn,
   toastManager,
+  useRightPanelStore,
   useT3ThreadShells,
 } from "../t3";
 
@@ -95,14 +100,12 @@ export function ThreadEchoSection({
   const threadEchoProjectId: EchoProjectId | null =
     managed?.echoProjectId ?? mappedEchoProject?.id ?? null;
 
-  const openActions = [...state.actions.values()]
-    .filter(
-      (a) =>
-        a.status === "open" &&
-        a.environmentId === threadRef.environmentId &&
-        a.threadId === threadRef.threadId,
-    )
-    .sort((a, b) => a.rank - b.rank || a.createdAt.localeCompare(b.createdAt));
+  const threadActions = selectActionsForThread(state, threadRef.environmentId, threadRef.threadId);
+  const openActions = threadActions.filter((a) => a.status === "open");
+  const snoozedThreadActions = threadActions.filter((a) => a.status === "snoozed");
+  const pastThreadActions = threadActions.filter(
+    (a) => a.status === "resolved" || a.status === "dismissed" || a.status === "expired",
+  );
   const primaryOpenAction = openActions[0] ?? null;
 
   const threadLinks = selectLinksForThread(state, threadRef.environmentId, threadRef.threadId);
@@ -477,6 +480,53 @@ export function ThreadEchoSection({
                 ))
               )}
             </div>
+          </div>
+        ) : null}
+
+        {threadActions.length > 0 ? (
+          <button
+            type="button"
+            className={MENU_ROW_CLASS}
+            onClick={() => useRightPanelStore.getState().open(threadRef, "echo-actions")}
+          >
+            <InboxIcon className="size-4 shrink-0 text-muted-foreground" />
+            <span className="min-w-0 flex-1 truncate">Thread actions</span>
+            <span className="shrink-0 text-2xs text-muted-foreground tabular-nums">
+              {threadActions.length}
+            </span>
+          </button>
+        ) : null}
+
+        {snoozedThreadActions.length > 0 || pastThreadActions.length > 0 ? (
+          <div className="my-1 space-y-0.5 rounded-lg border border-border/60 bg-background/50 p-1.5">
+            <div className="px-1.5 py-0.5 text-2xs font-medium text-muted-foreground">
+              Recent thread decisions
+            </div>
+            {[...snoozedThreadActions, ...pastThreadActions].slice(0, 3).map((act) => (
+              <button
+                key={act.id}
+                type="button"
+                onClick={() =>
+                  void navigate({
+                    to: "/echo/actions/$actionId",
+                    params: { actionId: act.id },
+                  })
+                }
+                className="flex w-full cursor-pointer items-center gap-2 rounded-md px-1.5 py-1 text-left text-xs transition-colors hover:bg-accent"
+              >
+                {act.status === "snoozed" ? (
+                  <AlarmClockIcon className="size-3 shrink-0 text-info" />
+                ) : (
+                  <CheckCircle2Icon className="size-3 shrink-0 text-success" />
+                )}
+                <span className="min-w-0 flex-1 truncate text-foreground">{act.ask}</span>
+                <span className="shrink-0 text-2xs text-muted-foreground tabular-nums">
+                  {act.status === "snoozed"
+                    ? "Snoozed"
+                    : shortAge(act.resolvedAt ?? act.createdAt)}
+                </span>
+              </button>
+            ))}
           </div>
         ) : null}
 

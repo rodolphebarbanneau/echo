@@ -1,3 +1,4 @@
+import { selectActionsForCheck } from "@echo/client-runtime/state/actions";
 import {
   deriveCheckActivity,
   selectCheckLinks,
@@ -28,6 +29,7 @@ import {
   ChevronRightIcon,
   CircleIcon,
   FlagIcon,
+  HistoryIcon,
   Link2Icon,
   LockIcon,
   MessageSquareIcon,
@@ -48,12 +50,11 @@ import {
 import { useState } from "react";
 import {
   GoalMeter,
-  ProjectMonogram,
   formatShortDate,
   isPastDue,
   relativeTime,
 } from "../components/EchoBrand";
-import { ECHO_BREADCRUMB_LINK_CLASS, EchoPageHeader } from "../components/EchoPageHeader";
+import { EchoBreadcrumb, EchoPageHeader } from "../components/EchoPageHeader";
 import { useEcho } from "../EchoProvider";
 import { collectOrchestratorThreadIds } from "../sidebar/EchoSidebar.logic";
 import {
@@ -110,10 +111,6 @@ import {
   Textarea,
   Toggle,
   ToggleGroup,
-  WorkspaceBreadcrumb,
-  WorkspaceBreadcrumbItem,
-  WorkspaceBreadcrumbSeparator,
-  WorkspaceBreadcrumbText,
   cn,
   commitNumberFieldOnEnter,
   toastManager,
@@ -798,7 +795,7 @@ export function GoalView({
   // Delete goal confirmation dialog state
   const [deleteGoalOpen, setDeleteGoalOpen] = useState(false);
 
-  const isLoading = (status === "connecting" || status === "disconnected") && state.revision === 0;
+  const isLoading = !state.hydrated && (status === "connecting" || status === "disconnected");
   const project = state.projects.get(echoProjectId) ?? null;
   const goal = state.goals.get(goalId) ?? null;
 
@@ -829,11 +826,7 @@ export function GoalView({
       <SidebarInset className="flex h-dvh min-h-0 w-auto flex-1 flex-col overflow-hidden [background-image:none]">
         <EchoPageHeader
           left={
-            <WorkspaceBreadcrumb ariaLabel="Goal path">
-              <WorkspaceBreadcrumbItem current>
-                <WorkspaceBreadcrumbText>Goal</WorkspaceBreadcrumbText>
-              </WorkspaceBreadcrumbItem>
-            </WorkspaceBreadcrumb>
+            <EchoBreadcrumb ariaLabel="Goal path" segments={[{ label: "Goal" }]} />
           }
         />
         <ScrollArea
@@ -853,31 +846,20 @@ export function GoalView({
       <SidebarInset className="flex h-dvh min-h-0 w-auto flex-1 flex-col overflow-hidden [background-image:none]">
         <EchoPageHeader
           left={
-            <WorkspaceBreadcrumb ariaLabel="Goal path">
-              {project ? (
-                <>
-                  <WorkspaceBreadcrumbItem>
-                    <button
-                      type="button"
-                      className={ECHO_BREADCRUMB_LINK_CLASS}
-                      onClick={() =>
-                        void navigate({
-                          to: "/echo/projects/$projectId",
-                          params: { projectId: echoProjectId },
-                        })
-                      }
-                    >
-                      <ProjectMonogram name={project.name} color={project.color} size="sm" />
-                      <WorkspaceBreadcrumbText>{project.name}</WorkspaceBreadcrumbText>
-                    </button>
-                  </WorkspaceBreadcrumbItem>
-                  <WorkspaceBreadcrumbSeparator />
-                </>
-              ) : null}
-              <WorkspaceBreadcrumbItem current>
-                <WorkspaceBreadcrumbText>Goal</WorkspaceBreadcrumbText>
-              </WorkspaceBreadcrumbItem>
-            </WorkspaceBreadcrumb>
+            <EchoBreadcrumb
+              ariaLabel="Goal path"
+              project={project}
+              onClickRoot={
+                project
+                  ? () =>
+                      void navigate({
+                        to: "/echo/projects/$projectId",
+                        params: { projectId: echoProjectId },
+                      })
+                  : undefined
+              }
+              segments={[{ label: "Goal" }]}
+            />
           }
         />
         <Empty className="flex-1">
@@ -1316,40 +1298,48 @@ export function GoalView({
     <SidebarInset className="flex h-dvh min-h-0 w-auto flex-1 flex-col overflow-hidden [background-image:none]">
       <EchoPageHeader
         left={
-          <WorkspaceBreadcrumb ariaLabel="Goal path">
-            <WorkspaceBreadcrumbItem>
-              <button
-                type="button"
-                className={ECHO_BREADCRUMB_LINK_CLASS}
-                onClick={() =>
-                  void navigate({
-                    to: "/echo/projects/$projectId",
-                    params: { projectId: echoProjectId },
-                  })
-                }
-              >
-                {project ? (
-                  <ProjectMonogram name={project.name} color={project.color} size="sm" />
-                ) : null}
-                <WorkspaceBreadcrumbText>{project?.name ?? "Project"}</WorkspaceBreadcrumbText>
-              </button>
-            </WorkspaceBreadcrumbItem>
-            <WorkspaceBreadcrumbSeparator />
-            <WorkspaceBreadcrumbItem current>
-              <WorkspaceBreadcrumbText>{goal.title}</WorkspaceBreadcrumbText>
-            </WorkspaceBreadcrumbItem>
-          </WorkspaceBreadcrumb>
+          <EchoBreadcrumb
+            ariaLabel="Goal path"
+            project={project}
+            fallbackRootLabel="Project"
+            onClickRoot={() =>
+              void navigate({
+                to: "/echo/projects/$projectId",
+                params: { projectId: echoProjectId },
+              })
+            }
+            segments={[{ label: goal.title }]}
+          />
         }
         right={
           <div className="flex items-center gap-1">
             {editingTitle ? (
-              <Button
-                size="sm"
-                disabled={isPending("goal:title") || !titleDraft.trim()}
-                onClick={() => void handleSaveTitle()}
-              >
-                Done
-              </Button>
+              <>
+                <SharedTooltipTrigger
+                  render={
+                    <Button
+                      variant="ghost-muted"
+                      size="icon-sm"
+                      aria-label="Delete goal"
+                      disabled={isPending("goal:delete")}
+                      className="hover:text-destructive-foreground"
+                      onClick={() => setDeleteGoalOpen(true)}
+                    />
+                  }
+                  label="Delete goal"
+                  side="bottom"
+                >
+                  <Trash2Icon className="size-4" />
+                </SharedTooltipTrigger>
+
+                <Button
+                  size="sm"
+                  disabled={isPending("goal:title") || !titleDraft.trim()}
+                  onClick={() => void handleSaveTitle()}
+                >
+                  Done
+                </Button>
+              </>
             ) : (
               <>
                 {goal.status !== "achieved" ? (
@@ -1401,27 +1391,6 @@ export function GoalView({
                 >
                   <PencilIcon className="size-4" />
                 </SharedTooltipTrigger>
-
-                <Menu>
-                  <MenuTrigger
-                    render={
-                      <Button
-                        variant="ghost-muted"
-                        size="icon-sm"
-                        aria-label="Goal options"
-                        disabled={isPending("goal:delete")}
-                      />
-                    }
-                  >
-                    <MoreHorizontalIcon className="size-4" />
-                  </MenuTrigger>
-                  <MenuPopup align="end" sideOffset={4} className="w-44">
-                    <MenuItem variant="destructive" onClick={() => setDeleteGoalOpen(true)}>
-                      <Trash2Icon className="size-3.5" />
-                      <span>Delete goal</span>
-                    </MenuItem>
-                  </MenuPopup>
-                </Menu>
               </>
             )}
           </div>
@@ -1756,6 +1725,9 @@ export function GoalView({
                 activeChecks.map((check: GoalCheck) => {
                   const activity = deriveCheckActivity(state, check, threadStatusMap);
                   const links = selectCheckLinks(state, check.id);
+                  const pastCheckActions = selectActionsForCheck(state, check.id)
+                    .filter((a) => a.status !== "open")
+                    .slice(0, 3);
                   const linkedLinks = links.filter((l) => l.status === "linked");
                   const suggestedLinks = links.filter((l) => l.status === "suggested");
                   const existingKeys = new Set(
@@ -1997,9 +1969,40 @@ export function GoalView({
                         </div>
                       </div>
 
-                      {/* Linked threads and suggested links (only rendered when present) */}
-                      {linkedLinks.length > 0 || suggestedLinks.length > 0 ? (
+                      {/* Linked threads, suggested links, and past decisions */}
+                      {linkedLinks.length > 0 ||
+                      suggestedLinks.length > 0 ||
+                      pastCheckActions.length > 0 ? (
                         <div className="space-y-1.5 pl-6">
+                          {pastCheckActions.length > 0 ? (
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              {pastCheckActions.map((act) => (
+                                <button
+                                  key={act.id}
+                                  type="button"
+                                  onClick={() =>
+                                    void navigate({
+                                      to: "/echo/actions/$actionId",
+                                      params: { actionId: act.id },
+                                    })
+                                  }
+                                  className="inline-flex max-w-full cursor-pointer items-center gap-1.5 rounded-md border border-border/80 bg-card/60 px-2 py-0.5 text-2xs text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+                                >
+                                  <HistoryIcon className="size-3 shrink-0" />
+                                  <span className="truncate">{act.ask}</span>
+                                  <span className="shrink-0 opacity-75">
+                                    {act.status === "snoozed"
+                                      ? "Snoozed"
+                                      : act.resolvedBy === "echo"
+                                        ? "By Echo"
+                                        : act.status === "dismissed"
+                                          ? "Dismissed"
+                                          : "By you"}
+                                  </span>
+                                </button>
+                              ))}
+                            </div>
+                          ) : null}
                           {linkedLinks.map((link) => {
                             const shell = threadShellMap.get(
                               `${link.environmentId}:${link.threadId}`,

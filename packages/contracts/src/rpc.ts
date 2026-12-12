@@ -179,6 +179,7 @@ export const ECHO_RPC_METHODS = {
   actionsDismiss: "echo.actions.dismiss",
   actionsReopen: "echo.actions.reopen",
   actionsAskFirst: "echo.actions.askFirst",
+  actionsAttachSideChat: "echo.actions.attachSideChat",
   goalsCreate: "echo.goals.create",
   goalsUpdate: "echo.goals.update",
   goalsAchieve: "echo.goals.achieve",
@@ -251,6 +252,7 @@ export const ECHO_RPC_REQUIRED_SCOPES: Record<EchoRpcMethod, AuthEnvironmentScop
   [ECHO_RPC_METHODS.actionsDismiss]: AuthOrchestrationOperateScope,
   [ECHO_RPC_METHODS.actionsReopen]: AuthOrchestrationOperateScope,
   [ECHO_RPC_METHODS.actionsAskFirst]: AuthOrchestrationOperateScope,
+  [ECHO_RPC_METHODS.actionsAttachSideChat]: AuthOrchestrationOperateScope,
   [ECHO_RPC_METHODS.goalsCreate]: AuthOrchestrationOperateScope,
   [ECHO_RPC_METHODS.goalsUpdate]: AuthOrchestrationOperateScope,
   [ECHO_RPC_METHODS.goalsAchieve]: AuthOrchestrationOperateScope,
@@ -382,6 +384,15 @@ export const EchoRpcs = RpcGroup.make(
       answer: Schema.String,
       sideChatThreadId: Schema.NullOr(ThreadId),
     }),
+    error: EchoRpcError,
+  }),
+  Rpc.make(ECHO_RPC_METHODS.actionsAttachSideChat, {
+    payload: Schema.Struct({
+      mutationId: ClientMutationId,
+      actionId: ActionId,
+      sideChatThreadId: ThreadId,
+    }),
+    success: Action,
     error: EchoRpcError,
   }),
   Rpc.make(ECHO_RPC_METHODS.goalsCreate, {

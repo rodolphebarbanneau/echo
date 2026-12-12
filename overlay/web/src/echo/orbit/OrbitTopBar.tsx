@@ -5,16 +5,18 @@ import {
   ArrowLeftIcon,
   ArrowRightIcon,
   BlocksIcon,
-  CheckIcon,
+  Columns2Icon,
   Grid2x2PlusIcon,
   LayoutGridIcon,
   Maximize2Icon,
   Minimize2Icon,
   MoreHorizontalIcon,
+  OrbitIcon,
   PencilIcon,
   PlusIcon,
   RotateCcwIcon,
   SlidersHorizontalIcon,
+  TargetIcon,
   Trash2Icon,
   XIcon,
 } from "lucide-react";
@@ -41,6 +43,9 @@ import {
   MenuGroupLabel,
   MenuItem,
   MenuPopup,
+  MenuRadioGroup,
+  MenuRadioItem,
+  MenuRadioItemIndicator,
   MenuSeparator,
   MenuTrigger,
   SharedTooltipTrigger,
@@ -68,23 +73,31 @@ const OB_FACES_SIDE = 36;
 
 const LAYOUT_OPTIONS: ReadonlyArray<{
   readonly value: OrbitLayoutMode;
+  readonly radioValue: "free" | "needs" | "order";
   readonly title: string;
   readonly description: string;
+  readonly icon: typeof OrbitIcon;
 }> = [
   {
     value: "",
+    radioValue: "free",
     title: "Free",
     description: "Drag anywhere, snap to orbits",
+    icon: OrbitIcon,
   },
   {
     value: "needs",
+    radioValue: "needs",
     title: "Needs you first",
-    description: "Urgent projects nearest the centre",
+    description: "Urgent projects nearest center",
+    icon: TargetIcon,
   },
   {
     value: "order",
+    radioValue: "order",
     title: "In order",
     description: "Two balanced columns, drag to reorder",
+    icon: Columns2Icon,
   },
 ];
 
@@ -96,33 +109,40 @@ function isMacPlatform(): boolean {
 function OrbitHistoryNavButtons({
   canGoBack,
   canGoForward,
+  backLabel = "Back",
   backShortcut,
   forwardShortcut,
+  alwaysVisible = false,
+  backTestAttr = false,
   onBack,
   onForward,
 }: {
   readonly canGoBack: boolean;
   readonly canGoForward: boolean;
+  readonly backLabel?: string;
   readonly backShortcut: string;
   readonly forwardShortcut: string;
+  readonly alwaysVisible?: boolean;
+  readonly backTestAttr?: boolean;
   readonly onBack: () => void;
   readonly onForward: () => void;
 }) {
   return (
-    <span className="ob-nav !hidden md:!inline-flex">
+    <span className={cn("ob-nav", alwaysVisible ? "!inline-flex" : "!hidden md:!inline-flex")}>
       <SharedTooltipTrigger
         render={
           <Button
             variant="ghost-muted"
             size="icon-sm"
-            aria-label="Back"
+            aria-label={backLabel}
+            data-orbit-chat-back={backTestAttr ? "" : undefined}
             disabled={!canGoBack}
             onClick={onBack}
           />
         }
         label={
           <span className="inline-flex items-center gap-1.5">
-            <span>Back</span>
+            <span>{backLabel}</span>
             <Kbd>{backShortcut}</Kbd>
           </span>
         }
@@ -176,10 +196,33 @@ function OrbitHistoryNavWithApi({
   );
 }
 
-function OrbitHistoryNav() {
+function OrbitHistoryNav({
+  chatOpen = false,
+  onCloseChat,
+}: {
+  readonly chatOpen?: boolean | undefined;
+  readonly onCloseChat?: (() => void) | undefined;
+}) {
   const mac = isMacPlatform();
   const backShortcut = mac ? "⌘[" : "Alt+←";
   const forwardShortcut = mac ? "⌘]" : "Alt+→";
+
+  if (chatOpen && onCloseChat) {
+    return (
+      <OrbitHistoryNavButtons
+        canGoBack
+        canGoForward={false}
+        backLabel="Back to Overview"
+        backShortcut="Esc"
+        forwardShortcut={forwardShortcut}
+        alwaysVisible
+        backTestAttr
+        onBack={onCloseChat}
+        onForward={() => {}}
+      />
+    );
+  }
+
   const hasNavApi =
     typeof window !== "undefined" &&
     "navigation" in window &&
@@ -217,6 +260,8 @@ export interface OrbitTopBarProps {
   readonly isIdleZoom?: boolean | undefined;
   readonly renamingClusterId: string | null;
   readonly isFullscreen: boolean;
+  readonly chatOpen?: boolean | undefined;
+  readonly onCloseChat?: (() => void) | undefined;
   readonly onGoHome: () => void;
   readonly onCalm: () => void;
   readonly onGoCluster: (clusterId: string) => void;
@@ -386,6 +431,8 @@ export function OrbitTopBar({
   isIdleZoom,
   renamingClusterId,
   isFullscreen,
+  chatOpen = false,
+  onCloseChat,
   onGoHome,
   onCalm,
   onGoCluster,
@@ -413,6 +460,7 @@ export function OrbitTopBar({
 
   const [facesCollapsedByCollision, setFacesCollapsedByCollision] = useState(false);
   const [deleteBoardTarget, setDeleteBoardTarget] = useState<Board | null>(null);
+  const [previewLayoutMode, setPreviewLayoutMode] = useState<OrbitLayoutMode | null>(null);
 
   const crumbRef = useRef<HTMLDivElement | null>(null);
   const facesRef = useRef<HTMLDivElement | null>(null);
@@ -423,10 +471,11 @@ export function OrbitTopBar({
   const effectiveIdleZoom = isIdleZoom ?? activeCluster?.id === ORBIT_IDLE_UNIT_ID;
 
   const canBoard =
-    (level === "home" && !world.isEmptyHome) ||
-    level === "cluster" ||
-    level === "project" ||
-    level === "goal";
+    !chatOpen &&
+    ((level === "home" && !world.isEmptyHome) ||
+      level === "cluster" ||
+      level === "project" ||
+      level === "goal");
   const boardScopeProjectId: EchoProjectId | null =
     (level === "project" || level === "goal") && activeProject && !activeProject.isLoose
       ? (activeProject.id as EchoProjectId)
@@ -542,7 +591,10 @@ export function OrbitTopBar({
       : null;
 
   const showLayoutMenu =
-    (level === "home" || level === "cluster") && face === "orbit" && world.projects.length > 0;
+    !chatOpen &&
+    (level === "home" || level === "cluster") &&
+    face === "orbit" &&
+    world.projects.length > 0;
 
   const layoutScope =
     level === "cluster" && activeCluster ? `cluster:${activeCluster.id}` : "home";
@@ -551,6 +603,11 @@ export function OrbitTopBar({
   const hasClusterAnchors =
     layoutScope === "home" && storeClusters.some((c) => c.at !== undefined);
   const canResetPlaces = hasCustomPlaces || hasCustomOrder || hasClusterAnchors;
+  const activeLayoutRadioValue: "free" | "needs" | "order" =
+    layoutMode === "needs" ? "needs" : layoutMode === "order" ? "order" : "free";
+  const shownLayoutOption =
+    LAYOUT_OPTIONS.find((option) => option.value === (previewLayoutMode ?? layoutMode)) ??
+    LAYOUT_OPTIONS[0]!;
 
   return (
     <>
@@ -567,8 +624,12 @@ export function OrbitTopBar({
         <div ref={crumbRef} className="ob-crumb [-webkit-app-region:no-drag]">
           <button
             type="button"
-            className={cn("ob-home", level === "home" && !activeCluster && "here")}
+            className={cn("ob-home", !chatOpen && level === "home" && !activeCluster && "here")}
             onClick={() => {
+              if (chatOpen) {
+                onCloseChat?.();
+                return;
+              }
               if (level === "home" && !activeCluster && face === "orbit") {
                 onCalm();
               } else {
@@ -581,8 +642,35 @@ export function OrbitTopBar({
             <b>Echo</b>
           </button>
 
+          {chatOpen ? (
+            <>
+              {activeProject && !activeProject.isLoose ? (
+                <>
+                  <span className="ob-crumb-sep" aria-hidden="true">
+                    /
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => onCloseChat?.()}
+                  >
+                    <ProjectMonogram
+                      name={activeProject.name}
+                      color={activeProject.color}
+                      size="sm"
+                    />
+                    <span>{activeProject.name}</span>
+                  </button>
+                </>
+              ) : null}
+              <span className="ob-crumb-sep" aria-hidden="true">
+                /
+              </span>
+              <span className="here px-1.5">Orchestrator</span>
+            </>
+          ) : null}
+
           {/* Cluster / Idle segment */}
-          {level === "cluster" && activeCluster ? (
+          {!chatOpen && level === "cluster" && activeCluster ? (
             <>
               <span className="ob-crumb-sep" aria-hidden="true">
                 /
@@ -637,7 +725,8 @@ export function OrbitTopBar({
           ) : null}
 
           {/* Project / Goal / Action / Loose breadcrumb segments */}
-          {(level === "project" || level === "goal" || level === "action" || level === "loose") &&
+          {!chatOpen &&
+          (level === "project" || level === "goal" || level === "action" || level === "loose") &&
           activeProject ? (
             <>
               {parentClusterForProject ? (
@@ -685,8 +774,8 @@ export function OrbitTopBar({
             </>
           ) : null}
 
-          {/* Back & Forward arrows matching T3 Code desktop history (safe on Safari/Firefox, hidden on phones) */}
-          <OrbitHistoryNav />
+          {/* Back & Forward arrows matching T3 Code desktop history (back closes Orbit Orchestrator when open) */}
+          <OrbitHistoryNav chatOpen={chatOpen} onCloseChat={onCloseChat} />
         </div>
 
         {/* Center: Strictly centered Overview + Board tabs (auto-collapses into right menu when narrow) */}
@@ -711,36 +800,11 @@ export function OrbitTopBar({
               const isActive = face === "board" && activeBoard?.id === board.id;
               if (isActive && editing) {
                 return (
-                  <div
+                  <OrbitBoardRenameInline
                     key={`${board.id}:${board.title}`}
-                    className="inline-flex shrink-0 items-center gap-0.5"
-                  >
-                    <OrbitBoardRenameInline board={board} onCommit={handleRenameBoard} />
-                    {!isDefaultBoard(board) ? (
-                      <Menu>
-                        <MenuTrigger
-                          render={
-                            <Button
-                              variant="ghost-muted"
-                              size="icon-xs"
-                              aria-label={`Board options for ${board.title}`}
-                            />
-                          }
-                        >
-                          <MoreHorizontalIcon className="size-3.5" />
-                        </MenuTrigger>
-                        <MenuPopup align="start" sideOffset={4}>
-                          <MenuItem
-                            variant="destructive"
-                            onClick={() => setDeleteBoardTarget(board)}
-                          >
-                            <Trash2Icon className="size-3.5" />
-                            <span>Delete board</span>
-                          </MenuItem>
-                        </MenuPopup>
-                      </Menu>
-                    ) : null}
-                  </div>
+                    board={board}
+                    onCommit={handleRenameBoard}
+                  />
                 );
               }
               return (
@@ -759,31 +823,47 @@ export function OrbitTopBar({
 
             {overflowBoards.length > 0 ? (
               <Menu>
-                <MenuTrigger
+                <SharedTooltipTrigger
                   render={
-                    <Button
-                      variant="ghost-muted"
-                      size="icon-sm"
-                      aria-label="More boards"
+                    <MenuTrigger
+                      render={
+                        <Button
+                          variant="ghost-muted"
+                          size="icon-sm"
+                          aria-label="More boards"
+                        />
+                      }
                     />
                   }
+                  label="More boards"
+                  side="bottom"
                 >
                   <MoreHorizontalIcon className="size-3.5" />
-                </MenuTrigger>
+                </SharedTooltipTrigger>
                 <MenuPopup align="center" sideOffset={6} className="w-52">
                   <MenuGroup>
                     <MenuGroupLabel>More boards</MenuGroupLabel>
-                    {overflowBoards.map((board) => (
-                      <MenuItem
-                        key={board.id}
-                        onClick={() => onSelectFace("board", board.slug)}
-                      >
-                        <span className="flex-1 truncate">{board.title}</span>
-                        {face === "board" && activeBoard?.id === board.id ? (
-                          <CheckIcon className="size-3.5 text-primary" />
-                        ) : null}
-                      </MenuItem>
-                    ))}
+                    <MenuRadioGroup
+                      className="space-y-0.5"
+                      value={face === "board" && activeBoard ? activeBoard.id : ""}
+                      onValueChange={(nextBoardId) => {
+                        const target = overflowBoards.find((b) => b.id === nextBoardId);
+                        if (target) onSelectFace("board", target.slug);
+                      }}
+                    >
+                      {overflowBoards.map((board) => (
+                        <MenuRadioItem key={board.id} value={board.id} closeOnClick>
+                          <span className="flex min-w-0 items-center gap-2">
+                            <LayoutGridIcon
+                              aria-hidden="true"
+                              className="size-3.5 shrink-0 text-muted-foreground in-data-checked:text-foreground"
+                            />
+                            <span className="min-w-0 flex-1 truncate">{board.title}</span>
+                            <MenuRadioItemIndicator />
+                          </span>
+                        </MenuRadioItem>
+                      ))}
+                    </MenuRadioGroup>
                   </MenuGroup>
                   <MenuSeparator />
                   <MenuItem onClick={handleTriggerNewBoard}>
@@ -822,36 +902,12 @@ export function OrbitTopBar({
 
           {/* Inline board rename when editing while centered tabs are collapsed into menu */}
           {canBoard && face === "board" && editing && facesInMenu && activeBoard ? (
-            <div className="hidden items-center gap-0.5 sm:inline-flex">
+            <div className="hidden items-center sm:inline-flex">
               <OrbitBoardRenameInline
                 key={`${activeBoard.id}:${activeBoard.title}`}
                 board={activeBoard}
                 onCommit={handleRenameBoard}
               />
-              {canDeleteActiveBoard ? (
-                <Menu>
-                  <MenuTrigger
-                    render={
-                      <Button
-                        variant="ghost-muted"
-                        size="icon-xs"
-                        aria-label={`Board options for ${activeBoard.title}`}
-                      />
-                    }
-                  >
-                    <MoreHorizontalIcon className="size-3.5" />
-                  </MenuTrigger>
-                  <MenuPopup align="end" sideOffset={4}>
-                    <MenuItem
-                      variant="destructive"
-                      onClick={() => setDeleteBoardTarget(activeBoard)}
-                    >
-                      <Trash2Icon className="size-3.5" />
-                      <span>Delete board</span>
-                    </MenuItem>
-                  </MenuPopup>
-                </Menu>
-              ) : null}
             </div>
           ) : null}
 
@@ -875,160 +931,214 @@ export function OrbitTopBar({
                 ) : null}
               </MenuTrigger>
               <MenuPopup align="end" sideOffset={6} className="w-52">
-                <MenuGroup>
-                  <MenuItem onClick={() => onSelectFace("orbit")}>
-                    <span className="flex-1">Overview</span>
-                    {face === "orbit" ? <CheckIcon className="size-3.5 text-primary" /> : null}
-                  </MenuItem>
-                </MenuGroup>
-                {boards.length > 0 ? (
-                  <>
-                    <MenuSeparator />
-                    <MenuGroup>
-                      <MenuGroupLabel>Boards</MenuGroupLabel>
-                      {boards.map((board) => (
-                        <MenuItem
-                          key={board.id}
-                          onClick={() => onSelectFace("board", board.slug)}
-                        >
-                          <span className="flex-1 truncate">{board.title}</span>
-                          {face === "board" && activeBoard?.id === board.id ? (
-                            <CheckIcon className="size-3.5 text-primary" />
-                          ) : null}
-                        </MenuItem>
-                      ))}
-                    </MenuGroup>
-                  </>
-                ) : null}
+                <MenuRadioGroup
+                  className="space-y-0.5"
+                  value={face === "orbit" ? "__orbit__" : (activeBoard?.id ?? "")}
+                  onValueChange={(nextValue) => {
+                    if (nextValue === "__orbit__") {
+                      onSelectFace("orbit");
+                      return;
+                    }
+                    const target = boards.find((b) => b.id === nextValue);
+                    if (target) onSelectFace("board", target.slug);
+                  }}
+                >
+                  <MenuGroup>
+                    <MenuRadioItem value="__orbit__" closeOnClick>
+                      <span className="flex min-w-0 items-center gap-2">
+                        <OrbitIcon
+                          aria-hidden="true"
+                          className="size-3.5 shrink-0 text-muted-foreground in-data-checked:text-foreground"
+                        />
+                        <span className="min-w-0 flex-1 truncate">Overview</span>
+                        <MenuRadioItemIndicator />
+                      </span>
+                    </MenuRadioItem>
+                  </MenuGroup>
+                  {boards.length > 0 ? (
+                    <>
+                      <MenuSeparator />
+                      <MenuGroup>
+                        <MenuGroupLabel>Boards</MenuGroupLabel>
+                        {boards.map((board) => (
+                          <MenuRadioItem key={board.id} value={board.id} closeOnClick>
+                            <span className="flex min-w-0 items-center gap-2">
+                              <LayoutGridIcon
+                                aria-hidden="true"
+                                className="size-3.5 shrink-0 text-muted-foreground in-data-checked:text-foreground"
+                              />
+                              <span className="min-w-0 flex-1 truncate">{board.title}</span>
+                              <MenuRadioItemIndicator />
+                            </span>
+                          </MenuRadioItem>
+                        ))}
+                      </MenuGroup>
+                    </>
+                  ) : null}
+                </MenuRadioGroup>
                 <MenuSeparator />
                 <MenuItem onClick={handleTriggerNewBoard}>
                   <PlusIcon className="size-3.5" />
                   <span>New board</span>
                 </MenuItem>
-                {canDeleteActiveBoard && activeBoard ? (
-                  <MenuItem
-                    variant="destructive"
-                    onClick={() => setDeleteBoardTarget(activeBoard)}
-                  >
-                    <Trash2Icon className="size-3.5" />
-                    <span>Delete board</span>
-                  </MenuItem>
-                ) : null}
               </MenuPopup>
             </Menu>
           ) : null}
 
-          {/* Board edit/add tools when face === "board" */}
+          {/* Board edit/add tools when face === "board" (Add/All/Delete strictly in edit mode) */}
           {canBoard && face === "board" ? (
-            <>
-              <SharedTooltipTrigger
-                render={
-                  <Button
-                    variant="ghost-muted"
-                    size="icon-sm"
-                    aria-label="Add a widget"
-                    onClick={() => requestAddWidget()}
-                  />
-                }
-                label="Add a widget"
-                side="bottom"
-              >
-                <Grid2x2PlusIcon className="size-4" />
-              </SharedTooltipTrigger>
+            editing ? (
+              <>
+                <SharedTooltipTrigger
+                  render={
+                    <Button
+                      variant="ghost-muted"
+                      size="icon-sm"
+                      aria-label="Add a widget"
+                      onClick={() => requestAddWidget()}
+                    />
+                  }
+                  label="Add a widget"
+                  side="bottom"
+                >
+                  <Grid2x2PlusIcon className="size-4" />
+                </SharedTooltipTrigger>
 
-              {editing ? (
-                <>
+                <SharedTooltipTrigger
+                  render={
+                    <Button
+                      variant="ghost-muted"
+                      size="icon-sm"
+                      aria-label="All widgets"
+                      onClick={() => {
+                        setEditing(false);
+                        void navigate({ to: "/settings/widgets" });
+                      }}
+                    />
+                  }
+                  label="All widgets"
+                  side="bottom"
+                >
+                  <BlocksIcon className="size-4" />
+                </SharedTooltipTrigger>
+
+                {canDeleteActiveBoard && activeBoard ? (
                   <SharedTooltipTrigger
                     render={
                       <Button
                         variant="ghost-muted"
                         size="icon-sm"
-                        aria-label="All widgets"
-                        onClick={() => {
-                          setEditing(false);
-                          void navigate({ to: "/settings/widgets" });
-                        }}
+                        aria-label="Delete board"
+                        className="hover:text-destructive-foreground"
+                        onClick={() => setDeleteBoardTarget(activeBoard)}
                       />
                     }
-                    label="All widgets"
+                    label="Delete board"
                     side="bottom"
                   >
-                    <BlocksIcon className="size-4" />
+                    <Trash2Icon className="size-4" />
                   </SharedTooltipTrigger>
+                ) : null}
 
+                <Button
+                  className="hidden sm:inline-flex"
+                  size="sm"
+                  onClick={() => setEditing(false)}
+                >
+                  Done
+                </Button>
+              </>
+            ) : (
+              <SharedTooltipTrigger
+                render={
                   <Button
                     className="hidden sm:inline-flex"
-                    size="sm"
-                    onClick={() => setEditing(false)}
-                  >
-                    Done
-                  </Button>
-                </>
-              ) : (
-                <SharedTooltipTrigger
-                  render={
-                    <Button
-                      className="hidden sm:inline-flex"
-                      variant="ghost-muted"
-                      size="icon-sm"
-                      aria-label="Edit the board"
-                      onClick={() => toggleEditing()}
-                    />
-                  }
-                  label="Edit the board"
-                  side="bottom"
-                >
-                  <PencilIcon className="size-4" />
-                </SharedTooltipTrigger>
-              )}
-            </>
+                    variant="ghost-muted"
+                    size="icon-sm"
+                    aria-label="Edit the board"
+                    onClick={() => toggleEditing()}
+                  />
+                }
+                label="Edit the board"
+                side="bottom"
+              >
+                <PencilIcon className="size-4" />
+              </SharedTooltipTrigger>
+            )
           ) : null}
 
           {/* Layout menu on Home/Cluster Overview */}
           {showLayoutMenu ? (
-            <Menu>
-              <MenuTrigger
+            <Menu
+              onOpenChange={(open) => {
+                if (!open) setPreviewLayoutMode(null);
+              }}
+            >
+              <SharedTooltipTrigger
                 render={
-                  <Button
-                    variant="ghost-muted"
-                    size="icon-sm"
-                    aria-label="Layout"
-                    data-orbit-layout-trigger=""
+                  <MenuTrigger
+                    render={
+                      <Button
+                        variant="ghost-muted"
+                        size="icon-sm"
+                        aria-label="Layout"
+                        data-orbit-layout-trigger=""
+                      />
+                    }
                   />
                 }
+                label="Layout"
+                side="bottom"
               >
                 <SlidersHorizontalIcon className="size-4" />
-              </MenuTrigger>
-              <MenuPopup align="end" sideOffset={6} className="w-60">
+              </SharedTooltipTrigger>
+              <MenuPopup align="end" sideOffset={6} className="w-60" data-orbit-layout-menu="">
                 <MenuGroup>
                   <MenuGroupLabel>Layout</MenuGroupLabel>
-                  {LAYOUT_OPTIONS.map((option) => {
-                    const active = layoutMode === option.value;
-                    return (
-                      <MenuItem
-                        key={option.value || "free"}
-                        className="items-start py-1.5"
-                        onClick={() => {
-                          if (layoutMode !== option.value) {
-                            setLayoutMode(option.value);
-                          }
-                          onCalm();
-                        }}
-                      >
-                        {active ? (
-                          <CheckIcon className="mt-0.5 size-3.5 shrink-0 text-primary" />
-                        ) : (
-                          <span aria-hidden="true" className="mt-0.5 size-3.5 shrink-0" />
-                        )}
-                        <div className="flex min-w-0 flex-1 flex-col">
-                          <span className="font-medium text-foreground">{option.title}</span>
-                          <span className="text-2xs leading-snug text-muted-foreground">
-                            {option.description}
+                  <MenuRadioGroup
+                    className="space-y-0.5"
+                    value={activeLayoutRadioValue}
+                    onValueChange={(nextValue) => {
+                      const picked = LAYOUT_OPTIONS.find(
+                        (option) => option.radioValue === nextValue,
+                      );
+                      if (!picked) return;
+                      if (layoutMode !== picked.value) {
+                        setLayoutMode(picked.value);
+                      }
+                      onCalm();
+                    }}
+                  >
+                    {LAYOUT_OPTIONS.map((option) => {
+                      const Icon = option.icon;
+                      return (
+                        <MenuRadioItem
+                          key={option.radioValue}
+                          value={option.radioValue}
+                          closeOnClick
+                          onPointerEnter={() => setPreviewLayoutMode(option.value)}
+                          onPointerLeave={() => setPreviewLayoutMode(null)}
+                          onFocus={() => setPreviewLayoutMode(option.value)}
+                          onBlur={() => setPreviewLayoutMode(null)}
+                        >
+                          <span className="flex min-w-0 items-center gap-2">
+                            <Icon
+                              aria-hidden="true"
+                              className="size-3.5 shrink-0 text-muted-foreground in-data-checked:text-foreground"
+                            />
+                            <span className="min-w-0 flex-1 truncate">{option.title}</span>
+                            <MenuRadioItemIndicator />
                           </span>
-                        </div>
-                      </MenuItem>
-                    );
-                  })}
+                        </MenuRadioItem>
+                      );
+                    })}
+                  </MenuRadioGroup>
+                  <p
+                    aria-live="polite"
+                    className="truncate px-2 pt-1.5 pb-1 text-2xs leading-snug text-muted-foreground"
+                  >
+                    {shownLayoutOption.description}
+                  </p>
                 </MenuGroup>
                 <MenuSeparator />
                 <MenuItem
@@ -1098,7 +1208,7 @@ export function OrbitTopBar({
             <XIcon className="size-4" />
           </SharedTooltipTrigger>
 
-          <EchoCornerMenu />
+          <EchoCornerMenu className="ml-2" />
         </div>
       </header>
 

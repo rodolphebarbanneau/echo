@@ -32,7 +32,11 @@ import {
 import { useEffect, useRef, useState } from "react";
 import { useEcho } from "../EchoProvider";
 import { EchoMark, ProjectMonogram, shortAge } from "../components/EchoBrand";
-import { ECHO_BREADCRUMB_LINK_CLASS, EchoPageHeader } from "../components/EchoPageHeader";
+import {
+  EchoBreadcrumb,
+  EchoPageHeader,
+  type EchoBreadcrumbSegment,
+} from "../components/EchoPageHeader";
 import { useShownWorkspacePathname } from "../routes/EchoRouteView";
 import { isEditableOrModalActive } from "../echoKeys";
 import { resolveEffectiveEchoProjectId } from "../sidebar/EchoSidebar.logic";
@@ -62,10 +66,6 @@ import {
   Tooltip,
   TooltipPopup,
   TooltipTrigger,
-  WorkspaceBreadcrumb,
-  WorkspaceBreadcrumbItem,
-  WorkspaceBreadcrumbSeparator,
-  WorkspaceBreadcrumbText,
   cn,
   composerMainSurfaceClassName,
   toastManager,
@@ -218,14 +218,14 @@ function ActionPager({
     <div
       role="group"
       aria-label={`Action ${activeIndex + 1} of ${openActions.length}`}
-      className="inline-flex items-center gap-0.5 rounded-lg border border-border bg-card p-0.5"
+      className="inline-flex items-center gap-0.5"
     >
       <Tooltip disabled={!prevAction}>
         <TooltipTrigger
           render={
             <Button
               variant="ghost-muted"
-              size="icon-xs"
+              size="icon-sm"
               disabled={!prevAction}
               aria-label={prevAction ? `Previous action: ${prevAction.ask}` : "Previous action"}
               aria-keyshortcuts="K"
@@ -249,7 +249,7 @@ function ActionPager({
         ) : null}
       </Tooltip>
 
-      <span className="px-1.5 text-xs text-muted-foreground tabular-nums select-none">
+      <span className="px-1 text-xs text-muted-foreground tabular-nums select-none">
         <strong className="font-medium text-foreground">{activeIndex + 1}</strong> of{" "}
         {openActions.length}
       </span>
@@ -259,7 +259,7 @@ function ActionPager({
           render={
             <Button
               variant="ghost-muted"
-              size="icon-xs"
+              size="icon-sm"
               disabled={!nextAction}
               aria-label={nextAction ? `Next action: ${nextAction.ask}` : "Next action"}
               aria-keyshortcuts="J"
@@ -346,6 +346,7 @@ function ActionViewContent({
   });
   const [pickingOptionId, setPickingOptionId] = useState<string | null>(null);
   const [snoozeOpen, setSnoozeOpen] = useState(false);
+  const [resnoozeOpen, setResnoozeOpen] = useState(false);
   const [optionsExpanded, setOptionsExpanded] = useState(true);
   const [showEvidence, setShowEvidence] = useState(true);
   const [busy, setBusy] = useState(false);
@@ -358,7 +359,7 @@ function ActionViewContent({
   const optionsBeforeAskRef = useRef(true);
   const pickTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  const isLoading = (status === "connecting" || status === "disconnected") && state.revision === 0;
+  const isLoading = !state.hydrated && (status === "connecting" || status === "disconnected");
   const openActions = selectOpenActions(state, scopedProjectId);
 
   const missingSelectedAction =
@@ -644,6 +645,7 @@ function ActionViewContent({
 
   const snoozeAction = async (action: Action, preset: SnoozePreset) => {
     if (busy) return;
+    const wasSnoozed = action.status === "snoozed";
     setBusy(true);
     try {
       await mutate<Action>(ECHO_RPC_METHODS.actionsSnooze, {
@@ -651,10 +653,10 @@ function ActionViewContent({
         snoozedUntil: preset.snoozedUntil,
       });
       const toastId = toastManager.add({
-        title: "Action snoozed",
+        title: wasSnoozed ? "Snooze time updated" : "Action snoozed",
         description: `Returns ${preset.toastLabel}.`,
         actionProps: {
-          children: "Undo",
+          children: wasSnoozed ? "Wake now" : "Undo",
           onClick: () => {
             toastManager.close(toastId);
             void mutate<Action>(ECHO_RPC_METHODS.actionsWake, { actionId: action.id })
@@ -672,7 +674,9 @@ function ActionViewContent({
           },
         },
       });
-      advanceAfterAction(action);
+      if (!wasSnoozed) {
+        advanceAfterAction(action);
+      }
     } catch (err) {
       toastManager.add({
         title: "Couldn't save change",
@@ -808,10 +812,11 @@ function ActionViewContent({
 
       const key = event.key;
 
-      if (snoozeOpen) {
+      if (snoozeOpen || resnoozeOpen) {
         if (key === "e" || key === "E" || key === "s" || key === "S") {
           event.preventDefault();
           setSnoozeOpen(false);
+          setResnoozeOpen(false);
         }
         return;
       }
@@ -861,9 +866,13 @@ function ActionViewContent({
         case "E":
         case "s":
         case "S":
-          if (!isOpenAction) return;
-          event.preventDefault();
-          setSnoozeOpen((v) => !v);
+          if (isOpenAction) {
+            event.preventDefault();
+            setSnoozeOpen((v) => !v);
+          } else if (activeAction?.status === "snoozed") {
+            event.preventDefault();
+            setResnoozeOpen((v) => !v);
+          }
           break;
         case "o":
         case "O":
@@ -880,6 +889,7 @@ function ActionViewContent({
     location.pathname,
     askMode,
     snoozeOpen,
+    resnoozeOpen,
     canPickDirectOptions,
     activeAction,
     enterOptionId,
@@ -900,87 +910,48 @@ function ActionViewContent({
     }
   };
 
+  const actionBreadcrumbSegments: Array<EchoBreadcrumbSegment> = [];
+  if (activeAction?.environmentId && activeAction.threadId && resolvedThreadTitle) {
+    actionBreadcrumbSegments.push({
+      key: "thread",
+      label: resolvedThreadTitle,
+      onClick: () => openThreadForAction(activeAction),
+      tooltip: (
+        <span className="inline-flex items-center gap-1.5">
+          <span>Open thread</span>
+          <Kbd>O</Kbd>
+        </span>
+      ),
+    });
+  } else if (linkedGoal && activeAction?.echoProjectId) {
+    const goalProjectId = activeAction.echoProjectId;
+    actionBreadcrumbSegments.push({
+      key: "goal",
+      label: linkedGoal.title,
+      onClick: () => openGoalForAction(goalProjectId, linkedGoal.id),
+    });
+  }
+  actionBreadcrumbSegments.push({
+    key: "action",
+    label: activeAction ? activeAction.ask : missingSelectedAction ? "Not found" : "Actions",
+    maxWidthClassName: "max-w-[220px] sm:max-w-[360px]",
+  });
+
   const breadcrumbLeft = (
-    <WorkspaceBreadcrumb ariaLabel="Action path" className="min-w-0">
-      <WorkspaceBreadcrumbItem>
-        {activeProject ? (
-          <button
-            type="button"
-            onClick={() =>
-              void navigate({
-                to: "/echo/projects/$projectId",
-                params: { projectId: activeProject.id },
-              })
-            }
-            className={ECHO_BREADCRUMB_LINK_CLASS}
-          >
-            <ProjectMonogram name={activeProject.name} color={activeProject.color} size="sm" />
-            <WorkspaceBreadcrumbText className="max-w-[160px]">
-              {activeProject.name}
-            </WorkspaceBreadcrumbText>
-          </button>
-        ) : (
-          <button
-            type="button"
-            onClick={() => void navigate({ to: "/echo" })}
-            className={ECHO_BREADCRUMB_LINK_CLASS}
-          >
-            <WorkspaceBreadcrumbText>Home</WorkspaceBreadcrumbText>
-          </button>
-        )}
-      </WorkspaceBreadcrumbItem>
-
-      {activeAction?.environmentId && activeAction.threadId && resolvedThreadTitle ? (
-        <>
-          <WorkspaceBreadcrumbSeparator />
-          <WorkspaceBreadcrumbItem className="min-w-0 shrink">
-            <SharedTooltipTrigger
-              side="bottom"
-              label={
-                <span className="inline-flex items-center gap-1.5">
-                  <span>Open thread</span>
-                  <Kbd>O</Kbd>
-                </span>
-              }
-              render={
-                <button
-                  type="button"
-                  onClick={() => openThreadForAction(activeAction)}
-                  className={ECHO_BREADCRUMB_LINK_CLASS}
-                />
-              }
-            >
-              <WorkspaceBreadcrumbText className="max-w-[180px] sm:max-w-[220px]">
-                {resolvedThreadTitle}
-              </WorkspaceBreadcrumbText>
-            </SharedTooltipTrigger>
-          </WorkspaceBreadcrumbItem>
-        </>
-      ) : linkedGoal && activeAction?.echoProjectId ? (
-        <>
-          <WorkspaceBreadcrumbSeparator />
-          <WorkspaceBreadcrumbItem className="min-w-0 shrink">
-            <button
-              type="button"
-              onClick={() => openGoalForAction(activeAction.echoProjectId!, linkedGoal.id)}
-              className={ECHO_BREADCRUMB_LINK_CLASS}
-            >
-              <TargetIcon className="size-3.5 shrink-0" />
-              <WorkspaceBreadcrumbText className="max-w-[180px] sm:max-w-[220px]">
-                {linkedGoal.title}
-              </WorkspaceBreadcrumbText>
-            </button>
-          </WorkspaceBreadcrumbItem>
-        </>
-      ) : null}
-
-      <WorkspaceBreadcrumbSeparator />
-      <WorkspaceBreadcrumbItem current className="min-w-0 flex-1">
-        <WorkspaceBreadcrumbText className="max-w-[220px] sm:max-w-[360px]">
-          {activeAction ? activeAction.ask : missingSelectedAction ? "Not found" : "Actions"}
-        </WorkspaceBreadcrumbText>
-      </WorkspaceBreadcrumbItem>
-    </WorkspaceBreadcrumb>
+    <EchoBreadcrumb
+      ariaLabel="Action path"
+      project={activeProject}
+      fallbackRootLabel="Home"
+      onClickRoot={() =>
+        activeProject
+          ? void navigate({
+              to: "/echo/projects/$projectId",
+              params: { projectId: activeProject.id },
+            })
+          : void navigate({ to: "/echo" })
+      }
+      segments={actionBreadcrumbSegments}
+    />
   );
 
   const headerRight = showPager ? (
@@ -1094,7 +1065,19 @@ function ActionViewContent({
 
                     <span className="inline-flex items-center gap-1 tabular-nums">
                       <ClockIcon className="size-3.5 shrink-0" />
-                      <span>Waiting {shortAge(activeAction.createdAt) || "now"}</span>
+                      <span>
+                        {activeAction.status === "open"
+                          ? `Waiting ${shortAge(activeAction.createdAt) || "now"}`
+                          : activeAction.status === "snoozed"
+                            ? activeAction.snoozedUntil
+                              ? `Returns ${formatSnoozedUntilLabel(activeAction.snoozedUntil)}`
+                              : "Snoozed"
+                            : activeAction.status === "resolved"
+                              ? `${activeAction.resolvedBy === "echo" ? "Handled" : "Resolved"} ${shortAge(activeAction.resolvedAt ?? activeAction.createdAt) || "just now"}`
+                              : activeAction.status === "dismissed"
+                                ? `Dismissed ${shortAge(activeAction.resolvedAt ?? activeAction.createdAt) || "just now"}`
+                                : `Expired ${shortAge(activeAction.resolvedAt ?? activeAction.createdAt) || "just now"}`}
+                      </span>
                     </span>
 
                     {environment ? (
@@ -1180,7 +1163,19 @@ function ActionViewContent({
                         >
                           Wake now
                         </Button>
-                        <Button variant="outline" size="xs" onClick={openBoard}>
+                        <SnoozeMenu
+                          open={resnoozeOpen}
+                          onOpenChange={setResnoozeOpen}
+                          disabled={busy}
+                          dueAt={linkedGoal?.dueAt ?? null}
+                          environmentId={activeAction.environmentId}
+                          side="bottom"
+                          align="end"
+                          triggerLabel="Change time"
+                          triggerRender={<Button variant="outline" size="xs" disabled={busy} />}
+                          onSelectPreset={(preset) => void snoozeAction(activeAction, preset)}
+                        />
+                        <Button variant="ghost-muted" size="xs" onClick={openBoard}>
                           <LayoutDashboardIcon className="size-3" />
                           <span>Back to board</span>
                         </Button>
@@ -1322,6 +1317,30 @@ function ActionViewContent({
                           ))}
                         </dl>
                       ) : null}
+
+                      {activeAction.resolution?.savedRule ? (
+                        <div className="flex items-start gap-2 rounded-lg border border-border/70 bg-muted/60 px-3 py-2 text-xs">
+                          <SparklesIcon className="mt-0.5 size-3.5 shrink-0 text-primary" />
+                          <div className="min-w-0 flex-1">
+                            <span className="font-medium text-foreground">Saved rule: </span>
+                            <span className="text-muted-foreground">
+                              {activeAction.resolution.savedRule}
+                            </span>
+                          </div>
+                        </div>
+                      ) : null}
+
+                      {activeAction.resolution?.sideChatNote ? (
+                        <div className="flex items-start gap-2 rounded-lg border border-border/70 bg-muted/60 px-3 py-2 text-xs">
+                          <PaperclipIcon className="mt-0.5 size-3.5 shrink-0 text-muted-foreground" />
+                          <div className="min-w-0 flex-1">
+                            <span className="font-medium text-foreground">Attached context: </span>
+                            <span className="whitespace-pre-wrap text-muted-foreground">
+                              {activeAction.resolution.sideChatNote}
+                            </span>
+                          </div>
+                        </div>
+                      ) : null}
                     </div>
                   ) : null}
 
@@ -1370,15 +1389,14 @@ function ActionViewContent({
                     </section>
                   ) : null}
 
-                  {/* Inline "Before you answer" side-chat thread directly below Action content */}
-                  {isOpenAction ? (
-                    <AskFirst
-                      sideChat={sideChat}
-                      highlighted={askMode}
-                      scrollMarginBottom={footerHeight + 24}
-                      sectionRef={askSectionRef}
-                    />
-                  ) : null}
+                  {/* Inline "Before you answer" side-chat thread (also visible read-only on past Actions for full audit) */}
+                  <AskFirst
+                    sideChat={sideChat}
+                    highlighted={askMode}
+                    readOnly={!isOpenAction}
+                    scrollMarginBottom={isOpenAction ? footerHeight + 24 : 32}
+                    sectionRef={askSectionRef}
+                  />
                 </article>
               )}
             </div>
@@ -1706,6 +1724,7 @@ function ActionViewContent({
                       onOpenChange={setSnoozeOpen}
                       disabled={busy}
                       dueAt={linkedGoal?.dueAt ?? null}
+                      environmentId={activeAction.environmentId}
                       side="top"
                       onSelectPreset={(preset) => void snoozeAction(activeAction, preset)}
                     />

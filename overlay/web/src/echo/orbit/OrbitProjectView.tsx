@@ -10,13 +10,17 @@ import {
   type ThreadId,
 } from "@echo/contracts";
 import {
+  AlarmClockIcon,
   AlertTriangleIcon,
   ArrowLeftIcon,
   CheckCircle2Icon,
   CheckIcon,
+  ChevronDownIcon,
+  ChevronRightIcon,
   CircleIcon,
   FlagIcon,
   HelpCircleIcon,
+  HistoryIcon,
   MessageSquareIcon,
   PauseIcon,
   PlayIcon,
@@ -39,10 +43,12 @@ import {
   type ReactNode,
 } from "react";
 import { useEcho } from "../EchoProvider";
-import { actionKindLabel } from "../actions/ActionView.logic";
+import { actionKindLabel, type SnoozePreset } from "../actions/ActionView.logic";
+import { SnoozeMenu } from "../actions/SnoozeMenu";
 import { CreateGoalDialog } from "../components/CreateGoalDialog";
 import { formatShortDate, isPastDue, relativeTime, shortAge } from "../components/EchoBrand";
 import { activityLabel, formatLoopScheduleLabel } from "../goals/GoalView.logic";
+import { formatSnoozeWake } from "../sidebar/EchoSidebar.logic";
 import {
   Badge,
   Button,
@@ -95,6 +101,98 @@ export interface OrbitProjectViewProps {
 }
 
 const ORBIT_THREAD_SPEED_RAD_PER_MS = 0.00017 * 0.33;
+const PROJECT_SPRING = 14;
+
+interface RingSpring {
+  r: number;
+  vr: number;
+  w: number;
+  vw: number;
+  o: number;
+}
+
+interface ActionSpring {
+  x: number;
+  vx: number;
+  y: number;
+  vy: number;
+  s: number;
+  vs: number;
+  o: number;
+}
+
+interface ScalarSpring {
+  v: number;
+  vel: number;
+}
+
+interface ProjectSpringState {
+  projectId: string | null;
+  discScale: ScalarSpring;
+  threadOrbitR: ScalarSpring;
+  rings: Map<GoalId, RingSpring>;
+  actions: Map<ActionId, ActionSpring>;
+  threadDots: Map<string, ScalarSpring>;
+}
+
+interface ProjectSpringTargets {
+  readonly projectId: string;
+  readonly center: readonly [number, number];
+  readonly reducedMotion: boolean;
+  readonly shouldAnimateThreads: boolean;
+  readonly targetThreadOrbitR: number;
+  readonly rings: ReadonlyArray<{
+    readonly goalId: GoalId;
+    readonly segments: OrbitGoalModel["segments"];
+    readonly targetR: number;
+    readonly targetW: number;
+    readonly targetO: number;
+  }>;
+  readonly actions: ReadonlyArray<{
+    readonly actionId: ActionId;
+    readonly targetX: number;
+    readonly targetY: number;
+    readonly targetS: number;
+    readonly targetO: number;
+  }>;
+  readonly ticks: ReadonlyArray<{
+    readonly key: string;
+    readonly goalId: GoalId;
+    readonly angle: number;
+  }>;
+  readonly threads: ReadonlyArray<{
+    readonly key: string;
+    readonly status: OrbitThreadModel["status"];
+    readonly basePhase: number;
+    readonly targetDotR: number;
+  }>;
+}
+
+function stepScalarSpring(spring: ScalarSpring, target: number, h: number): boolean {
+  const delta = target - spring.v;
+  if (Math.abs(delta) < 0.015 && Math.abs(spring.vel) < 0.08) {
+    spring.v = target;
+    spring.vel = 0;
+    return false;
+  }
+  spring.vel += (PROJECT_SPRING * PROJECT_SPRING * delta - 2 * PROJECT_SPRING * spring.vel) * h;
+  spring.v += spring.vel * h;
+  return true;
+}
+
+function stepCoord(
+  val: number,
+  vel: number,
+  target: number,
+  h: number,
+): readonly [number, number, boolean] {
+  const delta = target - val;
+  if (Math.abs(delta) < 0.08 && Math.abs(vel) < 0.25) {
+    return [target, 0, false];
+  }
+  const nextVel = vel + (PROJECT_SPRING * PROJECT_SPRING * delta - 2 * PROJECT_SPRING * vel) * h;
+  return [val + nextVel * h, nextVel, true];
+}
 
 function resolveToneColor(tone: OrbitRingTone | OrbitActionTone): string {
   return ORBIT_TONE_COLORS[tone];
@@ -126,7 +224,7 @@ function ActionKindGlyph({
     case "review":
       return <CheckCircle2Icon className={className} />;
     case "failed":
-      return <AlertTriangleIcon className={className} />;
+      return <AlertTriangleIcon className={cn("-translate-y-[8%]", className)} />;
   }
 }
 
@@ -213,9 +311,9 @@ function MiniGoalRing({ goal }: { readonly goal: OrbitGoalModel }) {
           <circle
             r={9}
             stroke={
-              goal.status === "achieved"
-                ? "var(--success-foreground)"
-                : "color-mix(in srgb, var(--ob-fg, var(--foreground)) 50%, transparent)"
+              runFrac > 0
+                ? "color-mix(in srgb, var(--ob-fg, var(--foreground)) 44%, transparent)"
+                : "color-mix(in srgb, var(--ob-fg, var(--foreground)) 72%, transparent)"
             }
             strokeDasharray={`${(doneFrac * circumference).toFixed(2)} ${circumference.toFixed(2)}`}
             strokeLinecap="butt"
@@ -234,7 +332,7 @@ function MiniGoalRing({ goal }: { readonly goal: OrbitGoalModel }) {
         {youFrac > 0 ? (
           <circle
             r={9}
-            stroke="var(--warning-foreground)"
+            stroke="var(--ob-amber, var(--warning-foreground))"
             strokeDasharray={`${(youFrac * circumference).toFixed(2)} ${circumference.toFixed(2)}`}
             strokeLinecap="butt"
             transform={`rotate(${(-90 + (doneFrac + runFrac) * 360).toFixed(1)})`}
@@ -243,7 +341,7 @@ function MiniGoalRing({ goal }: { readonly goal: OrbitGoalModel }) {
         {badFrac > 0 ? (
           <circle
             r={9}
-            stroke="var(--destructive-foreground)"
+            stroke="var(--ob-red, var(--destructive-foreground))"
             strokeDasharray={`${(badFrac * circumference).toFixed(2)} ${circumference.toFixed(2)}`}
             strokeLinecap="butt"
             transform={`rotate(${(-90 + (doneFrac + runFrac + youFrac) * 360).toFixed(1)})`}
@@ -314,6 +412,12 @@ interface GoalScopedUiState {
     readonly x: number;
     readonly y: number;
   } | null;
+  readonly hoveredTickTip: {
+    readonly goalId: GoalId;
+    readonly check: OrbitCheckModel;
+    readonly x: number;
+    readonly y: number;
+  } | null;
   readonly editingGoalTitleId: GoalId | null;
   readonly newCheckText: string;
 }
@@ -323,6 +427,7 @@ function createEmptyGoalScopedUiState(scopeKey: string): GoalScopedUiState {
     scopeKey,
     hoveredCheckId: null,
     ringHoverTip: null,
+    hoveredTickTip: null,
     editingGoalTitleId: null,
     newCheckText: "",
   };
@@ -345,32 +450,100 @@ function resolveEffectiveCheckMet(
   return entry.targetMet;
 }
 
-function applyOrbitDotPositionsToDom(
-  cx: number,
-  cy: number,
-  radius: number,
-  threads: ReadonlyArray<OrbitThreadModel>,
-  reducedMotion: boolean,
+function applyProjectSpringsToDom(
+  springs: ProjectSpringState,
+  targets: ProjectSpringTargets,
   elapsed: number,
+  discScaleEl: HTMLDivElement | null,
+  ringGroups: ReadonlyMap<GoalId, SVGGElement>,
+  ringHits: ReadonlyMap<GoalId, SVGCircleElement>,
+  tickButtons: ReadonlyMap<string, HTMLButtonElement>,
+  actionWraps: ReadonlyMap<ActionId, HTMLDivElement>,
+  actionButtons: ReadonlyMap<ActionId, HTMLButtonElement>,
   dotCircles: ReadonlyMap<string, SVGCircleElement>,
   dotButtons: ReadonlyMap<string, HTMLButtonElement>,
 ): void {
-  const count = Math.max(1, threads.length);
-  for (let idx = 0; idx < threads.length; idx += 1) {
-    const thread = threads[idx];
-    if (!thread) continue;
-    const basePhase = (206 * Math.PI) / 180 + (idx * 2 * Math.PI) / count;
+  const [cx, cy] = targets.center;
+
+  if (discScaleEl) {
+    discScaleEl.style.transform =
+      Math.abs(springs.discScale.v - 1) < 0.001
+        ? ""
+        : `scale(${springs.discScale.v.toFixed(4)})`;
+  }
+
+  for (const ring of targets.rings) {
+    const sr = springs.rings.get(ring.goalId);
+    if (!sr) continue;
+    const g = ringGroups.get(ring.goalId);
+    if (g) {
+      g.style.opacity = sr.o.toFixed(3);
+      const segEls = g.querySelectorAll<SVGElement>("[data-orbit-seg]");
+      const arcs = buildRingSegmentArcs(cx, cy, sr.r, ring.segments, 0, sr.w);
+      const strokeW = Math.max(0.5, sr.w).toFixed(2);
+      for (let idx = 0; idx < arcs.length; idx += 1) {
+        const segEl = segEls[idx];
+        const arc = arcs[idx];
+        if (!segEl || !arc) continue;
+        segEl.setAttribute("stroke-width", strokeW);
+        if (arc.isFullCircle) {
+          segEl.setAttribute("r", Math.max(1, sr.r).toFixed(2));
+        } else {
+          segEl.setAttribute("d", arc.d);
+        }
+      }
+    }
+    const hit = ringHits.get(ring.goalId);
+    if (hit) {
+      hit.setAttribute("r", Math.max(1, sr.r).toFixed(2));
+    }
+  }
+
+  for (const tick of targets.ticks) {
+    const btn = tickButtons.get(tick.key);
+    if (!btn) continue;
+    const sr = springs.rings.get(tick.goalId);
+    const r = sr ? sr.r : 0;
+    const tx = cx + r * Math.cos(tick.angle);
+    const ty = cy + r * Math.sin(tick.angle);
+    btn.style.transform = `translate3d(${tx.toFixed(1)}px, ${ty.toFixed(1)}px, 0)`;
+  }
+
+  for (const action of targets.actions) {
+    const sa = springs.actions.get(action.actionId);
+    if (!sa) continue;
+    const wrap = actionWraps.get(action.actionId);
+    if (wrap) {
+      wrap.style.transform = `translate3d(${sa.x.toFixed(1)}px, ${sa.y.toFixed(1)}px, 0)`;
+      wrap.style.opacity = sa.o.toFixed(3);
+    }
+    const btn = actionButtons.get(action.actionId);
+    if (btn) {
+      const sz = Math.max(10, sa.s);
+      btn.style.width = `${sz.toFixed(1)}px`;
+      btn.style.height = `${sz.toFixed(1)}px`;
+      btn.style.marginLeft = `${(-sz / 2).toFixed(1)}px`;
+      btn.style.marginTop = `${(-sz / 2).toFixed(1)}px`;
+      btn.style.setProperty("--ms", `${sz.toFixed(1)}px`);
+    }
+  }
+
+  const threadR = springs.threadOrbitR.v;
+  for (const thread of targets.threads) {
     const angle =
-      thread.status === "working" && !reducedMotion
-        ? basePhase + elapsed * ORBIT_THREAD_SPEED_RAD_PER_MS
-        : basePhase;
-    const x = cx + radius * Math.cos(angle);
-    const y = cy + radius * Math.sin(angle);
+      thread.status === "working" && !targets.reducedMotion
+        ? thread.basePhase + elapsed * ORBIT_THREAD_SPEED_RAD_PER_MS
+        : thread.basePhase;
+    const x = cx + threadR * Math.cos(angle);
+    const y = cy + threadR * Math.sin(angle);
+    const sd = springs.threadDots.get(thread.key);
+    const dotR = sd ? sd.v : thread.targetDotR;
 
     const circle = dotCircles.get(thread.key);
     if (circle) {
       circle.setAttribute("cx", x.toFixed(1));
       circle.setAttribute("cy", y.toFixed(1));
+      circle.setAttribute("r", Math.max(1, dotR).toFixed(2));
     }
     const btn = dotButtons.get(thread.key);
     if (btn) {
@@ -622,7 +795,7 @@ function CheckToneDot({
           color: resolveToneInk("bad"),
         }}
       >
-        <AlertTriangleIcon className="size-3 stroke-[2.4]" />
+        <AlertTriangleIcon className="size-3 -translate-y-[8%] stroke-[2.4]" />
       </span>
     );
   }
@@ -676,44 +849,39 @@ function OrbitLooseThreadsView({
     });
   }, [selectedItemId]);
 
+  const looseSubtitle = [
+    "No project",
+    looseActions.length > 0
+      ? `${looseActions.length} open ${looseActions.length === 1 ? "action" : "actions"}`
+      : null,
+    looseThreads.length > 0
+      ? `${looseThreads.length} ${looseThreads.length === 1 ? "thread" : "threads"}`
+      : null,
+  ]
+    .filter(Boolean)
+    .join(" · ");
+
+  const looseTopPad = Math.round(
+    Math.max(metrics.u * 19.5, Math.min(metrics.H * 0.25, 260)),
+  );
+
   return (
     <section
       data-orbit-loose-view=""
       className="absolute inset-0 flex flex-col items-center overflow-hidden"
       style={{
-        paddingTop: "max(calc(var(--u, 10px) * 6.5), var(--workspace-topbar-height, 52px))",
+        paddingTop: `${looseTopPad}px`,
         paddingBottom: "max(132px, calc(var(--u, 10px) * 16.5))",
         paddingLeft: `${Math.max(20, Math.round(metrics.u * 3))}px`,
         paddingRight: `${Math.max(20, Math.round(metrics.u * 3))}px`,
       }}
     >
+      <header className="ob-hd" data-orbit-headline="">
+        <h1>{headline}</h1>
+        <p className="ob-hd-sub">{looseSubtitle}</p>
+      </header>
+
       <div className="flex min-h-0 w-full max-w-[720px] flex-1 flex-col">
-        <header className="shrink-0 space-y-1.5 pb-4">
-          <p className="text-xs font-medium text-muted-foreground">No project</p>
-          <h1
-            className="font-semibold tracking-[-0.024em] text-balance text-foreground"
-            style={{
-              fontSize: `clamp(1.35rem, ${(metrics.u * 3).toFixed(1)}px, 2rem)`,
-              lineHeight: 1.16,
-            }}
-          >
-            {headline}
-          </h1>
-          {!isEmpty ? (
-            <p className="text-xs text-muted-foreground tabular-nums">
-              {[
-                looseActions.length > 0
-                  ? `${looseActions.length} open ${looseActions.length === 1 ? "action" : "actions"}`
-                  : null,
-                looseThreads.length > 0
-                  ? `${looseThreads.length} ${looseThreads.length === 1 ? "thread" : "threads"}`
-                  : null,
-              ]
-                .filter(Boolean)
-                .join(" · ")}
-            </p>
-          ) : null}
-        </header>
 
         {isEmpty ? (
           <div className="flex flex-1 items-center justify-center">
@@ -764,25 +932,24 @@ function OrbitLooseThreadsView({
                         </span>
                         <span className="min-w-0 flex-1 space-y-0.5">
                           <span className="ob-row-title block truncate">{item.ask}</span>
-                          <span className="ob-row-sub flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
-                            <span style={{ color: inkColor }}>{actionKindLabel(item.kind)}</span>
+                          <span className="ob-row-sub flex items-center gap-x-1.5 truncate">
+                            <span className="shrink-0" style={{ color: inkColor }}>
+                              {actionKindLabel(item.kind)}
+                            </span>
                             {age ? (
                               <>
-                                <span aria-hidden="true" className="opacity-50">
+                                <span aria-hidden="true" className="shrink-0 opacity-50">
                                   ·
                                 </span>
-                                <span className="tabular-nums">{age}</span>
-                              </>
-                            ) : null}
-                            {item.summary ? (
-                              <>
-                                <span aria-hidden="true" className="opacity-50">
-                                  ·
-                                </span>
-                                <span className="truncate">{item.summary}</span>
+                                <span className="shrink-0 tabular-nums">{age}</span>
                               </>
                             ) : null}
                           </span>
+                          {item.summary ? (
+                            <span className="ob-row-sub block truncate opacity-85">
+                              {item.summary}
+                            </span>
+                          ) : null}
                         </span>
                       </button>
                     );
@@ -971,6 +1138,10 @@ function OrbitProjectBody({
   );
   const [goalTitleDraft, setGoalTitleDraft] = useState("");
   const [createGoalOpen, setCreateGoalOpen] = useState(false);
+  const [snoozedFoldOpen, setSnoozedFoldOpen] = useState(() => project.openActions.length === 0);
+  const [recentFoldOpen, setRecentFoldOpen] = useState(
+    () => project.openActions.length === 0 && project.snoozedActions.length === 0,
+  );
   const [pendingKeys, setPendingKeys] = useState<ReadonlySet<string>>(() => new Set());
   const [optimisticCheckMet, setOptimisticCheckMet] = useState<
     Readonly<Record<string, OptimisticCheckEntry>>
@@ -985,7 +1156,8 @@ function OrbitProjectBody({
     goalScopedUi.scopeKey === goalScopeKey
       ? goalScopedUi
       : createEmptyGoalScopedUiState(goalScopeKey);
-  const { hoveredCheckId, ringHoverTip, editingGoalTitleId, newCheckText } = activeGoalUi;
+  const { hoveredCheckId, ringHoverTip, hoveredTickTip, editingGoalTitleId, newCheckText } =
+    activeGoalUi;
 
   const updateGoalScopedUi = (
     updater: (prev: GoalScopedUiState) => Partial<Omit<GoalScopedUiState, "scopeKey">>,
@@ -1011,18 +1183,43 @@ function OrbitProjectBody({
     updateGoalScopedUi((prev) => ({
       ringHoverTip: typeof value === "function" ? value(prev.ringHoverTip) : value,
     }));
+  const setHoveredTickTip = (
+    value:
+      | GoalScopedUiState["hoveredTickTip"]
+      | ((prev: GoalScopedUiState["hoveredTickTip"]) => GoalScopedUiState["hoveredTickTip"]),
+  ) =>
+    updateGoalScopedUi((prev) => ({
+      hoveredTickTip: typeof value === "function" ? value(prev.hoveredTickTip) : value,
+    }));
   const setEditingGoalTitleId = (value: GoalId | null) =>
     updateGoalScopedUi(() => ({ editingGoalTitleId: value }));
   const setNewCheckText = (value: string) => updateGoalScopedUi(() => ({ newCheckText: value }));
 
-  // DOM refs for smooth auto-sleeping orbital rAF, tab focus & row scrollIntoView
+  // DOM refs for 60fps critically-damped spring physics, orbital rAF, tab focus & row scrollIntoView
   const canvasRef = useRef<HTMLDivElement | null>(null);
+  const discScaleRef = useRef<HTMLDivElement | null>(null);
   const rowRefs = useRef<Map<string, HTMLElement>>(new Map());
   const tabButtonRefs = useRef<Partial<Record<OrbitProjectTab, HTMLButtonElement | null>>>({});
   const goalTitleInputRef = useRef<HTMLInputElement | null>(null);
+  const ringGroupRefs = useRef<Map<GoalId, SVGGElement>>(new Map());
+  const ringHitRefs = useRef<Map<GoalId, SVGCircleElement>>(new Map());
+  const tickButtonRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
+  const actionWrapRefs = useRef<Map<ActionId, HTMLDivElement>>(new Map());
+  const actionButtonRefs = useRef<Map<ActionId, HTMLButtonElement>>(new Map());
   const dotCircleRefs = useRef<Map<string, SVGCircleElement>>(new Map());
   const dotButtonRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
   const orbitElapsedRef = useRef(0);
+  const springRafRef = useRef(0);
+  const springLastTsRef = useRef(0);
+  const springStateRef = useRef<ProjectSpringState>({
+    projectId: null,
+    discScale: { v: 1, vel: 0 },
+    threadOrbitR: { v: 0, vel: 0 },
+    rings: new Map(),
+    actions: new Map(),
+    threadDots: new Map(),
+  });
+  const springTargetsRef = useRef<ProjectSpringTargets | null>(null);
 
   // Focus inline goal title input when entering rename mode
   useEffect(() => {
@@ -1045,13 +1242,17 @@ function OrbitProjectBody({
         ? openGoals
         : project.goals;
 
-  // Dynamic visible tabs (hide empty Actions/Threads; keep Goals)
+  // Dynamic visible tabs (keep Actions whenever open, snoozed, or past decisions exist)
+  const hasAnyProjectActions =
+    project.openActions.length > 0 ||
+    project.snoozedActions.length > 0 ||
+    project.pastActions.length > 0;
   const visibleTabs: ReadonlyArray<{
     readonly id: OrbitProjectTab;
     readonly label: string;
     readonly count: number;
   }> = [
-    ...(project.openActions.length > 0
+    ...(hasAnyProjectActions
       ? [{ id: "actions" as const, label: "Actions", count: project.openActions.length }]
       : []),
     { id: "goals" as const, label: "Goals", count: project.goals.length },
@@ -1133,96 +1334,25 @@ function OrbitProjectBody({
   const shouldAnimateThreads =
     !reducedMotion && hasWorkingOrbitThread && !hideCanvasForSmallPortraitGoal && orbitThreads.length > 0;
 
-  const stepOrbitDotPositions = useEffectEvent((elapsed: number) => {
-    applyOrbitDotPositionsToDom(
-      geom.center[0],
-      geom.center[1],
-      geom.threadRadius,
-      orbitThreads,
-      reducedMotion,
-      elapsed,
-      dotCircleRefs.current,
-      dotButtonRefs.current,
-    );
-  });
-
-  // Preserve current animated orbital phase across geometry/thread re-renders without reading refs in render
-  useLayoutEffect(() => {
-    if (hideCanvasForSmallPortraitGoal) return;
-    if (orbitElapsedRef.current > 0 || reducedMotion) {
-      applyOrbitDotPositionsToDom(
-        geom.center[0],
-        geom.center[1],
-        geom.threadRadius,
-        orbitThreads,
-        reducedMotion,
-        orbitElapsedRef.current,
-        dotCircleRefs.current,
-        dotButtonRefs.current,
-      );
-    }
-  }, [
-    geom.center,
-    geom.threadRadius,
-    orbitThreads,
-    reducedMotion,
-    hideCanvasForSmallPortraitGoal,
-    dotCircleRefs,
-    dotButtonRefs,
-  ]);
-
-  // Auto-sleeping rAF for smoothly orbiting thread dots (0% CPU when paused / no working threads / reduced motion)
-  useEffect(() => {
-    if (!shouldAnimateThreads) return;
-    let rafId = 0;
-    let lastTs = 0;
-
-    const tick = (now: number) => {
-      if (lastTs > 0) {
-        orbitElapsedRef.current += Math.min(64, now - lastTs);
-      }
-      lastTs = now;
-      stepOrbitDotPositions(orbitElapsedRef.current);
-      rafId = window.requestAnimationFrame(tick);
-    };
-
-    rafId = window.requestAnimationFrame(tick);
-    return () => {
-      if (rafId !== 0) {
-        window.cancelAnimationFrame(rafId);
-      }
-    };
-  }, [shouldAnimateThreads]);
-
-  // Compute safe non-overlapping bounds for the right-hand column
-  const maxRingExtent = geom.rings.reduce(
-    (acc, ring) => Math.max(acc, ring.radius + ring.width / 2),
-    geom.discSize / 2,
-  );
-  const maxActionExtent = geom.actions.reduce(
-    (acc, placement) => Math.max(acc, placement.radius + placement.size / 2),
-    maxRingExtent,
-  );
-  const outerExtent = Math.max(
-    maxRingExtent,
-    geom.threadRadius + geom.threadDotRadius,
-    maxActionExtent,
-  );
+  // Compute safe non-overlapping bounds anchored to maxOuterExtent so the right-hand panel
+  // and project caption stay rock-steady while left-side rings & actions breathe across tabs.
+  const outerExtent = geom.maxOuterExtent;
 
   const u = metrics.u;
   const sideLeft = Math.max(
-    Math.round(metrics.W * 0.42),
+    Math.round(metrics.W * 0.44),
     Math.min(
-      Math.round(metrics.W - 340),
-      Math.round(geom.center[0] + outerExtent + u * 4.2),
+      Math.round(metrics.W - 360),
+      Math.round(geom.center[0] + outerExtent + u * 5.5),
     ),
   );
+  const sideTop = Math.round(Math.max(u * 19.5, Math.min(metrics.H * 0.25, 260)));
   const sideColumnStyle: CSSProperties = hideCanvasForSmallPortraitGoal
     ? {
         position: "absolute",
         left: `${Math.max(16, Math.round(u * 2.5))}px`,
         right: `${Math.max(16, Math.round(u * 2.5))}px`,
-        top: "var(--workspace-topbar-height, 52px)",
+        top: "calc(var(--workspace-topbar-height, 52px) + 12px)",
         bottom: 0,
         zIndex: 4,
       }
@@ -1242,7 +1372,7 @@ function OrbitProjectBody({
           position: "absolute",
           left: `${sideLeft}px`,
           right: `${Math.max(20, Math.round(u * 4.5))}px`,
-          top: `max(${Math.round(u * 6)}px, var(--workspace-topbar-height, 52px))`,
+          top: `${sideTop}px`,
           bottom: 0,
           zIndex: 4,
         };
@@ -1442,18 +1572,35 @@ function OrbitProjectBody({
   const openActionLookup = new Map(world.openActions.map((a) => [a.id, a]));
   const projectHeadline = buildProjectHeadline(project);
 
-  // Selected/hovered highlight IDs for synchronized cross-highlighting
-  const activeActionHighlightId: ActionId | null =
+  // Selected/hovered highlight IDs for synchronized cross-highlighting + mockup default lead focus
+  const explicitActionHighlightId: ActionId | null =
     hoveredActionId ??
     (selectedItemId?.startsWith("action:")
       ? (selectedItemId.slice("action:".length) as ActionId)
       : null);
+  const defaultFocusedActionId: ActionId | null =
+    explicitActionHighlightId === null &&
+    level === "project" &&
+    effectiveProjectTab === "actions" &&
+    hoveredGoalId === null &&
+    hoveredThreadKey === null &&
+    hoveredCheckId === null &&
+    geom.actions.length > 0
+      ? (geom.actions[0]?.action.id ?? null)
+      : null;
+  const activeActionHighlightId: ActionId | null =
+    explicitActionHighlightId ?? defaultFocusedActionId;
+  const activeActionPlacement =
+    activeActionHighlightId !== null
+      ? (geom.actions.find((p) => p.action.id === activeActionHighlightId) ?? null)
+      : null;
   const activeHighlightedAction =
     activeActionHighlightId !== null
       ? (openActionLookup.get(activeActionHighlightId) ?? null)
       : null;
   const activeCheckHighlightId: GoalCheckId | null =
     hoveredCheckId ??
+    activeActionPlacement?.tiedCheckId ??
     activeHighlightedAction?.checkId ??
     (selectedItemId?.startsWith("check:")
       ? (selectedItemId.slice("check:".length) as GoalCheckId)
@@ -1469,6 +1616,304 @@ function OrbitProjectBody({
     geom.rings.length > 1
       ? Math.abs(geom.rings[1]!.radius - geom.rings[0]!.radius)
       : Number.POSITIVE_INFINITY;
+
+  // Build spring targets matching mockup `obProject` + `obStep` (`SPRING = 14`, hover thickening 1.45x / 0.7x,
+  // action lens 1.14x / 0.90x, thread dot lens 1.9x / 0.72x, and smooth arrival bloom).
+  const springTargets: ProjectSpringTargets = {
+    projectId: project.id,
+    center: geom.center,
+    reducedMotion,
+    shouldAnimateThreads,
+    targetThreadOrbitR: geom.threadRadius,
+    rings: geom.rings.map((ring) => {
+      const isHoveredGoal = level === "project" && activeHoveredRingGoalId === ring.goal.id;
+      const isOtherGoalHovered = level === "project" && activeHoveredRingGoalId !== null && !isHoveredGoal;
+      const hasTiedActionOnActionsTab =
+        level === "project" &&
+        effectiveProjectTab === "actions" &&
+        activeActionPlacement?.tiedGoalId === ring.goal.id;
+      const targetW = isHoveredGoal
+        ? ring.width * 1.45
+        : isOtherGoalHovered
+          ? ring.width * 0.7
+          : hasTiedActionOnActionsTab
+            ? ring.width * 1.32
+            : ring.width;
+      return {
+        goalId: ring.goal.id,
+        segments: ring.goal.segments,
+        targetR: ring.radius,
+        targetW,
+        targetO: 1,
+      };
+    }),
+    actions: geom.actions.map((placement) => {
+      const isFocused = placement.action.id === activeActionHighlightId;
+      const lens =
+        activeActionHighlightId === null ? 1 : isFocused ? 1.14 : 0.9;
+      const dimmedInGoal =
+        level === "goal" &&
+        goal !== null &&
+        placement.action.goalId !== null &&
+        placement.action.goalId !== goal.id;
+      return {
+        actionId: placement.action.id,
+        targetX: placement.screen[0],
+        targetY: placement.screen[1],
+        targetS: placement.size * lens,
+        targetO: dimmedInGoal ? 0.34 : 1,
+      };
+    }),
+    ticks: geom.ticks.map((t) => ({
+      key: `${t.goalId}:${t.check.id}`,
+      goalId: t.goalId,
+      angle: t.angle,
+    })),
+    threads: orbitThreads.map((thread, idx) => {
+      const count = Math.max(1, orbitThreads.length);
+      const basePhase = (206 * Math.PI) / 180 + (idx * 2 * Math.PI) / count;
+      const dotScale =
+        activeThreadHighlightKey === null
+          ? 1
+          : activeThreadHighlightKey === thread.key
+            ? 1.9
+            : 0.72;
+      return {
+        key: thread.key,
+        status: thread.status,
+        basePhase,
+        targetDotR: geom.threadDotRadius * dotScale,
+      };
+    }),
+  };
+
+  // Auto-sleeping critically-damped 60fps spring loop + DOM painter
+  const startSpringLoop = useEffectEvent(() => {
+    if (springRafRef.current !== 0) return;
+    springLastTsRef.current = 0;
+
+    const tick = (now: number) => {
+      const targets = springTargetsRef.current;
+      if (!targets) {
+        springRafRef.current = 0;
+        return;
+      }
+      const prevTs = springLastTsRef.current;
+      const dt = prevTs > 0 ? Math.min(64, Math.max(1, now - prevTs)) : 16;
+      springLastTsRef.current = now;
+      const h = Math.min(0.034, dt / 1000);
+      const fade = 1 - Math.exp(-dt / 130);
+      const s = springStateRef.current;
+
+      if (targets.shouldAnimateThreads) {
+        orbitElapsedRef.current += dt;
+      }
+
+      let moving = targets.shouldAnimateThreads;
+      if (stepScalarSpring(s.discScale, 1, h)) moving = true;
+      if (stepScalarSpring(s.threadOrbitR, targets.targetThreadOrbitR, h)) moving = true;
+
+      for (const ring of targets.rings) {
+        const sr = s.rings.get(ring.goalId);
+        if (!sr) continue;
+        const [nr, nvr, mr] = stepCoord(sr.r, sr.vr, ring.targetR, h);
+        const [nw, nvw, mw] = stepCoord(sr.w, sr.vw, ring.targetW, h);
+        sr.r = nr;
+        sr.vr = nvr;
+        sr.w = nw;
+        sr.vw = nvw;
+        const doVal = ring.targetO - sr.o;
+        if (Math.abs(doVal) > 0.008) {
+          sr.o += doVal * fade;
+          moving = true;
+        } else {
+          sr.o = ring.targetO;
+        }
+        if (mr || mw) moving = true;
+      }
+
+      for (const action of targets.actions) {
+        const sa = s.actions.get(action.actionId);
+        if (!sa) continue;
+        const [nx, nvx, mx] = stepCoord(sa.x, sa.vx, action.targetX, h);
+        const [ny, nvy, my] = stepCoord(sa.y, sa.vy, action.targetY, h);
+        const [ns, nvs, ms] = stepCoord(sa.s, sa.vs, action.targetS, h);
+        sa.x = nx;
+        sa.vx = nvx;
+        sa.y = ny;
+        sa.vy = nvy;
+        sa.s = ns;
+        sa.vs = nvs;
+        const doVal = action.targetO - sa.o;
+        if (Math.abs(doVal) > 0.008) {
+          sa.o += doVal * fade;
+          moving = true;
+        } else {
+          sa.o = action.targetO;
+        }
+        if (mx || my || ms) moving = true;
+      }
+
+      for (const thread of targets.threads) {
+        const sd = s.threadDots.get(thread.key);
+        if (!sd) continue;
+        if (stepScalarSpring(sd, thread.targetDotR, h)) moving = true;
+      }
+
+      applyProjectSpringsToDom(
+        s,
+        targets,
+        orbitElapsedRef.current,
+        discScaleRef.current,
+        ringGroupRefs.current,
+        ringHitRefs.current,
+        tickButtonRefs.current,
+        actionWrapRefs.current,
+        actionButtonRefs.current,
+        dotCircleRefs.current,
+        dotButtonRefs.current,
+      );
+
+      if (moving) {
+        springRafRef.current = window.requestAnimationFrame(tick);
+      } else {
+        springRafRef.current = 0;
+        springLastTsRef.current = 0;
+      }
+    };
+
+    springRafRef.current = window.requestAnimationFrame(tick);
+  });
+
+  // Synchronize spring state before paint so React re-renders never flash or snap geometry
+  useLayoutEffect(() => {
+    if (hideCanvasForSmallPortraitGoal) {
+      if (springRafRef.current !== 0) {
+        window.cancelAnimationFrame(springRafRef.current);
+        springRafRef.current = 0;
+      }
+      return;
+    }
+
+    const s = springStateRef.current;
+    const isFreshProject = s.projectId !== springTargets.projectId;
+    const [cx, cy] = springTargets.center;
+
+    if (isFreshProject) {
+      s.projectId = springTargets.projectId;
+      s.rings.clear();
+      s.actions.clear();
+      s.threadDots.clear();
+      s.discScale = springTargets.reducedMotion ? { v: 1, vel: 0 } : { v: 0.84, vel: 0 };
+      s.threadOrbitR = springTargets.reducedMotion
+        ? { v: springTargets.targetThreadOrbitR, vel: 0 }
+        : { v: springTargets.targetThreadOrbitR * 0.68, vel: 0 };
+    }
+
+    const activeRingIds = new Set(springTargets.rings.map((r) => r.goalId));
+    for (const key of s.rings.keys()) {
+      if (!activeRingIds.has(key)) s.rings.delete(key);
+    }
+    for (const ring of springTargets.rings) {
+      const existing = s.rings.get(ring.goalId);
+      if (!existing || springTargets.reducedMotion) {
+        s.rings.set(
+          ring.goalId,
+          springTargets.reducedMotion
+            ? { r: ring.targetR, vr: 0, w: ring.targetW, vw: 0, o: ring.targetO }
+            : {
+                r: ring.targetR * 0.62,
+                vr: 0,
+                w: ring.targetW * 0.72,
+                vw: 0,
+                o: 0.08,
+              },
+        );
+      }
+    }
+
+    const activeActionIds = new Set(springTargets.actions.map((a) => a.actionId));
+    for (const key of s.actions.keys()) {
+      if (!activeActionIds.has(key)) s.actions.delete(key);
+    }
+    for (const action of springTargets.actions) {
+      const existing = s.actions.get(action.actionId);
+      if (!existing || springTargets.reducedMotion) {
+        s.actions.set(
+          action.actionId,
+          springTargets.reducedMotion
+            ? {
+                x: action.targetX,
+                vx: 0,
+                y: action.targetY,
+                vy: 0,
+                s: action.targetS,
+                vs: 0,
+                o: action.targetO,
+              }
+            : {
+                x: cx + (action.targetX - cx) * 0.45,
+                vx: 0,
+                y: cy + (action.targetY - cy) * 0.45,
+                vy: 0,
+                s: action.targetS * 0.55,
+                vs: 0,
+                o: 0.08,
+              },
+        );
+      }
+    }
+
+    const activeThreadKeys = new Set(springTargets.threads.map((t) => t.key));
+    for (const key of s.threadDots.keys()) {
+      if (!activeThreadKeys.has(key)) s.threadDots.delete(key);
+    }
+    for (const thread of springTargets.threads) {
+      const existing = s.threadDots.get(thread.key);
+      if (!existing || springTargets.reducedMotion) {
+        s.threadDots.set(
+          thread.key,
+          springTargets.reducedMotion
+            ? { v: thread.targetDotR, vel: 0 }
+            : { v: thread.targetDotR * 0.5, vel: 0 },
+        );
+      }
+    }
+
+    if (springTargets.reducedMotion) {
+      s.discScale = { v: 1, vel: 0 };
+      s.threadOrbitR = { v: springTargets.targetThreadOrbitR, vel: 0 };
+    }
+
+    springTargetsRef.current = springTargets;
+
+    applyProjectSpringsToDom(
+      s,
+      springTargets,
+      orbitElapsedRef.current,
+      discScaleRef.current,
+      ringGroupRefs.current,
+      ringHitRefs.current,
+      tickButtonRefs.current,
+      actionWrapRefs.current,
+      actionButtonRefs.current,
+      dotCircleRefs.current,
+      dotButtonRefs.current,
+    );
+
+    if (!springTargets.reducedMotion) {
+      startSpringLoop();
+    }
+  });
+
+  useEffect(() => {
+    return () => {
+      if (springRafRef.current !== 0) {
+        window.cancelAnimationFrame(springRafRef.current);
+        springRafRef.current = 0;
+      }
+    };
+  }, []);
 
   const updateRingHoverTip = (
     goalId: GoalId,
@@ -1536,6 +1981,10 @@ function OrbitProjectBody({
                 return (
                   <g
                     key={ring.goal.id}
+                    ref={(node) => {
+                      if (node) ringGroupRefs.current.set(ring.goal.id, node);
+                      else ringGroupRefs.current.delete(ring.goal.id);
+                    }}
                     className={cn(
                       "ob-dial-group",
                       isMuted && "is-muted",
@@ -1557,6 +2006,7 @@ function OrbitProjectBody({
                         return (
                           <circle
                             key={segKey}
+                            data-orbit-seg=""
                             cx={geom.center[0]}
                             cy={geom.center[1]}
                             r={ring.radius}
@@ -1569,6 +2019,7 @@ function OrbitProjectBody({
                       return (
                         <path
                           key={segKey}
+                          data-orbit-seg=""
                           d={arc.d}
                           fill="none"
                           strokeWidth={ring.width}
@@ -1580,6 +2031,10 @@ function OrbitProjectBody({
 
                     {/* Capped invisible ring hit target so outer rings never steal inner ring clicks */}
                     <circle
+                      ref={(node) => {
+                        if (node) ringHitRefs.current.set(ring.goal.id, node);
+                        else ringHitRefs.current.delete(ring.goal.id);
+                      }}
                       cx={geom.center[0]}
                       cy={geom.center[1]}
                       r={ring.radius}
@@ -1631,10 +2086,10 @@ function OrbitProjectBody({
                     cy={Number(y.toFixed(1))}
                     r={Number(dotRadius.toFixed(1))}
                     fill={threadDotFill(thread)}
-                    className={cn("ob-thread-dot", threadDotToneClass(thread))}
+                    className={cn("ob-thread-dot is-spring", threadDotToneClass(thread))}
                     opacity={
                       activeThreadHighlightKey !== null && !isLit
-                        ? 0.48
+                        ? 0.42
                         : level === "goal"
                           ? 0.65
                           : 0.95
@@ -1658,38 +2113,40 @@ function OrbitProjectBody({
                 } as CSSProperties
               }
             >
-              <button
-                type="button"
-                className={cn("ob-disc", project.isLoose && "is-loose")}
-                aria-label={
-                  level === "goal"
-                    ? `Back to ${project.name}`
-                    : `${project.name} project`
-                }
-                style={
-                  {
-                    width: `${geom.discSize.toFixed(1)}px`,
-                    height: `${geom.discSize.toFixed(1)}px`,
-                    left: `${(-geom.discSize / 2).toFixed(1)}px`,
-                    top: `${(-geom.discSize / 2).toFixed(1)}px`,
-                    fontSize: `${Math.max(14, geom.discSize * 0.33).toFixed(1)}px`,
-                    "--tint": "26%",
-                    ...(level === "goal"
-                      ? {
-                          boxShadow: `inset 0 0 0 1.5px color-mix(in srgb, ${project.vividColor} 48%, transparent)`,
-                        }
-                      : {}),
-                    cursor: level === "goal" ? "pointer" : "default",
-                  } as CSSProperties
-                }
-                onClick={() => {
-                  if (level === "goal" && echoProjectId) {
-                    onBackToProject(echoProjectId);
+              <div ref={discScaleRef} className="pointer-events-none">
+                <button
+                  type="button"
+                  className={cn("ob-disc", project.isLoose && "is-loose", level === "goal" && "is-back")}
+                  aria-label={
+                    level === "goal"
+                      ? `Back to ${project.name}`
+                      : `${project.name} project`
                   }
-                }}
-              >
-                <span>{project.initials}</span>
-              </button>
+                  style={
+                    {
+                      width: `${geom.discSize.toFixed(1)}px`,
+                      height: `${geom.discSize.toFixed(1)}px`,
+                      left: `${(-geom.discSize / 2).toFixed(1)}px`,
+                      top: `${(-geom.discSize / 2).toFixed(1)}px`,
+                      fontSize: `${Math.max(14, geom.discSize * 0.33).toFixed(1)}px`,
+                      "--tint": "26%",
+                      ...(level === "goal"
+                        ? {
+                            boxShadow: `inset 0 0 0 1.5px color-mix(in srgb, ${project.vividColor} 48%, transparent)`,
+                          }
+                        : {}),
+                      cursor: level === "goal" ? "pointer" : "default",
+                    } as CSSProperties
+                  }
+                  onClick={() => {
+                    if (level === "goal" && echoProjectId) {
+                      onBackToProject(echoProjectId);
+                    }
+                  }}
+                >
+                  <span>{project.initials}</span>
+                </button>
+              </div>
 
               {/* Project Name & Status Caption below outer ring */}
               <div
@@ -1781,6 +2238,65 @@ function OrbitProjectBody({
               );
             })}
 
+            {/* Interactive Check Ticks along Goal Rings on the Goals tab (faithful to mockup ob-tick) */}
+            {level === "project" && effectiveProjectTab === "goals"
+              ? geom.ticks.map((tick) => {
+                  const tickKey = `${tick.goalId}:${tick.check.id}`;
+                  const tickSize = Math.max(18, u * 2.4);
+                  const isTickActive = hoveredCheckId === tick.check.id;
+                  const isRingHovered = activeHoveredRingGoalId === tick.goalId;
+                  return (
+                    <button
+                      key={tickKey}
+                      ref={(node) => {
+                        if (node) tickButtonRefs.current.set(tickKey, node);
+                        else tickButtonRefs.current.delete(tickKey);
+                      }}
+                      type="button"
+                      aria-label={`Check: ${tick.check.text}`}
+                      className={cn(
+                        "ob-tick-btn",
+                        isRingHovered && "is-ring-hovered",
+                        isTickActive && "is-active",
+                      )}
+                      style={{
+                        width: `${tickSize.toFixed(1)}px`,
+                        height: `${tickSize.toFixed(1)}px`,
+                        marginLeft: `${(-tickSize / 2).toFixed(1)}px`,
+                        marginTop: `${(-tickSize / 2).toFixed(1)}px`,
+                        transform: `translate3d(${tick.screen[0].toFixed(1)}px, ${tick.screen[1].toFixed(1)}px, 0)`,
+                      }}
+                      onMouseEnter={(event) => {
+                        setHoveredGoalId(tick.goalId);
+                        setHoveredCheckId(tick.check.id);
+                        const host = canvasRef.current;
+                        if (host) {
+                          const rect = host.getBoundingClientRect();
+                          setHoveredTickTip({
+                            goalId: tick.goalId,
+                            check: tick.check,
+                            x: event.clientX - rect.left,
+                            y: event.clientY - rect.top,
+                          });
+                        }
+                      }}
+                      onMouseLeave={() => {
+                        setHoveredGoalId((prev) => (prev === tick.goalId ? null : prev));
+                        setHoveredCheckId((prev) => (prev === tick.check.id ? null : prev));
+                        setHoveredTickTip((prev) =>
+                          prev?.check.id === tick.check.id ? null : prev,
+                        );
+                      }}
+                      onClick={() => {
+                        if (echoProjectId) {
+                          onOpenGoal(echoProjectId, tick.goalId);
+                        }
+                      }}
+                    />
+                  );
+                })
+              : null}
+
             {/* Up to 14 De-overlapped Action Marks around Outer Ring */}
             {geom.actions.map((placement) => {
               const { action, screen, size } = placement;
@@ -1797,6 +2313,7 @@ function OrbitProjectBody({
                 (level === "goal" &&
                   action.checkId !== null &&
                   hoveredCheckId === action.checkId);
+              const isFocused = activeActionHighlightId === action.id;
               const dimmedInGoal =
                 level === "goal" && goal !== null && action.goalId !== null && action.goalId !== goal.id;
 
@@ -1807,16 +2324,17 @@ function OrbitProjectBody({
                 maxAllowedPillW,
                 Math.max(u * 8, pillText.length * u * 0.78 + u * 2.4),
               );
-              const pillGap = size / 2 + u * 1.1;
-              const rightRoom = sideLeft - 16 - (screen[0] + pillGap);
-              const leftRoom = screen[0] - pillGap - 16;
+              const horizPillGap = size / 2 + u * 1.8;
+              const vertPillGap = size / 2 + u * 1.35;
+              const rightRoom = sideLeft - 16 - (screen[0] + horizPillGap);
+              const leftRoom = screen[0] - horizPillGap - 16;
               const prefersRight = screen[0] >= geom.center[0];
 
               let pillStyle: CSSProperties;
               if (prefersRight && rightRoom >= estPillW) {
                 pillStyle = {
                   top: 0,
-                  left: `${pillGap.toFixed(1)}px`,
+                  left: `${horizPillGap.toFixed(1)}px`,
                   transform: "translateY(-50%)",
                   maxWidth: `${Math.min(maxAllowedPillW, rightRoom).toFixed(0)}px`,
                   pointerEvents: "none",
@@ -1824,7 +2342,7 @@ function OrbitProjectBody({
               } else if (!prefersRight && leftRoom >= estPillW) {
                 pillStyle = {
                   top: 0,
-                  right: `${pillGap.toFixed(1)}px`,
+                  right: `${horizPillGap.toFixed(1)}px`,
                   transform: "translateY(-50%)",
                   maxWidth: `${Math.min(maxAllowedPillW, leftRoom).toFixed(0)}px`,
                   pointerEvents: "none",
@@ -1832,7 +2350,7 @@ function OrbitProjectBody({
               } else if (prefersRight && leftRoom >= estPillW) {
                 pillStyle = {
                   top: 0,
-                  right: `${pillGap.toFixed(1)}px`,
+                  right: `${horizPillGap.toFixed(1)}px`,
                   transform: "translateY(-50%)",
                   maxWidth: `${Math.min(maxAllowedPillW, leftRoom).toFixed(0)}px`,
                   pointerEvents: "none",
@@ -1840,14 +2358,14 @@ function OrbitProjectBody({
               } else if (!prefersRight && rightRoom >= estPillW) {
                 pillStyle = {
                   top: 0,
-                  left: `${pillGap.toFixed(1)}px`,
+                  left: `${horizPillGap.toFixed(1)}px`,
                   transform: "translateY(-50%)",
                   maxWidth: `${Math.min(maxAllowedPillW, rightRoom).toFixed(0)}px`,
                   pointerEvents: "none",
                 };
               } else {
                 const placeAbove =
-                  screen[1] >= geom.center[1] && screen[1] - pillGap - u * 3.4 >= 52;
+                  screen[1] >= geom.center[1] && screen[1] - vertPillGap - u * 3.4 >= 52;
                 const clampedAbsLeft = Math.max(
                   16,
                   Math.min(screen[0] - estPillW / 2, Math.max(16, sideLeft - 16 - estPillW)),
@@ -1855,8 +2373,8 @@ function OrbitProjectBody({
                 pillStyle = {
                   left: `${(clampedAbsLeft - screen[0]).toFixed(1)}px`,
                   ...(placeAbove
-                    ? { bottom: `${pillGap.toFixed(1)}px` }
-                    : { top: `${pillGap.toFixed(1)}px` }),
+                    ? { bottom: `${vertPillGap.toFixed(1)}px` }
+                    : { top: `${vertPillGap.toFixed(1)}px` }),
                   maxWidth: `${maxAllowedPillW.toFixed(0)}px`,
                   pointerEvents: "none",
                 };
@@ -1865,26 +2383,34 @@ function OrbitProjectBody({
               return (
                 <div
                   key={action.id}
+                  ref={(node) => {
+                    if (node) actionWrapRefs.current.set(action.id, node);
+                    else actionWrapRefs.current.delete(action.id);
+                  }}
                   style={{
                     position: "absolute",
                     left: 0,
                     top: 0,
                     transform: `translate3d(${screen[0].toFixed(1)}px, ${screen[1].toFixed(1)}px, 0)`,
                     pointerEvents: "none",
-                    zIndex: isSelected || isHovered ? 8 : 5,
+                    zIndex: isFocused || isSelected || isHovered ? 8 : 5,
                     opacity: dimmedInGoal ? 0.34 : 1,
-                    transition: "opacity 0.18s ease",
                   }}
                 >
                   <button
+                    ref={(node) => {
+                      if (node) actionButtonRefs.current.set(action.id, node);
+                      else actionButtonRefs.current.delete(action.id);
+                    }}
                     type="button"
                     data-orbit-action-mark={action.id}
                     aria-label={`${actionKindLabel(action.kind)}: ${action.ask}`}
                     aria-pressed={isSelected}
                     className={cn(
-                      "ob-act-mark",
+                      "ob-act-mark is-spring",
                       `t-${tone}`,
                       isSelected && "is-selected",
+                      isFocused && "is-focused",
                     )}
                     style={
                       {
@@ -1902,23 +2428,7 @@ function OrbitProjectBody({
                       setHoveredActionId((prev) => (prev === action.id ? null : prev))
                     }
                     onClick={() => {
-                      if (isSelected) {
-                        onOpenAction(action.id);
-                        return;
-                      }
-                      if (
-                        level === "goal" &&
-                        goal !== null &&
-                        action.checkId !== null &&
-                        goal.checks.some((c) => c.id === action.checkId)
-                      ) {
-                        onSelectItem(`check:${action.checkId}`);
-                        return;
-                      }
-                      onSelectItem(itemId);
-                      if (level === "project" && effectiveProjectTab !== "actions") {
-                        onTabChange("actions");
-                      }
+                      onOpenAction(action.id);
                     }}
                   >
                     <ActionKindGlyph kind={action.kind} />
@@ -1928,7 +2438,7 @@ function OrbitProjectBody({
                   {!metrics.turn && (isHovered || isSelected) ? (
                     <span
                       aria-hidden="true"
-                      className={cn("ob-tt", isSelected && "is-selected")}
+                      className={cn("ob-tt", (isSelected || isHovered) && "is-selected")}
                       style={pillStyle}
                     >
                       <span className="ob-tt-text">{pillText}</span>
@@ -1938,8 +2448,41 @@ function OrbitProjectBody({
               );
             })}
 
+            {/* Instant Orbit Tooltip when hovering a check tick on Goals tab */}
+            {hoveredTickTip && level === "project" && effectiveProjectTab === "goals" ? (() => {
+              const tipRightBound = metrics.turn ? metrics.W - 16 : Math.max(16, sideLeft - 16);
+              const tipMaxWidth = Math.max(120, Math.min(u * 30, tipRightBound - 16));
+              const estHalfWidth =
+                Math.min(
+                  tipMaxWidth,
+                  Math.max(120, hoveredTickTip.check.text.length * u * 0.8 + u * 2.8),
+                ) / 2;
+              const clampedTipX = Math.max(
+                16 + estHalfWidth,
+                Math.min(hoveredTickTip.x, Math.max(16 + estHalfWidth, tipRightBound - estHalfWidth)),
+              );
+              const tickStatus = hoveredTickTip.check.met
+                ? formatCheckProofLabel(hoveredTickTip.check)
+                : activityLabel(hoveredTickTip.check.activity);
+              return (
+                <div
+                  aria-hidden="true"
+                  className="ob-tip"
+                  style={{
+                    left: `${clampedTipX.toFixed(1)}px`,
+                    top: `${Math.max(54, hoveredTickTip.y - 14).toFixed(1)}px`,
+                    transform: "translate(-50%, -100%)",
+                    maxWidth: `${tipMaxWidth.toFixed(0)}px`,
+                  }}
+                >
+                  <b className="truncate">{hoveredTickTip.check.text}</b>
+                  <small className="truncate">{tickStatus}</small>
+                </div>
+              );
+            })() : null}
+
             {/* Instant Orbit Tooltip when hovering a goal ring on Actions/Threads tab or muted ring */}
-            {activeRingTipGoal && ringHoverTip ? (() => {
+            {!hoveredTickTip && activeRingTipGoal && ringHoverTip ? (() => {
               const tipRightBound = metrics.turn ? metrics.W - 16 : Math.max(16, sideLeft - 16);
               const tipMaxWidth = Math.max(120, Math.min(u * 30, tipRightBound - 16));
               const estHalfWidth =
@@ -1978,8 +2521,16 @@ function OrbitProjectBody({
         </div>
       ) : null}
 
+      {/* Centered Project Briefing Hero — aligned identically to Orbit Home & Cluster (.ob-hd) */}
+      {level === "project" ? (
+        <header className="ob-hd" data-orbit-headline="">
+          <h1>{projectHeadline}</h1>
+        </header>
+      ) : null}
+
       {/* Right Column: Project Tabbed List OR Active Goal Checks Panel */}
       <div
+        data-orbit-project-side=""
         className="flex min-h-0 flex-col"
         style={{
           ...sideColumnStyle,
@@ -2540,84 +3091,54 @@ function OrbitProjectBody({
             </div>
           )
         ) : (
-          /* Project View Right Column: Headline, Dynamic ARIA Tabs + New Goal, Scrollable #obList + #obBar */
+          /* Project View Right Column: Pure Dynamic ARIA Tabs, Scrollable #obList + #obBar */
           <div className="flex min-h-0 flex-1 flex-col">
-            <header
-              className="shrink-0"
-              style={{ paddingBottom: `${Math.round(u * 3.2)}px` }}
-            >
-              <h1
-                className="font-semibold tracking-[-0.024em] text-balance text-foreground"
-                style={{
-                  fontSize: `clamp(1.35rem, ${(u * (metrics.small ? 2.5 : 3)).toFixed(1)}px, 2rem)`,
-                  lineHeight: 1.15,
-                }}
+            {/* Dynamic ARIA Tablist (empty Actions/Threads hidden; pure mockup hairline) */}
+            {visibleTabs.length >= 2 ? (
+              <div
+                className="ob-tabs"
+                role="tablist"
+                aria-label={`${project.name} sections`}
               >
-                {projectHeadline}
-              </h1>
-            </header>
-
-            {/* Dynamic ARIA Tablist (empty Actions/Threads hidden) + Borderless New Goal CTA */}
-            <div className="flex shrink-0 items-end justify-between gap-3 border-b border-border/70">
-              {visibleTabs.length >= 2 ? (
-                <div
-                  className="ob-tabs"
-                  role="tablist"
-                  aria-label={`${project.name} sections`}
-                  style={{ borderBottom: "none" }}
+                {visibleTabs.map((item) => {
+                  const isActive = effectiveProjectTab === item.id;
+                  return (
+                    <button
+                      key={item.id}
+                      ref={(node) => {
+                        tabButtonRefs.current[item.id] = node;
+                      }}
+                      type="button"
+                      role="tab"
+                      id={`orbit-tab-${item.id}`}
+                      aria-selected={isActive}
+                      tabIndex={isActive ? 0 : -1}
+                      className={cn("ob-tab", isActive && "on")}
+                      onClick={() => onTabChange(item.id)}
+                      onKeyDown={(e) => handleTabKeyDown(e, item.id)}
+                    >
+                      <span>{item.label}</span>
+                      {item.count > 0 ? <i>{item.count}</i> : null}
+                    </button>
+                  );
+                })}
+              </div>
+            ) : (
+              <div className="flex shrink-0 items-center gap-2 border-b border-border/70 pb-2.5">
+                <span
+                  id={`orbit-tab-${effectiveProjectTab}`}
+                  className="font-semibold tracking-[-0.012em] text-foreground"
+                  style={{ fontSize: "calc(var(--u, 10px) * 1.75)" }}
                 >
-                  {visibleTabs.map((item) => {
-                    const isActive = effectiveProjectTab === item.id;
-                    return (
-                      <button
-                        key={item.id}
-                        ref={(node) => {
-                          tabButtonRefs.current[item.id] = node;
-                        }}
-                        type="button"
-                        role="tab"
-                        id={`orbit-tab-${item.id}`}
-                        aria-selected={isActive}
-                        tabIndex={isActive ? 0 : -1}
-                        className={cn("ob-tab", isActive && "on")}
-                        onClick={() => onTabChange(item.id)}
-                        onKeyDown={(e) => handleTabKeyDown(e, item.id)}
-                      >
-                        <span>{item.label}</span>
-                        <i>{item.count}</i>
-                      </button>
-                    );
-                  })}
-                </div>
-              ) : (
-                <div className="flex items-center gap-2 pb-2.5">
-                  <span
-                    id={`orbit-tab-${effectiveProjectTab}`}
-                    className="font-semibold tracking-[-0.012em] text-foreground"
-                    style={{ fontSize: "calc(var(--u, 10px) * 1.75)" }}
-                  >
-                    {visibleTabs[0]?.label ?? "Goals"}
+                  {visibleTabs[0]?.label ?? "Goals"}
+                </span>
+                {(visibleTabs[0]?.count ?? 0) > 0 ? (
+                  <span className="rounded-full bg-foreground/10 px-2 py-0.5 text-xs font-semibold text-foreground/80 tabular-nums">
+                    {visibleTabs[0]?.count}
                   </span>
-                  {(visibleTabs[0]?.count ?? 0) > 0 ? (
-                    <span className="rounded-full bg-foreground/10 px-2 py-0.5 text-xs font-semibold text-foreground/80 tabular-nums">
-                      {visibleTabs[0]?.count}
-                    </span>
-                  ) : null}
-                </div>
-              )}
-
-              {echoProjectId ? (
-                <Button
-                  variant="ghost-muted"
-                  size="xs"
-                  className="mb-1.5 shrink-0"
-                  onClick={() => setCreateGoalOpen(true)}
-                >
-                  <PlusIcon className="size-3.5" />
-                  <span>New goal</span>
-                </Button>
-              ) : null}
-            </div>
+                ) : null}
+              </div>
+            )}
 
             {/* Scrollable Tab Panel inside #obList + #obBar */}
             <div
@@ -2626,7 +3147,7 @@ function OrbitProjectBody({
               className="flex min-h-0 flex-1 flex-col"
             >
               {effectiveProjectTab === "actions" ? (
-                project.openActions.length === 0 ? (
+                !hasAnyProjectActions ? (
                   <div className="flex flex-1 items-center justify-center py-8">
                     <Empty>
                       <EmptyHeader>
@@ -2639,75 +3160,307 @@ function OrbitProjectBody({
                   </div>
                 ) : (
                   <OrbitScrollPane u={u} resetKey={`actions:${project.id}`}>
-                    <div className="space-y-1">
-                      {project.openActions.map((item) => {
-                        const tone = item.tone ?? actionKindToTone(item.kind);
-                        const color = resolveToneColor(tone);
-                        const inkColor = resolveToneInk(tone);
-                        const itemId = `action:${item.id}`;
-                        const isLit =
-                          selectedItemId === itemId || hoveredActionId === item.id;
-                        const age = shortAge(item.createdAt);
-                        const linkedGoal = item.goalId ? (goalLookup.get(item.goalId) ?? null) : null;
+                    <div className="space-y-4">
+                      {project.openActions.length > 0 ? (
+                        <div className="space-y-1">
+                          {project.openActions.map((item) => {
+                            const tone = item.tone ?? actionKindToTone(item.kind);
+                            const color = resolveToneColor(tone);
+                            const inkColor = resolveToneInk(tone);
+                            const itemId = `action:${item.id}`;
+                            const isLit =
+                              selectedItemId === itemId || hoveredActionId === item.id;
+                            const age = shortAge(item.createdAt);
+                            const linkedGoal = item.goalId
+                              ? (goalLookup.get(item.goalId) ?? null)
+                              : null;
 
-                        return (
+                            return (
+                              <button
+                                key={item.id}
+                                ref={(node) => {
+                                  if (node) rowRefs.current.set(itemId, node);
+                                  else rowRefs.current.delete(itemId);
+                                }}
+                                type="button"
+                                className={cn("ob-row", isLit && "is-lit")}
+                                style={{
+                                  padding: "calc(var(--u, 10px) * 1) calc(var(--u, 10px) * 1.4)",
+                                }}
+                                onMouseEnter={() => setHoveredActionId(item.id)}
+                                onMouseLeave={() =>
+                                  setHoveredActionId((prev) => (prev === item.id ? null : prev))
+                                }
+                                onClick={() => onOpenAction(item.id)}
+                              >
+                                <span
+                                  aria-hidden="true"
+                                  className="mt-0.5 inline-flex size-6 shrink-0 items-center justify-center rounded-full"
+                                  style={{ background: color, color: orbitToneBadgeInk(tone) }}
+                                >
+                                  <ActionKindGlyph
+                                    kind={item.kind}
+                                    className="size-3.5 stroke-[2.4]"
+                                  />
+                                </span>
+                                <span className="min-w-0 flex-1 space-y-0.5">
+                                  <span className="ob-row-title block truncate">{item.ask}</span>
+                                  <span className="ob-row-sub flex items-center gap-x-1.5 truncate">
+                                    <span className="shrink-0" style={{ color: inkColor }}>
+                                      {actionKindLabel(item.kind)}
+                                    </span>
+                                    {age ? (
+                                      <>
+                                        <span aria-hidden="true" className="shrink-0 opacity-50">
+                                          ·
+                                        </span>
+                                        <span className="shrink-0 tabular-nums">{age}</span>
+                                      </>
+                                    ) : null}
+                                    {linkedGoal ? (
+                                      <>
+                                        <span aria-hidden="true" className="shrink-0 opacity-50">
+                                          ·
+                                        </span>
+                                        <span className="truncate">{linkedGoal.title}</span>
+                                      </>
+                                    ) : null}
+                                  </span>
+                                  {item.summary ? (
+                                    <span className="ob-row-sub block truncate opacity-85">
+                                      {item.summary}
+                                    </span>
+                                  ) : null}
+                                </span>
+                              </button>
+                            );
+                          })}
+                        </div>
+                      ) : (
+                        <p className="px-3 pt-1 text-xs text-muted-foreground">
+                          Nothing waiting on you right now.
+                        </p>
+                      )}
+
+                      {/* Collapsible Snoozed Actions with Wake & Change time */}
+                      {project.snoozedActions.length > 0 ? (
+                        <div className="space-y-1">
                           <button
-                            key={item.id}
-                            ref={(node) => {
-                              if (node) rowRefs.current.set(itemId, node);
-                              else rowRefs.current.delete(itemId);
-                            }}
                             type="button"
-                            className={cn("ob-row", isLit && "is-lit")}
-                            style={{
-                              padding: "calc(var(--u, 10px) * 1) calc(var(--u, 10px) * 1.4)",
-                            }}
-                            onMouseEnter={() => setHoveredActionId(item.id)}
-                            onMouseLeave={() =>
-                              setHoveredActionId((prev) => (prev === item.id ? null : prev))
-                            }
-                            onClick={() => onOpenAction(item.id)}
+                            onClick={() => setSnoozedFoldOpen((v) => !v)}
+                            className="flex w-full cursor-pointer items-center gap-1.5 px-3 py-1 text-left text-xs font-medium text-muted-foreground transition-colors hover:text-foreground"
                           >
-                            <span
-                              aria-hidden="true"
-                              className="mt-0.5 inline-flex size-6 shrink-0 items-center justify-center rounded-full"
-                              style={{ background: color, color: orbitToneBadgeInk(tone) }}
-                            >
-                              <ActionKindGlyph kind={item.kind} className="size-3.5 stroke-[2.4]" />
-                            </span>
-                            <span className="min-w-0 flex-1 space-y-0.5">
-                              <span className="ob-row-title block truncate">{item.ask}</span>
-                              <span className="ob-row-sub flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
-                                <span style={{ color: inkColor }}>{actionKindLabel(item.kind)}</span>
-                                {age ? (
-                                  <>
-                                    <span aria-hidden="true" className="opacity-50">
-                                      ·
-                                    </span>
-                                    <span className="tabular-nums">{age}</span>
-                                  </>
-                                ) : null}
-                                {linkedGoal ? (
-                                  <>
-                                    <span aria-hidden="true" className="opacity-50">
-                                      ·
-                                    </span>
-                                    <span className="truncate">{linkedGoal.title}</span>
-                                  </>
-                                ) : null}
-                                {item.summary ? (
-                                  <>
-                                    <span aria-hidden="true" className="opacity-50">
-                                      ·
-                                    </span>
-                                    <span className="truncate">{item.summary}</span>
-                                  </>
-                                ) : null}
-                              </span>
+                            {snoozedFoldOpen ? (
+                              <ChevronDownIcon className="size-3.5 shrink-0" />
+                            ) : (
+                              <ChevronRightIcon className="size-3.5 shrink-0" />
+                            )}
+                            <span>Snoozed</span>
+                            <span className="tabular-nums opacity-75">
+                              ({project.snoozedActions.length})
                             </span>
                           </button>
-                        );
-                      })}
+
+                          {snoozedFoldOpen ? (
+                            <div className="space-y-1">
+                              {project.snoozedActions.map((item) => {
+                                const linkedGoal = item.goalId
+                                  ? (goalLookup.get(item.goalId) ?? null)
+                                  : null;
+                                const wakePending = isPending(`action:wake:${item.id}`);
+                                const snoozePending = isPending(`action:snooze:${item.id}`);
+                                return (
+                                  <div
+                                    key={item.id}
+                                    className="ob-row group items-center"
+                                    style={{
+                                      padding:
+                                        "calc(var(--u, 10px) * 0.9) calc(var(--u, 10px) * 1.4)",
+                                    }}
+                                  >
+                                    <button
+                                      type="button"
+                                      onClick={() => onOpenAction(item.id)}
+                                      className="flex min-w-0 flex-1 cursor-pointer items-start gap-3 text-left focus-visible:outline-none"
+                                    >
+                                      <span
+                                        aria-hidden="true"
+                                        className="mt-0.5 inline-flex size-6 shrink-0 items-center justify-center rounded-full bg-info/16 text-info-foreground"
+                                      >
+                                        <AlarmClockIcon className="size-3.5" />
+                                      </span>
+                                      <span className="min-w-0 flex-1 space-y-0.5">
+                                        <span className="ob-row-title block truncate">
+                                          {item.ask}
+                                        </span>
+                                        <span className="ob-row-sub flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
+                                          <span className="text-info-foreground tabular-nums">
+                                            Wakes {formatSnoozeWake(item.action.snoozedUntil)}
+                                          </span>
+                                          {linkedGoal ? (
+                                            <>
+                                              <span aria-hidden="true" className="opacity-50">
+                                                ·
+                                              </span>
+                                              <span className="truncate">{linkedGoal.title}</span>
+                                            </>
+                                          ) : null}
+                                        </span>
+                                      </span>
+                                    </button>
+                                    <div className="flex shrink-0 items-center gap-1">
+                                      <SnoozeMenu
+                                        disabled={wakePending || snoozePending}
+                                        dueAt={linkedGoal?.dueAt as typeof item.action.snoozedUntil}
+                                        environmentId={item.environmentId}
+                                        side="bottom"
+                                        align="end"
+                                        showShortcut={false}
+                                        stopTriggerPropagation
+                                        onSelectPreset={(preset: SnoozePreset) =>
+                                          void runGoalMutation(
+                                            `action:snooze:${item.id}`,
+                                            `Snoozed (${preset.label.toLowerCase()})`,
+                                            () =>
+                                              mutate(ECHO_RPC_METHODS.actionsSnooze, {
+                                                actionId: item.id,
+                                                snoozedUntil: preset.snoozedUntil,
+                                              }),
+                                          )
+                                        }
+                                        triggerRender={
+                                          <Button
+                                            variant="ghost-muted"
+                                            size="xs"
+                                            disabled={wakePending || snoozePending}
+                                          >
+                                            Change time
+                                          </Button>
+                                        }
+                                      />
+                                      <Button
+                                        variant="outline"
+                                        size="xs"
+                                        disabled={wakePending || snoozePending}
+                                        onClick={(event) => {
+                                          event.stopPropagation();
+                                          void runGoalMutation(
+                                            `action:wake:${item.id}`,
+                                            "Action woken",
+                                            () =>
+                                              mutate(ECHO_RPC_METHODS.actionsWake, {
+                                                actionId: item.id,
+                                              }),
+                                          );
+                                        }}
+                                      >
+                                        Wake
+                                      </Button>
+                                    </div>
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          ) : null}
+                        </div>
+                      ) : null}
+
+                      {/* Collapsible Recent Decisions (Past Actions Audit) */}
+                      {project.pastActions.length > 0 ? (
+                        <div className="space-y-1">
+                          <button
+                            type="button"
+                            onClick={() => setRecentFoldOpen((v) => !v)}
+                            className="flex w-full cursor-pointer items-center gap-1.5 px-3 py-1 text-left text-xs font-medium text-muted-foreground transition-colors hover:text-foreground"
+                          >
+                            {recentFoldOpen ? (
+                              <ChevronDownIcon className="size-3.5 shrink-0" />
+                            ) : (
+                              <ChevronRightIcon className="size-3.5 shrink-0" />
+                            )}
+                            <span>Recent decisions</span>
+                            <span className="tabular-nums opacity-75">
+                              ({project.pastActions.length})
+                            </span>
+                          </button>
+
+                          {recentFoldOpen ? (
+                            <div className="space-y-1">
+                              {project.pastActions.slice(0, 12).map((item) => {
+                                const isEchoHandled =
+                                  item.action.status === "resolved" &&
+                                  item.action.resolvedBy === "echo";
+                                const isDismissed =
+                                  item.action.status === "dismissed" ||
+                                  item.action.status === "expired";
+                                const picked = item.action.resolution?.optionId
+                                  ? (item.action.options.find(
+                                      (o) => o.id === item.action.resolution?.optionId,
+                                    )?.label ?? null)
+                                  : null;
+                                const detail =
+                                  picked ??
+                                  item.action.resolution?.note ??
+                                  item.action.resolution?.rationale ??
+                                  item.summary;
+                                const resolvedAge = shortAge(
+                                  item.action.resolvedAt ?? item.createdAt,
+                                );
+
+                                return (
+                                  <button
+                                    key={item.id}
+                                    type="button"
+                                    className="ob-row"
+                                    style={{
+                                      padding:
+                                        "calc(var(--u, 10px) * 0.9) calc(var(--u, 10px) * 1.4)",
+                                    }}
+                                    onClick={() => onOpenAction(item.id)}
+                                  >
+                                    <span
+                                      aria-hidden="true"
+                                      className="mt-0.5 inline-flex size-6 shrink-0 items-center justify-center rounded-full bg-muted text-muted-foreground"
+                                    >
+                                      <HistoryIcon className="size-3.5" />
+                                    </span>
+                                    <span className="min-w-0 flex-1 space-y-0.5">
+                                      <span className="ob-row-title block truncate">
+                                        {item.ask}
+                                      </span>
+                                      <span className="ob-row-sub flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
+                                        <span className="font-medium text-foreground/75">
+                                          {isEchoHandled
+                                            ? "By Echo"
+                                            : isDismissed
+                                              ? "Dismissed"
+                                              : "By you"}
+                                        </span>
+                                        {resolvedAge ? (
+                                          <>
+                                            <span aria-hidden="true" className="opacity-50">
+                                              ·
+                                            </span>
+                                            <span className="tabular-nums">{resolvedAge}</span>
+                                          </>
+                                        ) : null}
+                                        {detail ? (
+                                          <>
+                                            <span aria-hidden="true" className="opacity-50">
+                                              ·
+                                            </span>
+                                            <span className="truncate">{detail}</span>
+                                          </>
+                                        ) : null}
+                                      </span>
+                                    </span>
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          ) : null}
+                        </div>
+                      ) : null}
                     </div>
                   </OrbitScrollPane>
                 )
@@ -2741,8 +3494,8 @@ function OrbitProjectBody({
                     onScrollTopChange={handleGoalsListScroll}
                   >
                     <div className="space-y-4">
-                      {/* Open / Paused Goals */}
-                      {openGoals.length > 0 ? (
+                      {/* Open / Paused Goals + Contextual Inline "+ New goal" Row */}
+                      {openGoals.length > 0 || echoProjectId ? (
                         <div className="space-y-1">
                           {openGoals.map((g) => {
                             const itemId = `goal:${g.id}`;
@@ -2858,6 +3611,19 @@ function OrbitProjectBody({
                               </button>
                             );
                           })}
+                          {echoProjectId ? (
+                            <button
+                              type="button"
+                              data-orbit-new-goal=""
+                              className="ob-row ob-row-add"
+                              onClick={() => setCreateGoalOpen(true)}
+                            >
+                              <span aria-hidden="true" className="ob-row-add-ring">
+                                <PlusIcon className="size-3.5" />
+                              </span>
+                              <span>New goal</span>
+                            </button>
+                          ) : null}
                         </div>
                       ) : null}
 

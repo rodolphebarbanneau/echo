@@ -31,6 +31,8 @@ import {
   createLucideIcon,
 } from "lucide-react";
 import {
+  createContext,
+  useContext,
   useEffect,
   useRef,
   useState,
@@ -174,6 +176,25 @@ function normalizeSettingsPathname(pathname: string): string {
 export function isEchoWidgetsSettingsPath(pathname: string): boolean {
   const normalized = normalizeSettingsPathname(pathname);
   return normalized === ECHO_WIDGETS_PATH || normalized.startsWith(`${ECHO_WIDGETS_PATH}/`);
+}
+
+export function isEchoWidgetDetailSettingsPath(pathname: string): boolean {
+  const normalized = normalizeSettingsPathname(pathname);
+  return (
+    normalized.startsWith(`${ECHO_WIDGETS_PATH}/`) &&
+    normalized.length > `${ECHO_WIDGETS_PATH}/`.length
+  );
+}
+
+export interface EchoSettingsModalChromeValue {
+  readonly renderBreadcrumb: () => ReactNode;
+  readonly renderCloseButton: () => ReactNode;
+}
+
+const EchoSettingsModalChromeContext = createContext<EchoSettingsModalChromeValue | null>(null);
+
+export function useEchoSettingsModalChrome(): EchoSettingsModalChromeValue | null {
+  return useContext(EchoSettingsModalChromeContext);
 }
 
 export function isDeviceOnlySettingsPath(pathname: string): boolean {
@@ -863,27 +884,37 @@ function EchoSettingsContentLayout() {
       ? environment?.environmentId
       : JSON.stringify(search);
   const [restoreSignal, setRestoreSignal] = useState(0);
+  const routeOwnsHeader = isEchoWidgetDetailSettingsPath(pathname);
 
   return (
     <AppRouteModal label="Settings">
       <div className="relative flex min-h-0 flex-1">
         <EchoSettingsSidebarNav pathname={navPathname} />
         <div {...contentArea} className="flex min-h-0 min-w-0 flex-1 flex-col">
-          <header className="flex h-12 shrink-0 items-center gap-3 border-b ps-5 pe-2">
-            <EchoSettingsBreadcrumb pathname={pathname} />
-            <div className="ms-auto flex shrink-0 items-center gap-1">
-              {pathname === "/settings/general" ? (
-                <RestoreDeviceDefaultsButton
-                  onRestored={() => setRestoreSignal((value) => value + 1)}
-                />
-              ) : null}
-              <AppRouteModalClose />
-            </div>
-          </header>
+          {!routeOwnsHeader ? (
+            <header className="flex h-12 shrink-0 items-center gap-3 border-b ps-5 pe-2">
+              <EchoSettingsBreadcrumb pathname={pathname} />
+              <div className="ms-auto flex shrink-0 items-center gap-1">
+                {pathname === "/settings/general" ? (
+                  <RestoreDeviceDefaultsButton
+                    onRestored={() => setRestoreSignal((value) => value + 1)}
+                  />
+                ) : null}
+                <AppRouteModalClose />
+              </div>
+            </header>
+          ) : null}
           <div key={`${contentScopeKey}:${restoreSignal}`} className="min-h-0 flex flex-1 flex-col">
-            <SettingsScopeBoundary pathname={pathname}>
-              <Outlet />
-            </SettingsScopeBoundary>
+            <EchoSettingsModalChromeContext
+              value={{
+                renderBreadcrumb: () => <EchoSettingsBreadcrumb pathname={pathname} />,
+                renderCloseButton: () => <AppRouteModalClose />,
+              }}
+            >
+              <SettingsScopeBoundary pathname={pathname}>
+                <Outlet />
+              </SettingsScopeBoundary>
+            </EchoSettingsModalChromeContext>
           </div>
         </div>
       </div>

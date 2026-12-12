@@ -15,6 +15,7 @@ import {
   type OrbitPlacedMember,
   type OrbitPlacedUnit,
   type OrbitProjectActionPlacement,
+  type OrbitProjectCheckTick,
   type OrbitProjectModel,
   type OrbitProjectNodeId,
   type OrbitProjectTab,
@@ -448,11 +449,13 @@ export function computeProjectViewGeometry(
   readonly threadRadius: number;
   readonly threadDotRadius: number;
   readonly actions: ReadonlyArray<OrbitProjectActionPlacement>;
+  readonly ticks: ReadonlyArray<OrbitProjectCheckTick>;
+  readonly maxOuterExtent: number;
   readonly visibleGoalWindowStart: number;
   readonly visibleGoalCount: number;
 } {
   const u = metrics.u;
-  const sel = focusedGoalId ? project.goals.find((g) => g.id === focusedGoalId) ?? null : null;
+  const sel = focusedGoalId ? (project.goals.find((g) => g.id === focusedGoalId) ?? null) : null;
   const ringed =
     sel && sel.status === "achieved"
       ? project.goals.filter((g) => g.status === "achieved")
@@ -469,32 +472,57 @@ export function computeProjectViewGeometry(
   const visibleGoals = ringed.slice(windowStart, windowStart + 8);
   const m = visibleGoals.length;
 
-  // Single consistent ring & disc geometry across actions/goals/threads and Goal View (zero jump).
+  // Faithful mockup `obLayers` + `obProject` tab-aware focal scaling (`mockup/js/orbit.js:726-743`):
+  // - Actions tab: goal rings contract & thin (0.78 / 0.45x) while action marks grow prominent (5.2u)
+  // - Goals tab & Goal View: goal rings bloom & thicken (1.1 / 1.1x) while action marks step back (3.2u / 4.2u)
+  // - Threads tab: goal rings stay quiet (0.78 / 0.45x) while orbiting thread dots grow to 0.95u
   const f = !metrics.turn ? 1 : metrics.small ? 0.54 : 0.78;
-  const r0 = 9.0 * u * f;
-  const dr = m > 1 ? Math.min(3.2 * u * f, (12.8 * u * f) / (m - 1)) : 3.2 * u * f;
-  const wd = Math.max(0.75 * u * f, Math.min(1.25 * u * f, dr * 0.5));
-  const outer = m > 0 ? r0 + (m - 1) * dr + wd / 2 : 6 * u * f;
+  const baseR0 = 9.4 * u;
+  const baseDr = m > 1 ? Math.min(3.6 * u, (13.5 * u) / (m - 1)) : 0;
+  const baseWd = m > 1 ? Math.max(0.9 * u, Math.min(2 * u, baseDr * 0.56)) : 2 * u;
+  const baseOuter = m > 0 ? baseR0 + (m - 1) * baseDr + baseWd / 2 : 6 * u;
 
   const effTab: OrbitProjectTab = sel ? "goals" : tab;
-  const actionSize = 4.2 * u * f;
+  const isGoalFocus = sel !== null || effTab === "goals";
+  const zr = (metrics.turn && (sel !== null || metrics.small) ? 0.78 : isGoalFocus ? 1.1 : 0.78) * f;
+  const outer = baseOuter * zr;
+  const ringWd = baseWd * (isGoalFocus ? 1.1 : 0.45) * f;
+
+  const actionSize = (sel !== null ? 4.2 : effTab === "actions" ? 5.2 : 3.2) * u * f;
   const every = project.openActions;
   const R = Math.max(
-    outer + actionSize / 2 + 4.2 * u * f,
+    outer + actionSize / 2 + 4.8 * u * f,
     (Math.min(14, every.length) * (actionSize * 1.08 + 1.3 * u * f)) / (2 * Math.PI),
   );
   const discSize = 9 * u * f;
-  const threadRadius = outer + 2.2 * u * f;
-  const outerExtent =
-    every.length > 0 ? R + actionSize / 2 : Math.max(outer, threadRadius + 0.85 * u * f);
+  const threadRadius = outer + 2.4 * u * f;
+  const threadDotRadius = (effTab === "threads" ? 0.95 : 0.36) * u * f;
 
+  // Keep center & right-column clearance anchored to the worst-case extent across all tabs
+  // so switching Actions <-> Goals <-> Threads <-> Goal View breathes in-place with zero jump.
+  const goalModeOuter = baseOuter * (metrics.turn && metrics.small ? 0.78 : 1.1) * f;
+  const actionModeOuter = baseOuter * 0.78 * f;
+  const goalModeActionR = Math.max(
+    goalModeOuter + (4.2 * u * f) / 2 + 4.8 * u * f,
+    (Math.min(14, every.length) * (4.2 * u * f * 1.08 + 1.3 * u * f)) / (2 * Math.PI),
+  );
+  const actionModeActionR = Math.max(
+    actionModeOuter + (5.2 * u * f) / 2 + 4.8 * u * f,
+    (Math.min(14, every.length) * (5.2 * u * f * 1.08 + 1.3 * u * f)) / (2 * Math.PI),
+  );
+  const maxOuterExtent =
+    every.length > 0
+      ? Math.max(goalModeActionR + 2.1 * u * f, actionModeActionR + 2.6 * u * f)
+      : Math.max(goalModeOuter, goalModeOuter + 3.4 * u * f);
+
+  const heroClearance = Math.max(108, Math.round(u * 13.5));
   const center: OrbitScreenPoint = metrics.turn
-    ? [metrics.W / 2, 58 + outerExtent + 2.5 * u]
+    ? [metrics.W / 2, heroClearance + maxOuterExtent + 1.8 * u]
     : [
-        Math.max(outerExtent + 4.5 * u, Math.min(metrics.W * 0.22, 32 * u)),
+        Math.max(maxOuterExtent + 5.5 * u, Math.min(metrics.W * 0.25, 38 * u)),
         Math.max(
-          56 + outerExtent + 2 * u,
-          Math.min(metrics.H * 0.47, metrics.H - outerExtent - 15 * u),
+          heroClearance + maxOuterExtent + 2 * u,
+          Math.min(metrics.H * 0.53, metrics.H - maxOuterExtent - 15 * u),
         ),
       ];
 
@@ -502,27 +530,56 @@ export function computeProjectViewGeometry(
     const isSelectedGoal = sel !== null && goal.id === sel.id;
     return {
       goal,
-      radius: r0 + k * dr,
-      width: wd,
+      radius: (baseR0 + k * baseDr) * zr,
+      width: sel !== null && !isSelectedGoal ? ringWd * 0.4 : ringWd,
       opacity: isSelectedGoal ? 1 : sel !== null ? 0.32 : 1,
     };
   });
 
-  // Tie open actions to their unblocked check angle on visible goal rings.
-  const tied = new Map<string, { readonly ringIndex: number; readonly angleDeg: number }>();
+  // Tie open actions to their unblocked check angle on visible goal rings,
+  // and emit interactive check ticks for untied checks on the Goals tab.
+  const tied = new Map<
+    string,
+    {
+      readonly ringIndex: number;
+      readonly goalId: GoalId;
+      readonly checkId: GoalCheckId;
+      readonly angleDeg: number;
+    }
+  >();
+  const ticks: Array<OrbitProjectCheckTick> = [];
   visibleGoals.forEach((goal, k) => {
     const ordered = [...goal.checks].sort((a, b) => SEG_RANK[a.tone] - SEG_RANK[b.tone]);
     const count = ordered.length;
     if (count === 0) return;
+    const ringRadius = (baseR0 + k * baseDr) * zr;
     ordered.forEach((check, slot) => {
+      const midDeg = -90 + (360 * (slot + 0.5)) / count;
       const action = every.find((x) => {
         if (tied.has(x.id)) return false;
         if (x.checkId !== null) return x.checkId === check.id;
         return x.goalId === goal.id && !check.met;
       });
       if (action) {
-        const midDeg = -90 + (360 * (slot + 0.5)) / count;
-        tied.set(action.id, { ringIndex: k, angleDeg: midDeg });
+        tied.set(action.id, {
+          ringIndex: k,
+          goalId: goal.id,
+          checkId: check.id,
+          angleDeg: midDeg,
+        });
+      } else if (sel === null && effTab === "goals") {
+        const angle = degToRad(midDeg);
+        ticks.push({
+          goalId: goal.id,
+          check,
+          ringIndex: k,
+          angle,
+          radius: ringRadius,
+          screen: [
+            center[0] + ringRadius * Math.cos(angle),
+            center[1] + ringRadius * Math.sin(angle),
+          ],
+        });
       }
     });
   });
@@ -566,6 +623,8 @@ export function computeProjectViewGeometry(
       screen: [center[0] + R * Math.cos(angle), center[1] + R * Math.sin(angle)],
       size: actionSize,
       ringIndex: t ? t.ringIndex : null,
+      tiedGoalId: t ? t.goalId : null,
+      tiedCheckId: t ? t.checkId : null,
     };
   });
 
@@ -574,8 +633,10 @@ export function computeProjectViewGeometry(
     discSize,
     rings,
     threadRadius,
-    threadDotRadius: (effTab === "threads" ? 0.85 : 0.36) * u * f,
+    threadDotRadius,
     actions,
+    ticks,
+    maxOuterExtent,
     visibleGoalWindowStart: windowStart,
     visibleGoalCount: visibleGoals.length,
   };

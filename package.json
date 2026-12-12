@@ -1,6 +1,6 @@
 {
   "name": "echo",
-  "version": "0.1.0-alpha.4",
+  "version": "0.1.0-alpha.5",
   "private": true,
   "type": "module",
   "description": "The open-source orchestration layer for coding agents, built on T3 Code.",

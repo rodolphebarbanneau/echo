@@ -61,6 +61,22 @@ describe("echoRoutes", () => {
       goalId: "goal_7",
       pathname: "/echo/projects/proj_1/goals/goal_7",
     });
+    expect(resolveEchoRouteTarget("/echo/orchestrator")).toEqual({
+      kind: "orchestrator",
+      echoProjectId: null,
+      pathname: "/echo/orchestrator",
+    });
+    expect(resolveEchoRouteTarget("/echo/projects/proj_1/orchestrator")).toEqual({
+      kind: "orchestrator",
+      echoProjectId: "proj_1",
+      pathname: "/echo/projects/proj_1/orchestrator",
+    });
+    expect(echoRouteTargetKey(resolveEchoRouteTarget("/echo/orchestrator"))).toBe(
+      "orchestrator:home",
+    );
+    expect(echoRouteTargetKey(resolveEchoRouteTarget("/echo/projects/proj_1/orchestrator"))).toBe(
+      "orchestrator:proj_1",
+    );
   });
 
   it("ignores redirect, modal, auth, and non-Echo routes", () => {
@@ -151,6 +167,10 @@ describe("echoRoutes", () => {
       "/echo/orbit/projects/proj_1/goals/g1",
     );
     expect(orbitPathForDashboardPath("/echo/actions/act_1")).toBe("/echo/orbit/actions/act_1");
+    expect(orbitPathForDashboardPath("/echo/orchestrator")).toBe("/echo/orbit");
+    expect(orbitPathForDashboardPath("/echo/projects/proj_1/orchestrator")).toBe(
+      "/echo/orbit/projects/proj_1",
+    );
 
     const projTarget = resolveEchoRouteTarget("/echo/orbit/projects/proj_1") as EchoOrbitRouteTarget;
     expect(dashboardPathForOrbitTarget(projTarget)).toBe("/echo/projects/proj_1");

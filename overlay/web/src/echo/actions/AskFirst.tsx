@@ -1,13 +1,40 @@
-import { ECHO_RPC_METHODS, type ActionId, type ThreadId } from "@echo/contracts";
-import { CheckIcon, MessageCircleQuestionIcon, PaperclipIcon } from "lucide-react";
+import {
+  ECHO_RPC_METHODS,
+  type Action,
+  type ActionId,
+  type EnvironmentId,
+  type ThreadId,
+} from "@echo/contracts";
+import { useNavigate } from "@tanstack/react-router";
+import {
+  CheckIcon,
+  ExternalLinkIcon,
+  MessageCircleQuestionIcon,
+  PaperclipIcon,
+} from "lucide-react";
 import { useEffect, useRef, useState, type Ref } from "react";
 import { useEcho } from "../EchoProvider";
-import { Button, ChatMarkdown, Spinner, cn, toastManager } from "../t3";
+import {
+  Button,
+  ChatMarkdown,
+  CommandId,
+  Spinner,
+  cn,
+  newThreadId,
+  randomUUID,
+  scopeThreadRef,
+  threadEnvironment,
+  toastManager,
+  useAtomCommand,
+  useRightPanelStore,
+  waitForThreadShell,
+} from "../t3";
 
 export interface SideChatExchange {
   readonly id: string;
   readonly question: string;
   readonly answer: string;
+  readonly createdAt?: string | undefined;
 }
 
 export interface SideChatSession {
@@ -16,8 +43,8 @@ export interface SideChatSession {
   readonly attachedId: string | null;
 }
 
-// Preserves side-chat conversation & thread reference per Action across back/forward navigation
-// and between Overview (Orbit) and Dashboard Action views.
+// Preserves ephemeral UI attachment state & fallback cache per Action across navigation
+// while persisted history lives on `action.askHistory` and `action.sideChatThreadId` in SQLite.
 const sideChatSessions = new Map<ActionId, SideChatSession>();
 
 export const ACTION_SUGGESTED_QUESTIONS: ReadonlyArray<string> = [
@@ -52,10 +79,14 @@ export function getActionSideChatSession(actionId: ActionId): SideChatSession | 
 
 export interface ActionSideChatController {
   readonly history: ReadonlyArray<SideChatExchange>;
+  readonly sideChatThreadId: ThreadId | null;
+  readonly canOpenThreadSideChat: boolean;
+  readonly openingSideChat: boolean;
   readonly pendingQuestion: string | null;
   readonly loading: boolean;
   readonly remainingSuggestions: ReadonlyArray<string>;
   readonly submitQuestion: (raw: string) => Promise<boolean>;
+  readonly openInThreadSideChat: () => Promise<void>;
   readonly isExchangeAttached: (item: SideChatExchange) => boolean;
   readonly toggleAttach: (item: SideChatExchange) => void;
   readonly clearAttached: () => void;
@@ -70,13 +101,19 @@ export function useActionSideChat({
   readonly attachedNote?: string | null | undefined;
   readonly onAttachNote?: ((note: string | null) => void) | undefined;
 }): ActionSideChatController {
-  const { mutate } = useEcho();
+  const { state, mutate } = useEcho();
+  const navigate = useNavigate();
+  const forkSideChat = useAtomCommand(threadEnvironment.forkSideChat, { reportFailure: false });
+
+  const action = actionId ? (state.actions.get(actionId) ?? null) : null;
   const initialSession = actionId ? sideChatSessions.get(actionId) : undefined;
+
   const [pendingQuestion, setPendingQuestion] = useState<string | null>(null);
-  const [history, setHistory] = useState<ReadonlyArray<SideChatExchange>>(
+  const [openingSideChat, setOpeningSideChat] = useState(false);
+  const [localHistory, setLocalHistory] = useState<ReadonlyArray<SideChatExchange>>(
     () => initialSession?.history ?? [],
   );
-  const [sideChatThreadId, setSideChatThreadId] = useState<ThreadId | null>(
+  const [localSideChatThreadId, setLocalSideChatThreadId] = useState<ThreadId | null>(
     () => initialSession?.sideChatThreadId ?? null,
   );
   const [attachedId, setAttachedId] = useState<string | null>(
@@ -84,6 +121,12 @@ export function useActionSideChat({
   );
   const nextExchangeIdRef = useRef(initialSession?.history.length ?? 0);
 
+  const persistedHistory: ReadonlyArray<SideChatExchange> = action?.askHistory ?? [];
+  const history: ReadonlyArray<SideChatExchange> =
+    persistedHistory.length >= localHistory.length ? persistedHistory : localHistory;
+  const sideChatThreadId: ThreadId | null =
+    action?.sideChatThreadId ?? localSideChatThreadId ?? null;
+  const canOpenThreadSideChat = Boolean(action?.environmentId && action?.threadId);
   const loading = pendingQuestion !== null;
 
   const persistSession = (next: SideChatSession) => {
@@ -112,9 +155,10 @@ export function useActionSideChat({
       nextExchangeIdRef.current += 1;
       const exchangeId = `side-chat-${actionId}-${nextExchangeIdRef.current}`;
       const nextThreadId = res.sideChatThreadId ?? sideChatThreadId;
-      setSideChatThreadId(nextThreadId);
-      setHistory((prev) => {
-        const nextHistory = [...prev, { id: exchangeId, question: trimmed, answer: res.answer }];
+      setLocalSideChatThreadId(nextThreadId);
+      setLocalHistory((prev) => {
+        const base = persistedHistory.length > prev.length ? persistedHistory : prev;
+        const nextHistory = [...base, { id: exchangeId, question: trimmed, answer: res.answer }];
         persistSession({
           history: nextHistory,
           sideChatThreadId: nextThreadId,
@@ -132,6 +176,70 @@ export function useActionSideChat({
       return false;
     } finally {
       setPendingQuestion(null);
+    }
+  };
+
+  const openInThreadSideChat = async (): Promise<void> => {
+    if (!action?.environmentId || !action.threadId || openingSideChat) return;
+    const sourceEnvId: EnvironmentId = action.environmentId;
+    const sourceThreadId: ThreadId = action.threadId;
+    const sourceRef = scopeThreadRef(sourceEnvId, sourceThreadId);
+
+    if (sideChatThreadId) {
+      useRightPanelStore.getState().openThread(sourceRef, sideChatThreadId);
+      void navigate({
+        to: "/$environmentId/$threadId",
+        params: { environmentId: sourceEnvId, threadId: sourceThreadId },
+      });
+      return;
+    }
+
+    setOpeningSideChat(true);
+    try {
+      const targetThreadId = newThreadId();
+      const commandId = CommandId.make(randomUUID());
+      const fork = await forkSideChat({
+        environmentId: sourceEnvId,
+        input: {
+          commandId,
+          sourceThreadId,
+          targetThreadId,
+          title: `Action: ${action.ask.slice(0, 48)}`,
+        },
+      });
+      if (fork._tag === "Failure") {
+        toastManager.add({
+          title: "Couldn't open thread side chat",
+          description: "Opening the originating thread instead.",
+          type: "warning",
+        });
+        void navigate({
+          to: "/$environmentId/$threadId",
+          params: { environmentId: sourceEnvId, threadId: sourceThreadId },
+        });
+        return;
+      }
+      const targetRef = scopeThreadRef(sourceEnvId, targetThreadId);
+      await waitForThreadShell(targetRef, 4_000);
+      await mutate<Action>(ECHO_RPC_METHODS.actionsAttachSideChat, {
+        actionId: action.id,
+        sideChatThreadId: targetThreadId,
+      });
+      setLocalSideChatThreadId(targetThreadId);
+      persistSession({ history, sideChatThreadId: targetThreadId, attachedId });
+      useRightPanelStore.getState().openThread(sourceRef, targetThreadId);
+      void navigate({
+        to: "/$environmentId/$threadId",
+        params: { environmentId: sourceEnvId, threadId: sourceThreadId },
+      });
+    } catch (err) {
+      toastManager.add({
+        title: "Couldn't link thread side chat",
+        description: err instanceof Error ? err.message : String(err),
+        type: "error",
+      });
+    } finally {
+      setOpeningSideChat(false);
     }
   };
 
@@ -173,10 +281,14 @@ export function useActionSideChat({
 
   return {
     history,
+    sideChatThreadId,
+    canOpenThreadSideChat,
+    openingSideChat,
     pendingQuestion,
     loading,
     remainingSuggestions,
     submitQuestion,
+    openInThreadSideChat,
     isExchangeAttached,
     toggleAttach,
     clearAttached,
@@ -185,19 +297,22 @@ export function useActionSideChat({
 
 /**
  * Inline "Before you answer" side-chat thread rendered directly below an Action's content.
- * Questions what the thread knows without committing a resolution or overlapping the Orchestrator
- * panel, and lets the user attach (or detach) any reply back into their Action answer composer.
+ * Questions what the thread knows without committing a resolution, persists every Q&A exchange
+ * in SQLite so past Actions preserve full audit context, and links to a real T3 side chat on
+ * the originating worker thread when available.
  */
 export function AskFirst({
   sideChat,
   highlighted = false,
   canAttach = true,
+  readOnly = false,
   scrollMarginBottom,
   sectionRef,
 }: {
   readonly sideChat: ActionSideChatController;
   readonly highlighted?: boolean | undefined;
   readonly canAttach?: boolean | undefined;
+  readonly readOnly?: boolean | undefined;
   readonly scrollMarginBottom?: number | undefined;
   readonly sectionRef?: Ref<HTMLElement | null> | undefined;
 }) {
@@ -214,6 +329,10 @@ export function AskFirst({
     return () => window.cancelAnimationFrame(raf);
   }, [scrollSignal]);
 
+  if (readOnly && sideChat.history.length === 0 && !sideChat.sideChatThreadId) {
+    return null;
+  }
+
   const scrollMarginStyle = scrollMarginBottom
     ? { scrollMarginBottom: `${scrollMarginBottom}px` }
     : undefined;
@@ -222,23 +341,45 @@ export function AskFirst({
     <section
       ref={sectionRef}
       data-action-side-chat=""
-      aria-label="Before you answer"
+      aria-label={readOnly ? "Questions asked before deciding" : "Before you answer"}
       style={scrollMarginStyle}
       className="mt-9 border-t border-border pt-6"
     >
-      <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
-        <h2 className="flex items-center gap-2 text-sm font-semibold text-foreground">
-          <MessageCircleQuestionIcon
-            className={cn(
-              "size-4 shrink-0 transition-colors",
-              highlighted ? "text-primary" : "text-muted-foreground",
+      <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5">
+        <div className="flex flex-wrap items-baseline gap-x-3 gap-y-0.5">
+          <h2 className="flex items-center gap-2 text-sm font-semibold text-foreground">
+            <MessageCircleQuestionIcon
+              className={cn(
+                "size-4 shrink-0 transition-colors",
+                highlighted ? "text-primary" : "text-muted-foreground",
+              )}
+            />
+            <span>{readOnly ? "Questions asked before deciding" : "Before you answer"}</span>
+          </h2>
+          {!readOnly ? (
+            <p className="text-xs text-muted-foreground">
+              Side chat. The thread keeps waiting unless you attach a reply.
+            </p>
+          ) : null}
+        </div>
+
+        {sideChat.canOpenThreadSideChat && (!readOnly || sideChat.sideChatThreadId) ? (
+          <Button
+            variant="ghost-muted"
+            size="xs"
+            disabled={sideChat.openingSideChat}
+            onClick={() => void sideChat.openInThreadSideChat()}
+          >
+            {sideChat.openingSideChat ? (
+              <Spinner size="xs" />
+            ) : (
+              <ExternalLinkIcon className="size-3" />
             )}
-          />
-          <span>Before you answer</span>
-        </h2>
-        <p className="text-xs text-muted-foreground">
-          Side chat. The thread keeps waiting unless you attach a reply.
-        </p>
+            <span>
+              {sideChat.sideChatThreadId ? "Open in thread side-chat" : "Ask in thread side-chat"}
+            </span>
+          </Button>
+        ) : null}
       </div>
 
       {sideChat.history.length > 0 || sideChat.pendingQuestion ? (
@@ -257,7 +398,7 @@ export function AskFirst({
                 {/* Left-aligned inline thread reply */}
                 <div className="max-w-[680px] rounded-xl border border-border bg-card px-3.5 py-2.5 text-sm">
                   <ChatMarkdown text={item.answer} cwd={undefined} />
-                  {canAttach ? (
+                  {canAttach && !readOnly ? (
                     <div className="mt-2 -mb-1 -ml-2 flex flex-wrap items-center gap-1">
                       <Button
                         variant={isAttached ? "secondary" : "ghost-muted"}
@@ -300,7 +441,7 @@ export function AskFirst({
         </div>
       ) : null}
 
-      {sideChat.remainingSuggestions.length > 0 && !sideChat.loading ? (
+      {!readOnly && sideChat.remainingSuggestions.length > 0 && !sideChat.loading ? (
         <div
           className={cn(
             "flex flex-wrap gap-1.5",

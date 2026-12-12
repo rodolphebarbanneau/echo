@@ -41,6 +41,7 @@ import type {
 
 export interface EchoClientState {
   readonly status: "disconnected" | "connecting" | "connected" | "unavailable";
+  readonly hydrated: boolean;
   readonly error: string | null;
   readonly hello: EchoHello | null;
   readonly revision: number;
@@ -78,6 +79,7 @@ export function widgetSnapshotKey(widgetId: string, size: string, configDigest =
 export function emptyEchoState(): EchoClientState {
   return {
     status: "disconnected",
+    hydrated: false,
     error: null,
     hello: null,
     revision: 0,
@@ -112,6 +114,7 @@ export function applySnapshot(
   return {
     ...prev,
     status: "connected",
+    hydrated: true,
     error: null,
     revision: snapshot.revision,
     homeOrchestratorThreadId: snapshot.homeOrchestratorThreadId ?? null,

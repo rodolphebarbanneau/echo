@@ -93,6 +93,14 @@ export const ActionUndo = Schema.Struct({
 });
 export type ActionUndo = typeof ActionUndo.Type;
 
+export const ActionAskExchange = Schema.Struct({
+  id: TrimmedNonEmptyString,
+  question: TrimmedNonEmptyString,
+  answer: Schema.String,
+  createdAt: IsoDateTime,
+});
+export type ActionAskExchange = typeof ActionAskExchange.Type;
+
 export const Action = Schema.Struct({
   id: ActionId,
   echoProjectId: Schema.NullOr(EchoProjectId),
@@ -117,6 +125,8 @@ export const Action = Schema.Struct({
   resolvedBy: Schema.NullOr(ActionResolver),
   resolution: Schema.NullOr(ActionResolution),
   undo: Schema.NullOr(ActionUndo),
+  sideChatThreadId: Schema.optionalKey(Schema.NullOr(ThreadId)),
+  askHistory: Schema.optionalKey(Schema.Array(ActionAskExchange)),
   createdAt: IsoDateTime,
   resolvedAt: Schema.NullOr(IsoDateTime),
 });

@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 import {
+  DEFAULT_SCOPE_PANEL_STATE,
   ORCHESTRATOR_PANEL_DEFAULT_WIDTH,
   ORCHESTRATOR_PANEL_MAX_WIDTH,
   ORCHESTRATOR_PANEL_MIN_WIDTH,
@@ -7,6 +8,7 @@ import {
   ORCHESTRATOR_PANEL_WIDTH_STORAGE_KEY,
   clampOrchestratorWidth,
   getOrchestratorMaxWidth,
+  isFullStageOrchestratorRoute,
   isOrchestratorRouteAllowed,
   isStandaloneOrchestratorRoute,
   readPersistedOrchestratorOpen,
@@ -59,6 +61,7 @@ describe("orchestratorPanelStore", () => {
       widthPx: ORCHESTRATOR_PANEL_DEFAULT_WIDTH,
       draftPrompt: null,
       focusComposerNonce: 0,
+      panelsByScope: {},
     });
   });
 
@@ -70,8 +73,8 @@ describe("orchestratorPanelStore", () => {
     }
   });
 
-  it("defaults open to true on wide desktop (>= 1280px) and false on narrow viewports", () => {
-    expect(readPersistedOrchestratorOpen()).toBe(true);
+  it("defaults open to false and respects persisted localStorage preference", () => {
+    expect(readPersistedOrchestratorOpen()).toBe(false);
 
     vi.stubGlobal("window", {
       localStorage: createMemoryStorage(),
@@ -85,7 +88,7 @@ describe("orchestratorPanelStore", () => {
     });
     expect(readPersistedOrchestratorOpen()).toBe(false);
 
-    // Persisted preference wins over viewport width
+    // Persisted preference wins when explicitly stored
     window.localStorage.setItem(ORCHESTRATOR_PANEL_OPEN_STORAGE_KEY, "true");
     expect(readPersistedOrchestratorOpen()).toBe(true);
     window.localStorage.setItem(ORCHESTRATOR_PANEL_OPEN_STORAGE_KEY, "false");
@@ -94,7 +97,7 @@ describe("orchestratorPanelStore", () => {
 
   it("clamps width dynamically to viewport space up to 1400px and supports resetWidth", () => {
     expect(ORCHESTRATOR_PANEL_MIN_WIDTH).toBe(340);
-    expect(ORCHESTRATOR_PANEL_DEFAULT_WIDTH).toBe(380);
+    expect(ORCHESTRATOR_PANEL_DEFAULT_WIDTH).toBe(420);
     expect(ORCHESTRATOR_PANEL_MAX_WIDTH).toBe(1400);
 
     // At 1440px viewport, max width is 1440 - 360 = 1080px
@@ -106,7 +109,7 @@ describe("orchestratorPanelStore", () => {
     expect(clampOrchestratorWidth(1500)).toBe(1080);
     expect(clampOrchestratorWidth(1500, 2560)).toBe(1400);
     expect(clampOrchestratorWidth(412.6)).toBe(413);
-    expect(clampOrchestratorWidth(Number.NaN)).toBe(380);
+    expect(clampOrchestratorWidth(Number.NaN)).toBe(420);
 
     useOrchestratorPanelStore.getState().setWidthPx(250);
     expect(useOrchestratorPanelStore.getState().widthPx).toBe(340);
@@ -119,8 +122,8 @@ describe("orchestratorPanelStore", () => {
     expect(useOrchestratorPanelStore.getState().widthPx).toBe(1080);
 
     useOrchestratorPanelStore.getState().resetWidth();
-    expect(useOrchestratorPanelStore.getState().widthPx).toBe(380);
-    expect(window.localStorage.getItem(ORCHESTRATOR_PANEL_WIDTH_STORAGE_KEY)).toBe("380");
+    expect(useOrchestratorPanelStore.getState().widthPx).toBe(420);
+    expect(window.localStorage.getItem(ORCHESTRATOR_PANEL_WIDTH_STORAGE_KEY)).toBe("420");
   });
 
   it("toggles open state, prefills prompt, and increments focusComposerNonce", () => {
@@ -135,7 +138,6 @@ describe("orchestratorPanelStore", () => {
     expect(window.localStorage.getItem(ORCHESTRATOR_PANEL_OPEN_STORAGE_KEY)).toBe("false");
 
     store.prefillPrompt("Summarize open Actions");
-    expect(useOrchestratorPanelStore.getState().open).toBe(true);
     expect(useOrchestratorPanelStore.getState().draftPrompt).toBe("Summarize open Actions");
     expect(useOrchestratorPanelStore.getState().focusComposerNonce).toBe(1);
 
@@ -143,7 +145,6 @@ describe("orchestratorPanelStore", () => {
     expect(useOrchestratorPanelStore.getState().draftPrompt).toBeNull();
 
     store.requestFocusComposer();
-    expect(useOrchestratorPanelStore.getState().open).toBe(true);
     expect(useOrchestratorPanelStore.getState().focusComposerNonce).toBe(2);
   });
 
@@ -202,5 +203,55 @@ describe("orchestratorPanelStore", () => {
     expect(isOrchestratorRouteAllowed("/welcome")).toBe(false);
     expect(isOrchestratorRouteAllowed("/usage")).toBe(false);
     expect(isOrchestratorRouteAllowed("/usage/details")).toBe(false);
+
+    expect(isFullStageOrchestratorRoute("/echo/orchestrator")).toBe(true);
+    expect(isFullStageOrchestratorRoute("/echo/orchestrator/")).toBe(true);
+    expect(isFullStageOrchestratorRoute("/echo/projects/proj_1/orchestrator")).toBe(true);
+    expect(isFullStageOrchestratorRoute("/echo")).toBe(false);
+    expect(isFullStageOrchestratorRoute("/echo/orbit")).toBe(false);
+  });
+
+  it("manages scope-keyed right panel surfaces, peer Action detail tabs, and actions filters independently", () => {
+    const store = useOrchestratorPanelStore.getState();
+
+    expect(useOrchestratorPanelStore.getState().panelsByScope.home).toBeUndefined();
+    expect(DEFAULT_SCOPE_PANEL_STATE.open).toBe(false);
+
+    store.openScopePanel("home", {
+      surface: { id: "actions", kind: "actions" },
+      actionsFilter: "by_you",
+    });
+    const homeState = useOrchestratorPanelStore.getState().panelsByScope.home!;
+    expect(homeState.open).toBe(true);
+    expect(homeState.activeSurfaceId).toBe("actions");
+    expect(homeState.actionsFilter).toBe("by_you");
+    expect(homeState.surfaces.map((s) => s.id)).toEqual(["actions"]);
+
+    store.openScopeActionDetail("home", "act_42" as never);
+    const withPeer = useOrchestratorPanelStore.getState().panelsByScope.home!;
+    expect(withPeer.activeSurfaceId).toBe("action:act_42");
+    expect(withPeer.surfaces.map((s) => s.id)).toEqual(["actions", "action:act_42"]);
+
+    store.setScopeMaximized("home", true);
+    expect(useOrchestratorPanelStore.getState().panelsByScope.home!.maximized).toBe(true);
+
+    // Closing the peer Action tab falls back cleanly to Actions tab
+    store.closeScopeSurface("home", "action:act_42");
+    const afterClosePeer = useOrchestratorPanelStore.getState().panelsByScope.home!;
+    expect(afterClosePeer.open).toBe(true);
+    expect(afterClosePeer.activeSurfaceId).toBe("actions");
+    expect(afterClosePeer.surfaces.map((s) => s.id)).toEqual(["actions"]);
+
+    // Closing the last surface closes the panel cleanly
+    store.closeScopeSurface("home", "actions");
+    expect(useOrchestratorPanelStore.getState().panelsByScope.home!.open).toBe(false);
+    expect(useOrchestratorPanelStore.getState().panelsByScope.home!.maximized).toBe(false);
+
+    // Other scopes remain independent — toggling an empty scope opens the surface launcher without auto-adding tabs
+    store.toggleScopePanel("proj_1");
+    expect(useOrchestratorPanelStore.getState().panelsByScope.proj_1?.open).toBe(true);
+    expect(useOrchestratorPanelStore.getState().panelsByScope.proj_1?.surfaces).toEqual([]);
+    expect(useOrchestratorPanelStore.getState().panelsByScope.proj_1?.activeSurfaceId).toBeNull();
+    expect(useOrchestratorPanelStore.getState().panelsByScope.home?.open).toBe(false);
   });
 });

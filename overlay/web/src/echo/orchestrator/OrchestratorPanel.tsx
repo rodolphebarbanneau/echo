@@ -1,4 +1,7 @@
-import { selectOpenActions } from "@echo/client-runtime/state/actions";
+import {
+  selectActionsForThread,
+  selectOpenActions,
+} from "@echo/client-runtime/state/actions";
 import {
   ECHO_RPC_METHODS,
   type EchoProjectId,
@@ -11,23 +14,16 @@ import {
   AlertCircleIcon,
   BrainIcon,
   InboxIcon,
-  OrbitIcon,
-  PanelRightIcon,
   RefreshCwIcon,
 } from "lucide-react";
-import {
-  useEffect,
-  useRef,
-  useState,
-  type KeyboardEvent,
-  type PointerEvent,
-} from "react";
+import { useEffect, useRef, useState } from "react";
 import { useEcho } from "../EchoProvider";
+import { ThreadActionsSurface } from "../actions/ActionsSurface";
+import { EchoMark } from "../components/EchoBrand";
 import { EchoCornerMenu } from "../components/EchoCornerMenu";
 import { EchoGlobalShortcuts } from "../components/EchoGlobalShortcuts";
 import { acquireLockedComposerFocus } from "../components/lockedComposerFocus";
 import { useShownWorkspacePathname } from "../routes/EchoRouteView";
-import { orbitPathForDashboardPath } from "../routes/echoRoutes";
 import {
   extractThreadRouteRef,
   hasRunningWake,
@@ -35,12 +31,9 @@ import {
   resolveHomeOrchestratorThreadId,
 } from "../sidebar/EchoSidebar.logic";
 import {
-  ORCHESTRATOR_PANEL_MIN_WIDTH,
-  clampOrchestratorWidth,
-  getOrchestratorMaxWidth,
+  isFullStageOrchestratorRoute,
   isOrchestratorRouteAllowed,
   isStandaloneOrchestratorRoute,
-  useIsOrchestratorDesktop,
   useOrchestratorPanelStore,
 } from "../stores/orchestratorPanelStore";
 import { useSidebarScopeStore } from "../stores/sidebarScopeStore";
@@ -50,18 +43,11 @@ import {
   ChatView,
   ComposerHandleContext,
   HiddenThreadContext,
-  Kbd,
-  SharedTooltipTrigger,
-  Sheet,
-  SheetDescription,
-  SheetHeader,
-  SheetPopup,
-  SheetTitle,
   Spinner,
-  Toggle,
   cn,
-  isElectron,
   scopeThreadRef,
+  t3Msg,
+  toastManager,
   useComposerDraftStore,
   useQuietThreadShell,
   useRightPanelStore,
@@ -99,12 +85,69 @@ export function EchoSurfaceIcon({ className }: { readonly className?: string | u
   return <BrainIcon className={cn("size-4 shrink-0", className)} />;
 }
 
-/** Tab bar icon for the merged Orchestrator surface in T3's thread right panel (includes live status dot). */
-export function EchoSurfaceTabIcon() {
+/** Icon used by T3's `RightPanelTabs` surface launcher and `+` menu for the thread Actions surface. */
+export function EchoActionsSurfaceIcon({ className }: { readonly className?: string | undefined }) {
+  return <InboxIcon className={cn("size-4 shrink-0", className)} />;
+}
+
+export function echoSurfaceTitle(kind: "echo" | "echo-actions"): string {
+  return kind === "echo-actions" ? "Actions" : "Orchestrator";
+}
+
+export function echoSurfaceAddActions(
+  onAddEcho?: ((kind: "echo" | "echo-actions") => void) | undefined,
+) {
+  if (!onAddEcho) return [];
+  return [
+    {
+      label: t3Msg("Orchestrator"),
+      icon: EchoSurfaceIcon,
+      shortcut: "O",
+      available: true,
+      disabledReason: "",
+      onClick: () => onAddEcho("echo"),
+    },
+    {
+      label: t3Msg("Actions"),
+      icon: EchoActionsSurfaceIcon,
+      shortcut: "A",
+      available: true,
+      disabledReason: "",
+      onClick: () => onAddEcho("echo-actions"),
+    },
+  ] as const;
+}
+
+/** Tab bar icon for Echo surfaces in T3's thread right panel (includes live status dot). */
+export function EchoSurfaceTabIcon({
+  kind = "echo",
+}: {
+  readonly kind?: "echo" | "echo-actions" | undefined;
+}) {
   const { pathname: shownPathname } = useShownWorkspacePathname();
   const { state } = useEcho();
   const t3Threads = useT3ThreadShells();
   const stickyProjectId = useSidebarScopeStore((s) => s.activeProjectId);
+
+  if (kind === "echo-actions") {
+    const threadRef = parseServerThreadRefFromPath(shownPathname);
+    const hasThreadOpenActions = threadRef
+      ? selectActionsForThread(state, threadRef.environmentId, threadRef.threadId).some(
+          (a) => a.status === "open",
+        )
+      : false;
+    return (
+      <>
+        <InboxIcon className="size-3 shrink-0" />
+        {hasThreadOpenActions ? (
+          <span
+            className="absolute -top-0.5 -right-0.5 size-1.5 rounded-full bg-warning"
+            aria-hidden
+          />
+        ) : null}
+      </>
+    );
+  }
 
   const activeProjectId = resolveEffectiveEchoProjectId(
     shownPathname,
@@ -132,22 +175,32 @@ export function EchoSurfaceTabIcon() {
 }
 
 /**
- * Shared live Orchestrator conversation body used inside Echo's standalone right column
- * (on `/echo/*` routes), inside T3 Code's native thread right panel (`EchoOrchestratorSurface`),
- * and inside Orbit's rising conversation sheet (`OrbitComposer`).
+ * Shared live Orchestrator conversation body used inside the full-stage `OrchestratorView`,
+ * inside T3 Code's native thread right panel (`EchoOrchestratorSurface`),
+ * and inside Orbit's unboxed Open-Canvas conversation (`OrbitComposer`).
  */
 export function EchoOrchestratorBody({
   hostRef = null,
   background = false,
   overrideProjectId,
+  overrideThreadId,
+  wideLayout = false,
+  borderlessOrbit = false,
   hideWaitingPill = false,
+  hideStatusStrip = false,
   onNavigateToAction,
+  onWaitingPillClick,
 }: {
   readonly hostRef?: ScopedThreadRef | null;
   readonly background?: boolean;
   readonly overrideProjectId?: EchoProjectId | null | undefined;
+  readonly overrideThreadId?: ThreadId | null | undefined;
+  readonly wideLayout?: boolean | undefined;
+  readonly borderlessOrbit?: boolean | undefined;
   readonly hideWaitingPill?: boolean | undefined;
+  readonly hideStatusStrip?: boolean | undefined;
   readonly onNavigateToAction?: (() => void) | undefined;
+  readonly onWaitingPillClick?: (() => void) | undefined;
 }) {
   const { pathname: shownPathname } = useShownWorkspacePathname();
   const navigate = useNavigate();
@@ -165,6 +218,7 @@ export function EchoOrchestratorBody({
   const [ensureErrorByScope, setEnsureErrorByScope] = useState<Readonly<Record<string, string>>>(
     {},
   );
+  const [sendingStarter, setSendingStarter] = useState<string | null>(null);
 
   const containerRef = useRef<HTMLDivElement>(null);
   const releaseLockedFocusRef = useRef<(() => void) | null>(null);
@@ -221,10 +275,11 @@ export function EchoOrchestratorBody({
 
   const ensuredThread = ensuredThreadsByScope[scopeKey] ?? null;
   const effectiveEnvironmentId: EnvironmentId | null =
-    syncedThreadId && masterEnv
+    (overrideThreadId ?? syncedThreadId) && masterEnv
       ? masterEnv.environmentId
       : (ensuredThread?.environmentId ?? masterEnv?.environmentId ?? activeMasterEnvironmentId);
-  const effectiveThreadId: ThreadId | null = syncedThreadId ?? ensuredThread?.threadId ?? null;
+  const effectiveThreadId: ThreadId | null =
+    overrideThreadId ?? syncedThreadId ?? ensuredThread?.threadId ?? null;
   const liveThreadRef =
     effectiveEnvironmentId !== null && effectiveThreadId !== null
       ? scopeThreadRef(effectiveEnvironmentId, effectiveThreadId)
@@ -272,11 +327,13 @@ export function EchoOrchestratorBody({
 
   // Auto-ensure the real Master orchestrator thread whenever mounted and connected.
   useEffect(() => {
+    if (overrideThreadId) return;
     if (status !== "connected" || !projectReady) return;
     if (liveThreadRef !== null) return;
     if (ensureError !== null) return;
     ensureThreadForScope(scopeKey, activeProjectId);
   }, [
+    overrideThreadId,
     status,
     projectReady,
     liveThreadRef,
@@ -321,13 +378,38 @@ export function EchoOrchestratorBody({
     threadShell.latestUserMessageAt === null &&
     !scopeWakeRunning;
 
-  const handlePickStarter = (prompt: string) => {
-    if (!liveThreadRef) return;
-    useComposerDraftStore.getState().setPrompt(liveThreadRef, prompt);
-    window.requestAnimationFrame(() => {
-      const editable = containerRef.current?.querySelector<HTMLElement>('[contenteditable="true"]');
-      editable?.focus();
-    });
+  const handlePickStarter = async (prompt: string) => {
+    if (sendingStarter !== null) return;
+    setSendingStarter(prompt);
+    if (liveThreadRef) {
+      useComposerDraftStore.getState().setPrompt(liveThreadRef, "");
+    }
+    try {
+      await mutate<{
+        readonly environmentId: EnvironmentId;
+        readonly threadId: ThreadId;
+        readonly runId: string | null;
+      }>(ECHO_RPC_METHODS.orchestratorSend, {
+        echoProjectId: activeProjectId,
+        message: prompt,
+      });
+    } catch (err) {
+      toastManager.add({
+        title: "Could not send prompt",
+        description: err instanceof Error ? err.message : String(err),
+        type: "error",
+      });
+      if (liveThreadRef) {
+        useComposerDraftStore.getState().setPrompt(liveThreadRef, prompt);
+        window.requestAnimationFrame(() => {
+          const editable =
+            containerRef.current?.querySelector<HTMLElement>('[contenteditable="true"]');
+          editable?.focus();
+        });
+      }
+    } finally {
+      setSendingStarter(null);
+    }
   };
 
   const starterPrompts = project ? PROJECT_STARTER_PROMPTS : HOME_STARTER_PROMPTS;
@@ -356,10 +438,18 @@ export function EchoOrchestratorBody({
           releaseLockedFocusRefHandle(releaseLockedFocusRef);
         }
       }}
-      className="flex min-h-0 flex-1 flex-col overflow-hidden bg-background text-foreground"
+      className={cn(
+        "flex min-h-0 flex-1 flex-col overflow-hidden text-foreground",
+        borderlessOrbit ? "bg-transparent" : "bg-background",
+      )}
     >
-      {scopeWakeRunning || (!hideWaitingPill && firstOpenAction) ? (
-        <div className="flex shrink-0 flex-wrap items-center gap-1.5 px-3 pb-2.5 text-2xs text-muted-foreground">
+      {!hideStatusStrip && (scopeWakeRunning || (!hideWaitingPill && firstOpenAction)) ? (
+        <div
+          className={cn(
+            "flex shrink-0 flex-wrap items-center gap-1.5 pb-2.5 text-2xs text-muted-foreground",
+            wideLayout ? "mx-auto w-full max-w-[780px] px-5 pt-1" : "px-3",
+          )}
+        >
           {scopeWakeRunning ? (
             <span className="inline-flex items-center gap-1 rounded-md bg-info/14 px-2 py-0.5 font-medium text-info-foreground">
               <Spinner size="xs" />
@@ -369,6 +459,10 @@ export function EchoOrchestratorBody({
             <button
               type="button"
               onClick={() => {
+                if (onWaitingPillClick) {
+                  onWaitingPillClick();
+                  return;
+                }
                 onNavigateToAction?.();
                 void navigate({
                   to: "/echo/actions/$actionId",
@@ -395,8 +489,15 @@ export function EchoOrchestratorBody({
             <div
               data-side-chat-pane={effectiveThreadId}
               data-echo-orchestrator-chat=""
+              data-echo-orchestrator-empty={isThreadEmpty ? "true" : undefined}
               data-echo-locked-composer=""
-              className="flex min-h-0 flex-1 flex-col overflow-hidden [&_.chat-composer-lane]:!px-3 [&_.messages-timeline-scroll]:!px-3 [&_[data-resting-block=mode]]:!hidden [&_[data-resting-controls-overflow]]:!hidden"
+              className={cn(
+                "flex min-h-0 flex-1 flex-col overflow-hidden [&_[data-resting-block=mode]]:!hidden [&_[data-resting-controls-overflow]]:!hidden",
+                !wideLayout &&
+                  !borderlessOrbit &&
+                  "[&_.chat-composer-lane]:!px-3 [&_.messages-timeline-scroll]:!px-3",
+                borderlessOrbit && "ob-chat-canvas mx-auto w-full max-w-[740px]",
+              )}
             >
               <BackgroundThreadContext value>
                 <HiddenThreadContext value={background}>
@@ -418,42 +519,78 @@ export function EchoOrchestratorBody({
             </div>
 
             {isThreadEmpty ? (
-              <>
-                <div
-                  aria-hidden="true"
-                  className="pointer-events-none absolute inset-0 z-[9] bg-background"
-                />
-                <div className="scrollbar-gutter-both pointer-events-none absolute inset-x-0 top-0 bottom-36 z-10 flex flex-col items-center overflow-y-auto px-5 py-6 text-center">
-                  <div className="pointer-events-auto my-auto flex max-w-full flex-col items-center">
-                    <div className="inline-flex size-10 items-center justify-center rounded-xl border border-border bg-card text-muted-foreground">
-                      <BrainIcon className={cn("size-5", scopeWakeRunning && "text-info")} />
-                    </div>
-                    <h2 className="mt-4 text-sm font-semibold tracking-[-0.01em] text-foreground">
-                      {project ? `${project.name} orchestrator` : "Orchestrator"}
-                    </h2>
-                    <p className="mt-1.5 max-w-[32ch] text-xs leading-relaxed text-pretty text-muted-foreground">
-                      {project
-                        ? `Monitors ${project.name}'s goals, threads, and Actions, or tell it what to work on next.`
-                        : "Monitors your projects, tracks goals, and brings you only the Actions that need your call."}
-                    </p>
+              <div
+                data-echo-orchestrator-empty-hero=""
+                className={cn(
+                  "scrollbar-gutter-both pointer-events-none absolute inset-x-0 top-0 z-10 flex flex-col items-center overflow-y-auto px-6 py-8 text-center",
+                  wideLayout || borderlessOrbit ? "bottom-40" : "bottom-36",
+                )}
+              >
+                <div className="pointer-events-auto my-auto flex w-full max-w-[620px] flex-col items-center">
+                  <div
+                    className={cn(
+                      "inline-flex items-center justify-center rounded-full bg-foreground/[0.04] ring-1 ring-border/50",
+                      wideLayout || borderlessOrbit ? "size-12" : "size-10",
+                    )}
+                  >
+                    <EchoMark
+                      size={wideLayout || borderlessOrbit ? 26 : 20}
+                      working={scopeWakeRunning}
+                    />
+                  </div>
+                  <h2
+                    className={cn(
+                      "font-semibold text-foreground",
+                      wideLayout || borderlessOrbit
+                        ? "mt-4 text-lg tracking-[-0.02em]"
+                        : "mt-3.5 text-sm tracking-[-0.01em]",
+                    )}
+                  >
+                    {project ? `${project.name} orchestrator` : "Orchestrator"}
+                  </h2>
+                  <p
+                    className={cn(
+                      "leading-relaxed text-pretty text-muted-foreground",
+                      wideLayout || borderlessOrbit
+                        ? "mt-1.5 max-w-[40ch] text-sm"
+                        : "mt-1.5 max-w-[30ch] text-xs",
+                    )}
+                  >
+                    {project
+                      ? `Monitors ${project.name}'s goals, threads, and Actions, or tell it what to work on next.`
+                      : "Monitors your projects, tracks goals, and brings you only the Actions that need your call."}
+                  </p>
 
-                    <div className="mt-5 flex flex-wrap justify-center gap-1.5">
-                      {starterPrompts.map((prompt) => (
-                        <Button
+                  <div
+                    className={cn(
+                      "flex flex-wrap justify-center",
+                      wideLayout || borderlessOrbit ? "mt-6 gap-2" : "mt-4 gap-1.5",
+                    )}
+                  >
+                    {starterPrompts.map((prompt) => {
+                      const isSendingThis = sendingStarter === prompt;
+                      return (
+                        <button
                           key={prompt}
                           type="button"
-                          variant="outline"
-                          size="xs-pill"
-                          className="h-auto max-w-full whitespace-normal px-2.5 py-1 text-center text-muted-foreground hover:text-foreground sm:h-auto"
-                          onClick={() => handlePickStarter(prompt)}
+                          data-echo-starter-prompt=""
+                          disabled={sendingStarter !== null}
+                          onClick={() => void handlePickStarter(prompt)}
+                          className={cn(
+                            "inline-flex cursor-pointer items-center gap-1.5 rounded-full border border-border/75 bg-card/55 text-center text-muted-foreground transition-colors hover:border-border hover:bg-accent/70 hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none disabled:pointer-events-none disabled:opacity-60",
+                            wideLayout || borderlessOrbit
+                              ? "px-3.5 py-1.5 text-xs"
+                              : "px-2.5 py-1 text-2xs",
+                          )}
                         >
-                          {prompt}
-                        </Button>
-                      ))}
-                    </div>
+                          {isSendingThis ? <Spinner size="xs" /> : null}
+                          <span>{prompt}</span>
+                        </button>
+                      );
+                    })}
                   </div>
                 </div>
-              </>
+              </div>
             ) : null}
           </>
         ) : status === "unavailable" || ensureError !== null ? (
@@ -488,7 +625,7 @@ export function EchoOrchestratorBody({
           </div>
         ) : (
           <div className="flex flex-1 flex-col items-center justify-center gap-3 px-5 py-6 text-center">
-            <BrainIcon className="size-6 text-muted-foreground" />
+            <EchoMark size={24} working />
             <div className="inline-flex items-center gap-2 text-xs text-muted-foreground">
               <Spinner size="xs" />
               <span>Preparing orchestrator…</span>
@@ -501,9 +638,10 @@ export function EchoOrchestratorBody({
 }
 
 /**
- * Native `Echo` surface mounted inside T3 Code's thread right panel (`RightPanelSurfaceContent`).
- * Eliminates the duplicate second right panel on thread routes by merging Echo cleanly alongside
- * Browser, Terminal, Files, Diff, Pull request, Linked items, Device, and Side chat.
+ * Native `Orchestrator` surface mounted inside T3 Code's worker thread right panel.
+ * Matches T3 Code's `SideThreadPane` subagent surface: the right-panel tab bar already names
+ * the surface (with live status dot) and owns maximize/close controls, so the body flows
+ * directly into the live conversation with zero extra stacked sub-headers.
  */
 export function EchoOrchestratorSurface({
   threadRef,
@@ -515,16 +653,32 @@ export function EchoOrchestratorSurface({
       data-echo-thread-surface=""
       className="flex h-full min-h-0 flex-1 flex-col overflow-hidden bg-background"
     >
-      <EchoOrchestratorBody hostRef={threadRef} />
+      <EchoOrchestratorBody hostRef={threadRef} hideStatusStrip />
     </div>
   );
 }
 
+/** Dispatches native Echo right-panel surfaces (`echo` & `echo-actions`) on worker threads. */
+export function EchoThreadSurface({
+  kind,
+  threadRef,
+}: {
+  readonly kind: "echo" | "echo-actions";
+  readonly threadRef: ScopedThreadRef;
+}) {
+  if (kind === "echo-actions") {
+    return <ThreadActionsSurface threadRef={threadRef} />;
+  }
+  return <EchoOrchestratorSurface threadRef={threadRef} />;
+}
+
 /**
- * Collapsible right-hand Orchestrator rail on Echo pages (`/echo/*`).
- * On thread routes (`/:env/:threadId`, `/draft/:draftId`), Echo merges natively into T3 Code's
- * thread right panel as the `Echo` surface tab — here we only keep `<EchoGlobalShortcuts />` and
- * the single far top-right `<EchoCornerMenu />` with zero duplicate right panel or toggle button.
+ * Shell companion mounted inside `AppSidebarLayout`.
+ * Standard `/echo/*` routes now use a clean 2-column layout (Boards show a floating bottom
+ * Orchestrator composer and conversations open full-stage at `/echo/orchestrator`), so no
+ * permanent docked right-hand rail is rendered here.
+ * Keeps `<EchoGlobalShortcuts />`, thread-route corner chrome alignment, and automatic prompt
+ * handoff to the worker thread's `Orchestrator` surface or full-stage Orchestrator route.
  */
 export function OrchestratorPanel() {
   const navigate = useNavigate();
@@ -533,44 +687,21 @@ export function OrchestratorPanel() {
   const t3Threads = useT3ThreadShells();
 
   const stickyProjectId = useSidebarScopeStore((s) => s.activeProjectId);
-  const open = useOrchestratorPanelStore((s) => s.open);
-  const mobileOpen = useOrchestratorPanelStore((s) => s.mobileOpen);
-  const widthPx = useOrchestratorPanelStore((s) => s.widthPx);
   const draftPrompt = useOrchestratorPanelStore((s) => s.draftPrompt);
-  const setOpen = useOrchestratorPanelStore((s) => s.setOpen);
-  const setMobileOpen = useOrchestratorPanelStore((s) => s.setMobileOpen);
-  const setWidthPx = useOrchestratorPanelStore((s) => s.setWidthPx);
-  const resetWidth = useOrchestratorPanelStore((s) => s.resetWidth);
-
-  const isDesktop = useIsOrchestratorDesktop();
-  const [dragging, setDragging] = useState(false);
-  const [viewportWidth, setViewportWidth] = useState<number>(() =>
-    typeof window !== "undefined" && typeof window.innerWidth === "number"
-      ? window.innerWidth
-      : 1440,
-  );
-  const dragOriginRef = useRef<{ readonly startX: number; readonly startWidth: number } | null>(
-    null,
-  );
 
   const routeAllowed = isOrchestratorRouteAllowed(shownPathname);
   const standaloneRoute = isStandaloneOrchestratorRoute(shownPathname);
+  const fullStageOrchestrator = isFullStageOrchestratorRoute(shownPathname);
   const isOrbitRoute =
     shownPathname === "/echo/orbit" || shownPathname.startsWith("/echo/orbit/");
-  const activeOpen = isDesktop ? open : !modalOpen && mobileOpen;
-  const visible = activeOpen && routeAllowed && standaloneRoute;
   const showMergedCornerAnchor = routeAllowed && !standaloneRoute && !isOrbitRoute;
 
-  const maxWidthPx = getOrchestratorMaxWidth(viewportWidth);
-  const effectiveWidthPx = clampOrchestratorWidth(widthPx, viewportWidth);
-
-  useEffect(() => {
-    const onResize = () => {
-      setViewportWidth(window.innerWidth);
-    };
-    window.addEventListener("resize", onResize);
-    return () => window.removeEventListener("resize", onResize);
-  }, []);
+  const activeProjectId = resolveEffectiveEchoProjectId(
+    shownPathname,
+    stickyProjectId,
+    state,
+    t3Threads,
+  );
 
   // Keep T3's fixed ChatView titlebar controls anchored cleanly to the left of the single
   // far top-right Echo corner menu on thread routes (zero collision, zero duplicate toggle).
@@ -579,7 +710,7 @@ export function OrchestratorPanel() {
     if (showMergedCornerAnchor) {
       root.style.setProperty(
         "--workspace-controls-right",
-        "calc(max(var(--workspace-gutter-end), var(--workspace-native-controls-inset)) + 2rem - 1px)",
+        "calc(max(var(--echo-chrome-edge-end), var(--workspace-native-controls-inset)) + 2.5rem - 1px)",
       );
     } else {
       root.style.removeProperty("--workspace-controls-right");
@@ -589,8 +720,8 @@ export function OrchestratorPanel() {
     };
   }, [showMergedCornerAnchor]);
 
-  // If a prompt is prefilled for Echo while viewing a server thread, open the merged `Echo`
-  // surface tab directly inside that thread's right panel instead of spawning a second rail.
+  // If a prompt is prefilled for Echo while viewing a worker thread, open the merged `Orchestrator`
+  // surface tab directly inside that thread's right panel.
   useEffect(() => {
     if (modalOpen || !showMergedCornerAnchor || !draftPrompt) return;
     const threadRef = parseServerThreadRefFromPath(shownPathname);
@@ -598,214 +729,42 @@ export function OrchestratorPanel() {
     useRightPanelStore.getState().open(threadRef, "echo");
   }, [modalOpen, showMergedCornerAnchor, draftPrompt, shownPathname]);
 
-  const activeProjectId = resolveEffectiveEchoProjectId(
-    shownPathname,
-    stickyProjectId,
-    state,
-    t3Threads,
-  );
-  const project = activeProjectId ? (state.projects.get(activeProjectId) ?? null) : null;
-
-  const handleResizePointerDown = (event: PointerEvent<HTMLDivElement>) => {
-    if (event.button !== 0) return;
-    event.preventDefault();
-    event.currentTarget.setPointerCapture(event.pointerId);
-    dragOriginRef.current = { startX: event.clientX, startWidth: effectiveWidthPx };
-    setDragging(true);
-  };
-
-  const handleResizePointerMove = (event: PointerEvent<HTMLDivElement>) => {
-    const origin = dragOriginRef.current;
-    if (!origin) return;
-    const delta = origin.startX - event.clientX;
-    setWidthPx(origin.startWidth + delta);
-  };
-
-  const stopResize = (event: PointerEvent<HTMLDivElement>) => {
-    if (!dragOriginRef.current) return;
-    dragOriginRef.current = null;
-    setDragging(false);
-    if (event.currentTarget.hasPointerCapture(event.pointerId)) {
-      event.currentTarget.releasePointerCapture(event.pointerId);
+  // If a prompt is prefilled on a standard Echo page (Board / Goal / Action), navigate to the
+  // full-stage Orchestrator view so `EchoOrchestratorBody` receives the prefilled draft.
+  useEffect(() => {
+    if (modalOpen || !draftPrompt || !standaloneRoute || fullStageOrchestrator || isOrbitRoute) {
+      return;
     }
-  };
-
-  const handleResizeKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
-    if (event.key === "ArrowLeft") {
-      event.preventDefault();
-      setWidthPx(effectiveWidthPx + 24);
-    } else if (event.key === "ArrowRight") {
-      event.preventDefault();
-      setWidthPx(effectiveWidthPx - 24);
-    } else if (event.key === "Home" || event.key === "0") {
-      event.preventDefault();
-      resetWidth();
+    if (activeProjectId) {
+      void navigate({
+        to: "/echo/projects/$projectId/orchestrator",
+        params: { projectId: activeProjectId },
+      });
+    } else {
+      void navigate({ to: "/echo/orchestrator" });
     }
-  };
-
-  const mergedCornerAnchor = showMergedCornerAnchor ? (
-    <div
-      data-echo-thread-corner-anchor=""
-      inert={modalOpen}
-      className="fixed top-[var(--workspace-controls-top)] right-(--workspace-gutter-end) wco:right-(--workspace-native-controls-inset) z-40 flex h-[var(--workspace-topbar-height)] items-center [-webkit-app-region:no-drag]"
-    >
-      <EchoCornerMenu />
-    </div>
-  ) : null;
-
-  if (!visible) {
-    return (
-      <>
-        <EchoGlobalShortcuts />
-        {mergedCornerAnchor}
-      </>
-    );
-  }
-
-  const standaloneInner = (
-    <div className="flex h-full min-h-0 flex-1 flex-col bg-background text-foreground">
-      {/* Borderless Topbar matching Board & Thread WorkspacePageHeader surface, height, and gutter */}
-      <header
-        className={cn(
-          "flex h-[var(--workspace-topbar-height)]! min-h-[var(--workspace-topbar-height)]! max-h-[var(--workspace-topbar-height)]! shrink-0 items-center justify-between gap-2 bg-background pl-3 pr-(--workspace-gutter-end)",
-          isElectron && isDesktop && "drag-region",
-          isDesktop && "wco:pr-(--workspace-native-controls-inset)",
-        )}
-      >
-        <div className="flex min-w-0 items-center gap-2 [-webkit-app-region:no-drag]">
-          <BrainIcon className="size-4 shrink-0 text-muted-foreground" />
-          <span className="truncate text-sm font-medium text-foreground">Orchestrator</span>
-        </div>
-
-        <div className="flex shrink-0 items-center gap-1 [-webkit-app-region:no-drag]">
-          {isDesktop ? (
-            <SharedTooltipTrigger
-              render={
-                <Button
-                  variant="ghost-muted"
-                  size="icon-sm"
-                  data-echo-overview-trigger=""
-                  aria-label="Overview"
-                  className="shrink-0 [-webkit-app-region:no-drag]"
-                  onClick={() => {
-                    const dest = orbitPathForDashboardPath(shownPathname);
-                    void navigate({ to: dest as "/echo/orbit" });
-                  }}
-                />
-              }
-              label={
-                <span className="inline-flex items-center gap-1.5">
-                  <span>Overview</span>
-                  <Kbd>V</Kbd>
-                </span>
-              }
-              side="bottom"
-            >
-              <OrbitIcon className="size-4" />
-            </SharedTooltipTrigger>
-          ) : null}
-
-          <SharedTooltipTrigger
-            render={
-              <span className="flex shrink-0" />
-            }
-            label={
-              <span className="inline-flex items-center gap-1.5">
-                <span>Hide conversation</span>
-                <Kbd>C</Kbd>
-              </span>
-            }
-            side="bottom"
-          >
-            <Toggle
-              variant="ghost"
-              size="sm"
-              pressed
-              data-echo-right-panel-toggle=""
-              aria-label="Hide conversation"
-              className="shrink-0 text-muted-foreground hover:text-foreground data-pressed:text-foreground [-webkit-app-region:no-drag]"
-              onPressedChange={() => (isDesktop ? setOpen(false) : setMobileOpen(false))}
-            >
-              <PanelRightIcon className="size-4" />
-            </Toggle>
-          </SharedTooltipTrigger>
-
-          {isDesktop ? <EchoCornerMenu /> : null}
-        </div>
-      </header>
-
-      <EchoOrchestratorBody
-        background={modalOpen}
-        onNavigateToAction={!isDesktop ? () => setMobileOpen(false) : undefined}
-      />
-    </div>
-  );
-
-  if (!isDesktop) {
-    return (
-      <>
-        <EchoGlobalShortcuts />
-        <Sheet open={mobileOpen} onOpenChange={setMobileOpen}>
-          <SheetPopup
-            side="right"
-            showCloseButton={false}
-            className="z-[60] w-[min(420px,calc(100vw-3rem))] max-w-none bg-background text-foreground p-0"
-          >
-            <SheetHeader className="sr-only">
-              <SheetTitle>
-                {project ? `${project.name} Orchestrator` : "Orchestrator"}
-              </SheetTitle>
-              <SheetDescription>
-                Conversation panel with the orchestrator.
-              </SheetDescription>
-            </SheetHeader>
-            {standaloneInner}
-          </SheetPopup>
-        </Sheet>
-      </>
-    );
-  }
+  }, [
+    modalOpen,
+    draftPrompt,
+    standaloneRoute,
+    fullStageOrchestrator,
+    isOrbitRoute,
+    activeProjectId,
+    navigate,
+  ]);
 
   return (
     <>
       <EchoGlobalShortcuts />
-      <aside
-        aria-label="Orchestrator"
-        data-echo-orch-scope={project ? project.id : "all"}
-        inert={modalOpen}
-        className="relative flex h-dvh shrink-0 flex-col border-l border-sidebar-border bg-background text-foreground"
-        style={{ width: `${effectiveWidthPx}px` }}
-      >
-        {/* Left-edge interactive resize handle — matches T3 left SidebarRail subtle hover/drag color */}
+      {showMergedCornerAnchor ? (
         <div
-          role="separator"
-          aria-orientation="vertical"
-          aria-label="Resize orchestrator panel"
-          aria-valuemin={ORCHESTRATOR_PANEL_MIN_WIDTH}
-          aria-valuemax={maxWidthPx}
-          aria-valuenow={effectiveWidthPx}
-          tabIndex={0}
-          onPointerDown={handleResizePointerDown}
-          onPointerMove={handleResizePointerMove}
-          onPointerUp={stopResize}
-          onPointerCancel={stopResize}
-          onLostPointerCapture={stopResize}
-          onDoubleClick={resetWidth}
-          onKeyDown={handleResizeKeyDown}
-          className="group absolute inset-y-0 -left-2 z-20 flex w-4 cursor-col-resize touch-none items-center justify-center select-none focus-visible:outline-none"
+          data-echo-thread-corner-anchor=""
+          inert={modalOpen}
+          className="fixed top-[var(--workspace-controls-top)] right-(--echo-chrome-edge-end) wco:right-(--workspace-native-controls-inset) z-40 flex h-[var(--workspace-topbar-height)] items-center [-webkit-app-region:no-drag]"
         >
-          <div
-            className={cn(
-              "h-full w-[2px] transition-colors",
-              dragging
-                ? "bg-sidebar-border"
-                : "bg-transparent group-hover:bg-sidebar-border group-focus-visible:bg-sidebar-border",
-            )}
-          />
+          <EchoCornerMenu />
         </div>
-
-        {standaloneInner}
-      </aside>
+      ) : null}
     </>
   );
 }

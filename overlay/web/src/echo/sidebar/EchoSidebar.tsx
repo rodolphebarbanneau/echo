@@ -4,7 +4,6 @@ import {
   type Action,
   type EchoProject,
   type EnvironmentId,
-  type IsoDateTime,
   type ThreadId,
 } from "@echo/contracts";
 import { useNavigate } from "@tanstack/react-router";
@@ -14,6 +13,8 @@ import {
   ArchiveIcon,
   ArrowLeftIcon,
   ArrowRightIcon,
+  BrainIcon,
+  CalendarIcon,
   CheckCircle2Icon,
   CheckIcon,
   ChevronDownIcon,
@@ -40,6 +41,8 @@ import {
 } from "lucide-react";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { useEcho } from "../EchoProvider";
+import type { SnoozePreset } from "../actions/ActionView.logic";
+import { SnoozeMenu } from "../actions/SnoozeMenu";
 import { CreateGoalDialog } from "../components/CreateGoalDialog";
 import { CreateProjectDialog } from "../components/CreateProjectDialog";
 import {
@@ -61,10 +64,14 @@ import {
   MenuGroup,
   MenuGroupLabel,
   MenuItem,
+  MenuItemDetail,
   MenuPopup,
   MenuRadioGroup,
   MenuRadioItem,
   MenuSeparator,
+  MenuSub,
+  MenuSubPopup,
+  MenuSubTrigger,
   MenuTrigger,
   ScrollArea,
   SharedTooltipTrigger,
@@ -80,9 +87,13 @@ import {
   isElectron,
   navigateHistory,
   openCommandPalette,
+  pickT3SnoozePreset,
+  requestCustomSnooze,
+  resolveT3SnoozePresets,
   scopeThreadRef,
   toastManager,
   useCanNavigateHistory,
+  useClientSettings,
   useComposerDraftStore,
   useDraftTerminalLabels,
   useSidebarMobile,
@@ -94,7 +105,6 @@ import {
   type SidebarRouteReveal,
 } from "../t3";
 import {
-  countElsewhereOpenActions,
   countOpenActionsForGoal,
   extractEchoProjectIdFromPath,
   filterProjectGoals,
@@ -248,6 +258,7 @@ export function EchoSidebar({
   const draftThreadsByThreadKey = useComposerDraftStore((s) => s.draftThreadsByThreadKey);
   const draftsByThreadKey = useComposerDraftStore((s) => s.draftsByThreadKey);
   const draftTerminalLabels = useDraftTerminalLabels();
+  const timestampFormat = useClientSettings((s) => s.timestampFormat);
   const canGoBack = useCanNavigateHistory("back");
   const canGoForward = useCanNavigateHistory("forward");
 
@@ -318,7 +329,6 @@ export function EchoSidebar({
   const isSearching = search.trim().length > 0;
 
   const anyWakeRunning = hasRunningWake(state);
-  const elsewhereCount = countElsewhereOpenActions(state, activeProjectId);
 
   const t3ThreadByKey = new Map(t3Threads.map((t) => [`${t.environmentId}:${t.id}`, t]));
   const t3ProjectByKey = new Map(t3Projects.map((p) => [`${p.environmentId}:${p.id}`, p]));
@@ -394,16 +404,24 @@ export function EchoSidebar({
     })
     .sort((a, b) => b.session.createdAt.localeCompare(a.session.createdAt));
 
-  const handleQuickSnooze = async (action: Action) => {
+  const handleSnoozeAction = async (action: Action, preset: SnoozePreset) => {
     if (mutatingActionId === action.id) return;
     setMutatingActionId(action.id);
     try {
-      const snoozedUntil = new Date(Date.now() + 60 * 60 * 1000).toISOString() as IsoDateTime;
       await mutate(ECHO_RPC_METHODS.actionsSnooze, {
         actionId: action.id,
-        snoozedUntil,
+        snoozedUntil: preset.snoozedUntil,
       });
-      toastManager.add({ title: "Snoozed for 1h" });
+      const toastId = toastManager.add({
+        title: `Snoozed (${preset.label.toLowerCase()})`,
+        actionProps: {
+          children: "Undo",
+          onClick: () => {
+            toastManager.close(toastId);
+            void mutate(ECHO_RPC_METHODS.actionsWake, { actionId: action.id });
+          },
+        },
+      });
     } catch (err) {
       toastManager.add({
         title: "Could not snooze Action",
@@ -670,16 +688,29 @@ export function EchoSidebar({
             <span>Wake</span>
           </button>
         ) : (
-          <button
-            type="button"
-            disabled={mutatingActionId === action.id}
-            aria-label="Snooze 1 hour"
-            onClick={() => void handleQuickSnooze(action)}
-            className="absolute right-2.5 bottom-2 z-10 inline-flex h-4 cursor-pointer items-center gap-1 rounded px-1.5 text-2xs font-medium text-sidebar-muted-foreground transition-colors hover:bg-sidebar-row-hover hover:text-sidebar-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring focus-visible:outline-none [@media(hover:hover)]:pointer-events-none [@media(hover:hover)]:opacity-0 [@media(hover:hover)]:group-hover/card:pointer-events-auto [@media(hover:hover)]:group-hover/card:opacity-100 [@media(hover:hover)]:group-focus-within/card:pointer-events-auto [@media(hover:hover)]:group-focus-within/card:opacity-100"
-          >
-            <AlarmClockIcon className="size-3 shrink-0" />
-            <span>Snooze</span>
-          </button>
+          <div className="absolute right-2.5 bottom-2 z-10 [@media(hover:hover)]:pointer-events-none [@media(hover:hover)]:opacity-0 [@media(hover:hover)]:group-hover/card:pointer-events-auto [@media(hover:hover)]:group-hover/card:opacity-100 [@media(hover:hover)]:group-focus-within/card:pointer-events-auto [@media(hover:hover)]:group-focus-within/card:opacity-100 [&:has([data-popup-open])]:pointer-events-auto [&:has([data-popup-open])]:opacity-100">
+            <SnoozeMenu
+              disabled={mutatingActionId === action.id}
+              dueAt={goal?.dueAt}
+              environmentId={action.environmentId}
+              side="bottom"
+              align="end"
+              showShortcut={false}
+              stopTriggerPropagation
+              onSelectPreset={(preset) => void handleSnoozeAction(action, preset)}
+              triggerRender={
+                <button
+                  type="button"
+                  disabled={mutatingActionId === action.id}
+                  aria-label="Snooze Action"
+                  className="inline-flex h-4 cursor-pointer items-center gap-1 rounded px-1.5 text-2xs font-medium text-sidebar-muted-foreground transition-colors hover:bg-sidebar-row-hover hover:text-sidebar-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring focus-visible:outline-none"
+                >
+                  <AlarmClockIcon className="size-3 shrink-0" />
+                  <span>Snooze</span>
+                </button>
+              }
+            />
+          </div>
         )}
       </div>
     );
@@ -1136,24 +1167,58 @@ export function EchoSidebar({
               ) : null}
 
               {!threadArchived ? (
-                threadSnoozed ? (
-                  <MenuItem onClick={() => void threadActions.unsnoozeThread(threadRef)}>
-                    <AlarmClockIcon className="size-3.5" />
-                    <span>Unsnooze</span>
-                  </MenuItem>
-                ) : (
-                  <MenuItem
-                    onClick={() =>
-                      void threadActions.snoozeThread(
-                        threadRef,
-                        new Date(Date.now() + 60 * 60 * 1000).toISOString(),
-                      )
-                    }
-                  >
-                    <AlarmClockIcon className="size-3.5" />
-                    <span>Snooze 1h</span>
-                  </MenuItem>
-                )
+                <>
+                  {threadSnoozed ? (
+                    <MenuItem onClick={() => void threadActions.unsnoozeThread(threadRef)}>
+                      <AlarmClockIcon className="size-3.5" />
+                      <span>Unsnooze</span>
+                    </MenuItem>
+                  ) : null}
+                  <MenuSub>
+                    <MenuSubTrigger>
+                      <AlarmClockIcon className="size-3.5" />
+                      <span>{threadSnoozed ? "Change snooze" : "Snooze until"}</span>
+                    </MenuSubTrigger>
+                    <MenuSubPopup className="w-56">
+                      {(() => {
+                        const envId = thread.environmentId as EnvironmentId;
+                        const presets = resolveT3SnoozePresets(new Date(), timestampFormat, envId);
+                        return presets.map((preset) => (
+                          <MenuItem
+                            key={preset.id}
+                            onClick={() => {
+                              const picked = pickT3SnoozePreset(
+                                presets,
+                                preset.id,
+                                timestampFormat,
+                                envId,
+                              );
+                              if (picked) {
+                                void threadActions.snoozeThread(threadRef, picked.snoozedUntil);
+                              }
+                            }}
+                          >
+                            <span className="truncate">{preset.label}</span>
+                            <MenuItemDetail>{preset.whenLabel}</MenuItemDetail>
+                          </MenuItem>
+                        ));
+                      })()}
+                      <MenuSeparator />
+                      <MenuItem
+                        onClick={() => {
+                          void requestCustomSnooze().then((choice) => {
+                            if (choice) {
+                              void threadActions.snoozeThread(threadRef, choice.snoozedUntil);
+                            }
+                          });
+                        }}
+                      >
+                        <CalendarIcon className="size-3.5" />
+                        <span>Custom date &amp; time…</span>
+                      </MenuItem>
+                    </MenuSubPopup>
+                  </MenuSub>
+                </>
               ) : null}
 
               {threadArchived ? (
@@ -1219,6 +1284,7 @@ export function EchoSidebar({
   const effectiveSettledOpen = (isSearching && settledTotalCount > 0) || settledOpen;
 
   const isHomeEmpty =
+    state.hydrated &&
     activeProjectId === null &&
     !isSearching &&
     visibleDrafts.length === 0 &&
@@ -1274,49 +1340,29 @@ export function EchoSidebar({
                 className="inline-flex h-7 cursor-pointer items-center rounded-md text-sidebar-foreground transition-opacity [-webkit-app-region:no-drag] hover:opacity-80 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring focus-visible:outline-none"
               />
             }
-            label={
-              elsewhereCount > 0
-                ? `Home · ${elsewhereCount} more waiting on you`
-                : "Home"
-            }
+            label="Home"
             side="bottom"
           >
-            <EchoWordmark elsewhereCount={elsewhereCount} working={anyWakeRunning} />
+            <EchoWordmark working={anyWakeRunning} />
           </SharedTooltipTrigger>
 
           <div className="hidden items-center [-webkit-app-region:no-drag] md:flex">
-            <SharedTooltipTrigger
-              render={
-                <Button
-                  variant="ghost"
-                  size="icon-sm"
-                  aria-label="Go back"
-                  disabled={!canGoBack}
-                  className="text-(--sidebar-icon-color) hover:text-sidebar-foreground"
-                  onClick={() => navigateHistory("back")}
-                />
-              }
+            <SidebarHeaderIconButton
               label="Go back"
-              side="bottom"
+              disabled={!canGoBack}
+              className="[-webkit-app-region:no-drag]"
+              onClick={() => navigateHistory("back")}
             >
               <ArrowLeftIcon className="size-3.5" />
-            </SharedTooltipTrigger>
-            <SharedTooltipTrigger
-              render={
-                <Button
-                  variant="ghost"
-                  size="icon-sm"
-                  aria-label="Go forward"
-                  disabled={!canGoForward}
-                  className="text-(--sidebar-icon-color) hover:text-sidebar-foreground"
-                  onClick={() => navigateHistory("forward")}
-                />
-              }
+            </SidebarHeaderIconButton>
+            <SidebarHeaderIconButton
               label="Go forward"
-              side="bottom"
+              disabled={!canGoForward}
+              className="[-webkit-app-region:no-drag]"
+              onClick={() => navigateHistory("forward")}
             >
               <ArrowRightIcon className="size-3.5" />
-            </SharedTooltipTrigger>
+            </SidebarHeaderIconButton>
           </div>
         </div>
       </div>
@@ -1470,18 +1516,68 @@ export function EchoSidebar({
 
       {/* 4. Scrollable List (fade edges, no divider hairlines, no uppercase headers) */}
       <ScrollArea
+        hideScrollbars
         scrollFade
         scrollFadePadding={false}
         viewportTabIndex={-1}
-        className="min-h-0 flex-1 [&>[data-slot=scroll-area-viewport]]:[--fade-size:0.75rem]"
+        className="h-auto min-h-0 flex-1 [&>[data-slot=scroll-area-viewport]]:[--fade-size:0.75rem]"
       >
-        <div className="flex flex-col pb-3">
+        <div className="flex min-h-full flex-col pb-1">
           {/* 4.1 Open Actions (unlabelled, non-collapsible, right under Search) */}
           {openActions.length > 0 ? (
             <section aria-label="Actions waiting on you" className="space-y-1.5 px-2 pt-0.5 pb-2">
               {openActions.map((action) => renderActionCard(action, false))}
             </section>
           ) : null}
+
+          {/* 4.1b Pinned Orchestrator Thread Row (Home & Project scope) */}
+          {!isSearching || "orchestrator".includes(search.trim().toLowerCase()) ? (() => {
+            const expectedPath = activeProjectId
+              ? `/echo/projects/${activeProjectId}/orchestrator`
+              : "/echo/orchestrator";
+            const isActiveOrchestrator = shownPathname === expectedPath;
+            const scopeWakeRunning = hasRunningWake(state, activeProjectId);
+            return (
+              <div className="px-2 pb-1">
+                <button
+                  type="button"
+                  data-sidebar-orchestrator-row=""
+                  data-active={isActiveOrchestrator ? "true" : undefined}
+                  onClick={() => {
+                    closeMobile();
+                    if (activeProjectId) {
+                      void navigate({
+                        to: "/echo/projects/$projectId/orchestrator",
+                        params: { projectId: activeProjectId },
+                      });
+                    } else {
+                      void navigate({ to: "/echo/orchestrator" });
+                    }
+                  }}
+                  className={cn(
+                    "flex h-8 w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 text-left text-sm font-medium transition-colors focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring focus-visible:outline-none",
+                    isActiveOrchestrator
+                      ? ACTIVE_CARD_CLASS
+                      : "text-sidebar-foreground hover:bg-sidebar-row-hover",
+                  )}
+                >
+                  <BrainIcon
+                    className={cn(
+                      "size-4 shrink-0",
+                      scopeWakeRunning ? "text-info" : "text-(--sidebar-icon-color)",
+                    )}
+                  />
+                  <span className="min-w-0 flex-1 truncate">Orchestrator</span>
+                  {scopeWakeRunning ? (
+                    <span className="inline-flex shrink-0 items-center gap-1 text-2xs font-medium text-info-foreground">
+                      <Spinner size="xs" />
+                      <span>Thinking</span>
+                    </span>
+                  ) : null}
+                </button>
+              </div>
+            );
+          })() : null}
 
           {/* 4.2 HOME: Calm empty state with instant actions when fresh */}
           {isHomeEmpty ? (
@@ -1773,9 +1869,13 @@ export function EchoSidebar({
             </section>
           ) : null}
 
-          {/* 4.7 Snoozed (Actions + Snoozed Threads, starts CLOSED, hidden if 0) */}
+          {/* 4.7 Snoozed (Actions + Snoozed Threads, starts CLOSED, pinned to bottom like T3 Code) */}
           {showSnoozedSection && snoozedTotalCount > 0 ? (
-            <section aria-label="Snoozed" className="mt-1.5">
+            <section
+              aria-label="Snoozed"
+              data-sidebar-shelf="snoozed"
+              className={cn(isSearching ? "mt-1.5" : "mt-auto pt-3")}
+            >
               <SectionFoldRow
                 label="Snoozed"
                 count={snoozedTotalCount}
@@ -1794,9 +1894,17 @@ export function EchoSidebar({
             </section>
           ) : null}
 
-          {/* 4.8 Settled (archived projects + settled loose threads on Home; settled project threads inside a Project) */}
+          {/* 4.8 Settled (archived projects + settled threads, pinned to bottom like T3 Code) */}
           {showSettledSection && settledTotalCount > 0 ? (
-            <section aria-label="Settled" className="mt-1.5">
+            <section
+              aria-label="Settled"
+              data-sidebar-shelf="settled"
+              className={cn(
+                !isSearching && !(showSnoozedSection && snoozedTotalCount > 0)
+                  ? "mt-auto pt-3"
+                  : "mt-0.5",
+              )}
+            >
               <SectionFoldRow
                 label="Settled"
                 count={settledTotalCount}

@@ -9,7 +9,10 @@ import {
   extractActionIdFromPath,
   resolveEffectiveEchoProjectId,
 } from "../sidebar/EchoSidebar.logic";
-import { useOrchestratorPanelStore } from "../stores/orchestratorPanelStore";
+import {
+  isFullStageOrchestratorRoute,
+  useOrchestratorPanelStore,
+} from "../stores/orchestratorPanelStore";
 import { useSidebarScopeStore } from "../stores/sidebarScopeStore";
 import {
   Button,
@@ -55,7 +58,6 @@ export function EchoGlobalShortcuts() {
   const t3Threads = useT3ThreadShells();
 
   const stickyProjectId = useSidebarScopeStore((s) => s.activeProjectId);
-  const toggleOrchestrator = useOrchestratorPanelStore((s) => s.toggle);
   const requestFocusComposer = useOrchestratorPanelStore((s) => s.requestFocusComposer);
   const shortcutsOpen = useEchoShortcutsDialogStore((s) => s.open);
   const setShortcutsOpen = useEchoShortcutsDialogStore((s) => s.setOpen);
@@ -151,8 +153,52 @@ export function EchoGlobalShortcuts() {
                 const dest = orbitPathForDashboardPath(location.pathname);
                 void navigate({ to: dest as "/echo/orbit" });
               },
-              onToggleOrchestrator: () => toggleOrchestrator(),
-              onFocusOrchestrator: () => requestFocusComposer(),
+              onToggleOrchestrator: () => {
+                if (isFullStageOrchestratorRoute(location.pathname)) {
+                  if (activeProjectId) {
+                    void navigate({
+                      to: "/echo/projects/$projectId",
+                      params: { projectId: activeProjectId },
+                    });
+                  } else {
+                    void navigate({ to: "/echo" });
+                  }
+                } else if (activeProjectId) {
+                  void navigate({
+                    to: "/echo/projects/$projectId/orchestrator",
+                    params: { projectId: activeProjectId },
+                  });
+                } else {
+                  void navigate({ to: "/echo/orchestrator" });
+                }
+              },
+              onFocusOrchestrator: () => {
+                const boardEditable = document.querySelector<HTMLElement>(
+                  '[data-board-orchestrator-composer] [contenteditable="true"]',
+                );
+                if (boardEditable) {
+                  boardEditable.focus();
+                  return;
+                }
+                const boardInput = document.querySelector<HTMLElement>(
+                  "[data-board-orchestrator-input]",
+                );
+                if (boardInput) {
+                  boardInput.click();
+                  return;
+                }
+                if (!isFullStageOrchestratorRoute(location.pathname)) {
+                  if (activeProjectId) {
+                    void navigate({
+                      to: "/echo/projects/$projectId/orchestrator",
+                      params: { projectId: activeProjectId },
+                    });
+                  } else {
+                    void navigate({ to: "/echo/orchestrator" });
+                  }
+                }
+                requestFocusComposer();
+              },
               onToggleHelp: () => toggleShortcutsOpen(),
             },
       );
@@ -174,7 +220,6 @@ export function EchoGlobalShortcuts() {
     openActions,
     currentActionId,
     navigate,
-    toggleOrchestrator,
     requestFocusComposer,
   ]);
 

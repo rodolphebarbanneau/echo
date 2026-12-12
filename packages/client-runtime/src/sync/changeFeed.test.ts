@@ -55,8 +55,10 @@ describe("Echo client-runtime changeFeed", () => {
     };
 
     let state = emptyEchoState();
+    expect(state.hydrated).toBe(false);
     state = applySyncEvent(state, { type: "snapshot", snapshot: emptySnapshot(1) });
     expect(state.status).toBe("connected");
+    expect(state.hydrated).toBe(true);
     expect(state.revision).toBe(1);
 
     // Apply delta rev 2 adding project

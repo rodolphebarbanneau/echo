@@ -611,6 +611,117 @@ async function seedDemoWorkspace(
     ],
   });
 
+  // Snoozed + Past Actions so Actions history, Snoozed presets, and Goal past-decision links shine!
+  const loftSnoozed = await mcpCall<{ actionId?: string; id?: string }>(
+    loftAuth,
+    "echo_create_action",
+    {
+      kind: "review",
+      ask: "Audit fallback shadow-map resolution on integrated GPUs?",
+      summary:
+        "Lower-tier laptops drop from 60fps to 48fps on 2048px shadow maps; switching default to 1024px restores 60fps with minimal visual softness.",
+      options: [
+        { id: "use_1024", label: "Default to 1024px on integrated GPUs", recommended: true },
+        { id: "keep_2048", label: "Keep 2048px everywhere" },
+      ],
+    },
+  );
+  const loftSnoozedId = loftSnoozed.actionId ?? loftSnoozed.id;
+  if (loftSnoozedId) {
+    await rpc("echo.actions.snooze", {
+      ...mut("snz_loft"),
+      actionId: loftSnoozedId,
+      snoozedUntil: isoFromNow(6),
+    });
+  }
+
+  const loftPast = await mcpCall<{ actionId?: string; id?: string }>(
+    loftAuth,
+    "echo_create_action",
+    {
+      kind: "approval",
+      checkId: loftCheck1a.id,
+      ask: "Switch WebGL2 mesh pooling to explicit dispose hooks before 2.4.0?",
+      summary:
+        "Replaced WeakRef cleanup with explicit buffer recycling on scene teardown so 500-frame leak audits stay deterministic.",
+      options: [
+        { id: "pool_explicit", label: "Approve explicit buffer recycling", recommended: true },
+        { id: "keep_weakref", label: "Keep WeakRef finalizers" },
+      ],
+      recommendation: {
+        optionId: "pool_explicit",
+        rationale: "WeakRef GC timing caused flaky leak reports across Chromium runs.",
+        suggestedRule: "Prefer deterministic buffer disposal over WeakRef finalizers in WebGL code",
+      },
+    },
+  );
+  const loftPastId = loftPast.actionId ?? loftPast.id;
+  if (loftPastId) {
+    await rpc("echo.actions.askFirst", {
+      actionId: loftPastId,
+      question: "Does explicit disposal break hot-reload in dev?",
+    });
+    await rpc("echo.actions.resolve", {
+      ...mut("res_loft_past"),
+      actionId: loftPastId,
+      resolution: {
+        optionId: "pool_explicit",
+        note: "Looks clean and deterministic; let's ship it for 2.4.0.",
+        sideChatNote: "Confirmed HMR disposes previous WebGL context cleanly before re-allocating.",
+      },
+      saveRuleText: "Prefer deterministic buffer disposal over WeakRef finalizers in WebGL code",
+    });
+  }
+
+  const kestrelPast = await mcpCall<{ actionId?: string; id?: string }>(
+    kestrelAuth,
+    "echo_create_action",
+    {
+      kind: "review",
+      checkId: kestrelCheckA.id,
+      ask: "Approve Terraform blue/green target group module across eu-west-1 & us-east-1?",
+      summary:
+        "Adds weighted target groups with zero-downtime health-check draining and outputs ARN bindings for the canary workflow.",
+      options: [
+        { id: "approve_tf", label: "Approve Terraform plan", recommended: true },
+        { id: "eu_only", label: "Apply eu-west-1 first" },
+      ],
+    },
+  );
+  const kestrelPastId = kestrelPast.actionId ?? kestrelPast.id;
+  if (kestrelPastId) {
+    await rpc("echo.actions.resolve", {
+      ...mut("res_kestrel_past"),
+      actionId: kestrelPastId,
+      resolution: {
+        optionId: "approve_tf",
+        note: "Dry-run diff matches staging expectations.",
+      },
+    });
+  }
+
+  const atlasDismissed = await mcpCall<{ actionId?: string; id?: string }>(
+    atlasAuth,
+    "echo_create_action",
+    {
+      kind: "input",
+      ask: "Backport GraphQL v3 rate-limit headers to legacy v1 REST gateway?",
+      summary: "Legacy v1 gateway is scheduled for retirement next month.",
+      options: [
+        { id: "backport", label: "Backport headers" },
+        { id: "skip", label: "Skip legacy v1", recommended: true },
+      ],
+    },
+  );
+  const atlasDismissedId = atlasDismissed.actionId ?? atlasDismissed.id;
+  if (atlasDismissedId) {
+    await rpc("echo.actions.dismiss", {
+      ...mut("dis_atlas"),
+      actionId: atlasDismissedId,
+      reason: "Legacy v1 gateway is retiring next month; no need to backport.",
+    });
+  }
+
   // 6. Extra Home Board + Extra Project Board + Custom Widget so Board Face tabs (`Overview | Board | Operations`) & Widgets Studio shine
   const opsBoard = await rpc<{ id: string }>("echo.boards.create", {
     ...mut("board_ops"),
@@ -657,7 +768,7 @@ async function seedDemoWorkspace(
   return {
     projects: 6,
     goals: 6,
-    actions: 8,
+    actions: 12,
     boards: 2,
     widgets: 1,
   };

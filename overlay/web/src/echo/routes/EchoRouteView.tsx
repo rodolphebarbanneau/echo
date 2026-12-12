@@ -3,6 +3,7 @@ import { useEffect } from "react";
 import { ActionView } from "../actions/ActionView";
 import { BoardView } from "../boards/BoardView";
 import { GoalView } from "../goals/GoalView";
+import { OrchestratorView } from "../orchestrator/OrchestratorView";
 import { OrbitView } from "../orbit/OrbitView";
 import { getAppModalReturnThreadTarget, isAppModalPage } from "../t3";
 import {
@@ -116,6 +117,9 @@ export function EchoRouteView({
       break;
     case "orbit":
       view = <OrbitView target={target} background={background} />;
+      break;
+    case "orchestrator":
+      view = <OrchestratorView echoProjectId={target.echoProjectId} background={background} />;
       break;
   }
 

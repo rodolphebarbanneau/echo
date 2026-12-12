@@ -2,11 +2,12 @@ diff --git a/apps/web/src/closedViewStore.ts b/apps/web/src/closedViewStore.ts
 index 8b648230..347387b6 100644
 --- a/apps/web/src/closedViewStore.ts
 +++ b/apps/web/src/closedViewStore.ts
-@@ -65,6 +65,7 @@ const isClosedViewEntry = (entry: unknown): entry is ClosedViewEntry => {
+@@ -65,6 +65,8 @@ const isClosedViewEntry = (entry: unknown): entry is ClosedViewEntry => {
      case "diff":
      case "files":
      case "pull-requests":
 +    case "echo":
++    case "echo-actions":
        return surface.id === surface.kind;
      case "preview":
        return surface.resourceId === null || typeof surface.resourceId === "string";
@@ -18,7 +19,7 @@ index 41cdf5e6..2bd2c00d 100644
            onAddPullRequests={addPullRequestsSurfaceStable}
            onAddDevice={addDeviceSurfaceStable}
            onAddSideChat={sideChatsOffered ? openSideChatStable : undefined}
-+          onAddEcho={activeThreadRef ? () => useRightPanelStore.getState().open(activeThreadRef, "echo") : undefined}
++          onAddEcho={activeThreadRef ? (k) => useRightPanelStore.getState().open(activeThreadRef, k) : undefined}
            browserAvailable={canOperatePreview && browserAvailable}
            terminalAvailable={activeProject !== null && canOperateTerminal}
            diffAvailable={diffAvailable}
@@ -30,7 +31,7 @@ index cee04e2f..aee0903e 100644
  } from "~/state/pullRequests";
  import { useEnvironmentQuery } from "~/state/query";
  import { COLLAPSED_SIDEBAR_TITLEBAR_INSET_CLASS } from "~/workspaceTitlebar";
-+import { EchoSurfaceIcon, EchoSurfaceTabIcon } from "../echo/orchestrator/OrchestratorPanel";
++import { echoSurfaceAddActions, echoSurfaceTitle, EchoSurfaceTabIcon } from "../echo/orchestrator/OrchestratorPanel";
  
  import { PreviewPanelShell, type PreviewPanelMode } from "./preview/PreviewPanelShell";
  import { FaviconImage } from "./preview/PreviewFaviconIcon";
@@ -38,7 +39,7 @@ index cee04e2f..aee0903e 100644
    onAddDevice: () => void;
    /** Absent where side chats are not offered. */
    onAddSideChat?: (() => void) | undefined;
-+  onAddEcho?: (() => void) | undefined;
++  onAddEcho?: ((kind: "echo" | "echo-actions") => void) | undefined;
    browserAvailable: boolean;
    terminalAvailable: boolean;
    diffAvailable: boolean;
@@ -46,49 +47,47 @@ index cee04e2f..aee0903e 100644
    onAddDevice: () => void;
    /** Absent where side chats are not offered. */
    onAddSideChat?: (() => void) | undefined;
-+  onAddEcho?: (() => void) | undefined;
++  onAddEcho?: ((kind: "echo" | "echo-actions") => void) | undefined;
    browserAvailable: boolean;
    terminalAvailable: boolean;
    diffAvailable: boolean;
-@@ -377,6 +380,9 @@ function RightPanelEmptyState(props: {
+@@ -377,6 +380,7 @@ function RightPanelEmptyState(props: {
    const [highlight, setHighlight] = useState(-1);
  
    const actions = [
-+    ...(props.onAddEcho
-+      ? [{ label: msg("Orchestrator"), icon: EchoSurfaceIcon, shortcut: "O", available: true, disabledReason: "", onClick: props.onAddEcho }]
-+      : []),
++    ...echoSurfaceAddActions(props.onAddEcho),
      {
        label: msg("Browser"),
        icon: Globe2,
-@@ -647,6 +653,8 @@ function surfaceTitle(
+@@ -647,6 +651,9 @@ function surfaceTitle(
        return resolve(msg("Thread"));
      case "workflow-run":
        return surface.title;
 +    case "echo":
-+      return resolve(msg("Orchestrator"));
++    case "echo-actions":
++      return echoSurfaceTitle(surface.kind);
      case "linked-thread":
        return linkedThreadTitle(surface, resolve(msg`Thread on ${{ label: surface.label }}`));
      case "preview": {
-@@ -745,6 +753,8 @@ function SurfaceIcon({
+@@ -745,6 +752,9 @@ function SurfaceIcon({
        return <MessagesSquare className="size-3 shrink-0" />;
      case "workflow-run":
        return <WorkflowIcon className="size-3 shrink-0" />;
 +    case "echo":
-+      return <EchoSurfaceTabIcon />;
++    case "echo-actions":
++      return <EchoSurfaceTabIcon kind={surface.kind} />;
      case "device":
        return surface.target?.platform === "ios" ? (
          <AppleIcon className="size-3 shrink-0" />
-@@ -1280,6 +1290,9 @@ export function RightPanelTabs({ ref, ...props }: RightPanelTabsProps) {
+@@ -1280,6 +1290,7 @@ export function RightPanelTabs({ ref, ...props }: RightPanelTabsProps) {
    };
  
    const addSurfaceActions = [
-+    ...(props.onAddEcho
-+      ? [{ label: msg("Orchestrator"), icon: EchoSurfaceIcon, shortcut: "O", available: true, disabledReason: "", onClick: props.onAddEcho }]
-+      : []),
++    ...echoSurfaceAddActions(props.onAddEcho),
      {
        label: msg("Browser"),
        icon: Globe2,
-@@ -1624,7 +1637,7 @@ export function RightPanelTabs({ ref, ...props }: RightPanelTabsProps) {
+@@ -1624,7 +1635,7 @@ export function RightPanelTabs({ ref, ...props }: RightPanelTabsProps) {
        <div
          className={cn(
            "flex h-[var(--workspace-topbar-height)] min-h-[var(--workspace-topbar-height)] shrink-0 items-center gap-1 pl-2",
@@ -97,7 +96,7 @@ index cee04e2f..aee0903e 100644
            ownsDesktopTitleBar && "drag-region",
            ownsDesktopTitleBar && "wco:pr-(--workspace-native-controls-inset)",
            props.mode === "inline" && props.maximized && COLLAPSED_SIDEBAR_TITLEBAR_INSET_CLASS,
-@@ -1852,6 +1865,7 @@ export function RightPanelTabs({ ref, ...props }: RightPanelTabsProps) {
+@@ -1852,6 +1863,7 @@ export function RightPanelTabs({ ref, ...props }: RightPanelTabsProps) {
              onAddPullRequests={props.onAddPullRequests}
              onAddDevice={props.onAddDevice}
              onAddSideChat={props.onAddSideChat}
@@ -113,16 +112,17 @@ index c016e21c..90702627 100644
  import { scopedThreadKey } from "@t3tools/client-runtime/environment";
  import { lazy, Suspense } from "react";
  import { LinkedThreadPane } from "./LinkedThreadPane";
-+import { EchoOrchestratorSurface } from "../../echo/orchestrator/OrchestratorPanel";
++import { EchoThreadSurface } from "../../echo/orchestrator/OrchestratorPanel";
  import SideThreadPane from "./SideThreadPane";
  import type { ComposerImageAttachment, DraftId } from "../../composerDraftStore";
  import type { ShortcutMatchContext } from "../../keybindings";
-@@ -235,6 +236,8 @@ export function RightPanelSurfaceContent(props: {
+@@ -235,6 +236,9 @@ export function RightPanelSurfaceContent(props: {
        );
      case "pull-requests":
        return <ThreadPullRequestsPanel threadRef={threadRef} />;
 +    case "echo":
-+      return <EchoOrchestratorSurface threadRef={threadRef} />;
++    case "echo-actions":
++      return <EchoThreadSurface kind={surface.kind} threadRef={threadRef} />;
      case "thread":
        // Not lazy: revealing a suspended tiptap editor tears down its view and crashes the composer.
        return (
@@ -150,30 +150,34 @@ diff --git a/apps/web/src/rightPanelStore.ts b/apps/web/src/rightPanelStore.ts
 index c37ed485..ab2adaf4 100644
 --- a/apps/web/src/rightPanelStore.ts
 +++ b/apps/web/src/rightPanelStore.ts
-@@ -34,6 +34,7 @@ const RIGHT_PANEL_KINDS = [
+@@ -34,6 +34,8 @@ const RIGHT_PANEL_KINDS = [
    "thread",
    "linked-thread",
    "workflow-run",
 +  "echo",
++  "echo-actions",
  ] as const;
  export type RightPanelKind = (typeof RIGHT_PANEL_KINDS)[number];
  
-@@ -119,7 +120,8 @@ export type RightPanelSurface =
+@@ -119,7 +121,9 @@ export type RightPanelSurface =
        environmentId: string;
        runId: string;
        title: string;
 -    };
 +    }
-+  | { id: "echo"; kind: "echo" };
++  | { id: "echo"; kind: "echo" }
++  | { id: "echo-actions"; kind: "echo-actions" };
  
  export type ThreadSurface = { id: `thread:${string}`; kind: "thread"; threadId: ThreadId };
  
-@@ -341,6 +343,8 @@ const singletonSurface = (
+@@ -341,6 +345,10 @@ const singletonSurface = (
        return { id: "pull-requests", kind };
      case "device":
        return { id: "device", kind };
 +    case "echo":
 +      return { id: "echo", kind };
++    case "echo-actions":
++      return { id: "echo-actions", kind };
    }
  };
  

@@ -1,7 +1,8 @@
+import type { ActionId } from "@echo/contracts";
 import { useSyncExternalStore } from "react";
 import { create } from "zustand";
 
-export const ORCHESTRATOR_PANEL_DEFAULT_WIDTH = 380;
+export const ORCHESTRATOR_PANEL_DEFAULT_WIDTH = 420;
 export const ORCHESTRATOR_PANEL_MIN_WIDTH = 340;
 export const ORCHESTRATOR_PANEL_MAX_WIDTH = 1400;
 export const ORCHESTRATOR_PANEL_MIN_MAIN_WIDTH = 360;
@@ -11,6 +12,35 @@ const DESKTOP_MEDIA_QUERY = `(min-width: ${ORCHESTRATOR_DESKTOP_BREAKPOINT_PX}px
 
 export const ORCHESTRATOR_PANEL_WIDTH_STORAGE_KEY = "echo_orchestrator_panel_width_px";
 export const ORCHESTRATOR_PANEL_OPEN_STORAGE_KEY = "echo_orchestrator_panel_open";
+
+export type ActionsSurfaceFilter =
+  | "all"
+  | "open"
+  | "snoozed"
+  | "by_you"
+  | "by_echo"
+  | "dismissed";
+
+export type OrchestratorRightSurface =
+  | { readonly id: "actions"; readonly kind: "actions" }
+  | { readonly id: "goals"; readonly kind: "goals" }
+  | { readonly id: `action:${ActionId}`; readonly kind: "action"; readonly actionId: ActionId };
+
+export interface OrchestratorScopePanelState {
+  readonly open: boolean;
+  readonly maximized: boolean;
+  readonly surfaces: ReadonlyArray<OrchestratorRightSurface>;
+  readonly activeSurfaceId: string | null;
+  readonly actionsFilter: ActionsSurfaceFilter;
+}
+
+export const DEFAULT_SCOPE_PANEL_STATE: OrchestratorScopePanelState = {
+  open: false,
+  maximized: false,
+  surfaces: [],
+  activeSurfaceId: null,
+  actionsFilter: "all",
+};
 
 function subscribeDesktopMedia(onChange: () => void): () => void {
   if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
@@ -32,7 +62,7 @@ function getServerDesktopSnapshot(): boolean {
   return true;
 }
 
-/** Reactive media query hook for whether the viewport supports the docked desktop Orchestrator rail (`>= 1280px`). */
+/** Reactive media query hook for whether the viewport supports a docked desktop split panel (`>= 1280px`). */
 export function useIsOrchestratorDesktop(): boolean {
   return useSyncExternalStore(
     subscribeDesktopMedia,
@@ -41,7 +71,7 @@ export function useIsOrchestratorDesktop(): boolean {
   );
 }
 
-/** Routes where the Echo Orchestrator is available (standalone on `/echo/*`, merged into thread right panel on thread routes). */
+/** Routes where the Echo Orchestrator is available (full-stage `/echo/orchestrator*`, floating board composer, or merged into thread right panel). */
 export function isOrchestratorRouteAllowed(pathname: string): boolean {
   if (
     pathname === "/settings" ||
@@ -63,15 +93,24 @@ export function isOrchestratorRouteAllowed(pathname: string): boolean {
 }
 
 /**
- * Routes where Echo renders its own standalone right-hand Orchestrator panel/sheet.
- * On thread routes (`/:env/:threadId`, `/draft/:draftId`), Echo merges directly into T3's
- * native thread right panel as the `Echo` surface tab so there is never a duplicate right panel.
+ * Returns true when `pathname` is a dedicated Echo route (`/echo/*` excluding `/echo/orbit*`).
+ * Echo routes use a clean 2-column layout (sidebar + full stage) with NO permanent docked right-hand
+ * Orchestrator rail. On worker thread routes (`/:env/:threadId`), Echo mounts inside T3's native
+ * thread right panel as opt-in surfaces (`Orchestrator` and `Actions`).
  */
 export function isStandaloneOrchestratorRoute(pathname: string): boolean {
   if (pathname === "/echo/orbit" || pathname.startsWith("/echo/orbit/")) {
     return false;
   }
   return pathname === "/echo" || pathname.startsWith("/echo/");
+}
+
+export function isFullStageOrchestratorRoute(pathname: string): boolean {
+  const normalized = pathname.replace(/\/+$/, "");
+  return (
+    normalized === "/echo/orchestrator" ||
+    /^\/echo\/projects\/[^/]+\/orchestrator$/.test(normalized)
+  );
 }
 
 export function getOrchestratorMaxWidth(viewportWidth?: number): number {
@@ -112,7 +151,7 @@ export function readPersistedOrchestratorOpen(): boolean {
     const raw = window.localStorage?.getItem(ORCHESTRATOR_PANEL_OPEN_STORAGE_KEY);
     if (raw === "true" || raw === "1") return true;
     if (raw === "false" || raw === "0") return false;
-    return isOrchestratorDesktopViewport();
+    return false;
   } catch {
     return false;
   }
@@ -147,14 +186,22 @@ function persistWidth(width: number): void {
   }
 }
 
+function getScopePanel(
+  panelsByScope: Readonly<Record<string, OrchestratorScopePanelState>>,
+  scopeKey: string,
+): OrchestratorScopePanelState {
+  return panelsByScope[scopeKey] ?? DEFAULT_SCOPE_PANEL_STATE;
+}
+
 export interface OrchestratorPanelState {
-  /** Desktop (>= 1280px) docked panel state (persisted). */
+  /** Legacy docked rail flag retained for compatibility; right-panel state lives in `panelsByScope`. */
   readonly open: boolean;
-  /** Narrow (< 1280px) slide-over sheet state (never persisted, starts closed). */
   readonly mobileOpen: boolean;
   readonly widthPx: number;
   readonly draftPrompt: string | null;
   readonly focusComposerNonce: number;
+  /** Scope-keyed (`"home"` or `echoProjectId`) right-panel surfaces inside full-stage OrchestratorView. */
+  readonly panelsByScope: Readonly<Record<string, OrchestratorScopePanelState>>;
   readonly setOpen: (open: boolean) => void;
   readonly setMobileOpen: (open: boolean) => void;
   readonly toggle: () => void;
@@ -163,8 +210,23 @@ export interface OrchestratorPanelState {
   /** Prefills the orchestrator composer without auto-sending (Spec 8.2 / nav.askOrchestrator). */
   readonly prefillPrompt: (prompt: string) => void;
   readonly clearDraftPrompt: () => void;
-  /** Opens the panel and focuses the orchestrator composer (triggered by `/` per Spec 5.5). */
+  /** Focuses the active orchestrator composer (triggered by `/`). */
   readonly requestFocusComposer: () => void;
+  /** Opens the right panel for `scopeKey`, optionally activating/adding a specific surface and Actions filter. */
+  readonly openScopePanel: (
+    scopeKey: string,
+    options?: {
+      readonly surface?: OrchestratorRightSurface | undefined;
+      readonly actionsFilter?: ActionsSurfaceFilter | undefined;
+    },
+  ) => void;
+  readonly closeScopePanel: (scopeKey: string) => void;
+  readonly toggleScopePanel: (scopeKey: string) => void;
+  readonly activateScopeSurface: (scopeKey: string, surfaceId: string) => void;
+  readonly openScopeActionDetail: (scopeKey: string, actionId: ActionId) => void;
+  readonly closeScopeSurface: (scopeKey: string, surfaceId: string) => void;
+  readonly setScopeMaximized: (scopeKey: string, maximized: boolean) => void;
+  readonly setScopeActionsFilter: (scopeKey: string, filter: ActionsSurfaceFilter) => void;
 }
 
 export const useOrchestratorPanelStore = create<OrchestratorPanelState>((set) => ({
@@ -173,6 +235,7 @@ export const useOrchestratorPanelStore = create<OrchestratorPanelState>((set) =>
   widthPx: readPersistedWidth(),
   draftPrompt: null,
   focusComposerNonce: 0,
+  panelsByScope: {},
   setOpen: (next) => {
     if (isOrchestratorDesktopViewport()) {
       persistOpen(next);
@@ -201,34 +264,172 @@ export const useOrchestratorPanelStore = create<OrchestratorPanelState>((set) =>
     set({ widthPx: ORCHESTRATOR_PANEL_DEFAULT_WIDTH });
   },
   prefillPrompt: (prompt) => {
-    if (isOrchestratorDesktopViewport()) {
-      persistOpen(true);
-      set((s) => ({
-        open: true,
-        draftPrompt: prompt,
-        focusComposerNonce: s.focusComposerNonce + 1,
-      }));
-    } else {
-      set((s) => ({
-        mobileOpen: true,
-        draftPrompt: prompt,
-        focusComposerNonce: s.focusComposerNonce + 1,
-      }));
-    }
+    set((s) => ({
+      draftPrompt: prompt,
+      focusComposerNonce: s.focusComposerNonce + 1,
+    }));
   },
   clearDraftPrompt: () => set({ draftPrompt: null }),
   requestFocusComposer: () => {
-    if (isOrchestratorDesktopViewport()) {
-      persistOpen(true);
-      set((s) => ({
-        open: true,
-        focusComposerNonce: s.focusComposerNonce + 1,
-      }));
-    } else {
-      set((s) => ({
-        mobileOpen: true,
-        focusComposerNonce: s.focusComposerNonce + 1,
-      }));
-    }
+    set((s) => ({
+      focusComposerNonce: s.focusComposerNonce + 1,
+    }));
+  },
+  openScopePanel: (scopeKey, options) => {
+    set((s) => {
+      const current = getScopePanel(s.panelsByScope, scopeKey);
+      let nextSurfaces = current.surfaces;
+      let nextActiveId = current.activeSurfaceId;
+
+      if (options?.surface) {
+        const target = options.surface;
+        const exists = nextSurfaces.some((item) => item.id === target.id);
+        if (!exists) {
+          nextSurfaces = [...nextSurfaces, target];
+        }
+        nextActiveId = target.id;
+      } else if (
+        nextSurfaces.length > 0 &&
+        (!nextActiveId || !nextSurfaces.some((item) => item.id === nextActiveId))
+      ) {
+        nextActiveId = nextSurfaces[0]?.id ?? null;
+      }
+
+      return {
+        panelsByScope: {
+          ...s.panelsByScope,
+          [scopeKey]: {
+            ...current,
+            open: true,
+            surfaces: nextSurfaces,
+            activeSurfaceId: nextActiveId,
+            actionsFilter: options?.actionsFilter ?? current.actionsFilter,
+          },
+        },
+      };
+    });
+  },
+  closeScopePanel: (scopeKey) => {
+    set((s) => {
+      const current = getScopePanel(s.panelsByScope, scopeKey);
+      return {
+        panelsByScope: {
+          ...s.panelsByScope,
+          [scopeKey]: {
+            ...current,
+            open: false,
+            maximized: false,
+          },
+        },
+      };
+    });
+  },
+  toggleScopePanel: (scopeKey) => {
+    set((s) => {
+      const current = getScopePanel(s.panelsByScope, scopeKey);
+      const nextOpen = !current.open;
+      return {
+        panelsByScope: {
+          ...s.panelsByScope,
+          [scopeKey]: {
+            ...current,
+            open: nextOpen,
+            maximized: nextOpen ? current.maximized : false,
+          },
+        },
+      };
+    });
+  },
+  activateScopeSurface: (scopeKey, surfaceId) => {
+    set((s) => {
+      const current = getScopePanel(s.panelsByScope, scopeKey);
+      if (!current.surfaces.some((item) => item.id === surfaceId)) return s;
+      return {
+        panelsByScope: {
+          ...s.panelsByScope,
+          [scopeKey]: {
+            ...current,
+            open: true,
+            activeSurfaceId: surfaceId,
+          },
+        },
+      };
+    });
+  },
+  openScopeActionDetail: (scopeKey, actionId) => {
+    const surface: OrchestratorRightSurface = {
+      id: `action:${actionId}`,
+      kind: "action",
+      actionId,
+    };
+    set((s) => {
+      const current = getScopePanel(s.panelsByScope, scopeKey);
+      const exists = current.surfaces.some((item) => item.id === surface.id);
+      const nextSurfaces = exists ? current.surfaces : [...current.surfaces, surface];
+      return {
+        panelsByScope: {
+          ...s.panelsByScope,
+          [scopeKey]: {
+            ...current,
+            open: true,
+            surfaces: nextSurfaces,
+            activeSurfaceId: surface.id,
+          },
+        },
+      };
+    });
+  },
+  closeScopeSurface: (scopeKey, surfaceId) => {
+    set((s) => {
+      const current = getScopePanel(s.panelsByScope, scopeKey);
+      const idx = current.surfaces.findIndex((item) => item.id === surfaceId);
+      if (idx < 0) return s;
+      const nextSurfaces = current.surfaces.filter((item) => item.id !== surfaceId);
+      let nextActiveId = current.activeSurfaceId;
+      if (nextActiveId === surfaceId) {
+        nextActiveId = nextSurfaces[Math.max(0, idx - 1)]?.id ?? nextSurfaces[0]?.id ?? null;
+      }
+      return {
+        panelsByScope: {
+          ...s.panelsByScope,
+          [scopeKey]: {
+            ...current,
+            open: nextSurfaces.length > 0 ? current.open : false,
+            maximized: nextSurfaces.length > 0 ? current.maximized : false,
+            surfaces: nextSurfaces,
+            activeSurfaceId: nextActiveId,
+          },
+        },
+      };
+    });
+  },
+  setScopeMaximized: (scopeKey, maximized) => {
+    set((s) => {
+      const current = getScopePanel(s.panelsByScope, scopeKey);
+      return {
+        panelsByScope: {
+          ...s.panelsByScope,
+          [scopeKey]: {
+            ...current,
+            open: true,
+            maximized,
+          },
+        },
+      };
+    });
+  },
+  setScopeActionsFilter: (scopeKey, filter) => {
+    set((s) => {
+      const current = getScopePanel(s.panelsByScope, scopeKey);
+      return {
+        panelsByScope: {
+          ...s.panelsByScope,
+          [scopeKey]: {
+            ...current,
+            actionsFilter: filter,
+          },
+        },
+      };
+    });
   },
 }));

@@ -36,6 +36,7 @@ import {
   LayoutGridIcon,
   MoreHorizontalIcon,
   PanelRightCloseIcon,
+  PanelRightIcon,
   PlayIcon,
   PlusIcon,
   PuzzleIcon,
@@ -48,8 +49,9 @@ import {
   Trash2Icon,
   Undo2Icon,
 } from "lucide-react";
-import { useEffect, useRef, useState, type KeyboardEvent } from "react";
+import { useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import { useEcho } from "../EchoProvider";
+import { useEchoSettingsModalChrome } from "../settings/EchoSettingsShell";
 import { WIDGET_SIZE_ORDER, WIDGET_SIZE_SHORT } from "../boards/BoardView.logic";
 import {
   BUILTIN_WIDGET_META,
@@ -197,6 +199,18 @@ export function WidgetView({ slug }: { readonly slug: WidgetSlug }) {
 function WidgetViewInner({ slug }: { readonly slug: WidgetSlug }) {
   const { state, status, error, rpc, mutate, retryConnection } = useEcho();
   const navigate = useNavigate();
+  const settingsChrome = useEchoSettingsModalChrome();
+
+  const renderModalTopBar = (rightControls?: ReactNode) =>
+    settingsChrome ? (
+      <header className="flex h-12 shrink-0 items-center gap-3 border-b ps-5 pe-2">
+        {settingsChrome.renderBreadcrumb()}
+        <div className="ms-auto flex shrink-0 items-center gap-1">
+          {rightControls}
+          {settingsChrome.renderCloseButton()}
+        </div>
+      </header>
+    ) : null;
 
   const [activeTab, setActiveTab] = useState<StudioTab>("preview");
   const [files, setFiles] = useState<Record<string, string>>({});
@@ -403,6 +417,7 @@ function WidgetViewInner({ slug }: { readonly slug: WidgetSlug }) {
   if (!widget && state.status === "connecting") {
     return (
       <div className="flex min-h-0 flex-1 flex-col overflow-hidden bg-background text-foreground">
+        {renderModalTopBar()}
         <ScrollArea
           scrollFade
           focusRing={false}
@@ -421,23 +436,26 @@ function WidgetViewInner({ slug }: { readonly slug: WidgetSlug }) {
 
   if (!widget) {
     return (
-      <div className="flex min-h-0 flex-1 items-center justify-center bg-background p-6 text-foreground">
-        <Empty>
-          <EmptyHeader>
-            <EmptyTitle>Widget not found</EmptyTitle>
-            <EmptyDescription>
-              No widget with slug &ldquo;{slug}&rdquo; exists in this Echo workspace.
-            </EmptyDescription>
-          </EmptyHeader>
-          <Button
-            variant="outline"
-            size="sm"
-            onClick={() => void navigate({ to: "/settings/widgets" })}
-          >
-            <BlocksIcon className="size-3.5" />
-            <span>Browse Widgets</span>
-          </Button>
-        </Empty>
+      <div className="flex min-h-0 flex-1 flex-col overflow-hidden bg-background text-foreground">
+        {renderModalTopBar()}
+        <div className="flex min-h-0 flex-1 items-center justify-center p-6">
+          <Empty>
+            <EmptyHeader>
+              <EmptyTitle>Widget not found</EmptyTitle>
+              <EmptyDescription>
+                No widget with slug &ldquo;{slug}&rdquo; exists in this Echo workspace.
+              </EmptyDescription>
+            </EmptyHeader>
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => void navigate({ to: "/settings/widgets" })}
+            >
+              <BlocksIcon className="size-3.5" />
+              <span>Browse Widgets</span>
+            </Button>
+          </Empty>
+        </div>
       </div>
     );
   }
@@ -606,6 +624,7 @@ function WidgetViewInner({ slug }: { readonly slug: WidgetSlug }) {
 
     return (
       <div className="flex min-h-0 flex-1 flex-col overflow-hidden bg-background text-foreground">
+        {renderModalTopBar()}
         <ScrollArea
           scrollFade
           focusRing={false}
@@ -1270,24 +1289,54 @@ function WidgetViewInner({ slug }: { readonly slug: WidgetSlug }) {
 
   return (
     <div className="flex min-h-0 flex-1 flex-col overflow-hidden bg-background text-foreground">
-      {/* Split Workspace: Studio Content (Left) + Dedicated Widget Builder Thread (Right) */}
-      <div className="flex min-h-0 flex-1 overflow-hidden bg-background text-foreground">
-        {/* Left pane: Scrollable Studio Content */}
+      {/* Split Workspace: Studio Content (Left) + Dedicated Widget Builder Thread (Right)
+          Both columns share one continuous h-12 border-b top rail matching T3 Code's right panel. */}
+      <div className="relative flex min-h-0 flex-1 overflow-hidden bg-background text-foreground">
+        {/* Left pane: Modal Breadcrumb Topbar + Scrollable Studio Content */}
         <div className="flex min-w-0 flex-1 flex-col overflow-hidden bg-background text-foreground">
+          {settingsChrome ? (
+            <header className="flex h-12 shrink-0 items-center gap-3 border-b ps-5 pe-2">
+              {settingsChrome.renderBreadcrumb()}
+              {!builderOpen ? (
+                <div className="ms-auto flex shrink-0 items-center gap-1">
+                  <SharedTooltipTrigger
+                    render={
+                      <Button
+                        type="button"
+                        variant="ghost-muted"
+                        size="icon-sm"
+                        aria-label="Open widget builder"
+                        onClick={() => setBuilderOpen(true)}
+                      />
+                    }
+                    label="Open widget builder"
+                    side="bottom"
+                  >
+                    {isBuilderRunning ? (
+                      <Spinner size="xs" />
+                    ) : (
+                      <PanelRightIcon className="size-4" />
+                    )}
+                  </SharedTooltipTrigger>
+                  {settingsChrome.renderCloseButton()}
+                </div>
+              ) : null}
+            </header>
+          ) : null}
           <ScrollArea
             scrollFade
             focusRing={false}
             viewportTabIndex={-1}
             className="min-h-0 flex-1"
           >
-            <WorkspacePageContainer width="readable" className="gap-6 pb-16">
-              {/* Unified page header row + segmented tab strip inside container (no stacked border-b bar) */}
-              <header className="space-y-4 px-3 sm:px-4">
-                <div className="flex flex-wrap items-start justify-between gap-3">
-                  <div className="min-w-0 flex-1 space-y-1">
-                    <div className="flex flex-wrap items-center gap-2">
+            <WorkspacePageContainer width="readable" className="gap-5 pt-6 pb-16">
+              {/* Studio page title + actions + segmented tab strip */}
+              <header className="space-y-3.5 px-3 sm:px-4">
+                <div className="space-y-1.5">
+                  <div className="flex min-h-8 flex-wrap items-center justify-between gap-x-3 gap-y-2">
+                    <div className="flex min-w-0 items-center gap-2">
                       <PuzzleIcon className="size-4.5 shrink-0 text-muted-foreground" />
-                      <h1 className="truncate text-xl font-semibold tracking-[-0.02em] text-foreground">
+                      <h1 className="truncate text-lg leading-7 font-semibold tracking-[-0.02em] text-foreground">
                         {title}
                       </h1>
                       {isBuilding ? (
@@ -1301,14 +1350,8 @@ function WidgetViewInner({ slug }: { readonly slug: WidgetSlug }) {
                         </Badge>
                       ) : null}
                     </div>
-                    {widget.manifest?.description ? (
-                      <p className="max-w-[60ch] text-sm leading-relaxed text-muted-foreground">
-                        {widget.manifest.description}
-                      </p>
-                    ) : null}
-                  </div>
 
-                  <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+                    <div className="flex shrink-0 flex-wrap items-center gap-1.5">
                     <Button
                       variant="outline"
                       size="sm"
@@ -1459,20 +1502,6 @@ function WidgetViewInner({ slug }: { readonly slug: WidgetSlug }) {
                       </Popover>
                     )}
 
-                    <Button
-                      variant={builderOpen ? "secondary" : "ghost-muted"}
-                      size="sm"
-                      aria-pressed={builderOpen}
-                      onClick={() => setBuilderOpen((open) => !open)}
-                    >
-                      {isBuilderRunning && !builderOpen ? (
-                        <Spinner size="xs" />
-                      ) : (
-                        <SparklesIcon className="size-3.5" />
-                      )}
-                      <span className="hidden sm:inline">Builder</span>
-                    </Button>
-
                     <Menu>
                       <MenuTrigger
                         render={
@@ -1507,6 +1536,12 @@ function WidgetViewInner({ slug }: { readonly slug: WidgetSlug }) {
                       </MenuPopup>
                     </Menu>
                   </div>
+                  </div>
+                  {widget.manifest?.description ? (
+                    <p className="max-w-[62ch] text-sm leading-relaxed text-muted-foreground">
+                      {widget.manifest.description}
+                    </p>
+                  ) : null}
                 </div>
 
                 <ToggleGroup
@@ -2218,7 +2253,7 @@ export default defineWidget({
           </ScrollArea>
         </div>
 
-        {/* Right pane: Dedicated Widget Builder Thread */}
+        {/* Right pane: Dedicated Widget Builder Thread sharing the single h-12 top rail */}
         {builderOpen ? (
           <aside
             ref={builderPaneRef}
@@ -2226,29 +2261,35 @@ export default defineWidget({
             data-side-chat-pane={builderThreadId ?? `widget-builder-${slug}`}
             onPointerDownCapture={markBuilderFocus}
             onFocusCapture={markBuilderFocus}
-            className="flex w-[340px] shrink-0 flex-col overflow-hidden border-s border-border bg-background text-foreground lg:w-[380px]"
+            className="flex w-[340px] shrink-0 flex-col overflow-hidden border-s border-border bg-background text-foreground max-md:absolute max-md:inset-0 max-md:z-20 max-md:w-full max-md:border-s-0 lg:w-[380px]"
           >
-            <header className="flex h-11 shrink-0 items-center justify-between gap-2 bg-background px-3.5 text-foreground">
+            <header className="flex h-12 shrink-0 items-center justify-between gap-2 border-b bg-background ps-4 pe-2 text-foreground">
               <div className="flex min-w-0 items-center gap-2">
-                <EchoMark size={15} working={isBuilderRunning} />
-                <span className="truncate text-sm font-medium text-foreground">Widget builder</span>
-              </div>
-              <div className="flex shrink-0 items-center gap-1.5">
+                <SparklesIcon className="size-3.5 shrink-0 text-muted-foreground" />
+                <span className="truncate text-[13px] font-medium text-foreground">
+                  Widget builder
+                </span>
                 {isBuilderRunning ? (
-                  <span className="inline-flex items-center gap-1 rounded-md bg-info/14 px-1.5 py-0.5 text-2xs font-medium text-info-foreground">
-                    <Spinner size="xs" />
-                    <span>Building…</span>
-                  </span>
+                  <Spinner size="xs" className="shrink-0 text-muted-foreground" />
                 ) : null}
-                <Button
-                  type="button"
-                  variant="ghost-muted"
-                  size="icon-xs"
-                  aria-label="Hide widget builder"
-                  onClick={() => setBuilderOpen(false)}
+              </div>
+              <div className="flex shrink-0 items-center gap-1">
+                <SharedTooltipTrigger
+                  render={
+                    <Button
+                      type="button"
+                      variant="ghost-muted"
+                      size="icon-sm"
+                      aria-label="Hide widget builder"
+                      onClick={() => setBuilderOpen(false)}
+                    />
+                  }
+                  label="Hide widget builder"
+                  side="bottom"
                 >
-                  <PanelRightCloseIcon className="size-3.5" />
-                </Button>
+                  <PanelRightCloseIcon className="size-4" />
+                </SharedTooltipTrigger>
+                {settingsChrome?.renderCloseButton()}
               </div>
             </header>
 
