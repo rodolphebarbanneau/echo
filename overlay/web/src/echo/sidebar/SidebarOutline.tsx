@@ -1,24 +1,7 @@
 import { selectActiveSpaces } from "@echo/client-runtime/state/spaces";
 import type { ActionId, SpaceId } from "@echo/contracts";
-import { ChevronDownIcon, MoreHorizontalIcon } from "lucide-react";
 import { useRef, useState, type MouseEvent, type ReactNode } from "react";
-import {
-  Button,
-  cn,
-  contextMenuSourceOf,
-  Dialog,
-  DialogClose,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogPanel,
-  DialogPopup,
-  DialogTitle,
-  ensureLocalApi,
-  Input,
-  randomUUID,
-  useGT,
-} from "../t3";
+import { contextMenuSourceOf, ensureLocalApi, randomUUID, useGT, useMessages } from "../t3";
 import { useEcho } from "../EchoProvider";
 import {
   entryId,
@@ -34,9 +17,12 @@ import {
   visibleOutline,
   type Outline,
   type OutlineRow,
-  type Side,
+  type SidebarGroup,
 } from "./outline";
-import { useOutlineDrag } from "./useOutlineDrag";
+import { OutlineGroup, outlineGroupItems } from "./OutlineGroup";
+import { OutlineGroupDialog, useUngroupLabel } from "./OutlineGroupDialog";
+import type { OutlineMove } from "./outlineSort";
+import { SortableOutline } from "./SortableOutline";
 import { useSidebarOutline, type OutlineSection } from "./useSidebarOutline";
 
 interface MenuItem {
@@ -45,7 +31,7 @@ interface MenuItem {
   icon?: string;
   disabled?: boolean;
   separatorBefore?: boolean;
-  children?: MenuItem[];
+  children?: readonly MenuItem[];
 }
 
 export interface RowCommands {
@@ -71,7 +57,7 @@ export function useSectionRows({ name, spaceId, ids, selected, searching }: Prop
     name === "spaces"
       ? new Set(
           Array.from(state.spaces.values())
-            .filter((s) => s.pinned)
+            .filter((s) => s.pinned && s.status === "active")
             .map((s) => String(s.id)),
         )
       : undefined;
@@ -88,20 +74,27 @@ export function useSectionRows({ name, spaceId, ids, selected, searching }: Prop
           );
         })
       : storage.saved;
-  const retained = name === "actions" ? leafIds(stored).filter((id) => !visible.has(id)) : [];
+  const retained =
+    name === "actions" || name === "spaces"
+      ? leafIds(stored).filter(
+          (id) => !visible.has(id) && (name === "actions" || state.spaces.has(id as SpaceId)),
+        )
+      : [];
   const sourceIds =
     name === "spaces" && searching
-      ? selectActiveSpaces(state).map((space) => space.id)
+      ? [
+          ...selectActiveSpaces(state).map((space) => space.id),
+          ...retained.filter((id) => state.spaces.get(id as SpaceId)?.status !== "active"),
+        ]
       : [...ids, ...retained];
   const tree = reconcileOutline(stored, sourceIds, pinned);
   const filtered =
     retained.length || searching ? filterOutline(tree, (id) => visible.has(id)) : tree;
   const rows = visibleOutline(filtered, selected ?? null, searching);
-  return { ...storage, tree, rows, pinned, name, searching };
+  return { ...storage, tree, filtered, rows, pinned, name, searching, selected, count: ids.length };
 }
 
-type Edit = { source: string; target?: string; rename?: boolean; name: string };
-type Drop = { source: string; target: string; side: Side };
+type Edit = { source: string; target?: string; kind: "add" | "rename" | "dissolve" };
 
 export function SidebarOutline({
   model,
@@ -111,19 +104,32 @@ export function SidebarOutline({
   children: RowRenderer;
 }) {
   const gt = useGT();
-  const { name, tree, rows, pinned, scope, save, searching, saved } = model;
+  const m = useMessages();
+  const { name, tree, rows, pinned, save, searching, saved, selected, count } = model;
+  const ungroupLabel = useUngroupLabel(name);
   const [dialog, setDialog] = useState<Edit | null>(null);
-  const list = useRef<HTMLDivElement>(null);
+  const list = useRef<HTMLUListElement>(null);
   const visible = new Map(rows.map((row) => [row.key, row]));
   const allRows = visibleOutline(tree, null, true);
-  const groups = allRows.filter((row) => row.group);
+  const groups = visibleOutline(model.filtered, null, true).filter((row) => row.group);
   const byKey = new Map(allRows.map((row) => [row.key, row]));
   const isPinned = (row: OutlineRow) =>
     pinned?.has(row.group ? leafIds(row.group.children)[0]! : row.key);
-  const canMove = ({ source, target, side }: Drop) => {
+  const activeGroups = new Set<string>();
+  for (
+    let parent = selected && byKey.get(selected)?.parent;
+    parent;
+    parent = byKey.get(parent)?.parent
+  )
+    activeGroups.add(parent);
+  const canMove = ({ source, target, side }: OutlineMove) => {
     const from = byKey.get(source);
     const to = byKey.get(target);
-    if (!from || !to || source === target || isPinned(from) !== isPinned(to)) return false;
+    if (!from || !to || source === target) return false;
+    // Ordering respects the pinned partition. Explicit membership changes may
+    // promote a group or take a Space out of a group containing pinned siblings.
+    if (side !== "inside" && from.parent === to.parent && isPinned(from) !== isPinned(to))
+      return false;
     if (from.group && locate(from.group.children, target)) return false;
     return (
       to.depth + (from.group ? groupHeight(from.group) : 0) + Number(side === "inside") <=
@@ -144,21 +150,32 @@ export function SidebarOutline({
     save(next);
     focusRow(key);
   };
-  const move = (drop: Drop) => {
+  const move = (drop: OutlineMove) => {
     if (!canMove(drop)) return;
     const { source, target, side } = drop;
     if (side === "inside" && !byKey.get(target)?.group) {
-      setDialog({ source, target, name: "" });
-    } else commit(moveEntry(tree, source, target, side), source);
+      setDialog({ source, target, kind: "add" });
+    } else {
+      // When the card joins a collapsed group, return focus to its visible heading.
+      let focus = source;
+      let parent = side === "inside" ? target : byKey.get(target)?.parent;
+      while (parent && source !== selected) {
+        const row = byKey.get(parent);
+        if (row?.group?.collapsed) focus = parent;
+        parent = row?.parent;
+      }
+      commit(moveEntry(tree, source, target, side), focus);
+    }
   };
-  const onPointerDown = useOutlineDrag({
-    scope,
-    enabled: !searching && !dialog,
-    canMove: (drop) => visible.has(drop.source) && visible.has(drop.target) && canMove(drop),
-    move,
-    groupLabel: gt`New group`,
-    joinLabel: gt`Move into group`,
-  });
+  const destinations = (key: string) =>
+    groups
+      .filter(
+        (dest) =>
+          dest.key !== byKey.get(key)?.parent &&
+          canMove({ source: key, target: dest.key, side: "inside" }),
+      )
+      .map((dest) => dest.group!)
+      .sort((a, b) => a.name.localeCompare(b.name));
   const neighbor = (key: string, delta: number) => {
     const found = locate(tree, key);
     if (!found) return;
@@ -196,9 +213,6 @@ export function SidebarOutline({
     const up = swapSpaces ? siblings[index - 1]?.key : neighbor(key, -1);
     const down = swapSpaces ? siblings[index + 1]?.key : neighbor(key, 1);
     if (!searching || swapSpaces) {
-      const destinations = groups.filter(
-        (dest) => dest.key !== parent && canMove({ source: key, target: dest.key, side: "inside" }),
-      );
       if (group) items.push({ id: "rename", label: gt`Rename group`, icon: "pencil" });
       items.push(
         {
@@ -224,17 +238,14 @@ export function SidebarOutline({
           },
         };
       }
-      if (!group && row.depth < groupDepthLimit)
-        items.push({ id: "new-group", label: gt`New group…`, icon: "folder-plus" });
-      if (destinations.length)
-        items.push({
-          id: "group",
-          label: gt`Move to group`,
-          icon: "folder",
-          children: destinations.map((dest) => ({ id: dest.key, label: dest.group!.name })),
-        });
-      if (parent) items.push({ id: "out", label: gt`Move out of group`, icon: "folder-up" });
-      if (group) items.push({ id: "ungroup", label: gt`Ungroup`, icon: "ungroup" });
+      // The native menu prefixes group ids with "group:" when dispatching.
+      const targets = destinations(key).map((g) => ({
+        id: g.id.slice("group:".length),
+        name: g.name,
+      }));
+      const allowNew = !group && row.depth < groupDepthLimit;
+      items.push(...outlineGroupItems({ grouped: !!parent, groups: targets, allowNew }, m));
+      if (group) items.push({ id: "dissolve", label: ungroupLabel, icon: "ungroup" });
       if (saved.length)
         items.push({
           id: "reset",
@@ -249,11 +260,10 @@ export function SidebarOutline({
       run(command) {
         if (searching || (swapSpaces && (command === "up" || command === "down"))) return;
         if (command === "up" || command === "down") step(key, command === "up" ? -1 : 1);
-        if (command === "new-group") setDialog({ source: key, name: "" });
-        if (command === "rename" && group)
-          setDialog({ source: key, name: group.name, rename: true });
-        if (command === "ungroup") changeGroup(key, "ungroup");
-        if (command === "out" && parent) move({ source: key, target: parent, side: "after" });
+        if (command === "group") setDialog({ source: key, kind: "add" });
+        if ((command === "rename" || command === "dissolve") && group)
+          setDialog({ source: key, kind: command });
+        if (command === "ungroup" && parent) move({ source: key, target: parent, side: "after" });
         if (command.startsWith("group:")) move({ source: key, target: command, side: "inside" });
         if (command === "reset") save([]);
       },
@@ -272,16 +282,18 @@ export function SidebarOutline({
     );
     if (choice) menu.run(choice);
   };
-  const submit = (edit: Edit) => {
-    const title = edit.name.trim();
-    if (!title) return;
+  const submit = (edit: Edit, title: string, existing?: SidebarGroup) => {
     setDialog(null);
     const { source, target } = edit;
     if (
       !visible.has(source) ||
+      searching ||
       (target && (!visible.has(target) || !canMove({ source, target, side: "inside" })))
     )
       return;
+    if (edit.kind === "dissolve") return changeGroup(source, "ungroup");
+    if (existing) return move({ source, target: existing.id, side: "inside" });
+    if (!title) return;
     const group = { name: title, id: "group:" + randomUUID() };
     const next = target
       ? moveEntry(tree, source, target, "inside", group)
@@ -294,126 +306,71 @@ export function SidebarOutline({
   };
   return (
     <>
-      <div
-        ref={list}
-        role={name === "actions" ? "list" : undefined}
-        className="flex min-w-0 flex-col gap-1.5"
-        onPointerDown={onPointerDown}
+      <SortableOutline
+        list={list}
+        rows={rows}
+        enabled={!searching && !dialog}
+        actions={name === "actions"}
+        activeGroups={activeGroups}
+        canMove={canMove}
+        move={move}
+        attributes={(row) => {
+          const { key, group, parent } = row;
+          const action = name === "actions" && !group;
+          return {
+            role: action ? "listitem" : "presentation",
+            "aria-posinset": action ? row.ordinal : undefined,
+            "aria-setsize": action ? count : undefined,
+            onContextMenu: group ? undefined : (e) => void openMenu(e, row),
+            onKeyDown: (e) => {
+              if (
+                searching ||
+                !e.currentTarget.contains(e.target as Node) ||
+                !e.altKey ||
+                e.ctrlKey ||
+                e.metaKey ||
+                e.shiftKey ||
+                !e.key.startsWith("Arrow")
+              )
+                return;
+              e.preventDefault();
+              e.stopPropagation();
+              if (e.key === "ArrowUp") step(key, -1);
+              if (e.key === "ArrowDown") step(key, 1);
+              if (e.key === "ArrowLeft" && parent)
+                move({ source: key, target: parent, side: "after" });
+              const prev = neighbor(key, -1);
+              if (e.key === "ArrowRight" && prev)
+                move({ source: key, target: prev, side: "inside" });
+            },
+          };
+        }}
       >
-        {rows.map((row) => {
-          const { key, group, depth, parent } = row;
-          return (
-            <div
-              key={key}
-              data-echo-outline-key={key}
-              role="presentation"
-              className="relative min-w-0 rounded-lg data-[echo-dragging]:opacity-40 data-[echo-drop=inside]:ring-2 data-[echo-drop=inside]:ring-primary"
-              style={depth ? { marginInlineStart: depth * 12 } : undefined}
-              onContextMenu={(e) => void openMenu(e, row)}
-              onKeyDown={(e) => {
-                if (
-                  searching ||
-                  !e.altKey ||
-                  e.ctrlKey ||
-                  e.metaKey ||
-                  e.shiftKey ||
-                  !e.key.startsWith("Arrow")
-                )
-                  return;
-                e.preventDefault();
-                e.stopPropagation();
-                if (e.key === "ArrowUp") step(key, -1);
-                if (e.key === "ArrowDown") step(key, 1);
-                if (e.key === "ArrowLeft" && parent)
-                  move({ source: key, target: parent, side: "after" });
-                const prev = neighbor(key, -1);
-                if (e.key === "ArrowRight" && prev)
-                  move({ source: key, target: prev, side: "inside" });
-              }}
-            >
-              {group ? (
-                <div className="group/outline relative flex h-7 min-w-0 items-center">
-                  <button
-                    type="button"
-                    data-sidebar-row={key}
-                    aria-keyshortcuts="Alt+ArrowUp Alt+ArrowDown Alt+ArrowLeft Alt+ArrowRight"
-                    data-sidebar-parent={parent ?? "section:" + name}
-                    aria-expanded={!group.collapsed || searching}
-                    disabled={searching}
-                    onClick={() => changeGroup(key, "toggle")}
-                    className="flex h-full min-w-0 flex-1 cursor-pointer items-center gap-2 rounded-md ps-1.5 pe-2.5 text-left text-sm font-medium text-sidebar-foreground/75 hover:bg-sidebar-row-hover hover:text-sidebar-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset focus-visible:outline-none any-pointer-coarse:pe-9"
-                  >
-                    <ChevronDownIcon
-                      className={cn(
-                        "size-3 shrink-0 text-icon-muted",
-                        group.collapsed && !searching && "-rotate-90",
-                      )}
-                    />
-                    <span className="min-w-0 flex-1 truncate">{group.name}</span>
-                    <span className="text-xs font-normal text-secondary-label tabular-nums not-any-pointer-coarse:group-any-hover/outline:opacity-0 not-any-pointer-coarse:group-has-[[data-sidebar-action-for]:focus-visible]/outline:opacity-0">
-                      {row.count}
-                    </span>
-                  </button>
-                  {!searching && (
-                    <Button
-                      data-sidebar-action-for={key}
-                      variant="ghost-muted"
-                      size="icon-xs"
-                      aria-label={gt`Group actions for ${{ name: group.name }}`}
-                      aria-haspopup="menu"
-                      className="absolute end-1 opacity-0 group-any-hover/outline:opacity-100 focus-visible:opacity-100 any-pointer-coarse:opacity-100"
-                      onClick={(event) => void openMenu(event, row)}
-                    >
-                      <MoreHorizontalIcon />
-                    </Button>
-                  )}
-                </div>
-              ) : (
-                children(row, () => commands(row))
-              )}
-            </div>
-          );
-        })}
-      </div>
+        {rows.map((row) =>
+          row.group ? (
+            <OutlineGroup
+              key={row.key}
+              row={row}
+              section={name}
+              active={activeGroups.has(row.key)}
+              searching={searching}
+              commands={() => commands(row)}
+              toggle={() => changeGroup(row.key, "toggle")}
+            />
+          ) : (
+            children(row, () => commands(row))
+          ),
+        )}
+      </SortableOutline>
       {dialog && (
-        <Dialog
-          open
-          onOpenChange={(open) => {
-            if (!open) setDialog(null);
-          }}
-        >
-          <DialogPopup className="max-w-sm">
-            <form
-              onSubmit={(e) => {
-                e.preventDefault();
-                submit(dialog);
-              }}
-            >
-              <DialogHeader>
-                <DialogTitle>{dialog.rename ? gt`Rename group` : gt`New group`}</DialogTitle>
-                <DialogDescription>{gt`Organize this section on this device.`}</DialogDescription>
-              </DialogHeader>
-              <DialogPanel>
-                <Input
-                  autoFocus
-                  aria-label={gt`Group name`}
-                  placeholder={gt`Group name`}
-                  maxLength={80}
-                  value={dialog.name}
-                  onChange={(e) => setDialog({ ...dialog, name: e.target.value })}
-                />
-              </DialogPanel>
-              <DialogFooter>
-                <DialogClose
-                  render={<Button type="button" variant="outline">{gt`Cancel`}</Button>}
-                />
-                <Button type="submit" disabled={!dialog.name.trim()}>
-                  {dialog.rename ? gt`Save` : gt`Create group`}
-                </Button>
-              </DialogFooter>
-            </form>
-          </DialogPopup>
-        </Dialog>
+        <OutlineGroupDialog
+          kind={dialog.kind}
+          section={name}
+          initialName={byKey.get(dialog.source)?.group?.name}
+          groups={dialog.kind === "add" && !dialog.target ? destinations(dialog.source) : undefined}
+          close={() => setDialog(null)}
+          submit={(title, existing) => submit(dialog, title, existing)}
+        />
       )}
     </>
   );

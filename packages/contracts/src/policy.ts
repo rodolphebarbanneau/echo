@@ -82,6 +82,14 @@ export type LearnedRule = typeof LearnedRule.Type;
 
 export const DEFAULT_PROTECTED_BRANCHES: ReadonlyArray<string> = ["main", "master", "production"];
 
+/** Space branch rules support exact names or a single trailing prefix wildcard. */
+export function matchesBranchRule(patterns: readonly string[], branch: string): boolean {
+  return patterns.some(
+    (pattern) =>
+      pattern === branch || (pattern.endsWith("*") && branch.startsWith(pattern.slice(0, -1))),
+  );
+}
+
 export const DEFAULT_ORCHESTRATOR_PROFILE: OrchestratorProfile = {
   provider: "claudeAgent",
   model: "claude-sonnet-4-6",

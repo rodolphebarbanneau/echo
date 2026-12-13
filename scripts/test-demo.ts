@@ -191,7 +191,7 @@ async function verifyQueueSizes(page: Page, base: string) {
   });
   const sidebar = page.locator("[data-app-sidebar]");
   const queue = sidebar.locator('[data-sidebar-section="actions"]');
-  const rows = queue.locator('[data-sidebar-row^="action:"]');
+  const rows = queue.locator('li[data-echo-outline-key]:not([inert]) [data-sidebar-row^="action:"]');
   const header = queue.locator('[data-sidebar-row="section:actions"]');
   try {
     for (size of [0, 1, 8, 50, 500]) {
@@ -347,6 +347,95 @@ async function verifyQueueSizes(page: Page, base: string) {
   );
 }
 
+// T3 paints glass on the card with attached options and on the shell or host
+// pseudo-element otherwise. A hidden pseudo-element can still report a blur.
+async function verifyComposerGlass(content: Locator) {
+  assert(await content.evaluate((element) => {
+    const shell = element.closest('[data-slot="composer-shell"]');
+    if (!shell) return false;
+    for (let node: Element | null = element; node; node = node.parentElement) {
+      for (const pseudo of [null, "::before"]) {
+        const style = getComputedStyle(node, pseudo);
+        if (style.display !== "none" && (!pseudo || style.content !== "none") &&
+            style.backdropFilter.includes("blur(")) return true;
+      }
+      if (node === shell) break;
+    }
+    return false;
+  }), "The composer should paint T3's glass surface over the content");
+}
+
+async function verifyMinimizedComposer(page: Page) {
+  const pill = page.locator("[data-echo-floating-composer-pill]:visible");
+  await verifyComposerGlass(pill);
+  assert(await pill.evaluate((element) => {
+    const mic = element.querySelector("[data-echo-floating-composer-mic]");
+    const send = element.querySelector('[aria-label="Send message"]');
+    if (!mic || !send) return false;
+    const bounds = mic.getBoundingClientRect();
+    const rem = parseFloat(getComputedStyle(document.documentElement).fontSize);
+    return element.getBoundingClientRect().width <= 32 * rem &&
+      bounds.width > 0 && bounds.width === bounds.height &&
+      bounds.width === send.getBoundingClientRect().width &&
+      parseFloat(getComputedStyle(mic).borderTopLeftRadius) >= bounds.width / 2;
+  }), "The compact pill should have a round microphone matching the send button");
+}
+
+async function verifyActionComposerScroll(page: Page) {
+  const selector = '[data-action-scroll] [data-slot="scroll-area-viewport"]';
+  const viewport = page.locator(selector).first();
+  const reply = page.locator("[data-action-reply]");
+  const editor = reply.locator("textarea");
+  const waitForEnd = () => page.waitForFunction((selector) => {
+    const view = document.querySelector(selector);
+    return view && view.scrollHeight > view.clientHeight &&
+      view.scrollHeight - view.scrollTop - view.clientHeight <= 1;
+  }, selector);
+  const options = page.getByRole("group", { name: "Action options" });
+  await options.waitFor();
+  await verifyComposerGlass(reply);
+  await waitForEnd();
+  assert(await reply.evaluate((element) => element.closest(".chat-composer-lane") !== null));
+  assert(await viewport.evaluate((view) =>
+    view.scrollHeight > view.clientHeight && view.getBoundingClientRect().bottom >= innerHeight - 1
+  ), "Approval evidence should scroll behind the composer to the bottom of the window");
+
+  // Neither the short options list nor the empty editor should absorb wheel events.
+  for (const target of [options, editor]) {
+    await target.hover();
+    await viewport.evaluate((view) => { view.scrollTop = 0; });
+    await page.mouse.wheel(0, 100);
+    await page.waitForFunction((selector) => (document.querySelector(selector)?.scrollTop ?? 0) > 0, selector);
+  }
+  await page.mouse.wheel(0, 3000);
+  await waitForEnd();
+  const end = await page.locator("[data-action-side-chat]").boundingBox();
+  const footer = await page.locator("[data-action-footer]").boundingBox();
+  assert(end && footer && end.y + end.height <= footer.y + 1, "The composer covers the final Action controls");
+  await shot("10-action-composer-end");
+
+  // Growing the composer should follow the end. A scrollable draft then owns
+  // wheel input until it runs out of room in the direction of travel.
+  await editor.fill("One more line\n".repeat(18));
+  await page.waitForFunction(() => {
+    const field = document.querySelector("[data-action-reply] textarea");
+    return field && field.scrollHeight > field.clientHeight;
+  });
+  await waitForEnd();
+  await editor.hover();
+  await editor.evaluate((field) => { field.scrollTop = field.scrollHeight; });
+  const position = await viewport.evaluate((view) => view.scrollTop);
+  await page.mouse.wheel(0, -60);
+  await page.waitForFunction(() => {
+    const field = document.querySelector("[data-action-reply] textarea");
+    return field && field.scrollTop + field.clientHeight < field.scrollHeight - 1;
+  });
+  assert.equal(await viewport.evaluate((view) => view.scrollTop), position,
+    "Scrolling a long draft also scrolled the evidence");
+  await editor.fill("");
+  await viewport.evaluate((view) => { view.scrollTop = 0; });
+}
+
 async function verifyHoverControl(target: Locator, label: string) {
   await target.hover();
   assert(
@@ -393,6 +482,114 @@ async function scopePickerLayout(popup: Locator, count = 2) {
       options,
     };
   }, count);
+}
+
+/** Starts and finishes in the seeded Kestrel Space settings with automation on. */
+async function verifyWorkerAutomation(page: Page) {
+  const rules = page.locator("#space-rules");
+  const name = "Automate routine worker tasks";
+  const toggle = rules.getByRole("switch", { name, exact: true });
+  const ready = (checked: boolean) =>
+    rules.getByRole("switch", { name, checked, disabled: false }).waitFor();
+  const scope = (space: string) =>
+    page.getByRole("button", { name: "Space scope: " + space, exact: true });
+  await scope("Kestrel").waitFor();
+  await rules.getByRole("heading", { name: "Automation & approvals", exact: true }).waitFor();
+  await ready(true);
+  assert.equal(await rules.getByRole("switch").count(), 1, "Fixed approvals must not look editable");
+  await rules.getByText("Always requires approval", { exact: true }).waitFor();
+  await rules.evaluate((el) => el.scrollIntoView({ block: "center" }));
+  await shot("09-worker-automation");
+
+  // Hold a rejected update until the pending state has actually painted.
+  const rpc = "**/api/echo/rpc";
+  const reject = Promise.withResolvers<void>();
+  await page.route(rpc, async (route) => {
+    if (route.request().postDataJSON()?.method !== "echo.policy.update") return route.continue();
+    await reject.promise;
+    await route.fulfill({
+      status: 409,
+      json: { ok: false, error: { code: "conflict", reason: "Test policy conflict" } },
+    });
+  });
+  try {
+    await toggle.click();
+    await rules.getByRole("switch", { name, checked: false, disabled: true }).waitFor();
+    reject.resolve();
+    await page.getByText("Couldn’t save worker automation", { exact: true }).first().waitFor();
+    await ready(true);
+  } finally {
+    reject.resolve();
+    await page.unroute(rpc);
+  }
+
+  const spaceId = new URL(page.url()).searchParams.get("spaceId");
+  assert(spaceId);
+  const save = async (value: boolean, activate: () => Promise<void>) => {
+    const [response] = await Promise.all([
+      page.waitForResponse((response) =>
+        response.url().endsWith("/api/echo/rpc") && response.request().method() === "POST" &&
+        response.request().postDataJSON()?.method === "echo.policy.update",
+      ),
+      activate(),
+    ]);
+    const payload = response.request().postDataJSON().payload;
+    assert.equal(payload.spaceId, spaceId);
+    assert.deepEqual(payload.patch, { handleSmallThings: value });
+    const { ok, result, error } = await response.json();
+    assert(ok, JSON.stringify(error));
+    assert.equal(result.handleSmallThings, value);
+    await ready(value);
+  };
+  await save(false, () => rules.locator("label").filter({ hasText: name }).click());
+  await scope("Kestrel").click();
+  await page.getByRole("menuitemradio", { name: /Loftline/ }).click();
+  await scope("Loftline").waitFor();
+  await ready(true);
+  await scope("Loftline").click();
+  await page.getByRole("menuitemradio", { name: /Kestrel/ }).click();
+  await scope("Kestrel").waitFor();
+  await ready(false);
+  await page.reload();
+  await ready(false);
+  await save(true, () => toggle.press("Space"));
+  await page.reload();
+  await ready(true);
+
+  const session = "**/api/auth/session*";
+  await page.route(session, async (route) => {
+    const response = await route.fetch();
+    const current = await response.json();
+    const withoutWrite = (scope: string) => scope !== "settings:write";
+    await route.fulfill({
+      response,
+      json: {
+        ...current,
+        scopes: current.scopes.filter(withoutWrite),
+        permissions: current.permissions.filter(withoutWrite),
+      },
+    });
+  });
+  try {
+    await page.reload();
+    await rules.getByText(/You need permission to edit settings/).waitFor();
+    await rules.getByRole("switch", { name, checked: true, disabled: true }).waitFor();
+  } finally {
+    await page.unroute(session);
+  }
+
+  // The initial snapshot still succeeds when only live updates are unavailable.
+  const events = "**/api/echo/events*";
+  await page.route(events, (route) => route.abort());
+  try {
+    await page.reload();
+    await rules.getByText(/Reconnect to the Master/).waitFor();
+    await rules.getByRole("switch", { name, checked: true, disabled: true }).waitFor();
+  } finally {
+    await page.unroute(events);
+  }
+  await ready(true);
+  console.log("Verified fixed approvals, automation rollback, keyboard, Space isolation, persistence, read-only access and reconnect.");
 }
 
 /** Use the linked Project as the reference for the selected Space at both breakpoints. */
@@ -490,6 +687,222 @@ async function settingsDetailLayout(page: Page, kind: "Space" | "Project") {
   return { desktop, compact };
 }
 
+/** A lost event stream leaves the snapshot usable. Only the visible conversation shows the warning. */
+async function verifyOrchestratorOffline(page: Page, base: string) {
+  const events = "**/api/echo/events*";
+  const banner = page.getByRole("status").filter({ hasText: "Live updates paused" });
+  const conversation = page.locator("[data-orbit-conversation-canvas]");
+  await page.goto(base + "/echo/orchestrator");
+  await page.locator("[data-echo-orchestrator-chat]").waitFor();
+  await page.route(events, (route) => route.abort());
+  try {
+    await page.reload();
+    await banner.first().waitFor();
+    assert.equal(await banner.count(), 1);
+    await page.goto(base + "/echo/orbit");
+    await banner.first().waitFor();
+    await page.keyboard.press("c");
+    await conversation.locator("[data-echo-orchestrator-chat]").waitFor();
+    await conversation.getByText("Live updates paused. Reconnecting…").waitFor();
+    assert.equal(await banner.count(), 1, "Orbit and the conversation must not both show a banner");
+  } finally {
+    await page.unroute(events);
+  }
+  await banner.waitFor({ state: "hidden" });
+  await conversation.locator("[data-echo-orchestrator-chat]").waitFor();
+  console.log("Verified a single stale-data warning in standard and Orbit conversations and reconnect.");
+}
+
+/** Orbit should dock surfaces beside the live conversation and retain a sheet on phones. */
+async function verifyOrbitOrchestratorPanel(page: Page) {
+  const desktop = page.viewportSize()!;
+  const header = page.locator("[data-orbit-topbar]");
+  const chat = page.locator("[data-orbit-conversation-canvas] [data-echo-orchestrator-chat]");
+  const panel = page.locator("[data-echo-orchestrator-right-panel]");
+  const bar = panel.locator("[data-right-panel-tabbar]");
+  const divider = page.getByRole("separator", { name: "Resize surface panel" });
+  const toggle = "[data-right-panel-toggle]";
+  const fullscreen = "[data-orbit-fullscreen-btn]";
+  const verifyTools = async (owner: Locator) => {
+    for (const selector of [toggle, fullscreen, "[data-orbit-exit-btn]", "[data-echo-corner-menu]"]) {
+      await owner.locator(selector).waitFor();
+      assert.equal(await page.locator(selector + ":visible").count(), 1, "Duplicate " + selector);
+    }
+  };
+  await verifyTools(header);
+  const corner = "[data-echo-corner-menu]";
+  const closedCorner = await header.locator(corner).boundingBox();
+  await header.locator(toggle).click();
+  await divider.waitFor();
+  await verifyTools(bar);
+  assert.equal((await bar.locator(corner).boundingBox())!.x, closedCorner!.x, "Window controls moved");
+  const assertNeutralDivider = async () => {
+    await page.waitForFunction(() => {
+      const handle = document.querySelector('[aria-label="Resize surface panel"]');
+      const panel = handle?.closest("aside");
+      return handle?.firstElementChild && panel &&
+        getComputedStyle(handle.firstElementChild).backgroundColor === getComputedStyle(panel).borderLeftColor;
+    });
+  };
+  await divider.hover();
+  await assertNeutralDivider();
+  const [path, tabs, conversation] = await Promise.all([
+    header.locator(".ob-crumb").boundingBox(),
+    bar.boundingBox(),
+    chat.boundingBox(),
+  ]);
+  assert(path && tabs && conversation);
+  assert(path.x + path.width <= tabs.x + 1, "Orbit path overlaps panel tabs");
+  assert(conversation.x + conversation.width <= tabs.x + 1, "Panel overlays Orbit chat");
+  assert(Math.abs(path.y + path.height / 2 - (tabs.y + tabs.height / 2)) <= 1, "Misaligned headers");
+  assert(Math.abs(tabs.y + tabs.height - conversation.y) <= 1, "Panel adds a second header row");
+  await panel.locator('[data-echo-surface-option="history"]').click();
+  const history = panel.locator("[data-echo-orchestrator-history]");
+  await history.getByText("No previous conversations yet.").waitFor();
+  await bar.getByRole("button", { name: "Add panel surface" }).click();
+  await page.getByRole("menuitem", { name: /^Actions/ }).click();
+  await panel.locator("[data-echo-actions-surface]").waitFor();
+  await bar.getByRole("tab", { name: "History" }).click();
+  await history.waitFor();
+  await divider.press("ArrowLeft");
+  assert((await bar.boundingBox())!.width > tabs.width, "Keyboard resize did not widen Orbit panel");
+  await divider.press("Home");
+  assert.equal((await bar.boundingBox())!.width, tabs.width);
+  await assertNeutralDivider();
+  await shot("02-orbit-panel-docked");
+
+  await bar.getByLabel("Maximize panel", { exact: true }).click();
+  await chat.waitFor({ state: "hidden" });
+  assert(Math.abs((await panel.boundingBox())!.width - desktop.width) <= 1);
+  await verifyTools(bar);
+  await bar.locator(fullscreen + " .lucide-expand").waitFor();
+  if (await page.evaluate(() => document.fullscreenEnabled)) {
+    await bar.locator(fullscreen).click();
+    await bar.locator(fullscreen + " .lucide-shrink").waitFor();
+    await bar.locator(fullscreen).click();
+    await bar.locator(fullscreen + " .lucide-expand").waitFor();
+  }
+  await bar.getByLabel("Restore panel size", { exact: true }).click();
+  await chat.waitFor();
+  await divider.waitFor();
+  await bar.locator(toggle).click();
+  await panel.waitFor({ state: "hidden" });
+  await verifyTools(header);
+
+  await page.setViewportSize({ width: 390, height: 844 });
+  await header.locator(toggle).click();
+  await page.getByRole("dialog", { name: "Orchestrator surfaces" }).waitFor();
+  await history.waitFor();
+  assert.equal(await divider.count(), 0, "A mobile sheet cannot have a desktop divider");
+  await page.keyboard.press("Escape");
+  await panel.waitFor({ state: "hidden" });
+  await chat.waitFor();
+  await page.setViewportSize(desktop);
+  await verifyTools(header);
+  console.log("Verified Orbit panel docking, tabs, resize, maximize, fullscreen and mobile sheet.");
+}
+
+async function verifyTitleMenus(page: Page, base: string) {
+  const title = page.locator('[aria-current="page"] [data-echo-title-switcher]');
+  const popup = page.locator("[data-breadcrumb-picker]");
+  const options = popup.getByRole("option");
+  async function switchTo(from: string, search: string, expectedCount?: number) {
+    await title.filter({ hasText: from }).click();
+    await options.first().waitFor();
+    if (expectedCount !== undefined) assert.equal(await options.count(), expectedCount);
+    await popup.locator("input").fill(search);
+    await options.filter({ hasText: search }).first().waitFor();
+    await popup.locator("input").press("Enter");
+    await title.filter({ hasText: search }).waitFor();
+    await popup.waitFor({ state: "hidden" });
+  }
+  const sidebar = page.locator("[data-app-sidebar]");
+  const rows = sidebar.locator('[data-sidebar-row^="action:"]');
+  const row = rows.filter({ hasText: "Publish @loftline" }).first();
+  const actionId = (await row.getAttribute("data-sidebar-row"))!.slice("action:".length);
+  const spaceId = await sidebar
+    .locator('button[data-space-id][title="Loftline"]')
+    .getAttribute("data-space-id");
+  assert(spaceId);
+  const count = await rows.count();
+  await row.click();
+  await switchTo("Publish @loftline", "Configure staging canary", count);
+  await page
+    .getByRole("group", { name: new RegExp("of " + count + " · Root$") })
+    .first()
+    .waitFor();
+  await page.goBack();
+  await title.filter({ hasText: "Publish @loftline" }).waitFor();
+  await page.goto(base + "/echo/orbit/actions/" + actionId);
+  await switchTo("Publish @loftline", "Drop WebGL", 4);
+  await page.goto(base + "/echo/spaces/" + spaceId);
+  const goal = sidebar
+    .locator('[data-sidebar-row^="goal:"]')
+    .filter({ hasText: "Zero-allocation" })
+    .first();
+  const goalId = (await goal.getAttribute("data-sidebar-row"))!.slice("goal:".length);
+  await goal.click();
+  await switchTo("Zero-allocation", "Viewer review", 2);
+  await page.goto(base + "/echo/orbit/spaces/" + spaceId + "/goals/" + goalId);
+  await switchTo("Zero-allocation", "Viewer review", 2);
+
+  await page.goto(base + "/echo/orbit");
+  await page.locator(".ob-root").waitFor();
+  await page.keyboard.press("c");
+  const conversation = page.locator("[data-orbit-conversation-canvas]");
+  const chat = conversation.locator("[data-echo-orchestrator-chat]");
+  const editor = chat.locator('[contenteditable="true"]');
+  await editor.click();
+  const rootThread = await chat.getAttribute("data-side-chat-pane");
+  assert(rootThread);
+  await page.keyboard.insertText("Unsent Root message");
+  await editor.filter({ hasText: "Unsent Root message" }).waitFor();
+  await title.click();
+  await page
+    .locator("[data-orchestrator-scope-picker]")
+    .getByRole("option")
+    .filter({ hasText: "Loftline" })
+    .click();
+  await page.waitForURL("**/echo/orbit/spaces/" + spaceId);
+  // The URL changes before React commits the new conversation. Check the
+  // destination editor immediately on mount, including its thread identity.
+  await conversation.and(page.locator(`[data-echo-orch-scope="${spaceId}"]`)).waitFor();
+  await editor.waitFor();
+  const spaceThread = await chat.getAttribute("data-side-chat-pane");
+  assert(spaceThread && spaceThread !== rootThread, "A Space must open its own Orchestrator thread");
+  assert.equal((await editor.innerText()).trim(), "");
+  await editor.click();
+  await page.keyboard.insertText("Unsent Loftline message");
+  await editor.filter({ hasText: "Unsent Loftline message" }).waitFor();
+  await verifyOrbitOrchestratorPanel(page);
+  await editor.filter({ hasText: "Unsent Loftline message" }).waitFor();
+  await page.locator('[data-orbit-history] button[aria-label="Back"]').click();
+  await editor.filter({ hasText: "Unsent Root message" }).waitFor();
+  await editor.press("ControlOrMeta+a");
+  await editor.press("Backspace");
+  await page.locator('[data-orbit-history] button[aria-label="Forward"]').click();
+  await editor.filter({ hasText: "Unsent Loftline message" }).waitFor();
+  // Both presentation switches must carry the Space, draft and active surface.
+  await page.locator("[data-orbit-topbar] [data-right-panel-toggle]").click();
+  const bar = page.locator("[data-right-panel-tabbar]");
+  const activeHistory = bar.getByRole("tab", { name: "History", selected: true });
+  await activeHistory.waitFor();
+  await bar.locator("[data-orbit-exit-btn]").click();
+  await page.locator("[data-echo-orchestrator-view] [data-echo-orchestrator-history]").waitFor();
+  await activeHistory.waitFor();
+  await bar.locator("[data-echo-overview-trigger]").click();
+  await editor.filter({ hasText: "Unsent Loftline message" }).waitFor();
+  await activeHistory.waitFor();
+  await bar.locator("[data-right-panel-toggle]").click();
+  await editor.press("ControlOrMeta+a");
+  await editor.press("Backspace");
+  await page.goto(base + "/echo");
+  await sidebar.locator('[data-sidebar-section="spaces"]').waitFor();
+  console.log(
+    "Verified title search, queue and Space boundaries, Orbit History and draft restoration.",
+  );
+}
+
 /** Switch live conversations with a pinned Space, unsent drafts and an open Actions panel. */
 async function verifyOrchestratorSwitcher(page: Page) {
   const sidebar = page.locator("[data-app-sidebar]");
@@ -517,21 +930,29 @@ async function verifyOrchestratorSwitcher(page: Page) {
   const option = (name: string) => options.filter({ has: page.getByText(name, { exact: true }) });
   const chat = view.locator("[data-echo-orchestrator-chat]");
   const editor = chat.locator('[contenteditable="true"]');
-  const waiting = view.locator("[data-echo-orch-waiting-badge]");
   const panel = view.locator("[data-echo-orchestrator-right-panel]");
+  const openActions = async (count: number) => {
+    await view.locator("[data-right-panel-toggle]").click();
+    const actions = panel.locator('[data-echo-surface-option="actions"]');
+    await actions.locator(`[aria-label="${count} waiting"]`).waitFor();
+    await panel.locator('[data-echo-surface-option="history"]').waitFor();
+    await actions.click();
+    await panel.getByRole("tab", {name: /^Open/}).click();
+  };
   const filter = panel.getByLabel("Search actions and decisions", { exact: true });
   const board = page.getByRole("navigation", { name: "Board path" });
 
-  const verifyScope = async ({ name, id, pending }: typeof root, draft = "") => {
+  const verifyScope = async ({ name, id }: typeof root, draft = "") => {
     const path = id === "root" ? "/echo/orchestrator" : `/echo/spaces/${id}/orchestrator`;
     await page.waitForURL((url) => url.pathname === path);
     await popup.waitFor({ state: "hidden" });
-    await switcher.and(page.locator(`[data-echo-workspace="${id}"]`)).waitFor();
+    await view.locator(`[data-echo-workspace="${id}"]`).waitFor();
+    await view.locator('[aria-current="page"] [data-echo-orchestrator-switcher]').waitFor();
     const sidebarScope = id === "root"
       ? '[data-sidebar-section="spaces"]'
       : `[data-space-switcher][aria-label*="${name}"]`;
     await sidebar.locator(sidebarScope).waitFor();
-    assert.equal(await waiting.getAttribute("aria-label"), `${pending} waiting on you`);
+    assert.equal(await view.locator("header [data-echo-orch-waiting-badge]").count(), 0);
     await editor.waitFor();
     if (draft) await editor.filter({ hasText: draft }).waitFor();
     assert.equal((await editor.innerText()).trim(), draft, `Unexpected draft in ${name}`);
@@ -553,7 +974,7 @@ async function verifyOrchestratorSwitcher(page: Page) {
   await editor.focus();
   await page.keyboard.insertText(rootDraft);
   await editor.filter({ hasText: rootDraft }).waitFor();
-  await waiting.click();
+  await openActions(root.pending);
   await filter.fill("Publish @loftline");
   await switcher.click();
   await option("Root").locator("svg.lucide-check").waitFor();
@@ -583,7 +1004,7 @@ async function verifyOrchestratorSwitcher(page: Page) {
   const kestrelThread = await verifyScope(kestrel);
   assert.notEqual(kestrelThread, rootThread);
   assert.equal(await panel.count(), 0, "Root's open right panel followed the conversation");
-  await waiting.click();
+  await openActions(kestrel.pending);
   await filter.waitFor();
   assert.equal(await filter.inputValue(), "", "Kestrel inherited Root's search");
   assert.equal(await panel.locator("[data-action-surface-row]").count(), kestrel.pending);
@@ -600,7 +1021,7 @@ async function verifyOrchestratorSwitcher(page: Page) {
   const loftlineThread = await verifyScope(loftline);
   assert.equal(new Set([rootThread, kestrelThread, loftlineThread]).size, 3);
   assert.equal(await panel.count(), 0);
-  await waiting.click();
+  await openActions(loftline.pending);
   await filter.fill("Publish @loftline");
   await sidebar.getByRole("button", { name: "Go back", exact: true }).click();
   assert.equal(await verifyScope(kestrel, spaceDraft), kestrelThread);
@@ -631,6 +1052,12 @@ async function verifyGoalSwitcher(page: Page) {
   const title = "Zero-allocation camera spring pipeline";
   const row = sidebar.locator(`[data-sidebar-row^="goal:"][title="${title}"]`);
   const goalId = (await row.getAttribute("data-sidebar-row"))!.slice("goal:".length);
+  const restingBackground = async () => {
+    await popup.waitFor({ state: "hidden" });
+    await page.mouse.move(0, 0);
+    return trigger.evaluate((button) => getComputedStyle(button).backgroundColor);
+  };
+  const boardBackground = await restingBackground();
   const open = async () => {
     await popup.waitFor({ state: "hidden" });
     await trigger.click();
@@ -669,6 +1096,8 @@ async function verifyGoalSwitcher(page: Page) {
   await input.press("Enter");
   await page.waitForURL((url) => url.pathname === spacePath + "/goals/" + goalId);
   await row.and(sidebar.locator('[aria-current="page"]')).waitFor();
+  assert.equal(await restingBackground(), boardBackground, "Selecting a goal must not highlight the closed picker");
+  await shot("03-selected-goal-closed");
   await open();
   await option(title).locator("svg.lucide-check").waitFor();
   assert.equal(await option(title).getAttribute("aria-selected"), "true");
@@ -682,6 +1111,7 @@ async function verifyGoalSwitcher(page: Page) {
   await option("All goals").locator("svg.lucide-check").waitFor();
   await option(title).click();
   await page.waitForURL((url) => url.pathname === spacePath + "/goals/" + goalId);
+  assert.equal(await restingBackground(), boardBackground, "Mouse selection must leave the picker at rest");
   await open();
   await option("All goals").click();
   await page.waitForURL((url) => url.pathname === spacePath);
@@ -924,6 +1354,10 @@ async function verifyLongPickers(page: Page, spaceUrl: string) {
     await goals.getByRole("option", { name: /Milestone 80\s*Achieved/ }).waitFor();
     await field.press("Enter");
     await page.waitForURL((url) => url.pathname.endsWith("/goals/goal_picker_80"));
+    // The router can update the URL before committing the new goal. The
+    // virtualized list reads the selected goal when the popup opens.
+    await page.getByRole("heading", { name: "Milestone 80", level: 1, exact: true }).waitFor();
+    await goals.waitFor({ state: "hidden" });
     await goalTrigger.click();
     const selected = goals.getByRole("option", { name: /Milestone 80/, selected: true });
     await selected.waitFor();
@@ -937,6 +1371,747 @@ async function verifyLongPickers(page: Page, spaceUrl: string) {
   } finally {
     await page.unroute(rpc);
   }
+}
+
+async function verifyBoardLayoutCapability(page: Page, base: string) {
+  const rpc = "**/api/echo/rpc";
+  await page.route(rpc, async (route) => {
+    if (route.request().postDataJSON()?.method !== "echo.hello") return route.continue();
+    const response = await route.fetch();
+    const body = await response.json();
+    assert(body.result.capabilities.includes("boards.layout.rows"));
+    body.result.capabilities = body.result.capabilities.filter((name: string) => name !== "boards.layout.rows");
+    await route.fulfill({ response, json: body });
+  });
+  try {
+    await page.goto(base + "/echo");
+    await page.locator("[data-board-grid]").waitFor();
+    await page.getByRole("button", { name: "Edit the board" }).click();
+    await page.getByText(/Update or restart the Echo Master/).first().waitFor();
+    assert.equal(await page.locator("[data-board-layout-toolbar], [data-board-drag]").count(), 0);
+    await page.goto(base + "/settings/widgets");
+    const width = page.locator('[aria-label="Widget width for Brief"]');
+    await width.waitFor();
+    assert.equal(await width.getAttribute("role"), null, "Widths must be read-only on an older Master");
+  } finally {
+    await page.unroute(rpc);
+  }
+}
+
+async function verifyBoardTouch(page: Page, tile: Locator) {
+  const session = await page.context().newCDPSession(page);
+  const touch = (type: "touchStart" | "touchMove" | "touchEnd", x = 0, y = 0) =>
+    session.send("Input.dispatchTouchEvent", {
+      type,
+      touchPoints: type === "touchEnd" ? [] : [{ x, y, id: 0 }],
+    });
+  try {
+    await session.send("Emulation.setTouchEmulationEnabled", { enabled: true, maxTouchPoints: 1 });
+    const box = await tile.boundingBox();
+    assert(box && box.height >= 144);
+    const x = box.x + box.width / 2;
+    const y = box.y + 120;
+    const move = page.locator("[data-board-move]");
+    await touch("touchStart", x, y);
+    for (let i = 1; i <= 8; i++) await touch("touchMove", x, y - i * 10);
+    // Let the scroll settle before lifting the finger to avoid a momentum fling.
+    await delay(150);
+    await touch("touchEnd");
+    const after = await tile.boundingBox();
+    assert(after && after.y < box.y - 20, "Swiping the widget body should scroll the board");
+    assert.equal(await move.count(), 0, "A swipe should not select a widget");
+    await tile.evaluate((element) => element.scrollIntoView({ block: "start" }));
+    const start = await tile.boundingBox();
+    assert(start);
+    await touch("touchStart", x, start.y + 90);
+    await touch("touchEnd");
+    await move.waitFor();
+  } finally {
+    await session.send("Emulation.setTouchEmulationEnabled", { enabled: false });
+    await session.detach();
+  }
+}
+
+async function verifyBoardLayout(page: Page, base: string) {
+  const button = (name: string) => page.getByRole("button", { name, exact: true });
+  const grid = page.locator("[data-board-grid]");
+  const selector = '[data-board-grid] > article[data-board-tile="bw_root_brief"]';
+  const brief = page.locator(selector);
+  const at = (column: number, width: number) =>
+    page.locator(`${selector}[data-row="0"][data-column="${column}"][data-width="${width}"]`).waitFor();
+  const save = async (edit: () => Promise<void>) => {
+    const [response] = await Promise.all([
+      page.waitForResponse((response) =>
+        response.url().endsWith("/api/echo/rpc") && response.request().method() === "POST" &&
+        response.request().postDataJSON().method === "echo.boards.setLayout",
+      ),
+      edit(),
+    ]);
+    const saved = await response.json();
+    assert.equal(saved.ok, true, JSON.stringify(saved.error));
+  };
+  const startDrag = async (handle: Locator, columns: number, dy = 0) => {
+    await handle.hover();
+    const box = await handle.boundingBox();
+    const board = await grid.boundingBox();
+    assert(box && board);
+    const x = box.x + box.width / 2;
+    const y = box.y + box.height / 2;
+    await page.mouse.move(x, y);
+    await page.mouse.down();
+    await page.mouse.move(x + columns * board.width / 12, y + dy, { steps: 8 });
+  };
+  const layoutOptions = button("Layout options");
+  const layoutItem = (name: string) => page.getByRole("menuitem", { name, exact: true });
+  const layoutCommand = async (name: string) => {
+    await layoutOptions.click();
+    await save(() => layoutItem(name).click());
+  };
+  const widthSelect = page.getByRole("combobox", { name: "Set widget width" });
+  const widthOption = (columns: number) => page.getByRole("option", {
+    name: Math.round(columns / 12 * 100) + "% " + columns + " columns", exact: true,
+  });
+  const setWidth = async (columns: number) => {
+    await widthSelect.click();
+    await save(() => widthOption(columns).click());
+  };
+  const heightSelect = page.getByRole("button", { name: /^Set widget height,/ });
+  const customHeight = page.getByLabel("Custom height in rows");
+  const setHeight = async (rows: number) => {
+    await heightSelect.click();
+    if (!rows) {
+      await save(() => button("Fit content").click());
+      return;
+    }
+    await customHeight.fill(String(rows));
+    await save(() => button("Apply").click());
+  };
+  const checkSizeControls = async (expected: string[]) => {
+    const toolbar = page.locator("[data-board-layout-toolbar]");
+    await toolbar.locator('[data-board-height-value]').filter({ hasText: expected.at(-1)! }).waitFor();
+    const values = await toolbar.evaluate((root) => {
+      const bounds = root.getBoundingClientRect();
+      return [...root.querySelectorAll<HTMLElement>('[data-slot="select-value"], [data-board-height-value]')].map((value) => {
+        const trigger = value.closest("button")!;
+        const box = trigger.getBoundingClientRect();
+        return {
+          text: value.innerText.trim(),
+          fits: value.scrollWidth <= value.clientWidth && trigger.scrollWidth <= trigger.clientWidth &&
+            box.left >= bounds.left && box.right <= bounds.right,
+        };
+      });
+    });
+    assert.deepEqual(values, expected.map((text) => ({ text, fits: true })),
+      "The toolbar must show each complete size and unit");
+  };
+
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  await page.goto(base + "/echo");
+  await at(0, 12);
+  await button("Edit the board").click();
+  const grip = brief.locator("[data-board-drag]");
+  const second = grid.locator(':scope > article[aria-label="By space"]');
+  await page.locator('[data-board-layout-toolbar] [data-slot="settings-group"]').waitFor();
+  const from = await grip.boundingBox();
+  const to = await second.boundingBox();
+  assert(from && to);
+  const columnBackdrop = grid.locator(":scope > .grid.grid-cols-12");
+  assert.equal(await columnBackdrop.count(), 0, "Keep empty space clear in the board editor");
+  await startDrag(grip, 0, to.y + 24 - (from.y + from.height / 2));
+  const indicator = grid.locator("[data-board-drop-target]");
+  await indicator.waitFor();
+  const dragLabel = page.locator("[data-drag-overlay-widget]");
+  const dragBox = await dragLabel.boundingBox();
+  assert(dragBox && dragBox.height < 50 && dragBox.width <= 256, "The preview must leave its destination visible");
+  await page.mouse.move(30, 180);
+  await dragLabel.filter({ hasText: "Release to cancel" }).waitFor();
+  await indicator.waitFor({ state: "hidden" });
+  await page.mouse.up();
+  await dragLabel.waitFor({ state: "detached" });
+  assert(await button("Undo layout change").isDisabled(), "Releasing over the sidebar must cancel the move");
+  await at(0, 12);
+  await startDrag(grip, 0, to.y + 24 - (from.y + from.height / 2));
+  await indicator.waitFor();
+  assert.equal(await columnBackdrop.count(), 0, "Only highlight the drop destination while moving");
+  const marker = await indicator.boundingBox();
+  const duringDrag = await second.boundingBox();
+  assert(marker && duringDrag && Math.abs(marker.y - to.y) < 1 &&
+    Math.abs(duringDrag.y - to.y) < 1, "The drop target must stay under the pointer");
+  await save(() => page.mouse.up());
+  await page.locator(selector + '[data-row="1"]').waitFor();
+  assert.equal(await second.getAttribute("data-row"), "0", "Drop exchanges unequal-height rows");
+  await save(() => button("Undo layout change").click());
+  await at(0, 12);
+  await page.locator(selector + ":focus").waitFor();
+  await save(() => page.keyboard.press("Control+Shift+z"));
+  await page.locator(selector + '[data-row="1"]').waitFor();
+  await save(() => page.keyboard.press("Control+z"));
+  await at(0, 12);
+  await brief.click();
+  await checkSizeControls(["100%", "Fit content"]);
+  await heightSelect.click();
+  for (const draft of ["2", "25", "4.5"]) {
+    await customHeight.fill(draft);
+    assert.equal(await customHeight.getAttribute("aria-invalid"), "true");
+    assert(await button("Apply").isDisabled());
+  }
+  await customHeight.fill("");
+  assert(await button("Apply").isDisabled());
+  await customHeight.fill("5");
+  await page.keyboard.press("Escape");
+  await customHeight.waitFor({ state: "hidden" });
+  assert.equal(await brief.getAttribute("data-height"), "0", "Cancel keeps automatic sizing");
+  await heightSelect.click();
+  await save(() => button("Compact 3 rows").click());
+  await checkSizeControls(["100%", "3 rows"]);
+  await heightSelect.click();
+  assert(await button("Decrease height").isDisabled());
+  await save(() => button("Fit content").click());
+  await setHeight(24);
+  await checkSizeControls(["100%", "24 rows"]);
+  await heightSelect.click();
+  assert(await button("Increase height").isDisabled());
+  await page.keyboard.press("Escape");
+  await customHeight.waitFor({ state: "hidden" });
+  await shot("19-board-full-width");
+  const viewport = page.viewportSize()!;
+  const margin = viewport.width - await grid.evaluate((node) => node.clientWidth);
+  for (const width of [720, 719, 600]) {
+    await page.setViewportSize({ width: width + margin, height: viewport.height });
+    await checkSizeControls(["100%", "24 rows"]);
+  }
+  await page.setViewportSize(viewport);
+  await save(() => button("Undo layout change").click());
+  await checkSizeControls(["100%", "Fit content"]);
+  await save(() => brief.press("Shift+ArrowLeft"));
+  await at(0, 11);
+  await checkSizeControls(["92%", "Fit content"]);
+  await brief.press("ArrowRight");
+  await at(0, 11);
+  // A rejected edit must preserve the previous successful edit and its history.
+  const rpc = "**/api/echo/rpc";
+  await page.route(rpc, async (route) => {
+    if (route.request().postDataJSON()?.method !== "echo.boards.setLayout") return route.continue();
+    await route.fulfill({
+      status: 409,
+      json: { ok: false, error: { code: "conflict", reason: "Test layout conflict" } },
+    });
+  });
+  try {
+    await brief.press("Shift+ArrowLeft");
+    await page.getByText("Could not save board layout", { exact: true }).first().waitFor();
+    await at(0, 11);
+    assert(await button("Undo layout change").isEnabled());
+  } finally {
+    await page.unroute(rpc);
+  }
+  await save(() => button("Undo layout change").click());
+  await at(0, 12);
+  await save(() => button("Redo layout change").click());
+  await at(0, 11);
+
+  await startDrag(brief.locator('[data-board-resize="right"]'), -2, 80);
+  await save(() => page.mouse.up());
+  await at(0, 9);
+  const height = Number(await brief.getAttribute("data-height"));
+  assert(height >= 3 && height <= 24, "Corner resize should set an explicit row span");
+  const dragOverSecond = async () => {
+    await grip.hover();
+    const source = await grip.boundingBox();
+    const destination = await second.boundingBox();
+    assert(source && destination);
+    await startDrag(grip, 0, destination.y + 24 - (source.y + source.height / 2));
+    await indicator.waitFor();
+  };
+  await dragOverSecond();
+  await page.keyboard.press("Escape");
+  await page.mouse.up();
+  await at(0, 9);
+  await dragOverSecond();
+  await save(() => page.mouse.up());
+  await page.locator(selector + '[data-row="1"][data-column="0"][data-width="9"]').waitFor();
+  assert.equal(await second.getAttribute("data-row"), "0");
+  await save(() => button("Undo layout change").click());
+  await at(0, 9);
+  assert.equal(await grid.locator('[data-board-resize="left"], [data-board-resize] svg').count(), 0);
+  const progress = grid.locator('article[aria-label="In progress"]');
+  const landed = grid.locator('article[aria-label="Landed"]');
+  const checkSplit = async (left: number) => {
+    assert.equal(await progress.getAttribute("data-width"), String(left));
+    assert.equal(await landed.getAttribute("data-column"), String(left));
+    assert.equal(await landed.getAttribute("data-width"), "6");
+    assert.equal(await landed.getAttribute("data-row"), await progress.getAttribute("data-row"));
+  };
+  await checkSplit(6);
+  await progress.evaluate((tile) => tile.scrollIntoView({ block: "center" }));
+  await startDrag(progress.locator('[data-board-resize="width"]'), 1, 60);
+  await save(() => page.mouse.up());
+  assert.equal(await progress.getAttribute("data-width"), "7");
+  assert.equal(await progress.getAttribute("data-height"), "0");
+  assert.equal(await landed.getAttribute("data-width"), "6");
+  assert.equal(await landed.getAttribute("data-column"), "0");
+  assert.equal(await landed.getAttribute("data-row"), "3");
+  await save(() => button("Undo layout change").click());
+  await checkSplit(6);
+  await startDrag(progress.locator('[data-board-resize="width"]'), -1);
+  await save(() => page.mouse.up());
+  await checkSplit(5);
+  await save(() => button("Undo layout change").click());
+  await checkSplit(6);
+  await landed.evaluate((tile) => tile.scrollIntoView({ block: "center" }));
+  const landedGrip = landed.locator("[data-board-drag]");
+  const gripBox = await landedGrip.boundingBox();
+  const sharedRow = await progress.boundingBox();
+  assert(gripBox && sharedRow);
+  const gapY = sharedRow.y - 10;
+  await startDrag(landedGrip, 0, gapY - gripBox.y - gripBox.height / 2);
+  await indicator.waitFor();
+  const line = await indicator.boundingBox();
+  assert(line && line.height <= 3 && Math.abs(line.y + line.height / 2 - gapY) < 1,
+    "Dropping between rows should show a single insertion line in that gap");
+  await save(() => page.mouse.up());
+  assert.equal(await landed.getAttribute("data-column"), "0");
+  assert.equal(await landed.getAttribute("data-row"), "2");
+  assert.equal(await progress.getAttribute("data-row"), "3");
+  await save(() => button("Undo layout change").click());
+  await checkSplit(6);
+  await brief.click();
+  await layoutOptions.click();
+  await layoutItem("Reset layout").waitFor();
+  assert.equal(await layoutItem("Add gap above row").count(), 0, "Do not offer a leading gap");
+  await page.keyboard.press("Escape");
+  await second.click();
+  await layoutCommand("Add gap above row");
+  assert.equal(await second.getAttribute("data-row"), "2");
+  const firstRow = await brief.boundingBox();
+  const secondRow = await second.boundingBox();
+  assert(firstRow && secondRow && Math.abs(secondRow.y - firstRow.y - firstRow.height - 40) < 1,
+    "One extra space should give a 40px editing gap");
+  await layoutOptions.click();
+  await layoutItem("Remove gap above row").waitFor();
+  const layoutMenu = page.getByRole("menu").filter({ has: layoutItem("Pack rows") });
+  const layoutRows = await layoutMenu.getByRole("menuitem").evaluateAll((rows) =>
+    rows.map((row) => {
+      const icon = row.querySelector("svg")!.getBoundingClientRect();
+      const label = row.querySelector<HTMLElement>('[data-slot="menu-item-label"]')!;
+      const text = label.getBoundingClientRect();
+      return {
+        height: row.clientHeight,
+        labelStart: text.left,
+        centered: Math.abs(icon.y + icon.height / 2 - text.y - text.height / 2) <= 1,
+        fits: label.scrollWidth <= label.clientWidth,
+      };
+    }),
+  );
+  assert.equal(layoutRows.length, 3);
+  assert(
+    layoutRows.every((row) => row.centered && row.fits &&
+      row.height === layoutRows[0]!.height && row.labelStart === layoutRows[0]!.labelStart),
+    "Layout commands should have aligned icons and complete, single-line labels",
+  );
+  await shot("19-board-layout-options");
+  await save(() => layoutItem("Remove gap above row").click());
+  assert.equal(await second.getAttribute("data-row"), "1");
+  await at(0, 9);
+  await brief.click();
+  await setHeight(0);
+  await page.locator(selector + '[data-height="0"]').waitFor();
+  await save(() => button("Undo layout change").click());
+  await shot("19-board-layout");
+  await button("Hide Brief from board").click();
+  await brief.waitFor({ state: "detached" });
+  await page.getByRole("button", { name: /Brief.*Restore/ }).click();
+  await page.locator(selector + ":focus").waitFor();
+  await at(0, 9);
+  assert.equal(Number(await brief.getAttribute("data-height")), height, "Restore retains manual size");
+  await button("Done").click();
+  await page.reload();
+
+  const checkDesktop = async () => {
+    await at(0, 9);
+    assert.equal(Number(await brief.getAttribute("data-height")), height);
+    const board = await grid.boundingBox();
+    const box = await brief.boundingBox();
+    assert(board && box && Math.abs(box.x - board.x) < 1, "Rows must start at the board edge");
+  };
+  await checkDesktop();
+  await page.setViewportSize({ width: 390, height: 844 });
+  await at(0, 12);
+  await page.waitForFunction(() => {
+    const grid = document.querySelector("[data-board-grid]");
+    if (!grid) return false;
+    const board = grid.getBoundingClientRect();
+    const tiles = Array.from(grid.querySelectorAll(":scope > article[data-board-tile]"));
+    let bottom = board.top;
+    return tiles.length > 1 && tiles.every((tile) => {
+      const box = tile.getBoundingClientRect();
+      const fits = Math.abs(box.width - board.width) <= 1 && box.top >= bottom - 1 &&
+        box.left >= -1 && box.right <= window.innerWidth + 1;
+      bottom = box.bottom;
+      return fits;
+    });
+  });
+  await shot("20-board-layout-phone");
+  await button("Edit the board").click();
+  await verifyBoardTouch(page, brief);
+  const phoneStart = await brief.boundingBox();
+  await startDrag(brief.locator('[data-board-resize="right"]'), 0, 48);
+  await save(() => page.mouse.up());
+  const phoneEnd = await brief.boundingBox();
+  assert(phoneStart && phoneEnd && Math.abs(phoneStart.y - phoneEnd.y) < 1 &&
+    phoneEnd.height === phoneStart.height + 48, "First phone resize must not move the grid");
+  await save(() => button("Undo layout change").click());
+  await brief.click();
+  await save(() => brief.press("ArrowDown"));
+  await page.locator(selector + '[data-row="1"]').waitFor();
+  await save(() => button("Undo layout change").click());
+  await at(0, 12);
+  await page.waitForFunction(() => {
+    const tile = document.querySelector('[data-board-tile="bw_root_brief"]');
+    const toolbar = document.querySelector("[data-board-layout-toolbar]");
+    return tile && toolbar && tile.getBoundingClientRect().top >= toolbar.getBoundingClientRect().bottom;
+  });
+  await page.setViewportSize({ width: 320, height: 720 });
+  await brief.focus();
+  await button("Move Brief").click();
+  await save(() => page.getByRole("menuitem", { name: "Move down", exact: true }).click());
+  await page.locator(selector + '[data-row="1"]').waitFor();
+  await save(() => button("Undo layout change").click());
+  await at(0, 12);
+  assert.equal(await layoutOptions.count(), 0, "A phone should not reset a hidden desktop arrangement");
+  await checkSizeControls([height + " rows"]);
+  const rename = page.locator("[data-board-rename-input]");
+  assert(await rename.evaluate((element) => {
+    const tabs = element.closest("[data-echo-board-tabs]")?.getBoundingClientRect();
+    const box = element.getBoundingClientRect();
+    return tabs && box.width >= 60 && box.left >= tabs.left - 1 && box.right <= tabs.right + 1;
+  }), "The board name should fit beside phone edit controls");
+  await button("Board tools").click();
+  await page.getByRole("menuitem", { name: "Add a widget" }).waitFor();
+  await page.keyboard.press("Escape");
+  await button("Done").waitFor();
+  await shot("20-board-edit-phone");
+  assert(await page.evaluate(() => {
+    const controls = document.querySelectorAll('[aria-label="Board layout"] button, [data-board-grid] article');
+    return [...controls].every((el) => {
+      const rect = el.getBoundingClientRect();
+      return rect.left >= -1 && rect.right <= innerWidth + 1;
+    });
+  }), "The editor should fit a small phone");
+  await button("Done").click();
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await checkDesktop();
+  await page.goto(base + "/echo/orbit");
+  await page.locator("[data-orbit-layout-trigger]").waitFor();
+  await page.keyboard.press("w");
+  await page.locator("[data-orbit-board-face] " + selector).waitFor();
+  await at(0, 9);
+  await verifyMinimizedComposer(page);
+  await button("Edit the board").click();
+  await button("Add a widget").click();
+  const gallery = page.getByRole("dialog", { name: "Add a widget" });
+  await gallery.waitFor();
+  await page.keyboard.press("Escape");
+  await gallery.waitFor({ state: "hidden" });
+  await button("Done").waitFor();
+  await brief.click();
+  await setWidth(8);
+  await at(0, 8);
+  assert.equal(await page.locator("[data-echo-board-composer]").count(), 0, "Edit mode should leave the canvas clear");
+  assert.equal(await page.locator("[data-orbit-footer-chrome]").count(), 0, "Orbit utilities must not cover resize handles");
+  await shot("21-orbit-board-layout");
+  await save(() => button("Undo layout change").click());
+  await at(0, 9);
+  await button("Done").click();
+  await page.locator("[data-orbit-footer-chrome]").waitFor();
+  await page.goto(base + "/settings/widgets");
+  const libraryWidth = page.locator('[aria-label="Widget width for Brief"]');
+  await libraryWidth.filter({ hasText: "75%" }).click();
+  const eight = widthOption(8);
+  await eight.waitFor();
+  await shot("22-board-library-width");
+  await save(() => eight.click());
+  await libraryWidth.filter({ hasText: "67%" }).waitFor();
+  await page.goto(base + "/echo");
+  await at(0, 8);
+  assert.equal(Number(await brief.getAttribute("data-height")), height, "Library width must preserve height");
+  await button("Edit the board").click();
+  await second.click();
+  await layoutCommand("Add gap above row");
+  assert.equal(await second.getAttribute("data-row"), "2");
+  await button("Done").click();
+  await page.setViewportSize({ width: 1050, height: 900 });
+  await at(0, 12);
+  assert.equal(await second.getAttribute("data-row"), "1", "Tablet layout collapses section gaps");
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await at(0, 8);
+  assert.equal(await second.getAttribute("data-row"), "2", "Desktop keeps the saved section gap");
+  await button("Edit the board").click();
+  await layoutCommand("Pack rows");
+  assert.equal(await second.getAttribute("data-row"), "1");
+  await at(0, 8);
+  await save(() => button("Undo layout change").click());
+  assert.equal(await second.getAttribute("data-row"), "2");
+  await layoutCommand("Reset layout");
+  await at(0, 12);
+  await page.setViewportSize({ width: 1050, height: 900 });
+  await startDrag(brief.locator('[data-board-resize="right"]'), -9);
+  await save(() => page.mouse.up());
+  await at(0, 3);
+  const quarter = await brief.boundingBox();
+  await setWidth(4);
+  await at(0, 4);
+  const third = await brief.boundingBox();
+  assert(quarter && third && third.width > quarter.width + 40,
+    "Tablet editing must use the same columns as the width control");
+  await layoutCommand("Reset layout");
+  await at(0, 12);
+  await page.setViewportSize({ width: 1440, height: 900 });
+
+  // Place a tall Brief beside In progress, then drop Landed into the unused
+  // space under In progress without changing the tall card's height.
+  await save(() => second.press("ArrowUp"));
+  await brief.evaluate((tile) => tile.scrollIntoView({ block: "center" }));
+  await startDrag(brief.locator('[data-board-resize="right"]'), -6, 96);
+  await save(() => page.mouse.up());
+  await save(() => progress.press("ArrowUp"));
+  await brief.evaluate((tile) => tile.scrollIntoView({ block: "center" }));
+  await landedGrip.hover();
+  const tall = await brief.boundingBox();
+  const short = await progress.boundingBox();
+  const drag = await landedGrip.boundingBox();
+  assert(tall && short && drag && Math.abs(tall.y - short.y) < 1 &&
+    short.x > tall.x && tall.height > short.height + 80, "Tall and short cards should share a row");
+  await page.mouse.move(drag.x + drag.width / 2, drag.y + drag.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(short.x + short.width / 2, short.y + short.height + 48, { steps: 8 });
+  const stackTarget = grid.locator("[data-board-stack-target]");
+  await stackTarget.waitFor();
+  const preview = await stackTarget.boundingBox();
+  assert(preview && preview.x >= short.x - 1 && preview.x + preview.width <= short.x + short.width + 1 &&
+    preview.y > short.y + short.height - 1, "Stack preview belongs only to the shorter column");
+  await shot("23-board-stack-target");
+  await save(() => page.mouse.up());
+
+  const checkStack = async (left: number) => {
+    await grid.locator('[data-board-stack] article[aria-label="Landed"][data-stack="1"]').waitFor();
+    assert.equal(await progress.getAttribute("data-stack"), "0");
+    for (const tile of [progress, landed]) {
+      assert.equal(await tile.getAttribute("data-row"), "1");
+      assert.equal(await tile.getAttribute("data-column"), String(left));
+      assert.equal(await tile.getAttribute("data-width"), "6");
+    }
+    const side = await brief.boundingBox();
+    const upper = await progress.boundingBox();
+    const lower = await landed.boundingBox();
+    assert(side && upper && lower && side.height === tall.height && upper.x > side.x + side.width &&
+      Math.abs(side.y - upper.y) < 1 && Math.abs(upper.x - lower.x) < 1 &&
+      Math.abs(upper.width - lower.width) < 1 && lower.y > upper.y + upper.height &&
+      lower.y + lower.height <= side.y + side.height + 1, "Both widgets must fit alongside Brief");
+  };
+  await checkStack(6);
+  await save(() => button("Undo layout change").click());
+  assert.equal(await landed.getAttribute("data-row"), "2");
+  await save(() => button("Redo layout change").click());
+  await checkStack(6);
+  await save(() => brief.press("Shift+ArrowLeft"));
+  await checkStack(5);
+  await shot("23-board-stacked-widgets");
+  await save(() => landed.press("ArrowUp"));
+  await grid.locator('[data-board-stack] article[aria-label="Landed"][data-stack="0"]').waitFor();
+  await save(() => landed.press("ArrowDown"));
+  await checkStack(5);
+  await save(() => button("Move Landed to its own row").click());
+  await grid.locator("[data-board-stack]").waitFor({ state: "detached" });
+  assert.equal(await landed.getAttribute("data-row"), "2");
+  await save(() => button("Undo layout change").click());
+  await checkStack(5);
+  await button("Done").click();
+  await page.reload();
+  await checkStack(5);
+  await page.setViewportSize({ width: 390, height: 844 });
+  await grid.locator('article[aria-label="Landed"][data-row="3"][data-width="12"]').waitFor();
+  const phoneCards = await Promise.all([brief, progress, landed].map((tile) => tile.boundingBox()));
+  const phoneGrid = await grid.boundingBox();
+  assert(phoneGrid && phoneCards.every((box, i) => box && Math.abs(box.width - phoneGrid.width) < 1 &&
+    (!i || box.y > phoneCards[i - 1]!.y + phoneCards[i - 1]!.height)),
+    "Phone layout should flatten the stack in reading order");
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await checkStack(5);
+  await button("Edit the board").click();
+  await layoutCommand("Reset layout");
+  await save(() => brief.press("ArrowUp"));
+  await layoutCommand("Reset layout");
+  await button("Done").click();
+  await page.reload();
+  await at(0, 12);
+
+  // Stack into a partially filled row. The destination is wider than the
+  // dragged widget, with two unoccupied columns at the right edge.
+  await button("Edit the board").click();
+  await startDrag(brief.locator('[data-board-resize="right"]'), -9, 288);
+  await save(() => page.mouse.up());
+  await at(0, 3);
+  await startDrag(second.locator('[data-board-resize="right"]'), -5);
+  await save(() => page.mouse.up());
+  await save(() => second.press("ArrowUp"));
+  const bySpace = grid.locator('article[aria-label="By space"]');
+  await bySpace.and(grid.locator('[data-row="0"][data-column="3"][data-width="7"]')).waitFor();
+  const source = progress.locator("[data-board-drag]");
+  await source.hover();
+  const destination = await bySpace.boundingBox();
+  const handle = await source.boundingBox();
+  assert(destination && handle);
+  await page.mouse.move(handle.x + handle.width / 2, handle.y + handle.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(destination.x + destination.width / 2, destination.y + destination.height + 30, { steps: 8 });
+  await stackTarget.waitFor();
+  await dragLabel.filter({ hasText: "Stack below" }).waitFor();
+  await save(() => page.mouse.up());
+  const stacked = progress.and(grid.locator('[data-row="0"][data-column="3"][data-width="7"][data-stack="1"]'));
+  await stacked.waitFor();
+  await shot("23-board-partial-stack");
+  await button("Done").click();
+  await page.reload();
+  await stacked.waitFor();
+  await at(0, 3);
+  assert.equal(await landed.getAttribute("data-column"), "0", "The source row closes up after stacking");
+  await button("Edit the board").click();
+  await landed.press("Enter");
+  const below = page.getByRole("menuitem", { name: "Stack below", exact: true });
+  await below.waitFor();
+  await page.keyboard.press("Escape");
+  await landed.and(grid.locator("article:focus")).waitFor();
+  await page.keyboard.press("Enter");
+  await below.hover();
+  const destinationItem = page.getByRole("menuitem", { name: /In progress.*Row 1/ });
+  await destinationItem.waitFor();
+  await shot("24-board-move-menu");
+  await save(() => destinationItem.click());
+  await landed.and(grid.locator('[data-stack="2"][data-width="7"]')).waitFor();
+  await widthSelect.click();
+  await page.getByText("Move left for wider sizes", { exact: true }).waitFor();
+  assert.equal(await widthOption(12).count(), 0, "Sizes beyond the right edge are unavailable");
+  await save(() => widthOption(8).click());
+  assert.equal(await landed.getAttribute("data-width"), "8");
+  assert.equal(await progress.getAttribute("data-width"), "7");
+  assert.equal(await bySpace.getAttribute("data-width"), "7");
+  await setHeight(5);
+  await checkSizeControls(["67%", "5 rows"]);
+  assert.equal(await landed.getAttribute("data-height"), "5");
+  assert.equal(await progress.getAttribute("data-height"), "0");
+  await shot("24-board-move-result");
+  // Two cards above one wider card, all next to the tall Brief.
+  await save(() => landed.press("ArrowUp"));
+  await save(() => landed.press("ArrowUp"));
+  await setWidth(3);
+  await page.setViewportSize({ width: 1600, height: 1100 });
+  await landed.evaluate((tile) => tile.scrollIntoView({ block: "start" }));
+  const top = await landed.boundingBox();
+  const peer = await source.boundingBox();
+  assert(top && peer);
+  await page.mouse.move(peer.x + peer.width / 2, peer.y + peer.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(top.x + top.width + 80, top.y + top.height / 2, { steps: 10 });
+  const beside = grid.locator("[data-board-beside-target]");
+  await beside.waitFor();
+  await dragLabel.filter({ hasText: "Place beside" }).waitFor();
+  const slot = await beside.boundingBox();
+  await save(() => page.mouse.up());
+  const checkMixed = async () => {
+    await progress.and(grid.locator('[data-beside][data-column="6"][data-width="6"]')).waitFor();
+    const [left, right, wide] = await Promise.all([landed, progress, bySpace].map((tile) => tile.boundingBox()));
+    assert(left && right && wide && Math.abs(left.y - right.y) < 1 &&
+      right.x > left.x + left.width && Math.abs(wide.x - left.x) < 1 &&
+      wide.width > right.width && wide.y > left.y + left.height,
+      "The upper cards should sit side by side above the independently sized lower card");
+    return right;
+  };
+  const dropped = await checkMixed();
+  assert(slot && Math.abs(slot.x - dropped.x) < 1 && Math.abs(slot.width - dropped.width) < 1,
+    "The drop preview must match the saved slot");
+  await save(() => button("Undo layout change").click());
+  await progress.and(grid.locator('[data-stack="2"][data-width="7"]')).waitFor();
+  await save(() => button("Redo layout change").click());
+  await checkMixed();
+  await save(() => button("Undo layout change").click());
+  await progress.press("Enter");
+  await page.getByRole("menuitem", { name: "Place beside", exact: true }).hover();
+  await save(() => page.getByRole("menuitem", { name: /Landed.*Row 1/ }).click());
+  await checkMixed();
+  await startDrag(landed.locator('[data-board-resize="height"]'), 1, -48);
+  await save(() => page.mouse.up());
+  assert.equal(await landed.getAttribute("data-height"), "4");
+  assert.equal(await landed.getAttribute("data-width"), "3");
+  await setHeight(0);
+  await checkMixed();
+  await bySpace.click();
+  await setWidth(9);
+  await shot("24-board-mixed-stack");
+  await button("Done").click();
+  await page.reload();
+  await checkMixed();
+  await page.setViewportSize({ width: 390, height: 844 });
+  await bySpace.and(grid.locator('[data-row="3"][data-width="12"]')).waitFor();
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await checkMixed();
+  assert.equal(await bySpace.getAttribute("data-width"), "9");
+  await button("Edit the board").click();
+  await layoutCommand("Reset layout");
+  await button("Done").click();
+  console.log("Verified board editing, cancellation, history, responsive gaps, mixed-width stacks, edge resizing and saved layout reset.");
+}
+
+async function verifyBlankSpaceBoard(page: Page, base: string) {
+  await page.goto(base + "/echo");
+  await page.locator("[data-app-sidebar] [data-space-switcher]").click();
+  await page.getByRole("option", { name: "Add space", exact: true }).click();
+  const dialog = page.getByRole("dialog", { name: "New Space", exact: true });
+  await dialog.getByLabel("Name", { exact: true }).fill("Blank workspace");
+  await dialog.getByRole("button", { name: "Create Space", exact: true }).click();
+  const setup = page.locator("[data-board-setup]");
+  const blank = setup.getByRole("button", { name: "Start with blank canvas", exact: true });
+  const standard = setup.getByRole("button", { name: "Create default board", exact: true });
+  await blank.waitFor();
+  await standard.waitFor();
+  const spaceUrl = page.url();
+  const spaceId = new URL(spaceUrl).pathname.split("/")[3];
+  assert(spaceId, "New Space should open on its own board setup");
+  assert.equal(await page.locator("[data-board-tile]").count(), 0);
+  await page.setViewportSize({ width: 390, height: 844 });
+  for (const button of [standard, blank]) {
+    await button.click({ trial: true });
+    const box = await button.boundingBox();
+    assert(box && box.x >= 0 && box.x + box.width <= 390, "Board choice clipped on a phone");
+  }
+  await shot("25-board-setup-phone");
+  await page.setViewportSize({ width: 1440, height: 900 });
+
+  // Leaving setup undecided keeps the same choice available in Orbit.
+  await page.goto(base + "/echo/orbit/spaces/" + spaceId + "?face=board");
+  await page.locator("[data-orbit-board-face] [data-board-setup]").waitFor();
+  await shot("25-board-setup-orbit");
+  await blank.click();
+  const empty = page.getByText("This board is empty", { exact: true });
+  await empty.waitFor();
+  await page.getByRole("button", { name: "Browse widgets", exact: true }).waitFor();
+  await page.getByRole("button", { name: "Done", exact: true }).click();
+  await page.goto(spaceUrl);
+  await empty.waitFor();
+  assert.equal(await setup.count(), 0, "A saved blank canvas must not reopen setup");
+  assert.equal(await page.locator("[data-board-tile]").count(), 0);
+  await shot("25-board-blank");
+
+  await page.getByRole("button", { name: "Add a widget", exact: true }).click();
+  const gallery = page.getByRole("dialog", { name: "Add a widget", exact: true });
+  await gallery.getByLabel("Find a widget").fill("Brief");
+  await gallery.getByRole("button", { name: "Add", exact: true }).click();
+  const tiles = page.locator("[data-board-grid] [data-board-tile]");
+  await tiles.first().waitFor();
+  await page.reload();
+  await tiles.first().waitFor();
+  assert.deepEqual(await tiles.evaluateAll((items) => items.map((item) => item.getAttribute("aria-label"))), ["Brief"]);
+  console.log("Verified first-board setup, Orbit blank canvas, persistence and adding a single widget.");
 }
 
 async function verifyWidgetBuildDraft(page: Page) {
@@ -955,7 +2130,8 @@ async function verifyWidgetBuildDraft(page: Page) {
   await brief.click();
   await page.getByRole("menuitem", { name: "Hide", exact: true }).waitFor();
   await page.getByRole("menuitem", { name: "Move or resize", exact: true }).click();
-  await page.getByRole("toolbar", { name: "Arrange Brief" }).waitFor();
+  await page.getByRole("group", { name: "Arrange Brief" }).waitFor();
+  await page.locator('[data-board-tile="bw_root_brief"]:focus').waitFor();
   assert.equal(await brief.count(), 0, "Edit mode should replace the Brief menu");
   await button("Add a widget").click();
   const fields = page.locator("[data-widget-appearance]");
@@ -997,6 +2173,20 @@ async function verifyWidgetBuildDraft(page: Page) {
   console.log("Verified native widget monograms, emoji, description, independent resets and draft cancellation.");
 }
 
+async function verifyUsageWidget(page: Page) {
+  const tile = page.locator('[data-board-tile="bw_root_usage_and_limits"]');
+  const link = tile.getByRole("link", { name: "View usage" });
+  await link.scrollIntoViewIfNeeded();
+  assert.doesNotMatch(await tile.innerText(), /fleet connected|hourly wakes|daily wakes|active spaces/i);
+  const origin = page.url();
+  await link.click();
+  await page.waitForURL((url) => url.pathname === "/usage");
+  await page.locator('[data-app-modal] button[aria-label="Close"]').click();
+  await page.waitForURL(origin);
+  await link.waitFor();
+  await page.locator('[data-board-tile="bw_root_brief"]').scrollIntoViewIfNeeded();
+}
+
 async function verifyBoardHeader(page: Page, name: string, spaceId: string | null) {
   const path = page.getByRole("navigation", { name: "Board path" });
   const scope = path.getByRole("button", { name, exact: true });
@@ -1028,7 +2218,7 @@ async function verifyBoardHeader(page: Page, name: string, spaceId: string | nul
           buttons.every((button, index) => {
             const box = button.getBoundingClientRect();
             const previous = buttons[index - 1]?.getBoundingClientRect();
-            return box.height === 28 && (!previous || Math.abs(box.left - previous.right - 6) <= 0.6);
+            return box.height === 28 && (!previous || Math.abs(box.left - previous.right - 4) <= 0.6);
           });
       }),
       "Board, Operations and the add control should align with even gaps and consistent hover styling",
@@ -1041,22 +2231,24 @@ async function verifyBoardHeader(page: Page, name: string, spaceId: string | nul
     `[data-echo-orchestrator-view][data-echo-orch-scope="${spaceId ?? "all"}"]`,
   );
   const conversation = orchestrator.getByRole("navigation", { name: "Orchestrator path" });
-  const workspace = conversation.locator("[data-echo-orchestrator-switcher]");
-  await workspace.locator("svg.lucide-chevron-down").waitFor();
-  assert.equal(await workspace.getAttribute("aria-label"), "Switch Orchestrator");
+  const workspace = conversation.locator("[data-echo-workspace]");
+  const switcher = conversation.locator('[aria-current="page"] [data-echo-orchestrator-switcher]');
+  await switcher.locator("svg.lucide-chevron-down").waitFor();
+  assert.equal(await switcher.getAttribute("aria-label"), "Switch Orchestrator");
+  assert.equal(await workspace.locator("svg.lucide-chevron-down").count(), 0);
   assert.equal(await workspace.getAttribute("data-echo-workspace"), spaceId ?? "root");
   if (spaceId) await workspace.getByText(name, { exact: true }).waitFor();
   else assert.equal((await workspace.innerText()).trim(), "", "Root must stay icon-only");
   const current = conversation.locator('[aria-current="page"]');
   await current.getByText("Orchestrator", { exact: true }).waitFor();
-  assert.equal(await current.locator("svg").count(), 0, "Thread titles must be text-only");
+  assert.equal(await current.locator("svg").count(), 1, "Only the menu chevron belongs on the title");
   await page.mouse.move(0, 0);
   await shot(spaceId ? "10-space-orchestrator" : "01-root-orchestrator");
   for (const width of [1440, 390, 320]) {
     if (width !== 1440) await page.setViewportSize({ width, height: 844 });
     const spacing = await workspace.evaluate((button) => {
       const nav = button.closest("nav")!;
-      const content = button.querySelector("[data-echo-switcher-label]")!.getBoundingClientRect();
+      const content = (button.querySelector(".lucide-folder-root") ?? button).getBoundingClientRect();
       const slash = nav.querySelector('li[aria-hidden="true"]')!.getBoundingClientRect();
       const title = nav.querySelector('[aria-current="page"]')!.getBoundingClientRect();
       const target = button.getBoundingClientRect();
@@ -1074,7 +2266,7 @@ async function verifyBoardHeader(page: Page, name: string, spaceId: string | nul
     if (!spaceId) assert(spacing.target >= (width < 640 ? 32 : 28), "Root click target shrank");
   }
   const popup = page.locator("[data-orchestrator-scope-picker]");
-  await workspace.click();
+  await switcher.click();
   await popup.getByRole("option").filter({ has: page.getByText(name, { exact: true }) })
     .locator("svg.lucide-check").waitFor();
   await shot(spaceId ? "10-compact-orchestrator-switcher" : "01-compact-orchestrator-switcher");
@@ -1087,7 +2279,7 @@ async function verifyBoardHeader(page: Page, name: string, spaceId: string | nul
   );
   await page.keyboard.press("Escape");
   await popup.waitFor({ state: "hidden" });
-  await workspace.and(page.locator(":focus")).waitFor();
+  await switcher.and(page.locator(":focus")).waitFor();
   await page.setViewportSize({ width: 1440, height: 900 });
   const sidebar = page.locator("[data-app-sidebar]");
   const brand = sidebar.getByRole("link", { name: "Echo", exact: true });
@@ -1166,68 +2358,184 @@ async function verifyBoardHeader(page: Page, name: string, spaceId: string | nul
 
 async function verifySidebarGrouping(page: Page, base: string) {
   const sidebar = page.locator("[data-app-sidebar]");
-  const cards = (kind: string) => sidebar.locator(`[data-sidebar-row^="${kind}:"]`);
+  // T3 briefly keeps an inert copy of a removed row for the exit animation.
+  const cards = (kind: string) =>
+    sidebar.locator(`li[data-echo-outline-key]:not([inert]) [data-sidebar-row^="${kind}:"]`);
   const identities = (kind: string) => cards(kind).evaluateAll(
     (rows) => rows.map((row) => row.getAttribute("data-sidebar-row")!),
   );
   const reset = async (card: Locator) => {
-    await card.click({button:"right"});
-    await page.getByText("Reset order and groups", {exact:true}).last().click();
+    await card.click({ button: "right" });
+    await page.getByText("Reset order and groups", { exact: true }).last().click();
   };
-  const drag = async (from: Locator, to: Locator, group?: string, cancel = false) => {
+  const createGroup = async (name: string) => {
+    const dialog = page.getByRole("dialog", { name: "Add to group" });
+    await dialog.getByRole("textbox", { name: "Group name" }).fill(name);
+    await dialog.getByRole("button", { name: "Create group", exact: true }).click();
+    await dialog.waitFor({ state: "hidden" });
+  };
+  const lifted = sidebar.locator("li[data-echo-outline-key][data-echo-dragging]");
+  const drag = async (from: Locator, to: Locator, inspect?: () => Promise<void>) => {
     await to.scrollIntoViewIfNeeded();
     const a = await from.boundingBox();
     const b = await to.boundingBox();
     assert(a && b);
-    await page.mouse.move(a.x+35,a.y+a.height/2);
+    const x = a.x + 35;
+    await page.mouse.move(x, a.y + a.height / 2);
     await page.mouse.down();
-    await page.mouse.move(b.x+(group ? 100 : 35),b.y+b.height*(group ? 0.5 : 0.9),{steps:8});
-    if (cancel) await page.keyboard.press("Escape");
+    await page.mouse.move(x, b.y + b.height / 2, { steps: 8 });
+    await lifted.waitFor();
+    await inspect?.();
     await page.mouse.up();
-    if (group) {
-      await page.getByRole("textbox",{name:"Group name"}).fill(group);
-      await page.getByRole("button",{name:"Create group",exact:true}).click();
-      await sidebar.getByText(group,{exact:true}).waitFor();
-    }
+    await lifted.waitFor({ state: "detached" });
   };
   const actions = cards("action");
   await actions.nth(2).waitFor();
   const original = await identities("action");
-  await drag(actions.first(),actions.nth(1),undefined,true);
-  assert.deepEqual(await identities("action"),original,"Escape must cancel the drag");
-  await drag(actions.first(),actions.nth(1));
-  assert.equal((await identities("action"))[0],original[1],"Action drag should reorder without opening");
+  await drag(actions.first(), actions.nth(1), async () => {
+    // Both the grabbed card and its sibling must move before release.
+    await page.waitForFunction(() => {
+      const source = document.querySelector("[data-echo-dragging]");
+      const sibling = source?.nextElementSibling;
+      return source && sibling &&
+        sibling.getBoundingClientRect().bottom <= source.getBoundingClientRect().top + 2;
+    });
+    assert.equal(await lifted.locator("[data-sidebar-row]").getAttribute("data-sidebar-row"), original[0]);
+    await page.keyboard.press("Escape");
+  });
+  assert.deepEqual(await identities("action"), original, "Escape must cancel the drag");
+  await drag(actions.first(), actions.nth(1));
+  assert.equal((await identities("action"))[0], original[1], "Action drag should reorder without opening");
   await page.reload();
   await actions.nth(2).waitFor();
-  assert.equal((await identities("action"))[0],original[1],"Manual order should survive reload");
-  await page.getByRole("button",{name:/^Start with the first/}).click();
-  await page.waitForURL((url) => url.pathname.endsWith("/"+original[1]!.slice(7)));
+  assert.equal((await identities("action"))[0], original[1], "Manual order should survive reload");
+  await page.getByRole("button", { name: /^Start with the first/ }).click();
+  await page.waitForURL((url) => url.pathname.endsWith("/" + original[1]!.slice(7)));
   await page.goBack();
   await actions.first().waitFor();
   await reset(actions.first());
-  assert.deepEqual(await identities("action"),original);
+  assert.deepEqual(await identities("action"), original);
   const queue = sidebar.locator('[data-sidebar-row="section:actions"]');
   await queue.click();
   const spaces = cards("space");
   const spaceOrder = await identities("space");
-  await drag(spaces.nth(1),spaces.nth(2),"Delivery");
-  await drag(spaces.nth(1),spaces.nth(2),"Launch");
   const groups = cards("group");
-  assert.equal(await groups.count(),2);
-  assert.equal(await groups.nth(1).getAttribute("data-sidebar-parent"),await groups.first().getAttribute("data-sidebar-row"));
+  await spaces.nth(1).click({ button: "right" });
+  await page.getByText("Add to group…", { exact: true }).last().click();
+  await createGroup("Delivery");
+  await groups.first().filter({ hasText: "Delivery" }).waitFor();
+  const delivery = await groups.first().getAttribute("data-sidebar-row");
+  assert(delivery);
+  await drag(spaces.nth(2), spaces.nth(1));
+  assert.equal(await spaces.nth(1).getAttribute("data-sidebar-parent"), delivery);
+  assert.equal(await spaces.nth(2).getAttribute("data-sidebar-parent"), delivery);
+  assert.deepEqual((await identities("space")).slice(1, 3), [spaceOrder[2], spaceOrder[1]]);
+
+  // The leading edge of the entire group, not just its heading, crosses the next Space.
+  const heading = groups.first();
+  const start = await heading.boundingBox();
+  const next = await spaces.nth(3).boundingBox();
+  assert(start && next);
+  const x = start.x + 35;
+  const y = start.y + start.height / 2;
+  await page.mouse.move(x, y);
+  await page.mouse.down();
+  await page.mouse.move(x, y + next.height, { steps: 8 });
+  await lifted.waitFor();
+  const carried = sidebar.locator("li[data-echo-carried]");
+  assert.equal(await carried.count(), 2);
+  await page.waitForFunction((distance) => {
+    const block = document.querySelectorAll("li[data-echo-dragging], li[data-echo-carried]");
+    return block.length === 3 && [...block].every((row) => {
+      const { transform } = getComputedStyle(row);
+      return transform !== "none" && Math.abs(new DOMMatrixReadOnly(transform).m42 - distance) < 2;
+    });
+  }, next.height);
+  await shot("01-sidebar-group-drag");
+  await page.mouse.up();
+  await carried.first().waitFor({ state: "detached" });
+  assert.deepEqual((await identities("space")).slice(1, 4), [spaceOrder[3], spaceOrder[2], spaceOrder[1]]);
+  await spaces.nth(3).press("Alt+ArrowRight");
+  await createGroup("Launch");
+  await groups.nth(1).filter({ hasText: "Launch" }).waitFor();
+  assert.equal(await groups.count(), 2);
+  assert.equal(await groups.nth(1).getAttribute("data-sidebar-parent"), delivery);
   await groups.first().click();
-  assert.equal(await spaces.count(),spaceOrder.length-2);
+  assert.equal(await spaces.count(), spaceOrder.length - 2);
   await groups.first().click();
   await shot("01-sidebar-groups");
-  await reset(groups.first());
-  assert.deepEqual(await identities("space"),spaceOrder);
+  const launch = await groups.nth(1).getAttribute("data-sidebar-row");
+  assert(launch);
+  const groupedOrder = await identities("space");
+  const members = groupedOrder.slice(2, 4).map((id) => id.slice("space:".length));
+  const clusterHead = (group: string) =>
+    page.locator(`[data-orbit-cluster-head="${group.slice("group:".length)}"]`);
+  const path = page.getByRole("navigation", { name: "Orbit path" });
+  // Cold loads in each view must restore the same group IDs, nesting and members.
+  await page.goto(base + "/echo/orbit");
+  await clusterHead(delivery).filter({ hasText: "Delivery" }).waitFor();
+  assert.equal(await clusterHead(launch).count(), 0, "A subgroup must not leak into Root");
+  await clusterHead(delivery).click();
+  await path.getByText("Delivery", { exact: true }).waitFor();
+  await clusterHead(launch).filter({ hasText: "Launch" }).click();
+  await path.getByText("Launch", { exact: true }).click();
+  const rename = path.getByRole("textbox", { name: "Group name" });
+  await rename.fill("Release");
+  await rename.press("Enter");
+  await path.getByText("Release", { exact: true }).waitFor();
+  await page.reload();
+  await path.getByText("Release", { exact: true }).waitFor();
+  const nodes = page.locator("[data-orbit-canvas] [data-orbit-space-id]");
+  await nodes.nth(1).waitFor({ state: "attached" });
+  assert.deepEqual(
+    (await nodes.evaluateAll((rows) => rows.map((row) => row.getAttribute("data-orbit-space-id")))).sort(),
+    members.toSorted(),
+    "Orbit should show exactly the Spaces nested in the sidebar subgroup",
+  );
+  await page.goto(base + "/echo");
+  await groups.nth(1).filter({ hasText: "Release" }).waitFor();
+  assert.match(await groups.first().innerText(), /Delivery/);
+  assert.deepEqual(await identities("group"), [delivery, launch]);
+  assert.equal(await groups.nth(1).getAttribute("data-sidebar-parent"), delivery);
+  assert.deepEqual(await identities("space"), groupedOrder);
+  for (const index of [2, 3]) assert.equal(await spaces.nth(index).getAttribute("data-sidebar-parent"), launch);
+  await reset(spaces.nth(2));
+  assert.deepEqual(await identities("space"), spaceOrder);
+  assert.equal(await groups.count(), 0);
+
+  // The keyboard/touch path in Orbit can seed a single-member group. Dropping
+  // another Space onto its collapsed heading must keep the group closed.
+  await page.goto(base + "/echo/orbit");
+  await page.locator("[data-orbit-layout-trigger]").click();
+  await page.getByText("Arrange Spaces…", { exact: true }).click();
+  const arrange = page.getByRole("dialog", { name: "Arrange Spaces" });
+  await arrange.getByRole("button", { name: "Change group" }).click();
+  await page.getByText("Add to group…", { exact: true }).last().click();
+  await createGroup("Operations");
+  await arrange.getByRole("button", { name: "Change group" }).filter({ hasText: "Operations" }).waitFor();
+  await arrange.getByRole("button", { name: "Done" }).click();
+  await page.locator("[data-orbit-cluster-head]").filter({ hasText: "Operations" }).waitFor();
+  await page.goto(base + "/echo");
+  await heading.filter({ hasText: "Operations" }).click();
+  assert.equal(await spaces.count(), spaceOrder.length - 1);
+  const addition = await spaces.first().getAttribute("data-sidebar-row");
+  await drag(spaces.first(), heading);
+  assert.equal(await heading.getAttribute("aria-expanded"), "false");
+  assert.equal(await spaces.count(), spaceOrder.length - 2);
+  await heading.click();
+  const operations = await heading.getAttribute("data-sidebar-row");
+  const membersInGroup = sidebar.locator(`li[data-echo-outline-key]:not([inert]) [data-sidebar-parent="${operations}"]`);
+  assert.equal(await membersInGroup.count(), 2);
+  assert.equal(await membersInGroup.first().getAttribute("data-sidebar-row"), addition);
+  await reset(membersInGroup.first());
+  assert.deepEqual(await identities("space"), spaceOrder);
   await queue.click();
   await sidebar.locator('button[data-space-id][title="Loftline"]').click();
   const goals = cards("goal");
   await goals.nth(1).waitFor();
   const goalOrder = await identities("goal");
-  await drag(goals.first(),goals.nth(1));
-  assert.equal((await identities("goal"))[0],goalOrder[1]);
+  await drag(goals.first(), goals.nth(1));
+  assert.equal((await identities("goal"))[0], goalOrder[1]);
   const firstGoal = await goals.first().getAttribute("title");
   await sidebar.locator("[data-goal-switcher]").click();
   const picker = page.locator("[data-goal-scope-picker]");
@@ -1237,11 +2545,34 @@ async function verifySidebarGrouping(page: Page, base: string) {
   await picker.getByPlaceholder("Search goals...").press("Escape");
   await picker.waitFor({ state: "hidden" });
   await goals.first().press("Alt+ArrowDown");
-  assert.deepEqual(await identities("goal"),goalOrder);
+  assert.deepEqual(await identities("goal"), goalOrder);
   await reset(goals.first());
-  await page.goto(base+"/echo");
+  await page.goto(base + "/echo");
   await actions.nth(2).waitFor();
-  console.log("Verified drag cancellation, persistent triage order, nested Space groups, collapse, keyboard Goal moves and reset.");
+  console.log("Verified sidebar drags, triage order, nested Orbit groups, rename persistence, collapse, keyboard Goal moves and reset.");
+}
+
+async function verifyNewThreadHover(page: Page) {
+  const palette = page.locator("[data-command-palette]");
+  const items = palette.locator('[data-slot="command-item"]');
+  const first = items.first();
+  await palette.getByText("No project", { exact: true }).waitFor();
+  assert.match(await first.innerText(), /Orchestrator/);
+  const background = () => first.evaluate((row) => getComputedStyle(row).backgroundColor);
+  const idle = await background();
+  await first.hover();
+  const hovered = await background();
+  assert.notEqual(hovered, idle, "The first hover should highlight Orchestrator");
+  await page.keyboard.press("ArrowDown");
+  await items.nth(1).and(palette.locator("[data-active]")).waitFor();
+  assert.equal(await background(), idle, "Keyboard navigation should move the hover highlight");
+  await page.keyboard.press("ArrowUp");
+  await first.and(palette.locator("[data-active]")).waitFor();
+  assert.equal(await background(), hovered, "Mouse and keyboard highlights should match");
+  await page.keyboard.press("ArrowUp");
+  await items.last().and(palette.locator("[data-active]")).waitFor();
+  await page.keyboard.press("ArrowDown");
+  await first.and(palette.locator("[data-active]")).waitFor();
 }
 
 async function verifySidebarControls(page: Page, group: "spaces" | "goals") {
@@ -1357,7 +2688,7 @@ async function verifySidebarControls(page: Page, group: "spaces" | "goals") {
     assert.deepEqual(await badge.boundingBox(), badgeBox, "Hover should keep the pending count in place");
     assert(await badge.evaluate((el) => el.checkVisibility({ checkOpacity: true })));
   }
-  const item = page.getByText(space ? "Space settings" : "New group…", { exact: true }).last();
+  const item = page.getByText(space ? "Space settings" : "Add to group…", { exact: true }).last();
   await row.click({ button: "right" });
   await item.waitFor();
   await page.keyboard.press("Escape");
@@ -1416,9 +2747,12 @@ try {
   await page.getByText("Kestrel", { exact: true }).first().waitFor();
   await page.evaluate(() => document.fonts.ready);
   await shot("01-root");
+  await verifyMinimizedComposer(page);
+  await verifyUsageWidget(page);
   await verifySidebarControls(page, "spaces");
   await verifySidebarGrouping(page, base);
   await verifyQueueSizes(page,base);
+  await verifyTitleMenus(page, base);
   await verifyBoardHeader(page, "Root", null);
   await verifyWidgetBuildDraft(page);
   const sidebar = page.locator("[data-app-sidebar]");
@@ -1470,6 +2804,18 @@ try {
     exact: true,
   });
   await newInProject.waitFor();
+  const draftTitle = threadPath.locator("[data-echo-title-switcher]");
+  const draftInput = page.locator('[contenteditable="true"]:visible').last();
+  await draftInput.click();
+  await page.keyboard.insertText("Unsent project draft");
+  await draftInput.filter({ hasText: "Unsent project draft" }).waitFor();
+  await newInProject.click();
+  await draftInput.filter({hasText: "Unsent project draft"}).waitFor({state: "hidden"});
+  await draftTitle.click();
+  await page.locator("[data-breadcrumb-picker]").getByText("Unsent project draft").click();
+  await draftInput.filter({hasText: "Unsent project draft"}).waitFor();
+  await draftInput.press("ControlOrMeta+a");
+  await draftInput.press("Backspace");
   assert.equal(
     await threadPath.locator("[data-echo-workspace]").count(),
     0,
@@ -1641,8 +2987,11 @@ try {
   );
   await go(settingsPath);
   await linked.waitFor();
+  await verifyWorkerAutomation(page);
   console.log("Verified Master-owned Spaces, native Project scope and shared settings layout on desktop and compact screens.");
   await page.setViewportSize({ width: 390, height: 844 });
+  assert(await page.locator("#space-rules").evaluate((el) => el.scrollWidth <= el.clientWidth),
+    "Automation and approvals overflow the settings section on a phone");
   await section.evaluate((element) => element.scrollIntoView({ block: "center" }));
   assert(await section.evaluate((element) => element.scrollWidth <= element.clientWidth),
     "Linked Projects overflow the settings section on a phone");
@@ -1661,6 +3010,7 @@ try {
   await verifyBoardHeader(page, "Kestrel", spaceId);
   console.log("Verified Root and Space Board paths, Orchestrator navigation and collapsed-sidebar settings.");
   await sidebar.getByRole("button", { name: "New thread", exact: true }).click();
+  await verifyNewThreadHover(page);
   await palette.getByText("Add project", { exact: true }).click();
   await palette.getByText("Add to Kestrel", { exact: true }).waitFor();
   await checkmark.waitFor();
@@ -1739,7 +3089,7 @@ try {
   await newInProject.click();
   await threadPath.getByText("New thread", { exact: true }).waitFor();
   await threadScope.click();
-  await page.locator(`[data-echo-orchestrator-view][data-echo-orch-scope="${spaceId}"]`).waitFor();
+  await page.getByRole("navigation", { name: "Board path" }).locator(`[data-echo-workspace="${spaceId}"]`).waitFor();
   await go("/echo");
   await page.getByRole("navigation", { name: "Board path" }).getByRole("button", { name: "Root", exact: true }).waitFor();
   await openSharedProject();
@@ -1754,6 +3104,7 @@ try {
   await go("/echo/actions/" + queuedId);
   const pager = page.getByRole("group", { name: /^Action [0-9]+ of [0-9]+ · / });
   await pager.waitFor();
+  await verifyActionComposerScroll(page);
   await page.setViewportSize({ width: 320, height: 720 });
   await page.locator("article").getByRole("group", { name: /^Action [0-9]+ of/ }).waitFor();
   const optionsToggle = page.getByRole("button", { name: /Show 3 options/ });
@@ -1780,6 +3131,16 @@ try {
     "Action pager crowded out the path on a small phone",
   );
   assert.equal(await pager.getByRole("button").count(), 2);
+  // A short window must leave the evidence scrollable and the context row visible.
+  await page.setViewportSize({ width: 695, height: 348 });
+  await page.locator("article").getByRole("group", { name: "Action options" }).waitFor();
+  await page.waitForFunction(() => {
+    const footer = document.querySelector("[data-action-footer]");
+    const strip = footer?.querySelector('[data-slot="composer-context-strip"]');
+    return footer && strip && footer.getBoundingClientRect().top > 100 &&
+      strip.getBoundingClientRect().bottom <= innerHeight + 1;
+  });
+  await shot("10-landscape-action");
   await page.setViewportSize({ width: 1440, height: 900 });
   await page.locator("header").getByRole("group", { name: /^Action [0-9]+ of/ }).waitFor();
   await go("/echo/orbit/actions/" + actionId);
@@ -1792,6 +3153,12 @@ try {
   const split = wizard.getByRole("tab", { name: /Initial canary traffic/, selected: true });
   const suggested = wizard.getByRole("radio", { name: /25% traffic/ });
   await answer.waitFor();
+  await verifyComposerGlass(page.locator("[data-action-reply]"));
+  assert(await page.locator("[data-action-reply]").evaluate((field) => {
+    const column = document.querySelector(".ob-stage-left > div")!.getBoundingClientRect();
+    const card = field.getBoundingClientRect();
+    return Math.abs(card.left - column.left) < 1 && Math.abs(card.right - column.right) < 1;
+  }), "The Orbit reply should line up with the evidence column");
   await page.keyboard.press("r");
   await focusedReply.waitFor();
   // Real keystrokes exercise both the composer's key handler and the wizard shortcuts.
@@ -1999,6 +3366,10 @@ try {
   await shot("16-folder-search");
   console.log("Verified native clone sources, folder registration, path search and reuse across Spaces.");
   await verifyLongPickers(page, spaceUrl);
+  await verifyBoardLayoutCapability(page, base);
+  await verifyBoardLayout(page, base);
+  await verifyBlankSpaceBoard(page, base);
+  await verifyOrchestratorOffline(page, base);
   assert.deepEqual(errors, [], "Renderer errors");
 } catch (error) {
   if (page) {

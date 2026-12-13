@@ -4,7 +4,7 @@ import { useRef, useState } from "react";
 import { useEcho } from "../EchoProvider";
 import { Button, Input, SharedTooltipTrigger, cn, toastManager } from "../t3";
 
-export const BOARD_TAB_ROW = "flex min-w-0 items-center gap-1 whitespace-nowrap sm:gap-1.5";
+export const BOARD_TAB_ROW = "flex min-w-0 items-center gap-1 whitespace-nowrap";
 
 export function BoardTab({
   title,

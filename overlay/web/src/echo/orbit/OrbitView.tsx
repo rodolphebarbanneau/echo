@@ -20,8 +20,11 @@ import { useMatches, useNavigate, useRouter } from "@tanstack/react-router";
 import { FolderPlusIcon, RefreshCwIcon, ServerIcon } from "lucide-react";
 import { useEffect, useEffectEvent, useLayoutEffect, useRef, useState } from "react";
 import { EchoOfflineBanner, useEcho } from "../EchoProvider";
+import { useBoardEditing } from "../boards/BoardEditTools";
 import { BoardView } from "../boards/BoardView";
 import { CreateSpaceDialog } from "../components/CreateSpaceDialog";
+import { ActionTitleMenu, GoalTitleMenu } from "../components/DecisionBreadcrumbs";
+import { OrchestratorSpaceSwitcher } from "../orchestrator/OrchestratorSpaceSwitcher";
 import { WorkspaceLoadingIndicator } from "../components/WorkspaceLoadingIndicator";
 import {
   isEditableOrModalActive,
@@ -30,19 +33,15 @@ import {
 } from "../echoKeys";
 import {
   dashboardPathForOrbitTarget,
-  isRecordableWorkspacePathname,
+  orchestratorDestination,
   normalizePathname,
-  resolveEchoRouteTarget,
   serializeRouteSearch,
   useBackgroundRouteStore,
   type EchoOrbitRouteTarget,
 } from "../routes/echoRoutes";
-import { useBoardEditStore } from "../stores/boardEditStore";
-import {
-  OrbitLayoutContext,
-  createOrbitLayoutStore,
-  useOrbitLayoutStore,
-} from "../stores/orbitLayoutStore";
+import { useOrbitLayoutStore } from "../stores/useOrbitLayoutStore";
+import { useOrchestratorPanelStore } from "../stores/orchestratorPanelStore";
+import { clusterScope } from "../stores/spaceGroups";
 import { useSidebarScopeStore } from "../stores/sidebarScopeStore";
 import {
   Button,
@@ -59,15 +58,26 @@ import { OrbitActionStage } from "./OrbitActionStage";
 import { OrbitCanvas } from "./OrbitCanvas";
 import { OrbitComposer } from "./OrbitComposer";
 import { OrbitSpaceView } from "./OrbitSpaceView";
-import { OrbitTopBar } from "./OrbitTopBar";
-import { computeOrbitMetrics, findSpatialNeighbor } from "./orbitEngine";
+import {
+  OrbitBreadcrumbs,
+  OrbitTopBar,
+  OrbitWindowControls,
+  type OrbitTopBarProps,
+} from "./OrbitTopBar";
+import { OrchestratorView } from "../orchestrator/OrchestratorView";
+import {
+  CLUSTER_PAGE_SIZE,
+  computeOrbitMetrics,
+  findSpatialNeighbor,
+  orbitUnitIds,
+} from "./orbitEngine";
 import { buildOrbitWorldModel } from "./orbitSelectors";
 import {
   ORBIT_LOOSE_SPACE_ID,
   type OrbitActionModel,
   type OrbitCheckModel,
+  type OrbitCluster,
   type OrbitFace,
-  type OrbitHeadlineLink,
   type OrbitLaidResult,
   type OrbitLevel,
   type OrbitMetrics,
@@ -76,6 +86,12 @@ import {
   type OrbitRect,
   type OrbitThreadModel,
 } from "./orbitTypes";
+
+declare module "@tanstack/react-router" {
+  interface HistoryState {
+    echoOrbitConversation?: true;
+  }
+}
 
 interface ParsedOrbitSearch {
   readonly cluster: string | null;
@@ -98,7 +114,7 @@ interface OrbitTransientUiState {
   readonly selectedSpaceItemId: string | null;
   readonly clusterPage: number;
   readonly renamingClusterId: string | null;
-  readonly sheetOpen: boolean;
+  readonly conversationOpen: boolean;
 }
 
 interface SpaceTabOverride {
@@ -126,11 +142,11 @@ function createEmptyTransientUiState(routeKey: string): OrbitTransientUiState {
     selectedSpaceItemId: null,
     clusterPage: 0,
     renamingClusterId: null,
-    sheetOpen: false,
+    conversationOpen: false,
   };
 }
 
-const SHEET_NESTED_OVERLAY_SELECTOR =
+const CONVERSATION_OVERLAY_SELECTOR =
   '[data-app-modal], [role="dialog"]:not([aria-modal="false"]):not([data-slot="toast-popup"]):not([data-closed]):not([hidden]):not([aria-hidden="true"]), [data-slot="dialog-popup"]:not([data-closed]):not([hidden]), [data-slot="popover-popup"]:not([data-closed]):not([hidden]), [data-slot="menu-popup"]:not([data-closed]):not([hidden]), [data-slot="select-popup"]:not([data-closed]):not([hidden]), [data-composer-command-drawer="true"]';
 
 function parseSearchString(searchStr: string): ParsedOrbitSearch {
@@ -174,7 +190,7 @@ function areRectListsEqual(
  * Top-level Echo Overview (Orbit) experience.
  * Coordinates Root, Cluster Zoom, Space View, Goal View, Action Stage,
  * "No space" Loose Threads, and embedded Board faces (`?face=board`), plus floating bottom
- * composer & rising Orchestrator sheet.
+ * composer and full Orchestrator conversation.
  *
  */
 interface OrbitViewProps {
@@ -185,23 +201,8 @@ interface OrbitViewProps {
 export function OrbitView(props: OrbitViewProps) {
   const { state, activeMasterEnvironmentId } = useEcho();
   const masterId = state.hydrated ? activeMasterEnvironmentId : null;
-  return <OrbitWorkspace key={masterId} masterId={masterId} {...props} />;
-}
-
-function OrbitWorkspace({
-  masterId,
-  ...props
-}: OrbitViewProps & { readonly masterId: EnvironmentId | null }) {
-  const { state } = useEcho();
-  const [store] = useState(() => createOrbitLayoutStore(masterId, new Set(state.spaces.keys())));
-  return (
-    <OrbitLayoutContext value={store}>
-      <OrbitContent
-        key={props.target.orbitLevel === "action" ? "action" : "workspace"}
-        {...props}
-      />
-    </OrbitLayoutContext>
-  );
+  const surface = props.target.orbitLevel === "action" ? "action" : "workspace";
+  return <OrbitContent key={JSON.stringify([masterId, surface])} {...props} />;
 }
 
 function OrbitContent({ target, background = false }: OrbitViewProps) {
@@ -219,13 +220,12 @@ function OrbitContent({ target, background = false }: OrbitViewProps) {
   const t3Projects = useT3Projects();
 
   const clusters = useOrbitLayoutStore((s) => s.clusters);
-  const pruneClusters = useOrbitLayoutStore((s) => s.pruneClusters);
   const openAction = useOpenAction();
   const goToAction = useNavigateAction();
   const leaveAction = useLeaveAction();
   const actionOrigin = useActionOrigin();
   const setActiveSpaceId = useSidebarScopeStore((s) => s.setActiveSpaceId);
-  const boardEditing = useBoardEditStore((s) => s.editing);
+  const { editing: boardEditing } = useBoardEditing();
 
   const rootRef = useRef<HTMLDivElement | null>(null);
   const laidRef = useRef<OrbitLaidResult | null>(null);
@@ -252,6 +252,9 @@ function OrbitContent({ target, background = false }: OrbitViewProps) {
     background ? backgroundWorkspaceSearch : liveMatchSearchStr,
   );
 
+  const [conversationEntry] = useState(
+    () => router.state.location.state.echoOrbitConversation === true,
+  );
   const [visit] = useState(() => {
     const key = router.state.location.state.__TSR_key;
     return key ? visits.get(JSON.stringify([activeMasterEnvironmentId, key])) : undefined;
@@ -267,11 +270,6 @@ function OrbitContent({ target, background = false }: OrbitViewProps) {
 
   // Build derived world model
   const world = buildOrbitWorldModel(state, t3Threads, t3Projects, clusters);
-
-  // A Space may be restored with its original placement. Forget only truly deleted records.
-  useEffect(() => {
-    if (state.spaces.size > 0) pruneClusters(new Set(state.spaces.keys()));
-  }, [state.spaces, pruneClusters]);
 
   const activeCluster =
     target.orbitLevel === "root" && parsedSearch.cluster
@@ -296,10 +294,27 @@ function OrbitContent({ target, background = false }: OrbitViewProps) {
   const activeSpace =
     resolvedSpaceId !== null ? (world.spacesById.get(resolvedSpaceId) ?? null) : null;
 
+  // Groups are in outline order, and each includes all its descendant Spaces.
+  // Stop at the current group even when a subgroup contains every one of its members.
+  const pathSpaceId = activeSpace?.record?.id ?? activeCluster?.spaces[0];
+  const parentClusters: OrbitCluster[] = [];
+  if (pathSpaceId) {
+    for (const group of world.clusters) {
+      if (group.id === activeCluster?.id) break;
+      if (group.spaces.includes(pathSpaceId)) parentClusters.push(group);
+    }
+  }
+  const clusterOrder = useOrbitLayoutStore((s) =>
+    activeCluster && s.layoutMode === "order"
+      ? s.orderByScope[clusterScope(activeCluster.id)]
+      : undefined,
+  );
+
   const activeGoal =
     level === "goal" && target.goalId && activeSpace
       ? (activeSpace.goals.find((g) => g.id === target.goalId) ?? null)
       : null;
+  const goalRecord = activeGoal && state.goals.get(activeGoal.id);
 
   const origin: ActionOrigin =
     level === "action"
@@ -319,7 +334,10 @@ function OrbitContent({ target, background = false }: OrbitViewProps) {
           masterId: activeMasterEnvironmentId,
         };
   const sourceQueue = selectActionQueue(state, origin, world.clusters);
-  const actionQueue = {...sourceQueue, actions: useOrderedActions(sourceQueue.actions, origin.spaceId)};
+  const actionQueue = {
+    ...sourceQueue,
+    actions: useOrderedActions(sourceQueue.actions, origin.spaceId),
+  };
 
   const activeGoalKey =
     level === "goal" && activeSpace && !activeSpace.isLoose && activeGoal
@@ -355,7 +373,11 @@ function OrbitContent({ target, background = false }: OrbitViewProps) {
 
   const routeTransitionKey = `${target.pathname}\0${parsedSearch.cluster ?? ""}\0${level}\0${face}`;
   const [transientState, setTransientState] = useState<OrbitTransientUiState>(
-    () => visit?.transient ?? createEmptyTransientUiState(routeTransitionKey),
+    () =>
+      visit?.transient ?? {
+        ...createEmptyTransientUiState(routeTransitionKey),
+        conversationOpen: conversationEntry,
+      },
   );
   const activeTransient =
     transientState.routeKey === routeTransitionKey
@@ -389,7 +411,7 @@ function OrbitContent({ target, background = false }: OrbitViewProps) {
     selectedSpaceItemId,
     clusterPage,
     renamingClusterId,
-    sheetOpen,
+    conversationOpen,
   } = activeTransient;
 
   const updateTransient = (
@@ -415,9 +437,9 @@ function OrbitContent({ target, background = false }: OrbitViewProps) {
   const setClusterPage = (value: number) => updateTransient(() => ({ clusterPage: value }));
   const setRenamingClusterId = (value: string | null) =>
     updateTransient(() => ({ renamingClusterId: value }));
-  const setSheetOpen = (value: boolean | ((prev: boolean) => boolean)) =>
+  const setConversationOpen = (value: boolean | ((prev: boolean) => boolean)) =>
     updateTransient((prev) => ({
-      sheetOpen: typeof value === "function" ? value(prev.sheetOpen) : value,
+      conversationOpen: typeof value === "function" ? value(prev.conversationOpen) : value,
     }));
   const defaultSpaceTab: OrbitSpaceTab =
     activeSpace && !activeSpace.isLoose
@@ -445,8 +467,8 @@ function OrbitContent({ target, background = false }: OrbitViewProps) {
     return defaultSpaceTab;
   })();
 
-  const setSpaceTab = (nextTab: OrbitSpaceTab, spaceIdOverride?: OrbitSpaceNodeId) => {
-    const pid = spaceIdOverride ?? activeSpace?.id ?? null;
+  const setSpaceTab = (nextTab: OrbitSpaceTab) => {
+    const pid = activeSpace?.id;
     if (!pid || pid === ORBIT_LOOSE_SPACE_ID) return;
     setSpaceTabOverride({
       spaceId: pid,
@@ -457,7 +479,9 @@ function OrbitContent({ target, background = false }: OrbitViewProps) {
 
   const isActionComposer =
     level === "action" && activeAction !== null && activeAction.status === "open";
-  const showSheet = sheetOpen && !isActionComposer && !missingScope;
+  const editingBoard = face === "board" && boardEditing;
+  const showComposer = !missingScope && !isActionComposer && !editingBoard;
+  const showConversation = conversationOpen && showComposer;
 
   // Keep sidebar sticky space scope aligned when navigating inside Orbit
   useEffect(() => {
@@ -468,31 +492,6 @@ function OrbitContent({ target, background = false }: OrbitViewProps) {
       setActiveSpaceId(null);
     }
   }, [background, level, activeSpace, setActiveSpaceId]);
-
-  // Clear local goal board face and space tab override when router navigates to another workspace route
-  const onRouterResolved = useEffectEvent((pathname: string) => {
-    if (!isRecordableWorkspacePathname(pathname)) return;
-    const normalized = normalizePathname(pathname);
-    if (normalized !== target.pathname) {
-      setGoalBoardFace(null);
-    }
-    const nextTarget = resolveEchoRouteTarget(normalized);
-    if (
-      !nextTarget ||
-      nextTarget.kind !== "orbit" ||
-      (nextTarget.orbitLevel !== "space" && nextTarget.orbitLevel !== "goal")
-    ) {
-      setSpaceTabOverride(null);
-    } else if (spaceTabOverride !== null && nextTarget.spaceId !== spaceTabOverride.spaceId) {
-      setSpaceTabOverride(null);
-    }
-  });
-
-  useEffect(() => {
-    return router.subscribe("onResolved", ({ toLocation }) => {
-      onRouterResolved(toLocation.pathname);
-    });
-  }, [router]);
 
   // Measure root container via ResizeObserver + window/visualViewport resize for responsive `--u` / `.turn` / `.small`
   useLayoutEffect(() => {
@@ -529,7 +528,13 @@ function OrbitContent({ target, background = false }: OrbitViewProps) {
   // Measure headline & bottom composer kept boxes with skirt-compatible snapping
   useLayoutEffect(() => {
     const el = rootRef.current;
-    if (!el || face !== "orbit" || (level !== "root" && level !== "cluster")) {
+    if (
+      !el ||
+      !showComposer ||
+      showConversation ||
+      face !== "orbit" ||
+      (level !== "root" && level !== "cluster")
+    ) {
       return;
     }
 
@@ -621,14 +626,21 @@ function OrbitContent({ target, background = false }: OrbitViewProps) {
 
     measure();
 
-    const headlineEl = el.querySelector<HTMLElement>("[data-orbit-headline]");
-    if (headlineEl && typeof ResizeObserver !== "undefined") {
-      const ro = new ResizeObserver(measure);
-      ro.observe(headlineEl);
-      return () => ro.disconnect();
+    const observer = new ResizeObserver(measure);
+    for (const element of el.querySelectorAll("[data-orbit-headline], [data-orbit-composer]")) {
+      observer.observe(element);
     }
-    return undefined;
-  }, [metrics.W, metrics.H, metrics.u, level, face, headlineMeasureKey]);
+    return () => observer.disconnect();
+  }, [
+    metrics.W,
+    metrics.H,
+    metrics.u,
+    level,
+    face,
+    headlineMeasureKey,
+    showConversation,
+    showComposer,
+  ]);
 
   const activeKeptRects =
     face === "orbit" && (level === "root" || level === "cluster") ? keptRects : undefined;
@@ -674,7 +686,9 @@ function OrbitContent({ target, background = false }: OrbitViewProps) {
       search: {
         face: opts?.face === "board" ? "board" : undefined,
         board: opts?.board,
-        tab: opts?.tab,
+        // A Goal and its parent are separate history entries. Carry the tab to the
+        // destination so the parent opens on Goals for every return path.
+        tab: opts?.tab ?? (level === "goal" && spaceId === activeSpace?.id ? "goals" : undefined),
       },
     });
   };
@@ -719,7 +733,17 @@ function OrbitContent({ target, background = false }: OrbitViewProps) {
     }
   };
 
+  const conversationScope = activeSpace?.record?.id ?? activeAction?.spaceId ?? null;
+  function switchConversation(spaceId: SpaceId | null) {
+    const state = { echoOrbitConversation: true } as const;
+    if (spaceId === null) void navigate({ to: "/echo/orbit", state });
+    else void navigate({ to: "/echo/orbit/spaces/$spaceId", params: { spaceId }, state });
+  }
   const handleExitOrbit = () => {
+    if (showConversation) {
+      void navigate(orchestratorDestination(conversationScope));
+      return;
+    }
     if (level === "action" && activeAction) {
       goToAction(activeAction.id, { ...origin, presentation: "standard" });
       return;
@@ -738,7 +762,7 @@ function OrbitContent({ target, background = false }: OrbitViewProps) {
   };
 
   const handleCalm = () => {
-    setSheetOpen(false);
+    setConversationOpen(false);
     setRenamingClusterId(null);
     setFocusedUnitId(null);
     setFocusedSpaceId(null);
@@ -746,15 +770,20 @@ function OrbitContent({ target, background = false }: OrbitViewProps) {
     setSelectedSpaceItemId(null);
   };
 
-  const handleSelectHeadlineLink = (link: OrbitHeadlineLink) => {
-    // Focus the space (even if inside a cluster) and select this action
-    const parentCluster = world.clusters.find((c) =>
-      c.spaces.includes(link.spaceNodeId as SpaceId),
-    );
-    const targetUnitId = level === "root" && parentCluster ? parentCluster.id : link.spaceNodeId;
-    setFocusedUnitId(targetUnitId);
-    setFocusedSpaceId(link.spaceNodeId);
-    setSelectedActionId(link.actionId);
+  const focusAction = (spaceId: OrbitSpaceNodeId, actionId: ActionId) => {
+    const unitId =
+      spaceId === ORBIT_LOOSE_SPACE_ID
+        ? spaceId
+        : (world.clusters.find(
+            (c) => c.parentId === activeCluster?.id && c.spaces.includes(spaceId),
+          )?.id ?? spaceId);
+    if (activeCluster) {
+      const position = orbitUnitIds(world, activeCluster.id, clusterOrder).indexOf(unitId);
+      if (position >= 0) setClusterPage(Math.floor(position / CLUSTER_PAGE_SIZE));
+    }
+    setFocusedUnitId(unitId);
+    setFocusedSpaceId(spaceId);
+    setSelectedActionId(actionId);
   };
 
   const isClusterFocused =
@@ -806,24 +835,44 @@ function OrbitContent({ target, background = false }: OrbitViewProps) {
     if (event.metaKey || event.ctrlKey || event.altKey) return;
 
     const key = event.key;
+    if (!isEditableOrModalActive(event.target)) {
+      if (key === "f" || key === "F") {
+        event.preventDefault();
+        handleToggleFullscreen();
+        return;
+      }
+      if (key === "v" || key === "V") {
+        event.preventDefault();
+        handleExitOrbit();
+        return;
+      }
+    }
 
-    // When rising Orchestrator sheet is open: allow ONLY Escape (if no nested popup), C, and /
-    if (showSheet) {
+    // Let nested menus and sheets dismiss before closing the panel or conversation.
+    if (showConversation) {
       if (key === "Escape") {
         if (
           typeof document !== "undefined" &&
-          document.querySelector(SHEET_NESTED_OVERLAY_SELECTOR) !== null
+          document.querySelector(CONVERSATION_OVERLAY_SELECTOR) !== null
         ) {
           return;
         }
         event.preventDefault();
-        setSheetOpen(false);
+        const panels = useOrchestratorPanelStore.getState();
+        const scope = conversationScope ?? "root";
+        const panel = panels.panelsByScope[scope];
+        if (panels.masterEnvironmentId === activeMasterEnvironmentId && panel?.open) {
+          if (panel.maximized) panels.setScopeMaximized(scope, false);
+          else panels.closeScopePanel(scope);
+          return;
+        }
+        setConversationOpen(false);
         return;
       }
       if (isEditableOrModalActive(event.target)) return;
       if (key === "c" || key === "C") {
         event.preventDefault();
-        setSheetOpen(false);
+        setConversationOpen(false);
         return;
       }
       if (key === "/") {
@@ -866,25 +915,17 @@ function OrbitContent({ target, background = false }: OrbitViewProps) {
         return;
       }
       if (level === "goal" && activeSpace && !activeSpace.isLoose) {
-        setSpaceTab("goals", activeSpace.id);
         goSpace(activeSpace.id as SpaceId);
         return;
       }
       if (level === "cluster" || level === "space" || level === "loose") {
-        goRoot();
+        goRoot({ cluster: parentClusters.at(-1)?.id });
         return;
       }
       return;
     }
 
     if (isEditableOrModalActive(event.target)) return;
-
-    // V: exit Orbit back to matching Dashboard view
-    if (key === "v" || key === "V") {
-      event.preventDefault();
-      handleExitOrbit();
-      return;
-    }
 
     // W: toggle Overview <-> Board face
     if (missingScope) return;
@@ -894,24 +935,17 @@ function OrbitContent({ target, background = false }: OrbitViewProps) {
       return;
     }
 
-    // F: toggle fullscreen
-    if (key === "f" || key === "F") {
-      event.preventDefault();
-      handleToggleFullscreen();
-      return;
-    }
-
-    // C: toggle rising Orchestrator conversation sheet
+    // C: toggle the Orchestrator conversation
     if (key === "c" || key === "C") {
-      if (!isActionComposer) {
+      if (showComposer) {
         event.preventDefault();
-        setSheetOpen((prev) => !prev);
+        setConversationOpen((prev) => !prev);
       }
       return;
     }
 
     // Open actions own their answer and question shortcuts.
-    if (key === "/" && !isActionComposer) {
+    if (key === "/" && showComposer) {
       event.preventDefault();
       setFocusInputNonce((n) => n + 1);
       return;
@@ -949,14 +983,7 @@ function OrbitContent({ target, background = false }: OrbitViewProps) {
       if (!nextAction) return;
 
       if (level === "root" || level === "cluster") {
-        const parentCluster = world.clusters.find((c) =>
-          c.spaces.includes(nextAction.spaceNodeId as SpaceId),
-        );
-        setFocusedUnitId(
-          level === "root" && parentCluster ? parentCluster.id : nextAction.spaceNodeId,
-        );
-        setFocusedSpaceId(nextAction.spaceNodeId);
-        setSelectedActionId(nextAction.id);
+        focusAction(nextAction.spaceNodeId, nextAction.id);
       } else if (level === "space") {
         setSpaceTab("actions");
         setSelectedActionId(nextAction.id);
@@ -1015,15 +1042,12 @@ function OrbitContent({ target, background = false }: OrbitViewProps) {
       }
 
       if (level === "root" || level === "cluster") {
-        const focusedIsCluster =
-          focusedUnitId !== null && world.clusters.some((c) => c.id === focusedUnitId);
-
         if (selectedActionId) {
           event.preventDefault();
           goAction(selectedActionId);
           return;
         }
-        if (focusedIsCluster && focusedUnitId) {
+        if (isClusterFocused && focusedUnitId) {
           event.preventDefault();
           goRoot({ cluster: focusedUnitId });
           return;
@@ -1044,14 +1068,7 @@ function OrbitContent({ target, background = false }: OrbitViewProps) {
             : (world.openActions[0] ?? null);
         if (leadAction) {
           event.preventDefault();
-          const parentCluster = world.clusters.find((c) =>
-            c.spaces.includes(leadAction.spaceNodeId as SpaceId),
-          );
-          setFocusedUnitId(
-            level === "root" && parentCluster ? parentCluster.id : leadAction.spaceNodeId,
-          );
-          setFocusedSpaceId(leadAction.spaceNodeId);
-          setSelectedActionId(leadAction.id);
+          focusAction(leadAction.spaceNodeId, leadAction.id);
         }
         return;
       }
@@ -1116,6 +1133,48 @@ function OrbitContent({ target, background = false }: OrbitViewProps) {
     );
   }
 
+  const closeConversation = () => setConversationOpen(false);
+  const footer = (
+    <div className="ob-footer-chrome" data-orbit-footer-chrome="">
+      <SidebarChromeFooter />
+    </div>
+  );
+  const header = {
+    world,
+    metrics,
+    level,
+    face,
+    boardSlug,
+    activeCluster,
+    parentClusters,
+    activeSpace,
+    settingsSpace:
+      (
+        activeSpace ??
+        (!showConversation && focusedSpaceId ? world.spacesById.get(focusedSpaceId) : null)
+      )?.record ?? null,
+    renamingClusterId,
+    isFullscreen,
+    chatOpen: showConversation,
+    currentTitle: showConversation ? (
+      <OrchestratorSpaceSwitcher spaceId={conversationScope} onSwitch={switchConversation} />
+    ) : activeAction ? (
+      <ActionTitleMenu action={activeAction} actions={actionQueue.actions} onSelect={goAction} />
+    ) : goalRecord && face !== "board" ? (
+      <GoalTitleMenu goal={goalRecord} onSelect={(id) => goGoal(goalRecord.spaceId, id)} />
+    ) : null,
+    conversationEntry,
+    onCloseChat: closeConversation,
+    onGoRoot: () => goRoot(),
+    onCalm: handleCalm,
+    onGoCluster: (cid) => goRoot({ cluster: cid }),
+    onGoSpace: (pid) => goSpace(pid),
+    onSelectFace: handleSelectFace,
+    onStartRenameCluster: setRenamingClusterId,
+    onToggleFullscreen: handleToggleFullscreen,
+    onExitOrbit: handleExitOrbit,
+  } satisfies OrbitTopBarProps;
+
   return (
     <div
       ref={rootRef}
@@ -1128,48 +1187,33 @@ function OrbitContent({ target, background = false }: OrbitViewProps) {
         metrics.small && "small",
         isFullscreen && "fs",
         face === "board" && "board-mode",
-        showSheet && "is-chat-open",
+        showConversation && "is-chat-open",
       )}
     >
-      <OrbitTopBar
-        world={world}
-        metrics={metrics}
-        level={level}
-        face={face}
-        boardSlug={boardSlug}
-        activeCluster={activeCluster}
-        activeSpace={activeSpace}
-        settingsSpace={
-          (activeSpace ?? (focusedSpaceId ? world.spacesById.get(focusedSpaceId) : null))?.record ??
-          null
-        }
-        renamingClusterId={renamingClusterId}
-        isFullscreen={isFullscreen}
-        chatOpen={showSheet}
-        onCloseChat={() => setSheetOpen(false)}
-        onGoRoot={() => goRoot()}
-        onCalm={handleCalm}
-        onGoCluster={(cid) => goRoot({ cluster: cid })}
-        onGoSpace={(pid) => {
-          if (level === "goal" && pid === activeSpace?.id) {
-            setSpaceTab("goals", pid);
-          }
-          goSpace(pid);
-        }}
-        onSelectFace={handleSelectFace}
-        onStartRenameCluster={setRenamingClusterId}
-        onToggleFullscreen={handleToggleFullscreen}
-        onExitOrbit={handleExitOrbit}
-      />
+      {showConversation ? (
+        <OrchestratorView
+          spaceId={conversationScope}
+          background={background}
+          orbit={{
+            path: <OrbitBreadcrumbs {...header} />,
+            tools: <OrbitWindowControls {...header} />,
+            footer,
+            onClose: closeConversation,
+          }}
+        />
+      ) : (
+        <OrbitTopBar {...header} />
+      )}
 
-      {!isInitialUnavailable ? (
+      {/* The open conversation owns its own inline connection state. */}
+      {!isInitialUnavailable && !showConversation ? (
         <div className="pointer-events-none absolute inset-x-0 top-[var(--workspace-topbar-height,52px)] z-30 [&>*]:pointer-events-auto">
           <EchoOfflineBanner />
         </div>
       ) : null}
 
       {/* Main workspace body */}
-      <main className="ob-main" inert={showSheet}>
+      <main className="ob-main" inert={showConversation}>
         {isInitialUnavailable ? (
           <div className="ob-empty-root" data-orbit-unavailable="">
             <Empty className="max-w-lg">
@@ -1208,7 +1252,7 @@ function OrbitContent({ target, background = false }: OrbitViewProps) {
                 boardSlug={boardSlug}
                 embeddedInOrbit
                 onSelectBoardSlug={(slug) => handleSelectFace("board", slug)}
-                onAskOrchestrator={() => setSheetOpen(true)}
+                onAskOrchestrator={() => setConversationOpen(true)}
               />
             </BoardActionContext>
           </div>
@@ -1250,7 +1294,7 @@ function OrbitContent({ target, background = false }: OrbitViewProps) {
             onOpenThread={(envId, tid) => goThread(envId, tid)}
             onOpenCluster={(cid) => goRoot({ cluster: cid })}
             onStartRenameCluster={setRenamingClusterId}
-            onSelectHeadlineLink={handleSelectHeadlineLink}
+            onSelectHeadlineLink={(link) => focusAction(link.spaceNodeId, link.actionId)}
             onLaidChange={(nextLaid) => {
               laidRef.current = nextLaid;
             }}
@@ -1277,10 +1321,7 @@ function OrbitContent({ target, background = false }: OrbitViewProps) {
             }}
             onOpenAction={(aid) => goAction(aid)}
             onOpenGoal={(pid, gid) => goGoal(pid, gid)}
-            onBackToSpace={(pid) => {
-              setSpaceTab("goals", pid);
-              goSpace(pid);
-            }}
+            onBackToSpace={(pid) => goSpace(pid)}
             onOpenThread={(envId, tid) => goThread(envId, tid)}
           />
         ) : (
@@ -1297,7 +1338,7 @@ function OrbitContent({ target, background = false }: OrbitViewProps) {
       </main>
 
       {/* Floating bottom composer & unboxed two-step Orchestrator conversation */}
-      {!missingScope && !isActionComposer && (
+      {showComposer && (
         <OrbitComposer
           level={level}
           face={face}
@@ -1306,8 +1347,9 @@ function OrbitContent({ target, background = false }: OrbitViewProps) {
           activeSpace={activeSpace}
           activeAction={activeAction}
           background={background}
-          sheetOpen={sheetOpen}
-          onSheetOpenChange={setSheetOpen}
+          scopeSpaceId={conversationScope}
+          conversationOpen={conversationOpen}
+          onConversationOpenChange={setConversationOpen}
           focusedAction={focusedActionModel}
           focusedCheck={focusedCheckModel}
           focusedThread={focusedThreadModel}
@@ -1323,17 +1365,13 @@ function OrbitContent({ target, background = false }: OrbitViewProps) {
         />
       )}
 
-      {/* Native T3 Code sidebar footer utility icons (Settings, PRs, Issues, Usage, Updates) */}
-      <div className="ob-footer-chrome" data-orbit-footer-chrome="">
-        <SidebarChromeFooter />
-      </div>
+      {/* Keep the bottom corners free for resizing and dragging while editing. */}
+      {!editingBoard && !showConversation && footer}
 
       <CreateSpaceDialog
         open={createSpaceOpen}
         onOpenChange={setCreateSpaceOpen}
-        onCreated={(space) => {
-          goSpace(space.id);
-        }}
+        onCreated={(space) => goSpace(space.id, { face: "board" })}
       />
     </div>
   );

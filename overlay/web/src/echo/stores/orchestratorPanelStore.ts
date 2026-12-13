@@ -1,5 +1,5 @@
 import { useSidebarScopeStore } from "./sidebarScopeStore";
-import type { ActionId, SpaceId } from "@echo/contracts";
+import type { ActionId, EnvironmentId, SpaceId } from "@echo/contracts";
 import { useSyncExternalStore } from "react";
 import { create } from "zustand";
 
@@ -19,6 +19,7 @@ export type ActionsSurfaceFilter = "all" | "open" | "snoozed" | "by_you" | "by_e
 export type OrchestratorRightSurface =
   | { readonly id: "actions"; readonly kind: "actions" }
   | { readonly id: "goals"; readonly kind: "goals" }
+  | { readonly id: "history"; readonly kind: "history" }
   | { readonly id: `action:${ActionId}`; readonly kind: "action"; readonly actionId: ActionId };
 
 export interface OrchestratorScopePanelState {
@@ -184,6 +185,8 @@ function getScopePanel(
 }
 
 export interface OrchestratorPanelState {
+  readonly masterEnvironmentId: EnvironmentId | null;
+  readonly bindMaster: (masterEnvironmentId: EnvironmentId) => void;
   /** Legacy docked rail flag retained for compatibility; right-panel state lives in `panelsByScope`. */
   readonly open: boolean;
   readonly mobileOpen: boolean;
@@ -221,6 +224,16 @@ export interface OrchestratorPanelState {
 }
 
 export const useOrchestratorPanelStore = create<OrchestratorPanelState>((set) => ({
+  masterEnvironmentId: null,
+  bindMaster: (masterEnvironmentId) => {
+    set((state) => {
+      if (state.masterEnvironmentId === masterEnvironmentId) return state;
+      if (state.masterEnvironmentId === null) return { masterEnvironmentId };
+      // Scope IDs, including "root", are local to a Master. Native drafts already
+      // use scoped thread refs and must not be cleared when changing Masters.
+      return { masterEnvironmentId, panelsByScope: {}, draftPrompt: null, draftSpaceId: null };
+    });
+  },
   open: readPersistedOrchestratorOpen(),
   mobileOpen: false,
   widthPx: readPersistedWidth(),

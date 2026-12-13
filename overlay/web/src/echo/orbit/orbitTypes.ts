@@ -49,6 +49,9 @@ export type OrbitScreenPoint = readonly [number, number];
 export interface OrbitCluster {
   readonly id: string;
   readonly name: string;
+  /** Omitted for root groups. Parents precede children in the world model. */
+  readonly parentId?: string | undefined;
+  /** All descendant Spaces, in sidebar order, including those in subgroups. */
   readonly spaces: ReadonlyArray<SpaceId>;
   /** World anchor in landscape units `U` (optional; computed if absent). */
   readonly at?: OrbitWorldPoint | undefined;
@@ -301,6 +304,8 @@ export interface OrbitPlacedUnit {
 
 /** Complete computed canvas layout for a single frame of Root or Cluster view. */
 export interface OrbitLaidResult {
+  /** Number of direct children of this scope, before paging or a drag preview. */
+  readonly unitCount: number;
   readonly metrics: OrbitMetrics;
   readonly frame: OrbitFrame;
   /** Active progressive LOD level: `0` full, `1` compact, `2` dense. */
@@ -357,6 +362,7 @@ export interface OrbitDragState {
     | null;
   /** True if dropping here would collide or is disallowed in current layout mode (snaps back). */
   readonly willSnapBack: boolean;
+  readonly blockedJoin?: "depth-limit" | "nested-member" | undefined;
   /** Reorder target index when in `"order"` layout mode. */
   readonly orderInsertIndex: number | null;
 }

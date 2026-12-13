@@ -44,7 +44,12 @@ import {
   type ReactNode,
 } from "react";
 import { useEcho } from "../EchoProvider";
-import { actionKindLabel, type SnoozePreset } from "../actions/ActionView.logic";
+import {
+  actionKindLabel,
+  decisionHistoryLabel,
+  resolvedOptionLabel,
+  type SnoozePreset,
+} from "../actions/ActionView.logic";
 import { SnoozeMenu } from "../actions/SnoozeMenu";
 import { CreateGoalDialog } from "../components/CreateGoalDialog";
 import { formatShortDate, isPastDue, relativeTime, shortAge } from "../components/EchoBrand";
@@ -859,7 +864,6 @@ function OrbitLooseThreadsView({
       className="absolute inset-0 flex flex-col items-center overflow-hidden"
       style={{
         paddingTop: `${looseTopPad}px`,
-        paddingBottom: "max(132px, calc(var(--u, 10px) * 16.5))",
         paddingLeft: `${Math.max(20, Math.round(metrics.u * 3))}px`,
         paddingRight: `${Math.max(20, Math.round(metrics.u * 3))}px`,
       }}
@@ -921,7 +925,7 @@ function OrbitLooseThreadsView({
                           <span className="ob-row-title block truncate">{item.ask}</span>
                           <span className="ob-row-sub flex items-center gap-x-1.5 truncate">
                             <span className="shrink-0" style={{ color: inkColor }}>
-                              {actionKindLabel(item.kind)}
+                              {actionKindLabel(item.action)}
                             </span>
                             {age ? (
                               <>
@@ -2379,7 +2383,7 @@ function OrbitSpaceBody({
                     }}
                     type="button"
                     data-orbit-action-mark={action.id}
-                    aria-label={`${actionKindLabel(action.kind)}: ${action.ask}`}
+                    aria-label={`${actionKindLabel(action.action)}: ${action.ask}`}
                     aria-pressed={isSelected}
                     className={cn(
                       "ob-act-mark is-spring",
@@ -2917,7 +2921,7 @@ function OrbitSpaceBody({
                                         className="font-medium"
                                         style={{ color: resolveToneInk(linkedAction.tone) }}
                                       >
-                                        {actionKindLabel(linkedAction.kind)}
+                                        {actionKindLabel(linkedAction.action)}
                                       </span>
                                       <span aria-hidden="true" className="opacity-45">
                                         ·
@@ -3186,7 +3190,7 @@ function OrbitSpaceBody({
                                   <span className="ob-row-title block truncate">{item.ask}</span>
                                   <span className="ob-row-sub flex items-center gap-x-1.5 truncate">
                                     <span className="shrink-0" style={{ color: inkColor }}>
-                                      {actionKindLabel(item.kind)}
+                                      {actionKindLabel(item.action)}
                                     </span>
                                     {age ? (
                                       <>
@@ -3366,16 +3370,8 @@ function OrbitSpaceBody({
                           {recentFoldOpen ? (
                             <div className="space-y-1">
                               {space.pastActions.slice(0, 12).map((item) => {
-                                const isEchoHandled =
-                                  item.action.status === "resolved" &&
-                                  item.action.resolvedBy === "echo";
-                                const picked = item.action.resolution?.optionId
-                                  ? (item.action.options.find(
-                                      (o) => o.id === item.action.resolution?.optionId,
-                                    )?.label ?? null)
-                                  : null;
                                 const detail =
-                                  picked ??
+                                  resolvedOptionLabel(item.action) ??
                                   item.action.resolution?.note ??
                                   item.action.resolution?.rationale ??
                                   item.summary;
@@ -3406,13 +3402,7 @@ function OrbitSpaceBody({
                                       </span>
                                       <span className="ob-row-sub flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
                                         <span className="font-medium text-foreground/75">
-                                          {isEchoHandled
-                                            ? "By Echo"
-                                            : item.action.status === "expired"
-                                              ? "Expired"
-                                              : item.action.status === "dismissed"
-                                                ? "Dismissed"
-                                                : "By you"}
+                                          {decisionHistoryLabel(item.action)}
                                         </span>
                                         {resolvedAge ? (
                                           <>

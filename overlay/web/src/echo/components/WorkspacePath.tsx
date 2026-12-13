@@ -14,7 +14,7 @@ import {
 } from "../t3";
 import { SpaceIcon } from "./SpaceIcon";
 import { BOARD_TAB_ROW } from "./BoardTabs";
-import { orchestratorDestination } from "../routes/echoRoutes";
+import { boardDestination } from "../routes/echoRoutes";
 
 export const BREADCRUMB_LINK_CLASS =
   "inline-flex min-w-0 max-w-full cursor-pointer items-center gap-1.5 rounded-sm text-muted-foreground transition-colors hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring focus-visible:outline-hidden";
@@ -29,10 +29,12 @@ export function WorkspaceIdentity({ space, onOpen }: WorkspaceProps) {
   const gt = useGT();
   const navigate = useNavigate();
   const name = space?.name ?? gt`Root`;
-  const title = gt`Open Orchestrator for ${{ workspace: name }}`;
+  const title = onOpen
+    ? gt`Open Orchestrator for ${{ workspace: name }}`
+    : gt`Open board for ${{ workspace: name }}`;
   const open = () => {
     if (onOpen) return onOpen();
-    void navigate(orchestratorDestination(space?.id ?? null));
+    void navigate(boardDestination(space?.id ?? null, null));
   };
 
   return (
@@ -85,6 +87,7 @@ export function Breadcrumb({
   workspace = space === undefined ? null : <WorkspaceIdentity space={space} />,
   label,
   icon,
+  current,
   className,
 }: {
   readonly ariaLabel: string;
@@ -92,6 +95,7 @@ export function Breadcrumb({
   readonly workspace?: ReactNode;
   readonly label: string;
   readonly icon?: ReactNode;
+  readonly current?: ReactNode;
   readonly className?: string;
 }) {
   return (
@@ -103,8 +107,12 @@ export function Breadcrumb({
         </>
       )}
       <WorkspaceBreadcrumbItem current className="min-w-0 gap-1.5 [&>svg]:size-4 [&>svg]:shrink-0">
-        {icon}
-        <WorkspaceBreadcrumbText title={label}>{label}</WorkspaceBreadcrumbText>
+        {current ?? (
+          <>
+            {icon}
+            <WorkspaceBreadcrumbText title={label}>{label}</WorkspaceBreadcrumbText>
+          </>
+        )}
       </WorkspaceBreadcrumbItem>
     </WorkspaceBreadcrumb>
   );
@@ -143,7 +151,10 @@ export function BoardPath({
         <div
           ref={tabs}
           data-echo-board-tabs=""
-          className={cn(BOARD_TAB_ROW, "overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden")}
+          className={cn(
+            BOARD_TAB_ROW,
+            "overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden",
+          )}
         >
           {children}
         </div>

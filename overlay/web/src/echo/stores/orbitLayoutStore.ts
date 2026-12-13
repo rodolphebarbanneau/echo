@@ -1,6 +1,30 @@
 import type { SpaceId } from "@echo/contracts";
-import { createContext, useContext } from "react";
-import { createStore, useStore } from "zustand";
+import { selectActiveSpaces } from "@echo/client-runtime/state/spaces";
+import type { EchoClientState } from "@echo/client-runtime/sync";
+import { useEffect, useState } from "react";
+import { createStore } from "zustand";
+import {
+  decodeOutline,
+  filterOutline,
+  groupDepthLimit,
+  leafIds,
+  locate,
+  reconcileOutline,
+  replaceEntry,
+  type Outline,
+  type SidebarGroup,
+} from "../sidebar/outline";
+import {
+  clusterScope,
+  mergeSpaceGroups,
+  putSpaceUnit,
+  removeGroupedSpace,
+  reorderSpaceUnits,
+  sidebarOutlineKey,
+  spaceClusters,
+  spaceGroupKey,
+  spaceOrders,
+} from "./spaceGroups";
 import {
   ORBIT_LOOSE_SPACE_ID,
   type OrbitCluster,
@@ -17,14 +41,14 @@ interface PersistedOrbitLayout {
   readonly layoutMode: OrbitLayoutMode;
   readonly placesByScope: Readonly<Record<string, Readonly<Record<string, OrbitPlace>>>>;
   readonly orderByScope: Readonly<Record<string, ReadonlyArray<string>>>;
-  readonly clusters: ReadonlyArray<OrbitCluster>;
+  readonly spaceOutline: Outline;
 }
 
 const DEFAULT_PERSISTED: PersistedOrbitLayout = {
   layoutMode: "",
   placesByScope: {},
   orderByScope: {},
-  clusters: [],
+  spaceOutline: [],
 };
 
 let clusterIdNonce = 0;
@@ -70,7 +94,7 @@ function sanitizeCluster(raw: unknown): OrbitCluster | null {
     seen.add(item);
     spaces.push(item as SpaceId);
   }
-  if (spaces.length < 2) return null;
+  if (!spaces.length) return null;
   const name =
     typeof candidate.name === "string" && candidate.name.trim().length > 0
       ? candidate.name.trim()
@@ -181,6 +205,76 @@ function migrateRootScope(layout: Record<string, unknown>, storageKey: string): 
   }
 }
 
+function saveLayout(storageKey: string, state: PersistedOrbitLayout): boolean {
+  try {
+    const { layoutMode, placesByScope, orderByScope, spaceOutline } = state;
+    window.localStorage.setItem(
+      storageKey,
+      JSON.stringify({ layoutMode, placesByScope, orderByScope, spaceOutline }),
+    );
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// Old sidebar and canvas layouts lived under different keys. Adopt only this
+// Master's root Spaces and remove the old value only after a successful write.
+function migrateGroups(
+  key: string,
+  layout: PersistedOrbitLayout,
+  raw: unknown,
+  knownSpaces?: ReadonlySet<SpaceId>,
+): PersistedOrbitLayout {
+  const masterId = decodeURIComponent(key.slice(orbitLayoutStorageKey("").length));
+  const scope = JSON.stringify([masterId, null, "spaces"]);
+  const storage = window.localStorage;
+  let previous: Record<string, unknown> = {};
+  try {
+    const data: unknown = JSON.parse(storage.getItem(sidebarOutlineKey) ?? "{}");
+    if (data && typeof data === "object" && !Array.isArray(data))
+      previous = data as Record<string, unknown>;
+  } catch {
+    // A corrupt sidebar must not prevent recovery of a valid Orbit layout.
+  }
+  const sidebar = decodeOutline(previous[scope]);
+  const clusters = Array.isArray(raw) ? raw.flatMap((entry) => sanitizeCluster(entry) ?? []) : [];
+  const root = { ...layout.placesByScope.root };
+  for (const cluster of clusters) {
+    if (cluster.at) root[cluster.id] ??= { ...cluster.at, t: cluster.t ?? 0 };
+  }
+  let spaceOutline = mergeSpaceGroups(sidebar, clusters);
+  // Orbit used to keep the visual order separately from cluster membership.
+  // Include loose Spaces before ranking so a saved group can follow a loose Space.
+  if (!sidebar.length) {
+    if (knownSpaces && layout.orderByScope.root?.length) {
+      spaceOutline = reconcileOutline(spaceOutline, [
+        ...new Set([...leafIds(spaceOutline), ...knownSpaces]),
+      ]);
+    }
+    for (const [level, order] of Object.entries(layout.orderByScope)) {
+      spaceOutline = reorderSpaceUnits(spaceOutline, level, order);
+    }
+  }
+  const next = {
+    ...layout,
+    ...(sidebar.length ? { orderByScope: spaceOrders(spaceOutline, layout.orderByScope) } : {}),
+    ...(Object.keys(root).length ? { placesByScope: { ...layout.placesByScope, root } } : {}),
+    spaceOutline,
+  };
+  if ((raw || spaceOutline.length) && saveLayout(key, next) && Object.hasOwn(previous, scope)) {
+    delete previous[scope];
+    try {
+      if (Object.keys(previous).length)
+        storage.setItem(sidebarOutlineKey, JSON.stringify(previous));
+      else storage.removeItem(sidebarOutlineKey);
+    } catch {
+      // The new copy takes precedence even if cleanup failed.
+    }
+  }
+  return next;
+}
+
 export function readPersistedOrbitLayout(
   storageKey: string,
   knownSpaces?: ReadonlySet<SpaceId>,
@@ -188,67 +282,42 @@ export function readPersistedOrbitLayout(
   try {
     if (typeof window === "undefined") return DEFAULT_PERSISTED;
     const raw =
-      window.localStorage?.getItem(storageKey) ??
+      window.localStorage.getItem(storageKey) ??
       migrateOrbitLayout(window.localStorage, storageKey, knownSpaces);
-    if (!raw) return DEFAULT_PERSISTED;
-    const parsed: unknown = JSON.parse(raw);
+    const parsed: unknown = JSON.parse(raw ?? "{}");
     if (!parsed || typeof parsed !== "object") return DEFAULT_PERSISTED;
     const obj = parsed as Record<string, unknown>;
     migrateRootScope(obj, storageKey);
-
-    const layoutMode: OrbitLayoutMode = isValidLayoutMode(obj.layoutMode) ? obj.layoutMode : "";
-
     const placesByScope: Record<string, Record<string, OrbitPlace>> = {};
     if (obj.placesByScope && typeof obj.placesByScope === "object") {
-      for (const [scope, scopePlaces] of Object.entries(
-        obj.placesByScope as Record<string, unknown>,
-      )) {
-        if (!scopePlaces || typeof scopePlaces !== "object") continue;
+      for (const [scope, entries] of Object.entries(obj.placesByScope)) {
+        if (!entries || typeof entries !== "object") continue;
         const cleanScope: Record<string, OrbitPlace> = {};
-        for (const [unitId, place] of Object.entries(scopePlaces as Record<string, unknown>)) {
-          const valid = sanitizePlace(place);
-          if (valid) cleanScope[unitId] = valid;
+        for (const [id, place] of Object.entries(entries)) {
+          const clean = sanitizePlace(place);
+          if (clean) cleanScope[id] = clean;
         }
         placesByScope[scope] = cleanScope;
       }
     }
-
-    const orderByScope: Record<string, ReadonlyArray<string>> = {};
+    const orderByScope: Record<string, string[]> = {};
     if (obj.orderByScope && typeof obj.orderByScope === "object") {
-      for (const [scope, list] of Object.entries(obj.orderByScope as Record<string, unknown>)) {
-        if (!Array.isArray(list)) continue;
-        orderByScope[scope] = list.filter((item): item is string => typeof item === "string");
+      for (const [scope, list] of Object.entries(obj.orderByScope)) {
+        if (Array.isArray(list))
+          orderByScope[scope] = list.filter((id): id is string => typeof id === "string");
       }
     }
-
-    const clusters: Array<OrbitCluster> = [];
-    if (Array.isArray(obj.clusters)) {
-      for (const rawCluster of obj.clusters) {
-        const clean = sanitizeCluster(rawCluster);
-        if (clean) clusters.push(clean);
-      }
-    }
-
-    return { layoutMode, placesByScope, orderByScope, clusters };
+    const layout = {
+      layoutMode: isValidLayoutMode(obj.layoutMode) ? obj.layoutMode : DEFAULT_PERSISTED.layoutMode,
+      placesByScope,
+      orderByScope,
+      spaceOutline: filterOutline(decodeOutline(obj.spaceOutline), (id) => !isLooseId(id)),
+    };
+    return Array.isArray(obj.spaceOutline)
+      ? layout
+      : migrateGroups(storageKey, layout, obj.clusters, knownSpaces);
   } catch {
     return DEFAULT_PERSISTED;
-  }
-}
-
-function saveLayout(storageKey: string, state: PersistedOrbitLayout): void {
-  try {
-    if (typeof window === "undefined") return;
-    window.localStorage?.setItem(
-      storageKey,
-      JSON.stringify({
-        layoutMode: state.layoutMode,
-        placesByScope: state.placesByScope,
-        orderByScope: state.orderByScope,
-        clusters: state.clusters,
-      }),
-    );
-  } catch {
-    // Ignore storage quota / privacy mode errors.
   }
 }
 
@@ -271,73 +340,6 @@ function nextClusterDefaultName(existing: ReadonlyArray<OrbitCluster>): string {
   return `Group ${n}`;
 }
 
-function stripSpacesFromClusters(
-  clusters: ReadonlyArray<OrbitCluster>,
-  removeIds: ReadonlySet<SpaceId>,
-  placesByScope: Readonly<Record<string, Readonly<Record<string, OrbitPlace>>>>,
-  excludeClusterId?: string,
-): {
-  readonly clusters: ReadonlyArray<OrbitCluster>;
-  readonly placesByScope: Readonly<Record<string, Readonly<Record<string, OrbitPlace>>>>;
-} {
-  let nextPlaces = placesByScope;
-  const nextClusters: Array<OrbitCluster> = [];
-
-  for (const cluster of clusters) {
-    if (cluster.id === excludeClusterId) {
-      nextClusters.push(cluster);
-      continue;
-    }
-    const remaining = cluster.spaces.filter((id) => !removeIds.has(id));
-    if (remaining.length === cluster.spaces.length) {
-      nextClusters.push(cluster);
-      continue;
-    }
-    if (remaining.length >= 2) {
-      nextClusters.push({ ...cluster, spaces: remaining });
-    } else {
-      // Auto-dissolve cluster with < 2 members; transfer anchor to sole remaining survivor.
-      const survivorId = remaining[0];
-      nextPlaces = transferDissolvedClusterPlace(nextPlaces, cluster, survivorId);
-    }
-  }
-
-  return { clusters: nextClusters, placesByScope: nextPlaces };
-}
-
-function transferDissolvedClusterPlace(
-  placesByScope: Readonly<Record<string, Readonly<Record<string, OrbitPlace>>>>,
-  cluster: OrbitCluster,
-  survivorId: SpaceId | undefined,
-): Readonly<Record<string, Readonly<Record<string, OrbitPlace>>>> {
-  const updated: Record<string, Readonly<Record<string, OrbitPlace>>> = { ...placesByScope };
-  let transferred = false;
-
-  for (const [scope, scopeMap] of Object.entries(placesByScope)) {
-    const clusterPlace = scopeMap[cluster.id];
-    if (!clusterPlace) continue;
-    const nextScope: Record<string, OrbitPlace> = { ...scopeMap };
-    delete nextScope[cluster.id];
-    if (survivorId) {
-      nextScope[survivorId] = { x: clusterPlace.x, y: clusterPlace.y, t: clusterPlace.t };
-      transferred = true;
-    }
-    updated[scope] = nextScope;
-  }
-
-  if (survivorId && !transferred && cluster.at) {
-    const rootScope: Record<string, OrbitPlace> = { ...updated.root };
-    rootScope[survivorId] = {
-      x: round2(cluster.at.x),
-      y: round2(cluster.at.y),
-      t: cluster.t ?? 0,
-    };
-    updated.root = rootScope;
-  }
-
-  return updated;
-}
-
 export interface CreateClusterOptions {
   readonly name?: string | undefined;
   readonly at?: OrbitWorldPoint | undefined;
@@ -345,6 +347,9 @@ export interface CreateClusterOptions {
 }
 
 export interface OrbitLayoutState extends PersistedOrbitLayout {
+  readonly clusters: readonly OrbitCluster[];
+  readonly setSpaceOutline: (tree: Outline, expected?: Outline) => void;
+  readonly dissolveCluster: (clusterId: string) => void;
   readonly setLayoutMode: (mode: OrbitLayoutMode) => void;
   readonly setPlace: (scope: string, unitId: string, place: OrbitPlace | OrbitWorldPoint) => void;
   readonly snapshotPlaces: (
@@ -360,8 +365,7 @@ export interface OrbitLayoutState extends PersistedOrbitLayout {
   readonly addSpaceToCluster: (
     clusterId: string,
     spaceId: SpaceId,
-    insertIndex?: number,
-    scope?: string,
+    beforeSpaceId?: SpaceId,
   ) => void;
   readonly removeSpaceFromCluster: (
     clusterId: string,
@@ -371,7 +375,11 @@ export interface OrbitLayoutState extends PersistedOrbitLayout {
   ) => void;
   readonly renameCluster: (clusterId: string, name: string) => void;
   readonly moveCluster: (clusterId: string, at: OrbitWorldPoint, scope?: string) => void;
-  readonly pruneClusters: (validSpaceIds: ReadonlySet<SpaceId> | ReadonlyArray<SpaceId>) => void;
+  readonly pruneClusters: (
+    validSpaceIds: ReadonlySet<SpaceId> | ReadonlyArray<SpaceId>,
+    pins?: ReadonlySet<string>,
+  ) => void;
+  readonly reload: () => void;
   readonly resetAll: () => void;
 }
 
@@ -381,400 +389,195 @@ export function createOrbitLayoutStore(
 ) {
   const key = masterId ? orbitLayoutStorageKey(masterId) : null;
   const initial = key ? readPersistedOrbitLayout(key, knownSpaces) : DEFAULT_PERSISTED;
-  const persistOrbitLayout = (layout: PersistedOrbitLayout) => {
-    if (key) saveLayout(key, layout);
-  };
-  return createStore<OrbitLayoutState>((set, get) => ({
-    layoutMode: initial.layoutMode,
-    placesByScope: initial.placesByScope,
-    orderByScope: initial.orderByScope,
-    clusters: initial.clusters,
-
-    setLayoutMode: (layoutMode) => {
-      set((s) => {
-        const next: PersistedOrbitLayout = {
-          layoutMode,
-          placesByScope: s.placesByScope,
-          orderByScope: s.orderByScope,
-          clusters: s.clusters,
-        };
-        persistOrbitLayout(next);
-        return { layoutMode };
-      });
-    },
-
-    setPlace: (scope, unitId, place) => {
-      const t = "t" in place && typeof place.t === "number" ? place.t : Date.now();
-      const clean: OrbitPlace = {
-        x: round2(place.x),
-        y: round2(place.y),
-        t,
-      };
-      set((s) => {
-        const scopeMap: Record<string, OrbitPlace> = {
-          ...s.placesByScope[scope],
-          [unitId]: clean,
-        };
-        const placesByScope = {
-          ...s.placesByScope,
-          [scope]: scopeMap,
-        };
-        persistOrbitLayout({
-          layoutMode: s.layoutMode,
-          placesByScope,
-          orderByScope: s.orderByScope,
-          clusters: s.clusters,
-        });
-        return { placesByScope };
-      });
-    },
-
-    snapshotPlaces: (scope, entries) => {
-      if (entries.length === 0) return;
-      set((s) => {
-        const existingScope = s.placesByScope[scope] ?? {};
-        let changed = false;
-        const nextScope: Record<string, OrbitPlace> = { ...existingScope };
-        for (const entry of entries) {
-          if (!entry.id || existingScope[entry.id] !== undefined) continue;
-          if (!Number.isFinite(entry.world.x) || !Number.isFinite(entry.world.y)) continue;
-          nextScope[entry.id] = {
-            x: round2(entry.world.x),
-            y: round2(entry.world.y),
-            t: 0,
-          };
-          changed = true;
-        }
-        if (!changed) return s;
-        const placesByScope = {
-          ...s.placesByScope,
-          [scope]: nextScope,
-        };
-        persistOrbitLayout({
-          layoutMode: s.layoutMode,
-          placesByScope,
-          orderByScope: s.orderByScope,
-          clusters: s.clusters,
-        });
-        return { placesByScope };
-      });
-    },
-
-    clearPlaces: (scope) => {
-      set((s) => {
-        let placesByScope: Readonly<Record<string, Readonly<Record<string, OrbitPlace>>>>;
-        let orderByScope: Readonly<Record<string, ReadonlyArray<string>>>;
-        if (scope === undefined) {
-          placesByScope = {};
-          orderByScope = {};
-        } else {
-          const nextPlaces = { ...s.placesByScope };
-          delete nextPlaces[scope];
-          const nextOrders = { ...s.orderByScope };
-          delete nextOrders[scope];
-          placesByScope = nextPlaces;
-          orderByScope = nextOrders;
-        }
-        const shouldResetClusterAnchors = scope === undefined || scope === "root";
-        const clusters: ReadonlyArray<OrbitCluster> = shouldResetClusterAnchors
-          ? s.clusters.map((c) => ({
-              id: c.id,
-              name: c.name,
-              spaces: c.spaces,
-            }))
-          : s.clusters;
-        persistOrbitLayout({
-          layoutMode: s.layoutMode,
-          placesByScope,
-          orderByScope,
-          clusters,
-        });
-        return { placesByScope, orderByScope, clusters };
-      });
-    },
-
-    setOrder: (scope, order) => {
-      set((s) => {
-        const orderByScope = {
-          ...s.orderByScope,
-          [scope]: [...order],
-        };
-        persistOrbitLayout({
-          layoutMode: s.layoutMode,
-          placesByScope: s.placesByScope,
-          orderByScope,
-          clusters: s.clusters,
-        });
-        return { orderByScope };
-      });
-    },
-
-    createCluster: (spaceIds, options) => {
-      const unique: Array<SpaceId> = [];
-      const seen = new Set<string>();
-      for (const id of spaceIds) {
-        if (!id || isLooseId(id) || seen.has(id)) continue;
-        seen.add(id);
-        unique.push(id);
-      }
-      if (unique.length < 2) return null;
-
+  let known = knownSpaces;
+  let pinned: ReadonlySet<string> | undefined;
+  return createStore<OrbitLayoutState>((set, get) => {
+    const update = (patch: Partial<PersistedOrbitLayout>) => {
       const current = get();
-      const removeSet = new Set<SpaceId>(unique);
-      const stripped = stripSpacesFromClusters(current.clusters, removeSet, current.placesByScope);
-
-      const now = Date.now();
-      const id = nextClusterId(stripped.clusters);
-      const name =
-        options?.name && options.name.trim().length > 0
-          ? options.name.trim()
-          : nextClusterDefaultName(stripped.clusters);
-      const at = options?.at ? { x: round2(options.at.x), y: round2(options.at.y) } : undefined;
-      const created: OrbitCluster = {
-        id,
-        name,
-        spaces: unique,
-        ...(at !== undefined ? { at } : {}),
-        t: now,
-      };
-
-      let placesByScope = stripped.placesByScope;
-      if (at !== undefined) {
-        const scope = options?.scope ?? "root";
-        placesByScope = {
-          ...placesByScope,
-          [scope]: {
-            ...placesByScope[scope],
-            [id]: { x: at.x, y: at.y, t: now },
-          },
-        };
+      const next = { ...current, ...patch };
+      if (key) saveLayout(key, next);
+      const clusters =
+        patch.spaceOutline || patch.placesByScope
+          ? spaceClusters(next.spaceOutline, next.placesByScope)
+          : current.clusters;
+      set({ ...patch, clusters });
+    };
+    const fullTree = (extra: readonly SpaceId[] = []) => {
+      const saved = get().spaceOutline;
+      const ids = new Set<string>(known ?? leafIds(saved));
+      for (const id of extra) ids.add(id);
+      return reconcileOutline(saved, [...ids], pinned);
+    };
+    function commit(tree: Outline, places = get().placesByScope, orders = get().orderByScope) {
+      const spaceOutline =
+        pinned?.size && tree.length ? reconcileOutline(tree, leafIds(tree), pinned) : tree;
+      const remaining = new Set(spaceClusters(spaceOutline, places).map((c) => c.id));
+      for (const old of get().clusters) {
+        if (remaining.has(old.id)) continue;
+        const scope = old.parentId ? clusterScope(old.parentId) : "root";
+        const copy = { ...places };
+        delete copy[clusterScope(old.id)];
+        if (copy[scope]?.[old.id]) {
+          const local = { ...copy[scope] };
+          delete local[old.id];
+          copy[scope] = local;
+        }
+        places = copy;
       }
-
-      const clusters = [...stripped.clusters, created];
-      persistOrbitLayout({
-        layoutMode: current.layoutMode,
-        placesByScope,
-        orderByScope: current.orderByScope,
-        clusters,
+      update({
+        spaceOutline,
+        placesByScope: places,
+        orderByScope: spaceOrders(spaceOutline, orders),
       });
-      set({ clusters, placesByScope });
-      return created;
-    },
-
-    addSpaceToCluster: (clusterId, spaceId, insertIndex, scope = "root") => {
-      if (!spaceId || isLooseId(spaceId)) return;
-      set((s) => {
-        const targetCluster = s.clusters.find((c) => c.id === clusterId);
-        if (!targetCluster) return s;
-
-        const stripped = stripSpacesFromClusters(
-          s.clusters,
-          new Set<SpaceId>([spaceId]),
-          s.placesByScope,
-          clusterId,
-        );
-
-        const now = Date.now();
-        const clusters = stripped.clusters.map((cluster) => {
-          if (cluster.id !== clusterId) return cluster;
-          const without = cluster.spaces.filter((id) => id !== spaceId);
-          const idx =
-            insertIndex === undefined
-              ? without.length
-              : Math.max(0, Math.min(without.length, insertIndex));
-          const nextSpaces = [...without];
-          nextSpaces.splice(idx, 0, spaceId);
-          return {
-            ...cluster,
-            spaces: nextSpaces,
-            t: now,
-          };
-        });
-
-        let placesByScope = stripped.placesByScope;
-        const existingPlace = placesByScope[scope]?.[clusterId];
-        if (existingPlace) {
-          placesByScope = {
-            ...placesByScope,
-            [scope]: {
-              ...placesByScope[scope],
-              [clusterId]: { ...existingPlace, t: now },
-            },
-          };
-        } else if (targetCluster.at) {
-          placesByScope = {
-            ...placesByScope,
-            [scope]: {
-              ...placesByScope[scope],
-              [clusterId]: {
-                x: round2(targetCluster.at.x),
-                y: round2(targetCluster.at.y),
-                t: now,
-              },
-            },
-          };
-        }
-
-        persistOrbitLayout({
-          layoutMode: s.layoutMode,
-          placesByScope,
-          orderByScope: s.orderByScope,
-          clusters,
-        });
-        return { clusters, placesByScope };
-      });
-    },
-
-    removeSpaceFromCluster: (clusterId, spaceId, dropScope, dropPlace) => {
-      set((s) => {
-        const target = s.clusters.find((c) => c.id === clusterId);
-        if (!target || !target.spaces.includes(spaceId)) return s;
-
-        const remaining = target.spaces.filter((id) => id !== spaceId);
-        const now = Date.now();
-        let placesByScope: Readonly<Record<string, Readonly<Record<string, OrbitPlace>>>> =
-          s.placesByScope;
-
-        if (dropScope && dropPlace) {
-          placesByScope = {
-            ...placesByScope,
-            [dropScope]: {
-              ...placesByScope[dropScope],
-              [spaceId]: {
-                x: round2(dropPlace.x),
-                y: round2(dropPlace.y),
-                t: now,
-              },
-            },
-          };
-        }
-
-        let clusters: ReadonlyArray<OrbitCluster>;
-        if (remaining.length < 2) {
-          const survivorId = remaining[0];
-          placesByScope = transferDissolvedClusterPlace(placesByScope, target, survivorId);
-          clusters = s.clusters.filter((c) => c.id !== clusterId);
-        } else {
-          clusters = s.clusters.map((c) =>
-            c.id === clusterId ? { ...c, spaces: remaining, t: now } : c,
-          );
-        }
-
-        persistOrbitLayout({
-          layoutMode: s.layoutMode,
-          placesByScope,
-          orderByScope: s.orderByScope,
-          clusters,
-        });
-        return { clusters, placesByScope };
-      });
-    },
-
-    renameCluster: (clusterId, name) => {
-      const trimmed = name.trim();
-      if (!trimmed) return;
-      set((s) => {
+    }
+    function withPlace(scope: string, id: string, point: OrbitWorldPoint | OrbitPlace) {
+      const places = get().placesByScope;
+      const place = sanitizePlace({ ...point, t: "t" in point ? point.t : Date.now() });
+      return place ? { ...places, [scope]: { ...places[scope], [id]: place } } : places;
+    }
+    return {
+      ...initial,
+      clusters: spaceClusters(initial.spaceOutline, initial.placesByScope),
+      reload: () => {
+        if (!key) return;
+        const data = readPersistedOrbitLayout(key, known);
+        set({ ...data, clusters: spaceClusters(data.spaceOutline, data.placesByScope) });
+      },
+      setSpaceOutline: (tree, expected) => {
+        if (expected && get().spaceOutline !== expected) return;
+        commit(tree);
+      },
+      setLayoutMode: (layoutMode) => update({ layoutMode }),
+      setPlace: (scope, unitId, place) =>
+        update({ placesByScope: withPlace(scope, unitId, place) }),
+      snapshotPlaces: (scope, entries) => {
+        const places = get().placesByScope;
+        const local = { ...places[scope] };
         let changed = false;
-        const clusters = s.clusters.map((c) => {
-          if (c.id !== clusterId || c.name === trimmed) return c;
+        for (const { id, world } of entries) {
+          if (!id || local[id]) continue;
+          const place = sanitizePlace({ ...world, t: 0 });
+          if (!place) continue;
+          local[id] = place;
           changed = true;
-          return { ...c, name: trimmed };
-        });
-        if (!changed) return s;
-        persistOrbitLayout({
-          layoutMode: s.layoutMode,
-          placesByScope: s.placesByScope,
-          orderByScope: s.orderByScope,
-          clusters,
-        });
-        return { clusters };
-      });
-    },
-
-    moveCluster: (clusterId, at, scope = "root") => {
-      const cleanAt: OrbitWorldPoint = { x: round2(at.x), y: round2(at.y) };
-      const now = Date.now();
-      set((s) => {
-        let found = false;
-        const clusters = s.clusters.map((c) => {
-          if (c.id !== clusterId) return c;
-          found = true;
-          return { ...c, at: cleanAt, t: now };
-        });
-        if (!found) return s;
-        const placesByScope = {
-          ...s.placesByScope,
-          [scope]: {
-            ...s.placesByScope[scope],
-            [clusterId]: { x: cleanAt.x, y: cleanAt.y, t: now },
-          },
-        };
-        persistOrbitLayout({
-          layoutMode: s.layoutMode,
-          placesByScope,
-          orderByScope: s.orderByScope,
-          clusters,
-        });
-        return { clusters, placesByScope };
-      });
-    },
-
-    pruneClusters: (validSpaceIds) => {
-      const validSet =
-        validSpaceIds instanceof Set ? validSpaceIds : new Set<SpaceId>(validSpaceIds);
-      // Keep saved clusters intact when validSpaceIds is empty (initial hydration or workspace switch).
-      if (validSet.size === 0) return;
-      set((s) => {
-        let changed = false;
-        let placesByScope = s.placesByScope;
-        const nextClusters: Array<OrbitCluster> = [];
-
-        for (const cluster of s.clusters) {
-          const filtered = cluster.spaces.filter((id) => !isLooseId(id) && validSet.has(id));
-          if (filtered.length !== cluster.spaces.length) {
-            changed = true;
-          }
-          if (filtered.length >= 2) {
-            nextClusters.push(
-              filtered.length === cluster.spaces.length
-                ? cluster
-                : { ...cluster, spaces: filtered },
-            );
-          } else {
-            changed = true;
-            placesByScope = transferDissolvedClusterPlace(placesByScope, cluster, filtered[0]);
-          }
         }
-
-        if (!changed) return s;
-        persistOrbitLayout({
-          layoutMode: s.layoutMode,
-          placesByScope,
-          orderByScope: s.orderByScope,
-          clusters: nextClusters,
-        });
-        return { clusters: nextClusters, placesByScope };
-      });
-    },
-
-    resetAll: () => {
-      persistOrbitLayout(DEFAULT_PERSISTED);
-      set({
-        layoutMode: "",
-        placesByScope: {},
-        orderByScope: {},
-        clusters: [],
-      });
-    },
-  }));
+        if (changed) update({ placesByScope: { ...places, [scope]: local } });
+      },
+      clearPlaces: (scope) => {
+        const placesByScope = { ...get().placesByScope };
+        const orderByScope = { ...get().orderByScope };
+        if (scope === undefined) return update({ placesByScope: {}, orderByScope: {} });
+        delete placesByScope[scope];
+        delete orderByScope[scope];
+        update({ placesByScope, orderByScope });
+      },
+      setOrder: (scope, order) => {
+        const tree = fullTree();
+        const orderByScope = { ...get().orderByScope, [scope]: order };
+        if (!tree.length) return update({ orderByScope });
+        commit(reorderSpaceUnits(tree, scope, order), get().placesByScope, orderByScope);
+      },
+      createCluster: (ids, options) => {
+        const unique = [...new Set(ids)];
+        if (!unique.length || unique.some((id) => !id || isLooseId(id))) return null;
+        const scope = options?.scope ?? "root";
+        const tree = fullTree(unique);
+        if (scope !== "root") {
+          const parent = locate(tree, spaceGroupKey(scope.slice("cluster:".length)));
+          if (!parent || parent.depth + 2 > groupDepthLimit) return null;
+        }
+        const id = nextClusterId(get().clusters);
+        const name = options?.name?.trim().slice(0, 80) || nextClusterDefaultName(get().clusters);
+        const group: SidebarGroup = {
+          id: spaceGroupKey(id),
+          name,
+          children: unique,
+          collapsed: false,
+        };
+        commit(
+          putSpaceUnit(tree, scope, group),
+          options?.at ? withPlace(scope, id, options.at) : undefined,
+        );
+        return get().clusters.find((cluster) => cluster.id === id) ?? null;
+      },
+      addSpaceToCluster: (id, spaceId, beforeSpaceId) => {
+        if (!spaceId || isLooseId(spaceId)) return;
+        const target = get().clusters.find((c) => c.id === id);
+        if (!target) return;
+        const tree = fullTree([spaceId]);
+        const scope = target.parentId ? clusterScope(target.parentId) : "root";
+        const place = get().placesByScope[scope]?.[id];
+        const positions = place ? withPlace(scope, id, { ...place, t: Date.now() }) : undefined;
+        commit(putSpaceUnit(tree, clusterScope(id), spaceId, beforeSpaceId), positions);
+      },
+      removeSpaceFromCluster: (id, spaceId, scope, point) => {
+        const tree = fullTree();
+        const next = removeGroupedSpace(tree, id, spaceId);
+        if (next !== tree)
+          commit(next, scope && point ? withPlace(scope, spaceId, point) : undefined);
+      },
+      renameCluster: (id, title) => {
+        const name = title.trim().slice(0, 80);
+        if (!name) return;
+        commit(
+          replaceEntry(fullTree(), spaceGroupKey(id), (group) =>
+            typeof group === "string" ? [group] : [{ ...group, name }],
+          ),
+        );
+      },
+      dissolveCluster: (id) => {
+        commit(
+          replaceEntry(fullTree(), spaceGroupKey(id), (group) =>
+            typeof group === "string" ? [group] : group.children,
+          ),
+        );
+      },
+      moveCluster: (id, at, scope = "root") => {
+        if (get().clusters.some((c) => c.id === id))
+          update({ placesByScope: withPlace(scope, id, at) });
+      },
+      pruneClusters: (validIds, pins) => {
+        const valid = new Set(validIds);
+        if (!valid.size) return;
+        known = valid;
+        pinned = pins;
+        const saved = get().spaceOutline;
+        if (!saved.length) return;
+        const tree = reconcileOutline(saved, [...valid], pins);
+        if (JSON.stringify(tree) !== JSON.stringify(saved)) commit(tree);
+      },
+      resetAll: () => update(DEFAULT_PERSISTED),
+    };
+  });
 }
 
-export const OrbitLayoutContext = createContext<ReturnType<typeof createOrbitLayoutStore> | null>(
-  null,
-);
-
-export function useOrbitLayoutStore<T>(select: (state: OrbitLayoutState) => T): T {
-  const store = useContext(OrbitLayoutContext);
-  if (!store) throw new Error("Orbit layout requires a Master context.");
-  return useStore(store, select);
+// Share the layout even when Orbit is not mounted. Never adopt another Master's
+// browser data while the initial snapshot is still loading.
+export function useMasterLayout(masterId: string | null, state: EchoClientState) {
+  const owner = state.hydrated ? masterId : null;
+  const [layout, setLayout] = useState(() => ({
+    owner,
+    store: createOrbitLayoutStore(owner, new Set(state.spaces.keys())),
+  }));
+  if (layout.owner !== owner) {
+    setLayout({ owner, store: createOrbitLayoutStore(owner, new Set(state.spaces.keys())) });
+  }
+  const { store } = layout;
+  useEffect(() => {
+    if (!owner) return;
+    const key = orbitLayoutStorageKey(owner);
+    const refresh = (event: StorageEvent) => {
+      if (event.key === key || event.key === null) store.getState().reload();
+    };
+    window.addEventListener("storage", refresh);
+    return () => window.removeEventListener("storage", refresh);
+  }, [owner, store]);
+  useEffect(() => {
+    if (!owner) return;
+    const active = selectActiveSpaces(state);
+    const known = new Set([...active.map((s) => s.id), ...state.spaces.keys()]);
+    const pins = new Set(active.filter((s) => s.pinned).map((s) => String(s.id)));
+    store.getState().pruneClusters(known, pins);
+  }, [owner, store, state]);
+  return store;
 }

@@ -7,7 +7,7 @@ import { useEffect, useRef } from "react";
 import { create } from "zustand";
 import { useEcho } from "../EchoProvider";
 import { ECHO_SPEC_SHORTCUT_ITEMS, dispatchEchoKey, shouldIgnoreEchoKey } from "../echoKeys";
-import { orbitPathForDashboardPath, resolveEchoRouteTarget } from "../routes/echoRoutes";
+import { orbitDestination, resolveEchoRouteTarget } from "../routes/echoRoutes";
 import { extractActionIdFromPath } from "../sidebar/scope";
 import {
   isFullStageOrchestratorRoute,
@@ -132,8 +132,7 @@ export function EchoGlobalShortcuts() {
                   goTo(currentActionId, { ...origin, presentation: "orbit" });
                   return;
                 }
-                const dest = orbitPathForDashboardPath(location.pathname);
-                void navigate({ href: dest });
+                void navigate(orbitDestination(location.pathname));
               },
               onToggleOrchestrator: () => {
                 if (isFullStageOrchestratorRoute(location.pathname)) {

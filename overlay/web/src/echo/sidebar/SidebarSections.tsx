@@ -35,11 +35,16 @@ import { findGoalForAction, extractActionIdFromPath, type SidebarThreadShell } f
 import { summarizeSidebar, type Progress, type SpaceSummary } from "./summary";
 
 const ACTION_CARD =
-  "group/row relative min-w-0 rounded-lg border border-sidebar-border bg-sidebar-control-surface transition-colors hover:bg-sidebar-row-hover has-aria-[current=page]:border-transparent has-aria-[current=page]:bg-sidebar-row-selected";
+  "rounded-lg border border-sidebar-border bg-sidebar-control-surface transition-colors hover:bg-sidebar-row-hover has-aria-[current=page]:border-transparent has-aria-[current=page]:bg-sidebar-row-selected group-data-[echo-dragging]/outline:border-transparent";
+const DRAG_SURFACE =
+  "group-data-[echo-dragging]/outline:bg-sidebar! group-data-[echo-dragging]/outline:bg-linear-to-b group-data-[echo-dragging]/outline:from-sidebar-row-active group-data-[echo-dragging]/outline:to-sidebar-row-active group-data-[echo-dragging]/outline:shadow-lg";
 const ROW =
-  "block w-full min-w-0 cursor-pointer rounded-lg px-2.5 py-1.5 text-left text-sidebar-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset focus-visible:outline-none";
+  "block w-full min-w-0 cursor-pointer overflow-hidden rounded-md px-2.5 py-1.5 text-left text-sidebar-foreground select-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset focus-visible:outline-none";
+const ACTIVE_ROW =
+  "bg-sidebar-row-active light:ring-1 light:ring-inset light:ring-sidebar-border/70 forced-colors:outline-2 forced-colors:outline-solid forced-colors:-outline-offset-2";
+const IDLE_ROW = "bg-transparent hover:bg-sidebar-row-hover";
 const ACCESSORY =
-  "absolute end-1 top-0.5 text-sidebar-muted-foreground opacity-0 group-any-hover/row:opacity-100 focus-visible:opacity-100 data-popup-open:opacity-100 any-pointer-coarse:opacity-100 sm:top-1";
+  "absolute end-1 top-0.5 text-sidebar-muted-foreground opacity-0 group-any-hover/row:opacity-100 focus-visible:opacity-100 data-popup-open:opacity-100 any-pointer-coarse:opacity-100 sm:top-1 group-data-[echo-grouped]/outline:top-1 sm:group-data-[echo-grouped]/outline:top-1.5 group-data-[echo-grouped]/outline:end-2.5 group-data-[echo-dragging]/outline:invisible group-data-[echo-carried]/outline:invisible";
 
 function Section({
   name,
@@ -68,6 +73,7 @@ function Section({
     name === "actions" ? model.rows.map((row) => row.key) : undefined,
     expanded,
     name === "actions" ? selected : undefined,
+    model.saved,
   );
   if (!count) return null;
 
@@ -180,7 +186,9 @@ function SpaceRow({
       type="button"
       className={cn(
         ROW,
-        "rounded-md bg-transparent px-(--sidebar-row-content-inset) hover:bg-sidebar-row-hover",
+        IDLE_ROW,
+        DRAG_SURFACE,
+        parent ? "ps-3" : "px-(--sidebar-row-content-inset)",
       )}
       data-space-id={id}
       aria-keyshortcuts="Shift+F10 Alt+ArrowUp Alt+ArrowDown Alt+ArrowLeft Alt+ArrowRight"
@@ -190,7 +198,7 @@ function SpaceRow({
       onClick={open}
       title={space.name}
     >
-      <SpaceFields summary={summary} order={order} />
+      <SpaceFields summary={summary} order={order} grouped={parent !== null} />
     </button>
   );
 }
@@ -198,6 +206,7 @@ function SpaceRow({
 function GoalRow({
   goal,
   parent,
+  grouped,
   qualifier,
   progress,
   selected,
@@ -205,6 +214,7 @@ function GoalRow({
 }: {
   readonly goal: Goal;
   readonly parent: string;
+  readonly grouped: boolean;
   readonly qualifier: string | null;
   readonly progress: Progress;
   readonly selected: boolean;
@@ -213,7 +223,7 @@ function GoalRow({
   const { navigate, close } = useSidebarNavigation();
   return (
     <button
-      className={cn(ROW, "hover:bg-sidebar-row-hover aria-[current=page]:bg-sidebar-row-selected")}
+      className={cn(ROW, selected ? ACTIVE_ROW : IDLE_ROW, DRAG_SURFACE, grouped && "ps-3")}
       type="button"
       data-sidebar-parent={parent}
       aria-keyshortcuts="Shift+F10 Alt+ArrowUp Alt+ArrowDown Alt+ArrowLeft Alt+ArrowRight"
@@ -228,10 +238,13 @@ function GoalRow({
         });
       }}
     >
-      {qualifier && (
-        <span className="block truncate text-xs text-sidebar-muted-foreground">{qualifier}</span>
-      )}
-      <GoalFields order={order} goal={goal} progress={progress} />
+      <GoalFields
+        order={order}
+        goal={goal}
+        progress={progress}
+        grouped={grouped}
+        qualifier={qualifier}
+      />
     </button>
   );
 }
@@ -244,14 +257,12 @@ function ActionRow({
   order,
   thread,
   spaceId,
-  ordinal,
   count,
 }: {
   readonly action: Action;
   readonly parent: string | null;
   readonly collection: ActionCollection;
   readonly spaceId: SpaceId | null;
-  readonly ordinal: number;
   readonly count: number;
   readonly selected: boolean;
   readonly order: readonly Field[];
@@ -290,16 +301,18 @@ function ActionRow({
   };
   return (
     <div
-      className={cn(ACTION_CARD, count > 50 && "[contain:layout_style]")}
+      className={cn(
+        "group/row relative min-w-0",
+        parent ? ["rounded-md", selected ? ACTIVE_ROW : IDLE_ROW] : ACTION_CARD,
+        DRAG_SURFACE,
+        count > 50 && "[contain:layout_style]",
+      )}
       onPointerEnter={(event) => {
         if (event.pointerType === "mouse") setMenuReady(true);
       }}
       onFocusCapture={(event) => {
         if (event.target.hasAttribute("data-sidebar-row")) setMenuReady(true);
       }}
-      role="listitem"
-      aria-posinset={ordinal}
-      aria-setsize={count}
       aria-busy={pending}
     >
       <SharedTooltipTrigger
@@ -314,9 +327,8 @@ function ActionRow({
         render={
           <button
             type="button"
-            className={cn(ROW, "scroll-mt-9")}
-            aria-keyshortcuts="Alt+ArrowUp Alt+ArrowDown Alt+ArrowLeft Alt+ArrowRight"
-            data-echo-drag-label={action.ask}
+            className={cn(ROW, "scroll-mt-9", parent ? "ps-3" : "rounded-lg")}
+            aria-keyshortcuts="Shift+F10 Alt+ArrowUp Alt+ArrowDown Alt+ArrowLeft Alt+ArrowRight"
             data-sidebar-row={`action:${action.id}`}
             data-sidebar-parent={parent ?? "section:actions"}
             aria-current={selected ? "page" : undefined}
@@ -335,6 +347,7 @@ function ActionRow({
           scoped={spaceId !== null}
           goal={goal}
           age={shortAge(action.createdAt)}
+          grouped={parent !== null}
         />
       </SharedTooltipTrigger>
       {menuReady || menuOpen ? (
@@ -454,6 +467,7 @@ export function SidebarSections({
       <GoalRow
         key={goal.id}
         goal={goal}
+        grouped={row.parent !== null}
         parent={
           row.parent ?? (!needle && goal.status === "paused" ? "section:paused" : "section:goals")
         }
@@ -549,7 +563,6 @@ export function SidebarSections({
                     action={action}
                     collection={queue.collection}
                     order={layout.actionRow}
-                    ordinal={row.ordinal}
                     count={pending.length}
                     spaceId={spaceId}
                     thread={threadTitles.get(threadKey(action))}

@@ -1,4 +1,4 @@
-import type { Action } from "@echo/contracts";
+import { workerThreadTitle, type Action } from "@echo/contracts";
 import { useEcho } from "../EchoProvider";
 import { useT3Projects, useT3ThreadShells } from "../t3";
 import { actionDecision, describeActionEffect, isThreadDecision } from "./ActionView.logic";
@@ -25,14 +25,14 @@ export function ActionImpact({ action }: { readonly action: Action }) {
             (item) => item.environmentId === effect.environmentId && item.id === effect.threadId,
           )
         : null;
-    const machine = state.environments.get(effect.environmentId)?.name ?? effect.environmentId;
+    const machineName = state.environments.get(effect.environmentId)?.name.trim();
+    const machine = machineName && machineName !== effect.environmentId ? machineName : null;
+    const projectTitle = project?.title.trim();
     const target =
-      project?.title ??
-      thread?.title ??
-      ("projectId" in effect ? effect.projectId : effect.threadId);
-    return [
-      { id: option.id, label: option.label, machine, target, detail: describeActionEffect(effect) },
-    ];
+      projectTitle && projectTitle !== project?.id
+        ? projectTitle
+        : workerThreadTitle(thread?.title, thread?.id);
+    return [{ id: option.id, label: option.label, machine, target, effect }];
   });
   if (!operations.length) return null;
   return (
@@ -40,13 +40,32 @@ export function ActionImpact({ action }: { readonly action: Action }) {
       aria-label="What happens next"
       className="my-3 space-y-2 border-l-2 border-input pl-3 text-xs"
     >
-      {operations.map((operation) => (
-        <div key={operation.id} className="space-y-0.5 wrap-anywhere">
-          <div className="font-medium">{operation.label}</div>
-          <p className="text-muted-foreground">{operation.detail}</p>
+      {operations.map(({ id, label, machine, target, effect }) => (
+        <div key={id} className="space-y-0.5 wrap-anywhere">
+          <div className="font-medium">{label}</div>
+          <p className="text-muted-foreground">{describeActionEffect(effect)}</p>
           <p className="text-muted-foreground">
-            {operation.target} · {operation.machine}
+            {target ?? ("projectId" in effect ? "Unknown project" : "Unknown thread")} ·{" "}
+            {machine ?? "Unknown machine"}
           </p>
+          {!target || !machine ? (
+            <details className="text-muted-foreground">
+              <summary className="cursor-pointer hover:text-foreground">Target details</summary>
+              <div>
+                Machine ID · <code>{effect.environmentId}</code>
+              </div>
+              {"projectId" in effect ? (
+                <div>
+                  Project ID · <code>{effect.projectId}</code>
+                </div>
+              ) : null}
+              {"threadId" in effect && effect.threadId ? (
+                <div>
+                  Thread ID · <code>{effect.threadId}</code>
+                </div>
+              ) : null}
+            </details>
+          ) : null}
         </div>
       ))}
     </section>

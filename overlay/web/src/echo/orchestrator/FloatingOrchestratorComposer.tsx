@@ -317,6 +317,7 @@ export function FloatingOrchestratorComposer({
     <FloatingComposerSurface
       hostRef={wrapperRef}
       expanded={isExpanded}
+      nativeSurface={isExpanded && canMountLiveChat}
       orbit={variant === "orbit"}
       onPointerDownCapture={() => {
         if (isExpanded) acquireLockedFocus();
@@ -456,11 +457,11 @@ export function FloatingOrchestratorComposer({
               <Button
                 type="button"
                 variant="ghost"
-                size="icon-sm"
+                size="icon-sm-pill"
                 aria-label="Start voice input"
                 data-echo-floating-composer-mic=""
                 onClick={() => expand(true)}
-                className="shrink-0"
+                className="bg-foreground/5 hover:bg-foreground/10 sm:size-8"
               />
             }
             label={

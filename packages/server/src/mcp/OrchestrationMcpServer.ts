@@ -5,6 +5,7 @@ import {
   ECHO_MCP_TOOL_NAMES,
   ECHO_SERVER_VERSION,
   widgetDisplayTitle,
+  workerThreadTitle,
   EvidenceReference,
   VerifierConfig,
   type Action,
@@ -34,6 +35,7 @@ import {
   proposeRule,
 } from "../engine/ActionProposals.ts";
 import type { ActionFactory } from "../engine/ActionFactory.ts";
+import { archiveWorkerTitle, shortWorkerName, workerActionTitles } from "../engine/actionTitles.ts";
 import type { Budgets } from "../engine/Budgets.ts";
 import type { EffectExecutor } from "../engine/EffectExecutor.ts";
 import type {
@@ -904,7 +906,7 @@ export class OrchestrationMcpServer {
               threadId,
               expectedLatestRunId: shell.latestRunId,
             },
-            askTitle: `Archive “${shell.title}”?`,
+            askTitle: archiveWorkerTitle(workerThreadTitle(shell.title, threadId)),
             summary:
               "Move this completed worker to Settled in T3. The conversation remains available. Native settlement may cancel queued automatic runs.",
           }),
@@ -1058,6 +1060,7 @@ export class OrchestrationMcpServer {
         }
         const override = readWorkerOverride(args.provider, args.model);
         const policy = this.store.getPolicy(scopeId);
+        const title = workerThreadTitle(typeof args.title === "string" ? args.title : null, null);
         const res = await this.executor.proposeAutomatedEffect({
           actor,
           spaceId: scopeId,
@@ -1069,14 +1072,14 @@ export class OrchestrationMcpServer {
             prompt,
             ...(override ? { provider: override.instanceId, model: override.model } : {}),
             ...(group ? { group } : {}),
-            ...(typeof args.title === "string" ? { title: args.title } : {}),
+            ...(title ? { title } : {}),
             purpose,
             ...(args.checkId ? { checkId: args.checkId as GoalCheckId } : {}),
             ...(policy ? { runtimeMode: policy.threadRuntimeMode } : {}),
             ...(typeof args.baseBranch === "string" ? { baseBranch: args.baseBranch } : {}),
             ...(typeof args.useWorktree === "boolean" ? { useWorktree: args.useWorktree } : {}),
           },
-          askTitle: `Launch thread "${typeof args.title === "string" && args.title.trim() ? args.title.trim() : "New worker thread"}"?`,
+          askTitle: title ? `Start “${shortWorkerName(title)}”?` : "Start a new worker?",
           summary: prompt.slice(0, 300),
         });
         return formatEffectResult(res);
@@ -1088,6 +1091,7 @@ export class OrchestrationMcpServer {
         const threadId = requireNonEmptyString(args, "threadId") as ThreadId;
         const message = requireNonEmptyString(args, "message");
         this.assertThreadInSpace(scopeId, environmentId, threadId);
+        const shell = this.mirror?.getThreadShell(environmentId, threadId);
         const res = await this.executor.proposeAutomatedEffect({
           actor,
           spaceId: scopeId,
@@ -1098,7 +1102,7 @@ export class OrchestrationMcpServer {
             threadId,
             message,
           },
-          askTitle: `Send follow-up message to thread ${threadId}?`,
+          ...workerActionTitles("send_message", workerThreadTitle(shell?.title, threadId)),
           summary: message.slice(0, 300),
         });
         return formatEffectResult(res);
@@ -1113,9 +1117,8 @@ export class OrchestrationMcpServer {
         const rationale = requireNonEmptyString(args, "rationale");
         const undoInstruction = requireNonEmptyString(args, "undoInstruction");
         this.assertThreadInSpace(scopeId, environmentId, threadId);
-        const request = this.mirror
-          ?.getThreadShell(environmentId, threadId)
-          ?.pendingRequests.find((r) => r.requestId === requestId);
+        const shell = this.mirror?.getThreadShell(environmentId, threadId);
+        const request = shell?.pendingRequests.find((r) => r.requestId === requestId);
         if (
           !request ||
           request.userOnly ||
@@ -1143,8 +1146,8 @@ export class OrchestrationMcpServer {
             source: "t3_request",
             ...(question ? { answers: { [question.id]: answer } } : { text: answer }),
           },
-          askTitle: `Answer worker question on ${threadId}`,
-          summary: `Answered: "${answer}"`,
+          ...workerActionTitles("answer_request", workerThreadTitle(shell?.title, threadId)),
+          summary: answer,
           rationale,
           undoInstruction,
         });
@@ -1243,6 +1246,7 @@ export class OrchestrationMcpServer {
             method,
           },
           askTitle: `Merge PR #${pullRequestNumber} into ${targetBranch}?`,
+          handledTitle: `Merged PR #${pullRequestNumber} into ${targetBranch}`,
           summary: `Merge PR #${pullRequestNumber} (head ${expectedHeadSha.slice(0, 7)}) into ${targetBranch}.`,
         });
         return formatEffectResult(res);

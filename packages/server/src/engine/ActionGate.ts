@@ -1,5 +1,6 @@
 import {
   effectClassOf,
+  matchesBranchRule,
   type EffectClass,
   type EffectPayload,
   type GateVerdict,
@@ -20,17 +21,6 @@ export interface GateDecision {
   readonly effectClass: EffectClass;
   readonly verdict: GateVerdict;
   readonly reason: string;
-}
-
-function matchesBranchRule(patterns: ReadonlyArray<string>, branch: string): boolean {
-  for (const pattern of patterns) {
-    if (pattern === branch) return true;
-    if (pattern.endsWith("*")) {
-      const prefix = pattern.slice(0, -1);
-      if (branch.startsWith(prefix)) return true;
-    }
-  }
-  return false;
 }
 
 /**
@@ -85,7 +75,7 @@ export function evaluateActionGate(
       return {
         effectClass,
         verdict: "allow",
-        reason: "Allowed under 'Decide small things itself' with remaining budget.",
+        reason: "This Space allows Echo to start workers within its automation budget.",
       };
     }
 
@@ -182,13 +172,13 @@ export function evaluateActionGate(
         return {
           effectClass,
           verdict: "ask",
-          reason: "Space policy has 'Decide small things itself' turned off.",
+          reason: "This Space requires approval before Echo answers worker questions.",
         };
       }
       return {
         effectClass,
         verdict: "allow",
-        reason: "Allowed answering a worker question under 'Decide small things itself'.",
+        reason: "This Space allows Echo to answer routine worker questions.",
       };
     }
 
@@ -243,6 +233,15 @@ export function evaluateActionGate(
           verdict: "refuse",
           reason:
             "Invariant I8: Echo never automatically opens pull requests from an unmanaged thread.",
+        };
+      }
+      // T3's create_pr action can push unpushed commits on the source branch.
+      // The base branch is checked separately when a merge is requested.
+      if (matchesBranchRule(policy.protectedBranches, effect.branch)) {
+        return {
+          effectClass,
+          verdict: "ask",
+          reason: `Opening this pull request may push protected branch "${effect.branch}" and requires approval.`,
         };
       }
       return {

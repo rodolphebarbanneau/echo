@@ -16,6 +16,7 @@ import {
 } from "@t3tools/contracts";
 import type { WidgetSlug } from "@echo/contracts";
 import { OrchestrationEngine } from "@echo/server";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -373,10 +374,19 @@ describe("EchoHostLive security & bridge helpers", () => {
         }),
     } as unknown as ProjectService.ProjectService["Service"]);
 
+    const asSession = (thread: { id: T3ThreadId }) => ({
+      ...thread,
+      createdBy: "user",
+      creationSource: "server",
+      createdAt: DateTime.makeUnsafe(1),
+      updatedAt: DateTime.makeUnsafe(2),
+      lineage: { rootThreadId: thread.id, parentThreadId: null },
+      forkedFrom: null,
+    });
     const mockProjections = Layer.succeed(ProjectionStoreV2.ProjectionStoreV2, {
       getShellSnapshot: () => Effect.sync(() => ({
-        threads: [...threadsById.values()].filter((thread) => !thread.archived),
-        archivedThreads: [...threadsById.values()].filter((thread) => thread.archived),
+        threads: [...threadsById.values()].filter((thread) => !thread.archived).map(asSession),
+        archivedThreads: [...threadsById.values()].filter((thread) => thread.archived).map(asSession),
       })),
       findThread: (id: T3ThreadId) => Effect.sync(() => threadsById.get(id) ?? null),
       getThreadRecords: (threadId: T3ThreadId) =>
@@ -385,7 +395,7 @@ describe("EchoHostLive security & bridge helpers", () => {
           if (!found) {
             throw new Error(`Thread not found: ${threadId}`);
           }
-          return { thread: found, runs: [], messages: [], turnItems: [], runtimeRequests: [], checkpoints: [] };
+          return { thread: asSession(found), runs: [], messages: [], turnItems: [], runtimeRequests: [], checkpoints: [] };
         }),
     } as unknown as ProjectionStoreV2.ProjectionStoreV2["Service"]);
 
@@ -517,6 +527,23 @@ describe("EchoHostLive security & bridge helpers", () => {
           expect(projAT3Id).toBeTruthy();
           expect(projBT3Id).toBeTruthy();
           expect(widgetT3Id).toBeTruthy();
+
+          // The projection stub deliberately returns every scope. The host must enforce
+          // exact workspace ownership even when the archived session has the same title.
+          const history = (workspacePath: string) =>
+            Effect.promise(() =>
+              host1.listMasterOrchestratorHistory!({
+                workspacePath,
+                currentThreadId: originalThread,
+                cursor: null,
+              }),
+            );
+          const rootHistory = yield* history(rootBinding.workspacePath);
+          expect(rootHistory.conversations.map((entry) => entry.threadId)).toEqual([archivedThread]);
+          expect((yield* history(projABinding.workspacePath)).conversations).toEqual([]);
+          const missing = Path.join(host1.echoHome, "orchestrators", "empty");
+          expect((yield* history(missing)).conversations).toEqual([]);
+          expect(Fs.existsSync(missing)).toBe(false);
 
           // 1. Persisted settings.json on disk MUST redact sensitive Authorization values (never plaintext!)
           const settingsJsonPath = config.settingsPath;

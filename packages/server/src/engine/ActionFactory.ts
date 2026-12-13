@@ -1,5 +1,6 @@
 import { epochMillis, nowIso } from "../time.ts";
-import { ActionStep, scopedThreadIdentityKey } from "@echo/contracts";
+import { ActionStep, scopedThreadIdentityKey, workerThreadTitle } from "@echo/contracts";
+import { failedWorkerSummary, failedWorkerTitle } from "./actionTitles.ts";
 import * as Schema from "effect/Schema";
 import type {
   Action,
@@ -78,7 +79,10 @@ export class ActionFactory {
     const steps =
       reqKind === "input" && isActionSteps(event.payload.steps) ? event.payload.steps : [];
     const nativeOnly = event.payload.nativeOnly === true;
-    const title = String(event.payload.title ?? "Worker needs input");
+    const threadTitle = workerThreadTitle(String(event.payload.threadTitle ?? ""), event.threadId);
+    const title =
+      workerThreadTitle(String(event.payload.title ?? ""), event.threadId) ??
+      (reqKind === "approval" ? "Worker needs approval" : "Worker needs input");
     const detail = String(event.payload.detail ?? "");
     const command = event.payload.command ? String(event.payload.command) : null;
     const rawOptions = Array.isArray(event.payload.options)
@@ -131,7 +135,7 @@ export class ActionFactory {
     if (command) {
       evidence.push({
         kind: "command",
-        where: String(event.payload.threadTitle ?? event.threadId),
+        where: threadTitle ?? "Worker thread",
         command,
         provenance: {
           source: "t3_command",
@@ -226,9 +230,9 @@ export class ActionFactory {
     checkId: GoalCheckId | null,
   ): Action | null {
     if (!event.threadId || !event.runId) return null;
-    const threadTitle = String(event.payload.threadTitle ?? event.threadId);
+    const threadTitle = workerThreadTitle(String(event.payload.threadTitle ?? ""), event.threadId);
     const managed = this.store.getManagedThread(event.environmentId, event.threadId);
-    const canRetry = managed?.managed && managed.spaceId === spaceId;
+    const canRetry = managed?.managed === true && managed.spaceId === spaceId;
     const options: Array<ActionOption> = [];
     if (canRetry) {
       options.push({
@@ -253,10 +257,8 @@ export class ActionFactory {
       dedupeKey: `failed:${scopedThreadIdentityKey(event.environmentId, event.threadId)}:${event.runId}`,
       kind: "failed",
       rank: this.computeRank({ kind: "failed", blocked: true }),
-      ask: canRetry
-        ? `Thread "${threadTitle}" failed: retry or inspect?`
-        : `Thread "${threadTitle}" failed`,
-      summary: `Run ${event.runId} ended in a failed state on "${threadTitle}".`,
+      ask: failedWorkerTitle(threadTitle, canRetry),
+      summary: failedWorkerSummary(canRetry),
       options,
       steps: [],
       recommendation: null,

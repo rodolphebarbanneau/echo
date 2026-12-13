@@ -4,6 +4,7 @@ import { ActionContinuation } from "../actions/ActionContinuation";
 import { SpaceIcon } from "../components/SpaceIcon";
 import {
   ECHO_RPC_METHODS,
+  workerThreadTitle,
   type Action,
   type ActionId,
   type ActionKind,
@@ -35,7 +36,8 @@ import { useEcho } from "../EchoProvider";
 import {
   actionKindBadgeVariant,
   actionKindLabel,
-  formatResolvedAnswers,
+  actionDetailSummary,
+  formatActionResolution,
   formatSnoozedUntilLabel,
   acceptsActionReply,
   actionDecision,
@@ -53,6 +55,7 @@ import {
 import { ActionDecisionPanel } from "../actions/ActionDecisionPanel";
 import { ActionModeToggle, ActionReply, useActionDrafts } from "../actions/ActionReply";
 import { FloatingComposerSurface } from "../orchestrator/FloatingComposerSurface";
+import { attachComposerOverlay } from "../components/composerOverlay";
 import { EvidenceBlocks } from "../actions/EvidenceBlocks";
 import { SnoozeMenu } from "../actions/SnoozeMenu";
 import { StepWizard } from "../actions/StepWizard";
@@ -311,8 +314,7 @@ function OrbitActionStageContent({
     (item) =>
       item.environmentId === threadShell?.environmentId && item.id === threadShell?.projectId,
   );
-  const threadTitle =
-    threadShell?.title.trim() || (threadId ? `Thread ${threadId.slice(0, 8)}` : null);
+  const threadTitle = workerThreadTitle(threadShell?.title, threadId) ?? "Open thread";
   const environment = environmentId ? (state.environments.get(environmentId) ?? null) : null;
 
   const isOpenAction = action !== null && action.status === "open";
@@ -780,7 +782,8 @@ function OrbitActionStageContent({
   const actionToneColor = resolveToneColor(actionTone);
   const actionToneInk = resolveToneInk(actionTone);
   const showSpine = !metrics.turn && metrics.W >= 1080;
-  const resolvedAnswers = formatResolvedAnswers(action);
+  const stacked = metrics.turn || metrics.W < 720;
+  const resolved = formatActionResolution(action);
 
   const recommendedOption = recommendedOptionId
     ? (action.options.find((o) => o.id === recommendedOptionId) ?? null)
@@ -812,7 +815,7 @@ function OrbitActionStageContent({
       data-orbit-action-stage=""
       data-action-id={action.id}
       data-answering={isOpenAction || undefined}
-      data-stacked={metrics.turn || metrics.W < 720 || undefined}
+      data-stacked={stacked || undefined}
       className="ob-stage-wrap"
     >
       {/* Top-left Vertical Check Spine (or Space Card when unattached to a Goal) */}
@@ -895,7 +898,7 @@ function OrbitActionStageContent({
                           }
                         >
                           {isNow
-                            ? actionKindLabel(action.kind)
+                            ? actionKindLabel(action)
                             : spineCheckStateLabel(chk.tone, chk.met)}
                         </small>
                       </button>
@@ -924,16 +927,16 @@ function OrbitActionStageContent({
         </aside>
       ) : null}
 
-      <div id="obStage" className="ob-stage">
+      <div id="obStage" className={cn("ob-stage topbar-scroll-fade", stacked && "chat-composer-lane")}>
         {/* Left Scrollable Column: Meta Strip, Ask Title, Summary, Real EvidenceBlocks */}
         <div className="ob-stage-left">
-          <div className="mx-auto w-full max-w-[780px] space-y-5">
+          <div className="mx-auto w-full max-w-(--chat-content-max-width) space-y-5">
             <header className="ob-stage-hd space-y-3">
               {/* Kind Badge + Space / Goal / Thread Meta Strip */}
               <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1.5 text-xs text-muted-foreground">
                 <Badge variant={actionKindBadgeVariant(action.kind)}>
                   <ActionKindGlyph kind={action.kind} className="size-3" />
-                  <span>{actionKindLabel(action.kind)}</span>
+                  <span>{actionKindLabel(action)}</span>
                 </Badge>
 
                 {action.status !== "open" ? (
@@ -984,7 +987,7 @@ function OrbitActionStageContent({
                 ) : null}
 
                 {project ? <span className="max-w-40 truncate">{project.title}</span> : null}
-                {openThread && threadTitle ? (
+                {openThread ? (
                   <button
                     type="button"
                     onClick={openThread}
@@ -1022,17 +1025,17 @@ function OrbitActionStageContent({
               </div>
 
               {/* Bold Ask Title */}
-              <h1 className="font-semibold text-balance text-foreground">{action.ask}</h1>
+              <h1 className="font-semibold text-balance wrap-anywhere text-foreground">{action.ask}</h1>
 
               <ActionContinuation action={action} queue={queue} drafts={drafts} busy={busy} />
 
               {/* Summary Paragraph */}
               {action.summary ? (
                 <p
-                  className="max-w-[62ch] leading-relaxed whitespace-pre-wrap text-pretty text-muted-foreground"
+                  className="max-w-[62ch] leading-relaxed whitespace-pre-wrap text-pretty wrap-anywhere text-muted-foreground"
                   style={{ fontSize: `clamp(0.95rem, ${(u * 1.8).toFixed(1)}px, 1.15rem)` }}
                 >
-                  {action.summary}
+                  {actionDetailSummary(action)}
                 </p>
               ) : (
                 <p className="text-sm text-muted-foreground">No additional context was supplied.</p>
@@ -1063,7 +1066,6 @@ function OrbitActionStageContent({
                 highlighted={asking}
                 readOnly={!canAsk}
                 canAttach={!decision}
-                scrollMarginBottom={isOpenAction ? 12 : 132}
               />
             </div>
           </div>
@@ -1308,7 +1310,7 @@ function OrbitActionStageContent({
                   )}
 
                   <div className="min-w-0 flex-1 space-y-1">
-                    <p className="text-sm font-semibold text-foreground">
+                    <p className="text-sm font-semibold wrap-anywhere text-foreground">
                       {action.status === "snoozed"
                         ? `Snoozed${
                             action.snoozedUntil
@@ -1316,36 +1318,28 @@ function OrbitActionStageContent({
                               : ""
                           }`
                         : action.status === "resolved"
-                          ? action.resolution?.optionId
-                            ? (action.options.find((o) => o.id === action.resolution?.optionId)
-                                ?.label ?? action.resolution.optionId)
-                            : action.resolution?.note
-                              ? action.resolution.note
-                              : resolvedAnswers.length > 0
-                                ? `Answered ${resolvedAnswers.length} ${resolvedAnswers.length === 1 ? "step" : "steps"}`
-                                : action.resolvedBy === "echo"
-                                  ? "Handled for you"
-                                  : "Already resolved"
+                          ? resolved.headline
                           : action.status === "dismissed"
                             ? "Action dismissed"
                             : "Action expired"}
                     </p>
-                    <p className="text-xs leading-relaxed text-muted-foreground">
-                      {action.status === "snoozed"
-                        ? "Wakes automatically if the thread changes, or wake it now to decide."
-                        : action.status === "resolved"
-                          ? (action.resolution?.rationale ??
-                            "This Action has already been answered.")
-                          : action.status === "dismissed"
-                            ? "This Action was dismissed without sending an answer."
-                            : "This Action is no longer active."}
-                    </p>
+                    {action.status !== "resolved" || resolved.rationale ? (
+                      <p className="text-xs leading-relaxed text-muted-foreground">
+                        {action.status === "snoozed"
+                          ? "Wakes automatically if the thread changes, or wake it now to decide."
+                          : action.status === "resolved"
+                            ? resolved.rationale
+                            : action.status === "dismissed"
+                              ? "This Action was dismissed without sending an answer."
+                              : "This Action is no longer active."}
+                      </p>
+                    ) : null}
                   </div>
                 </div>
 
-                {resolvedAnswers.length > 0 ? (
+                {resolved.answers.length > 0 ? (
                   <dl className="divide-y divide-border/70 rounded-lg border border-border bg-muted text-xs">
-                    {resolvedAnswers.map((entry) => (
+                    {resolved.answers.map((entry) => (
                       <div
                         key={entry.id}
                         className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1 px-3 py-2"
@@ -1416,7 +1410,12 @@ function OrbitActionStageContent({
         </div>
       </div>
       {canAsk && (
-        <footer className="ob-action-footer" data-orbit-voice="">
+        <footer
+          ref={attachComposerOverlay}
+          data-follow-replies={!showDecision && actionSession.sideChat.history.length > 0 ? "" : undefined}
+          className="chat-composer-lane ob-action-footer"
+          data-orbit-voice=""
+        >
           <FloatingComposerSurface expanded={showComposer} orbit>
             {!showComposer ? (
               <div className="flex min-h-11 items-center gap-1.5 p-1.5 ps-4">

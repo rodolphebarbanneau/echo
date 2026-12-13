@@ -67,6 +67,7 @@ describe("Space picker", () => {
     expect(menu.filtered.slice(menu.shortcutCount)).toEqual(["add", "root", ...longList]);
     expect(spacePickerItems([], [], null).filtered).toEqual([
       "orchestrator",
+      "set-up-board",
       "new-goal",
       "settings",
       "add",

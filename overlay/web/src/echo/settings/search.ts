@@ -37,7 +37,7 @@ export const orchestrationSettings = [
     title: msg("Space rules and orchestration"),
     searchTerms: [
       msg(
-        "workers permissions runtime provider model effort reviews automation landing protected branches budgets",
+        "workers permissions runtime provider model effort reviews automation approvals ask small things routine tasks pushes publishing landing protected branches budgets",
       ),
     ],
   },

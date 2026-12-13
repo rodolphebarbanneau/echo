@@ -48,7 +48,7 @@ import {
 import { GoalSwitcher } from "./GoalSwitcher";
 import { ScopePickerPopup, useScopePicker } from "./ScopePickerPopup";
 import { SpaceCounts } from "./SidebarFields";
-import { ADD, NEW_GOAL, ORCHESTRATOR, ROOT, SETTINGS, spacePickerItems } from "./spacePicker";
+import { ADD, NEW_GOAL, ORCHESTRATOR, ROOT, SETTINGS, SET_UP_BOARD, spacePickerItems } from "./spacePicker";
 
 const commandIcons = new Map([
   [ADD, LayersPlusIcon],
@@ -119,7 +119,7 @@ type SpacePickerProps = {
   readonly children: ReactNode;
 } & (
   | { readonly mode: "sidebar"; readonly keybindings: ResolvedKeybindingsConfig }
-  | { readonly mode: "orchestrator"; readonly pending: ReadonlyMap<SpaceId | null, number> }
+  | { readonly mode: "orchestrator"; readonly pending: ReadonlyMap<SpaceId | null, number>; readonly onSwitch: (id: SpaceId | null) => void }
 );
 
 /** Both entry points use the native Project picker. Only the sidebar has management commands. */
@@ -151,6 +151,7 @@ export function SpacePicker(props: SpacePickerProps) {
     if (key === ADD) return gt`Add space`;
     if (key === ROOT) return gt`Root`;
     if (key === ORCHESTRATOR) return gt`Orchestrator`;
+    if (key === SET_UP_BOARD) return gt`Set up board`;
     if (key === NEW_GOAL) return gt`New goal`;
     if (key === SETTINGS) return gt`Space settings`;
     return byKey.get(key)?.name ?? boardByKey.get(key)?.title ?? "";
@@ -175,7 +176,7 @@ export function SpacePicker(props: SpacePickerProps) {
       if (key !== ROOT && !space) return;
       const next = space?.id ?? null;
       changeOpen(false);
-      if (next !== spaceId) void navigate(orchestratorDestination(next));
+      if (next !== spaceId) props.onSwitch(next);
       return;
     }
     if (key === ADD || (key === NEW_GOAL && active)) {
@@ -193,9 +194,9 @@ export function SpacePicker(props: SpacePickerProps) {
       return;
     }
     const board = boardByKey.get(key);
-    if (board && active) {
+    if (active && (board || key === SET_UP_BOARD)) {
       if (isMobile) setOpenMobile(false);
-      void navigate(boardDestination(active.id, board.slug, boards[0]?.slug));
+      void navigate(boardDestination(active.id, board?.slug ?? null, boards[0]?.slug));
       return;
     }
     if (!space && key !== ROOT) return;
@@ -374,6 +375,7 @@ export function SpacePicker(props: SpacePickerProps) {
               >
                 <div className="px-1 pt-1">{filtered.slice(0, shortcutCount).map(renderItem)}</div>
               </ScrollArea>
+              <div aria-hidden className="order-first mx-3 mt-1 h-px shrink-0 bg-border" />
               {virtualized ? (
                 <LegendList<string>
                   ref={combobox.listRef}

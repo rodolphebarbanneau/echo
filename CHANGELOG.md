@@ -2,6 +2,30 @@
 
 All notable changes to Echo are documented in this file.
 
+## Unreleased
+
+## [0.1.0-alpha.7] - 2026-12-13
+
+**Upgrading from Alpha 6** — Back up the Master before updating. The Master upgrades existing boards and generated Action titles to SQLite schema 13 on startup. Update the Master before using the new editor. For earlier versions, follow the [Spaces upgrade guide](docs/space-upgrade.md).
+
+### Boards and widgets
+- Choose the default board or a blank canvas when you create a Space.
+- Stack widgets beside a tall card, place several cards on one line of a stack, and resize each independently. Neighbors keep their sizes and wrap when needed. Narrow screens adapt without rewriting your layout.
+- **Width** previews the available sizes and shows exact column counts. **Height** offers Fit content, three presets, and custom heights from 3 to 24 rows.
+- Drag an edge to resize, or select a widget and use its toolbar. On phones, drag the handle to reorder. Press Enter on a focused widget for move, stack, and swap commands.
+- Use **Layout** to add a gap, pack rows, or reset the board. Undo and redo cover these changes. Dropping outside the board cancels a move. A failed save restores the last confirmed layout and undo history.
+- **Usage & limits** now shows AI provider limits and reset times using the same data as the Usage page.
+
+### Navigation and conversations
+- Standard and Orbit share the Orchestrator panel for Actions, Goals, and searchable conversation History. Switch between Root and Spaces from the Orchestrator title.
+- Group and reorder Spaces, Actions, and Goals using the same gestures as native threads. Space groups and Orbit clusters now share names, nesting, members, and order on each device. If existing groups disagree, the sidebar assignment takes priority.
+- Action pages and floating composers share the thread view’s scroll behavior and spacing. Opening a Goal highlights its sidebar row and leaves the picker button idle.
+- Generated Action titles use readable worker names. Completed follow-ups show what Echo sent once, and pending approvals stay phrased as questions.
+
+### Space rules
+- Space settings distinguish adjustable automation from approvals Echo always requires. Opening a pull request from a protected branch now asks first because it can push commits.
+- Echo rechecks current Space permissions before resuming automatic work after a restart. A queued launch cannot restore broader worker permissions that were withdrawn.
+
 ## [0.1.0-alpha.6] - 2026-12-12
 
 **Before upgrading**, back up the Master and its native data, then follow the [Spaces upgrade guide](docs/space-upgrade.md). Update the Master and clients together for API 4 and SQLite schema 11. Custom widgets may require an offline migration.

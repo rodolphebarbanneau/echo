@@ -1,9 +1,8 @@
-import { useOrderedActions } from "../sidebar/useSidebarOutline";
 import { ComposerHost } from "./composerHost";
 import { ConversationToggle } from "./ConversationToggle";
 import { appendDraft, pendingConversationRequest } from "./threadSession";
 import { useOrchestratorSession } from "./useOrchestratorSession";
-import { selectActionsForThread, selectOpenActions } from "@echo/client-runtime/state/actions";
+import { selectActionsForThread } from "@echo/client-runtime/state/actions";
 import {
   ECHO_RPC_METHODS,
   type SpaceId,
@@ -13,8 +12,8 @@ import {
 } from "@echo/contracts";
 import { useNavigate } from "@tanstack/react-router";
 import { AlertCircleIcon, BrainIcon, InboxIcon, RefreshCwIcon } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
-import { useEcho } from "../EchoProvider";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { EchoOfflineBanner, useEcho } from "../EchoProvider";
 import { ThreadActionsSurface } from "../actions/ActionsSurface";
 import { WorkspaceLoadingIndicator } from "../components/WorkspaceLoadingIndicator";
 import { EchoCornerMenu } from "../components/EchoCornerMenu";
@@ -30,7 +29,6 @@ import {
 } from "../stores/orchestratorPanelStore";
 import { useEffectiveSpaceId } from "../sidebar/useEffectiveSpaceId";
 import { DraftAssignmentBridge } from "../sidebar/DraftAssignmentBridge";
-import { useOpenAction } from "../actions/useActionOrigin";
 import {
   BackgroundThreadContext,
   Button,
@@ -111,7 +109,7 @@ export function echoSurfaceAddActions(
   ] as const;
 }
 
-/** Tab bar icon for Echo surfaces in T3's thread right panel (includes live status dot). */
+/** Tab bar icon for Echo surfaces in T3's thread right panel. */
 export function EchoSurfaceTabIcon({
   kind = "echo",
 }: {
@@ -119,7 +117,6 @@ export function EchoSurfaceTabIcon({
 }) {
   const { pathname: shownPathname } = useShownWorkspacePathname();
   const { state } = useEcho();
-  const effective = useEffectiveSpaceId();
 
   if (kind === "echo-actions") {
     const threadRef = parseServerThreadRefFromPath(shownPathname);
@@ -141,58 +138,29 @@ export function EchoSurfaceTabIcon({
     );
   }
 
-  const activeSpaceId = effective;
-  const scopeWakeRunning = hasRunningWake(state, activeSpaceId);
-  const hasWaitingActions = selectOpenActions(state, activeSpaceId).length > 0;
-
-  return (
-    <>
-      <BrainIcon className="size-3 shrink-0" />
-      {scopeWakeRunning || hasWaitingActions ? (
-        <span
-          className={cn(
-            "absolute -top-0.5 -right-0.5 size-1.5 rounded-full",
-            scopeWakeRunning ? "bg-info" : "bg-warning",
-          )}
-          aria-hidden
-        />
-      ) : null}
-    </>
-  );
+  return <BrainIcon className="size-3 shrink-0" />;
 }
 
 /**
- * Shared live Orchestrator conversation body used inside the full-stage `OrchestratorView`,
- * inside T3 Code's native thread right panel (`EchoOrchestratorSurface`),
- * and inside Orbit's unboxed Open-Canvas conversation (`OrbitComposer`).
+ * Shared live conversation for Standard and Orbit (`OrchestratorView`)
+ * and T3 Code's native thread panel (`EchoOrchestratorSurface`).
  */
 export function EchoOrchestratorBody({
   hostRef = null,
   background = false,
   overrideSpaceId,
-  overrideThreadId,
   wideLayout = false,
   borderlessOrbit = false,
-  hideWaitingPill = false,
-  hideStatusStrip = false,
-  onNavigateToAction,
-  onWaitingPillClick,
   onCloseConversation,
 }: {
   readonly hostRef?: ScopedThreadRef | null;
   readonly background?: boolean;
   readonly overrideSpaceId?: SpaceId | null | undefined;
-  readonly overrideThreadId?: ThreadId | null | undefined;
   readonly wideLayout?: boolean | undefined;
   readonly borderlessOrbit?: boolean | undefined;
-  readonly hideWaitingPill?: boolean | undefined;
-  readonly hideStatusStrip?: boolean | undefined;
-  readonly onNavigateToAction?: (() => void) | undefined;
   readonly onCloseConversation?: (() => void) | undefined;
-  readonly onWaitingPillClick?: (() => void) | undefined;
 }) {
-  const openAction = useOpenAction();
-  const { state, status, error, mutate, retryConnection } = useEcho();
+  const { state, status, error, mutate, retryConnection, activeMasterEnvironmentId } = useEcho();
 
   const effective = useEffectiveSpaceId();
   const focusComposerNonce = useOrchestratorPanelStore((s) => s.focusComposerNonce);
@@ -245,14 +213,16 @@ export function EchoOrchestratorBody({
     threadShell,
     ensureError,
     retry,
-  } = useOrchestratorSession(activeSpaceId, { background, overrideThreadId });
+  } = useOrchestratorSession(activeSpaceId, { background });
   const draftPrompt = useOrchestratorPanelStore((s) =>
-    s.draftSpaceId === activeSpaceId ? s.draftPrompt : null,
+    s.masterEnvironmentId === activeMasterEnvironmentId && s.draftSpaceId === activeSpaceId
+      ? s.draftPrompt
+      : null,
   );
 
   // Inject prefilled prompts into the live T3 composer once the thread shell is ready.
   useEffect(() => {
-    if (background || overrideThreadId || !spaceReady || !draftPrompt || !liveThreadRef || !threadShell) return;
+    if (background || !spaceReady || !draftPrompt || !liveThreadRef || !threadShell) return;
     useComposerDraftStore
       .getState()
       .setPrompt(liveThreadRef, appendDraft(readComposerDraftPrompt(liveThreadRef), draftPrompt));
@@ -262,7 +232,7 @@ export function EchoOrchestratorBody({
       editable?.focus();
     });
     return () => window.cancelAnimationFrame(raf);
-  }, [background, overrideThreadId, spaceReady, draftPrompt, liveThreadRef, threadShell, clearDraftPrompt]);
+  }, [background, spaceReady, draftPrompt, liveThreadRef, threadShell, clearDraftPrompt]);
 
   // Focus the live T3 composer when `/` triggers `requestFocusComposer`.
   useEffect(() => {
@@ -277,8 +247,6 @@ export function EchoOrchestratorBody({
   }, [focusComposerNonce, liveThreadRef, threadShell]);
 
   const scopeWakeRunning = hasRunningWake(state, activeSpaceId);
-  const scopeOpenActions = useOrderedActions(selectOpenActions(state, activeSpaceId),activeSpaceId);
-  const firstOpenAction = scopeOpenActions[0] ?? null;
 
   const isThreadEmpty =
     threadShell !== null &&
@@ -353,38 +321,6 @@ export function EchoOrchestratorBody({
         borderlessOrbit ? "bg-transparent" : "bg-background",
       )}
     >
-      {!hideStatusStrip && (scopeWakeRunning || (!hideWaitingPill && firstOpenAction)) ? (
-        <div
-          className={cn(
-            "flex shrink-0 flex-wrap items-center gap-1.5 pb-2.5 text-2xs text-muted-foreground",
-            wideLayout ? "mx-auto w-full max-w-[780px] px-5 pt-1" : "px-3",
-          )}
-        >
-          {scopeWakeRunning ? (
-            <span className="inline-flex items-center gap-1 rounded-md bg-info/14 px-2 py-0.5 font-medium text-info-foreground">
-              <Spinner size="xs" />
-              <span>Thinking…</span>
-            </span>
-          ) : !hideWaitingPill && firstOpenAction ? (
-            <button
-              type="button"
-              onClick={() => {
-                if (onWaitingPillClick) {
-                  onWaitingPillClick();
-                  return;
-                }
-                onNavigateToAction?.();
-                openAction(firstOpenAction.id, { spaceId: activeSpaceId });
-              }}
-              className="inline-flex cursor-pointer items-center gap-1 rounded-md bg-warning/14 px-2 py-0.5 font-medium text-warning-foreground tabular-nums transition-colors hover:bg-warning/22 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
-            >
-              <InboxIcon className="size-3 shrink-0" />
-              <span>{scopeOpenActions.length} waiting on you</span>
-            </button>
-          ) : null}
-        </div>
-      ) : null}
-
       {/* Conversation Body — ALWAYS mounts the real embedded T3 Code ChatView */}
       <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
         {spaceReady &&
@@ -394,6 +330,7 @@ export function EchoOrchestratorBody({
         effectiveEnvironmentId !== null &&
         effectiveThreadId !== null ? (
           <>
+            <EchoOfflineBanner />
             <div
               data-side-chat-pane={effectiveThreadId}
               data-echo-orchestrator-chat=""
@@ -404,7 +341,7 @@ export function EchoOrchestratorBody({
                 !wideLayout &&
                   !borderlessOrbit &&
                   "[&_.chat-composer-lane]:!px-3 [&_.messages-timeline-scroll]:!px-3",
-                borderlessOrbit && "ob-chat-canvas mx-auto w-full max-w-[740px]",
+                borderlessOrbit && "ob-chat-canvas w-full",
               )}
             >
               <BackgroundThreadContext value>
@@ -552,7 +489,7 @@ export function EchoOrchestratorBody({
 /**
  * Native `Orchestrator` surface mounted inside T3 Code's worker thread right panel.
  * Matches T3 Code's `SideThreadPane` subagent surface: the right-panel tab bar already names
- * the surface (with live status dot) and owns maximize/close controls, so the body flows
+ * the surface and owns maximize/close controls, so the body flows
  * directly into the live conversation with zero extra stacked sub-headers.
  */
 export function EchoOrchestratorSurface({ threadRef }: { readonly threadRef: ScopedThreadRef }) {
@@ -561,7 +498,7 @@ export function EchoOrchestratorSurface({ threadRef }: { readonly threadRef: Sco
       data-echo-thread-surface=""
       className="flex h-full min-h-0 flex-1 flex-col overflow-hidden bg-background"
     >
-      <EchoOrchestratorBody hostRef={threadRef} hideStatusStrip />
+      <EchoOrchestratorBody hostRef={threadRef} />
     </div>
   );
 }
@@ -591,6 +528,11 @@ export function EchoThreadSurface({
 export function OrchestratorPanel() {
   const navigate = useNavigate();
   const { pathname: shownPathname, modalOpen } = useShownWorkspacePathname();
+  const { state, activeMasterEnvironmentId } = useEcho();
+  const confirmedMaster = state.hello?.masterEnvironmentId;
+  useLayoutEffect(() => {
+    if (confirmedMaster) useOrchestratorPanelStore.getState().bindMaster(confirmedMaster);
+  }, [confirmedMaster]);
 
   const effective = useEffectiveSpaceId();
 
@@ -607,7 +549,9 @@ export function OrchestratorPanel() {
   const activeSpaceId = effective;
 
   const draftPrompt = useOrchestratorPanelStore((s) =>
-    s.draftSpaceId === activeSpaceId ? s.draftPrompt : null,
+    s.masterEnvironmentId === activeMasterEnvironmentId && s.draftSpaceId === activeSpaceId
+      ? s.draftPrompt
+      : null,
   );
 
   // Keep T3's fixed ChatView titlebar controls anchored cleanly to the left of the single

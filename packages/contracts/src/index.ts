@@ -1,5 +1,6 @@
 export * from "./ids.ts";
 export * from "./threadTitles.ts";
+export * from "./orchestratorHistory.ts";
 export * from "./evidence.ts";
 export * from "./policy.ts";
 export * from "./space.ts";
@@ -8,6 +9,7 @@ export * from "./effect.ts";
 export * from "./action.ts";
 export * from "./fleet.ts";
 export * from "./board.ts";
+export * from "./boardLayout.ts";
 export * from "./widget.ts";
 export * from "./mcp.ts";
 export * from "./rpc.ts";

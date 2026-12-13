@@ -11,6 +11,7 @@ import {
 } from "@echo/client-runtime/state/goals";
 import { selectActiveSpaces, selectThreadSpaceId } from "@echo/client-runtime/state/spaces";
 import { managedThreadKey, type EchoClientState } from "@echo/client-runtime/sync";
+import { workerThreadTitle } from "@echo/contracts";
 import type {
   Action,
   ActionId,
@@ -22,6 +23,7 @@ import type {
   GoalId,
   ThreadId,
 } from "@echo/contracts";
+import { groupDepthLimit } from "../sidebar/outline";
 import {
   internalThreadPredicate,
   findGoalForAction,
@@ -438,7 +440,8 @@ export function buildOrbitWorldModel(
     const snoozed = isThreadSnoozed(thread, nowMs);
 
     threadStatusMap.set(tKey, settled && status === "idle" ? "done" : status);
-    threadTitleByKey.set(tKey, thread.title || "Untitled thread");
+    const title = workerThreadTitle(thread.title, thread.id) ?? "Untitled thread";
+    threadTitleByKey.set(tKey, title);
 
     const spaceNodeId: OrbitSpaceNodeId = resolvedSpaceId ?? ORBIT_LOOSE_SPACE_ID;
     const managed = association?.managed ?? false;
@@ -450,7 +453,7 @@ export function buildOrbitWorldModel(
       threadId: thread.id as ThreadId,
       spaceId: resolvedSpaceId,
       spaceNodeId,
-      title: thread.title || "Untitled thread",
+      title,
       branch: thread.branch,
       repoTitle: t3Project?.title ?? null,
       status,
@@ -667,25 +670,22 @@ export function buildOrbitWorldModel(
     spacesById.set(looseSpace.id, looseSpace);
   }
 
-  // Only permanent membership defines clusters. Archived Spaces stay in saved layouts.
-  const assigned = new Set<SpaceId>();
+  // An ancestor contains all its descendants. Siblings alone compete for membership.
+  // Consume the tree in preorder so an orphan or a cycle cannot claim leaves.
+  const eligible = new Map<string | undefined, { depth: number; remaining: Set<SpaceId> }>([
+    [undefined, { depth: 0, remaining: new Set(availableSpaceIds) }],
+  ]);
   const validClusters: Array<OrbitCluster> = [];
   for (const cluster of clusters) {
-    const seen = new Set<SpaceId>();
-    const filtered: Array<SpaceId> = [];
-    for (const id of cluster.spaces) {
-      if ((id as string) === ORBIT_LOOSE_SPACE_ID) continue;
-      if (!availableSpaceIds.has(id) || assigned.has(id) || seen.has(id)) continue;
-      seen.add(id);
-      filtered.push(id);
-    }
-    if (filtered.length >= 2) {
-      for (const id of filtered) assigned.add(id);
-      validClusters.push({
-        ...cluster,
-        spaces: filtered,
-      });
-    }
+    const parent = eligible.get(cluster.parentId);
+    if (!parent || parent.depth >= groupDepthLimit) continue;
+    if (!cluster.id || eligible.has(cluster.id) || spacesById.has(cluster.id as SpaceId)) continue;
+    const members = cluster.spaces.filter(
+      (id) => (id as string) !== ORBIT_LOOSE_SPACE_ID && parent.remaining.delete(id),
+    );
+    if (!members.length) continue;
+    validClusters.push({ ...cluster, spaces: members });
+    eligible.set(cluster.id, { depth: parent.depth + 1, remaining: new Set(members) });
   }
 
   let totalWorkingThreads = 0;

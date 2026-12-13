@@ -1,6 +1,6 @@
 import { selectActiveSpaces } from "@echo/client-runtime/state/spaces";
 import { managedThreadKey, type EchoClientState } from "@echo/client-runtime/sync";
-import type { Goal, GoalId, Space, SpaceId } from "@echo/contracts";
+import { workerThreadTitle, type Goal, type GoalId, type Space, type SpaceId } from "@echo/contracts";
 import {
   indexSpaces,
   internalThreadPredicate,
@@ -144,7 +144,7 @@ export function summarizeSidebar(
     if (thread.deletedAt !== null || thread.archivedAt !== null || hidden(thread)) continue;
     const key = managedThreadKey(thread.environmentId, thread.id);
     if (threadTitles.has(key)) continue;
-    threadTitles.set(key, thread.title);
+    threadTitles.set(key, workerThreadTitle(thread.title, thread.id) ?? "Untitled thread");
     const project = projectNames.get(projectKey(thread.environmentId, thread.projectId));
     if (project) threadProjects.set(key, project);
     const owner = resolveThreadSpaceId(state, thread);

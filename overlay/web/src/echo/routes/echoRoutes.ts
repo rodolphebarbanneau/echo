@@ -231,6 +231,14 @@ export function boardDestination(
     : ({ to: "/echo" } as const);
 }
 
+/** Keep an open conversation when entering Orbit via the toolbar, account menu or V. */
+export function orbitDestination(pathname: string) {
+  const href = orbitPathForDashboardPath(pathname);
+  return resolveEchoRouteTarget(pathname)?.kind === "orchestrator"
+    ? { href, state: { echoOrbitConversation: true as const } }
+    : { href };
+}
+
 /** Maps a Dashboard Echo pathname to its matching Overview (Orbit) pathname for `V` toggle. */
 export function orbitPathForDashboardPath(pathname: string): string {
   const normalized = normalizePathname(pathname);

@@ -1,6 +1,7 @@
 import { rootScopeMigration } from "./rootScopeMigration.ts";
 import { commandVerificationMigration } from "./commandVerificationMigration.ts";
 import { workerModelMigration } from "./workerModelMigration.ts";
+import { workerActionTitleMigration } from "./workerActionTitleMigration.ts";
 import type { DatabaseSync } from "node:sqlite";
 import { migrateSpaceDocuments } from "./spaceMigration.ts";
 
@@ -470,6 +471,12 @@ export const ECHO_MIGRATIONS: ReadonlyArray<EchoMigration> = [
         FROM schema_meta WHERE key = 'revision';
     `,
   },
+  {
+    version: 12,
+    name: "012_board_widget_layout",
+    sql: `ALTER TABLE board_widget ADD COLUMN layout_json TEXT;`,
+  },
+  workerActionTitleMigration,
 ];
 
 export const LATEST_SCHEMA_VERSION = ECHO_MIGRATIONS[ECHO_MIGRATIONS.length - 1]!.version;

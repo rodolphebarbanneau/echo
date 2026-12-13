@@ -138,6 +138,26 @@ export function SpaceBoards({ space, busy, save }: SpaceControls) {
   const boards = selectBoardsForScope(state, space.id);
   const [newTitle, setNewTitle] = useState("");
   const [edit, setEdit] = useState<{ id: string; title: string } | null>(null);
+  if (boards.length === 0) {
+    return (
+      <SettingsSection title={gt`Boards`} id="space-boards">
+        <SettingsRow
+          title={gt`No boards yet`}
+          description={gt`Choose the default board or start with a blank canvas.`}
+          control={
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={busy}
+              onClick={() => void navigate({ to: "/echo/spaces/$spaceId", params: { spaceId: space.id } })}
+            >
+              {gt`Set up board`}
+            </Button>
+          }
+        />
+      </SettingsSection>
+    );
+  }
   const move = (from: number, to: number) => {
     const boardIds = boards.map((b) => b.id);
     boardIds.splice(to, 0, ...boardIds.splice(from, 1));

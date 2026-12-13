@@ -30,7 +30,7 @@ import {
 import { useState } from "react";
 import { useEcho } from "../EchoProvider";
 import { BoardTarget, boardTargetLabel, type BoardOption } from "./BoardTarget";
-import { WIDGET_SIZE_ORDER, WIDGET_SIZE_SHORT } from "../boards/BoardView.logic";
+import { BoardWidthSelect } from "../boards/BoardWidthSelect";
 import {
   BUILTIN_WIDGET_META,
   BUILTIN_WIDGET_TITLES,
@@ -293,10 +293,9 @@ function BuildWidgetDialog({
   readonly defaultBoardId: BoardId | null;
 }) {
   const [boardIdOverride, setBoardIdOverride] = useState<BoardId | null>(null);
-  const selectedOption =
-    boardOptions.find((opt) => opt.board.id === (boardIdOverride ?? defaultBoardId)) ??
-    boardOptions[0] ??
-    null;
+  const selectedOption = boardOptions.find(
+    (opt) => opt.board.id === (boardIdOverride ?? defaultBoardId),
+  );
   const { prompt, setPrompt, appearance, setAppearance, submitting, reset, submit } =
     useWidgetBuildForm(selectedOption?.board.id ?? null, () => {
       setBoardIdOverride(null);
@@ -318,8 +317,9 @@ function BuildWidgetDialog({
         <DialogHeader>
           <DialogTitle>Build a widget</DialogTitle>
           <DialogDescription>
-            Describe what you want and Echo will build, check, and place the widget once it is
-            ready.
+            {selectedOption
+              ? "Describe what you want and Echo will build, check, and place the widget once it is ready."
+              : "Echo will save your widget to the library. Choose a board to place it when ready."}
           </DialogDescription>
         </DialogHeader>
 
@@ -350,11 +350,11 @@ function BuildWidgetDialog({
               disabled={submitting}
             />
 
-            {boardOptions.length > 0 && selectedOption ? (
+            {boardOptions.length > 0 ? (
               <div className="space-y-1.5">
                 <Label htmlFor="echo-build-widget-board">Place on board when ready</Label>
                 <Select
-                  value={selectedOption.board.id}
+                  value={selectedOption?.board.id ?? null}
                   disabled={submitting}
                   onValueChange={(val) => {
                     if (typeof val === "string") {
@@ -368,8 +368,8 @@ function BuildWidgetDialog({
                     className="w-full"
                     aria-label="Target board"
                   >
-                    <SelectValue>
-                      <BoardTarget {...selectedOption} />
+                    <SelectValue placeholder="Library only">
+                      {selectedOption && <BoardTarget {...selectedOption} />}
                     </SelectValue>
                   </SelectTrigger>
                   <SelectPopup>
@@ -440,17 +440,12 @@ export function WidgetsLibraryView() {
     }
   }
 
-  const defaultBoardOption =
-    (scopedSpace
-      ? boardOptions.find((opt) => opt.space?.id === scopedSpace.id)
-      : null) ??
-    boardOptions[0] ??
-    null;
-
-  const selectedBoardOption =
-    (selectedBoardIdOverride
-      ? boardOptions.find((opt) => opt.board.id === selectedBoardIdOverride)
-      : null) ?? defaultBoardOption;
+  // A Space can have no board yet. Placement on Root requires an explicit selection.
+  const selectedBoardOption = boardOptions.find((opt) =>
+    selectedBoardIdOverride
+      ? opt.board.id === selectedBoardIdOverride
+      : opt.space?.id === scopedSpace?.id,
+  );
   const targetBoard = selectedBoardOption?.board ?? null;
   const targetBoardLabel = selectedBoardOption ? boardTargetLabel(selectedBoardOption) : "Board";
 
@@ -652,26 +647,6 @@ export function WidgetsLibraryView() {
     }
   };
 
-  const handleResize = async (bw: BoardWidget, size: WidgetSize) => {
-    if (bw.size === size) return;
-    const key = `size:${bw.id}`;
-    setBusyKey(key);
-    try {
-      await mutate(ECHO_RPC_METHODS.boardsUpdateWidget, {
-        boardWidgetId: bw.id,
-        size,
-      });
-    } catch (err) {
-      toastManager.add({
-        title: "Could not resize widget",
-        description: err instanceof Error ? err.message : String(err),
-        type: "error",
-      });
-    } finally {
-      setBusyKey(null);
-    }
-  };
-
   const handleConfirmDeleteWidget = async () => {
     const target = deleteTarget;
     if (!target || deleting) return;
@@ -758,26 +733,11 @@ export function WidgetsLibraryView() {
 
         <div className="flex shrink-0 items-center gap-1.5">
           {isVisibleOnTarget && placement ? (
-            <Select
-              value={placement.size}
+            <BoardWidthSelect
+              placement={placement}
               disabled={rowBusy}
-              onValueChange={(val) => {
-                if (val === "s" || val === "l" || val === "xl") {
-                  void handleResize(placement, val);
-                }
-              }}
-            >
-              <SelectTrigger size="compact" className="w-24" aria-label={`Size for ${title}`}>
-                <SelectValue>{WIDGET_SIZE_SHORT[placement.size]}</SelectValue>
-              </SelectTrigger>
-              <SelectPopup>
-                {WIDGET_SIZE_ORDER.map((sz) => (
-                  <SelectItem key={sz} value={sz}>
-                    {WIDGET_SIZE_SHORT[sz]}
-                  </SelectItem>
-                ))}
-              </SelectPopup>
-            </Select>
+              label={`Widget width for ${title}`}
+            />
           ) : null}
 
           {isCustom ? (
@@ -944,7 +904,7 @@ export function WidgetsLibraryView() {
               <Toggle value="all" variant="segmented" size="segmented">
                 All
               </Toggle>
-              <Toggle value="on_board" variant="segmented" size="segmented">
+              <Toggle value="on_board" variant="segmented" size="segmented" disabled={!targetBoard}>
                 On board
               </Toggle>
               <Toggle value="custom" variant="segmented" size="segmented">
@@ -955,9 +915,9 @@ export function WidgetsLibraryView() {
               </Toggle>
             </ToggleGroup>
 
-            {boardOptions.length > 0 && selectedBoardOption ? (
+            {boardOptions.length > 0 ? (
               <Select
-                value={selectedBoardOption.board.id}
+                value={selectedBoardOption?.board.id ?? null}
                 onValueChange={(val) => {
                   if (typeof val === "string") {
                     setSelectedBoardIdOverride(val as BoardId);
@@ -969,9 +929,13 @@ export function WidgetsLibraryView() {
                   className="w-auto max-w-full min-w-44 sm:max-w-80"
                   aria-label="Target board"
                 >
-                  <SelectValue className="flex min-w-0 items-center gap-1.5">
-                    <span className="shrink-0 text-muted-foreground">For</span>
-                    <BoardTarget {...selectedBoardOption} />
+                  <SelectValue placeholder="Choose a board" className="flex min-w-0 items-center gap-1.5">
+                    {selectedBoardOption && (
+                      <>
+                        <span className="shrink-0 text-muted-foreground">For</span>
+                        <BoardTarget {...selectedBoardOption} />
+                      </>
+                    )}
                   </SelectValue>
                 </SelectTrigger>
                 <SelectPopup>

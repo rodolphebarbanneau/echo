@@ -129,7 +129,7 @@ export function EchoRouteView({
       );
       break;
     case "orbit":
-      view = <OrbitView target={target} background={background} />;
+      view = <OrbitView key={target.pathname} target={target} background={background} />;
       break;
     case "orchestrator":
       view = <OrchestratorView spaceId={target.spaceId} background={background} />;

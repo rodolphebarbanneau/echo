@@ -3,6 +3,7 @@ import type { Action, SpaceId } from "@echo/contracts";
 export const ADD = "add";
 export const ROOT = "root";
 export const ORCHESTRATOR = "orchestrator";
+export const SET_UP_BOARD = "set-up-board";
 export const NEW_GOAL = "new-goal";
 export const SETTINGS = "settings";
 
@@ -41,6 +42,7 @@ export function spacePickerItems(
   }
   const conversation = boardKeys ? [ORCHESTRATOR] : [];
   const boards = boardKeys ? [...boardKeys] : [];
+  if (boardKeys && boards.length === 0) boards.push(SET_UP_BOARD);
   const actions = boardKeys ? [NEW_GOAL, SETTINGS] : [];
   const keys = [...conversation, ...boards, ...actions, ADD, ROOT, ...spaces];
   if (!matches) {

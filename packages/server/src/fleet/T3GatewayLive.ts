@@ -19,7 +19,7 @@ import {
   type AuthEnvironmentScope,
   type ModelSelection,
 } from "@t3tools/contracts";
-import { ROOT_ORCHESTRATOR_TITLE, acceptsStepAnswer } from "@echo/contracts";
+import { ROOT_ORCHESTRATOR_TITLE, acceptsStepAnswer, workerThreadTitle } from "@echo/contracts";
 import type {
   ActionStep,
   CommandVerifierConfig,
@@ -282,6 +282,8 @@ export function extractPendingRequestDetail(
     rawKind === "approval";
   const kind: GatewayPendingRequest["kind"] = isApproval ? "approval" : "input";
   const source: GatewayPendingRequest["source"] = isWorkflow ? "t3_workflow" : "t3_request";
+  const name = workerThreadTitle(threadTitle, null);
+  const fallbackTitle = (isApproval ? "Approval needed" : "Input needed") + (name ? ` in ${name}` : "");
 
   if (pendingSummary.userOnly === true || rawKind === "secret_request" || rawKind === "link_request") {
     return { requestId, source, kind, userOnly: true, title: "Complete this step in T3", detail: "" };
@@ -300,7 +302,7 @@ export function extractPendingRequestDetail(
     const itemTitle =
       typeof matchingItem.title === "string" && matchingItem.title.trim().length > 0
         ? matchingItem.title.trim()
-        : prompt.slice(0, 140) || `Approval needed in ${threadTitle}`;
+        : prompt.slice(0, 140) || fallbackTitle;
     const detail =
       [prompt, reason].filter((s) => s.trim().length > 0).join("\n\n") || fallbackMessageText || "";
     const rawOptions = Array.isArray(matchingItem.options) ? matchingItem.options : [];
@@ -360,9 +362,7 @@ export function extractPendingRequestDetail(
     title:
       typeof pendingSummary.title === "string" && pendingSummary.title.trim().length > 0
         ? pendingSummary.title
-        : kind === "approval"
-          ? `Approval needed in ${threadTitle}`
-          : `Input needed in ${threadTitle}`,
+        : fallbackTitle,
     detail:
       typeof pendingSummary.detail === "string" && pendingSummary.detail.trim().length > 0
         ? pendingSummary.detail
@@ -946,7 +946,7 @@ export class T3GatewayLive implements T3Gateway {
       const identity = nativeIdentity(environmentId, t);
       if (!identity || (onlyThreadId && identity.threadId !== onlyThreadId)) continue;
       const { threadId } = identity;
-      const title = String(t.title ?? "Untitled thread");
+      const title = workerThreadTitle(typeof t.title === "string" ? t.title : null, threadId) ?? "Untitled thread";
       const latestVisible = t.latestVisibleMessage as
         | { readonly text?: string; readonly role?: string }
         | null
@@ -1046,7 +1046,7 @@ export class T3GatewayLive implements T3Gateway {
 
     const projection = snap.projection ?? {};
     const thread = (projection.thread as Record<string, unknown> | undefined) ?? {};
-    const title = typeof thread.title === "string" && thread.title.trim() ? thread.title : threadId;
+    const title = workerThreadTitle(typeof thread.title === "string" ? thread.title : null, threadId) ?? "Untitled thread";
     const isWorkflow = Boolean(thread.workflowRun);
 
     const runs = Array.isArray(projection.runs)

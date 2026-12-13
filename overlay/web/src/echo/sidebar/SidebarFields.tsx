@@ -22,20 +22,72 @@ import { cn, useGT } from "../t3";
 import { cardLines, type Field } from "./layout";
 import type { Progress, SpaceSummary } from "./summary";
 
+const HIDE_DURING_DRAG =
+  "group-data-[echo-dragging]/outline:invisible group-data-[echo-carried]/outline:invisible";
+const SWAP_FOR_SNOOZE =
+  "not-any-pointer-coarse:group-any-hover/row:opacity-0 not-any-pointer-coarse:group-has-[[data-sidebar-action-for]:focus-visible]/row:opacity-0 not-any-pointer-coarse:group-has-data-popup-open/row:opacity-0";
+
 /** Only Actions reserve a trailing slot. Snooze replaces the age on hover or
  * keyboard focus, while touch keeps both visible side by side. */
 function SidebarFields({
   order,
   values,
   snooze = false,
+  grouped,
+  qualifier,
 }: {
   readonly order: readonly Field[];
   readonly values: Partial<Record<Field, ReactNode>>;
   readonly snooze?: boolean;
+  readonly grouped: boolean;
+  readonly qualifier?: string | null;
 }) {
   const visible = order.filter((id) => values[id] != null && values[id] !== false);
+  // Thread outlines put the title next to the branch, swap the time for a status
+  // icon, and collect the other visible fields into one line below it.
+  if (grouped) {
+    const meta = visible.filter(
+      (id) =>
+        id !== "icon" &&
+        id !== "name" &&
+        id !== "pending" &&
+        id !== "age" &&
+        id !== "space" &&
+        !(snooze && id === "type"),
+    );
+    return (
+      <span className="flex min-w-0 flex-col justify-center">
+        <span className="flex h-6 min-w-0 items-center gap-2.5">
+          {visible.includes("icon") && values.icon}
+          {visible.includes("space") && values.space}
+          <span className="min-w-0 flex-1 truncate text-sm font-medium">{values.name}</span>
+          {visible.includes("pending") && values.pending}
+          {snooze && (
+            <span
+              className={cn(
+                "flex min-w-6 shrink-0 justify-center any-pointer-coarse:pe-8",
+                HIDE_DURING_DRAG,
+                SWAP_FOR_SNOOZE,
+              )}
+            >
+              {visible.includes("type") && values.type}
+            </span>
+          )}
+        </span>
+        {(qualifier || meta.length > 0) && (
+          <span className="mt-0.5 flex min-h-4 min-w-0 items-center gap-1.5 overflow-x-clip text-xs text-secondary-label">
+            {qualifier && <span className="min-w-0 truncate">{qualifier}</span>}
+            {meta.map((id) => (
+              <Fragment key={id}>{values[id]}</Fragment>
+            ))}
+          </span>
+        )}
+      </span>
+    );
+  }
   return (
     <span className="flex min-w-0 flex-col gap-0.5 text-xs leading-4 text-sidebar-muted-foreground">
+      {qualifier && <span className="truncate">{qualifier}</span>}
       {cardLines(visible).map((line, index) => {
         const first = snooze && index === 0;
         const swap = first && line.at(-1) === "age";
@@ -66,8 +118,8 @@ function SidebarFields({
                     key={field}
                     className={cn(
                       "ms-auto min-w-5 truncate text-end text-2xs tabular-nums",
-                      swap &&
-                        "not-any-pointer-coarse:group-any-hover/row:opacity-0 not-any-pointer-coarse:group-has-[[data-sidebar-action-for]:focus-visible]/row:opacity-0 not-any-pointer-coarse:group-has-data-popup-open/row:opacity-0",
+                      HIDE_DURING_DRAG,
+                      swap && SWAP_FOR_SNOOZE,
                     )}
                   >
                     {value}
@@ -183,8 +235,10 @@ type Identity = ComponentProps<typeof SpaceIcon>["space"];
 export function SpaceFields({
   order,
   summary,
+  grouped = false,
 }: {
   readonly order: readonly Field[];
+  readonly grouped?: boolean;
   readonly summary: Omit<SpaceSummary, "space"> & {
     readonly space: Identity & { pinned: boolean };
   };
@@ -194,6 +248,7 @@ export function SpaceFields({
   return (
     <SidebarFields
       order={order}
+      grouped={grouped}
       values={{
         icon: <SpaceIcon space={space} size={16} />,
         name: (
@@ -235,8 +290,12 @@ export function GoalFields({
   order,
   goal,
   progress,
+  grouped = false,
+  qualifier = null,
 }: {
   readonly order: readonly Field[];
+  readonly grouped?: boolean;
+  readonly qualifier?: string | null;
   readonly goal: Pick<Goal, "title" | "closeMode" | "status" | "loopEnabled">;
   readonly progress: Progress;
 }) {
@@ -245,6 +304,8 @@ export function GoalFields({
   return (
     <SidebarFields
       order={order}
+      grouped={grouped}
+      qualifier={qualifier}
       values={{
         name: goal.title,
         progress: goal.closeMode !== "standing" && total > 0 && (
@@ -291,8 +352,10 @@ export function ActionFields({
   goal,
   thread,
   age,
+  grouped = false,
 }: {
   readonly order: readonly Field[];
+  readonly grouped?: boolean;
   readonly action: Pick<Action, "ask" | "kind" | "rank">;
   readonly space: Identity | null | undefined;
   readonly scoped?: boolean;
@@ -316,18 +379,23 @@ export function ActionFields({
     <SidebarFields
       snooze
       order={order}
+      grouped={grouped}
       values={{
         type: (
           <span
             className={cn("inline-flex shrink-0 items-center gap-1 text-2xs font-medium", color)}
           >
             <Icon className="size-3" />
-            {kind}
+            <span className={grouped ? "sr-only" : undefined}>{kind}</span>
           </span>
         ),
         name: action.ask,
         space: (
-          <span className="inline-flex min-w-0 flex-1 items-center gap-1.5">
+          <span
+            className={
+              grouped ? "inline-flex shrink-0" : "inline-flex min-w-0 flex-1 items-center gap-1.5"
+            }
+          >
             {showGoal ? (
               <TargetIcon className="size-3.5 shrink-0" />
             ) : space ? (
@@ -335,7 +403,7 @@ export function ActionFields({
             ) : (
               <FolderRootIcon className="size-3.5 shrink-0" />
             )}
-            <span className="truncate">
+            <span className={grouped ? "sr-only" : "truncate"}>
               {showGoal ? showGoal.title : (space?.name ?? gt`Root`)}
             </span>
           </span>

@@ -10,6 +10,7 @@ import {
   type ActionId,
   type EffectPayload,
   type EnvironmentId,
+  type FleetEventId,
   type ProjectId,
   type RunId,
   type ThreadId,
@@ -109,6 +110,84 @@ function createMcpHarness() {
 }
 
 describe("OrchestrationMcpServer protocol, schemas, validation, and Invariant I7", () => {
+  it("names follow-ups and answers from the scoped worker, keeping IDs only in the payload", async () => {
+    const { engine, setShells } = createMcpHarness();
+    await engine.start();
+    const environmentId = "env_master" as EnvironmentId;
+    const projectId = "project:dc1f08cf-186f-427c-8a99-73106cf7cbe4" as ProjectId;
+    const threadId = `thread:${projectId}:7caff4c7-ea36-49bf-b246-0217d2c8a529` as ThreadId;
+    const worker = { environmentId, threadId };
+    const space = engine.store.createSpace({ actor: "test", name: "Hub", color: "#123" });
+    engine.store.addSpaceProject("test", space.id, environmentId, projectId);
+    engine.store.upsertManagedThread("test", {
+      ...worker, spaceId: space.id, launchedByEcho: true, managed: true,
+      purpose: "work", autoFollowUps: 0, reviewRound: 0,
+    });
+    const token = await engine.orchestratorThreads.ensureOrchestratorWorkspace(space.id);
+    const message = "Update the description of PR #16.";
+    const send = async () => {
+      const { actionId } = await engine.mcpServer.callTool(token, "echo_send_message", {
+        ...worker, message,
+      }) as { actionId: ActionId };
+      return engine.store.getAction(actionId)!;
+    };
+    engine.store.updatePolicy("test", space.id, { handleSmallThings: false });
+    expect(await send()).toMatchObject({
+      ask: "Send a follow-up to the worker?", status: "open",
+      effect: { kind: "send_message", ...worker, message },
+    });
+    const requestId = "request-42";
+    setShells([{
+      ...worker, projectId, title: " Hub — PR config\n  permissions ", status: "working",
+      latestRunId: "run-66" as RunId, branch: null, updatedAt: nowIso(),
+      pendingRequests: [{
+        requestId, source: "t3_request", kind: "input", title: "Which PR?", detail: "",
+      }],
+    }]);
+    await engine.mirror.pollEnvironment(environmentId);
+    const answer = async () => {
+      const { actionId } = await engine.mcpServer.callTool(token, "echo_answer_input", {
+        ...worker, requestId, answer: "PR #16", rationale: "As agreed", undoInstruction: "Recheck the PR",
+      }) as { actionId: ActionId };
+      return engine.store.getAction(actionId)!;
+    };
+    expect((await answer()).ask).toBe("Answer a question in “Hub — PR config permissions”?");
+    engine.store.updatePolicy("test", space.id, { handleSmallThings: true });
+    expect(await send()).toMatchObject({
+      ask: "Sent a follow-up to “Hub — PR config permissions”",
+      status: "resolved", resolvedBy: "echo", summary: message,
+      effect: { kind: "send_message", ...worker, message },
+    });
+    expect(await answer()).toMatchObject({
+      ask: "Answered a question in “Hub — PR config permissions”",
+      status: "resolved", resolvedBy: "echo",
+      effect: { kind: "answer_request", ...worker, requestId, text: "PR #16" },
+    });
+  });
+
+  it("keeps raw thread and run references out of failure titles, summaries and command labels", () => {
+    const { engine } = createMcpHarness();
+    const threadId = "thread:project:one:two" as ThreadId;
+    const event = {
+      id: "event" as FleetEventId, threadId, environmentId: "env_master" as EnvironmentId,
+      runId: "opaque-run" as RunId, observedAt: nowIso(), processedAt: null, dedupeKey: "event",
+    };
+    const failed = engine.actionFactory.handleFleetEvent({
+      ...event, type: "run_settled", payload: { threadTitle: threadId, status: "failed" },
+    });
+    expect(failed?.ask).toBe("Worker run failed");
+    expect(failed?.summary).not.toContain(event.runId);
+    expect(failed?.summary).not.toContain(threadId);
+    const approval = engine.actionFactory.handleFleetEvent({
+      ...event, type: "needs_input",
+      payload: { requestId: "check", title: threadId, command: "npm test", kind: "approval" },
+    });
+    expect(approval?.ask).toBe("Worker needs approval");
+    expect(approval?.evidence[0]).toMatchObject({
+      where: "Worker thread", provenance: { threadId, runId: event.runId },
+    });
+  });
+
   it("archives only the completed run of an Echo-launched worker from this Space", async () => {
     const { engine, setShells, executed } = createMcpHarness();
     await engine.start();
@@ -975,7 +1054,7 @@ export default defineWidget({
     ).rejects.toThrow(/Invariant I7/i);
 
     // 12. Space orchestrator CAN launch a build for its own space board via echo_build_widget
-    const p1Board = snap.boards.find((b) => b.spaceId === p1.id)!;
+    const p1Board = h.engine.store.initializeBoard("user", p1.id, "blank");
     const projBuild = (await h.engine.mcpServer.callTool(p1Binding, "echo_build_widget", {
       prompt: "Show space build velocity",
       targetBoardId: p1Board.id,

@@ -1,6 +1,10 @@
 # Upgrading an existing Master to Spaces and Root
 
-Use this procedure on the machine that owns the Echo Master. It covers Alpha 5 and installations that already use Spaces. The global scope is now **Root**. Existing Projects and conversations keep their native IDs. New installations start directly on SQLite schema 11 and API 4.
+Use this procedure on the machine that owns the Echo Master. It covers Alpha 5 and installations that already use Spaces. The global scope is now **Root**. Existing Projects and conversations keep their native IDs. New installations start directly on SQLite schema 13 and API 4.
+
+For an existing schema 11 installation, the Master adds the optional board layout field automatically on startup. Existing placements retain their sizes and order. The first manual layout edit saves explicit positions. Update the Master before using the new editor.
+
+Schema 13 automatically repairs generated Action titles that displayed worker IDs. It uses the worker name recorded on the same machine at the time of the Action, or a generic label if the name is unavailable. The upgrade keeps custom questions, routing identifiers, approvals and undo history intact.
 
 ## Before upgrading
 

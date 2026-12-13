@@ -23,11 +23,13 @@ import {
   type PointerEvent as ReactPointerEvent,
   type SetStateAction,
 } from "react";
-import { useOrbitLayoutStore } from "../stores/orbitLayoutStore";
+import { useOrbitLayoutStore } from "../stores/useOrbitLayoutStore";
+import { groupDepthLimit } from "../sidebar/outline";
 import { cn, toastManager } from "../t3";
 import { OrbitClusterPicker } from "./OrbitClusterPicker";
 import { actionKindToTone } from "./orbitColors";
 import {
+  CLUSTER_LABEL_WIDTH,
   CLUSTER_PAGE_SIZE,
   OB_BACK,
   OB_LEAST,
@@ -46,6 +48,8 @@ import {
   findNearestPlacedMember,
   obAt,
   obPx,
+  orbitOrderAfterDrop,
+  orbitUnitIds,
   stepSpring,
 } from "./orbitEngine";
 import { buildClusterHeadline } from "./orbitSelectors";
@@ -693,9 +697,7 @@ function computeOrderSlotPreviewScreen(
   if (dragState.orderInsertIndex === null) {
     return null;
   }
-  const others = laid.units.filter(
-    (u) => !(u.id === dragState.unitId && dragState.fromClusterId === null),
-  );
+  const others = laid.units.filter((u) => u.id !== (dragState.spaceId ?? dragState.unitId));
   if (others.length === 0) {
     return activeFrame.c;
   }
@@ -780,11 +782,11 @@ function ClusterInlineRenameInput({
         type="text"
         className="ob-head-input"
         value={value}
-        maxLength={24}
+        maxLength={80}
         autoComplete="off"
         spellCheck={false}
         placeholder="Name"
-        aria-label="Name of the cluster"
+        aria-label="Group name"
         onChange={(event) => setValue(event.target.value)}
         onBlur={commit}
         onKeyDown={(event) => {
@@ -1331,6 +1333,7 @@ export function OrbitCanvas({
       pointerScreen,
       startScreen: grab.startScreen,
       layoutMode,
+      order: scopeOrder,
       places: scopePlaces,
       kept: keptRects,
       level,
@@ -1339,13 +1342,7 @@ export function OrbitCanvas({
       excludedSpaceId: grab.fromClusterId ? grab.spaceId : null,
     });
 
-    // Inside cluster zoom view, disable creating/joining sub-clusters
-    const nextDrag: OrbitDragState =
-      level === "cluster" && evaluated.joinTarget !== null
-        ? { ...evaluated, joinTarget: null }
-        : evaluated;
-
-    setDragState(nextDrag);
+    setDragState(evaluated);
   };
 
   const handleCarryEnd = (pointerId: number, cancelled: boolean) => {
@@ -1378,11 +1375,20 @@ export function OrbitCanvas({
 
     if (cancelled || !drag) return;
 
+    if (drag.blockedJoin) {
+      toastManager.add({
+        title:
+          drag.blockedJoin === "depth-limit"
+            ? `Groups can be nested up to ${groupDepthLimit} levels deep.`
+            : "Open the subgroup to reorder its Spaces.",
+      });
+      return;
+    }
+
     const k = metrics.k || 1;
 
     // 1. Space dropped onto another real space -> create a new cluster & start inline rename
     if (
-      level === "root" &&
       drag.joinTarget?.kind === "space" &&
       drag.spaceId &&
       drag.spaceId !== ORBIT_LOOSE_SPACE_ID
@@ -1412,7 +1418,6 @@ export function OrbitCanvas({
 
     // 2. Space dropped onto an existing cluster -> add to cluster (computed in landscape world y)
     if (
-      level === "root" &&
       drag.joinTarget?.kind === "cluster" &&
       drag.spaceId &&
       drag.spaceId !== ORBIT_LOOSE_SPACE_ID
@@ -1424,8 +1429,7 @@ export function OrbitCanvas({
       );
 
       const targetUnit = grab.baseLaid.units.find((u) => u.id === targetClusterId);
-      const targetCluster = world.clusters.find((c) => c.id === targetClusterId);
-      let insertIndex: number | undefined;
+      let beforeSpaceId: SpaceId | undefined;
       if (targetUnit && targetUnit.visibleMembers.length > 0) {
         const hitPlus =
           targetUnit.plusScreen !== undefined &&
@@ -1433,29 +1437,15 @@ export function OrbitCanvas({
             drag.joinTarget.slotScreen[0] - targetUnit.plusScreen[0],
             drag.joinTarget.slotScreen[1] - targetUnit.plusScreen[1],
           ) < 2;
-        if (hitPlus) {
-          insertIndex = undefined;
-        } else {
+        if (!hitPlus) {
           const slotWorld = obAt(drag.joinTarget.slotScreen, grab.baseLaid.frame, metrics);
-          const otherVisible = targetUnit.visibleMembers.filter((m) => m.spaceId !== drag.spaceId);
-          const visIdx = otherVisible.findIndex((m) => slotWorld.y < m.world.y);
-          if (visIdx >= 0) {
-            const beforeSpaceId = otherVisible[visIdx]!.spaceId;
-            if (targetCluster) {
-              const otherClusterSpaces = targetCluster.spaces.filter((pid) => pid !== drag.spaceId);
-              const clusterIdx = otherClusterSpaces.indexOf(beforeSpaceId as SpaceId);
-              insertIndex = clusterIdx >= 0 ? clusterIdx : visIdx;
-            } else {
-              insertIndex = visIdx;
-            }
-          } else {
-            insertIndex = targetCluster
-              ? targetCluster.spaces.filter((pid) => pid !== drag.spaceId).length
-              : otherVisible.length;
-          }
+          const before = targetUnit.visibleMembers.find(
+            (m) => m.spaceId !== drag.spaceId && slotWorld.y < m.world.y,
+          );
+          if (before && before.spaceId !== ORBIT_LOOSE_SPACE_ID) beforeSpaceId = before.spaceId;
         }
       }
-      addSpaceToCluster(targetClusterId, drag.spaceId as SpaceId, insertIndex, scope);
+      addSpaceToCluster(targetClusterId, drag.spaceId as SpaceId, beforeSpaceId);
       return;
     }
 
@@ -1481,38 +1471,13 @@ export function OrbitCanvas({
         drag.spaceId !== null &&
         drag.spaceId !== ORBIT_LOOSE_SPACE_ID;
 
-      const sourceCluster =
-        isTearingOut && drag.fromClusterId
-          ? (world.clusters.find((c) => c.id === drag.fromClusterId) ?? null)
-          : null;
-      const remainingAfterTear =
-        sourceCluster && drag.spaceId
-          ? sourceCluster.spaces.filter((id) => id !== drag.spaceId)
-          : [];
-
       if (isTearingOut && drag.fromClusterId && drag.spaceId) {
-        removeSpaceFromCluster(drag.fromClusterId, drag.spaceId as SpaceId);
+        removeSpaceFromCluster(drag.fromClusterId, drag.spaceId as SpaceId, scope);
       }
 
       if (drag.orderInsertIndex !== null) {
-        const draggedId = isTearingOut && drag.spaceId ? drag.spaceId : drag.unitId;
-        const orderedIds: Array<string> = [];
-        for (const u of grab.baseLaid.units) {
-          if (isTearingOut && u.id === drag.fromClusterId) {
-            // Keep still-living cluster ID in place, or replace dissolved 2-space cluster with its survivor
-            if (remainingAfterTear.length >= 2) {
-              orderedIds.push(u.id);
-            } else if (remainingAfterTear.length === 1 && remainingAfterTear[0]) {
-              orderedIds.push(remainingAfterTear[0]);
-            }
-            continue;
-          }
-          if (u.id === draggedId) continue;
-          orderedIds.push(u.id);
-        }
-        const clampedIdx = Math.max(0, Math.min(orderedIds.length, drag.orderInsertIndex));
-        orderedIds.splice(clampedIdx, 0, draggedId);
-        setOrder(scope, orderedIds);
+        const order = orbitUnitIds(world, level === "cluster" ? clusterId : null, scopeOrder);
+        setOrder(scope, orbitOrderAfterDrop(order, grab.baseLaid.units, drag));
       }
       return;
     }
@@ -1659,10 +1624,10 @@ export function OrbitCanvas({
         .filter((space): space is OrbitSpaceModel => space !== undefined)
     : [];
 
-  const totalClusterPages = Math.max(1, Math.ceil(clusterMembers.length / CLUSTER_PAGE_SIZE));
+  const totalClusterPages = Math.max(1, Math.ceil(laid.unitCount / CLUSTER_PAGE_SIZE));
   const safeClusterPage = Math.max(0, Math.min(clusterPage, totalClusterPages - 1));
   const pageStart = safeClusterPage * CLUSTER_PAGE_SIZE;
-  const pageEnd = Math.min(clusterMembers.length, pageStart + CLUSTER_PAGE_SIZE);
+  const pageEnd = Math.min(laid.unitCount, pageStart + CLUSTER_PAGE_SIZE);
 
   // Headline & quick-links for Root vs Cluster view
   const headlineText = activeCluster
@@ -2491,7 +2456,7 @@ export function OrbitCanvas({
 
         {/* 2. Solid cluster arcs broken cleanly around member discs (computed from sprung positions) */}
         <g data-orbit-arcs="">
-          {level === "root" && !laid.solo
+          {!laid.solo
             ? laid.units.map((unit) => {
                 if (unit.kind !== "cluster" || unit.visibleMembers.length === 0) {
                   return null;
@@ -2660,7 +2625,7 @@ export function OrbitCanvas({
       {/* Interactive Nodes Layer (.ob-nodes) */}
       <div className="ob-nodes">
         {/* Cluster Zoom Pagination (.ob-pgl) when a cluster exceeds one page */}
-        {level === "cluster" && clusterMembers.length > CLUSTER_PAGE_SIZE ? (
+        {level === "cluster" && totalClusterPages > 1 ? (
           <div
             className="ob-pgl"
             data-orbit-cluster-pager=""
@@ -2679,7 +2644,7 @@ export function OrbitCanvas({
               <ChevronUpIcon aria-hidden="true" />
             </button>
             <em>
-              {pageStart + 1} to {pageEnd} of {clusterMembers.length}
+              {pageStart + 1} to {pageEnd} of {laid.unitCount}
             </em>
             <button
               type="button"
@@ -2812,7 +2777,7 @@ export function OrbitCanvas({
                       isJoinClusterTarget && "is-join-target",
                     )}
                     data-orbit-cluster-head={unit.clusterId}
-                    aria-label={`Open cluster ${unit.label} (${unit.memberIds.length} spaces)`}
+                    aria-label={`Open cluster ${unit.label} (${unit.memberIds.length} ${unit.memberIds.length === 1 ? "space" : "spaces"})`}
                     style={{
                       left: `${sprungHead[0].toFixed(1)}px`,
                       top: `${sprungHead[1].toFixed(1)}px`,
@@ -2846,7 +2811,12 @@ export function OrbitCanvas({
                     }}
                   >
                     <i className="ob-head-knot" aria-hidden="true" />
-                    <span className="ob-head-name">{unit.label}</span>
+                    <span
+                      className="ob-head-name truncate"
+                      style={{ maxWidth: `calc(var(--u) * ${CLUSTER_LABEL_WIDTH})` }}
+                    >
+                      {unit.label}
+                    </span>
                     <em className="ob-head-count">{unit.memberIds.length}</em>
                   </button>
                 )

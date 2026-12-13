@@ -35,6 +35,7 @@ import {
   truncateActionLabel,
 } from "./orbitSelectors";
 import { ORBIT_LOOSE_SPACE_ID, type OrbitCheckModel, type OrbitCluster } from "./orbitTypes";
+import { sidebarOutlineKey } from "../stores/spaceGroups";
 
 const ENV_MASTER = "env_master" as EnvironmentId;
 const SPACE_A = "proj_alpha" as SpaceId;
@@ -396,10 +397,10 @@ describe("buildOrbitWorldModel", () => {
       t3Projects,
       clusters,
     );
-    expect(quietWorld.clusters).toEqual([clusters[0]]);
+    expect(quietWorld.clusters).toEqual([clusters[0], { ...clusters[1], spaces: [SPACE_QUIET] }]);
     expect(quietWorld.spaces).toHaveLength(3);
     expect(world.looseSpace).toBeNull();
-    expect(world.clusters.map((c) => c.id)).toEqual(["g-good"]);
+    expect(world.clusters.map((c) => c.id)).toEqual(["g-good", "g-dissolve"]);
 
     // The same rank, age and ID order as the global sidebar.
     expect(world.openActions.map((a) => a.id)).toEqual([
@@ -627,7 +628,9 @@ describe("orbitLayoutStore", () => {
       }),
     );
     const migrated = readPersistedOrbitLayout(orbitLayoutStorageKey(ENV_MASTER));
-    expect(migrated.clusters).toEqual([{ id: "g-user", name: "Idle", spaces: [SPACE_A, SPACE_B] }]);
+    expect(migrated.spaceOutline).toEqual([
+      { id: "group:g-user", name: "Idle", children: [SPACE_A, SPACE_B], collapsed: false },
+    ]);
     expect(migrated.orderByScope).toEqual({ root: ["g-user", SPACE_C] });
     expect(migrated.placesByScope).toEqual({
       root: { "g-user": position },
@@ -656,12 +659,10 @@ describe("orbitLayoutStore", () => {
       root: { home: position },
       "cluster:home": { [SPACE_A]: position },
     });
-    expect(layout.clusters).toEqual([{ id: "home", name: "Home", spaces: [SPACE_A, SPACE_B] }]);
-    expect(JSON.parse(storage.getItem(key)!)).toEqual({
-      orderByScope: layout.orderByScope,
-      placesByScope: layout.placesByScope,
-      clusters: layout.clusters,
-    });
+    expect(layout.spaceOutline).toEqual([
+      { id: "group:home", name: "Home", children: [SPACE_A, SPACE_B], collapsed: false },
+    ]);
+    expect(JSON.parse(storage.getItem(key)!)).toEqual(layout);
     expect(storage.getItem(other)).toBe(saved);
   });
 
@@ -683,6 +684,115 @@ describe("orbitLayoutStore", () => {
     expect(createOrbitLayoutStore("another").getState().layoutMode).toBe("needs");
   });
 
+  it("adopts an Orbit-only manual order at the root and inside each group", () => {
+    window.localStorage.setItem(
+      orbitLayoutStorageKey(ENV_MASTER),
+      JSON.stringify({
+        clusters: [{ id: "g-team", name: "Team", spaces: [SPACE_A, SPACE_B] }],
+        orderByScope: { root: [SPACE_QUIET, "g-team"], "cluster:g-team": [SPACE_B, SPACE_A] },
+      }),
+    );
+    const ids = new Set([SPACE_A, SPACE_B, SPACE_QUIET]);
+    const first = createOrbitLayoutStore(ENV_MASTER, ids);
+    first.getState().pruneClusters(ids);
+    expect(first.getState().spaceOutline).toEqual([
+      SPACE_QUIET,
+      { id: "group:g-team", name: "Team", children: [SPACE_B, SPACE_A], collapsed: false },
+    ]);
+    expect(createOrbitLayoutStore(ENV_MASTER, ids).getState().spaceOutline).toEqual(
+      first.getState().spaceOutline,
+    );
+  });
+
+  it("migrates only this Master's groups once and keeps shared ids, anchors and collapse", () => {
+    const storage = window.localStorage;
+    const key = orbitLayoutStorageKey(ENV_MASTER);
+    const scope = JSON.stringify([ENV_MASTER, null, "spaces"]);
+    const other = JSON.stringify(["other", null, "spaces"]);
+    const actions = JSON.stringify([ENV_MASTER, null, "actions"]);
+    const group = {
+      id: "group:sidebar",
+      name: "Team",
+      children: [SPACE_A, SPACE_B],
+      collapsed: true,
+    };
+    storage.setItem(
+      sidebarOutlineKey,
+      JSON.stringify({ [scope]: [group, SPACE_QUIET], [other]: [group], [actions]: ["action"] }),
+    );
+    storage.setItem(
+      key,
+      JSON.stringify({
+        clusters: [
+          { id: "g-user", name: "Old", spaces: [SPACE_B, SPACE_A], at: { x: 12, y: 14 }, t: 7 },
+          { id: "g-second", name: "Other", spaces: [SPACE_QUIET, SPACE_A] },
+        ],
+      }),
+    );
+    const first = createOrbitLayoutStore(ENV_MASTER);
+    expect(first.getState().spaceOutline).toEqual([
+      { ...group, id: "group:g-user" },
+      { id: "group:g-second", name: "Other", children: [SPACE_QUIET], collapsed: false },
+    ]);
+    expect(first.getState().clusters[0]).toMatchObject({
+      name: "Team",
+      id: "g-user",
+      at: { x: 12, y: 14 },
+    });
+    expect(JSON.parse(storage.getItem(sidebarOutlineKey)!)).toEqual({
+      [other]: [group],
+      [actions]: ["action"],
+    });
+    expect(JSON.parse(storage.getItem(key)!)).not.toHaveProperty("clusters");
+    first.getState().setSpaceOutline([]);
+    expect(createOrbitLayoutStore(ENV_MASTER).getState().spaceOutline).toEqual([]);
+  });
+
+  it("round trips subgroups and sibling order without changing a different Master or losing positions", () => {
+    const store = layoutStore.getState();
+    const ids = new Set([SPACE_A, SPACE_B, SPACE_QUIET]);
+    store.pruneClusters(ids);
+    store.setSpaceOutline([
+      { id: "group:work", name: "Work", collapsed: true, children: [SPACE_A, SPACE_B] },
+      SPACE_QUIET,
+    ]);
+    store.moveCluster("work", { x: 10, y: 15 });
+    const subgroup = store.createCluster([SPACE_A], { name: "Apps", scope: "cluster:work" })!;
+    expect(subgroup.parentId).toBe("work");
+    store.renameCluster(subgroup.id, "Release");
+    store.addSpaceToCluster(subgroup.id, SPACE_QUIET);
+    store.setOrder("cluster:work", [SPACE_B, subgroup.id]);
+    const next = createOrbitLayoutStore(ENV_MASTER, ids);
+    expect(next.getState().spaceOutline).toEqual([
+      {
+        id: "group:work",
+        name: "Work",
+        collapsed: true,
+        children: [
+          SPACE_B,
+          {
+            id: "group:" + subgroup.id,
+            name: "Release",
+            collapsed: false,
+            children: [SPACE_A, SPACE_QUIET],
+          },
+        ],
+      },
+    ]);
+    expect(next.getState().clusters[0]).toMatchObject({
+      id: "work",
+      spaces: [SPACE_B, SPACE_A, SPACE_QUIET],
+      at: { x: 10, y: 15 },
+    });
+    expect(createOrbitLayoutStore("other").getState().clusters).toEqual([]);
+    next.getState().removeSpaceFromCluster(subgroup.id, SPACE_A);
+    expect(next.getState().clusters[1]?.spaces).toEqual([SPACE_QUIET]);
+    next.getState().dissolveCluster(subgroup.id);
+    store.reload();
+    expect(layoutStore.getState().clusters).toHaveLength(1);
+    expect(layoutStore.getState().clusters[0]?.spaces).toEqual([SPACE_B, SPACE_QUIET, SPACE_A]);
+  });
+
   it("persists layoutMode, places, order, and cluster mutations to localStorage", () => {
     const store = layoutStore.getState();
 
@@ -702,7 +812,32 @@ describe("orbitLayoutStore", () => {
     expect(layoutStore.getState().orderByScope.root).toBeUndefined();
   });
 
-  it("creates, edits, forbids __loose__, and auto-dissolves clusters when < 2 remain", () => {
+  it("anchors Orbit drops to visible neighbors across archived Spaces and subgroups", () => {
+    const store = layoutStore.getState();
+    const ids = new Set([SPACE_ARCHIVED, SPACE_A, SPACE_B, SPACE_QUIET]);
+    store.pruneClusters(ids);
+    const group = store.createCluster([SPACE_ARCHIVED, SPACE_A, SPACE_B])!;
+    store.addSpaceToCluster(group.id, SPACE_QUIET, SPACE_B);
+    expect(layoutStore.getState().clusters[0]?.spaces).toEqual([
+      SPACE_ARCHIVED,
+      SPACE_A,
+      SPACE_QUIET,
+      SPACE_B,
+    ]);
+
+    const nested = store.createCluster([SPACE_B], { scope: "cluster:" + group.id })!;
+    store.addSpaceToCluster(group.id, SPACE_A, SPACE_B);
+    const saved = createOrbitLayoutStore(ENV_MASTER, ids).getState();
+    expect(saved.orderByScope["cluster:" + group.id]).toEqual([
+      SPACE_ARCHIVED,
+      SPACE_QUIET,
+      SPACE_A,
+      nested.id,
+    ]);
+    expect(saved.clusters[1]?.spaces).toEqual([SPACE_B]);
+  });
+
+  it("keeps single-member groups until the last Space leaves, excluding __loose__", () => {
     const store = layoutStore.getState();
 
     // Never allows __loose__ inside a cluster
@@ -723,7 +858,7 @@ describe("orbitLayoutStore", () => {
 
     // Adding third space & renaming & moving
     const SPACE_C = "proj_gamma" as SpaceId;
-    store.addSpaceToCluster(c1!.id, SPACE_C, 1);
+    store.addSpaceToCluster(c1!.id, SPACE_C, SPACE_B);
     expect(layoutStore.getState().clusters[0]!.spaces).toEqual([SPACE_A, SPACE_C, SPACE_B]);
 
     store.renameCluster(c1!.id, "Apps");
@@ -739,12 +874,15 @@ describe("orbitLayoutStore", () => {
     expect(layoutStore.getState().clusters[0]!.spaces).toEqual([SPACE_A, SPACE_B]);
     expect(layoutStore.getState().placesByScope.root?.[SPACE_C]?.x).toBe(48);
 
-    // Removing another leaves 1 -> cluster auto-dissolves & ALWAYS overwrites survivor's old pre-cluster place
-    store.setPlace("root", SPACE_A, { x: 11, y: 11, t: 50 }); // stale pre-cluster place
+    // The remaining Space keeps its named group, position and deep link.
+    store.setPlace("root", SPACE_A, { x: 11, y: 11, t: 50 });
     store.removeSpaceFromCluster(c1!.id, SPACE_B, "root", { x: 22, y: 18 });
+    expect(layoutStore.getState().clusters[0]?.spaces).toEqual([SPACE_A]);
+    expect(layoutStore.getState().placesByScope.root?.[c1!.id]?.x).toBe(-38);
+    store.removeSpaceFromCluster(c1!.id, SPACE_A);
     expect(layoutStore.getState().clusters).toHaveLength(0);
     expect(layoutStore.getState().placesByScope.root?.[c1!.id]).toBeUndefined();
-    expect(layoutStore.getState().placesByScope.root?.[SPACE_A]?.x).toBe(-38);
+    expect(layoutStore.getState().placesByScope.root?.[SPACE_A]?.x).toBe(11);
     expect(layoutStore.getState().placesByScope.root?.[SPACE_B]?.x).toBe(22);
 
     // Prune clusters safely preserves clusters when validSpaceIds is empty, and prunes when populated
@@ -753,6 +891,8 @@ describe("orbitLayoutStore", () => {
     store.pruneClusters([]);
     expect(layoutStore.getState().clusters).toHaveLength(1);
     store.pruneClusters([SPACE_A]);
+    expect(layoutStore.getState().clusters[0]?.spaces).toEqual([SPACE_A]);
+    store.pruneClusters([SPACE_C]);
     expect(layoutStore.getState().clusters).toHaveLength(0);
   });
 

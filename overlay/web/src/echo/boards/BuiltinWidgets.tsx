@@ -1,4 +1,5 @@
 import { useOrderedActions } from "../sidebar/useSidebarOutline";
+import { decisionHistoryLabel, resolvedOptionLabel } from "../actions/ActionView.logic";
 import { threadRouteState } from "../sidebar/threadRouteState";
 import { filterThreadsForSpace } from "../sidebar/scope";
 import { SpaceIcon } from "../components/SpaceIcon";
@@ -18,7 +19,7 @@ import {
 } from "@echo/client-runtime/state/spaces";
 import type { EchoClientState } from "@echo/client-runtime/sync";
 import {
-  DEFAULT_SPACE_BUDGETS,
+  BUILTIN_WIDGET_DEFS,
   ECHO_RPC_METHODS,
   type ActionId,
   type BuiltinWidgetSlug,
@@ -66,7 +67,7 @@ import {
   shortAge,
 } from "../components/EchoBrand";
 import { BoardActionContext, useOpenAction } from "../actions/useActionOrigin";
-import { isEditableOrModalActive, shouldIgnoreEchoKey } from "../echoKeys";
+import { isEditableOrModalActive, isInteractiveEnterTarget, shouldIgnoreEchoKey } from "../echoKeys";
 import {
   buildScratchRootsByEnvironment,
   isT3ProjectScratch,
@@ -94,6 +95,7 @@ import {
   useT3ServerConfigs,
   useT3ThreadShells,
 } from "../t3";
+import { UsageAndLimitsWidget } from "./UsageAndLimitsWidget";
 
 export interface BuiltinWidgetMeta {
   readonly title: string;
@@ -103,76 +105,72 @@ export interface BuiltinWidgetMeta {
   readonly bare?: boolean;
 }
 
-export const BUILTIN_WIDGET_META: Record<BuiltinWidgetSlug, BuiltinWidgetMeta> = {
+const builtinPresentation: Record<BuiltinWidgetSlug, Omit<BuiltinWidgetMeta, "defaultSize">> = {
   brief: {
     title: "Brief",
     description: "What waits, what landed, and where to start",
-    defaultSize: "xl",
     scopes: "both",
     bare: true,
   },
   by_space: {
     title: "By space",
     description: "Each space in one line: waiting actions, active threads, and lead goal",
-    defaultSize: "xl",
     scopes: "root",
   },
   goals: {
     title: "Goals",
     description: "Every goal, check progress, due dates, and continuous loops",
-    defaultSize: "xl",
     scopes: "space",
   },
   in_progress: {
     title: "In progress",
     description: "Live work threads running across your fleet",
-    defaultSize: "l",
     scopes: "both",
   },
   landed: {
     title: "Landed",
     description: "Completed pull requests merged by you or within your rules",
-    defaultSize: "l",
     scopes: "both",
   },
   handled_for_you: {
     title: "Recent decisions",
     description:
       "Actions decided by you or handled automatically by Echo, each auditable and undoable",
-    defaultSize: "l",
     scopes: "both",
   },
   pull_requests: {
     title: "Pull requests",
     description: "Tracked pull requests and PR-linked checks",
-    defaultSize: "l",
     scopes: "both",
   },
   builds: {
     title: "Builds & checks",
     description: "CI and command verifiers across your goals",
-    defaultSize: "l",
     scopes: "both",
   },
   usage_and_limits: {
     title: "Usage & limits",
-    description: "Fleet connectivity, wake budgets, and space capacity",
-    defaultSize: "l",
+    description: "AI provider limits, reset times, token usage, and estimated cost",
     scopes: "root",
   },
   where_it_works: {
     title: "Where it works",
     description: "Connected environments, roles, and linked repositories",
-    defaultSize: "s",
     scopes: "both",
   },
   rules: {
     title: "Space rules",
     description: "How far the orchestrator goes by itself in this space",
-    defaultSize: "s",
     scopes: "space",
   },
 };
+
+export const BUILTIN_WIDGET_META = Object.fromEntries(
+  BUILTIN_WIDGET_DEFS.map(({ slug, defaultSize }) => [
+    slug,
+    { ...builtinPresentation[slug], defaultSize },
+  ]),
+) as Record<BuiltinWidgetSlug, BuiltinWidgetMeta>;
 
 export const BUILTIN_WIDGET_TITLES: Record<BuiltinWidgetSlug, string> = {
   brief: BUILTIN_WIDGET_META.brief.title,
@@ -244,11 +242,12 @@ function useBoardNavigation(overrides?: {
       presentation: embeddedInOrbit ? "orbit" : "standard",
     });
 
-  const openSpace = (spaceId: SpaceId) => {
+  const openSpace = (spaceId: SpaceId, face: "orbit" | "board" = "orbit") => {
     if (embeddedInOrbit) {
       void navigate({
         to: "/echo/orbit/spaces/$spaceId",
         params: { spaceId },
+        search: { face: face === "board" ? "board" : undefined },
       });
     } else {
       void navigate({
@@ -557,7 +556,7 @@ export function RootGettingStartedCard({
         description: "Linked repository and prepared its board.",
         type: "success",
       });
-      openSpace(created.id);
+      openSpace(created.id, "board");
     } catch (err) {
       toastManager.add({
         title: "Could not import repository",
@@ -660,7 +659,7 @@ export function RootGettingStartedCard({
       <CreateSpaceDialog
         open={createSpaceOpen}
         onOpenChange={setCreateSpaceOpen}
-        {...(isEmbedded ? { onCreated: (created) => openSpace(created.id) } : {})}
+        {...(isEmbedded ? { onCreated: (created) => openSpace(created.id, "board") } : {})}
       />
     </>
   );
@@ -714,7 +713,7 @@ export function BuiltinWidgetContent({
       case "builds":
         return <BuildsWidget state={state} spaceId={spaceId} />;
       case "usage_and_limits":
-        return <UsageAndLimitsWidget state={state} spaceId={spaceId} />;
+        return <UsageAndLimitsWidget />;
       case "where_it_works":
         return <WhereItWorksWidget state={state} spaceId={spaceId} />;
       case "rules":
@@ -791,13 +790,7 @@ function BriefWidget({
       ) {
         return;
       }
-      if (
-        event.target instanceof HTMLButtonElement ||
-        event.target instanceof HTMLAnchorElement ||
-        (event.target instanceof Element && event.target.closest("button, a, [role='menuitem']"))
-      ) {
-        return;
-      }
+      if (isInteractiveEnterTarget(event.target)) return;
       event.preventDefault();
       openAction(firstAction.id);
     };
@@ -845,7 +838,7 @@ function BriefWidget({
         {optionsMenu}
       </header>
 
-      <h1 className="mt-3.5 max-w-[26ch] text-[26px] leading-[1.16] font-semibold tracking-[-0.024em] text-balance text-foreground sm:text-[32px]">
+      <h1 className="mt-3.5 max-w-[26ch] text-[26px] leading-[1.16] font-semibold tracking-[-0.024em] text-balance text-foreground @min-[460px]/tile:text-[32px]">
         {primaryLine}{" "}
         <span className="block text-muted-foreground tabular-nums">{secondaryLine}</span>
       </h1>
@@ -855,7 +848,7 @@ function BriefWidget({
           <>
             <Button onClick={() => openAction(firstAction.id)}>
               <span>{primaryActionLabel}</span>
-              <Kbd className="ml-1 hidden border-transparent bg-primary-foreground/15 text-primary-foreground sm:inline-flex">
+              <Kbd className="ml-1 hidden border-transparent bg-primary-foreground/15 text-primary-foreground @min-[460px]/tile:inline-flex">
                 Enter
               </Kbd>
             </Button>
@@ -889,7 +882,7 @@ function BriefWidget({
         <CreateSpaceDialog
           open={createSpaceOpen}
           onOpenChange={setCreateSpaceOpen}
-          {...(embeddedInOrbit ? { onCreated: (created) => openSpace(created.id) } : {})}
+          {...(embeddedInOrbit ? { onCreated: (created) => openSpace(created.id, "board") } : {})}
         />
       ) : (
         <CreateGoalDialog
@@ -928,7 +921,7 @@ function BySpaceWidget({ state }: { readonly state: EchoClientState }) {
         <CreateSpaceDialog
           open={createSpaceOpen}
           onOpenChange={setCreateSpaceOpen}
-          {...(embeddedInOrbit ? { onCreated: (created) => openSpace(created.id) } : {})}
+          {...(embeddedInOrbit ? { onCreated: (created) => openSpace(created.id, "board") } : {})}
         />
       </>
     );
@@ -1589,11 +1582,8 @@ function HandledForYouWidget({
             const undone = Boolean(act.undo?.undoneAt);
             const isEchoHandled = act.status === "resolved" && act.resolvedBy === "echo";
             const isDismissed = act.status === "dismissed" || act.status === "expired";
-            const pickedChoice = act.resolution?.optionId
-              ? (act.options.find((o) => o.id === act.resolution?.optionId)?.label ?? null)
-              : null;
             const rationale =
-              pickedChoice ??
+              resolvedOptionLabel(act) ??
               act.resolution?.note ??
               act.resolution?.rationale ??
               act.recommendation?.rationale ??
@@ -1626,13 +1616,7 @@ function HandledForYouWidget({
                   </p>
                   <div className="mt-0.5 flex items-center gap-1.5 text-xs text-muted-foreground">
                     <span className="shrink-0 font-medium text-foreground/70">
-                      {isEchoHandled
-                        ? "By Echo"
-                        : act.status === "expired"
-                          ? "Expired"
-                          : isDismissed
-                            ? "Dismissed"
-                            : "By you"}
+                      {decisionHistoryLabel(act)}
                     </span>
                     {rationale ? (
                       <>
@@ -1989,127 +1973,6 @@ function BuildsWidget({
   );
 }
 
-/* ── 9. Usage & limits (s compact horizontal 5px progress bars) ──────────── */
-
-function UsageBarRow({
-  label,
-  valueText,
-  percent,
-  tone = "default",
-}: {
-  readonly label: string;
-  readonly valueText: string;
-  readonly percent: number;
-  readonly tone?: "default" | "success" | "warning" | "error" | undefined;
-}) {
-  const clamped = Math.max(0, Math.min(100, Math.round(percent)));
-  const fillClass =
-    tone === "success"
-      ? "bg-success"
-      : tone === "warning"
-        ? "bg-warning"
-        : tone === "error"
-          ? "bg-destructive"
-          : "bg-foreground/75";
-
-  return (
-    <div className="space-y-1.5 py-2">
-      <div className="flex items-baseline justify-between gap-2 text-xs">
-        <span className="truncate text-muted-foreground">{label}</span>
-        <span className="shrink-0 font-medium text-foreground tabular-nums">{valueText}</span>
-      </div>
-      <div className="h-[5px] w-full overflow-hidden rounded-full bg-foreground/10">
-        <div
-          className={cn("h-full rounded-full transition-[width] duration-300 ease-out", fillClass)}
-          style={{ width: `${clamped}%` }}
-        />
-      </div>
-    </div>
-  );
-}
-
-function UsageAndLimitsWidget({
-  state,
-  spaceId,
-}: {
-  readonly state: EchoClientState;
-  readonly spaceId: SpaceId | null;
-}) {
-  const nowMs = useClockMs(60_000);
-  const envs = selectFleetEnvironments(state);
-  const connectedEnvs = envs.filter((e) => e.status === "connected").length;
-  const fleetPct = envs.length > 0 ? (connectedEnvs / envs.length) * 100 : 0;
-
-  const hourCutoff = nowMs - 60 * 60 * 1000;
-  const dayCutoff = nowMs - 24 * 60 * 60 * 1000;
-
-  let wakesLastHour = 0;
-  let wakesLastDay = 0;
-  for (const wake of state.wakes.values()) {
-    if (spaceId !== null && wake.spaceId !== spaceId) continue;
-    const ts = Date.parse(wake.createdAt);
-    if (Number.isNaN(ts)) continue;
-    if (ts >= dayCutoff) wakesLastDay += 1;
-    if (ts >= hourCutoff) wakesLastHour += 1;
-  }
-
-  const activeSpaces = selectActiveSpaces(state);
-  const policy = spaceId ? selectSpacePolicy(state, spaceId) : null;
-  let hourlyBudget = policy?.budgets.orchestratorRunsPerHour ?? 0;
-  let dailyBudget = policy?.budgets.orchestratorRunsPerDay ?? 0;
-  if (!policy) {
-    if (state.policies.size > 0) {
-      for (const p of state.policies.values()) {
-        hourlyBudget += p.budgets.orchestratorRunsPerHour;
-        dailyBudget += p.budgets.orchestratorRunsPerDay;
-      }
-    } else {
-      hourlyBudget = DEFAULT_SPACE_BUDGETS.orchestratorRunsPerHour;
-      dailyBudget = DEFAULT_SPACE_BUDGETS.orchestratorRunsPerDay;
-    }
-  }
-
-  const hourPct = hourlyBudget > 0 ? (wakesLastHour / hourlyBudget) * 100 : 0;
-  const dayPct = dailyBudget > 0 ? (wakesLastDay / dailyBudget) * 100 : 0;
-
-  return (
-    <div className="divide-y divide-border border-t border-border">
-      <UsageBarRow
-        label="Fleet connected"
-        valueText={`${connectedEnvs}/${envs.length}`}
-        percent={fleetPct}
-        tone={
-          envs.length === 0
-            ? "default"
-            : connectedEnvs === envs.length
-              ? "success"
-              : connectedEnvs === 0
-                ? "error"
-                : "warning"
-        }
-      />
-      <UsageBarRow
-        label="Hourly wakes"
-        valueText={`${wakesLastHour}/${hourlyBudget}`}
-        percent={hourPct}
-        tone={hourPct >= 95 ? "error" : hourPct >= 80 ? "warning" : "default"}
-      />
-      <UsageBarRow
-        label="Daily wakes"
-        valueText={`${wakesLastDay}/${dailyBudget}`}
-        percent={dayPct}
-        tone={dayPct >= 95 ? "error" : dayPct >= 80 ? "warning" : "default"}
-      />
-      {spaceId === null ? (
-        <div className="flex items-center justify-between gap-2 py-2 text-xs">
-          <span className="text-muted-foreground">Active spaces</span>
-          <span className="font-medium text-foreground tabular-nums">{activeSpaces.length}</span>
-        </div>
-      ) : null}
-    </div>
-  );
-}
-
 /* ── 10. Where it works (s compact environment & repo list) ──────────────── */
 
 function WhereItWorksWidget({
@@ -2232,9 +2095,9 @@ function RulesWidget({
     <div>
       <dl className="divide-y divide-border border-t border-border text-xs">
         <div className="flex min-h-[30px] items-center justify-between gap-2 py-1.5">
-          <dt className="text-muted-foreground">Small things</dt>
+          <dt className="text-muted-foreground">Routine worker tasks</dt>
           <dd className="font-medium text-foreground">
-            {policy.handleSmallThings ? "Handle small things itself" : "Asks you"}
+            {policy.handleSmallThings ? "Automatic" : "Ask first"}
           </dd>
         </div>
         <div className="flex min-h-[30px] items-center justify-between gap-2 py-1.5">
@@ -2263,6 +2126,7 @@ function RulesWidget({
           void navigate({
             to: "/settings/spaces",
             search: { spaceId: spaceId },
+            hash: "space-rules",
           })
         }
       >

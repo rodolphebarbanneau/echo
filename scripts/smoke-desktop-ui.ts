@@ -235,6 +235,14 @@ try {
   await details.getByRole("button", { name: "Unarchive", exact: true }).click();
   await archive.waitFor();
   await waitForIcon();
+  step = "set up the first Space board from Settings";
+  await details.getByRole("button", { name: "Set up board", exact: true }).click();
+  const setup = page.locator("[data-board-setup]");
+  await setup.getByRole("button", { name: "Start with blank canvas", exact: true }).waitFor();
+  await setup.getByRole("button", { name: "Create default board", exact: true }).click();
+  await page.locator("[data-board-grid]").waitFor();
+  await page.getByRole("button", { name: "Space settings for " + name, exact: true }).click();
+  await details.waitFor();
   step = "select a new default board";
   await details.getByLabel("New board name", { exact: true }).fill("Deployment");
   await details.getByRole("button", { name: "Create board", exact: true }).click();

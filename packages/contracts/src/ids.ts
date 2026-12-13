@@ -97,6 +97,7 @@ export const EchoCapability = Schema.Literals([
   "goals.core",
   "orchestration.core",
   "boards.core",
+  "boards.layout.rows",
   "widgets.custom",
   "fleet.enrol",
   "verifier.command",

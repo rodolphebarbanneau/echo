@@ -4,7 +4,7 @@ import { OrbitIcon } from "lucide-react";
 import type { ReactNode } from "react";
 import { EchoOfflineBanner } from "../EchoProvider";
 import { useShownWorkspacePathname } from "../routes/EchoRouteView";
-import { orbitPathForDashboardPath } from "../routes/echoRoutes";
+import { orbitDestination } from "../routes/echoRoutes";
 import {
   Button,
   Kbd,
@@ -76,8 +76,7 @@ export function WorkspaceTools({ space }: { readonly space?: Space | null | unde
             aria-label="Overview"
             className="shrink-0 [-webkit-app-region:no-drag]"
             onClick={() => {
-              const dest = orbitPathForDashboardPath(shownPathname);
-              void navigate({ href: dest });
+              void navigate(orbitDestination(shownPathname));
             }}
           />
         }

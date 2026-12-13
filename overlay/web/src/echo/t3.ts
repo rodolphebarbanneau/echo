@@ -52,6 +52,9 @@ export { default as ChatMarkdown } from "~/components/ChatMarkdown";
 export { ComposerBanner } from "~/components/chat/ComposerBanner";
 export { ComposerControl, ComposerControlIcon } from "~/components/chat/ComposerControl";
 export { ComposerSurface, composerMainSurfaceClassName } from "~/components/chat/ComposerSurface";
+export { forwardWheelToTimeline } from "~/components/chat/timelineMinimapWheel";
+export { isTimelineScrollTarget } from "~/components/chat/timelineScrollTarget";
+export { createPageScrollController, getTimelinePageScrollKey } from "~/components/chat/pageScrollController";
 export { CommandBlock } from "~/components/CommandBlock";
 export { ProviderModelPicker } from "~/components/chat/ProviderModelPicker";
 export { TraitsPicker } from "~/components/chat/TraitsPicker";
@@ -69,6 +72,9 @@ export { AppRouteModal, AppRouteModalClose } from "~/components/AppRouteModal";
 export { WorkspacePageHeader } from "~/components/WorkspacePageHeader";
 export { COLLAPSED_SIDEBAR_TITLEBAR_INSET_CLASS } from "~/workspaceTitlebar";
 export { PanelTabCloseButton } from "~/components/ui/panel-tab-close-button";
+export { RightPanelResizeHandle } from "~/components/preview/RightPanelResizeHandle";
+export { useResizeDrag } from "~/hooks/useResizeDrag";
+export { observeResize } from "~/lib/observeResize";
 export { WorkspacePageContainer } from "~/components/WorkspacePageContainer";
 export {
   WorkspaceBreadcrumb,
@@ -77,6 +83,19 @@ export {
   WorkspaceBreadcrumbText,
 } from "~/components/WorkspaceBreadcrumb";
 export { SidebarPointerSensor } from "~/components/Sidebar.pointer";
+export {
+  createSidebarCollisionDetection,
+  createSidebarSortingStrategy,
+  restrictCarriedRowsToScrollContent,
+} from "~/components/Sidebar.drag";
+export { createSidebarListMotion } from "~/components/Sidebar.motion";
+export { animateSidebarLayoutChanges, resolveSidebarDropTarget } from "~/components/Sidebar.logic";
+export {
+  SIDEBAR_GROUP_DRAG_OFFSET,
+  SIDEBAR_SORTABLE_DRAG_DISABLED,
+  SIDEBAR_SORTABLE_DRAG_ENABLED,
+} from "~/components/sidebar/SidebarThreadRow";
+export { buildGroupMenuItems } from "~/components/threadActionMenu.logic";
 export { SidebarChromeFooter } from "~/components/sidebar/SidebarChrome";
 export type { ResolvedKeybindingsConfig } from "@t3tools/contracts";
 export { shortcutLabelForCommand } from "~/keybindings";
@@ -252,8 +271,10 @@ export {
 export { QRCodeSvg } from "~/components/ui/qr-code";
 export { RefreshIcon } from "~/components/ui/refresh-icon";
 export { ScrollArea } from "~/components/ui/scroll-area";
+export { useMediaQuery } from "~/hooks/useMediaQuery";
 export {
   Select,
+  SelectButton,
   SelectGroup,
   SelectGroupLabel,
   SelectItem,
@@ -327,13 +348,20 @@ export {
   useAssistantMessageText,
   useProjects as useT3Projects,
   useQuietThreadShell,
+  useQuietThreadProjection,
+  useThreadUpdatedAt,
+  useThreadLastVisitedAt,
   useServerConfigs as useT3ServerConfigs,
   useThreadShell,
+  useThreadHistory,
+  useThreadError,
   useThreadShells as useT3ThreadShells,
+  useVisibleThreadShells,
   useThreadStatus,
   useThreadVisibleTurnItems,
   waitForThreadShell,
 } from "~/state/entities";
+export { presentThreadShellFromProjection } from "~/components/ChatView.logic";
 export { threadEnvironment } from "~/state/threads";
 export { useOrchestrationCommand } from "~/state/use-orchestration-command";
 export {
@@ -352,7 +380,7 @@ export {
   usePrimaryEnvironment,
   usePrimaryEnvironmentId,
 } from "~/state/environments";
-export { readPreparedConnection, usePreparedConnection } from "~/state/session";
+export { readPreparedConnection, useEnvironmentScopeDenied, usePreparedConnection } from "~/state/session";
 export { connectionAtomRuntime } from "~/connection/runtime";
 export { appAtomRegistry } from "~/rpc/atomRegistry";
 export { createRuntimeCommand, runAtomCommand } from "@t3tools/client-runtime/state/runtime";
@@ -362,7 +390,14 @@ export type {
   PreparedConnection,
   PreparedHttpAuthorization,
 } from "@t3tools/client-runtime/connection";
-export { EMPTY_SERVER_PROVIDERS } from "~/state/server";
+export { EMPTY_SERVER_PROVIDERS, serverEnvironment } from "~/state/server";
+export { useAtomValue } from "@effect/atom-react";
+export { environmentPresentations } from "~/state/presentation";
+export { useUsage } from "~/state/usage";
+export { readUsagePagePreferences } from "~/components/usage/usagePagePreferences";
+export { PROVIDER_PRESENTATION } from "~/components/usage/usageProviders";
+export { ProviderInstanceIcon } from "~/components/chat/ProviderInstanceIcon";
+export { providerClients } from "~/components/settings/providerDriverMeta";
 export { useAtomCommand } from "~/state/use-atom-command";
 export { environmentCatalog } from "~/connection/catalog";
 export { isDesktopLocalConnectionTarget } from "~/connection/desktopLocal";
@@ -411,3 +446,5 @@ export {
   TextFieldSpeechControls,
   type TextFieldSpeech,
 } from "~/speech/useTextFieldSpeech";
+export { filterSearchableThreads } from "@t3tools/client-runtime/state/thread-search";
+export { useThreadSearch } from "~/state/queries";

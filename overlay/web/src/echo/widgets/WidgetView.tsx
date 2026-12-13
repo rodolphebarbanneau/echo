@@ -58,7 +58,9 @@ import {
 import { useEffect, useEffectEvent, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import { useEcho } from "../EchoProvider";
 import { useStudioChrome } from "../settings/StudioChrome";
-import { WIDGET_SIZE_ORDER, WIDGET_SIZE_SHORT } from "../boards/BoardView.logic";
+import { BoardWidthSelect } from "../boards/BoardWidthSelect";
+import { placementWidth } from "../boards/boardLayout";
+import { WIDGET_SIZE_ORDER, WIDGET_SIZE_SHORT, indexBoardPlacements } from "../boards/BoardView.logic";
 import {
   BUILTIN_WIDGET_META,
   BUILTIN_WIDGET_TITLES,
@@ -468,15 +470,18 @@ function WidgetViewInner({ slug }: { readonly slug: WidgetSlug }) {
     }
   }
 
-  const placements = [...state.boardWidgets.values()].flatMap((bw) => {
+  const placementByBoardId = indexBoardPlacements(
+    [...state.boardWidgets.values()].filter((bw) => bw.widgetId === widget.id),
+    "boardId",
+  );
+  const placements = [...placementByBoardId.values()].flatMap((bw) => {
     const board = state.boards.get(bw.boardId);
-    if (bw.widgetId !== widget.id || !board) return [];
+    if (!board) return [];
     const space = board.spaceId
       ? (state.spaces.get(board.spaceId) ?? null)
       : null;
     return [{ bw, board, space }];
   });
-  const placementByBoardId = new Map(placements.map((p) => [p.board.id, p.bw]));
   const visiblePlacementCount = placements.filter((p) => !p.bw.hidden).length;
 
   const pendingBoard = widget.pendingBoardId
@@ -535,26 +540,6 @@ function WidgetViewInner({ slug }: { readonly slug: WidgetSlug }) {
     } catch (err) {
       toastManager.add({
         title: `Could not update ${label}`,
-        description: err instanceof Error ? err.message : String(err),
-        type: "error",
-      });
-    } finally {
-      setBoardBusyId(null);
-    }
-  };
-
-  const handleResizeBoardPlacement = async (board: Board, nextSize: WidgetSize) => {
-    const existing = placementByBoardId.get(board.id);
-    if (!existing || existing.size === nextSize) return;
-    setBoardBusyId(board.id);
-    try {
-      await mutate(ECHO_RPC_METHODS.boardsUpdateWidget, {
-        boardWidgetId: existing.id,
-        size: nextSize,
-      });
-    } catch (err) {
-      toastManager.add({
-        title: "Could not resize placement",
         description: err instanceof Error ? err.message : String(err),
         type: "error",
       });
@@ -692,7 +677,7 @@ function WidgetViewInner({ slug }: { readonly slug: WidgetSlug }) {
             >
               {compatibleBoards.length === 0 ? (
                 <p className="px-4 py-4 text-xs text-muted-foreground">
-                  No compatible boards yet. Create a space first to place this panel.
+                  No compatible boards yet. Set up a board in a Space to place this panel.
                 </p>
               ) : (
                 compatibleBoards.map(({ board, space }) => {
@@ -721,30 +706,11 @@ function WidgetViewInner({ slug }: { readonly slug: WidgetSlug }) {
                       <div className="flex shrink-0 items-center gap-1.5">
                         {isVisible && existing ? (
                           <>
-                            <Select
-                              value={existing.size}
+                            <BoardWidthSelect
+                              placement={existing}
                               disabled={rowBusy}
-                              onValueChange={(val) => {
-                                if (val === "s" || val === "l" || val === "xl") {
-                                  void handleResizeBoardPlacement(board, val);
-                                }
-                              }}
-                            >
-                              <SelectTrigger
-                                size="compact"
-                                className="w-24"
-                                aria-label={`Size on ${boardTargetLabel({ board, space })}`}
-                              >
-                                <SelectValue>{WIDGET_SIZE_SHORT[existing.size]}</SelectValue>
-                              </SelectTrigger>
-                              <SelectPopup>
-                                {WIDGET_SIZE_ORDER.map((sz) => (
-                                  <SelectItem key={sz} value={sz}>
-                                    {WIDGET_SIZE_SHORT[sz]}
-                                  </SelectItem>
-                                ))}
-                              </SelectPopup>
-                            </Select>
+                              label={`Widget width on ${boardTargetLabel({ board, space })}`}
+                            />
                             <Button
                               size="xs"
                               variant="ghost-muted"
@@ -1389,28 +1355,13 @@ function WidgetViewInner({ slug }: { readonly slug: WidgetSlug }) {
                                       {isVisible && existing ? (
                                         <div className="flex items-center justify-between gap-2 pl-5.5">
                                           <span className="text-2xs text-muted-foreground">
-                                            Size
+                                            Width
                                           </span>
-                                          <ToggleGroup
-                                            variant="segmented"
-                                            value={[existing.size]}
+                                          <BoardWidthSelect
+                                            placement={existing}
                                             disabled={rowBusy}
-                                            onValueChange={(vals) => {
-                                              const next = vals[0] as WidgetSize | undefined;
-                                              if (next) void handleResizeBoardPlacement(board, next);
-                                            }}
-                                          >
-                                            {WIDGET_SIZE_ORDER.map((sz) => (
-                                              <Toggle
-                                                key={sz}
-                                                value={sz}
-                                                variant="segmented"
-                                                size="segmented"
-                                              >
-                                                {WIDGET_SIZE_SHORT[sz]}
-                                              </Toggle>
-                                            ))}
-                                          </ToggleGroup>
+                                            label={`Widget width on ${boardTargetLabel({ board, space })}`}
+                                          />
                                         </div>
                                       ) : null}
                                     </li>
@@ -1813,7 +1764,7 @@ function WidgetViewInner({ slug }: { readonly slug: WidgetSlug }) {
                                 </Badge>
                               ) : null}
                               <Badge variant="secondary" size="sm">
-                                {WIDGET_SIZE_SHORT[bw.size]}
+                                {placementWidth(bw)} columns
                               </Badge>
                             </div>
                           </Button>

@@ -61,14 +61,14 @@ describe("sidebar outline", () => {
     expect(tree).toEqual(["a", "b", "c"]);
   });
 
-  it("moves whole subgroups, opens their destination and prunes empty ancestors", () => {
+  it("moves whole subgroups, preserves collapse and prunes empty ancestors", () => {
     const nested = group("inner", ["a", "b"], true);
     const tree = [group("old", [nested]), group("destination", ["c"], true)];
     const moved = moveEntry(tree, nested.id, "group:destination", "inside");
-    expect(moved).toEqual([group("destination", ["c", nested])]);
+    expect(moved).toEqual([group("destination", [nested, "c"], true)]);
     expect(locate(moved, "b")).toMatchObject({ depth: 2, siblings: ["a", "b"], index: 1 });
     expect(moveEntry(moved, "a", "c", "before")).toEqual([
-      group("destination", ["a", "c", group("inner", ["b"], true)]),
+      group("destination", [group("inner", ["b"], true), "a", "c"], true),
     ]);
     expect(moveEntry(["a", group("solo", ["b"]), "c"], "b", "group:solo", "after")).toEqual([
       "a",
@@ -152,7 +152,7 @@ describe("sidebar outline", () => {
       ["p1", "p2", "p3", "a", "b", "c"],
       new Set(["p1", "p2", "p3"]),
     );
-    expect(result).toEqual([pinned, "p3", "a", group("mixed", ["b", "c"])]);
-    expect(leafIds(result)).toEqual(["p2", "p1", "p3", "a", "b", "c"]);
+    expect(result).toEqual([pinned, group("mixed", ["p3", "b", "c"]), "a"]);
+    expect(leafIds(result)).toEqual(["p2", "p1", "p3", "b", "c", "a"]);
   });
 });

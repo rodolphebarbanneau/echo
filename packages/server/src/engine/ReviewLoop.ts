@@ -2,6 +2,7 @@ import { nowIso } from "../time.ts";
 import {
   MAX_ACTION_EVIDENCE_BYTES,
   scopedThreadIdentityKey,
+  workerThreadTitle,
   type Action,
   type SpaceId,
   type EnvironmentId,
@@ -12,6 +13,15 @@ import { enforceEvidenceByteCap } from "../evidence/EvidenceResolver.ts";
 import type { T3Gateway } from "../fleet/T3Gateway.ts";
 import type { OrchestrationStore } from "../persistence/OrchestrationStore.ts";
 import type { EffectExecutor } from "./EffectExecutor.ts";
+import { reviewWorkerTitle, shortWorkerName } from "./actionTitles.ts";
+
+interface ActiveReview {
+  readonly spaceId: SpaceId;
+  readonly workEnvironmentId: EnvironmentId;
+  readonly workThreadId: ThreadId;
+  readonly workTitle: string | null;
+  readonly round: number;
+}
 
 export interface ReviewLoopResult {
   readonly state: "skipped" | "launched_review" | "sent_findings" | "ready_for_human";
@@ -32,16 +42,7 @@ export class ReviewLoop {
   private readonly store: OrchestrationStore;
   private readonly gateway: T3Gateway;
   private readonly executor: EffectExecutor;
-  private readonly activeReviews = new Map<
-    string,
-    {
-      readonly spaceId: SpaceId;
-      readonly workEnvironmentId: EnvironmentId;
-      readonly workThreadId: ThreadId;
-      readonly workProjectId: ProjectId;
-      readonly round: number;
-    }
-  >();
+  private readonly activeReviews = new Map<string, ActiveReview>();
 
   constructor(store: OrchestrationStore, gateway: T3Gateway, executor: EffectExecutor) {
     this.store = store;
@@ -65,6 +66,7 @@ export class ReviewLoop {
   async onThreadSettled(input: {
     readonly environmentId: EnvironmentId;
     readonly threadId: ThreadId;
+    readonly threadTitle?: string;
     readonly projectId: ProjectId | null;
     readonly status: "completed" | "failed" | "cancelled";
   }): Promise<ReviewLoopResult> {
@@ -98,12 +100,14 @@ export class ReviewLoop {
       return { state: "skipped", round: managed.reviewRound };
     }
 
+    const workTitle = workerThreadTitle(input.threadTitle, input.threadId);
     const nextRound = managed.reviewRound + 1;
     if (nextRound > policy.reviewMaxRounds) {
       const action = await this.openHumanReviewAction(
         managed.spaceId,
         input.environmentId,
         input.threadId,
+        workTitle,
         managed.reviewRound,
         "Reached maximum automated review rounds.",
       );
@@ -127,6 +131,8 @@ export class ReviewLoop {
     };
     if (!currentWorker()) return { state: "skipped", round: managed.reviewRound };
 
+    const subject = workTitle ?? workerThreadTitle(diff.fromBranch, input.threadId);
+    const target = subject ? ` for “${shortWorkerName(subject)}”` : "";
     const launchRes = await this.executor.proposeAutomatedEffect({
       actor: "system:review_loop",
       spaceId: managed.spaceId,
@@ -136,7 +142,7 @@ export class ReviewLoop {
         environmentId: input.environmentId,
         projectId: input.projectId,
         purpose: "review",
-        title: `Review round ${nextRound} for ${input.threadId}`,
+        title: `Review round ${nextRound}${target}`,
         prompt: [
           `Review the changes produced by thread ${input.threadId} (round ${nextRound}/${policy.reviewMaxRounds}).`,
           `Inspect the diff for bugs, security issues, missing tests, or contract drift.`,
@@ -146,8 +152,8 @@ export class ReviewLoop {
         ].join("\n"),
         runtimeMode: "approval-required",
       },
-      askTitle: `Start review round ${nextRound}?`,
-      summary: `Automated review round ${nextRound} of ${policy.reviewMaxRounds} for ${input.threadId}.`,
+      askTitle: `Start review round ${nextRound}${target}?`,
+      summary: `Automated review round ${nextRound} of ${policy.reviewMaxRounds}.`,
     });
 
     if (launchRes.outcome === "executed" && launchRes.threadId) {
@@ -161,7 +167,7 @@ export class ReviewLoop {
         spaceId: managed.spaceId,
         workEnvironmentId: input.environmentId,
         workThreadId: input.threadId,
-        workProjectId: input.projectId,
+        workTitle,
         round: nextRound,
       });
       return {
@@ -175,13 +181,7 @@ export class ReviewLoop {
   }
 
   private async handleReviewCompleted(
-    meta: {
-      readonly spaceId: SpaceId;
-      readonly workEnvironmentId: EnvironmentId;
-      readonly workThreadId: ThreadId;
-      readonly workProjectId: ProjectId;
-      readonly round: number;
-    },
+    meta: ActiveReview,
     reviewEnvironmentId: EnvironmentId,
     reviewThreadId: ThreadId,
   ): Promise<ReviewLoopResult> {
@@ -207,6 +207,7 @@ export class ReviewLoop {
           message: `Automated review round ${meta.round} found issues to fix:\n\n${reply}\n\nPlease address these findings and verify tests pass.`,
         },
         askTitle: `Send review round ${meta.round} findings to worker?`,
+        handledTitle: `Sent round ${meta.round} review findings to the worker`,
         summary: `Review round ${meta.round} reported issues to fix before landing.`,
       });
       if (followUp.outcome === "executed") {
@@ -223,6 +224,7 @@ export class ReviewLoop {
       meta.spaceId,
       meta.workEnvironmentId,
       meta.workThreadId,
+      meta.workTitle,
       meta.round,
       summary,
     );
@@ -233,6 +235,7 @@ export class ReviewLoop {
     spaceId: SpaceId,
     environmentId: EnvironmentId,
     threadId: ThreadId,
+    workTitle: string | null,
     roundCount: number,
     summary: string,
   ): Promise<Action> {
@@ -260,7 +263,7 @@ export class ReviewLoop {
       MAX_ACTION_EVIDENCE_BYTES,
     );
 
-    const branchLabel = diff.fromBranch.trim() || threadId;
+    const branchLabel = workerThreadTitle(diff.fromBranch, threadId);
     if (this.store.resolveThreadSpace(environmentId, threadId) !== spaceId) {
       throw new Error("The worker moved while its review was loading.");
     }
@@ -275,7 +278,7 @@ export class ReviewLoop {
       dedupeKey: `review:${scopedThreadIdentityKey(environmentId, threadId)}:r${roundCount}`,
       kind: "review",
       rank: 20,
-      ask: `Review changes from ${branchLabel} (${roundCount} automated review round${roundCount === 1 ? "" : "s"})`,
+      ask: branchLabel ? `Review changes from ${branchLabel}` : reviewWorkerTitle(workTitle),
       summary,
       options: [
         { id: "approve_review", label: "Looks good, mark reviewed", recommended: true },

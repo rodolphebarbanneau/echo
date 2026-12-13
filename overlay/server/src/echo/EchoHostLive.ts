@@ -57,6 +57,7 @@ import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts
 import * as ProjectService from "../project/ProjectService.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as PullRequestService from "../pullRequest/PullRequestService.ts";
+import { readOrchestratorHistory } from "./orchestratorHistory.ts";
 
 function mapShellStatus(status: string | undefined | null): GatewayThreadShell["status"] {
   switch (status) {
@@ -1111,6 +1112,19 @@ export const makeEchoHostLive = Effect.gen(function* () {
           return { detail: `Merged PR #${effect.pullRequestNumber} via ${effect.method}` };
         }
       }
+    },
+
+    listMasterOrchestratorHistory: async ({ workspacePath, currentThreadId, cursor }) => {
+      // New Spaces may not have a workspace yet. A history read must never bootstrap one.
+      const empty = { conversations: [], nextCursor: null };
+      if (!(await runPromise(fileSystem.exists(workspacePath)))) return empty;
+      const found = await runPromise(projectService.getByWorkspaceRoot(workspacePath));
+      if (Option.isNone(found)) return empty;
+      const project = found.value;
+      if (project.deletedAt !== null || path.relative(project.workspaceRoot, workspacePath) !== "") {
+        return empty;
+      }
+      return runPromise(readOrchestratorHistory(projections, project.id, currentThreadId, cursor));
     },
 
     ensureMasterOrchestratorThread: async (input) => {

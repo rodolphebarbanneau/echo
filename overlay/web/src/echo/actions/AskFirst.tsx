@@ -340,14 +340,12 @@ export function AskFirst({
   highlighted = false,
   canAttach = true,
   readOnly = false,
-  scrollMarginBottom,
   sectionRef,
 }: {
   readonly sideChat: ActionSideChatController;
   readonly highlighted?: boolean | undefined;
   readonly canAttach?: boolean | undefined;
   readonly readOnly?: boolean | undefined;
-  readonly scrollMarginBottom?: number | undefined;
   readonly sectionRef?: Ref<HTMLElement | null> | undefined;
 }) {
   const bottomRef = useRef<HTMLDivElement>(null);
@@ -367,16 +365,11 @@ export function AskFirst({
     return null;
   }
 
-  const scrollMarginStyle = scrollMarginBottom
-    ? { scrollMarginBottom: `${scrollMarginBottom}px` }
-    : undefined;
-
   return (
     <section
       ref={sectionRef}
       data-action-side-chat=""
       aria-label={readOnly ? "Questions asked before deciding" : "Before you answer"}
-      style={scrollMarginStyle}
       className="mt-8"
     >
       <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5">
@@ -493,7 +486,7 @@ export function AskFirst({
         </div>
       ) : null}
 
-      <div ref={bottomRef} style={scrollMarginStyle} />
+      <div ref={bottomRef} />
     </section>
   );
 }

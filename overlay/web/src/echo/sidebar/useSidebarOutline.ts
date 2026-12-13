@@ -1,10 +1,11 @@
 import type { Action, Goal, Space, SpaceId } from "@echo/contracts";
 import { useSyncExternalStore } from "react";
 import { useEcho } from "../EchoProvider";
+import { useOrbitLayoutStore } from "../stores/useOrbitLayoutStore";
+import { isSpaceScope, sidebarOutlineKey as key } from "../stores/spaceGroups";
 import { decodeOutline, leafIds, reconcileOutline, type Outline } from "./outline";
 
 export type OutlineSection = "actions" | "spaces" | "goals" | "paused";
-const key = "echo.sidebar.outlines.v1";
 const empty: Outline = [];
 const listeners = new Set<() => void>();
 
@@ -14,6 +15,7 @@ function read() {
     const data: unknown = JSON.parse(window.localStorage.getItem(key) ?? "{}");
     if (data && typeof data === "object") {
       for (const [scope, value] of Object.entries(data)) {
+        if (isSpaceScope(scope)) continue;
         const tree = decodeOutline(value);
         if (tree.length) values.set(scope, tree);
       }
@@ -42,8 +44,14 @@ function subscribe(notify: () => void) {
 
 function persist() {
   try {
-    if (outlines.size)
-      window.localStorage.setItem(key, JSON.stringify(Object.fromEntries(outlines)));
+    // A Master not opened yet can still have an unmigrated Space outline.
+    const stored = JSON.parse(window.localStorage.getItem(key) ?? "{}") as Record<string, unknown>;
+    const pending = Object.entries(stored).filter(([scope]) => isSpaceScope(scope));
+    if (outlines.size || pending.length)
+      window.localStorage.setItem(
+        key,
+        JSON.stringify(Object.fromEntries([...pending, ...outlines])),
+      );
     else window.localStorage.removeItem(key);
   } catch {
     // The in-memory version remains authoritative for this window.
@@ -51,21 +59,36 @@ function persist() {
   for (const notify of listeners) notify();
 }
 
-export function resetSidebarOutlines() {
-  outlines.clear();
-  persist();
-}
-
-export function useHasSidebarOutlines() {
-  return useSyncExternalStore(subscribe, () => outlines.size > 0);
+export function useSidebarOutlineReset() {
+  const { activeMasterEnvironmentId } = useEcho();
+  const prefix = JSON.stringify([activeMasterEnvironmentId]).slice(0, -1) + ",";
+  const hasLocal = useSyncExternalStore(subscribe, () =>
+    [...outlines.keys()].some((scope) => scope.startsWith(prefix)),
+  );
+  const { saved, save } = useSidebarOutline(null, "spaces");
+  return {
+    hasOutlines: hasLocal || saved.length > 0,
+    resetSidebarOutlines() {
+      if (saved.length) save([]);
+      for (const scope of outlines.keys()) if (scope.startsWith(prefix)) outlines.delete(scope);
+      persist();
+    },
+  };
 }
 
 export function useSidebarOutline(spaceId: SpaceId | null, section: OutlineSection) {
   const { activeMasterEnvironmentId } = useEcho();
   const scope = JSON.stringify([activeMasterEnvironmentId, spaceId, section]);
-  const saved = useSyncExternalStore(subscribe, () => outlines.get(scope) ?? empty);
+  const local = useSyncExternalStore(subscribe, () => outlines.get(scope) ?? empty);
+  const spaces = useOrbitLayoutStore((layout) =>
+    section === "spaces" ? layout.spaceOutline : empty,
+  );
+  const setSpaceOutline = useOrbitLayoutStore((layout) => layout.setSpaceOutline);
+  const saved = section === "spaces" ? spaces : local;
   function save(next: Outline) {
-    if (!activeMasterEnvironmentId || (outlines.get(scope) ?? empty) !== saved) return;
+    if (!activeMasterEnvironmentId) return;
+    if (section === "spaces") return setSpaceOutline(next, saved);
+    if ((outlines.get(scope) ?? empty) !== saved) return;
     if (next.length) outlines.set(scope, next);
     else outlines.delete(scope);
     persist();

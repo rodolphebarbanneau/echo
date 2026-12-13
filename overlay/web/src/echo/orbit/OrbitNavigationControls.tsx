@@ -59,7 +59,7 @@ function HistoryButtons({
       label: gt`Forward`,
       icon: ArrowRightIcon,
       shortcut: mac ? "⌘]" : "Alt+→",
-      disabled: Boolean(onCloseChat) || !canGoForward,
+      disabled: !canGoForward,
       action: () => navigateHistory("forward"),
     },
   ];
@@ -69,6 +69,7 @@ function HistoryButtons({
       className={cn(
         "ms-2 inline-flex shrink-0 items-center gap-0.5",
         !onUtilityBack && !onCloseChat && "max-md:hidden",
+        onCloseChat && "max-[400px]:hidden",
       )}
     >
       {controls.map(({ label, icon: Icon, shortcut, disabled, action }) => (

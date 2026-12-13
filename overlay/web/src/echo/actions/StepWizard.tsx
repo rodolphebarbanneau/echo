@@ -247,7 +247,7 @@ export function StepWizard({
           <h3
             ref={wizard.questionRef}
             id={wizard.questionId}
-            className="scroll-mt-12 scroll-mb-40 font-semibold tracking-[-0.018em] text-balance text-foreground"
+            className="scroll-mt-12 font-semibold tracking-[-0.018em] text-balance text-foreground"
             style={{
               fontSize: "clamp(1.02rem, calc(var(--u, 10px) * 2.2), 1.45rem)",
               lineHeight: 1.2,
@@ -589,7 +589,7 @@ export function StepWizard({
           <h3
             ref={wizard.questionRef}
             id={wizard.questionId}
-            className="scroll-mt-12 scroll-mb-40 text-base leading-snug font-semibold tracking-[-0.012em] text-balance text-foreground"
+            className="scroll-mt-12 text-base leading-snug font-semibold tracking-[-0.012em] text-balance text-foreground"
           >
             {current.question}
           </h3>

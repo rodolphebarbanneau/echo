@@ -16,8 +16,11 @@ import {
   canBeginAction,
   actionKindBadgeVariant,
   actionKindLabel,
+  actionDetailSummary,
   actionKindPillClass,
   buildSnoozePresets,
+  decisionHistoryLabel,
+  formatActionResolution,
   formatResolvedAnswers,
   formatSnoozedUntilLabel,
   getAdjacentActionId,
@@ -364,10 +367,10 @@ describe("ActionView.logic", () => {
 
   describe("action kind labels, badge variants, and pill classes", () => {
     it("returns consistent labels, variants, and semantic token pill classes for every kind", () => {
-      expect(actionKindLabel("approval")).toBe("Approval");
-      expect(actionKindLabel("input")).toBe("Needs input");
-      expect(actionKindLabel("review")).toBe("Review");
-      expect(actionKindLabel("failed")).toBe("Failed");
+      expect(actionKindLabel(makeAction("a1", { kind: "approval" }))).toBe("Approval");
+      expect(actionKindLabel(makeAction("a2", { kind: "input" }))).toBe("Needs input");
+      expect(actionKindLabel(makeAction("a3", { kind: "review" }))).toBe("Review");
+      expect(actionKindLabel(makeAction("a4", { kind: "failed" }))).toBe("Failed");
 
       expect(actionKindBadgeVariant("approval")).toBe("warning");
       expect(actionKindBadgeVariant("input")).toBe("info");
@@ -378,6 +381,69 @@ describe("ActionView.logic", () => {
       expect(actionKindPillClass("input")).toContain("text-info-foreground");
       expect(actionKindPillClass("review")).toContain("text-success-foreground");
       expect(actionKindPillClass("failed")).toContain("text-error-foreground");
+    });
+  });
+
+  describe("Action details", () => {
+    it("does not attribute external resolutions to the user", () => {
+      const action = makeAction("external", {
+        kind: "input",
+        status: "resolved",
+        resolvedBy: "external",
+      });
+      expect(actionKindLabel(action)).toBe("Input");
+      expect(decisionHistoryLabel(action)).toBe("Resolved");
+      expect(decisionHistoryLabel({ ...action, resolvedBy: "user" })).toBe("By you");
+      expect(decisionHistoryLabel({ ...action, resolvedBy: "echo" })).toBe("By Echo");
+    });
+
+    it("shows a sent follow-up once, without implying it still needs input", () => {
+      const message = "Update the release notes.";
+      const action = makeAction("followup", {
+        kind: "input",
+        status: "resolved",
+        resolvedBy: "echo",
+        effect: {
+          kind: "send_message",
+          environmentId: "env" as EnvironmentId,
+          threadId: "thread:project:one:two" as ThreadId,
+          message,
+        },
+        summary: message,
+        resolution: { note: message, rationale: "The public API changed." },
+      });
+      expect(actionKindLabel(action)).toBe("Follow-up");
+      const excerpt = { ...action, summary: "Update the rele" };
+      expect(actionDetailSummary(excerpt)).toBe(message);
+      expect(actionDetailSummary({ ...excerpt, summary: "Review findings" })).toBe("Review findings");
+      const gate = "\n\nPolicy gate: Ask first";
+      expect(actionDetailSummary({ ...excerpt, summary: excerpt.summary + gate })).toBe(message + gate);
+      expect(formatActionResolution(action)).toEqual({
+        headline: "Follow-up sent",
+        rationale: "The public API changed.",
+        answers: [],
+      });
+      const reopened = { ...action, status: "open" as const };
+      expect(actionKindLabel(reopened)).toBe("Needs input");
+      expect(formatActionResolution(reopened).headline).toBeNull();
+    });
+
+    it("keeps distinct notes and never shows an option ID when the choice is missing", () => {
+      const action = makeAction("choice", {
+        status: "resolved",
+        resolvedBy: "user",
+        resolution: { optionId: "removed", note: "Wait for QA." },
+      });
+      expect(formatActionResolution(action).headline).toBe("Wait for QA.");
+      expect(
+        formatActionResolution({ ...action, resolution: { optionId: "removed" } }).headline,
+      ).toBe("Answered");
+      expect(
+        formatActionResolution({
+          ...action,
+          options: [{ id: "removed", label: "Wait" }],
+        }).headline,
+      ).toBe("Wait");
     });
   });
 

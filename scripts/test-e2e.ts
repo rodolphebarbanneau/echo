@@ -293,10 +293,10 @@ async function verifyComposerDock(page: CdpPage, name: string, board = false) {
     if (!dock || !scroll) return false;
     const bounds = dock.getBoundingClientRect();
     const view = scroll.getBoundingClientRect();
-    const style = getComputedStyle(dock);
+    const pane = scroll.querySelector('[data-slot="scroll-area-viewport"]');
     return near(bounds.bottom, view.bottom) && near(bounds.left, view.left) &&
-      near(bounds.right, view.right) && near(box.top - bounds.top, parseFloat(style.paddingTop)) &&
-      parseFloat(style.paddingTop) > 0 && style.backgroundImage.includes("linear-gradient");
+      near(bounds.right, view.right) && getComputedStyle(dock).backgroundImage === "none" &&
+      pane && parseFloat(getComputedStyle(pane).scrollPaddingBottom) >= bounds.height - 1;
   })()`, 4000);
   assert(ready, name + " lost native bottom spacing or full-width Board coverage");
 }
@@ -309,26 +309,34 @@ async function verifyActionFooter(page: CdpPage, name: string) {
     if (!view || !footer || !strip) return false;
     const viewport = view.getBoundingClientRect();
     const dock = footer.getBoundingClientRect();
-    return viewport.height > 0 && Math.abs(viewport.bottom - dock.top) <= 1 &&
+    const article = view.querySelector('article')?.getBoundingClientRect();
+    const shell = footer.querySelector('[data-slot="composer-shell"]')?.getBoundingClientRect();
+    return viewport.height > 0 && Math.abs(viewport.bottom - dock.bottom) <= 1 &&
       Math.abs(innerHeight - dock.bottom) <= 1 &&
       Math.abs(parseFloat(getComputedStyle(strip).paddingBottom) - (${nativeComposerInset})) <= 1 &&
-      getComputedStyle(view).maskImage.includes("linear-gradient") &&
+      parseFloat(getComputedStyle(view).scrollPaddingBottom) >= dock.height - 1 &&
+      article && shell && Math.abs(article.left - shell.left) < 1 && Math.abs(article.right - shell.right) < 1 &&
       strip.scrollWidth <= strip.clientWidth + 1;
   })()`, 4000);
-  assert(ready, name + " should fade into the Action footer without overlap, gaps or clipping");
+  assert(ready, name + " should scroll behind the aligned Action composer with room for its controls");
 }
 
 async function sampleComposerTransition(page: CdpPage, variant: "board" | "orbit"): Promise<void> {
   await verifyComposerDock(page, variant + " resting", variant === "board");
-  const frames = await page.eval<Array<{ opaque: boolean; height: number; bottom: number; width: number }>>(`(async () => {
+  const frames = await page.eval<Array<{ glass: boolean; height: number; bottom: number; width: number }>>(`(async () => {
     const host = document.querySelector('[data-echo-floating-composer]');
     const toggle = host?.querySelector('[aria-label="Orchestrator conversation"]');
     if (!host || !toggle || toggle.getAttribute('aria-pressed') !== 'false') throw Error('Collapsed toggle absent');
     const sample = () => {
       const box = host.getBoundingClientRect();
-      const color = getComputedStyle(host).backgroundColor;
-      const opaque = host.isConnected && color !== 'transparent' && !color.startsWith('rgba(') && !color.includes('/');
-      return { opaque, bottom: box.bottom, height: box.height, width: box.width };
+      const shell = host.querySelector('[data-slot="composer-shell"]');
+      const panel = host.querySelector('[data-slot="composer-host"]');
+      const editor = host.querySelector('[data-chat-composer-main-surface]');
+      const glass = host.isConnected && getComputedStyle(host).backgroundImage === "none" &&
+        [shell && getComputedStyle(shell, "::before"), panel && getComputedStyle(panel, "::before"),
+          editor && getComputedStyle(editor)].some(style =>
+            style && style.display !== "none" && style.backdropFilter.includes("blur("));
+      return { glass, bottom: box.bottom, height: box.height, width: box.width };
     };
     const frames = [sample()];
     host.querySelector('[data-echo-floating-composer-trigger]').click();
@@ -342,7 +350,7 @@ async function sampleComposerTransition(page: CdpPage, variant: "board" | "orbit
   const initial = frames[0];
   const final = frames.at(-1);
   assert(initial && final && final.height > initial.height && final.width >= initial.width &&
-    frames.every((frame) => frame.opaque && frame.height > 0 && Math.abs(frame.bottom - initial.bottom) < 2),
+    frames.every((frame) => frame.glass && frame.height > 0 && Math.abs(frame.bottom - initial.bottom) < 2),
     `${variant} composer lost its surface, anchor or dimensions: ${JSON.stringify(frames)}`);
   await verifyComposerDock(page, variant + " expanded", variant === "board");
 }
@@ -373,8 +381,8 @@ async function exerciseConversationToggle(page: CdpPage, variant: "board" | "orb
   if (variant === "orbit") {
     assert(await page.waitFor(`(() => {
       const current = document.querySelector('[data-orbit-topbar] [aria-current="page"]');
-      return current?.textContent.trim() === 'Orchestrator' && !current.querySelector('svg');
-    })()`), "Orbit should show a text-only Orchestrator thread title");
+      return current?.textContent.trim() === 'Orchestrator' && Boolean(current.querySelector('[data-echo-orchestrator-switcher] .lucide-chevron-down'));
+    })()`), "Orbit should use the shared Orchestrator title switcher");
   }
   await page.shot("e2e-" + variant + "-toggle-open");
   await page.eval(`document.querySelector('${stage} ${selector}[aria-pressed="true"]').click()`);
@@ -432,7 +440,11 @@ async function measureBoardTabs(page: CdpPage, selector: string) {
     const issues = [];
     const near = (a, b) => Math.abs(a - b) <= 0.6;
     const gap = parseFloat(getComputedStyle(row).columnGap);
-    if (!near(gap, 6)) issues.push("unexpected tab gap " + gap);
+    const tools = row.hasAttribute("data-orbit-faces")
+      ? document.querySelector(".ob-top-right")
+      : document.querySelector("[data-echo-overview-trigger]")?.parentElement;
+    if (!tools || !near(gap, parseFloat(getComputedStyle(tools).columnGap)))
+      issues.push("tab gap differs from header controls " + gap);
     buttons.forEach((button, index) => {
       const box = button.getBoundingClientRect();
       const label = button.getAttribute("aria-label") ?? button.textContent;
@@ -490,7 +502,8 @@ async function verifyOrbitPath(page: CdpPage, context: string): Promise<void> {
         if (css.paddingLeft !== '6px' || css.paddingRight !== '6px' || !near(edge, r.left) ||
             (target.matches('button') && !near(r.height, 28)))
           errors.push(name + ' target: ' + css.padding + ' at ' + (r.left - edge) + 'px gap, height ' + r.height);
-        for (const label of target.querySelectorAll('.ob-crumb-label, h1, input')) {
+        for (const label of target.querySelectorAll('.ob-crumb-label, h1, input:not([aria-hidden="true"]), [data-echo-title-switcher] [data-slot="workspace-breadcrumb-text"]')) {
+          if (!visible(label)) continue;
           const box = rect(label);
           if (!box.width || box.left < r.left + 5.4 || box.right > r.right - 5.4)
             errors.push(name + ' label clipped or missing inset');
@@ -500,7 +513,7 @@ async function verifyOrbitPath(page: CdpPage, context: string): Promise<void> {
     }
     const header = nav.closest('header');
     const history = row.querySelector('[data-orbit-history]');
-    if (!history || (!visible(history) && (row !== nav || innerWidth >= 768 || history.querySelector('[data-orbit-chat-back]'))))
+    if (!history || (!visible(history) && (row !== nav || innerWidth >= 768 || (innerWidth >= 400 && history.querySelector('[data-orbit-chat-back]')))))
       errors.push('missing history');
     for (const control of header.querySelectorAll('input, button')) {
       if (!nav.contains(control) && rect(control).width && (rect(control).left < bounds.right || rect(control).right > innerWidth))
@@ -1208,15 +1221,16 @@ async function main(): Promise<void> {
         orchModeHidden: modeBlocks.every((el) => getComputedStyle(el).display === 'none'),
         orchScopeAll: view?.getAttribute('data-echo-orch-scope') === 'all',
         hasBackBoardBtn: headerButtons.some((b) => (b.textContent ?? '').trim() === 'Board'),
-        hasThreadPath: current?.textContent.trim() === 'Orchestrator' && !current.querySelector('svg') &&
-          root?.getAttribute('aria-label') === 'Switch Orchestrator' && !root.textContent.trim() &&
-          Boolean(root.querySelector('svg.lucide-folder-root') && root.querySelector('svg.lucide-chevron-down')),
+        hasThreadPath: current?.textContent.trim() === 'Orchestrator' &&
+          Boolean(current.querySelector('[aria-label="Switch Orchestrator"] .lucide-chevron-down')) &&
+          root?.getAttribute('aria-label') === 'Root' && !root.textContent.trim() &&
+          Boolean(root.querySelector('svg.lucide-folder-root') && !root.querySelector('svg.lucide-chevron-down')),
       };
     })()`);
     assert(orchViewCheck.orchModeHidden, "Full-stage Orchestrator composer still exposes the T3 Permissions mode switcher!");
     assert(orchViewCheck.orchScopeAll, "Full-stage Root Orchestrator missing data-echo-orch-scope='all'");
     assert(!orchViewCheck.hasBackBoardBtn, "OrchestratorView still renders an unwanted '← Board' header button");
-    assert(orchViewCheck.hasThreadPath, "Expected an icon-only Root button and a plain Orchestrator thread title");
+    assert(orchViewCheck.hasThreadPath, "Expected an icon-only Root button and a switchable Orchestrator title");
 
     // Open right panel inside full-stage Orchestrator -> MUST show T3 "Open a surface" launcher (Actions & Goals), NOT auto-open Actions!
     await page.eval(`document.querySelector('[data-right-panel-toggle]')?.click()`);
@@ -1228,17 +1242,20 @@ async function main(): Promise<void> {
     const orchLauncherCheck = await page.eval<{
       hasActionsOption: boolean;
       hasGoalsOption: boolean;
+      hasHistoryOption: boolean;
       noAutoOpenedActions: boolean;
       headingText: string;
     }>(`(() => ({
       hasActionsOption: Boolean(document.querySelector('[data-echo-surface-option="actions"]')),
       hasGoalsOption: Boolean(document.querySelector('[data-echo-surface-option="goals"]')),
+      hasHistoryOption: Boolean(document.querySelector('[data-echo-surface-option="history"]')),
       noAutoOpenedActions: !document.querySelector('[data-echo-actions-surface]'),
       headingText: (document.querySelector('[data-echo-surface-launcher] h3')?.textContent ?? '').trim(),
     }))()`);
     assert(
       orchLauncherCheck.hasActionsOption &&
         orchLauncherCheck.hasGoalsOption &&
+        orchLauncherCheck.hasHistoryOption &&
         orchLauncherCheck.noAutoOpenedActions &&
         orchLauncherCheck.headingText === "Open a surface",
       `Orchestrator right panel launcher check failed: ${JSON.stringify(orchLauncherCheck)}`,
@@ -1285,22 +1302,27 @@ async function main(): Promise<void> {
       x: number;
       y: number;
       maxWidth: number;
-      usesSidebarBorder: boolean;
+      rowWidth: number;
     } | null>(`(() => {
       const sep = document.querySelector('[role="separator"][aria-label="Resize surface panel"]');
       if (!sep) return null;
       const r = sep.getBoundingClientRect();
-      const bar = sep.firstElementChild;
       return {
         x: r.left + r.width / 2,
         y: r.top + r.height / 2,
         maxWidth: Number(sep.getAttribute('aria-valuemax') ?? 0),
-        usesSidebarBorder: Boolean(bar && bar.className.includes('bg-sidebar-border') && !bar.className.includes('bg-primary')),
+        rowWidth: sep.closest("aside").parentElement.clientWidth,
       };
     })()`);
     assert(resizeSepInfo !== null, "Orchestrator surface resize handle not found");
-    assert(resizeSepInfo.maxWidth >= 1000, `Surface resize max too restrictive (${resizeSepInfo.maxWidth} < 1000)`);
-    assert(resizeSepInfo.usesSidebarBorder, "Surface resize handle must use bg-sidebar-border, not bg-primary");
+    assert(resizeSepInfo.maxWidth === Math.min(1400, resizeSepInfo.rowWidth - 360),
+      "Surface panel must leave room for the conversation and sidebar");
+    await page.mouse("mouseMoved", resizeSepInfo.x, resizeSepInfo.y, { buttons: 0 });
+    assert(await page.waitFor(`(() => {
+      const sep = document.querySelector('[role="separator"][aria-label="Resize surface panel"]');
+      return sep?.matches(":hover") &&
+        getComputedStyle(sep.firstElementChild).backgroundColor === getComputedStyle(sep.closest("aside")).borderLeftColor;
+    })()`), "Hovered surface divider must match the sidebar border");
     await page.mouse("mousePressed", resizeSepInfo.x, resizeSepInfo.y, { button: "left", buttons: 1, clickCount: 1 });
     await page.mouse("mouseMoved", resizeSepInfo.x - 360, resizeSepInfo.y, { button: "left", buttons: 1 });
     await page.mouse("mouseReleased", resizeSepInfo.x - 360, resizeSepInfo.y, { button: "left", buttons: 0, clickCount: 1 });
@@ -1335,8 +1357,12 @@ async function main(): Promise<void> {
       "Orchestrator Model Picker popover still exposes a visible Permissions trigger!",
     );
 
-    // Navigate back to Root Board via 'B' shortcut
-    await page.goto(`${baseUrl}/echo`, 800);
+    // Wait for the Root board to mount before dispatching its keyboard shortcut.
+    await page.goto(`${baseUrl}/echo`, 0);
+    assert(
+      await page.waitFor(`location.pathname === '/echo' && document.querySelector('[data-echo-board-tabs]') && document.querySelector('[data-echo-board-composer]')`),
+      "Root Board did not mount after returning from the Orchestrator",
+    );
     console.log("[e2e] PASS 3/11: 2-column Board + floating Orchestrator composer + full-stage Orchestrator + Actions surface verified.");
 
     // 4. Global keyboard shortcuts (?) work on Root Board
@@ -1530,8 +1556,8 @@ async function main(): Promise<void> {
     );
     assert(editReady, "Board Edit mode did not activate with Add a widget and Done controls");
     assert(await page.eval(`!document.querySelector('button[aria-label="Options for Brief"]') &&
-      document.querySelectorAll('[role="toolbar"][aria-label="Arrange Brief"]').length === 1`),
-      "Brief should have only the arrangement toolbar in edit mode");
+      document.querySelectorAll('[role="group"][aria-label="Arrange Brief"]').length === 1`),
+      "Brief should have only the arrangement controls in edit mode");
     await sleep(250);
     await page.shot("e2e-03b2-board-edit-rest");
 
@@ -1611,7 +1637,8 @@ async function main(): Promise<void> {
       overflowX: boolean;
       hasScaledTile: boolean;
       clippedTiles: Array<string>;
-      hasFullWidgetOverlay: boolean;
+      hasCompactPreview: boolean;
+      destinationMatches: boolean;
       overlayWidth: number;
       renameInputWidth: number;
     }>(`(() => {
@@ -1637,13 +1664,21 @@ async function main(): Promise<void> {
       const overlayEl = document.querySelector('[data-drag-overlay-widget]');
       const overlayRect = overlayEl?.getBoundingClientRect();
       const overlayText = overlayEl?.textContent ?? '';
-      const hasFullWidgetOverlay = Boolean(
+      const source = tiles.find(tile => tile.getAttribute("aria-label") === "Landed");
+      const target = tiles.find(tile => tile.getAttribute("aria-label") === "In progress")?.getBoundingClientRect();
+      const marker = document.querySelector("[data-board-drop-target]")?.getBoundingClientRect();
+      const destinationMatches = Boolean(marker && target &&
+        ["top", "bottom", "left", "right"].every(edge => Math.abs(marker[edge] - target[edge]) <= 1));
+      const hasCompactPreview = Boolean(
         overlayEl &&
         overlayRect &&
-        overlayRect.width >= 200 &&
-        overlayRect.height >= 70 &&
+        overlayRect.width > 0 && overlayRect.width <= 256 &&
+        overlayRect.height > 0 && overlayRect.height <= 48 &&
+        overlayRect.left >= 0 && overlayRect.right <= innerWidth &&
         overlayText.includes('Landed') &&
-        overlayText.includes('Nothing landed yet.')
+        !overlayText.includes('Nothing landed yet.') &&
+        source?.textContent.includes('Nothing landed yet.') &&
+        Number(getComputedStyle(source).opacity) < 1
       );
       const renameWrap = document.querySelector('[data-board-rename-input]');
       const renameInputWidth = renameWrap ? Math.round(renameWrap.getBoundingClientRect().width) : 999;
@@ -1651,7 +1686,8 @@ async function main(): Promise<void> {
         overflowX: document.documentElement.scrollWidth > window.innerWidth,
         hasScaledTile,
         clippedTiles,
-        hasFullWidgetOverlay,
+        hasCompactPreview,
+        destinationMatches,
         overlayWidth: overlayRect ? Math.round(overlayRect.width) : 0,
         renameInputWidth,
       };
@@ -1663,8 +1699,8 @@ async function main(): Promise<void> {
       `Board edit mid-drag clipped tiles off-screen: ${midDragCheck.clippedTiles.join(", ")}`,
     );
     assert(
-      midDragCheck.hasFullWidgetOverlay,
-      `Board DnD DragOverlay must render the actual full widget card (got ${JSON.stringify(midDragCheck)})`,
+      midDragCheck.hasCompactPreview && midDragCheck.destinationMatches,
+      `Dragging must show one compact label, dim the source and outline the exact destination (got ${JSON.stringify(midDragCheck)})`,
     );
     assert(
       midDragCheck.renameInputWidth > 0 && midDragCheck.renameInputWidth < 115,
@@ -1772,9 +1808,22 @@ async function main(): Promise<void> {
     );
     assert(opsBoardDeleted, "Deleting custom board 'Ops' did not remove it and return to default Board");
 
-    // Scope, tabs and settings stay visible without adding a separate settings tab.
+    // A Space can have real work before its first board is created.
     await page.goto(`${baseUrl}/echo/spaces/${seeded.spaceId}`, 1000);
-    await page.waitFor(`document.body.innerText.includes('Viewer review')`, 8_000);
+    const setupAction = (name: string) =>
+      `Array.from(document.querySelectorAll('[data-board-setup] button')).find(b => b.textContent.trim() === '${name}' && !b.disabled)`;
+    const chooseDefault = setupAction("Create default board");
+    assert(
+      await page.waitFor(`${chooseDefault} && ${setupAction("Start with blank canvas")} && !document.querySelector('[data-board-tile]')`),
+      "A new Space should offer both board choices before placing any widgets",
+    );
+    await page.shot("e2e-04-space-board-setup");
+    await page.eval(`${chooseDefault}.click()`);
+    const defaultBoardReady = `!document.querySelector('[data-board-setup]') &&
+      document.querySelectorAll('[data-board-grid] [data-board-tile]').length === 9 &&
+      document.querySelector('[data-board-grid]')?.innerText.includes('Viewer review')`;
+    assert(await page.waitFor(defaultBoardReady), "The default board should include the existing goal and all nine Space widgets");
+    // Scope, tabs and settings stay visible without adding a separate settings tab.
     await page.shot("e2e-04-space-board");
     const spaceBoardCheck = await page.eval<{
       hasGoal: boolean;
@@ -1821,7 +1870,7 @@ async function main(): Promise<void> {
       const tr = tabbar?.getBoundingClientRect();
       return {
         hasBackBoardBtn: Array.from(header?.querySelectorAll('button') ?? []).some((b) => (b.textContent ?? '').trim() === 'Board'),
-        hasThreadCrumb: current?.textContent.trim() === 'Orchestrator' && !current.querySelector('svg'),
+        hasThreadCrumb: current?.textContent.trim() === 'Orchestrator' && Boolean(current.querySelector('[data-echo-orchestrator-switcher] .lucide-chevron-down')),
         headerTop: Math.round(hr?.top ?? -1),
         tabbarTop: Math.round(tr?.top ?? -1),
         headerHeight: Math.round(hr?.height ?? -1),
@@ -1838,7 +1887,7 @@ async function main(): Promise<void> {
     await page.shot("e2e-04c-space-orchestrator");
     // Return to Space Board for remaining space board checks
     await page.goto(`${baseUrl}/echo/spaces/${seeded.spaceId}`, 800);
-    await page.waitFor(`document.body.innerText.includes('Viewer review')`, 8_000);
+    assert(await page.waitFor(defaultBoardReady), "Reopening the Space should keep the selected default board");
 
     // Verify New Goal dialog layout (clean stacked Due date + non-overflowing segmented toggles!)
     await page.eval(`Array.from(document.querySelectorAll('main button')).find((b) => b.textContent?.includes('New goal'))?.click()`);
@@ -1873,7 +1922,9 @@ async function main(): Promise<void> {
     await sleep(150);
 
     // Space rules belong to the native Settings page alongside the rest of the Space configuration.
-    await page.goto(`${baseUrl}/settings/spaces?spaceId=${seeded.spaceId}`, 1400);
+    await page.goto(`${baseUrl}/settings/spaces?spaceId=${seeded.spaceId}`);
+    assert(await page.waitFor(`document.querySelector('[data-app-modal] [data-space-settings-id="${seeded.spaceId}"]')`),
+      "The selected Space did not finish loading in Settings");
     await page.shot("e2e-05-rules");
     const spaceSettingsInfo = await page.eval<{
       pathname: string;
@@ -1900,7 +1951,12 @@ async function main(): Promise<void> {
     await sleep(300);
     await page.shot("e2e-05b-rules-bottom");
     assert(!spaceSettingsInfo.text.includes("ActionGate"), "Rules in Settings -> Spaces still leaks 'ActionGate' jargon!");
-    assert(spaceSettingsInfo.text.includes("Handle small things itself"), "Settings -> Spaces missing 'Handle small things itself'");
+    assert(
+      spaceSettingsInfo.text.includes("Automate routine worker tasks") &&
+        spaceSettingsInfo.text.includes("Always requires approval") &&
+        await page.eval<boolean>(`document.querySelectorAll('#space-rules [role="switch"]').length === 1`),
+      "Settings should distinguish editable worker automation from mandatory approvals",
+    );
     assert(
       spaceSettingsInfo.text.includes("Always run typecheck before proposing a merge"),
       "Manually created rule missing in Settings -> Spaces",
@@ -2057,7 +2113,12 @@ async function main(): Promise<void> {
       `Expected at least Root + Space Echo MCP registrations in T3 settings.json, found ${registeredEchoEntries.length}`,
     );
 
-    const callMcp = async (auth: string, name: string, args: Record<string, unknown>, expectError = false) => {
+    const callMcp = async (
+      auth: string,
+      name: string,
+      args: Record<string, unknown>,
+      expectError = false,
+    ): Promise<Record<string, unknown>> => {
       const res = await fetch(`${baseUrl}/api/echo/mcp`, {
         method: "POST",
         headers: { "content-type": "application/json", authorization: auth },
@@ -2077,7 +2138,11 @@ async function main(): Promise<void> {
         return json;
       }
       assert(!json.error && !json.result?.isError, `MCP ${name} failed: ${JSON.stringify(json)}`);
-      return JSON.parse(json.result?.content?.[0]?.text ?? "{}") as Record<string, unknown>;
+      const text = json.result?.content?.[0]?.text;
+      assert(text, `MCP ${name} returned no widget result`);
+      const result: unknown = JSON.parse(text);
+      assert(result && typeof result === "object" && !Array.isArray(result), `MCP ${name} expected a widget object`);
+      return result as Record<string, unknown>;
     };
 
     // Root orchestrator MUST reject direct echo_upsert_widget and instead delegate via echo_build_widget!
@@ -2475,7 +2540,7 @@ export default defineWidget({
     // 8. Settings Overlay backdrop preservation over Echo routes + Environments, Labs, Access & About
     // The address changes before the Settings chunk has loaded. Check the actual dialog
     // and the live shell together, both on Root and on a scoped workspace.
-    const openSettingsOverWorkspace = async () => {
+    const openSettingsOverWorkspace = async (page: CdpPage) => {
       const trigger = 'button[aria-label="Settings and environments"]';
       assert(await page.waitFor(`document.querySelector('[data-echo-route-shell]') &&
         document.querySelector('${trigger}')`), "Missing workspace or settings menu");
@@ -2496,7 +2561,7 @@ export default defineWidget({
       );
     };
 
-    await openSettingsOverWorkspace();
+    await openSettingsOverWorkspace(page);
     const rootSettingsBackdrop = await page.eval<{
       shellWidth: number;
       shellHeight: number;
@@ -2530,7 +2595,7 @@ export default defineWidget({
     const spaceOrchestrator = `document.querySelector('[data-echo-route-shell] [data-echo-orchestrator-view]')
       ?.getAttribute('data-echo-orch-scope') === ${JSON.stringify(seeded.spaceId)}`;
     assert(await page.waitFor(spaceOrchestrator), "Space Orchestrator did not load");
-    await openSettingsOverWorkspace();
+    await openSettingsOverWorkspace(page);
     await page.shot("e2e-08c-settings-over-space");
     assert(await page.eval(spaceOrchestrator), "Settings lost the Space Orchestrator scope");
 
@@ -2848,6 +2913,25 @@ export default defineWidget({
     assert(threadReady, "T3 server thread did not finish rendering ChatHeader + Echo section inside ThreadDetailsCard");
     await sleep(300);
     await page.shot("e2e-14-thread-strip");
+    const titleMenu = 'header[data-chat-header] [data-echo-title-switcher]';
+    assert(await page.waitFor(`document.querySelector('${titleMenu}')`, 5_000), "Missing thread switcher");
+    await page.eval(`document.querySelector('${titleMenu}').click()`);
+    const commands = `document.querySelectorAll('[data-breadcrumb-picker] [role=option]')[1]`;
+    assert(
+      await page.waitFor(`${commands}?.textContent.includes('Thread actions')`, 5_000),
+      "Thread actions should be immediately below the current thread",
+    );
+    await page.eval(`${commands}.click()`);
+    assert(
+      await page.waitFor(
+        `document.body.innerText.includes("Rename") && document.body.innerText.includes("Archive")`,
+        5_000,
+      ),
+      "The native thread commands must remain available when switching is enabled",
+    );
+    await page.pressEscape();
+    await page.waitFor(`!document.querySelector('[data-breadcrumb-picker]')`, 5_000);
+    await sleep(200);
     const stripGeom = await page.eval<{
       hasHeader: boolean;
       noThreadSubheaderBar: boolean;
@@ -3258,15 +3342,17 @@ export default defineWidget({
     });
     assert(kestrelActionRes.ok, "Failed to seed Kestrel open action for Orbit clustering test");
 
-    // Verify Space Orchestrator inline waiting badge, Actions surface, unified SpaceSwitcher (multi-space), and Snoozed sidebar shelf
+    // The Actions panel owns the pending count and Snoozed filter.
     await page.goto(`${baseUrl}/echo/spaces/${seeded.spaceId}/orchestrator`, 1200);
-    const waitingBadgeReady = await page.waitFor(
-      `Boolean(document.querySelector('[data-echo-orchestrator-view] header [data-echo-orch-waiting-badge]'))`,
+    const spaceTitleReady = await page.waitFor(
+      `Boolean(document.querySelector('[data-echo-orchestrator-view] header [data-echo-orchestrator-switcher]')) && !document.querySelector('[data-echo-orch-waiting-badge]')`,
       8_000,
     );
-    assert(waitingBadgeReady, "Space Orchestrator header missing inline 'waiting on you' badge");
+    assert(spaceTitleReady, "Space Orchestrator must use the shared title switcher without status badges");
     await verifyCompactWorkspacePath(page, "Orchestrator");
-    await page.eval(`document.querySelector('[data-echo-orchestrator-view] header [data-echo-orch-waiting-badge]')?.click()`);
+    await page.eval(`document.querySelector('[data-echo-orchestrator-view] header [data-right-panel-toggle][aria-pressed="false"]')?.click()`);
+    await page.waitFor(`Boolean(document.querySelector('[data-echo-surface-option="actions"], [data-echo-actions-surface]'))`, 5_000);
+    await page.eval(`document.querySelector('[data-echo-surface-option="actions"]')?.click()`);
     await page.waitFor(`Boolean(document.querySelector('[data-echo-orchestrator-right-panel] [data-echo-actions-surface]'))`, 5_000);
     await sleep(250);
     await page.shot("e2e-14e-space-orch-waiting-actions");

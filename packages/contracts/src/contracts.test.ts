@@ -9,6 +9,8 @@ import {
   WidgetManifest,
   capabilitiesRequireApproval,
   effectClassOf,
+  matchesBranchRule,
+  workerThreadTitle,
 } from "./index.ts";
 
 const decodeSafeHttpUrl = Schema.decodeUnknownSync(SafeHttpUrl);
@@ -17,6 +19,23 @@ const decodeOrchestratorProfile = Schema.decodeUnknownSync(OrchestratorProfile);
 const decodeEchoSnapshot = Schema.decodeUnknownSync(EchoSnapshot);
 
 describe("@echo/contracts schemas & policy helpers", () => {
+  it("keeps readable worker names and rejects native ID placeholders", () => {
+    const id = "thread:project:one:two";
+    expect(workerThreadTitle("  Hub — PR #16\n  permissions ", id)).toBe("Hub — PR #16 permissions");
+    expect(workerThreadTitle("Fix thread: C++ race", id)).toBe("Fix thread: C++ race");
+    for (const title of [undefined, " ", id, "New thread", "Untitled thread", `Review round 1 for ${id}`, "dc1f08cf-186f-427c-8a99-73106cf7cbe4"]) {
+      expect(workerThreadTitle(title, id)).toBeNull();
+    }
+    expect(workerThreadTitle("opaque-worker", "opaque-worker")).toBeNull();
+  });
+
+  it("uses the same exact and prefix branch protections in settings and the gate", () => {
+    expect(matchesBranchRule(["main"], "mainline")).toBe(false);
+    expect(matchesBranchRule(["main", "release/*"], "release/v1")).toBe(true);
+    expect(matchesBranchRule(["release/*"], "release-candidate")).toBe(false);
+    expect(matchesBranchRule(["*"], "any/work-branch")).toBe(true);
+  });
+
   it("maps every ECHO_RPC_METHOD to a required T3 scope", () => {
     for (const method of Object.values(ECHO_RPC_METHODS)) {
       expect(ECHO_RPC_REQUIRED_SCOPES[method]).toBeDefined();

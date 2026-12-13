@@ -1,4 +1,4 @@
-import { EMPTY_WIDGET_CONFIG_DIGEST } from "@echo/contracts";
+import { BUILTIN_WIDGET_DEFS, EMPTY_WIDGET_CONFIG_DIGEST } from "@echo/contracts";
 import type {
   Board,
   BoardId,
@@ -11,20 +11,14 @@ import type {
 import { describe, expect, it } from "vite-plus/test";
 import {
   WIDGET_SIZE_LABELS,
-  WIDGET_SIZE_ORDER,
   WIDGET_SIZE_SHORT,
-  applyOptimisticWidgetOrder,
-  computeDraggedWidgetSize,
   dedupeBoardSlug,
   filterVisibleBoardWidgets,
-  hasWidgetOrderChanged,
+  indexBoardPlacements,
   isDefaultBoard,
-  nextWidgetSize,
-  reorderWidgetIds,
+  selectOnboardingPlacements,
   slugifyBoardTitle,
   slugifyWidgetTitle,
-  stepWidgetSize,
-  widgetSizeColSpanClass,
 } from "./BoardView.logic";
 
 function makeBoard(slug: string, overrides?: Partial<Board>): Board {
@@ -52,39 +46,10 @@ function makeBoardWidget(id: string, position: number): BoardWidget {
 }
 
 describe("BoardView.logic", () => {
-  describe("widgetSizeColSpanClass", () => {
-    it("uses col-span-12 at mobile widths for every size so 12-col grids never overflow", () => {
-      for (const size of WIDGET_SIZE_ORDER) {
-        const cls = widgetSizeColSpanClass(size);
-        expect(cls.split(/\s+/)).toContain("col-span-12");
-      }
-    });
-
-    it("pairs Wide and Small tiles cleanly across 600-1039px containers without 8+4 voids", () => {
-      const small = widgetSizeColSpanClass("s");
-      const wide = widgetSizeColSpanClass("l");
-      const full = widgetSizeColSpanClass("xl");
-
-      expect(small).toBe("col-span-12 @min-[600px]/board:col-span-6 @min-[1040px]/board:col-span-3");
-      expect(small).not.toContain("col-span-4");
-
-      expect(wide).toBe("col-span-12 @min-[600px]/board:col-span-6");
-      expect(wide).not.toContain("col-span-8");
-
-      expect(full).toBe("col-span-12");
-    });
-  });
-
-  describe("human size labels and cycling", () => {
+  describe("human size labels", () => {
     it("uses human labels Small, Wide, Full", () => {
       expect(WIDGET_SIZE_SHORT).toEqual({ s: "Small", l: "Wide", xl: "Full" });
       expect(WIDGET_SIZE_LABELS).toEqual({ s: "Small", l: "Wide", xl: "Full width" });
-    });
-
-    it("cycles through s -> l -> xl -> s", () => {
-      expect(nextWidgetSize("s")).toBe("l");
-      expect(nextWidgetSize("l")).toBe("xl");
-      expect(nextWidgetSize("xl")).toBe("s");
     });
   });
 
@@ -131,78 +96,11 @@ describe("BoardView.logic", () => {
     });
   });
 
-  describe("optimistic drag ordering", () => {
-    it("reorders ids cleanly and ignores invalid or no-op moves", () => {
-      const ids = ["bw_1", "bw_2", "bw_3"] as Array<BoardWidgetId>;
-      expect(reorderWidgetIds(ids, "bw_1" as BoardWidgetId, "bw_3" as BoardWidgetId)).toEqual([
-        "bw_2",
-        "bw_3",
-        "bw_1",
-      ]);
-      expect(reorderWidgetIds(ids, "bw_2" as BoardWidgetId, "bw_2" as BoardWidgetId)).toBeNull();
-      expect(
-        reorderWidgetIds(ids, "bw_missing" as BoardWidgetId, "bw_1" as BoardWidgetId),
-      ).toBeNull();
-    });
-
-    it("applies optimistic order while preserving newly added widgets", () => {
-      const widgets = [
-        makeBoardWidget("bw_1", 0),
-        makeBoardWidget("bw_2", 1),
-        makeBoardWidget("bw_3", 2),
-        makeBoardWidget("bw_4", 3),
-      ];
-      const result = applyOptimisticWidgetOrder(widgets, [
-        "bw_3" as BoardWidgetId,
-        "bw_1" as BoardWidgetId,
-        "bw_2" as BoardWidgetId,
-      ]);
-      expect(result.map((w) => w.id)).toEqual(["bw_3", "bw_1", "bw_2", "bw_4"]);
-      expect(applyOptimisticWidgetOrder(widgets, null)).toBe(widgets);
-    });
-
-    it("detects whether widget order changed", () => {
-      const a = ["bw_1", "bw_2", "bw_3"] as Array<BoardWidgetId>;
-      const same = ["bw_1", "bw_2", "bw_3"] as Array<BoardWidgetId>;
-      const moved = ["bw_2", "bw_1", "bw_3"] as Array<BoardWidgetId>;
-      expect(hasWidgetOrderChanged(a, same)).toBe(false);
-      expect(hasWidgetOrderChanged(a, moved)).toBe(true);
-      expect(hasWidgetOrderChanged(a, ["bw_1", "bw_2"] as Array<BoardWidgetId>)).toBe(true);
-    });
-  });
-
-  describe("right-edge drag and keyboard sizing", () => {
-    it("steps widget sizes cleanly and clamps at s and xl", () => {
-      expect(stepWidgetSize("s", -1)).toBe("s");
-      expect(stepWidgetSize("s", 1)).toBe("l");
-      expect(stepWidgetSize("l", -1)).toBe("s");
-      expect(stepWidgetSize("l", 1)).toBe("xl");
-      expect(stepWidgetSize("xl", 1)).toBe("xl");
-      expect(stepWidgetSize("xl", -1)).toBe("l");
-    });
-
-    it("snaps horizontal right-edge drag across thresholds and rubber-bands past bounds", () => {
-      expect(computeDraggedWidgetSize("s", 0, 150)).toEqual({ size: "s", rubberBandPx: 0 });
-      expect(computeDraggedWidgetSize("s", 160, 150).size).toBe("l");
-      expect(computeDraggedWidgetSize("s", 310, 150).size).toBe("xl");
-      expect(computeDraggedWidgetSize("xl", -160, 150).size).toBe("l");
-      expect(computeDraggedWidgetSize("xl", -320, 150).size).toBe("s");
-
-      // Past upper bound: stays xl with bounded positive rubber-band
-      const overMax = computeDraggedWidgetSize("xl", 200, 150);
-      expect(overMax.size).toBe("xl");
-      expect(overMax.rubberBandPx).toBeGreaterThan(0);
-      expect(overMax.rubberBandPx).toBeLessThanOrEqual(14);
-
-      // Past lower bound: stays s with bounded negative rubber-band
-      const underMin = computeDraggedWidgetSize("s", -200, 150);
-      expect(underMin.size).toBe("s");
-      expect(underMin.rubberBandPx).toBeLessThan(0);
-      expect(underMin.rubberBandPx).toBeGreaterThanOrEqual(-14);
-    });
-  });
-
   describe("filterVisibleBoardWidgets", () => {
+    it("does not render a blank grid or a placeholder for a missing widget", () => {
+      expect(filterVisibleBoardWidgets([makeBoardWidget("missing", 0)], new Map())).toEqual([]);
+    });
+
     it("excludes hidden placements and building custom widgets while preserving ready widgets", () => {
       const ready = makeBoardWidget("bw_ready", 0);
       const building = makeBoardWidget("bw_building", 1);
@@ -239,6 +137,67 @@ describe("BoardView.logic", () => {
       expect(filterVisibleBoardWidgets([bw], afterComplete).map((item) => item.id)).toEqual([
         "bw_custom",
       ]);
+    });
+  });
+
+  it("shows a widget as placed when any copy is visible, in either order", () => {
+    const visible = makeBoardWidget("visible", 0);
+    const hidden = { ...visible, id: "other" as BoardWidgetId, hidden: true };
+    for (const placements of [
+      [hidden, visible],
+      [visible, hidden],
+    ]) {
+      expect(indexBoardPlacements(placements, "widgetId").get(visible.widgetId)).toBe(visible);
+    }
+    expect(indexBoardPlacements([hidden], "widgetId").get(visible.widgetId)).toBe(hidden);
+  });
+
+  it("counts each board once and targets its first visible copy in widget settings", () => {
+    const first = makeBoardWidget("first", 1);
+    const later = { ...first, id: "later" as BoardWidgetId, position: 2 };
+    const hidden = { ...first, id: "hidden" as BoardWidgetId, position: 0, hidden: true };
+    const other = { ...hidden, id: "other" as BoardWidgetId, boardId: "brd_2" as BoardId };
+    const placements = [later, other, first, hidden];
+    for (const entries of [placements, placements.toReversed()]) {
+      const byBoard = indexBoardPlacements(entries, "boardId");
+      expect(byBoard.size).toBe(2);
+      expect(byBoard.get(first.boardId)).toBe(first);
+      expect(byBoard.get(other.boardId)).toBe(other);
+    }
+  });
+
+  describe("Root onboarding", () => {
+    const defaults = BUILTIN_WIDGET_DEFS.filter((def) => def.rootDefault);
+    const placements = defaults.map(({ slug, defaultSize }, position) => ({
+      ...makeBoardWidget(slug, position),
+      size: defaultSize,
+    }));
+    const records = new Map(
+      placements.map(({ widgetId }, i) => [
+        widgetId,
+        { kind: "builtin" as const, slug: defaults[i]!.slug, status: "ok" as const },
+      ]),
+    );
+    const layout = { row: 1, column: 3, width: 5, height: 0 };
+
+    it("restores the onboarding card after hiding the only customized placement", () => {
+      const changed = placements.map((item, i) => (i === 1 ? { ...item, layout } : item));
+      expect(selectOnboardingPlacements(changed, records)).toBeNull();
+      const hidden = changed.map((item, i) => (i === 1 ? { ...item, hidden: true } : item));
+      const result = selectOnboardingPlacements(
+        filterVisibleBoardWidgets(hidden, records),
+        records,
+      );
+      expect(result?.brief?.placement).toBe(placements[0]);
+      expect(result?.usage?.placement).toBe(placements.at(-1));
+    });
+
+    it("never substitutes onboarding for reordered, duplicated, resized or empty content", () => {
+      const first = placements[0]!;
+      expect(selectOnboardingPlacements(placements.toReversed(), records)).toBeNull();
+      expect(selectOnboardingPlacements([first, ...placements], records)).toBeNull();
+      expect(selectOnboardingPlacements([{ ...first, size: "s" }], records)).toBeNull();
+      expect(selectOnboardingPlacements([], records)).toBeNull();
     });
   });
 });

@@ -4,16 +4,19 @@ import { selectSpacePolicy, selectSpaceRules } from "@echo/client-runtime/state/
 import {
   DEFAULT_SPACE_BUDGETS,
   ECHO_RPC_METHODS,
+  matchesBranchRule,
   type SpaceId,
   type EnvironmentId,
   type FleetEnvironment,
   type LandingMode,
   type LearnedRule,
   type SpaceBudgets,
+  type SpacePolicy,
   type SpacePolicyPatch,
   type RuntimeMode,
 } from "@echo/contracts";
 import {
+  AuthSettingsWriteScope,
   DEFAULT_SERVER_SETTINGS,
   type ProviderInstanceId,
   type UnifiedSettings,
@@ -35,7 +38,7 @@ import {
   Trash2Icon,
   XIcon,
 } from "lucide-react";
-import { useState } from "react";
+import { useId, useRef, useState } from "react";
 import { relativeTime } from "../components/EchoBrand";
 import { WorkerModelSetting } from "./WorkerModelSetting";
 import { useEcho } from "../EchoProvider";
@@ -67,9 +70,6 @@ import {
   Switch,
   Toggle,
   ToggleGroup,
-  Tooltip,
-  TooltipPopup,
-  TooltipTrigger,
   cn,
   commitNumberFieldOnEnter,
   getCustomModelOptionsByInstance,
@@ -79,7 +79,9 @@ import {
   toastManager,
   useClientSettings,
   useEnvironmentProviders,
+  useEnvironmentScopeDenied,
   useEnvironments,
+  useGT,
 } from "../t3";
 
 const RUNTIME_MODE_COPY: Record<
@@ -216,6 +218,15 @@ function envStatusDotClass(status: FleetEnvironment["status"]): string {
 
 export function SpaceRulesSections({ spaceId }: { readonly spaceId: SpaceId }) {
   const { state, isInitialLoading: isLoading, mutate, activeMasterEnvironmentId } = useEcho();
+  const gt = useGT();
+  const automationId = useId();
+  const reviewId = useId();
+  const denied = useEnvironmentScopeDenied(activeMasterEnvironmentId, AuthSettingsWriteScope);
+  const readOnlyReason = denied
+    ? gt`You need permission to edit settings on the Master to change these rules.`
+    : state.status !== "connected" || state.error !== null
+      ? gt`Reconnect to the Master to change these rules.`
+      : undefined;
   const openAction = useOpenAction();
   const navigate = useNavigate();
   const { environments: t3Environments } = useEnvironments();
@@ -227,27 +238,37 @@ export function SpaceRulesSections({ spaceId }: { readonly spaceId: SpaceId }) {
   const [newRuleInput, setNewRuleInput] = useState("");
   const [showAddRule, setShowAddRule] = useState(false);
 
-  // Per-field pending keys eliminate page-wide disable flicker
-  const [pendingKeys, setPendingKeys] = useState<ReadonlySet<string>>(() => new Set());
+  const inFlight = useRef(new Set<string>());
+  const [pending, setPending] = useState<ReadonlyMap<string, SpacePolicyPatch>>(() => new Map());
+  const [acknowledged, setAcknowledged] = useState<SpacePolicy | null>(null);
 
   const space = state.spaces.get(spaceId) ?? null;
-  const policy = selectSpacePolicy(state, spaceId);
+  const synced = selectSpacePolicy(state, spaceId);
+  // The RPC and the live feed can arrive in either order. Bridge the interval
+  // with the Master's response, without replacing a newer policy from another client.
+  const policy =
+    synced && acknowledged?.spaceId === spaceId && acknowledged.updatedAt > synced.updatedAt
+      ? acknowledged
+      : synced;
   const rules = selectSpaceRules(state, spaceId);
   const environments = selectFleetEnvironments(state);
 
-  const isPending = (key: string) => pendingKeys.has(key);
+  const isDisabled = (key: string) => !!readOnlyReason || pending.has(key);
 
-  const runWithPending = async (key: string, fn: () => Promise<void>) => {
-    setPendingKeys((prev) => {
-      const next = new Set(prev);
-      next.add(key);
-      return next;
-    });
+  const runWithPending = async <T,>(
+    key: string,
+    fn: () => Promise<T>,
+    patch: SpacePolicyPatch = {},
+  ) => {
+    if (readOnlyReason || inFlight.current.has(key)) return;
+    inFlight.current.add(key);
+    setPending((prev) => new Map(prev).set(key, patch));
     try {
-      await fn();
+      return await fn();
     } finally {
-      setPendingKeys((prev) => {
-        const next = new Set(prev);
+      inFlight.current.delete(key);
+      setPending((prev) => {
+        const next = new Map(prev);
         next.delete(key);
         return next;
       });
@@ -264,44 +285,58 @@ export function SpaceRulesSections({ spaceId }: { readonly spaceId: SpaceId }) {
   }
   if (!space || !policy) return null;
 
-  const updatePolicy = async (key: string, patch: SpacePolicyPatch, message = "Rule saved") => {
-    await runWithPending(key, async () => {
-      try {
-        await mutate(ECHO_RPC_METHODS.policyUpdate, {
-          spaceId,
-          patch,
-        });
-        toastManager.add({ title: message });
-      } catch (err) {
-        toastManager.add({
-          title: "Couldn't save change",
-          description: err instanceof Error ? err.message : String(err),
-          type: "error",
-        });
-      }
-    });
+  const updatePolicy = async (
+    key: keyof SpacePolicyPatch,
+    patch: SpacePolicyPatch,
+    message = "Rule saved",
+  ) => {
+    return runWithPending(
+      key,
+      async () => {
+        try {
+          const saved = await mutate<SpacePolicy>(ECHO_RPC_METHODS.policyUpdate, {
+            spaceId,
+            patch,
+          });
+          setAcknowledged((last) => (last && last.updatedAt > saved.updatedAt ? last : saved));
+          toastManager.add({ title: message });
+          return true;
+        } catch (err) {
+          toastManager.add({
+            title:
+              key === "handleSmallThings"
+                ? gt`Couldn’t save worker automation`
+                : gt`Couldn’t save change`,
+            description: err instanceof Error ? err.message : String(err),
+            type: "error",
+          });
+          return false;
+        }
+      },
+      patch,
+    );
   };
 
-  const handleAddLandingBranch = () => {
+  const handleAddLandingBranch = async () => {
     const branch = landingBranchInput.trim();
-    if (!branch || isPending("landingBranches")) return;
-    setLandingBranchInput("");
-    void updatePolicy(
+    if (!branch || isDisabled("landingBranches")) return;
+    const saved = await updatePolicy(
       "landingBranches",
       { landingBranches: [...new Set([...policy.landingBranches, branch])] },
       `Added "${branch}" to auto-merge branches`,
     );
+    if (saved) setLandingBranchInput("");
   };
 
-  const handleAddProtectedBranch = () => {
+  const handleAddProtectedBranch = async () => {
     const branch = protectedBranchInput.trim();
-    if (!branch || isPending("protectedBranches")) return;
-    setProtectedBranchInput("");
-    void updatePolicy(
+    if (!branch || isDisabled("protectedBranches")) return;
+    const saved = await updatePolicy(
       "protectedBranches",
       { protectedBranches: [...new Set([...policy.protectedBranches, branch])] },
       `Protected branch "${branch}"`,
     );
+    if (saved) setProtectedBranchInput("");
   };
 
   const closeAddRuleForm = () => {
@@ -311,7 +346,7 @@ export function SpaceRulesSections({ spaceId }: { readonly spaceId: SpaceId }) {
 
   const handleAddRule = async () => {
     const text = newRuleInput.trim();
-    if (!text || isPending("rule:create")) return;
+    if (!text || isDisabled("rule:create")) return;
     await runWithPending("rule:create", async () => {
       try {
         await mutate<LearnedRule>(ECHO_RPC_METHODS.rulesCreate, {
@@ -408,7 +443,7 @@ export function SpaceRulesSections({ spaceId }: { readonly spaceId: SpaceId }) {
       ...policy.budgets,
       [key]: nextValue,
     };
-    void updatePolicy(`budget:${key}`, { budgets: nextBudgets }, "Budget updated");
+    void updatePolicy("budgets", { budgets: nextBudgets }, "Budget updated");
   };
 
   const isDefaultBudgets =
@@ -418,9 +453,9 @@ export function SpaceRulesSections({ spaceId }: { readonly spaceId: SpaceId }) {
       DEFAULT_SPACE_BUDGETS.maxAutoFollowUpsWithoutProgress &&
     policy.budgets.maxToolCallsPerRun === DEFAULT_SPACE_BUDGETS.maxToolCallsPerRun;
 
-  // Detect branches listed in both auto-merge targets and protected branches
-  const protectedBranchSet = new Set(policy.protectedBranches);
-  const conflictingBranches = policy.landingBranches.filter((b) => protectedBranchSet.has(b));
+  const conflictingBranches = policy.landingBranches.filter((branch) =>
+    matchesBranchRule(policy.protectedBranches, branch),
+  );
 
   // The Orchestrator always runs on the active Master, even when the native
   // settings target or the first connected environment is a worker.
@@ -491,7 +526,7 @@ export function SpaceRulesSections({ spaceId }: { readonly spaceId: SpaceId }) {
 
   const handleSelectOrchestratorModel = (instanceId: ProviderInstanceId, model: string) => {
     const trimmedModel = model.trim();
-    if (!trimmedModel || isPending("orchestratorProfile")) return;
+    if (!trimmedModel || isDisabled("orchestratorProfile")) return;
     const provider = String(instanceId);
     if (
       provider === policy.orchestratorProfile.provider &&
@@ -551,19 +586,41 @@ export function SpaceRulesSections({ spaceId }: { readonly spaceId: SpaceId }) {
 
   return (
     <div className="flex flex-col gap-6">
-      <SettingsSection id="space-rules" title="Asking you">
+      <SettingsSection
+        id="space-rules"
+        title={gt`Automation & approvals`}
+        description={readOnlyReason}
+      >
         <SettingsRow
-          title="Handle small things itself"
-          description="Launch work threads, steer managed threads, and answer routine worker questions within budgets. Every automatic choice appears under Handled for you with an undo."
+          title={
+            <Label
+              className="text-sm leading-5"
+              htmlFor={automationId}
+            >{gt`Automate routine worker tasks`}</Label>
+          }
+          description={
+            <span id={automationId + "-description"}>
+              {gt`Let Echo start workers, send follow-ups, answer routine questions and archive completed workers within this Space’s budgets. Turn this off to approve each task in Actions.`}
+            </span>
+          }
           control={
             <Switch
-              checked={policy.handleSmallThings}
-              disabled={isPending("handleSmallThings")}
-              aria-label="Handle small things itself"
+              id={automationId}
+              aria-describedby={automationId + "-description"}
+              aria-busy={pending.has("handleSmallThings")}
+              checked={
+                pending.get("handleSmallThings")?.handleSmallThings ?? policy.handleSmallThings
+              }
+              disabled={isDisabled("handleSmallThings")}
+              aria-label={gt`Automate routine worker tasks`}
               onCheckedChange={(checked) =>
-                void updatePolicy("handleSmallThings", {
-                  handleSmallThings: Boolean(checked),
-                })
+                void updatePolicy(
+                  "handleSmallThings",
+                  { handleSmallThings: checked },
+                  checked
+                    ? gt`Routine worker tasks are automatic`
+                    : gt`Echo will ask before routine worker tasks`,
+                )
               }
             />
           }
@@ -572,45 +629,29 @@ export function SpaceRulesSections({ spaceId }: { readonly spaceId: SpaceId }) {
         <SettingsRow
           title={
             <span className="inline-flex items-center gap-1.5">
-              <span>Always ask before anything leaves this computer</span>
-              <LockIcon className="size-3.5 text-muted-foreground" />
+              {gt`Always requires approval`}
+              <LockIcon aria-hidden className="size-3.5 text-muted-foreground" />
             </span>
           }
-          description="Pushes, deploys, external messages, and worker permission prompts always open an Action for your approval. This cannot be switched off."
-          control={
-            <Tooltip>
-              <TooltipTrigger
-                render={
-                  <span
-                    tabIndex={0}
-                    className="inline-flex rounded-full focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
-                  />
-                }
-              >
-                <Switch
-                  checked
-                  disabled
-                  aria-label="Always ask before anything leaves this computer (locked on)"
-                />
-              </TooltipTrigger>
-              <TooltipPopup side="top">
-                Locked on by Echo&apos;s safety guardrails: pushes, deploys, external messages, and
-                permission prompts always require your explicit approval.
-              </TooltipPopup>
-            </Tooltip>
-          }
+          description={gt`Echo asks you about worker permission requests, supervised assistance, model overrides and force pushes. Other pushes and pull requests follow the branch rules below.`}
         />
       </SettingsSection>
 
       {/* 2. Review */}
       <SettingsSection title="Review">
         <SettingsRow
-          title="A second agent reviews every result before you see it"
+          title={
+            <Label className="text-sm leading-5" htmlFor={reviewId}>
+              A second agent reviews every result before you see it
+            </Label>
+          }
           description="Read-only review threads inspect settled work and send findings back to the worker. A Review Action opens once the review comes back clean or reaches the round limit."
           control={
             <Switch
-              checked={policy.reviewEnabled}
-              disabled={isPending("reviewEnabled")}
+              id={reviewId}
+              aria-busy={pending.has("reviewEnabled")}
+              checked={pending.get("reviewEnabled")?.reviewEnabled ?? policy.reviewEnabled}
+              disabled={isDisabled("reviewEnabled")}
               aria-label="A second agent reviews every result before you see it"
               onCheckedChange={(checked) =>
                 void updatePolicy("reviewEnabled", { reviewEnabled: Boolean(checked) })
@@ -639,7 +680,11 @@ export function SpaceRulesSections({ spaceId }: { readonly spaceId: SpaceId }) {
               value={policy.reviewMaxRounds}
               min={1}
               max={10}
-              disabled={!policy.reviewEnabled || isPending("reviewMaxRounds")}
+              disabled={
+                !policy.reviewEnabled ||
+                isDisabled("reviewEnabled") ||
+                isDisabled("reviewMaxRounds")
+              }
               onCommit={(next) =>
                 void updatePolicy(
                   "reviewMaxRounds",
@@ -661,7 +706,7 @@ export function SpaceRulesSections({ spaceId }: { readonly spaceId: SpaceId }) {
             <ToggleGroup
               variant="segmented"
               value={[policy.landingMode]}
-              disabled={isPending("landingMode")}
+              disabled={isDisabled("landingMode")}
               onValueChange={(vals) => {
                 const next = vals[0] as LandingMode | undefined;
                 if (!next || next === policy.landingMode) return;
@@ -691,7 +736,7 @@ export function SpaceRulesSections({ spaceId }: { readonly spaceId: SpaceId }) {
                   </span>
                 ) : (
                   policy.landingBranches.map((branch) => {
-                    const isConflict = protectedBranchSet.has(branch);
+                    const isConflict = conflictingBranches.includes(branch);
                     return (
                       <Badge
                         key={branch}
@@ -703,7 +748,7 @@ export function SpaceRulesSections({ spaceId }: { readonly spaceId: SpaceId }) {
                         <Button
                           variant="ghost-muted"
                           size="icon-tiny"
-                          disabled={isPending("landingBranches")}
+                          disabled={isDisabled("landingBranches")}
                           aria-label={`Remove ${branch} from auto-merge branches`}
                           className="ml-0.5 rounded-xs"
                           onClick={() =>
@@ -726,15 +771,16 @@ export function SpaceRulesSections({ spaceId }: { readonly spaceId: SpaceId }) {
                   font="mono"
                   placeholder="Add branch (e.g. staging)"
                   value={landingBranchInput}
+                  disabled={isDisabled("landingBranches")}
                   onChange={(e) => setLandingBranchInput(e.target.value)}
                   onKeyDown={(e) => {
-                    if (e.key === "Enter") handleAddLandingBranch();
+                    if (e.key === "Enter") void handleAddLandingBranch();
                   }}
                 />
                 <Button
                   variant="outline"
                   size="compact"
-                  disabled={!landingBranchInput.trim() || isPending("landingBranches")}
+                  disabled={!landingBranchInput.trim() || isDisabled("landingBranches")}
                   onClick={handleAddLandingBranch}
                 >
                   <PlusIcon className="size-3.5" />
@@ -749,22 +795,20 @@ export function SpaceRulesSections({ spaceId }: { readonly spaceId: SpaceId }) {
                   <AlertDescription className="space-y-2">
                     <p>
                       {conflictingBranches.map((b) => `"${b}"`).join(", ")}{" "}
-                      {conflictingBranches.length === 1 ? "is" : "are"} in both auto-merge and
-                      protected branches. Protection always wins, so merges targeting{" "}
-                      {conflictingBranches.length === 1 ? "this branch" : "these branches"} will
-                      still ask for your approval.
+                      {conflictingBranches.length === 1 ? "matches" : "match"} a protected branch
+                      rule. Merging still requires your approval.
                     </p>
                     <div>
                       <Button
                         variant="outline"
                         size="xs"
-                        disabled={isPending("landingBranches")}
+                        disabled={isDisabled("landingBranches")}
                         onClick={() =>
                           void updatePolicy(
                             "landingBranches",
                             {
                               landingBranches: policy.landingBranches.filter(
-                                (b) => !protectedBranchSet.has(b),
+                                (b) => !conflictingBranches.includes(b),
                               ),
                             },
                             "Removed protected branches from auto-merge",
@@ -789,7 +833,7 @@ export function SpaceRulesSections({ spaceId }: { readonly spaceId: SpaceId }) {
               <LockIcon className="size-3.5 text-muted-foreground" />
             </span>
           }
-          description="Merges and pushes targeting these branches always open an Action for your explicit approval, even when auto-merge is enabled."
+          description={gt`Echo can push unprotected branches and open pull requests automatically. For protected branches, Echo asks before pushing, opening a pull request from that branch or merging into it. Use a branch name, a prefix like release/* or * for all branches.`}
         >
           <div className="space-y-2.5 pt-2.5 pb-2">
             <div className="flex flex-wrap gap-1.5">
@@ -805,7 +849,7 @@ export function SpaceRulesSections({ spaceId }: { readonly spaceId: SpaceId }) {
                     <Button
                       variant="ghost-muted"
                       size="icon-tiny"
-                      disabled={isPending("protectedBranches")}
+                      disabled={isDisabled("protectedBranches")}
                       aria-label={`Unprotect ${branch}`}
                       className="ml-0.5 rounded-xs"
                       onClick={() =>
@@ -827,15 +871,16 @@ export function SpaceRulesSections({ spaceId }: { readonly spaceId: SpaceId }) {
                 font="mono"
                 placeholder="Add protected branch (e.g. production)"
                 value={protectedBranchInput}
+                disabled={isDisabled("protectedBranches")}
                 onChange={(e) => setProtectedBranchInput(e.target.value)}
                 onKeyDown={(e) => {
-                  if (e.key === "Enter") handleAddProtectedBranch();
+                  if (e.key === "Enter") void handleAddProtectedBranch();
                 }}
               />
               <Button
                 variant="outline"
                 size="compact"
-                disabled={!protectedBranchInput.trim() || isPending("protectedBranches")}
+                disabled={!protectedBranchInput.trim() || isDisabled("protectedBranches")}
                 onClick={handleAddProtectedBranch}
               >
                 <PlusIcon className="size-3.5" />
@@ -845,9 +890,8 @@ export function SpaceRulesSections({ spaceId }: { readonly spaceId: SpaceId }) {
 
             {policy.landingMode !== "merge" && conflictingBranches.length > 0 ? (
               <p className="text-2xs text-warning-foreground">
-                Note: {conflictingBranches.join(", ")}{" "}
-                {conflictingBranches.length === 1 ? "is" : "are"} also listed in your saved
-                auto-merge branches; protection always takes precedence.
+                {conflictingBranches.join(", ")} {conflictingBranches.length === 1 ? "is" : "are"}{" "}
+                protected even if you enable auto-merge.
               </p>
             ) : null}
           </div>
@@ -868,7 +912,7 @@ export function SpaceRulesSections({ spaceId }: { readonly spaceId: SpaceId }) {
                 lockedProvider={null}
                 instanceEntries={pickerEntries}
                 modelOptionsByInstance={modelOptionsByInstance}
-                disabled={isPending("orchestratorProfile")}
+                disabled={isDisabled("orchestratorProfile")}
                 popupAlign="end"
                 triggerClassName={SETTINGS_PICKER_TRIGGER_CLASSNAME}
                 triggerAriaLabel="Orchestrator model"
@@ -884,7 +928,11 @@ export function SpaceRulesSections({ spaceId }: { readonly spaceId: SpaceId }) {
                   variant="outline"
                   size="xs"
                   disabled={!masterPresentation}
-                  title={masterPresentation ? undefined : "Connect to the Master to configure its providers."}
+                  title={
+                    masterPresentation
+                      ? undefined
+                      : "Connect to the Master to configure its providers."
+                  }
                   onClick={() => configureMasterProvider()}
                 >
                   Configure providers
@@ -901,7 +949,7 @@ export function SpaceRulesSections({ spaceId }: { readonly spaceId: SpaceId }) {
             control={
               <Select
                 value={selectedEffort?.id ?? ""}
-                disabled={isPending("orchestratorProfile")}
+                disabled={isDisabled("orchestratorProfile")}
                 onValueChange={(effort) => {
                   if (effort === null) return;
                   const { provider, model } = policy.orchestratorProfile;
@@ -930,7 +978,7 @@ export function SpaceRulesSections({ spaceId }: { readonly spaceId: SpaceId }) {
           machines={policy.machines}
           masterEnvironmentId={masterPresentation?.environmentId}
           selection={policy.workerModelSelection}
-          disabled={isPending("workerModelSelection")}
+          disabled={isDisabled("workerModelSelection")}
           onChange={(workerModelSelection) =>
             void updatePolicy("workerModelSelection", { workerModelSelection })
           }
@@ -941,7 +989,7 @@ export function SpaceRulesSections({ spaceId }: { readonly spaceId: SpaceId }) {
           control={
             <Select
               value={policy.threadRuntimeMode}
-              disabled={isPending("threadRuntimeMode")}
+              disabled={isDisabled("threadRuntimeMode")}
               onValueChange={(value) => {
                 if (!value) return;
                 const next = value as RuntimeMode;
@@ -981,8 +1029,9 @@ export function SpaceRulesSections({ spaceId }: { readonly spaceId: SpaceId }) {
                 <AlertTriangleIcon className="size-4" />
                 <AlertTitle>Full access enabled for worker threads</AlertTitle>
                 <AlertDescription>
-                  Worker agents will execute local commands on the host without prompting for
-                  approval. Protected branch and merge safeguards still apply.
+                  Workers can run commands without asking you. Echo’s branch rules apply to
+                  operations the orchestrator requests through Echo. They cannot restrict commands a
+                  worker runs directly.
                 </AlertDescription>
               </Alert>
             </div>
@@ -1036,7 +1085,7 @@ export function SpaceRulesSections({ spaceId }: { readonly spaceId: SpaceId }) {
                           variant="ghost-muted"
                           size="icon-xs"
                           aria-label="Move machine up"
-                          disabled={isPending("machines") || idx === 0}
+                          disabled={isDisabled("machines") || idx === 0}
                           onClick={() => moveMachine(idx, -1)}
                         >
                           <ArrowUpIcon className="size-3.5" />
@@ -1045,7 +1094,7 @@ export function SpaceRulesSections({ spaceId }: { readonly spaceId: SpaceId }) {
                           variant="ghost-muted"
                           size="icon-xs"
                           aria-label="Move machine down"
-                          disabled={isPending("machines") || idx === selectedMachineIds.length - 1}
+                          disabled={isDisabled("machines") || idx === selectedMachineIds.length - 1}
                           onClick={() => moveMachine(idx, 1)}
                         >
                           <ArrowDownIcon className="size-3.5" />
@@ -1054,7 +1103,7 @@ export function SpaceRulesSections({ spaceId }: { readonly spaceId: SpaceId }) {
                           variant="ghost-muted"
                           size="icon-xs"
                           aria-label="Remove machine from order"
-                          disabled={isPending("machines")}
+                          disabled={isDisabled("machines")}
                           onClick={() => toggleMachine(envId)}
                         >
                           <XIcon className="size-3.5" />
@@ -1078,7 +1127,7 @@ export function SpaceRulesSections({ spaceId }: { readonly spaceId: SpaceId }) {
                     key={env.environmentId}
                     variant="outline"
                     size="xs"
-                    disabled={isPending("machines")}
+                    disabled={isDisabled("machines")}
                     onClick={() => toggleMachine(env.environmentId)}
                   >
                     <span
@@ -1105,10 +1154,10 @@ export function SpaceRulesSections({ spaceId }: { readonly spaceId: SpaceId }) {
           <Button
             variant="ghost-muted"
             size="xs"
-            disabled={isPending("budgets:reset") || isDefaultBudgets}
+            disabled={isDisabled("budgets") || isDefaultBudgets}
             onClick={() =>
               void updatePolicy(
-                "budgets:reset",
+                "budgets",
                 { budgets: DEFAULT_SPACE_BUDGETS },
                 "Budgets reset to defaults",
               )
@@ -1138,7 +1187,7 @@ export function SpaceRulesSections({ spaceId }: { readonly spaceId: SpaceId }) {
                 value={policy.budgets[field.key]}
                 min={field.min}
                 max={field.max}
-                disabled={isPending(`budget:${field.key}`) || isPending("budgets:reset")}
+                disabled={isDisabled("budgets")}
                 onCommit={(next) => updateBudgetField(field.key, next)}
               />
             }
@@ -1156,6 +1205,7 @@ export function SpaceRulesSections({ spaceId }: { readonly spaceId: SpaceId }) {
           <Button
             variant="outline"
             size="xs"
+            disabled={!!readOnlyReason}
             onClick={() => {
               if (showAddRule) {
                 closeAddRuleForm();
@@ -1177,7 +1227,7 @@ export function SpaceRulesSections({ spaceId }: { readonly spaceId: SpaceId }) {
               className="flex-1"
               placeholder="e.g. Rebase on main before opening a pull request"
               value={newRuleInput}
-              disabled={isPending("rule:create")}
+              disabled={isDisabled("rule:create")}
               onChange={(e) => setNewRuleInput(e.target.value)}
               onKeyDown={(e) => {
                 if (e.key === "Enter" && newRuleInput.trim()) {
@@ -1191,7 +1241,7 @@ export function SpaceRulesSections({ spaceId }: { readonly spaceId: SpaceId }) {
             <div className="flex shrink-0 items-center gap-1.5">
               <Button
                 size="compact"
-                disabled={!newRuleInput.trim() || isPending("rule:create")}
+                disabled={!newRuleInput.trim() || isDisabled("rule:create")}
                 onClick={() => void handleAddRule()}
               >
                 Save rule
@@ -1210,7 +1260,7 @@ export function SpaceRulesSections({ spaceId }: { readonly spaceId: SpaceId }) {
           </p>
         ) : (
           rules.map((rule) => {
-            const rulePending = isPending(`rule:${rule.id}`);
+            const rulePending = isDisabled(`rule:${rule.id}`);
             return (
               <SettingsRow
                 key={rule.id}
@@ -1225,9 +1275,7 @@ export function SpaceRulesSections({ spaceId }: { readonly spaceId: SpaceId }) {
                       <InlineButton
                         tone="muted"
                         className="text-2xs"
-                        onClick={() =>
-                          openAction(rule.sourceActionId!, { spaceId })
-                        }
+                        onClick={() => openAction(rule.sourceActionId!, { spaceId })}
                       >
                         <span>From Action</span>
                         <ArrowUpRightIcon className="size-3" />

@@ -297,7 +297,9 @@ export class WakeDispatcher {
               dedupeKey,
               kind: "failed",
               rank: 15,
-              ask: `Daily orchestrator budget reached for ${space?.name ?? spaceId}`,
+              ask: space?.name
+                ? `Daily orchestrator budget reached for ${space.name}`
+                : "Daily orchestrator budget reached",
               summary: `${budget.reason ?? "Daily wake limit reached."} Automated orchestrator wakes are paused for today. Increase the daily budget in Space Policy or dismiss once reviewed.`,
               options: [{ id: "acknowledge", label: "Acknowledge", recommended: true }],
               steps: [],

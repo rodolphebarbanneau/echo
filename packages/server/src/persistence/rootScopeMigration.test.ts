@@ -60,7 +60,9 @@ describe("Root scope upgrade", () => {
     const store = open();
     const { db } = store.database;
     expect(Fs.readdirSync(Path.join(echoHome, "backups"))).toHaveLength(1);
-    expect(store.getSnapshot()).toMatchObject({
+    const snapshot = store.getSnapshot();
+    expect(snapshot.boardWidgets[0]).not.toHaveProperty("layout");
+    expect(snapshot).toMatchObject({
       revision: 20,
       rootOrchestratorThreadId: "thr_echo_kept",
       boards: [

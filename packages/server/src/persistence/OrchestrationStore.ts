@@ -2,13 +2,25 @@
 import { epochMillis, isoAt, nowIso } from "../time.ts";
 import * as Crypto from "node:crypto";
 import {
+  BOARD_LAYOUT_COLUMNS,
+  BOARD_LAYOUT_MAX_ROW,
+  BUILTIN_WIDGET_DEFS,
   DEFAULT_ORCHESTRATOR_PROFILE,
   DEFAULT_SPACE_BUDGETS,
   DEFAULT_PROTECTED_BRANCHES,
   EMPTY_WIDGET_CONFIG_DIGEST,
   ECHO_RPC_METHODS,
   EchoRpcError,
+  boardColumnRows,
+  boardColumnWidth,
+  groupBoardColumns,
+  normalizeBoardLayout,
+  placeBoardWidgetBeside,
+  removeBoardLayoutItem,
+  resolveBoardLayout,
+  sameBoardWidgetLayout,
   scopedThreadIdentityKey,
+  stackBoardWidget,
   type Action,
   type ActionId,
   type ActivityEntry,
@@ -16,10 +28,14 @@ import {
   type AnyWidgetSlug,
   type Board,
   type BoardId,
+  type BoardLayoutCommit,
+  type BoardLayoutItem,
+  type BoardLayoutUpdate,
   type BoardSlug,
+  type BoardTemplate,
   type BoardWidget,
   type BoardWidgetId,
-  type BuiltinWidgetSlug,
+  type BoardWidgetLayout,
   type Device,
   type DeviceGrant,
   type DeviceId,
@@ -91,24 +107,161 @@ export function widgetConfigDigest(config: BoardWidget["config"]): string {
     : sha256Hex(canonicalJson(config));
 }
 
-const BUILTIN_WIDGET_DEFS: ReadonlyArray<{
-  readonly slug: BuiltinWidgetSlug;
-  readonly defaultSize: WidgetSize;
-  readonly rootDefault?: boolean;
-  readonly spaceDefault?: boolean;
-}> = [
-  { slug: "brief", defaultSize: "xl", rootDefault: true, spaceDefault: true },
-  { slug: "by_space", defaultSize: "xl", rootDefault: true },
-  { slug: "goals", defaultSize: "xl", spaceDefault: true },
-  { slug: "in_progress", defaultSize: "l", rootDefault: true, spaceDefault: true },
-  { slug: "landed", defaultSize: "l", rootDefault: true, spaceDefault: true },
-  { slug: "handled_for_you", defaultSize: "l", rootDefault: true, spaceDefault: true },
-  { slug: "pull_requests", defaultSize: "l", rootDefault: true, spaceDefault: true },
-  { slug: "builds", defaultSize: "l", rootDefault: true, spaceDefault: true },
-  { slug: "usage_and_limits", defaultSize: "l", rootDefault: true },
-  { slug: "where_it_works", defaultSize: "s", spaceDefault: true },
-  { slug: "rules", defaultSize: "s", spaceDefault: true },
-];
+// Hidden placements keep their neighbours privately. A saved column alone
+// cannot distinguish a new line in a stack from a card beside another.
+type StackAnchor = {
+  above: BoardWidgetId | null;
+  below: BoardWidgetId | null;
+  left?: BoardWidgetId;
+  right?: BoardWidgetId;
+  peers?: readonly BoardWidgetId[];
+};
+type RestoreAnchor = { id: BoardWidgetId; row: number } | StackAnchor;
+
+function restoreAnchor(
+  items: readonly BoardLayoutItem[],
+  index: number,
+): RestoreAnchor | undefined {
+  const { id, layout } = items[index]!;
+  const following = items[index + 1];
+  if (layout.stack || following?.layout.stack) {
+    const column = groupBoardColumns(items).find((group) => group.some((card) => card.id === id))!;
+    const rows = boardColumnRows(column);
+    const y = rows.findIndex((line) => line.some((card) => card.id === id));
+    const line = rows[y]!;
+    const x = line.findIndex((card) => card.id === id);
+    // Hiding the only card above or below a split line dissolves the
+    // remaining line into ordinary columns. Keep its membership privately.
+    const peers = rows.length === 2 && line.length === 1 ? rows[1 - y] : undefined;
+    return {
+      above: rows[y - 1]?.at(-1)?.id ?? null,
+      below: rows[y + 1]?.[0]?.id ?? null,
+      ...(x > 0 && { left: line[x - 1]!.id }),
+      ...(x + 1 < line.length && { right: line[x + 1]!.id }),
+      ...(peers && peers.length > 1 && { peers: peers.map((peer) => peer.id) }),
+    };
+  }
+  // When the whole row disappears, reopen it before the same successor.
+  if (layout.column === 0 && following && following.layout.row > layout.row) {
+    return { id: following.id, row: following.layout.row };
+  }
+  return undefined;
+}
+
+function storedLayout(value: unknown) {
+  if (!value) return {};
+  const { anchor, ...layout } = JSON.parse(String(value)) as BoardWidgetLayout & {
+    anchor?: RestoreAnchor;
+  };
+  return { layout, anchor };
+}
+
+function restoreInStack(
+  items: readonly BoardLayoutItem[],
+  card: BoardLayoutItem,
+  anchor: StackAnchor,
+): readonly BoardLayoutItem[] | null {
+  const right = items.find((item) => item.id === anchor.right);
+  const horizontal = right ?? items.find((item) => item.id === anchor.left);
+  const below = items.find((item) => item.id === anchor.below);
+  const target = horizontal ?? below ?? items.find((item) => item.id === anchor.above);
+  if (!target) return null;
+
+  const side = target === right || target === below ? "before" : "after";
+  const staged = [...items, card];
+  const peers = anchor.peers;
+  if (peers) {
+    // Only regroup the original peers if they are still adjacent standalone
+    // columns in order. Never capture another card or tear apart a new stack.
+    const start = items.findIndex((item) => item.id === peers[0]);
+    if (start < 0) return null;
+    for (const [offset, id] of peers.entries()) {
+      const peer = items[start + offset];
+      if (
+        peer?.id !== id ||
+        peer.layout.row !== target.layout.row ||
+        peer.layout.stack ||
+        items[start + offset + 1]?.layout.stack
+      ) {
+        return null;
+      }
+      if (offset > 0) {
+        staged[start + offset] = {
+          id,
+          layout: { ...peer.layout, stack: offset, beside: true },
+        };
+      }
+    }
+  }
+  const next = horizontal
+    ? placeBoardWidgetBeside(staged, card.id, target.id, side)
+    : stackBoardWidget(staged, card.id, target.id, side, true);
+  // A drag can fit a card into a smaller slot, but restoring should preserve
+  // its saved width. A rejected insertion leaves the card on its staging row.
+  const restored = next.find((item) => item.id === card.id)?.layout;
+  return restored?.row === target.layout.row && restored.width === card.layout.width ? next : null;
+}
+
+function matchesPlacement(
+  widget: BoardWidget | undefined,
+  position: number,
+  size: WidgetSize,
+  layout: BoardWidgetLayout | null,
+): boolean {
+  return (
+    widget?.position === position &&
+    widget.size === size &&
+    sameBoardWidgetLayout(widget.layout, layout)
+  );
+}
+
+function validateLayoutUpdate(
+  current: ReadonlyMap<BoardWidgetId, BoardWidget>,
+  { expected, placements }: BoardLayoutUpdate,
+): void {
+  if (
+    expected.length !== current.size ||
+    new Set(expected.map((entry) => entry.boardWidgetId)).size !== current.size ||
+    expected.some(
+      ({ boardWidgetId, position, size, layout }) =>
+        !matchesPlacement(current.get(boardWidgetId), position, size, layout),
+    )
+  ) {
+    throw new EchoRpcError({
+      code: "conflict",
+      reason: "The board layout changed while you were editing. Reload the layout and try again.",
+    });
+  }
+  if (
+    placements.length !== current.size ||
+    new Set(placements.map((entry) => entry.boardWidgetId)).size !== current.size ||
+    placements.some((entry) => !current.has(entry.boardWidgetId))
+  ) {
+    throw new EchoRpcError({
+      code: "invalid_input",
+      reason: "Include each visible widget on this board exactly once.",
+    });
+  }
+  // Undo can restore a mix of manual and automatic placements. Only the manual
+  // slots reserve cells. Reject edits that would change when rendered.
+  const manual = placements.flatMap(({ boardWidgetId: id, layout }) =>
+    layout ? [{ id, layout }] : [],
+  );
+  const canonical = normalizeBoardLayout(manual);
+  if (
+    manual.some(
+      ({ layout }, index) =>
+        layout.column + layout.width > BOARD_LAYOUT_COLUMNS ||
+        !sameBoardWidgetLayout(layout, canonical[index]?.layout),
+    )
+  ) {
+    throw new EchoRpcError({
+      code: "invalid_input",
+      reason:
+        "Place widgets from the top left without gaps or overlaps. Keep cards in reading order within each stack and leave at most one blank row between groups.",
+    });
+  }
+}
 
 export const BUILTIN_WIDGET_SLUGS: ReadonlySet<string> = new Set<string>(
   BUILTIN_WIDGET_DEFS.map((d) => d.slug),
@@ -292,30 +445,7 @@ export class OrchestrationStore {
       const existingRoot = this.db
         .prepare(`SELECT id FROM board WHERE space_id IS NULL AND slug = 'board'`)
         .get() as { readonly id: string } | undefined;
-      if (!existingRoot) {
-        const boardId = "board_root_default" as BoardId;
-        this.db
-          .prepare(
-            `INSERT INTO board (id, space_id, slug, title, position) VALUES (?, NULL, 'board', 'Board', 0)`,
-          )
-          .run(boardId);
-        let pos = 0;
-        for (const def of BUILTIN_WIDGET_DEFS) {
-          if (!def.rootDefault) continue;
-          this.db
-            .prepare(
-              `INSERT INTO board_widget (id, board_id, widget_id, size, position, hidden, config_json)
-               VALUES (?, ?, ?, ?, ?, 0, '{}')`,
-            )
-            .run(
-              `bw_root_${def.slug}`,
-              boardId,
-              this.getWidgetBySlug(def.slug)!.id,
-              def.defaultSize,
-              pos++,
-            );
-        }
-      }
+      if (!existingRoot) this.insertInitialBoard("board_root_default" as BoardId, null, "default");
     });
   }
 
@@ -370,41 +500,6 @@ export class OrchestrationStore {
       this.insertPolicyRow(policy);
       emit({ kind: "space", value: space });
       emit({ kind: "policy", value: policy });
-
-      // Default space board
-      const boardId = newId("brd") as BoardId;
-      const board: Board = {
-        id: boardId,
-        spaceId: id,
-        slug: "board" as BoardSlug,
-        title: "Board",
-        position: 0,
-      };
-      this.db
-        .prepare(`INSERT INTO board (id, space_id, slug, title, position) VALUES (?, ?, ?, ?, ?)`)
-        .run(board.id, board.spaceId, board.slug, board.title, board.position);
-      emit({ kind: "board", value: board });
-      let pos = 0;
-      for (const def of BUILTIN_WIDGET_DEFS) {
-        if (!def.spaceDefault) continue;
-        const bw: BoardWidget = {
-          id: newId("bw") as BoardWidgetId,
-          boardId,
-          widgetId: `builtin_${def.slug}` as WidgetId,
-          size: def.defaultSize,
-          position: pos++,
-          hidden: false,
-          config: {},
-          configDigest: EMPTY_WIDGET_CONFIG_DIGEST,
-        };
-        this.db
-          .prepare(
-            `INSERT INTO board_widget (id, board_id, widget_id, size, position, hidden, config_json)
-             VALUES (?, ?, ?, ?, ?, 0, '{}')`,
-          )
-          .run(bw.id, bw.boardId, bw.widgetId, bw.size, bw.position);
-        emit({ kind: "board_widget", value: bw });
-      }
       return space;
     });
   }
@@ -2391,6 +2486,59 @@ export class OrchestrationStore {
     return row ? this.mapBoardWidget(row) : null;
   }
 
+  initializeBoard(actor: string, spaceId: SpaceId, template: BoardTemplate): Board {
+    const boardId = newId("brd") as BoardId;
+    return this.commit(actor, "board.created", "board", boardId, { spaceId, template }, (emit) => {
+      // Check inside the write transaction so two clients cannot seed the same Space.
+      if (this.db.prepare("SELECT 1 FROM board WHERE space_id = ? LIMIT 1").get(spaceId)) {
+        throw new EchoRpcError({
+          code: "conflict",
+          reason: "This Space already has a board. Refresh to see it.",
+        });
+      }
+      return this.insertInitialBoard(boardId, spaceId, template, emit);
+    });
+  }
+
+  private insertInitialBoard(
+    boardId: BoardId,
+    spaceId: SpaceId | null,
+    template: BoardTemplate,
+    emit?: (delta: EchoDeltaEntity) => void,
+  ): Board {
+    const board: Board = {
+      id: boardId,
+      spaceId,
+      slug: "board" as BoardSlug,
+      title: "Board",
+      position: 0,
+    };
+    this.insertBoard(board);
+    emit?.({ kind: "board", value: board });
+    if (template === "blank") return board;
+
+    const root = spaceId === null;
+    let position = 0;
+    for (const def of BUILTIN_WIDGET_DEFS) {
+      if (!(root ? def.rootDefault : def.spaceDefault)) continue;
+      const placement = this.insertBoardWidget({
+        id: (root ? `bw_root_${def.slug}` : newId("bw")) as BoardWidgetId,
+        boardId,
+        widgetId: this.getWidgetBySlug(def.slug)!.id,
+        size: def.defaultSize,
+        position: position++,
+      });
+      emit?.({ kind: "board_widget", value: placement });
+    }
+    return board;
+  }
+
+  private insertBoard(board: Board): void {
+    this.db
+      .prepare(`INSERT INTO board (id, space_id, slug, title, position) VALUES (?, ?, ?, ?, ?)`)
+      .run(board.id, board.spaceId, board.slug, board.title, board.position);
+  }
+
   createBoard(actor: string, spaceId: SpaceId | null, slug: BoardSlug, title: string): Board {
     const existingRows = this.db
       .prepare(
@@ -2399,6 +2547,12 @@ export class OrchestrationStore {
           : `SELECT slug FROM board WHERE space_id = ?`,
       )
       .all(...(spaceId === null ? [] : [spaceId])) as Array<{ readonly slug: string }>;
+    if (spaceId !== null && existingRows.length === 0) {
+      throw new EchoRpcError({
+        code: "conflict",
+        reason: "Choose the first board for this Space before adding another board.",
+      });
+    }
     const existingSlugs = new Set<string>(existingRows.map((r) => r.slug));
     // Reserve "board" exclusively for the default Root / space board.
     existingSlugs.add("board");
@@ -2438,9 +2592,7 @@ export class OrchestrationStore {
       board.id,
       { slug: board.slug, title },
       (emit) => {
-        this.db
-          .prepare(`INSERT INTO board (id, space_id, slug, title, position) VALUES (?, ?, ?, ?, ?)`)
-          .run(board.id, board.spaceId, board.slug, board.title, board.position);
+        this.insertBoard(board);
         emit({ kind: "board", value: board });
         return board;
       },
@@ -2509,6 +2661,18 @@ export class OrchestrationStore {
     });
   }
 
+  private insertBoardWidget(
+    placement: Pick<BoardWidget, "id" | "boardId" | "widgetId" | "size" | "position">,
+  ): BoardWidget {
+    this.db
+      .prepare(
+        `INSERT INTO board_widget (id, board_id, widget_id, size, position, hidden, config_json)
+         VALUES (?, ?, ?, ?, ?, 0, '{}')`,
+      )
+      .run(placement.id, placement.boardId, placement.widgetId, placement.size, placement.position);
+    return { ...placement, hidden: false, config: {}, configDigest: EMPTY_WIDGET_CONFIG_DIGEST };
+  }
+
   placeBoardWidget(
     actor: string,
     boardId: BoardId,
@@ -2519,29 +2683,21 @@ export class OrchestrationStore {
     const maxRow = this.db
       .prepare(`SELECT COALESCE(MAX(position), -1) AS maxPos FROM board_widget WHERE board_id = ?`)
       .get(boardId) as { readonly maxPos: number };
-    const bw: BoardWidget = {
-      id: newId("bw") as BoardWidgetId,
-      boardId,
-      widgetId,
-      size,
-      position: position ?? maxRow.maxPos + 1,
-      hidden: false,
-      config: {},
-      configDigest: EMPTY_WIDGET_CONFIG_DIGEST,
-    };
+    const id = newId("bw") as BoardWidgetId;
     return this.commit(
       actor,
       "board.widget_placed",
       "board_widget",
-      bw.id,
+      id,
       { boardId, widgetId },
       (emit) => {
-        this.db
-          .prepare(
-            `INSERT INTO board_widget (id, board_id, widget_id, size, position, hidden, config_json)
-           VALUES (?, ?, ?, ?, ?, 0, '{}')`,
-          )
-          .run(bw.id, bw.boardId, bw.widgetId, bw.size, bw.position);
+        const bw = this.insertBoardWidget({
+          id,
+          boardId,
+          widgetId,
+          size,
+          position: position ?? maxRow.maxPos + 1,
+        });
         emit({ kind: "board_widget", value: bw });
         return bw;
       },
@@ -2558,11 +2714,8 @@ export class OrchestrationStore {
       | undefined;
     if (!row) throw new Error(`BoardWidget not found: ${boardWidgetId}`);
     const current = this.mapBoardWidget(row);
-    const updated: BoardWidget = {
-      ...current,
-      ...patch,
-      configDigest: patch.config ? widgetConfigDigest(patch.config) : current.configDigest,
-    };
+    const size = patch.size ?? current.size;
+    const savedAnchor = current.hidden ? storedLayout(row.layout_json).anchor : undefined;
     return this.commit(
       actor,
       "board.widget_updated",
@@ -2570,31 +2723,216 @@ export class OrchestrationStore {
       boardWidgetId,
       { ...patch },
       (emit) => {
-        this.db
+        let position = patch.position ?? current.position;
+        let layout =
+          size === current.size && position === current.position ? current.layout : undefined;
+        let anchor = savedAnchor;
+        if (!current.hidden && current.layout && (patch.hidden === true || !layout)) {
+          // A direct size or position change returns this widget to automatic
+          // placement. Its former stack still needs contiguous positions.
+          const previous = this.closePlacementGaps([current], emit);
+          // Older sparse layouts can differ from the normalized slots the user saw.
+          if (layout) {
+            const index = previous.findIndex((item) => item.id === boardWidgetId);
+            layout = previous[index]!.layout;
+            anchor = restoreAnchor(previous, index);
+            if (anchor) position = index;
+          } else if (patch.position === undefined) {
+            position = previous.length - 1;
+          }
+        } else if (current.hidden && patch.hidden === false) {
+          ({ position, layout } = this.restorePlacement(
+            current,
+            position,
+            layout,
+            savedAnchor,
+            emit,
+          ));
+          anchor = undefined;
+        }
+        const row = this.db
           .prepare(
-            `UPDATE board_widget SET size = ?, position = ?, hidden = ?, config_json = ? WHERE id = ?`,
+            `UPDATE board_widget SET size = ?, position = ?, hidden = ?, config_json = ?,
+              layout_json = ?
+             WHERE id = ? RETURNING *`,
           )
-          .run(
-            updated.size,
-            updated.position,
-            updated.hidden ? 1 : 0,
-            JSON.stringify(updated.config),
-            updated.id,
-          );
+          .get(
+            size,
+            position,
+            (patch.hidden ?? current.hidden) ? 1 : 0,
+            JSON.stringify(patch.config ?? current.config),
+            layout ? JSON.stringify({ ...layout, anchor }) : null,
+            boardWidgetId,
+          )!;
+        const updated = this.mapBoardWidget(row);
         emit({ kind: "board_widget", value: updated });
         return updated;
       },
     );
   }
 
+  private visibleBoardWidgets(boardId: BoardId): BoardWidget[] {
+    return this.db
+      .prepare("SELECT * FROM board_widget WHERE board_id = ? AND hidden = 0 ORDER BY position, id")
+      .all(boardId)
+      .map((row) => this.mapBoardWidget(row));
+  }
+
+  private layoutWriter(emit: (delta: EchoDeltaEntity) => void) {
+    const move = this.db.prepare(
+      `UPDATE board_widget SET position = ?, size = ?, layout_json = ? WHERE id = ? RETURNING *`,
+    );
+    return (
+      widget: BoardWidget,
+      position: number,
+      size: WidgetSize,
+      layout: BoardWidgetLayout | null,
+    ) => {
+      if (matchesPlacement(widget, position, size, layout)) return;
+      const updated = this.mapBoardWidget(
+        move.get(position, size, layout && JSON.stringify(layout), widget.id)!,
+      );
+      emit({ kind: "board_widget", value: updated });
+    };
+  }
+
+  // Resolve all removals on a single board before publishing its final sibling
+  // positions, and return the original visual slots so hide can be reversed.
+  private closePlacementGaps(
+    removed: readonly BoardWidget[],
+    emit: (delta: EchoDeltaEntity) => void,
+  ): readonly BoardLayoutItem[] {
+    const manual = removed.find((entry) => entry.layout && !entry.hidden);
+    if (!manual) return [];
+    const visible = this.visibleBoardWidgets(manual.boardId);
+    const current = new Map(visible.map((entry) => [entry.id, entry]));
+    const previous = resolveBoardLayout(visible);
+    let next = previous;
+    for (const entry of removed) {
+      if (!entry.hidden) next = removeBoardLayoutItem(next, entry.id);
+    }
+    const move = this.layoutWriter(emit);
+    next.forEach((item, index) => {
+      const source = current.get(item.id)!;
+      move(source, index, source.size, item.layout);
+    });
+    return previous;
+  }
+
+  private restorePlacement(
+    widget: BoardWidget,
+    position: number,
+    layout: BoardWidgetLayout | undefined,
+    anchor: RestoreAnchor | undefined,
+    emit: (delta: EchoDeltaEntity) => void,
+  ) {
+    const visible = this.visibleBoardWidgets(widget.boardId);
+    const append = (visible.at(-1)?.position ?? -1) + 1;
+    if (!layout) {
+      const taken = visible.some((entry) => entry.position === position);
+      return { position: taken ? append : position, layout };
+    }
+    // A board reset while this widget was hidden removed all saved slots.
+    // Reintroducing just this one would move every automatic widget below it.
+    if (visible.length && visible.every((entry) => !entry.layout)) {
+      return { position: append, layout: undefined };
+    }
+
+    const current = new Map(visible.map((entry) => [entry.id, entry]));
+    const next = this.reinsertPlacement(current, widget, position, layout, anchor);
+    if (next.at(-1)!.layout.row > BOARD_LAYOUT_MAX_ROW) {
+      throw new EchoRpcError({
+        code: "conflict",
+        reason: "Make room on this board before restoring the widget.",
+      });
+    }
+    const move = this.layoutWriter(emit);
+    next.forEach((item, index) => {
+      if (item.id === widget.id) return;
+      const source = current.get(item.id)!;
+      move(source, index, source.size, item.layout);
+    });
+    const index = next.findIndex((entry) => entry.id === widget.id);
+    return { position: index, layout: next[index]!.layout };
+  }
+
+  private reinsertPlacement(
+    current: ReadonlyMap<BoardWidgetId, BoardWidget>,
+    widget: BoardWidget,
+    position: number,
+    saved: BoardWidgetLayout,
+    anchor: RestoreAnchor | undefined,
+  ): readonly BoardLayoutItem[] {
+    // Reserve automatic additions too. If both neighbours disappeared, restore
+    // as a standalone card rather than joining a different stack by accident.
+    const items = resolveBoardLayout([...current.values()]);
+    const { stack: _stack, beside: _beside, ...layout } = saved;
+    if (anchor && "above" in anchor && items.length) {
+      const row = items.at(-1)!.layout.row + 1;
+      const card = { id: widget.id, layout: { ...layout, row, column: 0 } };
+      const next = restoreInStack(items, card, anchor);
+      if (next) return next;
+    }
+    // Only reopen a row when the same successor still starts at this position.
+    // A shared row or an intervening rearrangement uses the available space below.
+    const following = items[position];
+    const reopen =
+      anchor &&
+      "row" in anchor &&
+      following?.id === anchor.id &&
+      following.layout.column === 0 &&
+      following.layout.row <= anchor.row &&
+      (items[position - 1]?.layout.row ?? -1) < layout.row
+        ? anchor.row - following.layout.row
+        : 0;
+    // Reverse the slide only when the whole suffix still fits. A resized card
+    // crossing the insertion point from the left must stay where it was put.
+    const row = groupBoardColumns(items.filter((entry) => entry.layout.row === layout.row));
+    const used = row.reduce((sum, column) => sum + boardColumnWidth(column), 0);
+    const slide =
+      row.some(([head]) => head!.layout.column === layout.column) &&
+      used + layout.width <= BOARD_LAYOUT_COLUMNS;
+    const reserved = items.map(({ id, layout: slot }, index) => ({
+      ...current.get(id)!,
+      layout:
+        reopen && index >= position
+          ? { ...slot, row: slot.row + reopen }
+          : slide && slot.row === layout.row && slot.column >= layout.column
+            ? { ...slot, column: slot.column + layout.width }
+            : slot,
+      position: index,
+    }));
+    return resolveBoardLayout([
+      ...reserved,
+      { ...widget, layout, position: reserved.length, hidden: false },
+    ]);
+  }
+
+  setBoardLayout(actor: string, update: BoardLayoutUpdate): BoardLayoutCommit {
+    const { boardId, placements } = update;
+    this.commit(actor, "board.layout_updated", "board", boardId, {}, (emit) => {
+      if (!this.getBoard(boardId)) {
+        throw new EchoRpcError({ code: "not_found", reason: `Board not found: ${boardId}` });
+      }
+      const visible = this.visibleBoardWidgets(boardId);
+      const current = new Map(visible.map((widget) => [widget.id, widget]));
+      validateLayoutUpdate(current, update);
+      const move = this.layoutWriter(emit);
+      placements.forEach(({ boardWidgetId, size, layout }, position) => {
+        move(current.get(boardWidgetId)!, position, size, layout);
+      });
+    });
+    return { revision: this.database.getRevision() };
+  }
+
   removeBoardWidget(actor: string, boardWidgetId: BoardWidgetId): boolean {
     return this.commit(actor, "board.widget_removed", "board_widget", boardWidgetId, {}, (emit) => {
-      const res = this.db.prepare(`DELETE FROM board_widget WHERE id = ?`).run(boardWidgetId);
-      if (Number(res.changes) > 0) {
-        emit({ kind: "board_widget_deleted", id: boardWidgetId });
-        return true;
-      }
-      return false;
+      const widget = this.getBoardWidget(boardWidgetId);
+      if (!widget) return false;
+      this.closePlacementGaps([widget], emit);
+      this.db.prepare(`DELETE FROM board_widget WHERE id = ?`).run(boardWidgetId);
+      emit({ kind: "board_widget_deleted", id: boardWidgetId });
+      return true;
     });
   }
 
@@ -2695,12 +3033,18 @@ export class OrchestrationStore {
       { slug: existing.slug },
       (emit) => {
         const placements = this.db
-          .prepare(`SELECT id FROM board_widget WHERE widget_id = ?`)
-          .all(widgetId) as Array<{ readonly id: string }>;
+          .prepare(
+            `SELECT * FROM board_widget WHERE widget_id = ? ORDER BY board_id, position DESC, id DESC`,
+          )
+          .all(widgetId)
+          .map((row) => this.mapBoardWidget(row));
+        for (const removed of Map.groupBy(placements, (entry) => entry.boardId).values()) {
+          this.closePlacementGaps(removed, emit);
+        }
         const res = this.db.prepare(`DELETE FROM widget WHERE id = ?`).run(widgetId);
         if (Number(res.changes) === 0) return false;
         for (const p of placements) {
-          emit({ kind: "board_widget_deleted", id: p.id as BoardWidgetId });
+          emit({ kind: "board_widget_deleted", id: p.id });
         }
         emit({ kind: "widget_deleted", id: widgetId });
         return true;
@@ -2912,7 +3256,7 @@ export class OrchestrationStore {
       threadAssignments: all("thread_assignment").map((r) => this.mapThreadAssignment(r)),
       managedThreads: all("managed_thread").map((r) => this.mapManagedThread(r)),
       boards: all("board", "ORDER BY position ASC").map((r) => this.mapBoard(r)),
-      boardWidgets: all("board_widget", "ORDER BY position ASC").map((r) => this.mapBoardWidget(r)),
+      boardWidgets: all("board_widget", "ORDER BY position, id").map((r) => this.mapBoardWidget(r)),
       widgets: all("widget", "ORDER BY slug ASC").map((r) => this.mapWidget(r)),
       widgetApprovals: all("widget_approval").map((r) => this.mapWidgetApproval(r)),
       widgetSnapshots: all("widget_snapshot").map((r) => this.mapWidgetSnapshot(r)),
@@ -3174,12 +3518,14 @@ export class OrchestrationStore {
 
   private mapBoardWidget(r: Record<string, unknown>): BoardWidget {
     const config: BoardWidget["config"] = JSON.parse(String(r.config_json));
+    const { layout } = storedLayout(r.layout_json);
     return {
       id: r.id as BoardWidgetId,
       boardId: r.board_id as BoardId,
       widgetId: r.widget_id as WidgetId,
       size: r.size as WidgetSize,
       position: Number(r.position),
+      ...(layout && { layout }),
       hidden: Boolean(r.hidden),
       config,
       configDigest: widgetConfigDigest(config),

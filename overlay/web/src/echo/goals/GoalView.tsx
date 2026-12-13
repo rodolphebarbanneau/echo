@@ -1,5 +1,6 @@
 import { managedThreadKey } from "@echo/client-runtime/sync";
 import { useOpenAction } from "../actions/useActionOrigin";
+import { actionKindBadgeVariant, actionKindLabel } from "../actions/ActionView.logic";
 import { selectActionsForCheck, selectOpenActions } from "@echo/client-runtime/state/actions";
 import {
   deriveCheckActivity,
@@ -10,7 +11,6 @@ import {
 import { selectSpaceProjects } from "@echo/client-runtime/state/spaces";
 import {
   ECHO_RPC_METHODS,
-  type Action,
   type CheckDecider,
   type DerivedCheckActivity,
   type SpaceId,
@@ -58,6 +58,7 @@ import {
 } from "../components/EchoBrand";
 import { PageHeader } from "../components/PageHeader";
 import { Breadcrumb } from "../components/WorkspacePath";
+import { GoalTitleMenu } from "../components/DecisionBreadcrumbs";
 import { useEcho } from "../EchoProvider";
 import { internalThreadPredicate } from "../sidebar/scope";
 import { projectKey } from "../sidebar/workspaces";
@@ -198,34 +199,6 @@ const VERIFIER_KIND_LABELS: Record<VerifierKind, string> = {
   file_exists: "File exists",
   command: "Command",
 };
-
-function actionKindLabel(kind: Action["kind"]): string {
-  switch (kind) {
-    case "approval":
-      return "Approval";
-    case "input":
-      return "Needs input";
-    case "review":
-      return "Review";
-    case "failed":
-      return "Failed";
-  }
-}
-
-function actionKindBadgeVariant(
-  kind: Action["kind"],
-): "warning" | "info" | "success" | "error" {
-  switch (kind) {
-    case "approval":
-      return "warning";
-    case "input":
-      return "info";
-    case "review":
-      return "success";
-    case "failed":
-      return "error";
-  }
-}
 
 function activityStateTextClass(activity: DerivedCheckActivity): string {
   switch (activity) {
@@ -1306,7 +1279,12 @@ export function GoalView({
       <PageHeader
         space={space}
         left={
-          <Breadcrumb ariaLabel="Goal path" space={space ?? undefined} label={goal.title} icon={<TargetIcon />} />
+          <Breadcrumb ariaLabel="Goal path" space={space ?? undefined} label={goal.title}
+            current={<GoalTitleMenu goal={goal} onSelect={(id) => void navigate({
+              to: "/echo/spaces/$spaceId/goals/$goalId",
+              params: { spaceId: goal.spaceId, goalId: id },
+            })} />}
+          />
         }
         right={
           <div className="flex items-center gap-1">
@@ -1541,7 +1519,7 @@ export function GoalView({
                 >
                   <div className="flex min-w-0 items-center gap-2.5">
                     <Badge variant={actionKindBadgeVariant(action.kind)} size="sm">
-                      {actionKindLabel(action.kind)}
+                      {actionKindLabel(action)}
                     </Badge>
                     <span className="truncate text-sm font-medium text-foreground">
                       {action.ask}

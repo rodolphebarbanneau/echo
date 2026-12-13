@@ -7,7 +7,7 @@ import { useOrchestratorPanelStore } from "../stores/orchestratorPanelStore";
 import { extractThreadRouteRef } from "../sidebar/scope";
 import { threadRouteState } from "../sidebar/threadRouteState";
 import { boardDestination, resolveEchoRouteTarget } from "../routes/echoRoutes";
-import { orbitLayoutStorageKey, readPersistedOrbitLayout } from "../stores/orbitLayoutStore";
+import { useOrbitLayoutStore } from "../stores/useOrbitLayoutStore";
 import { canBeginAction, getNextActionAfterRemoval, type SnoozePreset } from "./ActionView.logic";
 import {
   actionOriginForLink,
@@ -32,10 +32,9 @@ export function useActionOrigin(): ActionOrigin | null {
   return entry && entry.origin.masterId === activeMasterEnvironmentId ? entry.origin : null;
 }
 
-function savedClustersFor(origin: ActionOrigin) {
-  return origin.collection.kind === "cluster" && origin.masterId
-    ? readPersistedOrbitLayout(orbitLayoutStorageKey(origin.masterId)).clusters
-    : [];
+function useSourceClusters(origin: ActionOrigin) {
+  const grouped = origin.collection.kind === "cluster";
+  return useOrbitLayoutStore((layout) => grouped ? layout.clusters : undefined);
 }
 
 /** A sidebar card starts a workspace queue. During triage it mirrors the
@@ -53,7 +52,7 @@ export function useOpenActionQueue(spaceId: SpaceId | null) {
           masterId: activeMasterEnvironmentId,
           returnTo: null,
         };
-  const queue = selectActionQueue(state, origin, savedClustersFor(origin));
+  const queue = selectActionQueue(state, origin, useSourceClusters(origin));
   return {
     ...queue,
     actions: useOrderedActions(queue.actions, origin.spaceId),
@@ -177,7 +176,8 @@ export function useActionQueue(
     actionOriginForLink(state, action, presentation, activeMasterEnvironmentId),
   );
   const origin = stored ?? direct;
-  const source = selectActionQueue(state, origin, clusters ?? savedClustersFor(origin));
+  const saved = useSourceClusters(origin);
+  const source = selectActionQueue(state, origin, clusters ?? saved);
   const queue = {...source, actions: useOrderedActions(source.actions, origin.spaceId)};
   const goTo = useNavigateAction();
   const leave = useLeaveAction();

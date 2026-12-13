@@ -14,11 +14,13 @@ import {
 } from "@t3tools/contracts";
 import {
   ECHO_RPC_METHODS,
+  effectClassOf,
   type Action,
   type BoardId,
   type BoardSlug,
   type EchoDeltaEntity,
   type SpaceId,
+  type EffectId,
   type EffectPayload,
   type EnvironmentId,
   type FleetEventId,
@@ -41,7 +43,12 @@ import type { GatewayThreadShell, T3Gateway } from "../fleet/T3Gateway.ts";
 import { extractPendingRequestDetail } from "../fleet/T3GatewayLive.ts";
 import type { EchoAuthenticatedUser, EchoHost } from "../host/EchoHost.ts";
 import { OrchestrationDatabase } from "../persistence/OrchestrationDatabase.ts";
-import { OrchestrationStore, newId } from "../persistence/OrchestrationStore.ts";
+import {
+  OrchestrationStore,
+  canonicalJson,
+  newId,
+  sha256Hex,
+} from "../persistence/OrchestrationStore.ts";
 import { parseWidgetJsonBundle, parseWidgetZipBase64 } from "../widgets/WidgetBundle.ts";
 import { ChangeFeed } from "./ChangeFeed.ts";
 import { OrchestrationEngine } from "./OrchestrationEngine.ts";
@@ -383,6 +390,192 @@ describe("OrchestrationEngine P0/P1 hardening & new RPCs", () => {
     expect(executedEffects).toMatchObject([{ kind: "answer_request", text: "No thanks" }]);
     expect(engine.store.getGoal(goal.id)).toEqual(goal);
   });
+
+  it("rechecks automation and branch restrictions on recovery without changing command IDs", async () => {
+    const sent: string[] = [];
+    const { engine } = createEngineFixture({
+      executeEffect: async (_, commandId) => {
+        sent.push(commandId);
+        return {};
+      },
+    });
+    const { store, executor } = engine;
+    const { id: spaceId } = store.createSpace({ actor: "user", name: "Recovery", color: "#123" });
+    const environmentId = "env_master" as EnvironmentId;
+    const threadId = "thr_worker" as ThreadId;
+    const projectId = "project" as ProjectId;
+    store.addSpaceProject("user", spaceId, environmentId, projectId);
+    store.upsertManagedThread("user", {
+      spaceId,
+      environmentId,
+      threadId,
+      launchedByEcho: true,
+      managed: true,
+      purpose: "work",
+      autoFollowUps: 0,
+      reviewRound: 0,
+    });
+    const pending = (payload: EffectPayload) => {
+      const id = newId("eff") as EffectId;
+      return store.recordEffect(
+        "test",
+        {
+          id,
+          actionId: null,
+          wakeId: null,
+          effectClass: effectClassOf(payload.kind),
+          kind: payload.kind,
+          payload,
+          payloadDigest: sha256Hex(canonicalJson(payload)),
+          gateVerdict: "allow",
+          gateReason: "Allowed before restart",
+          status: "executing",
+          t3CommandId: `echo:${id}`,
+          attempts: 1,
+          createdAt: nowIso(),
+          finishedAt: null,
+        },
+        spaceId,
+      );
+    };
+    const worker = { environmentId, threadId };
+    const project = { ...worker, projectId, branch: "release/1" };
+    pending({ kind: "launch_thread", environmentId, projectId, prompt: "Start", purpose: "work" });
+    pending({ kind: "send_message", ...worker, message: "Continue" });
+    pending({
+      kind: "answer_request",
+      ...worker,
+      source: "t3_request",
+      requestId: "q",
+      text: "OK",
+    });
+    pending({ kind: "publish_branch", ...project, force: false });
+    pending({ kind: "open_pr", ...project, baseBranch: "main", title: "Test", body: "" });
+    const permitted = pending({
+      kind: "publish_branch",
+      ...project,
+      branch: "feature",
+      force: false,
+    });
+    store.updatePolicy("user", spaceId, {
+      handleSmallThings: false,
+      protectedBranches: ["main", "release/*"],
+    });
+    expect(await executor.recoverInFlightEffects()).toBe(6);
+    expect(await executor.recoverInFlightEffects()).toBe(0);
+    expect(sent).toEqual([permitted.t3CommandId]);
+    for (const effect of store.getSnapshot().effects) {
+      expect(effect.attempts).toBe(2);
+      expect(effect.status).toBe(effect.id === permitted.id ? "done" : "failed");
+    }
+
+    const approval = await executor.proposeAutomatedEffect({
+      actor: "test",
+      spaceId,
+      wakeId: null,
+      askTitle: "Open PR?",
+      summary: "Review the release.",
+      payload: { kind: "open_pr", ...project, baseBranch: "main", title: "Test", body: "" },
+    });
+    expect(approval.outcome).toBe("needs_approval");
+    expect(sent).toHaveLength(1);
+    await engine.handleRpc(ADMIN_A, ECHO_RPC_METHODS.actionsResolve, {
+      actionId: approval.action!.id,
+      resolution: { optionId: "approve" },
+    });
+    expect(sent).toHaveLength(2);
+
+    // Automation remains enabled, but the Space lowered its runtime permissions.
+    store.updatePolicy("user", spaceId, {
+      handleSmallThings: true,
+      threadRuntimeMode: "full-access",
+    });
+    const launch = {
+      kind: "launch_thread",
+      environmentId,
+      projectId,
+      prompt: "Start",
+      purpose: "work",
+    } as const;
+    const stale = pending({ ...launch, runtimeMode: "full-access" });
+    const review = pending({ ...launch, purpose: "review", runtimeMode: "approval-required" });
+    store.updatePolicy("user", spaceId, { threadRuntimeMode: "auto" });
+    expect(await executor.recoverInFlightEffects()).toBe(2);
+    expect(sent.slice(2)).toEqual([review.t3CommandId]);
+    expect(store.getSnapshot().effects).toContainEqual(
+      expect.objectContaining({ id: stale.id, status: "failed" }),
+    );
+
+    const legacy = pending(launch);
+    const supervised = pending({ ...launch, runtimeMode: "approval-required" });
+    store.updatePolicy("user", spaceId, { threadRuntimeMode: "approval-required" });
+    expect(await executor.recoverInFlightEffects()).toBe(2);
+    expect(sent.slice(3)).toEqual([supervised.t3CommandId]);
+    expect(store.getSnapshot().effects).toContainEqual(
+      expect.objectContaining({ id: legacy.id, status: "failed" }),
+    );
+  });
+
+  it.each([
+    { protectAt: null, outcome: "executed" },
+    { protectAt: 1, outcome: "needs_approval" },
+    { protectAt: 2, outcome: "refused" },
+  ])(
+    "returns $outcome for an automated merge with branch protection added on read $protectAt",
+    async ({ protectAt, outcome }) => {
+      let reads = 0;
+      const { engine, executedEffects } = createEngineFixture({
+        readPullRequest: async () => {
+          if (++reads === protectAt) {
+            engine.store.updatePolicy("user", spaceId, { protectedBranches: ["staging"] });
+          }
+          return {
+            number: 7,
+            repository: "echo/app",
+            url: "https://github.com/echo/app/pull/7",
+            title: "PR 7",
+            state: "open",
+            headSha: "sha_current",
+            baseBranch: "staging",
+            checks: [],
+            allChecksGreen: true,
+          };
+        },
+      });
+      const { id: spaceId } = engine.store.createSpace({
+        actor: "user",
+        name: "Merge",
+        color: "#123",
+      });
+      const environmentId = "env_master" as EnvironmentId;
+      const projectId = "project" as ProjectId;
+      engine.store.addSpaceProject("user", spaceId, environmentId, projectId);
+      engine.store.updatePolicy("user", spaceId, {
+        landingMode: "merge",
+        landingBranches: ["staging"],
+      });
+      const result = await engine.executor.proposeAutomatedEffect({
+        actor: "test",
+        spaceId,
+        wakeId: null,
+        askTitle: "Merge?",
+        summary: "Reviewed",
+        reviewClean: true,
+        payload: {
+          kind: "merge_pr",
+          environmentId,
+          projectId,
+          pullRequestNumber: 7,
+          method: "squash",
+          expectedHeadSha: "sha_current",
+          targetBranch: "staging",
+        },
+      });
+      expect(result.outcome).toBe(outcome);
+      expect(executedEffects).toHaveLength(protectAt === null ? 1 : 0);
+      if (protectAt) expect(result.reason).toMatch(/protected/);
+    },
+  );
 
   it("only executes the explicitly approved review effect and checks rule permissions first", async () => {
     const { engine, executedEffects } = createEngineFixture();
@@ -1281,8 +1474,9 @@ describe("OrchestrationEngine P0/P1 hardening & new RPCs", () => {
     });
     expect(nonClean.state).toBe("ready_for_human");
     expect(nonClean.action?.summary).toContain("remaining notes");
-    // Empty fromBranch fell back cleanly to threadId ("thr_m1") instead of empty string!
-    expect(nonClean.action?.ask).toContain("thr_m1");
+    // Missing branch and title must not expose the routing key in the heading.
+    expect(nonClean.action?.ask).toBe("Review worker changes");
+    expect(nonClean.action?.threadId).toBe("thr_m1");
 
     // 7. WakeDispatcher recovers stale inFlight locks past TTL
     const mirror = new FleetMirror(store, gateway);

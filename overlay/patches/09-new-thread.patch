@@ -145,15 +145,6 @@ diff --git a/apps/web/src/components/CommandPalette.tsx b/apps/web/src/component
          ? {
              allOptions: {
                rootGroups,
-@@ -2207,7 +2213,7 @@
-   );
-   // Jump shortcuts number the project rows as shown, so a pin cannot move a number to another row.
-   const filteredGroups = searchedGroups.map((group) => {
--    if (group.value !== NEW_THREAD_IN_GROUP) return group;
-+    if (group.value !== NEW_THREAD_IN_GROUP && group.value !== "other-projects") return group;
-     const jumpItems = new Map(
-       enumerateCommandPaletteItems(
-         group.items.filter(
 @@ -2346,6 +2352,8 @@
            input: { projectId: existing.id, archived: false },
          }).then((result) => reportProjectFailure(gt`Failed to unarchive project`, result));
@@ -212,6 +203,34 @@ diff --git a/apps/web/src/components/CommandPalette.tsx b/apps/web/src/component
      workspaceFolder !== null
        ? gt`Choose a workspace folder`
        : newProjectFlow !== null
+@@ -3654,6 +3669,7 @@
+           rows={resultRows.rows}
+           listRef={resultListRef}
+           highlightedItemValue={highlightedItemValue}
++          onMouseMove={spaceCommands.initialHover(highlightClearedRef, resultRows.itemValues[0], setHighlightedItemValue)}
+           isActionsOnly={isActionsOnly}
+           keybindings={keybindings}
+           onExecuteItem={executeItem}
+diff --git a/apps/web/src/components/CommandPaletteResults.tsx b/apps/web/src/components/CommandPaletteResults.tsx
+--- a/apps/web/src/components/CommandPaletteResults.tsx
++++ b/apps/web/src/components/CommandPaletteResults.tsx
+@@ -114,6 +114,7 @@
+ }
+
+ interface CommandPaletteVirtualizedResultsProps extends Omit<CommandPaletteResultsProps, "groups"> {
++  onMouseMove?: React.MouseEventHandler<HTMLElement> | undefined;
+   rows: ReadonlyArray<CommandPaletteRow>;
+   listRef: RefObject<LegendListRef | null>;
+ }
+@@ -146,7 +147,7 @@
+   }
+
+   return (
+-    <CommandListVirtualized>
++    <CommandListVirtualized onMouseMove={props.onMouseMove}>
+       <LegendList<CommandPaletteRow>
+         ref={scrollRef}
+         data={props.rows}
 diff --git a/apps/web/src/components/Sidebar.browser.test.tsx b/apps/web/src/components/Sidebar.browser.test.tsx
 --- a/apps/web/src/components/Sidebar.browser.test.tsx
 +++ b/apps/web/src/components/Sidebar.browser.test.tsx
@@ -315,17 +334,15 @@ diff --git a/apps/web/src/shortcuts/chatRouteCommands.test.ts b/apps/web/src/sho
      { mode: "boring", count: 2, command: "chat.newLocal", picker: false },
    ] as const)("$mode sidebar, $count projects, $command: picker=$picker", (scenario) => {
      using _settings = vi.spyOn(settings, "getClientSettings").mockReturnValue({
-@@ -44,14 +43,18 @@ describe("new thread commands", () => {
+@@ -44,14 +43,16 @@ describe("new thread commands", () => {
      using _projects = vi
        .spyOn(entities, "readProjects")
        .mockReturnValue([project("active"), project("idle")].slice(0, scenario.count));
 -    using _ready = vi
 -      .spyOn(projectsState, "defaultProjectFallbackReadyAtom")
 -      .mockReturnValue(Atom.make(true));
-+    const thread = makeThreadFixture({
-+      environmentId: EnvironmentId.make("local"),
-+      projectId: ProjectId.make("active"),
-+    });
++    const { environmentId, id: projectId } = project("active");
++    const thread = makeThreadFixture({ environmentId, projectId });
 +    using _thread = vi.spyOn(entities, "readThreadShell").mockReturnValue(thread);
      using storedProject = vi.spyOn(storage, "getLocalStorageItem").mockReturnValue("local:active");
      using openPicker = vi.spyOn(commandPalette, "openCommandPalette").mockImplementation(() => {});
@@ -339,7 +356,7 @@ diff --git a/apps/web/src/shortcuts/chatRouteCommands.test.ts b/apps/web/src/sho
      using stack = new DisposableStack();
      stack.defer(installChatRouteCommands(router));
      const commands = register.mock.calls[0]![0];
-@@ -69,14 +72,14 @@ describe("new thread commands", () => {
+@@ -69,14 +70,14 @@ describe("new thread commands", () => {
      } else {
        expect(openPicker).not.toHaveBeenCalled();
        expect(startLocal).toHaveBeenCalledOnce();
@@ -357,7 +374,7 @@ diff --git a/apps/web/src/shortcuts/chatRouteCommands.test.ts b/apps/web/src/sho
      using _settings = vi
        .spyOn(settings, "getClientSettings")
        .mockReturnValue(DEFAULT_CLIENT_SETTINGS);
-@@ -107,7 +110,7 @@ describe("new thread commands", () => {
+@@ -107,7 +108,7 @@ describe("new thread commands", () => {
        stopPropagation: vi.fn(),
      } as unknown as KeyboardEvent);
 

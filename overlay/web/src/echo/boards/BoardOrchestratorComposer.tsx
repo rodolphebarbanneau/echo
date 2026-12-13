@@ -2,6 +2,7 @@ import type { SpaceId } from "@echo/contracts";
 import { useLayoutEffect } from "react";
 import { useNavigate, useRouter, useRouterState } from "@tanstack/react-router";
 import { useEcho } from "../EchoProvider";
+import { attachComposerOverlay } from "../components/composerOverlay";
 import { FloatingOrchestratorComposer } from "../orchestrator/FloatingOrchestratorComposer";
 
 declare module "@tanstack/react-router" {
@@ -76,9 +77,10 @@ export function BoardOrchestratorComposer({
 
   return (
     <div
+      ref={attachComposerOverlay}
       data-board-orchestrator-composer=""
       data-echo-board-composer=""
-      className="pointer-events-none absolute inset-x-0 bottom-0 z-20 flex flex-col items-center px-4 sm:px-6"
+      className="chat-composer-lane pointer-events-none absolute inset-x-0 bottom-0 z-20 flex flex-col items-center"
     >
       <FloatingOrchestratorComposer
         spaceId={spaceId}

@@ -43,6 +43,8 @@ import {
   evaluateCarryDrop,
   findNearestPlacedMember,
   findSpatialNeighbor,
+  orbitOrderAfterDrop,
+  orbitUnitIds,
   rootLayoutOrder,
   obAt,
   obPx,
@@ -469,10 +471,10 @@ describe("orbitEngine layouts & invariants", () => {
     }
   });
 
-  it("handles cluster 2/3/4/5+ member slots and promotes focused overflow member", () => {
+  it("keeps named groups from one member through overflow and promotes focused members", () => {
     const metrics = computeOrbitMetrics(1440, 900);
 
-    for (const count of [2, 3, 4, 5, 10]) {
+    for (const count of [1, 2, 3, 4, 5, 10]) {
       const members = Array.from({ length: count }, (_, idx) =>
         makeSpaceNode(`c_${idx}` as SpaceId, `Client ${idx}`, { workingCount: 1 }),
       );
@@ -688,6 +690,137 @@ describe("orbitEngine layouts & invariants", () => {
     const p3Unit = desktopLaid.units.find((u) => u.id === "p3")!;
     expect(p3Unit.dim).toBe(OB_DIM[1]);
     expect(p3Unit.visibleMembers[0]!.scale).toBe(OB_BACK);
+  });
+
+  it("projects only direct groups and their own leaves, including one-member subgroups", () => {
+    const ids = ["a", "b", "c", "d", "e"] as [SpaceId, SpaceId, SpaceId, SpaceId, SpaceId];
+    const [a, b, c, d, e] = ids;
+    const world = makeWorld(ids.map((id) => makeSpaceNode(id, id)), [
+      { id: "team", name: "Team", spaces: [a, b, c, d] },
+      { id: "apps", parentId: "team", name: "Apps", spaces: [b, c, c] },
+      { id: "sub", parentId: "apps", name: "Sub", spaces: [c] },
+      { id: "other", parentId: "team", name: "Other", spaces: [c, d, e] },
+      { id: "other", parentId: "team", name: "Duplicate", spaces: [a] },
+      { id: "stale", name: "Already claimed", spaces: [a, c] },
+    ]);
+    expect(orbitUnitIds(world, null)).toEqual(["team", e]);
+    expect(orbitUnitIds(world, "team")).toEqual([a, "apps", "other"]);
+    expect(orbitUnitIds(world, "apps")).toEqual([b, "sub"]);
+    expect(orbitUnitIds(world, "sub")).toEqual([c]);
+    const input = {
+      world,
+      metrics: computeOrbitMetrics(1440, 900),
+      level: "cluster",
+      clusterId: "team",
+      layoutMode: "",
+      places: { apps: { x: 38, y: 0, t: 4 } },
+      order: [],
+      focusedUnitId: null,
+      focusedSpaceId: null,
+    } as const;
+    const zoom = computeOrbitLayout(input);
+    expect(zoom.units.map((unit) => unit.memberIds)).toEqual([[a], [b, c], [d]]);
+    expect(zoom.units[1]!.headScreen).toBeDefined();
+    expect(zoom.units[2]!.headScreen).toBeDefined();
+    assertZeroUnitFootprintOverlaps(zoom.units);
+    const preview = computeOrbitLayout({ ...input, excludedSpaceId: c });
+    const survivor = preview.units.find((unit) => unit.id === "apps")!;
+    expect(survivor.memberIds).toEqual([b]);
+    expect(survivor.headScreen).toBeDefined();
+    expect(survivor.anchorWorld).toEqual(zoom.units[1]!.anchorWorld);
+    expect(preview.units.flatMap((unit) => unit.memberIds)).toEqual([a, b, c, d]);
+    expect(preview.unitCount).toBe(3);
+    const last = computeOrbitLayout({ ...input, excludedSpaceId: d });
+    expect(last.units.map((unit) => unit.id)).toEqual([a, "apps", d]);
+  });
+
+  it("orders whole child units before paging and keeps off-page placements on reorder", () => {
+    const ids = Array.from({ length: 16 }, (_, index) => `site_${index}` as SpaceId);
+    const world = makeWorld(ids.map((id) => makeSpaceNode(id, id)), [
+      { id: "team", name: "Team", spaces: ids },
+      { id: "child", parentId: "team", name: "Sites", spaces: ids.slice(0, 3) },
+    ]);
+    const order = orbitUnitIds(world, "team", ids.slice(3));
+    expect(order).toEqual([...ids.slice(3), "child"]);
+    const input = {
+      world,
+      metrics: computeOrbitMetrics(1440, 900),
+      level: "cluster",
+      clusterId: "team",
+      clusterPage: 1,
+      layoutMode: "order",
+      places: {},
+      order,
+      focusedUnitId: null,
+      focusedSpaceId: null,
+    } as const;
+    const laid = computeOrbitLayout(input);
+    expect(laid.unitCount).toBe(14);
+    expect(laid.units.map((unit) => unit.id)).toEqual([ids[15], "child"]);
+    const drag = evaluateCarryDrop({
+      ...input,
+      laid,
+      dragKind: "cluster",
+      unitId: "child",
+      spaceId: null,
+      fromClusterId: null,
+      startScreen: laid.units[1]!.headScreen!,
+      pointerScreen: laid.units[0]!.anchorScreen,
+    });
+    expect(orbitOrderAfterDrop(order, laid.units, { ...drag, orderInsertIndex: 0 })).toEqual([
+      ...ids.slice(3, 15),
+      "child",
+      ids[15],
+    ]);
+    const join = evaluateCarryDrop({
+      ...input,
+      laid,
+      dragKind: "space",
+      unitId: ids[15]!,
+      spaceId: ids[15]!,
+      fromClusterId: null,
+      startScreen: laid.units[0]!.anchorScreen,
+      pointerScreen: laid.units[1]!.visibleMembers[0]!.screen,
+    });
+    expect(join.joinTarget).toMatchObject({ kind: "cluster", clusterId: "child" });
+  });
+
+  it("offers a subgroup in zoom without exceeding the sidebar depth or flattening descendants", () => {
+    const ids = ["a", "b"] as SpaceId[];
+    const world = makeWorld(ids.map((id) => makeSpaceNode(id, id)), [
+      { id: "one", name: "One", spaces: ids },
+      { id: "two", parentId: "one", name: "Two", spaces: ids },
+      { id: "three", parentId: "two", name: "Three", spaces: ids },
+      { id: "four", parentId: "three", name: "Four", spaces: ids },
+    ]);
+    const drop = (group: string) => {
+      const options = {
+        world,
+        metrics: computeOrbitMetrics(1440, 900),
+        level: "cluster",
+        clusterId: group,
+        layoutMode: "order",
+        places: {},
+        order: [],
+        focusedUnitId: null,
+        focusedSpaceId: null,
+      } as const;
+      const laid = computeOrbitLayout(options);
+      const first = laid.units[0]!;
+      return evaluateCarryDrop({
+        ...options,
+        laid,
+        dragKind: "space",
+        unitId: first.id,
+        spaceId: ids[0]!,
+        fromClusterId: first.clusterId ?? null,
+        startScreen: first.visibleMembers[0]!.screen,
+        pointerScreen: laid.units.flatMap((unit) => unit.visibleMembers)[1]!.screen,
+      });
+    };
+    expect(drop("one")).toMatchObject({ blockedJoin: "nested-member", willSnapBack: true });
+    expect(drop("three").joinTarget).toMatchObject({ kind: "cluster", clusterId: "four" });
+    expect(drop("four")).toMatchObject({ blockedJoin: "depth-limit", willSnapBack: true });
   });
 
   it("paginates cluster zoom view by 12 spaces per page around an open center (>= 15.5u)", () => {

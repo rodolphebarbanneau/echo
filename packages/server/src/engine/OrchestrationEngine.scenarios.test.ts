@@ -332,10 +332,12 @@ describe("OrchestrationEngine End-to-End Scenarios", () => {
     const r1 = await h.engine.reviewLoop.onThreadSettled({
       environmentId: "env_master" as EnvironmentId,
       threadId: "thr_work" as ThreadId,
+      threadTitle: "Database schema",
       projectId: "t3p_1" as ProjectId,
       status: "completed",
     });
     expect(r1.state).toBe("launched_review");
+    expect(h.executedEffects.at(-1)?.payload).toMatchObject({ title: "Review round 1 for “Database schema”" });
     expect(r1.round).toBe(1);
 
     // Review round 1 returns findings -> sends findings back to work thread
@@ -346,6 +348,9 @@ describe("OrchestrationEngine End-to-End Scenarios", () => {
       status: "completed",
     });
     expect(r1Done.state).toBe("sent_findings");
+    expect(h.engine.store.getSnapshot().actions).toContainEqual(
+      expect.objectContaining({ ask: "Sent round 1 review findings to the worker" }),
+    );
 
     // Work thread settles again -> launches review round 2
     const r2 = await h.engine.reviewLoop.onThreadSettled({

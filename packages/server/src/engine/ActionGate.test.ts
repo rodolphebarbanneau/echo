@@ -218,7 +218,7 @@ describe("ActionGate deterministic policy truth table", () => {
     ).toBe("ask");
   });
 
-  it("open_pr: allowed under D7", () => {
+  it("open_pr: checks the source branch for implicit pushes, independently of the PR target", () => {
     const effect: EffectPayload = {
       kind: "open_pr",
       environmentId: ENV_ID,
@@ -229,12 +229,19 @@ describe("ActionGate deterministic policy truth table", () => {
       title: "Add X",
       body: "Summary",
     };
-    expect(
-      evaluateActionGate(effect, makePolicy(), {
-        budgetsRemaining: true,
-        managedThread: makeManagedThread(true),
-      }).verdict,
-    ).toBe("allow");
+    const policy = makePolicy({ protectedBranches: ["main", "release/*"] });
+    const facts = { budgetsRemaining: true, managedThread: makeManagedThread(true) };
+    expect(evaluateActionGate(effect, policy, facts).verdict).toBe("allow");
+    for (const branch of ["main", "release/v1"]) {
+      const protectedSource = { ...effect, branch, baseBranch: "staging" };
+      expect(evaluateActionGate(protectedSource, policy, facts)).toMatchObject({
+        verdict: "ask",
+        reason: expect.stringContaining(branch),
+      });
+      expect(
+        evaluateActionGate(protectedSource, policy, { ...facts, managedThread: null }).verdict,
+      ).toBe("refuse");
+    }
   });
 
   it("merge_pr: requires landingMode='merge', listed branch, verified reviewClean, and verified ciGreen", () => {

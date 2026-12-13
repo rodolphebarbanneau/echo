@@ -1,5 +1,6 @@
 import { actionKindLabel } from "../actions/ActionView.logic";
 import { SpaceIcon } from "../components/SpaceIcon";
+import { attachComposerOverlay } from "../components/composerOverlay";
 import {
   type Action,
   type ActionId,
@@ -20,16 +21,10 @@ import {
   ShieldAlertIcon,
   XIcon,
 } from "lucide-react";
-import {
-  useEffect,
-  useEffectEvent,
-  useRef,
-  useState,
-} from "react";
+import { useEffect, useEffectEvent, useRef, useState } from "react";
 import { useEcho } from "../EchoProvider";
 
 import { FloatingOrchestratorComposer } from "../orchestrator/FloatingOrchestratorComposer";
-import { EchoOrchestratorBody } from "../orchestrator/OrchestratorPanel";
 import { resolveOrchestratorThreadId } from "../sidebar/scope";
 import { useOrchestratorPanelStore } from "../stores/orchestratorPanelStore";
 import {
@@ -157,8 +152,9 @@ export interface OrbitComposerProps {
   readonly activeSpace: OrbitSpaceModel | null;
   readonly activeAction: Action | null;
   readonly background?: boolean | undefined;
-  readonly sheetOpen: boolean;
-  readonly onSheetOpenChange: (open: boolean) => void;
+  readonly scopeSpaceId: SpaceId | null;
+  readonly conversationOpen: boolean;
+  readonly onConversationOpenChange: (open: boolean) => void;
   readonly focusedAction: OrbitActionModel | null;
   readonly focusedCheck: OrbitCheckModel | null;
   readonly focusedThread: OrbitThreadModel | null;
@@ -181,15 +177,7 @@ interface AmbientExchange {
   readonly sending: boolean;
 }
 
-/**
- * Floating bottom composer + Unboxed Two-Step Orchestrator Conversation (Variant A):
- * - Step 1 (Ambient Quick Reply): submitting from the pill displays a borderless live streaming
- *   reply directly above the anchored pill over a soft bottom fade while the galaxy remains visible
- *   and referenced spaces softly highlight.
- * - Step 2 (Open-Canvas Takeover): clicking "Expand conversation", pressing `C`, or clicking the
- *   conversation toggle softens/blurs `.ob-main` and mounts the real T3 `<EchoOrchestratorBody />`
- *   borderlessly centered at `max-w-[740px]` with zero modal card frame.
- */
+/** Shows quick replies over the map and forwards draft and focus requests to the full conversation. */
 export function OrbitComposer({
   level,
   face,
@@ -198,8 +186,9 @@ export function OrbitComposer({
   activeSpace,
   activeAction,
   background = false,
-  sheetOpen,
-  onSheetOpenChange,
+  scopeSpaceId,
+  conversationOpen,
+  onConversationOpenChange,
   focusedAction,
   focusedCheck,
   focusedThread,
@@ -219,14 +208,11 @@ export function OrbitComposer({
   const handledFocusNonceRef = useRef(focusInputNonce);
   const handledDismissNonceRef = useRef(dismissAmbientNonce);
 
-  const showConversationCanvas = sheetOpen;
-
-  const scopeSpaceId: SpaceId | null =
-    activeSpace && !activeSpace.isLoose
-      ? (activeSpace.id as SpaceId)
-      : (activeAction?.spaceId ?? null);
-
-  const draftPrompt = useOrchestratorPanelStore((s) => s.draftSpaceId === scopeSpaceId ? s.draftPrompt : null);
+  const draftPrompt = useOrchestratorPanelStore((s) =>
+    s.masterEnvironmentId === activeMasterEnvironmentId && s.draftSpaceId === scopeSpaceId
+      ? s.draftPrompt
+      : null,
+  );
 
   // Resolve current orchestrator threadRef so we can snapshot existing assistant messages before send
   const syncedOrchThreadId = resolveOrchestratorThreadId(state, scopeSpaceId);
@@ -236,9 +222,7 @@ export function OrbitComposer({
       : null;
 
   const activeAmbient =
-    !showConversationCanvas &&
-    ambientEntry !== null &&
-    ambientEntry.scopeKey === ambientScopeKey
+    !conversationOpen && ambientEntry !== null && ambientEntry.scopeKey === ambientScopeKey
       ? ambientEntry
       : null;
 
@@ -266,9 +250,7 @@ export function OrbitComposer({
     latestAssistantItemId,
   );
   const ambientReplyText =
-    activeAmbient !== null
-      ? (streamedAssistantText ?? latestAssistantFallbackText).trim()
-      : "";
+    activeAmbient !== null ? (streamedAssistantText ?? latestAssistantFallbackText).trim() : "";
   const ambientRuntimeRunning =
     threadShell?.runtime?.status === "running" ||
     threadShell?.runtime?.status === "starting" ||
@@ -310,63 +292,46 @@ export function OrbitComposer({
     }
   }, [dismissAmbientNonce]);
 
-  // Open Open-Canvas conversation when a widget prefilled a prompt while Orbit is active
+  // Open the conversation for a prompt prefilled by a widget.
   const openCanvasForDraftPrompt = useEffectEvent(() => {
-    onSheetOpenChange(true);
+    onConversationOpenChange(true);
   });
 
   useEffect(() => {
-    if (background || !draftPrompt || sheetOpen) return;
+    if (background || !draftPrompt || conversationOpen) return;
     openCanvasForDraftPrompt();
-  }, [background, draftPrompt, sheetOpen]);
+  }, [background, draftPrompt, conversationOpen]);
 
-  // Focus textarea (or live ChatView composer when Open-Canvas is active) when parent requests focus
+  // Forward focus to the visible composer.
   useEffect(() => {
     if (focusInputNonce !== handledFocusNonceRef.current) {
       handledFocusNonceRef.current = focusInputNonce;
-      if (showConversationCanvas) {
+      if (conversationOpen) {
         const editable = document.querySelector<HTMLElement>(
           '[data-orbit-conversation-canvas] [contenteditable="true"]',
         );
         editable?.focus();
       }
     }
-  }, [focusInputNonce, showConversationCanvas]);
+  }, [focusInputNonce, conversationOpen]);
 
-  const placeholder = metrics.small || metrics.turn
-    ? activeSpace && !activeSpace.isLoose
-      ? `Ask about ${activeSpace.name}…`
-      : "Ask Orchestrator…"
-    : activeSpace && !activeSpace.isLoose
-      ? `Ask Orchestrator about ${activeSpace.name}…`
-      : "Ask Orchestrator anything across your spaces…";
+  const placeholder =
+    metrics.small || metrics.turn
+      ? activeSpace && !activeSpace.isLoose
+        ? `Ask about ${activeSpace.name}…`
+        : "Ask Orchestrator…"
+      : activeSpace && !activeSpace.isLoose
+        ? `Ask Orchestrator about ${activeSpace.name}…`
+        : "Ask Orchestrator anything across your spaces…";
 
   const showSuggestionBar =
-    !showConversationCanvas &&
+    !conversationOpen &&
     face === "orbit" &&
     activeAmbient === null &&
     (focusedAction !== null || focusedCheck !== null || focusedThread !== null);
 
   return (
     <>
-      {/* Step 2: Unboxed Open-Canvas Takeover (zero modal card box, zero border, zero shadow) */}
-      {showConversationCanvas ? (
-        <section
-          className="ob-chat-canvas-layer"
-          aria-label="Orchestrator conversation"
-          data-orbit-conversation-canvas=""
-        >
-          <EchoOrchestratorBody
-            overrideSpaceId={scopeSpaceId}
-            borderlessOrbit
-            hideWaitingPill
-            background={background}
-            onCloseConversation={() => onSheetOpenChange(false)}
-            onNavigateToAction={() => onSheetOpenChange(false)}
-          />
-        </section>
-      ) : null}
-
       {/* Step 1: Soft bottom gradient fade behind borderless Ambient Quick Reply */}
       {activeAmbient ? (
         <div
@@ -376,9 +341,10 @@ export function OrbitComposer({
         />
       ) : null}
 
-      {!showConversationCanvas ? (
+      {!conversationOpen ? (
         <div
-          className="ob-voice-wrap"
+          ref={attachComposerOverlay}
+          className="chat-composer-lane ob-voice-wrap"
           data-orbit-voice=""
           data-echo-board-composer={face === "board" ? "" : undefined}
         >
@@ -391,9 +357,7 @@ export function OrbitComposer({
                 className="ob-ambient-reply"
               >
                 <div className="flex items-start justify-between gap-3">
-                  <p className="text-xs font-medium text-muted-foreground">
-                    {activeAmbient.query}
-                  </p>
+                  <p className="text-xs font-medium text-muted-foreground">{activeAmbient.query}</p>
                   <button
                     type="button"
                     aria-label="Dismiss quick reply"
@@ -412,9 +376,7 @@ export function OrbitComposer({
                       isStreaming={ambientThinking}
                     />
                   ) : (
-                    <p className="ob-ambient-shimmer">
-                      Looking at what your spaces know…
-                    </p>
+                    <p className="ob-ambient-shimmer">Looking at what your spaces know…</p>
                   )}
                 </div>
 
@@ -441,7 +403,7 @@ export function OrbitComposer({
                     data-orbit-expand-conversation=""
                     onClick={() => {
                       setAmbientEntry(null);
-                      onSheetOpenChange(true);
+                      onConversationOpenChange(true);
                     }}
                     className="inline-flex cursor-pointer items-center gap-1.5 rounded-full bg-foreground/8 px-3 py-1 text-xs font-medium text-foreground transition-colors hover:bg-foreground/14"
                   >
@@ -466,7 +428,7 @@ export function OrbitComposer({
                     >
                       <span className={cn("ob-sug-kind", `t-${focusedAction.tone}`)}>
                         <ActionSuggestionIcon kind={focusedAction.kind} />
-                        <span>{actionKindLabel(focusedAction.kind)}</span>
+                        <span>{actionKindLabel(focusedAction.action)}</span>
                       </span>
                       <b className="truncate">{focusedAction.ask}</b>
                       {due ? (
@@ -524,7 +486,9 @@ export function OrbitComposer({
                     <span>Thread</span>
                   </span>
                   <b className="truncate">{focusedThread.title}</b>
-                  <span className="ob-sug-due is-plain">{formatThreadStatusShort(focusedThread)}</span>
+                  <span className="ob-sug-due is-plain">
+                    {formatThreadStatusShort(focusedThread)}
+                  </span>
                   <Kbd>Enter</Kbd>
                 </button>
               ) : null
@@ -538,10 +502,10 @@ export function OrbitComposer({
             background={background}
             focusInputNonce={focusInputNonce}
             conversationActive={activeAmbient !== null}
-            conversationExpanded={showConversationCanvas}
+            conversationExpanded={conversationOpen}
             onOpenConversation={() => {
               setAmbientEntry(null);
-              onSheetOpenChange(true);
+              onConversationOpenChange(true);
             }}
             onSubmittedPrompt={(submission) => {
               setAmbientEntry({

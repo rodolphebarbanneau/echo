@@ -4,6 +4,7 @@ import {
   echoRouteTargetKey,
   isEchoRedirectPathname,
   isRecordableWorkspacePathname,
+  orbitDestination,
   orbitPathForDashboardPath,
   recordBackgroundWorkspacePathname,
   resolveChatLanding,
@@ -181,6 +182,13 @@ describe("echoRoutes", () => {
     );
     expect(orbitPathForDashboardPath("/echo/actions/act_1")).toBe("/echo/orbit/actions/act_1");
     expect(orbitPathForDashboardPath("/echo/orchestrator")).toBe("/echo/orbit");
+    expect(orbitDestination("/echo/orchestrator")).toEqual({
+      href: "/echo/orbit", state: { echoOrbitConversation: true },
+    });
+    expect(orbitDestination("/echo/spaces/proj_1/orchestrator")).toEqual({
+      href: "/echo/orbit/spaces/proj_1", state: { echoOrbitConversation: true },
+    });
+    expect(orbitDestination("/echo/spaces/proj_1")).toEqual({ href: "/echo/orbit/spaces/proj_1" });
     expect(orbitPathForDashboardPath("/echo/spaces/proj_1/orchestrator")).toBe(
       "/echo/orbit/spaces/proj_1",
     );

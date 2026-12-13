@@ -5,38 +5,37 @@ import { useActionQueue, useRegisterDetailSnooze } from "./useActionOrigin";
 import { ActionContinuation } from "./ActionContinuation";
 import {
   ECHO_RPC_METHODS,
+  workerThreadTitle,
   type Action,
   type ActionId,
-  type ActionKind,
   type Space,
   type SpaceId,
   type GoalId,
 } from "@echo/contracts";
 import { useLocation, useNavigate } from "@tanstack/react-router";
 import {
-  AlertTriangleIcon,
   CheckCircle2Icon,
   ChevronLeftIcon,
   ChevronRightIcon,
   ClockIcon,
   ExternalLinkIcon,
-  HelpCircleIcon,
   InboxIcon,
   LayoutDashboardIcon,
   PaperclipIcon,
   RotateCcwIcon,
   ServerIcon,
-  ShieldAlertIcon,
   SparklesIcon,
   TargetIcon,
   XCircleIcon,
   XIcon,
 } from "lucide-react";
-import { useEffect, useEffectEvent, useRef, useState } from "react";
+import { useEffect, useEffectEvent, useRef, useState, type ReactNode } from "react";
+import { attachComposerOverlay } from "../components/composerOverlay";
 import { useEcho } from "../EchoProvider";
 import { EchoMark, shortAge } from "../components/EchoBrand";
 import { PageHeader } from "../components/PageHeader";
 import { Breadcrumb } from "../components/WorkspacePath";
+import { ActionKindIcon, ActionTitleMenu } from "../components/DecisionBreadcrumbs";
 import { useShownWorkspacePathname } from "../routes/EchoRouteView";
 import { dispatchEchoKey, shouldIgnoreEchoKey } from "../echoKeys";
 import {
@@ -62,6 +61,7 @@ import {
   TooltipTrigger,
   cn,
   toastManager,
+  useMediaQuery,
   useSidebarMobile,
   useT3Projects,
   useT3ThreadShells,
@@ -69,7 +69,8 @@ import {
 import {
   actionKindBadgeVariant,
   actionKindLabel,
-  formatResolvedAnswers,
+  actionDetailSummary,
+  formatActionResolution,
   formatSnoozedUntilLabel,
   acceptsActionReply,
   actionDecision,
@@ -107,28 +108,23 @@ function ActionOptionRadio({ checked }: { readonly checked: boolean }) {
   );
 }
 
-function ActionKindIcon({
-  kind,
-  className = "size-3.5 shrink-0",
-}: {
-  readonly kind: ActionKind;
-  readonly className?: string;
-}) {
-  switch (kind) {
-    case "approval":
-      return <ShieldAlertIcon className={className} />;
-    case "input":
-      return <HelpCircleIcon className={className} />;
-    case "review":
-      return <CheckCircle2Icon className={className} />;
-    case "failed":
-      return <AlertTriangleIcon className={className} />;
-  }
+function ActionTimeline({ children }: { readonly children: ReactNode }) {
+  return (
+    <ScrollArea
+      data-action-scroll=""
+      observeContent
+      focusRing={false}
+      viewportTabIndex={-1}
+      className="topbar-scroll-fade min-h-0 flex-1"
+    >
+      <div className="chat-composer-lane w-full pb-(--echo-composer-inset)">{children}</div>
+    </ScrollArea>
+  );
 }
 
 function ActionViewSkeleton() {
   return (
-    <div className="mx-auto max-w-[800px] space-y-6 px-6 pt-8 pb-20 sm:px-10">
+    <div className="mx-auto max-w-(--chat-content-max-width) space-y-6 pt-8 pb-20">
       <div className="flex items-center gap-2.5">
         <Skeleton shape="pill" className="h-5 w-20" />
         <Skeleton shape="block" className="h-4 w-24" />
@@ -167,7 +163,7 @@ function PagerPreviewCard({
         <div className="flex items-center gap-1.5">
           <Badge variant={actionKindBadgeVariant(action.kind)} size="sm">
             <ActionKindIcon kind={action.kind} className="size-3" />
-            <span>{actionKindLabel(action.kind)}</span>
+            <span>{actionKindLabel(action)}</span>
           </Badge>
           {space ? (
             <span className="inline-flex min-w-0 items-center gap-1 text-2xs text-muted-foreground">
@@ -316,6 +312,7 @@ function ActionViewContent({
   const navigate = useNavigate();
   const location = useLocation();
   const { isMobile } = useSidebarMobile();
+  const shortViewport = useMediaQuery("(max-height: 34rem)");
 
   const activeAction = state.actions.get(selectedActionId) ?? null;
   const drafts = useActionDrafts(activeAction);
@@ -442,7 +439,7 @@ function ActionViewContent({
     ? (recommendedOptionId ?? activeAction?.options[0]?.id ?? null)
     : null;
 
-  const resolvedAnswers = activeAction ? formatResolvedAnswers(activeAction) : [];
+  const resolved = formatActionResolution(activeAction);
 
   const openBoard = queue.leave;
 
@@ -838,7 +835,8 @@ function ActionViewContent({
       ariaLabel="Action path"
       space={activeSpace ?? (activeAction?.spaceId ? undefined : null)}
       label={activeAction?.ask ?? (missingSelectedAction ? "Not found" : "Actions")}
-      icon={activeAction ? <ActionKindIcon kind={activeAction.kind} /> : <InboxIcon />}
+      icon={<InboxIcon />}
+      current={activeAction && <ActionTitleMenu action={activeAction} actions={queue.actions} onSelect={queue.go} />}
     />
   );
 
@@ -858,21 +856,72 @@ function ActionViewContent({
     Boolean(activeAction?.recommendation?.rationale) &&
     !(isSingleStepOpen && recommendedOption !== null);
 
+  // On short screens the choices scroll with the evidence so the reply
+  // field, context controls and a readable portion of the page all fit.
+  const optionRows = isSingleStepOpen && activeAction.options.length > 0 ? (
+    <div role="group" aria-label="Action options">
+      {activeAction.options.map((opt, idx) => {
+        const isRecommended = opt.id === recommendedOptionId;
+        const isPicking = pickingOptionId === opt.id;
+        const subtitle = isRecommended
+          ? activeAction.recommendation?.rationale ||
+            (opt.hint && opt.hint !== opt.label ? opt.hint : null)
+          : opt.hint && opt.hint !== opt.label
+            ? opt.hint
+            : null;
+
+        return (
+          <button
+            key={opt.id}
+            type="button"
+            aria-pressed={isPicking}
+            disabled={
+              busy || (pickingOptionId !== null && !isPicking)
+            }
+            onClick={() => pickOptionWithBeat(activeAction, opt.id)}
+            className={cn(
+              "group flex w-full cursor-pointer items-start gap-2.5 rounded-md bg-transparent px-2 py-1.5 text-left outline-none transition-colors hover:bg-muted/30 focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-primary/25 disabled:pointer-events-none disabled:opacity-50",
+              isPicking && "bg-muted/30 text-foreground",
+            )}
+          >
+            <span className="pointer-events-none flex h-5 shrink-0 items-center">
+              <ActionOptionRadio checked={isPicking} />
+            </span>
+            <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+              <span className="flex flex-wrap items-center gap-2">
+                <span className="text-sm font-medium text-foreground">
+                  {opt.label}
+                </span>
+                {isRecommended ? (
+                  <span className="inline-flex items-center gap-1 text-xs font-medium text-success-foreground">
+                    <SparklesIcon className="size-3" />
+                    <span>Recommended</span>
+                  </span>
+                ) : null}
+              </span>
+              {subtitle ? (
+                <span className="text-2xs leading-relaxed text-pretty text-muted-foreground">
+                  {subtitle}
+                </span>
+              ) : null}
+            </div>
+            {idx < 9 ? (
+              <span className="flex h-5 w-7 shrink-0 items-center justify-center sm:w-6">
+                <Kbd>{idx + 1}</Kbd>
+              </span>
+            ) : null}
+          </button>
+        );
+      })}
+    </div>
+  ) : null;
+
   return (
     <SidebarInset className="flex h-dvh min-h-0 w-auto flex-1 flex-col overflow-hidden [background-image:none]">
       <PageHeader space={activeSpace} left={breadcrumbLeft} right={isMobile ? null : pager} />
 
       <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
-        {/* The native scroll fade stops at the top of the reply surface, including
-            when the draft grows, the options open or the context strip wraps. */}
-        <ScrollArea
-          data-action-scroll=""
-          scrollFade
-          observeContent
-          focusRing={false}
-          viewportTabIndex={-1}
-          className="min-h-0 flex-1"
-        >
+        <ActionTimeline>
           {isLoading ? (
             <ActionViewSkeleton />
           ) : missingSelectedAction ? (
@@ -898,8 +947,8 @@ function ActionViewContent({
           ) : (
             <div
               className={cn(
-                "mx-auto max-w-[800px] px-6 pt-8 sm:px-10",
-                isOpenAction ? "pb-8" : "pb-20",
+                "mx-auto max-w-(--chat-content-max-width) pt-8",
+                isOpenAction ? "pb-4" : "pb-20",
               )}
             >
               {!activeAction ? (
@@ -926,7 +975,7 @@ function ActionViewContent({
                   <div className="mb-3 flex flex-wrap items-center gap-x-2.5 gap-y-1.5 text-xs text-muted-foreground">
                     <Badge variant={actionKindBadgeVariant(activeAction.kind)}>
                       <ActionKindIcon kind={activeAction.kind} className="size-3" />
-                      <span>{actionKindLabel(activeAction.kind)}</span>
+                      <span>{actionKindLabel(activeAction)}</span>
                     </Badge>
 
                     {activeAction.status === "snoozed" ? (
@@ -991,14 +1040,16 @@ function ActionViewContent({
                         onClick={() => openThreadForAction(activeAction)}
                       >
                         <ExternalLinkIcon className="size-3.5" />
-                        <span className="max-w-48 truncate">{thread?.title ?? "Open thread"}</span>
+                        <span className="max-w-48 truncate">
+                          {workerThreadTitle(thread?.title, activeAction.threadId) ?? "Open thread"}
+                        </span>
                         <Kbd variant="outline">O</Kbd>
                       </Button>
                     ) : null}
                   </div>
 
                   {/* Ask Headline */}
-                  <h1 className="text-2xl leading-[1.16] font-semibold tracking-[-0.024em] text-balance text-foreground sm:text-[30px]">
+                  <h1 className="text-2xl leading-[1.16] font-semibold tracking-[-0.024em] text-balance wrap-anywhere text-foreground sm:text-[30px]">
                     {activeAction.ask}
                   </h1>
 
@@ -1011,8 +1062,8 @@ function ActionViewContent({
 
                   {/* Summary */}
                   {activeAction.summary ? (
-                    <p className="mt-2.5 max-w-[64ch] text-[15px] leading-relaxed whitespace-pre-wrap text-pretty text-muted-foreground">
-                      {activeAction.summary}
+                    <p className="mt-2.5 max-w-[64ch] text-[15px] leading-relaxed whitespace-pre-wrap text-pretty wrap-anywhere text-muted-foreground">
+                      {actionDetailSummary(activeAction)}
                     </p>
                   ) : (
                     <p className="mt-2 text-sm text-muted-foreground">
@@ -1139,18 +1190,8 @@ function ActionViewContent({
                           )}
                           <div className="min-w-0 flex-1">
                             <div className="flex flex-wrap items-center gap-2">
-                              <p className="font-medium text-foreground">
-                                {activeAction.resolution?.optionId
-                                  ? (activeAction.options.find(
-                                      (o) => o.id === activeAction.resolution?.optionId,
-                                    )?.label ?? activeAction.resolution.optionId)
-                                  : activeAction.resolution?.note
-                                    ? activeAction.resolution.note
-                                    : resolvedAnswers.length > 0
-                                      ? `Answered ${resolvedAnswers.length} ${resolvedAnswers.length === 1 ? "step" : "steps"}`
-                                      : activeAction.resolvedBy === "echo"
-                                        ? "Handled for you"
-                                        : "Answered"}
+                              <p className="font-medium wrap-anywhere text-foreground">
+                                {resolved.headline}
                               </p>
                               {activeAction.undo?.undoneAt ? (
                                 <Badge variant="warning" size="sm">
@@ -1158,9 +1199,9 @@ function ActionViewContent({
                                 </Badge>
                               ) : null}
                             </div>
-                            {activeAction.resolution?.rationale ? (
+                            {resolved.rationale ? (
                               <p className="mt-0.5 text-xs leading-relaxed text-muted-foreground">
-                                {activeAction.resolution.rationale}
+                                {resolved.rationale}
                               </p>
                             ) : null}
                           </div>
@@ -1212,9 +1253,9 @@ function ActionViewContent({
                         )}
                       </div>
 
-                      {resolvedAnswers.length > 0 ? (
+                      {resolved.answers.length > 0 ? (
                         <dl className="divide-y divide-border/70 rounded-lg border border-border bg-muted text-xs">
-                          {resolvedAnswers.map((entry) => (
+                          {resolved.answers.map((entry) => (
                             <div
                               key={entry.id}
                               className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1 px-3 py-2"
@@ -1323,24 +1364,31 @@ function ActionViewContent({
                     canAttach={!decision}
                     sectionRef={askSectionRef}
                   />
+                  {shortViewport && optionRows && !askMode ? (
+                    <ComposerBanner.Root detached variant="info" className="mt-4">
+                      <ComposerBanner.Body className="px-2 py-1">{optionRows}</ComposerBanner.Body>
+                    </ComposerBanner.Root>
+                  ) : null}
                 </article>
               )}
             </div>
           )}
-        </ScrollArea>
+        </ActionTimeline>
 
         {isOpenAction && activeAction ? (
           <footer
+            ref={attachComposerOverlay}
             data-action-footer=""
-            className="relative z-20 shrink-0 px-4 pt-1.5 sm:px-6 sm:pt-2"
+            data-follow-replies={isSingleStepOpen ? "" : undefined}
+            className="pointer-events-none absolute inset-x-0 bottom-0 z-20 pt-1.5 sm:pt-2"
           >
-            <div className="mx-auto w-full max-w-[800px]">
-              <ComposerSurface.Shell contextRow className="max-w-none">
+            <div className="chat-composer-lane w-full">
+              <ComposerSurface.Shell contextRow className="pointer-events-auto">
                 {showComposer ? (
                   <ComposerSurface.Host>
                     <div className="relative z-10">
                       {/* Attached Options Tray (single-step open actions with options) */}
-                      {isSingleStepOpen && activeAction.options.length > 0 ? (
+                      {!shortViewport && optionRows ? (
                         <ComposerBanner.Attachment>
                           <ComposerBanner.Root variant="info">
                             <Collapsible open={optionsExpanded} onOpenChange={setOptionsExpanded}>
@@ -1350,7 +1398,7 @@ function ActionViewContent({
                               >
                                 <ComposerBanner.Content>
                                   <span className="shrink-0 font-medium text-foreground">
-                                    {actionKindLabel(activeAction.kind)}
+                                    {actionKindLabel(activeAction)}
                                   </span>
                                   <ComposerBanner.Separator />
                                   <span className="min-w-0 flex-1 truncate text-muted-foreground">
@@ -1366,63 +1414,12 @@ function ActionViewContent({
                                 </ComposerBanner.Actions>
                               </CollapsibleTrigger>
                               <CollapsiblePanel>
-                                <ComposerBanner.Scroll>
+                                <ComposerBanner.Scroll
+                                  chainVerticalScroll
+                                  className="max-h-[min(24rem,40dvh,max(4rem,100dvh-26rem))]"
+                                >
                                   <ComposerBanner.Body className="ps-4 pe-3 pb-1.5">
-                                    <div role="group" aria-label="Action options">
-                                      {activeAction.options.map((opt, idx) => {
-                                        const isRecommended = opt.id === recommendedOptionId;
-                                        const isPicking = pickingOptionId === opt.id;
-                                        const subtitle = isRecommended
-                                          ? activeAction.recommendation?.rationale ||
-                                            (opt.hint && opt.hint !== opt.label ? opt.hint : null)
-                                          : opt.hint && opt.hint !== opt.label
-                                            ? opt.hint
-                                            : null;
-
-                                        return (
-                                          <button
-                                            key={opt.id}
-                                            type="button"
-                                            aria-pressed={isPicking}
-                                            disabled={
-                                              busy || (pickingOptionId !== null && !isPicking)
-                                            }
-                                            onClick={() => pickOptionWithBeat(activeAction, opt.id)}
-                                            className={cn(
-                                              "group flex w-full cursor-pointer items-start gap-2.5 rounded-md bg-transparent px-2 py-1.5 text-left outline-none transition-colors hover:bg-muted/30 focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-primary/25 disabled:pointer-events-none disabled:opacity-50",
-                                              isPicking && "bg-muted/30 text-foreground",
-                                            )}
-                                          >
-                                            <span className="pointer-events-none flex h-5 shrink-0 items-center">
-                                              <ActionOptionRadio checked={isPicking} />
-                                            </span>
-                                            <div className="flex min-w-0 flex-1 flex-col gap-0.5">
-                                              <span className="flex flex-wrap items-center gap-2">
-                                                <span className="text-sm font-medium text-foreground">
-                                                  {opt.label}
-                                                </span>
-                                                {isRecommended ? (
-                                                  <span className="inline-flex items-center gap-1 text-xs font-medium text-success-foreground">
-                                                    <SparklesIcon className="size-3" />
-                                                    <span>Recommended</span>
-                                                  </span>
-                                                ) : null}
-                                              </span>
-                                              {subtitle ? (
-                                                <span className="text-2xs leading-relaxed text-pretty text-muted-foreground">
-                                                  {subtitle}
-                                                </span>
-                                              ) : null}
-                                            </div>
-                                            {idx < 9 ? (
-                                              <span className="flex h-5 w-7 shrink-0 items-center justify-center sm:w-6">
-                                                <Kbd>{idx + 1}</Kbd>
-                                              </span>
-                                            ) : null}
-                                          </button>
-                                        );
-                                      })}
-                                    </div>
+                                    {optionRows}
                                   </ComposerBanner.Body>
                                 </ComposerBanner.Scroll>
                               </CollapsiblePanel>

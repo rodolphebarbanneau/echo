@@ -1,4 +1,4 @@
-import { resetSidebarOutlines, useHasSidebarOutlines } from "./useSidebarOutline";
+import { useSidebarOutlineReset } from "./useSidebarOutline";
 import { ArrowDownIcon, ArrowUpIcon } from "lucide-react";
 import { useState, type ReactNode } from "react";
 import {
@@ -321,7 +321,7 @@ export function SidebarAppearanceSettings({ children }: { readonly children: Rea
   const stored = useSidebarPreferences();
   const preset = sidebarPreset(stored);
   const hasDisclosures = useHasSidebarDisclosures();
-  const hasOutlines = useHasSidebarOutlines();
+  const { hasOutlines, resetSidebarOutlines } = useSidebarOutlineReset();
   const labels = { echo: "Echo", classic: gt`Classic`, custom: gt`Custom` };
   return (
     <SettingsSection id="appearance-sidebar" title={gt`Sidebar`}>

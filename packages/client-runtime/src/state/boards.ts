@@ -23,5 +23,6 @@ export function selectBoardWidgets(
     if (!includeHidden && bw.hidden) continue;
     out.push(bw);
   }
-  return out.sort((a, b) => a.position - b.position);
+  // Match SQLite's tie-breaker after a hide, manual insertion or old layout import.
+  return out.sort((a, b) => a.position - b.position || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
 }

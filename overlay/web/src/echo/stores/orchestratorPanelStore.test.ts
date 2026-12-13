@@ -1,3 +1,4 @@
+import type { EnvironmentId } from "@echo/contracts";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 import {
   DEFAULT_SCOPE_PANEL_STATE,
@@ -56,6 +57,7 @@ describe("orchestratorPanelStore", () => {
     });
 
     useOrchestratorPanelStore.setState({
+      masterEnvironmentId: null,
       open: false,
       mobileOpen: false,
       widthPx: ORCHESTRATOR_PANEL_DEFAULT_WIDTH,
@@ -253,5 +255,44 @@ describe("orchestratorPanelStore", () => {
     expect(useOrchestratorPanelStore.getState().panelsByScope.proj_1?.surfaces).toEqual([]);
     expect(useOrchestratorPanelStore.getState().panelsByScope.proj_1?.activeSurfaceId).toBeNull();
     expect(useOrchestratorPanelStore.getState().panelsByScope.root?.open).toBe(false);
+  });
+
+  it("retains panel state and prefills on reconnect but clears them on a confirmed change of Master", () => {
+    const store = useOrchestratorPanelStore.getState();
+    const first = "first" as EnvironmentId;
+    store.bindMaster(first);
+    store.openScopePanel("root", { surface: { id: "history", kind: "history" } });
+    store.prefillPrompt("First Master draft", null);
+    store.bindMaster(first);
+    const read = useOrchestratorPanelStore.getState;
+    expect(read().panelsByScope.root?.activeSurfaceId).toBe("history");
+    expect(read().draftPrompt).toBe("First Master draft");
+    store.bindMaster("other" as EnvironmentId);
+    expect(read().panelsByScope).toEqual({});
+    expect(read().draftPrompt).toBeNull();
+    expect(read().draftSpaceId).toBeNull();
+  });
+
+  it("keeps History independent per scope, with one tab per scope and no draft changes", () => {
+    const store = useOrchestratorPanelStore.getState();
+    const history = { id: "history", kind: "history" } as const;
+    store.prefillPrompt("Keep this draft", null);
+    store.openScopePanel("root", {
+      surface: { id: "actions", kind: "actions" },
+      actionsFilter: "snoozed",
+    });
+    store.openScopePanel("space", { surface: history });
+    store.openScopePanel("root", { surface: history });
+    store.openScopePanel("root", { surface: history });
+    const panels = () => useOrchestratorPanelStore.getState().panelsByScope;
+    expect(panels().root?.surfaces.map((s) => s.id)).toEqual(["actions", "history"]);
+    expect(panels().root?.activeSurfaceId).toBe("history");
+    store.closeScopeSurface("root", "history");
+    expect(panels().root?.activeSurfaceId).toBe("actions");
+    expect(panels().root?.actionsFilter).toBe("snoozed");
+    expect(panels().space?.activeSurfaceId).toBe("history");
+    store.closeScopePanel("space");
+    expect(panels().space?.open).toBe(false);
+    expect(useOrchestratorPanelStore.getState().draftPrompt).toBe("Keep this draft");
   });
 });

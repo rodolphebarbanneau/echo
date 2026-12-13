@@ -7,37 +7,29 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release semver version (defaults to package.json version, e.g. 0.1.0-alpha.1)"
+        description: "Unsigned test build only. Optional version override, defaults to package.json."
         required: false
         type: string
-      signed:
-        description: "Sign and notarize installers (requires signing secrets configured in repository)"
-        required: false
-        default: false
-        type: boolean
-      publish_release:
-        description: "Create/update a GitHub Release with attached installers and SHA256SUMS.txt"
-        required: false
-        default: false
-        type: boolean
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: desktop-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   preflight:
     name: Preflight checks
+    if: github.event_name == 'workflow_dispatch' || (github.event.created && !github.event.deleted && github.actor == github.repository_owner)
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     outputs:
       version: ${{ steps.resolve.outputs.version }}
-      tag: ${{ steps.resolve.outputs.tag }}
-      is_prerelease: ${{ steps.resolve.outputs.is_prerelease }}
-      should_publish: ${{ steps.resolve.outputs.should_publish }}
-      signed: ${{ steps.resolve.outputs.signed }}
+      channel: ${{ steps.resolve.outputs.channel }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
@@ -48,37 +40,32 @@ jobs:
       - name: Resolve release metadata
         id: resolve
         shell: bash
-        run: |
-          if [[ "${GITHUB_EVENT_NAME}" == "push" && "${GITHUB_REF_TYPE}" == "tag" ]]; then
-            TAG="${GITHUB_REF_NAME}"
-            VERSION="${TAG#v}"
-            SHOULD_PUBLISH="true"
-            SIGNED="false"
-            if [[ "${HAS_MAC_SIGNING}" == "true" || "${HAS_WIN_SIGNING}" == "true" ]]; then
-              SIGNED="true"
-            fi
-          else
-            PKG_VERSION="$(node -p "require('./package.json').version")"
-            VERSION="${INPUT_VERSION:-$PKG_VERSION}"
-            TAG="v${VERSION}"
-            SHOULD_PUBLISH="${INPUT_PUBLISH_RELEASE:-false}"
-            SIGNED="${INPUT_SIGNED:-false}"
-          fi
-          IS_PRERELEASE="false"
-          if [[ "${VERSION}" == *-nightly.* || "${VERSION}" == *-pr.* || "${VERSION}" == *-preview.* ]]; then
-            IS_PRERELEASE="true"
-          fi
-          echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
-          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
-          echo "is_prerelease=${IS_PRERELEASE}" >> "${GITHUB_OUTPUT}"
-          echo "should_publish=${SHOULD_PUBLISH}" >> "${GITHUB_OUTPUT}"
-          echo "signed=${SIGNED}" >> "${GITHUB_OUTPUT}"
         env:
           INPUT_VERSION: ${{ inputs.version }}
-          INPUT_SIGNED: ${{ inputs.signed }}
-          INPUT_PUBLISH_RELEASE: ${{ inputs.publish_release }}
-          HAS_MAC_SIGNING: ${{ secrets.CSC_LINK != '' }}
-          HAS_WIN_SIGNING: ${{ secrets.AZURE_TENANT_ID != '' }}
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            VERSION="${GITHUB_REF_NAME#v}"
+          else
+            VERSION="${INPUT_VERSION:-$(node -p "require('./package.json').version")}"
+          fi
+          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]]; then
+            echo "::error::Expected a desktop version such as 0.1.0-alpha.7."
+            exit 1
+          fi
+          if [[ "$GITHUB_EVENT_NAME" == push && "$VERSION" =~ -(preview|pr)\. ]]; then
+            echo "::error::Use a manual test build for previews. They have no updater feed."
+            exit 1
+          fi
+          # Match resolveDesktopUpdateChannel in the pinned desktop packager.
+          CHANNEL=latest
+          if [[ "$VERSION" =~ -nightly\.[0-9]{8}\.[0-9]+$ ]]; then
+            CHANNEL=nightly
+          elif [[ "$VERSION" == *-nightly* ]]; then
+            echo "::error::Nightly versions must end in -nightly.YYYYMMDD.N."
+            exit 1
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "channel=$CHANNEL" >> "$GITHUB_OUTPUT"
 
       - name: Setup Vite+ (vp) and Node.js
         uses: voidzero-dev/setup-vp@250f29ce396baf5e8f24498e17c0dfdebabc26eb
@@ -108,6 +95,11 @@ jobs:
   build-desktop:
     name: Build ${{ matrix.label }}
     needs: preflight
+    # Opt in per platform with repository variables. Only signing jobs need
+    # protected environment credentials. A manual run always builds unsigned.
+    environment:
+      name: ${{ matrix.sign && 'production' || 'build' }}
+      deployment: false
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     strategy:
@@ -119,41 +111,39 @@ jobs:
             platform: linux
             arch: x64
             rust_target: x86_64-unknown-linux-gnu
-            inline_smoke: true
             artifact_name: echo-desktop-linux-x64
           - label: Linux arm64 (AppImage + deb)
             runner: ubuntu-24.04-arm
             platform: linux
             arch: arm64
             rust_target: aarch64-unknown-linux-gnu
-            inline_smoke: true
             artifact_name: echo-desktop-linux-arm64
           - label: macOS arm64 (dmg + zip)
             runner: macos-26
             platform: mac
+            sign: ${{ github.event_name == 'push' && vars.ECHO_SIGN_MACOS == 'true' }}
             arch: arm64
             rust_target: aarch64-apple-darwin
-            inline_smoke: true
             artifact_name: echo-desktop-macos-arm64
           - label: macOS x64 (dmg + zip)
             runner: macos-26-intel
             platform: mac
+            sign: ${{ github.event_name == 'push' && vars.ECHO_SIGN_MACOS == 'true' }}
             arch: x64
             rust_target: x86_64-apple-darwin
-            inline_smoke: true
             artifact_name: echo-desktop-macos-x64
           # Build Windows x64 natively on windows-2025 (preinstalled MSVC + Rust + NSIS)
           # and run the packaged Electron + server.asar + node:sqlite smoke test inline.
           - label: Windows x64 (NSIS exe)
             runner: windows-2025
             platform: win
+            sign: ${{ github.event_name == 'push' && vars.ECHO_SIGN_WINDOWS == 'true' }}
             arch: x64
             rust_target: x86_64-pc-windows-msvc
-            inline_smoke: true
             artifact_name: echo-desktop-windows-x64
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
@@ -183,8 +173,9 @@ jobs:
           fi
 
       - name: Ensure Rust toolchain for target ${{ matrix.rust_target }}
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
         with:
+          toolchain: stable
           targets: ${{ matrix.rust_target }}
 
       - name: Install Linux packaging dependencies
@@ -228,37 +219,50 @@ jobs:
         shell: bash
         env:
           ECHO_VERSION: ${{ needs.preflight.outputs.version }}
-          ECHO_SIGNED: ${{ needs.preflight.outputs.signed }}
+          ECHO_SIGNED: ${{ matrix.sign || false }}
+          ECHO_DISABLE_UPDATE_PUBLISH: ${{ github.event_name == 'workflow_dispatch' }}
           ECHO_DESKTOP_UPDATE_REPOSITORY: ${{ github.repository }}
           T3CODE_DESKTOP_REUSE_RESOURCE_MONITOR: ${{ matrix.platform == 'win' && 'true' || 'false' }}
-          CSC_LINK: ${{ secrets.CSC_LINK }}
-          CSC_KEY_PASSWORD: ${{ secrets.CSC_KEY_PASSWORD }}
-          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
-          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
-          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
-          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
-          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
-          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
-          AZURE_TRUSTED_SIGNING_ENDPOINT: ${{ secrets.AZURE_TRUSTED_SIGNING_ENDPOINT }}
-          AZURE_TRUSTED_SIGNING_ACCOUNT_NAME: ${{ secrets.AZURE_TRUSTED_SIGNING_ACCOUNT_NAME }}
-          AZURE_TRUSTED_SIGNING_CERTIFICATE_PROFILE_NAME: ${{ secrets.AZURE_TRUSTED_SIGNING_CERTIFICATE_PROFILE_NAME }}
-          AZURE_TRUSTED_SIGNING_PUBLISHER_NAME: ${{ secrets.AZURE_TRUSTED_SIGNING_PUBLISHER_NAME }}
+          CSC_LINK: ${{ matrix.sign && matrix.platform == 'mac' && secrets.CSC_LINK || '' }}
+          CSC_KEY_PASSWORD: ${{ matrix.sign && matrix.platform == 'mac' && secrets.CSC_KEY_PASSWORD || '' }}
+          APPLE_API_KEY: ${{ matrix.sign && matrix.platform == 'mac' && secrets.APPLE_API_KEY || '' }}
+          APPLE_API_KEY_ID: ${{ matrix.sign && matrix.platform == 'mac' && secrets.APPLE_API_KEY_ID || '' }}
+          APPLE_API_ISSUER: ${{ matrix.sign && matrix.platform == 'mac' && secrets.APPLE_API_ISSUER || '' }}
+          MACOS_PROVISIONING_PROFILE: ${{ matrix.sign && matrix.platform == 'mac' && secrets.MACOS_PROVISIONING_PROFILE || '' }}
+          T3CODE_APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
+          T3CODE_CLERK_PASSKEY_RP_DOMAINS: ${{ vars.CLERK_PASSKEY_RP_DOMAINS }}
+          AZURE_TENANT_ID: ${{ matrix.sign && matrix.platform == 'win' && secrets.AZURE_TENANT_ID || '' }}
+          AZURE_CLIENT_ID: ${{ matrix.sign && matrix.platform == 'win' && secrets.AZURE_CLIENT_ID || '' }}
+          AZURE_CLIENT_SECRET: ${{ matrix.sign && matrix.platform == 'win' && secrets.AZURE_CLIENT_SECRET || '' }}
+          AZURE_TRUSTED_SIGNING_ENDPOINT: ${{ matrix.sign && matrix.platform == 'win' && secrets.AZURE_TRUSTED_SIGNING_ENDPOINT || '' }}
+          AZURE_TRUSTED_SIGNING_ACCOUNT_NAME: ${{ matrix.sign && matrix.platform == 'win' && secrets.AZURE_TRUSTED_SIGNING_ACCOUNT_NAME || '' }}
+          AZURE_TRUSTED_SIGNING_CERTIFICATE_PROFILE_NAME: ${{ matrix.sign && matrix.platform == 'win' && secrets.AZURE_TRUSTED_SIGNING_CERTIFICATE_PROFILE_NAME || '' }}
+          AZURE_TRUSTED_SIGNING_PUBLISHER_NAME: ${{ matrix.sign && matrix.platform == 'win' && secrets.AZURE_TRUSTED_SIGNING_PUBLISHER_NAME || '' }}
         run: |
-          EXTRA_ARGS=(--skip-overlay)
-          if [[ "${{ matrix.inline_smoke }}" == "true" ]]; then
-            EXTRA_ARGS+=(--smoke)
-          fi
-          if [[ "${ECHO_SIGNED}" == "true" ]]; then
-            if [[ "${{ matrix.platform }}" == "mac" && -n "${CSC_LINK}" ]]; then
-              EXTRA_ARGS+=(--signed)
-            elif [[ "${{ matrix.platform }}" == "win" && -n "${AZURE_TENANT_ID}" ]]; then
-              EXTRA_ARGS+=(--signed)
+          EXTRA_ARGS=(--skip-overlay --smoke)
+          if [[ "$ECHO_SIGNED" == true ]]; then
+            if [[ "$RUNNER_OS" == macOS ]]; then
+              : "${CSC_LINK:?}" "${CSC_KEY_PASSWORD:?}" "${APPLE_API_KEY:?}" "${APPLE_API_KEY_ID:?}" "${APPLE_API_ISSUER:?}"
+              : "${T3CODE_APPLE_TEAM_ID:?}" "${MACOS_PROVISIONING_PROFILE:?}" "${T3CODE_CLERK_PASSKEY_RP_DOMAINS:?}"
+              SIGN_DIR="$(mktemp -d "$RUNNER_TEMP/echo-signing.XXXXXXXX")"
+              trap 'rm -f "$SIGN_DIR/AuthKey.p8" "$SIGN_DIR/echo.provisionprofile"; rmdir "$SIGN_DIR"' EXIT
+              printf '%s' "$APPLE_API_KEY" > "$SIGN_DIR/AuthKey.p8"
+              export APPLE_API_KEY="$SIGN_DIR/AuthKey.p8"
+              export T3CODE_MACOS_PROVISIONING_PROFILE="$SIGN_DIR/echo.provisionprofile"
+              printf '%s' "$MACOS_PROVISIONING_PROFILE" | base64 -D > "$T3CODE_MACOS_PROVISIONING_PROFILE"
+              unset MACOS_PROVISIONING_PROFILE
+              security cms -D -i "$T3CODE_MACOS_PROVISIONING_PROFILE" > /dev/null
+            elif [[ "$RUNNER_OS" == Windows ]]; then
+              : "${AZURE_TENANT_ID:?}" "${AZURE_CLIENT_ID:?}" "${AZURE_CLIENT_SECRET:?}"
+              : "${AZURE_TRUSTED_SIGNING_ENDPOINT:?}" "${AZURE_TRUSTED_SIGNING_ACCOUNT_NAME:?}"
+              : "${AZURE_TRUSTED_SIGNING_CERTIFICATE_PROFILE_NAME:?}" "${AZURE_TRUSTED_SIGNING_PUBLISHER_NAME:?}"
             fi
+            EXTRA_ARGS+=(--signed)
           fi
           node scripts/build-desktop.ts \
             --platform "${{ matrix.platform }}" \
             --arch "${{ matrix.arch }}" \
-            --version "${ECHO_VERSION}" \
+            --version "$ECHO_VERSION" \
             --output-dir "dist/desktop/${{ matrix.artifact_name }}" \
             "${EXTRA_ARGS[@]}"
 
@@ -274,20 +278,29 @@ jobs:
           done
 
       - name: Upload installer artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ matrix.artifact_name }}
           path: dist/desktop/${{ matrix.artifact_name }}/*
           if-no-files-found: error
+          compression-level: 0
 
   publish-release:
     name: Publish GitHub Release
     needs: [preflight, build-desktop]
-    if: needs.preflight.outputs.should_publish == 'true'
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    environment: production
+    permissions:
+      contents: write
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      ECHO_VERSION: ${{ needs.preflight.outputs.version }}
+      CHANNEL: ${{ needs.preflight.outputs.channel }}
+      APPIMAGE_PREFIX: ${{ needs.preflight.outputs.channel == 'nightly' && 'Echo-Nightly' || 'Echo' }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
@@ -296,65 +309,49 @@ jobs:
         run: git submodule update --init --depth=1 upstream/t3code
 
       - name: Setup Node.js for updater manifest merge
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: upstream/t3code/package.json
+          package-manager-cache: false
 
       - name: Download all desktop installer artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: echo-desktop-*-*
-          path: release-artifacts
+          path: downloads
           merge-multiple: true
 
-      - name: Prune intermediate build files and merge multi-arch macOS manifest
+      - name: Assemble and verify the complete installer set
         shell: bash
-        env:
-          ECHO_VERSION: ${{ needs.preflight.outputs.version }}
         run: |
-          rm -rf release-artifacts/*-unpacked release-artifacts/builder-debug.yml release-artifacts/SHA256SUMS.txt
-          CHANNEL_PREFIX="latest"
-          if [[ "${ECHO_VERSION}" == *-nightly.* ]]; then
-            CHANNEL_PREFIX="nightly"
-          fi
-          MAC_PRIMARY="release-artifacts/${CHANNEL_PREFIX}-mac.yml"
-          MAC_X64="release-artifacts/${CHANNEL_PREFIX}-mac-x64.yml"
-          if [[ -f "${MAC_PRIMARY}" && -f "${MAC_X64}" ]]; then
-            node scripts/merge-update-manifests.ts mac "${MAC_PRIMARY}" "${MAC_X64}" "${MAC_PRIMARY}"
-            rm -f "${MAC_X64}"
-          fi
-          for REQUIRED in \
-            "release-artifacts/${CHANNEL_PREFIX}.yml" \
-            "release-artifacts/${CHANNEL_PREFIX}-mac.yml" \
-            "release-artifacts/${CHANNEL_PREFIX}-linux.yml" \
-            "release-artifacts/${CHANNEL_PREFIX}-linux-arm64.yml"; do
-            if [[ ! -f "${REQUIRED}" ]]; then
-              echo "ERROR: Missing required electron-updater manifest: ${REQUIRED}" >&2
-              ls -la release-artifacts >&2
+          node scripts/merge-update-manifests.ts mac \
+            "downloads/$CHANNEL-mac.yml" "downloads/$CHANNEL-mac-x64.yml" "downloads/$CHANNEL-mac.yml"
+          for arch in arm64 x64; do
+            grep -q "$arch" "downloads/$CHANNEL-mac.yml" || { echo "::error::Missing $arch macOS update"; exit 1; }
+          done
+
+          # Only ship the expected assets. Once published, none can be replaced.
+          mkdir release-artifacts
+          cd downloads
+          assets=(
+            "$CHANNEL"{,-mac,-linux,-linux-arm64}.yml
+            "$APPIMAGE_PREFIX"-{x86_64,arm64}.AppImage
+            "Echo-$ECHO_VERSION"-{amd64,arm64}.deb
+            "Echo-$ECHO_VERSION"-{x64,arm64}.{zip,dmg}{,.blockmap}
+            "Echo-$ECHO_VERSION"-x64.exe{,.blockmap}
+          )
+          for asset in "${assets[@]}"; do
+            if [[ ! -s "$asset" || ! -f "$asset" || -L "$asset" ]]; then
+              echo "::error::Missing or invalid release asset $asset"
               exit 1
             fi
+            mv -- "$asset" ../release-artifacts/
           done
-          if ! grep -q "arm64" "release-artifacts/${CHANNEL_PREFIX}-mac.yml" || ! grep -q "x64" "release-artifacts/${CHANNEL_PREFIX}-mac.yml"; then
-            echo "ERROR: Merged ${CHANNEL_PREFIX}-mac.yml must include both arm64 and x64 entries" >&2
-            cat "release-artifacts/${CHANNEL_PREFIX}-mac.yml" >&2
-            exit 1
-          fi
-          if ! ls release-artifacts/*.blockmap >/dev/null 2>&1; then
-            echo "ERROR: Missing *.blockmap delta files in release-artifacts" >&2
-            exit 1
-          fi
-
-      - name: Generate combined SHA256SUMS.txt
-        shell: bash
-        run: |
-          cd release-artifacts
-          find . -maxdepth 1 -type f ! -name 'SHA256SUMS.txt' -printf '%f\n' | sort | xargs -r sha256sum > SHA256SUMS.txt
-          cat SHA256SUMS.txt
+          cd ../release-artifacts
+          sha256sum -- * > SHA256SUMS.txt
 
       - name: Build release notes
         shell: bash
-        env:
-          ECHO_VERSION: ${{ needs.preflight.outputs.version }}
         run: |
           printf '## Echo %s\n\n' "$ECHO_VERSION" > release-notes.md
           awk -v heading="## [$ECHO_VERSION]" '
@@ -362,13 +359,13 @@ jobs:
             found { print }
           ' CHANGELOG.md | sed "s|(docs/|($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/blob/$GITHUB_SHA/docs/|g" >> release-notes.md
 
-          cat >> release-notes.md <<'EOF'
+          sed -e "s/@VERSION@/$ECHO_VERSION/g" -e "s/@APPIMAGE@/$APPIMAGE_PREFIX/g" >> release-notes.md <<'EOF'
           ### Desktop Installers
-          - **macOS (Apple Silicon):** `Echo-${{ needs.preflight.outputs.version }}-arm64.dmg` / `.zip`
-          - **macOS (Intel):** `Echo-${{ needs.preflight.outputs.version }}-x64.dmg` / `.zip`
-          - **Windows (x64):** `Echo-${{ needs.preflight.outputs.version }}-x64.exe`
-          - **Linux (x64):** `Echo-x86_64.AppImage` / `Echo-${{ needs.preflight.outputs.version }}-amd64.deb`
-          - **Linux (arm64):** `Echo-arm64.AppImage` / `Echo-${{ needs.preflight.outputs.version }}-arm64.deb`
+          - **macOS (Apple Silicon)** `Echo-@VERSION@-arm64.dmg` / `.zip`
+          - **macOS (Intel)** `Echo-@VERSION@-x64.dmg` / `.zip`
+          - **Windows (x64)** `Echo-@VERSION@-x64.exe`
+          - **Linux (x64)** `@APPIMAGE@-x86_64.AppImage` / `Echo-@VERSION@-amd64.deb`
+          - **Linux (arm64)** `@APPIMAGE@-arm64.AppImage` / `Echo-@VERSION@-arm64.deb`
 
           ### Verification
           Verify any download against `SHA256SUMS.txt`:
@@ -384,12 +381,23 @@ jobs:
             - **Windows:** Click **More info** -> **Run anyway** on the SmartScreen prompt.
           EOF
 
-      - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ needs.preflight.outputs.tag }}
-          name: Echo ${{ needs.preflight.outputs.version }}
-          body_path: release-notes.md
-          prerelease: ${{ needs.preflight.outputs.is_prerelease == 'true' }}
-          make_latest: ${{ needs.preflight.outputs.is_prerelease == 'true' && 'false' || 'true' }}
-          files: release-artifacts/*
+      - name: Publish installers on the verified tag
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # Resolve both lightweight and annotated tags after the approval wait.
+          ref="refs/tags/$GITHUB_REF_NAME"
+          commit="$(git ls-remote --exit-code origin "$ref" "$ref^{}" | tail -n 1 | cut -f1)"
+          if [[ "$commit" != "$(git rev-parse HEAD)" || "$GITHUB_REF_NAME" != "v$ECHO_VERSION" ]]; then
+            echo "::error::The release tag no longer points to the build commit."
+            exit 1
+          fi
+          flags=(--latest)
+          if [[ "$CHANNEL" == nightly ]]; then
+            flags=(--prerelease --latest=false)
+          fi
+          # With assets, gh creates a draft and only publishes after every upload succeeds.
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "Echo $ECHO_VERSION" --notes-file release-notes.md \
+            "${flags[@]}" release-artifacts/*

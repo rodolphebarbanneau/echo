@@ -1,6 +1,7 @@
 import { selectActiveSpaces, selectSpaceProjects } from "@echo/client-runtime/state/spaces";
 import { useNavigate } from "@tanstack/react-router";
 import { BrainIcon, AlarmClockIcon, Settings2Icon } from "lucide-react";
+import type { MouseEventHandler, RefObject } from "react";
 import { openAddProject } from "./newThread";
 import { useProjectAssignment, type AssignmentContext } from "./useProjectAssignment";
 import { projectKey } from "./workspaces";
@@ -34,7 +35,7 @@ function indexPinGroups(projectGroups: readonly SidebarProjectSnapshot[]) {
   return groups;
 }
 
-/** Only extend destinations. The native palette owns focus, ranking, keyboard shortcuts,
+/** The native palette owns focus, ranking, keyboard shortcuts,
  * environment selection, checkout preferences, pinning and the actual draft lifecycle. */
 export function useSpaceCommands(
   threads: ReadonlyArray<Pick<SidebarThreadShell, "id" | "environmentId" | "projectId">>,
@@ -54,6 +55,22 @@ export function useSpaceCommands(
       ? null
       : linkedDestinations(selectSpaceProjects(state, spaceId).map((entry) => entry.project));
   const navigate = useNavigate();
+
+  // Base UI already points at the first result when T3 clears its visible highlight
+  // on submenu entry or search. Moving onto that same row emits no highlight change.
+  function initialHover(
+    cleared: RefObject<boolean>,
+    first: string | undefined,
+    highlight: (value: string) => void,
+  ): MouseEventHandler<HTMLElement> | undefined {
+    if (!context.views.length || !first) return;
+    return ({ target }) => {
+      if (!cleared.current || !(target instanceof Element)) return;
+      if (!target.closest('[data-slot="command-item"][data-highlighted]')) return;
+      cleared.current = false;
+      highlight(first);
+    };
+  }
 
   const settings: CommandPaletteActionItem = {
     kind: "action",
@@ -122,6 +139,7 @@ export function useSpaceCommands(
 
   return {
     ...assignment,
+    initialHover,
     addProjectAction,
     actions: [
       settings,

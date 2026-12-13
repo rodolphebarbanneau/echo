@@ -8,12 +8,15 @@ export interface SnoozePreset {
   readonly snoozedUntil: IsoDateTime;
 }
 
-export function actionKindLabel(kind: ActionKind): string {
-  switch (kind) {
+export function actionKindLabel(action: Action): string {
+  switch (action.kind) {
     case "approval":
       return "Approval";
     case "input":
-      return "Needs input";
+      if (action.status === "open") return "Needs input";
+      if (action.effect?.kind === "send_message") return "Follow-up";
+      if (action.effect?.kind === "answer_request") return "Worker question";
+      return "Input";
     case "review":
       return "Review";
     case "failed":
@@ -411,6 +414,69 @@ export function formatResolvedAnswers(action: Action): ReadonlyArray<FormattedRe
   }
 
   return entries;
+}
+
+/** Follow-up summaries can be shortened for the queue. Show the complete
+ * message in detail when the summary is an excerpt, preserving custom text. */
+export function actionDetailSummary(action: Action): string {
+  const { summary, effect } = action;
+  if (effect?.kind !== "send_message" || !summary) return summary;
+  if (effect.message.startsWith(summary)) return effect.message;
+  const gate = summary.lastIndexOf("\n\nPolicy gate: ");
+  if (gate > 0 && effect.message.startsWith(summary.slice(0, gate))) {
+    return effect.message + summary.slice(gate);
+  }
+  return summary;
+}
+
+export function resolvedOptionLabel(action: Action): string | undefined {
+  const optionId = action.resolution?.optionId;
+  return optionId ? action.options.find((option) => option.id === optionId)?.label : undefined;
+}
+
+export function decisionHistoryLabel(action: Action): string {
+  if (action.status === "expired") return "Expired";
+  if (action.status === "dismissed") return "Dismissed";
+  if (action.resolvedBy === "echo") return "By Echo";
+  if (action.resolvedBy === "user") return "By you";
+  return "Resolved";
+}
+
+function automaticOutcome(action: Action): string {
+  switch (action.effect?.kind) {
+    case "send_message":
+      return "Follow-up sent";
+    case "answer_request":
+      return "Reply sent";
+    case "merge_pr":
+      return "Pull request merged";
+    default:
+      return "Handled for you";
+  }
+}
+
+/** Details already display the summary above the decision. Some automatic
+ * decisions also store that text as the note for use in history lists. */
+export function formatActionResolution(action: Action | null) {
+  if (action?.status !== "resolved") return { headline: null, rationale: null, answers: [] };
+  const answers = formatResolvedAnswers(action);
+  const automatic = action.resolvedBy === "echo";
+  const summary = action.summary.trim();
+  const note = action.resolution?.note?.trim();
+  const headline =
+    resolvedOptionLabel(action) ||
+    (note && (!automatic || note !== summary) ? note : null) ||
+    (answers.length > 0
+      ? `Answered ${answers.length} ${answers.length === 1 ? "step" : "steps"}`
+      : automatic
+        ? automaticOutcome(action)
+        : "Answered");
+  const rationale = action.resolution?.rationale?.trim();
+  return {
+    headline,
+    rationale: rationale && rationale !== headline && rationale !== summary ? rationale : null,
+    answers,
+  };
 }
 
 /**

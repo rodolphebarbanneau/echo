@@ -11,7 +11,14 @@ import * as Rpc from "effect/rpc/Rpc";
 import * as RpcGroup from "effect/rpc/RpcGroup";
 import * as Schema from "effect/Schema";
 import { Action, ActionResolution } from "./action.ts";
-import { Board, BoardWidget, WidgetSize } from "./board.ts";
+import {
+  Board,
+  BoardLayoutCommit,
+  BoardLayoutUpdate,
+  BoardTemplate,
+  BoardWidget,
+  WidgetSize,
+} from "./board.ts";
 import { ActivityEntry, EffectRecord, WakeRecord } from "./effect.ts";
 import { Device, DeviceGrant, EnrolmentCredential, FleetEnvironment, FleetEvent } from "./fleet.ts";
 import {
@@ -46,6 +53,7 @@ import {
   WidgetId,
   WidgetSlug,
 } from "./ids.ts";
+import { OrchestratorHistoryPage } from "./orchestratorHistory.ts";
 import { LearnedRule, OrchestratorProfile, SpacePolicy, SpacePolicyPatch } from "./policy.ts";
 import { Space, ManagedThread, SpaceProject, ThreadAssignment } from "./space.ts";
 import {
@@ -230,13 +238,16 @@ export const ECHO_RPC_METHODS = {
   rulesToggle: "echo.rules.toggle",
   rulesDelete: "echo.rules.delete",
   orchestratorEnsureThread: "echo.orchestrator.ensureThread",
+  orchestratorHistory: "echo.orchestrator.history",
   orchestratorSend: "echo.orchestrator.send",
   orchestratorSetProfile: "echo.orchestrator.setProfile",
+  boardsInitialize: "echo.boards.initialize",
   boardsCreate: "echo.boards.create",
   boardsRename: "echo.boards.rename",
   boardsDelete: "echo.boards.delete",
   boardsPlaceWidget: "echo.boards.placeWidget",
   boardsUpdateWidget: "echo.boards.updateWidget",
+  boardsSetLayout: "echo.boards.setLayout",
   boardsRemoveWidget: "echo.boards.removeWidget",
   widgetsListHistory: "echo.widgets.listHistory",
   widgetsReadFiles: "echo.widgets.readFiles",
@@ -308,13 +319,16 @@ export const ECHO_RPC_REQUIRED_SCOPES: Record<EchoRpcMethod, AuthEnvironmentScop
   [ECHO_RPC_METHODS.rulesToggle]: AuthSettingsWriteScope,
   [ECHO_RPC_METHODS.rulesDelete]: AuthSettingsWriteScope,
   [ECHO_RPC_METHODS.orchestratorEnsureThread]: AuthOrchestrationOperateScope,
+  [ECHO_RPC_METHODS.orchestratorHistory]: AuthOrchestrationReadScope,
   [ECHO_RPC_METHODS.orchestratorSend]: AuthOrchestrationOperateScope,
   [ECHO_RPC_METHODS.orchestratorSetProfile]: AuthSettingsWriteScope,
+  [ECHO_RPC_METHODS.boardsInitialize]: AuthOrchestrationOperateScope,
   [ECHO_RPC_METHODS.boardsCreate]: AuthOrchestrationOperateScope,
   [ECHO_RPC_METHODS.boardsRename]: AuthOrchestrationOperateScope,
   [ECHO_RPC_METHODS.boardsDelete]: AuthOrchestrationOperateScope,
   [ECHO_RPC_METHODS.boardsPlaceWidget]: AuthOrchestrationOperateScope,
   [ECHO_RPC_METHODS.boardsUpdateWidget]: AuthOrchestrationOperateScope,
+  [ECHO_RPC_METHODS.boardsSetLayout]: AuthOrchestrationOperateScope,
   [ECHO_RPC_METHODS.boardsRemoveWidget]: AuthOrchestrationOperateScope,
   [ECHO_RPC_METHODS.widgetsListHistory]: AuthOrchestrationReadScope,
   [ECHO_RPC_METHODS.widgetsReadFiles]: AuthOrchestrationReadScope,
@@ -702,6 +716,14 @@ export const EchoRpcs = RpcGroup.make(
     }),
     error: EchoRpcError,
   }),
+  Rpc.make(ECHO_RPC_METHODS.orchestratorHistory, {
+    payload: Schema.Struct({
+      spaceId: Schema.NullOr(SpaceId),
+      cursor: Schema.optionalKey(TrimmedNonEmptyString),
+    }),
+    success: OrchestratorHistoryPage,
+    error: EchoRpcError,
+  }),
   Rpc.make(ECHO_RPC_METHODS.orchestratorSend, {
     payload: Schema.Struct({
       mutationId: ClientMutationId,
@@ -757,6 +779,15 @@ export const EchoRpcs = RpcGroup.make(
     success: Schema.Struct({ removed: Schema.Boolean }),
     error: EchoRpcError,
   }),
+  Rpc.make(ECHO_RPC_METHODS.boardsInitialize, {
+    payload: Schema.Struct({
+      mutationId: ClientMutationId,
+      spaceId: SpaceId,
+      template: BoardTemplate,
+    }),
+    success: Board,
+    error: EchoRpcError,
+  }),
   Rpc.make(ECHO_RPC_METHODS.boardsCreate, {
     payload: Schema.Struct({
       mutationId: ClientMutationId,
@@ -802,6 +833,11 @@ export const EchoRpcs = RpcGroup.make(
       config: Schema.optionalKey(Schema.Record(Schema.String, Schema.Unknown)),
     }),
     success: BoardWidget,
+    error: EchoRpcError,
+  }),
+  Rpc.make(ECHO_RPC_METHODS.boardsSetLayout, {
+    payload: Schema.Struct({ mutationId: ClientMutationId, ...BoardLayoutUpdate.fields }),
+    success: BoardLayoutCommit,
     error: EchoRpcError,
   }),
   Rpc.make(ECHO_RPC_METHODS.boardsRemoveWidget, {

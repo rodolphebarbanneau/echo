@@ -196,6 +196,15 @@ async function seedDemoWorkspace(
     color: "#10b981",
   });
 
+  // The sample Spaces already have boards. User-created Spaces keep the first-board choice.
+  for (const space of [loftline, kestrel, atlas, northstar, vesper, harbor]) {
+    await rpc("echo.boards.initialize", {
+      ...mut("space_board"),
+      spaceId: space.id,
+      template: "default",
+    });
+  }
+
   // 2. Goals & Checks (mix of met, waiting_you via linked actions, stopped/failed, and open so rings render multi-segment arcs)
   const loftGoal1 = await rpc<{ id: string }>("echo.goals.create", {
     ...mut("g_loft1"),
@@ -764,9 +773,6 @@ async function seedDemoWorkspace(
     ...mut("dev_tablet"),
     label: "Review Tablet",
   });
-
-  // Keep vesper & harbor referenced cleanly in return summary
-  void harbor;
 
   return {
     spaces: 6,

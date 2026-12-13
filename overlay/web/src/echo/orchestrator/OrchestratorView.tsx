@@ -1,10 +1,9 @@
 import { pendingActionCounts } from "../sidebar/spacePicker";
 import { SpaceIcon } from "../components/SpaceIcon";
 import { selectGoalProgress, selectSpaceGoals } from "@echo/client-runtime/state/goals";
-import { type ActionId, type SpaceId, type ThreadId } from "@echo/contracts";
+import { type ActionId, type GoalId, type SpaceId } from "@echo/contracts";
 import { useNavigate, useRouter } from "@tanstack/react-router";
 import {
-  ChevronDownIcon,
   HistoryIcon,
   InboxIcon,
   Maximize2Icon,
@@ -17,18 +16,19 @@ import {
 import {
   useEffect,
   useEffectEvent,
+  useLayoutEffect,
   useRef,
   useState,
   type KeyboardEvent,
-  type PointerEvent,
+  type ReactNode,
+  type RefObject,
 } from "react";
-import { EchoOfflineBanner, useEcho } from "../EchoProvider";
+import { useEcho } from "../EchoProvider";
 import { ActionDetailSurface, ActionsSurface } from "../actions/ActionsSurface";
-import { GoalMeter, formatShortDate, shortAge } from "../components/EchoBrand";
+import { GoalMeter, formatShortDate } from "../components/EchoBrand";
 import { WorkspaceTools } from "../components/PageHeader";
-import { Breadcrumb } from "../components/WorkspacePath";
 import { isEditableOrModalActive } from "../echoKeys";
-import { hasRunningWake, resolveOrchestratorThreadId } from "../sidebar/scope";
+import { resolveEchoRouteTarget } from "../routes/echoRoutes";
 import {
   DEFAULT_SCOPE_PANEL_STATE,
   ORCHESTRATOR_PANEL_MIN_WIDTH,
@@ -44,17 +44,12 @@ import {
   COLLAPSED_SIDEBAR_TITLEBAR_INSET_CLASS,
   Kbd,
   Menu,
-  MenuGroup,
-  MenuGroupLabel,
   MenuItem,
-  MenuItemDetail,
   MenuPopup,
-  MenuRadioGroup,
-  MenuRadioItem,
-  MenuRadioItemIndicator,
   MenuShortcut,
   MenuTrigger,
   PanelTabCloseButton,
+  RightPanelResizeHandle,
   ScrollArea,
   SharedTooltipTrigger,
   Sheet,
@@ -63,19 +58,26 @@ import {
   SheetPopup,
   SheetTitle,
   SidebarInset,
-  Spinner,
   Toggle,
   WorkspacePageHeader,
   cn,
   isElectron,
-  useT3ThreadShells,
+  observeResize,
+  useResizeDrag,
 } from "../t3";
 import { EchoOrchestratorBody } from "./OrchestratorPanel";
-import { OrchestratorSpaceSwitcher } from "./OrchestratorSpaceSwitcher";
+import { OrchestratorBreadcrumb } from "./OrchestratorSpaceSwitcher";
+import { OrchestratorHistory } from "./OrchestratorHistory";
+import { sessionKey } from "./threadSession";
 
-function OrchestratorGoalsSurface({ spaceId }: { readonly spaceId: SpaceId | null }) {
+function OrchestratorGoalsSurface({
+  spaceId,
+  onOpenGoal,
+}: {
+  readonly spaceId: SpaceId | null;
+  readonly onOpenGoal: (spaceId: SpaceId, goalId: GoalId) => void;
+}) {
   const { state } = useEcho();
-  const navigate = useNavigate();
 
   const goals =
     spaceId !== null
@@ -101,12 +103,7 @@ function OrchestratorGoalsSurface({ spaceId }: { readonly spaceId: SpaceId | nul
               <li key={goal.id}>
                 <button
                   type="button"
-                  onClick={() =>
-                    void navigate({
-                      to: "/echo/spaces/$spaceId/goals/$goalId",
-                      params: { spaceId: goal.spaceId, goalId: goal.id },
-                    })
-                  }
+                  onClick={() => onOpenGoal(goal.spaceId, goal.id)}
                   className="flex w-full cursor-pointer flex-col gap-1.5 px-3.5 py-3 text-left transition-colors hover:bg-accent/50 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring focus-visible:outline-none"
                 >
                   <div className="flex items-center justify-between gap-2">
@@ -150,33 +147,59 @@ function OrchestratorGoalsSurface({ spaceId }: { readonly spaceId: SpaceId | nul
   );
 }
 
+const surfacesByKind = {
+  actions: {
+    surface: { id: "actions", kind: "actions" },
+    label: "Actions",
+    shortcut: "A",
+    icon: InboxIcon,
+  },
+  goals: {
+    surface: { id: "goals", kind: "goals" },
+    label: "Goals",
+    shortcut: "G",
+    icon: TargetIcon,
+  },
+  history: {
+    surface: { id: "history", kind: "history" },
+    label: "History",
+    shortcut: "H",
+    icon: HistoryIcon,
+  },
+} as const;
+const surfaceOptions = Object.values(surfacesByKind);
+
+function revealActiveTab(tab: HTMLDivElement | null) {
+  if (!tab) return;
+  const reveal = () => tab.scrollIntoView({ block: "nearest", inline: "center" });
+  reveal();
+  const strip = tab.closest("[data-right-panel-tab-list]");
+  if (strip) return observeResize([strip, tab], reveal);
+}
+
+function WaitingCount({ count }: { readonly count: number }) {
+  return count > 0 ? (
+    <span
+      className="shrink-0 text-2xs tabular-nums text-muted-foreground"
+      aria-label={`${count} waiting`}
+    >
+      {count}
+    </span>
+  ) : null;
+}
+
 function OrchestratorRightPanelEmptyState({
   open,
-  hasOpenActions,
-  onOpenActions,
-  onOpenGoals,
+  waiting,
+  onOpen,
+  launcherRef,
 }: {
   readonly open: boolean;
-  readonly hasOpenActions: boolean;
-  readonly onOpenActions: () => void;
-  readonly onOpenGoals: () => void;
+  readonly waiting: number;
+  readonly onOpen: (surface: OrchestratorRightSurface) => void;
+  readonly launcherRef: RefObject<HTMLDivElement | null>;
 }) {
   const [highlight, setHighlight] = useState(-1);
-
-  const surfaceOptions = [
-    {
-      id: "actions" as const,
-      label: "Actions",
-      shortcut: "A",
-      onClick: onOpenActions,
-    },
-    {
-      id: "goals" as const,
-      label: "Goals",
-      shortcut: "G",
-      onClick: onOpenGoals,
-    },
-  ] as const;
 
   const handleGlobalShortcut = useEffectEvent((event: globalThis.KeyboardEvent) => {
     if (!open || event.defaultPrevented || event.isComposing) return;
@@ -187,7 +210,7 @@ function OrchestratorRightPanelEmptyState({
     if (!matched) return;
     event.preventDefault();
     event.stopPropagation();
-    matched.onClick();
+    onOpen(matched.surface);
   });
 
   useEffect(() => {
@@ -197,7 +220,23 @@ function OrchestratorRightPanelEmptyState({
   }, []);
 
   const handleKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
-    if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey) return;
+    if (
+      !open ||
+      event.defaultPrevented ||
+      event.metaKey ||
+      event.ctrlKey ||
+      event.altKey ||
+      event.nativeEvent.isComposing
+    )
+      return;
+    // The global shortcut handler deliberately ignores modal dialogs, including our own sheet.
+    const option = surfaceOptions.find((entry) => entry.shortcut === event.key.toUpperCase());
+    if (option) {
+      event.preventDefault();
+      event.stopPropagation();
+      onOpen(option.surface);
+      return;
+    }
     if (event.key === "ArrowDown" || event.key === "ArrowRight") {
       event.preventDefault();
       setHighlight((prev) => (prev + 1) % surfaceOptions.length);
@@ -216,18 +255,21 @@ function OrchestratorRightPanelEmptyState({
       const target = surfaceOptions[highlight];
       if (!target) return;
       event.preventDefault();
-      target.onClick();
+      onOpen(target.surface);
     }
   };
 
   return (
     <div
       data-echo-surface-launcher=""
+      ref={launcherRef}
       data-workspace-focus-default=""
       tabIndex={0}
       onKeyDown={handleKeyDown}
       aria-label="Open a surface"
-      data-surface-launcher-keys={open ? "AG" : undefined}
+      data-surface-launcher-keys={
+        open ? surfaceOptions.map((option) => option.shortcut).join("") : undefined
+      }
       className="scrollbar-gutter-both flex min-h-0 flex-1 items-center justify-center overflow-y-auto px-6 pb-(--workspace-topbar-height) outline-none"
     >
       <div className="w-full max-w-xs py-6">
@@ -235,36 +277,24 @@ function OrchestratorRightPanelEmptyState({
         <div className="flex flex-col gap-0.5">
           {surfaceOptions.map((option, idx) => (
             <div
-              key={option.id}
+              key={option.surface.id}
               className="group relative"
               onMouseEnter={() => setHighlight(idx)}
               onMouseLeave={() => setHighlight((cur) => (cur === idx ? -1 : cur))}
             >
               <button
                 type="button"
-                data-echo-surface-option={option.id}
-                onClick={option.onClick}
+                data-echo-surface-option={option.surface.id}
+                aria-keyshortcuts={option.shortcut}
+                onClick={() => onOpen(option.surface)}
                 className={cn(
                   "flex h-8 w-full cursor-pointer items-center gap-2.5 rounded-(--control-radius) px-2.5 text-left text-sm transition-colors group-hover:bg-accent/60",
                   highlight === idx && "bg-accent/60",
                 )}
               >
-                <span className="relative inline-flex shrink-0">
-                  {option.id === "actions" ? (
-                    <>
-                      <InboxIcon className="size-4" />
-                      {hasOpenActions ? (
-                        <span
-                          className="absolute -top-0.5 -right-0.5 size-1.5 rounded-full bg-warning"
-                          aria-hidden="true"
-                        />
-                      ) : null}
-                    </>
-                  ) : (
-                    <TargetIcon className="size-4" />
-                  )}
-                </span>
+                <option.icon className="size-4 shrink-0" />
                 <span className="min-w-0 flex-1 truncate">{option.label}</span>
+                {option.surface.kind === "actions" && <WaitingCount count={waiting} />}
                 <Kbd>{option.shortcut}</Kbd>
               </button>
             </div>
@@ -275,40 +305,71 @@ function OrchestratorRightPanelEmptyState({
   );
 }
 
-/**
- * Full-stage Orchestrator thread view (`/echo/orchestrator` & `/echo/spaces/$spaceId/orchestrator`).
- * Treats the Orchestrator as a first-class conversation thread with a stable logical URL surviving
- * 24h/24-turn thread rotation, a subtle previous-sessions switcher, and a scope-keyed right panel
- * hosting the native `Actions` surface + closable peer Action detail tabs.
- */
+function OrchestratorPanelToggle({ spaceId }: { readonly spaceId: SpaceId | null }) {
+  const scopeKey = spaceId ?? "root";
+  const { activeMasterEnvironmentId } = useEcho();
+  const rightPanelOpen = useOrchestratorPanelStore(
+    (s) => s.masterEnvironmentId === activeMasterEnvironmentId && !!s.panelsByScope[scopeKey]?.open,
+  );
+  const toggleScopePanel = useOrchestratorPanelStore((s) => s.toggleScopePanel);
+  return (
+    <SharedTooltipTrigger
+      render={<span className="flex shrink-0" />}
+      label="Actions, Goals and History"
+      side="bottom"
+    >
+      <Toggle
+        variant="ghost"
+        size="sm"
+        pressed={rightPanelOpen}
+        data-right-panel-toggle=""
+        data-echo-orch-actions-toggle=""
+        aria-label="Toggle right panel"
+        className="shrink-0 [-webkit-app-region:no-drag]"
+        onPressedChange={() => toggleScopePanel(scopeKey)}
+      >
+        <PanelRightIcon className="size-4" />
+      </Toggle>
+    </SharedTooltipTrigger>
+  );
+}
+
+interface OrchestratorViewProps {
+  readonly spaceId?: SpaceId | null;
+  readonly background?: boolean;
+  readonly orbit?: {
+    readonly path: ReactNode;
+    readonly tools: ReactNode;
+    readonly footer: ReactNode;
+    readonly onClose: () => void;
+  };
+}
+
+/** Both presentations share the same split, tab strip and responsive sheet. */
 export function OrchestratorView({
   spaceId = null,
   background = false,
-}: {
-  readonly spaceId?: SpaceId | null;
-  readonly background?: boolean;
-}) {
+  orbit,
+}: OrchestratorViewProps) {
   const { state, activeMasterEnvironmentId: masterEnvId } = useEcho();
   const navigate = useNavigate();
-  const t3Threads = useT3ThreadShells();
   const isDesktop = useIsOrchestratorDesktop();
-
   const router = useRouter();
   const scopeKey = spaceId ?? "root";
   const space = spaceId ? (state.spaces.get(spaceId) ?? null) : null;
-  const scopeWakeRunning = hasRunningWake(state, spaceId);
   const pending = pendingActionCounts(state.actions.values());
   const waiting = pending.get(spaceId) ?? 0;
+  const launcherRef = useRef<HTMLDivElement>(null);
 
-  const panelState = useOrchestratorPanelStore(
-    (s) => s.panelsByScope[scopeKey] ?? DEFAULT_SCOPE_PANEL_STATE,
-  );
+  const panelState =
+    useOrchestratorPanelStore((s) =>
+      s.masterEnvironmentId === masterEnvId ? s.panelsByScope[scopeKey] : undefined,
+    ) ?? DEFAULT_SCOPE_PANEL_STATE;
   const widthPx = useOrchestratorPanelStore((s) => s.widthPx);
   const setWidthPx = useOrchestratorPanelStore((s) => s.setWidthPx);
   const resetWidth = useOrchestratorPanelStore((s) => s.resetWidth);
   const openScopePanel = useOrchestratorPanelStore((s) => s.openScopePanel);
   const closeScopePanel = useOrchestratorPanelStore((s) => s.closeScopePanel);
-  const toggleScopePanel = useOrchestratorPanelStore((s) => s.toggleScopePanel);
   const activateScopeSurface = useOrchestratorPanelStore((s) => s.activateScopeSurface);
   const openScopeActionDetail = useOrchestratorPanelStore((s) => s.openScopeActionDetail);
   const closeScopeSurface = useOrchestratorPanelStore((s) => s.closeScopeSurface);
@@ -316,87 +377,11 @@ export function OrchestratorView({
   const setScopeActionsFilter = useOrchestratorPanelStore((s) => s.setScopeActionsFilter);
   const prefillPrompt = useOrchestratorPanelStore((s) => s.prefillPrompt);
 
-  const [selectedSessionByScope, setSelectedSessionByScope] = useState<
-    Readonly<Record<string, ThreadId | null>>
-  >({});
-  const [dragging, setDragging] = useState(false);
-  const [viewportWidth, setViewportWidth] = useState<number>(() =>
-    typeof window !== "undefined" && typeof window.innerWidth === "number"
-      ? window.innerWidth
-      : 1440,
-  );
-  const dragOriginRef = useRef<{ readonly startX: number; readonly startWidth: number } | null>(
-    null,
-  );
-
-  useEffect(() => {
-    const onResize = () => setViewportWidth(window.innerWidth);
-    window.addEventListener("resize", onResize);
-    return () => window.removeEventListener("resize", onResize);
-  }, []);
-
-  // Discover current + previously rotated orchestrator sessions for this scope
-  const liveThreadId = resolveOrchestratorThreadId(state, spaceId);
-
-  const liveThreadShell =
-    masterEnvId && liveThreadId
-      ? (t3Threads.find((t) => t.environmentId === masterEnvId && t.id === liveThreadId) ?? null)
-      : null;
-
-  const sessionMap = new Map<
-    ThreadId,
-    { readonly threadId: ThreadId; readonly title: string; readonly updatedAt: string }
-  >();
-  if (liveThreadId) {
-    sessionMap.set(liveThreadId, {
-      threadId: liveThreadId,
-      title: liveThreadShell?.title || "Current session",
-      updatedAt: liveThreadShell?.updatedAt ?? "",
-    });
-  }
-  if (masterEnvId && liveThreadShell) {
-    for (const thread of t3Threads) {
-      if (thread.deletedAt !== null) continue;
-      if (thread.environmentId !== masterEnvId || thread.projectId !== liveThreadShell.projectId) {
-        continue;
-      }
-      const tid = thread.id as ThreadId;
-      if (!sessionMap.has(tid)) {
-        sessionMap.set(tid, {
-          threadId: tid,
-          title: thread.title || `Session ${tid.slice(0, 6)}`,
-          updatedAt: thread.updatedAt,
-        });
-      }
-    }
-  }
-  for (const wake of state.wakes.values()) {
-    if (wake.spaceId !== spaceId || !wake.orchestratorThreadId) continue;
-    const tid = wake.orchestratorThreadId;
-    if (!sessionMap.has(tid)) {
-      const shell = masterEnvId
-        ? t3Threads.find((t) => t.environmentId === masterEnvId && t.id === tid)
-        : undefined;
-      sessionMap.set(tid, {
-        threadId: tid,
-        title: shell?.title || `Session ${tid.slice(0, 6)}`,
-        updatedAt: shell?.updatedAt ?? wake.createdAt,
-      });
-    }
-  }
-
-  const sessions = [...sessionMap.values()].sort((a, b) => {
-    if (a.threadId === liveThreadId) return -1;
-    if (b.threadId === liveThreadId) return 1;
-    return b.updatedAt.localeCompare(a.updatedAt);
-  });
-
-  const selectedHistoricalThreadId = selectedSessionByScope[scopeKey] ?? null;
-  const viewingHistorical =
-    selectedHistoricalThreadId !== null && selectedHistoricalThreadId !== liveThreadId;
-
-  const maxWidthPx = getOrchestratorMaxWidth(viewportWidth);
-  const effectiveWidthPx = clampOrchestratorWidth(widthPx, viewportWidth);
+  const [rowWidth, setRowWidth] = useState<number>();
+  const [headerMinimum, setHeaderMinimum] = useState(ORCHESTRATOR_PANEL_MIN_WIDTH);
+  const maxWidthPx = getOrchestratorMaxWidth(rowWidth);
+  const minWidthPx = Math.min(headerMinimum, maxWidthPx);
+  const effectiveWidthPx = Math.max(minWidthPx, clampOrchestratorWidth(widthPx, rowWidth));
   const rightPanelOpen = panelState.open;
   const rightPanelMaximized = isDesktop && rightPanelOpen && panelState.maximized;
   const activeSurface: OrchestratorRightSurface | null =
@@ -404,37 +389,69 @@ export function OrchestratorView({
     panelState.surfaces[0] ??
     null;
 
-  const handleResizePointerDown = (event: PointerEvent<HTMLDivElement>) => {
-    if (event.button !== 0) return;
-    event.preventDefault();
-    event.currentTarget.setPointerCapture(event.pointerId);
-    dragOriginRef.current = { startX: event.clientX, startWidth: effectiveWidthPx };
-    setDragging(true);
+  // Measure the split itself. A width chosen in Orbit must also fit alongside the sidebar.
+  const observePanel = (host: HTMLElement | null) => {
+    const row = host?.parentElement;
+    if (!row) return;
+    const measure = () => setRowWidth(row.clientWidth);
+    measure();
+    return observeResize(row, measure);
   };
 
-  const handleResizePointerMove = (event: PointerEvent<HTMLDivElement>) => {
-    const origin = dragOriginRef.current;
-    if (!origin) return;
-    const delta = origin.startX - event.clientX;
-    setWidthPx(origin.startWidth + delta);
+  const observeBar = (bar: HTMLDivElement | null) => {
+    const tools = bar?.lastElementChild;
+    if (!bar || !tools) return;
+    const measure = () => {
+      // Reserve seven rem for the visible tab and 2.5rem for Add and its gutters.
+      const padding = parseFloat(getComputedStyle(bar).paddingRight);
+      const tabSpace = 9.5 * parseFloat(getComputedStyle(document.documentElement).fontSize);
+      setHeaderMinimum(
+        Math.max(ORCHESTRATOR_PANEL_MIN_WIDTH, Math.ceil(padding + tools.clientWidth + tabSpace)),
+      );
+    };
+    measure();
+    return observeResize([bar, tools], measure);
   };
 
-  const stopResize = (event: PointerEvent<HTMLDivElement>) => {
-    if (!dragOriginRef.current) return;
-    dragOriginRef.current = null;
-    setDragging(false);
-    if (event.currentTarget.hasPointerCapture(event.pointerId)) {
-      event.currentTarget.releasePointerCapture(event.pointerId);
-    }
+  const drag = useResizeDrag<HTMLElement>((event) => {
+    const panel = event.currentTarget.parentElement;
+    if (!panel) return null;
+    return {
+      width: effectiveWidthPx,
+      edge: "left",
+      bounds: { min: minWidthPx, max: maxWidthPx },
+      resize(width) {
+        panel.style.width = `${width}px`;
+        return width;
+      },
+      finish(width, moved) {
+        if (moved) setWidthPx(width);
+        panel.style.width = `${moved ? Math.round(width) : effectiveWidthPx}px`;
+      },
+    };
+  });
+  const { refresh } = drag;
+  useLayoutEffect(() => {
+    refresh({ min: minWidthPx, max: maxWidthPx });
+  }, [refresh, minWidthPx, maxWidthPx]);
+  const resizeHandlers = {
+    ref: drag.ref,
+    onPointerDown: drag.onPointerDown,
+    onPointerMove: drag.onPointerMove,
+    onPointerUp: drag.onPointerUp,
+    onPointerCancel: drag.onPointerCancel,
+    onLostPointerCapture: drag.onLostPointerCapture,
+    onDoubleClick: resetWidth,
   };
 
   const handleResizeKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
+    if (event.altKey || event.ctrlKey || event.metaKey) return;
     if (event.key === "ArrowLeft") {
       event.preventDefault();
-      setWidthPx(effectiveWidthPx + 24);
+      setWidthPx(Math.min(maxWidthPx, effectiveWidthPx + 24));
     } else if (event.key === "ArrowRight") {
       event.preventDefault();
-      setWidthPx(effectiveWidthPx - 24);
+      setWidthPx(Math.max(minWidthPx, effectiveWidthPx - 24));
     } else if (event.key === "Home" || event.key === "0") {
       event.preventDefault();
       resetWidth();
@@ -461,17 +478,22 @@ export function OrchestratorView({
     }
   };
 
-  const surfaceTabTitle = (surface: OrchestratorRightSurface): string => {
-    if (surface.kind === "actions") return "Actions";
-    if (surface.kind === "goals") return "Goals";
-    const act = state.actions.get(surface.actionId);
-    return act ? act.ask : `Action ${surface.actionId.slice(0, 6)}`;
+  const openGoal = (spaceId: SpaceId, goalId: GoalId) => {
+    if (!isDesktop) closeScopePanel(scopeKey);
+    const current = resolveEchoRouteTarget(router.state.location.pathname);
+    if (orbit && current?.kind === "orbit" && current.goalId === goalId) {
+      orbit.onClose();
+      return;
+    }
+    void navigate({
+      to: orbit
+        ? "/echo/orbit/spaces/$spaceId/goals/$goalId"
+        : "/echo/spaces/$spaceId/goals/$goalId",
+      params: { spaceId, goalId },
+    });
   };
 
   const handleDiscussInChat = (prompt: string) => {
-    if (viewingHistorical) {
-      setSelectedSessionByScope((prev) => ({ ...prev, [scopeKey]: null }));
-    }
     if (rightPanelMaximized) {
       setScopeMaximized(scopeKey, false);
     }
@@ -483,40 +505,21 @@ export function OrchestratorView({
 
   const inlineRightPanelOpen = isDesktop && rightPanelOpen;
 
-  const rightPanelToggleControl = (
-    <SharedTooltipTrigger
-      render={<span className="flex shrink-0" />}
-      label="Toggle right panel"
-      side="bottom"
-    >
-      <Toggle
-        variant="ghost"
-        size="sm"
-        pressed={rightPanelOpen}
-        data-right-panel-toggle=""
-        data-echo-orch-actions-toggle=""
-        aria-label="Toggle right panel"
-        className="shrink-0 [-webkit-app-region:no-drag]"
-        onPressedChange={() => toggleScopePanel(scopeKey)}
-      >
-        <PanelRightIcon className="size-4" />
-      </Toggle>
-    </SharedTooltipTrigger>
-  );
+  const rightPanelToggleControl = <OrchestratorPanelToggle spaceId={spaceId} />;
 
-  const overviewAndCornerControls = <WorkspaceTools space={space} />;
+  const overviewAndCornerControls = orbit?.tools ?? <WorkspaceTools space={space} />;
 
   const renderRightPanelInner = (mode: "inline" | "sheet") => {
     const ownsDesktopTitleBar = isElectron && mode === "inline";
     return (
       <div
-        key={scopeKey}
+        key={sessionKey(masterEnvId, spaceId)}
         data-echo-orchestrator-right-panel=""
         className="flex h-full min-h-0 flex-1 flex-col overflow-hidden bg-background text-foreground"
       >
-        {/* Single borderless tab bar matching T3 Code's RightPanelTabs pixel-for-pixel */}
         <div
           data-right-panel-tabbar=""
+          ref={mode === "inline" ? observeBar : undefined}
           className={cn(
             "flex h-[var(--workspace-topbar-height)] min-h-[var(--workspace-topbar-height)] shrink-0 items-center gap-1 pl-2 pr-(--echo-chrome-edge-end)",
             ownsDesktopTitleBar && "drag-region wco:pr-(--workspace-native-controls-inset)",
@@ -528,7 +531,8 @@ export function OrchestratorView({
               radius="none"
               hideScrollbars
               scrollFade
-              className="min-w-0 flex-1"
+              className="w-auto min-w-0 shrink"
+              data-drag-region-clipped-no-drag={ownsDesktopTitleBar ? "" : undefined}
               data-right-panel-tab-list=""
             >
               <div
@@ -538,10 +542,17 @@ export function OrchestratorView({
               >
                 {panelState.surfaces.map((surface) => {
                   const isActive = activeSurface?.id === surface.id;
-                  const title = surfaceTabTitle(surface);
+                  const { label: title, icon: Icon } =
+                    surface.kind === "action"
+                      ? {
+                          label: state.actions.get(surface.actionId)?.ask ?? "Action",
+                          icon: InboxIcon,
+                        }
+                      : surfacesByKind[surface.kind];
                   return (
                     <div
                       key={surface.id}
+                      ref={isActive ? revealActiveTab : undefined}
                       data-active-tab={isActive}
                       onClick={(event) => {
                         if (event.target === event.currentTarget) {
@@ -559,21 +570,12 @@ export function OrchestratorView({
                         label={`Close ${title} tab`}
                         onClick={() => closeScopeSurface(scopeKey, surface.id)}
                       >
-                        {surface.kind === "actions" ? (
-                          <>
-                            <InboxIcon className="size-3 shrink-0" />
-                            {waiting > 0 ? (
-                              <span
-                                className="absolute -top-0.5 -right-0.5 size-1.5 rounded-full bg-warning"
-                                aria-hidden="true"
-                              />
-                            ) : null}
-                          </>
-                        ) : surface.kind === "goals" ? (
-                          <TargetIcon className="size-3 shrink-0" />
-                        ) : (
-                          <InboxIcon className="size-3 shrink-0 text-primary" />
-                        )}
+                        <Icon
+                          className={cn(
+                            "size-3 shrink-0",
+                            surface.kind === "action" && "text-primary",
+                          )}
+                        />
                       </PanelTabCloseButton>
 
                       <SharedTooltipTrigger
@@ -586,6 +588,11 @@ export function OrchestratorView({
                             className="cursor-pointer flex min-w-0 items-center before:absolute before:inset-0 before:-z-10 before:rounded-md focus-visible:outline-none"
                           >
                             <span className="truncate">{title}</span>
+                            {surface.kind === "actions" && waiting > 0 && (
+                              <span className="ml-1.5">
+                                <WaitingCount count={waiting} />
+                              </span>
+                            )}
                           </button>
                         }
                         label={title}
@@ -593,47 +600,38 @@ export function OrchestratorView({
                     </div>
                   );
                 })}
-
-                {/* Inline + Surface Picker (sits directly after tabs like T3 RightPanelTabs) */}
-                <Menu>
-                  <MenuTrigger
-                    render={
-                      <Button
-                        variant="ghost-muted"
-                        size="icon-xs"
-                        aria-label="Add panel surface"
-                        data-echo-orch-add-surface=""
-                        className="shrink-0 [-webkit-app-region:no-drag]"
-                      />
-                    }
-                  >
-                    <PlusIcon className="size-3.5" />
-                  </MenuTrigger>
-                  <MenuPopup align="start" side="bottom" sideOffset={6}>
-                    <MenuItem
-                      aria-keyshortcuts="A"
-                      onClick={() =>
-                        openScopePanel(scopeKey, { surface: { id: "actions", kind: "actions" } })
-                      }
-                    >
-                      <InboxIcon className="size-3.5" />
-                      <span>Actions</span>
-                      <MenuShortcut>A</MenuShortcut>
-                    </MenuItem>
-                    <MenuItem
-                      aria-keyshortcuts="G"
-                      onClick={() =>
-                        openScopePanel(scopeKey, { surface: { id: "goals", kind: "goals" } })
-                      }
-                    >
-                      <TargetIcon className="size-3.5" />
-                      <span>Goals</span>
-                      <MenuShortcut>G</MenuShortcut>
-                    </MenuItem>
-                  </MenuPopup>
-                </Menu>
               </div>
             </ScrollArea>
+            {/* Keep add accessible when the strip overflows. */}
+            <Menu>
+              <MenuTrigger
+                render={
+                  <Button
+                    variant="ghost-muted"
+                    size="icon-xs"
+                    aria-label="Add panel surface"
+                    data-echo-orch-add-surface=""
+                    className="shrink-0 [-webkit-app-region:no-drag]"
+                  />
+                }
+              >
+                <PlusIcon className="size-3.5" />
+              </MenuTrigger>
+              <MenuPopup align="start" side="bottom" sideOffset={6}>
+                {surfaceOptions.map(({ surface, shortcut, icon: Icon, label }) => (
+                  <MenuItem
+                    key={surface.id}
+                    aria-keyshortcuts={shortcut}
+                    onClick={() => openScopePanel(scopeKey, { surface })}
+                  >
+                    <Icon className="size-3.5" />
+                    <span>{label}</span>
+                    {surface.kind === "actions" && <WaitingCount count={waiting} />}
+                    <MenuShortcut>{shortcut}</MenuShortcut>
+                  </MenuItem>
+                ))}
+              </MenuPopup>
+            </Menu>
           </div>
 
           {/* Right-side layout controls aligned on the single topbar row (mirrors ChatView) */}
@@ -683,14 +681,10 @@ export function OrchestratorView({
         >
           {activeSurface === null ? (
             <OrchestratorRightPanelEmptyState
-              open={rightPanelOpen}
-              hasOpenActions={waiting > 0}
-              onOpenActions={() =>
-                openScopePanel(scopeKey, { surface: { id: "actions", kind: "actions" } })
-              }
-              onOpenGoals={() =>
-                openScopePanel(scopeKey, { surface: { id: "goals", kind: "goals" } })
-              }
+              launcherRef={launcherRef}
+              open={rightPanelOpen && !background}
+              waiting={waiting}
+              onOpen={(surface) => openScopePanel(scopeKey, { surface })}
             />
           ) : activeSurface.kind === "actions" ? (
             <ActionsSurface
@@ -703,154 +697,91 @@ export function OrchestratorView({
             <ActionDetailSurface
               key={activeSurface.actionId}
               actionId={activeSurface.actionId}
+              onOpenGoal={openGoal}
               onDiscussInChat={handleDiscussInChat}
             />
           ) : activeSurface.kind === "goals" ? (
-            <OrchestratorGoalsSurface spaceId={spaceId} />
+            <OrchestratorGoalsSurface spaceId={spaceId} onOpenGoal={openGoal} />
+          ) : activeSurface.kind === "history" ? (
+            <OrchestratorHistory
+              spaceId={spaceId}
+              onReturnToLive={() => closeScopePanel(scopeKey)}
+            />
           ) : null}
         </div>
       </div>
     );
   };
 
-  const headerLeft = (
-    <div className="flex min-w-0 items-center gap-2 @max-[16rem]/header:flex-wrap @max-[16rem]/header:gap-y-0">
-      <Breadcrumb
-        ariaLabel="Orchestrator path"
-        className="@max-[16rem]/header:basis-full"
-        workspace={
-          (spaceId === null || space !== null) && (
-            <OrchestratorSpaceSwitcher key={scopeKey} space={space} pending={pending} />
-          )
-        }
-        label="Orchestrator"
-      />
-
-      {/* Inline status badges directly to the right of Orchestrator */}
-      {scopeWakeRunning ? (
-        <span
-          data-echo-orch-thinking-badge=""
-          role="status"
-          aria-label="Thinking"
-          className="inline-flex shrink-0 items-center gap-1 rounded-md bg-info/14 px-2 py-0.5 text-2xs font-medium text-info-foreground"
-        >
-          <Spinner size="xs" />
-          <span className="hidden @lg/header:inline">Thinking…</span>
-        </span>
-      ) : null}
-
-      {waiting > 0 ? (
-        <button
-          type="button"
-          data-echo-orch-waiting-badge=""
-          aria-label={`${waiting} waiting on you`}
-          onClick={() =>
-            openScopePanel(scopeKey, {
-              surface: { id: "actions", kind: "actions" },
-              actionsFilter: "open",
-            })
-          }
-          className="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-md bg-warning/14 px-2 py-0.5 text-2xs font-medium text-warning-foreground tabular-nums transition-colors hover:bg-warning/22 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
-        >
-          <InboxIcon className="size-3 shrink-0" />
-          <span>
-            {waiting}
-            <span className="hidden @lg/header:inline"> waiting on you</span>
-          </span>
-        </button>
-      ) : (
-        <Button
-          variant="ghost-muted"
-          size="xs"
-          onClick={() =>
-            openScopePanel(scopeKey, {
-              surface: { id: "actions", kind: "actions" },
-              actionsFilter: "snoozed",
-            })
-          }
-        >
-          <InboxIcon className="size-3.5" />
-          Snoozed
-        </Button>
-      )}
-
-      {/* Subtle rotated-session switcher dropdown */}
-      {sessions.length > 1 ? (
-        <Menu>
-          <MenuTrigger
-            render={
-              <Button
-                variant="ghost-muted"
-                size="xs"
-                data-echo-orch-sessions-trigger=""
-                aria-label={viewingHistorical ? "Previous session" : "Sessions"}
-                className="shrink-0 text-2xs @max-[16rem]/header:h-5"
-              />
-            }
-          >
-            <HistoryIcon className="size-3" />
-            <span className="hidden @lg/header:inline">
-              {viewingHistorical ? "Previous session" : "Sessions"}
-            </span>
-            <ChevronDownIcon className="size-3 opacity-60 @max-[16rem]/header:hidden" />
-          </MenuTrigger>
-          <MenuPopup align="start" sideOffset={4} className="w-64">
-            <MenuGroup>
-              <MenuGroupLabel>Orchestrator sessions</MenuGroupLabel>
-              <MenuRadioGroup
-                className="space-y-0.5"
-                value={
-                  viewingHistorical ? (selectedHistoricalThreadId ?? "") : (liveThreadId ?? "")
-                }
-                onValueChange={(nextThreadId) => {
-                  const isLive = nextThreadId === liveThreadId;
-                  setSelectedSessionByScope((prev) => ({
-                    ...prev,
-                    [scopeKey]: isLive ? null : (nextThreadId as ThreadId),
-                  }));
-                }}
-              >
-                {sessions.map((session) => {
-                  const isLive = session.threadId === liveThreadId;
-                  return (
-                    <MenuRadioItem key={session.threadId} value={session.threadId} closeOnClick>
-                      <span className="flex min-w-0 items-center gap-2">
-                        <span className="min-w-0 flex-1 truncate">
-                          {isLive ? "Current live session" : session.title}
-                        </span>
-                        <MenuItemDetail className="ps-2 text-2xs">
-                          {shortAge(session.updatedAt) || "Active"}
-                        </MenuItemDetail>
-                        <MenuRadioItemIndicator />
-                      </span>
-                    </MenuRadioItem>
-                  );
-                })}
-              </MenuRadioGroup>
-            </MenuGroup>
-          </MenuPopup>
-        </Menu>
-      ) : null}
-    </div>
+  const conversation = (
+    <EchoOrchestratorBody
+      key={sessionKey(masterEnvId, spaceId)}
+      overrideSpaceId={spaceId}
+      onCloseConversation={orbit?.onClose ?? openBoard}
+      background={background}
+      wideLayout={!orbit}
+      borderlessOrbit={!!orbit}
+    />
   );
 
+  const panelSheet =
+    !background && !isDesktop ? (
+      <Sheet
+        open={rightPanelOpen}
+        onOpenChange={(next) => (next ? openScopePanel(scopeKey) : closeScopePanel(scopeKey))}
+      >
+        <SheetPopup
+          side="right"
+          showCloseButton={false}
+          initialFocus={activeSurface ? true : launcherRef}
+          className="z-[60] w-[min(440px,calc(100vw-2rem))] max-w-none bg-background p-0 text-foreground"
+        >
+          <SheetHeader className="sr-only">
+            <SheetTitle>Orchestrator surfaces</SheetTitle>
+            <SheetDescription>Actions, Goals and History for this Orchestrator.</SheetDescription>
+          </SheetHeader>
+          {renderRightPanelInner("sheet")}
+        </SheetPopup>
+      </Sheet>
+    ) : null;
+
+  const Frame = orbit ? "section" : SidebarInset;
   return (
-    <SidebarInset
-      data-echo-orchestrator-view=""
+    <Frame
+      data-echo-orchestrator-view={orbit ? undefined : ""}
+      data-orbit-conversation-canvas={orbit ? "" : undefined}
+      aria-label={orbit ? "Orchestrator conversation" : undefined}
       data-echo-orch-scope={spaceId ?? "all"}
-      className="flex h-dvh min-h-0 w-auto flex-1 flex-row overflow-hidden [background-image:none]"
+      className={cn(
+        "flex min-h-0 min-w-0 flex-row overflow-hidden [background-image:none]",
+        orbit ? "ob-chat-canvas-layer" : "h-dvh w-auto flex-1",
+      )}
     >
       {/* Main Full-Stage Orchestrator Thread Column (mirrors T3 ChatView left column) */}
       {!rightPanelMaximized ? (
-        <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
+        <div
+          className={cn(
+            "flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden",
+            orbit && "ob-chat-column",
+          )}
+        >
           <WorkspacePageHeader
+            data-orbit-topbar={orbit ? "" : undefined}
             electron={isElectron}
             reserveNativeControls={isElectron && !inlineRightPanelOpen}
-            className="justify-between gap-2"
+            className={cn(
+              "justify-between gap-2",
+              !inlineRightPanelOpen && "!pr-(--echo-chrome-edge-end)",
+              isElectron && !inlineRightPanelOpen && "wco:!pr-(--workspace-native-controls-inset)",
+            )}
           >
-            <div className="@container/header flex min-w-0 flex-1 items-center gap-2 [-webkit-app-region:no-drag]">
-              {headerLeft}
-            </div>
+            {orbit ? (
+              orbit.path
+            ) : (
+              <div className="@container/header flex min-w-0 flex-1 items-center gap-2 [-webkit-app-region:no-drag]">
+                <OrchestratorBreadcrumb spaceId={spaceId} />
+              </div>
+            )}
 
             {!inlineRightPanelOpen ? (
               <div className="flex shrink-0 items-center gap-1 [-webkit-app-region:no-drag]">
@@ -860,44 +791,15 @@ export function OrchestratorView({
             ) : null}
           </WorkspacePageHeader>
 
-          <EchoOfflineBanner />
-
-          {viewingHistorical ? (
-            <div className="flex shrink-0 items-center justify-between gap-3 border-b border-border bg-muted/60 px-4 py-1.5 text-xs">
-              <span className="text-muted-foreground">
-                Viewing a previous rotated orchestrator session.
-              </span>
-              <Button
-                variant="outline"
-                size="xs"
-                onClick={() => setSelectedSessionByScope((prev) => ({ ...prev, [scopeKey]: null }))}
-              >
-                Return to live session
-              </Button>
-            </div>
-          ) : null}
-
-          <EchoOrchestratorBody
-            key={scopeKey}
-            overrideSpaceId={spaceId}
-            onCloseConversation={openBoard}
-            overrideThreadId={viewingHistorical ? selectedHistoricalThreadId : undefined}
-            background={background}
-            wideLayout
-            hideStatusStrip
-            onWaitingPillClick={() =>
-              openScopePanel(scopeKey, {
-                surface: { id: "actions", kind: "actions" },
-                actionsFilter: "open",
-              })
-            }
-          />
+          {conversation}
+          {orbit?.footer}
         </div>
       ) : null}
 
       {/* Full-Height Scope-Keyed Right Panel (Desktop Split — mirrors T3 ChatRightPanel) */}
       {inlineRightPanelOpen ? (
         <aside
+          ref={observePanel}
           aria-label="Orchestrator surfaces"
           className={cn(
             "relative flex min-h-0 flex-col bg-background",
@@ -906,56 +808,22 @@ export function OrchestratorView({
           style={rightPanelMaximized ? undefined : { width: `${effectiveWidthPx}px` }}
         >
           {!rightPanelMaximized ? (
-            <div
-              role="separator"
-              aria-orientation="vertical"
-              aria-label="Resize surface panel"
-              aria-valuemin={ORCHESTRATOR_PANEL_MIN_WIDTH}
+            <RightPanelResizeHandle
+              handlers={resizeHandlers}
+              className="echo-surface-resizer text-sidebar-border focus-visible:outline-none"
+              label="Resize surface panel"
+              aria-valuemin={minWidthPx}
               aria-valuemax={maxWidthPx}
               aria-valuenow={effectiveWidthPx}
               tabIndex={0}
-              onPointerDown={handleResizePointerDown}
-              onPointerMove={handleResizePointerMove}
-              onPointerUp={stopResize}
-              onPointerCancel={stopResize}
-              onLostPointerCapture={stopResize}
-              onDoubleClick={resetWidth}
               onKeyDown={handleResizeKeyDown}
-              className="group absolute inset-y-0 -left-2 z-20 flex w-4 cursor-col-resize touch-none items-center justify-center select-none focus-visible:outline-none"
-            >
-              <div
-                className={cn(
-                  "h-full w-[2px] transition-colors",
-                  dragging
-                    ? "bg-sidebar-border opacity-100"
-                    : "bg-transparent group-hover:bg-sidebar-border group-focus-visible:bg-ring",
-                )}
-              />
-            </div>
+            />
           ) : null}
           {renderRightPanelInner("inline")}
         </aside>
       ) : null}
 
-      {/* Narrow Viewport Sheet */}
-      {!isDesktop ? (
-        <Sheet
-          open={rightPanelOpen}
-          onOpenChange={(next) => (next ? openScopePanel(scopeKey) : closeScopePanel(scopeKey))}
-        >
-          <SheetPopup
-            side="right"
-            showCloseButton={false}
-            className="z-[60] w-[min(440px,calc(100vw-2rem))] max-w-none bg-background p-0 text-foreground"
-          >
-            <SheetHeader className="sr-only">
-              <SheetTitle>Orchestrator actions</SheetTitle>
-              <SheetDescription>Actions and surfaces for this orchestrator scope.</SheetDescription>
-            </SheetHeader>
-            {renderRightPanelInner("sheet")}
-          </SheetPopup>
-        </Sheet>
-      ) : null}
-    </SidebarInset>
+      {panelSheet}
+    </Frame>
   );
 }

@@ -345,6 +345,11 @@
   text-overflow: ellipsis;
 }
 
+.ob-crumb > .ob-crumb-scope {
+  flex: none;
+  max-width: min(24vw, 14rem);
+}
+
 .ob-root-link {
   flex: none;
   color: var(--foreground);
@@ -358,6 +363,7 @@
 
 /* Both views hide the sidebar toggle. Keep the same inset and clear macOS window controls. */
 .ob-topbar,
+[data-orbit-conversation-canvas] [data-orbit-topbar],
 header:has(> [data-orbit-utility-header]) {
   padding-left: max(var(--workspace-controls-left, 0px), calc(12px + env(safe-area-inset-left))) !important;
 }
@@ -411,7 +417,6 @@ header:has(> [data-orbit-utility-header]) {
   flex: none;
   display: inline-flex;
   align-items: center;
-  gap: 4px;
   margin-left: auto;
 }
 
@@ -1744,7 +1749,8 @@ header:has(> [data-orbit-utility-header]) {
   min-width: 0;
   overflow-y: auto;
   scrollbar-width: none;
-  padding: calc(var(--u) * 0.6) calc(var(--u) * 1.4) calc(var(--u) * 14) 0;
+  padding: calc(var(--u) * 0.6) calc(var(--u) * 1.4) calc(var(--echo-composer-inset, 0px) + 1rem) 0;
+  scroll-padding-bottom: calc(var(--echo-composer-inset, 0px) + 1rem);
 }
 
 .ob-list::-webkit-scrollbar {
@@ -1886,13 +1892,17 @@ header:has(> [data-orbit-utility-header]) {
   position: relative;
   min-height: 0;
   flex: 1;
+  margin-top: var(--workspace-topbar-height, 52px);
   margin-left: var(--stage-spine);
-  padding: 0 var(--stage-inset) 0 var(--stage-padding);
   background: linear-gradient(to right, transparent, var(--ob-bg) calc(var(--u) * 5));
   display: grid;
   grid-template-columns: minmax(0, 1fr) var(--stage-choices);
   gap: var(--stage-gap);
   animation: obStageIn 0.42s var(--ob-ease) both;
+}
+
+.ob-stage-wrap:not([data-stacked]) .ob-stage {
+  padding-inline: var(--stage-padding) var(--stage-inset);
 }
 
 @keyframes obStageIn {
@@ -1949,27 +1959,41 @@ header:has(> [data-orbit-utility-header]) {
   flex-shrink: 0;
 }
 
+.ob-stage-wrap:not([data-stacked]) :is(.ob-stage-left, .ob-stage-right) {
+  padding-top: max(1rem, calc(var(--u) * 9 - var(--workspace-topbar-height, 52px)));
+}
+
 .ob-stage-right::-webkit-scrollbar {
   display: none;
 }
 
-/* The reply owns its height, so growing a draft cannot cover choices or the last message. */
-.ob-stage-wrap[data-answering] .ob-stage-left,
-.ob-stage-wrap[data-answering] .ob-stage-right {
-  padding-bottom: 12px;
+/* Reserve space only on the active scroll owners. On stacked layouts the
+   parent scrolls both columns together. */
+.ob-stage-wrap[data-answering]:not([data-stacked]) .ob-stage-left,
+.ob-stage-wrap[data-answering]:not([data-stacked]) .ob-stage-right,
+.ob-stage-wrap[data-answering][data-stacked] .ob-stage {
+  padding-bottom: calc(var(--echo-composer-inset, 0px) + 1rem);
+  scroll-padding-bottom: calc(var(--echo-composer-inset, 0px) + 1rem);
 }
 
 .ob-action-footer {
-  position: relative;
+  position: absolute;
+  inset: auto 0 0;
   z-index: 8;
-  flex: none;
-  padding: 8px var(--ob-composer-edge, 16px) var(--echo-composer-bottom);
+  pointer-events: none;
+  padding-block: 0.5rem var(--echo-composer-bottom);
 }
 
 /* Keep the utility buttons reachable beside either composer on compact desktops. */
 @media (width > 900px) {
-  .ob-root:not(.turn):not(.small) {
-    --ob-composer-edge: 172px;
+  :where(.ob-root:not(.turn):not(.small)) :is(.ob-voice-wrap, .ob-action-footer) {
+    padding-inline: 172px;
+  }
+}
+
+@container orbit-chat (width > 900px) {
+  :where(.ob-root:not(.turn):not(.small)) .ob-chat-canvas :is(.chat-composer-lane, .messages-timeline-scroll) {
+    padding-inline: 172px;
   }
 }
 
@@ -2179,7 +2203,6 @@ header:has(> [data-orbit-utility-header]) {
   position: absolute;
   inset-inline: 0;
   bottom: 0;
-  padding-inline: var(--ob-composer-edge, 16px);
   padding-bottom: var(--echo-composer-bottom);
   z-index: 32;
   max-height: calc(100% - var(--workspace-topbar-height, 52px) - 8px);
@@ -2480,21 +2503,41 @@ header:has(> [data-orbit-utility-header]) {
   animation: obShimmer 1.8s linear infinite;
 }
 
-/* Step 2: Unboxed Open-Canvas Takeover (full-height centered reading stream, zero modal box) */
+/* Full conversation and docked surfaces share the Orbit viewport. */
 .ob-chat-canvas-layer {
   position: absolute;
-  inset: var(--workspace-topbar-height, 52px) 0 0 0;
+  inset: 0;
   z-index: 28;
-  display: flex;
-  flex-direction: column;
-  overflow: hidden;
-  padding-inline: clamp(0px, 2vw, 20px);
   font-size: initial;
   line-height: normal;
   background: var(--ob-bg);
   user-select: text;
   -webkit-user-select: text;
+}
 
+.ob-chat-column {
+  position: relative;
+  container: orbit-chat / inline-size;
+}
+
+.ob-chat-canvas-layer [data-right-panel-tabbar] .ob-clock {
+  display: none;
+}
+
+@container orbit-chat (width <= 900px) {
+  .ob-footer-chrome,
+  .ob-clock {
+    display: none;
+  }
+}
+
+@container orbit-chat (width <= 620px) {
+  .ob-root-link b,
+  .ob-crumb-parent,
+  .ob-crumb-scope .ob-crumb-label,
+  .ob-crumb-sep:has(+ .ob-crumb-parent) {
+    display: none;
+  }
 }
 
 .ob-chat-canvas > div,
@@ -2575,8 +2618,6 @@ header:has(> [data-orbit-utility-header]) {
 
 /* One scroll area keeps evidence and answers reachable even with a soft keyboard. */
 .ob-stage-wrap[data-stacked] .ob-stage {
-  margin-top: var(--workspace-topbar-height, 52px);
-  padding: 0 clamp(16px, 5vw, 32px);
   overflow-y: auto;
   display: flex;
   flex-direction: column;
@@ -2590,7 +2631,7 @@ header:has(> [data-orbit-utility-header]) {
   overflow: visible;
   margin: 0 auto;
   width: 100%;
-  max-width: 780px;
+  max-width: var(--chat-content-max-width);
   padding: calc(var(--u) * 2.4) 0;
 }
 
@@ -2606,8 +2647,18 @@ header:has(> [data-orbit-utility-header]) {
   .ob-crumb:has(> .ob-crumb-sep) .ob-root-link b,
   [data-orbit-utility-header] .ob-root-link b,
   .ob-crumb-parent,
+  .ob-crumb-scope:has(svg, img, [data-space-icon]) .ob-crumb-label,
   .ob-crumb-sep:has(+ .ob-crumb-parent),
   .ob-top-right .ob-clock {
+    display: none;
+  }
+}
+
+/* Preserve the current title and its touch affordance before adding more ancestors. */
+@media (max-width: 480px) {
+  .ob-root.is-chat-open .ob-crumb-scope,
+  .ob-root.is-chat-open .ob-crumb-sep:has(+ .ob-crumb-scope),
+  .ob-crumb [data-echo-title-switcher] > span:has(> svg) {
     display: none;
   }
 }

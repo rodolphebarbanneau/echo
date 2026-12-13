@@ -1,8 +1,10 @@
 import { requireAssistanceTarget } from "./ActionProposals.ts";
+import { isRuntimeModeAbove } from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
 import { nowIso } from "../time.ts";
 import {
   effectClassOf,
+  workerThreadTitle,
   type Action,
   type SpaceId,
   type EffectId,
@@ -78,6 +80,7 @@ export class EffectExecutor {
     readonly wakeId: WakeId | null;
     readonly payload: EffectPayload;
     readonly askTitle: string;
+    readonly handledTitle?: string;
     readonly summary: string;
     readonly rationale?: string;
     readonly undoInstruction?: string;
@@ -87,6 +90,16 @@ export class EffectExecutor {
     if (this.store.getSpace(input.spaceId)?.status !== "active") {
       throw new Error("Cannot automate work in a missing or archived Space.");
     }
+    // Load the policy and mutable worker facts after the network round trip.
+    // A user can change permissions while the pull request is being read.
+    const pr =
+      input.payload.kind === "merge_pr"
+        ? await this.gateway.readPullRequest(
+            input.payload.environmentId,
+            input.payload.projectId,
+            input.payload.pullRequestNumber,
+          )
+        : null;
     const policy = this.store.getPolicy(input.spaceId);
     if (!policy) {
       throw new Error(`SpacePolicy not found for space: ${input.spaceId}`);
@@ -100,11 +113,6 @@ export class EffectExecutor {
 
     // For merge_pr, always verify live CI AND headSha from T3Gateway before evaluating gate (Spec 5.4).
     if (input.payload.kind === "merge_pr") {
-      const pr = await this.gateway.readPullRequest(
-        input.payload.environmentId,
-        input.payload.projectId,
-        input.payload.pullRequestNumber,
-      );
       const headShaMatches =
         pr !== null && pr.headSha.length > 0 && pr.headSha === input.payload.expectedHeadSha;
       facts.headShaMatches = headShaMatches;
@@ -220,9 +228,12 @@ export class EffectExecutor {
       input.spaceId,
     );
 
-    const executed = await this.executeCommittedEffect(input.actor, executing, input.spaceId, {
-      countAutoFollowUp: true,
-    });
+    const executed = await this.executeCommittedEffect(
+      input.actor,
+      executing,
+      input.spaceId,
+      facts.reviewClean,
+    );
 
     // Record a "Handled for you" Action (resolvedBy = "echo") for transparency & undo (Spec 6.2)
     let handledAction = executed.action;
@@ -242,7 +253,7 @@ export class EffectExecutor {
         dedupeKey: `handled:${executing.id}`,
         kind: input.payload.kind === "merge_pr" ? "review" : "input",
         rank: 99,
-        ask: input.askTitle,
+        ask: input.handledTitle ?? input.askTitle,
         summary: input.summary,
         options: [],
         steps: [],
@@ -323,9 +334,7 @@ export class EffectExecutor {
       input.action.spaceId,
     );
 
-    const result = await this.executeCommittedEffect(input.actor, executing, input.action.spaceId, {
-      countAutoFollowUp: false,
-    });
+    const result = await this.executeCommittedEffect(input.actor, executing, input.action.spaceId);
     return {
       effect: result.record,
       ...(result.threadId === undefined ? {} : { threadId: result.threadId }),
@@ -405,9 +414,7 @@ export class EffectExecutor {
       input.action.spaceId,
     );
 
-    const result = await this.executeCommittedEffect(input.actor, executing, input.action.spaceId, {
-      countAutoFollowUp: false,
-    });
+    const result = await this.executeCommittedEffect(input.actor, executing, input.action.spaceId);
     return {
       outcome: result.record.status === "done" ? "executed" : "refused",
       effect: result.record,
@@ -426,9 +433,7 @@ export class EffectExecutor {
         attempts: effect.attempts + 1,
       });
       const spaceId = this.resolveSpaceForEffect(next);
-      await this.executeCommittedEffect("system:recovery", next, spaceId, {
-        countAutoFollowUp: next.actionId === null,
-      });
+      await this.executeCommittedEffect("system:recovery", next, spaceId);
       recovered += 1;
     }
     return recovered;
@@ -453,13 +458,14 @@ export class EffectExecutor {
     actor: string,
     effect: EffectRecord,
     spaceId: SpaceId | null,
-    options?: { readonly countAutoFollowUp?: boolean },
+    reviewClean?: boolean,
   ): Promise<{
     readonly record: EffectRecord;
     readonly threadId?: ThreadId;
     readonly error?: string;
     readonly action?: Action;
   }> {
+    const automatic = effect.actionId === null;
     try {
       if (effect.payload.kind === "send_message") {
         const managed = this.store.getManagedThread(
@@ -492,17 +498,8 @@ export class EffectExecutor {
             "The worker has changed, is already archived, or still has pending work. Review its latest run before archiving.",
           );
         }
-        const policy = spaceId && this.store.getPolicy(spaceId);
-        if (!spaceId || !policy) throw new Error("The worker’s Space no longer exists.");
-        const gate = evaluateActionGate(
-          payload,
-          policy,
-          this.buildFacts(spaceId, policy, payload, { wakeId: effect.wakeId }),
-        );
-        if (gate.verdict === "refuse" || (gate.verdict === "ask" && !effect.actionId)) {
-          throw new Error(gate.reason);
-        }
       }
+      let mergeFacts: Pick<GateFacts, "headShaMatches" | "ciGreen" | "reviewClean"> = {};
       if (effect.payload.kind === "merge_pr") {
         const pr = await this.gateway.readPullRequest(
           effect.payload.environmentId,
@@ -520,9 +517,13 @@ export class EffectExecutor {
         if (pr.baseBranch !== effect.payload.targetBranch) {
           throw new Error("Refused merge_pr: the pull request target branch changed.");
         }
-        if (effect.actionId === null && !pr.allChecksGreen) {
-          throw new Error("Refused automated merge_pr: CI is no longer green.");
-        }
+        // A restart loses the live review proof. The old verdict alone cannot
+        // authorize an automatic merge, even when the head still matches.
+        mergeFacts = {
+          headShaMatches: true,
+          ciGreen: pr.allChecksGreen,
+          reviewClean: reviewClean === true,
+        };
       }
 
       // The user can explicitly undo a decision in a managed, unscoped worker.
@@ -608,6 +609,29 @@ export class EffectExecutor {
         throw new Error("The target Project is no longer linked to this Space.");
       }
 
+      // Recheck all automatic work after asynchronous reads and on crash recovery.
+      // An explicit approval still authorizes the exact requested operation.
+      // Archiving additionally requires a managed Echo worker even with approval.
+      if (automatic || payload.kind === "settle_thread") {
+        const policy = spaceId && this.store.getPolicy(spaceId);
+        if (!spaceId || !policy) throw new Error("The worker’s Space no longer exists.");
+        // A replay must keep the original command and payload. Refuse a stale launch
+        // if its mode (including the gateways' legacy default) now exceeds the policy.
+        if (
+          payload.kind === "launch_thread" &&
+          isRuntimeModeAbove(payload.runtimeMode ?? "auto-accept-edits", policy.threadRuntimeMode)
+        ) {
+          throw new Error("The worker launch exceeds this Space’s current runtime permissions.");
+        }
+        const gate = evaluateActionGate(payload, policy, {
+          ...this.buildFacts(spaceId, policy, payload, { wakeId: effect.wakeId }),
+          ...mergeFacts,
+        });
+        if (gate.verdict === "refuse" || (automatic && gate.verdict === "ask")) {
+          throw new Error(gate.reason);
+        }
+      }
+
       // Apply the Space's worker preference to all launches, including reviews and retries.
       const workerModel =
         effect.payload.kind === "launch_thread" && spaceId
@@ -669,7 +693,7 @@ export class EffectExecutor {
         if (spaceId) {
           this.onWorkerRegistered?.(spaceId, effect.payload.environmentId, result.threadId);
         }
-      } else if (effect.payload.kind === "send_message" && options?.countAutoFollowUp !== false) {
+      } else if (effect.payload.kind === "send_message" && automatic) {
         const managed = this.store.getManagedThread(
           effect.payload.environmentId,
           effect.payload.threadId,
@@ -708,7 +732,8 @@ export class EffectExecutor {
   }
 
   private openWorkerModelAction(spaceId: SpaceId, launch: WorkerLaunch, reason: string): Action {
-    const machine = this.store.getEnvironment(launch.environmentId)?.name ?? launch.environmentId;
+    const machine = this.store.getEnvironment(launch.environmentId)?.name.trim();
+    const title = workerThreadTitle(launch.title, null);
     return this.store.upsertAction("system:worker_model", {
       spaceId,
       environmentId: launch.environmentId,
@@ -719,8 +744,10 @@ export class EffectExecutor {
       dedupeKey: workerModelActionKey(spaceId, launch),
       kind: "failed",
       rank: 12,
-      ask: `Choose a worker model for ${machine}`,
-      summary: `${reason}\n\nEcho couldn’t start ${launch.title?.trim() || "a worker"} for Project ${launch.projectId}.`,
+      ask: machine && machine !== launch.environmentId
+        ? `Choose a worker model for ${machine}`
+        : "Choose a worker model",
+      summary: `${reason}\n\nEcho couldn’t start ${title ? `“${title}”` : "this worker"}.`,
       options: [
         { id: "configured", label: "I’ve updated the model", hint: "Ask Echo to try again." },
         { id: "skip", label: "Continue without this worker" },

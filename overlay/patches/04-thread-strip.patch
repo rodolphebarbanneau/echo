@@ -194,15 +194,24 @@ diff --git a/apps/web/src/rightPanelStore.ts b/apps/web/src/rightPanelStore.ts
 diff --git a/apps/web/src/components/chat/ChatHeader.tsx b/apps/web/src/components/chat/ChatHeader.tsx
 --- a/apps/web/src/components/chat/ChatHeader.tsx
 +++ b/apps/web/src/components/chat/ChatHeader.tsx
-@@ -51,6 +51,7 @@
+@@ -51,6 +51,8 @@
  import { cn } from "~/lib/utils";
  import { textDirection } from "~/textDirection";
  import { useClientSettings } from "../../hooks/useSettings";
 +import { ThreadWorkspace } from "../../echo/sidebar/ThreadWorkspace";
++import { ThreadBreadcrumbMenu, useThreadBreadcrumbScope } from "../../echo/sidebar/ThreadBreadcrumbMenu";
  import { GuestShareIndicator } from "./GuestShareControls";
  import { SharedTooltipTrigger } from "../ui/shared-tooltip";
 
-@@ -298,6 +299,7 @@
+@@ -107,6 +109,7 @@
+   const breadcrumbContainerRef = useRef<HTMLDivElement>(null);
+   const [collapseParentTitle, setCollapseParentTitle] = useState(false);
+   const activeThreadRef = scopeThreadRef(activeThreadEnvironmentId, activeThreadId);
++  const switchScope = useThreadBreadcrumbScope(activeThreadRef, activeProject, isServerThread);
+   const canOperateThread = useEnvironmentScope(
+     activeThreadEnvironmentId,
+     AuthOrchestrationOperateScope,
+@@ -298,6 +301,7 @@
          ariaLabel={gt`Thread breadcrumb`}
          className="flex-1 overflow-clip [overflow-clip-margin:2px]"
        >
@@ -210,3 +219,21 @@ diff --git a/apps/web/src/components/chat/ChatHeader.tsx b/apps/web/src/componen
          {activeProject ? (
            <>
              <WorkspaceBreadcrumbItem className="shrink">
+@@ -391,6 +395,17 @@
+               onFocus={(event) => event.currentTarget.select()}
+               onKeyDown={handleRenameKeyDown}
+             />
++          ) : switchScope && onNewThreadInProject ? (
++            <ThreadBreadcrumbMenu
++              key={JSON.stringify([activeThreadEnvironmentId, activeThreadId])}
++              scope={switchScope}
++              threadId={activeThreadId}
++              title={activeThreadTitle}
++              triggerRef={titleButtonRef}
++              onOpenThread={onOpenThread}
++              onDoubleClick={isServerThread && canOperateThread ? handleTitleDoubleClick : undefined}
++              openActions={isServerThread ? openMenu : undefined}
++            />
+           ) : isServerThread ? (
+             <SharedTooltipTrigger
+               render={

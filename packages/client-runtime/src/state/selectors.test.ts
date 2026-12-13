@@ -770,6 +770,23 @@ describe("@echo/client-runtime state selectors & rootOrchestratorThreadId sync",
     ).toBe("waiting_you");
   });
 
+  it("orders equal board widget positions consistently after live updates and a reload", () => {
+    const snapshot = buildFullSnapshot();
+    const boardWidgets = snapshot.boardWidgets.map((entry) => ({ ...entry, position: 0 }));
+    const live = applySyncEvent(applySyncEvent(emptyEchoState(), { type: "snapshot", snapshot }), {
+      type: "delta",
+      revision: snapshot.revision + 1,
+      changes: boardWidgets.map((value) => ({ kind: "board_widget" as const, value })),
+    });
+    const reload = applySyncEvent(emptyEchoState(), {
+      type: "snapshot",
+      snapshot: { ...snapshot, boardWidgets: boardWidgets.toReversed() },
+    });
+    const boardId = "brd_root_1" as BoardId;
+    expect(selectBoardWidgets(live, boardId).map((widget) => widget.id)).toEqual(["bw_1", "bw_2"]);
+    expect(selectBoardWidgets(live, boardId)).toEqual(selectBoardWidgets(reload, boardId));
+  });
+
   it("selects spaces, policies, rules, boards, widgets (including snapshot fallback), and fleet", () => {
     const state = applySyncEvent(emptyEchoState(), {
       type: "snapshot",

@@ -107,12 +107,7 @@ export function GoalSwitcher({ spaceId }: { readonly spaceId: SpaceId }) {
       >
         <ComboboxTrigger
           render={
-            <SidebarHeaderIconButton
-              data-goal-switcher=""
-              label={gt`Goals`}
-              disabled={!active}
-              className={selected === ALL ? undefined : "bg-sidebar-row-hover"}
-            />
+            <SidebarHeaderIconButton data-goal-switcher="" label={gt`Goals`} disabled={!active} />
           }
         >
           <TargetIcon className="size-4" />

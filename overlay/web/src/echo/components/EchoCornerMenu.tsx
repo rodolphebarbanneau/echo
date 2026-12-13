@@ -13,7 +13,7 @@ import {
 } from "lucide-react";
 import { useEcho } from "../EchoProvider";
 import { useShownWorkspacePathname } from "../routes/EchoRouteView";
-import { orbitPathForDashboardPath, resolveEchoRouteTarget } from "../routes/echoRoutes";
+import { orbitDestination, resolveEchoRouteTarget } from "../routes/echoRoutes";
 import { useSidebarScopeStore } from "../stores/sidebarScopeStore";
 import {
   Button,
@@ -175,8 +175,7 @@ export function EchoCornerMenu({
           {!inOrbit && (
             <MenuItem
               onClick={() => {
-                const dest = orbitPathForDashboardPath(shownPathname);
-                void navigate({ to: dest as "/echo/orbit" });
+                void navigate(orbitDestination(shownPathname));
               }}
             >
               <OrbitIcon className="size-3.5" />

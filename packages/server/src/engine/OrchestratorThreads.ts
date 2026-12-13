@@ -223,20 +223,25 @@ export class OrchestratorThreads {
     return this.store.internalThreadIds();
   }
 
+  /** Resolve the exact Master workspace without creating files, a Project, or MCP credentials. */
+  orchestratorWorkspacePath(spaceId: SpaceId | null): string {
+    if (spaceId !== null && !isSpaceWorkspaceId(spaceId)) {
+      throw new Error("Invalid or reserved Space workspace ID.");
+    }
+    return Path.join(this.host.echoHome, "orchestrators", spaceId ?? "root");
+  }
+
   /**
    * Ensures `<echo-home>/orchestrators/<scope>/` exists with standing brief,
    * restricted provider permission files (no shell/file writes/network),
    * and a freshly registered per-space MCP token in Master settings (I10).
    */
   async ensureOrchestratorWorkspace(spaceId: SpaceId | null): Promise<OrchestratorTokenBinding> {
-    if (spaceId !== null && !isSpaceWorkspaceId(spaceId)) {
-      throw new Error("Invalid or reserved Space workspace ID.");
-    }
+    const workspacePath = this.orchestratorWorkspacePath(spaceId);
     const space = spaceId === null ? null : this.store.getSpace(spaceId);
     if (spaceId !== null && space?.status !== "active") {
       throw new Error("Cannot open a missing or archived Space.");
     }
-    const workspacePath = Path.join(this.host.echoHome, "orchestrators", spaceId ?? "root");
 
     const briefContent =
       spaceId === null

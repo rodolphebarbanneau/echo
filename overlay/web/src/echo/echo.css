@@ -13,26 +13,6 @@
   }
 }
 
-/* The drop line sits in the gap between rows and never changes hit testing. */
-[data-echo-drop="before"]::after,
-[data-echo-drop="after"]::after {
-  content: "";
-  position: absolute;
-  pointer-events: none;
-  inset-inline: 0;
-  height: 2px;
-  border-radius: 9999px;
-  background: var(--primary);
-}
-
-[data-echo-drop="before"]::after {
-  top: -4px;
-}
-
-[data-echo-drop="after"]::after {
-  bottom: -4px;
-}
-
 /* Bound the workspace by the width left after the toolbar, including in split views. */
 .echo-board-path > ol {
   gap: 16px;
@@ -58,6 +38,10 @@
   font-weight: 600;
 }
 
+.echo-board-path:has([data-echo-board-tabs]:empty) [data-echo-workspace] {
+  max-width: min(100%, calc(100cqi - 16px), 15rem);
+}
+
 .echo-board-path > ol > li:first-child,
 .echo-path > ol > li:first-child:not([aria-current]) {
   flex-shrink: 0;
@@ -66,6 +50,39 @@
 .echo-board-path > ol > li:last-child {
   min-width: 0;
   flex-shrink: 1;
+}
+
+@container header (max-width: 10rem) {
+  .echo-board-path:has([data-board-rename-input]) > ol > li:first-child:has([data-echo-workspace]) {
+    display: none;
+  }
+}
+
+/* Keep a half-visible adjacent tab out of the compact rename field. */
+@container header (max-width: 20rem) {
+  .echo-board-path [data-board-rename-input] {
+    max-width: 100%;
+  }
+  .echo-board-path [data-echo-board-tabs]:has([data-board-rename-input]) > button {
+    display: none;
+  }
+}
+
+/* The shared Orchestrator divider stays neutral even after a keyboard resize.
+   Localize the focus cue instead of tinting the full height of the workspace. */
+.echo-surface-resizer:is(:hover, :focus-visible, :active) > span {
+  background-color: currentColor;
+}
+.echo-surface-resizer:focus-visible::after {
+  content: "";
+  position: absolute;
+  top: 50%;
+  left: 0;
+  transform: translate(-50%, -50%);
+  width: 3px;
+  height: 2rem;
+  border-radius: 9999px;
+  background: var(--muted-foreground);
 }
 
 /* When the native controls live in the header, let flex reserve their actual width.
@@ -157,7 +174,8 @@
 }
 
 @container header (max-width: 7rem) {
-  .echo-path [aria-current] > svg {
+  .echo-path [aria-current] > svg,
+  .echo-path [data-echo-title-switcher] > span:has(> svg) {
     display: none;
   }
 }
@@ -220,23 +238,33 @@ html[data-echo-locked-composer-focus="true"]
   pointer-events: none;
 }
 
-/* Both Board hosts paint the full width through the safe area. The fade ends
-   where the composer starts, regardless of the height of the current draft. */
-[data-echo-board-composer] {
-  padding-block: 2rem var(--echo-composer-bottom);
-  background-image: linear-gradient(to bottom, transparent, var(--background) 2rem);
+/* Keep focused rows and the last item clear of the measured overlay. The
+   viewport continues behind the native composer glass, just as in ChatView. */
+[data-action-scroll] > [data-slot="scroll-area-viewport"],
+[data-board-scroll] > [data-slot="scroll-area-viewport"] {
+  scroll-padding-bottom: calc(var(--echo-composer-inset, 0px) + 1rem);
 }
 
-/* One bottom-anchored surface shared by the pill, offline input and native composer. */
+[data-echo-board-composer] {
+  padding-block: 0.5rem var(--echo-composer-bottom);
+}
+
+/* A landscape phone or soft keyboard can leave less room than the rule,
+   options and a multiline reply need together. Keep every control reachable. */
+@media (max-height: 36rem) {
+  [data-action-footer] [data-slot="composer-shell"] {
+    max-height: calc(100dvh - var(--workspace-topbar-height, 52px) - 4rem);
+    overflow-y: auto;
+  }
+}
+
+/* The wrapper owns geometry only. ComposerSurface owns the themed glass,
+   outline and shadow for the compact, connecting and live states. */
 [data-echo-floating-composer] {
-  isolation: isolate;
   flex-shrink: 0;
-  max-width: min(540px, calc(100vw - 32px));
+  max-width: 30rem;
   border-radius: 24px;
-  background-color: var(--background);
-  background-image: linear-gradient(var(--surface-raised, var(--card)), var(--surface-raised, var(--card)));
-  box-shadow: 0 0 0 1px color-mix(in srgb, var(--foreground) 12%, transparent), var(--shadow-composer, 0 12px 32px -18px rgb(0 0 0 / 45%));
-  font-size: 14px;
+  font-size: var(--text-sm);
   line-height: normal;
   text-align: left;
   user-select: text;
@@ -244,12 +272,8 @@ html[data-echo-locked-composer-focus="true"]
 }
 
 [data-echo-floating-composer-state="expanded"] {
-  max-width: min(680px, calc(100vw - 32px));
+  max-width: var(--chat-content-max-width);
   border-radius: 16px;
-}
-
-[data-echo-floating-composer]:focus-within {
-  outline: 1px solid color-mix(in srgb, var(--ring) 60%, transparent);
 }
 
 [data-echo-floating-composer] [data-floating-content] {
@@ -268,14 +292,8 @@ html[data-echo-locked-composer-focus="true"]
   [data-echo-floating-composer][data-resizing] { overflow: clip; }
 }
 
-[data-echo-floating-composer] [data-slot="composer-host"] { box-shadow: none; }
-[data-echo-floating-composer] [data-slot="composer-shell"]::before,
-[data-echo-floating-composer] [data-slot="composer-host"]::after { display: none; }
-
-[data-echo-floating-composer-chat],
 [data-echo-floating-composer-chat] > div {
-  border-radius: inherit;
-  background: inherit;
+  background: transparent;
 }
 
 [data-echo-floating-composer-chat] [data-chat-column],

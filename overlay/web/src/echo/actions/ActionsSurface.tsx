@@ -3,9 +3,11 @@ import { SpaceIcon } from "../components/SpaceIcon";
 import { selectActionsForThread, selectAllScopedActions } from "@echo/client-runtime/state/actions";
 import {
   ECHO_RPC_METHODS,
+  workerThreadTitle,
   type Action,
   type ActionId,
   type ActionKind,
+  type GoalId,
   type SpaceId,
   type ScopedThreadRef,
 } from "@echo/contracts";
@@ -55,7 +57,10 @@ import {
 import {
   actionKindBadgeVariant,
   actionKindLabel,
-  formatResolvedAnswers,
+  actionDetailSummary,
+  formatActionResolution,
+  decisionHistoryLabel,
+  resolvedOptionLabel,
   formatSnoozedUntilLabel,
   acceptsActionReply,
   actionDecision,
@@ -70,10 +75,7 @@ import { EvidenceBlocks } from "./EvidenceBlocks";
 import { SnoozeMenu } from "./SnoozeMenu";
 
 export function formatDiscussActionPrompt(action: Action): string {
-  const chosenOption = action.resolution?.optionId
-    ? (action.options.find((o) => o.id === action.resolution?.optionId)?.label ??
-      action.resolution.optionId)
-    : null;
+  const chosenOption = resolvedOptionLabel(action);
   const parts: Array<string> = [`Regarding action "${action.ask}" (${action.status}):`];
   if (chosenOption) {
     parts.push(`Decision: ${chosenOption}.`);
@@ -137,9 +139,7 @@ function actionStatusPill(action: Action): {
     return { label: "Snoozed", variant: "info" };
   }
   if (action.status === "resolved") {
-    return action.resolvedBy === "echo"
-      ? { label: "By Echo", variant: "success" }
-      : { label: "By you", variant: "success" };
+    return { label: decisionHistoryLabel(action), variant: "success" };
   }
   if (action.status === "dismissed") {
     return { label: "Dismissed", variant: "secondary" };
@@ -154,10 +154,7 @@ function actionResolutionSummary(action: Action): string | null {
       : "Snoozed";
   }
   if (action.status === "resolved") {
-    const optionLabel = action.resolution?.optionId
-      ? (action.options.find((o) => o.id === action.resolution?.optionId)?.label ??
-        action.resolution.optionId)
-      : null;
+    const optionLabel = resolvedOptionLabel(action);
     if (optionLabel) {
       return action.resolution?.savedRule ? `${optionLabel} · Rule saved` : optionLabel;
     }
@@ -494,7 +491,7 @@ export function ActionsSurface({
                     <div className="flex items-center gap-1.5 text-2xs text-muted-foreground">
                       <Badge variant={actionKindBadgeVariant(action.kind)} size="sm">
                         <ActionKindGlyph kind={action.kind} className="size-2.5" />
-                        <span>{actionKindLabel(action.kind)}</span>
+                        <span>{actionKindLabel(action)}</span>
                       </Badge>
                       <Badge variant={statusPill.variant} size="sm">
                         {action.resolvedBy === "echo" && action.status === "resolved" ? (
@@ -617,11 +614,13 @@ export function ActionDetailSurface({
   actionId,
   threadRef,
   onBack,
+  onOpenGoal,
   onDiscussInChat,
 }: {
   readonly actionId: ActionId;
   readonly threadRef?: ScopedThreadRef;
   readonly onBack?: (() => void) | undefined;
+  readonly onOpenGoal?: (spaceId: SpaceId, goalId: GoalId) => void;
   readonly onDiscussInChat?: ((prompt: string) => void) | undefined;
 }) {
   const { state, mutate } = useEcho();
@@ -671,7 +670,7 @@ export function ActionDetailSurface({
   const isOpen = action.status === "open";
   const decision = actionDecision(action);
   const recommendedOptionId = resolveRecommendedOptionId(action);
-  const resolvedAnswers = formatResolvedAnswers(action);
+  const resolved = formatActionResolution(action);
   const statusPill = actionStatusPill(action);
 
   const handleResolveOption = async (optionId: string) => {
@@ -835,7 +834,7 @@ export function ActionDetailSurface({
             <>
               <Badge variant={actionKindBadgeVariant(action.kind)} size="sm">
                 <ActionKindGlyph kind={action.kind} className="size-2.5" />
-                <span>{actionKindLabel(action.kind)}</span>
+                <span>{actionKindLabel(action)}</span>
               </Badge>
               <Badge variant={statusPill.variant} size="sm">
                 {statusPill.label}
@@ -871,7 +870,7 @@ export function ActionDetailSurface({
               <>
                 <Badge variant={actionKindBadgeVariant(action.kind)} size="sm">
                   <ActionKindGlyph kind={action.kind} className="size-2.5" />
-                  <span>{actionKindLabel(action.kind)}</span>
+                  <span>{actionKindLabel(action)}</span>
                 </Badge>
                 <Badge variant={statusPill.variant} size="sm">
                   {statusPill.label}
@@ -904,12 +903,12 @@ export function ActionDetailSurface({
 
           {/* Ask & Summary */}
           <div className="space-y-1.5">
-            <h2 className="text-base leading-snug font-semibold tracking-[-0.014em] text-foreground">
+            <h2 className="text-base leading-snug font-semibold tracking-[-0.014em] wrap-anywhere text-foreground">
               {action.ask}
             </h2>
             {action.summary ? (
-              <p className="text-xs leading-relaxed whitespace-pre-wrap text-muted-foreground">
-                {action.summary}
+              <p className="text-xs leading-relaxed whitespace-pre-wrap wrap-anywhere text-muted-foreground">
+                {actionDetailSummary(action)}
               </p>
             ) : null}
           </div>
@@ -923,12 +922,13 @@ export function ActionDetailSurface({
                 <Button
                   variant="outline"
                   size="xs"
-                  onClick={() =>
+                  onClick={() => {
+                    if (onOpenGoal) return onOpenGoal(linkedGoal.spaceId, linkedGoal.id);
                     void navigate({
                       to: "/echo/spaces/$spaceId/goals/$goalId",
-                      params: { spaceId: action.spaceId!, goalId: linkedGoal.id },
-                    })
-                  }
+                      params: { spaceId: linkedGoal.spaceId, goalId: linkedGoal.id },
+                    });
+                  }}
                 >
                   <TargetIcon className="size-3" />
                   <span className="max-w-[180px] truncate">{linkedGoal.title}</span>
@@ -951,7 +951,7 @@ export function ActionDetailSurface({
                 >
                   <ExternalLinkIcon className="size-3" />
                   <span className="max-w-[180px] truncate">
-                    {threadShell?.title || `Thread ${action.threadId.slice(0, 8)}`}
+                    {workerThreadTitle(threadShell?.title, action.threadId) ?? "Open thread"}
                   </span>
                 </Button>
               ) : null}
@@ -1085,29 +1085,20 @@ export function ActionDetailSurface({
                   <CheckCircle2Icon className="mt-0.5 size-3.5 shrink-0 text-success" />
                 )}
                 <div className="min-w-0 flex-1 space-y-1">
-                  <p className="font-medium text-foreground">
-                    {action.resolution?.optionId
-                      ? (action.options.find((o) => o.id === action.resolution?.optionId)?.label ??
-                        action.resolution.optionId)
-                      : action.resolution?.note
-                        ? action.resolution.note
-                        : resolvedAnswers.length > 0
-                          ? `Answered ${resolvedAnswers.length} ${resolvedAnswers.length === 1 ? "step" : "steps"}`
-                          : action.resolvedBy === "echo"
-                            ? "Handled for you"
-                            : "Answered"}
+                  <p className="font-medium wrap-anywhere text-foreground">
+                    {resolved.headline}
                   </p>
-                  {action.resolution?.rationale ? (
+                  {resolved.rationale ? (
                     <p className="leading-relaxed text-muted-foreground">
-                      {action.resolution.rationale}
+                      {resolved.rationale}
                     </p>
                   ) : null}
                 </div>
               </div>
 
-              {resolvedAnswers.length > 0 ? (
+              {resolved.answers.length > 0 ? (
                 <dl className="divide-y divide-border/70 rounded-lg border border-border bg-muted text-2xs">
-                  {resolvedAnswers.map((entry) => (
+                  {resolved.answers.map((entry) => (
                     <div
                       key={entry.id}
                       className="flex flex-wrap items-baseline justify-between gap-2 px-2.5 py-1.5"

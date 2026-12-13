@@ -159,7 +159,7 @@ export function ActionReply({
     }
   };
   const render = (speech?: TextFieldSpeech) => (
-    <div className={composerMainSurfaceClassName()} data-action-reply="">
+    <div className={composerMainSurfaceClassName()} data-action-reply="" data-chat-composer-main-surface="true">
       {attachedNote && (
         <div className="mx-3 mt-2.5 flex items-center gap-2 rounded-lg border border-border bg-muted px-2.5 py-1 text-xs">
           <PaperclipIcon className="size-3.5 shrink-0 text-muted-foreground" />
@@ -174,13 +174,13 @@ export function ActionReply({
           </Button>
         </div>
       )}
-      <div className="px-4 pt-3 pb-2">
+      <div className="relative px-4 pt-3.5 pb-2 sm:pt-4">
         <TextFieldDictationCover speech={speech} inset="flush">
           <Textarea
             ref={drafts.inputRef}
             unstyled
-            size="sm"
-            rows={1}
+            rows={2}
+            style={{ minHeight: "round(up, 2lh, 1px)" }}
             aria-label={asking ? "Question about this Action" : "Answer in your own words"}
             aria-describedby={step?.questionId}
             placeholder={
@@ -204,11 +204,11 @@ export function ActionReply({
                 if (!speech?.blocksSubmission) void submit();
               }
             }}
-            className="flex w-full min-w-0 text-sm text-foreground placeholder:text-muted-foreground [&_textarea]:block [&_textarea]:max-h-[min(9rem,20dvh)] [&_textarea]:resize-none [&_textarea]:px-0 [&_textarea]:py-0.5 [&_textarea]:leading-5"
+            className="flex w-full min-w-0 font-(family-name:--font-composer,var(--font-sans)) text-(length:--font-size-prompt,var(--text-sm)) text-foreground max-sm:pointer-coarse:text-(length:--font-size-prompt-touch) [&_textarea]:block [&_textarea]:max-h-[min(13rem,25dvh)] [&_textarea]:resize-none [&_textarea]:p-0 [&_textarea]:leading-relaxed [&_textarea]:placeholder:text-placeholder"
           />
         </TextFieldDictationCover>
       </div>
-      <div className="flex min-w-0 items-center gap-1.5 px-2 pb-2">
+      <div className="flex min-w-0 flex-nowrap items-center gap-2 overflow-visible px-2 pb-2">
         <ActionModeToggle
           asking={asking}
           onToggle={onToggle}

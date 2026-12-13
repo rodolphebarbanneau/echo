@@ -14,6 +14,7 @@ import {
   type SetStateAction,
 } from "react";
 import "./echo.css";
+import { useMasterLayout } from "./stores/orbitLayoutStore";
 import {
   createEnvironmentEchoTransport,
   createPrimaryEchoTransport,
@@ -40,6 +41,7 @@ import {
 
 export interface EchoContextValue {
   readonly state: EchoClientState;
+  readonly layout: ReturnType<typeof useMasterLayout>;
   readonly status: EchoClientState["status"];
   /** True only while awaiting the first workspace snapshot, never on a reconnect with cached data. */
   readonly isInitialLoading: boolean;
@@ -207,6 +209,7 @@ function EchoConnectionSession({
       ? resolvedTarget.environmentId
       : primaryEnvironmentId);
 
+  const layout = useMasterLayout(activeMasterEnvironmentId, state);
   const activeMasterEnvRecord = activeMasterEnvironmentId
     ? (state.environments.get(activeMasterEnvironmentId) ?? null)
     : null;
@@ -228,6 +231,7 @@ function EchoConnectionSession({
     <EchoContext
       value={{
         state,
+        layout,
         status: state.status,
         isInitialLoading:
           !state.hydrated && (state.status === "disconnected" || state.status === "connecting"),
@@ -358,15 +362,26 @@ export function useEcho(): EchoContextValue {
   return ctx;
 }
 
-/**
- * Clean, non-intrusive offline strip rendered below page chrome whenever
- * the Echo Master connection is unavailable.
- */
+/** Keep a stale snapshot visible while the event stream reconnects. */
 export function EchoOfflineBanner() {
   const { status, error, activeMasterLabel, activeMasterEnvironmentId, retryConnection } =
     useEcho();
   const navigate = useNavigate();
   const [retrying, setRetrying] = useState(false);
+
+  // The snapshot and RPC endpoint can still work while the event stream is down.
+  // The transport retries that stream automatically, so manual Retry has no effect here.
+  if (status === "connected" && error !== null) {
+    return (
+      <div
+        role="status"
+        className="flex shrink-0 items-center gap-2 border-b border-warning/25 bg-warning-surface px-4 py-1.5 text-xs text-warning-foreground"
+      >
+        <WifiOffIcon aria-hidden className="size-3.5 shrink-0" />
+        Live updates paused. Reconnecting…
+      </div>
+    );
+  }
 
   if (status !== "unavailable") {
     return null;

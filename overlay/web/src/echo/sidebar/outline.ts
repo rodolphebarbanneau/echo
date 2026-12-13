@@ -92,24 +92,24 @@ export function reconcileOutline(
   for (const row of tree) result.push(...(additions.get(entryId(row)) ?? []).reverse(), row);
   result.push(...(additions.get(null) ?? []).reverse());
   if (!pinned?.size) return result;
-  // Pinning a member elsewhere must not pin its siblings or duplicate their group.
-  const top: Entry[] = [];
+  // Like native pinned thread groups, elevate the group and list its pinned
+  // members first. Pinning never removes a Space from its Orbit cluster.
   const pins = pinned;
   function partition(rows: Outline): Entry[] {
+    const top: Entry[] = [];
     const rest: Entry[] = [];
     for (const row of rows) {
       if (typeof row === "string") {
         (pins.has(row) ? top : rest).push(row);
-      } else if (leafIds(row.children).every((id) => pins.has(id))) {
-        top.push(row);
       } else {
-        rest.push({ ...row, children: partition(row.children) });
+        const children = partition(row.children);
+        const list = pins.has(leafIds(children)[0]!) ? top : rest;
+        list.push({ ...row, children });
       }
     }
-    return rest;
+    return [...top, ...rest];
   }
-  const rest = partition(result);
-  return [...top, ...rest];
+  return partition(result);
 }
 
 export interface OutlineRow {
@@ -202,9 +202,13 @@ export function moveEntry(
         else result.push(row);
       } else {
         const children = relocate(row.children);
-        if (match && nesting) children.push(from.row);
-        if (children.length)
-          result.push({ ...row, children, collapsed: match && nesting ? false : row.collapsed });
+        if (match && nesting) {
+          // A collapsed T3 heading accepts the drop just below the heading,
+          // ahead of its hidden members, without opening the whole group.
+          if (row.collapsed) children.unshift(from.row);
+          else children.push(from.row);
+        }
+        if (children.length) result.push({ ...row, children });
       }
       if (match && side === "after") result.push(from.row);
     }

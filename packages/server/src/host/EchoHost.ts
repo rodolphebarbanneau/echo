@@ -6,7 +6,7 @@ import type {
   RunId,
   ThreadId,
 } from "@t3tools/contracts";
-import type { EffectPayload } from "@echo/contracts";
+import type { EffectPayload, OrchestratorHistoryPage } from "@echo/contracts";
 import type {
   GatewayDeletionProbe,
   GatewayDiffSnapshot,
@@ -84,6 +84,12 @@ export interface EchoHost {
     t3CommandId: string,
     workerModel?: ModelSelection | null,
   ) => Promise<{ readonly threadId?: ThreadId; readonly detail?: string }>;
+  /** Read rotated conversations from the existing Master workspace without starting a thread. */
+  readonly listMasterOrchestratorHistory?: (input: {
+    readonly workspacePath: string;
+    readonly currentThreadId: ThreadId | null;
+    readonly cursor: string | null;
+  }) => Promise<OrchestratorHistoryPage>;
   /** Ensures a T3 project + thread exist on Master for an Echo orchestrator workspace. */
   readonly ensureMasterOrchestratorThread?: (input: {
     readonly workspacePath: string;

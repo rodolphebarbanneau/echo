@@ -11,6 +11,8 @@ import {
 import * as Schema from "effect/Schema";
 import {
   ActionResolution,
+  BoardLayoutUpdate,
+  BoardTemplate,
   CheckDecider,
   DEFAULT_ORCHESTRATOR_PROFILE,
   ECHO_API_VERSION,
@@ -27,6 +29,7 @@ import {
   acceptsStepAnswer,
   capabilitiesRequireApproval,
   orchestratorTitle,
+  orchestratorUserPrompt,
   widgetBuilderTitle,
   widgetDisplayTitle,
   type Action,
@@ -91,6 +94,7 @@ import { normalizeSpaceImage } from "./spaceImage.ts";
 
 const isEchoRpcError = Schema.is(EchoRpcError);
 const isActionResolution = Schema.is(ActionResolution);
+const isBoardTemplate = Schema.is(BoardTemplate);
 const isCheckDecider = Schema.is(CheckDecider);
 const isVerifierConfig = Schema.is(VerifierConfig);
 const decodeGoalCloseMode = Schema.decodeUnknownSync(GoalCloseMode);
@@ -99,6 +103,7 @@ const decodeSpacePolicyPatch = Schema.decodeUnknownSync(SpacePolicyPatch);
 const decodeAppearance = Schema.decodeUnknownSync(Schema.NullOr(ProjectIconOverride));
 const isSpaceStatus = Schema.is(SpaceStatus);
 const decodeWidgetSize = Schema.decodeUnknownSync(WidgetSize);
+const decodeBoardLayoutUpdate = Schema.decodeUnknownSync(BoardLayoutUpdate);
 
 const ACTION_TRANSITIONS = new Set<EchoRpcMethod>([
   ECHO_RPC_METHODS.actionsResolve,
@@ -196,6 +201,13 @@ function requireRpcBoolean(payload: Record<string, unknown>, key: string): boole
   const value = payload[key];
   if (typeof value !== "boolean") {
     throw new EchoRpcError({ code: "invalid_input", reason: `Expected a boolean for "${key}".` });
+  }
+  return value;
+}
+
+function widgetPosition(value: unknown): number {
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) {
+    throw new EchoRpcError({ code: "invalid_input", reason: "Invalid widget position." });
   }
   return value;
 }
@@ -558,6 +570,7 @@ export class OrchestrationEngine {
           .onThreadSettled({
             environmentId: event.environmentId,
             threadId: event.threadId,
+            threadTitle: thread.title,
             projectId: thread.projectId,
             status,
           })
@@ -1127,6 +1140,7 @@ export class OrchestrationEngine {
             "goals.core",
             "orchestration.core",
             "boards.core",
+            "boards.layout.rows",
             "widgets.custom",
             "fleet.enrol",
             "verifier.command",
@@ -2249,6 +2263,34 @@ export class OrchestrationEngine {
           ),
         };
 
+      case ECHO_RPC_METHODS.orchestratorHistory: {
+        const spaceId = requireScope(payload);
+        const currentThreadId =
+          spaceId === null
+            ? this.orchestratorThreads.getRootThreadId()
+            : this.requireActiveSpace(spaceId).orchestratorThreadId;
+        const cursor = payload.cursor === undefined ? null : requireRpcString(payload, "cursor");
+        const workspacePath = this.orchestratorThreads.orchestratorWorkspacePath(spaceId);
+        if (!this.host.listMasterOrchestratorHistory) {
+          throw new EchoRpcError({
+            code: "unavailable",
+            reason: "History is unavailable on this Master.",
+          });
+        }
+        try {
+          return await this.host.listMasterOrchestratorHistory({
+            workspacePath,
+            currentThreadId,
+            cursor,
+          });
+        } catch {
+          throw new EchoRpcError({
+            code: "unavailable",
+            reason: "Could not load Orchestrator history.",
+          });
+        }
+      }
+
       case ECHO_RPC_METHODS.orchestratorEnsureThread: {
         const spaceId = requireScope(payload);
         const ensured = await this.ensureOrchestratorThreadInternal(actor, spaceId);
@@ -2267,9 +2309,7 @@ export class OrchestrationEngine {
             : null;
 
         const ensured = await this.ensureOrchestratorThreadInternal(actor, spaceId);
-        const prompt = contextNote
-          ? `[Context]\n${contextNote}\n\n[User message]\n${message}`
-          : message;
+        const prompt = orchestratorUserPrompt(message, contextNote);
 
         try {
           const sent = await this.gateway.sendMasterOrchestratorWake({
@@ -2338,6 +2378,18 @@ export class OrchestrationEngine {
       }
 
       // ── Boards & Widgets ────────────────────────────────────────────────────
+      case ECHO_RPC_METHODS.boardsInitialize: {
+        const spaceId = requireRpcString(payload, "spaceId") as SpaceId;
+        if (!isBoardTemplate(payload.template)) {
+          throw new EchoRpcError({
+            code: "invalid_input",
+            reason: "Choose the default board or a blank canvas.",
+          });
+        }
+        this.requireActiveSpace(spaceId);
+        return this.store.initializeBoard(actor, spaceId, payload.template);
+      }
+
       case ECHO_RPC_METHODS.boardsCreate: {
         const spaceId = requireScope(payload);
         if (spaceId !== null) {
@@ -2408,7 +2460,7 @@ export class OrchestrationEngine {
           boardId,
           widgetId,
           size,
-          payload.position === undefined ? undefined : Number(payload.position),
+          payload.position === undefined ? undefined : widgetPosition(payload.position),
         );
       }
 
@@ -2423,12 +2475,25 @@ export class OrchestrationEngine {
         const size = payload.size === undefined ? undefined : this.parseWidgetSize(payload.size);
         return this.store.updateBoardWidget(actor, boardWidgetId, {
           ...(size === undefined ? {} : { size }),
-          ...(payload.position === undefined ? {} : { position: Number(payload.position) }),
-          ...(payload.hidden === undefined ? {} : { hidden: Boolean(payload.hidden) }),
+          ...(payload.position === undefined ? {} : { position: widgetPosition(payload.position) }),
+          ...(payload.hidden === undefined ? {} : { hidden: requireRpcBoolean(payload, "hidden") }),
           ...(payload.config === undefined
             ? {}
             : { config: payload.config as Record<string, unknown> }),
         });
+      }
+
+      case ECHO_RPC_METHODS.boardsSetLayout: {
+        let update: BoardLayoutUpdate;
+        try {
+          update = decodeBoardLayoutUpdate(payload);
+        } catch {
+          throw new EchoRpcError({
+            code: "invalid_input",
+            reason: "Invalid board layout. Check the widget IDs, sizes and grid coordinates.",
+          });
+        }
+        return this.store.setBoardLayout(actor, update);
       }
 
       case ECHO_RPC_METHODS.boardsRemoveWidget:

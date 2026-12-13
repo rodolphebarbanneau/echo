@@ -23,17 +23,23 @@ export function useScopePicker() {
 export function ScopePickerPopup({
   picker,
   kind,
+  placeholder,
   scoped,
   filtered,
   onSelect,
   onKeyDown,
+  onSearchChange,
+  emptyMessage,
   children,
 }: {
   readonly picker: ReturnType<typeof useScopePicker>;
-  readonly kind: "space" | "orchestrator" | "goal";
+  readonly kind: "space" | "orchestrator" | "goal" | "breadcrumb";
+  readonly placeholder?: string;
   readonly scoped?: boolean;
   readonly filtered: readonly string[];
   readonly onSelect: (key: string) => void;
+  readonly onSearchChange?: ((query: string) => void) | undefined;
+  readonly emptyMessage?: string | undefined;
   readonly onKeyDown?: (event: KeyboardEvent<HTMLInputElement>, key: string | null) => void;
   readonly children: ReactNode;
 }) {
@@ -45,18 +51,29 @@ export function ScopePickerPopup({
       data-space-scope-picker={kind === "space" ? "" : undefined}
       data-orchestrator-scope-picker={kind === "orchestrator" ? "" : undefined}
       data-goal-scope-picker={goals ? "" : undefined}
+      data-breadcrumb-picker={kind === "breadcrumb" ? "" : undefined}
       align="start"
       collisionAvoidance={{ side: "flip", align: "shift" }}
-      className="w-[min(18rem,var(--available-width))] overflow-hidden"
+      className={
+        kind === "breadcrumb"
+          ? "w-[min(24rem,var(--available-width))] overflow-hidden"
+          : "w-[min(18rem,var(--available-width))] overflow-hidden"
+      }
       style={scoped ? { maxHeight: "var(--available-height)" } : undefined}
       finalFocus={(closeType) => closeType === "keyboard"}
       render={<TooltipScrollDismissArea holdPositionOnExit />}
     >
       <ComboboxSearchInput
-        aria-label={goals ? gt`Search goals` : gt`Search spaces`}
-        placeholder={goals ? gt`Search goals...` : gt`Search spaces...`}
+        aria-label={
+          placeholder?.replace(/(?:\.{3}|…)$/u, "") ??
+          (goals ? gt`Search goals` : gt`Search spaces`)
+        }
+        placeholder={placeholder ?? (goals ? gt`Search goals...` : gt`Search spaces...`)}
         value={query}
-        onChange={(event) => setQuery(event.target.value)}
+        onChange={(event) => {
+          setQuery(event.target.value);
+          onSearchChange?.(event.target.value);
+        }}
         onKeyDown={(event) => {
           if (event.defaultPrevented || event.nativeEvent.isComposing || event.keyCode === 229)
             return;
@@ -82,7 +99,12 @@ export function ScopePickerPopup({
         }}
       />
       <ComboboxEmpty>
-        {goals ? gt`No matching goals.` : scoped ? gt`No matches.` : gt`No matching spaces.`}
+        {emptyMessage ??
+          (goals
+            ? gt`No matching goals.`
+            : scoped || kind === "breadcrumb"
+              ? gt`No matches.`
+              : gt`No matching spaces.`)}
       </ComboboxEmpty>
       {children}
     </ComboboxPopup>
