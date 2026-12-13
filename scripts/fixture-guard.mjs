@@ -61,6 +61,9 @@ export function installFixtureGuard(port, report) {
     ? resolve(process.env.SystemRoot, "System32", "taskkill.exe")
     : undefined;
   const liveChildren = new Map();
+  // fff-node chooses its native search library by shelling out to ldd. Model
+  // that one read from Node's runtime report, without ever starting a shell.
+  let libc;
   const local = (file) => {
     const path = relative(home, resolve(file));
     return !isAbsolute(path) && !path.startsWith("..");
@@ -100,6 +103,14 @@ export function installFixtureGuard(port, report) {
   ]) {
     const original = child[method];
     child[method] = function (file, args, options, ...rest) {
+      if (
+        process.platform === "linux" &&
+        method === "execSync" &&
+        file === "ldd --version 2>&1" &&
+        args?.encoding === "utf-8"
+      ) {
+        return (libc ??= process.report.getReport().header.glibcVersionRuntime ? "glibc" : "musl");
+      }
       // Effect cancels Windows process groups with taskkill. Only the exact
       // cleanup of a still-running child this guard approved is permitted.
       if (

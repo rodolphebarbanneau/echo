@@ -71,6 +71,31 @@ test("A23. Resolve workspace links without granting access to the parent directo
   assert.equal(result.status, 0, result.stderr);
 });
 
+test("A23. The Linux search library can identify libc without child process permission", {
+  skip: process.platform !== "linux",
+}, (t) => {
+  const home = temporaryHome(t);
+  const guard = new URL("./fixture-guard.mjs", import.meta.url).href;
+  const result = spawnSync(process.execPath, [
+    "--permission", "--allow-fs-read=" + import.meta.dirname, "--input-type=module", "-e",
+    [
+      "import { installFixtureGuard } from " + JSON.stringify(guard) + ";",
+      "import { execSync } from 'child_process';",
+      "import assert from 'node:assert/strict';",
+      "const blocked = [];",
+      "installFixtureGuard(1234, (name) => blocked.push(name));",
+      "const probe = command => execSync(command, { encoding: 'utf-8', timeout: 5000 });",
+      "assert.equal(process.permission.has('child'), false);",
+      "const expected = process.report.getReport().header.glibcVersionRuntime ? 'glibc' : 'musl';",
+      "assert.equal(probe('ldd --version 2>&1'), expected);",
+      "assert.deepEqual(blocked, []);",
+      "assert.throws(() => probe('ldd --version 2>&1 && echo unexpected'));",
+      "assert.deepEqual(blocked, ['providerProcesses']);",
+    ].join("\n"),
+  ], { cwd: home, env: offlineEnvironment(home), encoding: "utf8" });
+  assert.equal(result.status, 0, result.stderr);
+});
+
 test("A23. Rejected calls stay visible even when a caller catches the error", (t) => {
   const home = temporaryHome(t);
   const guard = new URL("./fixture-guard.mjs", import.meta.url).href;
