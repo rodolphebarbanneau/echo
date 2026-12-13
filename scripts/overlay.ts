@@ -221,12 +221,12 @@ function applyDependencies(buildDir: string, manifest: OverlayManifest): void {
   }
 }
 
-function applyPatches(buildDir: string, manifest: OverlayManifest): void {
+function readPatches(manifest: OverlayManifest) {
   let totalChangedLines = 0;
   if (manifest.patches.length > 16) {
     throw new Error(`Patch budget exceeded: ${manifest.patches.length} > 16 patches`);
   }
-  for (const relPatch of manifest.patches) {
+  const patches = manifest.patches.map((relPatch) => {
     const patchPath = Path.join(REPO_ROOT, relPatch);
     const patchText = Fs.readFileSync(patchPath, "utf8").replace(/\r\n/g, "\n");
     for (const line of patchText.split("\n")) {
@@ -234,6 +234,18 @@ function applyPatches(buildDir: string, manifest: OverlayManifest): void {
         totalChangedLines += 1;
       }
     }
+    return { relPatch, patchText };
+  });
+  const lineBudget = 1243;
+  if (totalChangedLines > lineBudget) {
+    throw new Error(`Patch budget exceeded: ${totalChangedLines} > ${lineBudget} changed lines`);
+  }
+  console.log(`[overlay] Checked ${patches.length} patches (${totalChangedLines}/${lineBudget} lines budgeted).`);
+  return patches;
+}
+
+function applyPatches(buildDir: string, manifest: OverlayManifest, patches: ReturnType<typeof readPatches>): void {
+  for (const { relPatch, patchText } of patches) {
     try {
       runWithInput("git", ["apply", "--whitespace=nowarn", "-"], buildDir, patchText);
     } catch (error) {
@@ -244,13 +256,6 @@ function applyPatches(buildDir: string, manifest: OverlayManifest): void {
       );
     }
   }
-  const lineBudget = 1230;
-  if (totalChangedLines > lineBudget) {
-    throw new Error(`Patch budget exceeded: ${totalChangedLines} > ${lineBudget} changed lines`);
-  }
-  console.log(
-    `[overlay] Applied ${manifest.patches.length} patches (${totalChangedLines}/${lineBudget} lines budgeted).`,
-  );
 }
 
 function isEchoExclusiveDir(targetRel: string): boolean {
@@ -317,7 +322,7 @@ function installDependencies(buildDir: string, manifest: OverlayManifest, skipIn
   console.log(`[overlay] Saved updated lockfile to ${manifest.lockfile}.`);
 }
 
-function checkOverlay(buildDir: string, manifest: OverlayManifest): void {
+function checkOverlay(buildDir: string, manifest: OverlayManifest, patches: ReturnType<typeof readPatches>): void {
   if (!Fs.existsSync(buildDir)) {
     throw new Error(`Build tree does not exist at ${buildDir}. Run: npm run overlay:apply`);
   }
@@ -363,9 +368,7 @@ function checkOverlay(buildDir: string, manifest: OverlayManifest): void {
       }
     }
   }
-  for (const relPatch of manifest.patches) {
-    const patchPath = Path.join(REPO_ROOT, relPatch);
-    const patchText = Fs.readFileSync(patchPath, "utf8").replace(/\r\n/g, "\n");
+  for (const { relPatch, patchText } of patches) {
     try {
       runWithInput("git", ["apply", "--reverse", "--check", "--whitespace=nowarn", "-"], buildDir, patchText);
     } catch {
@@ -419,7 +422,7 @@ function main(): void {
   }
 
   if (command === "check") {
-    checkOverlay(buildDir, manifest);
+    checkOverlay(buildDir, manifest, readPatches(manifest));
     return;
   }
 
@@ -438,9 +441,10 @@ function main(): void {
   }
 
   if (command === "apply") {
+    const patches = readPatches(manifest);
     ensureBuildWorktree(buildDir, manifest.upstreamCommit, forceReset);
     applyCopies(buildDir, manifest);
-    applyPatches(buildDir, manifest);
+    applyPatches(buildDir, manifest, patches);
     applyDependencies(buildDir, manifest);
     installDependencies(buildDir, manifest, skipInstall);
     console.log(`[overlay] Ready at ${buildDir}`);

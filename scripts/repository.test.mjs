@@ -57,6 +57,29 @@ test("overlay refuses to reset or sync into a directory missing its worktree met
   }
 });
 
+test("overlay check and apply enforce the same patch limits before touching the build tree", (t) => {
+  const root = Fs.mkdtempSync(Path.join(Os.tmpdir(), "echo-overlay-limits-"));
+  t.after(() => Fs.rmSync(root, { recursive: true, force: true }));
+  for (const dir of ["scripts", "overlay"]) Fs.mkdirSync(Path.join(root, dir));
+  Fs.copyFileSync(new URL("./overlay.ts", import.meta.url), Path.join(root, "scripts", "overlay.ts"));
+  Fs.writeFileSync(Path.join(root, "package.json"), JSON.stringify({ type: "module" }));
+  const patch = "overlay/test.patch";
+  Fs.writeFileSync(Path.join(root, patch), "--- a/file\n+++ b/file\n" + "-old\n+new\n".repeat(1000));
+  for (const [patches, reason] of [
+    [[patch], /Patch budget exceeded: 2000 > \d+ changed lines/],
+    [Array(17).fill(patch), /Patch budget exceeded: 17 > 16 patches/],
+  ]) {
+    const manifest = { buildDir: ".build/t3code", patches };
+    Fs.writeFileSync(Path.join(root, "overlay", "manifest.json"), JSON.stringify(manifest));
+    for (const command of ["check", "apply"]) {
+      const result = spawnSync(process.execPath, ["scripts/overlay.ts", command], { cwd: root, encoding: "utf8" });
+      assert.equal(result.status, 1);
+      assert.match(result.stderr, reason);
+      assert.equal(Fs.existsSync(Path.join(root, manifest.buildDir)), false);
+    }
+  }
+});
+
 test("Echo controls web and desktop stage identity independently of the server version", () => {
   assert.equal(resolveEchoStage("0.1.0-alpha.5", false), "Alpha");
   assert.equal(resolveEchoStage("0.1.0-nightly.20261212.1", false), "Nightly");
