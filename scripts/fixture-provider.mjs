@@ -54,6 +54,9 @@ const portableServices = new Set([
   "process/ProcessLauncher.ts",
   "process/providerProcesses.ts",
   "process/agentScope.ts",
+  // Connecting a client must not probe the host desktop or its service manager.
+  "process/externalLauncher.ts",
+  "cloud/bootService.ts",
   "background/KeepAwake.ts",
   "resourceTelemetry/ResourceMonitorBinary.ts",
 ].map((path) => new URL(path, serverUrl).href));
