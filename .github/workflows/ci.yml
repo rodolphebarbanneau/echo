@@ -56,8 +56,10 @@ jobs:
       - name: Typecheck Echo packages, web, server, and desktop
         run: node scripts/run-in-build.ts tc
 
-      - name: Install Chromium before the offline tests
-        run: node .build/t3code/apps/web/node_modules/playwright/cli.js install chromium
+      - name: Install Electron and Chromium before the offline tests
+        run: |
+          node .build/t3code/apps/desktop/scripts/ensure-electron-runtime.mjs
+          node .build/t3code/apps/web/node_modules/playwright/cli.js install chromium
 
       - name: Run offline isolation, unit, invariant, scenario, and sandbox tests
         run: bash scripts/ci-offline.sh node scripts/run-in-build.ts test

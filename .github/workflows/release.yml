@@ -82,6 +82,9 @@ jobs:
       - name: Apply Echo overlay
         run: node scripts/overlay.ts apply
 
+      - name: Install Electron before the offline desktop tests
+        run: node .build/t3code/apps/desktop/scripts/ensure-electron-runtime.mjs
+
       - name: Run branding, boundary, lint, build, typecheck, unit tests, and evals
         run: |
           node scripts/check-branding.ts
