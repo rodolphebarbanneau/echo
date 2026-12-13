@@ -1,6 +1,6 @@
 import { selectActiveSpaces } from "@echo/client-runtime/state/spaces";
 import type { ActionId, SpaceId } from "@echo/contracts";
-import { useRef, useState, type MouseEvent, type ReactNode } from "react";
+import { useLayoutEffect, useRef, useState, type MouseEvent, type ReactNode } from "react";
 import { contextMenuSourceOf, ensureLocalApi, randomUUID, useGT, useMessages } from "../t3";
 import { useEcho } from "../EchoProvider";
 import {
@@ -136,19 +136,23 @@ export function SidebarOutline({
       groupDepthLimit
     );
   };
-  const focusRow = (key: string) => {
-    requestAnimationFrame(() =>
-      list.current
-        ?.querySelector<HTMLElement>(
-          '[data-echo-outline-key="' + CSS.escape(key) + '"] [data-sidebar-row]',
-        )
-        ?.focus({ preventScroll: true }),
-    );
-  };
+  // Restore focus with the reordered DOM. Waiting until the next frame can
+  // steal a subsequent keyboard selection and move the wrong group.
+  const pendingFocus = useRef<string | null>(null);
+  useLayoutEffect(() => {
+    const key = pendingFocus.current;
+    if (key === null) return;
+    pendingFocus.current = null;
+    list.current
+      ?.querySelector<HTMLElement>(
+        'li:not([inert])[data-echo-outline-key="' + CSS.escape(key) + '"] [data-sidebar-row]',
+      )
+      ?.focus({ preventScroll: true });
+  });
   const commit = (next: Outline, key: string) => {
     if (next === tree) return;
+    pendingFocus.current = key;
     save(next);
-    focusRow(key);
   };
   const move = (drop: OutlineMove) => {
     if (!canMove(drop)) return;

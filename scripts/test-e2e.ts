@@ -498,6 +498,32 @@ async function measureBoardTabs(page: CdpPage, selector: string) {
   return result.style;
 }
 
+// Orbit uses frame-driven springs. A resize or selected tab can be committed
+// while the markers still have their phone or previous-tab dimensions.
+async function waitForOrbitFocus(page: CdpPage, view: "space" | "goal"): Promise<void> {
+  const settled = await page.eval<boolean>(`new Promise(resolve => {
+    let previous, frames = 0, since = 0;
+    const deadline = performance.now() + 4000;
+    const sample = now => {
+      const root = document.querySelector('[data-orbit-${view}-view]');
+      const stroke = Number(root?.querySelector('.ob-dial-seg')?.getAttribute('stroke-width'));
+      const size = root?.querySelector('.ob-act-mark')?.getBoundingClientRect().width;
+      const current = [stroke, size].join('/');
+      if (!stroke || !size || previous !== current) {
+        previous = current;
+        frames = 0;
+        since = now;
+      } else if (++frames >= 4 && now - since >= 100) {
+        return resolve(true);
+      }
+      if (now >= deadline) return resolve(false);
+      requestAnimationFrame(sample);
+    };
+    requestAnimationFrame(sample);
+  })`);
+  assert(settled, `Orbit ${view} ring and marker sizes did not settle`);
+}
+
 async function verifyOrbitPath(page: CdpPage, context: string): Promise<void> {
   const issues = await page.eval<string[]>(`(() => {
     const nav = document.querySelector('[data-orbit-utility-header]') ?? document.querySelector('.ob-crumb');
@@ -4025,6 +4051,7 @@ export default defineWidget({
     await page.eval(`window.dispatchEvent(new KeyboardEvent('keydown', { key: 'w', bubbles: true }))`);
     assert(await page.waitFor("document.querySelector('[data-orbit-space-view]')"), "Space did not reopen");
     await page.resize(1440, 900, false);
+    await waitForOrbitFocus(page, "space");
 
     // Verify Space View uses the exact same centered top .ob-hd hero as Root/Cluster, has no snoozed subtitle,
     // focuses the lead action mark on the left, and keeps right content cleanly below the hero.
@@ -4082,7 +4109,7 @@ export default defineWidget({
       `Boolean(document.querySelector('[data-orbit-space-view] [role="tabpanel"] [data-orbit-new-goal]'))`,
     );
     assert(goalsTabHasInlineNewGoal, "Orbit Space Goals tab missing contextual inline 'New goal' row");
-    await sleep(550);
+    await waitForOrbitFocus(page, "space");
     await page.shot("e2e-15e2-orbit-space-goals");
     const spaceRingMetrics = await page.eval<{ sw: number; d: string; tickCount: number; goalsMarkSize: number } | null>(`(() => {
       const seg = document.querySelector('[data-orbit-space-view] .ob-dial-seg');
@@ -4129,7 +4156,7 @@ export default defineWidget({
         `Orbit Goal View did not render goal checks: pre=${JSON.stringify(preGoalClickDiag)} post=${JSON.stringify(postGoalClickDiag)}`,
       );
     }
-    await sleep(350);
+    await waitForOrbitFocus(page, "goal");
     const goalRingMetrics = await page.eval<{ sw: number; hasInlineAddCheck: boolean }>(`(() => {
       const seg = document.querySelector('[data-orbit-goal-view] .ob-dial-seg');
       return {

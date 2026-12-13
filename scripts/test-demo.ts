@@ -2473,10 +2473,26 @@ async function verifySidebarGrouping(page: Page, base: string) {
     });
   }, next.height);
   await shot("01-sidebar-group-drag");
+  // Select a child as soon as the dragged group lands, before the next paint.
+  // Delayed focus restoration must not redirect Alt+Right to the heading.
+  await lifted.evaluate((row, id) => {
+    const list = row.parentElement!;
+    const release = new MutationObserver(() => {
+      if (row.hasAttribute("data-echo-dragging")) return;
+      release.disconnect();
+      list.querySelector<HTMLElement>(`li:not([inert]) [data-sidebar-row="${CSS.escape(id)}"]`)
+        ?.focus({ preventScroll: true });
+    });
+    release.observe(row, { attributeFilter: ["data-echo-dragging"] });
+  }, spaceOrder[1]!);
   await page.mouse.up();
   await carried.first().waitFor({ state: "detached" });
   assert.deepEqual((await identities("space")).slice(1, 4), [spaceOrder[3], spaceOrder[2], spaceOrder[1]]);
-  await spaces.nth(3).press("Alt+ArrowRight");
+  await page.evaluate(() => new Promise<void>((done) => requestAnimationFrame(() => done())));
+  assert.equal(await page.evaluate(() => document.activeElement?.getAttribute("data-sidebar-row")),
+    spaceOrder[1], "A completed group drag must not steal focus from the next selection");
+  await page.keyboard.press("Alt+ArrowRight");
+  assert.equal(await page.getByRole("textbox", { name: "Group name" }).inputValue(), "");
   await createGroup("Launch");
   await groups.nth(1).filter({ hasText: "Launch" }).waitFor();
   assert.equal(await groups.count(), 2);
