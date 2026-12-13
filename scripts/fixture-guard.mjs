@@ -3,6 +3,7 @@
 import child from "node:child_process";
 import dns from "node:dns";
 import dgram from "node:dgram";
+import fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { Socket } from "node:net";
 import { basename, isAbsolute, relative, resolve } from "node:path";
@@ -49,6 +50,13 @@ export function installFixtureGuard(port, report) {
   }
   dgram.createSocket = () => block("externalConnections", "a datagram socket");
   const home = resolve(process.env.HOME);
+  // On Linux the JS realpath walks from /, which would require granting
+  // read access to /tmp itself. Resolve the authorized path in one native
+  // call, as Effect already does on Windows. Do not mask symlink targets.
+  if (process.platform !== "win32") {
+    const native = fs.realpath.native;
+    fs.realpath = Object.assign((...args) => native(...args), { native });
+  }
   const taskkill = process.platform === "win32"
     ? resolve(process.env.SystemRoot, "System32", "taskkill.exe")
     : undefined;

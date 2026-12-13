@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
@@ -41,6 +41,34 @@ test("A23. Offline profiles allowlist the environment and cannot start without I
   });
   assert.equal(result.status, 1);
   assert.match(result.stderr, /Missing isolated fixture process/);
+});
+
+test("A23. Resolve workspace links without granting access to the parent directory", {
+  skip: process.platform === "win32",
+}, (t) => {
+  const home = temporaryHome(t);
+  symlinkSync("local", join(home, "redirected"));
+  const guard = new URL("./fixture-guard.mjs", import.meta.url).href;
+  const result = spawnSync(process.execPath, [
+    "--permission",
+    "--allow-fs-read=" + import.meta.dirname,
+    "--allow-fs-read=" + home,
+    "--allow-fs-write=" + home,
+    "--input-type=module",
+    "-e",
+    [
+      "import { installFixtureGuard } from " + JSON.stringify(guard) + ";",
+      "import { realpath, readdirSync } from 'node:fs';",
+      "import { promisify } from 'node:util';",
+      "import assert from 'node:assert/strict';",
+      "installFixtureGuard(1234, () => process.exit(1));",
+      "assert.throws(() => readdirSync('..'), {code:'ERR_ACCESS_DENIED'});",
+      "const resolve = promisify(realpath);",
+      "assert.equal(await resolve('config'), process.cwd() + '/config');",
+      "assert.equal(await resolve('redirected'), process.cwd() + '/local');",
+    ].join("\n"),
+  ], { cwd: home, env: offlineEnvironment(home), encoding: "utf8" });
+  assert.equal(result.status, 0, result.stderr);
 });
 
 test("A23. Rejected calls stay visible even when a caller catches the error", (t) => {
