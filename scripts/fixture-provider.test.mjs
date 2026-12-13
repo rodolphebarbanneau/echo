@@ -53,9 +53,11 @@ test("A23. Rejected calls stay visible even when a caller catches the error", (t
       "-e",
       [
         "import { installFixtureGuard } from " + JSON.stringify(guard) + ";",
-        "import { connect } from 'node:net'; import { execFileSync } from 'node:child_process';",
+        "import { connect } from 'node:net'; import { execFile, execFileSync } from 'node:child_process';",
         "const deny = installFixtureGuard(1234, (name) => console.log(name));",
-        "for (const attempt of [deny, () => connect(4321,'127.0.0.1'), () => execFileSync('echo-never-execute', [])]) {",
+        "for (const attempt of [deny, () => connect(4321,'127.0.0.1'),",
+        "  () => execFileSync('echo-never-execute', []), () => execFile('gh', ['--version']),",
+        "  () => execFile('taskkill', ['/pid','not-a-fixture-pid','/T','/F'], {windowsHide:true})]) {",
         "  try { attempt(); process.exit(1); } catch {}",
         "}",
       ].join("\n"),
@@ -66,6 +68,8 @@ test("A23. Rejected calls stay visible even when a caller catches the error", (t
   assert.deepEqual(result.stdout.trim().split(/\r?\n/), [
     "realAdapters",
     "externalConnections",
+    "providerProcesses",
+    "providerProcesses",
     "providerProcesses",
   ]);
 });

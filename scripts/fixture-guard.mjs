@@ -49,6 +49,10 @@ export function installFixtureGuard(port, report) {
   }
   dgram.createSocket = () => block("externalConnections", "a datagram socket");
   const home = resolve(process.env.HOME);
+  const taskkill = process.platform === "win32"
+    ? resolve(process.env.SystemRoot, "System32", "taskkill.exe")
+    : undefined;
+  const liveChildren = new Map();
   const local = (file) => {
     const path = relative(home, resolve(file));
     return !isAbsolute(path) && !path.startsWith("..");
@@ -88,8 +92,32 @@ export function installFixtureGuard(port, report) {
   ]) {
     const original = child[method];
     child[method] = function (file, args, options, ...rest) {
+      // Effect cancels Windows process groups with taskkill. Only the exact
+      // cleanup of a still-running child this guard approved is permitted.
+      if (
+        taskkill &&
+        method === "execFile" &&
+        file === "taskkill" &&
+        Array.isArray(args) &&
+        args.length === 4 &&
+        args[0] === "/pid" &&
+        args[2] === "/T" &&
+        args[3] === "/F" &&
+        !options?.shell &&
+        liveChildren.has(args[1])
+      ) {
+        return original.call(this, taskkill, args, { windowsHide: true }, ...rest);
+      }
       check(file, args, options);
-      return original.call(this, file, args, options, ...rest);
+      const handle = original.call(this, file, args, options, ...rest);
+      if (taskkill && handle?.pid && method === "spawn") {
+        const key = String(handle.pid);
+        liveChildren.set(key, handle);
+        handle.once("exit", () => {
+          if (liveChildren.get(key) === handle) liveChildren.delete(key);
+        });
+      }
+      return handle;
     };
   }
   syncBuiltinESMExports();

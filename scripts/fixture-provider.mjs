@@ -42,6 +42,7 @@ const aliases = new Map([
   ["echo/EchoHostLive.ts", fixtureUrl],
   ["provider/ModelManifest.ts", systemUrl],
   ["environment/RemoteOpenTargets.ts", new URL("./fixture-discovery.ts", import.meta.url).href],
+  ["sourceControl/SourceControlDiscovery.ts", new URL("./fixture-vcs.ts", import.meta.url).href],
   ["usage/UsageService.ts", new URL("./fixture-usage.ts", import.meta.url).href],
   ["auth/ServerSecretStore.ts", new URL("./fixture-secrets.ts", import.meta.url).href],
   ["os-jank.ts", systemUrl],
