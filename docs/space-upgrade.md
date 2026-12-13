@@ -1,6 +1,8 @@
 # Upgrading an existing Master to Spaces and Root
 
-Use this procedure on the machine that owns the Echo Master. It covers Alpha 5 and installations that already use Spaces. The global scope is now **Root**. Existing Projects and conversations keep their native IDs. New installations start directly on SQLite schema 13 and API 4.
+Use this procedure on the machine that owns the Echo Master. It covers Alpha 5 and installations that already use Spaces. The global scope is now **Root**. Existing Projects and conversations keep their native IDs. New installations start directly on SQLite schema 17 and API 4.
+
+**Upgrading from Alpha 7** — Back up and update the Master first. The Master applies schemas 14 through 17 on startup. These add worker reports, capture history, decision receipts, review recovery, Root request tracking and analysis budgets. The API remains at version 4.
 
 For an existing schema 11 installation, the Master adds the optional board layout field automatically on startup. Existing placements retain their sizes and order. The first manual layout edit saves explicit positions. Update the Master before using the new editor.
 
@@ -70,5 +72,7 @@ Authorize the exact configuration again, run verification and inspect the exit c
 External integrations should check `echo.hello` for API version 4 before reading state or sending mutations. The old names have no runtime aliases. Refresh cached board and placement IDs from a fresh snapshot. Never infer a Space from a native Project ID alone. Membership uses the environment and Project ID together, and more than one Space may share the same Project. Widget source migration covers the local repository. Update independent widget source trees and external API clients separately.
 
 ## Recovery
+
+If the upgraded Master has dispatched work, pause dispatch and reconcile pending and uncertain deliveries before rolling back. Keep the upgraded database. The older backup may lack decisions or receipts for commands that already ran.
 
 If the offline apply fails, keep the application stopped. Preserve the failed state for diagnosis. Restore the backed-up database and widget directory together in a fresh copy of the pre-upgrade home, without carrying forward newer SQLite WAL or shared-memory files. If the upgraded Master already started, a full rollback also requires the matching workspace and native T3 Code data from the pre-upgrade backup. Keep a separate copy of any newer work before using the previous application with restored data.

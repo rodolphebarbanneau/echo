@@ -1,9 +1,13 @@
-import { requireAssistanceTarget } from "./ActionProposals.ts";
+import { assertReviewDispatch } from "./ReviewLoop.ts";
+import { prepareWorkerEffect } from "./workerDispatch.ts";
+export { prepareWorkerEffect } from "./workerDispatch.ts";
+import { assistanceProposalExpired, requireAssistanceTarget } from "./ActionProposals.ts";
 import { isRuntimeModeAbove } from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
 import { nowIso } from "../time.ts";
 import {
   effectClassOf,
+  scopedThreadIdentityKey,
   workerThreadTitle,
   type Action,
   type SpaceId,
@@ -51,7 +55,12 @@ export class EffectExecutor {
   private readonly budgets: Budgets;
 
   private readonly onWorkerRegistered?:
-    | ((spaceId: SpaceId, environmentId: EnvironmentId, threadId: ThreadId) => void)
+    | ((
+        spaceId: SpaceId,
+        environmentId: EnvironmentId,
+        threadId: ThreadId,
+        effect: EffectRecord,
+      ) => void)
     | undefined;
 
   constructor(
@@ -62,6 +71,7 @@ export class EffectExecutor {
       spaceId: SpaceId,
       environmentId: EnvironmentId,
       threadId: ThreadId,
+      effect: EffectRecord,
     ) => void,
   ) {
     this.onWorkerRegistered = onWorkerRegistered;
@@ -79,6 +89,7 @@ export class EffectExecutor {
     readonly spaceId: SpaceId;
     readonly wakeId: WakeId | null;
     readonly payload: EffectPayload;
+    readonly operationId?: EffectId | undefined;
     readonly askTitle: string;
     readonly handledTitle?: string;
     readonly summary: string;
@@ -90,6 +101,11 @@ export class EffectExecutor {
     if (this.store.getSpace(input.spaceId)?.status !== "active") {
       throw new Error("Cannot automate work in a missing or archived Space.");
     }
+    const purpose =
+      input.payload.kind === "send_message"
+        ? this.store.getManagedThread(input.payload.environmentId, input.payload.threadId)?.purpose
+        : undefined;
+    input = { ...input, payload: prepareWorkerEffect(input.payload, purpose) };
     // Load the policy and mutable worker facts after the network round trip.
     // A user can change permissions while the pull request is being read.
     const pr =
@@ -127,7 +143,7 @@ export class EffectExecutor {
 
     const decision = evaluateActionGate(input.payload, policy, facts);
     const payloadDigest = sha256Hex(canonicalJson(input.payload));
-    const effectId = newId("eff") as EffectId;
+    const effectId = input.operationId ?? (newId("eff") as EffectId);
     const t3CommandId = `echo:${effectId}`;
 
     if (decision.verdict === "refuse") {
@@ -150,7 +166,61 @@ export class EffectExecutor {
       return { outcome: "refused", effect: record, reason: decision.reason };
     }
 
+    const nativeQuestion =
+      input.payload.kind === "answer_request"
+        ? this.store.findActionByDedupeKey(
+            input.payload.source +
+              ":" +
+              scopedThreadIdentityKey(input.payload.environmentId, input.payload.threadId) +
+              ":" +
+              input.payload.requestId,
+          )
+        : null;
+    if (
+      input.payload.kind === "answer_request" &&
+      (!nativeQuestion ||
+        nativeQuestion.spaceId !== input.spaceId ||
+        nativeQuestion.status !== "open")
+    ) {
+      throw new Error("Wait for a current open worker question in this Space.");
+    }
     if (decision.verdict === "ask") {
+      const proposed = input.payload;
+      if (proposed.kind === "answer_request") {
+        const native = nativeQuestion;
+        if (
+          native?.spaceId === input.spaceId &&
+          (native.status === "open" || native.status === "snoozed")
+        ) {
+          const record = this.store.recordEffect(
+            input.actor,
+            {
+              id: effectId,
+              actionId: native.id,
+              wakeId: input.wakeId,
+              effectClass: decision.effectClass,
+              kind: proposed.kind,
+              payload: proposed,
+              payloadDigest,
+              gateVerdict: "ask",
+              gateReason: decision.reason,
+              status: "planned",
+              t3CommandId,
+              attempts: 0,
+              createdAt: nowIso(),
+              finishedAt: null,
+            },
+            input.spaceId,
+          );
+          return {
+            outcome: "needs_approval",
+            effect: record,
+            action: native,
+            reason: decision.reason,
+          };
+        }
+        throw new Error("Wait for the current worker question before proposing an answer.");
+      }
       const assignment =
         "threadId" in input.payload && input.payload.threadId
           ? this.store.getThreadAssignment(input.payload.environmentId, input.payload.threadId)
@@ -169,13 +239,11 @@ export class EffectExecutor {
         ask: input.askTitle,
         summary: `${input.summary}\n\nPolicy gate: ${decision.reason}`,
         options: [
-          { id: "approve", label: "Approve and run", recommended: true, effect: input.payload },
+          { id: "approve", label: "Approve and run", effect: input.payload },
           { id: "dismiss", label: "Not now" },
         ],
         steps: [],
-        recommendation: input.rationale
-          ? { optionId: "approve", rationale: input.rationale }
-          : null,
+        recommendation: null,
         evidence: [],
         effect: input.payload,
         status: "open",
@@ -259,6 +327,18 @@ export class EffectExecutor {
         steps: [],
         recommendation: null,
         evidence: [],
+        ...(nativeQuestion
+          ? {
+              checkId: nativeQuestion.checkId,
+              source: nativeQuestion.source,
+              sourceRef: nativeQuestion.sourceRef,
+              dedupeKey: nativeQuestion.dedupeKey,
+              ask: nativeQuestion.ask,
+              options: nativeQuestion.options,
+              steps: nativeQuestion.steps,
+              evidence: nativeQuestion.evidence,
+            }
+          : {}),
         effect: input.payload,
         status: "resolved",
         snoozedUntil: null,
@@ -292,16 +372,13 @@ export class EffectExecutor {
    * Called when the user explicitly resolves an Action with an effect.
    * Enforces Invariant I5: compares SHA-256 of canonical payload against stored `action.payloadDigest`.
    */
-  async executeUserApprovedEffect(input: {
+  planApprovedEffect(input: {
     readonly actor: string;
     readonly action: Action;
     readonly payload: EffectPayload;
     readonly expectedDigest?: string | null;
-  }): Promise<{
-    readonly effect: EffectRecord;
-    readonly threadId?: ThreadId;
-    readonly error?: string;
-  }> {
+    readonly effectId?: EffectId;
+  }): EffectRecord {
     const actualDigest = sha256Hex(canonicalJson(input.payload));
     const expected =
       input.expectedDigest !== undefined ? input.expectedDigest : input.action.payloadDigest;
@@ -311,7 +388,7 @@ export class EffectExecutor {
       );
     }
 
-    const effectId = newId("eff") as EffectId;
+    const effectId = input.effectId ?? (newId("eff") as EffectId);
     const t3CommandId = `echo:user:${input.action.id}:${effectId}`;
     const executing = this.store.recordEffect(
       input.actor,
@@ -325,16 +402,36 @@ export class EffectExecutor {
         payloadDigest: actualDigest,
         gateVerdict: "allow",
         gateReason: "Explicit user approval on Action.",
-        status: "executing",
+        status: "planned",
         t3CommandId,
-        attempts: 1,
+        attempts: 0,
         createdAt: nowIso(),
         finishedAt: null,
       },
       input.action.spaceId,
     );
 
-    const result = await this.executeCommittedEffect(input.actor, executing, input.action.spaceId);
+    return executing;
+  }
+
+  async executeUserApprovedEffect(input: Parameters<EffectExecutor["planApprovedEffect"]>[0]) {
+    const effect = this.planApprovedEffect(input);
+    return this.dispatchPlannedEffect(input.actor, effect, input.action.spaceId);
+  }
+  async dispatchPlannedEffect(actor: string, plan: EffectRecord, spaceId: SpaceId | null) {
+    if (
+      plan.status !== "planned" ||
+      plan.gateVerdict !== "allow" ||
+      !plan.actionId ||
+      plan.payloadDigest !== sha256Hex(canonicalJson(plan.payload))
+    )
+      throw new Error("Missing or altered authorization.");
+    const executing = this.store.recordEffect(
+      actor,
+      { ...plan, attempts: plan.attempts + 1, status: "executing" },
+      spaceId,
+    );
+    const result = await this.executeCommittedEffect(actor, executing, spaceId);
     return {
       effect: result.record,
       ...(result.threadId === undefined ? {} : { threadId: result.threadId }),
@@ -359,12 +456,15 @@ export class EffectExecutor {
     if (!input.action.environmentId || !input.action.threadId) {
       throw new Error("Cannot send undo message: Action has no associated environment or thread.");
     }
-    const payload: EffectPayload = {
-      kind: "send_message",
-      environmentId: input.action.environmentId,
-      threadId: input.action.threadId,
-      message: input.message,
-    };
+    const payload = prepareWorkerEffect(
+      {
+        kind: "send_message",
+        environmentId: input.action.environmentId,
+        threadId: input.action.threadId,
+        message: input.message,
+      },
+      this.store.getManagedThread(input.action.environmentId, input.action.threadId)?.purpose,
+    );
     const payloadDigest = sha256Hex(canonicalJson(payload));
     const effectId = newId("eff") as EffectId;
     const t3CommandId = `echo:undo:${input.action.id}:${effectId}`;
@@ -423,35 +523,27 @@ export class EffectExecutor {
     };
   }
 
-  /** Startup crash recovery: retries any EFFECT rows still in `executing` with their original `t3CommandId` (I4). */
+  // A crash between remote acceptance and a local receipt can affect any
+  // command, including a queued message. A command ID alone is not proof that
+  // the remote adapter supports replay. Saved, unsent decisions resume separately.
   async recoverInFlightEffects(): Promise<number> {
     const pending = this.store.listExecutingEffects();
-    let recovered = 0;
     for (const effect of pending) {
-      const next = this.store.recordEffect("system:recovery", {
-        ...effect,
-        attempts: effect.attempts + 1,
+      this.store.atomic(() => {
+        this.store.recordEffect("system:recovery", {
+          ...effect,
+          status: "failed",
+          attempts: effect.attempts + 1,
+          finishedAt: nowIso(),
+        });
+        this.store.database.db
+          .prepare(
+            "UPDATE worker_operation SET state='unknown' WHERE effect_id=? AND finished_at IS NULL",
+          )
+          .run(effect.id);
       });
-      const spaceId = this.resolveSpaceForEffect(next);
-      await this.executeCommittedEffect("system:recovery", next, spaceId);
-      recovered += 1;
     }
-    return recovered;
-  }
-
-  private resolveSpaceForEffect(effect: EffectRecord): SpaceId | null {
-    const recorded = this.store.getEffectSpace(effect.id);
-    if (recorded) return recorded;
-    if (effect.actionId) {
-      const action = this.store.getAction(effect.actionId);
-      return action?.spaceId ?? null;
-    }
-    if (effect.wakeId) {
-      const wake = this.store.getWake(effect.wakeId);
-      if (wake?.spaceId) return wake.spaceId;
-    }
-    // Never recover an old command using a worker’s current owner.
-    return null;
+    return pending.length;
   }
 
   private async executeCommittedEffect(
@@ -466,6 +558,7 @@ export class EffectExecutor {
     readonly action?: Action;
   }> {
     const automatic = effect.actionId === null;
+    let commandAccepted = false;
     try {
       if (effect.payload.kind === "send_message") {
         const managed = this.store.getManagedThread(
@@ -541,6 +634,18 @@ export class EffectExecutor {
       if (effect.payload.kind === "launch_thread") {
         const payload = effect.payload;
         if (!spaceId) throw new Error("A worker must belong to an active Space.");
+        if (payload.projectId.startsWith("echo_internal_"))
+          throw new Error("Workers cannot launch in a coordination workspace.");
+        if (payload.projectId.startsWith("echo_helper_")) {
+          if (
+            payload.purpose !== "helper" ||
+            payload.runtimeMode !== "approval-required" ||
+            payload.useWorktree ||
+            payload.baseBranch
+          )
+            throw new Error("An isolated helper must stay supervised in its original workspace.");
+          requireAssistanceTarget(this.store, spaceId, payload.environmentId, payload.projectId);
+        }
         const override = payload.provider !== undefined || payload.model !== undefined;
         if (override) {
           const approval = effect.actionId && this.store.getAction(effect.actionId);
@@ -557,15 +662,26 @@ export class EffectExecutor {
           }
         }
         if (payload.supervisedAssistance) {
+          const consent = effect.actionId && this.store.getAction(effect.actionId);
           if (
-            !effect.actionId ||
+            !consent ||
+            consent.spaceId !== spaceId ||
+            consent.payloadDigest !== effect.payloadDigest ||
+            consent.effect?.kind !== "launch_thread" ||
+            !consent.effect.supervisedAssistance ||
             override ||
             payload.runtimeMode !== "approval-required" ||
             payload.purpose !== "helper"
           ) {
             throw new Error("This task requires a supervised worker and explicit approval.");
           }
-          requireAssistanceTarget(this.store, spaceId, payload.environmentId, payload.projectId);
+          if (assistanceProposalExpired(consent)) {
+            throw new Error(
+              "This assistance request expired. Request fresh approval for the current machine and task.",
+            );
+          }
+          if (!payload.projectId.startsWith("echo_helper_"))
+            requireAssistanceTarget(this.store, spaceId, payload.environmentId, payload.projectId);
         }
         if (payload.checkId) {
           const check = this.store.getCheck(payload.checkId);
@@ -604,6 +720,13 @@ export class EffectExecutor {
       if (
         "projectId" in payload &&
         spaceId &&
+        !(
+          payload.kind === "launch_thread" &&
+          payload.purpose === "helper" &&
+          payload.projectId === "echo_helper_" + spaceId &&
+          this.store.getEnvironment(payload.environmentId)?.role === "master" &&
+          payload.runtimeMode === "approval-required"
+        ) &&
         !this.store.hasSpaceProject(spaceId, payload.environmentId, payload.projectId)
       ) {
         throw new Error("The target Project is no longer linked to this Space.");
@@ -637,80 +760,134 @@ export class EffectExecutor {
         effect.payload.kind === "launch_thread" && spaceId
           ? this.store.getPolicy(spaceId)?.workerModelSelection
           : undefined;
+      const ownerAtDispatch =
+        "threadId" in payload && payload.threadId
+          ? this.store.getThreadAssignment(payload.environmentId, payload.threadId)
+          : null;
+      assertReviewDispatch(this.store, effect);
       const result = await this.gateway.executeEffect(
-        effect.payload,
+        payload,
         effect.t3CommandId,
         workerModel,
+        spaceId,
       );
-      const done = this.store.recordEffect(actor, {
-        ...effect,
-        status: "done",
-        finishedAt: nowIso(),
-      });
-
-      // Bookkeeping on managed threads
-      if (effect.payload.kind === "launch_thread" && result.threadId) {
-        if (spaceId && !effect.payload.model) {
-          const blocker = this.store.findActionByDedupeKey(
-            workerModelActionKey(spaceId, effect.payload),
-          );
-          if (blocker && (blocker.status === "open" || blocker.status === "snoozed")) {
-            this.store.updateAction(
-              actor,
-              {
-                ...blocker,
-                status: "resolved",
-                resolvedBy: "external",
-                snoozedUntil: null,
-                resolution: { note: "The configured worker model is available again." },
-                resolvedAt: nowIso(),
-              },
-              "action.resolved",
-            );
-          }
+      if (payload.kind === "launch_thread" && !result.threadId)
+        throw new Error("Worker launch returned no thread.");
+      commandAccepted = true;
+      return this.store.atomic(() => {
+        // Never attach a receipt or a follow-up counter to a new owner after an A → B → A move.
+        if ("threadId" in payload && payload.threadId && ownerAtDispatch) {
+          const owner = this.store.getThreadAssignment(payload.environmentId, payload.threadId);
+          if (
+            owner?.revision !== ownerAtDispatch.revision ||
+            owner.spaceId !== ownerAtDispatch.spaceId
+          )
+            throw new Error("The worker changed hands while the command was in flight.");
         }
-        this.store.upsertManagedThread(actor, {
-          environmentId: effect.payload.environmentId,
-          threadId: result.threadId,
-          spaceId,
-          launchedByEcho: true,
-          managed: true,
-          purpose: effect.payload.purpose,
-          autoFollowUps: 0,
-          reviewRound: 0,
-        });
-        if (effect.payload.checkId) {
-          this.store.upsertThreadLink({
-            actor,
-            checkId: effect.payload.checkId,
+        // Registration, Goal links and the effect receipt commit together.
+        if (effect.payload.kind === "launch_thread" && result.threadId) {
+          if (spaceId && !effect.payload.model) {
+            const blocker = this.store.findActionByDedupeKey(
+              workerModelActionKey(spaceId, effect.payload),
+            );
+            if (blocker && (blocker.status === "open" || blocker.status === "snoozed")) {
+              this.store.updateAction(
+                actor,
+                {
+                  ...blocker,
+                  status: "resolved",
+                  resolvedBy: "external",
+                  snoozedUntil: null,
+                  resolution: { note: "The configured worker model is available again." },
+                  resolvedAt: nowIso(),
+                },
+                "action.resolved",
+              );
+            }
+          }
+          this.store.upsertManagedThread(actor, {
             environmentId: effect.payload.environmentId,
             threadId: result.threadId,
-            role: "works_for",
-            status: "linked",
-            createdBy: "echo",
+            spaceId,
+            launchedByEcho: true,
+            managed: true,
+            purpose: effect.payload.purpose,
+            autoFollowUps: 0,
+            reviewRound: 0,
           });
+          if (effect.payload.checkId) {
+            this.store.upsertThreadLink({
+              actor,
+              checkId: effect.payload.checkId,
+              environmentId: effect.payload.environmentId,
+              threadId: result.threadId,
+              role: "works_for",
+              status: "linked",
+              createdBy: "echo",
+            });
+          }
+          this.store.recordWorkerDispatch(effect, result.threadId, result.runId ?? null);
+          if (spaceId) {
+            this.onWorkerRegistered?.(
+              spaceId,
+              effect.payload.environmentId,
+              result.threadId,
+              effect,
+            );
+          }
+        } else if (effect.payload.kind === "send_message" && automatic) {
+          const managed = this.store.getManagedThread(
+            effect.payload.environmentId,
+            effect.payload.threadId,
+          );
+          if (managed) {
+            this.store.upsertManagedThread(actor, {
+              ...managed,
+              autoFollowUps: managed.autoFollowUps + 1,
+            });
+          }
         }
-        if (spaceId) {
-          this.onWorkerRegistered?.(spaceId, effect.payload.environmentId, result.threadId);
-        }
-      } else if (effect.payload.kind === "send_message" && automatic) {
-        const managed = this.store.getManagedThread(
-          effect.payload.environmentId,
-          effect.payload.threadId,
-        );
-        if (managed) {
-          this.store.upsertManagedThread(actor, {
-            ...managed,
-            autoFollowUps: managed.autoFollowUps + 1,
-          });
-        }
-      }
 
-      return {
-        record: done,
-        ...(result.threadId === undefined ? {} : { threadId: result.threadId }),
-      };
+        if (payload.kind === "send_message" && result.runId) {
+          this.store.recordWorkerDispatch(effect, payload.threadId, result.runId);
+        }
+        const acceptedAt = nowIso();
+        if (
+          payload.kind === "launch_thread" ||
+          payload.kind === "send_message" ||
+          payload.kind === "answer_request"
+        ) {
+          const threadId = payload.kind === "launch_thread" ? result.threadId! : payload.threadId;
+          const owner = this.store.getThreadAssignment(payload.environmentId, threadId);
+          this.store.database.db
+            .prepare(
+              `INSERT INTO worker_command_receipt(effect_id, environment_id, thread_id, run_id, accepted_at, assignment_revision)
+             VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(effect_id) DO NOTHING`,
+            )
+            .run(
+              effect.id,
+              payload.environmentId,
+              threadId,
+              result.runId ?? null,
+              acceptedAt,
+              owner?.revision ?? null,
+            );
+          this.store.workerCapture.reconcileCommand(effect.id);
+        }
+        const done = this.store.recordEffect(actor, {
+          ...effect,
+          status: "done",
+          finishedAt: acceptedAt,
+        });
+        return {
+          record: done,
+          ...(result.threadId === undefined ? {} : { threadId: result.threadId }),
+        };
+      });
     } catch (err) {
+      // A native receipt is authoritative. Leave the effect executing if persistence
+      // fails so recovery reuses its command ID instead of launching a second worker.
+      if (commandAccepted) throw err;
       const message = err instanceof Error ? err.message : String(err);
       const failed = this.store.recordEffect(actor, {
         ...effect,
@@ -744,9 +921,10 @@ export class EffectExecutor {
       dedupeKey: workerModelActionKey(spaceId, launch),
       kind: "failed",
       rank: 12,
-      ask: machine && machine !== launch.environmentId
-        ? `Choose a worker model for ${machine}`
-        : "Choose a worker model",
+      ask:
+        machine && machine !== launch.environmentId
+          ? `Choose a worker model for ${machine}`
+          : "Choose a worker model",
       summary: `${reason}\n\nEcho couldn’t start ${title ? `“${title}”` : "this worker"}.`,
       options: [
         { id: "configured", label: "I’ve updated the model", hint: "Ask Echo to try again." },

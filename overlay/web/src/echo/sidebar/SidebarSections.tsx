@@ -7,6 +7,7 @@ import {
 import type { ActionCollection } from "../actions/actionOrigin";
 import { useDetailSnooze, useOpenAction, useOpenActionQueue } from "../actions/useActionOrigin";
 import { useSidebarDisclosure } from "./sidebarDisclosure";
+import type { OutlineSection } from "./useSidebarOutline";
 import { useQueueAnchor } from "./useQueueAnchor";
 import { managedThreadKey } from "@echo/client-runtime/sync";
 import { ECHO_RPC_METHODS, type Action, type Goal, type SpaceId } from "@echo/contracts";
@@ -29,20 +30,22 @@ import {
   useSidebarMobile,
   useT3Projects,
 } from "../t3";
-import { ActionFields, GoalFields, SpaceFields } from "./SidebarFields";
-import type { Field, SidebarLayout } from "./layout";
+import {
+  ACTION_CARD,
+  ACTIVE_ROW,
+  IDLE_ROW,
+  ROW,
+  ActionFields,
+  GoalFields,
+  SpaceFields,
+} from "./SidebarFields";
+import type { SidebarRowLayout } from "@t3tools/client-runtime/thread-row-layout";
+import type { SidebarLayout } from "./layout";
 import { findGoalForAction, extractActionIdFromPath, type SidebarThreadShell } from "./scope";
 import { summarizeSidebar, type Progress, type SpaceSummary } from "./summary";
 
-const ACTION_CARD =
-  "rounded-lg border border-sidebar-border bg-sidebar-control-surface transition-colors hover:bg-sidebar-row-hover has-aria-[current=page]:border-transparent has-aria-[current=page]:bg-sidebar-row-selected group-data-[echo-dragging]/outline:border-transparent";
 const DRAG_SURFACE =
   "group-data-[echo-dragging]/outline:bg-sidebar! group-data-[echo-dragging]/outline:bg-linear-to-b group-data-[echo-dragging]/outline:from-sidebar-row-active group-data-[echo-dragging]/outline:to-sidebar-row-active group-data-[echo-dragging]/outline:shadow-lg";
-const ROW =
-  "block w-full min-w-0 cursor-pointer overflow-hidden rounded-md px-2.5 py-1.5 text-left text-sidebar-foreground select-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset focus-visible:outline-none";
-const ACTIVE_ROW =
-  "bg-sidebar-row-active light:ring-1 light:ring-inset light:ring-sidebar-border/70 forced-colors:outline-2 forced-colors:outline-solid forced-colors:-outline-offset-2";
-const IDLE_ROW = "bg-transparent hover:bg-sidebar-row-hover";
 const ACCESSORY =
   "absolute end-1 top-0.5 text-sidebar-muted-foreground opacity-0 group-any-hover/row:opacity-100 focus-visible:opacity-100 data-popup-open:opacity-100 any-pointer-coarse:opacity-100 sm:top-1 group-data-[echo-grouped]/outline:top-1 sm:group-data-[echo-grouped]/outline:top-1.5 group-data-[echo-grouped]/outline:end-2.5 group-data-[echo-dragging]/outline:invisible group-data-[echo-carried]/outline:invisible";
 
@@ -55,7 +58,7 @@ function Section({
   children,
   searching,
 }: {
-  readonly name: "actions" | "spaces" | "goals" | "paused";
+  readonly name: OutlineSection;
   readonly spaceId: SpaceId | null;
   readonly ids: readonly string[];
   readonly selected?: string | null | undefined;
@@ -120,12 +123,12 @@ function useSidebarNavigation() {
 
 function SpaceRow({
   summary,
-  order,
+  layout,
   menu,
   parent,
 }: {
   readonly summary: SpaceSummary;
-  readonly order: readonly Field[];
+  readonly layout: SidebarRowLayout;
   readonly menu: () => RowCommands;
   readonly parent: string | null;
 }) {
@@ -198,7 +201,7 @@ function SpaceRow({
       onClick={open}
       title={space.name}
     >
-      <SpaceFields summary={summary} order={order} grouped={parent !== null} />
+      <SpaceFields summary={summary} layout={layout} />
     </button>
   );
 }
@@ -210,7 +213,7 @@ function GoalRow({
   qualifier,
   progress,
   selected,
-  order,
+  layout,
 }: {
   readonly goal: Goal;
   readonly parent: string;
@@ -218,7 +221,7 @@ function GoalRow({
   readonly qualifier: string | null;
   readonly progress: Progress;
   readonly selected: boolean;
-  readonly order: readonly Field[];
+  readonly layout: SidebarRowLayout;
 }) {
   const { navigate, close } = useSidebarNavigation();
   return (
@@ -238,13 +241,7 @@ function GoalRow({
         });
       }}
     >
-      <GoalFields
-        order={order}
-        goal={goal}
-        progress={progress}
-        grouped={grouped}
-        qualifier={qualifier}
-      />
+      <GoalFields layout={layout} goal={goal} progress={progress} qualifier={qualifier} />
     </button>
   );
 }
@@ -254,7 +251,7 @@ function ActionRow({
   parent,
   collection,
   selected,
-  order,
+  layout,
   thread,
   spaceId,
   count,
@@ -265,7 +262,7 @@ function ActionRow({
   readonly spaceId: SpaceId | null;
   readonly count: number;
   readonly selected: boolean;
-  readonly order: readonly Field[];
+  readonly layout: SidebarRowLayout;
   readonly thread?: string | undefined;
 }) {
   const gt = useGT();
@@ -340,14 +337,13 @@ function ActionRow({
         }
       >
         <ActionFields
-          order={order}
+          layout={layout}
           action={action}
           thread={thread}
           space={space}
           scoped={spaceId !== null}
           goal={goal}
           age={shortAge(action.createdAt)}
-          grouped={parent !== null}
         />
       </SharedTooltipTrigger>
       {menuReady || menuOpen ? (
@@ -435,9 +431,8 @@ export function SidebarSections({
           state.spaces.get(goal.spaceId)?.name,
           ...(namesBySpace.get(goal.spaceId) ?? []),
         )
-      : goal.status === "active",
+      : goal.status !== "achieved",
   );
-  const paused = needle ? [] : allGoals.filter((goal) => goal.status === "paused");
   const threadKey = (action: Action) =>
     action.threadId && action.environmentId
       ? managedThreadKey(action.environmentId, action.threadId)
@@ -468,24 +463,9 @@ export function SidebarSections({
         key={goal.id}
         goal={goal}
         grouped={row.parent !== null}
-        parent={
-          row.parent ?? (!needle && goal.status === "paused" ? "section:paused" : "section:goals")
-        }
-        order={layout.goalRow}
-        qualifier={
-          needle
-            ? [
-                !spaceId && state.spaces.get(goal.spaceId)?.name,
-                goal.status === "paused"
-                  ? gt`Paused`
-                  : goal.status === "achieved"
-                    ? gt`Achieved`
-                    : null,
-              ]
-                .filter(Boolean)
-                .join(" · ")
-            : null
-        }
+        parent={row.parent ?? "section:goals"}
+        layout={layout.goalRow}
+        qualifier={needle && !spaceId ? (state.spaces.get(goal.spaceId)?.name ?? null) : null}
         progress={progress.get(goal.id) ?? { met: 0, total: 0, pending: 0 }}
         selected={selectedGoal === goal.id}
       />
@@ -512,7 +492,7 @@ export function SidebarSections({
               {(row, menu) => (
                 <SpaceRow
                   summary={bySpace.get(row.key)!}
-                  order={layout.spaceRow}
+                  layout={layout.spaceRow}
                   menu={menu}
                   parent={row.parent}
                 />
@@ -521,28 +501,17 @@ export function SidebarSections({
           );
         if (id === "goals")
           return (
-            <div key={id}>
-              <Section
-                name="goals"
-                spaceId={spaceId}
-                label={gt`Goals`}
-                ids={goals.map((goal) => goal.id)}
-                selected={selectedGoal}
-                searching={!!needle}
-              >
-                {renderGoal}
-              </Section>
-              <Section
-                name="paused"
-                spaceId={spaceId}
-                label={gt`Paused goals`}
-                ids={paused.map((goal) => goal.id)}
-                selected={selectedGoal}
-                searching={!!needle}
-              >
-                {renderGoal}
-              </Section>
-            </div>
+            <Section
+              key={id}
+              name={id}
+              spaceId={spaceId}
+              label={gt`Goals`}
+              ids={goals.map((goal) => goal.id)}
+              selected={selectedGoal}
+              searching={!!needle}
+            >
+              {renderGoal}
+            </Section>
           );
         if (id === "actions")
           return (
@@ -562,7 +531,7 @@ export function SidebarSections({
                     parent={row.parent}
                     action={action}
                     collection={queue.collection}
-                    order={layout.actionRow}
+                    layout={layout.actionRow}
                     count={pending.length}
                     spaceId={spaceId}
                     thread={threadTitles.get(threadKey(action))}

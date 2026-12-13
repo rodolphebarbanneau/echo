@@ -236,7 +236,7 @@ function readPatches(manifest: OverlayManifest) {
     }
     return { relPatch, patchText };
   });
-  const lineBudget = 1243;
+  const lineBudget = 1511;
   if (totalChangedLines > lineBudget) {
     throw new Error(`Patch budget exceeded: ${totalChangedLines} > ${lineBudget} changed lines`);
   }

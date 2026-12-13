@@ -1,5 +1,10 @@
+import {
+  resolveSidebarRowLines,
+  type SidebarRowItemId,
+  type SidebarRowLayout,
+} from "@t3tools/client-runtime/thread-row-layout";
 import type { Action, Goal } from "@echo/contracts";
-import { Fragment, type ReactNode, type ComponentProps } from "react";
+import { type ReactNode, type ComponentProps } from "react";
 import {
   AlertCircleIcon,
   BrainIcon,
@@ -12,6 +17,7 @@ import {
   LoaderCircleIcon,
   MessageSquareIcon,
   PinIcon,
+  PauseCircleIcon,
   RefreshCwIcon,
   ShieldAlertIcon,
   TargetIcon,
@@ -19,7 +25,7 @@ import {
 import { GoalMeter, formatShortDate, isPastDue, shortAge } from "../components/EchoBrand";
 import { SpaceIcon } from "../components/SpaceIcon";
 import { cn, useGT } from "../t3";
-import { cardLines, type Field } from "./layout";
+import { LINES } from "./layout";
 import type { Progress, SpaceSummary } from "./summary";
 
 const HIDE_DURING_DRAG =
@@ -27,106 +33,96 @@ const HIDE_DURING_DRAG =
 const SWAP_FOR_SNOOZE =
   "not-any-pointer-coarse:group-any-hover/row:opacity-0 not-any-pointer-coarse:group-has-[[data-sidebar-action-for]:focus-visible]/row:opacity-0 not-any-pointer-coarse:group-has-data-popup-open/row:opacity-0";
 
-/** Only Actions reserve a trailing slot. Snooze replaces the age on hover or
- * keyboard focus, while touch keeps both visible side by side. */
+export const ACTION_CARD =
+  "rounded-lg border border-sidebar-border bg-sidebar-control-surface transition-colors hover:bg-sidebar-row-hover has-aria-[current=page]:border-transparent has-aria-[current=page]:bg-sidebar-row-selected group-data-[echo-dragging]/outline:border-transparent";
+export const ROW =
+  "block w-full min-w-0 cursor-pointer overflow-hidden rounded-md px-2.5 py-1.5 text-left text-sidebar-foreground select-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset focus-visible:outline-none";
+export const ACTIVE_ROW =
+  "bg-sidebar-row-active light:ring-1 light:ring-inset light:ring-sidebar-border/70 forced-colors:outline-2 forced-colors:outline-solid forced-colors:-outline-offset-2";
+export const IDLE_ROW = "bg-transparent hover:bg-sidebar-row-hover";
+
+// Grouping changes the outer indentation and controls, never the chosen item
+// positions. Use the same line folding as the thread preview and the live rows.
 function SidebarFields({
-  order,
+  layout,
   values,
   snooze = false,
-  grouped,
   qualifier,
 }: {
-  readonly order: readonly Field[];
-  readonly values: Partial<Record<Field, ReactNode>>;
+  readonly layout: SidebarRowLayout;
+  readonly values: Partial<Record<SidebarRowItemId, ReactNode>>;
   readonly snooze?: boolean;
-  readonly grouped: boolean;
   readonly qualifier?: string | null;
 }) {
-  const visible = order.filter((id) => values[id] != null && values[id] !== false);
-  // Thread outlines put the title next to the branch, swap the time for a status
-  // icon, and collect the other visible fields into one line below it.
-  if (grouped) {
-    const meta = visible.filter(
-      (id) =>
-        id !== "icon" &&
-        id !== "name" &&
-        id !== "pending" &&
-        id !== "age" &&
-        id !== "space" &&
-        !(snooze && id === "type"),
-    );
-    return (
-      <span className="flex min-w-0 flex-col justify-center">
-        <span className="flex h-6 min-w-0 items-center gap-2.5">
-          {visible.includes("icon") && values.icon}
-          {visible.includes("space") && values.space}
-          <span className="min-w-0 flex-1 truncate text-sm font-medium">{values.name}</span>
-          {visible.includes("pending") && values.pending}
-          {snooze && (
-            <span
-              className={cn(
-                "flex min-w-6 shrink-0 justify-center any-pointer-coarse:pe-8",
-                HIDE_DURING_DRAG,
-                SWAP_FOR_SNOOZE,
-              )}
-            >
-              {visible.includes("type") && values.type}
-            </span>
-          )}
-        </span>
-        {(qualifier || meta.length > 0) && (
-          <span className="mt-0.5 flex min-h-4 min-w-0 items-center gap-1.5 overflow-x-clip text-xs text-secondary-label">
-            {qualifier && <span className="min-w-0 truncate">{qualifier}</span>}
-            {meta.map((id) => (
-              <Fragment key={id}>{values[id]}</Fragment>
-            ))}
-          </span>
-        )}
-      </span>
-    );
-  }
+  const titleLine =
+    LINES.find((line) => layout[line].some((item) => item.id === "title")) ?? "middle";
+  const lines = resolveSidebarRowLines({
+    lines: layout,
+    titleLine,
+    keepLines: layout.keepLines,
+    hasContent: (item) => Boolean(values[item.id]),
+  });
   return (
     <span className="flex min-w-0 flex-col gap-0.5 text-xs leading-4 text-sidebar-muted-foreground">
       {qualifier && <span className="truncate">{qualifier}</span>}
-      {cardLines(visible).map((line, index) => {
-        const first = snooze && index === 0;
-        const swap = first && line.at(-1) === "age";
+      {LINES.map((line) => {
+        const tokens = lines[line];
+        if (!tokens) return null;
+        const shown = tokens.filter(({ id }) => id === "spacer" || values[id]);
+        const topSlot = line === "top" && snooze;
+        const swap = topSlot && shown.at(-1)?.id === "age";
         return (
           <span
-            key={line[0]}
+            data-echo-card-line={line}
+            key={line}
             className={cn(
-              "flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-1",
-              first && "min-h-5",
-              first && (swap ? "any-pointer-coarse:pe-6" : "pe-6"),
+              "flex min-h-4 min-w-0 items-center gap-1.5 overflow-hidden",
+              (topSlot || line === titleLine) && "min-h-5",
+              topSlot && (swap ? "any-pointer-coarse:pe-6" : "pe-6"),
             )}
           >
-            {line.map((field) => {
-              const value = values[field];
-              if (field === "name") {
+            {shown.map(({ id, form, key }) => {
+              if (id === "spacer") return <span aria-hidden key={key} className="min-w-0 flex-1" />;
+              const value = values[id];
+              if (id === "title") {
                 return (
                   <span
-                    key={field}
-                    className="min-w-0 flex-1 truncate text-sm leading-5 font-medium text-sidebar-foreground"
-                  >
-                    {value}
-                  </span>
-                );
-              }
-              if (field === "age") {
-                return (
-                  <span
-                    key={field}
+                    key={key}
                     className={cn(
-                      "ms-auto min-w-5 truncate text-end text-2xs tabular-nums",
-                      HIDE_DURING_DRAG,
-                      swap && SWAP_FOR_SNOOZE,
+                      "min-w-10 basis-0 grow-[100] text-sm leading-5 font-medium text-sidebar-foreground",
+                      shown.some((token) => token.id === "spacer") && "max-w-max",
+                      form === "wrap" ? "line-clamp-2 wrap-anywhere" : "truncate",
+                      form === "wrap" && layout.keepLines.length > 0 && "min-h-10",
                     )}
                   >
                     {value}
                   </span>
                 );
               }
-              return <Fragment key={field}>{value}</Fragment>;
+              const compact = form === "compact";
+              const flexible =
+                !compact &&
+                (form === "wide" ||
+                  id === "goals" ||
+                  id === "checks" ||
+                  id === "projects" ||
+                  id === "urgency");
+              return (
+                <span
+                  key={key}
+                  className={cn(
+                    "inline-flex min-w-0 items-center overflow-hidden whitespace-nowrap",
+                    flexible && "max-w-max basis-0 grow-[100]",
+                    compact && "[&_[data-card-label]]:sr-only",
+                    (compact || id === "icon" || id === "pending") && "shrink-0",
+                    id === "age" && "min-w-5 justify-end text-2xs tabular-nums",
+                    id === "age" && HIDE_DURING_DRAG,
+                    id === "age" && swap && SWAP_FOR_SNOOZE,
+                  )}
+                >
+                  {value}
+                </span>
+              );
             })}
           </span>
         );
@@ -135,23 +131,35 @@ function SidebarFields({
   );
 }
 
-function ProgressFields({
-  counts,
-  goal,
+function CardFieldLabel({
+  icon,
+  text,
+  className,
 }: {
-  readonly counts: Progress;
-  readonly goal?: string | null;
+  readonly icon: ReactNode;
+  readonly text: string;
+  readonly className?: string;
 }) {
+  return (
+    <span title={text} className={cn("inline-flex min-w-0 items-center gap-1", className)}>
+      {icon}
+      <span data-card-label className="truncate">
+        {text}
+      </span>
+    </span>
+  );
+}
+
+function ProgressFields({ counts }: { readonly counts: Progress }) {
   const gt = useGT();
   const { met, total } = counts;
   const label = gt`${{ met }} of ${{ total }} checks met`;
   return (
     <span
-      className="inline-flex min-w-0 max-w-full items-center gap-1.5 text-2xs tabular-nums"
-      title={goal ? `${goal} · ${label}` : label}
-      aria-label={goal ? `${goal} · ${label}` : label}
+      className="inline-flex min-w-0 items-center gap-1.5 text-2xs tabular-nums"
+      title={label}
+      aria-label={label}
     >
-      {goal && <span className="min-w-0 truncate">{goal}</span>}
       <GoalMeter met={met} total={total} widthClass="w-10" />
       {met}/{total}
     </span>
@@ -217,14 +225,9 @@ function ActivitySquares({ counts }: { readonly counts: Activity }) {
     Array.from({ length: Math.min(counts[tone], 8) }, (_, n) => ({ tone, id: `${tone}-${n}` })),
   );
   return (
-    <span
-      className="ms-auto flex items-center gap-[3px]"
-      role="img"
-      aria-label={label}
-      title={label}
-    >
+    <span className="flex items-center gap-0.75" role="img" aria-label={label} title={label}>
       {tiles.slice(0, 8).map(({ tone, id }) => (
-        <span key={id} className={cn("size-2 rounded-[2px]", ACTIVITY_COLOR[tone])} />
+        <span key={id} className={cn("size-2 rounded-xs", ACTIVITY_COLOR[tone])} />
       ))}
     </span>
   );
@@ -233,38 +236,47 @@ function ActivitySquares({ counts }: { readonly counts: Activity }) {
 type Identity = ComponentProps<typeof SpaceIcon>["space"];
 
 export function SpaceFields({
-  order,
+  layout,
   summary,
-  grouped = false,
+  previewImage,
 }: {
-  readonly order: readonly Field[];
-  readonly grouped?: boolean;
+  readonly layout: SidebarRowLayout;
+  readonly previewImage?: string | undefined;
   readonly summary: Omit<SpaceSummary, "space"> & {
     readonly space: Identity & { pinned: boolean };
   };
 }) {
   const gt = useGT();
   const { space, working, latest, projects, goals, activity } = summary;
+  const goalLabel =
+    goals === 1 ? (summary.leadGoal ?? gt`1 active goal`) : gt`${{ goals }} active goals`;
   return (
     <SidebarFields
-      order={order}
-      grouped={grouped}
+      layout={layout}
       values={{
-        icon: <SpaceIcon space={space} size={16} />,
-        name: (
+        icon: previewImage ? (
+          <img
+            src={previewImage}
+            alt=""
+            draggable={false}
+            className="size-4 rounded-sm object-contain"
+          />
+        ) : (
+          <SpaceIcon space={space} size={16} />
+        ),
+        title: (
           <>
             {space.pinned && <PinIcon aria-label={gt`Pinned`} className="me-1 inline size-3" />}
             {space.name}
           </>
         ),
         pending: summary.pending > 0 && <PendingBadge count={summary.pending} />,
-        goals:
-          goals > 0 &&
-          !(goals === 1 && summary.total > 0 && order.includes("progress")) &&
-          (goals === 1 ? gt`1 active goal` : gt`${{ goals }} active goals`),
-        progress: summary.goals === 1 && summary.total > 0 && (
-          <ProgressFields counts={summary} goal={summary.leadGoal} />
+        goals: goals > 0 && (
+          <span className="truncate" title={goalLabel}>
+            {goalLabel}
+          </span>
         ),
+        progress: goals === 1 && summary.total > 0 && <ProgressFields counts={summary} />,
         working: working > 0 && (
           <span
             className="inline-flex items-center gap-1 text-2xs text-info-foreground tabular-nums"
@@ -275,9 +287,9 @@ export function SpaceFields({
           </span>
         ),
         activity: Object.values(activity).some(Boolean) && <ActivitySquares counts={activity} />,
-        projects: projects.length > 0 && (
-          <span className="min-w-0 flex-1 truncate" title={projects.join(", ")}>
-            {projects.length === 1 ? gt`1 project` : gt`${{ count: projects.length }} projects`}
+        projects: (
+          <span className="truncate" title={projects.join(", ")}>
+            <SpaceCounts projects={projects.length} goals={summary.openGoals} />
           </span>
         ),
         age: <time dateTime={latest}>{shortAge(latest)}</time>,
@@ -287,75 +299,84 @@ export function SpaceFields({
 }
 
 export function GoalFields({
-  order,
+  layout,
   goal,
   progress,
-  grouped = false,
   qualifier = null,
 }: {
-  readonly order: readonly Field[];
-  readonly grouped?: boolean;
+  readonly layout: SidebarRowLayout;
   readonly qualifier?: string | null;
   readonly goal: Pick<Goal, "title" | "closeMode" | "status" | "loopEnabled">;
   readonly progress: Progress;
 }) {
   const gt = useGT();
   const { total } = progress;
+  const type = goal.loopEnabled
+    ? gt`Loop`
+    : goal.closeMode === "standing"
+      ? gt`Standing goal`
+      : goal.closeMode === "manual"
+        ? gt`Manual goal`
+        : gt`All checks`;
+  const [Status, label] =
+    goal.status === "achieved"
+      ? ([CheckCircle2Icon, gt`Achieved`] as const)
+      : goal.status === "paused"
+        ? ([PauseCircleIcon, gt`Paused`] as const)
+        : ([CircleDashedIcon, gt`Active`] as const);
+
+  // The default layout has no separate Status field. Keep a paused goal
+  // recognizable in its original row, even in a title-only custom layout.
+  const inlineStatus = goal.status !== "active" && layout.hidden.some(({ id }) => id === "status");
+  const markTitle = inlineStatus && layout.hidden.some(({ id }) => id === "type");
   return (
     <SidebarFields
-      order={order}
-      grouped={grouped}
+      layout={layout}
       qualifier={qualifier}
       values={{
-        name: goal.title,
+        title: (
+          <>
+            {markTitle && (
+              <Status aria-label={label} className="me-1 inline size-3.5 text-sidebar-muted-foreground" />
+            )}
+            {goal.title}
+          </>
+        ),
         progress: goal.closeMode !== "standing" && total > 0 && (
           <ProgressFields counts={progress} />
         ),
         pending: progress.pending > 0 && <PendingBadge count={progress.pending} />,
-        checks: gt`Checks: ${{ total }}`,
+        checks: <span className="truncate">{gt`Checks: ${{ total }}`}</span>,
         type: (
-          <span className="inline-flex min-w-0 flex-1 items-center gap-1.5">
-            {goal.loopEnabled ? (
-              <RefreshCwIcon className="size-3 shrink-0 text-info-foreground" />
-            ) : (
-              <TargetIcon className="size-3 shrink-0" />
-            )}
-            <span className="truncate">
-              {goal.loopEnabled
-                ? gt`Loop`
-                : goal.closeMode === "standing"
-                  ? gt`Standing goal`
-                  : goal.closeMode === "manual"
-                    ? gt`Manual goal`
-                    : gt`All checks`}
-            </span>
-          </span>
+          <CardFieldLabel
+            text={inlineStatus ? `${label} · ${type}` : type}
+            icon={
+              inlineStatus ? (
+                <Status className="size-3.5 shrink-0" />
+              ) : goal.loopEnabled ? (
+                <RefreshCwIcon className="size-3 shrink-0 text-info-foreground" />
+              ) : (
+                <TargetIcon className="size-3 shrink-0" />
+              )
+            }
+          />
         ),
-        status:
-          goal.status === "achieved" ? (
-            <CheckCircle2Icon className="size-4" aria-label={gt`Achieved`} />
-          ) : goal.status === "paused" ? (
-            gt`Paused`
-          ) : (
-            <CircleDashedIcon className="size-4" aria-label={gt`Active`} />
-          ),
+        status: <CardFieldLabel icon={<Status className="size-3.5 shrink-0" />} text={label} />,
       }}
     />
   );
 }
 
 export function ActionFields({
-  order,
+  layout,
   action,
   space,
   scoped = false,
   goal,
   thread,
   age,
-  grouped = false,
 }: {
-  readonly order: readonly Field[];
-  readonly grouped?: boolean;
+  readonly layout: SidebarRowLayout;
   readonly action: Pick<Action, "ask" | "kind" | "rank">;
   readonly space: Identity | null | undefined;
   readonly scoped?: boolean;
@@ -375,58 +396,47 @@ export function ActionFields({
   const sourceGoal = !scoped && !thread && goal;
   const SourceIcon = thread ? MessageSquareIcon : sourceGoal ? TargetIcon : BrainIcon;
   const source = thread || (sourceGoal ? sourceGoal.title : gt`Orchestrator`);
+
   return (
     <SidebarFields
       snooze
-      order={order}
-      grouped={grouped}
+      layout={layout}
       values={{
         type: (
-          <span
-            className={cn("inline-flex shrink-0 items-center gap-1 text-2xs font-medium", color)}
-          >
-            <Icon className="size-3" />
-            <span className={grouped ? "sr-only" : undefined}>{kind}</span>
-          </span>
+          <CardFieldLabel
+            icon={<Icon className="size-3 shrink-0" />}
+            text={kind}
+            className={cn("text-2xs font-medium", color)}
+          />
         ),
-        name: action.ask,
+        title: action.ask,
         space: (
-          <span
-            className={
-              grouped ? "inline-flex shrink-0" : "inline-flex min-w-0 flex-1 items-center gap-1.5"
+          <CardFieldLabel
+            text={showGoal ? showGoal.title : (space?.name ?? gt`Root`)}
+            icon={
+              showGoal ? (
+                <TargetIcon className="size-3.5 shrink-0" />
+              ) : space ? (
+                <SpaceIcon space={space} size={16} />
+              ) : (
+                <FolderRootIcon className="size-3.5 shrink-0" />
+              )
             }
-          >
-            {showGoal ? (
-              <TargetIcon className="size-3.5 shrink-0" />
-            ) : space ? (
-              <SpaceIcon space={space} size={16} />
-            ) : (
-              <FolderRootIcon className="size-3.5 shrink-0" />
-            )}
-            <span className={grouped ? "sr-only" : "truncate"}>
-              {showGoal ? showGoal.title : (space?.name ?? gt`Root`)}
-            </span>
-          </span>
+          />
         ),
-        thread: (
-          <span className="inline-flex min-w-0 flex-1 items-center gap-1.5" title={source}>
-            <SourceIcon className="size-3 shrink-0" />
-            <span className="truncate">{source}</span>
-          </span>
-        ),
+        thread: <CardFieldLabel icon={<SourceIcon className="size-3 shrink-0" />} text={source} />,
         age,
         due: goal?.dueAt && (
-          <span
+          <CardFieldLabel
             className={cn(
-              "inline-flex shrink-0 items-center gap-1 text-2xs",
+              "text-2xs",
               isPastDue(goal.dueAt) ? "text-destructive-foreground" : "text-warning-foreground",
             )}
-          >
-            <FlagIcon className="size-2.5" />
-            {gt`Goal due ${{ date: formatShortDate(goal.dueAt) }}`}
-          </span>
+            icon={<FlagIcon className="size-2.5 shrink-0" />}
+            text={gt`Goal due ${{ date: formatShortDate(goal.dueAt) }}`}
+          />
         ),
-        urgency: action.rank <= 10 ? gt`Blocking` : gt`Normal`,
+        urgency: <span className="truncate">{action.rank <= 10 ? gt`Blocking` : gt`Normal`}</span>,
       }}
     />
   );

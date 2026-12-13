@@ -1,6 +1,24 @@
 import * as Fs from "node:fs";
+import { createRequire } from "node:module";
 import * as Path from "node:path";
 import * as Process from "node:process";
+
+// Keep background services, extensions, OS keyrings and external hostnames out
+// of the synthetic browser. CI also isolates the complete process tree.
+export const offlineBrowserArgs = [
+  "--disable-background-networking",
+  "--disable-component-update",
+  "--disable-sync",
+  "--disable-default-apps",
+  "--disable-extensions",
+  "--disable-domain-reliability",
+  "--no-first-run",
+  "--no-default-browser-check",
+  "--proxy-server=http://127.0.0.1:9",
+  "--password-store=basic",
+  "--use-mock-keychain",
+  "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1",
+];
 
 export function findBrowserExecutable(): string {
   const env = Process.env;
@@ -22,9 +40,12 @@ export function findBrowserExecutable(): string {
             (name) => `/usr/bin/${name}`,
           );
   const override = env.ECHO_E2E_BROWSER;
+  const { chromium } = createRequire(
+    new URL("../.build/t3code/apps/desktop/package.json", import.meta.url),
+  )("playwright-core");
   const found =
     (override && Fs.existsSync(override) ? override : null) ??
-    candidates.find((p) => Fs.existsSync(p));
+    [chromium.executablePath(), ...candidates].find((p) => Fs.existsSync(p));
   if (!found) {
     throw new Error(
       "No Chromium-based browser found. Set ECHO_E2E_BROWSER to its executable path.",

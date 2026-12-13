@@ -65,6 +65,18 @@ export class FleetEnrolment {
   private readonly store: OrchestrationStore;
   private readonly host: EchoHost;
   private readonly gateway: T3Gateway;
+  private readonly changing = new Set<EnvironmentId>();
+
+  private async changeWorker<T>(environmentId: EnvironmentId, operation: () => Promise<T>) {
+    if (this.changing.has(environmentId))
+      throw new Error("This worker connection is already changing. Try again when it finishes.");
+    this.changing.add(environmentId);
+    try {
+      return await operation();
+    } finally {
+      this.changing.delete(environmentId);
+    }
+  }
 
   constructor(store: OrchestrationStore, host: EchoHost, gateway: T3Gateway) {
     this.store = store;
@@ -129,27 +141,44 @@ export class FleetEnrolment {
     if (redeemed.environmentId === this.host.masterEnvironmentId) {
       throw new Error("Cannot add the Master environment as its own worker.");
     }
-    const secretRef = `echo.worker.token.${redeemed.environmentId}`;
-    await this.host.setSecret(secretRef, redeemed.sessionToken);
-
-    const versionWarning = checkVersionCompatibility(redeemed.t3Version);
-    const env: FleetEnvironment = {
-      environmentId: redeemed.environmentId,
-      name: customName?.trim() || redeemed.name,
-      role: "worker",
-      endpointUrl: redeemed.endpointUrl,
-      sessionSecretRef: secretRef,
-      scopes: [...redeemed.scopes],
-      status: "connected",
-      t3Version: redeemed.t3Version,
-      capabilities: [...redeemed.capabilities],
-      versionWarning,
-      lastSeenAt: nowIso(),
-    };
-    return this.store.saveEnvironment(actor, env);
+    return this.changeWorker(redeemed.environmentId, async () => {
+      const prior = this.store.getEnvironment(redeemed.environmentId);
+      // A re-pair may point at a different server. Never overwrite the secret
+      // referenced by the previous endpoint while its requests are in flight.
+      const secretRef = prior
+        ? `echo.worker.session.${newId("session")}`
+        : `echo.worker.token.${redeemed.environmentId}`;
+      await this.host.setSecret(secretRef, redeemed.sessionToken);
+      const versionWarning = checkVersionCompatibility(redeemed.t3Version);
+      const env: FleetEnvironment = {
+        environmentId: redeemed.environmentId,
+        name: customName?.trim() || redeemed.name,
+        role: "worker",
+        endpointUrl: redeemed.endpointUrl,
+        sessionSecretRef: secretRef,
+        scopes: [...redeemed.scopes],
+        status: "connected",
+        t3Version: redeemed.t3Version,
+        capabilities: [...redeemed.capabilities],
+        versionWarning,
+        lastSeenAt: nowIso(),
+      };
+      try {
+        this.store.saveEnvironment(actor, env);
+      } catch (error) {
+        await this.host.deleteSecret(secretRef);
+        throw error;
+      }
+      if (prior && prior.status !== "removed") await this.host.deleteSecret(prior.sessionSecretRef);
+      return env;
+    });
   }
 
   async removeWorker(actor: string, environmentId: EnvironmentId): Promise<boolean> {
+    return this.changeWorker(environmentId, () => this.disconnectWorker(actor, environmentId));
+  }
+
+  private async disconnectWorker(actor: string, environmentId: EnvironmentId): Promise<boolean> {
     const existing = this.store.getEnvironment(environmentId);
     if (!existing || existing.status === "removed") return false;
     if (existing.role === "master") {

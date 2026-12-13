@@ -1,0 +1,119 @@
+import * as Schema from "effect/Schema";
+import { EnvironmentId, GoalCheckId, ProjectId, RunId, SpaceId, ThreadId } from "./ids.ts";
+
+const ReportItem = Schema.Struct({
+  id: Schema.String,
+  kind: Schema.Literals(["review", "task", "decision", "blocker"]),
+  text: Schema.String,
+  origin: Schema.optionalKey(Schema.String),
+  suggestedKind: Schema.optionalKey(Schema.Literals(["task", "decision", "blocker"])),
+  dependsOn: Schema.optionalKey(Schema.Array(Schema.String)),
+  delivery: Schema.optionalKey(
+    Schema.Literals(["saved", "sending", "waiting", "completed", "stopped", "needs_attention"]),
+  ),
+  execution: Schema.optionalKey(
+    Schema.Struct({
+      environmentId: EnvironmentId,
+      threadId: ThreadId,
+      runId: RunId,
+    }),
+  ),
+  disposition: Schema.optionalKey(
+    Schema.Struct({
+      kind: Schema.String,
+      reason: Schema.String,
+      reference: Schema.optionalKey(Schema.String),
+      at: Schema.String,
+      until: Schema.optionalKey(Schema.String),
+    }),
+  ),
+});
+export const WorkerResult = Schema.Struct({
+  id: Schema.String,
+  spaceId: SpaceId,
+  environmentId: EnvironmentId,
+  threadId: ThreadId,
+  runId: RunId,
+  title: Schema.String,
+  summary: Schema.String,
+  completedAt: Schema.String,
+  handledAt: Schema.NullOr(Schema.String),
+  attempts: Schema.Int,
+  outcome: Schema.String,
+  nativeStatus: Schema.optionalKey(Schema.String),
+  coverage: Schema.optionalKey(Schema.String),
+  analysis: Schema.optionalKey(Schema.String),
+  analysisJob: Schema.optionalKey(
+    Schema.Struct({
+      attempts: Schema.Int,
+      reason: Schema.NullOr(Schema.String),
+      retryAt: Schema.NullOr(Schema.String),
+      method: Schema.Literals(["local", "isolated"]),
+      reviewedExcerpts: Schema.Int,
+      submittedExcerpts: Schema.Int,
+    }),
+  ),
+  outstanding: Schema.optionalKey(Schema.Int),
+  waiting: Schema.optionalKey(Schema.Int),
+  assignmentRevision: Schema.optionalKey(Schema.Int),
+  revision: Schema.optionalKey(Schema.Int),
+  sourceExcerpt: Schema.optionalKey(Schema.String),
+  truncated: Schema.Boolean,
+  checkIds: Schema.Array(GoalCheckId),
+  itemCount: Schema.optionalKey(Schema.Int),
+  items: Schema.Array(ReportItem),
+  changes: Schema.Array(Schema.String),
+  verification: Schema.Array(Schema.String),
+  evidence: Schema.Array(Schema.String),
+});
+export type WorkerResult = typeof WorkerResult.Type;
+export const OrchestratorWork = Schema.Struct({
+  workers: Schema.Array(
+    Schema.Struct({
+      environmentId: EnvironmentId,
+      threadId: ThreadId,
+      spaceId: SpaceId,
+      assignmentRevision: Schema.optionalKey(Schema.Int),
+      captureHealth: Schema.optionalKey(
+        Schema.Struct({
+          gaps: Schema.Int,
+          quarantined: Schema.Boolean,
+          since: Schema.String,
+        }),
+      ),
+      projectId: Schema.NullOr(ProjectId),
+      title: Schema.String,
+      status: Schema.Literals([
+        "idle",
+        "working",
+        "waiting",
+        "completed",
+        "failed",
+        "cancelled",
+        "offline",
+      ]),
+      latestRunId: Schema.NullOr(RunId),
+      startedAt: Schema.NullOr(Schema.String),
+      updatedAt: Schema.String,
+      runningSubagentCount: Schema.Int,
+      hasPendingWork: Schema.Boolean,
+      settled: Schema.Boolean,
+      managed: Schema.Boolean,
+      launchedByEcho: Schema.Boolean,
+      remoteControls: Schema.Array(Schema.Literals(["guidance", "stop", "archive"])),
+    }),
+  ),
+  results: Schema.Array(WorkerResult),
+  budget: Schema.NullOr(
+    Schema.Struct({
+      orchestratorRunsRemainingThisHour: Schema.Int,
+      orchestratorRunsRemainingToday: Schema.Int,
+      maxAutoFollowUpsWithoutProgress: Schema.Int,
+      maxToolCallsPerRun: Schema.Int,
+    }),
+  ),
+  pendingOperations: Schema.Int,
+  pendingReports: Schema.Int,
+  pendingReviews: Schema.Int,
+});
+export type OrchestratorWork = typeof OrchestratorWork.Type;

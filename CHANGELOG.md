@@ -2,7 +2,24 @@
 
 All notable changes to Echo are documented in this file.
 
-## Unreleased
+## [0.1.0-alpha.8] - 2026-12-13
+
+**Upgrading from Alpha 7** — Back up the Master and update it first. On startup, the Master upgrades SQLite from schema 13 to 17. Keep the backup and check pending deliveries before any rollback. See the [upgrade guide](docs/space-upgrade.md).
+
+### Worker reports and recovery
+
+- Inspect a worker’s report, its original run, pending decisions and follow-up status. Echo keeps incomplete results visible and groups stalled coordination by Space.
+- Answers are saved before dispatch. If delivery cannot be confirmed, Echo offers a status check and avoids repeating the command.
+- Echo-capable workers can submit a structured report. Older servers can still return a message. The Master checks both for outstanding work.
+- Review findings and Goal checks stay tied to the original run. Root tracks each Space’s response until it is acknowledged.
+- Optional [model analysis](docs/worker-extraction-eval.md) is off by default. It requires a dedicated account, explicit Space selection and request limits.
+
+### Sidebar and Orchestrator
+
+- Customize Spaces, Actions, Goals and Threads with the same sidebar editor. Arrange sections separately at Root and inside a Space. Existing layouts migrate automatically.
+- Inspect workers, recent activity and Orchestrator details in standard and Orbit views. Open a private side chat and choose which replies to share.
+- Paused Goals stay in the Goals group and show their status on the card.
+- Approvals stay bound to the displayed request. A Goal proposal only activates the checks you reviewed. Coordinator and clarification sessions receive separate scoped tools.
 
 ## [0.1.0-alpha.7] - 2026-12-13
 

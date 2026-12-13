@@ -1,5 +1,6 @@
+import type { WorkerTarget } from "../orchestrator/workerNavigation";
 import { useSidebarScopeStore } from "./sidebarScopeStore";
-import type { ActionId, EnvironmentId, SpaceId } from "@echo/contracts";
+import type { ActionId, EnvironmentId, SpaceId, ThreadId } from "@echo/contracts";
 import { useSyncExternalStore } from "react";
 import { create } from "zustand";
 
@@ -17,6 +18,10 @@ export const ORCHESTRATOR_PANEL_OPEN_STORAGE_KEY = "echo_orchestrator_panel_open
 export type ActionsSurfaceFilter = "all" | "open" | "snoozed" | "by_you" | "by_echo" | "dismissed";
 
 export type OrchestratorRightSurface =
+  | { readonly id: "workers"; readonly kind: "workers" }
+  | { readonly id: "activity"; readonly kind: "activity" }
+  | { readonly id: "side-chat"; readonly kind: "side-chat" }
+  | { readonly id: `worker:${string}`; readonly kind: "worker"; readonly threadRef: WorkerTarget }
   | { readonly id: "actions"; readonly kind: "actions" }
   | { readonly id: "goals"; readonly kind: "goals" }
   | { readonly id: "history"; readonly kind: "history" }
@@ -28,6 +33,7 @@ export interface OrchestratorScopePanelState {
   readonly surfaces: ReadonlyArray<OrchestratorRightSurface>;
   readonly activeSurfaceId: string | null;
   readonly actionsFilter: ActionsSurfaceFilter;
+  readonly sideChatId?: ThreadId;
 }
 
 export const DEFAULT_SCOPE_PANEL_STATE: OrchestratorScopePanelState = {
@@ -220,6 +226,7 @@ export interface OrchestratorPanelState {
   readonly openScopeActionDetail: (scopeKey: string, actionId: ActionId) => void;
   readonly closeScopeSurface: (scopeKey: string, surfaceId: string) => void;
   readonly setScopeMaximized: (scopeKey: string, maximized: boolean) => void;
+  readonly pickSideChat: (scopeKey: string, id: ThreadId) => void;
   readonly setScopeActionsFilter: (scopeKey: string, filter: ActionsSurfaceFilter) => void;
 }
 
@@ -424,6 +431,13 @@ export const useOrchestratorPanelStore = create<OrchestratorPanelState>((set) =>
       };
     });
   },
+  pickSideChat: (scopeKey, sideChatId) =>
+    set((s) => ({
+      panelsByScope: {
+        ...s.panelsByScope,
+        [scopeKey]: { ...getScopePanel(s.panelsByScope, scopeKey), sideChatId },
+      },
+    })),
   setScopeActionsFilter: (scopeKey, filter) => {
     set((s) => {
       const current = getScopePanel(s.panelsByScope, scopeKey);

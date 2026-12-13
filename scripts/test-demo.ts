@@ -1,7 +1,10 @@
 /** Validate the same seeded workspace users get from npm run demo, with a disposable profile. */
 import assert from "node:assert/strict";
-import { execFileSync, spawn } from "node:child_process";
-import { once } from "node:events";
+import { execFileSync } from "node:child_process";
+import { seedAndPairDemo } from "./demo.ts";
+import { launchFixture } from "./fixture-provider.ts";
+import { verifyFixtureTurns } from "./fixture-turns.ts";
+import { offlineEnvironment } from "./offline-environment.ts";
 import * as Fs from "node:fs";
 import { createRequire } from "node:module";
 import * as Os from "node:os";
@@ -13,7 +16,7 @@ import type {
   Page,
   Locator,
 } from "../.build/t3code/apps/desktop/node_modules/playwright-core/index.d.ts";
-import { findBrowserExecutable } from "./test-browser.ts";
+import { findBrowserExecutable, offlineBrowserArgs } from "./test-browser.ts";
 import { getFreePort } from "./server-process.ts";
 
 const { chromium } = createRequire(
@@ -23,56 +26,9 @@ const port = await getFreePort();
 const home = Fs.mkdtempSync(Path.join(Os.tmpdir(), "echo-demo-check-"));
 const artifacts = Path.resolve(process.env.ECHO_E2E_SHOTS_DIR || ".build/demo-check");
 Fs.mkdirSync(artifacts, { recursive: true });
-function launchDemo() {
-  return spawn(process.execPath, ["scripts/demo.ts", "--no-browser", "--port", String(port)], {
-    windowsHide: true,
-    env: {
-      ...process.env,
-      HOME: home,
-      USERPROFILE: home,
-      APPDATA: Path.join(home, "config"),
-      LOCALAPPDATA: Path.join(home, "local"),
-      XDG_CONFIG_HOME: Path.join(home, "config"),
-      XDG_DATA_HOME: Path.join(home, "data"),
-      XDG_CACHE_HOME: Path.join(home, "cache"),
-      ECHO_DEMO_HOST: "127.0.0.1",
-      GIT_AUTHOR_NAME: "Echo demo test",
-      GIT_COMMITTER_NAME: "Echo demo test",
-      GIT_AUTHOR_EMAIL: "demo@example.invalid",
-      GIT_COMMITTER_EMAIL: "demo@example.invalid",
-      ECHO_DEMO_DATA_DIR: Path.join(home, ".echo", "demo"),
-      CODEX_HOME: Path.join(home, ".codex"),
-      CLAUDE_CONFIG_DIR: Path.join(home, ".claude"),
-      T3CODE_TELEMETRY_ENABLED: "false",
-    },
-    stdio: ["ignore", "pipe", "pipe"],
-  });
-}
+const launchDemo = () => launchFixture(home, port);
 let server = launchDemo();
-async function stopServer() {
-  if (server.pid && server.exitCode === null) {
-    const exited = once(server, "exit");
-    let stopError: unknown;
-    try {
-      if (process.platform === "win32") {
-        execFileSync("taskkill.exe", ["/PID", String(server.pid), "/T", "/F"], {
-          windowsHide: true,
-          stdio: "ignore",
-        });
-      } else {
-        server.kill("SIGTERM");
-      }
-    } catch (error) {
-      // The process may have exited between the liveness check and taskkill.
-      stopError = error;
-    }
-    await Promise.race([exited, delay(5000, undefined, { ref: false })]);
-    if (server.exitCode === null && server.signalCode === null) {
-      throw stopError ?? new Error("Demo server did not stop");
-    }
-  }
-}
-let logs = "";
+const stopServer = () => server.finish();
 let browser: Browser | undefined;
 let page: Page | undefined;
 const errors: string[] = [];
@@ -381,6 +337,21 @@ async function verifyMinimizedComposer(page: Page) {
   }), "The compact pill should have a round microphone matching the send button");
 }
 
+// The evidence border must fade out before the rounded reply meets the
+// controls. Measure the actual corner, including wrapped or expanded controls.
+async function verifyActionReplyCorners(page: Page) {
+  await page.waitForFunction(() => {
+    const viewport = document.querySelector('[data-action-scroll] > [data-slot="scroll-area-viewport"]');
+    const reply = document.querySelector("[data-action-footer] [data-action-reply]");
+    if (!viewport || !reply) return false;
+    const mask = getComputedStyle(viewport).maskImage;
+    const stop = Number(mask.match(/([\d.]+)px/)?.[1]);
+    const radius = parseFloat(getComputedStyle(reply).borderBottomLeftRadius);
+    const gap = viewport.getBoundingClientRect().bottom - reply.getBoundingClientRect().bottom;
+    return mask.includes("linear-gradient") && Math.abs(stop - (gap + radius)) <= 1;
+  }, undefined, { timeout: 5000 });
+}
+
 async function verifyActionComposerScroll(page: Page) {
   const selector = '[data-action-scroll] [data-slot="scroll-area-viewport"]';
   const viewport = page.locator(selector).first();
@@ -412,7 +383,14 @@ async function verifyActionComposerScroll(page: Page) {
   const end = await page.locator("[data-action-side-chat]").boundingBox();
   const footer = await page.locator("[data-action-footer]").boundingBox();
   assert(end && footer && end.y + end.height <= footer.y + 1, "The composer covers the final Action controls");
+  await verifyActionReplyCorners(page);
   await shot("10-action-composer-end");
+  const rule = page.locator("[data-action-footer]").getByRole("checkbox", { name: /Do this yourself next time/ });
+  await rule.click();
+  await page.locator("[data-action-controls]").getByRole("textbox").waitFor();
+  await verifyActionReplyCorners(page);
+  await rule.click();
+  await verifyActionReplyCorners(page);
 
   // Growing the composer should follow the end. A scrollable draft then owns
   // wheel input until it runs out of room in the direction of travel.
@@ -713,6 +691,39 @@ async function verifyOrchestratorOffline(page: Page, base: string) {
   console.log("Verified a single stale-data warning in standard and Orbit conversations and reconnect.");
 }
 
+async function verifyOrchestratorHeader(header: Locator) {
+  const status = header.getByRole("button", { name: /waiting on you/ });
+  await status.waitFor();
+  assert(await status.evaluate((node) => {
+    const rect = node.getBoundingClientRect();
+    const next = node.nextElementSibling;
+    const end = next ? next.getBoundingClientRect().left : node.parentElement!.getBoundingClientRect().right;
+    return rect.width > 0 && end - rect.right >= 0 && end - rect.right < 40;
+  }), "Status should sit at the trailing edge of the conversation, beside the controls");
+}
+
+async function verifyOrchestratorDetails(page: Page, header: Locator, screenshot?: string) {
+  const toggle = header.getByRole("button", { name: "Toggle thread details panel" });
+  await toggle.click();
+  const card = page.locator('[data-thread-details-panel="popover"] [data-thread-details-card]');
+  await card.getByText("Choose what to show", { exact: true }).waitFor();
+  const bounds = await header.boundingBox();
+  assert(bounds);
+  assert(await card.evaluate((element, header) => {
+    const box = element.getBoundingClientRect();
+    const inset = header.x + header.width - box.right;
+    return box.width > 220 && box.left >= header.x && inset >= 0 && inset < 32 &&
+      box.height > 100 && box.top >= header.y + header.height - 1 && box.bottom <= innerHeight + 1;
+  }, bounds), "Details must align inside the conversation and leave docked surfaces uncovered");
+  if (screenshot) await shot(screenshot);
+  await page.keyboard.press("Escape");
+  await card.waitFor({ state: "hidden" });
+  await page.keyboard.press("ControlOrMeta+Shift+b");
+  await card.waitFor();
+  await toggle.click();
+  await card.waitFor({ state: "hidden" });
+}
+
 /** Orbit should dock surfaces beside the live conversation and retain a sheet on phones. */
 async function verifyOrbitOrchestratorPanel(page: Page) {
   const desktop = page.viewportSize()!;
@@ -730,11 +741,15 @@ async function verifyOrbitOrchestratorPanel(page: Page) {
     }
   };
   await verifyTools(header);
+  await verifyOrchestratorHeader(header);
+  await verifyOrchestratorDetails(page, header, "02-orbit-details");
   const corner = "[data-echo-corner-menu]";
   const closedCorner = await header.locator(corner).boundingBox();
   await header.locator(toggle).click();
   await divider.waitFor();
   await verifyTools(bar);
+  await verifyOrchestratorHeader(header);
+  await verifyOrchestratorDetails(page, header, "02-orbit-details-docked");
   assert.equal((await bar.locator(corner).boundingBox())!.x, closedCorner!.x, "Window controls moved");
   const assertNeutralDivider = async () => {
     await page.waitForFunction(() => {
@@ -975,6 +990,12 @@ async function verifyOrchestratorSwitcher(page: Page) {
   await page.keyboard.insertText(rootDraft);
   await editor.filter({ hasText: rootDraft }).waitFor();
   await openActions(root.pending);
+  const bar = panel.locator("[data-right-panel-tabbar]");
+  await bar.getByRole("button", { name: "Add panel surface" }).click();
+  await page.getByRole("menuitem", { name: /^Side chat/ }).click();
+  await panel.getByRole("button", { name: "Start side chat" }).waitFor();
+  await verifyOrchestratorDetails(page, view.locator("header:has([data-orchestrator-details])"), "03-root-side-chat-details");
+  await bar.getByRole("tab", { name: /^Actions/ }).click();
   await filter.fill("Publish @loftline");
   await switcher.click();
   await option("Root").locator("svg.lucide-check").waitFor();
@@ -2547,6 +2568,34 @@ async function verifySidebarGrouping(page: Page, base: string) {
   await goals.first().press("Alt+ArrowDown");
   assert.deepEqual(await identities("goal"), goalOrder);
   await reset(goals.first());
+
+  // A pause is a status change, including in manually arranged groups.
+  const review = goals.filter({ hasText: "Viewer review" });
+  await review.click({ button: "right" });
+  await page.getByText("Add to group…", { exact: true }).last().click();
+  await createGroup("Reviews");
+  const reviews = groups.filter({ hasText: "Reviews" });
+  await reviews.waitFor();
+  const parent = await reviews.getAttribute("data-sidebar-row");
+  const groupedGoalOrder = await identities("goal");
+  await review.click();
+  await page.getByRole("button", { name: "Pause goal", exact: true }).click();
+  await review.getByText("Paused · Loop", { exact: true }).waitFor();
+  await page.getByText("Loop is paused", { exact: true }).waitFor();
+  assert.equal(await sidebar.locator('[data-sidebar-section="paused"]').count(), 0);
+  assert.equal(await sidebar.locator('[data-sidebar-row="section:goals"] > span:last-of-type').innerText(), "2");
+  assert.match(await sidebar.locator("[data-space-switcher]").innerText(), /2 goals/);
+  await review.locator('[aria-label="Pending actions: 1"]').waitFor();
+  await review.getByText("1/3", { exact: true }).waitFor();
+  assert.equal(await review.getAttribute("data-sidebar-parent"), parent);
+  assert.deepEqual(await identities("goal"), groupedGoalOrder);
+  await shot("01-paused-goal");
+  await page.getByRole("button", { name: "Resume goal", exact: true }).click();
+  await review.getByText("Loop", { exact: true }).waitFor();
+  await page.getByText("Loop is active", { exact: true }).waitFor();
+  assert.equal(await review.getAttribute("data-sidebar-parent"), parent);
+  assert.deepEqual(await identities("goal"), groupedGoalOrder);
+  await reset(review);
   await page.goto(base + "/echo");
   await actions.nth(2).waitFor();
   console.log("Verified sidebar drags, triage order, nested Orbit groups, rename persistence, collapse, keyboard Goal moves and reset.");
@@ -2699,29 +2748,21 @@ async function verifySidebarControls(page: Page, group: "spaces" | "goals") {
   await item.waitFor({ state: "hidden" });
 }
 
+let fixtureCookie = "";
 async function waitForPairingLink() {
-  logs = "";
-  for (const stream of [server.stdout, server.stderr]) {
-    stream.on("data", (chunk: Buffer) => {
-      logs = (logs + chunk.toString()).slice(-12_000);
-    });
-  }
-  const deadline = Date.now() + 150_000;
-  while (
-    !logs.includes("Press Ctrl+C to stop the demo server.") &&
-    server.exitCode === null &&
-    Date.now() < deadline
-  ) {
-    await delay(150);
-  }
-  const link = logs.match(/http:\/\/127\.0\.0\.1:\d+\/pair#token=[\w.-]+/)?.[0];
-  assert(link, "Demo did not start. " + logs.replace(/token=[\w.-]+/g, "token=[redacted]"));
-  return link;
+  const { browserLaunchUrl, sessionCookie } = await seedAndPairDemo(server, home, port);
+  fixtureCookie = sessionCookie;
+  return browserLaunchUrl;
 }
 try {
   const link = await waitForPairingLink();
-  browser = await chromium.launch({ executablePath: findBrowserExecutable(), headless: true });
+  browser = await chromium.launch({
+    executablePath: findBrowserExecutable(), headless: true,
+    env: offlineEnvironment(Path.join(home, "browser")), args: offlineBrowserArgs,
+  });
   page = await browser!.newPage({ viewport: { width: 1440, height: 900 }, colorScheme: "dark" });
+  page.context().on("request", (request) => server.browserRequest(request.url()));
+  page.on("websocket", (socket) => server.browserRequest(socket.url()));
   page.setDefaultTimeout(18_000);
   page.on("pageerror", (e) => errors.push(e.message));
   await page.goto(link);
@@ -2964,8 +3005,8 @@ try {
     projectDetail,
     "Selected Space settings should match native Project controls and spacing",
   );
-  // This demo has one Master and no configured providers. Entering setup from
-  // the Orchestrator must override the stale settings target on purpose.
+  // The offline demo has a single ready provider on the Master. Only an
+  // unconfigured provider should offer setup instead of that model.
   await go(scopedUrl.pathname + scopedUrl.search);
   const orchestratorModel = settings.locator('[data-slot="settings-row"]').filter({
     has: page.getByRole("heading", { name: "Orchestrator model", exact: true }),
@@ -2973,18 +3014,22 @@ try {
   const configure = orchestratorModel.getByRole("button", { name: "Configure providers" });
   const modelPicker = orchestratorModel.getByRole("button", { name: "Orchestrator model" });
   await configure.or(modelPicker).waitFor();
-  if (await configure.isVisible()) {
+  const needsSetup = await configure.isVisible();
+  if (needsSetup) {
     await configure.click();
+    await page.waitForURL((url) => url.pathname === "/settings/providers");
+    assert.equal(
+      new URL(page.url()).searchParams.get("machine"),
+      projectUrl.searchParams.get("machine"),
+      "Orchestrator provider setup should select the demo Master",
+    );
   } else {
+    assert.match(await modelPicker.innerText(), /Offline fixture|echo-offline/i);
     await modelPicker.click();
-    await page.getByRole("button", { name: /^(Open provider setup|Set up )/ }).first().click();
+    await page.locator('[data-model-picker-provider="codex"]').waitFor();
+    assert.equal(await page.getByRole("button", { name: /^(Open provider setup|Set up )/ }).count(), 0);
+    await page.keyboard.press("Escape");
   }
-  await page.waitForURL((url) => url.pathname === "/settings/providers");
-  assert.equal(
-    new URL(page.url()).searchParams.get("machine"),
-    projectUrl.searchParams.get("machine"),
-    "Orchestrator provider setup should select the demo Master",
-  );
   await go(settingsPath);
   await linked.waitFor();
   await verifyWorkerAutomation(page);
@@ -3071,7 +3116,7 @@ try {
       }),
       "Space settings overlaps the thread path or panel controls at " + width + "px",
     );
-    const provider = page.locator("[data-chat-composer-footer-controls] [data-chat-provider-unavailable]");
+    const provider = page.locator("[data-chat-composer-footer-controls] :is([data-chat-provider-model-picker], [data-chat-provider-unavailable])");
     await provider.waitFor();
     assert(
       await provider.evaluate((button) => {
@@ -3082,7 +3127,7 @@ try {
           button.scrollWidth <= button.clientWidth + 1 && button.scrollHeight <= button.clientHeight + 1
         );
       }),
-      "Provider setup overlaps the attachment or send controls at " + width + "px",
+      "Provider control overlaps the attachment or send controls at " + width + "px",
     );
   }
   await page.setViewportSize({ width: 1440, height: 900 });
@@ -3109,6 +3154,7 @@ try {
   await page.locator("article").getByRole("group", { name: /^Action [0-9]+ of/ }).waitFor();
   const optionsToggle = page.getByRole("button", { name: /Show 3 options/ });
   await optionsToggle.waitFor();
+  await verifyActionReplyCorners(page);
   await shot("10-compact-pager");
   const questionBox = await page.locator("article h1").boundingBox();
   const trayBox = await optionsToggle.boundingBox();
@@ -3240,6 +3286,7 @@ try {
   await page.keyboard.press("r");
   await focusedReply.waitFor();
   await page.keyboard.type("15% traffic");
+  await verifyActionReplyCorners(page);
   await shot("12-standard-answer");
   await page.keyboard.press("Enter");
   const decline = questions.getByRole("radio", { name: /Decline/ });
@@ -3325,7 +3372,7 @@ try {
   // Exercise the real clone registration without depending on a forge or credentials.
   const source = Path.join(home, "origin.git");
   const destination = Path.join(home, "EchoClone");
-  execFileSync("git", ["init", "--bare", "--quiet", source], { windowsHide: true });
+  execFileSync("git", ["init", "--bare", "--quiet", source], { windowsHide: true, env: offlineEnvironment(home) });
   await palette.getByText("Git URL", { exact: true }).click();
   const url = palette.getByPlaceholder("Enter Git clone URL");
   await url.fill(pathToFileURL(source).href);
@@ -3371,6 +3418,7 @@ try {
   await verifyBlankSpaceBoard(page, base);
   await verifyOrchestratorOffline(page, base);
   assert.deepEqual(errors, [], "Renderer errors");
+  await verifyFixtureTurns(server, base, fixtureCookie);
 } catch (error) {
   if (page) {
     await shot("failure").catch(() => undefined);
@@ -3379,6 +3427,9 @@ try {
   throw error;
 } finally {
   await browser?.close().catch(() => undefined);
-  await stopServer();
-  await Fs.promises.rm(home, { recursive: true, force: true, maxRetries: 8, retryDelay: 250 });
+  try {
+    await stopServer();
+  } finally {
+    await Fs.promises.rm(home, { recursive: true, force: true, maxRetries: 8, retryDelay: 250 });
+  }
 }

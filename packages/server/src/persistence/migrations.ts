@@ -1,3 +1,6 @@
+import { workerRecoveryMigration } from "./workerRecoveryMigration.ts";
+import { workerCaptureMigration } from "./workerCaptureMigration.ts";
+import { workerDeliveryMigration } from "./workerDeliveryMigration.ts";
 import { rootScopeMigration } from "./rootScopeMigration.ts";
 import { commandVerificationMigration } from "./commandVerificationMigration.ts";
 import { workerModelMigration } from "./workerModelMigration.ts";
@@ -477,6 +480,55 @@ export const ECHO_MIGRATIONS: ReadonlyArray<EchoMigration> = [
     sql: `ALTER TABLE board_widget ADD COLUMN layout_json TEXT;`,
   },
   workerActionTitleMigration,
+  {
+    version: 14,
+    name: "014_worker_inbox",
+    sql: `
+      CREATE TABLE worker_result (
+        id TEXT PRIMARY KEY REFERENCES fleet_event(id) ON DELETE CASCADE,
+        space_id TEXT NOT NULL REFERENCES space(id) ON DELETE CASCADE,
+        environment_id TEXT NOT NULL, thread_id TEXT NOT NULL, run_id TEXT NOT NULL,
+        assignment_revision INTEGER NOT NULL, received_at TEXT NOT NULL,
+        report_json TEXT NOT NULL, items_json TEXT NOT NULL,
+        wake_id TEXT, attempts INTEGER NOT NULL DEFAULT 0, handled_at TEXT,
+        UNIQUE(environment_id,thread_id,run_id)
+      );
+      CREATE INDEX worker_result_pending ON worker_result(space_id,received_at) WHERE handled_at IS NULL;
+      CREATE INDEX worker_result_history ON worker_result(space_id,received_at DESC);
+      CREATE TABLE root_route (
+        id TEXT PRIMARY KEY, space_id TEXT NOT NULL REFERENCES space(id) ON DELETE CASCADE,
+        message TEXT NOT NULL, created_at TEXT NOT NULL, wake_id TEXT, attempts INTEGER NOT NULL DEFAULT 0,
+        outcome TEXT, completed_at TEXT, return_wake_id TEXT, returned_at TEXT
+      );
+      CREATE INDEX root_route_pending ON root_route(space_id) WHERE returned_at IS NULL;
+      CREATE TABLE goal_consent (
+        goal_id TEXT PRIMARY KEY REFERENCES goal(id) ON DELETE CASCADE, checks_json TEXT NOT NULL
+      );
+      CREATE TABLE worker_operation (
+        id TEXT PRIMARY KEY, space_id TEXT NOT NULL REFERENCES space(id) ON DELETE CASCADE,
+        tool TEXT NOT NULL, wake_id TEXT, created_at TEXT NOT NULL, effect_id TEXT,
+        state TEXT NOT NULL, response_json TEXT, finished_at TEXT
+      );
+      CREATE INDEX worker_operation_pending ON worker_operation(state) WHERE finished_at IS NULL;
+      -- Alpha 7 marked only events attached to a wake as processed. Do not replay old
+      -- requests or cancelled runs. Native reconciliation refreshes the current requests.
+      UPDATE fleet_event SET processed_at = observed_at WHERE processed_at IS NULL;
+      -- Revisit the most recent managed result in the upgrade window. Never reuse
+      -- a previous owner's result or send it to the new Space.
+      UPDATE fleet_event SET processed_at = NULL WHERE id IN (
+        SELECT f.id FROM fleet_event f JOIN managed_thread m USING(environment_id,thread_id)
+          JOIN thread_assignment a USING(environment_id,thread_id)
+        WHERE m.managed=1 AND m.space_id=a.space_id AND a.source!='move'
+          AND f.type='run_settled' AND json_extract(f.payload_json,'$.status') IN ('completed','failed')
+          AND julianday(f.observed_at)>=julianday('now','-7 days')
+          AND f.rowid=(SELECT max(e.rowid) FROM fleet_event e WHERE e.type='run_settled'
+            AND e.environment_id=f.environment_id AND e.thread_id=f.thread_id)
+      );
+    `,
+  },
+  workerCaptureMigration,
+  workerDeliveryMigration,
+  workerRecoveryMigration,
 ];
 
 export const LATEST_SCHEMA_VERSION = ECHO_MIGRATIONS[ECHO_MIGRATIONS.length - 1]!.version;

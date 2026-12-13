@@ -1,6 +1,6 @@
 // oxlint-disable effecttsgo/node-builtin-import -- Record IDs and approval digests are computed in synchronous SQLite transactions.
 import { epochMillis, isoAt, nowIso } from "../time.ts";
-import * as Crypto from "node:crypto";
+import * as NodeCrypto from "node:crypto";
 import {
   BOARD_LAYOUT_COLUMNS,
   BOARD_LAYOUT_MAX_ROW,
@@ -62,6 +62,7 @@ import {
   type SpaceProject,
   type SpacePolicy,
   type SpacePolicyPatch,
+  type RunId,
   type ThreadAssignment,
   type ThreadId,
   type ThreadLink,
@@ -79,9 +80,10 @@ import {
 import type { GatewayNativeReferences, NativeThreadIdentity } from "../fleet/T3Gateway.ts";
 import type { ChangeFeed } from "../api/ChangeFeed.ts";
 import type { OrchestrationDatabase } from "./OrchestrationDatabase.ts";
+import { WorkerCapture } from "./WorkerCapture.ts";
 
 export function newId(prefix: string): string {
-  return `${prefix}_${Crypto.randomUUID()}`;
+  return `${prefix}_${NodeCrypto.randomUUID()}`;
 }
 
 export function canonicalJson(value: unknown): string {
@@ -98,7 +100,7 @@ export function canonicalJson(value: unknown): string {
 }
 
 export function sha256Hex(input: string): string {
-  return Crypto.createHash("sha256").update(input).digest("hex");
+  return NodeCrypto.createHash("sha256").update(input).digest("hex");
 }
 
 export function widgetConfigDigest(config: BoardWidget["config"]): string {
@@ -298,6 +300,7 @@ type CheckPatch = Partial<
 export class OrchestrationStore {
   readonly database: OrchestrationDatabase;
   readonly feed: ChangeFeed;
+  readonly workerCapture = new WorkerCapture(this);
   private mutationSavesSincePrune = 0;
 
   constructor(database: OrchestrationDatabase, feed: ChangeFeed) {
@@ -316,6 +319,23 @@ export class OrchestrationStore {
     return this.database.db;
   }
 
+  private batchChanges: Array<{ revision: number; changes: EchoDeltaEntity[] }> | null = null;
+
+  /** Publish all deltas only after the outer SQLite transaction has committed. */
+  atomic<T>(write: () => T): T {
+    if (this.batchChanges) return write();
+    const batch: NonNullable<OrchestrationStore["batchChanges"]> = [];
+    this.batchChanges = batch;
+    let result: T;
+    try {
+      result = this.database.transaction(write);
+    } finally {
+      this.batchChanges = null;
+    }
+    for (const { revision, changes } of batch) this.feed.publish(revision, changes);
+    return result;
+  }
+
   /** Runs a write transaction, records an ACTIVITY row, bumps revision, and publishes deltas. */
   commit<T>(
     actor: string,
@@ -327,7 +347,7 @@ export class OrchestrationStore {
   ): T {
     const changes: Array<EchoDeltaEntity> = [];
     let revision = 0;
-    const result = this.database.transaction(() => {
+    const write = () => {
       const value = fn((delta) => {
         changes.push(delta);
       });
@@ -357,8 +377,10 @@ export class OrchestrationStore {
       changes.push({ kind: "activity", value: activity });
       revision = this.database.bumpRevision();
       return value;
-    });
-    this.feed.publish(revision, changes);
+    };
+    const result = this.batchChanges ? write() : this.database.transaction(write);
+    if (this.batchChanges) this.batchChanges.push({ revision, changes });
+    else this.feed.publish(revision, changes);
     return result;
   }
 
@@ -942,6 +964,7 @@ export class OrchestrationStore {
     input: Pick<ThreadAssignment, "environmentId" | "threadId" | "spaceId"> & {
       readonly mode: "move" | "bind";
       readonly expectedRevision?: number;
+      readonly boundaryRunId?: RunId | null;
     },
   ): ThreadAssignment {
     const { environmentId, threadId, spaceId, mode } = input;
@@ -989,7 +1012,21 @@ export class OrchestrationStore {
             .run(environmentId, threadId);
           if (removed.changes) emit({ kind: "managed_thread_deleted", environmentId, threadId });
         }
-        return this.writeAssignment({ environmentId, threadId, spaceId, source: mode }, emit);
+        const owner = this.writeAssignment(
+          { environmentId, threadId, spaceId, source: mode },
+          emit,
+        );
+        if (mode === "move" && changing) {
+          if (input.boundaryRunId !== undefined)
+            this.workerCapture.register(owner, false, undefined, input.boundaryRunId);
+          for (const row of this.db
+            .prepare(`SELECT dedupe_key FROM action
+            WHERE environment_id=? AND thread_id=? AND status IN ('open','snoozed')
+              AND source IN ('engine','t3_request','t3_workflow')`)
+            .all(environmentId, threadId))
+            this.expireActionInTx(String(row.dedupe_key), emit);
+        }
+        return owner;
       },
     );
   }
@@ -1686,12 +1723,33 @@ export class OrchestrationStore {
       const existing = this.mapAction(existingRow);
       // A repeated native observation cannot re-home a pending request, change its
       // payload or reissue a worker decision after reassignment.
-      if (actor === "system:action_factory" && input.status === "open") return existing;
+      // A worker can classify an existing prompt as private after an earlier
+      // projection. Allow only the downgrade to a read-only native step.
+      const restrict =
+        (input.source === "t3_request" || input.source === "t3_workflow") &&
+        input.source === existing.source &&
+        input.sourceRef === existing.sourceRef &&
+        input.environmentId === existing.environmentId &&
+        input.threadId === existing.threadId &&
+        input.effect === null &&
+        input.options.length === 0 &&
+        input.evidence.length === 0 &&
+        input.steps.length === 1 &&
+        (input.steps[0]?.kind === "native" || input.steps[0]?.kind === "secret");
+      const enrich =
+        actor === "system:action_factory" &&
+        (restrict ||
+          (existing.steps[0]?.heading === "Loading worker request" && existing.effect === null)) &&
+        input.spaceId === existing.spaceId &&
+        input.steps[0]?.heading !== "Loading worker request" &&
+        (existing.status === "open" || existing.status === "snoozed");
+      if (actor === "system:action_factory" && input.status === "open" && !enrich) return existing;
+      if (existing.source === "orchestrator" && existing.status === "resolved") return existing;
       // Replaying worker events after reconnect must not resurrect completed requests or failed runs.
       if (
         input.status === "open" &&
         (existing.status === "dismissed" ||
-          existing.status === "snoozed" ||
+          (existing.status === "snoozed" && !enrich) ||
           (existing.status === "resolved" &&
             (existing.source === "t3_request" ||
               existing.source === "t3_workflow" ||
@@ -1702,6 +1760,7 @@ export class OrchestrationStore {
       const updated: Action = {
         ...existing,
         ...input,
+        ...(enrich ? { status: existing.status, snoozedUntil: existing.snoozedUntil } : {}),
         id: existing.id,
         createdAt: existing.createdAt,
         payloadDigest,
@@ -1827,6 +1886,16 @@ export class OrchestrationStore {
     return row ? this.mapAction(row) : null;
   }
 
+  /** Reuse a still-open question across runs without erasing a previous decision. */
+  pendingWorkerQuestion(key: string): Action | null {
+    const row = this.db
+      .prepare(
+        "SELECT * FROM action WHERE dedupe_key GLOB ? AND status IN ('open','snoozed') ORDER BY rowid DESC LIMIT 1",
+      )
+      .get(key + ":*") as Record<string, unknown> | undefined;
+    return row ? this.mapAction(row) : null;
+  }
+
   findPendingProposal(spaceId: SpaceId, sourceRef: string): Action | null {
     const row = this.db
       .prepare(`SELECT * FROM action WHERE space_id = ? AND source = 'engine' AND source_ref = ?
@@ -1918,6 +1987,11 @@ export class OrchestrationStore {
     return (row?.space_id as SpaceId | null) ?? null;
   }
 
+  getEffect(id: EffectId) {
+    const row = this.db.prepare("SELECT * FROM effect_row WHERE id=?").get(id);
+    return row ? this.mapEffect(row) : null;
+  }
+
   listExecutingEffects(): ReadonlyArray<EffectRecord> {
     const rows = this.db
       .prepare(`SELECT * FROM effect_row WHERE status = 'executing' ORDER BY created_at ASC`)
@@ -1951,7 +2025,7 @@ export class OrchestrationStore {
   }
 
   completeDelivery(receipts: readonly string[], events: readonly FleetEvent[]): void {
-    this.database.transaction(() => {
+    this.atomic(() => {
       const remove = this.db.prepare("DELETE FROM pending_wake WHERE id = ?");
       for (const id of receipts) remove.run(id);
       for (const event of events) this.markFleetEventProcessed(event.id);
@@ -1970,6 +2044,7 @@ export class OrchestrationStore {
            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
            ON CONFLICT(id) DO UPDATE SET
              reason = excluded.reason,
+             events_json = excluded.events_json,
              status = excluded.status,
              orchestrator_thread_id = excluded.orchestrator_thread_id,
              run_id = excluded.run_id,
@@ -2007,10 +2082,10 @@ export class OrchestrationStore {
     return row ? this.mapWake(row) : null;
   }
 
-  countWakesSince(spaceId: SpaceId, sinceIso: string): number {
+  countWakesSince(spaceId: SpaceId | null, sinceIso: string): number {
     const row = this.db
       .prepare(
-        `SELECT COUNT(*) AS cnt FROM wake WHERE space_id = ? AND created_at >= ? AND status != 'skipped'`,
+        `SELECT COUNT(*) AS cnt FROM wake WHERE space_id IS ? AND created_at >= ? AND status != 'skipped'`,
       )
       .get(spaceId, sinceIso) as { readonly cnt: number };
     return row.cnt;
@@ -2053,6 +2128,7 @@ export class OrchestrationStore {
       .prepare(`
       SELECT orchestrator_thread_id AS id FROM space WHERE orchestrator_thread_id IS NOT NULL
       UNION ALL SELECT builder_thread_id FROM widget WHERE builder_thread_id IS NOT NULL
+      UNION ALL SELECT side_chat_thread_id FROM action WHERE side_chat_thread_id IS NOT NULL
     `)
       .all())
       ids.add(row.id as ThreadId);
@@ -2191,7 +2267,11 @@ export class OrchestrationStore {
     return row ? this.mapManagedThread(row) : null;
   }
 
-  upsertManagedThread(actor: string, thread: ManagedThread): ManagedThread {
+  upsertManagedThread(
+    actor: string,
+    thread: ManagedThread,
+    adoptionRunId?: RunId | null,
+  ): ManagedThread {
     return this.commit(
       actor,
       "managed_thread.updated",
@@ -2201,6 +2281,7 @@ export class OrchestrationStore {
       (emit) => {
         const { environmentId, threadId, spaceId } = thread;
         const assignment = this.getThreadAssignment(environmentId, threadId);
+        const prior = this.getManagedThread(environmentId, threadId);
         if (!assignment || (thread.launchedByEcho && assignment.source === "discovery")) {
           this.writeAssignment({ environmentId, threadId, spaceId, source: "worker" }, emit);
         } else if (assignment.spaceId !== spaceId) {
@@ -2208,6 +2289,12 @@ export class OrchestrationStore {
             code: "conflict",
             reason: "The conversation has a different owner. Move it before enabling management.",
           });
+        } else if (prior?.managed && (!thread.managed || prior.purpose !== thread.purpose)) {
+          // A later opt-in cannot replay work done during revoked consent.
+          this.writeAssignment(
+            { environmentId, threadId, spaceId, source: assignment.source },
+            emit,
+          );
         }
         this.db
           .prepare(
@@ -2231,10 +2318,124 @@ export class OrchestrationStore {
             thread.autoFollowUps,
             thread.reviewRound,
           );
+        if (thread.managed && !prior?.managed) {
+          const owner = this.getThreadAssignment(environmentId, threadId)!;
+          const fresh = thread.launchedByEcho && !prior && owner.source === "worker";
+          if (fresh || adoptionRunId !== undefined)
+            this.workerCapture.register(owner, fresh, adoptionRunId);
+          if (fresh && assignment?.source === "discovery") {
+            // A successful atomic launch receipt supersedes provisional
+            // discovery. Never rebind receipts of a moved or adopted thread.
+            this.db
+              .prepare(`UPDATE fleet_event SET payload_json=json_set(payload_json,
+              '$.assignmentRevision',?,'$.spaceId',?) WHERE environment_id=? AND thread_id=?
+              AND type='run_settled' AND json_extract(payload_json,'$.assignmentRevision')=?
+              AND json_extract(payload_json,'$.sourceRevision') IS NULL`)
+              .run(owner.revision, owner.spaceId, environmentId, threadId, assignment.revision);
+          }
+        }
         emit({ kind: "managed_thread", value: thread });
         return thread;
       },
     );
+  }
+
+  /** One indexed read per poll, including user-owned work with an active Goal link. */
+  listWorkerThreadIds(environmentId: EnvironmentId): Set<ThreadId> {
+    const rows = this.db
+      .prepare(`
+      SELECT thread_id AS id FROM managed_thread WHERE environment_id = ? AND managed = 1
+      UNION
+      SELECT l.thread_id AS id FROM thread_link l
+      JOIN thread_assignment t ON t.environment_id = l.environment_id AND t.thread_id = l.thread_id
+      JOIN goal_check c ON c.id = l.check_id
+      JOIN goal g ON g.id = c.goal_id AND g.space_id = t.space_id
+      WHERE l.environment_id = ? AND l.status = 'linked' AND l.role = 'works_for'
+        AND c.status = 'active' AND g.status = 'active'
+    `)
+      .all(environmentId, environmentId);
+    return new Set(rows.map((row) => row.id as ThreadId));
+  }
+
+  latestCapturedRun(environmentId: EnvironmentId, threadId: ThreadId) {
+    return this.workerCapture.latest(environmentId, threadId);
+  }
+
+  recordWorkerStop(environmentId: EnvironmentId, threadId: ThreadId, runId: RunId, actor: string) {
+    const owner = this.getThreadAssignment(environmentId, threadId);
+    if (owner) this.workerCapture.stop(owner, runId, actor);
+  }
+
+  recordWorkerDispatch(effect: EffectRecord, threadId: ThreadId, runId: RunId | null) {
+    if (effect.payload.kind !== "launch_thread" && effect.payload.kind !== "send_message") return;
+    const owner = this.getThreadAssignment(effect.payload.environmentId, threadId);
+    if (owner) this.workerCapture.dispatch(owner, effect, runId);
+  }
+
+  canAccessWorkerResult(
+    environmentId: EnvironmentId,
+    threadId: ThreadId,
+    spaceId: SpaceId,
+    revision: number,
+    runId?: RunId,
+  ) {
+    const owner = this.getThreadAssignment(environmentId, threadId);
+    return (
+      !!owner &&
+      owner.spaceId === spaceId &&
+      owner.revision === revision &&
+      this.workerCapture.authorized(owner, undefined, runId)
+    );
+  }
+
+  isCurrentFleetEvent(event: FleetEvent): boolean {
+    const { environmentId, threadId, payload } = event;
+    if (!threadId) return true;
+    const owner = this.getThreadAssignment(environmentId, threadId);
+    if (payload.assignmentRevision === undefined) return owner?.source !== "move";
+    if (
+      payload.assignmentRevision !== (owner?.revision ?? null) ||
+      payload.spaceId !== (owner?.spaceId ?? null)
+    )
+      return false;
+    if (owner?.spaceId && this.getSpace(owner.spaceId)?.status !== "active") return false;
+    if (payload.sourceRevision !== undefined) {
+      return (
+        !!owner &&
+        !!event.runId &&
+        this.workerCapture.authorized(
+          owner,
+          typeof payload.projectId === "string" ? (payload.projectId as ProjectId) : null,
+          event.runId,
+          Number(payload.sourceRevision),
+        )
+      );
+    }
+    return true;
+  }
+
+  threadSettlements(environmentId: EnvironmentId, threadId: ThreadId) {
+    return this.db
+      .prepare(`SELECT id, environment_id AS environmentId, thread_id AS threadId,
+      run_id AS runId, type, dedupe_key AS dedupeKey, observed_at AS observedAt,
+      processed_at AS processedAt, payload_json AS payload FROM fleet_event
+      WHERE environment_id=? AND thread_id=? AND type='run_settled'
+      AND rowid IN (SELECT MAX(rowid) FROM fleet_event f WHERE f.type='run_settled'
+        AND f.environment_id=? AND f.thread_id=? GROUP BY run_id)
+      ORDER BY rowid`)
+      .all(environmentId, threadId, environmentId, threadId)
+      .map((row) => ({ ...row, payload: JSON.parse(String(row.payload)) }) as FleetEvent)
+      .filter((event) => this.isCurrentFleetEvent(event));
+  }
+
+  listUnprocessedFleetEvents(environmentId: EnvironmentId, threadId: ThreadId): FleetEvent[] {
+    return this.db
+      .prepare(`SELECT id, environment_id AS environmentId, thread_id AS threadId,
+      run_id AS runId, type, dedupe_key AS dedupeKey, observed_at AS observedAt,
+      processed_at AS processedAt, payload_json AS payload FROM fleet_event
+      WHERE environment_id=? AND thread_id=? AND processed_at IS NULL ORDER BY rowid`)
+      .all(environmentId, threadId)
+      .map((row) => ({ ...row, payload: JSON.parse(String(row.payload)) }) as FleetEvent);
   }
 
   lastWorkerResultDigest(environmentId: EnvironmentId, threadId: ThreadId): string | null {

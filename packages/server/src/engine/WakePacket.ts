@@ -1,4 +1,5 @@
 import { redactCredentials } from "../redaction.ts";
+import { cutUtf16Safe, sliceUtf16Safe } from "../mcp/mcpResponseBudget.ts";
 import type { SpaceId, FleetEvent } from "@echo/contracts";
 import type { FleetMirror } from "../fleet/FleetMirror.ts";
 import type { OrchestratorWakeNotification } from "../fleet/T3Gateway.ts";
@@ -29,7 +30,7 @@ export function wrapUntrustedWorkerOutput(label: string, content: string): strin
 function clampSingleLine(text: string, maxChars: number): string {
   const collapsed = text.replace(/\s+/gu, " ").trim();
   if (collapsed.length <= maxChars) return collapsed;
-  return `${collapsed.slice(0, Math.max(1, maxChars - 1)).trimEnd()}…`;
+  return `${cutUtf16Safe(collapsed, Math.max(1, maxChars - 1)).trimEnd()}…`;
 }
 
 function describeEventTitle(ev: FleetEvent, mirror: FleetMirror): string {
@@ -115,7 +116,13 @@ export function buildWakeNotification(input: {
     return { source: "system", outcome: "updated", summary: "You answered an Action" };
   if (rawReason.startsWith("New Goal ["))
     return { source: "system", outcome: "updated", summary: "New Goal ready to plan" };
-  const goalMatch = /goal\s+"([^"]+)"/iu.exec(rawReason);
+  const goalMatch = /goal\s+(?:\[[^\]]+\]\s+)?"([^"]+)"/iu.exec(rawReason);
+  if (/^Space report:/iu.test(rawReason))
+    return { source: "system", outcome: "updated", summary: "A Space returned an update" };
+  if (/^Worker operation /iu.test(rawReason))
+    return { source: "system", outcome: "updated", summary: "Worker request updated" };
+  if (/^Check the delivery status for Action /iu.test(rawReason))
+    return { source: "system", outcome: "updated", summary: "Checking delivery of your answer" };
   if (/^goal_loop_manual\b/iu.test(rawReason)) {
     const goalTitle = goalMatch?.[1] ? clampSingleLine(goalMatch[1], 72) : null;
     return {
@@ -132,7 +139,10 @@ export function buildWakeNotification(input: {
       summary: goalTitle ? `Scheduled check for "${goalTitle}"` : "Scheduled goal check",
     };
   }
-  if (/^check_changed:/iu.test(rawReason) || /^thread_settled:/iu.test(rawReason)) {
+  if (
+    goalMatch ||
+    /^(?:check_changed|check_created|check_accepted|goal_updated|thread_settled):/iu.test(rawReason)
+  ) {
     const goalTitle = goalMatch?.[1] ? clampSingleLine(goalMatch[1], 72) : null;
     return {
       source: "system",
@@ -145,15 +155,20 @@ export function buildWakeNotification(input: {
     return {
       source: "system",
       outcome: "updated",
-      summary: routedText
-        ? clampSingleLine(`${ROOT_ROUTE_PREFIX} ${routedText}`, 120)
-        : "Routed request from Root",
+      summary:
+        routedText && !routedText.startsWith("route_")
+          ? clampSingleLine(`${ROOT_ROUTE_PREFIX} ${routedText}`, 120)
+          : "Routed request from Root",
     };
   }
 
   // Strip internal Echo IDs (e.g. proj_..., thr_..., chk_..., fev_...) from fallback reason
   const cleaned = rawReason
-    .replace(/\b(?:space|proj|thr|chk|goal|act|fev|run|env)_[A-Za-z0-9_-]{6,}\b/gu, "")
+    .replace(
+      /\b(?:space|proj|thr|chk|goal|act|fev|run|env|eff|route|check)_[A-Za-z0-9_-]{6,}\b/gu,
+      "",
+    )
+    .replace(/\[\s*\]|^[:\s]+/gu, "")
     .replace(/\s{2,}/gu, " ")
     .trim();
   return {
@@ -250,6 +265,8 @@ export function buildWakePacket(input: {
   readonly reason: string;
   readonly events: ReadonlyArray<FleetEvent>;
   readonly compact?: boolean;
+  readonly reports?: readonly unknown[];
+  readonly routes?: readonly unknown[];
 }): string {
   const snapshot = input.store.getSnapshot();
   const space = input.spaceId ? snapshot.spaces.find((p) => p.id === input.spaceId) : null;
@@ -270,19 +287,52 @@ export function buildWakePacket(input: {
     "",
   );
 
+  if (input.routes?.length) {
+    lines.push(
+      input.spaceId
+        ? "Read the complete request with echo_read_route. Return a concise outcome via echo_report_route for each routeId."
+        : "Read each response with echo_read_route. Summarize progress and use echo_acknowledge_route on every routeId, citing the conclusion or concrete next step.",
+    );
+    for (const route of input.routes)
+      lines.push(wrapUntrustedWorkerOutput("route", JSON.stringify(route)));
+  }
+  if (input.reports?.some(Boolean))
+    lines.push(
+      "For EACH resultId inspect echo_read_worker_result. Handle all outstanding items with echo_account_item, including review. Link real Action or effect IDs. Do not duplicate existing decisions. Fetch missing evidence with the exact runId.",
+    );
   if (input.events.length > 0) {
+    // Reserve room for all identities before including any bounded excerpts.
     lines.push(`## Triggering Events (${input.events.length})`);
+    if (input.reports?.some(Boolean))
+      lines.push(
+        "Worker result IDs: " +
+          input.events
+            .filter((_, index) => input.reports?.[index])
+            .map((e) => e.id)
+            .join(", "),
+      );
     for (const ev of input.events.slice(0, 10)) {
       const shell =
         ev.threadId !== null ? input.mirror.getThreadShell(ev.environmentId, ev.threadId) : null;
+      const report = input.reports?.[input.events.indexOf(ev)];
       const summary = JSON.stringify({
+        ...(report ? { report } : {}),
         type: ev.type,
         environmentId: ev.environmentId,
         threadId: ev.threadId,
         runId: ev.runId,
-        threadTitle: String(shell?.title ?? ev.payload.threadTitle ?? "").slice(0, 160),
-        ...(ev.type === "run_settled" && shell?.latestRunId === ev.runId && shell?.latestReply
-          ? { replyExcerpt: redactCredentials(shell.latestReply).slice(-1000) }
+        threadTitle: cutUtf16Safe(String(shell?.title ?? ev.payload.threadTitle ?? ""), 160),
+        ...(!report &&
+        ev.type === "run_settled" &&
+        shell?.latestRunId === ev.runId &&
+        shell?.latestReply
+          ? {
+              replyExcerpt: sliceUtf16Safe(
+                redactCredentials(shell.latestReply),
+                Math.max(0, shell.latestReply.length - 1000),
+                1001,
+              ).slice,
+            }
           : {}),
         status: ev.payload.status ?? shell?.status ?? null,
       });
@@ -360,7 +410,9 @@ export function buildWakePacket(input: {
     if (openActions.length > 0) {
       lines.push(`## Open / Snoozed Actions (${openActions.length})`);
       for (const act of openActions) {
-        lines.push(`- [${act.id}] (${act.kind}, ${act.status}) ${act.ask}`);
+        lines.push(
+          `- [${act.id}] (${act.kind}, ${act.status}) ${act.threadId ? wrapUntrustedWorkerOutput("worker action", act.ask) : act.ask}`,
+        );
       }
       lines.push(``);
     }
@@ -371,9 +423,21 @@ export function buildWakePacket(input: {
     );
   }
 
-  const joined = lines.join("\n");
-  if (joined.length <= MAX_WAKE_PACKET_CHARS) {
-    return joined;
+  // A line may contain an entire framed output. Never split the evidence boundary,
+  // a receipt, a surrogate pair or a tool instruction while trimming context.
+  const tail = "[Additional context omitted. Use echo_get_context or echo_read_worker_result.]";
+  const packed: string[] = [];
+  let remaining = MAX_WAKE_PACKET_CHARS - Buffer.byteLength(tail) - 1;
+  let omitted = false;
+  for (const line of lines) {
+    const bytes = Buffer.byteLength(line) + 1;
+    if (bytes > remaining) {
+      omitted = true;
+      continue;
+    }
+    remaining -= bytes;
+    packed.push(line);
   }
-  return `${joined.slice(0, MAX_WAKE_PACKET_CHARS - 48)}\n\n[Wake packet truncated to fit token budget.]`;
+  if (omitted) packed.push(tail);
+  return packed.join("\n");
 }

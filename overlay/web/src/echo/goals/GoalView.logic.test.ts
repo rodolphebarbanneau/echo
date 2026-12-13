@@ -20,6 +20,7 @@ import {
   buildThreadStatusMap,
   buildVerifierConfigDraft,
   deriveGoalLoopRuns,
+  describeGoalLoop,
   formatActivityBreakdown,
   formatLoopScheduleLabel,
   formatVerifierSummary,
@@ -125,6 +126,22 @@ describe("GoalView.logic", () => {
       expect(validateCronExpression("*/0 * * * *").ok).toBe(false);
       expect(validateCronExpression("10-5 * * * *").ok).toBe(false);
       expect(validateCronExpression("abc * * * *").ok).toBe(false);
+    });
+  });
+
+  it("only calls an enabled loop active while the goal can run", () => {
+    const schedule = { loopSchedule: "0 * * * *", loopEnabled: true };
+    const active = describeGoalLoop({ ...schedule, status: "active" });
+    expect(active.active).toBe(true);
+    expect(active.description).toContain("Every hour");
+    expect(describeGoalLoop({ ...schedule, status: "paused" })).toMatchObject({
+      active: false,
+      title: "Loop is paused",
+    });
+    expect(describeGoalLoop({ ...schedule, status: "achieved" }).active).toBe(false);
+    expect(describeGoalLoop({ ...schedule, status: "active", loopEnabled: false })).toMatchObject({
+      active: false,
+      title: "Loop is off",
     });
   });
 

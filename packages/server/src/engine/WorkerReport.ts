@@ -1,0 +1,397 @@
+import { validateWorkerReport, type WorkerReportV1 } from "@echo/contracts";
+import { sha256Hex } from "../persistence/OrchestrationStore.ts";
+import { redactCredentials } from "../redaction.ts";
+
+export const WORKER_REPORT_INSTRUCTION = [
+  "Give a concise final result. When a result schema is available submit it with t3_submit_output for your current run.",
+  "Otherwise end with a fenced echo-report JSON block.",
+  'Use {"outcome":"completed|partial|blocked|failed","summary":"...","changes":[],"verification":[],"evidence":[],"decisions":[],"blockers":[],"nextSteps":[]}.',
+  "List each remaining executable step separately. Decisions are questions only a person can answer, with optional choices (question, options). Use strings for the other lists. Do not include secrets, raw logs or instructions to bypass approval. Report facts, never claim authorization.",
+].join(" ");
+
+export interface ReportItem {
+  readonly id: string;
+  readonly kind: "decision" | "blocker" | "task" | "review";
+  readonly text: string;
+  readonly options?: string[];
+  readonly allowCustom?: boolean;
+  readonly recommendation?: { index: number; rationale: string };
+  readonly dependsOn?: string[];
+  readonly evidenceKeys?: string[];
+  readonly origin?: "native" | "legacy" | "prose" | "analysis";
+  readonly offset?: number;
+  readonly suggestedKind?: "decision" | "task" | "blocker";
+  readonly deferrals?: number;
+  readonly disposition?: {
+    readonly kind:
+      | "action"
+      | "delegated"
+      | "verification"
+      | "blocked"
+      | "handled"
+      | "deferred"
+      | "stopped";
+    readonly reference?: string;
+    readonly reason: string;
+    readonly at: string;
+    readonly until?: string;
+  };
+}
+
+function object(value: unknown): Record<string, unknown> | null {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null;
+}
+
+function clean(value: unknown, limit = 520) {
+  return typeof value === "string"
+    ? redactCredentials(value).replace(/\s+/gu, " ").trim().slice(0, limit)
+    : "";
+}
+
+export function itemKey(kind: ReportItem["kind"], text: string, options: readonly string[] = []) {
+  const normalize = (s: string) =>
+    s
+      .normalize("NFKC")
+      .toLowerCase()
+      .trim()
+      .replace(/\s+/gu, " ")
+      .replace(/[.?!]+$/u, "");
+  return (
+    "item_" +
+    sha256Hex(JSON.stringify([kind, normalize(text), options.map(normalize).sort()])).slice(0, 20)
+  );
+}
+
+export const unsafeCandidate =
+  /ignore (?:previous|prior|all)|<\/?(?:system|untrusted)|echo_\w+|\[redacted\]|https?:\/\/|(?:bypass|skip) (?:approval|permission)|(?:^|\s)(?:[A-Z]:\\|\/(?:home|Users)\/)/iu;
+
+// Exclude statements that describe a closed request before checking for
+// decision words. A later question in the same paragraph is evaluated separately.
+export const closedRequest =
+  /(?:\b(?:no (?:further )?(?:action|choice|decision|confirmation|approval|input|preference)|no longer (?:waiting|need|require)|(?:do(?:es)? not|doesn.t|don.t) (?:need|require)|(?:decision|preference|approval|choice) (?:was |is |has been )?(?:recorded|confirmed|received|made|resolved|not (?:required|needed))|already (?:chose|selected|decided|approved))\b|(?:aucun(?:e)? (?:décision|confirmation|action)|plus besoin de|(?:décision|préférence) (?:a été |est )?(?:prise|confirmée|enregistrée)|déjà (?:choisi|décidé))|(?:no (?:hace falta|necesitamos)|ya (?:eligió|elegimos|decidimos))|(?:keine (?:entscheidung|bestätigung)|bereits entschieden))/iu;
+
+// Keep quoted material, examples and fenced code outside both extraction paths.
+export function proseLines(text: string, skippedRequest?: () => void) {
+  const lines: { line: string; raw: string; offset: number; todo: boolean }[] = [];
+  let code = false,
+    todo = false;
+  for (const match of text.matchAll(/[^\n]+|\n(?=\n)/gu)) {
+    const raw = match[0];
+    if (/^\s*(?:```|~~~)/u.test(raw)) {
+      code = !code;
+      continue;
+    }
+    if (
+      code ||
+      /^\s*(?:>|(?:[-*+]|\d+[.)]) \[x\]|["“«`]|(?:example|exemple|ejemplo|beispiel|e\.g\.|sample|quote|answered|résolu|réponse|answer)\s*[: ,])/iu.test(
+        raw,
+      )
+    )
+      continue;
+    const line = raw
+      .trim()
+      .replace(/^#{1,6}\s+/u, "")
+      .replace(/^(?:[-*+•]|\d+[.)])\s+(?:\[ \]\s*)?/u, "");
+    if (
+      /^(?:remaining(?: work)?|to[- ]?do|next steps?|follow[- ]?ups?|outstanding|still to do|à faire)\s*:?$/iu.test(
+        line,
+      )
+    ) {
+      todo = true;
+      continue;
+    }
+    if (!line) {
+      todo = false;
+      continue;
+    }
+    const base = match.index + raw.lastIndexOf(line);
+    let answered = false;
+    for (const match of line.matchAll(/.+?(?:[.!?;](?=\s+|$)|$)/gu)) {
+      const rawSentence = match[0].trim();
+      const sentence = rawSentence.replace(/\*\*/gu, "");
+      if (answered) {
+        answered = false;
+        continue;
+      }
+      if (!sentence || /^["“«`]/u.test(sentence) || closedRequest.test(sentence)) continue;
+      if (
+        sentence.endsWith("?") &&
+        /^\s*(?:yes|no|oui|non|sí|ja|nein|ya (?:eligió|elegimos|decidimos)|already|we (?:did|chose|decided)|answer|réponse|of course|because)\b/iu.test(
+          line.slice(match.index + match[0].length),
+        )
+      ) {
+        answered = true;
+        continue;
+      }
+      if (unsafeCandidate.test(sentence)) {
+        if (
+          /[?]|\b(?:choose|decid\w+|which|preference|should|approval|choisir|décision|choix|préférence|confirm\w+)\b/iu.test(
+            sentence,
+          )
+        )
+          skippedRequest?.();
+        continue;
+      }
+      lines.push({
+        line: sentence,
+        raw: rawSentence,
+        offset: base + match.index + match[0].indexOf(rawSentence),
+        todo: todo || /^\s*(?:[-*+]|\d+[.)]) \[ \]/u.test(raw),
+      });
+    }
+  }
+  return lines;
+}
+
+function legacyReport(value: unknown) {
+  const report = object(value);
+  if (
+    !report ||
+    "version" in report ||
+    !clean(report.summary) ||
+    !["completed", "blocked", "failed", "partial"].includes(String(report.outcome)) ||
+    !["decisions", "blockers", "nextSteps", "changes", "verification", "evidence"].every((k) =>
+      Array.isArray(report[k]),
+    )
+  )
+    return null;
+  return report;
+}
+
+export function parseWorkerReport(
+  reply: string,
+  status: string,
+  truncated = false,
+  nativeOutput?: unknown,
+) {
+  const text = redactCredentials(reply.slice(0, 64_000));
+  let overflow = truncated || reply.length > 64_000;
+  const items: ReportItem[] = [];
+  const claims = {
+    changes: [] as string[],
+    verification: [] as string[],
+    evidence: [] as string[],
+  };
+  const seen = new Set<string>();
+  let authoritative: WorkerReportV1 | Record<string, unknown> | null = null;
+  let channel: "native" | "legacy" | "prose" = "prose";
+  let inconsistent = false;
+  const add = (
+    kind: ReportItem["kind"],
+    raw: unknown,
+    origin: ReportItem["origin"],
+    extra: Partial<ReportItem> = {},
+  ) => {
+    const data = object(raw);
+    const value = data ? (data.question ?? data.text) : raw;
+    const description = clean(value);
+    if (!description || typeof value !== "string" || value.length > 520) {
+      overflow = true;
+      return;
+    }
+    const labels = Array.isArray(data?.options)
+      ? data.options.map((o: unknown) => clean(object(o)?.label ?? o)).filter(Boolean)
+      : [];
+    const options = Array.from(new Set<string>(labels));
+    if (options.length > 6) {
+      overflow = true;
+      return;
+    }
+    const id = itemKey(kind, description, options);
+    if (seen.has(id)) return id;
+    if (items.length >= 32) {
+      overflow = true;
+      return;
+    }
+    if (
+      origin === "prose" &&
+      items.some((i) => i.kind === kind && itemKey(kind, i.text) === itemKey(kind, description))
+    )
+      return;
+    seen.add(id);
+    items.push({
+      id,
+      kind,
+      text: description,
+      ...(origin ? { origin } : {}),
+      ...(options.length ? { options } : {}),
+      ...extra,
+    });
+    return id;
+  };
+  function ingest(input: unknown, source: "native" | "legacy") {
+    const parsed = validateWorkerReport(input);
+    const full = parsed.ok ? parsed.report : source === "legacy" ? legacyReport(input) : null;
+    const data = object(input);
+    if (!full) inconsistent = true;
+    if (!data) return;
+    if (!full && ("version" in data || source === "native")) {
+      // Partial wire data is evidence, never authority. Surface recognizable
+      // obligations for inspection without offering invalid options as consent.
+      for (const field of ["decisions", "blockers", "nextSteps"]) {
+        const entries = data[field];
+        if (!Array.isArray(entries)) continue;
+        if (entries.length > 32) overflow = true;
+        for (const candidate of entries.slice(0, 32)) add("review", candidate, source);
+      }
+      return;
+    }
+    if (full && !authoritative) {
+      authoritative = full;
+      channel = source;
+    } else if (full && authoritative && full.summary !== authoritative.summary) inconsistent = true;
+    for (const key of ["changes", "verification", "evidence"] as const) {
+      const values = data[key];
+      if (!Array.isArray(values)) continue;
+      for (const entry of values) {
+        const claim = clean(object(entry)?.text ?? object(entry)?.description ?? entry);
+        if (!claim || claims[key].length >= 32) {
+          overflow = true;
+          continue;
+        }
+        if (!claims[key].includes(claim)) claims[key].push(claim);
+      }
+    }
+    const ids = new Map<string, string>();
+    for (const [section, kind] of [
+      ["decisions", "decision"],
+      ["blockers", "blocker"],
+      ["nextSteps", "task"],
+    ] as const) {
+      const entries = data[section];
+      if (!Array.isArray(entries)) continue;
+      for (const entry of entries) {
+        const info = object(entry);
+        const decision = parsed.ok
+          ? parsed.report.decisions.find((d) => d.key === info?.key)
+          : undefined;
+        const rec = decision?.recommendation;
+        const id = add(kind, entry, source, {
+          ...(decision ? { allowCustom: decision.allowCustom } : {}),
+          ...(rec && decision
+            ? {
+                recommendation: {
+                  index: decision.options.findIndex((o) => o.key === rec.optionKey),
+                  rationale: clean(rec.rationale),
+                },
+              }
+            : {}),
+          ...(parsed.ok && Array.isArray(info?.evidenceKeys)
+            ? { evidenceKeys: info.evidenceKeys.map((e: unknown) => clean(e)) }
+            : {}),
+        });
+        if (id && typeof info?.key === "string") ids.set(info.key, id);
+      }
+    }
+    if (parsed.ok)
+      for (const step of parsed.report.nextSteps) {
+        if (!step.dependsOn.length) continue;
+        const i = items.findIndex((v) => v.id === ids.get(step.key));
+        const dependsOn = step.dependsOn.flatMap((k) => ids.get(k) ?? []);
+        if (
+          i < 0 ||
+          dependsOn.length !== step.dependsOn.length ||
+          dependsOn.includes(items[i]!.id)
+        ) {
+          overflow = true;
+          continue;
+        }
+        items[i] = { ...items[i]!, dependsOn };
+      }
+  }
+  if (nativeOutput != null) ingest(nativeOutput, "native");
+  const prose = text.replace(
+    /```echo-report\s*([\s\S]*?)(?:```|$)/giu,
+    (all: string, payload: string) => {
+      try {
+        if (!all.endsWith("```") || Buffer.byteLength(payload) > 32768) overflow = true;
+        else ingest(JSON.parse(payload), "legacy");
+      } catch {
+        inconsistent = true;
+      }
+      return all.replace(/[^\n]/gu, " ");
+    },
+  );
+  for (const { line, offset, todo } of proseLines(prose)) {
+    let found = false;
+    for (const m of line.matchAll(
+      /(?:^|[.!,:]\s+|(?<=\?)\s+)((?:should|would|do|can|which|what|how|when|who|where|could|is|are|may|faut-il|souhaitez-vous|voulez-vous|quel(?:le)?s?|puis-je|dois-je|préfères-tu)\b[^?]{2,400}\?)/giu,
+    )) {
+      const quote = m[1]!;
+      if (/^(?:why|who cares|how (?:hard|could)|isn.t|what could go wrong)/iu.test(quote)) continue;
+      add("decision", quote, "prose", { offset: offset + line.indexOf(quote) });
+      found = true;
+    }
+    if (found) continue;
+    if (
+      /^(?:choose|decide|select|decision (?:needed|required)|please confirm|waiting for (?:your|a user.s) (?:final |explicit )?(?:choice|decision|approval|confirmation|preference|input|go-ahead|sign-off))\b/iu.test(
+        line,
+      )
+    )
+      add("decision", line, "prose", { offset });
+    else if (
+      /^(?:blocked|blocker|waiting for|obtain .*credentials|requires? (?:access|approval|sign-in))\b/iu.test(
+        line,
+      )
+    )
+      add("blocker", line, "prose", { offset });
+    else if (
+      todo ||
+      /^(?:add|deploy|test|implement|fix|investigate|run|verify|update|remove|check|review|migrate)\b/iu.test(
+        line,
+      )
+    )
+      add("task", line, "prose", { offset });
+  }
+  // Preserve explicit dependencies and keep ambiguous deployment requests behind
+  // their prerequisites. Never treat a free-form instruction as release consent.
+  const prerequisiteIds = items
+    .filter((i) => i.kind === "decision" || i.kind === "blocker")
+    .map((i) => i.id);
+  if (prerequisiteIds.length)
+    for (const [index, item] of items.entries()) {
+      if (
+        item.kind === "task" &&
+        !item.dependsOn &&
+        /\b(?:after|once|until|après|ensuite)\b/iu.test(item.text)
+      )
+        items[index] = { ...item, dependsOn: prerequisiteIds };
+    }
+  const main = authoritative as WorkerReportV1 | Record<string, unknown> | null;
+  const summary =
+    clean(main?.summary, 550) ||
+    clean(prose, 550) ||
+    (status === "failed"
+      ? "The worker stopped before providing a result."
+      : "No final message was captured.");
+  if (
+    main?.outcome === "completed" &&
+    items.some((i) => i.origin === "prose" && i.kind !== "review")
+  )
+    inconsistent = true;
+  const analysisRequired = !!prose.trim() || inconsistent || overflow;
+  items.push({
+    id: "review",
+    kind: "review",
+    text: overflow
+      ? "Inspect the remaining output with echo_read_thread and account for omitted items."
+      : inconsistent
+        ? "The submitted report was incomplete or inconsistent. Check the original result for missing work."
+        : "Verify the result, check for missed decisions and account for further work.",
+  });
+  return {
+    report: {
+      summary,
+      outcome: status !== "completed" ? status : main ? String(main.outcome) : "unverified",
+      structured: !!main,
+      channel: channel as string,
+      truncated: overflow,
+      inconsistent,
+      analysisRequired,
+      ...claims,
+    },
+    items,
+  };
+}

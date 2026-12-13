@@ -4,6 +4,7 @@ import { selectSpacePolicy, selectSpaceRules } from "@echo/client-runtime/state/
 import {
   DEFAULT_SPACE_BUDGETS,
   ECHO_RPC_METHODS,
+  echoProviderReady,
   matchesBranchRule,
   type SpaceId,
   type EnvironmentId,
@@ -105,8 +106,6 @@ const RUNTIME_MODE_COPY: Record<
     description: "Allow commands and edits without prompts.",
   },
 };
-
-const ECHO_ORCHESTRATOR_DRIVERS = new Set(["claudeAgent", "codex"]);
 
 const BUDGET_FIELDS: ReadonlyArray<{
   readonly key:
@@ -486,32 +485,29 @@ export function SpaceRulesSections({ spaceId }: { readonly spaceId: SpaceId }) {
     masterServerSettings,
     null,
   );
-  const echoSupportedEntries = allProviderEntries.filter((entry) =>
-    ECHO_ORCHESTRATOR_DRIVERS.has(entry.driverKind),
+  const pickerEntries = allProviderEntries.filter(
+    (entry) => entry.enabled && echoProviderReady(entry.snapshot),
   );
-  const enabledFallbackEntries = allProviderEntries.filter((entry) => entry.enabled);
-  const pickerEntries =
-    echoSupportedEntries.length > 0
-      ? echoSupportedEntries
-      : enabledFallbackEntries.length > 0
-        ? enabledFallbackEntries
-        : allProviderEntries;
-
-  const matchedProviderEntry =
-    pickerEntries.find(
-      (entry) =>
-        entry.instanceId === policy.orchestratorProfile.provider ||
-        entry.driverKind === policy.orchestratorProfile.provider,
-    ) ??
-    pickerEntries[0] ??
-    null;
+  const preferred = policy.orchestratorProfile.provider;
+  const matchedProviderEntry = preferred
+    ? pickerEntries.find(
+        (entry) => entry.instanceId === (preferred === "claude" ? "claudeAgent" : preferred),
+      )
+    : pickerEntries[0];
+  const unavailable =
+    preferred &&
+    !matchedProviderEntry?.models.some(({ slug }) => slug === policy.orchestratorProfile.model);
+  const selectedModel =
+    policy.orchestratorProfile.model ||
+    matchedProviderEntry?.models.find((entry) => !entry.isLegacy)?.slug ||
+    "";
   const activeInstanceId =
     matchedProviderEntry?.instanceId ?? (policy.orchestratorProfile.provider as ProviderInstanceId);
   const modelOptionsByInstance = getCustomModelOptionsByInstance(
     unifiedSettings,
     rawMasterProviders,
     activeInstanceId,
-    policy.orchestratorProfile.model,
+    selectedModel,
   );
 
   const effortDescriptor = rawMasterProviders
@@ -902,13 +898,17 @@ export function SpaceRulesSections({ spaceId }: { readonly spaceId: SpaceId }) {
       <SettingsSection title="Orchestrator & workers">
         <SettingsRow
           title="Orchestrator model"
-          description={`Provider and model used when ${space.name}'s orchestrator evaluates goals, checks, and wakes.`}
+          description={
+            unavailable
+              ? `The selected account or model is unavailable. Choose a signed-in Claude Code or Codex account on the Master to resume coordination.`
+              : `${preferred ? "" : "Automatic selection. "}Claude Code and Codex support restricted orchestration and read-only side chats. Changes apply on the next turn. Workers can use other providers.`
+          }
           control={
             masterPresentation && pickerEntries.length > 0 ? (
               <ProviderModelPicker
                 environmentId={masterPresentation.environmentId}
                 activeInstanceId={activeInstanceId}
-                model={policy.orchestratorProfile.model}
+                model={selectedModel}
                 lockedProvider={null}
                 instanceEntries={pickerEntries}
                 modelOptionsByInstance={modelOptionsByInstance}

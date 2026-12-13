@@ -1,13 +1,17 @@
+import { launchFixture, fixtureBearer } from "./fixture-provider.ts";
+import { verifyFixtureTurns } from "./fixture-turns.ts";
+import { offlineEnvironment } from "./offline-environment.ts";
 import { spawn } from "node:child_process";
+import { once } from "node:events";
 import * as Fs from "node:fs";
-import { findBrowserExecutable } from "./test-browser.ts";
-import { getFreePort, observeMaster } from "./server-process.ts";
+import { findBrowserExecutable, offlineBrowserArgs } from "./test-browser.ts";
+import { getFreePort } from "./server-process.ts";
 import * as Os from "node:os";
 import * as Path from "node:path";
 import * as Process from "node:process";
 
 const REPO_ROOT = Path.resolve(import.meta.dirname, "..");
-const SERVER_BIN = Path.join(REPO_ROOT, ".build", "t3code", "apps", "server", "dist", "bin.mjs");
+const WEB_CLIENT = Path.join(REPO_ROOT, ".build", "t3code", "apps", "web", "dist", "index.html");
 const SHOTS_DIR = Process.env.ECHO_E2E_SHOTS_DIR || null;
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -19,6 +23,7 @@ function assert(cond: unknown, msg: string): asserts cond {
 }
 
 interface CdpPage {
+  readonly cookies: (origin: string) => Promise<string>;
   readonly consoleErrors: Array<string>;
   readonly addInitScript: (source: string) => Promise<string>;
   readonly removeInitScript: (identifier: string) => Promise<void>;
@@ -39,26 +44,46 @@ interface CdpPage {
   readonly close: () => Promise<void>;
 }
 
-async function openBrowser(width = 1440, height = 900): Promise<CdpPage> {
+async function openBrowser(browserRequest: (url: string) => void, width = 1440, height = 900): Promise<CdpPage> {
+  const executable = findBrowserExecutable();
   const profile = Fs.mkdtempSync(Path.join(Os.tmpdir(), "echo-e2e-browser-"));
+  let proc: ReturnType<typeof spawn> | undefined;
+  const cleanup = async () => {
+    proc?.kill();
+    await Fs.promises.rm(profile, { recursive: true, force: true, maxRetries: 12, retryDelay: 200 });
+  };
+  try {
+    proc = spawn(
+      executable,
+      [
+        "--headless=new",
+        ...(Process.platform === "linux" ? ["--no-sandbox", "--disable-dev-shm-usage"] : []),
+        "--disable-gpu",
+        "--hide-scrollbars",
+        ...offlineBrowserArgs,
+        "--remote-debugging-port=0",
+        `--user-data-dir=${profile}`,
+        `--window-size=${width},${height}`,
+        "about:blank",
+      ],
+      { stdio: "ignore", env: offlineEnvironment(profile), windowsHide: true },
+    );
+    await once(proc, "spawn");
+    return await connectBrowser(profile, browserRequest, cleanup, width, height);
+  } catch (error) {
+    await cleanup();
+    throw error;
+  }
+}
+
+async function connectBrowser(
+  profile: string,
+  browserRequest: (url: string) => void,
+  cleanup: () => Promise<void>,
+  width: number,
+  height: number,
+): Promise<CdpPage> {
   const portFile = Path.join(profile, "DevToolsActivePort");
-  const proc = spawn(
-    findBrowserExecutable(),
-    [
-      "--headless=new",
-      ...(Process.platform === "linux" ? ["--no-sandbox", "--disable-dev-shm-usage"] : []),
-      "--disable-gpu",
-      "--hide-scrollbars",
-      "--disable-extensions",
-      "--no-first-run",
-      "--no-default-browser-check",
-      "--remote-debugging-port=0",
-      `--user-data-dir=${profile}`,
-      `--window-size=${width},${height}`,
-      "about:blank",
-    ],
-    { stdio: "ignore" },
-  );
 
   let wsUrl: string | null = null;
   for (let i = 0; i < 200 && !wsUrl; i++) {
@@ -78,7 +103,6 @@ async function openBrowser(width = 1440, height = 900): Promise<CdpPage> {
     }
   }
   if (!wsUrl) {
-    proc.kill();
     throw new Error("Headless browser did not start in time.");
   }
 
@@ -94,6 +118,12 @@ async function openBrowser(width = 1440, height = 900): Promise<CdpPage> {
 
   ws.addEventListener("message", (event) => {
     const data = JSON.parse(String(event.data)) as Record<string, unknown>;
+    if (data.method === "Network.requestWillBeSent") {
+      browserRequest((data.params as { request: { url: string } }).request.url);
+    }
+    if (data.method === "Network.webSocketCreated") {
+      browserRequest((data.params as { url: string }).url);
+    }
     if (data.method === "Runtime.exceptionThrown") {
       const details = (data.params as { exceptionDetails?: { text?: string; exception?: { description?: string } } })
         ?.exceptionDetails;
@@ -138,6 +168,7 @@ async function openBrowser(width = 1440, height = 900): Promise<CdpPage> {
 
   await send("Runtime.enable");
   await send("Page.enable");
+  await send("Network.enable");
   await send("Emulation.setDeviceMetricsOverride", {
     width,
     height,
@@ -150,6 +181,11 @@ async function openBrowser(width = 1440, height = 900): Promise<CdpPage> {
   await send("Page.bringToFront");
 
   const page: CdpPage = {
+    async cookies(origin) {
+      const { cookies } = await send("Network.getCookies", { urls: [origin] });
+      return (cookies as Array<{ name: string; value: string }>)
+        .map(({ name, value }) => name + "=" + value).join("; ");
+    },
     consoleErrors,
     async addInitScript(source) {
       const res = (await send("Page.addScriptToEvaluateOnNewDocument", { source })) as {
@@ -243,16 +279,7 @@ async function openBrowser(width = 1440, height = 900): Promise<CdpPage> {
       } catch {
         // ignore
       }
-      proc.kill();
-      for (let i = 0; i < 15; i++) {
-        await sleep(200);
-        try {
-          Fs.rmSync(profile, { recursive: true, force: true });
-          break;
-        } catch {
-          // wait for release
-        }
-      }
+      await cleanup();
     },
   };
   return page;
@@ -513,8 +540,12 @@ async function verifyOrbitPath(page: CdpPage, context: string): Promise<void> {
     }
     const header = nav.closest('header');
     const history = row.querySelector('[data-orbit-history]');
-    if (!history || (!visible(history) && (row !== nav || innerWidth >= 768 || (innerWidth >= 400 && history.querySelector('[data-orbit-chat-back]')))))
-      errors.push('missing history');
+    // The emulated mobile visual viewport can retain the previous zoom on
+    // resize. Check the same layout breakpoints as OrbitNavigationControls.
+    const chatBack = history?.querySelector('[data-orbit-chat-back]');
+    const showHistory = row !== nav || matchMedia(chatBack ? '(min-width: 400px)' : '(min-width: 48rem)').matches;
+    if (!history || (showHistory && !visible(history)))
+      errors.push('missing history at ' + document.documentElement.clientWidth + ' CSS px');
     for (const control of header.querySelectorAll('input, button')) {
       if (!nav.contains(control) && rect(control).width && (rect(control).left < bounds.right || rect(control).right > innerWidth))
         errors.push('header control outside available area');
@@ -695,25 +726,191 @@ async function setBuildingWidgetAppearance(page: CdpPage): Promise<void> {
     document.body.innerText.includes('Building your widget')`), "Saving appearance must keep the widget in progress");
 }
 
-async function verifySidebarAppearance(page: CdpPage, baseUrl: string): Promise<void> {
-  await page.goto(baseUrl + "/settings/appearance");
-  const preset = '[aria-label="Sidebar layout preset"]';
-  const sections = '[data-app-sidebar] [data-sidebar-section="spaces"]';
-  assert(await page.waitFor(`document.querySelector('${preset}')?.innerText.includes('Echo') && document.querySelector('${sections}')`), "Default sidebar configuration is unavailable");
-  await page.eval(`document.querySelector('${preset}').scrollIntoView({ block: 'center', behavior: 'instant' })`);
-  await page.shot("e2e-05d-sidebar-appearance");
-  for (const name of ["Classic", "Echo"]) {
-    await page.eval(`document.querySelector('${preset}').click()`);
-    const option = `Array.from(document.querySelectorAll('[role=option]')).find((el) => el.innerText.trim() === '${name}')`;
-    assert(await page.waitFor(option), "Missing preset " + name);
-    await page.eval(`${option}.click()`);
-    assert(await page.waitFor(`document.querySelector('${preset}')?.innerText.includes('${name}') &&
-      Boolean(document.querySelector('${sections}')) === ${name === "Echo"}`), "The sidebar did not apply " + name);
-    if (name === "Classic") {
-      await page.goto(baseUrl + "/settings/appearance");
-      assert(await page.waitFor(`document.querySelector('${preset}')?.innerText.includes('Classic') && !document.querySelector('${sections}')`), "Classic preset did not persist across reload");
-    }
+async function verifyOrchestratorDetails(page: CdpPage, orbit: boolean) {
+  const toggle = `document.querySelector('[data-orchestrator-details] [aria-label="Toggle thread details panel"]')`;
+  const popup = `document.querySelector('[data-thread-details-panel="popover"] [data-thread-details-card]')`;
+  assert(await page.waitFor(`${toggle}?.getBoundingClientRect().width > 0`), "Missing native Orchestrator details control");
+  const shortcut = `window.dispatchEvent(new KeyboardEvent('keydown', {
+    key:'B', code:'KeyB', shiftKey:true, ctrlKey:!navigator.platform.startsWith('Mac'), metaKey:navigator.platform.startsWith('Mac'), bubbles:true, cancelable:true
+  }))`;
+  await page.eval(orbit ? shortcut : `${toggle}.click()`);
+  const details = await page.waitFor(`(() => {
+    const card = ${popup};
+    if (!card?.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true }) ||
+      getComputedStyle(card.closest('[role=dialog]')).opacity !== '1' ||
+      !card.innerText.includes('Master') || !card.innerText.includes('Model')) return false;
+    const box = card.getBoundingClientRect();
+    if (box.width < 220 || box.height < 160 || box.left < 0 || box.right > innerWidth + 1) return false;
+    const ids = Array.from(card.querySelectorAll('[data-thread-details-block-id]'), (el) => el.dataset.threadDetailsBlockId);
+    return ['orchestrator','workers','actions','goals','sideChats','automation'].every(id => ids.includes(id)) &&
+      !ids.some(id => ['branch','openIn','git','repositories','scripts','servers'].includes(id)) &&
+      card.querySelector('[aria-label="Move Workers"]');
+  })()`);
+  assert(details, "Orchestrator details omitted coordination blocks, leaked workspace controls or failed to open");
+  await page.shot(orbit ? "e2e-15j-orbit-orchestrator-details" : "e2e-02-orchestrator-details");
+  if (!orbit) {
+    const customize = `Array.from(${popup}.querySelectorAll('button')).find(el => el.innerText.trim() === 'Choose what to show')`;
+    const item = `Array.from(document.querySelectorAll('[role=menuitemcheckbox]')).find(el => el.innerText.trim() === 'Workers')`;
+    const reset = `Array.from(document.querySelectorAll('[role=menuitem]')).find(el => el.innerText.trim() === 'Reset to default')`;
+    const workers = `${popup}.querySelector('[data-thread-details-block-id=workers]')`;
+    await page.eval(`${customize}.click()`);
+    assert(await page.waitFor(item), "Missing details customization menu");
+    await page.eval(`${item}.click()`);
+    assert(await page.waitFor(`!${workers} && ${customize}`), "Could not hide Workers");
+    await sleep(300);
+    if (!await page.eval(`Boolean(${item})`)) await page.eval(`${customize}.click()`);
+    assert(await page.waitFor(reset), "Missing details reset");
+    await page.eval(`${reset}.click()`);
+    assert(await page.waitFor(`${workers} && !(${reset})`), "Could not restore Workers");
   }
+  await page.eval(orbit ? shortcut : `${toggle}.click()`);
+  assert(await page.waitFor(`!${popup}`), "Orchestrator details did not dismiss");
+}
+
+async function verifyWorkSurfaces(page: CdpPage) {
+  const panel = "document.querySelector('[data-echo-orchestrator-right-panel]')";
+  for (const [kind,label,content] of [
+    ["workers", "Workers", "No workers in this scope yet"],
+    ["activity", "Activity", "No activity yet"],
+    ["side-chat", "Side chat", "Start side chat"],
+  ]) {
+    const option = `document.querySelector('[data-echo-surface-option="${kind}"]')`;
+    assert(await page.waitFor(option), "Missing " + kind + " launcher option");
+    await page.eval(`${option}.click()`);
+    assert(await page.waitFor(`${panel}?.innerText.includes('${content}') &&
+      ${panel}.querySelector('[role=tab][aria-selected=true]')?.innerText === '${label}'`), "Opening " + kind + " did not activate its own surface");
+    if (kind === "side-chat") {
+      await page.eval(`Array.from(${panel}.querySelectorAll('button')).find(el=>el.innerText.trim()==='Start side chat').click()`);
+      assert(await page.waitFor(`${panel}.querySelector('[data-echo-side-chat] [contenteditable=true]') &&
+        ${panel}.innerText.includes('Read only') &&
+        document.querySelector('[data-echo-orchestrator-chat] [contenteditable=true]')`), "Clarification fork did not leave two independent composers available");
+      await page.shot("e2e-02a-orchestrator-clarification");
+    }
+    await page.eval(`${panel}.querySelector('[aria-label="Close ${label} tab"]').click()`);
+    assert(await page.waitFor(`!${panel}`), "Last surface did not close the panel");
+    await page.eval(`document.querySelector('[data-echo-orchestrator-view] [data-right-panel-toggle]').click()`);
+  }
+  assert(await page.waitFor("document.querySelector('[data-echo-surface-launcher]')"), "Missing launcher after checking work surfaces");
+}
+
+async function verifySidebarAppearance(page: CdpPage, baseUrl: string): Promise<void> {
+  const appearance = baseUrl + "/settings/appearance";
+  const spaces = 'document.querySelector(\'[data-app-sidebar] [data-sidebar-section="spaces"]\')';
+  const customize = (name: string) => `document.querySelector('[aria-label="Customize ${name}"]')`;
+  const reset = (name: string) => `document.querySelector('[aria-label="Reset ${name} to default"]')`;
+  const open = async (name: string) => {
+    assert(await page.waitFor(customize(name)), "Cannot customize " + name);
+    await page.eval(`${customize(name)}.click()`);
+    const ready = name === "Sections" ? "[data-section-handle]" : "[data-layout-line=hidden]";
+    assert(await page.waitFor(`document.querySelector('${ready}')`), "Missing editor for " + name);
+  };
+  const done = async () => {
+    await page.eval(`Array.from(document.querySelectorAll('[role=dialog] button')).find(el => el.innerText === 'Done').click()`);
+    assert(await page.waitFor(`!document.querySelector('[data-section-handle], [data-layout-line]')`), "Sidebar editor stayed open");
+  };
+  const key = async (selector: string, key: string) => {
+    await page.eval(`document.querySelector('${selector}').dispatchEvent(new KeyboardEvent('keydown', { bubbles: true, cancelable: true, key: '${key}' }))`);
+  };
+  await page.goto(appearance);
+  const items = ["Sections", "Space rows", "Action rows", "Goal rows", "Thread rows"];
+  assert(await page.waitFor(`${spaces} && !document.querySelector('[aria-label="Sidebar layout preset"]') &&
+    [${items.map(customize).join(",")}].every((item,i,all) => item && (!i || all[i-1].compareDocumentPosition(item) & Node.DOCUMENT_POSITION_FOLLOWING))`),
+  "Expected five ordered native sidebar settings");
+  await page.eval(`${customize("Sections")}.scrollIntoView({ block: 'center', behavior: 'instant' })`);
+  await page.shot("e2e-05d-sidebar-appearance");
+
+  await open("Sections");
+  const visible = '[data-section-lane=visible] [data-section-handle=spaces]';
+  const hidden = '[data-section-lane=hidden] [data-section-handle=spaces]';
+  // Escape cancels a real drag without closing the dialog or persisting a drop.
+  await sleep(220);
+  await page.shot("e2e-05d-sidebar-sections");
+  const drag = await page.eval<{ x: number; y: number; dest: number }>(`(() => {
+    const source = document.querySelector('${visible}').getBoundingClientRect();
+    const target = document.querySelector('[data-section-lane=hidden]').getBoundingClientRect();
+    return { x: source.x + 12, y: source.y + source.height / 2, dest: target.x + 20 };
+  })()`);
+  await page.mouse("mousePressed", drag.x, drag.y);
+  await page.mouse("mouseMoved", drag.x + 12, drag.y);
+  await page.mouse("mouseMoved", drag.dest, drag.y);
+  assert(await page.waitFor(`document.querySelector('${visible}[aria-pressed=true]')`), "Section drag did not start");
+  await page.pressEscape();
+  await page.mouse("mouseReleased", drag.dest, drag.y);
+  assert(await page.waitFor(`document.querySelector('${visible}:not([aria-pressed=true])') && ${spaces}`), "Escape did not cancel the section drag");
+  // The cancelled overlay can still be animating. Activate the new sensor
+  // before moving onto the drop lane so a fast release cannot skip onMove.
+  await page.mouse("mousePressed", drag.x, drag.y);
+  await page.mouse("mouseMoved", drag.x + 12, drag.y);
+  assert(await page.waitFor(`document.querySelector('${visible}[aria-pressed=true]')`), "Second section drag did not start");
+  await page.mouse("mouseMoved", drag.dest, drag.y);
+  assert(await page.waitFor(`document.querySelector('[data-section-lane=hidden]').classList.contains('ring-1')`),
+    "Section drag did not reach Hidden");
+  await page.mouse("mouseReleased", drag.dest, drag.y);
+  assert(await page.waitFor(`document.querySelector('${hidden}') && !${spaces}`), "Dropping Spaces into Hidden did not update the sidebar");
+  await key(hidden, "ArrowLeft");
+  assert(await page.waitFor(`document.querySelector('${visible}') && ${spaces}`), "Keyboard restore did not show Spaces");
+  await key(visible, "ArrowUp");
+  assert(await page.waitFor(`document.querySelector('[data-section-handle]').dataset.sectionHandle === 'spaces'`), "Section reorder failed");
+  // After a drag T3 suppresses synthetic clicks until the next pointer press.
+  const eye = await page.eval<{ x: number; y: number }>(`(() => {
+    const box = document.querySelector('[aria-label="Hide Spaces"]').getBoundingClientRect();
+    return { x: box.x + box.width / 2, y: box.y + box.height / 2 };
+  })()`);
+  await page.mouse("mousePressed", eye.x, eye.y);
+  await page.mouse("mouseReleased", eye.x, eye.y);
+  assert(await page.waitFor(`document.querySelector('${hidden}') && !${spaces}`), "Hiding Spaces did not update the sidebar");
+  await page.eval(`Array.from(document.querySelectorAll('[role=dialog] button')).find(el => el.innerText === 'Inside a Space').click()`);
+  assert(await page.waitFor(`document.querySelector('[data-section-handle=goals]') &&
+    !document.querySelector('[data-section-handle=spaces], [aria-label="Threads at Root"]')`), "Wrong sections inside a Space");
+  await done();
+  await open("Space rows");
+  await key("[data-layout-key=projects]", "ArrowUp");
+  const counts = `document.querySelector('[data-layout-key=projects][data-layout-item-line=bottom]') &&
+    document.querySelector('[data-preview-kind=spaceRow]')?.innerText.includes('2 projects')`;
+  assert(await page.waitFor(counts), "Row preview did not follow keyboard editing");
+  await done();
+  await page.goto(appearance);
+  assert(await page.waitFor(`${reset("Sections")} && ${reset("Space rows")} && !${spaces}`), "Sidebar edits did not persist across reload");
+  await page.eval(`${reset("Sections")}.click()`);
+  assert(await page.waitFor(`${spaces} && !${reset("Sections")} && ${reset("Space rows")}`), "Resetting sections changed row preferences");
+
+  for (const [name, kind] of [["Space rows","spaceRow"], ["Action rows","actionRow"], ["Goal rows","goalRow"], ["Thread rows",null]] as const) {
+    await open(name);
+    assert(await page.waitFor(`document.querySelectorAll('[data-layout-line]').length === 4 &&
+      document.querySelector('[aria-label="Preview width"]') && document.querySelector('[data-layout-key=title]')`), "Missing native controls for " + name);
+    if (kind) {
+      assert(await page.waitFor(`document.querySelectorAll('[data-preview-kind=${kind}]').length === 5`), "Missing real preview rows for " + name);
+    } else {
+      assert(await page.eval(`document.querySelector('[data-layout-key=projectName]') &&
+        !document.querySelector('[data-layout-key=projects], [data-preview-kind]')`), "Echo row settings leaked into thread rows");
+    }
+    if (kind === "spaceRow") {
+      assert(await page.eval(`Boolean(${counts})`), "Custom Space row was lost on reload");
+      const grip = '[aria-label="Preview width"]';
+      const width = `Number(document.querySelector('${grip}').getAttribute('aria-valuenow'))`;
+      const before = await page.eval<number>(width);
+      await key(grip, "ArrowLeft");
+      assert(await page.waitFor(`${width} < ${before}`), "Keyboard resize failed");
+      await page.shot("e2e-05e-space-rows");
+      await page.resize(390, 844, true);
+      assert(await page.waitFor(`document.querySelectorAll('[data-preview-kind=spaceRow]').length === 5 &&
+        Array.from(document.querySelectorAll('[data-preview-kind=spaceRow]')).every(el => {
+          const box = el.getBoundingClientRect();
+          return box.width > 0 && box.left >= 0 && box.right <= innerWidth + 1;
+        })`), "Space preview did not fit the mobile dialog");
+      await page.shot("e2e-05f-space-rows-mobile");
+      await page.resize(1440, 900, false);
+    }
+    if (kind === "actionRow") {
+      const row = `document.querySelector('[data-preview-kind=actionRow]')`;
+      assert(await page.eval(`${row}.innerText.includes('Goal due') && ${row}.innerText.includes('Studio')`), "Missing Action deadline or Space");
+      await page.eval(`Array.from(document.querySelectorAll('[role=dialog] button')).find(el => el.innerText === 'Inside a Space').click()`);
+      assert(await page.waitFor(`${row}.innerText.includes('Ship the redesigned') && !${row}.innerText.includes('Studio')`), "Scoped Action preview did not switch to its Goal");
+    }
+    await done();
+  }
+  await page.eval(`${reset("Space rows")}.click()`);
+  assert(await page.waitFor(`!${reset("Space rows")} && ${spaces}`), "Reset Space rows failed");
 }
 
 async function verifyBriefMenu(page: CdpPage, scope: string) {
@@ -1015,7 +1212,7 @@ async function verifySpaceAppearance(page: CdpPage, baseUrl: string, spaceId: st
 }
 
 async function main(): Promise<void> {
-  assert(Fs.existsSync(SERVER_BIN), `Built server binary missing at ${SERVER_BIN}`);
+  assert(Fs.existsSync(WEB_CLIENT), `Built web client missing at ${WEB_CLIENT}`);
   const port = await getFreePort();
   const dataRoot = Fs.mkdtempSync(Path.join(Os.tmpdir(), "echo-e2e-srv-"));
   const baseDir = Path.join(dataRoot, "t3");
@@ -1026,16 +1223,8 @@ async function main(): Promise<void> {
   const baseUrl = `http://127.0.0.1:${port}`;
 
   console.log(`[e2e] Starting Echo Master on ${baseUrl}...`);
-  const srv = spawn(
-    Process.execPath,
-    [SERVER_BIN, "--host", "127.0.0.1", "--port", String(port), "--base-dir", baseDir, "--no-browser"],
-    {
-      cwd: dataRoot,
-      env: { ...Process.env, ECHO_HOME: echoHome, T3CODE_NO_BROWSER: "1" },
-      stdio: ["ignore", "pipe", "pipe"],
-    },
-  );
-  const { waitForPairing, logTail } = observeMaster(srv);
+  const fixture = launchFixture(dataRoot, port, "e2e");
+  const { child: srv, waitForPairing, logTail } = fixture;
   let page: CdpPage | null = null;
   try {
     const pairingToken = await waitForPairing();
@@ -1046,7 +1235,7 @@ async function main(): Promise<void> {
     const fontCssRes = await fetch(`${baseUrl}/fonts/inter.css`);
     assert(fontCssRes.ok, `/fonts/inter.css returned ${fontCssRes.status}`);
 
-    page = await openBrowser(1440, 900);
+    page = await openBrowser(fixture.browserRequest, 1440, 900);
 
     // 1. Pairing screen branding check
     await page.goto(baseUrl, 1500);
@@ -1231,6 +1420,7 @@ async function main(): Promise<void> {
     assert(orchViewCheck.orchScopeAll, "Full-stage Root Orchestrator missing data-echo-orch-scope='all'");
     assert(!orchViewCheck.hasBackBoardBtn, "OrchestratorView still renders an unwanted '← Board' header button");
     assert(orchViewCheck.hasThreadPath, "Expected an icon-only Root button and a switchable Orchestrator title");
+    await verifyOrchestratorDetails(page, false);
 
     // Open right panel inside full-stage Orchestrator -> MUST show T3 "Open a surface" launcher (Actions & Goals), NOT auto-open Actions!
     await page.eval(`document.querySelector('[data-right-panel-toggle]')?.click()`);
@@ -1262,6 +1452,7 @@ async function main(): Promise<void> {
     );
     await sleep(150);
     await page.shot("e2e-02a-orchestrator-surface-launcher");
+    await verifyWorkSurfaces(page);
 
     // Pick Actions from the surface launcher & verify T3-cohesive single header + resize wider than 640px
     await page.eval(`document.querySelector('[data-echo-surface-option="actions"]')?.click()`);
@@ -2043,11 +2234,8 @@ async function main(): Promise<void> {
     }
 
     const rootMcpFile = Path.join(echoHome, "orchestrators", "root", ".mcp.json");
-    assert(Fs.existsSync(rootMcpFile), `Expected Root .mcp.json at ${rootMcpFile}`);
-    const rootMcpCfg = JSON.parse(Fs.readFileSync(rootMcpFile, "utf8")) as {
-      mcpServers?: { echo?: { headers?: { Authorization?: string } } };
-    };
-    const rootAuthHeader = rootMcpCfg.mcpServers?.echo?.headers?.Authorization ?? "";
+    assert(!Fs.existsSync(rootMcpFile), "MCP credentials must stay out of workspaces.");
+    const rootAuthHeader = await fixtureBearer(srv, Path.dirname(rootMcpFile));
     assert(rootAuthHeader.startsWith("Bearer "), "Missing Root MCP bearer token");
 
     // Verify Streamable HTTP MCP transport routes on real Master server:
@@ -2069,49 +2257,14 @@ async function main(): Promise<void> {
       `Expected DELETE /api/echo/mcp to return 204 No Content, got ${mcpDeleteRes.status}`,
     );
 
-    // Verify Echo registered `mcpServers.echo` inside T3 Code's native per-project ServerSettings
-    // (required for Codex, Claude, ACP, Cursor, OpenCode) with bearer token redacted in settings.json.
+    // Provider sessions never add tools or credentials to Project settings.
     const settingsJsonFile = [
       Path.join(baseDir, "userdata", "settings.json"),
       Path.join(baseDir, "settings.json"),
     ].find((candidate) => Fs.existsSync(candidate));
-    assert(Boolean(settingsJsonFile), `Expected T3 settings.json under ${baseDir}`);
-    const settingsRawText = Fs.readFileSync(settingsJsonFile!, "utf8");
-    const rootRawToken = rootAuthHeader.replace(/^Bearer\s+/i, "");
-    assert(
-      !settingsRawText.includes(rootRawToken),
-      "T3 settings.json must NEVER store the Echo MCP bearer token in plaintext!",
-    );
-    const settingsParsed = JSON.parse(settingsRawText) as {
-      projectSettingsOverrides?: Record<
-        string,
-        {
-          mcpServers?: {
-            echo?: {
-              enabled?: boolean;
-              transport?: {
-                type?: string;
-                url?: string;
-                headers?: Array<{ name: string; value: string; sensitive?: boolean; valueRedacted?: boolean }>;
-              };
-            };
-          };
-        }
-      >;
-    };
-    const registeredEchoEntries = Object.values(settingsParsed.projectSettingsOverrides ?? {}).filter(
-      (entry) =>
-        entry.mcpServers?.echo?.enabled === true &&
-        entry.mcpServers.echo.transport?.type === "http" &&
-        entry.mcpServers.echo.transport.url === `${baseUrl}/api/echo/mcp` &&
-        entry.mcpServers.echo.transport.headers?.some(
-          (h) => h.name === "Authorization" && h.sensitive === true && h.valueRedacted === true && h.value === "",
-        ),
-    );
-    assert(
-      registeredEchoEntries.length >= 2,
-      `Expected at least Root + Space Echo MCP registrations in T3 settings.json, found ${registeredEchoEntries.length}`,
-    );
+    const settingsRawText = settingsJsonFile ? Fs.readFileSync(settingsJsonFile, "utf8") : "";
+    assert(!settingsRawText.includes(rootAuthHeader.slice(7)), "Leaked a session token to settings.");
+    assert(!settingsRawText.includes("/api/echo/mcp"), "Echo should not be a Project MCP server.");
 
     const callMcp = async (
       auth: string,
@@ -2164,12 +2317,7 @@ async function main(): Promise<void> {
     const builderSettingsFile = Path.join(echoHome, "widget-builders", "fip-radio", ".claude", "settings.local.json");
     assert(Fs.existsSync(builderSettingsFile), `Expected widget builder settings at ${builderSettingsFile}`);
     const builderMcpFile = Path.join(echoHome, "widget-builders", "fip-radio", ".mcp.json");
-    assert(Fs.existsSync(builderMcpFile), `Expected widget builder .mcp.json at ${builderMcpFile}`);
-    const builderAuthHeader =
-      (JSON.parse(Fs.readFileSync(builderMcpFile, "utf8")) as {
-        mcpServers?: { echo?: { headers?: { Authorization?: string } } };
-      }).mcpServers?.echo?.headers?.Authorization ?? "";
-    assert(builderAuthHeader.startsWith("Bearer ") && builderAuthHeader !== rootAuthHeader, "Widget builder must have its own isolated MCP token");
+    assert(!Fs.existsSync(builderMcpFile), "MCP credentials must stay out of workspaces.");
 
     // CRITICAL: While status === "building", widget MUST NOT appear on Root Board AND boards.placeWidget MUST reject it!
     await page.goto(`${baseUrl}/echo`, 1200);
@@ -2228,6 +2376,10 @@ async function main(): Promise<void> {
     await setBuildingWidgetAppearance(page);
 
     // Failed build attempt via widget builder token MUST stay 'building' and NOT appear on any board!
+    // Starting the native builder invalidates earlier leases for this workspace.
+    // Issue this provider session after the builder turn, just before its first tool.
+    const builderAuthHeader = await fixtureBearer(srv, Path.dirname(builderMcpFile));
+    assert(builderAuthHeader.startsWith("Bearer ") && builderAuthHeader !== rootAuthHeader, "Widget builder must have its own isolated MCP token");
     const failedUpsert = await callMcp(builderAuthHeader, "echo_upsert_widget", {
       slug: "fip-radio",
       commitMessage: "Broken draft manifest",
@@ -2266,11 +2418,11 @@ export default defineWidget({
   async read() {
     return {
       stations: [
-        { label: "FIP", streamUrl: "https://icecast.radiofrance.fr/fip-hifi.aac" },
-        { label: "FIP Jazz", streamUrl: "https://icecast.radiofrance.fr/fipjazz-hifi.aac" },
-        { label: "FIP Rock", streamUrl: "https://icecast.radiofrance.fr/fiprock-hifi.aac" },
-        { label: "FIP Groove", streamUrl: "https://icecast.radiofrance.fr/fipgroove-hifi.aac" },
-        { label: "FIP Electro", streamUrl: "https://icecast.radiofrance.fr/fipelectro-hifi.aac" },
+        { label: "FIP", streamUrl: "${baseUrl}/fixture/fip-hifi.aac" },
+        { label: "FIP Jazz", streamUrl: "${baseUrl}/fixture/fipjazz-hifi.aac" },
+        { label: "FIP Rock", streamUrl: "${baseUrl}/fixture/fiprock-hifi.aac" },
+        { label: "FIP Groove", streamUrl: "${baseUrl}/fixture/fipgroove-hifi.aac" },
+        { label: "FIP Electro", streamUrl: "${baseUrl}/fixture/fipelectro-hifi.aac" },
       ],
     };
   },
@@ -2680,11 +2832,8 @@ export default defineWidget({
 
     // 10. Real Action Detail View (via live MCP) + T3 Server Thread with ThreadGoalStrip (zero header collision!)
     const mcpFile = Path.join(echoHome, "orchestrators", seeded.spaceId, ".mcp.json");
-    assert(Fs.existsSync(mcpFile), `Expected space .mcp.json at ${mcpFile}`);
-    const mcpCfg = JSON.parse(Fs.readFileSync(mcpFile, "utf8")) as {
-      mcpServers?: { echo?: { headers?: { Authorization?: string } } };
-    };
-    const authHeader = mcpCfg.mcpServers?.echo?.headers?.Authorization ?? "";
+    assert(!Fs.existsSync(mcpFile), "MCP credentials must stay out of workspaces.");
+    const authHeader = await fixtureBearer(srv, Path.dirname(mcpFile));
     assert(authHeader.startsWith("Bearer "), "Missing space MCP bearer token");
 
     const createActionRes = await fetch(`${baseUrl}/api/echo/mcp`, {
@@ -3309,11 +3458,8 @@ export default defineWidget({
       if (!body.ok) throw new Error('ensureThread Kestrel failed: ' + JSON.stringify(body.error));
     })()`);
     const kestrelMcpFile = Path.join(echoHome, "orchestrators", orbitSeed.space2Id, ".mcp.json");
-    assert(Fs.existsSync(kestrelMcpFile), `Expected Kestrel .mcp.json at ${kestrelMcpFile}`);
-    const kestrelMcpCfg = JSON.parse(Fs.readFileSync(kestrelMcpFile, "utf8")) as {
-      mcpServers?: { echo?: { headers?: { Authorization?: string } } };
-    };
-    const kestrelAuthHeader = kestrelMcpCfg.mcpServers?.echo?.headers?.Authorization ?? "";
+    assert(!Fs.existsSync(kestrelMcpFile), "MCP credentials must stay out of workspaces.");
+    const kestrelAuthHeader = await fixtureBearer(srv, Path.dirname(kestrelMcpFile));
     assert(kestrelAuthHeader.startsWith("Bearer "), "Missing Kestrel MCP bearer token");
 
     const kestrelActionRes = await fetch(`${baseUrl}/api/echo/mcp`, {
@@ -4114,6 +4260,7 @@ export default defineWidget({
     );
     assert(orbitCanvasChatReady, "Pressing 'C' in Orbit did not open unboxed Open-Canvas Orchestrator conversation");
     await sleep(350);
+    await verifyOrchestratorDetails(page, true);
     const orbitCanvasCheck = await page.eval<{
       hasTopRightBackBtn: boolean;
       hasLeftBackBtn: boolean;
@@ -4141,6 +4288,7 @@ export default defineWidget({
     await verifyOrbitPath(page, "sheet");
     await page.shot("e2e-15i-orbit-sheet");
     await page.resize(320, 720, true);
+    assert(await page.waitFor("matchMedia('(width: 320px)').matches && document.querySelector('[data-orbit-chat-back]')"), "Orbit conversation did not settle at 320px");
     await verifyOrbitPath(page, "conversation on small phone");
     await page.shot("e2e-15i-orbit-sheet-phone");
     await page.resize(1440, 900, false);
@@ -4282,15 +4430,23 @@ export default defineWidget({
       `Uncaught browser console errors/exceptions during Orbit E2E:\n${page.consoleErrors.join("\n")}`,
     );
     console.log("[e2e] PASS 11/11: Complete Orbit / Overview experience verified (Root, Focus, Drag-Cluster, Cluster Zoom, Layouts, Space, Goal, Action Stage, Board Face, Unboxed Open-Canvas Chat, Settings Backdrop, Portrait/Phone/Light, V toggle) with 0 console errors.");
+    await verifyFixtureTurns(fixture, baseUrl, await page.cookies(baseUrl));
     console.log("\n[e2e] ALL 11 END-TO-END CHECKS PASSED!");
+  } catch (error) {
+    if (page) {
+      await page.shot("e2e-failure").catch(() => undefined);
+      if (page.consoleErrors.length) console.error(page.consoleErrors.slice(-5));
+    }
+    throw error;
   } finally {
-    if (page) await page.close();
-    srv.kill();
-    await sleep(400);
     try {
-      Fs.rmSync(dataRoot, { recursive: true, force: true });
-    } catch {
-      // ignore Windows handle cleanup delay
+      if (page) await page.close();
+    } finally {
+      try {
+        await fixture.finish();
+      } finally {
+        await Fs.promises.rm(dataRoot, { recursive: true, force: true, maxRetries: 8, retryDelay: 250 });
+      }
     }
   }
 }

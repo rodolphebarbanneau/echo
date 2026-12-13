@@ -64,7 +64,7 @@ import {
   formatSnoozedUntilLabel,
   acceptsActionReply,
   actionDecision,
-  isThreadDecision,
+  canAskAboutDecision,
   canReopenAction,
   resolveRecommendedOptionId,
   type SnoozePreset,
@@ -155,6 +155,7 @@ function actionResolutionSummary(action: Action): string | null {
   }
   if (action.status === "resolved") {
     const optionLabel = resolvedOptionLabel(action);
+    if (actionDecision(action) === "manual") return optionLabel ?? "Resolved";
     if (optionLabel) {
       return action.resolution?.savedRule ? `${optionLabel} · Rule saved` : optionLabel;
     }
@@ -305,9 +306,10 @@ export function ActionsSurface({
       action.ask.toLowerCase().includes(q) ||
       action.summary.toLowerCase().includes(q) ||
       spaceName.includes(q) ||
-      (action.resolution?.note?.toLowerCase().includes(q) ?? false) ||
-      (action.resolution?.rationale?.toLowerCase().includes(q) ?? false) ||
-      (action.resolution?.savedRule?.toLowerCase().includes(q) ?? false) ||
+      (actionDecision(action) !== "manual" &&
+        (action.resolution?.note?.toLowerCase().includes(q) ||
+          action.resolution?.rationale?.toLowerCase().includes(q) ||
+          action.resolution?.savedRule?.toLowerCase().includes(q))) ||
       optionMatch
     );
   });
@@ -679,12 +681,16 @@ export function ActionDetailSurface({
     submitting.current = true;
     setBusy(true);
     try {
-      await mutate<Action>(ECHO_RPC_METHODS.actionsResolve, {
+      const saved = await mutate<Action>(ECHO_RPC_METHODS.actionsResolve, {
         actionId: action.id,
         resolution: { optionId },
       });
       sideChat.clearAttached();
-      toastManager.add({ title: "Action resolved", description: action.ask, type: "success" });
+      toastManager.add(
+        saved.deliveryId
+          ? { title: "Answer saved", description: "Echo is tracking delivery to the worker." }
+          : { title: "Action resolved", description: action.ask, type: "success" },
+      );
     } catch (err) {
       toastManager.add({
         title: "Couldn't resolve Action",
@@ -844,7 +850,7 @@ export function ActionDetailSurface({
         </div>
 
         <div className="flex shrink-0 items-center gap-1">
-          {onDiscussInChat ? (
+          {decision !== "manual" && onDiscussInChat ? (
             <Button
               variant="ghost-muted"
               size="xs"
@@ -1085,13 +1091,9 @@ export function ActionDetailSurface({
                   <CheckCircle2Icon className="mt-0.5 size-3.5 shrink-0 text-success" />
                 )}
                 <div className="min-w-0 flex-1 space-y-1">
-                  <p className="font-medium wrap-anywhere text-foreground">
-                    {resolved.headline}
-                  </p>
+                  <p className="font-medium wrap-anywhere text-foreground">{resolved.headline}</p>
                   {resolved.rationale ? (
-                    <p className="leading-relaxed text-muted-foreground">
-                      {resolved.rationale}
-                    </p>
+                    <p className="leading-relaxed text-muted-foreground">{resolved.rationale}</p>
                   ) : null}
                 </div>
               </div>
@@ -1122,7 +1124,7 @@ export function ActionDetailSurface({
                 </div>
               ) : null}
 
-              {action.resolution?.sideChatNote ? (
+              {decision !== "manual" && action.resolution?.sideChatNote ? (
                 <div className="flex items-start gap-1.5 rounded-lg border border-border/70 bg-muted/60 px-2.5 py-1.5 text-2xs">
                   <PaperclipIcon className="mt-0.5 size-3 shrink-0 text-muted-foreground" />
                   <span className="whitespace-pre-wrap text-muted-foreground">
@@ -1202,11 +1204,13 @@ export function ActionDetailSurface({
           ) : null}
 
           {/* Persisted Ask-first Q&A + Thread Side-Chat link */}
-          <AskFirst
-            sideChat={sideChat}
-            readOnly={!isOpen || isThreadDecision(decision)}
-            canAttach={false}
-          />
+          {decision !== "manual" && (
+            <AskFirst
+              sideChat={sideChat}
+              readOnly={!isOpen || !canAskAboutDecision(decision)}
+              canAttach={false}
+            />
+          )}
         </div>
       </ScrollArea>
     </div>

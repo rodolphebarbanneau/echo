@@ -42,6 +42,7 @@ export class CheckVerifier {
   private readonly gateway: T3Gateway;
   private readonly onCheckChanged: ((check: GoalCheck) => void) | undefined;
   private timer: ReturnType<typeof setInterval> | null = null;
+  private generation = 0;
   private readonly pending = new Map<
     GoalCheckId,
     {
@@ -69,6 +70,8 @@ export class CheckVerifier {
   }
 
   stop(): void {
+    this.generation++;
+    this.pending.clear();
     if (this.timer) {
       clearInterval(this.timer);
       this.timer = null;
@@ -79,12 +82,25 @@ export class CheckVerifier {
     return this.verifyChecks(this.store.listActiveVerifiableChecks());
   }
 
-  async verifyChecksForThread(environmentId: EnvironmentId, threadId: ThreadId) {
+  async verifyChecksForThread(
+    environmentId: EnvironmentId,
+    threadId: ThreadId,
+    current?: (check: GoalCheck) => boolean,
+    saveProof?: (result: VerificationResult) => void,
+  ) {
+    const revision = this.store.getThreadAssignment(environmentId, threadId)?.revision;
     const links = this.store.listOwnedWorkLinks(environmentId, threadId, true);
-    if (links.length === 0) return [];
-    const checkIds = new Set(links.map((link) => link.checkId));
+    if (!revision || links.length === 0) return [];
+    const checkLinks = new Map(links.map((link) => [link.checkId, link.id]));
     return this.verifyChecks(
-      this.store.listActiveVerifiableChecks().filter((c) => checkIds.has(c.id)),
+      this.store.listActiveVerifiableChecks().filter((c) => checkLinks.has(c.id)),
+      (check) =>
+        (!current || current(check)) &&
+        this.store.getThreadAssignment(environmentId, threadId)?.revision === revision &&
+        this.store
+          .listOwnedWorkLinks(environmentId, threadId, true)
+          .some((link) => link.checkId === check.id && checkLinks.get(check.id) === link.id),
+      saveProof,
     );
   }
 
@@ -94,12 +110,21 @@ export class CheckVerifier {
     return this.verifyChecks(this.store.listChecksForGoal(goalId));
   }
 
-  private async verifyChecks(checks: ReadonlyArray<GoalCheck>) {
+  private async verifyChecks(
+    checks: ReadonlyArray<GoalCheck>,
+    current?: (check: GoalCheck) => boolean,
+    saveProof?: (result: VerificationResult) => void,
+  ) {
+    const generation = this.generation;
     const results: Array<VerificationResult> = [];
     for (const check of checks) {
       if (check.status !== "active" || check.verifierConfig.kind === "none") continue;
       try {
-        results.push(await this.verifyCheck(check.id));
+        // An existing check may be mid-flight. A scoped verification cannot adopt
+        // evidence collected before the worker settled.
+        if (current && this.pending.has(check.id)) await this.pending.get(check.id)!.result;
+        if (generation !== this.generation) break;
+        results.push(await this.verifyCheck(check.id, current, saveProof));
       } catch (err) {
         results.push({
           checkId: check.id,
@@ -112,7 +137,11 @@ export class CheckVerifier {
     return results;
   }
 
-  async verifyCheck(checkId: GoalCheckId): Promise<VerificationResult> {
+  async verifyCheck(
+    checkId: GoalCheckId,
+    current?: (check: GoalCheck) => boolean,
+    saveProof?: (result: VerificationResult) => void,
+  ): Promise<VerificationResult> {
     const check = this.store.getCheck(checkId);
     if (!check) {
       throw new Error(`GoalCheck not found: ${checkId}`);
@@ -132,8 +161,23 @@ export class CheckVerifier {
 
     const snapshot = canonicalJson(check);
     const pending = this.pending.get(checkId);
-    if (pending?.snapshot === snapshot) return pending.result;
-    const result = this.verifySnapshot(check, snapshot);
+    if (current && !current(check))
+      return {
+        checkId,
+        verified: false,
+        proofText: "Worker or check changed.",
+        skippedReason: "stale",
+      };
+    if (pending?.snapshot === snapshot) {
+      if (!current) return pending.result;
+      return {
+        checkId,
+        verified: false,
+        proofText: "A verification is in progress.",
+        skippedReason: "busy",
+      };
+    }
+    const result = this.verifySnapshot(check, snapshot, current, saveProof);
     this.pending.set(checkId, { snapshot, result });
     try {
       return await result;
@@ -144,10 +188,18 @@ export class CheckVerifier {
 
   private hasActiveSpace(check: GoalCheck): boolean {
     const goal = this.store.getGoal(check.goalId);
-    return !!goal && this.store.getSpace(goal.spaceId)?.status === "active";
+    return (
+      !!goal && goal.status !== "paused" && this.store.getSpace(goal.spaceId)?.status === "active"
+    );
   }
 
-  private async verifySnapshot(check: GoalCheck, snapshot: string): Promise<VerificationResult> {
+  private async verifySnapshot(
+    check: GoalCheck,
+    snapshot: string,
+    current?: (check: GoalCheck) => boolean,
+    saveProof?: (result: VerificationResult) => void,
+  ): Promise<VerificationResult> {
+    const generation = this.generation;
     const checkId = check.id;
     const evaluation: Omit<VerificationResult, "checkId"> = await this.evaluateConfig(check).catch(
       (err: unknown) => ({
@@ -157,7 +209,13 @@ export class CheckVerifier {
       }),
     );
     // Checks can be edited, held, manually attested or deleted during the worker round trip.
-    if (canonicalJson(this.store.getCheck(checkId)) !== snapshot || !this.hasActiveSpace(check)) {
+    if (
+      this.generation !== generation ||
+      !this.store.database.db.isOpen ||
+      (current && !current(check)) ||
+      canonicalJson(this.store.getCheck(checkId)) !== snapshot ||
+      !this.hasActiveSpace(check)
+    ) {
       return {
         checkId,
         verified: false,
@@ -174,8 +232,24 @@ export class CheckVerifier {
       };
     }
 
+    // Saving a final passing check can auto-achieve the Goal. A restart
+    // would then skip the Goal, leaving the originating worker without proof.
+    const result = this.store.atomic(() => {
+      const applied = this.applyEvaluation(check, evaluation);
+      saveProof?.(applied);
+      return applied;
+    });
+    const updated = this.store.getCheck(check.id);
+    if (updated && updated.met !== check.met) this.onCheckChanged?.(updated);
+    return result;
+  }
+
+  private applyEvaluation(
+    check: GoalCheck,
+    evaluation: Omit<VerificationResult, "checkId">,
+  ): VerificationResult {
+    const checkId = check.id;
     const now = nowIso();
-    const prevMet = check.met;
     const run = { lastVerifiedAt: now, lastCommandResult: evaluation.lastCommandResult ?? null };
 
     if (evaluation.verified) {
@@ -243,7 +317,7 @@ export class CheckVerifier {
       }
 
       // decider === "echo" and not heldOpen -> mark met with verifier proof
-      const updated = this.store.updateCheck("system:check_verifier", "verifier", check.id, {
+      this.store.updateCheck("system:check_verifier", "verifier", check.id, {
         met: true,
         proofKind: "verifier",
         proofText: evaluation.proofText,
@@ -251,13 +325,12 @@ export class CheckVerifier {
         proofAt: now,
         ...run,
       });
-      if (!prevMet) this.onCheckChanged?.(updated);
       return { checkId, verified: true, proofText: evaluation.proofText };
     }
 
     // Verifier returned false: if previously met via verifier, reopen check (and all_checks Goal)!
     if (check.met && check.proofKind === "verifier") {
-      const updated = this.store.updateCheck("system:check_verifier", "verifier", check.id, {
+      this.store.updateCheck("system:check_verifier", "verifier", check.id, {
         met: false,
         proofKind: null,
         proofText: `Reopened: ${evaluation.proofText}`,
@@ -265,7 +338,6 @@ export class CheckVerifier {
         proofAt: null,
         ...run,
       });
-      this.onCheckChanged?.(updated);
     } else {
       this.store.updateCheck("system:check_verifier", "verifier", check.id, {
         ...(!check.met ? { met: false } : {}),
@@ -282,34 +354,15 @@ export class CheckVerifier {
       case "none":
         return { verified: false, proofText: "No verifier.", skippedReason: "none" };
 
-      case "pr_merged": {
-        const pr = await this.gateway.readPullRequest(
-          cfg.environmentId,
-          cfg.projectId,
-          cfg.pullRequestNumber,
-        );
-        if (!pr) {
-          return { verified: false, proofText: `PR #${cfg.pullRequestNumber} not found.` };
-        }
-        if (pr.state === "merged") {
-          return {
-            verified: true,
-            proofText: `PR #${pr.number} (${pr.repository}) merged at ${pr.headSha.slice(0, 7)}.`,
-          };
-        }
-        return {
-          verified: false,
-          proofText: `PR #${pr.number} is currently "${pr.state}" (not merged).`,
-        };
-      }
-
+      case "pr_merged":
       case "ci_green": {
         if (cfg.pullRequestNumber === undefined) {
           return {
             verified: false,
-            proofText: cfg.branch
-              ? `CI check on branch "${cfg.branch}" awaits an associated pull request number to verify CI status.`
-              : "CI verifier requires a pullRequestNumber (or branch with an open PR).",
+            proofText:
+              cfg.kind === "ci_green" && cfg.branch
+                ? `CI check on branch "${cfg.branch}" awaits an associated pull request number to verify CI status.`
+                : "CI verifier requires a pullRequestNumber (or branch with an open PR).",
           };
         }
         const pr = await this.gateway.readPullRequest(
@@ -320,7 +373,33 @@ export class CheckVerifier {
         if (!pr) {
           return { verified: false, proofText: `PR #${cfg.pullRequestNumber} not found.` };
         }
-        if (pr.allChecksGreen) {
+        if (
+          pr.number !== cfg.pullRequestNumber ||
+          !pr.headSha.trim() ||
+          (cfg.repository && pr.repository !== cfg.repository)
+        ) {
+          return {
+            verified: false,
+            proofText: "The pull request or its revision could not be verified.",
+            skippedReason: "error",
+          };
+        }
+        if (cfg.kind === "pr_merged") {
+          return pr.state === "merged"
+            ? {
+                verified: true,
+                proofText: `PR #${pr.number} (${pr.repository}) merged at ${pr.headSha.slice(0, 7)}.`,
+              }
+            : {
+                verified: false,
+                proofText: `PR #${pr.number} is currently "${pr.state}" (not merged).`,
+              };
+        }
+        if (
+          pr.allChecksGreen &&
+          pr.checks.length > 0 &&
+          pr.checks.every((c) => c.status === "ok")
+        ) {
           return {
             verified: true,
             proofText: `All ${pr.checks.length} CI check(s) green on PR #${pr.number} (${pr.headSha.slice(0, 7)}).`,

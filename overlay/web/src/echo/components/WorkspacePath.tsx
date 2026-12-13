@@ -59,7 +59,7 @@ export function WorkspaceIdentity({ space, onOpen }: WorkspaceProps) {
               aria-label={name}
               onClick={open}
               data-echo-workspace="root"
-              className="[-webkit-app-region:no-drag]"
+              className="min-w-8 [-webkit-app-region:no-drag] sm:min-w-7"
             />
           )
         }

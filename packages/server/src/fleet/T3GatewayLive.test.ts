@@ -1,38 +1,53 @@
-// oxlint-disable effecttsgo/node-builtin-import -- The fixture hosts a real HTTP and WebSocket endpoint with a native upgrade handshake.
+import { startMockT3Server } from "./loopbackT3.fixture.ts";
 import { nowIso } from "../time.ts";
-import * as Crypto from "node:crypto";
-import * as Http from "node:http";
-import type { AddressInfo, Socket } from "node:net";
-import { afterEach, describe, expect, it } from "vite-plus/test";
+import { describe, expect, it } from "vite-plus/test";
 import {
   AuthAccessTokenType,
   AuthEnvironmentBootstrapTokenType,
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
   AuthTokenExchangeGrantType,
+  CHECKPOINT_DIFF_TRUNCATED_MARKER,
   ORCHESTRATION_PROTOCOL_HEADER,
   ORCHESTRATION_PROTOCOL_VERSION_TEXT,
   ORCHESTRATION_V2_WS_METHODS,
   WS_METHODS,
 } from "@t3tools/contracts";
 import type { EnvironmentId, ProjectId, RunId, ThreadId } from "@echo/contracts";
+import { WORKER_REPORT_JSON_SCHEMA } from "@echo/contracts";
+import { prepareWorkerEffect } from "../engine/workerDispatch.ts";
+import { WORKER_REPORT_INSTRUCTION } from "../engine/WorkerReport.ts";
 import { ChangeFeed } from "../api/ChangeFeed.ts";
 import type { EchoHost } from "../host/EchoHost.ts";
 import { OrchestrationDatabase } from "../persistence/OrchestrationDatabase.ts";
 import { OrchestrationStore } from "../persistence/OrchestrationStore.ts";
-import { extractPendingRequestDetail, resolveRequestResponse, T3GatewayLive } from "./T3GatewayLive.ts";
+import {
+  extractPendingRequestDetail,
+  resolveRequestResponse,
+  T3GatewayLive,
+} from "./T3GatewayLive.ts";
 
 it("routes unsupported forms to T3 and never mirrors private questions or initial answers", () => {
   const summary = { id: "request", kind: "user_input" };
   const item = {
     type: "user_input_request",
     requestId: summary.id,
-    questions: [{
-      id: "target", header: "Target", question: "Select regions", initialAnswer: "Sensitive",
-      options: [{ label: "West", description: "Western region" }],
-    }],
+    questions: [
+      {
+        id: "target",
+        header: "Target",
+        question: "Select regions",
+        initialAnswer: "Sensitive",
+        options: [{ label: "West", description: "Western region" }],
+      },
+    ],
   };
-  const request = extractPendingRequestDetail("Worker", true, { ...summary, userOnly: true }, { turnItems: [item] });
+  const request = extractPendingRequestDetail(
+    "Worker",
+    true,
+    { ...summary, userOnly: true },
+    { turnItems: [item] },
+  );
   expect(request).toMatchObject({ userOnly: true, source: "t3_workflow", detail: "" });
   expect(request.steps).toBeUndefined();
   const duplicate = extractPendingRequestDetail("Worker", false, summary, {
@@ -62,144 +77,21 @@ it("preserves explicit provider values without another read and never fans out p
   });
   expect(response).toEqual({ answers });
   const question = { header: "Region", question: "Which region?", options: [] };
-  await expect(resolveRequestResponse({ ...effect, text: "West" }, async () => ({
-    turnItems: [{
-      type: "user_input_request",
-      requestId: effect.requestId,
-      questions: [{ ...question, id: "one" }, { ...question, id: "two" }],
-    }],
-  }))).rejects.toThrow(/worker thread/);
+  await expect(
+    resolveRequestResponse({ ...effect, text: "West" }, async () => ({
+      turnItems: [
+        {
+          type: "user_input_request",
+          requestId: effect.requestId,
+          questions: [
+            { ...question, id: "one" },
+            { ...question, id: "two" },
+          ],
+        },
+      ],
+    })),
+  ).rejects.toThrow(/worker thread/);
 });
-
-interface RecordedRequest {
-  readonly method: string;
-  readonly url: string;
-  readonly headers: Http.IncomingHttpHeaders;
-  readonly body: string;
-}
-
-const serversToClose: Array<Http.Server> = [];
-afterEach(async () => {
-  while (serversToClose.length > 0) {
-    const srv = serversToClose.pop()!;
-    await new Promise<void>((resolve) => srv.close(() => resolve()));
-  }
-});
-
-async function startMockT3Server(
-  handler: (req: RecordedRequest, res: Http.ServerResponse) => void,
-  onWsRpc?: (tag: string, payload: Record<string, unknown>, reqUrl: string) => unknown,
-): Promise<{ readonly baseUrl: string; readonly requests: Array<RecordedRequest> }> {
-  const requests: Array<RecordedRequest> = [];
-  const server = Http.createServer((req, res) => {
-    let body = "";
-    req.setEncoding("utf8");
-    req.on("data", (chunk) => {
-      body += chunk;
-    });
-    req.on("end", () => {
-      const rec: RecordedRequest = {
-        method: req.method ?? "GET",
-        url: req.url ?? "/",
-        headers: req.headers,
-        body,
-      };
-      requests.push(rec);
-      handler(rec, res);
-    });
-  });
-
-  if (onWsRpc) {
-    server.on("upgrade", (req, socket: Socket) => {
-      const key = req.headers["sec-websocket-key"];
-      if (!key) {
-        socket.destroy();
-        return;
-      }
-      const accept = Crypto.createHash("sha1")
-        .update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`)
-        .digest("base64");
-      socket.write(
-        [
-          "HTTP/1.1 101 Switching Protocols",
-          "Upgrade: websocket",
-          "Connection: Upgrade",
-          `Sec-WebSocket-Accept: ${accept}`,
-          "",
-          "",
-        ].join("\r\n"),
-      );
-
-      let buf = Buffer.alloc(0);
-      socket.on("data", (chunk: Buffer) => {
-        buf = Buffer.concat([buf, chunk]);
-        while (buf.length >= 2) {
-          const opcode = buf[0]! & 0x0f;
-          const masked = (buf[1]! & 0x80) !== 0;
-          let len = buf[1]! & 0x7f;
-          let offset = 2;
-          if (len === 126) {
-            if (buf.length < 4) return;
-            len = buf.readUInt16BE(2);
-            offset = 4;
-          } else if (len === 127) {
-            if (buf.length < 10) return;
-            len = Number(buf.readBigUInt64BE(2));
-            offset = 10;
-          }
-          const maskLen = masked ? 4 : 0;
-          if (buf.length < offset + maskLen + len) return;
-          const mask = masked ? buf.subarray(offset, offset + 4) : null;
-          offset += maskLen;
-          const payloadBuf = Buffer.from(buf.subarray(offset, offset + len));
-          buf = buf.subarray(offset + len);
-
-          if (mask) {
-            for (let i = 0; i < payloadBuf.length; i++) {
-              payloadBuf[i] = payloadBuf[i]! ^ mask[i % 4]!;
-            }
-          }
-          if (opcode === 0x8) {
-            socket.end();
-            return;
-          }
-          if (opcode !== 0x1) continue;
-
-          const frame = JSON.parse(payloadBuf.toString("utf8")) as {
-            _tag: string;
-            id: string;
-            tag: string;
-            payload: Record<string, unknown>;
-          };
-          if (frame._tag === "Request") {
-            const value = onWsRpc(frame.tag, frame.payload, req.url ?? "");
-            const replyText = JSON.stringify({
-              _tag: "Exit",
-              requestId: frame.id,
-              exit: { _tag: "Success", value },
-            });
-            const replyBuf = Buffer.from(replyText, "utf8");
-            let header: Buffer;
-            if (replyBuf.length < 126) {
-              header = Buffer.from([0x81, replyBuf.length]);
-            } else {
-              header = Buffer.alloc(4);
-              header[0] = 0x81;
-              header[1] = 126;
-              header.writeUInt16BE(replyBuf.length, 2);
-            }
-            socket.write(Buffer.concat([header, replyBuf]));
-          }
-        }
-      });
-    });
-  }
-
-  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
-  serversToClose.push(server);
-  const port = (server.address() as AddressInfo).port;
-  return { baseUrl: `http://127.0.0.1:${port}`, requests };
-}
 
 describe("T3GatewayLive against real T3 Code HTTP endpoints", () => {
   it("calls exact T3 endpoints for pairing exchange, pairing token, revoke, shell snapshot, and bounded thread digest", async () => {
@@ -273,7 +165,9 @@ describe("T3GatewayLive against real T3 Code HTTP endpoints", () => {
       }
 
       if (req.method === "GET" && req.url === "/api/orchestration/shell") {
-        expect(req.headers[ORCHESTRATION_PROTOCOL_HEADER]).toBe(ORCHESTRATION_PROTOCOL_VERSION_TEXT);
+        expect(req.headers[ORCHESTRATION_PROTOCOL_HEADER]).toBe(
+          ORCHESTRATION_PROTOCOL_VERSION_TEXT,
+        );
         res.end(
           JSON.stringify({
             schemaVersion: 2,
@@ -314,13 +208,16 @@ describe("T3GatewayLive against real T3 Code HTTP endpoints", () => {
       }
 
       if (req.method === "GET" && req.url === "/api/orchestration/threads/thr_waiting/bounded") {
-        expect(req.headers[ORCHESTRATION_PROTOCOL_HEADER]).toBe(ORCHESTRATION_PROTOCOL_VERSION_TEXT);
+        expect(req.headers[ORCHESTRATION_PROTOCOL_HEADER]).toBe(
+          ORCHESTRATION_PROTOCOL_VERSION_TEXT,
+        );
         res.end(
           JSON.stringify({
             snapshotSequence: 17,
             projection: {
               thread: {
                 id: "thr_waiting",
+                projectId: "proj_a",
                 title: "Run Migration",
                 pullRequests: [
                   {
@@ -330,16 +227,22 @@ describe("T3GatewayLive against real T3 Code HTTP endpoints", () => {
                   },
                 ],
               },
-              runs: [{ id: "run_11", ordinal: 1, status: "waiting" }],
+              runs: [
+                { id: "run_10", ordinal: 1, status: "completed" },
+                { id: "run_11", ordinal: 2, status: "waiting" },
+              ],
               runtimeRequests: [{ id: "req_cmd_1", kind: "command", status: "pending" }],
               turnItems: [
+                { id: "ti_0", runId: "run_10", type: "assistant_message", text: "Staged schema." },
                 {
                   id: "ti_1",
+                  runId: "run_11",
                   type: "assistant_message",
                   text: "Ready to execute database migration script.",
                 },
                 {
                   id: "ti_2",
+                  runId: "run_11",
                   type: "approval_request",
                   requestId: "req_cmd_1",
                   requestKind: "command",
@@ -354,6 +257,7 @@ describe("T3GatewayLive against real T3 Code HTTP endpoints", () => {
               ],
               checkpoints: [
                 {
+                  runId: "run_11",
                   files: [{ path: "prisma/schema.prisma", additions: 12, deletions: 2 }],
                 },
               ],
@@ -455,17 +359,31 @@ describe("T3GatewayLive against real T3 Code HTTP endpoints", () => {
       4_000,
     );
     expect(digest.latestReply).toBe("Ready to execute database migration script.");
-    expect(digest.changedFiles).toEqual([{ path: "prisma/schema.prisma", additions: 12, deletions: 2 }]);
+    expect(digest.changedFiles).toEqual([
+      { path: "prisma/schema.prisma", additions: 12, deletions: 2 },
+    ]);
     expect(digest.pullRequests[0]?.number).toBe(42);
-
-    // 6. askSideChat answers the question contextually without 404
-    const sideChat = await gateway.askSideChat({
-      environmentId: redeemed.environmentId,
-      threadId: "thr_waiting" as ThreadId,
-      question: "What command is it asking to run?",
+    const previous = await gateway.readThreadDigest(
+      redeemed.environmentId,
+      "thr_waiting" as ThreadId,
+      6,
+      "run_10" as RunId,
+      7,
+    );
+    expect(previous).toMatchObject({
+      runId: "run_10",
+      latestReply: "schema",
+      nextOffset: 13,
+      pendingRequests: [],
+      changedFiles: [],
     });
-    expect(sideChat.answer).toContain("What command is it asking to run?");
-    expect(sideChat.answer).toContain("npx prisma migrate deploy");
+    expect(
+      await gateway.readWorkerRuns(redeemed.environmentId, {
+        threadId: "thr_waiting" as ThreadId,
+        through: "run_11" as RunId,
+        after: null,
+      }),
+    ).toMatchObject([{ runId: "run_10", latestReply: "Staged schema." }]);
 
     // 7. sendMasterOrchestratorWake delegates directly to host.sendMasterOrchestratorMessage (NO 404!)
     const wake = await gateway.sendMasterOrchestratorWake({
@@ -498,7 +416,9 @@ describe("T3GatewayLive against real T3 Code HTTP endpoints", () => {
         res.setHeader("content-type", "application/json");
         if (req.method === "POST" && req.url === "/api/auth/websocket-ticket") {
           expect(req.headers.authorization).toBe("Bearer worker_ws_tok");
-          res.end(JSON.stringify({ ticket: "ws_ticket_abc", expiresAt: "2026-12-09T00:00:00.000Z" }));
+          res.end(
+            JSON.stringify({ ticket: "ws_ticket_abc", expiresAt: "2026-12-09T00:00:00.000Z" }),
+          );
           return;
         }
         if (req.method === "GET" && req.url === "/api/projects") {
@@ -521,7 +441,7 @@ describe("T3GatewayLive against real T3 Code HTTP endpoints", () => {
             JSON.stringify({
               snapshotSequence: 5,
               projection: {
-                thread: { id: "thr_r1", branch: "feat/ws" },
+                thread: { id: "thr_r1", projectId: "proj_remote_1", branch: "feat/ws" },
                 runs: [{ id: "run_1", ordinal: 1, status: "completed" }],
                 turnItems: [],
               },
@@ -558,7 +478,13 @@ describe("T3GatewayLive against real T3 Code HTTP endpoints", () => {
           };
         }
         if (tag === WS_METHODS.projectsReadFile) {
-          return { relativePath: payload.relativePath, contents: "hi", byteLength: 2, truncated: false, exists: true };
+          return {
+            relativePath: payload.relativePath,
+            contents: "hi",
+            byteLength: 2,
+            truncated: false,
+            exists: true,
+          };
         }
         return {};
       },
@@ -621,9 +547,10 @@ describe("T3GatewayLive against real T3 Code HTTP endpoints", () => {
     expect(wsCalls[0]?.payload.decision).toBe("accept");
 
     // 2. readThreadDiff -> WS RPC orchestration.getFullThreadDiff with unified diff parsing
-    const diff = await gateway.readThreadDiff(workerEnvId, "thr_r1" as ThreadId);
+    const diff = await gateway.readThreadDiff(workerEnvId, "thr_r1" as ThreadId, "run_1" as RunId);
     expect(diff.fromBranch).toBe("feat/ws");
     expect(diff.additions).toBe(1);
+    expect(diff.truncated).toBe(false);
     expect(diff.files).toEqual([{ path: "src/app.ts", additions: 1, deletions: 0 }]);
 
     // 3. readPullRequest -> GET /api/projects + WS RPC pullRequests.detail
@@ -632,15 +559,56 @@ describe("T3GatewayLive against real T3 Code HTTP endpoints", () => {
     expect(pr?.allChecksGreen).toBe(true);
 
     // 4. checkFileExists -> GET /api/projects + WS RPC projects.readFile
-    expect(await gateway.checkFileExists(workerEnvId, "proj_remote_1" as ProjectId, "README.md")).toBe(
-      true,
-    );
+    expect(
+      await gateway.checkFileExists(workerEnvId, "proj_remote_1" as ProjectId, "README.md"),
+    ).toBe(true);
 
+    const shell = {
+      environmentId: workerEnvId,
+      threadId: "thr_r1" as ThreadId,
+      projectId: "proj_remote_1" as ProjectId,
+      latestRunId: "run_1" as RunId,
+      title: "Test",
+      status: "working",
+      branch: null,
+      updatedAt: nowIso(),
+      pendingRequests: [],
+    } as const;
+    const beforeGuidance = wsCalls.length;
+    await expect(
+      gateway.controlRemoteWorker(shell, "guidance", "slash", "/compact"),
+    ).rejects.toThrow(/native thread/);
+    await expect(
+      gateway.controlRemoteWorker(
+        { ...shell, activeRunId: "other" as RunId },
+        "guidance",
+        "stale",
+        "Wait",
+      ),
+    ).rejects.toThrow(/active worker run changed/);
+    expect(wsCalls).toHaveLength(beforeGuidance);
+    await gateway.controlRemoteWorker(shell, "guidance", "cmd_echo_worker_2", "Take a look");
+    await gateway.controlRemoteWorker(shell, "stop", "cmd_3");
+    await gateway.controlRemoteWorker({ ...shell, status: "completed" }, "archive", "cmd_4");
+    expect(wsCalls.slice(-3).map((call) => call.payload)).toMatchObject([
+      {
+        type: "message.dispatch",
+        threadId: "thr_r1",
+        text: "Take a look",
+        dispatchMode: { type: "steer_active", targetRunId: "run_1" },
+      },
+      { type: "run.interrupt", threadId: "thr_r1", runId: "run_1" },
+      { type: "thread.archive", threadId: "thr_r1" },
+    ]);
+
+    expect(wsCalls.at(-3)?.payload).not.toHaveProperty("outputSchema");
+    expect(wsCalls.at(-3)?.payload).not.toHaveProperty("deliveryIntent");
     db.close();
   });
 
   it("maps multi-question answers, forwards launch_thread runtime/model/worktree, uses worktreePath on publish/PR, guards 0-run diff, and parses ++/-- diffs", async () => {
     const wsCalls: Array<{ tag: string; payload: Record<string, unknown> }> = [];
+    let supportsLaunchSchema = false;
 
     const { baseUrl } = await startMockT3Server(
       (req, res) => {
@@ -669,7 +637,12 @@ describe("T3GatewayLive against real T3 Code HTTP endpoints", () => {
             JSON.stringify({
               snapshotSequence: 9,
               projection: {
-                thread: { id: "thr_wt", branch: "feat/wt", worktreePath: "/srv/worktrees/feat-wt" },
+                thread: {
+                  id: "thr_wt",
+                  projectId: "proj_r2",
+                  branch: "feat/wt",
+                  worktreePath: "/srv/worktrees/feat-wt",
+                },
                 runs: [{ id: "run_1", ordinal: 1, status: "waiting" }],
                 turnItems: [
                   {
@@ -683,13 +656,25 @@ describe("T3GatewayLive against real T3 Code HTTP endpoints", () => {
           );
           return;
         }
-        if (req.method === "GET" && req.url === "/api/orchestration/threads/thr_zero/bounded") {
+        if (
+          req.method === "GET" &&
+          (req.url === "/api/orchestration/threads/thr_zero/bounded" ||
+            req.url === "/api/orchestration/threads/thr_stock/bounded")
+        ) {
+          const threadId = req.url.includes("thr_stock") ? "thr_stock" : "thr_zero";
           res.end(
             JSON.stringify({
               snapshotSequence: 1,
               projection: {
-                thread: { id: "thr_zero", branch: "feat/empty" },
-                runs: [],
+                thread: { id: threadId, projectId: "proj_r2", branch: "feat/empty" },
+                runs:
+                  threadId === "thr_stock" &&
+                  wsCalls.some(({ payload }) => payload.commandId === "stock-pinned")
+                    ? [
+                        { id: "stock-run", userMessageId: "msg_stock-pinned", status: "completed" },
+                        { id: "unrelated", userMessageId: "someone-else", status: "completed" },
+                      ]
+                    : [],
                 turnItems: [],
               },
             }),
@@ -703,43 +688,62 @@ describe("T3GatewayLive against real T3 Code HTTP endpoints", () => {
         wsCalls.push({ tag, payload });
         if (tag === WS_METHODS.serverGetConfig) {
           return {
+            ...(supportsLaunchSchema ? { echoWorkerReportV1: true } : {}),
             settings: {
               projectSettingsFolded: true,
               projectSettingsOverrides: {
                 proj_r2: { defaultModelSelection: { instanceId: "codex", model: "gpt-5.4-mini" } },
               },
             },
-            providers: [{
-              instanceId: "codex",
-              driver: "codex",
-              enabled: true,
-              installed: true,
-              version: null,
-              status: "ready",
-              auth: { status: "authenticated" },
-              checkedAt: nowIso(),
-              models: ["gpt-5.4", "gpt-5.4-mini"].map((slug) => ({
-                slug, name: slug, isCustom: false, capabilities: null,
-              })),
-            }],
+            providers: [
+              {
+                instanceId: "codex",
+                driver: "codex",
+                enabled: true,
+                installed: true,
+                version: null,
+                status: "ready",
+                auth: { status: "authenticated" },
+                checkedAt: nowIso(),
+                models: ["gpt-5.4", "gpt-5.4-mini"].map((slug) => ({
+                  slug,
+                  name: slug,
+                  isCustom: false,
+                  capabilities: null,
+                })),
+              },
+            ],
           };
         }
         if (tag === ORCHESTRATION_V2_WS_METHODS.launchThread) {
-          return { threadId: "thr_launched_remote" };
+          return {
+            threadId: "thr_launched_remote",
+            projection: {
+              thread: { id: "thr_launched_remote", projectId: "proj_r2" },
+              runs: [
+                { id: "accepted-run", userMessageId: "msg_" + String(payload.commandId) },
+                { id: "other-run", userMessageId: "other" },
+              ],
+            },
+          };
         }
+        if (payload.type === "message.dispatch")
+          return { sequence: 10, ...(supportsLaunchSchema ? { runId: "run-next" } : {}) };
+        if (tag === ORCHESTRATION_V2_WS_METHODS.dispatchCommand) return { sequence: 11 };
         if (tag === ORCHESTRATION_V2_WS_METHODS.getFullThreadDiff) {
           return {
             threadId: "thr_wt",
             fromTurnCount: 0,
             toTurnCount: 1,
-            diff: [
-              'diff --git "a/space dir/inc.ts" "b/space dir/inc.ts"',
-              '--- "a/space dir/inc.ts"',
-              '+++ "b/space dir/inc.ts"',
-              "@@ -1,2 +1,2 @@",
-              "---x;",
-              "+++x;",
-            ].join("\n"),
+            diff:
+              [
+                'diff --git "a/space dir/inc.ts" "b/space dir/inc.ts"',
+                '--- "a/space dir/inc.ts"',
+                '+++ "b/space dir/inc.ts"',
+                "@@ -1,2 +1,2 @@",
+                "---x;",
+                "+++x;",
+              ].join("\n") + CHECKPOINT_DIFF_TRUNCATED_MARKER,
           };
         }
         return { ok: true };
@@ -797,27 +801,87 @@ describe("T3GatewayLive against real T3 Code HTTP endpoints", () => {
     expect(wsCalls[0]?.payload.answers).toEqual({ q_db: "postgres", q_cache: "redis" });
 
     // 2. The launch keeps the authorized native group alongside provider and workspace choices.
-    await gateway.executeEffect(
-      {
-        kind: "launch_thread",
-        environmentId: workerEnvId,
-        projectId: "proj_r2" as ProjectId,
-        prompt: "Build feature",
-        group: { id: "feature", name: "Feature" },
-        purpose: "work",
-        runtimeMode: "approval-required",
-        provider: "codex",
-        model: "gpt-5.4",
-        useWorktree: true,
-        baseBranch: "main",
-      },
-      "cmd_launch",
-    );
+    const launch = prepareWorkerEffect({
+      kind: "launch_thread",
+      environmentId: workerEnvId,
+      projectId: "proj_r2" as ProjectId,
+      prompt: "Build feature",
+      group: { id: "feature", name: "Feature" },
+      purpose: "work",
+      runtimeMode: "approval-required",
+      provider: "codex",
+      model: "gpt-5.4",
+      useWorktree: true,
+      baseBranch: "main",
+    });
+    expect(prepareWorkerEffect(launch)).toEqual(launch);
+    await gateway.executeEffect(launch, "cmd_launch");
     const launchCall = wsCalls.find((c) => c.tag === ORCHESTRATION_V2_WS_METHODS.launchThread);
     expect(launchCall?.payload.runtimeMode).toBe("approval-required");
     expect(launchCall?.payload.group).toEqual({ id: "feature", name: "Feature" });
     expect(launchCall?.payload.modelSelection).toEqual({ instanceId: "codex", model: "gpt-5.4" });
     expect(launchCall?.payload.workspaceStrategy).toEqual({ type: "worktree", baseRef: "main" });
+    expect(launchCall?.payload.initialMessage).toEqual({
+      messageId: "msg_cmd_launch",
+      text: "Build feature\n\n" + WORKER_REPORT_INSTRUCTION,
+      attachments: [],
+    });
+    expect(wsCalls.filter(({ payload }) => payload.type === "message.dispatch")).toHaveLength(0);
+
+    const followUp = (threadId: string) =>
+      prepareWorkerEffect({
+        kind: "send_message",
+        environmentId: workerEnvId,
+        threadId: threadId as ThreadId,
+        message: "Continue",
+      });
+    expect(await gateway.executeEffect(followUp("thr_zero"), "stock")).toEqual({
+      threadId: "thr_zero",
+    });
+    expect(wsCalls.at(-1)?.payload).not.toHaveProperty("outputSchema");
+    expect(wsCalls.at(-1)?.payload.text).toContain(WORKER_REPORT_INSTRUCTION);
+    const stockEnvironment = store.getEnvironment(workerEnvId)!;
+    store.saveEnvironment("test", { ...stockEnvironment, t3Version: "0.1.16" });
+    expect(await gateway.executeEffect(followUp("thr_stock"), "stock-pinned")).toEqual({
+      threadId: "thr_stock",
+      runId: "stock-run",
+    });
+    expect(wsCalls.at(-1)?.payload.outputSchema).toEqual(WORKER_REPORT_JSON_SCHEMA);
+    store.saveEnvironment("test", stockEnvironment);
+    supportsLaunchSchema = true;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      expect(await gateway.executeEffect(launch, "echo-launch")).toEqual({
+        threadId: "thr_launched_remote",
+        runId: "accepted-run",
+      });
+      expect(wsCalls.at(-1)?.payload.initialMessage).toEqual({
+        messageId: "msg_echo-launch",
+        text: launch.prompt,
+        attachments: [],
+        outputSchema: WORKER_REPORT_JSON_SCHEMA,
+      });
+    }
+    expect(wsCalls.filter(({ payload }) => payload.commandId === "echo-launch")).toHaveLength(2);
+    for (const [thread, mode] of [
+      ["thr_zero", "start_immediately"],
+      ["thr_wt", "queue_after_active"],
+    ] as const) {
+      const effect = followUp(thread);
+      expect(await gateway.executeEffect(effect, "send-" + thread)).toEqual({
+        threadId: thread,
+        runId: "run-next",
+      });
+      const command = wsCalls.at(-1)?.payload;
+      expect(command).toMatchObject({
+        type: "message.dispatch",
+        threadId: thread,
+        text: effect.message,
+        outputSchema: WORKER_REPORT_JSON_SCHEMA,
+        dispatchMode: { type: mode },
+      });
+      expect(command?.deliveryIntent).toBeUndefined();
+      expect(command?.explicitQueue).toBe(thread === "thr_wt" ? true : undefined);
+    }
 
     await gateway.executeEffect(
       {
@@ -829,15 +893,21 @@ describe("T3GatewayLive against real T3 Code HTTP endpoints", () => {
       },
       "cmd_launch_inherited",
     );
-    expect(wsCalls.filter((call) => call.tag === ORCHESTRATION_V2_WS_METHODS.launchThread)
-      .at(-1)?.payload.modelSelection).toEqual({ instanceId: "codex", model: "gpt-5.4-mini" });
+    expect(wsCalls.at(-1)?.payload.initialMessage).not.toHaveProperty("outputSchema");
+    expect(
+      wsCalls.filter((call) => call.tag === ORCHESTRATION_V2_WS_METHODS.launchThread).at(-1)
+        ?.payload.modelSelection,
+    ).toEqual({ instanceId: "codex", model: "gpt-5.4-mini" });
 
-    await gateway.executeEffect({
-      kind: "settle_thread",
-      environmentId: workerEnvId,
-      threadId: "thr_wt" as ThreadId,
-      expectedLatestRunId: "run_1" as RunId,
-    }, "cmd_settle");
+    await gateway.executeEffect(
+      {
+        kind: "settle_thread",
+        environmentId: workerEnvId,
+        threadId: "thr_wt" as ThreadId,
+        expectedLatestRunId: "run_1" as RunId,
+      },
+      "cmd_settle",
+    );
     expect(wsCalls.at(-1)).toEqual({
       tag: ORCHESTRATION_V2_WS_METHODS.dispatchCommand,
       payload: {
@@ -888,6 +958,7 @@ describe("T3GatewayLive against real T3 Code HTTP endpoints", () => {
     expect(wtDiff.files).toEqual([{ path: "space dir/inc.ts", additions: 1, deletions: 1 }]);
     expect(wtDiff.additions).toBe(1);
     expect(wtDiff.deletions).toBe(1);
+    expect(wtDiff.truncated).toBe(true);
 
     db.close();
   });

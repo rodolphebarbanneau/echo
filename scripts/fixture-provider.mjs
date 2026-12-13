@@ -1,0 +1,119 @@
+// Standalone IPC-only test entry. No runtime flag or import in the distributed application.
+import { registerHooks } from "node:module";
+import { once } from "node:events";
+import { join, resolve } from "node:path";
+import { installFixtureGuard } from "./fixture-guard.mjs";
+
+if (
+  !process.connected ||
+  !process.send ||
+  !process.permission ||
+  resolve(process.env.HOME ?? "") !== process.cwd() ||
+  process.env.ECHO_HOME !== join(process.cwd(), "echo")
+) {
+  throw new Error("Missing isolated fixture process.");
+}
+// The parent may fail at any point, including while imports are pending.
+let revoke = () => {};
+process.once("disconnect", () => {
+  revoke();
+  process.exit(1);
+});
+const timeout = setTimeout(() => process.exit(1), 90_000);
+const [init] = await once(process, "message");
+if (
+  init?.type !== "fixture.start" ||
+  typeof init.id !== "string" ||
+  !Number.isInteger(init.port) ||
+  init.port < 1 ||
+  init.port > 65535 ||
+  !["server", "service", "pair", "broken"].includes(init.mode)
+) {
+  throw new Error("Invalid offline startup handshake.");
+}
+const denyAdapter = installFixtureGuard(init.port, (counter, label, stack) => {
+  process.send({ type: "fixture.count", counter, label, stack }, () => process.exit(1));
+});
+const serverUrl = new URL("../.build/t3code/apps/server/src/", import.meta.url);
+const fixtureUrl = new URL("./fixture-composition.ts", import.meta.url).href;
+const systemUrl = new URL("./fixture-system.ts", import.meta.url).href;
+const aliases = new Map([
+  ["provider/builtInDrivers.ts", fixtureUrl],
+  ["echo/EchoHostLive.ts", fixtureUrl],
+  ["provider/ModelManifest.ts", systemUrl],
+  ["environment/RemoteOpenTargets.ts", new URL("./fixture-discovery.ts", import.meta.url).href],
+  ["usage/UsageService.ts", new URL("./fixture-usage.ts", import.meta.url).href],
+  ["auth/ServerSecretStore.ts", new URL("./fixture-secrets.ts", import.meta.url).href],
+  ["os-jank.ts", systemUrl],
+]);
+const installed = new Set();
+const portableServices = new Set([
+  "process/SpawnWorker.ts",
+  "process/NonBlockingSpawner.ts",
+  "process/ProcessLauncher.ts",
+  "process/providerProcesses.ts",
+  "process/agentScope.ts",
+  "background/KeepAwake.ts",
+  "resourceTelemetry/ResourceMonitorBinary.ts",
+].map((path) => new URL(path, serverUrl).href));
+// Resolve *whole modules* before evaluating T3. Never parse, patch or load a compiled bundle.
+registerHooks({
+  resolve(specifier, context, next) {
+    const result = next(specifier, context);
+    if (specifier === "@t3tools/shared/HostProcess" && portableServices.has(context.parentURL)) {
+      return { url: new URL("./fixture-spawn.mjs", import.meta.url).href, shortCircuit: true };
+    }
+    if (specifier === "@t3tools/shared/atomicWrite") {
+      return {
+        url: new URL("./fixture-atomic-write.ts", import.meta.url).href,
+        shortCircuit: true,
+      };
+    }
+    if (!result.url.startsWith(serverUrl.href)) return result;
+    const name = result.url.slice(serverUrl.href.length);
+    if (name.startsWith("provider/Drivers/") && name.endsWith("Driver.ts")) denyAdapter();
+    const target = aliases.get(name);
+    if (!target || target === context.parentURL) return result;
+    installed.add(name);
+    return { url: target, shortCircuit: true };
+  },
+});
+const fixture = await import(fixtureUrl);
+revoke = fixture.revokeLeases;
+if (init.mode === "broken") fixture.verifyRegistration([]);
+await import(new URL("server.ts", serverUrl).href);
+const { runCli } = await import(new URL("binCli.ts", serverUrl).href);
+if (installed.size !== aliases.size || fixture.BUILT_IN_DRIVERS.length !== 1) {
+  throw new Error("Offline composition incomplete. Refusing startup.");
+}
+process.on("message", (input) => {
+  if (input?.type === "fixture.reviewProject") {
+    fixture.bootstrapReviewProject().then(
+      (project) => process.send({ id: input.id, project }),
+      () => process.send({ id: input.id, error: "Could not create the offline review project." }),
+    );
+    return;
+  }
+  if (input?.type !== "fixture.lease") return;
+  try {
+    process.send({ id: input.id, authorization: fixture.leaseFor(input.workspacePath) });
+  } catch {
+    process.send({ id: input.id, error: "Fixture workspace is unavailable." });
+  }
+});
+const args =
+  init.mode === "pair"
+    ? ["pair"]
+    : [
+        ...(init.mode === "service" ? ["serve"] : []),
+        "--host",
+        "127.0.0.1",
+        "--port",
+        String(init.port),
+        "--no-browser",
+      ];
+process.argv.splice(2, Infinity, ...args, "--base-dir", join(process.cwd(), "t3"));
+process.send({ id: init.id, type: "fixture.composed" });
+clearTimeout(timeout);
+if (init.mode === "pair") process.channel.unref();
+runCli();

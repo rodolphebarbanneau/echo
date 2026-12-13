@@ -26,10 +26,18 @@
   flex-shrink: 0;
 }
 
-/* Preserve the icon, chevron and hit area when the workspace name collapses. */
-[data-echo-orchestrator-switcher] {
-  min-width: 2.875rem;
-  max-width: min(100%, calc(28cqi + 1.875rem), 15rem);
+/* The switcher is now the page title. Let it use the remaining breadcrumb
+   width. On phones the same shortcuts live in Details and the corner menu. */
+@container orchestrator-header (max-width: 22rem) {
+  [data-echo-space-settings] {
+    display: none;
+  }
+}
+
+@container orchestrator-header (max-width: 18rem) {
+  [data-echo-overview-trigger] {
+    display: none;
+  }
 }
 
 .echo-board-path [data-echo-workspace] {
@@ -243,6 +251,13 @@ html[data-echo-locked-composer-focus="true"]
 [data-action-scroll] > [data-slot="scroll-area-viewport"],
 [data-board-scroll] > [data-slot="scroll-area-viewport"] {
   scroll-padding-bottom: calc(var(--echo-composer-inset, 0px) + 1rem);
+}
+
+/* Fade the timeline behind the reply, before a card edge can show through
+   its bottom corners. Keep the native glass, header fade and scrollbar intact. */
+[data-action-scroll]:has(+ [data-action-footer] [data-action-reply]) > [data-slot="scroll-area-viewport"] {
+  --reply-corner: calc(var(--echo-action-controls-height, 0px) + var(--radius-2xl, 1rem));
+  mask-image: linear-gradient(to top, transparent var(--reply-corner), black calc(var(--reply-corner) + 2.5rem));
 }
 
 [data-echo-board-composer] {

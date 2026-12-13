@@ -3,9 +3,15 @@ import { useSyncExternalStore } from "react";
 import { useEcho } from "../EchoProvider";
 import { useOrbitLayoutStore } from "../stores/useOrbitLayoutStore";
 import { isSpaceScope, sidebarOutlineKey as key } from "../stores/spaceGroups";
-import { decodeOutline, leafIds, reconcileOutline, type Outline } from "./outline";
+import {
+  decodeOutline,
+  leafIds,
+  mergePausedGoalOutlines,
+  reconcileOutline,
+  type Outline,
+} from "./outline";
 
-export type OutlineSection = "actions" | "spaces" | "goals" | "paused";
+export type OutlineSection = "actions" | "spaces" | "goals";
 const empty: Outline = [];
 const listeners = new Set<() => void>();
 
@@ -19,6 +25,7 @@ function read() {
         const tree = decodeOutline(value);
         if (tree.length) values.set(scope, tree);
       }
+      mergePausedGoalOutlines(values);
     }
   } catch {
     // Storage may be disabled or corrupt. The session can still arrange rows.
@@ -57,23 +64,6 @@ function persist() {
     // The in-memory version remains authoritative for this window.
   }
   for (const notify of listeners) notify();
-}
-
-export function useSidebarOutlineReset() {
-  const { activeMasterEnvironmentId } = useEcho();
-  const prefix = JSON.stringify([activeMasterEnvironmentId]).slice(0, -1) + ",";
-  const hasLocal = useSyncExternalStore(subscribe, () =>
-    [...outlines.keys()].some((scope) => scope.startsWith(prefix)),
-  );
-  const { saved, save } = useSidebarOutline(null, "spaces");
-  return {
-    hasOutlines: hasLocal || saved.length > 0,
-    resetSidebarOutlines() {
-      if (saved.length) save([]);
-      for (const scope of outlines.keys()) if (scope.startsWith(prefix)) outlines.delete(scope);
-      persist();
-    },
-  };
 }
 
 export function useSidebarOutline(spaceId: SpaceId | null, section: OutlineSection) {
@@ -122,14 +112,10 @@ export function useOrderedSpaces(spaces: readonly Space[]) {
 
 /** Include collapsed groups in the picker, in the same order as the sidebar. */
 export function useOrderedGoals(goals: readonly Goal[], spaceId: SpaceId) {
-  const active = useSidebarOutline(spaceId, "goals");
-  const paused = useSidebarOutline(spaceId, "paused");
+  const { saved } = useSidebarOutline(spaceId, "goals");
   if (!goals.length) return goals;
-  const groups: Record<Goal["status"], Goal[]> = { active: [], paused: [], achieved: [] };
-  for (const goal of goals) groups[goal.status].push(goal);
-  return [
-    ...orderByOutline(groups.active, active.saved),
-    ...orderByOutline(groups.paused, paused.saved),
-    ...groups.achieved,
-  ];
+  const open: Goal[] = [];
+  const achieved: Goal[] = [];
+  for (const goal of goals) (goal.status === "achieved" ? achieved : open).push(goal);
+  return [...orderByOutline(open, saved), ...achieved];
 }

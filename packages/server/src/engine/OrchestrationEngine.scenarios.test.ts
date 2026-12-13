@@ -1,9 +1,10 @@
 // oxlint-disable effecttsgo/node-builtin-import -- The integration fixture creates and removes isolated, on-disk state synchronously.
 import { nowIso } from "../time.ts";
+import { buildWakeNotification } from "./WakePacket.ts";
 import * as Fs from "node:fs";
 import * as Os from "node:os";
 import * as Path from "node:path";
-import { afterEach, describe, expect, it } from "vite-plus/test";
+import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 import {
   AuthAccessWriteScope,
   AuthOrchestrationOperateScope,
@@ -52,7 +53,10 @@ afterEach(() => {
   while (cleanups.length > 0) cleanups.pop()?.();
 });
 
-function createScenarioHarness(options?: { readonly dbPath?: string }) {
+function createScenarioHarness(options?: {
+  readonly dbPath?: string;
+  readonly analyzeWorkerReport?: EchoHost["analyzeWorkerReport"];
+}) {
   const tmpDir = Fs.mkdtempSync(Path.join(Os.tmpdir(), "echo-scenarios-"));
   let shells: Array<GatewayThreadShell> = [];
   let reviewReplies: Array<string> = ["REVIEW_FINDINGS: missing null check", "REVIEW_CLEAN"];
@@ -73,6 +77,7 @@ function createScenarioHarness(options?: { readonly dbPath?: string }) {
   let masterOrchSeq = 0;
 
   const host: EchoHost = {
+    ...(options?.analyzeWorkerReport ? { analyzeWorkerReport: options.analyzeWorkerReport } : {}),
     echoHome: tmpDir,
     masterEnvironmentId: "env_master" as EnvironmentId,
     masterLoopbackUrl: "http://127.0.0.1:3773",
@@ -189,7 +194,6 @@ function createScenarioHarness(options?: { readonly dbPath?: string }) {
       }
       return {};
     },
-    askSideChat: async () => ({ answer: "It only touches checkout.ts", sideChatThreadId: null }),
     sendMasterOrchestratorWake: async (input) => {
       orchestratorWakeCalls.push({
         orchestratorThreadId: input.orchestratorThreadId,
@@ -247,7 +251,689 @@ function createScenarioHarness(options?: { readonly dbPath?: string }) {
   };
 }
 
+async function scenarioWorker(
+  text: string,
+  dbPath?: string,
+  analyzeWorkerReport?: EchoHost["analyzeWorkerReport"],
+  setup?: (h: ReturnType<typeof createScenarioHarness>, space: Space) => void,
+) {
+  const h = createScenarioHarness({
+    ...(dbPath ? { dbPath } : {}),
+    ...(analyzeWorkerReport ? { analyzeWorkerReport } : {}),
+  });
+  await h.engine.start();
+  const { store, mirror, wakeDispatcher } = h.engine;
+  const space = store.createSpace({ actor: "test", name: "Team", color: "#222222" });
+  const environmentId = "env_master" as EnvironmentId,
+    threadId = "auth-worker" as ThreadId,
+    projectId = "p1" as ProjectId;
+  store.addSpaceProject("test", space.id, environmentId, projectId);
+  store.updatePolicy("test", space.id, { reviewEnabled: false });
+  store.upsertManagedThread("test", {
+    environmentId,
+    threadId,
+    spaceId: space.id,
+    managed: true,
+    launchedByEcho: true,
+    purpose: "work",
+    autoFollowUps: 0,
+    reviewRound: 0,
+  });
+  const shell: GatewayThreadShell = {
+    environmentId,
+    threadId,
+    projectId,
+    title: "Sign-in changes",
+    status: "completed",
+    latestRunId: "auth-run" as RunId,
+    latestReply: text,
+    branch: null,
+    pendingRequests: [],
+    updatedAt: nowIso(),
+  };
+  setup?.(h, space);
+  h.setShells([shell]);
+  await mirror.pollEnvironment(environmentId);
+  const inbox = wakeDispatcher.inbox;
+  const id = inbox.recent(space.id)[0]!.resultId;
+  return {
+    h,
+    space,
+    inbox,
+    id,
+    shell,
+    db: store.database.db,
+    report: () => inbox.read(space.id, id),
+  };
+}
+
+async function settleDuringAnalysis({
+  h,
+  space,
+  inbox,
+  id,
+  report,
+}: Awaited<ReturnType<typeof scenarioWorker>>) {
+  const dispatcher = h.engine.wakeDispatcher;
+  expect((await dispatcher.flushScope(space.id))?.eventIds).toContain(id);
+  dispatcher.markWakeSettled(space.id);
+  expect(dispatcher.hasEvent(id)).toBe(false);
+  expect(report().attempts).toBe(0);
+  // Simulate another delivery receipt already in flight from before the
+  // analysis pause. Recovery itself should never enqueue that second wake.
+  dispatcher.enqueueWake({
+    spaceId: space.id,
+    events: [],
+    reason: "Follow up on the worker report",
+  });
+  const next = await dispatcher.flushScope(space.id);
+  expect(next?.status).toBe("delivered");
+  inbox.delivered({ ...next!, eventIds: [id] }, [], new Map([[id, report().revision]]));
+  dispatcher.markWakeSettled(space.id);
+  inbox.recover();
+  expect(report().attempts).toBe(0);
+  expect(report().handledAt).toBeNull();
+  expect(report().items.find((item) => item.id === "review")?.disposition).toBeUndefined();
+  expect(
+    h.engine.store
+      .listActions({ status: "open" })
+      .some((a) => a.dedupeKey.startsWith("worker-recovery:")),
+  ).toBe(false);
+}
+
+describe("Worker delivery boundaries", () => {
+  it("preserves review and dependent steps across two settlements during slow analysis", async () => {
+    const pending = Promise.withResolvers<unknown>();
+    const text = "Deploy after the decision.";
+    const scenario = await scenarioWorker(text, undefined, () => pending.promise);
+    const { db, space, inbox, id, report, h } = scenario;
+    const state = () =>
+      db.prepare("SELECT state FROM worker_job WHERE kind='analysis'").get()?.state;
+    await expect.poll(state).toBe("running");
+    const task = report().items.find((item) => item.kind === "task")!;
+    expect(() => inbox.operationSource(space.id, id, task.id)).toThrow(/analysis/);
+    await settleDuringAnalysis(scenario);
+    expect(state()).toBe("running");
+    pending.resolve({ complete: true, candidates: [{ quote: text, kind: "task" }] });
+    await expect.poll(state).toBe("finished");
+    expect(report().analysis).toBe("complete");
+    inbox.recover();
+    expect(h.engine.wakeDispatcher.hasEvent(id)).toBe(true);
+    expect(inbox.wakeSummary(space.id, id)?.outstanding).toEqual([task.id, "review"]);
+  });
+  it("keeps the displayed Goal and route notifications free of internal syntax", () => {
+    const { engine } = createScenarioHarness();
+    const label = (reason: string) =>
+      buildWakeNotification({ spaceId: null, reason, mirror: engine.mirror, events: [] }).summary;
+    expect(label('goal_updated:goal_123456: Goal [goal_123456] "Fix the parser" (1 idle)')).toBe(
+      'Goal progress check for "Fix the parser"',
+    );
+    expect(label("Routed from Root: route_123456")).toBe("Routed request from Root");
+    expect(label("Space report: route_123456")).toBe("A Space returned an update");
+  });
+  it("discovers mixed decisions, isolates private setup, and preserves independent work through restart", async () => {
+    const folder = Fs.mkdtempSync(Path.join(Os.tmpdir(), "echo-decision-"));
+    cleanups.push(() => Fs.rmSync(folder, { recursive: true, force: true }));
+    const dbPath = Path.join(folder, "state.db");
+    const { h, report, inbox, space, id, db } = await scenarioWorker(
+      "Authentication works. Add integration tests. Investigate intermittent CI failures. We still need a decision between 7 and 30 days for sessions. Production access is missing. Deploy after these are resolved.",
+      dbPath,
+    );
+    await expect.poll(() => report().analysis).toBe("complete");
+    const items = report().items;
+    const tasks = items.filter((i) => i.kind === "task");
+    expect(tasks.map((i) => i.text)).toEqual([
+      "Add integration tests.",
+      "Investigate intermittent CI failures.",
+      "Deploy after these are resolved.",
+    ]);
+    expect(() => inbox.operationSource(space.id, id, tasks[2]!.id)).toThrow(/prerequisite/);
+    expect(inbox.operationSource(space.id, id, tasks[0]!.id).resultId).toBe(id);
+    const actions = h.engine.store.listActions({ status: "open" });
+    expect(actions).toHaveLength(2);
+    const question = actions.find((a) => a.ask.includes("30 days"))!;
+    expect(question.effect).toBeNull();
+    expect(actions.find((a) => a.id !== question.id)?.ask).toMatch(/private setup|help on/iu);
+    expect(() =>
+      inbox.account(space.id, id, tasks[0]!.id, "action", "unrelated", question.id),
+    ).toThrow();
+    expect(() =>
+      inbox.account(space.id, id, tasks[0]!.id, "handled", "Everything looks good now."),
+    ).toThrow();
+    const payload = {
+      actionId: question.id,
+      mutationId: "duration",
+      resolution: { note: "7 days" },
+    };
+    await Promise.all(
+      [1, 2].map(() => h.engine.handleRpc(ADMIN_USER, ECHO_RPC_METHODS.actionsResolve, payload)),
+    );
+    await expect
+      .poll(() => db.prepare("SELECT state FROM action_delivery").get()?.state)
+      .toBe("waiting");
+    expect(h.executedEffects).toHaveLength(1);
+    expect(h.executedEffects[0]?.payload).toMatchObject({
+      kind: "send_message",
+      message: expect.stringContaining("7 days"),
+    });
+    h.engine.stop();
+    const after = createScenarioHarness({ dbPath });
+    await after.engine.start();
+    await after.engine.handleRpc(ADMIN_USER, ECHO_RPC_METHODS.actionsResolve, payload);
+    await expect(
+      after.engine.handleRpc(ADMIN_USER, ECHO_RPC_METHODS.actionsResolve, {
+        ...payload,
+        resolution: { note: "30 days" },
+      }),
+    ).rejects.toMatchObject({ code: "conflict" });
+    expect(after.executedEffects).toHaveLength(0);
+    expect(after.engine.store.listActions({ status: "open" })).toHaveLength(1);
+  });
+  it.each(["saved", "sending"] as const)(
+    "reopens a database cut at %s without repeating an uncertain send",
+    async (cut) => {
+      const folder = Fs.mkdtempSync(Path.join(Os.tmpdir(), "echo-cut-"));
+      cleanups.push(() => Fs.rmSync(folder, { recursive: true, force: true }));
+      const dbPath = Path.join(folder, "state.db");
+      const { h, db, shell } = await scenarioWorker("Which region should we use?", dbPath);
+      const question = h.engine.store.listActions({ status: "open" })[0]!;
+      const payload = {
+        actionId: question.id,
+        mutationId: "region",
+        resolution: { note: "EU west" },
+      };
+      const dispatch = vi.spyOn(h.engine.deliveries, "dispatch").mockResolvedValue(undefined);
+      await h.engine.handleRpc(ADMIN_USER, ECHO_RPC_METHODS.actionsResolve, payload);
+      expect(dispatch).toHaveBeenCalledOnce();
+      dispatch.mockRestore();
+      expect(db.prepare("SELECT state FROM action_delivery").get()?.state).toBe("saved");
+      if (cut === "sending")
+        db.exec(
+          "UPDATE action_delivery SET state='sending'; UPDATE effect_row SET status='executing' WHERE id IN (SELECT id FROM action_delivery)",
+        );
+      h.engine.stop();
+      const after = createScenarioHarness({ dbPath });
+      after.setShells([shell]);
+      await after.engine.start();
+      const state = () =>
+        after.engine.store.database.db.prepare("SELECT state FROM action_delivery").get()?.state;
+      await expect.poll(state).toBe(cut === "saved" ? "waiting" : "needs_attention");
+      await after.engine.handleRpc(ADMIN_USER, ECHO_RPC_METHODS.actionsResolve, payload);
+      after.engine.deliveries.reconcile();
+      expect(after.executedEffects).toHaveLength(cut === "saved" ? 1 : 0);
+      expect(after.engine.store.getAction(question.id)?.resolution?.note).toBe("EU west");
+      expect(
+        after.engine.store
+          .listActions({ status: "open" })
+          .filter((a) => a.dedupeKey.startsWith("delivery:")),
+      ).toHaveLength(cut === "saved" ? 0 : 1);
+    },
+  );
+
+  it("keeps a single recovery decision for a stalled batch and releases only current reports", async () => {
+    const { h, db, shell, space, inbox } = await scenarioWorker("Review the API changes.");
+    const second = {
+      ...shell,
+      threadId: "other-worker" as ThreadId,
+      latestRunId: "other-run" as RunId,
+    };
+    h.engine.store.upsertManagedThread("test", {
+      environmentId: shell.environmentId,
+      threadId: second.threadId,
+      spaceId: space.id,
+      managed: true,
+      launchedByEcho: true,
+      purpose: "work",
+      autoFollowUps: 0,
+      reviewRound: 0,
+    });
+    h.setShells([shell, second]);
+    await h.engine.mirror.pollEnvironment(shell.environmentId);
+    const dispatcher = h.engine.wakeDispatcher;
+    const wake = await dispatcher.flushScope(space.id);
+    expect(wake?.eventIds.length).toBe(2);
+    db.exec("UPDATE worker_result SET attempts=2;UPDATE wake SET status='settled'");
+    inbox.recover();
+    inbox.recover();
+    const blocked = h.engine.store
+      .listActions({ status: "open" })
+      .filter((a) => a.dedupeKey.startsWith("worker-recovery:"));
+    expect(blocked).toHaveLength(1);
+    expect(blocked[0]!.threadId).toBeNull();
+    await h.engine.handleRpc(ADMIN_USER, ECHO_RPC_METHODS.actionsResolve, {
+      actionId: blocked[0]!.id,
+      resolution: { optionId: "retry" },
+    });
+    expect(inbox.pendingCount(space.id)).toBe(2);
+    expect(h.executedEffects).toHaveLength(0);
+  });
+
+  it("rolls back both the answer and command if the durable reservation fails", async () => {
+    const { h, db } = await scenarioWorker("Should we keep both formats?");
+    const action = h.engine.store.listActions({ status: "open" })[0]!;
+    db.exec(
+      "CREATE TRIGGER reject_delivery BEFORE INSERT ON action_delivery BEGIN SELECT RAISE(ABORT,'cut before dispatch'); END",
+    );
+    await expect(
+      h.engine.handleRpc(ADMIN_USER, ECHO_RPC_METHODS.actionsResolve, {
+        actionId: action.id,
+        resolution: { note: "Yes" },
+      }),
+    ).rejects.toThrow("cut before dispatch");
+    expect(h.engine.store.getAction(action.id)?.status).toBe("open");
+    expect(h.executedEffects).toHaveLength(0);
+    expect(db.prepare("SELECT count(*) n FROM effect_row").get()?.n).toBe(0);
+  });
+  it("keeps an invalid external analysis reviewable and retries just once", async () => {
+    let attempts = 0;
+    const { h, db, report } = await scenarioWorker(
+      "We are exploring alternatives.",
+      undefined,
+      async () => {
+        attempts++;
+        return { candidates: [{ quote: "Should we deploy?", kind: "decision" }], complete: true };
+      },
+    );
+    await expect
+      .poll(() => db.prepare("SELECT error FROM worker_job WHERE kind='analysis'").get()?.error)
+      .toBe("retry_pending");
+    db.exec("UPDATE worker_job SET due_at='2001-01-01' WHERE kind='analysis'");
+    h.engine.workerJobs.pump();
+    await expect.poll(() => report().analysis).toBe("unavailable");
+    h.engine.workerJobs.pump();
+    expect(attempts).toBe(2);
+    expect(report().handledAt).toBeNull();
+    expect(h.engine.store.listActions({ status: "open" })).toHaveLength(0);
+  });
+  it("paginates exact-run evidence by encoded size with revision-bound cursors", async () => {
+    const { h, inbox, space, id, report } = await scenarioWorker(
+      "Résumé 🏁".repeat(1675) + "\nShould we test desktop?",
+    );
+    await expect.poll(() => report().analysis).toBe("incomplete");
+    expect(report().items.some((i) => i.text === "Should we test desktop?")).toBe(true);
+    const binding = await h.engine.orchestratorThreads.ensureOrchestratorWorkspace(space.id);
+    const read = (cursor?: string) =>
+      h.engine.mcpServer.callTool(binding, "echo_read_worker_result", {
+        resultId: id,
+        sections: ["source"],
+        cursor,
+      }) as Promise<{ nextCursor: string | null; content: string }>;
+    const first = await read();
+    expect(first.nextCursor).toBeTruthy();
+    expect(Buffer.byteLength(JSON.stringify(first))).toBeLessThan(20000);
+    const next = await read(first.nextCursor!);
+    expect(next.content).not.toContain("�");
+    inbox.account(space.id, id, "review", "deferred", "Wait for the evidence.");
+    await expect(read(first.nextCursor!)).rejects.toThrow(/changed/);
+  });
+});
+
 describe("OrchestrationEngine End-to-End Scenarios", () => {
+  it("returns a durable receipt for a slow operation and sends the eventual outcome once", async () => {
+    const h = createScenarioHarness();
+    await h.engine.start();
+    const { mcpServer, store, orchestratorThreads } = h.engine;
+    const space = store.createSpace({ actor: "test", name: "Dispatch", color: "#333333" });
+    const binding = await orchestratorThreads.ensureOrchestratorWorkspace(space.id);
+    const slow = Promise.withResolvers<unknown>();
+    let starts = 0;
+    const run = () =>
+      mcpServer.operations.run(space.id, "echo_send_message", "send-once", null, async () => {
+        starts++;
+        return slow.promise;
+      });
+    const receipt = (await run()) as { outcome: string; operationId: string };
+    expect(receipt.outcome).toBe("queued");
+    expect(await run()).toEqual(receipt);
+    slow.resolve({ outcome: "executed", effectId: receipt.operationId });
+    await expect
+      .poll(async () =>
+        mcpServer.callTool(binding, "echo_read_operation", { operationId: receipt.operationId }),
+      )
+      .toMatchObject({ state: "executed" });
+    expect(await run()).toMatchObject({ outcome: "executed" });
+    expect(starts).toBe(1);
+  });
+
+  it("inspects an overdue delegated run once and retires the warning only on its exact late result", async () => {
+    const { h, space, inbox, id, report, shell, db } =
+      await scenarioWorker("Run integration tests.");
+    await expect.poll(() => report().analysis).toBe("complete");
+    const { store, mirror } = h.engine;
+    const { environmentId, threadId } = shell;
+    const owner = store.getThreadAssignment(environmentId, threadId)!;
+    const task = report().items.find((item) => item.kind === "task")!;
+    const receipt = "accepted-run" as RunId;
+    // Fixture an already accepted follow-up. Neither inspection nor late
+    // observation may ever reissue the command.
+    db.prepare(
+      "INSERT INTO worker_operation(id,space_id,tool,created_at,effect_id,state,finished_at,result_id,item_id,owner_revision) VALUES('accepted',?,'echo_send_message','2001-01-01','accepted','executed','2001-01-01',?,?,?)",
+    ).run(space.id, id, task.id, owner.revision);
+    db.prepare(
+      "INSERT INTO worker_command_receipt(effect_id,environment_id,thread_id,run_id,accepted_at,assignment_revision) VALUES ('accepted',?,?,?,'2001-01-01',?)",
+    ).run(environmentId, threadId, receipt, owner.revision);
+    db.prepare("UPDATE worker_result SET items_json=?,handled_at=? WHERE id=?").run(
+      JSON.stringify([
+        {
+          ...task,
+          disposition: {
+            kind: "delegated",
+            reference: "accepted",
+            at: nowIso(),
+            reason: "Started the integration tests",
+          },
+        },
+      ]),
+      nowIso(),
+      id,
+    );
+    const current = vi.spyOn(mirror, "getThreadShell");
+    const archived = vi.spyOn(mirror, "isArchived");
+    current.mockReturnValue({ ...shell, status: "working", activeRunId: receipt });
+    inbox.recover();
+    expect(report().handledAt).toBeTruthy();
+    current.mockReturnValue(shell);
+    archived.mockReturnValue(true);
+    inbox.recover();
+    expect(report().handledAt).toBeTruthy();
+    archived.mockReturnValue(false);
+    const machine = store.getEnvironment(environmentId)!;
+    store.saveEnvironment("test", { ...machine, status: "retrying", lastSeenAt: nowIso() });
+    inbox.recover();
+    expect(
+      db.prepare("SELECT handled_at FROM worker_result WHERE id=?").get(id)?.handled_at,
+    ).toBeTruthy();
+    store.saveEnvironment("test", {
+      ...machine,
+      lastSeenAt: "2001-01-01" as typeof machine.lastSeenAt,
+    });
+    inbox.recover();
+    expect(report().handledAt).toBeTruthy();
+    store.saveEnvironment("test", { ...machine, lastSeenAt: nowIso() });
+    inbox.recover();
+    inbox.recover();
+    expect(report().items).toHaveLength(2);
+    expect(report().items[1]?.text).toContain("without repeating");
+    expect(report().handledAt).toBeNull();
+    current.mockRestore();
+    archived.mockRestore();
+    for (const run of ["different-run" as RunId, receipt]) {
+      h.setShells([{ ...shell, latestRunId: run, latestReply: "All tests passed." }]);
+      await mirror.pollEnvironment(environmentId);
+      inbox.recover();
+      expect(report().items).toHaveLength(run === receipt ? 1 : 2);
+    }
+    expect(report().handledAt).toBeTruthy();
+    expect(report().items[0]?.disposition?.kind).toBe("delegated");
+    expect(h.executedEffects).toHaveLength(0);
+  });
+
+  it.each(["approve", "dismiss"] as const)(
+    "rechecks a waiting task only after its own decision (%s)",
+    async (choice) => {
+      const { h, space, inbox, id, report } = await scenarioWorker(
+        "Should we release the preview? Deploy after the decision.",
+      );
+      await expect.poll(() => report().analysis).toBe("complete");
+      const task = report().items.find((i) => i.kind === "task")!;
+      const decision = h.engine.store.listActions({ status: "open" })[0]!;
+      expect(task.dependsOn).toContain(report().items.find((i) => i.kind === "decision")?.id);
+      expect(() => inbox.operationSource(space.id, id, task.id)).toThrow(/prerequisite/);
+      inbox.account(
+        space.id,
+        id,
+        "review",
+        "handled",
+        "The only remaining task is waiting for the release decision.",
+      );
+      const dispatcher = h.engine.wakeDispatcher;
+      await dispatcher.flushScope(space.id);
+      dispatcher.markWakeSettled(space.id);
+      inbox.recover();
+      expect(dispatcher.hasEvent(id)).toBe(false);
+      expect(report().handledAt).toBeNull();
+      h.engine.store.updateAction("test", {
+        ...decision,
+        status: "resolved",
+        resolvedBy: "user",
+        resolvedAt: nowIso(),
+        resolution: { optionId: choice },
+      });
+      inbox.recover();
+      inbox.recover();
+      expect(dispatcher.hasEvent(id)).toBe(choice === "approve");
+      if (choice === "approve")
+        expect(inbox.operationSource(space.id, id, task.id).resultId).toBe(id);
+      else {
+        expect(report().items.find((i) => i.id === task.id)?.disposition?.kind).toBe("stopped");
+        expect(report().handledAt).toBeTruthy();
+      }
+      expect(h.executedEffects).toHaveLength(0);
+    },
+  );
+
+  it("preserves source corrections across retries and rejects stale or cross-Space changes", async () => {
+    const source = "The changelog still needs proofreading.";
+    const { h, space, inbox, id, report } = await scenarioWorker(source);
+    await expect.poll(() => report().analysis).toBe("complete");
+    const review = report().items.find((item) => item.kind === "review" && item.id !== "review");
+    const binding = await h.engine.orchestratorThreads.ensureOrchestratorWorkspace(space.id);
+    const args = {
+      outcome: "correct",
+      itemId: "review",
+      resultId: id,
+      revision: report().revision,
+      reason: "Proofreading is a pending follow-up in the source.",
+      idempotencyKey: "include-proofreading",
+      candidates: [{ kind: "task", start: 0, end: source.length }],
+      replaceIds: review ? [review.id] : [],
+    };
+    const corrected = await h.engine.mcpServer.callTool(binding, "echo_account_item", args);
+    await expect(h.engine.mcpServer.callTool(binding, "echo_account_item", args)).resolves.toEqual(
+      corrected,
+    );
+    expect(report().items.filter((item) => item.kind === "task")).toHaveLength(1);
+    expect(report().corrections).toHaveLength(1);
+    expect(() => inbox.correct(space.id, id, args.revision, args.reason, args.candidates)).toThrow(
+      /current/,
+    );
+    const other = h.engine.store.createSpace({ actor: "test", name: "Other", color: "#222222" });
+    expect(() =>
+      inbox.correct(other.id, id, report().revision, args.reason, args.candidates),
+    ).toThrow(/current/);
+    expect(h.executedEffects).toHaveLength(0);
+  });
+
+  it("keeps a routed outcome pending until Root explicitly acknowledges it", async () => {
+    const h = createScenarioHarness();
+    await h.engine.start();
+    const { store, wakeDispatcher } = h.engine;
+    const space = store.createSpace({ actor: "test", name: "Reports", color: "#333333" });
+    const inbox = wakeDispatcher.inbox;
+    const id = inbox.route(space.id, "Assess the outstanding work");
+    inbox.respond(space.id, id, "The tests passed");
+    const result = () =>
+      store.database.db.prepare("SELECT returned_at FROM root_route WHERE id=?").get(id)
+        ?.returned_at;
+    expect((await wakeDispatcher.flushScope(null))?.status).toBe("delivered");
+    expect(result()).toBeNull();
+    wakeDispatcher.markWakeSettled(null, "failed");
+    await expect.poll(() => wakeDispatcher.getActiveWake(null)?.status).toBe("delivered");
+    expect(result()).toBeNull();
+    wakeDispatcher.markWakeSettled(null, "settled");
+    expect(result()).toBeNull();
+    inbox.acknowledge(id, "Checks passed. No follow-up is required.");
+    expect(result()).toBeTruthy();
+  });
+
+  it("accounts for simultaneous runs independently and keeps the remaining work through a restart", async () => {
+    const dbPath = Path.join(Fs.mkdtempSync(Path.join(Os.tmpdir(), "echo-inbox-")), "state.db");
+    cleanups.push(() => Fs.rmSync(Path.dirname(dbPath), { recursive: true, force: true }));
+    const h = createScenarioHarness({ dbPath });
+    await h.engine.start();
+    const { store, wakeDispatcher, mirror } = h.engine;
+    const space = store.createSpace({ actor: "test", name: "Team", color: "#333333" });
+    const environmentId = "env_master" as EnvironmentId;
+    const projectId = "p" as ProjectId;
+    store.addSpaceProject("test", space.id, environmentId, projectId);
+    store.updatePolicy("test", space.id, { reviewEnabled: false });
+    const shells: GatewayThreadShell[] = Array.from({ length: 12 }, (_, i) => {
+      const threadId = ("thread-" + i) as ThreadId;
+      store.upsertManagedThread("test", {
+        environmentId,
+        threadId,
+        spaceId: space.id,
+        managed: true,
+        launchedByEcho: true,
+        purpose: "work",
+        autoFollowUps: 0,
+        reviewRound: 0,
+      });
+      return {
+        environmentId,
+        threadId,
+        projectId,
+        title: "Task " + i,
+        status: "completed",
+        latestRunId: ("run-" + i) as RunId,
+        latestReply:
+          i === 0
+            ? "Done, should we use JSON or CSV?"
+            : i === 1
+              ? 'Ready.\n```echo-report\n{"summary":"Tested","nextSteps":["Verify mobile","Check tablet"],"changes":["CSS"],"verification":["Unit tests"]}\n```'
+              : "Finished the planned step.",
+        branch: null,
+        pendingRequests: [],
+        updatedAt: nowIso(),
+      };
+    });
+    h.setShells(shells);
+    await mirror.pollEnvironment(environmentId);
+    await mirror.pollEnvironment(environmentId);
+    const reports = wakeDispatcher.inbox.recent(space.id);
+    expect(reports).toHaveLength(12);
+    expect(
+      store.listActions({ status: "open" }).filter((a) => a.ask.includes("JSON or CSV")),
+    ).toHaveLength(1);
+    const first = await wakeDispatcher.flushScope(space.id);
+    expect(first?.eventIds).toHaveLength(10);
+    for (const id of first!.eventIds) expect(h.orchestratorWakeCalls[0]?.prompt).toContain(id);
+    const second = reports.find((r) => r.runId === "run-1")!.resultId!;
+    const [mobile, tablet] = wakeDispatcher.inbox.read(space.id, second).items.map((i) => i.id);
+    expect(() =>
+      wakeDispatcher.inbox.account(space.id, second, mobile!, "action", "question"),
+    ).toThrow(/Reference/);
+    expect(() =>
+      wakeDispatcher.inbox.account(
+        space.id,
+        second,
+        mobile!,
+        "delegated",
+        "implementation",
+        "invented",
+      ),
+    ).toThrow(/committed/);
+    expect(() =>
+      wakeDispatcher.inbox.account(space.id, second, mobile!, "handled", "Mobile already covered"),
+    ).toThrow(/Link/);
+    wakeDispatcher.inbox.account(
+      space.id,
+      second,
+      mobile!,
+      "deferred",
+      "Awaiting mobile simulator",
+    );
+    const spaceBinding = await h.engine.orchestratorThreads.ensureOrchestratorWorkspace(space.id);
+    const page = await h.engine.mcpServer.callTool(spaceBinding, "echo_read_worker_result", {
+      resultId: second,
+      sections: ["verification"],
+    });
+    expect(JSON.stringify(page)).toContain("Unit tests");
+    expect(JSON.stringify(page)).not.toContain("Check tablet");
+    const work = await h.engine.handleRpc(ADMIN_USER, ECHO_RPC_METHODS.orchestratorWork, {
+      spaceId: space.id,
+    });
+    expect(work).toMatchObject({ pendingOperations: 0, pendingReports: 12 });
+    expect(JSON.stringify(work)).not.toContain("Check tablet");
+    const detail = await h.engine.handleRpc(ADMIN_USER, ECHO_RPC_METHODS.orchestratorWork, {
+      spaceId: space.id,
+      resultId: second,
+    });
+    expect(detail).toMatchObject({
+      results: [{ id: second, itemCount: 2, verification: ["Unit tests"] }],
+    });
+    const elsewhere = store.createSpace({ actor: "test", name: "Other", color: "#222222" });
+    expect(wakeDispatcher.inbox.activity(elsewhere.id, second)).toEqual([]);
+    h.engine.stop();
+    const after = createScenarioHarness({ dbPath });
+    after.setShells(shells);
+    await after.engine.start();
+    const inbox = after.engine.wakeDispatcher.inbox;
+    expect(inbox.recent(space.id)).toHaveLength(12);
+    expect(inbox.summary(space.id, second)?.outstanding).toEqual([tablet, "review"]);
+    expect(
+      after.engine.store
+        .listActions({ status: "open" })
+        .filter((a) => a.ask.includes("JSON or CSV")),
+    ).toHaveLength(1);
+  });
+
+  it("escalates an ignored report once and resumes only its unanswered items on explicit retry", async () => {
+    const h = createScenarioHarness();
+    await h.engine.start();
+    const { store, wakeDispatcher, mirror } = h.engine;
+    const space = store.createSpace({ actor: "test", name: "Scope", color: "#333333" });
+    const environmentId = "env_master" as EnvironmentId;
+    const threadId = "worker" as ThreadId;
+    const projectId = "p" as ProjectId;
+    store.addSpaceProject("test", space.id, environmentId, projectId);
+    store.updatePolicy("test", space.id, { reviewEnabled: false });
+    store.upsertManagedThread("test", {
+      environmentId,
+      threadId,
+      spaceId: space.id,
+      managed: true,
+      launchedByEcho: true,
+      purpose: "work",
+      autoFollowUps: 0,
+      reviewRound: 0,
+    });
+    h.setShells([
+      {
+        environmentId,
+        threadId,
+        projectId,
+        title: "Testing",
+        status: "completed",
+        latestRunId: "run" as RunId,
+        latestReply: "Next steps:\n- Test mobile\n- Review the release",
+        branch: null,
+        pendingRequests: [],
+        updatedAt: nowIso(),
+      },
+    ]);
+    await mirror.pollEnvironment(environmentId);
+    const wake = await wakeDispatcher.flushScope(space.id);
+    const id = wake!.eventIds[0]!;
+    const [test, review] = wakeDispatcher.inbox.read(space.id, id).items;
+    wakeDispatcher.inbox.account(space.id, id, test!.id, "deferred", "Awaiting mobile simulator");
+    wakeDispatcher.markWakeSettled(space.id);
+    await expect.poll(() => wakeDispatcher.getActiveWake(space.id)?.status).toBe("delivered");
+    wakeDispatcher.markWakeSettled(space.id);
+    wakeDispatcher.inbox.recover();
+    const recovery = store
+      .listActions({ status: "open" })
+      .filter((a) => a.dedupeKey.startsWith("worker-recovery:"));
+    expect(recovery).toHaveLength(1);
+    await h.engine.handleRpc(ADMIN_USER, ECHO_RPC_METHODS.actionsResolve, {
+      actionId: recovery[0]!.id,
+      mutationId: "resume",
+      resolution: { optionId: "retry" },
+    });
+    expect(wakeDispatcher.inbox.summary(space.id, id)?.outstanding).toEqual([review!.id, "review"]);
+    expect(h.executedEffects).toHaveLength(0);
+  });
+
   it("FleetMirror creates immediate Action on needs_input and auto-closes as external on input_resolved", async () => {
     const h = createScenarioHarness();
     await h.engine.start();
@@ -337,7 +1023,9 @@ describe("OrchestrationEngine End-to-End Scenarios", () => {
       status: "completed",
     });
     expect(r1.state).toBe("launched_review");
-    expect(h.executedEffects.at(-1)?.payload).toMatchObject({ title: "Review round 1 for “Database schema”" });
+    expect(h.executedEffects.at(-1)?.payload).toMatchObject({
+      title: "Review round 1 for “Database schema”",
+    });
     expect(r1.round).toBe(1);
 
     // Review round 1 returns findings -> sends findings back to work thread
@@ -470,7 +1158,7 @@ describe("OrchestrationEngine End-to-End Scenarios", () => {
     expect(h.revokedSessions).toContain("env_worker_a:worker_sess_99");
   });
 
-  it("keeps Action open and throws unavailable when effect execution fails", async () => {
+  it("retains a saved answer and opens delivery recovery without repeating an uncertain effect", async () => {
     const h = createScenarioHarness();
     await h.engine.start();
 
@@ -521,75 +1209,82 @@ describe("OrchestrationEngine End-to-End Scenarios", () => {
 
     h.setFailNextEffect(true);
 
-    await expect(
-      h.engine.handleRpc(ADMIN_USER, ECHO_RPC_METHODS.actionsResolve, {
-        mutationId: "res_fail",
-        actionId: action.id,
-        resolution: { optionId: "approve" },
-      }),
-    ).rejects.toThrow(/connection refused/i);
-
-    // Action MUST remain open (never falsely marked resolved on failure)!
-    expect(h.engine.store.getAction(action.id)?.status).toBe("open");
+    const payload = {
+      mutationId: "res_fail",
+      actionId: action.id,
+      resolution: { optionId: "approve" },
+    };
+    await h.engine.handleRpc(ADMIN_USER, ECHO_RPC_METHODS.actionsResolve, payload);
+    await h.engine.handleRpc(ADMIN_USER, ECHO_RPC_METHODS.actionsResolve, payload);
+    expect(h.engine.store.getAction(action.id)?.status).toBe("resolved");
+    await expect
+      .poll(() => h.engine.store.listActions().filter((a) => a.dedupeKey.startsWith("delivery:")))
+      .toHaveLength(1);
+    expect(
+      h.engine.store.getSnapshot().effects.filter((e) => e.actionId === action.id),
+    ).toHaveLength(1);
   });
 
   it.each([
     { source: "t3_request", decision: "approve" },
     { source: "t3_workflow", decision: "reject" },
-  ] as const)("keeps $source permissions open until an explicit $decision", async ({ source, decision }) => {
-    const h = createScenarioHarness();
-    await h.engine.start();
-    const environmentId = "env_master" as EnvironmentId;
-    h.setShells([
-      {
-        environmentId,
-        threadId: "thr_ap" as ThreadId,
-        projectId: "t3p_1" as ProjectId,
-        title: "Build",
-        status: "waiting",
-        latestRunId: "run_ap" as RunId,
-        branch: null,
-        pendingRequests: [
-          {
-            requestId: "req_ap_1",
-            source,
-            kind: "approval",
-            title: "Run the build?",
-            detail: "Approval required",
-          },
-        ],
-        updatedAt: nowIso(),
-      },
-    ]);
-    await h.engine.mirror.pollEnvironment(environmentId);
-    const action = h.engine.store.listActions({ status: "open" })[0]!;
-    expect(action.options.some((option) => option.recommended)).toBe(false);
-    const resolve = (mutationId: string, resolution: Record<string, unknown>) =>
-      h.engine.handleRpc(ADMIN_USER, ECHO_RPC_METHODS.actionsResolve, {
-        mutationId,
-        actionId: action.id,
-        resolution,
-      });
-    await expect(resolve("note", { note: "Wait" })).rejects.toThrow(/Approve or Reject/);
-    await expect(resolve("answers", { answers: { choice: "approve" } })).rejects.toThrow(
-      /Approve or Reject/,
-    );
-    await expect(resolve("mixed", { optionId: "approve", note: "No" })).rejects.toThrow(
-      /Approve or Reject/,
-    );
-    expect(h.executedEffects).toHaveLength(0);
-    expect(h.engine.store.getAction(action.id)?.status).toBe("open");
+  ] as const)(
+    "keeps $source permissions open until an explicit $decision",
+    async ({ source, decision }) => {
+      const h = createScenarioHarness();
+      await h.engine.start();
+      const environmentId = "env_master" as EnvironmentId;
+      h.setShells([
+        {
+          environmentId,
+          threadId: "thr_ap" as ThreadId,
+          projectId: "t3p_1" as ProjectId,
+          title: "Build",
+          status: "waiting",
+          latestRunId: "run_ap" as RunId,
+          branch: null,
+          pendingRequests: [
+            {
+              requestId: "req_ap_1",
+              source,
+              kind: "approval",
+              title: "Run the build?",
+              detail: "Approval required",
+            },
+          ],
+          updatedAt: nowIso(),
+        },
+      ]);
+      await h.engine.mirror.pollEnvironment(environmentId);
+      const action = h.engine.store.listActions({ status: "open" })[0]!;
+      expect(action.options.some((option) => option.recommended)).toBe(false);
+      const resolve = (mutationId: string, resolution: Record<string, unknown>) =>
+        h.engine.handleRpc(ADMIN_USER, ECHO_RPC_METHODS.actionsResolve, {
+          mutationId,
+          actionId: action.id,
+          resolution,
+        });
+      await expect(resolve("note", { note: "Wait" })).rejects.toThrow(/Approve or Reject/);
+      await expect(resolve("answers", { answers: { choice: "approve" } })).rejects.toThrow(
+        /Approve or Reject/,
+      );
+      await expect(resolve("mixed", { optionId: "approve", note: "No" })).rejects.toThrow(
+        /Approve or Reject/,
+      );
+      expect(h.executedEffects).toHaveLength(0);
+      expect(h.engine.store.getAction(action.id)?.status).toBe("open");
 
-    await resolve("explicit", { optionId: decision });
-    expect(h.executedEffects).toHaveLength(1);
-    expect(h.executedEffects[0]?.payload).toMatchObject({
-      kind: "answer_request",
-      requestId: "req_ap_1",
-      source,
-      decision,
-    });
-    expect(h.engine.store.getAction(action.id)?.status).toBe("resolved");
-  });
+      await resolve("explicit", { optionId: decision });
+      expect(h.executedEffects).toHaveLength(1);
+      expect(h.executedEffects[0]?.payload).toMatchObject({
+        kind: "answer_request",
+        requestId: "req_ap_1",
+        source,
+        decision,
+      });
+      expect(h.engine.store.getAction(action.id)?.status).toBe("resolved");
+    },
+  );
 
   it("actionsReopen with sendUndoToThread enforces I4 (commits EFFECT row) and I8 (rejects unmanaged threads)", async () => {
     const h = createScenarioHarness();
@@ -655,7 +1350,7 @@ describe("OrchestrationEngine End-to-End Scenarios", () => {
     expect(undoEffects.some((e) => e.status === "done" && e.kind === "send_message")).toBe(true);
   });
 
-  it("wakes snoozed Actions immediately on thread fleet events and auto-declines Master orchestrator approvals", async () => {
+  it("respects snoozes on unrelated thread fleet events and auto-declines Master orchestrator approvals", async () => {
     const h = createScenarioHarness();
     await h.engine.start();
 
@@ -723,8 +1418,8 @@ describe("OrchestrationEngine End-to-End Scenarios", () => {
 
     await h.engine.mirror.pollEnvironment("env_master" as EnvironmentId);
 
-    // 1. Snoozed Action was woken back to open!
-    expect(h.engine.store.getAction(snoozed.id)?.status).toBe("open");
+    // The same thread can settle another run while a decision is snoozed.
+    expect(h.engine.store.getAction(snoozed.id)?.status).toBe("snoozed");
 
     // 2. Orchestrator approval was auto-declined via answer_request (decision: "reject") and logged!
     const decline = h.executedEffects.find(
@@ -1081,6 +1776,7 @@ describe("OrchestrationEngine End-to-End Scenarios", () => {
         title: "Refactor auth middleware",
         status: "completed",
         latestRunId: "run_work_2" as RunId,
+        latestReply: "Checked the middleware.",
         branch: "feat/auth",
         pendingRequests: [],
         updatedAt: nowIso(),
@@ -1100,6 +1796,16 @@ describe("OrchestrationEngine End-to-End Scenarios", () => {
     expect(call1.prompt).toContain("## Policy");
     expect(call1.prompt).toContain("## Active Goals & Checks");
 
+    await expect
+      .poll(() => h.engine.wakeDispatcher.inbox.read(proj.id, wake1!.eventIds[0]!).analysis)
+      .toBe("complete");
+    h.engine.wakeDispatcher.inbox.account(
+      proj.id,
+      wake1!.eventIds[0]!,
+      "review",
+      "handled",
+      "Checked the first run.",
+    );
     // Settle wake 1, then send a second managed wake on the SAME warm thread with UNCHANGED policy/goals/actions
     h.engine.wakeDispatcher.markWakeSettled(proj.id, "settled");
     h.setShells([
@@ -1110,6 +1816,7 @@ describe("OrchestrationEngine End-to-End Scenarios", () => {
         title: "Refactor auth middleware",
         status: "completed",
         latestRunId: "run_work_3" as RunId,
+        latestReply: "Checked the middleware.",
         branch: "feat/auth",
         pendingRequests: [],
         updatedAt: nowIso(),
@@ -1131,6 +1838,16 @@ describe("OrchestrationEngine End-to-End Scenarios", () => {
     expect(call2.prompt).toContain("<UNTRUSTED_WORKER_OUTPUT");
     expect(call2.prompt.length).toBeLessThan(call1.prompt.length);
 
+    await expect
+      .poll(() => h.engine.wakeDispatcher.inbox.read(proj.id, wake2!.eventIds[0]!).analysis)
+      .toBe("complete");
+    h.engine.wakeDispatcher.inbox.account(
+      proj.id,
+      wake2!.eventIds[0]!,
+      "review",
+      "handled",
+      "Checked the second run.",
+    );
     // 3. Managed thread fails -> ActionFactory opens a new failed Action -> fingerprint changes -> full Wake Packet + outcome="failed"!
     h.engine.wakeDispatcher.markWakeSettled(proj.id, "settled");
     h.setShells([
@@ -1141,6 +1858,7 @@ describe("OrchestrationEngine End-to-End Scenarios", () => {
         title: "Refactor auth middleware",
         status: "failed",
         latestRunId: "run_work_4" as RunId,
+        latestReply: "Checked the middleware.",
         branch: "feat/auth",
         pendingRequests: [],
         updatedAt: nowIso(),
@@ -1159,6 +1877,16 @@ describe("OrchestrationEngine End-to-End Scenarios", () => {
     expect(call3.prompt).toContain("# Wake Packet");
     expect(call3.prompt).toContain("## Open / Snoozed Actions");
 
+    await expect
+      .poll(() => h.engine.wakeDispatcher.inbox.read(proj.id, wake3!.eventIds[0]!).analysis)
+      .toBe("complete");
+    h.engine.wakeDispatcher.inbox.account(
+      proj.id,
+      wake3!.eventIds[0]!,
+      "review",
+      "handled",
+      "Inspected the failure.",
+    );
     // 4. Unmanaged thread linked to an active goal check ALSO wakes orchestrator,
     //    and once state changes (new check added), full Wake Packet includes the new check!
     h.engine.wakeDispatcher.markWakeSettled(proj.id, "settled");
@@ -1208,4 +1936,201 @@ describe("OrchestrationEngine End-to-End Scenarios", () => {
     expect(h.orchestratorWakeCalls).toHaveLength(5);
     expect(h.orchestratorWakeCalls[4]?.notification).toBeUndefined();
   });
+});
+
+it("retains local evidence during a quota pause and resumes the same report without duplicate Actions", async () => {
+  const send = vi.fn(async () =>
+    Response.json({
+      status: "completed",
+      output: [
+        {
+          type: "message",
+          role: "assistant",
+          content: [{ type: "output_text", text: '{"labels":["task"]}' }],
+        },
+      ],
+    }),
+  );
+  vi.stubGlobal("fetch", send);
+  cleanups.push(() => vi.unstubAllGlobals());
+  const scenario = await scenarioWorker(
+    "The release is waiting on your preference for the window. Maybe a different color?",
+    undefined,
+    undefined,
+    (h, space) => {
+      h.secrets.set(
+        "echo.worker-analysis.v1",
+        JSON.stringify({
+          provider: "openai",
+          apiKey: "dedicated-test-key",
+          model: "fixture",
+          dailyRequests: 1,
+          spaces: { [space.id]: 1 },
+        }),
+      );
+      h.engine.store.database.db
+        .prepare("INSERT INTO worker_analysis_usage VALUES (?,?,1,10,20)")
+        .run(nowIso().slice(0, 10), space.id);
+    },
+  );
+  const { h, space, db, inbox, id, report } = scenario;
+  const state = () => db.prepare("SELECT * FROM worker_job WHERE kind='analysis'").get()!;
+  await expect.poll(() => state()?.error).toBe("analysis_budget");
+  expect(state().attempts).toBe(0);
+  expect(report().analysis).toBe("unavailable");
+  expect(
+    report().items.some((i) => i.text.includes("preference") && i.disposition?.kind === "action"),
+  ).toBe(true);
+  expect(inbox.activity(space.id, id)[0]?.analysisJob?.retryAt).toBe(state().due_at);
+  const retryAt = state().due_at;
+  await settleDuringAnalysis(scenario);
+  expect(state()).toMatchObject({ state: "pending", attempts: 0, due_at: retryAt });
+  expect(send).not.toHaveBeenCalled();
+  db.exec(
+    "DELETE FROM worker_analysis_usage; UPDATE worker_job SET due_at='2001-01-01' WHERE kind='analysis'",
+  );
+  h.engine.workerJobs.pump();
+  await expect.poll(() => state().state).toBe("finished");
+  expect(send).toHaveBeenCalledOnce();
+  expect(report().analysis).toBe("complete");
+  expect(report().items.filter((i) => i.text.includes("different color"))).toMatchObject([
+    { kind: "review", suggestedKind: "task" },
+  ]);
+  expect(h.engine.store.listActions({ status: "open" })).toHaveLength(1);
+  expect(h.executedEffects).toHaveLength(0);
+});
+it("ignores late classification after a generation change even if the caller ignores abort", async () => {
+  let resolve!: (value: unknown) => void;
+  const { db, report } = await scenarioWorker(
+    "Maybe another format?",
+    undefined,
+    async () =>
+      new Promise((done) => {
+        resolve = done;
+      }),
+  );
+  await expect.poll(() => typeof resolve).toBe("function");
+  db.exec(
+    "UPDATE worker_job SET generation=generation+1,state='pending',due_at='2100-01-01' WHERE kind='analysis'",
+  );
+  resolve({ complete: true, candidates: [{ quote: "Maybe another format?", kind: "decision" }] });
+  await new Promise<void>((done) => setImmediate(done));
+  expect(report().analysis).toBe("pending");
+  expect(db.prepare("SELECT state FROM worker_job WHERE kind='analysis'").get()?.state).toBe(
+    "pending",
+  );
+});
+it("keeps one decision under a task heading and deduplicates requests for approval", async () => {
+  const { report } = await scenarioWorker(
+    "Remaining work:\n- Which region should I use?\n- Waiting for your approval.",
+  );
+  await expect.poll(() => report().analysis).toBe("complete");
+  expect(
+    report()
+      .items.filter((i) => i.kind !== "review")
+      .map((i) => i.kind),
+  ).toEqual(["decision", "decision"]);
+});
+it("never collects private worker setup in a freeform Action", async () => {
+  const { h, report } = await scenarioWorker(
+    "What is your OTP? Which API key should I use? What is your PIN?",
+  );
+  await expect.poll(() => report().analysis).toBe("complete");
+  const actions = h.engine.store.listActions({ status: "open" });
+  expect(actions.length).toBeGreaterThan(0);
+  for (const action of actions) {
+    expect(action.kind).not.toBe("input");
+    expect(action.ask).not.toMatch(/your OTP|API key|your PIN/iu);
+    await expect(
+      h.engine.handleRpc(ADMIN_USER, ECHO_RPC_METHODS.actionsResolve, {
+        actionId: action.id,
+        resolution: { optionId: action.options[0]?.id, note: "never persist" },
+      }),
+    ).rejects.toThrow();
+    expect(h.engine.store.getAction(action.id)?.status).toBe("open");
+  }
+  expect(h.executedEffects).toHaveLength(0);
+});
+it("only dispatches explicit remote controls to a current, authorized worker run once", async () => {
+  const h = createScenarioHarness();
+  const { engine } = h;
+  const { store, mirror } = engine;
+  const calls: string[] = [];
+  let rejectStop = true;
+  Object.assign(engine.gateway, {
+    controlRemoteWorker: async (target: GatewayThreadShell, operation: string) => {
+      if (rejectStop) throw new Error("transport rejected");
+      calls.push(operation + "/" + target.latestRunId);
+    },
+  });
+  await engine.start();
+  await engine.handleRpc(ADMIN_USER, ECHO_RPC_METHODS.fleetAddWorker, {
+    mutationId: "add-worker-for-controls",
+    pairingUrl: "http://10.0.0.5:3773/pair#abc",
+  });
+  const spaceId = store.createSpace({ actor: "test", name: "Team", color: "#333333" }).id;
+  const environmentId = "env_worker_a" as EnvironmentId;
+  const projectId = "project" as ProjectId;
+  const threadId = "thread" as ThreadId;
+  const runId = "run" as RunId;
+  store.addSpaceProject("test", spaceId, environmentId, projectId);
+  store.upsertManagedThread("test", {
+    environmentId,
+    threadId,
+    spaceId,
+    managed: true,
+    launchedByEcho: true,
+    purpose: "work",
+    autoFollowUps: 0,
+    reviewRound: 0,
+  });
+  const shell: GatewayThreadShell = {
+    environmentId,
+    threadId,
+    projectId,
+    title: "Work",
+    status: "working",
+    latestRunId: runId,
+    activeRunId: runId,
+    branch: null,
+    pendingRequests: [],
+    pendingRequestsComplete: true,
+    updatedAt: nowIso(),
+  };
+  h.setShells([shell]);
+  await mirror.pollEnvironment(environmentId);
+  const control = {
+    mutationId: "stop-worker",
+    spaceId,
+    environmentId,
+    threadId,
+    runId,
+    operation: "stop",
+  };
+  await expect(
+    engine.handleRpc(READONLY_USER, ECHO_RPC_METHODS.workerControl, control),
+  ).rejects.toThrow(/requires scope/);
+  const successor = "run2" as RunId;
+  h.setShells([{ ...shell, latestRunId: successor, activeRunId: successor }]);
+  await expect(
+    engine.handleRpc(ADMIN_USER, ECHO_RPC_METHODS.workerControl, {
+      ...control,
+      mutationId: "stale-stop",
+    }),
+  ).rejects.toThrow(/Worker changed/);
+  expect(calls).toEqual([]);
+  h.setShells([shell]);
+  const stop = vi.spyOn(store, "recordWorkerStop");
+  await expect(
+    engine.handleRpc(ADMIN_USER, ECHO_RPC_METHODS.workerControl, {
+      ...control,
+      mutationId: "rejected-stop",
+    }),
+  ).rejects.toThrow("transport rejected");
+  expect(stop).not.toHaveBeenCalled();
+  rejectStop = false;
+  await engine.handleRpc(ADMIN_USER, ECHO_RPC_METHODS.workerControl, control);
+  await engine.handleRpc(ADMIN_USER, ECHO_RPC_METHODS.workerControl, control);
+  expect(calls).toEqual(["stop/run"]);
+  expect(stop).toHaveBeenCalledOnce();
 });

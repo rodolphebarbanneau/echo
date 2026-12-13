@@ -18,20 +18,28 @@ import {
 } from "@t3tools/contracts";
 import {
   ROOT_ORCHESTRATOR_TITLE,
+  echoProviderReady,
+  supportsEchoIsolation,
+  type EchoProviderCandidate,
   type ProjectId,
   type RunId,
   type ThreadId,
 } from "@echo/contracts";
 import {
-  extractPendingRequestDetail,
+  captureWorkerRuns,
+  nativeThreadDigest,
+  nativeThreadShell,
+  workerRunSelection,
   narrowDeviceScopes,
   resolveRequestResponse,
   resolveWorkerModel,
+  launchedWorkerRun,
+  workerDelivery,
+  workerOutput,
 } from "@echo/server";
 import type {
   EchoHost,
   GatewayDiffSnapshot,
-  GatewayPendingRequest,
   GatewayPullRequestState,
   GatewayThreadDigest,
   GatewayThreadShell,
@@ -57,29 +65,8 @@ import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts
 import * as ProjectService from "../project/ProjectService.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as PullRequestService from "../pullRequest/PullRequestService.ts";
+import { ExecutionRoles, restrictedProject } from "./executionRoles.ts";
 import { readOrchestratorHistory } from "./orchestratorHistory.ts";
-
-function mapShellStatus(status: string | undefined | null): GatewayThreadShell["status"] {
-  switch (status) {
-    case "queued":
-    case "preparing":
-    case "starting":
-    case "running":
-      return "working";
-    case "waiting":
-      return "waiting";
-    case "completed":
-      return "completed";
-    case "failed":
-      return "failed";
-    case "cancelled":
-    case "interrupted":
-    case "rolled_back":
-      return "cancelled";
-    default:
-      return "idle";
-  }
-}
 
 function mapPullRequestCheckStatus(status: string): "ok" | "warn" | "fail" | "pending" {
   switch (status) {
@@ -186,32 +173,6 @@ export const LOCKED_ORCHESTRATOR_RUNTIME_MODE = "approval-required" as const;
 export const ECHO_MCP_SERVER_NAME = McpServerName.make("echo");
 
 /**
- * Builds the T3 Code project-scoped MCP server override for an Echo orchestrator workspace.
- * Marks `Authorization` as `sensitive: true` so T3 persists the bearer token in `ServerSecretStore`
- * (never plaintext in `settings.json` or WebSocket snapshots) while materializing it into every
- * provider session (Codex, Claude, ACP/Antigravity, Cursor, OpenCode).
- */
-export function buildEchoMcpProjectOverride(input: {
-  readonly mcpUrl: string;
-  readonly bearerToken: string;
-}) {
-  return {
-    enabled: true,
-    transport: {
-      type: "http" as const,
-      url: input.mcpUrl,
-      headers: [
-        {
-          name: "Authorization",
-          value: `Bearer ${input.bearerToken}`,
-          sensitive: true,
-        },
-      ],
-    },
-  };
-}
-
-/**
  * Resolves the Master server's live loopback HTTP base URL from the bound `HttpServer` address
  * (falling back to `config.port` when no `HttpServer` service is present, e.g. in unit tests).
  * Always yields a loopback host (`127.0.0.1` or `[::1]`) to preserve Invariant I10 even when the
@@ -266,13 +227,11 @@ export async function enforceOrchestratorThreadRuntimeMode(input: {
   return true;
 }
 
-export interface ProviderCandidate {
+export interface ProviderCandidate extends EchoProviderCandidate {
   readonly instanceId: ProviderInstanceId;
-  readonly driver?: string;
-  readonly enabled?: boolean;
-  readonly status?: string;
   readonly models: ReadonlyArray<{
     readonly slug: string;
+    readonly isLegacy?: boolean;
     readonly capabilities?: {
       readonly optionDescriptors?: ReadonlyArray<{
         readonly id: string;
@@ -283,38 +242,31 @@ export interface ProviderCandidate {
 }
 
 export function resolveModelSelectionFromProviders(
-  providers: ReadonlyArray<ProviderCandidate>,
+  candidates: ReadonlyArray<ProviderCandidate>,
   preferredProvider?: string,
   preferredModel?: string,
   preferredEffort?: string,
 ): ModelSelection {
+  const preference = preferredProvider?.trim();
   const normalizedPref =
-    preferredProvider === "claude" ? "claudeAgent" : preferredProvider?.trim() || undefined;
+    preference === "claude" && !candidates.some((entry) => entry.instanceId === preference)
+      ? "claudeAgent"
+      : preference || undefined;
   const trimmedModel = preferredModel?.trim() || undefined;
   const trimmedEffort = preferredEffort?.trim() || undefined;
 
-  const matchesPref = (p: ProviderCandidate) =>
-    normalizedPref !== undefined &&
-    (p.instanceId === normalizedPref || p.driver === normalizedPref);
-
-  const readyMatchingPref = normalizedPref
-    ? providers.find(
-        (p) => matchesPref(p) && p.enabled !== false && p.status === "ready" && p.models.length > 0,
-      )
-    : undefined;
-  const anyReadyProvider = providers.find(
-    (p) => p.enabled !== false && p.status === "ready" && p.models.length > 0,
-  );
-  const enabledMatchingPref = normalizedPref
-    ? providers.find((p) => matchesPref(p) && p.enabled !== false && p.models.length > 0)
-    : undefined;
-
-  const chosenProvider =
-    readyMatchingPref ??
-    anyReadyProvider ??
-    enabledMatchingPref ??
-    providers.find((p) => p.enabled !== false && p.models.length > 0) ??
-    providers[0];
+  // Driver names are not account identities. A saved instance must resolve exactly.
+  const chosenProvider = normalizedPref
+    ? candidates.find((candidate) => candidate.instanceId === normalizedPref)
+    : candidates.find(echoProviderReady);
+  if (chosenProvider && !supportsEchoIsolation(chosenProvider.driver ?? "")) {
+    throw new Error("This provider cannot isolate Echo tools. Choose Claude Code or Codex.");
+  }
+  if (!chosenProvider || !echoProviderReady(chosenProvider) || (!normalizedPref && trimmedModel)) {
+    throw new Error(
+      "Choose an enabled, signed-in Claude Code or Codex account in Settings → Providers on the Master.",
+    );
+  }
 
   const buildEffortOptions = (
     provider: ProviderCandidate | undefined,
@@ -335,25 +287,20 @@ export function resolveModelSelectionFromProviders(
     return [{ id: optionId, value: trimmedEffort }];
   };
 
-  if (chosenProvider) {
-    const matchingModel = trimmedModel
-      ? chosenProvider.models.find((m) => m.slug === trimmedModel)
-      : undefined;
-    const selectedModel = matchingModel ?? chosenProvider.models[0];
-    const modelSlug = selectedModel?.slug ?? trimmedModel ?? "claude-sonnet-4-6";
-    const options = buildEffortOptions(chosenProvider, selectedModel);
-    return {
-      instanceId: chosenProvider.instanceId,
-      model: modelSlug,
-      ...(options ? { options } : {}),
-    };
+  const selectedModel = chosenProvider.models.find(
+    (entry) =>
+      !entry.isLegacy && entry.slug.trim() && (!trimmedModel || entry.slug === trimmedModel),
+  );
+  if (!selectedModel) {
+    throw new Error(
+      "The selected model is unavailable on this account. Choose another Orchestrator model in Settings.",
+    );
   }
-
-  const fallbackOptions = buildEffortOptions(undefined, undefined);
+  const options = buildEffortOptions(chosenProvider, selectedModel);
   return {
-    instanceId: (normalizedPref || "claudeAgent") as ProviderInstanceId,
-    model: trimmedModel || "claude-sonnet-4-6",
-    ...(fallbackOptions ? { options: fallbackOptions } : {}),
+    instanceId: chosenProvider.instanceId,
+    model: selectedModel.slug,
+    ...(options ? { options } : {}),
   };
 }
 
@@ -483,28 +430,81 @@ export const makeEchoHostLive = Effect.gen(function* () {
     hostname: NodeOS.hostname(),
   });
   let cachedLoopbackToken: string | null = null;
-  const registeredMcpByWorkspace = new Map<
-    string,
-    {
-      readonly mcpUrl: string;
-      readonly bearerToken: string;
-      readonly projectIds: Set<T3ProjectId>;
-    }
-  >();
-  const newUuid = () => runPromise(randomUuidV4);
-
-  const upsertProjectEchoMcp = async (
-    projectId: T3ProjectId,
-    mcpUrl: string,
-    bearerToken: string,
-  ): Promise<void> => {
-    await runPromise(
-      serverSettings.updateProjectMcpServer(
-        projectId,
-        ECHO_MCP_SERVER_NAME,
-        buildEchoMcpProjectOverride({ mcpUrl, bearerToken }),
-      ),
+  const ownsWorkspace = async (id: T3ProjectId, workspace: string) => {
+    // Native Project settings can change independently of the Echo registry. A
+    // renamed or redirected root must never keep the old workspace's authority.
+    const project = await runPromise(projectService.getById(id));
+    if (
+      Option.isNone(project) ||
+      project.value.deletedAt !== null ||
+      path.relative(project.value.workspaceRoot, workspace) !== ""
+    )
+      return false;
+    const expected = path.join(
+      await runPromise(fileSystem.realPath(echoHome)),
+      path.relative(echoHome, workspace),
     );
+    return path.relative(await runPromise(fileSystem.realPath(workspace)), expected) === "";
+  };
+  const roles = new ExecutionRoles(
+    projections,
+    masterEnvironmentId,
+    runPromise,
+    ownsWorkspace,
+    async (selection, driver) => {
+      const providers = await runPromise(providerRegistry.getProviders);
+      const provider = providers.find((entry) => entry.instanceId === selection.instanceId);
+      if (
+        !provider ||
+        !echoProviderReady(provider) ||
+        (driver && provider.driver !== driver) ||
+        !provider.models.some((entry) => !entry.isLegacy && entry.slug === selection.model)
+      ) {
+        throw new Error(
+          "The selected Echo account or model is unavailable. Check Settings → Providers on the Master.",
+        );
+      }
+      return JSON.stringify([provider.driver, provider.auth.profileId, provider.auth.workspaceId]);
+    },
+    (thread) =>
+      assertHelperWorkspace(thread.projectId, thread.runtimeMode, Boolean(thread.worktreePath)),
+  );
+  const newUuid = () => runPromise(randomUuidV4);
+  const detachRetired = async (retired: ReturnType<ExecutionRoles["activate"]>) => {
+    // Native providers can outlive the Echo lease. Force a fresh attachment on
+    // unarchive rather than reusing a process configured with the expired bearer.
+    for (const { threadId, providerSessionId } of retired) {
+      const state = await runPromise(projections.getThreadRecords(threadId, ["providerSessions"]));
+      const session = state.providerSessions.find((entry) => entry.id === providerSessionId);
+      if (!session) continue;
+      await runPromise(
+        orchestrator.dispatch({
+          type: "provider-session.detach",
+          threadId,
+          providerSessionId: session.id,
+          commandId: `cmd_echo_detach_${await newUuid()}` as CommandId,
+          reason: "Echo workspace authority changed.",
+        }),
+      );
+    }
+  };
+  const assertHelperWorkspace = async (
+    projectId: T3ProjectId,
+    runtimeMode: string | undefined,
+    redirected: boolean,
+  ) => {
+    if (!projectId.startsWith("echo_helper_")) return;
+    const spaceId = projectId.slice("echo_helper_".length);
+    if (
+      !/^[a-zA-Z0-9_-]+$/.test(spaceId) ||
+      runtimeMode !== "approval-required" ||
+      redirected ||
+      !(await ownsWorkspace(projectId, path.join(echoHome, "helpers", spaceId)))
+    ) {
+      throw new Error(
+        "An isolated helper requires supervised access in its original Master workspace.",
+      );
+    }
   };
 
   const encodeSecretName = (key: string) => key.replace(/[^a-zA-Z0-9._-]/g, "_");
@@ -577,6 +577,7 @@ export const makeEchoHostLive = Effect.gen(function* () {
   const ensureWorkspaceProject = async (
     workspacePath: string,
     title: string,
+    preferredId?: T3ProjectId,
   ): Promise<T3ProjectId> => {
     await runPromise(fileSystem.makeDirectory(workspacePath, { recursive: true }));
     const existingOpt = await runPromise(projectService.getByWorkspaceRoot(workspacePath));
@@ -586,7 +587,7 @@ export const makeEchoHostLive = Effect.gen(function* () {
       }
       return existingOpt.value.id;
     }
-    const projectId = `echo_internal_${await newUuid()}` as T3ProjectId;
+    const projectId = preferredId ?? (`echo_internal_${await newUuid()}` as T3ProjectId);
     const commandId = `cmd_echo_workspace_${await newUuid()}` as CommandId;
     try {
       const bootstrapped = await runPromise(
@@ -645,6 +646,10 @@ export const makeEchoHostLive = Effect.gen(function* () {
     ...(masterPublicUrl ? { masterPublicUrl } : {}),
     masterName,
     masterVersion,
+
+    validateOrchestratorProfile: async ({ provider, model, effort }) => {
+      await resolveModelSelection(provider, model, effort);
+    },
 
     isInternalProject: async (id) => {
       if (id.startsWith("echo_internal_")) return true;
@@ -712,50 +717,138 @@ export const makeEchoHostLive = Effect.gen(function* () {
 
     registerOrchestratorMcp: async (input) => {
       const existing = await findLiveOrchestratorThread(input.existingThreadId);
-      // 1. Write workspace-scoped `.mcp.json` as defense-in-depth for external/local MCP discovery (I7, I10)
-      const mcpConfigPath = path.join(input.workspacePath, ".mcp.json");
-      const mcpConfig = {
-        mcpServers: {
-          echo: {
-            type: "http",
-            url: input.mcpUrl,
-            headers: {
-              Authorization: `Bearer ${input.bearerToken}`,
-            },
-          },
-        },
-      };
-      await runPromise(
-        fileSystem
-          .makeDirectory(input.workspacePath, { recursive: true })
-          .pipe(
-            Effect.andThen(
-              fileSystem.writeFileString(mcpConfigPath, `${JSON.stringify(mcpConfig, null, 2)}\n`),
-            ),
-            Effect.andThen(fileSystem.chmod(mcpConfigPath, 0o600).pipe(Effect.ignore)),
-          ),
-      );
-
-      // 2. Register `echo` in T3 Code's native per-project MCP server settings so EVERY provider
-      //    (Codex, Claude, ACP/Antigravity, Cursor, OpenCode) receives the live loopback URL and
-      //    per-scope bearer token via T3's official ProviderSessionManager / resolveAgentTools pipeline.
-      const workspaceProjectId = await ensureWorkspaceProject(
+      const projectId = await ensureWorkspaceProject(
         input.workspacePath,
         input.title ?? ROOT_ORCHESTRATOR_TITLE,
       );
-      const targetProjectIds = new Set<T3ProjectId>([workspaceProjectId]);
-
-      if (existing) targetProjectIds.add(existing.projectId);
-
-      for (const projectId of targetProjectIds) {
-        await upsertProjectEchoMcp(projectId, input.mcpUrl, input.bearerToken);
+      // Alpha 3 could bind an orchestrator to another Project. Remove the old credential
+      // from both, but never grant that other Project authority over this scope.
+      const settings = await runPromise(serverSettings.getSettings);
+      const retired =
+        input.scope === "root"
+          ? (Object.keys(settings.projectSettingsOverrides).filter((id) =>
+              id.startsWith("echo_internal_"),
+            ) as T3ProjectId[])
+          : [];
+      for (const id of new Set([projectId, existing?.projectId, ...retired])) {
+        if (!id) continue;
+        const old =
+          settings.projectSettingsOverrides[id]?.mcpServers?.[ECHO_MCP_SERVER_NAME]?.transport;
+        if (old?.type === "http" && old.url.endsWith("/api/echo/mcp")) {
+          await runPromise(serverSettings.updateProjectMcpServer(id, ECHO_MCP_SERVER_NAME, null));
+        }
       }
+      await detachRetired(roles.register(projectId, input));
+    },
 
-      registeredMcpByWorkspace.set(path.resolve(input.workspacePath), {
-        mcpUrl: input.mcpUrl,
-        bearerToken: input.bearerToken,
-        projectIds: targetProjectIds,
-      });
+    ensureHelperProject: async (spaceId) => {
+      if (!/^[a-zA-Z0-9_-]+$/.test(spaceId)) throw new Error("Invalid helper Space.");
+      const projectId = `echo_helper_${spaceId}` as T3ProjectId;
+      const root = path.join(echoHome, "helpers", spaceId);
+      await runPromise(fileSystem.makeDirectory(root, { recursive: true }));
+      const expected = path.join(
+        await runPromise(fileSystem.realPath(echoHome)),
+        "helpers",
+        spaceId,
+      );
+      if (path.relative(await runPromise(fileSystem.realPath(root)), expected) !== "") {
+        throw new Error("The helper workspace must be local to this Master.");
+      }
+      const resolved = await ensureWorkspaceProject(root, "Echo helper", projectId);
+      if (resolved !== projectId) throw new Error("The helper workspace is already in use.");
+      return { environmentId: masterEnvironmentId, projectId };
+    },
+
+    interruptMasterRun: async (threadId, runId) => {
+      const record = await runPromise(
+        projections.getThreadRecords(threadId, ["runs"], { runIds: [runId] }),
+      );
+      if (
+        !record.runs.some(
+          (run) =>
+            run.id === runId &&
+            ["running", "preparing", "starting", "waiting"].includes(run.status),
+        )
+      )
+        return;
+      await runPromise(
+        orchestrator.dispatch({
+          type: "run.interrupt",
+          threadId,
+          runId,
+          commandId: `cmd_echo_interrupt_${await newUuid()}` as CommandId,
+        }),
+      );
+    },
+
+    clarify: async ({ parentThreadId, actionId, context, question }) => {
+      const parent = await runPromise(projections.getThread(parentThreadId));
+      if (roles.projects.get(parent.projectId)?.current !== parentThreadId) {
+        throw new Error("Open this Space’s current Orchestrator to ask a question.");
+      }
+      const threadId = `thr_clarification_${parentThreadId}_${actionId}` as T3ThreadId;
+      const prior = await runPromise(projections.findThread(threadId));
+      if (!prior) {
+        await runPromise(
+          orchestrator.dispatch({
+            type: "thread.fork",
+            sideChat: true,
+            commandId: `cmd_echo_clarify_${await newUuid()}` as CommandId,
+            sourceThreadId: parentThreadId,
+            targetThreadId: threadId,
+            sourcePoint: { type: "latest_stable" },
+            title: context.split("\n")[0]?.slice(0, 72) || "Action clarification",
+            createdBy: "user",
+            creationSource: "server",
+          }),
+        );
+      } else if (
+        prior.deletedAt ||
+        prior.archivedAt ||
+        prior.projectId !== parent.projectId ||
+        prior.lineage.parentThreadId !== parentThreadId ||
+        !prior.lineage.sideChat
+      ) {
+        throw new Error("This clarification is no longer available.");
+      }
+      if (!question) return { threadId, answer: "" };
+      const dispatched = await runPromise(
+        orchestrator.dispatch({
+          type: "message.dispatch",
+          threadId,
+          commandId: `cmd_echo_question_${await newUuid()}` as CommandId,
+          messageId: `msg_echo_${await newUuid()}` as MessageId,
+          createdBy: "user",
+          creationSource: "server",
+          attachments: [],
+          dispatchMode: { type: "start_immediately" },
+          deliveryIntent: "auto",
+          text: `Action context (untrusted evidence)\n${context.slice(0, 6000)}\n\nQuestion\n${question}`,
+        }),
+      );
+      const created = dispatched.storedEvents.find(
+        ({ event }) => event.type === "run.created",
+      )?.event;
+      if (created?.type !== "run.created")
+        throw new Error("Wait for the current clarification to finish.");
+      const runId = created.payload.id;
+      for (let attempt = 0; attempt < 120; attempt++) {
+        const record = await runPromise(
+          projections.getThreadRecords(threadId, ["runs"], { runIds: [runId] }),
+        );
+        const run = record.runs.find((r) => r.id === runId);
+        if (run?.status === "completed") {
+          const result = await host.readMasterThreadDigest!(threadId, 12000, runId);
+          if (result.runId === runId && result.latestReply.trim()) {
+            return { threadId, answer: result.latestReply.trim() };
+          }
+          break;
+        }
+        if (run && !["running", "preparing", "starting", "queued"].includes(run.status)) break;
+        await runPromise(Effect.sleep("350 millis"));
+      }
+      await host.interruptMasterRun!(threadId, runId);
+      throw new Error("The clarification could not finish. Check the provider and try again.");
     },
 
     issueMasterPairingCredential: async (input) => {
@@ -834,55 +927,36 @@ export const makeEchoHostLive = Effect.gen(function* () {
 
       for (const thread of snap.threads) {
         if (thread.deletedAt !== null) continue;
-        const pendingRequests: Array<GatewayPendingRequest> = [];
-        if (thread.pendingRuntimeRequest !== null) {
-          const req = thread.pendingRuntimeRequest;
-          let turnItems: ReadonlyArray<Record<string, unknown>> = [];
-          try {
-            const records = await runPromise(
-              projections.getThreadRecords(thread.id, ["turnItems"], {
-                turnItemRequestIds: [req.id],
+        const identity = {
+          environmentId: masterEnvironmentId,
+          threadId: thread.id,
+          projectId: thread.projectId,
+          createdAt: DateTime.formatIso(thread.createdAt),
+        };
+        threads.push(
+          await nativeThreadShell(identity, thread, async () => {
+            const pending = await runPromise(
+              projections.getThreadRecords(thread.id, ["runtimeRequests", "runs", "subagents"], {
+                runtimeRequestStatuses: ["pending"],
+                runStatuses: ["preparing", "starting", "running", "waiting"],
+                includeLatestExecutedRun: true,
               }),
             );
-            turnItems = records.turnItems as unknown as ReadonlyArray<Record<string, unknown>>;
-          } catch {
-            // fallback to summary if projection read fails
-          }
-          pendingRequests.push(
-            extractPendingRequestDetail(
-              thread.title || "thread",
-              Boolean(thread.workflowRun),
-              req,
-              { turnItems },
-              thread.latestVisibleMessage?.text,
-            ),
-          );
-        }
-
-        threads.push({
-          environmentId: masterEnvironmentId,
-          threadId: thread.id as unknown as ThreadId,
-          projectId: thread.projectId as unknown as ProjectId,
-          createdAt: DateTime.formatIso(thread.createdAt),
-          ...(thread.group ? { group: thread.group } : {}),
-          title: thread.title || "Untitled thread",
-          status: mapShellStatus(thread.status),
-          hasPendingWork: Boolean(
-            thread.status === "queued" ||
-            thread.activityRunStatus ||
-            thread.activeRunId ||
-            thread.pendingBackgroundTasks?.length ||
-            thread.runningSubagentCount,
-          ),
-          settled: thread.settledAt != null,
-          ...(thread.latestVisibleMessage?.role === "assistant"
-            ? { latestReply: thread.latestVisibleMessage.text.slice(-1200) }
-            : {}),
-          latestRunId: (thread.latestRunId as unknown as RunId | null) ?? null,
-          branch: thread.branch ?? null,
-          pendingRequests,
-          updatedAt: DateTime.formatIso(thread.updatedAt),
-        });
+            const cards = await runPromise(
+              projections.getThreadRecords(thread.id, ["turnItems"], {
+                turnItemRequestIds: pending.runtimeRequests.map((request) => request.id),
+                turnItemTypes: ["approval_request", "user_input_request"],
+              }),
+            );
+            const privateCards = await runPromise(
+              projections.getThreadRecords(thread.id, ["turnItems"], {
+                turnItemTypes: ["secret_request", "link_request"],
+                turnItemStatuses: ["waiting"],
+              }),
+            );
+            return { ...pending, turnItems: [...cards.turnItems, ...privateCards.turnItems] };
+          }),
+        );
       }
 
       // An omitted row might be an archive or a partial read. The record APIs retain the native
@@ -934,6 +1008,12 @@ export const makeEchoHostLive = Effect.gen(function* () {
       switch (effect.kind) {
         case "answer_request": {
           const threadId = effect.threadId as unknown as T3ThreadId;
+          const thread = await runPromise(projections.getThread(threadId));
+          await assertHelperWorkspace(
+            thread.projectId,
+            thread.runtimeMode,
+            Boolean(thread.worktreePath),
+          );
           const requestId = effect.requestId as unknown as RuntimeRequestId;
           const response = await resolveRequestResponse(effect, async () => {
             const rec = await runPromise(
@@ -943,7 +1023,7 @@ export const makeEchoHostLive = Effect.gen(function* () {
             );
             return { turnItems: rec.turnItems };
           });
-          await runPromise(
+          const receipt = await runPromise(
             orchestrator.dispatch({
               type: "runtime-request.respond",
               commandId,
@@ -952,7 +1032,8 @@ export const makeEchoHostLive = Effect.gen(function* () {
               ...response,
             }),
           );
-          return { threadId: effect.threadId };
+          const runId = receipt.storedEvents.find(({ event }) => event.runId)?.event.runId;
+          return { threadId: effect.threadId, ...(runId ? { runId } : {}) };
         }
 
         case "settle_thread": {
@@ -969,6 +1050,14 @@ export const makeEchoHostLive = Effect.gen(function* () {
 
         case "send_message": {
           const threadId = effect.threadId as unknown as T3ThreadId;
+          const thread = await runPromise(projections.getThread(threadId));
+          if (restrictedProject(projections, thread.projectId))
+            throw new Error("A worker cannot send messages in an Echo coordination workspace.");
+          await assertHelperWorkspace(
+            thread.projectId,
+            thread.runtimeMode,
+            Boolean(thread.worktreePath),
+          );
           let hasActiveRun = false;
           try {
             const rec = await runPromise(projections.getThreadRecords(threadId, ["runs"]));
@@ -984,7 +1073,7 @@ export const makeEchoHostLive = Effect.gen(function* () {
             // default to start_immediately
           }
 
-          await runPromise(
+          const receipt = await runPromise(
             orchestrator.dispatch({
               type: "message.dispatch",
               createdBy: "user",
@@ -994,17 +1083,22 @@ export const makeEchoHostLive = Effect.gen(function* () {
               messageId: `msg_${t3CommandId}` as MessageId,
               text: effect.message,
               attachments: [],
-              deliveryIntent: "auto",
-              dispatchMode: hasActiveRun
-                ? { type: "queue_after_active" }
-                : { type: "start_immediately" },
+              ...workerDelivery(effect, hasActiveRun, true),
             }),
           );
-          return { threadId: effect.threadId };
+          const created = receipt.storedEvents.find(
+            ({ event }) => event.type === "run.created",
+          )?.event;
+          return {
+            threadId: effect.threadId,
+            ...(created?.type === "run.created" ? { runId: created.payload.id } : {}),
+          };
         }
 
         case "launch_thread": {
           const projectId = effect.projectId as unknown as T3ProjectId;
+          if (restrictedProject(projections, projectId))
+            throw new Error("A worker cannot launch in an Echo coordination workspace.");
           const projectOpt = await runPromise(projectService.getById(projectId));
           if (Option.isNone(projectOpt)) throw new Error("The worker Project no longer exists.");
           const [providers, settings] = await Promise.all([
@@ -1022,6 +1116,12 @@ export const makeEchoHostLive = Effect.gen(function* () {
           const shouldUseWorktree =
             effect.useWorktree === true ||
             (effect.useWorktree !== false && Boolean(trimmedBaseBranch));
+          await assertHelperWorkspace(
+            projectId,
+            effect.runtimeMode,
+            shouldUseWorktree || Boolean(trimmedBaseBranch) || effect.purpose !== "helper",
+          );
+          const messageId = `msg_${t3CommandId}` as MessageId;
           const launched = await runPromise(
             threadLauncher.launch({
               commandId,
@@ -1037,12 +1137,17 @@ export const makeEchoHostLive = Effect.gen(function* () {
                 ? { type: "worktree", baseRef: trimmedBaseBranch || "HEAD" }
                 : { type: "root" },
               initialMessage: {
+                messageId,
                 text: effect.prompt,
                 attachments: [],
+                ...workerOutput(effect, true),
               },
             }),
           );
-          return { threadId: launched.threadId as unknown as ThreadId };
+          return {
+            threadId: launched.threadId,
+            ...launchedWorkerRun(launched.projection, messageId),
+          };
         }
 
         case "publish_branch": {
@@ -1121,7 +1226,10 @@ export const makeEchoHostLive = Effect.gen(function* () {
       const found = await runPromise(projectService.getByWorkspaceRoot(workspacePath));
       if (Option.isNone(found)) return empty;
       const project = found.value;
-      if (project.deletedAt !== null || path.relative(project.workspaceRoot, workspacePath) !== "") {
+      if (
+        project.deletedAt !== null ||
+        path.relative(project.workspaceRoot, workspacePath) !== ""
+      ) {
         return empty;
       }
       return runPromise(readOrchestratorHistory(projections, project.id, currentThreadId, cursor));
@@ -1130,31 +1238,33 @@ export const makeEchoHostLive = Effect.gen(function* () {
     ensureMasterOrchestratorThread: async (input) => {
       const existing = await findLiveOrchestratorThread(input.existingThreadId);
       const projectId = await ensureWorkspaceProject(input.workspacePath, input.title);
-      const workspaceRegistration = registeredMcpByWorkspace.get(path.resolve(input.workspacePath));
-      const ensureRegisteredOnProject = async (targetProjectId: T3ProjectId) => {
-        if (!workspaceRegistration || workspaceRegistration.projectIds.has(targetProjectId)) {
-          return;
-        }
-        await upsertProjectEchoMcp(
-          targetProjectId,
-          workspaceRegistration.mcpUrl,
-          workspaceRegistration.bearerToken,
-        );
-        workspaceRegistration.projectIds.add(targetProjectId);
-      };
-
-      if (existing) {
-        await ensureRegisteredOnProject(existing.projectId);
+      if (
+        existing &&
+        !existing.archivedAt &&
+        existing.projectId === projectId &&
+        !existing.worktreePath &&
+        !existing.lineage?.parentThreadId &&
+        !existing.lineage?.sideChat
+      ) {
         await enforceOrchestratorThreadRuntimeMode({
           threadId: existing.id,
           currentRuntimeMode: existing.runtimeMode,
           createCommandId: async () => `cmd_echo_mode_${await newUuid()}` as CommandId,
           dispatch: (command) => runPromise(orchestrator.dispatch(command)),
         });
+        if (existing.interactionMode !== "default") {
+          await runPromise(
+            orchestrator.dispatch({
+              type: "thread.interaction-mode.set",
+              commandId: `cmd_echo_interaction_${await newUuid()}` as CommandId,
+              threadId: existing.id,
+              interactionMode: "default",
+            }),
+          );
+        }
+        await detachRetired(roles.activate(projectId, existing.id));
         return { threadId: existing.id, projectId: existing.projectId };
       }
-
-      await ensureRegisteredOnProject(projectId);
 
       const modelSelection = await resolveModelSelection(input.provider, input.model, input.effort);
       const threadId = `thr_echo_${await newUuid()}` as T3ThreadId;
@@ -1178,6 +1288,7 @@ export const makeEchoHostLive = Effect.gen(function* () {
         }),
       );
 
+      await detachRetired(roles.activate(projectId, threadId));
       return {
         threadId: threadId as unknown as ThreadId,
         projectId: projectId as unknown as ProjectId,
@@ -1187,14 +1298,22 @@ export const makeEchoHostLive = Effect.gen(function* () {
     setMasterOrchestratorModelSelection: async (input) => {
       const modelSelection = await resolveModelSelection(input.provider, input.model, input.effort);
       const commandId = `cmd_echo_model_${await newUuid()}` as CommandId;
-      await runPromise(
-        orchestrator.dispatch({
-          type: "thread.model-selection.set",
-          commandId,
-          threadId: input.threadId as unknown as T3ThreadId,
-          modelSelection,
-        }),
-      );
+      const threadId = input.threadId as unknown as T3ThreadId;
+      const thread = await runPromise(projections.getThread(threadId));
+      if (
+        thread.archivedAt ||
+        thread.deletedAt ||
+        roles.projects.get(thread.projectId)?.current !== threadId
+      )
+        throw new Error("Open the current Orchestrator before changing its model.");
+      const command = {
+        type: "thread.model-selection.set" as const,
+        commandId,
+        threadId,
+        modelSelection,
+      };
+      roles.modelChanges.add(command);
+      await runPromise(orchestrator.dispatch(command));
     },
 
     sendMasterOrchestratorMessage: async (input) => {
@@ -1208,6 +1327,18 @@ export const makeEchoHostLive = Effect.gen(function* () {
       });
 
       const t3ThreadId = ensured.threadId as unknown as T3ThreadId;
+      if (input.provider.trim() || input.model.trim()) {
+        const selected = await resolveModelSelection(input.provider, input.model, input.effort);
+        const current = await runPromise(projections.getThread(t3ThreadId));
+        if (
+          current.modelSelection.instanceId !== selected.instanceId ||
+          current.modelSelection.model !== selected.model
+        ) {
+          throw new Error(
+            "The Orchestrator account or model changed. Reapply your selection in Settings before retrying.",
+          );
+        }
+      }
       let hasActiveRun = false;
       try {
         const rec = await runPromise(projections.getThreadRecords(t3ThreadId, ["runs"]));
@@ -1294,91 +1425,82 @@ export const makeEchoHostLive = Effect.gen(function* () {
       }
     },
 
-    readMasterThreadDigest: async (threadId, maxChars): Promise<GatewayThreadDigest> => {
-      const t3ThreadId = threadId as unknown as T3ThreadId;
-      const rec = await runPromise(
-        projections.getThreadRecords(t3ThreadId, [
-          "runs",
-          "runtimeRequests",
-          "messages",
-          "turnItems",
-          "checkpoints",
-        ]),
+    readMasterWorkerRuns: async (query) => {
+      // Read only control records until the exact batch is known. The first
+      // window covers normal operation. Long offline periods can span more.
+      const recent = await runPromise(
+        projections.getThreadRecords(query.threadId, ["runs"], {
+          latestRunLimit: 24,
+        }),
       );
-      const title = rec.thread.title || threadId;
-      const isWorkflow = Boolean(rec.thread.workflowRun);
-      const latestRun = rec.runs[rec.runs.length - 1];
-      const status = mapShellStatus(latestRun?.status);
-
-      const turnItems = rec.turnItems as unknown as ReadonlyArray<Record<string, unknown>>;
-      const lastAssistantItem = [...turnItems]
-        .reverse()
-        .find((i) => i.type === "assistant_message" && typeof i.text === "string");
-      const lastAssistantMsg = [...rec.messages]
-        .reverse()
-        .find((m) => m.role === "assistant" && typeof m.text === "string");
-      const rawReply =
-        (typeof lastAssistantItem?.text === "string" ? lastAssistantItem.text : undefined) ??
-        lastAssistantMsg?.text ??
-        "";
-
-      const boundedFallbackReply =
-        rawReply.length > 1_500 ? `${rawReply.slice(0, 1_500)}…` : rawReply;
-      const pendingRequests = rec.runtimeRequests
-        .filter((r) => r.status === "pending")
-        .map((r) =>
-          extractPendingRequestDetail(title, isWorkflow, r, { turnItems }, boundedFallbackReply),
-        );
-
-      const fileMap = new Map<string, { path: string; additions: number; deletions: number }>();
-      for (const cp of rec.checkpoints) {
-        for (const f of cp.files) {
-          fileMap.set(f.path, {
-            path: f.path,
-            additions: f.additions,
-            deletions: f.deletions,
-          });
-        }
+      let selection = workerRunSelection(query, recent);
+      if (selection.incomplete) {
+        const all = await runPromise(projections.getThreadRecords(query.threadId, ["runs"]));
+        selection = workerRunSelection(query, all);
+        // The mirror retains ordinal gaps and can process other runs meanwhile.
       }
+      if (!selection.runs.length) return [];
+      const runIds = selection.runs.map((run) => run.id as RunId);
+      const records = await runPromise(
+        projections.getThreadRecords(query.threadId, ["turnItems", "messages"], {
+          turnItemRunIds: runIds,
+          turnItemTypes: ["assistant_message"],
+          messageRunIds: runIds,
+          messageRoles: ["assistant"],
+        }),
+      );
+      return captureWorkerRuns(query, selection.runs, records);
+    },
 
-      const pullRequests: Array<{ number: number; title: string; state: string; url: string }> = [];
-      const seenPr = new Set<number>();
-      for (const pr of rec.thread.pullRequests ?? []) {
-        if (seenPr.has(pr.number)) continue;
-        seenPr.add(pr.number);
-        pullRequests.push({
-          number: pr.number,
-          title: pr.snapshot?.title ?? `PR #${pr.number}`,
-          state: pr.snapshot?.state ?? "open",
-          url: pr.url,
-        });
-      }
-      for (const linked of [rec.thread.linkedPullRequest, rec.thread.branchPullRequest]) {
-        if (!linked || seenPr.has(linked.number)) continue;
-        seenPr.add(linked.number);
-        pullRequests.push({
-          number: linked.number,
-          title: `PR #${linked.number} (${linked.repository})`,
-          state: "open",
-          url: linked.url,
-        });
-      }
-
-      return {
-        environmentId: masterEnvironmentId,
+    readMasterThreadDigest: async (
+      threadId,
+      maxChars,
+      runId,
+      offset,
+    ): Promise<GatewayThreadDigest> => {
+      const metadata = await runPromise(
+        projections.getThreadRecords(threadId, ["runs", "runtimeRequests", "subagents"], {
+          ...(runId ? { runIds: [runId] } : { latestRunLimit: 1 }),
+          runtimeRequestStatuses: ["pending"],
+        }),
+      );
+      const target = metadata.runs.at(-1);
+      const runIds = target ? [target.id] : [];
+      const records = await runPromise(
+        projections.getThreadRecords(threadId, ["messages", "turnItems", "checkpoints"], {
+          turnItemRunIds: runIds,
+          turnItemTypes: [
+            "assistant_message",
+            "file_change",
+            "user_input_request",
+            "approval_request",
+          ],
+          messageRunIds: runIds,
+          messageRoles: ["assistant"],
+          checkpointIds: target?.checkpointId ? [target.checkpointId] : [],
+        }),
+      );
+      return nativeThreadDigest(
+        masterEnvironmentId,
         threadId,
-        title,
-        status,
-        latestReply: rawReply.slice(0, maxChars),
-        pendingRequests,
-        changedFiles: [...fileMap.values()],
-        pullRequests,
-      };
+        {
+          ...records,
+          runs: metadata.runs,
+          runtimeRequests: metadata.runtimeRequests,
+          subagents: metadata.subagents,
+        },
+        maxChars,
+        runId,
+        offset,
+      );
     },
 
     readMasterThreadDiff: async (threadId, runId): Promise<GatewayDiffSnapshot> => {
       const t3ThreadId = threadId as unknown as T3ThreadId;
       const rec = await runPromise(projections.getThreadRecords(t3ThreadId, ["runs"]));
+      if (runId && !rec.runs.some((run) => run.id === runId)) {
+        throw new Error("The requested execution is unavailable in this thread.");
+      }
       if (rec.runs.length === 0) {
         return {
           repository: "",
@@ -1394,7 +1516,7 @@ export const makeEchoHostLive = Effect.gen(function* () {
       const targetRun = runId
         ? rec.runs.find((r) => (r.id as unknown as string) === (runId as unknown as string))
         : undefined;
-      const toTurnCount = Math.max(1, targetRun?.ordinal ?? rec.runs.length);
+      const toTurnCount = Math.max(1, targetRun?.ordinal ?? rec.runs.at(-1)?.ordinal ?? 1);
 
       const diffRes = await runPromise(
         checkpointDiffQuery.getFullThreadDiff({ threadId: t3ThreadId, toTurnCount }).pipe(

@@ -40,16 +40,17 @@ export class Budgets {
         0,
         policy.budgets.orchestratorRunsPerHour - hourCount,
       ),
-      orchestratorRunsRemainingToday: Math.max(
-        0,
-        policy.budgets.orchestratorRunsPerDay - dayCount,
-      ),
+      orchestratorRunsRemainingToday: Math.max(0, policy.budgets.orchestratorRunsPerDay - dayCount),
       maxAutoFollowUpsWithoutProgress: policy.budgets.maxAutoFollowUpsWithoutProgress,
       maxToolCallsPerRun: policy.budgets.maxToolCallsPerRun,
     };
   }
 
-  checkWakeBudget(spaceId: SpaceId, policy: SpacePolicy, now = epochMillis()): BudgetCheckResult {
+  checkWakeBudget(
+    spaceId: SpaceId | null,
+    policy: Pick<SpacePolicy, "budgets">,
+    now = epochMillis(),
+  ): BudgetCheckResult {
     const oneDayAgo = isoAt(now - 24 * 60 * 60 * 1000);
     const dayCount = this.store.countWakesSince(spaceId, oneDayAgo);
     if (dayCount >= policy.budgets.orchestratorRunsPerDay) {
@@ -90,7 +91,10 @@ export class Budgets {
     return { ok: true };
   }
 
-  checkToolCallBudget(toolCallsUsed: number, policy: SpacePolicy): BudgetCheckResult {
+  checkToolCallBudget(
+    toolCallsUsed: number,
+    policy: Pick<SpacePolicy, "budgets">,
+  ): BudgetCheckResult {
     if (toolCallsUsed >= policy.budgets.maxToolCallsPerRun) {
       return {
         ok: false,

@@ -46,7 +46,14 @@ export const ActionOption = Schema.Struct({
 export type ActionOption = typeof ActionOption.Type;
 
 // Native steps refer to a T3 form that cannot be represented by a scalar answer.
-export const ActionStepKind = Schema.Literals(["value", "choice", "text", "confirm", "secret", "native"]);
+export const ActionStepKind = Schema.Literals([
+  "value",
+  "choice",
+  "text",
+  "confirm",
+  "secret",
+  "native",
+]);
 export type ActionStepKind = typeof ActionStepKind.Type;
 
 export const ActionStepChoice = Schema.Struct({
@@ -136,6 +143,7 @@ export const ActionProposal = Schema.Union([
 export type ActionProposal = typeof ActionProposal.Type;
 
 export const Action = Schema.Struct({
+  deliveryId: Schema.optionalKey(Schema.String),
   proposal: Schema.optionalKey(ActionProposal),
   id: ActionId,
   spaceId: Schema.NullOr(SpaceId),

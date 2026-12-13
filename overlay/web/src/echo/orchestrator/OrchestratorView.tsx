@@ -4,6 +4,9 @@ import { selectGoalProgress, selectSpaceGoals } from "@echo/client-runtime/state
 import { type ActionId, type GoalId, type SpaceId } from "@echo/contracts";
 import { useNavigate, useRouter } from "@tanstack/react-router";
 import {
+  BotIcon,
+  ActivityIcon,
+  MessagesSquareIcon,
   HistoryIcon,
   InboxIcon,
   Maximize2Icon,
@@ -68,6 +71,13 @@ import {
 import { EchoOrchestratorBody } from "./OrchestratorPanel";
 import { OrchestratorBreadcrumb } from "./OrchestratorSpaceSwitcher";
 import { OrchestratorHistory } from "./OrchestratorHistory";
+import { OrchestratorDetails } from "./OrchestratorDetails";
+import { ActivitySurface, WorkerConversationSurface, WorkersSurface } from "./OrchestratorWork";
+import { useWorkerNavigation, type WorkerTarget } from "./workerNavigation";
+import { OrchestratorSideChat } from "./OrchestratorSideChat";
+import { useOrchestratorWork } from "./useOrchestratorWork";
+import { resolveOrchestratorThreadId, hasRunningWake, threadVisualStatus } from "../sidebar/scope";
+import { scopeThreadRef, useQuietThreadShell } from "../t3";
 import { sessionKey } from "./threadSession";
 
 function OrchestratorGoalsSurface({
@@ -159,6 +169,24 @@ const surfacesByKind = {
     label: "Goals",
     shortcut: "G",
     icon: TargetIcon,
+  },
+  workers: {
+    surface: { id: "workers", kind: "workers" },
+    label: "Workers",
+    shortcut: "W",
+    icon: BotIcon,
+  },
+  activity: {
+    surface: { id: "activity", kind: "activity" },
+    label: "Activity",
+    shortcut: "V",
+    icon: ActivityIcon,
+  },
+  "side-chat": {
+    surface: { id: "side-chat", kind: "side-chat" },
+    label: "Side chat",
+    shortcut: "S",
+    icon: MessagesSquareIcon,
   },
   history: {
     surface: { id: "history", kind: "history" },
@@ -315,7 +343,7 @@ function OrchestratorPanelToggle({ spaceId }: { readonly spaceId: SpaceId | null
   return (
     <SharedTooltipTrigger
       render={<span className="flex shrink-0" />}
-      label="Actions, Goals and History"
+      label="Toggle right panel"
       side="bottom"
     >
       <Toggle
@@ -504,10 +532,51 @@ export function OrchestratorView({
   };
 
   const inlineRightPanelOpen = isDesktop && rightPanelOpen;
-
-  const rightPanelToggleControl = <OrchestratorPanelToggle spaceId={spaceId} />;
-
-  const overviewAndCornerControls = orbit?.tools ?? <WorkspaceTools space={space} />;
+  const { work, error: workError } = useOrchestratorWork(spaceId, background);
+  const threadId = resolveOrchestratorThreadId(state, spaceId);
+  const liveRef = threadId && masterEnvId ? scopeThreadRef(masterEnvId, threadId) : null;
+  const shell = useQuietThreadShell(liveRef);
+  const thinking =
+    (!!shell && threadVisualStatus(shell) === "working") || hasRunningWake(state, spaceId);
+  const running = work?.workers.filter((w) => w.status === "working").length ?? 0;
+  const attention = workError || work?.workers.some((w) => w.status === "failed");
+  const statusText =
+    [
+      thinking && "Thinking",
+      running > 0 && `${running} working`,
+      waiting > 0 && `${waiting} waiting on you`,
+      (work?.pendingReviews ?? 0) > 0 && "Waiting for checks",
+      !thinking && (work?.pendingReports ?? 0) > 0 && "Results awaiting review",
+      attention && "Attention required",
+    ]
+      .filter(Boolean)
+      .join(" · ") ||
+    (work && !work.pendingOperations ? "All caught up" : work ? "Dispatching" : "");
+  const onOpenWorker = (threadRef: WorkerTarget) =>
+    openScopePanel(scopeKey, {
+      surface: {
+        id: `worker:${JSON.stringify([threadRef.environmentId, threadRef.threadId])}`,
+        kind: "worker",
+        threadRef,
+      },
+    });
+  useWorkerNavigation(background || rightPanelMaximized ? null : liveRef, onOpenWorker);
+  const shared = {
+    spaceId,
+    work,
+    onOpenWorker,
+    onOpenGoal: openGoal,
+    onOpenAction: (id: ActionId) => openScopeActionDetail(scopeKey, id),
+  };
+  const openKind = (kind: keyof typeof surfacesByKind) =>
+    openScopePanel(scopeKey, { surface: surfacesByKind[kind].surface });
+  // As in ChatView, only the window controls move to the docked surface.
+  const windowControls = (
+    <>
+      <OrchestratorPanelToggle spaceId={spaceId} />
+      {orbit?.tools ?? <WorkspaceTools space={space} />}
+    </>
+  );
 
   const renderRightPanelInner = (mode: "inline" | "sheet") => {
     const ownsDesktopTitleBar = isElectron && mode === "inline";
@@ -548,7 +617,17 @@ export function OrchestratorView({
                           label: state.actions.get(surface.actionId)?.ask ?? "Action",
                           icon: InboxIcon,
                         }
-                      : surfacesByKind[surface.kind];
+                      : surface.kind === "worker"
+                        ? {
+                            icon: BotIcon,
+                            label:
+                              work?.workers.find(
+                                (w) =>
+                                  w.environmentId === surface.threadRef.environmentId &&
+                                  w.threadId === surface.threadRef.threadId,
+                              )?.title ?? "Worker",
+                          }
+                        : surfacesByKind[surface.kind];
                   return (
                     <div
                       key={surface.id}
@@ -658,8 +737,7 @@ export function OrchestratorView({
                   label={rightPanelMaximized ? "Restore panel size" : "Maximize panel"}
                   side="bottom"
                 />
-                {rightPanelToggleControl}
-                {overviewAndCornerControls}
+                {windowControls}
               </>
             ) : (
               <Button
@@ -700,6 +778,33 @@ export function OrchestratorView({
               onOpenGoal={openGoal}
               onDiscussInChat={handleDiscussInChat}
             />
+          ) : activeSurface.kind === "side-chat" ? (
+            <OrchestratorSideChat
+              key={threadId ?? "pending"}
+              picked={panelState.sideChatId ?? null}
+              onPick={(id) => useOrchestratorPanelStore.getState().pickSideChat(scopeKey, id)}
+              parent={liveRef}
+              spaceId={spaceId}
+              onDiscuss={handleDiscussInChat}
+              onOpenWorker={onOpenWorker}
+              onOpenGoal={openGoal}
+              work={work}
+            />
+          ) : activeSurface.kind === "worker" ? (
+            <WorkerConversationSurface
+              key={activeSurface.id}
+              {...shared}
+              threadRef={activeSurface.threadRef}
+            />
+          ) : workError &&
+            (activeSurface.kind === "workers" || activeSurface.kind === "activity") ? (
+            <p role="status" className="p-4 text-sm text-muted-foreground">
+              Couldn’t load work from the Master. Retrying…
+            </p>
+          ) : activeSurface.kind === "workers" ? (
+            <WorkersSurface {...shared} />
+          ) : activeSurface.kind === "activity" ? (
+            <ActivitySurface {...shared} />
           ) : activeSurface.kind === "goals" ? (
             <OrchestratorGoalsSurface spaceId={spaceId} onOpenGoal={openGoal} />
           ) : activeSurface.kind === "history" ? (
@@ -738,7 +843,9 @@ export function OrchestratorView({
         >
           <SheetHeader className="sr-only">
             <SheetTitle>Orchestrator surfaces</SheetTitle>
-            <SheetDescription>Actions, Goals and History for this Orchestrator.</SheetDescription>
+            <SheetDescription>
+              Actions, goals, workers, activity, side chats and history for this Orchestrator.
+            </SheetDescription>
           </SheetHeader>
           {renderRightPanelInner("sheet")}
         </SheetPopup>
@@ -770,25 +877,34 @@ export function OrchestratorView({
             electron={isElectron}
             reserveNativeControls={isElectron && !inlineRightPanelOpen}
             className={cn(
-              "justify-between gap-2",
-              !inlineRightPanelOpen && "!pr-(--echo-chrome-edge-end)",
+              "@container/orchestrator-header relative justify-between gap-2 !pr-(--echo-chrome-edge-end)",
               isElectron && !inlineRightPanelOpen && "wco:!pr-(--workspace-native-controls-inset)",
             )}
           >
-            {orbit ? (
-              orbit.path
-            ) : (
-              <div className="@container/header flex min-w-0 flex-1 items-center gap-2 [-webkit-app-region:no-drag]">
-                <OrchestratorBreadcrumb spaceId={spaceId} />
-              </div>
-            )}
+            <div className="@container/header flex min-w-0 flex-1 items-center gap-2">
+              {orbit ? orbit.path : <OrchestratorBreadcrumb spaceId={spaceId} />}
+            </div>
 
-            {!inlineRightPanelOpen ? (
-              <div className="flex shrink-0 items-center gap-1 [-webkit-app-region:no-drag]">
-                {rightPanelToggleControl}
-                {overviewAndCornerControls}
-              </div>
-            ) : null}
+            {/* Narrow columns keep status in Orchestrator details. Reserve the breadcrumb and panel controls. */}
+            {statusText && (
+              <button
+                type="button"
+                className={cn(
+                  "hidden min-w-0 max-w-[42%] truncate rounded-md px-2 py-1 text-xs text-muted-foreground hover:bg-accent [-webkit-app-region:no-drag] @min-[32rem]/orchestrator-header:block",
+                  attention && "text-warning",
+                )}
+                onClick={() => openKind(waiting ? "actions" : "workers")}
+                title={statusText}
+              >
+                {statusText}
+              </button>
+            )}
+            <div className="flex shrink-0 items-center gap-1 [-webkit-app-region:no-drag]">
+              {!background && (
+                <OrchestratorDetails spaceId={spaceId} work={work} onOpenSurface={openKind} />
+              )}
+              {!inlineRightPanelOpen && windowControls}
+            </div>
           </WorkspacePageHeader>
 
           {conversation}

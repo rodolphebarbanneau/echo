@@ -1,9 +1,6 @@
-import { useSidebarOutlineReset } from "./useSidebarOutline";
-import { ArrowDownIcon, ArrowUpIcon } from "lucide-react";
-import { useState, type ReactNode } from "react";
+import { type ReactNode, useRef, useState } from "react";
 import {
   Button,
-  cn,
   Dialog,
   DialogClose,
   DialogDescription,
@@ -12,6 +9,7 @@ import {
   DialogPanel,
   DialogPopup,
   DialogTitle,
+  DialogTrigger,
   Select,
   SelectItem,
   SelectPopup,
@@ -20,232 +18,53 @@ import {
   SettingResetButton,
   SettingsRow,
   SettingsSection,
+  SidebarPointerSensor,
   Switch,
+  ToggleGroup,
+  ToggleGroupItem,
+  getClientSettings,
   updateClientSettings,
+  useClientSettings,
   useGT,
   useSearchableSetting,
 } from "../t3";
-import { ActionFields, GoalFields, SpaceFields } from "./SidebarFields";
-import { resetSidebarDisclosures, useHasSidebarDisclosures } from "./sidebarDisclosure";
+import { SidebarCardEditor, type PreviewProps } from "./cardEditor";
+import { SidebarRowPreview } from "./SidebarRowPreview";
+import { SectionOrderEditor } from "./SectionOrderEditor";
 import { useSidebarPreferences } from "./useSidebarPreferences";
 import {
-  canSwap,
-  editLayout,
-  OPTIONS,
-  resolveFields,
+  ROW_DEFAULTS,
+  migrateSidebarPreferences,
+  resetSections,
+  rowLayout,
+  saveRow,
+  saveSections,
   sidebarLayout,
-  sidebarPreset,
-  type Field,
-  type LayoutKey,
+  type SectionKind,
   type SidebarPreferences,
 } from "./layout";
 
-const save = (spaceSidebar: SidebarPreferences) => {
-  void updateClientSettings({ spaceSidebar });
-};
-
-function useLabels(): Record<Field, string> {
-  const gt = useGT();
-  return {
-    actions: gt`Pending actions`,
-    spaces: gt`Spaces`,
-    goals: gt`Goals`,
-    pinned: gt`Pinned`,
-    active: gt`Active`,
-    working: gt`Working`,
-    snoozed: gt`Snoozed`,
-    settled: gt`Settled`,
-    icon: gt`Icon or image`,
-    name: gt`Name`,
-    progress: gt`Progress`,
-    pending: gt`Pending actions`,
-    activity: gt`Activity indicator`,
-    projects: gt`Project and goal counts`,
-    due: gt`Due date`,
-    age: gt`Last activity`,
-    checks: gt`Check count`,
-    type: gt`Type`,
-    status: gt`Status`,
-    space: gt`Space or goal`,
-    thread: gt`Source thread or goal`,
-    urgency: gt`Urgency`,
-  };
+// A settings change may have landed from another tab while a menu is open.
+// Replace only the setting under edit in the most recent snapshot.
+function update(edit: (current: SidebarPreferences) => SidebarPreferences) {
+  const current = migrateSidebarPreferences(getClientSettings().spaceSidebar);
+  void updateClientSettings({ spaceSidebar: edit(current) });
 }
 
-function RowPreview({
-  kind,
-  order,
-}: {
-  readonly kind: LayoutKey;
-  readonly order: readonly Field[];
-}) {
+function SectionsSetting({ stored }: { readonly stored: SidebarPreferences }) {
   const gt = useGT();
-  if (kind === "root" || kind === "space") return null;
-  const space = { name: gt`Website`, color: "#8465e0", icon: null, pinned: false };
-  const progress = { pending: 1, total: 5, met: 3 };
-  return (
-    <div
-      className={cn(
-        "mx-auto mb-3 w-full max-w-[17rem] rounded-lg px-2.5 py-1.5",
-        kind === "goalRow" && "bg-sidebar",
-        kind === "actionRow" && "border border-sidebar-border bg-sidebar-control-surface",
-        kind === "spaceRow" && "rounded-md bg-transparent px-(--sidebar-row-content-inset)",
-      )}
-      aria-label={gt`Preview`}
-    >
-      {kind === "goalRow" ? (
-        <GoalFields
-          order={order}
-          progress={progress}
-          goal={{
-            title: gt`Ship the redesign`,
-            status: "active",
-            closeMode: "manual",
-            loopEnabled: true,
-          }}
-        />
-      ) : kind === "actionRow" ? (
-        <ActionFields
-          order={order}
-          action={{ kind: "approval", ask: gt`Review the release`, rank: 1 }}
-          space={space}
-          thread={gt`Release notes`}
-          age={gt`2m`}
-        />
-      ) : (
-        <SpaceFields
-          order={order}
-          summary={{
-            ...progress,
-            space,
-            goals: 1,
-            leadGoal: gt`Ship the redesign`,
-            activity: { working: 2, ask: 1, idle: 1, failed: 0, waiting: 0, landed: 1 },
-            working: 2,
-            projects: ["website"],
-            latest: "2026-01-05T00:00:00Z",
-          }}
-        />
-      )}
-    </div>
+  const setting = useSearchableSetting()("sidebar-sections");
+  const [scope, setScope] = useState<SectionKind>("root");
+  const doneRef = useRef<HTMLButtonElement>(null);
+  const sensor = useRef<SidebarPointerSensor | null>(null);
+  const working = useClientSettings((s) => s.sidebarWorkingShelfEnabled);
+  const folders = useClientSettings((s) => s.boringSidebarEnabled);
+  const { activeDisclosure, sections, showAll } = sidebarLayout(stored, scope);
+  const customized = Boolean(
+    stored.root || stored.space || stored.rootThreads || stored.activeHeader,
   );
-}
-
-function Editor({
-  kind,
-  stored,
-}: {
-  readonly kind: LayoutKey;
-  readonly stored: SidebarPreferences;
-}) {
-  const gt = useGT();
-  const labels = useLabels();
-  const visible = resolveFields(kind, stored);
-  const hidden = OPTIONS[kind].filter((id) => !visible.includes(id));
-  const move = (from: number, to: number) => {
-    const next = [...visible];
-    const moved = next.splice(from, 1)[0];
-    if (!moved) return;
-    next.splice(to, 0, moved);
-    save(editLayout(stored, { [kind]: next }));
-  };
-  return (
-    <>
-      <RowPreview kind={kind} order={visible} />
-      <ul className="divide-y divide-border">
-        {[...visible, ...hidden].map((id, index) => {
-          const enabled = index < visible.length;
-          const name =
-            kind === "actionRow" && id === "name"
-              ? gt`Title`
-              : kind === "actionRow" && id === "age"
-                ? gt`Age`
-                : kind === "spaceRow" && id === "working"
-                  ? gt`Running thread count`
-                  : kind === "spaceRow" && id === "goals"
-                    ? gt`Active goals`
-                    : labels[id];
-          return (
-            <li className="flex min-h-10 items-center gap-1 py-1" key={id}>
-              <span className="min-w-0 flex-1 text-sm">{name}</span>
-              {enabled && (
-                <>
-                  <Button
-                    size="icon-sm"
-                    variant="ghost-muted"
-                    disabled={!canSwap(kind, id, visible[index - 1])}
-                    aria-label={gt`Move ${{ name }} up`}
-                    onClick={() => move(index, index - 1)}
-                  >
-                    <ArrowUpIcon className="size-3.5" />
-                  </Button>
-                  <Button
-                    size="icon-sm"
-                    variant="ghost-muted"
-                    disabled={!canSwap(kind, id, visible[index + 1])}
-                    aria-label={gt`Move ${{ name }} down`}
-                    onClick={() => move(index, index + 1)}
-                  >
-                    <ArrowDownIcon className="size-3.5" />
-                  </Button>
-                </>
-              )}
-              <Switch
-                checked={enabled}
-                disabled={id === "name"}
-                aria-label={name}
-                onCheckedChange={(checked) =>
-                  save(
-                    editLayout(stored, {
-                      [kind]: checked ? [...visible, id] : visible.filter((field) => field !== id),
-                    }),
-                  )
-                }
-              />
-            </li>
-          );
-        })}
-      </ul>
-    </>
-  );
-}
-
-const EDITORS = {
-  "sidebar-sections": "root",
-  "space-rows": "spaceRow",
-  "goal-rows": "goalRow",
-  "action-rows": "actionRow",
-} as const;
-
-function LayoutControl({
-  id,
-  stored,
-}: {
-  readonly id: keyof typeof EDITORS;
-  readonly stored: SidebarPreferences;
-}) {
-  const gt = useGT();
-  const setting = useSearchableSetting()(id);
-  const [open, setOpen] = useState(false);
-  const [root, setRoot] = useState(true);
-  const sections = id === "sidebar-sections";
-  const kind = sections && !root ? "space" : EDITORS[id];
-  const description = sections
-    ? gt`Choose which sections appear outside and inside a Space. Native drag targets keep Pinned above Active and Settled last.`
-    : gt`Show, hide and reorder the details on each row.`;
-  const customized =
-    sidebarPreset(stored) === "custom" &&
-    (stored[EDITORS[id]] !== undefined || (sections && (stored.space || stored.rootThreads)));
-  const reset = () => {
-    const next = { ...stored };
-    delete next[EDITORS[id]];
-    if (sections) {
-      delete next.space;
-      delete next.rootThreads;
-      resetSidebarDisclosures();
-    }
-    save(next);
-  };
+  const reset = () => update(resetSections);
+  const description = gt`Choose which sections appear and in what order.`;
   return (
     <SettingsRow
       {...setting}
@@ -253,60 +72,121 @@ function LayoutControl({
       description={description}
       resetAction={
         customized ? (
-          <SettingResetButton ariaLabel={gt`Reset ${{ name: setting.title }}`} onClick={reset} />
+          <SettingResetButton ariaLabel={gt`Reset Sections to default`} onClick={reset} />
         ) : null
       }
       control={
-        <Dialog open={open} onOpenChange={setOpen}>
-          <Button
-            size="sm"
-            variant="outline"
-            aria-haspopup="dialog"
-            className="w-full sm:w-40"
-            aria-label={gt`Customize ${{ name: setting.title }}`}
-            onClick={() => setOpen(true)}
+        <Dialog
+          onOpenChange={(open) => {
+            if (!open) sensor.current?.cancel();
+          }}
+        >
+          <DialogTrigger
+            aria-label={gt`Customize Sections`}
+            render={<Button type="button" variant="outline" size="sm" className="w-full sm:w-40" />}
           >
-            {gt`Customize…`}
-          </Button>
-          <DialogPopup className="max-w-md">
+            {gt`Customize`}
+          </DialogTrigger>
+          <DialogPopup className="max-w-3xl">
             <DialogHeader>
               <DialogTitle>{setting.title}</DialogTitle>
               <DialogDescription>{description}</DialogDescription>
             </DialogHeader>
             <DialogPanel>
-              {sections && (
-                <>
-                  <Select
-                    value={root ? "root" : "space"}
-                    onValueChange={(value) => setRoot(value === "root")}
+              <div className="flex flex-col gap-5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <ToggleGroup
+                    aria-label={gt`Sidebar context`}
+                    value={[scope]}
+                    onValueChange={([next]) => {
+                      if (next === "root" || next === "space") setScope(next);
+                    }}
                   >
-                    <SelectTrigger aria-label={gt`Context`} className="mb-2 w-full" size="sm">
-                      <SelectValue>{root ? gt`Outside a Space` : gt`Inside a Space`}</SelectValue>
-                    </SelectTrigger>
-                    <SelectPopup>
-                      <SelectItem value="root">{gt`Outside a Space`}</SelectItem>
-                      <SelectItem value="space">{gt`Inside a Space`}</SelectItem>
-                    </SelectPopup>
-                  </Select>
-                  {root && (
-                    <label className="mb-3 flex items-center justify-between gap-2 text-sm">
-                      {gt`Outside Spaces only`}
-                      <Switch
-                        checked={!sidebarLayout(stored, "root").showAll}
-                        onCheckedChange={(checked) =>
-                          save(
-                            editLayout(stored, { rootThreads: [checked ? "unassigned" : "all"] }),
-                          )
-                        }
-                      />
-                    </label>
+                    <ToggleGroupItem value="root">{gt`Root`}</ToggleGroupItem>
+                    <ToggleGroupItem value="space">{gt`Inside a Space`}</ToggleGroupItem>
+                  </ToggleGroup>
+                  {scope === "root" && (
+                    <Select
+                      value={showAll ? "all" : "unassigned"}
+                      onValueChange={(value) =>
+                        update((current) => {
+                          const next = { ...current };
+                          if (value === "unassigned") next.rootThreads = ["unassigned"];
+                          else delete next.rootThreads;
+                          return next;
+                        })
+                      }
+                    >
+                      <SelectTrigger
+                        aria-label={gt`Threads at Root`}
+                        size="sm"
+                        className="sm:w-auto"
+                      >
+                        <SelectValue>
+                          {showAll ? gt`All threads` : gt`Unassigned threads`}
+                        </SelectValue>
+                      </SelectTrigger>
+                      <SelectPopup align="end">
+                        <SelectItem value="all">{gt`All threads`}</SelectItem>
+                        <SelectItem value="unassigned">{gt`Unassigned threads`}</SelectItem>
+                      </SelectPopup>
+                    </Select>
                   )}
-                </>
-              )}
-              <Editor kind={kind} stored={stored} />
+                </div>
+                <SectionOrderEditor
+                  key={scope}
+                  scope={scope}
+                  onSensorChange={(instance) => {
+                    sensor.current = instance;
+                  }}
+                  sections={sections}
+                  working={working && !folders}
+                  onChange={(next) => update((current) => saveSections(current, scope, next))}
+                />
+                {folders ? (
+                  <span className="text-xs text-muted-foreground">{gt`Project folders in Labs replace the Working section.`}</span>
+                ) : !working ? (
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
+                    {gt`Working is turned off in General for this device.`}
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant="outline"
+                      onClick={() => {
+                        void updateClientSettings({ sidebarWorkingShelfEnabled: true });
+                      }}
+                    >{gt`Enable Working`}</Button>
+                  </div>
+                ) : null}
+                <label className="flex items-center justify-between gap-2 text-sm">
+                  {gt`Show the Active heading at Root and inside Spaces`}
+                  <Switch
+                    checked={activeDisclosure}
+                    onCheckedChange={(checked) =>
+                      update((current) => {
+                        const next = { ...current };
+                        if (checked) delete next.activeHeader;
+                        else next.activeHeader = ["hidden"];
+                        return next;
+                      })
+                    }
+                  />
+                </label>
+              </div>
             </DialogPanel>
-            <DialogFooter>
-              <DialogClose render={<Button size="sm" />}>{gt`Done`}</DialogClose>
+            <DialogFooter variant="bare">
+              <Button
+                type="button"
+                variant="ghost"
+                disabled={!customized}
+                onClick={() => {
+                  reset();
+                  doneRef.current?.focus();
+                }}
+              >
+                {gt`Reset`}
+              </Button>
+              <DialogClose render={<Button ref={doneRef} type="button" />}>{gt`Done`}</DialogClose>
             </DialogFooter>
           </DialogPopup>
         </Dialog>
@@ -315,61 +195,69 @@ function LayoutControl({
   );
 }
 
+const previews = {
+  spaceRow: (props: PreviewProps) => <SidebarRowPreview {...props} kind="spaceRow" />,
+  actionRow: (props: PreviewProps) => <SidebarRowPreview {...props} kind="actionRow" />,
+  goalRow: (props: PreviewProps) => <SidebarRowPreview {...props} kind="goalRow" />,
+};
+
 export function SidebarAppearanceSettings({ children }: { readonly children: ReactNode }) {
   const gt = useGT();
-  const setting = useSearchableSetting();
   const stored = useSidebarPreferences();
-  const preset = sidebarPreset(stored);
-  const hasDisclosures = useHasSidebarDisclosures();
-  const { hasOutlines, resetSidebarOutlines } = useSidebarOutlineReset();
-  const labels = { echo: "Echo", classic: gt`Classic`, custom: gt`Custom` };
+  const rows = [
+    {
+      id: "space-rows",
+      kind: "spaceRow",
+      description: gt`Choose what each Space row shows, and where.`,
+    },
+    {
+      id: "action-rows",
+      kind: "actionRow",
+      description: gt`Choose what each Action row shows, and where.`,
+    },
+    {
+      id: "goal-rows",
+      kind: "goalRow",
+      description: gt`Choose what each Goal row shows, and where.`,
+    },
+  ] as const;
   return (
     <SettingsSection id="appearance-sidebar" title={gt`Sidebar`}>
-      <SettingsRow
-        {...setting("sidebar-preset")}
-        devicePreference
-        description={gt`Echo puts pending actions first. Classic keeps the native thread list. Switch back to Custom to restore your saved arrangement.`}
-        resetAction={
-          hasOutlines || hasDisclosures || Object.keys(stored).length > 0 ? (
-            <SettingResetButton
-              ariaLabel={gt`Reset sidebar layout and saved customizations`}
-              onClick={() => {
-                resetSidebarOutlines();
-                resetSidebarDisclosures();
-                save({});
-              }}
-            />
-          ) : null
-        }
-        control={
-          <Select
-            value={preset}
-            onValueChange={(value) => {
-              if (value === "classic" || value === "echo" || value === "custom") {
-                save({ ...stored, preset: [value] });
-              }
-            }}
-          >
-            <SelectTrigger
-              size="sm"
-              className="w-full sm:w-40"
-              aria-label={gt`Sidebar layout preset`}
-            >
-              <SelectValue>{labels[preset]}</SelectValue>
-            </SelectTrigger>
-            <SelectPopup align="end">
-              <SelectItem value="echo">{labels.echo}</SelectItem>
-              <SelectItem value="classic">{labels.classic}</SelectItem>
-              <SelectItem value="custom">{labels.custom}</SelectItem>
-            </SelectPopup>
-          </Select>
-        }
-      />
-      <LayoutControl id="sidebar-sections" stored={stored} />
+      <SectionsSetting stored={stored} />
+      {rows.map(({ id, kind, description }) => (
+        <SidebarCardEditor
+          key={id}
+          value={{
+            id,
+            description,
+            layout: rowLayout(stored, kind),
+            defaults: ROW_DEFAULTS[kind],
+            labels: {
+              title: kind === "actionRow" ? gt`Title` : gt`Name`,
+              icon: gt`Icon or image`,
+              goals: gt`Active goals`,
+              progress: gt`Progress`,
+              pending: gt`Pending actions`,
+              working: gt`Running threads`,
+              activity: gt`Activity indicator`,
+              projects: gt`Project and goal counts`,
+              age: kind === "actionRow" ? gt`Age` : gt`Last activity`,
+              checks: gt`Check count`,
+              type: gt`Type`,
+              status: gt`Status`,
+              space: gt`Space or goal`,
+              thread: gt`Source thread or goal`,
+              due: gt`Due date`,
+              urgency: gt`Urgency`,
+            },
+            save: (next) => update((current) => saveRow(current, kind, next)),
+            preview: previews[kind],
+          }}
+        >
+          {children}
+        </SidebarCardEditor>
+      ))}
       {children}
-      <LayoutControl id="space-rows" stored={stored} />
-      <LayoutControl id="goal-rows" stored={stored} />
-      <LayoutControl id="action-rows" stored={stored} />
     </SettingsSection>
   );
 }

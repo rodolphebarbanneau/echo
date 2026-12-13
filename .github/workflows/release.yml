@@ -89,8 +89,8 @@ jobs:
           node scripts/run-in-build.ts --filter t3 build
           node scripts/lint.ts
           node scripts/run-in-build.ts tc
-          node scripts/run-in-build.ts test
-          node evals/run-evals.ts
+          bash scripts/ci-offline.sh node scripts/run-in-build.ts test
+          bash scripts/ci-offline.sh node scripts/run-in-build.ts evals
 
   build-desktop:
     name: Build ${{ matrix.label }}

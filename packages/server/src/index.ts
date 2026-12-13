@@ -1,10 +1,15 @@
 export { nowIso } from "./time.ts";
 export { ChangeFeed } from "./api/ChangeFeed.ts";
-export { OrchestrationEngine, type OrchestrationEngineOptions, type OrchestrationMetrics } from "./api/OrchestrationEngine.ts";
+export {
+  OrchestrationEngine,
+  type OrchestrationEngineOptions,
+  type OrchestrationMetrics,
+} from "./api/OrchestrationEngine.ts";
 export { ActionFactory } from "./engine/ActionFactory.ts";
 export { evaluateActionGate, type GateDecision, type GateFacts } from "./engine/ActionGate.ts";
 export { Budgets, type BudgetCheckResult } from "./engine/Budgets.ts";
 export { EffectExecutor, type EffectRequestResult } from "./engine/EffectExecutor.ts";
+export { launchedWorkerRun, workerDelivery, workerOutput } from "./engine/workerDispatch.ts";
 export { GoalLoop, matchesCron } from "./engine/GoalLoop.ts";
 export {
   OrchestratorThreads,
@@ -39,7 +44,17 @@ export type {
   OrchestratorWakeNotification,
   T3Gateway,
 } from "./fleet/T3Gateway.ts";
-export { extractPendingRequestDetail, resolveRequestResponse, T3GatewayLive } from "./fleet/T3GatewayLive.ts";
+export {
+  extractPendingRequestDetail,
+  resolveRequestResponse,
+  T3GatewayLive,
+} from "./fleet/T3GatewayLive.ts";
+export {
+  captureWorkerRuns,
+  nativeThreadDigest,
+  nativeThreadShell,
+  workerRunSelection,
+} from "./fleet/nativeProjection.ts";
 export { resolveWorkerModel } from "./fleet/workerModel.ts";
 export type { EchoAuthenticatedUser, EchoHost } from "./host/EchoHost.ts";
 export {
@@ -57,7 +72,10 @@ export {
   truncateStringToUtf8Bytes,
   utf8ByteLength,
 } from "./mcp/mcpResponseBudget.ts";
-export { OrchestrationDatabase, OrchestrationDatabaseVersionError } from "./persistence/OrchestrationDatabase.ts";
+export {
+  OrchestrationDatabase,
+  OrchestrationDatabaseVersionError,
+} from "./persistence/OrchestrationDatabase.ts";
 export {
   BUILTIN_WIDGET_SLUGS,
   OrchestrationStore,
@@ -66,7 +84,11 @@ export {
   newId,
   sha256Hex,
 } from "./persistence/OrchestrationStore.ts";
-export { ECHO_MIGRATIONS, LATEST_SCHEMA_VERSION, type EchoMigration } from "./persistence/migrations.ts";
+export {
+  ECHO_MIGRATIONS,
+  LATEST_SCHEMA_VERSION,
+  type EchoMigration,
+} from "./persistence/migrations.ts";
 export {
   CheckVerifier,
   computeCommandApprovalDigest,

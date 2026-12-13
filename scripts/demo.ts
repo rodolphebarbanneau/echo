@@ -1,15 +1,11 @@
+import { launchFixture, fixtureBearer } from "./fixture-provider.ts";
+import { verifyFixtureTurns } from "./fixture-turns.ts";
 import { spawn, type ChildProcess } from "node:child_process";
 import * as Fs from "node:fs";
 import * as Os from "node:os";
 import * as Path from "node:path";
 import Process from "node:process";
-import { observeMaster } from "./server-process.ts";
-
-const REPO_ROOT = Path.resolve(import.meta.dirname, "..");
-const SERVER_DIR = Path.join(REPO_ROOT, ".build", "t3code", "apps", "server");
-const SERVER_BIN = Path.join(SERVER_DIR, "dist", "bin.mjs");
-
-const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+import { getFreePort } from "./server-process.ts";
 
 interface DemoCliOptions {
   readonly port: string;
@@ -97,20 +93,6 @@ function createApiClient(baseUrl: string, sessionCookie: string) {
     return body.result as T;
   };
 
-  const readMcpBearer = (mcpFilePath: string): string => {
-    if (!Fs.existsSync(mcpFilePath)) {
-      throw new Error(`Expected MCP config at ${mcpFilePath}`);
-    }
-    const cfg = JSON.parse(Fs.readFileSync(mcpFilePath, "utf8")) as {
-      mcpServers?: { echo?: { headers?: { Authorization?: string } } };
-    };
-    const auth = cfg.mcpServers?.echo?.headers?.Authorization ?? "";
-    if (!auth.startsWith("Bearer ")) {
-      throw new Error(`Missing Bearer token in ${mcpFilePath}`);
-    }
-    return auth;
-  };
-
   const mcpCall = async <T = unknown>(
     authHeader: string,
     toolName: string,
@@ -145,10 +127,11 @@ function createApiClient(baseUrl: string, sessionCookie: string) {
     return JSON.parse(raw) as T;
   };
 
-  return { mut, rpc, readMcpBearer, mcpCall };
+  return { mut, rpc, mcpCall };
 }
 
 async function seedDemoWorkspace(
+  child: ChildProcess,
   baseUrl: string,
   echoHome: string,
   sessionCookie: string,
@@ -159,7 +142,7 @@ async function seedDemoWorkspace(
   readonly boards: number;
   readonly widgets: number;
 }> {
-  const { mut, rpc, readMcpBearer, mcpCall } = createApiClient(baseUrl, sessionCookie);
+  const { mut, rpc, mcpCall } = createApiClient(baseUrl, sessionCookie);
 
   const isoFromNow = (hours: number) =>
     new Date(Date.now() + hours * 60 * 60 * 1000).toISOString();
@@ -397,10 +380,10 @@ async function seedDemoWorkspace(
     });
   }
 
-  const loftAuth = readMcpBearer(Path.join(echoHome, "orchestrators", loftline.id, ".mcp.json"));
-  const kestrelAuth = readMcpBearer(Path.join(echoHome, "orchestrators", kestrel.id, ".mcp.json"));
-  const atlasAuth = readMcpBearer(Path.join(echoHome, "orchestrators", atlas.id, ".mcp.json"));
-  const northAuth = readMcpBearer(Path.join(echoHome, "orchestrators", northstar.id, ".mcp.json"));
+  const loftAuth = await fixtureBearer(child, Path.join(echoHome, "orchestrators", loftline.id));
+  const kestrelAuth = await fixtureBearer(child, Path.join(echoHome, "orchestrators", kestrel.id));
+  const atlasAuth = await fixtureBearer(child, Path.join(echoHome, "orchestrators", atlas.id));
+  const northAuth = await fixtureBearer(child, Path.join(echoHome, "orchestrators", northstar.id));
 
   // 5. Rich Actions across all 4 kinds: approval, review, multi-step input wizard, failed, snoozed, and loose Root action
   await mcpCall(loftAuth, "echo_create_action", {
@@ -669,10 +652,6 @@ async function seedDemoWorkspace(
   );
   const loftPastId = loftPast.actionId ?? loftPast.id;
   if (loftPastId) {
-    await rpc("echo.actions.askFirst", {
-      actionId: loftPastId,
-      question: "Does explicit disposal break hot-reload in dev?",
-    });
     await rpc("echo.actions.resolve", {
       ...mut("res_loft_past"),
       actionId: loftPastId,
@@ -789,62 +768,15 @@ export function prepareDemoRoot(directory: string, fresh: boolean): string {
   return fresh ? Fs.mkdtempSync(Path.join(directory, "fresh-")) : directory;
 }
 
-async function main(): Promise<void> {
-  const opts = parseArgs(Process.argv.slice(2));
-
-  if (!Fs.existsSync(SERVER_BIN)) {
-    console.error(
-      `Built Echo Master server not found at ${SERVER_BIN}.\nRun:\n  npm run overlay:apply\n  npm run build`,
-    );
-    Process.exit(1);
-  }
-
-  const dataRoot = prepareDemoRoot(opts.dataRoot, opts.fresh);
-  const t3BaseDir = Path.join(dataRoot, "t3");
+export async function seedAndPairDemo(
+  fixture: ReturnType<typeof launchFixture>,
+  dataRoot: string,
+  port: number,
+) {
+  const { child } = fixture;
   const echoHome = Path.join(dataRoot, "echo");
-  Fs.mkdirSync(t3BaseDir, { recursive: true });
-  Fs.mkdirSync(echoHome, { recursive: true });
-
-  const baseUrl = `http://${opts.host}:${opts.port}`;
-
-  console.log(`[demo] Starting isolated Echo Master on ${baseUrl}...`);
-  console.log(`[demo] Isolated data dir: ${dataRoot} (leaves ~/.t3/userdata and ~/.echo/local untouched)`);
-
-  const child: ChildProcess = spawn(
-    Process.execPath,
-    [SERVER_BIN, "--host", opts.host, "--port", opts.port, "--base-dir", t3BaseDir, "--no-browser"],
-    {
-      cwd: dataRoot,
-      env: {
-        ...Process.env,
-        ECHO_HOME: echoHome,
-        // The launcher cwd is a data directory, never a project to index.
-        T3CODE_AUTO_BOOTSTRAP_PROJECT_FROM_CWD: "false",
-        T3CODE_NO_BROWSER: "1",
-      },
-      stdio: ["ignore", "pipe", "pipe"],
-    },
-  );
-
-  const shutdown = () => {
-    try {
-      child.kill("SIGTERM");
-    } catch {
-      // ignore
-    }
-  };
-  Process.once("exit", shutdown);
-  Process.on("SIGINT", () => {
-    shutdown();
-    Process.exit(0);
-  });
-  Process.on("SIGTERM", () => {
-    shutdown();
-    Process.exit(0);
-  });
-
-  const startupToken = await observeMaster(child).waitForPairing();
-
+  const baseUrl = `http://127.0.0.1:${port}`;
+  const startupToken = await fixture.waitForPairing();
   // Exchange startup credential for a server session cookie so we can seed via live RPCs
   const sessionRes = await fetch(`${baseUrl}/api/auth/browser-session`, {
     method: "POST",
@@ -852,9 +784,7 @@ async function main(): Promise<void> {
     body: JSON.stringify({ credential: startupToken }),
   });
   if (!sessionRes.ok) {
-    shutdown();
-    console.error(`[demo] Failed to authenticate demo seeder (${sessionRes.status}): ${await sessionRes.text()}`);
-    Process.exit(1);
+    throw new Error(`[demo] Failed to authenticate demo seeder (${sessionRes.status}).`);
   }
   const setCookies = sessionRes.headers.getSetCookie();
   const sessionCookie = setCookies.map((c) => c.split(";", 1)[0]!).join("; ");
@@ -862,7 +792,7 @@ async function main(): Promise<void> {
   const alreadySeededFlag = Path.join(dataRoot, ".demo-seeded");
   if (!Fs.existsSync(alreadySeededFlag)) {
     console.log("[demo] Seeding realistic review dataset (spaces, goals, checks, actions, boards, widget)...");
-    const summary = await seedDemoWorkspace(baseUrl, echoHome, sessionCookie);
+    const summary = await seedDemoWorkspace(child, baseUrl, echoHome, sessionCookie);
     Fs.writeFileSync(alreadySeededFlag, new Date().toISOString(), "utf8");
     console.log(
       `[demo] Seeded ${summary.spaces} spaces (4 with work + 2 empty), ${summary.goals} goals, ${summary.actions} actions (approval/review/wizard/failed/snoozed), ${summary.boards} extra boards, and ${summary.widgets} custom widget.`,
@@ -871,6 +801,7 @@ async function main(): Promise<void> {
     console.log("[demo] Using the existing demo. Pass --fresh to create a separate sample workspace.");
   }
 
+  fixture.assertIsolated();
   // Mint a fresh full-scope one-click pairing link for the user's browser
   const freshPairRes = await fetch(`${baseUrl}/api/auth/pairing-token`, {
     method: "POST",
@@ -888,47 +819,76 @@ async function main(): Promise<void> {
     }
   }
 
-  console.log("");
-  console.log("========================================================================");
-  console.log("  Echo Demo Workspace Ready!");
-  console.log("========================================================================");
-  console.log(`  One-click auto-pair URL : ${browserLaunchUrl}`);
-  console.log(`  Overview (Orbit) view   : ${baseUrl}/echo/orbit  (or press V anywhere)`);
-  console.log(`  Dashboard Root Board    : ${baseUrl}/echo`);
-  console.log("------------------------------------------------------------------------");
-  console.log("  Shortcuts: V = Overview/Dashboard · W = Board face · C = Orchestrator");
-  console.log("             Drag a space onto another to cluster · F = Fullscreen");
-  console.log("  Press Ctrl+C to stop the demo server.");
-  console.log("========================================================================");
-  console.log("");
+  return { baseUrl, browserLaunchUrl, sessionCookie };
+}
 
-  if (opts.smoke) {
-    const snapRes = await fetch(`${baseUrl}/api/echo/rpc`, {
-      method: "POST",
-      headers: { "content-type": "application/json", cookie: sessionCookie },
-      body: JSON.stringify({ method: "echo.sync.snapshot", payload: {} }),
-    });
-    const snapJson = (await snapRes.json()) as {
-      ok?: boolean;
-      result?: { spaces?: unknown[]; goals?: unknown[]; actions?: unknown[] };
-    };
-    const pCount = snapJson.result?.spaces?.length ?? 0;
-    const gCount = snapJson.result?.goals?.length ?? 0;
-    const aCount = snapJson.result?.actions?.length ?? 0;
-    console.log(`[demo] Smoke verification OK: snapshot has ${pCount} spaces, ${gCount} goals, ${aCount} actions.`);
-    shutdown();
-    await sleep(300);
-    if (pCount < 6 || gCount < 6 || aCount < 7) {
-      Process.exit(1);
+async function main(): Promise<void> {
+  const opts = parseArgs(Process.argv.slice(2));
+  // Interactive demos can retain sample data. Automated smoke never reopens a demo.
+  const dataRoot = opts.smoke ? Fs.mkdtempSync(Path.join(Os.tmpdir(), "echo-demo-smoke-"))
+    : prepareDemoRoot(opts.dataRoot, opts.fresh);
+  const port = opts.smoke ? await getFreePort() : Number(opts.port);
+  if (!opts.smoke && !["localhost", "127.0.0.1"].includes(opts.host)) {
+    throw new Error("The offline demo only listens on loopback.");
+  }
+  console.log(`[demo] Starting offline sample workspace in ${dataRoot}. Provider replies are simulated.`);
+  const fixture = launchFixture(dataRoot, port);
+  const shutdown = () => { void fixture.stop(); };
+  Process.once("exit", () => { fixture.child.kill(); });
+  Process.once("SIGINT", shutdown);
+  Process.once("SIGTERM", shutdown);
+  try {
+    const { baseUrl, browserLaunchUrl, sessionCookie } = await seedAndPairDemo(fixture, dataRoot, port);
+    if (opts.smoke) {
+      const snapRes = await fetch(`${baseUrl}/api/echo/rpc`, {
+        method: "POST",
+        headers: { "content-type": "application/json", cookie: sessionCookie },
+        body: JSON.stringify({ method: "echo.sync.snapshot", payload: {} }),
+      });
+      const snapJson = (await snapRes.json()) as {
+        ok?: boolean;
+        result?: { spaces?: unknown[]; goals?: unknown[]; actions?: unknown[] };
+      };
+      const pCount = snapJson.result?.spaces?.length ?? 0;
+      const gCount = snapJson.result?.goals?.length ?? 0;
+      const aCount = snapJson.result?.actions?.length ?? 0;
+      console.log(`[demo] Smoke verification OK: snapshot has ${pCount} spaces, ${gCount} goals, ${aCount} actions.`);
+      if (pCount < 6 || gCount < 6 || aCount < 7) {
+        throw new Error("Seeded demo did not meet the minimum data checks.");
+      }
+      await verifyFixtureTurns(fixture, baseUrl, sessionCookie);
+      return;
     }
-    Process.exit(0);
-  }
 
-  if (opts.openBrowser) {
-    launchBrowserUrl(browserLaunchUrl);
-  }
+    console.log("");
+    console.log("========================================================================");
+    console.log("  Echo Demo Workspace Ready!");
+    console.log("========================================================================");
+    console.log(`  One-click auto-pair URL : ${browserLaunchUrl}`);
+    console.log(`  Overview (Orbit) view   : ${baseUrl}/echo/orbit  (or press V anywhere)`);
+    console.log(`  Dashboard Root Board    : ${baseUrl}/echo`);
+    console.log("------------------------------------------------------------------------");
+    console.log("  Shortcuts: V = Overview/Dashboard · W = Board face · C = Orchestrator");
+    console.log("             Drag a space onto another to cluster · F = Fullscreen");
+    console.log("  Press Ctrl+C to stop the demo server.");
+    console.log("========================================================================");
+    console.log("");
 
-  child.on("exit", (code) => Process.exit(code ?? 0));
+    if (opts.openBrowser) {
+      launchBrowserUrl(browserLaunchUrl);
+    }
+
+    await new Promise<void>((done) => fixture.child.once("exit", (code) => {
+      Process.exitCode = code ?? 0;
+      done();
+    }));
+  } finally {
+    try {
+      await fixture.finish();
+    } finally {
+      if (opts.smoke) Fs.rmSync(dataRoot, { recursive: true, force: true, maxRetries: 8 });
+    }
+  }
 }
 
 if (Process.argv[1] && Path.resolve(Process.argv[1]) === import.meta.filename) {

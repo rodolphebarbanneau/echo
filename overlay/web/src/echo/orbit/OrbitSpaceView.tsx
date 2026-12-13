@@ -2651,19 +2651,23 @@ function OrbitSpaceBody({
                     </>
                   ) : null}
 
-                  <span aria-hidden="true" className="opacity-45">
-                    ·
-                  </span>
-                  <span className="inline-flex items-center gap-1">
-                    <RefreshCwIcon className="size-3" />
-                    <span>
-                      {goal.loopEnabled
-                        ? goal.loopSchedule
-                          ? `Loop ${formatLoopScheduleLabel(goal.loopSchedule)}`
-                          : "Loop on"
-                        : "Loop off"}
-                    </span>
-                  </span>
+                  {goal.status === "active" && (
+                    <>
+                      <span aria-hidden="true" className="opacity-45">
+                        ·
+                      </span>
+                      <span className="inline-flex items-center gap-1">
+                        <RefreshCwIcon className="size-3" />
+                        <span>
+                          {goal.loopEnabled
+                            ? goal.loopSchedule
+                              ? `Loop ${formatLoopScheduleLabel(goal.loopSchedule)}`
+                              : "Loop on"
+                            : "Loop off"}
+                        </span>
+                      </span>
+                    </>
+                  )}
                 </div>
 
                 {/* Goal Action Controls */}

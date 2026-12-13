@@ -4,7 +4,7 @@ import { isoAt, nowIso } from "../time.ts";
 import * as Fs from "node:fs";
 import * as Os from "node:os";
 import * as Path from "node:path";
-import { afterEach, describe, expect, it } from "vite-plus/test";
+import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 import {
   AuthAccessWriteScope,
   AuthOrchestrationOperateScope,
@@ -111,6 +111,7 @@ function createEngineFixture(gatewayOverrides: Partial<T3Gateway> = {}) {
     getSecret: async () => null,
     setSecret: async () => undefined,
     deleteSecret: async () => undefined,
+    clarify: async () => ({ threadId: "thr_sidechat_99" as ThreadId, answer: "Clarified" }),
     registerOrchestratorMcp: async (input) => {
       registrations.push(input);
     },
@@ -204,7 +205,6 @@ function createEngineFixture(gatewayOverrides: Partial<T3Gateway> = {}) {
         runId: "run_1" as any,
       };
     },
-    askSideChat: async () => ({ answer: "ok", sideChatThreadId: null }),
     ...gatewayOverrides,
   };
 
@@ -273,6 +273,39 @@ async function proposeMerge(engine: OrchestrationEngine, targetBranch = "main") 
 }
 
 describe("OrchestrationEngine P0/P1 hardening & new RPCs", () => {
+  it("binds goal acceptance to the reviewed checks and rejects a modified check", async () => {
+    const { engine } = createEngineFixture();
+    await engine.start();
+    const space = engine.store.createSpace({ actor: "test", name: "Validation", color: "#222222" });
+    const binding = await engine.orchestratorThreads.ensureOrchestratorWorkspace(space.id);
+    for (const changed of [true, false]) {
+      const proposal = (await engine.mcpServer.callTool(binding, "echo_propose_goal", {
+        title: "Make a release " + String(changed),
+        checks: [{ text: "Run tests", decider: "human" }],
+      })) as { goalId: GoalId; actionId: string };
+      const current = engine.store.listChecksForGoal(proposal.goalId)[0]!;
+      const extra = engine.store.createCheck({
+        actor: "test",
+        goalId: proposal.goalId,
+        decider: "human",
+        text: "Extra proposal",
+        status: "proposed",
+        verifierConfig: { kind: "none" },
+      });
+      if (changed)
+        engine.store.updateCheck("test", "user", current.id, { text: "Changed after proposal" });
+      const accept = engine.handleRpc(ADMIN_A, ECHO_RPC_METHODS.actionsResolve, {
+        mutationId: "accept-" + String(changed),
+        actionId: proposal.actionId,
+        resolution: { optionId: "accept_goal" },
+      });
+      if (changed) await expect(accept).rejects.toMatchObject({ code: "conflict" });
+      else await expect(accept).resolves.toMatchObject({ status: "resolved" });
+      expect(engine.store.getGoal(proposal.goalId)?.status).toBe(changed ? "paused" : "active");
+      expect(engine.store.getCheck(current.id)?.status).toBe(changed ? "proposed" : "active");
+      expect(engine.store.getCheck(extra.id)?.status).toBe("proposed");
+    }
+  });
   it("keeps native Project and thread titles consistent across Root, Space renames and rotation", async () => {
     const { engine, tmpDir, registrations, titleUpdates, openedThreads, wakeDispatches } =
       createEngineFixture();
@@ -391,7 +424,7 @@ describe("OrchestrationEngine P0/P1 hardening & new RPCs", () => {
     expect(engine.store.getGoal(goal.id)).toEqual(goal);
   });
 
-  it("rechecks automation and branch restrictions on recovery without changing command IDs", async () => {
+  it("does not resend unacknowledged remote commands even if still permitted", async () => {
     const sent: string[] = [];
     const { engine } = createEngineFixture({
       executeEffect: async (_, commandId) => {
@@ -441,7 +474,11 @@ describe("OrchestrationEngine P0/P1 hardening & new RPCs", () => {
     const worker = { environmentId, threadId };
     const project = { ...worker, projectId, branch: "release/1" };
     pending({ kind: "launch_thread", environmentId, projectId, prompt: "Start", purpose: "work" });
-    pending({ kind: "send_message", ...worker, message: "Continue" });
+    const interrupted = pending({ kind: "send_message", ...worker, message: "Continue" });
+    store.database.db
+      .prepare(`INSERT INTO worker_operation(id,space_id,tool,wake_id,created_at,effect_id,state)
+      VALUES(?,?,'echo_send_message',NULL,?,?,'running')`)
+      .run(interrupted.id, spaceId, nowIso(), interrupted.id);
     pending({
       kind: "answer_request",
       ...worker,
@@ -463,10 +500,16 @@ describe("OrchestrationEngine P0/P1 hardening & new RPCs", () => {
     });
     expect(await executor.recoverInFlightEffects()).toBe(6);
     expect(await executor.recoverInFlightEffects()).toBe(0);
-    expect(sent).toEqual([permitted.t3CommandId]);
+    engine.mcpServer.operations.recover();
+    expect(
+      store.database.db.prepare("SELECT state FROM worker_operation WHERE id=?").get(interrupted.id)
+        ?.state,
+    ).toBe("unknown");
+    expect(sent).not.toContain(permitted.t3CommandId);
+    expect(sent).toEqual([]);
     for (const effect of store.getSnapshot().effects) {
       expect(effect.attempts).toBe(2);
-      expect(effect.status).toBe(effect.id === permitted.id ? "done" : "failed");
+      expect(effect.status).toBe("failed");
     }
 
     const approval = await executor.proposeAutomatedEffect({
@@ -478,12 +521,12 @@ describe("OrchestrationEngine P0/P1 hardening & new RPCs", () => {
       payload: { kind: "open_pr", ...project, baseBranch: "main", title: "Test", body: "" },
     });
     expect(approval.outcome).toBe("needs_approval");
-    expect(sent).toHaveLength(1);
+    expect(sent).toHaveLength(0);
     await engine.handleRpc(ADMIN_A, ECHO_RPC_METHODS.actionsResolve, {
       actionId: approval.action!.id,
       resolution: { optionId: "approve" },
     });
-    expect(sent).toHaveLength(2);
+    await expect.poll(() => sent).toHaveLength(1);
 
     // Automation remains enabled, but the Space lowered its runtime permissions.
     store.updatePolicy("user", spaceId, {
@@ -501,7 +544,7 @@ describe("OrchestrationEngine P0/P1 hardening & new RPCs", () => {
     const review = pending({ ...launch, purpose: "review", runtimeMode: "approval-required" });
     store.updatePolicy("user", spaceId, { threadRuntimeMode: "auto" });
     expect(await executor.recoverInFlightEffects()).toBe(2);
-    expect(sent.slice(2)).toEqual([review.t3CommandId]);
+    expect(sent).not.toContain(review.t3CommandId);
     expect(store.getSnapshot().effects).toContainEqual(
       expect.objectContaining({ id: stale.id, status: "failed" }),
     );
@@ -510,7 +553,7 @@ describe("OrchestrationEngine P0/P1 hardening & new RPCs", () => {
     const supervised = pending({ ...launch, runtimeMode: "approval-required" });
     store.updatePolicy("user", spaceId, { threadRuntimeMode: "approval-required" });
     expect(await executor.recoverInFlightEffects()).toBe(2);
-    expect(sent.slice(3)).toEqual([supervised.t3CommandId]);
+    expect(sent).not.toContain(supervised.t3CommandId);
     expect(store.getSnapshot().effects).toContainEqual(
       expect.objectContaining({ id: legacy.id, status: "failed" }),
     );
@@ -1522,10 +1565,31 @@ describe("OrchestrationEngine P0/P1 hardening & new RPCs", () => {
       "utf8",
     );
 
+    const oldMcpPath = Path.join(rootBinding.workspacePath, ".mcp.json");
+    Fs.writeFileSync(
+      oldMcpPath,
+      JSON.stringify({
+        mcpServers: {
+          echo: {
+            url: "http://127.0.0.1:1234/api/echo/mcp",
+            headers: { Authorization: "Bearer echo_mcp_old" },
+          },
+          unrelated: { command: "external" },
+        },
+      }),
+    );
     // Re-ensuring the workspace MUST rewrite settings.local.json & standing briefs in place
     await engine.orchestratorThreads.ensureOrchestratorWorkspace(null);
     const upgraded = JSON.parse(Fs.readFileSync(settingsPath, "utf8"));
-    expect(upgraded.enableAllProjectMcpServers).toBe(true);
+    expect(JSON.parse(Fs.readFileSync(oldMcpPath, "utf8"))).toEqual({
+      mcpServers: { unrelated: { command: "external" } },
+    });
+    for (const invalid of ["{", "null", '{"mcpServers":{"echo":{"url":42}}}']) {
+      Fs.writeFileSync(oldMcpPath, invalid);
+      await engine.orchestratorThreads.ensureOrchestratorWorkspace(null);
+      expect(Fs.readFileSync(oldMcpPath, "utf8")).toBe(invalid);
+    }
+    expect(upgraded.enableAllProjectMcpServers).toBe(false);
     expect(upgraded.permissions.disableBypassPermissionsMode).toBe("disable");
     expect(upgraded.permissions.disableAutoMode).toBe("disable");
     expect(upgraded.permissions.allow).toEqual(["mcp__echo__*"]);
@@ -1564,7 +1628,7 @@ describe("OrchestrationEngine P0/P1 hardening & new RPCs", () => {
         "utf8",
       ),
     );
-    expect(builderSettings.enableAllProjectMcpServers).toBe(true);
+    expect(builderSettings.enableAllProjectMcpServers).toBe(false);
     expect(builderSettings.permissions.disableBypassPermissionsMode).toBe("disable");
     expect(builderSettings.permissions.disableAutoMode).toBe("disable");
     expect(builderSettings.permissions.allow).toEqual(["mcp__echo__*"]);
@@ -1924,7 +1988,7 @@ describe("OrchestrationEngine P0/P1 hardening & new RPCs", () => {
       requestId: "req_wb_bash",
       decision: "reject",
     });
-    expect((executedEffects[0] as { text?: string }).text).toContain("widget builder threads");
+    expect(executedEffects[0]).not.toHaveProperty("text");
   });
 
   it("persists actionsAskFirst history, supports actionsAttachSideChat, and allows re-snoozing snoozed Actions", async () => {
@@ -2131,22 +2195,25 @@ describe("Orchestrator handoffs", () => {
     { choice: "request_changes", workerMessages: 1, wakes: 0 },
     { choice: "dismiss", workerMessages: 0, wakes: 0 },
     { choice: "retry", workerMessages: 1, wakes: 0 },
-  ])("routes the worker decision $choice exactly once", async ({ choice, workerMessages, wakes }) => {
-    const { engine, space, target, executedEffects, answer, wakeDispatches } = await setup();
-    const threadId = "worker" as ThreadId;
-    const { environmentId } = target;
-    engine.store.upsertManagedThread("test", {
-      environmentId,
-      threadId,
-      spaceId: space.id,
-      managed: true,
-      launchedByEcho: true,
-      purpose: "work",
-      reviewRound: engine.store.getPolicy(space.id)!.reviewMaxRounds,
-      autoFollowUps: 0,
-    });
-    const action =
-      choice === "dismiss" || choice === "retry"
+    { choice: "investigate", workerMessages: 0, wakes: 1 },
+  ])(
+    "routes the worker decision $choice exactly once",
+    async ({ choice, workerMessages, wakes }) => {
+      const { engine, space, target, executedEffects, answer, wakeDispatches } = await setup();
+      const threadId = "worker" as ThreadId;
+      const { environmentId } = target;
+      engine.store.upsertManagedThread("test", {
+        environmentId,
+        threadId,
+        spaceId: space.id,
+        managed: true,
+        launchedByEcho: true,
+        purpose: "work",
+        reviewRound: engine.store.getPolicy(space.id)!.reviewMaxRounds,
+        autoFollowUps: 0,
+      });
+      const failed = choice === "dismiss" || choice === "retry" || choice === "investigate";
+      const action = failed
         ? engine.actionFactory.handleFleetEvent({
             id: "failed" as FleetEventId,
             environmentId,
@@ -2160,20 +2227,38 @@ describe("Orchestrator handoffs", () => {
           })
         : (await engine.reviewLoop.onThreadSettled({ ...target, threadId, status: "completed" }))
             .action;
-    if (!action) throw new Error("Expected a worker decision");
-    await answer(action.id, choice);
-    expect(engine.store.getAction(action.id)).toMatchObject({
-      status: "resolved",
-      resolution: { optionId: choice },
-    });
-    expect(executedEffects).toHaveLength(workerMessages);
-    if (workerMessages) {
-      expect(executedEffects[0]).toMatchObject({ kind: "send_message", environmentId, threadId });
-    }
-    await engine.wakeDispatcher.flushScope(space.id);
-    expect(wakeDispatches).toHaveLength(wakes);
-    if (wakes) expect(wakeDispatches[0]?.prompt).toContain(action.id);
-  });
+      if (!action) throw new Error("Expected a worker decision");
+      if (failed && choice !== "dismiss") {
+        const current: GatewayThreadShell = {
+          ...target,
+          threadId,
+          title: "Worker",
+          status: "failed",
+          latestRunId: "run" as RunId,
+          branch: null,
+          pendingRequests: [],
+          updatedAt: nowIso(),
+        };
+        const mirror = vi.spyOn(engine.mirror, "getThreadShell");
+        mirror.mockReturnValue({ ...current, latestRunId: "different" as RunId });
+        await expect(answer(action.id, choice)).rejects.toMatchObject({ code: "conflict" });
+        expect(executedEffects).toHaveLength(0);
+        mirror.mockReturnValue(current);
+      }
+      await answer(action.id, choice);
+      expect(engine.store.getAction(action.id)).toMatchObject({
+        status: "resolved",
+        resolution: { optionId: choice },
+      });
+      expect(executedEffects).toHaveLength(workerMessages);
+      if (workerMessages) {
+        expect(executedEffects[0]).toMatchObject({ kind: "send_message", environmentId, threadId });
+      }
+      await engine.wakeDispatcher.flushScope(space.id);
+      expect(wakeDispatches).toHaveLength(wakes);
+      if (wakes) expect(wakeDispatches[0]?.prompt).toContain(action.id);
+    },
+  );
 
   it("delivers a single selection without a chat prompt, preserving the chosen label", async () => {
     const { engine, space, binding, answer, wakeDispatches } = await setup();
@@ -2337,40 +2422,54 @@ describe("Orchestrator handoffs", () => {
       question: "How much traffic?",
       options: [{ label: "10%", description: "Suggested traffic" }],
     };
-    const request = extractPendingRequestDetail("Worker", false, { id: requestId, kind: "user_input" }, {
-      turnItems: [{
-        type: "user_input_request",
-        requestId,
-        questions: [
-          question,
+    const request = extractPendingRequestDetail(
+      "Worker",
+      false,
+      { id: requestId, kind: "user_input" },
+      {
+        turnItems: [
           {
-            ...question,
-            id: "region",
-            header: "Region",
-            question: "Which region?",
-            options: [{ label: "West", value: " region-west ", description: "Western" }],
-            allowCustomAnswer: false,
+            type: "user_input_request",
+            requestId,
+            questions: [
+              question,
+              {
+                ...question,
+                id: "region",
+                header: "Region",
+                question: "Which region?",
+                options: [{ label: "West", value: " region-west ", description: "Western" }],
+                allowCustomAnswer: false,
+              },
+              { ...question, id: "soak", options: [], initialAnswer: "20m" },
+            ],
           },
-          { ...question, id: "soak", options: [], initialAnswer: "20m" },
         ],
-      }],
-    });
-    setShells([{
-      ...target,
-      threadId,
-      title: "Rollout",
-      status: "waiting",
-      latestRunId: "run" as RunId,
-      branch: null,
-      pendingRequests: [request],
-      updatedAt: nowIso(),
-    }]);
+      },
+    );
+    setShells([
+      {
+        ...target,
+        threadId,
+        title: "Rollout",
+        status: "waiting",
+        latestRunId: "run" as RunId,
+        branch: null,
+        pendingRequests: [request],
+        updatedAt: nowIso(),
+      },
+    ]);
     await engine.mirror.pollEnvironment(target.environmentId);
     const action = engine.store.listActions({ spaceId: space.id, status: "open" })[0]!;
     expect(action).toMatchObject({ options: [], effect: null, payloadDigest: null });
     expect(action.steps).toMatchObject([
       { kind: "choice", id: "split", choices: [{ label: "10%", hint: "Suggested traffic" }] },
-      { kind: "choice", id: "region", choices: [{ label: "West", value: " region-west " }], allowCustomAnswer: false },
+      {
+        kind: "choice",
+        id: "region",
+        choices: [{ label: "West", value: " region-west " }],
+        allowCustomAnswer: false,
+      },
       { kind: "text", id: "soak", draft: "20m" },
     ]);
     await engine.mcpServer.callTool(binding, "echo_update_action", {
@@ -2380,84 +2479,91 @@ describe("Orchestrator handoffs", () => {
     });
     expect(engine.store.getAction(action.id)).toMatchObject({ steps: action.steps, options: [] });
     const resolve = (resolution: Record<string, unknown>) =>
-      engine.handleRpc(ADMIN_A, ECHO_RPC_METHODS.actionsResolve, { actionId: action.id, resolution });
+      engine.handleRpc(ADMIN_A, ECHO_RPC_METHODS.actionsResolve, {
+        actionId: action.id,
+        resolution,
+      });
     const answers = { split: "17%", region: " region-west ", soak: "10m" };
     for (const invalid of [
       { note: "One answer for everything" },
       { answers: { split: "17%" } },
       { answers: { ...answers, region: "West" } },
       { answers: { ...answers, extra: "unexpected" } },
-    ]) await expect(resolve(invalid)).rejects.toMatchObject({ code: "invalid_input" });
+    ])
+      await expect(resolve(invalid)).rejects.toMatchObject({ code: "invalid_input" });
     expect(executedEffects).toHaveLength(0);
     await resolve({ answers });
     expect(executedEffects).toMatchObject([{ kind: "answer_request", requestId, answers }]);
     expect(engine.store.getAction(action.id)?.resolution).toEqual({ answers });
   });
 
-  it.each(["secret", "native"] as const)("keeps %s requests out of wakes and rejects model or generic answers", async (kind) => {
-    const { engine, space, target, binding, setShells, executedEffects } = await setup();
-    const threadId = "private_worker" as ThreadId;
-    engine.store.upsertManagedThread("test", {
-      environmentId: target.environmentId,
-      threadId,
-      spaceId: space.id,
-      managed: true,
-      launchedByEcho: true,
-      purpose: "helper",
-      reviewRound: 0,
-      autoFollowUps: 0,
-    });
-    const requestId = "private_step";
-    const shell: GatewayThreadShell = {
-      ...target,
-      threadId,
-      title: "Supervised worker",
-      status: "waiting",
-      latestRunId: "active" as RunId,
-      branch: null,
-      pendingRequests: [
-        {
-          requestId,
-          source: "t3_request",
-          kind: "input",
-          userOnly: true,
-          nativeOnly: kind === "native",
-          title: "Private field",
-          detail: "Never copy this",
-        },
-      ],
-      updatedAt: nowIso(),
-    };
-    setShells([shell]);
-    const events = await engine.mirror.pollEnvironment(target.environmentId);
-    expect(JSON.stringify(events)).not.toContain("Never copy this");
-    const action = engine.store.listActions({ spaceId: space.id, status: "open" })[0]!;
-    expect(action.steps[0]?.kind).toBe(kind);
-    expect(await engine.wakeDispatcher.flushScope(space.id)).toBeNull();
-    await expect(
-      engine.handleRpc(ADMIN_A, ECHO_RPC_METHODS.actionsResolve, {
-        actionId: action.id,
-        resolution: { note: "unsafe" },
-      }),
-    ).rejects.toMatchObject({ code: "invalid_input" });
-    await expect(
-      engine.mcpServer.callTool(binding, "echo_answer_input", {
+  it.each(["secret", "native"] as const)(
+    "keeps %s requests out of wakes and rejects model or generic answers",
+    async (kind) => {
+      const { engine, space, target, binding, setShells, executedEffects } = await setup();
+      const threadId = "private_worker" as ThreadId;
+      engine.store.upsertManagedThread("test", {
+        environmentId: target.environmentId,
+        threadId,
+        spaceId: space.id,
+        managed: true,
+        launchedByEcho: true,
+        purpose: "helper",
+        reviewRound: 0,
+        autoFollowUps: 0,
+      });
+      const requestId = "private_step";
+      const shell: GatewayThreadShell = {
         ...target,
         threadId,
-        requestId,
-        answer: "unsafe",
-        rationale: "test",
-        undoInstruction: "none",
-      }),
-    ).rejects.toThrow(/non-private/);
-    expect(executedEffects).toHaveLength(0);
-    setShells([{ ...shell, pendingRequests: [], status: "completed" }]);
-    await engine.mirror.pollEnvironment(target.environmentId);
-    expect(engine.store.getAction(action.id)?.resolvedBy).toBe("external");
-    expect(
-      engine.store.pendingWakes().some((w) => w.events.some((e) => e.threadId === threadId)),
-    ).toBe(true);
-  });
+        title: "Supervised worker",
+        status: "waiting",
+        latestRunId: "active" as RunId,
+        branch: null,
+        pendingRequests: [
+          {
+            requestId,
+            source: "t3_request",
+            kind: "input",
+            userOnly: true,
+            nativeOnly: kind === "native",
+            title: "Private field",
+            detail: "Never copy this",
+          },
+        ],
+        updatedAt: nowIso(),
+      };
+      setShells([shell]);
+      const events = await engine.mirror.pollEnvironment(target.environmentId);
+      expect(JSON.stringify(events)).not.toContain("Never copy this");
+      const action = engine.store.listActions({ spaceId: space.id, status: "open" })[0]!;
+      expect(action.steps[0]?.kind).toBe(kind);
+      expect(await engine.wakeDispatcher.flushScope(space.id)).toBeNull();
+      await expect(
+        engine.handleRpc(ADMIN_A, ECHO_RPC_METHODS.actionsResolve, {
+          actionId: action.id,
+          resolution: { note: "unsafe" },
+        }),
+      ).rejects.toMatchObject({ code: "invalid_input" });
+      await expect(
+        engine.mcpServer.callTool(binding, "echo_answer_input", {
+          ...target,
+          threadId,
+          requestId,
+          answer: "unsafe",
+          rationale: "test",
+          undoInstruction: "none",
+        }),
+      ).rejects.toThrow(/non-private/);
+      expect(executedEffects).toHaveLength(0);
+      setShells([{ ...shell, pendingRequests: [], status: "completed" }]);
+      await engine.mirror.pollEnvironment(target.environmentId);
+      expect(engine.store.getAction(action.id)?.resolvedBy).toBe("external");
+      expect(
+        engine.store.pendingWakes().some((w) => w.events.some((e) => e.threadId === threadId)),
+      ).toBe(true);
+    },
+  );
 
   it("reports standalone reviewer output and approved operations that start no worker run", async () => {
     const { engine, space, target, answer, setShells } = await setup();

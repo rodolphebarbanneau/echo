@@ -1,5 +1,6 @@
 import { ThreadGroup } from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
+import { WORKER_REPORT_SCHEMA_TAG } from "./workerReport.ts";
 import {
   ActionId,
   ActivityId,
@@ -40,6 +41,7 @@ export const EffectPayload = Schema.Union([
     prompt: TrimmedNonEmptyString,
     title: Schema.optionalKey(Schema.String),
     purpose: Schema.Literals(["work", "review", "helper"]),
+    workerReport: Schema.optionalKey(Schema.Literal(WORKER_REPORT_SCHEMA_TAG)),
     supervisedAssistance: Schema.optionalKey(Schema.Literal(true)),
     checkId: Schema.optionalKey(GoalCheckId),
     provider: Schema.optionalKey(Schema.String),
@@ -53,6 +55,7 @@ export const EffectPayload = Schema.Union([
     environmentId: EnvironmentId,
     threadId: ThreadId,
     message: TrimmedNonEmptyString,
+    workerReport: Schema.optionalKey(Schema.Literal(WORKER_REPORT_SCHEMA_TAG)),
   }),
   Schema.Struct({
     kind: Schema.Literal("settle_thread"),
@@ -126,13 +129,7 @@ export const EffectRecord = Schema.Struct({
 });
 export type EffectRecord = typeof EffectRecord.Type;
 
-export const WakeStatus = Schema.Literals([
-  "queued",
-  "delivered",
-  "settled",
-  "failed",
-  "skipped",
-]);
+export const WakeStatus = Schema.Literals(["queued", "delivered", "settled", "failed", "skipped"]);
 export type WakeStatus = typeof WakeStatus.Type;
 
 export const WakeRecord = Schema.Struct({

@@ -59,14 +59,7 @@ function createTestHarness() {
     deleteSecret: async (k) => {
       secrets.delete(k);
     },
-    registerOrchestratorMcp: async (input) => {
-      Fs.mkdirSync(input.workspacePath, { recursive: true });
-      Fs.writeFileSync(
-        Path.join(input.workspacePath, ".mcp.json"),
-        JSON.stringify({ url: input.mcpUrl, token: input.bearerToken }),
-        "utf8",
-      );
-    },
+    registerOrchestratorMcp: async () => undefined,
     revokeMasterSession: async () => true,
   };
 
@@ -133,7 +126,6 @@ function createTestHarness() {
       executedCommands.push({ commandId: t3CommandId, kind: effect.kind, preCommittedCount });
       return { threadId: "thr_launched" as ThreadId };
     },
-    askSideChat: async () => ({ answer: "Side answer", sideChatThreadId: null }),
     sendMasterOrchestratorWake: async () => ({
       threadId: "thr_orch" as ThreadId,
       runId: "run_1" as RunId,
@@ -349,7 +341,7 @@ describe("Echo Structural Invariants (I1–I13)", () => {
     ).rejects.toThrow(/Invariant I5/);
   });
 
-  it("I7 & I10: 3-scope MCP isolation (Root, Space, Widget Builder); .mcp.json & locked permission settings written across all workspaces", async () => {
+  it("I7 & I10: 3-scope MCP isolation (Root, Space, Widget Builder); no disk credentials and locked permission settings written across all workspaces", async () => {
     const h = createTestHarness();
     cleanups.push(() => {
       h.engine.stop();
@@ -383,7 +375,7 @@ describe("Echo Structural Invariants (I1–I13)", () => {
       Path.join(h.tmpDir, "widget-builders", "i7-root-widget"),
     );
 
-    // I10: Root, Space, AND Widget Builder workspaces all have .mcp.json and locked .claude/settings.local.json
+    // I10: Root, Space, AND Widget Builder workspaces have no .mcp.json and have locked .claude/settings.local.json
     const expectedDeniedTools = [
       "Bash(*)",
       "Edit(*)",
@@ -400,11 +392,11 @@ describe("Echo Structural Invariants (I1–I13)", () => {
       "Task(*)",
     ];
     for (const binding of [rootBinding, p1Binding, widgetBinding]) {
-      expect(Fs.existsSync(Path.join(binding.workspacePath, ".mcp.json"))).toBe(true);
+      expect(Fs.existsSync(Path.join(binding.workspacePath, ".mcp.json"))).toBe(false);
       const claudeSettings = JSON.parse(
         Fs.readFileSync(Path.join(binding.workspacePath, ".claude", "settings.local.json"), "utf8"),
       );
-      expect(claudeSettings.enableAllProjectMcpServers).toBe(true);
+      expect(claudeSettings.enableAllProjectMcpServers).toBe(false);
       expect(claudeSettings.permissions.disableBypassPermissionsMode).toBe("disable");
       expect(claudeSettings.permissions.disableAutoMode).toBe("disable");
       expect(claudeSettings.permissions.allow).toEqual(["mcp__echo__*"]);
@@ -474,10 +466,16 @@ describe("Echo Structural Invariants (I1–I13)", () => {
     const routed = (await h.engine.mcpServer.callTool(rootBinding, "echo_route", {
       targetSpaceId: p1.id,
       message: "Check P1 status",
-    })) as { routed: boolean };
+    })) as { routed: boolean; routeId: string };
     expect(routed.routed).toBe(true);
     expect(h.engine.wakeDispatcher.getActiveWake(p1.id)?.reason).toBe(
-      "Routed from Root: Check P1 status",
+      "Routed from Root: " + routed.routeId,
+    );
+    expect(h.engine.wakeDispatcher.inbox.readRoute(p1.id, routed.routeId).message).toBe(
+      "Check P1 status",
+    );
+    expect(() => h.engine.wakeDispatcher.inbox.readRoute(p2.id, routed.routeId)).toThrow(
+      /Unknown route/,
     );
 
     const buildStarted = (await h.engine.mcpServer.callTool(rootBinding, "echo_build_widget", {

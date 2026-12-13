@@ -90,7 +90,9 @@
     "overlay/patches/11-composer-actions.patch",
     "overlay/patches/12-sidebar-appearance.patch",
     "overlay/patches/13-settings.patch",
-    "overlay/patches/14-scheduled-tasks.patch"
+    "overlay/patches/14-scheduled-tasks.patch",
+    "overlay/patches/15-worker-navigation.patch",
+    "overlay/patches/16-execution-roles.patch"
   ],
   "packageDependencies": {
     "apps/server/package.json": {

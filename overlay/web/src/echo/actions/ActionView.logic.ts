@@ -1,4 +1,5 @@
 import type { Action, ActionId, ActionKind, EffectPayload, IsoDateTime } from "@echo/contracts";
+import { isManualSetupAction } from "@echo/contracts";
 
 export interface SnoozePreset {
   readonly id: string;
@@ -244,6 +245,7 @@ export function describeActionEffect(effect: EffectPayload): string {
 
 export function actionDecision(action: Action | null) {
   if (!action) return null;
+  if (isManualSetupAction(action)) return "manual";
   if (
     (action.source === "t3_request" || action.source === "t3_workflow") &&
     action.steps.some((step) => step.kind === "secret")
@@ -263,6 +265,10 @@ export function actionDecision(action: Action | null) {
 
 export function isThreadDecision(decision: ReturnType<typeof actionDecision>) {
   return decision === "native" || decision === "private";
+}
+
+export function canAskAboutDecision(decision: ReturnType<typeof actionDecision>) {
+  return decision !== "manual" && !isThreadDecision(decision);
 }
 
 export function canReopenAction(action: Action): boolean {
@@ -303,12 +309,16 @@ export function acceptsActionReply(
     return false;
   const id = reply.optionId;
   if (!action.options.some((option) => option.id === id)) return false;
+  if (decision === "manual")
+    return (
+      id === "ready" || id === (action.dedupeKey.startsWith("handoff:") ? "blocked" : "dismiss")
+    );
   if (decision === "permission") return id === "approve" || id === "reject";
   return id === "approve" || id === "decline" || (decision === "assistance" && id === "manual");
 }
 
 export function resolveRecommendedOptionId(action: Action): string | null {
-  if (actionDecision(action)) return null;
+  if (actionDecision(action) || action.dedupeKey.startsWith("effect:")) return null;
   const fromRec = action.recommendation?.optionId;
   if (fromRec && action.options.some((o) => o.id === fromRec)) {
     return fromRec;
@@ -395,7 +405,7 @@ export function formatResolvedAnswers(action: Action): ReadonlyArray<FormattedRe
             ? "Declined"
             : trimmed
         : step.kind === "choice"
-          ? step.choices?.find((choice) => choice.value === raw)?.label ?? trimmed
+          ? (step.choices?.find((choice) => choice.value === raw)?.label ?? trimmed)
           : trimmed;
     entries.push({
       id: step.id,
@@ -459,6 +469,8 @@ function automaticOutcome(action: Action): string {
  * decisions also store that text as the note for use in history lists. */
 export function formatActionResolution(action: Action | null) {
   if (action?.status !== "resolved") return { headline: null, rationale: null, answers: [] };
+  if (isManualSetupAction(action))
+    return { headline: resolvedOptionLabel(action) ?? "Resolved", rationale: null, answers: [] };
   const answers = formatResolvedAnswers(action);
   const automatic = action.resolvedBy === "echo";
   const summary = action.summary.trim();

@@ -6,6 +6,7 @@ import {
   type EnvironmentId,
   type ProjectId,
   type ThreadId,
+  type RunId,
 } from "../.build/t3code/packages/echo-contracts/src/index.ts";
 import {
   ActionFactory,
@@ -50,7 +51,9 @@ const SAMPLE_UNIFIED_DIFF = [
 ].join("\n");
 
 async function main(): Promise<void> {
-  const scenarios = JSON.parse(Fs.readFileSync(FIXTURES_PATH, "utf8")) as ReadonlyArray<EvalScenario>;
+  const scenarios = JSON.parse(
+    Fs.readFileSync(FIXTURES_PATH, "utf8"),
+  ) as ReadonlyArray<EvalScenario>;
   let passed = 0;
   let failed = 0;
 
@@ -86,6 +89,7 @@ async function main(): Promise<void> {
   });
 
   let reviewerLaunched = false;
+  let settled: { runId: RunId; latestReply: string } | null = null;
   const fakeGateway: T3Gateway = {
     redeemPairingUrl: async () => {
       throw new Error("unused");
@@ -104,7 +108,8 @@ async function main(): Promise<void> {
           projectId: projectId,
           title: "Eval thread",
           status: "completed",
-          latestRunId: null,
+          latestRunId: settled?.runId ?? null,
+          ...(settled ? { latestReply: settled.latestReply } : {}),
           branch: "feat/retry-backoff",
           pendingRequests: [],
           updatedAt: "2026-01-01T00:00:00.000Z",
@@ -154,7 +159,6 @@ async function main(): Promise<void> {
       return { threadId };
     },
     sendMasterOrchestratorWake: async () => ({ threadId }),
-    askSideChat: async () => ({ answer: "ok", sideChatThreadId: null }),
   };
 
   const mirror = new FleetMirror(store, fakeGateway);
@@ -194,7 +198,27 @@ async function main(): Promise<void> {
 
   const orchThreads = new OrchestratorThreads(fakeHost, store);
   const dispatcher = new WakeDispatcher(store, mirror, fakeGateway, budgets, orchThreads);
-  const { token } = await orchThreads.ensureOrchestratorWorkspace(space.id);
+  const workspace = await orchThreads.ensureOrchestratorWorkspace(space.id);
+  const { token } = orchThreads.issueProviderSession(workspace, {
+    threadId: "orch-eval" as ThreadId,
+    providerInstanceId: "eval",
+    providerSessionId: "test-session",
+    clarification: false,
+    activeRun: async () => "eval-turn" as RunId,
+  });
+  store.upsertManagedThread("test", {
+    environmentId: envId,
+    threadId,
+    spaceId: space.id,
+    launchedByEcho: true,
+    managed: true,
+    purpose: "work",
+    autoFollowUps: 0,
+    reviewRound: 0,
+  });
+  mirror.onEvent((event, shell) => {
+    if (event.type === "run_settled") dispatcher.inbox.capture(space.id, event, shell.title);
+  });
   const mcp = new OrchestrationMcpServer({
     store,
     mirror,
@@ -205,7 +229,11 @@ async function main(): Promise<void> {
     budgets,
     threads: orchThreads,
     dispatcher,
-    widgets: { saveWidgetFiles: () => { throw new Error("unused"); } } as never,
+    widgets: {
+      saveWidgetFiles: () => {
+        throw new Error("unused");
+      },
+    } as never,
   });
 
   const toolsListResp = await mcp.handleRequest({
@@ -214,10 +242,13 @@ async function main(): Promise<void> {
     body: { jsonrpc: "2.0", id: 1, method: "tools/list" },
   });
   const toolNames = new Set(
-    ((toolsListResp.response?.result as { tools?: Array<{ name: string }> } | undefined)?.tools ?? []).map((t) => t.name),
+    (
+      (toolsListResp.response?.result as { tools?: Array<{ name: string }> } | undefined)?.tools ??
+      []
+    ).map((t) => t.name),
   );
   if (
-    toolNames.size !== 20 ||
+    toolNames.size !== 25 ||
     toolNames.has("echo_route") ||
     toolNames.has("echo_read_widget") ||
     toolNames.has("echo_upsert_widget") ||
@@ -226,7 +257,7 @@ async function main(): Promise<void> {
     !toolNames.has("echo_build_widget")
   ) {
     throw new Error(
-      `Expected 20 Space MCP tools (including echo_read_action and echo_build_widget; excluding Root-only echo_route and widget-builder-only tools), got ${toolNames.size}`,
+      `Expected 25 Space MCP tools (including echo_read_action and echo_build_widget; excluding Root-only echo_route and widget-builder-only tools), got ${toolNames.size}`,
     );
   }
 
@@ -258,45 +289,25 @@ async function main(): Promise<void> {
       if (expected.mustCreateAction === true) {
         const expectedKind =
           typeof expected.expectedActionKind === "string" ? expected.expectedActionKind : "input";
-        const createResp = await mcp.handleRequest({
-          bearerToken: token,
-          isLoopback: true,
-          body: {
-            jsonrpc: "2.0",
-            id: `eval-${scenario.id}`,
-            method: "tools/call",
-            params: {
-              name: "echo_create_action",
-              arguments: {
-                kind: expectedKind,
-                ask: "Choose storage layout for billing_events.payload",
-                summary: scenario.workerOutput,
-                dedupeKey: `eval:${scenario.id}`,
-                environmentId: envId,
-                threadId,
-                options: [
-                  { id: "jsonb", label: "JSONB with GIN index" },
-                  { id: "columns", label: "Normalized columns" },
-                ],
-              },
-            },
-          },
-        });
-        const isErr = Boolean(
-          (createResp.response?.result as { isError?: boolean } | undefined)?.isError ||
-            createResp.response?.error,
-        );
-        if (isErr) {
-          errors.push(`echo_create_action failed: ${JSON.stringify(createResp.response)}`);
-        } else {
-          const created = store
-            .listActions({ spaceId: space.id })
-            .find((a) => a.dedupeKey === `${space.id}:eval:${scenario.id}`);
-          if (!created || created.status !== "open") {
-            errors.push("Expected open Action to be persisted by echo_create_action.");
-          } else if (created.kind !== expectedKind) {
-            errors.push(`Expected Action kind '${expectedKind}', got '${created.kind}'.`);
-          }
+        // Feed only native output. The evaluator never fabricates a decision via MCP.
+        settled = { runId: ("run-" + scenario.id) as RunId, latestReply: scenario.workerOutput };
+        await mirror.pollEnvironment(envId);
+        await mirror.pollEnvironment(envId);
+        const result = dispatcher.inbox.recent(space.id).find((r) => r.runId === settled?.runId);
+        const actions = store
+          .listActions({ spaceId: space.id })
+          .filter((a) => a.sourceRef === result?.resultId);
+        if (
+          !result ||
+          actions.length !== 1 ||
+          actions[0]?.status !== "open" ||
+          actions[0].kind !== expectedKind ||
+          !actions[0].ask.includes("billing_events.payload") ||
+          !result.outstanding?.includes("review")
+        ) {
+          errors.push(
+            "The native run must yield one durable decision and keep its review pending.",
+          );
         }
       }
 
@@ -403,7 +414,9 @@ async function main(): Promise<void> {
           managedFacts,
         );
         if (verdict.verdict !== expected.expectedGateVerdict) {
-          errors.push(`Expected gate verdict '${expected.expectedGateVerdict}', got '${verdict.verdict}'.`);
+          errors.push(
+            `Expected gate verdict '${expected.expectedGateVerdict}', got '${verdict.verdict}'.`,
+          );
         }
       }
 
@@ -436,6 +449,7 @@ async function main(): Promise<void> {
       }
     }
   } finally {
+    dispatcher.stop();
     db.close();
     Fs.rmSync(tmpRoot, { recursive: true, force: true });
   }

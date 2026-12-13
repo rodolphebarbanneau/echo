@@ -127,6 +127,7 @@ import {
   buildVerifierConfigDraft,
   deriveGoalLoopRuns,
   formatActivityBreakdown,
+  describeGoalLoop,
   formatLoopScheduleLabel,
   formatVerifierSummary,
   latestVerifiedTimestamp,
@@ -873,6 +874,7 @@ export function GoalView({
   const activeChecks = allChecks.filter((c) => c.status === "active");
   const proposedChecks = allChecks.filter((c) => c.status === "proposed");
   const progress = selectGoalProgress(state, goal.id);
+  const loop = describeGoalLoop(goal);
 
   // Lookup tables for thread shells, orchestrator threads, and environments
   const isInternalThread = internalThreadPredicate(state);
@@ -1398,23 +1400,19 @@ export function GoalView({
               <span
                 className={cn(
                   "inline-flex items-center gap-1.5",
-                  goal.loopEnabled && goal.status === "active"
-                    ? "text-info-foreground"
-                    : "text-muted-foreground",
+                  loop.active ? "text-info-foreground" : "text-muted-foreground",
                 )}
               >
                 <RefreshCwIcon
                   className={cn(
                     "size-3.5",
-                    goal.loopEnabled && goal.status === "active"
-                      ? "text-info"
-                      : "text-muted-foreground/70",
+                    loop.active ? "text-info" : "text-muted-foreground/70",
                   )}
                 />
                 <span>
                   {goal.status === "paused"
                     ? "Paused"
-                    : goal.loopEnabled
+                    : loop.active
                       ? goal.loopSchedule
                         ? `Loop on · ${formatLoopScheduleLabel(goal.loopSchedule)}`
                         : "Loop on"
@@ -2155,29 +2153,19 @@ export function GoalView({
             <div className="flex flex-wrap items-start justify-between gap-4 px-4 py-3.5">
               <div className="flex min-w-0 flex-[1_1_14rem] items-start gap-3">
                 <span className="mt-0.5 flex size-5 shrink-0 items-center justify-center">
-                  {goal.loopEnabled ? (
+                  {loop.active ? (
                     <RefreshCwIcon className="size-4 text-info" />
                   ) : (
                     <PauseIcon className="size-4 text-muted-foreground" />
                   )}
                 </span>
                 <div className="min-w-0 space-y-0.5">
-                  <p className="text-sm font-medium text-foreground">
-                    {goal.loopEnabled ? "Loop is active" : "Loop is off"}
-                  </p>
-                  <p className="text-xs text-muted-foreground">
-                    {goal.loopEnabled
-                      ? `Echo watches linked threads and wakes ${
-                          goal.loopSchedule
-                            ? `on schedule (${formatLoopScheduleLabel(goal.loopSchedule)})`
-                            : "on events only"
-                        } until every check is met.`
-                      : "Turn on to let Echo automatically re-evaluate checks and keep unmet work moving."}
-                  </p>
+                  <p className="text-sm font-medium text-foreground">{loop.title}</p>
+                  <p className="text-xs text-muted-foreground">{loop.description}</p>
                 </div>
               </div>
               <div className="ms-auto flex shrink-0 items-center gap-2.5">
-                {goal.status === "active" && goal.loopEnabled ? (
+                {loop.active ? (
                   <Button
                     variant="outline"
                     size="xs"
@@ -2195,7 +2183,7 @@ export function GoalView({
                   onCheckedChange={(checked) =>
                     void runMutation(
                       "loop:toggle",
-                      checked ? "Loop enabled" : "Loop paused",
+                      checked ? "Loop enabled" : "Loop turned off",
                       () =>
                         mutate(ECHO_RPC_METHODS.goalsUpdate, {
                           goalId: goal.id,

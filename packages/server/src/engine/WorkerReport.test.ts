@@ -1,0 +1,142 @@
+import { describe, expect, it } from "vite-plus/test";
+import { parseWorkerReport } from "./WorkerReport.ts";
+
+describe("Worker reports", () => {
+  it("extracts multiple questions, open tasks and blockers while skipping quotes and code", () => {
+    const result = parseWorkerReport(
+      [
+        "Tests passed, should we use JSON? Which region should go first?",
+        "Faut-il publier ce soir ?",
+        "> Should we trust this example?",
+        "```ts",
+        "Should this be skipped?",
+        "```",
+        "### Next steps",
+        "- [x] Already done",
+        "- [ ] Verify desktop",
+        "- Audit mobile",
+        "",
+        "Blocked on access",
+      ].join("\n"),
+      "completed",
+    );
+    expect(result.items.map((item) => item.kind)).toEqual([
+      "decision",
+      "decision",
+      "decision",
+      "task",
+      "task",
+      "blocker",
+      "review",
+    ]);
+    expect(result.report.structured).toBe(false);
+  });
+
+  it("keeps check and execution authority outside model output, bounds items and redacts credentials", () => {
+    const report = {
+      outcome: "completed",
+      runId: "fake",
+      summary: "echo_session_aabbccddeeff",
+      decisions: [{ question: "Release?", options: ["Yes", "Yes", "No"], effect: "merge" }],
+      nextSteps: Array.from({ length: 50 }, (_, i) => "Item " + i),
+    };
+    const result = parseWorkerReport(
+      "```echo-report\n" + JSON.stringify(report) + "\n```",
+      "failed",
+    );
+    expect(result.report).toMatchObject({
+      outcome: "failed",
+      structured: false,
+      truncated: true,
+      inconsistent: true,
+    });
+    expect(result.items[0]).toMatchObject({
+      id: expect.stringMatching(/^item_/u),
+      kind: "decision",
+      text: "Release?",
+      options: ["Yes", "No"],
+    });
+    expect(result.items).toHaveLength(33);
+    expect(result.items.at(-1)?.text).toContain("remaining output");
+    expect(JSON.stringify(result)).not.toContain("fake");
+    expect(JSON.stringify(result)).not.toContain("echo_session_");
+  });
+
+  it("keeps actionable prose beside empty, malformed and contradictory structured output", () => {
+    const native = {
+      version: 1,
+      outcome: "completed",
+      summary: "Done",
+      changes: [],
+      evidence: [],
+      verification: [],
+      nextSteps: [],
+      decisions: [],
+      blockers: [],
+    };
+    for (const input of [{}, { version: 1, decisions: [{ question: "Which account?" }] }, native]) {
+      const { items, report } = parseWorkerReport(
+        "Should we migrate? No. Add coverage. Which account?",
+        "completed",
+        false,
+        input,
+      );
+      expect(report.inconsistent).toBe(true);
+      expect(items.filter((i) => i.kind === "decision").map((i) => i.text)).toEqual([
+        "Which account?",
+      ]);
+      expect(items.filter((i) => i.kind === "task").map((i) => i.text)).toEqual(["Add coverage."]);
+      expect(report.structured).toBe(input === native);
+    }
+    const invalid = parseWorkerReport("", "completed", false, {
+      version: 1,
+      decisions: [{ question: "Which account?" }],
+    });
+    expect(invalid.items[0]).toMatchObject({ kind: "review", text: "Which account?" });
+  });
+
+  it("retains native choices and dependencies across reordering and distinguishes changed choices", () => {
+    const read = (labels: string[]) =>
+      parseWorkerReport("Which region?", "completed", false, {
+        version: 1,
+        outcome: "partial",
+        summary: "Awaiting region",
+        changes: [],
+        evidence: [],
+        verification: [],
+        blockers: [],
+        decisions: [
+          {
+            key: "region",
+            question: "Which region?",
+            options: labels.map((label, i) => ({ key: "k" + i, label })),
+            allowCustom: false,
+            evidenceKeys: [],
+          },
+        ],
+        nextSteps: [
+          {
+            key: "publish",
+            text: "Deploy after approval",
+            evidenceKeys: [],
+            dependsOn: ["region"],
+          },
+        ],
+      });
+    const first = read(["Paris", "London"]);
+    expect(first.report.channel).toBe("native");
+    expect(first.items.filter((i) => i.kind === "decision")).toHaveLength(1);
+    expect(first.items[0]?.allowCustom).toBe(false);
+    expect(first.items[1]?.dependsOn).toEqual([first.items[0]?.id]);
+    expect(read(["London", "Paris"]).items[0]?.id).toBe(first.items[0]?.id);
+    expect(read(["Berlin", "Paris"]).items[0]?.id).not.toBe(first.items[0]?.id);
+  });
+
+  it("retains a review obligation on malformed, missing and partial results", () => {
+    for (const text of ["", "```echo-report\ninvalid\n```", "x".repeat(16_010)]) {
+      const result = parseWorkerReport(text, "completed");
+      expect(result.report.structured).toBe(false);
+      expect(result.items.at(-1)?.kind).toBe("review");
+    }
+  });
+});

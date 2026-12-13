@@ -1,6 +1,6 @@
 # Spaces and native integration
 
-**Implementation review · 12 December 2026**
+**Implementation review · 13 December 2026**
 
 ## Outcome
 
@@ -15,6 +15,58 @@ The [technical specification](specs.md) describes the product behavior and owner
 - Added an offline upgrade command with preview, database and widget backups, syntax-aware source edits and repeat-run checks. Ambiguous widget code stops the migration. API 4 rejects incompatible peers before applying state. Saved browser and Electron URLs and local layout records are converted at entry.
 - Schema 9 moves the global scope to Root and migrates metadata, pending wakes, default board and placement IDs while preserving mutation receipts. The first upgraded Master startup moves the workspace and updates native Project and thread metadata through T3 Code, preserving the IDs and history. The [upgrade procedure](space-upgrade.md) covers conflicts and retries.
 - Kept the native session revocation lookup for previously enrolled devices. Those session labels belong to external T3 Code environments and cannot be changed by an Echo database migration. Dropping the lookup could strand a session after revocation.
+
+## Alpha 8 worker coordination verification
+
+Reviewed the [worker handoff](worker-orchestration-handoff.md) against the working tree on 13 December 2026. Base commit `4efa0ee60ee071bd6c3ae77fedd4fd310b00290f`. The local test snapshot predates the Alpha 8 metadata and final CI fixture adjustments. Its 157 non-documentation paths have fingerprint `09856d8a4a11ea8fb7a3fe38647b24505d340770e5b1ff08994319383bb1884c`. To reproduce, sort the union of the paths changed from HEAD and unignored untracked paths, excluding `docs/` and `CHANGELOG.md`. Hash the concatenated UTF-8 records with SHA-256. Each record contains the Git path, a NUL byte, the lowercase SHA-256 of the working file bytes (or `deleted`), then LF. Line endings matter.
+
+### What changed
+
+- A worker run belongs to one machine, thread and assignment revision. SQLite retains the source identity, capture gaps, report revisions and unhandled items across reconnects. A newer run cannot turn incomplete older work into a success. Report readers can request evidence in bounded pages.
+- Supported runs request structured reports. Echo also checks legacy reports and prose for remaining work. A bounded job handles analysis separately from the main conversation. Decisions and missing access can open Actions. Evidence and current authority are required to advance work. A completed conversation alone cannot acknowledge a routed request.
+- A decision and its delivery intent commit together. Replay compares the operation and payload, rechecks the target and looks for a receipt. A saved answer can still require attention. If Echo cannot tell whether a command ran, it asks for inspection before another attempt. The UI distinguishes a saved answer from confirmed work.
+- Schemas 15 and 16 add capture, jobs, delivery, review ownership, operation receipts and proof records. Schema 17 retains Root requests across Space deletion, indexes open reviews and commands, records native message IDs and persists analysis budgets. Keep the automatic pre-upgrade backup. Before rollback, pause dispatch and reconcile pending and uncertain work. Retain the upgraded database. Restoring an older backup alone would discard newer answers and could replay work.
+
+### Acceptance evidence
+
+These entries describe the exercised boundaries. A row can cover part of a scenario. The offline checks do not certify every permutation in the handoff.
+
+| Cases | Observations and limits |
+| --- | --- |
+| A01–A02 | Dispatch, wire and parser tests cover requested schemas, fallback, malformed output and independent prose. A separate native launch-service test exercised idempotent retry, follow-up, persisted report and stale steer. Stock remote launch relies on instructions and fenced output. The strict steering checks require the overlay. |
+| A03–A05 | Native projection and capture tests cover shell-only reads, late replies, holes across more than ten runs, revision changes after reassignment, lost access and restart. Multibyte pages retain source boundaries. Oversized captures can remain explicitly incomplete and need a scoped thread read. |
+| A06–A08 | The mixed authentication example yielded the session decision and access blocker. The deployment retained prerequisites. Malformed analysis retried once. The [four-language evaluation](worker-extraction-eval.md) found all 61 labeled items with zero extras and 53 exact replies out of 68. This includes the previously missed preference. The optional model path stays disabled by default. Synthetic transports tested authorization, cancellation, retry and budget limits. |
+| A09–A10 | Capture tests cover unresolved and hydrated requests, external resolution, recurring sign-in waits, awaited work and explicit stop racing a reply. Requests that gain private context lose their ordinary reply controls. The server validates the listed manual choices. Private controls stay native. |
+| A11–A13 | A burst, partial dispositions, grouped recovery, targeted retry, revised reports, stable item identity and proof checks were exercised. Corrections must match the current source. Failed or declined delegations reopen obligations. Delayed analysis retains its retry without triggering false recovery. Arbitrary paraphrases from different workers can still require reconciliation. |
+| A14–A15 | Integration tests cover competing answers, changed checks, stale targets, rollback inside acceptance, restart after commit before send and restart with an uncertain send. A duplicate answer produced one continuation. An interrupted outbound command was not blindly repeated. |
+| A16–A17 | Tests cover delayed reviewer registration, findings delivery, stale approvals, late proof, changed owners and uncertain receipts. Root requests keep their destinations and dependencies. A conversational reply leaves a route pending. Expiry and missing acknowledgments are recoverable. |
+| A18–A19 | Synthetic Codex and Claude adapter tests exercise role restrictions. Two independent loopback workers exercised HTTP and WebSocket enrollment, overlapping native IDs, changed permissions, disconnects, reconnects and late receipts. Supervised assistance checks scope, machine and expiry. No physical linked machine, live provider, personal browser or phone was used. |
+| A20–A21 | Native browser tests and the restarted demo exercised navigation, sidebar appearance, standard and Orbit layouts, Details and private chat. Local evidence includes `.build/worker-v17-demo/02-orbit-details-docked.png`, `.build/worker-v17-demo/03-root-side-chat-details.png` and `.build/worker-v17-e2e/e2e-02-orchestrator-details.png`. A regression test covers notification formatting. |
+| A22 | On-disk fixtures upgraded schemas 13, 14 and 16 to 17. A forced checkpoint failure rolled back pending migrations and the backfill. Retry and two restarts preserved the tested associations and counts. |
+| A23 | The [offline guard](offline-verification.md) rejected broken fixture setup. Passing guarded integration runs recorded zero attempts to open real adapters, provider processes or external connections. They exercised a real local T3 server from source, built web client, SQLite and synthetic provider over IPC. |
+
+### Verification runs
+
+- All 16 patches applied against the pinned upstream tree in an isolated Git index. Overlay verification checked source correspondence and 1,509 of 1,511 budgeted lines. Type checks, lint, four orchestration evaluations, and the full build passed.
+- All 888 default checks passed, including 35 Node preflight and recovery tests, 310 Echo server tests and 433 web tests. The native browser run passed 53 checks. Service and pairing passed. All 11 end-to-end scenarios passed, including the 320px Orbit conversation. The phone assertion now waits for the requested CSS viewport before comparing history visibility against the component breakpoints. The restarted browser demo and standalone demo smoke passed.
+- The strengthened Master smoke recorded nine fixture requests. End-to-end recorded 13. The browser demo recorded four before restart and ten after restart. The CLI demo recorded twelve. Each full run required a real scheduler retry, native turn, private clarification, worker analysis and automatic review against the isolated adapter. A one-line synthetic diff for the disposable worker triggered the production review loop. Each run recorded zero real adapter, provider-process and external-connection attempts.
+- Earlier overlapping runs hit two widget VM timeouts. The budget was left intact. The clean run passed. Final release checks use the CI and packaging workflows for the tagged source.
+
+### Recovery and verification limits
+
+The first 13 of 23 process-termination tests in `scripts/worker-recovery.test.mjs` terminate a child Master process during observation, report insertion, job insertion, Action insertion, analysis commit, wake reservation, wake dispatch, decision commit, transition to sending, external acceptance, receipt write, transition to waiting and completion. Each test opens the same SQLite file again, replays the answer, verifies integrity and counts commands using a separate synthetic receiver log. Each recovered case had one result for the original run, one decision record and one received command. Loss of the acknowledgment or interruption during the receipt write produced a visible delivery check. Other tests cover migration rollback, unavailable sources, conflicting answers and old runs returning late.
+
+Ten additional tests terminate the process at review intent, registration, completed registration, findings, forwarded receipt, review completion, check proof, Root request, Space response and Root acknowledgment. They reopen the database to check atomicity and recovery. Separate delay tests exercise owner changes, uncertain commands and late acknowledgments. Unexplored combinations of failure timing and network behavior remain possible. When a receiver cannot prove acceptance, Echo requires inspection before a repeat.
+
+The older route test could detect an installed Codex CLI, open an app-server and start a thread to negotiate MCP. It never requested a model response. It now tests role configuration and the tool list directly against loopback. A separate version probe in a temporary home unexpectedly selected upstream tests. The process group was stopped. The environment was sanitized but neither the probe nor the legacy handshake had fixture counters. There is no evidence of a billed turn. Historical usage cannot be established from these checks. Linux network namespace isolation received a syntax check on Windows. The desktop package, real provider quality and a live remote Goal journey remain unverified. The linked second machine was unreachable. The dedicated synthetic benchmark dry run made no requests. No authorized paid evaluation profile was supplied.
+
+## Worker coordination and sidebar appearance
+
+The Master stores one result per worker run with its original assignment revision. Worker reports keep decisions, tasks and blockers separate. A compact wake can cover many results, each with its own progress, retry count and evidence. Reconciliation checks live requests and revisits unhandled results after restarts. Accepting a Goal proposal activates only the reviewed checks. A later change to those checks requires fresh review.
+
+The Orchestrator panel has Workers, Activity and Side chat in both layouts. The header opens customizable Details. Remote controls check the current assignment and run. Private clarification lives in a separate thread. An explicit handoff copies a selected response into a draft or an Action.
+
+Appearance migrates existing device settings into independent section and card editors. Resets leave manual order, groups and Orbit clusters intact.
 
 ## Sidebar grouping and Action navigation
 
@@ -66,7 +118,7 @@ The demo previously cleared its data directory on each ordinary launch. It now r
 
 The [manifest](../overlay/manifest.json) pins [T3 Code v0.1.16](https://github.com/pingdotgg/t3code/releases/tag/v0.1.16). The upstream stable tag resolves to the same commit as the previously used nightly, `64fe9a63cd58b36bf61ef950796c1a2f7fcfcbff`. The generated server and web packages use the pinned stable version. Echo supplies the desktop and web release channel separately. The sidebar and Send button now follow the Echo build and the existing appearance override, independently of the connected server.
 
-The 14 patches apply in order to the pinned upstream tree and use 1,243 changed lines, including native tests. The budget permits 16 patches and 1,243 changed lines. The sidebar integration adds native Active grouping, Project filtering, keyboard behavior and the thread breadcrumb menu. Draft reuse and promotion preserve the initiating workspace. The patch set covers the app root, sidebar, thread destinations and metadata, server mounting, desktop role, branding, Orbit presentation, native composer actions, settings and the native task scheduler. The submodule contains no local source edits. Updated the lockfile, toolchain handling, release checks, native app typechecking and Windows packaging for this pin.
+The 16 patches apply in order to the pinned upstream tree and use 1,511 changed lines, including native tests. The additional integrations share T3 Code’s sidebar row editor, connect worker navigation and restrict the tools exposed to coordinator and clarification sessions. The sidebar integration adds native Active grouping, Project filtering, keyboard behavior and the thread breadcrumb menu. Draft reuse and promotion preserve the initiating workspace. The patch set covers the app root, sidebar, thread destinations and metadata, server mounting, desktop role, branding, Orbit presentation, native composer actions, settings and the native task scheduler. The submodule contains no local source edits. Updated the lockfile, toolchain handling, release checks, native app typechecking and Windows packaging for this pin.
 
 ## Alpha tester follow-up
 
@@ -83,6 +135,12 @@ The 14 patches apply in order to the pinned upstream tree and use 1,243 changed 
 A stock worker can prune old Project removal events. When native proof is unavailable the membership remains until manually unlinked. Supervised assistance launches a tracked approval-required worker using available browser tools on the chosen machine. It does not provide unattended desktop control, intercept messages or enter credentials.
 
 ## Verification
+
+### Worker coordination and appearance
+
+The default suite passed 721 tests, including repository and migration checks. All four workflow evaluations passed. The buried-question evaluation reads a worker reply through the fleet mirror and checks the resulting Action. Additional regressions cover overlapping reports, unanswered items after restart, stale retry decisions, changed Goal checks, slow operations and Root notification recovery.
+
+The built Master smoke test loaded the Root and Space worker overviews before provider setup. It also checked the Space tool list, pairing, SSE, widgets and revocation. The browser suite exercised both navigation modes, responsive Details, sidebar customization and a native side chat. The offline fixture substitutes clarification output and disables automatic provider turns. It validates routing and persistence without assessing model quality.
 
 ### Orchestrator switcher
 
@@ -137,7 +195,8 @@ The Windows UI run uses a temporary application profile and the packaged backend
 
 - No user installation was opened or migrated. The upgrade was exercised on synthetic data. Back up the Master and use the offline tool before updating both users. Custom integrations with indirect or ambiguous SDK access may need a manual edit identified by the dry run.
 - Native drag, pin and pagination rules constrain the available section orders. Thread metadata is optional and hidden by default. Appearance choices are device preferences.
-- Browser and desktop tests used isolated profiles and local services. They do not prove compatibility with every remote provider or physical device. No live paid model session, real microphone, external production worker or cross-device deployment was used.
+- Browser and desktop tests used isolated profiles and local services. They do not prove compatibility with every remote provider or physical device. An early browser run allowed a synthetic Goal to start a provider turn. The harness now isolates provider settings and credentials and blocks live sessions. The passing offline run did not test a real microphone, external production worker or cross-device deployment.
+- Restricted sessions support the Codex and Claude Agent adapters. Other adapters are refused until they can enforce tool isolation. Prose extraction is heuristic. Every worker report requires a final review so an unrecognized question still reaches the coordinator.
 - One Windows startup run during concurrent builds failed with `EPERM` while the native settings writer was replacing a file in a temporary profile. Two consecutive runs of the same packaged binary with fresh profiles passed. A separate packaging attempt encountered a busy staging executable during Electron configuration. The final package, native startup and UI runs passed. The cause of the Windows file locks was not established. The upstream writer already bounds retries and protects against conflicting updates.
 - Windows x64 was the available desktop platform. macOS, Linux desktop and mobile packaging were not run. The Linux container check concerns the server. The focused upstream tests supplement Echo’s own suite. The entire unrelated upstream test matrix was not run.
 - Alpha 6 uses the standard Echo desktop update channel. The [upgrade guide](space-upgrade.md) covers backups and the coordinated API 4 upgrade.

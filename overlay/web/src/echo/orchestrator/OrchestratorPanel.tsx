@@ -1,4 +1,4 @@
-import { ComposerHost } from "./composerHost";
+import { ComposerHost, coordinatorProfile } from "./composerHost";
 import { ConversationToggle } from "./ConversationToggle";
 import { appendDraft, pendingConversationRequest } from "./threadSession";
 import { useOrchestratorSession } from "./useOrchestratorSession";
@@ -350,6 +350,11 @@ export function EchoOrchestratorBody({
                     <ComposerHost
                       value={{
                         floating: false,
+                        setModel: (selection) =>
+                          mutate(ECHO_RPC_METHODS.orchestratorSetProfile, {
+                            spaceId: activeSpaceId,
+                            profile: coordinatorProfile(selection),
+                          }),
                         action: onCloseConversation ? (
                           <ConversationToggle
                             variant={borderlessOrbit ? "orbit" : "board"}

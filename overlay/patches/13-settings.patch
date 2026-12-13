@@ -38,6 +38,13 @@ diff --git a/apps/web/src/components/settings/settingsSearch.ts b/apps/web/src/c
 +  ...orchestrationSettings,
    {
      id: "storage-worktree-keep-when",
+@@ -431,5 +438,5 @@
+   {
+     id: "sidebar-row-layout",
+-    title: msg("Sidebar thread rows"),
++    title: msg("Thread rows"),
+     to: "/settings/appearance",
+     searchTerms: [
 @@ -615,4 +622,5 @@
    {
      id: "guest-links",
@@ -239,3 +246,82 @@ diff --git a/apps/web/src/components/settings/settingsLayout.tsx b/apps/web/src/
 +      search: true,
        hash: "",
        replace: true,
+diff --git a/apps/web/src/components/chat/ThreadDetailsBlocks.tsx b/apps/web/src/components/chat/ThreadDetailsBlocks.tsx
+--- a/apps/web/src/components/chat/ThreadDetailsBlocks.tsx
++++ b/apps/web/src/components/chat/ThreadDetailsBlocks.tsx
+@@ -26,7 +26,7 @@
+   type ThreadDetailsBlockId,
+ } from "./threadDetailsItems";
+
+-type Block = (typeof THREAD_DETAILS_BLOCKS)[number];
++type Block = { readonly id: string; readonly group: "workspace" | "versionControl" | null; readonly label: (typeof THREAD_DETAILS_BLOCKS)[number]["label"] };
+
+ // A new items array re-renders every grip through the sortable context, and the card renders
+ // often, so each list of ids is reused while it stays the same.
+@@ -46,6 +46,25 @@
+   readonly blocks: Readonly<Record<ThreadDetailsBlockId, ReactNode>>;
+   readonly density: "full" | "compact" | "essential";
+ }) {
++  return (
++    <OrderedDetailsBlocks
++      {...props}
++      catalog={THREAD_DETAILS_BLOCKS}
++      onMove={(id, target) => updateClientSettings({
++        threadDetailsOrder: moveThreadDetailsBlock(props.order, id as ThreadDetailsBlockId, target as ThreadDetailsBlockId),
++      })}
++    />
++  );
++}
++
++/** Shared native presentation and drag behavior for alternate thread roles. */
++export function OrderedDetailsBlocks(props: {
++  readonly catalog: readonly Block[];
++  readonly order: readonly string[];
++  readonly blocks: Readonly<Record<string, ReactNode>>;
++  readonly density: "full" | "compact" | "essential";
++  readonly onMove: (id: string, target: string) => void;
++}) {
+   const gt = useGT();
+   const m = useMessages();
+   const portalContainer = usePortalContainer();
+@@ -58,7 +77,7 @@
+   const [dragged, setDragged] = useState<Block | null>(null);
+   const shown = props.order
+     .filter((id) => props.blocks[id] !== null)
+-    .map((id) => THREAD_DETAILS_BLOCKS.find((block) => block.id === id)!);
++    .map((id) => props.catalog.find((block) => block.id === id)!);
+   // Neighbors of one group share a section, as the card laid them out before blocks could move.
+   const runs: Block[][] = [];
+   for (const block of shown) {
+@@ -83,20 +102,14 @@
+     setHiddenWhileDragging(new Set());
+     setDragged(null);
+     if (event.over === null || event.active.id === event.over.id) return;
+-    updateClientSettings({
+-      threadDetailsOrder: moveThreadDetailsBlock(
+-        props.order,
+-        event.active.id as ThreadDetailsBlockId,
+-        event.over.id as ThreadDetailsBlockId,
+-      ),
+-    });
++    props.onMove(String(event.active.id), String(event.over.id));
+   };
+   const groupTitles = { workspace: gt`Workspace`, versionControl: gt`Version Control` };
+   const sortableIds = sameIdsAsBefore(
+     shown.map((block) => block.id).filter((id) => !hiddenWhileDragging.has(id)),
+   );
+   const blockName = (id: string | number) => {
+-    const block = THREAD_DETAILS_BLOCKS.find((candidate) => candidate.id === id);
++    const block = props.catalog.find((candidate) => candidate.id === id);
+     return block ? m(block.label) : String(id);
+   };
+
+@@ -128,7 +141,7 @@
+       modifiers={[restrictToVerticalAxis, restrictToFirstScrollableAncestor]}
+       onDragStart={(event) => {
+         syncHiddenBlocks();
+-        setDragged(THREAD_DETAILS_BLOCKS.find((block) => block.id === event.active.id) ?? null);
++        setDragged(props.catalog.find((block) => block.id === event.active.id) ?? null);
+       }}
+       onDragMove={syncHiddenBlocks}
+       onDragEnd={handleDragEnd}

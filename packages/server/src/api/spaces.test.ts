@@ -47,10 +47,12 @@ afterEach(() => {
   while (cleanups.length) cleanups.pop()!();
 });
 
-async function fixture(options: {
-  readonly requireWorkerModel?: boolean;
-  readonly listMasterOrchestratorHistory?: NonNullable<EchoHost["listMasterOrchestratorHistory"]>;
-} = {}) {
+async function fixture(
+  options: {
+    readonly requireWorkerModel?: boolean;
+    readonly listMasterOrchestratorHistory?: NonNullable<EchoHost["listMasterOrchestratorHistory"]>;
+  } = {},
+) {
   const echoHome = Fs.mkdtempSync(Path.join(Os.tmpdir(), "echo-spaces-"));
   cleanups.push(() => Fs.rmSync(echoHome, { recursive: true, force: true }));
   const launches: EffectPayload[] = [];
@@ -1505,11 +1507,11 @@ describe("Spaces", () => {
     await manage();
     expect(engine.store.getAction(action.id)).toMatchObject({
       spaceId,
-      effect: payload,
+      effect: { ...payload, message: expect.stringContaining("Proceed") },
       status: "open",
     });
     await expect(
-      engine.executor.executeUserApprovedEffect({ actor: "test", action, payload }),
+      engine.executor.executeUserApprovedEffect({ actor: "test", action, payload: action.effect! }),
     ).resolves.toMatchObject({
       effect: { status: "failed" },
       error: expect.stringContaining("fresh decision"),
@@ -1517,8 +1519,12 @@ describe("Spaces", () => {
     expect(launches).toHaveLength(0);
     const fresh = (await propose()).action!;
     expect(fresh.id).not.toBe(action.id);
-    await engine.executor.executeUserApprovedEffect({ actor: "test", action: fresh, payload });
-    expect(launches).toEqual([payload]);
+    await engine.executor.executeUserApprovedEffect({
+      actor: "test",
+      action: fresh,
+      payload: fresh.effect!,
+    });
+    expect(launches).toEqual([fresh.effect]);
   });
 
   it("requires explicit association for shared Projects and never uses groups to grant authority", async () => {
@@ -1539,7 +1545,7 @@ describe("Spaces", () => {
       updatedAt: nowIso(),
     });
     await engine.mirror.pollEnvironment(environmentId);
-    for (const reserved of ["echo_internal_root", "old-internal"]) {
+    for (const reserved of ["echo_internal_root", "echo_helper_space_A", "old-internal"]) {
       await expect(
         engine.handleRpc(user, rpc.spacesAddMember, {
           spaceId: first.id,

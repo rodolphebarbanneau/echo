@@ -85,7 +85,7 @@ export function SpaceSwitcher({ spaceId, keybindings }: SidebarScopeProps & { sp
   const active = state.spaces.get(spaceId);
   const title = active?.name ?? gt`Space`;
   const projects = selectSpaceProjects(state, spaceId).length;
-  const goals = selectSpaceGoals(state, spaceId).filter((g) => g.status === "active").length;
+  const goals = selectSpaceGoals(state, spaceId).filter((g) => g.status !== "achieved").length;
 
   return (
     <SpacePicker mode="sidebar" spaceId={spaceId} keybindings={keybindings}>

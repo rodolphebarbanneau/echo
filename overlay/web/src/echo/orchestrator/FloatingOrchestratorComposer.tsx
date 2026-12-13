@@ -1,6 +1,6 @@
 import { useHoldToTalk, type VoiceHold } from "./useHoldToTalk";
 import { FloatingComposerSurface } from "./FloatingComposerSurface";
-import { ComposerHost, type ComposerControls } from "./composerHost";
+import { ComposerHost, coordinatorProfile, type ComposerControls } from "./composerHost";
 import { ConversationToggle } from "./ConversationToggle";
 import { pendingConversationRequest, useConnectingDrafts } from "./threadSession";
 import { useOrchestratorSession } from "./useOrchestratorSession";
@@ -121,7 +121,8 @@ export function FloatingOrchestratorComposer({
   const hasUnsentDraft = useThreadHasUnsentDraft(liveThreadRef);
   const hasAnyUnsentContent = hasUnsentDraft || fallbackDraft.length > 0;
   const blockingRequest = pendingConversationRequest(threadShell);
-  const isExpanded = blockingRequest === null && (expandedForScope === scopeKey || hasAnyUnsentContent);
+  const isExpanded =
+    blockingRequest === null && (expandedForScope === scopeKey || hasAnyUnsentContent);
   const canMountLiveChat =
     spaceReady &&
     liveThreadRef !== null &&
@@ -344,7 +345,9 @@ export function FloatingOrchestratorComposer({
             <HelpCircleIcon aria-hidden="true" className="size-4 shrink-0 text-info" />
           )}
           <span className="min-w-0 flex-1 truncate text-left">
-            {blockingRequest === "approval" ? "Review approval in conversation" : "Answer in conversation"}
+            {blockingRequest === "approval"
+              ? "Review approval in conversation"
+              : "Answer in conversation"}
           </span>
           <ArrowRightIcon aria-hidden="true" className="size-4 shrink-0 text-muted-foreground" />
         </button>
@@ -362,6 +365,11 @@ export function FloatingOrchestratorComposer({
                   <ComposerHost
                     value={{
                       floating: true,
+                      setModel: (selection) =>
+                        mutate(ECHO_RPC_METHODS.orchestratorSetProfile, {
+                          spaceId,
+                          profile: coordinatorProfile(selection),
+                        }),
                       action: conversation,
                       register,
                       onSent: handleNativeSent,

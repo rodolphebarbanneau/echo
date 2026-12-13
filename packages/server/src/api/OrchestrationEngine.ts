@@ -1,16 +1,18 @@
-import { applyProposal } from "../engine/ActionProposals.ts";
+import { applyProposal, assistanceProposalExpired } from "../engine/ActionProposals.ts";
 // oxlint-disable effecttsgo/node-builtin-import -- Synchronous workspace and database paths are required during construction.
 // oxlint-disable effecttsgo/global-timers -- Engine start and stop own these unref'ed maintenance intervals.
 import { epochMillis, nowIso } from "../time.ts";
 import * as Path from "node:path";
 import {
   AuthOrchestrationReadScope,
+  AuthOrchestrationOperateScope,
   AuthSettingsWriteScope,
   ProjectIconOverride,
 } from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
 import {
   ActionResolution,
+  isManualSetupAction,
   BoardLayoutUpdate,
   BoardTemplate,
   CheckDecider,
@@ -48,6 +50,8 @@ import {
   type GoalId,
   type IsoDateTime,
   type LearnedRuleId,
+  type FleetEvent,
+  type RunId,
   type ProjectId,
   type ThreadId,
   type ThreadLinkId,
@@ -58,15 +62,20 @@ import {
 } from "@echo/contracts";
 import { ActionFactory } from "../engine/ActionFactory.ts";
 import { Budgets } from "../engine/Budgets.ts";
+import { DecisionDelivery } from "../engine/DecisionDelivery.ts";
+import { prepareWorkerEffect } from "../engine/workerDispatch.ts";
 import { EffectExecutor } from "../engine/EffectExecutor.ts";
 import { GoalLoop } from "../engine/GoalLoop.ts";
 import { OrchestratorThreads } from "../engine/OrchestratorThreads.ts";
+import { WorkerJobs, eventById } from "../engine/WorkerJobs.ts";
+import { analyzeEvidence, analyzeLocalEvidence } from "../engine/WorkerAnalysis.ts";
+import { workerInference } from "../engine/WorkerInference.ts";
 import { ReviewLoop } from "../engine/ReviewLoop.ts";
 import { WakeDispatcher } from "../engine/WakeDispatcher.ts";
 import { EvidenceResolver } from "../evidence/EvidenceResolver.ts";
 import { FleetEnrolment } from "../fleet/FleetEnrolment.ts";
 import { FleetMirror } from "../fleet/FleetMirror.ts";
-import type { T3Gateway } from "../fleet/T3Gateway.ts";
+import type { GatewayThreadShell, T3Gateway } from "../fleet/T3Gateway.ts";
 import { T3GatewayLive } from "../fleet/T3GatewayLive.ts";
 import type { EchoAuthenticatedUser, EchoHost } from "../host/EchoHost.ts";
 import { OrchestrationMcpServer } from "../mcp/OrchestrationMcpServer.ts";
@@ -74,6 +83,8 @@ import { migrateRootWorkspace } from "../persistence/rootWorkspaceMigration.ts";
 import { OrchestrationDatabase } from "../persistence/OrchestrationDatabase.ts";
 import {
   OrchestrationStore,
+  canonicalJson,
+  sha256Hex,
   isBuiltinWidgetSlug,
   newId,
 } from "../persistence/OrchestrationStore.ts";
@@ -316,6 +327,8 @@ export class OrchestrationEngine {
   readonly orchestratorThreads: OrchestratorThreads;
   readonly wakeDispatcher: WakeDispatcher;
   readonly reviewLoop: ReviewLoop;
+  readonly workerJobs: WorkerJobs;
+  readonly deliveries: DecisionDelivery;
   readonly goalLoop: GoalLoop;
   readonly checkVerifier: CheckVerifier;
   readonly widgetRepo: WidgetRepository;
@@ -332,6 +345,7 @@ export class OrchestrationEngine {
   private backupTimer: ReturnType<typeof setInterval> | null = null;
   private maintenanceTimer: ReturnType<typeof setInterval> | null = null;
   private readonly disableBackgroundTimers: boolean;
+  private readonly mutationDigests = new Map<string, string>();
   private readonly pendingMutations = new Map<string, Promise<unknown>>();
   private readonly pendingActionTransitions = new Set<string>();
   private readonly threadStarts = new Map<
@@ -361,20 +375,10 @@ export class OrchestrationEngine {
       this.store,
       this.gateway,
       this.budgets,
-      (spaceId, environmentId, threadId) => {
-        // A very fast worker can finish while the launch RPC is still returning its ID.
-        const shell = this.mirror.getThreadShell(environmentId, threadId);
-        if (
-          shell &&
-          !shell.hasPendingWork &&
-          !shell.pendingRequests.length &&
-          (shell.status === "completed" || shell.status === "failed")
-        ) {
-          this.wakeDispatcher.enqueueWake({
-            spaceId,
-            reason: `Worker finished during launch. Inspect the result with echo_read_thread for ${environmentId}/${threadId} (${shell.status}).`,
-          });
-        }
+      (spaceId, environmentId, threadId, effect) => {
+        this.reviewLoop.register(environmentId, threadId, effect);
+        // A worker can ask or finish while the native launch RPC is in flight.
+        this.reconcileLaunch(spaceId, environmentId, threadId);
       },
     );
     this.evidence = new EvidenceResolver(this.gateway);
@@ -399,6 +403,7 @@ export class OrchestrationEngine {
           : {}),
       },
     );
+    this.deliveries = new DecisionDelivery(this.store, this.executor, this.mirror, this.gateway);
     this.reviewLoop = new ReviewLoop(this.store, this.gateway, this.executor);
     this.goalLoop = new GoalLoop(this.store, this.mirror, this.wakeDispatcher);
     this.checkVerifier = new CheckVerifier(this.store, this.gateway, {
@@ -409,6 +414,88 @@ export class OrchestrationEngine {
         }
       },
     });
+    const inbox = this.wakeDispatcher.inbox;
+    const analysisInput = (spaceId: SpaceId, { payload }: FleetEvent, signal: AbortSignal) => ({
+      spaceId,
+      signal,
+      evidence: String(payload.latestReply || payload.failure || ""),
+      sourceRevision: Number(payload.sourceRevision ?? 0),
+      truncated: payload.replyTruncated === true || payload.captureState === "truncated",
+    });
+    this.workerJobs = new WorkerJobs(
+      this.store,
+      async (job, event, signal) => {
+        if (!event.threadId) throw new Error("Missing worker identity.");
+        if (job.kind === "analysis") {
+          const result = await analyzeEvidence(
+            analysisInput(job.space_id, event, signal),
+            this.host.analyzeWorkerReport?.bind(this.host),
+            workerInference(this.host, this.store, job, () =>
+              this.workerJobs.authorized(job, event),
+            ),
+          );
+          return () => inbox.analysisResult(job, event, result);
+        }
+        if (job.kind === "review") {
+          await this.reviewLoop.onThreadSettled({
+            signal,
+            authorized: () => this.workerJobs.authorized(job, event),
+            ownerRevision: job.owner_revision,
+            sourceEventId: job.source_id,
+            environmentId: event.environmentId,
+            threadId: event.threadId,
+            threadTitle: String(event.payload.threadTitle ?? "Worker"),
+            projectId:
+              (event.payload.projectId as ProjectId | undefined) ??
+              this.mirror.getThreadShell(event.environmentId, event.threadId)?.projectId ??
+              null,
+            runId: event.runId,
+            status:
+              event.payload.status === "failed"
+                ? "failed"
+                : event.payload.status === "cancelled"
+                  ? "cancelled"
+                  : "completed",
+          });
+        } else {
+          const results = await this.checkVerifier.verifyChecksForThread(
+            event.environmentId,
+            event.threadId,
+            (check) =>
+              !signal.aborted &&
+              this.workerJobs.authorized(job, event) &&
+              inbox.verificationCurrent(job, check.id),
+            (result) => inbox.verificationResult(job, [result]),
+          );
+          if (
+            results.some(
+              (result) => result.skippedReason === "error" || result.skippedReason === "busy",
+            )
+          )
+            throw new Error("Verification could not finish.");
+        }
+        return () => {};
+      },
+      (job) => {
+        const event = eventById(this.store, job.source_id);
+        if (!event) return;
+        if (job.kind === "analysis") {
+          const fallback = analyzeLocalEvidence(
+            analysisInput(job.space_id, event, new AbortController().signal),
+          );
+          inbox.analysisResult(job, event, fallback, true);
+        } else
+          this.wakeDispatcher.enqueueWake({
+            spaceId: job.space_id,
+            events: [event],
+            reason:
+              "Worker " +
+              job.kind +
+              " needs attention after two attempts. Inspect the result and retry only the missing step.",
+          });
+      },
+    );
+    inbox.jobs = this.workerJobs;
     this.widgetRepo = new WidgetRepository(this.host.echoHome);
     const sandbox =
       options.sandbox ??
@@ -453,10 +540,130 @@ export class OrchestrationEngine {
       widgets: this.widgetRunner,
       widgetRepo: this.widgetRepo,
       startWidgetBuild: (input) => this.startWidgetBuild(input),
+      ensureHelperProject: this.host.ensureHelperProject,
     });
 
     this.wireFleetListeners();
   }
+
+  private readonly rejecting = new Set<string>();
+
+  private async applyOrchestratorProfile(
+    spaceId: SpaceId | null,
+    input: OrchestratorProfile,
+  ): Promise<OrchestratorProfile> {
+    const profile = {
+      provider: input.provider.trim(),
+      model: input.model.trim(),
+      ...(input.effort?.trim() ? { effort: input.effort.trim() } : {}),
+    };
+    if (!profile.provider || !profile.model)
+      throw new EchoRpcError({ code: "invalid_input", reason: "Choose a provider and model." });
+    const threadId = spaceId
+      ? this.requireSpace(spaceId).orchestratorThreadId
+      : this.orchestratorThreads.getRootThreadId();
+    if (threadId) await this.host.setMasterOrchestratorModelSelection?.({ threadId, ...profile });
+    else await this.host.validateOrchestratorProfile?.(profile);
+    return profile;
+  }
+
+  private async rejectInternalRequest(event: FleetEvent) {
+    const threadId = event.threadId;
+    if (!threadId || this.rejecting.has(event.id)) return;
+    this.rejecting.add(event.id);
+    try {
+      if (event.payload.kind === "approval" && typeof event.payload.requestId === "string") {
+        await this.gateway.executeEffect(
+          {
+            kind: "answer_request",
+            environmentId: event.environmentId,
+            threadId,
+            requestId: event.payload.requestId,
+            source: "t3_request",
+            decision: "reject",
+            ...(event.payload.supportsFeedback === true
+              ? { text: "Only scoped Echo tools are available. Delegate execution to a worker." }
+              : {}),
+          },
+          "echo:orch-decline:" + event.id,
+        );
+      } else if (event.runId && this.host.interruptMasterRun) {
+        await this.host.interruptMasterRun(threadId, event.runId);
+      } else {
+        throw new Error("Cannot interrupt this internal turn.");
+      }
+      this.store.commit(
+        "system:orchestrator_guard",
+        "orchestrator.approval_auto_declined",
+        "thread",
+        threadId,
+        { environmentId: event.environmentId, kind: event.payload.kind },
+        () => this.store.markFleetEventProcessed(event.id),
+      );
+    } catch {
+      // Keep the durable event for replay after a transient native dispatch error.
+      if (!this.stopped)
+        this.store.commit(
+          "system:orchestrator_guard",
+          "orchestrator.request_recovery",
+          "thread",
+          threadId,
+          { environmentId: event.environmentId },
+          () => undefined,
+        );
+    } finally {
+      this.rejecting.delete(event.id);
+    }
+  }
+
+  private reconcileLaunch(spaceId: SpaceId, environmentId: EnvironmentId, threadId: ThreadId) {
+    const shell = this.mirror.getThreadShell(environmentId, threadId);
+    if (!shell) return;
+    const links = this.store.listOwnedWorkLinks(environmentId, threadId);
+    for (const action of this.store.listActions()) {
+      if (
+        action.threadId !== threadId ||
+        action.environmentId !== environmentId ||
+        (action.status !== "open" && action.status !== "snoozed") ||
+        (action.source !== "t3_request" && action.source !== "t3_workflow")
+      )
+        continue;
+      this.store.updateAction("system:registration", {
+        ...action,
+        spaceId,
+        checkId: links.length === 1 ? links[0]!.checkId : null,
+      });
+      const req = shell.pendingRequests.find((r) => r.requestId === action.sourceRef);
+      if (req && !req.userOnly && req.kind === "input")
+        this.wakeDispatcher.enqueueWake({
+          spaceId,
+          reason: "Worker needs input. Read Action [" + action.id + "]",
+        });
+    }
+    const last = this.store.threadSettlements(environmentId, threadId);
+    for (const event of last) this.processSettlement(spaceId, event, shell.title);
+  }
+
+  private processSettlement(spaceId: SpaceId, event: FleetEvent, title: string) {
+    if (!event.threadId || !this.store.isCurrentFleetEvent(event)) return;
+    const owner = this.store.getThreadAssignment(event.environmentId, event.threadId);
+    if (!owner || owner.spaceId !== spaceId) return;
+    const review = this.reviewLoop.isReviewChild(event.environmentId, event.threadId);
+    const cancelled = event.payload.status === "cancelled";
+    this.store.atomic(() => {
+      if (!review) this.wakeDispatcher.inbox.capture(spaceId, event, title);
+      if (event.payload.captureState !== "missing") {
+        if (review || (!cancelled && event.payload.status === "completed"))
+          this.workerJobs.enqueue("review", event, spaceId, owner.revision);
+        if (!cancelled && !review)
+          this.workerJobs.enqueue("verification", event, spaceId, owner.revision);
+      }
+      this.store.markFleetEventProcessed(event.id);
+    });
+    this.workerJobs.pump();
+  }
+
+  private stopped = false;
 
   private wireFleetListeners(): void {
     this.mirror.onEvent((event, thread) => {
@@ -489,64 +696,18 @@ export class OrchestrationEngine {
               }
             }
           }
-        } else if (
-          event.type === "needs_input" &&
-          event.payload.kind === "approval" &&
-          typeof event.payload.requestId === "string"
-        ) {
-          // Spec 5.3: Master orchestrators & widget builders NEVER get host tool approvals — auto-decline and log activity.
-          const requestId = event.payload.requestId;
-          const orchThreadId = event.threadId;
-          const rejectText = matchingWidget
-            ? "Host shell, file, and search tools are disabled on Echo widget builder threads. Use echo_read_widget, echo_upsert_widget, and echo_check_widget only."
-            : "Host shell, file, and search tools are disabled on Echo orchestrator threads. Use Echo MCP tools (echo_*) only. Call echo_build_widget to create or update custom widgets in their dedicated builder thread.";
-          this.store.commit(
-            "system:orchestrator_guard",
-            "orchestrator.approval_auto_declined",
-            "thread",
-            orchThreadId,
-            {
-              environmentId: event.environmentId,
-              requestId,
-              title: event.payload.title ?? null,
-              command: event.payload.command ?? null,
-            },
-            () => undefined,
-          );
-          void this.gateway
-            .executeEffect(
-              {
-                kind: "answer_request",
-                environmentId: event.environmentId,
-                threadId: orchThreadId,
-                requestId,
-                source: "t3_request",
-                decision: "reject",
-                text: rejectText,
-              },
-              `echo:orch-decline:${event.id}`,
-            )
-            .catch(() => {
-              // ignore transient decline delivery errors
-            });
+        } else if (event.type === "needs_input" || event.type === "workflow_needs_input") {
+          void this.rejectInternalRequest(event);
+          return;
         }
+        this.store.markFleetEventProcessed(event.id);
         return;
       }
 
-      // Wake any snoozed Actions associated with this thread as soon as new thread activity arrives
-      if (event.threadId !== null) {
-        const snoozedForThread = this.store
-          .listActions({ status: "snoozed" })
-          .filter((a) => a.environmentId === event.environmentId && a.threadId === event.threadId);
-        for (const snoozedAction of snoozedForThread) {
-          this.store.updateAction(
-            "system:fleet_mirror",
-            { ...snoozedAction, status: "open", snoozedUntil: null },
-            "action.woken",
-          );
-        }
+      if (!this.store.isCurrentFleetEvent(event)) {
+        this.store.markFleetEventProcessed(event.id);
+        return;
       }
-
       // 1. Deterministic Action creation / external resolution (never waits on LLM)
       const action = this.actionFactory.handleFleetEvent(event);
       if (action && action.status === "open") {
@@ -562,44 +723,6 @@ export class OrchestrationEngine {
       if (event.type === "run_settled" && event.threadId) {
         const status =
           (event.payload.status as "completed" | "failed" | "cancelled") ?? "completed";
-        // An explicitly launched reviewer (or one recovered after restart) has no
-        // live review loop to consume its report. Route it like any other worker.
-        const handledByReviewLoop =
-          status === "completed" && this.reviewLoop.ownsReview(event.environmentId, event.threadId);
-        void this.reviewLoop
-          .onThreadSettled({
-            environmentId: event.environmentId,
-            threadId: event.threadId,
-            threadTitle: thread.title,
-            projectId: thread.projectId,
-            status,
-          })
-          .catch((err) => {
-            if (handledByReviewLoop && spaceId) {
-              this.wakeDispatcher.enqueueWake({
-                spaceId,
-                events: [event],
-                reason:
-                  "Automatic review processing failed. Inspect the worker report and continue.",
-              });
-            }
-            this.store.commit(
-              "system:review_loop",
-              "review_loop.error",
-              "thread",
-              event.threadId ?? "unknown",
-              { error: err instanceof Error ? err.message : String(err) },
-              () => undefined,
-            );
-          });
-
-        // A settle must not run unrelated spaces' command verifiers.
-        void this.checkVerifier
-          .verifyChecksForThread(event.environmentId, event.threadId)
-          .catch(() => {
-            // per-check errors are already isolated inside CheckVerifier
-          });
-
         if (spaceId) {
           if (
             status === "completed" &&
@@ -615,18 +738,10 @@ export class OrchestrationEngine {
           const isManaged = managedThread?.managed === true && managedThread.spaceId === spaceId;
           const isLinkedToActiveGoal =
             this.store.listOwnedWorkLinks(event.environmentId, event.threadId, true).length > 0;
-          // Avoid waking the orchestrator or goal loop on cancelled runs, ReviewLoop-owned reviewer
-          // threads, or unmanaged solo developer threads unrelated to any active Goal (Issue #2).
-          const shouldWakeOrchestrator =
-            status !== "cancelled" && !handledByReviewLoop && (isManaged || isLinkedToActiveGoal);
-          if (shouldWakeOrchestrator) {
-            this.goalLoop.evaluateSpaceGoals(spaceId, `thread_settled:${event.threadId}`);
-            this.wakeDispatcher.enqueueWake({
-              spaceId,
-              reason: `Thread "${thread.title}" settled (${status})`,
-              events: [event],
-            });
-            this.metrics.wakesEnqueued += 1;
+          if (isManaged || isLinkedToActiveGoal) {
+            this.processSettlement(spaceId, event, thread.title);
+            if (status !== "cancelled") this.metrics.wakesEnqueued += 1;
+            return;
           }
         }
       } else if (
@@ -646,10 +761,12 @@ export class OrchestrationEngine {
           this.metrics.wakesEnqueued += 1;
         }
       }
+      this.store.markFleetEventProcessed(event.id);
     });
   }
 
   async start(): Promise<void> {
+    this.stopped = false;
     await migrateRootWorkspace(this.host, this.store);
     this.enrolment.ensureMasterEnvironment();
     this.widgetRunner.syncRepoToStore();
@@ -668,6 +785,10 @@ export class OrchestrationEngine {
       }
     }
     await this.executor.recoverInFlightEffects();
+    this.reviewLoop.expire();
+    this.mcpServer.operations.recover();
+    this.workerJobs.resume();
+    this.deliveries.reconcile(true);
     this.wakeSnoozedActions();
 
     if (!this.disableBackgroundTimers) {
@@ -679,6 +800,10 @@ export class OrchestrationEngine {
       this.widgetRunner.startRefreshScheduler();
       this.maintenanceTimer = setInterval(() => {
         this.wakeDispatcher.expireDeliveredWakes();
+        this.workerJobs.pump();
+        this.deliveries.reconcile();
+        this.reviewLoop.expire();
+        this.wakeDispatcher.inbox.recover();
         this.wakeSnoozedActions();
       }, 30_000);
       this.maintenanceTimer.unref?.();
@@ -697,12 +822,15 @@ export class OrchestrationEngine {
   }
 
   stop(): void {
+    this.stopped = true;
     this.enrolmentReplies.clear();
+    this.workerJobs.stop();
     this.mirror.stop();
     this.checkVerifier.stop();
     this.goalLoop.stop();
     this.widgetRunner.stopRefreshScheduler();
     this.wakeDispatcher.stop();
+    this.orchestratorThreads.close();
     if (this.maintenanceTimer) clearInterval(this.maintenanceTimer);
     if (this.backupTimer) clearInterval(this.backupTimer);
     this.database.close();
@@ -754,7 +882,14 @@ export class OrchestrationEngine {
           ? payload.mutationId
           : null;
       const key = mutationId ? this.store.mutationCacheKey(mutationId, method, actor) : null;
+      const requestDigest = key ? sha256Hex(canonicalJson(payload)) : null;
       if (mutationId && key) {
+        const previous = this.mutationDigests.get(key);
+        if (previous && previous !== requestDigest)
+          throw new EchoRpcError({
+            code: "conflict",
+            reason: "Mutation ID reused with a different request.",
+          });
         const cached = this.store.getCachedMutation<unknown>(mutationId, method, actor);
         if (cached !== null) {
           if (method === ECHO_RPC_METHODS.fleetEnrolDevice) {
@@ -765,6 +900,23 @@ export class OrchestrationEngine {
               reason:
                 "This enrolment already completed. Its pairing links are no longer available.",
             });
+          }
+          if (method === ECHO_RPC_METHODS.actionsResolve) {
+            const saved = cached as Action;
+            if (
+              saved.id !== payload.actionId ||
+              canonicalJson(saved.resolution) !==
+                canonicalJson({
+                  ...(payload.resolution as Record<string, unknown>),
+                  ...(typeof payload.saveRuleText === "string" && payload.saveRuleText.trim()
+                    ? { savedRule: payload.saveRuleText.trim() }
+                    : {}),
+                })
+            )
+              throw new EchoRpcError({
+                code: "conflict",
+                reason: "This mutation already recorded a different decision.",
+              });
           }
           return cached;
         }
@@ -788,12 +940,18 @@ export class OrchestrationEngine {
       if (actionId) this.pendingActionTransitions.add(actionId);
       try {
         const request = this.dispatchRpc(user, method, payload);
-        if (key) this.pendingMutations.set(key, request);
+        if (key) {
+          this.pendingMutations.set(key, request);
+          this.mutationDigests.set(key, requestDigest!);
+        }
         const result = await request;
         if (mutationId) this.store.saveCachedMutation(mutationId, method, actor, result);
         return result;
       } finally {
-        if (key) this.pendingMutations.delete(key);
+        if (key) {
+          this.pendingMutations.delete(key);
+          this.mutationDigests.delete(key);
+        }
         if (actionId) this.pendingActionTransitions.delete(actionId);
       }
     } catch (err) {
@@ -1122,6 +1280,56 @@ export class OrchestrationEngine {
     };
   }
 
+  private remoteWorkerControls(
+    user: EchoAuthenticatedUser,
+    spaceId: SpaceId,
+    shell: GatewayThreadShell | null,
+  ): Array<"guidance" | "archive" | "stop"> {
+    if (
+      !user.scopes.includes(AuthOrchestrationOperateScope) ||
+      !this.gateway.controlRemoteWorker ||
+      !shell?.latestRunId ||
+      shell.environmentId === this.host.masterEnvironmentId ||
+      shell.parentThreadId
+    )
+      return [];
+    const { environmentId, threadId } = shell;
+    const env = this.store.getEnvironment(environmentId);
+    const worker = this.store.getManagedThread(environmentId, threadId);
+    if (
+      !env ||
+      env.status !== "connected" ||
+      env.role !== "worker" ||
+      !env.scopes.includes(AuthOrchestrationOperateScope) ||
+      this.mirror.isArchived(environmentId, threadId) ||
+      !worker?.managed ||
+      worker.spaceId !== spaceId ||
+      this.store.resolveThreadSpace(environmentId, threadId) !== spaceId
+    )
+      return [];
+    const operations: Array<"guidance" | "archive" | "stop"> = [];
+    if (
+      worker.purpose !== "review" &&
+      shell.pendingRequestsComplete &&
+      !shell.pendingRequests.length
+    )
+      operations.push("guidance");
+    if (
+      shell.activeRunId === shell.latestRunId &&
+      (shell.status === "working" || shell.status === "waiting")
+    )
+      operations.push("stop");
+    if (
+      shell.status === "completed" &&
+      !shell.hasPendingWork &&
+      shell.pendingRequestsComplete &&
+      !shell.pendingRequests.length &&
+      !this.reviewLoop.ownsReview(environmentId, threadId)
+    )
+      operations.push("archive");
+    return operations;
+  }
+
   private async dispatchRpc(
     user: EchoAuthenticatedUser,
     method: EchoRpcMethod,
@@ -1195,6 +1403,18 @@ export class OrchestrationEngine {
         if (resolution.optionId !== undefined && !selectedOption) {
           throw new EchoRpcError({ code: "invalid_input", reason: "Unknown action option." });
         }
+        if (
+          isManualSetupAction(action) &&
+          (!selectedOption ||
+            saveRuleText ||
+            Object.keys(resolution).some((field) => field !== "optionId"))
+        ) {
+          throw new EchoRpcError({
+            code: "invalid_input",
+            reason:
+              "Complete private setup on the worker. Choose a listed option without including private information.",
+          });
+        }
         const assisted =
           action.effect?.kind === "launch_thread" && action.effect.supervisedAssistance;
         if (
@@ -1245,6 +1465,31 @@ export class OrchestrationEngine {
             reason: "Changing Space rules requires settings access.",
           });
         }
+        const failedRun =
+          action.source === "engine" &&
+          action.kind === "failed" &&
+          action.dedupeKey.startsWith("failed:");
+        if (failedRun && (selectedOption?.id === "retry" || selectedOption?.id === "investigate")) {
+          const worker =
+            action.environmentId && action.threadId
+              ? this.store.getManagedThread(action.environmentId, action.threadId)
+              : null;
+          const shell = worker && this.mirror.getThreadShell(worker.environmentId, worker.threadId);
+          if (
+            !worker?.managed ||
+            worker.spaceId !== action.spaceId ||
+            !shell ||
+            shell.status !== "failed" ||
+            shell.latestRunId !== action.sourceRef ||
+            this.store.resolveThreadSpace(worker.environmentId, worker.threadId) !== action.spaceId
+          ) {
+            throw new EchoRpcError({
+              code: "conflict",
+              reason:
+                "The worker changed since this failure. Check its current run before retrying.",
+            });
+          }
+        }
         const answers = resolution.answers;
         if (action.kind === "input" && action.steps.length && (!selectedOption || answers)) {
           // One string per visible question. Never fan a note out to a whole
@@ -1253,8 +1498,9 @@ export class OrchestrationEngine {
           if (
             !answers ||
             Object.keys(answers).length !== questions.length ||
-            questions.some((step) =>
-              !Object.hasOwn(answers, step.id) || !acceptsStepAnswer(step, answers[step.id]!),
+            questions.some(
+              (step) =>
+                !Object.hasOwn(answers, step.id) || !acceptsStepAnswer(step, answers[step.id]!),
             )
           ) {
             throw new EchoRpcError({
@@ -1321,162 +1567,286 @@ export class OrchestrationEngine {
           });
         }
 
-        // Execute primary effect FIRST and abort resolution if execution fails!
-        let waitForWorker = false;
-        if (effectToRun) {
-          const execRes = await this.executor.executeUserApprovedEffect({
-            actor,
-            action,
-            payload: effectToRun,
-            expectedDigest,
+        if (assisted && selectedOption?.id === "approve" && assistanceProposalExpired(action))
+          throw new EchoRpcError({
+            code: "conflict",
+            reason: "Assistance expired. Request a fresh supervised session.",
           });
-          if (execRes.effect.status === "failed") {
-            throw new EchoRpcError({
-              code: "unavailable",
-              reason: execRes.error ?? "Failed to execute approved effect on T3 server.",
-            });
-          }
-          // Publishing, merging and settlement do not start a new worker run.
-          waitForWorker =
-            effectToRun.kind === "launch_thread" ||
-            effectToRun.kind === "send_message" ||
-            effectToRun.kind === "answer_request";
-        }
-
-        if (action.proposal && selectedOption?.id === "approve")
-          applyProposal(this.store, actor, action);
-
-        if (action.proposal?.kind === "check" && selectedOption?.id === "decline") {
-          const check = this.requireCheck(action.proposal.checkId);
-          if (
-            check.status !== "proposed" ||
-            this.requireGoal(check.goalId).spaceId !== action.spaceId
-          ) {
-            throw new EchoRpcError({ code: "conflict", reason: "The check is no longer pending." });
-          }
-          this.store.updateCheck(actor, "user", check.id, { status: "removed" });
-        }
-        const pauseIdle =
-          action.source === "engine" &&
-          action.sourceRef &&
-          action.dedupeKey === `stalled_goal:${action.sourceRef}` &&
-          selectedOption?.id === "pause";
-        if (pauseIdle) {
-          const goal = this.store.getGoal(action.sourceRef as GoalId);
-          if (!goal || goal.spaceId !== action.spaceId || goal.status !== "active") {
-            throw new EchoRpcError({ code: "conflict", reason: "The Goal is no longer active." });
-          }
-          this.store.updateGoal(actor, goal.id, { status: "paused" });
-        }
-
-        // Special handling: verifier-ready human check Action
         if (
-          action.source === "engine" &&
-          action.checkId &&
-          action.dedupeKey === `verifier_ready:${action.checkId}` &&
-          action.sourceRef === `verifier:${action.checkId}` &&
-          resolution.optionId === "mark_met"
-        ) {
-          this.store.updateCheck(actor, "user", action.checkId, {
-            met: true,
-            heldOpen: false,
-            proofKind: "attestation",
-            proofText: resolution.note ?? "Confirmed after automated verifier check.",
-            proofBy: user.subject,
-            proofAt: nowIso(),
+          effectToRun &&
+          "projectId" in effectToRun &&
+          action.spaceId &&
+          !(
+            effectToRun.kind === "launch_thread" &&
+            effectToRun.purpose === "helper" &&
+            effectToRun.projectId === "echo_helper_" + action.spaceId
+          ) &&
+          !this.store.hasSpaceProject(
+            action.spaceId,
+            effectToRun.environmentId,
+            effectToRun.projectId,
+          )
+        )
+          throw new EchoRpcError({
+            code: "unavailable",
+            reason: "The target Project is no longer linked to this Space.",
           });
+        if (
+          action.dedupeKey.startsWith("report-question:") &&
+          !selectedOption &&
+          action.spaceId &&
+          action.sourceRef
+        ) {
+          const item = this.wakeDispatcher.inbox
+            .read(action.spaceId, action.sourceRef)
+            .items.find((i) => i.disposition?.reference === action.id);
+          if (
+            !item ||
+            (item.allowCustom === false &&
+              (!hasAnswers || action.steps.length === 0 || trimmedNote)) ||
+            action.kind !== "input"
+          )
+            throw new EchoRpcError({
+              code: "invalid_input",
+              reason: "Choose one of the listed options.",
+            });
         }
-
-        // Special handling: proposed goal Action from echo_propose_goal
-        const proposedGoalId = proposedGoalIdForAction(action);
-        if (proposedGoalId) {
-          const proposedGoal = this.store.getGoal(proposedGoalId);
-          if (proposedGoal?.status !== "paused" || proposedGoal.spaceId !== action.spaceId) {
+        // Validate consequential targets before recording consent. Recheck at dispatch.
+        if (effectToRun?.kind === "merge_pr") {
+          const pr = await this.gateway.readPullRequest(
+            effectToRun.environmentId,
+            effectToRun.projectId,
+            effectToRun.pullRequestNumber,
+          );
+          if (
+            !pr ||
+            pr.state !== "open" ||
+            pr.number !== effectToRun.pullRequestNumber ||
+            !pr.headSha ||
+            pr.headSha !== effectToRun.expectedHeadSha ||
+            pr.baseBranch !== effectToRun.targetBranch
+          )
             throw new EchoRpcError({
               code: "conflict",
-              reason: "This goal proposal is no longer pending.",
+              reason: "Refused merge_pr: the approved pull request target could not be verified.",
+            });
+        }
+        const { saved, pending, delivery, resume } = this.store.atomic(() => {
+          const current = this.requireAction(actionId);
+          if (
+            current.status !== action.status ||
+            current.payloadDigest !== action.payloadDigest ||
+            canonicalJson(current.options) !== canonicalJson(action.options)
+          )
+            throw new EchoRpcError({
+              code: "conflict",
+              reason: "The request changed. Refresh before answering.",
+            });
+          let waitForWorker =
+            effectToRun?.kind === "launch_thread" ||
+            effectToRun?.kind === "send_message" ||
+            effectToRun?.kind === "answer_request";
+          if (action.proposal && selectedOption?.id === "approve")
+            applyProposal(this.store, actor, action);
+
+          if (action.proposal?.kind === "check" && selectedOption?.id === "decline") {
+            const check = this.requireCheck(action.proposal.checkId);
+            if (
+              check.status !== "proposed" ||
+              this.requireGoal(check.goalId).spaceId !== action.spaceId
+            ) {
+              throw new EchoRpcError({
+                code: "conflict",
+                reason: "The check is no longer pending.",
+              });
+            }
+            this.store.updateCheck(actor, "user", check.id, { status: "removed" });
+          }
+          const pauseIdle =
+            action.source === "engine" &&
+            action.sourceRef &&
+            action.dedupeKey === `stalled_goal:${action.sourceRef}` &&
+            selectedOption?.id === "pause";
+          if (pauseIdle) {
+            const goal = this.store.getGoal(action.sourceRef as GoalId);
+            if (!goal || goal.spaceId !== action.spaceId || goal.status !== "active") {
+              throw new EchoRpcError({ code: "conflict", reason: "The Goal is no longer active." });
+            }
+            this.store.updateGoal(actor, goal.id, { status: "paused" });
+          }
+
+          // Special handling: verifier-ready human check Action
+          if (
+            action.source === "engine" &&
+            action.checkId &&
+            action.dedupeKey === `verifier_ready:${action.checkId}` &&
+            action.sourceRef === `verifier:${action.checkId}` &&
+            resolution.optionId === "mark_met"
+          ) {
+            this.store.updateCheck(actor, "user", action.checkId, {
+              met: true,
+              heldOpen: false,
+              proofKind: "attestation",
+              proofText: resolution.note ?? "Confirmed after automated verifier check.",
+              proofBy: user.subject,
+              proofAt: nowIso(),
             });
           }
-          if (resolution.optionId === "accept_goal") {
-            this.store.updateGoal(actor, proposedGoalId, { status: "active" });
-            for (const c of this.store.listChecksForGoal(proposedGoalId)) {
-              if (c.status === "proposed") {
-                this.store.updateCheck(actor, "user", c.id, { status: "active" });
-              }
-            }
-          } else if (resolution.optionId === "dismiss_goal") {
-            this.store.deleteGoal(actor, proposedGoalId);
-          }
-        }
 
-        // Manual inspection ends the handoff. Accepting a review informs the
-        // Orchestrator only. Messaging the worker would start another review.
-        const manualInspection =
-          action.source === "engine" && action.kind === "failed" && selectedOption?.id === "dismiss";
-        const reviewAccepted =
-          action.source === "engine" &&
-          action.kind === "review" &&
-          selectedOption?.id === "approve_review";
-        const shouldContinue =
-          (action.source === "orchestrator" || action.source === "engine") &&
-          !action.steps.some((step) => step.kind === "secret") &&
-          !manualInspection &&
-          !pauseIdle &&
-          !action.dedupeKey.startsWith("budget_daily:");
-        if (
-          shouldContinue &&
-          !reviewAccepted &&
-          !action.effect &&
-          !action.proposal &&
-          !proposedGoalId
-        ) {
-          const forwardedMessage = formatResolutionForForwarding(action, resolution);
-          if (forwardedMessage) {
-            if (!waitForWorker && action.environmentId && action.threadId) {
-              const managed = this.store.getManagedThread(action.environmentId, action.threadId);
-              if (managed && managed.managed) {
-                const fwdRes = await this.executor.executeUserApprovedEffect({
-                  actor,
-                  action,
-                  payload: {
-                    kind: "send_message",
-                    environmentId: action.environmentId,
-                    threadId: action.threadId,
-                    message: forwardedMessage,
-                  },
-                  expectedDigest: null,
+          // Special handling: proposed goal Action from echo_propose_goal
+          const proposedGoalId = proposedGoalIdForAction(action);
+          if (proposedGoalId) {
+            const proposedGoal = this.store.getGoal(proposedGoalId);
+            if (proposedGoal?.status !== "paused" || proposedGoal.spaceId !== action.spaceId) {
+              throw new EchoRpcError({
+                code: "conflict",
+                reason: "This goal proposal is no longer pending.",
+              });
+            }
+            if (resolution.optionId === "accept_goal") {
+              const receipt = this.database.db
+                .prepare("SELECT checks_json FROM goal_consent WHERE goal_id=?")
+                .get(proposedGoalId);
+              const checks = this.store.listChecksForGoal(proposedGoalId);
+              // Old proposals only carried a visible list. Match that text exactly or
+              // require a new proposal. Never approve a later check by association.
+              const legacy = checks.length
+                ? "Proposed goal with " +
+                  checks.length +
+                  " check(s):\n" +
+                  checks.map((c) => "- " + c.text).join("\n")
+                : 'Proposed goal "' +
+                  proposedGoal.title +
+                  '" awaits your approval before becoming active.';
+              const approved = receipt
+                ? new Map<string, string>(JSON.parse(String(receipt.checks_json)))
+                : new Map(checks.map((c) => [c.id, sha256Hex(canonicalJson(c))]));
+              const selected = checks.filter((c) => approved.has(c.id));
+              if (
+                (!receipt && legacy !== action.summary) ||
+                selected.length !== approved.size ||
+                selected.some(
+                  (c) =>
+                    c.status !== "proposed" || approved.get(c.id) !== sha256Hex(canonicalJson(c)),
+                )
+              )
+                throw new EchoRpcError({
+                  code: "conflict",
+                  reason: "The proposed checks changed. Request a fresh review.",
                 });
-                if (fwdRes.effect.status === "failed") {
-                  throw new EchoRpcError({
-                    code: "unavailable",
-                    reason: fwdRes.error ?? "Failed to forward response to managed thread.",
-                  });
+              this.store.atomic(() => {
+                this.store.updateGoal(actor, proposedGoalId, { status: "active" });
+                for (const c of selected)
+                  this.store.updateCheck(actor, "user", c.id, { status: "active" });
+              });
+            } else if (resolution.optionId === "dismiss_goal") {
+              this.store.deleteGoal(actor, proposedGoalId);
+            }
+          }
+
+          // Manual inspection ends the handoff. Accepting a review informs the
+          // Orchestrator only. Messaging the worker would start another review.
+          const manualInspection =
+            action.source === "engine" &&
+            action.kind === "failed" &&
+            selectedOption?.id === "dismiss";
+          const reviewAccepted =
+            action.source === "engine" &&
+            action.kind === "review" &&
+            selectedOption?.id === "approve_review";
+          const shouldContinue =
+            (action.source === "orchestrator" || action.source === "engine") &&
+            !action.steps.some((step) => step.kind === "secret") &&
+            !manualInspection &&
+            selectedOption?.id !== "dismiss" &&
+            !(
+              action.effect && ["dismiss", "decline", "reject"].includes(selectedOption?.id ?? "")
+            ) &&
+            !pauseIdle &&
+            !action.dedupeKey.startsWith("budget_daily:");
+          if (
+            shouldContinue &&
+            !reviewAccepted &&
+            !(failedRun && selectedOption?.id === "investigate") &&
+            !action.effect &&
+            !action.proposal &&
+            !proposedGoalId &&
+            !action.dedupeKey.startsWith("delivery:") &&
+            !action.dedupeKey.startsWith("worker-recovery:") &&
+            !action.dedupeKey.startsWith("route-recovery:")
+          ) {
+            const forwardedMessage = formatResolutionForForwarding(action, resolution);
+            if (forwardedMessage) {
+              if (!waitForWorker && action.environmentId && action.threadId) {
+                const managed = this.store.getManagedThread(action.environmentId, action.threadId);
+                if (managed && managed.managed) {
+                  effectToRun = prepareWorkerEffect(
+                    {
+                      kind: "send_message",
+                      environmentId: action.environmentId,
+                      threadId: action.threadId,
+                      message: forwardedMessage,
+                    },
+                    managed.purpose,
+                  );
+                  waitForWorker = true;
                 }
-                waitForWorker = true;
               }
             }
           }
-        }
 
-        if (saveRuleText && action.spaceId) {
-          this.store.addLearnedRule(actor, action.spaceId, saveRuleText, action.id);
-        }
+          if (saveRuleText && action.spaceId) {
+            this.store.addLearnedRule(actor, action.spaceId, saveRuleText, action.id);
+          }
 
-        const latestAction = this.store.getAction(actionId) ?? action;
-        const resolved: Action = {
-          ...latestAction,
-          status: "resolved",
-          snoozedUntil: null,
-          resolvedBy: "user",
-          resolution: {
-            ...resolution,
-            ...(saveRuleText ? { savedRule: saveRuleText } : {}),
-          },
-          resolvedAt: nowIso(),
-        };
-        const saved = this.store.updateAction(actor, resolved, "action.resolved");
-        if (action.spaceId && shouldContinue && !waitForWorker) {
-          if (assisted && resolution.optionId === "manual") {
+          const latestAction = this.store.getAction(actionId) ?? action;
+          const resolved: Action = {
+            ...latestAction,
+            status: "resolved",
+            snoozedUntil: null,
+            resolvedBy: "user",
+            resolution: {
+              ...resolution,
+              ...(saveRuleText ? { savedRule: saveRuleText } : {}),
+            },
+            resolvedAt: nowIso(),
+          };
+          let continuation: { spaceId: SpaceId; reason: string; receipt: string } | null = null;
+          const updated = this.store.updateAction(actor, resolved, "action.resolved");
+          const delivery = effectToRun
+            ? this.deliveries.reserve(actor, updated, effectToRun, expectedDigest)
+            : null;
+          if (action.dedupeKey.startsWith("route-recovery:") && action.sourceRef) {
+            if (selectedOption?.id === "retry")
+              this.wakeDispatcher.inbox.resumeRoute(action.sourceRef);
+            else if (selectedOption?.id === "dismiss")
+              this.wakeDispatcher.inbox.acknowledge(
+                action.sourceRef,
+                "User elected to stop coordination here.",
+              );
+            else
+              throw new EchoRpcError({
+                code: "invalid_input",
+                reason: "Choose how to handle the response.",
+              });
+          } else if (action.dedupeKey.startsWith("worker-recovery:") && shouldContinue) {
+            this.wakeDispatcher.inbox.resume(action);
+          } else if (
+            action.spaceId &&
+            shouldContinue &&
+            !waitForWorker &&
+            !(assisted && resolution.optionId === "manual")
+          ) {
+            const reason = action.dedupeKey.startsWith("delivery:")
+              ? `Check the delivery status for Action [${action.sourceRef}]. Inspect the current worker and receipt without resending the operation. Report the observed outcome or a specific blocker. No new execution is authorized.`
+              : `Action [${action.id}] resolved by user. Read echo_read_action for the decision and continue accordingly. Choice: ${selectedOption?.id ?? "written answer"}.`;
+            continuation = {
+              spaceId: action.spaceId,
+              reason,
+              receipt: this.store.queueWake(action.spaceId, reason, []),
+            };
+          }
+          if (assisted && resolution.optionId === "manual" && action.spaceId) {
             this.store.upsertAction(actor, {
               spaceId: action.spaceId,
               checkId: action.checkId,
@@ -1504,13 +1874,25 @@ export class OrchestrationEngine {
               undo: null,
               resolvedAt: null,
             });
-          } else {
-            this.wakeDispatcher.enqueueWake({
-              spaceId: action.spaceId,
-              reason: `Action [${action.id}] resolved by user. Read echo_read_action for the decision and continue accordingly. Choice: ${selectedOption?.id ?? "written answer"}.`,
-            });
-            this.metrics.wakesEnqueued += 1;
           }
+          const receipt = delivery ? { ...updated, deliveryId: delivery } : updated;
+          if (typeof payload.mutationId === "string" && payload.mutationId)
+            this.store.saveCachedMutation(payload.mutationId, method, actor, receipt);
+          return {
+            saved: receipt,
+            delivery,
+            pending: continuation,
+            resume:
+              (action.dedupeKey.startsWith("worker-recovery:") ||
+                action.dedupeKey.startsWith("route-recovery:")) &&
+              shouldContinue,
+          };
+        });
+        if (delivery) void this.deliveries.dispatch(delivery);
+        if (resume) this.wakeDispatcher.inbox.recover();
+        if (pending) {
+          this.wakeDispatcher.enqueueWake(pending);
+          this.metrics.wakesEnqueued++;
         }
         return saved;
       }
@@ -1600,6 +1982,17 @@ export class OrchestrationEngine {
             reason: "Request a fresh proposal to review the current scope.",
           });
         }
+        const sent = this.database.db
+          .prepare(
+            "SELECT state FROM action_delivery WHERE action_id=? ORDER BY rowid DESC LIMIT 1",
+          )
+          .get(action.id);
+        if (sent && sent.state !== "retired")
+          throw new EchoRpcError({
+            code: "conflict",
+            reason:
+              "An answer has been saved for delivery. Check its outcome before requesting a new decision.",
+          });
         const goalId = proposedGoalIdForAction(action);
         if (
           goalId &&
@@ -1658,44 +2051,63 @@ export class OrchestrationEngine {
         );
       }
 
+      case ECHO_RPC_METHODS.actionsAttachSideChat:
       case ECHO_RPC_METHODS.actionsAskFirst: {
         const action = this.requireAction(requireRpcString(payload, "actionId") as ActionId);
-        const question = requireRpcString(payload, "question");
-        let answer: string;
-        let replyThreadId: ThreadId | null = null;
-        if (action.environmentId && action.threadId) {
-          const reply = await this.gateway.askSideChat({
-            environmentId: action.environmentId,
-            threadId: action.threadId,
-            question,
+        if (isManualSetupAction(action) || action.steps.some((step) => step.kind === "secret")) {
+          throw new EchoRpcError({
+            code: "invalid_input",
+            reason: "Handle private setup directly on the worker.",
           });
-          answer = reply.answer;
-          replyThreadId = reply.sideChatThreadId;
-        } else {
-          const parts: Array<string> = [];
-          if (action.summary.trim().length > 0) {
-            parts.push(action.summary.trim());
+        }
+        if (!this.host.clarify) {
+          throw new EchoRpcError({
+            code: "conflict",
+            reason: "This Master cannot open a read-only clarification.",
+          });
+        }
+        const question =
+          method === ECHO_RPC_METHODS.actionsAskFirst
+            ? requireRpcString(payload, "question")
+            : undefined;
+        const parent = await this.ensureOrchestratorThreadInternal(actor, action.spaceId);
+        const context = [
+          action.ask,
+          action.summary,
+          action.recommendation?.rationale,
+          ...action.options.map((option) =>
+            [option.label, option.hint].filter(Boolean).join(" · "),
+          ),
+          `Action ID for echo_read_action: ${action.id}`,
+        ]
+          .filter(Boolean)
+          .join("\n");
+        const { threadId: replyThreadId, answer } = await this.host.clarify({
+          parentThreadId: parent.threadId,
+          actionId: action.id,
+          context,
+          ...(question === undefined ? {} : { question }),
+        });
+        if (question === undefined) {
+          if (
+            payload.sideChatThreadId !== undefined &&
+            payload.sideChatThreadId !== replyThreadId
+          ) {
+            throw new EchoRpcError({
+              code: "invalid_input",
+              reason: "This conversation does not belong to this Action.",
+            });
           }
-          if (action.recommendation?.rationale) {
-            const recOpt = action.recommendation.optionId
-              ? action.options.find((opt) => opt.id === action.recommendation?.optionId)
-              : null;
-            parts.push(
-              recOpt
-                ? `**Recommended (${recOpt.label}):** ${action.recommendation.rationale}`
-                : `**Recommendation:** ${action.recommendation.rationale}`,
-            );
-          }
-          if (action.options.length > 0) {
-            const optionLines = action.options
-              .map((opt) => (opt.hint ? `- **${opt.label}**: ${opt.hint}` : `- **${opt.label}**`))
-              .join("\n");
-            parts.push(`**Options:**\n${optionLines}`);
-          }
-          parts.push(
-            "_No live worker thread is attached to this Action, so this summary is drawn from the Action context above._",
+          const updated = this.store.updateAction(
+            actor,
+            { ...this.requireAction(action.id), sideChatThreadId: replyThreadId },
+            "action.side_chat_linked",
           );
-          answer = parts.join("\n\n");
+          return {
+            ...updated,
+            parentThreadId: parent.threadId,
+            sideChatEnvironmentId: parent.environmentId,
+          };
         }
         const exchange = {
           id: newId("ask"),
@@ -1720,16 +2132,6 @@ export class OrchestrationEngine {
           answer,
           sideChatThreadId,
         };
-      }
-
-      case ECHO_RPC_METHODS.actionsAttachSideChat: {
-        const action = this.requireAction(requireRpcString(payload, "actionId") as ActionId);
-        const sideChatThreadId = requireRpcString(payload, "sideChatThreadId") as ThreadId;
-        const updatedAction: Action = {
-          ...action,
-          sideChatThreadId,
-        };
-        return this.store.updateAction(actor, updatedAction, "action.side_chat_linked");
       }
 
       // ── Goals, Checks & Links ───────────────────────────────────────────────
@@ -2118,6 +2520,7 @@ export class OrchestrationEngine {
         const projectId = requireRpcString(payload, "projectId") as ProjectId;
         if (
           projectId.startsWith("echo_internal_") ||
+          projectId.startsWith("echo_helper_") ||
           (environmentId === this.host.masterEnvironmentId &&
             (await this.host.isInternalProject?.(projectId)))
         ) {
@@ -2165,7 +2568,10 @@ export class OrchestrationEngine {
             reason: "Specify a draft bind or a move with the current assignment revision.",
           });
         }
-        const { thread, busy } = await this.requireNativeWorker(environmentId, threadId);
+        const { thread, busy, latestRunId } = await this.requireNativeWorker(
+          environmentId,
+          threadId,
+        );
         if (thread.projectId !== projectId) {
           throw new EchoRpcError({
             code: "conflict",
@@ -2191,6 +2597,7 @@ export class OrchestrationEngine {
           threadId,
           spaceId,
           mode,
+          boundaryRunId: latestRunId,
           ...(typeof expectedRevision === "number" ? { expectedRevision } : {}),
         });
       }
@@ -2200,10 +2607,12 @@ export class OrchestrationEngine {
         const threadId = requireRpcString(payload, "threadId") as ThreadId;
         const spaceId = requireScope(payload);
         const managed = requireRpcBoolean(payload, "managed");
+        let adoptionRunId: GatewayThreadShell["latestRunId"] | undefined;
         if (managed) {
-          const { thread } = await this.requireNativeWorker(environmentId, threadId);
+          const { thread, latestRunId } = await this.requireNativeWorker(environmentId, threadId);
           this.requireEligibleDestination(spaceId, environmentId, thread.projectId);
           this.store.discoverThreads(environmentId, [thread]);
+          adoptionRunId = latestRunId;
         }
         const assignment = this.store.getThreadAssignment(environmentId, threadId);
         if (!assignment || assignment.spaceId !== spaceId) {
@@ -2213,16 +2622,20 @@ export class OrchestrationEngine {
           });
         }
         const existing = this.store.getManagedThread(environmentId, threadId);
-        return this.store.upsertManagedThread(actor, {
-          environmentId,
-          threadId,
-          spaceId,
-          launchedByEcho: existing?.spaceId === spaceId && existing.launchedByEcho,
-          managed,
-          purpose: existing?.purpose ?? "work",
-          autoFollowUps: existing?.autoFollowUps ?? 0,
-          reviewRound: existing?.reviewRound ?? 0,
-        });
+        return this.store.upsertManagedThread(
+          actor,
+          {
+            environmentId,
+            threadId,
+            spaceId,
+            launchedByEcho: existing?.spaceId === spaceId && existing.launchedByEcho,
+            managed,
+            purpose: existing?.purpose ?? "work",
+            autoFollowUps: existing?.autoFollowUps ?? 0,
+            reviewRound: existing?.reviewRound ?? 0,
+          },
+          existing?.managed ? undefined : adoptionRunId,
+        );
       }
 
       case ECHO_RPC_METHODS.policyUpdate: {
@@ -2236,6 +2649,15 @@ export class OrchestrationEngine {
             code: "invalid_input",
             reason: `Invalid policy patch: ${err instanceof Error ? err.message : String(err)}`,
           });
+        }
+        if (patch.orchestratorProfile) {
+          patch = {
+            ...patch,
+            orchestratorProfile: await this.applyOrchestratorProfile(
+              spaceId,
+              patch.orchestratorProfile,
+            ),
+          };
         }
         return this.store.updatePolicy(actor, spaceId, patch);
       }
@@ -2262,6 +2684,146 @@ export class OrchestrationEngine {
             requireRpcString(payload, "ruleId") as LearnedRuleId,
           ),
         };
+
+      case ECHO_RPC_METHODS.workerControl: {
+        const spaceId = requireRpcString(payload, "spaceId") as SpaceId;
+        const environmentId = requireRpcString(payload, "environmentId") as EnvironmentId;
+        const threadId = requireRpcString(payload, "threadId") as ThreadId;
+        const runId = requireRpcString(payload, "runId");
+        const operation = requireRpcString(payload, "operation");
+        const mutationId = requireRpcString(payload, "mutationId");
+        if (operation !== "guidance" && operation !== "stop" && operation !== "archive") {
+          throw new EchoRpcError({ code: "invalid_input", reason: "Unknown worker operation." });
+        }
+        const message = operation === "guidance" ? requireRpcString(payload, "message") : undefined;
+        if (message && message.length > 16_000) {
+          throw new EchoRpcError({
+            code: "invalid_input",
+            reason: "Keep guidance under 16,000 characters.",
+          });
+        }
+        this.requireActiveSpace(spaceId);
+        const stale = () =>
+          new EchoRpcError({
+            code: "conflict",
+            reason: "Worker changed or is no longer available. Refresh and retry.",
+          });
+        const prior = this.mirror.getThreadShell(environmentId, threadId);
+        const revision = this.store.getThreadAssignment(environmentId, threadId)?.revision;
+        if (
+          !this.gateway.controlRemoteWorker ||
+          prior?.latestRunId !== runId ||
+          !this.remoteWorkerControls(user, spaceId, prior).includes(operation)
+        )
+          throw stale();
+        // Check the exact native execution again after the network round trip.
+        // An old UI tab must never stop its successor or act across a transfer.
+        const current = await this.gateway.pollShellDelta(environmentId, 0, undefined, threadId);
+        const shell = current.threads.find(
+          (t) => t.environmentId === environmentId && t.threadId === threadId,
+        );
+        this.requireActiveSpace(spaceId);
+        if (
+          !shell ||
+          shell.latestRunId !== runId ||
+          shell.projectId !== prior.projectId ||
+          this.store.getThreadAssignment(environmentId, threadId)?.revision !== revision ||
+          !this.remoteWorkerControls(user, spaceId, shell).includes(operation)
+        )
+          throw stale();
+        const commandId =
+          "cmd_echo_worker_" +
+          sha256Hex(
+            JSON.stringify([actor, mutationId, spaceId, environmentId, threadId, runId, operation]),
+          );
+        await this.gateway.controlRemoteWorker(shell, operation, commandId, message);
+        // A rejected or stale command is not evidence that a worker was stopped.
+        if (
+          operation === "stop" &&
+          this.store.getThreadAssignment(environmentId, threadId)?.revision === revision
+        )
+          this.store.recordWorkerStop(environmentId, threadId, runId as RunId, actor);
+        void this.mirror.pollEnvironment(environmentId);
+        return { accepted: true };
+      }
+
+      case ECHO_RPC_METHODS.orchestratorWork: {
+        const spaceId = requireScope(payload);
+        if (spaceId) this.requireActiveSpace(spaceId);
+        const snapshot = this.store.getSnapshot();
+        const policy = spaceId && this.store.getPolicy(spaceId);
+        const active = new Set(
+          snapshot.spaces
+            .filter((s) => s.status === "active" && (!spaceId || s.id === spaceId))
+            .map((s) => s.id),
+        );
+        const inbox = this.wakeDispatcher.inbox;
+        const results = inbox.activity(
+          spaceId,
+          typeof payload.resultId === "string" ? payload.resultId : undefined,
+        );
+        const workers = snapshot.managedThreads.flatMap((t) => {
+          if (
+            !t.managed ||
+            !t.spaceId ||
+            !active.has(t.spaceId) ||
+            this.store.resolveThreadSpace(t.environmentId, t.threadId) !== t.spaceId
+          )
+            return [];
+          if (this.mirror.isArchived(t.environmentId, t.threadId)) return [];
+          const shell = this.mirror.getThreadShell(t.environmentId, t.threadId);
+          const latest = results.find(
+            (r) => r.environmentId === t.environmentId && r.threadId === t.threadId,
+          );
+          return [
+            {
+              environmentId: t.environmentId,
+              threadId: t.threadId,
+              spaceId: t.spaceId,
+              remoteControls: this.remoteWorkerControls(user, t.spaceId, shell),
+              managed: t.managed,
+              launchedByEcho: t.launchedByEcho,
+              title: shell?.title || latest?.title || "Worker",
+              projectId: shell?.projectId ?? null,
+              assignmentRevision: this.store.getThreadAssignment(t.environmentId, t.threadId)
+                ?.revision,
+              ...this.store.workerCapture.diagnostics(
+                t.environmentId,
+                t.threadId,
+                t.spaceId,
+                shell?.projectId,
+              ),
+              status:
+                this.store.getEnvironment(t.environmentId)?.status === "connected"
+                  ? (shell?.status ?? "offline")
+                  : "offline",
+              latestRunId: shell?.latestRunId ?? latest?.runId ?? null,
+              startedAt: shell?.startedAt ?? null,
+              updatedAt: shell?.updatedAt ?? latest?.completedAt ?? "",
+              runningSubagentCount: shell?.runningSubagentCount ?? 0,
+              hasPendingWork: !!shell?.hasPendingWork,
+              settled: !!shell?.settled,
+            },
+          ];
+        });
+        const pendingOperations = Number(
+          this.database.db
+            .prepare(
+              "SELECT COUNT(*) AS n FROM worker_operation WHERE finished_at IS NULL AND (? IS NULL OR space_id=?)",
+            )
+            .get(spaceId, spaceId)?.n,
+        );
+        return {
+          workers,
+          results,
+          budget: spaceId && policy ? this.budgets.getRemainingBudgets(spaceId, policy) : null,
+          pendingOperations,
+          pendingReports: inbox.pendingCount(spaceId),
+          pendingReviews: workers.filter((w) =>
+            this.reviewLoop.ownsReview(w.environmentId, w.threadId),
+          ).length,
+        };
+      }
 
       case ECHO_RPC_METHODS.orchestratorHistory: {
         const spaceId = requireScope(payload);
@@ -2346,35 +2908,10 @@ export class OrchestrationEngine {
             reason: `Invalid orchestrator profile: ${err instanceof Error ? err.message : String(err)}`,
           });
         }
-        const trimmedEffort = decoded.effort?.trim();
-        const normalizedProfile: OrchestratorProfile = {
-          provider: decoded.provider.trim(),
-          model: decoded.model.trim(),
-          ...(trimmedEffort ? { effort: trimmedEffort } : {}),
-        };
-
-        let existingThreadId: ThreadId | null = null;
-        if (spaceId === null) {
-          this.store.setRootOrchestratorProfile(actor, normalizedProfile);
-          existingThreadId = this.orchestratorThreads.getRootThreadId();
-        } else {
-          const space = this.requireSpace(spaceId);
-          this.store.updatePolicy(actor, spaceId, {
-            orchestratorProfile: normalizedProfile,
-          });
-          existingThreadId = space.orchestratorThreadId;
-        }
-
-        if (existingThreadId && this.host.setMasterOrchestratorModelSelection) {
-          await this.host.setMasterOrchestratorModelSelection({
-            threadId: existingThreadId,
-            provider: normalizedProfile.provider,
-            model: normalizedProfile.model,
-            ...(normalizedProfile.effort === undefined ? {} : { effort: normalizedProfile.effort }),
-          });
-        }
-
-        return normalizedProfile;
+        const profile = await this.applyOrchestratorProfile(spaceId, decoded);
+        if (spaceId) this.store.updatePolicy(actor, spaceId, { orchestratorProfile: profile });
+        else this.store.setRootOrchestratorProfile(actor, profile);
+        return profile;
       }
 
       // ── Boards & Widgets ────────────────────────────────────────────────────
@@ -2681,7 +3218,8 @@ export class OrchestrationEngine {
         ) {
           throw new EchoRpcError({
             code: "conflict",
-            reason: "The widget changed. Review the current code and capabilities before approving.",
+            reason:
+              "The widget changed. Review the current code and capabilities before approving.",
           });
         }
         const request = { actor, widgetId, sessionId: user.sessionId };
@@ -2888,6 +3426,7 @@ export class OrchestrationEngine {
     if (!thread || thread.projectId === undefined) throw unavailable();
     if (
       thread.projectId?.startsWith("echo_internal_") ||
+      thread.projectId?.startsWith("echo_helper_") ||
       (environmentId === this.host.masterEnvironmentId &&
         (this.orchestratorThreads.listOrchestratorThreadIds().has(threadId) ||
           (thread.projectId && (await this.host.isInternalProject?.(thread.projectId)))))
@@ -2909,6 +3448,7 @@ export class OrchestrationEngine {
     }
     return {
       thread,
+      latestRunId: active?.latestRunId ?? null,
       busy: Boolean(
         active &&
         (active.status === "working" ||

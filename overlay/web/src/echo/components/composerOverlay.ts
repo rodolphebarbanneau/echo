@@ -24,22 +24,30 @@ export function attachComposerOverlay(dock: HTMLElement | null) {
   // Follow the latest evidence like a thread, without moving a reader who
   // scrolled up, a Board restored from history, or a wizard on its first step.
   const follow = dock.hasAttribute("data-follow-replies") ? readingPane(scope) : null;
+  const controls = dock.querySelector<HTMLElement>("[data-action-controls]");
   let atEnd = true;
   const rememberPosition = () => {
     if (follow) atEnd = follow.scrollHeight - follow.clientHeight - follow.scrollTop <= 2;
   };
   let inset = 0;
+  let controlsInset = 0;
   const measure = () => {
     const height = Math.ceil(dock.getBoundingClientRect().height);
+    const controlsHeight = controls ? Math.ceil(controls.getBoundingClientRect().height) : 0;
     if (height !== inset) {
       inset = height;
       scope.style.setProperty("--echo-composer-inset", height + "px");
+    }
+    if (controlsHeight !== controlsInset) {
+      controlsInset = controlsHeight;
+      scope.style.setProperty("--echo-action-controls-height", controlsHeight + "px");
     }
     if (follow && atEnd) follow.scrollTop = follow.scrollHeight;
   };
   measure();
   const observer = new ResizeObserver(measure);
   observer.observe(dock, { box: "border-box" });
+  if (controls) observer.observe(controls, { box: "border-box" });
   if (follow) {
     follow.addEventListener("scroll", rememberPosition, { passive: true });
     observer.observe(follow);
@@ -93,5 +101,6 @@ export function attachComposerOverlay(dock: HTMLElement | null) {
     dock.removeEventListener("focusout", paging.releaseActiveKey);
     paging.dispose();
     scope.style.removeProperty("--echo-composer-inset");
+    if (controls) scope.style.removeProperty("--echo-action-controls-height");
   };
 }

@@ -29,41 +29,238 @@ diff --git a/apps/web/src/components/settings/AppearanceSettingsPanel.tsx b/apps
 diff --git a/apps/web/src/components/settings/SettingsPanels.tsx b/apps/web/src/components/settings/SettingsPanels.tsx
 --- a/apps/web/src/components/settings/SettingsPanels.tsx
 +++ b/apps/web/src/components/settings/SettingsPanels.tsx
-@@ -588,6 +588,7 @@ export function useSettingsRestore(onRestored?: () => void) {
+@@ -588,6 +588,8 @@ export function useSettingsRestore(onRestored?: () => void) {
        ? [gt`Composer context`]
        : []),
      ...getChangedTypographySettingLabels(settings, messages),
 +    ...(Object.keys(settings.spaceSidebar).length > 0 ? [gt`Sidebar layout`] : []),
++    ...(Object.keys(settings.orchestratorDetails).length > 0 ? [gt`Orchestrator details`] : []),
      ...(!isDefaultSidebarRowLayout(resolveSidebarRowLayout(settings.sidebarRowLayout))
        ? [gt`Sidebar thread rows`]
        : []),
-@@ -786,6 +787,7 @@ export function useSettingsRestore(onRestored?: () => void) {
+@@ -786,6 +788,8 @@ export function useSettingsRestore(onRestored?: () => void) {
        confirmQuit: DEFAULT_UNIFIED_SETTINGS.confirmQuit,
        textGenerationModelSelection: DEFAULT_UNIFIED_SETTINGS.textGenerationModelSelection,
        threadTitleInstructions: DEFAULT_UNIFIED_SETTINGS.threadTitleInstructions,
 +      spaceSidebar: DEFAULT_UNIFIED_SETTINGS.spaceSidebar,
++      orchestratorDetails: DEFAULT_UNIFIED_SETTINGS.orchestratorDetails,
        sidebarRowLayout: DEFAULT_UNIFIED_SETTINGS.sidebarRowLayout,
        ...RESET_THREAD_DETAILS_ITEMS,
        fontFamilySans: DEFAULT_UNIFIED_SETTINGS.fontFamilySans,
 diff --git a/apps/web/src/components/settings/SidebarRowLayoutRow.tsx b/apps/web/src/components/settings/SidebarRowLayoutRow.tsx
 --- a/apps/web/src/components/settings/SidebarRowLayoutRow.tsx
 +++ b/apps/web/src/components/settings/SidebarRowLayoutRow.tsx
-@@ -8,6 +8,7 @@
+@@ -8,6 +8,8 @@
    useSensors,
  } from "@dnd-kit/core";
  import { T, useGT, useMessages } from "gt-react";
++import { cardFieldIcons, useSidebarCardEditor } from "../../echo/sidebar/cardEditor";
 +import { threadFieldIcons } from "../../echo/sidebar/ThreadFields";
  import {
    BotIcon,
    ChevronDownIcon,
-@@ -845,6 +846,7 @@
+@@ -107,33 +109,43 @@
+ import { SettingResetButton, SettingsRow } from "./settingsLayout";
+ import { useSearchableSetting } from "./settingsSearch";
+
+-function saveLayout(layout: SidebarRowLayout) {
+-  updateClientSettings({ sidebarRowLayout: storedSidebarRowLayout(layout) });
++function useSaveLayout() {
++  const card = useSidebarCardEditor();
++  return (layout: SidebarRowLayout) => {
++    if (card) return card.save(layout);
++    updateClientSettings({ sidebarRowLayout: storedSidebarRowLayout(layout) });
++  };
+ }
+
+ function useItemLabel() {
+   const m = useMessages();
+-  return (id: SidebarRowItemId) =>
++  const card = useSidebarCardEditor();
++  return (id: SidebarRowItemId) => card?.labels[id] ??
+     m(SIDEBAR_ROW_ITEMS.find((item) => item.id === id)?.label ?? SIDEBAR_ROW_ITEMS[0].label);
+ }
+
+ export function SidebarRowLayoutRow() {
+   const gt = useGT();
+   const searchableSetting = useSearchableSetting();
+-  const isDefault = isDefaultSidebarRowLayout(
+-    resolveSidebarRowLayout(useClientSettings((settings) => settings.sidebarRowLayout)),
+-  );
+-  const reset = () => saveLayout(DEFAULT_SIDEBAR_ROW_LAYOUT);
++  const card = useSidebarCardEditor();
++  const saveLayout = useSaveLayout();
++  const stored = useClientSettings((settings) => settings.sidebarRowLayout);
++  const isDefault = card ? isDefaultSidebarRowLayout(card.layout, card.defaults)
++    : isDefaultSidebarRowLayout(resolveSidebarRowLayout(stored));
++  const reset = () => saveLayout(card ? resolveSidebarRowLayout({}, card.defaults) : DEFAULT_SIDEBAR_ROW_LAYOUT);
++  const setting = searchableSetting(card?.id ?? "sidebar-row-layout");
++  const description = card?.description ?? gt`Choose what each thread row shows, and where.`;
+   const doneRef = useRef<HTMLButtonElement>(null);
+   const sensorRef = useRef<SidebarPointerSensor | null>(null);
+   return (
+     <SettingsRow
+-      {...searchableSetting("sidebar-row-layout")}
+-      description={gt`Choose what sidebar thread cards show, and where.`}
++      {...setting}
++      devicePreference
++      description={description}
+       resetAction={
+         isDefault ? null : (
+           <SettingResetButton
+-            ariaLabel={gt`Reset sidebar thread rows to default`}
++            ariaLabel={gt`Reset ${{ name: setting.title }} to default`}
+             onClick={reset}
+           />
+         )
+@@ -146,6 +158,7 @@
+           }}
+         >
+           <DialogTrigger
++            aria-label={gt`Customize ${{ name: setting.title }}`}
+             render={<Button type="button" variant="outline" size="sm" className="w-full sm:w-40" />}
+           >
+             <T>Customize</T>
+@@ -153,10 +166,10 @@
+           <DialogPopup className="max-w-3xl">
+             <DialogHeader>
+               <DialogTitle>
+-                <T>Sidebar thread rows</T>
++                {setting.title}
+               </DialogTitle>
+               <DialogDescription>
+-                <T>Choose what each thread row shows, and where.</T>
++                {description}
+               </DialogDescription>
+             </DialogHeader>
+             <DialogPanel>
+@@ -195,9 +208,12 @@
+ }) {
+   const gt = useGT();
+   const label = useItemLabel();
+-  const layout = resolveSidebarRowLayout(
+-    useClientSettings((settings) => settings.sidebarRowLayout),
+-  );
++  const card = useSidebarCardEditor();
++  const saveLayout = useSaveLayout();
++  const stored = useClientSettings((settings) => settings.sidebarRowLayout);
++  const layout = card?.layout ?? resolveSidebarRowLayout(stored);
++  const afterSave = (next: SidebarRowLayout) =>
++    resolveSidebarRowLayout(storedSidebarRowLayout(next, card?.defaults), card?.defaults);
+   // Nothing moves while dragging: an insertion mark shows the drop spot, and the layout changes once
+   // on drop. Positions are measured when the drag starts so the mark cannot shift its own target.
+   const [drag, setDrag] = useState<Drag | null>(null);
+@@ -325,14 +341,14 @@
+     const item = label(found.token.id);
+     if (findSidebarRowToken(next, key) === null) {
+       // A spacer moved to Hidden is removed, so focus goes to what now sits in its place.
+-      const saved = resolveSidebarRowLayout(storedSidebarRowLayout(next))[found.line];
++      const saved = afterSave(next)[found.line];
+       focusKeyRef.current = (saved[found.index] ?? saved[found.index - 1])?.key ?? null;
+       setAnnouncement(gt`Removed ${{ item }}.`);
+     } else {
+       // Saving renumbers spacers by position, so focus the token now at the moved one's place.
+       const moved = findSidebarRowToken(next, key)!;
+       focusKeyRef.current =
+-        resolveSidebarRowLayout(storedSidebarRowLayout(next))[moved.line][moved.index]?.key ?? key;
++        afterSave(next)[moved.line][moved.index]?.key ?? key;
+       setAnnouncement(
+         gt`${{ item }} moved to ${{ line: lineLabels[target.line] }}, position ${{ position: (findSidebarRowToken(next, key)?.index ?? 0) + 1 }} of ${{ count: next[target.line].length }}.`,
+       );
+@@ -416,12 +432,12 @@
+             ))}
+           </div>
+         </section>
+-        <p className="-mt-3 text-muted-foreground text-xs">
++        {!card && <p className="-mt-3 text-muted-foreground text-xs">
+           <T>
+             A thread's status, such as Working or Done, shows in place of its time. With the time
+             hidden, the status stays at the end of the top line.
+           </T>
+-        </p>
++        </p>}
+         <RowHeightChoice layout={layout} />
+       </div>
+       {/* The dialog animates with a transform, which would offset a fixed overlay inside it.
+@@ -561,6 +577,7 @@
+ function ItemFormMenu(props: { layout: SidebarRowLayout; token: SidebarRowToken; name: string }) {
+   const gt = useGT();
+   const formLabel = useFormLabel();
++  const saveLayout = useSaveLayout();
+   return (
+     <Menu>
+       <MenuTrigger
+@@ -693,6 +710,7 @@
+ function PreviewSidebar(props: { layout: SidebarRowLayout }) {
+   const gt = useGT();
+   const m = useMessages();
++  const card = useSidebarCardEditor();
+   const environmentId = usePrimaryEnvironmentId();
+   const multiplePullRequestsSupported = useSupportsMultiplePullRequests(environmentId);
+   const environments = useEnvironmentIdentities();
+@@ -716,7 +734,7 @@
+     random: seed === null ? null : seededPreviewRandom(seed),
+   });
+   // With several machines, some sample threads run on a second one.
+-  const showsEnvironments = several ?? spansEnvironments;
++  const showsEnvironments = several ?? (card ? false : spansEnvironments);
+   const { layout } = props;
+   const localLabel =
+     environments.find((environment) => environment.environmentId === environmentId)?.label ?? null;
+@@ -727,7 +745,7 @@
+           <T>Preview</T>
+         </span>
+         <span className="flex flex-wrap items-center gap-1">
+-          {[false, true].map((value) => (
++          {card?.id !== "space-rows" && [false, true].map((value) => (
+             <Button
+               key={String(value)}
+               type="button"
+@@ -736,7 +754,8 @@
+               aria-pressed={showsEnvironments === value}
+               onClick={() => setSeveral(value)}
+             >
+-              {value ? gt`Multiple environments` : gt`One environment`}
++              {card ? (value ? gt`Inside a Space` : gt`Root`)
++                : value ? gt`Multiple environments` : gt`One environment`}
+             </Button>
+           ))}
+           <Button
+@@ -777,7 +796,7 @@
+               event.stopPropagation();
+             }}
+           >
+-            {threads.map((sample) => (
++            {card ? card.preview({ layout, seed, selectedId, now, inside: showsEnvironments }) : threads.map((sample) => (
+               <SidebarThreadRow
+                 key={sample.thread.id}
+                 preview
+@@ -845,6 +864,8 @@
 
  const ITEM_ICONS: Record<Exclude<SidebarRowItemId, "spacer">, typeof TypeIcon> = {
    title: TypeIcon,
 +  ...threadFieldIcons,
++  ...cardFieldIcons,
    projectIcon: SquareDashedIcon,
    projectName: FolderIcon,
    environment: LaptopIcon,
+@@ -876,6 +897,7 @@
+ /** Two sketched choices: rows that fold empty lines, or rows that all keep every line. */
+ function RowHeightChoice(props: { layout: SidebarRowLayout }) {
+   const gt = useGT();
++  const saveLayout = useSaveLayout();
+   const fixed = props.layout.keepLines.length > 0;
+   const setFixed = (kept: boolean) =>
+     saveLayout(
+@@ -902,7 +924,7 @@
+           >
+             <HeightSketch same={choice === "same"} />
+             <Radio value={choice} />
+-            {choice === "same" ? gt`Same height` : gt`Fit each thread`}
++            {choice === "same" ? gt`Same height` : gt`Fit each row`}
+           </label>
+         ))}
+       </RadioGroup>
 diff --git a/apps/web/src/components/sidebar/SidebarThreadRow.tsx b/apps/web/src/components/sidebar/SidebarThreadRow.tsx
 --- a/apps/web/src/components/sidebar/SidebarThreadRow.tsx
 +++ b/apps/web/src/components/sidebar/SidebarThreadRow.tsx
@@ -95,7 +292,7 @@ diff --git a/apps/web/src/components/sidebar/SidebarThreadRow.tsx b/apps/web/src
 diff --git a/packages/client-runtime/src/threadRowLayout.ts b/packages/client-runtime/src/threadRowLayout.ts
 --- a/packages/client-runtime/src/threadRowLayout.ts
 +++ b/packages/client-runtime/src/threadRowLayout.ts
-@@ -8,6 +8,12 @@ export const SIDEBAR_ROW_ITEMS = [
+@@ -8,6 +8,12 @@
    { id: "title", label: msg("Thread title") },
    { id: "projectIcon", label: msg("Project icon") },
    { id: "projectName", label: msg("Project name") },
@@ -108,7 +305,31 @@ diff --git a/packages/client-runtime/src/threadRowLayout.ts b/packages/client-ru
    { id: "environment", label: msg("Environment") },
    { id: "branch", label: msg("Branch and worktree") },
    { id: "terminals", label: msg("Running terminals") },
-@@ -76,6 +82,7 @@ type DefaultStoredLayout = Readonly<Record<SidebarRowLine, ReadonlyArray<string>
+@@ -29,7 +35,10 @@
+   { id: "spacer", label: msg({ context: "flexible empty space in a layout" })`Spacer` },
+ ] as const;
+
+-export type SidebarRowItemId = (typeof SIDEBAR_ROW_ITEMS)[number]["id"];
++// Shared editor token vocabulary. Each row accepts only the items in its own defaults.
++export type SidebarCardField = "icon" | "goals" | "progress" | "pending" | "working" | "activity" |
++  "projects" | "age" | "checks" | "type" | "status" | "space" | "thread" | "due" | "urgency";
++export type SidebarRowItemId = (typeof SIDEBAR_ROW_ITEMS)[number]["id"] | SidebarCardField;
+ export type SidebarRowItemForm = "wide" | "compact" | "truncate" | "wrap";
+
+ /**
+@@ -39,6 +48,11 @@
+  */
+ const SIDEBAR_ROW_ITEM_FORMS: Partial<Record<SidebarRowItemId, ReadonlyArray<SidebarRowItemForm>>> =
+   {
++    type: ["wide", "compact"],
++    status: ["wide", "compact"],
++    space: ["wide", "compact"],
++    thread: ["wide", "compact"],
++    due: ["wide", "compact"],
+     environment: ["wide", "compact"],
+     branch: ["wide", "compact"],
+     title: ["truncate", "wrap"],
+@@ -76,6 +90,7 @@
  // Stored as "id" or "id:form". Spacers may repeat; every other item appears once.
  // The card as it looked before rows could be arranged, so nobody's sidebar changes until they edit
  // it. Running subagents is new; it only shows while a thread runs some.
@@ -116,7 +337,7 @@ diff --git a/packages/client-runtime/src/threadRowLayout.ts b/packages/client-ru
  const DEFAULT_STORED_LAYOUT: DefaultStoredLayout = {
    top: ["projectIcon", "projectName", "spacer", "time"],
    middle: ["title"],
-@@ -88,7 +95,7 @@ const DEFAULT_STORED_LAYOUT: DefaultStoredLayout = {
+@@ -88,14 +103,14 @@
      "issues",
      "agents",
    ],
@@ -125,7 +346,16 @@ diff --git a/packages/client-runtime/src/threadRowLayout.ts b/packages/client-ru
  };
 
  const ITEM_IDS = new Set<string>(SIDEBAR_ROW_ITEMS.map((item) => item.id));
-@@ -108,7 +115,7 @@ export const MOBILE_DEFAULT_STORED_LAYOUT: DefaultStoredLayout = {
+
+-function parseToken(stored: string): Omit<SidebarRowToken, "key"> | null {
++function parseToken(stored: string, ids: ReadonlySet<string>): Omit<SidebarRowToken, "key"> | null {
+   const [id, form] = stored.split(":");
+-  if (id === undefined || !ITEM_IDS.has(id)) return null;
++  if (id === undefined || !ids.has(id)) return null;
+   const forms = SIDEBAR_ROW_ITEM_FORMS[id as SidebarRowItemId];
+   return {
+     id: id as SidebarRowItemId,
+@@ -108,7 +123,7 @@
    top: ["projectIcon", "title:wrap", "time"],
    middle: [],
    bottom: ["environment:wide", "spacer", "pullRequest", "agents"],
@@ -134,25 +364,56 @@ diff --git a/packages/client-runtime/src/threadRowLayout.ts b/packages/client-ru
    keep: ["middle", "bottom"],
  };
 
+@@ -116,6 +131,9 @@
+   stored: StoredSidebarRowLayout,
+   defaults: DefaultStoredLayout = DEFAULT_STORED_LAYOUT,
+ ): SidebarRowLayout {
++  const ids = defaults === DEFAULT_STORED_LAYOUT || defaults === MOBILE_DEFAULT_STORED_LAYOUT
++    ? ITEM_IDS
++    : new Set(["spacer", ...SIDEBAR_ROW_LINES.flatMap((line) => defaults[line].map((item) => item.split(":")[0]!))]);
+   const placed = new Set<string>();
+   let spacers = 0;
+   const layout: MutableLayout = {
+@@ -147,14 +165,14 @@
+     : [];
+   for (const line of SIDEBAR_ROW_LINES) {
+     for (const value of (hasStored ? stored[line] : defaults[line]) ?? []) {
+-      const token = parseToken(value);
++      const token = parseToken(value, ids);
+       if (token) place(line, token);
+     }
+   }
+   // Items a saved layout never mentions, such as ones added later, take their default line.
+   for (const line of SIDEBAR_ROW_LINES) {
+     for (const value of defaults[line]) {
+-      const token = parseToken(value);
++      const token = parseToken(value, ids);
+       if (token && token.id !== "spacer") place(line, token);
+     }
+   }
 diff --git a/packages/contracts/src/settings.ts b/packages/contracts/src/settings.ts
 --- a/packages/contracts/src/settings.ts
 +++ b/packages/contracts/src/settings.ts
-@@ -595,6 +595,10 @@ export const ClientSettingsSchema = Schema.Struct({
+@@ -595,6 +595,13 @@ export const ClientSettingsSchema = Schema.Struct({
    sidebarRowLayout: Schema.Record(Schema.String, Schema.Array(Schema.String)).pipe(
      Schema.withDecodingDefault(Effect.succeed({})),
    ),
 +  // Device-only Space sidebar composition. Native thread layouts are stored independently.
++  orchestratorDetails: Schema.Record(Schema.String, Schema.Array(Schema.String)).pipe(
++    Schema.withDecodingDefault(Effect.succeed({})),
++  ),
 +  spaceSidebar: Schema.Record(Schema.String, Schema.Array(Schema.String)).pipe(
 +    Schema.withDecodingDefault(Effect.succeed({})),
 +  ),
    sidebarWorkingShelfEnabled: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
    sidebarProjectGroupingMode: SidebarProjectGroupingMode.pipe(
      Schema.withDecodingDefault(Effect.succeed(DEFAULT_SIDEBAR_PROJECT_GROUPING_MODE)),
-@@ -2538,6 +2542,7 @@ export const ClientSettingsPatch = Schema.Struct({
+@@ -2538,6 +2545,8 @@ export const ClientSettingsPatch = Schema.Struct({
    threadDetailsItems: Schema.optionalKey(Schema.Record(Schema.String, Schema.Boolean)),
    threadDetailsOrder: Schema.optionalKey(Schema.Array(Schema.String)),
    sidebarRowLayout: Schema.optionalKey(Schema.Record(Schema.String, Schema.Array(Schema.String))),
 +  spaceSidebar: Schema.optionalKey(Schema.Record(Schema.String, Schema.Array(Schema.String))),
++  orchestratorDetails: Schema.optionalKey(Schema.Record(Schema.String, Schema.Array(Schema.String))),
    sidebarWorkingShelfEnabled: Schema.optionalKey(Schema.Boolean),
    sidebarProjectGroupingMode: Schema.optionalKey(SidebarProjectGroupingMode),
    sidebarProjectGroupingOverrides: Schema.optionalKey(

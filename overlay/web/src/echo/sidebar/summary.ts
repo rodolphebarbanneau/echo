@@ -24,6 +24,7 @@ export interface SpaceSummary extends Progress {
   space: Space;
   projects: string[];
   goals: number;
+  openGoals: number;
   leadGoal: string | null;
   working: number;
   activity: Record<ThreadVisualStatus | "ask" | "landed", number>;
@@ -46,6 +47,7 @@ export function summarizeSidebar(
       space,
       projects: [],
       goals: 0,
+      openGoals: 0,
       leadGoal: null,
       working: 0,
       activity: { working: 0, failed: 0, waiting: 0, idle: 0, ask: 0, landed: 0 },
@@ -67,8 +69,9 @@ export function summarizeSidebar(
     const goals = goalsBySpace.get(goal.spaceId) ?? [];
     goals.push(goal);
     goalsBySpace.set(goal.spaceId, goals);
-    if (goal.status !== "active") continue;
     const summary = summaries.get(goal.spaceId);
+    if (summary && goal.status !== "achieved") summary.openGoals++;
+    if (goal.status !== "active") continue;
     if (summary) summary.goals++;
     const current = lead.get(goal.spaceId);
     if (

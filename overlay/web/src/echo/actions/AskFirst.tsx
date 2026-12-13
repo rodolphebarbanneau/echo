@@ -2,6 +2,7 @@ import { threadRouteState } from "../sidebar/threadRouteState";
 import { useEffectiveSpaceId } from "../sidebar/useEffectiveSpaceId";
 import {
   ECHO_RPC_METHODS,
+  isManualSetupAction,
   type Action,
   type ActionId,
   type EnvironmentId,
@@ -20,15 +21,11 @@ import { resolveAttachedExchangeId } from "./ActionView.logic";
 import {
   Button,
   ChatMarkdown,
-  CommandId,
   Spinner,
   cn,
-  newThreadId,
   randomUUID,
   scopeThreadRef,
-  threadEnvironment,
   toastManager,
-  useAtomCommand,
   useRightPanelStore,
   waitForThreadShell,
 } from "../t3";
@@ -90,6 +87,22 @@ function appendActionSideChatExchange(
   return nextSession;
 }
 
+/** Stage the selected text locally. Only the user's Action submission sends it. */
+export function attachClarification(masterId: string, action: Action, answer: string) {
+  if (isManualSetupAction(action)) return;
+  const key = JSON.stringify([masterId, action.id]);
+  const id = randomUUID();
+  const session = appendActionSideChatExchange(
+    key,
+    "From your side chat",
+    answer,
+    action.sideChatThreadId,
+    id,
+    action.askHistory,
+  );
+  rememberSession(key, { ...session, attachedId: id });
+}
+
 export function getActionSideChatSession(
   masterId: string | null,
   actionId: ActionId,
@@ -134,7 +147,6 @@ export function useActionSideChat({
     };
   }, [key]);
   const originSpaceId = useEffectiveSpaceId();
-  const forkSideChat = useAtomCommand(threadEnvironment.forkSideChat, { reportFailure: false });
 
   const action = actionId ? (state.actions.get(actionId) ?? null) : null;
   const initialSession = actionId ? sideChatSessions.get(key) : undefined;
@@ -156,7 +168,9 @@ export function useActionSideChat({
     persistedHistory.length >= localHistory.length ? persistedHistory : localHistory;
   const sideChatThreadId: ThreadId | null =
     action?.sideChatThreadId ?? localSideChatThreadId ?? null;
-  const canOpenThreadSideChat = Boolean(action?.environmentId && action?.threadId);
+  const canOpenThreadSideChat = Boolean(
+    action && !isManualSetupAction(action) && activeMasterEnvironmentId,
+  );
   const loading = pendingQuestion !== null;
 
   const persistSession = (next: SideChatSession) => {
@@ -172,7 +186,14 @@ export function useActionSideChat({
 
   const submitQuestion = async (raw: string): Promise<boolean> => {
     const trimmed = raw.trim();
-    if (!actionId || !trimmed || loading || asking.current || action?.status !== "open")
+    if (
+      !actionId ||
+      !trimmed ||
+      loading ||
+      asking.current ||
+      action?.status !== "open" ||
+      isManualSetupAction(action)
+    )
       return false;
     asking.current = true;
     setPendingQuestion(trimmed);
@@ -211,57 +232,25 @@ export function useActionSideChat({
   };
 
   const openInThreadSideChat = async (): Promise<void> => {
-    if (!action?.environmentId || !action.threadId || openingSideChat) return;
+    if (!action || !activeMasterEnvironmentId || openingSideChat || !canOpenThreadSideChat) return;
     const sourceKey = router.state.location.state.__TSR_key;
     const stillHere = () =>
       activeKey.current === key && sourceKey === router.state.location.state.__TSR_key;
-    const sourceEnvId: EnvironmentId = action.environmentId;
-    const sourceThreadId: ThreadId = action.threadId;
-    const sourceRef = scopeThreadRef(sourceEnvId, sourceThreadId);
-
-    if (sideChatThreadId) {
-      useRightPanelStore.getState().openThread(sourceRef, sideChatThreadId);
-      void navigate({
-        to: "/$environmentId/$threadId",
-        state: threadRouteState(originSpaceId),
-        params: { environmentId: sourceEnvId, threadId: sourceThreadId },
-      });
-      return;
-    }
-
     setOpeningSideChat(true);
     try {
-      const targetThreadId = newThreadId();
-      const commandId = CommandId.make(randomUUID());
-      const fork = await forkSideChat({
-        environmentId: sourceEnvId,
-        input: {
-          commandId,
-          sourceThreadId,
-          targetThreadId,
-          title: `Action: ${action.ask.slice(0, 48)}`,
-        },
-      });
-      if (fork._tag === "Failure") {
-        if (!stillHere()) return;
-        toastManager.add({
-          title: "Couldn't open thread side chat",
-          description: "Opening the originating thread instead.",
-          type: "warning",
-        });
-        void navigate({
-          to: "/$environmentId/$threadId",
-          state: threadRouteState(originSpaceId),
-          params: { environmentId: sourceEnvId, threadId: sourceThreadId },
-        });
-        return;
-      }
-      const targetRef = scopeThreadRef(sourceEnvId, targetThreadId);
-      await waitForThreadShell(targetRef, 4_000);
-      await mutate<Action>(ECHO_RPC_METHODS.actionsAttachSideChat, {
-        actionId: action.id,
+      // The Master owns the parent and the read-only fork, even for a remote worker.
+      const linked = await mutate<{
+        parentThreadId: ThreadId;
+        sideChatThreadId: ThreadId;
+        sideChatEnvironmentId: EnvironmentId;
+      }>(ECHO_RPC_METHODS.actionsAttachSideChat, { actionId: action.id });
+      const {
+        sideChatEnvironmentId: sourceEnvId,
+        parentThreadId: sourceThreadId,
         sideChatThreadId: targetThreadId,
-      });
+      } = linked;
+      const sourceRef = scopeThreadRef(sourceEnvId, sourceThreadId);
+      await waitForThreadShell(scopeThreadRef(sourceEnvId, targetThreadId), 4_000);
       if (!stillHere()) return;
       setLocalSideChatThreadId(targetThreadId);
       persistSession({ history, sideChatThreadId: targetThreadId, attachedId });

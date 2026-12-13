@@ -9,12 +9,12 @@ import {
   EnvironmentId as T3EnvironmentId,
   ProjectId as T3ProjectId,
   ThreadId as T3ThreadId,
-  mcpServerVariableRecord,
   type CommandId,
   type ProviderInstanceId,
   type ThreadId,
 } from "@t3tools/contracts";
 import type { WidgetSlug } from "@echo/contracts";
+import { WORKER_REPORT_JSON_SCHEMA, WORKER_REPORT_SCHEMA_TAG } from "@echo/contracts";
 import { OrchestrationEngine } from "@echo/server";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -41,7 +41,6 @@ import { resolveAgentTools } from "../mcp/resolveAgentTools.ts";
 import {
   ECHO_MCP_SERVER_NAME,
   LOCKED_ORCHESTRATOR_RUNTIME_MODE,
-  buildEchoMcpProjectOverride,
   enforceOrchestratorThreadRuntimeMode,
   isPathWithinRoot,
   makeEchoHostLive,
@@ -75,6 +74,8 @@ describe("EchoHostLive security & bridge helpers", () => {
         instanceId: "claudeAgent" as ProviderInstanceId,
         driver: "claudeAgent",
         enabled: true,
+        installed: true,
+        auth: { status: "authenticated" },
         status: "error",
         models: [
           {
@@ -89,6 +90,8 @@ describe("EchoHostLive security & bridge helpers", () => {
         instanceId: "codex" as ProviderInstanceId,
         driver: "codex",
         enabled: true,
+        installed: true,
+        auth: { status: "authenticated" },
         status: "ready",
         models: [
           {
@@ -101,16 +104,39 @@ describe("EchoHostLive security & bridge helpers", () => {
       },
     ];
 
-    // Default preference is claudeAgent (status="error"), so it prefers the ready codex provider!
+    // An automatic choice may use a ready provider. An explicit account must never change.
     const fallbackToReady = resolveModelSelectionFromProviders(
       providers,
-      "claudeAgent",
-      "claude-sonnet-4-6",
+      undefined,
+      undefined,
       "high",
     );
     expect(fallbackToReady.instanceId).toBe("codex");
     expect(fallbackToReady.model).toBe("gpt-5.4");
     expect(fallbackToReady.options).toEqual([{ id: "reasoningEffort", value: "high" }]);
+    expect(() =>
+      resolveModelSelectionFromProviders(providers, "claudeAgent", "claude-sonnet-4-6"),
+    ).toThrow(/Settings/);
+    expect(() => resolveModelSelectionFromProviders(providers, "codex", "unknown")).toThrow(
+      /unavailable/,
+    );
+    expect(() => resolveModelSelectionFromProviders([])).toThrow(/Settings/);
+    const alternate = { ...providers[1]!, instanceId: "other-codex-account" as ProviderInstanceId };
+    expect(() => resolveModelSelectionFromProviders([alternate], "codex", "gpt-5.4")).toThrow(
+      /Settings/,
+    );
+    for (const change of [
+      { enabled: false },
+      { installed: false },
+      { auth: { status: "unauthenticated" } },
+      { status: "warning" },
+      { models: [] },
+      { availability: "unavailable" },
+    ]) {
+      expect(() =>
+        resolveModelSelectionFromProviders([{ ...providers[1]!, ...change }, alternate], "codex"),
+      ).toThrow(/Settings/);
+    }
 
     // When preferred provider IS ready, selects it and respects custom reasoning descriptor id
     const readyProviders: ReadonlyArray<ProviderCandidate> = [
@@ -118,6 +144,8 @@ describe("EchoHostLive security & bridge helpers", () => {
         instanceId: "claudeAgent" as ProviderInstanceId,
         driver: "claudeAgent",
         enabled: true,
+        installed: true,
+        auth: { status: "authenticated" },
         status: "ready",
         models: [
           {
@@ -135,6 +163,19 @@ describe("EchoHostLive security & bridge helpers", () => {
       "claude",
       "claude-opus-4-6",
       "max",
+    );
+    const unsupported = {
+      instanceId: "other" as ProviderInstanceId,
+      driver: "other",
+      enabled: true,
+      status: "ready",
+      models: [{ slug: "model" }],
+    };
+    expect(() =>
+      resolveModelSelectionFromProviders([unsupported, ...readyProviders], "other"),
+    ).toThrow(/cannot isolate/);
+    expect(resolveModelSelectionFromProviders([unsupported, ...readyProviders]).instanceId).toBe(
+      "claudeAgent",
     );
     expect(matched.instanceId).toBe("claudeAgent");
     expect(matched.model).toBe("claude-opus-4-6");
@@ -289,21 +330,27 @@ describe("EchoHostLive security & bridge helpers", () => {
     expect(resolveMasterLoopbackUrl(undefined, 4100)).toBe("http://127.0.0.1:4100");
   });
 
-  it("registers per-scope Echo MCP servers into T3 ServerSettingsService + ServerSecretStore and resolves live credentials via resolveAgentTools across restarts", async () => {
+  it("removes legacy project credentials and keeps all Echo sessions out of Project settings across restarts", async () => {
     const tmpRoot = Fs.mkdtempSync(Path.join(Os.tmpdir(), "echo-host-mcp-integration-"));
     const baseDir = Path.join(tmpRoot, "base");
     Fs.mkdirSync(baseDir, { recursive: true });
 
-    const projectsById = new Map<string, { id: T3ProjectId; title: string; workspaceRoot: string; deletedAt: null }>();
+    const projectsById = new Map<
+      string,
+      { id: T3ProjectId; title: string; workspaceRoot: string; deletedAt: null }
+    >();
     const projectsByRoot = new Map<string, T3ProjectId>();
-    const threadsById = new Map<string, {
-      id: T3ThreadId;
-      projectId: T3ProjectId;
-      title: string;
-      deletedAt: null;
-      runtimeMode: string;
-      archived?: boolean;
-    }>();
+    const threadsById = new Map<
+      string,
+      {
+        id: T3ThreadId;
+        projectId: T3ProjectId;
+        title: string;
+        deletedAt: null;
+        runtimeMode: string;
+        archived?: boolean;
+      }
+    >();
     const renamedThreads: T3ThreadId[] = [];
 
     // Pre-seed a normal user repository project (must NEVER receive Echo MCP tools — I7)
@@ -384,10 +431,13 @@ describe("EchoHostLive security & bridge helpers", () => {
       forkedFrom: null,
     });
     const mockProjections = Layer.succeed(ProjectionStoreV2.ProjectionStoreV2, {
-      getShellSnapshot: () => Effect.sync(() => ({
-        threads: [...threadsById.values()].filter((thread) => !thread.archived).map(asSession),
-        archivedThreads: [...threadsById.values()].filter((thread) => thread.archived).map(asSession),
-      })),
+      getShellSnapshot: () =>
+        Effect.sync(() => ({
+          threads: [...threadsById.values()].filter((thread) => !thread.archived).map(asSession),
+          archivedThreads: [...threadsById.values()]
+            .filter((thread) => thread.archived)
+            .map(asSession),
+        })),
       findThread: (id: T3ThreadId) => Effect.sync(() => threadsById.get(id) ?? null),
       getThreadRecords: (threadId: T3ThreadId) =>
         Effect.sync(() => {
@@ -395,7 +445,14 @@ describe("EchoHostLive security & bridge helpers", () => {
           if (!found) {
             throw new Error(`Thread not found: ${threadId}`);
           }
-          return { thread: asSession(found), runs: [], messages: [], turnItems: [], runtimeRequests: [], checkpoints: [] };
+          return {
+            thread: asSession(found),
+            runs: [],
+            messages: [],
+            turnItems: [],
+            runtimeRequests: [],
+            checkpoints: [],
+          };
         }),
     } as unknown as ProjectionStoreV2.ProjectionStoreV2["Service"]);
 
@@ -442,11 +499,10 @@ describe("EchoHostLive security & bridge helpers", () => {
         Layer.provideMerge(serverConfigLayer),
       );
 
-      return Layer.mergeAll(
-        settingsLayer,
-        httpServerLayer,
-        stubServices,
-      ).pipe(Layer.provideMerge(NodeCrypto.layer), Layer.provideMerge(NodeServices.layer));
+      return Layer.mergeAll(settingsLayer, httpServerLayer, stubServices).pipe(
+        Layer.provideMerge(NodeCrypto.layer),
+        Layer.provideMerge(NodeServices.layer),
+      );
     };
 
     try {
@@ -474,28 +530,56 @@ describe("EchoHostLive security & bridge helpers", () => {
           const userThread = T3ThreadId.make("thr_personal");
           projectsByRoot.set(previous, originalProject);
           projectsById.set(originalProject, {
-            id: originalProject, title: "Echo Home Orchestrator", workspaceRoot: previous, deletedAt: null,
+            id: originalProject,
+            title: "Echo Home Orchestrator",
+            workspaceRoot: previous,
+            deletedAt: null,
           });
           for (const id of [originalThread, archivedThread, userThread]) {
             threadsById.set(id, {
-              id, projectId: originalProject, deletedAt: null, archived: id === archivedThread,
-              title: "Echo Home Orchestrator", runtimeMode: "approval-required",
+              id,
+              projectId: originalProject,
+              deletedAt: null,
+              archived: id === archivedThread,
+              title: "Echo Home Orchestrator",
+              runtimeMode: "approval-required",
             });
           }
           engine1.store.setRootOrchestratorThreadId("test", originalThread);
-          engine1.store.database.db.exec("INSERT INTO schema_meta VALUES ('root_workspace_pending', '1')");
+          engine1.store.database.db.exec(
+            "INSERT INTO schema_meta VALUES ('root_workspace_pending', '1')",
+          );
           yield* Effect.promise(() => engine1.start());
           expect(projectsByRoot.has(previous)).toBe(false);
           expect(projectsById.get(originalProject)).toMatchObject({
-            title: "Echo Orchestrator", workspaceRoot: Path.join(host1.echoHome, "orchestrators", "root"),
+            title: "Echo Orchestrator",
+            workspaceRoot: Path.join(host1.echoHome, "orchestrators", "root"),
           });
           expect(renamedThreads).toEqual([originalThread, archivedThread]);
           expect(threadsById.get(originalThread)?.title).toBe("Echo Orchestrator");
           expect(threadsById.get(archivedThread)?.title).toBe("Echo Orchestrator");
           expect(threadsById.get(userThread)?.title).toBe("Echo Home Orchestrator");
 
-          const projA = engine1.store.createSpace({ actor: "test", name: "Project A", color: "#111" });
-          const projB = engine1.store.createSpace({ actor: "test", name: "Project B", color: "#222" });
+          const projA = engine1.store.createSpace({
+            actor: "test",
+            name: "Project A",
+            color: "#111",
+          });
+          const projB = engine1.store.createSpace({
+            actor: "test",
+            name: "Project B",
+            color: "#222",
+          });
+          yield* settingsService.updateProjectMcpServer(legacyProjectId, ECHO_MCP_SERVER_NAME, {
+            enabled: true,
+            transport: {
+              type: "http",
+              url: "http://127.0.0.1:3800/api/echo/mcp",
+              headers: [
+                { name: "Authorization", value: "Bearer echo_mcp_legacy", sensitive: true },
+              ],
+            },
+          });
           // Attach legacy Alpha 3 thread ID to Project B before registering its workspace
           engine1.store.updateSpace("test", projB.id, {
             orchestratorThreadId: legacyThreadId as unknown as ThreadId,
@@ -539,87 +623,36 @@ describe("EchoHostLive security & bridge helpers", () => {
               }),
             );
           const rootHistory = yield* history(rootBinding.workspacePath);
-          expect(rootHistory.conversations.map((entry) => entry.threadId)).toEqual([archivedThread]);
+          expect(rootHistory.conversations.map((entry) => entry.threadId)).toEqual([
+            archivedThread,
+          ]);
           expect((yield* history(projABinding.workspacePath)).conversations).toEqual([]);
           const missing = Path.join(host1.echoHome, "orchestrators", "empty");
           expect((yield* history(missing)).conversations).toEqual([]);
           expect(Fs.existsSync(missing)).toBe(false);
 
-          // 1. Persisted settings.json on disk MUST redact sensitive Authorization values (never plaintext!)
-          const settingsJsonPath = config.settingsPath;
-          const rawSettingsText = Fs.readFileSync(settingsJsonPath, "utf8");
-          expect(rawSettingsText).not.toContain(rootBinding.token);
-          expect(rawSettingsText).not.toContain(projABinding.token);
-          expect(rawSettingsText).not.toContain(projBBinding.token);
-          expect(rawSettingsText).not.toContain(widgetBinding.token);
-          const rawSettings = JSON.parse(rawSettingsText) as {
-            projectSettingsOverrides?: Record<
-              string,
-              {
-                mcpServers?: Record<
-                  string,
-                  {
-                    enabled?: boolean;
-                    transport?: {
-                      type?: string;
-                      url?: string;
-                      headers?: Array<{ name: string; value: string; sensitive?: boolean; valueRedacted?: boolean }>;
-                    };
-                  }
-                >;
-              }
-            >;
-          };
-          expect(rawSettings.projectSettingsOverrides?.[projAT3Id]?.mcpServers?.echo?.enabled).toBe(true);
-          expect(rawSettings.projectSettingsOverrides?.[projAT3Id]?.mcpServers?.echo?.transport?.url).toBe(
-            "http://127.0.0.1:48111/api/echo/mcp",
-          );
-          expect(rawSettings.projectSettingsOverrides?.[projAT3Id]?.mcpServers?.echo?.transport?.headers).toEqual([
-            { name: "Authorization", value: "", sensitive: true, valueRedacted: true },
-          ]);
-
-          // 2. Materialized settings -> T3's REAL resolveAgentTools() provides live bearer tokens per scope
           const materialized1 = yield* settingsService.getSettings;
-
-          const assertScopeTools = (t3Id: T3ProjectId, expectedToken: string, expectedPort: number) => {
-            const resolved = resolveAgentTools(materialized1, t3Id);
-            const echoServer = resolved.servers.find((s) => s.name === ECHO_MCP_SERVER_NAME);
-            expect(echoServer).toBeDefined();
-            expect(echoServer?.transport.type).toBe("http");
-            if (echoServer?.transport.type === "http") {
-              expect(echoServer.transport.url).toBe(`http://127.0.0.1:${expectedPort}/api/echo/mcp`);
-              expect(mcpServerVariableRecord(echoServer.transport.headers)).toEqual({
-                Authorization: `Bearer ${expectedToken}`,
-              });
-            }
-          };
-
-          assertScopeTools(rootT3Id, rootBinding.token, 48111);
-          assertScopeTools(projAT3Id, projABinding.token, 48111);
-          assertScopeTools(projBT3Id, projBBinding.token, 48111);
-          // Legacy Alpha 3 thread's distinct T3 project ID ALSO received Project B's live MCP config!
-          assertScopeTools(legacyProjectId, projBBinding.token, 48111);
-          assertScopeTools(widgetT3Id, widgetBinding.token, 48111);
-
-          // 3. Redacted client view MUST hide bearer tokens from WebSocket/UI clients
-          const redactedForClient = ServerSettings.redactServerSettingsForClient(materialized1, {
-            secretReferences: true,
-          });
-          const clientHeaders =
-            redactedForClient.projectSettingsOverrides[projAT3Id]?.mcpServers?.echo?.transport;
-          expect(clientHeaders?.type).toBe("http");
-          if (clientHeaders?.type === "http") {
-            expect(clientHeaders.headers).toEqual([
-              { name: "Authorization", value: "", sensitive: true, valueRedacted: true },
-            ]);
+          for (const projectId of [
+            rootT3Id,
+            projAT3Id,
+            projBT3Id,
+            legacyProjectId,
+            widgetT3Id,
+            userRepoProjectId,
+          ]) {
+            expect(
+              resolveAgentTools(materialized1, projectId).servers.some(
+                (server) => server.name === ECHO_MCP_SERVER_NAME,
+              ),
+            ).toBe(false);
           }
+          const persisted = Fs.readFileSync(config.settingsPath, "utf8");
+          for (const binding of [rootBinding, projABinding, projBBinding, widgetBinding]) {
+            expect(persisted).not.toContain(binding.token);
+            expect(Fs.existsSync(Path.join(binding.workspacePath, ".mcp.json"))).toBe(false);
+          }
+          expect(persisted).not.toContain("/api/echo/mcp");
 
-          // 4. Normal user repository project MUST NOT receive the Echo orchestrator MCP server (I7)
-          const userRepoTools = resolveAgentTools(materialized1, userRepoProjectId);
-          expect(userRepoTools.servers.some((s) => s.name === ECHO_MCP_SERVER_NAME)).toBe(false);
-
-          // 5. Simulate restart on a new dynamic ephemeral port (e.g. Desktop reboot):
-          //    Engine #2 starts on port 59123, rotates tokens, and updates T3 ServerSettingsService atomically!
           const host2 = yield* makeEchoHostLive.pipe(
             Effect.provideService(HttpServer.HttpServer, {
               address: NetAddress.inetAddressFromIpStringUnsafe("127.0.0.1", 59123),
@@ -646,16 +679,12 @@ describe("EchoHostLive security & bridge helpers", () => {
             const echoAfterRestart = resolvedAfterRestart.servers.find(
               (s) => s.name === ECHO_MCP_SERVER_NAME,
             );
-            expect(echoAfterRestart?.transport.type).toBe("http");
-            if (echoAfterRestart?.transport.type === "http") {
-              expect(echoAfterRestart.transport.url).toBe("http://127.0.0.1:59123/api/echo/mcp");
-              expect(mcpServerVariableRecord(echoAfterRestart.transport.headers)).toEqual({
-                Authorization: `Bearer ${projABindingAfterRestart.token}`,
-              });
-            }
+            expect(echoAfterRestart).toBeUndefined();
             // Old token from prior boot is rejected by the restarted OrchestrationEngine
             expect(engine2.orchestratorThreads.resolveMcpToken(projABinding.token)).toBeNull();
-            expect(engine2.orchestratorThreads.resolveMcpToken(projABindingAfterRestart.token)).not.toBeNull();
+            expect(
+              engine2.orchestratorThreads.resolveMcpToken(projABindingAfterRestart.token),
+            ).not.toBeNull();
           } finally {
             engine2.stop();
           }
@@ -665,7 +694,6 @@ describe("EchoHostLive security & bridge helpers", () => {
       }).pipe(Effect.scoped, Effect.provide(makeRuntimeLayer(48111)));
 
       await Effect.runPromise(program);
-      expect(buildEchoMcpProjectOverride({ mcpUrl: "http://127.0.0.1:3773/api/echo/mcp", bearerToken: "tok" }).enabled).toBe(true);
     } finally {
       Fs.rmSync(tmpRoot, { recursive: true, force: true });
     }
@@ -698,27 +726,46 @@ describe("EchoHostLive security & bridge helpers", () => {
           id,
           title: "Echo Orchestrator",
           workspaceRoot: Path.join(tmpRoot, "orch"),
-          deletedAt: id === deletedProject && options?.includeDeleted ? "2026-03-16T08:00:00Z" : null,
+          deletedAt:
+            id === deletedProject && options?.includeDeleted ? "2026-03-16T08:00:00Z" : null,
         }),
       bootstrap: (input: { projectId: T3ProjectId; title: string; workspaceRoot: string }) =>
         Effect.succeed({
-          project: { id: projId, title: input.title, workspaceRoot: input.workspaceRoot, deletedAt: null },
+          project: {
+            id: projId,
+            title: input.title,
+            workspaceRoot: input.workspaceRoot,
+            deletedAt: null,
+          },
           created: false,
         }),
     } as unknown as ProjectService.ProjectService["Service"]);
 
     const readFailure = { _tag: "TemporarilyUnavailable" } as const;
     let readUnavailable = true;
+    const planThread = T3ThreadId.make("legacy_plan");
+    const worktreeThread = T3ThreadId.make("legacy_worktree");
+    const workerThread = T3ThreadId.make("worker");
+    const workerProject = T3ProjectId.make("project_worker");
+    const launches: ThreadLaunchService.ThreadLaunchInput[] = [];
+    let activeWorker = false;
     const threadRecord = (id: T3ThreadId) => ({
       id,
-      projectId: projId,
+      projectId: id === workerThread ? workerProject : projId,
+      modelSelection: { instanceId: "claudeAgent", model: "claude-sonnet-4-6" },
+      interactionMode: id === planThread ? "plan" : "default",
+      worktreePath: id === worktreeThread ? "/old-checkout" : null,
       runtimeMode: "approval-required",
       deletedAt: id === deletedThread ? "2026-03-16T08:00:00Z" : null,
     });
     const mockProjections = Layer.succeed(ProjectionStoreV2.ProjectionStoreV2, {
-      getShellSnapshot: () => Effect.succeed({
-        snapshotSequence: 6, threads: [], archivedThreads: [{ id: archivedThread }],
-      }),
+      getThread: (id: T3ThreadId) => Effect.succeed(threadRecord(id)),
+      getShellSnapshot: () =>
+        Effect.succeed({
+          snapshotSequence: 6,
+          threads: [],
+          archivedThreads: [{ id: archivedThread }],
+        }),
       findThread: (id: T3ThreadId) =>
         id === unavailableThread && readUnavailable
           ? Effect.fail(readFailure)
@@ -729,7 +776,7 @@ describe("EchoHostLive security & bridge helpers", () => {
         }
         return Effect.succeed({
           thread: threadRecord(id),
-          runs: [],
+          runs: id === workerThread && activeWorker ? [{ id: "running", status: "running" }] : [],
           messages: [],
           turnItems: [],
           runtimeRequests: [],
@@ -761,6 +808,8 @@ describe("EchoHostLive security & bridge helpers", () => {
           instanceId: "claudeAgent" as ProviderInstanceId,
           driver: "claudeAgent",
           enabled: true,
+          installed: true,
+          auth: { status: "authenticated" },
           status: "ready",
           models: [{ slug: "claude-sonnet-4-6", capabilities: { optionDescriptors: [] } }],
         },
@@ -791,7 +840,25 @@ describe("EchoHostLive security & bridge helpers", () => {
       Layer.succeed(EnvironmentAuth.EnvironmentAuth, unusedService()),
       mockProjections,
       mockOrchestrator,
-      Layer.succeed(ThreadLaunchService.ThreadLaunchService, unusedService()),
+      Layer.succeed(ThreadLaunchService.ThreadLaunchService, {
+        launch: (input: ThreadLaunchService.ThreadLaunchInput) =>
+          Effect.sync(() => {
+            launches.push(input);
+            return {
+              threadId: workerThread,
+              projection: {
+                runs: [
+                  {
+                    id: "initial",
+                    userMessageId: input.initialMessage?.messageId,
+                    outputSchema: input.initialMessage?.outputSchema,
+                  },
+                  { id: "later", userMessageId: "unrelated" },
+                ],
+              },
+            };
+          }),
+      } as unknown as ThreadLaunchService.ThreadLaunchService["Service"]),
       mockProjectService,
       mockProviderRegistry,
       Layer.succeed(PullRequestService.PullRequestService, unusedService()),
@@ -802,11 +869,18 @@ describe("EchoHostLive security & bridge helpers", () => {
     try {
       const program = Effect.gen(function* () {
         const host = yield* makeEchoHostLive;
-        const shell = yield* Effect.promise(() => host.pollMasterShellDelta!(0, {
-          afterSequence: 0, offset: 0, projectIds: [projId, deletedProject],
-          threadIds: [thrId, archivedThread, unavailableThread, deletedThread],
-        }));
-        expect(shell.deletions).toEqual({ projectIds: [deletedProject], threadIds: [deletedThread] });
+        const shell = yield* Effect.promise(() =>
+          host.pollMasterShellDelta!(0, {
+            afterSequence: 0,
+            offset: 0,
+            projectIds: [projId, deletedProject],
+            threadIds: [thrId, archivedThread, unavailableThread, deletedThread],
+          }),
+        );
+        expect(shell.deletions).toEqual({
+          projectIds: [deletedProject],
+          threadIds: [deletedThread],
+        });
 
         yield* Effect.promise(async () => {
           const workspacePath = Path.join(tmpRoot, "orch");
@@ -821,7 +895,11 @@ describe("EchoHostLive security & bridge helpers", () => {
               workspacePath,
               existingThreadId: unavailableThread,
               mcpUrl: "http://127.0.0.1:49123/api/echo/mcp",
-              bearerToken: "test",
+              scope: "root",
+              brief: () => "Root",
+              issue: () => {
+                throw new Error("unexpected issue");
+              },
             }),
           ).rejects.toEqual(readFailure);
           await expect(ensure(unavailableThread)).rejects.toEqual(readFailure);
@@ -829,7 +907,13 @@ describe("EchoHostLive security & bridge helpers", () => {
           expect((await ensure(unavailableThread)).threadId).toBe(unavailableThread);
           expect(dispatchedCommands).toEqual([]);
 
-          for (const id of [deletedThread, missingThread]) {
+          expect((await ensure(planThread)).threadId).toBe(planThread);
+          expect(dispatchedCommands.at(-1)).toMatchObject({
+            type: "thread.interaction-mode.set",
+            threadId: planThread,
+            interactionMode: "default",
+          });
+          for (const id of [deletedThread, missingThread, worktreeThread]) {
             const replacement = await ensure(id);
             expect(replacement.threadId).not.toBe(id);
             expect(dispatchedCommands.at(-1)).toMatchObject({
@@ -838,7 +922,61 @@ describe("EchoHostLive security & bridge helpers", () => {
               projectId: projId,
             });
           }
-          expect(dispatchedCommands).toHaveLength(2);
+          expect(dispatchedCommands).toHaveLength(4);
+          // A native Project may have been redirected since the launch was approved.
+          const launch = {
+            kind: "launch_thread",
+            purpose: "helper",
+            prompt: "Check progress",
+            provider: "claudeAgent",
+            model: "claude-sonnet-4-6",
+            environmentId: host.masterEnvironmentId,
+            projectId: T3ProjectId.make("echo_helper_example"),
+          } as const;
+          for (const runtimeMode of ["approval-required", "full-access"] as const) {
+            await expect(
+              host.executeMasterEffect!({ ...launch, runtimeMode }, "try-helper"),
+            ).rejects.toThrow(/isolated helper/);
+          }
+          const worker = {
+            ...launch,
+            projectId: workerProject,
+            purpose: "work",
+            workerReport: WORKER_REPORT_SCHEMA_TAG,
+          } as const;
+          const receipt = await host.executeMasterEffect!(worker, "start");
+          expect(receipt).toEqual({ threadId: workerThread, runId: "initial" });
+          expect(launches[0]?.initialMessage).toEqual({
+            messageId: "msg_start",
+            text: worker.prompt,
+            attachments: [],
+            outputSchema: WORKER_REPORT_JSON_SCHEMA,
+          });
+          await host.executeMasterEffect!({ ...worker, purpose: "review" }, "review");
+          expect(launches[1]?.initialMessage?.outputSchema).toBeUndefined();
+          for (activeWorker of [false, true]) {
+            const result = await host.executeMasterEffect!(
+              {
+                kind: "send_message",
+                threadId: workerThread,
+                environmentId: worker.environmentId,
+                message: "Continue",
+                workerReport: WORKER_REPORT_SCHEMA_TAG,
+              },
+              activeWorker ? "queue" : "next",
+            );
+            const request = dispatchedCommands.at(-1)!;
+            expect(result.runId).toBe("run_test_" + dispatchedCommands.length);
+            expect(request).toMatchObject({
+              type: "message.dispatch",
+              threadId: workerThread,
+              text: "Continue",
+              dispatchMode: { type: activeWorker ? "queue_after_active" : "start_immediately" },
+              outputSchema: WORKER_REPORT_JSON_SCHEMA,
+            });
+            expect(request.deliveryIntent).toBeUndefined();
+            expect(request.explicitQueue).toBe(activeWorker || undefined);
+          }
         });
 
         // 1. Automated wake with notification -> createdBy="agent", queue_after_active, NO deliveryIntent, native notification
@@ -873,8 +1011,11 @@ describe("EchoHostLive security & bridge helpers", () => {
 
       await Effect.runPromise(program);
 
-      const messageDispatches = dispatchedCommands.filter((c) => c.type === "message.dispatch");
+      const messageDispatches = dispatchedCommands.filter(
+        (c) => c.type === "message.dispatch" && c.threadId === thrId,
+      );
       expect(messageDispatches).toHaveLength(2);
+      expect(messageDispatches.every((c) => !c.outputSchema)).toBe(true);
 
       // Automated wake assertions (must satisfy Orchestrator.ts:8197-8212)
       const wakeCmd = messageDispatches[0]!;

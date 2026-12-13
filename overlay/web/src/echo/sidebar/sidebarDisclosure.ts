@@ -1,8 +1,10 @@
 import type { SpaceId } from "@echo/contracts";
 import { useSyncExternalStore } from "react";
 import { useEcho } from "../EchoProvider";
+import { goalsScopeForPaused } from "./outline";
+import type { OutlineSection } from "./useSidebarOutline";
 
-type Section = "active" | "paused" | "actions" | "spaces" | "goals";
+type Section = "active" | OutlineSection;
 const key = "echo.sidebar.disclosures.v1";
 const listeners = new Set<() => void>();
 
@@ -12,7 +14,7 @@ function read() {
     const saved: unknown = JSON.parse(window.localStorage.getItem(key) ?? "{}");
     if (saved && typeof saved === "object") {
       for (const [id, value] of Object.entries(saved)) {
-        if (typeof value === "boolean") values.set(id, value);
+        if (typeof value === "boolean" && !goalsScopeForPaused(id)) values.set(id, value);
       }
     }
   } catch {
@@ -47,19 +49,10 @@ function persist() {
   for (const notify of listeners) notify();
 }
 
-export function resetSidebarDisclosures() {
-  choices.clear();
-  persist();
-}
-
-export function useHasSidebarDisclosures() {
-  return useSyncExternalStore(subscribe, () => choices.size > 0);
-}
-
 export function useSidebarDisclosure(spaceId: SpaceId | null, section: Section) {
   const { activeMasterEnvironmentId } = useEcho();
   const id = JSON.stringify([activeMasterEnvironmentId, spaceId, section]);
-  const defaultExpanded = section !== "paused" && section !== "active";
+  const defaultExpanded = section !== "active";
   const expanded = useSyncExternalStore(subscribe, () => choices.get(id) ?? defaultExpanded);
   const setExpanded = (value: boolean) => {
     if (value === defaultExpanded) choices.delete(id);

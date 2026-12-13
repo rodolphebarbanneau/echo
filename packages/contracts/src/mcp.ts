@@ -279,6 +279,12 @@ export type McpEffectResult = typeof McpEffectResult.Type;
 export const ECHO_MCP_TOOL_NAMES = [
   "echo_get_context",
   "echo_read_thread",
+  "echo_read_worker_result",
+  "echo_account_item",
+  "echo_read_route",
+  "echo_report_route",
+  "echo_acknowledge_route",
+  "echo_read_operation",
   "echo_read_action",
   "echo_create_action",
   "echo_update_action",

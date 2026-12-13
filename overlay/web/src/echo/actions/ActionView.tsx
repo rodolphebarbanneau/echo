@@ -74,7 +74,7 @@ import {
   formatSnoozedUntilLabel,
   acceptsActionReply,
   actionDecision,
-  isThreadDecision,
+  canAskAboutDecision,
   canReopenAction,
   resolveRecommendedOptionId,
   type SnoozePreset,
@@ -379,7 +379,7 @@ function ActionViewContent({
 
   const isOpenAction = activeAction !== null && activeAction.status === "open";
   const decision = actionDecision(activeAction);
-  const canAsk = isOpenAction && !isThreadDecision(decision);
+  const canAsk = isOpenAction && canAskAboutDecision(decision);
   const isSingleStepOpen = isOpenAction && !decision && activeAction.steps.length === 0;
   const isMultiStepOpen = isOpenAction && !decision && activeAction.steps.length > 0;
   const optionCount = activeAction?.options.length ?? 0;
@@ -502,7 +502,7 @@ function ActionViewContent({
         ...payload,
         ...(!decision && attachedSideChatNote ? { sideChatNote: attachedSideChatNote } : {}),
       };
-      await mutate<Action>(ECHO_RPC_METHODS.actionsResolve, {
+      const saved = await mutate<Action>(ECHO_RPC_METHODS.actionsResolve, {
         actionId: action.id,
         resolution,
         ...(ruleCheck.text ? { saveRuleText: ruleCheck.text } : {}),
@@ -515,8 +515,12 @@ function ActionViewContent({
       sideChat.clearAttached();
       setPickingOptionId(null);
 
-      if (decision) {
-        toastManager.add({ title: "Decision recorded", description: action.ask, type: "success" });
+      if (decision || saved.deliveryId) {
+        toastManager.add(
+          saved.deliveryId
+            ? { title: "Answer saved", description: "Echo is tracking delivery to the worker." }
+            : { title: "Decision recorded", description: action.ask, type: "success" },
+        );
         queue.advance();
         return;
       }
@@ -836,7 +840,11 @@ function ActionViewContent({
       space={activeSpace ?? (activeAction?.spaceId ? undefined : null)}
       label={activeAction?.ask ?? (missingSelectedAction ? "Not found" : "Actions")}
       icon={<InboxIcon />}
-      current={activeAction && <ActionTitleMenu action={activeAction} actions={queue.actions} onSelect={queue.go} />}
+      current={
+        activeAction && (
+          <ActionTitleMenu action={activeAction} actions={queue.actions} onSelect={queue.go} />
+        )
+      }
     />
   );
 
@@ -858,63 +866,60 @@ function ActionViewContent({
 
   // On short screens the choices scroll with the evidence so the reply
   // field, context controls and a readable portion of the page all fit.
-  const optionRows = isSingleStepOpen && activeAction.options.length > 0 ? (
-    <div role="group" aria-label="Action options">
-      {activeAction.options.map((opt, idx) => {
-        const isRecommended = opt.id === recommendedOptionId;
-        const isPicking = pickingOptionId === opt.id;
-        const subtitle = isRecommended
-          ? activeAction.recommendation?.rationale ||
-            (opt.hint && opt.hint !== opt.label ? opt.hint : null)
-          : opt.hint && opt.hint !== opt.label
-            ? opt.hint
-            : null;
+  const optionRows =
+    isSingleStepOpen && activeAction.options.length > 0 ? (
+      <div role="group" aria-label="Action options">
+        {activeAction.options.map((opt, idx) => {
+          const isRecommended = opt.id === recommendedOptionId;
+          const isPicking = pickingOptionId === opt.id;
+          const subtitle = isRecommended
+            ? activeAction.recommendation?.rationale ||
+              (opt.hint && opt.hint !== opt.label ? opt.hint : null)
+            : opt.hint && opt.hint !== opt.label
+              ? opt.hint
+              : null;
 
-        return (
-          <button
-            key={opt.id}
-            type="button"
-            aria-pressed={isPicking}
-            disabled={
-              busy || (pickingOptionId !== null && !isPicking)
-            }
-            onClick={() => pickOptionWithBeat(activeAction, opt.id)}
-            className={cn(
-              "group flex w-full cursor-pointer items-start gap-2.5 rounded-md bg-transparent px-2 py-1.5 text-left outline-none transition-colors hover:bg-muted/30 focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-primary/25 disabled:pointer-events-none disabled:opacity-50",
-              isPicking && "bg-muted/30 text-foreground",
-            )}
-          >
-            <span className="pointer-events-none flex h-5 shrink-0 items-center">
-              <ActionOptionRadio checked={isPicking} />
-            </span>
-            <div className="flex min-w-0 flex-1 flex-col gap-0.5">
-              <span className="flex flex-wrap items-center gap-2">
-                <span className="text-sm font-medium text-foreground">
-                  {opt.label}
+          return (
+            <button
+              key={opt.id}
+              type="button"
+              aria-pressed={isPicking}
+              disabled={busy || (pickingOptionId !== null && !isPicking)}
+              onClick={() => pickOptionWithBeat(activeAction, opt.id)}
+              className={cn(
+                "group flex w-full cursor-pointer items-start gap-2.5 rounded-md bg-transparent px-2 py-1.5 text-left outline-none transition-colors hover:bg-muted/30 focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-primary/25 disabled:pointer-events-none disabled:opacity-50",
+                isPicking && "bg-muted/30 text-foreground",
+              )}
+            >
+              <span className="pointer-events-none flex h-5 shrink-0 items-center">
+                <ActionOptionRadio checked={isPicking} />
+              </span>
+              <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+                <span className="flex flex-wrap items-center gap-2">
+                  <span className="text-sm font-medium text-foreground">{opt.label}</span>
+                  {isRecommended ? (
+                    <span className="inline-flex items-center gap-1 text-xs font-medium text-success-foreground">
+                      <SparklesIcon className="size-3" />
+                      <span>Recommended</span>
+                    </span>
+                  ) : null}
                 </span>
-                {isRecommended ? (
-                  <span className="inline-flex items-center gap-1 text-xs font-medium text-success-foreground">
-                    <SparklesIcon className="size-3" />
-                    <span>Recommended</span>
+                {subtitle ? (
+                  <span className="text-2xs leading-relaxed text-pretty text-muted-foreground">
+                    {subtitle}
                   </span>
                 ) : null}
-              </span>
-              {subtitle ? (
-                <span className="text-2xs leading-relaxed text-pretty text-muted-foreground">
-                  {subtitle}
+              </div>
+              {idx < 9 ? (
+                <span className="flex h-5 w-7 shrink-0 items-center justify-center sm:w-6">
+                  <Kbd>{idx + 1}</Kbd>
                 </span>
               ) : null}
-            </div>
-            {idx < 9 ? (
-              <span className="flex h-5 w-7 shrink-0 items-center justify-center sm:w-6">
-                <Kbd>{idx + 1}</Kbd>
-              </span>
-            ) : null}
-          </button>
-        );
-      })}
-    </div>
-  ) : null;
+            </button>
+          );
+        })}
+      </div>
+    ) : null;
 
   return (
     <SidebarInset className="flex h-dvh min-h-0 w-auto flex-1 flex-col overflow-hidden [background-image:none]">
@@ -1281,7 +1286,7 @@ function ActionViewContent({
                         </div>
                       ) : null}
 
-                      {activeAction.resolution?.sideChatNote ? (
+                      {decision !== "manual" && activeAction.resolution?.sideChatNote ? (
                         <div className="flex items-start gap-2 rounded-lg border border-border/70 bg-muted/60 px-3 py-2 text-xs">
                           <PaperclipIcon className="mt-0.5 size-3.5 shrink-0 text-muted-foreground" />
                           <div className="min-w-0 flex-1">
@@ -1357,13 +1362,15 @@ function ActionViewContent({
                   ) : null}
 
                   {/* Inline "Before you answer" side-chat thread (also visible read-only on past Actions for full audit) */}
-                  <AskFirst
-                    sideChat={sideChat}
-                    highlighted={askMode}
-                    readOnly={!canAsk}
-                    canAttach={!decision}
-                    sectionRef={askSectionRef}
-                  />
+                  {decision !== "manual" && (
+                    <AskFirst
+                      sideChat={sideChat}
+                      highlighted={askMode}
+                      readOnly={!canAsk}
+                      canAttach={!decision}
+                      sectionRef={askSectionRef}
+                    />
+                  )}
                   {shortViewport && optionRows && !askMode ? (
                     <ComposerBanner.Root detached variant="info" className="mt-4">
                       <ComposerBanner.Body className="px-2 py-1">{optionRows}</ComposerBanner.Body>
@@ -1441,7 +1448,7 @@ function ActionViewContent({
                       />
                     </div>
                   </ComposerSurface.Host>
-                ) : attachedSideChatNote ? (
+                ) : !decision && attachedSideChatNote ? (
                   /* Attached side-chat note banner for multi-step Actions when Ask composer is closed */
                   <ComposerBanner.Root detached variant="info" className="mb-1.5">
                     <ComposerBanner.Row>
@@ -1463,77 +1470,79 @@ function ActionViewContent({
                   </ComposerBanner.Root>
                 ) : null}
 
-                {/* Rule refinement input when "Do this yourself next time" is checked */}
-                {!decision && saveAsRule && activeAction.spaceId !== null ? (
-                  <div className="surface-glass space-y-1 px-2 pt-2">
-                    <Input
-                      ref={ruleInputRef}
-                      size="compact"
-                      aria-invalid={ruleError}
-                      placeholder={
-                        activeAction.recommendation?.suggestedRule ??
-                        "Describe the rule for future similar situations…"
-                      }
-                      value={ruleText}
-                      disabled={busy}
-                      onChange={(e) => {
-                        setRuleText(e.target.value);
-                        if (ruleError && e.target.value.trim()) setRuleError(false);
-                      }}
-                    />
-                    {ruleError ? (
-                      <p className="text-2xs text-destructive-foreground">
-                        Write a rule to save, or uncheck &ldquo;Do this yourself next time&rdquo;.
-                      </p>
-                    ) : null}
-                  </div>
-                ) : null}
-
-                <ComposerSurface.ContextStrip className="flex-wrap justify-between gap-y-1.5 pb-(--echo-composer-bottom) text-xs">
-                  {!decision && activeAction.spaceId !== null ? (
-                    <label className="flex min-w-0 cursor-pointer items-center gap-2 text-xs text-muted-foreground transition-colors hover:text-foreground">
-                      <Checkbox
-                        checked={saveAsRule}
+                <div data-action-controls="">
+                  {/* Rule refinement input when "Do this yourself next time" is checked */}
+                  {!decision && saveAsRule && activeAction.spaceId !== null ? (
+                    <div className="surface-glass space-y-1 px-2 pt-2">
+                      <Input
+                        ref={ruleInputRef}
+                        size="compact"
+                        aria-invalid={ruleError}
+                        placeholder={
+                          activeAction.recommendation?.suggestedRule ??
+                          "Describe the rule for future similar situations…"
+                        }
+                        value={ruleText}
                         disabled={busy}
-                        onCheckedChange={(checked) => handleToggleSaveRule(Boolean(checked))}
+                        onChange={(e) => {
+                          setRuleText(e.target.value);
+                          if (ruleError && e.target.value.trim()) setRuleError(false);
+                        }}
                       />
-                      <span className="truncate">
-                        Do this yourself next time
-                        {activeAction.recommendation?.suggestedRule ? (
-                          <span className="ml-1 text-foreground/75">
-                            · {activeAction.recommendation.suggestedRule}
-                          </span>
-                        ) : null}
-                      </span>
-                    </label>
+                      {ruleError ? (
+                        <p className="text-2xs text-destructive-foreground">
+                          Write a rule to save, or uncheck &ldquo;Do this yourself next time&rdquo;.
+                        </p>
+                      ) : null}
+                    </div>
                   ) : null}
 
-                  <div className="ms-auto flex max-w-full shrink-0 flex-wrap items-center justify-end gap-1">
-                    {canAsk && !showComposer ? (
-                      <ActionModeToggle asking={false} onToggle={toggleAskMode} disabled={busy} />
+                  <ComposerSurface.ContextStrip className="flex-wrap justify-between gap-y-1.5 pb-(--echo-composer-bottom) text-xs">
+                    {!decision && activeAction.spaceId !== null ? (
+                      <label className="flex min-w-0 cursor-pointer items-center gap-2 text-xs text-muted-foreground transition-colors hover:text-foreground">
+                        <Checkbox
+                          checked={saveAsRule}
+                          disabled={busy}
+                          onCheckedChange={(checked) => handleToggleSaveRule(Boolean(checked))}
+                        />
+                        <span className="truncate">
+                          Do this yourself next time
+                          {activeAction.recommendation?.suggestedRule ? (
+                            <span className="ml-1 text-foreground/75">
+                              · {activeAction.recommendation.suggestedRule}
+                            </span>
+                          ) : null}
+                        </span>
+                      </label>
                     ) : null}
 
-                    <SnoozeMenu
-                      open={snoozeOpen}
-                      onOpenChange={setSnoozeOpen}
-                      disabled={busy}
-                      dueAt={linkedGoal?.dueAt ?? null}
-                      environmentId={activeAction.environmentId}
-                      side="top"
-                      onSelectPreset={(preset) => void snoozeAction(activeAction, preset)}
-                    />
+                    <div className="ms-auto flex max-w-full shrink-0 flex-wrap items-center justify-end gap-1">
+                      {canAsk && !showComposer ? (
+                        <ActionModeToggle asking={false} onToggle={toggleAskMode} disabled={busy} />
+                      ) : null}
 
-                    <Button
-                      variant="ghost-muted"
-                      size="xs"
-                      disabled={busy}
-                      onClick={() => void dismissAction(activeAction)}
-                    >
-                      <XIcon className="size-3.5" />
-                      <span>Dismiss</span>
-                    </Button>
-                  </div>
-                </ComposerSurface.ContextStrip>
+                      <SnoozeMenu
+                        open={snoozeOpen}
+                        onOpenChange={setSnoozeOpen}
+                        disabled={busy}
+                        dueAt={linkedGoal?.dueAt ?? null}
+                        environmentId={activeAction.environmentId}
+                        side="top"
+                        onSelectPreset={(preset) => void snoozeAction(activeAction, preset)}
+                      />
+
+                      <Button
+                        variant="ghost-muted"
+                        size="xs"
+                        disabled={busy}
+                        onClick={() => void dismissAction(activeAction)}
+                      >
+                        <XIcon className="size-3.5" />
+                        <span>Dismiss</span>
+                      </Button>
+                    </div>
+                  </ComposerSurface.ContextStrip>
+                </div>
               </ComposerSurface.Shell>
             </div>
           </footer>

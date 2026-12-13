@@ -52,7 +52,7 @@ diff --git a/apps/web/src/components/Sidebar.tsx b/apps/web/src/components/Sideb
  import { SidebarProjectScopeMenu } from "./sidebar/SidebarProjectScopeMenu";
  import {
    composerDraftHasUserContent,
-@@ -458,17 +464,11 @@
+@@ -458,17 +464,12 @@
    ]).map(threadShellKey);
  }
 
@@ -68,12 +68,22 @@ diff --git a/apps/web/src/components/Sidebar.tsx b/apps/web/src/components/Sideb
  // Separate hooks cache maps independently of later Sidebar hooks and preserve dnd-kit inputs.
  function useSidebarThreads(input: {
 +  readonly activeExpanded: boolean;
++  readonly showWorking: boolean;
 +  readonly assignmentFiltered: boolean;
 +  readonly allThreads: readonly EnvironmentThreadShell[];
    readonly projectScopeKey: string | null;
    readonly scopedProjectKeys: ReadonlySet<string> | null;
    readonly serverConfigs: ReadonlyMap<EnvironmentId, EnvironmentServerConfig>;
-@@ -561,6 +561,10 @@
+@@ -499,7 +500,7 @@
+   const shelfRouteThreadKey = routeRowThreadKey === departingThreadKey ? null : routeRowThreadKey;
+   // Folders already separate the work, so boring mode has no Working shelf.
+   const workingShelfEnabled =
+-    useClientSettings((s) => s.sidebarWorkingShelfEnabled) && folderGroups === null;
++    useClientSettings((s) => s.sidebarWorkingShelfEnabled) && input.showWorking && folderGroups === null;
+   const inboxReturnsVersion = useSyncExternalStore(
+     inboxReturns.subscribe,
+     inboxReturns.getSnapshot,
+@@ -561,6 +562,10 @@
      expanded: settledShelfExpanded,
      visibleCount: settledVisibleCount,
    });
@@ -84,7 +94,7 @@ diff --git a/apps/web/src/components/Sidebar.tsx b/apps/web/src/components/Sideb
    const shelves = deriveThreadListShelves({
      workingThreads,
      snoozedThreads,
-@@ -572,21 +576,21 @@
+@@ -572,21 +577,21 @@
      parkedRouteThreadKey: shelfRouteThreadKey,
      settledLimit: settledVisibleCount,
      isListedSettled: olderSettledShelf.isListed,
@@ -115,7 +125,7 @@ diff --git a/apps/web/src/components/Sidebar.tsx b/apps/web/src/components/Sideb
              projectExpandedById,
              sidebarFolderExpansionKeys(folder.group),
            );
-@@ -594,7 +598,7 @@
+@@ -594,7 +599,7 @@
            // A closed folder previews nothing; either way the open thread stays listed.
            const previewCount = collapsed ? 0 : PROJECT_FOLDER_PREVIEW_COUNT;
            const tail = folder.threads.slice(previewCount);
@@ -124,7 +134,7 @@ diff --git a/apps/web/src/components/Sidebar.tsx b/apps/web/src/components/Sideb
            const listsAll = showAll || hidden.length === 0;
            return {
              group: folder.group,
-@@ -603,7 +607,7 @@
+@@ -603,7 +608,7 @@
                ? folder.threads
                : [
                    ...folder.threads.slice(0, previewCount),
@@ -133,7 +143,7 @@ diff --git a/apps/web/src/components/Sidebar.tsx b/apps/web/src/components/Sideb
                  ],
              hiddenThreads: listsAll ? EMPTY_THREADS : hidden,
              canShowLess: showAll && hidden.length > 0,
-@@ -612,7 +616,7 @@
+@@ -612,7 +617,7 @@
    const orderedThreads = [
      ...pinnedThreads,
      ...(projectFolders === null
@@ -142,7 +152,7 @@ diff --git a/apps/web/src/components/Sidebar.tsx b/apps/web/src/components/Sideb
        : projectFolders.flatMap((folder) => folder.threads)),
      ...visibleWorkingThreads,
      ...visibleSnoozedThreads,
-@@ -630,6 +634,8 @@
+@@ -630,6 +635,8 @@
    }
    return {
      ...partition,
@@ -151,7 +161,7 @@ diff --git a/apps/web/src/components/Sidebar.tsx b/apps/web/src/components/Sideb
      threads,
      searchableThreads: [
        ...pinnedThreads,
-@@ -979,7 +985,8 @@
+@@ -979,7 +986,8 @@
      projectDisplayNameByKey,
      projectIconFallbacksByKey,
    } = useSidebarLookups();
@@ -161,7 +171,7 @@ diff --git a/apps/web/src/components/Sidebar.tsx b/apps/web/src/components/Sideb
    const router = useRouter();
    const { isMobile, setOpenMobile } = useSidebarMobile();
    const keybindings = useAtomValue(primaryServerKeybindingsAtom);
-@@ -1077,14 +1084,13 @@
+@@ -1077,14 +1085,13 @@
    );
    const environmentMachineById = useEnvironmentMachines();
    const projectGroupsRef = useRef(projectGroups);
@@ -177,7 +187,7 @@ diff --git a/apps/web/src/components/Sidebar.tsx b/apps/web/src/components/Sideb
    const [searchHighlightKey, setSearchHighlightKey] = useState<string | null>(null);
    const [scrollActiveSearchResult, setScrollActiveSearchResult] = useState(true);
    const connectedEnvironmentIds = useConnectedEnvironmentIds();
-@@ -1137,9 +1143,22 @@
+@@ -1137,9 +1144,22 @@
    } | null>(null);
    const snoozingThreadKeysRef = useRef(new Set<string>());
    const removeFromSelection = useThreadSelectionStore((s) => s.removeFromSelection);
@@ -201,7 +211,7 @@ diff --git a/apps/web/src/components/Sidebar.tsx b/apps/web/src/components/Sideb
    });
    const routeThreadRef = resolveActiveThreadRouteRef(
      routeTarget,
-@@ -1152,25 +1171,26 @@
+@@ -1152,25 +1172,26 @@
    // The viewport outlives the scope and does not anchor, so a new list starts at the top.
    const setProjectScopeKeys = useStableCallback((keys: readonly string[]) => {
      clearSelection();
@@ -238,7 +248,7 @@ diff --git a/apps/web/src/components/Sidebar.tsx b/apps/web/src/components/Sideb
    const promotingDraftThreadKeys = usePromotingDraftThreadKeys();
    const listedThreads =
      promotingDraftThreadKeys.length === 0
-@@ -1180,10 +1200,13 @@
+@@ -1180,10 +1201,13 @@
              ? asLaunchingThread(thread)
              : thread,
          );
@@ -253,7 +263,7 @@ diff --git a/apps/web/src/components/Sidebar.tsx b/apps/web/src/components/Sideb
    // The open draft's first send names its thread in place; a finalized draft reached by
    // navigation resolves through its redirect instead, and still reveals.
    const routeKeyInPlace = routeDraftThread?.promotedTo != null;
-@@ -1198,24 +1221,8 @@
+@@ -1198,24 +1222,8 @@
          ? null
          : `page:${routeUtilityPathname}`);
 
@@ -280,7 +290,7 @@ diff --git a/apps/web/src/components/Sidebar.tsx b/apps/web/src/components/Sideb
    const projectScopeKey = projectScopeKeys.length === 0 ? null : projectScopeKeys.join("\n");
    const toggleProjectScopeKey = useStableCallback((key: string) =>
      setProjectScopeKeys(
-@@ -1224,16 +1231,6 @@
+@@ -1224,16 +1232,6 @@
          : [...projectScopeKeys, key],
      ),
    );
@@ -297,7 +307,7 @@ diff --git a/apps/web/src/components/Sidebar.tsx b/apps/web/src/components/Sideb
    const revealActiveRow = useActiveRowReveal(routeReveal, routeRevealKey, routeKeyInPlace);
    const [departingThreadKey, setDepartingThreadKey] = useState<string | null>(null);
    if (departingThreadKey !== null && departingThreadKey !== routeThreadKey) {
-@@ -1242,11 +1239,13 @@
+@@ -1242,11 +1240,13 @@
    const departRouteThread = (threadKey: string) => setDepartingThreadKey(threadKey);
    const stayOnRouteThread = (threadKey: string) =>
      setDepartingThreadKey((current) => (current === threadKey ? null : current));
@@ -314,7 +324,7 @@ diff --git a/apps/web/src/components/Sidebar.tsx b/apps/web/src/components/Sideb
    const searchEnvironmentLabels =
      environmentLabelById.size > 1
        ? Object.fromEntries(
-@@ -1257,7 +1256,7 @@
+@@ -1257,7 +1257,7 @@
          )
        : undefined;
    const threadSearch = useThreadSearch(connectedEnvironmentIds, threadSearchQuery, {
@@ -323,7 +333,7 @@ diff --git a/apps/web/src/components/Sidebar.tsx b/apps/web/src/components/Sideb
        ? {}
        : { projectIdsByEnvironment: groupProjectIdsByEnvironment(scopedProjectRefs) }),
      ...(searchEnvironmentLabels === undefined
-@@ -1296,7 +1295,9 @@
+@@ -1296,7 +1296,9 @@
        }),
      });
      const target = entry?.targetProject ?? group;
@@ -334,7 +344,7 @@ diff --git a/apps/web/src/components/Sidebar.tsx b/apps/web/src/components/Sideb
    });
    const handleProjectFolderContextMenu = useStableCallback(
      (
-@@ -1310,7 +1311,7 @@
+@@ -1310,7 +1312,7 @@
          const clicked = await settlePromise(() =>
            api.contextMenu.show(
              [
@@ -343,7 +353,7 @@ diff --git a/apps/web/src/components/Sidebar.tsx b/apps/web/src/components/Sideb
                { id: "copy-path", label: gt`Copy path` },
                ...(canPinProject(group)
                  ? [
-@@ -1348,6 +1349,8 @@
+@@ -1348,6 +1350,8 @@
    const {
      pinnedThreads,
      draggableThreadKeys,
@@ -352,19 +362,20 @@ diff --git a/apps/web/src/components/Sidebar.tsx b/apps/web/src/components/Sideb
      activeThreads,
      workingThreads,
      snoozedThreads,
-@@ -1381,7 +1384,10 @@
+@@ -1381,7 +1385,11 @@
      pinnedKeysById,
      activeKeysById,
    } = useSidebarThreads({
 -    projectScopeKey,
 +    projectScopeKey: spaceScope.listKey(projectScopeKey),
 +    activeExpanded,
++    showWorking: spaceScope.layout.sections.includes("working"),
 +    assignmentFiltered: outsideSpaces || spaceScope.spaceId !== null,
 +    allThreads: spaceScope.allThreads,
      scopedProjectKeys,
      serverConfigs,
      connectedEnvironmentIds,
-@@ -1393,11 +1399,11 @@
+@@ -1393,11 +1401,11 @@
      folderGroups: boringSidebarEnabled
        ? scopedProjectGroups.length === 0
          ? // An archived project keeps a folder for its active threads, below the rest.
@@ -378,7 +389,7 @@ diff --git a/apps/web/src/components/Sidebar.tsx b/apps/web/src/components/Sideb
    });
 
    const setThreadGroups = useSetThreadGroups();
-@@ -1411,7 +1417,8 @@
+@@ -1411,7 +1419,8 @@
          ["settled", settledShelfExpanded ? renderedSettledThreads : []],
        ],
        routeKey: routeRowThreadKey,
@@ -388,7 +399,7 @@ diff --git a/apps/web/src/components/Sidebar.tsx b/apps/web/src/components/Sideb
        settledThreads,
      });
    // Unpin group also covers pinned members the outline hides (other projects, snoozed, settled),
-@@ -1427,7 +1434,7 @@
+@@ -1427,7 +1436,7 @@
    // environment's list does not sit above another's better matches; rows
    // lock in place once multi-environment responses settle or the user navigates.
    const searchCandidates = isSearchingThreads
@@ -397,7 +408,7 @@ diff --git a/apps/web/src/components/Sidebar.tsx b/apps/web/src/components/Sideb
      : searchableThreads;
    const searchProjectTitleOf = (thread: EnvironmentThreadShell) => {
      const project = projectByKey.get(`${thread.environmentId}:${thread.projectId}`);
-@@ -1530,16 +1537,18 @@
+@@ -1530,16 +1539,18 @@
    const settledThreadKeysRef = useRef(settledThreadKeys);
    const snoozedThreadKeysRef = useRef(snoozedThreadKeys);
 
@@ -418,7 +429,7 @@ diff --git a/apps/web/src/components/Sidebar.tsx b/apps/web/src/components/Sideb
    const routeDraftRowKey = `draft:${routeDraftIdForRows}`;
    const routeRowKey = draftIdByRowKey.has(routeDraftRowKey) ? routeDraftRowKey : routeRowThreadKey;
 
-@@ -1564,7 +1573,7 @@
+@@ -1564,7 +1575,7 @@
      return router.navigate({
        to: "/$environmentId/$threadId",
        params: buildThreadRouteParams(threadRef),
@@ -427,7 +438,7 @@ diff --git a/apps/web/src/components/Sidebar.tsx b/apps/web/src/components/Sideb
      });
    };
 
-@@ -1607,7 +1616,7 @@
+@@ -1607,7 +1618,7 @@
      if (isMobile) {
        setOpenMobile(false);
      }
@@ -436,7 +447,7 @@ diff --git a/apps/web/src/components/Sidebar.tsx b/apps/web/src/components/Sideb
    };
 
    const clearThreadSearch = () => {
-@@ -1884,15 +1893,6 @@
+@@ -1884,15 +1895,6 @@
      };
    };
 
@@ -452,7 +463,7 @@ diff --git a/apps/web/src/components/Sidebar.tsx b/apps/web/src/components/Sideb
    // Folder rows drag out to the composer or onto another project's folder. Folders own their
    // order, so nothing sorts in the list.
    const isContextDrag =
-@@ -1967,7 +1967,8 @@
+@@ -1967,7 +1969,8 @@
        (member) => member.environmentId === thread.environmentId,
      );
      if (!row || !members || members.some((member) => member.id === thread.projectId)) return null;
@@ -462,7 +473,7 @@ diff --git a/apps/web/src/components/Sidebar.tsx b/apps/web/src/components/Sideb
      return project ? { row, thread, projectId: project.id } : null;
    };
    const showFolderMoveTarget = (row: HTMLElement | null) => {
-@@ -2055,7 +2056,13 @@
+@@ -2055,7 +2058,13 @@
    // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- publishes committed list data to refs read by stable drag and sweep callbacks
    useLayoutEffect(() => {
      projectGroupsRef.current = projectGroups;
@@ -477,7 +488,7 @@ diff --git a/apps/web/src/components/Sidebar.tsx b/apps/web/src/components/Sideb
      threadByKeyRef.current = threadByKey;
      settledThreadKeysRef.current = settledThreadKeys;
      snoozedThreadKeysRef.current = snoozedThreadKeys;
-@@ -2258,8 +2265,10 @@
+@@ -2258,8 +2267,10 @@
      });
    };
    const hasProjectFolders = projectFolders !== null && projectFolders.length > 0;
@@ -488,7 +499,7 @@ diff --git a/apps/web/src/components/Sidebar.tsx b/apps/web/src/components/Sideb
      !isSearchingThreads &&
      !hasProjectFolders &&
      pinnedThreads.length + activeThreads.length + workingThreads.length + snoozedThreads.length ===
-@@ -2271,8 +2280,8 @@
+@@ -2271,8 +2282,8 @@
        !Object.entries(store.draftThreadsByThreadKey).some(
          ([draftKey, session]) =>
            session.promotedTo == null &&
@@ -499,7 +510,7 @@ diff --git a/apps/web/src/components/Sidebar.tsx b/apps/web/src/components/Sideb
            (draftTerminalLabel(session, draftTerminalLabels) !== null ||
              composerDraftHasUserContent(store.draftsByThreadKey[draftKey])),
        ),
-@@ -2305,7 +2314,7 @@
+@@ -2305,7 +2316,7 @@
              section,
              group,
              // A collapsed group keeps the open thread's row, so the user can see where they are.
@@ -508,7 +519,7 @@ diff --git a/apps/web/src/components/Sidebar.tsx b/apps/web/src/components/Sideb
            },
          ];
        });
-@@ -2327,7 +2336,7 @@
+@@ -2327,7 +2338,7 @@
      items.push({ kind: "marker", marker: "pinned-divider" });
      const activeRows = rowsOf(activeThreads, "active");
      items.push({ kind: "marker", marker: "active-placeholder" });
@@ -517,7 +528,7 @@ diff --git a/apps/web/src/components/Sidebar.tsx b/apps/web/src/components/Sideb
      if (workingThreads.length > 0) {
        items.push({ kind: "marker", marker: "working-header" });
        items.push(...rowsOf(visibleWorkingThreads, "working"));
-@@ -2340,7 +2349,7 @@
+@@ -2340,7 +2351,7 @@
      const settledRows = rowsOf(renderedSettledThreads, "settled");
      items.push({ kind: "marker", marker: "settled-placeholder" });
      items.push(...settledRows);
@@ -526,7 +537,7 @@ diff --git a/apps/web/src/components/Sidebar.tsx b/apps/web/src/components/Sideb
    })();
    // Preserve the list while streamed updates leave order unchanged to retain row memoization.
    const sidebarListItemsKey = sidebarListItemsFresh
-@@ -2390,6 +2399,7 @@
+@@ -2390,6 +2401,7 @@
    // Cache on both fields so layout-key changes trigger the effect even when animate is unchanged.
    const listMotionPass = { layoutKey: listMotionLayoutKey, animate: listMotionAnimate };
    const shelfLayoutKey = [
@@ -534,7 +545,7 @@ diff --git a/apps/web/src/components/Sidebar.tsx b/apps/web/src/components/Sideb
      workingShelfExpanded,
      snoozedShelfExpanded,
      settledShelfExpanded,
-@@ -2919,6 +2929,8 @@
+@@ -2919,6 +2931,8 @@
          ),
        );
        if (clicked._tag === "Failure" || clicked.value === null) return;
@@ -543,7 +554,7 @@ diff --git a/apps/web/src/components/Sidebar.tsx b/apps/web/src/components/Sideb
        const actionTargets =
          clicked.value === "unpin"
            ? pinnedSelectedThreads
-@@ -3137,7 +3149,7 @@
+@@ -3137,7 +3151,7 @@
          // Search results also reach threads in collapsed shelves, which are not rendered rows.
          const thread =
            threadByKeyRef.current.get(threadKey) ??
@@ -552,7 +563,7 @@ diff --git a/apps/web/src/components/Sidebar.tsx b/apps/web/src/components/Sideb
          if (!thread) return;
          const threadWorkspacePath =
            thread.worktreePath ??
-@@ -3155,9 +3167,10 @@
+@@ -3155,9 +3169,10 @@
          );
          // The menu item the user reads decides the action, also when the pop-out closes meanwhile.
          const wasPoppedOut = isThreadPoppedOut(threadRef);
@@ -564,7 +575,7 @@ diff --git a/apps/web/src/components/Sidebar.tsx b/apps/web/src/components/Sideb
                canOperate: readEnvironmentScope(
                  threadRef.environmentId,
                  AuthOrchestrationOperateScope,
-@@ -3197,12 +3210,13 @@
+@@ -3197,12 +3212,13 @@
                },
                snoozePresets,
                confirmsDelete: confirmThreadDelete,
@@ -579,7 +590,7 @@ diff --git a/apps/web/src/components/Sidebar.tsx b/apps/web/src/components/Sideb
          if (
            threadActionRequiresOperate(clicked.value) &&
            !checkThreadOperations([thread], isThreadTriageAction(clicked.value))
-@@ -3403,7 +3417,9 @@
+@@ -3403,7 +3419,9 @@
        const navigateToRowKey = (targetRowKey: string | null) => {
          if (!targetRowKey) return false;
          const targetDraftId = draftIdByRowKey.get(targetRowKey);
@@ -590,7 +601,7 @@ diff --git a/apps/web/src/components/Sidebar.tsx b/apps/web/src/components/Sideb
          if (targetDraftId === undefined && !targetThread) return false;
          event.preventDefault();
          event.stopPropagation();
-@@ -3445,6 +3461,9 @@
+@@ -3445,6 +3463,9 @@
      navigateToDraft,
      navigateToThread,
      orderedRowKeys,
@@ -600,7 +611,7 @@ diff --git a/apps/web/src/components/Sidebar.tsx b/apps/web/src/components/Sideb
      routeRowKey,
      routeThreadRef,
      threadByKey,
-@@ -3460,46 +3479,15 @@
+@@ -3460,46 +3481,15 @@
        )
      : null;
 
@@ -652,7 +663,7 @@ diff --git a/apps/web/src/components/Sidebar.tsx b/apps/web/src/components/Sideb
    const newThreadInProjectShortcutLabel = shortcutLabelForCommand(keybindings, "chat.newLocal");
    return (
      <SidebarFolderDrop>
-@@ -3509,9 +3497,12 @@
+@@ -3509,9 +3499,12 @@
          className="min-h-full"
          fixedHeader={
            <SidebarGroup className="z-[1]">
@@ -666,7 +677,7 @@ diff --git a/apps/web/src/components/Sidebar.tsx b/apps/web/src/components/Sideb
                  <SidebarProjectScopeMenu
                    scopeGroups={scopeGroups}
                    scopedProjectGroups={scopedProjectGroups}
-@@ -3525,18 +3516,13 @@
+@@ -3525,18 +3518,13 @@
                    onOpenProjectSettings={openProjectSettings}
                    onOpenAddProject={openAddProjectCommandPalette}
                  />
@@ -688,7 +699,7 @@ diff --git a/apps/web/src/components/Sidebar.tsx b/apps/web/src/components/Sideb
                searchInputRef={threadSearchInputRef}
                searchQuery={threadSearchQuery}
                onSearchQueryChange={(value) => {
-@@ -3550,10 +3536,16 @@
+@@ -3550,10 +3538,16 @@
                activeSearchResultIndex={activeSearchResultIndex}
                onClearSearch={clearThreadSearch}
              />
@@ -706,7 +717,7 @@ diff --git a/apps/web/src/components/Sidebar.tsx b/apps/web/src/components/Sideb
            {isSearchingThreads ? (
              threadSearchResults.length > 0 ? (
                <DndContext
-@@ -3628,13 +3620,18 @@
+@@ -3628,13 +3622,18 @@
              ) : (
                <p
                  role="status"
@@ -726,7 +737,7 @@ diff --git a/apps/web/src/components/Sidebar.tsx b/apps/web/src/components/Sideb
                </p>
              )
            ) : null}
-@@ -3699,7 +3696,7 @@
+@@ -3699,7 +3698,7 @@
                  snoozedThreadCount={snoozedThreads.length}
                >
                  <ul
@@ -735,7 +746,7 @@ diff --git a/apps/web/src/components/Sidebar.tsx b/apps/web/src/components/Sideb
                    // Presentation flattens VoiceOver's list interaction boundary while preserving descendant
                    // controls.
                    role="presentation"
-@@ -3765,11 +3762,12 @@
+@@ -3765,11 +3764,12 @@
                            }
                            activeGroup={outline?.active}
                            layout={rowLayout}
@@ -749,7 +760,7 @@ diff --git a/apps/web/src/components/Sidebar.tsx b/apps/web/src/components/Sideb
                                ? `shelf:${section}`
                                : undefined)
                            }
-@@ -3878,6 +3876,7 @@
+@@ -3878,6 +3878,7 @@
                            <SidebarThreadGroup
                              key={outline.id}
                              outline={outline}
@@ -757,7 +768,7 @@ diff --git a/apps/web/src/components/Sidebar.tsx b/apps/web/src/components/Sideb
                              canEdit={canOperateThreads(outline.members)}
                              canSettle={canOperateThreads(outline.members, true)}
                              canPin={
-@@ -3901,7 +3900,8 @@
+@@ -3901,7 +3902,8 @@
                                for (const member of outline.members)
                                  attemptUnsnooze(scopeThreadRef(member.environmentId, member.id));
                              }}
@@ -767,7 +778,7 @@ diff --git a/apps/web/src/components/Sidebar.tsx b/apps/web/src/components/Sideb
                              onSettle={() => {
                                if (!checkThreadOperations(outline.members, true)) return;
                                if (outline.section === "settled") {
-@@ -3920,7 +3920,7 @@
+@@ -3920,7 +3922,7 @@
                                    const key =
                                      `${projectRef.environmentId}:${projectRef.projectId}` as const;
                                    const project = projectByKey.get(key);
@@ -776,7 +787,7 @@ diff --git a/apps/web/src/components/Sidebar.tsx b/apps/web/src/components/Sideb
                                      project.archivedAt == null &&
                                      connectedEnvironmentIds.includes(projectRef.environmentId) &&
                                      readEnvironmentThreadGroupsEnabled(projectRef.environmentId) &&
-@@ -3963,6 +3963,7 @@
+@@ -3963,6 +3965,7 @@
                        }
                        if (projectFolders !== null && item.marker === "active-placeholder") {
                          for (const folder of projectFolders) {
@@ -784,7 +795,7 @@ diff --git a/apps/web/src/components/Sidebar.tsx b/apps/web/src/components/Sideb
                            const folderRow = sidebarFolderRowId(folder.group.projectKey);
                            const showMore = !folder.collapsed && folder.hiddenThreads.length > 0;
                            items.push(
-@@ -3971,7 +3972,9 @@
+@@ -3971,7 +3974,9 @@
                                group={folder.group}
                                collapsed={folder.collapsed}
                                hiddenThreads={folder.hiddenThreads}
@@ -795,7 +806,7 @@ diff --git a/apps/web/src/components/Sidebar.tsx b/apps/web/src/components/Sideb
                                onNewThread={startThreadInProjectFolder}
                                onContextMenu={handleProjectFolderContextMenu}
                              />,
-@@ -4027,6 +4030,19 @@
+@@ -4027,6 +4032,19 @@
                            );
                            break;
                          case "pinned-divider":
@@ -815,7 +826,7 @@ diff --git a/apps/web/src/components/Sidebar.tsx b/apps/web/src/components/Sideb
                            items.push(
                              <SidebarDragBoundary
                                key="pinned-divider"
-@@ -4060,7 +4076,7 @@
+@@ -4060,7 +4078,7 @@
                              <SidebarSectionHeader
                                key="working-shelf-header"
                                marker="working-header"
@@ -824,7 +835,7 @@ diff --git a/apps/web/src/components/Sidebar.tsx b/apps/web/src/components/Sideb
                                label={gt({ context: "sidebar section" })`Working`}
                                count={workingThreads.length}
                                toggle={{
-@@ -4075,7 +4091,7 @@
+@@ -4075,7 +4093,7 @@
                              <SidebarSectionHeader
                                key="snoozed-shelf-header"
                                marker="snoozed-header"
@@ -833,7 +844,7 @@ diff --git a/apps/web/src/components/Sidebar.tsx b/apps/web/src/components/Sideb
                                label={gt({ context: "sidebar section" })`Snoozed`}
                                count={snoozedThreads.length}
                                toggle={{
-@@ -4086,15 +4102,16 @@
+@@ -4086,15 +4104,16 @@
                            );
                            break;
                          case "settled-header":
@@ -852,7 +863,7 @@ diff --git a/apps/web/src/components/Sidebar.tsx b/apps/web/src/components/Sideb
                                dragging={from !== null}
                                isDropTarget={dragTargetSection === "settled"}
                                toggle={{
-@@ -4126,7 +4143,7 @@
+@@ -4126,7 +4145,7 @@
                      }
                      return items;
                    })()}
@@ -861,7 +872,7 @@ diff --git a/apps/web/src/components/Sidebar.tsx b/apps/web/src/components/Sideb
                      <li className="list-none">
                        <button
                          type="button"
-@@ -4147,6 +4164,7 @@
+@@ -4147,6 +4166,7 @@
                            ? gt`Loading`
                            : olderSettledShelf.failed
                              ? gt`Could not load older threads. Retry`

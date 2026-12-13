@@ -6,6 +6,21 @@ import { lazy } from "react";
 
 export { cn, newMessageId, newThreadId, normalizeSearchText, randomUUID } from "~/lib/utils";
 export { workspaceAreaProps } from "~/lib/workspaceFocus";
+export { useOwnerWindow } from "~/lib/ownerWindow";
+export { PanelLayoutControls } from "~/components/chat/PanelLayoutControls";
+export { ThreadDetailsCard } from "~/components/chat/ThreadDetailsCard";
+export { OrderedDetailsBlocks } from "~/components/chat/ThreadDetailsBlocks";
+export { ThreadDetailsControl } from "~/components/chat/ThreadDetailsControl";
+export { THREAD_DETAILS_PANEL_LOCKED_ROW_CLASS } from "~/components/chat/threadDetailsPanelStyles";
+export { ThreadDetailsSection } from "~/components/chat/ThreadDetailsSection";
+export { ThreadDetailsContext, ThreadDetailsUsage } from "~/components/chat/ThreadDetailsUsage";
+export { ThreadDetailsTasks } from "~/components/chat/ThreadDetailsTasks";
+export { findLatestTaskList } from "~/session-logic";
+export { selectThreadPanelOpen } from "~/rightPanelStore";
+export { primaryServerKeybindingsAtom } from "~/state/server";
+export { useQuietThreadVisibleTurnItems, useThreadRelationshipShells } from "~/state/entities";
+export { PopoverCreateHandle } from "~/components/ui/popover";
+export { resolveShortcutCommand } from "~/keybindings";
 export { isElectron } from "~/env";
 export { isLocalEnvironmentDisabled } from "~/localEnvironment";
 export { APP_DISPLAY_NAME, APP_VERSION, ECHO_TRADEMARK_NOTICE } from "~/branding";
@@ -28,19 +43,27 @@ export { discardComposerDraft } from "~/lib/discardComposerDraft";
 export { copyThreadReference } from "~/lib/copyThreadReference";
 export { openCommandPalette } from "~/commandPaletteBus";
 export { dispatchCommandPalette, isCommandPaletteMounted } from "~/commandPaletteStore";
-export {
-  draftTerminalLabel,
-  useDraftTerminalLabels,
-} from "~/components/sidebar/SidebarDraftBlock";
+export { draftTerminalLabel, useDraftTerminalLabels } from "~/components/sidebar/SidebarDraftBlock";
 export { ComposerHandleContext } from "~/composerHandleContext";
-export {
-  BackgroundThreadContext,
-  HiddenThreadContext,
-} from "~/components/chat/backgroundThread";
+export { BackgroundThreadContext, HiddenThreadContext } from "~/components/chat/backgroundThread";
 export { GlobalVoiceInputIndicator } from "~/components/chat/GlobalVoiceInputIndicator";
 export { retainThreadFindForRoute } from "~/components/chat/threadFindStore";
 export { ThreadLinkPrompt } from "~/components/promptLinks/ThreadLinkPrompt";
 export { ThreadRouteView } from "~/components/ThreadRouteView";
+export { useOpenThreadFamily } from "~/components/ThreadRouteView";
+export { RelativeTime } from "~/components/RelativeTime";
+export { useSideThreadTrigger } from "~/hooks/useSideThreadTrigger";
+export {
+  resolveSideThreadOpenTarget,
+  type SideThreadOpenIntent,
+} from "@t3tools/client-runtime/side-thread";
+export { threadRuntimeCanArchive } from "@t3tools/client-runtime/state/models";
+export { useEnvironmentScope } from "~/state/session";
+export { useEnvironment } from "~/state/environments";
+export { ThreadSubagentsPanel } from "~/components/chat/ThreadSubagentsPanel";
+export { LinkedThread } from "~/components/chat/LinkedThreadPane";
+export { linkedThreadSurface, linkedThreadRouteParams } from "~/linkedThreadSurface";
+export { useDiffPanelStore } from "~/diffPanelStore";
 export {
   getAppModalReturnThreadTarget,
   isAppModalPage,
@@ -54,7 +77,10 @@ export { ComposerControl, ComposerControlIcon } from "~/components/chat/Composer
 export { ComposerSurface, composerMainSurfaceClassName } from "~/components/chat/ComposerSurface";
 export { forwardWheelToTimeline } from "~/components/chat/timelineMinimapWheel";
 export { isTimelineScrollTarget } from "~/components/chat/timelineScrollTarget";
-export { createPageScrollController, getTimelinePageScrollKey } from "~/components/chat/pageScrollController";
+export {
+  createPageScrollController,
+  getTimelinePageScrollKey,
+} from "~/components/chat/pageScrollController";
 export { CommandBlock } from "~/components/CommandBlock";
 export { ProviderModelPicker } from "~/components/chat/ProviderModelPicker";
 export { TraitsPicker } from "~/components/chat/TraitsPicker";
@@ -104,7 +130,10 @@ export { useOrderWhileOpen } from "~/hooks/useOrderWhileOpen";
 export { ProjectScopeRowIcon as ScopeRowIcon } from "~/components/sidebar/SidebarProjectScopeMenu";
 export { ProjectRowActions } from "~/components/ProjectComboboxRow";
 export { ProjectPinButton, isProjectPinShortcut } from "~/components/ProjectPinButton";
-export { useVirtualizedCombobox, VirtualizedComboboxList } from "~/components/VirtualizedComboboxList";
+export {
+  useVirtualizedCombobox,
+  VirtualizedComboboxList,
+} from "~/components/VirtualizedComboboxList";
 export { SidebarHeaderIconButton } from "~/components/sidebar/SidebarThreadHeader";
 export { ConnectionsSettings } from "~/components/settings/ConnectionsSettings";
 export { AddEnvironmentDialog } from "~/components/settings/AddEnvironmentDialog";
@@ -124,9 +153,7 @@ export { SettingsBreadcrumb } from "~/components/settings/SettingsBreadcrumb";
 export { SettingsGroup } from "~/components/settings/SettingsGroup";
 export { useSettingsRestore } from "~/components/settings/SettingsPanels";
 export { SettingsScopeNotice } from "~/components/settings/SettingsScopeNotice";
-export {
-  SettingsScopeProvider,
-} from "~/components/settings/SettingsScopeContext";
+export { SettingsScopeProvider } from "~/components/settings/SettingsScopeContext";
 export {
   SETTINGS_DEVICE_ONLY_PATHS,
   ScopeMenu as SettingsScopeMenu,
@@ -206,11 +233,7 @@ export {
   ComboboxTrigger,
   useComboboxFilter,
 } from "~/components/ui/combobox";
-export {
-  Collapsible,
-  CollapsiblePanel,
-  CollapsibleTrigger,
-} from "~/components/ui/collapsible";
+export { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "~/components/ui/collapsible";
 export { CollapsibleSectionHeader } from "~/components/ui/collapsible-section-header";
 export {
   Dialog,
@@ -221,6 +244,7 @@ export {
   DialogPanel,
   DialogPopup,
   DialogTitle,
+  DialogTrigger,
 } from "~/components/ui/dialog";
 export {
   Empty,
@@ -336,13 +360,13 @@ export { useFormattingLocale } from "~/i18n/I18nProvider";
 export { formatShortTimestamp, weekStartsOn } from "~/timestampFormat";
 export { msg as t3Msg } from "gt-react";
 export { Toggle, ToggleGroup, ToggleGroupItem } from "~/components/ui/toggle-group";
-export { Tooltip, TooltipPopup, TooltipScrollDismissArea, TooltipTrigger } from "~/components/ui/tooltip";
 export {
-  WizardFooter,
-  WizardHeader,
-  WizardPopup,
-  WizardSteps,
-} from "~/components/ui/wizard";
+  Tooltip,
+  TooltipPopup,
+  TooltipScrollDismissArea,
+  TooltipTrigger,
+} from "~/components/ui/tooltip";
+export { WizardFooter, WizardHeader, WizardPopup, WizardSteps } from "~/components/ui/wizard";
 export {
   readThreadShell,
   useAssistantMessageText,
@@ -380,7 +404,11 @@ export {
   usePrimaryEnvironment,
   usePrimaryEnvironmentId,
 } from "~/state/environments";
-export { readPreparedConnection, useEnvironmentScopeDenied, usePreparedConnection } from "~/state/session";
+export {
+  readPreparedConnection,
+  useEnvironmentScopeDenied,
+  usePreparedConnection,
+} from "~/state/session";
 export { connectionAtomRuntime } from "~/connection/runtime";
 export { appAtomRegistry } from "~/rpc/atomRegistry";
 export { createRuntimeCommand, runAtomCommand } from "@t3tools/client-runtime/state/runtime";

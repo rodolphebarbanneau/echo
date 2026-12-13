@@ -1,9 +1,10 @@
-// oxlint-disable effecttsgo/node-builtin-import -- MCP workspaces require native path checks and synchronous, private token files.
+// oxlint-disable effecttsgo/node-builtin-import -- Internal workspaces need native path checks and ephemeral credential generation.
 import { epochMillis } from "../time.ts";
 import * as Crypto from "node:crypto";
 import * as Fs from "node:fs";
 import * as Path from "node:path";
 import {
+  DEFAULT_SPACE_BUDGETS,
   orchestratorTitle,
   widgetBuilderTitle,
   widgetDisplayTitle,
@@ -13,7 +14,7 @@ import {
   type WidgetRecord,
   type WidgetSlug,
 } from "@echo/contracts";
-import type { EchoHost } from "../host/EchoHost.ts";
+import type { EchoHost, EchoProviderSession, EchoSessionLease } from "../host/EchoHost.ts";
 import { isBuiltinWidgetSlug, type OrchestrationStore } from "../persistence/OrchestrationStore.ts";
 import {
   buildRootOrchestratorBrief,
@@ -22,7 +23,9 @@ import {
 } from "./prompts.ts";
 
 export interface OrchestratorTokenBinding {
+  /** Workspace handles are process-private and never authenticate HTTP requests. */
   readonly token: string;
+  readonly session?: EchoProviderSession;
   readonly scope: "root" | "space" | "widget";
   readonly spaceId: SpaceId | null;
   readonly widgetSlug?: WidgetSlug | null;
@@ -30,7 +33,7 @@ export interface OrchestratorTokenBinding {
 }
 
 const LOCKED_CLAUDE_SETTINGS = {
-  enableAllProjectMcpServers: true,
+  enableAllProjectMcpServers: false,
   permissions: {
     disableBypassPermissionsMode: "disable",
     disableAutoMode: "disable",
@@ -60,8 +63,45 @@ export function isSpaceWorkspaceId(id: string): boolean {
   return /^[a-zA-Z0-9_-]+$/u.test(id) && id.toLowerCase() !== "root";
 }
 
+function removeLegacyRegistration(workspacePath: string): void {
+  // Alpha 7 wrote a long-lived bearer here. Only remove Echo's own registration.
+  const config = Path.join(workspacePath, ".mcp.json");
+  if (Fs.existsSync(config) && Fs.lstatSync(config).isFile()) {
+    const raw = Fs.readFileSync(config, "utf8");
+    let parsed: {
+      mcpServers?: Record<string, { url?: string; headers?: { Authorization?: string } }>;
+    } | null;
+    try {
+      parsed = JSON.parse(raw);
+    } catch (error) {
+      // Old credentials are already invalid. Preserve malformed user files without
+      // allowing an archived workspace to block startup of the whole Master.
+      if (error instanceof SyntaxError) return;
+      throw error;
+    }
+    const servers = parsed?.mcpServers;
+    const echo = servers?.echo;
+    if (
+      parsed &&
+      servers &&
+      typeof echo?.url === "string" &&
+      echo.url.endsWith("/api/echo/mcp") &&
+      typeof echo.headers?.Authorization === "string" &&
+      echo.headers.Authorization.startsWith("Bearer echo_mcp_")
+    ) {
+      delete servers.echo;
+      if (!Object.keys(servers).length && Object.keys(parsed).length === 1) {
+        Fs.unlinkSync(config);
+      } else {
+        Fs.writeFileSync(config, JSON.stringify(parsed, null, 2), "utf8");
+      }
+    }
+  }
+}
+
 function writeLockedWorkspaceFiles(workspacePath: string, briefContent: string): void {
   Fs.mkdirSync(workspacePath, { recursive: true });
+  removeLegacyRegistration(workspacePath);
 
   // Write standing brief for Claude (CLAUDE.md), Codex/OpenCode (AGENTS.md), and Gemini (GEMINI.md)
   Fs.writeFileSync(Path.join(workspacePath, "CLAUDE.md"), briefContent, "utf8");
@@ -102,13 +142,14 @@ function hashMcpToken(token: string): string {
 
 /**
  * Manages Master-side orchestrator workspaces, standing briefs, restricted provider
- * tool permissions, per-space MCP bearer tokens (I7, I10), and thread rotation (Spec 5.3).
+ * tool permissions, provider-session credentials (I7, I10), and thread rotation (Spec 5.3).
  */
 export class OrchestratorThreads {
   private readonly host: EchoHost;
   private readonly store: OrchestrationStore;
   private readonly workspaces = new Map<WorkspaceKey, WorkspaceRegistration>();
   private readonly tokensByHash = new Map<string, OrchestratorTokenBinding>();
+  private readonly turns = new Map<ThreadId, { runId: string; calls: number }>();
   private readonly pendingWorkspaceInits = new Map<
     WorkspaceKey,
     Promise<OrchestratorTokenBinding>
@@ -118,6 +159,21 @@ export class OrchestratorThreads {
   constructor(host: EchoHost, store: OrchestrationStore) {
     this.host = host;
     this.store = store;
+    // Retire previous credentials in archived and deleted workspaces, too. Never follow links.
+    for (const name of ["orchestrators", "widget-builders"]) {
+      const root = Path.join(host.echoHome, name);
+      if (!Fs.existsSync(root) || !Fs.lstatSync(root).isDirectory()) continue;
+      for (const entry of Fs.readdirSync(root, { withFileTypes: true })) {
+        if (entry.isDirectory()) removeLegacyRegistration(Path.join(root, entry.name));
+      }
+    }
+  }
+
+  close(): void {
+    this.tokensByHash.clear();
+    this.workspaces.clear();
+    this.turns.clear();
+    this.pendingWorkspaceInits.clear();
   }
 
   getRootThreadId(): ThreadId | null {
@@ -149,10 +205,57 @@ export class OrchestratorThreads {
     }
   }
 
-  /** Resolves a bearer token sent to `/api/echo/mcp` into its locked space scope (I7). */
+  /** Internal lookup for workspace lifetime checks and provider leases. */
   resolveMcpToken(bearerToken: string): OrchestratorTokenBinding | null {
     if (!bearerToken) return null;
     return this.tokensByHash.get(hashMcpToken(bearerToken)) ?? null;
+  }
+
+  /** Only the native provider bridge, never an RPC caller, can issue a lease. */
+  issueProviderSession(
+    workspace: OrchestratorTokenBinding,
+    session: EchoProviderSession,
+  ): EchoSessionLease {
+    if (workspace.session || this.resolveMcpToken(workspace.token) !== workspace) {
+      throw new Error("This Echo workspace has been revoked.");
+    }
+    for (const [hash, old] of this.tokensByHash) {
+      if (
+        old.session?.threadId === session.threadId ||
+        (old.session &&
+          !session.clarification &&
+          !old.session.clarification &&
+          old.workspacePath === workspace.workspacePath)
+      ) {
+        this.tokensByHash.delete(hash);
+      }
+    }
+    const token = `echo_session_${Crypto.randomBytes(32).toString("base64url")}`;
+    const hash = hashMcpToken(token);
+    this.tokensByHash.set(hash, { ...workspace, token, session });
+    return {
+      token,
+      revoke: () => {
+        this.tokensByHash.delete(hash);
+      },
+    };
+  }
+
+  async requireActiveTurn(binding: OrchestratorTokenBinding) {
+    if (!binding.session) return; // Local engine calls already have an in-process capability.
+    const { threadId, activeRun } = binding.session;
+    const runId = await activeRun();
+    if (!runId || this.resolveMcpToken(binding.token) !== binding) {
+      throw new Error("This Echo provider session is inactive. Start a new turn.");
+    }
+    const limit =
+      (binding.spaceId && this.store.getPolicy(binding.spaceId)?.budgets) || DEFAULT_SPACE_BUDGETS;
+    const last = this.turns.get(threadId);
+    const calls = last?.runId === runId ? last.calls : 0;
+    if (calls >= limit.maxToolCallsPerRun)
+      throw new Error("Tool call budget exceeded for this turn.");
+    this.turns.set(threadId, { runId, calls: calls + 1 });
+    return runId;
   }
 
   /** Revoke registered and still-registering workspaces without deleting the user's T3 threads. */
@@ -167,6 +270,7 @@ export class OrchestratorThreads {
           ? binding.widgetSlug === scope.widgetSlug
           : binding.spaceId === scope.spaceId
       ) {
+        if (binding.session) this.turns.delete(binding.session.threadId);
         this.tokensByHash.delete(hash);
       }
     }
@@ -234,7 +338,7 @@ export class OrchestratorThreads {
   /**
    * Ensures `<echo-home>/orchestrators/<scope>/` exists with standing brief,
    * restricted provider permission files (no shell/file writes/network),
-   * and a freshly registered per-space MCP token in Master settings (I10).
+   * and a Master-local capability issuer for native sessions (I10).
    */
   async ensureOrchestratorWorkspace(spaceId: SpaceId | null): Promise<OrchestratorTokenBinding> {
     const workspacePath = this.orchestratorWorkspacePath(spaceId);
@@ -259,6 +363,13 @@ export class OrchestratorThreads {
     return this.registerWorkspace(
       spaceId,
       { scope: spaceId === null ? "root" : "space", spaceId, widgetSlug: null, workspacePath },
+      () =>
+        spaceId === null
+          ? buildRootOrchestratorBrief()
+          : buildSpaceOrchestratorBrief({
+              spaceName: this.store.getSpace(spaceId)?.name ?? spaceId,
+              spaceId,
+            }),
       title,
       existingThreadId,
     );
@@ -266,7 +377,7 @@ export class OrchestratorThreads {
 
   /**
    * Ensures `<echo-home>/widget-builders/<slug>/` exists with a dedicated widget builder brief,
-   * locked `.claude/settings.local.json`, and a dedicated widget-scoped MCP bearer token (I7, I10).
+   * locked provider settings and widget-scoped session authorization (I7, I10).
    */
   async ensureWidgetBuilderWorkspace(
     slug: WidgetSlug,
@@ -296,6 +407,7 @@ export class OrchestratorThreads {
     return this.registerWorkspace(
       `widget:${slug}`,
       { scope: "widget", spaceId: null, widgetSlug: slug, workspacePath },
+      () => briefContent,
       title,
       existingThreadId,
     );
@@ -304,6 +416,7 @@ export class OrchestratorThreads {
   private async registerWorkspace(
     key: WorkspaceKey,
     scope: Omit<OrchestratorTokenBinding, "token">,
+    brief: () => string,
     title: string,
     existingThreadId: ThreadId | null,
   ): Promise<OrchestratorTokenBinding> {
@@ -318,22 +431,28 @@ export class OrchestratorThreads {
     if (inFlight) return inFlight;
 
     const initPromise = (async (): Promise<OrchestratorTokenBinding> => {
-      const token = `echo_mcp_${Crypto.randomBytes(24).toString("hex")}`;
+      const token = `echo_workspace_${Crypto.randomBytes(24).toString("hex")}`;
       const tokenHash = hashMcpToken(token);
       const binding: OrchestratorTokenBinding = { ...scope, token };
-      // Accept immediate probes but cache the workspace only after registration succeeds.
+      // Registration may race an archive. Never publish a revoked workspace.
       this.tokensByHash.set(tokenHash, binding);
       const mcpUrl = `${this.host.masterLoopbackUrl.replace(/\/+$/, "")}/api/echo/mcp`;
       try {
         await this.host.registerOrchestratorMcp({
           workspacePath: scope.workspacePath,
           mcpUrl,
-          bearerToken: token,
+          scope: scope.scope,
+          brief,
+          issue: (session) => this.issueProviderSession(binding, session),
           title,
           existingThreadId,
         });
       } catch (err) {
-        this.tokensByHash.delete(tokenHash);
+        if (this.resolveMcpToken(binding.token) === binding) {
+          for (const [hash, entry] of this.tokensByHash) {
+            if (entry.workspacePath === binding.workspacePath) this.tokensByHash.delete(hash);
+          }
+        }
         throw err;
       }
       if (!this.tokensByHash.has(tokenHash))

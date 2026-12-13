@@ -69,6 +69,12 @@ export function ActionDecisionPanel({
   }
   const destructive = action.proposal?.kind === "goal" && action.proposal.operation === "delete";
   function optionHint(id: string) {
+    if (decision === "manual") {
+      if (id === "ready")
+        return "Confirm you finished setup privately. Keep credentials out of chat.";
+      if (id === "blocked") return "Let Echo know setup is still blocked.";
+      return "Stop without confirming access.";
+    }
     if (decision === "permission") {
       return id === "approve"
         ? "Allow the worker to proceed with this request."

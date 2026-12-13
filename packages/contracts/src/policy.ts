@@ -20,6 +20,40 @@ export const OrchestratorProfile = Schema.Struct({
 });
 export type OrchestratorProfile = typeof OrchestratorProfile.Type;
 
+/** Capabilities for coordinator, clarification and builder sessions. Worker availability is
+ * evaluated separately against the worker's own Project and runtime permissions. */
+export function supportsEchoIsolation(driver: string): boolean {
+  return driver === "codex" || driver === "claudeAgent";
+}
+
+export interface EchoProviderCandidate {
+  readonly instanceId: string;
+  readonly driver?: string;
+  readonly enabled?: boolean;
+  readonly installed?: boolean;
+  readonly availability?: string | undefined;
+  readonly auth?: { readonly status: string };
+  readonly status?: string;
+  readonly models: ReadonlyArray<{
+    readonly slug: string;
+    readonly isLegacy?: boolean | undefined;
+  }>;
+}
+
+export function echoProviderReady(candidate: EchoProviderCandidate | null | undefined): boolean {
+  return Boolean(
+    candidate &&
+    candidate.instanceId.trim() &&
+    supportsEchoIsolation(candidate.driver ?? "") &&
+    candidate.enabled === true &&
+    candidate.installed === true &&
+    candidate.availability !== "unavailable" &&
+    candidate.status === "ready" &&
+    candidate.auth?.status === "authenticated" &&
+    candidate.models.some((model) => !model.isLegacy && model.slug.trim()),
+  );
+}
+
 export const SpaceBudgets = Schema.Struct({
   orchestratorRunsPerHour: Schema.Int.check(Schema.isGreaterThanOrEqualTo(1)),
   orchestratorRunsPerDay: Schema.Int.check(Schema.isGreaterThanOrEqualTo(1)),
@@ -91,6 +125,7 @@ export function matchesBranchRule(patterns: readonly string[], branch: string): 
 }
 
 export const DEFAULT_ORCHESTRATOR_PROFILE: OrchestratorProfile = {
-  provider: "claudeAgent",
-  model: "claude-sonnet-4-6",
+  // An empty pair is automatic. Never reinterpret an existing saved account as a default.
+  provider: "",
+  model: "",
 };

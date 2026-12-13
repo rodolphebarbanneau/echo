@@ -6,13 +6,20 @@ import type {
   RunId,
   ThreadId,
 } from "@t3tools/contracts";
-import type { EffectPayload, OrchestratorHistoryPage } from "@echo/contracts";
+import type {
+  EffectPayload,
+  OrchestratorHistoryPage,
+  OrchestratorProfile,
+  SpaceId,
+} from "@echo/contracts";
 import type {
   GatewayDeletionProbe,
   GatewayDiffSnapshot,
   GatewayPullRequestState,
+  GatewayRunQuery,
   GatewayShellDelta,
   GatewayThreadDigest,
+  GatewayWorkerRun,
   OrchestratorWakeNotification,
 } from "../fleet/T3Gateway.ts";
 
@@ -22,6 +29,20 @@ export interface EchoAuthenticatedUser {
   readonly scopes: ReadonlyArray<AuthEnvironmentScope>;
   /** Reachable HTTP(S) origin observed on the incoming RPC request (e.g. a VPS or Tailscale URL). */
   readonly requestOrigin?: string;
+}
+
+/** Trusted native adapter input. Neither thread identity nor the active run comes from MCP arguments. */
+export interface EchoProviderSession {
+  readonly threadId: ThreadId;
+  readonly providerInstanceId: string;
+  readonly providerSessionId: string;
+  readonly clarification: boolean;
+  readonly activeRun: () => Promise<RunId | null>;
+}
+
+export interface EchoSessionLease {
+  readonly token: string;
+  readonly revoke: () => void;
 }
 
 /**
@@ -51,14 +72,35 @@ export interface EchoHost {
     readonly title: string;
     readonly existingThreadId: ThreadId | null;
   }) => Promise<void>;
-  /** Registers or updates Echo's loopback MCP server entry for an orchestrator workspace in Master settings (I10). */
+  /** Register a capability issuer in the Master process. No bearer is stored in a Project or workspace. */
   readonly registerOrchestratorMcp: (input: {
     readonly workspacePath: string;
     readonly mcpUrl: string;
-    readonly bearerToken: string;
+    readonly scope: "space" | "root" | "widget";
+    readonly brief: () => string;
+    readonly issue: (session: EchoProviderSession) => EchoSessionLease;
     readonly title?: string;
     readonly existingThreadId?: ThreadId | null;
   }) => Promise<void>;
+  readonly interruptMasterRun?: (threadId: ThreadId, runId: RunId) => Promise<void>;
+  /** Implement only with an authorized, isolated classifier with no tools or coordination credentials. */
+  readonly analyzeWorkerReport?: (input: {
+    readonly spaceId: SpaceId;
+    readonly evidence: string;
+    readonly signal: AbortSignal;
+  }) => Promise<unknown>;
+  readonly validateOrchestratorProfile?: (profile: OrchestratorProfile) => Promise<void>;
+  readonly ensureHelperProject?: (spaceId: SpaceId) => Promise<{
+    readonly environmentId: EnvironmentId;
+    readonly projectId: ProjectId;
+  }>;
+  /** Run a clarification on the Master without attaching to, steering or authorizing its parent. */
+  readonly clarify?: (input: {
+    readonly parentThreadId: ThreadId;
+    readonly actionId: string;
+    readonly context: string;
+    readonly question?: string;
+  }) => Promise<{ readonly threadId: ThreadId; readonly answer: string }>;
   /** Issues a dedicated fresh Master pairing credential for an enrolled device (never reuses admin's own session). */
   readonly issueMasterPairingCredential?: (input: {
     readonly label: string;
@@ -83,7 +125,7 @@ export interface EchoHost {
     effect: EffectPayload,
     t3CommandId: string,
     workerModel?: ModelSelection | null,
-  ) => Promise<{ readonly threadId?: ThreadId; readonly detail?: string }>;
+  ) => Promise<{ readonly threadId?: ThreadId; readonly runId?: RunId; readonly detail?: string }>;
   /** Read rotated conversations from the existing Master workspace without starting a thread. */
   readonly listMasterOrchestratorHistory?: (input: {
     readonly workspacePath: string;
@@ -121,7 +163,12 @@ export interface EchoHost {
   readonly readMasterThreadDigest?: (
     threadId: ThreadId,
     maxChars: number,
+    runId?: RunId,
+    offset?: number,
   ) => Promise<GatewayThreadDigest>;
+  readonly readMasterWorkerRuns?: (
+    query: GatewayRunQuery,
+  ) => Promise<ReadonlyArray<GatewayWorkerRun>>;
   /** In-process thread diff reader for Master. */
   readonly readMasterThreadDiff?: (
     threadId: ThreadId,

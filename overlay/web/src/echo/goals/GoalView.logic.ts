@@ -347,6 +347,39 @@ export function formatVerifierSummary(config: VerifierConfig): string | null {
   }
 }
 
+/** The loop preference and schedule survive a pause, but only active goals can wake. */
+export function describeGoalLoop(goal: Pick<Goal, "status" | "loopEnabled" | "loopSchedule">) {
+  if (!goal.loopEnabled) {
+    return {
+      active: false,
+      title: "Loop is off",
+      description: "Turn on to let Echo automatically re-evaluate checks and keep unmet work moving.",
+    };
+  }
+  if (goal.status === "paused") {
+    return {
+      active: false,
+      title: "Loop is paused",
+      description: "Echo will use your saved loop settings when you resume this goal.",
+    };
+  }
+  if (goal.status === "achieved") {
+    return {
+      active: false,
+      title: "Loop has stopped",
+      description: "Echo will use your saved loop settings if you reopen this goal.",
+    };
+  }
+  const cadence = goal.loopSchedule
+    ? `on schedule (${formatLoopScheduleLabel(goal.loopSchedule)})`
+    : "on events only";
+  return {
+    active: true,
+    title: "Loop is active",
+    description: `Echo watches linked threads and wakes ${cadence} until every check is met.`,
+  };
+}
+
 export function formatLoopScheduleLabel(schedule: string | null): string {
   if (!schedule || !schedule.trim()) return "On events only";
   const trimmed = schedule.trim();

@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vite-plus/test";
-import type { EnvironmentId, FleetEnvironment, ProjectId, ThreadId } from "@echo/contracts";
+import type { EnvironmentId, FleetEnvironment, ProjectId, RunId, ThreadId } from "@echo/contracts";
 import { ChangeFeed } from "../api/ChangeFeed.ts";
 import { ActionFactory } from "../engine/ActionFactory.ts";
 import { OrchestrationDatabase } from "../persistence/OrchestrationDatabase.ts";
@@ -17,7 +17,7 @@ function fixture() {
     status: "retrying",
     endpointUrl: "http://127.0.0.1:3773",
     sessionSecretRef: "test",
-    scopes: [],
+    scopes: ["orchestration:read", "orchestration:operate"],
     t3Version: null,
     capabilities: [],
     versionWarning: null,
@@ -30,6 +30,140 @@ function fixture() {
 }
 
 describe("FleetMirror polling", () => {
+  it("reconciles multiple requests after restart without closing on a partial read", async () => {
+    const { db, store, environment, pollShellDelta, mirror } = fixture();
+    const { environmentId } = environment;
+    const threadId = "native" as ThreadId;
+    const projectId = "project" as ProjectId;
+    const respond = (ids: string[], complete: boolean) =>
+      pollShellDelta.mockResolvedValueOnce({
+        environmentId,
+        cursor: 1,
+        threads: [
+          {
+            environmentId,
+            threadId,
+            projectId,
+            title: "Native",
+            status: "waiting",
+            latestRunId: null,
+            branch: null,
+            updatedAt: "2026-01-01T00:00:00.000Z",
+            pendingRequestsComplete: complete,
+            pendingRequests: ids.map((requestId) => ({
+              requestId,
+              kind: "input",
+              source: "t3_request",
+              title: "Continue?",
+              detail: "",
+            })),
+          },
+        ],
+      });
+    try {
+      const space = store.createSpace({ actor: "test", name: "One", color: "#123" });
+      store.addSpaceProject("test", space.id, environmentId, projectId);
+      const factory = new ActionFactory(store);
+      const connect = (listener: FleetMirror) =>
+        listener.onEvent((event) => {
+          factory.handleFleetEvent(event);
+          store.markFleetEventProcessed(event.id);
+        });
+      connect(mirror);
+      respond(["a", "b"], true);
+      await mirror.pollEnvironment(environmentId);
+      expect(store.listActions({ status: "open" })).toHaveLength(2);
+      const resumed = new FleetMirror(store, { pollShellDelta } as unknown as T3Gateway);
+      connect(resumed);
+      respond(["b"], false);
+      await resumed.pollEnvironment(environmentId);
+      expect(store.listActions({ status: "open" })).toHaveLength(2);
+      respond(["b"], true);
+      await resumed.pollEnvironment(environmentId);
+      expect(store.listActions({ status: "open" })).toMatchObject([{ sourceRef: "b" }]);
+      expect(store.listActions({ status: "resolved" })).toMatchObject([
+        { sourceRef: "a", resolvedBy: "external" },
+      ]);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("retries missing output, captures intermediate runs, and replays unprocessed events on restart", async () => {
+    const { db, store, environment, pollShellDelta } = fixture();
+    const { environmentId } = environment;
+    const threadId = "work" as ThreadId;
+    const latestRunId = "c" as RunId;
+    const projectId = "repo" as ProjectId;
+    try {
+      const space = store.createSpace({ actor: "test", name: "One", color: "#123" });
+      store.addSpaceProject("test", space.id, environmentId, projectId);
+      store.upsertManagedThread("user", {
+        environmentId,
+        threadId,
+        spaceId: space.id,
+        launchedByEcho: true,
+        managed: true,
+        purpose: "work",
+        autoFollowUps: 0,
+        reviewRound: 0,
+      });
+      pollShellDelta.mockResolvedValue({
+        environmentId,
+        cursor: 3,
+        threads: [
+          {
+            environmentId,
+            threadId,
+            projectId,
+            title: "Native",
+            status: "completed",
+            latestRunId,
+            branch: null,
+            updatedAt: "2026-01-01T00:00:00.000Z",
+            pendingRequests: [],
+          },
+        ],
+      });
+      const readWorkerRuns = vi
+        .fn<NonNullable<T3Gateway["readWorkerRuns"]>>()
+        .mockRejectedValueOnce(new Error("network"))
+        .mockResolvedValueOnce(
+          ["a", "b", "c"].map((id, i) => ({
+            runId: id as RunId,
+            ordinal: i + 1,
+            status: "completed",
+            latestReply: id,
+            replyTruncated: false,
+            resultDigest: id,
+            completedAt: null,
+          })),
+        );
+      const gateway = { pollShellDelta, readWorkerRuns } as unknown as T3Gateway;
+      const mirror = new FleetMirror(store, gateway);
+      await mirror.pollEnvironment(environmentId);
+      expect(store.latestCapturedRun(environmentId, threadId)).toBeNull();
+      await mirror.pollEnvironment(environmentId);
+      expect(store.latestCapturedRun(environmentId, threadId)).toMatchObject({
+        runId: "c",
+        ordinal: 3,
+      });
+      const resumed = new FleetMirror(store, gateway);
+      const reports: unknown[] = [];
+      resumed.onEvent((event) => {
+        reports.push(event.payload.latestReply);
+        store.markFleetEventProcessed(event.id);
+      });
+      await resumed.pollEnvironment(environmentId);
+      await resumed.pollEnvironment(environmentId);
+      expect(reports).toEqual(["a", "b", "c"]);
+      expect(readWorkerRuns).toHaveBeenCalledTimes(2);
+      expect(store.listUnprocessedFleetEvents(environmentId, threadId)).toHaveLength(0);
+    } finally {
+      db.close();
+    }
+  });
+
   it("routes first observations before native requests and never infers from missing rows", async () => {
     const { db, store, environment, pollShellDelta, mirror } = fixture();
     const { environmentId } = environment;

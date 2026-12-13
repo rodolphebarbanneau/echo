@@ -7,6 +7,7 @@ import type {
   EnvironmentId,
   ProjectId,
   RunId,
+  SpaceId,
   ThreadId,
 } from "@echo/contracts";
 
@@ -22,16 +23,77 @@ export interface GatewayThreadShell extends NativeThreadIdentity {
   readonly title: string;
   readonly status: "idle" | "working" | "waiting" | "completed" | "failed" | "cancelled";
   readonly latestRunId: RunId | null;
+  readonly latestRunStopRequested?: boolean;
+  readonly nativeStatus?: string;
+  readonly activeRunId?: RunId | null;
   readonly latestReply?: string;
   readonly hasPendingWork?: boolean;
   readonly settled?: boolean;
   readonly branch: string | null;
   readonly pendingRequests: ReadonlyArray<GatewayPendingRequest>;
+  /** False means the gateway could read only part of the pending set. */
+  readonly pendingRequestsComplete?: boolean;
+  readonly parentThreadId?: ThreadId;
+  readonly runningSubagentCount?: number;
+  readonly startedAt?: string;
+  readonly failure?: string;
+  readonly completedAt?: string;
   readonly updatedAt: string;
+}
+
+export interface GatewayRunCursor {
+  readonly runId: RunId;
+  readonly ordinal: number | null;
+  readonly resultDigest?: string | null;
+}
+
+export interface GatewayRunQuery {
+  readonly threadId: ThreadId;
+  /** Scope returned by the shell which triggered this read, including explicit null. */
+  readonly projectId?: ProjectId | null;
+  readonly through: RunId;
+  readonly after: GatewayRunCursor | null;
+  /** Echo-created workers have no unrelated history prior to delegation. */
+  readonly fromStart?: boolean;
+  /** Inclusive first run of newly adopted work. Never import personal history. */
+  readonly adoptRunId?: RunId;
+  /** Inclusive native ordinal range for independent source repairs. */
+  readonly firstOrdinal?: number;
+  readonly lastOrdinal?: number;
+  readonly fullHistory?: boolean;
+}
+
+export type WorkerCaptureState = "missing" | "empty" | "unavailable" | "truncated" | "complete";
+
+export interface GatewayWorkerRun {
+  readonly runId: RunId;
+  /** Exact native launch/dispatch correlation. Never infer this from run order. */
+  readonly userMessageId?: string;
+  readonly status: "completed" | "failed" | "cancelled";
+  readonly ordinal: number;
+  readonly completedAt: string | null;
+  readonly requestedAt?: string;
+  readonly nativeStatus?: string;
+  readonly nativeOutput?: unknown;
+  readonly nativeOutputOmitted?: boolean;
+  readonly nativeOutputPending?: boolean;
+  readonly captureState?: WorkerCaptureState;
+  readonly sourceDigest?: string;
+  readonly totalChars?: number;
+  readonly stopActor?: string;
+  readonly latestReply: string;
+  readonly replyTruncated: boolean;
+  readonly resultDigest: string | null;
+  readonly failure?: string;
 }
 
 export interface GatewayPendingRequest {
   readonly requestId: string;
+  readonly runId?: RunId;
+  readonly supportsFeedback?: boolean;
+  readonly subagentId?: string;
+  readonly incomplete?: boolean;
+  readonly backgroundTask?: boolean;
   readonly userOnly?: boolean;
   /** Native-only forms, unlike private requests, need not contain sensitive data. */
   readonly nativeOnly?: boolean;
@@ -54,6 +116,10 @@ export interface GatewayThreadDigest {
   readonly title: string;
   readonly status: string;
   readonly latestReply: string;
+  readonly runId?: RunId | null;
+  readonly nextOffset?: number | null;
+  readonly totalChars?: number;
+  readonly truncated?: boolean;
   readonly pendingRequests: ReadonlyArray<GatewayPendingRequest>;
   readonly changedFiles: ReadonlyArray<{
     readonly path: string;
@@ -175,7 +241,23 @@ export interface T3Gateway {
     environmentId: EnvironmentId,
     threadId: ThreadId,
     maxChars: number,
+    runId?: RunId,
+    offset?: number,
   ) => Promise<GatewayThreadDigest>;
+
+  /** Optional for older test and embedded adapters. Results are ordered oldest first. */
+  readonly readWorkerRuns?: (
+    environmentId: EnvironmentId,
+    query: GatewayRunQuery,
+  ) => Promise<ReadonlyArray<GatewayWorkerRun>>;
+
+  /** Explicit human operations on a remote worker. Not exposed to model tools. */
+  readonly controlRemoteWorker?: (
+    shell: GatewayThreadShell,
+    operation: "guidance" | "stop" | "archive",
+    commandId: string,
+    message?: string,
+  ) => Promise<void>;
 
   readonly readThreadDiff: (
     environmentId: EnvironmentId,
@@ -203,13 +285,8 @@ export interface T3Gateway {
     effect: EffectPayload,
     t3CommandId: string,
     workerModel?: ModelSelection | null,
-  ) => Promise<{ readonly threadId?: ThreadId; readonly detail?: string }>;
-
-  readonly askSideChat: (input: {
-    readonly environmentId: EnvironmentId;
-    readonly threadId: ThreadId;
-    readonly question: string;
-  }) => Promise<{ readonly answer: string; readonly sideChatThreadId: ThreadId | null }>;
+    spaceId?: SpaceId | null,
+  ) => Promise<{ readonly threadId?: ThreadId; readonly runId?: RunId; readonly detail?: string }>;
 
   readonly ensureMasterOrchestratorThread?: (input: {
     readonly existingThreadId: ThreadId | null;

@@ -11,6 +11,7 @@ import type {
 import {
   acceptsActionReply,
   actionDecision,
+  canAskAboutDecision,
   describeActionEffect,
   canReopenAction,
   canBeginAction,
@@ -62,6 +63,41 @@ function makeAction(id: string, overrides: Partial<Action> = {}): Action {
 }
 
 describe("ActionView.logic", () => {
+  it("only accepts explicit confirmation options for private setup", () => {
+    for (const [dedupeKey, kind, alternate] of [
+      ["handoff:a", "input", "blocked"],
+      ["report-question:b", "review", "dismiss"],
+    ] as const) {
+      const action = makeAction("setup", {
+        source: "engine",
+        dedupeKey,
+        kind,
+        options: [
+          { id: "ready", label: "Done" },
+          { id: alternate, label: "Stop" },
+          { id: "approve", label: "Unexpected" },
+        ],
+      });
+      expect(actionDecision(action)).toBe("manual");
+      expect(canAskAboutDecision(actionDecision(action))).toBe(false);
+      expect(resolveRecommendedOptionId(action)).toBeNull();
+      expect(acceptsActionReply(action, { optionId: "ready" })).toBe(true);
+      expect(acceptsActionReply(action, { optionId: alternate })).toBe(true);
+      expect(acceptsActionReply(action, { optionId: "approve" })).toBe(false);
+      expect(acceptsActionReply(action, { optionId: "ready", note: "text" })).toBe(false);
+      expect(acceptsActionReply(action, { answers: {} })).toBe(false);
+      expect(acceptsActionReply({ ...action, options: [] }, { optionId: "ready" })).toBe(false);
+      expect(actionDecision({ ...action, source: "orchestrator" })).toBeNull();
+    }
+    const ordinary = makeAction("question", {
+      source: "engine",
+      dedupeKey: "report-question:c",
+      kind: "input",
+    });
+    expect(canAskAboutDecision(actionDecision(ordinary))).toBe(true);
+    expect(acceptsActionReply(ordinary, { note: "text" })).toBe(true);
+  });
+
   describe("buildSnoozePresets", () => {
     it("includes 30m, 2h, this evening, tomorrow morning, and next week before 18:00", () => {
       // Monday, May 11, 2026 at 10:15 local time
@@ -415,9 +451,13 @@ describe("ActionView.logic", () => {
       expect(actionKindLabel(action)).toBe("Follow-up");
       const excerpt = { ...action, summary: "Update the rele" };
       expect(actionDetailSummary(excerpt)).toBe(message);
-      expect(actionDetailSummary({ ...excerpt, summary: "Review findings" })).toBe("Review findings");
+      expect(actionDetailSummary({ ...excerpt, summary: "Review findings" })).toBe(
+        "Review findings",
+      );
       const gate = "\n\nPolicy gate: Ask first";
-      expect(actionDetailSummary({ ...excerpt, summary: excerpt.summary + gate })).toBe(message + gate);
+      expect(actionDetailSummary({ ...excerpt, summary: excerpt.summary + gate })).toBe(
+        message + gate,
+      );
       expect(formatActionResolution(action)).toEqual({
         headline: "Follow-up sent",
         rationale: "The public API changed.",

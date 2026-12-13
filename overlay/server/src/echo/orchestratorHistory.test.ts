@@ -35,7 +35,10 @@ function session(name: string, created: number, messages: readonly object[] = []
   };
 }
 
-function history(threads: ReturnType<typeof session>[], archivedThreads: ReturnType<typeof session>[]) {
+function history(
+  threads: ReturnType<typeof session>[],
+  archivedThreads: ReturnType<typeof session>[],
+) {
   const reads: ThreadId[] = [];
   const projections = {
     getShellSnapshot: (options: unknown) => {
@@ -69,7 +72,10 @@ describe("Orchestrator history", () => {
         { ...session("personal", 4), id: ThreadId.make("personal") },
         { ...session("manual", 5), creationSource: "web" },
         { ...session("agent", 5), createdBy: "agent" },
-        { ...session("child", 6), lineage: { rootThreadId: previous.id, parentThreadId: previous.id, sideChat: true } },
+        {
+          ...session("child", 6),
+          lineage: { rootThreadId: previous.id, parentThreadId: previous.id, sideChat: true },
+        },
       ],
       [archived, outsider, { ...session("gone", 7), deletedAt: DateTime.makeUnsafe(9) }],
     );
@@ -95,7 +101,10 @@ describe("Orchestrator history", () => {
     expect(reads).toHaveLength(20);
     sessions.push(session("new", 23));
     const next = await page(first.nextCursor);
-    expect(next.conversations.map((item) => item.threadId)).toEqual([sessions[1]!.id, sessions[0]!.id]);
+    expect(next.conversations.map((item) => item.threadId)).toEqual([
+      sessions[1]!.id,
+      sessions[0]!.id,
+    ]);
     expect(next.nextCursor).toBeNull();
     expect(new Set(reads).size).toBe(22);
   });
@@ -109,13 +118,19 @@ describe("Orchestrator history", () => {
           { text: "From another thread", threadId: current },
         ]),
         session("notification", 3, [
-          { text: "# Wake Update\nprivate", createdBy: "agent", notification: { summary: "Build complete" } },
+          {
+            text: "# Wake Update\nprivate",
+            createdBy: "agent",
+            notification: { summary: "Build complete" },
+          },
         ]),
         session("automation", 2, [
           { text: "# Wake Packet\nprivate" },
           { text: "[Context]\nmissing marker" },
           { text: "Agent question", createdBy: "agent" },
           { text: "Send to thread:project:abc:xyz", role: "assistant" },
+          { text: "See thr_clarification_123" },
+          { text: "Bearer echo_session_test" },
         ]),
         session("reply", 1, [{ text: "a".repeat(300), role: "assistant", createdBy: "agent" }]),
       ],

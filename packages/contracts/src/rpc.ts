@@ -47,12 +47,14 @@ import {
   LearnedRuleId,
   NonNegativeInt,
   ProjectId,
+  RunId,
   ThreadId,
   ThreadLinkId,
   TrimmedNonEmptyString,
   WidgetId,
   WidgetSlug,
 } from "./ids.ts";
+import { OrchestratorWork } from "./orchestratorWork.ts";
 import { OrchestratorHistoryPage } from "./orchestratorHistory.ts";
 import { LearnedRule, OrchestratorProfile, SpacePolicy, SpacePolicyPatch } from "./policy.ts";
 import { Space, ManagedThread, SpaceProject, ThreadAssignment } from "./space.ts";
@@ -238,6 +240,8 @@ export const ECHO_RPC_METHODS = {
   rulesToggle: "echo.rules.toggle",
   rulesDelete: "echo.rules.delete",
   orchestratorEnsureThread: "echo.orchestrator.ensureThread",
+  orchestratorWork: "echo.orchestrator.work",
+  workerControl: "echo.orchestrator.worker.control",
   orchestratorHistory: "echo.orchestrator.history",
   orchestratorSend: "echo.orchestrator.send",
   orchestratorSetProfile: "echo.orchestrator.setProfile",
@@ -319,6 +323,8 @@ export const ECHO_RPC_REQUIRED_SCOPES: Record<EchoRpcMethod, AuthEnvironmentScop
   [ECHO_RPC_METHODS.rulesToggle]: AuthSettingsWriteScope,
   [ECHO_RPC_METHODS.rulesDelete]: AuthSettingsWriteScope,
   [ECHO_RPC_METHODS.orchestratorEnsureThread]: AuthOrchestrationOperateScope,
+  [ECHO_RPC_METHODS.orchestratorWork]: AuthOrchestrationReadScope,
+  [ECHO_RPC_METHODS.workerControl]: AuthOrchestrationOperateScope,
   [ECHO_RPC_METHODS.orchestratorHistory]: AuthOrchestrationReadScope,
   [ECHO_RPC_METHODS.orchestratorSend]: AuthOrchestrationOperateScope,
   [ECHO_RPC_METHODS.orchestratorSetProfile]: AuthSettingsWriteScope,
@@ -714,6 +720,27 @@ export const EchoRpcs = RpcGroup.make(
       environmentId: EnvironmentId,
       threadId: ThreadId,
     }),
+    error: EchoRpcError,
+  }),
+  Rpc.make(ECHO_RPC_METHODS.workerControl, {
+    payload: Schema.Struct({
+      mutationId: ClientMutationId,
+      spaceId: SpaceId,
+      environmentId: EnvironmentId,
+      threadId: ThreadId,
+      runId: RunId,
+      operation: Schema.Literals(["guidance", "stop", "archive"]),
+      message: Schema.optionalKey(TrimmedNonEmptyString),
+    }),
+    success: Schema.Struct({ accepted: Schema.Boolean }),
+    error: EchoRpcError,
+  }),
+  Rpc.make(ECHO_RPC_METHODS.orchestratorWork, {
+    payload: Schema.Struct({
+      spaceId: Schema.NullOr(SpaceId),
+      resultId: Schema.optionalKey(TrimmedNonEmptyString),
+    }),
+    success: OrchestratorWork,
     error: EchoRpcError,
   }),
   Rpc.make(ECHO_RPC_METHODS.orchestratorHistory, {

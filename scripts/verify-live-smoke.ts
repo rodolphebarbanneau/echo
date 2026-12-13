@@ -1,20 +1,21 @@
-import { spawn } from "node:child_process";
+import { launchFixture, fixtureBearer } from "./fixture-provider.ts";
+import { verifyFixtureTurns } from "./fixture-turns.ts";
 import * as Fs from "node:fs";
-import { getFreePort, observeMaster } from "./server-process.ts";
+import { getFreePort } from "./server-process.ts";
 import { ECHO_API_VERSION } from "../packages/contracts/src/apiVersion.ts";
 import * as Os from "node:os";
 import * as Path from "node:path";
 import * as Process from "node:process";
 
 const REPO_ROOT = Path.resolve(import.meta.dirname, "..");
-const SERVER_BIN = Path.join(REPO_ROOT, ".build", "t3code", "apps", "server", "dist", "bin.mjs");
+const WEB_CLIENT = Path.join(REPO_ROOT, ".build", "t3code", "apps", "web", "dist", "index.html");
 
 function assert(cond: unknown, msg: string): asserts cond {
   if (!cond) throw new Error(`SMOKE ASSERTION FAILED: ${msg}`);
 }
 
 async function main(): Promise<void> {
-  assert(Fs.existsSync(SERVER_BIN), `Built server binary missing at ${SERVER_BIN}`);
+  assert(Fs.existsSync(WEB_CLIENT), `Built web client missing at ${WEB_CLIENT}`);
   const port = await getFreePort();
   const tmpDir = Fs.mkdtempSync(Path.join(Os.tmpdir(), "echo-live-smoke-"));
   const baseDir = Path.join(tmpDir, "t3");
@@ -24,33 +25,12 @@ async function main(): Promise<void> {
 
   const baseUrl = `http://127.0.0.1:${port}`;
 
-  console.log(`[smoke] Booting built Echo Master server on ${baseUrl} (isolated ${tmpDir})...`);
-  const child = spawn(
-    Process.execPath,
-    [
-      SERVER_BIN,
-      "--host",
-      "127.0.0.1",
-      "--port",
-      String(port),
-      "--base-dir",
-      baseDir,
-      "--no-browser",
-    ],
-    {
-      cwd: tmpDir,
-      env: {
-        ...Process.env,
-        ECHO_HOME: echoHome,
-        T3CODE_NO_BROWSER: "1",
-      },
-      stdio: ["ignore", "pipe", "pipe"],
-    },
-  );
+  console.log(`[smoke] Booting offline Echo Master on ${baseUrl}...`);
+  const fixture = launchFixture(tmpDir, port);
+  const { child } = fixture;
 
   try {
-    const pairingToken = await observeMaster(child).waitForPairing();
-
+    const pairingToken = await fixture.waitForPairing();
     // 1. Check Echo branding & anti-framing headers on SPA HTML (G1, G12)
     const homeRes = await fetch(`${baseUrl}/`);
     assert(homeRes.ok, `Server home returned HTTP ${homeRes.status}`);
@@ -205,15 +185,27 @@ async function main(): Promise<void> {
       return body.result as T;
     };
 
+    for (const scope of [null, spaceId]) {
+      const work = await rpcCall<{
+        workers: unknown[];
+        results: unknown[];
+        pendingReports: number;
+        pendingOperations: number;
+      }>("echo.orchestrator.work", { spaceId: scope });
+      assert(
+        work.workers.length === 0 && work.results.length === 0 &&
+          work.pendingReports === 0 && work.pendingOperations === 0,
+        "Expected an empty worker overview before any native conversation is started.",
+      );
+    }
+    console.log("[smoke] PASS: Root and Space worker overviews loaded before provider setup.");
+
     // 6. Verify loopback-only MCP endpoint + per-space bearer token + I1/I7/I10
     // A Space is provider-independent until its first orchestrator conversation.
     await rpcCall("echo.orchestrator.ensureThread", { mutationId: "smoke_thread", spaceId });
     const mcpConfigPath = Path.join(echoHome, "orchestrators", spaceId, ".mcp.json");
-    assert(Fs.existsSync(mcpConfigPath), `Expected .mcp.json at ${mcpConfigPath}`);
-    const mcpConfig = JSON.parse(Fs.readFileSync(mcpConfigPath, "utf8")) as {
-      mcpServers: { echo: { headers: { Authorization: string } } };
-    };
-    const authHeader = mcpConfig.mcpServers.echo.headers.Authorization;
+    assert(!Fs.existsSync(mcpConfigPath), "A workspace must never contain a provider bearer.");
+    const authHeader = await fixtureBearer(child, Path.dirname(mcpConfigPath));
 
     const mcpListRes = await fetch(`${baseUrl}/api/echo/mcp`, {
       method: "POST",
@@ -227,8 +219,10 @@ async function main(): Promise<void> {
       };
     };
     const toolNames = mcpListBody.result.tools.map((t) => t.name);
-    assert(toolNames.length === 20, `Expected 20 space-scoped MCP tools, got ${toolNames.length}`);
+    assert(toolNames.length === 25, `Expected 25 space-scoped MCP tools, got ${toolNames.length}`);
     for (const name of [
+      "echo_read_worker_result",
+      "echo_read_operation",
       "echo_propose_goal_change",
       "echo_propose_rule",
       "echo_request_assistance",
@@ -331,39 +325,13 @@ async function main(): Promise<void> {
     );
     console.log("[smoke] PASS: Device enrollment + revocation preserves admin session.");
 
-    console.log("\n[smoke] ALL LIVE MASTER SERVER SMOKE CHECKS PASSED!");
+    await verifyFixtureTurns(fixture, baseUrl, cookieHeader);
+    console.log("\n[smoke] ALL OFFLINE MASTER SERVER SMOKE CHECKS PASSED!");
   } finally {
-    if (child.exitCode === null && !child.killed) {
-      const exitPromise = new Promise<void>((resolve) => {
-        child.once("exit", () => resolve());
-      });
-      try {
-        child.kill("SIGTERM");
-      } catch {
-        // ignore already-exited child
-      }
-      let forceTimer: ReturnType<typeof setTimeout> | null = null;
-      await Promise.race([
-        exitPromise,
-        new Promise<void>((resolve) => {
-          forceTimer = setTimeout(() => {
-            if (child.exitCode === null) {
-              try {
-                child.kill("SIGKILL");
-              } catch {
-                // ignore
-              }
-            }
-            resolve();
-          }, 3_000);
-        }),
-      ]);
-      if (forceTimer !== null) clearTimeout(forceTimer);
-    }
     try {
-      Fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
-    } catch {
-      // ignore temp cleanup on Windows
+      await fixture.finish();
+    } finally {
+      await Fs.promises.rm(tmpDir, { recursive: true, force: true, maxRetries: 8, retryDelay: 250 });
     }
   }
 }

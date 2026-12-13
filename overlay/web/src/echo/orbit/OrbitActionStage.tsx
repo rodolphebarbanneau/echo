@@ -41,7 +41,7 @@ import {
   formatSnoozedUntilLabel,
   acceptsActionReply,
   actionDecision,
-  isThreadDecision,
+  canAskAboutDecision,
   canReopenAction,
   resolveRecommendedOptionId,
   type SnoozePreset,
@@ -319,7 +319,7 @@ function OrbitActionStageContent({
 
   const isOpenAction = action !== null && action.status === "open";
   const decision = actionDecision(action);
-  const canAsk = isOpenAction && !isThreadDecision(decision);
+  const canAsk = isOpenAction && canAskAboutDecision(decision);
   const hasSteps = action !== null && action.steps.length > 0;
   const showDecision = Boolean(decision || hasSteps);
   const hasOptions = action !== null && action.options.length > 0;
@@ -927,7 +927,10 @@ function OrbitActionStageContent({
         </aside>
       ) : null}
 
-      <div id="obStage" className={cn("ob-stage topbar-scroll-fade", stacked && "chat-composer-lane")}>
+      <div
+        id="obStage"
+        className={cn("ob-stage topbar-scroll-fade", stacked && "chat-composer-lane")}
+      >
         {/* Left Scrollable Column: Meta Strip, Ask Title, Summary, Real EvidenceBlocks */}
         <div className="ob-stage-left">
           <div className="mx-auto w-full max-w-(--chat-content-max-width) space-y-5">
@@ -1025,7 +1028,9 @@ function OrbitActionStageContent({
               </div>
 
               {/* Bold Ask Title */}
-              <h1 className="font-semibold text-balance wrap-anywhere text-foreground">{action.ask}</h1>
+              <h1 className="font-semibold text-balance wrap-anywhere text-foreground">
+                {action.ask}
+              </h1>
 
               <ActionContinuation action={action} queue={queue} drafts={drafts} busy={busy} />
 
@@ -1060,14 +1065,16 @@ function OrbitActionStageContent({
             ) : null}
 
             {/* Inline "Before you answer" side-chat thread (also visible read-only on past Actions for audit) */}
-            <div data-orbit-action-answer="">
-              <AskFirst
-                sideChat={actionSession.sideChat}
-                highlighted={asking}
-                readOnly={!canAsk}
-                canAttach={!decision}
-              />
-            </div>
+            {decision !== "manual" && (
+              <div data-orbit-action-answer="">
+                <AskFirst
+                  sideChat={actionSession.sideChat}
+                  highlighted={asking}
+                  readOnly={!canAsk}
+                  canAttach={!decision}
+                />
+              </div>
+            )}
           </div>
         </div>
 
@@ -1360,7 +1367,7 @@ function OrbitActionStageContent({
                   </div>
                 ) : null}
 
-                {action.resolution?.sideChatNote ? (
+                {decision !== "manual" && action.resolution?.sideChatNote ? (
                   <div className="rounded-lg border border-border/70 bg-muted/60 px-3 py-2 text-xs">
                     <span className="font-medium text-foreground">Attached context: </span>
                     <span className="whitespace-pre-wrap text-muted-foreground">
@@ -1412,7 +1419,9 @@ function OrbitActionStageContent({
       {canAsk && (
         <footer
           ref={attachComposerOverlay}
-          data-follow-replies={!showDecision && actionSession.sideChat.history.length > 0 ? "" : undefined}
+          data-follow-replies={
+            !showDecision && actionSession.sideChat.history.length > 0 ? "" : undefined
+          }
           className="chat-composer-lane ob-action-footer"
           data-orbit-voice=""
         >

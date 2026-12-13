@@ -192,7 +192,7 @@ export class GoalLoop {
     }
     this.dispatcher.enqueueWake({
       spaceId: goal.spaceId,
-      reason: `goal_loop_manual: run requested for goal "${goal.title}"`,
+      reason: `goal_loop_manual: Goal [${goal.id}] run requested for goal "${goal.title}"`,
       eventIds: [],
       immediate: true,
     });
@@ -207,6 +207,14 @@ export class GoalLoop {
     const pending = snapshot.actions.filter(
       (a) => a.spaceId === spaceId && (a.status === "open" || a.status === "snoozed"),
     );
+    // Each run already has a durable follow-up tracked by WorkerInbox.
+    if (wake.eventIds.some((id) => this.dispatcher.inbox.summary(spaceId, id))) return;
+    if (
+      this.store.database.db
+        .prepare("SELECT 1 FROM worker_operation WHERE wake_id=? AND finished_at IS NULL")
+        .get(wake.id)
+    )
+      return;
     // A decision just raised by this turn is already the next step. An unrelated
     // older Action or worker must not silence another Goal in the same Space.
     if (
@@ -225,10 +233,10 @@ export class GoalLoop {
       )
     )
       return;
-    const requested = snapshot.goals.find(
+    const requested = snapshot.goals.filter(
       (g) => g.spaceId === spaceId && wake.reason.includes(`Goal [${g.id}]`),
     );
-    const goal = (requested ? [requested] : snapshot.goals).find((g) => {
+    const idle = (requested.length ? requested : snapshot.goals).filter((g) => {
       if (g.spaceId !== spaceId || !g.loopEnabled || g.status !== "active" || g.loopSchedule)
         return false;
       const checks = snapshot.checks.filter((c) => c.goalId === g.id && c.status !== "removed");
@@ -264,50 +272,51 @@ export class GoalLoop {
         checks.length === 0 || checks.some((c) => c.status === "active" && !c.met && !c.heldOpen)
       );
     });
-    if (!goal) return;
-    if (!wake.reason.startsWith("follow_through:") && !failed) {
-      this.dispatcher.enqueueWake({
+    for (const goal of idle) {
+      if (!wake.reason.includes(`follow_through: Goal [${goal.id}]`) && !failed) {
+        this.dispatcher.enqueueWake({
+          spaceId,
+          reason: `follow_through: Goal [${goal.id}] still needs a next step. Start a worker or ask a concrete question through an Action. Do not stop at a plan.`,
+        });
+        continue;
+      }
+      const dedupeKey = `stalled_goal:${goal.id}`;
+      this.store.upsertAction("system:goal_loop", {
         spaceId,
-        reason: `follow_through: Goal [${goal.id}] still needs a next step. Start a worker or ask a concrete question through an Action. Do not stop at a plan.`,
+        checkId: null,
+        environmentId: null,
+        threadId: null,
+        source: "engine",
+        sourceRef: goal.id,
+        dedupeKey,
+        kind: "failed",
+        rank: 15,
+        ask: `How should Echo continue “${goal.title}”?`,
+        summary: failed
+          ? "The orchestrator run failed before a worker could take over."
+          : "Echo could not start a worker or identify the next step. You can add context to your answer.",
+        options: [
+          { id: "retry", label: "Plan and start the next step" },
+          { id: "pause", label: "Pause Goal" },
+        ],
+        steps: [],
+        recommendation: null,
+        evidence: [],
+        effect: null,
+        status: "open",
+        snoozedUntil: null,
+        resolvedBy: null,
+        resolution: null,
+        undo: null,
+        resolvedAt: null,
       });
-      return;
     }
-    const dedupeKey = `stalled_goal:${goal.id}`;
-    this.store.upsertAction("system:goal_loop", {
-      spaceId,
-      checkId: null,
-      environmentId: null,
-      threadId: null,
-      source: "engine",
-      sourceRef: goal.id,
-      dedupeKey,
-      kind: "failed",
-      rank: 15,
-      ask: `How should Echo continue “${goal.title}”?`,
-      summary: failed
-        ? "The orchestrator run failed before a worker could take over."
-        : "Echo could not start a worker or identify the next step. You can add context to your answer.",
-      options: [
-        { id: "retry", label: "Plan and start the next step" },
-        { id: "pause", label: "Pause Goal" },
-      ],
-      steps: [],
-      recommendation: null,
-      evidence: [],
-      effect: null,
-      status: "open",
-      snoozedUntil: null,
-      resolvedBy: null,
-      resolution: null,
-      undo: null,
-      resolvedAt: null,
-    });
   }
 
   private evaluateGoalList(goals: ReadonlyArray<Goal>, triggerReason: string): number {
     const snapshot = this.store.getSnapshot();
     const active = new Set(snapshot.spaces.filter((s) => s.status === "active").map((s) => s.id));
-    let wakesTriggered = 0;
+    const bySpace = new Map<SpaceId, string[]>();
 
     for (const goal of goals) {
       if (!active.has(goal.spaceId)) continue;
@@ -324,6 +333,19 @@ export class GoalLoop {
             l.role === "works_for" &&
             this.store.resolveThreadSpace(l.environmentId, l.threadId) === goal.spaceId,
         );
+        if (
+          snapshot.actions.some(
+            (a) =>
+              a.spaceId === goal.spaceId &&
+              (a.status === "open" || a.status === "snoozed") &&
+              (a.checkId === check.id ||
+                a.sourceRef === goal.id ||
+                links.some(
+                  (l) => l.environmentId === a.environmentId && l.threadId === a.threadId,
+                )),
+          )
+        )
+          return false;
         const hasWorkingThread = links.some((link) => {
           const shell = this.mirror.getThreadShell(link.environmentId, link.threadId);
           return (
@@ -335,15 +357,23 @@ export class GoalLoop {
       });
 
       if (idleChecks.length > 0) {
-        this.dispatcher.enqueueWake({
-          spaceId: goal.spaceId,
-          reason: `${triggerReason}: goal "${goal.title}" has ${idleChecks.length} unmet check(s) with no active worker`,
-          eventIds: [],
-        });
-        wakesTriggered += 1;
+        const requests = bySpace.get(goal.spaceId) ?? [];
+        requests.push(`Goal [${goal.id}] "${goal.title.slice(0, 45)}" (${idleChecks.length} idle)`);
+        bySpace.set(goal.spaceId, requests);
       }
     }
 
-    return wakesTriggered;
+    let wakes = 0;
+    for (const [spaceId, requests] of bySpace) {
+      // The wake dispatcher coalesces up to ten requests. Keep each reason under
+      // its 300 character cap so every Goal ID survives even a compact wake.
+      for (let i = 0; i < requests.length; i += 2) {
+        const reason = triggerReason.slice(0, 60) + ": " + requests.slice(i, i + 2).join(", ");
+        if (this.dispatcher.hasReason(spaceId, reason)) continue;
+        this.dispatcher.enqueueWake({ spaceId, reason });
+        wakes++;
+      }
+    }
+    return wakes;
   }
 }

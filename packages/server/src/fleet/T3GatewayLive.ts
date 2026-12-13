@@ -1,32 +1,41 @@
 // oxlint-disable effecttsgo/node-builtin-import -- The native Git bridge and socket transport use Node paths, processes and hashes.
 // oxlint-disable effecttsgo/global-timers -- The native WebSocket promise cancels its deadline when the socket settles.
 // oxlint-disable effecttsgo/global-fetch -- The pairing and session token transport uses the host fetch API and AbortSignal.
-import { nowIso } from "../time.ts";
-import * as Crypto from "node:crypto";
+import * as NodeCrypto from "node:crypto";
 import { runCommandVerifier } from "../proof/runCommandVerifier.ts";
-import * as Path from "node:path";
-import * as Schema from "effect/Schema";
+import { redactCredentials } from "../redaction.ts";
+import * as NodePath from "node:path";
+import { is } from "effect/Schema";
 import {
   AuthAccessTokenType,
   AuthEnvironmentBootstrapTokenType,
+  AuthOrchestrationOperateScope,
+  AuthOrchestrationReadScope,
   AuthTokenExchangeGrantType,
+  CHECKPOINT_DIFF_TRUNCATED_MARKER,
   ORCHESTRATION_PROTOCOL_HEADER,
   ORCHESTRATION_PROTOCOL_VERSION_TEXT,
   ORCHESTRATION_V2_WS_METHODS,
-  OrchestrationV2UserInputQuestion,
-  ThreadGroup,
+  OrchestrationV2DispatchCommandResult,
+  OrchestrationGetFullThreadDiffResult,
   WS_METHODS,
   type AuthEnvironmentScope,
   type ModelSelection,
 } from "@t3tools/contracts";
-import { ROOT_ORCHESTRATOR_TITLE, acceptsStepAnswer, workerThreadTitle } from "@echo/contracts";
+import { ROOT_ORCHESTRATOR_TITLE } from "@echo/contracts";
+import {
+  launchedWorkerRun,
+  prepareWorkerEffect,
+  workerDelivery,
+  workerOutput,
+} from "../engine/workerDispatch.ts";
 import type {
-  ActionStep,
   CommandVerifierConfig,
   EffectPayload,
   EnvironmentId,
   ProjectId,
   RunId,
+  SpaceId,
   ThreadId,
 } from "@echo/contracts";
 import { workerDeletions, type WorkerSnapshot } from "./workerDeletions.ts";
@@ -36,17 +45,29 @@ import type { OrchestrationStore } from "../persistence/OrchestrationStore.ts";
 import type {
   GatewayDeletionProbe,
   GatewayDiffSnapshot,
-  GatewayPendingRequest,
   GatewayPullRequestState,
+  GatewayRunQuery,
   GatewayShellDelta,
   GatewayThreadDigest,
   GatewayThreadShell,
+  GatewayWorkerRun,
   NativeThreadIdentity,
   T3Gateway,
 } from "./T3Gateway.ts";
 
-const isThreadGroup = Schema.is(ThreadGroup);
-const isInputQuestions = Schema.is(Schema.Array(OrchestrationV2UserInputQuestion));
+import {
+  captureWorkerRuns,
+  nativeThreadDigest,
+  nativeThreadShell,
+  needsPendingHistory,
+  resolveRequestResponse,
+  workerRunSelection,
+} from "./nativeProjection.ts";
+export {
+  extractPendingRequestDetail,
+  mapT3ShellStatus,
+  resolveRequestResponse,
+} from "./nativeProjection.ts";
 
 function nativeIdentity(
   environmentId: EnvironmentId,
@@ -72,27 +93,16 @@ function nativeIdentity(
 
 const HTTP_FETCH_TIMEOUT_MS = 15_000;
 const WS_RPC_TIMEOUT_MS = 30_000;
+const isDispatchReceipt = is(OrchestrationV2DispatchCommandResult);
+const isThreadDiff = is(OrchestrationGetFullThreadDiffResult);
 
-export function mapT3ShellStatus(status: string | undefined | null): GatewayThreadShell["status"] {
-  switch (status) {
-    case "queued":
-    case "preparing":
-    case "starting":
-    case "running":
-      return "working";
-    case "waiting":
-      return "waiting";
-    case "completed":
-      return "completed";
-    case "failed":
-      return "failed";
-    case "cancelled":
-    case "interrupted":
-    case "rolled_back":
-      return "cancelled";
-    default:
-      return "idle";
-  }
+function supportsRemoteReportLaunch(config: unknown): boolean {
+  return (
+    typeof config === "object" &&
+    config !== null &&
+    "echoWorkerReportV1" in config &&
+    config.echoWorkerReportV1 === true
+  );
 }
 
 export function normalizeCapabilities(raw: unknown): ReadonlyArray<string> {
@@ -174,203 +184,6 @@ export function parseUnifiedDiffStats(diffText: string): {
   return { files, additions: totalAdditions, deletions: totalDeletions };
 }
 
-function collectTurnItems(
-  projection: Record<string, unknown> | undefined,
-): ReadonlyArray<Record<string, unknown>> {
-  if (!projection) return [];
-  const items: Array<Record<string, unknown>> = [];
-  const seenIds = new Set<string>();
-  const pushItem = (raw: unknown) => {
-    if (!raw || typeof raw !== "object") return;
-    const item = raw as Record<string, unknown>;
-    const id = typeof item.id === "string" ? item.id : "";
-    if (id && seenIds.has(id)) return;
-    if (id) seenIds.add(id);
-    items.push(item);
-  };
-  if (Array.isArray(projection.turnItems)) {
-    for (const item of projection.turnItems) pushItem(item);
-  }
-  if (Array.isArray(projection.visibleTurnItems)) {
-    for (const row of projection.visibleTurnItems) {
-      if (row && typeof row === "object" && "item" in (row as Record<string, unknown>)) {
-        pushItem((row as Record<string, unknown>).item);
-      }
-    }
-  }
-  return items;
-}
-
-/** Echo steps hold one string each. Leave richer forms to the native provider
- * instead of flattening them to the first option or answering several fields alike. */
-function inputSteps(raw: unknown): readonly ActionStep[] | null {
-  if (!isInputQuestions(raw) || !raw.length) return null;
-  const steps: ActionStep[] = [];
-  const ids = new Set<string>();
-  for (const q of raw) {
-    if (
-      ids.has(q.id) ||
-      q.multiSelect ||
-      q.minSelections !== undefined ||
-      q.required === false ||
-      (!q.options.length && q.allowCustomAnswer === false) ||
-      new Set(q.options.map((option) => option.value ?? option.label)).size !== q.options.length
-    ) {
-      return null;
-    }
-    ids.add(q.id);
-    steps.push({
-      id: q.id,
-      heading: q.header,
-      question: q.question,
-      kind: q.options.length ? "choice" : "text",
-      ...(q.initialAnswer !== undefined && q.allowCustomAnswer !== false
-        ? { draft: q.initialAnswer }
-        : {}),
-      ...(q.allowCustomAnswer !== undefined ? { allowCustomAnswer: q.allowCustomAnswer } : {}),
-      ...(q.options.length
-        ? {
-            choices: q.options.map((option) => ({
-              label: option.label,
-              hint: option.description,
-              ...(option.value !== undefined ? { value: option.value } : {}),
-            })),
-          }
-        : {}),
-    });
-  }
-  return steps;
-}
-
-/** A keyed answer already identifies each field. Only a plain-text response
- * needs a projection lookup to distinguish feedback from a single question. */
-export async function resolveRequestResponse(
-  effect: Extract<EffectPayload, { kind: "answer_request" }>,
-  readProjection: () => Promise<Record<string, unknown> | undefined>,
-) {
-  if (effect.decision) {
-    const decision = effect.decision === "approve" ? ("accept" as const) : ("decline" as const);
-    return { decision, ...(effect.text !== undefined ? { feedback: effect.text } : {}) };
-  }
-  if (effect.answers && Object.keys(effect.answers).length) return { answers: effect.answers };
-  if (effect.text === undefined) return {};
-  const item = collectTurnItems(await readProjection()).find(
-    (row) => row.type === "user_input_request" && row.requestId === effect.requestId,
-  );
-  if (!item) return { feedback: effect.text };
-  const steps = inputSteps(item.questions);
-  if (!steps || steps.length !== 1 || !acceptsStepAnswer(steps[0]!, effect.text)) {
-    throw new Error("Complete the form in the worker thread.");
-  }
-  return { answers: { [steps[0]!.id]: effect.text } };
-}
-
-export function extractPendingRequestDetail(
-  threadTitle: string,
-  isWorkflow: boolean,
-  pendingSummary: Record<string, unknown>,
-  projection?: Record<string, unknown>,
-  fallbackMessageText?: string,
-): GatewayPendingRequest {
-  const requestId = String(pendingSummary.id ?? pendingSummary.requestId ?? "");
-  const rawKind = String(pendingSummary.kind ?? "");
-  const isApproval =
-    rawKind === "command" ||
-    rawKind === "file-change" ||
-    rawKind === "file-read" ||
-    rawKind === "permission" ||
-    rawKind === "approval";
-  const kind: GatewayPendingRequest["kind"] = isApproval ? "approval" : "input";
-  const source: GatewayPendingRequest["source"] = isWorkflow ? "t3_workflow" : "t3_request";
-  const name = workerThreadTitle(threadTitle, null);
-  const fallbackTitle = (isApproval ? "Approval needed" : "Input needed") + (name ? ` in ${name}` : "");
-
-  if (pendingSummary.userOnly === true || rawKind === "secret_request" || rawKind === "link_request") {
-    return { requestId, source, kind, userOnly: true, title: "Complete this step in T3", detail: "" };
-  }
-
-  const items = collectTurnItems(projection);
-  const matchingItem = items.find((item) => {
-    const type = item.type;
-    if (type !== "approval_request" && type !== "user_input_request") return false;
-    return String(item.requestId ?? "") === requestId;
-  });
-
-  if (matchingItem?.type === "approval_request") {
-    const prompt = typeof matchingItem.prompt === "string" ? matchingItem.prompt : "";
-    const reason = typeof matchingItem.reason === "string" ? matchingItem.reason : "";
-    const itemTitle =
-      typeof matchingItem.title === "string" && matchingItem.title.trim().length > 0
-        ? matchingItem.title.trim()
-        : prompt.slice(0, 140) || fallbackTitle;
-    const detail =
-      [prompt, reason].filter((s) => s.trim().length > 0).join("\n\n") || fallbackMessageText || "";
-    const rawOptions = Array.isArray(matchingItem.options) ? matchingItem.options : [];
-    const options = rawOptions
-      .filter((o): o is Record<string, unknown> => Boolean(o && typeof o === "object"))
-      .map((o) => ({
-        id: String(o.decision ?? o.id ?? "accept"),
-        label: String(o.label ?? o.decision ?? "Approve"),
-        ...(typeof o.warning === "string" ? { hint: o.warning } : {}),
-      }));
-    const reqKind = String(matchingItem.requestKind ?? rawKind);
-    const command =
-      typeof matchingItem.command === "string" && matchingItem.command.trim().length > 0
-        ? matchingItem.command
-        : reqKind === "command" && prompt.trim().length > 0
-          ? prompt.trim()
-          : undefined;
-
-    return {
-      requestId,
-      source,
-      kind: "approval",
-      title: itemTitle,
-      detail,
-      ...(command !== undefined ? { command } : {}),
-      ...(options.length > 0 ? { options } : {}),
-    };
-  }
-
-  if (matchingItem?.type === "user_input_request" || rawKind === "user_input") {
-    const steps = inputSteps(matchingItem?.questions);
-    if (!steps) {
-      return {
-        requestId,
-        source,
-        kind: "input",
-        userOnly: true,
-        nativeOnly: true,
-        title: "Continue in the worker thread",
-        detail: "",
-      };
-    }
-    return {
-      requestId,
-      source,
-      kind: "input",
-      title: steps[0]!.heading,
-      detail: steps.map((step) => `[${step.heading}] ${step.question}`).join("\n"),
-      steps,
-    };
-  }
-
-  return {
-    requestId,
-    source,
-    kind,
-    title:
-      typeof pendingSummary.title === "string" && pendingSummary.title.trim().length > 0
-        ? pendingSummary.title
-        : fallbackTitle,
-    detail:
-      typeof pendingSummary.detail === "string" && pendingSummary.detail.trim().length > 0
-        ? pendingSummary.detail
-        : (fallbackMessageText ?? ""),
-    ...(typeof pendingSummary.command === "string" ? { command: pendingSummary.command } : {}),
-  };
-}
-
 function extractErrorMessageFromCause(cause: unknown): string {
   if (typeof cause === "string") return cause;
   if (Array.isArray(cause)) {
@@ -434,12 +247,58 @@ export class T3GatewayLive implements T3Gateway {
       throw new Error(`Worker environment not registered: ${environmentId}`);
     }
     const token = await this.host.getSecret(env.sessionSecretRef);
+    const current = this.store.getEnvironment(environmentId);
+    if (
+      !current ||
+      current.status === "removed" ||
+      current.endpointUrl !== env.endpointUrl ||
+      current.sessionSecretRef !== env.sessionSecretRef
+    ) {
+      throw new Error("The worker connection changed while loading its session.");
+    }
     if (!token) {
       throw new Error(
         `Missing stored session credential for worker ${env.name} (${environmentId})`,
       );
     }
     return { endpointUrl: env.endpointUrl.replace(/\/$/u, ""), token };
+  }
+
+  /** Model selection, projection hydration and the WS ticket are asynchronous.
+   * Bind both reads and writes to the original session and assignment, including
+   * moves away and back to the same Space. Check again in the socket handler. */
+  private guardTarget(
+    target: { environmentId: EnvironmentId; threadId?: ThreadId; projectId?: ProjectId | null },
+    permission: typeof AuthOrchestrationOperateScope | typeof AuthOrchestrationReadScope,
+    spaceId?: SpaceId | null,
+  ) {
+    const { environmentId, threadId } = target;
+    const session = this.store.getEnvironment(environmentId);
+    const owner = threadId && this.store.getThreadAssignment(environmentId, threadId);
+    const worker = threadId && this.store.getManagedThread(environmentId, threadId);
+    const scope = spaceId === undefined ? owner?.spaceId : spaceId;
+    const ensureCurrent = (projectId = target.projectId) => {
+      const current = this.store.getEnvironment(environmentId);
+      const assignment = threadId && this.store.getThreadAssignment(environmentId, threadId);
+      const managed = threadId && this.store.getManagedThread(environmentId, threadId);
+      if (
+        !session ||
+        session.status !== "connected" ||
+        current?.status !== "connected" ||
+        (current.role === "worker" && !current.scopes.includes(permission)) ||
+        current.endpointUrl !== session.endpointUrl ||
+        current.sessionSecretRef !== session.sessionSecretRef ||
+        assignment?.revision !== owner?.revision ||
+        (assignment && assignment.spaceId !== scope) ||
+        managed?.managed !== worker?.managed ||
+        managed?.purpose !== worker?.purpose ||
+        (scope && this.store.getSpace(scope)?.status !== "active") ||
+        (scope && projectId && !this.store.hasSpaceProject(scope, environmentId, projectId))
+      )
+        throw new Error("The worker connection or assignment changed. Refresh before continuing.");
+    };
+    ensureCurrent();
+    return ensureCurrent;
   }
 
   private async fetchJson<T>(
@@ -457,12 +316,14 @@ export class T3GatewayLive implements T3Gateway {
     };
     const response = await fetch(`${endpointUrl}${path}`, {
       ...init,
+      redirect: "error",
       headers,
       signal: init?.signal ?? AbortSignal.timeout(HTTP_FETCH_TIMEOUT_MS),
     });
     if (!response.ok) {
-      const body = await response.text().catch(() => response.statusText);
-      throw new Error(`T3 server ${path} returned ${response.status}: ${body}`);
+      // Proxy and OAuth errors can echo the original credentials.
+      await response.body?.cancel();
+      throw new Error(`T3 server ${path} returned ${response.status}.`);
     }
     return (await response.json()) as T;
   }
@@ -481,8 +342,10 @@ export class T3GatewayLive implements T3Gateway {
       readonly firstChunkOnly?: boolean;
       readonly untilShellSynchronized?: boolean;
       readonly timeoutMs?: number;
+      readonly ensureCurrent?: () => void;
     },
   ): Promise<T> {
+    options?.ensureCurrent?.();
     const ticketRes = await this.fetchJson<{ readonly ticket: string }>(
       endpointUrl,
       "/api/auth/websocket-ticket",
@@ -493,6 +356,7 @@ export class T3GatewayLive implements T3Gateway {
         ...(options?.timeoutMs ? { signal: AbortSignal.timeout(options.timeoutMs) } : {}),
       },
     );
+    options?.ensureCurrent?.();
     if (!ticketRes.ticket) {
       throw new Error(`T3 server at ${endpointUrl} did not return a WebSocket ticket.`);
     }
@@ -505,7 +369,7 @@ export class T3GatewayLive implements T3Gateway {
       throw new Error("Node global WebSocket is unavailable in this runtime.");
     }
 
-    const requestId = `echo_${Crypto.randomUUID()}`;
+    const requestId = `echo_${NodeCrypto.randomUUID()}`;
     const timeoutMs = options?.timeoutMs ?? WS_RPC_TIMEOUT_MS;
 
     return new Promise<T>((resolve, reject) => {
@@ -530,18 +394,25 @@ export class T3GatewayLive implements T3Gateway {
       }, timeoutMs);
 
       ws.addEventListener("open", () => {
-        ws.send(
-          JSON.stringify({
-            _tag: "Request",
-            id: requestId,
-            tag,
-            payload,
-            headers: [],
-          }),
-        );
+        if (settled) return;
+        try {
+          options?.ensureCurrent?.();
+          ws.send(
+            JSON.stringify({
+              _tag: "Request",
+              id: requestId,
+              tag,
+              payload,
+              headers: [],
+            }),
+          );
+        } catch (error) {
+          finish(() => reject(error));
+        }
       });
 
       ws.addEventListener("message", (event) => {
+        if (settled) return;
         const raw = typeof event.data === "string" ? event.data : String(event.data);
         let parsed: unknown;
         try {
@@ -562,7 +433,13 @@ export class T3GatewayLive implements T3Gateway {
             continue;
           }
           if (msg._tag === "Defect") {
-            finish(() => reject(new Error(extractErrorMessageFromCause(msg.defect))));
+            finish(() =>
+              reject(
+                new Error(
+                  redactCredentials(extractErrorMessageFromCause(msg.defect)).slice(0, 1000),
+                ),
+              ),
+            );
             return;
           }
           if (String(msg.requestId ?? "") !== requestId) continue;
@@ -594,9 +471,28 @@ export class T3GatewayLive implements T3Gateway {
           if (msg._tag === "Exit") {
             const exit = msg.exit as Record<string, unknown> | undefined;
             if (exit?._tag === "Success") {
+              if (
+                tag === ORCHESTRATION_V2_WS_METHODS.dispatchCommand &&
+                !isDispatchReceipt(exit.value)
+              ) {
+                finish(() => reject(new Error("The worker did not confirm the command.")));
+                return;
+              }
+              try {
+                options?.ensureCurrent?.();
+              } catch (error) {
+                finish(() => reject(error));
+                return;
+              }
               finish(() => resolve((options?.stream ? chunks : exit.value) as T));
             } else {
-              finish(() => reject(new Error(extractErrorMessageFromCause(exit?.cause))));
+              finish(() =>
+                reject(
+                  new Error(
+                    redactCredentials(extractErrorMessageFromCause(exit?.cause)).slice(0, 1000),
+                  ),
+                ),
+              );
             }
             return;
           }
@@ -612,11 +508,7 @@ export class T3GatewayLive implements T3Gateway {
       ws.addEventListener("close", (ev) => {
         if (!settled) {
           finish(() =>
-            reject(
-              new Error(
-                `WebSocket RPC "${tag}" closed prematurely (code ${ev.code}${ev.reason ? `: ${ev.reason}` : ""})`,
-              ),
-            ),
+            reject(new Error(`WebSocket RPC "${tag}" closed prematurely (code ${ev.code})`)),
           );
         }
       });
@@ -679,13 +571,14 @@ export class T3GatewayLive implements T3Gateway {
 
     const exchange = await fetch(`${endpointUrl}/oauth/token`, {
       method: "POST",
+      redirect: "error",
       headers: { "content-type": "application/x-www-form-urlencoded" },
       body: form.toString(),
       signal: AbortSignal.timeout(HTTP_FETCH_TIMEOUT_MS),
     });
     if (!exchange.ok) {
-      const body = await exchange.text().catch(() => exchange.statusText);
-      throw new Error(`Pairing exchange failed on ${endpointUrl} (${exchange.status}): ${body}`);
+      await exchange.body?.cancel();
+      throw new Error(`Pairing exchange failed on ${endpointUrl} (${exchange.status}).`);
     }
     const tokenResult = (await exchange.json()) as {
       readonly access_token?: string;
@@ -708,8 +601,10 @@ export class T3GatewayLive implements T3Gateway {
       readonly capabilities?: unknown;
     }>(endpointUrl, "/.well-known/t3/environment", null);
 
+    if (typeof descriptor.environmentId !== "string" || !descriptor.environmentId.trim())
+      throw new Error("The worker did not report a stable environment identity.");
     return {
-      environmentId: (descriptor.environmentId ?? parsed.hostname) as EnvironmentId,
+      environmentId: descriptor.environmentId as EnvironmentId,
       endpointUrl,
       name: descriptor.label?.trim() || parsed.hostname,
       sessionToken,
@@ -945,65 +840,29 @@ export class T3GatewayLive implements T3Gateway {
     for (const t of snap.threads ?? []) {
       const identity = nativeIdentity(environmentId, t);
       if (!identity || (onlyThreadId && identity.threadId !== onlyThreadId)) continue;
-      const { threadId } = identity;
-      const title = workerThreadTitle(typeof t.title === "string" ? t.title : null, threadId) ?? "Untitled thread";
-      const latestVisible = t.latestVisibleMessage as
-        | { readonly text?: string; readonly role?: string }
-        | null
-        | undefined;
-      const isWorkflow = Boolean(t.workflowRun);
-      const pendingRequests: Array<GatewayPendingRequest> = [];
-
-      const singularPending = t.pendingRuntimeRequest as Record<string, unknown> | null | undefined;
-      if (singularPending && typeof singularPending === "object") {
-        let boundedProjection: Record<string, unknown> | undefined;
-        try {
-          const bounded = await this.fetchJson<{ readonly projection?: Record<string, unknown> }>(
+      threads.push(
+        await nativeThreadShell(identity, t, async () => {
+          const { projection } = await this.remoteProjection(
             endpointUrl,
-            `/api/orchestration/threads/${encodeURIComponent(threadId)}/bounded`,
             token,
-            {
-              headers: {
-                [ORCHESTRATION_PROTOCOL_HEADER]: ORCHESTRATION_PROTOCOL_VERSION_TEXT,
-              },
-            },
+            identity.threadId,
+            false,
+            identity.projectId,
           );
-          boundedProjection = bounded.projection;
-        } catch {
-          // Fall back to summary fields if bounded fetch fails transiently
-        }
-        pendingRequests.push(
-          extractPendingRequestDetail(
-            title,
-            isWorkflow,
-            singularPending,
-            boundedProjection,
-            latestVisible?.text,
-          ),
-        );
-      }
-
-      threads.push({
-        ...identity,
-        ...(isThreadGroup(t.group) ? { group: t.group } : {}),
-        title,
-        status: mapT3ShellStatus(typeof t.status === "string" ? t.status : undefined),
-        hasPendingWork: Boolean(
-          t.status === "queued" ||
-          t.activityRunStatus ||
-          t.activeRunId ||
-          (Array.isArray(t.pendingBackgroundTasks) && t.pendingBackgroundTasks.length) ||
-          t.runningSubagentCount,
-        ),
-        settled: t.settledAt != null,
-        ...(latestVisible?.role === "assistant" && latestVisible.text
-          ? { latestReply: latestVisible.text.slice(-1200) }
-          : {}),
-        latestRunId: (t.latestRunId as RunId | null) ?? null,
-        branch: (t.branch as string | null) ?? null,
-        pendingRequests,
-        updatedAt: String(t.updatedAt ?? nowIso()),
-      });
+          if (needsPendingHistory(projection, t.pendingRuntimeRequest)) {
+            return (
+              await this.remoteProjection(
+                endpointUrl,
+                token,
+                identity.threadId,
+                true,
+                identity.projectId,
+              )
+            ).projection;
+          }
+          return projection;
+        }),
+      );
     }
 
     const confirmed = await workerDeletions(snap, probe, endpointUrl, token, (afterSequence) =>
@@ -1027,121 +886,121 @@ export class T3GatewayLive implements T3Gateway {
     };
   }
 
+  private async remoteProjection(
+    endpointUrl: string,
+    token: string,
+    threadId: ThreadId,
+    full = false,
+    projectId?: ProjectId | null,
+  ) {
+    const snapshot = await this.fetchJson<{
+      readonly projection?: Record<string, unknown>;
+      readonly hasMoreHistory?: boolean;
+    }>(
+      endpointUrl,
+      "/api/orchestration/threads/" + encodeURIComponent(threadId) + (full ? "" : "/bounded"),
+      token,
+      { headers: { [ORCHESTRATION_PROTOCOL_HEADER]: ORCHESTRATION_PROTOCOL_VERSION_TEXT } },
+    );
+    const projection = snapshot.projection;
+    const thread = projection?.thread as Record<string, unknown> | undefined;
+    if (
+      !projection ||
+      !thread ||
+      thread.id !== threadId ||
+      thread.deletedAt != null ||
+      (projectId !== undefined && (thread.projectId !== projectId || thread.archivedAt != null)) ||
+      ["runs", "turnItems", "messages", "runtimeRequests"].some((key) => {
+        const records = projection[key];
+        return (
+          Array.isArray(records) &&
+          records.some((item) => item?.threadId != null && item.threadId !== threadId)
+        );
+      })
+    ) {
+      throw new Error("Missing or mismatched native thread projection.");
+    }
+    return { projection, thread, hasMoreHistory: snapshot.hasMoreHistory === true };
+  }
+
+  async readWorkerRuns(
+    environmentId: EnvironmentId,
+    query: GatewayRunQuery,
+  ): Promise<ReadonlyArray<GatewayWorkerRun>> {
+    if (environmentId === this.host.masterEnvironmentId && this.host.readMasterWorkerRuns) {
+      return this.host.readMasterWorkerRuns(query);
+    }
+    const ensureCurrent = this.guardTarget({ environmentId, ...query }, AuthOrchestrationReadScope);
+    const { endpointUrl, token } = await this.resolveEndpoint(environmentId);
+    let { projection, hasMoreHistory } = await this.remoteProjection(
+      endpointUrl,
+      token,
+      query.threadId,
+      false,
+      query.projectId,
+    );
+    ensureCurrent();
+    let selection = workerRunSelection(query, projection);
+    let reports = captureWorkerRuns(query, selection.runs, projection);
+    // Stock T3 history pages contain timeline items but omit run records.
+    // Recover a gap (or output outside the window) with the full read endpoint
+    // only when necessary. Only the selected, bounded reports leave this method.
+    if (
+      query.fullHistory ||
+      selection.incomplete ||
+      (hasMoreHistory && reports.some((r) => r.captureState === "missing"))
+    ) {
+      projection = (
+        await this.remoteProjection(endpointUrl, token, query.threadId, true, query.projectId)
+      ).projection;
+      ensureCurrent();
+      selection = workerRunSelection(query, projection);
+      // The mirror records missing ordinals independently. Do not lose later
+      // settlements just because an older native record remains unavailable.
+      reports = captureWorkerRuns(query, selection.runs, projection);
+    }
+    return reports;
+  }
+
   async readThreadDigest(
     environmentId: EnvironmentId,
     threadId: ThreadId,
     maxChars: number,
+    runId?: RunId,
+    offset?: number,
   ): Promise<GatewayThreadDigest> {
     if (environmentId === this.host.masterEnvironmentId && this.host.readMasterThreadDigest) {
-      return this.host.readMasterThreadDigest(threadId, maxChars);
+      return this.host.readMasterThreadDigest(threadId, maxChars, runId, offset);
     }
+    const ensureCurrent = this.guardTarget({ environmentId, threadId }, AuthOrchestrationReadScope);
     const { endpointUrl, token } = await this.resolveEndpoint(environmentId);
-    const snap = await this.fetchJson<{
-      readonly projection?: Record<string, unknown>;
-    }>(endpointUrl, `/api/orchestration/threads/${encodeURIComponent(threadId)}/bounded`, token, {
-      headers: {
-        [ORCHESTRATION_PROTOCOL_HEADER]: ORCHESTRATION_PROTOCOL_VERSION_TEXT,
-      },
-    });
-
-    const projection = snap.projection ?? {};
-    const thread = (projection.thread as Record<string, unknown> | undefined) ?? {};
-    const title = workerThreadTitle(typeof thread.title === "string" ? thread.title : null, threadId) ?? "Untitled thread";
-    const isWorkflow = Boolean(thread.workflowRun);
-
-    const runs = Array.isArray(projection.runs)
-      ? (projection.runs as Array<Record<string, unknown>>)
-      : [];
-    const latestRun = runs[runs.length - 1];
-    const status = mapT3ShellStatus(
-      typeof latestRun?.status === "string" ? latestRun.status : undefined,
-    );
-
-    const items = collectTurnItems(projection);
-    const lastAssistantItem = [...items]
-      .reverse()
-      .find((item) => item.type === "assistant_message" && typeof item.text === "string");
-    const messages = Array.isArray(projection.messages)
-      ? (projection.messages as Array<Record<string, unknown>>)
-      : [];
-    const lastAssistantMessage = [...messages]
-      .reverse()
-      .find((m) => m.role === "assistant" && typeof m.text === "string");
-    const rawReply =
-      (typeof lastAssistantItem?.text === "string" ? lastAssistantItem.text : undefined) ??
-      (typeof lastAssistantMessage?.text === "string" ? lastAssistantMessage.text : undefined) ??
-      "";
-
-    const boundedFallbackReply =
-      rawReply.length > 1_500 ? `${rawReply.slice(0, 1_500)}…` : rawReply;
-    const runtimeRequests = Array.isArray(projection.runtimeRequests)
-      ? (projection.runtimeRequests as Array<Record<string, unknown>>)
-      : [];
-    const pendingRequests = runtimeRequests
-      .filter((r) => r.status === "pending")
-      .map((r) =>
-        extractPendingRequestDetail(title, isWorkflow, r, projection, boundedFallbackReply),
-      );
-
-    // Aggregate changed files from checkpoints or file_change turn items
-    const fileMap = new Map<string, { path: string; additions: number; deletions: number }>();
-    const checkpoints = Array.isArray(projection.checkpoints)
-      ? (projection.checkpoints as Array<Record<string, unknown>>)
-      : [];
-    for (const cp of checkpoints) {
-      if (!Array.isArray(cp.files)) continue;
-      for (const f of cp.files as Array<Record<string, unknown>>) {
-        if (typeof f.path !== "string") continue;
-        fileMap.set(f.path, {
-          path: f.path,
-          additions: Number(f.additions ?? 0),
-          deletions: Number(f.deletions ?? 0),
-        });
-      }
-    }
-    for (const item of items) {
-      if (item.type === "file_change" && typeof item.fileName === "string") {
-        if (!fileMap.has(item.fileName)) {
-          fileMap.set(item.fileName, {
-            path: item.fileName,
-            additions: Number(item.additions ?? 0),
-            deletions: Number(item.deletions ?? 0),
-          });
-        }
-      }
-    }
-
-    const pullRequests: Array<{ number: number; title: string; state: string; url: string }> = [];
-    const seenPr = new Set<number>();
-    const addPr = (pr: Record<string, unknown> | null | undefined) => {
-      if (!pr || typeof pr !== "object") return;
-      const num = Number(pr.number);
-      if (!Number.isFinite(num) || num <= 0 || seenPr.has(num)) return;
-      seenPr.add(num);
-      const snapshot = (pr.snapshot as Record<string, unknown> | undefined) ?? pr;
-      pullRequests.push({
-        number: num,
-        title: String(snapshot.title ?? `PR #${num}`),
-        state: String(snapshot.state ?? "open"),
-        url: String(pr.url ?? snapshot.url ?? ""),
-      });
-    };
-    if (Array.isArray(thread.pullRequests)) {
-      for (const pr of thread.pullRequests) addPr(pr as Record<string, unknown>);
-    }
-    addPr(thread.linkedPullRequest as Record<string, unknown> | undefined);
-    addPr(thread.branchPullRequest as Record<string, unknown> | undefined);
-
-    return {
-      environmentId,
+    const { projection, thread, hasMoreHistory } = await this.remoteProjection(
+      endpointUrl,
+      token,
       threadId,
-      title,
-      status,
-      latestReply: rawReply.slice(0, maxChars),
-      pendingRequests,
-      changedFiles: [...fileMap.values()],
-      pullRequests,
-    };
+    );
+    const identity = nativeIdentity(environmentId, thread);
+    if (!identity) throw new Error("The worker did not report this thread’s project.");
+    ensureCurrent(identity.projectId);
+    const digest = () =>
+      nativeThreadDigest(environmentId, threadId, projection, maxChars, runId, offset);
+    if (!hasMoreHistory) return digest();
+    if (
+      !runId ||
+      (Array.isArray(projection.runs) && projection.runs.some((run) => run.id === runId))
+    ) {
+      const current = digest();
+      if (current.totalChars) return current;
+    }
+    const full = await this.remoteProjection(
+      endpointUrl,
+      token,
+      threadId,
+      true,
+      identity.projectId,
+    );
+    ensureCurrent(identity.projectId);
+    return nativeThreadDigest(environmentId, threadId, full.projection, maxChars, runId, offset);
   }
 
   async readThreadDiff(
@@ -1152,24 +1011,30 @@ export class T3GatewayLive implements T3Gateway {
     if (environmentId === this.host.masterEnvironmentId && this.host.readMasterThreadDiff) {
       return this.host.readMasterThreadDiff(threadId, runId);
     }
+    const ensureCurrent = this.guardTarget({ environmentId, threadId }, AuthOrchestrationReadScope);
     const { endpointUrl, token } = await this.resolveEndpoint(environmentId);
-    const bounded = await this.fetchJson<{ readonly projection?: Record<string, unknown> }>(
-      endpointUrl,
-      `/api/orchestration/threads/${encodeURIComponent(threadId)}/bounded`,
-      token,
-      {
-        headers: {
-          [ORCHESTRATION_PROTOCOL_HEADER]: ORCHESTRATION_PROTOCOL_VERSION_TEXT,
-        },
-      },
-    );
-    const projection = bounded.projection ?? {};
+    const snapshot = await this.remoteProjection(endpointUrl, token, threadId);
+    const identity = nativeIdentity(environmentId, snapshot.thread);
+    if (!identity) throw new Error("The worker did not report this thread’s project.");
+    ensureCurrent(identity.projectId);
+    const boundedRuns = snapshot.projection.runs;
+    const outsideWindow =
+      runId &&
+      snapshot.hasMoreHistory &&
+      !(Array.isArray(boundedRuns) && boundedRuns.some((run) => run.id === runId));
+    const projection = outsideWindow
+      ? (await this.remoteProjection(endpointUrl, token, threadId, true, identity.projectId))
+          .projection
+      : snapshot.projection;
+    ensureCurrent(identity.projectId);
     const thread = (projection.thread as Record<string, unknown> | undefined) ?? {};
     const runs = Array.isArray(projection.runs)
       ? (projection.runs as Array<Record<string, unknown>>)
       : [];
     const targetRun = runId ? runs.find((r) => String(r.id) === runId) : undefined;
-    if (runs.length === 0 && !targetRun) {
+    if (runId && !targetRun)
+      throw new Error("The requested execution is unavailable in this thread.");
+    if (runs.length === 0) {
       return {
         repository: "",
         fromBranch: typeof thread.branch === "string" ? thread.branch : "",
@@ -1181,19 +1046,27 @@ export class T3GatewayLive implements T3Gateway {
         truncated: false,
       };
     }
-    const toTurnCount = Math.max(
-      1,
-      targetRun ? Number(targetRun.ordinal ?? runs.length) : runs.length,
+    const toTurnCount = Math.max(1, Number((targetRun ?? runs.at(-1))?.ordinal ?? runs.length));
+
+    const diffRes = await this.callWorkerWsRpc<unknown>(
+      endpointUrl,
+      token,
+      ORCHESTRATION_V2_WS_METHODS.getFullThreadDiff,
+      {
+        threadId,
+        toTurnCount,
+      },
+      { ensureCurrent: () => ensureCurrent(identity.projectId) },
     );
 
-    const diffRes = await this.callWorkerWsRpc<{
-      readonly diff?: string;
-    }>(endpointUrl, token, ORCHESTRATION_V2_WS_METHODS.getFullThreadDiff, {
-      threadId,
-      toTurnCount,
-    });
-
-    const patch = diffRes?.diff ?? "";
+    if (
+      !isThreadDiff(diffRes) ||
+      diffRes.threadId !== threadId ||
+      diffRes.toTurnCount !== toTurnCount ||
+      diffRes.fromTurnCount !== 0
+    )
+      throw new Error("The worker returned a diff for a different thread or run.");
+    const patch = diffRes.diff;
     const stats = parseUnifiedDiffStats(patch);
     return {
       repository: "",
@@ -1203,7 +1076,7 @@ export class T3GatewayLive implements T3Gateway {
       deletions: stats.deletions,
       files: stats.files,
       patch,
-      truncated: false,
+      truncated: patch.endsWith(CHECKPOINT_DIFF_TRUNCATED_MARKER),
     };
   }
 
@@ -1215,6 +1088,10 @@ export class T3GatewayLive implements T3Gateway {
     if (environmentId === this.host.masterEnvironmentId && this.host.readMasterPullRequest) {
       return this.host.readMasterPullRequest(projectId, pullRequestNumber);
     }
+    const ensureCurrent = this.guardTarget(
+      { environmentId, projectId },
+      AuthOrchestrationReadScope,
+    );
     const { endpointUrl, token } = await this.resolveEndpoint(environmentId);
     try {
       const projects = await this.listRemoteProjects(endpointUrl, token);
@@ -1237,11 +1114,18 @@ export class T3GatewayLive implements T3Gateway {
           readonly url?: string | null;
           readonly placeholder?: boolean;
         }>;
-      }>(endpointUrl, token, WS_METHODS.pullRequestsDetail, {
-        projectId,
-        repository,
-        number: pullRequestNumber,
-      });
+      }>(
+        endpointUrl,
+        token,
+        WS_METHODS.pullRequestsDetail,
+        {
+          projectId,
+          repository,
+          number: pullRequestNumber,
+        },
+        { ensureCurrent },
+      );
+      if (detail.number !== pullRequestNumber || detail.repository !== repository) return null;
 
       const realChecks = (detail.checks ?? []).filter((c) => !c.placeholder);
       const mappedChecks = realChecks.map((c) => ({
@@ -1277,6 +1161,10 @@ export class T3GatewayLive implements T3Gateway {
     if (environmentId === this.host.masterEnvironmentId && this.host.checkMasterFileExists) {
       return this.host.checkMasterFileExists(projectId, relativePath);
     }
+    const ensureCurrent = this.guardTarget(
+      { environmentId, projectId },
+      AuthOrchestrationReadScope,
+    );
     const { endpointUrl, token } = await this.resolveEndpoint(environmentId);
     try {
       const projects = await this.listRemoteProjects(endpointUrl, token);
@@ -1284,13 +1172,26 @@ export class T3GatewayLive implements T3Gateway {
       const cwd = typeof project?.workspaceRoot === "string" ? project.workspaceRoot : null;
       if (!cwd) return false;
 
-      const res = await this.callWorkerWsRpc<{ readonly exists?: boolean }>(
+      const res = await this.callWorkerWsRpc<{
+        readonly exists?: boolean;
+        readonly relativePath: string;
+        readonly contents: string;
+      }>(
         endpointUrl,
         token,
         WS_METHODS.projectsReadFile,
-        { cwd, relativePath, allowMissing: true },
+        {
+          cwd,
+          relativePath,
+          allowMissing: true,
+        },
+        { ensureCurrent },
       );
-      return res?.exists !== false;
+      return (
+        res?.relativePath === relativePath &&
+        typeof res.contents === "string" &&
+        (res.exists === undefined || res.exists === true)
+      );
     } catch {
       return false;
     }
@@ -1307,39 +1208,91 @@ export class T3GatewayLive implements T3Gateway {
     const projects = await this.listRemoteProjects(endpointUrl, token);
     const project = projects.find((p) => String(p.id) === projectId && p.archivedAt == null);
     const cwd = project?.workspaceRoot;
-    if (typeof cwd !== "string" || !Path.isAbsolute(cwd)) {
+    if (typeof cwd !== "string" || !NodePath.isAbsolute(cwd)) {
       throw new Error(`Project workspace not found on Master for ${projectId}.`);
     }
-    return runCommandVerifier(config, Path.resolve(cwd));
+    return runCommandVerifier(config, NodePath.resolve(cwd));
+  }
+
+  async controlRemoteWorker(
+    shell: GatewayThreadShell,
+    operation: "guidance" | "stop" | "archive",
+    commandId: string,
+    message?: string,
+  ): Promise<void> {
+    const { environmentId, threadId, latestRunId } = shell;
+    if (environmentId === this.host.masterEnvironmentId || !latestRunId)
+      throw new Error("Remote worker unavailable.");
+    const ensureCurrent = this.guardTarget(shell, AuthOrchestrationOperateScope);
+    const active =
+      shell.activeRunId ??
+      (shell.status === "working" || shell.status === "waiting" ? latestRunId : null);
+    if (operation === "guidance" && active && active !== latestRunId) {
+      throw new Error("The active worker run changed. Refresh the worker before steering.");
+    }
+    if (operation === "guidance" && active && message?.trimStart().startsWith("/")) {
+      throw new Error("Send provider commands in the native thread after the current turn.");
+    }
+    if (operation === "guidance" && !active) {
+      await this.executeEffect(
+        prepareWorkerEffect({
+          kind: "send_message",
+          threadId,
+          environmentId,
+          message: message ?? "",
+        }),
+        commandId,
+      );
+      return;
+    }
+    const { endpointUrl, token } = await this.resolveEndpoint(environmentId);
+    const command =
+      operation === "stop"
+        ? { type: "run.interrupt", commandId, threadId, runId: latestRunId }
+        : operation === "archive"
+          ? { type: "thread.archive", commandId, threadId }
+          : {
+              type: "message.dispatch",
+              commandId,
+              threadId,
+              createdBy: "user",
+              creationSource: "server",
+              messageId: "msg_" + commandId,
+              text: message,
+              attachments: [],
+              // T3 resolves a delivery intent against whichever run is active when it
+              // receives the command. Preserve the user's explicit target across races.
+              dispatchMode: { type: "steer_active", targetRunId: latestRunId },
+            };
+    await this.callWorkerWsRpc(
+      endpointUrl,
+      token,
+      ORCHESTRATION_V2_WS_METHODS.dispatchCommand,
+      command,
+      { ensureCurrent },
+    );
   }
 
   async executeEffect(
     effect: EffectPayload,
     t3CommandId: string,
     workerModel?: ModelSelection | null,
-  ): Promise<{ readonly threadId?: ThreadId; readonly detail?: string }> {
+    spaceId?: SpaceId | null,
+  ): Promise<{ readonly threadId?: ThreadId; readonly runId?: RunId; readonly detail?: string }> {
     if (effect.environmentId === this.host.masterEnvironmentId && this.host.executeMasterEffect) {
       return this.host.executeMasterEffect(effect, t3CommandId, workerModel);
     }
 
+    const ensureCurrent = this.guardTarget(effect, AuthOrchestrationOperateScope, spaceId);
     const { endpointUrl, token } = await this.resolveEndpoint(effect.environmentId);
 
     switch (effect.kind) {
       case "answer_request": {
         const response = await resolveRequestResponse(effect, async () => {
-          const bounded = await this.fetchJson<{ readonly projection?: Record<string, unknown> }>(
-            endpointUrl,
-            `/api/orchestration/threads/${encodeURIComponent(effect.threadId)}/bounded`,
-            token,
-            {
-              headers: {
-                [ORCHESTRATION_PROTOCOL_HEADER]: ORCHESTRATION_PROTOCOL_VERSION_TEXT,
-              },
-            },
-          );
-          return bounded.projection;
+          const { projection } = await this.remoteProjection(endpointUrl, token, effect.threadId);
+          return projection;
         });
-        await this.callWorkerWsRpc(
+        const receipt = await this.callWorkerWsRpc<{ readonly runId?: RunId }>(
           endpointUrl,
           token,
           ORCHESTRATION_V2_WS_METHODS.dispatchCommand,
@@ -1350,8 +1303,9 @@ export class T3GatewayLive implements T3Gateway {
             requestId: effect.requestId,
             ...response,
           },
+          { ensureCurrent },
         );
-        return { threadId: effect.threadId };
+        return { threadId: effect.threadId, ...(receipt?.runId ? { runId: receipt.runId } : {}) };
       }
 
       case "settle_thread": {
@@ -1365,38 +1319,53 @@ export class T3GatewayLive implements T3Gateway {
             threadId: effect.threadId,
             expectedLatestRunId: effect.expectedLatestRunId,
           },
+          { ensureCurrent },
         );
         return { threadId: effect.threadId };
       }
 
       case "send_message": {
-        let hasActiveRun = false;
-        try {
-          const bounded = await this.fetchJson<{ readonly projection?: Record<string, unknown> }>(
+        // Stock v0.1.16 exposes message.dispatch.outputSchema, but its launch decoder drops it.
+        // Ask other versions for an explicit capability before issuing any command.
+        let supported = /^v?0\.1\.16$/u.test(
+          this.store.getEnvironment(effect.environmentId)?.t3Version ?? "",
+        );
+        if (effect.workerReport && !supported) {
+          const config = await this.callWorkerWsRpc<unknown>(
             endpointUrl,
-            `/api/orchestration/threads/${encodeURIComponent(effect.threadId)}/bounded`,
             token,
-            {
-              headers: {
-                [ORCHESTRATION_PROTOCOL_HEADER]: ORCHESTRATION_PROTOCOL_VERSION_TEXT,
-              },
-            },
-          );
-          const runs = Array.isArray(bounded.projection?.runs)
-            ? (bounded.projection.runs as Array<Record<string, unknown>>)
-            : [];
-          hasActiveRun = runs.some(
-            (r) =>
-              r.status === "preparing" ||
-              r.status === "queued" ||
-              r.status === "starting" ||
-              r.status === "running" ||
-              r.status === "waiting",
-          );
-        } catch {
-          // default to start_immediately
+            WS_METHODS.serverGetConfig,
+            {},
+          ).catch(() => null);
+          supported = supportsRemoteReportLaunch(config);
         }
-        await this.callWorkerWsRpc(
+        const readProjection = async () => {
+          const { projection, thread } = await this.remoteProjection(
+            endpointUrl,
+            token,
+            effect.threadId,
+          );
+          const identity = nativeIdentity(effect.environmentId, thread);
+          if (
+            !identity ||
+            thread.archivedAt != null ||
+            !Array.isArray(projection.runs) ||
+            projection.runs.some((run) => !run || typeof run.status !== "string")
+          )
+            throw new Error("The worker thread is unavailable or changed.");
+          return { projectId: identity.projectId, runs: projection.runs };
+        };
+        const projection = await readProjection();
+        const hasActiveRun = projection.runs.some(
+          (r) =>
+            r?.status === "preparing" ||
+            r.status === "queued" ||
+            r.status === "starting" ||
+            r.status === "running" ||
+            r.status === "waiting",
+        );
+        const messageId = `msg_${t3CommandId}`;
+        const receipt = await this.callWorkerWsRpc<{ readonly runId?: RunId }>(
           endpointUrl,
           token,
           ORCHESTRATION_V2_WS_METHODS.dispatchCommand,
@@ -1406,16 +1375,26 @@ export class T3GatewayLive implements T3Gateway {
             creationSource: "server",
             commandId: t3CommandId,
             threadId: effect.threadId,
-            messageId: `msg_${t3CommandId}`,
+            messageId,
             text: effect.message,
             attachments: [],
-            deliveryIntent: "auto",
-            dispatchMode: hasActiveRun
-              ? { type: "queue_after_active" }
-              : { type: "start_immediately" },
+            ...workerDelivery(effect, hasActiveRun, supported),
           },
+          { ensureCurrent: () => ensureCurrent(projection.projectId) },
         );
-        return { threadId: effect.threadId };
+        if (receipt?.runId) return { threadId: effect.threadId, runId: receipt.runId };
+        // Stock T3 only returns a sequence number. A read miss after acceptance is not a
+        // failed command and must not resend or associate the latest unrelated run.
+        const accepted = effect.workerReport
+          ? await readProjection().catch(() => undefined)
+          : undefined;
+        ensureCurrent(projection.projectId);
+        return {
+          threadId: effect.threadId,
+          ...(accepted && accepted.projectId === projection.projectId
+            ? launchedWorkerRun(accepted, messageId)
+            : {}),
+        };
       }
 
       case "launch_thread": {
@@ -1442,7 +1421,13 @@ export class T3GatewayLive implements T3Gateway {
               ? { type: "worktree" as const, baseRef: effect.baseBranch?.trim() || "HEAD" }
               : { type: "root" as const };
 
-        const launched = await this.callWorkerWsRpc<{ readonly threadId: ThreadId }>(
+        const messageId = `msg_${t3CommandId}`;
+        const launched = await this.callWorkerWsRpc<{
+          readonly threadId: ThreadId;
+          readonly projection?: Parameters<typeof launchedWorkerRun>[0] & {
+            readonly thread?: { id: ThreadId; projectId: ProjectId };
+          };
+        }>(
           endpointUrl,
           token,
           ORCHESTRATION_V2_WS_METHODS.launchThread,
@@ -1457,12 +1442,25 @@ export class T3GatewayLive implements T3Gateway {
             interactionMode: "default",
             workspaceStrategy,
             initialMessage: {
+              messageId,
               text: effect.prompt,
               attachments: [],
+              ...workerOutput(effect, supportsRemoteReportLaunch(config)),
             },
           },
+          { ensureCurrent },
         );
-        return { threadId: launched.threadId };
+        if (
+          typeof launched?.threadId !== "string" ||
+          !launched.threadId.trim() ||
+          launched.projection?.thread?.id !== launched.threadId ||
+          launched.projection.thread.projectId !== effect.projectId
+        )
+          throw new Error("The worker did not confirm the launched thread.");
+        return {
+          threadId: launched.threadId,
+          ...launchedWorkerRun(launched.projection, messageId),
+        };
       }
 
       case "publish_branch": {
@@ -1484,7 +1482,7 @@ export class T3GatewayLive implements T3Gateway {
             threadId: effect.threadId,
             projectId: effect.projectId,
           },
-          { stream: true },
+          { stream: true, ensureCurrent },
         );
         return { threadId: effect.threadId, detail: `Pushed branch ${effect.branch}` };
       }
@@ -1508,7 +1506,7 @@ export class T3GatewayLive implements T3Gateway {
             threadId: effect.threadId,
             projectId: effect.projectId,
           },
-          { stream: true },
+          { stream: true, ensureCurrent },
         );
         return { threadId: effect.threadId, detail: `Opened PR from ${effect.branch}` };
       }
@@ -1531,15 +1529,21 @@ export class T3GatewayLive implements T3Gateway {
               effect.pullRequestNumber,
             )
           )?.headSha;
-        await this.callWorkerWsRpc(endpointUrl, token, WS_METHODS.pullRequestsRunAction, {
-          projectId: effect.projectId,
-          repository,
-          number: effect.pullRequestNumber,
-          action: "merge",
-          mergeMethod: effect.method,
-          ...(expectedHeadSha ? { expectedHeadSha } : {}),
-          replyWithSummary: true,
-        });
+        await this.callWorkerWsRpc(
+          endpointUrl,
+          token,
+          WS_METHODS.pullRequestsRunAction,
+          {
+            projectId: effect.projectId,
+            repository,
+            number: effect.pullRequestNumber,
+            action: "merge",
+            mergeMethod: effect.method,
+            ...(expectedHeadSha ? { expectedHeadSha } : {}),
+            replyWithSummary: true,
+          },
+          { ensureCurrent },
+        );
         return { detail: `Merged PR #${effect.pullRequestNumber} via ${effect.method}` };
       }
     }
@@ -1552,24 +1556,17 @@ export class T3GatewayLive implements T3Gateway {
     threadId?: ThreadId,
   ): Promise<string> {
     if (threadId) {
-      try {
-        const bounded = await this.fetchJson<{ readonly projection?: Record<string, unknown> }>(
-          endpointUrl,
-          `/api/orchestration/threads/${encodeURIComponent(threadId)}/bounded`,
-          token,
-          {
-            headers: {
-              [ORCHESTRATION_PROTOCOL_HEADER]: ORCHESTRATION_PROTOCOL_VERSION_TEXT,
-            },
-          },
-        );
-        const thread = bounded.projection?.thread as Record<string, unknown> | undefined;
-        if (typeof thread?.worktreePath === "string" && thread.worktreePath.trim().length > 0) {
-          return thread.worktreePath;
-        }
-      } catch {
-        // Fall through to project workspaceRoot
-      }
+      const { thread } = await this.remoteProjection(
+        endpointUrl,
+        token,
+        threadId,
+        false,
+        projectId,
+      );
+      if (typeof thread.worktreePath === "string" && thread.worktreePath.trim())
+        return thread.worktreePath;
+      // Only an explicit null means this thread runs in the project checkout.
+      if (thread.worktreePath !== null) throw new Error("The worker checkout is unknown.");
     }
     const projects = await this.listRemoteProjects(endpointUrl, token);
     const project = projects.find((p) => String(p.id) === projectId);
@@ -1622,63 +1619,6 @@ export class T3GatewayLive implements T3Gateway {
     return {
       threadId: res.threadId,
       runId: res.runId ?? null,
-    };
-  }
-
-  async askSideChat(input: {
-    readonly environmentId: EnvironmentId;
-    readonly threadId: ThreadId;
-    readonly question: string;
-  }): Promise<{ readonly answer: string; readonly sideChatThreadId: ThreadId | null }> {
-    let digest: GatewayThreadDigest;
-    try {
-      digest = await this.readThreadDigest(input.environmentId, input.threadId, 6_000);
-    } catch (err) {
-      return {
-        answer: `Could not read thread ${input.threadId} to answer "${input.question}": ${err instanceof Error ? err.message : String(err)}`,
-        sideChatThreadId: null,
-      };
-    }
-
-    const q = input.question.trim();
-    const parts: Array<string> = [
-      `Re: "${q}": Thread "${digest.title}" is currently ${digest.status}.`,
-    ];
-
-    if (digest.pendingRequests.length > 0) {
-      const req = digest.pendingRequests[0]!;
-      const reqDetail = req.command
-        ? `Pending ${req.kind}: ${req.title} (command: \`${req.command}\`).`
-        : `Pending ${req.kind}: ${req.title}${req.detail ? `: ${req.detail.slice(0, 300)}` : ""}.`;
-      parts.push(reqDetail);
-    }
-
-    if (digest.changedFiles.length > 0) {
-      const summary = digest.changedFiles
-        .slice(0, 5)
-        .map((f) => `${f.path} (+${f.additions}/-${f.deletions})`)
-        .join(", ");
-      const more =
-        digest.changedFiles.length > 5 ? ` (+${digest.changedFiles.length - 5} more)` : "";
-      parts.push(`Changed files: ${summary}${more}.`);
-    }
-
-    if (digest.pullRequests.length > 0) {
-      const prs = digest.pullRequests
-        .map((p) => `#${p.number} (${p.state}): ${p.title}`)
-        .join("; ");
-      parts.push(`Linked PRs: ${prs}.`);
-    }
-
-    if (digest.latestReply.trim().length > 0) {
-      parts.push(`Latest assistant summary: ${digest.latestReply.trim().slice(0, 700)}`);
-    } else {
-      parts.push("No assistant summary has been recorded yet on this thread.");
-    }
-
-    return {
-      answer: parts.join("\n\n"),
-      sideChatThreadId: null,
     };
   }
 }

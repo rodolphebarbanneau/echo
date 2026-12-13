@@ -1,59 +1,51 @@
+import {
+  resolveSidebarRowLayout,
+  storedSidebarRowLayout,
+  type SidebarCardField,
+  type SidebarRowLayout,
+  type SidebarRowLine,
+  type SidebarRowVisibleLine,
+} from "@t3tools/client-runtime/thread-row-layout";
 import type { SidebarListItem, SidebarSection } from "../t3";
 
 export type SidebarPreferences = Readonly<Record<string, readonly string[]>>;
-export type SidebarPreset = "echo" | "classic" | "custom";
 export type RowKind = "spaceRow" | "goalRow" | "actionRow";
 export type SectionKind = "root" | "space";
-export type LayoutKey = RowKind | SectionKind;
-
-export function migrateSidebarPreferences(stored: SidebarPreferences): SidebarPreferences {
-  if (!stored.home && !stored.homeThreads) return stored;
-  const { home, homeThreads, ...next } = stored;
-  return {
-    ...(home ? { root: home } : {}),
-    ...(homeThreads ? { rootThreads: homeThreads } : {}),
-    ...next,
-  };
-}
-
+type CardItem = SidebarCardField | "title" | "spacer";
+type CardDefaults = Readonly<Record<SidebarRowLine, readonly CardItem[]>>;
+export const ROW_DEFAULTS: Readonly<Record<RowKind, CardDefaults>> = {
+  spaceRow: {
+    top: ["icon", "title", "spacer", "pending"],
+    middle: ["goals", "working", "progress"],
+    bottom: [],
+    hidden: ["activity", "projects", "age"],
+  },
+  actionRow: {
+    top: ["space", "spacer", "type", "age"],
+    middle: ["title"],
+    bottom: ["thread", "spacer", "due"],
+    hidden: ["urgency"],
+  },
+  goalRow: {
+    top: ["type", "spacer", "progress"],
+    middle: ["title", "spacer", "pending"],
+    bottom: [],
+    hidden: ["checks", "status"],
+  },
+};
+const ROW_KINDS = ["spaceRow", "actionRow", "goalRow"] as const;
+export const LINES = [
+  "top",
+  "middle",
+  "bottom",
+] as const satisfies readonly SidebarRowVisibleLine[];
+const ROW_KEYS = [...LINES, "hidden", "keep"] as const;
 const THREAD_SECTIONS = ["pinned", "active", "working", "snoozed", "settled"] as const;
-export const OPTIONS = {
+export const SECTIONS = {
   root: ["actions", "spaces", ...THREAD_SECTIONS],
   space: ["actions", "goals", ...THREAD_SECTIONS],
-  spaceRow: [
-    "icon",
-    "name",
-    "goals",
-    "progress",
-    "pending",
-    "working",
-    "activity",
-    "projects",
-    "age",
-  ],
-  goalRow: ["name", "progress", "checks", "pending", "type", "status"],
-  actionRow: ["type", "name", "space", "thread", "age", "urgency", "due"],
 } as const;
-
-export type Field = (typeof OPTIONS)[LayoutKey][number];
-type Composition = Record<LayoutKey, readonly Field[]>;
-const DEFAULTS: Composition = {
-  root: OPTIONS.root,
-  space: OPTIONS.space,
-  spaceRow: ["icon", "name", "pending", "goals", "working", "progress"],
-  goalRow: ["type", "progress", "name", "pending"],
-  actionRow: ["space", "type", "age", "name", "thread", "due"],
-};
-const CLASSIC: Composition = {
-  ...DEFAULTS,
-  root: THREAD_SECTIONS,
-  space: THREAD_SECTIONS,
-};
-
-export function sidebarPreset(stored: SidebarPreferences): SidebarPreset {
-  const name = stored.preset?.[0];
-  return name === "classic" || name === "custom" ? name : "echo";
-}
+export type Field = (typeof SECTIONS)[SectionKind][number];
 
 /** Native drag boundaries need Pinned before Active, and pagination belongs at the end.
  * The Working and Snoozed shelves can exchange positions without changing drop semantics. */
@@ -77,64 +69,142 @@ function groupIndex(field: Field) {
   }
 }
 
-export function canSwap(key: LayoutKey, first: Field | undefined, second: Field | undefined) {
-  if (!first || !second) return false;
-  return (key !== "root" && key !== "space") || groupIndex(first) === groupIndex(second);
+export function orderedSections(scope: SectionKind, values: readonly string[]): readonly Field[] {
+  const options: readonly Field[] = SECTIONS[scope];
+  const known = values.filter((id): id is Field => options.some((option) => option === id));
+  return [...new Set(known)].sort((a, b) => groupIndex(a) - groupIndex(b));
 }
 
-export function resolveFields(key: LayoutKey, stored: SidebarPreferences): readonly Field[] {
-  const preset = sidebarPreset(stored);
-  if (preset === "classic") return CLASSIC[key];
-  const custom = stored[key];
-  if (preset === "echo" || !custom) return DEFAULTS[key];
-  const options: readonly Field[] = OPTIONS[key];
-  const fields = [
-    ...new Set(custom.filter((id): id is Field => options.some((value) => id === value))),
-  ];
-  if (key === "root" || key === "space") {
-    return fields.sort((a, b) => groupIndex(a) - groupIndex(b));
+export function moveSection(
+  scope: SectionKind,
+  visible: readonly Field[],
+  field: Field,
+  index: number | null,
+) {
+  const next = visible.filter((id) => id !== field);
+  if (index !== null) next.splice(Math.max(0, index), 0, field);
+  return orderedSections(scope, next);
+}
+
+export function saveSections(
+  stored: SidebarPreferences,
+  scope: SectionKind,
+  sections: readonly Field[],
+): SidebarPreferences {
+  const next = { ...stored };
+  if (sections.join() === SECTIONS[scope].join()) delete next[scope];
+  else next[scope] = sections;
+  return next;
+}
+
+export function resetSections(stored: SidebarPreferences): SidebarPreferences {
+  const next = { ...stored };
+  for (const key of ["root", "space", "rootThreads", "activeHeader"]) delete next[key];
+  return next;
+}
+
+// The device setting remains a flat record of string arrays, like the native thread
+// setting. Namespacing the lines leaves the four editors independently resettable.
+export function rowLayout(stored: SidebarPreferences, kind: RowKind) {
+  const lines = Object.fromEntries(ROW_KEYS.map((key) => [key, stored[kind + "." + key] ?? []]));
+  return resolveSidebarRowLayout(lines, ROW_DEFAULTS[kind]);
+}
+
+export function saveRow(
+  stored: SidebarPreferences,
+  kind: RowKind,
+  layout: SidebarRowLayout,
+): SidebarPreferences {
+  const next = { ...stored };
+  const lines = storedSidebarRowLayout(layout, ROW_DEFAULTS[kind]);
+  for (const key of ROW_KEYS) {
+    const id = kind + "." + key;
+    if (lines[key]) next[id] = lines[key];
+    else delete next[id];
   }
-  if (!fields.includes("name")) fields.unshift("name");
-  return fields;
+  return next;
 }
 
-export function sidebarLayout(stored: SidebarPreferences, scope: SectionKind) {
-  const preset = sidebarPreset(stored);
-  return {
-    preset,
-    activeDisclosure: preset !== "classic",
-    sections: resolveFields(scope, stored),
-    spaceRow: resolveFields("spaceRow", stored),
-    goalRow: resolveFields("goalRow", stored),
-    actionRow: resolveFields("actionRow", stored),
-    showAll: preset !== "custom" || stored.rootThreads?.[0] !== "unassigned",
-  };
-}
-export type SidebarLayout = ReturnType<typeof sidebarLayout>;
-
-/** Split custom fields around the title without changing their order. A directly
- * adjacent pending count belongs on the title line. Empty lines take no space. */
-export function cardLines(fields: readonly Field[]): Field[][] {
-  const title = fields.indexOf("name");
-  if (title < 0) return fields.length ? [fields.slice()] : [];
-  const end = title + (fields[title + 1] === "pending" ? 2 : 1);
-  const start = fields[title - 1] === "icon" ? title - 1 : title;
-  return [fields.slice(0, start), fields.slice(start, end), fields.slice(end)].filter(
+// Alpha 7 inferred line boundaries from the fields next to the title. Preserve
+// those boundaries once. Later changes in available metadata never move a field.
+function migrateRow(kind: RowKind, fields: readonly string[]) {
+  const options = Object.values(ROW_DEFAULTS[kind])
+    .flat()
+    .filter((id) => id !== "spacer");
+  const values = fields.map((id) => (id === "name" ? "title" : id));
+  const visible = [...new Set(values.filter((value) => options.some((id) => id === value)))];
+  if (!visible.includes("title")) visible.unshift("title");
+  const title = visible.indexOf("title");
+  const start = visible[title - 1] === "icon" ? title - 1 : title;
+  const end = title + (visible[title + 1] === "pending" ? 2 : 1);
+  const lines = [visible.slice(0, start), visible.slice(start, end), visible.slice(end)].filter(
     (line) => line.length > 0,
+  );
+  for (const line of lines) {
+    const split = line.indexOf("title") + 1;
+    if (split > 0 && line[split] === "pending") line.splice(split, 0, "spacer");
+    else if (line[0] === "space" || line[0] === "thread" || line[0] === "type") {
+      if (line.length > 1) line.splice(1, 0, "spacer");
+    } else if (line.at(-1) === "age" && line.length > 1) line.splice(-1, 0, "spacer");
+  }
+  return resolveSidebarRowLayout(
+    {
+      top: lines[0] ?? [],
+      middle: lines[1] ?? [],
+      bottom: lines[2] ?? [],
+      hidden: options.filter((id) => !visible.includes(id)),
+    },
+    ROW_DEFAULTS[kind],
   );
 }
 
-/** Switching presets never destroys a saved custom arrangement. Editing one starts
- * with the layout currently on screen, even when it came from Classic. */
-export function editLayout(
-  stored: SidebarPreferences,
-  changes: SidebarPreferences,
-): SidebarPreferences {
-  const preset = sidebarPreset(stored);
-  const old =
-    preset === "custom" ? stored : preset === "classic" ? { ...CLASSIC, rootThreads: ["all"] } : {};
-  return { ...old, ...changes, preset: ["custom"] };
+export function migrateSidebarPreferences(stored: SidebarPreferences): SidebarPreferences {
+  if (
+    !stored.home &&
+    !stored.homeThreads &&
+    !stored.preset &&
+    !ROW_KINDS.some((key) => stored[key])
+  ) {
+    return stored;
+  }
+  // Old presets masked saved fields. Migrate what the user actually saw.
+  const preset = stored.preset?.[0];
+  const next = { ...stored };
+  for (const key of ["preset", "home", "homeThreads", ...ROW_KINDS]) delete next[key];
+  if (preset === "classic") {
+    return {
+      ...resetSections(next),
+      root: THREAD_SECTIONS,
+      space: THREAD_SECTIONS,
+      activeHeader: ["hidden"],
+    };
+  }
+  if (preset === "echo") return resetSections(next);
+  const root = stored.root ?? stored.home;
+  if (root) next.root = root;
+  if ((stored.rootThreads ?? stored.homeThreads)?.[0] === "unassigned")
+    next.rootThreads = ["unassigned"];
+  else delete next.rootThreads;
+  let result: SidebarPreferences = next;
+  for (const key of ROW_KINDS) {
+    const fields = stored[key];
+    if (fields) result = saveRow(result, key, migrateRow(key, fields));
+  }
+  return result;
 }
+
+export function sidebarLayout(stored: SidebarPreferences, scope: SectionKind) {
+  const prefs = migrateSidebarPreferences(stored);
+  return {
+    activeDisclosure: prefs.activeHeader?.[0] !== "hidden",
+    sections: orderedSections(scope, prefs[scope] ?? SECTIONS[scope]),
+    spaceRow: rowLayout(prefs, "spaceRow"),
+    goalRow: rowLayout(prefs, "goalRow"),
+    actionRow: rowLayout(prefs, "actionRow"),
+    showAll: prefs.rootThreads?.[0] !== "unassigned",
+  };
+}
+export type SidebarLayout = ReturnType<typeof sidebarLayout>;
 
 function itemSection(item: SidebarListItem): SidebarSection {
   if (item.kind !== "marker") return item.section;

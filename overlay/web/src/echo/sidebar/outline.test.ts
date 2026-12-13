@@ -5,6 +5,7 @@ import {
   groupDepthLimit,
   leafIds,
   locate,
+  mergePausedGoalOutlines,
   moveEntry,
   reconcileOutline,
   replaceEntry,
@@ -19,6 +20,45 @@ function group(name: string, children: Outline, collapsed = false): SidebarGroup
 }
 
 describe("sidebar outline", () => {
+  it("merges paused placements into Goals by master and Space, preserving nested groups", () => {
+    const key = (master: string, space: string, section = "goals") =>
+      JSON.stringify([master, space, section]);
+    const nested = group("roadmap", [group("later", ["b", "c"], true)], true);
+    const stored = new Map<string, Outline>([
+      [key("m", "s", "paused"), [nested, "d"]],
+      [key("m", "s"), ["a", "b", group("first", ["e", "d"])]],
+      [key("m", "s", "actions"), ["open"]],
+      [key("m", "other", "paused"), ["other"]],
+      [key("other", "s", "paused"), ["another"]],
+    ]);
+    const expected = new Map<string, Outline>([
+      [key("m", "s"), ["a", group("first", ["e", "d"]), nested]],
+      [key("m", "s", "actions"), ["open"]],
+      [key("m", "other"), ["other"]],
+      [key("other", "s"), ["another"]],
+    ]);
+    mergePausedGoalOutlines(stored);
+    expect(stored).toEqual(expected);
+    mergePausedGoalOutlines(stored);
+    expect(stored).toEqual(expected);
+  });
+
+  it("keeps a single saved order when a goal moves between active and paused", () => {
+    const scope = JSON.stringify(["master", "space", "goals"]);
+    const stored = new Map<string, Outline>([
+      [scope, [group("shared", ["a", "b"]), "c"]],
+      [JSON.stringify(["master", "space", "paused"]), [group("old", ["a", "d"]), "b"]],
+    ]);
+    mergePausedGoalOutlines(stored);
+    const tree = stored.get(scope)!;
+    expect(tree).toEqual([group("shared", ["a", "b"]), "c", group("old", ["d"])]);
+    const mixed = moveEntry(tree, "d", "b", "before");
+    expect(reconcileOutline(mixed, ["b", "c", "a", "d"])).toEqual([
+      group("shared", ["a", "d", "b"]),
+      "c",
+    ]);
+  });
+
   it("swaps filtered Space siblings without disturbing hidden rows or crossing groups", () => {
     const tree = [group("team", ["a", "b", "c"]), "d"];
     expect(swapSiblings(tree, "a", "c")).toEqual([group("team", ["c", "b", "a"]), "d"]);

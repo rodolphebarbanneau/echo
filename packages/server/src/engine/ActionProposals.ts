@@ -11,6 +11,8 @@ import {
   type SpaceId,
 } from "@echo/contracts";
 import { redactCredentials } from "../redaction.ts";
+import { prepareWorkerEffect } from "./workerDispatch.ts";
+import { epochMillis, nowIso } from "../time.ts";
 import {
   canonicalJson,
   newId,
@@ -119,17 +121,29 @@ export function requireAssistanceTarget(
 ) {
   const machine = store.getEnvironment(environmentId);
   const policy = store.getPolicy(spaceId);
+  const helper = machine?.role === "master" && projectId === "echo_helper_" + spaceId;
   if (
     !machine ||
     machine.status !== "connected" ||
     !policy ||
     (policy.machines.length && !policy.machines.includes(environmentId)) ||
-    !store.hasSpaceProject(spaceId, environmentId, projectId) ||
+    (helper &&
+      store.database.db
+        .prepare("SELECT 1 FROM space_project WHERE space_id = ? LIMIT 1")
+        .get(spaceId)) ||
+    (!helper && !store.hasSpaceProject(spaceId, environmentId, projectId)) ||
+    projectId.startsWith("echo_internal_") ||
+    (!helper && projectId.startsWith("echo_helper_")) ||
     store.getSpace(spaceId)?.status !== "active"
   ) {
     throw new Error("Choose a connected machine and a current Project in this Space.");
   }
   return machine;
+}
+
+export function assistanceProposalExpired(action: Pick<Action, "createdAt">): boolean {
+  const elapsed = epochMillis() - Date.parse(action.createdAt);
+  return !Number.isFinite(elapsed) || elapsed < 0 || elapsed >= 15 * 60_000;
 }
 
 export function proposeAssistance(
@@ -147,7 +161,7 @@ export function proposeAssistance(
       "Keep private values out of the task. Complete sign-in directly in the browser.",
     );
   if (task.length > 1000) throw new Error("Describe one task in 1,000 characters or fewer.");
-  const effect: EffectPayload = {
+  const effect = prepareWorkerEffect({
     kind: "launch_thread",
     purpose: "helper",
     supervisedAssistance: true,
@@ -164,11 +178,11 @@ export function proposeAssistance(
       "Task approved by the user:",
       task,
     ].join("\n"),
-  };
+  });
   return createProposal(store, actor, spaceId, {
     effect,
     ask: `Let Echo help on ${machine.name}?`,
-    summary: `${task}\n\nMachine: ${machine.name} (${environmentId}) · Project: ${projectId}\nA supervised worker will use the available browser tools for this task. You handle sign-in and private values directly.`,
+    summary: `${task}\n\nMachine: ${machine.name} (${environmentId}) · Project: ${projectId}\nA supervised worker will use the available browser tools for this task. You handle sign-in and private values directly. This request expires after 15 minutes.`,
     confirm: `Let Echo help on ${machine.name}`,
   });
 }
@@ -185,7 +199,19 @@ function createProposal(
   const sourceRef = `proposal:${spaceId}:${sha256Hex(canonicalJson(input.proposal ?? input.effect))}`;
   // A later pause after a resume needs fresh consent and its own history.
   const prior = store.findPendingProposal(spaceId, sourceRef);
-  if (prior) return { actionId: prior.id, status: prior.status };
+  if (prior) {
+    if (
+      prior.status === "dismissed" ||
+      !input.effect?.supervisedAssistance ||
+      !assistanceProposalExpired(prior)
+    )
+      return { actionId: prior.id, status: prior.status };
+    store.updateAction(
+      actor,
+      { ...prior, status: "expired", snoozedUntil: null, resolvedAt: nowIso() },
+      "action.expired",
+    );
+  }
   const checkId =
     input.proposal?.kind === "check" ? input.proposal.checkId : (input.effect?.checkId ?? null);
   const dedupeKey =

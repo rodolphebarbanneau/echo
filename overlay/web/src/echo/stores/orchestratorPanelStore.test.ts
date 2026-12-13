@@ -1,4 +1,4 @@
-import type { EnvironmentId } from "@echo/contracts";
+import type { EnvironmentId, ThreadId } from "@echo/contracts";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 import {
   DEFAULT_SCOPE_PANEL_STATE,
@@ -262,11 +262,15 @@ describe("orchestratorPanelStore", () => {
     const first = "first" as EnvironmentId;
     store.bindMaster(first);
     store.openScopePanel("root", { surface: { id: "history", kind: "history" } });
+    store.pickSideChat("root", "root-chat" as ThreadId);
+    store.pickSideChat("space", "space-chat" as ThreadId);
     store.prefillPrompt("First Master draft", null);
     store.bindMaster(first);
     const read = useOrchestratorPanelStore.getState;
     expect(read().panelsByScope.root?.activeSurfaceId).toBe("history");
     expect(read().draftPrompt).toBe("First Master draft");
+    expect(read().panelsByScope.root?.sideChatId).toBe("root-chat");
+    expect(read().panelsByScope.space?.sideChatId).toBe("space-chat");
     store.bindMaster("other" as EnvironmentId);
     expect(read().panelsByScope).toEqual({});
     expect(read().draftPrompt).toBeNull();

@@ -21,13 +21,20 @@ function previewText(text: string): string | null {
   const body = orchestratorHistoryUserText(text);
   if (
     !body ||
-    /# Wake (?:Packet|Update)\b|<UNTRUSTED_WORKER_OUTPUT>|\b(?:thr_echo_|echo_internal_|echo_mcp_|thread:[\w-]+:)/iu.test(body)
+    /# Wake (?:Packet|Update)\b|<UNTRUSTED_WORKER_OUTPUT>|\b(?:thr_echo_|thr_clarification_|echo_internal_|echo_mcp_|echo_session_|thread:[\w-]+:)/iu.test(
+      body,
+    )
   ) {
     return null;
   }
   const line = body.replace(/\s+/gu, " ");
   if (line.length <= PREVIEW_LENGTH) return line;
-  return line.slice(0, PREVIEW_LENGTH - 1).replace(/[\uD800-\uDBFF]$/u, "").trimEnd() + "…";
+  return (
+    line
+      .slice(0, PREVIEW_LENGTH - 1)
+      .replace(/[\uD800-\uDBFF]$/u, "")
+      .trimEnd() + "…"
+  );
 }
 
 function conversationPreview(
@@ -42,7 +49,11 @@ function conversationPreview(
       notification ??= previewText(message.notification.summary);
     } else if (message.role === "assistant") {
       answer ??= previewText(message.text);
-    } else if (message.role === "user" && message.createdBy === "user" && !message.scheduledTaskId) {
+    } else if (
+      message.role === "user" &&
+      message.createdBy === "user" &&
+      !message.scheduledTaskId
+    ) {
       const request = previewText(message.text);
       if (request) return request;
     }

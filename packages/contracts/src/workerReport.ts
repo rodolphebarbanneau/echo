@@ -1,0 +1,159 @@
+import * as Schema from "effect/Schema";
+
+/** Identifies Echo's request on the native run. A worker cannot choose this tag. */
+export const WORKER_REPORT_SCHEMA_TAG = "echo.worker-report.v1";
+export const WORKER_REPORT_LIMITS = {
+  maxBytes: 32 * 1024,
+  pageSize: 32,
+  maxOptions: 6,
+  summaryLength: 550,
+  itemLength: 520,
+} as const;
+
+// T3's JSON Schema compiler disables patterns. Length limits travel over the wire, and
+// the local decoder applies the stricter character checks without enabling untrusted regexes.
+const Key = Schema.NonEmptyString.check(
+  Schema.isMaxLength(64),
+  Schema.makeFilter((value: string) => /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/u.test(value)),
+);
+const text = (length: number) =>
+  Schema.NonEmptyString.check(
+    Schema.isMaxCodePoints(length),
+    Schema.makeFilter((value: string) => value.trim().length > 0),
+  );
+const Text = text(WORKER_REPORT_LIMITS.itemLength);
+const references = { evidenceKeys: Schema.Array(Key) };
+const Claim = Schema.Struct({ text: Text, ...references });
+const Decision = Schema.Struct({
+  key: Key,
+  question: Text,
+  options: Schema.Array(Schema.Struct({ key: Key, label: Text })).check(
+    Schema.isMaxLength(WORKER_REPORT_LIMITS.maxOptions),
+  ),
+  allowCustom: Schema.Boolean,
+  recommendation: Schema.optionalKey(Schema.Struct({ optionKey: Key, rationale: Text })),
+  ...references,
+});
+
+// Evidence describes a claim local to this run. No remote URL, file, check or other record
+// identifier in the payload is a trusted reference or permission to look something up.
+const Shape = Schema.Struct({
+  version: Schema.Literal(1),
+  outcome: Schema.Literals(["completed", "partial", "blocked", "failed"]),
+  summary: text(WORKER_REPORT_LIMITS.summaryLength),
+  changes: Schema.Array(Claim),
+  verification: Schema.Array(Claim),
+  evidence: Schema.Array(Schema.Struct({ key: Key, description: Text })),
+  decisions: Schema.Array(Decision),
+  blockers: Schema.Array(Schema.Struct({ key: Key, text: Text, ...references })),
+  nextSteps: Schema.Array(
+    Schema.Struct({ key: Key, text: Text, dependsOn: Schema.Array(Key), ...references }),
+  ),
+});
+export type WorkerReportV1 = typeof Shape.Type;
+
+const document = Schema.toJsonSchemaDocument(Shape, { onExcessProperty: "error" });
+export const WORKER_REPORT_JSON_SCHEMA: Readonly<Record<string, Schema.Json>> = {
+  ...document.schema,
+  $defs: document.definitions,
+  title: WORKER_REPORT_SCHEMA_TAG,
+  description:
+    "Report facts only. Use unique local keys. Refer only to listed evidence and steps, blockers or decisions. Dependencies must be acyclic. Use allowCustom for free-form decisions. Omit secrets and keep the result within 32 KiB.",
+} as Readonly<Record<string, Schema.Json>>;
+
+const decode = Schema.decodeUnknownOption(Shape, { onExcessProperty: "error" });
+const unique = (keys: readonly string[]) => new Set(keys).size === keys.length;
+
+function referenceProblem(report: WorkerReportV1): string | null {
+  const items = [...report.decisions, ...report.blockers, ...report.nextSteps];
+  if (!unique([...report.evidence, ...items].map(({ key }) => key))) {
+    return "Each evidence, decision, blocker and next step needs a unique key.";
+  }
+  const evidence = new Set(report.evidence.map(({ key }) => key));
+  for (const { evidenceKeys } of [...items, ...report.changes, ...report.verification]) {
+    if (!unique(evidenceKeys) || !evidenceKeys.every((key) => evidence.has(key))) {
+      return "Use each listed evidence key at most once per item.";
+    }
+  }
+  for (const { options, allowCustom, recommendation } of report.decisions) {
+    if (options.length === 0 && !allowCustom) return "Enable custom input or provide choices.";
+    if (
+      !unique(options.map(({ key }) => key)) ||
+      !unique(options.map(({ label }) => label.normalize("NFKC").trim().toLowerCase()))
+    ) {
+      return "Each choice in a decision needs a distinct key and label.";
+    }
+    if (recommendation && !options.some(({ key }) => key === recommendation.optionKey)) {
+      return "A recommendation must refer to a listed choice for this decision.";
+    }
+  }
+
+  const keys = new Set(items.map(({ key }) => key));
+  const dependencies = new Map(report.nextSteps.map(({ key, dependsOn }) => [key, dependsOn]));
+  const visiting = new Set<string>();
+  const resolved = new Set<string>();
+  const acyclic = (key: string): boolean => {
+    if (resolved.has(key)) return true;
+    if (!keys.has(key) || visiting.has(key)) return false;
+    visiting.add(key);
+    const parents = dependencies.get(key) ?? [];
+    if (!unique(parents) || !parents.every(acyclic)) return false;
+    visiting.delete(key);
+    resolved.add(key);
+    return true;
+  };
+  return report.nextSteps.every(({ key }) => acyclic(key))
+    ? null
+    : "List only distinct existing dependencies without cycles.";
+}
+
+/** The native JSON Schema verifies structure. Recheck all values and cross-references at intake.
+ * Errors omit submitted text because even invalid reports can contain credentials. */
+export function validateWorkerReport(
+  value: unknown,
+):
+  | { readonly ok: true; readonly report: WorkerReportV1 }
+  | { readonly ok: false; readonly error: string } {
+  try {
+    const encoded = JSON.stringify(value);
+    if (
+      !encoded ||
+      encoded.length > WORKER_REPORT_LIMITS.maxBytes ||
+      new TextEncoder().encode(encoded).byteLength > WORKER_REPORT_LIMITS.maxBytes
+    ) {
+      return { ok: false, error: "Return a JSON object no larger than 32 KiB." };
+    }
+    const decoded = decode(value);
+    if (decoded._tag === "Some") {
+      const error = referenceProblem(decoded.value);
+      return error ? { ok: false, error } : { ok: true, report: decoded.value };
+    }
+  } catch {
+    // Circular objects and values not representable in JSON are never reports.
+  }
+  return {
+    ok: false,
+    error:
+      "Use report version 1 with all six lists, nonblank text and at most six options per decision.",
+  };
+}
+
+/** Reuse the native submission rejection path, without changing unrelated output schemas. */
+export function workerReportSubmissionProblem(
+  schema: Readonly<Record<string, unknown>>,
+  json: string,
+): string | null {
+  if (schema.title !== WORKER_REPORT_SCHEMA_TAG) return null;
+  if (
+    json.length > WORKER_REPORT_LIMITS.maxBytes ||
+    new TextEncoder().encode(json).byteLength > WORKER_REPORT_LIMITS.maxBytes
+  ) {
+    return "Return a report no larger than 32 KiB.";
+  }
+  try {
+    const result = validateWorkerReport(JSON.parse(json));
+    return result.ok ? null : result.error;
+  } catch {
+    return "Return valid JSON text.";
+  }
+}

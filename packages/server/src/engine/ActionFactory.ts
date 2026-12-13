@@ -1,6 +1,8 @@
 import { epochMillis, nowIso } from "../time.ts";
 import { ActionStep, scopedThreadIdentityKey, workerThreadTitle } from "@echo/contracts";
+import { redactCredentials } from "../redaction.ts";
 import { failedWorkerSummary, failedWorkerTitle } from "./actionTitles.ts";
+import { prepareWorkerEffect } from "./workerDispatch.ts";
 import * as Schema from "effect/Schema";
 import type {
   Action,
@@ -47,6 +49,7 @@ export class ActionFactory {
   }
 
   handleFleetEvent(event: FleetEvent): Action | null {
+    if (!this.store.isCurrentFleetEvent(event)) return null;
     const spaceId = this.store.resolveThreadSpace(event.environmentId, event.threadId);
     const checkId = this.resolveCheckFromThread(event.environmentId, event.threadId, spaceId);
 
@@ -78,23 +81,36 @@ export class ActionFactory {
     const reqKind = event.payload.kind === "approval" ? "approval" : "input";
     const steps =
       reqKind === "input" && isActionSteps(event.payload.steps) ? event.payload.steps : [];
-    const nativeOnly = event.payload.nativeOnly === true;
+    const nativeOnly = event.payload.nativeOnly === true || event.payload.incomplete === true;
+    const userOnly = nativeOnly || event.payload.userOnly === true;
     const threadTitle = workerThreadTitle(String(event.payload.threadTitle ?? ""), event.threadId);
     const title =
       workerThreadTitle(String(event.payload.title ?? ""), event.threadId) ??
       (reqKind === "approval" ? "Worker needs approval" : "Worker needs input");
-    const detail = String(event.payload.detail ?? "");
-    const command = event.payload.command ? String(event.payload.command) : null;
+    const detail = redactCredentials(String(event.payload.detail ?? ""));
+    const command = event.payload.command ? redactCredentials(String(event.payload.command)) : null;
     const rawOptions = Array.isArray(event.payload.options)
       ? (event.payload.options as ReadonlyArray<{ id: string; label: string; hint?: string }>)
       : [];
+    const machine = redactCredentials(
+      this.store.getEnvironment(event.environmentId)?.name ?? "the worker machine",
+    );
+    const background = event.payload.backgroundTask === true;
+    const diagnostic = nativeOnly && requestId.startsWith("waiting:");
 
+    const approvalLabel = (id: string, label: string) => {
+      const choice = rawOptions.find((o) => o.id === id);
+      return {
+        label: choice?.label ? redactCredentials(choice.label) : label,
+        ...(choice?.hint ? { hint: redactCredentials(choice.hint) } : {}),
+      };
+    };
     const options: Array<ActionOption> =
       reqKind === "approval"
         ? [
             {
               id: "approve",
-              label: "Approve",
+              ...approvalLabel("approve", "Approve"),
               effect: {
                 kind: "answer_request",
                 environmentId: event.environmentId,
@@ -106,7 +122,7 @@ export class ActionFactory {
             },
             {
               id: "reject",
-              label: "Reject",
+              ...approvalLabel("reject", "Reject"),
               effect: {
                 kind: "answer_request",
                 environmentId: event.environmentId,
@@ -170,28 +186,49 @@ export class ActionFactory {
       dedupeKey: `${source}:${scopedThreadIdentityKey(event.environmentId, event.threadId)}:${requestId}`,
       kind: reqKind,
       rank: this.computeRank({ kind: reqKind, blocked: true }),
-      ask: event.payload.userOnly ? "Continue in the worker thread" : title,
-      summary: event.payload.userOnly
-        ? "This step can only be completed directly in T3. Echo will pick up the result automatically."
-        : detail || title,
-      options: event.payload.userOnly || steps.length ? [] : options,
-      steps: event.payload.userOnly
+      ask: event.payload.incomplete
+        ? "Loading worker request"
+        : background
+          ? redactCredentials(title)
+          : diagnostic
+            ? "Check the waiting worker in T3"
+            : userOnly
+              ? "Continue in the worker thread"
+              : redactCredentials(title),
+      summary: event.payload.incomplete
+        ? "Waiting for request details from the worker. You can also open its thread."
+        : background
+          ? "Open the thread on " + machine + " to finish this step. T3 will resume automatically."
+          : diagnostic
+            ? "T3 reports a wait on " +
+              machine +
+              " without a request. Open the thread to inspect it."
+            : userOnly
+              ? "This step can only be completed directly in T3. Echo will pick up the result automatically."
+              : detail || title,
+      options: userOnly || steps.length ? [] : options,
+      steps: userOnly
         ? [
             {
               id: "native",
               kind: nativeOnly ? "native" : "secret",
-              heading: nativeOnly ? "Worker question" : "Private step",
-              question: "Open the thread to continue.",
+              heading: event.payload.incomplete
+                ? "Loading worker request"
+                : nativeOnly
+                  ? "Worker question"
+                  : "Private step",
+              question: "Open the thread on " + machine + " to continue.",
             },
           ]
         : steps,
       recommendation: null,
-      evidence: event.payload.userOnly ? [] : evidence,
+      evidence: userOnly ? [] : evidence,
       // Only a permission approval carries a proposed effect. Input effects
       // are built from the answers at resolution time, never from a suggestion.
-      effect: !event.payload.userOnly && reqKind === "approval"
-        ? options.find((option) => option.id === "approve")?.effect ?? null
-        : null,
+      effect:
+        !userOnly && reqKind === "approval"
+          ? (options.find((option) => option.id === "approve")?.effect ?? null)
+          : null,
       status: "open",
       snoozedUntil: null,
       resolvedBy: null,
@@ -235,15 +272,24 @@ export class ActionFactory {
     const canRetry = managed?.managed === true && managed.spaceId === spaceId;
     const options: Array<ActionOption> = [];
     if (canRetry) {
+      if (spaceId)
+        options.push({
+          id: "investigate",
+          label: "Have Echo investigate",
+          hint: "Review the failure before deciding whether to retry.",
+        });
       options.push({
         id: "retry",
         label: "Retry last step",
-        effect: {
-          kind: "send_message",
-          environmentId: event.environmentId,
-          threadId: event.threadId,
-          message: "The previous run failed. Inspect the error, fix the root cause, and retry.",
-        },
+        effect: prepareWorkerEffect(
+          {
+            kind: "send_message",
+            environmentId: event.environmentId,
+            threadId: event.threadId,
+            message: "The previous run failed. Inspect the error, fix the root cause, and retry.",
+          },
+          managed?.purpose,
+        ),
       });
     }
     options.push({ id: "dismiss", label: "I'll inspect it in T3 Code" });
@@ -258,7 +304,15 @@ export class ActionFactory {
       kind: "failed",
       rank: this.computeRank({ kind: "failed", blocked: true }),
       ask: failedWorkerTitle(threadTitle, canRetry),
-      summary: failedWorkerSummary(canRetry),
+      summary: [
+        redactCredentials(String(event.payload.failure || event.payload.latestReply || "")).slice(
+          0,
+          600,
+        ),
+        failedWorkerSummary(canRetry),
+      ]
+        .filter(Boolean)
+        .join("\n\n"),
       options,
       steps: [],
       recommendation: null,

@@ -6,6 +6,7 @@ import * as Os from "node:os";
 import * as Path from "node:path";
 import { afterEach, describe, expect, it } from "vite-plus/test";
 import {
+  DEFAULT_SPACE_BUDGETS,
   ECHO_MCP_TOOL_NAMES,
   type ActionId,
   type EffectPayload,
@@ -17,6 +18,8 @@ import {
   type WidgetSlug,
 } from "@echo/contracts";
 import { OrchestrationEngine } from "../api/OrchestrationEngine.ts";
+import { WORKER_REPORT_INSTRUCTION } from "../engine/WorkerReport.ts";
+import { WORKER_REPORT_SCHEMA_TAG } from "@echo/contracts";
 import { enforceEvidenceByteCap } from "../evidence/EvidenceResolver.ts";
 import type { GatewayThreadShell, T3Gateway } from "../fleet/T3Gateway.ts";
 import type { EchoHost } from "../host/EchoHost.ts";
@@ -32,7 +35,20 @@ afterEach(() => {
   while (cleanups.length > 0) cleanups.pop()?.();
 });
 
-function createMcpHarness() {
+function testBearer(
+  engine: OrchestrationEngine,
+  workspace: Parameters<OrchestrationEngine["orchestratorThreads"]["issueProviderSession"]>[0],
+) {
+  return engine.orchestratorThreads.issueProviderSession(workspace, {
+    threadId: `test-${workspace.workspacePath}` as ThreadId,
+    providerInstanceId: "test",
+    providerSessionId: "session",
+    clarification: false,
+    activeRun: async () => "running" as RunId,
+  }).token;
+}
+
+function createMcpHarness(readDigest?: T3Gateway["readThreadDigest"]) {
   const tmpDir = Fs.mkdtempSync(Path.join(Os.tmpdir(), "echo-mcp-test-"));
   let shells: Array<GatewayThreadShell> = [];
   const executed: EffectPayload[] = [];
@@ -60,16 +76,18 @@ function createMcpHarness() {
       cursor: cursor + 1,
       threads: shells.filter((s) => s.environmentId === envId),
     }),
-    readThreadDigest: async (envId, threadId) => ({
-      environmentId: envId,
-      threadId,
-      title: "Worker thread",
-      status: "completed",
-      latestReply: "Implemented endpoint.",
-      pendingRequests: [],
-      changedFiles: [],
-      pullRequests: [],
-    }),
+    readThreadDigest:
+      readDigest ??
+      (async (envId, threadId) => ({
+        environmentId: envId,
+        threadId,
+        title: "Worker thread",
+        status: "completed",
+        latestReply: "Implemented endpoint.",
+        pendingRequests: [],
+        changedFiles: [],
+        pullRequests: [],
+      })),
     readThreadDiff: async () => ({
       repository: "org/repo",
       fromBranch: "feat/x",
@@ -82,12 +100,20 @@ function createMcpHarness() {
     }),
     readPullRequest: async () => null,
     checkFileExists: async () => true,
-    runApprovedCommand: async () => ({ exitCode: 0, stdout: "", stderr: "", cwd: "/test", durationMs: 1, error: null }),
+    runApprovedCommand: async () => ({
+      exitCode: 0,
+      stdout: "",
+      stderr: "",
+      cwd: "/test",
+      durationMs: 1,
+      error: null,
+    }),
     executeEffect: async (effect) => {
       executed.push(effect);
-      return { threadId: effect.kind === "settle_thread" ? effect.threadId : ("thr_new" as ThreadId) };
+      return {
+        threadId: effect.kind === "settle_thread" ? effect.threadId : ("thr_new" as ThreadId),
+      };
     },
-    askSideChat: async () => ({ answer: "ok", sideChatThreadId: null }),
     sendMasterOrchestratorWake: async (input) => ({
       threadId: input.orchestratorThreadId ?? ("thr_orch" as ThreadId),
       runId: "run_1" as RunId,
@@ -110,6 +136,64 @@ function createMcpHarness() {
 }
 
 describe("OrchestrationMcpServer protocol, schemas, validation, and Invariant I7", () => {
+  it("rejects workspace tokens, limits side chats to reads and enforces live independent run budgets", async () => {
+    const { engine } = createMcpHarness();
+    await engine.start();
+    const workspace = await engine.orchestratorThreads.ensureOrchestratorWorkspace(null);
+    const list = (bearerToken: string) =>
+      engine.mcpServer.handleRequest({
+        bearerToken,
+        isLoopback: true,
+        body: { jsonrpc: "2.0", id: 1, method: "tools/list" },
+      });
+    expect((await list(workspace.token)).status).toBe(401);
+    let active: RunId | null = "run" as RunId;
+    const session = {
+      threadId: "conversation" as ThreadId,
+      providerInstanceId: "provider",
+      providerSessionId: "session",
+      clarification: false,
+      activeRun: async () => active,
+    };
+    const issue = (clarification: boolean) =>
+      engine.orchestratorThreads.issueProviderSession(workspace, {
+        ...session,
+        threadId: clarification ? ("side-chat" as ThreadId) : session.threadId,
+        clarification,
+      });
+    const main = issue(false);
+    const chat = issue(true);
+    const listed = (await list(chat.token)).response?.result as { tools: { name: string }[] };
+    expect(listed.tools.map((entry) => entry.name).sort()).toEqual([
+      "echo_get_context",
+      "echo_read_action",
+      "echo_read_thread",
+    ]);
+    const binding = engine.orchestratorThreads.resolveMcpToken(chat.token)!;
+    await expect(engine.mcpServer.callTool(binding, "echo_route", {})).rejects.toThrow(
+      /explain work only/,
+    );
+    const coordinator = engine.orchestratorThreads.resolveMcpToken(main.token)!;
+    for (let i = 0; i < DEFAULT_SPACE_BUDGETS.maxToolCallsPerRun; i++) {
+      await engine.orchestratorThreads.requireActiveTurn(coordinator);
+    }
+    await expect(engine.orchestratorThreads.requireActiveTurn(coordinator)).rejects.toThrow(
+      /budget/,
+    );
+    const replacement = issue(false);
+    expect((await list(main.token)).status).toBe(401);
+    const second = engine.orchestratorThreads.resolveMcpToken(replacement.token)!;
+    await expect(engine.orchestratorThreads.requireActiveTurn(second)).rejects.toThrow(/budget/);
+    active = "next-turn" as RunId;
+    await engine.orchestratorThreads.requireActiveTurn(second);
+    active = null;
+    await expect(engine.mcpServer.callTool(binding, "echo_get_context", {})).rejects.toThrow(
+      /inactive/,
+    );
+    chat.revoke();
+    expect((await list(chat.token)).status).toBe(401);
+  });
+
   it("names follow-ups and answers from the scoped worker, keeping IDs only in the payload", async () => {
     const { engine, setShells } = createMcpHarness();
     await engine.start();
@@ -120,47 +204,83 @@ describe("OrchestrationMcpServer protocol, schemas, validation, and Invariant I7
     const space = engine.store.createSpace({ actor: "test", name: "Hub", color: "#123" });
     engine.store.addSpaceProject("test", space.id, environmentId, projectId);
     engine.store.upsertManagedThread("test", {
-      ...worker, spaceId: space.id, launchedByEcho: true, managed: true,
-      purpose: "work", autoFollowUps: 0, reviewRound: 0,
+      ...worker,
+      spaceId: space.id,
+      launchedByEcho: true,
+      managed: true,
+      purpose: "work",
+      autoFollowUps: 0,
+      reviewRound: 0,
     });
     const token = await engine.orchestratorThreads.ensureOrchestratorWorkspace(space.id);
     const message = "Update the description of PR #16.";
+    const expectedEffect = {
+      kind: "send_message",
+      ...worker,
+      workerReport: WORKER_REPORT_SCHEMA_TAG,
+      message: message + "\n\n" + WORKER_REPORT_INSTRUCTION,
+    };
     const send = async () => {
-      const { actionId } = await engine.mcpServer.callTool(token, "echo_send_message", {
-        ...worker, message,
-      }) as { actionId: ActionId };
+      const { actionId } = (await engine.mcpServer.callTool(token, "echo_send_message", {
+        ...worker,
+        message,
+      })) as { actionId: ActionId };
       return engine.store.getAction(actionId)!;
     };
     engine.store.updatePolicy("test", space.id, { handleSmallThings: false });
     expect(await send()).toMatchObject({
-      ask: "Send a follow-up to the worker?", status: "open",
-      effect: { kind: "send_message", ...worker, message },
+      ask: "Send a follow-up to the worker?",
+      status: "open",
+      effect: expectedEffect,
     });
     const requestId = "request-42";
-    setShells([{
-      ...worker, projectId, title: " Hub — PR config\n  permissions ", status: "working",
-      latestRunId: "run-66" as RunId, branch: null, updatedAt: nowIso(),
-      pendingRequests: [{
-        requestId, source: "t3_request", kind: "input", title: "Which PR?", detail: "",
-      }],
-    }]);
+    setShells([
+      {
+        ...worker,
+        projectId,
+        title: " Hub — PR config\n  permissions ",
+        status: "working",
+        latestRunId: "run-66" as RunId,
+        branch: null,
+        updatedAt: nowIso(),
+        pendingRequests: [
+          {
+            requestId,
+            source: "t3_request",
+            kind: "input",
+            title: "Which PR?",
+            detail: "",
+          },
+        ],
+      },
+    ]);
     await engine.mirror.pollEnvironment(environmentId);
     const answer = async () => {
-      const { actionId } = await engine.mcpServer.callTool(token, "echo_answer_input", {
-        ...worker, requestId, answer: "PR #16", rationale: "As agreed", undoInstruction: "Recheck the PR",
-      }) as { actionId: ActionId };
+      const { actionId } = (await engine.mcpServer.callTool(token, "echo_answer_input", {
+        ...worker,
+        requestId,
+        answer: "PR #16",
+        rationale: "As agreed",
+        undoInstruction: "Recheck the PR",
+      })) as { actionId: ActionId };
       return engine.store.getAction(actionId)!;
     };
-    expect((await answer()).ask).toBe("Answer a question in “Hub — PR config permissions”?");
+    const question = await answer();
+    expect(question.ask).toBe("Which PR?");
+    expect(question.source).toBe("t3_request");
     engine.store.updatePolicy("test", space.id, { handleSmallThings: true });
     expect(await send()).toMatchObject({
       ask: "Sent a follow-up to “Hub — PR config permissions”",
-      status: "resolved", resolvedBy: "echo", summary: message,
-      effect: { kind: "send_message", ...worker, message },
+      status: "resolved",
+      resolvedBy: "echo",
+      summary: message,
+      effect: expectedEffect,
     });
     expect(await answer()).toMatchObject({
-      ask: "Answered a question in “Hub — PR config permissions”",
-      status: "resolved", resolvedBy: "echo",
+      id: question.id,
+      ask: "Which PR?",
+      status: "resolved",
+      resolvedBy: "echo",
       effect: { kind: "answer_request", ...worker, requestId, text: "PR #16" },
     });
   });
@@ -169,22 +289,31 @@ describe("OrchestrationMcpServer protocol, schemas, validation, and Invariant I7
     const { engine } = createMcpHarness();
     const threadId = "thread:project:one:two" as ThreadId;
     const event = {
-      id: "event" as FleetEventId, threadId, environmentId: "env_master" as EnvironmentId,
-      runId: "opaque-run" as RunId, observedAt: nowIso(), processedAt: null, dedupeKey: "event",
+      id: "event" as FleetEventId,
+      threadId,
+      environmentId: "env_master" as EnvironmentId,
+      runId: "opaque-run" as RunId,
+      observedAt: nowIso(),
+      processedAt: null,
+      dedupeKey: "event",
     };
     const failed = engine.actionFactory.handleFleetEvent({
-      ...event, type: "run_settled", payload: { threadTitle: threadId, status: "failed" },
+      ...event,
+      type: "run_settled",
+      payload: { threadTitle: threadId, status: "failed" },
     });
     expect(failed?.ask).toBe("Worker run failed");
     expect(failed?.summary).not.toContain(event.runId);
     expect(failed?.summary).not.toContain(threadId);
     const approval = engine.actionFactory.handleFleetEvent({
-      ...event, type: "needs_input",
+      ...event,
+      type: "needs_input",
       payload: { requestId: "check", title: threadId, command: "npm test", kind: "approval" },
     });
     expect(approval?.ask).toBe("Worker needs approval");
     expect(approval?.evidence[0]).toMatchObject({
-      where: "Worker thread", provenance: { threadId, runId: event.runId },
+      where: "Worker thread",
+      provenance: { threadId, runId: event.runId },
     });
   });
 
@@ -195,35 +324,53 @@ describe("OrchestrationMcpServer protocol, schemas, validation, and Invariant I7
     const projectId = "project" as ProjectId;
     const owner = engine.store.createSpace({ actor: "test", name: "Owner", color: "#123" });
     const other = engine.store.createSpace({ actor: "test", name: "Other", color: "#456" });
-    for (const space of [owner, other]) engine.store.addSpaceProject("test", space.id, environmentId, projectId);
+    for (const space of [owner, other])
+      engine.store.addSpaceProject("test", space.id, environmentId, projectId);
     const token = await engine.orchestratorThreads.ensureOrchestratorWorkspace(owner.id);
     const otherToken = await engine.orchestratorThreads.ensureOrchestratorWorkspace(other.id);
     const threadId = "thr_new" as ThreadId;
     const args = { environmentId, threadId };
     const shell: GatewayThreadShell = {
-      ...args, projectId, title: "Work", status: "completed", latestRunId: "done" as RunId,
-      branch: null, pendingRequests: [], updatedAt: nowIso(),
+      ...args,
+      projectId,
+      title: "Work",
+      status: "completed",
+      latestRunId: "done" as RunId,
+      branch: null,
+      pendingRequests: [],
+      updatedAt: nowIso(),
     };
     await engine.mcpServer.callTool(token, "echo_launch_thread", {
-      environmentId, projectId, prompt: "Build", purpose: "work",
+      environmentId,
+      projectId,
+      prompt: "Build",
+      purpose: "work",
     });
-    await expect(engine.mcpServer.callTool(otherToken, "echo_archive_thread", args))
-      .rejects.toThrow(/managed by this Space/);
+    await expect(
+      engine.mcpServer.callTool(otherToken, "echo_archive_thread", args),
+    ).rejects.toThrow(/managed by this Space/);
     setShells([{ ...shell, hasPendingWork: true }]);
     await engine.mirror.pollEnvironment(environmentId);
-    await expect(engine.mcpServer.callTool(token, "echo_archive_thread", args))
-      .rejects.toThrow(/pending work/);
+    await expect(engine.mcpServer.callTool(token, "echo_archive_thread", args)).rejects.toThrow(
+      /pending work/,
+    );
     setShells([shell]);
     await engine.mirror.pollEnvironment(environmentId);
     // Let the mirror go stale, as when another user starts a new run.
     setShells([{ ...shell, latestRunId: "newer" as RunId }]);
-    await expect(engine.mcpServer.callTool(token, "echo_archive_thread", args))
-      .resolves.toMatchObject({ outcome: "refused" });
+    await expect(
+      engine.mcpServer.callTool(token, "echo_archive_thread", args),
+    ).resolves.toMatchObject({ outcome: "refused" });
     expect(executed.filter((effect) => effect.kind === "settle_thread")).toHaveLength(0);
     setShells([shell]);
-    await expect(engine.mcpServer.callTool(token, "echo_archive_thread", args))
-      .resolves.toMatchObject({ outcome: "executed" });
-    expect(executed.at(-1)).toEqual({ kind: "settle_thread", ...args, expectedLatestRunId: "done" });
+    await expect(
+      engine.mcpServer.callTool(token, "echo_archive_thread", args),
+    ).resolves.toMatchObject({ outcome: "executed" });
+    expect(executed.at(-1)).toEqual({
+      kind: "settle_thread",
+      ...args,
+      expectedLatestRunId: "done",
+    });
   });
 
   it("shares concurrent tool calls, allows retries after failure, and rechecks action state after evidence reads", async () => {
@@ -282,7 +429,7 @@ describe("OrchestrationMcpServer protocol, schemas, validation, and Invariant I7
       });
     await expect(create({ choices: [] })).rejects.toThrow(/steps/);
     await expect(create({ kind: "native" })).rejects.toThrow(/steps/);
-    const { actionId } = await create({}) as { actionId: ActionId };
+    const { actionId } = (await create({})) as { actionId: ActionId };
     expect(engine.store.getAction(actionId)?.steps).toEqual([step]);
   });
 
@@ -333,7 +480,7 @@ describe("OrchestrationMcpServer protocol, schemas, validation, and Invariant I7
     ).rejects.toThrow(/steps/);
   });
 
-  it("exposes real JSON Schema inputSchema with properties and required arrays for all 24 MCP tools across Root, Space, and Widget Builder scopes", async () => {
+  it("exposes real JSON Schema inputSchema with properties and required arrays for all 30 MCP tools across Root, Space, and Widget Builder scopes", async () => {
     const h = createMcpHarness();
     await h.engine.start();
 
@@ -344,8 +491,8 @@ describe("OrchestrationMcpServer protocol, schemas, validation, and Invariant I7
       "alpha-widget" as WidgetSlug,
     );
 
-    // Verify every single tool in ECHO_MCP_TOOL_NAMES (24 total) has a real schema
-    expect(ECHO_MCP_TOOL_NAMES).toHaveLength(24);
+    // Verify every single tool in ECHO_MCP_TOOL_NAMES (30 total) has a real schema
+    expect(ECHO_MCP_TOOL_NAMES).toHaveLength(30);
     expect(Object.keys(TOOL_INPUT_SCHEMAS).sort()).toEqual([...ECHO_MCP_TOOL_NAMES].sort());
     for (const name of ECHO_MCP_TOOL_NAMES) {
       const schema = TOOL_INPUT_SCHEMAS[name];
@@ -360,15 +507,15 @@ describe("OrchestrationMcpServer protocol, schemas, validation, and Invariant I7
       }>;
     };
 
-    // tools/list for space scope returns 20 tools (includes echo_read_action & echo_build_widget; excludes echo_route and widget-builder-only tools)
+    // tools/list for space scope returns 25 tools (includes echo_read_action & echo_build_widget; excludes echo_route and widget-builder-only tools)
     const projList = await h.engine.mcpServer.handleRequest({
-      bearerToken: p1Binding.token,
+      bearerToken: testBearer(h.engine, p1Binding),
       isLoopback: true,
       body: { jsonrpc: "2.0", id: 1, method: "tools/list" },
     });
     expect(projList.status).toBe(200);
     const projTools = (projList.response?.result as ToolListResult | undefined)?.tools ?? [];
-    expect(projTools).toHaveLength(20);
+    expect(projTools).toHaveLength(25);
     const projNames = projTools.map((t) => t.name);
     expect(projNames).toContain("echo_read_action");
     expect(projNames).toContain("echo_build_widget");
@@ -386,17 +533,19 @@ describe("OrchestrationMcpServer protocol, schemas, validation, and Invariant I7
     expect(mergePrTool.inputSchema.required).toContain("pullRequestNumber");
     expect(mergePrTool.inputSchema.required).toContain("expectedHeadSha");
 
-    // tools/list for Root scope returns 5 tools: read-only + echo_read_action + echo_route + echo_build_widget
+    // tools/list for Root scope returns 6 tools: read-only + echo_read_action + echo_route + echo_build_widget
     const rootList = await h.engine.mcpServer.handleRequest({
-      bearerToken: rootBinding.token,
+      bearerToken: testBearer(h.engine, rootBinding),
       isLoopback: true,
       body: { jsonrpc: "2.0", id: 2, method: "tools/list" },
     });
     const rootTools = (rootList.response?.result as ToolListResult | undefined)?.tools ?? [];
     expect(rootTools.map((t) => t.name).sort()).toEqual([
+      "echo_acknowledge_route",
       "echo_build_widget",
       "echo_get_context",
       "echo_read_action",
+      "echo_read_route",
       "echo_read_thread",
       "echo_route",
     ]);
@@ -410,7 +559,7 @@ describe("OrchestrationMcpServer protocol, schemas, validation, and Invariant I7
 
     // tools/list for Widget Builder scope returns 4 widget-locked tools
     const widgetList = await h.engine.mcpServer.handleRequest({
-      bearerToken: widgetBinding.token,
+      bearerToken: testBearer(h.engine, widgetBinding),
       isLoopback: true,
       body: { jsonrpc: "2.0", id: 3, method: "tools/list" },
     });
@@ -434,7 +583,7 @@ describe("OrchestrationMcpServer protocol, schemas, validation, and Invariant I7
     const rootBinding = await h.engine.orchestratorThreads.ensureOrchestratorWorkspace(null);
 
     const notif = await h.engine.mcpServer.handleRequest({
-      bearerToken: rootBinding.token,
+      bearerToken: testBearer(h.engine, rootBinding),
       isLoopback: true,
       body: { jsonrpc: "2.0", method: "notifications/initialized" },
     });
@@ -442,12 +591,78 @@ describe("OrchestrationMcpServer protocol, schemas, validation, and Invariant I7
     expect(notif.response).toBeNull();
 
     const ping = await h.engine.mcpServer.handleRequest({
-      bearerToken: rootBinding.token,
+      bearerToken: testBearer(h.engine, rootBinding),
       isLoopback: true,
       body: { jsonrpc: "2.0", id: 99, method: "ping" },
     });
     expect(ping.status).toBe(200);
     expect(ping.response).toEqual({ jsonrpc: "2.0", id: 99, result: {} });
+  });
+
+  it("blocks personal history and invalidates a read if ownership moves away and back", async () => {
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    let reads = 0;
+    const h = createMcpHarness(async (environmentId, threadId, _, runId) => {
+      reads++;
+      entered.resolve();
+      await release.promise;
+      return {
+        environmentId,
+        threadId,
+        runId: runId ?? null,
+        title: "Worker",
+        status: "completed",
+        latestReply: "Restricted",
+        changedFiles: [],
+        pullRequests: [],
+        pendingRequests: [],
+      };
+    });
+    await h.engine.start();
+    const { store, mcpServer, mirror, orchestratorThreads } = h.engine;
+    const environmentId = "env_master" as EnvironmentId;
+    const threadId = "worker" as ThreadId;
+    const projectId = "p1" as ProjectId;
+    const latestRunId = "latest" as RunId;
+    const a = store.createSpace({ actor: "test", name: "One", color: "#111" });
+    const b = store.createSpace({ actor: "test", name: "Two", color: "#222" });
+    store.addSpaceProject("test", a.id, environmentId, projectId);
+    h.setShells([
+      {
+        environmentId,
+        threadId,
+        projectId,
+        latestRunId,
+        title: "Worker",
+        status: "completed",
+        pendingRequests: [],
+        branch: null,
+        updatedAt: nowIso(),
+      },
+    ]);
+    await mirror.pollEnvironment(environmentId);
+    const binding = await orchestratorThreads.ensureOrchestratorWorkspace(a.id);
+    const read = (runId: string) =>
+      mcpServer.callTool(binding, "echo_read_thread", { environmentId, threadId, runId });
+    await expect(read("private")).rejects.toThrow(/Invariant I7/);
+    expect(reads).toBe(0);
+    const pending = read(latestRunId);
+    await entered.promise;
+    for (const spaceId of [b.id, a.id]) {
+      store.assignThread("test", {
+        environmentId,
+        threadId,
+        spaceId,
+        mode: "move",
+        expectedRevision: store.getThreadAssignment(environmentId, threadId)!.revision,
+        boundaryRunId: latestRunId,
+      });
+    }
+    release.resolve();
+    await expect(pending).rejects.toThrow(/Invariant I7|changed Spaces/);
+    await expect(read(latestRunId)).rejects.toThrow(/Invariant I7/);
+    expect(reads).toBe(1);
   });
 
   it("enforces Invariant I7 strict thread ownership (rejects other-space and unknown threads, allows space-member threads)", async () => {
@@ -497,6 +712,20 @@ describe("OrchestrationMcpServer protocol, schemas, validation, and Invariant I7
       },
     ]);
     await h.engine.mirror.pollEnvironment("env_master" as EnvironmentId);
+
+    const root = await h.engine.orchestratorThreads.ensureOrchestratorWorkspace(null);
+    await expect(
+      h.engine.mcpServer.callTool(root, "echo_read_thread", {
+        environmentId: "env_master",
+        threadId: "private_unassigned_side_chat",
+      }),
+    ).rejects.toThrow(/Invariant I7/);
+    await expect(
+      h.engine.mcpServer.callTool(root, "echo_read_thread", {
+        environmentId: "env_master",
+        threadId: "thr_in_p2",
+      }),
+    ).resolves.toMatchObject({ threadId: "thr_in_p2" });
 
     // P1 orchestrator CAN read thread confirmed to belong to P1 member
     const p1Read = (await h.engine.mcpServer.callTool(p1Binding, "echo_read_thread", {
@@ -1107,7 +1336,7 @@ export default defineWidget({
       [undefined, "2025-06-18"],
     ] as const) {
       const init = await h.engine.mcpServer.handleRequest({
-        bearerToken: p1Binding.token,
+        bearerToken: testBearer(h.engine, p1Binding),
         isLoopback: true,
         body: {
           jsonrpc: "2.0",
@@ -1129,7 +1358,7 @@ export default defineWidget({
       "notifications/roots/list_changed",
     ]) {
       const res = await h.engine.mcpServer.handleRequest({
-        bearerToken: p1Binding.token,
+        bearerToken: testBearer(h.engine, p1Binding),
         isLoopback: true,
         body: { jsonrpc: "2.0", method: notifMethod },
       });
@@ -1139,7 +1368,7 @@ export default defineWidget({
 
     // 3. resources/list, resources/templates/list, prompts/list return clean empty lists
     const resources = await h.engine.mcpServer.handleRequest({
-      bearerToken: p1Binding.token,
+      bearerToken: testBearer(h.engine, p1Binding),
       isLoopback: true,
       body: { jsonrpc: "2.0", id: 2, method: "resources/list" },
     });
@@ -1147,7 +1376,7 @@ export default defineWidget({
     expect(resources.response?.result).toEqual({ resources: [] });
 
     const templates = await h.engine.mcpServer.handleRequest({
-      bearerToken: p1Binding.token,
+      bearerToken: testBearer(h.engine, p1Binding),
       isLoopback: true,
       body: { jsonrpc: "2.0", id: 3, method: "resources/templates/list" },
     });
@@ -1155,7 +1384,7 @@ export default defineWidget({
     expect(templates.response?.result).toEqual({ resourceTemplates: [] });
 
     const prompts = await h.engine.mcpServer.handleRequest({
-      bearerToken: p1Binding.token,
+      bearerToken: testBearer(h.engine, p1Binding),
       isLoopback: true,
       body: { jsonrpc: "2.0", id: 4, method: "prompts/list" },
     });
@@ -1164,7 +1393,7 @@ export default defineWidget({
 
     // 4. tools/list emits accurate MCP ToolAnnotations on read-only and governed tools
     const listed = await h.engine.mcpServer.handleRequest({
-      bearerToken: p1Binding.token,
+      bearerToken: testBearer(h.engine, p1Binding),
       isLoopback: true,
       body: { jsonrpc: "2.0", id: 5, method: "tools/list" },
     });
@@ -1201,7 +1430,7 @@ export default defineWidget({
     // 5. Tool execution / validation failures return MCP CallToolResult { isError: true }
     //    while unknown tool names return JSON-RPC -32602 Invalid Params.
     const invalidArgs = await h.engine.mcpServer.handleRequest({
-      bearerToken: p1Binding.token,
+      bearerToken: testBearer(h.engine, p1Binding),
       isLoopback: true,
       body: {
         jsonrpc: "2.0",
@@ -1218,7 +1447,7 @@ export default defineWidget({
     });
 
     const unknownTool = await h.engine.mcpServer.handleRequest({
-      bearerToken: p1Binding.token,
+      bearerToken: testBearer(h.engine, p1Binding),
       isLoopback: true,
       body: {
         jsonrpc: "2.0",
@@ -1234,7 +1463,7 @@ export default defineWidget({
   it("retries OrchestratorThreads MCP registration cleanly after a transient host failure without poisoning cache", async () => {
     const tmpDir = Fs.mkdtempSync(Path.join(Os.tmpdir(), "echo-mcp-retry-test-"));
     let attempts = 0;
-    const registered: Array<{ workspacePath: string; bearerToken: string; title?: string }> = [];
+    const registered: Array<{ workspacePath: string; scope: string; title?: string }> = [];
     const host: EchoHost = {
       echoHome: tmpDir,
       masterEnvironmentId: "env_master" as EnvironmentId,
@@ -1250,7 +1479,7 @@ export default defineWidget({
         }
         registered.push({
           workspacePath: input.workspacePath,
-          bearerToken: input.bearerToken,
+          scope: input.scope,
           ...(input.title === undefined ? {} : { title: input.title }),
         });
       },
@@ -1268,7 +1497,7 @@ export default defineWidget({
     const binding = await engine.orchestratorThreads.ensureOrchestratorWorkspace(null);
     expect(attempts).toBe(2);
     expect(registered).toHaveLength(1);
-    expect(registered[0]?.bearerToken).toBe(binding.token);
+    expect(registered[0]?.scope).toBe(binding.scope);
     expect(registered[0]?.title).toBe("Echo Orchestrator");
     expect(engine.orchestratorThreads.resolveMcpToken(binding.token)).toEqual(binding);
 
@@ -1463,7 +1692,7 @@ export default defineWidget({
 
     // 1. Root echo_get_context via HTTP MCP transport MUST stay strictly <= 20,000 UTF-8 bytes!
     const rootResp = await h.engine.mcpServer.handleRequest({
-      bearerToken: rootBinding.token,
+      bearerToken: testBearer(h.engine, rootBinding),
       isLoopback: true,
       body: {
         jsonrpc: "2.0",

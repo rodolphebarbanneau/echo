@@ -60,33 +60,29 @@ export const orchestrationSettings = [
     searchTerms: [msg("library board studio build import custom widgets")],
   },
   {
-    id: "sidebar-preset",
-    to: "/settings/appearance",
-    title: msg("Sidebar preset"),
-    searchTerms: [msg("Echo Classic Custom layout")],
-  },
-  {
     id: "sidebar-sections",
     to: "/settings/appearance",
-    title: msg("Sidebar sections"),
-    searchTerms: [msg("Root Echo Spaces ordering visibility threads")],
+    title: msg("Sections"),
+    searchTerms: [
+      msg("sidebar layout Root Echo Spaces ordering visibility active working unassigned threads"),
+    ],
   },
   {
     id: "space-rows",
     to: "/settings/appearance",
     title: msg("Space rows"),
-    searchTerms: [msg("sidebar metadata activity projects")],
+    searchTerms: [msg("sidebar customize layout metadata activity projects goals spacer")],
   },
   {
     id: "goal-rows",
     to: "/settings/appearance",
     title: msg("Goal rows"),
-    searchTerms: [msg("progress checks status")],
+    searchTerms: [msg("sidebar customize layout progress checks status spacer")],
   },
   {
     id: "action-rows",
     to: "/settings/appearance",
     title: msg("Action rows"),
-    searchTerms: [msg("pending actions age urgency")],
+    searchTerms: [msg("sidebar customize layout pending actions age urgency due date spacer")],
   },
 ] as const;

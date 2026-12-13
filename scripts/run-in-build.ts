@@ -1,11 +1,37 @@
 import * as Fs from "node:fs";
+import * as Os from "node:os";
 import * as Path from "node:path";
 import * as Process from "node:process";
 import { execFileSync } from "node:child_process";
 import { ensureWebRoutes, resolveVpBinary } from "./overlay.ts";
+import { offlineEnvironment } from "./offline-environment.ts";
 
 const REPO_ROOT = Path.resolve(import.meta.dirname, "..");
 const BUILD_DIR = Path.join(REPO_ROOT, ".build", "t3code");
+
+function runOfflineTests(args: string[], cwd: string, node = false) {
+  const home = Fs.mkdtempSync(Path.join(Os.tmpdir(), "echo-tests-"));
+  try {
+    const env = offlineEnvironment(home);
+    const modules = Path.join(BUILD_DIR, "node_modules");
+    env.PATH = Path.join(modules, ".bin") + Path.delimiter + env.PATH;
+    env.CI = "1";
+    env.PLAYWRIGHT_BROWSERS_PATH =
+      Process.env.PLAYWRIGHT_BROWSERS_PATH ??
+      (Process.platform === "win32"
+        ? Path.join(Process.env.LOCALAPPDATA!, "ms-playwright")
+        : Path.join(
+            Os.homedir(),
+            Process.platform === "darwin" ? "Library/Caches" : ".cache",
+            "ms-playwright",
+          ));
+    // Invoke the workspace CLI directly to avoid loading a user's Vite+ settings.
+    const argv = node ? args : [Path.join(modules, "vite-plus", "bin", "vp"), ...args];
+    execFileSync(Process.execPath, argv, { cwd, env, stdio: "inherit", windowsHide: true });
+  } finally {
+    Fs.rmSync(home, { recursive: true, force: true, maxRetries: 8, retryDelay: 200 });
+  }
+}
 
 function main(): void {
   const args = Process.argv.slice(2);
@@ -31,8 +57,7 @@ function main(): void {
   }
   if (cmd === "test:native") {
     ensureWebRoutes(BUILD_DIR, vp);
-    execFileSync(
-      vp,
+    runOfflineTests(
       [
         "test",
         "run",
@@ -48,30 +73,29 @@ function main(): void {
         "src/components/CommandPalette.composition.browser.test.tsx",
         "src/shortcuts/chatRouteCommands.browser.test.ts",
       ],
-      { cwd: Path.join(BUILD_DIR, "apps", "web"), stdio: "inherit" },
+      Path.join(BUILD_DIR, "apps", "web"),
     );
     return;
   }
   if (cmd === "test") {
-    execFileSync(
-      Process.execPath,
-      ["--test", "scripts/repository.test.mjs", "scripts/migrate-spaces.test.mjs"],
-      {
-        cwd: REPO_ROOT,
-        stdio: "inherit",
-      },
+    runOfflineTests(
+      [
+        "--test",
+        "scripts/fixture-provider.test.mjs",
+        "scripts/worker-recovery.test.mjs",
+        "scripts/repository.test.mjs",
+        "scripts/migrate-spaces.test.mjs",
+      ],
+      REPO_ROOT,
+      true,
     );
-    execFileSync(vp, ["run", "--filter", "@echo/*", "test"], {
-      cwd: BUILD_DIR,
-      stdio: "inherit",
-    });
+    runOfflineTests(["run", "--filter", "@echo/*", "test"], BUILD_DIR);
     // Integration patches change native destinations, drag behavior and the row editor.
-    execFileSync(vp, ["test", "run", "src/threadRowLayout.test.ts"], {
-      cwd: Path.join(BUILD_DIR, "packages", "client-runtime"),
-      stdio: "inherit",
-    });
-    execFileSync(
-      vp,
+    runOfflineTests(
+      ["test", "run", "src/threadRowLayout.test.ts"],
+      Path.join(BUILD_DIR, "packages", "client-runtime"),
+    );
+    runOfflineTests(
       [
         "test",
         "run",
@@ -83,30 +107,20 @@ function main(): void {
         "src/components/CommandPalette.logic.test.ts",
         "src/shortcuts/chatRouteCommands.test.ts",
       ],
-      {
-        cwd: Path.join(BUILD_DIR, "apps", "web"),
-        stdio: "inherit",
-      },
+      Path.join(BUILD_DIR, "apps", "web"),
     );
-    execFileSync(
-      vp,
+    runOfflineTests(
       ["test", "run", "src/echo", "src/mcp/OrchestratorMcpService.schedules.test.ts"],
-      {
-        cwd: Path.join(BUILD_DIR, "apps", "server"),
-        stdio: "inherit",
-      },
+      Path.join(BUILD_DIR, "apps", "server"),
     );
-    execFileSync(vp, ["test", "run", "src/updates/EchoGitHubUpdates.test.ts", "src/echo"], {
-      cwd: Path.join(BUILD_DIR, "apps", "desktop"),
-      stdio: "inherit",
-    });
+    runOfflineTests(
+      ["test", "run", "src/updates/EchoGitHubUpdates.test.ts", "src/echo"],
+      Path.join(BUILD_DIR, "apps", "desktop"),
+    );
     return;
   }
   if (cmd === "evals") {
-    execFileSync(vp, ["test", "run", Path.join(REPO_ROOT, "evals")], {
-      cwd: BUILD_DIR,
-      stdio: "inherit",
-    });
+    runOfflineTests(["evals/run-evals.ts"], REPO_ROOT, true);
     return;
   }
   execFileSync(vp, ["run", ...args], {

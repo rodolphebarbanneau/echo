@@ -1,0 +1,45 @@
+diff --git a/apps/web/src/rightPanelStore.ts b/apps/web/src/rightPanelStore.ts
+--- a/apps/web/src/rightPanelStore.ts
++++ b/apps/web/src/rightPanelStore.ts
+@@ -8,6 +8,7 @@
+ import { create } from "zustand";
+ import { createJSONStorage, persist } from "zustand/middleware";
+ 
++import { routeWorkerChild } from "./echo/orchestrator/workerNavigation";
+ import { useClosedViewStore } from "./closedViewStore";
+ import { m } from "./i18n/messages";
+ import { resolveStorage } from "./lib/storage";
+@@ -1117,17 +1118,20 @@
+               },
+               existing ?? surface,
+             );
+           }),
+         ),
+-      openThread: (ref, threadId) =>
++      openThread: (ref, threadId) => {
++        if (routeWorkerChild(ref, { environmentId: ref.environmentId, threadId })) return;
+         set((state) =>
+           rightPanelHostRef(ref).threadId === threadId
+             ? state
+             : userAction(state, scopedThreadKey(ref), (current) =>
+                 upsertSurface(current, threadSurface(threadId)),
+               ),
+-        ),
+-      openLinkedThread: (ref, target) =>
++        );
++      },
++      openLinkedThread: (ref, target) => {
++        if (routeWorkerChild(ref, { environmentId: target.environmentId, threadId: target.threadId, linked: target })) return;
+         set((state) =>
+           userAction(state, scopedThreadKey(ref), (current) => {
+             const surface = linkedThreadSurface(target);
+@@ -1142,7 +1146,8 @@
+               ),
+             };
+           }),
+-        ),
++        );
++      },
+       setLinkedThreadTitle: (ref, surfaceId, title) =>
+         set((state) => {
+           const threadKey = scopedThreadKey(rightPanelHostRef(ref));

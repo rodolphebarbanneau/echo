@@ -1,0 +1,838 @@
+import * as Schema from "effect/Schema";
+import { OrchestrationV2UserInputQuestion, ThreadGroup } from "@t3tools/contracts";
+import {
+  backgroundWorkHoldsCompletion,
+  isPullRequestWatchTask,
+} from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
+import { acceptsStepAnswer, workerThreadTitle } from "@echo/contracts";
+import type { ActionStep, EffectPayload, EnvironmentId, RunId, ThreadId } from "@echo/contracts";
+import { sha256Hex } from "../persistence/OrchestrationStore.ts";
+import { isPrivateSetup, redactCredentials } from "../redaction.ts";
+import { isoAt } from "../time.ts";
+import type {
+  GatewayPendingRequest,
+  GatewayRunQuery,
+  GatewayThreadDigest,
+  GatewayThreadShell,
+  GatewayWorkerRun,
+  NativeThreadIdentity,
+} from "./T3Gateway.ts";
+
+const isThreadGroup = Schema.is(ThreadGroup);
+const isInputQuestions = Schema.is(Schema.Array(OrchestrationV2UserInputQuestion));
+
+export function mapT3ShellStatus(status: string | undefined | null): GatewayThreadShell["status"] {
+  switch (status) {
+    case "queued":
+    case "preparing":
+    case "starting":
+    case "running":
+      return "working";
+    case "waiting":
+      return "waiting";
+    case "completed":
+      return "completed";
+    case "failed":
+    case "timed_out":
+    case "timeout":
+      return "failed";
+    case "cancelled":
+    case "interrupted":
+    case "rolled_back":
+      return "cancelled";
+    default:
+      return "idle";
+  }
+}
+
+function collectTurnItems(
+  projection: Record<string, unknown> | undefined,
+): ReadonlyArray<Record<string, unknown>> {
+  if (!projection) return [];
+  const items: Array<Record<string, unknown>> = [];
+  const seenIds = new Set<string>();
+  const pushItem = (raw: unknown) => {
+    if (!raw || typeof raw !== "object") return;
+    const item = raw as Record<string, unknown>;
+    const id = typeof item.id === "string" ? item.id : "";
+    if (id && seenIds.has(id)) return;
+    if (id) seenIds.add(id);
+    items.push(item);
+  };
+  if (Array.isArray(projection.turnItems)) {
+    for (const item of projection.turnItems) pushItem(item);
+  }
+  if (Array.isArray(projection.visibleTurnItems)) {
+    for (const row of projection.visibleTurnItems) {
+      if (row && typeof row === "object" && "item" in (row as Record<string, unknown>)) {
+        pushItem((row as Record<string, unknown>).item);
+      }
+    }
+  }
+  return items;
+}
+
+function privateField(value: unknown): boolean {
+  return typeof value === "string" && (isPrivateSetup(value) || redactCredentials(value) !== value);
+}
+
+// Providers can send a plain form for login or setup without marking it as a
+// secret request. Inspect the original fields before extracting any draft.
+// One private field makes the entire request private, including sibling steps.
+function privatePrompt(item: Row): boolean {
+  return (
+    item.userOnly === true ||
+    item.sensitive === true ||
+    item.secret === true ||
+    [item.title, item.prompt, item.command, item.reason, item.detail].some(privateField) ||
+    rows(item.options).some((option) =>
+      [
+        option.label,
+        option.description,
+        option.warning,
+        option.value,
+        option.id,
+        option.decision,
+      ].some(privateField),
+    )
+  );
+}
+
+/** Echo steps hold one string each. Leave richer forms to the native provider
+ * instead of flattening them to the first option or answering several fields alike. */
+function inputSteps(raw: unknown): readonly ActionStep[] | null {
+  if (!isInputQuestions(raw) || !raw.length) return null;
+  const steps: ActionStep[] = [];
+  const ids = new Set<string>();
+  for (const q of raw) {
+    if (
+      privatePrompt(q) ||
+      [q.id, q.header, q.question, q.initialAnswer].some(privateField) ||
+      ids.has(q.id) ||
+      q.multiSelect ||
+      q.minSelections !== undefined ||
+      q.required === false ||
+      (!q.options.length && q.allowCustomAnswer === false) ||
+      new Set(q.options.map((option) => option.value ?? option.label)).size !== q.options.length
+    ) {
+      return null;
+    }
+    ids.add(q.id);
+    steps.push({
+      id: q.id,
+      heading: q.header,
+      question: q.question,
+      kind: q.options.length ? "choice" : "text",
+      ...(q.initialAnswer !== undefined && q.allowCustomAnswer !== false
+        ? { draft: q.initialAnswer }
+        : {}),
+      ...(q.allowCustomAnswer !== undefined ? { allowCustomAnswer: q.allowCustomAnswer } : {}),
+      ...(q.options.length
+        ? {
+            choices: q.options.map((option) => ({
+              label: option.label,
+              hint: option.description,
+              ...(option.value !== undefined ? { value: option.value } : {}),
+            })),
+          }
+        : {}),
+    });
+  }
+  return steps;
+}
+
+/** A keyed answer already identifies each field. Only a plain-text response
+ * needs a projection lookup to distinguish feedback from a single question. */
+export async function resolveRequestResponse(
+  effect: Extract<EffectPayload, { kind: "answer_request" }>,
+  readProjection: () => Promise<Record<string, unknown> | undefined>,
+) {
+  if (effect.decision) {
+    const decision = effect.decision === "approve" ? ("accept" as const) : ("decline" as const);
+    return { decision, ...(effect.text !== undefined ? { feedback: effect.text } : {}) };
+  }
+  if (effect.answers && Object.keys(effect.answers).length) return { answers: effect.answers };
+  if (effect.text === undefined) return {};
+  const item = collectTurnItems(await readProjection()).find(
+    (row) => row.type === "user_input_request" && row.requestId === effect.requestId,
+  );
+  if (!item) return { feedback: effect.text };
+  const steps = inputSteps(item.questions);
+  if (!steps || steps.length !== 1 || !acceptsStepAnswer(steps[0]!, effect.text)) {
+    throw new Error("Complete the form in the worker thread.");
+  }
+  return { answers: { [steps[0]!.id]: effect.text } };
+}
+
+export function extractPendingRequestDetail(
+  threadTitle: string,
+  isWorkflow: boolean,
+  pendingSummary: Record<string, unknown>,
+  projection?: Record<string, unknown>,
+  fallbackMessageText?: string,
+): GatewayPendingRequest {
+  const requestId = String(pendingSummary.id ?? pendingSummary.requestId ?? "");
+  const rawKind = String(pendingSummary.kind ?? "");
+  const isApproval =
+    rawKind === "command" ||
+    rawKind === "file-change" ||
+    rawKind === "file-read" ||
+    rawKind === "permission" ||
+    rawKind === "mcp-elicitation" ||
+    rawKind === "approval";
+  const kind: GatewayPendingRequest["kind"] = isApproval ? "approval" : "input";
+  const source: GatewayPendingRequest["source"] = isWorkflow ? "t3_workflow" : "t3_request";
+  const name = workerThreadTitle(threadTitle, null);
+  const fallbackTitle =
+    (isApproval ? "Approval needed" : "Input needed") + (name ? ` in ${name}` : "");
+
+  const items = collectTurnItems(projection);
+  const matchingItem = items.find((item) => {
+    const type = item.type;
+    if (type !== "approval_request" && type !== "user_input_request") return false;
+    return String(item.requestId ?? "") === requestId;
+  });
+  const explicit =
+    pendingSummary.userOnly === true || rawKind === "secret_request" || rawKind === "link_request";
+  if (
+    explicit ||
+    privatePrompt(pendingSummary) ||
+    (matchingItem && privatePrompt(matchingItem)) ||
+    privateField(fallbackMessageText)
+  ) {
+    return {
+      requestId,
+      source,
+      kind,
+      userOnly: true,
+      ...(!explicit ? { nativeOnly: true } : {}),
+      title: "Complete this step in T3",
+      detail: "",
+    };
+  }
+
+  if (matchingItem?.type === "approval_request") {
+    const prompt = typeof matchingItem.prompt === "string" ? matchingItem.prompt : "";
+    const reason = typeof matchingItem.reason === "string" ? matchingItem.reason : "";
+    const itemTitle =
+      typeof matchingItem.title === "string" && matchingItem.title.trim().length > 0
+        ? matchingItem.title.trim()
+        : prompt.slice(0, 140) || fallbackTitle;
+    const detail =
+      [prompt, reason].filter((s) => s.trim().length > 0).join("\n\n") || fallbackMessageText || "";
+    const rawOptions = Array.isArray(matchingItem.options) ? matchingItem.options : [];
+    const options = rawOptions
+      .filter((o): o is Record<string, unknown> => Boolean(o && typeof o === "object"))
+      .map((o) => ({
+        id: String(o.decision ?? o.id ?? "accept"),
+        label: String(o.label ?? o.decision ?? "Approve"),
+        ...(typeof o.warning === "string" ? { hint: o.warning } : {}),
+      }));
+    const reqKind = String(matchingItem.requestKind ?? rawKind);
+    const command =
+      typeof matchingItem.command === "string" && matchingItem.command.trim().length > 0
+        ? matchingItem.command
+        : reqKind === "command" && prompt.trim().length > 0
+          ? prompt.trim()
+          : undefined;
+
+    return {
+      requestId,
+      source,
+      kind: "approval",
+      title: itemTitle,
+      detail,
+      ...(command !== undefined ? { command } : {}),
+      ...(options.length > 0 ? { options } : {}),
+    };
+  }
+
+  if (matchingItem?.type === "user_input_request" || rawKind === "user_input") {
+    const steps = inputSteps(matchingItem?.questions);
+    if (!steps) {
+      return {
+        requestId,
+        source,
+        kind: "input",
+        userOnly: true,
+        nativeOnly: true,
+        title: "Continue in the worker thread",
+        detail: "",
+      };
+    }
+    return {
+      requestId,
+      source,
+      kind: "input",
+      title: steps[0]!.heading,
+      detail: steps.map((step) => `[${step.heading}] ${step.question}`).join("\n"),
+      steps,
+    };
+  }
+
+  return {
+    requestId,
+    source,
+    kind,
+    title:
+      typeof pendingSummary.title === "string" && pendingSummary.title.trim().length > 0
+        ? pendingSummary.title
+        : fallbackTitle,
+    detail:
+      typeof pendingSummary.detail === "string" && pendingSummary.detail.trim().length > 0
+        ? pendingSummary.detail
+        : (fallbackMessageText ?? ""),
+    ...(typeof pendingSummary.command === "string" ? { command: pendingSummary.command } : {}),
+  };
+}
+
+type Row = Record<string, unknown>;
+
+function rows(value: unknown): Row[] {
+  return Array.isArray(value)
+    ? value.filter((row): row is Row => typeof row === "object" && row !== null)
+    : [];
+}
+
+function record(value: unknown): Row {
+  return value && typeof value === "object" ? (value as Row) : {};
+}
+
+/** Bounded native snapshots can contain a live request but omit its form. */
+export function needsPendingHistory(projection: Row, summary: unknown): boolean {
+  const head = record(summary);
+  const cards = collectTurnItems(projection);
+  if (head.userOnly === true && !cards.some((item) => item.id === head.id)) return true;
+  return rows(projection.runtimeRequests).some(
+    (request) =>
+      request.status === "pending" && !cards.some((item) => item.requestId === request.id),
+  );
+}
+
+function iso(value: unknown): string | null {
+  if (typeof value === "string") return value;
+  const epoch = record(value).epochMilliseconds;
+  return typeof epoch === "number" && Number.isFinite(epoch) ? isoAt(epoch) : null;
+}
+
+function requestCard(
+  title: string,
+  workflow: boolean,
+  summary: Row,
+  items: ReadonlyArray<Row>,
+  subagents: readonly Row[],
+): GatewayPendingRequest {
+  const requestId = String(summary.id ?? summary.requestId ?? "");
+  const card = items.find(
+    (item) =>
+      item.requestId === requestId &&
+      (item.type === "approval_request" || item.type === "user_input_request"),
+  );
+  const request = extractPendingRequestDetail(title, workflow, summary, {
+    turnItems: card ? [card] : [],
+  });
+  const capability = record(summary.responseCapability);
+  const related = subagents.find(
+    (agent) => agent.id === card?.nodeId || agent.id === summary.nodeId,
+  );
+  const metadata = {
+    ...(typeof card?.runId === "string" ? { runId: card.runId as RunId } : {}),
+    ...(typeof related?.id === "string" ? { subagentId: related.id } : {}),
+  };
+  if (request.userOnly && (card || summary.userOnly === true)) {
+    return { ...request, ...metadata, supportsFeedback: false };
+  }
+  if (
+    (!card && summary.userOnly !== true) ||
+    (card?.type === "approval_request" &&
+      (![card.command, card.prompt, card.reason].some(
+        (value) => typeof value === "string" && value.trim(),
+      ) ||
+        ((card.requestKind ?? summary.kind) === "command" && !request.command)))
+  ) {
+    // Preserve the interruption until we can read the form. Never offer an
+    // approval without the request it authorizes.
+    return {
+      ...metadata,
+      source: request.source,
+      kind: request.kind,
+      requestId,
+      title: "Loading worker request",
+      detail: "",
+      incomplete: true,
+      userOnly: true,
+      nativeOnly: true,
+      supportsFeedback: false,
+    };
+  }
+  const body = JSON.stringify(request);
+  const approval = request.kind === "approval";
+  // A binary Echo answer must never silently select an option the provider
+  // did not offer, discard a warning, or broaden the scope of a permission.
+  const nativeApproval =
+    approval &&
+    (card?.pushHooks ||
+      card?.fullAccessOverride ||
+      (request.options &&
+        (request.options.length !== 2 ||
+          !request.options.some((option) => option.id === "accept") ||
+          !request.options.some((option) => option.id === "decline"))));
+  if (nativeApproval || capability.type === "not_resumable" || redactCredentials(body) !== body) {
+    return {
+      ...metadata,
+      source: request.source,
+      kind: request.kind,
+      requestId,
+      title: "Complete this step in T3",
+      detail: "",
+      userOnly: true,
+      nativeOnly: true,
+      supportsFeedback: false,
+    };
+  }
+  return { ...request, ...metadata, supportsFeedback: capability.supportsFeedback === true };
+}
+
+function pendingCards(title: string, workflow: boolean, projection: Row, summary?: Row) {
+  const items = collectTurnItems(projection);
+  const subagents = rows(projection.subagents);
+  const pending = rows(projection.runtimeRequests).filter(
+    (req) => req.status === "pending" && typeof req.id === "string",
+  );
+  const cards = pending.map((req) =>
+    requestCard(
+      title,
+      workflow,
+      summary && summary.id === req.id && privatePrompt(summary) ? { ...req, userOnly: true } : req,
+      items,
+      subagents,
+    ),
+  );
+  // Secret and link prompts are waiting turn items, not runtime requests.
+  // Never project a URL, a secret value or question metadata from those cards.
+  const live = new Set(
+    rows(projection.runs)
+      .filter((run) => ["running", "starting", "preparing", "waiting"].includes(String(run.status)))
+      .map((run) => run.id),
+  );
+  const latestUser = iso(projection.latestUserAuthoredMessageAt);
+  const movedOnAt = rows(projection.runs).reduce((last, run) => {
+    const requested = run.status === "completed" ? iso(run.requestedAt) : null;
+    return requested && requested > last ? requested : last;
+  }, latestUser ?? "");
+  for (const item of items) {
+    if (item.status !== "waiting" || typeof item.id !== "string") continue;
+    if (item.type === "secret_request" && !live.has(item.runId)) continue;
+    if (item.type === "link_request" && movedOnAt > (iso(item.startedAt ?? item.updatedAt) ?? ""))
+      continue;
+    if (item.type !== "link_request" && item.type !== "secret_request") continue;
+    cards.push({
+      ...extractPendingRequestDetail(title, workflow, { id: item.id, userOnly: true }),
+      ...(typeof item.runId === "string" ? { runId: item.runId as RunId } : {}),
+    });
+  }
+  if (summary && typeof summary.id === "string" && !cards.some((r) => r.requestId === summary.id)) {
+    // A native private card can be outside the bounded history window. Only
+    // supplement real runtime requests if the projection could not be read.
+    if (summary.userOnly === true || !Array.isArray(projection.runtimeRequests)) {
+      cards.push(requestCard(title, workflow, summary, items, subagents));
+    }
+  }
+  return cards;
+}
+
+export async function nativeThreadShell(
+  identity: NativeThreadIdentity,
+  shell: Row,
+  readPending: () => Promise<Row>,
+): Promise<GatewayThreadShell> {
+  const title =
+    workerThreadTitle(typeof shell.title === "string" ? shell.title : null, identity.threadId) ??
+    "Untitled thread";
+  const workflow = Boolean(shell.workflowRun);
+  const summary = record(shell.pendingRuntimeRequest);
+  const hasSummary = typeof summary.id === "string";
+  let projection: Row = {};
+  const unexplainedWait =
+    !hasSummary &&
+    shell.status === "waiting" &&
+    !rows(shell.pendingBackgroundTasks).some((task) => task.needsUserAction === true);
+  if (hasSummary || unexplainedWait) {
+    try {
+      projection = await readPending();
+    } catch {
+      // An unavailable snapshot is not a confirmation of any resolution.
+    }
+  }
+  const requests = rows(projection.runtimeRequests);
+  const complete =
+    (shell.pendingRuntimeRequest === null && !unexplainedWait) ||
+    (unexplainedWait && Array.isArray(projection.runtimeRequests) && requests.length > 0) ||
+    (hasSummary &&
+      Array.isArray(projection.runtimeRequests) &&
+      requests.length === projection.runtimeRequests.length &&
+      requests.every(
+        (req) =>
+          typeof req.id === "string" &&
+          ["pending", "resolved", "expired", "cancelled"].includes(String(req.status)),
+      ) &&
+      (summary.userOnly === true || requests.some((req) => req.id === summary.id)));
+  const pendingRequests = pendingCards(
+    title,
+    workflow,
+    {
+      ...projection,
+      latestUserAuthoredMessageAt: shell.latestUserAuthoredMessageAt,
+    },
+    summary,
+  );
+  const tasks = rows(shell.pendingBackgroundTasks);
+  for (const task of tasks) {
+    if (task.needsUserAction !== true || typeof task.taskId !== "string") continue;
+    const instance = iso(task.needsUserActionAt) ?? task.runId;
+    // Keep commands, URLs and arbitrary prompt details out of private cards.
+    const description =
+      typeof task.description === "string" && !isPrivateSetup(task.description)
+        ? redactCredentials(task.description)
+            .replace(/\b(?:https?|file):\/\/\S+/giu, "[link]")
+            .slice(0, 180)
+        : "";
+    pendingRequests.push({
+      requestId: "background:" + task.taskId + (typeof instance === "string" ? ":" + instance : ""),
+      ...(typeof task.runId === "string" ? { runId: task.runId as RunId } : {}),
+      userOnly: true,
+      nativeOnly: true,
+      backgroundTask: true,
+      source: workflow ? "t3_workflow" : "t3_request",
+      kind: "input",
+      title: description || "Complete a background step in T3",
+      detail: "",
+    });
+  }
+  const lineage = record(shell.lineage);
+  const monitorWake =
+    shell.latestRunBackgroundWake === true &&
+    tasks.some(
+      (task) =>
+        task.kind === "monitor" &&
+        typeof task.taskId === "string" &&
+        !isPullRequestWatchTask({ taskId: task.taskId }),
+    );
+  const waiting = backgroundWorkHoldsCompletion(
+    tasks.map((task) => ({
+      kind:
+        task.kind === "command" || task.kind === "monitor" || task.kind === "subagent"
+          ? task.kind
+          : "background_task",
+      ...(task.awaited === true ? { awaited: true as const } : {}),
+    })),
+  );
+  const startedAt = iso(
+    shell.activityRunStartedAt ?? shell.latestRunStartedAt ?? shell.latestRunRequestedAt,
+  );
+  const completedAt = iso(shell.latestRunCompletedAt);
+  return {
+    ...identity,
+    title,
+    ...(isThreadGroup(shell.group) ? { group: shell.group } : {}),
+    ...(lineage.relationshipToParent === "subagent" && typeof lineage.parentThreadId === "string"
+      ? { parentThreadId: lineage.parentThreadId as ThreadId }
+      : {}),
+    ...(typeof shell.runningSubagentCount === "number"
+      ? { runningSubagentCount: shell.runningSubagentCount }
+      : {}),
+    status: mapT3ShellStatus(typeof shell.status === "string" ? shell.status : undefined),
+    ...(typeof shell.status === "string" ? { nativeStatus: shell.status } : {}),
+    ...(shell.latestRunStopRequested === true ? { latestRunStopRequested: true } : {}),
+    hasPendingWork: Boolean(
+      shell.status === "queued" ||
+      shell.activityRunStatus ||
+      shell.activeRunId ||
+      waiting ||
+      monitorWake ||
+      shell.runningSubagentCount,
+    ),
+    settled: shell.settledAt != null,
+    latestRunId: typeof shell.latestRunId === "string" ? (shell.latestRunId as RunId) : null,
+    activeRunId: runIdOf(shell.activeRunId),
+    ...(startedAt ? { startedAt } : {}),
+    ...(completedAt ? { completedAt } : {}),
+    ...(typeof shell.lastError === "string"
+      ? { failure: redactCredentials(shell.lastError).slice(0, 1000) }
+      : {}),
+    branch: typeof shell.branch === "string" ? shell.branch : null,
+    pendingRequests,
+    pendingRequestsComplete: complete,
+    updatedAt: iso(shell.updatedAt) ?? identity.createdAt ?? "",
+  };
+}
+
+const CAPTURE_CHARS = 16_000;
+const CAPTURE_BATCH = 20;
+
+function runIdOf(value: unknown): RunId | null {
+  return typeof value === "string" && value.length ? (value as RunId) : null;
+}
+
+function localRuns(threadId: ThreadId, projection: Row): Row[] {
+  return rows(projection.runs)
+    .filter(
+      (run) => (run.threadId == null || run.threadId === threadId) && runIdOf(run.id) !== null,
+    )
+    .sort((a, b) => Number(a.ordinal) - Number(b.ordinal));
+}
+
+/** An empty final message is distinct from a missing or still streaming one. */
+function replyForRun(projection: Row, threadId: ThreadId, run: Row): string | undefined {
+  const local = (row: Row) =>
+    row.runId === run.id && (row.threadId == null || row.threadId === threadId);
+  const items = collectTurnItems(projection).filter(
+    (item) => item.type === "assistant_message" && local(item),
+  );
+  const isAnswer = (item: Row) =>
+    item.streaming !== true &&
+    item.status !== "streaming" &&
+    (item.phase == null || item.phase === "final_answer") &&
+    item.delivery !== "async";
+  const answer =
+    items.findLast((item) => item.phase === "final_answer" && isAnswer(item)) ??
+    items.findLast(isAnswer);
+  if (answer && typeof answer.text === "string" && !answer.textOmitted) return answer.text;
+  const messages = rows(projection.messages);
+  const message = messages.findLast(
+    (candidate) =>
+      local(candidate) &&
+      candidate.role === "assistant" &&
+      isAnswer(candidate) &&
+      !candidate.textOmitted &&
+      typeof candidate.text === "string" &&
+      (answer
+        ? typeof answer.messageId === "string" && candidate.id === answer.messageId
+        : !items.some((item) => !item.messageId || item.messageId === candidate.id)),
+  );
+  return typeof message?.text === "string" ? message.text : undefined;
+}
+
+function boundedEnd(text: string, end: number) {
+  return end < text.length && /[\uD800-\uDBFF]/u.test(text.charAt(end - 1)) ? end - 1 : end;
+}
+
+/** Redact each JSON string independently so quotes and backslashes cannot
+ * invalidate the document or turn a later field into part of a token. */
+function submittedOutput(value: unknown) {
+  if (value === undefined) return {};
+  const encoded = JSON.stringify(value);
+  if (new TextEncoder().encode(encoded).length > 32_768) return { nativeOutputOmitted: true };
+  const nativeOutput: unknown = JSON.parse(encoded, (key, field: unknown) => {
+    if (/(?:password|secret|token|api[_-]?key|authorization)$/iu.test(key)) return "[redacted]";
+    return typeof field === "string" ? redactCredentials(field) : field;
+  });
+  return { nativeOutput };
+}
+
+export function workerRunSelection(
+  query: GatewayRunQuery,
+  projection: Row,
+): { readonly runs: readonly Row[]; readonly incomplete: boolean } {
+  const all = localRuns(query.threadId, projection);
+  // Two different runs cannot own the same ordinal (and vice versa). In
+  // particular, never advance a checkpoint past an ambiguous adopted run.
+  if (
+    new Set(all.map((run) => run.id)).size !== all.length ||
+    new Set(all.map((run) => run.ordinal)).size !== all.length
+  )
+    return { runs: [], incomplete: true };
+  const end = all.find((run) => run.id === query.through);
+  if (!end || !Number.isSafeInteger(end.ordinal)) return { runs: [], incomplete: true };
+  const last = query.after;
+  const previous = last && all.find((run) => run.id === last.runId);
+  // Before the first checkpoint only backfill recent native executions. A known
+  // cursor instead drains every missed turn in consecutive bounded batches.
+  const adopted = query.adoptRunId && all.find((run) => run.id === query.adoptRunId);
+  if (query.adoptRunId && !adopted) return { runs: [], incomplete: true };
+  const floor =
+    query.firstOrdinal != null
+      ? query.firstOrdinal - 1
+      : adopted
+        ? Number(adopted.ordinal) - 1
+        : (last?.ordinal ??
+          (previous
+            ? Number(previous.ordinal) - (last?.resultDigest ? 0 : 1)
+            : query.fromStart
+              ? 0
+              : Math.max(0, Number(end.ordinal) - CAPTURE_BATCH)));
+  const ceiling = Math.min(query.lastOrdinal ?? Number(end.ordinal), Number(end.ordinal));
+  const available = all.filter(
+    (run) =>
+      Number.isSafeInteger(run.ordinal) &&
+      Number(run.ordinal) > floor &&
+      Number(run.ordinal) <= ceiling,
+  );
+  const incomplete =
+    (last !== null && last.ordinal === null && !previous) ||
+    available.length !== ceiling - floor ||
+    available.some((run, i) => Number(run.ordinal) !== floor + i + 1);
+  const runs: Row[] = [];
+  for (const run of available) {
+    const status = mapT3ShellStatus(String(run.status));
+    if (status !== "completed" && status !== "failed" && status !== "cancelled") continue;
+    runs.push(run);
+    if (runs.length >= CAPTURE_BATCH) break;
+  }
+  return { runs, incomplete };
+}
+
+export function captureWorkerRuns(
+  query: GatewayRunQuery,
+  runs: readonly Row[],
+  projection: Row,
+): GatewayWorkerRun[] {
+  // Only Echo's own commands need correlation. A replay may include several
+  // newer turns, or repeat a message ID. Never guess which turn it started.
+  const messages = new Map<string, number>();
+  const candidates =
+    Array.isArray(projection.runs) && projection.runs.length
+      ? localRuns(query.threadId, projection)
+      : runs;
+  for (const { userMessageId } of candidates) {
+    if (
+      typeof userMessageId === "string" &&
+      userMessageId.startsWith("msg_echo:") &&
+      userMessageId.length <= 256
+    )
+      messages.set(userMessageId, (messages.get(userMessageId) ?? 0) + 1);
+  }
+  return runs.map((run) => {
+    const status = mapT3ShellStatus(String(run.status));
+    if (status !== "completed" && status !== "failed" && status !== "cancelled") {
+      throw new Error("Cannot capture an active worker run.");
+    }
+    const answer = replyForRun(projection, query.threadId, run);
+    const raw = redactCredentials(answer ?? "");
+    const output = record(run.output).value;
+    const submitted = submittedOutput(output);
+    const failure = run.error ?? run.lastError ?? run.failure;
+    const error = typeof failure === "string" ? failure : record(failure).message;
+    const requestedAt = iso(run.requestedAt);
+    const latestReply = raw.slice(0, boundedEnd(raw, CAPTURE_CHARS));
+    const replyTruncated = raw.length > latestReply.length;
+    const result = output === undefined ? raw.trim() : JSON.stringify([output, raw.trim()]);
+    return {
+      runId: run.id as RunId,
+      ...(typeof run.userMessageId === "string" && messages.get(run.userMessageId) === 1
+        ? { userMessageId: run.userMessageId }
+        : {}),
+      ordinal: Number(run.ordinal),
+      status,
+      nativeStatus: String(run.status),
+      ...(run.stopRequested === true ? { stopActor: "user" } : {}),
+      ...(requestedAt ? { requestedAt } : {}),
+      completedAt: iso(run.completedAt),
+      ...submitted,
+      ...(run.outputSchema && output === undefined ? { nativeOutputPending: true } : {}),
+      latestReply,
+      totalChars: raw.length,
+      sourceDigest: sha256Hex(JSON.stringify([run.status, output, answer, error])),
+      captureState:
+        answer === undefined
+          ? "missing"
+          : replyTruncated
+            ? "truncated"
+            : raw
+              ? "complete"
+              : "empty",
+      resultDigest: status === "completed" && result ? sha256Hex(result) : null,
+      replyTruncated,
+      ...(typeof error === "string" ? { failure: redactCredentials(error).slice(0, 1000) } : {}),
+    };
+  });
+}
+
+export function nativeThreadDigest(
+  environmentId: EnvironmentId,
+  threadId: ThreadId,
+  projection: Row,
+  maxChars: number,
+  runId?: RunId,
+  offset = 0,
+): GatewayThreadDigest {
+  const thread = record(projection.thread);
+  if (thread.id !== threadId) throw new Error("The requested thread is unavailable.");
+  const title =
+    workerThreadTitle(typeof thread.title === "string" ? thread.title : null, threadId) ??
+    "Untitled thread";
+  const runs = localRuns(threadId, projection);
+  const target = runId === undefined ? runs.at(-1) : runs.find((run) => run.id === runId);
+  if (runId !== undefined && !target)
+    throw new Error("The requested execution is unavailable in this thread.");
+  const targetId = runIdOf(target?.id);
+  const raw = target ? redactCredentials(replyForRun(projection, threadId, target) ?? "") : "";
+  const start = Number.isSafeInteger(offset) ? Math.max(0, offset) : 0;
+  const limit = start + Math.min(64_000, Math.max(1, Math.floor(maxChars)));
+  const safeEnd = boundedEnd(raw, limit);
+  const end = safeEnd === start ? start + 2 : safeEnd;
+  const fileMap = new Map<string, { path: string; additions: number; deletions: number }>();
+  const rememberFile = (file: Row) => {
+    if (typeof file.path !== "string" || fileMap.size >= 100) return;
+    fileMap.set(file.path, {
+      path: file.path,
+      additions: Number(file.additions ?? 0),
+      deletions: Number(file.deletions ?? 0),
+    });
+  };
+  if (targetId !== null) {
+    for (const checkpoint of rows(projection.checkpoints)) {
+      if (
+        checkpoint.runId === targetId ||
+        (target?.checkpointId && checkpoint.id === target.checkpointId)
+      ) {
+        for (const file of rows(checkpoint.files)) rememberFile(file);
+      }
+    }
+    for (const item of collectTurnItems(projection)) {
+      if (item.runId !== targetId || (item.threadId != null && item.threadId !== threadId))
+        continue;
+      if (
+        item.type === "file_change" &&
+        typeof item.fileName === "string" &&
+        !fileMap.has(item.fileName)
+      ) {
+        rememberFile({ ...item, path: item.fileName });
+      }
+    }
+  }
+  const pullRequests: Array<{ number: number; title: string; state: string; url: string }> = [];
+  const seenPr = new Set<number>();
+  for (const pr of [
+    ...rows(thread.pullRequests),
+    record(thread.linkedPullRequest),
+    record(thread.branchPullRequest),
+  ]) {
+    const num = Number(pr.number);
+    if (!Number.isSafeInteger(num) || num <= 0 || seenPr.has(num)) continue;
+    seenPr.add(num);
+    const snapshot = pr.snapshot ? record(pr.snapshot) : pr;
+    pullRequests.push({
+      number: num,
+      title: String(snapshot.title ?? "PR #" + num),
+      state: String(snapshot.state ?? "open"),
+      url: String(pr.url ?? snapshot.url ?? ""),
+    });
+  }
+  return {
+    environmentId,
+    threadId,
+    title,
+    runId: targetId,
+    status: mapT3ShellStatus(typeof target?.status === "string" ? target.status : undefined),
+    latestReply: raw.slice(start, end),
+    totalChars: raw.length,
+    truncated: start > 0 || end < raw.length,
+    nextOffset: end < raw.length ? end : null,
+    pendingRequests: pendingCards(title, Boolean(thread.workflowRun), projection).filter(
+      (request) => runId === undefined || request.runId === runId,
+    ),
+    changedFiles: [...fileMap.values()],
+    pullRequests,
+  };
+}

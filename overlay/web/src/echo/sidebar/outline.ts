@@ -51,6 +51,34 @@ export function leafIds(tree: Outline): string[] {
   return tree.flatMap((row) => (typeof row === "string" ? [row] : leafIds(row.children)));
 }
 
+/** Older clients saved a separate outline and disclosure for paused goals. */
+export function goalsScopeForPaused(scope: string): string | null {
+  try {
+    const parts: unknown = JSON.parse(scope);
+    if (Array.isArray(parts) && parts.length === 3 && parts[2] === "paused") {
+      return JSON.stringify([parts[0], parts[1], "goals"]);
+    }
+  } catch {
+    // Ignore a malformed scope without losing the rest of the sidebar.
+  }
+  return null;
+}
+
+/** Combine both trees on read. The next local save writes only the unified scope. */
+export function mergePausedGoalOutlines(outlines: Map<string, Outline>) {
+  for (const [scope, paused] of outlines) {
+    const target = goalsScopeForPaused(scope);
+    if (!target) continue;
+    const goals = outlines.get(target) ?? [];
+    // An item may have changed status since the last edit in either section.
+    // Prefer a group over a loose duplicate, then the main Goals placement.
+    const grouped = new Set(leafIds(paused.filter((row) => typeof row !== "string")));
+    const kept = goals.filter((row) => typeof row !== "string" || !grouped.has(row));
+    outlines.set(target, decodeOutline([...kept, ...paused]));
+    outlines.delete(scope);
+  }
+}
+
 export function filterOutline(tree: Outline, keep: (id: string) => boolean): Outline {
   const result: Entry[] = [];
   for (const row of tree) {

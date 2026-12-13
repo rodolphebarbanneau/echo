@@ -1,0 +1,419 @@
+diff --git a/apps/server/src/orchestration-v2/Adapters/ClaudeAdapterV2.ts b/apps/server/src/orchestration-v2/Adapters/ClaudeAdapterV2.ts
+--- a/apps/server/src/orchestration-v2/Adapters/ClaudeAdapterV2.ts
++++ b/apps/server/src/orchestration-v2/Adapters/ClaudeAdapterV2.ts
+@@ -171,6 +171,7 @@ import * as SecureRandom from "effect/crypto/SecureRandom";
+ import * as DateTime from "effect/DateTime";
+ import * as Deferred from "effect/Deferred";
+ import * as Duration from "effect/Duration";
++import { claudeEchoOptions, restrictedBrief, restrictedClaudeTools } from "../../echo/executionRoles.ts";
+ import * as Effect from "effect/Effect";
+ import * as Equal from "effect/Equal";
+ import * as Exit from "effect/Exit";
+@@ -3183,6 +3184,7 @@ export function claudeMcpQueryOverrides(input: {
+   if (session === undefined) {
+     return input.allowedTools === undefined ? {} : { allowedTools: input.allowedTools };
+   }
++  if (restrictedBrief(session) !== undefined) return restrictedClaudeTools(session);
+   const tools = session.tools ?? McpProviderSession.EMPTY_MCP_PROVIDER_SESSION_TOOLS;
+   const mcpAllowedTools = input.readOnlySandbox
+     ? CLAUDE_READ_ONLY_T3_MCP_ALLOWED_TOOLS
+@@ -15405,7 +15407,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
+               : claudeSdkLaunchArgSettings(launchArgSettings),
+             mcpOverrides.sdkSettings,
+           );
+-          const queryOptions = makeClaudeQueryOptions({
++          const standardOptions = makeClaudeQueryOptions({
+             agentFeedback: turnInput.agentFeedback ?? "off",
+             modelSelection: turnInput.modelSelection,
+             modelCatalog: catalog,
+@@ -15454,6 +15456,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
+             ...(appendSystemPromptFileText === undefined ? {} : { appendSystemPromptFileText }),
+             ...(toolSearchOverride === undefined ? {} : { toolSearchOverride }),
+           });
++          const queryOptions = claudeEchoOptions(standardOptions, mcpSession);
+           if (shouldResume) {
+             yield* adoptClaudeSessionTaskList({
+               environment: adapterOptions.environment,
+diff --git a/apps/server/src/orchestration-v2/Adapters/CodexAdapterV2.ts b/apps/server/src/orchestration-v2/Adapters/CodexAdapterV2.ts
+--- a/apps/server/src/orchestration-v2/Adapters/CodexAdapterV2.ts
++++ b/apps/server/src/orchestration-v2/Adapters/CodexAdapterV2.ts
+@@ -107,6 +107,7 @@ import * as Context from "effect/Context";
+ import * as Digest from "effect/crypto/Digest";
+ import * as DateTime from "effect/DateTime";
+ import * as Deferred from "effect/Deferred";
++import { restrictedBrief, restrictedCodexConfig } from "../../echo/executionRoles.ts";
+ import * as Effect from "effect/Effect";
+ import * as Exit from "effect/Exit";
+ import * as Fiber from "effect/Fiber";
+@@ -1020,6 +1021,7 @@ export const buildCodexTurnStartParams = Effect.fn("CodexAdapterV2.buildCodexTur
+     readonly modelSelection: ModelSelection;
+     readonly models?: ReadonlyArray<ServerProviderModel>;
+     readonly hasT3Mcp?: boolean;
++    readonly restricted?: boolean;
+     readonly agentFeedback?: AgentFeedbackMode;
+     readonly browserToolsAvailable?: boolean;
+     readonly deviceToolsAvailable?: boolean;
+@@ -1030,9 +1032,9 @@ export const buildCodexTurnStartParams = Effect.fn("CodexAdapterV2.buildCodexTur
+     /** The user's `model_reasoning_summary` from the Codex config, when set. */
+     readonly configuredReasoningSummary?: CodexSchema.V2TurnStartParams__ReasoningSummary;
+   }) {
+-    const { approvalPolicy, approvalsReviewer, sandboxPolicy } = yield* codexTurnPermissions(
+-      input.runtimePolicy,
+-    );
++    const { approvalPolicy, approvalsReviewer, sandboxPolicy } = input.restricted
++      ? { approvalPolicy: "never", approvalsReviewer: "user", sandboxPolicy: { type: "readOnly" } } as const
++      : yield* codexTurnPermissions(input.runtimePolicy);
+     const selectedEffort = codexReasoningEffort(input.models ?? [], input.modelSelection);
+     const effort =
+       selectedEffort === undefined ? undefined : yield* decodeTurnReasoningEffort(selectedEffort);
+@@ -1086,7 +1088,7 @@ export const buildCodexTurnStartParams = Effect.fn("CodexAdapterV2.buildCodexTur
+     return yield* decodeCodexTurnStartParams({
+       threadId: input.nativeThreadId,
+       input: input.codexInput,
+-      ...(additionalContext ? { additionalContext } : {}),
++      ...(additionalContext && !input.restricted ? { additionalContext } : {}),
+       cwd: input.runtimePolicy.cwd,
+       model: input.modelSelection.model,
+       // Catalogues can default summaries to "none", and turn/start overrides the user's config,
+@@ -1853,6 +1855,7 @@ const CODEX_T3_MCP_SERVERS: ReadonlySet<string> = new Set([
+ const CODEX_DIRECT_ONLY_T3_TOOLS = [...McpProviderSession.CODEX_DIRECT_ONLY_T3_TOOLS];
+ 
+ interface CodexMcpServerNames {
++  readonly unsafe?: boolean;
+   /** The stdio servers, the ones Codex starts per thread. */
+   readonly stdio: ReadonlyArray<string>;
+   /** Every server, the ones a per-name override can reach. */
+@@ -1869,6 +1872,7 @@ function codexMcpServerNames(mcpServers: unknown): CodexMcpServerNames {
+     ([name, server]) => !name.includes(".") && server !== null && typeof server === "object",
+   );
+   return {
++    ...(Object.keys(mcpServers).length !== entries.length ? { unsafe: true } : {}),
+     stdio: entries
+       .filter(([, server]) => typeof Reflect.get(server, "command") === "string")
+       .map(([name]) => name),
+@@ -1890,6 +1894,14 @@ function codexThreadRuntimeParams(input: {
+   readonly config: Readonly<Record<string, Schema.Json>>;
+ } {
+   const { mcpSession } = input;
++  const brief = restrictedBrief(mcpSession);
++  if (brief !== undefined && mcpSession !== undefined) {
++    return {
++      ...(input.runtimePolicy?.cwd == null ? {} : { cwd: input.runtimePolicy.cwd }),
++      ...(input.modelSelection ? { model: input.modelSelection.model } : {}),
++      config: restrictedCodexConfig(mcpSession, brief, input.mcpServerNames, input.reasoningEffort),
++    };
++  }
+   const t3Server =
+     mcpSession === undefined
+       ? undefined
+@@ -2614,7 +2626,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
+             Effect.map((response) => codexMcpServerNames(response.config.mcp_servers)),
+             Effect.catch(() =>
+               Effect.logDebug("Codex config read failed.").pipe(
+-                Effect.as(NO_CODEX_MCP_SERVER_NAMES),
++                Effect.as<CodexMcpServerNames>({ ...NO_CODEX_MCP_SERVER_NAMES, unsafe: true }),
+               ),
+             ),
+             withAppServerDeadline("config/read"),
+@@ -8868,7 +8880,8 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
+               codexInput,
+               runtimePolicy: turnInput.runtimePolicy,
+               modelSelection: turnInput.modelSelection,
+-              hasT3Mcp: mcpSession !== undefined,
++              hasT3Mcp: mcpSession !== undefined && restrictedBrief(mcpSession) === undefined,
++              restricted: restrictedBrief(mcpSession) !== undefined,
+               agentFeedback: turnInput.agentFeedback ?? "off",
+               browserToolsAvailable: mcpSession?.browserToolsAvailable ?? true,
+               deviceToolsAvailable: mcpSession?.capabilities?.has("device") ?? false,
+diff --git a/apps/server/src/orchestration-v2/Orchestrator.ts b/apps/server/src/orchestration-v2/Orchestrator.ts
+--- a/apps/server/src/orchestration-v2/Orchestrator.ts
++++ b/apps/server/src/orchestration-v2/Orchestrator.ts
+@@ -123,6 +123,7 @@ import {
+ import * as Context from "effect/Context";
+ import * as DateTime from "effect/DateTime";
+ import * as Duration from "effect/Duration";
++import { checkEchoCommand, restrictedProject } from "../echo/executionRoles.ts";
+ import * as Effect from "effect/Effect";
+ import * as Exit from "effect/Exit";
+ import * as FiberMap from "effect/FiberMap";
+@@ -6629,6 +6630,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+     if (threadHasUnfinishedWork(projection)) {
+       return yield* reject("still has work in progress. Finish or stop it first.");
+     }
++    if (restrictedProject(projectionStore, thread.projectId) || restrictedProject(projectionStore, command.projectId)) {
++      return yield* reject("cannot move an Echo coordination workspace.");
++    }
+     const current = yield* projects.get(thread.projectId).pipe(mapDispatchError(command));
+     const target = yield* projects.get(command.projectId).pipe(mapDispatchError(command));
+     if (Option.isNone(target) || target.value.deletedAt !== null) {
+@@ -6810,6 +6814,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+         cause: forkableSourceRunStatusError(sourceRun),
+       });
+     }
++    if (restrictedProject(projectionStore, sourceProjection.thread.projectId) && !command.sideChat) {
++      return yield* new OrchestratorDispatchError({
++        commandId: command.commandId,
++        commandType: command.type,
++        cause: "Open a read-only side chat instead of duplicating an Echo coordinator.",
++      });
++    }
+     const sourceProviderThread =
+       sourceRun === null ? undefined : providerThreadForRun(sourceProjection, sourceRun);
+     const now = command.createdAt ?? (yield* DateTime.now);
+@@ -6909,6 +6920,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+             }),
+         ),
+       );
++    if (restrictedProject(projectionStore, sourceProjection.thread.projectId)) {
++      return yield* new OrchestratorDispatchError({
++        commandId: command.commandId,
++        commandType: command.type,
++        cause: "Read-only Echo side chats cannot merge changes into the coordinator.",
++      });
++    }
+     // The source is unlocked; validate the modes copied here, not an earlier read.
+     yield* refuseAboveDispatchModeLimit(command, command.sourceThreadId, sourceProjection.thread);
+     const targetProjection = yield* projectionStore
+@@ -8799,6 +8817,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+         }
+       }
+     }
++    if (command.dispatchMode.type === "steer_active" && command.commandId.startsWith("cmd_echo_worker_") &&
++        (dispatchMode.type !== "steer_active" || dispatchMode.targetRunId !== command.dispatchMode.targetRunId)) {
++      return yield* new OrchestratorDispatchError({
++        commandId: command.commandId, commandType: command.type,
++        cause: "The active run no longer accepts guidance. Refresh the worker before sending again.",
++      });
++    }
+     if (dispatchMode.type === "steer_active" || dispatchMode.type === "restart_active") {
+       yield* ensureGoalCommandSupported(command, command, modelSelection.instanceId);
+       yield* dispatchSteerIntoRun({
+@@ -9954,6 +9979,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+               sameProvider:
+                 pendingForkTransfer.sourceProviderInstanceId === modelSelection.instanceId,
+               hasStrongNativeSource:
++                !restrictedProject(projectionStore, projection.thread.projectId) &&
+                 sourceProviderThread?.nativeThreadRef?.strength === "strong" &&
+                 !sourceSessionLostForkHistory,
+               hasNativeTurnBoundary: sourceProviderTurn?.nativeTurnRef != null,
+@@ -17812,6 +17838,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+         }
+       | undefined;
+     let updateDelegatedCompletionOnlyRunId: RunId | undefined;
++    yield* checkEchoCommand(projectionStore, command).pipe(Effect.mapError((cause) =>
++      new OrchestratorDispatchError({ commandId: command.commandId, commandType: command.type, cause: cause.message }),
++    ));
+     switch (command.type) {
+       case "thread.create": {
+         yield* dispatchThreadCreate(command, events);
+diff --git a/apps/server/src/orchestration-v2/ProviderSessionManager.ts b/apps/server/src/orchestration-v2/ProviderSessionManager.ts
+--- a/apps/server/src/orchestration-v2/ProviderSessionManager.ts
++++ b/apps/server/src/orchestration-v2/ProviderSessionManager.ts
+@@ -72,6 +72,7 @@ import {
+ } from "../mcp/mcpEnvironmentReferences.ts";
+ import { readLoginShellVariables } from "../os-jank.ts";
+ import * as ServerSettings from "../serverSettings.ts";
++import { prepareEchoSession, releaseEchoSession } from "../echo/executionRoles.ts";
+ import * as McpSessionRegistry from "../mcp/McpSessionRegistry.ts";
+ import * as EffectOutbox from "./EffectOutbox.ts";
+ import * as EventSink from "./EventSink.ts";
+@@ -768,10 +769,24 @@ export const layerWithOptions = (
+       const prepareMcpSession = (
+         threadId: ThreadId,
+         providerInstanceId: ProviderInstanceId,
+-      ): Effect.Effect<PreparedMcpCredential> =>
++        providerSessionId: ProviderSessionId,
++        driver: ProviderDriverKind,
++      ): Effect.Effect<PreparedMcpCredential, ProviderSessionOpenError> =>
+         mcpPrepareLock.withLock(
+           threadId,
+           Effect.gen(function* () {
++            const echo = yield* prepareEchoSession(
++              projectionStore, threadId, providerInstanceId, providerSessionId, driver,
++            ).pipe(Effect.mapError((cause) => new ProviderSessionOpenError({
++              instanceId: providerInstanceId, providerSessionId, cause,
++            })));
++            if (echo !== undefined) {
++              yield* mcpSessionRegistry.revokeThread(threadId);
++              yield* mcpSessions.set(echo.config);
++              const mcpCredentialId = echo.config.providerSessionId;
++              reserveMcpCredential(threadId, mcpCredentialId);
++              return { mcpCredentialId, issued: echo.issued };
++            }
+             // Live providers build MCP clients once; reuse credentials across workspace handoffs.
+             const {
+               browser: browserToolsAvailable,
+@@ -891,6 +906,7 @@ export const layerWithOptions = (
+       const clearMcpSession = (threadId: ThreadId, mcpCredentialId?: string) =>
+         mcpCredentialId === undefined
+           ? mcpSessionRegistry.revokeThread(threadId).pipe(
++              Effect.tap(() => Effect.sync(() => releaseEchoSession(projectionStore, threadId))),
+               Effect.tap(() => mcpSessions.clear(threadId)),
+               Effect.tap(() =>
+                 Option.isSome(mcpGateway) ? mcpGateway.value.forgetThread(threadId) : Effect.void,
+@@ -905,6 +921,7 @@ export const layerWithOptions = (
+               Effect.tap(() =>
+                 Effect.gen(function* () {
+                   if ((yield* mcpSessions.read(threadId))?.providerSessionId === mcpCredentialId) {
++                    releaseEchoSession(projectionStore, threadId, mcpCredentialId);
+                     yield* mcpSessions.clear(threadId);
+                   }
+                 }),
+@@ -2173,7 +2190,9 @@ export const layerWithOptions = (
+               Effect.uninterruptible,
+             );
+             if (attached !== undefined) {
+-              const prepared = yield* prepareMcpSession(input.threadId, input.providerInstanceId);
++              const prepared = yield* prepareMcpSession(
++                input.threadId, input.providerInstanceId, input.providerSessionId, attached.driver,
++              ).pipe((effect) => withActivityError(input.providerSessionId, effect));
+               preparedForCleanup = prepared;
+               if (prepared.mcpCredentialId !== undefined) {
+                 const mcpCredentialId = prepared.mcpCredentialId;
+@@ -3553,6 +3572,8 @@ export const layerWithOptions = (
+               const prepared = yield* prepareMcpSession(
+                 input.threadId,
+                 input.modelSelection.instanceId,
++                input.providerSessionId,
++                adapter.driver,
+               );
+               const mcpCredentialId = prepared.mcpCredentialId;
+               let reservationDropped = mcpCredentialId === undefined;
+diff --git a/apps/server/src/orchestration-v2/runOutput.ts b/apps/server/src/orchestration-v2/runOutput.ts
+--- a/apps/server/src/orchestration-v2/runOutput.ts
++++ b/apps/server/src/orchestration-v2/runOutput.ts
+@@ -1,4 +1,5 @@
+ import { parseGoalCommand } from "@t3tools/contracts";
++import { workerReportSubmissionProblem } from "@echo/contracts";
+ import { splitsSurrogatePair } from "@t3tools/shared/assistantCitations";
+ import * as Effect from "effect/Effect";
+ import * as JsonSchema from "effect/JsonSchema";
+@@ -77,6 +78,8 @@ export const checkOutput = Effect.fn("runOutput.checkOutput")(function* (
+   schema: OutputSchema,
+   json: string,
+ ) {
++  const problem = workerReportSubmissionProblem(schema, json);
++  if (problem) return Result.fail<OutputRejection>({ problem });
+   const parsed = Result.try(() => JSON.parse(json) as Schema.Json);
+   if (Result.isFailure(parsed)) {
+     return Result.fail<OutputRejection>({ problem: "`json` is not valid JSON text." });
+diff --git a/apps/server/src/ws.ts b/apps/server/src/ws.ts
+--- a/apps/server/src/ws.ts
++++ b/apps/server/src/ws.ts
+@@ -2493,6 +2493,7 @@ export const layerWsRpc = (
+         });
+ 
+         return {
++          echoWorkerReportV1: true,
+           environment:
+             directFileAttachments && environment.capabilities.fileAttachments !== undefined
+               ? {
+@@ -2730,7 +2731,13 @@ export const layerWsRpc = (
+                   Effect.tap((result) =>
+                     result.replayed ? Effect.void : recordClientCommandAnalytics(command),
+                   ),
+-                  Effect.map((result) => ({ sequence: result.sequence })),
++                  Effect.map((result) => {
++                    const runId = result.storedEvents.find(({ event }) =>
++                      command.type === "message.dispatch" ? event.type === "run.created" :
++                        command.type === "runtime-request.respond" && event.runId != null,
++                    )?.event.runId;
++                    return { sequence: result.sequence, ...(runId ? { runId } : {}) };
++                  }),
+                   Effect.mapError((cause) => {
+                     if (cause._tag === "EnvironmentAuthorizationError") return cause;
+                     const detail = userFacingDispatchErrorMessage(cause);
+@@ -3029,6 +3036,9 @@ export const layerWsRpc = (
+                                   : { messageId: input.initialMessage.messageId }),
+                                 text: input.initialMessage.text,
+                                 attachments: input.initialMessage.attachments,
++                                ...(input.initialMessage.outputSchema === undefined
++                                  ? {}
++                                  : { outputSchema: input.initialMessage.outputSchema }),
+                                 ...(input.initialMessage.context === undefined
+                                   ? {}
+                                   : { context: input.initialMessage.context }),
+diff --git a/apps/web/src/components/ChatView.tsx b/apps/web/src/components/ChatView.tsx
+--- a/apps/web/src/components/ChatView.tsx
++++ b/apps/web/src/components/ChatView.tsx
+@@ -7,6 +7,7 @@ import {
+   draftSupportedRuntimeModes,
+ } from "./chat/runtimeModeConfig";
+ import { workspaceAreaProps } from "../lib/workspaceFocus";
++import { echoProviderReady } from "@echo/contracts";
+ import { sourceControlClients } from "@t3tools/client-runtime/source-control-clients";
+ import { resolveNewThreadModelSelection } from "@t3tools/shared/usageLimits";
+ import { queuedRunEditBlockedReason } from "@t3tools/client-runtime/queued-run-edit";
+@@ -1639,7 +1640,8 @@ export default function ChatView(props: ChatViewProps) {
+     providerStatuses,
+     settings,
+     activeProject?.id ?? null,
+-  );
++  ).filter((entry) => (floating === undefined && !activeProject?.id.startsWith("echo_internal_")) ||
++    (entry.enabled && echoProviderReady(entry.snapshot)));
+   const activeThreadModelInstanceId = activeThread?.modelSelection.instanceId;
+   const { selectedProviderEntry, requestedDriverKind } = resolveComposerProviderSelection({
+     entries: providerInstanceEntries,
+diff --git a/apps/web/src/components/chat/useApplyThreadModelPick.ts b/apps/web/src/components/chat/useApplyThreadModelPick.ts
+--- a/apps/web/src/components/chat/useApplyThreadModelPick.ts
++++ b/apps/web/src/components/chat/useApplyThreadModelPick.ts
+@@ -1,4 +1,5 @@
+ import { msg } from "gt-react";
++import { useComposerHost } from "../../echo/orchestrator/composerHost";
+ import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
+ import { m } from "~/i18n/messages";
+ import { RegistryContext } from "@effect/atom-react";
+@@ -16,6 +17,7 @@ import { stackedThreadToast, toastManager } from "../ui/toast";
+ 
+ /** Sets an existing thread's composer pick on the thread, so any next turn runs on it. */
+ export function useApplyThreadModelPick() {
++  const echo = useComposerHost();
+   const registry = useContext(RegistryContext);
+   const setModelSelection = useOrchestrationCommand(threadEnvironment.setModelSelection, {
+     label: "change model",
+@@ -28,6 +30,15 @@ export function useApplyThreadModelPick() {
+     const pick = draft.modelSelectionByProvider[draft.activeProvider];
+     const thread = registry.get(environmentThreadShells.threadShellAtom(target));
+     if (!pick || !thread || store.draftThreadsByThreadKey[scopedThreadKey(target)]) return;
++    if (echo?.setModel) {
++      try {
++        await echo.setModel(pick);
++        useComposerDraftStore.getState().releaseModelSelection(target, pick);
++      } catch (error) {
++        toastManager.add({ type: "error", title: m(msg("Could not change Echo model")), description: thrownErrorMessage(error, m) ?? m(msg("Check provider settings.")) });
++      }
++      return;
++    }
+     // Another instance replaces the live session, which may hold an open question; that pick
+     // still waits for a sent message.
+     if (pick.instanceId !== thread.modelSelection.instanceId) return;
+diff --git a/packages/contracts/src/orchestrationV2.ts b/packages/contracts/src/orchestrationV2.ts
+--- a/packages/contracts/src/orchestrationV2.ts
++++ b/packages/contracts/src/orchestrationV2.ts
+@@ -4670,6 +4670,7 @@ export const OrchestrationV2ThreadLaunchInput = Schema.Struct({
+       text: Schema.String,
+       context: Schema.optional(OrchestrationMessageContext),
+       attachments: Schema.Array(ChatAttachment),
++      outputSchema: Schema.optional(Schema.Record(Schema.String, Schema.Json)),
+     }),
+   ),
+ });
+@@ -4686,6 +4687,7 @@ export type OrchestrationV2ThreadLaunchResult = typeof OrchestrationV2ThreadLaun
+ 
+ export const OrchestrationV2DispatchCommandResult = Schema.Struct({
+   sequence: NonNegativeInt,
++  runId: Schema.optionalKey(RunId),
+ });
+ export type OrchestrationV2DispatchCommandResult = typeof OrchestrationV2DispatchCommandResult.Type;
+ 
+diff --git a/packages/contracts/src/server.ts b/packages/contracts/src/server.ts
+--- a/packages/contracts/src/server.ts
++++ b/packages/contracts/src/server.ts
+@@ -1085,6 +1085,7 @@ export const ServerFeatureFlags = Schema.Struct({
+ export type ServerFeatureFlags = typeof ServerFeatureFlags.Type;
+ 
+ export const ServerConfig = Schema.Struct({
++  echoWorkerReportV1: Schema.optionalKey(Schema.Boolean),
+   environment: ExecutionEnvironmentDescriptor,
+   auth: ServerAuthDescriptor,
+   cwd: TrimmedNonEmptyString,
