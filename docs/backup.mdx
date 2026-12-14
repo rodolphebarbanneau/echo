@@ -34,7 +34,7 @@ If **Restore** is unavailable, confirm you're on the original hosting desktop, t
 | Installation | Where to look |
 | --- | --- |
 | Echo Desktop | `~/.echo/userdata/` contains desktop state and the local host registry. The Electron app profile uses `echo-v1` in the operating system's application data folder. |
-| New desktop workspace | Under `~/.echo/userdata/echo-hosts/<id>/`, native data lives in `t3/` and Echo data in `t3/userdata/echo/`. |
+| New desktop workspace | Under `~/.echo/userdata/echo-hosts/<id>/`, native data lives in `t3/` and Echo data in `t3/userdata/echo/`. Separate agent profiles live in `profile/`. Shared CLI profiles stay outside this folder and follow the computer’s own backup policy. |
 | Desktop snapshots | `~/.echo/userdata/echo-hosts/<id>/backups/`. Keep the identity information with the snapshot. |
 | Original desktop host | Check `~/.echo/userdata/echo/` or an earlier custom home containing `echo.sqlite`. |
 | Docker example | The persistent volume mounted at `/data/echo`, including `/data/echo/t3`. |

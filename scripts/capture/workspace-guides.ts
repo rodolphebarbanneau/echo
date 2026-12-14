@@ -43,6 +43,8 @@ const allowed = {
     "Recommended · Runs while this computer is awake.",
     "Another machine",
     "Keep working when this device disconnects.",
+    "Use this computer’s agent profiles",
+    "Anyone who can run agents here can use your existing sign-ins and settings.",
     "Create workspace",
     "Back",
   ],
@@ -79,6 +81,9 @@ async function checkRegion(name: Name, area: Locator) {
   const { text, unsafe } = await area.evaluate((node) => {
     const values = Array.from(node.querySelectorAll("input,textarea"), (element) => {
       const field = element as HTMLInputElement | HTMLTextAreaElement;
+      // A switch's implicit HTML form value ("on") is never visible. Check any explicit value.
+      if (field.type === "checkbox" && !field.hasAttribute("value") && field.value === "on")
+        return field.placeholder;
       return field.value + " " + field.placeholder;
     });
     const unsafe = !!node.querySelector(
@@ -232,6 +237,11 @@ export async function captureWorkspaceGuides(
   };
   await page.setViewportSize({ width: 1200, height: 800 });
   await page.emulateMedia({ colorScheme: "dark", reducedMotion: "reduce" });
+  // Electron can set its native theme after the first paint. Pin the appearance in
+  // the disposable guide profile so the machine theme cannot change these images.
+  await page.evaluate(() => localStorage.setItem("t3code:theme-appearance-mode", "dark"));
+  await page.reload();
+  await page.locator("html.dark").waitFor({ state: "attached" });
   const welcome = (title: string) =>
     page.getByRole("heading", { name: title, exact: true }).locator("xpath=../..");
   await save("workspace-welcome", welcome("Welcome to Echo"));

@@ -339,7 +339,7 @@ diff --git a/packages/contracts/src/ipc.ts b/packages/contracts/src/ipc.ts
 index 8a612b69..20a00d3c 100644
 --- a/packages/contracts/src/ipc.ts
 +++ b/packages/contracts/src/ipc.ts
-@@ -1168,6 +1168,31 @@ export interface DesktopBridge {
+@@ -1168,6 +1168,33 @@ export interface DesktopBridge {
    getLocalEnvironmentBootstraps: () => readonly DesktopEnvironmentBootstrap[];
    getLocalEnvironmentEnabled: () => boolean;
    setLocalEnvironmentEnabled: (enabled: boolean) => Promise<void>;
@@ -353,6 +353,7 @@ index 8a612b69..20a00d3c 100644
 +      name: string;
 +      environmentId: string;
 +      primary: boolean;
++      agentProfile?: "system" | "workspace";
 +      running: boolean;
 +      autoStart: boolean;
 +      archived: boolean;
@@ -362,9 +363,10 @@ index 8a612b69..20a00d3c 100644
 +  };
 +  manageEchoHost?: (action: {
 +    kind: "create" | "start" | "stop" | "rename" | "autostart" | "workerAutostart"
-+      | "backup" | "restore" | "delete" | "unarchive" | "repair";
++      | "agentProfile" | "backup" | "restore" | "delete" | "unarchive" | "repair";
 +    id?: string;
 +    name?: string;
++    agentProfile?: "system" | "workspace";
 +    enabled?: boolean;
 +    confirmed?: boolean;
 +  }) => Promise<void>;

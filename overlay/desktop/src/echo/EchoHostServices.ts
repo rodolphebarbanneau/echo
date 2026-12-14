@@ -39,11 +39,58 @@ export function openedAtLogin() {
   );
 }
 
-/**
- * Use a private HOME and an allowlist. Copying process.env would forward a developer's
- * provider API keys, CLI config paths and the primary server's T3/Echo home overrides.
- */
-export function isolatedEnvironment(
+// Electron's environment also contains app state, preload flags and potentially API keys.
+// Keep discovery paths explicit. A missing provider override must stay absent so the
+// native driver and CLI both choose their normal OS defaults.
+const runtimeKeys = new Set([
+  "PATH",
+  "PATHEXT",
+  "SYSTEMROOT",
+  "SYSTEMDRIVE",
+  "WINDIR",
+  "COMSPEC",
+  "PROGRAMDATA",
+  "PROGRAMFILES",
+  "PROGRAMFILES(X86)",
+  "PROGRAMW6432",
+  "SHELL",
+  "LANG",
+  "LC_ALL",
+  "LC_CTYPE",
+  "TZ",
+  "TERM",
+  "PROCESSOR_ARCHITECTURE",
+]);
+const profileKeys = new Set([
+  "HOME",
+  "USERPROFILE",
+  "HOMEDRIVE",
+  "HOMEPATH",
+  "APPDATA",
+  "LOCALAPPDATA",
+  "XDG_CONFIG_HOME",
+  "XDG_CACHE_HOME",
+  "XDG_DATA_HOME",
+  "XDG_STATE_HOME",
+  "XDG_RUNTIME_DIR",
+  "DBUS_SESSION_BUS_ADDRESS",
+  "DISPLAY",
+  "WAYLAND_DISPLAY",
+  "CODEX_HOME",
+  "CLAUDE_CONFIG_DIR",
+  "CURSOR_CONFIG_DIR",
+  "CURSOR_DATA_DIR",
+  "OPENCODE_CONFIG_DIR",
+  "OPENCODE_DATA_DIR",
+  "FX_HOME",
+  "PI_CODING_AGENT_DIR",
+  "PI_CODING_AGENT_SESSION_DIR",
+  "GROK_HOME",
+  "MUSE_HOME",
+  "ANTIGRAVITY_DATA_DIR",
+]);
+
+export function hostEnvironment(
   dir: string,
   host: Host,
   parent: NodeJS.ProcessEnv,
@@ -51,30 +98,33 @@ export function isolatedEnvironment(
   const paths = hostPaths(dir, host);
   const home = NodePath.join(paths.home, "profile");
   const tmp = NodePath.join(home, "tmp");
-  const inherited = Object.fromEntries(
-    Object.entries(parent).filter(
-      (entry): entry is [string, string] =>
-        typeof entry[1] === "string" &&
-        /^(?:PATH|PATHEXT|SYSTEMROOT|WINDIR|COMSPEC|SHELL|LANG|LC_ALL|TZ|TERM|PROCESSOR_ARCHITECTURE)$/iu.test(
-          entry[0],
-        ),
-    ),
-  );
+  const system = host.agentProfile === "system";
+  const inherited: Record<string, string> = {};
+  for (const [key, value] of Object.entries(parent)) {
+    const name = key.toUpperCase();
+    if (value !== undefined && (runtimeKeys.has(name) || (system && profileKeys.has(name)))) {
+      inherited[key] = value;
+    }
+  }
   return {
     ...inherited,
-    HOME: home,
-    USERPROFILE: home,
-    APPDATA: NodePath.join(home, "AppData", "Roaming"),
-    LOCALAPPDATA: NodePath.join(home, "AppData", "Local"),
-    XDG_CONFIG_HOME: NodePath.join(home, ".config"),
-    XDG_CACHE_HOME: NodePath.join(home, ".cache"),
-    XDG_DATA_HOME: NodePath.join(home, ".local", "share"),
-    XDG_STATE_HOME: NodePath.join(home, ".local", "state"),
+    ...(!system && {
+      ECHO_WORKSPACE_PROFILE: "1",
+      HOME: home,
+      USERPROFILE: home,
+      APPDATA: NodePath.join(home, "AppData", "Roaming"),
+      LOCALAPPDATA: NodePath.join(home, "AppData", "Local"),
+      XDG_CONFIG_HOME: NodePath.join(home, ".config"),
+      XDG_CACHE_HOME: NodePath.join(home, ".cache"),
+      XDG_DATA_HOME: NodePath.join(home, ".local", "share"),
+      XDG_STATE_HOME: NodePath.join(home, ".local", "state"),
+      CODEX_HOME: NodePath.join(home, ".codex"),
+      CLAUDE_CONFIG_DIR: NodePath.join(home, ".claude"),
+    }),
     TMP: tmp,
     TEMP: tmp,
     TMPDIR: tmp,
-    CODEX_HOME: NodePath.join(home, ".codex"),
-    CLAUDE_CONFIG_DIR: NodePath.join(home, ".claude"),
+    T3CODE_DESKTOP_SHELL_DISCOVERY_PENDING: "1",
     T3CODE_HOME: paths.t3Home,
     T3CODE_ENVIRONMENT_LABEL: host.name,
     T3CODE_AUTO_BOOTSTRAP_PROJECT_FROM_CWD: "false",
@@ -108,13 +158,22 @@ export const buildHostConfig = Effect.fn("echo.hosts.buildConfig")(function* (
   const token = yield* currentBootstrapToken;
   // Port reservation can yield while a profile is moved or replaced.
   const verified = readVerifiedHost(dir, host.id);
-  if (!verified?.running || verified.archived) {
+  if (!verified?.running || verified.archived || verified.agentProfile !== host.agentProfile) {
     return yield* new WorkspaceUnavailable({ message: "Workspace unavailable." });
   }
-  const env = isolatedEnvironment(dir, verified, parent);
+  const env = hostEnvironment(dir, verified, parent);
   const profile = NodePath.join(paths.home, "profile");
-  for (const folder of ["tmp", "AppData/Local", "AppData/Roaming"]) {
-    NodeFS.mkdirSync(NodePath.join(profile, folder), { recursive: true, mode: 0o700 });
+  NodeFS.mkdirSync(env.TMP!, { recursive: true, mode: 0o700 });
+  if (verified.agentProfile !== "system") {
+    // Codex rejects an explicit CODEX_HOME that does not exist, even during its first probe.
+    for (const folder of [
+      env.LOCALAPPDATA!,
+      env.APPDATA!,
+      env.CODEX_HOME!,
+      env.CLAUDE_CONFIG_DIR!,
+    ]) {
+      NodeFS.mkdirSync(folder, { recursive: true, mode: 0o700 });
+    }
   }
   const config: DesktopBackendStartConfig = {
     executablePath: process.execPath,
@@ -171,7 +230,7 @@ const registerAndStartHost = Effect.fn("echo.hosts.registerAndStart")(function* 
     label: Effect.sync(currentName),
     configResolve: Effect.sync(() => {
       const current = readVerifiedHost(dir, verified.id);
-      if (!current?.running || current.archived) {
+      if (!current?.running || current.archived || current.agentProfile !== verified.agentProfile) {
         return {
           ...config,
           preflightFailure: Option.some({ fatal: true, reason: "Workspace unavailable." }),

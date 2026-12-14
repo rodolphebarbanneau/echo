@@ -19,7 +19,7 @@ export interface Workspace {
 }
 
 export type Setup =
-  | { kind: "create"; id: EnvironmentId; name: string }
+  | { kind: "create"; id: EnvironmentId; name: string; agentProfile?: "system" | "workspace" }
   | { kind: "enroll" | "agents" | "verify"; id: EnvironmentId }
   | { kind: "worker" }
   | { kind: "connect" };
@@ -87,26 +87,32 @@ export function parseProfile(raw: string): WorkspaceProfile {
   ) {
     throw new Error("Cannot read the workspace list on this device.");
   }
-  validateSetup(profile.setup);
-  return profile;
+  return { ...profile, setup: validateSetup(profile.setup) };
 }
 
-function validateSetup(setup: Setup | null): void {
+function validateSetup(setup: Setup | null): Setup | null {
   if (
     setup !== null &&
     (!setup ||
       !["create", "enroll", "agents", "connect", "worker", "verify"].includes(setup.kind) ||
       (setup.kind !== "worker" && setup.kind !== "connect" && !isEnvironmentId(setup.id)) ||
-      (setup.kind === "create" && (typeof setup.name !== "string" || !setup.name.trim())))
+      (setup.kind === "create" &&
+        (typeof setup.name !== "string" ||
+          !setup.name.trim() ||
+          (setup.agentProfile !== undefined &&
+            setup.agentProfile !== "system" &&
+            setup.agentProfile !== "workspace"))))
   ) {
     throw new Error("Cannot resume workspace setup.");
   }
+  // Creations saved before the profile choice always used separate CLI profiles.
+  if (setup?.kind === "create" && setup.agentProfile === undefined)
+    return { ...setup, agentProfile: "workspace" };
+  return setup;
 }
 
 export function parseSetup(raw: string): Setup | null {
-  const setup: Setup | null = JSON.parse(raw);
-  validateSetup(setup);
-  return setup;
+  return validateSetup(JSON.parse(raw));
 }
 
 function writeVerified(storage: StoragePort, key: string, value: string) {

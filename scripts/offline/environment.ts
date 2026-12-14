@@ -6,6 +6,9 @@ export function offlineEnvironment(root: string): NodeJS.ProcessEnv {
   const home = resolve(root);
   const temp = join(home, "tmp");
   mkdirSync(temp, { recursive: true });
+  for (const profile of [".codex", ".claude"]) {
+    mkdirSync(join(home, profile), { recursive: true, mode: 0o700 });
+  }
   mkdirSync(join(home, "config"), { recursive: true });
   mkdirSync(join(home, "local"), { recursive: true });
   const windows = process.platform === "win32";

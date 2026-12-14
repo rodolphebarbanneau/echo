@@ -177,11 +177,14 @@ const manage = Effect.fn("desktop.ipc.echoHosts.manage")(function* (action: Host
     return yield* failure("Disable local execution before starting this original workspace.");
   }
   const next = { ...registry, hosts: registry.hosts.map((h) => (h.id === host.id ? host : h)) };
+  // A stale pool entry must never keep using the previous account after a switch.
+  if (action.kind === "agentProfile") yield* stopHost(original);
   commitServiceChange(environment, registry, next);
+  // Finish stopping before an audit failure can interrupt the transition.
+  if (action.kind === "stop" && !host.primary) yield* stopHost(host);
   audit(dir, action.kind, host.id);
   if (host.primary && original.running !== host.running) return yield* relaunch();
   if (action.kind === "start") yield* startHost(host);
-  if (action.kind === "stop") yield* stopHost(host);
 }, gate.withPermits(1));
 
 export const registerEchoLocalRoleIpc = Effect.gen(function* () {

@@ -368,7 +368,10 @@ function WorkspaceDetails({
                       ? trigger({ kind: "start" })
                       : trigger(
                           { kind: "stop" },
-                          "Stop this workspace? Running work may be interrupted and all devices will lose access until you start it again.",
+                          "Stop this workspace? Running work may be interrupted and all devices will lose access until you start it again." +
+                            (host.autoStart
+                              ? " This also turns off automatic startup at sign-in."
+                              : ""),
                         )
                   }
                 />
@@ -386,6 +389,32 @@ function WorkspaceDetails({
                 />
               }
             />
+            {!host.primary && (
+              <SettingsRow
+                title="Use this computer’s agent profiles"
+                description={
+                  "When enabled, agents use your existing sign-ins and settings. " +
+                  (host.running
+                    ? "Stop hosting to change this setting."
+                    : "Start hosting again to use the selected profiles.")
+                }
+                control={
+                  <Switch
+                    aria-label="Use this computer’s agent profiles"
+                    checked={host.agentProfile === "system"}
+                    disabled={busy || host.running}
+                    onCheckedChange={(enabled) =>
+                      trigger(
+                        { kind: "agentProfile", agentProfile: enabled ? "system" : "workspace" },
+                        enabled
+                          ? "Use this computer’s agent profiles? Anyone who can run agents here can use your existing sign-ins and settings."
+                          : "Use separate agent profiles? You may need to sign in again for this workspace.",
+                      )
+                    }
+                  />
+                }
+              />
+            )}
           </SettingsSection>
         )
       )}

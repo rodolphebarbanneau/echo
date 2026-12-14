@@ -3,6 +3,7 @@ import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeSqlite from "node:sqlite";
+import { vendorCliInstallDirectories } from "@t3tools/shared/vendorCliInstall";
 import { afterEach, describe, expect, it } from "vite-plus/test";
 import { snapshotHost } from "./EchoHostBackup.ts";
 import {
@@ -22,7 +23,7 @@ import {
   withWorker,
   updateHost,
 } from "./EchoHostRegistry.ts";
-import { commitServiceChange, isolatedEnvironment, setLogin } from "./EchoHostServices.ts";
+import { commitServiceChange, hostEnvironment, setLogin } from "./EchoHostServices.ts";
 
 function setWorker(dir: string, enabled: boolean) {
   saveRegistry(dir, withWorker(requireRegistry(dir), enabled));
@@ -424,6 +425,138 @@ describe("local services", () => {
     expect(() => repairRegistry(dir)).toThrow(/identity/u);
   });
 
+  it("uses native provider paths without inheriting keys, preload flags or another app's data", () => {
+    const dir = profile();
+    initializeRegistry(dir);
+    const command = {
+      kind: "create",
+      id: local,
+      name: "Personal",
+      agentProfile: "system",
+    } as const;
+    const host = createHost(dir, command);
+    expect(createHost(dir, command)).toEqual(host);
+    expect(() => createHost(dir, { ...command, agentProfile: "workspace" })).toThrow(/in use/u);
+    expect(hostStatus(dir).hosts[0]?.agentProfile).toBe("system");
+    const parent = {
+      Path: "cli-bin",
+      USERPROFILE: "user-home",
+      APPDATA: "roaming",
+      LOCALAPPDATA: "local",
+      SystemRoot: "windows",
+      NODE_OPTIONS: "--require unwanted",
+      ECHO_HOME: "existing",
+      T3CODE_HOME: "stock",
+      ECHO_WORKSPACE_PROFILE: "1",
+      T3CODE_DESKTOP_HOST_SCOPE: "other",
+      OPENAI_API_KEY: "secret",
+      ANTHROPIC_API_KEY: "secret",
+      CLAUDE_CODE_OAUTH_TOKEN: "secret",
+    };
+    const env = hostEnvironment(dir, host, parent);
+    expect(env).toMatchObject({
+      Path: parent.Path,
+      SystemRoot: parent.SystemRoot,
+      USERPROFILE: parent.USERPROFILE,
+      APPDATA: parent.APPDATA,
+      LOCALAPPDATA: parent.LOCALAPPDATA,
+      T3CODE_HOME: hostPaths(dir, host).t3Home,
+      ECHO_HOME: hostPaths(dir, host).echoHome,
+      T3CODE_DESKTOP_HOST_SCOPE: host.id,
+    });
+    for (const key of [
+      "CODEX_HOME",
+      "CLAUDE_CONFIG_DIR",
+      "HOME",
+      "NODE_OPTIONS",
+      "ECHO_WORKSPACE_PROFILE",
+    ]) {
+      expect(env).not.toHaveProperty(key);
+    }
+    expect(Object.values(env)).not.toContain("secret");
+    // Run T3's actual vendor discovery on both environments. Check that the CLI
+    // installation directories match even if the desktop app has its own home.
+    for (const platform of ["win32", "darwin", "linux"] as const) {
+      const account = { ...parent, HOME: "/home/test" };
+      expect(
+        vendorCliInstallDirectories({
+          platform,
+          home: "workspace",
+          env: hostEnvironment(dir, host, account),
+        }),
+      ).toEqual(vendorCliInstallDirectories({ platform, home: "native", env: account }));
+    }
+    const custom = {
+      HOME: "/home/test",
+      XDG_CONFIG_HOME: "/test/config",
+      CODEX_HOME: "/test/codex",
+      CLAUDE_CONFIG_DIR: "/test/claude",
+      OPENCODE_CONFIG_DIR: "/test/opencode",
+    };
+    expect(hostEnvironment(dir, host, custom)).toMatchObject(custom);
+    expect(requireRegistry(dir).hosts[0]).toEqual(host);
+    expect(NodeFS.readFileSync(NodePath.join(dir, "echo-hosts.json"), "utf8")).not.toContain(
+      "/test/",
+    );
+  });
+
+  it("requires a fresh start after switching the account of a workspace deferred at sign-in", () => {
+    const dir = profile();
+    initializeRegistry(dir);
+    const changed = createHost(dir, { kind: "create", name: "One", agentProfile: "workspace" });
+    const untouched = createHost(dir, { kind: "create", name: "Two", agentProfile: "system" });
+    initializeRegistry(dir, true);
+    const session = requireRegistry(dir);
+    expect(session.hosts.every((host) => !host.running)).toBe(true);
+    saveRegistry(dir, {
+      ...session,
+      hosts: session.hosts.map((host) =>
+        host.id === changed.id
+          ? updateHost(host, { kind: "agentProfile", agentProfile: "system", confirmed: true })
+          : host,
+      ),
+    });
+    initializeRegistry(dir, false);
+    expect(requireRegistry(dir).hosts).toEqual([
+      { ...changed, running: false, agentProfile: "system" },
+      untouched,
+    ]);
+  });
+
+  it("leaves older profiles private until a confirmed change on a stopped workspace", () => {
+    const dir = profile();
+    initializeRegistry(dir);
+    const registry = requireRegistry(dir);
+    const created = createHost(dir, { kind: "create", id: local, name: "One" });
+    const { agentProfile, ...legacy } = created;
+    expect(agentProfile).toBe("workspace");
+    saveRegistry(dir, { ...registry, hosts: [legacy] });
+    initializeRegistry(dir);
+    const old = requireRegistry(dir).hosts[0]!;
+    expect(old.agentProfile).toBeUndefined();
+    const env = hostEnvironment(dir, old, { HOME: "outside", CLAUDE_CONFIG_DIR: "outside" });
+    expect(env.CLAUDE_CONFIG_DIR).toBe(
+      NodePath.join(hostPaths(dir, old).home, "profile", ".claude"),
+    );
+    expect(env.ECHO_WORKSPACE_PROFILE).toBe("1");
+    const change = { kind: "agentProfile", agentProfile: "system", confirmed: true } as const;
+    expect(() => updateHost(old, change)).toThrow(/Stop/u);
+    const stopped = updateHost(old, { kind: "stop", confirmed: true });
+    expect(() => updateHost(stopped, { ...change, confirmed: false })).toThrow(/Confirm/u);
+    expect(() => updateHost(stopped, { kind: "agentProfile", confirmed: true })).toThrow(
+      /Confirm/u,
+    );
+    expect(() => updateHost({ ...stopped, primary: true }, change)).toThrow(/original/u);
+    expect(() => updateHost({ ...stopped, archived: true }, change)).toThrow(/archived/u);
+    const changed = updateHost(stopped, change);
+    saveRegistry(dir, { ...registry, hosts: [changed] });
+    expect(hostStatus(dir).hosts[0]).toEqual({ ...stopped, agentProfile: "system" });
+    expect(updateHost(changed, { ...change, agentProfile: "workspace" })).toEqual({
+      ...stopped,
+      agentProfile: "workspace",
+    });
+  });
+
   it("creates resumable workspaces in distinct native environments, with independent worker settings", () => {
     const dir = profile();
     initializeRegistry(dir);
@@ -441,8 +574,8 @@ describe("local services", () => {
       NODE_OPTIONS: "--require bad",
       CODEX_HOME: "shared",
     };
-    const a = isolatedEnvironment(dir, first, parent);
-    const b = isolatedEnvironment(dir, second, parent);
+    const a = hostEnvironment(dir, first, parent);
+    const b = hostEnvironment(dir, second, parent);
     expect(a.PATH).toBe("bin");
     expect(a.OPENAI_API_KEY).toBeUndefined();
     expect(a.NODE_OPTIONS).toBeUndefined();

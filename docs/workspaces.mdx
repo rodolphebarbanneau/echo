@@ -8,13 +8,15 @@ A workspace owns Root, its Spaces, Goals, Actions, Boards and Orchestrators. Eac
 ## Host on this computer
 
 1. On a fresh desktop choose **Create a workspace**. In a configured window use the avatar menu and **Create workspace**.
-2. Enter **Workspace name**, choose **This computer** and select **Create workspace**. Echo prepares an isolated host.
-3. On **Connect your agents**, configure a provider or choose **Continue without an agent**.
+2. Enter **Workspace name** and choose **This computer**. Echo uses this computer’s agent profiles by default. Turn that option off if you want to sign in separately, then select **Create workspace**.
+3. On **Connect your agents**, sign in if prompted and select **Open workspace**. If no provider is ready, you can choose **Continue without an agent**.
 4. Open Root. The **Get started** checklist lets you add a Space, Project, machine, agent and Goal in any order. Dismiss steps you don't need.
 
 ![Create a workspace with Northlight entered as the workspace name and This computer selected](/screenshots/workspace-create.webp)
 
 *The workspace name appears on connected devices. The host choice determines which computer needs to stay awake.*
+
+Each workspace has its own data and provider settings. When **Use this computer’s agent profiles** is on, agents can use the computer’s existing CLI accounts, preferences and history. Anyone allowed to run agents on this host may use those accounts. Choose separate profiles for work that needs its own sign-ins. For different owners, use separate operating system accounts or machines.
 
 If you need access while your laptop sleeps, consider a separate server.
 
@@ -58,6 +60,7 @@ In **Settings → Workspaces**, select a workspace. Under **Advanced**, compare 
 | --- | --- |
 | **Name** and **Workspace icon** | As a connected administrator, enter a shared name and emoji or initials, then **Save**. Clear the icon for the automatic mark. |
 | **Host this workspace on this computer** | Start or stop this local host. Stopping can interrupt work and disconnects every device. |
+| **Use this computer’s agent profiles** | Stop hosting to change which CLI profiles this workspace uses. Confirm the change and start hosting again. Switching keeps the previous profile files in place. |
 | **Start automatically when I sign in** | Enable while the local host is running to start it at sign-in. Leaving it off skips sign-in startup. Opening Echo manually can still resume hosts you left running. Worker startup is separate. |
 | **Environments** | Manage direct machine connections and execution grants. |
 | **Sharing & access** | Review or revoke access from devices. |

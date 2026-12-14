@@ -5,6 +5,12 @@ description: Connect an agent, choose where each model runs and understand which
 
 A provider is the software and account a machine uses to run an agent. For orchestration, sign in to **Claude Code** or **Codex** on the workspace host. A worker can use a different supported provider on the machine with its Project.
 
+New local desktop workspaces use the same CLI profiles as your computer by default. If Codex and Claude Code already work in your terminal, Echo can discover those sign-ins. Provider instances, custom paths and credentials saved only in T3 Code settings stay in T3 Code.
+
+Existing workspaces keep their previous profiles when you upgrade. To change the account source, open **Settings → Workspaces**, select the local workspace and stop hosting it. Change **Use this computer’s agent profiles**, then start hosting again. Stopping a workspace also turns off automatic startup at sign-in. Turn it back on after restarting if needed. Original hosts that predate multiple desktop workspaces already use the computer’s profiles and have no switch.
+
+Signing out of a shared CLI profile can affect other apps and workspaces that use it.
+
 ## Connect an account
 
 1. On first launch choose **Provider settings** or open **Settings → Providers**. Select the execution environment. Check the machine name before entering credentials.

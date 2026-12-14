@@ -75,3 +75,21 @@ diff --git a/packages/shared/src/providerAuthReturnUrl.ts b/packages/shared/src/
      const web =
        ["http:", "https:"].includes(url.protocol) &&
        (isLoopbackHost(url.hostname) || url.origin === "https://app.t3.codes");
+diff --git a/apps/server/src/resourceTelemetry/DesktopTelemetryReceiver.ts b/apps/server/src/resourceTelemetry/DesktopTelemetryReceiver.ts
+--- a/apps/server/src/resourceTelemetry/DesktopTelemetryReceiver.ts
++++ b/apps/server/src/resourceTelemetry/DesktopTelemetryReceiver.ts
+@@ -36,4 +36,5 @@
+ import { eventVersion as messageVersion } from "./NativeTelemetryClient.ts";
+ import * as ServerConfig from "../config.ts";
+ import * as ServerSettings from "../serverSettings.ts";
++import { workspaceShellPatch } from "../echo/integration/workspaceShell.ts";
+ import { subscribeBeforeSnapshotWithoutMutex } from "../utils/subscribeBeforeSnapshot.ts";
+@@ -245,7 +246,7 @@
+         return false;
+       });
+     }
+-    applyShellEnvironment(environment, message.environment, platform);
++    applyShellEnvironment(environment, workspaceShellPatch(environment, message.environment), platform);
+     if (message.environment.NODE_EXTRA_CA_CERTS !== undefined) {
+       yield* Effect.gen(function* () {
+         const certificates = baseCertificates;

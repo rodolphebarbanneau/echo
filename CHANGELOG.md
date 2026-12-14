@@ -4,6 +4,15 @@ All notable changes to Echo are documented in this file.
 
 ## Unreleased
 
+## [0.1.0-alpha.11] - 2026-12-14
+
+### Local agent sign-in
+
+- New local workspaces discover existing Codex and Claude Code sign-ins on this computer by default. Turn off **Use this computer’s agent profiles** during creation to sign in separately.
+- Echo now creates private profile folders before checking providers. This fixes the missing `CODEX_HOME` error on first launch.
+- Existing workspaces keep their current profiles and data. To switch, stop hosting in **Settings → Workspaces**, change the profile setting and start hosting again. Re-enable automatic startup at sign-in if you previously used it.
+- Anyone who can run agents in a workspace with shared profiles can use those accounts. [Review how agent profiles work](docs/providers.mdx) before sharing access.
+
 ## [0.1.0-alpha.10] - 2026-12-14
 
 ### Inspect a Space

@@ -11,6 +11,7 @@ import * as Path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { parseArgs } from "node:util";
 import { loadPlaywright } from "../../scripts/shared/browser.ts";
+import { offlineEnvironment } from "../../scripts/offline/environment.ts";
 import type {
   Browser,
   Page,
@@ -29,8 +30,6 @@ const artifacts = Path.resolve(values["artifacts-dir"] ?? ".build/desktop-ui-smo
 const timeout = 45_000;
 const home = Fs.mkdtempSync(Path.join(Os.tmpdir(), "echo-ui-check-"));
 const profile = Path.join(home, "profile");
-const appData = Path.join(home, "config");
-const data = Path.join(home, "echo");
 const name = "Desktop smoke";
 let browser: Browser | undefined;
 let page: Page | undefined;
@@ -38,54 +37,20 @@ let child: ChildProcess | undefined;
 let step = "launch";
 
 function isolatedEnvironment() {
-  const env: NodeJS.ProcessEnv = {};
+  const env = offlineEnvironment(home);
   for (const key of [
-    "PATH",
-    "SystemRoot",
-    "SystemDrive",
-    "COMSPEC",
-    "PATHEXT",
-    "WINDIR",
-    "PROGRAMFILES",
-    "PROGRAMFILES(X86)",
-    "ProgramData",
     "DISPLAY",
     "WAYLAND_DISPLAY",
     "XAUTHORITY",
     "XDG_RUNTIME_DIR",
-    "LANG",
-    "TERM",
+    "SystemDrive",
+    "ProgramData",
+    "PROGRAMFILES",
+    "PROGRAMFILES(X86)",
   ]) {
-    if (process.env[key] !== undefined) env[key] = process.env[key];
+    if (process.env[key]) env[key] = process.env[key];
   }
-  if (process.platform === "win32" && env.SystemRoot) {
-    // Keep provider discovery away from the developer's locally installed agent CLIs.
-    const git = execFileSync("where.exe", ["git.exe"], {
-      encoding: "utf8",
-      windowsHide: true,
-    }).split(/\r?\n/u)[0]!;
-    env.PATH = [Path.dirname(git), Path.join(env.SystemRoot, "System32"), env.SystemRoot].join(";");
-  }
-  return {
-    ...env,
-    HOME: home,
-    USERPROFILE: home,
-    TEMP: home,
-    TMP: home,
-    TMPDIR: home,
-    APPDATA: appData,
-    LOCALAPPDATA: Path.join(home, "local"),
-    XDG_CONFIG_HOME: appData,
-    XDG_CACHE_HOME: Path.join(home, "cache"),
-    XDG_DATA_HOME: Path.join(home, "data"),
-    CODEX_HOME: Path.join(home, ".codex"),
-    CLAUDE_CONFIG_DIR: Path.join(home, ".claude"),
-    T3CODE_HOME: data,
-    ECHO_HOME: data,
-    T3CODE_TELEMETRY_ENABLED: "false",
-    T3CODE_DISABLE_AUTO_UPDATE: "true",
-    T3CODE_NO_BROWSER: "1",
-  };
+  return { ...env, T3CODE_HOME: env.ECHO_HOME, T3CODE_DISABLE_AUTO_UPDATE: "true" };
 }
 
 // The upstream release test uses the renderer's ephemeral CDP endpoint. Packaged Electron
@@ -133,7 +98,8 @@ async function shot(label: string) {
 }
 
 try {
-  for (const folder of [profile, appData, data]) Fs.mkdirSync(folder, { recursive: true });
+  const env = isolatedEnvironment();
+  Fs.mkdirSync(profile, { recursive: true, mode: 0o700 });
   child = spawn(
     executable,
     [
@@ -145,7 +111,7 @@ try {
     {
       cwd: home,
       stdio: ["ignore", "ignore", "pipe"],
-      env: isolatedEnvironment(),
+      env,
       windowsHide: true,
     },
   );
@@ -160,7 +126,13 @@ try {
   page.on("pageerror", (error) => errors.push(error.message.slice(0, 240)));
   step = "verify the isolated Echo renderer";
   await page.waitForURL((url) => url.protocol === "echo:" && url.hostname === "app");
-  // The protocol URL is available before the cold-start redirect to the Root Board.
+  step = "create the first local workspace";
+  await page.getByRole("button", { name: "Create a workspace", exact: true }).click();
+  await page
+    .getByRole("switch", { name: "Use this computer’s agent profiles", checked: true })
+    .waitFor();
+  await page.getByRole("button", { name: "Create workspace", exact: true }).click();
+  await page.getByRole("button", { name: "Continue without an agent", exact: true }).click();
   await page.locator("[data-board-scroll]").first().waitFor();
   await go("/settings/spaces");
   step = "verify the empty Spaces overview";

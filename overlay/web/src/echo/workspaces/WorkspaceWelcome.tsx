@@ -101,6 +101,7 @@ export function WorkspaceWelcome({ hash }: { hash: string }) {
   const [error, setError] = useState<string | null>(null);
   const [name, setName] = useState("Personal");
   const [remote, setRemote] = useState(!bridge?.manageEchoHost);
+  const [useSystemProfiles, setUseSystemProfiles] = useState(true);
   // A second invitation may replace the verification screen without remounting.
   // Consent belongs to the reviewed setup, never the next host or a retry.
   const [executionConsent, setExecutionConsent] = useState<Setup | null>(null);
@@ -693,22 +694,45 @@ export function WorkspaceWelcome({ hash }: { hash: string }) {
             </Button>
           </>
         ) : (
-          <Button
-            disabled={busy || !name.trim()}
-            onClick={() =>
-              void run(async () => {
-                const action = {
-                  kind: "create",
-                  name: name.trim(),
-                  id: randomUUID() as EnvironmentId,
-                } as const;
-                saveSetup(action);
-                await bridge?.manageEchoHost?.(action);
-              })
-            }
-          >
-            Create workspace
-          </Button>
+          <>
+            <label className="flex items-center justify-between gap-4 text-sm">
+              <span>
+                <span id="agent-profile-label">Use this computer’s agent profiles</span>
+                <span
+                  id="agent-profile-description"
+                  className="mt-1 block text-xs text-muted-foreground"
+                >
+                  {useSystemProfiles
+                    ? "Anyone who can run agents here can use your existing sign-ins and settings."
+                    : "Agents use separate profiles for this workspace. You may need to sign in again."}
+                </span>
+              </span>
+              <Switch
+                aria-labelledby="agent-profile-label"
+                aria-describedby="agent-profile-description"
+                checked={useSystemProfiles}
+                disabled={busy}
+                onCheckedChange={setUseSystemProfiles}
+              />
+            </label>
+            <Button
+              disabled={busy || !name.trim()}
+              onClick={() =>
+                void run(async () => {
+                  const action = {
+                    kind: "create",
+                    name: name.trim(),
+                    id: randomUUID() as EnvironmentId,
+                    agentProfile: useSystemProfiles ? "system" : "workspace",
+                  } as const;
+                  saveSetup(action);
+                  await bridge?.manageEchoHost?.(action);
+                })
+              }
+            >
+              Create workspace
+            </Button>
+          </>
         )}
         {cancel}
       </>

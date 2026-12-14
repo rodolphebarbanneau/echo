@@ -55,7 +55,15 @@ function launchConfig(stateDir: string, host: Host, backendEntryPath: string) {
     buildHostConfig(
       host,
       { stateDir, backendEntryPath, isPackaged: false, compileCachePath: "" },
-      { ...process.env, PATH: path },
+      {
+        PATH: path,
+        SystemRoot: process.env.SystemRoot,
+        WINDIR: process.env.WINDIR,
+        ComSpec: process.env.ComSpec,
+        PATHEXT: process.env.PATHEXT,
+        HOME: stateDir,
+        USERPROFILE: stateDir,
+      },
     ).pipe(Effect.provide(Layer.merge(Net.layer, NodeCrypto.layer))),
   );
 }
@@ -79,6 +87,56 @@ it("rotates independent per-host credentials and never reuses a primary home", a
     ).toBe(true);
     expect(one.bootstrap.host).toEqual("127.0.0.1");
     expect(one.args).toEqual(["fixture", "--bootstrap-fd", "3"]);
+  } finally {
+    NodeFS.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+it("prepares private CLI homes before the first probe and leaves native discovery alone", async () => {
+  const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "echo-host-profiles-"));
+  try {
+    initializeRegistry(dir);
+    const local = createHost(dir, { kind: "create", name: "Personal", agentProfile: "system" });
+    const privateHost = createHost(dir, {
+      kind: "create",
+      name: "Separate",
+      agentProfile: "workspace",
+    });
+    const native = await launchConfig(dir, local, "fixture");
+    expect(native.env.HOME).toBe(dir);
+    expect(native.env.USERPROFILE).toBe(dir);
+    expect(native.env.CODEX_HOME).toBeUndefined();
+    expect(native.env.CLAUDE_CONFIG_DIR).toBeUndefined();
+    expect(native.extendEnv).toBe(false);
+    expect(native.env.T3CODE_DESKTOP_SHELL_DISCOVERY_PENDING).toBe("1");
+    const first = await launchConfig(dir, privateHost, "fixture");
+    expect(first.env.T3CODE_HOME).not.toBe(native.env.T3CODE_HOME);
+    expect(first.env.ECHO_HOME).not.toBe(native.env.ECHO_HOME);
+    const home = NodePath.join(hostPaths(dir, privateHost).home, "profile");
+    expect(first.env.CODEX_HOME).toBe(NodePath.join(home, ".codex"));
+    expect(first.env.CLAUDE_CONFIG_DIR).toBe(NodePath.join(home, ".claude"));
+    for (const key of ["CODEX_HOME", "CLAUDE_CONFIG_DIR"]) {
+      const folder = first.env[key]!;
+      const stat = NodeFS.statSync(folder);
+      expect(stat.isDirectory()).toBe(true);
+      if (process.platform !== "win32") expect(stat.mode & 0o077).toBe(0);
+      NodeFS.writeFileSync(NodePath.join(folder, "existing"), "unchanged");
+    }
+    const second = await launchConfig(dir, privateHost, "fixture");
+    for (const key of ["CODEX_HOME", "CLAUDE_CONFIG_DIR"]) {
+      expect(NodeFS.readFileSync(NodePath.join(second.env[key]!, "existing"), "utf8")).toBe(
+        "unchanged",
+      );
+    }
+    await expect(
+      launchConfig(dir, { ...privateHost, agentProfile: "system" }, "fixture"),
+    ).rejects.toThrow(/unavailable/u);
+    for (const folder of [".codex", ".claude"]) {
+      expect(NodeFS.existsSync(NodePath.join(dir, folder))).toBe(false);
+      expect(NodeFS.existsSync(NodePath.join(hostPaths(dir, local).home, "profile", folder))).toBe(
+        false,
+      );
+    }
   } finally {
     NodeFS.rmSync(dir, { recursive: true, force: true });
   }
@@ -303,6 +361,8 @@ it("keeps host labels current across renames/corruption, writes initialized once
     // External file edit updates the stat-checked label cache.
     const registryFile = NodePath.join(dir, "echo-hosts.json");
     const savedRaw = NodeFS.readFileSync(registryFile, "utf8");
+    NodeFS.writeFileSync(registryFile, savedRaw.replace('"workspace"', '"system"'));
+    expect(Option.getOrUndefined((await resolve()).preflightFailure)?.fatal).toBe(true);
     NodeFS.writeFileSync(registryFile, savedRaw.replace('"Bravo"', '"Charlie"'));
     expect(await readLabel()).toBe("Charlie");
 
@@ -377,7 +437,7 @@ it.runIf(process.env.ECHO_DESKTOP_SMOKE_SERVER)(
     try {
       initializeRegistry(dir);
       async function launch(name: string) {
-        const host = createHost(dir, { kind: "create", name });
+        const host = createHost(dir, { kind: "create", name, agentProfile: "workspace" });
         const config = await launchConfig(dir, host, process.env.ECHO_DESKTOP_SMOKE_SERVER!);
         signal.throwIfAborted();
         const child = NodeChildProcess.spawn(config.executablePath, config.args, {

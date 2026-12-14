@@ -86,6 +86,7 @@ async function openWindow(): Promise<Page> {
 const hosts = (page: Page) => page.evaluate(() => window.desktopBridge!.getEchoHosts!().hosts);
 const button = (page: Page, name: string) => page.getByRole("button", { name, exact: true });
 const menu = (page: Page) => page.locator("[data-echo-corner-menu]:visible").first();
+const profileLabel = "Use this computer’s agent profiles";
 type Route = "/echo" | "/echo/orbit";
 
 async function expectRoute(page: Page, path: Route) {
@@ -169,15 +170,29 @@ async function restoreWorkspace(
   await checkDraft(page, path, draft);
 }
 
-async function create(page: Page, name: string) {
+async function create(page: Page, name: string, agentProfile: "system" | "workspace" = "system") {
   await page.getByLabel("Workspace name").fill(name);
+  const profiles = page.getByRole("switch", { name: profileLabel });
+  assert(await profiles.isChecked());
+  if (agentProfile === "workspace") {
+    await profiles.uncheck();
+    await page.getByRole("button", { name: /^Another machine/u }).click();
+    assert.equal(await profiles.count(), 0);
+    await page.getByRole("button", { name: /^This computer/u }).click();
+    assert(!(await profiles.isChecked()));
+  }
   await button(page, "Create workspace").click();
   await button(page, "Continue without an agent").click();
   const host = (await hosts(page)).find((item) => item.name === name);
   assert(host && !host.primary && host.running && host.id === host.environmentId);
+  assert.equal(host.agentProfile, agentProfile);
   await expectSelected(page, host.id);
   await expectRoute(page, "/echo");
   return host;
+}
+
+async function goToWorkspaceSettings(page: Page, name: string) {
+  await page.locator("section#workspaces").getByRole("button", { name }).click();
 }
 
 async function exerciseWorkspaces() {
@@ -205,7 +220,7 @@ async function exerciseWorkspaces() {
   await checkDraft(page, "/echo", firstDraft, true);
   await menu(page).click();
   await page.getByRole("menuitem", { name: "Create workspace" }).click();
-  const second = await create(page, "Desktop test two");
+  const second = await create(page, "Desktop test two", "workspace");
   assert.notEqual(first.id, second.id);
   await checkDraft(page, "/echo", secondDraft, true);
 
@@ -299,7 +314,22 @@ async function exerciseWorkspaces() {
     });
   await manage({ kind: "start" });
   await expectDistinctServers();
-  await manage({ kind: "stop", confirmed: true });
+  await menu(page).click();
+  await page.getByRole("menuitem", { name: "Manage workspaces" }).click();
+  await goToWorkspaceSettings(page, second.name);
+  const profiles = (checked: boolean, disabled = false) =>
+    page.getByRole("switch", { name: profileLabel, checked, disabled });
+  const dialog = page.getByRole("alertdialog");
+  await profiles(false, true).waitFor();
+  await page.getByRole("switch", { name: "Host this workspace on this computer" }).click();
+  await dialog.getByRole("button", { name: "Confirm" }).click();
+  await profiles(false).click();
+  await dialog.getByRole("button", { name: "Cancel" }).click();
+  await profiles(false).click();
+  await dialog.getByRole("button", { name: "Confirm" }).click();
+  await profiles(true).waitFor();
+  const changed = (await hosts(page)).find((host) => host.id === second.id);
+  assert(changed && !changed.running && changed.agentProfile === "system");
   await manage({ kind: "backup" });
   await manage({ kind: "restore", confirmed: true });
   await manage({ kind: "delete", confirmed: true, name: second.name });
@@ -311,6 +341,26 @@ async function exerciseWorkspaces() {
       window.desktopBridge!.getLocalEnvironmentBootstraps().map((h) => h.id),
     ),
     ["echo:" + first.id],
+  );
+  // The only running workspace is the selected one. Settings must remain usable
+  // with no live backend, including for someone upgrading their Personal workspace.
+  await page.goBack();
+  await goToWorkspaceSettings(page, first.name);
+  const hosting = page.getByRole("switch", { name: "Host this workspace on this computer" });
+  await profiles(true, true).waitFor();
+  await hosting.click();
+  await dialog.getByRole("button", { name: "Confirm" }).click();
+  await profiles(true).click();
+  await dialog.getByRole("button", { name: "Confirm" }).click();
+  await profiles(false).waitFor();
+  await hosting.click();
+  await profiles(false, true).waitFor();
+  await page.waitForFunction(
+    (id) =>
+      window
+        .desktopBridge!.getLocalEnvironmentBootstraps()
+        .some((host) => host.id === "echo:" + id && host.httpBaseUrl && host.bootstrapToken),
+    first.id,
   );
   assert.deepEqual(errors, []);
   console.log(

@@ -5,6 +5,7 @@ import {
   V1_SELECTION_KEY,
   emptyProfile,
   parseProfile,
+  parseSetup,
   readProfile,
   recoverProfile,
   resumableSetup,
@@ -119,11 +120,29 @@ describe("workspace profile", () => {
 
   it("round trips restart intents using stable IDs and no credentials", () => {
     const storage = device();
-    for (const kind of ["create", "verify", "enroll", "agents"] as const) {
-      const setup =
-        kind === "create" ? { kind, id: local, name: "Personal" } : { kind, id: remote };
+    for (const kind of ["verify", "enroll", "agents"] as const) {
+      const setup = { kind, id: remote };
       writeProfile(storage, { ...emptyProfile, setup });
       expect(readProfile(storage).setup).toEqual(setup);
+    }
+  });
+
+  it("resumes the chosen agent profiles and keeps older pending creations separate", () => {
+    const storage = device();
+    const create = { kind: "create", id: local, name: "Personal" } as const;
+    for (const agentProfile of ["system", "workspace"] as const) {
+      const setup = { ...create, agentProfile };
+      writeProfile(storage, { ...emptyProfile, setup });
+      expect(resumableSetup(readProfile(storage).setup, remote)).toEqual(setup);
+      expect(resumableSetup(parseSetup(JSON.stringify(setup)), null)).toEqual(setup);
+    }
+    const legacy = { ...create, agentProfile: "workspace" };
+    expect(parseSetup(JSON.stringify(create))).toEqual(legacy);
+    expect(parseProfile(JSON.stringify({ ...emptyProfile, setup: create })).setup).toEqual(legacy);
+    for (const agentProfile of [null, true, "unknown"]) {
+      expect(() => parseSetup(JSON.stringify({ ...create, agentProfile }))).toThrow(
+        "Cannot resume workspace setup.",
+      );
     }
   });
 

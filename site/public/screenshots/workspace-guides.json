@@ -1,6 +1,6 @@
 {
   "command": "npm run test:desktop-workspaces -- --capture-guides",
-  "version": "0.1.0-alpha.9",
+  "version": "0.1.0-alpha.10",
   "browser": "156.0.8078.4",
   "format": {
     "type": "webp",
@@ -21,8 +21,8 @@
       "file": "workspace-create.webp",
       "width": 512,
       "height": 760,
-      "bytes": 19844,
-      "sha256": "baa8e2778143ac8643bc947af6d347d0d48e23a86922a4b8f2f00d5ff6bb3d0b"
+      "bytes": 25566,
+      "sha256": "ec611e35566c4972d821fcd4403e6596fcfe66bdee2dc13edd615b803283f82c"
     },
     {
       "name": "workspace-switch",

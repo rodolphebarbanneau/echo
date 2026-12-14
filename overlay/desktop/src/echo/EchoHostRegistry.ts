@@ -6,11 +6,15 @@ import * as NodePath from "node:path";
 import * as Schema from "effect/Schema";
 import { fromLenientJson } from "@t3tools/shared/schemaJson";
 
+const AgentProfile = Schema.Literals(["system", "workspace"]);
+
 export const HostSchema = Schema.Struct({
   id: Schema.String,
   name: Schema.String,
   environmentId: Schema.String,
   primary: Schema.Boolean,
+  // An absent choice is a pre-existing, workspace-local profile. Never switch its account on update.
+  agentProfile: Schema.optionalKey(AgentProfile),
   running: Schema.Boolean,
   autoStart: Schema.Boolean,
   archived: Schema.Boolean,
@@ -33,6 +37,7 @@ export const HostActionSchema = Schema.Struct({
     "stop",
     "rename",
     "autostart",
+    "agentProfile",
     "workerAutostart",
     "backup",
     "restore",
@@ -43,6 +48,7 @@ export const HostActionSchema = Schema.Struct({
   id: Schema.optionalKey(Schema.String),
   name: Schema.optionalKey(Schema.String),
   enabled: Schema.optionalKey(Schema.Boolean),
+  agentProfile: Schema.optionalKey(AgentProfile),
   confirmed: Schema.optionalKey(Schema.Boolean),
 });
 
@@ -244,7 +250,9 @@ export const loginEnabled = (registry: Registry) =>
 
 // Sign-in filters this process's launch set. A normal desktop launch still uses the saved
 // preferences, including after another host was renamed or configured in the login session.
-const deferred = new Map<string, Set<string>>();
+// A deferred launch belongs to the account choice that was active at sign-in.
+type DeferredLaunches = Map<string, Host["agentProfile"]>;
+const deferred = new Map<string, DeferredLaunches>();
 
 function sessionView(dir: string, registry: Registry): Registry {
   const pending = deferred.get(dir);
@@ -260,10 +268,11 @@ function sessionView(dir: string, registry: Registry): Registry {
 
 function launchSelection(dir: string, registry: Registry, atLogin: boolean) {
   if (atLogin) {
-    const pending = new Set(
-      registry.hosts.filter((host) => host.running && !host.autoStart).map((host) => host.id),
-    );
-    if (registry.workerEnabled && !registry.workerAutoStart) pending.add("worker");
+    const pending: DeferredLaunches = new Map();
+    for (const host of registry.hosts) {
+      if (host.running && !host.autoStart) pending.set(host.id, host.agentProfile);
+    }
+    if (registry.workerEnabled && !registry.workerAutoStart) pending.set("worker", undefined);
     if (pending.size) deferred.set(dir, pending);
   }
   return sessionView(dir, registry);
@@ -272,24 +281,25 @@ function launchSelection(dir: string, registry: Registry, atLogin: boolean) {
 export function saveRegistry(dir: string, registry: Registry) {
   assertRegistry(registry);
   const pending = deferred.get(dir);
-  const keep = new Set<string>();
+  const keep: DeferredLaunches = new Map();
   const hosts = registry.hosts.map((host) => {
     const missing = homeState(dir, host) === "missing";
     if (missing && host.running) throw new Error(missingHomeMessage);
     if (
       pending?.has(host.id) &&
+      pending.get(host.id) === host.agentProfile &&
       !host.running &&
       !host.archived &&
       !missing &&
       !(host.primary && registry.workerEnabled)
     ) {
-      keep.add(host.id);
+      keep.set(host.id, host.agentProfile);
       return { ...host, running: true };
     }
     return host;
   });
   if (pending?.has("worker") && !registry.workerEnabled && primaryRole(registry) !== "master") {
-    keep.add("worker");
+    keep.set("worker", undefined);
   }
   const saved = assertRegistry({
     ...registry,
@@ -581,7 +591,13 @@ export function createHost(dir: string, action: HostAction): Host {
   const name = cleanName(action.name);
   const existing = registry.hosts.find((host) => host.environmentId === id);
   if (existing) {
-    if (existing.archived || existing.primary || existing.name !== name) {
+    if (
+      existing.archived ||
+      existing.primary ||
+      existing.name !== name ||
+      (action.agentProfile !== undefined &&
+        action.agentProfile !== (existing.agentProfile ?? "workspace"))
+    ) {
       throw new Error("This workspace identity is already in use.");
     }
     // A retry must never seed a new identity or database under a registered one.
@@ -593,6 +609,7 @@ export function createHost(dir: string, action: HostAction): Host {
     environmentId: id,
     name,
     primary: false,
+    agentProfile: action.agentProfile ?? "workspace",
     running: true,
     autoStart: false,
     archived: false,
@@ -627,6 +644,12 @@ export function updateHost(host: Host, action: HostAction): Host {
       if (typeof action.enabled !== "boolean" || !host.running)
         throw new Error("Start the host first.");
       return { ...host, autoStart: action.enabled };
+    case "agentProfile":
+      if (host.primary) throw new Error("The original host uses this computer’s agent profiles.");
+      if (host.running) throw new Error("Stop the workspace before changing agent profiles.");
+      if (!action.confirmed || !action.agentProfile)
+        throw new Error("Confirm the agent profile change.");
+      return { ...host, agentProfile: action.agentProfile };
     case "rename":
       return { ...host, name: cleanName(action.name) };
     case "unarchive":
