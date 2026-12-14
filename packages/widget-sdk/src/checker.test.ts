@@ -110,7 +110,9 @@ describe("@echo/widget-sdk checker & helpers", () => {
     });
     expect(badNode.ok).toBe(false);
     expect(badNode.sizesChecked).toEqual(["s", "l"]);
-    expect(badNode.errors.some((e) => e.includes('Size "xl"') && e.includes("Invalid widget UI tree"))).toBe(true);
+    expect(
+      badNode.errors.some((e) => e.includes('Size "xl"') && e.includes("Invalid widget UI tree")),
+    ).toBe(true);
 
     const badUrl = checkWidgetFilesStatic({
       "widget.json": SPEC_MANIFEST(),
@@ -264,7 +266,9 @@ describe("@echo/widget-sdk checker & helpers", () => {
       `,
     });
     expect(protoEscape.ok).toBe(false);
-    expect(protoEscape.errors.some((e) => /Code generation from strings disallowed/i.test(e))).toBe(true);
+    expect(protoEscape.errors.some((e) => /Code generation from strings disallowed/i.test(e))).toBe(
+      true,
+    );
 
     const thenableEscape = await checkWidgetFiles({
       "widget.json": SPEC_MANIFEST({ sizes: ["s"], defaultSize: "s" }),
@@ -286,9 +290,9 @@ describe("@echo/widget-sdk checker & helpers", () => {
       `,
     });
     expect(thenableEscape.ok).toBe(false);
-    expect(thenableEscape.errors.some((e) => /Code generation from strings disallowed/i.test(e))).toBe(
-      true,
-    );
+    expect(
+      thenableEscape.errors.some((e) => /Code generation from strings disallowed/i.test(e)),
+    ).toBe(true);
 
     const hangingRead = await checkWidgetFiles(
       {

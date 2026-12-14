@@ -1,16 +1,15 @@
 import { boardDestination } from "../routes/echoRoutes";
 import { BoardTarget, boardTargetLabel, type BoardOption } from "./BoardTarget";
-import { selectBoardsForScope } from "@echo/client-runtime/state/boards";
-import { selectActiveSpaces } from "@echo/client-runtime/state/spaces";
+import { selectBoardsForScope } from "@echo/client/state/boards";
+import { selectActiveSpaces } from "@echo/client/state/spaces";
 import {
   selectWidgetApproval,
   selectWidgetDisplaySnapshot,
   selectWidgetSnapshot,
-} from "@echo/client-runtime/state/widgets";
+} from "@echo/client/state/widgets";
 import {
   ECHO_RPC_METHODS,
   capabilitiesRequireApproval,
-  widgetDisplayTitle,
   type Board,
   type BuiltinWidgetSlug,
   type Space,
@@ -19,7 +18,6 @@ import {
   type ThreadId,
   type WidgetCheckResult,
   type WidgetHistoryEntry,
-  type WidgetRecord,
   type WidgetSize,
   type WidgetSlug,
 } from "@echo/contracts";
@@ -55,18 +53,31 @@ import {
   Trash2Icon,
   Undo2Icon,
 } from "lucide-react";
-import { useEffect, useEffectEvent, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
+import {
+  useEffect,
+  useEffectEvent,
+  useRef,
+  useState,
+  type KeyboardEvent,
+  type ReactNode,
+} from "react";
 import { useEcho } from "../EchoProvider";
 import { useStudioChrome } from "../settings/StudioChrome";
 import { BoardWidthSelect } from "../boards/BoardWidthSelect";
 import { placementWidth } from "../boards/boardLayout";
-import { WIDGET_SIZE_ORDER, WIDGET_SIZE_SHORT, indexBoardPlacements } from "../boards/BoardView.logic";
+import {
+  WIDGET_SIZE_ORDER,
+  WIDGET_SIZE_SHORT,
+  indexBoardPlacements,
+} from "../boards/BoardView.logic";
 import {
   BUILTIN_WIDGET_META,
-  BUILTIN_WIDGET_TITLES,
-  BuiltinWidgetContent,
-  BuiltinWidgetIcon,
-} from "../boards/BuiltinWidgets";
+  getActionableStatusBadge,
+  getWidgetTitle,
+  supportsWidgetScope,
+} from "../boards/widgetCatalog";
+import { BuiltinWidgetContent } from "../boards/BuiltinWidgetContent";
+import { BuiltinWidgetIcon } from "../boards/BuiltinWidgetIcon";
 import { formatShortDate, relativeTime } from "../components/EchoBrand";
 import { WorkspaceLoadingIndicator } from "../components/WorkspaceLoadingIndicator";
 import { acquireLockedComposerFocus } from "../components/lockedComposerFocus";
@@ -168,22 +179,6 @@ function splitPreviewWidthClass(size: WidgetSize): string {
   }
 }
 
-function getActionableStatusBadge(
-  status: WidgetRecord["status"],
-): { readonly label: string; readonly variant: "warning" | "error" | "secondary" } | null {
-  switch (status) {
-    case "needs_approval":
-      return { label: "Needs approval", variant: "warning" };
-    case "invalid":
-      return { label: "Error", variant: "error" };
-    case "disabled":
-      return { label: "Disabled", variant: "secondary" };
-    case "building":
-    case "ok":
-      return null;
-  }
-}
-
 function triggerFileDownload(blob: Blob, fileName: string): void {
   const url = URL.createObjectURL(blob);
   const a = document.createElement("a");
@@ -203,7 +198,7 @@ export function WidgetView({ slug }: { readonly slug: WidgetSlug }) {
 }
 
 function WidgetViewInner({ slug }: { readonly slug: WidgetSlug }) {
-  const { state, status, error, rpc, mutate, retryConnection, activeMasterEnvironmentId } = useEcho();
+  const { state, status, error, rpc, mutate, retryConnection, activeHostEnvironmentId } = useEcho();
   const navigate = useNavigate();
   const settingsChrome = useStudioChrome();
 
@@ -262,26 +257,30 @@ function WidgetViewInner({ slug }: { readonly slug: WidgetSlug }) {
   const isCustom = widget?.kind === "custom";
   const isBuilding = isCustom && widget.status === "building";
   const widgetCommitSha = isCustom ? widget.gitCommitSha : undefined;
-  const sourceError = sourceFailure && sourceFailure.commit === widgetCommitSha
-    ? sourceFailure.message
-    : null;
+  const sourceError =
+    sourceFailure && sourceFailure.commit === widgetCommitSha ? sourceFailure.message : null;
   const waitingForInitialBuildCommit = isBuilding && widgetCommitSha === null;
   const filesLoading = isCustom && !waitingForInitialBuildCommit && loadedCommit === undefined;
   const activeSpaces = selectActiveSpaces(state);
 
   const hasUnsavedChanges = Object.keys(files).some((name) => files[name] !== savedFiles[name]);
 
-  const canSave = hasUnsavedChanges && !busy && loadedCommit !== undefined &&
-    loadedCommit === widgetCommitSha && conflicts.length === 0 && !sourceError;
+  const canSave =
+    hasUnsavedChanges &&
+    !busy &&
+    loadedCommit !== undefined &&
+    loadedCommit === widgetCommitSha &&
+    conflicts.length === 0 &&
+    !sourceError;
 
   // Resolve the dedicated builder thread on Echo Master for custom widgets.
-  const masterEnvId = activeMasterEnvironmentId ?? ensuredBuilderThread?.environmentId ?? null;
+  const hostEnvironmentId = activeHostEnvironmentId ?? ensuredBuilderThread?.environmentId ?? null;
   const syncedBuilderThreadId: ThreadId | null = isCustom ? (widget.builderThreadId ?? null) : null;
   const builderThreadId: ThreadId | null =
     syncedBuilderThreadId ?? ensuredBuilderThread?.threadId ?? null;
   const builderThreadRef =
-    masterEnvId !== null && builderThreadId !== null
-      ? scopeThreadRef(masterEnvId, builderThreadId)
+    hostEnvironmentId !== null && builderThreadId !== null
+      ? scopeThreadRef(hostEnvironmentId, builderThreadId)
       : null;
   const builderThreadShell = useQuietThreadShell(builderThreadRef);
 
@@ -310,15 +309,7 @@ function WidgetViewInner({ slug }: { readonly slug: WidgetSlug }) {
       .finally(() => {
         ensuringBuilderRef.current = false;
       });
-  }, [
-    isCustom,
-    builderOpen,
-    status,
-    builderThreadId,
-    builderEnsureError,
-    mutate,
-    slug,
-  ]);
+  }, [isCustom, builderOpen, status, builderThreadId, builderEnsureError, mutate, slug]);
 
   // Scope portal-rendered Model Picker permission hiding strictly to interactions inside the
   // Widget Builder pane via ref-counted focus tracking so sibling panes never race.
@@ -331,11 +322,7 @@ function WidgetViewInner({ slug }: { readonly slug: WidgetSlug }) {
     const handleGlobalInteraction = (event: Event) => {
       const target = event.target;
       const element =
-        target instanceof Element
-          ? target
-          : target instanceof Node
-            ? target.parentElement
-            : null;
+        target instanceof Element ? target : target instanceof Node ? target.parentElement : null;
       if (element && builderPaneRef.current?.contains(element)) {
         if (!releaseLockedFocusRef.current) {
           releaseLockedFocusRef.current = acquireLockedComposerFocus();
@@ -358,53 +345,63 @@ function WidgetViewInner({ slug }: { readonly slug: WidgetSlug }) {
     };
   }, [isCustom, builderOpen]);
 
-  const receiveSource = useEffectEvent((
-    incoming: Record<string, string>,
-    incomingHistory: ReadonlyArray<WidgetHistoryEntry>,
-    commit: string | null,
-  ) => {
-    const merged = mergeWidgetFiles(savedFiles, files, incoming, conflicts);
-    setSavedFiles(incoming);
-    setFiles(merged.files);
-    setConflicts(merged.conflicts);
-    setActiveFile(selectWidgetSourceFile(merged.files, activeFile));
-    setHistory(incomingHistory);
-    setLoadedCommit(commit);
-    setSourceFailure(null);
-  });
+  const receiveSource = useEffectEvent(
+    (
+      incoming: Record<string, string>,
+      incomingHistory: ReadonlyArray<WidgetHistoryEntry>,
+      commit: string | null,
+    ) => {
+      const merged = mergeWidgetFiles(savedFiles, files, incoming, conflicts);
+      setSavedFiles(incoming);
+      setFiles(merged.files);
+      setConflicts(merged.conflicts);
+      setActiveFile(selectWidgetSourceFile(merged.files, activeFile));
+      setHistory(incomingHistory);
+      setLoadedCommit(commit);
+      setSourceFailure(null);
+    },
+  );
 
   useEffect(() => {
     if (!isCustom || widgetCommitSha === undefined || waitingForInitialBuildCommit) return;
-    if (sourceError !== null || loadedCommit === widgetCommitSha || status !== "connected" || busy) return;
+    if (sourceError !== null || loadedCommit === widgetCommitSha || status !== "connected" || busy)
+      return;
     let active = true;
     void Promise.all([
       rpc<Record<string, string>>(ECHO_RPC_METHODS.widgetsReadFiles, { slug }),
       rpc<ReadonlyArray<WidgetHistoryEntry>>(ECHO_RPC_METHODS.widgetsListHistory, { slug }),
-    ]).then(([incoming, incomingHistory]) => {
-      if (active) receiveSource(incoming, incomingHistory, widgetCommitSha);
-    }).catch((err: unknown) => {
-      if (active) {
-        setSourceFailure({
-          commit: widgetCommitSha,
-          message: (err instanceof Error ? err.message : String(err)) || "Source unavailable",
-        });
-      }
-    });
+    ])
+      .then(([incoming, incomingHistory]) => {
+        if (active) receiveSource(incoming, incomingHistory, widgetCommitSha);
+      })
+      .catch((err: unknown) => {
+        if (active) {
+          setSourceFailure({
+            commit: widgetCommitSha,
+            message: (err instanceof Error ? err.message : String(err)) || "Source unavailable",
+          });
+        }
+      });
     return () => {
       active = false;
     };
-  }, [busy, isCustom, loadedCommit, rpc, slug, sourceError, status, waitingForInitialBuildCommit, widgetCommitSha]);
+  }, [
+    busy,
+    isCustom,
+    loadedCommit,
+    rpc,
+    slug,
+    sourceError,
+    status,
+    waitingForInitialBuildCommit,
+    widgetCommitSha,
+  ]);
 
   if (!widget && state.status === "connecting") {
     return (
       <div className="flex min-h-0 flex-1 flex-col overflow-hidden bg-background text-foreground">
         {renderModalTopBar()}
-        <ScrollArea
-          scrollFade
-          focusRing={false}
-          viewportTabIndex={-1}
-          className="min-h-0 flex-1"
-        >
+        <ScrollArea scrollFade focusRing={false} viewportTabIndex={-1} className="min-h-0 flex-1">
           <WorkspacePageContainer width="readable">
             <Skeleton className="h-8 w-56 rounded-lg" />
             <Skeleton className="h-64 w-full rounded-xl" />
@@ -443,11 +440,7 @@ function WidgetViewInner({ slug }: { readonly slug: WidgetSlug }) {
 
   const builtinSlug = !isCustom ? (widget.slug as BuiltinWidgetSlug) : null;
   const builtinMeta = builtinSlug ? BUILTIN_WIDGET_META[builtinSlug] : null;
-  const title = isCustom
-    ? widgetDisplayTitle(widget)
-    : builtinSlug
-      ? (BUILTIN_WIDGET_TITLES[builtinSlug] ?? widget.slug)
-      : widget.slug;
+  const title = getWidgetTitle(widget);
 
   const description = widget.appearance?.description ?? widget.manifest?.description;
   const defaultPreviewSize: WidgetSize = isCustom
@@ -457,15 +450,15 @@ function WidgetViewInner({ slug }: { readonly slug: WidgetSlug }) {
 
   // Build list of compatible boards for placements
   const compatibleBoards: BoardOption[] = [];
-  if (!builtinMeta || builtinMeta.scopes === "both" || builtinMeta.scopes === "root") {
+  if (supportsWidgetScope(widget, "root")) {
     for (const board of selectBoardsForScope(state, null)) {
       compatibleBoards.push({ board, space: null });
     }
   }
-  if (!builtinMeta || builtinMeta.scopes === "both" || builtinMeta.scopes === "space") {
-    for (const proj of activeSpaces) {
-      for (const board of selectBoardsForScope(state, proj.id)) {
-        compatibleBoards.push({ board, space: proj });
+  if (supportsWidgetScope(widget, "space")) {
+    for (const space of activeSpaces) {
+      for (const board of selectBoardsForScope(state, space.id)) {
+        compatibleBoards.push({ board, space });
       }
     }
   }
@@ -477,9 +470,7 @@ function WidgetViewInner({ slug }: { readonly slug: WidgetSlug }) {
   const placements = [...placementByBoardId.values()].flatMap((bw) => {
     const board = state.boards.get(bw.boardId);
     if (!board) return [];
-    const space = board.spaceId
-      ? (state.spaces.get(board.spaceId) ?? null)
-      : null;
+    const space = board.spaceId ? (state.spaces.get(board.spaceId) ?? null) : null;
     return [{ bw, board, space }];
   });
   const visiblePlacementCount = placements.filter((p) => !p.bw.hidden).length;
@@ -553,8 +544,8 @@ function WidgetViewInner({ slug }: { readonly slug: WidgetSlug }) {
     const needsSpaceScope = Boolean(builtinMeta && builtinMeta.scopes === "space");
     const supportsSpaceScope = Boolean(
       builtinMeta &&
-        (builtinMeta.scopes === "space" ||
-          (builtinMeta.scopes === "both" && activeSpaces.length > 0)),
+      (builtinMeta.scopes === "space" ||
+        (builtinMeta.scopes === "both" && activeSpaces.length > 0)),
     );
     const resolvedPreviewSpaceId: SpaceId | null =
       previewSpaceId === "root"
@@ -568,12 +559,7 @@ function WidgetViewInner({ slug }: { readonly slug: WidgetSlug }) {
     return (
       <div className="flex min-h-0 flex-1 flex-col overflow-hidden bg-background text-foreground">
         {renderModalTopBar()}
-        <ScrollArea
-          scrollFade
-          focusRing={false}
-          viewportTabIndex={-1}
-          className="min-h-0 flex-1"
-        >
+        <ScrollArea scrollFade focusRing={false} viewportTabIndex={-1} className="min-h-0 flex-1">
           <WorkspacePageContainer width="readable" className="gap-6 pb-16">
             <header className="space-y-1.5 px-3 sm:px-4">
               <div className="flex items-center gap-2.5">
@@ -622,25 +608,18 @@ function WidgetViewInner({ slug }: { readonly slug: WidgetSlug }) {
                       }
                     }}
                   >
-                    <SelectTrigger
-                      size="compact"
-                      className="w-44"
-                      aria-label="Preview space scope"
-                    >
+                    <SelectTrigger size="compact" className="w-44" aria-label="Preview space scope">
                       <SelectValue>
                         {resolvedPreviewSpaceId
-                          ? (state.spaces.get(resolvedPreviewSpaceId)?.name ??
-                            "Select space")
+                          ? (state.spaces.get(resolvedPreviewSpaceId)?.name ?? "Select space")
                           : "All Spaces"}
                       </SelectValue>
                     </SelectTrigger>
                     <SelectPopup>
-                      {!needsSpaceScope ? (
-                        <SelectItem value="root">All Spaces</SelectItem>
-                      ) : null}
-                      {activeSpaces.map((proj) => (
-                        <SelectItem key={proj.id} value={proj.id}>
-                          {proj.name}
+                      {!needsSpaceScope ? <SelectItem value="root">All Spaces</SelectItem> : null}
+                      {activeSpaces.map((space) => (
+                        <SelectItem key={space.id} value={space.id}>
+                          {space.name}
                         </SelectItem>
                       ))}
                     </SelectPopup>
@@ -715,9 +694,7 @@ function WidgetViewInner({ slug }: { readonly slug: WidgetSlug }) {
                               size="xs"
                               variant="ghost-muted"
                               disabled={rowBusy}
-                              onClick={() =>
-                                void handleToggleBoardPlacement(board, space, "hide")
-                              }
+                              onClick={() => void handleToggleBoardPlacement(board, space, "hide")}
                             >
                               <EyeOffIcon className="size-3" />
                               <span>Hide</span>
@@ -800,12 +777,15 @@ function WidgetViewInner({ slug }: { readonly slug: WidgetSlug }) {
     if (!canSave) return;
     setBusy(true);
     try {
-      const updated = await mutate<{ readonly status?: string }>(ECHO_RPC_METHODS.widgetsSaveFiles, {
-        slug,
-        baseCommitSha: loadedCommit,
-        files,
-        commitMessage: commitMessage.trim() || `Update ${slug}`,
-      });
+      const updated = await mutate<{ readonly status?: string }>(
+        ECHO_RPC_METHODS.widgetsSaveFiles,
+        {
+          slug,
+          baseCommitSha: loadedCommit,
+          files,
+          commitMessage: commitMessage.trim() || `Update ${slug}`,
+        },
+      );
       setSavedFiles({ ...files });
       setCommitMessage("");
       // The new commit triggers a source and history refresh through the live feed.
@@ -1222,12 +1202,7 @@ function WidgetViewInner({ slug }: { readonly slug: WidgetSlug }) {
               ) : null}
             </header>
           ) : null}
-          <ScrollArea
-            scrollFade
-            focusRing={false}
-            viewportTabIndex={-1}
-            className="min-h-0 flex-1"
-          >
+          <ScrollArea scrollFade focusRing={false} viewportTabIndex={-1} className="min-h-0 flex-1">
             <WorkspacePageContainer width="readable" className="gap-5 pt-6 pb-16">
               {/* Studio page title + actions + segmented tab strip */}
               <header className="space-y-3.5 px-3 sm:px-4">
@@ -1252,162 +1227,162 @@ function WidgetViewInner({ slug }: { readonly slug: WidgetSlug }) {
                     </div>
 
                     <div className="flex shrink-0 flex-wrap items-center gap-1.5">
-                    <Button
-                      variant="outline"
-                      size="sm"
-                      disabled={busy || isBuilding}
-                      onClick={() => void handleRefreshForSize(previewSize)}
-                    >
-                      {busy ? <Spinner size="xs" /> : <PlayIcon className="size-3.5" />}
-                      <span>Run</span>
-                    </Button>
-
-                    {isBuilding ? (
-                      <SharedTooltipTrigger
-                        label="Available once the widget build completes"
-                        side="bottom"
-                        render={<span className="inline-flex" />}
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        disabled={busy || isBuilding}
+                        onClick={() => void handleRefreshForSize(previewSize)}
                       >
-                        <Button variant="ghost-muted" size="sm" disabled>
-                          <LayoutGridIcon className="size-3.5" />
-                          <span className="hidden sm:inline">Add to board</span>
-                        </Button>
-                      </SharedTooltipTrigger>
-                    ) : (
-                      <Popover>
-                        <PopoverTrigger render={<Button variant="ghost-muted" size="sm" />}>
-                          <LayoutGridIcon className="size-3.5" />
-                          <span className="hidden sm:inline">Add to board</span>
-                          {visiblePlacementCount > 0 ? (
-                            <Badge variant="secondary" size="sm">
-                              {visiblePlacementCount}
-                            </Badge>
-                          ) : null}
-                        </PopoverTrigger>
-                        <PopoverPopup align="end" width="md" padding="compact">
-                          <div className="space-y-2.5">
-                            <div className="flex items-center justify-between gap-2 px-1">
-                              <PopoverTitle className="text-xs font-medium text-muted-foreground">
-                                Boards
-                              </PopoverTitle>
-                              <span className="text-2xs text-muted-foreground tabular-nums">
-                                {visiblePlacementCount} active
-                              </span>
+                        {busy ? <Spinner size="xs" /> : <PlayIcon className="size-3.5" />}
+                        <span>Run</span>
+                      </Button>
+
+                      {isBuilding ? (
+                        <SharedTooltipTrigger
+                          label="Available once the widget build completes"
+                          side="bottom"
+                          render={<span className="inline-flex" />}
+                        >
+                          <Button variant="ghost-muted" size="sm" disabled>
+                            <LayoutGridIcon className="size-3.5" />
+                            <span className="hidden sm:inline">Add to board</span>
+                          </Button>
+                        </SharedTooltipTrigger>
+                      ) : (
+                        <Popover>
+                          <PopoverTrigger render={<Button variant="ghost-muted" size="sm" />}>
+                            <LayoutGridIcon className="size-3.5" />
+                            <span className="hidden sm:inline">Add to board</span>
+                            {visiblePlacementCount > 0 ? (
+                              <Badge variant="secondary" size="sm">
+                                {visiblePlacementCount}
+                              </Badge>
+                            ) : null}
+                          </PopoverTrigger>
+                          <PopoverPopup align="end" width="md" padding="compact">
+                            <div className="space-y-2.5">
+                              <div className="flex items-center justify-between gap-2 px-1">
+                                <PopoverTitle className="text-xs font-medium text-muted-foreground">
+                                  Boards
+                                </PopoverTitle>
+                                <span className="text-2xs text-muted-foreground tabular-nums">
+                                  {visiblePlacementCount} active
+                                </span>
+                              </div>
+
+                              {compatibleBoards.length === 0 ? (
+                                <p className="px-1 py-2 text-xs text-muted-foreground">
+                                  No boards available yet.
+                                </p>
+                              ) : (
+                                <ul className="max-h-72 divide-y divide-border overflow-y-auto">
+                                  {compatibleBoards.map(({ board, space }) => {
+                                    const existing = placementByBoardId.get(board.id);
+                                    const isVisible = Boolean(existing && !existing.hidden);
+                                    const isHidden = Boolean(existing && existing.hidden);
+                                    const rowBusy = boardBusyId === board.id;
+
+                                    return (
+                                      <li
+                                        key={board.id}
+                                        className="flex flex-col gap-2 px-1 py-2 text-xs"
+                                      >
+                                        <div className="flex items-center justify-between gap-2">
+                                          <div className="min-w-0 font-medium text-foreground">
+                                            <BoardTarget board={board} space={space} />
+                                          </div>
+
+                                          {isVisible ? (
+                                            <Button
+                                              size="xs"
+                                              variant="ghost-muted"
+                                              disabled={rowBusy}
+                                              onClick={() =>
+                                                void handleToggleBoardPlacement(
+                                                  board,
+                                                  space,
+                                                  "remove",
+                                                )
+                                              }
+                                            >
+                                              <Trash2Icon className="size-3" />
+                                              <span>Remove</span>
+                                            </Button>
+                                          ) : (
+                                            <Button
+                                              size="xs"
+                                              variant="outline"
+                                              disabled={rowBusy}
+                                              onClick={() =>
+                                                void handleToggleBoardPlacement(
+                                                  board,
+                                                  space,
+                                                  isHidden ? "restore" : "place",
+                                                )
+                                              }
+                                            >
+                                              <PlusIcon className="size-3" />
+                                              <span>{isHidden ? "Restore" : "Add"}</span>
+                                            </Button>
+                                          )}
+                                        </div>
+
+                                        {isVisible && existing ? (
+                                          <div className="flex items-center justify-between gap-2 pl-5.5">
+                                            <span className="text-2xs text-muted-foreground">
+                                              Width
+                                            </span>
+                                            <BoardWidthSelect
+                                              placement={existing}
+                                              disabled={rowBusy}
+                                              label={`Widget width on ${boardTargetLabel({ board, space })}`}
+                                            />
+                                          </div>
+                                        ) : null}
+                                      </li>
+                                    );
+                                  })}
+                                </ul>
+                              )}
                             </div>
+                          </PopoverPopup>
+                        </Popover>
+                      )}
 
-                            {compatibleBoards.length === 0 ? (
-                              <p className="px-1 py-2 text-xs text-muted-foreground">
-                                No boards available yet.
-                              </p>
-                            ) : (
-                              <ul className="max-h-72 divide-y divide-border overflow-y-auto">
-                                {compatibleBoards.map(({ board, space }) => {
-                                  const existing = placementByBoardId.get(board.id);
-                                  const isVisible = Boolean(existing && !existing.hidden);
-                                  const isHidden = Boolean(existing && existing.hidden);
-                                  const rowBusy = boardBusyId === board.id;
-
-                                  return (
-                                    <li
-                                      key={board.id}
-                                      className="flex flex-col gap-2 px-1 py-2 text-xs"
-                                    >
-                                      <div className="flex items-center justify-between gap-2">
-                                        <div className="min-w-0 font-medium text-foreground">
-                                          <BoardTarget board={board} space={space} />
-                                        </div>
-
-                                        {isVisible ? (
-                                          <Button
-                                            size="xs"
-                                            variant="ghost-muted"
-                                            disabled={rowBusy}
-                                            onClick={() =>
-                                              void handleToggleBoardPlacement(
-                                                board,
-                                                space,
-                                                "remove",
-                                              )
-                                            }
-                                          >
-                                            <Trash2Icon className="size-3" />
-                                            <span>Remove</span>
-                                          </Button>
-                                        ) : (
-                                          <Button
-                                            size="xs"
-                                            variant="outline"
-                                            disabled={rowBusy}
-                                            onClick={() =>
-                                              void handleToggleBoardPlacement(
-                                                board,
-                                                space,
-                                                isHidden ? "restore" : "place",
-                                              )
-                                            }
-                                          >
-                                            <PlusIcon className="size-3" />
-                                            <span>{isHidden ? "Restore" : "Add"}</span>
-                                          </Button>
-                                        )}
-                                      </div>
-
-                                      {isVisible && existing ? (
-                                        <div className="flex items-center justify-between gap-2 pl-5.5">
-                                          <span className="text-2xs text-muted-foreground">
-                                            Width
-                                          </span>
-                                          <BoardWidthSelect
-                                            placement={existing}
-                                            disabled={rowBusy}
-                                            label={`Widget width on ${boardTargetLabel({ board, space })}`}
-                                          />
-                                        </div>
-                                      ) : null}
-                                    </li>
-                                  );
-                                })}
-                              </ul>
-                            )}
-                          </div>
-                        </PopoverPopup>
-                      </Popover>
-                    )}
-
-                    <Menu>
-                      <MenuTrigger
-                        render={
-                          <Button
-                            variant="ghost-muted"
-                            size="icon-sm"
-                            aria-label="More widget actions"
-                            disabled={busy}
-                          />
-                        }
-                      >
-                        <MoreHorizontalIcon className="size-4" />
-                      </MenuTrigger>
-                      <MenuPopup align="end" sideOffset={4}>
-                        <MenuItem disabled={isBuilding} onClick={() => void handleCheck()}>
-                          <CheckCircle2Icon className="size-3.5" />
-                          <span>Run check</span>
-                        </MenuItem>
-                        <MenuItem disabled={isBuilding} onClick={() => void handleExportZip()}>
-                          <FileArchiveIcon className="size-3.5" />
-                          <span>Export .zip</span>
-                        </MenuItem>
-                        <MenuItem disabled={isBuilding} onClick={() => void handleExportJson()}>
-                          <FileJsonIcon className="size-3.5" />
-                          <span>Export .json</span>
-                        </MenuItem>
-                        <MenuSeparator />
-                        <MenuItem variant="destructive" onClick={() => setDeleteDialogOpen(true)}>
-                          <Trash2Icon className="size-3.5" />
-                          <span>Delete widget</span>
-                        </MenuItem>
-                      </MenuPopup>
-                    </Menu>
-                  </div>
+                      <Menu>
+                        <MenuTrigger
+                          render={
+                            <Button
+                              variant="ghost-muted"
+                              size="icon-sm"
+                              aria-label="More widget actions"
+                              disabled={busy}
+                            />
+                          }
+                        >
+                          <MoreHorizontalIcon className="size-4" />
+                        </MenuTrigger>
+                        <MenuPopup align="end" sideOffset={4}>
+                          <MenuItem disabled={isBuilding} onClick={() => void handleCheck()}>
+                            <CheckCircle2Icon className="size-3.5" />
+                            <span>Run check</span>
+                          </MenuItem>
+                          <MenuItem disabled={isBuilding} onClick={() => void handleExportZip()}>
+                            <FileArchiveIcon className="size-3.5" />
+                            <span>Export .zip</span>
+                          </MenuItem>
+                          <MenuItem disabled={isBuilding} onClick={() => void handleExportJson()}>
+                            <FileJsonIcon className="size-3.5" />
+                            <span>Export .json</span>
+                          </MenuItem>
+                          <MenuSeparator />
+                          <MenuItem variant="destructive" onClick={() => setDeleteDialogOpen(true)}>
+                            <Trash2Icon className="size-3.5" />
+                            <span>Delete widget</span>
+                          </MenuItem>
+                        </MenuPopup>
+                      </Menu>
+                    </div>
                   </div>
                   {description ? (
                     <p className="max-w-[62ch] text-sm leading-relaxed wrap-anywhere text-muted-foreground">
@@ -1448,11 +1423,7 @@ function WidgetViewInner({ slug }: { readonly slug: WidgetSlug }) {
                   <AlertTitle>Could not load widget source</AlertTitle>
                   <AlertDescription>
                     <p>{sourceError}</p>
-                    <Button
-                      size="xs"
-                      variant="outline"
-                      onClick={() => setSourceFailure(null)}
-                    >
+                    <Button size="xs" variant="outline" onClick={() => setSourceFailure(null)}>
                       Retry
                     </Button>
                   </AlertDescription>
@@ -1481,7 +1452,9 @@ function WidgetViewInner({ slug }: { readonly slug: WidgetSlug }) {
                   <AlertTitle>Capability approval required</AlertTitle>
                   <AlertDescription className="mt-1.5 space-y-3">
                     <p className="text-xs leading-relaxed">
-                      This widget declares privileged capabilities bound to code digest{" "}
+                      {widget.origin === "imported"
+                        ? "This widget was imported, so it runs only once you approve code digest"
+                        : "This widget declares privileged capabilities bound to code digest"}{" "}
                       <code className="rounded bg-background/50 px-1 py-0.5 font-mono text-2xs">
                         {widget.codeDigest.slice(0, 12)}
                       </code>
@@ -1512,7 +1485,11 @@ function WidgetViewInner({ slug }: { readonly slug: WidgetSlug }) {
                       ) : (
                         <Button size="xs" disabled={busy} onClick={() => void handleApprove(false)}>
                           <ShieldCheckIcon className="size-3.5" />
-                          <span>Approve capabilities</span>
+                          <span>
+                            {reqApproval.bindsCodeDigest
+                              ? "Approve capabilities"
+                              : "Approve imported code"}
+                          </span>
                         </Button>
                       )}
                     </div>
@@ -1712,7 +1689,7 @@ function WidgetViewInner({ slug }: { readonly slug: WidgetSlug }) {
                             <p className="text-xs text-muted-foreground">
                               {activeApproval
                                 ? `Approved ${relativeTime(activeApproval.approvedAt, nowMs)}${activeApproval.codeDigest ? ` for ${activeApproval.codeDigest.slice(0, 8)}` : ""}.`
-                                : reqApproval?.bindsCodeDigest
+                                : reqApproval?.bindsCodeDigest || widget.origin === "imported"
                                   ? "Requires explicit approval before sandbox execution."
                                   : "Read-only local capabilities, no approval gate required."}
                             </p>
@@ -1844,9 +1821,7 @@ function WidgetViewInner({ slug }: { readonly slug: WidgetSlug }) {
                               className="font-mono"
                             >
                               <span>{fileName}</span>
-                              {dirty ? (
-                                <span className="size-1.5 rounded-full bg-warning" />
-                              ) : null}
+                              {dirty ? <span className="size-1.5 rounded-full bg-warning" /> : null}
                             </Toggle>
                           );
                         })}
@@ -1997,7 +1972,7 @@ function WidgetViewInner({ slug }: { readonly slug: WidgetSlug }) {
                           <div className="space-y-2">
                             <h4 className="font-medium text-foreground">Entry &amp; Context</h4>
                             <pre className="overflow-x-auto rounded-lg border border-border bg-code p-3 font-mono text-2xs leading-relaxed text-foreground">
-{`import { defineWidget, ui, nav } from "@echo/widget-sdk";
+                              {`import { defineWidget, ui, nav } from "@echo/widget-sdk";
 
 export default defineWidget({
   async read(ctx) {
@@ -2127,7 +2102,11 @@ export default defineWidget({
                                 size="xs"
                                 variant="outline"
                                 disabled={busy || hasUnsavedChanges}
-                                title={hasUnsavedChanges ? "Save or discard edits before restoring" : undefined}
+                                title={
+                                  hasUnsavedChanges
+                                    ? "Save or discard edits before restoring"
+                                    : undefined
+                                }
                                 onClick={() => void handleRestoreCommit(entry.commitSha)}
                               >
                                 <RotateCcwIcon className="size-3" />
@@ -2188,7 +2167,7 @@ export default defineWidget({
             <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden bg-background text-foreground">
               {builderThreadRef !== null &&
               builderThreadShell !== null &&
-              masterEnvId !== null &&
+              hostEnvironmentId !== null &&
               builderThreadId !== null ? (
                 <div
                   data-side-chat-pane={builderThreadId}
@@ -2200,8 +2179,8 @@ export default defineWidget({
                   <BackgroundThreadContext value>
                     <ComposerHandleContext value={null}>
                       <ChatView
-                        key={`${masterEnvId}:${builderThreadId}`}
-                        environmentId={masterEnvId}
+                        key={`${hostEnvironmentId}:${builderThreadId}`}
+                        environmentId={hostEnvironmentId}
                         threadId={builderThreadId}
                         routeKind="server"
                         embedded={{

@@ -1,5 +1,6 @@
 import type { ActionId, SpaceId, WakeId, WakeRecord } from "@echo/contracts";
-import { newId, sha256Hex, type OrchestrationStore } from "../persistence/OrchestrationStore.ts";
+import { newId, sha256Hex } from "../recordIdentity.ts";
+import type { OrchestrationStore } from "../persistence/OrchestrationStore.ts";
 import { epochMillis, isoAt, nowIso } from "../time.ts";
 import { redactCredentials } from "../redaction.ts";
 import { cutUtf16Safe } from "../mcp/mcpResponseBudget.ts";
@@ -272,7 +273,7 @@ export class RootRoutes {
       )
         throw new Error("Reference a related route in the same Root request.");
     } else if (kind === "action") {
-      const action = ref && this.store.getAction(ref as ActionId);
+      const action = ref && this.store.actions.getAction(ref as ActionId);
       if (
         !action ||
         action.spaceId !== row.space_id ||
@@ -295,9 +296,9 @@ export class RootRoutes {
         )
         .run(at, explanation, disposition, id);
       if (!changed.changes) throw new Error("The response changed. Read the current outcome.");
-      const action = this.store.findActionByDedupeKey(this.recoveryKey(row));
+      const action = this.store.actions.findActionByDedupeKey(this.recoveryKey(row));
       if (action && (action.status === "open" || action.status === "snoozed"))
-        this.store.updateAction(
+        this.store.actions.updateAction(
           "system:worker_report",
           { ...action, status: "dismissed", snoozedUntil: null, resolvedAt: at },
           "action.dismissed",
@@ -429,13 +430,13 @@ export class RootRoutes {
 
   private requestReview(route: Route) {
     const key = this.recoveryKey(route);
-    const action = this.store.findActionByDedupeKey(key);
+    const action = this.store.actions.findActionByDedupeKey(key);
     if (action) {
       if (action.status === "dismissed")
         this.acknowledge(route.id, "User dismissed the request for further coordination.");
       return;
     }
-    this.store.upsertAction("system:worker_report", {
+    this.store.actions.upsertAction("system:worker_report", {
       spaceId: null,
       checkId: null,
       environmentId: null,

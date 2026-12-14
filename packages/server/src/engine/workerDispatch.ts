@@ -8,7 +8,7 @@ import {
 import { WORKER_REPORT_INSTRUCTION } from "./WorkerReport.ts";
 
 /** Freeze the report request with the proposed operation, before consent and digest calculation.
- * A previously approved effect, including a legacy one, goes to the gateway unchanged. */
+ * A previously approved effect goes to the gateway unchanged. */
 export function prepareWorkerEffect<P extends EffectPayload>(
   payload: P,
   purpose?: ManagedThreadPurpose,

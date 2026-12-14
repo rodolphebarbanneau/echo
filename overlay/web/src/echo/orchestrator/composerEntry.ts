@@ -18,7 +18,7 @@ export function requestComposerEntry(
   // A maximized surface or mobile sheet would cover the requested editor.
   const panels = useOrchestratorPanelStore.getState();
   const scope = spaceId ?? "root";
-  const panel = panels.masterEnvironmentId === masterId ? panels.panelsByScope[scope] : null;
+  const panel = panels.hostEnvironmentId === masterId ? panels.panelsByScope[scope] : null;
   if (panel?.open) {
     if (!isOrchestratorDesktopViewport()) panels.closeScopePanel(scope);
     else if (panel.maximized) panels.setScopeMaximized(scope, false);

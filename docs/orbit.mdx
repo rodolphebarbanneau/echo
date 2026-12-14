@@ -1,0 +1,50 @@
+---
+title: Orbit
+description: Scan the workspace, read Goal rings and move from an open decision to the worker behind it.
+---
+
+Press **V** from an Echo view to open Orbit. Its **Overview** shows unarchived Spaces, including quiet ones. Start with the headline and select an item that needs attention, or choose a Space directly.
+
+![Orbit overview with Spaces arranged around the workspace](/screenshots/orbit.webp)
+
+*Space accents identify areas of work. The smaller marks and Goal segments carry status information.*
+
+## Navigate the overview
+
+- Select a Space's disc to open it. Select its name once to focus and again to open. Use the arrow keys to reach a nearby Space or cluster and **Enter** to open the focused item.
+- Inside the Space, inspect **Actions**, **Goals** and **Threads**. Open an Action to review a decision, a Goal to inspect its checks, or a thread to return to the conversation.
+- Open **No space** when it appears to find work outside Spaces. Use **Esc** to clear focus or step out. **Back to Overview** returns to the wider view.
+
+If Orbit says **Partial**, check [Environments](/docs/machines) before treating an empty view as proof that nothing is running.
+
+## Read the rings
+
+Goal rings represent checks. The share of the ring devoted to completed checks grows as proof arrives. Consecutive completed segments can join into a continuous arc. Open the Goal for a count and the evidence behind it.
+
+| Goal segment | Meaning | What to do |
+| --- | --- | --- |
+| Green | Done | Inspect whether it was verified or confirmed by you. |
+| Foreground or active segment | Working | Open the linked thread for progress. |
+| Amber | Waits on you | Read the linked decision. |
+| Red | Stopped | Check why the run stopped before retrying. |
+| Blue | Not yet | Look for a missing result, including a finished worker awaiting proof. |
+
+Action marks identify the kind of request. Amber means approval, green means review, blue means input and red means failure. A green review mark still needs a decision. Read the label and open the request before acting.
+
+## Arrange Spaces and clusters
+
+Open **Layout** and choose a mode.
+
+| Mode | Behavior |
+| --- | --- |
+| **Free** | Drag Spaces by hand. They snap to orbits. |
+| **Needs you first** | Spaces needing attention move nearest the center. Switch to Free to place them manually. |
+| **In order** | Two columns follow the arranged order. Drag to reorder. |
+
+In Free mode, drag Loftline onto Kestrel and name the cluster **Release week**. Open the cluster to inspect its members. Use **Layout → Arrange Spaces…** to adjust order or membership. The same groups appear in the sidebar. **Reset places** or **Reset order** affects arrangement. It leaves Projects and conversations in place.
+
+## Open a Board or conversation
+
+Press **W** to switch between Overview and the available [Board](/docs/boards). Use **Boards** to choose another tab. Press **C** for the Orchestrator conversation or **/** to focus the composer. Check the scope before sending a prompt.
+
+Use **J** and **K** to cycle through Actions, **F** for full screen and **V** to return to the standard view. Press **?** for [keyboard help](/docs/shortcuts). When you're typing, leave the input before using single-key shortcuts.

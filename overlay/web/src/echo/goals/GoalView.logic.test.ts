@@ -1,4 +1,4 @@
-import { managedThreadKey } from "@echo/client-runtime/sync";
+import { managedThreadKey } from "@echo/client/sync";
 import { describe, expect, it } from "vite-plus/test";
 import type {
   ActivityEntry,
@@ -21,6 +21,7 @@ import {
   buildVerifierConfigDraft,
   deriveGoalLoopRuns,
   describeGoalLoop,
+  findSpaceGoal,
   formatActivityBreakdown,
   formatLoopScheduleLabel,
   formatVerifierSummary,
@@ -31,13 +32,13 @@ import {
 } from "./GoalView.logic";
 
 const ENV_ID = "env_1" as EnvironmentId;
-const PROJ_ID = "t3proj_1" as ProjectId;
-const ECHO_PROJ_ID = "proj_1" as SpaceId;
+const PROJECT_ID = "t3proj_1" as ProjectId;
+const SPACE_ID = "proj_1" as SpaceId;
 
 function makeGoal(overrides: Partial<Goal> = {}): Goal {
   return {
     id: "goal_1" as GoalId,
-    spaceId: ECHO_PROJ_ID,
+    spaceId: SPACE_ID,
     title: "Ship checkout v1",
     dueAt: null,
     closeMode: "all_checks",
@@ -75,6 +76,14 @@ function makeCheck(id: string, overrides: Partial<GoalCheck> = {}): GoalCheck {
 }
 
 describe("GoalView.logic", () => {
+  it("only opens a bookmarked goal inside its own Space", () => {
+    const goal = makeGoal();
+    const goals = new Map([[goal.id, goal]]);
+    expect(findSpaceGoal(goals, SPACE_ID, goal.id)).toBe(goal);
+    expect(findSpaceGoal(goals, "other" as SpaceId, goal.id)).toBeNull();
+    expect(findSpaceGoal(goals, SPACE_ID, "missing" as GoalId)).toBeNull();
+  });
+
   describe("validateCronExpression", () => {
     it("accepts valid 5-field cron expressions and provides human summaries", () => {
       expect(validateCronExpression("0 * * * *")).toEqual({
@@ -216,7 +225,7 @@ describe("GoalView.logic", () => {
         formatVerifierSummary({
           kind: "pr_merged",
           environmentId: ENV_ID,
-          projectId: PROJ_ID,
+          projectId: PROJECT_ID,
           pullRequestNumber: 42,
           repository: "acme/echo",
         }),
@@ -225,7 +234,7 @@ describe("GoalView.logic", () => {
         formatVerifierSummary({
           kind: "ci_green",
           environmentId: ENV_ID,
-          projectId: PROJ_ID,
+          projectId: PROJECT_ID,
           branch: "main",
         }),
       ).toBe("CI green · main");
@@ -233,7 +242,7 @@ describe("GoalView.logic", () => {
         formatVerifierSummary({
           kind: "file_exists",
           environmentId: ENV_ID,
-          projectId: PROJ_ID,
+          projectId: PROJECT_ID,
           relativePath: "docs/release.md",
         }),
       ).toBe("File: docs/release.md");
@@ -242,7 +251,7 @@ describe("GoalView.logic", () => {
           kind: "command",
           mode: "shell",
           environmentId: ENV_ID,
-          projectId: PROJ_ID,
+          projectId: PROJECT_ID,
           command: "pnpm test",
           timeoutMs: 30_000,
         }),
@@ -252,7 +261,7 @@ describe("GoalView.logic", () => {
     it("validates and constructs verifier config drafts with timeout clamping", () => {
       const base = {
         environmentId: ENV_ID,
-        projectId: PROJ_ID,
+        projectId: PROJECT_ID,
         pullRequestNumber: "",
         branch: "",
         repository: "",
@@ -272,9 +281,9 @@ describe("GoalView.logic", () => {
       expect(buildVerifierConfigDraft({ ...base, kind: "pr_merged", environmentId: null }).ok).toBe(
         false,
       );
-      expect(buildVerifierConfigDraft({ ...base, kind: "pr_merged", pullRequestNumber: "0" }).ok).toBe(
-        false,
-      );
+      expect(
+        buildVerifierConfigDraft({ ...base, kind: "pr_merged", pullRequestNumber: "0" }).ok,
+      ).toBe(false);
       expect(
         buildVerifierConfigDraft({ ...base, kind: "pr_merged", pullRequestNumber: "144" }),
       ).toEqual({
@@ -282,31 +291,61 @@ describe("GoalView.logic", () => {
         config: {
           kind: "pr_merged",
           environmentId: ENV_ID,
-          projectId: PROJ_ID,
+          projectId: PROJECT_ID,
           pullRequestNumber: 144,
         },
       });
 
+      for (const kind of ["pr_merged", "ci_green"] as const) {
+        for (const pullRequestNumber of ["42abc", "3.5", "1e2", "9007199254740993"]) {
+          expect(buildVerifierConfigDraft({ ...base, kind, pullRequestNumber }).ok).toBe(false);
+        }
+        expect(
+          buildVerifierConfigDraft({ ...base, kind, pullRequestNumber: " 42 " }),
+        ).toMatchObject({
+          ok: true,
+          config: { pullRequestNumber: 42 },
+        });
+      }
+      expect(
+        buildVerifierConfigDraft({ ...base, kind: "ci_green", pullRequestNumber: "" }).ok,
+      ).toBe(true);
       expect(buildVerifierConfigDraft({ ...base, kind: "file_exists" }).ok).toBe(false);
       const direct = { ...base, kind: "command", commandMode: "exec", command: "ignored" } as const;
       expect(buildVerifierConfigDraft(direct).ok).toBe(false);
       const args = ["-e", 'console.log("hi")', "", " padded ", "&&"];
-      expect(buildVerifierConfigDraft({ ...direct, executable: "node", args: args.map((value, id) => ({ id, value })) })).toEqual({
+      expect(
+        buildVerifierConfigDraft({
+          ...direct,
+          executable: "node",
+          args: args.map((value, id) => ({ id, value })),
+        }),
+      ).toEqual({
         ok: true,
         config: {
-          kind: "command", mode: "exec", executable: "node", args,
-          environmentId: ENV_ID, projectId: PROJ_ID, timeoutMs: 30_000,
+          kind: "command",
+          mode: "exec",
+          executable: "node",
+          args,
+          environmentId: ENV_ID,
+          projectId: PROJECT_ID,
+          timeoutMs: 30_000,
         },
       });
       expect(
-        buildVerifierConfigDraft({ ...base, kind: "command", command: "pnpm test", timeoutMs: 999_999 }),
+        buildVerifierConfigDraft({
+          ...base,
+          kind: "command",
+          command: "pnpm test",
+          timeoutMs: 999_999,
+        }),
       ).toEqual({
         ok: true,
         config: {
           kind: "command",
           mode: "shell",
           environmentId: ENV_ID,
-          projectId: PROJ_ID,
+          projectId: PROJECT_ID,
           command: "pnpm test",
           timeoutMs: 300_000,
         },
@@ -316,7 +355,13 @@ describe("GoalView.logic", () => {
 
   describe("date conversions, latest verified timestamp, and loop run derivation", () => {
     it("keeps the selected local day at 17:00 across seasonal clock changes", () => {
-      for (const [month, day] of [[2, 8], [2, 29], [9, 25], [10, 1], [11, 31]] as const) {
+      for (const [month, day] of [
+        [2, 8],
+        [2, 29],
+        [9, 25],
+        [10, 1],
+        [11, 31],
+      ] as const) {
         const selected = new Date(2026, month, day, 0, 0, 0);
         expect(goalDeadline(selected, null)).toBe(new Date(2026, month, day, 17).toISOString());
         expect(selected.getHours()).toBe(0);
@@ -326,7 +371,9 @@ describe("GoalView.logic", () => {
     it("preserves an existing deadline when its local calendar day is reselected", () => {
       const current = new Date(2026, 11, 31, 23, 45).toISOString() as IsoDateTime;
       expect(goalDeadline(new Date(2026, 11, 31), current)).toBe(current);
-      expect(goalDeadline(new Date(2027, 0, 1), current)).toBe(new Date(2027, 0, 1, 17).toISOString());
+      expect(goalDeadline(new Date(2027, 0, 1), current)).toBe(
+        new Date(2027, 0, 1, 17).toISOString(),
+      );
     });
 
     it("finds the latest verification timestamp across checks", () => {
@@ -345,7 +392,7 @@ describe("GoalView.logic", () => {
       const wakes: ReadonlyArray<WakeRecord> = [
         {
           id: "w1" as WakeId,
-          spaceId: ECHO_PROJ_ID,
+          spaceId: SPACE_ID,
           reason: 'goal_loop_schedule: goal "Ship checkout v1" has 1 unmet check(s)',
           eventIds: [],
           status: "settled",
@@ -410,10 +457,14 @@ describe("GoalView.logic", () => {
         ),
       ).toBe("Re-evaluated after goal update · 2 unmet checks");
       expect(humanizeGoalWakeReason("check_changed:chk_1")).toBe("Re-evaluated after check update");
-      expect(humanizeGoalWakeReason("New Goal [goal_1]. Inspect its checks.\ncheck_created:chk_1")).toBe("New Goal ready to plan");
+      expect(
+        humanizeGoalWakeReason("New Goal [goal_1]. Inspect its checks.\ncheck_created:chk_1"),
+      ).toBe("New Goal ready to plan");
       expect(humanizeGoalWakeReason("check_created:chk_1")).toBe("Re-evaluated after check update");
       expect(humanizeGoalWakeReason("Action [act_1] was answered.")).toBe("You answered an Action");
-      expect(humanizeGoalWakeReason("follow_through:goal_1")).toBe("Checking the next step for your Goal");
+      expect(humanizeGoalWakeReason("follow_through:goal_1")).toBe(
+        "Checking the next step for your Goal",
+      );
       expect(
         humanizeGoalWakeReason('goal_loop_schedule: goal "Ship checkout v1" has 1 unmet check(s)'),
       ).toBe("Scheduled loop run · 1 unmet check");
@@ -425,7 +476,7 @@ describe("GoalView.logic", () => {
       const wakes: ReadonlyArray<WakeRecord> = [
         {
           id: "w_manual_this" as WakeId,
-          spaceId: ECHO_PROJ_ID,
+          spaceId: SPACE_ID,
           reason: "goal_loop:manual_trigger:goal_1",
           eventIds: [],
           status: "settled",
@@ -437,7 +488,7 @@ describe("GoalView.logic", () => {
         },
         {
           id: "w_check_this" as WakeId,
-          spaceId: ECHO_PROJ_ID,
+          spaceId: SPACE_ID,
           reason: "check_changed:chk_1",
           eventIds: [],
           status: "settled",
@@ -449,7 +500,7 @@ describe("GoalView.logic", () => {
         },
         {
           id: "w_sibling_by_id" as WakeId,
-          spaceId: ECHO_PROJ_ID,
+          spaceId: SPACE_ID,
           reason: "goal_loop:manual_trigger:goal_10",
           eventIds: [],
           status: "settled",
@@ -461,7 +512,7 @@ describe("GoalView.logic", () => {
         },
         {
           id: "w_sibling_by_title" as WakeId,
-          spaceId: ECHO_PROJ_ID,
+          spaceId: SPACE_ID,
           reason: 'goal_loop_schedule: goal "Migrate auth" has 3 unmet check(s)',
           eventIds: [],
           status: "settled",
@@ -473,7 +524,7 @@ describe("GoalView.logic", () => {
         },
         {
           id: "w_sibling_cross_trigger" as WakeId,
-          spaceId: ECHO_PROJ_ID,
+          spaceId: SPACE_ID,
           reason: 'goal_updated:goal_1: goal "Migrate auth" has 2 unmet check(s)',
           eventIds: [],
           status: "settled",
@@ -485,7 +536,7 @@ describe("GoalView.logic", () => {
         },
         {
           id: "w_generic_loop" as WakeId,
-          spaceId: ECHO_PROJ_ID,
+          spaceId: SPACE_ID,
           reason: "goal_loop: background check",
           eventIds: [],
           status: "settled",

@@ -3,9 +3,14 @@ import { useNavigate, useRouter } from "@tanstack/react-router";
 import { ChevronRightIcon, LayersIcon, PlusIcon } from "lucide-react";
 import { useState } from "react";
 import { useEcho } from "../EchoProvider";
-import { rememberWorkspace, forgetWorkspace, useEchoMasterStore } from "../stores/echoMasterStore";
+import { rememberWorkspace, forgetWorkspace, useWorkspaceStore } from "../stores/workspaceStore";
 import { workspace, type Workspace } from "../stores/workspaceRegistry";
 import { activateWorkspace } from "../workspaces/activate";
+import {
+  type HostAction,
+  canManageLocalHost,
+  HOST_RECOVERY_INSTRUCTIONS,
+} from "../workspaces/localHost";
 import {
   Button,
   Input,
@@ -23,10 +28,6 @@ import {
 
 const readHosts = () => window.desktopBridge?.getEchoHosts?.();
 type Host = NonNullable<ReturnType<typeof readHosts>>["hosts"][number];
-type HostAction = Parameters<
-  NonNullable<NonNullable<Window["desktopBridge"]>["manageEchoHost"]>
->[0];
-
 function WorkspaceIcon({ entry }: { entry: Workspace }) {
   return entry.icon ? (
     <span className="max-w-6 truncate">{entry.icon}</span>
@@ -36,7 +37,7 @@ function WorkspaceIcon({ entry }: { entry: Workspace }) {
 }
 
 export function WorkspaceSettings({ selectedId }: { selectedId?: string | undefined }) {
-  const { profile, preferredMasterEnvironmentId } = useEchoMasterStore();
+  const { profile, preferredHostEnvironmentId } = useWorkspaceStore();
   const [desktop, setDesktop] = useState(readHosts);
   const navigate = useNavigate();
   const open = (workspaceId?: string) =>
@@ -46,8 +47,12 @@ export function WorkspaceSettings({ selectedId }: { selectedId?: string | undefi
     });
   const entries = [...profile.entries];
   for (const host of desktop?.hosts ?? []) {
-    if (!entries.some((entry) => entry.id === host.environmentId)) {
+    const index = entries.findIndex((entry) => entry.id === host.environmentId);
+    if (index === -1) {
       entries.push(workspace(host.environmentId as EnvironmentId, host.name));
+    } else if (host.unavailable) {
+      // Local renames cannot change the name served to connected devices.
+      entries[index] = { ...entries[index]!, name: host.name };
     }
   }
   const selected = entries.find((entry) => entry.id === selectedId);
@@ -56,9 +61,10 @@ export function WorkspaceSettings({ selectedId }: { selectedId?: string | undefi
   const subtitle = (entry: Workspace) => {
     const host = localHost(entry);
     if (host?.archived) return "Archived on this computer";
+    if (host?.unavailable) return "Unavailable on this computer";
     if (host && !host.running) return "Stopped on this computer";
     return [
-      entry.id === preferredMasterEnvironmentId ? "Current workspace" : null,
+      entry.id === preferredHostEnvironmentId ? "Current workspace" : null,
       host ? "This computer" : entry.host,
     ]
       .filter(Boolean)
@@ -159,9 +165,10 @@ function WorkspaceDetails({
   onChange: () => void;
   onClose: () => void;
 }) {
-  const { state, mutate, masterProbes, activeMasterEnvironmentId } = useEcho();
-  const active = activeMasterEnvironmentId === entry.id;
-  const connected = active && state.status === "connected";
+  const { state, mutate, hostProbes, activeHostEnvironmentId } = useEcho();
+  const active = activeHostEnvironmentId === entry.id;
+  const connected = !host?.unavailable && active && state.status === "connected";
+  const localRename = host?.unavailable && canManageLocalHost(host, "rename");
   const canEdit = connected && state.hello?.permissions?.includes("access:write");
   const [draftName, setName] = useState<string | null>(null);
   const [draftIcon, setIcon] = useState<string | null>(null);
@@ -190,6 +197,7 @@ function WorkspaceDetails({
   const manage = async (action: HostAction) => {
     const bridge = window.desktopBridge;
     if (!host || !bridge?.manageEchoHost) throw new Error("Missing local host.");
+    if (!canManageLocalHost(host, action.kind)) throw new Error(HOST_RECOVERY_INSTRUCTIONS);
     await bridge.manageEchoHost({ ...action, id: host.id });
   };
   const trigger = (action: HostAction, warning?: string) =>
@@ -203,25 +211,31 @@ function WorkspaceDetails({
     });
   const machines = [...state.environments.values()].filter((item) => item.status !== "removed");
   const devices = [...state.devices.values()].filter((item) => !item.revokedAt);
-  const verified = masterProbes.get(entry.id)?.status === "master";
+  const verified = hostProbes.get(entry.id)?.status === "master";
   const status = host?.archived
     ? "Archived"
-    : host && !host.running
-      ? "Stopped"
-      : connected
-        ? "Connected"
-        : active
-          ? "Reconnecting"
-          : verified
-            ? "Available"
-            : "Connection required";
+    : host?.unavailable
+      ? "Unavailable"
+      : host && !host.running
+        ? "Stopped"
+        : connected
+          ? "Connected"
+          : active
+            ? "Reconnecting"
+            : verified
+              ? "Available"
+              : "Connection required";
   const changed = name.trim() !== entry.name || icon.trim() !== (entry.icon ?? "");
   return (
     <>
       <SettingsSection id="workspaces" title="Workspace" hideTitle>
         <SettingsRow
-          title="Name"
-          description="Shown on devices connected to this workspace."
+          title={localRename ? "Local name" : "Name"}
+          description={
+            localRename
+              ? "Only the name on this computer changes."
+              : "Shown on devices connected to this workspace."
+          }
           control={
             <Input
               aria-label="Workspace name"
@@ -229,7 +243,7 @@ function WorkspaceDetails({
               size="sm"
               value={name}
               maxLength={120}
-              disabled={!canEdit || busy}
+              disabled={(!canEdit && !localRename) || busy}
               onChange={(event) => setName(event.target.value)}
             />
           }
@@ -249,7 +263,7 @@ function WorkspaceDetails({
             />
           }
         />
-        {canEdit && changed && (
+        {(canEdit || localRename) && changed && (
           <SettingsRow
             title="Save changes"
             control={
@@ -258,13 +272,19 @@ function WorkspaceDetails({
                 disabled={busy || !name.trim()}
                 onClick={() =>
                   void update(async () => {
+                    if (localRename) {
+                      await manage({ kind: "rename", name: name.trim() });
+                      setName(null);
+                      setConfirm("");
+                      return;
+                    }
                     const saved = await mutate<{ name: string; icon: string | null }>(
                       ECHO_RPC_METHODS.workspaceUpdate,
                       { name: name.trim(), icon: icon.trim() || null },
                     );
                     setName(null);
                     setIcon(null);
-                    if (useEchoMasterStore.getState().preferredMasterEnvironmentId !== entry.id)
+                    if (useWorkspaceStore.getState().preferredHostEnvironmentId !== entry.id)
                       return;
                     rememberWorkspace(entry.id, { name: saved.name, icon: saved.icon });
                     if (host && saved.name !== host.name)
@@ -279,14 +299,20 @@ function WorkspaceDetails({
         )}
         <SettingsRow
           title="Host"
-          description={host ? "This computer" : entry.host || "Saved machine"}
+          description={
+            host?.unavailable
+              ? HOST_RECOVERY_INSTRUCTIONS
+              : host
+                ? "This computer"
+                : entry.host || "Saved machine"
+          }
           control={
             <span role="status" className="text-sm">
               {status}
             </span>
           }
         />
-        {!connected && !host?.archived && (!host || host.running) && (
+        {!connected && !host?.archived && !host?.unavailable && (!host || host.running) && (
           <SettingsRow
             title="Open workspace"
             description="Verify the host and return to your last page."
@@ -326,7 +352,8 @@ function WorkspaceDetails({
           />
         </SettingsSection>
       ) : (
-        host && (
+        host &&
+        !host.unavailable && (
           <SettingsSection title="This computer">
             <SettingsRow
               title="Host this workspace on this computer"
@@ -396,7 +423,7 @@ function WorkspaceDetails({
           />
         </SettingsSection>
       )}
-      {host && !host.archived && (
+      {host && !host.archived && !host.unavailable && (
         <SettingsSection title="Backup and restore">
           <SettingsRow
             title="Local workspace snapshot"
@@ -485,11 +512,15 @@ function WorkspaceDetails({
           )}
           {host && !host.archived && (
             <SettingsRow
-              title="Delete local workspace"
+              title={host.unavailable ? "Archive local workspace" : "Delete local workspace"}
               description={
-                "Stop the host and type “" +
-                host.name +
-                "” to confirm. A recovery copy will be kept on this computer."
+                host.unavailable
+                  ? "Type “" +
+                    host.name +
+                    "” to archive this entry. Echo keeps any existing files and backups."
+                  : "Stop the host and type “" +
+                    host.name +
+                    "” to confirm. Echo archives the workspace and keeps its files and existing backups."
               }
               control={
                 <div className="flex max-w-full gap-2">
@@ -507,11 +538,13 @@ function WorkspaceDetails({
                     onClick={() =>
                       trigger(
                         { kind: "delete", name: confirm },
-                        "Delete this workspace from active use and archive its data locally?",
+                        host.unavailable
+                          ? "Archive this workspace entry without making a new backup?"
+                          : "Delete this workspace from active use and archive its data locally?",
                       )
                     }
                   >
-                    Delete
+                    {host.unavailable ? "Archive" : "Delete"}
                   </Button>
                 </div>
               }

@@ -14,9 +14,9 @@ import {
   useOrderWhileOpen,
 } from "../t3";
 
-export const BREADCRUMB_TITLE_CLASS =
+const BREADCRUMB_TITLE_CLASS =
   "group/crumb inline-flex min-h-7 min-w-0 max-w-full cursor-pointer items-center gap-1 rounded-sm text-left font-medium text-foreground focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring [-webkit-app-region:no-drag]";
-export const BREADCRUMB_CHEVRON_CLASS =
+const BREADCRUMB_CHEVRON_CLASS =
   "size-3.5 shrink-0 text-muted-foreground opacity-0 transition-opacity group-hover/crumb:opacity-100 group-focus-visible/crumb:opacity-100 group-aria-expanded/crumb:opacity-100 group-data-popup-open/crumb:opacity-100 [@media(hover:none)]:opacity-100 [@media(any-pointer:coarse)]:opacity-100";
 
 interface TitleProps {

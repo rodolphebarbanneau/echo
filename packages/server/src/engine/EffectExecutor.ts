@@ -5,6 +5,7 @@ import { assistanceProposalExpired, requireAssistanceTarget } from "./ActionProp
 import { isRuntimeModeAbove } from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
 import { nowIso } from "../time.ts";
+import { readPullRequestEvidence } from "../evidence/EvidenceResolver.ts";
 import {
   effectClassOf,
   scopedThreadIdentityKey,
@@ -21,12 +22,8 @@ import {
 } from "@echo/contracts";
 import type { T3Gateway } from "../fleet/T3Gateway.ts";
 import { WorkerModelConfigurationError } from "../fleet/workerModel.ts";
-import {
-  canonicalJson,
-  newId,
-  sha256Hex,
-  type OrchestrationStore,
-} from "../persistence/OrchestrationStore.ts";
+import { canonicalJson, newId, sha256Hex } from "../recordIdentity.ts";
+import type { OrchestrationStore } from "../persistence/OrchestrationStore.ts";
 import { evaluateActionGate, type GateFacts } from "./ActionGate.ts";
 import type { Budgets } from "./Budgets.ts";
 
@@ -46,7 +43,7 @@ function workerModelActionKey(spaceId: SpaceId, launch: WorkerLaunch): string {
 }
 
 /**
- * Single gatekeeper & executor for all side effects on worker T3 servers (Spec 5.4, I4, I5, I6, I8).
+ * Single gatekeeper & executor for all side effects on worker T3 servers.
  * Every effect commits an EFFECT row BEFORE execution and uses an idempotent `t3CommandId`.
  */
 export class EffectExecutor {
@@ -110,7 +107,8 @@ export class EffectExecutor {
     // A user can change permissions while the pull request is being read.
     const pr =
       input.payload.kind === "merge_pr"
-        ? await this.gateway.readPullRequest(
+        ? await readPullRequestEvidence(
+            this.gateway,
             input.payload.environmentId,
             input.payload.projectId,
             input.payload.pullRequestNumber,
@@ -127,7 +125,7 @@ export class EffectExecutor {
       ...(input.ciGreen === undefined ? {} : { ciGreen: input.ciGreen }),
     });
 
-    // For merge_pr, always verify live CI AND headSha from T3Gateway before evaluating gate (Spec 5.4).
+    // For merge_pr, always verify live CI AND headSha from T3Gateway before evaluating gate.
     if (input.payload.kind === "merge_pr") {
       const headShaMatches =
         pr !== null && pr.headSha.length > 0 && pr.headSha === input.payload.expectedHeadSha;
@@ -147,7 +145,7 @@ export class EffectExecutor {
     const t3CommandId = `echo:${effectId}`;
 
     if (decision.verdict === "refuse") {
-      const record = this.store.recordEffect(input.actor, {
+      const record = this.store.actions.recordEffect(input.actor, {
         id: effectId,
         actionId: null,
         wakeId: input.wakeId,
@@ -168,7 +166,7 @@ export class EffectExecutor {
 
     const nativeQuestion =
       input.payload.kind === "answer_request"
-        ? this.store.findActionByDedupeKey(
+        ? this.store.actions.findActionByDedupeKey(
             input.payload.source +
               ":" +
               scopedThreadIdentityKey(input.payload.environmentId, input.payload.threadId) +
@@ -192,7 +190,7 @@ export class EffectExecutor {
           native?.spaceId === input.spaceId &&
           (native.status === "open" || native.status === "snoozed")
         ) {
-          const record = this.store.recordEffect(
+          const record = this.store.actions.recordEffect(
             input.actor,
             {
               id: effectId,
@@ -226,7 +224,7 @@ export class EffectExecutor {
           ? this.store.getThreadAssignment(input.payload.environmentId, input.payload.threadId)
           : null;
       const generation = assignment?.source === "move" ? `:${assignment.revision}` : "";
-      const action = this.store.upsertAction(input.actor, {
+      const action = this.store.actions.upsertAction(input.actor, {
         spaceId: input.spaceId,
         checkId: input.payload.kind === "launch_thread" ? (input.payload.checkId ?? null) : null,
         environmentId: input.payload.environmentId,
@@ -254,7 +252,7 @@ export class EffectExecutor {
         resolvedAt: null,
       });
 
-      const record = this.store.recordEffect(input.actor, {
+      const record = this.store.actions.recordEffect(input.actor, {
         id: effectId,
         actionId: action.id,
         wakeId: input.wakeId,
@@ -274,8 +272,8 @@ export class EffectExecutor {
       return { outcome: "needs_approval", effect: record, action, reason: decision.reason };
     }
 
-    // Verdict === "allow": commit EFFECT row (I4) BEFORE calling T3Gateway
-    const executing = this.store.recordEffect(
+    // Verdict === "allow": commit EFFECT row BEFORE calling T3Gateway
+    const executing = this.store.actions.recordEffect(
       input.actor,
       {
         id: effectId,
@@ -303,7 +301,7 @@ export class EffectExecutor {
       facts.reviewClean,
     );
 
-    // Record a "Handled for you" Action (resolvedBy = "echo") for transparency & undo (Spec 6.2)
+    // Record a "Handled for you" Action (resolvedBy = "echo") for transparency & undo
     let handledAction = executed.action;
     if (
       executed.record.status === "done" &&
@@ -311,7 +309,7 @@ export class EffectExecutor {
         input.payload.kind === "merge_pr" ||
         input.payload.kind === "send_message")
     ) {
-      handledAction = this.store.upsertAction(input.actor, {
+      handledAction = this.store.actions.upsertAction(input.actor, {
         spaceId: input.spaceId,
         checkId: null,
         environmentId: input.payload.environmentId,
@@ -370,7 +368,7 @@ export class EffectExecutor {
 
   /**
    * Called when the user explicitly resolves an Action with an effect.
-   * Enforces Invariant I5: compares SHA-256 of canonical payload against stored `action.payloadDigest`.
+   * compares SHA-256 of canonical payload against stored `action.payloadDigest`.
    */
   planApprovedEffect(input: {
     readonly actor: string;
@@ -384,13 +382,13 @@ export class EffectExecutor {
       input.expectedDigest !== undefined ? input.expectedDigest : input.action.payloadDigest;
     if (expected !== null && actualDigest !== expected) {
       throw new Error(
-        `Invariant I5 violation: approved effect payload digest (${actualDigest}) does not match stored Action digest (${expected}).`,
+        `Approved effect payload digest (${actualDigest}) does not match stored Action digest (${expected}).`,
       );
     }
 
     const effectId = input.effectId ?? (newId("eff") as EffectId);
     const t3CommandId = `echo:user:${input.action.id}:${effectId}`;
-    const executing = this.store.recordEffect(
+    const executing = this.store.actions.recordEffect(
       input.actor,
       {
         id: effectId,
@@ -426,7 +424,7 @@ export class EffectExecutor {
       plan.payloadDigest !== sha256Hex(canonicalJson(plan.payload))
     )
       throw new Error("Missing or altered authorization.");
-    const executing = this.store.recordEffect(
+    const executing = this.store.actions.recordEffect(
       actor,
       { ...plan, attempts: plan.attempts + 1, status: "executing" },
       spaceId,
@@ -441,12 +439,13 @@ export class EffectExecutor {
 
   /**
    * Sends a user-requested undo follow-up message into a thread while enforcing
-   * Invariant I4 (EFFECT committed before execution) and Invariant I8 (thread must be managed).
+   * Commit the effect before execution and require a managed thread.
    */
   async executeUndoMessage(input: {
     readonly actor: string;
     readonly action: Action;
     readonly message: string;
+    readonly mutationId?: string;
   }): Promise<{
     readonly outcome: "executed" | "refused";
     readonly effect: EffectRecord;
@@ -466,14 +465,46 @@ export class EffectExecutor {
       this.store.getManagedThread(input.action.environmentId, input.action.threadId)?.purpose,
     );
     const payloadDigest = sha256Hex(canonicalJson(payload));
-    const effectId = newId("eff") as EffectId;
+    // The worker can accept the message before the Action and its RPC reply
+    // are committed. A retry may finish that local change, never resend an
+    // already attempted message with an uncertain outcome.
+    const effectId = (
+      input.mutationId
+        ? "eff_" +
+          sha256Hex(canonicalJson(["undo", input.actor, input.action.id, input.mutationId]))
+        : newId("eff")
+    ) as EffectId;
     const t3CommandId = `echo:undo:${input.action.id}:${effectId}`;
+    const previous = input.mutationId && this.store.actions.getEffect(effectId);
+    if (previous) {
+      if (
+        previous.payloadDigest !== payloadDigest ||
+        (input.action.resolvedAt && previous.createdAt < input.action.resolvedAt)
+      ) {
+        return {
+          outcome: "refused",
+          effect: previous,
+          error: "This undo request belongs to a different decision.",
+        };
+      }
+      if (previous.status === "done") {
+        return { outcome: "executed", effect: previous, threadId: input.action.threadId };
+      }
+      return {
+        outcome: "refused",
+        effect: previous,
+        error:
+          previous.gateVerdict === "refuse"
+            ? previous.gateReason
+            : "The previous undo message could not be confirmed. Check the worker before sending a new request.",
+      };
+    }
 
-    // Invariant I8: Echo never sends a message into a thread that is not managed.
+    // Echo never sends a message into a thread that is not managed.
     const managed = this.store.getManagedThread(input.action.environmentId, input.action.threadId);
     if (!managed || !managed.managed) {
-      const reason = "Invariant I8: Echo never sends a message into a thread that is not managed.";
-      const refused = this.store.recordEffect(input.actor, {
+      const reason = "Echo never sends a message into a thread that is not managed.";
+      const refused = this.store.actions.recordEffect(input.actor, {
         id: effectId,
         actionId: input.action.id,
         wakeId: null,
@@ -492,8 +523,8 @@ export class EffectExecutor {
       return { outcome: "refused", effect: refused, error: reason };
     }
 
-    // Invariant I4: commit EFFECT row BEFORE calling gateway.executeEffect
-    const executing = this.store.recordEffect(
+    // commit EFFECT row BEFORE calling gateway.executeEffect
+    const executing = this.store.actions.recordEffect(
       input.actor,
       {
         id: effectId,
@@ -527,10 +558,10 @@ export class EffectExecutor {
   // command, including a queued message. A command ID alone is not proof that
   // the remote adapter supports replay. Saved, unsent decisions resume separately.
   async recoverInFlightEffects(): Promise<number> {
-    const pending = this.store.listExecutingEffects();
+    const pending = this.store.actions.listExecutingEffects();
     for (const effect of pending) {
       this.store.atomic(() => {
-        this.store.recordEffect("system:recovery", {
+        this.store.actions.recordEffect("system:recovery", {
           ...effect,
           status: "failed",
           attempts: effect.attempts + 1,
@@ -566,7 +597,7 @@ export class EffectExecutor {
           effect.payload.threadId,
         );
         if (!managed?.managed || managed.spaceId !== spaceId) {
-          throw new Error("Invariant I8: The thread is no longer managed by this space.");
+          throw new Error("The thread is no longer managed by this space.");
         }
       }
       if (effect.payload.kind === "settle_thread") {
@@ -594,7 +625,8 @@ export class EffectExecutor {
       }
       let mergeFacts: Pick<GateFacts, "headShaMatches" | "ciGreen" | "reviewClean"> = {};
       if (effect.payload.kind === "merge_pr") {
-        const pr = await this.gateway.readPullRequest(
+        const pr = await readPullRequestEvidence(
+          this.gateway,
           effect.payload.environmentId,
           effect.payload.projectId,
           effect.payload.pullRequestNumber,
@@ -648,7 +680,7 @@ export class EffectExecutor {
         }
         const override = payload.provider !== undefined || payload.model !== undefined;
         if (override) {
-          const approval = effect.actionId && this.store.getAction(effect.actionId);
+          const approval = effect.actionId && this.store.actions.getAction(effect.actionId);
           if (
             !approval ||
             approval.spaceId !== spaceId ||
@@ -662,7 +694,7 @@ export class EffectExecutor {
           }
         }
         if (payload.supervisedAssistance) {
-          const consent = effect.actionId && this.store.getAction(effect.actionId);
+          const consent = effect.actionId && this.store.actions.getAction(effect.actionId);
           if (
             !consent ||
             consent.spaceId !== spaceId ||
@@ -684,15 +716,15 @@ export class EffectExecutor {
             requireAssistanceTarget(this.store, spaceId, payload.environmentId, payload.projectId);
         }
         if (payload.checkId) {
-          const check = this.store.getCheck(payload.checkId);
-          if (!check || this.store.getGoal(check.goalId)?.spaceId !== spaceId)
+          const check = this.store.goals.getCheck(payload.checkId);
+          if (!check || this.store.goals.getGoal(check.goalId)?.spaceId !== spaceId)
             throw new Error("This check is no longer available.");
         }
       }
       // Check the bound decision again after asynchronous reads. A person's
       // exact native answer is still theirs to give, independent of management.
       const payload = effect.payload;
-      const approval = effect.actionId ? this.store.getAction(effect.actionId) : null;
+      const approval = effect.actionId ? this.store.actions.getAction(effect.actionId) : null;
       const nativeAnswer =
         payload.kind === "answer_request" &&
         approval?.source === payload.source &&
@@ -704,7 +736,7 @@ export class EffectExecutor {
         if (
           !assignment ||
           assignment.spaceId !== spaceId ||
-          (effect.actionId && this.store.actionPredatesMove(effect.actionId, assignment))
+          (effect.actionId && this.store.actions.actionPredatesMove(effect.actionId, assignment))
         ) {
           throw new Error(
             "The conversation’s Space changed. Request a fresh decision in its current Space.",
@@ -713,7 +745,7 @@ export class EffectExecutor {
         if (payload.kind === "answer_request") {
           const managed = this.store.getManagedThread(payload.environmentId, payload.threadId);
           if (!managed?.managed || managed.spaceId !== spaceId) {
-            throw new Error("Invariant I8: The thread is no longer managed by this Space.");
+            throw new Error("The thread is no longer managed by this Space.");
           }
         }
       }
@@ -724,7 +756,7 @@ export class EffectExecutor {
           payload.kind === "launch_thread" &&
           payload.purpose === "helper" &&
           payload.projectId === "echo_helper_" + spaceId &&
-          this.store.getEnvironment(payload.environmentId)?.role === "master" &&
+          this.store.fleet.getEnvironment(payload.environmentId)?.role === "master" &&
           payload.runtimeMode === "approval-required"
         ) &&
         !this.store.hasSpaceProject(spaceId, payload.environmentId, payload.projectId)
@@ -739,7 +771,7 @@ export class EffectExecutor {
         const policy = spaceId && this.store.getPolicy(spaceId);
         if (!spaceId || !policy) throw new Error("The worker’s Space no longer exists.");
         // A replay must keep the original command and payload. Refuse a stale launch
-        // if its mode (including the gateways' legacy default) now exceeds the policy.
+        // if its mode (including the gateways' default for omitted modes) now exceeds the policy.
         if (
           payload.kind === "launch_thread" &&
           isRuntimeModeAbove(payload.runtimeMode ?? "auto-accept-edits", policy.threadRuntimeMode)
@@ -787,11 +819,11 @@ export class EffectExecutor {
         // Registration, Goal links and the effect receipt commit together.
         if (effect.payload.kind === "launch_thread" && result.threadId) {
           if (spaceId && !effect.payload.model) {
-            const blocker = this.store.findActionByDedupeKey(
+            const blocker = this.store.actions.findActionByDedupeKey(
               workerModelActionKey(spaceId, effect.payload),
             );
             if (blocker && (blocker.status === "open" || blocker.status === "snoozed")) {
-              this.store.updateAction(
+              this.store.actions.updateAction(
                 actor,
                 {
                   ...blocker,
@@ -816,7 +848,7 @@ export class EffectExecutor {
             reviewRound: 0,
           });
           if (effect.payload.checkId) {
-            this.store.upsertThreadLink({
+            this.store.goals.upsertThreadLink({
               actor,
               checkId: effect.payload.checkId,
               environmentId: effect.payload.environmentId,
@@ -874,7 +906,7 @@ export class EffectExecutor {
             );
           this.store.workerCapture.reconcileCommand(effect.id);
         }
-        const done = this.store.recordEffect(actor, {
+        const done = this.store.actions.recordEffect(actor, {
           ...effect,
           status: "done",
           finishedAt: acceptedAt,
@@ -889,7 +921,7 @@ export class EffectExecutor {
       // fails so recovery reuses its command ID instead of launching a second worker.
       if (commandAccepted) throw err;
       const message = err instanceof Error ? err.message : String(err);
-      const failed = this.store.recordEffect(actor, {
+      const failed = this.store.actions.recordEffect(actor, {
         ...effect,
         status: "failed",
         finishedAt: nowIso(),
@@ -909,9 +941,9 @@ export class EffectExecutor {
   }
 
   private openWorkerModelAction(spaceId: SpaceId, launch: WorkerLaunch, reason: string): Action {
-    const machine = this.store.getEnvironment(launch.environmentId)?.name.trim();
+    const machine = this.store.fleet.getEnvironment(launch.environmentId)?.name.trim();
     const title = workerThreadTitle(launch.title, null);
-    return this.store.upsertAction("system:worker_model", {
+    return this.store.actions.upsertAction("system:worker_model", {
       spaceId,
       environmentId: launch.environmentId,
       threadId: null,

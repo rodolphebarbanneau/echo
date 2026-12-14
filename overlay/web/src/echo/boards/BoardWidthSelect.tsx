@@ -1,4 +1,4 @@
-import { selectBoardWidgets } from "@echo/client-runtime/state/boards";
+import { selectBoardWidgets } from "@echo/client/state/boards";
 import {
   BOARD_LAYOUT_COLUMNS,
   BOARD_LAYOUT_MIN_WIDTH,

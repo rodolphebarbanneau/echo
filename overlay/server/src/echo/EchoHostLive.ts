@@ -17,6 +17,7 @@ import {
   type ThreadId as T3ThreadId,
 } from "@t3tools/contracts";
 import {
+  EchoRpcError,
   ROOT_ORCHESTRATOR_TITLE,
   echoProviderReady,
   supportsEchoIsolation,
@@ -36,6 +37,7 @@ import {
   launchedWorkerRun,
   workerDelivery,
   workerOutput,
+  WakeNotDeliveredError,
 } from "@echo/server";
 import type {
   EchoHost,
@@ -176,7 +178,7 @@ export const ECHO_MCP_SERVER_NAME = McpServerName.make("echo");
 /**
  * Resolves the Master server's live loopback HTTP base URL from the bound `HttpServer` address
  * (falling back to `config.port` when no `HttpServer` service is present, e.g. in unit tests).
- * Always yields a loopback host (`127.0.0.1` or `[::1]`) to preserve Invariant I10 even when the
+ * Always yields a loopback host (`127.0.0.1` or `[::1]`) even when the
  * server binds `0.0.0.0`, `::`, or an ephemeral `--port 0`.
  */
 export function resolveMasterLoopbackUrl(
@@ -200,7 +202,7 @@ export function resolveMasterLoopbackUrl(
 }
 
 /**
- * Enforces Spec 5.3 / Control C1: every Echo Master orchestrator thread MUST stay locked
+ * Every Echo Master orchestrator thread MUST stay locked
  * to `runtimeMode: "approval-required"`. Dispatches `thread.runtime-mode.set` whenever an
  * existing thread drifted to another mode (e.g. `full-access` or `auto`).
  */
@@ -261,12 +263,17 @@ export function resolveModelSelectionFromProviders(
     ? candidates.find((candidate) => candidate.instanceId === normalizedPref)
     : candidates.find(echoProviderReady);
   if (chosenProvider && !supportsEchoIsolation(chosenProvider.driver ?? "")) {
-    throw new Error("This provider cannot isolate Echo tools. Choose Claude Code or Codex.");
+    throw new EchoRpcError({
+      code: "invalid_input",
+      reason: "This provider cannot isolate Echo tools. Choose Claude Code or Codex.",
+    });
   }
   if (!chosenProvider || !echoProviderReady(chosenProvider) || (!normalizedPref && trimmedModel)) {
-    throw new Error(
-      "Choose an enabled, signed-in Claude Code or Codex account in Settings → Providers on the Master.",
-    );
+    throw new EchoRpcError({
+      code: "unavailable",
+      reason:
+        "Choose an enabled, signed-in Claude Code or Codex account in Settings → Providers on the Master.",
+    });
   }
 
   const buildEffortOptions = (
@@ -378,7 +385,7 @@ export function resolveMasterDisplayName(input: {
 }
 
 /**
- * Sole adapter connecting `@echo/server` to the Master T3 Code server process (Spec 3.1, G14).
+ * Sole adapter connecting `@echo/server` to the Master T3 Code server process.
  * Implements `EchoHost` using T3's in-process services directly.
  */
 export const makeEchoHostLive = Effect.gen(function* () {
@@ -1169,19 +1176,9 @@ export const makeEchoHostLive = Effect.gen(function* () {
           if (!repository) {
             throw new Error(`Repository identity unavailable for Master project ${projectId}.`);
           }
-          let headSha: string | undefined = effect.expectedHeadSha;
-          if (!headSha) {
-            const detail = await runPromise(
-              pullRequestService
-                .detail({
-                  projectId,
-                  repository,
-                  number: effect.pullRequestNumber,
-                })
-                .pipe(Effect.orElseSucceed(() => null)),
-            );
-            headSha = detail?.headSha;
-          }
+          const headSha = effect.expectedHeadSha;
+          if (!headSha?.trim())
+            throw new Error("Merge approval is missing a pull request revision.");
           await runPromise(
             pullRequestService.runAction({
               projectId,
@@ -1189,7 +1186,7 @@ export const makeEchoHostLive = Effect.gen(function* () {
               number: effect.pullRequestNumber,
               action: "merge",
               mergeMethod: effect.method,
-              ...(headSha ? { expectedHeadSha: headSha } : {}),
+              expectedHeadSha: headSha,
               replyWithSummary: true,
             }),
           );
@@ -1296,32 +1293,34 @@ export const makeEchoHostLive = Effect.gen(function* () {
     },
 
     sendMasterOrchestratorMessage: async (input) => {
-      const ensured = await host.ensureMasterOrchestratorThread!({
-        workspacePath: input.workspacePath,
-        title: input.title,
-        existingThreadId: input.threadId,
-        provider: input.provider,
-        model: input.model,
-        ...(input.effort === undefined ? {} : { effort: input.effort }),
-      });
-
-      const t3ThreadId = ensured.threadId as unknown as T3ThreadId;
-      if (input.provider.trim() || input.model.trim()) {
-        const selected = await resolveModelSelection(input.provider, input.model, input.effort);
-        const current = await runPromise(projections.getThread(t3ThreadId));
-        if (
-          current.modelSelection.instanceId !== selected.instanceId ||
-          current.modelSelection.model !== selected.model
-        ) {
-          throw new Error(
-            "The Orchestrator account or model changed. Reapply your selection in Settings before retrying.",
-          );
-        }
-      }
-      let hasActiveRun = false;
+      // Only failures before message.dispatch can be retried safely. A lost
+      // response after that boundary may represent a running turn.
+      let dispatchStarted = false;
       try {
+        const ensured = await host.ensureMasterOrchestratorThread!({
+          workspacePath: input.workspacePath,
+          title: input.title,
+          existingThreadId: input.threadId,
+          provider: input.provider,
+          model: input.model,
+          ...(input.effort === undefined ? {} : { effort: input.effort }),
+        });
+
+        const t3ThreadId = ensured.threadId as unknown as T3ThreadId;
+        if (input.provider.trim() || input.model.trim()) {
+          const selected = await resolveModelSelection(input.provider, input.model, input.effort);
+          const current = await runPromise(projections.getThread(t3ThreadId));
+          if (
+            current.modelSelection.instanceId !== selected.instanceId ||
+            current.modelSelection.model !== selected.model
+          ) {
+            throw new Error(
+              "The Orchestrator account or model changed. Reapply your selection in Settings before retrying.",
+            );
+          }
+        }
         const rec = await runPromise(projections.getThreadRecords(t3ThreadId, ["runs"]));
-        hasActiveRun = rec.runs.some(
+        const hasActiveRun = rec.runs.some(
           (r) =>
             r.status === "preparing" ||
             r.status === "queued" ||
@@ -1329,20 +1328,14 @@ export const makeEchoHostLive = Effect.gen(function* () {
             r.status === "running" ||
             r.status === "waiting",
         );
-      } catch {
-        // default to start_immediately
-      }
 
-      const commandId = `cmd_echo_msg_${await newUuid()}` as CommandId;
-      const messageId = `msg_echo_${await newUuid()}` as MessageId;
-      const notificationSummary = input.notification?.summary.trim() ?? "";
-      const notificationDetail = input.notification?.detail?.trim() ?? "";
+        const commandId = `cmd_echo_msg_${await newUuid()}` as CommandId;
+        const messageId = `msg_echo_${await newUuid()}` as MessageId;
+        const notificationSummary = input.notification?.summary.trim() ?? "";
+        const notificationDetail = input.notification?.detail?.trim() ?? "";
 
-      try {
-        // Automated wakes use T3's native server notification contract (`createdBy: "agent"`,
-        // `queue_after_active`, no `deliveryIntent`) so they render as a compact system row in
-        // the chat timeline instead of a giant raw `# Wake Packet` user bubble (Issue #2) and
-        // never steer an active turn (Spec 5.3). Human composer sends stay `createdBy: "user"`.
+        // Automated wakes are native notifications queued behind any active
+        // turn. Human composer messages preserve their own delivery intent.
         const dispatchCommand =
           input.notification !== undefined
             ? {
@@ -1377,6 +1370,7 @@ export const makeEchoHostLive = Effect.gen(function* () {
                   : { type: "start_immediately" as const },
               };
 
+        dispatchStarted = true;
         const dispatchRes = await runPromise(orchestrator.dispatch(dispatchCommand));
 
         let runId: RunId | null = null;
@@ -1396,9 +1390,16 @@ export const makeEchoHostLive = Effect.gen(function* () {
         }
         return { threadId: ensured.threadId, runId };
       } catch (err) {
-        const reason = err instanceof Error ? err.message : String(err);
+        if (!dispatchStarted) {
+          throw new WakeNotDeliveredError({
+            message:
+              err instanceof Error
+                ? err.message
+                : "The Master could not prepare the Orchestrator turn.",
+          });
+        }
         throw new Error(
-          `Orchestrator thread ${ensured.threadId} is ready on Master, but dispatching the turn failed (ensure an AI provider is configured and signed in on Master): ${reason}`,
+          "The Master could not confirm delivery. Check the Orchestrator conversation before retrying.",
           { cause: err },
         );
       }
@@ -1525,7 +1526,7 @@ export const makeEchoHostLive = Effect.gen(function* () {
       pullRequestNumber,
     ): Promise<GatewayPullRequestState | null> => {
       const repository = await resolveProjectRepository(projectId);
-      if (!repository) return null;
+      if (!repository) throw new Error("The Master's project repository is unavailable.");
       const detail = await runPromise(
         pullRequestService
           .detail({
@@ -1533,9 +1534,16 @@ export const makeEchoHostLive = Effect.gen(function* () {
             repository,
             number: pullRequestNumber,
           })
-          .pipe(Effect.orElseSucceed(() => null)),
+          .pipe(
+            Effect.catchTags({
+              PullRequestOperationError: (error) =>
+                error.reason === "not-found" ? Effect.succeed(null) : Effect.fail(error),
+            }),
+          ),
       );
-      if (!detail) return null;
+      if (detail === null) return null;
+      if (detail.number !== pullRequestNumber || detail.repository !== repository)
+        throw new Error("The Master returned a different pull request.");
 
       const realChecks = detail.checks.filter((c) => !c.placeholder);
       const mappedChecks = realChecks.map((c) => ({
@@ -1559,15 +1567,21 @@ export const makeEchoHostLive = Effect.gen(function* () {
 
     checkMasterFileExists: async (projectId, relativePath): Promise<boolean> => {
       const projectOpt = await runPromise(
-        projectService
-          .getById(projectId as unknown as T3ProjectId)
-          .pipe(Effect.orElseSucceed(() => Option.none())),
+        projectService.getById(projectId as unknown as T3ProjectId),
       );
-      if (Option.isNone(projectOpt)) return false;
-      const root = path.resolve(projectOpt.value.workspaceRoot);
-      if (!isPathWithinRoot(root, relativePath)) return false;
+      if (Option.isNone(projectOpt) || !projectOpt.value.workspaceRoot)
+        throw new Error("The Master's project workspace is unavailable.");
+      const root = await runPromise(fileSystem.realPath(projectOpt.value.workspaceRoot));
+      if (path.isAbsolute(relativePath) || !isPathWithinRoot(root, relativePath))
+        throw new Error("Expected a file path inside the project workspace.");
       const resolved = path.resolve(root, relativePath);
-      return runPromise(fileSystem.exists(resolved).pipe(Effect.orElseSucceed(() => false)));
+      // FileSystem.exists maps only NotFound to false. Permission and I/O
+      // faults must preserve the previous proof just like an offline worker.
+      if (!(await runPromise(fileSystem.exists(resolved)))) return false;
+      const target = await runPromise(fileSystem.realPath(resolved));
+      if (!isPathWithinRoot(root, target))
+        throw new Error("The file resolves outside the project workspace.");
+      return true;
     },
   };
 

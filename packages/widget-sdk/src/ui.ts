@@ -41,7 +41,10 @@ export const ui = {
   list(items: WidgetListNode["items"]): WidgetListNode {
     return { type: "list", items };
   },
-  table(columns: ReadonlyArray<string>, rows: ReadonlyArray<ReadonlyArray<string>>): WidgetTableNode {
+  table(
+    columns: ReadonlyArray<string>,
+    rows: ReadonlyArray<ReadonlyArray<string>>,
+  ): WidgetTableNode {
     return { type: "table", columns: [...columns], rows: rows.map((row) => [...row]) };
   },
   timeline(items: WidgetTimelineNode["items"]): WidgetTimelineNode {

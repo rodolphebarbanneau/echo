@@ -1,3 +1,4 @@
+import { ActionKindGlyph } from "../actions/ActionKindGlyph";
 import { ActionImpact } from "../actions/ActionImpact";
 import { useActionQueue } from "../actions/useActionOrigin";
 import { ActionContinuation } from "../actions/ActionContinuation";
@@ -7,25 +8,21 @@ import {
   workerThreadTitle,
   type Action,
   type ActionId,
-  type ActionKind,
   type SpaceId,
   type EnvironmentId,
   type GoalId,
   type ThreadId,
 } from "@echo/contracts";
 import {
-  AlertTriangleIcon,
   ArrowRightIcon,
   CheckCircle2Icon,
   ClockIcon,
   ExternalLinkIcon,
-  HelpCircleIcon,
   ListChecksIcon,
   PaperclipIcon,
   MessageSquareIcon,
   RotateCcwIcon,
   ServerIcon,
-  ShieldAlertIcon,
   SparklesIcon,
   TargetIcon,
   XCircleIcon,
@@ -86,7 +83,6 @@ import {
 import { ORBIT_TONE_COLORS, ORBIT_TONE_INK_VARS, SEG_RANK, actionKindToTone } from "./orbitColors";
 import {
   ORBIT_LOOSE_SPACE_ID,
-  type OrbitActionTone,
   type OrbitGoalModel,
   type OrbitMetrics,
   type OrbitSpaceNodeId,
@@ -95,10 +91,10 @@ import {
 } from "./orbitTypes";
 
 function useOrbitActionSession(actionId: ActionId | null) {
-  const { activeMasterEnvironmentId } = useEcho();
+  const { activeHostEnvironmentId } = useEcho();
   const [attachedNote, setAttachedNote] = useState<string | null>(() => {
     if (!actionId) return null;
-    const session = getActionSideChatSession(activeMasterEnvironmentId, actionId);
+    const session = getActionSideChatSession(activeHostEnvironmentId, actionId);
     if (!session?.attachedId) return null;
     return session.history.find((item) => item.id === session.attachedId)?.answer ?? null;
   });
@@ -177,7 +173,7 @@ function useOrbitActionSession(actionId: ActionId | null) {
   };
 }
 
-export interface OrbitActionStageProps {
+interface OrbitActionStageProps {
   readonly action: Action | null;
   readonly world: OrbitWorldModel;
   readonly metrics: OrbitMetrics;
@@ -185,33 +181,6 @@ export interface OrbitActionStageProps {
   readonly onOpenSpace: (spaceId: OrbitSpaceNodeId) => void;
   readonly onOpenGoal: (spaceId: SpaceId, goalId: GoalId) => void;
   readonly onOpenThread: (environmentId: EnvironmentId, threadId: ThreadId) => void;
-}
-
-function resolveToneColor(tone: OrbitRingTone | OrbitActionTone): string {
-  return ORBIT_TONE_COLORS[tone];
-}
-
-function resolveToneInk(tone: OrbitRingTone | OrbitActionTone): string {
-  return ORBIT_TONE_INK_VARS[tone];
-}
-
-function ActionKindGlyph({
-  kind,
-  className = "size-3.5 shrink-0",
-}: {
-  readonly kind: ActionKind;
-  readonly className?: string | undefined;
-}) {
-  switch (kind) {
-    case "approval":
-      return <ShieldAlertIcon className={className} />;
-    case "input":
-      return <HelpCircleIcon className={className} />;
-    case "review":
-      return <CheckCircle2Icon className={className} />;
-    case "failed":
-      return <AlertTriangleIcon className={className} />;
-  }
 }
 
 function spineCheckStateLabel(tone: OrbitRingTone, met: boolean): string {
@@ -464,7 +433,7 @@ function OrbitActionStageContent({
           children: wasSnoozed ? "Wake now" : "Undo",
           onClick: () => {
             toastManager.close(toastId);
-            void mutate<Action>(ECHO_RPC_METHODS.actionsWake, {
+            void mutate<Action>(ECHO_RPC_METHODS.actionsUnsnooze, {
               actionId: targetAction.id,
             })
               .then(() => {
@@ -505,7 +474,7 @@ function OrbitActionStageContent({
     if (!queue.begin(targetAction)) return;
     setBusy(true);
     try {
-      await mutate<Action>(ECHO_RPC_METHODS.actionsWake, { actionId: targetAction.id });
+      await mutate<Action>(ECHO_RPC_METHODS.actionsUnsnooze, { actionId: targetAction.id });
       if (!queue.isCurrent()) return;
       toastManager.add({
         title: "Action back in inbox",
@@ -779,8 +748,8 @@ function OrbitActionStageContent({
 
   const u = metrics.u;
   const actionTone = actionKindToTone(action.kind);
-  const actionToneColor = resolveToneColor(actionTone);
-  const actionToneInk = resolveToneInk(actionTone);
+  const actionToneColor = ORBIT_TONE_COLORS[actionTone];
+  const actionToneInk = ORBIT_TONE_INK_VARS[actionTone];
   const showSpine = !metrics.turn && metrics.W >= 1080;
   const stacked = metrics.turn || metrics.W < 720;
   const resolved = formatActionResolution(action);
@@ -891,9 +860,9 @@ function OrbitActionStageContent({
                             isNow
                               ? { color: actionToneInk }
                               : chk.tone === "you"
-                                ? { color: resolveToneInk("you") }
+                                ? { color: ORBIT_TONE_INK_VARS["you"] }
                                 : chk.tone === "bad"
-                                  ? { color: resolveToneInk("bad") }
+                                  ? { color: ORBIT_TONE_INK_VARS["bad"] }
                                   : undefined
                           }
                         >
@@ -1166,7 +1135,7 @@ function OrbitActionStageContent({
                           {isRecommended ? (
                             <span
                               className="inline-flex items-center gap-1 text-xs font-medium"
-                              style={{ color: resolveToneInk("ok") }}
+                              style={{ color: ORBIT_TONE_INK_VARS["ok"] }}
                             >
                               <SparklesIcon className="size-3" />
                               <span>Recommended</span>

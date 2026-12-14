@@ -393,9 +393,7 @@ describe("EchoGitHubUpdates helpers", () => {
         "https://github.com/pingdotgg/t3code/releases/tag/v0.1.14",
       ),
     );
-    assert.isFalse(
-      EchoGitHubUpdates.isTrustedEchoDownloadUrl("https://evil.example.com/Echo.exe"),
-    );
+    assert.isFalse(EchoGitHubUpdates.isTrustedEchoDownloadUrl("https://evil.example.com/Echo.exe"));
     assert.isFalse(
       EchoGitHubUpdates.isTrustedEchoDownloadUrl(
         "https://user:pass@github.com/rodolphebarbanneau/echo/releases/tag/v0.1.0-alpha.5",
@@ -484,9 +482,13 @@ describe("EchoGitHubUpdates helpers", () => {
       assets: SAMPLE_RELEASE_ALPHA_5.assets!.filter((asset) => asset.name.includes("arm64")),
     };
     for (const isDebPackage of [true, false]) {
-      assert.isNull(EchoGitHubUpdates.pickEchoReleaseAsset(release, {
-        platform: "linux", hostArch: "x64", isDebPackage,
-      }));
+      assert.isNull(
+        EchoGitHubUpdates.pickEchoReleaseAsset(release, {
+          platform: "linux",
+          hostArch: "x64",
+          isDebPackage,
+        }),
+      );
     }
   });
 });
@@ -533,9 +535,8 @@ describe("EchoGitHubUpdates native delegation and unsigned macOS in-app installe
     const harness = makeEchoUpdatesHarness({
       platform: "darwin",
       withUnsignedMacMarker: true,
-      httpHandler: (request) => Effect.succeed(
-        HttpClientResponse.fromWeb(request, new Response(JSON.stringify(releases))),
-      ),
+      httpHandler: (request) =>
+        Effect.succeed(HttpClientResponse.fromWeb(request, new Response(JSON.stringify(releases)))),
     });
     return Effect.scoped(
       Effect.gen(function* () {
@@ -757,42 +758,45 @@ describe("EchoGitHubUpdates native delegation and unsigned macOS in-app installe
     },
   );
 
-  it.effect("recovers cleanly if cached DMG is deleted before install and polls on startup/hourly/resume", () => {
-    const harness = makeEchoUpdatesHarness({
-      appVersion: "0.1.0-alpha.4",
-      platform: "darwin",
-      withAppUpdateYml: true,
-      withUnsignedMacMarker: true,
-    });
+  it.effect(
+    "recovers cleanly if cached DMG is deleted before install and polls on startup/hourly/resume",
+    () => {
+      const harness = makeEchoUpdatesHarness({
+        appVersion: "0.1.0-alpha.4",
+        platform: "darwin",
+        withAppUpdateYml: true,
+        withUnsignedMacMarker: true,
+      });
 
-    return Effect.scoped(
-      Effect.gen(function* () {
-        const updates = yield* DesktopUpdates.DesktopUpdates;
-        yield* updates.configure;
+      return Effect.scoped(
+        Effect.gen(function* () {
+          const updates = yield* DesktopUpdates.DesktopUpdates;
+          yield* updates.configure;
 
-        yield* TestClock.adjust("15 seconds");
-        assert.equal((yield* updates.getState).status, "available");
+          yield* TestClock.adjust("15 seconds");
+          assert.equal((yield* updates.getState).status, "available");
 
-        const dl = yield* updates.download;
-        assert.isTrue(dl.completed);
-        const dmgPath = NodePath.join(harness.baseDir, "updates", "Echo-0.1.0-alpha.5-x64.dmg");
-        assert.isTrue(NodeFS.existsSync(dmgPath));
+          const dl = yield* updates.download;
+          assert.isTrue(dl.completed);
+          const dmgPath = NodePath.join(harness.baseDir, "updates", "Echo-0.1.0-alpha.5-x64.dmg");
+          assert.isTrue(NodeFS.existsSync(dmgPath));
 
-        // Simulate OS cache cleaner deleting downloaded DMG before user clicks Install
-        NodeFS.rmSync(dmgPath, { force: true });
-        const installRes = yield* updates.install;
-        assert.isFalse(installRes.accepted);
-        assert.equal(installRes.state.status, "available");
-        assert.isNull(installRes.state.downloadedVersion);
+          // Simulate OS cache cleaner deleting downloaded DMG before user clicks Install
+          NodeFS.rmSync(dmgPath, { force: true });
+          const installRes = yield* updates.install;
+          assert.isFalse(installRes.accepted);
+          assert.equal(installRes.state.status, "available");
+          assert.isNull(installRes.state.downloadedVersion);
 
-        // Resume triggers a background check after startup delay
-        const reqsBeforeResume = harness.httpRequestCount();
-        harness.emitPowerEvent("resume");
-        yield* TestClock.adjust("15 seconds");
-        assert.isAbove(harness.httpRequestCount(), reqsBeforeResume);
-      }),
-    ).pipe(Effect.provide(Layer.merge(TestClock.layer(), harness.layer)));
-  });
+          // Resume triggers a background check after startup delay
+          const reqsBeforeResume = harness.httpRequestCount();
+          harness.emitPowerEvent("resume");
+          yield* TestClock.adjust("15 seconds");
+          assert.isAbove(harness.httpRequestCount(), reqsBeforeResume);
+        }),
+      ).pipe(Effect.provide(Layer.merge(TestClock.layer(), harness.layer)));
+    },
+  );
 
   it.effect(
     "stays disabled when policy turns updates off, disableAutoUpdate is set, app is unpackaged, or Linux install is non-AppImage/non-deb",

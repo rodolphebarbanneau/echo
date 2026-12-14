@@ -1,18 +1,21 @@
 // oxlint-disable effecttsgo/node-builtin-import -- Subprocess isolation requires native pipes, executable paths and process termination.
-// oxlint-disable effecttsgo/global-timers -- Native kill deadlines must outlive a hung widget subprocess and cancel pending fetches.
-// oxlint-disable effecttsgo/global-fetch -- The host fetch bridge enforces redirect restrictions and abort deadlines for sandbox requests.
+// oxlint-disable effecttsgo/global-timers -- Native kill deadlines must outlive a hung widget subprocess and cancel pending requests.
 import { epochMillis } from "../time.ts";
 import * as NodeChildProcess from "node:child_process";
 import * as NodeCrypto from "node:crypto";
 import * as NodeDnsPromises from "node:dns/promises";
 import * as NodeFS from "node:fs";
+import * as NodeHttp from "node:http";
+import * as NodeHttps from "node:https";
 import * as NodeNet from "node:net";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeProcess from "node:process";
 import * as NodeUtil from "node:util";
+import * as NodeZlib from "node:zlib";
 import * as Schema from "effect/Schema";
 import {
+  ActionStatus,
   WIDGET_LIMITS,
   WidgetUiNode as WidgetUiNodeSchema,
   countWidgetTreeNodes,
@@ -23,6 +26,7 @@ import {
 } from "@echo/contracts";
 
 const execFileAsync = NodeUtil.promisify(NodeChildProcess.execFile);
+const isActionStatus = Schema.is(ActionStatus);
 const decodeWidgetUiNode = Schema.decodeUnknownSync(WidgetUiNodeSchema);
 
 const SAFE_EXEC_ENV_KEYS = new Set([
@@ -62,7 +66,7 @@ export function buildScrubbedSafeEnv(
  * so Windows crypto/DNS initialization succeeds while leaking zero secrets.
  * Always sets `ELECTRON_RUN_AS_NODE=1` so packaged Echo Desktop (`process.execPath` = Echo.exe / Electron)
  * runs the sandbox harness in headless Node mode instead of booting a second Electron GUI instance
- * that trips the single-instance lock and exits with code 130 (Issue #1).
+ * that trips the single-instance lock and exits with code 130.
  */
 export function buildMinimalChildEnv(
   sourceEnv: Readonly<Record<string, string | undefined>> = NodeProcess.env,
@@ -79,7 +83,11 @@ export function buildMinimalChildEnv(
 }
 
 export interface WidgetHostBridge {
-  readonly readEchoState: () => Promise<Record<string, unknown>>;
+  /** Omit the projection only for the SDK's explicit getState call. */
+  readonly readEchoState: (
+    collection?: "spaces" | "goals" | "checks" | "actions" | "environments",
+    actionStatus?: ActionStatus,
+  ) => Promise<Record<string, unknown>>;
   readonly readT3State: () => Promise<Record<string, unknown>>;
   readonly callMcpTool?: (
     server: string,
@@ -105,21 +113,62 @@ export interface WidgetExecutionResult {
 }
 
 /**
- * Swappable sandbox interface for executing custom Echo widgets (Spec 8.2, G15).
+ * Swappable sandbox interface for executing custom Echo widgets.
  */
 export interface WidgetSandbox {
   readonly run: (request: WidgetExecutionRequest) => Promise<WidgetExecutionResult>;
 }
 
+/** A public address that a hostname was resolved to and checked against the SSRF rules. */
+export interface PinnedAddress {
+  readonly address: string;
+  readonly family: 4 | 6;
+}
+
+export interface WidgetHttpResponse {
+  readonly status: number;
+  readonly ok: boolean;
+  readonly text: string;
+}
+
 export interface SubprocessWidgetSandboxOptions {
   readonly scratchDir?: string;
   readonly execPath?: string;
+  /**
+   * Replaces the default HTTP client. `target.addresses` are the addresses that passed the SSRF
+   * check; connect to those instead of resolving the hostname a second time.
+   */
   readonly httpFetcher?: (
     url: URL,
     headers: Record<string, string>,
     signal: AbortSignal,
-  ) => Promise<{ readonly status: number; readonly ok: boolean; readonly text: string }>;
+    target: { readonly addresses: ReadonlyArray<PinnedAddress> },
+  ) => Promise<WidgetHttpResponse>;
+  /** Receives host-side failures whose details are withheld from the widget. */
+  readonly onHostError?: (info: {
+    readonly slug: string;
+    readonly method: string;
+    readonly error: unknown;
+  }) => void;
 }
+
+/**
+ * An error whose message is written for the widget. Every other failure in a host call is
+ * replaced by a fixed message, so host paths, stack traces and service details stay on the host.
+ */
+export class WidgetHostCallError extends Schema.TaggedError<WidgetHostCallError>()(
+  "WidgetHostCallError",
+  { message: Schema.String },
+) {}
+
+/** A URL that the widget HTTP policy refused. `reason` lets callers choose what to disclose. */
+export class WidgetUrlPolicyError extends Schema.TaggedError<WidgetUrlPolicyError>()(
+  "WidgetUrlPolicyError",
+  { reason: Schema.Literals(["invalid", "undeclared", "blocked", "dns"]), message: Schema.String },
+) {}
+
+const isWidgetUrlPolicyError = Schema.is(WidgetUrlPolicyError);
+const isWidgetHostCallError = Schema.is(WidgetHostCallError);
 
 function isPrivateOrLoopbackIpv4(ip: string): boolean {
   const parts = ip.split(".").map(Number);
@@ -176,7 +225,11 @@ function parseIpv6Groups(ip: string): ReadonlyArray<number> | null {
  * Checks whether an IPv4 or IPv6 address is loopback, private, link-local, or reserved (SSRF protection).
  */
 export function isPrivateOrLoopbackIp(ip: string): boolean {
-  const clean = ip.trim().replace(/^\[|\]$/g, "").split("%")[0] ?? "";
+  const clean =
+    ip
+      .trim()
+      .replace(/^\[|\]$/g, "")
+      .split("%")[0] ?? "";
   if (NodeNet.isIPv4(clean)) {
     return isPrivateOrLoopbackIpv4(clean);
   }
@@ -185,11 +238,29 @@ export function isPrivateOrLoopbackIp(ip: string): boolean {
     if (!groups) return true;
     const [g0 = 0, g1 = 0, g2 = 0, g3 = 0, g4 = 0, g5 = 0, g6 = 0, g7 = 0] = groups;
     // Unspecified :: (0:0:0:0:0:0:0:0)
-    if (g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0 && g6 === 0 && g7 === 0) {
+    if (
+      g0 === 0 &&
+      g1 === 0 &&
+      g2 === 0 &&
+      g3 === 0 &&
+      g4 === 0 &&
+      g5 === 0 &&
+      g6 === 0 &&
+      g7 === 0
+    ) {
       return true;
     }
     // Loopback ::1 (0:0:0:0:0:0:0:1)
-    if (g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0 && g6 === 0 && g7 === 1) {
+    if (
+      g0 === 0 &&
+      g1 === 0 &&
+      g2 === 0 &&
+      g3 === 0 &&
+      g4 === 0 &&
+      g5 === 0 &&
+      g6 === 0 &&
+      g7 === 1
+    ) {
       return true;
     }
     // IPv4-mapped ::ffff:0:0/96 and IPv4-compatible ::/96
@@ -215,21 +286,42 @@ export function isPrivateOrLoopbackIp(ip: string): boolean {
   return true;
 }
 
+export type WidgetDnsLookup = (
+  hostname: string,
+) => Promise<ReadonlyArray<{ readonly address: string; readonly family: number }>>;
+
+const defaultDnsLookup: WidgetDnsLookup = (hostname) =>
+  NodeDnsPromises.lookup(hostname, { all: true });
+
+const MAX_PINNED_ADDRESSES = 8;
+
 /**
- * Validates that a URL is allowlisted by manifest capabilities AND does not resolve to private/loopback IPs (SSRF block).
+ * Checks a URL against the approved origins and the SSRF rules, and returns the addresses that
+ * passed. Connect to those addresses: resolving the hostname again would let a DNS answer that
+ * changes between the check and the request reach a private address.
  */
-export async function assertAllowedHttpUrl(
+export async function resolveAllowedHttpTarget(
   rawUrl: string,
   allowedOrigins: ReadonlyArray<string>,
-): Promise<URL> {
+  lookup: WidgetDnsLookup = defaultDnsLookup,
+): Promise<{ readonly url: URL; readonly addresses: ReadonlyArray<PinnedAddress> }> {
   let parsed: URL;
   try {
     parsed = new URL(rawUrl);
   } catch {
-    throw new Error(`Invalid HTTP URL: ${rawUrl}`);
+    throw new WidgetUrlPolicyError({ reason: "invalid", message: `Invalid HTTP URL: ${rawUrl}` });
   }
   if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
-    throw new Error(`Unsupported URL protocol: ${parsed.protocol}`);
+    throw new WidgetUrlPolicyError({
+      reason: "invalid",
+      message: `Unsupported URL protocol: ${parsed.protocol}`,
+    });
+  }
+  if (parsed.username !== "" || parsed.password !== "") {
+    throw new WidgetUrlPolicyError({
+      reason: "invalid",
+      message: "HTTP URLs must not contain credentials.",
+    });
   }
   const allowed = allowedOrigins.some((entry) => {
     try {
@@ -243,48 +335,269 @@ export async function assertAllowedHttpUrl(
     }
   });
   if (!allowed) {
-    throw new Error(`HTTP request to "${parsed.origin}" is not declared in approved capabilities.http.`);
+    throw new WidgetUrlPolicyError({
+      reason: "undeclared",
+      message: `HTTP request to "${parsed.origin}" is not declared in approved capabilities.http.`,
+    });
   }
   const hostname = parsed.hostname.replace(/^\[|\]$/g, "");
-  if (hostname === "localhost" || hostname.endsWith(".localhost") || hostname.endsWith(".local")) {
-    throw new Error(`SSRF protection blocked loopback/local host: ${hostname}`);
+  const dnsName = hostname.replace(/\.$/u, "").toLowerCase();
+  if (dnsName === "localhost" || dnsName.endsWith(".localhost") || dnsName.endsWith(".local")) {
+    throw new WidgetUrlPolicyError({
+      reason: "blocked",
+      message: `SSRF protection blocked loopback/local host: ${hostname}`,
+    });
   }
-  if (NodeNet.isIP(hostname) !== 0) {
+  const literalFamily = NodeNet.isIP(hostname);
+  if (literalFamily !== 0) {
     if (isPrivateOrLoopbackIp(hostname)) {
-      throw new Error(`SSRF protection blocked private/loopback IP: ${hostname}`);
+      throw new WidgetUrlPolicyError({
+        reason: "blocked",
+        message: `SSRF protection blocked private/loopback IP: ${hostname}`,
+      });
     }
-    return parsed;
+    return { url: parsed, addresses: [{ address: hostname, family: literalFamily === 6 ? 6 : 4 }] };
   }
-  const records = await NodeDnsPromises.lookup(hostname, { all: true });
+  let records: ReadonlyArray<{ readonly address: string; readonly family: number }>;
+  try {
+    records = await lookup(hostname);
+  } catch {
+    throw new WidgetUrlPolicyError({ reason: "dns", message: `DNS lookup failed for ${hostname}` });
+  }
   if (records.length === 0) {
-    throw new Error(`DNS lookup returned no addresses for ${hostname}`);
+    throw new WidgetUrlPolicyError({
+      reason: "dns",
+      message: `DNS lookup returned no addresses for ${hostname}`,
+    });
   }
+  const addresses: Array<PinnedAddress> = [];
   for (const record of records) {
-    if (isPrivateOrLoopbackIp(record.address)) {
-      throw new Error(
-        `SSRF protection blocked "${hostname}" resolving to private/loopback IP ${record.address}.`,
-      );
+    // Every answer must be public. A single private answer could be the one that gets used.
+    if (NodeNet.isIP(record.address) === 0 || isPrivateOrLoopbackIp(record.address)) {
+      throw new WidgetUrlPolicyError({
+        reason: "blocked",
+        message: `SSRF protection blocked "${hostname}" resolving to private/loopback IP ${record.address}.`,
+      });
+    }
+    if (addresses.length < MAX_PINNED_ADDRESSES) {
+      addresses.push({ address: record.address, family: NodeNet.isIPv6(record.address) ? 6 : 4 });
     }
   }
-  return parsed;
+  return { url: parsed, addresses };
+}
+
+/**
+ * Validates that a URL is allowlisted by manifest capabilities AND does not resolve to private/loopback IPs (SSRF block).
+ */
+export async function assertAllowedHttpUrl(
+  rawUrl: string,
+  allowedOrigins: ReadonlyArray<string>,
+): Promise<URL> {
+  return (await resolveAllowedHttpTarget(rawUrl, allowedOrigins)).url;
+}
+
+/** Request headers that would change where a request goes or how its body is framed. */
+const FORBIDDEN_REQUEST_HEADERS = new Set([
+  "accept-encoding",
+  "connection",
+  "content-length",
+  "expect",
+  "host",
+  "keep-alive",
+  "proxy-authorization",
+  "proxy-connection",
+  "te",
+  "trailer",
+  "transfer-encoding",
+  "upgrade",
+]);
+const MAX_REQUEST_HEADERS = 32;
+const MAX_REQUEST_HEADER_VALUE_CHARS = 8 * 1024;
+
+/** Accepts only plain string headers that cannot redirect or reframe the request. */
+export function sanitizeWidgetRequestHeaders(raw: unknown): Record<string, string> {
+  if (raw === undefined || raw === null) return {};
+  if (typeof raw !== "object" || Array.isArray(raw)) {
+    throw new WidgetHostCallError({ message: "HTTP headers must be an object of string values." });
+  }
+  const out: Record<string, string> = Object.create(null);
+  const entries = Object.entries(raw as Record<string, unknown>);
+  if (entries.length > MAX_REQUEST_HEADERS) {
+    throw new WidgetHostCallError({
+      message: `At most ${MAX_REQUEST_HEADERS} HTTP headers are allowed.`,
+    });
+  }
+  for (const [rawName, value] of entries) {
+    const name = rawName.toLowerCase();
+    if (!/^[a-z0-9!#$%&'*+.^_`|~-]{1,64}$/u.test(name)) {
+      throw new WidgetHostCallError({ message: "Invalid HTTP header name." });
+    }
+    if (FORBIDDEN_REQUEST_HEADERS.has(name)) {
+      throw new WidgetHostCallError({
+        message: `HTTP header "${name}" cannot be set by a widget.`,
+      });
+    }
+    if (
+      typeof value !== "string" ||
+      value.length > MAX_REQUEST_HEADER_VALUE_CHARS ||
+      /[\0\r\n]/u.test(value)
+    ) {
+      throw new WidgetHostCallError({ message: `Invalid value for HTTP header "${name}".` });
+    }
+    out[name] = value;
+  }
+  return out;
+}
+
+/**
+ * GETs a URL over a connection to one of the already-checked addresses. The hostname is still
+ * used for TLS, so certificates are verified against it. Redirects are refused and the decoded
+ * body is capped while it streams, so an oversized response is never held in memory.
+ */
+export function fetchPinnedHttp(
+  url: URL,
+  headers: Readonly<Record<string, string>>,
+  signal: AbortSignal,
+  addresses: ReadonlyArray<PinnedAddress>,
+  maxBytes: number = WIDGET_LIMITS.dataBytes,
+): Promise<WidgetHttpResponse> {
+  return new Promise<WidgetHttpResponse>((resolve, reject) => {
+    if (addresses.length === 0) {
+      reject(new WidgetHostCallError({ message: "HTTP request has no permitted address." }));
+      return;
+    }
+    let settled = false;
+    const settle = (fn: () => void) => {
+      if (settled) return;
+      settled = true;
+      fn();
+    };
+    const pinnedLookup = (
+      _hostname: string,
+      options: unknown,
+      callback?: (...args: Array<unknown>) => void,
+    ) => {
+      const done = typeof options === "function" ? (options as typeof callback) : callback;
+      const wantsAll =
+        typeof options === "object" &&
+        options !== null &&
+        (options as { all?: boolean }).all === true;
+      if (wantsAll)
+        done?.(
+          null,
+          addresses.map((entry) => ({ ...entry })),
+        );
+      else done?.(null, addresses[0]!.address, addresses[0]!.family);
+    };
+    const request = (url.protocol === "https:" ? NodeHttps : NodeHttp).request(
+      url,
+      {
+        method: "GET",
+        agent: false,
+        signal,
+        lookup: pinnedLookup as NodeNet.LookupFunction,
+        headers: {
+          accept: "*/*",
+          "user-agent": "node",
+          ...headers,
+          "accept-encoding": "gzip, deflate, br",
+        },
+      },
+      (response) => {
+        const status = response.statusCode ?? 0;
+        const fail = (error: Error) => {
+          request.destroy();
+          settle(() => reject(error));
+        };
+        if (status >= 300 && status < 400) {
+          fail(new WidgetHostCallError({ message: "HTTP redirects are not followed." }));
+          return;
+        }
+        const encoding = String(response.headers["content-encoding"] ?? "identity")
+          .trim()
+          .toLowerCase();
+        let body: NodeJS.ReadableStream = response;
+        if (encoding === "gzip" || encoding === "x-gzip")
+          body = response.pipe(NodeZlib.createGunzip());
+        else if (encoding === "deflate") body = response.pipe(NodeZlib.createInflate());
+        else if (encoding === "br") body = response.pipe(NodeZlib.createBrotliDecompress());
+        else if (encoding !== "identity" && encoding !== "") {
+          fail(
+            new WidgetHostCallError({
+              message: "HTTP response used an unsupported content encoding.",
+            }),
+          );
+          return;
+        }
+        const chunks: Array<Buffer> = [];
+        let total = 0;
+        body.on("data", (chunk: Buffer) => {
+          total += chunk.length;
+          if (total > maxBytes) {
+            fail(new WidgetHostCallError({ message: "HTTP response exceeded widget data limit." }));
+            return;
+          }
+          chunks.push(chunk);
+        });
+        body.on("error", (error: Error) => fail(error));
+        response.on("error", (error: Error) => fail(error));
+        body.on("end", () =>
+          settle(() =>
+            resolve({
+              status,
+              ok: status >= 200 && status < 300,
+              text: Buffer.concat(chunks).toString("utf8"),
+            }),
+          ),
+        );
+      },
+    );
+    request.on("error", (error) => settle(() => reject(error)));
+    request.end();
+  });
 }
 
 const MAX_CHILD_STDOUT_BUFFER_BYTES = 2 * 1024 * 1024; // 2 MB
 const MAX_CHILD_STDERR_BYTES = 64 * 1024; // 64 KB
+/** Host calls one widget run may make in total, and how many the host serves at once. */
+const MAX_HOST_CALLS_PER_RUN = 256;
+const MAX_CONCURRENT_HOST_CALLS = 8;
+const MAX_HOST_CALL_RESPONSE_BYTES = 8 * 1024 * 1024;
+const MAX_QUEUED_HOST_CALL_CHARS = 1024 * 1024;
+const MAX_WIDGET_ERROR_CHARS = 4_000;
+const HTTP_TIMEOUT_MS = 5_000;
 
 /**
- * Isolated child-process harness (`--max-old-space-size=32`, minimal OS env, locked-down `vm` realm).
- * Strips TS via `node:module`, bundles local `./` helpers from `msg.files`, brokers capabilities via NDJSON RPC.
- * All widget-facing helpers (`defineWidget`, `ui`, `nav`, `console`, `ctx`) are constructed 100% INSIDE the VM realm;
- * ONLY primitive strings/numbers cross the VM boundary so outer-realm `Function` is never reachable.
+ * Flags for the child runtime. `--permission` denies filesystem, subprocess, worker, native
+ * addon, WASI and inspector access (and network access on runtimes whose permission model covers
+ * it). Nothing is allowed back: the only file the child may read is its own entry script. The
+ * harness checks these at startup and refuses to run a widget if any of them is not in force.
+ */
+export const WIDGET_SANDBOX_NODE_FLAGS: ReadonlyArray<string> = [
+  "--permission",
+  "--disallow-code-generation-from-strings",
+  "--no-addons",
+  "--max-old-space-size=32",
+  "--disable-warning=ExperimentalWarning",
+];
+
+/** Bumped whenever the lockdown the harness reports changes meaning. */
+const SANDBOX_LOCKDOWN_VERSION = 1;
+
+/**
+ * Source evaluated inside the widget realm before any widget code runs.
+ *
+ * The realm never receives a host function or a host object. The harness reaches it through three
+ * functions that this source creates (`arm`, `enter`, `collect`), and they take and return
+ * strings only. That is the guard on every bridge: a host call that throws, a stack overflow at
+ * the boundary or a hostile getter cannot put a host value in front of widget code, because no
+ * host value is reachable from here. Widget host calls are queued as JSON text and picked up by
+ * the harness after the realm has gone idle.
  */
 const IN_REALM_BOOTSTRAP_SOURCE = `(function() {
-  const _sendRpc = globalThis.__echoHostSendRpc;
-  const _notifyReadDone = globalThis.__echoHostReadDone;
-  delete globalThis.__echoHostSendRpc;
-  delete globalThis.__echoHostReadDone;
-
+  "use strict";
   const _ObjectFreeze = Object.freeze;
+  const _ObjectCreate = Object.create;
   const _PromiseCtor = Promise;
   const _PromiseResolve = Promise.resolve.bind(Promise);
   const _PromiseThen = Promise.prototype.then;
@@ -301,8 +614,10 @@ const IN_REALM_BOOTSTRAP_SOURCE = `(function() {
   const _MathMin = Math.min;
   const _ArrayFrom = Array.from;
 
+  const MAX_HOST_CALLS = ${MAX_HOST_CALLS_PER_RUN};
   const pendingRpc = new _MapCtor();
   let nextRpcId = 0;
+  let outbox = "";
 
   function extractErrorMessage(err) {
     try {
@@ -315,38 +630,43 @@ const IN_REALM_BOOTSTRAP_SOURCE = `(function() {
     }
   }
 
+  // Queues a request for the harness. Nothing is called on the host from here.
   function hostCall(method, params) {
     return new _PromiseCtor((resolve, reject) => {
-      const id = ++nextRpcId;
+      if (nextRpcId >= MAX_HOST_CALLS) {
+        reject(new _ErrorCtor("Widget exceeded the limit of " + MAX_HOST_CALLS + " host calls per refresh."));
+        return;
+      }
+      const id = nextRpcId + 1;
       let reqJson;
       try {
-        reqJson = _JSONStringify({ method: _String(method), params: params ?? {} });
+        reqJson = _JSONStringify({ id, method: _String(method), params: params ?? {} });
       } catch (serErr) {
         reject(new _ErrorCtor(extractErrorMessage(serErr)));
         return;
       }
-      _MapSet.call(pendingRpc, id, { resolve, reject });
-      const errMsg = _sendRpc(id, reqJson);
-      if (typeof errMsg === "string" && errMsg.length > 0) {
-        _MapDelete.call(pendingRpc, id);
-        reject(new _ErrorCtor(errMsg));
+      if (typeof reqJson !== "string") {
+        reject(new _ErrorCtor("Host call arguments could not be serialized."));
+        return;
       }
+      nextRpcId = id;
+      _MapSet.call(pendingRpc, id, { resolve, reject });
+      outbox = outbox === "" ? reqJson : outbox + "," + reqJson;
     });
   }
 
-  function deliverRpc(id, responseJson) {
+  function deliverRpc(cmd) {
+    const id = cmd.id;
+    if (typeof id !== "number") return;
     const entry = _MapGet.call(pendingRpc, id);
     if (!entry) return;
     _MapDelete.call(pendingRpc, id);
-    try {
-      const parsed = _JSONParse(responseJson);
-      if (parsed && parsed.ok) {
-        entry.resolve(parsed.value);
-      } else {
-        entry.reject(new _ErrorCtor(_String((parsed && parsed.error) || "RPC call failed")));
-      }
-    } catch (parseErr) {
-      entry.reject(new _ErrorCtor(extractErrorMessage(parseErr)));
+    if (cmd.ok === true) {
+      entry.resolve(cmd.value);
+    } else {
+      entry.reject(
+        new _ErrorCtor(typeof cmd.error === "string" && cmd.error.length > 0 ? cmd.error : "Host call failed."),
+      );
     }
   }
 
@@ -481,22 +801,12 @@ const IN_REALM_BOOTSTRAP_SOURCE = `(function() {
 
   let widgetReadFn = null;
   let widgetRenderFn = null;
-  let pendingReadMeta = null;
-  let pendingRenderDataJson = "null";
-  let pendingRenderOptsJson = "{}";
-
-  function registerWidgetDef(widgetDef) {
-    if (!widgetDef || typeof widgetDef.read !== "function" || typeof widgetDef.render !== "function") {
-      return "Widget must default-export defineWidget({ read, render }).";
-    }
-    widgetReadFn = widgetDef.read;
-    widgetRenderFn = widgetDef.render;
-    return "";
-  }
-
-  function prepareRead(metaJson) {
-    pendingReadMeta = _JSONParse(metaJson);
-  }
+  let armedCommand = null;
+  let lastError = "";
+  let readState = "idle";
+  let readError = "";
+  let readData = "";
+  let renderTree = "";
 
   function buildContext(meta) {
     const caps = meta.capabilities || {};
@@ -552,21 +862,38 @@ const IN_REALM_BOOTSTRAP_SOURCE = `(function() {
     });
   }
 
-  function invokeRead() {
-    delete globalThis.__echoRunRead;
-    let settled = false;
-    const finishRead = (errStr, dataJson) => {
-      if (settled) return;
-      settled = true;
-      _notifyReadDone(errStr, dataJson);
-    };
-    const ctx = buildContext(pendingReadMeta);
-    pendingReadMeta = null;
+  function finishRead(failed, errStr, dataJson) {
+    if (readState !== "pending") return;
+    readState = failed ? "failed" : "done";
+    readError = typeof errStr === "string" && errStr.length > 0 ? errStr : "Widget read() failed.";
+    readData = typeof dataJson === "string" ? dataJson : "null";
+  }
+
+  function loadWidget(factory) {
+    if (widgetReadFn !== null || typeof factory !== "function") {
+      lastError = "Widget module cannot be loaded.";
+      return;
+    }
+    const widgetDef = factory();
+    if (!widgetDef || typeof widgetDef.read !== "function" || typeof widgetDef.render !== "function") {
+      lastError = "Widget must default-export defineWidget({ read, render }).";
+      return;
+    }
+    widgetReadFn = widgetDef.read;
+    widgetRenderFn = widgetDef.render;
+  }
+
+  function startRead(meta) {
+    if (typeof widgetReadFn !== "function" || readState !== "idle") {
+      lastError = "Widget read() cannot be started.";
+      return;
+    }
+    readState = "pending";
     let readResult;
     try {
-      readResult = widgetReadFn(ctx);
+      readResult = widgetReadFn(buildContext(meta || {}));
     } catch (err) {
-      finishRead(extractErrorMessage(err), "");
+      finishRead(true, extractErrorMessage(err), "");
       return;
     }
     try {
@@ -575,64 +902,227 @@ const IN_REALM_BOOTSTRAP_SOURCE = `(function() {
         (val) => {
           try {
             const json = _JSONStringify(val === undefined ? null : val);
-            finishRead("", json === undefined ? "null" : json);
+            finishRead(false, "", json === undefined ? "null" : json);
           } catch (serErr) {
-            finishRead(extractErrorMessage(serErr), "");
+            finishRead(true, extractErrorMessage(serErr), "");
           }
         },
         (rejErr) => {
-          finishRead(extractErrorMessage(rejErr), "");
+          finishRead(true, extractErrorMessage(rejErr), "");
         },
       );
     } catch (promErr) {
-      finishRead(extractErrorMessage(promErr), "");
+      finishRead(true, extractErrorMessage(promErr), "");
     }
   }
 
-  function prepareRender(dataJson, optsJson) {
-    pendingRenderDataJson = dataJson;
-    pendingRenderOptsJson = optsJson;
-  }
-
-  function invokeRender() {
-    delete globalThis.__echoRunRender;
-    const data = _JSONParse(pendingRenderDataJson);
-    const parsedOpts = _JSONParse(pendingRenderOptsJson);
+  function renderWidget(cmd) {
+    if (typeof widgetRenderFn !== "function" || typeof cmd.dataJson !== "string") {
+      lastError = "Widget render() cannot be started.";
+      return;
+    }
+    const data = _JSONParse(cmd.dataJson);
     const renderOpts = _ObjectFreeze({
-      size: parsedOpts.size,
-      config: _ObjectFreeze({ ...(parsedOpts.config || {}) }),
+      size: cmd.size,
+      config: _ObjectFreeze({ ...(cmd.config || {}) }),
     });
     const tree = widgetRenderFn(data, renderOpts);
     if (tree !== null && typeof tree === "object" && typeof tree.then === "function") {
       throw new _ErrorCtor("Widget render() must be synchronous and return a WidgetUiNode, not a Promise.");
     }
     const treeJson = _JSONStringify(tree === undefined ? null : tree);
-    return treeJson === undefined ? "null" : treeJson;
+    renderTree = typeof treeJson === "string" ? treeJson : "null";
   }
 
-  return _ObjectFreeze({
-    deliverRpc,
-    registerWidgetDef,
-    prepareRead,
-    invokeRead,
-    prepareRender,
-    invokeRender,
-  });
+  // Bridge 1 of 3: the harness stores the next command. Only a string is accepted.
+  function arm(commandJson) {
+    armedCommand = typeof commandJson === "string" ? commandJson : null;
+  }
+
+  // Bridge 2 of 3: installed as the global __echoEnter. It does nothing unless the harness has
+  // just armed a command, so widget code that calls it gains nothing. Every error is turned into
+  // a string here, inside the realm and inside the time budget, and nothing is returned.
+  function enter(factory) {
+    const commandJson = armedCommand;
+    armedCommand = null;
+    if (typeof commandJson !== "string") return;
+    lastError = "";
+    try {
+      const cmd = _JSONParse(commandJson);
+      const op = cmd.op;
+      if (op === "load") loadWidget(factory);
+      else if (op === "read") startRead(cmd.meta);
+      else if (op === "rpc") deliverRpc(cmd);
+      else if (op === "render") renderWidget(cmd);
+      else lastError = "Unknown sandbox command.";
+    } catch (err) {
+      const message = extractErrorMessage(err);
+      lastError = typeof message === "string" && message.length > 0 ? message : "Widget execution error";
+    }
+  }
+
+  // Bridge 3 of 3: returns the realm state as one JSON string built from strings alone. The
+  // object has no prototype, so serializing it cannot run a widget-defined toJSON.
+  function collect() {
+    const state = _ObjectCreate(null);
+    state.error = typeof lastError === "string" ? lastError : "Widget execution error";
+    state.outbox = typeof outbox === "string" ? outbox : "";
+    state.readState = readState;
+    state.readError = readError;
+    state.readData = readData;
+    state.renderTree = renderTree;
+    outbox = "";
+    return _JSONStringify(state);
+  }
+
+  return _ObjectFreeze({ arm, enter, collect });
 })()`;
 
+/**
+ * Child-process harness. It runs with `WIDGET_SANDBOX_NODE_FLAGS`, a minimal environment and an
+ * empty working directory, and it refuses to run a widget unless the runtime lockdown is in force.
+ * It strips TypeScript, bundles local `./` helpers from `msg.files`, and brokers capabilities over
+ * NDJSON. Widget code runs in a separate `vm` realm that holds no host value (see
+ * `IN_REALM_BOOTSTRAP_SOURCE`), and only ever runs inside a timed `runInContext` call: the realm
+ * has its own microtask queue, so promise continuations are covered by the same time budget.
+ */
 const SANDBOX_HARNESS_SOURCE = `
-import { stripTypeScriptTypes } from "node:module";
-import * as vm from "node:vm";
+import childProcess from "node:child_process";
+import dgram from "node:dgram";
+import dns from "node:dns";
+import fs from "node:fs";
+import { stripTypeScriptTypes, syncBuiltinESMExports } from "node:module";
+import net from "node:net";
 import * as readline from "node:readline";
+import * as vm from "node:vm";
+import { Worker } from "node:worker_threads";
 
-const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
-let activeDeliverRpc = null;
+const MAX_HOST_CALLS_PER_RUN = ${MAX_HOST_CALLS_PER_RUN};
+const MAX_QUEUED_HOST_CALL_CHARS = ${MAX_QUEUED_HOST_CALL_CHARS};
+const LOCKDOWN_VERSION = ${SANDBOX_LOCKDOWN_VERSION};
 
-function sendResult(payload) {
-  const serialized = JSON.stringify({ type: "result", ...payload }) + "\\n";
+function writeLine(payload) {
+  const serialized = JSON.stringify(payload) + "\\n";
   return new Promise((resolve) => {
     process.stdout.write(serialized, () => resolve());
   });
+}
+
+function sendResult(payload) {
+  return writeLine({ type: "result", ...payload });
+}
+
+function expectDenied(label, attempt) {
+  let code = "";
+  try {
+    attempt();
+  } catch (err) {
+    code = err instanceof Error && typeof err.code === "string" ? err.code : "";
+  }
+  if (code !== "ERR_ACCESS_DENIED") {
+    throw new Error(label + " access is not denied by the Node.js permission model");
+  }
+}
+
+// Fails closed: every check must pass before a widget is accepted. A runtime that ignores the
+// permission flags (an old Node.js, or a desktop shell that drops them) is refused here.
+function lockDownRuntime() {
+  const permission = process.permission;
+  if (!permission || typeof permission.has !== "function") {
+    throw new Error("the Node.js permission model is not active");
+  }
+  for (const scope of ["fs.read", "fs.write", "child", "worker", "addon", "wasi", "inspector", "net"]) {
+    if (permission.has(scope) !== false) {
+      throw new Error("permission scope " + scope + " is not denied");
+    }
+  }
+  // has() also answers false for a scope the runtime does not know, so each one is tried.
+  expectDenied("filesystem read", () => fs.readdirSync(process.cwd()));
+  expectDenied("filesystem write", () => fs.mkdirSync(process.cwd()));
+  expectDenied("subprocess", () => childProcess.spawnSync("echo-widget-sandbox-permission-probe"));
+  expectDenied("worker", () => {
+    const worker = new Worker("", { eval: true });
+    void worker.terminate();
+  });
+
+  let generated = false;
+  try {
+    generated = typeof new Function("return 1") === "function";
+  } catch {
+    generated = false;
+  }
+  if (generated) {
+    throw new Error("code generation from strings is not disabled");
+  }
+
+  // Network. The harness needs none: HTTP is brokered by the parent. Where the permission model
+  // covers the network it is already denied. The JavaScript entry points are closed as well, so
+  // runtimes without that scope do not leave them open.
+  const denied = function () {
+    const err = new Error("Network access is disabled in the widget sandbox.");
+    err.code = "ERR_ACCESS_DENIED";
+    throw err;
+  };
+  const lock = (target, name) => {
+    Object.defineProperty(target, name, {
+      value: denied,
+      writable: false,
+      configurable: false,
+      enumerable: false,
+    });
+  };
+  const dnsTargets = [dns, dns.promises, dns.Resolver.prototype, dns.promises.Resolver.prototype];
+  lock(net.Socket.prototype, "connect");
+  lock(net.Server.prototype, "listen");
+  for (const name of ["bind", "connect", "send"]) lock(dgram.Socket.prototype, name);
+  for (const target of dnsTargets) {
+    for (const name of Object.getOwnPropertyNames(target)) {
+      if (name === "constructor") continue;
+      const descriptor = Object.getOwnPropertyDescriptor(target, name);
+      if (descriptor && typeof descriptor.value === "function") lock(target, name);
+    }
+  }
+  for (const name of ["fetch", "WebSocket", "EventSource"]) {
+    Object.defineProperty(globalThis, name, {
+      value: undefined,
+      writable: false,
+      configurable: false,
+      enumerable: false,
+    });
+  }
+  // Process controls the permission model does not cover.
+  for (const name of [
+    "kill", "_kill", "_debugProcess", "_debugEnd", "chdir", "abort", "dlopen",
+    "setuid", "setgid", "seteuid", "setegid", "setgroups", "initgroups",
+  ]) {
+    if (typeof process[name] === "function") lock(process, name);
+  }
+  syncBuiltinESMExports();
+  if (net.Socket.prototype.connect !== denied || dns.lookup !== denied || process.kill !== denied) {
+    throw new Error("network and process controls could not be closed");
+  }
+
+  return {
+    version: LOCKDOWN_VERSION,
+    permission: true,
+    codeGeneration: false,
+    network: process.allowedNodeEnvironmentFlags.has("--allow-net") ? "permission" : "patched",
+  };
+}
+
+let lockdown;
+try {
+  lockdown = lockDownRuntime();
+} catch (err) {
+  await sendResult({
+    ok: false,
+    error:
+      "Widget sandbox refused to start: " +
+      (err instanceof Error ? err.message : "runtime lockdown failed") +
+      ".",
+    durationMs: 1,
+  });
+  process.exit(1);
 }
 
 const IN_REALM_BOOTSTRAP = ${JSON.stringify(IN_REALM_BOOTSTRAP_SOURCE)};
@@ -896,162 +1386,208 @@ function bundleWidgetFiles(files) {
     "    return exportsObj;\\n" +
     "  }\\n" +
     "  return __echoImport(" + JSON.stringify(entryFile) + ").default;\\n" +
-    "})()"
+    "})"
   );
+}
+
+const ENTER_SCRIPT = new vm.Script("__echoEnter()", { filename: "__echo_enter.js" });
+
+function budgetError(phase, limits) {
+  if (phase === "render") return "Widget render() exceeded the " + limits.renderMs + "ms budget.";
+  if (phase === "load") {
+    return "Widget module evaluation exceeded the " + limits.readCpuMs + "ms CPU budget.";
+  }
+  return "Widget read() exceeded the " + limits.readCpuMs + "ms CPU budget.";
+}
+
+function positiveLimit(value, fallback) {
+  return Number.isFinite(value) && value > 0 ? Number(value) : fallback;
+}
+
+// Creates the widget realm and returns the only way into it. Each entry arms one command, runs
+// it (and every microtask it queues) under a time budget, then reads the realm state back as a
+// string. Values thrown out of the realm are never inspected.
+function createRealm(limits) {
+  const sandboxGlobals = Object.create(null);
+  const context = vm.createContext(sandboxGlobals, {
+    codeGeneration: { strings: false, wasm: false },
+    microtaskMode: "afterEvaluate",
+  });
+  let arm;
+  let collect;
+  let enterFn;
+  try {
+    const controller = vm.runInContext(IN_REALM_BOOTSTRAP, context, {
+      filename: "__echo_bootstrap.js",
+      timeout: limits.readCpuMs,
+    });
+    arm = controller.arm;
+    collect = controller.collect;
+    enterFn = controller.enter;
+  } catch {
+    throw new Error("Widget sandbox bootstrap failed.");
+  }
+  if (typeof arm !== "function" || typeof collect !== "function" || typeof enterFn !== "function") {
+    throw new Error("Widget sandbox bootstrap failed.");
+  }
+  // Permanent and read-only, so widget code cannot replace or shadow the entry point.
+  Object.defineProperty(sandboxGlobals, "__echoEnter", {
+    value: enterFn,
+    writable: false,
+    configurable: false,
+    enumerable: false,
+  });
+
+  const text = (value) => (typeof value === "string" ? value : "");
+  return function enterRealm(command, phase, script) {
+    const timeoutMs = phase === "render" ? limits.renderMs : limits.readCpuMs;
+    const started = performance.now();
+    let raw;
+    try {
+      arm(JSON.stringify(command));
+      (script ?? ENTER_SCRIPT).runInContext(context, { timeout: timeoutMs });
+      raw = collect();
+    } catch {
+      throw new Error(
+        performance.now() - started >= timeoutMs - 1
+          ? budgetError(phase, limits)
+          : "Widget execution failed inside the sandbox.",
+      );
+    }
+    let state = null;
+    try {
+      state = typeof raw === "string" ? JSON.parse(raw) : null;
+    } catch {
+      state = null;
+    }
+    if (state === null || typeof state !== "object") {
+      throw new Error("Widget sandbox returned an invalid state.");
+    }
+    return {
+      error: text(state.error),
+      outbox: text(state.outbox),
+      readState: text(state.readState),
+      readError: text(state.readError),
+      readData: text(state.readData),
+      renderTree: text(state.renderTree),
+    };
+  };
+}
+
+function parseQueuedHostCalls(outbox) {
+  if (outbox === "") return [];
+  if (outbox.length > MAX_QUEUED_HOST_CALL_CHARS) {
+    throw new Error("Widget queued too much host call data.");
+  }
+  let list;
+  try {
+    list = JSON.parse("[" + outbox + "]");
+  } catch {
+    throw new Error("Widget produced an invalid host call queue.");
+  }
+  const calls = [];
+  for (const entry of Array.isArray(list) ? list : []) {
+    if (
+      entry === null ||
+      typeof entry !== "object" ||
+      !Number.isSafeInteger(entry.id) ||
+      entry.id < 1 ||
+      typeof entry.method !== "string" ||
+      entry.method.length > 64
+    ) {
+      throw new Error("Widget produced an invalid host call queue.");
+    }
+    const params =
+      entry.params && typeof entry.params === "object" && !Array.isArray(entry.params)
+        ? entry.params
+        : {};
+    calls.push({ id: entry.id, method: entry.method, params });
+  }
+  return calls;
+}
+
+const rpcResponses = [];
+let rpcWaiter = null;
+
+function nextRpcResponse() {
+  if (rpcResponses.length > 0) return Promise.resolve(rpcResponses.shift());
+  return new Promise((resolve) => {
+    rpcWaiter = resolve;
+  });
 }
 
 async function runPayload(msg) {
   const startMs = Date.now();
   try {
-    let resolveReadDone = null;
-    const readDonePromise = new Promise((resolve) => {
-      resolveReadDone = resolve;
-    });
-
-    const hostSendRpc = (id, reqJson) => {
-      try {
-        const parsed = JSON.parse(String(reqJson));
-        const method = String(parsed?.method ?? "");
-        const params =
-          parsed?.params && typeof parsed.params === "object" && !Array.isArray(parsed.params)
-            ? parsed.params
-            : {};
-        process.stdout.write(JSON.stringify({ type: "rpc", id: Number(id), method, params }) + "\\n");
-        return "";
-      } catch (err) {
-        return err instanceof Error ? err.message : String(err);
-      }
+    const limits = {
+      readCpuMs: positiveLimit(msg.limits?.readCpuMs, 2000),
+      renderMs: positiveLimit(msg.limits?.renderMs, 200),
+      dataBytes: positiveLimit(msg.limits?.dataBytes, 262144),
     };
+    const slug = typeof msg.slug === "string" ? msg.slug : "widget";
+    const enterRealm = createRealm(limits);
 
-    const hostReadDone = (errStr, dataJson) => {
-      try {
-        if (resolveReadDone) {
-          const fn = resolveReadDone;
-          resolveReadDone = null;
-          fn({ errStr: String(errStr ?? ""), dataJson: String(dataJson ?? "null") });
-        }
-      } catch {
-        // ignore
-      }
-    };
-
-    // Pure isolated VM realm: zero outer-realm builtins or functions on sandboxGlobals
-    const sandboxGlobals = Object.create(null);
-    const context = vm.createContext(sandboxGlobals, {
-      codeGeneration: { strings: false, wasm: false },
+    const loadScript = new vm.Script("__echoEnter(" + bundleWidgetFiles(msg.files) + ")", {
+      filename: slug + "/widget.js",
     });
+    let state = enterRealm({ op: "load" }, "load", loadScript);
+    if (state.error) throw new Error(state.error);
 
-    Object.defineProperty(sandboxGlobals, "__echoHostSendRpc", {
-      value: hostSendRpc,
-      configurable: true,
-      writable: false,
-      enumerable: false,
-    });
-    Object.defineProperty(sandboxGlobals, "__echoHostReadDone", {
-      value: hostReadDone,
-      configurable: true,
-      writable: false,
-      enumerable: false,
-    });
-
-    let controller;
-    try {
-      controller = vm.runInContext(IN_REALM_BOOTSTRAP, context, {
-        filename: "__echo_bootstrap.js",
-        timeout: msg.limits.readCpuMs,
-      });
-    } finally {
-      delete sandboxGlobals.__echoHostSendRpc;
-      delete sandboxGlobals.__echoHostReadDone;
-    }
-
-    activeDeliverRpc = controller.deliverRpc;
-
-    const jsCode = bundleWidgetFiles(msg.files);
-    const script = new vm.Script(jsCode, { filename: msg.slug + "/widget.js" });
-    const widgetDef = script.runInContext(context, { timeout: msg.limits.readCpuMs });
-    const regError = controller.registerWidgetDef(widgetDef);
-    if (regError) {
-      throw new Error(regError);
-    }
-
-    controller.prepareRead(
-      JSON.stringify({
-        now: new Date().toISOString(),
-        size: msg.size,
-        config: msg.config ?? {},
-        capabilities: msg.capabilities ?? {},
-      }),
+    state = enterRealm(
+      {
+        op: "read",
+        meta: {
+          now: new Date().toISOString(),
+          size: msg.size,
+          config: msg.config ?? {},
+          capabilities: msg.capabilities ?? {},
+        },
+      },
+      "read",
     );
 
-    Object.defineProperty(sandboxGlobals, "__echoRunRead", {
-      value: controller.invokeRead,
-      configurable: true,
-      writable: false,
-      enumerable: false,
-    });
-    try {
-      vm.runInContext("__echoRunRead()", context, {
-        filename: msg.slug + "/read.js",
-        timeout: msg.limits.readCpuMs,
-      });
-    } catch (readErr) {
-      const errMsg = readErr instanceof Error ? readErr.message : String(readErr);
-      if (/timed out/i.test(errMsg)) {
-        throw new Error("Widget read() exceeded the " + msg.limits.readCpuMs + "ms CPU budget.");
+    const outstanding = new Set();
+    let totalCalls = 0;
+    for (;;) {
+      if (state.error) throw new Error(state.error);
+      if (state.readState === "failed") throw new Error(state.readError || "Widget read() failed.");
+      if (state.readState === "done") break;
+      for (const call of parseQueuedHostCalls(state.outbox)) {
+        totalCalls += 1;
+        if (totalCalls > MAX_HOST_CALLS_PER_RUN || outstanding.has(call.id)) {
+          throw new Error(
+            "Widget exceeded the limit of " + MAX_HOST_CALLS_PER_RUN + " host calls per refresh.",
+          );
+        }
+        outstanding.add(call.id);
+        process.stdout.write(JSON.stringify({ type: "rpc", ...call }) + "\\n");
       }
-      throw readErr;
-    } finally {
-      delete sandboxGlobals.__echoRunRead;
+      if (outstanding.size === 0) {
+        // The realm has no timers. With no host call in flight nothing can resume read().
+        throw new Error("Widget read() never settled: it awaits a promise that no host call can resolve.");
+      }
+      let response;
+      do {
+        response = await nextRpcResponse();
+      } while (!outstanding.delete(response.id));
+      state = enterRealm(
+        { op: "rpc", id: response.id, ok: response.ok, value: response.value, error: response.error },
+        "read",
+      );
     }
 
-    const readOutcome = await readDonePromise;
-    if (readOutcome.errStr) {
-      throw new Error(readOutcome.errStr);
-    }
-    const dataJson = readOutcome.dataJson || "null";
-    if (Buffer.byteLength(dataJson, "utf8") > msg.limits.dataBytes) {
+    const dataJson = state.readData || "null";
+    if (Buffer.byteLength(dataJson, "utf8") > limits.dataBytes) {
       throw new Error("Widget read() data exceeded the 256 KB limit.");
     }
     const data = JSON.parse(dataJson);
 
-    controller.prepareRender(
-      dataJson,
-      JSON.stringify({
-        size: msg.size,
-        config: msg.config ?? {},
-      }),
+    state = enterRealm(
+      { op: "render", dataJson, size: msg.size, config: msg.config ?? {} },
+      "render",
     );
-
-    Object.defineProperty(sandboxGlobals, "__echoRunRender", {
-      value: controller.invokeRender,
-      configurable: true,
-      writable: false,
-      enumerable: false,
-    });
-
-    let treeJson;
-    const renderStart = Date.now();
-    try {
-      treeJson = vm.runInContext("__echoRunRender()", context, {
-        filename: msg.slug + "/render.js",
-        timeout: msg.limits.renderMs,
-      });
-    } catch (renderErr) {
-      const errMsg = renderErr instanceof Error ? renderErr.message : String(renderErr);
-      if (/timed out/i.test(errMsg)) {
-        throw new Error("Widget render() exceeded the " + msg.limits.renderMs + "ms budget.");
-      }
-      throw renderErr;
-    } finally {
-      delete sandboxGlobals.__echoRunRender;
-    }
-
-    const renderDuration = Date.now() - renderStart;
-    if (renderDuration > msg.limits.renderMs) {
-      throw new Error("Widget render() exceeded the " + msg.limits.renderMs + "ms budget.");
-    }
-    const tree = JSON.parse(String(treeJson ?? "null"));
+    if (state.error) throw new Error(state.error);
+    const tree = JSON.parse(state.renderTree || "null");
 
     await sendResult({
       ok: true,
@@ -1062,11 +1598,14 @@ async function runPayload(msg) {
   } catch (err) {
     await sendResult({
       ok: false,
-      error: err instanceof Error ? err.message : String(err),
+      error: err instanceof Error ? err.message : "Widget execution failed.",
       durationMs: Math.max(1, Date.now() - startMs),
     });
   }
 }
+
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+let started = false;
 
 rl.on("line", (line) => {
   if (!line.trim()) return;
@@ -1076,84 +1615,176 @@ rl.on("line", (line) => {
   } catch {
     return;
   }
+  if (msg === null || typeof msg !== "object") return;
   if (msg.type === "run") {
+    if (started) return;
+    started = true;
     void runPayload(msg).finally(() => process.exit(0));
   } else if (msg.type === "rpc_response") {
-    if (activeDeliverRpc) {
-      const payloadJson = msg.error
-        ? JSON.stringify({ ok: false, error: String(msg.error) })
-        : JSON.stringify({ ok: true, value: msg.value });
-      activeDeliverRpc(Number(msg.id), payloadJson);
+    const response = {
+      id: Number(msg.id),
+      ok: msg.ok === true,
+      value: msg.value,
+      error: typeof msg.error === "string" ? msg.error : "",
+    };
+    if (rpcWaiter) {
+      const resolve = rpcWaiter;
+      rpcWaiter = null;
+      resolve(response);
+    } else {
+      rpcResponses.push(response);
     }
   }
 });
+// The parent is gone: there is nobody left to report to.
+rl.on("close", () => process.exit(0));
+
+await writeLine({ type: "ready", lockdown });
 `;
 
+function isExpectedLockdown(value: unknown): boolean {
+  if (value === null || typeof value !== "object") return false;
+  const report = value as Record<string, unknown>;
+  return (
+    report.version === SANDBOX_LOCKDOWN_VERSION &&
+    report.permission === true &&
+    report.codeGeneration === false &&
+    (report.network === "permission" || report.network === "patched")
+  );
+}
+
+/** The scratch directory holds the code the child runs, so nobody else may write to it. */
+function assertPrivateDirectory(dir: string): void {
+  const stat = NodeFS.lstatSync(dir);
+  if (!stat.isDirectory()) {
+    throw new Error("Widget sandbox scratch path is not a directory.");
+  }
+  if (typeof NodeProcess.getuid !== "function") return;
+  if (stat.uid !== NodeProcess.getuid()) {
+    throw new Error("Widget sandbox scratch directory is owned by another user.");
+  }
+  if ((stat.mode & 0o022) !== 0) {
+    NodeFS.chmodSync(dir, 0o700);
+    if ((NodeFS.lstatSync(dir).mode & 0o022) !== 0) {
+      throw new Error("Widget sandbox scratch directory is writable by other users.");
+    }
+  }
+}
+
+function harnessFileIsIntact(path: string): boolean {
+  const stat = NodeFS.lstatSync(path, { throwIfNoEntry: false });
+  if (!stat || !stat.isFile()) return false;
+  try {
+    return NodeFS.readFileSync(path, "utf8") === SANDBOX_HARNESS_SOURCE;
+  } catch {
+    return false;
+  }
+}
+
+function toWidgetUrlError(err: unknown): WidgetHostCallError {
+  if (isWidgetUrlPolicyError(err)) {
+    // The widget chose the origin, so repeating it tells it nothing. What the name resolved to
+    // would map the host's network, so that is withheld.
+    if (err.reason === "undeclared") return new WidgetHostCallError({ message: err.message });
+    if (err.reason === "invalid") return new WidgetHostCallError({ message: "Invalid HTTP URL." });
+    if (err.reason === "dns") {
+      return new WidgetHostCallError({ message: "DNS lookup failed for the requested host." });
+    }
+    return new WidgetHostCallError({ message: "HTTP request blocked by SSRF protection." });
+  }
+  return new WidgetHostCallError({ message: "HTTP request was rejected." });
+}
+
+function requireCapability(approved: boolean | undefined, name: string): void {
+  if (!approved)
+    throw new WidgetHostCallError({ message: `Capability '${name}' is not approved.` });
+}
+
 /**
- * Default process-isolated + VM-hardened `WidgetSandbox` implementation (Spec 8.2, G15).
- * Runs widget code in a fresh child Node process with `--max-old-space-size=32`, minimal scrubbed OS env,
- * wall-clock kill timeout, VM `codeGeneration: { strings: false, wasm: false }`, and
- * host-enforced capability brokerage (including SSRF private/loopback IP blocking and WidgetUiNode validation).
+ * Default process-isolated + VM-hardened `WidgetSandbox` implementation.
+ *
+ * Each run gets a fresh child runtime started with `WIDGET_SANDBOX_NODE_FLAGS`, a minimal scrubbed
+ * environment and an empty working directory. The parent sends widget code only after the child
+ * has reported that its lockdown is in force, and it treats everything the child sends back as
+ * untrusted: host calls are checked against the approved capabilities, counted and rate limited,
+ * and the returned data and UI tree are size-checked and schema-validated. Host failures reach
+ * the widget as fixed messages, never as host error objects or their text.
  */
 export class SubprocessWidgetSandbox implements WidgetSandbox {
   private readonly scratchDir: string;
   private readonly execPath: string;
   private readonly harnessPath: string;
   private readonly httpFetcher: NonNullable<SubprocessWidgetSandboxOptions["httpFetcher"]>;
+  private readonly onHostError: SubprocessWidgetSandboxOptions["onHostError"];
 
   constructor(options?: string | SubprocessWidgetSandboxOptions) {
     const opts: SubprocessWidgetSandboxOptions =
       typeof options === "string" ? { scratchDir: options } : (options ?? {});
-    this.scratchDir = opts.scratchDir ?? NodePath.join(NodeOS.tmpdir(), "echo-widget-sandbox");
+    // The system temp directory is shared on some systems, so the default is per user.
+    const userSuffix = typeof NodeProcess.getuid === "function" ? `-${NodeProcess.getuid()}` : "";
+    this.scratchDir =
+      opts.scratchDir ?? NodePath.join(NodeOS.tmpdir(), `echo-widget-sandbox${userSuffix}`);
     this.execPath = opts.execPath ?? NodeProcess.execPath;
-    const hash = NodeCrypto.createHash("sha256").update(SANDBOX_HARNESS_SOURCE).digest("hex").slice(0, 12);
+    const hash = NodeCrypto.createHash("sha256")
+      .update(SANDBOX_HARNESS_SOURCE)
+      .digest("hex")
+      .slice(0, 12);
     this.harnessPath = NodePath.join(this.scratchDir, `harness-${hash}.mjs`);
     this.ensureHarnessFile();
     this.httpFetcher =
       opts.httpFetcher ??
-      (async (url, headers, signal) => {
-        const res = await fetch(url, {
-          method: "GET",
-          headers,
-          redirect: "error", // Prevent open-redirect SSRF bypass
-          signal,
-        });
-        const text = await res.text();
-        return { status: res.status, ok: res.ok, text };
-      });
+      ((url, headers, signal, target) => fetchPinnedHttp(url, headers, signal, target.addresses));
+    this.onHostError = opts.onHostError;
   }
 
+  /** Writes the harness if it is missing or differs from the expected source in any way. */
   private ensureHarnessFile(): string {
-    NodeFS.mkdirSync(this.scratchDir, { recursive: true });
-    if (!NodeFS.existsSync(this.harnessPath)) {
-      const tmpPath = `${this.harnessPath}.${NodeProcess.pid}.${NodeCrypto.randomBytes(6).toString("hex")}.tmp`;
+    NodeFS.mkdirSync(this.scratchDir, { recursive: true, mode: 0o700 });
+    assertPrivateDirectory(this.scratchDir);
+    if (harnessFileIsIntact(this.harnessPath)) return this.harnessPath;
+
+    const tmpPath = `${this.harnessPath}.${NodeProcess.pid}.${NodeCrypto.randomBytes(6).toString("hex")}.tmp`;
+    try {
+      NodeFS.writeFileSync(tmpPath, SANDBOX_HARNESS_SOURCE, {
+        encoding: "utf8",
+        flag: "wx",
+        mode: 0o600,
+      });
+      NodeFS.renameSync(tmpPath, this.harnessPath);
+    } catch {
       try {
-        NodeFS.writeFileSync(tmpPath, SANDBOX_HARNESS_SOURCE, "utf8");
-        NodeFS.renameSync(tmpPath, this.harnessPath);
-      } catch (err) {
-        try {
-          NodeFS.rmSync(tmpPath, { force: true });
-        } catch {
-          // ignore temp cleanup failure
-        }
-        if (!NodeFS.existsSync(this.harnessPath)) {
-          throw err;
-        }
+        NodeFS.rmSync(tmpPath, { force: true });
+      } catch {
+        // ignore temp cleanup failure
       }
     }
+    // A concurrent run may have written it first. Either way it must now match exactly.
+    if (!harnessFileIsIntact(this.harnessPath)) {
+      throw new Error("Widget sandbox harness could not be written or verified.");
+    }
     return this.harnessPath;
+  }
+
+  private reportHostError(slug: string, method: string, error: unknown): void {
+    try {
+      this.onHostError?.({ slug, method, error });
+    } catch {
+      // A failing diagnostics hook must not affect the widget run.
+    }
   }
 
   async run(request: WidgetExecutionRequest): Promise<WidgetExecutionResult> {
     const startMs = epochMillis();
     const harnessPath = this.ensureHarnessFile();
     const emptyCwd = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "echo-w-run-"));
+    // Cancels host work (HTTP, exec) that is still running when the widget run ends.
+    const runAbort = new AbortController();
 
     try {
       return await new Promise<WidgetExecutionResult>((resolve, reject) => {
         const child = NodeChildProcess.spawn(
           this.execPath,
-          ["--max-old-space-size=32", "--disable-warning=ExperimentalWarning", harnessPath],
+          [...WIDGET_SANDBOX_NODE_FLAGS, harnessPath],
           {
             cwd: emptyCwd,
             env: buildMinimalChildEnv(),
@@ -1163,14 +1794,22 @@ export class SubprocessWidgetSandbox implements WidgetSandbox {
         );
 
         let settled = false;
+        let ready = false;
         let stderrText = "";
         let stdoutBuf = "";
         let diagnosticStdout = "";
+        let hostCallsSeen = 0;
+        let hostCallsActive = 0;
+        const hostCallIds = new Set<number>();
+        const hostCallQueue: Array<() => void> = [];
 
         const appendDiagnosticStdout = (text: string) => {
           if (diagnosticStdout.length >= MAX_CHILD_STDERR_BYTES) return;
           const prefix = diagnosticStdout.length > 0 ? "\n" : "";
-          diagnosticStdout += `${prefix}${text}`.slice(0, MAX_CHILD_STDERR_BYTES - diagnosticStdout.length);
+          diagnosticStdout += `${prefix}${text}`.slice(
+            0,
+            MAX_CHILD_STDERR_BYTES - diagnosticStdout.length,
+          );
         };
 
         const safeWriteStdin = (payload: string) => {
@@ -1187,24 +1826,8 @@ export class SubprocessWidgetSandbox implements WidgetSandbox {
         child.stdout.on("error", () => {});
         child.stderr.on("error", () => {});
 
-        const wallTimer = setTimeout(() => {
-          if (!settled) {
-            settled = true;
-            if (child.exitCode === null && child.signalCode === null) {
-              try {
-                child.kill("SIGKILL");
-              } catch {
-                // already exited
-              }
-            }
-            reject(new Error(`Widget "${request.slug}" exceeded wall-clock limit (${WIDGET_LIMITS.readWallMs}ms).`));
-          }
-        }, WIDGET_LIMITS.readWallMs);
-
-        const finish = (fn: () => void) => {
-          if (settled) return;
-          settled = true;
-          clearTimeout(wallTimer);
+        const killChild = () => {
+          runAbort.abort();
           if (child.exitCode === null && child.signalCode === null) {
             try {
               child.kill("SIGKILL");
@@ -1212,7 +1835,144 @@ export class SubprocessWidgetSandbox implements WidgetSandbox {
               // already exited
             }
           }
+        };
+
+        const wallTimer = setTimeout(() => {
+          if (!settled) {
+            settled = true;
+            killChild();
+            reject(
+              new Error(
+                `Widget "${request.slug}" exceeded wall-clock limit (${WIDGET_LIMITS.readWallMs}ms).`,
+              ),
+            );
+          }
+        }, WIDGET_LIMITS.readWallMs);
+
+        const finish = (fn: () => void) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(wallTimer);
+          killChild();
           fn();
+        };
+        const fail = (message: string) => finish(() => reject(new Error(message)));
+
+        const startHostCall = (id: number, method: string, params: Record<string, unknown>) => {
+          const begin = () => {
+            hostCallsActive += 1;
+            void this.answerHostCall(request, method, params, runAbort.signal).then((answer) => {
+              hostCallsActive -= 1;
+              safeWriteStdin(`{"type":"rpc_response","id":${id},${answer}}\n`);
+              hostCallQueue.shift()?.();
+            });
+          };
+          if (hostCallsActive < MAX_CONCURRENT_HOST_CALLS) begin();
+          else hostCallQueue.push(begin);
+        };
+
+        const handleResult = (msg: Record<string, unknown>) => {
+          if (msg.ok !== true) {
+            fail(
+              typeof msg.error === "string" && msg.error.length > 0
+                ? msg.error.slice(0, MAX_WIDGET_ERROR_CHARS)
+                : "Widget execution failed",
+            );
+            return;
+          }
+          if (!ready) {
+            fail(
+              `Widget "${request.slug}" produced a result before the sandbox confirmed its lockdown.`,
+            );
+            return;
+          }
+          const data = msg.data ?? null;
+          const dataBytes = Buffer.byteLength(JSON.stringify(data), "utf8");
+          if (dataBytes > WIDGET_LIMITS.dataBytes) {
+            fail("Widget read() data exceeded the 256 KB limit.");
+            return;
+          }
+          const rawTreeJson = JSON.stringify(msg.tree ?? null);
+          const treeBytes = Buffer.byteLength(rawTreeJson, "utf8");
+          if (treeBytes > WIDGET_LIMITS.treeBytes) {
+            fail(
+              `Widget UI tree (${treeBytes} bytes) exceeded the ${WIDGET_LIMITS.treeBytes}-byte limit.`,
+            );
+            return;
+          }
+          let validatedTree: WidgetUiNode;
+          try {
+            validatedTree = decodeWidgetUiNode(msg.tree);
+          } catch (validationErr) {
+            fail(
+              `Widget "${request.slug}" returned an invalid WidgetUiNode tree: ${
+                validationErr instanceof Error ? validationErr.message : String(validationErr)
+              }`,
+            );
+            return;
+          }
+          const nodeCount = countWidgetTreeNodes(validatedTree);
+          if (nodeCount > WIDGET_LIMITS.treeNodes) {
+            fail(
+              `Widget UI tree (${nodeCount} nodes) exceeded the ${WIDGET_LIMITS.treeNodes}-node limit.`,
+            );
+            return;
+          }
+          // The child's own timing is used only when it is plausible.
+          const elapsedMs = Math.max(1, epochMillis() - startMs);
+          const reportedMs = typeof msg.durationMs === "number" ? msg.durationMs : Number.NaN;
+          const durationMs =
+            Number.isFinite(reportedMs) && reportedMs >= 1 && reportedMs <= elapsedMs
+              ? Math.round(reportedMs)
+              : elapsedMs;
+          finish(() => resolve({ data, tree: validatedTree, durationMs }));
+        };
+
+        const handleMessage = (msg: Record<string, unknown>) => {
+          if (msg.type === "ready") {
+            if (ready || !isExpectedLockdown(msg.lockdown)) {
+              fail(
+                `Widget sandbox for "${request.slug}" did not confirm the required runtime lockdown.`,
+              );
+              return;
+            }
+            ready = true;
+            safeWriteStdin(
+              `${JSON.stringify({
+                type: "run",
+                slug: request.slug,
+                files: request.files,
+                size: request.size,
+                config: request.config,
+                capabilities: request.approvedCapabilities,
+                limits: WIDGET_LIMITS,
+              })}\n`,
+            );
+          } else if (msg.type === "rpc") {
+            const id = msg.id;
+            hostCallsSeen += 1;
+            if (
+              !ready ||
+              typeof id !== "number" ||
+              !Number.isSafeInteger(id) ||
+              id < 1 ||
+              hostCallIds.has(id) ||
+              hostCallsSeen > MAX_HOST_CALLS_PER_RUN
+            ) {
+              fail(
+                `Widget "${request.slug}" exceeded the limit of ${MAX_HOST_CALLS_PER_RUN} host calls per refresh.`,
+              );
+              return;
+            }
+            hostCallIds.add(id);
+            const params =
+              msg.params !== null && typeof msg.params === "object" && !Array.isArray(msg.params)
+                ? (msg.params as Record<string, unknown>)
+                : {};
+            startHostCall(id, typeof msg.method === "string" ? msg.method : "", params);
+          } else if (msg.type === "result") {
+            handleResult(msg);
+          }
         };
 
         child.stderr.setEncoding("utf8").on("data", (chunk: string) => {
@@ -1237,12 +1997,8 @@ export class SubprocessWidgetSandbox implements WidgetSandbox {
             const exitDescriptor = signal
               ? `code=${code ?? "null"}, signal=${signal}`
               : `code=${code ?? "null"}`;
-            finish(() =>
-              reject(
-                new Error(
-                  `Widget sandbox process exited unexpectedly (${exitDescriptor}): ${detailParts.join(" | ") || "no output"}`,
-                ),
-              ),
+            fail(
+              `Widget sandbox process exited unexpectedly (${exitDescriptor}): ${detailParts.join(" | ") || "no output"}`,
             );
           }
         });
@@ -1252,122 +2008,47 @@ export class SubprocessWidgetSandbox implements WidgetSandbox {
           if (settled) return;
           stdoutBuf += chunk;
           if (Buffer.byteLength(stdoutBuf, "utf8") > MAX_CHILD_STDOUT_BUFFER_BYTES) {
-            finish(() =>
-              reject(
-                new Error(
-                  `Widget "${request.slug}" exceeded sandbox IPC buffer limit (${MAX_CHILD_STDOUT_BUFFER_BYTES} bytes).`,
-                ),
-              ),
+            fail(
+              `Widget "${request.slug}" exceeded sandbox IPC buffer limit (${MAX_CHILD_STDOUT_BUFFER_BYTES} bytes).`,
             );
             return;
           }
           let newlineIndex = stdoutBuf.indexOf("\n");
-          while (newlineIndex !== -1) {
+          while (newlineIndex !== -1 && !settled) {
             const line = stdoutBuf.slice(0, newlineIndex).trim();
             stdoutBuf = stdoutBuf.slice(newlineIndex + 1);
             newlineIndex = stdoutBuf.indexOf("\n");
             if (!line) continue;
 
-            let msg: Record<string, unknown>;
+            let msg: unknown;
             try {
-              msg = JSON.parse(line) as Record<string, unknown>;
+              msg = JSON.parse(line);
             } catch {
               appendDiagnosticStdout(line);
               continue;
             }
-
-            if (msg.type === "rpc") {
-              void this.handleHostRpc(
-                request,
-                String(msg.method ?? ""),
-                (msg.params as Record<string, unknown>) ?? {},
-              )
-                .then((value) => {
-                  safeWriteStdin(`${JSON.stringify({ type: "rpc_response", id: msg.id, value })}\n`);
-                })
-                .catch((err) => {
-                  safeWriteStdin(
-                    `${JSON.stringify({
-                      type: "rpc_response",
-                      id: msg.id,
-                      error: err instanceof Error ? err.message : String(err),
-                    })}\n`,
-                  );
-                });
-            } else if (msg.type === "result") {
-              if (!msg.ok) {
-                finish(() => reject(new Error(String(msg.error ?? "Widget execution failed"))));
-                return;
-              }
-              const rawTreeJson = JSON.stringify(msg.tree ?? null);
-              const treeBytes = Buffer.byteLength(rawTreeJson, "utf8");
-              if (treeBytes > WIDGET_LIMITS.treeBytes) {
-                finish(() =>
-                  reject(
-                    new Error(
-                      `Widget UI tree (${treeBytes} bytes) exceeded the ${WIDGET_LIMITS.treeBytes}-byte limit.`,
-                    ),
-                  ),
-                );
-                return;
-              }
-              let validatedTree: WidgetUiNode;
-              try {
-                validatedTree = decodeWidgetUiNode(msg.tree);
-              } catch (validationErr) {
-                finish(() =>
-                  reject(
-                    new Error(
-                      `Widget "${request.slug}" returned an invalid WidgetUiNode tree: ${
-                        validationErr instanceof Error ? validationErr.message : String(validationErr)
-                      }`,
-                    ),
-                  ),
-                );
-                return;
-              }
-              const nodeCount = countWidgetTreeNodes(validatedTree);
-              if (nodeCount > WIDGET_LIMITS.treeNodes) {
-                finish(() =>
-                  reject(
-                    new Error(
-                      `Widget UI tree (${nodeCount} nodes) exceeded the ${WIDGET_LIMITS.treeNodes}-node limit.`,
-                    ),
-                  ),
-                );
-                return;
-              }
-              finish(() =>
-                resolve({
-                  data: msg.data,
-                  tree: validatedTree,
-                  durationMs: Number(msg.durationMs ?? Math.max(1, epochMillis() - startMs)),
-                }),
-              );
+            if (msg === null || typeof msg !== "object" || Array.isArray(msg)) {
+              appendDiagnosticStdout(line);
+              continue;
             }
+            handleMessage(msg as Record<string, unknown>);
           }
         });
-
-        safeWriteStdin(
-          `${JSON.stringify({
-            type: "run",
-            slug: request.slug,
-            files: request.files,
-            size: request.size,
-            config: request.config,
-            capabilities: request.approvedCapabilities,
-            limits: WIDGET_LIMITS,
-          })}\n`,
-        );
       });
     } finally {
+      runAbort.abort();
       try {
         NodeFS.rmSync(emptyCwd, { recursive: true, force: true, maxRetries: 6, retryDelay: 40 });
       } catch {
         // On Windows, a just-killed child process may briefly hold its cwd handle; clean up asynchronously.
         setTimeout(() => {
           try {
-            NodeFS.rmSync(emptyCwd, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+            NodeFS.rmSync(emptyCwd, {
+              recursive: true,
+              force: true,
+              maxRetries: 3,
+              retryDelay: 50,
+            });
           } catch {
             // ignore temp cleanup failure
           }
@@ -1376,41 +2057,75 @@ export class SubprocessWidgetSandbox implements WidgetSandbox {
     }
   }
 
+  /**
+   * Runs one host call and returns the body of its response line. It never rejects and never
+   * passes a host error to the widget: only a `WidgetHostCallError` message crosses over, and
+   * the value is plain JSON, so no host object or promise can.
+   */
+  private async answerHostCall(
+    request: WidgetExecutionRequest,
+    method: string,
+    params: Record<string, unknown>,
+    signal: AbortSignal,
+  ): Promise<string> {
+    try {
+      const value = await this.handleHostRpc(request, method, params, signal);
+      const valueJson = JSON.stringify(value);
+      if (valueJson === undefined) return `"ok":true`;
+      if (Buffer.byteLength(valueJson, "utf8") > MAX_HOST_CALL_RESPONSE_BYTES) {
+        throw new WidgetHostCallError({
+          message: "Host response exceeded the widget bridge size limit.",
+        });
+      }
+      return `"ok":true,"value":${valueJson}`;
+    } catch (err) {
+      if (isWidgetHostCallError(err)) {
+        return `"ok":false,"error":${JSON.stringify(err.message.slice(0, MAX_WIDGET_ERROR_CHARS))}`;
+      }
+      this.reportHostError(request.slug, method, err);
+      const label = /^[A-Za-z0-9.]{1,40}$/u.test(method) ? method : "unknown";
+      return `"ok":false,"error":${JSON.stringify(`Host call "${label}" failed.`)}`;
+    }
+  }
+
   private async handleHostRpc(
     request: WidgetExecutionRequest,
     method: string,
     params: Record<string, unknown>,
+    signal: AbortSignal,
   ): Promise<unknown> {
     const caps = request.approvedCapabilities;
     switch (method) {
       case "echo.getState": {
-        if (!caps.echoRead) throw new Error("Capability 'echoRead' is not approved.");
+        requireCapability(caps.echoRead, "echoRead");
         return request.bridge.readEchoState();
       }
 
       case "echo.spaces": {
-        if (!caps.echoRead) throw new Error("Capability 'echoRead' is not approved.");
-        const state = await request.bridge.readEchoState();
+        requireCapability(caps.echoRead, "echoRead");
+        const state = await request.bridge.readEchoState("spaces");
         return Array.isArray(state.spaces) ? state.spaces : [];
       }
 
       case "echo.goals": {
-        if (!caps.echoRead) throw new Error("Capability 'echoRead' is not approved.");
-        const state = await request.bridge.readEchoState();
+        requireCapability(caps.echoRead, "echoRead");
+        const state = await request.bridge.readEchoState("goals");
         return Array.isArray(state.goals) ? state.goals : [];
       }
 
       case "echo.checks": {
-        if (!caps.echoRead) throw new Error("Capability 'echoRead' is not approved.");
-        const state = await request.bridge.readEchoState();
+        requireCapability(caps.echoRead, "echoRead");
+        const state = await request.bridge.readEchoState("checks");
         return Array.isArray(state.checks) ? state.checks : [];
       }
 
       case "echo.actions": {
-        if (!caps.echoRead) throw new Error("Capability 'echoRead' is not approved.");
-        const state = await request.bridge.readEchoState();
+        requireCapability(caps.echoRead, "echoRead");
+        const statusFilter =
+          typeof params.status === "string" && params.status.length > 0 ? params.status : undefined;
+        if (statusFilter !== undefined && !isActionStatus(statusFilter)) return [];
+        const state = await request.bridge.readEchoState("actions", statusFilter);
         const actions = Array.isArray(state.actions) ? state.actions : [];
-        const statusFilter = typeof params.status === "string" && params.status.length > 0 ? params.status : null;
         if (!statusFilter) return actions;
         return actions.filter(
           (item) =>
@@ -1421,15 +2136,16 @@ export class SubprocessWidgetSandbox implements WidgetSandbox {
       }
 
       case "t3.getState": {
-        if (!caps.t3Read) throw new Error("Capability 't3Read' is not approved.");
+        requireCapability(caps.t3Read, "t3Read");
         return request.bridge.readT3State();
       }
 
       case "t3.threads": {
-        if (!caps.t3Read) throw new Error("Capability 't3Read' is not approved.");
+        requireCapability(caps.t3Read, "t3Read");
         const state = await request.bridge.readT3State();
         const threads = Array.isArray(state.threads) ? state.threads : [];
-        const statusFilter = typeof params.status === "string" && params.status.length > 0 ? params.status : null;
+        const statusFilter =
+          typeof params.status === "string" && params.status.length > 0 ? params.status : null;
         if (!statusFilter) return threads;
         return threads.filter(
           (item) =>
@@ -1440,10 +2156,11 @@ export class SubprocessWidgetSandbox implements WidgetSandbox {
       }
 
       case "t3.pullRequests": {
-        if (!caps.t3Read) throw new Error("Capability 't3Read' is not approved.");
+        requireCapability(caps.t3Read, "t3Read");
         const state = await request.bridge.readT3State();
         const prs = Array.isArray(state.pullRequests) ? state.pullRequests : [];
-        const stateFilter = typeof params.state === "string" && params.state.length > 0 ? params.state : null;
+        const stateFilter =
+          typeof params.state === "string" && params.state.length > 0 ? params.state : null;
         if (!stateFilter) return prs;
         return prs.filter(
           (item) =>
@@ -1454,10 +2171,11 @@ export class SubprocessWidgetSandbox implements WidgetSandbox {
       }
 
       case "t3.issues": {
-        if (!caps.t3Read) throw new Error("Capability 't3Read' is not approved.");
+        requireCapability(caps.t3Read, "t3Read");
         const state = await request.bridge.readT3State();
         const issues = Array.isArray(state.issues) ? state.issues : [];
-        const stateFilter = typeof params.state === "string" && params.state.length > 0 ? params.state : null;
+        const stateFilter =
+          typeof params.state === "string" && params.state.length > 0 ? params.state : null;
         if (!stateFilter) return issues;
         return issues.filter(
           (item) =>
@@ -1468,47 +2186,70 @@ export class SubprocessWidgetSandbox implements WidgetSandbox {
       }
 
       case "t3.usage": {
-        if (!caps.t3Read) throw new Error("Capability 't3Read' is not approved.");
+        requireCapability(caps.t3Read, "t3Read");
         const state = await request.bridge.readT3State();
         return Array.isArray(state.usage) ? state.usage : [];
       }
 
       case "t3.environments": {
-        if (!caps.t3Read) throw new Error("Capability 't3Read' is not approved.");
+        requireCapability(caps.t3Read, "t3Read");
         const t3State = await request.bridge.readT3State();
         if (Array.isArray(t3State.environments)) {
           return t3State.environments;
         }
-        const echoState = await request.bridge.readEchoState();
+        const echoState = await request.bridge.readEchoState("environments");
         return Array.isArray(echoState.environments) ? echoState.environments : [];
       }
 
       case "http.get":
       case "http.getJson":
       case "http.getText": {
-        const allowed = caps.http ?? [];
-        const rawUrl = String(params.url ?? "");
-        const url = await assertAllowedHttpUrl(rawUrl, allowed);
-        const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), 5_000);
+        let target: Awaited<ReturnType<typeof resolveAllowedHttpTarget>>;
         try {
-          const headers =
-            params.headers && typeof params.headers === "object" && !Array.isArray(params.headers)
-              ? (params.headers as Record<string, string>)
-              : {};
-          const res = await this.httpFetcher(url, headers, controller.signal);
-          if (Buffer.byteLength(res.text, "utf8") > WIDGET_LIMITS.dataBytes) {
-            throw new Error("HTTP response exceeded widget data limit.");
+          target = await resolveAllowedHttpTarget(
+            typeof params.url === "string" ? params.url : "",
+            caps.http ?? [],
+          );
+        } catch (err) {
+          throw toWidgetUrlError(err);
+        }
+        const headers = sanitizeWidgetRequestHeaders(params.headers);
+        const timeout = AbortSignal.timeout(HTTP_TIMEOUT_MS);
+        let res: WidgetHttpResponse;
+        try {
+          res = await this.httpFetcher(target.url, headers, AbortSignal.any([signal, timeout]), {
+            addresses: target.addresses,
+          });
+        } catch (err) {
+          if (isWidgetHostCallError(err)) throw err;
+          if (timeout.aborted) {
+            throw new WidgetHostCallError({
+              message: `HTTP request to ${target.url.origin} timed out.`,
+            });
           }
-          if (method === "http.get") {
-            return { status: res.status, text: res.text };
-          }
-          if (!res.ok) {
-            throw new Error(`HTTP ${res.status} from ${url.origin}`);
-          }
-          return method === "http.getJson" ? JSON.parse(res.text) : res.text;
-        } finally {
-          clearTimeout(timer);
+          this.reportHostError(request.slug, method, err);
+          throw new WidgetHostCallError({
+            message: `HTTP request to ${target.url.origin} failed.`,
+          });
+        }
+        const status = Number.isInteger(res.status) ? res.status : 0;
+        if (
+          typeof res.text !== "string" ||
+          Buffer.byteLength(res.text, "utf8") > WIDGET_LIMITS.dataBytes
+        ) {
+          throw new WidgetHostCallError({ message: "HTTP response exceeded widget data limit." });
+        }
+        if (method === "http.get") {
+          return { status, text: res.text };
+        }
+        if (!res.ok) {
+          throw new WidgetHostCallError({ message: `HTTP ${status} from ${target.url.origin}` });
+        }
+        if (method === "http.getText") return res.text;
+        try {
+          return JSON.parse(res.text) as unknown;
+        } catch {
+          throw new WidgetHostCallError({ message: "HTTP response was not valid JSON." });
         }
       }
 
@@ -1522,14 +2263,14 @@ export class SubprocessWidgetSandbox implements WidgetSandbox {
             : {};
         const matched = allowed.some((spec) => spec.server === server && spec.tool === tool);
         if (!matched) {
-          throw new Error(
-            `MCP tool "${server}:${tool}" is not declared in approved capabilities.mcp.`,
-          );
+          throw new WidgetHostCallError({
+            message: `MCP tool "${server}:${tool}" is not declared in approved capabilities.mcp.`,
+          });
         }
         if (!request.bridge.callMcpTool) {
-          throw new Error(
-            `MCP tool bridge is not configured on this host (cannot call "${server}:${tool}").`,
-          );
+          throw new WidgetHostCallError({
+            message: `MCP tool bridge is not configured on this host (cannot call "${server}:${tool}").`,
+          });
         }
         return request.bridge.callMcpTool(server, tool, args);
       }
@@ -1545,9 +2286,9 @@ export class SubprocessWidgetSandbox implements WidgetSandbox {
             spec.args.every((a, i) => a === args[i]),
         );
         if (!matched) {
-          throw new Error(
-            `Exec command "${command} ${args.join(" ")}" is not in the approved capabilities.exec allowlist.`,
-          );
+          throw new WidgetHostCallError({
+            message: `Exec command "${command} ${args.join(" ")}" is not in the approved capabilities.exec allowlist.`,
+          });
         }
         // Strictly non-shell execution (shell: false) with exact approved command & args and scrubbed env
         try {
@@ -1558,6 +2299,7 @@ export class SubprocessWidgetSandbox implements WidgetSandbox {
             encoding: "utf8",
             env: buildScrubbedSafeEnv(),
             windowsHide: true,
+            signal,
           });
           return { exitCode: 0, stdout, stderr };
         } catch (err) {
@@ -1574,12 +2316,18 @@ export class SubprocessWidgetSandbox implements WidgetSandbox {
               stderr: String(execErr.stderr ?? ""),
             };
           }
-          throw err;
+          // Spawn failures and timeouts carry host paths and system error text.
+          this.reportHostError(request.slug, method, err);
+          throw new WidgetHostCallError({
+            message: execErr.killed
+              ? "Exec command was stopped: it exceeded its time or output limit."
+              : "Exec command could not be run on this host.",
+          });
         }
       }
 
       default:
-        throw new Error(`Unknown widget host RPC method: ${method}`);
+        throw new WidgetHostCallError({ message: "Unknown widget host RPC method." });
     }
   }
 }

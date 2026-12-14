@@ -18,7 +18,7 @@ import {
   useFormattingLocale,
   useUsage,
 } from "../t3";
-import { buildUsageLimits, type UsageLimitGroup } from "./usageLimitsWidget.logic";
+import { buildUsageLimits, type UsageLimitGroup } from "./UsageAndLimitsWidget.logic";
 
 type UsagePreferences = ReturnType<typeof readUsagePagePreferences>;
 

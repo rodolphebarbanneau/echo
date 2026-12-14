@@ -93,7 +93,8 @@ export function BoardTabRenameInput({ board }: { readonly board: Board }) {
           onChange={(event) => setDraft(event.target.value)}
           onBlur={() => void commit()}
           onKeyDown={(event) => {
-            if (event.nativeEvent.isComposing || (event.key !== "Enter" && event.key !== "Escape")) return;
+            if (event.nativeEvent.isComposing || (event.key !== "Enter" && event.key !== "Escape"))
+              return;
             event.preventDefault();
             event.stopPropagation();
             cancelOnBlur.current = event.key === "Escape";

@@ -2,7 +2,7 @@ import type { SpaceId } from "@echo/contracts";
 import { useNavigate } from "@tanstack/react-router";
 import { useEcho } from "../EchoProvider";
 import { BreadcrumbTrigger } from "../components/BreadcrumbMenu";
-import { Breadcrumb } from "../components/WorkspacePath";
+import { Breadcrumb } from "../components/ScopePath";
 import { orchestratorDestination } from "../routes/echoRoutes";
 import { SpacePicker } from "../sidebar/SpaceSwitcher";
 import { pendingActionCounts } from "../sidebar/spacePicker";

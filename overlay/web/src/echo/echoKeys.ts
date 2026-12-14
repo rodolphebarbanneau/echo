@@ -1,5 +1,5 @@
 /**
- * Keyboard triage and navigation shortcuts for `/echo/*` routes (Spec 5.5).
+ * Keyboard triage and navigation shortcuts for `/echo/*` routes.
  * Active ONLY when the current route starts with `/echo` AND no editable element,
  * dialog, sheet, or command palette has focus — never collides with T3 Code's
  * modifier-key default bindings or native thread views.
@@ -28,7 +28,7 @@ export interface EchoShortcutReferenceItem {
   readonly group: "Triage" | "Navigate" | "Overview";
 }
 
-export const ECHO_SPEC_SHORTCUT_ITEMS: ReadonlyArray<EchoShortcutReferenceItem> = [
+export const SHORTCUT_ITEMS: ReadonlyArray<EchoShortcutReferenceItem> = [
   { keys: ["J", "K"], label: "Next / previous Action", group: "Triage" },
   { keys: ["1–9"], label: "Pick option", group: "Triage" },
   { keys: ["Enter"], label: "Take recommended / first option", group: "Triage" },
@@ -52,11 +52,9 @@ export const ECHO_SPEC_SHORTCUT_ITEMS: ReadonlyArray<EchoShortcutReferenceItem> 
 const POPUP_SELECTOR =
   '[data-slot="popover-popup"], [data-slot="menu-popup"], [data-slot="select-popup"], [data-slot="combobox-popup"]';
 
-const MODAL_OR_PALETTE_SELECTOR =
-  `[data-app-modal], [role="dialog"], [role="alertdialog"], [data-slot="dialog-popup"], [data-slot="sheet-popup"], ${POPUP_SELECTOR}, [cmdk-root]`;
+const MODAL_OR_PALETTE_SELECTOR = `[data-app-modal], [role="dialog"], [role="alertdialog"], [data-slot="dialog-popup"], [data-slot="sheet-popup"], ${POPUP_SELECTOR}, [cmdk-root]`;
 
-const ACTIVE_OVERLAY_SELECTOR =
-  `[data-app-modal], :is(${POPUP_SELECTOR}):not([data-closed]):not([hidden])`;
+const ACTIVE_OVERLAY_SELECTOR = `[data-app-modal], :is(${POPUP_SELECTOR}):not([data-closed]):not([hidden])`;
 
 const INTERACTIVE_ENTER_SELECTOR =
   'button, a[href], summary, [role="button"], [role="menuitem"], [role="checkbox"], [role="option"], [role="tab"], [role="switch"], [role="radio"]';
@@ -96,10 +94,17 @@ export function isEditableOrModalActive(target: EventTarget | null): boolean {
     return true;
   }
   const contentEditableAttr = el.getAttribute?.("contenteditable");
-  if (contentEditableAttr === "" || contentEditableAttr === "true" || contentEditableAttr === "plaintext-only") {
+  if (
+    contentEditableAttr === "" ||
+    contentEditableAttr === "true" ||
+    contentEditableAttr === "plaintext-only"
+  ) {
     return true;
   }
-  if (el.closest?.('[role="textbox"], [role="combobox"], [role="searchbox"]') || el.closest?.(MODAL_OR_PALETTE_SELECTOR)) {
+  if (
+    el.closest?.('[role="textbox"], [role="combobox"], [role="searchbox"]') ||
+    el.closest?.(MODAL_OR_PALETTE_SELECTOR)
+  ) {
     return true;
   }
   return false;
@@ -169,7 +174,7 @@ export function dispatchEchoKey(
       return true;
     case "e":
     case "E":
-      // Spec 5.5: E is primary shortcut for snooze ("Set it for later").
+      // E is primary shortcut for snooze ("Set it for later").
       if (handlers.onSnooze) {
         handlers.onSnooze();
         return true;
@@ -181,7 +186,7 @@ export function dispatchEchoKey(
       return false;
     case "s":
     case "S":
-      // Secondary snooze alias for compatibility.
+      // S also snoozes, but never toggles evidence.
       if (!handlers.onSnooze) return false;
       handlers.onSnooze();
       return true;

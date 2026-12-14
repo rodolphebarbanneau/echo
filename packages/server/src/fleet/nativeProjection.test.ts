@@ -159,8 +159,11 @@ describe("Native worker projection", () => {
       { runs },
     );
     expect(second.runs).toEqual(runs.slice(23));
-    const legacy = { ...range, after: { ...after, ordinal: null, resultDigest: null } };
-    expect(workerRunSelection(legacy, { runs }).runs[0]).toEqual(runs[2]);
+    const cursorWithoutOrdinal = {
+      ...range,
+      after: { ...after, ordinal: null, resultDigest: null },
+    };
+    expect(workerRunSelection(cursorWithoutOrdinal, { runs }).runs[0]).toEqual(runs[2]);
   });
 
   it("preserves concurrent requests, feedback and subagent provenance without projecting secrets", async () => {

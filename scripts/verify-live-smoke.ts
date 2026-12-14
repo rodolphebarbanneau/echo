@@ -194,14 +194,16 @@ async function main(): Promise<void> {
         pendingOperations: number;
       }>("echo.orchestrator.work", { spaceId: scope });
       assert(
-        work.workers.length === 0 && work.results.length === 0 &&
-          work.pendingReports === 0 && work.pendingOperations === 0,
+        work.workers.length === 0 &&
+          work.results.length === 0 &&
+          work.pendingReports === 0 &&
+          work.pendingOperations === 0,
         "Expected an empty worker overview before any native conversation is started.",
       );
     }
     console.log("[smoke] PASS: Root and Space worker overviews loaded before provider setup.");
 
-    // 6. Verify loopback-only MCP endpoint + per-space bearer token + I1/I7/I10
+    // 6. Verify loopback-only MCP endpoint + per-space bearer token and tool boundaries
     // A Space is provider-independent until its first orchestrator conversation.
     await rpcCall("echo.orchestrator.ensureThread", { mutationId: "smoke_thread", spaceId });
     const mcpConfigPath = Path.join(echoHome, "orchestrators", spaceId, ".mcp.json");
@@ -236,15 +238,15 @@ async function main(): Promise<void> {
     assert(toolNames.includes("echo_build_widget"), "MCP tools/list missing echo_build_widget");
     assert(
       !toolNames.includes("echo_mark_check_met"),
-      "I1 violation: echo_mark_check_met exposed!",
+      "Out-of-scope tool: echo_mark_check_met exposed!",
     );
     assert(
       !toolNames.includes("echo_route"),
-      "I7 violation: space token should not expose echo_route",
+      "Out-of-scope tool: space token should not expose echo_route",
     );
     assert(
       !toolNames.includes("echo_upsert_widget"),
-      "I7 violation: space token should not expose widget-builder-only echo_upsert_widget",
+      "Out-of-scope tool: space token should not expose widget-builder-only echo_upsert_widget",
     );
     const createActionTool = mcpListBody.result.tools.find((t) => t.name === "echo_create_action");
     assert(
@@ -315,7 +317,12 @@ async function main(): Promise<void> {
     try {
       await fixture.finish();
     } finally {
-      await Fs.promises.rm(tmpDir, { recursive: true, force: true, maxRetries: 8, retryDelay: 250 });
+      await Fs.promises.rm(tmpDir, {
+        recursive: true,
+        force: true,
+        maxRetries: 8,
+        retryDelay: 250,
+      });
     }
   }
 }

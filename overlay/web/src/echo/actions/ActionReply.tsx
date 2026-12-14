@@ -39,8 +39,8 @@ interface Draft {
 const drafts = new Map<string, Draft>();
 
 export function useActionDrafts(action: Action | null) {
-  const { activeMasterEnvironmentId } = useEcho();
-  const key = JSON.stringify([activeMasterEnvironmentId, action?.id, action?.payloadDigest]);
+  const { activeHostEnvironmentId } = useEcho();
+  const key = JSON.stringify([activeHostEnvironmentId, action?.id, action?.payloadDigest]);
   const [question, setQuestion] = useState(() => drafts.get(key)?.question ?? "");
   const [answer, setAnswer] = useState(() => drafts.get(key)?.answer ?? "");
   const [stepIndex, setStepIndex] = useState(() => drafts.get(key)?.stepIndex ?? 0);
@@ -139,8 +139,8 @@ export function ActionReply({
   readonly onAnswer: (text: string) => Promise<void>;
   readonly orbit?: boolean;
 }) {
-  const { activeMasterEnvironmentId } = useEcho();
-  const environmentId = activeMasterEnvironmentId ?? action.environmentId;
+  const { activeHostEnvironmentId } = useEcho();
+  const environmentId = activeHostEnvironmentId ?? action.environmentId;
   const step = asking ? null : editor;
   const draft = asking ? drafts.question : (step?.text ?? drafts.answer);
   const edit = asking ? drafts.setQuestion : (step?.edit ?? drafts.setAnswer);
@@ -159,7 +159,11 @@ export function ActionReply({
     }
   };
   const render = (speech?: TextFieldSpeech) => (
-    <div className={composerMainSurfaceClassName()} data-action-reply="" data-chat-composer-main-surface="true">
+    <div
+      className={composerMainSurfaceClassName()}
+      data-action-reply=""
+      data-chat-composer-main-surface="true"
+    >
       {attachedNote && (
         <div className="mx-3 mt-2.5 flex items-center gap-2 rounded-lg border border-border bg-muted px-2.5 py-1 text-xs">
           <PaperclipIcon className="size-3.5 shrink-0 text-muted-foreground" />

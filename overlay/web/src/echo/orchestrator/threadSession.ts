@@ -1,5 +1,12 @@
-import type { EchoClientState } from "@echo/client-runtime/sync";
-import { ECHO_RPC_METHODS, type EnvironmentId, type SpaceId, type ThreadId } from "@echo/contracts";
+import type { EchoClientState } from "@echo/client/sync";
+import {
+  ECHO_RPC_METHODS,
+  echoProviderReady,
+  type EchoProviderCandidate,
+  type EnvironmentId,
+  type SpaceId,
+  type ThreadId,
+} from "@echo/contracts";
 import {
   resolveThreadListRowStatus,
   type ThreadListRowStatusInput,
@@ -15,6 +22,32 @@ const requests = new WeakMap<EnsureThread, Map<string, Promise<ThreadIdentity>>>
 
 export function sessionKey(environmentId: EnvironmentId | null, spaceId: SpaceId | null) {
   return JSON.stringify([environmentId, spaceId]);
+}
+
+// Only a loaded provider list on this Master can rule out starting a conversation.
+// The server still owns account selection and validation of a Space's saved profile.
+export function hostProviderReady(
+  providers: ReadonlyMap<EnvironmentId, readonly EchoProviderCandidate[]>,
+  masterId: EnvironmentId | null,
+) {
+  return masterId ? providers.get(masterId)?.some(echoProviderReady) : undefined;
+}
+
+export function sessionStartError(
+  ready: boolean | undefined,
+  result: {
+    readonly error?: string;
+    readonly startedReady?: boolean;
+    readonly retry?: boolean;
+  } | null,
+) {
+  if (result?.retry) return null;
+  // A manual retry or startup before provider discovery can fail. Retry once
+  // when the Master first reports a usable account, without polling on pushes.
+  if (result?.error && (result.startedReady || !ready)) return result.error;
+  return ready === false
+    ? "Choose an enabled, signed-in Claude Code or Codex account in Settings → Providers on the Master."
+    : null;
 }
 
 /** A composer and a newly opened conversation may initialize the same thread concurrently. */

@@ -1,6 +1,13 @@
-import { selectActiveSpaces } from "@echo/client-runtime/state/spaces";
+import { selectActiveSpaces } from "@echo/client/state/spaces";
 import type { ActionId, SpaceId } from "@echo/contracts";
-import { useLayoutEffect, useRef, useState, type MouseEvent, type ReactNode } from "react";
+import {
+  useLayoutEffect,
+  useRef,
+  useState,
+  type KeyboardEvent,
+  type MouseEvent,
+  type ReactNode,
+} from "react";
 import { contextMenuSourceOf, ensureLocalApi, randomUUID, useGT, useMessages } from "../t3";
 import { useEcho } from "../EchoProvider";
 import {
@@ -22,7 +29,7 @@ import {
 import { OutlineGroup, outlineGroupItems } from "./OutlineGroup";
 import { OutlineGroupDialog, useUngroupLabel } from "./OutlineGroupDialog";
 import type { OutlineMove } from "./outlineSort";
-import { SortableOutline } from "./SortableOutline";
+import { SortableOutline, type SortableOutlineHeightModel } from "./SortableOutline";
 import { useSidebarOutline, type OutlineSection } from "./useSidebarOutline";
 
 interface MenuItem {
@@ -40,7 +47,19 @@ export interface RowCommands {
   swap?: { up?: string | undefined; down?: string | undefined };
 }
 
-export type RowRenderer = (row: OutlineRow, menu: () => RowCommands) => ReactNode;
+export interface RowRenderState {
+  readonly hydrated: boolean;
+  readonly placeholderHeight: number;
+  readonly onMenuOpenChange: (key: string, open: boolean) => void;
+}
+
+export type RowRenderer = (
+  row: OutlineRow,
+  menu: () => RowCommands,
+  renderState: RowRenderState,
+) => ReactNode;
+
+const EMPTY_STRING_SET: ReadonlySet<string> = new Set();
 
 interface Props {
   name: OutlineSection;
@@ -61,6 +80,22 @@ export function useSectionRows({ name, spaceId, ids, selected, searching }: Prop
             .map((s) => String(s.id)),
         )
       : undefined;
+
+  if (!storage.saved.length && name !== "spaces") {
+    const rows = visibleOutline(ids, selected ?? null, searching);
+    return {
+      ...storage,
+      tree: ids,
+      filtered: ids,
+      rows,
+      pinned,
+      name,
+      searching,
+      selected,
+      count: ids.length,
+    };
+  }
+
   const visible = new Set(ids);
   // A scoped detail queue or a snooze must not erase the other saved placements.
   const stored =
@@ -86,45 +121,81 @@ export function useSectionRows({ name, spaceId, ids, selected, searching }: Prop
           ...selectActiveSpaces(state).map((space) => space.id),
           ...retained.filter((id) => state.spaces.get(id as SpaceId)?.status !== "active"),
         ]
-      : [...ids, ...retained];
+      : retained.length
+        ? [...ids, ...retained]
+        : ids;
   const tree = reconcileOutline(stored, sourceIds, pinned);
   const filtered =
-    retained.length || searching ? filterOutline(tree, (id) => visible.has(id)) : tree;
+    retained.length || (searching && (stored.length > 0 || name === "spaces"))
+      ? filterOutline(tree, (id) => visible.has(id))
+      : tree;
   const rows = visibleOutline(filtered, selected ?? null, searching);
   return { ...storage, tree, filtered, rows, pinned, name, searching, selected, count: ids.length };
 }
 
 type Edit = { source: string; target?: string; kind: "add" | "rename" | "dissolve" };
 
+function resolveActiveGroups(rows: readonly OutlineRow[], selected: string | null | undefined) {
+  if (!selected) return EMPTY_STRING_SET;
+  let hasParent = false;
+  for (const row of rows) {
+    if (row.parent !== null) {
+      hasParent = true;
+      break;
+    }
+  }
+  if (!hasParent) return EMPTY_STRING_SET;
+  const parentByKey = new Map<string, string | null>();
+  for (const row of rows) {
+    parentByKey.set(row.key, row.parent);
+  }
+  const active = new Set<string>();
+  for (let parent = parentByKey.get(selected); parent; parent = parentByKey.get(parent)) {
+    active.add(parent);
+  }
+  return active.size > 0 ? active : EMPTY_STRING_SET;
+}
+
 export function SidebarOutline({
   model,
+  anchorHint,
+  onRegisterScrollSync,
+  heightModel,
   children,
 }: {
   model: ReturnType<typeof useSectionRows>;
+  anchorHint?: number | null | undefined;
+  onRegisterScrollSync?: ((fn: (() => void) | null) => void) | undefined;
+  heightModel?: SortableOutlineHeightModel | undefined;
   children: RowRenderer;
 }) {
   const gt = useGT();
   const m = useMessages();
-  const { name, tree, rows, pinned, save, searching, saved, selected, count } = model;
+  const { name, tree, filtered, rows, pinned, save, searching, saved, selected, count } = model;
   const ungroupLabel = useUngroupLabel(name);
   const [dialog, setDialog] = useState<Edit | null>(null);
+  const [menuOpenKey, setMenuOpenKey] = useState<string | null>(null);
   const list = useRef<HTMLUListElement>(null);
-  const visible = new Map(rows.map((row) => [row.key, row]));
-  const allRows = visibleOutline(tree, null, true);
-  const groups = visibleOutline(model.filtered, null, true).filter((row) => row.group);
-  const byKey = new Map(allRows.map((row) => [row.key, row]));
+
+  const activeGroups = resolveActiveGroups(rows, selected);
+  const hasGroups = tree.some((entry) => typeof entry !== "string");
+  const allRows = hasGroups ? visibleOutline(tree, null, true) : null;
+  const byKey = allRows ? new Map(allRows.map((row) => [row.key, row])) : null;
+  const flatKeys = allRows ? null : new Set(tree.map(entryId));
+  const groups = hasGroups ? visibleOutline(filtered, null, true).filter((row) => row.group) : [];
+
+  const lookupRow = (key: string): OutlineRow | undefined => {
+    if (byKey) return byKey.get(key);
+    if (!flatKeys?.has(key)) return undefined;
+    return { key, group: null, parent: null, depth: 0, count: 1, ordinal: 0 };
+  };
+
   const isPinned = (row: OutlineRow) =>
     pinned?.has(row.group ? leafIds(row.group.children)[0]! : row.key);
-  const activeGroups = new Set<string>();
-  for (
-    let parent = selected && byKey.get(selected)?.parent;
-    parent;
-    parent = byKey.get(parent)?.parent
-  )
-    activeGroups.add(parent);
+
   const canMove = ({ source, target, side }: OutlineMove) => {
-    const from = byKey.get(source);
-    const to = byKey.get(target);
+    const from = lookupRow(source);
+    const to = lookupRow(target);
     if (!from || !to || source === target) return false;
     // Ordering respects the pinned partition. Explicit membership changes may
     // promote a group or take a Space out of a group containing pinned siblings.
@@ -157,14 +228,14 @@ export function SidebarOutline({
   const move = (drop: OutlineMove) => {
     if (!canMove(drop)) return;
     const { source, target, side } = drop;
-    if (side === "inside" && !byKey.get(target)?.group) {
+    if (side === "inside" && !lookupRow(target)?.group) {
       setDialog({ source, target, kind: "add" });
     } else {
       // When the card joins a collapsed group, return focus to its visible heading.
       let focus = source;
-      let parent = side === "inside" ? target : byKey.get(target)?.parent;
+      let parent = side === "inside" ? target : lookupRow(target)?.parent;
       while (parent && source !== selected) {
-        const row = byKey.get(parent);
+        const row = lookupRow(parent);
         if (row?.group?.collapsed) focus = parent;
         parent = row?.parent;
       }
@@ -175,7 +246,7 @@ export function SidebarOutline({
     groups
       .filter(
         (dest) =>
-          dest.key !== byKey.get(key)?.parent &&
+          dest.key !== lookupRow(key)?.parent &&
           canMove({ source: key, target: dest.key, side: "inside" }),
       )
       .map((dest) => dest.group!)
@@ -288,6 +359,7 @@ export function SidebarOutline({
   };
   const submit = (edit: Edit, title: string, existing?: SidebarGroup) => {
     setDialog(null);
+    const visible = new Set(rows.map((row) => row.key));
     const { source, target } = edit;
     if (
       !visible.has(source) ||
@@ -308,6 +380,71 @@ export function SidebarOutline({
         );
     commit(next, source);
   };
+  const handleRowContextMenu = (e: MouseEvent<HTMLLIElement>, row: OutlineRow) => {
+    if (!row.group) void openMenu(e, row);
+  };
+  const handleRowKeyDown = (e: KeyboardEvent<HTMLLIElement>, row: OutlineRow) => {
+    if (
+      searching ||
+      !e.currentTarget.contains(e.target as Node) ||
+      !e.altKey ||
+      e.ctrlKey ||
+      e.metaKey ||
+      e.shiftKey ||
+      !e.key.startsWith("Arrow")
+    )
+      return;
+    e.preventDefault();
+    e.stopPropagation();
+    const { key, parent } = row;
+    if (e.key === "ArrowUp") step(key, -1);
+    if (e.key === "ArrowDown") step(key, 1);
+    if (e.key === "ArrowLeft" && parent) move({ source: key, target: parent, side: "after" });
+    const prev = neighbor(key, -1);
+    if (e.key === "ArrowRight" && prev) move({ source: key, target: prev, side: "inside" });
+  };
+  const [stableMenuOpenChange] = useState(
+    () => (key: string, open: boolean) =>
+      setMenuOpenKey((current) => (open ? key : current === key ? null : current)),
+  );
+  const renderRow = (row: OutlineRow, hydrated: boolean, placeholderHeight: number) => {
+    if (row.group) {
+      if (!hydrated) {
+        const collapsed = row.group.collapsed && !searching;
+        return (
+          <button
+            type="button"
+            className="flex h-9 w-full min-w-0 items-center truncate rounded-md ps-1.5 pe-2.5 pt-1 text-left text-sm font-medium text-sidebar-foreground/75"
+            data-sidebar-row={row.key}
+            data-sidebar-parent={row.parent ?? "section:" + name}
+            aria-keyshortcuts="Alt+ArrowUp Alt+ArrowDown Alt+ArrowLeft Alt+ArrowRight"
+            aria-expanded={!collapsed}
+            disabled={searching}
+            onClick={() => changeGroup(row.key, "toggle")}
+          >
+            {row.group.name}
+          </button>
+        );
+      }
+      return (
+        <OutlineGroup
+          key={row.key}
+          row={row}
+          section={name}
+          active={activeGroups.has(row.key)}
+          searching={searching}
+          commands={() => commands(row)}
+          toggle={() => changeGroup(row.key, "toggle")}
+          onMenuOpenChange={(open) => stableMenuOpenChange(row.key, open)}
+        />
+      );
+    }
+    return children(row, () => commands(row), {
+      hydrated,
+      placeholderHeight,
+      onMenuOpenChange: stableMenuOpenChange,
+    });
+  };
   return (
     <>
       <SortableOutline
@@ -315,62 +452,24 @@ export function SidebarOutline({
         rows={rows}
         enabled={!searching && !dialog}
         actions={name === "actions"}
+        count={count}
+        selected={selected}
+        pinnedKey={menuOpenKey}
+        anchorHint={anchorHint}
+        onRegisterScrollSync={onRegisterScrollSync}
+        heightModel={heightModel}
         activeGroups={activeGroups}
         canMove={canMove}
         move={move}
-        attributes={(row) => {
-          const { key, group, parent } = row;
-          const action = name === "actions" && !group;
-          return {
-            role: action ? "listitem" : "presentation",
-            "aria-posinset": action ? row.ordinal : undefined,
-            "aria-setsize": action ? count : undefined,
-            onContextMenu: group ? undefined : (e) => void openMenu(e, row),
-            onKeyDown: (e) => {
-              if (
-                searching ||
-                !e.currentTarget.contains(e.target as Node) ||
-                !e.altKey ||
-                e.ctrlKey ||
-                e.metaKey ||
-                e.shiftKey ||
-                !e.key.startsWith("Arrow")
-              )
-                return;
-              e.preventDefault();
-              e.stopPropagation();
-              if (e.key === "ArrowUp") step(key, -1);
-              if (e.key === "ArrowDown") step(key, 1);
-              if (e.key === "ArrowLeft" && parent)
-                move({ source: key, target: parent, side: "after" });
-              const prev = neighbor(key, -1);
-              if (e.key === "ArrowRight" && prev)
-                move({ source: key, target: prev, side: "inside" });
-            },
-          };
-        }}
-      >
-        {rows.map((row) =>
-          row.group ? (
-            <OutlineGroup
-              key={row.key}
-              row={row}
-              section={name}
-              active={activeGroups.has(row.key)}
-              searching={searching}
-              commands={() => commands(row)}
-              toggle={() => changeGroup(row.key, "toggle")}
-            />
-          ) : (
-            children(row, () => commands(row))
-          ),
-        )}
-      </SortableOutline>
+        onRowContextMenu={handleRowContextMenu}
+        onRowKeyDown={handleRowKeyDown}
+        renderRow={renderRow}
+      />
       {dialog && (
         <OutlineGroupDialog
           kind={dialog.kind}
           section={name}
-          initialName={byKey.get(dialog.source)?.group?.name}
+          initialName={lookupRow(dialog.source)?.group?.name}
           groups={dialog.kind === "add" && !dialog.target ? destinations(dialog.source) : undefined}
           close={() => setDialog(null)}
           submit={(title, existing) => submit(dialog, title, existing)}

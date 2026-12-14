@@ -7,13 +7,26 @@ import { setTimeout as delay } from "node:timers/promises";
 import { offlineEnvironment } from "./offline-environment.ts";
 import { observeMaster } from "./server-process.ts";
 
+export interface StoryFixtureOptions {
+  /** Name of the simulated host in Settings and thread details. */
+  readonly machine?: string;
+  /** ISO instant the child starts at. It must be later than the real time. */
+  readonly clock?: string;
+}
+
 export function launchFixture(
   root: string,
   port: number,
   mode: "server" | "service" | "pair" | "broken" | "e2e" = "server",
+  story?: StoryFixtureOptions,
 ) {
   const home = resolve(root);
   const env = offlineEnvironment(home);
+  if (story) {
+    env.T3CODE_ENVIRONMENT_LABEL = story.machine ?? "Studio workstation";
+    if (story.clock) env.ECHO_STORY_CLOCK = story.clock;
+    mkdirSync(join(home, "projects"), { recursive: true });
+  }
   if (mode === "service") env.ECHO_SERVICE = "1";
   // The native thread-details test needs the first-run "New thread" on
   // disk. Its Project is the disposable fixture home, never the checkout.
@@ -33,7 +46,7 @@ export function launchFixture(
       "--allow-fs-read=" + resolve(import.meta.dirname, "../.build/t3code"),
       "--allow-fs-read=" + home,
       "--allow-fs-write=" + home,
-      join(import.meta.dirname, "fixture-provider.mjs"),
+      join(import.meta.dirname, story ? "demo/story-provider.ts" : "fixture-child.ts"),
     ],
     {
       cwd: home,
@@ -113,7 +126,23 @@ export function launchFixture(
     }
   };
   const waitForPairing = async () => {
-    const token = await observed.waitForPairing();
+    // First-run migrations can outlast one wait on a busy machine. The child is
+    // still starting, so the wait is repeated while it is alive.
+    let token: string | undefined;
+    for (let attempt = 0; token === undefined; attempt++) {
+      try {
+        token = await observed.waitForPairing();
+      } catch (error) {
+        const starting = child.exitCode === null && child.signalCode === null && !disconnected;
+        if (
+          !story ||
+          attempt >= 3 ||
+          !starting ||
+          !/did not provide a pairing token/u.test(String(error))
+        )
+          throw error;
+      }
+    }
     assertIsolated();
     return token;
   };
@@ -157,14 +186,19 @@ export function fixtureReviewProject(child: ChildProcess): Promise<ReviewProject
   return requestFixture(child, { type: "fixture.reviewProject" }, (response) => response.project);
 }
 type FixtureResponse = {
+  ok?: boolean;
   id?: string;
   authorization?: string;
   project?: ReviewProject;
   error?: string;
 };
-function requestFixture<T>(
+export function requestFixture<T>(
   child: ChildProcess,
-  request: { type: "fixture.lease"; workspacePath: string } | { type: "fixture.reviewProject" },
+  request:
+    | { type: "fixture.lease"; workspacePath: string }
+    | { type: "fixture.reviewProject" }
+    | { type: "story.project"; folder: string; title: string }
+    | { type: "story.clock"; at: string },
   read: (response: FixtureResponse) => T | undefined,
 ): Promise<T> {
   const id = randomUUID();
@@ -182,10 +216,10 @@ function requestFixture<T>(
       if (response?.id !== id) return;
       cleanup();
       const value = read(response);
-      if (value) resolve(value);
+      if (value !== undefined) resolve(value);
       else reject(new Error(response.error ?? "Could not start fixture provider."));
     };
-    const timer = setTimeout(fail, 5000);
+    const timer = setTimeout(fail, request.type.startsWith("story.") ? 15_000 : 5000);
     child.once("disconnect", fail);
     child.on("message", receive);
     if (!child.connected) return fail();

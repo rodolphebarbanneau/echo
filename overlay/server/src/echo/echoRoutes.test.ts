@@ -278,7 +278,28 @@ describe("echoRoutes loopback, auth header, query parsing & HTTP routes", () => 
               }),
             }),
           );
+
           expect(rpcForbidden.status).toBe(403);
+          const rpc = (headers: Record<string, string>, method = "echo.hello") =>
+            Effect.promise(() =>
+              fetch(baseUrl + "/api/echo/rpc", {
+                method: "POST",
+                headers: { "content-type": "application/json; charset=utf-8", ...headers },
+                body: JSON.stringify({ method, payload: {} }),
+              }),
+            );
+          const cookie = { cookie: "session=browser" };
+          expect((yield* rpc(cookie, "echo.widgets.previewImport")).status).toBe(403);
+          expect((yield* rpc({ ...cookie, origin: "https://example.test" })).status).toBe(403);
+          expect((yield* rpc({ ...cookie, origin: "null" })).status).toBe(403);
+          expect(
+            (yield* rpc({ ...cookie, origin: baseUrl, "content-type": "text/plain" })).status,
+          ).toBe(415);
+          expect((yield* rpc({ ...cookie, origin: baseUrl })).status).toBe(200);
+          expect((yield* rpc({ ...cookie, origin: "echo://app" })).status).toBe(200);
+          expect(
+            (yield* rpc({ authorization: "Bearer device", origin: "https://example.test" })).status,
+          ).toBe(200);
 
           // 6. /api/echo/rpc returns 200 when scope satisfied
           mockAuthSession = {
@@ -362,7 +383,7 @@ describe("echoRoutes loopback, auth header, query parsing & HTTP routes", () => 
     await engine.start();
 
     const space = engine.store.createSpace({ actor: "test", name: "X", color: "#111" });
-    engine.store.createGoal({
+    engine.store.goals.createGoal({
       actor: "test",
       spaceId: space.id,
       title: "Daily X posts about economics",

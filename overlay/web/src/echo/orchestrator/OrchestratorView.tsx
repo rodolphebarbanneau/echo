@@ -1,6 +1,6 @@
 import { pendingActionCounts } from "../sidebar/spacePicker";
 import { SpaceIcon } from "../components/SpaceIcon";
-import { selectGoalProgress, selectSpaceGoals } from "@echo/client-runtime/state/goals";
+import { selectGoalProgress, selectSpaceGoals } from "@echo/client/state/goals";
 import { type ActionId, type GoalId, type SpaceId } from "@echo/contracts";
 import { useNavigate, useRouter } from "@tanstack/react-router";
 import {
@@ -335,9 +335,9 @@ function OrchestratorRightPanelEmptyState({
 
 function OrchestratorPanelToggle({ spaceId }: { readonly spaceId: SpaceId | null }) {
   const scopeKey = spaceId ?? "root";
-  const { activeMasterEnvironmentId } = useEcho();
+  const { activeHostEnvironmentId } = useEcho();
   const rightPanelOpen = useOrchestratorPanelStore(
-    (s) => s.masterEnvironmentId === activeMasterEnvironmentId && !!s.panelsByScope[scopeKey]?.open,
+    (s) => s.hostEnvironmentId === activeHostEnvironmentId && !!s.panelsByScope[scopeKey]?.open,
   );
   const toggleScopePanel = useOrchestratorPanelStore((s) => s.toggleScopePanel);
   return (
@@ -379,7 +379,7 @@ export function OrchestratorView({
   background = false,
   orbit,
 }: OrchestratorViewProps) {
-  const { state, status, activeMasterEnvironmentId: masterEnvId } = useEcho();
+  const { state, status, activeHostEnvironmentId: hostEnvironmentId } = useEcho();
   const navigate = useNavigate();
   const isDesktop = useIsOrchestratorDesktop();
   const router = useRouter();
@@ -392,7 +392,7 @@ export function OrchestratorView({
 
   const panelState =
     useOrchestratorPanelStore((s) =>
-      s.masterEnvironmentId === masterEnvId ? s.panelsByScope[scopeKey] : undefined,
+      s.hostEnvironmentId === hostEnvironmentId ? s.panelsByScope[scopeKey] : undefined,
     ) ?? DEFAULT_SCOPE_PANEL_STATE;
   const widthPx = useOrchestratorPanelStore((s) => s.widthPx);
   const setWidthPx = useOrchestratorPanelStore((s) => s.setWidthPx);
@@ -515,7 +515,8 @@ export function OrchestratorView({
   const inlineRightPanelOpen = isDesktop && rightPanelOpen;
   const { work, error: workError } = useOrchestratorWork(spaceId, background);
   const threadId = resolveOrchestratorThreadId(state, spaceId);
-  const liveRef = threadId && masterEnvId ? scopeThreadRef(masterEnvId, threadId) : null;
+  const liveRef =
+    threadId && hostEnvironmentId ? scopeThreadRef(hostEnvironmentId, threadId) : null;
   const shell = useQuietThreadShell(liveRef);
   const activity = conversationStatus(shell, hasRunningWake(state, spaceId), status);
   const thinking = activity === "preparing" || activity === "working";
@@ -563,7 +564,7 @@ export function OrchestratorView({
     const ownsDesktopTitleBar = isElectron && mode === "inline";
     return (
       <div
-        key={sessionKey(masterEnvId, spaceId)}
+        key={sessionKey(hostEnvironmentId, spaceId)}
         data-echo-orchestrator-right-panel=""
         className="flex h-full min-h-0 flex-1 flex-col overflow-hidden bg-background text-foreground"
       >
@@ -801,7 +802,7 @@ export function OrchestratorView({
 
   const conversation = (
     <EchoOrchestratorBody
-      key={sessionKey(masterEnvId, spaceId)}
+      key={sessionKey(hostEnvironmentId, spaceId)}
       overrideSpaceId={spaceId}
       details={
         detailsHeader && !background

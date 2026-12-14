@@ -104,7 +104,7 @@ export function CreateSpaceDialog({
       const match = availableRepos.find((p) => `${p.environmentId}:${p.id}` === repoKey);
       if (!match) continue;
       try {
-        await mutate(ECHO_RPC_METHODS.spacesAddMember, {
+        await mutate(ECHO_RPC_METHODS.spacesLinkProject, {
           spaceId: created.id,
           environmentId: match.environmentId,
           projectId: match.id,

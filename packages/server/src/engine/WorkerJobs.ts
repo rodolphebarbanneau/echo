@@ -7,7 +7,16 @@ import { epochMillis, isoAt, nowIso } from "../time.ts";
 
 const isAnalysisBudgetExceeded = Schema.is(AnalysisBudgetExceeded);
 
-export type JobKind = "analysis" | "review" | "verification";
+/** Remote reads, analysis and review each finish or fail within this window. */
+export const JOB_TIMEOUT_MS = 30_000;
+/** The claim outlives the run, so a job is never offered again while it can still commit. */
+const LEASE_MARGIN_MS = 5_000;
+
+// Use the leading column of worker_job_due(kind,state,due_at). Settled rows
+// remain the deduplication record for their original source.
+const JOB_KINDS = ["analysis", "review", "verification"] as const;
+export type JobKind = (typeof JOB_KINDS)[number];
+const kindParameters = JOB_KINDS.map(() => "?").join(",");
 export interface WorkerJob {
   kind: JobKind;
   source_id: string;
@@ -58,10 +67,33 @@ export class WorkerJobs {
     // This SQLite file has a single Master. A new process fences the former claims.
     this.db
       .prepare(
-        "UPDATE worker_job SET state='pending', generation=generation+1,due_at=? WHERE state='running'",
+        `UPDATE worker_job SET state='pending', generation=generation+1,due_at=?
+          WHERE kind IN (${kindParameters}) AND state='running'`,
       )
-      .run(nowIso());
+      .run(nowIso(), ...JOB_KINDS);
     this.pump();
+  }
+  /**
+   * Longest time the job may legitimately run. An approved command check has its own
+   * timeout of up to five minutes, and a job cut off earlier can never save its proof.
+   */
+  timeoutFor(job: WorkerJob, event: FleetEvent): number {
+    if (job.kind !== "verification" || !event.threadId) return JOB_TIMEOUT_MS;
+    const owned = new Set(
+      this.store.goals
+        .listOwnedWorkLinks(event.environmentId, event.threadId, true)
+        .map((link) => link.checkId),
+    );
+    let commands = 0;
+    if (owned.size) {
+      for (const check of this.store.goals.listActiveVerifiableChecks()) {
+        const config = check.verifierConfig;
+        if (owned.has(check.id) && config.kind === "command" && check.verifierApprovalDigest)
+          commands += config.timeoutMs;
+      }
+    }
+    // A scoped verification first waits out a run already in flight, then starts its own.
+    return JOB_TIMEOUT_MS + 2 * commands;
   }
   pump() {
     if (this.stopped || !this.db.isOpen) return;
@@ -69,9 +101,9 @@ export class WorkerJobs {
     const due = this.db
       .prepare(`WITH due AS (
         SELECT *,row_number() OVER (PARTITION BY kind,space_id ORDER BY due_at,rowid) AS position
-        FROM worker_job WHERE state IN ('pending','running') AND due_at<=?
+        FROM worker_job WHERE kind IN (${kindParameters}) AND state IN ('pending','running') AND due_at<=?
       ) SELECT * FROM due WHERE position=1 ORDER BY due_at,source_id LIMIT 128`)
-      .all(now) as unknown as WorkerJob[];
+      .all(...JOB_KINDS, now) as unknown as WorkerJob[];
     for (const job of due) {
       const key = job.kind + ":" + job.space_id;
       if (
@@ -94,10 +126,19 @@ export class WorkerJobs {
         continue;
       }
       const generation = job.generation + 1;
+      // The lease and the run share one deadline. A lease shorter than the run lets
+      // the same job be claimed and counted again while its first attempt still works.
+      const timeoutMs = this.timeoutFor(job, event);
       const claim = this.db
         .prepare(`UPDATE worker_job SET state='running',attempts=attempts+1,generation=?,due_at=?
        WHERE kind=? AND source_id=? AND generation=? AND state IN ('pending','running')`)
-        .run(generation, isoAt(epochMillis() + 35_000), job.kind, job.source_id, job.generation);
+        .run(
+          generation,
+          isoAt(epochMillis() + timeoutMs + LEASE_MARGIN_MS),
+          job.kind,
+          job.source_id,
+          job.generation,
+        );
       if (!claim.changes) continue;
       const controller = new AbortController();
       this.active.set(key, controller);
@@ -105,6 +146,7 @@ export class WorkerJobs {
         { ...job, generation, attempts: job.attempts + 1 },
         event,
         controller,
+        timeoutMs,
       ).finally(() => {
         this.active.delete(key);
         this.pump();
@@ -112,7 +154,7 @@ export class WorkerJobs {
     }
   }
   private postponeOffline(job: WorkerJob, event: FleetEvent, claimed = false) {
-    const environment = this.store.getEnvironment(event.environmentId);
+    const environment = this.store.fleet.getEnvironment(event.environmentId);
     const archived = this.store.getSpace(job.space_id)?.status === "archived";
     if (!archived && (!environment || environment.status === "connected")) return false;
     this.db
@@ -130,7 +172,7 @@ export class WorkerJobs {
   }
   authorized(job: WorkerJob, event: FleetEvent): boolean {
     if (this.stopped || !this.db.isOpen || !this.current(job, event)) return false;
-    const environment = this.store.getEnvironment(event.environmentId);
+    const environment = this.store.fleet.getEnvironment(event.environmentId);
     if (environment && environment.status !== "connected") return false;
     return !!this.db
       .prepare(
@@ -167,7 +209,12 @@ export class WorkerJobs {
         this.blocked(job);
     });
   }
-  private async execute(job: WorkerJob, event: FleetEvent, controller: AbortController) {
+  private async execute(
+    job: WorkerJob,
+    event: FleetEvent,
+    controller: AbortController,
+    timeoutMs: number,
+  ) {
     let timer: ReturnType<typeof setTimeout> | undefined;
     let ownershipCheck: ReturnType<typeof setInterval> | undefined;
     try {
@@ -180,7 +227,7 @@ export class WorkerJobs {
           timer = setTimeout(() => {
             controller.abort();
             reject(new Error("timeout"));
-          }, 30_000);
+          }, timeoutMs);
           timer.unref?.();
           // Don't keep remote reads active through an ownership change, archive,
           // or lease takeover. Commit also checks this synchronously.

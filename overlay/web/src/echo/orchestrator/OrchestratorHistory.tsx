@@ -47,7 +47,7 @@ export function OrchestratorHistory({
   readonly spaceId: SpaceId | null;
   readonly onReturnToLive: () => void;
 }) {
-  const { activeMasterEnvironmentId, state, status, retryConnection } = useEcho();
+  const { activeHostEnvironmentId, state, status, retryConnection } = useEcho();
   if (status === "unavailable") {
     return (
       <HistoryNotice>
@@ -58,7 +58,7 @@ export function OrchestratorHistory({
       </HistoryNotice>
     );
   }
-  if (status !== "connected" || !activeMasterEnvironmentId) {
+  if (status !== "connected" || !activeHostEnvironmentId) {
     return (
       <HistoryNotice>
         <Spinner size="sm" />
@@ -71,9 +71,9 @@ export function OrchestratorHistory({
   const liveThreadId = resolveOrchestratorThreadId(state, spaceId);
   return (
     <HistoryBrowser
-      key={JSON.stringify([activeMasterEnvironmentId, spaceId, liveThreadId])}
+      key={JSON.stringify([activeHostEnvironmentId, spaceId, liveThreadId])}
       spaceId={spaceId}
-      masterId={activeMasterEnvironmentId}
+      masterId={activeHostEnvironmentId}
       liveThreadId={liveThreadId}
       onReturnToLive={onReturnToLive}
     />

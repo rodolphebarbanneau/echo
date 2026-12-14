@@ -70,7 +70,7 @@ function fixture() {
   });
   let store = new OrchestrationStore(database, new ChangeFeed());
   const space = store.createSpace({ actor: "user", name: "One", color: "#123" });
-  store.saveEnvironment("test", {
+  store.fleet.saveEnvironment("test", {
     environmentId,
     role: "worker",
     name: "Worker",
@@ -420,15 +420,15 @@ describe("Review handoffs", () => {
 
 function proofFixture() {
   const h = fixture();
-  const goal = h.store.createGoal({ actor: "user", spaceId: h.space.id, title: "Verify" });
-  const check = h.store.createCheck({
+  const goal = h.store.goals.createGoal({ actor: "user", spaceId: h.space.id, title: "Verify" });
+  const check = h.store.goals.createCheck({
     actor: "user",
     goalId: goal.id,
     text: "Confirm result",
     decider: "echo",
     verifierConfig: { environmentId, projectId, kind: "file_exists", relativePath: "test.md" },
   });
-  const link = h.store.upsertThreadLink({
+  const link = h.store.goals.upsertThreadLink({
     actor: "user",
     environmentId,
     threadId: parent.threadId,
@@ -482,14 +482,14 @@ describe("Worker proof commits", () => {
       "CREATE TEMP TRIGGER lose_proof BEFORE INSERT ON worker_check_proof BEGIN SELECT RAISE(ABORT,'cut'); END",
     );
     expect((await verify())[0]?.skippedReason).toBe("error");
-    expect(h.store.getCheck(check.id)?.met).toBe(false);
-    expect(h.store.getGoal(goal.id)?.status).toBe("active");
+    expect(h.store.goals.getCheck(check.id)?.met).toBe(false);
+    expect(h.store.goals.getGoal(goal.id)?.status).toBe("active");
     await h.restart();
     expect((await connect().verify())[0]?.verified).toBe(true);
     await h.restart();
-    const proven = h.store.getCheck(check.id)!;
+    const proven = h.store.goals.getCheck(check.id)!;
     expect(proven.met).toBe(true);
-    expect(h.store.getGoal(goal.id)?.status).toBe("achieved");
+    expect(h.store.goals.getGoal(goal.id)?.status).toBe("achieved");
     expect(
       h.db.prepare("SELECT source_id,check_id,proof_at FROM worker_check_proof").all(),
     ).toEqual([{ source_id: "event", check_id: check.id, proof_at: proven.proofAt }]);
@@ -502,15 +502,15 @@ describe("Worker proof commits", () => {
       const delayed = Promise.withResolvers<boolean>();
       checkFileExists.mockReturnValueOnce(delayed.promise);
       const flight = verify();
-      if (cause === "unlink") h.store.removeThreadLink("user", link.id);
+      if (cause === "unlink") h.store.goals.removeThreadLink("user", link.id);
       if (cause === "revoke") h.revoke();
       if (cause === "edit")
-        h.store.updateCheck("user", "user", check.id, { text: "A different check" });
+        h.store.goals.updateCheck("user", "user", check.id, { text: "A different check" });
       if (cause === "stop") verifier.stop();
-      if (cause === "pause") h.store.updateGoal("user", goal.id, { status: "paused" });
+      if (cause === "pause") h.store.goals.updateGoal("user", goal.id, { status: "paused" });
       delayed.resolve(true);
       expect((await flight)[0]?.skippedReason).toBe("stale");
-      expect(h.store.getCheck(check.id)?.met).toBe(false);
+      expect(h.store.goals.getCheck(check.id)?.met).toBe(false);
       expect(h.db.prepare("SELECT * FROM worker_check_proof").all()).toHaveLength(0);
     },
   );
@@ -519,7 +519,7 @@ describe("Worker proof commits", () => {
     "cannot attest the wrong pull request revision (%j)",
     async (override) => {
       const { h, check } = proofFixture();
-      h.store.updateCheck("user", "user", check.id, {
+      h.store.goals.updateCheck("user", "user", check.id, {
         verifierConfig: {
           kind: "pr_merged",
           projectId,
@@ -538,7 +538,7 @@ describe("Worker proof commits", () => {
         }),
       } as unknown as T3Gateway);
       expect((await verifier.verifyCheck(check.id)).verified).toBe(false);
-      expect(h.store.getCheck(check.id)?.met).toBe(false);
+      expect(h.store.goals.getCheck(check.id)?.met).toBe(false);
     },
   );
 });

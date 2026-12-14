@@ -1,0 +1,102 @@
+---
+title: Settings
+description: Find the right control and check whether it applies to your device, a workspace, an environment or a single checkout.
+---
+
+Open **Settings** and use **Search settings** to find a label. Before changing it, check **Applying settings for** or the environment selector. Choose one machine or checkout first if you see **Mixed**. A change across several targets can replace different values with a shared one.
+
+Settings vary by platform, environment version, provider and access. A disabled control can mean the selected environment is offline, lacks the feature or requires an administrator. A reset control restores its associated default. Check the affected targets before confirming a broader reset.
+
+## Workspace and device controls
+
+| Settings page | What to change |
+| --- | --- |
+| [Workspaces](/docs/workspaces) | Shared identity, local host startup, snapshots, recovery and saved connections. |
+| [Spaces](/docs/spaces) | Identity, pinning, linked Projects and Boards. Select a Space to change [automation and approvals](/docs/automation) or [model preferences](/docs/providers). |
+| [Widgets](/docs/widgets) | Library, placements, builder, Studio, imports and capabilities. |
+| [Environments](/docs/machines) | Machine connections, execution authorization and local worker startup. |
+| [Sharing & access](/docs/machines) | Invitations and connected clients. Check both workspace and individual machine access when retiring a device. |
+| [General, Appearance, Chat and Diffs](/docs/appearance) | Navigation, notifications, sidebar rows, colors, fonts, composer and review tools. |
+| [Keybindings](/docs/shortcuts) | Find and customize native shortcuts. |
+| [Providers](/docs/providers) | Agent accounts, installed tools, available models, usage sources and text generators. |
+| [Scheduled tasks](/docs/automation#schedule-a-recurring-prompt) | Execution environment, prompt, schedule, destination, checkout and permissions. |
+
+## Threads
+
+Use **Settings → Threads** to set defaults before creating many similar tasks.
+
+- **New threads** controls **Model**, effort where supported, **Workspace** and **Permissions**. Here Workspace means the checkout used by a thread. Choose a Project override for a repository that needs different defaults. **Fallback model** supplies another choice when the default provider is out of usage.
+- **Add project starts in** sets the initial folder for the Project browser. **Clone into host folders** organizes clones by host, owner and repository.
+- **Snooze options** sets the times offered when deferring work. **Snooze until limits reset** keeps limited threads out of the way. **Resume after usage limits** can restart work when quota returns. Cancel auto-resume on an individual thread if you want to review first.
+- **Auto-settle inactive threads** and **Days of inactivity before auto-settle** move quiet conversations into Settled. **Keep threads with a PR** excludes them from inactivity handling. **Auto-settle merged threads** applies on merge. Closed pull requests can still settle their threads.
+- **Response streaming** controls whether finished paragraphs appear as they arrive or the answer appears at the end. Use **Text generation model** and **Thread title instructions** for titles and other short text. **Suggest next prompt** can make an additional provider request after a turn. Press **Tab** to accept a suggestion.
+
+Use **Archive** to find archived conversations. Check whether an archive operation affects its worktree before confirming cleanup.
+
+## Projects and source control
+
+### Projects
+
+Select a Project to edit **Name**, **Project icon**, **Pin** or **Archive**. Check **Checkouts** for the selected machine and path, especially when similar local and remote repositories are grouped. Use **Repositories** to add or remove a folder. **Actions** here means commands that run in a checkout or worktree. Review each script and optional shortcut before running it.
+
+**Remove checkout** can delete the selected Project entry and its threads while leaving files on disk. **Remove this project everywhere** affects multiple entries. To keep native history and remove only a Space association, use [Unlink](/docs/spaces#link-a-repository).
+
+### Source control & issues
+
+Use **Rescan server environment** after installing Git or a hosting integration. Check account, host, sign-in or token and which services to offer when publishing. Configure **Issue trackers** on the environment that needs access.
+
+- **Automatically pull** keeps the default branch current when the checkout has no local changes or commits. **Default merge method** picks the initial PR method. **Remove agent credits when merging** changes supported merge or squash messages. Human co-authors remain.
+- **Commit and pull request writing** selects repository conventions, Conventional Commits or custom instructions. Choose **Follow pull request templates** to use repository templates. **Source control writer model** overrides general text generation.
+- **Review guides** adds a guided PR explanation where supported. Select a **Review guide model** and **Review guide instructions** to focus it on release risks. This can consume additional agent usage.
+
+### Worktrees
+
+Set **Worktree location**, **Start new worktrees from remote by default** and submodule behavior before creating a worktree. Existing paths stay put. Under **Worktree branch naming**, choose a **Static prefix** for a team namespace, **Semantic prefix** for a name based on the task or **Custom instructions** for conventions such as including an issue number.
+
+Where **Worktree layout** offers custom create or remove commands, inspect them per environment before approving. Revoke approval if the commands change unexpectedly.
+
+**Automatic worktree cleanup** can inherit the machine policy, be off or use custom rules. Review removal of worktrees associated with deleted threads, merged work, inactivity, settlement or unchanged branches. Set **Keep worktrees with local changes** carefully. The narrower choices can discard untracked or ignored files, including `.env`. Save local files elsewhere before using cleanup.
+
+## Tools, Browser and Devices
+
+**Tools → MCP servers** manages tools exposed to agents on that environment. Choose **All projects** to edit environment-wide connections. Review the command or endpoint, headers, sign-in and which agents receive access. Turning a server off can leave its sign-in stored. Sign out separately to remove access.
+
+**Browser** controls **Agent browser access**, profiles and the default profile, viewport, zoom and appearance. Use a separate profile for supervised work. Check recording frame rate, key press and mouse press overlays before capturing sensitive flows. **Open links in**, **Search engine** and the floating preview control how you browse.
+
+**Devices** manages testing hardware, simulators and emulators used by agents. Review **Agents can use devices**, **Device sources** and **Local simulators**. Refresh the list or test a configured host after changing it. For a phone used to operate Echo, use [Workspace devices](/docs/machines#invite-a-phone-or-browser).
+
+**Secrets** lets supported environments configure a secret provider such as a 1Password account for provider variables. Verify which account, environment and variable will receive access. Use a provider's secure configuration fields for credentials.
+
+## Environment connections
+
+In **Environments**, inspect the local environment and any **Linked environments**. Native links can give agents on one machine access to another. Review both directions. **Load balancing** offers automatic balancing and per-machine preferences of **Prefer**, **Normal**, **Less often** and **Manual only**. **Pull request sharing** lets trusted machines read PRs through another machine's source control access. Choose **Read and act** only when they should also be able to make changes. Echo's workspace execution grant is managed [separately](/docs/machines).
+
+Under **Sharing & access**, select the correct machine before editing its name, icon or reachability. **Network access** and **Tailscale HTTPS** change how other computers can reach it. Managed network changes can restart the backend. On supported Windows setups, check the selected **WSL backend** distribution and whether **WSL only** is appropriate before switching. **Preview tunnel** lets other devices open local servers on this machine. Review pairing links, permissions and **Authorized clients**. Revoke unused sessions.
+
+## Maintenance and diagnostics
+
+- **Provider update checks** checks installed agent versions and model catalogs. Turn it back on if a newer model is missing. **Continue threads after restarts** can resume interrupted work on supported machines. Review pending external operations first.
+- **Keep awake while agents work** helps a host remain reachable. Closing a laptop lid can still put it to sleep.
+- **Background activity** offers **Balanced**, **Performance** and **Battery saver** profiles. Under **Advanced**, adjust Git fetch and provider health intervals, active and idle host power checks, and pauses for a locked host, low power or battery use. These settings affect background refreshes.
+- **Artifacts and logs** sets retention for browser captures and rotated logs. Review the selected machines and rules before **Delete now**. Removed captures break links to them.
+- **Diagnostics** shows processes, resource use and logs per environment. Where available, **OpenTelemetry export** configures trace, metric and log endpoints. Check their destination and access. Clear unused endpoints, save and restart the server to apply.
+
+Under **About**, check the version, [updates](/docs/upgrade), source repository, local networking notice and licenses.
+
+## Labs
+
+Experimental options appear only where supported. Check the selection before enabling them.
+
+| Option | When to use it |
+| --- | --- |
+| **Boring sidebar (group by project)** | Arrange threads in Project folders. Pinned threads stay above them. This layout replaces the separate Working section. |
+| **Two-line folder rows** | Put folder thread metadata on a second line. |
+| **Thread groups** | Enable named groups for related threads on each machine. |
+| **Thread pop-out windows** | Open a thread in its own supported desktop window. |
+| **Workflows** | Run workflows from the environment's workflows folder through the command palette. Review files first. Turning it off pauses runs. |
+| **Skipped runs kept** | Limit retained skipped runs per workflow. Runs that performed work keep their history. |
+| **Background compaction** | Let supported agents prepare shorter context in the background. Check provider usage. |
+| **MCP gateway** | Let T3 Code handle sign-in for supported HTTP tools. Existing threads switch when the agent restarts. |
+| **Simlock device hosts** | Use a separately installed Simlock host for device testing. |
+| **Fast worktree checkout** | Use a checkout cache on supported Macs. Turning the option off removes that cache. |
+| **Agent feedback** | Where offered, choose **Off**, **When I ask** or **Automatic** for feedback to the T3 team. Review data sharing before enabling. |

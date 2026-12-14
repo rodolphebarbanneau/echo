@@ -8,7 +8,7 @@ import { welcomeAgentState } from "../onboarding/welcomePage.logic";
 import { useNewThreadHandler } from "../hooks/useHandleNewThread";
 import { completeOnboarding } from "../onboarding/firstRun";
 import { Button, usePrimaryEnvironmentId, useEnvironments } from "../echo/t3";
-import { saveSetup, useEchoMasterStore } from "../echo/stores/echoMasterStore";
+import { saveSetup, useWorkspaceStore } from "../echo/stores/workspaceStore";
 import { WorkspaceWelcome, WelcomeFrame } from "../echo/workspaces/WorkspaceWelcome";
 import type { EnvironmentId } from "@echo/contracts";
 
@@ -32,7 +32,7 @@ function Welcome() {
   const primary = usePrimaryEnvironmentId();
   const { setup } = Route.useSearch();
   const { environments, isReady } = useEnvironments();
-  const { profile, damaged } = useEchoMasterStore();
+  const { profile, damaged } = useWorkspaceStore();
   const pending = profile.setup;
   const openNewThread = useNewThreadHandler();
   const navigate = useNavigate();

@@ -8,14 +8,14 @@ import { extractActionIdFromPath, resolveEffectiveSpaceId } from "./scope";
 import { readThreadRouteScope } from "./threadRouteState";
 
 export function useEffectiveSpaceId() {
-  const { state, activeMasterEnvironmentId } = useEcho();
+  const { state, activeHostEnvironmentId } = useEcho();
   const { pathname, modalOpen } = useShownWorkspacePathname();
   const sticky = useSidebarScopeStore((s) => s.activeSpaceId);
   const thread = useLocation({ select: (l) => readThreadRouteScope(l.state.echoThreadScope) });
   const action = useActionOrigin();
   const draft = useDraftIntents((s) =>
-    activeMasterEnvironmentId && pathname.startsWith("/draft/")
-      ? s.drafts[draftKey(activeMasterEnvironmentId, pathname.slice(7))]
+    activeHostEnvironmentId && pathname.startsWith("/draft/")
+      ? s.drafts[draftKey(activeHostEnvironmentId, pathname.slice(7))]
       : undefined,
   );
   const origin = modalOpen

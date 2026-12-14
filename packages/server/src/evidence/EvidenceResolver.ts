@@ -1,10 +1,65 @@
 import { nowIso } from "../time.ts";
 import {
   MAX_ACTION_EVIDENCE_BYTES,
+  EchoRpcError,
   type EvidenceBlock,
   type EvidenceReference,
+  type RunId,
 } from "@echo/contracts";
-import type { T3Gateway } from "../fleet/T3Gateway.ts";
+import type { GatewayPullRequestState, T3Gateway } from "../fleet/T3Gateway.ts";
+
+/** Only a verified provider miss returns null. Never expose a raw transport
+ * error or treat an unreadable revision as evidence for a merge. */
+export async function readPullRequestEvidence(
+  gateway: T3Gateway,
+  ...[environmentId, projectId, number]: Parameters<T3Gateway["readPullRequest"]>
+): Promise<GatewayPullRequestState | null> {
+  const unavailable = () =>
+    new EchoRpcError({
+      code: "unavailable",
+      reason: "The pull request could not be verified. Check the connection and try again.",
+    });
+  let pr: GatewayPullRequestState | null;
+  try {
+    pr = await gateway.readPullRequest(environmentId, projectId, number);
+  } catch {
+    throw unavailable();
+  }
+  if (pr === null) return null;
+  if (
+    pr?.number !== number ||
+    [pr.repository, pr.headSha, pr.baseBranch].some(
+      (field) => typeof field !== "string" || !field.trim(),
+    ) ||
+    !Array.isArray(pr.checks) ||
+    pr.checks.some(
+      (check) =>
+        !check ||
+        typeof check.name !== "string" ||
+        typeof check.detail !== "string" ||
+        !["ok", "warn", "fail", "pending"].includes(check.status),
+    )
+  )
+    throw unavailable();
+  return {
+    ...pr,
+    allChecksGreen:
+      pr.allChecksGreen === true &&
+      pr.checks.length > 0 &&
+      pr.checks.every((check) => check.status === "ok"),
+  };
+}
+
+function jsonCharUtf8Bytes(code: number): number {
+  if (code < 0x20) {
+    return code === 0x08 || code === 0x09 || code === 0x0a || code === 0x0c || code === 0x0d
+      ? 2
+      : 6;
+  }
+  if (code < 0x80) return code === 0x22 || code === 0x5c ? 2 : 1;
+  if (code < 0x800) return 2;
+  return 3;
+}
 
 function fitFieldToUtf8ByteBudget<T extends EvidenceBlock>(
   block: T,
@@ -15,15 +70,48 @@ function fitFieldToUtf8ByteBudget<T extends EvidenceBlock>(
 ): T | null {
   const source = (block as unknown as Record<string, string>)[field] ?? "";
   const emptyCandidate = mutate(suffix);
-  if (Buffer.byteLength(JSON.stringify(emptyCandidate), "utf8") > maxBytes) {
+  const emptyBytes = Buffer.byteLength(JSON.stringify(emptyCandidate), "utf8");
+  if (emptyBytes > maxBytes) {
     return null;
   }
+  const prefixBudget = maxBytes - emptyBytes;
+  let used = 0;
+  let end = 0;
+  while (end < source.length) {
+    const code = source.charCodeAt(end);
+    let charBytes: number;
+    let step = 1;
+    if (code >= 0xd800 && code <= 0xdbff) {
+      if (end + 1 < source.length) {
+        const next = source.charCodeAt(end + 1);
+        if (next >= 0xdc00 && next <= 0xdfff) {
+          charBytes = 4;
+          step = 2;
+        } else {
+          charBytes = 6;
+        }
+      } else {
+        charBytes = 6;
+      }
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      charBytes = 6;
+    } else {
+      charBytes = jsonCharUtf8Bytes(code);
+    }
+    if (used + charBytes > prefixBudget) break;
+    used += charBytes;
+    end += step;
+  }
+  const direct = mutate(`${source.slice(0, end)}${suffix}`);
+  if (Buffer.byteLength(JSON.stringify(direct), "utf8") <= maxBytes) {
+    return direct;
+  }
+  // Defensive fallback if serialization differs in an unexpected edge case.
   let low = 0;
-  let high = source.length;
+  let high = end;
   let best = emptyCandidate;
   while (low <= high) {
     const mid = (low + high) >>> 1;
-    // Avoid splitting a UTF-16 surrogate pair
     const safeMid =
       mid > 0 &&
       mid < source.length &&
@@ -143,7 +231,7 @@ export function enforceEvidenceByteCap(
 }
 
 /**
- * Resolves EvidenceReferences into concrete EvidenceBlocks (Spec 5.3, I11).
+ * Resolves EvidenceReferences into concrete EvidenceBlocks.
  * - Fetches diffs, PR checks, and thread excerpts directly from T3Gateway (never trusts LLM prose for raw evidence).
  * - Tags model-written blocks (`command`, `compare`, `plan`, `note`) with `provenance.source = "orchestrator"`.
  * - Enforces the 256 KB total UTF-8 serialized byte cap per Action.
@@ -155,10 +243,15 @@ export class EvidenceResolver {
     this.gateway = gateway;
   }
 
-  async resolve(refs: ReadonlyArray<EvidenceReference>): Promise<ReadonlyArray<EvidenceBlock>> {
+  async resolve(
+    refs: ReadonlyArray<EvidenceReference>,
+    assertCurrent?: (index: number, runId?: RunId) => void,
+  ): Promise<ReadonlyArray<EvidenceBlock>> {
     const resolved: Array<EvidenceBlock> = [];
-    for (const ref of refs) {
+    for (const [index, ref] of refs.entries()) {
+      assertCurrent?.(index);
       const block = await this.resolveOne(ref);
+      if (block?.provenance?.runId) assertCurrent?.(index, block.provenance.runId);
       if (block) resolved.push(block);
     }
     return enforceEvidenceByteCap(resolved, MAX_ACTION_EVIDENCE_BYTES);
@@ -168,11 +261,7 @@ export class EvidenceResolver {
     const now = nowIso();
     switch (ref.kind) {
       case "thread_diff": {
-        const diff = await this.gateway.readThreadDiff(
-          ref.environmentId,
-          ref.threadId,
-          ref.runId,
-        );
+        const diff = await this.gateway.readThreadDiff(ref.environmentId, ref.threadId, ref.runId);
         return {
           kind: "change",
           repository: diff.repository,
@@ -194,12 +283,17 @@ export class EvidenceResolver {
       }
 
       case "pull_request_checks": {
-        const pr = await this.gateway.readPullRequest(
+        const pr = await readPullRequestEvidence(
+          this.gateway,
           ref.environmentId,
           ref.projectId,
           ref.pullRequestNumber,
         );
-        if (!pr) return null;
+        if (!pr)
+          throw new EchoRpcError({
+            code: "not_found",
+            reason: `Pull request #${ref.pullRequestNumber} was not found.`,
+          });
         return {
           kind: "checks",
           title: `PR #${pr.number} · ${pr.title}`,
@@ -224,6 +318,9 @@ export class EvidenceResolver {
           ref.threadId,
           ref.maxChars ?? 6_000,
         );
+        if (digest.environmentId !== ref.environmentId || digest.threadId !== ref.threadId) {
+          throw new Error("The worker returned evidence for another conversation.");
+        }
         return {
           kind: "excerpt",
           title: digest.title,
@@ -232,13 +329,14 @@ export class EvidenceResolver {
             source: "t3_thread",
             environmentId: ref.environmentId,
             threadId: ref.threadId,
+            ...(digest.runId ? { runId: digest.runId } : {}),
             readAt: now,
           },
         };
       }
 
       case "command":
-        // Model-supplied command evidence references carry provenance.source = "orchestrator" (Invariant I11)
+        // Model-supplied command evidence references carry provenance.source = "orchestrator"
         return {
           kind: "command",
           where: ref.where,
@@ -250,7 +348,7 @@ export class EvidenceResolver {
           },
         };
 
-      // Model-written blocks ALWAYS carry provenance.source = "orchestrator" (Invariant I11)
+      // Model-written blocks ALWAYS carry provenance.source = "orchestrator"
       case "compare":
         return {
           kind: "compare",

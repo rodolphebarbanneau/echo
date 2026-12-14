@@ -2,8 +2,6 @@ import type { CSSProperties, SVGProps } from "react";
 import { cn } from "../t3";
 import { generateIdenticon } from "./identicon";
 
-export { generateIdenticon, type IdenticonSpec } from "./identicon";
-
 export const SPACE_COLORS = [
   "#6366f1",
   "#3d7bff",
@@ -106,7 +104,7 @@ export function EnvironmentAvatar({
 }
 
 /**
- * Echo geometric mark (mockup/docs/mark.md & brand/echo-mark.svg).
+ * Echo geometric mark.
  * Uses crisp 1px non-scaling-stroke for thin outer strokes below 44px, and strokeWidth=2 at >= 44px.
  */
 export function EchoMark({
@@ -162,26 +160,6 @@ export function EchoMark({
   );
 }
 
-/**
- * Top-left sidebar lockup: 16px Echo mark + crisp "Echo" wordmark.
- */
-export function EchoWordmark({
-  working = false,
-  className,
-}: {
-  readonly working?: boolean;
-  readonly className?: string;
-}) {
-  return (
-    <span className={cn("inline-flex items-center gap-[7px] select-none", className)}>
-      <EchoMark size={16} working={working} />
-      <span className="text-sm leading-none font-semibold tracking-[-0.01em] text-foreground">
-        Echo
-      </span>
-    </span>
-  );
-}
-
 const graphemes = new Intl.Segmenter(undefined, { granularity: "grapheme" });
 
 export function spaceInitials(name: string): string {
@@ -201,7 +179,7 @@ export function spaceInitials(name: string): string {
 }
 
 /**
- * Minimal horizontal goal progress bar matching mockup `.gm`.
+ * Minimal horizontal goal progress bar.
  */
 export function GoalMeter({
   met,

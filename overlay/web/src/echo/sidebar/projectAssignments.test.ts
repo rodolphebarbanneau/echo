@@ -1,4 +1,4 @@
-import { emptyEchoState } from "@echo/client-runtime/sync";
+import { emptyEchoState } from "@echo/client/sync";
 import type {
   EnvironmentId,
   FleetEnvironment,

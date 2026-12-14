@@ -2,15 +2,15 @@ import {
   selectOpenActions,
   selectPastActions,
   selectSnoozedActions,
-} from "@echo/client-runtime/state/actions";
+} from "@echo/client/state/actions";
 import {
   deriveCheckActivity,
   selectCheckLinks,
   selectGoalChecks,
   selectSpaceGoals,
-} from "@echo/client-runtime/state/goals";
-import { selectActiveSpaces, selectThreadSpaceId } from "@echo/client-runtime/state/spaces";
-import { managedThreadKey, type EchoClientState } from "@echo/client-runtime/sync";
+} from "@echo/client/state/goals";
+import { selectActiveSpaces, selectThreadSpaceId } from "@echo/client/state/spaces";
+import { managedThreadKey, type EchoClientState } from "@echo/client/sync";
 import { workerThreadTitle } from "@echo/contracts";
 import type {
   Action,
@@ -34,7 +34,7 @@ import {
   type SidebarT3Project,
   type SidebarThreadShell,
 } from "../sidebar/scope";
-import { internalProjectKeys, projectKey } from "../sidebar/workspaces";
+import { internalProjectKeys, projectKey } from "../sidebar/internalProjects";
 import {
   SEG_RANK,
   actionKindToTone,
@@ -234,7 +234,7 @@ function formatStatusLine(counts: {
   return "Nothing waiting";
 }
 
-function resolveMasterEnvName(state: EchoClientState): string {
+function resolveHostName(state: EchoClientState): string {
   if (state.hello?.masterEnvironmentId) {
     const master = state.environments.get(state.hello.masterEnvironmentId);
     if (master && master.name.trim().length > 0) return master.name.trim();
@@ -695,12 +695,12 @@ export function buildOrbitWorldModel(
   const totalOpenActions = openActionModels.length;
   const totalSnoozedActions = snoozedActionModels.length;
   const isEmptyRoot = spaces.length === 0;
-  const masterEnvName = resolveMasterEnvName(state);
+  const hostName = resolveHostName(state);
 
   let headline: string;
   let headlineSub: string | null = null;
   if (isEmptyRoot) {
-    headline = `Echo is ready on ${masterEnvName}.`;
+    headline = `Echo is ready on ${hostName}.`;
   } else if (totalOpenActions > 0) {
     const datedActions: Array<{
       readonly dueTs: number;
@@ -764,7 +764,7 @@ export function buildOrbitWorldModel(
     totalOpenActions,
     totalSnoozedActions,
     isEmptyRoot,
-    masterEnvName,
+    hostName,
     headline,
     headlineSub,
     headlineLinks,

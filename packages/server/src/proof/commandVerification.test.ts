@@ -94,9 +94,9 @@ describe("command checks", () => {
     try {
       const verifier = new CheckVerifier(store, gateway);
       const space = store.createSpace({ actor: "user", name: "Checks", color: "#123" });
-      const goal = store.createGoal({ actor: "user", spaceId: space.id, title: "Verify" });
+      const goal = store.goals.createGoal({ actor: "user", spaceId: space.id, title: "Verify" });
       const fail = { ...target, mode: "shell", command: 'node -e "process.exit(1)"' } as const;
-      const check = store.createCheck({
+      const check = store.goals.createCheck({
         actor: "user",
         goalId: goal.id,
         text: "Tests pass",
@@ -105,11 +105,11 @@ describe("command checks", () => {
       });
       expect((await verifier.verifyCheck(check.id)).skippedReason).toBe("command_unapproved");
       expect(api).not.toHaveBeenCalled();
-      store.updateCheck("user", "user", check.id, {
+      store.goals.updateCheck("user", "user", check.id, {
         verifierApprovalDigest: computeCommandApprovalDigest(fail),
       });
       expect((await verifier.verifyCheck(check.id)).verified).toBe(false);
-      expect(store.getCheck(check.id)).toMatchObject({
+      expect(store.goals.getCheck(check.id)).toMatchObject({
         met: false,
         proofText: null,
         lastVerifiedAt: expect.any(String),
@@ -122,20 +122,20 @@ describe("command checks", () => {
           stderr: "",
         },
       });
-      expect(store.getGoal(goal.id)?.status).toBe("active");
+      expect(store.goals.getGoal(goal.id)?.status).toBe("active");
       const pass = { ...fail, command: 'node -e "console.log(40 + 2)"' };
-      store.updateCheck("user", "user", check.id, { verifierConfig: pass });
-      expect(store.getCheck(check.id)?.lastCommandResult).toBeNull();
+      store.goals.updateCheck("user", "user", check.id, { verifierConfig: pass });
+      expect(store.goals.getCheck(check.id)?.lastCommandResult).toBeNull();
       expect((await verifier.verifyCheck(check.id)).skippedReason).toBe("command_unapproved");
-      store.updateCheck("user", "user", check.id, {
+      store.goals.updateCheck("user", "user", check.id, {
         verifierApprovalDigest: computeCommandApprovalDigest(pass),
       });
       expect((await verifier.verifyCheck(check.id)).verified).toBe(true);
-      expect(store.getCheck(check.id)).toMatchObject({
+      expect(store.goals.getCheck(check.id)).toMatchObject({
         met: true,
         lastCommandResult: { exitCode: 0, stdout: expect.stringMatching(/^42\r?\n$/u) },
       });
-      expect(store.getGoal(goal.id)?.status).toBe("achieved");
+      expect(store.goals.getGoal(goal.id)?.status).toBe("achieved");
     } finally {
       api.mockRestore();
       db.close();

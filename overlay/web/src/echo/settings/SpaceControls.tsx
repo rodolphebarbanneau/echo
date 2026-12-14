@@ -1,7 +1,7 @@
 import type { EchoRpcMethod, Space } from "@echo/contracts";
 import { ECHO_RPC_METHODS as methods } from "@echo/contracts";
-import { selectSpaceProjects } from "@echo/client-runtime/state/spaces";
-import { selectBoardsForScope } from "@echo/client-runtime/state/boards";
+import { selectSpaceProjects } from "@echo/client/state/spaces";
+import { selectBoardsForScope } from "@echo/client/state/boards";
 import { useNavigate } from "@tanstack/react-router";
 import { ArrowDownIcon, ArrowUpIcon, FolderPlusIcon, SettingsIcon, Trash2Icon } from "lucide-react";
 import { useState } from "react";
@@ -9,7 +9,7 @@ import { connectionStatusText } from "@t3tools/client-runtime/connection";
 import { useEcho } from "../EchoProvider";
 import { dedupeBoardSlug, isDefaultBoard } from "../boards/BoardView.logic";
 import { openAddProject } from "../sidebar/newThread";
-import { projectKey as scopedKey } from "../sidebar/workspaces";
+import { projectKey as scopedKey } from "../sidebar/internalProjects";
 import {
   Button,
   Input,
@@ -113,7 +113,7 @@ export function LinkedProjects({ space, busy, save }: SpaceControls) {
                   aria-label={gt`Unlink ${title}`}
                   disabled={busy}
                   onClick={() =>
-                    void save(methods.spacesRemoveMember, {
+                    void save(methods.spacesUnlinkProject, {
                       spaceId: space.id,
                       environmentId,
                       projectId,
@@ -149,7 +149,9 @@ export function SpaceBoards({ space, busy, save }: SpaceControls) {
               size="sm"
               variant="outline"
               disabled={busy}
-              onClick={() => void navigate({ to: "/echo/spaces/$spaceId", params: { spaceId: space.id } })}
+              onClick={() =>
+                void navigate({ to: "/echo/spaces/$spaceId", params: { spaceId: space.id } })
+              }
             >
               {gt`Set up board`}
             </Button>

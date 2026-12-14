@@ -2,12 +2,12 @@ import { Navigate, useLocation, useParams } from "@tanstack/react-router";
 import { useEffect, useState, type ReactNode } from "react";
 import { useEcho } from "../EchoProvider";
 import {
-  useEchoMasterStore,
+  useWorkspaceStore,
   rememberWorkspace,
   saveSetup,
   selectWorkspace,
   rememberWindowPath,
-} from "../stores/echoMasterStore";
+} from "../stores/workspaceStore";
 import { resolveEchoRouteTarget } from "../routes/echoRoutes";
 import { safeLocation } from "../stores/workspaceRegistry";
 import { useEnvironments } from "../t3";
@@ -16,9 +16,9 @@ export function EchoWorkspaceGate({ children }: { readonly children: ReactNode }
   const {
     localRole,
     state,
-    activeMasterLabel,
-    masterProbes,
-    activeMasterEnvironmentId,
+    activeHostLabel,
+    hostProbes,
+    activeHostEnvironmentId,
     isInitialLoading,
   } = useEcho();
   const pathname = useLocation({ select: (location) => location.pathname });
@@ -28,7 +28,7 @@ export function EchoWorkspaceGate({ children }: { readonly children: ReactNode }
     strict: false,
     select: (params) => Boolean(params.threadId || params.linkedThreadId || params.draftId),
   });
-  const { profile, damaged, preferredMasterEnvironmentId: selected } = useEchoMasterStore();
+  const { profile, damaged, preferredHostEnvironmentId: selected } = useWorkspaceStore();
   const { environments } = useEnvironments();
   const active = state.hello?.masterEnvironmentId;
   const [local] = useState(() => window.desktopBridge?.getEchoHosts?.());
@@ -36,10 +36,11 @@ export function EchoWorkspaceGate({ children }: { readonly children: ReactNode }
   const recovering = damaged || local?.status === "recovery";
   const waiting =
     !selected &&
-    (localRole !== "master" ||
-      profile.detached ||
-      (!isInitialLoading && !activeMasterEnvironmentId));
-  const offline = !state.hydrated && state.status === "unavailable";
+    (localRole !== "master" || profile.detached || (!isInitialLoading && !activeHostEnvironmentId));
+  const missingLocalHost = local?.hosts.some(
+    (host) => host.environmentId === selected && host.unavailable,
+  );
+  const offline = missingLocalHost || (!state.hydrated && state.status === "unavailable");
   const settings = pathname.startsWith("/settings/");
   const setup = profile.setup;
   const confirmInvite =
@@ -55,6 +56,7 @@ export function EchoWorkspaceGate({ children }: { readonly children: ReactNode }
   useEffect(() => {
     if (
       recovering ||
+      missingLocalHost ||
       profile.detached ||
       !state.hydrated ||
       !active ||
@@ -68,11 +70,11 @@ export function EchoWorkspaceGate({ children }: { readonly children: ReactNode }
     if (setup) return;
     // Persist only after local navigation or a host update. Another window's
     // last path must not trigger us to write our own location back.
-    const live = useEchoMasterStore.getState();
-    if (live.preferredMasterEnvironmentId !== selected) return;
+    const live = useWorkspaceStore.getState();
+    if (live.preferredHostEnvironmentId !== selected) return;
     const entry = live.profile.entries.find((record) => record.id === active);
     if (path) rememberWindowPath(active, path);
-    const host = activeMasterLabel;
+    const host = activeHostLabel;
     const name = state.hello?.workspaceName || entry?.name || host;
     const icon = state.hello?.workspaceIcon ?? null;
     if (
@@ -95,12 +97,13 @@ export function EchoWorkspaceGate({ children }: { readonly children: ReactNode }
   }, [
     openedAt,
     active,
-    activeMasterLabel,
+    activeHostLabel,
     confirmInvite,
     setup,
     path,
     profile.detached,
     recovering,
+    missingLocalHost,
     selected,
     state.hello,
     state.hydrated,
@@ -120,14 +123,14 @@ export function EchoWorkspaceGate({ children }: { readonly children: ReactNode }
       profile.entries.some((entry) => entry.id === primary.environmentId)
     )
       return;
-    const probe = masterProbes.get(primary.environmentId);
+    const probe = hostProbes.get(primary.environmentId);
     if (probe?.status === "master")
       rememberWorkspace(primary.environmentId, {
         host: primary.label,
         name: probe.hello?.workspaceName || primary.label,
         icon: probe.hello?.workspaceIcon ?? null,
       });
-  }, [environments, local, localRole, masterProbes, profile, recovering, selected]);
+  }, [environments, local, localRole, hostProbes, profile, recovering, selected]);
 
   if (confirmInvite) return null;
   const needsHost = !nativeThread || !!selected || profile.detached;

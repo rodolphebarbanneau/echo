@@ -5,8 +5,10 @@ import {
   appendDraft,
   conversationStatus,
   ensureSession,
+  hostProviderReady,
   pendingConversationRequest,
   sessionKey,
+  sessionStartError,
   useConnectingDrafts,
 } from "./threadSession";
 
@@ -14,6 +16,47 @@ const environment = "master" as EnvironmentId;
 const space = "space" as SpaceId;
 const rootKey = sessionKey(environment, null);
 const spaceKey = sessionKey(environment, space);
+
+describe("Orchestrator provider discovery", () => {
+  const provider = {
+    instanceId: "personal",
+    driver: "codex",
+    installed: true,
+    enabled: true,
+    status: "ready",
+    auth: { status: "authenticated" },
+    models: [{ slug: "model" }],
+  };
+  const otherHost = "worker" as EnvironmentId;
+
+  it("only skips startup after the active host reports no compatible account", () => {
+    const providers = new Map<EnvironmentId, (typeof provider)[]>([[otherHost, [provider]]]);
+    expect(hostProviderReady(providers, null)).toBeUndefined();
+    expect(sessionStartError(hostProviderReady(providers, environment), null)).toBeNull();
+    providers.set(environment, []);
+    expect(sessionStartError(hostProviderReady(providers, environment), null)).toContain(
+      "Providers",
+    );
+    providers.set(environment, [
+      { ...provider, enabled: false },
+      { ...provider, auth: { status: "unauthenticated" } },
+      { ...provider, driver: "unsupported" },
+      { ...provider, models: [] },
+    ]);
+    expect(hostProviderReady(providers, environment)).toBe(false);
+    providers.set(environment, [provider]);
+    expect(sessionStartError(hostProviderReady(providers, environment), null)).toBeNull();
+  });
+
+  it("allows explicit retries and recovers when the first account becomes ready", () => {
+    const failure = { error: "Host unavailable", startedReady: false };
+    expect(sessionStartError(false, { retry: true })).toBeNull();
+    expect(sessionStartError(false, failure)).toBe(failure.error);
+    expect(sessionStartError(undefined, failure)).toBe(failure.error);
+    expect(sessionStartError(true, failure)).toBeNull();
+    expect(sessionStartError(true, { ...failure, startedReady: true })).toBe(failure.error);
+  });
+});
 
 describe("Orchestrator drafts", () => {
   it("isolates pending text, rejects stale sends and permits only one transfer", () => {

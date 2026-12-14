@@ -1,4 +1,4 @@
-import { managedThreadKey } from "@echo/client-runtime/sync";
+import { managedThreadKey } from "@echo/client/sync";
 import type {
   ActivityEntry,
   CommandVerifierConfig,
@@ -6,6 +6,8 @@ import type {
   EnvironmentId,
   Goal,
   GoalCheck,
+  GoalId,
+  SpaceId,
   IsoDateTime,
   ProjectId,
   VerifierConfig,
@@ -13,7 +15,18 @@ import type {
   WakeRecord,
 } from "@echo/contracts";
 
-export interface ThreadShellStatusLike {
+/** A URL can outlive a Space assignment. Never use another Space's
+ * repositories or action origin while a stale goal link is open. */
+export function findSpaceGoal(
+  goals: ReadonlyMap<GoalId, Goal>,
+  spaceId: SpaceId,
+  goalId: GoalId,
+): Goal | null {
+  const goal = goals.get(goalId);
+  return goal?.spaceId === spaceId ? goal : null;
+}
+
+interface ThreadShellStatusLike {
   readonly environmentId: string;
   readonly id: string;
   readonly hasPendingApprovals?: boolean;
@@ -26,7 +39,7 @@ export interface ThreadShellStatusLike {
   } | null;
 }
 
-export interface LoopSchedulePreset {
+interface LoopSchedulePreset {
   readonly label: string;
   readonly value: string | null;
 }
@@ -96,13 +109,7 @@ function validateCronField(field: string, spec: CronFieldSpec): string | null {
       }
       const start = parseStrictInt(bounds[0]!);
       const end = parseStrictInt(bounds[1]!);
-      if (
-        start === null ||
-        end === null ||
-        start < spec.min ||
-        end > spec.max ||
-        start > end
-      ) {
+      if (start === null || end === null || start < spec.min || end > spec.max || start > end) {
         return `Range "${base}" must be between ${spec.min} and ${spec.max} in ${spec.name} field.`;
       }
       continue;
@@ -163,7 +170,7 @@ function describeValidCron(parts: ReadonlyArray<string>): string {
   return `Cron: ${normalized}`;
 }
 
-export type CronValidationResult =
+type CronValidationResult =
   | { readonly ok: true; readonly normalized: string; readonly summary: string }
   | { readonly ok: false; readonly error: string };
 
@@ -262,9 +269,10 @@ export function buildThreadStatusMap(
   return map;
 }
 
-export function formatActivityBreakdown(
-  activities: ReadonlyArray<DerivedCheckActivity>,
-): { readonly label: string; readonly allMet: boolean } {
+export function formatActivityBreakdown(activities: ReadonlyArray<DerivedCheckActivity>): {
+  readonly label: string;
+  readonly allMet: boolean;
+} {
   if (activities.length === 0) {
     return { label: "No checks yet", allMet: false };
   }
@@ -315,9 +323,9 @@ export function formatActivityBreakdown(
 
 export function commandSummary(config: CommandVerifierConfig): string {
   if (config.mode === "shell") return config.command;
-  return [config.executable, ...config.args].map((part) =>
-    /^[\w./:@-]+$/u.test(part) ? part : JSON.stringify(part)
-  ).join(" ");
+  return [config.executable, ...config.args]
+    .map((part) => (/^[\w./:@-]+$/u.test(part) ? part : JSON.stringify(part)))
+    .join(" ");
 }
 
 export function formatVerifierSummary(config: VerifierConfig): string | null {
@@ -353,7 +361,8 @@ export function describeGoalLoop(goal: Pick<Goal, "status" | "loopEnabled" | "lo
     return {
       active: false,
       title: "Loop is off",
-      description: "Turn on to let Echo automatically re-evaluate checks and keep unmet work moving.",
+      description:
+        "Turn on to let Echo automatically re-evaluate checks and keep unmet work moving.",
     };
   }
   if (goal.status === "paused") {
@@ -409,7 +418,7 @@ export function latestVerifiedTimestamp(checks: ReadonlyArray<GoalCheck>): strin
   return latest;
 }
 
-export interface GoalLoopRunEntry {
+interface GoalLoopRunEntry {
   readonly id: string;
   readonly at: IsoDateTime;
   readonly text: string;
@@ -467,11 +476,7 @@ function containsIdentifierToken(haystack: string, id: string): boolean {
   return pattern.test(haystack);
 }
 
-function wakeMatchesGoal(
-  reason: string,
-  goal: Goal,
-  checks: ReadonlyArray<GoalCheck>,
-): boolean {
+function wakeMatchesGoal(reason: string, goal: Goal, checks: ReadonlyArray<GoalCheck>): boolean {
   // When a wake names an explicit `goal "<title>"`, match strictly against that target goal
   // so wakes for sibling goals in the same space never leak into this timeline.
   const quotedGoalMatch = /\bgoal\s+"([^"]+)"/i.exec(reason);
@@ -521,9 +526,7 @@ export function humanizeGoalWakeReason(reason: string): string {
   }
 
   // Strip raw snake_case machine prefixes like `thread_settled:id:` before displaying.
-  const stripped = trimmed
-    .replace(/^[a-z]+(?:_[a-z]+)+(?:[:][a-z0-9_-]+)*:\s*/i, "")
-    .trim();
+  const stripped = trimmed.replace(/^[a-z]+(?:_[a-z]+)+(?:[:][a-z0-9_-]+)*:\s*/i, "").trim();
   if (!stripped) return `Loop run${unmetSuffix}`;
   return stripped.charAt(0).toUpperCase() + stripped.slice(1);
 }
@@ -575,9 +578,7 @@ export function deriveGoalLoopRuns(input: {
     });
   }
 
-  return entries
-    .sort((a, b) => b.at.localeCompare(a.at))
-    .slice(0, limit);
+  return entries.sort((a, b) => b.at.localeCompare(a.at)).slice(0, limit);
 }
 
 export interface CommandFields {
@@ -588,7 +589,7 @@ export interface CommandFields {
   readonly timeoutMs: number;
 }
 
-export interface VerifierDraftInput extends CommandFields {
+interface VerifierDraftInput extends CommandFields {
   readonly kind: VerifierKind;
   readonly environmentId: EnvironmentId | null;
   readonly projectId: ProjectId | null;
@@ -600,7 +601,9 @@ export interface VerifierDraftInput extends CommandFields {
 
 export function buildVerifierConfigDraft(
   draft: VerifierDraftInput,
-): { readonly ok: true; readonly config: VerifierConfig } | { readonly ok: false; readonly error: string } {
+):
+  | { readonly ok: true; readonly config: VerifierConfig }
+  | { readonly ok: false; readonly error: string } {
   if (draft.kind === "none") {
     return { ok: true, config: { kind: "none" } };
   }
@@ -614,8 +617,8 @@ export function buildVerifierConfigDraft(
 
   switch (draft.kind) {
     case "pr_merged": {
-      const num = Number.parseInt(draft.pullRequestNumber.trim(), 10);
-      if (!Number.isInteger(num) || num <= 0) {
+      const num = parseStrictInt(draft.pullRequestNumber.trim());
+      if (num === null || num <= 0) {
         return { ok: false, error: "Enter a valid pull request number." };
       }
       const repo = draft.repository.trim();
@@ -632,8 +635,8 @@ export function buildVerifierConfigDraft(
     }
     case "ci_green": {
       const prRaw = draft.pullRequestNumber.trim();
-      const prNum = prRaw ? Number.parseInt(prRaw, 10) : undefined;
-      if (prRaw && (!Number.isInteger(prNum) || (prNum ?? 0) <= 0)) {
+      const prNum = prRaw ? parseStrictInt(prRaw) : undefined;
+      if (prNum === null || (prNum !== undefined && prNum <= 0)) {
         return { ok: false, error: "Pull request number must be a positive integer." };
       }
       const branch = draft.branch.trim();

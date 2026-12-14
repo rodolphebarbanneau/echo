@@ -1,5 +1,5 @@
 /**
- * Shared UTF-8 byte budget & surrogate-safe truncation utilities for Echo MCP responses (Issue #3).
+ * Shared UTF-8 byte budget & surrogate-safe truncation utilities for Echo MCP responses.
  * Aligned with upstream T3 Code's `MAX_SNAPSHOT_TEXT_BYTES = 20_000` ceiling so MCP tool outputs
  * never exceed Claude Code / provider inline thresholds and spill to disk on host-tool-denied
  * orchestrator threads.
@@ -65,11 +65,7 @@ export function sliceUtf16Safe(
  * Truncates `text` so its UTF-8 byte length (including `suffix` when truncated) is strictly
  * `<= maxBytes`, without splitting any UTF-16 surrogate pair.
  */
-export function truncateStringToUtf8Bytes(
-  text: string,
-  maxBytes: number,
-  suffix = "…",
-): string {
+export function truncateStringToUtf8Bytes(text: string, maxBytes: number, suffix = "…"): string {
   if (maxBytes <= 0) return "";
   if (utf8ByteLength(text) <= maxBytes) return text;
   const suffixBytes = utf8ByteLength(suffix);
@@ -177,7 +173,10 @@ export function enforceMcpByteBudget<T>(
       preview: mid < serialized.length ? `${preview}…` : preview,
     };
     const candJson = JSON.stringify(candidate);
-    if (utf8ByteLength(candJson) <= maxBytes && utf8ByteLength(preview) <= availableForPreview + 64) {
+    if (
+      utf8ByteLength(candJson) <= maxBytes &&
+      utf8ByteLength(preview) <= availableForPreview + 64
+    ) {
       bestObj = candidate;
       bestSerialized = candJson;
       low = mid + 1;

@@ -122,10 +122,7 @@ const DESKTOP_CHECKS: ReadonlyArray<{
   },
   {
     file: "src/app/DesktopStartupRecovery.ts",
-    mustContain: [
-      "https://github.com/rodolphebarbanneau/echo/releases",
-      "Echo could not start",
-    ],
+    mustContain: ["https://github.com/rodolphebarbanneau/echo/releases", "Echo could not start"],
     mustNotContain: ["pingdotgg/t3code", "T3 Code could not start"],
   },
   {
@@ -136,7 +133,10 @@ const DESKTOP_CHECKS: ReadonlyArray<{
   {
     file: "src/electron/ElectronProtocol.ts",
     mustContain: ['DESKTOP_PRODUCTION_SCHEME = "echo"', 'DESKTOP_DEVELOPMENT_SCHEME = "echo-dev"'],
-    mustNotContain: ['DESKTOP_PRODUCTION_SCHEME = "t3code"', 'DESKTOP_DEVELOPMENT_SCHEME = "t3code-dev"'],
+    mustNotContain: [
+      'DESKTOP_PRODUCTION_SCHEME = "t3code"',
+      'DESKTOP_DEVELOPMENT_SCHEME = "t3code-dev"',
+    ],
   },
   {
     file: "src/updates/DesktopUpdatePolicy.ts",
@@ -165,7 +165,11 @@ const DESKTOP_CHECKS: ReadonlyArray<{
   },
   {
     file: "resources/linux/com.echo.desktop.metainfo.xml",
-    mustContain: ["<id>com.echo.desktop</id>", "<binary>echo-desktop</binary>", "rodolphebarbanneau/echo"],
+    mustContain: [
+      "<id>com.echo.desktop</id>",
+      "<binary>echo-desktop</binary>",
+      "rodolphebarbanneau/echo",
+    ],
     mustNotContain: ["com.t3tools.t3code", "pingdotgg/t3code"],
   },
   {
@@ -313,6 +317,14 @@ function main(): void {
     }
   }
 
+  // The product's About page promises that hosted product telemetry is disabled.
+  const server = Fs.readFileSync(Path.join(BUILD_DIR, "apps/server/src/server.ts"), "utf8");
+  if (
+    /AnalyticsService\.layer\b/u.test(server) ||
+    !server.includes("Layer.succeed(AnalyticsService.AnalyticsService")
+  ) {
+    failures.push("Expected the local no-op analytics layer on the Echo server.");
+  }
   const distIndexPath = Path.join(WEB_DIR, "dist", "index.html");
   if (Fs.existsSync(distIndexPath)) {
     const distHtml = Fs.readFileSync(distIndexPath, "utf8");
@@ -334,11 +346,11 @@ function main(): void {
   }
 
   if (failures.length > 0) {
-    console.error("[check-branding] FAILED (Gate G12):");
+    console.error("[check-branding] FAILED:");
     for (const failure of failures) console.error(`  - ${failure}`);
     Process.exit(1);
   }
-  console.log("[check-branding] PASSED (Gate G12): All Echo branding replacements verified.");
+  console.log("[check-branding] PASSED: All Echo branding replacements verified.");
 }
 
 main();

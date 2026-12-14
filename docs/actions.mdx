@@ -1,0 +1,59 @@
+---
+title: Actions
+description: Review evidence, ask for clarification, answer a worker and check that the decision reached its destination.
+---
+
+An Action asks for a decision or input. At **Root**, expand **Pending actions** for the workspace queue. Inside a Space, the queue follows that Space. Select a title to change Actions. Collapsing the section lets you browse without losing your place.
+
+## Inspect the request
+
+Read the question, its Space and the source thread or Goal. Expand **What happens next** or **Target details** where available. Confirm the machine, Project and branch before granting permission. Open **Evidence** to examine the diff, command output, pull request or test results. A truncated diff deserves a look in the original thread.
+
+| Request | What to check before answering |
+| --- | --- |
+| **Approval** | The operation and target. A worker's request to run a command can be narrower than the whole task. |
+| **Review** | The diff, outstanding findings and CI. Ask for changes if the result misses a check. |
+| **Input** | What the worker is waiting for and which details it already knows. Some questions must be answered in the worker thread. |
+| **Failed** | What ran, what changed and whether a retry could repeat an effect. Use **Have Echo investigate** where offered. |
+| **Goal or policy proposal** | Whether the suggestion changes a condition, starts or stops work, or changes future approvals. |
+
+**Recommended** points to a suggested choice. Clicking a choice or pressing **Enter** on an eligible single-step Action can send the answer immediately.
+
+## Ask before deciding
+
+Choose **Ask first** or press **A**. In the Loftline demo, look for the question *What happens to people who are editing if we have to roll back?* To start your own discussion, enter a focused question and choose **Ask question**. The original decision stays open.
+
+![Ask first discussion alongside the pending release decision](/screenshots/ask-first.webp)
+
+*Use the clarification to decide what to send. Only attach the context the worker needs.*
+
+Read the reply under **Before you answer**. Use **Add to my answer** to attach a useful note. Remove it if it includes irrelevant context. Choose **Back to answer** to return to the choices, or write your own response and choose **Send reply** where offered. **Open thread** takes you to the source if you need more context.
+
+## Answer a series of questions
+
+For Kestrel's production rollout, pick the initial traffic percentage, enter the observation window and confirm or decline automatic promotion to 50%. Use **Next** and **Back** to review each step. Fill in missing answers before **Submit answer**. An answer to one step doesn't complete the series.
+
+For a **Private step**, open the worker thread and use its secure prompt. Complete any required confirmation there or in the wizard. Never paste passwords, access tokens or sign-in codes into an ordinary reply, proof note or side chat.
+
+## Complete a task yourself or get help
+
+Some tasks offer **Let Echo help**. Check the task, named machine, Project and browser access. This starts a supervised worker. You still handle sign-in and verification codes in the service. If the machine lacks browser tools, choose the manual path.
+
+Choose **I’ll do it myself** when offered to keep the task in your hands. Complete it privately. On **Is the manual step complete?**, select **Done, continue** only after you confirm success. Choose **I need help** if blocked. Declining assistance leaves that worker unstarted.
+
+## Defer or revisit a decision
+
+- **Snooze** chooses a later time. A thread change can wake the Action early. Find it under **Actions → Snoozed** and use **Wake** or **Change time**.
+- **Dismiss** removes the request without sending an answer. Dependent work may stop. Use an explicit decline when the worker needs a response.
+- In the Orchestrator's **Actions**, search previous decisions. Filter by **By you**, **By Echo** or **Dismissed or expired**. Review the saved answer and attached context.
+- Where available, **Reopen** or **Undo** brings a decision back for review. Check external effects separately. Reopening an Action cannot guarantee reversal of a published package, command or merge.
+
+## Check delivery
+
+**Answer saved** means Echo recorded the answer and is tracking delivery. Give the worker time to respond. Open the original thread and check [Activity](/docs/orchestration) for the next event.
+
+If **Check delivery of your answer** appears, the command may already have run. Restore the machine connection. Look at the original request, latest worker turn and external result before taking further action. Choose **Ask the Orchestrator to check the outcome** where available, or **I’ll check it myself**. Echo avoids automatically repeating an uncertain operation. Supervised assistance can require fresh permission.
+
+## Teach a recurring preference
+
+On an eligible Action, select **Do this yourself next time** and review or write the proposed rule. For example, *Include the reference scene and device in each benchmark summary*. Answer the Action to save it. Use **Ask me next time** where offered or edit it in **Settings → Spaces → Learned & manual rules**. [Approval safeguards](/docs/automation) still apply.

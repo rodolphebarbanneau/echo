@@ -12,7 +12,7 @@ import {
   managedThreadKey,
   threadAssignmentKey,
   type EchoClientState,
-} from "@echo/client-runtime/sync";
+} from "@echo/client/sync";
 import type {
   Action,
   ActionId,

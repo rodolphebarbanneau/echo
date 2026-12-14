@@ -1,6 +1,6 @@
 import { useOpenAction } from "../actions/useActionOrigin";
-import { selectFleetEnvironments } from "@echo/client-runtime/state/fleet";
-import { selectSpacePolicy, selectSpaceRules } from "@echo/client-runtime/state/policy";
+import { selectFleetEnvironments } from "@echo/client/state/fleet";
+import { selectSpacePolicy, selectSpaceRules } from "@echo/client/state/policy";
 import {
   DEFAULT_SPACE_BUDGETS,
   ECHO_RPC_METHODS,
@@ -217,11 +217,11 @@ function envStatusDotClass(status: FleetEnvironment["status"]): string {
 }
 
 export function SpaceRulesSections({ spaceId }: { readonly spaceId: SpaceId }) {
-  const { state, isInitialLoading: isLoading, mutate, activeMasterEnvironmentId } = useEcho();
+  const { state, isInitialLoading: isLoading, mutate, activeHostEnvironmentId } = useEcho();
   const gt = useGT();
   const automationId = useId();
   const reviewId = useId();
-  const denied = useEnvironmentScopeDenied(activeMasterEnvironmentId, AuthSettingsWriteScope);
+  const denied = useEnvironmentScopeDenied(activeHostEnvironmentId, AuthSettingsWriteScope);
   const readOnlyReason = denied
     ? gt`You need permission to edit settings on the Master to change these rules.`
     : state.status !== "connected" || state.error !== null
@@ -459,33 +459,28 @@ export function SpaceRulesSections({ spaceId }: { readonly spaceId: SpaceId }) {
 
   // The Orchestrator always runs on the active Master, even when the native
   // settings target or the first connected environment is a worker.
-  const masterPresentation = t3Environments.find(
-    (env) => env.environmentId === activeMasterEnvironmentId,
+  const hostPresentation = t3Environments.find(
+    (env) => env.environmentId === activeHostEnvironmentId,
   );
-  const configureMasterProvider = (instanceId?: ProviderInstanceId) => {
-    if (!masterPresentation) return;
+  const configureHostProvider = (instanceId?: ProviderInstanceId) => {
+    if (!hostPresentation) return;
     void navigate({
       to: "/settings/providers",
-      search: { machine: masterPresentation.environmentId, instanceId },
+      search: { machine: hostPresentation.environmentId, instanceId },
     });
   };
-  const rawMasterProviders = masterPresentation
-    ? (providersByEnvironment.get(masterPresentation.environmentId) ?? EMPTY_SERVER_PROVIDERS)
+  const rawHostProviders = hostPresentation
+    ? (providersByEnvironment.get(hostPresentation.environmentId) ?? EMPTY_SERVER_PROVIDERS)
     : EMPTY_SERVER_PROVIDERS;
-  const masterServerSettings =
-    masterPresentation?.serverConfig?.settings ?? DEFAULT_SERVER_SETTINGS;
+  const hostServerSettings = hostPresentation?.serverConfig?.settings ?? DEFAULT_SERVER_SETTINGS;
   const unifiedSettings: UnifiedSettings = {
-    ...masterServerSettings,
+    ...hostServerSettings,
     ...clientSettings,
-    favorites: masterServerSettings.favorites ?? clientSettings.favorites,
+    favorites: hostServerSettings.favorites ?? clientSettings.favorites,
     providerModelPreferences:
-      masterServerSettings.providerModelPreferences ?? clientSettings.providerModelPreferences,
+      hostServerSettings.providerModelPreferences ?? clientSettings.providerModelPreferences,
   };
-  const allProviderEntries = providerInstanceEntriesFor(
-    rawMasterProviders,
-    masterServerSettings,
-    null,
-  );
+  const allProviderEntries = providerInstanceEntriesFor(rawHostProviders, hostServerSettings, null);
   const pickerEntries = allProviderEntries.filter(
     (entry) => entry.enabled && echoProviderReady(entry.snapshot),
   );
@@ -506,12 +501,12 @@ export function SpaceRulesSections({ spaceId }: { readonly spaceId: SpaceId }) {
     matchedProviderEntry?.instanceId ?? (policy.orchestratorProfile.provider as ProviderInstanceId);
   const modelOptionsByInstance = getCustomModelOptionsByInstance(
     unifiedSettings,
-    rawMasterProviders,
+    rawHostProviders,
     activeInstanceId,
     selectedModel,
   );
 
-  const effortDescriptor = rawMasterProviders
+  const effortDescriptor = rawHostProviders
     .find((provider) => provider.instanceId === activeInstanceId)
     ?.models.find((model) => model.slug === policy.orchestratorProfile.model)
     ?.capabilities?.optionDescriptors?.find(isReasoningControl);
@@ -905,9 +900,9 @@ export function SpaceRulesSections({ spaceId }: { readonly spaceId: SpaceId }) {
               : `${preferred ? "" : "Automatic selection. "}Claude Code and Codex support restricted orchestration and read-only side chats. Changes apply on the next turn. Workers can use other providers.`
           }
           control={
-            masterPresentation && pickerEntries.length > 0 ? (
+            hostPresentation && pickerEntries.length > 0 ? (
               <ProviderModelPicker
-                environmentId={masterPresentation.environmentId}
+                environmentId={hostPresentation.environmentId}
                 activeInstanceId={activeInstanceId}
                 model={selectedModel}
                 lockedProvider={null}
@@ -917,7 +912,7 @@ export function SpaceRulesSections({ spaceId }: { readonly spaceId: SpaceId }) {
                 popupAlign="end"
                 triggerClassName={SETTINGS_PICKER_TRIGGER_CLASSNAME}
                 triggerAriaLabel="Orchestrator model"
-                onOpenProviderSetup={configureMasterProvider}
+                onOpenProviderSetup={configureHostProvider}
                 onInstanceModelChange={handleSelectOrchestratorModel}
               />
             ) : (
@@ -928,13 +923,13 @@ export function SpaceRulesSections({ spaceId }: { readonly spaceId: SpaceId }) {
                 <Button
                   variant="outline"
                   size="xs"
-                  disabled={!masterPresentation}
+                  disabled={!hostPresentation}
                   title={
-                    masterPresentation
+                    hostPresentation
                       ? undefined
                       : "Connect to the Master to configure its providers."
                   }
-                  onClick={() => configureMasterProvider()}
+                  onClick={() => configureHostProvider()}
                 >
                   Configure providers
                 </Button>
@@ -977,7 +972,7 @@ export function SpaceRulesSections({ spaceId }: { readonly spaceId: SpaceId }) {
 
         <WorkerModelSetting
           machines={policy.machines}
-          masterEnvironmentId={masterPresentation?.environmentId}
+          masterEnvironmentId={hostPresentation?.environmentId}
           selection={policy.workerModelSelection}
           disabled={isDisabled("workerModelSelection")}
           onChange={(workerModelSelection) =>
@@ -1082,7 +1077,9 @@ export function SpaceRulesSections({ spaceId }: { readonly spaceId: SpaceId }) {
                             ? "Disabled"
                             : env.role === "master"
                               ? "Workspace host"
-                              : env.status === "connected" ? "Ready" : "Offline"}
+                              : env.status === "connected"
+                                ? "Ready"
+                                : "Offline"}
                         </Badge>
                       </div>
                       <div className="flex shrink-0 items-center gap-0.5">

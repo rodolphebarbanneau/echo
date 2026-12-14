@@ -59,7 +59,7 @@ function BindAssignment({ entry, id }: { readonly entry: DraftIntent; readonly i
 /** Subscribe at the native draft boundary, including background promotion after navigation.
  * A promotion attempt can roll back. Only a confirmed redirect binds the final thread ID. */
 export function DraftAssignmentBridge() {
-  const { state, activeMasterEnvironmentId: master } = useEcho();
+  const { state, activeHostEnvironmentId: master } = useEcho();
   const origin = useEffectiveSpaceId();
   const outsideOnly = !sidebarLayout(useSidebarPreferences(), "root").showAll;
   const pending = useDraftIntents((s) => s.pending);

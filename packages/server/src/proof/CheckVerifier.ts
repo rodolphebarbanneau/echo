@@ -9,18 +9,31 @@ import type {
   VerifierConfig,
 } from "@echo/contracts";
 import type { T3Gateway } from "../fleet/T3Gateway.ts";
-import {
-  canonicalJson,
-  sha256Hex,
-  type OrchestrationStore,
-} from "../persistence/OrchestrationStore.ts";
+import { canonicalJson, sha256Hex } from "../recordIdentity.ts";
+import { redactCredentials } from "../redaction.ts";
+import { type OrchestrationStore } from "../persistence/OrchestrationStore.ts";
 
 export interface VerificationResult {
   readonly checkId: GoalCheckId;
   readonly verified: boolean;
   readonly proofText: string;
+  /**
+   * `error`: the fact could not be read. `inconclusive`: an approved command never
+   * produced an exit code. Neither is evidence, so neither changes the check.
+   */
   readonly skippedReason?: string;
   readonly lastCommandResult?: CommandVerificationResult;
+}
+
+type Evaluation = Omit<VerificationResult, "checkId">;
+
+/** An outage, timeout or malformed answer. The previous verdict stands. */
+function indeterminate(evaluation: Evaluation): boolean {
+  return evaluation.skippedReason === "error" || evaluation.skippedReason === "inconclusive";
+}
+
+function failure(err: unknown): string {
+  return redactCredentials(err instanceof Error ? err.message : String(err)).slice(0, 500);
 }
 
 export function computeCommandApprovalDigest(config: VerifierConfig): string | null {
@@ -29,13 +42,15 @@ export function computeCommandApprovalDigest(config: VerifierConfig): string | n
 }
 
 /**
- * Deterministic GoalCheck verification engine (Spec 5.2, I1, I2, I3).
- * Only `CheckVerifier` or an explicit user session can flip `check.met` (I1).
- * Never auto-marks a `heldOpen` check met (I3).
+ * Deterministic GoalCheck verification engine.
+ * Only `CheckVerifier` or an explicit user session can flip `check.met`.
+ * Never auto-marks a `heldOpen` check met.
  * For `decider = "human"` with a verifier, opens an `input` Action when the verifier turns true
  * without flipping `met = true`.
  * If a previously met check's verifier later turns false, sets `met = false` and reopens any
  * achieved `all_checks` Goal automatically.
+ * A verifier which cannot reach its source proves nothing. The proof, the Goal and any pending
+ * confirmation stay as they were, and the outage is recorded once in the activity log.
  */
 export class CheckVerifier {
   private readonly store: OrchestrationStore;
@@ -43,6 +58,10 @@ export class CheckVerifier {
   private readonly onCheckChanged: ((check: GoalCheck) => void) | undefined;
   private timer: ReturnType<typeof setInterval> | null = null;
   private generation = 0;
+  /** Stops approved commands with the verifier instead of at their own timeout. */
+  private lifetime = new AbortController();
+  /** Last outage recorded per check. A flapping source is logged on change only. */
+  private readonly outages = new Map<GoalCheckId, string>();
   private readonly pending = new Map<
     GoalCheckId,
     {
@@ -71,6 +90,9 @@ export class CheckVerifier {
 
   stop(): void {
     this.generation++;
+    this.lifetime.abort();
+    this.lifetime = new AbortController();
+    this.outages.clear();
     this.pending.clear();
     if (this.timer) {
       clearInterval(this.timer);
@@ -79,7 +101,7 @@ export class CheckVerifier {
   }
 
   async verifyAllActive(): Promise<ReadonlyArray<VerificationResult>> {
-    return this.verifyChecks(this.store.listActiveVerifiableChecks());
+    return this.verifyChecks(this.store.goals.listActiveVerifiableChecks());
   }
 
   async verifyChecksForThread(
@@ -87,33 +109,48 @@ export class CheckVerifier {
     threadId: ThreadId,
     current?: (check: GoalCheck) => boolean,
     saveProof?: (result: VerificationResult) => void,
+    signal?: AbortSignal,
   ) {
     const revision = this.store.getThreadAssignment(environmentId, threadId)?.revision;
-    const links = this.store.listOwnedWorkLinks(environmentId, threadId, true);
+    const links = this.store.goals.listOwnedWorkLinks(environmentId, threadId, true);
     if (!revision || links.length === 0) return [];
     const checkLinks = new Map(links.map((link) => [link.checkId, link.id]));
+    const checks: Array<GoalCheck> = [];
+    for (const checkId of checkLinks.keys()) {
+      const check = this.store.goals.getCheck(checkId);
+      if (
+        check &&
+        check.status === "active" &&
+        check.verifierKind !== "none" &&
+        this.hasActiveSpace(check)
+      ) {
+        checks.push(check);
+      }
+    }
     return this.verifyChecks(
-      this.store.listActiveVerifiableChecks().filter((c) => checkLinks.has(c.id)),
+      checks,
       (check) =>
         (!current || current(check)) &&
         this.store.getThreadAssignment(environmentId, threadId)?.revision === revision &&
-        this.store
+        this.store.goals
           .listOwnedWorkLinks(environmentId, threadId, true)
           .some((link) => link.checkId === check.id && checkLinks.get(check.id) === link.id),
       saveProof,
+      signal,
     );
   }
 
   async verifyChecksForGoal(
     goalId: GoalCheck["goalId"],
   ): Promise<ReadonlyArray<VerificationResult>> {
-    return this.verifyChecks(this.store.listChecksForGoal(goalId));
+    return this.verifyChecks(this.store.goals.listChecksForGoal(goalId));
   }
 
   private async verifyChecks(
     checks: ReadonlyArray<GoalCheck>,
     current?: (check: GoalCheck) => boolean,
     saveProof?: (result: VerificationResult) => void,
+    signal?: AbortSignal,
   ) {
     const generation = this.generation;
     const results: Array<VerificationResult> = [];
@@ -124,12 +161,12 @@ export class CheckVerifier {
         // evidence collected before the worker settled.
         if (current && this.pending.has(check.id)) await this.pending.get(check.id)!.result;
         if (generation !== this.generation) break;
-        results.push(await this.verifyCheck(check.id, current, saveProof));
+        results.push(await this.verifyCheck(check.id, current, saveProof, signal));
       } catch (err) {
         results.push({
           checkId: check.id,
           verified: false,
-          proofText: `Verification failed: ${err instanceof Error ? err.message : String(err)}`,
+          proofText: `Verification failed: ${failure(err)}`,
           skippedReason: "error",
         });
       }
@@ -141,8 +178,9 @@ export class CheckVerifier {
     checkId: GoalCheckId,
     current?: (check: GoalCheck) => boolean,
     saveProof?: (result: VerificationResult) => void,
+    signal?: AbortSignal,
   ): Promise<VerificationResult> {
-    const check = this.store.getCheck(checkId);
+    const check = this.store.goals.getCheck(checkId);
     if (!check) {
       throw new Error(`GoalCheck not found: ${checkId}`);
     }
@@ -177,7 +215,7 @@ export class CheckVerifier {
         skippedReason: "busy",
       };
     }
-    const result = this.verifySnapshot(check, snapshot, current, saveProof);
+    const result = this.verifySnapshot(check, snapshot, current, saveProof, signal);
     this.pending.set(checkId, { snapshot, result });
     try {
       return await result;
@@ -187,7 +225,7 @@ export class CheckVerifier {
   }
 
   private hasActiveSpace(check: GoalCheck): boolean {
-    const goal = this.store.getGoal(check.goalId);
+    const goal = this.store.goals.getGoal(check.goalId);
     return (
       !!goal && goal.status !== "paused" && this.store.getSpace(goal.spaceId)?.status === "active"
     );
@@ -198,22 +236,25 @@ export class CheckVerifier {
     snapshot: string,
     current?: (check: GoalCheck) => boolean,
     saveProof?: (result: VerificationResult) => void,
+    signal?: AbortSignal,
   ): Promise<VerificationResult> {
     const generation = this.generation;
     const checkId = check.id;
-    const evaluation: Omit<VerificationResult, "checkId"> = await this.evaluateConfig(check).catch(
-      (err: unknown) => ({
-        verified: false,
-        proofText: `Verification failed: ${err instanceof Error ? err.message : String(err)}`,
-        skippedReason: "error",
-      }),
-    );
+    const lifetime = this.lifetime.signal;
+    const evaluation: Evaluation = await this.evaluateConfig(
+      check,
+      signal ? AbortSignal.any([lifetime, signal]) : lifetime,
+    ).catch((err: unknown) => ({
+      verified: false,
+      proofText: `Verification failed: ${failure(err)}`,
+      skippedReason: "error",
+    }));
     // Checks can be edited, held, manually attested or deleted during the worker round trip.
     if (
       this.generation !== generation ||
       !this.store.database.db.isOpen ||
       (current && !current(check)) ||
-      canonicalJson(this.store.getCheck(checkId)) !== snapshot ||
+      canonicalJson(this.store.goals.getCheck(checkId)) !== snapshot ||
       !this.hasActiveSpace(check)
     ) {
       return {
@@ -223,7 +264,8 @@ export class CheckVerifier {
         skippedReason: "stale",
       };
     }
-    if (evaluation.skippedReason && evaluation.skippedReason !== "error") {
+    if (indeterminate(evaluation)) return this.recordOutage(check, evaluation);
+    if (evaluation.skippedReason) {
       return {
         checkId,
         verified: false,
@@ -231,6 +273,7 @@ export class CheckVerifier {
         skippedReason: evaluation.skippedReason,
       };
     }
+    this.outages.delete(checkId);
 
     // Saving a final passing check can auto-achieve the Goal. A restart
     // would then skip the Goal, leaving the originating worker without proof.
@@ -239,23 +282,55 @@ export class CheckVerifier {
       saveProof?.(applied);
       return applied;
     });
-    const updated = this.store.getCheck(check.id);
+    const updated = this.store.goals.getCheck(check.id);
     if (updated && updated.met !== check.met) this.onCheckChanged?.(updated);
     return result;
   }
 
-  private applyEvaluation(
-    check: GoalCheck,
-    evaluation: Omit<VerificationResult, "checkId">,
-  ): VerificationResult {
+  /**
+   * Nothing was learned about the fact. Leave `met`, the proof, the Goal and any pending
+   * confirmation untouched, so no listener fires and no Orchestrator wakes.
+   */
+  private recordOutage(check: GoalCheck, evaluation: Evaluation): VerificationResult {
+    const reason = redactCredentials(evaluation.proofText).slice(0, 500);
+    const run = evaluation.lastCommandResult;
+    this.store.atomic(() => {
+      // The run itself is still worth showing next to the standing verdict.
+      if (run) {
+        this.store.goals.updateCheck("system:check_verifier", "verifier", check.id, {
+          lastVerifiedAt: nowIso(),
+          lastCommandResult: run,
+        });
+      }
+      if (this.outages.get(check.id) === reason) return;
+      this.store.commit(
+        "system:check_verifier",
+        "check.verification_unavailable",
+        "check",
+        check.id,
+        { verifierKind: check.verifierKind, met: check.met, reason },
+        () => undefined,
+      );
+    });
+    this.outages.set(check.id, reason);
+    return {
+      checkId: check.id,
+      verified: false,
+      proofText: evaluation.proofText,
+      skippedReason: evaluation.skippedReason ?? "error",
+      ...(run ? { lastCommandResult: run } : {}),
+    };
+  }
+
+  private applyEvaluation(check: GoalCheck, evaluation: Evaluation): VerificationResult {
     const checkId = check.id;
     const now = nowIso();
     const run = { lastVerifiedAt: now, lastCommandResult: evaluation.lastCommandResult ?? null };
 
     if (evaluation.verified) {
       if (check.heldOpen) {
-        // Invariant I3: heldOpen blocks automatic marking as met.
-        this.store.updateCheck("system:check_verifier", "verifier", check.id, {
+        // heldOpen blocks automatic marking as met.
+        this.store.goals.updateCheck("system:check_verifier", "verifier", check.id, {
           ...run,
         });
         return {
@@ -267,13 +342,13 @@ export class CheckVerifier {
       }
 
       if (check.decider === "human") {
-        // Spec 5.2: verifier turned true on human-decided check -> open input Action, don't flip met.
-        const goal = this.store.getGoal(check.goalId);
-        this.store.updateCheck("system:check_verifier", "verifier", check.id, {
+        // A passing verifier can request a human decision but cannot make it.
+        const goal = this.store.goals.getGoal(check.goalId);
+        this.store.goals.updateCheck("system:check_verifier", "verifier", check.id, {
           ...run,
         });
         if (!check.met && goal) {
-          this.store.upsertAction("system:check_verifier", {
+          this.store.actions.upsertAction("system:check_verifier", {
             spaceId: goal.spaceId,
             checkId: check.id,
             environmentId:
@@ -317,7 +392,7 @@ export class CheckVerifier {
       }
 
       // decider === "echo" and not heldOpen -> mark met with verifier proof
-      this.store.updateCheck("system:check_verifier", "verifier", check.id, {
+      this.store.goals.updateCheck("system:check_verifier", "verifier", check.id, {
         met: true,
         proofKind: "verifier",
         proofText: evaluation.proofText,
@@ -328,9 +403,9 @@ export class CheckVerifier {
       return { checkId, verified: true, proofText: evaluation.proofText };
     }
 
-    // Verifier returned false: if previously met via verifier, reopen check (and all_checks Goal)!
+    // A definitive negative: if previously met via verifier, reopen check (and all_checks Goal)!
     if (check.met && check.proofKind === "verifier") {
-      this.store.updateCheck("system:check_verifier", "verifier", check.id, {
+      this.store.goals.updateCheck("system:check_verifier", "verifier", check.id, {
         met: false,
         proofKind: null,
         proofText: `Reopened: ${evaluation.proofText}`,
@@ -339,7 +414,7 @@ export class CheckVerifier {
         ...run,
       });
     } else {
-      this.store.updateCheck("system:check_verifier", "verifier", check.id, {
+      this.store.goals.updateCheck("system:check_verifier", "verifier", check.id, {
         ...(!check.met ? { met: false } : {}),
         ...run,
       });
@@ -348,7 +423,8 @@ export class CheckVerifier {
     return { checkId, ...evaluation };
   }
 
-  private async evaluateConfig(check: GoalCheck): Promise<Omit<VerificationResult, "checkId">> {
+  /** Rejections and `error`/`inconclusive` results mean "unknown", never "false". */
+  private async evaluateConfig(check: GoalCheck, signal: AbortSignal): Promise<Evaluation> {
     const cfg = check.verifierConfig;
     switch (cfg.kind) {
       case "none":
@@ -370,6 +446,7 @@ export class CheckVerifier {
           cfg.projectId,
           cfg.pullRequestNumber,
         );
+        // The gateway rejects when the host is unreachable. `null` is its confirmed absence.
         if (!pr) {
           return { verified: false, proofText: `PR #${cfg.pullRequestNumber} not found.` };
         }
@@ -435,18 +512,22 @@ export class CheckVerifier {
             skippedReason: "command_unapproved",
           };
         }
-        const result = await this.gateway.runApprovedCommand(cfg).catch((err: unknown) => ({
+        const result = await this.gateway.runApprovedCommand(cfg, signal).catch((err: unknown) => ({
           exitCode: null,
           stderr: "",
           stdout: "",
           cwd: null,
           durationMs: 0,
-          error: err instanceof Error ? err.message : "Command could not start.",
+          error: err instanceof Error ? failure(err) : "Command could not start.",
         }));
+        // Only an exit code is a verdict. A command that could not start, timed out
+        // or was stopped says nothing about the work it was meant to check.
+        const conclusive = result.exitCode !== null && result.error === null;
         return {
-          verified: result.exitCode === 0 && result.error === null,
+          verified: conclusive && result.exitCode === 0,
           proofText: result.error ?? `Command exited ${result.exitCode ?? "without a status"}.`,
           lastCommandResult: result,
+          ...(conclusive ? {} : { skippedReason: "inconclusive" }),
         };
       }
     }

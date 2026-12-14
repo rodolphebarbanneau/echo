@@ -13,7 +13,7 @@ import { OrchestratorThreads } from "./OrchestratorThreads.ts";
 import { WakeDispatcher } from "./WakeDispatcher.ts";
 
 describe("GoalLoop cron matcher & scheduling", () => {
-  it("matchesCron evaluates 5-field cron expressions accurately", () => {
+  it("checks all terms of a five-field cron expression, including Sunday aliases", () => {
     // Wednesday, April 15, 2026 09:30 local time (dow = 3)
     const wed0930 = new Date(2026, 3, 15, 9, 30, 0);
     // Sunday, April 19, 2026 00:00 local time (dow = 0 / 7)
@@ -26,6 +26,7 @@ describe("GoalLoop cron matcher & scheduling", () => {
     expect(matchesCron("*/20 9 * * *", wed0930)).toBe(false);
     expect(matchesCron("0,30 9 * * 3", wed0930)).toBe(true);
     expect(matchesCron("0 0 * * 7", sun0000)).toBe(true);
+    expect(matchesCron("0 0 * * 5-7", sun0000)).toBe(true);
     expect(matchesCron("0 0 * * 0", sun0000)).toBe(true);
     expect(matchesCron("0 0 * * 1-5", sun0000)).toBe(false);
 
@@ -34,9 +35,11 @@ describe("GoalLoop cron matcher & scheduling", () => {
     expect(matchesCron("bad cron", wed0930)).toBe(false);
     expect(matchesCron("*/0 * * * *", wed0930)).toBe(false);
     expect(matchesCron("60 * * * *", wed0930)).toBe(false);
+    expect(matchesCron("30,71 9 * * *", wed0930)).toBe(false);
+    expect(matchesCron("30 *-10 * * *", wed0930)).toBe(false);
   });
 
-  it("does NOT fire goals with loopSchedule=null on periodic schedule, fires matching cron once per minute, and supports runGoalNow", () => {
+  it("fires scheduled Goals once per matching minute and runs event-only Goals on demand", () => {
     const db = new OrchestrationDatabase(":memory:");
     const feed = new ChangeFeed();
     const store = new OrchestrationStore(db, feed);
@@ -75,17 +78,17 @@ describe("GoalLoop cron matcher & scheduling", () => {
 
     const goalLoop = new GoalLoop(store, mirror, dispatcher);
 
-    const proj = store.createSpace({ actor: "test", name: "Alpha", color: "#6366f1" });
+    const space = store.createSpace({ actor: "test", name: "Team", color: "#6366f1" });
 
     // Goal 1: events-only (loopSchedule = null)
-    const eventsOnlyGoal = store.createGoal({
+    const eventsOnlyGoal = store.goals.createGoal({
       actor: "test",
-      spaceId: proj.id,
+      spaceId: space.id,
       title: "Events Only Goal",
       loopEnabled: true,
       loopSchedule: null,
     });
-    store.createCheck({
+    store.goals.createCheck({
       actor: "test",
       goalId: eventsOnlyGoal.id,
       text: "Check A",
@@ -94,14 +97,14 @@ describe("GoalLoop cron matcher & scheduling", () => {
     });
 
     // Goal 2: cron scheduled at :30 past 09:00
-    const cronGoal = store.createGoal({
+    const cronGoal = store.goals.createGoal({
       actor: "test",
-      spaceId: proj.id,
+      spaceId: space.id,
       title: "Morning Cron Goal",
       loopEnabled: true,
       loopSchedule: "30 9 * * *",
     });
-    store.createCheck({
+    store.goals.createCheck({
       actor: "test",
       goalId: cronGoal.id,
       text: "Check B",
@@ -109,24 +112,27 @@ describe("GoalLoop cron matcher & scheduling", () => {
       verifierConfig: { kind: "none" },
     });
 
-    // Non-matching minute (09:29): neither goal fires!
+    store.getSnapshot = () => {
+      throw new Error("Goal scheduling must not load a workspace snapshot.");
+    };
+    // Neither Goal is due at 09:29.
     expect(goalLoop.evaluateScheduledGoals(new Date(2026, 3, 15, 9, 29, 0))).toBe(0);
     expect(enqueued).toHaveLength(0);
 
-    // Matching minute (09:30): ONLY cronGoal fires (NOT eventsOnlyGoal)!
+    // Only the scheduled Goal is due at 09:30.
     expect(goalLoop.evaluateScheduledGoals(new Date(2026, 3, 15, 9, 30, 10))).toBe(1);
     expect(enqueued).toHaveLength(1);
     expect(enqueued[0]?.reason).toContain("Morning Cron Goal");
 
-    // Same minute window (09:30:45): MUST NOT double-fire!
+    // A second poll in the same minute cannot schedule the Goal twice.
     expect(goalLoop.evaluateScheduledGoals(new Date(2026, 3, 15, 9, 30, 45))).toBe(0);
     expect(enqueued).toHaveLength(1);
 
-    // Next day 09:30: fires again!
+    // The following morning opens a new window.
     expect(goalLoop.evaluateScheduledGoals(new Date(2026, 3, 16, 9, 30, 0))).toBe(1);
     expect(enqueued).toHaveLength(2);
 
-    // Manual runGoalNow triggers immediate wake even for events-only goal!
+    // Manual runs can wake an event-only Goal immediately.
     const manualRes = goalLoop.runGoalNow(eventsOnlyGoal.id);
     expect(manualRes.triggered).toBe(true);
     expect(enqueued).toHaveLength(3);

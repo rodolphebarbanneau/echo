@@ -1,66 +1,170 @@
-diff --git a/packages/contracts/src/ipc.ts b/packages/contracts/src/ipc.ts
---- a/packages/contracts/src/ipc.ts
-+++ b/packages/contracts/src/ipc.ts
-@@ -1154,6 +1154,8 @@
-   getLocalEnvironmentBootstraps: () => readonly DesktopEnvironmentBootstrap[];
-   getLocalEnvironmentEnabled: () => boolean;
-   setLocalEnvironmentEnabled: (enabled: boolean) => Promise<void>;
-+  getEchoLocalRole?: () => "master" | "worker" | "off";
-+  setEchoLocalRole?: (role: "master" | "worker" | "off") => Promise<void>;
-   /** The environment ID recorded in this app's T3 home, such as its own machine's background service. */
-   getHostEnvironmentId?: () => Promise<string | null>;
-   getLocalEnvironmentBearerToken: () => Promise<string>;
-diff --git a/apps/desktop/src/preload.ts b/apps/desktop/src/preload.ts
---- a/apps/desktop/src/preload.ts
-+++ b/apps/desktop/src/preload.ts
-@@ -170,6 +170,8 @@
-     cachedLocalEnvironmentEnabled = undefined;
-     return ipcRenderer.invoke(IpcChannels.SET_LOCAL_ENVIRONMENT_ENABLED_CHANNEL, enabled);
-   },
-+  getEchoLocalRole: () => (ipcRenderer.sendSync("echo:get-local-role") as "master" | "worker" | "off") || "master",
-+  setEchoLocalRole: (role) => ipcRenderer.invoke("echo:set-local-role", role),
-   getHostEnvironmentId: () => ipcRenderer.invoke(IpcChannels.GET_HOST_ENVIRONMENT_ID_CHANNEL),
-   getClientSettings: () => ipcRenderer.invoke(IpcChannels.GET_CLIENT_SETTINGS_CHANNEL),
-   setClientSettings: (settings) =>
-diff --git a/apps/desktop/src/ipc/DesktopIpcHandlers.ts b/apps/desktop/src/ipc/DesktopIpcHandlers.ts
---- a/apps/desktop/src/ipc/DesktopIpcHandlers.ts
-+++ b/apps/desktop/src/ipc/DesktopIpcHandlers.ts
-@@ -16,6 +16,7 @@
-   getLocalEnvironmentEnabled,
-   setLocalEnvironmentEnabled,
- } from "./methods/localEnvironment.ts";
-+import { registerEchoLocalRoleIpc } from "../echo/EchoLocalRole.ts";
- import {
-   getAdvertisedEndpoints,
-   getServerExposureState,
-@@ -117,6 +118,7 @@
-   yield* ipc.handleSync(getLocalEnvironmentBootstraps);
-   yield* ipc.handleSync(getLocalEnvironmentEnabled);
-   yield* ipc.handle(setLocalEnvironmentEnabled);
-+  yield* registerEchoLocalRoleIpc;
-   yield* ipc.handle(getHostEnvironmentId);
-   yield* ipc.handle(getLocalEnvironmentBearerToken);
+diff --git a/apps/desktop/src/app/DesktopApp.ts b/apps/desktop/src/app/DesktopApp.ts
+index 07abbc85..c01b37d9 100644
+--- a/apps/desktop/src/app/DesktopApp.ts
++++ b/apps/desktop/src/app/DesktopApp.ts
+@@ -13,6 +13,7 @@ import * as ElectronApp from "../electron/ElectronApp.ts";
+ import * as ElectronDialog from "../electron/ElectronDialog.ts";
+ import * as ElectronProtocol from "../electron/ElectronProtocol.ts";
+ import * as ElectronSafeStorage from "../electron/ElectronSafeStorage.ts";
++import { startEchoHosts } from "../echo/EchoHostServices.ts";
+ import { installDesktopIpcHandlers } from "../ipc/DesktopIpcHandlers.ts";
+ import * as DesktopAppActivation from "./DesktopAppActivation.ts";
+ import * as DesktopAppIdentity from "./DesktopAppIdentity.ts";
+@@ -449,6 +450,7 @@ const startup = Effect.gen(function* () {
+   const backendStarted = yield* startLocalBackend.pipe(
+     Effect.catchCause((cause) => fatalStartupCause("bootstrap", cause)),
+   );
++  yield* startEchoHosts;
+   yield* previewPasskeys.configure;
+   yield* Fiber.join(frontendStarted);
+   yield* applicationMenu.configure;
+diff --git a/apps/desktop/src/app/DesktopAppIdentity.test.ts b/apps/desktop/src/app/DesktopAppIdentity.test.ts
+index 28073de5..ace22a6c 100644
+--- a/apps/desktop/src/app/DesktopAppIdentity.test.ts
++++ b/apps/desktop/src/app/DesktopAppIdentity.test.ts
+@@ -148,19 +148,22 @@ const withIdentity = <A, E, R>(
+ };
 
+ describe("DesktopAppIdentity", () => {
+-  it.effect("isolates the V2 profile even when the legacy V1 profile exists", () =>
++  it.effect("isolates the Echo profile even when a T3 Code profile exists", () =>
+     withIdentity(
+       Effect.gen(function* () {
+         const identity = yield* DesktopAppIdentity.DesktopAppIdentity;
+         const userDataPath = yield* identity.resolveUserDataPath;
+
+-        assert.equal(userDataPath, "/Users/alice/Library/Application Support/t3code-v2");
++        assert.equal(userDataPath, "/Users/alice/Library/Application Support/echo-v1");
+       }),
+       { legacyPathExists: true },
+     ),
+   );
+
+-  it.effect.each([{ stage: "Beta", environment: {} }])(
++  it.effect.each([
++    { stage: "Beta", environment: { appVersion: "1.2.3" } },
++    { stage: "Alpha", environment: { appVersion: "1.2.3-alpha.1" } },
++  ])(
+     "uses a valid native User-Agent product name for $stage",
+     ({ stage, environment }) => {
+       const calls: ElectronAppCalls = {
+@@ -176,9 +179,9 @@ describe("DesktopAppIdentity", () => {
+
+           const runtimeName = calls.setName[0];
+           assert.isDefined(runtimeName);
+-          assert.equal(runtimeName, `T3 Code ${stage}`);
++          assert.equal(runtimeName, `Echo ${stage}`);
+           assert.match(runtimeName.replaceAll(" ", ""), /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/);
+-          assert.equal(calls.setAboutPanelOptions[0]?.applicationName, `T3 Code (${stage})`);
++          assert.equal(calls.setAboutPanelOptions[0]?.applicationName, `Echo (${stage})`);
+         }),
+         { calls, environment },
+       );
+diff --git a/apps/desktop/src/app/DesktopEarlyElectronStartup.ts b/apps/desktop/src/app/DesktopEarlyElectronStartup.ts
+index 33977d9a..3d8320a9 100644
+--- a/apps/desktop/src/app/DesktopEarlyElectronStartup.ts
++++ b/apps/desktop/src/app/DesktopEarlyElectronStartup.ts
+@@ -31,7 +31,7 @@ export interface EarlyLinuxElectronOptions {
+ }
+
+ export const resolveLinuxDesktopEntryName = (isDevelopment: boolean): string =>
+-  isDevelopment ? "com.t3tools.T3Code.Development.desktop" : "com.t3tools.T3Code.desktop";
++  isDevelopment ? "com.echo.Desktop.Development.desktop" : "com.echo.Desktop.desktop";
+
+ const trimNonEmpty = (value: string | undefined): string | null => {
+   const trimmed = value?.trim();
+@@ -53,7 +53,7 @@ function resolveEarlyDesktopSettingsPath(input: {
+   readonly homeDirectory: string;
+   readonly joinPath: JoinPath;
+ }): string {
+-  const t3Home = Option.fromUndefinedOr(input.env.T3CODE_HOME);
++  const t3Home = Option.fromUndefinedOr(input.env.ECHO_HOME ?? input.env.T3CODE_HOME);
+   const baseDir = resolveDesktopBaseDir({
+     homeDirectory: input.homeDirectory,
+     joinPath: input.joinPath,
+@@ -174,8 +174,6 @@ export function restoreEarlyLinuxDeviceScaleFactor(
+     readonly writeFileString: (path: string, value: string) => void;
+   },
+ ): void {
+-  // Keep this separate from desktop-settings.json: the settings service rewrites
+-  // that document, and Chromium needs the value before that service is available.
+   const path = input.joinPath(
+     resolveEarlyDesktopSettingsPath(input),
+     "..",
+diff --git a/apps/desktop/src/app/DesktopLifecycle.ts b/apps/desktop/src/app/DesktopLifecycle.ts
+index 9568e72d..f568d092 100644
+--- a/apps/desktop/src/app/DesktopLifecycle.ts
++++ b/apps/desktop/src/app/DesktopLifecycle.ts
+@@ -236,7 +236,9 @@ export const make = DesktopLifecycle.of({
+       const args = yield* HostProcess.Arguments;
+       yield* electronApp.relaunch({
+         execPath: yield* HostProcess.ExecutablePath,
+-        args: args.slice(1).filter((arg) => !arg.toLowerCase().startsWith(appLinkPrefix)),
++        args: args
++          .slice(1)
++          .filter((arg) => arg !== "--echo-login" && !arg.toLowerCase().startsWith(appLinkPrefix)),
+       });
+       yield* electronApp.exit(0);
+     }).pipe(
+diff --git a/apps/desktop/src/app/DesktopStatePaths.ts b/apps/desktop/src/app/DesktopStatePaths.ts
+index 006dd970..9f413970 100644
+--- a/apps/desktop/src/app/DesktopStatePaths.ts
++++ b/apps/desktop/src/app/DesktopStatePaths.ts
+@@ -16,7 +16,7 @@ export function resolveDesktopBaseDir(input: {
+   readonly t3Home: Option.Option<string>;
+ }): string {
+   return Option.getOrElse(normalizeConfiguredBaseDir(input.t3Home), () =>
+-    input.joinPath(input.homeDirectory, ".t3"),
++    input.joinPath(input.homeDirectory, ".echo"),
+   );
+ }
+
+diff --git a/apps/desktop/src/backend/DesktopBackendConfiguration.test.ts b/apps/desktop/src/backend/DesktopBackendConfiguration.test.ts
+index 52946863..36c2b45d 100644
+--- a/apps/desktop/src/backend/DesktopBackendConfiguration.test.ts
++++ b/apps/desktop/src/backend/DesktopBackendConfiguration.test.ts
+@@ -612,7 +612,7 @@ describe("DesktopBackendConfiguration", () => {
+         assert.equal(config.env.T3CODE_OTLP_PROTOCOL, "http/protobuf");
+         assert.equal(
+           config.env.WSLENV,
+-          "GOPATH/p:OPENAI_API_KEY/u:EMPTY::AZURE_DEVOPS_EXT_PAT/u:T3CODE_DESKTOP_HOST_SCOPE:ANTHROPIC_API_KEY:T3CODE_OTLP_HEADERS:T3CODE_OTLP_PROTOCOL",
++          "GOPATH/p:OPENAI_API_KEY/u:EMPTY::AZURE_DEVOPS_EXT_PAT/u:T3CODE_DESKTOP_HOST_SCOPE:ECHO_ENABLED:ANTHROPIC_API_KEY:T3CODE_OTLP_HEADERS:T3CODE_OTLP_PROTOCOL",
+         );
+       }).pipe(
+         Effect.provide(
+@@ -648,7 +648,10 @@ describe("DesktopBackendConfiguration", () => {
+         Layer.provideMerge(layerServerExposure),
+         Layer.provideMerge(DesktopAppSettings.layerTest()),
+         Layer.provideMerge(DesktopWslServerTree.layerTest()),
+-        Layer.provideMerge(DesktopWslEnvironment.layer),
++        // Keep this no-spawn fixture independent of WSL installed on the developer machine.
++        Layer.provideMerge(DesktopWslEnvironment.layer.pipe(
++          Layer.provide(Layer.succeed(HostProcess.Environment, { WINDIR: "/tmp/t3-wsl-isavailable" })),
++        )),
+         Layer.provideMerge(DesktopManagedPolicy.layerTest()),
+         Layer.provideMerge(
+           Layer.succeed(
 diff --git a/apps/desktop/src/backend/DesktopBackendConfiguration.ts b/apps/desktop/src/backend/DesktopBackendConfiguration.ts
+index a51540af..743d6402 100644
 --- a/apps/desktop/src/backend/DesktopBackendConfiguration.ts
 +++ b/apps/desktop/src/backend/DesktopBackendConfiguration.ts
-@@ -33,6 +33,7 @@
+@@ -33,6 +33,7 @@ import * as DesktopShellEnvironment from "../shell/DesktopShellEnvironment.ts";
  import * as DesktopAppSettings from "../settings/DesktopAppSettings.ts";
  import * as DesktopWslEnvironment from "../wsl/DesktopWslEnvironment.ts";
  import * as DesktopWslServerTree from "../wsl/DesktopWslServerTree.ts";
-+import { readLocalEchoMasterEnabledSync } from "../echo/EchoLocalRole.ts";
++import { primaryLaunchEnvironment, readLocalEchoMasterEnabledSync } from "../echo/EchoHostRegistry.ts";
 
  export class DesktopBackendObservabilitySettingsReadError extends Schema.TaggedError<DesktopBackendObservabilitySettingsReadError>()(
    "DesktopBackendObservabilitySettingsReadError",
-@@ -581,6 +582,7 @@
+@@ -581,6 +582,7 @@ const resolvePrimaryStartConfig = Effect.fn("desktop.backendConfiguration.resolv
          T3CODE_DESKTOP_SHELL_DISCOVERY_PENDING: "1",
          T3CODE_CLI_PATH: Option.getOrUndefined(input.cliPath),
          [DESKTOP_HOST_SCOPE_ENV]: input.hostScope,
-+        ECHO_ENABLED: readLocalEchoMasterEnabledSync(environment.stateDir) ? "1" : "0",
++        ...primaryLaunchEnvironment(environment.stateDir),
        },
        extendEnv: true,
        bootstrap,
-@@ -603,6 +605,7 @@
+@@ -603,6 +605,7 @@ const resolveWslStartConfig = Effect.fn("desktop.backendConfiguration.resolveWsl
      readonly distro: string | null;
      readonly readiness: LaunchReadiness;
      readonly hostTailscaleServe?: DesktopBackendManager.DesktopBackendStartConfig["hostTailscaleServe"];
@@ -68,7 +172,7 @@ diff --git a/apps/desktop/src/backend/DesktopBackendConfiguration.ts b/apps/desk
    },
  ): Effect.fn.Return<
    DesktopBackendManager.DesktopBackendStartConfig,
-@@ -685,8 +688,8 @@
+@@ -685,8 +688,8 @@ const resolveWslStartConfig = Effect.fn("desktop.backendConfiguration.resolveWsl
    const httpBaseUrl = new URL(`http://${rendererHost}:${input.port}`);
 
    const distroArgs = distroForConfig ? ["-d", distroForConfig] : [];
@@ -79,7 +183,7 @@ diff --git a/apps/desktop/src/backend/DesktopBackendConfiguration.ts b/apps/desk
    for (const name of WSL_FORWARDED_ENV_NAMES) {
      const value = env[name];
      if (value !== undefined && value.length > 0) {
-@@ -863,6 +866,7 @@
+@@ -863,6 +866,7 @@ export const make = Effect.gen(function* () {
          tailscaleServeEnabled: backendExposure.tailscaleServeEnabled,
          tailscaleServePort: backendExposure.tailscaleServePort,
        },
@@ -87,3 +191,183 @@ diff --git a/apps/desktop/src/backend/DesktopBackendConfiguration.ts b/apps/desk
      }).pipe(
        Effect.provideService(DesktopEnvironment.DesktopEnvironment, environment),
        Effect.provideService(DesktopWslEnvironment.DesktopWslEnvironment, wslEnvironment),
+diff --git a/apps/desktop/src/backend/DesktopBackendManager.ts b/apps/desktop/src/backend/DesktopBackendManager.ts
+index 3a5bb094..e195f484 100644
+--- a/apps/desktop/src/backend/DesktopBackendManager.ts
++++ b/apps/desktop/src/backend/DesktopBackendManager.ts
+@@ -93,6 +93,7 @@ export interface DesktopBackendStartConfig extends BackendProcessContext {
+   /** False passes env verbatim, preventing the Windows T3CODE_HOME from leaking into WSL. */
+   readonly extendEnv: boolean;
+   readonly bootstrap: DesktopBackendBootstrapValue;
++  readonly currentBootstrapToken?: Effect.Effect<string>;
+   readonly bootstrapDelivery: DesktopBackendBootstrapDelivery;
+   readonly httpBaseUrl: URL;
+   readonly captureOutput: boolean;
+diff --git a/apps/desktop/src/compileCache.ts b/apps/desktop/src/compileCache.ts
+index b4f76945..edcaf5c1 100644
+--- a/apps/desktop/src/compileCache.ts
++++ b/apps/desktop/src/compileCache.ts
+@@ -13,7 +13,7 @@ try {
+       process.platform === "linux"
+         ? process.env.XDG_CACHE_HOME || NodePath.join(NodeOS.homedir(), ".cache")
+         : NodeOS.tmpdir();
+-    const directory = NodePath.join(cacheRoot, "t3code", "compile-cache");
++    const directory = NodePath.join(cacheRoot, "echo", "compile-cache");
+     const prepared =
+       process.env.ELECTRON_RUN_AS_NODE === "1" &&
+       enablePreparedServerCache(process.argv[1] ?? "", directory);
+diff --git a/apps/desktop/src/electron/ElectronProtocol.ts b/apps/desktop/src/electron/ElectronProtocol.ts
+index b7e77c1a..64ca7272 100644
+--- a/apps/desktop/src/electron/ElectronProtocol.ts
++++ b/apps/desktop/src/electron/ElectronProtocol.ts
+@@ -16,8 +16,8 @@ import { unavailableHtml } from "../window/DesktopFrontendPages.ts";
+ import { proxyRequest } from "./FrontendServer.ts";
+
+ export const DESKTOP_HOST = "app";
+-const DESKTOP_PRODUCTION_SCHEME = "t3code";
+-const DESKTOP_DEVELOPMENT_SCHEME = "t3code-dev";
++const DESKTOP_PRODUCTION_SCHEME = "echo";
++const DESKTOP_DEVELOPMENT_SCHEME = "echo-dev";
+
+ export function getDesktopScheme(isDevelopment: boolean): string {
+   return isDevelopment ? DESKTOP_DEVELOPMENT_SCHEME : DESKTOP_PRODUCTION_SCHEME;
+diff --git a/apps/desktop/src/ipc/DesktopIpcHandlers.ts b/apps/desktop/src/ipc/DesktopIpcHandlers.ts
+index b7024708..4fed4aed 100644
+--- a/apps/desktop/src/ipc/DesktopIpcHandlers.ts
++++ b/apps/desktop/src/ipc/DesktopIpcHandlers.ts
+@@ -16,6 +16,7 @@ import {
+   getLocalEnvironmentEnabled,
+   setLocalEnvironmentEnabled,
+ } from "./methods/localEnvironment.ts";
++import { registerEchoLocalRoleIpc } from "../echo/EchoLocalRole.ts";
+ import {
+   getAdvertisedEndpoints,
+   getServerExposureState,
+@@ -125,6 +126,7 @@ export const installDesktopIpcHandlers = Effect.fn("desktop.ipc.installHandlers"
+   yield* ipc.handleSync(getLocalEnvironmentBootstraps);
+   yield* ipc.handleSync(getLocalEnvironmentEnabled);
+   yield* ipc.handle(setLocalEnvironmentEnabled);
++  yield* registerEchoLocalRoleIpc;
+   yield* ipc.handle(getHostEnvironmentId);
+   yield* ipc.handle(getLocalEnvironmentBearerToken);
+
+diff --git a/apps/desktop/src/ipc/methods/window.ts b/apps/desktop/src/ipc/methods/window.ts
+index 4e7207b6..e8d0d27a 100644
+--- a/apps/desktop/src/ipc/methods/window.ts
++++ b/apps/desktop/src/ipc/methods/window.ts
+@@ -244,7 +244,7 @@ export const getLocalEnvironmentBootstraps = DesktopIpc.makeSyncIpcMethod({
+         ...(!snapshot.ready
+           ? {}
+           : bootstrap.desktopBootstrapSecret
+-            ? { bootstrapToken: yield* configuration.currentBootstrapToken }
++            ? { bootstrapToken: yield* (config.value.currentBootstrapToken ?? configuration.currentBootstrapToken) }
+             : bootstrap.desktopBootstrapToken
+               ? { bootstrapToken: bootstrap.desktopBootstrapToken }
+               : {}),
+diff --git a/apps/desktop/src/main.ts b/apps/desktop/src/main.ts
+index 3cee3746..e5c36d3d 100644
+--- a/apps/desktop/src/main.ts
++++ b/apps/desktop/src/main.ts
+@@ -59,7 +59,7 @@ import * as DesktopServerExposure from "./backend/DesktopServerExposure.ts";
+ import * as DesktopClientSettings from "./settings/DesktopClientSettings.ts";
+ import * as DesktopSavedEnvironments from "./settings/DesktopSavedEnvironments.ts";
+ import * as DesktopSnapShot from "./snapShot/DesktopSnapShot.ts";
+-import * as DesktopAppSettings from "./settings/DesktopAppSettings.ts";
++import { echoDesktopSettingsLayer } from "./echo/EchoLocalRole.ts";
+ import * as DesktopPreReadyFileSystem from "./app/DesktopPreReadyFileSystem.ts";
+ import * as DesktopPreReadyPlatform from "./app/DesktopPreReadyPlatform.ts";
+ import * as DesktopShellEnvironment from "./shell/DesktopShellEnvironment.ts";
+@@ -71,6 +71,7 @@ import * as DesktopTelemetryPublisher from "./telemetry/DesktopTelemetryPublishe
+ import * as DesktopRendererHistory from "./telemetry/DesktopRendererHistory.ts";
+ import * as DesktopUpdatePolicy from "./updates/DesktopUpdatePolicy.ts";
+ import * as DesktopUpdates from "./updates/DesktopUpdates.ts";
++import * as EchoGitHubUpdates from "./updates/EchoGitHubUpdates.ts";
+ import * as BrowserImport from "./preview/BrowserImport/BrowserImport.ts";
+ import * as LinuxBrowserSecret from "./preview/BrowserImport/LinuxBrowserSecret.ts";
+ import * as AppleSpeech from "./speech/AppleSpeech.ts";
+@@ -152,7 +153,7 @@ const layerDesktopFoundation = Layer.mergeAll(
+   DesktopState.layer,
+   DesktopShutdown.layer,
+   DesktopLegacyLocalStorage.layer,
+-  DesktopAppSettings.layer,
++  echoDesktopSettingsLayer,
+   DesktopClientSettings.layer,
+   DesktopConnectionCatalogStore.layer.pipe(Layer.provideMerge(DesktopSavedEnvironments.layer)),
+   DesktopAssets.layer,
+@@ -224,7 +225,9 @@ const layerDesktopApplication = Layer.mergeAll(
+   Layer.provideMerge(DesktopCustomFrontend.layer),
+   Layer.provideMerge(layerDesktopSnapShot),
+   Layer.provideMerge(
+-    DesktopUpdates.layer.pipe(
++    EchoGitHubUpdates.decorate(DesktopUpdates.layer, {
++      openLocalPath: (filePath) => Effect.promise(() => Electron.shell.openPath(filePath)),
++    }).pipe(
+       Layer.provide(DesktopUpdatePolicy.layer),
+       // The same layer as the foundation's, so the policy is still read once.
+       Layer.provide(DesktopManagedPolicy.layer),
+diff --git a/apps/desktop/src/preload.ts b/apps/desktop/src/preload.ts
+index 672644af..f65b83bb 100644
+--- a/apps/desktop/src/preload.ts
++++ b/apps/desktop/src/preload.ts
+@@ -178,6 +178,12 @@ contextBridge.exposeInMainWorld("desktopBridge", {
+     cachedLocalEnvironmentEnabled = undefined;
+     return ipcRenderer.invoke(IpcChannels.SET_LOCAL_ENVIRONMENT_ENABLED_CHANNEL, enabled);
+   },
++  getEchoLocalRole: () => (ipcRenderer.sendSync("echo:get-local-role") as "master" | "worker" | "off") || "off",
++  getEchoHosts: () => ipcRenderer.sendSync("echo:get-hosts") ?? {
++    status: "recovery", workerAutoStart: false, hosts: [],
++  },
++  manageEchoHost: (action) => ipcRenderer.invoke("echo:manage-host", action),
++  setEchoLocalRole: (role) => ipcRenderer.invoke("echo:set-local-role", role),
+   getHostEnvironmentId: () => ipcRenderer.invoke(IpcChannels.GET_HOST_ENVIRONMENT_ID_CHANNEL),
+   getClientSettings: () => ipcRenderer.invoke(IpcChannels.GET_CLIENT_SETTINGS_CHANNEL),
+   setClientSettings: (settings) =>
+diff --git a/apps/desktop/src/updates/DesktopUpdatePolicy.ts b/apps/desktop/src/updates/DesktopUpdatePolicy.ts
+index 757db831..adef1213 100644
+--- a/apps/desktop/src/updates/DesktopUpdatePolicy.ts
++++ b/apps/desktop/src/updates/DesktopUpdatePolicy.ts
+@@ -76,7 +76,7 @@ const make = Effect.gen(function* () {
+             mode: "off",
+             feedUrl: undefined,
+             allowNightly: false,
+-            message: `Updates are off because T3 Code cannot use the managed policy at ${error.path}. Contact your administrator.`,
++            message: `Updates are off because Echo cannot use the managed policy at ${error.path}. Contact your administrator.`,
+           }),
+         ),
+     }),
+diff --git a/packages/contracts/src/ipc.ts b/packages/contracts/src/ipc.ts
+index 8a612b69..20a00d3c 100644
+--- a/packages/contracts/src/ipc.ts
++++ b/packages/contracts/src/ipc.ts
+@@ -1168,6 +1168,31 @@ export interface DesktopBridge {
+   getLocalEnvironmentBootstraps: () => readonly DesktopEnvironmentBootstrap[];
+   getLocalEnvironmentEnabled: () => boolean;
+   setLocalEnvironmentEnabled: (enabled: boolean) => Promise<void>;
++  getEchoLocalRole?: () => "master" | "worker" | "off";
++  setEchoLocalRole?: (role: "master" | "worker" | "off") => Promise<void>;
++  getEchoHosts?: () => {
++    status: "unconfigured" | "ready" | "recovery";
++    workerAutoStart: boolean;
++    hosts: readonly {
++      id: string;
++      name: string;
++      environmentId: string;
++      primary: boolean;
++      running: boolean;
++      autoStart: boolean;
++      archived: boolean;
++      unavailable?: boolean;
++      backupAt: string | null;
++    }[];
++  };
++  manageEchoHost?: (action: {
++    kind: "create" | "start" | "stop" | "rename" | "autostart" | "workerAutostart"
++      | "backup" | "restore" | "delete" | "unarchive" | "repair";
++    id?: string;
++    name?: string;
++    enabled?: boolean;
++    confirmed?: boolean;
++  }) => Promise<void>;
+   /** The environment ID recorded in this app's T3 home, such as its own machine's background service. */
+   getHostEnvironmentId?: () => Promise<string | null>;
+   getLocalEnvironmentBearerToken: () => Promise<string>;

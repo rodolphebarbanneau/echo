@@ -23,7 +23,9 @@ it("fills the native host and code from a one-time link and waits for confirmati
   await host.fill("https://office.example/pair#token=once");
   await expect.element(host).toHaveValue("https://office.example");
   await expect.element(code).toHaveValue("once");
-  await expect.element(page.getByRole("button", { name: "Add environment", exact: true })).toBeVisible();
+  await expect
+    .element(page.getByRole("button", { name: "Add environment", exact: true }))
+    .toBeVisible();
   expect(connected).not.toHaveBeenCalled();
 });
 
@@ -46,7 +48,9 @@ it("does not present a second connection form for an already connected machine",
       }}
     />,
   );
-  await expect.element(page.getByRole("button", { name: "Allow workspace execution" })).toBeVisible();
+  await expect
+    .element(page.getByRole("button", { name: "Allow workspace execution" }))
+    .toBeVisible();
   await expect.element(page.getByRole("textbox", { name: "Host" })).not.toBeInTheDocument();
   await expect.element(page.getByRole("button", { name: "Add machine" })).not.toBeInTheDocument();
 });

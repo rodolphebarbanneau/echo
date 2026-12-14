@@ -1,0 +1,75 @@
+---
+title: Automation and permissions
+description: Decide when Echo can delegate, which Git operations need approval and how much work can run unattended.
+---
+
+Before letting Echo advance a release, decide who may start work, what the worker may do and which changes need a second look. These controls are independent. Open **Settings → Spaces** and select the intended Space. Changing its policy requires permission to edit settings on the workspace host.
+
+![Automation and approval rules in Space settings](/screenshots/settings.webp)
+
+*Check the Space name before editing a rule. Loftline and Kestrel can share a Project while keeping different approval policies.*
+
+## Choose when to ask
+
+Under **Automation & approvals**, turn off **Automate routine worker tasks** to approve each worker launch, follow-up, routine answer and archive in [Actions](/docs/actions). Enable it when Echo may handle these routine operations within the Space's limits.
+
+Echo always asks about worker permission requests, supervised assistance, explicit model overrides and force pushes. A worker can still execute operations allowed directly by its runtime. Review both settings before delegating.
+
+## Set worker permissions
+
+In **Orchestrator & workers**, choose **Worker thread runtime mode** for new workers. Confirm the provider supports the mode on the chosen machine.
+
+| Mode | When to use it |
+| --- | --- |
+| **Supervised** | Ask before commands and file changes. Use this to inspect unfamiliar work. |
+| **Auto-accept edits** | Permit edits and keep prompts for other actions. |
+| **Auto** | Let supported providers approve routine actions. Other providers may still ask. |
+| **Full access** | Allow commands and edits without prompts. Restrict this to environments where you accept those effects. |
+
+Changing the default applies to new worker threads. Check existing threads and their tools separately, including browser access. Space branch rules govern operations the Orchestrator requests through Echo. They cannot constrain a shell command a worker runs directly.
+
+## Protect branches and review merges
+
+Under **Landing & protected branches**, set **Landing mode**.
+
+- **Prepare, then ask** brings a merge decision to you.
+- **Auto-merge listed** permits automatic merging into listed targets after clean review and green CI. Add specific targets under **Auto-merge target branches**. An empty list still requires approval.
+
+Echo can push an unprotected work branch and open a pull request from it automatically. Under **Protected branches**, add a branch such as `main`, a prefix such as `release/*`, or `*` to cover every branch. A protected source requires approval to push or open a pull request from it. A protected target requires approval to merge into it. Protection wins over the automatic list. Remove conflicts using **Remove from auto-merge**.
+
+For Kestrel, you might protect `main` and `release/*` and list only `staging` for automatic merges. A deployment to a service is a separate operation. Check the actual release workflow and worker permissions before authorizing it.
+
+## Ask for a second review
+
+Under **Review**, enable **A second agent reviews every result before you see it**. Read-only review threads inspect the work and send findings back to the worker. Set **Maximum review rounds** from 1 to 10. A Review Action opens after a clean review or when the limit is reached. Inspect unresolved findings before deciding. Each additional pass can consume provider usage.
+
+## Guide recurring choices
+
+In **Learned & manual rules**, choose **Add rule**. Write one specific preference, such as *Include the release commit and scene name in every performance report*. Choose **Save rule**. **From Action** identifies preferences saved while answering a decision. **Added manually** identifies ones you entered here.
+
+Review what Echo handled under **Actions → By Echo**. Edit, pause or remove a rule if it applies too broadly. Preferences cannot override protected branches or required approvals. An Orchestrator can also propose stronger safeguards for you to review.
+
+## Limit automatic work
+
+**Budgets** controls Orchestrator activity. A wake is one run of the Orchestrator.
+
+| Control | Range | Reduce it when… |
+| --- | --- | --- |
+| **Wakes / hour** | 1–240 | A burst of changes triggers too many runs. |
+| **Wakes / day** | 1–2,000 | You want a daily ceiling on coordination. |
+| **Follow-ups cap** | 1–25 | A worker keeps receiving nudges without making progress. |
+| **Tool calls / wake** | 1–250 | Individual coordination runs do too much. |
+
+**Reset defaults** restores the Space budget defaults. These are counts of operations. Provider token limits, billing and optional [analysis limits](/docs/providers) are separate.
+
+## Schedule a recurring prompt
+
+Use **Settings → Scheduled tasks → New task** for a prompt that should run at a particular time. For work driven by missing Goal evidence, configure the [Goal loop](/docs/goals#control-the-loop).
+
+1. Choose **Runs on**, **Name** and **Project**. The execution environment needs to be running at the scheduled time.
+2. Choose **Destination**. Start a new thread each run, continue one conversation or start a fresh session in one thread. An existing thread controls its checkout, model and permissions.
+3. For a new thread choose the checkout or a new worktree, base branch where applicable, **Model** and **Permissions**. A supervised run can wait until you approve a request.
+4. Write a narrow **Prompt**. For example, *List the latest staging failures and link the failing checks. Leave deployments unchanged.*
+5. Choose **Schedule type**, set the time and days or interval, then **Create task**. Check the next run and inspect the resulting thread. Pause the task before changing a schedule that might duplicate work.
+
+Additional triggers depend on the environment. Where webhooks are available, protect the URL and signing secret. Review which request fields enter the prompt, filter requests, and set duplicate handling before enabling the task. Rotate a URL that was shared inadvertently.

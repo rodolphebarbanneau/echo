@@ -7,18 +7,28 @@ import * as Fs from "node:fs";
 import { createRequire } from "node:module";
 import * as Os from "node:os";
 import * as Path from "node:path";
-import type { ElectronApplication, Page } from "../.build/t3code/apps/desktop/node_modules/playwright-core/index.d.ts";
+import type {
+  ElectronApplication,
+  Page,
+} from "../.build/t3code/apps/desktop/node_modules/playwright-core/index.d.ts";
 import type { DesktopBridge } from "../.build/t3code/packages/contracts/src/ipc.ts";
 import { offlineEnvironment } from "./offline-environment.ts";
 
 declare global {
-  interface Window { desktopBridge?: DesktopBridge }
+  interface Window {
+    desktopBridge?: DesktopBridge;
+  }
 }
 
 const desktop = Path.resolve(import.meta.dirname, "../.build/t3code/apps/desktop");
+const captureGuides = process.argv.includes("--capture-guides");
 const require = createRequire(Path.join(desktop, "package.json"));
 const { _electron } = require("playwright-core");
-for (const file of ["dist-electron/main.cjs", "../server/dist/bin.mjs", "../server/dist/client/index.html"]) {
+for (const file of [
+  "dist-electron/main.cjs",
+  "../server/dist/bin.mjs",
+  "../server/dist/client/index.html",
+]) {
   assert(Fs.existsSync(Path.resolve(desktop, file)), "Missing built desktop fixture " + file);
 }
 const temp = Fs.mkdtempSync(Path.join(Os.tmpdir(), "echo-desktop-workspaces-"));
@@ -33,28 +43,39 @@ const errors: string[] = [];
 let app: ElectronApplication | undefined;
 
 async function openWindow(): Promise<Page> {
-  app = await _electron.launch({
+  app = (await _electron.launch({
     executablePath: require("electron"),
     cwd: desktop,
     env: { ...env, T3CODE_DISABLE_AUTO_UPDATE: "1", ELECTRON_NO_ATTACH_CONSOLE: "1" },
     args: [
       "--user-data-dir=" + Path.join(temp, "electron"),
       "--disable-background-timer-throttling",
+      "--disable-renderer-backgrounding",
+      "--disable-backgrounding-occluded-windows",
       "--disable-background-networking",
       "--disable-gpu",
+      ...(captureGuides
+        ? ["--lang=en-US", "--force-dark-mode", "--force-device-scale-factor=2"]
+        : []),
       "dist-electron/main.cjs",
     ],
     timeout: 45_000,
-  }) as ElectronApplication;
+  })) as ElectronApplication;
   const page = await app.firstWindow({ timeout: 45_000 });
-  page.on("pageerror", error => errors.push(error.name));
+  page.on("pageerror", (error) => errors.push(error.name));
   page.setDefaultTimeout(45_000);
   const userData = await app.evaluate(({ app, BrowserWindow }) => {
-    for (const win of BrowserWindow.getAllWindows()) win.hide();
+    for (const win of BrowserWindow.getAllWindows()) {
+      win.webContents.setBackgroundThrottling(false);
+      win.hide();
+    }
     return app.getPath("userData");
   });
   const subdir = Path.relative(Fs.realpathSync(temp), Fs.realpathSync(userData));
-  assert(subdir && !subdir.startsWith("..") && !Path.isAbsolute(subdir), "Unexpected Electron profile");
+  assert(
+    subdir && !subdir.startsWith("..") && !Path.isAbsolute(subdir),
+    "Unexpected Electron profile",
+  );
   await page.emulateMedia({ reducedMotion: "reduce" });
   await page.waitForLoadState("domcontentloaded");
   return page;
@@ -67,37 +88,51 @@ type Route = "/echo" | "/echo/orbit";
 
 async function expectRoute(page: Page, path: Route) {
   // Electron uses TanStack's hash history. Check both navigation and the committed view.
-  await page.waitForURL(url => url.hash.slice(1).split(/[?#]/u)[0] === path);
+  await page.waitForURL((url) => url.hash.slice(1).split(/[?#]/u)[0] === path);
   if (path === "/echo/orbit") await page.locator("[data-orbit-topbar]:visible").waitFor();
   else await page.getByRole("navigation", { name: "Board path" }).waitFor();
 }
 
 async function expectSelected(page: Page, id: string) {
-  await page.waitForFunction(expected => {
+  await page.waitForFunction((expected) => {
     const profile = JSON.parse(localStorage.getItem("echo.workspaces.v2") ?? "{}");
-    return profile.selected === expected && profile.setup === null && !location.hash.includes("welcome");
+    return (
+      profile.selected === expected && profile.setup === null && !location.hash.includes("welcome")
+    );
   }, id);
   await menu(page).waitFor();
 }
 
 // This profile deliberately skips agent setup. Accept either the full-stage draft
 // editor or its native successor if the Orchestrator thread becomes available.
-const conversationEditor = '[data-echo-orchestrator-chat] [contenteditable="true"], [data-echo-orchestrator-draft] textarea';
+const conversationEditor =
+  '[data-echo-orchestrator-chat] [contenteditable="true"], [data-echo-orchestrator-draft] textarea';
 const launcher = (page: Page) => page.locator("[data-echo-floating-composer-trigger]:visible");
 
 async function expectDraft(page: Page, draft: string) {
-  await page.waitForFunction(({ selector, expected }) => {
-    const editor = document.activeElement;
-    if (!(editor instanceof HTMLElement) || !editor.matches(selector) || !editor.getClientRects().length) return false;
-    return (editor instanceof HTMLTextAreaElement ? editor.value : editor.innerText.trim()) === expected;
-  }, { selector: conversationEditor, expected: draft });
+  await page.waitForFunction(
+    ({ selector, expected }) => {
+      const editor = document.activeElement;
+      if (
+        !(editor instanceof HTMLElement) ||
+        !editor.matches(selector) ||
+        !editor.getClientRects().length
+      )
+        return false;
+      return (
+        (editor instanceof HTMLTextAreaElement ? editor.value : editor.innerText.trim()) ===
+        expected
+      );
+    },
+    { selector: conversationEditor, expected: draft },
+  );
 }
 
 async function checkDraft(page: Page, path: Route, draft: string, createDraft = false) {
   await launcher(page).click();
   const inOrbit = path === "/echo/orbit";
   if (inOrbit) await page.locator("[data-orbit-conversation-canvas]:visible").waitFor();
-  else await page.waitForURL(url => url.hash.slice(1).split(/[?#]/u)[0] === "/echo/orchestrator");
+  else await page.waitForURL((url) => url.hash.slice(1).split(/[?#]/u)[0] === "/echo/orchestrator");
   // Do not focus the editor programmatically. Clicking the launcher must deliver
   // keyboard focus, even when the previous workspace already has an unsent draft.
   await expectDraft(page, createDraft ? "" : draft);
@@ -109,12 +144,20 @@ async function checkDraft(page: Page, path: Route, draft: string, createDraft = 
   else await page.goBack();
   await expectRoute(page, path);
   await launcher(page).waitFor();
-  assert.equal(await page.locator("[data-echo-floating-composer] :is(textarea, [contenteditable=true])").count(), 0,
-    "An unsent draft must not expand the launcher into an editor");
+  assert.equal(
+    await page
+      .locator("[data-echo-floating-composer] :is(textarea, [contenteditable=true])")
+      .count(),
+    0,
+    "An unsent draft must not expand the launcher into an editor",
+  );
 }
 
 async function restoreWorkspace(
-  page: Page, host: { id: string; name: string }, path: Route, draft: string,
+  page: Page,
+  host: { id: string; name: string },
+  path: Route,
+  draft: string,
 ) {
   await menu(page).click();
   await page.getByRole("menuitem", { name: host.name, exact: true }).click();
@@ -128,22 +171,31 @@ async function create(page: Page, name: string) {
   await page.getByLabel("Workspace name").fill(name);
   await button(page, "Create workspace").click();
   await button(page, "Continue without an agent").click();
-  const host = (await hosts(page)).find(item => item.name === name);
+  const host = (await hosts(page)).find((item) => item.name === name);
   assert(host && !host.primary && host.running && host.id === host.environmentId);
   await expectSelected(page, host.id);
   await expectRoute(page, "/echo");
   return host;
 }
 
-try {
+async function exerciseWorkspaces() {
   let page = await openWindow();
   const fresh = await page.evaluate(() => {
     const bridge = window.desktopBridge!;
-    return [bridge.getEchoHosts!().status, bridge.getEchoLocalRole!(),
-      bridge.getLocalEnvironmentEnabled(), bridge.getLocalEnvironmentBootstraps().length];
+    return [
+      bridge.getEchoHosts!().status,
+      bridge.getEchoLocalRole!(),
+      bridge.getLocalEnvironmentEnabled(),
+      bridge.getLocalEnvironmentBootstraps().length,
+    ];
   });
   assert.deepEqual(fresh, ["unconfigured", "off", false, 0]);
   assert(!Fs.existsSync(Path.join(env.ECHO_HOME!, "userdata", "environment-id")));
+  if (captureGuides) {
+    const { captureWorkspaceGuides } = await import("./capture-workspace-guides.ts");
+    await captureWorkspaceGuides(page, { create, menu, expectSelected, temp, errors });
+    return;
+  }
   await button(page, "Create a workspace").click();
   const first = await create(page, "Desktop test one");
   const firstDraft = "Unsent planning question for workspace one";
@@ -158,13 +210,22 @@ try {
   const expectDistinctServers = async () => {
     await page.waitForFunction(() => {
       const local = window.desktopBridge!.getLocalEnvironmentBootstraps();
-      return local.length === 2 && local.every(h => h.httpBaseUrl && h.bootstrapToken)
-        && new Set(local.map(h => h.httpBaseUrl)).size === 2
-        && new Set(local.map(h => h.bootstrapToken)).size === 2;
+      return (
+        local.length === 2 &&
+        local.every((h) => h.httpBaseUrl && h.bootstrapToken) &&
+        new Set(local.map((h) => h.httpBaseUrl)).size === 2 &&
+        new Set(local.map((h) => h.bootstrapToken)).size === 2
+      );
     });
-    const endpoints = await page.evaluate(() => window.desktopBridge!.getLocalEnvironmentBootstraps()
-      .map(h => ({ id: h.id, url: h.httpBaseUrl! })));
-    assert.deepEqual(new Set(endpoints.map(h => h.id)), new Set(["echo:" + first.id, "echo:" + second.id]));
+    const endpoints = await page.evaluate(() =>
+      window
+        .desktopBridge!.getLocalEnvironmentBootstraps()
+        .map((h) => ({ id: h.id, url: h.httpBaseUrl! })),
+    );
+    assert.deepEqual(
+      new Set(endpoints.map((h) => h.id)),
+      new Set(["echo:" + first.id, "echo:" + second.id]),
+    );
     for (const host of endpoints) {
       const url = new URL("/.well-known/t3/environment", host.url);
       assert.equal(url.hostname, "127.0.0.1");
@@ -184,13 +245,21 @@ try {
   // login settings. A regular quit must still close the disposable profile.
   if (process.platform !== "darwin") {
     const closeCheck = await app!.evaluate(async ({ BrowserWindow, dialog }) => {
-      const main = BrowserWindow.getAllWindows().find(win => win.webContents.getURL().includes("/echo/orbit"));
+      const main = BrowserWindow.getAllWindows().find((win) =>
+        win.webContents.getURL().includes("/echo/orbit"),
+      );
       if (!main) throw new Error("Missing Orbit window");
       const original = dialog.showMessageBox;
       const prompts: string[] = [];
-      dialog.showMessageBox = async (...args) => {
-        const options = args.length === 2 ? args[1] : args[0];
-        if (options && "message" in options) prompts.push(options.message);
+      dialog.showMessageBox = async (...args: unknown[]) => {
+        const options = args.at(-1);
+        if (
+          options &&
+          typeof options === "object" &&
+          "message" in options &&
+          typeof options.message === "string"
+        )
+          prompts.push(options.message);
         return { response: 2, checkboxChecked: false };
       };
       try {
@@ -207,7 +276,10 @@ try {
         dialog.showMessageBox = original;
       }
     });
-    assert.deepEqual(closeCheck, { prompts: ["Keep Echo running in the background?"], closed: false });
+    assert.deepEqual(closeCheck, {
+      prompts: ["Keep Echo running in the background?"],
+      closed: false,
+    });
     await expectDistinctServers();
   }
   await app!.close();
@@ -218,21 +290,34 @@ try {
   await expectDistinctServers();
 
   type Command = Parameters<NonNullable<DesktopBridge["manageEchoHost"]>>[0];
-  const manage = (action: Command) => page.evaluate(command =>
-    window.desktopBridge!.manageEchoHost!(command), { ...action, id: second.id });
+  const manage = (action: Command) =>
+    page.evaluate((command) => window.desktopBridge!.manageEchoHost!(command), {
+      ...action,
+      id: second.id,
+    });
   await manage({ kind: "start" });
   await expectDistinctServers();
   await manage({ kind: "stop", confirmed: true });
   await manage({ kind: "backup" });
   await manage({ kind: "restore", confirmed: true });
   await manage({ kind: "delete", confirmed: true, name: second.name });
-  assert((await hosts(page)).find(h => h.id === second.id)?.archived);
+  assert((await hosts(page)).find((h) => h.id === second.id)?.archived);
   await manage({ kind: "unarchive" });
-  assert.equal((await hosts(page)).find(h => h.id === second.id)?.archived, false);
-  assert.deepEqual(await page.evaluate(() => window.desktopBridge!.getLocalEnvironmentBootstraps()
-    .map(h => h.id)), ["echo:" + first.id]);
+  assert.equal((await hosts(page)).find((h) => h.id === second.id)?.archived, false);
+  assert.deepEqual(
+    await page.evaluate(() =>
+      window.desktopBridge!.getLocalEnvironmentBootstraps().map((h) => h.id),
+    ),
+    ["echo:" + first.id],
+  );
   assert.deepEqual(errors, []);
-  console.log("Desktop onboarding, host isolation, draft and navigation restoration, restart and recovery passed.");
+  console.log(
+    "Desktop onboarding, host isolation, draft and navigation restoration, restart and recovery passed.",
+  );
+}
+
+try {
+  await exerciseWorkspaces();
 } finally {
   if (app) await app.close().catch(() => app?.process().kill());
   Fs.rmSync(temp, { recursive: true, force: true, maxRetries: 8, retryDelay: 200 });

@@ -102,7 +102,7 @@ class WidgetErrorBoundary extends Component<WidgetErrorBoundaryProps, WidgetErro
 }
 
 /**
- * Pure declarative renderer for custom widget UI trees (Spec 8.1, 8.2).
+ * Pure declarative renderer for custom widget UI trees.
  * Never executes arbitrary widget JS or raw HTML in the browser.
  * Strictly validates `http:`/`https:` on `open_url` and prefills (never auto-sends) `ask_orchestrator`.
  */

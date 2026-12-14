@@ -1,33 +1,32 @@
-name: Upstream
+name: Upstream compatibility
 
 on:
   schedule:
-    - cron: "0 9 * * 1" # Weekly Monday 09:00 UTC
+    - cron: "0 9 * * 1"
   workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
-  drift-check:
-    name: Check T3 Code patch drift
-    runs-on: ubuntu-latest
+  drift:
+    strategy:
+      fail-fast: false
+      matrix:
+        channel: [pin, stable, nightly]
+    name: T3 Code / ${{ matrix.channel }}
+    continue-on-error: ${{ matrix.channel == 'nightly' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
     steps:
-      - name: Checkout repository with upstream submodule
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
           submodules: true
-
-      - name: Check upstream releases and test patch drift
-        run: |
-          cd upstream/t3code
-          git fetch --tags origin
-          LATEST_TAG=$(git tag -l 'v*' --sort=-v:refname | head -n 1)
-          echo "Latest upstream tag: $LATEST_TAG"
-          git checkout "$LATEST_TAG"
-          cd ../..
-          for p in overlay/patches/*.patch; do
-            echo "Checking patch $p against $LATEST_TAG..."
-            git -C upstream/t3code apply --check "../../$p"
-          done
+      - uses: voidzero-dev/setup-vp@250f29ce396baf5e8f24498e17c0dfdebabc26eb
+        with:
+          node-version-file: upstream/t3code/package.json
+          cache: false
+          run-install: false
+      - name: Apply the ordered stack, verify reviewed inputs, build and test in isolation
+        run: node scripts/sync-upstream.ts "${{ matrix.channel }}"

@@ -22,7 +22,9 @@ async function main(): Promise<void> {
     }
     NodeProcess.exit(1);
   }
-  console.log(`[ok] Widget ${NodePath.basename(resolved)} valid (sizes: ${result.sizesChecked.join(", ")}).`);
+  console.log(
+    `[ok] Widget ${NodePath.basename(resolved)} valid (sizes: ${result.sizesChecked.join(", ")}).`,
+  );
 }
 
 function resolveCanonicalPath(p: string): string {

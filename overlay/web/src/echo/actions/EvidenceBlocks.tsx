@@ -214,12 +214,14 @@ function ChangeEvidenceCard({
 
   const pierreFiles = block.patch ? parsePierrePatchFiles(block.patch) : [];
   const hasPierreDiff = pierreFiles.length > 0;
-  const pierreItems: ReadonlyArray<CodeViewItem<undefined>> = pierreFiles.map((fileDiff, index) => ({
-    type: "diff",
-    id: `${fileDiff.prevName ?? "none"}:${fileDiff.name}:${index}`,
-    fileDiff,
-    version: 1,
-  }));
+  const pierreItems: ReadonlyArray<CodeViewItem<undefined>> = pierreFiles.map(
+    (fileDiff, index) => ({
+      type: "diff",
+      id: `${fileDiff.prevName ?? "none"}:${fileDiff.name}:${index}`,
+      fileDiff,
+      version: 1,
+    }),
+  );
   const estimatedPierreHeight = hasPierreDiff ? estimatePierreDiffHeight(pierreFiles) : 0;
   const pierreExceedsCompact = estimatedPierreHeight > COMPACT_DIFF_VIEWER_MAX_PX;
   const pierreHeightPx = showFullDiff
@@ -928,8 +930,7 @@ function PlanEvidenceBody({ block }: { readonly block: PlanEvidenceBlock }) {
 function NoteEvidenceAlert({ block }: { readonly block: NoteEvidenceBlock }) {
   const isOrchestrator = block.provenance.source === "orchestrator";
   const readAge = relativeTime(block.provenance.readAt);
-  const variant =
-    block.tone === "error" ? "error" : block.tone === "warn" ? "warning" : "info";
+  const variant = block.tone === "error" ? "error" : block.tone === "warn" ? "warning" : "info";
 
   return (
     <Alert variant={variant} controlAlignment="first-line">

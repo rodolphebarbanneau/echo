@@ -12,7 +12,12 @@ export function normalizeWidgetAppearance(input: WidgetAppearance | null): Widge
   };
 }
 
-export function widgetDescription(widget: Pick<WidgetRecord, "appearance" | "manifest" | "buildPrompt">) {
-  return widget.appearance?.description ?? widget.manifest?.description ??
-    (widget.manifest ? "" : widget.buildPrompt ?? "");
+export function widgetDescription(
+  widget: Pick<WidgetRecord, "appearance" | "manifest" | "buildPrompt">,
+) {
+  return (
+    widget.appearance?.description ??
+    widget.manifest?.description ??
+    (widget.manifest ? "" : (widget.buildPrompt ?? ""))
+  );
 }

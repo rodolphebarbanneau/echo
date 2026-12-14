@@ -1,0 +1,81 @@
+---
+title: Your first release
+description: Guide Loftline 2.4 from a renderer benchmark to a staged rollout in Kestrel.
+---
+
+The studio wants to ship a faster renderer. Before publishing, you need to see the benchmark, check for regressions and agree on how much production traffic will see the new version. You'll follow the work from a **Goal** to an **Action** and back to the evidence.
+
+**To follow the exact decisions**, [start a fresh demo](/docs/installation#try-the-demo-from-source). It already has the studio's Spaces and simulated work. Jump to [review the renderer](#review-the-renderer) when you're ready.
+
+**To set up your own workspace**, [install Echo Desktop](/docs/installation) and use a test checkout you control. The steps below use example names. Your provider and repository determine the Actions you actually see. Keep publishing and deployment disabled for practice.
+
+## Open a workspace
+
+1. Choose **Create a workspace**, enter a name such as **Studio**, select **This computer** and click **Create workspace**. If the studio already has a host, use **Connect to a workspace**, verify the address and access, then choose **Connect**.
+2. On **Connect your agents**, choose **Claude Code** or **Codex** on the host for orchestration. Complete its sign-in there. Use **Provider settings** for a custom installation. Once a model is available, choose **Open workspace**.
+3. You can also choose **Continue without an agent**. Connect one in [Settings → Providers](/docs/providers) before asking Echo to delegate.
+
+![Root Board with an overview of work and decisions across the studio](/screenshots/board.webp)
+
+*The Root Board brings work from several Spaces together. A fresh workspace also offers a Get started checklist.*
+
+## Create the release Space
+
+1. Choose **Create a space** on the checklist or **Settings → Spaces → Add space**. Name it **Loftline**, pick an accent and choose **Create Space**.
+2. Choose **Create default board** to see the standard widgets. In **Settings → Spaces**, select **Loftline** and find **Projects → Add project**.
+3. Choose a machine and an existing Project, or choose **Open local folder…** and select your test checkout. Confirm it appears under **Projects**.
+4. For this exercise, open **Automation & approvals** and turn off **Automate routine worker tasks**. Under **Orchestrator & workers**, set **Worker thread runtime mode** to **Supervised** if supported. These settings let you review proposed launches and permission requests.
+
+You can create a second Space called **Kestrel** for deployment planning. If both teams use the same release tools, link that Project in both Spaces. Each conversation still has a single [assignment](/docs/spaces).
+
+## Say what would convince you
+
+Open Loftline and choose **New goal**. Enter *Loftline 2.4 is ready for staged release*. Set **Achieved when** to **When I say**. Turn off **Continuous loop** while drafting. Paste these conditions into **Checks**, one per line.
+
+```text
+The studio scene averages under 12 ms per frame over 500 frames.
+The renderer regression suite passes on the release commit.
+The rollout plan names a traffic split, observation window and rollback owner.
+```
+
+Choose **Create goal**. Open the Goal and check that all three conditions appear under **Done when**. Leave the rollout plan for a human to confirm. If you have a suitable CI job, [configure verification](/docs/goals) for the regression suite.
+
+Open **New thread → Orchestrator** in Loftline. Give it a bounded task.
+
+> Review the renderer benchmark for the release commit. Report the scene, frame count, before and after timings, and any missing evidence. Ask before running anything. Leave the files, package registry and deployments unchanged.
+
+Check **Pending actions** for any launch request. Read the Project and machine before approving. If you have no agent connected, continue in the demo.
+
+## Review the renderer
+
+In the **Northlight** demo workspace, open **Loftline** and select **Ship Loftline 2.4 with the new renderer**. Look at which checks already have proof. Then open **Start the staged rollout of Loftline 2.4?** under **Pending actions**.
+
+![Loftline rollout approval with the renderer benchmark and release choices](/screenshots/approval.webp)
+
+*Check the unit, sample size and test scene before using a benchmark to approve a release.*
+
+1. Expand **Evidence** if needed. Across 500 frames of the studio scene, mean frame time fell from 19.4 ms to 11.2 ms. That meets the 12 ms target. The slowest frames still deserve attention. The 95th percentile is 13.6 ms.
+2. Choose **Ask first** and read the earlier question about people editing during a rollback. In the staging drill, 200 sessions moved back to 2.3 in 41 seconds with unsaved edits intact. The Action stays open while you review the reply.
+3. Choose **Back to answer**. Read **Not ready for 100%**. The Atlas rate limiter failed at 4,200 requests per second, which blocks the final stage. To try the first stage in the demo, select **Start at 10%**. You can also choose **Internal accounts first** or **Hold the release**. Each choice can submit an answer immediately.
+
+## Set the rollout limits
+
+Open **Kestrel** and find **Set up the production rollout for Loftline 2.4**. A canary sends a small share of traffic to a new version while you observe its behavior.
+
+![Kestrel's guided questions for a staged rollout](/screenshots/questions.webp)
+
+*The traffic split, observation window and permission to promote are separate decisions.*
+
+Choose **10% of traffic** and set **Soak window** to `30m` to match the staging run. Under **Automatic promotion**, decide whether Echo can advance to 50% if the error rate and frame time hold. Decline if you want another review first. In this plan, moving to 100% always waits for you.
+
+Use **Back** to check your selections, then return to the last step and choose **Submit answer**. This records the plan. It leaves the result of the rollout to be verified.
+
+## Check what happened
+
+Return to **Root**. Open the Orchestrator's **Actions** and find the decision under **By you**. If delivery is pending, check [delivery status](/docs/actions#check-delivery) before retrying. In a live workspace, look for the next worker update under **Activity**.
+
+Reopen the Loftline Goal. In the demo, **All checks** requires evidence for each condition. The benchmark and allocation checks already have proof. Approving the first stage still leaves the release notes and plugin migration guide to publish.
+
+On your own Goal, record a proof note only for a condition you've verified. If you selected **When I say**, choose **Mark as achieved** once you're satisfied. If you're still waiting for evidence, leave the Goal active.
+
+Next, [set up automatic follow-up](/docs/orchestration) or [choose what to see on your Board](/docs/boards).

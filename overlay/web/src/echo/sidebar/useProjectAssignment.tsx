@@ -73,7 +73,11 @@ export function useProjectAssignment(context: AssignmentContext, threads: readon
       ) {
         throw new Error(gt`Choose a Project outside the scratch workspace.`);
       }
-      await mutate(ECHO_RPC_METHODS.spacesAddMember, { spaceId: target, environmentId, projectId });
+      await mutate(ECHO_RPC_METHODS.spacesLinkProject, {
+        spaceId: target,
+        environmentId,
+        projectId,
+      });
       toastManager.add({
         type: "success",
         title: gt`Project linked to ${{ space: space?.name ?? target }}`,

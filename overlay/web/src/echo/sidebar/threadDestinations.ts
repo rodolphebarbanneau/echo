@@ -1,7 +1,7 @@
 import type { EnvironmentId, ProjectId, ScopedProjectRef } from "@echo/contracts";
 import { scopeProjectRef } from "@t3tools/client-runtime/environment";
 import type { SidebarProjectSnapshot } from "../t3";
-import { isInternalProject } from "./workspaces";
+import { isInternalProject } from "./internalProjects";
 import type { SidebarT3Project } from "./scope";
 
 /** Shift-click and "New in current project" are only shortcuts for a real current context.

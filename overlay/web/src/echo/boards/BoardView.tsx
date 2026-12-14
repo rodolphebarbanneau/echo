@@ -1,6 +1,6 @@
-import { useEchoMasterStore } from "../stores/echoMasterStore";
-import { selectBoardWidgets, selectBoardsForScope } from "@echo/client-runtime/state/boards";
-import { selectAllWidgets, selectWidgetDisplaySnapshot } from "@echo/client-runtime/state/widgets";
+import { useWorkspaceStore } from "../stores/workspaceStore";
+import { selectBoardWidgets, selectBoardsForScope } from "@echo/client/state/boards";
+import { selectAllWidgets, selectWidgetDisplaySnapshot } from "@echo/client/state/widgets";
 import {
   ECHO_RPC_METHODS,
   type Board,
@@ -30,11 +30,18 @@ import {
   Trash2Icon,
   UploadIcon,
 } from "lucide-react";
-import { useEffect, useEffectEvent, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import {
+  useEffect,
+  useEffectEvent,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react";
 import { useEcho } from "../EchoProvider";
 import { WorkspaceLoadingIndicator } from "../components/WorkspaceLoadingIndicator";
 import { boardDestination } from "../routes/echoRoutes";
-import { BoardPath } from "../components/WorkspacePath";
+import { BoardPath } from "../components/ScopePath";
 import { BoardTab, BoardTabRenameInput, NewBoardButton } from "../components/BoardTabs";
 import { PageHeader } from "../components/PageHeader";
 import { isEditableOrModalActive, shouldIgnoreEchoKey } from "../echoKeys";
@@ -84,11 +91,7 @@ import {
   toastManager,
   useT3ThreadShells,
 } from "../t3";
-import {
-  WidgetIcon,
-  widgetDescription,
-  widgetTitle as customWidgetTitle,
-} from "../widgets/WidgetAppearance";
+import { WidgetIcon, widgetDescription } from "../widgets/WidgetAppearance";
 import { WidgetBlockRenderer } from "../widgets/WidgetBlockRenderer";
 import { WidgetImportDialog } from "../widgets/WidgetImportDialog";
 import { InlineWidgetBuilder } from "../widgets/WidgetsLibraryView";
@@ -103,16 +106,12 @@ import {
 import { BoardEditTools, useBoardEditing } from "./BoardEditTools";
 import { BoardGrid } from "./BoardGrid";
 import { SpaceBoardSetup } from "./SpaceBoardSetup";
-import {
-  BUILTIN_WIDGET_META,
-  BUILTIN_WIDGET_TITLES,
-  BuiltinWidgetContent,
-  BuiltinWidgetIcon,
-  RootGettingStartedCard,
-  OrbitBoardEmbedContext,
-  getBuiltinWidgetHeaderCount,
-  selectScopedWorkThreads,
-} from "./BuiltinWidgets";
+import { BUILTIN_WIDGET_META, getWidgetTitle, supportsWidgetScope } from "./widgetCatalog";
+import { BuiltinWidgetContent } from "./BuiltinWidgetContent";
+import { BuiltinWidgetIcon } from "./BuiltinWidgetIcon";
+import { RootGettingStartedCard } from "./RootGettingStartedCard";
+import { OrbitBoardEmbedContext } from "./useBoardNavigation";
+import { getBuiltinWidgetHeaderCount, selectScopedWorkThreads } from "./boardActivity";
 import { BoardOrchestratorComposer, useBoardConversation } from "./BoardOrchestratorComposer";
 
 const BOARD_GRID_CLASS = "grid grid-cols-12 gap-y-10 max-sm:gap-y-8 @min-[600px]/board:gap-x-9";
@@ -304,7 +303,7 @@ function BoardViewInner({
       });
     } catch (err) {
       toastManager.add({
-        title: `Could not refresh "${widgetTitle(widget)}"`,
+        title: `Could not refresh "${getWidgetTitle(widget)}"`,
         description: err instanceof Error ? err.message : String(err),
         type: "error",
       });
@@ -320,7 +319,9 @@ function BoardViewInner({
       });
       if (!nextHidden) setRevealTileId(bw.id);
       toastManager.add({
-        title: nextHidden ? `Hidden "${widgetTitle(widget)}"` : `Restored "${widgetTitle(widget)}"`,
+        title: nextHidden
+          ? `Hidden "${getWidgetTitle(widget)}"`
+          : `Restored "${getWidgetTitle(widget)}"`,
         type: "success",
       });
     } catch (err) {
@@ -338,7 +339,7 @@ function BoardViewInner({
         boardWidgetId: bw.id,
       });
       toastManager.add({
-        title: `Removed "${widgetTitle(widget)}" from board`,
+        title: `Removed "${getWidgetTitle(widget)}" from board`,
         type: "success",
       });
     } catch (err) {
@@ -411,7 +412,7 @@ function BoardViewInner({
         });
         setRevealTileId(existing.id);
         toastManager.add({
-          title: `Restored "${widgetTitle(widget)}" to board`,
+          title: `Restored "${getWidgetTitle(widget)}" to board`,
           type: "success",
         });
       } else {
@@ -426,7 +427,7 @@ function BoardViewInner({
         });
         setRevealTileId(placed.id);
         toastManager.add({
-          title: `Added "${widgetTitle(widget)}" to board`,
+          title: `Added "${getWidgetTitle(widget)}" to board`,
           type: "success",
         });
       }
@@ -554,8 +555,9 @@ function BoardViewInner({
     );
   };
 
-  const workspaceEntry = useEchoMasterStore(store => store.profile.entries.find(item =>
-    item.id === state.hello?.masterEnvironmentId));
+  const workspaceEntry = useWorkspaceStore((store) =>
+    store.profile.entries.find((item) => item.id === state.hello?.masterEnvironmentId),
+  );
   const dismissed = workspaceEntry?.dismissed;
   const onboarding =
     state.hydrated &&
@@ -581,7 +583,7 @@ function BoardViewInner({
 
   const renderOptionsMenu = (bw: BoardWidget, widget: WidgetRecord) => {
     if (editing) return null;
-    const title = widgetTitle(widget);
+    const title = getWidgetTitle(widget);
     return (
       <Menu>
         <MenuTrigger
@@ -645,7 +647,7 @@ function BoardViewInner({
   const matchesGalleryQuery = (w: WidgetRecord): boolean => {
     if (!galleryQuery) return true;
     const slug = w.slug.toLowerCase();
-    const title = widgetTitle(w).toLowerCase();
+    const title = getWidgetTitle(w).toLowerCase();
     const desc = (
       w.kind === "builtin"
         ? (BUILTIN_WIDGET_META[w.slug as BuiltinWidgetSlug]?.description ?? "")
@@ -656,13 +658,10 @@ function BoardViewInner({
     );
   };
 
-  const allBuiltinGalleryWidgets = allWidgets.filter((w) => {
-    if (w.kind !== "builtin") return false;
-    const meta = BUILTIN_WIDGET_META[w.slug as BuiltinWidgetSlug];
-    if (!meta) return true;
-    if (meta.scopes === "both") return true;
-    return spaceId === null ? meta.scopes === "root" : meta.scopes === "space";
-  });
+  const allBuiltinGalleryWidgets = allWidgets.filter(
+    (widget) =>
+      widget.kind === "builtin" && supportsWidgetScope(widget, spaceId === null ? "root" : "space"),
+  );
   const allCustomGalleryWidgets = allWidgets.filter((w) => w.kind === "custom");
 
   const builtinGalleryWidgets = allBuiltinGalleryWidgets.filter(matchesGalleryQuery);
@@ -797,9 +796,18 @@ function BoardViewInner({
                 <BoardTabRenameInput key={activeBoard.title} board={activeBoard} />
               </div>
             )}
-            {!onboarding && state.hydrated && !editing && spaceId === null && activeBoard && isDefaultBoard(activeBoard) &&
-              workspaceEntry?.showGettingStarted && !dismissed?.includes("all") &&
-              <div className="mb-5"><RootGettingStartedCard state={state} /></div>}
+            {!onboarding &&
+              state.hydrated &&
+              !editing &&
+              spaceId === null &&
+              activeBoard &&
+              isDefaultBoard(activeBoard) &&
+              workspaceEntry?.showGettingStarted &&
+              !dismissed?.includes("all") && (
+                <div className="mb-5">
+                  <RootGettingStartedCard state={state} />
+                </div>
+              )}
             {activeBoard ? (
               onboarding ? (
                 <div className={BOARD_GRID_CLASS}>
@@ -830,7 +838,7 @@ function BoardViewInner({
                       <header className="mb-2.5 flex h-7 items-center gap-2">
                         <BuiltinWidgetIcon slug="usage_and_limits" />
                         <h2 className="flex-1 truncate text-sm font-medium text-foreground">
-                          {BUILTIN_WIDGET_TITLES.usage_and_limits}
+                          {BUILTIN_WIDGET_META.usage_and_limits.title}
                         </h2>
                         {renderOptionsMenu(onboarding.usage.placement, onboarding.usage.widget)}
                       </header>
@@ -877,7 +885,7 @@ function BoardViewInner({
                           : null;
                         const menu = renderOptionsMenu(bw, widget);
                         return {
-                          title: widgetTitle(widget),
+                          title: getWidgetTitle(widget),
                           icon: slug ? (
                             <BuiltinWidgetIcon slug={slug} spinning={meta?.spinning ?? false} />
                           ) : (
@@ -959,7 +967,7 @@ function BoardViewInner({
                               )}
                               <div className="min-w-0 flex-1">
                                 <p className="truncate text-sm font-medium text-foreground">
-                                  {widgetTitle(widget)}
+                                  {getWidgetTitle(widget)}
                                 </p>
                                 {desc ? (
                                   <p className="truncate text-xs text-muted-foreground">{desc}</p>
@@ -984,7 +992,11 @@ function BoardViewInner({
         </ScrollArea>
 
         {!embeddedInOrbit && !editing ? (
-          <BoardOrchestratorComposer background={background} spaceId={spaceId} onOpen={openConversation} />
+          <BoardOrchestratorComposer
+            background={background}
+            spaceId={spaceId}
+            onOpen={openConversation}
+          />
         ) : null}
 
         {/* New board dialog */}
@@ -1218,7 +1230,7 @@ function BoardViewInner({
                               <div className="min-w-0 flex-1">
                                 <div className="flex items-center gap-1.5">
                                   <span className="truncate text-sm font-medium text-foreground">
-                                    {customWidgetTitle(w)}
+                                    {getWidgetTitle(w)}
                                   </span>
                                   {isBuilding ? (
                                     <Badge variant="info" size="sm">
@@ -1350,10 +1362,4 @@ function BoardViewInner({
       </SidebarInset>
     </OrbitBoardEmbedContext>
   );
-}
-
-function widgetTitle(widget: WidgetRecord): string {
-  return widget.kind === "builtin"
-    ? (BUILTIN_WIDGET_TITLES[widget.slug as BuiltinWidgetSlug] ?? widget.slug)
-    : customWidgetTitle(widget);
 }

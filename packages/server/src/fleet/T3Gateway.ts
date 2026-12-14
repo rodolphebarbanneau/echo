@@ -10,6 +10,7 @@ import type {
   SpaceId,
   ThreadId,
 } from "@echo/contracts";
+import * as Schema from "effect/Schema";
 
 export interface NativeThreadIdentity {
   readonly environmentId: EnvironmentId;
@@ -188,7 +189,7 @@ export interface GatewayShellDelta {
 }
 
 /**
- * Native T3 Code notification metadata for automated Echo orchestrator wakes (Issue #2).
+ * Native T3 Code notification metadata for automated Echo orchestrator wakes.
  * When present, T3 renders a compact borderless system row (`summary`) in the timeline while
  * passing the full structured wake `prompt` to the orchestrator model.
  */
@@ -197,6 +198,28 @@ export interface OrchestratorWakeNotification {
   readonly outcome: "completed" | "failed" | "cancelled" | "updated" | "unknown";
   readonly summary: string;
   readonly detail?: string;
+}
+
+/**
+ * Raised by `sendMasterOrchestratorWake` only when the prompt provably never reached the
+ * orchestrator thread. Any other failure leaves delivery unknown, and an unknown delivery is
+ * never sent twice. Hosts may throw this class or any error carrying the same marker.
+ */
+export class WakeNotDeliveredError extends Schema.TaggedError<
+  WakeNotDeliveredError,
+  { readonly brand: unique symbol }
+>()("WakeNotDeliveredError", { message: Schema.String }) {
+  readonly wakeDelivery = "not_delivered";
+}
+
+/** Structural, so a host bundled with another copy of this module is still recognised. */
+export function isWakeNotDelivered(error: unknown): boolean {
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    "wakeDelivery" in error &&
+    error.wakeDelivery === "not_delivered"
+  );
 }
 
 /**
@@ -227,7 +250,7 @@ export interface T3Gateway {
     readonly expiresAt?: string;
   }>;
 
-  readonly revokeWorkerSession: (
+  readonly revokeMachineSession: (
     environmentId: EnvironmentId,
     workerSessionId: string,
     options?: {
@@ -277,20 +300,31 @@ export interface T3Gateway {
     runId?: RunId,
   ) => Promise<GatewayDiffSnapshot>;
 
+  /**
+   * `null` is a positive answer: the host confirmed that no such pull request exists.
+   * Rejects when the worker, project, repository or host could not be read. A caller
+   * must never treat a rejection as evidence about the pull request.
+   */
   readonly readPullRequest: (
     environmentId: EnvironmentId,
     projectId: ProjectId,
     pullRequestNumber: number,
   ) => Promise<GatewayPullRequestState | null>;
 
+  /**
+   * `false` is a positive answer: the workspace was read and the file is absent.
+   * Rejects when the worker, project or workspace could not be read.
+   */
   readonly checkFileExists: (
     environmentId: EnvironmentId,
     projectId: ProjectId,
     relativePath: string,
   ) => Promise<boolean>;
 
+  /** Aborting the signal stops the command and its process tree. */
   readonly runApprovedCommand: (
     config: CommandVerifierConfig,
+    signal?: AbortSignal,
   ) => Promise<CommandVerificationResult>;
 
   readonly executeEffect: (
@@ -309,6 +343,7 @@ export interface T3Gateway {
     readonly effort?: string;
   }) => Promise<{ readonly threadId: ThreadId; readonly projectId: ProjectId }>;
 
+  /** Rejects with `WakeNotDeliveredError` only when nothing was dispatched. */
   readonly sendMasterOrchestratorWake: (input: {
     readonly orchestratorThreadId: ThreadId | null;
     readonly workspacePath: string;

@@ -1,0 +1,304 @@
+/* ==========================================================================
+   Floating Bottom Composer (.ob-voice-wrap)
+   ========================================================================== */
+
+@keyframes obScrimIn {
+  from {
+    opacity: 0;
+  }
+}
+
+@keyframes obSheetIn {
+  from {
+    opacity: 0;
+    transform: translateY(14px);
+  }
+}
+
+@keyframes obShimmer {
+  0% {
+    background-position: 100% 0;
+  }
+  100% {
+    background-position: -100% 0;
+  }
+}
+
+.ob-voice-wrap {
+  position: absolute;
+  inset-inline: 0;
+  bottom: 0;
+  padding-bottom: var(--echo-composer-bottom);
+  z-index: 32;
+  max-height: calc(100% - var(--workspace-topbar-height, 52px) - 8px);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: calc(var(--u) * 1.2);
+  pointer-events: none;
+}
+
+.ob-voice-wrap > * {
+  pointer-events: auto;
+}
+
+.ob-above {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  width: min(680px, 100%);
+  min-height: 0;
+  max-height: 100%;
+  pointer-events: none;
+}
+
+.ob-above:empty {
+  display: none;
+}
+
+.ob-above > * {
+  pointer-events: auto;
+}
+
+.ob-sug {
+  display: inline-flex;
+  align-items: center;
+  gap: calc(var(--u) * 1.2);
+  max-width: min(calc(var(--u) * 96), calc(100vw - 24px));
+  padding: calc(var(--u) * 0.8) calc(var(--u) * 1.6);
+  border-radius: calc(var(--u) * 1.6);
+  font-size: calc(var(--u) * 1.75);
+  background: color-mix(in srgb, var(--ob-bg) 86%, transparent);
+  transition: background 0.15s ease;
+}
+
+.ob-sug:hover {
+  background: var(--ob-hover);
+}
+
+.ob-sug b {
+  font-weight: 600;
+  letter-spacing: -0.012em;
+  min-width: 0;
+}
+
+.ob-sug kbd {
+  flex: none;
+  font-size: calc(var(--u) * 1.15);
+}
+
+.ob-sug-kind {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4em;
+  font-size: calc(var(--u) * 1.45);
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.ob-sug-kind svg {
+  width: 1.1em;
+  height: 1.1em;
+  flex: none;
+}
+
+.ob-sug-due {
+  flex: none;
+  font-size: calc(var(--u) * 1.45);
+  font-weight: 500;
+  color: var(--ob-amber-ink);
+  white-space: nowrap;
+}
+
+.ob-sug-due.is-overdue {
+  color: var(--ob-red-ink);
+}
+
+.ob-sug-due.is-plain {
+  color: var(--ob-label);
+}
+
+.ob-sug-kind.s-ok {
+  color: var(--ob-green-ink);
+}
+.ob-sug-kind.s-you {
+  color: var(--ob-amber-ink);
+}
+.ob-sug-kind.s-run {
+  color: var(--ob-sky);
+}
+.ob-sug-kind.s-bad {
+  color: var(--ob-red-ink);
+}
+.ob-sug-kind.s-wait {
+  color: var(--ob-label);
+}
+
+.ob-cap {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: calc(var(--u) * 0.45);
+  max-width: min(calc(var(--u) * 84), calc(100vw - 32px));
+  text-align: center;
+}
+
+.ob-cap.ob-cap-card {
+  gap: 0;
+  width: min(calc(var(--u) * 66), calc(100vw - 32px));
+  max-width: min(calc(var(--u) * 66), calc(100vw - 32px));
+  border-radius: calc(var(--u) * 1.6);
+  border: 1px solid var(--ob-outline);
+  background: color-mix(in srgb, var(--ob-fg) 4.5%, var(--ob-bg));
+  box-shadow: 0 20px 52px -18px rgb(0 0 0 / 70%), 0 2px 10px -2px rgb(0 0 0 / 28%);
+  backdrop-filter: blur(18px);
+  -webkit-backdrop-filter: blur(18px);
+  overflow: hidden;
+}
+
+:root:not(.dark) .ob-cap.ob-cap-card {
+  background: color-mix(in srgb, var(--ob-bg) 97%, var(--ob-fg) 3%);
+  box-shadow: 0 18px 46px -18px rgb(0 0 0 / 22%), 0 2px 10px -2px rgb(0 0 0 / 10%);
+}
+
+.ob-cap-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: calc(var(--u) * 0.9) calc(var(--u) * 1.2) calc(var(--u) * 0.75) calc(var(--u) * 1.5);
+  border-bottom: 1px solid var(--ob-border);
+}
+
+.ob-cap-body {
+  width: 100%;
+  padding: calc(var(--u) * 1.1) calc(var(--u) * 1.5);
+  color: var(--ob-fg);
+  line-height: 1.5;
+}
+
+.ob-cap-body.shimmer {
+  color: transparent;
+  background-image: linear-gradient(
+    90deg,
+    var(--ob-label) 0%,
+    var(--ob-label) 35%,
+    var(--ob-fg) 50%,
+    var(--ob-label) 65%,
+    var(--ob-label) 100%
+  );
+  background-size: 220% 100%;
+  -webkit-background-clip: text;
+  background-clip: text;
+  animation: obShimmer 1.8s linear infinite;
+}
+
+.ob-cap p {
+  margin: 0;
+  text-wrap: balance;
+}
+
+.ob-cap .q {
+  font-size: calc(var(--u) * 1.42);
+  color: var(--ob-label);
+}
+
+.ob-cap .a {
+  font-size: calc(var(--u) * 1.75);
+  line-height: 1.4;
+  max-width: 72ch;
+  padding: calc(var(--u) * 0.75) calc(var(--u) * 1.5);
+  border-radius: calc(var(--u) * 1.4);
+  background: color-mix(in srgb, var(--ob-bg) 92%, transparent);
+  transition: background 0.14s ease;
+}
+
+.ob-cap .a.shimmer {
+  color: transparent;
+  background-image: linear-gradient(
+    90deg,
+    var(--ob-label) 0%,
+    var(--ob-label) 35%,
+    var(--ob-fg) 50%,
+    var(--ob-label) 65%,
+    var(--ob-label) 100%
+  );
+  background-size: 220% 100%;
+  -webkit-background-clip: text;
+  background-clip: text;
+  animation: obShimmer 1.8s linear infinite;
+}
+
+.ob-cap.tap:hover .a {
+  background: color-mix(in srgb, var(--ob-fg) 7%, var(--ob-bg));
+}
+
+.ob-cap-hint {
+  position: absolute;
+  left: 50%;
+  bottom: 100%;
+  transform: translateX(-50%);
+  margin-bottom: calc(var(--u) * 0.45);
+  display: inline-flex;
+  align-items: center;
+  gap: 0.55em;
+  font-size: calc(var(--u) * 1.2);
+  color: var(--ob-label);
+  white-space: nowrap;
+  opacity: 0;
+  transition: opacity 0.12s ease;
+  pointer-events: none;
+}
+
+.ob-cap.tap:hover .ob-cap-hint {
+  opacity: 1;
+}
+
+/* Full conversation and docked surfaces share the Orbit viewport. */
+.ob-chat-canvas-layer {
+  position: absolute;
+  inset: 0;
+  z-index: 28;
+  font-size: initial;
+  line-height: normal;
+  background: var(--ob-bg);
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+.ob-chat-column {
+  position: relative;
+  container: orbit-chat / inline-size;
+}
+
+.ob-chat-canvas-layer [data-right-panel-tabbar] .ob-clock {
+  display: none;
+}
+
+@container orbit-chat (width <= 900px) {
+  .ob-footer-chrome,
+  .ob-clock {
+    display: none;
+  }
+}
+
+@container orbit-chat (width <= 620px) {
+  .ob-root-link b,
+  .ob-crumb-parent,
+  .ob-crumb-scope .ob-crumb-label,
+  .ob-crumb-sep:has(+ .ob-crumb-parent) {
+    display: none;
+  }
+}
+
+.ob-chat-canvas > div,
+.ob-chat-canvas [data-workspace-area="conversation"] {
+  background: transparent !important;
+}
+
+:root:not(.dark) .ob-root .ob-sheet {
+  background: var(--ob-pop);
+  box-shadow: 0 18px 48px -18px rgb(0 0 0 / 22%), 0 2px 10px -2px rgb(0 0 0 / 8%);
+}

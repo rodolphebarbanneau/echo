@@ -1,3 +1,6 @@
+// The T3 process adapter for the workspace host. Existing RPC and storage contracts
+// use master for this environment and worker for a linked execution machine.
+// A worker thread is a delegated agent running on either kind of machine.
 import type {
   AuthEnvironmentScope,
   ModelSelection,

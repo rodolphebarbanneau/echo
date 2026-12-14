@@ -1,18 +1,16 @@
-import type { EnvironmentId, ThreadId } from "@echo/contracts";
+import type { ActionId, EnvironmentId, ThreadId } from "@echo/contracts";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 import {
   DEFAULT_SCOPE_PANEL_STATE,
   ORCHESTRATOR_PANEL_DEFAULT_WIDTH,
   ORCHESTRATOR_PANEL_MAX_WIDTH,
   ORCHESTRATOR_PANEL_MIN_WIDTH,
-  ORCHESTRATOR_PANEL_OPEN_STORAGE_KEY,
   ORCHESTRATOR_PANEL_WIDTH_STORAGE_KEY,
   clampOrchestratorWidth,
   getOrchestratorMaxWidth,
   isFullStageOrchestratorRoute,
   isOrchestratorRouteAllowed,
   isStandaloneOrchestratorRoute,
-  readPersistedOrchestratorOpen,
   useOrchestratorPanelStore,
 } from "./orchestratorPanelStore";
 
@@ -57,9 +55,7 @@ describe("orchestratorPanelStore", () => {
     });
 
     useOrchestratorPanelStore.setState({
-      masterEnvironmentId: null,
-      open: false,
-      mobileOpen: false,
+      hostEnvironmentId: null,
       widthPx: ORCHESTRATOR_PANEL_DEFAULT_WIDTH,
       draftPrompt: null,
       focusComposerNonce: 0,
@@ -73,28 +69,6 @@ describe("orchestratorPanelStore", () => {
     } else {
       vi.stubGlobal("window", originalWindow);
     }
-  });
-
-  it("defaults open to false and respects persisted localStorage preference", () => {
-    expect(readPersistedOrchestratorOpen()).toBe(false);
-
-    vi.stubGlobal("window", {
-      localStorage: createMemoryStorage(),
-      innerWidth: 1024,
-      matchMedia: () => ({
-        matches: false,
-        media: "(min-width: 1280px)",
-        addEventListener: () => {},
-        removeEventListener: () => {},
-      }),
-    });
-    expect(readPersistedOrchestratorOpen()).toBe(false);
-
-    // Persisted preference wins when explicitly stored
-    window.localStorage.setItem(ORCHESTRATOR_PANEL_OPEN_STORAGE_KEY, "true");
-    expect(readPersistedOrchestratorOpen()).toBe(true);
-    window.localStorage.setItem(ORCHESTRATOR_PANEL_OPEN_STORAGE_KEY, "false");
-    expect(readPersistedOrchestratorOpen()).toBe(false);
   });
 
   it("clamps width dynamically to viewport space up to 1400px and supports resetWidth", () => {
@@ -128,16 +102,8 @@ describe("orchestratorPanelStore", () => {
     expect(window.localStorage.getItem(ORCHESTRATOR_PANEL_WIDTH_STORAGE_KEY)).toBe("420");
   });
 
-  it("toggles open state, prefills prompt, and increments focusComposerNonce", () => {
+  it("prefills prompts and increments focusComposerNonce", () => {
     const store = useOrchestratorPanelStore.getState();
-
-    store.toggle();
-    expect(useOrchestratorPanelStore.getState().open).toBe(true);
-    expect(window.localStorage.getItem(ORCHESTRATOR_PANEL_OPEN_STORAGE_KEY)).toBe("true");
-
-    store.toggle();
-    expect(useOrchestratorPanelStore.getState().open).toBe(false);
-    expect(window.localStorage.getItem(ORCHESTRATOR_PANEL_OPEN_STORAGE_KEY)).toBe("false");
 
     store.prefillPrompt("Summarize open Actions");
     expect(useOrchestratorPanelStore.getState().draftPrompt).toBe("Summarize open Actions");
@@ -148,28 +114,6 @@ describe("orchestratorPanelStore", () => {
 
     store.requestFocusComposer();
     expect(useOrchestratorPanelStore.getState().focusComposerNonce).toBe(2);
-  });
-
-  it("keeps narrow-viewport sheet state isolated from desktop persisted open state", () => {
-    useOrchestratorPanelStore.setState({ open: true, mobileOpen: false });
-    vi.stubGlobal("window", {
-      localStorage: createMemoryStorage(),
-      innerWidth: 390,
-      matchMedia: () => ({
-        matches: false,
-        media: "(min-width: 1280px)",
-        addEventListener: () => {},
-        removeEventListener: () => {},
-      }),
-    });
-
-    // Mobile sheet starts closed even when desktop open was true
-    expect(useOrchestratorPanelStore.getState().mobileOpen).toBe(false);
-    useOrchestratorPanelStore.getState().toggle();
-    expect(useOrchestratorPanelStore.getState().mobileOpen).toBe(true);
-    expect(useOrchestratorPanelStore.getState().open).toBe(true);
-    useOrchestratorPanelStore.getState().setMobileOpen(false);
-    expect(useOrchestratorPanelStore.getState().mobileOpen).toBe(false);
   });
 
   it("allows Orchestrator on Echo and thread routes and hides it on settings, pairing, welcome, and usage routes", () => {
@@ -229,8 +173,11 @@ describe("orchestratorPanelStore", () => {
     expect(rootState.actionsFilter).toBe("by_you");
     expect(rootState.surfaces.map((s) => s.id)).toEqual(["actions"]);
 
-    store.openScopeActionDetail("root", "act_42" as never);
+    const actionId = "act_42" as ActionId;
+    store.openScopeActionDetail("root", actionId);
+    store.openScopeActionDetail("root", actionId);
     const withPeer = useOrchestratorPanelStore.getState().panelsByScope.root!;
+    expect(withPeer.actionsFilter).toBe("by_you");
     expect(withPeer.activeSurfaceId).toBe("action:act_42");
     expect(withPeer.surfaces.map((s) => s.id)).toEqual(["actions", "action:act_42"]);
 
@@ -260,18 +207,18 @@ describe("orchestratorPanelStore", () => {
   it("retains panel state and prefills on reconnect but clears them on a confirmed change of Master", () => {
     const store = useOrchestratorPanelStore.getState();
     const first = "first" as EnvironmentId;
-    store.bindMaster(first);
+    store.bindHost(first);
     store.openScopePanel("root", { surface: { id: "history", kind: "history" } });
     store.pickSideChat("root", "root-chat" as ThreadId);
     store.pickSideChat("space", "space-chat" as ThreadId);
     store.prefillPrompt("First Master draft", null);
-    store.bindMaster(first);
+    store.bindHost(first);
     const read = useOrchestratorPanelStore.getState;
     expect(read().panelsByScope.root?.activeSurfaceId).toBe("history");
     expect(read().draftPrompt).toBe("First Master draft");
     expect(read().panelsByScope.root?.sideChatId).toBe("root-chat");
     expect(read().panelsByScope.space?.sideChatId).toBe("space-chat");
-    store.bindMaster("other" as EnvironmentId);
+    store.bindHost("other" as EnvironmentId);
     expect(read().panelsByScope).toEqual({});
     expect(read().draftPrompt).toBeNull();
     expect(read().draftSpaceId).toBeNull();

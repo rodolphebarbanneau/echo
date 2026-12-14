@@ -49,6 +49,8 @@ export class OrchestrationDatabase {
     try {
       database = new DatabaseSync(dbPath);
       this.db = database;
+      // journal_mode is persistent. Reject unsupported files before changing it.
+      const current = OrchestrationDatabase.schemaVersion(database);
       if (
         masterEnvironmentId &&
         this.db
@@ -64,7 +66,7 @@ export class OrchestrationDatabase {
           );
       }
       this.configure();
-      this.migrate();
+      this.migrate(current);
       this.revision = this.readRevision();
     } catch (error) {
       database?.close();
@@ -83,15 +85,30 @@ export class OrchestrationDatabase {
     this.db.exec("PRAGMA temp_store = MEMORY;");
   }
 
-  private getCurrentSchemaVersion(): number {
-    const row = this.db
-      .prepare(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'schema_meta'`)
-      .get() as { readonly name: string } | undefined;
-    if (!row) return 0;
-    const versionRow = this.db
-      .prepare(`SELECT value FROM schema_meta WHERE key = 'schema_version'`)
-      .get() as { readonly value: string } | undefined;
-    return versionRow ? Number(versionRow.value) : 0;
+  /** Only a genuinely empty database may start at schema zero. */
+  static schemaVersion(database: DatabaseSync): number {
+    if (
+      !database
+        .prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='schema_meta'")
+        .get()
+    ) {
+      if (!database.prepare("SELECT 1 FROM sqlite_schema LIMIT 1").get()) return 0;
+      throw new Error("Missing Echo schema metadata. Check the workspace data directory.");
+    }
+    const raw = database
+      .prepare("SELECT value FROM schema_meta WHERE key='schema_version'")
+      .get()?.value;
+    const version = Number(raw);
+    if (!Number.isSafeInteger(version) || version < 1 || String(version) !== raw) {
+      throw new Error("Missing or invalid Echo schema version. Restore a verified backup.");
+    }
+    if (version > SUPPORTED_SCHEMA_VERSION) {
+      throw new OrchestrationDatabaseVersionError({
+        foundVersion: version,
+        supportedVersion: SUPPORTED_SCHEMA_VERSION,
+      });
+    }
+    return version;
   }
 
   private readRevision(): number {
@@ -101,18 +118,11 @@ export class OrchestrationDatabase {
     return row ? Number(row.value) : 0;
   }
 
-  private migrate(): void {
-    const current = this.getCurrentSchemaVersion();
-    if (current > SUPPORTED_SCHEMA_VERSION) {
-      throw new OrchestrationDatabaseVersionError({
-        foundVersion: current,
-        supportedVersion: SUPPORTED_SCHEMA_VERSION,
-      });
-    }
+  private migrate(current: number): void {
     const pending = ECHO_MIGRATIONS.filter((m) => m.version > current);
     if (pending.length === 0) return;
 
-    // Backup existing database before running migrations (Spec 11.2)
+    // Backup existing database before running migrations
     if (this.dbPath !== ":memory:" && current > 0) {
       this.createBackup("pre-migration");
     }
@@ -173,7 +183,7 @@ export class OrchestrationDatabase {
     }
   }
 
-  /** Creates an online SQLite backup via VACUUM INTO and retains the latest 7 backups (Spec 11.2). */
+  /** Creates an online SQLite backup via VACUUM INTO and retains the latest 7 backups. */
   createBackup(label = "daily"): string | null {
     if (this.dbPath === ":memory:") return null;
     if (!/^[a-zA-Z0-9_-]+$/u.test(label)) throw new Error("Invalid backup label.");
@@ -181,8 +191,30 @@ export class OrchestrationDatabase {
     Fs.mkdirSync(backupDir, { recursive: true });
     const stamp = nowIso().replace(/[:.]/gu, "-");
     const targetPath = Path.join(backupDir, `echo-${label}-${stamp}.sqlite`);
-    const escaped = targetPath.replace(/'/gu, "''");
-    this.db.exec(`VACUUM INTO '${escaped}'`);
+    const staging = Fs.mkdtempSync(Path.join(backupDir, ".creating-"));
+    const copy = Path.join(staging, "backup.sqlite");
+    try {
+      const escaped = copy.replace(/'/gu, "''");
+      this.db.exec(`VACUUM INTO '${escaped}'`);
+      const check = new DatabaseSync(copy, { readOnly: true });
+      try {
+        if (
+          check.prepare("PRAGMA quick_check").get()?.quick_check !== "ok" ||
+          OrchestrationDatabase.schemaVersion(check) !==
+            OrchestrationDatabase.schemaVersion(this.db)
+        ) {
+          throw new Error("The new Echo backup failed validation.");
+        }
+      } finally {
+        check.close();
+      }
+      // Never replace a previous backup if two tasks share a timestamp.
+      if (Fs.existsSync(targetPath))
+        throw new Error("An Echo backup already exists for this timestamp.");
+      Fs.renameSync(copy, targetPath);
+    } finally {
+      Fs.rmSync(staging, { recursive: true, force: true });
+    }
     const files = Fs.readdirSync(backupDir, { withFileTypes: true })
       .filter(
         (entry) =>

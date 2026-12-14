@@ -50,8 +50,8 @@ function persist() {
 }
 
 export function useSidebarDisclosure(spaceId: SpaceId | null, section: Section) {
-  const { activeMasterEnvironmentId } = useEcho();
-  const id = JSON.stringify([activeMasterEnvironmentId, spaceId, section]);
+  const { activeHostEnvironmentId } = useEcho();
+  const id = JSON.stringify([activeHostEnvironmentId, spaceId, section]);
   const defaultExpanded = section !== "active";
   const expanded = useSyncExternalStore(subscribe, () => choices.get(id) ?? defaultExpanded);
   const setExpanded = (value: boolean) => {

@@ -5,98 +5,56 @@ import type { FleetMirror } from "../fleet/FleetMirror.ts";
 import type { OrchestrationStore } from "../persistence/OrchestrationStore.ts";
 import type { WakeDispatcher } from "./WakeDispatcher.ts";
 
-function matchesCronField(
-  field: string,
-  value: number,
-  min: number,
-  max: number,
-  normalizeSevenToZero = false,
-): boolean {
-  const parts = field.split(",");
-  if (parts.length === 0) return false;
+const CRON_BOUNDS = [
+  [0, 59],
+  [0, 23],
+  [1, 31],
+  [1, 12],
+  [0, 7],
+] as const;
 
-  for (const rawPart of parts) {
-    const part = rawPart.trim();
-    if (part.length === 0) return false;
-
-    const [rangePart, stepPart, extra] = part.split("/");
-    if (extra !== undefined || !rangePart) return false;
-
-    let step = 1;
-    if (stepPart !== undefined) {
-      if (!/^\d+$/u.test(stepPart)) return false;
-      step = Number(stepPart);
-      if (!Number.isInteger(step) || step <= 0) return false;
+// Validate every term even when an earlier list entry already matched. This
+// keeps RPC validation and execution of persisted schedules in agreement.
+function checkSchedule(expr: string, date?: Date): boolean {
+  const fields = expr.trim().split(/\s+/u);
+  if (fields.length !== CRON_BOUNDS.length) return false;
+  const values = date && [
+    date.getMinutes(),
+    date.getHours(),
+    date.getDate(),
+    date.getMonth() + 1,
+    date.getDay(),
+  ];
+  return CRON_BOUNDS.every(([min, max], index) => {
+    const value = values?.[index];
+    let matched = false;
+    for (const term of fields[index]!.split(",")) {
+      const match = /^(\*|\d+)(?:-(\d+))?(?:\/(\d+))?$/u.exec(term);
+      if (!match) return false;
+      const [, first, last, stride] = match;
+      if (first === "*" && last !== undefined) return false;
+      const step = stride === undefined ? 1 : Number(stride);
+      const start = first === "*" ? min : Number(first);
+      const end =
+        last !== undefined ? Number(last) : first === "*" || stride !== undefined ? max : start;
+      if (!Number.isSafeInteger(step) || step <= 0 || start < min || end > max || start > end)
+        return false;
+      if (value === undefined) continue;
+      const includes = (candidate: number) =>
+        candidate >= start && candidate <= end && (candidate - start) % step === 0;
+      // Sunday can be written as either 0 or 7, including in ranges.
+      if (includes(value) || (index === 4 && value === 0 && includes(7))) matched = true;
     }
-
-    if (rangePart === "*") {
-      if ((value - min) % step === 0) return true;
-      continue;
-    }
-
-    const dashIdx = rangePart.indexOf("-");
-    if (dashIdx !== -1) {
-      const startStr = rangePart.slice(0, dashIdx);
-      const endStr = rangePart.slice(dashIdx + 1);
-      if (!/^\d+$/u.test(startStr) || !/^\d+$/u.test(endStr)) return false;
-      let start = Number(startStr);
-      let end = Number(endStr);
-      if (start < min || end > max || start > end) return false;
-      if (normalizeSevenToZero) {
-        if (value === 0 && (start === 7 || end === 7)) {
-          if ((7 - start) % step === 0) return true;
-        }
-      }
-      if (value >= start && value <= end && (value - start) % step === 0) {
-        return true;
-      }
-      continue;
-    }
-
-    if (!/^\d+$/u.test(rangePart)) return false;
-    let exact = Number(rangePart);
-    if (exact < min || exact > max) return false;
-    if (normalizeSevenToZero && exact === 7) exact = 0;
-    if (stepPart !== undefined) {
-      if (value >= exact && (value - exact) % step === 0) return true;
-    } else if (value === exact) {
-      return true;
-    }
-  }
-  return false;
+    return value === undefined || matched;
+  });
 }
 
-/**
- * Pure 5-field cron matcher (`minute hour dayOfMonth month dayOfWeek`).
- * Supports `*`, `*\/n`, `a-b`, `a-b/n`, and comma-separated lists.
- * Day of week accepts `0` or `7` for Sunday.
- */
+export function isValidGoalSchedule(expr: string): boolean {
+  return checkSchedule(expr);
+}
+
 export function matchesCron(expr: string, date: Date): boolean {
-  const trimmed = expr.trim();
-  if (trimmed.length === 0) return false;
-  const fields = trimmed.split(/\s+/u);
-  if (fields.length !== 5) return false;
-  const [minField, hourField, domField, monthField, dowField] = fields as [
-    string,
-    string,
-    string,
-    string,
-    string,
-  ];
-
-  const minute = date.getMinutes();
-  const hour = date.getHours();
-  const dom = date.getDate();
-  const month = date.getMonth() + 1;
-  const dow = date.getDay();
-
-  return (
-    matchesCronField(minField, minute, 0, 59) &&
-    matchesCronField(hourField, hour, 0, 23) &&
-    matchesCronField(domField, dom, 1, 31) &&
-    matchesCronField(monthField, month, 1, 12) &&
-    matchesCronField(dowField, dow, 0, 7, true)
-  );
+  return checkSchedule(expr, date);
 }
 
 function minuteWindowKey(date: Date): string {
@@ -109,7 +67,7 @@ function minuteWindowKey(date: Date): string {
 }
 
 /**
- * Continuous Goal loop (Spec 5.6).
+ * Continuous Goal loop.
  * For active goals with `loopEnabled = true`, checks whether any unmet active check
  * has no currently running linked thread, and wakes the space orchestrator on
  * check changes, thread settles, or matching cron schedule.
@@ -143,17 +101,11 @@ export class GoalLoop {
   }
 
   evaluateSpaceGoals(spaceId: SpaceId, triggerReason: string): number {
-    const snapshot = this.store.getSnapshot();
-    const goals = snapshot.goals.filter(
-      (g) => g.spaceId === spaceId && g.status === "active" && g.loopEnabled,
-    );
-    return this.evaluateGoalList(goals, triggerReason);
+    return this.evaluateGoalList(this.store.goals.listLoopGoals(spaceId), triggerReason);
   }
 
   evaluateAllGoals(triggerReason: string): number {
-    const snapshot = this.store.getSnapshot();
-    const goals = snapshot.goals.filter((g) => g.status === "active" && g.loopEnabled);
-    return this.evaluateGoalList(goals, triggerReason);
+    return this.evaluateGoalList(this.store.goals.listLoopGoals(), triggerReason);
   }
 
   /**
@@ -162,12 +114,10 @@ export class GoalLoop {
    * Goals with `loopSchedule === null` ("On events only") NEVER fire on the periodic timer.
    */
   evaluateScheduledGoals(now = DateTime.toDateUtc(DateTime.nowUnsafe())): number {
-    const snapshot = this.store.getSnapshot();
     const key = minuteWindowKey(now);
     const dueGoals: Array<Goal> = [];
 
-    for (const goal of snapshot.goals) {
-      if (goal.status !== "active" || !goal.loopEnabled) continue;
+    for (const goal of this.store.goals.listLoopGoals(undefined, true)) {
       if (goal.loopSchedule === null || goal.loopSchedule.trim().length === 0) continue;
       if (this.lastFiredMinute.get(goal.id) === key) continue;
       if (!matchesCron(goal.loopSchedule, now)) continue;
@@ -182,7 +132,7 @@ export class GoalLoop {
    * Immediately triggers a wake for a goal's space (used by `echo.goals.runLoopNow`).
    */
   runGoalNow(goalId: GoalId): { readonly triggered: boolean } {
-    const goal = this.store.getGoal(goalId);
+    const goal = this.store.goals.getGoal(goalId);
     if (
       !goal ||
       goal.status !== "active" ||
@@ -203,10 +153,6 @@ export class GoalLoop {
   onOrchestratorIdle(wake: WakeRecord, failed: boolean): void {
     const spaceId = wake.spaceId;
     if (!spaceId || this.store.getSpace(spaceId)?.status !== "active") return;
-    const snapshot = this.store.getSnapshot();
-    const pending = snapshot.actions.filter(
-      (a) => a.spaceId === spaceId && (a.status === "open" || a.status === "snoozed"),
-    );
     // Each run already has a durable follow-up tracked by WorkerInbox.
     if (wake.eventIds.some((id) => this.dispatcher.inbox.summary(spaceId, id))) return;
     if (
@@ -215,7 +161,16 @@ export class GoalLoop {
         .get(wake.id)
     )
       return;
-    // A decision just raised by this turn is already the next step. An unrelated
+    if (this.store.actions.hasWorkerEffect(wake.id)) return;
+    const goals = this.store.goals.listGoals(spaceId);
+    const requested = goals.filter((g) => wake.reason.includes(`Goal [${g.id}]`));
+    const candidates = (requested.length ? requested : goals).filter(
+      (g) => g.loopEnabled && g.status === "active" && !g.loopSchedule,
+    );
+    if (!candidates.length) return;
+    const work = this.store.goals.loopWork(candidates);
+    const pending = work.actions.get(spaceId) ?? [];
+    // A decision raised by this turn is already the next step. An unrelated
     // older Action or worker must not silence another Goal in the same Space.
     if (
       pending.some(
@@ -224,36 +179,16 @@ export class GoalLoop {
       )
     )
       return;
-    if (
-      snapshot.effects.some(
-        (e) =>
-          e.wakeId === wake.id &&
-          e.status === "done" &&
-          (e.kind === "launch_thread" || e.kind === "send_message" || e.kind === "answer_request"),
-      )
-    )
-      return;
-    const requested = snapshot.goals.filter(
-      (g) => g.spaceId === spaceId && wake.reason.includes(`Goal [${g.id}]`),
-    );
-    const idle = (requested.length ? requested : snapshot.goals).filter((g) => {
-      if (g.spaceId !== spaceId || !g.loopEnabled || g.status !== "active" || g.loopSchedule)
-        return false;
-      const checks = snapshot.checks.filter((c) => c.goalId === g.id && c.status !== "removed");
+    const idle = candidates.filter((g) => {
+      const checks = work.checks.get(g.id) ?? [];
       const checkIds = new Set(checks.map((c) => c.id));
-      const links = snapshot.links.filter(
-        (l) =>
-          l.status === "linked" &&
-          l.role === "works_for" &&
-          checkIds.has(l.checkId) &&
-          this.store.resolveThreadSpace(l.environmentId, l.threadId) === g.spaceId,
-      );
+      const links = checks.flatMap((c) => work.links.get(c.id) ?? []);
       if (
         pending.some(
           (a) =>
             a.sourceRef === g.id ||
             (a.checkId && checkIds.has(a.checkId)) ||
-            (a.proposal?.kind === "goal" && a.proposal.goalId === g.id) ||
+            a.proposedGoalId === g.id ||
             links.some((l) => l.environmentId === a.environmentId && l.threadId === a.threadId),
         )
       )
@@ -268,9 +203,7 @@ export class GoalLoop {
         })
       )
         return false;
-      return (
-        checks.length === 0 || checks.some((c) => c.status === "active" && !c.met && !c.heldOpen)
-      );
+      return checks.length === 0 || checks.some((c) => c.unmet);
     });
     for (const goal of idle) {
       if (!wake.reason.includes(`follow_through: Goal [${goal.id}]`) && !failed) {
@@ -281,7 +214,7 @@ export class GoalLoop {
         continue;
       }
       const dedupeKey = `stalled_goal:${goal.id}`;
-      this.store.upsertAction("system:goal_loop", {
+      this.store.actions.upsertAction("system:goal_loop", {
         spaceId,
         checkId: null,
         environmentId: null,
@@ -314,35 +247,23 @@ export class GoalLoop {
   }
 
   private evaluateGoalList(goals: ReadonlyArray<Goal>, triggerReason: string): number {
-    const snapshot = this.store.getSnapshot();
-    const active = new Set(snapshot.spaces.filter((s) => s.status === "active").map((s) => s.id));
+    if (!goals.length) return 0;
+    const work = this.store.goals.loopWork(goals);
     const bySpace = new Map<SpaceId, string[]>();
 
     for (const goal of goals) {
-      if (!active.has(goal.spaceId)) continue;
-      const unmetChecks = snapshot.checks.filter(
-        (c) => c.goalId === goal.id && c.status === "active" && !c.met && !c.heldOpen,
-      );
-      if (unmetChecks.length === 0) continue;
+      const unmetChecks = work.checks.get(goal.id)?.filter((c) => c.unmet);
+      if (!unmetChecks) continue;
+      const pending = work.actions.get(goal.spaceId) ?? [];
 
       const idleChecks = unmetChecks.filter((check) => {
-        const links = snapshot.links.filter(
-          (l) =>
-            l.checkId === check.id &&
-            l.status === "linked" &&
-            l.role === "works_for" &&
-            this.store.resolveThreadSpace(l.environmentId, l.threadId) === goal.spaceId,
-        );
+        const links = work.links.get(check.id) ?? [];
         if (
-          snapshot.actions.some(
+          pending.some(
             (a) =>
-              a.spaceId === goal.spaceId &&
-              (a.status === "open" || a.status === "snoozed") &&
-              (a.checkId === check.id ||
-                a.sourceRef === goal.id ||
-                links.some(
-                  (l) => l.environmentId === a.environmentId && l.threadId === a.threadId,
-                )),
+              a.checkId === check.id ||
+              a.sourceRef === goal.id ||
+              links.some((l) => l.environmentId === a.environmentId && l.threadId === a.threadId),
           )
         )
           return false;

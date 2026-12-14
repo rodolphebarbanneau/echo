@@ -3,18 +3,18 @@ import { useNavigate, useRouter } from "@tanstack/react-router";
 import { ArrowLeftIcon, CheckIcon, MonitorIcon, ServerIcon } from "lucide-react";
 import { useEffect, useState, type ReactNode } from "react";
 import { useEcho } from "../EchoProvider";
-import { probeEnvironmentEchoMaster } from "../echoMasterConnection";
-import { authorizeMachineExecution, isMachineAuthorizationError } from "../fleet/machineExecution";
-import { enrollWithConfirmation } from "../fleet/machineGrant";
+import { probeWorkspaceHost } from "../workspaceConnection";
+import { authorizeMachineExecution } from "../fleet/machineExecution";
+import { enrollWithConfirmation, isMachineAuthorizationError } from "../fleet/machineGrant";
 import {
   clearWindowSelection,
   workspacePath,
   saveSetup,
   selectWorkspace,
   rememberWorkspace,
-  useEchoMasterStore,
-  type EchoMasterProbeInfo,
-} from "../stores/echoMasterStore";
+  useWorkspaceStore,
+  type HostProbe,
+} from "../stores/workspaceStore";
 import { recoverProfile, type Setup } from "../stores/workspaceRegistry";
 import {
   AddEnvironmentDialog,
@@ -33,6 +33,7 @@ import {
 } from "../t3";
 import { ServerGuide } from "./ServerGuide";
 import { activateWorkspace } from "./activate";
+import { canManageLocalHost, HOST_RECOVERY_INSTRUCTIONS } from "./localHost";
 
 export function WelcomeFrame({ children, wide = false }: { children: ReactNode; wide?: boolean }) {
   return (
@@ -85,7 +86,7 @@ function safeAddress(id: EnvironmentId) {
 }
 
 export function WorkspaceWelcome({ hash }: { hash: string }) {
-  const { profile, damaged, preferredMasterEnvironmentId: selected } = useEchoMasterStore();
+  const { profile, damaged, preferredHostEnvironmentId: selected } = useWorkspaceStore();
   const [desktop] = useState(() => window.desktopBridge?.getEchoHosts?.());
   const bridge = window.desktopBridge;
   const { state, localRole, retryConnection, refreshSnapshot, mutate: stateMutate } = useEcho();
@@ -103,8 +104,9 @@ export function WorkspaceWelcome({ hash }: { hash: string }) {
   // A second invitation may replace the verification screen without remounting.
   // Consent belongs to the reviewed setup, never the next host or a retry.
   const [executionConsent, setExecutionConsent] = useState<Setup | null>(null);
-  const [probe, setProbe] = useState<EchoMasterProbeInfo | null>(null);
+  const [probe, setProbe] = useState<HostProbe | null>(null);
   const id = setup && "id" in setup ? setup.id : null;
+  const setupHost = desktop?.hosts.find((item) => item.environmentId === id);
   const target = environments.find((env) => env.environmentId === id);
   const label = target?.label ?? "Workspace host";
   const current = profile.entries.find((entry) => entry.id === selected);
@@ -144,7 +146,13 @@ export function WorkspaceWelcome({ hash }: { hash: string }) {
   };
 
   useEffect(() => {
-    if (isRecovery || !id || (setup?.kind !== "verify" && setup?.kind !== "create")) return;
+    if (
+      isRecovery ||
+      setupHost?.unavailable ||
+      !id ||
+      (setup?.kind !== "verify" && setup?.kind !== "create")
+    )
+      return;
     let cancelled = false;
     const timeout = setTimeout(() => {
       if (!cancelled)
@@ -154,7 +162,7 @@ export function WorkspaceWelcome({ hash }: { hash: string }) {
         });
     }, 15000);
     if (ready)
-      void probeEnvironmentEchoMaster(id).then((result) => {
+      void probeWorkspaceHost(id).then((result) => {
         if (cancelled) return;
         clearTimeout(timeout);
         setProbe(result);
@@ -172,10 +180,11 @@ export function WorkspaceWelcome({ hash }: { hash: string }) {
       cancelled = true;
       clearTimeout(timeout);
     };
-  }, [id, ready, setup, label, isRecovery]);
+  }, [id, ready, setup, label, isRecovery, setupHost]);
 
   const enrollment =
     setup?.kind === "enroll" &&
+    !setupHost?.unavailable &&
     selected === setup.id &&
     state.hydrated &&
     state.status === "connected" &&
@@ -331,6 +340,19 @@ export function WorkspaceWelcome({ hash }: { hash: string }) {
         )}
       </>
     );
+  } else if (setupHost?.unavailable || (screen === "reconnect" && host?.unavailable)) {
+    content = (
+      <>
+        <Heading title="Workspace unavailable">{HOST_RECOVERY_INSTRUCTIONS}</Heading>
+        <Button variant="outline" onClick={() => open("connect")}>
+          Switch workspace
+        </Button>
+        <Button variant="ghost" onClick={() => void navigate({ to: "/settings/workspaces" })}>
+          Manage workspaces
+        </Button>
+        {cancel}
+      </>
+    );
   } else if (screen === "reconnect") {
     const auth = /401|403|unauthorized|authorization|expired|identity|forbidden/iu.test(
       state.error ?? "",
@@ -353,7 +375,7 @@ export function WorkspaceWelcome({ hash }: { hash: string }) {
               ? "Access has expired or changed. Verify the address and request a new invitation."
               : "Check the host and your network. Work on other machines can continue."}
         </Heading>
-        {host && !host.running && !host.archived && (
+        {host && !host.running && canManageLocalHost(host, "start") && (
           <Button
             onClick={() =>
               void run(async () => {
@@ -424,8 +446,7 @@ export function WorkspaceWelcome({ hash }: { hash: string }) {
                 else {
                   await retryConnection();
                   await refreshSnapshot();
-                  if (useEchoMasterStore.getState().profile.setup === setup)
-                    saveSetup({ ...setup });
+                  if (useWorkspaceStore.getState().profile.setup === setup) saveSetup({ ...setup });
                 }
               })
             }
@@ -532,7 +553,10 @@ export function WorkspaceWelcome({ hash }: { hash: string }) {
                         ?.getEchoHosts?.()
                         .hosts.find((item) => item.environmentId === setup.id);
                       if (!found) await bridge?.manageEchoHost?.(setup);
-                      else if (!found.running)
+                      else if (found.unavailable) {
+                        setError(HOST_RECOVERY_INSTRUCTIONS);
+                        return;
+                      } else if (!found.running && canManageLocalHost(found, "start"))
                         await bridge?.manageEchoHost?.({ kind: "start", id: found.id });
                     }
                     setProbe(null);

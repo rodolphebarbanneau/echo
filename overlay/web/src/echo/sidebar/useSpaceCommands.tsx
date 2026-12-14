@@ -1,10 +1,10 @@
-import { selectActiveSpaces, selectSpaceProjects } from "@echo/client-runtime/state/spaces";
+import { selectActiveSpaces, selectSpaceProjects } from "@echo/client/state/spaces";
 import { useNavigate } from "@tanstack/react-router";
 import { BrainIcon, AlarmClockIcon, Settings2Icon } from "lucide-react";
 import type { MouseEventHandler, RefObject } from "react";
 import { openAddProject } from "./newThread";
 import { useProjectAssignment, type AssignmentContext } from "./useProjectAssignment";
-import { projectKey } from "./workspaces";
+import { projectKey } from "./internalProjects";
 import { useEcho } from "../EchoProvider";
 import { SpaceIcon } from "../components/SpaceIcon";
 import { useShownWorkspacePathname } from "../routes/EchoRouteView";
@@ -17,7 +17,7 @@ import {
   type SidebarProjectSnapshot,
   useGT,
 } from "../t3";
-import { type SidebarDraftRef, type SidebarThreadShell } from "./scope";
+import type { SidebarThreadShell } from "./scope";
 import {
   linkedDestinations,
   partitionDestinations,
@@ -39,7 +39,6 @@ function indexPinGroups(projectGroups: readonly SidebarProjectSnapshot[]) {
  * environment selection, checkout preferences, pinning and the actual draft lifecycle. */
 export function useSpaceCommands(
   threads: ReadonlyArray<Pick<SidebarThreadShell, "id" | "environmentId" | "projectId">>,
-  _draft: SidebarDraftRef | null | undefined,
   projectGroups: readonly SidebarProjectSnapshot[],
   context: AssignmentContext,
 ) {

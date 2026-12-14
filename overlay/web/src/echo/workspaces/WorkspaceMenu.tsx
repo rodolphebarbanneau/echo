@@ -1,12 +1,12 @@
 import { CheckIcon, LayersIcon, LinkIcon, PlusIcon, SettingsIcon } from "lucide-react";
 import { useState } from "react";
 import { useNavigate, useRouter } from "@tanstack/react-router";
-import { cancelWorkspaceSwitch, useEchoMasterStore } from "../stores/echoMasterStore";
+import { cancelWorkspaceSwitch, useWorkspaceStore } from "../stores/workspaceStore";
 import { MenuGroup, MenuItem, MenuSearchInput, MenuSeparator, toastManager } from "../t3";
 import { activateWorkspace } from "./activate";
 
 export function WorkspaceMenu() {
-  const { profile, preferredMasterEnvironmentId } = useEchoMasterStore();
+  const { profile, preferredHostEnvironmentId } = useWorkspaceStore();
   const [query, setQuery] = useState("");
   const navigate = useNavigate();
   const router = useRouter();
@@ -34,7 +34,7 @@ export function WorkspaceMenu() {
             <MenuItem
               key={entry.id}
               onClick={async () => {
-                if (preferredMasterEnvironmentId === entry.id) return cancelWorkspaceSwitch();
+                if (preferredHostEnvironmentId === entry.id) return cancelWorkspaceSwitch();
                 try {
                   const path = await activateWorkspace(entry.id);
                   if (path) router.history.replace(path);
@@ -50,7 +50,7 @@ export function WorkspaceMenu() {
             >
               {entry.icon ? <span className="max-w-6 truncate">{entry.icon}</span> : <LayersIcon />}
               <span className="min-w-0 flex-1 truncate">{entry.name}</span>
-              {preferredMasterEnvironmentId === entry.id && (
+              {preferredHostEnvironmentId === entry.id && (
                 <CheckIcon aria-label="Current workspace" />
               )}
             </MenuItem>

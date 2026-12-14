@@ -1,9 +1,4 @@
-import {
-  ECHO_RPC_METHODS,
-  type SpaceId,
-  type Goal,
-  type GoalCloseMode,
-} from "@echo/contracts";
+import { ECHO_RPC_METHODS, type SpaceId, type Goal, type GoalCloseMode } from "@echo/contracts";
 import { useNavigate } from "@tanstack/react-router";
 import { useId, useState, type FormEvent } from "react";
 import { useEcho } from "../EchoProvider";
@@ -236,7 +231,13 @@ export function CreateGoalDialog({
         </DialogPanel>
 
         <DialogFooter>
-          <DialogClose render={<Button type="button" variant="outline">Cancel</Button>} />
+          <DialogClose
+            render={
+              <Button type="button" variant="outline">
+                Cancel
+              </Button>
+            }
+          />
           <Button type="submit" form={formId} disabled={!title.trim() || submitting}>
             {submitting ? "Creating…" : "Create goal"}
           </Button>

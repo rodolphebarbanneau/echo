@@ -128,7 +128,7 @@ function createScenarioHarness(options?: {
       pairingUrl: "http://10.0.0.5:3773/pair#narrow",
       sessionId: "worker_sess_99",
     }),
-    revokeWorkerSession: async (envId, sid) => {
+    revokeMachineSession: async (envId, sid) => {
       revokedSessions.push(`${envId}:${sid}`);
       return true;
     },
@@ -335,7 +335,7 @@ async function settleDuringAnalysis({
   expect(report().handledAt).toBeNull();
   expect(report().items.find((item) => item.id === "review")?.disposition).toBeUndefined();
   expect(
-    h.engine.store
+    h.engine.store.actions
       .listActions({ status: "open" })
       .some((a) => a.dedupeKey.startsWith("worker-recovery:")),
   ).toBe(false);
@@ -389,7 +389,7 @@ describe("Worker delivery boundaries", () => {
     ]);
     expect(() => inbox.operationSource(space.id, id, tasks[2]!.id)).toThrow(/prerequisite/);
     expect(inbox.operationSource(space.id, id, tasks[0]!.id).resultId).toBe(id);
-    const actions = h.engine.store.listActions({ status: "open" });
+    const actions = h.engine.store.actions.listActions({ status: "open" });
     expect(actions).toHaveLength(2);
     const question = actions.find((a) => a.ask.includes("30 days"))!;
     expect(question.effect).toBeNull();
@@ -427,7 +427,7 @@ describe("Worker delivery boundaries", () => {
       }),
     ).rejects.toMatchObject({ code: "conflict" });
     expect(after.executedEffects).toHaveLength(0);
-    expect(after.engine.store.listActions({ status: "open" })).toHaveLength(1);
+    expect(after.engine.store.actions.listActions({ status: "open" })).toHaveLength(1);
   });
   it.each(["saved", "sending"] as const)(
     "reopens a database cut at %s without repeating an uncertain send",
@@ -436,7 +436,7 @@ describe("Worker delivery boundaries", () => {
       cleanups.push(() => Fs.rmSync(folder, { recursive: true, force: true }));
       const dbPath = Path.join(folder, "state.db");
       const { h, db, shell } = await scenarioWorker("Which region should we use?", dbPath);
-      const question = h.engine.store.listActions({ status: "open" })[0]!;
+      const question = h.engine.store.actions.listActions({ status: "open" })[0]!;
       const payload = {
         actionId: question.id,
         mutationId: "region",
@@ -461,9 +461,9 @@ describe("Worker delivery boundaries", () => {
       await after.engine.handleRpc(ADMIN_USER, ECHO_RPC_METHODS.actionsResolve, payload);
       after.engine.deliveries.reconcile();
       expect(after.executedEffects).toHaveLength(cut === "saved" ? 1 : 0);
-      expect(after.engine.store.getAction(question.id)?.resolution?.note).toBe("EU west");
+      expect(after.engine.store.actions.getAction(question.id)?.resolution?.note).toBe("EU west");
       expect(
-        after.engine.store
+        after.engine.store.actions
           .listActions({ status: "open" })
           .filter((a) => a.dedupeKey.startsWith("delivery:")),
       ).toHaveLength(cut === "saved" ? 0 : 1);
@@ -495,7 +495,7 @@ describe("Worker delivery boundaries", () => {
     db.exec("UPDATE worker_result SET attempts=2;UPDATE wake SET status='settled'");
     inbox.recover();
     inbox.recover();
-    const blocked = h.engine.store
+    const blocked = h.engine.store.actions
       .listActions({ status: "open" })
       .filter((a) => a.dedupeKey.startsWith("worker-recovery:"));
     expect(blocked).toHaveLength(1);
@@ -510,7 +510,7 @@ describe("Worker delivery boundaries", () => {
 
   it("rolls back both the answer and command if the durable reservation fails", async () => {
     const { h, db } = await scenarioWorker("Should we keep both formats?");
-    const action = h.engine.store.listActions({ status: "open" })[0]!;
+    const action = h.engine.store.actions.listActions({ status: "open" })[0]!;
     db.exec(
       "CREATE TRIGGER reject_delivery BEFORE INSERT ON action_delivery BEGIN SELECT RAISE(ABORT,'cut before dispatch'); END",
     );
@@ -520,7 +520,7 @@ describe("Worker delivery boundaries", () => {
         resolution: { note: "Yes" },
       }),
     ).rejects.toThrow("cut before dispatch");
-    expect(h.engine.store.getAction(action.id)?.status).toBe("open");
+    expect(h.engine.store.actions.getAction(action.id)?.status).toBe("open");
     expect(h.executedEffects).toHaveLength(0);
     expect(db.prepare("SELECT count(*) n FROM effect_row").get()?.n).toBe(0);
   });
@@ -543,7 +543,7 @@ describe("Worker delivery boundaries", () => {
     h.engine.workerJobs.pump();
     expect(attempts).toBe(2);
     expect(report().handledAt).toBeNull();
-    expect(h.engine.store.listActions({ status: "open" })).toHaveLength(0);
+    expect(h.engine.store.actions.listActions({ status: "open" })).toHaveLength(0);
   });
   it("paginates exact-run evidence by encoded size with revision-bound cursors", async () => {
     const { h, inbox, space, id, report } = await scenarioWorker(
@@ -637,19 +637,19 @@ describe("OrchestrationEngine End-to-End Scenarios", () => {
     inbox.recover();
     expect(report().handledAt).toBeTruthy();
     archived.mockReturnValue(false);
-    const machine = store.getEnvironment(environmentId)!;
-    store.saveEnvironment("test", { ...machine, status: "retrying", lastSeenAt: nowIso() });
+    const machine = store.fleet.getEnvironment(environmentId)!;
+    store.fleet.saveEnvironment("test", { ...machine, status: "retrying", lastSeenAt: nowIso() });
     inbox.recover();
     expect(
       db.prepare("SELECT handled_at FROM worker_result WHERE id=?").get(id)?.handled_at,
     ).toBeTruthy();
-    store.saveEnvironment("test", {
+    store.fleet.saveEnvironment("test", {
       ...machine,
       lastSeenAt: "2001-01-01" as typeof machine.lastSeenAt,
     });
     inbox.recover();
     expect(report().handledAt).toBeTruthy();
-    store.saveEnvironment("test", { ...machine, lastSeenAt: nowIso() });
+    store.fleet.saveEnvironment("test", { ...machine, lastSeenAt: nowIso() });
     inbox.recover();
     inbox.recover();
     expect(report().items).toHaveLength(2);
@@ -676,7 +676,7 @@ describe("OrchestrationEngine End-to-End Scenarios", () => {
       );
       await expect.poll(() => report().analysis).toBe("complete");
       const task = report().items.find((i) => i.kind === "task")!;
-      const decision = h.engine.store.listActions({ status: "open" })[0]!;
+      const decision = h.engine.store.actions.listActions({ status: "open" })[0]!;
       expect(task.dependsOn).toContain(report().items.find((i) => i.kind === "decision")?.id);
       expect(() => inbox.operationSource(space.id, id, task.id)).toThrow(/prerequisite/);
       inbox.account(
@@ -692,7 +692,7 @@ describe("OrchestrationEngine End-to-End Scenarios", () => {
       inbox.recover();
       expect(dispatcher.hasEvent(id)).toBe(false);
       expect(report().handledAt).toBeNull();
-      h.engine.store.updateAction("test", {
+      h.engine.store.actions.updateAction("test", {
         ...decision,
         status: "resolved",
         resolvedBy: "user",
@@ -813,7 +813,7 @@ describe("OrchestrationEngine End-to-End Scenarios", () => {
     const reports = wakeDispatcher.inbox.recent(space.id);
     expect(reports).toHaveLength(12);
     expect(
-      store.listActions({ status: "open" }).filter((a) => a.ask.includes("JSON or CSV")),
+      store.actions.listActions({ status: "open" }).filter((a) => a.ask.includes("JSON or CSV")),
     ).toHaveLength(1);
     const first = await wakeDispatcher.flushScope(space.id);
     expect(first?.eventIds).toHaveLength(10);
@@ -872,7 +872,7 @@ describe("OrchestrationEngine End-to-End Scenarios", () => {
     expect(inbox.recent(space.id)).toHaveLength(12);
     expect(inbox.summary(space.id, second)?.outstanding).toEqual([tablet, "review"]);
     expect(
-      after.engine.store
+      after.engine.store.actions
         .listActions({ status: "open" })
         .filter((a) => a.ask.includes("JSON or CSV")),
     ).toHaveLength(1);
@@ -921,7 +921,7 @@ describe("OrchestrationEngine End-to-End Scenarios", () => {
     await expect.poll(() => wakeDispatcher.getActiveWake(space.id)?.status).toBe("delivered");
     wakeDispatcher.markWakeSettled(space.id);
     wakeDispatcher.inbox.recover();
-    const recovery = store
+    const recovery = store.actions
       .listActions({ status: "open" })
       .filter((a) => a.dedupeKey.startsWith("worker-recovery:"));
     expect(recovery).toHaveLength(1);
@@ -962,7 +962,7 @@ describe("OrchestrationEngine End-to-End Scenarios", () => {
     ]);
 
     await h.engine.mirror.pollEnvironment("env_master" as EnvironmentId);
-    const open = h.engine.store.listActions({ status: "open" });
+    const open = h.engine.store.actions.listActions({ status: "open" });
     expect(open).toHaveLength(1);
     expect(open[0]?.kind).toBe("approval");
     expect(open[0]?.evidence[0]?.kind).toBe("command");
@@ -982,7 +982,7 @@ describe("OrchestrationEngine End-to-End Scenarios", () => {
       },
     ]);
     await h.engine.mirror.pollEnvironment("env_master" as EnvironmentId);
-    const updated = h.engine.store.getAction(open[0]!.id);
+    const updated = h.engine.store.actions.getAction(open[0]!.id);
     expect(updated?.status).toBe("resolved");
     expect(updated?.resolvedBy).toBe("external");
   });
@@ -1090,18 +1090,18 @@ describe("OrchestrationEngine End-to-End Scenarios", () => {
     })) as GoalCheck;
 
     await h.engine.checkVerifier.verifyCheck(check.id);
-    expect(h.engine.store.getGoal(goal.id)?.status).toBe("active");
+    expect(h.engine.store.goals.getGoal(goal.id)?.status).toBe("active");
 
     h.setPrState("merged");
     await h.engine.checkVerifier.verifyCheck(check.id);
-    expect(h.engine.store.getCheck(check.id)?.met).toBe(true);
-    expect(h.engine.store.getGoal(goal.id)?.status).toBe("achieved");
+    expect(h.engine.store.goals.getCheck(check.id)?.met).toBe(true);
+    expect(h.engine.store.goals.getGoal(goal.id)?.status).toBe("achieved");
 
     // Verifier reverts (e.g. PR reopened) -> Goal automatically reopens!
     h.setPrState("open");
     await h.engine.checkVerifier.verifyCheck(check.id);
-    expect(h.engine.store.getCheck(check.id)?.met).toBe(false);
-    expect(h.engine.store.getGoal(goal.id)?.status).toBe("active");
+    expect(h.engine.store.goals.getCheck(check.id)?.met).toBe(false);
+    expect(h.engine.store.goals.getGoal(goal.id)?.status).toBe("active");
   });
 
   it("binds workspace metadata and a single writer to the native host identity", async () => {
@@ -1166,25 +1166,29 @@ describe("OrchestrationEngine End-to-End Scenarios", () => {
     for (const host of ["127.0.0.1", "localhost.", "[::1]", "[::ffff:127.0.0.1]"]) {
       const local = { ...machine, pairingUrl: `http://${host}/pair#token=redact-me` };
       await expect(
-        engine.handleRpc({ ...user, directLoopback: true }, ECHO_RPC_METHODS.fleetAddWorker, local),
+        engine.handleRpc(
+          { ...user, directLoopback: true },
+          ECHO_RPC_METHODS.fleetAddMachine,
+          local,
+        ),
       ).rejects.toThrow(/local workspace administrator/);
       await expect(
-        engine.handleRpc(ADMIN_USER, ECHO_RPC_METHODS.fleetAddWorker, local),
+        engine.handleRpc(ADMIN_USER, ECHO_RPC_METHODS.fleetAddMachine, local),
       ).rejects.toThrow(/local workspace administrator/);
     }
     await expect(
-      engine.handleRpc(user, ECHO_RPC_METHODS.fleetAddWorker, {
+      engine.handleRpc(user, ECHO_RPC_METHODS.fleetAddMachine, {
         ...machine,
         expectedEnvironmentId: "unexpected",
       }),
     ).rejects.toThrow(/identity mismatch/);
     await expect(
-      engine.handleRpc(user, ECHO_RPC_METHODS.fleetAddWorker, machine),
+      engine.handleRpc(user, ECHO_RPC_METHODS.fleetAddMachine, machine),
     ).resolves.toMatchObject({ environmentId: "env_worker_a" });
     await expect(engine.handleRpc(user, ECHO_RPC_METHODS.hello, {})).resolves.toMatchObject({
       canAddMachine: false,
     });
-    await expect(engine.handleRpc(user, ECHO_RPC_METHODS.fleetAddWorker, machine)).rejects.toThrow(
+    await expect(engine.handleRpc(user, ECHO_RPC_METHODS.fleetAddMachine, machine)).rejects.toThrow(
       /requires scope/,
     );
     const events = engine.store.getSnapshot().recentActivity;
@@ -1224,7 +1228,7 @@ describe("OrchestrationEngine End-to-End Scenarios", () => {
     expect(h.engine.store.listSpaces()).toHaveLength(1);
 
     // Worker enrolment stores secret in EchoHost secret store, NOT in SQLite
-    await h.engine.handleRpc(ADMIN_USER, ECHO_RPC_METHODS.fleetAddWorker, {
+    await h.engine.handleRpc(ADMIN_USER, ECHO_RPC_METHODS.fleetAddMachine, {
       mutationId: "w_add",
       pairingUrl: "http://10.0.0.5:3773/pair#abc",
     });
@@ -1254,7 +1258,7 @@ describe("OrchestrationEngine End-to-End Scenarios", () => {
     const h = createScenarioHarness();
     await h.engine.start();
 
-    const action = h.engine.store.upsertAction("test", {
+    const action = h.engine.store.actions.upsertAction("test", {
       spaceId: null,
       checkId: null,
       environmentId: "env_master" as EnvironmentId,
@@ -1308,9 +1312,11 @@ describe("OrchestrationEngine End-to-End Scenarios", () => {
     };
     await h.engine.handleRpc(ADMIN_USER, ECHO_RPC_METHODS.actionsResolve, payload);
     await h.engine.handleRpc(ADMIN_USER, ECHO_RPC_METHODS.actionsResolve, payload);
-    expect(h.engine.store.getAction(action.id)?.status).toBe("resolved");
+    expect(h.engine.store.actions.getAction(action.id)?.status).toBe("resolved");
     await expect
-      .poll(() => h.engine.store.listActions().filter((a) => a.dedupeKey.startsWith("delivery:")))
+      .poll(() =>
+        h.engine.store.actions.listActions().filter((a) => a.dedupeKey.startsWith("delivery:")),
+      )
       .toHaveLength(1);
     expect(
       h.engine.store.getSnapshot().effects.filter((e) => e.actionId === action.id),
@@ -1348,7 +1354,7 @@ describe("OrchestrationEngine End-to-End Scenarios", () => {
         },
       ]);
       await h.engine.mirror.pollEnvironment(environmentId);
-      const action = h.engine.store.listActions({ status: "open" })[0]!;
+      const action = h.engine.store.actions.listActions({ status: "open" })[0]!;
       expect(action.options.some((option) => option.recommended)).toBe(false);
       const resolve = (mutationId: string, resolution: Record<string, unknown>) =>
         h.engine.handleRpc(ADMIN_USER, ECHO_RPC_METHODS.actionsResolve, {
@@ -1364,7 +1370,7 @@ describe("OrchestrationEngine End-to-End Scenarios", () => {
         /Approve or Reject/,
       );
       expect(h.executedEffects).toHaveLength(0);
-      expect(h.engine.store.getAction(action.id)?.status).toBe("open");
+      expect(h.engine.store.actions.getAction(action.id)?.status).toBe("open");
 
       await resolve("explicit", { optionId: decision });
       expect(h.executedEffects).toHaveLength(1);
@@ -1374,15 +1380,15 @@ describe("OrchestrationEngine End-to-End Scenarios", () => {
         source,
         decision,
       });
-      expect(h.engine.store.getAction(action.id)?.status).toBe("resolved");
+      expect(h.engine.store.actions.getAction(action.id)?.status).toBe("resolved");
     },
   );
 
-  it("actionsReopen with sendUndoToThread enforces I4 (commits EFFECT row) and I8 (rejects unmanaged threads)", async () => {
+  it("actionsReopen with sendUndoToThread records the effect and rejects unmanaged threads", async () => {
     const h = createScenarioHarness();
     await h.engine.start();
 
-    const unmanagedAction = h.engine.store.upsertAction("test", {
+    const unmanagedAction = h.engine.store.actions.upsertAction("test", {
       spaceId: null,
       checkId: null,
       environmentId: "env_master" as EnvironmentId,
@@ -1407,17 +1413,17 @@ describe("OrchestrationEngine End-to-End Scenarios", () => {
       resolvedAt: nowIso(),
     });
 
-    // I8: Unmanaged thread MUST be refused without calling gateway.executeEffect!
+    // Unmanaged thread MUST be refused without calling gateway.executeEffect!
     await expect(
       h.engine.handleRpc(ADMIN_USER, ECHO_RPC_METHODS.actionsReopen, {
-        mutationId: "undo_fail_i8",
+        mutationId: "undo_unmanaged",
         actionId: unmanagedAction.id,
         sendUndoToThread: true,
       }),
-    ).rejects.toThrow(/Invariant I8/);
+    ).rejects.toThrow(/not managed|unmanaged/);
     expect(h.executedEffects).toHaveLength(0);
 
-    // Now mark thread managed -> Undo succeeds AND records an EFFECT row (I4)!
+    // Now mark thread managed -> Undo succeeds AND records an EFFECT row!
     h.engine.store.upsertManagedThread("test", {
       environmentId: "env_master" as EnvironmentId,
       threadId: "thr_unmanaged" as ThreadId,
@@ -1429,11 +1435,21 @@ describe("OrchestrationEngine End-to-End Scenarios", () => {
       reviewRound: 0,
     });
 
-    const reopened = (await h.engine.handleRpc(ADMIN_USER, ECHO_RPC_METHODS.actionsReopen, {
-      mutationId: "undo_ok",
-      actionId: unmanagedAction.id,
-      sendUndoToThread: true,
-    })) as { status: string };
+    const reopen = () =>
+      h.engine.handleRpc(ADMIN_USER, ECHO_RPC_METHODS.actionsReopen, {
+        mutationId: "undo_ok",
+        actionId: unmanagedAction.id,
+        sendUndoToThread: true,
+      });
+    h.engine.database.db.exec(
+      "CREATE TEMP TRIGGER fail_undo_receipt BEFORE INSERT ON client_mutation BEGIN SELECT RAISE(ABORT, 'undo receipt unavailable'); END;",
+    );
+    await expect(reopen()).rejects.toThrow(/undo receipt unavailable/);
+    expect(h.engine.store.actions.getAction(unmanagedAction.id)?.status).toBe("resolved");
+    expect(h.executedEffects).toHaveLength(1);
+    h.engine.database.db.exec("DROP TRIGGER fail_undo_receipt");
+    const reopened = (await reopen()) as { status: string };
+    expect(await reopen()).toEqual(reopened);
     expect(reopened.status).toBe("open");
     expect(h.executedEffects).toHaveLength(1);
     expect(h.executedEffects[0]?.kind).toBe("send_message");
@@ -1446,7 +1462,7 @@ describe("OrchestrationEngine End-to-End Scenarios", () => {
     const h = createScenarioHarness();
     await h.engine.start();
 
-    const snoozed = h.engine.store.upsertAction("test", {
+    const snoozed = h.engine.store.actions.upsertAction("test", {
       spaceId: null,
       checkId: null,
       environmentId: "env_master" as EnvironmentId,
@@ -1511,7 +1527,7 @@ describe("OrchestrationEngine End-to-End Scenarios", () => {
     await h.engine.mirror.pollEnvironment("env_master" as EnvironmentId);
 
     // The same thread can settle another run while a decision is snoozed.
-    expect(h.engine.store.getAction(snoozed.id)?.status).toBe("snoozed");
+    expect(h.engine.store.actions.getAction(snoozed.id)?.status).toBe("snoozed");
 
     // 2. Orchestrator approval was auto-declined via answer_request (decision: "reject") and logged!
     const decline = h.executedEffects.find(
@@ -1659,7 +1675,7 @@ describe("OrchestrationEngine End-to-End Scenarios", () => {
     expect(results).toHaveLength(2);
     expect(results.find((r) => r.checkId === cBad.id)?.skippedReason).toBe("error");
     expect(results.find((r) => r.checkId === cGood.id)?.verified).toBe(true);
-    expect(h.engine.store.getCheck(cGood.id)?.met).toBe(true);
+    expect(h.engine.store.goals.getCheck(cGood.id)?.met).toBe(true);
 
     // ReviewLoop must NOT treat empty reply as clean!
     h.engine.store.addSpaceProject(
@@ -1722,13 +1738,13 @@ describe("OrchestrationEngine End-to-End Scenarios", () => {
     });
     const skipped = await h.engine.wakeDispatcher.flushScope(proj.id);
     expect(skipped?.status).toBe("skipped");
-    const failedBudgetActions = h.engine.store
+    const failedBudgetActions = h.engine.store.actions
       .listActions({ spaceId: proj.id, status: "open" })
       .filter((a) => a.kind === "failed" && a.dedupeKey.startsWith(`budget_daily:${proj.id}:`));
     expect(failedBudgetActions).toHaveLength(1);
   });
 
-  it("filters non-actionable orchestrator wakes, attaches native T3 notification metadata, and emits compact delta wakes on warm threads (Issue #2)", async () => {
+  it("filters non-actionable orchestrator wakes, attaches native T3 notification metadata, and emits compact delta wakes on warm threads", async () => {
     const h = createScenarioHarness();
     await h.engine.start();
 
@@ -1746,13 +1762,13 @@ describe("OrchestrationEngine End-to-End Scenarios", () => {
 
     // Register a Goal with loopEnabled=true + an active check so we also verify unmanaged solo threads don't fire GoalLoop
     // Seed directly to isolate worker filtering from the initial user-created Goal wake.
-    const goal = h.engine.store.createGoal({
+    const goal = h.engine.store.goals.createGoal({
       actor: "test",
       spaceId: proj.id,
-      title: "Ship Alpha 5",
+      title: "Ship the release",
       loopEnabled: true,
     });
-    const check = h.engine.store.createCheck({
+    const check = h.engine.store.goals.createCheck({
       actor: "test",
       goalId: goal.id,
       text: "Fix wake noise",
@@ -1784,7 +1800,7 @@ describe("OrchestrationEngine End-to-End Scenarios", () => {
 
     // 1. Non-actionable events MUST NOT enqueue any orchestrator wakes:
     //    - unmanaged solo completed thread
-    //    - unmanaged thread with needs_input (I8 forbids orchestrator answering)
+    //    - unmanaged thread with needs_input (the orchestrator must not answer)
     //    - managed thread with approval needs_input (ActionGate human-only)
     //    - managed thread cancelled by user
     //    - managed review thread settled (handled deterministically by ReviewLoop)
@@ -1857,7 +1873,7 @@ describe("OrchestrationEngine End-to-End Scenarios", () => {
     expect(await h.engine.wakeDispatcher.flushScope(proj.id)).toBeNull();
     expect(h.orchestratorWakeCalls).toHaveLength(0);
     // Deterministic Actions were still opened for the approval + solo question!
-    expect(h.engine.store.listActions({ status: "open" }).length).toBeGreaterThanOrEqual(2);
+    expect(h.engine.store.actions.listActions({ status: "open" }).length).toBeGreaterThanOrEqual(2);
 
     // 2. Managed work thread completes -> wakes orchestrator with native notification + FULL Wake Packet (cold thread)
     h.setShells([
@@ -1982,7 +1998,7 @@ describe("OrchestrationEngine End-to-End Scenarios", () => {
     // 4. Unmanaged thread linked to an active goal check ALSO wakes orchestrator,
     //    and once state changes (new check added), full Wake Packet includes the new check!
     h.engine.wakeDispatcher.markWakeSettled(proj.id, "settled");
-    h.engine.store.upsertThreadLink({
+    h.engine.store.goals.upsertThreadLink({
       actor: "user",
       checkId: check.id,
       environmentId: "env_master" as EnvironmentId,
@@ -1991,7 +2007,7 @@ describe("OrchestrationEngine End-to-End Scenarios", () => {
       status: "linked",
       createdBy: "user",
     });
-    h.engine.store.createCheck({
+    h.engine.store.goals.createCheck({
       actor: "user",
       goalId: goal.id,
       text: "Verify docs updated",
@@ -2088,7 +2104,7 @@ it("retains local evidence during a quota pause and resumes the same report with
   expect(report().items.filter((i) => i.text.includes("different color"))).toMatchObject([
     { kind: "review", suggestedKind: "task" },
   ]);
-  expect(h.engine.store.listActions({ status: "open" })).toHaveLength(1);
+  expect(h.engine.store.actions.listActions({ status: "open" })).toHaveLength(1);
   expect(h.executedEffects).toHaveLength(0);
 });
 it("ignores late classification after a generation change even if the caller ignores abort", async () => {
@@ -2128,7 +2144,7 @@ it("never collects private worker setup in a freeform Action", async () => {
     "What is your OTP? Which API key should I use? What is your PIN?",
   );
   await expect.poll(() => report().analysis).toBe("complete");
-  const actions = h.engine.store.listActions({ status: "open" });
+  const actions = h.engine.store.actions.listActions({ status: "open" });
   expect(actions.length).toBeGreaterThan(0);
   for (const action of actions) {
     expect(action.kind).not.toBe("input");
@@ -2139,7 +2155,7 @@ it("never collects private worker setup in a freeform Action", async () => {
         resolution: { optionId: action.options[0]?.id, note: "never persist" },
       }),
     ).rejects.toThrow();
-    expect(h.engine.store.getAction(action.id)?.status).toBe("open");
+    expect(h.engine.store.actions.getAction(action.id)?.status).toBe("open");
   }
   expect(h.executedEffects).toHaveLength(0);
 });
@@ -2156,7 +2172,7 @@ it("only dispatches explicit remote controls to a current, authorized worker run
     },
   });
   await engine.start();
-  await engine.handleRpc(ADMIN_USER, ECHO_RPC_METHODS.fleetAddWorker, {
+  await engine.handleRpc(ADMIN_USER, ECHO_RPC_METHODS.fleetAddMachine, {
     mutationId: "add-worker-for-controls",
     pairingUrl: "http://10.0.0.5:3773/pair#abc",
   });
@@ -2200,12 +2216,12 @@ it("only dispatches explicit remote controls to a current, authorized worker run
     operation: "stop",
   };
   await expect(
-    engine.handleRpc(READONLY_USER, ECHO_RPC_METHODS.workerControl, control),
+    engine.handleRpc(READONLY_USER, ECHO_RPC_METHODS.orchestratorControlWorker, control),
   ).rejects.toThrow(/requires scope/);
   const successor = "run2" as RunId;
   h.setShells([{ ...shell, latestRunId: successor, activeRunId: successor }]);
   await expect(
-    engine.handleRpc(ADMIN_USER, ECHO_RPC_METHODS.workerControl, {
+    engine.handleRpc(ADMIN_USER, ECHO_RPC_METHODS.orchestratorControlWorker, {
       ...control,
       mutationId: "stale-stop",
     }),
@@ -2214,15 +2230,15 @@ it("only dispatches explicit remote controls to a current, authorized worker run
   h.setShells([shell]);
   const stop = vi.spyOn(store, "recordWorkerStop");
   await expect(
-    engine.handleRpc(ADMIN_USER, ECHO_RPC_METHODS.workerControl, {
+    engine.handleRpc(ADMIN_USER, ECHO_RPC_METHODS.orchestratorControlWorker, {
       ...control,
       mutationId: "rejected-stop",
     }),
   ).rejects.toThrow("transport rejected");
   expect(stop).not.toHaveBeenCalled();
   rejectStop = false;
-  await engine.handleRpc(ADMIN_USER, ECHO_RPC_METHODS.workerControl, control);
-  await engine.handleRpc(ADMIN_USER, ECHO_RPC_METHODS.workerControl, control);
+  await engine.handleRpc(ADMIN_USER, ECHO_RPC_METHODS.orchestratorControlWorker, control);
+  await engine.handleRpc(ADMIN_USER, ECHO_RPC_METHODS.orchestratorControlWorker, control);
   expect(calls).toEqual(["stop/run"]);
   expect(stop).toHaveBeenCalledOnce();
 });

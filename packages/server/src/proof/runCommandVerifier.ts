@@ -1,7 +1,8 @@
 // oxlint-disable effecttsgo/node-builtin-import -- Verifiers execute in the native project workspace.
 // oxlint-disable effecttsgo/global-timers -- Bound the lifetime of a single child process.
 import { redactCredentials } from "../redaction.ts";
-import { spawn, type ChildProcess } from "node:child_process";
+import { terminateProcessTree } from "../terminateProcessTree.ts";
+import { spawn } from "node:child_process";
 import { performance } from "node:perf_hooks";
 import { windowsSystem32Path } from "@t3tools/shared/windowsSystem";
 import type { CommandVerificationResult, CommandVerifierConfig } from "@echo/contracts";
@@ -25,37 +26,19 @@ function invocation(config: CommandVerifierConfig) {
   };
 }
 
-// A timed out shell often owns the actual verifier as a grandchild.
-function terminate(child: ChildProcess): void {
-  if (!child.pid || child.exitCode !== null || child.signalCode !== null) return;
-  if (isWindows) {
-    const kill = spawn(
-      windowsSystem32Path(process.env, "taskkill.exe"),
-      ["/PID", String(child.pid), "/T", "/F"],
-      { stdio: "ignore", windowsHide: true, timeout: 3000 },
-    );
-    kill.once("error", () => child.kill("SIGKILL"));
-    kill.once("exit", (code) => {
-      if (code !== 0) child.kill("SIGKILL");
-    });
-    return;
-  }
-  try {
-    process.kill(-child.pid, "SIGKILL");
-  } catch {
-    child.kill("SIGKILL");
-  }
-}
-
 function excerpt(output: string): string {
   const clean = redactCredentials(output);
   return clean.length <= MAX_OUTPUT ? clean : `${clean.slice(0, MAX_OUTPUT)}\n… (truncated)`;
 }
 
+/** A launch error, timeout or cancellation is never a verdict. Only an exit code is. */
+export const COMMAND_CANCELLED = "Cancelled before the command finished.";
+
 /** Keep draining both pipes after the display limit. Verbose commands must still exit normally. */
 export async function runCommandVerifier(
   config: CommandVerifierConfig,
   cwd: string,
+  signal?: AbortSignal,
 ): Promise<CommandVerificationResult> {
   const start = performance.now();
   const { executable, args, windowsVerbatimArguments } = invocation(config);
@@ -64,6 +47,10 @@ export async function runCommandVerifier(
   }
   if (isWindows && config.mode === "shell" && /[\r\n]/u.test(config.command)) {
     throw new Error("Windows Shell mode accepts one line. Use a script for multiple lines.");
+  }
+
+  if (signal?.aborted) {
+    return { cwd, exitCode: null, stdout: "", stderr: "", error: COMMAND_CANCELLED, durationMs: 0 };
   }
 
   return new Promise((resolve) => {
@@ -88,8 +75,12 @@ export async function runCommandVerifier(
       stderr = collect(stderr, chunk);
     });
 
+    let finished = false;
     const finish = (exitCode: number | null, error: string | null) => {
+      if (finished) return;
+      finished = true;
       clearTimeout(timer);
+      signal?.removeEventListener("abort", cancel);
       resolve({
         cwd,
         exitCode,
@@ -99,12 +90,20 @@ export async function runCommandVerifier(
         durationMs: Math.round(performance.now() - start),
       });
     };
-    const timer = setTimeout(() => {
-      terminate(child);
+    const stop = (error: string) => {
+      terminateProcessTree(child);
       child.stdout.destroy();
       child.stderr.destroy();
-      finish(null, `Timed out after ${config.timeoutMs} ms`);
-    }, config.timeoutMs);
+      finish(null, error);
+    };
+    // The owning job lost its claim, or the verifier stopped. Do not leave the
+    // process tree running for the rest of its own timeout.
+    const cancel = () => stop(COMMAND_CANCELLED);
+    const timer = setTimeout(
+      () => stop(`Timed out after ${config.timeoutMs} ms`),
+      config.timeoutMs,
+    );
+    signal?.addEventListener("abort", cancel, { once: true });
     child.once("error", (error) => finish(null, error.message));
     child.once("close", (code, signal) => finish(code, signal ? `Stopped by ${signal}` : null));
   });

@@ -1,0 +1,47 @@
+---
+title: Spaces and Projects
+description: Organize related work, share a repository between Spaces and move a conversation without moving its checkout.
+---
+
+Use a Space for an ongoing area of work. Loftline keeps its release Goals, review policy and Board even between releases. A Project is the native development context on a machine. You can start planning in a Space before you have a repository.
+
+![Loftline in Orbit with its Goals and release checks](/screenshots/space.webp)
+
+*Open a Space to narrow the view to the work assigned there. Choose Root in the Space switcher to see the workspace again.*
+
+## Create and identify a Space
+
+Choose **Settings → Spaces → Add space**. Give the Space a name, select a color and optionally link repositories. Choose **Create Space**. When you open it, choose a [default or blank Board](/docs/boards), or come back to this choice later.
+
+In **Settings → Spaces**, use the Space selector before editing. **Name** and **Description** save when you leave the field. Press **Esc** before leaving to discard an edit. **Pin** puts the Space first in pickers. **Space icon** lets you choose a mark or upload a PNG, JPEG or WebP up to 5 MB. **Accent color** carries through to Orbit, Boards and the automatic monogram.
+
+## Link a repository
+
+1. Select the Space and open **Projects → Add project**.
+2. Choose a machine. If it says **Not in fleet** or **Offline**, check [Environments](/docs/machines).
+3. Select an existing Project, **Open local folder…**, **Create new project…** or **Clone repository…** as appropriate. Confirm the machine and checkout path before creating a copy.
+4. Verify the Project appears in the Space. Open its Project settings to manage repositories, actions and defaults on that environment.
+
+Repeat for another Space to share the same Project. For example, link the release tools Project to Loftline and Kestrel. This keeps one checkout available to both. Use separate [worktrees](/docs/threads) before running independent edits in parallel.
+
+**Unlink** removes the association and keeps files and threads. Check existing assignments before unlinking, especially when a Goal depends on a verifier in that Project.
+
+## Assign a conversation
+
+Starting a thread inside a Space assigns it there. From Root, a Project with one eligible Space can suggest it. If several Spaces share the Project, check the destination yourself. The draft details let you choose a Space or **Outside Spaces**.
+
+To correct an existing conversation, let active work finish. Open the thread menu, choose **Move to Space…** and select the target or **Outside Spaces**. Verify the thread appears at its destination. Moving changes where you see it. Control over follow-ups and links to Goal checks are separate choices.
+
+Linking another Project later leaves earlier conversations where they are. At Root, clear the Project filter and expand **Active** to find them. Choose **Unassigned threads** under [sidebar settings](/docs/appearance) for a focused view of outside work.
+
+## Organize the sidebar
+
+Right-click a Space, Goal or Action and choose **Add to group…**. If groups already exist, choose **Add to group → New group…**. Name a group such as **Release week**. Drag a card below its heading, between members or onto a collapsed heading to join. Drag the heading to move the group. **Ungroup spaces**, **Ungroup goals** and **Ungroup actions** keep the members in their lists.
+
+Space groups appear as clusters in [Orbit](/docs/orbit). Groups and manual order are local to this device for this host. Native [thread groups](/docs/threads) have their own setting per machine.
+
+## Change rules or retire a Space
+
+The same settings page controls [Boards](/docs/boards), [Orchestrator and worker defaults](/docs/orchestration), [automation, review and protected branches](/docs/automation). Check these before delegating work in a newly linked repository.
+
+Choose **Archive** to hide an inactive Space from the sidebar and Orbit. Select it in **Settings → Spaces** and choose **Unarchive** to bring it back. **Delete space** permanently removes the Space, its Goals, rules and Boards. Native Projects, threads and checkouts remain. Back up important work before deleting.

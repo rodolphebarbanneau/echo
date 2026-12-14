@@ -3,9 +3,13 @@
 **
 !package.json
 !scripts/overlay.ts
-!mockup/brand/echo-app-icon.svg
-!mockup/brand/echo-tab-icon.svg
-!mockup/fonts/InterVariable.woff2
+!scripts/overlay-inventory.ts
+!scripts/build-desktop.ts
+!overlay/native-files.json
+!assets/fonts/OFL.txt
+!assets/brand/echo-app-icon.svg
+!assets/brand/echo-tab-icon.svg
+!assets/fonts/InterVariable.woff2
 !overlay/manifest.json
 !overlay/lock/pnpm-lock.yaml
 !overlay/patches/*.patch
@@ -15,7 +19,6 @@
 !overlay/branding/*.webmanifest
 !overlay/branding/*.png
 !overlay/branding/*.ico
-!overlay/desktop/package.json
 !overlay/desktop/resources/dmg/*.svg
 !overlay/desktop/resources/linux/*.xml
 !overlay/desktop/resources/echo-unsigned-macos
@@ -23,7 +26,6 @@
 !overlay/desktop/resources/installer.nsh
 !overlay/desktop/src/**/*.ts
 !overlay/server/src/**/*.ts
-!overlay/shared/src/**/*.ts
 !overlay/web/src/**/*.ts
 !overlay/web/src/**/*.tsx
 !overlay/web/src/**/*.css

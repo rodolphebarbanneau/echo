@@ -1,0 +1,68 @@
+---
+title: Goals and checks
+description: Define a measurable outcome, choose who verifies it and follow up when evidence is missing.
+---
+
+A Goal is a sentence about the result you want. Its checks say how you'll know. For Loftline, *The studio scene averages under 12 ms per frame over 500 frames* tells a reviewer what to measure. *Improve performance* leaves the decision open.
+
+![Goal detail with check progress and supporting evidence for Loftline](/screenshots/goal.webp)
+
+*Progress counts accepted checks that are met. A completed worker can still leave a check waiting for proof.*
+
+## Create a Goal
+
+Inside a Space, choose **New goal**. Enter the outcome and select **Achieved when**.
+
+| Choice | Use it for | Result |
+| --- | --- | --- |
+| **All checks** | A release with an explicit checklist | Echo marks the Goal achieved once it has checks and all are met. Losing automated proof can reopen it. |
+| **When I say** | Work that also needs your judgment | You choose **Mark as achieved** after reviewing the evidence. |
+| **Standing** | An ongoing condition such as keeping CI green | The Goal stays open even when every check is met. |
+
+Add an optional **Due date** to show urgency. A deadline alone cannot satisfy a check. **Continuous loop** is on by default for new Goals. Turn it off to plan manually. Enter one starter check per line and choose **Create goal**.
+
+Open **Done when** and read each condition. Add any missing items with **Add a check**. Under **Proposed checks**, **Accept** includes the condition and **Dismiss** leaves it out. Acceptance grants no command permission and supplies no proof.
+
+## Choose a verifier
+
+Use **Edit check** or **Configure automated verifier** while adding a check. Under **Verified by**, choose **Only I can say** to retain the decision or **Echo verifies** to let a successful automated verifier supply proof. Link a Project to the Space before selecting a **Target repository**.
+
+| Automated verifier | What it establishes |
+| --- | --- |
+| **None (manual)** | You inspect the result. Use **Mark met with note…** for a link, revision or test result. |
+| **PR merged** | The specified pull request is merged in the intended repository. Closing it unmerged leaves the condition unmet. |
+| **CI green** | A pull request has reported checks and they all pass. Supply the PR number when available. A branch alone can leave verification waiting for an associated PR. |
+| **File exists** | The relative path exists in the target Project. Check contents separately if they matter. |
+| **Command** | An explicitly approved command runs successfully on the workspace host and exits with code zero. |
+
+Use **Expected proof** to describe the artifact you want, such as a benchmark report for the exact release commit. **Verify now** runs one configured verifier. **Verify all** checks eligible conditions together. Read **Last verified** before relying on an old result.
+
+<details>
+<summary>Configure a repeatable command check</summary>
+
+Choose a repository on the workspace host, called the **Master** in the command dialog. Use CI to verify work on another machine.
+
+1. Choose **Executable** for a program with literal arguments. For a JavaScript project with a reviewed test script, enter `node` and add `scripts/check-renderer.mjs` as one argument. Use a separate field for each additional argument. Omit shell quotes.
+2. Use **Shell** only when the check needs shell syntax. The host uses `cmd.exe` on Windows and `/bin/sh` on Unix. Set **Timeout (ms)** between 1,000 and 300,000.
+3. Save the check, then choose **Review command**. Inspect the repository, arguments and effects of running it repeatedly. Output is stored on the check. Keep secrets out of the command and its output.
+4. Choose **Approve command** only if you're comfortable with repeated execution. You need terminal permission. Run **Verify now** and inspect the exit code and output. Review any changed configuration again.
+
+</details>
+
+## Link the work
+
+On a check, choose **Link thread**. Select **Works for** for a conversation doing the work or **Proof** for supporting context. From the thread you can also choose **Link to a goal**. Review any suggested association before accepting.
+
+Linking a thread alone cannot mark a check met. **Let orchestrator drive** separately permits the Orchestrator to follow up in that thread. A worker report can list a dependency under **Depends on**. Open the referenced decision or check first. For example, wait for the rollout plan to reach the worker before judging the first stage.
+
+## Control the loop
+
+A loop looks for unmet conditions and can ask the Orchestrator to advance them. **On events only** reacts to relevant changes. Set **Loop schedule** to add periodic checks. For **Custom…**, enter a five-field cron expression, read the preview and choose **Save schedule**. Use **Run now** for an immediate evaluation and inspect **What the loop did** afterward.
+
+An active worker, an open decision or a hold can explain why no new task started. **Pause goal** stops new scheduling for that Goal. Check already running threads separately. Choose **Resume goal** when ready. [Space budgets and permissions](/docs/automation) still apply.
+
+## Review a failure or reopen work
+
+Open the failed check. Compare the repository, branch or PR, current revision and output with the intended condition. Correct the underlying issue, then run verification again. A negative result can withdraw previous automated proof. Review any manual attestation yourself.
+
+For an incorrect completion choose **Not met after all**. The check is held open to prevent an immediate automatic reversal. Select **Clear hold** when it can be evaluated again. **Reopen** returns an achieved Goal to active work. **Delete goal** removes its checks permanently and leaves the linked threads and branches in place.

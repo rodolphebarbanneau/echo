@@ -1,9 +1,10 @@
+import { msg } from "gt-react";
 import { ComposerHost, coordinatorProfile, type ComposerControls } from "./composerHost";
 import type { OrchestratorDetailsSlot } from "./OrchestratorDetails";
 import { takeComposerEntry } from "./composerEntry";
 import { appendDraft, pendingConversationRequest, useConnectingDrafts } from "./threadSession";
 import { useOrchestratorSession } from "./useOrchestratorSession";
-import { selectActionsForThread } from "@echo/client-runtime/state/actions";
+import { selectActionsForThread } from "@echo/client/state/actions";
 import {
   ECHO_RPC_METHODS,
   type SpaceId,
@@ -15,10 +16,10 @@ import { useNavigate } from "@tanstack/react-router";
 import { AlertCircleIcon, BrainIcon, InboxIcon, RefreshCwIcon } from "lucide-react";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { EchoOfflineBanner, useEcho } from "../EchoProvider";
-import { ThreadActionsSurface } from "../actions/ActionsSurface";
+import { createLazyBoundary } from "../lazyBoundary";
 import { WorkspaceLoadingIndicator } from "../components/WorkspaceLoadingIndicator";
 import { EchoCornerMenu } from "../components/EchoCornerMenu";
-import { EchoGlobalShortcuts } from "../components/EchoGlobalShortcuts";
+import { GlobalShortcuts } from "../components/GlobalShortcuts";
 import { acquireLockedComposerFocus } from "../components/lockedComposerFocus";
 import { useShownWorkspacePathname } from "../routes/EchoRouteView";
 import { extractThreadRouteRef, hasRunningWake } from "../sidebar/scope";
@@ -39,13 +40,22 @@ import {
   HiddenThreadContext,
   Spinner,
   cn,
+  getLazyBoundaryOptions,
   scopeThreadRef,
-  t3Msg,
   toastManager,
   useComposerDraftStore,
   readComposerDraftPrompt,
   useRightPanelStore,
 } from "../t3";
+
+// The shell owns the panel tabs. Only the open Actions tab needs its detail UI.
+const ThreadActionsSurface = createLazyBoundary(
+  () =>
+    import("../actions/ActionsSurface").then((module) => ({
+      default: module.ThreadActionsSurface,
+    })),
+  getLazyBoundaryOptions(),
+);
 
 const ROOT_STARTER_PROMPTS = [
   "What needs my attention across spaces?",
@@ -93,7 +103,7 @@ export function echoSurfaceAddActions(
   if (!onAddEcho) return [];
   return [
     {
-      label: t3Msg("Orchestrator"),
+      label: msg("Orchestrator"),
       icon: EchoSurfaceIcon,
       shortcut: "O",
       available: true,
@@ -101,7 +111,7 @@ export function echoSurfaceAddActions(
       onClick: () => onAddEcho("echo"),
     },
     {
-      label: t3Msg("Actions"),
+      label: msg("Actions"),
       icon: EchoActionsSurfaceIcon,
       shortcut: "A",
       available: true,
@@ -162,7 +172,7 @@ export function EchoOrchestratorBody({
   readonly details?: OrchestratorDetailsSlot | undefined;
   readonly borderlessOrbit?: boolean | undefined;
 }) {
-  const { state, status, error, mutate, retryConnection, activeMasterEnvironmentId } = useEcho();
+  const { state, status, error, mutate, retryConnection, activeHostEnvironmentId } = useEcho();
 
   const effective = useEffectiveSpaceId();
   const focusComposerNonce = useOrchestratorPanelStore((s) => s.focusComposerNonce);
@@ -251,7 +261,7 @@ export function EchoOrchestratorBody({
   }, [foreground, needsDraft, key]);
 
   const draftPrompt = useOrchestratorPanelStore((s) =>
-    s.masterEnvironmentId === activeMasterEnvironmentId && s.draftSpaceId === activeSpaceId
+    s.hostEnvironmentId === activeHostEnvironmentId && s.draftSpaceId === activeSpaceId
       ? s.draftPrompt
       : null,
   );
@@ -585,17 +595,17 @@ export function EchoThreadSurface({
  * Standard `/echo/*` routes now use a clean 2-column layout (Boards show a floating bottom
  * Orchestrator composer and conversations open full-stage at `/echo/orchestrator`), so no
  * permanent docked right-hand rail is rendered here.
- * Keeps `<EchoGlobalShortcuts />`, thread-route corner chrome alignment, and automatic prompt
+ * Keeps `<GlobalShortcuts />`, thread-route corner chrome alignment, and automatic prompt
  * handoff to the worker thread's `Orchestrator` surface or full-stage Orchestrator route.
  */
 export function OrchestratorPanel() {
   const navigate = useNavigate();
   const { pathname: shownPathname, modalOpen } = useShownWorkspacePathname();
-  const { state, activeMasterEnvironmentId } = useEcho();
-  const confirmedMaster = state.hello?.masterEnvironmentId;
+  const { state, activeHostEnvironmentId } = useEcho();
+  const confirmedHost = state.hello?.masterEnvironmentId;
   useLayoutEffect(() => {
-    if (confirmedMaster) useOrchestratorPanelStore.getState().bindMaster(confirmedMaster);
-  }, [confirmedMaster]);
+    if (confirmedHost) useOrchestratorPanelStore.getState().bindHost(confirmedHost);
+  }, [confirmedHost]);
 
   const effective = useEffectiveSpaceId();
 
@@ -612,7 +622,7 @@ export function OrchestratorPanel() {
   const activeSpaceId = effective;
 
   const draftPrompt = useOrchestratorPanelStore((s) =>
-    s.masterEnvironmentId === activeMasterEnvironmentId && s.draftSpaceId === activeSpaceId
+    s.hostEnvironmentId === activeHostEnvironmentId && s.draftSpaceId === activeSpaceId
       ? s.draftPrompt
       : null,
   );
@@ -670,7 +680,7 @@ export function OrchestratorPanel() {
   return (
     <>
       <DraftAssignmentBridge />
-      <EchoGlobalShortcuts />
+      <GlobalShortcuts />
       {showMergedCornerAnchor ? (
         <div
           data-echo-thread-corner-anchor=""

@@ -55,26 +55,26 @@ describe("Independent workspace execution grants", () => {
     const input = setup();
     const workspaceId = "workspace" as EnvironmentId;
     const host = { environmentId: workspaceId, primary: false, running: true, archived: false };
-    const localWorker = {
+    const localMachine = {
       workspaceId,
       primaryId: machine,
       hosts: [host],
       primaryUrl: "http://127.0.0.1:8123/",
     };
     for (const invalid of [
-      { ...localWorker, workspaceId: machine },
-      { ...localWorker, primaryId: null },
-      { ...localWorker, hosts: [{ ...host, running: false }] },
-      { ...localWorker, hosts: [{ ...host, archived: true }] },
-      { ...localWorker, hosts: [{ ...host, primary: true }] },
-      { ...localWorker, primaryUrl: "http://other.example:8123" },
+      { ...localMachine, workspaceId: machine },
+      { ...localMachine, primaryId: null },
+      { ...localMachine, hosts: [{ ...host, running: false }] },
+      { ...localMachine, hosts: [{ ...host, archived: true }] },
+      { ...localMachine, hosts: [{ ...host, primary: true }] },
+      { ...localMachine, primaryUrl: "http://other.example:8123" },
     ]) {
       await expect(
-        grantExecution({ ...input, addresses: [], localWorker: invalid }),
+        grantExecution({ ...input, addresses: [], localMachine: invalid }),
       ).rejects.toMatchObject({ reason: "address" });
     }
     expect(input.issue).not.toHaveBeenCalled();
-    await grantExecution({ ...input, addresses: [], localWorker });
+    await grantExecution({ ...input, addresses: [], localMachine });
     expect(input.mutate).toHaveBeenCalledExactlyOnceWith("echo.fleet.addWorker", {
       expectedEnvironmentId: machine,
       pairingUrl: "http://127.0.0.1:8123/pair#token=one-time",

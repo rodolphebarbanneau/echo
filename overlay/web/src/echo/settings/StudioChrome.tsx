@@ -1,8 +1,7 @@
-import { widgetDisplayTitle, type BuiltinWidgetSlug } from "@echo/contracts";
 import { useLocation, useNavigate } from "@tanstack/react-router";
 import { useEcho } from "../EchoProvider";
-import { BUILTIN_WIDGET_TITLES } from "../boards/BuiltinWidgets";
-import { BREADCRUMB_LINK_CLASS } from "../components/WorkspacePath";
+import { getBuiltinTitle, getWidgetTitle } from "../boards/widgetCatalog";
+import { BREADCRUMB_LINK_CLASS } from "../components/ScopePath";
 import { safeDecodeURIComponent } from "../routes/echoRoutes";
 import {
   AppRouteModalClose,
@@ -21,11 +20,7 @@ function StudioBreadcrumb({ pathname }: { pathname: string }) {
   const rawSlug = pathname.slice(`${WIDGETS_PATH}/`.length).split("/")[0] ?? "";
   const slug = safeDecodeURIComponent(rawSlug);
   const matchedWidget = [...state.widgets.values()].find((w) => w.slug === slug) ?? null;
-  const widgetTitle = matchedWidget
-    ? matchedWidget.kind === "builtin"
-      ? (BUILTIN_WIDGET_TITLES[matchedWidget.slug as BuiltinWidgetSlug] ?? matchedWidget.slug)
-      : widgetDisplayTitle(matchedWidget)
-    : (BUILTIN_WIDGET_TITLES[slug as BuiltinWidgetSlug] ?? slug);
+  const widgetTitle = matchedWidget ? getWidgetTitle(matchedWidget) : getBuiltinTitle(slug);
 
   return (
     <WorkspaceBreadcrumb ariaLabel="Settings breadcrumb">

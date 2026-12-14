@@ -1,6 +1,12 @@
-import { selectActiveSpaces } from "@echo/client-runtime/state/spaces";
-import { managedThreadKey, type EchoClientState } from "@echo/client-runtime/sync";
-import { workerThreadTitle, type Goal, type GoalId, type Space, type SpaceId } from "@echo/contracts";
+import { selectActiveSpaces } from "@echo/client/state/spaces";
+import { managedThreadKey, type EchoClientState } from "@echo/client/sync";
+import {
+  workerThreadTitle,
+  type Goal,
+  type GoalId,
+  type Space,
+  type SpaceId,
+} from "@echo/contracts";
 import {
   indexSpaces,
   internalThreadPredicate,
@@ -12,7 +18,7 @@ import {
   type SidebarThreadShell,
   type ThreadVisualStatus,
 } from "./scope";
-import { projectKey } from "./workspaces";
+import { projectKey } from "./internalProjects";
 
 export interface Progress {
   met: number;

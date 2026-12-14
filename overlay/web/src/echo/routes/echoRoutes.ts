@@ -1,13 +1,17 @@
 import type { ActionId, SpaceId, GoalId } from "@echo/contracts";
 import { redirect } from "@tanstack/react-router";
 import { create } from "zustand";
-import { useEchoMasterStore, workspacePath } from "../stores/echoMasterStore";
+import { useWorkspaceStore, workspacePath } from "../stores/workspaceStore";
 
 /** Only an explicit draft request should start T3's native Project landing flow. */
-export function resolveChatLanding({ location }: { readonly location: { readonly searchStr: string } }) {
+export function resolveChatLanding({
+  location,
+}: {
+  readonly location: { readonly searchStr: string };
+}) {
   if (new URLSearchParams(location.searchStr).get("draft") !== "1") {
-    const { profile, preferredMasterEnvironmentId } = useEchoMasterStore.getState();
-    const saved = profile.entries.find((entry) => entry.id === preferredMasterEnvironmentId);
+    const { profile, preferredHostEnvironmentId } = useWorkspaceStore.getState();
+    const saved = profile.entries.find((entry) => entry.id === preferredHostEnvironmentId);
     const path = workspacePath(saved);
     // Preload follows redirects via buildLocation, which only reads `to`.
     // An href-only redirect can recursively preload the same landing route.

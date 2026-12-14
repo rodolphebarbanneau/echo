@@ -1,8 +1,22 @@
-// oxlint-disable effecttsgo/node-builtin-import -- The fixture hosts a real HTTP and WebSocket endpoint with a native upgrade handshake.
+// oxlint-disable effecttsgo/node-builtin-import -- Native HTTP/WS sessions and an isolated on-disk home for restart scenarios.
 import * as NodeCrypto from "node:crypto";
+import * as NodeFS from "node:fs";
 import * as NodeHttp from "node:http";
 import type * as NodeNet from "node:net";
-import { afterEach } from "vite-plus/test";
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
+import { afterEach, onTestFinished } from "vite-plus/test";
+
+/** Reopen the same test database and ephemeral keychain without re-pairing the workers. */
+export function temporaryLoopbackHome() {
+  const echoHome = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "echo-loopback-"));
+  onTestFinished(() => NodeFS.rmSync(echoHome, { recursive: true, force: true, maxRetries: 5 }));
+  return {
+    echoHome,
+    databasePath: NodePath.join(echoHome, "orchestration.db"),
+    secrets: new Map<string, string>(),
+  };
+}
 
 interface RecordedRequest {
   readonly method: string;
@@ -11,6 +25,13 @@ interface RecordedRequest {
   readonly body: string;
 }
 export const dropReply = Symbol("close after request");
+/** Answer a request with a typed RPC failure, as a stock server encodes one. */
+export class RpcFailure {
+  readonly cause: unknown;
+  constructor(error: unknown) {
+    this.cause = [{ _tag: "Fail", error }];
+  }
+}
 
 const serversToClose: Array<NodeHttp.Server> = [];
 afterEach(async () => {
@@ -114,7 +135,10 @@ export async function startMockT3Server(
             const replyText = JSON.stringify({
               _tag: "Exit",
               requestId: frame.id,
-              exit: { _tag: "Success", value },
+              exit:
+                value instanceof RpcFailure
+                  ? { _tag: "Failure", cause: value.cause }
+                  : { _tag: "Success", value },
             });
             const replyBuf = Buffer.from(replyText, "utf8");
             let header: Buffer;

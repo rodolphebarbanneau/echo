@@ -1,3 +1,4 @@
+import { msg } from "gt-react";
 import {
   resolveThreadWorkingStartedAt,
   type EnvironmentThreadShell,
@@ -11,7 +12,6 @@ import {
   resolveThreadLastVisitedAt,
   scopeThreadRef,
   scopedThreadKey,
-  t3Msg,
   threadEnvironment,
   useAtomValue,
   useGT,
@@ -52,39 +52,39 @@ export function SpaceFieldsWithOrchestrator({
 // Match SidebarThreadRow's local status labels and tones. The icons, elapsed
 // clock and sync indicator come directly from the native thread row.
 const presentation = {
-  preparing: ["working", t3Msg("Setting up"), "text-info-foreground"],
-  working: ["working", t3Msg({ context: "thread status" })`Working`, "text-info-foreground"],
+  preparing: ["working", msg("Setting up"), "text-info-foreground"],
+  working: ["working", msg({ context: "thread status" })`Working`, "text-info-foreground"],
   goal: [
     "working",
-    t3Msg({ context: "thread status: working on a goal" })`Goal`,
+    msg({ context: "thread status: working on a goal" })`Goal`,
     "text-info-foreground",
   ],
-  waiting: ["waiting", t3Msg({ context: "thread status" })`Waiting`, "text-muted-foreground"],
+  waiting: ["waiting", msg({ context: "thread status" })`Waiting`, "text-muted-foreground"],
   approval: [
     "approval",
-    t3Msg({ context: "thread status: needs approval" })`Approval`,
+    msg({ context: "thread status: needs approval" })`Approval`,
     "text-warning-foreground",
   ],
   input: [
     "input",
-    t3Msg({ context: "thread status: needs user input" })`Input`,
+    msg({ context: "thread status: needs user input" })`Input`,
     "text-indigo-600 dark:text-indigo-300",
   ],
   request: [
     "request",
-    t3Msg({ context: "thread status: guest request" })`Request`,
+    msg({ context: "thread status: guest request" })`Request`,
     "text-guest-foreground",
   ],
   limited: [
     "failed",
-    t3Msg({ context: "thread status: usage limited" })`Limited`,
+    msg({ context: "thread status: usage limited" })`Limited`,
     "text-warning-foreground",
   ],
-  failed: ["failed", t3Msg({ context: "thread status" })`Failed`, "text-error-foreground"],
-  done: ["done", t3Msg({ context: "thread status" })`Done`, "text-success-foreground"],
-  connecting: ["connection", t3Msg("Connecting"), "text-muted-foreground"],
-  reconnecting: ["connection", t3Msg("Reconnecting"), "text-muted-foreground"],
-  offline: ["connection", t3Msg("Offline"), "text-muted-foreground"],
+  failed: ["failed", msg({ context: "thread status" })`Failed`, "text-error-foreground"],
+  done: ["done", msg({ context: "thread status" })`Done`, "text-success-foreground"],
+  connecting: ["connection", msg("Connecting"), "text-muted-foreground"],
+  reconnecting: ["connection", msg("Reconnecting"), "text-muted-foreground"],
+  offline: ["connection", msg("Offline"), "text-muted-foreground"],
 } as const;
 
 export function SpaceOrchestratorStatus({

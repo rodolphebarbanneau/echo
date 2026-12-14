@@ -29,7 +29,7 @@ const ECHO_LINT_PATHS: ReadonlyArray<string> = [
   "apps/desktop/src/echo",
   "packages/echo-contracts/src",
   "packages/echo-server/src",
-  "packages/echo-client-runtime/src",
+  "packages/echo-client/src",
   "packages/echo-widget-sdk/src",
 ];
 
@@ -146,7 +146,7 @@ function main(): void {
         readonly number_of_files?: number;
         readonly number_of_rules?: number;
       }
-    | ReadonlyArray<OxlintDiagnostic>;
+    | OxlintDiagnostic[];
 
   const diagnostics = Array.isArray(parsed) ? parsed : (parsed.diagnostics ?? []);
   const fileCount = Array.isArray(parsed) ? undefined : parsed.number_of_files;

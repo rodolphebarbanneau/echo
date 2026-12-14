@@ -8,7 +8,8 @@ export interface OrbitRouteSearch {
 
 function validateOrbitSearch(search: Record<string, unknown>): OrbitRouteSearch {
   return {
-    cluster: typeof search.cluster === "string" && search.cluster.length > 0 ? search.cluster : undefined,
+    cluster:
+      typeof search.cluster === "string" && search.cluster.length > 0 ? search.cluster : undefined,
     face: search.face === "board" ? "board" : search.face === "orbit" ? "orbit" : undefined,
     board: typeof search.board === "string" && search.board.length > 0 ? search.board : undefined,
   };

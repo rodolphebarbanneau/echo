@@ -69,10 +69,12 @@ describe("ActionGate deterministic policy truth table", () => {
     ).toBe("allow");
 
     const facts = { budgetsRemaining: true, managedThread: null };
-    expect(evaluateActionGate({ ...effect, model: "custom" }, makePolicy(), facts).verdict)
-      .toBe("refuse");
-    expect(evaluateActionGate({ ...effect, provider: "account", model: "custom" }, makePolicy(), facts))
-      .toMatchObject({ verdict: "ask", reason: expect.stringContaining("account / custom") });
+    expect(evaluateActionGate({ ...effect, model: "custom" }, makePolicy(), facts).verdict).toBe(
+      "refuse",
+    );
+    expect(
+      evaluateActionGate({ ...effect, provider: "account", model: "custom" }, makePolicy(), facts),
+    ).toMatchObject({ verdict: "ask", reason: expect.stringContaining("account / custom") });
 
     expect(
       evaluateActionGate(effect, makePolicy({ handleSmallThings: false }), {
@@ -100,17 +102,26 @@ describe("ActionGate deterministic policy truth table", () => {
     const worker = makeManagedThread(true);
     const facts = { budgetsRemaining: true, managedThread: worker };
     for (const managedThread of [
-      null, { ...worker, managed: false }, { ...worker, launchedByEcho: false },
-      { ...worker, spaceId: "elsewhere" as SpaceId }, { ...worker, threadId: "elsewhere" as ThreadId },
+      null,
+      { ...worker, managed: false },
+      { ...worker, launchedByEcho: false },
+      { ...worker, spaceId: "elsewhere" as SpaceId },
+      { ...worker, threadId: "elsewhere" as ThreadId },
     ]) {
-      expect(evaluateActionGate(effect, makePolicy(), { ...facts, managedThread }).verdict).toBe("refuse");
+      expect(evaluateActionGate(effect, makePolicy(), { ...facts, managedThread }).verdict).toBe(
+        "refuse",
+      );
     }
-    expect(evaluateActionGate(effect, makePolicy(), { ...facts, budgetsRemaining: false }).verdict).toBe("refuse");
-    expect(evaluateActionGate(effect, makePolicy({ handleSmallThings: false }), facts).verdict).toBe("ask");
+    expect(
+      evaluateActionGate(effect, makePolicy(), { ...facts, budgetsRemaining: false }).verdict,
+    ).toBe("refuse");
+    expect(
+      evaluateActionGate(effect, makePolicy({ handleSmallThings: false }), facts).verdict,
+    ).toBe("ask");
     expect(evaluateActionGate(effect, makePolicy(), facts).verdict).toBe("allow");
   });
 
-  it("send_message: enforces Invariant I8 (unmanaged thread is ALWAYS refused)", () => {
+  it("send_message: refuses unmanaged threads", () => {
     const effect: EffectPayload = {
       kind: "send_message",
       environmentId: ENV_ID,
@@ -277,44 +288,60 @@ describe("ActionGate deterministic policy truth table", () => {
 
     // Missing clean review -> ask
     expect(
-      evaluateActionGate(effect, makePolicy({ landingMode: "merge", landingBranches: ["staging"] }), {
-        budgetsRemaining: true,
-        managedThread: null,
-        reviewClean: false,
-        ciGreen: true,
-        headShaMatches: true,
-      }).verdict,
+      evaluateActionGate(
+        effect,
+        makePolicy({ landingMode: "merge", landingBranches: ["staging"] }),
+        {
+          budgetsRemaining: true,
+          managedThread: null,
+          reviewClean: false,
+          ciGreen: true,
+          headShaMatches: true,
+        },
+      ).verdict,
     ).toBe("ask");
 
     // Missing green CI -> ask
     expect(
-      evaluateActionGate(effect, makePolicy({ landingMode: "merge", landingBranches: ["staging"] }), {
-        budgetsRemaining: true,
-        managedThread: null,
-        reviewClean: true,
-        ciGreen: false,
-        headShaMatches: true,
-      }).verdict,
+      evaluateActionGate(
+        effect,
+        makePolicy({ landingMode: "merge", landingBranches: ["staging"] }),
+        {
+          budgetsRemaining: true,
+          managedThread: null,
+          reviewClean: true,
+          ciGreen: false,
+          headShaMatches: true,
+        },
+      ).verdict,
     ).toBe("ask");
 
     // Missing live head verification must also ask.
     expect(
-      evaluateActionGate(effect, makePolicy({ landingMode: "merge", landingBranches: ["staging"] }), {
-        budgetsRemaining: true,
-        managedThread: null,
-        reviewClean: true,
-        ciGreen: true,
-      }).verdict,
+      evaluateActionGate(
+        effect,
+        makePolicy({ landingMode: "merge", landingBranches: ["staging"] }),
+        {
+          budgetsRemaining: true,
+          managedThread: null,
+          reviewClean: true,
+          ciGreen: true,
+        },
+      ).verdict,
     ).toBe("ask");
 
     expect(
-      evaluateActionGate(effect, makePolicy({ landingMode: "merge", landingBranches: ["staging"] }), {
-        budgetsRemaining: true,
-        managedThread: null,
-        reviewClean: true,
-        ciGreen: true,
-        headShaMatches: true,
-      }).verdict,
+      evaluateActionGate(
+        effect,
+        makePolicy({ landingMode: "merge", landingBranches: ["staging"] }),
+        {
+          budgetsRemaining: true,
+          managedThread: null,
+          reviewClean: true,
+          ciGreen: true,
+          headShaMatches: true,
+        },
+      ).verdict,
     ).toBe("allow");
 
     // Protected branch MUST NEVER auto-merge even when listed in landingBranches with green CI & clean review!

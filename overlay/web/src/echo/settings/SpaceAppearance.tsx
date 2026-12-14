@@ -1,7 +1,7 @@
 import { ECHO_RPC_METHODS as methods } from "@echo/contracts";
 import type { ProjectIconOverride } from "@t3tools/contracts";
 import { CheckIcon, ChevronDownIcon } from "lucide-react";
-import { Suspense, useRef, useState } from "react";
+import { useRef, useState } from "react";
 import { SPACE_COLORS } from "../components/EchoBrand";
 import { SpaceIcon } from "../components/SpaceIcon";
 import {
@@ -159,16 +159,14 @@ export function SpaceIconRow({ space, busy, save }: SpaceControls) {
         }
       />
       {picker && (
-        <Suspense fallback={null}>
-          <ProjectIconPickerDialog
-            pickerTitle={gt`Choose Space icon`}
-            projectName={space.name}
-            open
-            onOpenChange={setPicker}
-            current={space.icon?.kind === "image" ? null : space.icon}
-            onSelect={updateIcon}
-          />
-        </Suspense>
+        <ProjectIconPickerDialog
+          pickerTitle={gt`Choose Space icon`}
+          projectName={space.name}
+          open
+          onOpenChange={setPicker}
+          current={space.icon?.kind === "image" ? null : space.icon}
+          onSelect={updateIcon}
+        />
       )}
     </>
   );

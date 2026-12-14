@@ -234,6 +234,8 @@ describe("sidebar preferences", () => {
         map.delete(key);
       },
     };
+    expect(migrateTabScope({ ...storage, setItem: () => {} })).toBe("A");
+    expect(map.get(old)).toBe("A");
     expect(migrateTabScope(storage)).toBe("A");
     expect(map.has(old)).toBe(false);
     expect(map.get(current)).toBe("A");

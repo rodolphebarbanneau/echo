@@ -8,6 +8,7 @@ import { snapshotHost } from "./EchoHostBackup.ts";
 import {
   createHost,
   echoLocalRoleFilePath,
+  homeState,
   hostPaths,
   hostStatus,
   initializeRegistry,
@@ -43,6 +44,21 @@ function previousMaster(dir: string) {
   NodeFS.writeFileSync(NodePath.join(dir, "environment-id"), local + "\n");
   NodeFS.mkdirSync(NodePath.join(dir, "echo"));
   NodeFS.writeFileSync(NodePath.join(dir, "echo", "echo.sqlite"), "preserve");
+}
+
+function workspaceDatabase(file: string, extra: string) {
+  const db = new NodeSqlite.DatabaseSync(file);
+  try {
+    db.exec(`
+      CREATE TABLE schema_meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+      INSERT INTO schema_meta VALUES ('schema_version','17'),('revision','31');
+      CREATE TABLE environment(environment_id TEXT PRIMARY KEY, role TEXT, status TEXT, last_seen_at TEXT);
+      INSERT INTO environment VALUES ('${local}', 'master', 'connected', NULL);
+      ${extra}
+    `);
+  } finally {
+    db.close();
+  }
 }
 
 afterEach(() => {
@@ -187,10 +203,43 @@ describe("local services", () => {
       ...requireRegistry(dir),
       hosts: [updateHost(first, { kind: "autostart", enabled: true }), second],
     });
+    const stored = NodeFS.readFileSync(NodePath.join(dir, "echo-hosts.json"), "utf8");
     expect(primaryRole(initializeRegistry(dir, true))).toBe("off");
+    expect(NodeFS.readFileSync(NodePath.join(dir, "echo-hosts.json"), "utf8")).toBe(stored);
     expect(hostStatus(dir).hosts.map((host) => host.running)).toEqual([true, false]);
+    const login = requireRegistry(dir);
+    saveRegistry(dir, {
+      ...login,
+      hosts: login.hosts.map((host) => updateHost(host, { kind: "rename", name: host.name + "!" })),
+    });
+    expect(primaryRole(readRegistry(dir))).toBe("off");
+    expect(hostStatus(dir).hosts.map((host) => host.running)).toEqual([true, false]);
+    expect(primaryRole(initializeRegistry(dir))).toBe("worker");
+    expect(hostStatus(dir).hosts.map((host) => host.running)).toEqual([true, true]);
+    initializeRegistry(dir, true);
+    const selected = requireRegistry(dir);
+    saveRegistry(dir, {
+      ...selected,
+      hosts: selected.hosts.map((host) => updateHost(host, { kind: "start" })),
+    });
+    expect(hostStatus(dir).hosts.map((host) => host.running)).toEqual([true, true]);
+    saveRegistry(dir, {
+      ...requireRegistry(dir),
+      hosts: [first, updateHost(second, { kind: "stop", confirmed: true })],
+    });
+    expect(initializeRegistry(dir)?.hosts[1]?.running).toBe(false);
+  });
+
+  it("does not reactivate a deferred original host after an explicit switch to worker", () => {
+    const dir = profile();
+    previousMaster(dir);
+    expect(primaryRole(initializeRegistry(dir, true))).toBe("off");
+    expect(primaryLaunchEnvironment(dir)).toEqual({ ECHO_ENABLED: "0" });
+    expect(primaryRole(initializeRegistry(dir))).toBe("master");
+    initializeRegistry(dir, true);
     setWorker(dir, true);
     expect(primaryRole(initializeRegistry(dir))).toBe("worker");
+    expect(requireRegistry(dir).hosts[0]?.running).toBe(false);
   });
 
   it("keeps a legacy Worker and a stopped original Master independent", () => {
@@ -227,6 +276,150 @@ describe("local services", () => {
     expect(initializeRegistry(dir)).toBeNull();
     expect(repairRegistry(dir).hosts[0]?.environmentId).toBe(local);
     NodeFS.writeFileSync(NodePath.join(dir, "environment-id"), other);
+    expect(readRegistry(dir)).toBeNull();
+    expect(() => repairRegistry(dir)).toThrow(/identity/u);
+  });
+
+  it("stops only the workspace whose folder is gone, keeps every entry and never seeds a new identity", () => {
+    const dir = profile();
+    previousMaster(dir);
+    initializeRegistry(dir);
+    const one = createHost(dir, { kind: "create", id: other, name: "One" });
+    const gone = createHost(dir, { kind: "create", name: "Gone" });
+    const kept = createHost(dir, { kind: "create", name: "Archived" });
+    const archived = updateHost(updateHost(kept, { kind: "stop", confirmed: true }), {
+      kind: "delete",
+      confirmed: true,
+      name: "Archived",
+    });
+    saveRegistry(dir, {
+      ...requireRegistry(dir),
+      hosts: requireRegistry(dir).hosts.map((host) =>
+        host.id === gone.id
+          ? updateHost(host, { kind: "autostart", enabled: true })
+          : host.id === kept.id
+            ? archived
+            : host,
+      ),
+    });
+    const stored = NodeFS.readFileSync(NodePath.join(dir, "echo-hosts.json"), "utf8");
+    for (const host of [gone, kept]) {
+      NodeFS.rmSync(hostPaths(dir, host).home, { recursive: true });
+    }
+
+    // A read never writes: the stored document and the missing folders stay untouched.
+    const live = readRegistry(dir);
+    expect(live?.hosts.map((host) => [host.environmentId, host.running, host.autoStart])).toEqual([
+      [local, true, false],
+      [other, true, false],
+      [gone.id, false, false],
+      [kept.id, false, false],
+    ]);
+    expect(primaryRole(live)).toBe("master");
+    expect(NodeFS.readFileSync(NodePath.join(dir, "echo-hosts.json"), "utf8")).toBe(stored);
+    expect(hostStatus(dir)).toMatchObject({ status: "ready" });
+    expect(hostStatus(dir).hosts.map((host) => host.unavailable ?? false)).toEqual([
+      false,
+      false,
+      true,
+      true,
+    ]);
+
+    const logins: string[] = [];
+    const started = initializeRegistry(dir, false, () => logins.push("off"));
+    expect(started).toEqual(live);
+    expect(initializeRegistry(dir, false, () => logins.push("off"))).toEqual(live);
+    expect(logins).toEqual(["off"]);
+    const events = NodeFS.readFileSync(NodePath.join(dir, "echo-infrastructure.ndjson"), "utf8");
+    expect(events.match(/"unavailable"/gu)).toHaveLength(1);
+    expect(events).toContain(gone.id);
+
+    const current = requireRegistry(dir);
+    const missing = current.hosts.find((host) => host.id === gone.id)!;
+    expect(() =>
+      saveRegistry(dir, {
+        ...current,
+        hosts: current.hosts.map((host) =>
+          host === missing ? updateHost(host, { kind: "start" }) : host,
+        ),
+      }),
+    ).toThrow(/missing/u);
+    expect(() => createHost(dir, { kind: "create", id: gone.id, name: "Gone" })).toThrow(
+      /missing/u,
+    );
+    expect(NodeFS.existsSync(hostPaths(dir, gone).home)).toBe(false);
+    saveRegistry(dir, {
+      ...current,
+      hosts: current.hosts.map((host) =>
+        host === missing
+          ? updateHost(host, { kind: "delete", confirmed: true, name: "Gone" })
+          : host,
+      ),
+    });
+    expect(readRegistry(dir)?.hosts.find((host) => host.id === one.id)?.running).toBe(true);
+
+    // A restored folder is trusted again only through its own identity and an explicit start.
+    NodeFS.mkdirSync(hostPaths(dir, kept).stateDir, { recursive: true });
+    NodeFS.writeFileSync(hostPaths(dir, kept).identity, kept.id + "\n");
+    expect(hostStatus(dir).hosts.find((host) => host.id === kept.id)).toEqual(archived);
+  });
+
+  it("repairs a damaged registry around a missing workspace and stays repeatable", () => {
+    const dir = profile();
+    initializeRegistry(dir);
+    const one = createHost(dir, { kind: "create", id: local, name: "One" });
+    const gone = createHost(dir, { kind: "create", id: other, name: "Gone" });
+    NodeFS.rmSync(hostPaths(dir, gone).home, { recursive: true });
+    const file = NodePath.join(dir, "echo-hosts.json");
+    const damaged = () => NodeFS.readdirSync(dir).filter((name) => name.includes(".damaged-"));
+    NodeFS.writeFileSync(file, "{broken");
+    expect(hostStatus(dir).status).toBe("recovery");
+    const repaired = repairRegistry(dir);
+    expect(repaired.hosts.map((host) => [host.environmentId, host.running])).toEqual([
+      [local, false],
+      [other, false],
+    ]);
+    expect(readRegistry(dir)).toEqual(repaired);
+    NodeFS.writeFileSync(file, "{broken");
+    expect(repairRegistry(dir)).toEqual(repaired);
+    expect(damaged()).toHaveLength(1);
+    expect(NodeFS.existsSync(hostPaths(dir, gone).home)).toBe(false);
+    expect(homeState(dir, one)).toBe("empty");
+  });
+
+  it("isolates secondary identity mismatches without touching that folder and fails closed on primary identity loss", async () => {
+    const dir = profile();
+    previousMaster(dir);
+    initializeRegistry(dir);
+    const host = createHost(dir, { kind: "create", id: other, name: "One" });
+    const paths = hostPaths(dir, host);
+    NodeFS.writeFileSync(NodePath.join(paths.home, "initialized"), host.id);
+    expect(homeState(dir, host)).toBe("missing");
+    expect(readRegistry(dir)?.hosts.map((item) => item.running)).toEqual([true, false]);
+
+    NodeFS.writeFileSync(paths.identity, local + "\n");
+    NodeFS.mkdirSync(paths.echoHome);
+    NodeFS.writeFileSync(paths.database, "foreign files");
+    const before = NodeFS.readdirSync(paths.home, { recursive: true });
+    expect(primaryRole(initializeRegistry(dir))).toBe("master");
+    expect(hostStatus(dir).hosts[1]).toMatchObject({ running: false, unavailable: true });
+    const current = requireRegistry(dir);
+    const stopped = current.hosts[1]!;
+    expect(() => saveRegistry(dir, { ...current, hosts: [current.hosts[0]!, host] })).toThrow(
+      /different environment/u,
+    );
+    expect(() => createHost(dir, { kind: "create", id: other, name: "One" })).toThrow(
+      /different environment/u,
+    );
+    await expect(snapshotHost(dir, stopped, false)).rejects.toThrow(/different environment/u);
+    await expect(snapshotHost(dir, stopped, true)).rejects.toThrow(/different environment/u);
+    expect(NodeFS.readdirSync(paths.home, { recursive: true })).toEqual(before);
+    expect(NodeFS.readFileSync(paths.database, "utf8")).toBe("foreign files");
+
+    NodeFS.writeFileSync(paths.identity, other + "\n");
+    expect(hostStatus(dir).hosts[1]).toEqual(stopped);
+    expect(primaryRole(readRegistry(dir))).toBe("master");
+    NodeFS.unlinkSync(NodePath.join(dir, "environment-id"));
     expect(readRegistry(dir)).toBeNull();
     expect(() => repairRegistry(dir)).toThrow(/identity/u);
   });
@@ -296,11 +489,10 @@ describe("local services", () => {
     const host = createHost(dir, { kind: "create", id: local, name: "One" });
     const paths = hostPaths(dir, host);
     NodeFS.mkdirSync(paths.echoHome);
-    const original = new NodeSqlite.DatabaseSync(paths.database);
-    original.exec(
-      "CREATE TABLE schema_meta(v INTEGER); CREATE TABLE device(id TEXT); CREATE TABLE board(name TEXT); INSERT INTO board VALUES ('Original')",
+    workspaceDatabase(
+      paths.database,
+      "CREATE TABLE device(id TEXT); CREATE TABLE board(name TEXT); INSERT INTO board VALUES ('Original');",
     );
-    original.close();
     const stopped = updateHost(host, { kind: "stop", confirmed: true });
     saveRegistry(dir, { ...requireRegistry(dir), hosts: [stopped] });
     const owner = new NodeSqlite.DatabaseSync(paths.database + ".writer");
@@ -320,5 +512,140 @@ describe("local services", () => {
     restored.exec("INSERT INTO device VALUES ('later')");
     restored.close();
     await expect(snapshotHost(dir, saved, true)).rejects.toThrow(/protected/u);
+  });
+
+  it.each([
+    "space_project",
+    "space_policy",
+    "action",
+    "action_delivery",
+    "worker_command_receipt",
+    "widget_approval",
+    "device_grant",
+    "effect_row",
+    "worker_job",
+    "active_review",
+    "pending_wake",
+    "echo_meta",
+  ])("protects current %s rows against offline rollback", async (table) => {
+    const dir = profile();
+    initializeRegistry(dir);
+    const host = createHost(dir, { kind: "create", id: local, name: "One" });
+    const paths = hostPaths(dir, host);
+    NodeFS.mkdirSync(paths.echoHome);
+    workspaceDatabase(paths.database, "CREATE TABLE " + table + "(id TEXT)");
+    const saved = await snapshotHost(
+      dir,
+      updateHost(host, { kind: "stop", confirmed: true }),
+      false,
+    );
+    const changed = new NodeSqlite.DatabaseSync(paths.database);
+    changed.exec("INSERT INTO " + table + " VALUES ('later')");
+    changed.close();
+    await expect(snapshotHost(dir, saved, true)).rejects.toThrow(/protected/u);
+  });
+
+  it("restores presentation changes while retaining processed events and mutation receipts", async () => {
+    const dir = profile();
+    initializeRegistry(dir);
+    const host = createHost(dir, { kind: "create", id: local, name: "One" });
+    const paths = hostPaths(dir, host);
+    NodeFS.mkdirSync(paths.echoHome);
+    workspaceDatabase(
+      paths.database,
+      `
+      CREATE TABLE board(name TEXT);
+      INSERT INTO board VALUES ('Original');
+      CREATE TABLE activity(id TEXT PRIMARY KEY);
+      CREATE TABLE fleet_event(id TEXT PRIMARY KEY, dedupe_key TEXT UNIQUE, processed_at TEXT);
+      CREATE TABLE client_mutation(mutation_id TEXT PRIMARY KEY, response_json TEXT);
+    `,
+    );
+    const saved = await snapshotHost(
+      dir,
+      updateHost(host, { kind: "stop", confirmed: true }),
+      false,
+    );
+    const changed = new NodeSqlite.DatabaseSync(paths.database);
+    changed.exec(`
+      UPDATE board SET name='Changed';
+      UPDATE environment SET status='retrying',last_seen_at='today';
+      UPDATE schema_meta SET value='43' WHERE key='revision';
+      INSERT INTO activity VALUES ('board.rename');
+      INSERT INTO fleet_event VALUES ('one','observed','today');
+      INSERT INTO client_mutation VALUES ('edit','{}');
+    `);
+    changed.close();
+    await snapshotHost(dir, saved, true);
+    const restored = new NodeSqlite.DatabaseSync(paths.database);
+    try {
+      expect(restored.prepare("SELECT name FROM board").get()?.name).toBe("Original");
+      expect(
+        restored.prepare("SELECT value FROM schema_meta WHERE key='revision'").get()?.value,
+      ).toBe("44");
+      expect(restored.prepare("SELECT dedupe_key FROM fleet_event").get()?.dedupe_key).toBe(
+        "observed",
+      );
+      expect(restored.prepare("SELECT mutation_id FROM client_mutation").get()?.mutation_id).toBe(
+        "edit",
+      );
+      restored.exec("INSERT INTO fleet_event VALUES ('two','queued',NULL)");
+    } finally {
+      restored.close();
+    }
+    await expect(snapshotHost(dir, saved, true)).rejects.toThrow(/protected/u);
+    expect(
+      NodeFS.readdirSync(paths.backups).filter((entry) => entry.startsWith("before-restore-")),
+    ).toHaveLength(1);
+    expect(NodeFS.readdirSync(paths.backups).some((entry) => entry.startsWith(".restore-"))).toBe(
+      false,
+    );
+  });
+
+  it("refuses a corrupt or differently owned restore and can archive the untouched original", async () => {
+    const dir = profile();
+    initializeRegistry(dir);
+    const host = createHost(dir, { kind: "create", id: local, name: "One" });
+    const paths = hostPaths(dir, host);
+    NodeFS.mkdirSync(paths.echoHome);
+    workspaceDatabase(paths.database, "");
+    const saved = await snapshotHost(
+      dir,
+      updateHost(host, { kind: "stop", confirmed: true }),
+      false,
+    );
+    const changed = new NodeSqlite.DatabaseSync(paths.database);
+    changed.prepare("UPDATE environment SET environment_id=?").run(other);
+    changed.close();
+    await expect(snapshotHost(dir, saved, true)).rejects.toThrow(/verify/u);
+    NodeFS.writeFileSync(paths.database, "damaged database bytes");
+    const backups = NodeFS.readdirSync(paths.backups);
+    await expect(snapshotHost(dir, saved, true)).rejects.toThrow(/Keep the original folder/u);
+    await expect(snapshotHost(dir, saved, false)).rejects.toThrow(/archive/u);
+    const archived = updateHost(saved, { kind: "delete", confirmed: true, name: saved.name });
+    saveRegistry(dir, { ...requireRegistry(dir), hosts: [archived] });
+    expect(requireRegistry(dir).hosts[0]).toMatchObject({
+      archived: true,
+      backupAt: saved.backupAt,
+    });
+    expect(NodeFS.readFileSync(paths.database, "utf8")).toBe("damaged database bytes");
+    expect(NodeFS.readdirSync(paths.backups)).toEqual(backups);
+  });
+
+  it("refuses a snapshot of a missing workspace without creating files in its place", async () => {
+    const dir = profile();
+    initializeRegistry(dir);
+    const host = updateHost(createHost(dir, { kind: "create", id: local, name: "One" }), {
+      kind: "stop",
+      confirmed: true,
+    });
+    const paths = hostPaths(dir, host);
+    await expect(snapshotHost(dir, host, false)).rejects.toThrow(/no data/u);
+    expect(NodeFS.readdirSync(paths.stateDir)).toEqual(["environment-id"]);
+    NodeFS.unlinkSync(paths.identity);
+    await expect(snapshotHost(dir, host, false)).rejects.toThrow(/missing/u);
+    await expect(snapshotHost(dir, host, true)).rejects.toThrow(/missing/u);
+    expect(NodeFS.readdirSync(paths.stateDir)).toEqual([]);
+    expect(NodeFS.existsSync(paths.backups)).toBe(false);
   });
 });

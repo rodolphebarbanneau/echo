@@ -1,0 +1,79 @@
+{
+  "inputs": {
+    "scripts/build-desktop-artifact.ts": "cc556e77b68502452286e8ae580c60419675381a",
+    "pnpm-lock.yaml": "300b6986f0c773a740d3328a02fac58e4a0dc12b",
+    "apps/desktop/package.json": "1d86ba198b5b1b2ee07a0ac254261fae0323b1c8",
+    "apps/server/package.json": "5712894f2d0e8289adeda5ab34490ab0ada25605",
+    "apps/web/package.json": "440573773c8efed887f349b878942c8a7324a897"
+  },
+  "replacements": {
+    "apps/desktop/resources/dmg/dmg-background-latest.svg": "2c300aa5242377e7335be369db698f5879d054cc",
+    "apps/desktop/resources/dmg/dmg-background-nightly.svg": "6ae74b3b51ef951d4fbe13ececc4de899a8309a0",
+    "apps/desktop/resources/installer.nsh": "5cd65ec710ad5bd8937f2202d3d53336cfbcd569",
+    "apps/desktop/src/app/DesktopEnvironment.ts": "d012b5afe6f345f95bcd352f007e30dd00cf76d7",
+    "apps/desktop/src/app/DesktopStartupRecovery.ts": "cfd2be6ecd56698af63651b6816771e6b3fe93d3",
+    "apps/desktop/src/app/DesktopUserData.test.ts": "4190c3d8661b0fcdeda963c7e0363c08eae8e019",
+    "apps/desktop/src/app/DesktopUserData.ts": "0124aa72e0ad5e6bd05ea4a5b8bdfda861d9fffb",
+    "apps/desktop/src/window/DesktopApplicationMenu.ts": "272211a026ef7e134f9d6aba36f09e918aaf8ec7",
+    "apps/web/public/apple-touch-icon.png": "3eed25ea6b7850fc2594ac509e91c29f1710f708",
+    "apps/web/public/favicon-16x16.png": "a3431b8c6dfef80cb22f502cc52e4680045dbe7b",
+    "apps/web/public/favicon-32x32.png": "862f7629971facba7a28ca61dc2a491e30495973",
+    "apps/web/public/favicon.ico": "750da22602eecab3f8cc8ffae34d6b4a0396084a",
+    "apps/web/public/icon-192x192.png": "3e2637386b1d1722152bd57bf34a83e118368064",
+    "apps/web/public/icon-512x512.png": "1fac754a327fdc3424f7617e488ec87db7915e73",
+    "apps/web/public/manifest.webmanifest": "26d1c2e0d38a0557683973879497501223f522cd",
+    "apps/web/src/components/T3AppIcon.tsx": "7e3ebef5692b1ae244838e6b89bcfa7c22c6b5b2",
+    "apps/web/src/components/T3Wordmark.tsx": "d0882a5dd61e3c4dd8d0f0a63cc8044a949504e6",
+    "apps/web/src/routes/_chat.settings.about.tsx": "8571603621e41f1cac4c7f42a7c0029ac6b6222a",
+    "apps/web/src/routes/_chat.tsx": "c65ed390288f818bb15f970e553ea6828189e5c0",
+    "apps/web/src/routes/connect-agent.tsx": "dde798c324635a4962deadea29fc4d50280d2e85",
+    "apps/web/src/routes/connect.tsx": "30750a977ea416fff9e144215875571a15a6d0b1",
+    "apps/web/src/routes/welcome.tsx": "92206896f8a2f2f66c64ace8fa8fa77367142955",
+    "assets/dev/blueprint-macos-1024.png": "68a567058be102b3cff38474e99db330b0830b40",
+    "assets/dev/blueprint-universal-1024.png": "a53c8d19aa83afbe7b7e468aaebe9a56642dcc76",
+    "assets/dev/blueprint-web-apple-touch-180.png": "3eed25ea6b7850fc2594ac509e91c29f1710f708",
+    "assets/dev/blueprint-web-favicon-16x16.png": "a3431b8c6dfef80cb22f502cc52e4680045dbe7b",
+    "assets/dev/blueprint-web-favicon-32x32.png": "862f7629971facba7a28ca61dc2a491e30495973",
+    "assets/dev/blueprint-web-favicon.ico": "750da22602eecab3f8cc8ffae34d6b4a0396084a",
+    "assets/dev/blueprint-web-icon-192x192.png": "3e2637386b1d1722152bd57bf34a83e118368064",
+    "assets/dev/blueprint-web-icon-512x512.png": "1fac754a327fdc3424f7617e488ec87db7915e73",
+    "assets/dev/blueprint-windows.ico": "750da22602eecab3f8cc8ffae34d6b4a0396084a",
+    "assets/nightly/nightly-macos-1024.png": "1beacd9f34ade1d1f026d345e3ae4b4c702a5c7a",
+    "assets/nightly/nightly-universal-1024.png": "42ce5589e9cacd365348b27ae3d05be390ef0348",
+    "assets/nightly/nightly-web-apple-touch-180.png": "f09a169458ab49d043f88db07e4e05642bfb5012",
+    "assets/nightly/nightly-web-favicon-16x16.png": "20208f5f3695182461e5558fd1e0f945c68a4be4",
+    "assets/nightly/nightly-web-favicon-32x32.png": "b9008d518bce08f739532538eec1247de08cbb94",
+    "assets/nightly/nightly-web-favicon.ico": "b6a0b43b93d2ea1f6df95145bdfe92d6c912b24f",
+    "assets/nightly/nightly-web-icon-192x192.png": "95e9256dc8abbb0e494715e0a7f664bf3c417212",
+    "assets/nightly/nightly-web-icon-512x512.png": "6ce057fba4a678d72d0f84937db86861ff9177e1",
+    "assets/nightly/nightly-windows.ico": "b6a0b43b93d2ea1f6df95145bdfe92d6c912b24f",
+    "assets/prod/black-macos-1024.png": "6a0fe10d3daccc6501b26844b627ba1d51e0d194",
+    "assets/prod/black-universal-1024.png": "bfc80410aadc53a4fd7fb3de76d4e8a5b6d66509",
+    "assets/prod/t3-black-web-apple-touch-180.png": "327a8ac55fafa3d27860e4f902ea72a705bb8326",
+    "assets/prod/t3-black-web-favicon-16x16.png": "6ba6d92c03791dac4c82856ead1406cae767beef",
+    "assets/prod/t3-black-web-favicon-32x32.png": "fb354d60ace9711f113e29172b899a9787d0ff9f",
+    "assets/prod/t3-black-web-favicon.ico": "5fac0d8b24ea6b08fa3db0ddf20b112c06c49048",
+    "assets/prod/t3-black-web-icon-192x192.png": "aa7944053b5d8e66d0a3bb87c0870c3679d2049f",
+    "assets/prod/t3-black-web-icon-512x512.png": "597cfcc592370c815fe59f727ece923a54636f31",
+    "assets/prod/t3-black-windows.ico": "5fac0d8b24ea6b08fa3db0ddf20b112c06c49048"
+  },
+  "overlaps": {
+    "apps/web/src/appInit.tsx": [
+      "01-app-root.patch",
+      "06-web-branding.patch"
+    ],
+    "apps/web/src/components/Sidebar.browser.test.tsx": [
+      "02-sidebar-layout.patch",
+      "09-new-thread.patch"
+    ],
+    "apps/web/src/components/ChatView.tsx": [
+      "04-thread-strip.patch",
+      "11-composer-actions.patch",
+      "16-execution-roles.patch"
+    ],
+    "apps/web/src/rightPanelStore.ts": [
+      "04-thread-strip.patch",
+      "15-worker-navigation.patch"
+    ]
+  }
+}

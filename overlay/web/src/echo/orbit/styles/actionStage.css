@@ -1,0 +1,320 @@
+/* ==========================================================================
+   Action Stage (.ob-stage-wrap, .ob-stage, .ob-spine, .ob-choice)
+   ========================================================================== */
+
+.ob-stage-wrap {
+  --stage-spine: calc(var(--u) * 33);
+  --stage-padding: calc(var(--u) * 8);
+  --stage-inset: calc(var(--u) * 6);
+  --stage-choices: calc(var(--u) * 37);
+  --stage-gap: calc(var(--u) * 4.6);
+  --stage-gutter: calc(var(--u) * 2.2);
+  position: absolute;
+  inset: 0;
+  z-index: 6;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+.ob-stage-wrap:not(:has(> .ob-spine)) {
+  --stage-spine: 0px;
+  --stage-inset: min(4vw, calc(var(--u) * 6));
+  --stage-padding: var(--stage-inset);
+}
+
+.ob-corner-svg {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+}
+
+.ob-stage {
+  position: relative;
+  min-height: 0;
+  flex: 1;
+  margin-top: var(--workspace-topbar-height, 52px);
+  margin-left: var(--stage-spine);
+  background: linear-gradient(to right, transparent, var(--ob-bg) calc(var(--u) * 5));
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) var(--stage-choices);
+  gap: var(--stage-gap);
+  animation: obStageIn 0.42s var(--ob-ease) both;
+}
+
+.ob-stage-wrap:not([data-stacked]) .ob-stage {
+  padding-inline: var(--stage-padding) var(--stage-inset);
+}
+
+@keyframes obStageIn {
+  from {
+    opacity: 0;
+    transform: translateY(calc(var(--u) * 1.1));
+  }
+}
+
+.ob-stage-hd {
+  position: static;
+  transform: none;
+  left: auto;
+  top: auto;
+  width: auto;
+  max-width: none;
+  align-items: flex-start;
+  text-align: left;
+  pointer-events: auto;
+}
+
+.ob-stage-hd h1 {
+  font-size: calc(var(--u) * 4.1);
+  line-height: 1.12;
+  letter-spacing: -0.026em;
+  margin-top: calc(var(--u) * 1.6);
+  max-width: 26ch;
+}
+
+.ob-stage-left {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  height: 100%;
+  overflow-y: auto;
+  scrollbar-width: thin;
+  padding: calc(var(--u) * 9) var(--stage-gutter) calc(var(--u) * 15) 0;
+}
+
+.ob-stage-right {
+  display: flex;
+  flex-direction: column;
+  gap: calc(var(--u) * 1.4);
+  min-width: 0;
+  min-height: 0;
+  overflow-y: auto;
+  scrollbar-width: none;
+  padding: calc(var(--u) * 9) 5px calc(var(--u) * 15) 5px;
+  margin: 0 -5px;
+}
+
+.ob-stage-right > * {
+  flex-shrink: 0;
+}
+
+.ob-stage-wrap:not([data-stacked]) :is(.ob-stage-left, .ob-stage-right) {
+  padding-top: max(1rem, calc(var(--u) * 9 - var(--workspace-topbar-height, 52px)));
+}
+
+.ob-stage-right::-webkit-scrollbar {
+  display: none;
+}
+
+/* Reserve space only on the active scroll owners. On stacked layouts the
+   parent scrolls both columns together. */
+.ob-stage-wrap[data-answering]:not([data-stacked]) .ob-stage-left,
+.ob-stage-wrap[data-answering]:not([data-stacked]) .ob-stage-right,
+.ob-stage-wrap[data-answering][data-stacked] .ob-stage {
+  padding-bottom: calc(var(--echo-composer-inset, 0px) + 1rem);
+  scroll-padding-bottom: calc(var(--echo-composer-inset, 0px) + 1rem);
+}
+
+.ob-action-footer {
+  position: absolute;
+  inset: auto 0 0;
+  z-index: 8;
+  pointer-events: none;
+  padding-block: 0.5rem var(--echo-composer-bottom);
+}
+
+/* Keep the utility buttons reachable beside either composer on compact desktops. */
+@media (width > 900px) {
+  :where(.ob-root:not(.turn):not(.small)) :is(.ob-voice-wrap, .ob-action-footer) {
+    padding-inline: 172px;
+  }
+}
+
+@container orbit-chat (width > 900px) {
+  /* When the card is inline, T3's measured lane already reserves space for it. */
+  :where(.ob-root:not(.turn):not(.small)) .ob-chat-canvas:not(:has([data-thread-details-panel="inline"])) :is(.chat-composer-lane, .messages-timeline-scroll) {
+    padding-inline: 172px;
+  }
+}
+
+/* Align replies with the evidence column on wide screens. On smaller screens the
+   controls use the full width so dictation, keyboard hints and Send stay reachable. */
+.ob-stage-wrap:has(> .ob-spine) .ob-action-footer {
+  padding-left: calc(var(--stage-spine) + var(--stage-padding));
+  padding-right: calc(var(--stage-inset) + var(--stage-choices) + var(--stage-gap) + var(--stage-gutter));
+}
+
+.ob-spine {
+  position: absolute;
+  left: calc(var(--u) * 2.4);
+  top: calc(var(--u) * 9.5);
+  width: calc(var(--u) * 28);
+  max-height: calc(100% - var(--workspace-topbar-height, 52px) - var(--u) * 14);
+  overflow-y: auto;
+  scrollbar-width: none;
+  z-index: 7;
+  display: flex;
+  flex-direction: column;
+  gap: calc(var(--u) * 1.4);
+}
+
+.ob-spine::-webkit-scrollbar {
+  display: none;
+}
+
+.ob-spine ul {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+}
+
+.ob-spine li {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: calc(var(--u) * 0.2);
+  padding: calc(var(--u) * 0.7) 0 calc(var(--u) * 0.7) calc(var(--u) * 2.1);
+  color: var(--ob-mfg);
+  font-size: calc(var(--u) * 1.42);
+  line-height: 1.3;
+}
+
+.ob-spine li i {
+  position: absolute;
+  left: 0;
+  top: calc(var(--u) * 0.3);
+  bottom: calc(var(--u) * 0.3);
+  width: calc(var(--u) * 0.48);
+  border-radius: calc(var(--u) * 0.24);
+  background: var(--ob-fg);
+  opacity: 0.14;
+}
+
+.ob-spine li.s-ok i {
+  opacity: 0.42;
+}
+.ob-spine li.s-run i {
+  opacity: 1;
+}
+.ob-spine li.s-you i {
+  background: var(--ob-amber);
+  opacity: 1;
+}
+.ob-spine li.s-bad i {
+  background: var(--ob-red);
+  opacity: 1;
+}
+.ob-spine li.now i {
+  left: calc(var(--u) * -0.2);
+  width: calc(var(--u) * 0.88);
+  border-radius: calc(var(--u) * 0.44);
+  opacity: 1;
+}
+
+.ob-choice {
+  display: flex;
+  align-items: flex-start;
+  gap: calc(var(--u) * 1.4);
+  width: 100%;
+  text-align: left;
+  padding: calc(var(--u) * 1.6) calc(var(--u) * 1.8);
+  border-radius: calc(var(--u) * 1.6);
+  border: 1px solid var(--ob-border);
+  background: var(--ob-tile);
+  transition: background 0.15s ease, border-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.ob-choice:hover {
+  background: var(--ob-tile-hover);
+  border-color: var(--ob-input);
+}
+
+.ob-choice.on,
+.ob-choice.is-selected {
+  background: var(--ob-tile-hover);
+  border-color: color-mix(in srgb, var(--ob-primary) 78%, transparent);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--ob-primary) 24%, transparent);
+}
+
+.ob-choice.is-rec {
+  border-color: color-mix(in srgb, var(--ob-green) 42%, var(--ob-border));
+}
+
+.ob-choice.is-rec.on,
+.ob-choice.is-rec.is-selected {
+  border-color: color-mix(in srgb, var(--ob-primary) 78%, transparent);
+}
+
+/* Clean Orbit Button Primitives (real hover & active states without inline background overrides) */
+.ob-btn,
+.ob-btn-ghost,
+.ob-btn-primary {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 6px 12px;
+  border-radius: 8px;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.3;
+  cursor: pointer;
+  transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease, transform 0.1s ease, opacity 0.14s ease;
+}
+
+.ob-btn {
+  border: 1px solid var(--ob-border);
+  background: var(--ob-tile);
+  color: var(--ob-fg);
+}
+
+.ob-btn:hover:not(:disabled) {
+  background: var(--ob-tile-hover);
+  border-color: var(--ob-input);
+}
+
+.ob-btn:active:not(:disabled),
+.ob-btn-ghost:active:not(:disabled),
+.ob-btn-primary:active:not(:disabled) {
+  transform: scale(0.97);
+}
+
+.ob-btn:disabled,
+.ob-btn-ghost:disabled,
+.ob-btn-primary:disabled {
+  opacity: 0.45;
+  pointer-events: none;
+  cursor: default;
+}
+
+.ob-btn-ghost {
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--ob-mfg);
+}
+
+.ob-btn-ghost:hover:not(:disabled) {
+  background: var(--ob-hover);
+  border-color: transparent;
+  color: var(--ob-fg);
+}
+
+.ob-btn-primary {
+  border: 1px solid transparent;
+  background: var(--ob-primary);
+  color: var(--primary-foreground, #ffffff);
+}
+
+.ob-btn-primary:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--ob-primary) 88%, var(--ob-fg));
+  border-color: transparent;
+}

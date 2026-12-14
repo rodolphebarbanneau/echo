@@ -4,7 +4,7 @@ diff --git a/apps/web/src/rightPanelStore.ts b/apps/web/src/rightPanelStore.ts
 @@ -8,6 +8,7 @@
  import { create } from "zustand";
  import { createJSONStorage, persist } from "zustand/middleware";
- 
+
 +import { routeWorkerChild } from "./echo/orchestrator/workerNavigation";
  import { useClosedViewStore } from "./closedViewStore";
  import { m } from "./i18n/messages";

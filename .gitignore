@@ -11,5 +11,11 @@ dist/
 coverage/
 test-results/
 playwright-report/
-mockup/dist/
-mockup/checks/shots/
+site/.next/
+site/.source/
+site/out/
+site/public/brand/
+site/next-env.d.ts
+site/*.tsbuildinfo
+site/public/responsive/
+site/public/social.png

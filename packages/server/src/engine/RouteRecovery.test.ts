@@ -170,12 +170,12 @@ describe("Root coordination recovery", () => {
     dispatcher.markWakeSettled(null);
     inbox.recover();
     inbox.recover();
-    expect(store.listActions({ status: "open" })).toHaveLength(1);
+    expect(store.actions.listActions({ status: "open" })).toHaveLength(1);
     expect(() => inbox.acknowledge(id, "Acknowledged.")).toThrow();
     const saved = inbox.acknowledge(id, "The release stays on hold until approved.");
     expect(inbox.acknowledge(id, "The release stays on hold until approved.")).toEqual(saved);
     expect(() => inbox.acknowledge(id, "Ship now instead.")).toThrow(/disposition/);
-    expect(store.listActions({ status: "open" })).toHaveLength(0);
+    expect(store.actions.listActions({ status: "open" })).toHaveLength(0);
   });
 
   it("retains a matching completion arriving before the local dispatch returns", async () => {

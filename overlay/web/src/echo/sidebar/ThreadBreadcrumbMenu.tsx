@@ -32,9 +32,7 @@ export function useThreadBreadcrumbScope(
 ) {
   const echo = useOptionalEcho();
   const draft = useDraftIntents((s) =>
-    isServerThread
-      ? undefined
-      : intentFor(s.drafts, echo?.activeMasterEnvironmentId ?? null, thread),
+    isServerThread ? undefined : intentFor(s.drafts, echo?.activeHostEnvironmentId ?? null, thread),
   );
   if (!echo || (!isServerThread && (!draft || draft.projectId !== project?.id))) return null;
   return threadBreadcrumbScope(echo.state, thread, project, draft?.spaceId);
@@ -61,7 +59,7 @@ export function ThreadBreadcrumbMenu({
 }: ThreadBreadcrumbMenuProps) {
   const gt = useGT();
   const navigate = useNavigate();
-  const { state, activeMasterEnvironmentId: master } = useEcho();
+  const { state, activeHostEnvironmentId: master } = useEcho();
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState("");
   const timeFormat = useClientSettings((s) => s.timestampFormat);

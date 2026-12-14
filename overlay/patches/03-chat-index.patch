@@ -13,3 +13,26 @@ diff --git a/apps/web/src/routes/_chat.index.tsx b/apps/web/src/routes/_chat.ind
 +  beforeLoad: resolveChatLanding,
    component: ChatIndexRouteView,
  });
+diff --git a/apps/web/src/routes/pair.tsx b/apps/web/src/routes/pair.tsx
+--- a/apps/web/src/routes/pair.tsx
++++ b/apps/web/src/routes/pair.tsx
+@@ -20,7 +20,7 @@ export const Route = createFileRoute("/pair")({
+       authGateState.status === "hosted-static" ||
+       authGateState.status === "guest"
+     ) {
+-      throw redirect({ to: "/", replace: true });
++      throw redirect({ to: "/echo", replace: true });
+     }
+     return {
+       authGateState,
+@@ -46,8 +46,8 @@ function PairRouteView() {
+     <PairingRouteSurface
+       auth={authGateState.auth}
+       onAuthenticated={() => {
+-        // Recreate the connection so WebSocket and cached scopes use the new pairing cookie.
+-        router.history.replace("/");
++        // Recreate the connection on /echo so WebSocket, Echo SSE, and scopes use the new pairing cookie.
++        router.history.replace("/echo");
+         router.history.flush();
+         window.location.reload();
+       }}

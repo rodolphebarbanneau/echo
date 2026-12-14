@@ -88,9 +88,7 @@ describe("WidgetBlockRenderer.logic", () => {
         type: "audio",
         title: "Radio",
         streamUrl: "javascript:void(0)",
-        stations: [
-          { label: "Fallback", streamUrl: "https://streams.example.com/live.mp3" },
-        ],
+        stations: [{ label: "Fallback", streamUrl: "https://streams.example.com/live.mp3" }],
       };
 
       const resolved = resolveAudioStations(node);
@@ -260,18 +258,15 @@ describe("WidgetBlockRenderer.logic", () => {
 
   describe("stable render key helpers", () => {
     it("derives content-based keys and disambiguates duplicates without array indices", () => {
-      const keyed = assignStableKeys(
-        ["alpha", "beta", "alpha", "alpha"],
-        (value) => value,
-      );
+      const keyed = assignStableKeys(["alpha", "beta", "alpha", "alpha"], (value) => value);
       expect(keyed.map((entry) => entry.key)).toEqual(["alpha", "beta", "alpha#2", "alpha#3"]);
       expect(keyed.map((entry) => entry.item)).toEqual(["alpha", "beta", "alpha", "alpha"]);
     });
 
     it("produces distinct signatures for heterogeneous widget nodes", () => {
-      expect(
-        widgetNodeKeySignature({ type: "stat", label: "Latency", value: "42ms" }),
-      ).toBe("stat:Latency");
+      expect(widgetNodeKeySignature({ type: "stat", label: "Latency", value: "42ms" })).toBe(
+        "stat:Latency",
+      );
       expect(
         widgetNodeKeySignature({
           type: "table",

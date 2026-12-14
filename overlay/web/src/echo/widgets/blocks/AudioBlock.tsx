@@ -64,8 +64,7 @@ export function AudioBlock({ node }: { readonly node: WidgetAudioNode }) {
       ? selectedStationUrl
       : defaultStreamUrl;
 
-  const activeStation =
-    stations.find((s) => s.streamUrl === effectiveStreamUrl) ?? null;
+  const activeStation = stations.find((s) => s.streamUrl === effectiveStreamUrl) ?? null;
 
   // Cleanly stop and disconnect stream on unmount so nothing keeps buffering in the background
   useEffect(() => {
@@ -187,16 +186,15 @@ export function AudioBlock({ node }: { readonly node: WidgetAudioNode }) {
     }
   };
 
-  const statusText =
-    !effectiveStreamUrl
-      ? "Invalid stream URL"
-      : playbackState === "playing"
-        ? "Playing live"
-        : playbackState === "buffering"
-          ? "Buffering…"
-          : playbackState === "error"
-            ? "Stream error: try another station"
-            : (node.subtitle ?? "Paused");
+  const statusText = !effectiveStreamUrl
+    ? "Invalid stream URL"
+    : playbackState === "playing"
+      ? "Playing live"
+      : playbackState === "buffering"
+        ? "Buffering…"
+        : playbackState === "error"
+          ? "Stream error: try another station"
+          : (node.subtitle ?? "Paused");
 
   const isPlaying = playbackState === "playing";
   const isBuffering = playbackState === "buffering";
@@ -275,10 +273,7 @@ export function AudioBlock({ node }: { readonly node: WidgetAudioNode }) {
         </div>
 
         {/* 4-bar equalizer indicator */}
-        <span
-          aria-hidden="true"
-          className="inline-flex h-4 shrink-0 items-end gap-[2px] px-0.5"
-        >
+        <span aria-hidden="true" className="inline-flex h-4 shrink-0 items-end gap-[2px] px-0.5">
           {EQ_BARS.map((bar, idx) => {
             const scale = isPlaying
               ? reducedMotion
@@ -314,11 +309,7 @@ export function AudioBlock({ node }: { readonly node: WidgetAudioNode }) {
                 }
               }}
             >
-              <SelectTrigger
-                size="compact"
-                className="min-w-[120px] flex-1"
-                aria-label="Station"
-              >
+              <SelectTrigger size="compact" className="min-w-[120px] flex-1" aria-label="Station">
                 <SelectValue>{activeStation?.label ?? node.title}</SelectValue>
               </SelectTrigger>
               <SelectPopup>

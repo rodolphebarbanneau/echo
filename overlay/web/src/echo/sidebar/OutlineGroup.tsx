@@ -1,11 +1,21 @@
-import { ChevronDownIcon, EllipsisIcon } from "lucide-react";
+import {
+  ArrowDownIcon,
+  ArrowUpIcon,
+  ChevronDownIcon,
+  EllipsisIcon,
+  ListTreeIcon,
+  PencilIcon,
+  Undo2Icon,
+  UngroupIcon,
+  type LucideIcon,
+} from "lucide-react";
 import { createElement, Fragment, useState } from "react";
 import {
   Button,
   buildGroupMenuItems,
   cn,
   contextMenuSourceOf,
-  lucideIconByName,
+  LucideLookup,
   Menu,
   MenuItem,
   MenuItemLabel,
@@ -37,6 +47,22 @@ export function outlineGroupItems(
   return items;
 }
 
+// These commands have fixed icons. Opening the menu needn't fetch the picker catalogue.
+const commandIcons = new Map<string, LucideIcon>([
+  ["arrow-down", ArrowDownIcon],
+  ["arrow-up", ArrowUpIcon],
+  ["list-tree", ListTreeIcon],
+  ["pencil", PencilIcon],
+  ["undo-2", Undo2Icon],
+  ["ungroup", UngroupIcon],
+]);
+
+function CommandIcon({ name }: { readonly name: string }) {
+  const glyph = commandIcons.get(name);
+  if (glyph) return createElement(glyph);
+  return <LucideLookup name={name}>{(icon) => (icon ? createElement(icon) : null)}</LucideLookup>;
+}
+
 export function GroupCommands({ commands }: Pick<Props, "commands">) {
   const { items, run } = commands();
   function renderCommand({
@@ -47,10 +73,9 @@ export function GroupCommands({ commands }: Pick<Props, "commands">) {
     separatorBefore,
     children,
   }: RowCommands["items"][number]) {
-    const glyph = icon && lucideIconByName(icon);
     const content = (
       <>
-        {glyph && createElement(glyph)}
+        {icon && <CommandIcon name={icon} />}
         <MenuItemLabel dir={textDirection(label)}>{label}</MenuItemLabel>
       </>
     );
@@ -80,17 +105,31 @@ interface Props {
   searching: boolean;
   commands: () => RowCommands;
   toggle: () => void;
+  onMenuOpenChange?: ((open: boolean) => void) | undefined;
 }
 
-export function OutlineGroup({ row, section, active, searching, commands, toggle }: Props) {
+export function OutlineGroup({
+  row,
+  section,
+  active,
+  searching,
+  commands,
+  toggle,
+  onMenuOpenChange,
+}: Props) {
   const gt = useGT();
   const [menuOpen, setMenuOpen] = useState(false);
   const [point, setPoint] = useState<{ x: number; y: number } | null>(null);
+  const setOpen = (open: boolean) => {
+    setMenuOpen(open);
+    onMenuOpenChange?.(open);
+  };
   const { group, key, parent, count } = row;
   if (!group) return null;
   const collapsed = group.collapsed && !searching;
   return (
     <div
+      data-echo-row-surface=""
       className="group/thread-group relative flex h-9 min-w-0 shrink-0 items-center pt-1"
       onContextMenu={(event) => {
         if (searching || !event.currentTarget.contains(event.target as Node)) return;
@@ -101,7 +140,7 @@ export function OutlineGroup({ row, section, active, searching, commands, toggle
             ? { x: bounds.left, y: bounds.bottom }
             : { x: event.clientX, y: event.clientY },
         );
-        setMenuOpen(true);
+        setOpen(true);
       }}
     >
       <button
@@ -141,7 +180,7 @@ export function OutlineGroup({ row, section, active, searching, commands, toggle
           open={menuOpen}
           onOpenChange={(open) => {
             if (open) setPoint(null);
-            setMenuOpen(open);
+            setOpen(open);
           }}
         >
           <span

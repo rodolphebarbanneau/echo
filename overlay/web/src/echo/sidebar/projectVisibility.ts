@@ -1,4 +1,4 @@
-import { threadAssignmentKey, type EchoClientState } from "@echo/client-runtime/sync";
+import { threadAssignmentKey, type EchoClientState } from "@echo/client/sync";
 import type { SpaceId } from "@echo/contracts";
 import type { SidebarProjectSnapshot } from "../t3";
 import { initialDraftOwner, type DraftIntent } from "./draftAssignment";
@@ -8,7 +8,7 @@ import {
   type SidebarT3Project,
   type SidebarThreadShell,
 } from "./scope";
-import { projectKey } from "./workspaces";
+import { projectKey } from "./internalProjects";
 
 type Ref = { readonly environmentId: string; readonly projectId: string };
 

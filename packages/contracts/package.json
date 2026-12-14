@@ -21,9 +21,9 @@
       "types": "./src/goal.ts",
       "import": "./src/goal.ts"
     },
-    "./project": {
-      "types": "./src/project.ts",
-      "import": "./src/project.ts"
+    "./space": {
+      "types": "./src/space.ts",
+      "import": "./src/space.ts"
     },
     "./policy": {
       "types": "./src/policy.ts",
@@ -67,7 +67,6 @@
     "effect": "catalog:"
   },
   "devDependencies": {
-    "@effect/vitest": "catalog:",
     "vite-plus": "catalog:"
   }
 }

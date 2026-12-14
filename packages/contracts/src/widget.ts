@@ -32,14 +32,7 @@ export const WIDGET_LIMITS = {
   maxImportBytes: 1024 * 1024,
 } as const;
 
-export const WidgetTone = Schema.Literals([
-  "neutral",
-  "ok",
-  "run",
-  "warn",
-  "bad",
-  "muted",
-]);
+export const WidgetTone = Schema.Literals(["neutral", "ok", "run", "warn", "bad", "muted"]);
 export type WidgetTone = typeof WidgetTone.Type;
 
 export const SafeHttpUrl = Schema.String.check(
@@ -291,9 +284,7 @@ export const WidgetManifest = Schema.Struct({
   icon: Schema.Union([Schema.String, ProjectIconOverride]),
   sizes: Schema.Array(WidgetSize),
   defaultSize: WidgetSize,
-  refreshSeconds: Schema.Int.check(
-    Schema.isGreaterThanOrEqualTo(WIDGET_LIMITS.minRefreshSeconds),
-  ),
+  refreshSeconds: Schema.Int.check(Schema.isGreaterThanOrEqualTo(WIDGET_LIMITS.minRefreshSeconds)),
   capabilities: WidgetCapabilities,
 });
 export type WidgetManifest = typeof WidgetManifest.Type;

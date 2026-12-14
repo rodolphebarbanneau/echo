@@ -1,249 +1,8 @@
-diff --git a/apps/web/src/components/settings/settingsSearch.ts b/apps/web/src/components/settings/settingsSearch.ts
---- a/apps/web/src/components/settings/settingsSearch.ts
-+++ b/apps/web/src/components/settings/settingsSearch.ts
-@@ -1,2 +1,3 @@
-+import { orchestrationSettings } from "../../echo/settings/search";
- import { HOSTED_APP_CHANNEL } from "~/branding";
- import { isElectron } from "~/env";
-@@ -19,4 +20,6 @@
-
- export type SettingsPath =
-+  | "/settings/spaces"
-+  | "/settings/widgets"
-   | "/settings/projects"
-   | "/settings/general"
-@@ -104,4 +107,6 @@
-   "/settings/diagnostics": msg("Diagnostics"),
-   "/settings/projects": msg("Projects"),
-+  "/settings/spaces": msg("Spaces"),
-+  "/settings/widgets": msg("Widgets"),
-   "/settings/general": msg("General"),
-   "/settings/appearance": msg("Appearance"),
-@@ -154,4 +159,5 @@
-       "/settings/voice",
-       "/settings/snap-shot",
-+      "/settings/widgets",
-     ],
-   },
-@@ -169,5 +175,5 @@
-   {
-     heading: msg("Code"),
--    paths: ["/settings/projects", "/settings/source-control", "/settings/worktrees"],
-+    paths: ["/settings/spaces", "/settings/projects", "/settings/source-control", "/settings/worktrees"],
-   },
-   {
-@@ -273,4 +279,5 @@
-
- const SETTINGS_SEARCH_ITEMS = [
-+  ...orchestrationSettings,
-   {
-     id: "storage-worktree-keep-when",
-@@ -431,5 +438,5 @@
-   {
-     id: "sidebar-row-layout",
--    title: msg("Sidebar thread rows"),
-+    title: msg("Thread rows"),
-     to: "/settings/appearance",
-     searchTerms: [
-@@ -615,4 +622,5 @@
-   {
-     id: "guest-links",
-+    cloudOnly: true,
-     title: msg("Guest links"),
-     to: "/settings/labs",
-@@ -1696,4 +1704,6 @@
-   "/settings/diagnostics": "environment",
-   "/settings/projects": "project",
-+  "/settings/spaces": null,
-+  "/settings/widgets": null,
-   "/settings/general": null,
-   "/settings/voice": null,
-diff --git a/apps/web/src/components/settings/SettingsScopeSentence.tsx b/apps/web/src/components/settings/SettingsScopeSentence.tsx
---- a/apps/web/src/components/settings/SettingsScopeSentence.tsx
-+++ b/apps/web/src/components/settings/SettingsScopeSentence.tsx
-@@ -67,4 +67,6 @@
-   "/settings/diffs",
-   "/settings/snap-shot",
-+  "/settings/widgets",
-+  "/settings/spaces",
-   "/settings/connections",
-   // Access picks its environment on the page itself.
-@@ -219,5 +221,7 @@
- }
-
-+export { ScopeMenu };
-+
- function ScopeMenu({
-   ariaLabel,
-   icon,
-diff --git a/apps/web/src/components/settings/SettingsSidebarNav.tsx b/apps/web/src/components/settings/SettingsSidebarNav.tsx
---- a/apps/web/src/components/settings/SettingsSidebarNav.tsx
-+++ b/apps/web/src/components/settings/SettingsSidebarNav.tsx
-@@ -1,5 +1,3 @@
- import {
--  lazy,
--  Suspense,
-   useEffect,
-   useRef,
-@@ -11,4 +9,6 @@
- import {
-   ArchiveIcon,
-+  BoxesIcon,
-+  LayoutGridIcon,
-   FlaskConicalIcon,
-   BotIcon,
-@@ -37,4 +37,5 @@
- } from "lucide-react";
- import { resolveEventKeys } from "@t3tools/shared/keybindings";
-+import { useSidebarScopeStore } from "../../echo/stores/sidebarScopeStore";
- import { useLocation, useNavigate } from "@tanstack/react-router";
- import { T, useGT, useMessages } from "gt-react";
-@@ -47,5 +48,4 @@
- import {
-   SidebarContent,
--  SidebarFooter,
-   SidebarGroup,
-   SidebarMenu,
-@@ -85,15 +85,4 @@
- ]);
-
--const T3ConnectSidebarSignIn = lazy(() =>
--  import("../clerk/T3ConnectSidebarSignIn").then((module) => ({
--    default: module.T3ConnectSidebarSignIn,
--  })),
--);
--const T3ConnectSidebarAvatar = lazy(() =>
--  import("../clerk/T3ConnectSidebarSignIn").then((module) => ({
--    default: module.T3ConnectSidebarAvatar,
--  })),
--);
--
- const SETTINGS_SECTION_ICONS: Readonly<
-   Record<SettingsPath, ComponentType<{ className?: string }>>
-@@ -108,4 +97,6 @@
-   "/settings/keybindings": KeyboardIcon,
-   "/settings/snap-shot": SnapShotIcon,
-+  "/settings/spaces": BoxesIcon,
-+  "/settings/widgets": LayoutGridIcon,
-   "/settings/providers": BotIcon,
-   "/settings/tools": PlugIcon,
-@@ -147,5 +138,5 @@
-   const preloadSection = useSettingsSectionPrefetch();
-   const currentHash = useLocation({ select: (location) => location.hash });
--  const activePath = SETTINGS_DETAIL_PAGE_PARENTS[pathname] ?? pathname;
-+  const activePath = pathname.startsWith("/settings/widgets/") ? "/settings/widgets" : SETTINGS_DETAIL_PAGE_PARENTS[pathname] ?? pathname;
-   const searchInputRef = useRef<HTMLInputElement>(null);
-   const compactSearchButtonRef = useRef<HTMLButtonElement>(null);
-@@ -241,6 +232,10 @@
-       return;
-     }
-+    const scope = useSidebarScopeStore.getState().activeSpaceId;
-     void navigate({
-       to: item.to,
-+      ...(item.to === "/settings/spaces" && targetId.startsWith("space-")
-+        ? { search: (previous) => ({ spaceId: previous.spaceId ?? scope ?? undefined }) }
-+        : {}),
-       hash: targetId,
-       replace: true,
-@@ -509,12 +504,4 @@
-         </SidebarGroup>
-       </SidebarContent>
--      <SidebarFooter className="max-md:hidden">
--        <Suspense fallback={null}>
--          <T3ConnectSidebarSignIn />
--        </Suspense>
--        <Suspense fallback={null}>
--          <T3ConnectSidebarAvatar />
--        </Suspense>
--      </SidebarFooter>
-     </nav>
-   );
-diff --git a/apps/web/src/routes/_chat.settings.tsx b/apps/web/src/routes/_chat.settings.tsx
---- a/apps/web/src/routes/_chat.settings.tsx
-+++ b/apps/web/src/routes/_chat.settings.tsx
-@@ -118,4 +118,5 @@
-     SETTINGS_DEVICE_ONLY_PATHS.has(pathname) ||
-     pathname === "/settings/projects" ||
-+    pathname.startsWith("/settings/widgets/") ||
-     pathname === "/settings/scheduled-tasks"
-   ) {
-@@ -161,5 +162,5 @@
-         <SettingsSidebarNav pathname={navPathname} />
-         <div {...contentArea} className="flex min-h-0 min-w-0 flex-1 flex-col">
--          <header className="flex h-12 shrink-0 items-center gap-3 border-b ps-5 pe-2">
-+          {!/^[/]settings[/]widgets[/][^/]/.test(pathname) && <header className="flex h-12 shrink-0 items-center gap-3 border-b ps-5 pe-2">
-             <SettingsBreadcrumb pathname={pathname} />
-             <div className="ms-auto flex shrink-0 items-center gap-1">
-@@ -171,5 +172,5 @@
-               <AppRouteModalClose />
-             </div>
--          </header>
-+          </header>}
-           <div key={`${contentScopeKey}:${restoreSignal}`} className="min-h-0 flex flex-1 flex-col">
-             <SettingsScopeBoundary pathname={pathname}>
-diff --git a/apps/web/src/components/settings/ProjectIconPickerDialog.tsx b/apps/web/src/components/settings/ProjectIconPickerDialog.tsx
---- a/apps/web/src/components/settings/ProjectIconPickerDialog.tsx
-+++ b/apps/web/src/components/settings/ProjectIconPickerDialog.tsx
-@@ -45,4 +45,5 @@
-   current,
-   projectName,
-+  pickerTitle,
-   open,
-   onOpenChange,
-@@ -52,4 +53,5 @@
-   readonly projectName: string;
-   readonly open: boolean;
-+  readonly pickerTitle?: string;
-   readonly onOpenChange: (open: boolean) => void;
-   readonly onSelect: (icon: ProjectIconOverride) => void;
-@@ -60,4 +62,5 @@
-         {/* The popup mounts per open, so the draft below starts from `current` each time. */}
-         <ProjectIconPickerBody
-+          pickerTitle={pickerTitle}
-           current={current}
-           projectName={projectName}
-@@ -71,4 +74,5 @@
-
- function ProjectIconPickerBody({
-+  pickerTitle,
-   current,
-   projectName,
-@@ -78,4 +82,5 @@
-   readonly current: ProjectIconOverride | null;
-   readonly projectName: string;
-+  readonly pickerTitle: string | undefined;
-   readonly onClose: () => void;
-   readonly onSelect: (icon: ProjectIconOverride) => void;
-@@ -135,5 +140,5 @@
-       <DialogHeader>
-         <DialogTitle>
--          <T>Choose project icon</T>
-+          {pickerTitle ?? <T>Choose project icon</T>}
-         </DialogTitle>
-         <DialogDescription>
-diff --git a/apps/web/src/components/settings/LabsSettingsPanel.tsx b/apps/web/src/components/settings/LabsSettingsPanel.tsx
---- a/apps/web/src/components/settings/LabsSettingsPanel.tsx
-+++ b/apps/web/src/components/settings/LabsSettingsPanel.tsx
-@@ -47,5 +47,5 @@
-         {threadPopoutsSupported ? <ThreadPopoutWindowsRow /> : null}
-         {/* Clerk is only mounted when this build has T3 Connect. */}
--        {hasCloudPublicConfig() ? <GuestLinksRowWithSignIn /> : <GuestLinksRow />}
-+        {hasCloudPublicConfig() && <GuestLinksRowWithSignIn />}
-         <WorkflowsRow />
-         <WorkflowSkippedRunsRow />
-diff --git a/apps/web/src/components/settings/settingsLayout.tsx b/apps/web/src/components/settings/settingsLayout.tsx
---- a/apps/web/src/components/settings/settingsLayout.tsx
-+++ b/apps/web/src/components/settings/settingsLayout.tsx
-@@ -737,4 +737,5 @@
-   const clearTargetHash = () => {
-     void navigate({
-+      search: true,
-       hash: "",
-       replace: true,
 diff --git a/apps/web/src/components/chat/ThreadDetailsBlocks.tsx b/apps/web/src/components/chat/ThreadDetailsBlocks.tsx
+index 77dc75ee..3d5d60f4 100644
 --- a/apps/web/src/components/chat/ThreadDetailsBlocks.tsx
 +++ b/apps/web/src/components/chat/ThreadDetailsBlocks.tsx
-@@ -26,7 +26,7 @@
+@@ -26,7 +26,7 @@ import {
    type ThreadDetailsBlockId,
  } from "./threadDetailsItems";
 
@@ -252,10 +11,11 @@ diff --git a/apps/web/src/components/chat/ThreadDetailsBlocks.tsx b/apps/web/src
 
  // A new items array re-renders every grip through the sortable context, and the card renders
  // often, so each list of ids is reused while it stays the same.
-@@ -46,6 +46,25 @@
+@@ -45,6 +45,25 @@ export function ThreadDetailsBlocks(props: {
+   readonly order: ReadonlyArray<ThreadDetailsBlockId>;
    readonly blocks: Readonly<Record<ThreadDetailsBlockId, ReactNode>>;
    readonly density: "full" | "compact" | "essential";
- }) {
++}) {
 +  return (
 +    <OrderedDetailsBlocks
 +      {...props}
@@ -274,11 +34,10 @@ diff --git a/apps/web/src/components/chat/ThreadDetailsBlocks.tsx b/apps/web/src
 +  readonly blocks: Readonly<Record<string, ReactNode>>;
 +  readonly density: "full" | "compact" | "essential";
 +  readonly onMove: (id: string, target: string) => void;
-+}) {
+ }) {
    const gt = useGT();
    const m = useMessages();
-   const portalContainer = usePortalContainer();
-@@ -58,7 +77,7 @@
+@@ -58,7 +77,7 @@ export function ThreadDetailsBlocks(props: {
    const [dragged, setDragged] = useState<Block | null>(null);
    const shown = props.order
      .filter((id) => props.blocks[id] !== null)
@@ -287,7 +46,7 @@ diff --git a/apps/web/src/components/chat/ThreadDetailsBlocks.tsx b/apps/web/src
    // Neighbors of one group share a section, as the card laid them out before blocks could move.
    const runs: Block[][] = [];
    for (const block of shown) {
-@@ -83,20 +102,14 @@
+@@ -83,20 +102,14 @@ export function ThreadDetailsBlocks(props: {
      setHiddenWhileDragging(new Set());
      setDragged(null);
      if (event.over === null || event.active.id === event.over.id) return;
@@ -310,7 +69,7 @@ diff --git a/apps/web/src/components/chat/ThreadDetailsBlocks.tsx b/apps/web/src
      return block ? m(block.label) : String(id);
    };
 
-@@ -128,7 +141,7 @@
+@@ -128,7 +141,7 @@ export function ThreadDetailsBlocks(props: {
        modifiers={[restrictToVerticalAxis, restrictToFirstScrollableAncestor]}
        onDragStart={(event) => {
          syncHiddenBlocks();
@@ -319,3 +78,429 @@ diff --git a/apps/web/src/components/chat/ThreadDetailsBlocks.tsx b/apps/web/src
        }}
        onDragMove={syncHiddenBlocks}
        onDragEnd={handleDragEnd}
+diff --git a/apps/web/src/components/desktop/DesktopWebLinkCoordinator.tsx b/apps/web/src/components/desktop/DesktopWebLinkCoordinator.tsx
+index 71bba630..e51b61f2 100644
+--- a/apps/web/src/components/desktop/DesktopWebLinkCoordinator.tsx
++++ b/apps/web/src/components/desktop/DesktopWebLinkCoordinator.tsx
+@@ -144,6 +144,11 @@ export function DesktopWebLinkCoordinator() {
+       return;
+     }
+     pairedUrlsRef.current.add(pairingUrl);
++    const { handlePairedMachine } = await import("../../echo/workspaces/activate");
++    if (await handlePairedMachine(result.value)) {
++      void router.navigate({ to: "/welcome", hash: "connect" });
++      return;
++    }
+     toastManager.add({
+       type: "success",
+       title: gt`Backend added`,
+diff --git a/apps/web/src/components/onboarding/WelcomePage.tsx b/apps/web/src/components/onboarding/WelcomePage.tsx
+index 14b0c304..6e4ce1a0 100644
+--- a/apps/web/src/components/onboarding/WelcomePage.tsx
++++ b/apps/web/src/components/onboarding/WelcomePage.tsx
+@@ -501,7 +501,7 @@ function terminalCommandFor(provider: ServerProvider, serverConfig: ServerConfig
+ }
+
+ // Shared by the page (to enable Start) and the agents section, so both agree on what is ready.
+-function useWelcomeAgents(environmentId: EnvironmentId) {
++export function useWelcomeAgents(environmentId: EnvironmentId) {
+   const providers = useAtomValue(serverEnvironment.providersValueAtom(environmentId));
+   const serverConfig = useAtomValue(serverEnvironment.configValueAtom(environmentId));
+   const managedPolicy = serverConfig?.managedPolicy;
+@@ -519,7 +519,7 @@ const isImportSource = Schema.is(AgentSessionSource);
+ const ACP_REGISTRY_DRIVER_KIND = ProviderDriverKind.make("acpRegistry");
+
+ /** The headline, with Set up all, and the agents: one first-class agent open at a time. */
+-function AgentsSection({
++export function AgentsSection({
+   environmentId,
+   label,
+   isPrimary,
+diff --git a/apps/web/src/components/settings/LabsSettingsPanel.tsx b/apps/web/src/components/settings/LabsSettingsPanel.tsx
+index c2db4b4e..f8062d3d 100644
+--- a/apps/web/src/components/settings/LabsSettingsPanel.tsx
++++ b/apps/web/src/components/settings/LabsSettingsPanel.tsx
+@@ -46,7 +46,7 @@ export function LabsSettingsPanel() {
+         <ThreadGroupsRow />
+         {threadPopoutsSupported ? <ThreadPopoutWindowsRow /> : null}
+         {/* Clerk is only mounted when this build has T3 Connect. */}
+-        {hasCloudPublicConfig() ? <GuestLinksRowWithSignIn /> : <GuestLinksRow />}
++        {hasCloudPublicConfig() && <GuestLinksRowWithSignIn />}
+         <WorkflowsRow />
+         <WorkflowSkippedRunsRow />
+         <BackgroundCompactionRow />
+diff --git a/apps/web/src/components/settings/ProjectIconPickerDialog.tsx b/apps/web/src/components/settings/ProjectIconPickerDialog.tsx
+index f84a2e4b..b4dcf9f5 100644
+--- a/apps/web/src/components/settings/ProjectIconPickerDialog.tsx
++++ b/apps/web/src/components/settings/ProjectIconPickerDialog.tsx
+@@ -44,6 +44,7 @@ function iconLabel(name: string): string {
+ export function ProjectIconPickerDialog({
+   current,
+   projectName,
++  pickerTitle,
+   open,
+   onOpenChange,
+   onSelect,
+@@ -51,6 +52,7 @@ export function ProjectIconPickerDialog({
+   readonly current: ProjectIconOverride | null;
+   readonly projectName: string;
+   readonly open: boolean;
++  readonly pickerTitle?: string;
+   readonly onOpenChange: (open: boolean) => void;
+   readonly onSelect: (icon: ProjectIconOverride) => void;
+ }) {
+@@ -59,6 +61,7 @@ export function ProjectIconPickerDialog({
+       <DialogPopup className="w-full sm:w-[32rem]">
+         {/* The popup mounts per open, so the draft below starts from `current` each time. */}
+         <ProjectIconPickerBody
++          pickerTitle={pickerTitle}
+           current={current}
+           projectName={projectName}
+           onClose={() => onOpenChange(false)}
+@@ -70,6 +73,7 @@ export function ProjectIconPickerDialog({
+ }
+
+ function ProjectIconPickerBody({
++  pickerTitle,
+   current,
+   projectName,
+   onClose,
+@@ -77,6 +81,7 @@ function ProjectIconPickerBody({
+ }: {
+   readonly current: ProjectIconOverride | null;
+   readonly projectName: string;
++  readonly pickerTitle: string | undefined;
+   readonly onClose: () => void;
+   readonly onSelect: (icon: ProjectIconOverride) => void;
+ }) {
+@@ -134,7 +139,7 @@ function ProjectIconPickerBody({
+     <>
+       <DialogHeader>
+         <DialogTitle>
+-          <T>Choose project icon</T>
++          {pickerTitle ?? <T>Choose project icon</T>}
+         </DialogTitle>
+         <DialogDescription>
+           <T>Choose an icon, emoji, or monogram.</T>
+diff --git a/apps/web/src/components/settings/SettingsScopeSentence.tsx b/apps/web/src/components/settings/SettingsScopeSentence.tsx
+index fa258c20..06578554 100644
+--- a/apps/web/src/components/settings/SettingsScopeSentence.tsx
++++ b/apps/web/src/components/settings/SettingsScopeSentence.tsx
+@@ -66,6 +66,9 @@ export const SETTINGS_DEVICE_ONLY_PATHS: ReadonlySet<string> = new Set([
+   "/settings/chat",
+   "/settings/diffs",
+   "/settings/snap-shot",
++  "/settings/widgets",
++  "/settings/spaces",
++  "/settings/workspaces",
+   "/settings/connections",
+   // Access picks its environment on the page itself.
+   "/settings/access",
+@@ -218,6 +221,8 @@ function ScopeOptionLabel({
+   );
+ }
+
++export { ScopeMenu };
++
+ function ScopeMenu({
+   ariaLabel,
+   icon,
+diff --git a/apps/web/src/components/settings/SettingsSidebarNav.tsx b/apps/web/src/components/settings/SettingsSidebarNav.tsx
+index 40cdaab7..119d5f01 100644
+--- a/apps/web/src/components/settings/SettingsSidebarNav.tsx
++++ b/apps/web/src/components/settings/SettingsSidebarNav.tsx
+@@ -1,6 +1,4 @@
+ import {
+-  lazy,
+-  Suspense,
+   useEffect,
+   useRef,
+   useState,
+@@ -10,6 +8,9 @@ import {
+ import { flushSync } from "react-dom";
+ import {
+   ArchiveIcon,
++  BoxesIcon,
++  LayersIcon,
++  LayoutGridIcon,
+   FlaskConicalIcon,
+   BotIcon,
+   PlugIcon,
+@@ -36,6 +37,7 @@ import {
+   XIcon,
+ } from "lucide-react";
+ import { resolveEventKeys } from "@t3tools/shared/keybindings";
++import { useSidebarScopeStore } from "../../echo/stores/sidebarScopeStore";
+ import { useLocation, useNavigate } from "@tanstack/react-router";
+ import { T, useGT, useMessages } from "gt-react";
+
+@@ -46,7 +48,6 @@ import { Kbd } from "../ui/kbd";
+ import { PickerRowContent } from "../ui/picker-row-content";
+ import {
+   SidebarContent,
+-  SidebarFooter,
+   SidebarGroup,
+   SidebarMenu,
+   SidebarMenuButton,
+@@ -84,17 +85,6 @@ const SnapShotIcon = createLucideIcon("snap-shot", [
+   ["circle", { cx: "12", cy: "12", r: "1.5", key: "lens" }],
+ ]);
+
+-const T3ConnectSidebarSignIn = lazy(() =>
+-  import("../clerk/T3ConnectSidebarSignIn").then((module) => ({
+-    default: module.T3ConnectSidebarSignIn,
+-  })),
+-);
+-const T3ConnectSidebarAvatar = lazy(() =>
+-  import("../clerk/T3ConnectSidebarSignIn").then((module) => ({
+-    default: module.T3ConnectSidebarAvatar,
+-  })),
+-);
+-
+ const SETTINGS_SECTION_ICONS: Readonly<
+   Record<SettingsPath, ComponentType<{ className?: string }>>
+ > = {
+@@ -107,6 +97,9 @@ const SETTINGS_SECTION_ICONS: Readonly<
+   "/settings/projects": PanelsTopLeftIcon,
+   "/settings/keybindings": KeyboardIcon,
+   "/settings/snap-shot": SnapShotIcon,
++  "/settings/workspaces": LayersIcon,
++  "/settings/spaces": BoxesIcon,
++  "/settings/widgets": LayoutGridIcon,
+   "/settings/providers": BotIcon,
+   "/settings/tools": PlugIcon,
+   "/settings/threads": MessagesSquareIcon,
+@@ -146,7 +139,7 @@ export function SettingsSidebarNav({ pathname }: { pathname: string }) {
+   const navigate = useNavigate();
+   const preloadSection = useSettingsSectionPrefetch();
+   const currentHash = useLocation({ select: (location) => location.hash });
+-  const activePath = SETTINGS_DETAIL_PAGE_PARENTS[pathname] ?? pathname;
++  const activePath = pathname.startsWith("/settings/widgets/") ? "/settings/widgets" : SETTINGS_DETAIL_PAGE_PARENTS[pathname] ?? pathname;
+   const searchInputRef = useRef<HTMLInputElement>(null);
+   const compactSearchButtonRef = useRef<HTMLButtonElement>(null);
+   const [query, setQuery] = useState("");
+@@ -240,8 +233,12 @@ export function SettingsSidebarNav({ pathname }: { pathname: string }) {
+       scrollToSettingsTarget(targetId);
+       return;
+     }
++    const scope = useSidebarScopeStore.getState().activeSpaceId;
+     void navigate({
+       to: item.to,
++      ...(item.to === "/settings/spaces" && targetId.startsWith("space-")
++        ? { search: (previous) => ({ spaceId: previous.spaceId ?? scope ?? undefined }) }
++        : {}),
+       hash: targetId,
+       replace: true,
+       hashScrollIntoView: false,
+@@ -508,14 +505,6 @@ export function SettingsSidebarNav({ pathname }: { pathname: string }) {
+           </div>
+         </SidebarGroup>
+       </SidebarContent>
+-      <SidebarFooter className="max-md:hidden">
+-        <Suspense fallback={null}>
+-          <T3ConnectSidebarSignIn />
+-        </Suspense>
+-        <Suspense fallback={null}>
+-          <T3ConnectSidebarAvatar />
+-        </Suspense>
+-      </SidebarFooter>
+     </nav>
+   );
+ }
+diff --git a/apps/web/src/components/settings/settingsLayout.tsx b/apps/web/src/components/settings/settingsLayout.tsx
+index fd56571d..d3c553e4 100644
+--- a/apps/web/src/components/settings/settingsLayout.tsx
++++ b/apps/web/src/components/settings/settingsLayout.tsx
+@@ -736,6 +736,7 @@ export function SettingsPageContainer({
+   const targetId = hash.replace(/^#/, "") || null;
+   const clearTargetHash = () => {
+     void navigate({
++      search: true,
+       hash: "",
+       replace: true,
+       resetScroll: false,
+diff --git a/apps/web/src/components/settings/settingsSearch.ts b/apps/web/src/components/settings/settingsSearch.ts
+index f0605f10..49fe4c39 100644
+--- a/apps/web/src/components/settings/settingsSearch.ts
++++ b/apps/web/src/components/settings/settingsSearch.ts
+@@ -1,3 +1,4 @@
++import { orchestrationSettings } from "../../echo/settings/search";
+ import { HOSTED_APP_CHANNEL } from "~/branding";
+ import { isElectron } from "~/env";
+ import { isMacPlatform, isWindowsPlatform, normalizeSearchText } from "~/lib/utils";
+@@ -18,6 +19,9 @@ import { commandLabel } from "./KeybindingsSettings.logic";
+ import type { ResolvedSettingsScope } from "./settingsScope";
+
+ export type SettingsPath =
++  | "/settings/workspaces"
++  | "/settings/spaces"
++  | "/settings/widgets"
+   | "/settings/projects"
+   | "/settings/general"
+   | "/settings/diagnostics"
+@@ -103,6 +107,9 @@ export interface SettingsSearchAvailability {
+ export const SETTINGS_SECTION_LABELS: Readonly<Record<SettingsPath, string>> = {
+   "/settings/diagnostics": msg("Diagnostics"),
+   "/settings/projects": msg("Projects"),
++  "/settings/workspaces": msg("Workspaces"),
++  "/settings/spaces": msg("Spaces"),
++  "/settings/widgets": msg("Widgets"),
+   "/settings/general": msg("General"),
+   "/settings/appearance": msg("Appearance"),
+   "/settings/chat": msg("Chat"),
+@@ -153,6 +160,7 @@ const ALL_SETTINGS_NAV_GROUPS: ReadonlyArray<SettingsNavGroup> = [
+       "/settings/keybindings",
+       "/settings/voice",
+       "/settings/snap-shot",
++      "/settings/widgets",
+     ],
+   },
+   {
+@@ -168,11 +176,11 @@ const ALL_SETTINGS_NAV_GROUPS: ReadonlyArray<SettingsNavGroup> = [
+   },
+   {
+     heading: msg("Code"),
+-    paths: ["/settings/projects", "/settings/source-control", "/settings/worktrees"],
++    paths: ["/settings/spaces", "/settings/projects", "/settings/source-control", "/settings/worktrees"],
+   },
+   {
+     heading: msg("Connections"),
+-    paths: ["/settings/connections", "/settings/access", "/settings/secrets"],
++    paths: ["/settings/workspaces", "/settings/connections", "/settings/access", "/settings/secrets"],
+   },
+   {
+     heading: msg("More"),
+@@ -272,6 +280,7 @@ const SOURCE_CONTROL_HOST_TERMS = sourceControlClients.definitions
+   .join(" ");
+
+ const SETTINGS_SEARCH_ITEMS = [
++  ...orchestrationSettings,
+   {
+     id: "storage-worktree-keep-when",
+     targetId: "storage-worktrees",
+@@ -430,7 +439,7 @@ const SETTINGS_SEARCH_ITEMS = [
+   },
+   {
+     id: "sidebar-row-layout",
+-    title: msg("Sidebar thread rows"),
++    title: msg("Thread rows"),
+     to: "/settings/appearance",
+     searchTerms: [
+       msg(
+@@ -614,6 +623,7 @@ const SETTINGS_SEARCH_ITEMS = [
+   },
+   {
+     id: "guest-links",
++    cloudOnly: true,
+     title: msg("Guest links"),
+     to: "/settings/labs",
+     scope: "environment-defaults",
+@@ -1695,6 +1705,9 @@ const SEARCH_ITEMS_BY_ID = new Map(SETTINGS_SEARCH_ITEMS.map((item) => [item.id,
+ const SETTINGS_CATEGORY_SCOPES: Readonly<Record<SettingsPath, SettingsSearchScope | null>> = {
+   "/settings/diagnostics": "environment",
+   "/settings/projects": "project",
++  "/settings/workspaces": null,
++  "/settings/spaces": null,
++  "/settings/widgets": null,
+   "/settings/general": null,
+   "/settings/voice": null,
+   "/settings/appearance": null,
+diff --git a/apps/web/src/connection/platform.ts b/apps/web/src/connection/platform.ts
+index 76ec0168..af5d7b2d 100644
+--- a/apps/web/src/connection/platform.ts
++++ b/apps/web/src/connection/platform.ts
+@@ -709,7 +709,7 @@ export function secondaryRegistrationsToRetainAfterTopologyRead(
+ const layerPlatformConnectionSource = Layer.effect(
+   PlatformConnectionSource.PlatformConnectionSource,
+   Effect.gen(function* () {
+-    if (isHostedStaticApp() || isLocalEnvironmentDisabled()) {
++    if (isHostedStaticApp() || (isLocalEnvironmentDisabled() && !window.desktopBridge)) {
+       return PlatformConnectionSource.PlatformConnectionSource.of({
+         registrations: Stream.empty,
+       });
+@@ -723,7 +723,7 @@ const layerPlatformConnectionSource = Layer.effect(
+       const next = new Map<string, CachedPlatformRegistration>();
+       const registrations: Array<PlatformConnectionRegistration> = [];
+
+-      const primaryTopologyRead = readPrimaryEnvironmentTargetResult();
++      const primaryTopologyRead = readPrimaryEnvironmentTargetResult(isLocalEnvironmentDisabled() ? () => null : undefined);
+       const retainedPrimary = primaryRegistrationToRetainAfterTopologyRead(
+         previous,
+         primaryTopologyRead,
+diff --git a/apps/web/src/routes/__root.tsx b/apps/web/src/routes/__root.tsx
+index 7f809d5..128c945 100644
+--- a/apps/web/src/routes/__root.tsx
++++ b/apps/web/src/routes/__root.tsx
+@@ -27,7 +27,8 @@ import { ThreadWorkspaceDialogHost } from "../components/chat/ThreadWorkspaceDia
+ import { ConfirmDialogHost } from "../components/ConfirmDialogHost";
+ import { WorktreeLayoutApprovalDialogHost } from "../components/WorktreeLayoutApprovalDialogHost";
+ import { DevReplayHost } from "../components/DevReplayHost";
+-import { FirstRunGate } from "../components/onboarding/FirstRunGate";
++import { EchoProvider } from "../echo/EchoProvider";
++import { EchoWorkspaceGate } from "../echo/workspaces/EchoWorkspaceGate";
+ import { ConnectOnboardingDialog } from "../components/cloud/ConnectOnboardingDialog";
+ import { RelayClientInstallDialog } from "../components/cloud/RelayClientInstallDialog";
+ import { SshPasswordPromptDialog } from "../components/desktop/SshPasswordPromptDialog";
+@@ -233,7 +234,7 @@ function RootRouteBranch() {
+   );
+
+   return (
+-    <>
++    <EchoProvider>
+       <ChatGptWelcomeCoordinator />
+       {/* Outside the Welcome/app branch: leaving Welcome remounts that subtree, which would drop
+           an activation in flight, such as the one that opens a project from Welcome. */}
+@@ -246,20 +247,17 @@ function RootRouteBranch() {
+           {appShell}
+         </>
+       ) : (
+-        <FirstRunGate
+-          enabled={primaryEnvironmentAuthenticated}
+-          hostedStatic={authGateState.status === "hosted-static"}
+-        >
++        <EchoWorkspaceGate>
+           {appHosts}
+           {primaryEnvironmentAuthenticated ? (
+             <EventRouter skipInitialBootstrapNavigation={returningFromWelcome} />
+           ) : null}
+           {appShell}
+-        </FirstRunGate>
++        </EchoWorkspaceGate>
+       )}
+       {/* Above both shells and the router, so drafts survive navigation, including to /welcome. */}
+       <ThemeEditorHost />
+-    </>
++    </EchoProvider>
+   );
+ }
+
+diff --git a/apps/web/src/routes/_chat.settings.tsx b/apps/web/src/routes/_chat.settings.tsx
+index 210ff1cc..a4d0314e 100644
+--- a/apps/web/src/routes/_chat.settings.tsx
++++ b/apps/web/src/routes/_chat.settings.tsx
+@@ -117,6 +117,7 @@ function SettingsScopeBoundary({ pathname, children }: { pathname: string; child
+   if (
+     SETTINGS_DEVICE_ONLY_PATHS.has(pathname) ||
+     pathname === "/settings/projects" ||
++    pathname.startsWith("/settings/widgets/") ||
+     pathname === "/settings/scheduled-tasks"
+   ) {
+     return children;
+@@ -160,7 +161,7 @@ function SettingsContentLayout() {
+       <div className="relative flex min-h-0 flex-1">
+         <SettingsSidebarNav pathname={navPathname} />
+         <div {...contentArea} className="flex min-h-0 min-w-0 flex-1 flex-col">
+-          <header className="flex h-12 shrink-0 items-center gap-3 border-b ps-5 pe-2">
++          {!/^[/]settings[/]widgets[/][^/]/.test(pathname) && <header className="flex h-12 shrink-0 items-center gap-3 border-b ps-5 pe-2">
+             <SettingsBreadcrumb pathname={pathname} />
+             <div className="ms-auto flex shrink-0 items-center gap-1">
+               {pathname === "/settings/general" ? (
+@@ -170,7 +171,7 @@ function SettingsContentLayout() {
+               ) : null}
+               <AppRouteModalClose />
+             </div>
+-          </header>
++          </header>}
+           <div key={`${contentScopeKey}:${restoreSignal}`} className="min-h-0 flex flex-1 flex-col">
+             <SettingsScopeBoundary pathname={pathname}>
+               <Outlet />

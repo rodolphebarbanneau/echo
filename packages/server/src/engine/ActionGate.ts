@@ -24,7 +24,7 @@ export interface GateDecision {
 }
 
 /**
- * Pure deterministic policy gate (Spec 5.4, P4, C2).
+ * Pure deterministic policy gate.
  * Reads typed effect fields, SpacePolicy switches, and verified facts ONLY.
  * Never reads prose or LearnedRules (LearnedRules cannot unlock anything).
  */
@@ -115,12 +115,12 @@ export function evaluateActionGate(
     }
 
     case "send_message": {
-      // Invariant I8: Echo never sends a message into a thread that is not managed.
+      // Echo never sends a message into a thread that is not managed.
       if (!facts.managedThread || !facts.managedThread.managed) {
         return {
           effectClass,
           verdict: "refuse",
-          reason: "Invariant I8: Echo never sends a message into a thread that is not managed.",
+          reason: "Echo never sends a message into a thread that is not managed.",
         };
       }
       if (!facts.budgetsRemaining) {
@@ -145,7 +145,7 @@ export function evaluateActionGate(
     }
 
     case "answer_request": {
-      // Permission approvals ALWAYS go to the person (Spec 5.4).
+      // Permission approvals ALWAYS go to the person.
       if (effect.decision !== undefined) {
         return {
           effectClass,
@@ -153,12 +153,12 @@ export function evaluateActionGate(
           reason: "Worker permission prompts always require the person's approval.",
         };
       }
-      // Invariant I8: Echo never automatically answers prompts in an unmanaged thread.
+      // Echo never automatically answers prompts in an unmanaged thread.
       if (!facts.managedThread || !facts.managedThread.managed) {
         return {
           effectClass,
           verdict: "refuse",
-          reason: "Invariant I8: Echo never answers prompts automatically in an unmanaged thread.",
+          reason: "Echo never answers prompts automatically in an unmanaged thread.",
         };
       }
       if (!facts.budgetsRemaining) {
@@ -194,8 +194,7 @@ export function evaluateActionGate(
         return {
           effectClass,
           verdict: "refuse",
-          reason:
-            "Invariant I8: Echo never automatically publishes branches from an unmanaged thread.",
+          reason: "Echo never automatically publishes branches from an unmanaged thread.",
         };
       }
       if (effect.force) {
@@ -231,8 +230,7 @@ export function evaluateActionGate(
         return {
           effectClass,
           verdict: "refuse",
-          reason:
-            "Invariant I8: Echo never automatically opens pull requests from an unmanaged thread.",
+          reason: "Echo never automatically opens pull requests from an unmanaged thread.",
         };
       }
       // T3's create_pr action can push unpushed commits on the source branch.
@@ -263,8 +261,7 @@ export function evaluateActionGate(
         return {
           effectClass,
           verdict: "refuse",
-          reason:
-            "Invariant I8: Echo never automatically merges a PR linked to an unmanaged thread.",
+          reason: "Echo never automatically merges a PR linked to an unmanaged thread.",
         };
       }
       if (matchesBranchRule(policy.protectedBranches, effect.targetBranch)) {

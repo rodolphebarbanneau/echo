@@ -52,6 +52,26 @@ function main(): void {
       cwd: BUILD_DIR,
       stdio: "inherit",
     });
+    // The injected server modules run without browser globals. Typecheck them with
+    // Node's Web Crypto types, separately from the browser scenarios.
+    for (const config of ["tsconfig.json", "tsconfig.fixture.json"]) {
+      execFileSync(
+        vp,
+        [
+          "exec",
+          "--",
+          "effect-tsgo",
+          "tsrs",
+          "--noEmit",
+          "-p",
+          Path.join(REPO_ROOT, "scripts", config),
+        ],
+        {
+          cwd: BUILD_DIR,
+          stdio: "inherit",
+        },
+      );
+    }
     // T3 Code 0.1.16 removed the application-level typecheck scripts.
     for (const app of ["server", "desktop", "web"]) {
       execFileSync(vp, ["exec", "--", "effect-tsgo", "tsrs", "--noEmit"], {
@@ -100,11 +120,15 @@ function main(): void {
     runOfflineTests(
       [
         "--test",
-        "scripts/fixture-provider.test.mjs",
-        "scripts/worker-recovery.test.mjs",
-        "scripts/repository.test.mjs",
-        "scripts/provision-workspace.test.mjs",
-        "scripts/migrate-spaces.test.mjs",
+        "scripts/fixture-provider.test.ts",
+        "scripts/worker-recovery.test.ts",
+        "scripts/repository.test.ts",
+        "scripts/performance/diagnostics.test.ts",
+        "scripts/provision-workspace.test.ts",
+        "scripts/migrate-spaces.test.ts",
+        "scripts/scenarios/visual/visual-regression.test.ts",
+        "scripts/demo/story-script.test.ts",
+        "scripts/demo/story-rollout.integration.test.ts",
       ],
       REPO_ROOT,
       true,

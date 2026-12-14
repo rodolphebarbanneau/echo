@@ -32,7 +32,7 @@ function readNowMs(): number {
 }
 
 /**
- * Shared native T3 Menu for snoozing (or re-snoozing) an Action across Dashboard (`ActionView`),
+ * Shared native T3 Menu for snoozing (or re-snoozing) an Action across the Action view (`ActionView`),
  * Overview (`OrbitActionStage`), `SidebarSections`, and `ActionsSurface`.
  * Uses T3 Code's configurable `snoozePresets`, Echo's "Before it is due" preset, and T3's
  * shared `CustomSnoozeDialog` ("Custom date & time…").
@@ -64,7 +64,7 @@ export function SnoozeMenu({
   readonly showShortcut?: boolean | undefined;
   readonly stopTriggerPropagation?: boolean | undefined;
 }) {
-  const { activeMasterEnvironmentId } = useEcho();
+  const { activeHostEnvironmentId } = useEcho();
   const primaryEnvId = usePrimaryEnvironmentId();
   const timestampFormat = useClientSettings((s) => s.timestampFormat);
 
@@ -84,7 +84,7 @@ export function SnoozeMenu({
     onOpenChange?.(nextOpen);
   };
 
-  const resolvedEnvId = environmentId ?? activeMasterEnvironmentId ?? primaryEnvId ?? null;
+  const resolvedEnvId = environmentId ?? activeHostEnvironmentId ?? primaryEnvId ?? null;
   const openedDate = new Date(openedAtMs);
 
   const t3Presets: ReadonlyArray<T3SnoozePreset> =
@@ -93,14 +93,10 @@ export function SnoozeMenu({
       : [];
 
   const fallbackPresets =
-    effectiveOpen && t3Presets.length === 0
-      ? buildSnoozePresets(openedDate, { dueAt })
-      : [];
+    effectiveOpen && t3Presets.length === 0 ? buildSnoozePresets(openedDate, { dueAt }) : [];
 
   const beforeDuePreset =
-    effectiveOpen && t3Presets.length > 0
-      ? buildBeforeDueSnoozePreset(openedDate, dueAt)
-      : null;
+    effectiveOpen && t3Presets.length > 0 ? buildBeforeDueSnoozePreset(openedDate, dueAt) : null;
 
   const handlePickT3Preset = (preset: T3SnoozePreset) => {
     setOpen(false);

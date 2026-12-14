@@ -1,6 +1,6 @@
-import { selectBoardWidgets, selectBoardsForScope } from "@echo/client-runtime/state/boards";
-import { selectActiveSpaces } from "@echo/client-runtime/state/spaces";
-import { selectAllWidgets } from "@echo/client-runtime/state/widgets";
+import { selectBoardWidgets, selectBoardsForScope } from "@echo/client/state/boards";
+import { selectActiveSpaces } from "@echo/client/state/spaces";
+import { selectAllWidgets } from "@echo/client/state/widgets";
 import {
   ECHO_RPC_METHODS,
   type Board,
@@ -33,9 +33,11 @@ import { BoardTarget, boardTargetLabel, type BoardOption } from "./BoardTarget";
 import { BoardWidthSelect } from "../boards/BoardWidthSelect";
 import {
   BUILTIN_WIDGET_META,
-  BUILTIN_WIDGET_TITLES,
-  BuiltinWidgetIcon,
-} from "../boards/BuiltinWidgets";
+  getActionableStatusBadge,
+  getWidgetTitle,
+  supportsWidgetScope,
+} from "../boards/widgetCatalog";
+import { BuiltinWidgetIcon } from "../boards/BuiltinWidgetIcon";
 import { useSidebarScopeStore } from "../stores/sidebarScopeStore";
 import {
   AlertDialog,
@@ -86,12 +88,10 @@ import {
   WidgetIcon,
   normalizeWidgetAppearance,
   widgetDescription,
-  widgetTitle,
 } from "./WidgetAppearance";
 import { WidgetImportDialog } from "./WidgetImportDialog";
 
-const WIDGET_PROMPT_PLACEHOLDER =
-  'Describe a widget (e.g. "French FIP radio" or "Failing PRs")';
+const WIDGET_PROMPT_PLACEHOLDER = 'Describe a widget (e.g. "French FIP radio" or "Failing PRs")';
 
 interface StartWidgetBuildResult {
   readonly widget: WidgetRecord;
@@ -148,33 +148,10 @@ async function startWidgetBuildAndOpen({
 
 type LibraryFilter = "all" | "on_board" | "custom" | "builtin";
 
-function getWidgetTitle(widget: WidgetRecord): string {
-  return widget.kind === "builtin"
-    ? (BUILTIN_WIDGET_TITLES[widget.slug as BuiltinWidgetSlug] ?? widget.slug)
-    : widgetTitle(widget);
-}
-
 function getWidgetDescription(widget: WidgetRecord): string {
   return widget.kind === "builtin"
-    ? (BUILTIN_WIDGET_META[widget.slug as BuiltinWidgetSlug]?.description ??
-      "Built-in Echo panel")
+    ? (BUILTIN_WIDGET_META[widget.slug as BuiltinWidgetSlug]?.description ?? "Built-in Echo panel")
     : widgetDescription(widget);
-}
-
-function getActionableStatusBadge(
-  status: WidgetRecord["status"],
-): { readonly label: string; readonly variant: "warning" | "error" | "secondary" } | null {
-  switch (status) {
-    case "needs_approval":
-      return { label: "Needs approval", variant: "warning" };
-    case "invalid":
-      return { label: "Error", variant: "error" };
-    case "disabled":
-      return { label: "Disabled", variant: "secondary" };
-    case "building":
-    case "ok":
-      return null;
-  }
 }
 
 function formatPlacementSummary(visibleCount: number): string {
@@ -183,10 +160,7 @@ function formatPlacementSummary(visibleCount: number): string {
 }
 
 function isWidgetCompatibleWithBoard(widget: WidgetRecord, board: Board | null): boolean {
-  if (!board || widget.kind !== "builtin") return true;
-  const meta = BUILTIN_WIDGET_META[widget.slug as BuiltinWidgetSlug];
-  if (!meta || meta.scopes === "both") return true;
-  return board.spaceId === null ? meta.scopes === "root" : meta.scopes === "space";
+  return !board || supportsWidgetScope(widget, board.spaceId === null ? "root" : "space");
 }
 
 function incompatibilityLabel(widget: WidgetRecord): string | null {
@@ -239,8 +213,10 @@ export function InlineWidgetBuilder({
   readonly targetBoardId: BoardId | null;
   readonly onBuilt?: () => void;
 }) {
-  const { prompt, setPrompt, appearance, setAppearance, submitting, submit } =
-    useWidgetBuildForm(targetBoardId, onBuilt);
+  const { prompt, setPrompt, appearance, setAppearance, submitting, submit } = useWidgetBuildForm(
+    targetBoardId,
+    onBuilt,
+  );
 
   return (
     <form
@@ -266,7 +242,12 @@ export function InlineWidgetBuilder({
             onChange={(event) => setPrompt(event.target.value)}
           />
         </div>
-        <Button type="submit" size="compact" className="h-7.5" disabled={!prompt.trim() || submitting}>
+        <Button
+          type="submit"
+          size="compact"
+          className="h-7.5"
+          disabled={!prompt.trim() || submitting}
+        >
           {submitting ? <Spinner size="xs" /> : <SparklesIcon className="size-3.5" />}
           <span>{submitting ? "Starting…" : "Build it"}</span>
         </Button>
@@ -374,7 +355,11 @@ function BuildWidgetDialog({
                   </SelectTrigger>
                   <SelectPopup>
                     {boardOptions.map((opt) => (
-                      <SelectItem key={opt.board.id} value={opt.board.id} label={boardTargetLabel(opt)}>
+                      <SelectItem
+                        key={opt.board.id}
+                        value={opt.board.id}
+                        label={boardTargetLabel(opt)}
+                      >
                         <BoardTarget {...opt} />
                       </SelectItem>
                     ))}
@@ -525,10 +510,7 @@ export function WidgetsLibraryView() {
     filter === "on_board" || filter === "builtin"
       ? []
       : allWidgets.filter(
-          (w) =>
-            w.kind === "custom" &&
-            !placementByWidgetId.has(w.id) &&
-            matchesQuery(w),
+          (w) => w.kind === "custom" && !placementByWidgetId.has(w.id) && matchesQuery(w),
         );
 
   // Group 4: Built into Echo (not currently placed on target board)
@@ -536,12 +518,7 @@ export function WidgetsLibraryView() {
     filter === "on_board" || filter === "custom"
       ? []
       : allWidgets
-          .filter(
-            (w) =>
-              w.kind === "builtin" &&
-              !placementByWidgetId.has(w.id) &&
-              matchesQuery(w),
-          )
+          .filter((w) => w.kind === "builtin" && !placementByWidgetId.has(w.id) && matchesQuery(w))
           .sort((a, b) => {
             const aCompat = isWidgetCompatibleWithBoard(a, targetBoard) ? 0 : 1;
             const bCompat = isWidgetCompatibleWithBoard(b, targetBoard) ? 0 : 1;
@@ -849,12 +826,7 @@ export function WidgetsLibraryView() {
 
   return (
     <div className="flex min-h-0 flex-1 flex-col overflow-hidden bg-background text-foreground">
-      <ScrollArea
-        scrollFade
-        focusRing={false}
-        viewportTabIndex={-1}
-        className="min-h-0 flex-1"
-      >
+      <ScrollArea scrollFade focusRing={false} viewportTabIndex={-1} className="min-h-0 flex-1">
         <WorkspacePageContainer width="readable" className="gap-8 pb-16">
           {/* Header row */}
           <header className="flex flex-wrap items-start justify-between gap-4 px-3 sm:px-4">
@@ -929,7 +901,10 @@ export function WidgetsLibraryView() {
                   className="w-auto max-w-full min-w-44 sm:max-w-80"
                   aria-label="Target board"
                 >
-                  <SelectValue placeholder="Choose a board" className="flex min-w-0 items-center gap-1.5">
+                  <SelectValue
+                    placeholder="Choose a board"
+                    className="flex min-w-0 items-center gap-1.5"
+                  >
                     {selectedBoardOption && (
                       <>
                         <span className="shrink-0 text-muted-foreground">For</span>
@@ -940,7 +915,11 @@ export function WidgetsLibraryView() {
                 </SelectTrigger>
                 <SelectPopup>
                   {boardOptions.map((opt) => (
-                    <SelectItem key={opt.board.id} value={opt.board.id} label={boardTargetLabel(opt)}>
+                    <SelectItem
+                      key={opt.board.id}
+                      value={opt.board.id}
+                      label={boardTargetLabel(opt)}
+                    >
                       <BoardTarget {...opt} />
                     </SelectItem>
                   ))}

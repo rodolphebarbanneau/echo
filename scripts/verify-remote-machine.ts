@@ -187,13 +187,13 @@ try {
   console.log("PASS Identity, scoped enrollment, shell access, administrative denial");
   if (
     (await engine.enrolment.removeWorker("test", environmentId)) ||
-    engine.store.getEnvironment(environmentId)?.status !== "revocation_pending"
+    engine.store.fleet.getEnvironment(environmentId)?.status !== "revocation_pending"
   )
     throw new Error("Stock T3 connection was not marked for remote cleanup.");
   // Use the same scoped match as the issuing device. The workspace never
   // receives the independently authenticated administrator's token.
   const nativeClient = new T3GatewayLive(host, engine.store);
-  const access = await nativeClient.callWorkerWsRpc<AuthAccessStreamSnapshotEvent>(
+  const access = await nativeClient.callMachineWsRpc<AuthAccessStreamSnapshotEvent>(
     baseUrl,
     admin,
     WS_METHODS.subscribeAuthAccess,
@@ -210,7 +210,7 @@ try {
   ).json();
   if (!result.revoked) throw new Error("Stock T3 failed to revoke execution credential.");
   await engine.enrolment.retryPendingRevocations();
-  if (engine.store.getEnvironment(environmentId)?.status !== "removed" || secrets.size)
+  if (engine.store.fleet.getEnvironment(environmentId)?.status !== "removed" || secrets.size)
     throw new Error("Revoked worker was not cleaned up.");
   if (!(await (await request("/api/auth/session", { cookie })).json()).authenticated)
     throw new Error("Revocation affected the independent client session.");

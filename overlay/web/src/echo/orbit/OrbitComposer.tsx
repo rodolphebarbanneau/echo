@@ -114,7 +114,7 @@ function formatThreadStatusShort(thread: OrbitThreadModel): string {
   }
 }
 
-export interface OrbitComposerProps {
+interface OrbitComposerProps {
   readonly face: OrbitFace;
   readonly metrics: OrbitMetrics;
   readonly activeSpace: OrbitSpaceModel | null;
@@ -143,20 +143,20 @@ export function OrbitComposer({
   onOpenAction,
   onOpenThread,
 }: OrbitComposerProps) {
-  const { state, activeMasterEnvironmentId } = useEcho();
+  const { state, activeHostEnvironmentId } = useEcho();
 
   const draftPrompt = useOrchestratorPanelStore((s) =>
-    s.masterEnvironmentId === activeMasterEnvironmentId && s.draftSpaceId === scopeSpaceId
+    s.hostEnvironmentId === activeHostEnvironmentId && s.draftSpaceId === scopeSpaceId
       ? s.draftPrompt
       : null,
   );
 
   // Keep the hold listener mounted through the transition so keyup ends dictation.
-  const key = sessionKey(activeMasterEnvironmentId, scopeSpaceId);
+  const key = sessionKey(activeHostEnvironmentId, scopeSpaceId);
   useHoldToTalk(
     background ? null : key,
     (hold) => {
-      requestComposerEntry(activeMasterEnvironmentId, scopeSpaceId, hold);
+      requestComposerEntry(activeHostEnvironmentId, scopeSpaceId, hold);
       onConversationOpenChange(true);
     },
     !conversationOpen,

@@ -59,6 +59,7 @@ import { OrchestratorHistoryPage } from "./orchestratorHistory.ts";
 import { LearnedRule, OrchestratorProfile, SpacePolicy, SpacePolicyPatch } from "./policy.ts";
 import { Space, ManagedThread, SpaceProject, ThreadAssignment } from "./space.ts";
 import {
+  WIDGET_LIMITS,
   WidgetAppearance,
   WidgetApproval,
   WidgetCheckResult,
@@ -91,6 +92,7 @@ export class EchoRpcError extends Schema.TaggedError<
 
 export const EchoHello = Schema.Struct({
   serverVersion: Schema.String,
+  feedEpoch: Schema.optionalKey(Schema.String),
   apiVersion: Schema.Int,
   capabilities: Schema.Array(EchoCapability),
   masterEnvironmentId: EnvironmentId,
@@ -211,7 +213,7 @@ export const ECHO_RPC_METHODS = {
   syncSnapshot: "echo.sync.snapshot",
   actionsResolve: "echo.actions.resolve",
   actionsSnooze: "echo.actions.snooze",
-  actionsWake: "echo.actions.wake",
+  actionsUnsnooze: "echo.actions.wake",
   actionsDismiss: "echo.actions.dismiss",
   actionsReopen: "echo.actions.reopen",
   actionsAskFirst: "echo.actions.askFirst",
@@ -242,8 +244,8 @@ export const ECHO_RPC_METHODS = {
   spacesGetImage: "echo.spaces.getImage",
   boardsReorder: "echo.boards.reorder",
   spacesDelete: "echo.spaces.delete",
-  spacesAddMember: "echo.spaces.addMember",
-  spacesRemoveMember: "echo.spaces.removeMember",
+  spacesLinkProject: "echo.spaces.addMember",
+  spacesUnlinkProject: "echo.spaces.removeMember",
   spacesAssignThread: "echo.spaces.assignThread",
   spacesSetThreadManaged: "echo.spaces.setThreadManaged",
   policyUpdate: "echo.policy.update",
@@ -252,7 +254,7 @@ export const ECHO_RPC_METHODS = {
   rulesDelete: "echo.rules.delete",
   orchestratorEnsureThread: "echo.orchestrator.ensureThread",
   orchestratorWork: "echo.orchestrator.work",
-  workerControl: "echo.orchestrator.worker.control",
+  orchestratorControlWorker: "echo.orchestrator.worker.control",
   orchestratorHistory: "echo.orchestrator.history",
   orchestratorSend: "echo.orchestrator.send",
   orchestratorSetProfile: "echo.orchestrator.setProfile",
@@ -281,8 +283,8 @@ export const ECHO_RPC_METHODS = {
   widgetsCommitImport: "echo.widgets.commitImport",
   widgetsDelete: "echo.widgets.delete",
   workspaceUpdate: "echo.workspace.update",
-  fleetAddWorker: "echo.fleet.addWorker",
-  fleetRemoveWorker: "echo.fleet.removeWorker",
+  fleetAddMachine: "echo.fleet.addWorker",
+  fleetRemoveMachine: "echo.fleet.removeWorker",
   fleetEnrolDevice: "echo.fleet.enrolDevice",
   fleetRevokeDevice: "echo.fleet.revokeDevice",
 } as const;
@@ -295,7 +297,7 @@ export const ECHO_RPC_REQUIRED_SCOPES: Record<EchoRpcMethod, AuthEnvironmentScop
   [ECHO_RPC_METHODS.syncSnapshot]: AuthOrchestrationReadScope,
   [ECHO_RPC_METHODS.actionsResolve]: AuthOrchestrationOperateScope,
   [ECHO_RPC_METHODS.actionsSnooze]: AuthOrchestrationOperateScope,
-  [ECHO_RPC_METHODS.actionsWake]: AuthOrchestrationOperateScope,
+  [ECHO_RPC_METHODS.actionsUnsnooze]: AuthOrchestrationOperateScope,
   [ECHO_RPC_METHODS.actionsDismiss]: AuthOrchestrationOperateScope,
   [ECHO_RPC_METHODS.actionsReopen]: AuthOrchestrationOperateScope,
   [ECHO_RPC_METHODS.actionsAskFirst]: AuthOrchestrationOperateScope,
@@ -326,8 +328,8 @@ export const ECHO_RPC_REQUIRED_SCOPES: Record<EchoRpcMethod, AuthEnvironmentScop
   [ECHO_RPC_METHODS.spacesGetImage]: AuthOrchestrationReadScope,
   [ECHO_RPC_METHODS.boardsReorder]: AuthOrchestrationOperateScope,
   [ECHO_RPC_METHODS.spacesDelete]: AuthOrchestrationOperateScope,
-  [ECHO_RPC_METHODS.spacesAddMember]: AuthOrchestrationOperateScope,
-  [ECHO_RPC_METHODS.spacesRemoveMember]: AuthOrchestrationOperateScope,
+  [ECHO_RPC_METHODS.spacesLinkProject]: AuthOrchestrationOperateScope,
+  [ECHO_RPC_METHODS.spacesUnlinkProject]: AuthOrchestrationOperateScope,
   [ECHO_RPC_METHODS.spacesAssignThread]: AuthOrchestrationOperateScope,
   [ECHO_RPC_METHODS.spacesSetThreadManaged]: AuthOrchestrationOperateScope,
   [ECHO_RPC_METHODS.policyUpdate]: AuthSettingsWriteScope,
@@ -336,7 +338,7 @@ export const ECHO_RPC_REQUIRED_SCOPES: Record<EchoRpcMethod, AuthEnvironmentScop
   [ECHO_RPC_METHODS.rulesDelete]: AuthSettingsWriteScope,
   [ECHO_RPC_METHODS.orchestratorEnsureThread]: AuthOrchestrationOperateScope,
   [ECHO_RPC_METHODS.orchestratorWork]: AuthOrchestrationReadScope,
-  [ECHO_RPC_METHODS.workerControl]: AuthOrchestrationOperateScope,
+  [ECHO_RPC_METHODS.orchestratorControlWorker]: AuthOrchestrationOperateScope,
   [ECHO_RPC_METHODS.orchestratorHistory]: AuthOrchestrationReadScope,
   [ECHO_RPC_METHODS.orchestratorSend]: AuthOrchestrationOperateScope,
   [ECHO_RPC_METHODS.orchestratorSetProfile]: AuthSettingsWriteScope,
@@ -361,12 +363,13 @@ export const ECHO_RPC_REQUIRED_SCOPES: Record<EchoRpcMethod, AuthEnvironmentScop
   [ECHO_RPC_METHODS.widgetsApproveCapabilities]: AuthSettingsWriteScope,
   [ECHO_RPC_METHODS.widgetsApproveExec]: AuthTerminalOperateScope,
   [ECHO_RPC_METHODS.widgetsExport]: AuthOrchestrationReadScope,
-  [ECHO_RPC_METHODS.widgetsPreviewImport]: AuthOrchestrationReadScope,
+  // Previewing a remote source performs an outbound fetch on the workspace host.
+  [ECHO_RPC_METHODS.widgetsPreviewImport]: AuthOrchestrationOperateScope,
   [ECHO_RPC_METHODS.widgetsCommitImport]: AuthOrchestrationOperateScope,
   [ECHO_RPC_METHODS.widgetsDelete]: AuthOrchestrationOperateScope,
   [ECHO_RPC_METHODS.workspaceUpdate]: AuthAccessWriteScope,
-  [ECHO_RPC_METHODS.fleetAddWorker]: AuthAccessWriteScope,
-  [ECHO_RPC_METHODS.fleetRemoveWorker]: AuthAccessWriteScope,
+  [ECHO_RPC_METHODS.fleetAddMachine]: AuthAccessWriteScope,
+  [ECHO_RPC_METHODS.fleetRemoveMachine]: AuthAccessWriteScope,
   [ECHO_RPC_METHODS.fleetEnrolDevice]: AuthAccessWriteScope,
   [ECHO_RPC_METHODS.fleetRevokeDevice]: AuthAccessWriteScope,
 };
@@ -377,6 +380,20 @@ const WidgetApprovalRequest = Schema.Struct({
   codeDigest: TrimmedNonEmptyString,
   manifestDigest: TrimmedNonEmptyString,
 });
+
+/**
+ * Largest `.echo-widget.json` or `.echo-widget.zip` an import request may carry, in bytes of the
+ * file. The files inside stay limited by `WIDGET_LIMITS.maxImportBytes`: a bundle is larger than
+ * them because JSON escapes its content and an archive adds headers.
+ */
+export const WIDGET_IMPORT_BUNDLE_MAX_BYTES = WIDGET_LIMITS.maxImportBytes * 4;
+
+/** Where an import reads the widget from. A request names exactly one. */
+const WidgetImportSource = {
+  zipBase64: Schema.optionalKey(Schema.String),
+  jsonBundle: Schema.optionalKey(Schema.String),
+  gitUrl: Schema.optionalKey(Schema.String),
+};
 
 export const EchoRpcs = RpcGroup.make(
   Rpc.make(ECHO_RPC_METHODS.hello, {
@@ -414,7 +431,7 @@ export const EchoRpcs = RpcGroup.make(
     success: Action,
     error: EchoRpcError,
   }),
-  Rpc.make(ECHO_RPC_METHODS.actionsWake, {
+  Rpc.make(ECHO_RPC_METHODS.actionsUnsnooze, {
     payload: Schema.Struct({
       mutationId: ClientMutationId,
       actionId: ActionId,
@@ -648,7 +665,7 @@ export const EchoRpcs = RpcGroup.make(
     success: Schema.Array(Board),
     error: EchoRpcError,
   }),
-  Rpc.make(ECHO_RPC_METHODS.spacesAddMember, {
+  Rpc.make(ECHO_RPC_METHODS.spacesLinkProject, {
     payload: Schema.Struct({
       mutationId: ClientMutationId,
       spaceId: SpaceId,
@@ -658,7 +675,7 @@ export const EchoRpcs = RpcGroup.make(
     success: SpaceProject,
     error: EchoRpcError,
   }),
-  Rpc.make(ECHO_RPC_METHODS.spacesRemoveMember, {
+  Rpc.make(ECHO_RPC_METHODS.spacesUnlinkProject, {
     payload: Schema.Struct({
       mutationId: ClientMutationId,
       spaceId: SpaceId,
@@ -735,7 +752,7 @@ export const EchoRpcs = RpcGroup.make(
     }),
     error: EchoRpcError,
   }),
-  Rpc.make(ECHO_RPC_METHODS.workerControl, {
+  Rpc.make(ECHO_RPC_METHODS.orchestratorControlWorker, {
     payload: Schema.Struct({
       mutationId: ClientMutationId,
       spaceId: SpaceId,
@@ -997,26 +1014,42 @@ export const EchoRpcs = RpcGroup.make(
     error: EchoRpcError,
   }),
   Rpc.make(ECHO_RPC_METHODS.widgetsPreviewImport, {
-    payload: Schema.Struct({
-      zipBase64: Schema.optionalKey(Schema.String),
-      jsonBundle: Schema.optionalKey(Schema.String),
-      gitUrl: Schema.optionalKey(Schema.String),
-    }),
+    payload: Schema.Struct(WidgetImportSource),
     success: Schema.Struct({
       slug: WidgetSlug,
+      /** `widget.json` exactly as the source provides it, including fields Echo does not know. */
       manifestJson: Schema.String,
       fileNames: Schema.Array(Schema.String),
       warnings: Schema.Array(Schema.String),
+      /** Identifies the previewed files. Send it back as `expectedContentDigest`. */
+      contentDigest: Schema.String,
+      gitCommitSha: Schema.optionalKey(Schema.String),
     }),
     error: EchoRpcError,
   }),
   Rpc.make(ECHO_RPC_METHODS.widgetsCommitImport, {
     payload: Schema.Struct({
       mutationId: ClientMutationId,
-      zipBase64: Schema.optionalKey(Schema.String),
-      jsonBundle: Schema.optionalKey(Schema.String),
-      gitUrl: Schema.optionalKey(Schema.String),
+      ...WidgetImportSource,
       slugOverride: Schema.optionalKey(WidgetSlug),
+      /**
+       * `contentDigest` of the preview being confirmed. The import fails if the source differs.
+       * Required for `gitUrl`, whose content can change between preview and import. A bundle
+       * carries its own bytes, so it may omit the digest.
+       */
+      expectedContentDigest: Schema.optionalKey(Schema.String),
+      /** Must be true to import over a widget that already uses the slug. */
+      replaceExisting: Schema.optionalKey(Schema.Boolean),
+      /**
+       * Digests of the widget being replaced, as its record showed them when the user confirmed.
+       * Required with `replaceExisting`. The import fails if that widget changed since.
+       */
+      expectedBase: Schema.optionalKey(
+        Schema.Struct({
+          codeDigest: TrimmedNonEmptyString,
+          manifestDigest: TrimmedNonEmptyString,
+        }),
+      ),
     }),
     success: WidgetRecord,
     error: EchoRpcError,
@@ -1030,7 +1063,7 @@ export const EchoRpcs = RpcGroup.make(
     success: WorkspaceDisplay,
     error: EchoRpcError,
   }),
-  Rpc.make(ECHO_RPC_METHODS.fleetAddWorker, {
+  Rpc.make(ECHO_RPC_METHODS.fleetAddMachine, {
     payload: Schema.Struct({
       mutationId: ClientMutationId,
       pairingUrl: TrimmedNonEmptyString,
@@ -1040,7 +1073,7 @@ export const EchoRpcs = RpcGroup.make(
     success: FleetEnvironment,
     error: EchoRpcError,
   }),
-  Rpc.make(ECHO_RPC_METHODS.fleetRemoveWorker, {
+  Rpc.make(ECHO_RPC_METHODS.fleetRemoveMachine, {
     payload: Schema.Struct({
       mutationId: ClientMutationId,
       environmentId: EnvironmentId,

@@ -134,10 +134,10 @@ export function useActionSideChat({
   readonly attachedNote?: string | null | undefined;
   readonly onAttachNote?: ((note: string | null) => void) | undefined;
 }): ActionSideChatController {
-  const { state, mutate, activeMasterEnvironmentId } = useEcho();
+  const { state, mutate, activeHostEnvironmentId } = useEcho();
   const navigate = useNavigate();
   const router = useRouter();
-  const key = JSON.stringify([activeMasterEnvironmentId, actionId]);
+  const key = JSON.stringify([activeHostEnvironmentId, actionId]);
   const activeKey = useRef<string | null>(null);
   const asking = useRef(false);
   useLayoutEffect(() => {
@@ -169,7 +169,7 @@ export function useActionSideChat({
   const sideChatThreadId: ThreadId | null =
     action?.sideChatThreadId ?? localSideChatThreadId ?? null;
   const canOpenThreadSideChat = Boolean(
-    action && !isManualSetupAction(action) && activeMasterEnvironmentId,
+    action && !isManualSetupAction(action) && activeHostEnvironmentId,
   );
   const loading = pendingQuestion !== null;
 
@@ -232,7 +232,7 @@ export function useActionSideChat({
   };
 
   const openInThreadSideChat = async (): Promise<void> => {
-    if (!action || !activeMasterEnvironmentId || openingSideChat || !canOpenThreadSideChat) return;
+    if (!action || !activeHostEnvironmentId || openingSideChat || !canOpenThreadSideChat) return;
     const sourceKey = router.state.location.state.__TSR_key;
     const stillHere = () =>
       activeKey.current === key && sourceKey === router.state.location.state.__TSR_key;

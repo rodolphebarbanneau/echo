@@ -5,8 +5,8 @@ import {
   type WidgetManifest,
   type WidgetRecord,
 } from "@echo/contracts";
-import { PencilIcon, PlusIcon, PuzzleIcon, RotateCcwIcon } from "lucide-react";
-import { createElement, Suspense, useId, useState } from "react";
+import { PencilIcon, PlusIcon, PuzzleIcon, RotateCcwIcon, type LucideIcon } from "lucide-react";
+import { createElement, useId, useState, type ReactNode } from "react";
 import { useEcho } from "../EchoProvider";
 import { IdentityGlyph } from "../components/IdentityGlyph";
 import {
@@ -25,16 +25,28 @@ import {
   SharedTooltipTrigger,
   Textarea,
   cn,
-  lucideIconByName,
+  LucideLookup,
   useGT,
 } from "../t3";
 import { normalizeWidgetAppearance } from "./WidgetAppearance.logic";
 
-export { widgetDisplayTitle as widgetTitle } from "@echo/contracts";
 export { normalizeWidgetAppearance, widgetDescription } from "./WidgetAppearance.logic";
 
-function namedGlyph(name: string) {
-  return name.length <= 64 ? lucideIconByName(name) : undefined;
+function WidgetGlyphLookup({
+  icon,
+  fallback,
+  children,
+}: {
+  readonly icon: WidgetManifest["icon"] | WidgetAppearance["icon"] | null | undefined;
+  readonly fallback?: ReactNode;
+  readonly children: (glyph: LucideIcon | undefined) => ReactNode;
+}) {
+  if (!icon || typeof icon !== "string" || icon.length > 64) return children(undefined);
+  return (
+    <LucideLookup name={icon} fallback={fallback}>
+      {children}
+    </LucideLookup>
+  );
 }
 
 export function WidgetIcon({
@@ -48,17 +60,31 @@ export function WidgetIcon({
 }) {
   const icon = widget.appearance?.icon ?? widget.manifest?.icon;
   const override = typeof icon === "object" ? icon : undefined;
-  const glyph = typeof icon === "string" ? namedGlyph(icon) : undefined;
-  const fallback = createElement(glyph ?? PuzzleIcon, { className: "size-full text-muted-foreground" });
-  return (
+  const renderIcon = (glyph?: LucideIcon) => (
     <span
       aria-hidden="true"
       data-widget-icon={override?.kind ?? (glyph ? "lucide" : "default")}
-      className={cn("inline-flex shrink-0 items-center justify-center leading-none select-none", className)}
+      className={cn(
+        "inline-flex shrink-0 items-center justify-center leading-none select-none",
+        className,
+      )}
       style={{ width: size, height: size }}
     >
-      {override ? <IdentityGlyph icon={override} size={size} fallback={fallback} /> : fallback}
+      {override ? (
+        <IdentityGlyph
+          icon={override}
+          size={size}
+          fallback={<PuzzleIcon className="size-full text-muted-foreground" />}
+        />
+      ) : (
+        createElement(glyph ?? PuzzleIcon, { className: "size-full text-muted-foreground" })
+      )}
     </span>
+  );
+  return (
+    <WidgetGlyphLookup icon={icon} fallback={renderIcon()}>
+      {renderIcon}
+    </WidgetGlyphLookup>
   );
 }
 
@@ -81,11 +107,6 @@ export function WidgetAppearanceFields({
   const [picker, setPicker] = useState(false);
   const [showDescription, setShowDescription] = useState(manifest !== undefined);
   const source = value?.icon ?? manifest?.icon;
-  const current = typeof source === "object" ? source : {
-    kind: "lucide" as const,
-    color: "gray" as const,
-    name: source && namedGlyph(source) ? source : "puzzle",
-  };
   const title = value?.title?.trim() || manifest?.title || gt`Widget`;
   const pickerLabel = gt`Choose widget icon`;
   const labelClass = compact ? "text-xs sm:text-xs" : undefined;
@@ -102,7 +123,8 @@ export function WidgetAppearanceFields({
               disabled={disabled}
               onClick={() => setShowDescription(true)}
             >
-              <PlusIcon className="size-3" />{gt`Add description`}
+              <PlusIcon className="size-3" />
+              {gt`Add description`}
             </InlineButton>
           )}
           {value?.icon && (
@@ -135,7 +157,10 @@ export function WidgetAppearanceFields({
               />
             }
           >
-            <WidgetIcon widget={{ appearance: value, manifest: manifest ?? null }} size={compact ? 16 : 18} />
+            <WidgetIcon
+              widget={{ appearance: value, manifest: manifest ?? null }}
+              size={compact ? 16 : 18}
+            />
           </SharedTooltipTrigger>
           <Input
             id={id}
@@ -175,23 +200,37 @@ export function WidgetAppearanceFields({
             disabled={disabled}
             rows={2}
             maxLength={WIDGET_LIMITS.maxDescriptionLength}
-            placeholder={value?.description === undefined ? gt`Let Echo write a description` : gt`No description`}
+            placeholder={
+              value?.description === undefined
+                ? gt`Let Echo write a description`
+                : gt`No description`
+            }
             value={value?.description ?? manifest?.description ?? ""}
             onChange={(event) => onChange({ ...value, description: event.target.value })}
           />
         </div>
       )}
       {picker && (
-        <Suspense fallback={null}>
-          <ProjectIconPickerDialog
-            pickerTitle={pickerLabel}
-            projectName={title}
-            current={current}
-            open
-            onOpenChange={setPicker}
-            onSelect={(icon) => onChange({ ...value, icon })}
-          />
-        </Suspense>
+        <WidgetGlyphLookup icon={source}>
+          {(glyph) => (
+            <ProjectIconPickerDialog
+              pickerTitle={pickerLabel}
+              projectName={title}
+              current={
+                typeof source === "object"
+                  ? source
+                  : {
+                      kind: "lucide",
+                      color: "gray",
+                      name: source && glyph ? source : "puzzle",
+                    }
+              }
+              open
+              onOpenChange={setPicker}
+              onSelect={(icon) => onChange({ ...value, icon })}
+            />
+          )}
+        </WidgetGlyphLookup>
       )}
     </div>
   );
@@ -214,7 +253,9 @@ export function EditWidgetAppearance({ widget }: { readonly widget: WidgetRecord
       await mutate(ECHO_RPC_METHODS.widgetsSetAppearance, { widgetId: widget.id, appearance });
       setOpen(false);
     } catch (reason) {
-      setError(reason instanceof Error ? reason.message : gt`Could not save this widget’s appearance.`);
+      setError(
+        reason instanceof Error ? reason.message : gt`Could not save this widget’s appearance.`,
+      );
     } finally {
       setSaving(false);
     }
@@ -257,7 +298,11 @@ export function EditWidgetAppearance({ widget }: { readonly widget: WidgetRecord
               disabled={saving}
               manifest={widget.manifest}
             />
-            {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
+            {error && (
+              <p role="alert" className="text-sm text-destructive">
+                {error}
+              </p>
+            )}
           </DialogPanel>
           <DialogFooter>
             <Button
@@ -268,12 +313,23 @@ export function EditWidgetAppearance({ widget }: { readonly widget: WidgetRecord
               data-widget-appearance-reset=""
               onClick={() => setDraft(null)}
             >
-              <RotateCcwIcon />{gt`Reset to defaults`}
+              <RotateCcwIcon />
+              {gt`Reset to defaults`}
             </Button>
-            <Button variant="outline" type="button" disabled={saving} onClick={() => setOpen(false)}>
+            <Button
+              variant="outline"
+              type="button"
+              disabled={saving}
+              onClick={() => setOpen(false)}
+            >
               {gt`Cancel`}
             </Button>
-            <Button type="button" data-widget-appearance-save="" disabled={saving} onClick={() => void save()}>
+            <Button
+              type="button"
+              data-widget-appearance-save=""
+              disabled={saving}
+              onClick={() => void save()}
+            >
               {saving ? gt`Saving…` : gt`Save`}
             </Button>
           </DialogFooter>

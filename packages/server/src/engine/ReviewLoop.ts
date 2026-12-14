@@ -14,11 +14,8 @@ import {
 } from "@echo/contracts";
 import { enforceEvidenceByteCap } from "../evidence/EvidenceResolver.ts";
 import type { GatewayDiffSnapshot, T3Gateway } from "../fleet/T3Gateway.ts";
-import {
-  canonicalJson,
-  sha256Hex,
-  type OrchestrationStore,
-} from "../persistence/OrchestrationStore.ts";
+import { canonicalJson, sha256Hex } from "../recordIdentity.ts";
+import type { OrchestrationStore } from "../persistence/OrchestrationStore.ts";
 import { redactCredentials } from "../redaction.ts";
 import type { EffectExecutor } from "./EffectExecutor.ts";
 import { reviewWorkerTitle, shortWorkerName } from "./actionTitles.ts";
@@ -138,7 +135,7 @@ function reviewIntent(store: OrchestrationStore, effect: EffectRecord) {
     !(effect.payload.kind === "launch_thread" && effect.payload.purpose === "review")
   )
     return null;
-  const source = effect.actionId ? store.getAction(effect.actionId)?.sourceRef : effect.id;
+  const source = effect.actionId ? store.actions.getAction(effect.actionId)?.sourceRef : effect.id;
   if (!source || effect.t3CommandId.startsWith("echo:undo:")) return null;
   const row = store.database.db
     .prepare("SELECT data FROM review_intent WHERE operation_id=?")
@@ -160,7 +157,8 @@ export function assertReviewDispatch(store: OrchestrationStore, effect: EffectRe
     (outcome && outcome !== "needs_approval") ||
     (launch ? meta.round : meta.round + 1) > Math.min(policy.reviewMaxRounds, meta.roundLimit) ||
     !currentTarget(store, meta, launch ? meta.round - 1 : meta.round) ||
-    (effect.actionId && store.getEffect(source as EffectId)?.payloadDigest !== effect.payloadDigest)
+    (effect.actionId &&
+      store.actions.getEffect(source as EffectId)?.payloadDigest !== effect.payloadDigest)
   )
     throw new Error("The review target or policy changed. Review the current worker changes.");
 }
@@ -173,7 +171,7 @@ export interface ReviewLoopResult {
 }
 
 /**
- * Automated review-until-clean state machine (Spec 5.5).
+ * Automated review-until-clean state machine.
  * When a managed `work` thread settles and `policy.reviewEnabled` is true:
  *   1. Launches a separate read-only `review` thread on the diff.
  *   2. When the review thread settles:
@@ -303,11 +301,11 @@ export class ReviewLoop {
           meta.round,
         ]),
       );
-    const existing = this.store.findActionByDedupeKey(dedupeKey);
+    const existing = this.store.actions.findActionByDedupeKey(dedupeKey);
     if (existing) return existing;
     const delayed = cause === "timeout";
     const step = cause === "launch" ? "the reviewer started" : "the worker received the findings";
-    return this.store.upsertAction("system:review_loop", {
+    return this.store.actions.upsertAction("system:review_loop", {
       spaceId: meta.spaceId,
       environmentId: meta.workEnvironmentId,
       threadId: meta.workThreadId,
@@ -389,7 +387,7 @@ export class ReviewLoop {
       .prepare("SELECT * FROM review_intent WHERE json_extract(data,'$.outcome') IS NULL")
       .all()) {
       const operationId = row.operation_id as EffectId;
-      const effect = this.store.getEffect(operationId);
+      const effect = this.store.actions.getEffect(operationId);
       if (effect) this.reconcile(operationId, JSON.parse(String(row.data)), effect);
     }
     for (const row of this.db
@@ -485,7 +483,7 @@ export class ReviewLoop {
       sha256Hex(
         JSON.stringify(["review", environmentId, threadId, revision, input.runId ?? round]),
       )) as EffectId;
-    const previousEffect = this.store.getEffect(operationId);
+    const previousEffect = this.store.actions.getEffect(operationId);
     if (previousEffect) {
       const pending = reviewIntent(this.store, previousEffect);
       if (pending && !pending.outcome) this.reconcile(operationId, pending.meta, previousEffect);
@@ -515,7 +513,7 @@ export class ReviewLoop {
     const current = () =>
       this.authorized(input) &&
       currentTarget(this.store, meta, round) &&
-      !this.store.getEffect(operationId);
+      !this.store.actions.getEffect(operationId);
     if (!current()) return skipped(round);
     const diff = await this.gateway.readThreadDiff(
       environmentId,
@@ -595,7 +593,7 @@ export class ReviewLoop {
       sha256Hex(
         JSON.stringify(["findings", environmentId, threadId, meta.revision, meta.round]),
       )) as EffectId;
-    const prior = this.store.getEffect(operationId);
+    const prior = this.store.actions.getEffect(operationId);
     if (prior) return this.reconcile(operationId, meta, prior);
 
     const digest = await this.gateway.readThreadDigest(
@@ -617,7 +615,7 @@ export class ReviewLoop {
       meta.sourceRunId ?? undefined,
     );
     if (!current()) return skipped(meta.round);
-    const pending = this.store.getEffect(operationId);
+    const pending = this.store.actions.getEffect(operationId);
     if (pending) return this.reconcile(operationId, meta, pending);
 
     const reply = redactCredentials(digest.latestReply.trim());
@@ -698,7 +696,7 @@ export class ReviewLoop {
       canonicalJson([meta.revision, meta.sourceRunId, meta.sourceEventId ?? null]),
     );
     const dedupeKey = `review:${scopedThreadIdentityKey(environmentId, threadId)}:r${roundCount}:${key}`;
-    const previous = this.store.findActionByDedupeKey(dedupeKey);
+    const previous = this.store.actions.findActionByDedupeKey(dedupeKey);
     if (previous) return previous;
     const evidence = enforceEvidenceByteCap(
       [
@@ -725,8 +723,8 @@ export class ReviewLoop {
     );
 
     const branchLabel = workerThreadTitle(diff.fromBranch, threadId);
-    const links = this.store.listOwnedWorkLinks(environmentId, threadId);
-    return this.store.upsertAction("system:review_loop", {
+    const links = this.store.goals.listOwnedWorkLinks(environmentId, threadId);
+    return this.store.actions.upsertAction("system:review_loop", {
       spaceId,
       checkId: links.length === 1 ? links[0]!.checkId : null,
       environmentId,

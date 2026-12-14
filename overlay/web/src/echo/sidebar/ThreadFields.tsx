@@ -1,4 +1,11 @@
-import { BrainIcon, InboxIcon, LayersIcon, ListChecksIcon, ShapesIcon, TargetIcon } from "lucide-react";
+import {
+  BrainIcon,
+  InboxIcon,
+  LayersIcon,
+  ListChecksIcon,
+  ShapesIcon,
+  TargetIcon,
+} from "lucide-react";
 import { SpaceIcon } from "../components/SpaceIcon";
 import { useGT } from "../t3";
 import { PendingBadge } from "./SidebarFields";

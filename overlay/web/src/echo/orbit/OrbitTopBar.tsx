@@ -1,4 +1,4 @@
-import { SpaceSettingsButton } from "../components/WorkspacePath";
+import { SpaceSettingsButton } from "../components/ScopePath";
 import {
   BOARD_TAB_ROW,
   BoardTab,
@@ -7,7 +7,7 @@ import {
 } from "../components/BoardTabs";
 import { ArrangeSpacesDialog } from "./ArrangeSpacesDialog";
 import { SpaceIcon } from "../components/SpaceIcon";
-import { selectBoardsForScope } from "@echo/client-runtime/state/boards";
+import { selectBoardsForScope } from "@echo/client/state/boards";
 import { ECHO_RPC_METHODS, type Board, type Space, type SpaceId } from "@echo/contracts";
 import { useNavigate } from "@tanstack/react-router";
 import {
@@ -333,7 +333,9 @@ export function OrbitBreadcrumbs({
           </span>
           <button
             type="button"
-            aria-current={level === "loose" || (level === "space" && atDefaultBoard) ? "page" : undefined}
+            aria-current={
+              level === "loose" || (level === "space" && atDefaultBoard) ? "page" : undefined
+            }
             aria-label={activeSpace.name}
             data-echo-workspace={activeSpace.record?.id}
             className={currentTitle ? "ob-crumb-scope" : undefined}

@@ -9,6 +9,12 @@ import type {
   WidgetSize,
 } from "@echo/contracts";
 
+/** The host deliberately omits endpoint addresses, grants and credential references. */
+export type WidgetEnvironmentSummary = Pick<
+  FleetEnvironment,
+  "environmentId" | "name" | "role" | "status" | "t3Version" | "lastSeenAt"
+>;
+
 export interface WidgetThreadSummary {
   readonly environmentId: EnvironmentId;
   readonly threadId: ThreadId;
@@ -42,11 +48,17 @@ export interface WidgetUsageSummary {
 }
 
 export interface WidgetT3ReadContext {
-  readonly threads: (filter?: { readonly status?: string }) => Promise<ReadonlyArray<WidgetThreadSummary>>;
-  readonly pullRequests: (filter?: { readonly state?: "open" | "closed" | "merged" }) => Promise<ReadonlyArray<WidgetPullRequestSummary>>;
-  readonly issues: (filter?: { readonly state?: "open" | "closed" }) => Promise<ReadonlyArray<WidgetIssueSummary>>;
+  readonly threads: (filter?: {
+    readonly status?: string;
+  }) => Promise<ReadonlyArray<WidgetThreadSummary>>;
+  readonly pullRequests: (filter?: {
+    readonly state?: "open" | "closed" | "merged";
+  }) => Promise<ReadonlyArray<WidgetPullRequestSummary>>;
+  readonly issues: (filter?: {
+    readonly state?: "open" | "closed";
+  }) => Promise<ReadonlyArray<WidgetIssueSummary>>;
   readonly usage: () => Promise<ReadonlyArray<WidgetUsageSummary>>;
-  readonly environments: () => Promise<ReadonlyArray<FleetEnvironment>>;
+  readonly environments: () => Promise<ReadonlyArray<WidgetEnvironmentSummary>>;
   readonly getState?: () => Promise<Record<string, unknown>>;
 }
 
@@ -54,12 +66,17 @@ export interface WidgetEchoReadContext {
   readonly spaces: () => Promise<ReadonlyArray<Space>>;
   readonly goals: () => Promise<ReadonlyArray<Goal>>;
   readonly checks: () => Promise<ReadonlyArray<GoalCheck>>;
-  readonly actions: (filter?: { readonly status?: Action["status"] }) => Promise<ReadonlyArray<Action>>;
+  readonly actions: (filter?: {
+    readonly status?: Action["status"];
+  }) => Promise<ReadonlyArray<Action>>;
   readonly getState?: () => Promise<Record<string, unknown>>;
 }
 
 export interface WidgetHttpContext {
-  readonly get: (url: string, headers?: Record<string, string>) => Promise<{
+  readonly get: (
+    url: string,
+    headers?: Record<string, string>,
+  ) => Promise<{
     readonly status: number;
     readonly text: string;
     readonly json: () => unknown;
@@ -73,7 +90,10 @@ export interface WidgetMcpContext {
 }
 
 export interface WidgetExecContext {
-  readonly run: (command: string, args: ReadonlyArray<string>) => Promise<{
+  readonly run: (
+    command: string,
+    args: ReadonlyArray<string>,
+  ) => Promise<{
     readonly exitCode: number;
     readonly stdout: string;
     readonly stderr: string;

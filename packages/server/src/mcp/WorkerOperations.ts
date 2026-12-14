@@ -1,7 +1,8 @@
 // oxlint-disable effecttsgo/global-timers -- Short foreground deadline for a durable operation.
 import type { EffectId, SpaceId, WakeId } from "@echo/contracts";
 import type { WakeDispatcher } from "../engine/WakeDispatcher.ts";
-import { newId, sha256Hex, type OrchestrationStore } from "../persistence/OrchestrationStore.ts";
+import { newId, sha256Hex } from "../recordIdentity.ts";
+import type { OrchestrationStore } from "../persistence/OrchestrationStore.ts";
 import { redactCredentials } from "../redaction.ts";
 import { nowIso } from "../time.ts";
 
@@ -44,6 +45,24 @@ export class WorkerOperations {
   constructor(store: OrchestrationStore, dispatcher: WakeDispatcher) {
     this.store = store;
     this.dispatcher = dispatcher;
+  }
+
+  // The executor journals an effect before contacting a worker. Also keep
+  // any approval or acceptance receipt if a later local write was interrupted.
+  private releaseUncommitted(
+    spaceId: SpaceId,
+    id: EffectId,
+    state: "running" | "failed" | "interrupted",
+  ) {
+    return (
+      this.store.database.db
+        .prepare(`DELETE FROM worker_operation
+        WHERE id=? AND space_id=? AND state=? AND effect_id=id
+          AND NOT EXISTS (SELECT 1 FROM effect_row WHERE id=worker_operation.effect_id)
+          AND NOT EXISTS (SELECT 1 FROM worker_command_receipt WHERE effect_id=worker_operation.effect_id)
+          AND NOT EXISTS (SELECT 1 FROM action WHERE source='orchestrator' AND source_ref=worker_operation.effect_id)`)
+        .run(id, spaceId, state).changes > 0
+    );
   }
 
   private finish(
@@ -141,45 +160,59 @@ export class WorkerOperations {
       effectId: id,
       reason: "Execution is pending. Return now. Echo will report the outcome.",
     };
-    const existing = db
-      .prepare(
-        "SELECT request_digest,response_json FROM worker_operation WHERE id=? AND space_id=?",
-      )
-      .get(id, spaceId);
-    if (existing && existing.request_digest && existing.request_digest !== digest)
-      throw new Error("This idempotency key was already used for a different request.");
-    if (existing)
-      return existing.response_json ? JSON.parse(String(existing.response_json)) : receipt;
-    const source = resolveSource?.();
-    if (source) {
-      const other = db
-        .prepare(`SELECT id FROM worker_operation
-       WHERE result_id=? AND item_id=? AND space_id=? AND owner_revision=?
-        AND state NOT IN ('failed','refused','worker_failed') LIMIT 1`)
-        .get(source.resultId, source.itemId, spaceId, source.ownerRevision);
-      if (other)
-        throw new Error(
-          "This task already has an operation. Check echo_read_operation with operationId " +
-            String(other.id) +
-            ".",
-        );
-    }
-    db.prepare(
-      `INSERT INTO worker_operation(id,space_id,tool,wake_id,created_at,effect_id,state,request_digest,result_id,item_id,owner_revision,prior_run_id)
-       VALUES(?,?,?,?,?,?,'running',?,?,?,?,?)`,
-    ).run(
-      id,
-      spaceId,
-      tool,
-      wakeId,
-      nowIso(),
-      id,
-      digest ?? null,
-      source?.resultId ?? null,
-      source?.itemId ?? null,
-      source?.ownerRevision ?? null,
-      source?.runId ?? null,
-    );
+    const replay = this.store.atomic(() => {
+      const existing = db
+        .prepare(
+          "SELECT state,request_digest,response_json FROM worker_operation WHERE id=? AND space_id=?",
+        )
+        .get(id, spaceId);
+      if (existing) {
+        // Detached calls expose a queued receipt. Keep the error readable until
+        // an explicit retry can atomically replace it with a new reservation.
+        const retry =
+          (existing.state === "failed" || existing.state === "interrupted") &&
+          this.releaseUncommitted(spaceId, id, existing.state);
+        if (!retry) {
+          if (existing.request_digest && existing.request_digest !== digest)
+            throw new Error("This idempotency key was already used for a different request.");
+          return {
+            value: existing.response_json ? JSON.parse(String(existing.response_json)) : receipt,
+          };
+        }
+      }
+      const source = resolveSource?.();
+      if (source) {
+        const other = db
+          .prepare(`SELECT id FROM worker_operation
+         WHERE result_id=? AND item_id=? AND space_id=? AND owner_revision=?
+          AND state NOT IN ('failed','refused','worker_failed') LIMIT 1`)
+          .get(source.resultId, source.itemId, spaceId, source.ownerRevision);
+        if (other)
+          throw new Error(
+            "This task already has an operation. Check echo_read_operation with operationId " +
+              String(other.id) +
+              ".",
+          );
+      }
+      db.prepare(
+        `INSERT INTO worker_operation(id,space_id,tool,wake_id,created_at,effect_id,state,request_digest,result_id,item_id,owner_revision,prior_run_id)
+         VALUES(?,?,?,?,?,?,'running',?,?,?,?,?)`,
+      ).run(
+        id,
+        spaceId,
+        tool,
+        wakeId,
+        nowIso(),
+        id,
+        digest ?? null,
+        source?.resultId ?? null,
+        source?.itemId ?? null,
+        source?.ownerRevision ?? null,
+        source?.runId ?? null,
+      );
+      return null;
+    });
+    if (replay) return replay.value;
     let detached = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const work = Promise.resolve()
@@ -192,25 +225,22 @@ export class WorkerOperations {
         },
         (error: unknown) => {
           if (!db.isOpen) return receipt;
-          if (!detached && !db.prepare("SELECT id FROM effect_row WHERE id=?").get(id)) {
-            this.finish(
-              spaceId,
-              id,
-              tool,
-              "failed",
-              { outcome: "failed", reason: "The command was not authorized." },
-              false,
-            );
-            throw error;
-          }
+          if (!detached && this.releaseUncommitted(spaceId, id, "running")) throw error;
+
+          const effect = db.prepare("SELECT status FROM effect_row WHERE id=?").get(id);
+          const uncertain = effect?.status === "executing" || effect?.status === "done";
+          const state = uncertain ? "unknown" : "failed";
+          const reason = error instanceof Error ? error.message : "Worker operation failed.";
           this.finish(
             spaceId,
             id,
             tool,
-            "failed",
+            state,
             {
-              outcome: "failed",
-              reason: error instanceof Error ? error.message : "Worker dispatch failed.",
+              outcome: state,
+              reason: uncertain
+                ? reason + " Check the original target before retrying. The command may have run."
+                : reason,
             },
             detached,
           );

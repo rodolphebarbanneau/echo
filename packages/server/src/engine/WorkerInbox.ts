@@ -14,7 +14,8 @@ import type {
   WakeRecord,
 } from "@echo/contracts";
 import { workerThreadTitle } from "@echo/contracts";
-import { sha256Hex, type OrchestrationStore } from "../persistence/OrchestrationStore.ts";
+import { sha256Hex } from "../recordIdentity.ts";
+import type { OrchestrationStore } from "../persistence/OrchestrationStore.ts";
 import { epochMillis, isoAt, nowIso } from "../time.ts";
 import { isPrivateSetup, redactCredentials } from "../redaction.ts";
 import { cutUtf16Safe } from "../mcp/mcpResponseBudget.ts";
@@ -165,7 +166,7 @@ export class WorkerInbox {
     );
     const checkIds =
       prior?.checkIds ??
-      this.store.listOwnedWorkLinks(environmentId, threadId).map((l) => l.checkId);
+      this.store.goals.listOwnedWorkLinks(environmentId, threadId).map((l) => l.checkId);
     const coverage = String(
       p.captureState ??
         (report.truncated ? "truncated" : reply || p.nativeOutput ? "complete" : "missing"),
@@ -235,7 +236,7 @@ export class WorkerInbox {
   jobs?: WorkerJobs;
 
   private checkDigest(id: GoalCheckId) {
-    const check = this.store.getCheck(id);
+    const check = this.store.goals.getCheck(id);
     return sha256Hex(
       JSON.stringify(
         check && [
@@ -296,7 +297,7 @@ export class WorkerInbox {
               ". Keep credentials in the user's browser.",
             checkIds[0],
           );
-          action = this.store.getAction(proposal.actionId) ?? undefined;
+          action = this.store.actions.getAction(proposal.actionId) ?? undefined;
         } catch {
           /* Always retain the manual path when assistance is unavailable. */
         }
@@ -321,22 +322,17 @@ export class WorkerInbox {
       const prior = this.db
         .prepare("SELECT id FROM action WHERE dedupe_key GLOB ? ORDER BY rowid DESC LIMIT 1")
         .get(key + ":*");
-      const native = this.store
-        .listActions()
+      const native = this.store.actions
+        .pendingNativeRequests(environmentId, threadId)
         .find(
           (a) =>
-            a.spaceId === spaceId &&
-            a.environmentId === environmentId &&
-            a.threadId === threadId &&
-            (a.status === "open" || a.status === "snoozed") &&
-            (a.source === "t3_request" || a.source === "t3_workflow") &&
-            itemKey("decision", a.ask) === itemKey("decision", item.text),
+            a.spaceId === spaceId && itemKey("decision", a.ask) === itemKey("decision", item.text),
         );
       const closed = item.allowCustom === false && !!item.options?.length && !privateStep;
       action =
         native ??
-        (prior && this.store.getAction(prior.id as ActionId)) ??
-        this.store.upsertAction("system:worker_report", {
+        (prior && this.store.actions.getAction(prior.id as ActionId)) ??
+        this.store.actions.upsertAction("system:worker_report", {
           spaceId,
           checkId: checkIds.length === 1 ? checkIds[0]! : null,
           environmentId,
@@ -419,9 +415,9 @@ export class WorkerInbox {
   }
 
   verificationCurrent(job: WorkerJob, checkId: GoalCheckId, afterProof = false) {
-    const check = this.store.getCheck(checkId);
+    const check = this.store.goals.getCheck(checkId);
     if (check?.status !== "active") return false;
-    const goal = this.store.getGoal(check.goalId);
+    const goal = this.store.goals.getGoal(check.goalId);
     if (goal?.status !== "active" && !(afterProof && check.met && goal?.status === "achieved"))
       return false;
     const row = this.db
@@ -433,7 +429,7 @@ export class WorkerInbox {
       !!row &&
       this.owns(row) &&
       reportOf(row).checks?.[checkId] === this.checkDigest(checkId) &&
-      this.store
+      this.store.goals
         .listOwnedWorkLinks(row.environment_id, row.thread_id)
         .some((link) => link.checkId === checkId)
     );
@@ -449,7 +445,7 @@ export class WorkerInbox {
         !this.verificationCurrent(job, result.checkId, true)
       )
         continue;
-      const check = this.store.getCheck(result.checkId);
+      const check = this.store.goals.getCheck(result.checkId);
       if (
         !check?.met ||
         check.proofKind !== "verifier" ||
@@ -774,7 +770,7 @@ export class WorkerInbox {
     if (outcome.kind === "action")
       return decisionState(this.store, row.space_id, outcome.reference);
     if (outcome.kind === "verification") {
-      const check = this.store.getCheck(outcome.reference as GoalCheckId);
+      const check = this.store.goals.getCheck(outcome.reference as GoalCheckId);
       return check?.met &&
         check.status === "active" &&
         check.proofAt &&
@@ -935,7 +931,7 @@ export class WorkerInbox {
           (i) =>
             i.disposition?.kind === "action" &&
             ["open", "snoozed"].includes(
-              this.store.getAction(i.disposition.reference as ActionId)?.status ?? "",
+              this.store.actions.getAction(i.disposition.reference as ActionId)?.status ?? "",
             ),
         ).length,
         handledAt: row.handled_at,
@@ -1038,7 +1034,7 @@ export class WorkerInbox {
     if (!reference && kind !== "handled" && kind !== "deferred")
       throw new Error("Reference the outcome for this item.");
     if (kind === "action" || kind === "blocked") {
-      const action = this.store.getAction(reference as ActionId);
+      const action = this.store.actions.getAction(reference as ActionId);
       if (
         !action ||
         action.spaceId !== spaceId ||
@@ -1082,7 +1078,7 @@ export class WorkerInbox {
       )
         throw new Error("Reference a committed worker operation in this Space.");
     } else if (kind === "verification") {
-      const check = this.store.getCheck(reference as GoalCheckId);
+      const check = this.store.goals.getCheck(reference as GoalCheckId);
       if (
         !check ||
         !reportOf(row).checkIds.includes(check.id) ||
@@ -1090,7 +1086,7 @@ export class WorkerInbox {
         check.status !== "active" ||
         !check.proofKind ||
         report.checks?.[check.id] !== this.checkDigest(check.id) ||
-        this.store.getGoal(check.goalId)?.spaceId !== spaceId ||
+        this.store.goals.getGoal(check.goalId)?.spaceId !== spaceId ||
         !check.proofAt ||
         check.proofAt < row.received_at ||
         !this.db
@@ -1353,7 +1349,7 @@ export class WorkerInbox {
             );
           })
           .join("\n\n");
-        const action = this.store.upsertAction("system:worker_report", {
+        const action = this.store.actions.upsertAction("system:worker_report", {
           spaceId,
           checkId: single ? (report.checkIds[0] ?? null) : null,
           environmentId: single ? first.environment_id : null,

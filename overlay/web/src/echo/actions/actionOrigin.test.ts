@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vite-plus/test";
-import { emptyEchoState, type EchoClientState } from "@echo/client-runtime/sync";
-import { selectActionsForThread, selectAllScopedActions } from "@echo/client-runtime/state/actions";
+import { emptyEchoState, type EchoClientState } from "@echo/client/sync";
+import { selectActionsForThread, selectAllScopedActions } from "@echo/client/state/actions";
 import type {
   Action,
   ActionId,

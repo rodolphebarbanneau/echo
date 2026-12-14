@@ -1,0 +1,59 @@
+---
+title: Threads and conversations
+description: Start a native conversation, choose where it runs and find it again after a handoff.
+---
+
+A thread keeps its messages, execution context and work history together. Use a thread for a specific task such as profiling Loftline's reference scene. Use the [Orchestrator](/docs/orchestration) when the request involves coordinating several tasks.
+
+## Start in the right place
+
+1. From Root or a Space, choose **New thread**. Pick a Project for repository work or **No project** for a scratch conversation. **Shift-click** **New thread** in an existing thread to reuse its Project.
+2. Check the selected environment, Project and Space in the draft. A Project shared with Kestrel can still host a Loftline thread. **Outside Spaces** keeps the conversation accessible at Root.
+3. Choose a provider, model and the available effort and permission options. These come from the target environment. Review the [provider defaults](/docs/providers) if a model is missing.
+4. For repository work, check the checkout and branch before sending. State the task, permitted changes and what the response should include.
+
+> Profile the 500-frame reference scene. Include the commit and the slowest frame in the report. Ask before changing files.
+
+The draft remains associated with its environment and thread as you navigate. Check the destination again after switching workspace or coming back from a draft.
+
+## Supply context and steer a run
+
+Use the attachment control or drop a supported file into the composer. Inspect the preview and remove sensitive or unrelated material before sending. A screenshot of the slow frame can help more than a large log. Supported inputs depend on the provider.
+
+For dictation, configure **Settings → Voice**, test the microphone and the transcription model, then use the voice control. Review the transcript before sending, especially paths and branch names. In the Echo Orchestrator composer you can also hold **Space** to talk where available.
+
+When the agent is busy, **Queue** saves a follow-up for later and **Steer** redirects the current run where supported. Choose the default in **Settings → Chat → Follow-up behavior**. Review the live thread for approvals and questions before sending more work.
+
+## Isolate changes with a worktree
+
+A Git worktree gives a task its own checkout and branch. Use it if another worker is already editing the same files.
+
+- In a new Project thread, select a worktree and check the starting branch. Confirm the new path before making changes.
+- Use the thread's native terminal and changes panel to inspect the branch, diff and tests. Open linked pull requests to review feedback.
+- Before archiving or cleaning up, preserve uncommitted changes. Check **Settings → Worktrees** for cleanup and location preferences. A second thread using the original checkout can see edits made directly in that checkout.
+
+## Find a conversation
+
+Click the thread title to switch conversations in its Project. For a wider search, return to **Root**, clear the Project filter and search the sidebar. Expand **Active**, which can start collapsed. Check **Pinned** if you pinned the thread.
+
+| Section | What to look for |
+| --- | --- |
+| **Working** | Threads currently doing work, when this section is enabled. |
+| **Active** | Ongoing conversations you can return to, including ones waiting between turns. |
+| **Snoozed** | Threads deferred until later. Wake one to return sooner. |
+| **Settled** | Work you've put aside as finished or that settled automatically. New activity can bring it back. |
+| **Archive** in Settings | Older archived threads. Check this before creating a replacement. |
+
+Snoozing a thread organizes your sidebar. To defer a particular decision, [snooze the Action](/docs/actions). To stop execution, use the run's stop control.
+
+## Group related threads
+
+On a supported environment, turn on **Settings → Labs → Thread groups**. Right-click a thread and choose **Add to group…**. If groups already exist, choose **Add to group** and select a group or **New group…**. Use **Move to group** or **Remove from group** to reorganize. Groups are enabled per machine, and its agents can also read and change them. Turning the feature off hides group organization while preserving membership.
+
+## Consult a side chat
+
+Open the Orchestrator's **Side chats → New side chat** to explore the current conversation privately. For example, ask whether a lower mean frame time could hide occasional stalls. Choose **Send to Orchestrator draft** to review a reply before sharing it. Where available, attach a selected reply to an Action answer.
+
+Private here means the conversation stays separate from the main flow until you share a reply. The side chat can read context and uses an agent. Keep passwords and tokens out of it.
+
+For older Orchestrator conversations, open **History**, search dates and previews and choose **Load older conversations** if needed. Earlier sessions open read-only. Choose **Return to live** to send another message.

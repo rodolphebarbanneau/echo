@@ -1,4 +1,4 @@
-import type { EchoClientState } from "@echo/client-runtime/sync";
+import type { EchoClientState } from "@echo/client/sync";
 import {
   scopedThreadIdentityKey,
   workerThreadTitle,

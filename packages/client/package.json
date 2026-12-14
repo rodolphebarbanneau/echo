@@ -1,0 +1,56 @@
+{
+  "name": "@echo/client",
+  "version": "0.1.0-alpha.9",
+  "license": "MIT",
+  "private": true,
+  "type": "module",
+  "exports": {
+    "./connection": {
+      "types": "./src/connection/EchoConnection.ts",
+      "import": "./src/connection/EchoConnection.ts"
+    },
+    "./sync": {
+      "types": "./src/sync/changeFeed.ts",
+      "import": "./src/sync/changeFeed.ts"
+    },
+    "./state/actions": {
+      "types": "./src/state/actions.ts",
+      "import": "./src/state/actions.ts"
+    },
+    "./state/goals": {
+      "types": "./src/state/goals.ts",
+      "import": "./src/state/goals.ts"
+    },
+    "./state/spaces": {
+      "types": "./src/state/spaces.ts",
+      "import": "./src/state/spaces.ts"
+    },
+    "./state/policy": {
+      "types": "./src/state/policy.ts",
+      "import": "./src/state/policy.ts"
+    },
+    "./state/boards": {
+      "types": "./src/state/boards.ts",
+      "import": "./src/state/boards.ts"
+    },
+    "./state/widgets": {
+      "types": "./src/state/widgets.ts",
+      "import": "./src/state/widgets.ts"
+    },
+    "./state/fleet": {
+      "types": "./src/state/fleet.ts",
+      "import": "./src/state/fleet.ts"
+    }
+  },
+  "scripts": {
+    "typecheck": "effect-tsgo tsrs --noEmit",
+    "test": "vp test run --config ../../vite.config.ts --dir ."
+  },
+  "dependencies": {
+    "@echo/contracts": "workspace:*",
+    "effect": "catalog:"
+  },
+  "devDependencies": {
+    "vite-plus": "catalog:"
+  }
+}

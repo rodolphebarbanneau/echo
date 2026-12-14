@@ -2,13 +2,14 @@ import type { EnvironmentId } from "@echo/contracts";
 import { describe, expect, it } from "vite-plus/test";
 import {
   PROFILE_KEY,
-  LEGACY_KEY,
+  V1_SELECTION_KEY,
   emptyProfile,
   parseProfile,
   readProfile,
   recoverProfile,
   resumableSetup,
   safeLocation,
+  upgradeV1Selection,
   windowSelection,
   withEntry,
   writeProfile,
@@ -44,20 +45,57 @@ describe("workspace profile", () => {
       state: { preferredMasterEnvironmentId: remote },
       version: 1,
     });
-    storage.setItem(LEGACY_KEY, previous);
+    storage.setItem(V1_SELECTION_KEY, previous);
     const migrated = readProfile(storage);
-    expect(storage.getItem(LEGACY_KEY + ".backup")).toBe(previous);
-    expect(storage.getItem(LEGACY_KEY)).toBeNull();
+    expect(storage.getItem(V1_SELECTION_KEY + ".backup")).toBe(previous);
+    expect(storage.getItem(V1_SELECTION_KEY)).toBeNull();
     expect(migrated.selected).toBe(remote);
-    storage.setItem(LEGACY_KEY, previous);
+    storage.setItem(V1_SELECTION_KEY, previous);
     expect(readProfile(storage)).toEqual(migrated);
-    expect(storage.getItem(LEGACY_KEY)).toBeNull();
+    expect(storage.getItem(V1_SELECTION_KEY)).toBeNull();
     const both = withEntry(migrated, local, { name: "Personal" });
     writeProfile(storage, both);
     expect(readProfile(storage).selected).toBe(remote);
     expect(windowSelection(both, local)).toBe(local);
     expect(windowSelection(both, null)).toBe(remote);
     expect(windowSelection(both, "unknown")).toBe(remote);
+  });
+
+  it("validates the old selection before migration and verifies both writes before cleanup", () => {
+    const selection = JSON.stringify({
+      version: 1,
+      state: { preferredMasterEnvironmentId: remote },
+    });
+    const preview = upgradeV1Selection(selection);
+    expect(preview).toMatchObject({ selected: remote, setup: null, entries: [{ id: remote }] });
+    for (const failedKey of [V1_SELECTION_KEY + ".backup", PROFILE_KEY]) {
+      const storage = device();
+      storage.setItem(V1_SELECTION_KEY, selection);
+      const interrupted = {
+        ...storage,
+        setItem(key: string, value: string) {
+          if (key !== failedKey) storage.setItem(key, value);
+        },
+      };
+      expect(() => readProfile(interrupted)).toThrow("Could not save");
+      expect(storage.getItem(V1_SELECTION_KEY)).toBe(selection);
+      expect(storage.getItem(PROFILE_KEY)).toBeNull();
+      expect(readProfile(storage)).toEqual(preview);
+      expect(storage.getItem(V1_SELECTION_KEY)).toBeNull();
+    }
+  });
+
+  it("leaves a damaged list in place if its single-host backup is invalid", () => {
+    const storage = device();
+    storage.setItem(PROFILE_KEY, "{");
+    storage.setItem(V1_SELECTION_KEY + ".backup", '{"version":1,"state":{}}');
+    expect(() => recoverProfile(storage, false)).toThrow("Invalid previous workspace selection");
+    expect(storage.getItem(PROFILE_KEY)).toBe("{");
+    expect(storage.getItem(V1_SELECTION_KEY)).toBeNull();
+    const backup = JSON.stringify({ version: 1, state: { preferredMasterEnvironmentId: remote } });
+    storage.setItem(V1_SELECTION_KEY + ".backup", backup);
+    expect(recoverProfile(storage, false)).toEqual(upgradeV1Selection(backup));
+    expect(storage.getItem(V1_SELECTION_KEY + ".backup")).toBe(backup);
   });
 
   it("restores only known locations and never copies invitation data", () => {

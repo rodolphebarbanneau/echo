@@ -5,7 +5,11 @@ import { hasRunningWake } from "../sidebar/scope";
 import { Badge, Button, Kbd, SharedTooltipTrigger, Spinner, useThreadHasUnsentDraft } from "../t3";
 import { requestComposerEntry } from "./composerEntry";
 import { FloatingComposerSurface } from "./FloatingComposerSurface";
-import { conversationBadges, conversationStatus, pendingConversationRequest } from "./threadSession";
+import {
+  conversationBadges,
+  conversationStatus,
+  pendingConversationRequest,
+} from "./threadSession";
 import { useOrchestratorSession } from "./useOrchestratorSession";
 
 /** The board is an entry point. Only the full conversation owns an editor. */
@@ -22,14 +26,19 @@ export function FloatingOrchestratorComposer({
   readonly background: boolean;
   readonly onOpenConversation: () => void;
 }) {
-  const { state, status, activeMasterEnvironmentId } = useEcho();
+  const { state, status, activeHostEnvironmentId } = useEcho();
   const { threadShell, liveThreadRef, pending, ensureError } = useOrchestratorSession(spaceId, {
     background,
   });
   const draft = useThreadHasUnsentDraft(liveThreadRef) || Boolean(pending?.draft);
   const orbit = variant === "orbit";
   const request = pendingConversationRequest(threadShell);
-  const activity = conversationStatus(threadShell, hasRunningWake(state, spaceId), status, !!ensureError);
+  const activity = conversationStatus(
+    threadShell,
+    hasRunningWake(state, spaceId),
+    status,
+    !!ensureError,
+  );
   const [statusLabel, variantColor] = conversationBadges[activity];
   const label =
     request === "approval"
@@ -41,7 +50,7 @@ export function FloatingOrchestratorComposer({
           : placeholder;
   const open = (voice: boolean) => {
     if (background) return;
-    requestComposerEntry(activeMasterEnvironmentId, spaceId, voice);
+    requestComposerEntry(activeHostEnvironmentId, spaceId, voice);
     onOpenConversation();
   };
 

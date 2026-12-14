@@ -1,0 +1,75 @@
+---
+title: Workspaces
+description: Host work on your computer or a server, connect to an existing workspace and switch without moving your data.
+---
+
+A workspace owns Root, its Spaces, Goals, Actions, Boards and Orchestrators. Each workspace has one host. Use separate workspaces when work needs separate hosts, access or data. Use [Spaces](/docs/spaces) when work should share a queue and participate in the same overview.
+
+## Host on this computer
+
+1. On a fresh desktop choose **Create a workspace**. In a configured window use the avatar menu and **Create workspace**.
+2. Enter **Workspace name**, choose **This computer** and select **Create workspace**. Echo prepares an isolated host.
+3. On **Connect your agents**, configure a provider or choose **Continue without an agent**.
+4. Open Root. The **Get started** checklist lets you add a Space, Project, machine, agent and Goal in any order. Dismiss steps you don't need.
+
+![Create a workspace with Northlight entered as the workspace name and This computer selected](/screenshots/workspace-create.webp)
+
+*The workspace name appears on connected devices. The host choice determines which computer needs to stay awake.*
+
+If you need access while your laptop sleeps, consider a separate server.
+
+## Connect to an existing host
+
+Use **Connect to a workspace** on first launch or **Connect to workspace** in the avatar menu. Select a saved machine or **Connect another machine**. Use the private pairing link, host and code, QR option where available, or a supported SSH connection.
+
+On **Verify workspace**, check the workspace, host, address and access. Choose **Connect**. Leave **Allow this workspace to run work on this computer** off unless you want this computer to supply agents and Projects. Browsers and phones can operate the workspace through an [invitation](/docs/machines).
+
+If local execution setup fails, **Continue without local execution** keeps the workspace available. Review **Settings → Environments** later.
+
+## Set up a server
+
+Choose **Create a workspace → Another machine**. Echo checks the machine you select. If it already hosts a workspace, use **Connect to existing workspace** or **Set up a separate workspace**.
+
+For a new deployment, choose **Set up a new server**. You'll need an Echo checkout, a server with Docker and a working HTTPS address.
+
+1. Enter a workspace name, a **Public HTTPS address** without a path and an unused **Local port**. Supply a trusted **SSH destination** if running from your own computer.
+2. Route HTTPS and WebSocket traffic from that address to the selected loopback port on the server.
+3. Review the generated commands. Run them in Bash from the indicated checkout. With SSH, the installer also checks the identity at the public address.
+4. Generate the one-time pairing link in a private terminal. When replacing the local address with your public origin, keep the full pairing fragment intact.
+5. Choose **Connect and verify**. Check the identity before continuing. Use **Sharing & access** for other devices.
+
+Keep each server workspace on its own volume, port and origin. For different owners, isolate system accounts, credentials and access to Docker. The [deployment guide](https://github.com/rodolphebarbanneau/echo/tree/main/deploy) covers service launchers and multiple containers.
+
+## Switch workspaces and windows
+
+Open the avatar menu in the standard view or Orbit and select a workspace. With more than six workspaces, use **Search workspaces** to narrow the list. Echo verifies the target before switching. If it can't connect, your current workspace stays open.
+
+![Workspace menu with Northlight and Playground, plus controls to create, connect or manage workspaces](/screenshots/workspace-switch.webp)
+
+*The check mark identifies the current workspace. Select Northlight to switch back from Playground.*
+
+Each window remembers its location for each workspace. You can keep different workspaces open in separate windows. Drafts stay with their native thread and environment. Switching leaves hosts running and the work in its original workspace. On a fresh launch, check the selected workspace before sending a message.
+
+## Manage identity and availability
+
+In **Settings → Workspaces**, select a workspace. Under **Advanced**, compare **Workspace identity** and **Last connected** if two entries have similar names. A renamed host retains its identity.
+
+| Control | When to use it |
+| --- | --- |
+| **Name** and **Workspace icon** | As a connected administrator, enter a shared name and emoji or initials, then **Save**. Clear the icon for the automatic mark. |
+| **Host this workspace on this computer** | Start or stop this local host. Stopping can interrupt work and disconnects every device. |
+| **Start automatically when I sign in** | Enable while the local host is running to start it at sign-in. Leaving it off skips sign-in startup. Opening Echo manually can still resume hosts you left running. Worker startup is separate. |
+| **Environments** | Manage direct machine connections and execution grants. |
+| **Sharing & access** | Review or revoke access from devices. |
+
+On Windows and Linux, choose **Keep running** when closing the main window to continue hosting. Reopen from the tray. If the tray is unavailable the window can minimize. On macOS use the Dock. Quitting Echo stops desktop-managed services. Putting the host to sleep interrupts availability.
+
+## Remove or recover a workspace
+
+**Remove from this device** forgets a remote entry on this device. The host keeps running. Review direct machine access separately.
+
+For a local workspace, stop the host and enter its name under **Delete local workspace**. If the host is unavailable, look for **Archive local workspace**. Both controls archive the entry and keep any existing files and backups. Archiving creates no new backup.
+
+To bring the entry back, select the archived workspace and choose **Recovery → Recover**. Hosting stays stopped until you start it. If files are missing or damaged, keep the original directory and follow the [recovery steps](/docs/backup#recover-a-missing-entry) before restarting.
+
+For a saved snapshot, use [Backup and restore](/docs/backup). For an unavailable workspace, use [connection recovery](/docs/troubleshooting#my-workspace-is-unavailable).

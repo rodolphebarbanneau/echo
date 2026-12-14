@@ -1,0 +1,172 @@
+/* ==========================================================================
+   Bottom T3 Code Utility Footer Chrome (.ob-footer-chrome)
+   Utility icons (Settings, PRs, Issues, Usage) sit bottom-left aligned
+   pixel-for-pixel with T3 Code's SidebarFooter (`--sidebar-content-inset`).
+   The Update pill (`ml-auto`) anchors symmetrically in the bottom-right
+   corner aligned with the top-right chrome (`--workspace-gutter-end`).
+   ========================================================================== */
+
+.ob-footer-chrome {
+  position: absolute;
+  left: var(--sidebar-content-inset, 0.5rem);
+  right: var(--echo-chrome-edge-end, 12px);
+  bottom: var(--sidebar-content-inset, 0.5rem);
+  z-index: 33;
+  font-size: 14px;
+  line-height: normal;
+  pointer-events: none;
+}
+
+.ob-footer-chrome [data-slot="sidebar-footer"] {
+  padding: 0;
+  gap: 0.5rem;
+  background: transparent;
+  pointer-events: none;
+}
+
+.ob-footer-chrome [data-slot="sidebar-footer"] > :not([data-slot="sidebar-menu"]) {
+  max-width: var(--sidebar-width, 16rem);
+  align-self: flex-end;
+  pointer-events: auto;
+}
+
+.ob-footer-chrome [data-slot="sidebar-menu"] {
+  width: 100%;
+  pointer-events: none;
+}
+
+.ob-footer-chrome [data-slot="sidebar-menu-item"],
+.ob-footer-chrome [role="alert"] {
+  pointer-events: auto;
+}
+
+.ob-root.small .ob-footer-chrome,
+.ob-root.turn .ob-footer-chrome {
+  display: none;
+}
+
+@media (max-width: 900px) {
+  .ob-footer-chrome {
+    display: none;
+  }
+}
+
+/* ==========================================================================
+   Responsive & Portrait Rules (.turn, .small)
+   ========================================================================== */
+
+.ob-root.turn .ob-space-layout {
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: auto minmax(0, 1fr);
+}
+
+.ob-root.turn .ob-space-side {
+  padding: calc(var(--u) * 1.4) calc(var(--u) * 3.5) 0;
+}
+
+/* One scroll area keeps evidence and answers reachable even with a soft keyboard. */
+.ob-stage-wrap[data-stacked] .ob-stage {
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+}
+
+.ob-stage-wrap[data-stacked] .ob-stage-left,
+.ob-stage-wrap[data-stacked] .ob-stage-right {
+  flex: none;
+  height: auto;
+  overflow: visible;
+  margin: 0 auto;
+  width: 100%;
+  max-width: var(--chat-content-max-width);
+  padding: calc(var(--u) * 2.4) 0;
+}
+
+.ob-stage-wrap[data-stacked] .ob-stage-right {
+  border-top: 1px solid var(--ob-border);
+}
+
+.ob-stage-wrap[data-stacked]:not([data-answering]) .ob-stage-right {
+  padding-bottom: calc(var(--u) * 15);
+}
+
+@media (max-width: 620px) {
+  .ob-crumb:has(> .ob-crumb-sep) .ob-root-link b,
+  [data-orbit-utility-header] .ob-root-link b,
+  .ob-crumb-parent,
+  .ob-crumb-scope:has(svg, img, [data-space-icon]) .ob-crumb-label,
+  .ob-crumb-sep:has(+ .ob-crumb-parent),
+  .ob-top-right .ob-clock {
+    display: none;
+  }
+}
+
+/* Keep the Space icon available to return to its board when history is hidden. */
+@media (max-width: 480px) {
+  .ob-crumb [data-echo-title-switcher] > span:has(> svg) {
+    display: none;
+  }
+}
+
+.ob-root.small .ob-hd {
+  width: calc(100% - var(--u) * 5);
+  top: max(calc(var(--u) * 5.2), var(--workspace-topbar-height, 52px));
+}
+
+.ob-root.small .ob-hd h1 {
+  font-size: calc(var(--u) * 2.7);
+  line-height: 1.18;
+  margin-top: 0;
+}
+
+.ob-root.small .ob-then {
+  font-size: calc(var(--u) * 1.55);
+  line-height: 1.45;
+  margin-top: calc(var(--u) * 0.7);
+}
+
+.ob-root.small .ob-lost {
+  margin-top: calc(var(--u) * 0.8);
+}
+
+.ob-root.small .ob-stage-hd h1 {
+  font-size: calc(var(--u) * 3);
+  max-width: none;
+}
+
+.ob-root.small .ob-sug {
+  font-size: calc(var(--u) * 1.55);
+  gap: calc(var(--u) * 0.85);
+  padding: calc(var(--u) * 0.55) calc(var(--u) * 1.1);
+}
+
+.ob-root.small .ob-sug kbd {
+  display: none;
+}
+
+/* ==========================================================================
+   Reduced Motion
+   ========================================================================== */
+
+@media (prefers-reduced-motion: reduce) {
+  .ob-root *,
+  .ob-root *::before,
+  .ob-root *::after,
+  .ob-pick-content,
+  .ob-pick-content * {
+    animation-duration: 0.001ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.001ms !important;
+    scroll-behavior: auto !important;
+  }
+
+  .ob-cap .a.shimmer,
+  .ob-cap-body.shimmer {
+    animation: none;
+    background-image: none;
+    -webkit-background-clip: border-box;
+    background-clip: border-box;
+    color: var(--ob-label);
+  }
+}

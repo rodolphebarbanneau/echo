@@ -1,6 +1,6 @@
 import type { SpaceId } from "@echo/contracts";
-import { selectActiveSpaces } from "@echo/client-runtime/state/spaces";
-import type { EchoClientState } from "@echo/client-runtime/sync";
+import { selectActiveSpaces } from "@echo/client/state/spaces";
+import type { EchoClientState } from "@echo/client/sync";
 import { useEffect, useState } from "react";
 import { createStore } from "zustand";
 import {
@@ -33,8 +33,8 @@ import {
   type OrbitWorldPoint,
 } from "../orbit/orbitTypes";
 
-export function orbitLayoutStorageKey(masterId: string): string {
-  return "echo_orbit_layout_v2:" + encodeURIComponent(masterId);
+export function orbitLayoutStorageKey(hostId: string): string {
+  return "echo_orbit_layout_v2:" + encodeURIComponent(hostId);
 }
 
 interface PersistedOrbitLayout {
@@ -180,7 +180,7 @@ function migrateOrbitLayout(
   });
   try {
     storage.setItem(storageKey, migrated);
-    storage.removeItem("echo_orbit_layout_v1");
+    if (storage.getItem(storageKey) === migrated) storage.removeItem("echo_orbit_layout_v1");
   } catch {
     // Private storage may be read-only. Use the migrated in-memory layout this session.
   }
@@ -205,14 +205,14 @@ function migrateRootScope(layout: Record<string, unknown>, storageKey: string): 
   }
 }
 
-function saveLayout(storageKey: string, state: PersistedOrbitLayout): boolean {
+function saveLayout(storageKey: string, state: PersistedOrbitLayout, verify = false): boolean {
   try {
     const { layoutMode, placesByScope, orderByScope, spaceOutline } = state;
-    window.localStorage.setItem(
-      storageKey,
-      JSON.stringify({ layoutMode, placesByScope, orderByScope, spaceOutline }),
-    );
-    return true;
+    const raw = JSON.stringify({ layoutMode, placesByScope, orderByScope, spaceOutline });
+    window.localStorage.setItem(storageKey, raw);
+    // Only migration removes another source after saving. Ordinary drag
+    // updates must not pay for a second synchronous storage operation.
+    return !verify || window.localStorage.getItem(storageKey) === raw;
   } catch {
     return false;
   }
@@ -226,8 +226,8 @@ function migrateGroups(
   raw: unknown,
   knownSpaces?: ReadonlySet<SpaceId>,
 ): PersistedOrbitLayout {
-  const masterId = decodeURIComponent(key.slice(orbitLayoutStorageKey("").length));
-  const scope = JSON.stringify([masterId, null, "spaces"]);
+  const hostId = decodeURIComponent(key.slice(orbitLayoutStorageKey("").length));
+  const scope = JSON.stringify([hostId, null, "spaces"]);
   const storage = window.localStorage;
   let previous: Record<string, unknown> = {};
   try {
@@ -262,7 +262,11 @@ function migrateGroups(
     ...(Object.keys(root).length ? { placesByScope: { ...layout.placesByScope, root } } : {}),
     spaceOutline,
   };
-  if ((raw || spaceOutline.length) && saveLayout(key, next) && Object.hasOwn(previous, scope)) {
+  if (
+    (raw || spaceOutline.length) &&
+    saveLayout(key, next, true) &&
+    Object.hasOwn(previous, scope)
+  ) {
     delete previous[scope];
     try {
       if (Object.keys(previous).length)
@@ -340,7 +344,7 @@ function nextClusterDefaultName(existing: ReadonlyArray<OrbitCluster>): string {
   return `Group ${n}`;
 }
 
-export interface CreateClusterOptions {
+interface CreateClusterOptions {
   readonly name?: string | undefined;
   readonly at?: OrbitWorldPoint | undefined;
   readonly scope?: string | undefined;
@@ -383,11 +387,8 @@ export interface OrbitLayoutState extends PersistedOrbitLayout {
   readonly resetAll: () => void;
 }
 
-export function createOrbitLayoutStore(
-  masterId: string | null,
-  knownSpaces?: ReadonlySet<SpaceId>,
-) {
-  const key = masterId ? orbitLayoutStorageKey(masterId) : null;
+export function createOrbitLayoutStore(hostId: string | null, knownSpaces?: ReadonlySet<SpaceId>) {
+  const key = hostId ? orbitLayoutStorageKey(hostId) : null;
   const initial = key ? readPersistedOrbitLayout(key, knownSpaces) : DEFAULT_PERSISTED;
   let known = knownSpaces;
   let pinned: ReadonlySet<string> | undefined;
@@ -553,8 +554,8 @@ export function createOrbitLayoutStore(
 
 // Share the layout even when Orbit is not mounted. Never adopt another Master's
 // browser data while the initial snapshot is still loading.
-export function useMasterLayout(masterId: string | null, state: EchoClientState) {
-  const owner = state.hydrated ? masterId : null;
+export function useWorkspaceLayout(hostId: string | null, state: EchoClientState) {
+  const owner = state.hydrated ? hostId : null;
   const [layout, setLayout] = useState(() => ({
     owner,
     store: createOrbitLayoutStore(owner, new Set(state.spaces.keys())),

@@ -6,6 +6,7 @@ import {
   DEFAULT_ORCHESTRATOR_PROFILE,
   DEFAULT_SPACE_BUDGETS,
   orchestratorTitle,
+  EchoRpcError,
   type SpaceId,
   type EnvironmentId,
   type FleetEvent,
@@ -15,8 +16,9 @@ import {
   type WakeRecord,
 } from "@echo/contracts";
 import type { FleetMirror } from "../fleet/FleetMirror.ts";
-import type { T3Gateway } from "../fleet/T3Gateway.ts";
-import { newId, type OrchestrationStore } from "../persistence/OrchestrationStore.ts";
+import { isWakeNotDelivered, type T3Gateway } from "../fleet/T3Gateway.ts";
+import { newId } from "../recordIdentity.ts";
+import type { OrchestrationStore, PendingWake } from "../persistence/OrchestrationStore.ts";
 import { WorkerInbox } from "./WorkerInbox.ts";
 import type { Budgets } from "./Budgets.ts";
 import type { OrchestratorThreads } from "./OrchestratorThreads.ts";
@@ -27,26 +29,64 @@ import {
 } from "./WakePacket.ts";
 
 interface PendingBucket {
-  requests: Array<{ reason: string; events: readonly FleetEvent[]; receipt: string | null }>;
+  requests: PendingWake[];
   firstEnqueuedAtMs: number;
   timer: ReturnType<typeof setTimeout> | null;
+}
+
+interface ParkedDelivery {
+  readonly wake: WakeRecord;
+  readonly requests: readonly PendingWake[];
+}
+
+function nextBatch(requests: readonly PendingWake[]) {
+  const batch: PendingWake[] = [];
+  let size = 0;
+  for (const request of requests) {
+    size += Math.max(1, request.events.length);
+    if (size > 10) break;
+    batch.push(request);
+  }
+  return batch;
+}
+
+function uncertainKey(wake: WakeRecord) {
+  return `wake_delivery:${wake.spaceId ?? "root"}:check:${wake.id}`;
+}
+
+/** Consecutive delivery failures of one scope. Cleared by the next delivered wake. */
+interface DeliveryHold {
+  failures: number;
+  /** No attempt before this instant, whatever asks for one. */
+  retryAt: number;
+  alertKey: string | null;
 }
 
 export interface WakeDispatcherOptions {
   readonly coalesceMs?: number;
   readonly maxCoalesceMs?: number;
   readonly inFlightTtlMs?: number;
+  /** First delay after a failed delivery. Doubles per consecutive failure. */
+  readonly deliveryRetryMs?: number;
+  readonly maxDeliveryRetryMs?: number;
+  /** Timer-driven attempts per outage. Later attempts need new work, and stay paced. */
+  readonly maxDeliveryAttempts?: number;
   /** Share first conversation creation with interactive opens in the same scope. */
   readonly ensureInitialThread?: (spaceId: SpaceId | null) => Promise<ThreadId>;
 }
 
 const DEFAULT_IN_FLIGHT_TTL_MS = 15 * 60 * 1000;
+const DEFAULT_DELIVERY_RETRY_MS = 30_000;
+const DEFAULT_MAX_DELIVERY_RETRY_MS = 15 * 60 * 1000;
+const DEFAULT_MAX_DELIVERY_ATTEMPTS = 5;
 
 /**
- * Coalesced, single-in-flight wake dispatcher for space & Root orchestrators (Spec 5.3, 9.2).
+ * Coalesced, single-in-flight wake dispatcher for space & Root orchestrators.
  * - Coalesces events for 5s (max 30s).
  * - Guarantees at most one in-flight wake per space; never steers a running orchestrator turn.
  * - Enforces per-space hourly & daily wake budgets before waking.
+ * - A wake that provably never left is retried with backoff, a bounded number of times, and
+ *   costs no budget. Only a person can release an unconfirmed batch for another attempt.
  */
 export class WakeDispatcher {
   private readonly store: OrchestrationStore;
@@ -59,6 +99,11 @@ export class WakeDispatcher {
   private readonly coalesceMs: number;
   private readonly maxCoalesceMs: number;
   private readonly inFlightTtlMs: number;
+  private readonly deliveryRetryMs: number;
+  private readonly maxDeliveryRetryMs: number;
+  private readonly maxDeliveryAttempts: number;
+  private readonly parked = new Map<string, ParkedDelivery>();
+  private readonly holds = new Map<SpaceId | null, DeliveryHold>();
   private readonly ensureInitialThread: WakeDispatcherOptions["ensureInitialThread"];
   private readonly buckets = new Map<SpaceId | null, PendingBucket>();
   private readonly inFlight = new Map<
@@ -66,6 +111,7 @@ export class WakeDispatcher {
     {
       readonly wake: WakeRecord;
       readonly startedAtMs: number;
+      readonly batch?: readonly PendingWake[];
       readonly early?: Map<RunId, "failed" | "settled">;
     }
   >();
@@ -91,22 +137,30 @@ export class WakeDispatcher {
     this.coalesceMs = options?.coalesceMs ?? 5_000;
     this.maxCoalesceMs = options?.maxCoalesceMs ?? 30_000;
     this.inFlightTtlMs = options?.inFlightTtlMs ?? DEFAULT_IN_FLIGHT_TTL_MS;
+    this.deliveryRetryMs = options?.deliveryRetryMs ?? DEFAULT_DELIVERY_RETRY_MS;
+    this.maxDeliveryRetryMs = options?.maxDeliveryRetryMs ?? DEFAULT_MAX_DELIVERY_RETRY_MS;
+    this.maxDeliveryAttempts = options?.maxDeliveryAttempts ?? DEFAULT_MAX_DELIVERY_ATTEMPTS;
     this.ensureInitialThread = options?.ensureInitialThread;
   }
 
   hasEvent(id: string) {
+    for (const batch of this.parked.values())
+      if (batch.requests.some((r) => r.events.some((e) => e.id === id))) return true;
     for (const bucket of this.buckets.values())
       if (bucket.requests.some((r) => r.events.some((e) => e.id === id))) return true;
     return false;
   }
 
   hasReason(spaceId: SpaceId | null, reason: string) {
+    for (const batch of this.parked.values())
+      if (batch.wake.spaceId === spaceId && batch.requests.some((r) => r.reason === reason))
+        return true;
     return this.buckets.get(spaceId)?.requests.some((r) => r.reason === reason) ?? false;
   }
 
   // Absence from the shell is not evidence that an accepted run failed.
   canInspectMissingRun(environmentId: EnvironmentId, threadId: ThreadId) {
-    const machine = this.store.getEnvironment(environmentId);
+    const machine = this.store.fleet.getEnvironment(environmentId);
     if (
       machine?.status !== "connected" ||
       !machine.lastSeenAt ||
@@ -130,6 +184,11 @@ export class WakeDispatcher {
     const entry = this.inFlight.get(key);
     if (!entry) return;
     if (nowMs - entry.startedAtMs >= this.inFlightTtlMs) {
+      if (entry.wake.status === "queued" && entry.batch) {
+        this.inFlight.delete(key);
+        this.parkDelivery(entry.wake, entry.batch, "Timed out waiting for a delivery receipt.");
+        return;
+      }
       this.store.saveWake("system:wake_dispatcher", {
         ...entry.wake,
         status: "failed",
@@ -155,10 +214,52 @@ export class WakeDispatcher {
   }
 
   restorePending(): void {
+    this.stopped = false;
+    const pending = this.store.pendingWakes();
+    const byId = new Map(pending.map((request) => [request.receipt, request]));
+    const reserved = new Set<string>();
+    const attempts = this.store.wakeAttempts();
+    for (const attempt of attempts) {
+      const wake = this.store.getWake(attempt.wakeId);
+      if (!wake || (wake.spaceId && this.store.getSpace(wake.spaceId)?.status !== "active")) {
+        this.store.releaseWakeAttempt(attempt.wakeId);
+        continue;
+      }
+      const requests = attempt.receipts.map((id) => {
+        const request = byId.get(id);
+        if (!request || request.spaceId !== wake.spaceId || reserved.has(id))
+          throw new Error("Cannot recover an inconsistent Orchestrator delivery receipt.");
+        reserved.add(id);
+        return request;
+      });
+      if (this.inFlight.get(wake.spaceId)?.wake.id === wake.id) continue;
+      if (wake.status === "queued") {
+        this.parkDelivery(wake, requests, "Echo restarted before receiving delivery confirmation.");
+      } else {
+        this.parked.set(uncertainKey(wake), { wake, requests });
+      }
+    }
     // Restore the native run binding before the first shell poll. Replaying a
     // delivered prompt would start a second turn on the same thread.
     for (const wake of this.store.unfinishedWakes()) {
       const key = wake.spaceId;
+      if (wake.status === "queued" && this.inFlight.get(key)?.wake.id !== wake.id) {
+        // A queued wake from an older installation has no journal. It could
+        // only send the head of this scope's FIFO queue, never a later batch.
+        const requests = nextBatch(
+          pending.filter((r) => r.spaceId === key && !reserved.has(r.receipt)),
+        );
+        if (requests.length && (!key || this.store.getSpace(key)?.status === "active")) {
+          this.store.recordWakeAttempt(wake, requests);
+          for (const request of requests) reserved.add(request.receipt);
+          this.parkDelivery(
+            wake,
+            requests,
+            "Echo restarted before receiving delivery confirmation.",
+          );
+          continue;
+        }
+      }
       const space = wake.spaceId ? this.store.getSpace(wake.spaceId) : null;
       const owner = wake.spaceId ? space?.orchestratorThreadId : this.threads.getRootThreadId();
       const startedAtMs = Date.parse(wake.createdAt);
@@ -179,9 +280,9 @@ export class WakeDispatcher {
         });
       }
     }
-    this.stopped = false;
-    for (const request of this.store.pendingWakes()) {
-      if (this.store.getSpace(request.spaceId)?.status !== "active") {
+    for (const request of pending) {
+      if (reserved.has(request.receipt)) continue;
+      if (request.spaceId && this.store.getSpace(request.spaceId)?.status !== "active") {
         this.store.discardPendingWakes(request.spaceId);
         continue;
       }
@@ -197,7 +298,8 @@ export class WakeDispatcher {
     bucket.timer = setTimeout(
       () => {
         bucket.timer = null;
-        void this.flushScope(spaceId);
+        // Every timer is already set no earlier than the delivery backoff allows.
+        void this.flushScope(spaceId, true);
       },
       Math.max(1, afterMs),
     );
@@ -225,10 +327,13 @@ export class WakeDispatcher {
     const events = input.events ?? [];
     for (let i = 0; i < Math.max(1, events.length); i += 10) {
       const batch = events.slice(i, i + 10);
-      const receipt =
-        input.receipt ??
-        (input.spaceId ? this.store.queueWake(input.spaceId, input.reason, batch) : null);
-      bucket.requests.push({ reason: input.reason, events: batch, receipt });
+      const receipt = input.receipt ?? this.store.queueWake(input.spaceId, input.reason, batch);
+      bucket.requests.push({
+        spaceId: input.spaceId,
+        reason: input.reason,
+        events: batch,
+        receipt,
+      });
     }
     this.clearStaleInFlight(key, now);
     const active = this.inFlight.get(key);
@@ -243,13 +348,194 @@ export class WakeDispatcher {
         clearTimeout(bucket.timer);
         bucket.timer = null;
       }
-      void this.flushScope(input.spaceId);
+      // An explicit request from a person is worth one attempt now.
+      void this.flushScope(input.spaceId, true);
       return;
     }
 
     const elapsed = now - bucket.firstEnqueuedAtMs;
     const delay = Math.max(0, Math.min(this.coalesceMs, this.maxCoalesceMs - elapsed));
-    this.schedule(input.spaceId, bucket, delay);
+    // New work never shortens a delivery backoff. Events arrive faster than an outage clears.
+    const hold = this.holds.get(key);
+    this.schedule(input.spaceId, bucket, hold ? Math.max(delay, hold.retryAt - now) : delay);
+  }
+
+  /** Keep manual decisions and their receipts in the same transaction. The
+   * returned function touches timers and memory only after that commit. */
+  decideDelivery(spaceId: SpaceId | null, key: string, option: string | undefined) {
+    if (option !== "acknowledge" && option !== "retry") {
+      throw new EchoRpcError({
+        code: "invalid_input",
+        reason: "Choose how to handle this delivery.",
+      });
+    }
+    const parked = this.parked.get(key);
+    if (!parked) {
+      if (key.startsWith(`wake_delivery:${spaceId ?? "root"}:check:`))
+        throw new EchoRpcError({ code: "conflict", reason: "This delivery is no longer pending." });
+      return () => this.retryDelivery(spaceId);
+    }
+    const { wake, requests } = parked;
+    if (
+      wake.spaceId !== spaceId ||
+      (spaceId && this.store.getSpace(spaceId)?.status !== "active")
+    ) {
+      throw new EchoRpcError({
+        code: "conflict",
+        reason: "The delivery scope is no longer available.",
+      });
+    }
+    // A user who saw the turn in the conversation can close this receipt.
+    // Unfinished inbox work keeps its own independent review obligations.
+    if (option === "acknowledge") {
+      this.store.completeDelivery(
+        requests.map((r) => r.receipt),
+        requests.flatMap((r) => r.events),
+      );
+    }
+    this.store.releaseWakeAttempt(wake.id);
+    return () => {
+      this.parked.delete(key);
+      if (option === "retry") {
+        for (const request of requests) this.enqueueWake(request);
+        this.retryDelivery(spaceId);
+      }
+    };
+  }
+
+  /** Restart a bounded retry series only for explicitly released or unsent work. */
+  retryDelivery(spaceId: SpaceId | null): void {
+    const hold = this.holds.get(spaceId);
+    if (hold) {
+      hold.failures = 0;
+      hold.retryAt = 0;
+      if (
+        hold.alertKey &&
+        this.store.actions.findActionByDedupeKey(hold.alertKey)?.status === "resolved"
+      )
+        hold.alertKey = null;
+    }
+    const bucket = this.buckets.get(spaceId);
+    if (bucket && !this.stopped) this.schedule(spaceId, bucket, 1);
+  }
+
+  private parkDelivery(
+    wake: WakeRecord,
+    requests: readonly PendingWake[],
+    detail: string,
+  ): WakeRecord {
+    const spaceId = wake.spaceId;
+    const unconfirmed: WakeRecord = {
+      ...wake,
+      status: "failed",
+      reason: `${wake.reason} [DELIVERY UNCONFIRMED: ${detail}]`,
+      settledAt: nowIso(),
+    };
+    const key = uncertainKey(wake);
+    this.parked.set(key, { wake: unconfirmed, requests });
+    const pending = this.buckets.get(spaceId);
+    const hold = pending && this.deliveryFailed(spaceId);
+    if (pending && hold) {
+      const receipts = new Set(requests.map((r) => r.receipt));
+      pending.requests = pending.requests.filter((r) => !receipts.has(r.receipt));
+      if (pending.timer) clearTimeout(pending.timer);
+      pending.timer = null;
+      if (!pending.requests.length) this.buckets.delete(spaceId);
+      else this.schedule(spaceId, pending, hold.retryAt - epochMillis());
+    }
+    this.store.atomic(() => {
+      this.store.saveWake("system:wake_dispatcher", unconfirmed);
+      this.reportDelivery(wake, key, detail, true);
+    });
+    return unconfirmed;
+  }
+
+  private deliveryFailed(spaceId: SpaceId | null): DeliveryHold {
+    const hold = this.holds.get(spaceId) ?? {
+      failures: 0,
+      retryAt: 0,
+      alertKey: null,
+    };
+    hold.failures += 1;
+    hold.retryAt =
+      epochMillis() +
+      Math.min(
+        this.maxDeliveryRetryMs,
+        this.deliveryRetryMs * 2 ** Math.min(hold.failures - 1, 20),
+      );
+    this.holds.set(spaceId, hold);
+    return hold;
+  }
+
+  private deliveryRecovered(spaceId: SpaceId | null): void {
+    const hold = this.holds.get(spaceId);
+    if (!hold) return;
+    this.holds.delete(spaceId);
+    if (!hold.alertKey) return;
+    const action = this.store.actions.findActionByDedupeKey(hold.alertKey);
+    if (action && (action.status === "open" || action.status === "snoozed")) {
+      this.store.actions.updateAction("system:wake_dispatcher", {
+        ...action,
+        status: "expired",
+        snoozedUntil: null,
+        resolvedAt: nowIso(),
+      });
+    }
+  }
+
+  private reportDelivery(
+    wake: WakeRecord,
+    dedupeKey: string,
+    detail: string,
+    uncertain: boolean,
+  ): void {
+    const spaceId = wake.spaceId;
+    const name = spaceId ? this.store.getSpace(spaceId)?.name : null;
+    const scope = name ? ` for ${name}` : "";
+    const ask = uncertain
+      ? `Check the Orchestrator${scope}: an update may not have arrived`
+      : `Orchestrator updates are not being delivered${scope}`;
+    const summary = uncertain
+      ? `Delivery could not be confirmed (${detail}). This update is on hold. Check the Orchestrator conversation before sending again, because a second turn could repeat the work.\n\n${cutUtf16Safe(redactCredentials(wake.reason), 600)}`
+      : `Repeated delivery attempts failed (${detail}). Nothing reached the Orchestrator, no wake budget was used and the queued updates are kept. Echo stopped retrying on a timer and tries again when new work arrives. Check the Orchestrator account and model on the Master.`;
+    const existing = this.store.actions.findActionByDedupeKey(dedupeKey);
+    if (
+      existing &&
+      (existing.status === "dismissed" ||
+        existing.status === "resolved" ||
+        existing.status === "snoozed" ||
+        (existing.status === "open" && existing.ask === ask && existing.summary === summary))
+    )
+      return;
+    this.store.actions.upsertAction("system:wake_dispatcher", {
+      spaceId,
+      checkId: null,
+      environmentId: null,
+      threadId: null,
+      source: "engine",
+      sourceRef: dedupeKey,
+      dedupeKey,
+      kind: "failed",
+      rank: 15,
+      ask,
+      summary,
+      options: uncertain
+        ? [
+            { id: "acknowledge", label: "I confirmed it arrived" },
+            { id: "retry", label: "I checked, send again" },
+          ]
+        : [{ id: "acknowledge", label: "Retry delivery", recommended: true }],
+      steps: [],
+      recommendation: null,
+      evidence: [],
+      effect: null,
+      status: "open",
+      snoozedUntil: null,
+      resolvedBy: null,
+      resolution: null,
+      undo: null,
+      resolvedAt: null,
+    });
   }
 
   markWakeSettled(
@@ -301,7 +587,8 @@ export class WakeDispatcher {
     return { ok: true };
   }
 
-  async flushScope(spaceId: SpaceId | null): Promise<WakeRecord | null> {
+  /** `due` marks a call the backoff already accounts for: a timer or an explicit request. */
+  async flushScope(spaceId: SpaceId | null, due = false): Promise<WakeRecord | null> {
     if (spaceId && this.store.getSpace(spaceId)?.status !== "active") {
       this.forgetSpace(spaceId);
       return null;
@@ -309,15 +596,16 @@ export class WakeDispatcher {
     this.clearStaleInFlight(spaceId);
     const pending = this.buckets.get(spaceId);
     if (!pending || this.inFlight.has(spaceId)) return null;
+    // A settlement or an unrelated flush must not turn a delivery backoff into a loop.
+    const held = this.holds.get(spaceId);
+    if (held && !due && epochMillis() < held.retryAt) {
+      if (!pending.timer && held.failures < this.maxDeliveryAttempts)
+        this.schedule(spaceId, pending, held.retryAt - epochMillis());
+      return null;
+    }
     if (pending.timer) clearTimeout(pending.timer);
     pending.timer = null;
-    const batch: typeof pending.requests = [];
-    let size = 0;
-    for (const request of pending.requests) {
-      size += Math.max(1, request.events.length);
-      if (size > 10) break;
-      batch.push(request);
-    }
+    const batch = nextBatch(pending.requests);
     const bucket = {
       reason: batch.map((item) => cutUtf16Safe(redactCredentials(item.reason), 300)).join("; "),
       events: batch.flatMap((item) => item.events),
@@ -336,7 +624,7 @@ export class WakeDispatcher {
         if (budget.limitKind === "daily" && spaceId) {
           const dayStamp = nowIso().slice(0, 10);
           const dedupeKey = `budget_daily:${spaceId}:${dayStamp}`;
-          const existingBudgetAction = this.store.findActionByDedupeKey(dedupeKey);
+          const existingBudgetAction = this.store.actions.findActionByDedupeKey(dedupeKey);
           const shouldAlert =
             !existingBudgetAction ||
             (existingBudgetAction.status !== "dismissed" &&
@@ -344,7 +632,7 @@ export class WakeDispatcher {
               existingBudgetAction.status !== "snoozed");
           if (shouldAlert) {
             const space = this.store.getSpace(spaceId);
-            this.store.upsertAction("system:wake_dispatcher", {
+            this.store.actions.upsertAction("system:wake_dispatcher", {
               spaceId,
               checkId: null,
               environmentId: null,
@@ -396,7 +684,7 @@ export class WakeDispatcher {
         : (policy?.orchestratorProfile ?? DEFAULT_ORCHESTRATOR_PROFILE);
 
     const startedAtMs = epochMillis();
-    const queued: WakeRecord = this.store.saveWake("system:wake_dispatcher", {
+    const queued: WakeRecord = {
       id: newId("wake") as WakeId,
       spaceId,
       reason: bucket.reason,
@@ -407,10 +695,24 @@ export class WakeDispatcher {
       toolCalls: 0,
       createdAt: nowIso(),
       settledAt: null,
+    };
+    this.store.atomic(() => {
+      this.store.saveWake("system:wake_dispatcher", queued);
+      this.store.recordWakeAttempt(queued, batch);
     });
     // Set in-flight lock BEFORE any async await to prevent concurrent flushScope races!
     const early = new Map<RunId, "failed" | "settled">();
-    this.inFlight.set(spaceId, { wake: queued, startedAtMs, early });
+    this.inFlight.set(spaceId, { wake: queued, startedAtMs, early, batch });
+    const retireBatch = () => {
+      this.store.releaseWakeAttempt(queued.id);
+      this.store.completeDelivery(
+        batch.map((item) => item.receipt),
+        bucket.events,
+      );
+    };
+    // Until the gateway is called nothing can have reached the Orchestrator.
+    let dispatched = false;
+    let delivered: WakeRecord | null = null;
 
     try {
       // A scheduled rotation intentionally starts fresh. Only an empty scope shares
@@ -450,11 +752,6 @@ export class WakeDispatcher {
             : cutUtf16Safe(redactCredentials(item.reason), 300),
         );
       }
-      const retireBatch = () =>
-        this.store.completeDelivery(
-          batch.flatMap((item) => (item.receipt ? [item.receipt] : [])),
-          bucket.events,
-        );
       if (!reasons.length) {
         this.store.atomic(() => {
           this.store.saveWake("system:wake_dispatcher", {
@@ -505,6 +802,7 @@ export class WakeDispatcher {
         events: currentEvents,
         mirror: this.mirror,
       });
+      dispatched = true;
       const sent = await this.gateway.sendMasterOrchestratorWake({
         orchestratorThreadId: targetThreadId,
         workspacePath: binding.workspacePath,
@@ -518,7 +816,7 @@ export class WakeDispatcher {
       // Delivery may complete after a TTL, settlement, space removal or shutdown.
       const current = this.inFlight.get(spaceId)?.wake;
       if (current?.id !== queued.id) return null;
-      const delivered = this.store.atomic(() => {
+      delivered = this.store.atomic(() => {
         this.threads.recordWakeDelivered(spaceId, sent.threadId);
         const wake = this.store.saveWake("system:wake_dispatcher", {
           ...current,
@@ -541,26 +839,51 @@ export class WakeDispatcher {
       } else {
         retry(this.inFlightTtlMs + 100);
       }
+      this.deliveryRecovered(spaceId);
       const observed = sent.runId && early.get(sent.runId);
       if (observed) this.markWakeSettled(spaceId, observed, sent.runId);
       return delivered;
     } catch (error) {
+      // The wake is recorded and its batch retired. A later bookkeeping failure
+      // must neither fail a turn that is running nor drop the next batch.
+      if (delivered) return delivered;
       const current = this.inFlight.get(spaceId)?.wake;
       if (current?.id !== queued.id) return null;
       this.inFlight.delete(spaceId);
-      const failed = this.store.saveWake("system:wake_dispatcher", {
-        ...current,
-        status: "failed",
-        reason: `${queued.reason} [ERROR: ${cutUtf16Safe(redactCredentials(error instanceof Error ? error.message : String(error)), 200)}]`,
-        settledAt: nowIso(),
-      });
-      retry(30_000);
-      return failed;
+      const detail = cutUtf16Safe(
+        redactCredentials(error instanceof Error ? error.message : String(error)),
+        200,
+      );
+      const now = epochMillis();
+      if (!dispatched || isWakeNotDelivered(error)) {
+        // Nothing left this process. Keep the batch, back off, and stop after a bounded
+        // number of attempts. `skipped` keeps an undelivered wake out of the wake budget.
+        const hold = this.deliveryFailed(spaceId);
+        const undelivered = this.store.atomic(() => {
+          this.store.releaseWakeAttempt(queued.id);
+          return this.store.saveWake("system:wake_dispatcher", {
+            ...current,
+            status: "skipped",
+            reason: `${queued.reason} [NOT DELIVERED: ${detail}]`,
+            settledAt: nowIso(),
+          });
+        });
+        if (hold.failures < this.maxDeliveryAttempts) retry(hold.retryAt - now);
+        else {
+          hold.alertKey ??= "wake_delivery:" + (spaceId ?? "root") + ":retry:" + queued.id;
+          this.reportDelivery(queued, hold.alertKey, detail, false);
+        }
+        return undelivered;
+      }
+      // Only the user can release this exact batch. New work remains runnable.
+      return this.parkDelivery(current, batch, detail);
     }
   }
 
   forgetSpace(spaceId: SpaceId): void {
     this.store.discardPendingWakes(spaceId);
+    for (const [key, batch] of this.parked)
+      if (batch.wake.spaceId === spaceId) this.parked.delete(key);
     const bucket = this.buckets.get(spaceId);
     if (bucket?.timer) clearTimeout(bucket.timer);
     this.buckets.delete(spaceId);
@@ -575,6 +898,7 @@ export class WakeDispatcher {
       });
     }
     this.lastDeliveredContext.delete(spaceId);
+    this.holds.delete(spaceId);
     this.inbox.routes.recover();
   }
 
@@ -585,6 +909,8 @@ export class WakeDispatcher {
     }
     this.buckets.clear();
     this.inFlight.clear();
+    this.holds.clear();
+    this.parked.clear();
     this.lastDeliveredContext.clear();
   }
 }

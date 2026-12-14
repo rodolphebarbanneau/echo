@@ -1,5 +1,5 @@
 import { validateWorkerReport, type WorkerReportV1 } from "@echo/contracts";
-import { sha256Hex } from "../persistence/OrchestrationStore.ts";
+import { sha256Hex } from "../recordIdentity.ts";
 import { redactCredentials } from "../redaction.ts";
 
 export const WORKER_REPORT_INSTRUCTION = [
@@ -145,7 +145,9 @@ export function proseLines(text: string, skippedRequest?: () => void) {
   return lines;
 }
 
-function legacyReport(value: unknown) {
+// Fenced reports from providers without structured output use the persisted
+// channel name "legacy". Only that channel accepts unversioned reports.
+function parseFencedReport(value: unknown) {
   const report = object(value);
   if (
     !report ||
@@ -175,8 +177,10 @@ export function parseWorkerReport(
     evidence: [] as string[],
   };
   const seen = new Set<string>();
-  let authoritative: WorkerReportV1 | Record<string, unknown> | null = null;
-  let channel: "native" | "legacy" | "prose" = "prose";
+  const primary: {
+    report?: WorkerReportV1 | Record<string, unknown>;
+    channel: "native" | "legacy" | "prose";
+  } = { channel: "prose" };
   let inconsistent = false;
   const add = (
     kind: ReportItem["kind"],
@@ -223,7 +227,7 @@ export function parseWorkerReport(
   };
   function ingest(input: unknown, source: "native" | "legacy") {
     const parsed = validateWorkerReport(input);
-    const full = parsed.ok ? parsed.report : source === "legacy" ? legacyReport(input) : null;
+    const full = parsed.ok ? parsed.report : source === "legacy" ? parseFencedReport(input) : null;
     const data = object(input);
     if (!full) inconsistent = true;
     if (!data) return;
@@ -238,10 +242,11 @@ export function parseWorkerReport(
       }
       return;
     }
-    if (full && !authoritative) {
-      authoritative = full;
-      channel = source;
-    } else if (full && authoritative && full.summary !== authoritative.summary) inconsistent = true;
+    if (full && !primary.report) {
+      primary.report = full;
+      primary.channel = source;
+    } else if (full && primary.report && full.summary !== primary.report.summary)
+      inconsistent = true;
     for (const key of ["changes", "verification", "evidence"] as const) {
       const values = data[key];
       if (!Array.isArray(values)) continue;
@@ -359,7 +364,7 @@ export function parseWorkerReport(
       )
         items[index] = { ...item, dependsOn: prerequisiteIds };
     }
-  const main = authoritative as WorkerReportV1 | Record<string, unknown> | null;
+  const main = primary.report;
   const summary =
     clean(main?.summary, 550) ||
     clean(prose, 550) ||
@@ -386,7 +391,7 @@ export function parseWorkerReport(
       summary,
       outcome: status !== "completed" ? status : main ? String(main.outcome) : "unverified",
       structured: !!main,
-      channel: channel as string,
+      channel: primary.channel,
       truncated: overflow,
       inconsistent,
       analysisRequired,

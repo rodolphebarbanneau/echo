@@ -79,7 +79,7 @@ function createTestHarness() {
       pairingUrl: "http://10.0.0.2:3773/pair#tok",
       sessionId: "wsess_1",
     }),
-    revokeWorkerSession: async () => true,
+    revokeMachineSession: async () => true,
     pollShellDelta: async (envId, cursor) => ({ environmentId: envId, cursor, threads: [] }),
     readThreadDigest: async (envId, threadId) => ({
       environmentId: envId,
@@ -98,7 +98,7 @@ function createTestHarness() {
       additions: 10,
       deletions: 2,
       files: [{ path: "src/a.ts", additions: 10, deletions: 2 }],
-      patch: "a".repeat(300_000), // intentionally over 256 KB to test truncation (I11)
+      patch: "a".repeat(300_000), // intentionally over 256 KB to test truncation
       truncated: false,
     }),
     readPullRequest: async () => ({
@@ -122,7 +122,9 @@ function createTestHarness() {
       error: null,
     }),
     executeEffect: async (effect, t3CommandId) => {
-      const preCommittedCount = engineRef ? engineRef.store.listExecutingEffects().length : 0;
+      const preCommittedCount = engineRef
+        ? engineRef.store.actions.listExecutingEffects().length
+        : 0;
       executedCommands.push({ commandId: t3CommandId, kind: effect.kind, preCommittedCount });
       return { threadId: "thr_launched" as ThreadId };
     },
@@ -152,8 +154,8 @@ afterEach(() => {
   }
 });
 
-describe("Echo Structural Invariants (I1–I13)", () => {
-  it("I1: Orchestrator has no MCP tool to mark check.met or edit policy; system caller rejected", async () => {
+describe("Orchestration permissions and proof integrity", () => {
+  it("Orchestrator has no MCP tool to mark check.met or edit policy; system caller rejected", async () => {
     const h = createTestHarness();
     cleanups.push(() => {
       h.engine.stop();
@@ -183,11 +185,11 @@ describe("Echo Structural Invariants (I1–I13)", () => {
     })) as GoalCheck;
 
     expect(() =>
-      h.engine.store.updateCheck("orchestrator:test", "system", check.id, { met: true }),
-    ).toThrow(/Invariant I1/);
+      h.engine.store.goals.updateCheck("orchestrator:test", "system", check.id, { met: true }),
+    ).toThrow(/Only CheckVerifier or a user session/);
   });
 
-  it("I2: Check with decider='echo' and verifierKind='none' is structurally impossible", async () => {
+  it("Check with decider='echo' and verifierKind='none' is structurally impossible", async () => {
     const h = createTestHarness();
     cleanups.push(() => {
       h.engine.stop();
@@ -196,20 +198,20 @@ describe("Echo Structural Invariants (I1–I13)", () => {
     await h.engine.start();
 
     const proj = h.engine.store.createSpace({ actor: "test", name: "Beta", color: "#000" });
-    const goal = h.engine.store.createGoal({ actor: "test", spaceId: proj.id, title: "G" });
+    const goal = h.engine.store.goals.createGoal({ actor: "test", spaceId: proj.id, title: "G" });
 
     expect(() =>
-      h.engine.store.createCheck({
+      h.engine.store.goals.createCheck({
         actor: "test",
         goalId: goal.id,
         text: "Bad check",
         decider: "echo",
         verifierConfig: { kind: "none" },
       }),
-    ).toThrow(/Invariant I2/);
+    ).toThrow(/Echo-decided check requires a verifier/);
   });
 
-  it("I3: Marking a check 'Not met after all' sets heldOpen=true and blocks CheckVerifier auto-met", async () => {
+  it("Marking a check 'Not met after all' sets heldOpen=true and blocks CheckVerifier auto-met", async () => {
     const h = createTestHarness();
     cleanups.push(() => {
       h.engine.stop();
@@ -218,8 +220,8 @@ describe("Echo Structural Invariants (I1–I13)", () => {
     await h.engine.start();
 
     const proj = h.engine.store.createSpace({ actor: "test", name: "Gamma", color: "#000" });
-    const goal = h.engine.store.createGoal({ actor: "test", spaceId: proj.id, title: "G" });
-    const check = h.engine.store.createCheck({
+    const goal = h.engine.store.goals.createGoal({ actor: "test", spaceId: proj.id, title: "G" });
+    const check = h.engine.store.goals.createCheck({
       actor: "test",
       goalId: goal.id,
       text: "PR #7 merged",
@@ -233,32 +235,32 @@ describe("Echo Structural Invariants (I1–I13)", () => {
     });
 
     await h.engine.checkVerifier.verifyCheck(check.id);
-    expect(h.engine.store.getCheck(check.id)?.met).toBe(true);
+    expect(h.engine.store.goals.getCheck(check.id)?.met).toBe(true);
 
     // User says "Not met after all"
     await h.engine.handleRpc(FULL_USER, ECHO_RPC_METHODS.checksMarkUnmet, {
       mutationId: "m_unmet",
       checkId: check.id,
     });
-    const afterUnmet = h.engine.store.getCheck(check.id)!;
+    const afterUnmet = h.engine.store.goals.getCheck(check.id)!;
     expect(afterUnmet.met).toBe(false);
     expect(afterUnmet.heldOpen).toBe(true);
 
     // Re-running verifier must NOT flip met back to true while heldOpen=true
     const res = await h.engine.checkVerifier.verifyCheck(check.id);
     expect(res.skippedReason).toBe("held_open");
-    expect(h.engine.store.getCheck(check.id)?.met).toBe(false);
+    expect(h.engine.store.goals.getCheck(check.id)?.met).toBe(false);
 
     // Clearing hold allows verifier to re-mark met
     await h.engine.handleRpc(FULL_USER, ECHO_RPC_METHODS.checksClearHold, {
       mutationId: "m_clear",
       checkId: check.id,
     });
-    expect(h.engine.store.getCheck(check.id)?.heldOpen).toBe(false);
-    expect(h.engine.store.getCheck(check.id)?.met).toBe(true);
+    expect(h.engine.store.goals.getCheck(check.id)?.heldOpen).toBe(false);
+    expect(h.engine.store.goals.getCheck(check.id)?.met).toBe(true);
   });
 
-  it("I4 & I5: Effect committed BEFORE execution and user approval verifies payloadDigest", async () => {
+  it("Effect committed BEFORE execution and user approval verifies payloadDigest", async () => {
     const h = createTestHarness();
     cleanups.push(() => {
       h.engine.stop();
@@ -289,18 +291,18 @@ describe("Echo Structural Invariants (I1–I13)", () => {
     });
 
     expect(res.outcome).toBe("executed");
-    // I4: EFFECT row was already committed as `executing` BEFORE gateway.executeEffect ran!
+    // EFFECT row was already committed as `executing` BEFORE gateway.executeEffect ran!
     expect(h.executedCommands[0]?.preCommittedCount).toBe(1);
 
-    // I5: Tampered payload fails digest check
-    const action: Action = h.engine.store.upsertAction("test", {
+    // Tampered payload fails digest check
+    const action: Action = h.engine.store.actions.upsertAction("test", {
       spaceId: proj.id,
       checkId: null,
       environmentId: "env_master" as EnvironmentId,
       threadId: "thr_1" as ThreadId,
       source: "orchestrator",
       sourceRef: null,
-      dedupeKey: "test_i5",
+      dedupeKey: "publish_digest_mismatch",
       kind: "approval",
       rank: 10,
       ask: "Push main?",
@@ -338,10 +340,10 @@ describe("Echo Structural Invariants (I1–I13)", () => {
           force: true, // mutated!
         },
       }),
-    ).rejects.toThrow(/Invariant I5/);
+    ).rejects.toThrow(/Approved effect payload digest/);
   });
 
-  it("I7 & I10: 3-scope MCP isolation (Root, Space, Widget Builder); no disk credentials and locked permission settings written across all workspaces", async () => {
+  it("3-scope MCP isolation (Root, Space, Widget Builder); no disk credentials and locked permission settings written across all workspaces", async () => {
     const h = createTestHarness();
     cleanups.push(() => {
       h.engine.stop();
@@ -360,7 +362,7 @@ describe("Echo Structural Invariants (I1–I13)", () => {
       color: "#222",
     })) as Space;
 
-    const g2 = h.engine.store.createGoal({ actor: "test", spaceId: p2.id, title: "P2 Goal" });
+    const g2 = h.engine.store.goals.createGoal({ actor: "test", spaceId: p2.id, title: "P2 Goal" });
     const rootBinding = await h.engine.orchestratorThreads.ensureOrchestratorWorkspace(null);
     const p1Binding = await h.engine.orchestratorThreads.ensureOrchestratorWorkspace(p1.id);
     const widgetBinding = await h.engine.orchestratorThreads.ensureWidgetBuilderWorkspace(
@@ -375,7 +377,7 @@ describe("Echo Structural Invariants (I1–I13)", () => {
       Path.join(h.tmpDir, "widget-builders", "i7-root-widget"),
     );
 
-    // I10: Root, Space, AND Widget Builder workspaces have no .mcp.json and have locked .claude/settings.local.json
+    // Root, Space, AND Widget Builder workspaces have no .mcp.json and have locked .claude/settings.local.json
     const expectedDeniedTools = [
       "Bash(*)",
       "Edit(*)",
@@ -424,19 +426,19 @@ describe("Echo Structural Invariants (I1–I13)", () => {
     expect(widgetBrief).toContain("ui.audio");
     expect(widgetBrief).toContain("completed: true");
 
-    // I7: Space 1 orchestrator cannot propose check on Space 2's goal or edit widgets inline
+    // Space 1 orchestrator cannot propose check on Space 2's goal or edit widgets inline
     await expect(
       h.engine.mcpServer.callTool(p1Binding, "echo_propose_check", {
         goalId: g2.id,
         text: "Cross-space check",
         decider: "human",
       }),
-    ).rejects.toThrow(/Invariant I7/);
+    ).rejects.toThrow(/Scope violation/);
     await expect(
       h.engine.mcpServer.callTool(p1Binding, "echo_read_widget", { slug: "i7-root-widget" }),
-    ).rejects.toThrow(/Invariant I7/);
+    ).rejects.toThrow(/Scope violation/);
 
-    // I7: Root orchestrator cannot call space-mutating tools OR inline widget edit tools
+    // Root orchestrator cannot call space-mutating tools OR inline widget edit tools
     for (const forbidden of [
       ["echo_create_action", { kind: "input", ask: "Illegal", summary: "Illegal" }],
       [
@@ -459,7 +461,7 @@ describe("Echo Structural Invariants (I1–I13)", () => {
     ] as const) {
       await expect(
         h.engine.mcpServer.callTool(rootBinding, forbidden[0], forbidden[1]),
-      ).rejects.toThrow(/Invariant I7/);
+      ).rejects.toThrow(/Scope violation/);
     }
 
     // Root orchestrator CAN call echo_route and echo_build_widget
@@ -511,13 +513,13 @@ describe("Echo Structural Invariants (I1–I13)", () => {
 
     await expect(
       h.engine.mcpServer.callTool(widgetBinding, "echo_read_widget", { slug: "other-widget" }),
-    ).rejects.toThrow(/Invariant I7/);
+    ).rejects.toThrow(/Scope violation/);
     await expect(
       h.engine.mcpServer.callTool(widgetBinding, "echo_route", {
         targetSpaceId: p1.id,
         message: "Nope",
       }),
-    ).rejects.toThrow(/Invariant I7/);
+    ).rejects.toThrow(/Scope violation/);
 
     // Non-loopback MCP HTTP request rejected with 403
     const nonLoopback = await h.engine.mcpServer.handleRequest({
@@ -528,7 +530,7 @@ describe("Echo Structural Invariants (I1–I13)", () => {
     expect(nonLoopback.status).toBe(403);
   });
 
-  it("I11 & I13: EvidenceResolver caps raw diffs at 256 KB, tags model blocks 'orchestrator'; dismissed link never re-suggested", async () => {
+  it("EvidenceResolver caps raw diffs at 256 KB, tags model blocks 'orchestrator'; dismissed link never re-suggested", async () => {
     const h = createTestHarness();
     cleanups.push(() => {
       h.engine.stop();
@@ -554,10 +556,14 @@ describe("Echo Structural Invariants (I1–I13)", () => {
     const totalBytes = Buffer.byteLength(JSON.stringify(blocks), "utf8");
     expect(totalBytes).toBeLessThanOrEqual(MAX_ACTION_EVIDENCE_BYTES);
 
-    // I13: dismissed ThreadLink suggestion is never re-suggested
-    const proj = h.engine.store.createSpace({ actor: "test", name: "I13", color: "#000" });
-    const goal = h.engine.store.createGoal({ actor: "test", spaceId: proj.id, title: "G" });
-    const check = h.engine.store.createCheck({
+    // dismissed ThreadLink suggestion is never re-suggested
+    const proj = h.engine.store.createSpace({
+      actor: "test",
+      name: "Dismissed links",
+      color: "#000",
+    });
+    const goal = h.engine.store.goals.createGoal({ actor: "test", spaceId: proj.id, title: "G" });
+    const check = h.engine.store.goals.createCheck({
       actor: "test",
       goalId: goal.id,
       text: "C",
@@ -565,7 +571,7 @@ describe("Echo Structural Invariants (I1–I13)", () => {
       verifierConfig: { kind: "none" },
     });
 
-    const suggested = h.engine.store.upsertThreadLink({
+    const suggested = h.engine.store.goals.upsertThreadLink({
       actor: "orch",
       checkId: check.id,
       environmentId: "env_master" as EnvironmentId,
@@ -581,7 +587,7 @@ describe("Echo Structural Invariants (I1–I13)", () => {
       linkId: suggested!.id,
     });
 
-    const reSuggested = h.engine.store.upsertThreadLink({
+    const reSuggested = h.engine.store.goals.upsertThreadLink({
       actor: "orch",
       checkId: check.id,
       environmentId: "env_master" as EnvironmentId,

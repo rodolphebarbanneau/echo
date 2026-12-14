@@ -63,9 +63,7 @@ export function ChartBlock({ node }: { readonly node: WidgetChartNode }) {
   const readoutBadge =
     activeIdx !== null && activeVal !== null ? (
       <div className="pointer-events-none absolute top-1 right-1 z-20 rounded-md border border-border bg-popover px-2 py-0.5 text-2xs font-medium whitespace-nowrap text-popover-foreground shadow-sm tabular-nums">
-        {activeLabel ? (
-          <span className="mr-1.5 text-muted-foreground">{activeLabel}</span>
-        ) : null}
+        {activeLabel ? <span className="mr-1.5 text-muted-foreground">{activeLabel}</span> : null}
         <span>{formatChartValue(activeVal, node.unit)}</span>
       </div>
     ) : null;

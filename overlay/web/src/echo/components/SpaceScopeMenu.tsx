@@ -23,7 +23,7 @@ export function SpaceScopeMenu({
     <SettingsScopeMenu
       ariaLabel={gt`Space scope`}
       icon={selected && <SpaceIcon space={selected} size={14} />}
-      label={selected === null ? gt`All spaces` : selected?.name ?? gt`Unavailable space`}
+      label={selected === null ? gt`All spaces` : (selected?.name ?? gt`Unavailable space`)}
       value={selected ? spaceValue(selected) : selected === null ? "all" : ""}
       onChange={(value) => {
         if (value === allOption?.value) return onSelectAll?.();

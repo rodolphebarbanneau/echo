@@ -15,8 +15,10 @@ import {
   HostStatusSchema,
   audit,
   createHost,
+  homeState,
   hostStatus,
   initializeRegistry,
+  missingHomeMessage,
   primaryRole,
   readRegistry,
   repairRegistry,
@@ -43,7 +45,6 @@ class HostOperationError extends Schema.TaggedError<HostOperationError>()(
 const failure = (message: string) => new HostOperationError({ message });
 const gate = Semaphore.makeUnsafe(1);
 export const EchoLocalRoleSchema = Schema.Literals(["master", "worker", "off"]);
-export type EchoLocalRole = typeof EchoLocalRoleSchema.Type;
 
 /** Project the desktop registry onto native T3 settings before the first window can open. */
 export const echoDesktopSettingsLayer = Layer.effect(
@@ -62,9 +63,12 @@ export const echoDesktopSettingsLayer = Layer.effect(
       get: settings.get.pipe(Effect.map(project)),
       load: Effect.gen(function* () {
         const loaded = yield* settings.load;
-        enabled =
-          primaryRole(initializeRegistry(environment.stateDir, firstLoad && openedAtLogin())) !==
-          "off";
+        const registry = firstLoad
+          ? initializeRegistry(environment.stateDir, openedAtLogin(), () =>
+              setLogin(environment, false),
+            )
+          : readRegistry(environment.stateDir);
+        enabled = primaryRole(registry) !== "off";
         firstLoad = false;
         return project(loaded);
       }),
@@ -124,6 +128,14 @@ const getEchoHosts = makeSyncIpcMethod({
   }),
 });
 
+/** Changes to the registry entry alone, which stay possible while a workspace's data is missing. */
+const entryOnly: ReadonlySet<HostAction["kind"]> = new Set([
+  "stop",
+  "rename",
+  "delete",
+  "unarchive",
+]);
+
 const manage = Effect.fn("desktop.ipc.echoHosts.manage")(function* (action: HostAction) {
   const environment = yield* DesktopEnvironment.DesktopEnvironment;
   const dir = environment.stateDir;
@@ -149,8 +161,12 @@ const manage = Effect.fn("desktop.ipc.echoHosts.manage")(function* (action: Host
   }
   const original = registry.hosts.find((host) => host.id === action.id);
   if (!original) return yield* failure("Unknown local workspace.");
+  const data = homeState(dir, original);
+  if (data === "missing" && !entryOnly.has(action.kind)) return yield* failure(missingHomeMessage);
   let host = updateHost(original, action);
-  if (action.kind === "backup" || action.kind === "restore" || action.kind === "delete") {
+  // Archiving is a registry-only operation. Never open a damaged database or replace
+  // the last verified snapshot just to take a workspace out of active use.
+  if (action.kind === "backup" || action.kind === "restore") {
     const restore = action.kind === "restore";
     host = yield* Effect.tryPromise({
       try: () => snapshotHost(dir, host, restore),

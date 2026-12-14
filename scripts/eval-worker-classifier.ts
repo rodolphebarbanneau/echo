@@ -28,14 +28,17 @@ if (
   throw new Error("Benchmark input exceeds one bounded request.");
 const bounds = { examples: lines.length, inputBytes, maxOutputTokens: OUTPUT_TOKENS };
 function score(predicted: readonly Label[]) {
+  if (predicted.length !== cases.length)
+    throw new Error("Classifier returned an incomplete batch.");
   // Both proof and descriptive context are non-actionable. Uncertainty still
   // needs review and is never a match for either.
   const misses = cases.flatMap(({ label, id, language }, i) =>
-    label === predicted[i] ? [] : [{ id, language, expected: label, predicted: predicted[i] }],
+    label === predicted[i] ? [] : [{ id, language, expected: label, predicted: predicted[i]! }],
   );
   const isReport = (label: Label) => label === "information" || label === "verification";
-  const obligationMisses = misses.filter(miss =>
-    !isReport(miss.expected) || !isReport(miss.predicted));
+  const obligationMisses = misses.filter(
+    (miss) => !isReport(miss.expected) || !isReport(miss.predicted),
+  );
   return {
     correct: lines.length - misses.length,
     correctObligations: lines.length - obligationMisses.length,
@@ -61,8 +64,12 @@ async function main() {
   }
   if (args.length === 1 && args[0] === "--score-labels" && !process.stdin.isTTY) {
     const input = await readJson();
-    if (!Array.isArray(input) || input.length !== lines.length ||
-        !input.every(value => allowedLabels.includes(value))) throw new Error("Invalid labels");
+    if (
+      !Array.isArray(input) ||
+      input.length !== lines.length ||
+      !input.every((value) => allowedLabels.includes(value))
+    )
+      throw new Error("Invalid labels");
     const result = score(input);
     console.info(JSON.stringify({ ...bounds, mode: "score-labels", requests: 0, ...result }));
     if (result.misses.length) process.exitCode = 1;

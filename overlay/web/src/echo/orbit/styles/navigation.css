@@ -1,0 +1,329 @@
+/* ==========================================================================
+   Top Bar: Breadcrumb, Face Switcher, Clock & Right Controls
+   ========================================================================== */
+
+.ob-topbar {
+  position: absolute;
+  inset: 0 0 auto 0;
+  height: var(--workspace-topbar-height, 52px);
+  z-index: 31;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 0 var(--echo-chrome-edge-end, 12px) 0 12px;
+  pointer-events: none;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.ob-topbar > * {
+  pointer-events: auto;
+}
+
+/* Let each target own its inset. A fixed slash column separates adjacent targets. */
+.ob-crumb,
+[data-orbit-utility-header] > ol {
+  --ob-crumb-inset: 6px;
+  gap: 0;
+}
+
+.ob-crumb {
+  position: relative;
+  height: 28px;
+  display: inline-flex;
+  align-items: center;
+  font-size: 14px;
+  line-height: 20px;
+  color: var(--ob-label);
+  white-space: nowrap;
+  max-width: min(62vw, 860px);
+  min-width: 0;
+}
+
+.ob-crumb-sep,
+[data-orbit-utility-header] > ol > li[aria-hidden="true"] {
+  display: flex;
+  flex: none;
+  justify-content: center;
+  width: 12px;
+  color: var(--color-icon-muted, var(--muted-foreground));
+}
+
+.ob-crumb > :where(button, form, [aria-current]),
+.ob-root-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  flex: 0 1 auto;
+  height: 28px;
+  padding: 0 var(--ob-crumb-inset);
+  border-radius: 7px;
+  font-weight: 400;
+  color: var(--ob-mfg, var(--foreground));
+  transition: color 0.12s ease, background 0.12s ease;
+}
+
+.ob-crumb > button:hover,
+.ob-root-link:hover {
+  color: var(--foreground);
+  background: var(--accent);
+}
+
+.ob-crumb > [aria-current] {
+  font-weight: 500;
+  color: var(--ob-fg);
+}
+
+.ob-crumb-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ob-crumb > .ob-crumb-scope {
+  flex: none;
+  max-width: min(24vw, 14rem);
+}
+
+.ob-root-link {
+  flex: none;
+  color: var(--foreground);
+  cursor: pointer;
+}
+
+[data-orbit-utility-header] .ob-root-link:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: -2px;
+}
+
+/* Both views hide the sidebar toggle. Keep the same inset and clear macOS window controls. */
+.ob-topbar,
+[data-orbit-conversation-canvas] [data-orbit-topbar],
+header:has(> [data-orbit-utility-header]) {
+  padding-left: max(var(--workspace-controls-left, 0px), calc(12px + env(safe-area-inset-left))) !important;
+}
+
+/* The native list wraps Echo and history in its first and last items. */
+[data-orbit-utility-header] > ol > li:not(:first-child, :last-child, [aria-hidden], .sr-only) {
+  flex: 0 1 auto;
+  min-width: 0;
+  padding-inline: var(--ob-crumb-inset);
+}
+
+/* The scrolled PR header repeats filters already available at the top of the list.
+   On narrow panels keep history and the expandable search in the header. */
+@container pr-list (max-width: 46rem) {
+  header:has(> [data-orbit-utility-header]) {
+    gap: 6px;
+  }
+
+  [data-orbit-utility-header] .ob-root-link b,
+  [data-orbit-utility-header] > ol > li:has(> button[aria-haspopup="menu"]),
+  [data-orbit-utility-header] > ol > li[aria-hidden]:has(+ li > button[aria-haspopup="menu"]),
+  [data-orbit-utility-header] > ol > li[aria-hidden]:has(+ .sr-only) {
+    display: none;
+  }
+
+  [data-orbit-utility-header]:has(> ol > .sr-only) {
+    flex: none;
+  }
+
+  [data-orbit-utility-header] ~ div:has(input) {
+    min-width: 0;
+  }
+}
+
+.ob-root-link b {
+  font-size: 14px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+
+.ob-faces {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  width: max-content;
+}
+
+#obTop,
+.ob-top-right {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  margin-left: auto;
+}
+
+.ob-clock {
+  align-self: center;
+  margin-right: 4px;
+  font-size: 12px;
+  color: var(--ob-label);
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.ob-top-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  border-radius: 7px;
+  color: var(--ob-mfg);
+  transition: color 0.12s ease, background 0.12s ease;
+}
+
+.ob-top-btn:hover {
+  color: var(--ob-fg);
+  background: var(--ob-hover);
+}
+
+.ob-top-btn.on {
+  color: var(--ob-fg);
+  background: var(--ob-active);
+}
+
+.ob-allb {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 10px;
+  max-width: 190px;
+  border-radius: 7px;
+  font-size: 12px;
+  font-weight: 500;
+  background: var(--ob-active);
+  color: var(--ob-fg);
+  transition: background 0.12s ease;
+}
+
+.ob-allb:hover {
+  background: color-mix(in srgb, var(--ob-fg) 16%, transparent);
+}
+
+.ob-allb span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* ==========================================================================
+   Root & Cluster Headline (.ob-hd / .ob-brief / .ob-then / .ob-lost)
+   ========================================================================== */
+
+.ob-hd {
+  position: absolute;
+  left: 50%;
+  top: max(calc(var(--u) * 5.8), var(--workspace-topbar-height, 52px));
+  transform: translateX(-50%);
+  z-index: 10;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  width: max-content;
+  max-width: min(calc(var(--u) * 90), calc(100% - var(--u) * 5));
+  pointer-events: none;
+}
+
+.ob-hd > * {
+  pointer-events: auto;
+}
+
+.ob-hd h1 {
+  margin: calc(var(--u) * 0.6) 0 0;
+  font-size: calc(var(--u) * 3.5);
+  line-height: 1.15;
+  font-weight: 600;
+  letter-spacing: -0.024em;
+  color: var(--ob-fg);
+  text-wrap: balance;
+}
+
+.ob-hd-sub {
+  margin: calc(var(--u) * 0.6) 0 0;
+  font-size: calc(var(--u) * 1.6);
+  color: var(--ob-label);
+  line-height: 1.35;
+}
+
+.ob-then {
+  margin: calc(var(--u) * 1) 0 0;
+  font-size: calc(var(--u) * 1.7);
+  font-weight: 500;
+  letter-spacing: -0.008em;
+  color: var(--ob-label);
+  display: block;
+  text-align: center;
+  line-height: 1.45;
+  text-wrap: balance;
+}
+
+.ob-then-btn {
+  display: inline;
+  font-size: inherit;
+  font-weight: inherit;
+  letter-spacing: inherit;
+  color: var(--ob-mfg);
+  text-decoration: underline;
+  text-decoration-thickness: 1px;
+  text-underline-offset: 0.2em;
+  text-decoration-color: color-mix(in srgb, currentColor 42%, transparent);
+  transition: color 0.12s ease;
+  cursor: pointer;
+}
+
+.ob-then-btn.t-ask,
+.ob-then-btn.t-amber {
+  color: var(--ob-amber-ink);
+}
+.ob-then-btn.t-bad,
+.ob-then-btn.t-red {
+  color: var(--ob-red-ink);
+}
+.ob-then-btn.t-ok,
+.ob-then-btn.t-green {
+  color: var(--ob-green-ink);
+}
+.ob-then-btn.t-wait,
+.ob-then-btn.t-blue {
+  color: var(--ob-blue-ink);
+}
+.ob-then-btn.t-purple {
+  color: var(--ob-purple);
+}
+
+.ob-then-btn:hover {
+  color: var(--ob-fg);
+}
+
+.ob-then-sep {
+  font-style: normal;
+  margin: 0 0.45em;
+  opacity: 0.5;
+}
+
+.ob-lost {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5em;
+  margin-top: calc(var(--u) * 1.1);
+  padding: 0.34em 0.85em 0.34em 0.65em;
+  border-radius: 999px;
+  font-size: max(12px, calc(var(--u) * 1.48));
+  font-weight: 500;
+  color: var(--ob-mfg);
+  background: color-mix(in srgb, var(--ob-fg) 8%, transparent);
+  transition: color 0.14s ease, background 0.14s ease;
+}
+
+.ob-lost:hover {
+  color: var(--ob-fg);
+  background: color-mix(in srgb, var(--ob-fg) 14%, transparent);
+}

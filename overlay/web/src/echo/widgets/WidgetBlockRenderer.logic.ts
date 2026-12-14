@@ -249,9 +249,7 @@ export function computeBarGeometry(
   const usableHeight = Math.max(1, height - padY * 2);
 
   const zeroY =
-    domainSpan === 0
-      ? height - padY
-      : padY + ((domainMax - 0) / domainSpan) * usableHeight;
+    domainSpan === 0 ? height - padY : padY + ((domainMax - 0) / domainSpan) * usableHeight;
 
   const gap = count > 20 ? 2 : 4;
   const barWidth = Math.max(3, (width - gap * (count - 1)) / count);

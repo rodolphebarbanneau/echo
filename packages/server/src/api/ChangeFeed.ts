@@ -1,5 +1,7 @@
 import type { EchoDeltaEntity, EchoSnapshot, EchoSyncEvent } from "@echo/contracts";
 
+import { newId } from "../recordIdentity.ts";
+
 export type ChangeFeedListener = (event: EchoSyncEvent) => void;
 
 interface StoredDelta {
@@ -10,6 +12,8 @@ interface StoredDelta {
 const MAX_RETAINED_DELTAS = 500;
 
 export class ChangeFeed {
+  /** Scope replay cursors to one running host, including after offline restore. */
+  readonly epoch = newId("feed");
   private readonly deltas: Array<StoredDelta> = [];
   private readonly listeners = new Set<ChangeFeedListener>();
 

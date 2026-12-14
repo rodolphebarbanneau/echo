@@ -1,6 +1,6 @@
 import type { ProjectIconOverride } from "@t3tools/contracts";
 import { createElement, type ReactNode } from "react";
-import { cn, lucideIconByName, NativeMonogram, projectIconColorClassName } from "../t3";
+import { cn, LucideLookup, NativeMonogram, projectIconColorClassName } from "../t3";
 
 /** Shared rendering for the native icon picker's three kinds of selection. */
 export function IdentityGlyph({
@@ -18,10 +18,12 @@ export function IdentityGlyph({
     case "monogram":
       return <NativeMonogram text={icon.text} color={icon.color} className="size-full" />;
     case "lucide": {
-      const glyph = lucideIconByName(icon.name);
-      return glyph
-        ? createElement(glyph, { className: cn("size-full", projectIconColorClassName(icon.color)) })
-        : fallback;
+      const className = cn("size-full", projectIconColorClassName(icon.color));
+      return (
+        <LucideLookup name={icon.name} fallback={fallback}>
+          {(glyph) => (glyph ? createElement(glyph, { className }) : fallback)}
+        </LucideLookup>
+      );
     }
   }
 }

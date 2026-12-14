@@ -1,0 +1,36 @@
+{
+  "name": "echo-site",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "next dev --webpack",
+    "build": "node scripts/brand.ts && next build --webpack",
+    "test:browser": "node scripts/browser.ts",
+    "typecheck": "tsc --noEmit --incremental false",
+    "check": "npm run typecheck && node scripts/verify.ts",
+    "test": "node --test scripts/*.test.ts",
+    "postbuild": "node scripts/static-paths.ts",
+    "predev": "node scripts/brand.ts"
+  },
+  "dependencies": {
+    "fumadocs-core": "16.20.5",
+    "fumadocs-mdx": "16.1.2",
+    "fumadocs-ui": "16.20.5",
+    "lucide-react": "^1.0.0",
+    "next": "16.5.1",
+    "react": "^19.2.0",
+    "react-dom": "^19.2.0",
+    "sharp": "^0.34.5"
+  },
+  "devDependencies": {
+    "@tailwindcss/postcss": "^4.1.0",
+    "@types/mdx": "^2.0.13",
+    "@types/node": "^24.0.0",
+    "@types/react": "^19.2.0",
+    "@types/react-dom": "^19.2.0",
+    "cheerio": "^1.2.0",
+    "playwright": "1.64.1",
+    "tailwindcss": "^4.1.0",
+    "typescript": "^5.9.3"
+  }
+}

@@ -23,13 +23,59 @@ function fixture() {
     versionWarning: null,
     lastSeenAt: null,
   };
-  store.saveEnvironment("test", environment);
+  store.fleet.saveEnvironment("test", environment);
   const pollShellDelta = vi.fn<T3Gateway["pollShellDelta"]>();
   const mirror = new FleetMirror(store, { pollShellDelta } as unknown as T3Gateway);
   return { db, store, environment, pollShellDelta, mirror };
 }
 
 describe("FleetMirror polling", () => {
+  it("syncs fresh heartbeats without growing the activity ledger or hiding status changes", async () => {
+    vi.useFakeTimers();
+    const { db, store, environment, pollShellDelta, mirror } = fixture();
+    const { environmentId } = environment;
+    pollShellDelta.mockResolvedValue({ environmentId, cursor: 1, threads: [] });
+    const activity = () =>
+      db.db.prepare("SELECT id FROM activity WHERE verb='environment.saved' ORDER BY rowid").all();
+    try {
+      await mirror.pollEnvironment(environmentId);
+      const connected = store.fleet.getEnvironment(environmentId)!;
+      expect(connected.status).toBe("connected");
+      const history = activity();
+      const start = db.getRevision();
+      for (let tick = 0; tick < 24; tick++) {
+        vi.advanceTimersByTime(25_000);
+        await mirror.pollEnvironment(environmentId);
+      }
+      const refreshed = store.fleet.getEnvironment(environmentId)!;
+      expect(refreshed.lastSeenAt).not.toBe(connected.lastSeenAt);
+      expect(activity()).toEqual(history);
+      const changes = store.feed.getDeltasSince(start)!;
+      expect(changes).toHaveLength(24);
+      expect(changes.at(-1)).toEqual({
+        revision: start + 24,
+        changes: [{ kind: "environment", value: refreshed }],
+      });
+      const revision = db.getRevision();
+      expect(() =>
+        store.atomic(() => {
+          store.fleet.recordHeartbeat(environmentId, connected.lastSeenAt!);
+          throw new Error("rollback");
+        }),
+      ).toThrow("rollback");
+      expect(db.getRevision()).toBe(revision);
+      expect(store.feed.getDeltasSince(revision)).toEqual([]);
+      expect(store.fleet.getEnvironment(environmentId)).toEqual(refreshed);
+      pollShellDelta.mockRejectedValueOnce(new Error("offline"));
+      await mirror.pollEnvironment(environmentId);
+      expect(activity()).toHaveLength(history.length + 1);
+      expect(store.fleet.getEnvironment(environmentId)?.status).toBe("retrying");
+    } finally {
+      vi.useRealTimers();
+      db.close();
+    }
+  });
+
   it("reconciles multiple requests after restart without closing on a partial read", async () => {
     const { db, store, environment, pollShellDelta, mirror } = fixture();
     const { environmentId } = environment;
@@ -72,16 +118,16 @@ describe("FleetMirror polling", () => {
       connect(mirror);
       respond(["a", "b"], true);
       await mirror.pollEnvironment(environmentId);
-      expect(store.listActions({ status: "open" })).toHaveLength(2);
+      expect(store.actions.listActions({ status: "open" })).toHaveLength(2);
       const resumed = new FleetMirror(store, { pollShellDelta } as unknown as T3Gateway);
       connect(resumed);
       respond(["b"], false);
       await resumed.pollEnvironment(environmentId);
-      expect(store.listActions({ status: "open" })).toHaveLength(2);
+      expect(store.actions.listActions({ status: "open" })).toHaveLength(2);
       respond(["b"], true);
       await resumed.pollEnvironment(environmentId);
-      expect(store.listActions({ status: "open" })).toMatchObject([{ sourceRef: "b" }]);
-      expect(store.listActions({ status: "resolved" })).toMatchObject([
+      expect(store.actions.listActions({ status: "open" })).toMatchObject([{ sourceRef: "b" }]);
+      expect(store.actions.listActions({ status: "resolved" })).toMatchObject([
         { sourceRef: "a", resolvedBy: "external" },
       ]);
     } finally {
@@ -231,16 +277,16 @@ describe("FleetMirror polling", () => {
       const first = mirror.pollEnvironment(environmentId);
       const second = mirror.pollEnvironment(environmentId);
       expect(pollShellDelta).toHaveBeenCalledOnce();
-      store.saveEnvironment("user", { ...environment, status: "removed" });
+      store.fleet.saveEnvironment("user", { ...environment, status: "removed" });
       await Promise.all([first, second]);
-      expect(store.getEnvironment(environmentId)?.status).toBe("removed");
+      expect(store.fleet.getEnvironment(environmentId)?.status).toBe("removed");
 
-      store.saveEnvironment("user", environment);
+      store.fleet.saveEnvironment("user", environment);
       pollShellDelta.mockRejectedValueOnce(new Error("401"));
       const failed = mirror.pollEnvironment(environmentId);
-      store.saveEnvironment("user", { ...environment, status: "removed" });
+      store.fleet.saveEnvironment("user", { ...environment, status: "removed" });
       await failed;
-      expect(store.getEnvironment(environmentId)?.status).toBe("removed");
+      expect(store.fleet.getEnvironment(environmentId)?.status).toBe("removed");
     } finally {
       db.close();
     }
@@ -281,24 +327,24 @@ describe("FleetMirror polling", () => {
           reviewRound: 0,
         });
       }
-      const goal = store.createGoal({ actor: "user", spaceId: first.id, title: "Verify" });
-      const proof = store.createCheck({
+      const goal = store.goals.createGoal({ actor: "user", spaceId: first.id, title: "Verify" });
+      const proof = store.goals.createCheck({
         actor: "user",
         goalId: goal.id,
         text: "Approved",
         decider: "human",
         verifierConfig: { kind: "none" },
       });
-      const tests = store.createCheck({
+      const tests = store.goals.createCheck({
         actor: "user",
         goalId: goal.id,
         text: "Green",
         decider: "echo",
         verifierConfig: { kind: "file_exists", relativePath: "green", environmentId, projectId },
       });
-      store.updateCheck("user", "user", proof.id, { met: true, proofKind: "attestation" });
-      store.updateCheck("system", "verifier", tests.id, { met: true, proofKind: "verifier" });
-      store.upsertThreadLink({
+      store.goals.updateCheck("user", "user", proof.id, { met: true, proofKind: "attestation" });
+      store.goals.updateCheck("system", "verifier", tests.id, { met: true, proofKind: "verifier" });
+      store.goals.upsertThreadLink({
         checkId: proof.id,
         actor: "user",
         environmentId,
@@ -307,7 +353,7 @@ describe("FleetMirror polling", () => {
         createdBy: "user",
         status: "linked",
       });
-      const action = store.upsertAction("user", {
+      const action = store.actions.upsertAction("user", {
         spaceId: first.id,
         checkId: null,
         environmentId,
@@ -342,8 +388,8 @@ describe("FleetMirror polling", () => {
       });
       expect(store.getManagedThread(environmentId, threadId)).not.toBeNull();
       expect(store.hasSpaceProject(first.id, environmentId, projectId)).toBe(true);
-      expect(store.getGoal(goal.id)?.status).toBe("achieved");
-      expect(store.getAction(action.id)?.status).toBe("snoozed");
+      expect(store.goals.getGoal(goal.id)?.status).toBe("achieved");
+      expect(store.actions.getAction(action.id)?.status).toBe("snoozed");
       const revision = store.getSnapshot().revision;
       const deletions = { projectIds: [projectId], threadIds: [threadId] };
       pollShellDelta.mockResolvedValue({ ...empty, deletions });
@@ -352,17 +398,17 @@ describe("FleetMirror polling", () => {
       expect(store.getManagedThread(environmentId, threadId)).toBeNull();
       expect(store.getThreadAssignment(environmentId, threadId)).toBeNull();
       expect(store.resolveThreadSpace(sibling, threadId)).toBe(first.id);
-      expect(store.listLinksForThread(environmentId, threadId)).toEqual([]);
+      expect(store.goals.listLinksForThread(environmentId, threadId)).toEqual([]);
       expect(store.getManagedThread(sibling, threadId)).not.toBeNull();
-      expect(store.getCheck(proof.id)).toMatchObject({ met: false, proofKind: null });
-      expect(store.getCheck(tests.id)).toMatchObject({
+      expect(store.goals.getCheck(proof.id)).toMatchObject({ met: false, proofKind: null });
+      expect(store.goals.getCheck(tests.id)).toMatchObject({
         met: false,
         decider: "human",
         verifierConfig: { kind: "none" },
         proofKind: null,
       });
-      expect(store.getGoal(goal.id)?.status).toBe("active");
-      expect(store.getAction(action.id)?.status).toBe("expired");
+      expect(store.goals.getGoal(goal.id)?.status).toBe("active");
+      expect(store.actions.getAction(action.id)?.status).toBe("expired");
       expect(store.getSnapshot().members).toMatchObject([{ project: { environmentId: sibling } }]);
       const changes = store.feed.getDeltasSince(revision)?.[0]?.changes;
       expect(changes).toContainEqual({ kind: "managed_thread_deleted", environmentId, threadId });
@@ -398,6 +444,161 @@ describe("FleetMirror polling", () => {
       expect(store.getSpace(space.id)?.orchestratorThreadId).toBeNull();
       expect(store.getRootOrchestratorThreadId()).toBeNull();
     } finally {
+      db.close();
+    }
+  });
+
+  it("isolates a failing listener to its own event and redelivers without breaking the poll", async () => {
+    vi.useFakeTimers();
+    const { db, store, environment, pollShellDelta, mirror } = fixture();
+    const { environmentId } = environment;
+    const projectId = "project" as ProjectId;
+    const waiting = (threadId: string) => ({
+      environmentId,
+      threadId: threadId as ThreadId,
+      projectId,
+      title: threadId,
+      status: "waiting" as const,
+      latestRunId: null,
+      branch: null,
+      updatedAt: "2026-01-01T00:00:00.000Z",
+      pendingRequestsComplete: true,
+      pendingRequests: [
+        {
+          requestId: "request-" + threadId,
+          kind: "input" as const,
+          source: "t3_request" as const,
+          title: "Continue?",
+          detail: "",
+        },
+      ],
+    });
+    // The whole delta is served once. A poll which did not advance would see it again.
+    pollShellDelta.mockImplementation(async (_environment, cursor) => ({
+      environmentId,
+      cursor: 7,
+      threads: cursor === 0 ? [waiting("broken"), waiting("first"), waiting("second")] : [],
+    }));
+    const activity = (verb: string) =>
+      db.db.prepare("SELECT detail_json FROM activity WHERE verb=?").all(verb) as Array<{
+        detail_json: string;
+      }>;
+    try {
+      const space = store.createSpace({ actor: "test", name: "One", color: "#123" });
+      store.addSpaceProject("test", space.id, environmentId, projectId);
+      let failures = 2;
+      const fragile: string[] = [];
+      const steady: string[] = [];
+      // An error text that looks like a rejected credential must not end the session.
+      mirror.onEvent((event) => {
+        if (event.threadId === "broken" && failures-- > 0)
+          throw new Error("403 while saving token=abc");
+        fragile.push(event.threadId!);
+      });
+      mirror.onEvent((event) => {
+        steady.push(event.threadId!);
+      });
+
+      const events = await mirror.pollEnvironment(environmentId);
+      expect(events.map((event) => event.threadId)).toEqual(["broken", "first", "second"]);
+      // The unrelated threads, and the other listener, are served in the same poll.
+      expect(fragile).toEqual(["first", "second"]);
+      expect(steady).toEqual(["broken", "first", "second"]);
+      expect(mirror.getThreadShell(environmentId, "broken" as ThreadId)?.status).toBe("waiting");
+      expect(store.fleet.getEnvironment(environmentId)?.status).toBe("connected");
+      expect(activity("fleet_event.listener_failed")).toHaveLength(1);
+      expect(activity("fleet_event.listener_failed")[0]!.detail_json).not.toContain("abc");
+
+      // The cursor advanced, so nothing is observed twice. Too early for a retry.
+      await mirror.pollEnvironment(environmentId);
+      expect(pollShellDelta.mock.calls.at(-1)?.[1]).toBe(7);
+      expect(fragile).toEqual(["first", "second"]);
+
+      // The stored event is offered again, to the listener that failed and no one else.
+      vi.advanceTimersByTime(2_500);
+      await mirror.pollEnvironment(environmentId);
+      expect(fragile).toEqual(["first", "second"]);
+      vi.advanceTimersByTime(5_000);
+      await mirror.pollEnvironment(environmentId);
+      expect(fragile).toEqual(["first", "second", "broken"]);
+      expect(steady).toEqual(["broken", "first", "second"]);
+      vi.advanceTimersByTime(120_000);
+      await mirror.pollEnvironment(environmentId);
+      expect(fragile).toHaveLength(3);
+      expect(activity("fleet_event.listener_failed")).toHaveLength(1);
+      expect(activity("fleet_event.listener_abandoned")).toHaveLength(0);
+      expect(store.fleet.getEnvironment(environmentId)?.status).toBe("connected");
+    } finally {
+      vi.useRealTimers();
+      db.close();
+    }
+  });
+
+  it("paces a failing listener, probes after cooldown and replays unfinished events on restart", async () => {
+    vi.useFakeTimers();
+    const { db, store, environment, pollShellDelta, mirror } = fixture();
+    const { environmentId } = environment;
+    const threadId = "stuck" as ThreadId;
+    const delta: GatewayShellDelta = {
+      environmentId,
+      cursor: 3,
+      threads: [
+        {
+          environmentId,
+          threadId,
+          projectId: "project" as ProjectId,
+          title: "Stuck",
+          status: "waiting",
+          latestRunId: null,
+          branch: null,
+          updatedAt: "2026-01-01T00:00:00.000Z",
+          pendingRequestsComplete: true,
+          pendingRequests: [
+            { requestId: "ask", kind: "input", source: "t3_request", title: "Go?", detail: "" },
+          ],
+        },
+      ],
+    };
+    pollShellDelta.mockImplementation(async (_environment, cursor) =>
+      cursor === 0 ? delta : { environmentId, cursor: 3, threads: [] },
+    );
+    try {
+      const listener = vi.fn(() => {
+        throw new Error("Listener defect");
+      });
+      mirror.onEvent(listener);
+      for (let poll = 0; poll < 12; poll++) {
+        await mirror.pollEnvironment(environmentId);
+        vi.advanceTimersByTime(60_000);
+      }
+      // One first delivery and five paced retries, then a long cooldown.
+      expect(listener).toHaveBeenCalledTimes(6);
+      expect(store.fleet.getEnvironment(environmentId)?.status).toBe("connected");
+      expect(
+        db.db
+          .prepare(
+            "SELECT verb FROM activity WHERE verb LIKE 'fleet_event.listener_%' ORDER BY rowid",
+          )
+          .all()
+          .map((row) => row.verb),
+      ).toEqual(["fleet_event.listener_failed", "fleet_event.listener_deferred"]);
+      vi.advanceTimersByTime(15 * 60_000);
+      await mirror.pollEnvironment(environmentId);
+      expect(listener).toHaveBeenCalledTimes(7);
+
+      // Nothing was marked handled, so a restarted mirror delivers the same stored event.
+      const stored = store.listUnprocessedFleetEvents(environmentId, threadId);
+      expect(stored).toHaveLength(1);
+      mirror.stop();
+      const resumed = new FleetMirror(store, { pollShellDelta } as unknown as T3Gateway);
+      const replayed: string[] = [];
+      resumed.onEvent((event) => {
+        replayed.push(event.id);
+      });
+      await resumed.pollEnvironment(environmentId);
+      expect(replayed).toEqual([stored[0]!.id]);
+    } finally {
+      vi.useRealTimers();
       db.close();
     }
   });

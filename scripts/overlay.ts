@@ -4,20 +4,13 @@ import * as Path from "node:path";
 import * as Process from "node:process";
 import { execFileSync } from "node:child_process";
 
-interface CopySpec {
-  readonly from: string;
-  readonly to: string;
-}
-
-interface OverlayManifest {
-  readonly upstreamPin: string;
-  readonly upstreamCommit: string;
-  readonly buildDir: string;
-  readonly copies: ReadonlyArray<CopySpec>;
-  readonly patches: ReadonlyArray<string>;
-  readonly packageDependencies: Record<string, Record<string, string>>;
-  readonly lockfile: string;
-}
+import {
+  contractChanges,
+  inspectOverlay,
+  nativeTree,
+  type Inventory,
+  type OverlayManifest,
+} from "./overlay-inventory.ts";
 
 const REPO_ROOT = Path.resolve(import.meta.dirname, "..");
 const UPSTREAM_DIR = Path.join(REPO_ROOT, "upstream", "t3code");
@@ -56,7 +49,8 @@ function runInherit(cmd: string, args: ReadonlyArray<string>, cwd: string): void
 /** TanStack types come from the generated route tree. A fresh checkout contains only upstream routes. */
 export function ensureWebRoutes(buildDir: string, vp: string): void {
   const routes = Path.join(buildDir, "apps", "web", "src", "routeTree.gen.ts");
-  if (Fs.existsSync(routes) && Fs.readFileSync(routes, "utf8").includes("/settings/workspaces")) return;
+  if (Fs.existsSync(routes) && Fs.readFileSync(routes, "utf8").includes("/settings/workspaces"))
+    return;
   console.log("[overlay] Generating TanStack routes via the web build...");
   runInherit(vp, ["run", "--filter", "@t3tools/web", "build"], buildDir);
 }
@@ -136,9 +130,12 @@ function collectFiles(dir: string, base = dir): Array<string> {
 // reset/clean in the generated directory could discard the developer's work.
 function assertBuildTarget(buildDir: string): void {
   const expected = Path.join(REPO_ROOT, ".build", "t3code");
-  if (buildDir !== expected || [Path.dirname(expected), expected].some(
-    (dir) => Fs.lstatSync(dir, { throwIfNoEntry: false })?.isSymbolicLink(),
-  )) {
+  if (
+    buildDir !== expected ||
+    [Path.dirname(expected), expected].some((dir) =>
+      Fs.lstatSync(dir, { throwIfNoEntry: false })?.isSymbolicLink(),
+    )
+  ) {
     throw new Error(`Refusing unsafe overlay build path: ${buildDir}`);
   }
   if (!Fs.existsSync(buildDir)) return;
@@ -147,7 +144,8 @@ function assertBuildTarget(buildDir: string): void {
     Fs.realpathSync(run("git", ["rev-parse", "--path-format=absolute", "--git-common-dir"], cwd));
   if (
     !Fs.lstatSync(gitDir, { throwIfNoEntry: false })?.isFile() ||
-    Fs.realpathSync(run("git", ["rev-parse", "--show-toplevel"], buildDir)) !== Fs.realpathSync(buildDir) ||
+    Fs.realpathSync(run("git", ["rev-parse", "--show-toplevel"], buildDir)) !==
+      Fs.realpathSync(buildDir) ||
     commonDir(buildDir) !== commonDir(UPSTREAM_DIR) ||
     run("git", ["rev-parse", "--abbrev-ref", "HEAD"], buildDir) !== "HEAD"
   ) {
@@ -178,14 +176,27 @@ function ensureBuildWorktree(buildDir: string, commit: string, forceReset: boole
     runInherit("git", ["-c", "core.autocrlf=false", "reset", "--hard", commit], buildDir);
     runInherit(
       "git",
-      ["clean", "-fdx", "-e", "node_modules", "-e", "apps/*/node_modules", "-e", "packages/*/node_modules", "-e", "native/resource-monitor/target/"],
+      [
+        "clean",
+        "-fdx",
+        "-e",
+        "node_modules",
+        "-e",
+        "apps/*/node_modules",
+        "-e",
+        "packages/*/node_modules",
+        "-e",
+        "native/resource-monitor/target/",
+      ],
       buildDir,
     );
   }
 }
 
 function echoVersion(): string {
-  const pkg = JSON.parse(Fs.readFileSync(Path.join(REPO_ROOT, "package.json"), "utf8")) as { version: string };
+  const pkg = JSON.parse(Fs.readFileSync(Path.join(REPO_ROOT, "package.json"), "utf8")) as {
+    version: string;
+  };
   return Process.env.ECHO_VERSION?.trim() || pkg.version;
 }
 
@@ -195,29 +206,55 @@ function sourceVersion(manifest: OverlayManifest): string | undefined {
     : undefined;
 }
 
-function applyDependencies(buildDir: string, manifest: OverlayManifest): void {
-  for (const [relPkg, deps] of Object.entries(manifest.packageDependencies)) {
-    const pkgPath = Path.join(buildDir, relPkg);
-    const pkg = JSON.parse(Fs.readFileSync(pkgPath, "utf8")) as {
-      dependencies?: Record<string, string>;
-      version?: string;
-      echoVersion?: string;
-    };
-    // Upstream tags precede the package bump. Modified manifests also disable native tag inference.
-    const version = sourceVersion(manifest);
-    if (version && (relPkg === "apps/server/package.json" || relPkg === "apps/web/package.json")) {
-      pkg.version = version;
-    }
-    if (relPkg === "apps/web/package.json") pkg.echoVersion = echoVersion();
-    pkg.dependencies = pkg.dependencies ?? {};
-    for (const [depName, depVersion] of Object.entries(deps)) {
-      pkg.dependencies[depName] = depVersion;
-    }
-    // Sort dependencies alphabetically to keep diffs clean
+function generatedPackage(manifest: OverlayManifest, path: string): string {
+  const pkg = JSON.parse(run("git", ["show", manifest.upstreamCommit + ":" + path], UPSTREAM_DIR));
+  if (path === "apps/desktop/package.json") {
+    pkg.version = echoVersion();
+    pkg.productName = "Echo";
+  } else {
+    // The pinned tag precedes T3's version bump.
+    pkg.version = sourceVersion(manifest) ?? pkg.version;
+    if (path === "apps/web/package.json") pkg.echoVersion = echoVersion();
+  }
+  const additions = manifest.packageDependencies[path]!;
+  if (Object.keys(additions).length) {
     pkg.dependencies = Object.fromEntries(
-      Object.entries(pkg.dependencies).sort(([a], [b]) => a.localeCompare(b)),
+      Object.entries({ ...pkg.dependencies, ...additions }).sort(([a], [b]) =>
+        a.localeCompare(b, "en"),
+      ),
     );
-    Fs.writeFileSync(pkgPath, `${JSON.stringify(pkg, null, 2)}\n`, "utf8");
+  }
+  return JSON.stringify(pkg, null, 2) + "\n";
+}
+
+function applyDependencies(buildDir: string, manifest: OverlayManifest): void {
+  for (const path of Object.keys(manifest.packageDependencies)) {
+    Fs.writeFileSync(Path.join(buildDir, path), generatedPackage(manifest, path));
+  }
+  Fs.copyFileSync(Path.join(REPO_ROOT, manifest.lockfile), Path.join(buildDir, "pnpm-lock.yaml"));
+}
+
+function verifyNativeFiles(manifest: OverlayManifest, command: string) {
+  const inventory = inspectOverlay(
+    REPO_ROOT,
+    manifest,
+    nativeTree(UPSTREAM_DIR, manifest.upstreamCommit),
+  );
+  if (command === "inventory") {
+    console.log(
+      JSON.stringify(Process.argv.includes("--contract") ? inventory.contract : inventory, null, 2),
+    );
+    return;
+  }
+  const expected: Inventory["contract"] = JSON.parse(
+    Fs.readFileSync(Path.join(REPO_ROOT, "overlay/native-files.json"), "utf8"),
+  );
+  const changes = contractChanges(expected, inventory.contract);
+  if (changes.length) {
+    throw new Error(
+      "Review native inputs or patch order before updating overlay/native-files.json:\n" +
+        changes.join("\n"),
+    );
   }
 }
 
@@ -230,7 +267,10 @@ function readPatches(manifest: OverlayManifest) {
     const patchPath = Path.join(REPO_ROOT, relPatch);
     const patchText = Fs.readFileSync(patchPath, "utf8").replace(/\r\n/g, "\n");
     for (const line of patchText.split("\n")) {
-      if ((line.startsWith("+") && !line.startsWith("+++")) || (line.startsWith("-") && !line.startsWith("---"))) {
+      if (
+        (line.startsWith("+") && !line.startsWith("+++")) ||
+        (line.startsWith("-") && !line.startsWith("---"))
+      ) {
         totalChangedLines += 1;
       }
     }
@@ -240,11 +280,17 @@ function readPatches(manifest: OverlayManifest) {
   if (totalChangedLines > lineBudget) {
     throw new Error(`Patch budget exceeded: ${totalChangedLines} > ${lineBudget} changed lines`);
   }
-  console.log(`[overlay] Checked ${patches.length} patches (${totalChangedLines}/${lineBudget} lines budgeted).`);
+  console.log(
+    `[overlay] Checked ${patches.length} patches (${totalChangedLines}/${lineBudget} lines budgeted).`,
+  );
   return patches;
 }
 
-function applyPatches(buildDir: string, manifest: OverlayManifest, patches: ReturnType<typeof readPatches>): void {
+function applyPatches(
+  buildDir: string,
+  manifest: OverlayManifest,
+  patches: ReturnType<typeof readPatches>,
+): void {
   for (const { relPatch, patchText } of patches) {
     try {
       runWithInput("git", ["apply", "--whitespace=nowarn", "-"], buildDir, patchText);
@@ -293,49 +339,51 @@ function applyCopies(buildDir: string, manifest: OverlayManifest): void {
   console.log(`[overlay] Copied ${manifest.copies.length} overlay targets.`);
 }
 
-function installDependencies(buildDir: string, manifest: OverlayManifest, skipInstall: boolean): void {
+function installDependencies(buildDir: string, skipInstall: boolean): void {
   if (skipInstall) {
     console.log("[overlay] Skipping dependency install (--no-install).");
     return;
   }
-  const lockSrc = Path.join(REPO_ROOT, manifest.lockfile);
-  const lockDest = Path.join(buildDir, "pnpm-lock.yaml");
-  const vp = resolveVpBinary();
-
-  if (Fs.existsSync(lockSrc)) {
-    Fs.copyFileSync(lockSrc, lockDest);
-    console.log("[overlay] Installing dependencies with frozen overlay lockfile...");
-    try {
-      runInherit(vp, ["i", "--frozen-lockfile"], buildDir);
-      return;
-    } catch (error) {
-      if (Process.env.CI) throw error;
-      console.warn("[overlay] Frozen install failed; regenerating overlay lockfile...");
-    }
-  } else {
-    console.log("[overlay] Generating initial overlay lockfile with vp i...");
-  }
-
-  runInherit(vp, ["i", "--no-frozen-lockfile"], buildDir);
-  Fs.mkdirSync(Path.dirname(lockSrc), { recursive: true });
-  Fs.copyFileSync(lockDest, lockSrc);
-  console.log(`[overlay] Saved updated lockfile to ${manifest.lockfile}.`);
+  console.log("[overlay] Installing dependencies with frozen overlay lockfile...");
+  runInherit(resolveVpBinary(), ["i", "--frozen-lockfile"], buildDir);
 }
 
-function checkOverlay(buildDir: string, manifest: OverlayManifest, patches: ReturnType<typeof readPatches>): void {
+export function unexpectedTreeChanges(buildDir: string, owned: ReadonlySet<string>): string[] {
+  const changes = [
+    run("git", ["diff", "--no-renames", "--name-only", "-z", "HEAD"], buildDir),
+    run("git", ["ls-files", "-z", "--others", "--exclude-standard"], buildDir),
+  ];
+  return changes.flatMap((list) => list.split("\0")).filter((file) => file && !owned.has(file));
+}
+
+function checkOverlay(
+  buildDir: string,
+  manifest: OverlayManifest,
+  patches: ReturnType<typeof readPatches>,
+): void {
   if (!Fs.existsSync(buildDir)) {
     throw new Error(`Build tree does not exist at ${buildDir}. Run: npm run overlay:apply`);
   }
   const drifts: Array<string> = [];
+  const owned = new Set([
+    ...Object.keys(manifest.packageDependencies),
+    "pnpm-lock.yaml",
+    // TanStack generates this tracked file from the route sources during a build.
+    "apps/web/src/routeTree.gen.ts",
+  ]);
   if (run("git", ["rev-parse", "HEAD"], buildDir) !== manifest.upstreamCommit) {
     drifts.push(`Build worktree is not at the pinned upstream commit ${manifest.upstreamCommit}`);
   }
-  for (const app of ["web", "server"]) {
-    const file = Path.join(buildDir, "apps", app, "package.json");
-    const pkg = JSON.parse(Fs.readFileSync(file, "utf8")) as { version: string; echoVersion?: string };
-    const version = sourceVersion(manifest);
-    if (version && pkg.version !== version) drifts.push(app + " is missing the pinned T3 Code version");
-    if (app === "web" && pkg.echoVersion !== echoVersion()) drifts.push("Stale Echo web release identity");
+  for (const path of Object.keys(manifest.packageDependencies)) {
+    const actual = Fs.readFileSync(Path.join(buildDir, path), "utf8").replace(/\r\n/g, "\n");
+    if (actual !== generatedPackage(manifest, path))
+      drifts.push("Generated package differs: " + path);
+  }
+  if (
+    hashFile(Path.join(REPO_ROOT, manifest.lockfile)) !==
+    hashFile(Path.join(buildDir, "pnpm-lock.yaml"))
+  ) {
+    drifts.push("Generated lockfile differs from " + manifest.lockfile);
   }
   for (const copy of manifest.copies) {
     const src = Path.join(REPO_ROOT, copy.from);
@@ -346,6 +394,7 @@ function checkOverlay(buildDir: string, manifest: OverlayManifest, patches: Retu
     }
     const stat = Fs.statSync(src);
     if (!stat.isDirectory()) {
+      owned.add(copy.to);
       if (hashFile(src) !== hashFile(dest)) {
         drifts.push(`File differs: ${copy.from} <-> ${copy.to}`);
       }
@@ -359,6 +408,7 @@ function checkOverlay(buildDir: string, manifest: OverlayManifest, patches: Retu
       }
     }
     for (const rel of srcFiles) {
+      owned.add(Path.posix.join(copy.to, rel.replaceAll("\\", "/")));
       const s = Path.join(src, rel);
       const d = Path.join(dest, rel);
       if (!Fs.existsSync(d)) {
@@ -371,14 +421,24 @@ function checkOverlay(buildDir: string, manifest: OverlayManifest, patches: Retu
   // Later patches can extend a seam introduced by an earlier patch. Undo the
   // stack in order in a throwaway index, leaving the generated worktree intact.
   const index = Path.join(Path.dirname(buildDir), "overlay-check-" + Crypto.randomUUID());
-  const paths = new Set(patches.flatMap(({patchText}) =>
-    [...patchText.matchAll(/^\+\+\+ b\/(.+)$/gm)].map(match => match[1]!)));
+  const paths = new Set(
+    patches.flatMap(({ patchText }) =>
+      [...patchText.matchAll(/^\+\+\+ b\/(.+)$/gm)].map((match) => match[1]!),
+    ),
+  );
+  for (const file of paths) owned.add(file);
+  for (const file of unexpectedTreeChanges(buildDir, owned)) {
+    drifts.push("Unowned change or stale copy, reapply overlay: " + file);
+  }
   const git = (args: string[], input?: string) =>
     execFileSync("git", ["-c", "core.autocrlf=input", ...args], {
-      env: { ...Process.env, GIT_INDEX_FILE: index }, cwd: buildDir, input,
+      env: { ...Process.env, GIT_INDEX_FILE: index },
+      cwd: buildDir,
+      input,
       stdio: ["pipe", "pipe", "pipe"],
     });
   try {
+    git(["read-tree", "HEAD"]);
     git(["add", "--force", "--", ...paths]);
     for (const { relPatch, patchText } of patches.toReversed()) {
       try {
@@ -387,6 +447,9 @@ function checkOverlay(buildDir: string, manifest: OverlayManifest, patches: Retu
         drifts.push(`Patch not applied cleanly in build tree: ${relPatch}`);
       }
     }
+    // A patch may still reverse cleanly if someone edited an unrelated hunk.
+    const extra = git(["diff", "--cached", "--name-only", "HEAD"]).toString().trim();
+    if (extra) drifts.push("Unaccounted native changes after reversing patches: " + extra);
   } finally {
     Fs.rmSync(index, { force: true });
   }
@@ -436,8 +499,12 @@ function main(): void {
     return;
   }
 
+  const patches = command === "inventory" ? [] : readPatches(manifest);
+  verifyNativeFiles(manifest, command);
+  if (command === "inventory") return;
+
   if (command === "check") {
-    checkOverlay(buildDir, manifest, readPatches(manifest));
+    checkOverlay(buildDir, manifest, patches);
     return;
   }
 
@@ -456,17 +523,18 @@ function main(): void {
   }
 
   if (command === "apply") {
-    const patches = readPatches(manifest);
     ensureBuildWorktree(buildDir, manifest.upstreamCommit, forceReset);
     applyCopies(buildDir, manifest);
     applyPatches(buildDir, manifest, patches);
     applyDependencies(buildDir, manifest);
-    installDependencies(buildDir, manifest, skipInstall);
+    installDependencies(buildDir, skipInstall);
     console.log(`[overlay] Ready at ${buildDir}`);
     return;
   }
 
-  throw new Error(`Unknown overlay command: ${command}. Expected: apply | watch | check | reset`);
+  throw new Error(
+    `Unknown overlay command: ${command}. Expected: apply | sync | watch | check | inventory | reset`,
+  );
 }
 
 if (Process.argv[1] && Path.resolve(Process.argv[1]) === Path.resolve(import.meta.filename)) {

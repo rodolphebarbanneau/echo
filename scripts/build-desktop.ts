@@ -153,13 +153,24 @@ function parseArgs(argv: ReadonlyArray<string>): CliOptions {
   };
 }
 
-function replaceExactOrThrow(source: string, find: string, replace: string, label: string): string {
+function replaceExactOrThrow(
+  source: string,
+  find: string,
+  replace: string,
+  label: string,
+  occurrences = 1,
+): string {
   if (!source.includes(find)) {
     throw new Error(
       `[build-desktop] Upstream drift detected: expected snippet for "${label}" was not found in build-desktop-artifact.ts.`,
     );
   }
-  return source.replaceAll(find, replace);
+  if (source.split(find).length - 1 !== occurrences) {
+    throw new Error(
+      `[build-desktop] Ambiguous upstream match for ${label}. Review the packaging transform.`,
+    );
+  }
+  return source.replaceAll(find, () => replace);
 }
 
 /**
@@ -167,8 +178,20 @@ function replaceExactOrThrow(source: string, find: string, replace: string, labe
  * `.build/t3code/scripts/` so `upstream/t3code` stays untouched
  * and every Echo packaging identity & updater guard is asserted deterministically.
  */
-export function generateEchoDesktopArtifactScript(upstreamSource: string): string {
+export function generateEchoDesktopArtifactScript(
+  upstreamSource: string,
+  packagedMonitor = false,
+): string {
   let src = upstreamSource.replace(/\r\n/g, "\n");
+
+  if (packagedMonitor) {
+    src = replaceExactOrThrow(
+      src,
+      '"native/resource-monitor/target",',
+      JSON.stringify(PACKAGING_MONITOR_TARGET) + ",",
+      "standalone Windows resource monitor",
+    );
+  }
 
   // 1. App identity, artifact names, product names, and updater safety
   src = replaceExactOrThrow(
@@ -324,6 +347,7 @@ export function generateEchoDesktopArtifactScript(upstreamSource: string): strin
     `          name: "Echo",
           schemes: ["echo", "echo-dev"],`,
     "protocol schemes",
+    2,
   );
 
   // 3. Linux executable (echo-desktop so it NEVER shadows POSIX /bin/echo!), WM_CLASS, AppStream, maintainer
@@ -891,16 +915,20 @@ function writeSha256Sums(outputDir: string): void {
   console.log(`[build-desktop] Wrote ${sumsPath} (${entries.length} artifact(s)).`);
 }
 
+// Windows locks the dev server's executable while it is running. Keep local packaging
+// output separate. CI can still supply its prebuilt monitor in the upstream location.
+const PACKAGING_MONITOR_TARGET = "native/resource-monitor/target/packaging";
+
 // Match the Windows release job. Cargo verifies the target, compiler and locked dependencies
 // directly, and both the installer and the unpacked smoke build reuse the resulting binary.
-function packagingEnvironment(options: CliOptions): NodeJS.ProcessEnv {
+function buildPackagingMonitor(options: CliOptions): boolean {
   if (
     Process.platform !== "win32" ||
     options.platform !== "win" ||
     options.signed ||
     Process.env.T3CODE_DESKTOP_REUSE_RESOURCE_MONITOR !== undefined
   )
-    return Process.env;
+    return false;
   if (options.arch === "universal") throw new Error("Windows requires --arch x64 or arm64.");
   const target = options.arch === "arm64" ? "aarch64-pc-windows-msvc" : "x86_64-pc-windows-msvc";
   execFileSync(
@@ -911,12 +939,14 @@ function packagingEnvironment(options: CliOptions): NodeJS.ProcessEnv {
       "--release",
       "--manifest-path",
       "native/resource-monitor/Cargo.toml",
+      "--target-dir",
+      PACKAGING_MONITOR_TARGET,
       "--target",
       target,
     ],
     { cwd: BUILD_DIR, stdio: "inherit", windowsHide: true },
   );
-  return { ...Process.env, T3CODE_DESKTOP_REUSE_RESOURCE_MONITOR: "true" };
+  return true;
 }
 
 function isIsolatedBuildDirectory(directory: string): boolean {
@@ -941,17 +971,15 @@ async function main(): Promise<void> {
 
   if (!opts.skipOverlay) {
     console.log("[build-desktop] Ensuring Echo overlay is applied...");
-    const applyArgs = Fs.existsSync(Path.join(BUILD_DIR, "node_modules"))
-      ? ["scripts/overlay.ts", "apply", "--no-install"]
-      : ["scripts/overlay.ts", "apply"];
-    execFileSync(Process.execPath, applyArgs, {
+    // The dependency graph can change even if node_modules already exists.
+    execFileSync(Process.execPath, ["scripts/overlay.ts", "apply"], {
       cwd: REPO_ROOT,
       stdio: "inherit",
       env: { ...Process.env, ECHO_VERSION: opts.version },
     });
   }
 
-  console.log("[build-desktop] Verifying Echo branding hygiene (Gate G12)...");
+  console.log("[build-desktop] Verifying Echo branding hygiene...");
   execFileSync(Process.execPath, ["scripts/check-branding.ts"], {
     cwd: REPO_ROOT,
     stdio: "inherit",
@@ -960,8 +988,11 @@ async function main(): Promise<void> {
   const upstreamScriptPath = Path.join(BUILD_DIR, "scripts", "build-desktop-artifact.ts");
   const echoScriptPath = Path.join(BUILD_DIR, "scripts", "build-echo-desktop-artifact.ts");
   const upstreamSource = Fs.readFileSync(upstreamScriptPath, "utf8");
-  const echoSource = generateEchoDesktopArtifactScript(upstreamSource);
-  const env = packagingEnvironment(opts);
+  const packagedMonitor = buildPackagingMonitor(opts);
+  const echoSource = generateEchoDesktopArtifactScript(upstreamSource, packagedMonitor);
+  const env = packagedMonitor
+    ? { ...Process.env, T3CODE_DESKTOP_REUSE_RESOURCE_MONITOR: "true" }
+    : Process.env;
   Fs.writeFileSync(echoScriptPath, echoSource, "utf8");
 
   const smokeDir =

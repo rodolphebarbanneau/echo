@@ -1,0 +1,13 @@
+@font-face {
+  font-family: Inter;
+  src: url(/brand/InterVariable.woff2) format("woff2");
+  font-display: swap;
+  font-weight: 100 900;
+}
+body { margin: 0; font-family: Inter, system-ui, sans-serif; font-feature-settings: "cv11", "ss01"; }
+.echo-brand { display:inline-flex; align-items:center; gap:9px; font-size:21px; font-weight:675; letter-spacing:-.05em; }
+.dark { color-scheme: dark; }
+:focus-visible { outline:2px solid #6395ff; outline-offset:4px; }
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { scroll-behavior: auto !important; transition-duration: 0s !important; animation-duration: 0s !important; }
+}

@@ -1,0 +1,47 @@
+---
+title: How Echo fits together
+description: Follow one release from a workspace and its machines to the people and agents making decisions.
+---
+
+Imagine reviewing a release on your phone. The studio server hosts the workspace. A workstation runs the renderer tests. The phone can approve the next step while the workstation keeps the checkout and its agent credentials.
+
+## One workspace, two kinds of access
+
+<figure className="echo-model">
+  <ol>
+    <li><strong>Phone or desktop</strong><span>Device → workspace</span><small>Opens the studio and answers Actions with the permissions you grant.</small></li>
+    <li><strong>Studio server</strong><span>Host → machines</span><small>Runs the workspace and reaches each authorized environment independently.</small></li>
+    <li><strong>Build workstation</strong><span>Machine → Project</span><small>Provides the checkout, provider and thread that run the renderer tests.</small></li>
+    <li><strong>Release review</strong><span>Report → check → decision</span><small>The worker cites a result. You inspect the evidence and decide whether to roll out.</small></li>
+  </ol>
+  <figcaption>One round trip through Echo. Only the workstation needs the renderer checkout. The phone needs a route to the host.</figcaption>
+</figure>
+
+A **workspace** contains your Echo work and has one **host**. A **device** is an app or browser that accesses it. A **machine** supplies Projects, agents and execution through a T3 Code **environment**. Your laptop can serve all three roles. A workspace can also use several machines, and a connected device can have no execution permission at all.
+
+## A Project can serve two Spaces
+
+**Root** is the workspace-wide view. A **Space** is a lasting area for related Goals, decisions, conversations and Boards. Create as many as you need, including a planning Space with no Project yet.
+
+A **Project** identifies native development work on a particular environment. The same repository cloned on another machine may appear as another Project. The rows below show how one studio could organize its work.
+
+| Project | Linked Spaces | Thread | Assigned to |
+| --- | --- | --- | --- |
+| Renderer | Loftline | Profile the new scene | Loftline |
+| Release tools | Loftline and Kestrel | Produce the 2.4 manifest | Loftline |
+| Release tools | Loftline and Kestrel | Test the rollout plan | Kestrel |
+| Release tools | Loftline and Kestrel | Explore an unrelated script | Outside Spaces |
+
+A **thread** is a conversation with its own execution context. It has one assignment at a time. Linking a Project to another Space keeps those assignments intact. Use [Move to Space…](/docs/spaces) to change one.
+
+## Who decides that work is done?
+
+The **Root Orchestrator** coordinates across Spaces. Ask it what still blocks the release. A **Space Orchestrator** works with that Space's Goals, Projects and rules. Ask Loftline's Orchestrator to find a renderer regression. It can delegate the investigation to a **worker**, an agent in a thread.
+
+A **Goal** states the outcome. A **check** states one condition for accepting it. The worker might finish with a benchmark report while the check still needs a result from CI. A separate **Action** might ask you to authorize a staged rollout. Opening the report, marking a check met and approving the rollout each have different effects.
+
+## Pick a view
+
+A [Board](/docs/boards) presents the information you choose at Root or inside a Space. A [widget](/docs/widgets) is a reusable panel on that Board. [Orbit](/docs/orbit) shows the same work visually. Switching views keeps the same Goals, Actions and conversations.
+
+Try the [guided release](/docs/getting-started) to see how those pieces interact.

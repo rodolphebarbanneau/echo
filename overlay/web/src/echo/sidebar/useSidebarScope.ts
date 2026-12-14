@@ -17,7 +17,7 @@ export function useSidebarScope<T extends SidebarThreadShell>(
   clearSelection: () => void,
   _draft: SidebarDraftRef | null | undefined,
 ) {
-  const { state, activeMasterEnvironmentId } = useEcho();
+  const { state, activeHostEnvironmentId } = useEcho();
   const drafts = useDraftIntents((s) => s.drafts);
   const sticky = useSidebarScopeStore((s) => s.activeSpaceId);
   const setScope = useSidebarScopeStore((s) => s.setActiveSpaceId);
@@ -26,7 +26,7 @@ export function useSidebarScope<T extends SidebarThreadShell>(
   const layout = sidebarLayout(settings, spaceId === null ? "root" : "space");
 
   const selectionKey = JSON.stringify([
-    activeMasterEnvironmentId,
+    activeHostEnvironmentId,
     spaceId,
     layout.showAll,
     layout.sections,
@@ -46,13 +46,12 @@ export function useSidebarScope<T extends SidebarThreadShell>(
     projects,
     spaceId,
     layout.showAll,
-    Object.values(drafts).filter((d) => d.master === activeMasterEnvironmentId),
+    Object.values(drafts).filter((d) => d.master === activeHostEnvironmentId),
   );
   return {
     ...visibility,
     hydrated: state.hydrated,
-    projectFilterKey:
-      spaceId === null ? null : JSON.stringify([activeMasterEnvironmentId, spaceId]),
+    projectFilterKey: spaceId === null ? null : JSON.stringify([activeHostEnvironmentId, spaceId]),
     openAddProject: () => openAddProject(spaceId),
     spaceId,
     layout,
@@ -61,7 +60,7 @@ export function useSidebarScope<T extends SidebarThreadShell>(
     ),
     allThreads,
     listKey: (projectScope: string | null) =>
-      JSON.stringify([activeMasterEnvironmentId, spaceId, projectScope]),
+      JSON.stringify([activeHostEnvironmentId, spaceId, projectScope]),
     orderItems: (items: readonly SidebarListItem[]) => orderItems(layout.sections, items),
     orderKeys: (keys: readonly string[], sections: ReadonlyMap<string, SidebarSection>) =>
       orderBySection(layout.sections, keys, (key) => sections.get(key)),

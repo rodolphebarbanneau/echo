@@ -463,7 +463,7 @@ it("scores the v2 multilingual corpus with production extraction, local analysis
     const store = new OrchestrationStore(database, new ChangeFeed());
     const spaceId = store.createSpace({ actor: "test", name: "Evaluation", color: "#123" }).id;
     const environmentId = "offline" as EnvironmentId;
-    store.saveEnvironment("test", {
+    store.fleet.saveEnvironment("test", {
       environmentId,
       role: "worker",
       name: "Fixture",
@@ -541,7 +541,7 @@ it("scores the v2 multilingual corpus with production extraction, local analysis
         result,
       );
       const saved = inbox.read(spaceId, id);
-      const actions = store.listActions().filter((a) => a.threadId === threadId);
+      const actions = store.actions.listActions().filter((a) => a.threadId === threadId);
       actionCount += actions.length;
       duplicateActions += actions.length - new Set(actions.map((a) => a.ask)).size;
       expect(JSON.stringify({ parsed, result, saved, actions })).not.toContain(canary);

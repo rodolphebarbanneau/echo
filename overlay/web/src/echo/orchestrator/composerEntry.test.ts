@@ -19,7 +19,7 @@ describe("Orchestrator composer handoff", () => {
         clearTimeout: globalThis.clearTimeout,
       }),
     );
-    useOrchestratorPanelStore.setState({ masterEnvironmentId: master, panelsByScope: {} });
+    useOrchestratorPanelStore.setState({ hostEnvironmentId: master, panelsByScope: {} });
   });
 
   afterEach(() => {

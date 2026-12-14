@@ -7,14 +7,12 @@ import { create } from "zustand";
 export const ORCHESTRATOR_PANEL_DEFAULT_WIDTH = 420;
 export const ORCHESTRATOR_PANEL_MIN_WIDTH = 340;
 export const ORCHESTRATOR_PANEL_MAX_WIDTH = 1400;
-export const ORCHESTRATOR_PANEL_MIN_MAIN_WIDTH = 360;
-export const ORCHESTRATOR_DESKTOP_BREAKPOINT_PX = 1280;
+const ORCHESTRATOR_PANEL_MIN_MAIN_WIDTH = 360;
+const ORCHESTRATOR_DESKTOP_BREAKPOINT_PX = 1280;
 
 const DESKTOP_MEDIA_QUERY = `(min-width: ${ORCHESTRATOR_DESKTOP_BREAKPOINT_PX}px)`;
 
 export const ORCHESTRATOR_PANEL_WIDTH_STORAGE_KEY = "echo_orchestrator_panel_width_px";
-export const ORCHESTRATOR_PANEL_OPEN_STORAGE_KEY = "echo_orchestrator_panel_open";
-
 export type ActionsSurfaceFilter = "all" | "open" | "snoozed" | "by_you" | "by_echo" | "dismissed";
 
 export type OrchestratorRightSurface =
@@ -27,7 +25,7 @@ export type OrchestratorRightSurface =
   | { readonly id: "history"; readonly kind: "history" }
   | { readonly id: `action:${ActionId}`; readonly kind: "action"; readonly actionId: ActionId };
 
-export interface OrchestratorScopePanelState {
+interface OrchestratorScopePanelState {
   readonly open: boolean;
   readonly maximized: boolean;
   readonly surfaces: ReadonlyArray<OrchestratorRightSurface>;
@@ -134,33 +132,12 @@ export function clampOrchestratorWidth(width: number, viewportWidth?: number): n
 export function isOrchestratorDesktopViewport(): boolean {
   if (typeof window === "undefined") return true;
   if (typeof window.matchMedia === "function") {
-    return window.matchMedia(`(min-width: ${ORCHESTRATOR_DESKTOP_BREAKPOINT_PX}px)`).matches;
+    return window.matchMedia(DESKTOP_MEDIA_QUERY).matches;
   }
   if (typeof window.innerWidth === "number") {
     return window.innerWidth >= ORCHESTRATOR_DESKTOP_BREAKPOINT_PX;
   }
   return true;
-}
-
-export function readPersistedOrchestratorOpen(): boolean {
-  try {
-    if (typeof window === "undefined") return false;
-    const raw = window.localStorage?.getItem(ORCHESTRATOR_PANEL_OPEN_STORAGE_KEY);
-    if (raw === "true" || raw === "1") return true;
-    if (raw === "false" || raw === "0") return false;
-    return false;
-  } catch {
-    return false;
-  }
-}
-
-function persistOpen(open: boolean): void {
-  try {
-    if (typeof window === "undefined") return;
-    window.localStorage?.setItem(ORCHESTRATOR_PANEL_OPEN_STORAGE_KEY, String(open));
-  } catch {
-    // Ignore storage quota / privacy mode errors.
-  }
 }
 
 function readPersistedWidth(): number {
@@ -187,27 +164,23 @@ function getScopePanel(
   panelsByScope: Readonly<Record<string, OrchestratorScopePanelState>>,
   scopeKey: string,
 ): OrchestratorScopePanelState {
-  return panelsByScope[scopeKey] ?? DEFAULT_SCOPE_PANEL_STATE;
+  return Object.hasOwn(panelsByScope, scopeKey)
+    ? (panelsByScope[scopeKey] ?? DEFAULT_SCOPE_PANEL_STATE)
+    : DEFAULT_SCOPE_PANEL_STATE;
 }
 
-export interface OrchestratorPanelState {
-  readonly masterEnvironmentId: EnvironmentId | null;
-  readonly bindMaster: (masterEnvironmentId: EnvironmentId) => void;
-  /** Legacy docked rail flag retained for compatibility; right-panel state lives in `panelsByScope`. */
-  readonly open: boolean;
-  readonly mobileOpen: boolean;
+interface OrchestratorPanelState {
+  readonly hostEnvironmentId: EnvironmentId | null;
+  readonly bindHost: (hostEnvironmentId: EnvironmentId) => void;
   readonly widthPx: number;
   readonly draftPrompt: string | null;
   readonly draftSpaceId: SpaceId | null;
   readonly focusComposerNonce: number;
   /** Scope-keyed (`"root"` or `spaceId`) right-panel surfaces inside full-stage OrchestratorView. */
   readonly panelsByScope: Readonly<Record<string, OrchestratorScopePanelState>>;
-  readonly setOpen: (open: boolean) => void;
-  readonly setMobileOpen: (open: boolean) => void;
-  readonly toggle: () => void;
   readonly setWidthPx: (width: number) => void;
   readonly resetWidth: () => void;
-  /** Prefills the orchestrator composer without auto-sending (Spec 8.2 / nav.askOrchestrator). */
+  /** Stage a prompt for the selected Space without sending it. */
   readonly prefillPrompt: (prompt: string, spaceId?: SpaceId | null) => void;
   readonly clearDraftPrompt: () => void;
   /** Focuses the active orchestrator composer (triggered by `/`). */
@@ -230,42 +203,22 @@ export interface OrchestratorPanelState {
   readonly setScopeActionsFilter: (scopeKey: string, filter: ActionsSurfaceFilter) => void;
 }
 
-export const useOrchestratorPanelStore = create<OrchestratorPanelState>((set) => ({
-  masterEnvironmentId: null,
-  bindMaster: (masterEnvironmentId) => {
+export const useOrchestratorPanelStore = create<OrchestratorPanelState>((set, get) => ({
+  hostEnvironmentId: null,
+  bindHost: (hostEnvironmentId) => {
     set((state) => {
-      if (state.masterEnvironmentId === masterEnvironmentId) return state;
-      if (state.masterEnvironmentId === null) return { masterEnvironmentId };
+      if (state.hostEnvironmentId === hostEnvironmentId) return state;
+      if (state.hostEnvironmentId === null) return { hostEnvironmentId };
       // Scope IDs, including "root", are local to a Master. Native drafts already
       // use scoped thread refs and must not be cleared when changing Masters.
-      return { masterEnvironmentId, panelsByScope: {}, draftPrompt: null, draftSpaceId: null };
+      return { hostEnvironmentId, panelsByScope: {}, draftPrompt: null, draftSpaceId: null };
     });
   },
-  open: readPersistedOrchestratorOpen(),
-  mobileOpen: false,
   widthPx: readPersistedWidth(),
   draftPrompt: null,
   draftSpaceId: null,
   focusComposerNonce: 0,
   panelsByScope: {},
-  setOpen: (next) => {
-    if (isOrchestratorDesktopViewport()) {
-      persistOpen(next);
-      set({ open: next });
-    } else {
-      set({ mobileOpen: next });
-    }
-  },
-  setMobileOpen: (mobileOpen) => set({ mobileOpen }),
-  toggle: () =>
-    set((s) => {
-      if (isOrchestratorDesktopViewport()) {
-        const next = !s.open;
-        persistOpen(next);
-        return { open: next };
-      }
-      return { mobileOpen: !s.mobileOpen };
-    }),
   setWidthPx: (widthPx) => {
     const clamped = clampOrchestratorWidth(widthPx);
     persistWidth(clamped);
@@ -369,29 +322,10 @@ export const useOrchestratorPanelStore = create<OrchestratorPanelState>((set) =>
       };
     });
   },
-  openScopeActionDetail: (scopeKey, actionId) => {
-    const surface: OrchestratorRightSurface = {
-      id: `action:${actionId}`,
-      kind: "action",
-      actionId,
-    };
-    set((s) => {
-      const current = getScopePanel(s.panelsByScope, scopeKey);
-      const exists = current.surfaces.some((item) => item.id === surface.id);
-      const nextSurfaces = exists ? current.surfaces : [...current.surfaces, surface];
-      return {
-        panelsByScope: {
-          ...s.panelsByScope,
-          [scopeKey]: {
-            ...current,
-            open: true,
-            surfaces: nextSurfaces,
-            activeSurfaceId: surface.id,
-          },
-        },
-      };
-    });
-  },
+  openScopeActionDetail: (scopeKey, actionId) =>
+    get().openScopePanel(scopeKey, {
+      surface: { id: `action:${actionId}`, kind: "action", actionId },
+    }),
   closeScopeSurface: (scopeKey, surfaceId) => {
     set((s) => {
       const current = getScopePanel(s.panelsByScope, scopeKey);

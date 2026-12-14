@@ -67,8 +67,8 @@ function persist() {
 }
 
 export function useSidebarOutline(spaceId: SpaceId | null, section: OutlineSection) {
-  const { activeMasterEnvironmentId } = useEcho();
-  const scope = JSON.stringify([activeMasterEnvironmentId, spaceId, section]);
+  const { activeHostEnvironmentId } = useEcho();
+  const scope = JSON.stringify([activeHostEnvironmentId, spaceId, section]);
   const local = useSyncExternalStore(subscribe, () => outlines.get(scope) ?? empty);
   const spaces = useOrbitLayoutStore((layout) =>
     section === "spaces" ? layout.spaceOutline : empty,
@@ -76,7 +76,7 @@ export function useSidebarOutline(spaceId: SpaceId | null, section: OutlineSecti
   const setSpaceOutline = useOrbitLayoutStore((layout) => layout.setSpaceOutline);
   const saved = section === "spaces" ? spaces : local;
   function save(next: Outline) {
-    if (!activeMasterEnvironmentId) return;
+    if (!activeHostEnvironmentId) return;
     if (section === "spaces") return setSpaceOutline(next, saved);
     if ((outlines.get(scope) ?? empty) !== saved) return;
     if (next.length) outlines.set(scope, next);

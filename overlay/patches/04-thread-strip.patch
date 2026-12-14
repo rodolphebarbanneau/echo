@@ -17,7 +17,7 @@ diff --git a/apps/web/src/components/ChatView.tsx b/apps/web/src/components/Chat
  import { getTriggerDisplayModelName } from "./chat/providerIconUtils";
  import { resolveScrollToEndClearance } from "./composerFooterLayout";
  import { ChatHeader } from "./chat/ChatHeader";
-+import { ThreadWorkspace } from "../echo/sidebar/ThreadWorkspace";
++import { ThreadScopeCrumb } from "../echo/sidebar/ThreadScopeCrumb";
  import { useSideChat } from "./chat/useSideChat";
  import { sideThreadComposer, sideThreadKindOf } from "@t3tools/client-runtime/side-thread";
  import { useOpenSurfaceInMainView } from "../hooks/useOpenSurfaceInMainView";
@@ -25,7 +25,7 @@ diff --git a/apps/web/src/components/ChatView.tsx b/apps/web/src/components/Chat
        onToggleMaximized={toggleRightPanelMaximizedStable}
        maximizeShortcutLabel={rightPanelMaximizeShortcutLabel}
      >
-+      {!poppedOut && !embedded && activeThreadRef && <ThreadWorkspace settings thread={activeThreadRef} project={activeProject ?? null} />}
++      {!poppedOut && !embedded && activeThreadRef && <ThreadScopeCrumb settings thread={activeThreadRef} project={activeProject ?? null} />}
        {panelToggleControls}
      </WorkspaceTitlebarControls>
    );
@@ -198,7 +198,7 @@ diff --git a/apps/web/src/components/chat/ChatHeader.tsx b/apps/web/src/componen
  import { cn } from "~/lib/utils";
  import { textDirection } from "~/textDirection";
  import { useClientSettings } from "../../hooks/useSettings";
-+import { ThreadWorkspace } from "../../echo/sidebar/ThreadWorkspace";
++import { ThreadScopeCrumb } from "../../echo/sidebar/ThreadScopeCrumb";
 +import { ThreadBreadcrumbMenu, useThreadBreadcrumbScope } from "../../echo/sidebar/ThreadBreadcrumbMenu";
  import { GuestShareIndicator } from "./GuestShareControls";
  import { SharedTooltipTrigger } from "../ui/shared-tooltip";
@@ -215,7 +215,7 @@ diff --git a/apps/web/src/components/chat/ChatHeader.tsx b/apps/web/src/componen
          ariaLabel={gt`Thread breadcrumb`}
          className="flex-1 overflow-clip [overflow-clip-margin:2px]"
        >
-+        {onNewThreadInProject && <ThreadWorkspace thread={activeThreadRef} project={activeProject} />}
++        {onNewThreadInProject && <ThreadScopeCrumb thread={activeThreadRef} project={activeProject} />}
          {activeProject ? (
            <>
              <WorkspaceBreadcrumbItem className="shrink">

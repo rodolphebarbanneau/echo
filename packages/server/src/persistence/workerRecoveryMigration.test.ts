@@ -184,7 +184,7 @@ describe("Worker recovery upgrades", () => {
             { id: "later", status: "snoozed", snoozed_until: "2026-12-30" },
             { id: "pending", status: "open" },
           ]);
-          expect(store.listExecutingEffects()).toMatchObject([
+          expect(store.actions.listExecutingEffects()).toMatchObject([
             { id: "flight", actionId: "answered", attempts: 1, t3CommandId: "native-command" },
           ]);
           expect(db.prepare("SELECT * FROM action_delivery").all()).toHaveLength(0);

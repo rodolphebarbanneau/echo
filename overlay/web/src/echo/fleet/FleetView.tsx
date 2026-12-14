@@ -1,4 +1,4 @@
-import { selectDeviceGrants, selectWorkerEnvironments } from "@echo/client-runtime/state/fleet";
+import { selectDeviceGrants, selectMachineEnvironments } from "@echo/client/state/fleet";
 import {
   ECHO_RPC_METHODS,
   type Device,
@@ -132,7 +132,7 @@ function ShareCredential({
 }
 
 function InviteDevice({ onDismiss }: { readonly onDismiss: () => void }) {
-  const { activeMasterEnvironmentId, activeMasterLabel, state, mutate } = useEcho();
+  const { activeHostEnvironmentId, activeHostLabel, state, mutate } = useEcho();
   const { admin, online } = useMachinePermissions();
   const [label, setLabel] = useState("");
   const [allowExecution, setAllowExecution] = useState(false);
@@ -141,8 +141,8 @@ function InviteDevice({ onDismiss }: { readonly onDismiss: () => void }) {
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const pending = useRef(false);
-  const workspace = state.hello?.workspaceName ?? activeMasterLabel;
-  const machines = selectWorkerEnvironments(state).filter(
+  const workspace = state.hello?.workspaceName ?? activeHostLabel;
+  const machines = selectMachineEnvironments(state).filter(
     (machine) =>
       machine.scopes.includes(AuthAccessWriteScope) && machine.status !== "revocation_pending",
   );
@@ -208,7 +208,7 @@ function InviteDevice({ onDismiss }: { readonly onDismiss: () => void }) {
                 <ShareCredential
                   key={credential.environmentId}
                   credential={credential}
-                  host={activeMasterEnvironmentId === credential.environmentId}
+                  host={activeHostEnvironmentId === credential.environmentId}
                 />
               ))}
               {invitation.failedWorkerIds?.length > 0 && (
@@ -315,7 +315,7 @@ function InviteDevice({ onDismiss }: { readonly onDismiss: () => void }) {
 }
 
 function WorkspaceDevices() {
-  const { state, activeMasterLabel, mutate } = useEcho();
+  const { state, activeHostLabel, mutate } = useEcho();
   const { admin, online, supported } = useMachinePermissions();
   const [inviting, setInviting] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -368,7 +368,7 @@ function WorkspaceDevices() {
     <SettingsSection
       id="workspace-devices"
       title="Workspace devices"
-      description={`Manage invitations and device access for ${state.hello?.workspaceName ?? activeMasterLabel}.`}
+      description={`Manage invitations and device access for ${state.hello?.workspaceName ?? activeHostLabel}.`}
       headerAction={
         <Button
           size="xs"
@@ -421,5 +421,5 @@ function WorkspaceDevices() {
 
 export function EchoDevicesSettingsSection() {
   const echo = useOptionalEcho();
-  return echo ? <WorkspaceDevices key={echo.activeMasterEnvironmentId} /> : null;
+  return echo ? <WorkspaceDevices key={echo.activeHostEnvironmentId} /> : null;
 }

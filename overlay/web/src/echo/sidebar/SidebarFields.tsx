@@ -340,7 +340,10 @@ export function GoalFields({
         title: (
           <>
             {markTitle && (
-              <Status aria-label={label} className="me-1 inline size-3.5 text-sidebar-muted-foreground" />
+              <Status
+                aria-label={label}
+                className="me-1 inline size-3.5 text-sidebar-muted-foreground"
+              />
             )}
             {goal.title}
           </>

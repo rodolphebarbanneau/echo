@@ -5,19 +5,15 @@
   "copies": [
     { "from": "packages/contracts", "to": "packages/echo-contracts" },
     { "from": "packages/server", "to": "packages/echo-server" },
-    { "from": "packages/client-runtime", "to": "packages/echo-client-runtime" },
+    { "from": "packages/client", "to": "packages/echo-client" },
     { "from": "packages/widget-sdk", "to": "packages/echo-widget-sdk" },
     { "from": "overlay/server/src/echo", "to": "apps/server/src/echo" },
-    { "from": "overlay/server/src/httpCors.ts", "to": "apps/server/src/httpCors.ts" },
-    { "from": "overlay/shared/src/providerAuthReturnUrl.ts", "to": "packages/shared/src/providerAuthReturnUrl.ts" },
     { "from": "overlay/web/src/echo", "to": "apps/web/src/echo" },
     { "from": "overlay/web/src/routes", "to": "apps/web/src/routes" },
     { "from": "overlay/branding/T3Wordmark.tsx", "to": "apps/web/src/components/T3Wordmark.tsx" },
     { "from": "overlay/branding/T3AppIcon.tsx", "to": "apps/web/src/components/T3AppIcon.tsx" },
-    { "from": "overlay/branding/desktopUpdate.logic.ts", "to": "apps/web/src/components/desktopUpdate.logic.ts" },
     { "from": "overlay/branding/release.ts", "to": "apps/web/src/echoRelease.ts" },
     { "from": "overlay/branding/release.ts", "to": "apps/desktop/src/app/echoRelease.ts" },
-    { "from": "overlay/branding/branding.ts", "to": "apps/web/src/branding.ts" },
     { "from": "overlay/branding/manifest.webmanifest", "to": "apps/web/public/manifest.webmanifest" },
     { "from": "overlay/branding/favicon.ico", "to": "apps/web/public/favicon.ico" },
     { "from": "overlay/branding/favicon-16x16.png", "to": "apps/web/public/favicon-16x16.png" },
@@ -52,20 +48,13 @@
     { "from": "overlay/branding/desktop-macos-1024.png", "to": "assets/nightly/nightly-macos-1024.png" },
     { "from": "overlay/branding/desktop-universal-1024.png", "to": "assets/nightly/nightly-universal-1024.png" },
     { "from": "overlay/branding/desktop-windows.ico", "to": "assets/nightly/nightly-windows.ico" },
-    { "from": "overlay/desktop/package.json", "to": "apps/desktop/package.json" },
-    { "from": "overlay/desktop/src/app/DesktopStatePaths.ts", "to": "apps/desktop/src/app/DesktopStatePaths.ts" },
     { "from": "overlay/desktop/src/app/DesktopUserData.ts", "to": "apps/desktop/src/app/DesktopUserData.ts" },
     { "from": "overlay/desktop/src/app/DesktopUserData.test.ts", "to": "apps/desktop/src/app/DesktopUserData.test.ts" },
     { "from": "overlay/desktop/src/app/DesktopEnvironment.ts", "to": "apps/desktop/src/app/DesktopEnvironment.ts" },
-    { "from": "overlay/desktop/src/app/DesktopEarlyElectronStartup.ts", "to": "apps/desktop/src/app/DesktopEarlyElectronStartup.ts" },
     { "from": "overlay/desktop/src/app/DesktopStartupRecovery.ts", "to": "apps/desktop/src/app/DesktopStartupRecovery.ts" },
-    { "from": "overlay/desktop/src/compileCache.ts", "to": "apps/desktop/src/compileCache.ts" },
-    { "from": "overlay/desktop/src/electron/ElectronProtocol.ts", "to": "apps/desktop/src/electron/ElectronProtocol.ts" },
-    { "from": "overlay/desktop/src/updates/DesktopUpdatePolicy.ts", "to": "apps/desktop/src/updates/DesktopUpdatePolicy.ts" },
     { "from": "overlay/desktop/src/updates/EchoGitHubUpdates.ts", "to": "apps/desktop/src/updates/EchoGitHubUpdates.ts" },
     { "from": "overlay/desktop/src/updates/EchoGitHubUpdates.test.ts", "to": "apps/desktop/src/updates/EchoGitHubUpdates.test.ts" },
     { "from": "overlay/desktop/src/echo", "to": "apps/desktop/src/echo" },
-    { "from": "overlay/desktop/src/main.ts", "to": "apps/desktop/src/main.ts" },
     { "from": "overlay/desktop/src/window/DesktopApplicationMenu.ts", "to": "apps/desktop/src/window/DesktopApplicationMenu.ts" },
     { "from": "overlay/desktop/resources/installer.nsh", "to": "apps/desktop/resources/installer.nsh" },
     { "from": "overlay/desktop/resources/echo-unsigned-macos", "to": "apps/desktop/resources/echo-unsigned-macos" },
@@ -73,10 +62,10 @@
     { "from": "overlay/desktop/resources/linux/com.echo.desktop.metainfo.xml", "to": "apps/desktop/resources/linux/com.echo.desktop.metainfo.xml" },
     { "from": "overlay/desktop/resources/dmg/dmg-background-latest.svg", "to": "apps/desktop/resources/dmg/dmg-background-latest.svg" },
     { "from": "overlay/desktop/resources/dmg/dmg-background-nightly.svg", "to": "apps/desktop/resources/dmg/dmg-background-nightly.svg" },
-    { "from": "mockup/brand/echo-tab-icon.svg", "to": "apps/web/public/echo-tab-icon.svg" },
-    { "from": "mockup/brand/echo-app-icon.svg", "to": "apps/web/public/echo-app-icon.svg" },
+    { "from": "assets/brand/echo-tab-icon.svg", "to": "apps/web/public/echo-tab-icon.svg" },
+    { "from": "assets/brand/echo-app-icon.svg", "to": "apps/web/public/echo-app-icon.svg" },
     { "from": "overlay/branding/inter.css", "to": "apps/web/public/fonts/inter.css" },
-    { "from": "mockup/fonts/InterVariable.woff2", "to": "apps/web/public/fonts/InterVariable.woff2" }
+    { "from": "assets/fonts/InterVariable.woff2", "to": "apps/web/public/fonts/InterVariable.woff2" }
   ],
   "patches": [
     "overlay/patches/01-app-root.patch",
@@ -95,20 +84,18 @@
     "overlay/patches/14-scheduled-tasks.patch",
     "overlay/patches/15-worker-navigation.patch",
     "overlay/patches/16-execution-roles.patch",
-    "overlay/patches/17-workspace-settings.patch",
     "overlay/patches/18-machine-settings.patch",
-    "overlay/patches/19-desktop-hosts.patch",
     "overlay/patches/20-device-renewal.patch"
   ],
   "packageDependencies": {
+    "apps/desktop/package.json": {},
     "apps/server/package.json": {
       "@echo/contracts": "workspace:*",
-      "@echo/server": "workspace:*",
-      "@echo/widget-sdk": "workspace:*"
+      "@echo/server": "workspace:*"
     },
     "apps/web/package.json": {
       "@echo/contracts": "workspace:*",
-      "@echo/client-runtime": "workspace:*"
+      "@echo/client": "workspace:*"
     }
   },
   "lockfile": "overlay/lock/pnpm-lock.yaml"

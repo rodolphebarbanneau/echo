@@ -9,7 +9,22 @@ diff --git a/apps/server/src/server.ts b/apps/server/src/server.ts
 
  // Escaped MCP handoff provenance can exceed find-my-way's 100-character segment default.
  const HTTP_ROUTER_CONFIG = {
-@@ -971,6 +972,7 @@
+@@ -922,8 +923,12 @@
+   Layer.provideMerge(layerResourceDiagnostics),
+   Layer.provideMerge(TraceDiagnostics.layer),
+   Layer.provideMerge(TriageService.layer.pipe(Layer.provide(GitVcsDriver.layer))),
+-  // Layers memoize by reference, so this is the same policy the settings layer reads.
+-  Layer.provideMerge(AnalyticsService.layer.pipe(Layer.provide(ManagedPolicy.layer))),
++  // Echo never sends usage events to T3's hosted analytics service.
++  Layer.provideMerge(Layer.succeed(AnalyticsService.AnalyticsService, {
++    record: () => Effect.succeed(false),
++    flush: Effect.void,
++    recordOwners: () => Effect.void,
++  })),
+   Layer.provideMerge(layerExternalLauncher),
+   Layer.provideMerge(RemoteOpenTargets.layer),
+   Layer.provideMerge(DirectEndpoints.layer.pipe(Layer.provide(layerServerEnvironment))),
+@@ -971,6 +976,7 @@
      Ws.layer,
      speechStreamRouteLayer,
      SpeechSynthesisStreams.speechSynthesisAudioRouteLayer,
@@ -30,3 +45,33 @@ diff --git a/apps/server/src/startupAccess.ts b/apps/server/src/startupAccess.ts
    if (!options.serviceManaged) {
      return formatHeadlessServeOutput(
        yield* issueHeadlessServeAccessInfo(
+diff --git a/apps/server/src/httpCors.ts b/apps/server/src/httpCors.ts
+--- a/apps/server/src/httpCors.ts
++++ b/apps/server/src/httpCors.ts
+@@ -14,7 +14,12 @@ export const browserApiCorsAllowedHeaders = [
+ ] as const;
+ export const browserApiCorsExposedHeaders = ["etag"] as const;
+
+-export const DESKTOP_RENDERER_ORIGINS = ["t3code://app", "t3code-dev://app"] as const;
++export const DESKTOP_RENDERER_ORIGINS = [
++  "echo://app",
++  "echo-dev://app",
++  "t3code://app",
++  "t3code-dev://app",
++] as const;
+
+ /** MCP refuses every browser Origin with 403, so the browser CORS layer must not answer for it. */
+ export const MCP_HTTP_PATH = "/mcp";
+diff --git a/packages/shared/src/providerAuthReturnUrl.ts b/packages/shared/src/providerAuthReturnUrl.ts
+--- a/packages/shared/src/providerAuthReturnUrl.ts
++++ b/packages/shared/src/providerAuthReturnUrl.ts
+@@ -4,7 +4,8 @@ export function providerAuthReturnUrl(value: string | undefined): string | undef
+   if (!value) return undefined;
+   try {
+     const url = new URL(value);
+-    const desktop = ["t3code:", "t3code-dev:"].includes(url.protocol) && url.host === "app";
++    const desktop =
++      ["echo:", "echo-dev:", "t3code:", "t3code-dev:"].includes(url.protocol) && url.host === "app";
+     const web =
+       ["http:", "https:"].includes(url.protocol) &&
+       (isLoopbackHost(url.hostname) || url.origin === "https://app.t3.codes");

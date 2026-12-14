@@ -13,8 +13,18 @@ interface DemoCliOptions {
   readonly fresh: boolean;
   readonly openBrowser: boolean;
   readonly smoke: boolean;
+  readonly classic: boolean;
   readonly dataRoot: string;
 }
+
+/**
+ * The data a new sample workspace starts with. "classic" is the fixed review dataset
+ * the automated tests assert against. "story" is the Loftline 2.4 release, played by
+ * simulated workers, and needs a fixture started with launchStoryFixture.
+ */
+export type DemoScenario = "classic" | "story";
+const SEEDED_FLAG = ".demo-seeded";
+const STORY_FLAG = "story ";
 
 function parseArgs(argv: ReadonlyArray<string>): DemoCliOptions {
   let port = Process.env.ECHO_DEMO_PORT ?? "4774";
@@ -22,6 +32,7 @@ function parseArgs(argv: ReadonlyArray<string>): DemoCliOptions {
   let fresh = false;
   let openBrowser = true;
   let smoke = false;
+  let classic = false;
   let dataRoot = Process.env.ECHO_DEMO_DATA_DIR ?? Path.join(Os.homedir(), ".echo", "demo");
 
   for (let i = 0; i < argv.length; i += 1) {
@@ -35,6 +46,8 @@ function parseArgs(argv: ReadonlyArray<string>): DemoCliOptions {
     } else if (arg === "--smoke") {
       smoke = true;
       openBrowser = false;
+    } else if (arg === "--classic") {
+      classic = true;
     } else if (arg === "--port" && argv[i + 1]) {
       port = argv[i + 1]!;
       i += 1;
@@ -47,7 +60,7 @@ function parseArgs(argv: ReadonlyArray<string>): DemoCliOptions {
     }
   }
 
-  return { port, host, fresh, openBrowser, smoke, dataRoot: Path.resolve(dataRoot) };
+  return { port, host, fresh, openBrowser, smoke, classic, dataRoot: Path.resolve(dataRoot) };
 }
 
 function launchBrowserUrl(url: string): void {
@@ -88,7 +101,9 @@ function createApiClient(baseUrl: string, sessionCookie: string) {
       throw new Error(`RPC ${method} returned non-JSON (${res.status}): ${text.slice(0, 300)}`);
     }
     if (!res.ok || !body.ok) {
-      throw new Error(`RPC ${method} failed (${res.status}): ${JSON.stringify(body.error ?? body)}`);
+      throw new Error(
+        `RPC ${method} failed (${res.status}): ${JSON.stringify(body.error ?? body)}`,
+      );
     }
     return body.result as T;
   };
@@ -144,8 +159,7 @@ async function seedDemoWorkspace(
 }> {
   const { mut, rpc, mcpCall } = createApiClient(baseUrl, sessionCookie);
 
-  const isoFromNow = (hours: number) =>
-    new Date(Date.now() + hours * 60 * 60 * 1000).toISOString();
+  const isoFromNow = (hours: number) => new Date(Date.now() + hours * 60 * 60 * 1000).toISOString();
 
   // 1. Seed 6 spaces: 4 with goals, checks, actions and rules, plus 2 empty Spaces
   const loftline = await rpc<{ id: string }>("echo.spaces.create", {
@@ -393,7 +407,12 @@ async function seedDemoWorkspace(
     summary:
       "All 48 renderer tests and 500-frame WebGL2 benchmarks passed with 0 heap allocations per frame. Package is ready to tag v2.4.0 and publish.",
     options: [
-      { id: "publish", label: "Publish 2.4.0", hint: "Tag v2.4.0 and publish to npm", recommended: true },
+      {
+        id: "publish",
+        label: "Publish 2.4.0",
+        hint: "Tag v2.4.0 and publish to npm",
+        recommended: true,
+      },
       { id: "canary", label: "Publish as @next", hint: "Release under the next dist-tag first" },
       { id: "hold", label: "Hold release", hint: "Keep commits on main without publishing" },
     ],
@@ -486,7 +505,8 @@ async function seedDemoWorkspace(
         id: "auto_promote",
         kind: "confirm",
         heading: "Auto-promotion",
-        question: "Allow Echo to promote staging to 100% automatically if error rate stays below 0.1%?",
+        question:
+          "Allow Echo to promote staging to 100% automatically if error rate stays below 0.1%?",
         help: "Production promotion will still always wait for your explicit approval.",
       },
     ],
@@ -543,8 +563,17 @@ async function seedDemoWorkspace(
     summary:
       "Switches webhook dead-letter retries from fixed 60s intervals to jittered exponential backoff (15s → 30m, max 8 attempts) with idempotency keys.",
     options: [
-      { id: "approve", label: "Approve retry policy", hint: "Update staging & production config", recommended: true },
-      { id: "staging_only", label: "Staging only for now", hint: "Hold production rollout until Monday" },
+      {
+        id: "approve",
+        label: "Approve retry policy",
+        hint: "Update staging & production config",
+        recommended: true,
+      },
+      {
+        id: "staging_only",
+        label: "Staging only for now",
+        hint: "Hold production rollout until Monday",
+      },
     ],
     recommendation: {
       optionId: "approve",
@@ -768,10 +797,27 @@ export function prepareDemoRoot(directory: string, fresh: boolean): string {
   return fresh ? Fs.mkdtempSync(Path.join(directory, "fresh-")) : directory;
 }
 
+/** Which scenario a data root holds, or null before it has been seeded. */
+export function seededDemoScenario(dataRoot: string): DemoScenario | null {
+  try {
+    return Fs.readFileSync(Path.join(dataRoot, SEEDED_FLAG), "utf8").startsWith(STORY_FLAG)
+      ? "story"
+      : "classic";
+  } catch {
+    return null;
+  }
+}
+
 export async function seedAndPairDemo(
   fixture: ReturnType<typeof launchFixture>,
   dataRoot: string,
   port: number,
+  // Callers that pass nothing keep the classic dataset. Seeded data is never replaced.
+  options: {
+    readonly scenario?: DemoScenario;
+    /** The instant a story fixture's clock started at, if it runs on one. */
+    readonly clock?: string;
+  } = {},
 ) {
   const { child } = fixture;
   const echoHome = Path.join(dataRoot, "echo");
@@ -789,16 +835,34 @@ export async function seedAndPairDemo(
   const setCookies = sessionRes.headers.getSetCookie();
   const sessionCookie = setCookies.map((c) => c.split(";", 1)[0]!).join("; ");
 
-  const alreadySeededFlag = Path.join(dataRoot, ".demo-seeded");
-  if (!Fs.existsSync(alreadySeededFlag)) {
-    console.log("[demo] Seeding realistic review dataset (spaces, goals, checks, actions, boards, widget)...");
+  const alreadySeededFlag = Path.join(dataRoot, SEEDED_FLAG);
+  let story: import("./demo/story.ts").StorySummary | null = null;
+  if (!Fs.existsSync(alreadySeededFlag) && options.scenario === "story") {
+    console.log(
+      "[demo] Playing the Loftline 2.4 release story with simulated workers. This takes about two minutes...",
+    );
+    const { seedStory } = await import("./demo/story.ts");
+    story = await seedStory(fixture, baseUrl, sessionCookie, {
+      ...(options.clock ? { clock: options.clock } : {}),
+      log: (line) => console.log("[demo]   " + line),
+    });
+    Fs.writeFileSync(alreadySeededFlag, STORY_FLAG + new Date().toISOString(), "utf8");
+    console.log(
+      `[demo] Seeded ${story.counts.spaces} spaces, ${story.counts.goals} goals, ${story.counts.actions} actions and ${story.counts.workers} worker reports.`,
+    );
+  } else if (!Fs.existsSync(alreadySeededFlag)) {
+    console.log(
+      "[demo] Seeding realistic review dataset (spaces, goals, checks, actions, boards, widget)...",
+    );
     const summary = await seedDemoWorkspace(child, baseUrl, echoHome, sessionCookie);
     Fs.writeFileSync(alreadySeededFlag, new Date().toISOString(), "utf8");
     console.log(
       `[demo] Seeded ${summary.spaces} spaces (4 with work + 2 empty), ${summary.goals} goals, ${summary.actions} actions (approval/review/wizard/failed/snoozed), ${summary.boards} extra boards, and ${summary.widgets} custom widget.`,
     );
   } else {
-    console.log("[demo] Using the existing demo. Pass --fresh to create a separate sample workspace.");
+    console.log(
+      "[demo] Using the existing demo. Pass --fresh to create a separate sample workspace.",
+    );
   }
 
   fixture.assertIsolated();
@@ -819,26 +883,46 @@ export async function seedAndPairDemo(
     }
   }
 
-  return { baseUrl, browserLaunchUrl, sessionCookie };
+  return { baseUrl, browserLaunchUrl, sessionCookie, story };
 }
 
 async function main(): Promise<void> {
   const opts = parseArgs(Process.argv.slice(2));
   // Interactive demos can retain sample data. Automated smoke never reopens a demo.
-  const dataRoot = opts.smoke ? Fs.mkdtempSync(Path.join(Os.tmpdir(), "echo-demo-smoke-"))
+  const dataRoot = opts.smoke
+    ? Fs.mkdtempSync(Path.join(Os.tmpdir(), "echo-demo-smoke-"))
     : prepareDemoRoot(opts.dataRoot, opts.fresh);
   const port = opts.smoke ? await getFreePort() : Number(opts.port);
   if (!opts.smoke && !["localhost", "127.0.0.1"].includes(opts.host)) {
     throw new Error("The offline demo only listens on loopback.");
   }
-  console.log(`[demo] Starting offline sample workspace in ${dataRoot}. Provider replies are simulated.`);
-  const fixture = launchFixture(dataRoot, port);
-  const shutdown = () => { void fixture.stop(); };
-  Process.once("exit", () => { fixture.child.kill(); });
+  console.log(
+    `[demo] Starting offline sample workspace in ${dataRoot}. Provider replies are simulated.`,
+  );
+  // A new sample workspace plays the release story. A workspace seeded earlier keeps
+  // its data and the fixture it was made with, and smoke runs stay on the classic one.
+  const seeded = seededDemoScenario(dataRoot);
+  const scenario: DemoScenario =
+    opts.smoke || opts.classic ? (seeded ?? "classic") : (seeded ?? "story");
+  const fixture =
+    scenario === "story"
+      ? (await import("./demo/story-fixture.ts")).launchStoryFixture(dataRoot, port)
+      : launchFixture(dataRoot, port);
+  const shutdown = () => {
+    void fixture.stop();
+  };
+  Process.once("exit", () => {
+    fixture.child.kill();
+  });
   Process.once("SIGINT", shutdown);
   Process.once("SIGTERM", shutdown);
   try {
-    const { baseUrl, browserLaunchUrl, sessionCookie } = await seedAndPairDemo(fixture, dataRoot, port);
+    const { baseUrl, browserLaunchUrl, sessionCookie } = await seedAndPairDemo(
+      fixture,
+      dataRoot,
+      port,
+      { scenario },
+    );
     if (opts.smoke) {
       const snapRes = await fetch(`${baseUrl}/api/echo/rpc`, {
         method: "POST",
@@ -852,7 +936,9 @@ async function main(): Promise<void> {
       const pCount = snapJson.result?.spaces?.length ?? 0;
       const gCount = snapJson.result?.goals?.length ?? 0;
       const aCount = snapJson.result?.actions?.length ?? 0;
-      console.log(`[demo] Smoke verification OK: snapshot has ${pCount} spaces, ${gCount} goals, ${aCount} actions.`);
+      console.log(
+        `[demo] Smoke verification OK: snapshot has ${pCount} spaces, ${gCount} goals, ${aCount} actions.`,
+      );
       if (pCount < 6 || gCount < 6 || aCount < 7) {
         throw new Error("Seeded demo did not meet the minimum data checks.");
       }
@@ -878,10 +964,12 @@ async function main(): Promise<void> {
       launchBrowserUrl(browserLaunchUrl);
     }
 
-    await new Promise<void>((done) => fixture.child.once("exit", (code) => {
-      Process.exitCode = code ?? 0;
-      done();
-    }));
+    await new Promise<void>((done) =>
+      fixture.child.once("exit", (code) => {
+        Process.exitCode = code ?? 0;
+        done();
+      }),
+    );
   } finally {
     try {
       await fixture.finish();

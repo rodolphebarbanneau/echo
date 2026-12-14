@@ -13,15 +13,11 @@ import {
 import { redactCredentials } from "../redaction.ts";
 import { prepareWorkerEffect } from "./workerDispatch.ts";
 import { epochMillis, nowIso } from "../time.ts";
-import {
-  canonicalJson,
-  newId,
-  sha256Hex,
-  type OrchestrationStore,
-} from "../persistence/OrchestrationStore.ts";
+import { canonicalJson, newId, sha256Hex } from "../recordIdentity.ts";
+import type { OrchestrationStore } from "../persistence/OrchestrationStore.ts";
 
 function goalDigest(store: OrchestrationStore, goal: Goal): string {
-  return sha256Hex(canonicalJson({ goal, checks: store.listChecksForGoal(goal.id) }));
+  return sha256Hex(canonicalJson({ goal, checks: store.goals.listChecksForGoal(goal.id) }));
 }
 
 export function proposeGoalChange(
@@ -33,7 +29,7 @@ export function proposeGoalChange(
   reason: string,
 ) {
   if (!goal || goal.spaceId !== spaceId) throw new Error("Choose a Goal in this Space.");
-  const pending = store.findActionByDedupeKey(`goal_proposal:${goal.id}`);
+  const pending = store.actions.findActionByDedupeKey(`goal_proposal:${goal.id}`);
   if (pending && (pending.status === "open" || pending.status === "snoozed")) {
     throw new Error("Resolve the pending Goal proposal first.");
   }
@@ -119,7 +115,7 @@ export function requireAssistanceTarget(
   environmentId: EnvironmentId,
   projectId: ProjectId,
 ) {
-  const machine = store.getEnvironment(environmentId);
+  const machine = store.fleet.getEnvironment(environmentId);
   const policy = store.getPolicy(spaceId);
   const helper = machine?.role === "master" && projectId === "echo_helper_" + spaceId;
   if (
@@ -198,7 +194,7 @@ function createProposal(
 ) {
   const sourceRef = `proposal:${spaceId}:${sha256Hex(canonicalJson(input.proposal ?? input.effect))}`;
   // A later pause after a resume needs fresh consent and its own history.
-  const prior = store.findPendingProposal(spaceId, sourceRef);
+  const prior = store.actions.findPendingProposal(spaceId, sourceRef);
   if (prior) {
     if (
       prior.status === "dismissed" ||
@@ -206,7 +202,7 @@ function createProposal(
       !assistanceProposalExpired(prior)
     )
       return { actionId: prior.id, status: prior.status };
-    store.updateAction(
+    store.actions.updateAction(
       actor,
       { ...prior, status: "expired", snoozedUntil: null, resolvedAt: nowIso() },
       "action.expired",
@@ -218,7 +214,7 @@ function createProposal(
     input.proposal?.kind === "check"
       ? `check_proposal:${checkId}`
       : `${sourceRef}:${newId("request")}`;
-  const action = store.upsertAction(actor, {
+  const action = store.actions.upsertAction(actor, {
     spaceId,
     checkId,
     environmentId: input.effect?.environmentId ?? null,
@@ -262,11 +258,11 @@ export function applyProposal(store: OrchestrationStore, actor: string, action: 
   }
   switch (proposal.kind) {
     case "check": {
-      const check = store.getCheck(proposal.checkId);
+      const check = store.goals.getCheck(proposal.checkId);
       if (
         !check ||
         check.status !== "proposed" ||
-        store.getGoal(check.goalId)?.spaceId !== spaceId ||
+        store.goals.getGoal(check.goalId)?.spaceId !== spaceId ||
         sha256Hex(canonicalJson(check)) !== proposal.expectedDigest
       ) {
         throw new EchoRpcError({
@@ -274,11 +270,11 @@ export function applyProposal(store: OrchestrationStore, actor: string, action: 
           reason: "Review the current check before deciding.",
         });
       }
-      store.updateCheck(actor, "user", check.id, { status: "active" });
+      store.goals.updateCheck(actor, "user", check.id, { status: "active" });
       break;
     }
     case "goal": {
-      const goal = store.getGoal(proposal.goalId);
+      const goal = store.goals.getGoal(proposal.goalId);
       if (
         !goal ||
         goal.spaceId !== spaceId ||
@@ -289,9 +285,9 @@ export function applyProposal(store: OrchestrationStore, actor: string, action: 
           reason: "The Goal or its checks changed. Review the current Goal before proceeding.",
         });
       }
-      if (proposal.operation === "delete") store.deleteGoal(actor, goal.id);
+      if (proposal.operation === "delete") store.goals.deleteGoal(actor, goal.id);
       else
-        store.updateGoal(actor, goal.id, {
+        store.goals.updateGoal(actor, goal.id, {
           status: proposal.operation === "pause" ? "paused" : "active",
         });
       break;

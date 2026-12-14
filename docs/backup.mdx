@@ -1,0 +1,59 @@
+---
+title: Backup and restore
+description: Save a stopped workspace, understand the limits of a local snapshot and recover a host or workspace list.
+---
+
+A desktop **Local workspace snapshot** saves the Echo database for one installation. It includes workspace records such as Spaces, Goals, Actions and Board layouts. A complete recovery also needs native T3 threads, repositories, credentials and custom widget files. Back those up separately.
+
+## Take a desktop snapshot
+
+1. On the hosting computer, open **Settings → Workspaces** and choose the workspace. Check **Advanced → Workspace identity** if two names are similar.
+2. Let active work settle. Review outstanding [deliveries](/docs/actions#check-delivery) and pause scheduled work that could restart during recovery. Let other users know the host will disconnect.
+3. Turn off **Host this workspace on this computer** and confirm. Wait for **Stopped**.
+4. Under **Backup and restore → Local workspace snapshot**, choose **Back up**. Confirm replacement if prompted. Check **Last saved**.
+5. Turn hosting back on and reconnect. If you're about to upgrade, keep the host stopped until you have a complete backup.
+
+This snapshot stays on the hosting computer. A separate encrypted copy on another device protects against a failed disk.
+
+## Restore a snapshot
+
+First save a separate copy of the current data. Using **Back up** again can replace the snapshot you intend to restore.
+
+1. Stop the same host and inspect **Last saved**. Choose **Restore**.
+2. Review the confirmation. Echo checks the database, workspace identity, schema, protected work history and permissions. If a check fails, keep both versions and investigate. Replacing the database by hand could revive revoked access or repeat an operation.
+3. After a successful restore, start hosting again. Check a known Goal, Action, Board and machine connection. Confirm pending commands against the original threads before resuming automation.
+
+You can use a snapshot to recover a Board you rearranged. The Activity feed may also return to its saved state. Echo keeps a copy of the pre-restore database and carries forward records of processed events and completed requests to avoid repeating work. It refuses to roll back pending work, decisions, execution history, grants or revocations.
+
+If **Restore** is unavailable, confirm you're on the original hosting desktop, the host is stopped and there is a saved snapshot. If Echo can't verify the database or its owner, preserve the entire original folder and the saved snapshot. Archiving the entry leaves both intact. For a service deployment, use that server's backup procedure.
+
+## Find your data
+
+`~` means the account's home directory. These are default locations. Confirm any `ECHO_HOME`, `T3CODE_HOME`, service account, volume or launcher overrides before copying files.
+
+| Installation | Where to look |
+| --- | --- |
+| Echo Desktop | `~/.echo/userdata/` contains desktop state and the local host registry. The Electron app profile uses `echo-v1` in the operating system's application data folder. |
+| New desktop workspace | Under `~/.echo/userdata/echo-hosts/<id>/`, native data lives in `t3/` and Echo data in `t3/userdata/echo/`. |
+| Desktop snapshots | `~/.echo/userdata/echo-hosts/<id>/backups/`. Keep the identity information with the snapshot. |
+| Original desktop host | Check `~/.echo/userdata/echo/` or an earlier custom home containing `echo.sqlite`. |
+| Docker example | The persistent volume mounted at `/data/echo`, including `/data/echo/t3`. |
+| Linux system service example | `/var/lib/echo`, including the matching native data in `/var/lib/echo/t3`. |
+| Local demo | `~/.echo/demo` or the directory printed for a fresh session. |
+
+A machine can keep its own native history, checkout, worktrees, provider homes and system credential storage elsewhere. A Workspace ID and a visible name serve different purposes. Keep separate backups for each installation.
+
+## Make a complete offline backup
+
+Stop all services using the data, including background hosting. Quit the desktop app before copying its entire profile. Preserve the full Echo home, native T3 state, widget repository and its Git history, and any custom service configuration. Back up Project files and unsaved or untracked work on each machine. Use the supported backup method for each credential store.
+
+Keep copies encrypted and access-restricted. Record the version and restore location. Validate the copy privately before relying on it. For servers, restore to the original installation while stopped, preserving file ownership and permissions. Keep other instances away from that volume.
+
+## Recover a missing entry
+
+- **Archived on this computer** — Choose **Settings → Workspaces → Recovery → Recover** for the selected entry. Verify the original data is available before starting the stopped host.
+- **Unavailable on this computer** — Check for a disconnected drive, a moved folder or a workspace identity mismatch. Restore the original folder and its matching identity together. Reopen Echo and start the host deliberately.
+- **Recover workspace settings** — Choose **Restore previous list** if the saved device list is damaged. **Rebuild list and keep workspace data** lets you reconnect to the existing hosts when no usable list remains.
+- **Repair local configuration** — Use this for the local service registry. Verify identities and start any recovered hosts deliberately. Review startup preferences afterward.
+
+If the identity, schema or permission history differs, leave the original data intact and [get help](/docs/troubleshooting#what-to-include-when-asking-for-help). For an earlier release, follow [Upgrade Echo](/docs/upgrade).

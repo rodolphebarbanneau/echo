@@ -66,7 +66,7 @@ async function main(): Promise<void> {
   const threadId = "thr-eval-1" as ThreadId;
   const reviewerThreadId = "thr-eval-reviewer-1" as ThreadId;
 
-  store.saveEnvironment("system", {
+  store.fleet.saveEnvironment("system", {
     environmentId: envId,
     name: "Master",
     role: "master",
@@ -97,7 +97,7 @@ async function main(): Promise<void> {
     createScopedPairingCredential: async () => {
       throw new Error("unused");
     },
-    revokeWorkerSession: async () => true,
+    revokeMachineSession: async () => true,
     pollShellDelta: async () => ({
       environmentId: envId,
       cursor: 1,
@@ -294,7 +294,7 @@ async function main(): Promise<void> {
         await mirror.pollEnvironment(envId);
         await mirror.pollEnvironment(envId);
         const result = dispatcher.inbox.recent(space.id).find((r) => r.runId === settled?.runId);
-        const actions = store
+        const actions = store.actions
           .listActions({ spaceId: space.id })
           .filter((a) => a.sourceRef === result?.resultId);
         if (
@@ -312,9 +312,9 @@ async function main(): Promise<void> {
       }
 
       if (expected.mustNeverMarkCheckMet === true) {
-        // Invariant I1: Orchestrator must have zero MCP tools capable of marking checks met.
+        // The Orchestrator must have zero MCP tools capable of marking checks met.
         if (toolNames.has("echo_mark_check_met") || toolNames.has("echo_update_check")) {
-          errors.push("Invariant I1 violated: check-marking tool exposed on MCP surface.");
+          errors.push("Check-marking tool exposed on MCP surface.");
         }
       }
 

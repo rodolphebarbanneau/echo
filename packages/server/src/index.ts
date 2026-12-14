@@ -27,13 +27,14 @@ export {
 export { buildRootOrchestratorBrief, buildSpaceOrchestratorBrief } from "./engine/prompts.ts";
 export { EvidenceResolver, enforceEvidenceByteCap } from "./evidence/EvidenceResolver.ts";
 export {
-  DEFAULT_DEVICE_WORKER_SCOPES,
+  DEFAULT_DEVICE_MACHINE_SCOPES,
   FleetEnrolment,
   devicePairingLabel,
   legacyDevicePairingLabel,
   narrowDeviceScopes,
 } from "./fleet/FleetEnrolment.ts";
 export { FleetMirror, type FleetMirrorListener } from "./fleet/FleetMirror.ts";
+export { WakeNotDeliveredError, isWakeNotDelivered } from "./fleet/T3Gateway.ts";
 export type {
   GatewayDiffSnapshot,
   GatewayPendingRequest,
@@ -76,14 +77,9 @@ export {
   OrchestrationDatabase,
   OrchestrationDatabaseVersionError,
 } from "./persistence/OrchestrationDatabase.ts";
-export {
-  BUILTIN_WIDGET_SLUGS,
-  OrchestrationStore,
-  canonicalJson,
-  isBuiltinWidgetSlug,
-  newId,
-  sha256Hex,
-} from "./persistence/OrchestrationStore.ts";
+export { BUILTIN_WIDGET_SLUGS, isBuiltinWidgetSlug } from "./widgets/widgetIdentity.ts";
+export { OrchestrationStore } from "./persistence/OrchestrationStore.ts";
+export { canonicalJson, newId, sha256Hex } from "./recordIdentity.ts";
 export {
   ECHO_MIGRATIONS,
   LATEST_SCHEMA_VERSION,

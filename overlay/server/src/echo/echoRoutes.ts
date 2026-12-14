@@ -20,13 +20,18 @@ import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http";
 import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
 import * as SessionStore from "../auth/SessionStore.ts";
 import * as ProjectionStoreV2 from "../orchestration-v2/ProjectionStore.ts";
+import { DESKTOP_RENDERER_ORIGINS } from "../httpCors.ts";
 import { requestUrl } from "../requestUrl.ts";
 import { makeEchoHostLive, normalizeHttpBaseUrl } from "./EchoHostLive.ts";
 
 const isEchoRpcError = Schema.is(EchoRpcError);
 
 function isLoopbackIpAddress(rawAddress: string): boolean {
-  const trimmed = rawAddress.trim().replace(/^\[|\]$/g, "").split("%")[0] ?? "";
+  const trimmed =
+    rawAddress
+      .trim()
+      .replace(/^\[|\]$/g, "")
+      .split("%")[0] ?? "";
   const normalized = trimmed.replace(/^::ffff:/i, "");
   if (NodeNet.isIPv4(normalized)) {
     return normalized.startsWith("127.");
@@ -39,8 +44,7 @@ function isLoopbackIpAddress(rawAddress: string): boolean {
       const groups = lower.split(":");
       if (groups.length !== 8) return false;
       return (
-        groups.slice(0, 7).every((g) => /^0{1,4}$/.test(g)) &&
-        /^0{0,3}1$/.test(groups[7] ?? "")
+        groups.slice(0, 7).every((g) => /^0{1,4}$/.test(g)) && /^0{0,3}1$/.test(groups[7] ?? "")
       );
     }
     if (parts.length === 2) {
@@ -96,9 +100,7 @@ export function isLoopbackRequest(request: HttpServerRequest.HttpServerRequest):
   }
   const url = requestUrl(request);
   const hostHeader = request.headers.host ?? "";
-  const hostName = Option.isSome(url)
-    ? url.value.hostname
-    : hostHeader.replace(/:\d+$/, "");
+  const hostName = Option.isSome(url) ? url.value.hostname : hostHeader.replace(/:\d+$/, "");
   if (hostName.length > 0 && !isLocalLoopbackHost(hostName)) {
     return false;
   }
@@ -127,9 +129,7 @@ export function resolveRequestOrigin(
   const forwardedProtoRaw = request.headers["x-forwarded-proto"];
   const forwardedHostRaw = request.headers["x-forwarded-host"];
   const forwardedHost =
-    typeof forwardedHostRaw === "string"
-      ? forwardedHostRaw.split(",")[0]?.trim()
-      : undefined;
+    typeof forwardedHostRaw === "string" ? forwardedHostRaw.split(",")[0]?.trim() : undefined;
   const hostHeader = typeof request.headers.host === "string" ? request.headers.host.trim() : "";
   const effectiveHost = forwardedHost || hostHeader;
   const parsedUrl = requestUrl(request);
@@ -221,10 +221,46 @@ export function makeEchoRouterLayer(
       }
       const user = authResult.success;
 
-      const bodyResult = yield* request.json.pipe(Effect.result);
-      if (bodyResult._tag === "Failure" || !bodyResult.success || typeof bodyResult.success !== "object") {
+      // Browsers attach same-site cookies across ports. Require a JSON request
+      // and the host's public origin for ambient credentials. Device clients
+      // authenticate explicitly and send no cookies.
+      const contentType = request.headers["content-type"]?.split(";")[0]?.trim().toLowerCase();
+      if (contentType !== "application/json") {
         return HttpServerResponse.jsonUnsafe(
-          { ok: false, error: { code: "invalid_input", reason: "Expected JSON body { method, payload }." } },
+          { ok: false, error: { code: "invalid_input", reason: "Expected application/json." } },
+          { status: 415 },
+        );
+      }
+      const origin = request.headers.origin;
+      if (
+        request.headers.cookie !== undefined &&
+        origin !== undefined &&
+        origin !== user.requestOrigin &&
+        !DESKTOP_RENDERER_ORIGINS.some((allowed) => allowed === origin)
+      ) {
+        return HttpServerResponse.jsonUnsafe(
+          {
+            ok: false,
+            error: {
+              code: "origin_mismatch",
+              reason: "Workspace origin mismatch. Check the host URL and proxy settings.",
+            },
+          },
+          { status: 403 },
+        );
+      }
+
+      const bodyResult = yield* request.json.pipe(Effect.result);
+      if (
+        bodyResult._tag === "Failure" ||
+        !bodyResult.success ||
+        typeof bodyResult.success !== "object"
+      ) {
+        return HttpServerResponse.jsonUnsafe(
+          {
+            ok: false,
+            error: { code: "invalid_input", reason: "Expected JSON body { method, payload }." },
+          },
           { status: 400 },
         );
       }
@@ -305,34 +341,38 @@ export function makeEchoRouterLayer(
 
       const url = requestUrl(request);
       const sinceParam = Option.isSome(url) ? url.value.searchParams.get("since") : null;
-      const sinceRev = parseSinceQueryParam(sinceParam);
+      const epoch = Option.isSome(url) ? url.value.searchParams.get("epoch") : null;
+      const sinceRev =
+        epoch !== null && epoch !== engine.feed.epoch
+          ? undefined
+          : parseSinceQueryParam(sinceParam);
 
       const encoder = new TextEncoder();
-      const formatEvent = (event: unknown) =>
-        encoder.encode(`data: ${JSON.stringify(event)}\n\n`);
+      const formatEvent = (event: unknown) => encoder.encode(`data: ${JSON.stringify(event)}\n\n`);
 
-      const stream = Stream.callback<Uint8Array>((queue) =>
-        Effect.gen(function* () {
-          yield* Effect.acquireRelease(
-            Effect.sync(() =>
-              engine.feed.subscribe(
-                sinceRev,
-                () => engine.store.getSnapshot(),
-                (ev) => {
-                  Queue.offerUnsafe(queue, formatEvent(ev));
-                },
+      const stream = Stream.callback<Uint8Array>(
+        (queue) =>
+          Effect.gen(function* () {
+            yield* Effect.acquireRelease(
+              Effect.sync(() =>
+                engine.feed.subscribe(
+                  sinceRev,
+                  () => engine.store.getSnapshot(),
+                  (ev) => {
+                    // End slow streams rather than retaining unbounded snapshots. A
+                    // reconnect obtains a fresh snapshot or replays retained deltas.
+                    if (!Queue.offerUnsafe(queue, formatEvent(ev))) Queue.endUnsafe(queue);
+                  },
+                ),
               ),
-            ),
-            (unsubscribe) => Effect.sync(unsubscribe),
-          );
+              (unsubscribe) => Effect.sync(unsubscribe),
+            );
 
-          yield* Effect.sync(() => {
-            Queue.offerUnsafe(queue, encoder.encode(": keepalive\n\n"));
-          }).pipe(
-            Effect.repeat(Schedule.spaced(Duration.seconds(20))),
-            Effect.forkScoped,
-          );
-        }),
+            yield* Effect.sync(() => {
+              Queue.offerUnsafe(queue, encoder.encode(": keepalive\n\n"));
+            }).pipe(Effect.repeat(Schedule.spaced(Duration.seconds(20))), Effect.forkScoped);
+          }),
+        { bufferSize: 512 },
       );
 
       const liveStream = sessions

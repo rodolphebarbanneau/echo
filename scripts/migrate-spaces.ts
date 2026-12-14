@@ -1,5 +1,5 @@
 /**
- * Offline Alpha 5 migration. Run after installing the overlaid workspace and stopping Echo.
+ * Offline Spaces upgrade. Run after installing the overlaid workspace and stopping Echo.
  * No widget code is evaluated. Dry runs use a disposable SQLite snapshot.
  */
 import { execFileSync } from "node:child_process";
@@ -20,6 +20,7 @@ import {
   sha256Hex,
   validateImportedFiles,
 } from "../.build/t3code/packages/echo-server/src/index.ts";
+import { widgetFileDigests } from "../.build/t3code/packages/echo-server/src/widgets/WidgetFiles.ts";
 
 const { parseSync } = createRequire(new URL("../.build/t3code/package.json", import.meta.url))(
   "vite-plus",
@@ -188,6 +189,11 @@ function requireCleanRepo(path: string) {
     throw new Error(
       "Local widget repository has uncommitted or ignored files. Review it before migrating.",
     );
+  return execFileSync("git", ["rev-parse", "--verify", "HEAD"], {
+    cwd: path,
+    encoding: "utf8",
+    windowsHide: true,
+  }).trim();
 }
 
 function planEdits(home: string, store: OrchestrationStore) {
@@ -203,6 +209,17 @@ function planEdits(home: string, store: OrchestrationStore) {
       }
     }
     const files = repo.readFiles(slug);
+    const widget = store.boards.getWidgetBySlug(slug);
+    // Saving a widget commits its files first. A crash before the matching SQLite update
+    // can otherwise make the second invocation report a successful no-op.
+    if (widget?.kind === "custom" && widget.status !== "building") {
+      const { codeDigest, manifestDigest } = widgetFileDigests(files);
+      if (widget.codeDigest !== codeDigest || widget.manifestDigest !== manifestDigest) {
+        throw new Error(
+          "Widget source and database disagree. Review files and backups for " + slug,
+        );
+      }
+    }
     const originalDigest = sha256Hex(canonicalJson(files));
     const changed: string[] = [];
     for (const [file, text] of Object.entries(files)) {
@@ -219,7 +236,6 @@ function planEdits(home: string, store: OrchestrationStore) {
     if (validateImportedFiles(files).slug !== slug) {
       throw new Error("Widget ID does not match the repository directory: " + slug);
     }
-    const widget = store.getWidgetBySlug(slug);
     if (
       !widget ||
       widget.kind !== "custom" ||
@@ -244,32 +260,107 @@ function offlineRunner(database: OrchestrationDatabase, home: string) {
   );
 }
 
+function validateDatabase(db: DatabaseSync, expected?: number): number {
+  const version = OrchestrationDatabase.schemaVersion(db);
+  if (!version || (expected !== undefined && version !== expected)) {
+    throw new Error("Unexpected Echo schema version. Check the original workspace.");
+  }
+  if (db.prepare("PRAGMA quick_check").get()?.quick_check !== "ok") {
+    throw new Error("Echo database failed SQLite quick_check.");
+  }
+  if (db.prepare("PRAGMA foreign_key_check").get()) {
+    throw new Error("Echo database contains invalid foreign key references.");
+  }
+  return version;
+}
+
+function stoppedHostLock(file: string) {
+  const path = file + ".writer";
+  const stat = Fs.lstatSync(path, { throwIfNoEntry: false });
+  if (!stat) return null; // Earlier installations predate the writer lock.
+  if (!stat.isFile()) throw new Error("Expected a regular Echo writer lock file.");
+  const lock = new DatabaseSync(path, { readOnly: true });
+  try {
+    lock.exec("PRAGMA busy_timeout=0; BEGIN EXCLUSIVE;");
+    return lock;
+  } catch (cause) {
+    lock.close();
+    throw new Error("Stop the workspace host before migrating.", { cause });
+  }
+}
+
+// Even a read-only SQLite connection can create -wal and -shm beside a closed
+// WAL database. Copy the stopped database and recovery files before opening it.
+// SQLite rebuilds the transient shared-memory index on the disposable copy.
+function sourceFiles(file: string) {
+  return ["", "-wal", "-journal", "-shm"].flatMap((suffix) => {
+    const stat = Fs.lstatSync(file + suffix, { bigint: true, throwIfNoEntry: false });
+    if (!stat && suffix) return [];
+    if (!stat?.isFile())
+      throw new Error("Expected an existing regular echo.sqlite" + suffix + " file.");
+    if (suffix === "-shm") return [];
+    return [{ suffix, identity: [stat.dev, stat.ino, stat.size, stat.mtimeNs].join("/") }];
+  });
+}
+
+async function saveBackup(home: string, snapshot: DatabaseSync, version: number) {
+  const backups = Path.join(home, "backups");
+  Fs.mkdirSync(backups, { recursive: true, mode: 0o700 });
+  assertDirectory(backups);
+  const staging = Fs.mkdtempSync(Path.join(backups, ".partial-"));
+  const target = Path.join(backups, "spaces-" + Path.basename(staging).slice(".partial-".length));
+  try {
+    const widgets = Path.join(home, "widgets");
+    if (Fs.existsSync(widgets)) {
+      const head = requireCleanRepo(widgets);
+      const copy = Path.join(staging, "widgets");
+      Fs.cpSync(widgets, copy, { recursive: true, verbatimSymlinks: true });
+      if (requireCleanRepo(copy) !== head)
+        throw new Error("Widget repository backup failed validation.");
+    }
+    const file = Path.join(staging, "echo.sqlite");
+    await backup(snapshot, file);
+    const saved = new DatabaseSync(file);
+    try {
+      validateDatabase(saved, version);
+    } finally {
+      saved.close();
+    }
+    // A killed process may leave a .partial- directory, never a published half-backup.
+    Fs.renameSync(staging, target);
+    return target;
+  } catch (error) {
+    Fs.rmSync(staging, { recursive: true, force: true });
+    throw error;
+  }
+}
+
 export async function migrateSpaces(home: string, apply = false) {
   if (!Path.isAbsolute(home))
     throw new Error("Supply an absolute path to the Echo home directory.");
   assertDirectory(home);
   const file = Path.join(home, "echo.sqlite");
-  if (!Fs.lstatSync(file).isFile()) throw new Error("Expected an existing echo.sqlite file.");
   const temp = Fs.mkdtempSync(Path.join(Os.tmpdir(), "echo-spaces-"));
+  let lock: DatabaseSync | null = null;
+  let snapshot: DatabaseSync | undefined;
   try {
-    const copy = Path.join(temp, "echo.sqlite");
-    const source = new DatabaseSync(file, { readOnly: true });
-    let version: number;
-    try {
-      version = Number(
-        source.prepare("SELECT value FROM schema_meta WHERE key = 'schema_version'").get()?.value,
-      );
-      if (!Number.isSafeInteger(version) || version < 1) throw new Error("Unknown Echo schema.");
-      await backup(source, copy);
-    } finally {
-      source.close();
+    lock = stoppedHostLock(file);
+    const before = sourceFiles(file);
+    const snapshotFile = Path.join(temp, "source.sqlite");
+    for (const { suffix } of before) {
+      Fs.copyFileSync(file + suffix, snapshotFile + suffix, Fs.constants.COPYFILE_EXCL);
     }
+    snapshot = new DatabaseSync(snapshotFile);
+    const version = validateDatabase(snapshot);
+    const copy = Path.join(temp, "echo.sqlite");
+    await backup(snapshot, copy);
 
     // Exercise the real schema migration and inspect every affected file before touching live data.
     const preview = new OrchestrationDatabase(copy);
     let edits: ReturnType<typeof planEdits>;
     try {
       edits = planEdits(home, new OrchestrationStore(preview, new ChangeFeed()));
+      validateDatabase(preview.db, LATEST_SCHEMA_VERSION);
     } finally {
       preview.close();
     }
@@ -279,24 +370,8 @@ export async function migrateSpaces(home: string, apply = false) {
       return { ...result, backupPath: null };
     }
 
-    const backups = Path.join(home, "backups");
-    Fs.mkdirSync(backups, { recursive: true, mode: 0o700 });
-    assertDirectory(backups);
-    const backupPath = Fs.mkdtempSync(Path.join(backups, "spaces-"));
+    const backupPath = await saveBackup(home, snapshot, version);
     const widgets = Path.join(home, "widgets");
-    if (Fs.existsSync(widgets)) {
-      requireCleanRepo(widgets);
-      Fs.cpSync(widgets, Path.join(backupPath, "widgets"), {
-        recursive: true,
-        verbatimSymlinks: true,
-      });
-    }
-    const original = new DatabaseSync(file, { readOnly: true });
-    try {
-      await backup(original, Path.join(backupPath, "echo.sqlite"));
-    } finally {
-      original.close();
-    }
     try {
       if (edits.length) {
         requireCleanRepo(widgets);
@@ -307,6 +382,10 @@ export async function migrateSpaces(home: string, apply = false) {
           }
         }
       }
+      if (JSON.stringify(sourceFiles(file)) !== JSON.stringify(before)) {
+        throw new Error("The workspace changed during migration. Stop the host and retry.");
+      }
+      lock?.close();
       const database = new OrchestrationDatabase(file);
       try {
         if (edits.length) {
@@ -320,6 +399,7 @@ export async function migrateSpaces(home: string, apply = false) {
             });
           }
         }
+        validateDatabase(database.db, LATEST_SCHEMA_VERSION);
       } finally {
         database.close();
       }
@@ -330,6 +410,8 @@ export async function migrateSpaces(home: string, apply = false) {
     }
     return { ...result, backupPath };
   } finally {
+    if (snapshot?.isOpen) snapshot.close();
+    if (lock?.isOpen) lock.close();
     Fs.rmSync(temp, { recursive: true, force: true });
   }
 }

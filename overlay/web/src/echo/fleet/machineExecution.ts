@@ -9,7 +9,6 @@ import {
   trustedAddresses,
   usableOrigin,
 } from "./machineGrant";
-export { MachineAuthorizationError, isMachineAuthorizationError } from "./machineGrant";
 import {
   appAtomRegistry,
   authEnvironment,
@@ -102,7 +101,7 @@ export async function authorizeMachineExecution({
   const addresses = executionAddresses(environment);
   const primaryId = readPrimaryEnvironmentId();
   const desktop = window.desktopBridge;
-  const localWorker =
+  const localMachine =
     workspaceEnvironmentId &&
     primaryId === environmentId &&
     desktop?.getEchoLocalRole?.() === "worker" &&
@@ -119,7 +118,7 @@ export async function authorizeMachineExecution({
     environmentId,
     mutate,
     addresses,
-    ...(localWorker ? { localWorker } : {}),
+    ...(localMachine ? { localMachine } : {}),
     ...(signal ? { signal } : {}),
     ...(endpointUrl ? { endpointUrl } : {}),
     async issue(scopes) {

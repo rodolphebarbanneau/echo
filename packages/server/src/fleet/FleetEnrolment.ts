@@ -16,14 +16,15 @@ import type {
   FleetEnvironment,
 } from "@echo/contracts";
 import type { EchoHost } from "../host/EchoHost.ts";
-import { newId, type OrchestrationStore } from "../persistence/OrchestrationStore.ts";
+import { newId } from "../recordIdentity.ts";
+import { type OrchestrationStore } from "../persistence/OrchestrationStore.ts";
 import type { T3Gateway } from "./T3Gateway.ts";
 
 type PendingCredential = Pick<FleetEnvironment, "endpointUrl" | "sessionSecretRef"> & {
   readonly revoked?: boolean;
 };
 
-export const DEFAULT_DEVICE_WORKER_SCOPES: ReadonlyArray<AuthEnvironmentScope> = [
+export const DEFAULT_DEVICE_MACHINE_SCOPES: ReadonlyArray<AuthEnvironmentScope> = [
   AuthOrchestrationReadScope,
   AuthOrchestrationOperateScope,
 ];
@@ -43,18 +44,18 @@ export function narrowDeviceScopes(
   callerScopes: ReadonlyArray<AuthEnvironmentScope> | undefined,
   environmentScopes: ReadonlyArray<AuthEnvironmentScope> | undefined,
 ): ReadonlyArray<AuthGrantScope> {
-  const base = new Set(requestedScopes ?? DEFAULT_DEVICE_WORKER_SCOPES);
+  const base = new Set(requestedScopes ?? DEFAULT_DEVICE_MACHINE_SCOPES);
   return [...base].filter(
     (scope): scope is AuthGrantScope =>
       isGrantScope(scope) &&
-      DEFAULT_DEVICE_WORKER_SCOPES.includes(scope) &&
+      DEFAULT_DEVICE_MACHINE_SCOPES.includes(scope) &&
       (callerScopes === undefined || callerScopes.includes(scope)) &&
       (environmentScopes === undefined || environmentScopes.includes(scope)),
   );
 }
 
 /**
- * Worker registration and browser device enrolment (Spec 7.3, G13, M1).
+ * Worker registration and browser device enrolment.
  * Worker secrets live in Master's secret store (`EchoHost.setSecret`) — never in echo.sqlite.
  * Devices receive narrow-scoped worker credentials; revoking a device revokes Master + all worker grants.
  */
@@ -71,7 +72,8 @@ export class FleetEnrolment {
   deviceAuthorized(subject: string): boolean {
     if (!subject.startsWith("echo-device:")) return true;
     return (
-      this.store.getDevice(subject.slice("echo-device:".length) as DeviceId)?.revokedAt === null
+      this.store.fleet.getDevice(subject.slice("echo-device:".length) as DeviceId)?.revokedAt ===
+      null
     );
   }
 
@@ -79,7 +81,7 @@ export class FleetEnrolment {
   delegatedDevice(subject: string): DeviceId | undefined {
     if (!subject.startsWith("echo-device:")) return undefined;
     const id = subject.slice("echo-device:".length) as DeviceId;
-    if (this.store.getDevice(id)?.revokedAt !== null || this.changingDevices.has(id))
+    if (this.store.fleet.getDevice(id)?.revokedAt !== null || this.changingDevices.has(id))
       return undefined;
     return this.store.getMeta<boolean>(`device.execution.${id}`) === true ? id : undefined;
   }
@@ -102,7 +104,7 @@ export class FleetEnrolment {
   }
 
   ensureMasterEnvironment(masterName?: string): FleetEnvironment {
-    const existing = this.store.getEnvironment(this.host.masterEnvironmentId);
+    const existing = this.store.fleet.getEnvironment(this.host.masterEnvironmentId);
     const resolvedName = masterName?.trim() || this.host.masterName?.trim() || "Master";
     const resolvedEndpointUrl = this.host.masterPublicUrl?.trim() || this.host.masterLoopbackUrl;
     const detectedVersion = this.host.masterVersion ?? existing?.t3Version ?? null;
@@ -121,7 +123,7 @@ export class FleetEnrolment {
         nextName !== existing.name ||
         resolvedEndpointUrl !== existing.endpointUrl
       ) {
-        return this.store.saveEnvironment("system:startup", {
+        return this.store.fleet.saveEnvironment("system:startup", {
           ...existing,
           role: "master",
           sessionSecretRef: "master:loopback",
@@ -139,14 +141,14 @@ export class FleetEnrolment {
       role: "master",
       endpointUrl: resolvedEndpointUrl,
       sessionSecretRef: "master:loopback",
-      scopes: [...DEFAULT_DEVICE_WORKER_SCOPES],
+      scopes: [...DEFAULT_DEVICE_MACHINE_SCOPES],
       status: "connected",
       t3Version: detectedVersion,
       capabilities: ["threads", "projects", "workflows", "auth.sessions"],
       versionWarning: null,
       lastSeenAt: nowIso(),
     };
-    return this.store.saveEnvironment("system:startup", masterEnv);
+    return this.store.fleet.saveEnvironment("system:startup", masterEnv);
   }
 
   async addWorker(
@@ -157,7 +159,7 @@ export class FleetEnrolment {
     delegatedDevice?: DeviceId,
   ): Promise<FleetEnvironment> {
     if (delegatedDevice) {
-      if (!expectedEnvironmentId || this.store.getEnvironment(expectedEnvironmentId))
+      if (!expectedEnvironmentId || this.store.fleet.getEnvironment(expectedEnvironmentId))
         throw new Error("This invitation can only add a new machine with a verified identity.");
       if (
         this.registering.has(delegatedDevice) ||
@@ -188,7 +190,7 @@ export class FleetEnrolment {
   ): Promise<FleetEnvironment> {
     if (
       expectedEnvironmentId &&
-      this.store.getEnvironment(expectedEnvironmentId)?.status === "revocation_pending"
+      this.store.fleet.getEnvironment(expectedEnvironmentId)?.status === "revocation_pending"
     )
       throw new Error("Finish revoking the previous connection before pairing again.");
     const redeemed = await this.gateway.redeemPairingUrl(pairingUrl, expectedEnvironmentId);
@@ -197,11 +199,11 @@ export class FleetEnrolment {
     }
     if (expectedEnvironmentId && expectedEnvironmentId !== redeemed.environmentId)
       throw new Error("Machine identity mismatch. Check the pairing address before retrying.");
-    if (!DEFAULT_DEVICE_WORKER_SCOPES.every((scope) => redeemed.scopes.includes(scope)))
+    if (!DEFAULT_DEVICE_MACHINE_SCOPES.every((scope) => redeemed.scopes.includes(scope)))
       throw new Error("This machine must grant both read and run access to the workspace.");
     let committed = false;
     const persist = async () => {
-      const prior = this.store.getEnvironment(redeemed.environmentId);
+      const prior = this.store.fleet.getEnvironment(redeemed.environmentId);
       if (prior?.status === "revocation_pending")
         throw new Error("Finish revoking the previous connection before pairing again.");
       if (prior && delegatedDevice)
@@ -234,7 +236,7 @@ export class FleetEnrolment {
             this.store.setMeta(actor, `device.execution.${delegatedDevice}`, false);
           }
           if (prior && prior.status !== "removed") this.queuePreviousCredential(actor, prior);
-          this.store.saveEnvironment(actor, env);
+          this.store.fleet.saveEnvironment(actor, env);
         });
         committed = true;
       } catch (error) {
@@ -334,7 +336,7 @@ export class FleetEnrolment {
     expectedSessionSecretRef?: string,
   ): Promise<boolean> {
     return this.changeWorker(environmentId, async () => {
-      const existing = this.store.getEnvironment(environmentId);
+      const existing = this.store.fleet.getEnvironment(environmentId);
       if (!existing || existing.status === "removed") return false;
       if (existing.role === "master") throw new Error("Cannot remove the Master environment.");
       // Another administrator may have already finished cleanup and re-paired
@@ -347,11 +349,11 @@ export class FleetEnrolment {
       // Revoke local execution first. The pending state survives restarts, invalidates
       // in-flight work, and retains the credential solely for remote cleanup.
       if (existing.status !== "revocation_pending")
-        this.store.saveEnvironment(actor, { ...existing, status: "revocation_pending" });
+        this.store.fleet.saveEnvironment(actor, { ...existing, status: "revocation_pending" });
       let complete = await this.cleanupPreviousCredentials(actor, environmentId);
-      for (const grant of this.store.listDeviceGrantsForEnvironment(environmentId)) {
+      for (const grant of this.store.fleet.listDeviceGrantsForEnvironment(environmentId)) {
         if (grant.revokedAt !== null) continue;
-        const device = this.store.getDevice(grant.deviceId);
+        const device = this.store.fleet.getDevice(grant.deviceId);
         if (!device || !(await this.revokeGrant(actor, device, grant))) complete = false;
       }
       if (!complete) return false;
@@ -370,8 +372,8 @@ export class FleetEnrolment {
       }
       this.store.atomic(() => {
         this.store.setMeta(actor, confirmationKey, null);
-        this.store.cleanupWorkerEnvironment(actor, environmentId);
-        this.store.saveEnvironment(actor, { ...existing, status: "removed" });
+        this.store.fleet.cleanupWorkerEnvironment(actor, environmentId);
+        this.store.fleet.saveEnvironment(actor, { ...existing, status: "removed" });
       });
       return true;
     });
@@ -422,7 +424,7 @@ export class FleetEnrolment {
     try {
       try {
         this.store.atomic(() => {
-          this.store.saveDevice(input.actor, device);
+          this.store.fleet.saveDevice(input.actor, device);
           if (input.allowExecution)
             this.store.setMeta(input.actor, `device.execution.${deviceId}`, true);
         });
@@ -451,7 +453,7 @@ export class FleetEnrolment {
         if (environmentId === masterEnv.environmentId) continue;
         try {
           await this.changeWorker(environmentId, async () => {
-            const env = this.store.getEnvironment(environmentId);
+            const env = this.store.fleet.getEnvironment(environmentId);
             if (!env || env.status !== "connected" || !env.scopes.includes(AuthAccessWriteScope))
               throw new Error("This machine cannot issue device credentials.");
             const scopes = narrowDeviceScopes(masterScopes, undefined, env.scopes);
@@ -463,7 +465,7 @@ export class FleetEnrolment {
               label: pairingLabel,
             });
             try {
-              this.store.saveDeviceGrant(input.actor, {
+              this.store.fleet.saveDeviceGrant(input.actor, {
                 deviceId,
                 environmentId,
                 workerSessionId: issued.sessionId,
@@ -472,7 +474,7 @@ export class FleetEnrolment {
                 revokedAt: null,
               });
             } catch (error) {
-              await this.gateway.revokeWorkerSession(environmentId, issued.sessionId, {
+              await this.gateway.revokeMachineSession(environmentId, issued.sessionId, {
                 matchLabels: [pairingLabel],
               });
               throw error;
@@ -507,7 +509,7 @@ export class FleetEnrolment {
 
   private async revokeGrant(actor: string, device: Device, grant: DeviceGrant): Promise<boolean> {
     try {
-      const revoked = await this.gateway.revokeWorkerSession(
+      const revoked = await this.gateway.revokeMachineSession(
         grant.environmentId,
         grant.workerSessionId,
         {
@@ -515,7 +517,7 @@ export class FleetEnrolment {
         },
       );
       if (!revoked) return false;
-      this.store.saveDeviceGrant(actor, { ...grant, revokedAt: nowIso() });
+      this.store.fleet.saveDeviceGrant(actor, { ...grant, revokedAt: nowIso() });
       return true;
     } catch {
       return false;
@@ -527,7 +529,7 @@ export class FleetEnrolment {
     deviceId: DeviceId,
     options?: { readonly excludeSessionId?: string },
   ) {
-    const device = this.store.getDevice(deviceId);
+    const device = this.store.fleet.getDevice(deviceId);
     if (!device) throw new Error("Device not found.");
     if (this.changingDevices.has(deviceId))
       throw new Error("This device is already changing. Try again shortly.");
@@ -546,10 +548,10 @@ export class FleetEnrolment {
       }
       const updated = device.revokedAt
         ? device
-        : this.store.saveDevice(actor, { ...device, revokedAt: nowIso() });
+        : this.store.fleet.saveDevice(actor, { ...device, revokedAt: nowIso() });
       const failedWorkerIds: EnvironmentId[] = [];
       let revokedWorkerCount = 0;
-      for (const grant of this.store.listDeviceGrants(deviceId)) {
+      for (const grant of this.store.fleet.listDeviceGrants(deviceId)) {
         if (grant.revokedAt !== null) continue;
         const ok = await this.changeWorker(grant.environmentId, () =>
           this.revokeGrant(actor, device, grant),
@@ -577,7 +579,7 @@ export class FleetEnrolment {
     this.retrying = true;
     const actor = "system:revocation_retry";
     try {
-      for (const env of this.store.listEnvironments()) {
+      for (const env of this.store.fleet.listEnvironments()) {
         if (env.role !== "worker" || this.changing.has(env.environmentId)) continue;
         if (env.status === "revocation_pending") await this.removeWorker(actor, env.environmentId);
         else if (env.status !== "removed")
@@ -585,9 +587,9 @@ export class FleetEnrolment {
             this.cleanupPreviousCredentials(actor, env.environmentId),
           );
       }
-      for (const device of this.store.listDevices()) {
+      for (const device of this.store.fleet.listDevices()) {
         if (!device.revokedAt || this.changingDevices.has(device.id)) continue;
-        if (this.store.listDeviceGrants(device.id).some((grant) => grant.revokedAt === null))
+        if (this.store.fleet.listDeviceGrants(device.id).some((grant) => grant.revokedAt === null))
           await this.revokeDevice(actor, device.id);
       }
     } finally {
@@ -597,8 +599,8 @@ export class FleetEnrolment {
 
   private buildDeviceMatchLabels(device: Device): ReadonlyArray<string> {
     const labels = [devicePairingLabel(device.label, device.id)];
-    // Include legacy label format only when no other active device shares the exact same display label.
-    const otherActiveWithSameLabel = this.store
+    // Older T3 grants use the display label alone. Revoke them only when it uniquely identifies this device.
+    const otherActiveWithSameLabel = this.store.fleet
       .listDevices()
       .some((d) => d.id !== device.id && d.revokedAt === null && d.label === device.label);
     if (!otherActiveWithSameLabel) {

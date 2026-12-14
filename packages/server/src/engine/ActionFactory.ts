@@ -20,7 +20,7 @@ import type { OrchestrationStore } from "../persistence/OrchestrationStore.ts";
 const isActionSteps = Schema.is(Schema.Array(ActionStep));
 
 /**
- * Deterministic Action creation, ranking, and external reconciliation (Spec 5.1, 6.2).
+ * Deterministic Action creation, ranking, and external reconciliation.
  * Creates immediate Actions from T3 requests, workflow inputs, and failed runs
  * BEFORE any orchestrator LLM wakes, so nothing is ever lost if the orchestrator is slow or offline.
  */
@@ -93,7 +93,7 @@ export class ActionFactory {
       ? (event.payload.options as ReadonlyArray<{ id: string; label: string; hint?: string }>)
       : [];
     const machine = redactCredentials(
-      this.store.getEnvironment(event.environmentId)?.name ?? "the worker machine",
+      this.store.fleet.getEnvironment(event.environmentId)?.name ?? "the worker machine",
     );
     const background = event.payload.backgroundTask === true;
     const diagnostic = nativeOnly && requestId.startsWith("waiting:");
@@ -176,7 +176,7 @@ export class ActionFactory {
       });
     }
 
-    return this.store.upsertAction("system:action_factory", {
+    return this.store.actions.upsertAction("system:action_factory", {
       spaceId,
       checkId,
       environmentId: event.environmentId,
@@ -243,11 +243,11 @@ export class ActionFactory {
     const requestId = String(event.payload.requestId ?? "");
     const source = event.payload.source === "t3_workflow" ? "t3_workflow" : "t3_request";
     const dedupeKey = `${source}:${scopedThreadIdentityKey(event.environmentId, event.threadId)}:${requestId}`;
-    const existing = this.store.findActionByDedupeKey(dedupeKey);
+    const existing = this.store.actions.findActionByDedupeKey(dedupeKey);
     if (!existing || (existing.status !== "open" && existing.status !== "snoozed")) {
       return null;
     }
-    return this.store.updateAction(
+    return this.store.actions.updateAction(
       "system:action_factory",
       {
         ...existing,
@@ -293,7 +293,7 @@ export class ActionFactory {
       });
     }
     options.push({ id: "dismiss", label: "I'll inspect it in T3 Code" });
-    return this.store.upsertAction("system:action_factory", {
+    return this.store.actions.upsertAction("system:action_factory", {
       spaceId,
       checkId,
       environmentId: event.environmentId,
@@ -333,7 +333,7 @@ export class ActionFactory {
     spaceId: SpaceId | null,
   ): GoalCheckId | null {
     if (!threadId || !spaceId) return null;
-    const links = this.store.listOwnedWorkLinks(environmentId, threadId);
+    const links = this.store.goals.listOwnedWorkLinks(environmentId, threadId);
     return links.length === 1 ? links[0]!.checkId : null;
   }
 }

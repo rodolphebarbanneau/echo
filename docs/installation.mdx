@@ -1,0 +1,77 @@
+---
+title: Install Echo
+description: Choose a desktop installer, verify your download or run the local demo from a source checkout.
+---
+
+Use Echo Desktop to host a workspace on your computer or connect to a server. If someone has already invited you to their workspace, you can [open the invitation in a browser](/docs/machines) on a phone or computer.
+
+## Choose a desktop build
+
+Download a matching installer and `SHA256SUMS.txt` from the same [Echo release](https://github.com/rodolphebarbanneau/echo/releases). Check the release notes for signing status and platform requirements. If you're upgrading an existing host, [protect its data first](/docs/upgrade).
+
+| Operating system | Processor | Package |
+| --- | --- | --- |
+| macOS | Apple silicon `arm64` or Intel `x64` | Disk image `.dmg` or archive `.zip` |
+| Windows | 64-bit `x64` | Installer `.exe` |
+| Linux | `x64` or `arm64` | `.AppImage` or Debian package `.deb` |
+
+For coding work, the machine running the agent needs access to its repository, Git, an installed or configured [provider](/docs/providers) and the project's tools. A connected workspace needs a reachable host. You can organize Spaces before you connect an agent.
+
+## Verify and install
+
+Open a terminal in the download folder. Substitute your exact filename and compare the entire SHA-256 digest with its entry in `SHA256SUMS.txt`. If they differ, discard the download and fetch that release again.
+
+### macOS
+
+```sh
+shasum -a 256 "Echo.dmg"
+```
+
+Open the disk image and drag Echo to Applications. If you chose the archive, extract it and move the app to Applications.
+
+### Windows
+
+```powershell
+Get-FileHash -Algorithm SHA256 -LiteralPath ".\Echo.exe"
+```
+
+Run the installer. If Windows shows an unfamiliar publisher warning, check the release's signing details and checksum before proceeding.
+
+### Linux
+
+```sh
+sha256sum -c SHA256SUMS.txt --ignore-missing
+```
+
+Look for an `OK` result for the package you downloaded. Make the AppImage executable and launch it, or open the `.deb` in your system's package installer.
+
+## Open your first workspace
+
+![Echo Desktop welcome screen with choices to create a workspace, connect or set up a worker](/screenshots/workspace-welcome.webp)
+
+*A worker supplies agents and Projects to a workspace hosted elsewhere. It can run on a different computer from the one you use to review decisions.*
+
+Choose **Create a workspace → This computer** to start a local host or **Connect to a workspace** to join an existing one. To provide execution only, choose **Set up this computer as a worker** and [authorize execution](/docs/machines).
+
+Continue to [your first release](/docs/getting-started). For an always-on server, review [remote hosting](/docs/workspaces).
+
+## Try the demo from source
+
+The local demo uses sample Spaces and simulated provider replies. Use Git, Vite+ (`vp`) and the Node.js version pinned in `upstream/t3code/package.json` for your [Echo checkout](https://github.com/rodolphebarbanneau/echo). The current pin is Node.js 26.14.0. On Windows use a short checkout path or enable Git long paths. Run these commands from a terminal.
+
+```sh
+git clone https://github.com/rodolphebarbanneau/echo.git
+cd echo
+git submodule update --init upstream/t3code
+npm run overlay:apply
+node scripts/run-in-build.ts --filter t3 build
+npm run demo -- --fresh
+```
+
+Open the local address the launcher provides. Keep the pairing link private. The launcher prints the sample directory. Stop the demo with **Ctrl+C** before rebuilding.
+
+- `npm run demo` reopens the usual sample workspace under `~/.echo/demo`.
+- `npm run demo -- --fresh` creates a separate sample and keeps previous work intact.
+- `npm run demo -- --data-dir "/path/to/sample"` reopens a particular sample directory.
+
+Use sample data for the [release walkthrough](/docs/getting-started). Keep real credentials, repositories and release operations out of the demo.

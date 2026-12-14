@@ -34,8 +34,8 @@ import { attachComposerOverlay } from "../components/composerOverlay";
 import { useEcho } from "../EchoProvider";
 import { EchoMark, shortAge } from "../components/EchoBrand";
 import { PageHeader } from "../components/PageHeader";
-import { Breadcrumb } from "../components/WorkspacePath";
-import { ActionKindIcon, ActionTitleMenu } from "../components/DecisionBreadcrumbs";
+import { Breadcrumb } from "../components/ScopePath";
+import { ActionKindIcon, ActionTitleMenu } from "../components/TitleMenus";
 import { useShownWorkspacePathname } from "../routes/EchoRouteView";
 import { dispatchEchoKey, shouldIgnoreEchoKey } from "../echoKeys";
 import {
@@ -280,14 +280,14 @@ function ActionPager({
 }
 
 export function ActionView({ selectedActionId }: { readonly selectedActionId: ActionId }) {
-  const { state, activeMasterEnvironmentId } = useEcho();
+  const { state, activeHostEnvironmentId } = useEcho();
   const { modalOpen } = useShownWorkspacePathname();
   const initialActionId = state.actions.get(selectedActionId)?.id ?? null;
 
   return (
     <ActionViewContent
       key={JSON.stringify([
-        activeMasterEnvironmentId,
+        activeHostEnvironmentId,
         selectedActionId,
         initialActionId,
         state.actions.get(selectedActionId)?.payloadDigest,
@@ -308,7 +308,7 @@ function ActionViewContent({
   readonly selectedActionId: ActionId;
   readonly background: boolean;
 }) {
-  const { state, isInitialLoading: isLoading, mutate, activeMasterEnvironmentId } = useEcho();
+  const { state, isInitialLoading: isLoading, mutate, activeHostEnvironmentId } = useEcho();
   const navigate = useNavigate();
   const location = useLocation();
   const { isMobile } = useSidebarMobile();
@@ -323,7 +323,7 @@ function ActionViewContent({
   const [ruleError, setRuleError] = useState(false);
   const [attachedSideChatNote, setAttachedSideChatNote] = useState<string | null>(() => {
     if (!initialActionId) return null;
-    const session = getActionSideChatSession(activeMasterEnvironmentId, initialActionId);
+    const session = getActionSideChatSession(activeHostEnvironmentId, initialActionId);
     if (!session?.attachedId) return null;
     return session.history.find((item) => item.id === session.attachedId)?.answer ?? null;
   });
@@ -606,7 +606,7 @@ function ActionViewContent({
           children: wasSnoozed ? "Wake now" : "Undo",
           onClick: () => {
             toastManager.close(toastId);
-            void mutate<Action>(ECHO_RPC_METHODS.actionsWake, { actionId: action.id })
+            void mutate<Action>(ECHO_RPC_METHODS.actionsUnsnooze, { actionId: action.id })
               .then(() => {
                 queue.go(action.id);
                 toastManager.add({ title: "Action back in inbox", description: action.ask });
@@ -643,7 +643,7 @@ function ActionViewContent({
     if (!queue.begin(action)) return;
     setBusy(true);
     try {
-      await mutate<Action>(ECHO_RPC_METHODS.actionsWake, { actionId: action.id });
+      await mutate<Action>(ECHO_RPC_METHODS.actionsUnsnooze, { actionId: action.id });
       if (!queue.isCurrent()) return;
       toastManager.add({
         title: "Action back in inbox",

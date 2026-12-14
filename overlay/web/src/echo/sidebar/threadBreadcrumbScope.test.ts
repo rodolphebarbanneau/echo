@@ -1,8 +1,4 @@
-import {
-  emptyEchoState,
-  threadAssignmentKey,
-  type EchoClientState,
-} from "@echo/client-runtime/sync";
+import { emptyEchoState, threadAssignmentKey, type EchoClientState } from "@echo/client/sync";
 import type {
   EnvironmentId,
   IsoDateTime,

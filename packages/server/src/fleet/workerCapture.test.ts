@@ -30,7 +30,7 @@ function fixture(path = ":memory:") {
   let store = new OrchestrationStore(db, new ChangeFeed());
   const space = store.createSpace({ actor: "test", name: "One", color: "#123" });
   const machine = (id: EnvironmentId) => {
-    store.saveEnvironment("test", {
+    store.fleet.saveEnvironment("test", {
       environmentId: id,
       role: "worker",
       name: "Build Mac",
@@ -176,7 +176,7 @@ describe("Durable native worker source capture", () => {
         });
       project("Run the tests?");
       await h.poll();
-      const [original] = h.store.listActions({ status: "open" });
+      const [original] = h.store.actions.listActions({ status: "open" });
       expect(original?.effect).toMatchObject({ decision: "approve" });
       project("What is your OTP?");
       await h.poll();
@@ -188,7 +188,7 @@ describe("Durable native worker source capture", () => {
         effect: null,
         ask: "Continue in the worker thread",
       };
-      expect(h.store.listActions({ status: "open" })).toMatchObject([expected]);
+      expect(h.store.actions.listActions({ status: "open" })).toMatchObject([expected]);
       expect(JSON.stringify(h.events)).not.toContain("OTP");
       expect(h.events.at(-1)?.payload).toMatchObject({
         userOnly: true,
@@ -199,7 +199,7 @@ describe("Durable native worker source capture", () => {
       h.restart();
       project("Run the tests?");
       await h.poll();
-      expect(h.store.listActions({ status: "open" })).toMatchObject([expected]);
+      expect(h.store.actions.listActions({ status: "open" })).toMatchObject([expected]);
       expect(h.events).toHaveLength(2);
     } finally {
       h.close();
@@ -423,10 +423,10 @@ describe("Durable native worker source capture", () => {
           runId(1),
         );
       expect(allowed()).toBe(true);
-      const env = h.store.getEnvironment(environmentId)!;
-      h.store.saveEnvironment("test", { ...env, status: "auth_failed" });
+      const env = h.store.fleet.getEnvironment(environmentId)!;
+      h.store.fleet.saveEnvironment("test", { ...env, status: "auth_failed" });
       expect(allowed()).toBe(false);
-      h.store.saveEnvironment("test", env);
+      h.store.fleet.saveEnvironment("test", env);
       h.store.workerCapture.archive(environmentId, threadId, true);
       expect(allowed()).toBe(false);
       h.store.workerCapture.archive(environmentId, threadId, false);
@@ -446,14 +446,14 @@ describe("Durable native worker source capture", () => {
       h.native.status = "waiting";
       await h.poll();
       await h.poll();
-      expect(h.store.listActions({ status: "open" })).toHaveLength(0);
+      expect(h.store.actions.listActions({ status: "open" })).toHaveLength(0);
       await h.poll();
-      expect(h.store.listActions({ status: "open" })).toMatchObject([
+      expect(h.store.actions.listActions({ status: "open" })).toMatchObject([
         { ask: "Check the waiting worker in T3", effect: null },
       ]);
       h.native.status = "running";
       await h.poll();
-      expect(h.store.listActions({ status: "open" })).toHaveLength(0);
+      expect(h.store.actions.listActions({ status: "open" })).toHaveLength(0);
     } finally {
       h.close();
     }
@@ -466,7 +466,7 @@ describe("Durable native worker source capture", () => {
       h.native.status = "waiting";
       h.native.pendingRuntimeRequest = { id: "req", kind: "command" };
       await h.poll();
-      const loading = h.store.listActions({ status: "open" })[0]!;
+      const loading = h.store.actions.listActions({ status: "open" })[0]!;
       expect(loading).toMatchObject({ ask: "Loading worker request", effect: null, options: [] });
       h.history({
         runtimeRequests: [{ id: "req", kind: "command", status: "pending" }],
@@ -475,7 +475,7 @@ describe("Durable native worker source capture", () => {
         ],
       });
       await h.poll();
-      expect(h.store.listActions({ status: "open" })).toMatchObject([
+      expect(h.store.actions.listActions({ status: "open" })).toMatchObject([
         { id: loading.id, effect: { decision: "approve" } },
       ]);
       h.native.pendingRuntimeRequest = null;
@@ -491,7 +491,7 @@ describe("Durable native worker source capture", () => {
           },
         ];
         await h.poll();
-        const active = h.store.listActions({ status: "open" });
+        const active = h.store.actions.listActions({ status: "open" });
         expect(active).toHaveLength(1);
         expect(active[0]).toMatchObject({
           ask: "Complete a background step in T3",
@@ -501,12 +501,12 @@ describe("Durable native worker source capture", () => {
         });
         expect(JSON.stringify(active)).not.toContain("private.test");
       }
-      expect(h.store.listActions({ status: "resolved" })).toHaveLength(2);
+      expect(h.store.actions.listActions({ status: "resolved" })).toHaveLength(2);
       h.native.pendingBackgroundTasks = [{ kind: "command", taskId: "dev-server" }];
       h.native.status = "completed";
       h.answers.set(1, "Done");
       await h.poll();
-      expect(h.store.listActions({ status: "open" })).toHaveLength(0);
+      expect(h.store.actions.listActions({ status: "open" })).toHaveLength(0);
       expect(h.events.at(-1)?.payload.latestReply).toBe("Done");
     } finally {
       h.close();

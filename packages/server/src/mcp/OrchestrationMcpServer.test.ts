@@ -9,7 +9,6 @@ import {
   DEFAULT_SPACE_BUDGETS,
   ECHO_MCP_TOOL_NAMES,
   type ActionId,
-  type EffectPayload,
   type EnvironmentId,
   type FleetEventId,
   type ProjectId,
@@ -21,9 +20,10 @@ import { OrchestrationEngine } from "../api/OrchestrationEngine.ts";
 import { WORKER_REPORT_INSTRUCTION } from "../engine/WorkerReport.ts";
 import { WORKER_REPORT_SCHEMA_TAG } from "@echo/contracts";
 import { enforceEvidenceByteCap } from "../evidence/EvidenceResolver.ts";
-import type { GatewayThreadShell, T3Gateway } from "../fleet/T3Gateway.ts";
+import type { GatewayThreadShell } from "../fleet/T3Gateway.ts";
 import type { EchoHost } from "../host/EchoHost.ts";
-import { TOOL_INPUT_SCHEMAS } from "./OrchestrationMcpServer.ts";
+import { createMcpHarness } from "./mcp.fixture.ts";
+import { TOOL_INPUT_SCHEMAS } from "./toolCatalog.ts";
 import {
   MAX_MCP_RESULT_BYTES,
   cutUtf16Safe,
@@ -48,94 +48,7 @@ function testBearer(
   }).token;
 }
 
-function createMcpHarness(readDigest?: T3Gateway["readThreadDigest"]) {
-  const tmpDir = Fs.mkdtempSync(Path.join(Os.tmpdir(), "echo-mcp-test-"));
-  let shells: Array<GatewayThreadShell> = [];
-  const executed: EffectPayload[] = [];
-
-  const host: EchoHost = {
-    echoHome: tmpDir,
-    masterEnvironmentId: "env_master" as EnvironmentId,
-    masterLoopbackUrl: "http://127.0.0.1:3773",
-    getMasterLoopbackToken: async () => "tok",
-    getSecret: async () => null,
-    setSecret: async () => undefined,
-    deleteSecret: async () => undefined,
-    registerOrchestratorMcp: async () => undefined,
-    revokeMasterSession: async () => true,
-  };
-
-  const gateway: T3Gateway = {
-    redeemPairingUrl: async () => {
-      throw new Error("unused");
-    },
-    createScopedPairingCredential: async () => ({ pairingUrl: "", sessionId: "" }),
-    revokeWorkerSession: async () => true,
-    pollShellDelta: async (envId, cursor) => ({
-      environmentId: envId,
-      cursor: cursor + 1,
-      threads: shells.filter((s) => s.environmentId === envId),
-    }),
-    readThreadDigest:
-      readDigest ??
-      (async (envId, threadId) => ({
-        environmentId: envId,
-        threadId,
-        title: "Worker thread",
-        status: "completed",
-        latestReply: "Implemented endpoint.",
-        pendingRequests: [],
-        changedFiles: [],
-        pullRequests: [],
-      })),
-    readThreadDiff: async () => ({
-      repository: "org/repo",
-      fromBranch: "feat/x",
-      toBranch: "main",
-      additions: 1,
-      deletions: 0,
-      files: [{ path: "a.ts", additions: 1, deletions: 0 }],
-      patch: "+1",
-      truncated: false,
-    }),
-    readPullRequest: async () => null,
-    checkFileExists: async () => true,
-    runApprovedCommand: async () => ({
-      exitCode: 0,
-      stdout: "",
-      stderr: "",
-      cwd: "/test",
-      durationMs: 1,
-      error: null,
-    }),
-    executeEffect: async (effect) => {
-      executed.push(effect);
-      return {
-        threadId: effect.kind === "settle_thread" ? effect.threadId : ("thr_new" as ThreadId),
-      };
-    },
-    sendMasterOrchestratorWake: async (input) => ({
-      threadId: input.orchestratorThreadId ?? ("thr_orch" as ThreadId),
-      runId: "run_1" as RunId,
-    }),
-  };
-
-  const engine = new OrchestrationEngine({ host, gateway, disableBackgroundTimers: true });
-  cleanups.push(() => {
-    engine.stop();
-    Fs.rmSync(tmpDir, { recursive: true, force: true });
-  });
-
-  return {
-    engine,
-    executed,
-    setShells: (next: Array<GatewayThreadShell>) => {
-      shells = next;
-    },
-  };
-}
-
-describe("OrchestrationMcpServer protocol, schemas, validation, and Invariant I7", () => {
+describe("OrchestrationMcpServer protocol, schemas, validation, and scope isolation", () => {
   it("rejects workspace tokens, limits side chats to reads and enforces live independent run budgets", async () => {
     const { engine } = createMcpHarness();
     await engine.start();
@@ -225,7 +138,7 @@ describe("OrchestrationMcpServer protocol, schemas, validation, and Invariant I7
         ...worker,
         message,
       })) as { actionId: ActionId };
-      return engine.store.getAction(actionId)!;
+      return engine.store.actions.getAction(actionId)!;
     };
     engine.store.updatePolicy("test", space.id, { handleSmallThings: false });
     expect(await send()).toMatchObject({
@@ -263,7 +176,7 @@ describe("OrchestrationMcpServer protocol, schemas, validation, and Invariant I7
         rationale: "As agreed",
         undoInstruction: "Recheck the PR",
       })) as { actionId: ActionId };
-      return engine.store.getAction(actionId)!;
+      return engine.store.actions.getAction(actionId)!;
     };
     const question = await answer();
     expect(question.ask).toBe("Which PR?");
@@ -398,10 +311,10 @@ describe("OrchestrationMcpServer protocol, schemas, validation, and Invariant I7
       summary: "Late response",
       evidenceRefs: [],
     });
-    const original = engine.store.getAction(first.actionId)!;
-    engine.store.updateAction("user", { ...original, status: "dismissed" });
+    const original = engine.store.actions.getAction(first.actionId)!;
+    engine.store.actions.updateAction("user", { ...original, status: "dismissed" });
     await expect(edit).rejects.toThrow(/dismissed/);
-    expect(engine.store.getAction(first.actionId)).toMatchObject({
+    expect(engine.store.actions.getAction(first.actionId)).toMatchObject({
       status: "dismissed",
       summary: original.summary,
     });
@@ -430,7 +343,34 @@ describe("OrchestrationMcpServer protocol, schemas, validation, and Invariant I7
     await expect(create({ choices: [] })).rejects.toThrow(/steps/);
     await expect(create({ kind: "native" })).rejects.toThrow(/steps/);
     const { actionId } = (await create({})) as { actionId: ActionId };
-    expect(engine.store.getAction(actionId)?.steps).toEqual([step]);
+    expect(engine.store.actions.getAction(actionId)?.steps).toEqual([step]);
+  });
+
+  it("rolls back proposed goals, checks and decisions with a failed tool receipt", async () => {
+    const { engine } = createMcpHarness();
+    await engine.start();
+    const { store, database, feed } = engine;
+    const space = store.createSpace({ actor: "test", name: "One", color: "#fff" });
+    const binding = await engine.orchestratorThreads.ensureOrchestratorWorkspace(space.id);
+    const before = store.getSnapshot();
+    const propose = () =>
+      engine.mcpServer.callTool(binding, "echo_propose_goal", {
+        idempotencyKey: "create-goal",
+        title: "Test goal",
+        checks: [{ text: "Confirm", decider: "human" }],
+      });
+    database.db.exec(
+      "CREATE TEMP TRIGGER fail_receipt BEFORE INSERT ON client_mutation BEGIN SELECT RAISE(ABORT, 'receipt unavailable'); END;",
+    );
+    await expect(propose()).rejects.toThrow(/receipt unavailable/);
+    expect(store.getSnapshot()).toEqual(before);
+    expect(feed.getDeltasSince(before.revision)).toEqual([]);
+    expect(database.db.prepare("SELECT 1 FROM goal_consent").all()).toHaveLength(0);
+    database.db.exec("DROP TRIGGER fail_receipt");
+    const accepted = await propose();
+    expect(await propose()).toEqual(accepted);
+    expect(store.getSnapshot().goals).toHaveLength(1);
+    expect(store.getSnapshot().checks).toHaveLength(1);
   });
 
   it("validates the entire proposal before writing and keeps system decisions intact", async () => {
@@ -446,7 +386,9 @@ describe("OrchestrationMcpServer protocol, schemas, validation, and Invariant I7
           { text: "Invalid second entry", decider: "echo", verifierConfig },
         ],
       });
-    await expect(propose({ kind: "none" })).rejects.toThrow(/Invariant I2/);
+    await expect(propose({ kind: "none" })).rejects.toThrow(
+      /Echo-decided check requires a verifier/,
+    );
     await expect(propose({ kind: "command" })).rejects.toThrow(/verifierConfig/);
     await expect(
       propose({
@@ -455,20 +397,20 @@ describe("OrchestrationMcpServer protocol, schemas, validation, and Invariant I7
         projectId: "other",
         relativePath: "a.txt",
       }),
-    ).rejects.toThrow(/Invariant I7/);
+    ).rejects.toThrow(/Scope violation/);
     expect(engine.store.getSnapshot().goals).toHaveLength(0);
     expect(engine.store.getSnapshot().checks).toHaveLength(0);
     const result = (await engine.mcpServer.callTool(binding, "echo_propose_goal", {
       title: "A proposal",
       checks: [{ text: "Choose", decider: "human" }],
     })) as { actionId: ActionId };
-    const action = engine.store.getAction(result.actionId)!;
+    const action = engine.store.actions.getAction(result.actionId)!;
     await engine.mcpServer.callTool(binding, "echo_update_action", {
       actionId: action.id,
       options: [{ id: "accept_goal", label: "Dismiss" }],
       summary: "More context",
     });
-    expect(engine.store.getAction(action.id)).toMatchObject({
+    expect(engine.store.actions.getAction(action.id)).toMatchObject({
       options: action.options,
       summary: "More context",
     });
@@ -645,9 +587,15 @@ describe("OrchestrationMcpServer protocol, schemas, validation, and Invariant I7
     const binding = await orchestratorThreads.ensureOrchestratorWorkspace(a.id);
     const read = (runId: string) =>
       mcpServer.callTool(binding, "echo_read_thread", { environmentId, threadId, runId });
-    await expect(read("private")).rejects.toThrow(/Invariant I7/);
+    await expect(read("private")).rejects.toThrow(/Scope violation/);
     expect(reads).toBe(0);
     const pending = read(latestRunId);
+    const evidence = mcpServer.callTool(binding, "echo_create_action", {
+      kind: "review",
+      ask: "Review this result?",
+      summary: "Worker excerpt",
+      evidenceRefs: [{ kind: "thread_excerpt", environmentId, threadId }],
+    });
     await entered.promise;
     for (const spaceId of [b.id, a.id]) {
       store.assignThread("test", {
@@ -660,12 +608,14 @@ describe("OrchestrationMcpServer protocol, schemas, validation, and Invariant I7
       });
     }
     release.resolve();
-    await expect(pending).rejects.toThrow(/Invariant I7|changed Spaces/);
-    await expect(read(latestRunId)).rejects.toThrow(/Invariant I7/);
-    expect(reads).toBe(1);
+    await expect(pending).rejects.toThrow(/Scope violation|changed Spaces/);
+    await expect(evidence).rejects.toThrow(/Scope violation/);
+    expect(store.actions.listActions().some((a) => a.ask === "Review this result?")).toBe(false);
+    await expect(read(latestRunId)).rejects.toThrow(/Scope violation/);
+    expect(reads).toBe(2);
   });
 
-  it("enforces Invariant I7 strict thread ownership (rejects other-space and unknown threads, allows space-member threads)", async () => {
+  it("enforces strict thread ownership (rejects other-space and unknown threads, allows space-member threads)", async () => {
     const h = createMcpHarness();
     await h.engine.start();
 
@@ -719,7 +669,7 @@ describe("OrchestrationMcpServer protocol, schemas, validation, and Invariant I7
         environmentId: "env_master",
         threadId: "private_unassigned_side_chat",
       }),
-    ).rejects.toThrow(/Invariant I7/);
+    ).rejects.toThrow(/Scope violation/);
     await expect(
       h.engine.mcpServer.callTool(root, "echo_read_thread", {
         environmentId: "env_master",
@@ -734,13 +684,13 @@ describe("OrchestrationMcpServer protocol, schemas, validation, and Invariant I7
     })) as { threadId: string };
     expect(p1Read.threadId).toBe("thr_in_p1");
 
-    // P1 orchestrator CANNOT read thread belonging to P2 (Invariant I7!)
+    // P1 orchestrator CANNOT read thread belonging to P2
     await expect(
       h.engine.mcpServer.callTool(p1Binding, "echo_read_thread", {
         environmentId: "env_master",
         threadId: "thr_in_p2",
       }),
-    ).rejects.toThrow(/Invariant I7/);
+    ).rejects.toThrow(/Scope violation/);
 
     // P1 orchestrator CANNOT read unknown/unconfirmed thread (prevents cross-space leak!)
     await expect(
@@ -748,7 +698,7 @@ describe("OrchestrationMcpServer protocol, schemas, validation, and Invariant I7
         environmentId: "env_master",
         threadId: "thr_unknown_secret",
       }),
-    ).rejects.toThrow(/Invariant I7/);
+    ).rejects.toThrow(/Scope violation/);
   });
 
   it("validates required arguments cleanly, deduplicates idempotencyKey, proposes paused goals, and populates rich echo_get_context", async () => {
@@ -789,9 +739,9 @@ describe("OrchestrationMcpServer protocol, schemas, validation, and Invariant I7
       checks: [{ text: "Add rate limiting", decider: "human" }],
     })) as { goalId: string; status: string; checkIds: string[]; actionId: string };
     expect(proposed.status).toBe("paused");
-    expect(h.engine.store.getGoal(proposed.goalId as any)?.status).toBe("paused");
-    expect(h.engine.store.getCheck(proposed.checkIds[0] as any)?.status).toBe("proposed");
-    expect(h.engine.store.getAction(proposed.actionId as any)?.status).toBe("open");
+    expect(h.engine.store.goals.getGoal(proposed.goalId as any)?.status).toBe("paused");
+    expect(h.engine.store.goals.getCheck(proposed.checkIds[0] as any)?.status).toBe("proposed");
+    expect(h.engine.store.actions.getAction(proposed.actionId as any)?.status).toBe("open");
 
     // echo_get_context includes managedThreads, recentlyHandledActions, remainingBudgets
     const ctx = (await h.engine.mcpServer.callTool(p1Binding, "echo_get_context", {})) as {
@@ -808,7 +758,7 @@ describe("OrchestrationMcpServer protocol, schemas, validation, and Invariant I7
     expect(ctx.remainingBudgets.orchestratorRunsRemainingToday).toBe(150);
   });
 
-  it("enforces I7/I5/I11 on evidenceRefs, dedupeKey namespacing, option.effect stripping, publish/open/merge threadId ownership, and UTF-8 evidence cap", async () => {
+  it("enforces scope and approval checks on evidenceRefs, dedupeKey namespacing, option.effect stripping, publish/open/merge threadId ownership, and UTF-8 evidence cap", async () => {
     const h = createMcpHarness();
     await h.engine.start();
     const envId = "env_master" as EnvironmentId;
@@ -859,7 +809,7 @@ describe("OrchestrationMcpServer protocol, schemas, validation, and Invariant I7
           },
         ],
       }),
-    ).rejects.toThrow(/Invariant I7/i);
+    ).rejects.toThrow(/Scope violation/i);
 
     await expect(
       h.engine.mcpServer.callTool(p1Binding, "echo_create_action", {
@@ -874,7 +824,7 @@ describe("OrchestrationMcpServer protocol, schemas, validation, and Invariant I7
           },
         ],
       }),
-    ).rejects.toThrow(/Invariant I7/i);
+    ).rejects.toThrow(/Scope violation/i);
 
     await expect(
       h.engine.mcpServer.callTool(p1Binding, "echo_create_action", {
@@ -890,7 +840,7 @@ describe("OrchestrationMcpServer protocol, schemas, validation, and Invariant I7
           },
         ],
       }),
-    ).rejects.toThrow(/Invariant I7/i);
+    ).rejects.toThrow(/Scope violation/i);
 
     // 2. Cross-space dedupeKey namespacing: Space 1 & Space 2 using the same dedupeKey NEVER collide!
     const act1Res = (await h.engine.mcpServer.callTool(p1Binding, "echo_create_action", {
@@ -922,7 +872,7 @@ describe("OrchestrationMcpServer protocol, schemas, validation, and Invariant I7
     })) as { actionId: string };
 
     expect(act1Res.actionId).not.toBe(act2Res.actionId);
-    const storedAct1 = h.engine.store.getAction(act1Res.actionId as any)!;
+    const storedAct1 = h.engine.store.actions.getAction(act1Res.actionId as any)!;
     expect(storedAct1.spaceId).toBe(p1.id);
     expect(storedAct1.ask).toBe("P1 question");
     // 3. Smuggled `effect` on option button MUST be stripped!
@@ -940,7 +890,7 @@ describe("OrchestrationMcpServer protocol, schemas, validation, and Invariant I7
           },
         ],
       }),
-    ).rejects.toThrow(/Invariant I7/i);
+    ).rejects.toThrow(/Scope violation/i);
 
     await h.engine.mcpServer.callTool(p1Binding, "echo_update_action", {
       actionId: act1Res.actionId,
@@ -957,7 +907,9 @@ describe("OrchestrationMcpServer protocol, schemas, validation, and Invariant I7
         },
       ],
     });
-    expect(h.engine.store.getAction(act1Res.actionId as any)?.options[0]?.effect).toBeUndefined();
+    expect(
+      h.engine.store.actions.getAction(act1Res.actionId as any)?.options[0]?.effect,
+    ).toBeUndefined();
 
     // 5. Cross-space threadId rejected on echo_publish_branch, echo_open_pr, echo_merge_pr!
     await expect(
@@ -967,7 +919,7 @@ describe("OrchestrationMcpServer protocol, schemas, validation, and Invariant I7
         threadId: "thr_p2_member",
         branch: "feat/x",
       }),
-    ).rejects.toThrow(/Invariant I7/i);
+    ).rejects.toThrow(/Scope violation/i);
 
     await expect(
       h.engine.mcpServer.callTool(p1Binding, "echo_open_pr", {
@@ -979,7 +931,7 @@ describe("OrchestrationMcpServer protocol, schemas, validation, and Invariant I7
         title: "Sneaky PR",
         body: "Sneaky body",
       }),
-    ).rejects.toThrow(/Invariant I7/i);
+    ).rejects.toThrow(/Scope violation/i);
 
     await expect(
       h.engine.mcpServer.callTool(p1Binding, "echo_merge_pr", {
@@ -991,9 +943,9 @@ describe("OrchestrationMcpServer protocol, schemas, validation, and Invariant I7
         method: "squash",
         expectedHeadSha: "sha1",
       }),
-    ).rejects.toThrow(/Invariant I7/i);
+    ).rejects.toThrow(/Scope violation/i);
 
-    // 6. Invariant I11: `command` evidence ref stamped provenance.source = "orchestrator" + UTF-8 multi-byte 256 KB cap
+    // 6. `command` evidence ref stamped provenance.source = "orchestrator" + UTF-8 multi-byte 256 KB cap
     const emojiPayload = "🔥".repeat(80_000); // 80k code points = 320,000 UTF-8 bytes!
     const resolvedCmd = await h.engine.evidence.resolve([
       {
@@ -1056,35 +1008,35 @@ export default defineWidget({
 `,
     };
 
-    // 1. Root and Space orchestrators CANNOT call echo_upsert_widget directly (Invariant I7)
+    // 1. Root and Space orchestrators CANNOT call echo_upsert_widget directly
     await expect(
       h.engine.mcpServer.callTool(rootBinding, "echo_upsert_widget", {
         slug: "fip-radio",
         files: fipFiles,
         commitMessage: "Inline edit blocked",
       }),
-    ).rejects.toThrow(/Invariant I7/i);
+    ).rejects.toThrow(/Scope violation/i);
     await expect(
       h.engine.mcpServer.callTool(p1Binding, "echo_upsert_widget", {
         slug: "fip-radio",
         files: fipFiles,
         commitMessage: "Inline edit blocked",
       }),
-    ).rejects.toThrow(/Invariant I7/i);
+    ).rejects.toThrow(/Scope violation/i);
 
-    // 2. Space orchestrator CANNOT target Root board with echo_build_widget (Invariant I7)
+    // 2. Space orchestrator CANNOT target Root board with echo_build_widget
     await expect(
       h.engine.mcpServer.callTool(p1Binding, "echo_build_widget", {
         prompt: "Build a FIP Radio widget",
         targetBoardId: "board_root_default",
       }),
-    ).rejects.toThrow(/Invariant I7/i);
+    ).rejects.toThrow(/Scope violation/i);
     await expect(
       h.engine.mcpServer.callTool(p1Binding, "echo_build_widget", {
         prompt: "Build a FIP Radio widget",
         placeOnRootBoard: true,
       }),
-    ).rejects.toThrow(/Invariant I7/i);
+    ).rejects.toThrow(/Scope violation/i);
 
     // 3. Root orchestrator delegates to dedicated Widget Builder thread via echo_build_widget
     const started = (await h.engine.mcpServer.callTool(rootBinding, "echo_build_widget", {
@@ -1104,7 +1056,7 @@ export default defineWidget({
     expect(started.settingsPath).toBe("/settings/widgets/fip-radio");
 
     // Widget starts OFF the Root board with pendingBoardId set
-    const buildingWidget = h.engine.store.getWidgetBySlug("fip-radio")!;
+    const buildingWidget = h.engine.store.boards.getWidgetBySlug("fip-radio")!;
     expect(buildingWidget.status).toBe("building");
     expect(buildingWidget.pendingBoardId).toBe("board_root_default");
     expect(
@@ -1137,11 +1089,13 @@ export default defineWidget({
         slug: "fip-radio",
         files: { "index.html": "<audio src='https://example.com/a.mp3'></audio>" },
         commitMessage: "Try raw HTML",
+        idempotencyKey: "widget-edit",
       }),
     ).rejects.toThrow(/widget\.json/i);
 
     // 6. Invalid widget.json keeps status === "building", completed === false, and stays OFF Root board!
     const invalidRes = (await h.engine.mcpServer.callTool(fipBinding, "echo_upsert_widget", {
+      idempotencyKey: "widget-edit",
       slug: "fip-radio",
       files: {
         "widget.json": JSON.stringify({
@@ -1169,7 +1123,7 @@ export default defineWidget({
     expect(invalidRes.placedOnBoardId).toBeNull();
     expect(invalidRes.checkOk).toBe(false);
     expect(invalidRes.validationErrors?.length).toBeGreaterThan(0);
-    expect(h.engine.store.getWidgetBySlug("fip-radio")?.status).toBe("building");
+    expect(h.engine.store.boards.getWidgetBySlug("fip-radio")?.status).toBe("building");
     expect(
       h.engine.store.getSnapshot().boardWidgets.some((bw) => bw.widgetId === buildingWidget.id),
     ).toBe(false);
@@ -1194,7 +1148,7 @@ export default defineWidget({
     expect(brokenRenderRes.placedOnBoardId).toBeNull();
     expect(brokenRenderRes.checkOk).toBe(false);
     expect(brokenRenderRes.checkErrors?.some((e) => e.includes("boom in render"))).toBe(true);
-    expect(h.engine.store.getWidgetBySlug("fip-radio")?.status).toBe("building");
+    expect(h.engine.store.boards.getWidgetBySlug("fip-radio")?.status).toBe("building");
     expect(
       h.engine.store.getSnapshot().boardWidgets.some((bw) => bw.widgetId === buildingWidget.id),
     ).toBe(false);
@@ -1222,7 +1176,7 @@ export default defineWidget({
 
     // Verify placement, cleared pendingBoardId, and live rendered WidgetSnapshot in store
     const snap = h.engine.store.getSnapshot();
-    expect(h.engine.store.getWidgetBySlug("fip-radio")?.pendingBoardId).toBeNull();
+    expect(h.engine.store.boards.getWidgetBySlug("fip-radio")?.pendingBoardId).toBeNull();
     const placement = snap.boardWidgets.find(
       (bw) => bw.boardId === "board_root_default" && bw.widgetId === upserted.widgetId,
     );
@@ -1256,34 +1210,34 @@ export default defineWidget({
     expect(checkRes.errors).toEqual([]);
     expect(checkRes.sizesChecked).toEqual(["s", "l", "xl"]);
 
-    // 10. Cross-slug isolation: other-widget builder token CANNOT read, upsert, or check fip-radio (Invariant I7!)
+    // 10. Cross-slug isolation: other-widget builder token CANNOT read, upsert, or check fip-radio
     await expect(
       h.engine.mcpServer.callTool(otherBinding, "echo_read_widget", { slug: "fip-radio" }),
-    ).rejects.toThrow(/Invariant I7/i);
+    ).rejects.toThrow(/Scope violation/i);
     await expect(
       h.engine.mcpServer.callTool(otherBinding, "echo_upsert_widget", {
         slug: "fip-radio",
         files: fipFiles,
         commitMessage: "Cross-slug hijack attempt",
       }),
-    ).rejects.toThrow(/Invariant I7/i);
+    ).rejects.toThrow(/Scope violation/i);
     await expect(
       h.engine.mcpServer.callTool(otherBinding, "echo_check_widget", { slug: "fip-radio" }),
-    ).rejects.toThrow(/Invariant I7/i);
+    ).rejects.toThrow(/Scope violation/i);
 
-    // 11. Widget builder token CANNOT call orchestrator tools (Invariant I7)
+    // 11. Widget builder token CANNOT call orchestrator tools
     await expect(
       h.engine.mcpServer.callTool(fipBinding, "echo_build_widget", { prompt: "Recursive" }),
-    ).rejects.toThrow(/Invariant I7/i);
+    ).rejects.toThrow(/Scope violation/i);
     await expect(
       h.engine.mcpServer.callTool(fipBinding, "echo_route", {
         targetSpaceId: p1.id,
         message: "Hi",
       }),
-    ).rejects.toThrow(/Invariant I7/i);
+    ).rejects.toThrow(/Scope violation/i);
 
     // 12. Space orchestrator CAN launch a build for its own space board via echo_build_widget
-    const p1Board = h.engine.store.initializeBoard("user", p1.id, "blank");
+    const p1Board = h.engine.store.boards.initializeBoard("user", p1.id, "blank");
     const projBuild = (await h.engine.mcpServer.callTool(p1Binding, "echo_build_widget", {
       prompt: "Show space build velocity",
       targetBoardId: p1Board.id,
@@ -1291,7 +1245,21 @@ export default defineWidget({
     expect(projBuild.status).toBe("building");
     expect(projBuild.builderThreadId).toBeTruthy();
     expect(projBuild.settingsPath).toBe(`/settings/widgets/${projBuild.slug}`);
-    expect(h.engine.store.getWidgetBySlug(projBuild.slug)?.pendingBoardId).toBe(p1Board.id);
+    expect(h.engine.store.boards.getWidgetBySlug(projBuild.slug)?.pendingBoardId).toBe(p1Board.id);
+    h.engine.store.updatePolicy("user", p1.id, {
+      budgets: { ...DEFAULT_SPACE_BUDGETS, maxToolCallsPerRun: 1 },
+    });
+    const threads = h.engine.orchestratorThreads;
+    const workspace = await threads.ensureWidgetBuilderWorkspace(projBuild.slug as WidgetSlug);
+    const lease = threads.resolveMcpToken(testBearer(h.engine, workspace))!;
+    await expect(h.engine.mcpServer.callTool(lease, "echo_get_context", {})).resolves.toMatchObject(
+      {
+        boards: [{ id: p1Board.id }],
+      },
+    );
+    await expect(h.engine.mcpServer.callTool(lease, "echo_get_context", {})).rejects.toThrow(
+      /budget/,
+    );
 
     // 13. Root orchestrator is STILL blocked from space-mutating tools
     await expect(
@@ -1301,14 +1269,14 @@ export default defineWidget({
         prompt: "Do work",
         purpose: "work",
       }),
-    ).rejects.toThrow(/Invariant I7/i);
+    ).rejects.toThrow(/Scope violation/i);
     await expect(
       h.engine.mcpServer.callTool(rootBinding, "echo_create_action", {
         kind: "input",
         ask: "Blocked",
         summary: "Blocked",
       }),
-    ).rejects.toThrow(/Invariant I7/i);
+    ).rejects.toThrow(/Scope violation/i);
     await expect(
       h.engine.mcpServer.callTool(rootBinding, "echo_merge_pr", {
         environmentId: "env_master",
@@ -1318,7 +1286,7 @@ export default defineWidget({
         expectedHeadSha: "abc",
         method: "squash",
       }),
-    ).rejects.toThrow(/Invariant I7/i);
+    ).rejects.toThrow(/Scope violation/i);
   });
 
   it("supports Streamable HTTP MCP protocolVersion negotiation, notifications, empty list methods, tool annotations, and MCP isError results", async () => {
@@ -1526,28 +1494,32 @@ export default defineWidget({
     expect(engine.orchestratorThreads.resolveMcpToken(results[0]!.token)).toEqual(results[0]);
   });
 
-  it("keeps echo_get_context strictly <= 20 KB under 130 KB+ load, sorts recentlyHandledActions newest-first, strips sessionSecretRef, and supports echo_read_action pagination & I7/C9 (Issue #3)", async () => {
+  it("keeps echo_get_context strictly <= 20 KB under 130 KB+ load, sorts recentlyHandledActions newest-first, strips sessionSecretRef, and supports echo_read_action pagination and ownership checks", async () => {
     const h = createMcpHarness();
     await h.engine.start();
 
     const p1 = h.engine.store.createSpace({ actor: "test", name: "Heavy Alpha", color: "#6366f1" });
     const p2 = h.engine.store.createSpace({ actor: "test", name: "Heavy Beta", color: "#10b981" });
-    const g1 = h.engine.store.createGoal({ actor: "test", spaceId: p1.id, title: "Ship V1" });
-    const g2 = h.engine.store.createGoal({ actor: "test", spaceId: p2.id, title: "Beta Goal" });
+    const g1 = h.engine.store.goals.createGoal({ actor: "test", spaceId: p1.id, title: "Ship V1" });
+    const g2 = h.engine.store.goals.createGoal({
+      actor: "test",
+      spaceId: p2.id,
+      title: "Beta Goal",
+    });
 
     // Seed 45 checks across met, unmet, and removed states
     for (let i = 0; i < 20; i += 1) {
-      const c = h.engine.store.createCheck({
+      const c = h.engine.store.goals.createCheck({
         actor: "test",
         goalId: g1.id,
         text: `Met check #${i}`,
         decider: "human",
         verifierConfig: { kind: "none" },
       });
-      h.engine.store.updateCheck("user", "user", c.id, { met: true });
+      h.engine.store.goals.updateCheck("user", "user", c.id, { met: true });
     }
     for (let i = 0; i < 15; i += 1) {
-      h.engine.store.createCheck({
+      h.engine.store.goals.createCheck({
         actor: "test",
         goalId: g1.id,
         text: `Unmet check #${i}`,
@@ -1555,21 +1527,21 @@ export default defineWidget({
         verifierConfig: { kind: "none" },
       });
     }
-    const removedCheck = h.engine.store.createCheck({
+    const removedCheck = h.engine.store.goals.createCheck({
       actor: "test",
       goalId: g1.id,
       text: "Removed check",
       decider: "human",
       verifierConfig: { kind: "none" },
     });
-    h.engine.store.updateCheck("user", "user", removedCheck.id, { status: "removed" });
+    h.engine.store.goals.updateCheck("user", "user", removedCheck.id, { status: "removed" });
 
     // Seed 30 resolved Actions with huge 20 KB diffs (would have been >600 KB previously!)
     let newestResolvedId = "";
     let oldestResolvedId = "";
     for (let i = 0; i < 30; i += 1) {
       const day = String(1 + i).padStart(2, "0");
-      const act = h.engine.store.upsertAction("test", {
+      const act = h.engine.store.actions.upsertAction("test", {
         spaceId: i % 2 === 0 ? p1.id : p2.id,
         checkId: null,
         environmentId: "env_master" as EnvironmentId,
@@ -1616,7 +1588,7 @@ export default defineWidget({
     }
 
     // Seed an open Action in P1 with a huge worker diff + an open Action in P2
-    const hugeOpenP1 = h.engine.store.upsertAction("test", {
+    const hugeOpenP1 = h.engine.store.actions.upsertAction("test", {
       spaceId: p1.id,
       checkId: null,
       environmentId: "env_master" as EnvironmentId,
@@ -1659,7 +1631,7 @@ export default defineWidget({
       resolvedAt: null,
     });
 
-    const openP2 = h.engine.store.upsertAction("test", {
+    const openP2 = h.engine.store.actions.upsertAction("test", {
       spaceId: p2.id,
       checkId: null,
       environmentId: null,
@@ -1735,7 +1707,7 @@ export default defineWidget({
     expect(openSummary.evidenceCount).toBe(1);
     expect(openSummary.evidence).toBeUndefined();
 
-    // 2. Targeted filters: sections + spaceId (Root allowed; Space enforces I7!)
+    // 2. Targeted filters: sections + spaceId (Root allowed; Space can only read its own data)
     await expect(
       h.engine.mcpServer.callTool(rootBinding, "echo_get_context", { projectId: p2.id }),
     ).rejects.toThrow(/Unknown context filter/);
@@ -1750,9 +1722,9 @@ export default defineWidget({
 
     await expect(
       h.engine.mcpServer.callTool(p1Binding, "echo_get_context", { spaceId: p2.id }),
-    ).rejects.toThrow(/Invariant I7/);
+    ).rejects.toThrow(/Scope violation/);
 
-    // 3. echo_read_action drills into huge diff with C9 <UNTRUSTED_WORKER_OUTPUT>, pagination, and I7 enforcement
+    // 3. echo_read_action drills into huge diff with <UNTRUSTED_WORKER_OUTPUT>, pagination, and ownership checks
     const page1 = (await h.engine.mcpServer.callTool(p1Binding, "echo_read_action", {
       actionId: hugeOpenP1.id,
       evidenceIndex: 0,
@@ -1778,7 +1750,7 @@ export default defineWidget({
     })) as { evidence: Array<{ textOffset: number }> };
     expect(page2.evidence[0]!.textOffset).toBe(page1.evidence[0]!.nextTextOffset);
 
-    // Root can read any space's Action; P1 CANNOT read P2's Action (I7); Widget builder CANNOT call echo_read_action (I7)
+    // Root can read any space's Action; P1 CANNOT read P2's Action; Widget builder CANNOT call echo_read_action
     const rootReadP2 = (await h.engine.mcpServer.callTool(rootBinding, "echo_read_action", {
       actionId: openP2.id,
     })) as { action: { id: string } };
@@ -1786,10 +1758,10 @@ export default defineWidget({
 
     await expect(
       h.engine.mcpServer.callTool(p1Binding, "echo_read_action", { actionId: openP2.id }),
-    ).rejects.toThrow(/Invariant I7/);
+    ).rejects.toThrow(/Scope violation/);
     await expect(
       h.engine.mcpServer.callTool(widgetBinding, "echo_read_action", { actionId: hugeOpenP1.id }),
-    ).rejects.toThrow(/Invariant I7/);
+    ).rejects.toThrow(/Scope violation/);
 
     // 4. EvidenceResolver truncates NoteEvidenceBlock.body cleanly + surrogate-pair helpers never split emoji pairs
     const longEmojiNote = "🚀".repeat(20_000);

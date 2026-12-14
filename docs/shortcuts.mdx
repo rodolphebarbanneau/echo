@@ -1,0 +1,84 @@
+---
+title: Keyboard shortcuts
+description: Move through Orbit, triage decisions and arrange Boards without leaving the keyboard.
+---
+
+Press **?** on an Echo page for keyboard help. Single-key commands are contextual. Leave the text field, close the menu or dismiss the dialog before using them. A focused button handles its own **Enter**.
+
+## Navigation and Orbit
+
+| Key | Action |
+| --- | --- |
+| **B** | Open the Board where available. |
+| **V** | Enter or leave Orbit. |
+| **W** | Switch between Overview and a Board in Orbit. |
+| **F** | Toggle full screen in Orbit. |
+| **Arrow keys** | Move focus between neighboring Spaces or clusters. |
+| **Enter** | Open the focused item in the overview. |
+| **Esc** | Clear focus or step out one level in Orbit. |
+| **C** | Toggle the Orchestrator conversation. |
+| **/** | Focus the Orchestrator composer. |
+| Hold **Space** | Talk where voice input is available. |
+
+## Actions
+
+**Enter** and number keys can submit decisions. Read the operation and machine first. When a question has several steps, check the current step and the final submit control.
+
+| Key | Action |
+| --- | --- |
+| **J** / **K** | Next or previous Action. |
+| **1** through **9** | Choose the corresponding available option. |
+| **Enter** | Take the recommended or first eligible option on a single-step request. |
+| **R** | Write your own answer where supported. |
+| **A** | Switch to Ask first or return to the answer. |
+| **X** | Request an explanation. |
+| **E** | Open Snooze. |
+| **O** | Open the source thread. |
+
+## Organization and editing
+
+| Focus | Key | Action |
+| --- | --- | --- |
+| Space, Goal or Action row | **Alt+↑** / **Alt+↓** | Move within the outline. |
+| Outline row | **Alt+→** / **Alt+←** | Group with the preceding row or move out. |
+| Outline row | **Shift+F10** | Open its context menu. |
+| Sidebar section editor | **↑** / **↓**, **←** / **→** | Reorder, show or hide a section. |
+| Widget in Board edit mode | **Enter** | Open move options. |
+| Selected widget | **Arrows** | Move the card. |
+| Selected widget | **Shift+Arrows** | Resize where the layout allows. |
+| Selected widget | **Alt+↑** / **Alt+↓** | Stack or separate cards. |
+| Dragging | **Esc** | Cancel the drag. |
+| Widget Studio code | **Ctrl+S** / **Cmd+S** | Save a revision. |
+| Widget Studio code | **Ctrl+Enter** / **Cmd+Enter** | Save and run the preview. |
+
+## Native thread shortcuts
+
+Use **Cmd** on macOS and **Ctrl** on Windows or Linux for the modifier below. Terminal focus and browser shortcuts can change which command receives a key.
+
+| Modifier plus | Default action |
+| --- | --- |
+| **K** | Toggle the command palette. |
+| **N** | Start a new thread outside terminal focus. |
+| **Alt+N** | Start without a Project. |
+| **B** / **Alt+B** | Toggle the sidebar or right panel. |
+| **J** | Toggle the terminal. |
+| **D** | Toggle a diff, or split the terminal while it has focus. |
+| **F** / **Shift+F** | Find in the conversation or search the Project. |
+| **P** | Open the file picker. |
+| **Shift+M** | Open the model picker. |
+| **Shift+E** / **Shift+A** | Select effort or mode. |
+| **Shift+X** / **Shift+G** | Select checkout or branch. |
+| **Shift+D** | Dictate outside the terminal. |
+| **Shift+S** / **Shift+P** | Settle or pin a thread. |
+| **U** | Open usage. |
+
+Use **F6** or **Shift+F6** to cycle focus between areas. If your browser moves focus to its toolbar, hold **Cmd** or **Ctrl** with the same keys. For composer submission behavior, check **Settings → Chat → Send shortcut**.
+
+## Change a native shortcut
+
+1. Connect the environment and open **Settings → Keybindings**. Use **Search keybindings** to find a command.
+2. Select its shortcut and press the desired keys. Choose **New keybinding** to add a binding for another command.
+3. Check the **When expression** if a shortcut should run only in a particular context, such as a focused terminal. Resolve reported conflicts and unknown conditions before relying on it.
+4. Test the shortcut with the intended area focused. If a browser takes the shortcut first, choose a different combination.
+
+For file-based editing use **Open keybindings.json** where available. Keep a copy of the previous file so you can restore it if a command stops working.

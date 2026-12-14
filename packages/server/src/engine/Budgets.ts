@@ -16,7 +16,7 @@ export interface RemainingBudgets {
 }
 
 /**
- * Per-space circuit breakers & budgets (Spec 5.7, 9.2).
+ * Per-space circuit breakers & budgets.
  * Defaults: 12 orchestrator wakes/hour, 150/day, 3 auto-follow-ups without progress, 40 tool calls/wake.
  */
 export class Budgets {

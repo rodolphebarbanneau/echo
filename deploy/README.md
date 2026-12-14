@@ -114,4 +114,4 @@ docker exec echo-team node /opt/echo/dist/bin.mjs pair --base-dir /data/echo/t3
 
 Route the second HTTPS endpoint and WebSocket traffic to the new port. Keep each installation’s Echo home, T3 state, provider credentials, project permissions, services and backup archive separate. For different owners, isolate OS identities, secrets, file mounts and Docker control access. Never share a writable volume between instances. A running host holds an exclusive writer lock.
 
-For service deployments, take a complete encrypted backup of each installation while it is stopped. Include both Echo and T3 data and preserve ownership and access permissions. Restore only to that installation. See [workspace recovery](../docs/workspaces.md) for desktop snapshots.
+For service deployments, take a complete encrypted backup of each installation while it is stopped. Include both Echo and T3 data and preserve ownership and access permissions. Restore only to that installation. See [workspace recovery](../docs/workspaces.mdx) for desktop snapshots.

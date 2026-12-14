@@ -1,5 +1,5 @@
-import { EchoConnection, createMutationId } from "@echo/client-runtime/connection";
-import { emptyEchoState, type EchoClientState } from "@echo/client-runtime/sync";
+import { EchoConnection, createMutationId } from "@echo/client/connection";
+import { emptyEchoState, type EchoClientState } from "@echo/client/sync";
 import type { EchoRpcMethod, EnvironmentId } from "@echo/contracts";
 import { useNavigate } from "@tanstack/react-router";
 import * as Option from "effect/Option";
@@ -14,22 +14,22 @@ import {
   type SetStateAction,
 } from "react";
 import "./echo.css";
-import { useMasterLayout } from "./stores/orbitLayoutStore";
+import { useWorkspaceLayout } from "./stores/orbitLayoutStore";
 import {
   createEnvironmentEchoTransport,
   createPrimaryEchoTransport,
   createUnavailableEchoTransport,
-  probeEnvironmentEchoMaster,
+  probeWorkspaceHost,
   readDesktopEchoLocalRole,
-} from "./echoMasterConnection";
+} from "./workspaceConnection";
 import {
-  resolveEffectiveEchoMasterTarget,
-  useEchoMasterStore,
+  resolveWorkspaceTarget,
+  useWorkspaceStore,
   type EchoLocalRole,
-  type EchoMasterCandidate,
-  type EchoMasterProbeInfo,
-  type ResolvedEchoMasterTarget,
-} from "./stores/echoMasterStore";
+  type HostCandidate,
+  type HostProbe,
+  type WorkspaceTarget,
+} from "./stores/workspaceStore";
 import {
   Button,
   isLocalEnvironmentDisabled,
@@ -41,23 +41,23 @@ import {
 
 export interface EchoContextValue {
   readonly state: EchoClientState;
-  readonly layout: ReturnType<typeof useMasterLayout>;
+  readonly layout: ReturnType<typeof useWorkspaceLayout>;
   readonly status: EchoClientState["status"];
   /** True only while awaiting the first workspace snapshot, never on a reconnect with cached data. */
   readonly isInitialLoading: boolean;
   readonly error: string | null;
   /** The T3 EnvironmentId currently acting as this client's Echo Master (local or remote VPS). */
-  readonly activeMasterEnvironmentId: EnvironmentId | null;
+  readonly activeHostEnvironmentId: EnvironmentId | null;
   /** Display label for the currently targeted Echo Master. */
-  readonly activeMasterLabel: string;
+  readonly activeHostLabel: string;
   /** True when Echo Master is running on a remote server rather than this computer. */
-  readonly activeMasterIsRemote: boolean;
+  readonly activeHostIsRemote: boolean;
   /** Live Echo Master probe results per connected T3 environment. */
-  readonly masterProbes: ReadonlyMap<EnvironmentId, EchoMasterProbeInfo>;
+  readonly hostProbes: ReadonlyMap<EnvironmentId, HostProbe>;
   /** Local desktop server role (`master` | `worker` | `off`). */
   readonly localRole: EchoLocalRole;
   /** Re-probe all connected T3 environments to detect which servers run Echo Master. */
-  readonly refreshMasterProbes: () => Promise<void>;
+  readonly refreshHostProbes: () => Promise<void>;
   readonly rpc: <TResult>(
     method: EchoRpcMethod,
     payload?: Record<string, unknown>,
@@ -72,7 +72,7 @@ export interface EchoContextValue {
 
 const EchoContext = createContext<EchoContextValue | null>(null);
 
-function targetDescriptorKey(target: ResolvedEchoMasterTarget): string {
+function targetDescriptorKey(target: WorkspaceTarget): string {
   switch (target.kind) {
     case "environment":
       return target.isPrimary ? "primary" : `env:${target.environmentId}`;
@@ -83,7 +83,7 @@ function targetDescriptorKey(target: ResolvedEchoMasterTarget): string {
   }
 }
 
-function buildTransportForTarget(target: ResolvedEchoMasterTarget) {
+function buildTransportForTarget(target: WorkspaceTarget) {
   switch (target.kind) {
     case "environment":
       return target.isPrimary
@@ -96,13 +96,11 @@ function buildTransportForTarget(target: ResolvedEchoMasterTarget) {
   }
 }
 
-async function runEnvironmentMasterProbes(input: {
+async function runHostProbes(input: {
   readonly ids: ReadonlyArray<EnvironmentId>;
   readonly force: boolean;
   readonly probedKeys: Map<EnvironmentId, string>;
-  readonly setMasterProbes: Dispatch<
-    SetStateAction<ReadonlyMap<EnvironmentId, EchoMasterProbeInfo>>
-  >;
+  readonly setHostProbes: Dispatch<SetStateAction<ReadonlyMap<EnvironmentId, HostProbe>>>;
 }): Promise<void> {
   const { probedKeys } = input;
   const toProbe = input.ids.filter((envId) => {
@@ -117,7 +115,7 @@ async function runEnvironmentMasterProbes(input: {
   });
   if (toProbe.length === 0) return;
 
-  input.setMasterProbes((prev) => {
+  input.setHostProbes((prev) => {
     const next = new Map(prev);
     for (const envId of toProbe) {
       if (!next.has(envId)) {
@@ -128,7 +126,7 @@ async function runEnvironmentMasterProbes(input: {
   });
 
   const results = await Promise.all(
-    toProbe.map(async (envId) => [envId, await probeEnvironmentEchoMaster(envId)] as const),
+    toProbe.map(async (envId) => [envId, await probeWorkspaceHost(envId)] as const),
   );
   for (const [envId, info] of results) {
     // Only cache definitive probe outcomes; transient offline/auth errors should auto-reprobe on reconnect.
@@ -136,7 +134,7 @@ async function runEnvironmentMasterProbes(input: {
       probedKeys.delete(envId);
     }
   }
-  input.setMasterProbes((prev) => {
+  input.setHostProbes((prev) => {
     const next = new Map(prev);
     for (const [envId, info] of results) {
       next.set(envId, info);
@@ -154,18 +152,18 @@ function EchoConnectionSession({
   activeTargetPreparedUrl,
   primaryEnvironmentId,
   candidates,
-  masterProbes,
+  hostProbes,
   localRole,
-  refreshMasterProbes,
+  refreshHostProbes,
   children,
 }: {
-  readonly resolvedTarget: ResolvedEchoMasterTarget;
+  readonly resolvedTarget: WorkspaceTarget;
   readonly activeTargetPreparedUrl: string | null;
   readonly primaryEnvironmentId: EnvironmentId | null;
-  readonly candidates: ReadonlyArray<EchoMasterCandidate>;
-  readonly masterProbes: ReadonlyMap<EnvironmentId, EchoMasterProbeInfo>;
+  readonly candidates: ReadonlyArray<HostCandidate>;
+  readonly hostProbes: ReadonlyMap<EnvironmentId, HostProbe>;
   readonly localRole: EchoLocalRole;
-  readonly refreshMasterProbes: () => Promise<void>;
+  readonly refreshHostProbes: () => Promise<void>;
   readonly children: ReactNode;
 }) {
   const [connection] = useState(
@@ -218,7 +216,7 @@ function EchoConnectionSession({
       connection.call<TResult>(method, { mutationId: createMutationId(), ...payload }),
   }));
 
-  const activeMasterEnvironmentId: EnvironmentId | null =
+  const activeHostEnvironmentId: EnvironmentId | null =
     state.hello?.masterEnvironmentId ??
     (resolvedTarget.kind === "environment"
       ? resolvedTarget.environmentId
@@ -226,33 +224,33 @@ function EchoConnectionSession({
         ? null
         : primaryEnvironmentId);
 
-  const entries = useEchoMasterStore((s) => s.profile.entries);
+  const entries = useWorkspaceStore((s) => s.profile.entries);
   const [hostIds] = useState(
     () => window.desktopBridge?.getEchoHosts?.().hosts.map((host) => host.environmentId) ?? [],
   );
   const hosts = new Set<string>([...hostIds, ...entries.map((entry) => entry.id)]);
-  for (const [id, info] of masterProbes) if (info.status === "master") hosts.add(id);
-  if (activeMasterEnvironmentId) hosts.delete(activeMasterEnvironmentId);
+  for (const [id, info] of hostProbes) if (info.status === "master") hosts.add(id);
+  if (activeHostEnvironmentId) hosts.delete(activeHostEnvironmentId);
   // A native connection or execution grant does not make another workspace's
   // private Orchestrator threads part of this workspace.
   const scoped = hosts.size ? { ...state, otherWorkspaceHosts: hosts } : state;
-  const layout = useMasterLayout(activeMasterEnvironmentId, scoped);
-  const activeMasterEnvRecord = activeMasterEnvironmentId
-    ? (state.environments.get(activeMasterEnvironmentId) ?? null)
+  const layout = useWorkspaceLayout(activeHostEnvironmentId, scoped);
+  const activeHostEnvRecord = activeHostEnvironmentId
+    ? (state.environments.get(activeHostEnvironmentId) ?? null)
     : null;
-  const activeMasterCandidate = activeMasterEnvironmentId
-    ? (candidates.find((c) => c.environmentId === activeMasterEnvironmentId) ?? null)
+  const activeHostCandidate = activeHostEnvironmentId
+    ? (candidates.find((c) => c.environmentId === activeHostEnvironmentId) ?? null)
     : null;
 
-  const activeMasterLabel =
-    activeMasterCandidate?.label ??
-    activeMasterEnvRecord?.name ??
+  const activeHostLabel =
+    activeHostCandidate?.label ??
+    activeHostEnvRecord?.name ??
     (resolvedTarget.kind === "none" ? "No Echo Master" : resolvedTarget.label);
 
-  const activeMasterIsRemote =
+  const activeHostIsRemote =
     resolvedTarget.kind === "environment"
       ? !resolvedTarget.isPrimary
-      : activeMasterCandidate !== null && !activeMasterCandidate.isPrimary;
+      : activeHostCandidate !== null && !activeHostCandidate.isPrimary;
 
   return (
     <EchoContext
@@ -265,12 +263,12 @@ function EchoConnectionSession({
           !state.hydrated &&
           (state.status === "disconnected" || state.status === "connecting"),
         error: state.error,
-        activeMasterEnvironmentId,
-        activeMasterLabel,
-        activeMasterIsRemote,
-        masterProbes,
+        activeHostEnvironmentId,
+        activeHostLabel,
+        activeHostIsRemote,
+        hostProbes,
         localRole,
-        refreshMasterProbes,
+        refreshHostProbes,
         ...commands,
       }}
     >
@@ -282,20 +280,20 @@ function EchoConnectionSession({
 export function EchoProvider({ children }: { readonly children: ReactNode }) {
   const { environments } = useEnvironments();
   const primaryEnvironmentId = usePrimaryEnvironmentId();
-  const preferredMasterEnvironmentId = useEchoMasterStore((s) => s.preferredMasterEnvironmentId);
-  const blocked = useEchoMasterStore(
-    (s) => s.damaged || (s.profile.detached && !s.preferredMasterEnvironmentId),
+  const preferredHostEnvironmentId = useWorkspaceStore((s) => s.preferredHostEnvironmentId);
+  const blocked = useWorkspaceStore(
+    (s) => s.damaged || (s.profile.detached && !s.preferredHostEnvironmentId),
   );
 
   const localEnvironmentDisabled = isLocalEnvironmentDisabled();
   const localRole = readDesktopEchoLocalRole();
 
-  const [masterProbes, setMasterProbes] = useState<ReadonlyMap<EnvironmentId, EchoMasterProbeInfo>>(
+  const [hostProbes, setHostProbes] = useState<ReadonlyMap<EnvironmentId, HostProbe>>(
     () => new Map(),
   );
   const [probedKeys] = useState(() => new Map<EnvironmentId, string>());
 
-  const candidates: ReadonlyArray<EchoMasterCandidate> = environments.map((env) => {
+  const candidates: ReadonlyArray<HostCandidate> = environments.map((env) => {
     const isPrimary =
       env.entry.target._tag === "PrimaryConnectionTarget" ||
       (primaryEnvironmentId !== null && env.environmentId === primaryEnvironmentId);
@@ -324,21 +322,21 @@ export function EchoProvider({ children }: { readonly children: ReactNode }) {
       .split("\n")
       .map((line) => line.split("|")[0] as EnvironmentId)
       .filter(Boolean);
-    void runEnvironmentMasterProbes({
+    void runHostProbes({
       ids,
       force: false,
       probedKeys,
-      setMasterProbes,
+      setHostProbes,
     });
   }, [connectedEnvSignature, probedKeys]);
 
-  const resolvedTarget: ResolvedEchoMasterTarget = blocked
+  const resolvedTarget: WorkspaceTarget = blocked
     ? { kind: "none", reason: "Choose a workspace." }
-    : resolveEffectiveEchoMasterTarget({
-        preferredMasterEnvironmentId,
+    : resolveWorkspaceTarget({
+        preferredHostEnvironmentId,
 
         candidates,
-        probes: masterProbes,
+        probes: hostProbes,
         localEnvironmentDisabled,
         localRole,
       });
@@ -349,15 +347,15 @@ export function EchoProvider({ children }: { readonly children: ReactNode }) {
     ? targetPreparedOpt.value.httpBaseUrl
     : null;
 
-  const refreshMasterProbes = async () => {
+  const refreshHostProbes = async () => {
     const ids = candidates
       .filter((c) => c.isConnected || c.hasPreparedConnection)
       .map((c) => c.environmentId);
-    await runEnvironmentMasterProbes({
+    await runHostProbes({
       ids,
       force: true,
       probedKeys,
-      setMasterProbes,
+      setHostProbes,
     });
   };
 
@@ -368,9 +366,9 @@ export function EchoProvider({ children }: { readonly children: ReactNode }) {
       activeTargetPreparedUrl={activeTargetPreparedUrl}
       primaryEnvironmentId={primaryEnvironmentId}
       candidates={candidates}
-      masterProbes={masterProbes}
+      hostProbes={hostProbes}
       localRole={localRole}
-      refreshMasterProbes={refreshMasterProbes}
+      refreshHostProbes={refreshHostProbes}
     >
       {children}
     </EchoConnectionSession>
@@ -392,8 +390,7 @@ export function useEcho(): EchoContextValue {
 
 /** Keep a stale snapshot visible while the event stream reconnects. */
 export function EchoOfflineBanner() {
-  const { status, error, activeMasterLabel, activeMasterEnvironmentId, retryConnection } =
-    useEcho();
+  const { status, error, activeHostLabel, activeHostEnvironmentId, retryConnection } = useEcho();
   const navigate = useNavigate();
   const [retrying, setRetrying] = useState(false);
 
@@ -426,9 +423,7 @@ export function EchoOfflineBanner() {
   };
 
   const headline =
-    activeMasterEnvironmentId === null
-      ? "No workspace connected"
-      : `${activeMasterLabel} is offline`;
+    activeHostEnvironmentId === null ? "No workspace connected" : `${activeHostLabel} is offline`;
 
   return (
     <div

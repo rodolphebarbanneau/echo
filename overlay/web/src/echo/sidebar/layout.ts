@@ -125,7 +125,7 @@ export function saveRow(
   return next;
 }
 
-// Alpha 7 inferred line boundaries from the fields next to the title. Preserve
+// Single-list row preferences infer line breaks around the title. Preserve
 // those boundaries once. Later changes in available metadata never move a field.
 function migrateRow(kind: RowKind, fields: readonly string[]) {
   const options = Object.values(ROW_DEFAULTS[kind])

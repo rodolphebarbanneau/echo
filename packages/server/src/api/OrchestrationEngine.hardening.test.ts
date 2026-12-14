@@ -39,17 +39,21 @@ import { OrchestratorThreads } from "../engine/OrchestratorThreads.ts";
 import { ReviewLoop } from "../engine/ReviewLoop.ts";
 import { WakeDispatcher } from "../engine/WakeDispatcher.ts";
 import { FleetMirror } from "../fleet/FleetMirror.ts";
-import type { GatewayThreadShell, T3Gateway } from "../fleet/T3Gateway.ts";
+import {
+  WakeNotDeliveredError,
+  type GatewayThreadShell,
+  type T3Gateway,
+} from "../fleet/T3Gateway.ts";
 import { extractPendingRequestDetail } from "../fleet/T3GatewayLive.ts";
 import type { EchoAuthenticatedUser, EchoHost } from "../host/EchoHost.ts";
 import { OrchestrationDatabase } from "../persistence/OrchestrationDatabase.ts";
+import { OrchestrationStore } from "../persistence/OrchestrationStore.ts";
+import { canonicalJson, newId, sha256Hex } from "../recordIdentity.ts";
 import {
-  OrchestrationStore,
-  canonicalJson,
-  newId,
-  sha256Hex,
-} from "../persistence/OrchestrationStore.ts";
-import { parseWidgetJsonBundle, parseWidgetZipBase64 } from "../widgets/WidgetBundle.ts";
+  createWidgetJsonBundle,
+  parseWidgetJsonBundle,
+  parseWidgetZipBase64,
+} from "../widgets/WidgetBundle.ts";
 import { ChangeFeed } from "./ChangeFeed.ts";
 import { OrchestrationEngine } from "./OrchestrationEngine.ts";
 
@@ -143,7 +147,7 @@ function createEngineFixture(gatewayOverrides: Partial<T3Gateway> = {}) {
       pairingUrl: "http://worker/pair",
       sessionId: "ws_1",
     }),
-    revokeWorkerSession: async () => true,
+    revokeMachineSession: async () => true,
     pollShellDelta: async (envId) => ({
       environmentId: envId,
       cursor: 1,
@@ -272,7 +276,140 @@ async function proposeMerge(engine: OrchestrationEngine, targetBranch = "main") 
   return proposal.action!;
 }
 
-describe("OrchestrationEngine P0/P1 hardening & new RPCs", () => {
+describe("Orchestration RPC authorization and recovery", () => {
+  it("keeps a delegated builder in its Space and rejects changes to global or shared widgets", async () => {
+    const { engine, wakeDispatches } = createEngineFixture();
+    await engine.start();
+    const { store, mcpServer, orchestratorThreads } = engine;
+    const { id: spaceId } = store.createSpace({ actor: "test", name: "Product", color: "#123" });
+    const board = store.boards.initializeBoard("user", spaceId, "blank");
+    const space = await orchestratorThreads.ensureOrchestratorWorkspace(spaceId);
+    const root = await orchestratorThreads.ensureOrchestratorWorkspace(null);
+    const request = (slug: string) =>
+      mcpServer.callTool(space, "echo_build_widget", {
+        slug,
+        targetBoardId: board.id,
+        prompt: "Update metrics",
+      });
+    await mcpServer.callTool(root, "echo_build_widget", {
+      slug: "global",
+      prompt: "Global metrics",
+    });
+    await expect(request("global")).rejects.toThrow(/Scope violation/);
+    expect(store.boards.getWidgetBySlug("global")?.buildPrompt).toBe("Global metrics");
+    await request("metrics");
+    expect(wakeDispatches.at(-1)?.prompt).toContain("Space orchestrator request: Update metrics");
+    const slug = "metrics" as WidgetSlug;
+    const widget = store.boards.getWidgetBySlug(slug)!;
+    expect(store.boards.getBuilderSpace(widget.id)).toBe(spaceId);
+    orchestratorThreads.revokeWorkspace({ widgetSlug: slug });
+    const builder = await orchestratorThreads.ensureWidgetBuilderWorkspace(slug);
+    await expect(mcpServer.callTool(builder, "echo_get_context", {})).resolves.toMatchObject({
+      boards: [{ id: board.id }],
+    });
+    const edit = {
+      slug,
+      files: { "widget.json": "{}", "index.ts": "export default {}" },
+      commitMessage: "Scoped placement",
+      placeOnRootBoard: true,
+    };
+    await expect(mcpServer.callTool(builder, "echo_upsert_widget", edit)).rejects.toThrow(
+      /Scope violation/,
+    );
+    const placement = store.boards.placeBoardWidget(
+      "user",
+      store.boards.listBoards(null)[0]!.id,
+      widget.id,
+      "l",
+    );
+    store.boards.updateBoardWidget("user", placement.id, { hidden: true });
+    await expect(request(slug)).rejects.toThrow(/Scope violation/);
+    await expect(mcpServer.callTool(builder, "echo_read_widget", { slug })).rejects.toThrow(
+      /Scope violation/,
+    );
+    expect(wakeDispatches).toHaveLength(2);
+  });
+
+  it("rejects malformed deadlines, schedules, proof text and placement config before commit", async () => {
+    const { engine } = createEngineFixture();
+    await engine.start();
+    const { store, database } = engine;
+    const { id: spaceId } = store.createSpace({ actor: "test", name: "Validation", color: "#123" });
+    const { id: goalId } = store.goals.createGoal({ actor: "test", spaceId, title: "Validate" });
+    const boardWidgetId = store.getSnapshot().boardWidgets[0]!.id;
+    const revision = database.getRevision();
+    for (const fields of [
+      { dueAt: 12 },
+      { dueAt: "not a date" },
+      { dueAt: "2026-02-30T12:00:00Z" },
+      { loopSchedule: {} },
+      { loopSchedule: "0,70 * * * *" },
+      { loopSchedule: "*/0 * * * *" },
+    ]) {
+      await expect(
+        engine.handleRpc(ADMIN_A, ECHO_RPC_METHODS.goalsCreate, {
+          spaceId,
+          title: "Invalid",
+          ...fields,
+        }),
+      ).rejects.toMatchObject({ code: "invalid_input" });
+      await expect(
+        engine.handleRpc(ADMIN_A, ECHO_RPC_METHODS.goalsUpdate, { goalId, ...fields }),
+      ).rejects.toMatchObject({ code: "invalid_input" });
+    }
+    await expect(
+      engine.handleRpc(ADMIN_A, ECHO_RPC_METHODS.checksCreate, {
+        goalId,
+        text: "Confirm",
+        expectedProof: [],
+      }),
+    ).rejects.toMatchObject({ code: "invalid_input" });
+    for (const config of [null, 42, "config", ["unexpected"]]) {
+      await expect(
+        engine.handleRpc(ADMIN_A, ECHO_RPC_METHODS.boardsUpdateWidget, { boardWidgetId, config }),
+      ).rejects.toMatchObject({ code: "invalid_input" });
+    }
+    expect(database.getRevision()).toBe(revision);
+    await expect(
+      engine.handleRpc(ADMIN_A, ECHO_RPC_METHODS.goalsUpdate, {
+        goalId,
+        dueAt: "2028-02-29T12:00:00Z",
+        loopSchedule: "0,30 9 * * 1-5",
+      }),
+    ).resolves.toMatchObject({ loopSchedule: "0,30 9 * * 1-5" });
+  });
+
+  it("rolls back a Goal, pending wake, activity and feed revision if the replay receipt fails", async () => {
+    const { engine } = createEngineFixture();
+    await engine.start();
+    const { store, database, feed } = engine;
+    const { id: spaceId } = store.createSpace({
+      actor: "test",
+      name: "Transactions",
+      color: "#abc",
+    });
+    const before = store.getSnapshot();
+    const pending = store.pendingWakes();
+    const create = () =>
+      engine.handleRpc(ADMIN_A, ECHO_RPC_METHODS.goalsCreate, {
+        mutationId: "rollback",
+        spaceId,
+        title: "Deliver",
+      });
+    database.db.exec(
+      "CREATE TEMP TRIGGER fail_receipt BEFORE INSERT ON client_mutation BEGIN SELECT RAISE(ABORT, 'receipt unavailable'); END;",
+    );
+    await expect(create()).rejects.toThrow(/receipt unavailable/);
+    expect(store.getSnapshot()).toEqual(before);
+    expect(store.pendingWakes()).toEqual(pending);
+    expect(feed.getDeltasSince(before.revision)).toEqual([]);
+    database.db.exec("DROP TRIGGER fail_receipt");
+    const saved = await create();
+    expect(await create()).toEqual(saved);
+    expect(store.getSnapshot().goals).toHaveLength(1);
+    expect(store.pendingWakes()).toHaveLength(pending.length + 1);
+  });
+
   it("binds goal acceptance to the reviewed checks and rejects a modified check", async () => {
     const { engine } = createEngineFixture();
     await engine.start();
@@ -283,8 +420,8 @@ describe("OrchestrationEngine P0/P1 hardening & new RPCs", () => {
         title: "Make a release " + String(changed),
         checks: [{ text: "Run tests", decider: "human" }],
       })) as { goalId: GoalId; actionId: string };
-      const current = engine.store.listChecksForGoal(proposal.goalId)[0]!;
-      const extra = engine.store.createCheck({
+      const current = engine.store.goals.listChecksForGoal(proposal.goalId)[0]!;
+      const extra = engine.store.goals.createCheck({
         actor: "test",
         goalId: proposal.goalId,
         decider: "human",
@@ -293,7 +430,9 @@ describe("OrchestrationEngine P0/P1 hardening & new RPCs", () => {
         verifierConfig: { kind: "none" },
       });
       if (changed)
-        engine.store.updateCheck("test", "user", current.id, { text: "Changed after proposal" });
+        engine.store.goals.updateCheck("test", "user", current.id, {
+          text: "Changed after proposal",
+        });
       const accept = engine.handleRpc(ADMIN_A, ECHO_RPC_METHODS.actionsResolve, {
         mutationId: "accept-" + String(changed),
         actionId: proposal.actionId,
@@ -301,9 +440,11 @@ describe("OrchestrationEngine P0/P1 hardening & new RPCs", () => {
       });
       if (changed) await expect(accept).rejects.toMatchObject({ code: "conflict" });
       else await expect(accept).resolves.toMatchObject({ status: "resolved" });
-      expect(engine.store.getGoal(proposal.goalId)?.status).toBe(changed ? "paused" : "active");
-      expect(engine.store.getCheck(current.id)?.status).toBe(changed ? "proposed" : "active");
-      expect(engine.store.getCheck(extra.id)?.status).toBe("proposed");
+      expect(engine.store.goals.getGoal(proposal.goalId)?.status).toBe(
+        changed ? "paused" : "active",
+      );
+      expect(engine.store.goals.getCheck(current.id)?.status).toBe(changed ? "proposed" : "active");
+      expect(engine.store.goals.getCheck(extra.id)?.status).toBe("proposed");
     }
   });
   it("keeps native Project and thread titles consistent across Root, Space renames and rotation", async () => {
@@ -394,14 +535,21 @@ describe("OrchestrationEngine P0/P1 hardening & new RPCs", () => {
     await expect(engine.wakeDispatcher.flushScope(id)).resolves.toBeNull();
     expect(wakeDispatches).toHaveLength(0);
     expect(engine.orchestratorThreads.resolveMcpToken(binding.token)).toBeNull();
-    expect(engine.store.getAction(approval.id)).toMatchObject({ status: "expired", spaceId: null });
+    expect(engine.store.actions.getAction(approval.id)).toMatchObject({
+      status: "expired",
+      spaceId: null,
+    });
     expect(engine.store.getSnapshot().wakes).toHaveLength(0);
   });
 
   it("keeps worker request IDs separate from internal goal proposals", async () => {
     const { engine, executedEffects } = createEngineFixture();
     const space = engine.store.createSpace({ actor: "user", name: "Goal", color: "#123" });
-    const goal = engine.store.createGoal({ actor: "user", title: "Keep me", spaceId: space.id });
+    const goal = engine.store.goals.createGoal({
+      actor: "user",
+      title: "Keep me",
+      spaceId: space.id,
+    });
     const action = engine.actionFactory.handleFleetEvent({
       id: "input" as FleetEventId,
       environmentId: "env_master" as EnvironmentId,
@@ -421,7 +569,7 @@ describe("OrchestrationEngine P0/P1 hardening & new RPCs", () => {
       resolution: { optionId: "dismiss_goal" },
     });
     expect(executedEffects).toMatchObject([{ kind: "answer_request", text: "No thanks" }]);
-    expect(engine.store.getGoal(goal.id)).toEqual(goal);
+    expect(engine.store.goals.getGoal(goal.id)).toEqual(goal);
   });
 
   it("does not resend unacknowledged remote commands even if still permitted", async () => {
@@ -450,7 +598,7 @@ describe("OrchestrationEngine P0/P1 hardening & new RPCs", () => {
     });
     const pending = (payload: EffectPayload) => {
       const id = newId("eff") as EffectId;
-      return store.recordEffect(
+      return store.actions.recordEffect(
         "test",
         {
           id,
@@ -549,13 +697,13 @@ describe("OrchestrationEngine P0/P1 hardening & new RPCs", () => {
       expect.objectContaining({ id: stale.id, status: "failed" }),
     );
 
-    const legacy = pending(launch);
+    const omittedMode = pending(launch);
     const supervised = pending({ ...launch, runtimeMode: "approval-required" });
     store.updatePolicy("user", spaceId, { threadRuntimeMode: "approval-required" });
     expect(await executor.recoverInFlightEffects()).toBe(2);
     expect(sent).not.toContain(supervised.t3CommandId);
     expect(store.getSnapshot().effects).toContainEqual(
-      expect.objectContaining({ id: legacy.id, status: "failed" }),
+      expect.objectContaining({ id: omittedMode.id, status: "failed" }),
     );
   });
 
@@ -580,7 +728,7 @@ describe("OrchestrationEngine P0/P1 hardening & new RPCs", () => {
             state: "open",
             headSha: "sha_current",
             baseBranch: "staging",
-            checks: [],
+            checks: [{ name: "build", detail: "passed", status: "ok" }],
             allChecksGreen: true,
           };
         },
@@ -639,7 +787,7 @@ describe("OrchestrationEngine P0/P1 hardening & new RPCs", () => {
         }),
       ).rejects.toMatchObject({ code: "invalid_input" });
     }
-    expect(engine.store.getAction(action.id)?.status).toBe("open");
+    expect(engine.store.actions.getAction(action.id)?.status).toBe("open");
     await engine.handleRpc(ADMIN_A, ECHO_RPC_METHODS.actionsResolve, {
       actionId: action.id,
       resolution: { note: "Wait for QA." },
@@ -668,23 +816,58 @@ describe("OrchestrationEngine P0/P1 hardening & new RPCs", () => {
       );
       const action = await proposeMerge(engine, scenario === "retargeted" ? "staging" : "main");
       if (scenario === "tampered") {
-        engine.store.updateAction("test", { ...action, payloadDigest: "mismatch" });
+        engine.store.actions.updateAction("test", { ...action, payloadDigest: "mismatch" });
       }
       await expect(
         engine.handleRpc(ADMIN_A, ECHO_RPC_METHODS.actionsResolve, {
           actionId: action.id,
           resolution: { optionId: "approve" },
         }),
-      ).rejects.toThrow(/Refused merge_pr|Invariant I5/);
+      ).rejects.toThrow(/Refused merge_pr|Approved effect payload digest/);
       expect(executedEffects).toHaveLength(0);
-      expect(engine.store.getAction(action.id)?.status).toBe("open");
+      expect(engine.store.actions.getAction(action.id)?.status).toBe("open");
     }
+  });
+
+  it("keeps the merge approval open after a failed provider read and never accepts unavailable evidence", async () => {
+    const { engine, gateway, executedEffects } = createEngineFixture();
+    const action = await proposeMerge(engine);
+    const read = vi.spyOn(gateway, "readPullRequest");
+    const unavailable = new Error("transport failed token=private-value");
+    read.mockRejectedValueOnce(unavailable);
+    const decide = () =>
+      engine.handleRpc(ADMIN_A, ECHO_RPC_METHODS.actionsResolve, {
+        actionId: action.id,
+        resolution: { optionId: "approve" },
+        mutationId: "retry-merge",
+      });
+    await expect(decide()).rejects.toMatchObject({
+      code: "unavailable",
+      reason: expect.not.stringContaining("private-value"),
+    });
+    expect(engine.store.actions.getAction(action.id)?.status).toBe("open");
+    expect(executedEffects).toHaveLength(0);
+    const evidence = () =>
+      engine.evidence.resolve([
+        {
+          kind: "pull_request_checks",
+          projectId: "t3proj_1" as ProjectId,
+          environmentId: "env_master" as EnvironmentId,
+          pullRequestNumber: 7,
+        },
+      ]);
+    read.mockRejectedValueOnce(unavailable);
+    await expect(evidence()).rejects.toMatchObject({ code: "unavailable" });
+    read.mockResolvedValueOnce(null);
+    await expect(evidence()).rejects.toMatchObject({ code: "not_found" });
+    await decide();
+    expect(executedEffects).toEqual([action.effect]);
   });
 
   it("does not restore old action state or erase other replies when side chats complete", async () => {
     const { engine } = createEngineFixture();
     const action = await proposeMerge(engine);
-    engine.store.updateAction("test", { ...action, threadId: "thread" as ThreadId });
+    engine.store.actions.updateAction("test", { ...action, threadId: "thread" as ThreadId });
     const ask = (question: string) =>
       engine.handleRpc(ADMIN_A, ECHO_RPC_METHODS.actionsAskFirst, {
         actionId: action.id,
@@ -694,7 +877,7 @@ describe("OrchestrationEngine P0/P1 hardening & new RPCs", () => {
     const two = ask("What next?");
     await engine.handleRpc(ADMIN_B, ECHO_RPC_METHODS.actionsDismiss, { actionId: action.id });
     const replies = await Promise.all([one, two]);
-    const updated = engine.store.getAction(action.id)!;
+    const updated = engine.store.actions.getAction(action.id)!;
     expect(updated.status).toBe("dismissed");
     expect(updated.askHistory?.map((q) => q.question)).toEqual(["Why?", "What next?"]);
     expect(replies[1]).toMatchObject({ exchangeId: updated.askHistory?.[1]?.id });
@@ -703,7 +886,7 @@ describe("OrchestrationEngine P0/P1 hardening & new RPCs", () => {
   it("rejects secret answers before persisting a resolution or contacting a worker", async () => {
     const { engine, executedEffects } = createEngineFixture();
     const action = await proposeMerge(engine);
-    engine.store.updateAction("test", {
+    engine.store.actions.updateAction("test", {
       ...action,
       steps: [{ id: "token", kind: "secret", heading: "Token", question: "Enter in worker" }],
     });
@@ -713,7 +896,7 @@ describe("OrchestrationEngine P0/P1 hardening & new RPCs", () => {
         resolution: { optionId: "approve", answers: { token: "value" } },
       }),
     ).rejects.toMatchObject({ code: "invalid_input" });
-    expect(engine.store.getAction(action.id)?.resolution).toBeNull();
+    expect(engine.store.actions.getAction(action.id)?.resolution).toBeNull();
     expect(executedEffects).toHaveLength(0);
   });
 
@@ -726,7 +909,11 @@ describe("OrchestrationEngine P0/P1 hardening & new RPCs", () => {
       },
     });
     const space = engine.store.createSpace({ actor: "user", name: "Checks", color: "#123" });
-    const goal = engine.store.createGoal({ actor: "user", spaceId: space.id, title: "Verify" });
+    const goal = engine.store.goals.createGoal({
+      actor: "user",
+      spaceId: space.id,
+      title: "Verify",
+    });
     const config = {
       kind: "command",
       environmentId: "env_master" as EnvironmentId,
@@ -735,7 +922,7 @@ describe("OrchestrationEngine P0/P1 hardening & new RPCs", () => {
       command: "npm test",
       timeoutMs: 10000,
     } as const;
-    const check = engine.store.createCheck({
+    const check = engine.store.goals.createCheck({
       actor: "user",
       goalId: goal.id,
       text: "Tests pass",
@@ -760,7 +947,7 @@ describe("OrchestrationEngine P0/P1 hardening & new RPCs", () => {
       engine.checkVerifier.verifyCheck(checkId),
     ]);
     expect(runs).toBe(1);
-    expect(engine.store.getGoal(goal.id)?.status).toBe("achieved");
+    expect(engine.store.goals.getGoal(goal.id)?.status).toBe("achieved");
 
     const verifying = engine.checkVerifier.verifyCheck(checkId);
     await engine.handleRpc(ADMIN_A, ECHO_RPC_METHODS.checksUpdate, {
@@ -768,7 +955,7 @@ describe("OrchestrationEngine P0/P1 hardening & new RPCs", () => {
       verifierConfig: { ...config, command: "npm run test:all" },
     });
     expect((await verifying).skippedReason).toBe("stale");
-    expect(engine.store.getCheck(checkId)).toMatchObject({
+    expect(engine.store.goals.getCheck(checkId)).toMatchObject({
       met: false,
       proofKind: null,
       proofText: null,
@@ -776,24 +963,29 @@ describe("OrchestrationEngine P0/P1 hardening & new RPCs", () => {
       lastCommandResult: null,
       verifierApprovalDigest: null,
     });
-    expect(engine.store.getGoal(goal.id)?.status).toBe("active");
+    expect(engine.store.goals.getGoal(goal.id)?.status).toBe("active");
     expect((await engine.checkVerifier.verifyCheck(checkId)).skippedReason).toBe(
       "command_unapproved",
     );
     expect(runs).toBe(2);
   });
 
-  it("expires stale confirmation actions and reopens automatically achieved goals on unreadable facts", async () => {
+  it("preserves confirmations and proof through outages until a negative result is confirmed", async () => {
     let readable = true;
+    let exists = true;
     const { engine } = createEngineFixture({
       checkFileExists: async () => {
         if (!readable) throw new Error("Offline");
-        return true;
+        return exists;
       },
     });
     const space = engine.store.createSpace({ actor: "user", name: "Files", color: "#123" });
-    const goal = engine.store.createGoal({ actor: "user", spaceId: space.id, title: "Files" });
-    const check = engine.store.createCheck({
+    const goal = engine.store.goals.createGoal({
+      actor: "user",
+      spaceId: space.id,
+      title: "Files",
+    });
+    const check = engine.store.goals.createCheck({
       actor: "user",
       goalId: goal.id,
       text: "Report exists",
@@ -806,32 +998,42 @@ describe("OrchestrationEngine P0/P1 hardening & new RPCs", () => {
       },
     });
     await engine.checkVerifier.verifyCheck(check.id);
-    const action = engine.store.findActionByDedupeKey(`verifier_ready:${check.id}`)!;
+    const action = engine.store.actions.findActionByDedupeKey(`verifier_ready:${check.id}`)!;
     expect(action.status).toBe("open");
     readable = false;
+    expect((await engine.checkVerifier.verifyCheck(check.id)).skippedReason).toBe("error");
+    expect(engine.store.actions.getAction(action.id)?.status).toBe("open");
+    readable = true;
+    exists = false;
     await engine.checkVerifier.verifyCheck(check.id);
-    expect(engine.store.getAction(action.id)?.status).toBe("expired");
+    expect(engine.store.actions.getAction(action.id)?.status).toBe("expired");
     await expect(
       engine.handleRpc(ADMIN_A, ECHO_RPC_METHODS.actionsReopen, {
         actionId: action.id,
       }),
     ).rejects.toMatchObject({ code: "conflict" });
-    readable = true;
+    exists = true;
     await engine.handleRpc(ADMIN_A, ECHO_RPC_METHODS.checksUpdate, {
       checkId: check.id,
       decider: "echo",
     });
     await engine.checkVerifier.verifyCheck(check.id);
-    expect(engine.store.getGoal(goal.id)?.status).toBe("achieved");
+    expect(engine.store.goals.getGoal(goal.id)?.status).toBe("achieved");
+    const proof = engine.store.goals.getCheck(check.id);
     readable = false;
+    expect((await engine.checkVerifier.verifyCheck(check.id)).skippedReason).toBe("error");
+    expect(engine.store.goals.getCheck(check.id)).toEqual(proof);
+    expect(engine.store.goals.getGoal(goal.id)?.status).toBe("achieved");
+    readable = true;
+    exists = false;
     await engine.checkVerifier.verifyCheck(check.id);
-    expect(engine.store.getGoal(goal.id)?.status).toBe("active");
+    expect(engine.store.goals.getGoal(goal.id)?.status).toBe("active");
   });
 
   it("rejects malformed configuration and reconciles goals when closure rules change", async () => {
     const { engine } = createEngineFixture();
     const space = engine.store.createSpace({ actor: "user", name: "Rules", color: "#123" });
-    const goal = engine.store.createGoal({
+    const goal = engine.store.goals.createGoal({
       actor: "user",
       spaceId: space.id,
       title: "Manual",
@@ -855,8 +1057,8 @@ describe("OrchestrationEngine P0/P1 hardening & new RPCs", () => {
         verifierConfig: { kind: "command" },
       }),
     ).rejects.toMatchObject({ code: "invalid_input" });
-    expect(engine.store.listChecksForGoal(goalId)).toHaveLength(0);
-    const check = engine.store.createCheck({
+    expect(engine.store.goals.listChecksForGoal(goalId)).toHaveLength(0);
+    const check = engine.store.goals.createCheck({
       actor: "user",
       goalId,
       text: "Done",
@@ -864,7 +1066,7 @@ describe("OrchestrationEngine P0/P1 hardening & new RPCs", () => {
       verifierConfig: { kind: "none" },
     });
     await engine.handleRpc(ADMIN_A, ECHO_RPC_METHODS.checksMarkMet, { checkId: check.id });
-    expect(engine.store.getGoal(goalId)?.status).toBe("active");
+    expect(engine.store.goals.getGoal(goalId)?.status).toBe("active");
     await expect(
       engine.handleRpc(ADMIN_A, ECHO_RPC_METHODS.goalsUpdate, {
         goalId,
@@ -945,6 +1147,229 @@ describe("OrchestrationEngine P0/P1 hardening & new RPCs", () => {
     expect(restarted.store.getSnapshot().devices).toHaveLength(1);
   });
 
+  it("binds imports to the preview and replacement, and requires approval even for read-only access", async () => {
+    const { engine } = createEngineFixture();
+    await engine.start();
+    const slug = "portable-view" as WidgetSlug;
+    const manifest = {
+      schemaVersion: 1,
+      id: slug,
+      title: "Portable",
+      description: "Imported status",
+      icon: "activity",
+      sizes: ["s"],
+      defaultSize: "s",
+      refreshSeconds: 60,
+      capabilities: { echoRead: true },
+      extension: "keep-me",
+    };
+    const build = (source: string) =>
+      createWidgetJsonBundle(slug, { "widget.json": JSON.stringify(manifest), "index.ts": source });
+    const jsonBundle = build("export default {}");
+    const preview = (await engine.handleRpc(ADMIN_A, ECHO_RPC_METHODS.widgetsPreviewImport, {
+      jsonBundle,
+    })) as { contentDigest: string; manifestJson: string };
+    expect(preview.manifestJson).toBe(JSON.stringify(manifest));
+    await expect(
+      engine.handleRpc(ADMIN_A, ECHO_RPC_METHODS.widgetsPreviewImport, {
+        jsonBundle,
+        gitUrl: "https://unused.invalid/",
+      }),
+    ).rejects.toMatchObject({ code: "invalid_input" });
+    await expect(
+      engine.handleRpc(ADMIN_A, ECHO_RPC_METHODS.widgetsPreviewImport, { zipBase64: "broken" }),
+    ).rejects.toMatchObject({ code: "invalid_input" });
+    const commit = (mutationId: string, more: Record<string, unknown> = {}) =>
+      engine.handleRpc(ADMIN_A, ECHO_RPC_METHODS.widgetsCommitImport, {
+        mutationId,
+        jsonBundle,
+        expectedContentDigest: preview.contentDigest,
+        ...more,
+      });
+    await expect(
+      commit("changed_import", { jsonBundle: build("export default 1") }),
+    ).rejects.toMatchObject({ code: "conflict" });
+    expect(engine.store.boards.getWidgetBySlug(slug)).toBeNull();
+    const saved = (await commit("first_import")) as WidgetRecord;
+    expect(saved).toMatchObject({ status: "needs_approval", origin: "imported" });
+    await expect(commit("unconfirmed_import")).rejects.toMatchObject({ code: "conflict" });
+    const expectedBase = { codeDigest: saved.codeDigest, manifestDigest: saved.manifestDigest };
+    await expect(
+      commit("stale_import", {
+        replaceExisting: true,
+        expectedBase: { ...expectedBase, codeDigest: "changed" },
+      }),
+    ).rejects.toMatchObject({ code: "conflict" });
+    await expect(
+      commit("confirmed_import", { replaceExisting: true, expectedBase }),
+    ).resolves.toMatchObject({ id: saved.id, status: "needs_approval" });
+    engine.store.boards.saveWidget("user:test", { ...saved, status: "building" });
+    await expect(
+      commit("building_import", { replaceExisting: true, expectedBase }),
+    ).rejects.toMatchObject({ code: "conflict" });
+    await expect(commit("device_name", { slugOverride: "nul" })).rejects.toMatchObject({
+      code: "invalid_input",
+    });
+    await commit("other_import", { slugOverride: "other-view" });
+    const files = (await engine.handleRpc(ADMIN_A, ECHO_RPC_METHODS.widgetsReadFiles, {
+      slug: "other-view",
+    })) as Record<string, string>;
+    expect(JSON.parse(files["widget.json"]!)).toEqual({ ...manifest, id: "other-view" });
+  });
+
+  it("runs a read-only import only once its exact files are approved, and never replaces a version the user did not see", async () => {
+    const { engine } = createEngineFixture();
+    await engine.start();
+    const slug = "imported-view" as WidgetSlug;
+    const filesOf = (title: string, source: string) => ({
+      "widget.json": JSON.stringify({
+        schemaVersion: 1,
+        id: slug,
+        title,
+        icon: "activity",
+        sizes: ["s"],
+        defaultSize: "s",
+        refreshSeconds: 60,
+        capabilities: { echoRead: true },
+      }),
+      "index.ts": source,
+    });
+    const importBundle = (
+      mutationId: string,
+      files: Record<string, string>,
+      more: Record<string, unknown> = {},
+    ) =>
+      engine.handleRpc(ADMIN_A, ECHO_RPC_METHODS.widgetsCommitImport, {
+        mutationId,
+        jsonBundle: createWidgetJsonBundle(slug, files),
+        ...more,
+      }) as Promise<WidgetRecord>;
+    const versionOf = (widget: WidgetRecord) => ({
+      codeDigest: widget.codeDigest,
+      manifestDigest: widget.manifestDigest,
+    });
+
+    // Git content can change after its preview, so an unbound address is refused before a fetch.
+    await expect(
+      engine.handleRpc(ADMIN_A, ECHO_RPC_METHODS.widgetsCommitImport, {
+        mutationId: "unbound_git",
+        gitUrl: "https://unused.invalid/widget.git",
+      }),
+    ).rejects.toMatchObject({
+      code: "invalid_input",
+      reason: "Preview the repository before importing it.",
+    });
+    // A bundle carries its own bytes, so a file client may import it without a preview digest.
+    const first = await importBundle("import_v1", filesOf("Portable", "export default 1"));
+    expect(first).toMatchObject({ status: "needs_approval", origin: "imported" });
+
+    const approve = (mutationId: string, reviewed: WidgetRecord) =>
+      engine.handleRpc(ADMIN_A, ECHO_RPC_METHODS.widgetsApproveCapabilities, {
+        mutationId,
+        widgetId: first.id,
+        ...versionOf(reviewed),
+      });
+    const refresh = (mutationId: string) =>
+      engine.handleRpc(ADMIN_A, ECHO_RPC_METHODS.widgetsRefresh, {
+        mutationId,
+        widgetId: first.id,
+        size: "s",
+      });
+    const setAppearance = (mutationId: string, appearance: Record<string, unknown>) =>
+      engine.handleRpc(ADMIN_A, ECHO_RPC_METHODS.widgetsSetAppearance, {
+        mutationId,
+        widgetId: first.id,
+        appearance,
+      });
+    const snapshots = () =>
+      (
+        engine.database.db
+          .prepare("SELECT COUNT(*) AS n FROM widget_snapshot WHERE widget_id = ?")
+          .get(first.id) as { readonly n: number }
+      ).n;
+
+    await expect(refresh("refresh_unapproved")).rejects.toBeDefined();
+    await expect(
+      engine.handleRpc(ADMIN_A, ECHO_RPC_METHODS.widgetsCheck, { slug }),
+    ).resolves.toMatchObject({ ok: false, sizesChecked: [] });
+    expect(snapshots()).toBe(0);
+    await expect(
+      approve("approve_other_code", { ...first, codeDigest: "earlier-revision" }),
+    ).rejects.toMatchObject({ code: "conflict" });
+    expect(engine.store.boards.getActiveWidgetApproval(first.id)).toBeNull();
+    // Local read-only code needs no approval. An import is approved for exactly its bytes.
+    await expect(approve("approve_v1", first)).resolves.toMatchObject({
+      codeDigest: first.codeDigest,
+    });
+    expect(engine.store.boards.getWidget(first.id)?.status).toBe("ok");
+    expect(snapshots()).toBe(1);
+
+    const board = engine.store.boards.listBoards()[0]!;
+    engine.store.boards.placeBoardWidget("user:test", board.id, first.id, "s");
+    const icon = { kind: "monogram", text: "FM", color: "green" };
+    await setAppearance("appearance_v1", { icon, title: "Mine" });
+    engine.store.boards.saveWidget("user:test", {
+      ...engine.store.boards.getWidget(first.id)!,
+      pendingBoardId: board.id,
+      buildPrompt: "Request for the replaced code",
+    });
+
+    // An edit leaves the widget imported, and the approval does not cover the new bytes.
+    const edited = (await engine.handleRpc(ADMIN_A, ECHO_RPC_METHODS.widgetsSaveFiles, {
+      mutationId: "edit_v1",
+      slug,
+      commitMessage: "Edit imported widget",
+      files: filesOf("Portable", "export default 2"),
+    })) as WidgetRecord;
+    expect(edited).toMatchObject({ id: first.id, status: "needs_approval", origin: "imported" });
+    await expect(refresh("refresh_edited")).rejects.toBeDefined();
+
+    // The replacement was confirmed against the first version, which was edited since.
+    const next = filesOf("Portable 2", "export default 3");
+    await expect(
+      importBundle("replace_stale", next, {
+        replaceExisting: true,
+        expectedBase: versionOf(first),
+      }),
+    ).rejects.toMatchObject({ code: "conflict" });
+    await expect(
+      importBundle("replace_unconfirmed", next, { expectedBase: versionOf(edited) }),
+    ).rejects.toMatchObject({ code: "invalid_input" });
+    expect(engine.store.boards.getWidget(first.id)).toMatchObject(versionOf(edited));
+
+    const replaced = await importBundle("replace_current", next, {
+      replaceExisting: true,
+      expectedBase: versionOf(edited),
+    });
+    expect(replaced).toMatchObject({
+      id: first.id,
+      status: "needs_approval",
+      origin: "imported",
+      pendingBoardId: null,
+      buildPrompt: null,
+    });
+    // The title the user chose renamed "Portable", not the widget that took its place.
+    expect(replaced.appearance).toEqual({ icon });
+    expect(engine.store.boards.listPlacements(first.id)).toHaveLength(1);
+    expect(engine.store.boards.getActiveWidgetApproval(first.id)).toBeNull();
+    await expect(approve("approve_replaced_code", edited)).rejects.toMatchObject({
+      code: "conflict",
+    });
+    await expect(refresh("refresh_replaced")).rejects.toBeDefined();
+    await approve("approve_v2", replaced);
+    await expect(refresh("refresh_approved")).resolves.toMatchObject({ widgetId: first.id });
+
+    // The same bundle again is a new decision to trust it. The title still names this manifest.
+    await setAppearance("appearance_v2", { icon, title: "Mine" });
+    const again = await importBundle("replace_same", next, {
+      replaceExisting: true,
+      expectedBase: versionOf(replaced),
+    });
+    expect(again.status).toBe("needs_approval");
+    expect(again.appearance).toEqual({ icon, title: "Mine" });
+    expect(engine.store.boards.getActiveWidgetApproval(first.id)).toBeNull();
+  });
+
   it("blocks widgetsApproveExec scope bypass when widget also declares http or mcp without settings:write", async () => {
     const { engine } = createEngineFixture();
     await engine.start();
@@ -979,7 +1404,7 @@ describe("OrchestrationEngine P0/P1 hardening & new RPCs", () => {
         files: { "index.ts": "stale content" },
       }),
     ).rejects.toMatchObject({ code: "conflict" });
-    expect(engine.store.getWidget(widget.id)?.gitCommitSha).toBe(widget.gitCommitSha);
+    expect(engine.store.boards.getWidget(widget.id)?.gitCommitSha).toBe(widget.gitCommitSha);
 
     const terminalOnlyUser: EchoAuthenticatedUser = {
       sessionId: "sess_term_only",
@@ -1011,7 +1436,7 @@ describe("OrchestrationEngine P0/P1 hardening & new RPCs", () => {
           [field]: "earlier-revision",
         }),
       ).rejects.toMatchObject({ code: "conflict" });
-      expect(engine.store.getActiveWidgetApproval(widget.id)).toBeNull();
+      expect(engine.store.boards.getActiveWidgetApproval(widget.id)).toBeNull();
     }
 
     // User with BOTH terminal:operate AND settings:write succeeds
@@ -1029,7 +1454,7 @@ describe("OrchestrationEngine P0/P1 hardening & new RPCs", () => {
     const proj = engine.store.createSpace({ actor: "user", name: "Input Proj", color: "#3b82f6" });
 
     // Create a t3_request input Action that ALSO has a blank default `action.effect`
-    const inputAction = engine.store.upsertAction("system", {
+    const inputAction = engine.store.actions.upsertAction("system", {
       spaceId: proj.id,
       checkId: null,
       environmentId: "env_master" as EnvironmentId,
@@ -1105,7 +1530,7 @@ describe("OrchestrationEngine P0/P1 hardening & new RPCs", () => {
     ).rejects.toMatchObject({ code: "conflict" });
 
     await expect(
-      engine.handleRpc(ADMIN_A, ECHO_RPC_METHODS.actionsWake, {
+      engine.handleRpc(ADMIN_A, ECHO_RPC_METHODS.actionsUnsnooze, {
         mutationId: "wake_resolved",
         actionId: inputAction.id,
       }),
@@ -1137,7 +1562,7 @@ describe("OrchestrationEngine P0/P1 hardening & new RPCs", () => {
       title: "Temporary Proposal",
       checks: [{ text: "Check A", decider: "human" }],
     })) as { goalId: GoalId; actionId: string };
-    expect(engine.store.getGoal(proposal.goalId)?.status).toBe("paused");
+    expect(engine.store.goals.getGoal(proposal.goalId)?.status).toBe("paused");
     const dismissedProposal = await engine.handleRpc(ADMIN_A, ECHO_RPC_METHODS.actionsResolve, {
       mutationId: "dismiss_prop_1",
       actionId: proposal.actionId,
@@ -1149,7 +1574,7 @@ describe("OrchestrationEngine P0/P1 hardening & new RPCs", () => {
         actionId: proposal.actionId,
       }),
     ).rejects.toMatchObject({ code: "conflict" });
-    expect(engine.store.getGoal(proposal.goalId)).toBeNull();
+    expect(engine.store.goals.getGoal(proposal.goalId)).toBeNull();
     expect(emittedDeltas.some((d) => d.kind === "goal_deleted" && d.id === proposal.goalId)).toBe(
       true,
     );
@@ -1165,7 +1590,7 @@ describe("OrchestrationEngine P0/P1 hardening & new RPCs", () => {
       goalId: g.id,
     })) as { removed: boolean };
     expect(delGoalRes.removed).toBe(true);
-    expect(engine.store.getGoal(g.id)).toBeNull();
+    expect(engine.store.goals.getGoal(g.id)).toBeNull();
 
     // 3. orchestratorSetProfile persists Root & Space profile + updates live thread model selection
     const rootThread = (await engine.handleRpc(ADMIN_A, ECHO_RPC_METHODS.orchestratorEnsureThread, {
@@ -1267,8 +1692,8 @@ describe("OrchestrationEngine P0/P1 hardening & new RPCs", () => {
       }),
     ).rejects.toMatchObject({ code: "forbidden" });
 
-    const builtinUsage = engine.store.getWidgetBySlug("usage_and_limits")!;
-    const bw = engine.store.placeBoardWidget("user", b2.id, builtinUsage.id, "l");
+    const builtinUsage = engine.store.boards.getWidgetBySlug("usage_and_limits")!;
+    const bw = engine.store.boards.placeBoardWidget("user", b2.id, builtinUsage.id, "l");
     await engine.handleRpc(ADMIN_A, ECHO_RPC_METHODS.boardsDelete, {
       mutationId: "b_del_ops",
       boardId: b2.id,
@@ -1406,7 +1831,7 @@ describe("OrchestrationEngine P0/P1 hardening & new RPCs", () => {
     // 4. EffectExecutor verifies headSha before merge_pr AND does NOT increment autoFollowUps on user/undo send_message
     const budgets = new Budgets(store);
     const executor = new EffectExecutor(store, gateway, budgets);
-    const dummyAction: Action = store.upsertAction("system", {
+    const dummyAction: Action = store.actions.upsertAction("system", {
       spaceId: proj.id,
       checkId: null,
       environmentId: "env_master" as EnvironmentId,
@@ -1536,19 +1961,25 @@ describe("OrchestrationEngine P0/P1 hardening & new RPCs", () => {
       maxCoalesceMs: 60_000,
       inFlightTtlMs: 150,
     });
-    dispatcher.enqueueWake({ spaceId: proj.id, reason: "First wake" });
-    await dispatcher.flushScope(proj.id);
-    expect(wakeSends).toBe(1);
-    // Immediately blocked while in-flight
-    dispatcher.enqueueWake({ spaceId: proj.id, reason: "Concurrent wake" });
-    const skipped = await dispatcher.flushScope(proj.id);
-    expect(skipped).toBeNull();
-    // Wait past TTL -> stale in-flight lock automatically cleared so next wake succeeds!
-    await delay(200);
-    const recovered = await dispatcher.flushScope(proj.id);
-    expect(recovered).not.toBeNull();
-    expect(wakeSends).toBe(2);
-    dispatcher.stop();
+    vi.useFakeTimers();
+    try {
+      dispatcher.enqueueWake({ spaceId: proj.id, reason: "First wake" });
+      await dispatcher.flushScope(proj.id);
+      expect(wakeSends).toBe(1);
+      // Immediately blocked while in-flight
+      dispatcher.enqueueWake({ spaceId: proj.id, reason: "Concurrent wake" });
+      vi.advanceTimersByTime(149);
+      const skipped = await dispatcher.flushScope(proj.id);
+      expect(skipped).toBeNull();
+      // Cross the TTL deterministically, before the scheduled retry can take the batch.
+      vi.advanceTimersByTime(1);
+      const recovered = await dispatcher.flushScope(proj.id);
+      expect(recovered).not.toBeNull();
+      expect(wakeSends).toBe(2);
+    } finally {
+      dispatcher.stop();
+      vi.useRealTimers();
+    }
   });
 
   it("upgrades existing orchestrator workspaces on ensureOrchestratorWorkspace to disable bypass/auto modes and deny all host tools", async () => {
@@ -1708,14 +2139,14 @@ describe("OrchestrationEngine P0/P1 hardening & new RPCs", () => {
     expect(parseWidgetJsonBundle(exported.bundleJson).manifest).toMatchObject(appearance);
     expect(parseWidgetZipBase64(exported.zipBase64).manifest).toMatchObject(appearance);
     expect(engine.widgetRepo.readFiles(slug)).toEqual(files);
-    expect(engine.store.getWidget(widget.id)).toEqual(restored);
+    expect(engine.store.boards.getWidget(widget.id)).toEqual(restored);
     expect(wakeDispatches).toHaveLength(1);
     engine.stop();
 
     const restarted = new OrchestrationEngine({ host, gateway, disableBackgroundTimers: true });
     cleanups.push(() => restarted.stop());
     await restarted.start();
-    expect(restarted.store.getWidget(widget.id)).toEqual(restored);
+    expect(restarted.store.boards.getWidget(widget.id)).toEqual(restored);
     const reset = await restarted.handleRpc(ADMIN_A, ECHO_RPC_METHODS.widgetsSetAppearance, {
       mutationId: "reset-weather",
       widgetId: widget.id,
@@ -1762,7 +2193,7 @@ describe("OrchestrationEngine P0/P1 hardening & new RPCs", () => {
         engine.handleRpc(ADMIN_A, method, { ...input, appearance }),
       ).rejects.toMatchObject({ code: "invalid_input" });
     }
-    expect(engine.store.getWidget(widget.id)).toEqual(widget);
+    expect(engine.store.boards.getWidget(widget.id)).toEqual(widget);
     const edited = await engine.handleRpc(ADMIN_A, method, input);
     expect(edited).toEqual({
       ...widget,
@@ -1881,7 +2312,7 @@ describe("OrchestrationEngine P0/P1 hardening & new RPCs", () => {
     expect(doneRes.completed).toBe(true);
     expect(doneRes.status).toBe("ok");
     expect(doneRes.placedOnBoardId).toBe("board_root_default");
-    expect(engine.store.getWidget(buildRes.widget.id)?.pendingBoardId).toBeNull();
+    expect(engine.store.boards.getWidget(buildRes.widget.id)?.pendingBoardId).toBeNull();
     expect(
       engine.store
         .getSnapshot()
@@ -1921,12 +2352,14 @@ describe("OrchestrationEngine P0/P1 hardening & new RPCs", () => {
     expect(pendingApprovalRes.checkOk).toBe(true);
     expect(pendingApprovalRes.status).toBe("needs_approval");
     expect(pendingApprovalRes.placedOnBoardId).toBeNull();
-    expect(engine.store.getWidget(httpBuild.widget.id)?.pendingBoardId).toBe("board_root_default");
+    expect(engine.store.boards.getWidget(httpBuild.widget.id)?.pendingBoardId).toBe(
+      "board_root_default",
+    );
     expect(
       engine.store.getSnapshot().boardWidgets.some((bw) => bw.widgetId === httpBuild.widget.id),
     ).toBe(false);
 
-    const reviewed = engine.store.getWidget(httpBuild.widget.id)!;
+    const reviewed = engine.store.boards.getWidget(httpBuild.widget.id)!;
     await expect(
       engine.handleRpc(ADMIN_A, ECHO_RPC_METHODS.widgetsApproveCapabilities, {
         mutationId: "wb_stale_http",
@@ -1935,7 +2368,7 @@ describe("OrchestrationEngine P0/P1 hardening & new RPCs", () => {
         manifestDigest: "previous-hosts",
       }),
     ).rejects.toMatchObject({ code: "conflict" });
-    expect(engine.store.getWidget(reviewed.id)?.status).toBe("needs_approval");
+    expect(engine.store.boards.getWidget(reviewed.id)?.status).toBe("needs_approval");
     // User approves capabilities -> refreshes & auto-places onto pendingBoardId + clears pendingBoardId!
     await engine.handleRpc(ADMIN_A, ECHO_RPC_METHODS.widgetsApproveCapabilities, {
       mutationId: "wb_approve_http",
@@ -1943,8 +2376,8 @@ describe("OrchestrationEngine P0/P1 hardening & new RPCs", () => {
       codeDigest: reviewed.codeDigest,
       manifestDigest: reviewed.manifestDigest,
     });
-    expect(engine.store.getWidget(httpBuild.widget.id)?.status).toBe("ok");
-    expect(engine.store.getWidget(httpBuild.widget.id)?.pendingBoardId).toBeNull();
+    expect(engine.store.boards.getWidget(httpBuild.widget.id)?.status).toBe("ok");
+    expect(engine.store.boards.getWidget(httpBuild.widget.id)?.pendingBoardId).toBeNull();
     expect(
       engine.store
         .getSnapshot()
@@ -1996,7 +2429,7 @@ describe("OrchestrationEngine P0/P1 hardening & new RPCs", () => {
     await engine.start();
 
     const proj = engine.store.createSpace({ actor: "user", name: "Audit Proj", color: "#10b981" });
-    const action = engine.store.upsertAction("system", {
+    const action = engine.store.actions.upsertAction("system", {
       spaceId: proj.id,
       checkId: null,
       environmentId: "env_master" as EnvironmentId,
@@ -2028,7 +2461,7 @@ describe("OrchestrationEngine P0/P1 hardening & new RPCs", () => {
     })) as { answer: string };
     expect(askRes.answer.length).toBeGreaterThan(0);
 
-    const afterAsk = engine.store.getAction(action.id);
+    const afterAsk = engine.store.actions.getAction(action.id);
     expect(afterAsk?.askHistory).toHaveLength(1);
     expect(afterAsk?.askHistory?.[0]?.question).toBe("Did staging smoke tests pass?");
     expect(afterAsk?.askHistory?.[0]?.answer).toBe(askRes.answer);
@@ -2114,7 +2547,11 @@ describe("Orchestrator handoffs", () => {
 
   it("puts proposed checks in Actions and retires a decision made directly in the Goal", async () => {
     const { engine, space, binding, answer } = await setup();
-    const goal = engine.store.createGoal({ actor: "test", spaceId: space.id, title: "Deploy" });
+    const goal = engine.store.goals.createGoal({
+      actor: "test",
+      spaceId: space.id,
+      title: "Deploy",
+    });
     const propose = (text: string) =>
       engine.mcpServer.callTool(binding, "echo_propose_check", {
         goalId: goal.id,
@@ -2122,22 +2559,48 @@ describe("Orchestrator handoffs", () => {
         decider: "human",
       }) as Promise<{ actionId: Action["id"]; checkId: NonNullable<Action["checkId"]> }>;
     const first = await propose("Verify the release");
-    expect(engine.store.getCheck(first.checkId)?.status).toBe("proposed");
+    expect(engine.store.goals.getCheck(first.checkId)?.status).toBe("proposed");
     await answer(first.actionId, "approve");
-    expect(engine.store.getCheck(first.checkId)).toMatchObject({ status: "active", met: false });
-    expect(engine.store.getAction(first.actionId)?.status).toBe("resolved");
+    expect(engine.store.goals.getCheck(first.checkId)).toMatchObject({
+      status: "active",
+      met: false,
+    });
+    expect(engine.store.actions.getAction(first.actionId)?.status).toBe("resolved");
     const second = await propose("Review documentation");
     await engine.handleRpc(ADMIN_A, ECHO_RPC_METHODS.checksDismissProposal, {
       checkId: second.checkId,
     });
-    expect(engine.store.getAction(second.actionId)?.status).toBe("expired");
+    expect(engine.store.actions.getAction(second.actionId)?.status).toBe("expired");
+    await expect(
+      engine.handleRpc(ADMIN_A, ECHO_RPC_METHODS.checksAcceptProposal, { checkId: second.checkId }),
+    ).rejects.toMatchObject({ code: "conflict" });
+    await expect(
+      engine.handleRpc(ADMIN_A, ECHO_RPC_METHODS.checksDismissProposal, { checkId: first.checkId }),
+    ).rejects.toMatchObject({ code: "conflict" });
+    await expect(
+      engine.handleRpc(ADMIN_A, ECHO_RPC_METHODS.checksMarkMet, { checkId: second.checkId }),
+    ).rejects.toMatchObject({ code: "conflict" });
+    const edited = await propose("Original text");
+    engine.store.goals.updateCheck("user", "user", edited.checkId, {
+      text: "Changed after proposal",
+    });
+    await expect(answer(edited.actionId, "decline")).rejects.toMatchObject({ code: "conflict" });
+    expect(engine.store.goals.getCheck(edited.checkId)?.status).toBe("proposed");
   });
 
   it("binds lifecycle approvals to the current Goal and checks, scoped to the issuing Space", async () => {
     const { engine, space, binding, answer } = await setup();
-    const goal = engine.store.createGoal({ actor: "test", spaceId: space.id, title: "Deploy" });
+    const goal = engine.store.goals.createGoal({
+      actor: "test",
+      spaceId: space.id,
+      title: "Deploy",
+    });
     const other = engine.store.createSpace({ actor: "test", name: "Other", color: "#234" });
-    const foreign = engine.store.createGoal({ actor: "test", spaceId: other.id, title: "Keep" });
+    const foreign = engine.store.goals.createGoal({
+      actor: "test",
+      spaceId: other.id,
+      title: "Keep",
+    });
     const propose = (operation: string, goalId = goal.id) =>
       engine.mcpServer.callTool(binding, "echo_propose_goal_change", {
         operation,
@@ -2146,17 +2609,17 @@ describe("Orchestrator handoffs", () => {
       }) as Promise<{ actionId: string }>;
     await expect(propose("delete", foreign.id)).rejects.toThrow(/Space/);
     const pause = await propose("pause");
-    expect(engine.store.getGoal(goal.id)?.status).toBe("active");
+    expect(engine.store.goals.getGoal(goal.id)?.status).toBe("active");
     await answer(pause.actionId, "approve");
-    expect(engine.store.getGoal(goal.id)?.status).toBe("paused");
+    expect(engine.store.goals.getGoal(goal.id)?.status).toBe("paused");
     await answer((await propose("resume")).actionId, "approve");
     const stale = await propose("delete");
-    engine.store.updateGoal("user", goal.id, { title: "Changed" });
+    engine.store.goals.updateGoal("user", goal.id, { title: "Changed" });
     await expect(answer(stale.actionId, "approve")).rejects.toMatchObject({ code: "conflict" });
-    expect(engine.store.getGoal(goal.id)?.title).toBe("Changed");
+    expect(engine.store.goals.getGoal(goal.id)?.title).toBe("Changed");
     await answer((await propose("delete")).actionId, "approve");
-    expect(engine.store.getGoal(goal.id)).toBeNull();
-    expect(engine.store.getGoal(foreign.id)).toEqual(foreign);
+    expect(engine.store.goals.getGoal(goal.id)).toBeNull();
+    expect(engine.store.goals.getGoal(foreign.id)).toEqual(foreign);
   });
 
   it("runs a supervised worker only after approval and rechecks the chosen machine", async () => {
@@ -2176,7 +2639,9 @@ describe("Orchestrator handoffs", () => {
     ).rejects.toMatchObject({ code: "invalid_input" });
     await answer(first.actionId, "manual");
     expect(executedEffects).toHaveLength(0);
-    expect(engine.store.findActionByDedupeKey(`handoff:${first.actionId}`)?.status).toBe("open");
+    expect(engine.store.actions.findActionByDedupeKey(`handoff:${first.actionId}`)?.status).toBe(
+      "open",
+    );
     await answer((await offer("Show the dashboard.")).actionId, "approve");
     expect(executedEffects).toMatchObject([
       { kind: "launch_thread", runtimeMode: "approval-required", purpose: "helper", ...target },
@@ -2246,7 +2711,7 @@ describe("Orchestrator handoffs", () => {
         mirror.mockReturnValue(current);
       }
       await answer(action.id, choice);
-      expect(engine.store.getAction(action.id)).toMatchObject({
+      expect(engine.store.actions.getAction(action.id)).toMatchObject({
         status: "resolved",
         resolution: { optionId: choice },
       });
@@ -2284,14 +2749,14 @@ describe("Orchestrator handoffs", () => {
       {
         ...gateway,
         sendMasterOrchestratorWake: async () => {
-          throw new Error("offline");
+          throw new WakeNotDeliveredError({ message: "offline" });
         },
       },
       engine.budgets,
       new OrchestratorThreads(host, engine.store),
     );
     failing.enqueueWake({ spaceId: space.id, reason: "Retry me" });
-    expect((await failing.flushScope(space.id))?.status).toBe("failed");
+    expect((await failing.flushScope(space.id))?.status).toBe("skipped");
     failing.stop();
     const dispatcher = engine.wakeDispatcher;
     dispatcher.restorePending();
@@ -2305,6 +2770,106 @@ describe("Orchestrator handoffs", () => {
     dispatcher.markWakeSettled(space.id, "settled", first?.runId);
     await expect.poll(() => engine.store.pendingWakes()).toHaveLength(0);
     expect(dispatcher.getActiveWake(space.id)?.reason).toContain("update 10");
+  });
+
+  it.each([true, false])(
+    "acknowledging a delivery alert retries only known-unsent work (unsent=%s)",
+    async (unsent) => {
+      const { engine, space, gateway, answer } = await setup();
+      const dispatcher = engine.wakeDispatcher;
+      const send = vi.spyOn(gateway, "sendMasterOrchestratorWake");
+      const attempts = unsent ? 5 : 1;
+      const error = unsent
+        ? new WakeNotDeliveredError({ message: "provider unavailable" })
+        : new Error("lost acknowledgement");
+      dispatcher.enqueueWake({ spaceId: space.id, reason: "Original update" });
+      for (let i = 0; i < attempts; i++) {
+        send.mockRejectedValueOnce(error);
+        expect((await dispatcher.flushScope(space.id, true))?.status).toBe(
+          unsent ? "skipped" : "failed",
+        );
+      }
+      const alert = engine.store.actions
+        .listActions({ spaceId: space.id, status: "open" })
+        .find((a) => a.dedupeKey.startsWith("wake_delivery:"))!;
+      expect(alert).toBeDefined();
+      expect(engine.store.pendingWakes()).toHaveLength(1);
+      expect(engine.store.wakeAttempts()).toHaveLength(unsent ? 0 : 1);
+      await answer(alert.id, "acknowledge");
+      const next = await dispatcher.flushScope(space.id);
+      if (unsent) expect(next).toMatchObject({ status: "delivered", reason: "Original update" });
+      else expect(next).toBeNull();
+      expect(engine.store.pendingWakes()).toHaveLength(0);
+      expect(send).toHaveBeenCalledTimes(attempts + Number(unsent));
+      expect(engine.store.wakeAttempts()).toHaveLength(0);
+    },
+  );
+
+  it("releases a parked update only after an explicit retry and commits the decision with the receipt", async () => {
+    const { engine, space, gateway, answer } = await setup();
+    const dispatcher = engine.wakeDispatcher;
+    const send = vi
+      .spyOn(gateway, "sendMasterOrchestratorWake")
+      .mockRejectedValueOnce(new Error("lost reply"));
+    dispatcher.enqueueWake({ spaceId: space.id, reason: "Decision A" });
+    await dispatcher.flushScope(space.id);
+    const [receipt] = engine.store.pendingWakes();
+    dispatcher.stop();
+    dispatcher.restorePending();
+    const alert = engine.store.actions
+      .listActions({ spaceId: space.id, status: "open" })
+      .find((a) => a.dedupeKey.startsWith("wake_delivery:"))!;
+    expect(alert.options.map((o) => o.id)).toEqual(["acknowledge", "retry"]);
+    await expect(
+      engine.handleRpc(ADMIN_A, ECHO_RPC_METHODS.actionsResolve, {
+        actionId: alert.id,
+        resolution: { note: "Just a note" },
+      }),
+    ).rejects.toMatchObject({ code: "invalid_input" });
+    expect(await dispatcher.flushScope(space.id, true)).toBeNull();
+    const request = {
+      actionId: alert.id,
+      resolution: { optionId: "retry" },
+      mutationId: "explicit-wake-retry",
+    };
+    await engine.handleRpc(ADMIN_A, ECHO_RPC_METHODS.actionsResolve, request);
+    expect(engine.store.wakeAttempts()).toHaveLength(0);
+    expect(engine.store.pendingWakes()).toEqual([receipt]);
+    dispatcher.stop();
+    dispatcher.restorePending();
+    await engine.handleRpc(ADMIN_A, ECHO_RPC_METHODS.actionsResolve, request);
+    expect(await dispatcher.flushScope(space.id)).toMatchObject({
+      status: "delivered",
+      reason: "Decision A",
+    });
+    expect(engine.store.pendingWakes()).toHaveLength(0);
+    expect(send).toHaveBeenCalledTimes(2);
+    await expect(answer(alert.id, "retry")).rejects.toMatchObject({ code: "conflict" });
+  });
+
+  it("starts a fresh bounded retry series and offers a new decision if delivery still fails", async () => {
+    const { engine, space, gateway, answer } = await setup();
+    const dispatcher = engine.wakeDispatcher;
+    const send = vi
+      .spyOn(gateway, "sendMasterOrchestratorWake")
+      .mockRejectedValue(new WakeNotDeliveredError({ message: "provider unavailable" }));
+    dispatcher.enqueueWake({ spaceId: space.id, reason: "Keep this update" });
+    const notices = () =>
+      engine.store.actions
+        .listActions({ spaceId: space.id, status: "open" })
+        .filter((a) => a.dedupeKey.startsWith("wake_delivery:"));
+    for (let i = 0; i < 5; i++) await dispatcher.flushScope(space.id, true);
+    const [first] = notices();
+    await answer(first!.id, "acknowledge");
+    for (let i = 0; i < 4; i++) {
+      await dispatcher.flushScope(space.id, true);
+      expect(notices()).toHaveLength(0);
+    }
+    await dispatcher.flushScope(space.id, true);
+    expect(notices()).toHaveLength(1);
+    expect(notices()[0]?.id).not.toBe(first!.id);
+    expect(send).toHaveBeenCalledTimes(10);
+    expect(engine.store.pendingWakes()).toHaveLength(1);
   });
 
   it("defers completion while background work runs and reports untrusted results once", async () => {
@@ -2412,6 +2977,70 @@ describe("Orchestrator handoffs", () => {
     expect((await engine.wakeDispatcher.flushScope(space.id))?.status).toBe("skipped");
   });
 
+  it("rolls back a managed request wake if its event acknowledgement cannot commit", async () => {
+    const { engine, space, target, setShells } = await setup();
+    const { environmentId } = target;
+    const threadId = "worker_input" as ThreadId;
+    engine.store.upsertManagedThread("test", {
+      environmentId,
+      threadId,
+      spaceId: space.id,
+      managed: true,
+      launchedByEcho: true,
+      purpose: "work",
+      reviewRound: 0,
+      autoFollowUps: 0,
+    });
+    setShells([
+      {
+        ...target,
+        threadId,
+        title: "Rollout",
+        status: "waiting",
+        latestRunId: "active" as RunId,
+        branch: null,
+        pendingRequests: [
+          {
+            requestId: "choose",
+            source: "t3_request",
+            kind: "input",
+            title: "Which region?",
+            detail: "",
+          },
+        ],
+        updatedAt: nowIso(),
+      },
+    ]);
+    const db = engine.database.db;
+    db.exec(`CREATE TEMP TRIGGER fail_event_ack BEFORE UPDATE OF processed_at ON fleet_event
+      WHEN OLD.type='needs_input' BEGIN SELECT RAISE(ABORT,'acknowledgement unavailable'); END`);
+    vi.useFakeTimers();
+    try {
+      await engine.mirror.pollEnvironment(environmentId);
+      const unprocessed = () => engine.store.listUnprocessedFleetEvents(environmentId, threadId);
+      const [request] = unprocessed();
+      expect(request?.type).toBe("needs_input");
+      expect(engine.store.pendingWakes()).toHaveLength(0);
+      expect(engine.wakeDispatcher.hasEvent(request!.id)).toBe(false);
+      db.exec("DROP TRIGGER fail_event_ack");
+      vi.advanceTimersByTime(60_000);
+      await engine.mirror.pollEnvironment(environmentId);
+      expect(unprocessed()).toHaveLength(0);
+      expect(engine.store.pendingWakes()).toMatchObject([{ events: [{ id: request!.id }] }]);
+      expect(engine.wakeDispatcher.hasEvent(request!.id)).toBe(true);
+      const processedAt = () =>
+        db.prepare("SELECT processed_at FROM fleet_event WHERE id=?").get(request!.id)
+          ?.processed_at;
+      const committedAt = processedAt();
+      vi.advanceTimersByTime(1);
+      expect((await engine.wakeDispatcher.flushScope(space.id))?.status).toBe("delivered");
+      expect(engine.store.pendingWakes()).toHaveLength(0);
+      expect(processedAt()).toBe(committedAt);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("preserves native question IDs, accepts custom choices and enforces closed options", async () => {
     const { engine, space, target, binding, setShells, executedEffects } = await setup();
     const threadId = "worker_questions" as ThreadId;
@@ -2460,7 +3089,7 @@ describe("Orchestrator handoffs", () => {
       },
     ]);
     await engine.mirror.pollEnvironment(target.environmentId);
-    const action = engine.store.listActions({ spaceId: space.id, status: "open" })[0]!;
+    const action = engine.store.actions.listActions({ spaceId: space.id, status: "open" })[0]!;
     expect(action).toMatchObject({ options: [], effect: null, payloadDigest: null });
     expect(action.steps).toMatchObject([
       { kind: "choice", id: "split", choices: [{ label: "10%", hint: "Suggested traffic" }] },
@@ -2477,7 +3106,10 @@ describe("Orchestrator handoffs", () => {
       steps: [],
       options: [{ id: "skip", label: "Skip these questions" }],
     });
-    expect(engine.store.getAction(action.id)).toMatchObject({ steps: action.steps, options: [] });
+    expect(engine.store.actions.getAction(action.id)).toMatchObject({
+      steps: action.steps,
+      options: [],
+    });
     const resolve = (resolution: Record<string, unknown>) =>
       engine.handleRpc(ADMIN_A, ECHO_RPC_METHODS.actionsResolve, {
         actionId: action.id,
@@ -2494,7 +3126,7 @@ describe("Orchestrator handoffs", () => {
     expect(executedEffects).toHaveLength(0);
     await resolve({ answers });
     expect(executedEffects).toMatchObject([{ kind: "answer_request", requestId, answers }]);
-    expect(engine.store.getAction(action.id)?.resolution).toEqual({ answers });
+    expect(engine.store.actions.getAction(action.id)?.resolution).toEqual({ answers });
   });
 
   it.each(["secret", "native"] as const)(
@@ -2536,7 +3168,7 @@ describe("Orchestrator handoffs", () => {
       setShells([shell]);
       const events = await engine.mirror.pollEnvironment(target.environmentId);
       expect(JSON.stringify(events)).not.toContain("Never copy this");
-      const action = engine.store.listActions({ spaceId: space.id, status: "open" })[0]!;
+      const action = engine.store.actions.listActions({ spaceId: space.id, status: "open" })[0]!;
       expect(action.steps[0]?.kind).toBe(kind);
       expect(await engine.wakeDispatcher.flushScope(space.id)).toBeNull();
       await expect(
@@ -2558,7 +3190,7 @@ describe("Orchestrator handoffs", () => {
       expect(executedEffects).toHaveLength(0);
       setShells([{ ...shell, pendingRequests: [], status: "completed" }]);
       await engine.mirror.pollEnvironment(target.environmentId);
-      expect(engine.store.getAction(action.id)?.resolvedBy).toBe("external");
+      expect(engine.store.actions.getAction(action.id)?.resolvedBy).toBe("external");
       expect(
         engine.store.pendingWakes().some((w) => w.events.some((e) => e.threadId === threadId)),
       ).toBe(true);
@@ -2614,13 +3246,13 @@ describe("Orchestrator handoffs", () => {
     expect(retry?.reason).toContain("follow_through");
     engine.wakeDispatcher.markWakeSettled(space.id);
     engine.goalLoop.onOrchestratorIdle(retry!, false);
-    const action = engine.store.findActionByDedupeKey(`stalled_goal:${goal.id}`)!;
+    const action = engine.store.actions.findActionByDedupeKey(`stalled_goal:${goal.id}`)!;
     expect(action.status).toBe("open");
     await engine.handleRpc(ADMIN_A, ECHO_RPC_METHODS.actionsResolve, {
       actionId: action.id,
       resolution: { optionId: "pause" },
     });
-    expect(engine.store.getGoal(goal.id)?.status).toBe("paused");
+    expect(engine.store.goals.getGoal(goal.id)?.status).toBe("paused");
     expect(engine.store.pendingWakes()).toHaveLength(0);
   });
 });

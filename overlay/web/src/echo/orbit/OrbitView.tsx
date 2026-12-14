@@ -23,7 +23,7 @@ import { EchoOfflineBanner, useEcho } from "../EchoProvider";
 import { useBoardEditing } from "../boards/BoardEditTools";
 import { BoardView } from "../boards/BoardView";
 import { CreateSpaceDialog } from "../components/CreateSpaceDialog";
-import { ActionTitleMenu, GoalTitleMenu } from "../components/DecisionBreadcrumbs";
+import { ActionTitleMenu, GoalTitleMenu } from "../components/TitleMenus";
 import { OrchestratorSpaceSwitcher } from "../orchestrator/OrchestratorSpaceSwitcher";
 import { WorkspaceLoadingIndicator } from "../components/WorkspaceLoadingIndicator";
 import {
@@ -58,7 +58,7 @@ import { OrbitActionStage } from "./OrbitActionStage";
 import { OrbitCanvas } from "./OrbitCanvas";
 import { requestComposerEntry } from "../orchestrator/composerEntry";
 import { OrbitComposer } from "./OrbitComposer";
-import { OrbitSpaceView } from "./OrbitSpaceView";
+import { SpaceView } from "./SpaceView";
 import {
   OrbitBreadcrumbs,
   OrbitTopBar,
@@ -200,8 +200,8 @@ interface OrbitViewProps {
 }
 
 export function OrbitView(props: OrbitViewProps) {
-  const { state, activeMasterEnvironmentId } = useEcho();
-  const masterId = state.hydrated ? activeMasterEnvironmentId : null;
+  const { state, activeHostEnvironmentId } = useEcho();
+  const masterId = state.hydrated ? activeHostEnvironmentId : null;
   const surface = props.target.orbitLevel === "action" ? "action" : "workspace";
   return <OrbitContent key={JSON.stringify([masterId, surface])} {...props} />;
 }
@@ -211,8 +211,8 @@ function OrbitContent({ target, background = false }: OrbitViewProps) {
     state,
     isInitialLoading,
     error,
-    activeMasterEnvironmentId,
-    activeMasterLabel,
+    activeHostEnvironmentId,
+    activeHostLabel,
     retryConnection,
   } = useEcho();
   const navigate = useNavigate();
@@ -258,7 +258,7 @@ function OrbitContent({ target, background = false }: OrbitViewProps) {
   );
   const [visit] = useState(() => {
     const key = router.state.location.state.__TSR_key;
-    return key ? visits.get(JSON.stringify([activeMasterEnvironmentId, key])) : undefined;
+    return key ? visits.get(JSON.stringify([activeHostEnvironmentId, key])) : undefined;
   });
   const [spaceTabOverride, setSpaceTabOverride] = useState(visit?.spaceTabOverride ?? null);
   const [goalBoardFace, setGoalBoardFace] = useState(visit?.goalBoardFace ?? null);
@@ -312,8 +312,7 @@ function OrbitContent({ target, background = false }: OrbitViewProps) {
 
   const origin: ActionOrigin =
     level === "action"
-      ? (actionOrigin ??
-        actionOriginForLink(state, activeAction, "orbit", activeMasterEnvironmentId))
+      ? (actionOrigin ?? actionOriginForLink(state, activeAction, "orbit", activeHostEnvironmentId))
       : {
           presentation: "orbit",
           spaceId: target.spaceId ?? null,
@@ -325,7 +324,7 @@ function OrbitContent({ target, background = false }: OrbitViewProps) {
                 ? { kind: "goal", goalId: target.goalId }
                 : { kind: "workspace" },
           returnTo: null,
-          masterId: activeMasterEnvironmentId,
+          masterId: activeHostEnvironmentId,
         };
   const sourceQueue = selectActionQueue(state, origin, world.clusters);
   const actionQueue = {
@@ -345,10 +344,7 @@ function OrbitContent({ target, background = false }: OrbitViewProps) {
     (level === "action" && (!activeAction || (activeAction.spaceId !== null && !activeSpace)));
   const canBoard =
     !missingScope &&
-    (level === "root" ||
-      level === "cluster" ||
-      level === "space" ||
-      level === "goal");
+    (level === "root" || level === "cluster" || level === "space" || level === "goal");
   const face: OrbitFace = !canBoard
     ? "orbit"
     : level === "goal"
@@ -382,7 +378,7 @@ function OrbitContent({ target, background = false }: OrbitViewProps) {
     const location = router.state.location;
     const key = location.state.__TSR_key;
     if (background || !key || normalizePathname(location.pathname) !== target.pathname) return;
-    visits.set(JSON.stringify([activeMasterEnvironmentId, key]), {
+    visits.set(JSON.stringify([activeHostEnvironmentId, key]), {
       transient: { ...activeTransient, renamingClusterId: null },
       spaceTabOverride,
       goalBoardFace,
@@ -390,7 +386,7 @@ function OrbitContent({ target, background = false }: OrbitViewProps) {
     if (visits.size > 40) visits.delete(visits.keys().next().value ?? "");
   }, [
     router,
-    activeMasterEnvironmentId,
+    activeHostEnvironmentId,
     background,
     target.pathname,
     activeTransient,
@@ -855,7 +851,7 @@ function OrbitContent({ target, background = false }: OrbitViewProps) {
         const panels = useOrchestratorPanelStore.getState();
         const scope = conversationScope ?? "root";
         const panel = panels.panelsByScope[scope];
-        if (panels.masterEnvironmentId === activeMasterEnvironmentId && panel?.open) {
+        if (panels.hostEnvironmentId === activeHostEnvironmentId && panel?.open) {
           if (panel.maximized) panels.setScopeMaximized(scope, false);
           else panels.closeScopePanel(scope);
           return;
@@ -937,7 +933,7 @@ function OrbitContent({ target, background = false }: OrbitViewProps) {
     // Open actions own their answer and question shortcuts.
     if (key === "/" && showComposer) {
       event.preventDefault();
-      requestComposerEntry(activeMasterEnvironmentId, conversationScope);
+      requestComposerEntry(activeHostEnvironmentId, conversationScope);
       setConversationOpen(true);
       return;
     }
@@ -1210,9 +1206,9 @@ function OrbitContent({ target, background = false }: OrbitViewProps) {
             <Empty className="max-w-lg">
               <EmptyHeader>
                 <EmptyTitle>
-                  {activeMasterEnvironmentId === null
+                  {activeHostEnvironmentId === null
                     ? "No Echo Master connected"
-                    : `${activeMasterLabel} is unreachable`}
+                    : `${activeHostLabel} is unreachable`}
                 </EmptyTitle>
                 <EmptyDescription>
                   {error ??
@@ -1251,7 +1247,7 @@ function OrbitContent({ target, background = false }: OrbitViewProps) {
           <div className="ob-empty-root" data-orbit-empty-root="">
             <Empty className="max-w-lg">
               <EmptyHeader>
-                <EmptyTitle>Echo is ready on {world.masterEnvName}.</EmptyTitle>
+                <EmptyTitle>Echo is ready on {world.hostName}.</EmptyTitle>
                 <EmptyDescription>
                   Create a space to group repositories, define goals with verifiable checks, and let
                   the orchestrator keep everything moving in orbit.
@@ -1292,7 +1288,7 @@ function OrbitContent({ target, background = false }: OrbitViewProps) {
             keptRects={activeKeptRects}
           />
         ) : level === "space" || level === "goal" || level === "loose" ? (
-          <OrbitSpaceView
+          <SpaceView
             world={world}
             metrics={metrics}
             level={level}

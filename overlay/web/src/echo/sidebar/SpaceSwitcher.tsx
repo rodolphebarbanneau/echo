@@ -1,7 +1,7 @@
 import { useOrderedSpaces } from "./useSidebarOutline";
-import { selectBoardsForScope } from "@echo/client-runtime/state/boards";
-import { selectSpaceGoals } from "@echo/client-runtime/state/goals";
-import { selectActiveSpaces, selectSpaceProjects } from "@echo/client-runtime/state/spaces";
+import { selectBoardsForScope } from "@echo/client/state/boards";
+import { selectSpaceGoals } from "@echo/client/state/goals";
+import { selectActiveSpaces, selectSpaceProjects } from "@echo/client/state/spaces";
 import { ECHO_RPC_METHODS, type Space, type SpaceId } from "@echo/contracts";
 import { LegendList } from "@legendapp/list/react";
 import { useNavigate } from "@tanstack/react-router";
@@ -48,7 +48,15 @@ import {
 import { GoalSwitcher } from "./GoalSwitcher";
 import { ScopePickerPopup, useScopePicker } from "./ScopePickerPopup";
 import { SpaceCounts } from "./SidebarFields";
-import { ADD, NEW_GOAL, ORCHESTRATOR, ROOT, SETTINGS, SET_UP_BOARD, spacePickerItems } from "./spacePicker";
+import {
+  ADD,
+  NEW_GOAL,
+  ORCHESTRATOR,
+  ROOT,
+  SETTINGS,
+  SET_UP_BOARD,
+  spacePickerItems,
+} from "./spacePicker";
 
 const commandIcons = new Map([
   [ADD, LayersPlusIcon],
@@ -119,7 +127,11 @@ type SpacePickerProps = {
   readonly children: ReactNode;
 } & (
   | { readonly mode: "sidebar"; readonly keybindings: ResolvedKeybindingsConfig }
-  | { readonly mode: "orchestrator"; readonly pending: ReadonlyMap<SpaceId | null, number>; readonly onSwitch: (id: SpaceId | null) => void }
+  | {
+      readonly mode: "orchestrator";
+      readonly pending: ReadonlyMap<SpaceId | null, number>;
+      readonly onSwitch: (id: SpaceId | null) => void;
+    }
 );
 
 /** Both entry points use the native Project picker. Only the sidebar has management commands. */

@@ -1,4 +1,4 @@
-/** Upgrade saved Alpha 5 links once, before the router reads browser or Electron history. */
+/** Upgrade bookmarks that used /projects for Spaces, before the router reads browser or Electron history. */
 export function upgradeLocation(href: string, hashHistory: boolean): string {
   const page = new URL(href);
   if (hashHistory && !page.hash.startsWith("#/")) return href;

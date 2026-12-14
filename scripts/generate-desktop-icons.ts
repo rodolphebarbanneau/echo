@@ -1,5 +1,5 @@
 /**
- * Generates high-resolution Echo desktop app icons from `mockup/brand/echo-app-icon.svg`:
+ * Generates high-resolution Echo desktop app icons from `assets/brand/echo-app-icon.svg`:
  *  - overlay/branding/desktop-macos-1024.png     (1024x1024 macOS HIG optical-inset icon)
  *  - overlay/branding/desktop-universal-1024.png (1024x1024 Linux/universal icon)
  *  - overlay/branding/desktop-windows.ico        (multi-size 16/24/32/48/64/128/256 Windows ICO)
@@ -15,14 +15,16 @@ import * as Path from "node:path";
 import * as Process from "node:process";
 
 const REPO_ROOT = Path.resolve(import.meta.dirname, "..");
-const SOURCE_SVG_PATH = Path.join(REPO_ROOT, "mockup", "brand", "echo-app-icon.svg");
+const SOURCE_SVG_PATH = Path.join(REPO_ROOT, "assets", "brand", "echo-app-icon.svg");
 const BRANDING_DIR = Path.join(REPO_ROOT, "overlay", "branding");
 
 const ICO_SIZES = [16, 24, 32, 48, 64, 128, 256] as const;
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
-function packPngsIntoIco(frames: ReadonlyArray<{ readonly size: number; readonly png: Buffer }>): Buffer {
+function packPngsIntoIco(
+  frames: ReadonlyArray<{ readonly size: number; readonly png: Buffer }>,
+): Buffer {
   const headerSize = 6;
   const dirEntrySize = 16;
   const dirBytes = headerSize + dirEntrySize * frames.length;
@@ -92,7 +94,10 @@ async function main(): Promise<void> {
       try {
         const res = await fetch(`http://127.0.0.1:${debugPort}/json/list`);
         if (res.ok) {
-          const targets = (await res.json()) as Array<{ type?: string; webSocketDebuggerUrl?: string }>;
+          const targets = (await res.json()) as Array<{
+            type?: string;
+            webSocketDebuggerUrl?: string;
+          }>;
           const page = targets.find((t) => t.type === "page" && t.webSocketDebuggerUrl);
           if (page?.webSocketDebuggerUrl) {
             wsUrl = page.webSocketDebuggerUrl;

@@ -1,5 +1,5 @@
-import { selectThreadSpaceId } from "@echo/client-runtime/state/spaces";
-import type { EchoClientState } from "@echo/client-runtime/sync";
+import { selectThreadSpaceId } from "@echo/client/state/spaces";
+import type { EchoClientState } from "@echo/client/sync";
 import type { EnvironmentId, ProjectId, ScopedThreadRef, Space, SpaceId } from "@echo/contracts";
 import {
   filterThreadsForSpace,

@@ -1,5 +1,5 @@
 import type { DatabaseSync } from "node:sqlite";
-import { canonicalJson, sha256Hex } from "./OrchestrationStore.ts";
+import { canonicalJson, sha256Hex } from "../recordIdentity.ts";
 
 // Only rewrite structured keys. A native projectId, user-authored text, and command
 // approval digests are independent of the change in orchestration terminology.

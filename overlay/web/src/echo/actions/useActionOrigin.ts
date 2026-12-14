@@ -27,20 +27,20 @@ declare module "@tanstack/react-router" {
 }
 
 export function useActionOrigin(): ActionOrigin | null {
-  const { activeMasterEnvironmentId } = useEcho();
+  const { activeHostEnvironmentId } = useEcho();
   const entry = readActionEntry(useLocation());
-  return entry && entry.origin.masterId === activeMasterEnvironmentId ? entry.origin : null;
+  return entry && entry.origin.masterId === activeHostEnvironmentId ? entry.origin : null;
 }
 
 function useSourceClusters(origin: ActionOrigin) {
   const grouped = origin.collection.kind === "cluster";
-  return useOrbitLayoutStore((layout) => grouped ? layout.clusters : undefined);
+  return useOrbitLayoutStore((layout) => (grouped ? layout.clusters : undefined));
 }
 
 /** A sidebar card starts a workspace queue. During triage it mirrors the
  * collection that was opened, even when it came from a worker or a Goal. */
 export function useOpenActionQueue(spaceId: SpaceId | null) {
-  const { state, activeMasterEnvironmentId } = useEcho();
+  const { state, activeHostEnvironmentId } = useEcho();
   const entry = useActionOrigin();
   const origin: ActionOrigin =
     entry && entry.collection.kind !== "history"
@@ -49,7 +49,7 @@ export function useOpenActionQueue(spaceId: SpaceId | null) {
           presentation: "standard",
           spaceId,
           collection: { kind: "workspace" },
-          masterId: activeMasterEnvironmentId,
+          masterId: activeHostEnvironmentId,
           returnTo: null,
         };
   const queue = selectActionQueue(state, origin, useSourceClusters(origin));
@@ -82,7 +82,7 @@ export const BoardActionContext = createContext<{
 
 export function useOpenAction() {
   const board = useContext(BoardActionContext);
-  const { state, activeMasterEnvironmentId } = useEcho();
+  const { state, activeHostEnvironmentId } = useEcho();
   const router = useRouter();
   const go = useNavigateAction();
   return (
@@ -99,7 +99,7 @@ export function useOpenAction() {
     const previous = readActionEntry(source)?.origin;
     const action = state.actions.get(id);
     const target =
-      previous && previous.masterId === activeMasterEnvironmentId
+      previous && previous.masterId === activeHostEnvironmentId
         ? previous.returnTo
         : sourceEntry(source);
     const panel =
@@ -108,7 +108,7 @@ export function useOpenAction() {
         : null;
     go(id, {
       spaceId: board ? board.origin.spaceId : options.spaceId,
-      masterId: activeMasterEnvironmentId,
+      masterId: activeHostEnvironmentId,
       collection:
         action && action.status !== "open"
           ? { kind: "history" }
@@ -168,17 +168,17 @@ export function useActionQueue(
   presentation: ActionOrigin["presentation"],
   clusters?: Parameters<typeof selectActionQueue>[2],
 ) {
-  const { state, activeMasterEnvironmentId } = useEcho();
+  const { state, activeHostEnvironmentId } = useEcho();
   const router = useRouter();
   const location = useLocation();
   const stored = useActionOrigin();
   const [direct] = useState(() =>
-    actionOriginForLink(state, action, presentation, activeMasterEnvironmentId),
+    actionOriginForLink(state, action, presentation, activeHostEnvironmentId),
   );
   const origin = stored ?? direct;
   const saved = useSourceClusters(origin);
   const source = selectActionQueue(state, origin, clusters ?? saved);
-  const queue = {...source, actions: useOrderedActions(source.actions, origin.spaceId)};
+  const queue = { ...source, actions: useOrderedActions(source.actions, origin.spaceId) };
   const goTo = useNavigateAction();
   const leave = useLeaveAction();
   const key = location.state.__TSR_key;

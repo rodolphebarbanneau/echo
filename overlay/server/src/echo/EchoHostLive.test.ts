@@ -8,6 +8,7 @@ import { describe, expect, it } from "vite-plus/test";
 import {
   EnvironmentId as T3EnvironmentId,
   ProjectId as T3ProjectId,
+  PullRequestOperationError,
   ThreadId as T3ThreadId,
   type CommandId,
   type ProviderInstanceId,
@@ -15,7 +16,7 @@ import {
 } from "@t3tools/contracts";
 import type { WidgetSlug } from "@echo/contracts";
 import { WORKER_REPORT_JSON_SCHEMA, WORKER_REPORT_SCHEMA_TAG } from "@echo/contracts";
-import { OrchestrationEngine } from "@echo/server";
+import { isWakeNotDelivered, OrchestrationEngine, WakeNotDeliveredError } from "@echo/server";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -120,7 +121,9 @@ describe("EchoHostLive security & bridge helpers", () => {
     expect(() => resolveModelSelectionFromProviders(providers, "codex", "unknown")).toThrow(
       /unavailable/,
     );
-    expect(() => resolveModelSelectionFromProviders([])).toThrow(/Settings/);
+    expect(() => resolveModelSelectionFromProviders([])).toThrow(
+      expect.objectContaining({ code: "unavailable", reason: expect.stringMatching(/Settings/) }),
+    );
     const alternate = { ...providers[1]!, instanceId: "other-codex-account" as ProviderInstanceId };
     expect(() => resolveModelSelectionFromProviders([alternate], "codex", "gpt-5.4")).toThrow(
       /Settings/,
@@ -323,7 +326,7 @@ describe("EchoHostLive security & bridge helpers", () => {
 
     expect(resolveMasterLoopbackUrl(v4Loopback, 3773)).toBe("http://127.0.0.1:51234");
     expect(resolveMasterLoopbackUrl(v4Any, 3773)).toBe("http://127.0.0.1:54321");
-    // Non-loopback bind addresses stay pinned to loopback (Invariant I10) while keeping the live port
+    // Non-loopback bind addresses stay pinned to loopback while keeping the live port
     expect(resolveMasterLoopbackUrl(v4Lan, 3773)).toBe("http://127.0.0.1:3773");
     expect(resolveMasterLoopbackUrl(v6Loopback, 3773)).toBe("http://[::1]:55555");
     expect(resolveMasterLoopbackUrl(v6Any, 3773)).toBe("http://127.0.0.1:56666");
@@ -353,7 +356,7 @@ describe("EchoHostLive security & bridge helpers", () => {
     >();
     const renamedThreads: T3ThreadId[] = [];
 
-    // Pre-seed a normal user repository project (must NEVER receive Echo MCP tools — I7)
+    // Pre-seed a normal user repository project (must NEVER receive Echo MCP tools)
     const userRepoProjectId = T3ProjectId.make("proj_user_repo");
     projectsById.set(userRepoProjectId, {
       id: userRepoProjectId,
@@ -714,6 +717,7 @@ describe("EchoHostLive security & bridge helpers", () => {
     const missingThread = T3ThreadId.make("missing-thread");
     const archivedThread = T3ThreadId.make("archived-thread");
     const unavailableThread = T3ThreadId.make("unavailable-thread");
+    const workerProject = T3ProjectId.make("project_worker");
 
     const mockProjectService = Layer.succeed(ProjectService.ProjectService, {
       getByWorkspaceRoot: () =>
@@ -724,13 +728,16 @@ describe("EchoHostLive security & bridge helpers", () => {
           deletedAt: null,
         }),
       getById: (id: T3ProjectId, options?: { includeDeleted?: boolean }) =>
-        Effect.succeedSome({
-          id,
-          title: "Echo Orchestrator",
-          workspaceRoot: Path.join(tmpRoot, "orch"),
-          deletedAt:
-            id === deletedProject && options?.includeDeleted ? "2026-03-16T08:00:00Z" : null,
-        }),
+        id === deletedProject && !options?.includeDeleted
+          ? Effect.succeedNone
+          : Effect.succeedSome({
+              id,
+              title: "Echo Orchestrator",
+              workspaceRoot: id === workerProject ? baseDir : Path.join(tmpRoot, "orch"),
+              repositoryIdentity: id === workerProject ? { displayName: "team/project" } : null,
+              deletedAt:
+                id === deletedProject && options?.includeDeleted ? "2026-03-16T08:00:00Z" : null,
+            }),
       bootstrap: (input: { projectId: T3ProjectId; title: string; workspaceRoot: string }) =>
         Effect.succeed({
           project: {
@@ -748,7 +755,6 @@ describe("EchoHostLive security & bridge helpers", () => {
     const planThread = T3ThreadId.make("legacy_plan");
     const worktreeThread = T3ThreadId.make("legacy_worktree");
     const workerThread = T3ThreadId.make("worker");
-    const workerProject = T3ProjectId.make("project_worker");
     const launches: ThreadLaunchService.ThreadLaunchInput[] = [];
     let activeWorker = false;
     const threadRecord = (id: T3ThreadId) => ({
@@ -790,6 +796,7 @@ describe("EchoHostLive security & bridge helpers", () => {
     const mockOrchestrator = Layer.succeed(Orchestrator.OrchestratorV2, {
       dispatch: (command: Record<string, unknown>) =>
         Effect.sync(() => {
+          if (command.text === "Lost acknowledgement") throw new Error("transport interrupted");
           dispatchedCommands.push(command);
           return {
             storedEvents: [
@@ -863,7 +870,16 @@ describe("EchoHostLive security & bridge helpers", () => {
       } as unknown as ThreadLaunchService.ThreadLaunchService["Service"]),
       mockProjectService,
       mockProviderRegistry,
-      Layer.succeed(PullRequestService.PullRequestService, unusedService()),
+      Layer.succeed(PullRequestService.PullRequestService, {
+        detail: ({ number }: { number: number }) =>
+          Effect.fail(
+            new PullRequestOperationError({
+              operation: "detail",
+              detail: "Read failed",
+              ...(number === 404 ? { reason: "not-found" as const } : {}),
+            }),
+          ),
+      } as unknown as PullRequestService.PullRequestService["Service"]),
       Layer.succeed(CheckpointDiffQuery.CheckpointDiffQuery, unusedService()),
       Layer.succeed(GitWorkflowService.GitWorkflowService, unusedService()),
     ).pipe(Layer.provideMerge(NodeCrypto.layer), Layer.provideMerge(NodeServices.layer));
@@ -886,6 +902,42 @@ describe("EchoHostLive security & bridge helpers", () => {
 
         yield* Effect.promise(async () => {
           const workspacePath = Path.join(tmpRoot, "orch");
+          Fs.writeFileSync(Path.join(baseDir, "present.txt"), "");
+          expect(await host.checkMasterFileExists!(workerProject, "present.txt")).toBe(true);
+          expect(await host.checkMasterFileExists!(workerProject, "absent.txt")).toBe(false);
+          await expect(host.checkMasterFileExists!(workerProject, "../outside")).rejects.toThrow(
+            /inside/,
+          );
+          await expect(host.checkMasterFileExists!(deletedProject, "absent.txt")).rejects.toThrow(
+            /workspace/,
+          );
+          expect(await host.readMasterPullRequest!(workerProject, 404)).toBeNull();
+          await expect(host.readMasterPullRequest!(workerProject, 503)).rejects.toMatchObject({
+            _tag: "PullRequestOperationError",
+          });
+          await expect(host.readMasterPullRequest!(deletedProject, 404)).rejects.toThrow(
+            /repository/,
+          );
+          const send = (threadId: T3ThreadId, prompt: string) =>
+            host.sendMasterOrchestratorMessage!({
+              workspacePath,
+              title: "Echo Orchestrator",
+              provider: "claudeAgent",
+              model: "claude-sonnet-4-6",
+              threadId,
+              prompt,
+            });
+          const beforeSend = await send(unavailableThread, "Not sent").catch(
+            (error: unknown) => error,
+          );
+          expect(beforeSend).toBeInstanceOf(WakeNotDeliveredError);
+          expect(isWakeNotDelivered(beforeSend)).toBe(true);
+          const uncertain = await send(thrId, "Lost acknowledgement").catch(
+            (error: unknown) => error,
+          );
+          expect(uncertain).toBeInstanceOf(Error);
+          expect(isWakeNotDelivered(uncertain)).toBe(false);
+          expect(dispatchedCommands).toEqual([]);
           const ensure = (existingThreadId: T3ThreadId) =>
             host.ensureMasterOrchestratorThread!({
               workspacePath,

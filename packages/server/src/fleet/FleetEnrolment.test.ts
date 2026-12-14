@@ -58,7 +58,7 @@ describe("FleetEnrolment device isolation & scope narrowing", () => {
       pending.resolve();
       await expect(inFlight).rejects.toThrow(/Cannot persist/);
       expect(retired).toEqual(["unused-session"]);
-      expect(store.getEnvironment(id)).toBeNull();
+      expect(store.fleet.getEnvironment(id)).toBeNull();
     } finally {
       db.close();
     }
@@ -139,7 +139,7 @@ describe("FleetEnrolment device isolation & scope narrowing", () => {
           sessionId: "worker_device_sess_77",
         };
       },
-      revokeWorkerSession: async (envId: EnvironmentId, sessionId: string) => {
+      revokeMachineSession: async (envId: EnvironmentId, sessionId: string) => {
         revokedWorkerSessions.push({ envId, sessionId });
         return true;
       },
@@ -167,7 +167,7 @@ describe("FleetEnrolment device isolation & scope narrowing", () => {
     });
     await expect(self.addWorker("user:admin", "self")).rejects.toThrow(/own worker/);
     expect(secrets.size).toBe(0);
-    expect(store.getEnvironment(masterEnv.environmentId)?.role).toBe("master");
+    expect(store.fleet.getEnvironment(masterEnv.environmentId)?.role).toBe("master");
 
     await enrolment.addWorker("user:admin_sess_1", "http://10.0.0.9:3773/pair?token=bootstrap");
     await expect(
@@ -315,7 +315,7 @@ describe("FleetEnrolment device isolation & scope narrowing", () => {
           sessionId: `ws_${input.environmentId}_${workerCallCount}`,
         };
       },
-      revokeWorkerSession: async (
+      revokeMachineSession: async (
         envId: EnvironmentId,
         sessionId: string,
         options?: { matchLabels?: ReadonlyArray<string> },
@@ -348,22 +348,22 @@ describe("FleetEnrolment device isolation & scope narrowing", () => {
     });
     expect(partial.failedWorkerIds).toEqual(["env_w2"]);
     expect(partial.credentials.map((item) => item.environmentId)).toEqual(["env_master", "env_w1"]);
-    expect(store.listDevices()).toHaveLength(2);
+    expect(store.fleet.listDevices()).toHaveLength(2);
     expect(revokedMasterCalls).toHaveLength(0);
     expect(revokedWorkerCalls).toHaveLength(0);
     const disconnected = new FleetEnrolment(store, host, {
       ...gateway,
-      revokeWorkerSession: async () => false,
+      revokeMachineSession: async () => false,
     });
     const first = await disconnected.revokeDevice("user:admin", partial.device.id);
     expect(first.device.revokedAt).not.toBeNull();
     expect(first.failedWorkerIds).toEqual(["env_w1"]);
-    expect(store.listDeviceGrants(partial.device.id)[0]?.revokedAt).toBeNull();
+    expect(store.fleet.listDeviceGrants(partial.device.id)[0]?.revokedAt).toBeNull();
     await enrolment.retryPendingRevocations();
-    expect(store.listDeviceGrants(partial.device.id)[0]?.revokedAt).not.toBeNull();
+    expect(store.fleet.listDeviceGrants(partial.device.id)[0]?.revokedAt).not.toBeNull();
     expect(revokedMasterCalls).toHaveLength(1);
 
-    // 2. Successful enrolment + revokeDevice forwards matchLabels (unique device tag + legacy) and excludeSessionId
+    // 2. Successful enrolment + revokeDevice forwards matchLabels (unique device tag and display label) and excludeSessionId
     revokedMasterCalls.length = 0;
     revokedWorkerCalls.length = 0;
     failSecondWorker = false;
@@ -405,18 +405,20 @@ describe("FleetEnrolment device isolation & scope narrowing", () => {
         AuthAccessWriteScope,
       ],
     });
-    expect(store.listDeviceGrantsForEnvironment("env_w1" as EnvironmentId)).toHaveLength(3);
+    expect(store.fleet.listDeviceGrantsForEnvironment("env_w1" as EnvironmentId)).toHaveLength(3);
 
     revokedWorkerCalls.length = 0;
     expect(await disconnected.removeWorker("user:admin", "env_w1" as EnvironmentId)).toBe(false);
-    expect(store.getEnvironment("env_w1" as EnvironmentId)?.status).toBe("revocation_pending");
+    expect(store.fleet.getEnvironment("env_w1" as EnvironmentId)?.status).toBe(
+      "revocation_pending",
+    );
     expect(revokedCurrentWorkerEnvs).toEqual([]);
     const workerId = "env_w1" as EnvironmentId;
-    const secretRef = store.getEnvironment(workerId)!.sessionSecretRef;
+    const secretRef = store.fleet.getEnvironment(workerId)!.sessionSecretRef;
     const credential = secrets.get(secretRef)!;
     secrets.delete(secretRef);
     await enrolment.retryPendingRevocations();
-    expect(store.getEnvironment(workerId)?.status).toBe("revocation_pending");
+    expect(store.fleet.getEnvironment(workerId)?.status).toBe("revocation_pending");
     expect(revokedCurrentWorkerEnvs).toEqual([]);
     secrets.set(secretRef, credential);
     const interrupted = new FleetEnrolment(
@@ -431,17 +433,17 @@ describe("FleetEnrolment device isolation & scope narrowing", () => {
       gateway,
     );
     await interrupted.retryPendingRevocations();
-    expect(store.getEnvironment(workerId)?.status).toBe("revocation_pending");
+    expect(store.fleet.getEnvironment(workerId)?.status).toBe("revocation_pending");
     expect(secrets.has(secretRef)).toBe(false);
     await enrolment.retryPendingRevocations();
     expect(revokedCurrentWorkerEnvs).toEqual(["env_w1"]);
     // Active grant for activeDev on env_w1 was revoked before removal
     expect(revokedWorkerCalls.some((c) => c.envId === "env_w1")).toBe(true);
-    expect(store.listDeviceGrantsForEnvironment("env_w1" as EnvironmentId)).toHaveLength(0);
+    expect(store.fleet.listDeviceGrantsForEnvironment("env_w1" as EnvironmentId)).toHaveLength(0);
     expect(
       store.getSnapshot().members.filter((m) => m.project.environmentId === "env_w1"),
     ).toHaveLength(0);
-    expect(store.getEnvironment("env_w1" as EnvironmentId)?.status).toBe("removed");
+    expect(store.fleet.getEnvironment("env_w1" as EnvironmentId)?.status).toBe("removed");
     expect(activeDev.device.id).toBeTruthy();
 
     // A queued retry for an old connection must never remove a fresh one.
@@ -453,7 +455,7 @@ describe("FleetEnrolment device isolation & scope narrowing", () => {
     await expect(enrolment.removeWorker("user:admin", workerId, secretRef)).rejects.toThrow(
       /authorized again/,
     );
-    expect(store.getEnvironment(workerId)?.status).toBe("connected");
+    expect(store.fleet.getEnvironment(workerId)?.status).toBe("connected");
     expect(secrets.has(replacement.sessionSecretRef)).toBe(true);
     expect(revokedCurrentWorkerEnvs).toEqual(["env_w1"]);
 

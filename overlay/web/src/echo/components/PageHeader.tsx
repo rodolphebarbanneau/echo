@@ -5,17 +5,10 @@ import type { ReactNode } from "react";
 import { EchoOfflineBanner } from "../EchoProvider";
 import { useShownWorkspacePathname } from "../routes/EchoRouteView";
 import { orbitDestination } from "../routes/echoRoutes";
-import {
-  Button,
-  Kbd,
-  SharedTooltipTrigger,
-  WorkspacePageHeader,
-  cn,
-  isElectron,
-} from "../t3";
+import { Button, Kbd, SharedTooltipTrigger, WorkspacePageHeader, cn, isElectron } from "../t3";
 
 import { EchoCornerMenu } from "./EchoCornerMenu";
-import { SpaceSettingsButton } from "./WorkspacePath";
+import { SpaceSettingsButton } from "./ScopePath";
 
 /**
  * Unified borderless top chrome for all Echo pages.

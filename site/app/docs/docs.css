@@ -1,0 +1,21 @@
+@import 'tailwindcss';
+@import 'fumadocs-ui/css/neutral.css';
+@import 'fumadocs-ui/css/preset.css';
+@source '../../node_modules/fumadocs-ui/dist';
+@source '../../../docs';
+
+.dark {
+  --color-fd-background: #090909;
+  --color-fd-card: #101010;
+  --color-fd-primary: #82aaff;
+}
+#nd-docs-layout { font-family: Inter, system-ui, sans-serif; }
+#nd-page h1, #nd-page h2 { letter-spacing: -.035em; text-wrap: balance; }
+.guide-shot { margin: 2rem auto 0.6rem; border-radius: .75rem; border: 1px solid var(--color-fd-border); width:auto; max-height: 38rem; }
+p:has(.guide-shot) + p:has(>em:only-child) { text-align:center; font-size: .875rem; color: var(--color-fd-muted-foreground); }
+.echo-model { margin-block: 2rem; }
+.echo-model ol { display:grid; gap:1rem; padding:0; list-style:none; grid-template-columns:repeat(auto-fit,minmax(min(100%, 14rem),1fr)); }
+.echo-model li { margin:0; padding:1rem; border:1px solid var(--color-fd-border); border-radius:12px; background:var(--color-fd-card); }
+.echo-model li strong::before { content:""; display:inline-block; width:.6em; height:.6em; border-radius:50%; margin-right:.6em; box-shadow:0 0 0 2px var(--color-fd-primary); }
+.echo-model span, .echo-model small { display:block; margin-block-start:.5rem; }
+.echo-model small, .echo-model figcaption { color:var(--color-fd-muted-foreground); font-size:.875rem; }

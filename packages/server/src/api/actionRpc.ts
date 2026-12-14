@@ -1,0 +1,914 @@
+import { applyProposal, assistanceProposalExpired } from "../engine/ActionProposals.ts";
+import { nowIso } from "../time.ts";
+import { readPullRequestEvidence } from "../evidence/EvidenceResolver.ts";
+import { AuthSettingsWriteScope } from "@t3tools/contracts";
+import * as Schema from "effect/Schema";
+import {
+  ActionResolution,
+  isManualSetupAction,
+  ECHO_RPC_METHODS,
+  EchoRpcError,
+  acceptsStepAnswer,
+  type Action,
+  type ActionId,
+  type SpaceId,
+  type EffectPayload,
+  type GoalId,
+  type IsoDateTime,
+} from "@echo/contracts";
+import type { DecisionDelivery } from "../engine/DecisionDelivery.ts";
+import { prepareWorkerEffect } from "../engine/workerDispatch.ts";
+import type { EffectExecutor } from "../engine/EffectExecutor.ts";
+import type { WakeDispatcher } from "../engine/WakeDispatcher.ts";
+import type { FleetMirror } from "../fleet/FleetMirror.ts";
+import type { T3Gateway } from "../fleet/T3Gateway.ts";
+import type { EchoHost } from "../host/EchoHost.ts";
+import type { OrchestrationDatabase } from "../persistence/OrchestrationDatabase.ts";
+import type { OrchestrationStore } from "../persistence/OrchestrationStore.ts";
+import { canonicalJson, sha256Hex, newId } from "../recordIdentity.ts";
+import {
+  requireGoal,
+  requireCheck,
+  requireRpcString,
+  type RpcHandlers,
+  type RpcRequest,
+  type EnsureOrchestratorThread,
+} from "./rpc.ts";
+
+const isActionResolution = Schema.is(ActionResolution);
+
+function proposedGoalIdForAction(action: Action): GoalId | null {
+  // Worker request IDs are opaque and can have the same prefix as internal actions.
+  if (
+    action.source !== "orchestrator" ||
+    action.sourceRef !== action.dedupeKey ||
+    !action.dedupeKey.startsWith("goal_proposal:")
+  )
+    return null;
+  return action.dedupeKey.slice("goal_proposal:".length) as GoalId;
+}
+
+function formatResolutionForForwarding(
+  action: Action,
+  resolution: ActionResolution,
+): string | null {
+  const parts: Array<string> = [];
+  if (resolution.optionId) {
+    const opt = action.options.find((o) => o.id === resolution.optionId);
+    parts.push(`Selected option: ${opt?.label ?? resolution.optionId}`);
+  }
+  if (resolution.note && resolution.note.trim().length > 0) {
+    parts.push(`User response: ${resolution.note.trim()}`);
+  }
+  if (resolution.answers && Object.keys(resolution.answers).length > 0) {
+    const formattedAnswers = Object.entries(resolution.answers)
+      .map(([k, v]) => `- ${k}: ${typeof v === "string" ? v : JSON.stringify(v)}`)
+      .join("\n");
+    parts.push(`Answers:\n${formattedAnswers}`);
+  }
+  if (resolution.sideChatNote && resolution.sideChatNote.trim().length > 0) {
+    parts.push(`Side-chat note: ${resolution.sideChatNote.trim()}`);
+  }
+  if (parts.length === 0) return null;
+  return `Response to Action "${action.ask}":\n${parts.join("\n")}`;
+}
+
+interface ActionServices {
+  readonly store: OrchestrationStore;
+  readonly host: EchoHost;
+  readonly ensureOrchestratorThread: EnsureOrchestratorThread;
+  readonly mirror: FleetMirror;
+  readonly wakeDispatcher: WakeDispatcher;
+  readonly gateway: T3Gateway;
+  readonly database: OrchestrationDatabase;
+  readonly deliveries: DecisionDelivery;
+  readonly metrics: { wakesEnqueued: number };
+  readonly executor: EffectExecutor;
+}
+
+export function createActionHandlers({
+  store,
+  host,
+  ensureOrchestratorThread,
+  mirror,
+  wakeDispatcher,
+  gateway,
+  database,
+  deliveries,
+  metrics,
+  executor,
+}: ActionServices) {
+  function requireAction(actionId: ActionId): Action {
+    const action = store.actions.getAction(actionId);
+    if (!action) {
+      throw new EchoRpcError({ code: "not_found", reason: `Action not found: ${actionId}` });
+    }
+    return action;
+  }
+
+  async function clarifyAction({ commit, actor, method, payload }: RpcRequest) {
+    const action = requireAction(requireRpcString(payload, "actionId") as ActionId);
+    if (isManualSetupAction(action) || action.steps.some((step) => step.kind === "secret")) {
+      throw new EchoRpcError({
+        code: "invalid_input",
+        reason: "Handle private setup directly on the worker.",
+      });
+    }
+    if (!host.clarify) {
+      throw new EchoRpcError({
+        code: "conflict",
+        reason: "This Master cannot open a read-only clarification.",
+      });
+    }
+    const question =
+      method === ECHO_RPC_METHODS.actionsAskFirst
+        ? requireRpcString(payload, "question")
+        : undefined;
+    const parent = await ensureOrchestratorThread(actor, action.spaceId);
+    const context = [
+      action.ask,
+      action.summary,
+      action.recommendation?.rationale,
+      ...action.options.map((option) => [option.label, option.hint].filter(Boolean).join(" · ")),
+      `Action ID for echo_read_action: ${action.id}`,
+    ]
+      .filter(Boolean)
+      .join("\n");
+    const { threadId: replyThreadId, answer } = await host.clarify({
+      parentThreadId: parent.threadId,
+      actionId: action.id,
+      context,
+      ...(question === undefined ? {} : { question }),
+    });
+    if (question === undefined) {
+      if (payload.sideChatThreadId !== undefined && payload.sideChatThreadId !== replyThreadId) {
+        throw new EchoRpcError({
+          code: "invalid_input",
+          reason: "This conversation does not belong to this Action.",
+        });
+      }
+      return commit(() => {
+        const updated = store.actions.updateAction(
+          actor,
+          { ...requireAction(action.id), sideChatThreadId: replyThreadId },
+          "action.side_chat_linked",
+        );
+        return {
+          ...updated,
+          parentThreadId: parent.threadId,
+          sideChatEnvironmentId: parent.environmentId,
+        };
+      });
+    }
+    const exchange = {
+      id: newId("ask"),
+      question,
+      answer,
+      createdAt: nowIso(),
+    };
+    // The user can resolve, dismiss or ask another question while the worker replies.
+    const latest = requireAction(action.id);
+    const sideChatThreadId =
+      latest.sideChatThreadId !== action.sideChatThreadId
+        ? (latest.sideChatThreadId ?? null)
+        : (replyThreadId ?? latest.sideChatThreadId ?? null);
+    const updatedAction: Action = {
+      ...latest,
+      sideChatThreadId,
+      askHistory: [...(latest.askHistory ?? []), exchange],
+    };
+    return commit(() => {
+      store.actions.updateAction(actor, updatedAction, "action.asked");
+      return { exchangeId: exchange.id, answer, sideChatThreadId };
+    });
+  }
+
+  return {
+    async [ECHO_RPC_METHODS.actionsResolve]({ actor, method, payload, user }) {
+      const actionId = requireRpcString(payload, "actionId") as ActionId;
+      const resolution = payload.resolution;
+      if (!isActionResolution(resolution) || resolution.savedRule !== undefined) {
+        throw new EchoRpcError({
+          code: "invalid_input",
+          reason: 'Missing or invalid required field "resolution".',
+        });
+      }
+      const saveRuleText =
+        typeof payload.saveRuleText === "string" ? payload.saveRuleText.trim() : "";
+      if (saveRuleText && !user.scopes.includes(AuthSettingsWriteScope)) {
+        throw new EchoRpcError({
+          code: "insufficient_scope",
+          requiredScope: AuthSettingsWriteScope,
+          reason: "Saving a learned rule requires settings:write.",
+        });
+      }
+
+      const action = requireAction(actionId);
+      if (action.source === "orchestrator" && action.effect && !action.spaceId) {
+        throw new EchoRpcError({
+          code: "conflict",
+          reason: "The space for this approval was removed.",
+        });
+      }
+      if (action.status !== "open" && action.status !== "snoozed") {
+        throw new EchoRpcError({
+          code: "conflict",
+          reason: `Action "${actionId}" is already ${action.status} and cannot be resolved again.`,
+        });
+      }
+
+      const selectedOption = resolution.optionId
+        ? action.options.find((o) => o.id === resolution.optionId)
+        : undefined;
+      if (resolution.optionId !== undefined && !selectedOption) {
+        throw new EchoRpcError({ code: "invalid_input", reason: "Unknown action option." });
+      }
+      if (
+        isManualSetupAction(action) &&
+        (!selectedOption ||
+          saveRuleText ||
+          Object.keys(resolution).some((field) => field !== "optionId"))
+      ) {
+        throw new EchoRpcError({
+          code: "invalid_input",
+          reason:
+            "Complete private setup on the worker. Choose a listed option without including private information.",
+        });
+      }
+      const assisted =
+        action.effect?.kind === "launch_thread" && action.effect.supervisedAssistance;
+      if (
+        (action.proposal || assisted) &&
+        (!selectedOption || saveRuleText || resolution.note || resolution.answers)
+      ) {
+        throw new EchoRpcError({
+          code: "invalid_input",
+          reason: "Choose one of the explicit options for this proposal.",
+        });
+      }
+      const nativeRequest = action.source === "t3_request" || action.source === "t3_workflow";
+      if (
+        nativeRequest &&
+        action.steps.some((step) => step.kind === "secret" || step.kind === "native")
+      ) {
+        throw new EchoRpcError({
+          code: "invalid_input",
+          reason: "Complete this step in the worker thread.",
+        });
+      }
+      // A note cannot answer a native permission prompt. Closing it without
+      // dispatching its decision would leave the worker waiting indefinitely.
+      if (
+        nativeRequest &&
+        action.kind === "approval" &&
+        ((selectedOption?.id !== "approve" && selectedOption?.id !== "reject") ||
+          selectedOption.effect?.kind !== "answer_request" ||
+          selectedOption.effect.decision !== selectedOption.id ||
+          resolution.note !== undefined ||
+          resolution.answers !== undefined)
+      ) {
+        throw new EchoRpcError({
+          code: "invalid_input",
+          reason: "Choose Approve or Reject to answer this worker request.",
+        });
+      }
+      if (
+        action.proposal &&
+        selectedOption?.id === "approve" &&
+        action.proposal.kind !== "goal" &&
+        action.proposal.kind !== "check" &&
+        !user.scopes.includes(AuthSettingsWriteScope)
+      ) {
+        throw new EchoRpcError({
+          code: "insufficient_scope",
+          requiredScope: AuthSettingsWriteScope,
+          reason: "Changing Space rules requires settings access.",
+        });
+      }
+      const failedRun =
+        action.source === "engine" &&
+        action.kind === "failed" &&
+        action.dedupeKey.startsWith("failed:");
+      if (failedRun && (selectedOption?.id === "retry" || selectedOption?.id === "investigate")) {
+        const worker =
+          action.environmentId && action.threadId
+            ? store.getManagedThread(action.environmentId, action.threadId)
+            : null;
+        const shell = worker && mirror.getThreadShell(worker.environmentId, worker.threadId);
+        if (
+          !worker?.managed ||
+          worker.spaceId !== action.spaceId ||
+          !shell ||
+          shell.status !== "failed" ||
+          shell.latestRunId !== action.sourceRef ||
+          store.resolveThreadSpace(worker.environmentId, worker.threadId) !== action.spaceId
+        ) {
+          throw new EchoRpcError({
+            code: "conflict",
+            reason: "The worker changed since this failure. Check its current run before retrying.",
+          });
+        }
+      }
+      const answers = resolution.answers;
+      if (action.kind === "input" && action.steps.length && (!selectedOption || answers)) {
+        // One string per visible question. Never fan a note out to a whole
+        // provider form, or let another client bypass a closed list of choices.
+        const questions = action.steps.filter((step) => step.kind !== "secret");
+        if (
+          !answers ||
+          Object.keys(answers).length !== questions.length ||
+          questions.some(
+            (step) =>
+              !Object.hasOwn(answers, step.id) || !acceptsStepAnswer(step, answers[step.id]!),
+          )
+        ) {
+          throw new EchoRpcError({
+            code: "invalid_input",
+            reason: "Provide a valid answer for each question.",
+          });
+        }
+      }
+      if (
+        answers &&
+        action.steps.some((step) => step.kind === "secret" && Object.hasOwn(answers, step.id))
+      ) {
+        throw new EchoRpcError({
+          code: "invalid_input",
+          reason: "Secret steps must be completed directly in the worker thread.",
+        });
+      }
+      // A stored effect describes what was proposed. Only an explicit option
+      // can authorize it, including on reviews and reopened automated actions.
+      let effectToRun: EffectPayload | null = selectedOption?.effect ?? null;
+      const expectedDigest =
+        selectedOption?.id === "approve" && action.kind !== "input" ? action.payloadDigest : null;
+
+      // If user answered a t3_request / t3_workflow input with freeform note or multi-question answers
+      // (and did not pick an option with its own effect), send their actual input.
+      const trimmedNote =
+        typeof resolution.note === "string" && resolution.note.trim().length > 0
+          ? resolution.note.trim()
+          : undefined;
+      const hasAnswers =
+        resolution.answers !== undefined && Object.keys(resolution.answers).length > 0;
+      if (
+        !effectToRun &&
+        action.kind === "input" &&
+        nativeRequest &&
+        action.environmentId &&
+        action.threadId &&
+        action.sourceRef &&
+        (trimmedNote !== undefined || hasAnswers)
+      ) {
+        effectToRun = {
+          kind: "answer_request",
+          environmentId: action.environmentId,
+          threadId: action.threadId,
+          requestId: action.sourceRef,
+          source: action.source,
+          ...(trimmedNote !== undefined ? { text: trimmedNote } : {}),
+          ...(hasAnswers ? { answers: resolution.answers } : {}),
+        };
+      }
+
+      const secretStepsOnly =
+        answers && action.steps.length > 0 && action.steps.every((s) => s.kind === "secret");
+      if (
+        !selectedOption &&
+        !trimmedNote &&
+        !hasAnswers &&
+        !resolution.sideChatNote?.trim() &&
+        !secretStepsOnly
+      ) {
+        throw new EchoRpcError({
+          code: "invalid_input",
+          reason: "Choose an option or provide a response.",
+        });
+      }
+
+      if (assisted && selectedOption?.id === "approve" && assistanceProposalExpired(action))
+        throw new EchoRpcError({
+          code: "conflict",
+          reason: "Assistance expired. Request a fresh supervised session.",
+        });
+      if (
+        effectToRun &&
+        "projectId" in effectToRun &&
+        action.spaceId &&
+        !(
+          effectToRun.kind === "launch_thread" &&
+          effectToRun.purpose === "helper" &&
+          effectToRun.projectId === "echo_helper_" + action.spaceId
+        ) &&
+        !store.hasSpaceProject(action.spaceId, effectToRun.environmentId, effectToRun.projectId)
+      )
+        throw new EchoRpcError({
+          code: "unavailable",
+          reason: "The target Project is no longer linked to this Space.",
+        });
+      if (
+        action.dedupeKey.startsWith("report-question:") &&
+        !selectedOption &&
+        action.spaceId &&
+        action.sourceRef
+      ) {
+        const item = wakeDispatcher.inbox
+          .read(action.spaceId, action.sourceRef)
+          .items.find((i) => i.disposition?.reference === action.id);
+        if (
+          !item ||
+          (item.allowCustom === false &&
+            (!hasAnswers || action.steps.length === 0 || trimmedNote)) ||
+          action.kind !== "input"
+        )
+          throw new EchoRpcError({
+            code: "invalid_input",
+            reason: "Choose one of the listed options.",
+          });
+      }
+      // Validate consequential targets before recording consent. Recheck at dispatch.
+      if (effectToRun?.kind === "merge_pr") {
+        const pr = await readPullRequestEvidence(
+          gateway,
+          effectToRun.environmentId,
+          effectToRun.projectId,
+          effectToRun.pullRequestNumber,
+        );
+        if (
+          !pr ||
+          pr.state !== "open" ||
+          pr.number !== effectToRun.pullRequestNumber ||
+          !pr.headSha ||
+          pr.headSha !== effectToRun.expectedHeadSha ||
+          pr.baseBranch !== effectToRun.targetBranch
+        )
+          throw new EchoRpcError({
+            code: "conflict",
+            reason: "Refused merge_pr: the approved pull request target could not be verified.",
+          });
+      }
+      const deliveryNotice =
+        action.source === "engine" &&
+        action.kind === "failed" &&
+        action.sourceRef === action.dedupeKey &&
+        action.dedupeKey.startsWith(`wake_delivery:${action.spaceId ?? "root"}:`);
+      const { saved, pending, delivery, resume, afterDeliveryDecision } = store.atomic(() => {
+        const current = requireAction(actionId);
+        if (
+          current.status !== action.status ||
+          current.payloadDigest !== action.payloadDigest ||
+          canonicalJson(current.proposal) !== canonicalJson(action.proposal) ||
+          canonicalJson(current.steps) !== canonicalJson(action.steps) ||
+          canonicalJson(current.options) !== canonicalJson(action.options)
+        )
+          throw new EchoRpcError({
+            code: "conflict",
+            reason: "The request changed. Refresh before answering.",
+          });
+        let waitForWorker =
+          effectToRun?.kind === "launch_thread" ||
+          effectToRun?.kind === "send_message" ||
+          effectToRun?.kind === "answer_request";
+        if (action.proposal && selectedOption?.id === "approve")
+          applyProposal(store, actor, action);
+
+        if (action.proposal?.kind === "check" && selectedOption?.id === "decline") {
+          const check = requireCheck(store, action.proposal.checkId);
+          if (
+            check.status !== "proposed" ||
+            sha256Hex(canonicalJson(check)) !== action.proposal.expectedDigest ||
+            requireGoal(store, check.goalId).spaceId !== action.spaceId
+          ) {
+            throw new EchoRpcError({
+              code: "conflict",
+              reason: "The check is no longer pending.",
+            });
+          }
+          store.goals.updateCheck(actor, "user", check.id, { status: "removed" });
+        }
+        const pauseIdle =
+          action.source === "engine" &&
+          action.sourceRef &&
+          action.dedupeKey === `stalled_goal:${action.sourceRef}` &&
+          selectedOption?.id === "pause";
+        if (pauseIdle) {
+          const goal = store.goals.getGoal(action.sourceRef as GoalId);
+          if (!goal || goal.spaceId !== action.spaceId || goal.status !== "active") {
+            throw new EchoRpcError({ code: "conflict", reason: "The Goal is no longer active." });
+          }
+          store.goals.updateGoal(actor, goal.id, { status: "paused" });
+        }
+
+        // Special handling: verifier-ready human check Action
+        if (
+          action.source === "engine" &&
+          action.checkId &&
+          action.dedupeKey === `verifier_ready:${action.checkId}` &&
+          action.sourceRef === `verifier:${action.checkId}` &&
+          resolution.optionId === "mark_met"
+        ) {
+          const check = requireCheck(store, action.checkId, "active");
+          if (
+            check.heldOpen ||
+            check.met ||
+            check.decider !== "human" ||
+            requireGoal(store, check.goalId).spaceId !== action.spaceId
+          )
+            throw new EchoRpcError({
+              code: "conflict",
+              reason: "Review the current check before deciding.",
+            });
+          store.goals.updateCheck(actor, "user", action.checkId, {
+            met: true,
+            heldOpen: false,
+            proofKind: "attestation",
+            proofText: resolution.note ?? "Confirmed after automated verifier check.",
+            proofBy: user.subject,
+            proofAt: nowIso(),
+          });
+        }
+
+        // Special handling: proposed goal Action from echo_propose_goal
+        const proposedGoalId = proposedGoalIdForAction(action);
+        if (proposedGoalId) {
+          const proposedGoal = store.goals.getGoal(proposedGoalId);
+          if (proposedGoal?.status !== "paused" || proposedGoal.spaceId !== action.spaceId) {
+            throw new EchoRpcError({
+              code: "conflict",
+              reason: "This goal proposal is no longer pending.",
+            });
+          }
+          if (resolution.optionId === "accept_goal") {
+            const receipt = database.db
+              .prepare("SELECT checks_json FROM goal_consent WHERE goal_id=?")
+              .get(proposedGoalId);
+            const checks = store.goals.listChecksForGoal(proposedGoalId);
+            // Old proposals only carried a visible list. Match that text exactly or
+            // require a new proposal. Never approve a later check by association.
+            const summaryWithoutReceipt = checks.length
+              ? "Proposed goal with " +
+                checks.length +
+                " check(s):\n" +
+                checks.map((c) => "- " + c.text).join("\n")
+              : 'Proposed goal "' +
+                proposedGoal.title +
+                '" awaits your approval before becoming active.';
+            const approved = receipt
+              ? new Map<string, string>(JSON.parse(String(receipt.checks_json)))
+              : new Map(checks.map((c) => [c.id, sha256Hex(canonicalJson(c))]));
+            const selected = checks.filter((c) => approved.has(c.id));
+            if (
+              (!receipt && summaryWithoutReceipt !== action.summary) ||
+              selected.length !== approved.size ||
+              selected.some(
+                (c) =>
+                  c.status !== "proposed" || approved.get(c.id) !== sha256Hex(canonicalJson(c)),
+              )
+            )
+              throw new EchoRpcError({
+                code: "conflict",
+                reason: "The proposed checks changed. Request a fresh review.",
+              });
+            store.atomic(() => {
+              store.goals.updateGoal(actor, proposedGoalId, { status: "active" });
+              for (const c of selected)
+                store.goals.updateCheck(actor, "user", c.id, { status: "active" });
+            });
+          } else if (resolution.optionId === "dismiss_goal") {
+            store.goals.deleteGoal(actor, proposedGoalId);
+          }
+        }
+
+        // Manual inspection ends the handoff. Accepting a review informs the
+        // Orchestrator only. Messaging the worker would start another review.
+        const manualInspection =
+          action.source === "engine" &&
+          action.kind === "failed" &&
+          selectedOption?.id === "dismiss";
+        const reviewAccepted =
+          action.source === "engine" &&
+          action.kind === "review" &&
+          selectedOption?.id === "approve_review";
+        const shouldContinue =
+          (action.source === "orchestrator" || action.source === "engine") &&
+          !action.steps.some((step) => step.kind === "secret") &&
+          !manualInspection &&
+          !deliveryNotice &&
+          selectedOption?.id !== "dismiss" &&
+          !(action.effect && ["dismiss", "decline", "reject"].includes(selectedOption?.id ?? "")) &&
+          !pauseIdle &&
+          !action.dedupeKey.startsWith("budget_daily:");
+        if (
+          shouldContinue &&
+          !reviewAccepted &&
+          !(failedRun && selectedOption?.id === "investigate") &&
+          !action.effect &&
+          !action.proposal &&
+          !proposedGoalId &&
+          !action.dedupeKey.startsWith("delivery:") &&
+          !action.dedupeKey.startsWith("worker-recovery:") &&
+          !action.dedupeKey.startsWith("route-recovery:")
+        ) {
+          const forwardedMessage = formatResolutionForForwarding(action, resolution);
+          if (forwardedMessage) {
+            if (!waitForWorker && action.environmentId && action.threadId) {
+              const managed = store.getManagedThread(action.environmentId, action.threadId);
+              if (managed && managed.managed) {
+                effectToRun = prepareWorkerEffect(
+                  {
+                    kind: "send_message",
+                    environmentId: action.environmentId,
+                    threadId: action.threadId,
+                    message: forwardedMessage,
+                  },
+                  managed.purpose,
+                );
+                waitForWorker = true;
+              }
+            }
+          }
+        }
+
+        if (saveRuleText && action.spaceId) {
+          store.addLearnedRule(actor, action.spaceId, saveRuleText, action.id);
+        }
+
+        const latestAction = store.actions.getAction(actionId) ?? action;
+        const resolved: Action = {
+          ...latestAction,
+          status: "resolved",
+          snoozedUntil: null,
+          resolvedBy: "user",
+          resolution: {
+            ...resolution,
+            ...(saveRuleText ? { savedRule: saveRuleText } : {}),
+          },
+          resolvedAt: nowIso(),
+        };
+        let continuation: { spaceId: SpaceId; reason: string; receipt: string } | null = null;
+        const updated = store.actions.updateAction(actor, resolved, "action.resolved");
+        const delivery = effectToRun
+          ? deliveries.reserve(actor, updated, effectToRun, expectedDigest)
+          : null;
+        if (action.dedupeKey.startsWith("route-recovery:") && action.sourceRef) {
+          if (selectedOption?.id === "retry") wakeDispatcher.inbox.resumeRoute(action.sourceRef);
+          else if (selectedOption?.id === "dismiss")
+            wakeDispatcher.inbox.acknowledge(
+              action.sourceRef,
+              "User elected to stop coordination here.",
+            );
+          else
+            throw new EchoRpcError({
+              code: "invalid_input",
+              reason: "Choose how to handle the response.",
+            });
+        } else if (action.dedupeKey.startsWith("worker-recovery:") && shouldContinue) {
+          wakeDispatcher.inbox.resume(action);
+        } else if (
+          action.spaceId &&
+          shouldContinue &&
+          !waitForWorker &&
+          !(assisted && resolution.optionId === "manual")
+        ) {
+          const reason = action.dedupeKey.startsWith("delivery:")
+            ? `Check the delivery status for Action [${action.sourceRef}]. Inspect the current worker and receipt without resending the operation. Report the observed outcome or a specific blocker. No new execution is authorized.`
+            : `Action [${action.id}] resolved by user. Read echo_read_action for the decision and continue accordingly. Choice: ${selectedOption?.id ?? "written answer"}.`;
+          continuation = {
+            spaceId: action.spaceId,
+            reason,
+            receipt: store.queueWake(action.spaceId, reason, []),
+          };
+        }
+        if (assisted && resolution.optionId === "manual" && action.spaceId) {
+          store.actions.upsertAction(actor, {
+            spaceId: action.spaceId,
+            checkId: action.checkId,
+            environmentId: null,
+            threadId: null,
+            source: "engine",
+            sourceRef: action.id,
+            dedupeKey: `handoff:${action.id}`,
+            kind: "input",
+            rank: 20,
+            ask: "Is the manual step complete?",
+            summary: action.summary.split("\n\nMachine:")[0] ?? action.ask,
+            options: [
+              { id: "ready", label: "Done, continue" },
+              { id: "blocked", label: "I need help" },
+            ],
+            steps: [],
+            recommendation: null,
+            evidence: [],
+            effect: null,
+            status: "open",
+            snoozedUntil: null,
+            resolvedBy: null,
+            resolution: null,
+            undo: null,
+            resolvedAt: null,
+          });
+        }
+        const receipt = delivery ? { ...updated, deliveryId: delivery } : updated;
+        if (typeof payload.mutationId === "string" && payload.mutationId)
+          store.mutations.saveCachedMutation(payload.mutationId, method, actor, receipt);
+        return {
+          afterDeliveryDecision: deliveryNotice
+            ? wakeDispatcher.decideDelivery(action.spaceId, action.dedupeKey, selectedOption?.id)
+            : null,
+          saved: receipt,
+          delivery,
+          pending: continuation,
+          resume:
+            (action.dedupeKey.startsWith("worker-recovery:") ||
+              action.dedupeKey.startsWith("route-recovery:")) &&
+            shouldContinue,
+        };
+      });
+      if (delivery) void deliveries.dispatch(delivery);
+      afterDeliveryDecision?.();
+      if (resume) wakeDispatcher.inbox.recover();
+      if (pending) {
+        wakeDispatcher.enqueueWake(pending);
+        metrics.wakesEnqueued++;
+      }
+      return saved;
+    },
+
+    [ECHO_RPC_METHODS.actionsSnooze]({ commit, actor, payload }) {
+      const action = requireAction(requireRpcString(payload, "actionId") as ActionId);
+      if (action.status !== "open" && action.status !== "snoozed") {
+        throw new EchoRpcError({
+          code: "conflict",
+          reason: `Action "${action.id}" is ${action.status} and cannot be snoozed.`,
+        });
+      }
+      const snoozedUntil = requireRpcString(payload, "snoozedUntil") as IsoDateTime;
+      if (!Number.isFinite(Date.parse(snoozedUntil))) {
+        throw new EchoRpcError({
+          code: "invalid_input",
+          reason: `Invalid ISO timestamp for "snoozedUntil": ${snoozedUntil}`,
+        });
+      }
+      return commit(() =>
+        store.actions.updateAction(
+          actor,
+          {
+            ...action,
+            status: "snoozed",
+            snoozedUntil,
+          },
+          "action.snoozed",
+        ),
+      );
+    },
+
+    [ECHO_RPC_METHODS.actionsUnsnooze]({ commit, actor, payload }) {
+      const action = requireAction(requireRpcString(payload, "actionId") as ActionId);
+      if (action.status !== "snoozed" && action.status !== "open") {
+        throw new EchoRpcError({
+          code: "conflict",
+          reason: `Action "${action.id}" is ${action.status} and cannot be woken.`,
+        });
+      }
+      return commit(() =>
+        store.actions.updateAction(
+          actor,
+          { ...action, status: "open", snoozedUntil: null },
+          "action.woken",
+        ),
+      );
+    },
+
+    [ECHO_RPC_METHODS.actionsDismiss]({ commit, actor, payload }) {
+      const action = requireAction(requireRpcString(payload, "actionId") as ActionId);
+      if (action.status !== "open" && action.status !== "snoozed") {
+        throw new EchoRpcError({
+          code: "conflict",
+          reason: `Action "${action.id}" is already ${action.status} and cannot be dismissed.`,
+        });
+      }
+      return commit(() =>
+        store.actions.updateAction(
+          actor,
+          {
+            ...action,
+            status: "dismissed",
+            snoozedUntil: null,
+            resolvedBy: "user",
+            resolvedAt: nowIso(),
+          },
+          "action.dismissed",
+        ),
+      );
+    },
+
+    async [ECHO_RPC_METHODS.actionsReopen]({ commit, actor, payload }) {
+      const action = requireAction(requireRpcString(payload, "actionId") as ActionId);
+      if (action.status !== "resolved" && action.status !== "dismissed") {
+        throw new EchoRpcError({
+          code: "conflict",
+          reason: `Cannot reopen an action that is ${action.status}.`,
+        });
+      }
+      if (action.source === "orchestrator" && action.effect && !action.spaceId) {
+        throw new EchoRpcError({
+          code: "conflict",
+          reason: "The space for this approval was removed.",
+        });
+      }
+      if (
+        action.proposal ||
+        (action.effect?.kind === "launch_thread" && action.effect.supervisedAssistance)
+      ) {
+        throw new EchoRpcError({
+          code: "conflict",
+          reason: "Request a fresh proposal to review the current scope.",
+        });
+      }
+      if (
+        action.status === "resolved" &&
+        action.source === "engine" &&
+        action.dedupeKey.startsWith("wake_delivery:")
+      ) {
+        throw new EchoRpcError({
+          code: "conflict",
+          reason: "This delivery decision already took effect.",
+        });
+      }
+      const sent = database.db
+        .prepare("SELECT state FROM action_delivery WHERE action_id=? ORDER BY rowid DESC LIMIT 1")
+        .get(action.id);
+      if (sent && sent.state !== "retired")
+        throw new EchoRpcError({
+          code: "conflict",
+          reason:
+            "An answer has been saved for delivery. Check its outcome before requesting a new decision.",
+        });
+      const goalId = proposedGoalIdForAction(action);
+      if (
+        goalId &&
+        (action.resolution?.optionId === "accept_goal" ||
+          store.goals.getGoal(goalId)?.status !== "paused")
+      ) {
+        throw new EchoRpcError({
+          code: "conflict",
+          reason: "This goal proposal is no longer pending.",
+        });
+      }
+      if (action.source === "engine" && action.sourceRef?.startsWith("verifier:")) {
+        const check = action.checkId && store.goals.getCheck(action.checkId);
+        if (
+          !check ||
+          check.status !== "active" ||
+          check.decider !== "human" ||
+          check.met ||
+          check.heldOpen ||
+          !check.lastVerifiedAt
+        ) {
+          throw new EchoRpcError({
+            code: "conflict",
+            reason: "This verifier confirmation is no longer pending.",
+          });
+        }
+      }
+      if (payload.sendUndoToThread === true && action.environmentId && action.threadId) {
+        const undoInstruction =
+          action.undo?.instruction ??
+          action.undo?.description ??
+          "Please revert or adjust the previous automated decision.";
+        const undoRes = await executor.executeUndoMessage({
+          actor,
+          action,
+          ...(typeof payload.mutationId === "string" && payload.mutationId
+            ? { mutationId: payload.mutationId }
+            : {}),
+          message: `Undo previous automated decision: ${undoInstruction}`,
+        });
+        if (undoRes.outcome === "refused") {
+          throw new EchoRpcError({
+            code: undoRes.effect.gateVerdict === "refuse" ? "gate_refused" : "unavailable",
+            reason: undoRes.error ?? "Failed to send undo follow-up to thread.",
+          });
+        }
+      }
+      return commit(() =>
+        store.actions.updateAction(
+          actor,
+          {
+            ...requireAction(action.id),
+            status: "open",
+            snoozedUntil: null,
+            resolvedBy: null,
+            resolvedAt: null,
+            undo: action.undo ? { ...action.undo, undoneAt: nowIso() } : null,
+          },
+          "action.reopened",
+        ),
+      );
+    },
+
+    [ECHO_RPC_METHODS.actionsAttachSideChat]: clarifyAction,
+
+    [ECHO_RPC_METHODS.actionsAskFirst]: clarifyAction,
+  } satisfies Partial<RpcHandlers>;
+}

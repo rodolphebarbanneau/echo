@@ -2,10 +2,10 @@ import { useSidebarScopeStore } from "../stores/sidebarScopeStore";
 import type { SpaceId } from "@echo/contracts";
 import { create } from "zustand";
 import { createJSONStorage, persist } from "zustand/middleware";
-import { selectThreadAssignment } from "@echo/client-runtime/state/spaces";
-import type { EchoClientState } from "@echo/client-runtime/sync";
+import { selectThreadAssignment } from "@echo/client/state/spaces";
+import type { EchoClientState } from "@echo/client/sync";
 import { indexSpaces, type SidebarDraftRef } from "./scope";
-import { projectKey } from "./workspaces";
+import { projectKey } from "./internalProjects";
 
 export interface DraftIntent extends SidebarDraftRef {
   readonly origin: SpaceId | null;

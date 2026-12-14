@@ -28,8 +28,8 @@ export const isSpaceScope = (scope: string) => {
 type Places = Readonly<Record<string, Readonly<Record<string, OrbitPlace>>>>;
 type Orders = Readonly<Record<string, readonly string[]>>;
 
-// The only saved memberships are the outline's leaf ids. Orbit uses a preorder
-// projection so the root, zoom views and action queues agree about ancestry.
+// A sidebar group owns the saved Space membership and nesting. Its Orbit cluster
+// is the same group projected onto the canvas with position and parent ID.
 export function spaceClusters(tree: Outline, places: Places): OrbitCluster[] {
   const result: OrbitCluster[] = [];
   function visit(rows: Outline, parentId?: string) {

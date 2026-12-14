@@ -136,10 +136,10 @@ async function boardFixture() {
     title: "Layout",
   })) as Board;
   const place = (index: number) =>
-    engine.store.placeBoardWidget("test", boardId, root[index]!.widgetId, "l");
+    engine.store.boards.placeBoardWidget("test", boardId, root[index]!.widgetId, "l");
   const first = place(0);
   const second = place(1);
-  const hidden = engine.store.updateBoardWidget("test", place(2).id, { hidden: true });
+  const hidden = engine.store.boards.updateBoardWidget("test", place(2).id, { hidden: true });
   const request: BoardLayoutUpdate = {
     boardId,
     expected: [first, second].map(({ id, position, size }) => ({
@@ -154,7 +154,7 @@ async function boardFixture() {
     ],
   };
   const arrange = (tiles: readonly [BoardWidget, BoardWidgetLayout][]) =>
-    engine.store.setBoardLayout("test", {
+    engine.store.boards.setBoardLayout("test", {
       boardId,
       expected: tiles.map(([{ id, position, size, layout }]) => ({
         boardWidgetId: id,
@@ -295,7 +295,9 @@ describe("First Space board", () => {
 describe("Board layouts", () => {
   it("persists one revision, preserving concurrent configuration and hidden widgets", async () => {
     const { engine, host, first, second, hidden, request } = await boardFixture();
-    const configured = engine.store.updateBoardWidget("test", first.id, { config: { limit: 3 } });
+    const configured = engine.store.boards.updateBoardWidget("test", first.id, {
+      config: { limit: 3 },
+    });
     const before = engine.store.getSnapshot().revision;
     const save = () =>
       engine.handleRpc(user, rpc.boardsSetLayout, { ...request, mutationId: "save" });
@@ -340,12 +342,12 @@ describe("Board layouts", () => {
   it("slides a row left on hide, reverses the slide on restore and reflows the same way on removal", async () => {
     const { engine, request, first, second, hidden } = await boardFixture();
     await engine.handleRpc(user, rpc.boardsSetLayout, request);
-    const left = engine.store.getBoardWidget(second.id)!;
-    const right = engine.store.getBoardWidget(first.id)!;
+    const left = engine.store.boards.getBoardWidget(second.id)!;
+    const right = engine.store.boards.getBoardWidget(first.id)!;
     const shifted = { ...right, position: 0, layout: { ...right.layout, column: 0 } };
     const before = engine.store.getSnapshot().revision;
-    engine.store.updateBoardWidget("test", second.id, { hidden: true });
-    expect(engine.store.getBoardWidget(first.id)).toEqual(shifted);
+    engine.store.boards.updateBoardWidget("test", second.id, { hidden: true });
+    expect(engine.store.boards.getBoardWidget(first.id)).toEqual(shifted);
     expect(engine.feed.getDeltasSince(before)).toMatchObject([
       {
         revision: before + 1,
@@ -356,12 +358,12 @@ describe("Board layouts", () => {
         ],
       },
     ]);
-    engine.store.updateBoardWidget("test", second.id, { hidden: false });
-    expect(engine.store.getBoardWidget(first.id)).toEqual(right);
-    expect(engine.store.getBoardWidget(second.id)).toEqual(left);
-    engine.store.removeBoardWidget("test", second.id);
-    expect(engine.store.getBoardWidget(first.id)).toEqual(shifted);
-    expect(engine.store.getBoardWidget(hidden.id)).toEqual(hidden);
+    engine.store.boards.updateBoardWidget("test", second.id, { hidden: false });
+    expect(engine.store.boards.getBoardWidget(first.id)).toEqual(right);
+    expect(engine.store.boards.getBoardWidget(second.id)).toEqual(left);
+    engine.store.boards.removeBoardWidget("test", second.id);
+    expect(engine.store.boards.getBoardWidget(first.id)).toEqual(shifted);
+    expect(engine.store.boards.getBoardWidget(hidden.id)).toEqual(hidden);
   });
 
   it("restores the visible slot of a widget saved with old sparse coordinates", async () => {
@@ -372,16 +374,20 @@ describe("Board layouts", () => {
     );
     seed.run(JSON.stringify(tile), first.id);
     seed.run(JSON.stringify({ ...tile, column: 7 }), second.id);
-    engine.store.updateBoardWidget("test", first.id, { hidden: true });
-    const restored = engine.store.updateBoardWidget("test", first.id, { hidden: false });
+    engine.store.boards.updateBoardWidget("test", first.id, { hidden: true });
+    const restored = engine.store.boards.updateBoardWidget("test", first.id, { hidden: false });
     expect(restored.layout).toEqual({ ...tile, row: 0, column: 0 });
-    expect(engine.store.getBoardWidget(second.id)?.layout).toEqual({ ...tile, row: 0, column: 3 });
+    expect(engine.store.boards.getBoardWidget(second.id)?.layout).toEqual({
+      ...tile,
+      row: 0,
+      column: 3,
+    });
   });
 
   it("keeps a tall card beside three independent heights through hide, restart and restore", async () => {
     const { engine, host, first, second, hidden, request } = await boardFixture();
-    const third = engine.store.updateBoardWidget("test", hidden.id, { hidden: false });
-    const fourth = engine.store.placeBoardWidget("test", first.boardId, first.widgetId, "l");
+    const third = engine.store.boards.updateBoardWidget("test", hidden.id, { hidden: false });
+    const fourth = engine.store.boards.placeBoardWidget("test", first.boardId, first.widgetId, "l");
     const tiles = [first, second, third, fourth];
     const tall = { column: 0, row: 0, width: 5, height: 9 };
     const top = { column: 5, row: 0, width: 7, height: 0 };
@@ -411,23 +417,23 @@ describe("Board layouts", () => {
         placements,
       }),
     ).rejects.toMatchObject({ code: "conflict" });
-    engine.store.updateBoardWidget("test", third.id, { hidden: true });
+    engine.store.boards.updateBoardWidget("test", third.id, { hidden: true });
     engine.stop();
     const restarted = new OrchestrationEngine({ host, disableBackgroundTimers: true });
     cleanups.push(() => restarted.stop());
     const { store } = restarted;
-    const read = () => tiles.map(({ id }) => store.getBoardWidget(id));
+    const read = () => tiles.map(({ id }) => store.boards.getBoardWidget(id));
     const saved = tiles.map((tile, position) => ({ ...tile, position, layout: slots[position] }));
-    expect(store.getBoardWidget(third.id)).toEqual({ ...saved[2], hidden: true });
-    expect(store.getBoardWidget(fourth.id)?.layout).toEqual({ ...top, stack: 1, height: 3 });
-    store.updateBoardWidget("test", third.id, { hidden: false });
+    expect(store.boards.getBoardWidget(third.id)).toEqual({ ...saved[2], hidden: true });
+    expect(store.boards.getBoardWidget(fourth.id)?.layout).toEqual({ ...top, stack: 1, height: 3 });
+    store.boards.updateBoardWidget("test", third.id, { hidden: false });
     expect(read()).toEqual(saved);
     for (const tile of [second, fourth, first]) {
-      store.updateBoardWidget("test", tile.id, { hidden: true });
+      store.boards.updateBoardWidget("test", tile.id, { hidden: true });
       if (tile === second) {
-        expect(store.getBoardWidget(third.id)?.layout).toEqual({ ...top, height: 4 });
+        expect(store.boards.getBoardWidget(third.id)?.layout).toEqual({ ...top, height: 4 });
       }
-      store.updateBoardWidget("test", tile.id, { hidden: false });
+      store.boards.updateBoardWidget("test", tile.id, { hidden: false });
       expect(read()).toEqual(saved);
     }
   });
@@ -435,25 +441,25 @@ describe("Board layouts", () => {
   it("preserves independent widths in a resized stack and never leaves orphaned members", async () => {
     const { engine, first, second, hidden, arrange } = await boardFixture();
     const { store } = engine;
-    const third = store.updateBoardWidget("test", hidden.id, { hidden: false });
+    const third = store.boards.updateBoardWidget("test", hidden.id, { hidden: false });
     const slot = { row: 0, column: 0, width: 7, height: 0 };
     arrange([
       [first, slot],
       [second, { ...slot, stack: 1, height: 5 }],
       [third, { ...slot, stack: 2 }],
     ]);
-    store.updateBoardWidget("test", second.id, { hidden: true });
-    store.removeBoardWidget("test", third.id);
-    arrange([[store.getBoardWidget(first.id)!, { ...slot, width: 9 }]]);
-    expect(store.updateBoardWidget("test", second.id, { hidden: false }).layout).toEqual({
+    store.boards.updateBoardWidget("test", second.id, { hidden: true });
+    store.boards.removeBoardWidget("test", third.id);
+    arrange([[store.boards.getBoardWidget(first.id)!, { ...slot, width: 9 }]]);
+    expect(store.boards.updateBoardWidget("test", second.id, { hidden: false }).layout).toEqual({
       ...slot,
       stack: 1,
       height: 5,
     });
-    store.updateBoardWidget("test", first.id, { size: "xl" });
-    expect(store.getBoardWidget(second.id)).toMatchObject({ position: 0 });
-    expect(store.getBoardWidget(second.id)?.layout).toEqual({ ...slot, height: 5 });
-    expect(store.getBoardWidget(first.id)).not.toHaveProperty("layout");
+    store.boards.updateBoardWidget("test", first.id, { size: "xl" });
+    expect(store.boards.getBoardWidget(second.id)).toMatchObject({ position: 0 });
+    expect(store.boards.getBoardWidget(second.id)?.layout).toEqual({ ...slot, height: 5 });
+    expect(store.boards.getBoardWidget(first.id)).not.toHaveProperty("layout");
   });
 
   it("saves a split line in a stack and checks its full footprint and reading order", async () => {
@@ -462,8 +468,8 @@ describe("Board layouts", () => {
       capabilities: expect.arrayContaining(["boards.layout.rows"]),
     });
     const { store } = engine;
-    const third = store.updateBoardWidget("test", hidden.id, { hidden: false });
-    const fourth = store.placeBoardWidget("test", first.boardId, first.widgetId, "s");
+    const third = store.boards.updateBoardWidget("test", hidden.id, { hidden: false });
+    const fourth = store.boards.placeBoardWidget("test", first.boardId, first.widgetId, "s");
     const tiles = [first, second, third, fourth];
     const slots: BoardWidgetLayout[] = [
       { row: 0, column: 0, width: 5, height: 0 },
@@ -487,7 +493,7 @@ describe("Board layouts", () => {
       })),
       placements,
     });
-    const read = () => tiles.map(({ id }) => store.getBoardWidget(id)!.layout);
+    const read = () => tiles.map(({ id }) => store.boards.getBoardWidget(id)!.layout);
     expect(read()).toEqual(slots);
     const before = store.getSnapshot().revision;
     const expected = placements.map((item, position) => ({ ...item, position }));
@@ -519,9 +525,9 @@ describe("Board layouts", () => {
 
   it("reopens a split line after restart without losing widths or shifting unrelated columns", async () => {
     const { engine, host, first, second, hidden, arrange } = await boardFixture();
-    const third = engine.store.updateBoardWidget("test", hidden.id, { hidden: false });
-    const fourth = engine.store.placeBoardWidget("test", first.boardId, first.widgetId, "l");
-    const fifth = engine.store.placeBoardWidget("test", first.boardId, first.widgetId, "s");
+    const third = engine.store.boards.updateBoardWidget("test", hidden.id, { hidden: false });
+    const fourth = engine.store.boards.placeBoardWidget("test", first.boardId, first.widgetId, "l");
+    const fifth = engine.store.boards.placeBoardWidget("test", first.boardId, first.widgetId, "s");
     const tiles = [first, second, third, fourth, fifth];
     const slots: BoardWidgetLayout[] = [
       { row: 0, column: 0, width: 3, height: 12 },
@@ -531,17 +537,17 @@ describe("Board layouts", () => {
       { row: 0, column: 9, width: 3, height: 0 },
     ];
     arrange(tiles.map((tile, i) => [tile, slots[i]!]));
-    engine.store.updateBoardWidget("test", fourth.id, { hidden: true });
+    engine.store.boards.updateBoardWidget("test", fourth.id, { hidden: true });
     engine.stop();
     const restarted = new OrchestrationEngine({ host, disableBackgroundTimers: true });
     cleanups.push(() => restarted.stop());
     const { store } = restarted;
-    expect(store.getBoardWidget(fifth.id)?.layout).toEqual({ ...slots[4], column: 7 });
-    expect(store.getBoardWidget(fourth.id)?.layout).toEqual(slots[3]);
+    expect(store.boards.getBoardWidget(fifth.id)?.layout).toEqual({ ...slots[4], column: 7 });
+    expect(store.boards.getBoardWidget(fourth.id)?.layout).toEqual(slots[3]);
     for (const tile of [fourth, third, second, first, fifth]) {
-      if (tile !== fourth) store.updateBoardWidget("test", tile.id, { hidden: true });
-      store.updateBoardWidget("test", tile.id, { hidden: false });
-      const restored = tiles.map(({ id }) => store.getBoardWidget(id)!);
+      if (tile !== fourth) store.boards.updateBoardWidget("test", tile.id, { hidden: true });
+      store.boards.updateBoardWidget("test", tile.id, { hidden: false });
+      const restored = tiles.map(({ id }) => store.boards.getBoardWidget(id)!);
       expect(restored.map((item) => item.layout)).toEqual(slots);
       expect(restored.map((item) => item.position)).toEqual([0, 1, 2, 3, 4]);
     }
@@ -550,19 +556,19 @@ describe("Board layouts", () => {
   it("restores a lone card above or below a dissolved split line only while the peers stay together", async () => {
     const { engine, first, second, hidden, arrange } = await boardFixture();
     const { store } = engine;
-    const third = store.updateBoardWidget("test", hidden.id, { hidden: false });
-    const fourth = store.placeBoardWidget("test", first.boardId, first.widgetId, "l");
+    const third = store.boards.updateBoardWidget("test", hidden.id, { hidden: false });
+    const fourth = store.boards.placeBoardWidget("test", first.boardId, first.widgetId, "l");
     const solo = { row: 0, column: 0, width: 8, height: 4 };
     const left = { ...solo, width: 3, height: 3 };
     const right = { ...solo, column: 3, width: 5, height: 6 };
     const outside = { ...solo, column: 8, width: 4, height: 12 };
-    const get = (tile: BoardWidget) => store.getBoardWidget(tile.id)!;
+    const get = (tile: BoardWidget) => store.boards.getBoardWidget(tile.id)!;
     const visible = () =>
       store
         .getSnapshot()
         .boardWidgets.filter((tile) => tile.boardId === first.boardId && !tile.hidden);
-    const hide = () => store.updateBoardWidget("test", first.id, { hidden: true });
-    const restore = () => store.updateBoardWidget("test", first.id, { hidden: false });
+    const hide = () => store.boards.updateBoardWidget("test", first.id, { hidden: true });
+    const restore = () => store.boards.updateBoardWidget("test", first.id, { hidden: false });
     for (const above of [true, false]) {
       arrange(
         above
@@ -599,7 +605,7 @@ describe("Board layouts", () => {
   it("falls back to a standalone card when a hidden neighbor no longer fits beside an edit", async () => {
     const { engine, first, second, hidden, arrange } = await boardFixture();
     const { store } = engine;
-    const third = store.updateBoardWidget("test", hidden.id, { hidden: false });
+    const third = store.boards.updateBoardWidget("test", hidden.id, { hidden: false });
     const top = { row: 0, column: 0, width: 12, height: 0 };
     const bottom = { ...top, stack: 1, height: 4, width: 9 };
     arrange([
@@ -607,38 +613,41 @@ describe("Board layouts", () => {
       [second, { ...bottom, width: 6 }],
       [third, { ...bottom, width: 6, column: 6, stack: 2, beside: true }],
     ]);
-    store.updateBoardWidget("test", third.id, { hidden: true });
+    store.boards.updateBoardWidget("test", third.id, { hidden: true });
     arrange([
-      [store.getBoardWidget(first.id)!, top],
-      [store.getBoardWidget(second.id)!, bottom],
+      [store.boards.getBoardWidget(first.id)!, top],
+      [store.boards.getBoardWidget(second.id)!, bottom],
     ]);
-    const restored = store.updateBoardWidget("test", third.id, { hidden: false });
+    const restored = store.boards.updateBoardWidget("test", third.id, { hidden: false });
     expect(restored.layout).toEqual({ row: 1, column: 0, width: 6, height: 4 });
-    expect(store.getBoardWidget(first.id)?.layout).toEqual(top);
-    expect(store.getBoardWidget(second.id)?.layout).toEqual(bottom);
+    expect(store.boards.getBoardWidget(first.id)?.layout).toEqual(top);
+    expect(store.boards.getBoardWidget(second.id)?.layout).toEqual(bottom);
   });
 
   it("leaves at most one spacer between rows and none before the first widget", async () => {
     const { engine, first, second, arrange } = await boardFixture();
-    const third = engine.store.placeBoardWidget("test", first.boardId, second.widgetId, "l");
+    const third = engine.store.boards.placeBoardWidget("test", first.boardId, second.widgetId, "l");
     const slot = { row: 0, column: 0, width: 6, height: 0 };
     arrange([
       [first, slot],
       [second, { ...slot, row: 2 }],
       [third, { ...slot, row: 4 }],
     ]);
-    engine.store.updateBoardWidget("test", second.id, { hidden: true });
-    expect(engine.store.getBoardWidget(third.id)).toMatchObject({
+    engine.store.boards.updateBoardWidget("test", second.id, { hidden: true });
+    expect(engine.store.boards.getBoardWidget(third.id)).toMatchObject({
       position: 1,
       layout: { ...slot, row: 2 },
     });
-    engine.store.removeBoardWidget("test", first.id);
-    expect(engine.store.getBoardWidget(third.id)).toMatchObject({ position: 0, layout: slot });
+    engine.store.boards.removeBoardWidget("test", first.id);
+    expect(engine.store.boards.getBoardWidget(third.id)).toMatchObject({
+      position: 0,
+      layout: slot,
+    });
   });
 
   it("reopens a hidden row before its successor and preserves its section spacing", async () => {
     const { engine, first, second, arrange } = await boardFixture();
-    const third = engine.store.placeBoardWidget("test", first.boardId, second.widgetId, "l");
+    const third = engine.store.boards.placeBoardWidget("test", first.boardId, second.widgetId, "l");
     const top = { row: 0, column: 0, width: 9, height: 5 };
     const middle = { row: 1, column: 0, width: 12, height: 0 };
     const end = { row: 3, column: 0, width: 6, height: 0 };
@@ -651,13 +660,15 @@ describe("Board layouts", () => {
       [first, second],
       [second, third],
     ] as const) {
-      const before = engine.store.getBoardWidget(tile.id)!;
-      engine.store.updateBoardWidget("test", tile.id, { hidden: true });
-      expect(engine.store.getBoardWidget(next.id)?.position).toBe(before.position);
-      expect(engine.store.getBoardWidget(tile.id)?.layout).toEqual(before.layout);
-      expect(engine.store.updateBoardWidget("test", tile.id, { hidden: false })).toEqual(before);
-      expect(engine.store.getBoardWidget(second.id)?.layout).toEqual(middle);
-      expect(engine.store.getBoardWidget(third.id)?.layout).toEqual(end);
+      const before = engine.store.boards.getBoardWidget(tile.id)!;
+      engine.store.boards.updateBoardWidget("test", tile.id, { hidden: true });
+      expect(engine.store.boards.getBoardWidget(next.id)?.position).toBe(before.position);
+      expect(engine.store.boards.getBoardWidget(tile.id)?.layout).toEqual(before.layout);
+      expect(engine.store.boards.updateBoardWidget("test", tile.id, { hidden: false })).toEqual(
+        before,
+      );
+      expect(engine.store.boards.getBoardWidget(second.id)?.layout).toEqual(middle);
+      expect(engine.store.boards.getBoardWidget(third.id)?.layout).toEqual(end);
     }
   });
 
@@ -668,39 +679,39 @@ describe("Board layouts", () => {
     engine.store.database.db
       .exec(`CREATE TRIGGER interrupt_hide BEFORE UPDATE OF hidden ON board_widget
       WHEN NEW.hidden = 1 BEGIN SELECT RAISE(ABORT, 'interrupted'); END;`);
-    expect(() => engine.store.updateBoardWidget("test", second.id, { hidden: true })).toThrow(
-      "interrupted",
-    );
+    expect(() =>
+      engine.store.boards.updateBoardWidget("test", second.id, { hidden: true }),
+    ).toThrow("interrupted");
     expect(engine.store.getSnapshot()).toEqual(before);
     expect(engine.feed.getDeltasSince(before.revision)).toEqual([]);
   });
 
   it("keeps untouched boards automatic and does not move siblings when deleting a hidden widget", async () => {
     const { engine, first, second } = await boardFixture();
-    engine.store.updateBoardWidget("test", first.id, { hidden: true });
-    expect(engine.store.getBoardWidget(second.id)).toEqual(second);
-    engine.store.removeBoardWidget("test", first.id);
-    expect(engine.store.getBoardWidget(second.id)).toEqual(second);
+    engine.store.boards.updateBoardWidget("test", first.id, { hidden: true });
+    expect(engine.store.boards.getBoardWidget(second.id)).toEqual(second);
+    engine.store.boards.removeBoardWidget("test", first.id);
+    expect(engine.store.boards.getBoardWidget(second.id)).toEqual(second);
   });
 
   it("closes every occurrence of a library widget in a single revision", async () => {
     const { engine, first, second, arrange } = await boardFixture();
-    const widget = engine.store.saveWidget("test", {
-      ...engine.store.getWidget(first.widgetId)!,
+    const widget = engine.store.boards.saveWidget("test", {
+      ...engine.store.boards.getWidget(first.widgetId)!,
       kind: "custom",
       slug: "example" as WidgetSlug,
       id: "widget_example" as WidgetId,
     });
-    const place = () => engine.store.placeBoardWidget("test", first.boardId, widget.id, "s");
+    const place = () => engine.store.boards.placeBoardWidget("test", first.boardId, widget.id, "s");
     const a = place();
     const b = place();
     const tiles = [first, a, b, second];
     arrange(tiles.map((tile, i) => [tile, { column: i * 3, row: 0, width: 3, height: 0 }]));
     const before = engine.store.getSnapshot().revision;
-    engine.store.deleteWidget("test", widget.id);
-    expect(engine.store.getBoardWidget(a.id)).toBeNull();
-    expect(engine.store.getBoardWidget(b.id)).toBeNull();
-    expect(engine.store.getBoardWidget(second.id)).toMatchObject({
+    engine.store.boards.deleteWidget("test", widget.id);
+    expect(engine.store.boards.getBoardWidget(a.id)).toBeNull();
+    expect(engine.store.boards.getBoardWidget(b.id)).toBeNull();
+    expect(engine.store.boards.getBoardWidget(second.id)).toMatchObject({
       position: 1,
       layout: { column: 3, row: 0, width: 3, height: 0 },
     });
@@ -712,13 +723,13 @@ describe("Board layouts", () => {
   it("removes multiple copies from a stack in one revision and promotes the survivor", async () => {
     const { engine, first, second, arrange } = await boardFixture();
     const { store } = engine;
-    const widget = store.saveWidget("test", {
-      ...store.getWidget(first.widgetId)!,
+    const widget = store.boards.saveWidget("test", {
+      ...store.boards.getWidget(first.widgetId)!,
       kind: "custom",
       slug: "stacked" as WidgetSlug,
       id: "widget_stacked" as WidgetId,
     });
-    const place = () => store.placeBoardWidget("test", first.boardId, widget.id, "l");
+    const place = () => store.boards.placeBoardWidget("test", first.boardId, widget.id, "l");
     const a = place();
     const b = place();
     const slot = { row: 0, column: 6, width: 6, height: 0 };
@@ -729,8 +740,8 @@ describe("Board layouts", () => {
       [second, { ...slot, stack: 2, height: 5 }],
     ]);
     const before = store.getSnapshot().revision;
-    store.deleteWidget("test", widget.id);
-    expect(store.getBoardWidget(second.id)).toEqual({
+    store.boards.deleteWidget("test", widget.id);
+    expect(store.boards.getBoardWidget(second.id)).toEqual({
       ...second,
       position: 1,
       layout: { ...slot, height: 5 },
@@ -742,34 +753,44 @@ describe("Board layouts", () => {
     const { engine, request, first, second } = await boardFixture();
     const [left, right] = request.placements;
     await engine.handleRpc(user, rpc.boardsSetLayout, request);
-    engine.store.updateBoardWidget("test", second.id, { hidden: true });
+    engine.store.boards.updateBoardWidget("test", second.id, { hidden: true });
     const occupied = { ...right!.layout, column: 0, width: 12 };
     await engine.handleRpc(user, rpc.boardsSetLayout, {
       boardId: request.boardId,
-      expected: [{ ...right, position: 0, layout: engine.store.getBoardWidget(first.id)!.layout }],
+      expected: [
+        { ...right, position: 0, layout: engine.store.boards.getBoardWidget(first.id)!.layout },
+      ],
       placements: [{ ...right, layout: occupied }],
     });
-    const restored = engine.store.updateBoardWidget("test", second.id, { hidden: false });
+    const restored = engine.store.boards.updateBoardWidget("test", second.id, { hidden: false });
     expect(restored).toMatchObject({
       layout: { ...left!.layout, row: 1 },
       position: 1,
       hidden: false,
     });
-    expect(engine.store.getBoardWidget(first.id)).toMatchObject({ layout: occupied, position: 0 });
+    expect(engine.store.boards.getBoardWidget(first.id)).toMatchObject({
+      layout: occupied,
+      position: 0,
+    });
   });
 
   it("reserves automatic additions before restoring a widget on a mixed board", async () => {
     const { engine, request, first, second } = await boardFixture();
     await engine.handleRpc(user, rpc.boardsSetLayout, request);
-    engine.store.updateBoardWidget("test", first.id, { hidden: true });
-    const added = engine.store.placeBoardWidget("test", request.boardId, first.widgetId, "l");
+    engine.store.boards.updateBoardWidget("test", first.id, { hidden: true });
+    const added = engine.store.boards.placeBoardWidget(
+      "test",
+      request.boardId,
+      first.widgetId,
+      "l",
+    );
     const before = engine.store.getSnapshot().revision;
-    const restored = engine.store.updateBoardWidget("test", first.id, { hidden: false });
-    expect(engine.store.getBoardWidget(second.id)).toMatchObject({
+    const restored = engine.store.boards.updateBoardWidget("test", first.id, { hidden: false });
+    expect(engine.store.boards.getBoardWidget(second.id)).toMatchObject({
       position: 0,
       layout: request.placements[0]!.layout,
     });
-    expect(engine.store.getBoardWidget(added.id)).toMatchObject({
+    expect(engine.store.boards.getBoardWidget(added.id)).toMatchObject({
       position: 1,
       layout: { row: 0, column: 3, width: 6, height: 0 },
     });
@@ -792,24 +813,24 @@ describe("Board layouts", () => {
   it("keeps a reset board automatic when restoring a previously positioned widget", async () => {
     const { engine, request, first, second } = await boardFixture();
     await engine.handleRpc(user, rpc.boardsSetLayout, request);
-    engine.store.updateBoardWidget("test", second.id, { hidden: true });
+    engine.store.boards.updateBoardWidget("test", second.id, { hidden: true });
     const remaining = request.placements[1]!;
     await engine.handleRpc(user, rpc.boardsSetLayout, {
       boardId: request.boardId,
       expected: [
-        { ...remaining, position: 0, layout: engine.store.getBoardWidget(first.id)!.layout },
+        { ...remaining, position: 0, layout: engine.store.boards.getBoardWidget(first.id)!.layout },
       ],
       placements: [{ ...remaining, layout: null }],
     });
-    const restored = engine.store.updateBoardWidget("test", second.id, { hidden: false });
+    const restored = engine.store.boards.updateBoardWidget("test", second.id, { hidden: false });
     expect(restored).toMatchObject({ hidden: false, position: 1 });
     expect(restored).not.toHaveProperty("layout");
-    expect(engine.store.getBoardWidget(first.id)).toEqual(first);
+    expect(engine.store.boards.getBoardWidget(first.id)).toEqual(first);
   });
 
   it("checks the order of manual slots and allows undo to restore mixed automatic placements", async () => {
     const { engine, request, hidden } = await boardFixture();
-    const third = engine.store.updateBoardWidget("test", hidden.id, { hidden: false });
+    const third = engine.store.boards.updateBoardWidget("test", hidden.id, { hidden: false });
     const expected = [
       ...request.expected,
       { boardWidgetId: third.id, size: third.size, position: third.position, layout: null },
@@ -831,8 +852,10 @@ describe("Board layouts", () => {
     await expect(save([place(0, 0), place(1, null), place(2, 2)])).resolves.toHaveProperty(
       "revision",
     );
-    expect(engine.store.getBoardWidget(expected[1]!.boardWidgetId)).not.toHaveProperty("layout");
-    expect(engine.store.getBoardWidget(third.id)?.layout?.row).toBe(2);
+    expect(engine.store.boards.getBoardWidget(expected[1]!.boardWidgetId)).not.toHaveProperty(
+      "layout",
+    );
+    expect(engine.store.boards.getBoardWidget(third.id)?.layout?.row).toBe(2);
   });
 
   it("keeps activity in live feed order when several writes share a timestamp", async () => {
@@ -842,11 +865,13 @@ describe("Board layouts", () => {
     try {
       vi.setSystemTime("2099-01-01T00:00:00.000Z");
       for (const hidden of [true, false, true]) {
-        engine.store.updateBoardWidget("test", first.id, { hidden });
+        engine.store.boards.updateBoardWidget("test", first.id, { hidden });
       }
-      const entries = engine.feed.getDeltasSince(before.revision)!.flatMap(({ changes }) =>
-        changes.flatMap((change) => (change.kind === "activity" ? [change.value] : [])),
-      );
+      const entries = engine.feed
+        .getDeltasSince(before.revision)!
+        .flatMap(({ changes }) =>
+          changes.flatMap((change) => (change.kind === "activity" ? [change.value] : [])),
+        );
       expect(entries).toHaveLength(3);
       expect(new Set(entries.map(({ at }) => at)).size).toBe(1);
       expect(engine.store.getSnapshot().recentActivity).toEqual([
@@ -968,7 +993,7 @@ describe("Spaces", () => {
   it("opens one configuration Action per Project and clears it when a worker launches", async () => {
     const { engine, create } = await fixture({ requireWorkerModel: true });
     const { id: spaceId } = await create("Unconfigured models");
-    await engine.handleRpc(user, rpc.spacesAddMember, { spaceId, environmentId, projectId });
+    await engine.handleRpc(user, rpc.spacesLinkProject, { spaceId, environmentId, projectId });
     const token = await engine.orchestratorThreads.ensureOrchestratorWorkspace(spaceId);
     const launch = () =>
       engine.mcpServer.callTool(token, "echo_launch_thread", {
@@ -1002,14 +1027,14 @@ describe("Spaces", () => {
       },
     );
     await expect(launch()).resolves.toMatchObject({ outcome: "executed" });
-    expect(engine.store.getAction(blockers[0]!.id)?.status).toBe("resolved");
+    expect(engine.store.actions.getAction(blockers[0]!.id)?.status).toBe("resolved");
   });
 
   it("applies the saved worker choice and gates a one-off model change", async () => {
     const { engine, create, launchModels, launches } = await fixture();
     const admin = { ...user, scopes: [...user.scopes, AuthSettingsWriteScope] };
     const { id: spaceId } = await create("Worker models");
-    await engine.handleRpc(user, rpc.spacesAddMember, { spaceId, environmentId, projectId });
+    await engine.handleRpc(user, rpc.spacesLinkProject, { spaceId, environmentId, projectId });
     const token = await engine.orchestratorThreads.ensureOrchestratorWorkspace(spaceId);
     const choice = {
       instanceId: "codex",
@@ -1059,7 +1084,7 @@ describe("Spaces", () => {
       .actions.find(
         (action) => action.effect?.kind === "launch_thread" && action.effect.model === "third",
       )!;
-    await engine.handleRpc(user, rpc.spacesRemoveMember, { spaceId, environmentId, projectId });
+    await engine.handleRpc(user, rpc.spacesUnlinkProject, { spaceId, environmentId, projectId });
     await expect(
       engine.handleRpc(user, rpc.actionsResolve, {
         actionId: stale.id,
@@ -1201,7 +1226,7 @@ describe("Spaces", () => {
   it("expires Space decisions on deletion while preserving native requests", async () => {
     const { engine, create, shells } = await fixture();
     const { id: spaceId } = await create("Retiring");
-    await engine.handleRpc(user, rpc.spacesAddMember, { spaceId, environmentId, projectId });
+    await engine.handleRpc(user, rpc.spacesLinkProject, { spaceId, environmentId, projectId });
     const token = await engine.orchestratorThreads.ensureOrchestratorWorkspace(spaceId);
     await engine.mcpServer.callTool(token, "echo_propose_rule", {
       kind: "ask_before_steering",
@@ -1227,7 +1252,7 @@ describe("Spaces", () => {
       updatedAt: nowIso(),
     });
     await engine.mirror.pollEnvironment(environmentId);
-    const actions = engine.store.listActions({ spaceId, status: "open" });
+    const actions = engine.store.actions.listActions({ spaceId, status: "open" });
     expect(actions).toHaveLength(2);
     const proposal = actions.find((a) => a.source === "engine")!;
     const native = actions.find((a) => a.source === "t3_request")!;
@@ -1236,12 +1261,15 @@ describe("Spaces", () => {
       snoozedUntil: "2099-01-01T00:00:00.000Z",
     });
     await engine.handleRpc(user, rpc.spacesDelete, { spaceId });
-    expect(engine.store.getAction(proposal.id)).toMatchObject({
+    expect(engine.store.actions.getAction(proposal.id)).toMatchObject({
       spaceId: null,
       status: "expired",
       snoozedUntil: null,
     });
-    expect(engine.store.getAction(native.id)).toMatchObject({ spaceId: null, status: "open" });
+    expect(engine.store.actions.getAction(native.id)).toMatchObject({
+      spaceId: null,
+      status: "open",
+    });
   });
 
   it("supports empty Spaces, native icon modes, explicit ordering, pinning and ordered boards", async () => {
@@ -1273,7 +1301,7 @@ describe("Spaces", () => {
       await engine.handleRpc(user, rpc.spacesUpdate, { spaceId: first.id, icon });
       expect(engine.store.getSpace(first.id)?.icon).toEqual(icon);
     }
-    const current = engine.store.initializeBoard("user", first.id, "default");
+    const current = engine.store.boards.initializeBoard("user", first.id, "default");
     const board = (await engine.handleRpc(user, rpc.boardsCreate, {
       spaceId: first.id,
       title: "Focus",
@@ -1285,7 +1313,7 @@ describe("Spaces", () => {
       code: "conflict",
     });
     await expect(reorder([board.id, board.id])).rejects.toMatchObject({ code: "conflict" });
-    expect(engine.store.getBoard(board.id)?.position).toBe(1);
+    expect(engine.store.boards.getBoard(board.id)?.position).toBe(1);
     await expect(reorder([board.id, current.id])).resolves.toMatchObject([
       { id: board.id, position: 0 },
       { id: current.id, position: 1 },
@@ -1541,7 +1569,7 @@ describe("Spaces", () => {
       });
     }
     await manage();
-    expect(engine.store.getAction(action.id)).toMatchObject({
+    expect(engine.store.actions.getAction(action.id)).toMatchObject({
       spaceId,
       effect: { ...payload, message: expect.stringContaining("Proceed") },
       status: "open",
@@ -1583,7 +1611,7 @@ describe("Spaces", () => {
     await engine.mirror.pollEnvironment(environmentId);
     for (const reserved of ["echo_internal_root", "echo_helper_space_A", "old-internal"]) {
       await expect(
-        engine.handleRpc(user, rpc.spacesAddMember, {
+        engine.handleRpc(user, rpc.spacesLinkProject, {
           spaceId: first.id,
           environmentId,
           projectId: reserved,
@@ -1592,7 +1620,7 @@ describe("Spaces", () => {
     }
     for (const spaceId of [first.id, second.id]) {
       await expect(
-        engine.handleRpc(user, rpc.spacesAddMember, { spaceId, environmentId, projectId }),
+        engine.handleRpc(user, rpc.spacesLinkProject, { spaceId, environmentId, projectId }),
       ).resolves.toMatchObject({ spaceId, project: { environmentId, projectId } });
     }
     expect(engine.store.resolveThreadSpace(environmentId, threadId)).toBeNull();
@@ -1600,7 +1628,7 @@ describe("Spaces", () => {
     const secondToken = await engine.orchestratorThreads.ensureOrchestratorWorkspace(second.id);
     await expect(
       engine.mcpServer.callTool(firstToken, "echo_read_thread", { environmentId, threadId }),
-    ).rejects.toThrow(/Invariant I7/);
+    ).rejects.toThrow(/Scope violation/);
     await expect(
       engine.handleRpc(user, rpc.spacesSetThreadManaged, {
         spaceId: second.id,
@@ -1637,7 +1665,7 @@ describe("Spaces", () => {
     );
     await engine.mcpServer.callTool(secondToken, "echo_launch_thread", args);
     expect(launches).toMatchObject([{ kind: "launch_thread", projectId, group }]);
-    await engine.handleRpc(user, rpc.spacesRemoveMember, {
+    await engine.handleRpc(user, rpc.spacesUnlinkProject, {
       spaceId: second.id,
       environmentId,
       projectId,

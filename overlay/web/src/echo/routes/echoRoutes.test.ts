@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vite-plus/test";
 import type { EnvironmentId, SpaceId } from "@echo/contracts";
-import { useEchoMasterStore } from "../stores/echoMasterStore";
+import { useWorkspaceStore } from "../stores/workspaceStore";
 import { emptyProfile, withEntry } from "../stores/workspaceRegistry";
 import {
   boardDestination,
@@ -35,12 +35,12 @@ describe("echoRoutes", () => {
   });
 
   it("uses an internal router destination when preloading a restored workspace", () => {
-    const before = useEchoMasterStore.getState();
+    const before = useWorkspaceStore.getState();
     const id = "test-host" as EnvironmentId;
     const path = "/echo/spaces/one/orchestrator";
     try {
-      useEchoMasterStore.setState({
-        preferredMasterEnvironmentId: id,
+      useWorkspaceStore.setState({
+        preferredHostEnvironmentId: id,
         profile: { ...withEntry(emptyProfile, id, { path }), selected: id },
       });
       let destination: unknown;
@@ -51,7 +51,7 @@ describe("echoRoutes", () => {
       }
       expect(destination).toMatchObject({ options: { to: path, replace: true } });
     } finally {
-      useEchoMasterStore.setState(before);
+      useWorkspaceStore.setState(before);
     }
   });
 
@@ -224,10 +224,12 @@ describe("echoRoutes", () => {
     expect(orbitPathForDashboardPath("/echo/actions/act_1")).toBe("/echo/orbit/actions/act_1");
     expect(orbitPathForDashboardPath("/echo/orchestrator")).toBe("/echo/orbit");
     expect(orbitDestination("/echo/orchestrator")).toEqual({
-      href: "/echo/orbit", state: { echoOrbitConversation: true },
+      href: "/echo/orbit",
+      state: { echoOrbitConversation: true },
     });
     expect(orbitDestination("/echo/spaces/proj_1/orchestrator")).toEqual({
-      href: "/echo/orbit/spaces/proj_1", state: { echoOrbitConversation: true },
+      href: "/echo/orbit/spaces/proj_1",
+      state: { echoOrbitConversation: true },
     });
     expect(orbitDestination("/echo/spaces/proj_1")).toEqual({ href: "/echo/orbit/spaces/proj_1" });
     expect(orbitPathForDashboardPath("/echo/spaces/proj_1/orchestrator")).toBe(

@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vite-plus/test";
 import {
-  ECHO_SPEC_SHORTCUT_ITEMS,
+  SHORTCUT_ITEMS,
   dispatchEchoKey,
   isEditableOrModalActive,
   shouldIgnoreEchoKey,
@@ -42,8 +42,8 @@ function makeKeyEvent(
   } as unknown as KeyboardEvent;
 }
 
-describe("echoKeys (Spec 5.5)", () => {
-  it("dispatches all Spec 5.5 triage and navigation shortcuts on /echo/* routes", () => {
+describe("echoKeys", () => {
+  it("dispatches all triage and navigation shortcuts on /echo/* routes", () => {
     const handlers: Required<Omit<EchoKeyHandlers, "onToggleEvidence">> = {
       onNextAction: vi.fn(),
       onPrevAction: vi.fn(),
@@ -89,7 +89,7 @@ describe("echoKeys (Spec 5.5)", () => {
     expect(dispatchEchoKey(makeKeyEvent("X"), route, handlers)).toBe(true);
     expect(handlers.onExplainAction).toHaveBeenCalledTimes(1);
 
-    // E is primary snooze shortcut per Spec 5.5; S stays as secondary alias
+    // E is primary snooze shortcut; S stays as secondary alias
     expect(dispatchEchoKey(makeKeyEvent("e"), route, handlers)).toBe(true);
     expect(dispatchEchoKey(makeKeyEvent("s"), route, handlers)).toBe(true);
     expect(handlers.onSnooze).toHaveBeenCalledTimes(2);
@@ -125,10 +125,17 @@ describe("echoKeys (Spec 5.5)", () => {
       { tagName: "DIV", isContentEditable: true, closest: () => null },
       { tagName: "DIV", closest: (sel) => (sel.includes('[role="textbox"]') ? {} : null) },
       { tagName: "DIV", closest: (sel) => (sel.includes('[role="alertdialog"]') ? {} : null) },
-      { tagName: "DIV", getAttribute: (name) => (name === "contenteditable" ? "true" : null), closest: () => null },
+      {
+        tagName: "DIV",
+        getAttribute: (name) => (name === "contenteditable" ? "true" : null),
+        closest: () => null,
+      },
       { tagName: "DIV", closest: (sel) => (sel.includes('[role="dialog"]') ? {} : null) },
       { tagName: "DIV", closest: (sel) => (sel.includes('[data-slot="sheet-popup"]') ? {} : null) },
-      { tagName: "DIV", closest: (sel) => (sel.includes('[data-slot="combobox-popup"]') ? {} : null) },
+      {
+        tagName: "DIV",
+        closest: (sel) => (sel.includes('[data-slot="combobox-popup"]') ? {} : null),
+      },
       { tagName: "DIV", closest: (sel) => (sel.includes("[cmdk-root]") ? {} : null) },
     ];
 
@@ -140,7 +147,11 @@ describe("echoKeys (Spec 5.5)", () => {
   });
 
   it("allows held navigation keys but never confirms another action from a held or IME key", () => {
-    const handlers = { onConfirmRecommended: vi.fn(), onPickOption: vi.fn(), onNextAction: vi.fn() };
+    const handlers = {
+      onConfirmRecommended: vi.fn(),
+      onPickOption: vi.fn(),
+      onNextAction: vi.fn(),
+    };
     const route = "/echo/actions/a1";
     for (const key of ["Enter", "1"]) {
       expect(dispatchEchoKey(makeKeyEvent(key, { repeat: true }), route, handlers)).toBe(false);
@@ -189,8 +200,12 @@ describe("echoKeys (Spec 5.5)", () => {
     expect(dispatchEchoKey(makeKeyEvent("b", { altKey: true }), "/echo", handlers)).toBe(false);
 
     // Already-handled or IME-composing events are ignored
-    expect(dispatchEchoKey(makeKeyEvent("c", { defaultPrevented: true }), "/echo", handlers)).toBe(false);
-    expect(dispatchEchoKey(makeKeyEvent("c", { isComposing: true }), "/echo", handlers)).toBe(false);
+    expect(dispatchEchoKey(makeKeyEvent("c", { defaultPrevented: true }), "/echo", handlers)).toBe(
+      false,
+    );
+    expect(dispatchEchoKey(makeKeyEvent("c", { isComposing: true }), "/echo", handlers)).toBe(
+      false,
+    );
 
     expect(onToggleOrchestrator).not.toHaveBeenCalled();
     expect(onOpenBoard).not.toHaveBeenCalled();
@@ -198,10 +213,10 @@ describe("echoKeys (Spec 5.5)", () => {
   });
 
   it("publishes accurate shortcut reference copy using Echo Action vocabulary", () => {
-    const enterItem = ECHO_SPEC_SHORTCUT_ITEMS.find((item) => item.keys.includes("Enter"));
+    const enterItem = SHORTCUT_ITEMS.find((item) => item.keys.includes("Enter"));
     expect(enterItem?.label).toBe("Take recommended / first option");
 
-    for (const item of ECHO_SPEC_SHORTCUT_ITEMS) {
+    for (const item of SHORTCUT_ITEMS) {
       expect(item.label.toLowerCase()).not.toContain("decision");
       expect(item.label.toLowerCase()).not.toContain("decided");
     }

@@ -1,0 +1,67 @@
+---
+title: Machines and access
+description: Connect a workstation, give the host permission to run work, or invite a phone to review decisions.
+---
+
+Two connections can reach the same machine. **Connect this device** lets your app reach its Projects, threads and tools. **Allow workspace execution** lets the workspace host run work there. Each uses its own grant and network route. You can use either or both.
+
+![Environments view showing the Northlight studio workstation](/screenshots/environments.webp)
+
+*Start with Map to trace connections. Switch to List to inspect one machine and its permissions.*
+
+## Add a machine
+
+On a new worker desktop, choose **Set up this computer as a worker → Start local environment**. You can also connect an existing T3 Code environment. Make sure the intended repository and provider are installed there.
+
+1. In the target workspace open **Settings → Environments → Add machine**. Pick a known machine or **New machine**.
+2. Choose the access you need. For example, give the studio host execution on the build workstation. Give your laptop a direct connection only if you also want to open its native tools.
+3. Complete pairing. For execution, check **Address for workspace execution**. Use a route the host can reach over your LAN, VPN or configured HTTPS endpoint.
+4. Choose **Use saved connection** where supported. For **Use a separate pairing link**, create a fresh link on that machine with only orchestration read and operate permissions. Paste it in **Execution pairing link**.
+5. Confirm the machine and access. Look for **Ready** for workspace execution. Then [add the Project to the Space](/docs/spaces).
+
+A workspace administrator or a device with the required grant must authorize execution. On the local worker, **Start automatically when I sign in** controls that environment separately from any hosted workspaces.
+
+## Check both routes
+
+Open **Settings → Environments**. On a wide screen, select **List**. Smaller screens already show the list.
+
+![Environments in List view with the connected Studio workstation marked as the workspace host](/screenshots/environments-list.webp)
+
+*Workspace host identifies the machine coordinating work. Use Add machine when another computer should provide a Project or run an agent.*
+
+Use the arrow beside **Workspace host** or **Workspace execution** to open **Connection details**. Compare **Environment ID**, **Address**, **This device**, **Device permissions**, **Workspace permissions** and **Last seen by workspace**. Two machines with the same label can have different IDs. Some Project and provider details require direct access.
+
+| What you see | Next step |
+| --- | --- |
+| Connected on this device, execution disabled | Use **Allow execution** if this workspace should run work there. |
+| Local or tunnel only | Supply a route reachable from the host. A tunnel on your laptop can disappear when the laptop sleeps. |
+| Authorization expired | Check the machine's identity and use **Reauthorize**. |
+| Offline or reconnecting | Wake the machine, start the environment and check its network. Inspect the worker thread before repeating an interrupted request. |
+| Ready, no provider available | Open [Providers](/docs/providers) for that environment and check sign-in and model availability. |
+
+A failed execution check can leave a successful direct connection intact. If the host itself is offline, restore [host availability](/docs/troubleshooting#my-workspace-is-unavailable) first.
+
+## Invite a phone or browser
+
+![Workspace devices in Sharing and access with an Invite device button and no devices invited yet](/screenshots/sharing-access.webp)
+
+*Check the workspace name above the device list before you issue an invitation. Here the invitation would grant access to Northlight.*
+
+1. As an administrator, open **Settings → Sharing & access → Workspace devices → Invite device**.
+2. Give the device a recognizable name. The default invitation lets it read and operate the workspace. It excludes terminal and administrative permissions.
+3. Leave **Allow this device to add one execution machine** off for a review phone. The option lets that device authorize one machine, which must also grant access. Under **Optional direct connections**, choose only machines the device needs to reach directly.
+4. Select **Create invitation**. Open the **Workspace** link on the other device first. Use the QR code or pair with the code and reachable host address if needed. Open any direct links separately.
+
+Invitations are short-lived and single-use. Keep the link, code and QR image private. If a link is lost or expires, revoke the invitation and create another.
+
+![Echo on a phone with a decision open for review](/screenshots/mobile.webp)
+
+*Use the workspace invitation to review an Action on a phone. Execution stays on the authorized machine.*
+
+## Revoke access
+
+- **Lost phone or old browser** — In **Sharing & access → Workspace devices**, identify the device and choose **Revoke**. If direct grants remain, bring those machines online and select **Retry cleanup**. Check each direct session too.
+- **Retired execution machine** — In **Environments**, choose **Disable execution**. This leaves an independent direct device connection available. If cleanup is pending, retry it before authorizing again.
+- **Execution session still active** — On the device that issued the grant, use **Revoke execution session** if Echo can identify it. Otherwise ask the machine administrator to check sessions in **Sharing & access** and revoke the matching one. Check the environment ID before removing any session.
+
+A workspace invitation can be revoked independently of machine execution. If you need both removed, verify both lists.

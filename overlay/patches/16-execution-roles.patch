@@ -77,7 +77,7 @@ diff --git a/apps/server/src/orchestration-v2/Adapters/CodexAdapterV2.ts b/apps/
        // Catalogues can default summaries to "none", and turn/start overrides the user's config,
 @@ -1853,6 +1855,7 @@ const CODEX_T3_MCP_SERVERS: ReadonlySet<string> = new Set([
  const CODEX_DIRECT_ONLY_T3_TOOLS = [...McpProviderSession.CODEX_DIRECT_ONLY_T3_TOOLS];
- 
+
  interface CodexMcpServerNames {
 +  readonly unsafe?: boolean;
    /** The stdio servers, the ones Codex starts per thread. */
@@ -302,7 +302,7 @@ diff --git a/apps/server/src/ws.ts b/apps/server/src/ws.ts
 +++ b/apps/server/src/ws.ts
 @@ -2493,6 +2493,7 @@ export const layerWsRpc = (
          });
- 
+
          return {
 +          echoWorkerReportV1: true,
            environment:
@@ -364,7 +364,7 @@ diff --git a/apps/web/src/components/chat/useApplyThreadModelPick.ts b/apps/web/
  import { m } from "~/i18n/messages";
  import { RegistryContext } from "@effect/atom-react";
 @@ -16,6 +17,7 @@ import { stackedThreadToast, toastManager } from "../ui/toast";
- 
+
  /** Sets an existing thread's composer pick on the thread, so any next turn runs on it. */
  export function useApplyThreadModelPick() {
 +  const echo = useComposerHost();
@@ -399,19 +399,19 @@ diff --git a/packages/contracts/src/orchestrationV2.ts b/packages/contracts/src/
    ),
  });
 @@ -4686,6 +4687,7 @@ export type OrchestrationV2ThreadLaunchResult = typeof OrchestrationV2ThreadLaun
- 
+
  export const OrchestrationV2DispatchCommandResult = Schema.Struct({
    sequence: NonNegativeInt,
 +  runId: Schema.optionalKey(RunId),
  });
  export type OrchestrationV2DispatchCommandResult = typeof OrchestrationV2DispatchCommandResult.Type;
- 
+
 diff --git a/packages/contracts/src/server.ts b/packages/contracts/src/server.ts
 --- a/packages/contracts/src/server.ts
 +++ b/packages/contracts/src/server.ts
 @@ -1085,6 +1085,7 @@ export const ServerFeatureFlags = Schema.Struct({
  export type ServerFeatureFlags = typeof ServerFeatureFlags.Type;
- 
+
  export const ServerConfig = Schema.Struct({
 +  echoWorkerReportV1: Schema.optionalKey(Schema.Boolean),
    environment: ExecutionEnvironmentDescriptor,

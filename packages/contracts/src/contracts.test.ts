@@ -21,9 +21,19 @@ const decodeEchoSnapshot = Schema.decodeUnknownSync(EchoSnapshot);
 describe("@echo/contracts schemas & policy helpers", () => {
   it("keeps readable worker names and rejects native ID placeholders", () => {
     const id = "thread:project:one:two";
-    expect(workerThreadTitle("  Hub — PR #16\n  permissions ", id)).toBe("Hub — PR #16 permissions");
+    expect(workerThreadTitle("  Hub — PR #16\n  permissions ", id)).toBe(
+      "Hub — PR #16 permissions",
+    );
     expect(workerThreadTitle("Fix thread: C++ race", id)).toBe("Fix thread: C++ race");
-    for (const title of [undefined, " ", id, "New thread", "Untitled thread", `Review round 1 for ${id}`, "dc1f08cf-186f-427c-8a99-73106cf7cbe4"]) {
+    for (const title of [
+      undefined,
+      " ",
+      id,
+      "New thread",
+      "Untitled thread",
+      `Review round 1 for ${id}`,
+      "dc1f08cf-186f-427c-8a99-73106cf7cbe4",
+    ]) {
       expect(workerThreadTitle(title, id)).toBeNull();
     }
     expect(workerThreadTitle("opaque-worker", "opaque-worker")).toBeNull();
@@ -42,7 +52,7 @@ describe("@echo/contracts schemas & policy helpers", () => {
     }
   });
 
-  it("classifies all 6 effect kinds strictly into steer | publish | land (I6)", () => {
+  it("classifies all 6 effect kinds strictly into steer | publish | land", () => {
     expect(effectClassOf("launch_thread")).toBe("steer");
     expect(effectClassOf("send_message")).toBe("steer");
     expect(effectClassOf("settle_thread")).toBe("steer");

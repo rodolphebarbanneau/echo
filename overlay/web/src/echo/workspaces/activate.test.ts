@@ -6,14 +6,14 @@ import {
   rememberWorkspace,
   saveSetup,
   selectWorkspace,
-  useEchoMasterStore,
-  type EchoMasterProbeInfo,
-} from "../stores/echoMasterStore";
+  useWorkspaceStore,
+  type HostProbe,
+} from "../stores/workspaceStore";
 import { emptyProfile, readProfile, withEntry, writeProfile } from "../stores/workspaceRegistry";
 
 const first = "env-first" as EnvironmentId;
 const second = "env-second" as EnvironmentId;
-function host(id: EnvironmentId): EchoMasterProbeInfo {
+function host(id: EnvironmentId): HostProbe {
   return { status: "master", hello: { masterEnvironmentId: id } as EchoHello };
 }
 function storage() {
@@ -27,8 +27,8 @@ function storage() {
 
 beforeEach(() => {
   vi.stubGlobal("window", { localStorage: storage(), sessionStorage: storage() });
-  useEchoMasterStore.setState({
-    preferredMasterEnvironmentId: null,
+  useWorkspaceStore.setState({
+    preferredHostEnvironmentId: null,
     profile: emptyProfile,
     damaged: false,
   });
@@ -39,12 +39,12 @@ afterEach(() => {
 });
 
 it("ignores an earlier successful verification even if it finishes last", async () => {
-  const delayed = Promise.withResolvers<EchoMasterProbeInfo>();
+  const delayed = Promise.withResolvers<HostProbe>();
   const slow = activateVerifiedWorkspace(first, delayed.promise);
   expect(await activateVerifiedWorkspace(second, Promise.resolve(host(second)))).toBe("/echo");
   delayed.resolve(host(first));
   expect(await slow).toBeNull();
-  expect(useEchoMasterStore.getState().preferredMasterEnvironmentId).toBe(second);
+  expect(useWorkspaceStore.getState().preferredHostEnvironmentId).toBe(second);
 });
 
 it("does not restore forgotten hosts or override cancelled setup", async () => {
@@ -54,7 +54,7 @@ it("does not restore forgotten hosts or override cancelled setup", async () => {
   const next = activateVerifiedWorkspace(first, Promise.resolve(host(first)));
   saveSetup(null);
   expect(await next).toBeNull();
-  expect(useEchoMasterStore.getState().profile.entries).toEqual([]);
+  expect(useWorkspaceStore.getState().profile.entries).toEqual([]);
 });
 
 it("honors a sibling's removal before the storage event reaches this window", async () => {
@@ -63,7 +63,7 @@ it("honors a sibling's removal before the storage event reaches this window", as
   rememberWorkspace(first, { name: "Delayed metadata" });
   expect(await pending).toBeNull();
   expect(readProfile(window.localStorage).entries).toEqual([]);
-  expect(useEchoMasterStore.getState().preferredMasterEnvironmentId).toBeNull();
+  expect(useWorkspaceStore.getState().preferredHostEnvironmentId).toBeNull();
 });
 
 it("drops another window's device enrollment checkpoint when the desktop default changes", () => {
@@ -84,5 +84,5 @@ it("keeps the existing selection on a mismatched host identity", async () => {
   await expect(activateVerifiedWorkspace(second, Promise.resolve(host(first)))).rejects.toThrow(
     "verify",
   );
-  expect(useEchoMasterStore.getState().preferredMasterEnvironmentId).toBe(first);
+  expect(useWorkspaceStore.getState().preferredHostEnvironmentId).toBe(first);
 });

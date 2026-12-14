@@ -1,19 +1,37 @@
 import {
   SidebarOutline,
   useSectionRows,
-  type RowRenderer,
   type RowCommands,
+  type RowRenderer,
 } from "./SidebarOutline";
-import type { ActionCollection } from "../actions/actionOrigin";
+import type { SnoozePreset } from "../actions/ActionView.logic";
 import { useDetailSnooze, useOpenAction, useOpenActionQueue } from "../actions/useActionOrigin";
+import {
+  actionHeightBucket,
+  actionRowLayoutSignature,
+  createRowHeightSnapshot,
+  estimateActionCardHeightPx,
+  estimateGroupHeadingHeightPx,
+  lookupRowHeight,
+  mergeMeasuredRowHeights,
+  type ActionHeightBucket,
+  type RowHeightSnapshot,
+} from "./actionQueueWindow";
+import type { SortableOutlineHeightModel } from "./SortableOutline";
 import { useSidebarDisclosure } from "./sidebarDisclosure";
 import type { OutlineSection } from "./useSidebarOutline";
 import { useQueueAnchor } from "./useQueueAnchor";
-import { managedThreadKey } from "@echo/client-runtime/sync";
-import { ECHO_RPC_METHODS, type Action, type Goal, type SpaceId } from "@echo/contracts";
+import { managedThreadKey } from "@echo/client/sync";
+import {
+  ECHO_RPC_METHODS,
+  type Action,
+  type Goal,
+  type Space,
+  type SpaceId,
+} from "@echo/contracts";
 import { useNavigate } from "@tanstack/react-router";
 import { ClockIcon } from "lucide-react";
-import { useRef, useState, type MouseEvent } from "react";
+import { memo, useInsertionEffect, useRef, useState, type MouseEvent } from "react";
 import { useEcho } from "../EchoProvider";
 import { SnoozeMenu } from "../actions/SnoozeMenu";
 import { shortAge } from "../components/EchoBrand";
@@ -52,6 +70,31 @@ const DRAG_SURFACE =
 const ACCESSORY =
   "absolute end-1 top-0.5 text-sidebar-muted-foreground opacity-0 group-any-hover/row:opacity-100 focus-visible:opacity-100 data-popup-open:opacity-100 any-pointer-coarse:opacity-100 sm:top-1 group-data-[echo-grouped]/outline:top-1 sm:group-data-[echo-grouped]/outline:top-1.5 group-data-[echo-grouped]/outline:end-2.5 group-data-[echo-dragging]/outline:invisible group-data-[echo-carried]/outline:invisible";
 
+const OFFSCREEN_ACTION_CARD_IDLE = `${ROW} scroll-mt-9 truncate text-sm leading-5 font-medium rounded-lg border border-sidebar-border bg-sidebar-control-surface`;
+const OFFSCREEN_ACTION_CARD_SELECTED = `${ROW} scroll-mt-9 truncate text-sm leading-5 font-medium rounded-lg border border-transparent bg-sidebar-row-selected`;
+const OFFSCREEN_ACTION_GROUPED_IDLE = `${ROW} scroll-mt-9 truncate text-sm leading-5 font-medium rounded-md ps-3 ${IDLE_ROW}`;
+const OFFSCREEN_ACTION_GROUPED_SELECTED = `${ROW} scroll-mt-9 truncate text-sm leading-5 font-medium rounded-md ps-3 ${ACTIVE_ROW}`;
+
+function useStableFn<Args extends ReadonlyArray<unknown>, Result>(
+  fn: (...args: Args) => Result,
+): (...args: Args) => Result {
+  const latest = useRef(fn);
+  useInsertionEffect(() => {
+    latest.current = fn;
+  });
+  const [stable] = useState(
+    () =>
+      (...args: Args) =>
+        latest.current(...args),
+  );
+  return stable;
+}
+
+interface ActionHeightConfig {
+  readonly layout: SidebarRowLayout;
+  readonly hasDue: (key: string) => boolean;
+}
+
 function Section({
   name,
   spaceId,
@@ -60,6 +103,7 @@ function Section({
   label,
   children,
   searching,
+  actionHeightConfig,
 }: {
   readonly name: OutlineSection;
   readonly spaceId: SpaceId | null;
@@ -68,24 +112,105 @@ function Section({
   readonly label: string;
   readonly children: RowRenderer;
   readonly searching: boolean;
+  readonly actionHeightConfig?: ActionHeightConfig | undefined;
 }) {
-  const { activeMasterEnvironmentId } = useEcho();
+  const { activeHostEnvironmentId } = useEcho();
   const [open, setOpen] = useSidebarDisclosure(spaceId, name);
   const expanded = open || searching;
   const count = ids.length;
   const model = useSectionRows({ name, spaceId, ids, selected, searching });
-  const section = useQueueAnchor(
-    JSON.stringify([activeMasterEnvironmentId, spaceId, searching]),
-    name === "actions" ? model.rows.map((row) => row.key) : undefined,
+  const rowOrder = name === "actions" ? model.rows.map((row) => row.key) : undefined;
+  const syncScrollRef = useRef<(() => void) | null>(null);
+  const registerScrollSync = useStableFn((fn: (() => void) | null) => {
+    syncScrollRef.current = fn;
+  });
+  const [anchorHint, setAnchorHint] = useState<{
+    readonly scope: string;
+    readonly index: number;
+  } | null>(null);
+  const queueAnchor = useQueueAnchor(
+    JSON.stringify([activeHostEnvironmentId, spaceId, searching]),
+    rowOrder,
     expanded,
     name === "actions" ? selected : undefined,
     model.saved,
+    () => syncScrollRef.current?.(),
   );
+
+  const layoutSignature = actionHeightConfig
+    ? actionRowLayoutSignature(actionHeightConfig.layout)
+    : "";
+  const [heightSnapshot, setHeightSnapshot] = useState<RowHeightSnapshot>(() =>
+    createRowHeightSnapshot(layoutSignature),
+  );
+  const handleMeasureHeights = useStableFn(
+    (
+      context: { readonly signature: string; readonly width: number; readonly fontSize: number },
+      measurements: ReadonlyArray<{
+        readonly key: string;
+        readonly bucket: ActionHeightBucket;
+        readonly height: number;
+        readonly fallback: number;
+      }>,
+    ) => {
+      setHeightSnapshot((current) => mergeMeasuredRowHeights(current, context, measurements));
+    },
+  );
+
+  let heightModel: SortableOutlineHeightModel | undefined;
+  if (name === "actions" && actionHeightConfig) {
+    const { layout: actionLayout, hasDue } = actionHeightConfig;
+    const fontSize = heightSnapshot.fontSize;
+    const fallbacks: Record<ActionHeightBucket, number> = {
+      group: estimateGroupHeadingHeightPx(fontSize),
+      "card:plain": estimateActionCardHeightPx(actionLayout, {
+        grouped: false,
+        hasDue: false,
+        rootFontSize: fontSize,
+      }),
+      "card:due": estimateActionCardHeightPx(actionLayout, {
+        grouped: false,
+        hasDue: true,
+        rootFontSize: fontSize,
+      }),
+      "grouped:plain": estimateActionCardHeightPx(actionLayout, {
+        grouped: true,
+        hasDue: false,
+        rootFontSize: fontSize,
+      }),
+      "grouped:due": estimateActionCardHeightPx(actionLayout, {
+        grouped: true,
+        hasDue: true,
+        rootFontSize: fontSize,
+      }),
+    };
+    const getBucket = (row: (typeof model.rows)[number]): ActionHeightBucket =>
+      actionHeightBucket(
+        row.group !== null,
+        row.parent !== null,
+        row.group === null && hasDue(row.key),
+      );
+    const getFallbackHeight = (row: (typeof model.rows)[number]) => fallbacks[getBucket(row)];
+    heightModel = {
+      signature: layoutSignature,
+      getBucket,
+      getFallbackHeight,
+      estimateHeight: (row) => {
+        const bucket = getBucket(row);
+        return lookupRowHeight(heightSnapshot, layoutSignature, row.key, bucket, fallbacks[bucket]);
+      },
+      onMeasure: handleMeasureHeights,
+    };
+  }
+
   if (!count) return null;
+
+  const effectiveAnchorHint =
+    !searching && anchorHint !== null && anchorHint.scope === model.scope ? anchorHint.index : null;
 
   return (
     <section
-      ref={section}
+      ref={queueAnchor.ref}
       aria-label={label}
       data-sidebar-section={name}
       data-echo-search-hit={searching ? "" : undefined}
@@ -97,7 +222,13 @@ function Section({
         <CollapsibleSectionHeader
           data-sidebar-row={`section:${name}`}
           expanded={expanded}
-          onClick={() => setOpen(!open)}
+          onClick={() => {
+            if (name === "actions" && open && rowOrder) {
+              const index = queueAnchor.peekAnchorIndex(rowOrder);
+              setAnchorHint(index === null ? null : { scope: model.scope, index });
+            }
+            setOpen(!open);
+          }}
           disabled={searching}
           accessory={<span className="font-normal tabular-nums">{count}</span>}
         >
@@ -105,7 +236,13 @@ function Section({
         </CollapsibleSectionHeader>
       </div>
       {expanded && (
-        <SidebarOutline key={model.scope} model={model}>
+        <SidebarOutline
+          key={model.scope}
+          model={model}
+          anchorHint={effectiveAnchorHint}
+          onRegisterScrollSync={name === "actions" ? registerScrollSync : undefined}
+          heightModel={heightModel}
+        >
           {children}
         </SidebarOutline>
       )}
@@ -136,15 +273,17 @@ function SpaceRow({
   readonly parent: string | null;
 }) {
   const gt = useGT();
-  const { mutate, activeMasterEnvironmentId } = useEcho();
+  const { mutate, activeHostEnvironmentId } = useEcho();
   const { navigate, close } = useSidebarNavigation();
   const { space } = summary;
   const { id, pinned, orchestratorThreadId } = space;
   // The discovery list deliberately excludes internal projects. Read just this
   // Space's shell from the native store, without opening a detail subscription.
   const thread = useQuietThreadShell(
-    activeMasterEnvironmentId && orchestratorThreadId && !layout.hidden.some(({ id }) => id === "status")
-      ? scopeThreadRef(activeMasterEnvironmentId, orchestratorThreadId)
+    activeHostEnvironmentId &&
+      orchestratorThreadId &&
+      !layout.hidden.some(({ id }) => id === "status")
+      ? scopeThreadRef(activeHostEnvironmentId, orchestratorThreadId)
       : null,
   );
   const busy = useRef(false);
@@ -260,49 +399,64 @@ function GoalRow({
   );
 }
 
-function ActionRow({
+interface ActionRowProps {
+  readonly action: Action;
+  readonly space: Space | null;
+  readonly goal: Goal | null;
+  readonly parent: string | null;
+  readonly scoped: boolean;
+  readonly containLayout: boolean;
+  readonly selected: boolean;
+  readonly layout: SidebarRowLayout;
+  readonly thread: string | undefined;
+  readonly rootLabel: string;
+  readonly snoozeLabel: string;
+  readonly errorTitle: string;
+  readonly onOpen: (actionId: Action["id"]) => void;
+  readonly onSnooze: (action: Action, preset: SnoozePreset, selected: boolean) => Promise<void>;
+  readonly onMenuOpenChange: (key: string, open: boolean) => void;
+}
+
+const ActionRow = memo(function ActionRow({
   action,
+  space,
+  goal,
   parent,
-  collection,
+  scoped,
+  containLayout,
   selected,
   layout,
   thread,
-  spaceId,
-  count,
-}: {
-  readonly action: Action;
-  readonly parent: string | null;
-  readonly collection: ActionCollection;
-  readonly spaceId: SpaceId | null;
-  readonly count: number;
-  readonly selected: boolean;
-  readonly layout: SidebarRowLayout;
-  readonly thread?: string | undefined;
-}) {
-  const gt = useGT();
-  const { close } = useSidebarNavigation();
-  const openAction = useOpenAction();
-  const snoozeDetail = useDetailSnooze();
-  const { state, mutate } = useEcho();
-  const space = action.spaceId ? state.spaces.get(action.spaceId) : null;
-  const goal = findGoalForAction(state, action);
-  const context = [space?.name ?? gt`Root`, goal?.title, thread, action.summary]
+  rootLabel,
+  snoozeLabel,
+  errorTitle,
+  onOpen,
+  onSnooze,
+  onMenuOpenChange,
+}: ActionRowProps) {
+  const context = [space?.name ?? rootLabel, goal?.title, thread, action.summary]
     .filter(Boolean)
     .join(" · ");
   const [pending, setPending] = useState(false);
-  const [menuReady, setMenuReady] = useState(count <= 50);
+  const [menuReady, setMenuReady] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
   const busy = useRef(false);
-  const toggle = async (snoozedUntil: string) => {
+
+  const handleMenuOpenChange = (nextOpen: boolean) => {
+    setMenuOpen(nextOpen);
+    onMenuOpenChange(action.id, nextOpen);
+  };
+
+  const toggle = async (preset: SnoozePreset) => {
     if (busy.current) return;
     busy.current = true;
     setPending(true);
     try {
-      await mutate(ECHO_RPC_METHODS.actionsSnooze, { actionId: action.id, snoozedUntil });
+      await onSnooze(action, preset, false);
     } catch (error) {
       toastManager.add({
         type: "error",
-        title: gt`Could not update action`,
+        title: errorTitle,
         description: String(error),
       });
     } finally {
@@ -310,20 +464,16 @@ function ActionRow({
       setPending(false);
     }
   };
+
   return (
     <div
+      data-echo-row-surface=""
       className={cn(
         "group/row relative min-w-0",
         parent ? ["rounded-md", selected ? ACTIVE_ROW : IDLE_ROW] : ACTION_CARD,
         DRAG_SURFACE,
-        count > 50 && "[contain:layout_style]",
+        containLayout && "[contain:layout_style]",
       )}
-      onPointerEnter={(event) => {
-        if (event.pointerType === "mouse") setMenuReady(true);
-      }}
-      onFocusCapture={(event) => {
-        if (event.target.hasAttribute("data-sidebar-row")) setMenuReady(true);
-      }}
       aria-busy={pending}
     >
       <SharedTooltipTrigger
@@ -343,10 +493,7 @@ function ActionRow({
             data-sidebar-row={`action:${action.id}`}
             data-sidebar-parent={parent ?? "section:actions"}
             aria-current={selected ? "page" : undefined}
-            onClick={() => {
-              close();
-              openAction(action.id, { spaceId, collection });
-            }}
+            onClick={() => onOpen(action.id)}
           />
         }
       >
@@ -355,7 +502,7 @@ function ActionRow({
           action={action}
           thread={thread}
           space={space}
-          scoped={spaceId !== null}
+          scoped={scoped}
           goal={goal}
           age={shortAge(action.createdAt)}
         />
@@ -363,7 +510,7 @@ function ActionRow({
       {menuReady || menuOpen ? (
         <SnoozeMenu
           open={menuOpen}
-          onOpenChange={setMenuOpen}
+          onOpenChange={handleMenuOpenChange}
           disabled={pending}
           side="bottom"
           showShortcut={false}
@@ -371,7 +518,7 @@ function ActionRow({
           dueAt={goal?.dueAt}
           environmentId={action.environmentId}
           onSelectPreset={(preset) =>
-            selected ? void snoozeDetail(action, preset) : void toggle(preset.snoozedUntil)
+            selected ? void onSnooze(action, preset, true) : void toggle(preset)
           }
           triggerRender={
             <Button
@@ -379,7 +526,7 @@ function ActionRow({
               size="icon-xs"
               className={ACCESSORY}
               data-sidebar-action-for={`action:${action.id}`}
-              aria-label={gt`Snooze action`}
+              aria-label={snoozeLabel}
             />
           }
         />
@@ -387,13 +534,22 @@ function ActionRow({
         <Button
           size="icon-xs"
           variant="ghost-muted"
+          disabled={pending}
           className={ACCESSORY}
           data-sidebar-action-for={`action:${action.id}`}
-          aria-label={gt`Snooze action`}
+          aria-label={snoozeLabel}
           aria-haspopup="menu"
+          aria-expanded={false}
           onClick={() => {
             setMenuReady(true);
-            setMenuOpen(true);
+            handleMenuOpenChange(true);
+          }}
+          onKeyDown={(event) => {
+            if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+              event.preventDefault();
+              setMenuReady(true);
+              handleMenuOpenChange(true);
+            }
           }}
         >
           <ClockIcon className="size-3.5" />
@@ -401,7 +557,7 @@ function ActionRow({
       )}
     </div>
   );
-}
+});
 
 export function SidebarSections({
   spaceId,
@@ -415,11 +571,36 @@ export function SidebarSections({
   readonly layout: SidebarLayout;
 }) {
   const gt = useGT();
-  const { state, isInitialLoading } = useEcho();
+  const { state, mutate, isInitialLoading } = useEcho();
   const projects = useT3Projects();
   const { pathname } = useShownWorkspacePathname();
   const queue = useOpenActionQueue(spaceId);
+  const { close } = useSidebarNavigation();
+  const openAction = useOpenAction();
+  const snoozeDetail = useDetailSnooze();
+
+  const handleOpenAction = useStableFn((actionId: Action["id"]) => {
+    close();
+    openAction(actionId, { spaceId, collection: queue.collection });
+  });
+  const handleSnoozeAction = useStableFn(
+    async (action: Action, preset: SnoozePreset, isSelected: boolean) => {
+      if (isSelected) {
+        await snoozeDetail(action, preset);
+        return;
+      }
+      await mutate(ECHO_RPC_METHODS.actionsSnooze, {
+        actionId: action.id,
+        snoozedUntil: preset.snoozedUntil,
+      });
+    },
+  );
+
   if (isInitialLoading) return null;
+
+  const rootLabel = gt`Root`;
+  const snoozeLabel = gt`Snooze action`;
+  const actionErrorTitle = gt`Could not update action`;
 
   const { summaries, progress, threadTitles, goalsBySpace, threadProjects } = summarizeSidebar(
     state,
@@ -451,18 +632,19 @@ export function SidebarSections({
     action.threadId && action.environmentId
       ? managedThreadKey(action.environmentId, action.threadId)
       : "";
-  const pending = queue.actions.filter(
-    (action) =>
-      !needle ||
-      matches(
-        action.ask,
-        action.summary,
-        findGoalForAction(state, action)?.title,
-        threadTitles.get(threadKey(action)),
-        threadProjects.get(threadKey(action)),
-        action.spaceId ? state.spaces.get(action.spaceId)?.name : gt`Root`,
-      ),
-  );
+  const pending = needle
+    ? queue.actions.filter((action) => {
+        const key = threadKey(action);
+        return matches(
+          action.ask,
+          action.summary,
+          findGoalForAction(state, action)?.title,
+          key ? threadTitles.get(key) : undefined,
+          key ? threadProjects.get(key) : undefined,
+          action.spaceId ? state.spaces.get(action.spaceId)?.name : rootLabel,
+        );
+      })
+    : queue.actions;
   const selected = extractActionIdFromPath(pathname);
   const bySpace = new Map<string, SpaceSummary>(
     spaces.map((summary) => [summary.space.id, summary]),
@@ -489,6 +671,14 @@ export function SidebarSections({
     !spaceId && needle && layout.sections.includes("spaces")
       ? layout.sections.flatMap((id) => (id === "spaces" ? [id, "goals"] : [id]))
       : layout.sections;
+  const actionHeightConfig: ActionHeightConfig = {
+    layout: layout.actionRow,
+    hasDue: (key) => {
+      const action = byAction.get(key);
+      return Boolean(action && findGoalForAction(state, action)?.dueAt);
+    },
+  };
+  const containActionLayout = pending.length > 50;
 
   return (
     <div className="shrink-0">
@@ -537,19 +727,53 @@ export function SidebarSections({
               selected={selected}
               ids={pending.map((action) => action.id)}
               searching={!!needle}
+              actionHeightConfig={actionHeightConfig}
             >
-              {(row) => {
+              {(row, _menu, renderState) => {
                 const action = byAction.get(row.key)!;
+                const isSelected = selected === action.id;
+                if (!renderState.hydrated) {
+                  return (
+                    <button
+                      type="button"
+                      className={
+                        row.parent
+                          ? isSelected
+                            ? OFFSCREEN_ACTION_GROUPED_SELECTED
+                            : OFFSCREEN_ACTION_GROUPED_IDLE
+                          : isSelected
+                            ? OFFSCREEN_ACTION_CARD_SELECTED
+                            : OFFSCREEN_ACTION_CARD_IDLE
+                      }
+                      style={{ height: renderState.placeholderHeight }}
+                      aria-keyshortcuts="Shift+F10 Alt+ArrowUp Alt+ArrowDown Alt+ArrowLeft Alt+ArrowRight"
+                      data-sidebar-row={`action:${action.id}`}
+                      data-sidebar-parent={row.parent ?? "section:actions"}
+                      aria-current={isSelected ? "page" : undefined}
+                      onClick={() => handleOpenAction(action.id)}
+                    >
+                      {action.ask}
+                    </button>
+                  );
+                }
+                const key = threadKey(action);
                 return (
                   <ActionRow
                     parent={row.parent}
                     action={action}
-                    collection={queue.collection}
+                    space={action.spaceId ? (state.spaces.get(action.spaceId) ?? null) : null}
+                    goal={findGoalForAction(state, action)}
                     layout={layout.actionRow}
-                    count={pending.length}
-                    spaceId={spaceId}
-                    thread={threadTitles.get(threadKey(action))}
-                    selected={selected === action.id}
+                    containLayout={containActionLayout}
+                    scoped={spaceId !== null}
+                    thread={key ? threadTitles.get(key) : undefined}
+                    selected={isSelected}
+                    rootLabel={rootLabel}
+                    snoozeLabel={snoozeLabel}
+                    errorTitle={actionErrorTitle}
+                    onOpen={handleOpenAction}
+                    onSnooze={handleSnoozeAction}
+                    onMenuOpenChange={renderState.onMenuOpenChange}
                   />
                 );
               }}

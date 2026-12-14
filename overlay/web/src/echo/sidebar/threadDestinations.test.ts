@@ -7,7 +7,7 @@ import {
   partitionDestinations,
   splitProjectGroups,
 } from "./threadDestinations";
-import { internalProjectKeys, publicThreads } from "./workspaces";
+import { internalProjectKeys, publicThreads } from "./internalProjects";
 
 const env = "a" as EnvironmentId;
 const remote = "b" as EnvironmentId;
@@ -105,7 +105,10 @@ describe("New thread", () => {
   });
 
   it("does not suppress a worker's native threads sharing the ID of an internal project", () => {
-    const hidden = internalProjectKeys([{ ...member, workspaceRoot: "/root/.echo/orchestrators/root" }, other]);
+    const hidden = internalProjectKeys([
+      { ...member, workspaceRoot: "/root/.echo/orchestrators/root" },
+      other,
+    ]);
     expect(publicThreads([local, worker], hidden)).toEqual([worker]);
     const threads = [local, worker];
     expect(publicThreads(threads, new Set())).toBe(threads);

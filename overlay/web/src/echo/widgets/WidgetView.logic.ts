@@ -23,9 +23,11 @@ export function mergeWidgetFiles(
 export function selectWidgetSourceFile(files: WidgetFiles, activeFile: string): string {
   if (Object.hasOwn(files, activeFile)) return activeFile;
   const names = Object.keys(files);
-  return names.find((name) => /^index\.tsx?$/u.test(name))
-    ?? names.find((name) => /^widget\.tsx?$/u.test(name))
-    ?? names.find((name) => name.startsWith("index.") || name.startsWith("widget."))
-    ?? names[0]
-    ?? "index.ts";
+  return (
+    names.find((name) => /^index\.tsx?$/u.test(name)) ??
+    names.find((name) => /^widget\.tsx?$/u.test(name)) ??
+    names.find((name) => name.startsWith("index.") || name.startsWith("widget.")) ??
+    names[0] ??
+    "index.ts"
+  );
 }

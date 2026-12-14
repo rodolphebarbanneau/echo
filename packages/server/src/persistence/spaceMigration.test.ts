@@ -10,7 +10,8 @@ import { afterEach, describe, expect, it } from "vite-plus/test";
 import { ChangeFeed } from "../api/ChangeFeed.ts";
 import { ECHO_MIGRATIONS } from "./migrations.ts";
 import { OrchestrationDatabase } from "./OrchestrationDatabase.ts";
-import { canonicalJson, OrchestrationStore, sha256Hex } from "./OrchestrationStore.ts";
+import { canonicalJson, sha256Hex } from "../recordIdentity.ts";
+import { OrchestrationStore } from "./OrchestrationStore.ts";
 
 const decodeSnapshot = Schema.decodeSync(EchoSnapshot);
 const date = "2026-07-14T08:03:00.000Z";
@@ -104,7 +105,7 @@ function open(file: string) {
   return new OrchestrationStore(database, new ChangeFeed());
 }
 
-describe("Alpha 5 → Spaces", () => {
+describe("Migrate project-scoped work to Spaces", () => {
   it("preserves native references, history, widget settings and both orchestrators", () => {
     const { file, backups } = alphaFive();
     const store = open(file);
@@ -192,9 +193,9 @@ describe("Alpha 5 → Spaces", () => {
       subjectType: "space",
       detail: { projectId: "native", note: "project.member_added" },
     });
-    expect(() => store.getCachedMutation("retry", ECHO_RPC_METHODS.spacesCreate, "user:a")).toThrow(
-      /already completed/,
-    );
+    expect(() =>
+      store.mutations.getCachedMutation("retry", ECHO_RPC_METHODS.spacesCreate, "user:a"),
+    ).toThrow(/already completed/);
     expect(store.database.db.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
     store.database.close();
     expect(open(file).getSnapshot()).toEqual(state);

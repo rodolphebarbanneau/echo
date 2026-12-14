@@ -76,7 +76,7 @@ export const ActionStep = Schema.Struct({
   choices: Schema.optionalKey(Schema.Array(ActionStepChoice)),
   /** Choice steps accept a typed alternative by default, just like T3 questions. */
   allowCustomAnswer: Schema.optionalKey(Schema.Boolean),
-  /** For `secret` steps: links to T3 Code's native secret request on the worker; Echo never holds the value (I9). */
+  /** For `secret` steps: links to T3 Code's native secret request on the worker; Echo never holds the value. */
   secretRequestId: Schema.optionalKey(Schema.String),
   secretLabel: Schema.optionalKey(Schema.String),
 });

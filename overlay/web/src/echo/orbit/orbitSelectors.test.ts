@@ -1,5 +1,5 @@
-import { threadAssignmentKey } from "@echo/client-runtime/sync";
-import { emptyEchoState, type EchoClientState } from "@echo/client-runtime/sync";
+import { resolveGoalWindowStart, selectSpaceTabs } from "./spacePresentation";
+import { emptyEchoState, threadAssignmentKey, type EchoClientState } from "@echo/client/sync";
 import type {
   Action,
   ActionId,
@@ -273,7 +273,7 @@ describe("buildOrbitWorldModel", () => {
     const state = makeBaseState();
     const world = buildOrbitWorldModel(state, [], t3Projects, []);
     expect(world.isEmptyRoot).toBe(true);
-    expect(world.masterEnvName).toBe("Studio Mac");
+    expect(world.hostName).toBe("Studio Mac");
     expect(world.headline).toBe("Echo is ready on Studio Mac.");
     expect(world.looseSpace).toBeNull();
     expect(world.headlineLinks).toEqual([]);
@@ -591,6 +591,46 @@ describe("buildOrbitWorldModel", () => {
   });
 });
 
+describe("Orbit Space navigation", () => {
+  it("keeps decisions accessible without counting snoozed actions as open", () => {
+    const action = makeAction("later", { spaceId: SPACE_A, status: "snoozed" });
+    const world = buildOrbitWorldModel(
+      {
+        ...makeBaseState(),
+        spaces: new Map([[SPACE_A, makeSpace(SPACE_A, "Alpha")]]),
+        actions: new Map([[action.id, action]]),
+      },
+      [],
+      [],
+      [],
+    );
+    const space = world.spacesById.get(SPACE_A)!;
+    expect(selectSpaceTabs(space, "threads")).toEqual({
+      hasAnySpaceActions: true,
+      visibleTabs: [
+        { id: "actions", label: "Actions", count: 0 },
+        { id: "goals", label: "Goals", count: 0 },
+      ],
+      effectiveSpaceTab: "actions",
+    });
+    expect(selectSpaceTabs({ ...space, snoozedActions: [] }, "actions").effectiveSpaceTab).toBe(
+      "goals",
+    );
+  });
+
+  it("reveals a focused goal with the smallest shift, clamping after removals", () => {
+    const goals = Array.from({ length: 12 }, (_, i) => ({ id: String(i) as GoalId }));
+    expect(resolveGoalWindowStart(goals, 0, goals[10]!.id)).toEqual({
+      maxWindowStart: 4,
+      effectiveGoalWindowStart: 3,
+    });
+    expect(resolveGoalWindowStart(goals, 4, goals[2]!.id).effectiveGoalWindowStart).toBe(2);
+    expect(
+      resolveGoalWindowStart(goals.slice(0, 5), 4, goals[11]!.id).effectiveGoalWindowStart,
+    ).toBe(0);
+  });
+});
+
 describe("orbitLayoutStore", () => {
   const originalWindow = globalThis.window;
   let layoutStore: ReturnType<typeof createOrbitLayoutStore>;
@@ -607,6 +647,21 @@ describe("orbitLayoutStore", () => {
     } else {
       vi.stubGlobal("window", originalWindow);
     }
+  });
+
+  it("keeps both migration sources if storage silently discards a layout", () => {
+    const storage = window.localStorage;
+    const source = JSON.stringify({ layoutMode: "order", clusters: [] });
+    const scope = JSON.stringify([ENV_MASTER, null, "spaces"]);
+    const outline = JSON.stringify({ [scope]: [SPACE_A] });
+    storage.setItem("echo_orbit_layout_v1", source);
+    storage.setItem(sidebarOutlineKey, outline);
+    storage.setItem = () => {};
+    const migrated = readPersistedOrbitLayout(orbitLayoutStorageKey(ENV_MASTER));
+    expect(migrated.layoutMode).toBe("order");
+    expect(migrated.spaceOutline).toEqual([SPACE_A]);
+    expect(storage.getItem("echo_orbit_layout_v1")).toBe(source);
+    expect(storage.getItem(sidebarOutlineKey)).toBe(outline);
   });
 
   it("migrates manual layouts once, retaining a user cluster named Idle and removing synthetic entries", () => {

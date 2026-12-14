@@ -1,0 +1,260 @@
+/* ==========================================================================
+   Orbit inherits theme tokens from T3 Code under .ob-root and .ob-pick.
+   ========================================================================== */
+
+.ob-root {
+  --u: 10px;
+
+  /* Surface, ink & line tokens bridged to T3 Code CSS variables */
+  --ob-bg: var(--background);
+  --ob-fg: var(--foreground);
+  --ob-mfg: color-mix(in srgb, var(--foreground) 72%, var(--background));
+  --ob-label: var(--muted-foreground);
+  --ob-card: var(--card);
+  --ob-pop: var(--popover);
+  --ob-raised: var(--card);
+  --ob-tile: color-mix(in srgb, var(--foreground) 3.5%, var(--background));
+  --ob-tile-hover: color-mix(in srgb, var(--foreground) 7%, var(--background));
+  --ob-hover: var(--accent, color-mix(in srgb, var(--foreground) 6%, transparent));
+  --ob-active: color-mix(in srgb, var(--foreground) 11%, transparent);
+  --ob-border: var(--border);
+  --ob-input: var(--input, color-mix(in srgb, var(--foreground) 18%, transparent));
+  --ob-outline: color-mix(in srgb, var(--foreground) 15%, transparent);
+  --ob-track: color-mix(in srgb, var(--foreground) 12%, transparent);
+  --ob-primary: var(--primary);
+  --ob-ring: var(--ring, var(--primary));
+  --ob-font-sans: var(--font-sans, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif);
+  --ob-font-mono: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace);
+  --ob-ease: cubic-bezier(0.22, 1, 0.36, 1);
+  --ob-shadow: 0 18px 46px -20px rgb(0 0 0 / 55%), 0 2px 10px -2px rgb(0 0 0 / 22%);
+
+  /* Vivid signal hues — kept at full strength in dark, light, and custom themes */
+  --ob-amber: #ffb000;
+  --ob-amber-ink: var(--warning-foreground);
+  --ob-red: #ff4322;
+  --ob-red-ink: var(--destructive-foreground);
+  --ob-green: #10d67a;
+  --ob-green-ink: var(--success-foreground);
+  --ob-emerald: #10d67a;
+  --ob-blue: #3d7bff;
+  --ob-blue-ink: var(--info-foreground);
+  --ob-indigo: #3d7bff;
+  --ob-purple: #a64dff;
+  --ob-violet: #a64dff;
+  --ob-sky: var(--foreground);
+  --ob-step: color-mix(in srgb, var(--foreground) 48%, var(--background));
+  --ob-faint: color-mix(in srgb, var(--foreground) 38%, var(--background));
+
+  position: relative;
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  overflow: hidden;
+  background: var(--ob-bg);
+  color: var(--ob-fg);
+  font-family: var(--ob-font-sans);
+  font-size: calc(var(--u) * 1.6);
+  line-height: 1.3;
+  isolation: isolate;
+}
+
+.ob-root *,
+.ob-root *::before,
+.ob-root *::after {
+  box-sizing: border-box;
+}
+
+/* Keep the reset at zero specificity, including the native button exclusion. */
+:where(.ob-root)
+  :where(
+    .ob-crumb button,
+    .ob-top-btn,
+    .ob-allb,
+    .ob-then-btn,
+    .ob-lost,
+    .ob-disc,
+    .ob-act-mark,
+    .ob-act-pile,
+    .ob-act-badge,
+    .ob-tt,
+    .ob-head-btn,
+    .ob-plus-btn,
+    .ob-pgl button,
+    .ob-tab,
+    .ob-tabs button,
+    .ob-row,
+    .ob-check-row,
+    .ob-choice,
+    .ob-sug,
+    .ob-cap
+  ):where(:not([data-slot="button"])) {
+  font: inherit;
+  color: inherit;
+  background: none;
+  border: 0;
+  padding: 0;
+  margin: 0;
+  cursor: pointer;
+}
+
+.ob-root button:not([data-slot="button"]):not([data-action-composer-mode]):not([data-echo-floating-composer] *):focus-visible,
+.ob-root input:not(.ob-head-input):not([data-board-rename-input] *):not([data-slot="input"]):not([data-echo-floating-composer] *):focus-visible,
+.ob-root textarea:not([data-echo-floating-composer] *):focus-visible {
+  outline: 2px solid var(--ob-ring);
+  outline-offset: 2px;
+}
+
+.ob-root .ob-crumb input:focus-visible,
+.ob-root .ob-head-input:focus-visible,
+.ob-root [data-board-rename-input] input:focus-visible {
+  outline: none;
+}
+
+.ob-root.fs {
+  position: fixed;
+  inset: 0;
+  z-index: 49;
+}
+
+.ob-root.board-mode {
+  background: transparent;
+}
+
+.ob-root.board-mode .ob-svg,
+.ob-root.board-mode .ob-nodes,
+.ob-root.board-mode .ob-stage-wrap {
+  display: none;
+}
+
+.ob-main {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  overflow: hidden;
+  transition:
+    opacity 0.32s var(--ob-ease),
+    filter 0.32s var(--ob-ease),
+    transform 0.32s var(--ob-ease);
+}
+
+.ob-root.is-chat-open .ob-main {
+  opacity: 0.2;
+  filter: blur(18px);
+  transform: scale(0.985);
+  pointer-events: none;
+  user-select: none;
+}
+
+.ob-board-host {
+  position: absolute;
+  inset: var(--workspace-topbar-height, 52px) 0 0 0;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  font-size: initial;
+}
+
+.ob-empty-root {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: calc(var(--u) * 4);
+}
+
+.ob-empty-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: calc(var(--u) * 1.6);
+  max-width: calc(var(--u) * 56);
+}
+
+.ob-empty-card h1 {
+  margin: 0;
+  font-size: calc(var(--u) * 3.4);
+  line-height: 1.15;
+  font-weight: 600;
+  letter-spacing: -0.024em;
+  color: var(--ob-fg);
+  text-wrap: balance;
+}
+
+.ob-empty-card p {
+  margin: 0;
+  font-size: calc(var(--u) * 1.65);
+  line-height: 1.5;
+  color: var(--ob-label);
+  text-wrap: pretty;
+}
+
+.ob-root.dragging,
+.ob-root.dragging .ob-disc,
+.ob-root.dragging .ob-node-label,
+.ob-root.dragging .ob-head-btn,
+.ob-canvas.dragging,
+.ob-canvas.dragging .ob-disc,
+.ob-canvas.dragging .ob-node-label,
+.ob-canvas.dragging .ob-head-btn {
+  cursor: grabbing !important;
+}
+
+.ob-root.dragging .ob-tt:not(.is-persistent),
+.ob-root.dragging .ob-tip,
+.ob-canvas.dragging .ob-tt:not(.is-persistent),
+.ob-canvas.dragging .ob-tip {
+  opacity: 0 !important;
+  pointer-events: none !important;
+}
+
+/* Tone utility classes scoped to Orbit (vivid fills on badges, theme-aware ink on text) */
+.ob-root .t-amber,
+.ob-root .t-ask {
+  color: var(--ob-amber);
+}
+.ob-root .t-red,
+.ob-root .t-bad {
+  color: var(--ob-red);
+}
+.ob-root .t-green,
+.ob-root .t-emerald,
+.ob-root .t-ok {
+  color: var(--ob-green);
+}
+.ob-root .t-blue,
+.ob-root .t-indigo,
+.ob-root .t-wait {
+  color: var(--ob-blue);
+}
+.ob-root .t-amber:not(.ob-act-mark):not(.ob-act-pile-dot),
+.ob-root .t-ask:not(.ob-act-mark):not(.ob-act-pile-dot) {
+  color: var(--ob-amber-ink);
+}
+.ob-root .t-red:not(.ob-act-mark):not(.ob-act-pile-dot),
+.ob-root .t-bad:not(.ob-act-mark):not(.ob-act-pile-dot) {
+  color: var(--ob-red-ink);
+}
+.ob-root .t-green:not(.ob-act-mark):not(.ob-act-pile-dot),
+.ob-root .t-emerald:not(.ob-act-mark):not(.ob-act-pile-dot),
+.ob-root .t-ok:not(.ob-act-mark):not(.ob-act-pile-dot) {
+  color: var(--ob-green-ink);
+}
+.ob-root .t-blue:not(.ob-act-mark):not(.ob-act-pile-dot),
+.ob-root .t-indigo:not(.ob-act-mark):not(.ob-act-pile-dot),
+.ob-root .t-wait:not(.ob-act-mark):not(.ob-act-pile-dot) {
+  color: var(--ob-blue-ink);
+}
+.ob-root .t-purple,
+.ob-root .t-violet {
+  color: var(--ob-purple);
+}
+.ob-root .t-sky,
+.ob-root .t-run {
+  color: var(--ob-sky);
+}
+.ob-root .t-muted {
+  color: var(--ob-label);
+}

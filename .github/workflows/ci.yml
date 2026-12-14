@@ -13,6 +13,32 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  website:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Set up Node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "26.14.0"
+          cache: npm
+          cache-dependency-path: site/package-lock.json
+
+      - name: Verify the static website, search and documentation
+        working-directory: site
+        env:
+          NEXT_TELEMETRY_DISABLED: "1"
+        run: |
+          npm ci
+          npm test
+          npm run build
+          npm run check
+          npx --no-install playwright install chromium
+          npm run test:browser
+
   verify:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -38,17 +64,28 @@ jobs:
           node -v
           vp --version
 
+      - name: Verify the isolated upstream candidate inputs
+        run: node --test scripts/sync-upstream.test.ts
+
       - name: Apply Echo overlay and install workspace
         run: node scripts/overlay.ts apply
 
-      - name: Verify branding & desktop identity hygiene (Gate G12)
+      - name: Verify branding & desktop identity hygiene
         run: node scripts/check-branding.ts
 
       - name: Verify overlay patch budget & boundary
-        run: node scripts/overlay.ts check
+        run: |
+          node scripts/overlay.ts check
+          node scripts/check-architecture.ts
+          node scripts/overlay.ts inventory > .build/overlay-inventory.json
 
       - name: Build Echo server and web bundle
-        run: node scripts/run-in-build.ts --filter t3 build
+        run: |
+          node scripts/run-in-build.ts --filter t3 build
+          node scripts/performance/bundle.ts --out .build/bundle-metrics.json
+
+      - name: Check formatting of maintained TypeScript
+        run: npm run fmt:check
 
       - name: Run Echo strict lint gate
         run: node scripts/lint.ts
@@ -70,7 +107,7 @@ jobs:
       - name: Verify offline Master and service startup
         run: |
           bash scripts/ci-offline.sh node scripts/verify-live-smoke.ts
-          bash scripts/ci-offline.sh node --test scripts/service.test.mjs
+          bash scripts/ci-offline.sh node --test scripts/service.test.ts
 
       - name: Verify native sidebar, command palette and shortcut integration
         run: bash scripts/ci-offline.sh node scripts/run-in-build.ts test:native

@@ -1,4 +1,4 @@
-import { selectFleetEnvironments } from "@echo/client-runtime/state/fleet";
+import { selectFleetEnvironments } from "@echo/client/state/fleet";
 import {
   ECHO_RPC_METHODS,
   echoProviderReady,
@@ -76,17 +76,15 @@ export function LocalWorkerSettings() {
           />
         }
       />
-      {primaryId &&
-        echo.activeMasterEnvironmentId &&
-        primaryId !== echo.activeMasterEnvironmentId && (
-          <LocalExecution key={echo.activeMasterEnvironmentId} environmentId={primaryId} />
-        )}
+      {primaryId && echo.activeHostEnvironmentId && primaryId !== echo.activeHostEnvironmentId && (
+        <LocalExecution key={echo.activeHostEnvironmentId} environmentId={primaryId} />
+      )}
     </>
   );
 }
 
 function LocalExecution({ environmentId }: { readonly environmentId: EnvironmentId }) {
-  const { activeMasterLabel, state } = useEcho();
+  const { activeHostLabel, state } = useEcho();
   const { mayAdd } = useMachinePermissions();
   const [open, setOpen] = useState(false);
   const status = state.environments.get(environmentId)?.status;
@@ -94,7 +92,7 @@ function LocalExecution({ environmentId }: { readonly environmentId: Environment
   return (
     <SettingsRow
       title="Allow workspace to run work here"
-      description={`Give ${state.hello?.workspaceName ?? activeMasterLabel} permission to assign work to this computer.`}
+      description={`Give ${state.hello?.workspaceName ?? activeHostLabel} permission to assign work to this computer.`}
       control={
         <Button variant="outline" size="sm" onClick={() => setOpen(true)}>
           {status === "auth_failed" ? "Reauthorize" : "Allow execution"}
@@ -221,11 +219,11 @@ function ConnectDevice({ machine }: { readonly machine: FleetEnvironment }) {
 export function MachineAccess({ environmentId }: { readonly environmentId: EnvironmentId }) {
   const echo = useOptionalEcho();
   if (!echo) return null;
-  return <MachineAccessRow key={echo.activeMasterEnvironmentId} environmentId={environmentId} />;
+  return <MachineAccessRow key={echo.activeHostEnvironmentId} environmentId={environmentId} />;
 }
 
 function MachineAccessRow({ environmentId }: { readonly environmentId: EnvironmentId }) {
-  const { activeMasterEnvironmentId, state, mutate } = useEcho();
+  const { activeHostEnvironmentId, state, mutate } = useEcho();
   const { online, admin, mayAdd } = useMachinePermissions();
   const [details, setDetails] = useState(false);
   const [setup, setSetup] = useState(false);
@@ -237,7 +235,7 @@ function MachineAccessRow({ environmentId }: { readonly environmentId: Environme
   const machine = record?.status === "removed" ? undefined : record;
   if (!direct && !machine) return null;
   const name = direct?.label ?? machine?.name;
-  const host = environmentId === activeMasterEnvironmentId || machine?.role === "master";
+  const host = environmentId === activeHostEnvironmentId || machine?.role === "master";
   const pending = machine?.status === "revocation_pending";
   const expired = machine?.status === "auth_failed";
 
@@ -252,7 +250,7 @@ function MachineAccessRow({ environmentId }: { readonly environmentId: Environme
     setBusy(true);
     try {
       const result = await mutate<{ removed: boolean; pending: boolean }>(
-        ECHO_RPC_METHODS.fleetRemoveWorker,
+        ECHO_RPC_METHODS.fleetRemoveMachine,
         { environmentId, expectedSessionSecretRef: machine?.sessionSecretRef },
       );
       toastManager.add({
@@ -313,14 +311,14 @@ function MachineAccessRow({ environmentId }: { readonly environmentId: Environme
           <p role="status">Execution is disabled. Echo retries credential cleanup automatically.</p>
           {admin &&
           online &&
-          activeMasterEnvironmentId &&
+          activeHostEnvironmentId &&
           direct?.connection.phase === "connected" &&
           canListSessions &&
           canRevokeSessions ? (
             <ExecutionCleanup
               key={machine.sessionSecretRef}
               environmentId={environmentId}
-              workspaceId={activeMasterEnvironmentId}
+              workspaceId={activeHostEnvironmentId}
               name={machine.name}
               disabled={busy}
               retry={disable}

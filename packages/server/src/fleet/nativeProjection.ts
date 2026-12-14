@@ -6,7 +6,7 @@ import {
 } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import { acceptsStepAnswer, workerThreadTitle } from "@echo/contracts";
 import type { ActionStep, EffectPayload, EnvironmentId, RunId, ThreadId } from "@echo/contracts";
-import { sha256Hex } from "../persistence/OrchestrationStore.ts";
+import { sha256Hex } from "../recordIdentity.ts";
 import { isPrivateSetup, redactCredentials } from "../redaction.ts";
 import { isoAt } from "../time.ts";
 import type {
@@ -302,10 +302,15 @@ function record(value: unknown): Row {
 export function needsPendingHistory(projection: Row, summary: unknown): boolean {
   const head = record(summary);
   const cards = collectTurnItems(projection);
-  if (head.userOnly === true && !cards.some((item) => item.id === head.id)) return true;
+  const cardIds = head.userOnly === true ? new Set<unknown>() : null;
+  const cardRequestIds = new Set<unknown>();
+  for (const item of cards) {
+    if (cardIds && item.id !== undefined) cardIds.add(item.id);
+    if (item.requestId !== undefined) cardRequestIds.add(item.requestId);
+  }
+  if (cardIds && !cardIds.has(head.id)) return true;
   return rows(projection.runtimeRequests).some(
-    (request) =>
-      request.status === "pending" && !cards.some((item) => item.requestId === request.id),
+    (request) => request.status === "pending" && !cardRequestIds.has(request.id),
   );
 }
 
@@ -319,22 +324,18 @@ function requestCard(
   title: string,
   workflow: boolean,
   summary: Row,
-  items: ReadonlyArray<Row>,
-  subagents: readonly Row[],
+  cardsByRequestId: ReadonlyMap<string, Row>,
+  subagentsById: ReadonlyMap<unknown, Row>,
 ): GatewayPendingRequest {
   const requestId = String(summary.id ?? summary.requestId ?? "");
-  const card = items.find(
-    (item) =>
-      item.requestId === requestId &&
-      (item.type === "approval_request" || item.type === "user_input_request"),
-  );
+  const card = cardsByRequestId.get(requestId);
   const request = extractPendingRequestDetail(title, workflow, summary, {
     turnItems: card ? [card] : [],
   });
   const capability = record(summary.responseCapability);
-  const related = subagents.find(
-    (agent) => agent.id === card?.nodeId || agent.id === summary.nodeId,
-  );
+  const related =
+    (card?.nodeId !== undefined ? subagentsById.get(card.nodeId) : undefined) ??
+    (summary.nodeId !== undefined ? subagentsById.get(summary.nodeId) : undefined);
   const metadata = {
     ...(typeof card?.runId === "string" ? { runId: card.runId as RunId } : {}),
     ...(typeof related?.id === "string" ? { subagentId: related.id } : {}),
@@ -393,9 +394,30 @@ function requestCard(
   return { ...request, ...metadata, supportsFeedback: capability.supportsFeedback === true };
 }
 
-function pendingCards(title: string, workflow: boolean, projection: Row, summary?: Row) {
-  const items = collectTurnItems(projection);
-  const subagents = rows(projection.subagents);
+function pendingCards(
+  title: string,
+  workflow: boolean,
+  projection: Row,
+  summary?: Row,
+  precollectedItems?: ReadonlyArray<Row>,
+) {
+  const items = precollectedItems ?? collectTurnItems(projection);
+  const subagentsById = new Map<unknown, Row>();
+  for (const agent of rows(projection.subagents)) {
+    if (agent.id !== undefined && !subagentsById.has(agent.id)) {
+      subagentsById.set(agent.id, agent);
+    }
+  }
+  const cardsByRequestId = new Map<string, Row>();
+  for (const item of items) {
+    if (
+      (item.type === "approval_request" || item.type === "user_input_request") &&
+      typeof item.requestId === "string" &&
+      !cardsByRequestId.has(item.requestId)
+    ) {
+      cardsByRequestId.set(item.requestId, item);
+    }
+  }
   const pending = rows(projection.runtimeRequests).filter(
     (req) => req.status === "pending" && typeof req.id === "string",
   );
@@ -404,22 +426,28 @@ function pendingCards(title: string, workflow: boolean, projection: Row, summary
       title,
       workflow,
       summary && summary.id === req.id && privatePrompt(summary) ? { ...req, userOnly: true } : req,
-      items,
-      subagents,
+      cardsByRequestId,
+      subagentsById,
     ),
   );
   // Secret and link prompts are waiting turn items, not runtime requests.
   // Never project a URL, a secret value or question metadata from those cards.
-  const live = new Set(
-    rows(projection.runs)
-      .filter((run) => ["running", "starting", "preparing", "waiting"].includes(String(run.status)))
-      .map((run) => run.id),
-  );
-  const latestUser = iso(projection.latestUserAuthoredMessageAt);
-  const movedOnAt = rows(projection.runs).reduce((last, run) => {
-    const requested = run.status === "completed" ? iso(run.requestedAt) : null;
-    return requested && requested > last ? requested : last;
-  }, latestUser ?? "");
+  const live = new Set<unknown>();
+  let movedOnAt = iso(projection.latestUserAuthoredMessageAt) ?? "";
+  for (const run of rows(projection.runs)) {
+    const status = String(run.status);
+    if (
+      status === "running" ||
+      status === "starting" ||
+      status === "preparing" ||
+      status === "waiting"
+    ) {
+      live.add(run.id);
+    } else if (status === "completed") {
+      const requested = iso(run.requestedAt);
+      if (requested && requested > movedOnAt) movedOnAt = requested;
+    }
+  }
   for (const item of items) {
     if (item.status !== "waiting" || typeof item.id !== "string") continue;
     if (item.type === "secret_request" && !live.has(item.runId)) continue;
@@ -435,7 +463,7 @@ function pendingCards(title: string, workflow: boolean, projection: Row, summary
     // A native private card can be outside the bounded history window. Only
     // supplement real runtime requests if the projection could not be read.
     if (summary.userOnly === true || !Array.isArray(projection.runtimeRequests)) {
-      cards.push(requestCard(title, workflow, summary, items, subagents));
+      cards.push(requestCard(title, workflow, summary, cardsByRequestId, subagentsById));
     }
   }
   return cards;
@@ -582,28 +610,34 @@ function localRuns(threadId: ThreadId, projection: Row): Row[] {
     .sort((a, b) => Number(a.ordinal) - Number(b.ordinal));
 }
 
+const isAnswerItem = (item: Row) =>
+  item.streaming !== true &&
+  item.status !== "streaming" &&
+  (item.phase == null || item.phase === "final_answer") &&
+  item.delivery !== "async";
+
 /** An empty final message is distinct from a missing or still streaming one. */
-function replyForRun(projection: Row, threadId: ThreadId, run: Row): string | undefined {
-  const local = (row: Row) =>
-    row.runId === run.id && (row.threadId == null || row.threadId === threadId);
-  const items = collectTurnItems(projection).filter(
-    (item) => item.type === "assistant_message" && local(item),
-  );
-  const isAnswer = (item: Row) =>
-    item.streaming !== true &&
-    item.status !== "streaming" &&
-    (item.phase == null || item.phase === "final_answer") &&
-    item.delivery !== "async";
-  const answer =
-    items.findLast((item) => item.phase === "final_answer" && isAnswer(item)) ??
-    items.findLast(isAnswer);
+function replyFromIndexed(
+  items: ReadonlyArray<Row>,
+  messages: ReadonlyArray<Row>,
+): string | undefined {
+  let finalAnswer: Row | undefined;
+  let fallbackAnswer: Row | undefined;
+  for (let i = items.length - 1; i >= 0; i--) {
+    const item = items[i]!;
+    if (!isAnswerItem(item)) continue;
+    if (!fallbackAnswer) fallbackAnswer = item;
+    if (item.phase === "final_answer") {
+      finalAnswer = item;
+      break;
+    }
+  }
+  const answer = finalAnswer ?? fallbackAnswer;
   if (answer && typeof answer.text === "string" && !answer.textOmitted) return answer.text;
-  const messages = rows(projection.messages);
   const message = messages.findLast(
     (candidate) =>
-      local(candidate) &&
       candidate.role === "assistant" &&
-      isAnswer(candidate) &&
+      isAnswerItem(candidate) &&
       !candidate.textOmitted &&
       typeof candidate.text === "string" &&
       (answer
@@ -611,6 +645,38 @@ function replyForRun(projection: Row, threadId: ThreadId, run: Row): string | un
         : !items.some((item) => !item.messageId || item.messageId === candidate.id)),
   );
   return typeof message?.text === "string" ? message.text : undefined;
+}
+
+function replyForRun(
+  projection: Row,
+  threadId: ThreadId,
+  run: Row,
+  precollectedItems?: ReadonlyArray<Row>,
+  precollectedMessages?: ReadonlyArray<Row>,
+): string | undefined {
+  const runId = run.id;
+  const allItems = precollectedItems ?? collectTurnItems(projection);
+  const items: Row[] = [];
+  for (const item of allItems) {
+    if (
+      item.type === "assistant_message" &&
+      item.runId === runId &&
+      (item.threadId == null || item.threadId === threadId)
+    ) {
+      items.push(item);
+    }
+  }
+  const allMessages = precollectedMessages ?? rows(projection.messages);
+  const messages: Row[] = [];
+  for (const candidate of allMessages) {
+    if (
+      candidate.runId === runId &&
+      (candidate.threadId == null || candidate.threadId === threadId)
+    ) {
+      messages.push(candidate);
+    }
+  }
+  return replyFromIndexed(items, messages);
 }
 
 function boundedEnd(text: string, end: number) {
@@ -622,7 +688,7 @@ function boundedEnd(text: string, end: number) {
 function submittedOutput(value: unknown) {
   if (value === undefined) return {};
   const encoded = JSON.stringify(value);
-  if (new TextEncoder().encode(encoded).length > 32_768) return { nativeOutputOmitted: true };
+  if (Buffer.byteLength(encoded, "utf8") > 32_768) return { nativeOutputOmitted: true };
   const nativeOutput: unknown = JSON.parse(encoded, (key, field: unknown) => {
     if (/(?:password|secret|token|api[_-]?key|authorization)$/iu.test(key)) return "[redacted]";
     return typeof field === "string" ? redactCredentials(field) : field;
@@ -637,18 +703,25 @@ export function workerRunSelection(
   const all = localRuns(query.threadId, projection);
   // Two different runs cannot own the same ordinal (and vice versa). In
   // particular, never advance a checkpoint past an ambiguous adopted run.
-  if (
-    new Set(all.map((run) => run.id)).size !== all.length ||
-    new Set(all.map((run) => run.ordinal)).size !== all.length
-  )
-    return { runs: [], incomplete: true };
-  const end = all.find((run) => run.id === query.through);
-  if (!end || !Number.isSafeInteger(end.ordinal)) return { runs: [], incomplete: true };
+  const seenIds = new Set<unknown>();
+  const seenOrdinals = new Set<unknown>();
+  let end: Row | undefined;
+  let previous: Row | undefined;
+  let adopted: Row | undefined;
   const last = query.after;
-  const previous = last && all.find((run) => run.id === last.runId);
+  for (const run of all) {
+    if (seenIds.has(run.id) || seenOrdinals.has(run.ordinal)) {
+      return { runs: [], incomplete: true };
+    }
+    seenIds.add(run.id);
+    seenOrdinals.add(run.ordinal);
+    if (run.id === query.through) end = run;
+    if (last && run.id === last.runId) previous = run;
+    if (query.adoptRunId && run.id === query.adoptRunId) adopted = run;
+  }
+  if (!end || !Number.isSafeInteger(end.ordinal)) return { runs: [], incomplete: true };
   // Before the first checkpoint only backfill recent native executions. A known
   // cursor instead drains every missed turn in consecutive bounded batches.
-  const adopted = query.adoptRunId && all.find((run) => run.id === query.adoptRunId);
   if (query.adoptRunId && !adopted) return { runs: [], incomplete: true };
   const floor =
     query.firstOrdinal != null
@@ -702,12 +775,40 @@ export function captureWorkerRuns(
     )
       messages.set(userMessageId, (messages.get(userMessageId) ?? 0) + 1);
   }
+  const itemsByRun = new Map<unknown, Row[]>();
+  for (const item of collectTurnItems(projection)) {
+    if (
+      item.type === "assistant_message" &&
+      (item.threadId == null || item.threadId === query.threadId)
+    ) {
+      let list = itemsByRun.get(item.runId);
+      if (!list) {
+        list = [];
+        itemsByRun.set(item.runId, list);
+      }
+      list.push(item);
+    }
+  }
+  const messagesByRun = new Map<unknown, Row[]>();
+  for (const candidate of rows(projection.messages)) {
+    if (
+      candidate.role === "assistant" &&
+      (candidate.threadId == null || candidate.threadId === query.threadId)
+    ) {
+      let list = messagesByRun.get(candidate.runId);
+      if (!list) {
+        list = [];
+        messagesByRun.set(candidate.runId, list);
+      }
+      list.push(candidate);
+    }
+  }
   return runs.map((run) => {
     const status = mapT3ShellStatus(String(run.status));
     if (status !== "completed" && status !== "failed" && status !== "cancelled") {
       throw new Error("Cannot capture an active worker run.");
     }
-    const answer = replyForRun(projection, query.threadId, run);
+    const answer = replyFromIndexed(itemsByRun.get(run.id) ?? [], messagesByRun.get(run.id) ?? []);
     const raw = redactCredentials(answer ?? "");
     const output = record(run.output).value;
     const submitted = submittedOutput(output);
@@ -766,7 +867,10 @@ export function nativeThreadDigest(
   if (runId !== undefined && !target)
     throw new Error("The requested execution is unavailable in this thread.");
   const targetId = runIdOf(target?.id);
-  const raw = target ? redactCredentials(replyForRun(projection, threadId, target) ?? "") : "";
+  const allTurnItems = collectTurnItems(projection);
+  const raw = target
+    ? redactCredentials(replyForRun(projection, threadId, target, allTurnItems) ?? "")
+    : "";
   const start = Number.isSafeInteger(offset) ? Math.max(0, offset) : 0;
   const limit = start + Math.min(64_000, Math.max(1, Math.floor(maxChars)));
   const safeEnd = boundedEnd(raw, limit);
@@ -789,7 +893,7 @@ export function nativeThreadDigest(
         for (const file of rows(checkpoint.files)) rememberFile(file);
       }
     }
-    for (const item of collectTurnItems(projection)) {
+    for (const item of allTurnItems) {
       if (item.runId !== targetId || (item.threadId != null && item.threadId !== threadId))
         continue;
       if (
@@ -829,9 +933,13 @@ export function nativeThreadDigest(
     totalChars: raw.length,
     truncated: start > 0 || end < raw.length,
     nextOffset: end < raw.length ? end : null,
-    pendingRequests: pendingCards(title, Boolean(thread.workflowRun), projection).filter(
-      (request) => runId === undefined || request.runId === runId,
-    ),
+    pendingRequests: pendingCards(
+      title,
+      Boolean(thread.workflowRun),
+      projection,
+      undefined,
+      allTurnItems,
+    ).filter((request) => runId === undefined || request.runId === runId),
     changedFiles: [...fileMap.values()],
     pullRequests,
   };

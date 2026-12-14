@@ -1,3 +1,4 @@
+import { msg } from "gt-react";
 import type { OrchestratorWork, ScopedThreadRef, SpaceId } from "@echo/contracts";
 import { echoProviderReady } from "@echo/contracts";
 import {
@@ -47,10 +48,10 @@ import {
   ThreadDetailsUsage,
   findLatestTaskList,
   getClientSettings,
+  getTriggerDisplayModelName,
   primaryServerKeybindingsAtom,
   resolveShortcutCommand,
   scopeThreadRef,
-  t3Msg,
   updateClientSettings,
   useAtomValue,
   useClientSettings,
@@ -68,15 +69,15 @@ import {
 import { detailsLayout, editDetails, type DetailId } from "./detailsLayout";
 
 const catalog = [
-  { id: "orchestrator", group: null, label: t3Msg("Orchestrator") },
-  { id: "workers", group: null, label: t3Msg("Workers") },
-  { id: "actions", group: null, label: t3Msg("Actions") },
-  { id: "goals", group: null, label: t3Msg("Goals") },
-  { id: "sideChats", group: null, label: t3Msg("Side chats") },
-  { id: "tasks", group: null, label: t3Msg("Agent tasks") },
-  { id: "usage", group: null, label: t3Msg("Usage limits") },
-  { id: "context", group: null, label: t3Msg("Context window") },
-  { id: "automation", group: null, label: t3Msg("Automation") },
+  { id: "orchestrator", group: null, label: msg("Orchestrator") },
+  { id: "workers", group: null, label: msg("Workers") },
+  { id: "actions", group: null, label: msg("Actions") },
+  { id: "goals", group: null, label: msg("Goals") },
+  { id: "sideChats", group: null, label: msg("Side chats") },
+  { id: "tasks", group: null, label: msg("Agent tasks") },
+  { id: "usage", group: null, label: msg("Usage limits") },
+  { id: "context", group: null, label: msg("Context window") },
+  { id: "automation", group: null, label: msg("Automation") },
 ] as const;
 
 interface Props {
@@ -88,7 +89,8 @@ interface Props {
 }
 
 type Surface = Parameters<Props["onOpenSurface"]>[0];
-type Controls = PanelLayoutControlsProps & Required<Pick<PanelLayoutControlsProps, "threadPanelPopoverHandle">>;
+type Controls = PanelLayoutControlsProps &
+  Required<Pick<PanelLayoutControlsProps, "threadPanelPopoverHandle">>;
 
 /** Only full-stage conversations opt into the embedded ChatView's details slot. */
 export interface OrchestratorDetailsSlot {
@@ -104,11 +106,13 @@ function changeLayout(edit: Parameters<typeof editDetails>[1]) {
 
 /** Keep the card in ChatCanvas for native sizing, density and inline persistence.
  * Only the toggle belongs in the conversation's external header. */
-export function OrchestratorDetails(props: Props & {
-  readonly threadRef: ScopedThreadRef;
-  readonly controls: Controls;
-  readonly header: HTMLElement;
-}) {
+export function OrchestratorDetails(
+  props: Props & {
+    readonly threadRef: ScopedThreadRef;
+    readonly controls: Controls;
+    readonly header: HTMLElement;
+  },
+) {
   const gt = useGT();
   const m = useMessages();
   const owner = useOwnerWindow();
@@ -306,8 +310,10 @@ function DetailsContent({
   const projection = useQuietThreadProjection(threadRef)?.projection ?? null;
   const model = projection?.thread.modelSelection ?? shell?.modelSelection;
   const selectedProvider = providers?.find((provider) => provider.instanceId === model?.instanceId);
-  const unavailable = providers && model && (!echoProviderReady(selectedProvider) ||
-    !selectedProvider?.models.some((entry) => !entry.isLegacy && entry.slug === model.model));
+  const catalogModel = selectedProvider?.models.find(
+    (entry) => entry.slug === model?.model && !entry.isLegacy,
+  );
+  const unavailable = providers && model && (!echoProviderReady(selectedProvider) || !catalogModel);
   const items = useQuietThreadVisibleTurnItems(threadRef);
   const session = projection?.providerThreads.find(
     (t) => t.id === projection.thread.activeProviderThreadId,
@@ -368,12 +374,26 @@ function DetailsContent({
           {master?.label ?? gt`Unavailable`}
         </Entry>
         <Entry icon={CpuIcon} label={gt`Model`}>
-          {model ? formatModelSlugName(model.model) : gt`Connecting…`}
+          {catalogModel
+            ? getTriggerDisplayModelName(catalogModel, selectedProvider?.driver)
+            : model
+              ? formatModelSlugName(model.model)
+              : gt`Connecting…`}
         </Entry>
-        {unavailable && <Entry icon={Settings2Icon} label={gt`Configure providers`}
-          onClick={() => void navigate({to: "/settings/providers", search: {machine: threadRef.environmentId}})}>
-          {gt`Choose Claude Code or Codex`}
-        </Entry>}
+        {unavailable && (
+          <Entry
+            icon={Settings2Icon}
+            label={gt`Configure providers`}
+            onClick={() =>
+              void navigate({
+                to: "/settings/providers",
+                search: { machine: threadRef.environmentId },
+              })
+            }
+          >
+            {gt`Choose Claude Code or Codex`}
+          </Entry>
+        )}
       </ThreadDetailsSection>
     ),
     workers: (

@@ -1,4 +1,4 @@
-import { selectSpaceGoals } from "@echo/client-runtime/state/goals";
+import { selectSpaceGoals } from "@echo/client/state/goals";
 import type { Goal, SpaceId } from "@echo/contracts";
 import { useNavigate } from "@tanstack/react-router";
 import { CircleCheckIcon, CirclePauseIcon, CirclePlusIcon, TargetIcon } from "lucide-react";

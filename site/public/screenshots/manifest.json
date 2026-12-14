@@ -1,0 +1,330 @@
+{
+  "generator": "scripts/capture.ts",
+  "command": "node scripts/capture.ts",
+  "scenario": "loftline-2.4-staged-rollout",
+  "workspace": "Northlight",
+  "provider": "simulated",
+  "storyDate": "2027-03-09",
+  "appearance": {
+    "colorScheme": "dark",
+    "locale": "en-US",
+    "timeZone": "UTC"
+  },
+  "format": {
+    "type": "webp",
+    "quality": 90,
+    "effort": 6
+  },
+  "versions": {
+    "echo": "0.1.0-alpha.9",
+    "node": "26.14.0",
+    "browser": "156.0.8078.4"
+  },
+  "captures": [
+    {
+      "name": "orbit",
+      "file": "orbit.webp",
+      "width": 2880,
+      "height": 1800,
+      "viewport": {
+        "width": 1440,
+        "height": 900,
+        "deviceScaleFactor": 2
+      },
+      "route": "/echo/orbit",
+      "alt": "Echo's Orbit view. Six Spaces sit on a dark canvas, each ringed by the progress of its Goals, with the decisions that wait on the person orbiting the Space they belong to.",
+      "caption": "Orbit shows every Space at once and puts what waits on you first.",
+      "bytes": 88716,
+      "sha256": "692091855ec3901fc87a72b00acb8225f8934e8b495601346a54d26b9ac9ccf7"
+    },
+    {
+      "name": "space",
+      "file": "space.webp",
+      "width": 2880,
+      "height": 1800,
+      "viewport": {
+        "width": 1440,
+        "height": 900,
+        "deviceScaleFactor": 2
+      },
+      "route": "/echo/orbit/spaces/:space",
+      "alt": "The Loftline Space in Orbit, with its two Goals, their checks and the three decisions that wait on the person.",
+      "caption": "Open a Space to see its Goals, the checks behind them and what is blocking each one.",
+      "bytes": 107572,
+      "sha256": "b3d1ab65c757f2c72394b03650c9975df755ce2b550ca6610d21c08e285fec5c"
+    },
+    {
+      "name": "board",
+      "file": "board.webp",
+      "width": 2880,
+      "height": 1800,
+      "viewport": {
+        "width": 1440,
+        "height": 900,
+        "deviceScaleFactor": 2
+      },
+      "route": "/echo",
+      "alt": "The Root Board, a grid of widgets that summarises pending Actions, Goals and recent activity across all Spaces.",
+      "caption": "The Root Board gathers every Space into one page of widgets.",
+      "bytes": 194240,
+      "sha256": "573cae949e7f6c35dec5713b470d22842fe972be3e18fd249e52bd105ef914bc"
+    },
+    {
+      "name": "space-board",
+      "file": "space-board.webp",
+      "width": 2880,
+      "height": 1800,
+      "viewport": {
+        "width": 1440,
+        "height": 900,
+        "deviceScaleFactor": 2
+      },
+      "route": "/echo/spaces/:space",
+      "alt": "The Loftline Space Board with the Space's pending Actions, Goals and workers.",
+      "caption": "Each Space has its own Board, scoped to that Space's work.",
+      "bytes": 154296,
+      "sha256": "debcedcc2a0961f425ca779ea3a432028f84385b1c0feee08b12d003821a4ca1"
+    },
+    {
+      "name": "goal",
+      "file": "goal.webp",
+      "width": 2880,
+      "height": 1800,
+      "viewport": {
+        "width": 1440,
+        "height": 900,
+        "deviceScaleFactor": 2
+      },
+      "route": "/echo/spaces/:space/goals/:goal",
+      "alt": "The Goal “Ship Loftline 2.4 with the new renderer” with four checks. Two are met with their proof, one waits on an approval and one is open.",
+      "caption": "A Goal is done when its checks are met, and every check shows its proof.",
+      "bytes": 169918,
+      "sha256": "01f83e4ae71f8b3c1c40020f13e63194dab3ceef6f5bdb897284373e60f72132"
+    },
+    {
+      "name": "approval",
+      "file": "approval.webp",
+      "width": 2880,
+      "height": 1800,
+      "viewport": {
+        "width": 1440,
+        "height": 900,
+        "deviceScaleFactor": 2
+      },
+      "route": "/echo/actions/:act",
+      "alt": "An approval Action asking whether to start the staged rollout of Loftline 2.4, with a benchmark table comparing versions 2.3 and 2.4 as evidence.",
+      "caption": "An approval arrives with the evidence behind it and a recommended answer.",
+      "bytes": 167128,
+      "sha256": "20816e3387e9c79c871409d8f2b1a85bf563f2a7ef120b50230b865fee988641"
+    },
+    {
+      "name": "questions",
+      "file": "questions.webp",
+      "width": 2880,
+      "height": 1800,
+      "viewport": {
+        "width": 1440,
+        "height": 900,
+        "deviceScaleFactor": 2
+      },
+      "route": "/echo/actions/:act",
+      "alt": "A multi-step Action for the Kestrel Space. The first of three questions asks what share of production traffic Loftline 2.4 should take first.",
+      "caption": "When a decision has several parts, Echo asks them one step at a time.",
+      "bytes": 130388,
+      "sha256": "03d8a542f2a8514fda92299089692cfd2917162e8b136aa4e4b871beb34dc87b"
+    },
+    {
+      "name": "ask-first",
+      "file": "ask-first.webp",
+      "width": 2880,
+      "height": 1800,
+      "viewport": {
+        "width": 1440,
+        "height": 900,
+        "deviceScaleFactor": 2
+      },
+      "route": "/echo/actions/:act",
+      "alt": "The rollout approval with an Ask first exchange. The person asked what happens to people who are editing during a rollback, and Echo answered before any decision was made.",
+      "caption": "Ask first lets you question an Action without answering it.",
+      "bytes": 187206,
+      "sha256": "86b782058b4a6cf09528e0240e7e97b691eef0e0e70cbd854e02bf5e5cd1d837"
+    },
+    {
+      "name": "orchestrator",
+      "file": "orchestrator.webp",
+      "width": 2880,
+      "height": 1800,
+      "viewport": {
+        "width": 1440,
+        "height": 900,
+        "deviceScaleFactor": 2
+      },
+      "route": "/echo/spaces/:space/orchestrator",
+      "alt": "A conversation with the Loftline Orchestrator about the riskiest part of shipping 2.4, beside a panel listing the Space's workers, Actions and Goals.",
+      "caption": "Every Space has an Orchestrator you can talk to. It knows the Space's Goals, workers and open decisions.",
+      "bytes": 181908,
+      "sha256": "76408421e1942e88799d7a03777d4260689014e203243cc64b1a971143d214a0"
+    },
+    {
+      "name": "activity",
+      "file": "activity.webp",
+      "width": 2880,
+      "height": 1800,
+      "viewport": {
+        "width": 1440,
+        "height": 900,
+        "deviceScaleFactor": 2
+      },
+      "route": "/echo/spaces/:space/orchestrator",
+      "alt": "The activity panel of the Loftline Orchestrator, listing what workers and the Orchestrator did, newest first.",
+      "caption": "Activity records what Echo and its workers did while you were away.",
+      "bytes": 232698,
+      "sha256": "957fada70408bc7eea078e79bcd6070852f85bb5d3cd39002b5c3fcab9e5e419"
+    },
+    {
+      "name": "worker",
+      "file": "worker.webp",
+      "width": 2880,
+      "height": 1800,
+      "viewport": {
+        "width": 1440,
+        "height": 900,
+        "deviceScaleFactor": 2
+      },
+      "route": "/echo/spaces/:space/orchestrator",
+      "alt": "The thread of a worker that benchmarked the 2.4 renderer, ending in a table of frame times for versions 2.3 and 2.4.",
+      "caption": "Workers are ordinary threads. Open one to read exactly what it did.",
+      "bytes": 230570,
+      "sha256": "8ffaf5749c0ba15bb030c1a28a176ebdc5383118ec5e5adc6edeaf3e8eee0d0b"
+    },
+    {
+      "name": "edit-board",
+      "file": "edit-board.webp",
+      "width": 2880,
+      "height": 1800,
+      "viewport": {
+        "width": 1440,
+        "height": 900,
+        "deviceScaleFactor": 2
+      },
+      "route": "/echo",
+      "alt": "The Root Board in edit mode. Each widget shows handles to move, resize or remove it.",
+      "caption": "Boards are yours to arrange. Move, resize and add widgets in edit mode.",
+      "bytes": 187530,
+      "sha256": "46a19cc06d61e2d5b83adca5c28590a62d930555c5005af162f0a3d98b092939"
+    },
+    {
+      "name": "widget-studio",
+      "file": "widget-studio.webp",
+      "width": 2880,
+      "height": 1800,
+      "viewport": {
+        "width": 1440,
+        "height": 900,
+        "deviceScaleFactor": 2
+      },
+      "route": "/settings/widgets/release-readiness",
+      "alt": "Widget Studio showing the custom “Release readiness” widget. Its preview counts the checks met and draws one progress bar for each Goal that gates the release.",
+      "caption": "Widget Studio is where a custom widget is described, built and previewed.",
+      "bytes": 142206,
+      "sha256": "8e7eddd8e68bdde2daafaa209643315d70177a923deb32036c435108b97bdf89"
+    },
+    {
+      "name": "environments",
+      "file": "environments.webp",
+      "width": 2880,
+      "height": 1800,
+      "viewport": {
+        "width": 1440,
+        "height": 900,
+        "deviceScaleFactor": 2
+      },
+      "route": "/settings/connections",
+      "alt": "The Environments settings page showing the machine this workspace runs on.",
+      "caption": "Environments lists the machines Echo can run work on.",
+      "bytes": 73134,
+      "sha256": "c6cccb8dfa33a7ab51b774b833bd02dce3c96b31a348c838b2afcab7dde8970a"
+    },
+    {
+      "name": "settings",
+      "file": "settings.webp",
+      "width": 2880,
+      "height": 1800,
+      "viewport": {
+        "width": 1440,
+        "height": 900,
+        "deviceScaleFactor": 2
+      },
+      "route": "/settings/spaces?spaceId=:space",
+      "alt": "Automation, approval and review controls in the Loftline Space settings.",
+      "caption": "Each Space carries its own automation policy and learned preferences.",
+      "bytes": 166526,
+      "sha256": "b237e8b73810879905b600ba4fa2142f8cf974a6918cc332511a73d638c6aa5b"
+    },
+    {
+      "name": "workspace",
+      "file": "workspace.webp",
+      "width": 2880,
+      "height": 1800,
+      "viewport": {
+        "width": 1440,
+        "height": 900,
+        "deviceScaleFactor": 2
+      },
+      "route": "/settings/workspaces?workspaceId=ead339ac-3fff-476e-b16a-f1759f9ac513",
+      "alt": "The settings of the Northlight workspace, with its name, the machine that hosts it and the devices that may reach it.",
+      "caption": "A workspace holds a studio's Spaces, Boards and devices.",
+      "bytes": 95394,
+      "sha256": "b3c8489bada88fe0660f8ac196f68115d44c1458c79ca3a4b8e0a28aad12df45"
+    },
+    {
+      "name": "sharing",
+      "file": "sharing.webp",
+      "width": 2880,
+      "height": 1800,
+      "viewport": {
+        "width": 1440,
+        "height": 900,
+        "deviceScaleFactor": 2
+      },
+      "route": "/settings/access",
+      "alt": "Sharing and access for the Studio workstation. Network access is off, and one invited device, the Studio tablet, can reach the Northlight workspace.",
+      "caption": "Sharing & access shows which devices can reach a workspace and lets you revoke any of them.",
+      "bytes": 113624,
+      "sha256": "4d0d5aa040b4f36e16d1c8782b579e936b7afc871afc0715d746fe42d9102a0e"
+    },
+    {
+      "name": "sidebar",
+      "file": "sidebar.webp",
+      "width": 512,
+      "height": 1800,
+      "viewport": {
+        "width": 1440,
+        "height": 900,
+        "deviceScaleFactor": 2
+      },
+      "region": "[data-app-sidebar]",
+      "route": "/echo/spaces/:space",
+      "alt": "Echo's sidebar scoped to the Loftline Space, listing its pending Actions and its Goals with their progress.",
+      "caption": "The sidebar keeps a Space's pending Actions and Goals one click away.",
+      "bytes": 55752,
+      "sha256": "1045f72f2f817644fec3d92eb43048036086c42e2e65670f45d7086387a62033"
+    },
+    {
+      "name": "mobile",
+      "file": "mobile.webp",
+      "width": 1170,
+      "height": 2532,
+      "viewport": {
+        "width": 390,
+        "height": 844,
+        "deviceScaleFactor": 3
+      },
+      "route": "/echo/actions/:act",
+      "alt": "The rollout approval on a phone, with the question, Echo's recommendation and the answers within reach of a thumb.",
+      "caption": "Decisions fit on a phone, so an approval does not have to wait for a desk.",
+      "bytes": 121096,
+      "sha256": "c48f063620579ccda762da31e606abe43032f164bd25214528dcd0278f567783"
+    }
+  ]
+}

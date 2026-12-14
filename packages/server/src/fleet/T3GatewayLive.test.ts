@@ -1,4 +1,4 @@
-import { startMockT3Server } from "./loopbackT3.fixture.ts";
+import { dropReply, RpcFailure, startMockT3Server } from "./loopbackT3.fixture.ts";
 import { nowIso } from "../time.ts";
 import { describe, expect, it } from "vite-plus/test";
 import {
@@ -26,6 +26,7 @@ import {
   resolveRequestResponse,
   T3GatewayLive,
 } from "./T3GatewayLive.ts";
+import { isWakeNotDelivered, WakeNotDeliveredError } from "./T3Gateway.ts";
 
 it("routes unsupported forms to T3 and never mirrors private questions or initial answers", () => {
   const summary = { id: "request", kind: "user_input" };
@@ -315,7 +316,7 @@ describe("T3GatewayLive against real T3 Code HTTP endpoints", () => {
 
     // Register worker in store + secret store for subsequent calls
     await host.setSecret("worker_sec", redeemed.sessionToken);
-    store.saveEnvironment("test", {
+    store.fleet.saveEnvironment("test", {
       environmentId: redeemed.environmentId,
       name: redeemed.name,
       role: "worker",
@@ -338,10 +339,10 @@ describe("T3GatewayLive against real T3 Code HTTP endpoints", () => {
     expect(cred.sessionId).toBe("pair_link_99");
     expect(cred.pairingUrl).toBe(`${baseUrl}/pair#token=one_time_cred_xyz`);
 
-    // 3. revokeWorkerSession -> POST /api/auth/clients/revoke (and fallback to pairing-links/revoke)
-    expect(await gateway.revokeWorkerSession(redeemed.environmentId, "sess_worker_55")).toBe(true);
+    // 3. revokeMachineSession -> POST /api/auth/clients/revoke (and fallback to pairing-links/revoke)
+    expect(await gateway.revokeMachineSession(redeemed.environmentId, "sess_worker_55")).toBe(true);
     clientRevokeReturns = false;
-    expect(await gateway.revokeWorkerSession(redeemed.environmentId, "sess_worker_55")).toBe(true);
+    expect(await gateway.revokeMachineSession(redeemed.environmentId, "sess_worker_55")).toBe(true);
 
     // 4. pollShellDelta -> GET /api/orchestration/shell + /bounded enrichment for pendingRuntimeRequest
     const shell = await gateway.pollShellDelta(redeemed.environmentId, 0);
@@ -517,7 +518,7 @@ describe("T3GatewayLive against real T3 Code HTTP endpoints", () => {
     };
 
     const workerEnvId = "env_remote_ws" as EnvironmentId;
-    store.saveEnvironment("test", {
+    store.fleet.saveEnvironment("test", {
       environmentId: workerEnvId,
       name: "Remote WS Worker",
       role: "worker",
@@ -775,7 +776,7 @@ describe("T3GatewayLive against real T3 Code HTTP endpoints", () => {
       revokeMasterSession: async () => true,
     };
     const workerEnvId = "env_w2" as EnvironmentId;
-    store.saveEnvironment("test", {
+    store.fleet.saveEnvironment("test", {
       environmentId: workerEnvId,
       name: "W2",
       role: "worker",
@@ -845,14 +846,14 @@ describe("T3GatewayLive against real T3 Code HTTP endpoints", () => {
     });
     expect(wsCalls.at(-1)?.payload).not.toHaveProperty("outputSchema");
     expect(wsCalls.at(-1)?.payload.text).toContain(WORKER_REPORT_INSTRUCTION);
-    const stockEnvironment = store.getEnvironment(workerEnvId)!;
-    store.saveEnvironment("test", { ...stockEnvironment, t3Version: "0.1.16" });
+    const stockEnvironment = store.fleet.getEnvironment(workerEnvId)!;
+    store.fleet.saveEnvironment("test", { ...stockEnvironment, t3Version: "0.1.16" });
     expect(await gateway.executeEffect(followUp("thr_stock"), "stock-pinned")).toEqual({
       threadId: "thr_stock",
       runId: "stock-run",
     });
     expect(wsCalls.at(-1)?.payload.outputSchema).toEqual(WORKER_REPORT_JSON_SCHEMA);
-    store.saveEnvironment("test", stockEnvironment);
+    store.fleet.saveEnvironment("test", stockEnvironment);
     supportsLaunchSchema = true;
     for (let attempt = 0; attempt < 2; attempt++) {
       expect(await gateway.executeEffect(launch, "echo-launch")).toEqual({
@@ -966,5 +967,175 @@ describe("T3GatewayLive against real T3 Code HTTP endpoints", () => {
     expect(wtDiff.truncated).toBe(true);
 
     db.close();
+  });
+
+  it("answers null or false only for a confirmed absence and rejects when a worker cannot be read", async () => {
+    let projects: "ok" | "down" | "bare" = "ok";
+    let detail: unknown;
+    let file: unknown;
+    const { baseUrl } = await startMockT3Server(
+      (req, res) => {
+        res.setHeader("content-type", "application/json");
+        if (req.url === "/api/auth/websocket-ticket") {
+          res.end(JSON.stringify({ ticket: "ticket" }));
+          return;
+        }
+        if (req.url === "/api/projects" && projects !== "down") {
+          res.end(
+            JSON.stringify({
+              projects: [
+                {
+                  id: "proj",
+                  workspaceRoot: "/srv/repo",
+                  ...(projects === "ok" ? { repositoryIdentity: { displayName: "acme/app" } } : {}),
+                },
+              ],
+            }),
+          );
+          return;
+        }
+        res.statusCode = 503;
+        res.end(JSON.stringify({ error: "token=worker_tok" }));
+      },
+      (tag) => (tag === WS_METHODS.pullRequestsDetail ? detail : file),
+    );
+    const db = new OrchestrationDatabase(":memory:");
+    const store = new OrchestrationStore(db, new ChangeFeed());
+    const environmentId = "env_remote" as EnvironmentId;
+    const projectId = "proj" as ProjectId;
+    store.fleet.saveEnvironment("test", {
+      environmentId,
+      name: "Remote",
+      role: "worker",
+      endpointUrl: baseUrl,
+      sessionSecretRef: "secret",
+      scopes: [AuthOrchestrationReadScope],
+      status: "connected",
+      t3Version: null,
+      capabilities: [],
+      versionWarning: null,
+      lastSeenAt: nowIso(),
+    });
+    const host: EchoHost = {
+      echoHome: "/tmp/echo-gw-absent",
+      masterEnvironmentId: "env_master" as EnvironmentId,
+      masterLoopbackUrl: "http://127.0.0.1:3773",
+      getMasterLoopbackToken: async () => "master_tok",
+      getSecret: async () => "worker_tok",
+      setSecret: async () => undefined,
+      deleteSecret: async () => undefined,
+      registerOrchestratorMcp: async () => undefined,
+      revokeMasterSession: async () => true,
+    };
+    const gateway = new T3GatewayLive(host, store);
+    const readPr = () => gateway.readPullRequest(environmentId, projectId, 12);
+    const fileExists = () => gateway.checkFileExists(environmentId, projectId, "README.md");
+    const found = {
+      number: 12,
+      repository: "acme/app",
+      title: "Ship",
+      state: "merged",
+      headSha: "abcdef1",
+      baseBranch: "main",
+      url: "https://example.test/acme/app/pull/12",
+    };
+    try {
+      detail = found;
+      expect(await readPr()).toMatchObject({ number: 12, state: "merged" });
+
+      // The host itself says the pull request does not exist.
+      detail = new RpcFailure({
+        _tag: "PullRequestOperationError",
+        operation: "detail",
+        detail: "Could not resolve to a PullRequest",
+        reason: "not-found",
+      });
+      expect(await readPr()).toBeNull();
+
+      // Everything else is an outage, a missing setup or a wrong answer: no verdict.
+      detail = new RpcFailure({
+        _tag: "PullRequestOperationError",
+        operation: "detail",
+        detail: "gh: HTTP 502",
+      });
+      await expect(readPr()).rejects.toThrow(/PullRequestOperationError/u);
+      detail = new RpcFailure({
+        _tag: "PullRequestUnavailableError",
+        reason: "cli-unauthenticated",
+      });
+      await expect(readPr()).rejects.toThrow();
+      detail = dropReply;
+      await expect(readPr()).rejects.toThrow(/closed prematurely|connection error/u);
+      detail = { ...found, number: 13 };
+      await expect(readPr()).rejects.toThrow(/different pull request/u);
+
+      file = { relativePath: "README.md", contents: "hi", exists: true };
+      expect(await fileExists()).toBe(true);
+      // Older servers omit the flag and fail the read of a missing file instead.
+      file = { relativePath: "README.md", contents: "hi" };
+      expect(await fileExists()).toBe(true);
+      file = { relativePath: "README.md", contents: "", exists: false };
+      expect(await fileExists()).toBe(false);
+      file = dropReply;
+      await expect(fileExists()).rejects.toThrow(/closed prematurely|connection error/u);
+      const missingFile = {
+        _tag: "ProjectReadFileError",
+        relativePath: "README.md",
+        operation: "realpath-target",
+        message: "Missing file",
+        cause: { code: "ENOENT" },
+      };
+      file = new RpcFailure(missingFile);
+      expect(await fileExists()).toBe(false);
+      file = new RpcFailure({ ...missingFile, operation: "realpath-workspace-root" });
+      await expect(fileExists()).rejects.toThrow();
+      file = new RpcFailure({ _tag: "ProjectReadFileError", message: "EACCES" });
+      await expect(fileExists()).rejects.toThrow(/EACCES/u);
+      file = { relativePath: "OTHER.md", contents: "hi", exists: false };
+      await expect(fileExists()).rejects.toThrow(/unexpected file result/u);
+
+      detail = found;
+      file = { relativePath: "README.md", contents: "", exists: false };
+      projects = "bare";
+      await expect(readPr()).rejects.toThrow(/Repository identity unavailable/u);
+      projects = "down";
+      const outage = await readPr().catch((error: Error) => error.message);
+      expect(outage).toMatch(/returned 503/u);
+      expect(outage).not.toContain("worker_tok");
+      await expect(fileExists()).rejects.toThrow(/returned 503/u);
+
+      // A host which cannot dispatch at all has provably delivered nothing.
+      const wake = {
+        orchestratorThreadId: null,
+        workspacePath: "/tmp/orch",
+        provider: "claudeAgent",
+        model: "claude",
+        prompt: "Status",
+      };
+      const missing = await gateway.sendMasterOrchestratorWake(wake).catch((error) => error);
+      expect(missing).toBeInstanceOf(WakeNotDeliveredError);
+      expect(isWakeNotDelivered(missing)).toBe(true);
+      // A host failure passes through unchanged. Only its own marker confirms non-delivery.
+      const failing = (error: Error) =>
+        new T3GatewayLive(
+          {
+            ...host,
+            sendMasterOrchestratorMessage: async () => {
+              throw error;
+            },
+          },
+          store,
+        )
+          .sendMasterOrchestratorWake(wake)
+          .catch((caught) => caught);
+      expect(isWakeNotDelivered(await failing(new Error("dispatch interrupted")))).toBe(false);
+      expect(
+        isWakeNotDelivered(
+          await failing(Object.assign(new Error("No provider"), { wakeDelivery: "not_delivered" })),
+        ),
+      ).toBe(true);
+    } finally {
+      db.close();
+    }
   });
 });

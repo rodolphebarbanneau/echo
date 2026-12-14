@@ -145,14 +145,14 @@ function ReportDialog({
   readonly close: () => void;
   readonly props: WorkProps;
 }) {
-  const { activeMasterEnvironmentId, rpc, state } = useEcho();
+  const { activeHostEnvironmentId, rpc, state } = useEcho();
   const { open, goal } = useWorkNavigation(props);
   const trigger = useSideThreadTrigger();
   const itemRefs = useRef(new Map<string, HTMLLIElement>());
   const { spaceId, id, attempts, handledAt } = preview;
   const [detail, setDetail] = useState<{ key: string; report: WorkerResult | null } | null>(null);
   const key = JSON.stringify([
-    activeMasterEnvironmentId,
+    activeHostEnvironmentId,
     spaceId,
     id,
     attempts,
@@ -480,7 +480,7 @@ function RemoteGuidance({
     setSending(true);
     setFailed(false);
     try {
-      await mutate(ECHO_RPC_METHODS.workerControl, {
+      await mutate(ECHO_RPC_METHODS.orchestratorControlWorker, {
         environmentId: worker.environmentId,
         threadId: worker.threadId,
         spaceId: worker.spaceId,
@@ -553,7 +553,7 @@ function WorkerItem({
 }) {
   const { worker, pending, related, result, title } = row;
   const notice = captureNotice(worker);
-  const { state, mutate, activeMasterEnvironmentId } = useEcho();
+  const { state, mutate, activeHostEnvironmentId } = useEcho();
   const { open, goal } = useWorkNavigation(props);
   const trigger = useSideThreadTrigger();
   const { environmentId, threadId, latestRunId } = worker;
@@ -561,7 +561,7 @@ function WorkerItem({
   const shell = useQuietThreadShell(ref);
   const env = useEnvironment(environmentId);
   const operate = useEnvironmentScope(environmentId, AuthOrchestrationOperateScope);
-  const canAnswer = useEnvironmentScope(activeMasterEnvironmentId, AuthOrchestrationOperateScope);
+  const canAnswer = useEnvironmentScope(activeHostEnvironmentId, AuthOrchestrationOperateScope);
   const interrupt = useAtomCommand(threadEnvironment.interruptTurn, { reportFailure: false });
   const [busy, setBusy] = useState(false);
   const [guidance, setGuidance] = useState<WorkerRow["worker"] | null>(null);
@@ -569,7 +569,7 @@ function WorkerItem({
   const remote =
     !connected && canAnswer && worker.status !== "offline" ? (worker.remoteControls ?? []) : [];
   const command = (operation: "archive" | "stop") =>
-    mutate(ECHO_RPC_METHODS.workerControl, {
+    mutate(ECHO_RPC_METHODS.orchestratorControlWorker, {
       environmentId,
       threadId,
       spaceId: worker.spaceId,

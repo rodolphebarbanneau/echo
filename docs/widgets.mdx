@@ -1,0 +1,55 @@
+---
+title: Widgets and Widget Studio
+description: Reuse a built-in panel, build a custom TypeScript widget and review its permissions before running it.
+---
+
+Open **Settings → Widgets** for the library. Choose the target Board and use **All**, **On board**, **Custom** or **Built-in** to filter. Check the target when a widget looks unavailable. Some panels require a Space or Root.
+
+## Pick a built-in panel
+
+| Widget | Use it to… |
+| --- | --- |
+| **Brief** and **By space** | See what waits, what landed and where to start. |
+| **Goals** and **In progress** | Compare progress against the work running now. |
+| **Landed** and **Pull requests** | Inspect merged and tracked changes. |
+| **Builds & checks** | Find CI and command verifiers awaiting review. |
+| **Recent decisions** | Revisit what you or Echo handled. |
+| **Where it works** | Check connected machines and linked repositories. |
+| **Usage & limits** | Inspect provider limits, reset times, recorded usage and estimated costs. |
+| **Space rules** | Review the current Space's automation and approval policy. |
+
+Choose **Add** for each compatible Board. **Hide**, **Restore** and **Remove** apply to that placement. Use the pencil beside a custom widget's name to edit its icon, name and description across Boards.
+
+## Build a custom widget
+
+Choose **Build widget**. Give the builder a specific question to answer and name the data it may use.
+
+> List unmet release checks in the selected Space. Put overdue checks first and open the Goal when I select one. Use only Echo data. If every check is met, show a short message.
+
+Choose **Place on board when ready** and a **Target board**, or keep it in **Library only**. Select **Build it**. Echo starts a dedicated builder thread. Open **Widget Studio** to follow it and inspect the result. The builder uses an agent and can consume provider usage.
+
+![Widget Studio with the Release readiness widget and its preview controls](/screenshots/widget-studio.webp)
+
+*Test the widget with different sizes and Space selections before adding it to a shared Board.*
+
+## Test and edit in Studio
+
+1. In **Preview**, choose **Size** and **Scope**. Compare a busy Space such as Loftline with a quiet one. Use **Run** after reviewing permissions.
+2. In **Data**, inspect the latest snapshot. **Showing last good result** means the latest refresh failed. Check the timestamp before relying on it.
+3. In **Code**, inspect `widget.json` and the TypeScript source. Use **Split with Preview** and the **Widget SDK Reference** for the available context, blocks and navigation actions.
+4. Choose **Run check**. Review validation errors, tested sizes and capability gates. Supply a commit message and use **Save** for a local Git revision or **Save & Run** to refresh too.
+5. In **History**, save or discard pending edits before restoring a previous version. Check the restored code and permissions, then run again.
+
+If Studio reports that files changed while you were editing, compare the latest version with your draft before saving over someone else's work.
+
+## Review capabilities
+
+Read **Declared capabilities** and inspect the code that uses them. `echoRead` and `t3Read` request local read access. `http` names network destinations, `mcp` names server tools and `exec` requests host commands. A widget reading local data and calling a network service could send that data elsewhere.
+
+**Approve capabilities** or **Approve capabilities + exec** applies to the current code and manifest. Review the request again when either changes. If a widget wants permissions beyond its purpose, leave it unapproved and edit the source or ask the builder for a narrower version.
+
+## Import, export or remove
+
+- Choose **Import** and select an `.echo-widget.zip` or `.echo-widget.json` bundle, or supply an HTTPS **Git URL**. Choose **Inspect bundle**. Review the manifest and files. Choose **Import widget**. If the slug is taken, choose a different name or confirm **Replace widget**. Replacing a widget keeps its Board placements and revokes its previous approval. Review the files in **Code** before approving the import, even if it only reads data. If the repository or the widget changed during review, inspect it again.
+- In Studio, open **More widget actions** and choose **Export .zip** or **Export .json**. Review the source for private paths, URLs and secrets before sharing.
+- **Delete widget** permanently removes the custom widget's local files and all its Board placements. Export it first if you'll need it later. To clear just one Board, [remove the placement](/docs/boards).

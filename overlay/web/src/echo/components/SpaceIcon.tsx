@@ -47,8 +47,8 @@ function StoredImage({
   digest: string;
   fallback: React.ReactNode;
 }) {
-  const { rpc, activeMasterEnvironmentId, status } = useEcho();
-  const key = JSON.stringify([activeMasterEnvironmentId, id, digest]);
+  const { rpc, activeHostEnvironmentId, status } = useEcho();
+  const key = JSON.stringify([activeHostEnvironmentId, id, digest]);
   const [image, setImage] = useState<{ key: string; url: string } | null>(null);
   useEffect(() => {
     if (status !== "connected") return;

@@ -1,4 +1,4 @@
-import { selectActiveSpaces } from "@echo/client-runtime/state/spaces";
+import { selectActiveSpaces } from "@echo/client/state/spaces";
 import type { Space, SpaceId } from "@echo/contracts";
 import { ECHO_RPC_METHODS as methods } from "@echo/contracts";
 import { useLocation, useNavigate } from "@tanstack/react-router";
@@ -100,13 +100,7 @@ function SpaceTextControl({
   );
 }
 
-function SpaceDetails({
-  space,
-  onDeleted,
-}: {
-  space: Space;
-  onDeleted: () => void;
-}) {
+function SpaceDetails({ space, onDeleted }: { space: Space; onDeleted: () => void }) {
   const gt = useGT();
   const { mutate, status } = useEcho();
   const navigate = useNavigate();
@@ -385,7 +379,7 @@ function SpaceSettingsContent({ selectedId }: { selectedId: string | undefined }
 
 export function SpacesSettings({ selectedId }: { selectedId: string | undefined }) {
   const gt = useGT();
-  const { state, status, error, retryConnection, activeMasterEnvironmentId } = useEcho();
+  const { state, status, error, retryConnection, activeHostEnvironmentId } = useEcho();
   return (
     <SettingsPageContainer key={selectedId} className={selectedId ? "gap-6" : "min-h-full"}>
       {status !== "connected" && (
@@ -404,7 +398,7 @@ export function SpacesSettings({ selectedId }: { selectedId: string | undefined 
         </div>
       )}
       {state.hydrated && (
-        <SpaceSettingsContent key={activeMasterEnvironmentId} selectedId={selectedId} />
+        <SpaceSettingsContent key={activeHostEnvironmentId} selectedId={selectedId} />
       )}
     </SettingsPageContainer>
   );

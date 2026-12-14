@@ -7,7 +7,7 @@ export function decisionState(
   spaceId: SpaceId,
   reference: string | undefined,
 ) {
-  const action = reference && store.getAction(reference as ActionId);
+  const action = reference && store.actions.getAction(reference as ActionId);
   if (
     !action ||
     action.spaceId !== spaceId ||
@@ -37,14 +37,14 @@ export function decisionState(
   if (delivery?.state === "stopped") return "stopped";
   if (delivery?.state === "retired") return "review";
   if (delivery?.state === "needs_attention") {
-    const recovery = store.findActionByDedupeKey("delivery:" + String(delivery.id));
+    const recovery = store.actions.findActionByDedupeKey("delivery:" + String(delivery.id));
     if (recovery?.status === "dismissed" || recovery?.resolution?.optionId === "dismiss")
       return "stopped";
     if (!recovery || recovery.status === "resolved" || recovery.status === "expired")
       return "review";
   }
   if (delivery && delivery.state !== "completed") return "waiting";
-  const handoff = store.findActionByDedupeKey("handoff:" + action.id);
+  const handoff = store.actions.findActionByDedupeKey("handoff:" + action.id);
   if (handoff && (handoff.status !== "resolved" || handoff.resolution?.optionId !== "ready"))
     return handoff.status === "open" || handoff.status === "snoozed" ? "waiting" : "stopped";
   if (!action.resolution && !delivery) return "review";

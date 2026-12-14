@@ -106,7 +106,7 @@ diff --git a/apps/web/src/components/settings/AddEnvironmentDialog.tsx b/apps/we
        </div>
      </div>
 @@ -660,7 +685,7 @@
- 
+
    return (
      <Dialog open={open} onOpenChange={handleOpenChange}>
 -      <SharedTooltipTrigger
@@ -166,7 +166,7 @@ diff --git a/apps/web/src/components/settings/ConnectionsSettings.tsx b/apps/web
 @@ -1844,13 +1845,19 @@
      </>
    );
- 
+
 -  if (showsAccess) return <SettingsPageContainer>{primarySettings}</SettingsPageContainer>;
 +  if (showsAccess) return (
 +    <SettingsPageContainer>
@@ -174,7 +174,7 @@ diff --git a/apps/web/src/components/settings/ConnectionsSettings.tsx b/apps/web
 +      <EchoDevicesSettingsSection />
 +    </SettingsPageContainer>
 +  );
- 
+
    return (
      <SettingsPageContainer>
        {desktopBridge ? (

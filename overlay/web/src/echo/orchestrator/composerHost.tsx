@@ -53,14 +53,18 @@ export function renderComposerContent(
 /** Connect through the native composer lifecycle, including asynchronously mounted editors. */
 export function useComposerControls(
   focus: () => void,
-  speech: DictationSource & Pick<TextFieldSpeech, "available" | "checkingAvailability" | "busyElsewhere" | "state">,
+  speech: DictationSource &
+    Pick<TextFieldSpeech, "available" | "checkingAvailability" | "busyElsewhere" | "state">,
   disabled: boolean,
 ) {
   const register = useComposerHost()?.register;
-  const voice = disabled || speech.busyElsewhere || speech.state.phase !== "idle"
-    ? null
-    : speech.checkingAvailability
-      ? "checking"
-      : speech.available ? speech : null;
+  const voice =
+    disabled || speech.busyElsewhere || speech.state.phase !== "idle"
+      ? null
+      : speech.checkingAvailability
+        ? "checking"
+        : speech.available
+          ? speech
+          : null;
   useEffect(() => register?.({ focus, voice }), [register, focus, voice]);
 }

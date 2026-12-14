@@ -51,10 +51,6 @@ export function actionKindPillClass(kind: ActionKind): string {
   }
 }
 
-export function computeSnoozeUntil(minutesFromNow: number): IsoDateTime {
-  return new Date(Date.now() + minutesFromNow * 60 * 1000).toISOString() as IsoDateTime;
-}
-
 function formatClock24(date: Date): string {
   const hh = String(date.getHours()).padStart(2, "0");
   const mm = String(date.getMinutes()).padStart(2, "0");

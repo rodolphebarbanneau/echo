@@ -2,12 +2,14 @@ import { readActionEntry } from "../actions/actionOrigin";
 import { orbitReturnHref } from "../orbit/orbitNavigation";
 import { useMatches, useRouter } from "@tanstack/react-router";
 import { useEffect } from "react";
-import { ActionView } from "../actions/ActionView";
-import { BoardView } from "../boards/BoardView";
-import { GoalView } from "../goals/GoalView";
-import { OrchestratorView } from "../orchestrator/OrchestratorView";
-import { OrbitView } from "../orbit/OrbitView";
 import { getAppModalReturnThreadTarget, isAppModalPage } from "../t3";
+import {
+  LazyActionView,
+  LazyBoardView,
+  LazyGoalView,
+  LazyOrbitView,
+  LazyOrchestratorView,
+} from "./echoRoutePreload";
 import {
   resolveEchoRouteTarget,
   serializeRouteSearch,
@@ -114,14 +116,20 @@ export function EchoRouteView({
   let view = null;
   switch (target.kind) {
     case "board":
-      view = <BoardView background={background} spaceId={target.spaceId} boardSlug={target.boardSlug ?? null} />;
+      view = (
+        <LazyBoardView
+          background={background}
+          spaceId={target.spaceId}
+          boardSlug={target.boardSlug ?? null}
+        />
+      );
       break;
     case "action":
-      view = <ActionView selectedActionId={target.actionId} />;
+      view = <LazyActionView selectedActionId={target.actionId} />;
       break;
     case "goal":
       view = (
-        <GoalView
+        <LazyGoalView
           key={`${target.spaceId}:${target.goalId}`}
           spaceId={target.spaceId}
           goalId={target.goalId}
@@ -129,10 +137,10 @@ export function EchoRouteView({
       );
       break;
     case "orbit":
-      view = <OrbitView key={target.pathname} target={target} background={background} />;
+      view = <LazyOrbitView key={target.pathname} target={target} background={background} />;
       break;
     case "orchestrator":
-      view = <OrchestratorView spaceId={target.spaceId} background={background} />;
+      view = <LazyOrchestratorView spaceId={target.spaceId} background={background} />;
       break;
   }
 

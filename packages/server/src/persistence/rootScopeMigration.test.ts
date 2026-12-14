@@ -79,7 +79,7 @@ describe("Root scope upgrade", () => {
         },
       ],
     });
-    expect(store.getWidgetBySlug("weather")).toMatchObject({
+    expect(store.boards.getWidgetBySlug("weather")).toMatchObject({
       pendingBoardId: "board_root_default",
       appearance: null,
       manifest: { title: "Home weather" },

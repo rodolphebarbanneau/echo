@@ -1,10 +1,10 @@
-import { selectThreadSpaceId } from "@echo/client-runtime/state/spaces";
-import type { EchoClientState } from "@echo/client-runtime/sync";
+import { selectThreadSpaceId } from "@echo/client/state/spaces";
+import type { EchoClientState } from "@echo/client/sync";
 import type { Action, ActionId, Goal, SpaceId, ThreadId } from "@echo/contracts";
 import { safeDecodeURIComponent } from "../routes/echoRoutes";
-import { isInternalProject, projectKey } from "./workspaces";
+import { isInternalProject, projectKey } from "./internalProjects";
 
-export { isInternalProject } from "./workspaces";
+export { isInternalProject } from "./internalProjects";
 
 export type ThreadVisualStatus = "working" | "waiting" | "failed" | "idle";
 export interface SidebarThreadShell {
@@ -179,8 +179,9 @@ export function resolveEffectiveSpaceId(
 function internalWorkspaceHost(state: EchoClientState) {
   return (
     state.hello?.masterEnvironmentId ??
-    [...state.environments.values()].find((env) => env.role === "master" && env.status !== "removed")
-      ?.environmentId
+    [...state.environments.values()].find(
+      (env) => env.role === "master" && env.status !== "removed",
+    )?.environmentId
   );
 }
 

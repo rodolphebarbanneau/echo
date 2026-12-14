@@ -15,7 +15,7 @@ COPY package.json ./
 COPY scripts/ scripts/
 COPY overlay/ overlay/
 COPY packages/ packages/
-COPY mockup/ mockup/
+COPY assets/ assets/
 RUN node scripts/overlay.ts apply --no-install \
     && cp overlay/lock/pnpm-lock.yaml .build/t3code/pnpm-lock.yaml
 

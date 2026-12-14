@@ -1,7 +1,7 @@
 import { ROOT_ORCHESTRATOR_TITLE, orchestratorTitle } from "@echo/contracts";
 
 /**
- * Standing brief templates for Echo's Master orchestrator and Widget Builder threads (Spec 5.3, C9).
+ * Standing brief templates for Echo's Master orchestrator and Widget Builder threads.
  */
 const WIDGET_SDK_GUIDE = `## Echo Widget SDK Reference
 Echo custom widgets are sandboxed \`@echo/widget-sdk\` TypeScript modules stored in Echo's git-backed repository via MCP tools, NEVER raw HTML/CSS/JS.

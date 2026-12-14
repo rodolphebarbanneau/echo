@@ -34,13 +34,13 @@ type Props = ComponentProps<typeof AddEnvironmentDialog>;
 type Capabilities = { readonly connect: boolean; readonly execute: boolean };
 
 export function useMachinePermissions() {
-  const { activeMasterEnvironmentId, state } = useEcho();
-  const nativeAdmin = useEnvironmentScope(activeMasterEnvironmentId, AuthAccessWriteScope);
+  const { activeHostEnvironmentId, state } = useEcho();
+  const nativeAdmin = useEnvironmentScope(activeHostEnvironmentId, AuthAccessWriteScope);
   const admin = state.hello?.permissions?.includes(AuthAccessWriteScope) ?? nativeAdmin;
   const online =
     state.status === "connected" &&
-    activeMasterEnvironmentId !== null &&
-    state.hello?.masterEnvironmentId === activeMasterEnvironmentId;
+    activeHostEnvironmentId !== null &&
+    state.hello?.masterEnvironmentId === activeHostEnvironmentId;
   // Old hosts would ignore new grant restrictions and invite all workers.
   const supported = typeof state.hello?.canAddMachine === "boolean";
   return { admin, online, supported, mayAdd: online && state.hello?.canAddMachine === true };
@@ -61,7 +61,7 @@ export function AddMachineDialog(props: Props) {
         (props.routeTarget || props.prefill ? (
           <AddEnvironmentDialog {...props} hideTrigger />
         ) : (
-          <Setup key={echo.activeMasterEnvironmentId} {...props} />
+          <Setup key={echo.activeHostEnvironmentId} {...props} />
         ))}
     </>
   );
@@ -123,7 +123,7 @@ function Setup({
   initialTarget = null,
   ...native
 }: Props & { readonly initialTarget?: EnvironmentId | null }) {
-  const { activeMasterEnvironmentId, activeMasterLabel, mutate, state } = useEcho();
+  const { activeHostEnvironmentId, activeHostLabel, mutate, state } = useEcho();
   const { environments } = useEnvironments();
   const { admin, mayAdd } = useMachinePermissions();
   const [capabilities, setCapabilities] = useState<Capabilities>({
@@ -140,11 +140,11 @@ function Setup({
   const request = useRef<AbortController | null>(null);
   useEffect(() => () => request.current?.abort(), []);
 
-  const available = environments.filter((env) => env.environmentId !== activeMasterEnvironmentId);
+  const available = environments.filter((env) => env.environmentId !== activeHostEnvironmentId);
   const environment = useEnvironment(target);
   const record = target ? state.environments.get(target) : null;
   const targetName = environment?.label ?? record?.name ?? "this machine";
-  const workspace = state.hello?.workspaceName ?? activeMasterLabel;
+  const workspace = state.hello?.workspaceName ?? activeHostLabel;
   const addresses = executionAddresses(environment);
   const selectedAddress = address && addresses.includes(address) ? address : addresses[0];
   const direct = !target && capabilities.connect;
@@ -158,7 +158,7 @@ function Setup({
   async function submit(id: EnvironmentId | null, withLink = false) {
     if (!execute || request.current) return;
     if (
-      id === activeMasterEnvironmentId ||
+      id === activeHostEnvironmentId ||
       (id && state.environments.get(id)?.status === "connected")
     ) {
       close();
@@ -176,7 +176,7 @@ function Setup({
       } else if (id) {
         await authorizeMachineExecution({
           environmentId: id,
-          workspaceEnvironmentId: activeMasterEnvironmentId,
+          workspaceEnvironmentId: activeHostEnvironmentId,
           mutate,
           ...(id === target && selectedAddress ? { endpointUrl: selectedAddress } : {}),
           signal: controller.signal,

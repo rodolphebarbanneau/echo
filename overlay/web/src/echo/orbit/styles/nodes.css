@@ -1,0 +1,553 @@
+/* ==========================================================================
+   Galaxy Nodes Layer: Discs, Labels, Action Marks, Piles, Pills, Heads, Beads
+   ========================================================================== */
+
+/* Spring geometry belongs to the individual button. Let icons and neighbouring
+   controls keep their styles when the disc, caption or Action changes size. */
+@property --ob-disc-size {
+  syntax: "<length>";
+  inherits: false;
+  initial-value: 46px;
+}
+
+@property --ob-label-offset {
+  syntax: "<length>";
+  inherits: false;
+  initial-value: 33px;
+}
+
+@property --ob-mark-size {
+  syntax: "<length>";
+  inherits: false;
+  initial-value: 34px;
+}
+
+.ob-nodes {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 2;
+}
+
+.ob-node {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 0;
+  height: 0;
+  --c: var(--ob-fg);
+  pointer-events: none;
+  will-change: transform, opacity;
+  transition: opacity 0.18s ease, filter 0.18s ease;
+}
+
+.ob-node:hover,
+.ob-node.is-focused {
+  z-index: 8;
+}
+
+.ob-node.is-dragging {
+  z-index: 10;
+}
+
+.ob-node.is-dim {
+  opacity: var(--ob-dim, 0.42);
+}
+
+.ob-node.is-dim:hover {
+  opacity: 1;
+}
+
+/* Space Disc */
+.ob-disc {
+  position: absolute;
+  left: calc(var(--ob-disc-size) / -2);
+  top: calc(var(--ob-disc-size) / -2);
+  width: var(--ob-disc-size);
+  height: var(--ob-disc-size);
+  border-radius: 50%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: auto;
+  touch-action: none;
+  cursor: pointer;
+  font-family: var(--ob-font-mono);
+  font-weight: 700;
+  font-size: calc(var(--ob-disc-size) * 0.33);
+  line-height: 1;
+  letter-spacing: 0;
+  text-box-trim: trim-both;
+  text-box-edge: cap alphabetic;
+  color: var(--c);
+  background: color-mix(in srgb, var(--c) var(--tint, 15%), color-mix(in srgb, var(--ob-fg) 9%, var(--ob-bg)));
+  transition: transform 0.18s cubic-bezier(0.2, 0.8, 0.2, 1), background 0.18s ease, color 0.18s ease, box-shadow 0.18s ease;
+}
+
+:where(:root:not(.dark) .ob-root) .ob-disc {
+  color: color-mix(in srgb, var(--c) 78%, #000);
+  background: color-mix(in srgb, var(--c) var(--tint, 14%), color-mix(in srgb, var(--ob-fg) 6%, var(--ob-bg)));
+}
+
+.ob-disc:hover {
+  transform: scale(1.05);
+}
+
+.ob-node.is-focused .ob-disc {
+  --tint: 24%;
+}
+
+.ob-node.is-dragging .ob-disc {
+  transform: scale(1.08);
+  box-shadow: 0 12px 32px -12px rgb(0 0 0 / 55%);
+}
+
+.ob-disc.is-loose {
+  background: transparent;
+  color: var(--ob-mfg);
+  border: 1px dashed color-mix(in srgb, var(--ob-fg) 46%, transparent);
+}
+
+.ob-disc.is-loose:hover,
+.ob-node.is-focused .ob-disc.is-loose {
+  color: var(--ob-fg);
+  border-color: color-mix(in srgb, var(--ob-fg) 68%, transparent);
+}
+
+/* Use the same circular crop for the canvas and the Space and Goal views. */
+.ob-root .ob-disc:has(> [data-space-icon="image"]) {
+  background: transparent;
+  box-shadow: none;
+}
+
+.ob-disc > [data-space-icon="image"],
+.ob-disc img {
+  border-radius: 50%;
+}
+
+.ob-disc img {
+  object-fit: cover;
+  object-position: center;
+  pointer-events: none;
+  -webkit-user-drag: none;
+  user-select: none;
+}
+
+/* Node label positioned around the disc */
+.ob-node-label {
+  position: absolute;
+  display: flex;
+  flex-direction: column;
+  gap: calc(var(--u) * 0.25);
+  width: max-content;
+  white-space: nowrap;
+  pointer-events: auto;
+  cursor: pointer;
+  line-height: 1.24;
+  color: var(--ob-fg);
+  transition: opacity 0.16s ease;
+}
+
+.ob-node-label.side-r {
+  left: var(--ob-label-offset);
+  top: 0;
+  transform: translateY(-50%);
+  align-items: flex-start;
+  text-align: left;
+}
+
+.ob-node-label.side-l {
+  right: var(--ob-label-offset);
+  top: 0;
+  transform: translateY(-50%);
+  align-items: flex-end;
+  text-align: right;
+}
+
+.ob-node-label.side-b {
+  top: var(--ob-label-offset);
+  left: 0;
+  transform: translateX(-50%);
+  align-items: center;
+  text-align: center;
+}
+
+.ob-node-label.side-t {
+  bottom: var(--ob-label-offset);
+  left: 0;
+  transform: translateX(-50%);
+  align-items: center;
+  text-align: center;
+}
+
+.ob-node-label b {
+  font-size: calc(var(--u) * 1.95);
+  font-weight: 600;
+  letter-spacing: -0.012em;
+  color: var(--ob-fg);
+  transition: font-size 0.2s ease, color 0.16s ease;
+}
+
+.ob-node-label small {
+  font-size: calc(var(--u) * 1.42);
+  color: var(--ob-label);
+  transition: font-size 0.2s ease;
+}
+
+.ob-node-label small i {
+  font-style: normal;
+  opacity: 0.5;
+  margin: 0 0.42em;
+}
+
+.ob-node.is-focused .ob-node-label b {
+  font-size: calc(var(--u) * 2.45);
+}
+
+.ob-node.is-focused .ob-node-label small {
+  font-size: calc(var(--u) * 1.55);
+}
+
+.ob-node.is-dim .ob-node-label b {
+  font-size: calc(var(--u) * 1.7);
+}
+
+.ob-node.is-dim .ob-node-label small {
+  font-size: calc(var(--u) * 1.3);
+}
+
+.ob-node.is-lod1:not(.is-focused) .ob-node-label b {
+  font-size: calc(var(--u) * 1.78);
+  max-width: calc(var(--u) * 15.4);
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ob-node.is-lod2:not(.is-focused) .ob-node-label b {
+  font-size: calc(var(--u) * 1.58);
+  max-width: calc(var(--u) * 12.2);
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* Action Marks around Space Disc */
+.ob-act-wrap,
+.ob-act-badge-wrap {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 0;
+  height: 0;
+  pointer-events: none;
+  z-index: 4;
+}
+
+.ob-act-wrap:hover,
+.ob-act-wrap.is-hovered,
+.ob-act-badge-wrap:hover,
+.ob-act-badge-wrap.is-hovered {
+  z-index: 9;
+}
+
+.ob-act-mark {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: var(--ob-mark-size);
+  height: var(--ob-mark-size);
+  margin-left: calc(var(--ob-mark-size) / -2);
+  margin-top: calc(var(--ob-mark-size) / -2);
+  padding: 0;
+  border: 0;
+  line-height: 0;
+  border-radius: 50%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: currentColor;
+  box-shadow: 0 0 0 calc(var(--u) * 0.32) var(--ob-bg);
+  pointer-events: auto;
+  cursor: pointer;
+  z-index: 4;
+  transition: transform 0.2s cubic-bezier(0.2, 0.8, 0.2, 1), background 0.18s ease;
+}
+
+.ob-act-mark svg {
+  display: block;
+  flex: none;
+  width: 54%;
+  height: 54%;
+  color: #0b0b0b;
+  stroke-width: 2.4;
+}
+
+.ob-act-mark.t-bad svg,
+.ob-act-mark.t-red svg,
+.ob-act-mark.t-wait svg,
+.ob-act-mark.t-blue svg {
+  color: #ffffff;
+}
+
+.ob-act-mark::before {
+  content: "";
+  position: absolute;
+  inset: calc(var(--u) * -0.62);
+  border-radius: 50%;
+  border: calc(var(--u) * 0.2) solid currentColor;
+  opacity: 0;
+  transform: scale(0.82);
+  transition: opacity 0.2s ease, transform 0.26s cubic-bezier(0.2, 0.8, 0.2, 1);
+  pointer-events: none;
+}
+
+.ob-act-mark::after {
+  content: "";
+  position: absolute;
+  inset: calc(var(--u) * -0.85);
+  border-radius: 50%;
+}
+
+.ob-act-mark:not(.is-spring):hover,
+.ob-act-mark:not(.is-spring).is-selected {
+  transform: scale(1.07);
+}
+
+.ob-act-mark:active {
+  transform: scale(0.95);
+}
+
+.ob-act-mark:hover::before,
+.ob-act-mark.is-focused::before,
+.ob-act-mark.is-selected::before,
+.ob-act-mark.is-lead::before {
+  opacity: 0.95;
+  transform: scale(1);
+}
+
+.ob-act-mark.is-secondary:not(:hover):not(.is-selected) {
+  transform: scale(0.84);
+}
+
+/* Action Overflow Pile (.k-pile / .ob-act-pile) when Focused */
+.ob-act-pile {
+  position: absolute;
+  left: 0;
+  top: 0;
+  display: inline-flex;
+  align-items: center;
+  pointer-events: auto;
+  cursor: pointer;
+  z-index: 4;
+}
+
+.ob-act-pile-dots {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  height: var(--ps, 26px);
+}
+
+.ob-act-pile-dot {
+  position: relative;
+  width: var(--ps, 26px);
+  height: var(--ps, 26px);
+  border-radius: 50%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: currentColor;
+  box-shadow: 0 0 0 calc(var(--u) * 0.3) var(--ob-bg);
+  transition: filter 0.16s ease, box-shadow 0.16s ease;
+}
+
+.ob-act-pile-dot + .ob-act-pile-dot {
+  margin-left: calc(var(--ps, 26px) * -0.4);
+}
+
+.ob-act-pile-dot svg {
+  display: block;
+  flex: none;
+  width: 52%;
+  height: 52%;
+  color: #0b0b0b;
+  stroke-width: 2.4;
+}
+
+.ob-act-pile-dot.t-bad svg,
+.ob-act-pile-dot.t-red svg,
+.ob-act-pile-dot.t-wait svg,
+.ob-act-pile-dot.t-blue svg {
+  color: #ffffff;
+}
+
+.ob-act-pile:hover .ob-act-pile-dot {
+  filter: brightness(1.14);
+}
+
+.ob-act-pile.is-lead .ob-act-pile-dot:first-child,
+.ob-act-pile.is-selected .ob-act-pile-dot:first-child {
+  box-shadow: 0 0 0 calc(var(--u) * 0.28) var(--ob-bg), 0 0 0 calc(var(--u) * 0.48) currentColor;
+}
+
+.ob-act-pile.is-lead .ob-tt.is-plain,
+.ob-act-pile.is-selected .ob-tt.is-plain {
+  color: var(--ob-fg);
+  font-weight: 600;
+}
+
+/* Compact Action Overflow Badge (+N, or LOD 2 single amber badge) */
+.ob-act-badge {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: var(--bs, 28px);
+  height: var(--bs, 28px);
+  margin-left: calc(var(--bs, 28px) / -2);
+  margin-top: calc(var(--bs, 28px) / -2);
+  border-radius: 50%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: calc(var(--bs, 28px) * 0.42);
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  font-variant-numeric: tabular-nums;
+  color: var(--ob-mfg);
+  background: color-mix(in srgb, var(--ob-fg) 8%, var(--ob-bg));
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--ob-fg) 22%, transparent), 0 0 0 calc(var(--u) * 0.28) var(--ob-bg);
+  pointer-events: auto;
+  cursor: pointer;
+  z-index: 4;
+  transition: color 0.14s ease, background 0.14s ease, transform 0.16s ease;
+}
+
+.ob-act-badge::after {
+  content: "";
+  position: absolute;
+  inset: calc(var(--u) * -0.75);
+  border-radius: 50%;
+}
+
+.ob-act-badge:hover {
+  color: var(--ob-fg);
+  background: color-mix(in srgb, var(--ob-fg) 15%, var(--ob-bg));
+  transform: scale(1.06);
+}
+
+.ob-act-badge.is-all {
+  color: #0b0b0b;
+  background: var(--ob-amber);
+  box-shadow: 0 0 0 calc(var(--u) * 0.28) var(--ob-bg);
+  font-weight: 700;
+}
+
+/* Persistent Focused Action Pill Callouts (.ob-tt) */
+.ob-tt {
+  position: absolute;
+  display: inline-flex;
+  align-items: center;
+  gap: calc(var(--u) * 0.55);
+  padding: calc(var(--u) * 0.34) calc(var(--u) * 0.9);
+  border-radius: 999px;
+  background: var(--ob-bg);
+  color: var(--ob-fg);
+  font-size: calc(var(--u) * 1.42);
+  font-weight: 600;
+  letter-spacing: -0.012em;
+  line-height: 1.2;
+  white-space: nowrap;
+  max-width: calc(var(--u) * 16);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--ob-fg) 22%, transparent);
+  pointer-events: auto;
+  cursor: pointer;
+  z-index: 7;
+  transition: box-shadow 0.16s ease, color 0.16s ease, background 0.16s ease, opacity 0.16s ease;
+}
+
+/* Invisible hover bridge so moving from mark -> pill never flickers */
+.ob-tt::before {
+  content: "";
+  position: absolute;
+  inset: calc(var(--u) * -0.5) calc(var(--u) * -1.4);
+  border-radius: 999px;
+}
+
+.ob-tt:hover,
+.ob-tt.is-lead,
+.ob-tt.is-selected {
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--ob-fg) 48%, transparent);
+  color: var(--ob-fg);
+}
+
+.ob-tt.is-secondary:not(:hover):not(.is-selected) {
+  color: var(--ob-label);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--ob-fg) 12%, transparent);
+}
+
+.ob-tt-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ob-tt.is-plain {
+  box-shadow: none;
+  max-width: none;
+  padding: calc(var(--u) * 0.22) calc(var(--u) * 0.55);
+  font-size: calc(var(--u) * 1.3);
+  font-weight: 500;
+  color: var(--ob-mfg);
+}
+
+.ob-tt.is-plain::before {
+  content: none;
+}
+
+.ob-tt.is-plain:hover {
+  color: var(--ob-fg);
+}
+
+.ob-root.turn .ob-tt {
+  white-space: normal;
+  text-align: center;
+  justify-content: center;
+}
+
+.ob-root.turn .ob-tt .ob-tt-text {
+  white-space: normal;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  text-wrap: balance;
+  line-height: 1.18;
+}
+
+/* Hover Tip */
+.ob-tip {
+  position: absolute;
+  padding: calc(var(--u) * 0.45) calc(var(--u) * 0.85);
+  border-radius: calc(var(--u) * 0.8);
+  background: var(--ob-pop);
+  border: 1px solid var(--ob-border);
+  box-shadow: 0 8px 24px -10px rgb(0 0 0 / 45%);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  max-width: calc(var(--u) * 32);
+  pointer-events: none;
+  z-index: 12;
+  white-space: nowrap;
+}
+
+.ob-tip b {
+  font-size: calc(var(--u) * 1.4);
+  font-weight: 600;
+  color: var(--ob-fg);
+}
+
+.ob-tip small {
+  font-size: calc(var(--u) * 1.22);
+  color: var(--ob-label);
+}

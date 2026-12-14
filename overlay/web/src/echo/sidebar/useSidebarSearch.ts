@@ -6,11 +6,11 @@ import { useEffectiveSpaceId } from "./useEffectiveSpaceId";
 
 /** A detail page has the full queue. The discovery query belongs to its source workspace. */
 export function useSidebarSearch() {
-  const { activeMasterEnvironmentId } = useEcho();
+  const { activeHostEnvironmentId } = useEcho();
   const spaceId = useEffectiveSpaceId();
   const { pathname } = useShownWorkspacePathname();
   const key = JSON.stringify([
-    activeMasterEnvironmentId,
+    activeHostEnvironmentId,
     spaceId,
     !!extractActionIdFromPath(pathname),
   ]);

@@ -2,7 +2,7 @@ import type { SVGProps } from "react";
 
 /**
  * Echo mark replacing upstream's T3Wordmark (TRADEMARK.md compliance).
- * Geometry matches mockup/brand/echo-mark.svg with crisp 1px non-scaling-stroke
+ * Geometry matches assets/brand/echo-mark.svg with crisp 1px non-scaling-stroke
  * on the outer arc and diagonal at small UI sizes, and currentColor ink for dark/light themes.
  */
 export function T3Wordmark(props: SVGProps<SVGSVGElement>) {

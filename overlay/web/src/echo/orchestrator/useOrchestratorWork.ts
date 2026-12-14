@@ -5,8 +5,8 @@ import { sessionKey } from "./threadSession";
 
 /** Poll only a visible scope. Fleet status can change without a new Action or native subscription. */
 export function useOrchestratorWork(spaceId: SpaceId | null, background: boolean) {
-  const { activeMasterEnvironmentId, rpc, status, state } = useEcho();
-  const key = sessionKey(activeMasterEnvironmentId, spaceId);
+  const { activeHostEnvironmentId, rpc, status, state } = useEcho();
+  const key = sessionKey(activeHostEnvironmentId, spaceId);
   const [snapshot, setSnapshot] = useState<{
     key: string;
     work: OrchestratorWork | null;
@@ -21,7 +21,7 @@ export function useOrchestratorWork(spaceId: SpaceId | null, background: boolean
     state.managedThreads,
     state.checks,
   ]);
-  const connected = !!activeMasterEnvironmentId && status === "connected" && !background;
+  const connected = !!activeHostEnvironmentId && status === "connected" && !background;
   useEffect(() => {
     if (!connected) return;
     // Drop a response if an accepted mutation changed its authority or

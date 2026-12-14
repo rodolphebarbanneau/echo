@@ -119,7 +119,10 @@ function resolveLocalModulePath(
   }
 
   const fromDirParts = fromFile.includes("/") ? fromFile.split("/").slice(0, -1) : [];
-  const relParts = specifier.slice(2).split("/").filter((seg) => seg.length > 0 && seg !== ".");
+  const relParts = specifier
+    .slice(2)
+    .split("/")
+    .filter((seg) => seg.length > 0 && seg !== ".");
   const basePath = [...fromDirParts, ...relParts].join("/");
 
   const candidates = [
@@ -135,7 +138,9 @@ function resolveLocalModulePath(
       return candidate;
     }
   }
-  throw new Error(`Local widget helper module not found: "${specifier}" (imported from "${fromFile}")`);
+  throw new Error(
+    `Local widget helper module not found: "${specifier}" (imported from "${fromFile}")`,
+  );
 }
 
 function mapImportBindings(specList: string): string {
@@ -151,7 +156,9 @@ function mapImportBindings(specList: string): string {
   return out.join(", ");
 }
 
-function parseExportList(specList: string): Array<{ readonly local: string; readonly exported: string }> {
+function parseExportList(
+  specList: string,
+): Array<{ readonly local: string; readonly exported: string }> {
   const out: Array<{ readonly local: string; readonly exported: string }> = [];
   for (const part of specList.split(",")) {
     const trimmed = part.trim();
@@ -226,14 +233,17 @@ function transformSingleModule(
 
   // Reject any remaining import statements
   if (/(?:^|;)[ \t]*import\s+(?!\()/mu.test(code)) {
-    throw new Error("Custom widgets may only import from '@echo/widget-sdk' or local './...' helper files.");
+    throw new Error(
+      "Custom widgets may only import from '@echo/widget-sdk' or local './...' helper files.",
+    );
   }
 
   // 2. Rewrite export statements
   code = code.replace(/(^|;)[ \t]*export\s+default\s+/gmu, "$1__exports.default = ");
   code = code.replace(
     /(^|;)[ \t]*export\s+\*\s+from\s+["']([^"']+)["'][ \t]*(?:;|(?=\r?\n|$))/gmu,
-    (_m, sep: string, spec: string) => `${sep}Object.assign(__exports, __echoImport(${JSON.stringify(track(spec))}));\n`,
+    (_m, sep: string, spec: string) =>
+      `${sep}Object.assign(__exports, __echoImport(${JSON.stringify(track(spec))}));\n`,
   );
   code = code.replace(
     /(^|;)[ \t]*export\s+\*\s+as\s+([A-Za-z_$][\w$]*)\s+from\s+["']([^"']+)["'][ \t]*(?:;|(?=\r?\n|$))/gmu,
@@ -277,7 +287,9 @@ function transformSingleModule(
         const trimmed = part.trim();
         if (!trimmed) continue;
         const colonIdx = trimmed.indexOf(":");
-        const target = (colonIdx >= 0 ? trimmed.slice(colonIdx + 1) : trimmed).split("=")[0]?.trim();
+        const target = (colonIdx >= 0 ? trimmed.slice(colonIdx + 1) : trimmed)
+          .split("=")[0]
+          ?.trim();
         if (target && /^[A-Za-z_$][\w$]*$/u.test(target)) {
           namedExports.add(target);
         }
@@ -665,9 +677,7 @@ const IN_REALM_CHECKER_BOOTSTRAP = `(function() {
   });
 })()`;
 
-function createDryRunVmContext(
-  onReadDone?: (errStr: string, dataJson: string) => void,
-): {
+function createDryRunVmContext(onReadDone?: (errStr: string, dataJson: string) => void): {
   readonly sandboxGlobals: Record<string, unknown>;
   readonly context: NodeVM.Context;
   readonly controller: DryRunVmController;
@@ -748,7 +758,9 @@ function inspectWidgetFiles(files: Readonly<Record<string, string>>) {
   let totalBytes = 0;
   for (const [name, content] of Object.entries(files)) {
     if (
-      name.split("/").some((part) => !part || /[. ]$/u.test(part) || part.toLowerCase() === ".git") ||
+      name
+        .split("/")
+        .some((part) => !part || /[. ]$/u.test(part) || part.toLowerCase() === ".git") ||
       name.includes(":") ||
       name === "__proto__" ||
       name.includes("\\") ||
@@ -783,10 +795,14 @@ function inspectWidgetFiles(files: Readonly<Record<string, string>>) {
         warnings.push("Requests exec capability (high risk; requires terminal:operate approval).");
       }
       if ((manifest.capabilities.http?.length ?? 0) > 0) {
-        warnings.push("Requests outbound HTTP capability (requires approval bound to code digest).");
+        warnings.push(
+          "Requests outbound HTTP capability (requires approval bound to code digest).",
+        );
       }
       if ((manifest.capabilities.mcp?.length ?? 0) > 0) {
-        warnings.push("Requests MCP tool capability (shown as may change things; requires approval).");
+        warnings.push(
+          "Requests MCP tool capability (shown as may change things; requires approval).",
+        );
       }
     }
   }
@@ -796,7 +812,11 @@ function inspectWidgetFiles(files: Readonly<Record<string, string>>) {
     if (/\b(?:require|eval|Function)\s*\(/u.test(source)) {
       errors.push(`Disallowed dynamic code primitive (require/eval/Function) in ${name}.`);
     }
-    if (/\bfrom\s+["'](?:node:[^"']+|fs|path|child_process|net|http|https|os|process)["']/u.test(source)) {
+    if (
+      /\bfrom\s+["'](?:node:[^"']+|fs|path|child_process|net|http|https|os|process)["']/u.test(
+        source,
+      )
+    ) {
       errors.push(`Widgets have no ambient Node/OS imports (${name}); use ctx capabilities only.`);
     }
   }
@@ -822,7 +842,8 @@ export function checkWidgetFilesStatic(
         errors.push(regError);
       } else {
         const targetSizes = options?.sizes ?? manifest?.sizes ?? ALL_WIDGET_SIZES;
-        const sampleData = options?.sampleData === undefined ? defaultDryRunSampleData() : options.sampleData;
+        const sampleData =
+          options?.sampleData === undefined ? defaultDryRunSampleData() : options.sampleData;
         const config = options?.config ?? {};
         for (const size of targetSizes) {
           try {
@@ -908,7 +929,12 @@ export async function checkWidgetFiles(
       if (regError) throw new Error(regError);
 
       controller.prepareRead(
-        JSON.stringify({ now: "2026-01-01T00:00:00.000Z", size, config, capabilities: manifest.capabilities }),
+        JSON.stringify({
+          now: "2026-01-01T00:00:00.000Z",
+          size,
+          config,
+          capabilities: manifest.capabilities,
+        }),
       );
       Object.defineProperty(sandboxGlobals, "__echoCheckRunRead", {
         value: controller.invokeRead,
@@ -928,7 +954,14 @@ export async function checkWidgetFiles(
       if (Buffer.byteLength(dataJson, "utf8") > WIDGET_LIMITS.dataBytes) {
         throw new Error(`Widget read() data exceeds ${WIDGET_LIMITS.dataBytes} bytes.`);
       }
-      const tree = runRenderDryRun(controller, sandboxGlobals, context, JSON.parse(dataJson), size, config);
+      const tree = runRenderDryRun(
+        controller,
+        sandboxGlobals,
+        context,
+        JSON.parse(dataJson),
+        size,
+        config,
+      );
       const treeErrors = validateWidgetTree(tree);
       if (treeErrors.length === 0) sizesChecked.push(size);
       for (const error of treeErrors) errors.push(`Size "${size}": ${error}`);

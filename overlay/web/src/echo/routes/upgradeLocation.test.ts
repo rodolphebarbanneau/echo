@@ -9,6 +9,8 @@ describe("saved Space links", () => {
     ["/echo/orbit/projects/p?board=ops", "/echo/orbit/spaces/p?board=ops"],
     ["/settings/projects?echoProject=p%2B1&tab=rules", "/settings/spaces?tab=rules&spaceId=p%2B1"],
     ["/settings/projects?project=p&machine=local", "/settings/projects?project=p&machine=local"],
+    ["/settings/projects?echoProject=old&spaceId=p#details", "/settings/spaces?spaceId=p#details"],
+    ["/echo/projects/", "/echo/projects/"],
     ["/echo/projects-old/foo", "/echo/projects-old/foo"],
     ["/echo/spaces/id", "/echo/spaces/id"],
   ])("converts %s once in both history modes", (from, to) => {

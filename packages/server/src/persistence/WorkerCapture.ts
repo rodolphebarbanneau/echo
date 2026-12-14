@@ -13,7 +13,8 @@ import type {
 } from "@echo/contracts";
 import type { GatewayRunQuery, GatewayThreadShell, GatewayWorkerRun } from "../fleet/T3Gateway.ts";
 import { epochMillis, nowIso } from "../time.ts";
-import { canonicalJson, sha256Hex, type OrchestrationStore } from "./OrchestrationStore.ts";
+import { canonicalJson, sha256Hex } from "../recordIdentity.ts";
+import type { OrchestrationStore } from "./OrchestrationStore.ts";
 
 interface Capture {
   run_id: RunId;
@@ -128,7 +129,7 @@ export class WorkerCapture {
     sourceRevision?: number,
   ) {
     const { environmentId, threadId, spaceId } = owner;
-    const environment = this.store.getEnvironment(environmentId);
+    const environment = this.store.fleet.getEnvironment(environmentId);
     const current = this.store.getThreadAssignment(environmentId, threadId);
     if (
       current?.revision !== owner.revision ||
@@ -163,7 +164,8 @@ export class WorkerCapture {
     )
       return false;
     return (
-      role !== "linked" || this.store.listOwnedWorkLinks(environmentId, threadId, true).length > 0
+      role !== "linked" ||
+      this.store.goals.listOwnedWorkLinks(environmentId, threadId, true).length > 0
     );
   }
 
@@ -213,7 +215,7 @@ export class WorkerCapture {
    * can be read. An adoption never authorizes earlier personal history. */
   canReadRun(owner: ThreadAssignment, runId: RunId | null, shell: GatewayThreadShell | null) {
     const { environmentId, threadId, spaceId } = owner;
-    const environment = this.store.getEnvironment(environmentId);
+    const environment = this.store.fleet.getEnvironment(environmentId);
     if (
       this.store.getThreadAssignment(environmentId, threadId)?.revision !== owner.revision ||
       (shell && (shell.environmentId !== environmentId || shell.threadId !== threadId)) ||
@@ -269,15 +271,15 @@ export class WorkerCapture {
   }
 
   dispatch(owner: ThreadAssignment, effect: EffectRecord, runId: RunId | null) {
-    const links = this.store.listOwnedWorkLinks(owner.environmentId, owner.threadId);
+    const links = this.store.goals.listOwnedWorkLinks(owner.environmentId, owner.threadId);
     const metadata = JSON.stringify({
       operationId: effect.id,
       decisionId: effect.actionId,
       commandId: effect.t3CommandId,
       ...("workerReport" in effect.payload ? { reportSchema: effect.payload.workerReport } : {}),
       checks: links.map(({ checkId }) => {
-        const check = this.store.getCheck(checkId);
-        const goal = check && this.store.getGoal(check.goalId);
+        const check = this.store.goals.getCheck(checkId);
+        const goal = check && this.store.goals.getGoal(check.goalId);
         return {
           checkId,
           goalId: check?.goalId,
@@ -307,7 +309,7 @@ export class WorkerCapture {
       .prepare(`SELECT * FROM worker_command_receipt WHERE effect_id=? AND run_id IS NULL`)
       .get(effectId);
     if (!receipt || receipt.assignment_revision == null) return;
-    const effect = this.store.getEffect(effectId);
+    const effect = this.store.actions.getEffect(effectId);
     if (
       !effect ||
       (effect.status !== "done" && effect.status !== "executing") ||
@@ -323,7 +325,7 @@ export class WorkerCapture {
     if (
       !owner ||
       owner.revision !== receipt.assignment_revision ||
-      owner.spaceId !== this.store.getEffectSpace(effectId)
+      owner.spaceId !== this.store.actions.getEffectSpace(effectId)
     )
       return;
     const matches = this.db
@@ -398,8 +400,8 @@ export class WorkerCapture {
     if (!this.authorized(owner, projectId)) return [];
     let boundary = this.boundary(owner);
     if (!boundary) {
-      // Linked work, direct adoption or legacy registration. A legacy move
-      // without a known cursor excludes the first observed run for safety.
+      // When the previous owner left no cursor, the first observed run may
+      // belong to that owner. Exclude it from the new Space's history.
       const managed = this.store.getManagedThread(environmentId, threadId);
       this.register(
         owner,

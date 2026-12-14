@@ -1,12 +1,12 @@
+import { ActionKindGlyph } from "./ActionKindGlyph";
 import { ActionImpact } from "./ActionImpact";
 import { SpaceIcon } from "../components/SpaceIcon";
-import { selectActionsForThread, selectAllScopedActions } from "@echo/client-runtime/state/actions";
+import { selectActionsForThread, selectAllScopedActions } from "@echo/client/state/actions";
 import {
   ECHO_RPC_METHODS,
   workerThreadTitle,
   type Action,
   type ActionId,
-  type ActionKind,
   type GoalId,
   type SpaceId,
   type ScopedThreadRef,
@@ -14,19 +14,16 @@ import {
 import { useLocation, useNavigate } from "@tanstack/react-router";
 import {
   AlarmClockIcon,
-  AlertTriangleIcon,
   ArrowLeftIcon,
   CheckCircle2Icon,
   ClockIcon,
   ExternalLinkIcon,
-  HelpCircleIcon,
   InboxIcon,
   Maximize2Icon,
   MessageSquarePlusIcon,
   PaperclipIcon,
   RotateCcwIcon,
   SearchIcon,
-  ShieldAlertIcon,
   SparklesIcon,
   TargetIcon,
   XCircleIcon,
@@ -90,25 +87,6 @@ export function formatDiscussActionPrompt(action: Action): string {
   }
   parts.push("Can you review this with me?");
   return parts.join(" ");
-}
-
-function ActionKindGlyph({
-  kind,
-  className = "size-3.5 shrink-0",
-}: {
-  readonly kind: ActionKind;
-  readonly className?: string | undefined;
-}) {
-  switch (kind) {
-    case "approval":
-      return <ShieldAlertIcon className={className} />;
-    case "input":
-      return <HelpCircleIcon className={className} />;
-    case "review":
-      return <CheckCircle2Icon className={className} />;
-    case "failed":
-      return <AlertTriangleIcon className={className} />;
-  }
 }
 
 function matchesActionsFilter(action: Action, filter: ActionsSurfaceFilter): boolean {
@@ -204,10 +182,10 @@ const listVisits = new Map<string, ListVisit>();
 const detailVisits = new Map<string, ActionId>();
 
 function useVisitKey(thread: ScopedThreadRef | null, spaceId: SpaceId | null) {
-  const { activeMasterEnvironmentId } = useEcho();
+  const { activeHostEnvironmentId } = useEcho();
   const entry = useLocation().state.__TSR_key;
   return JSON.stringify([
-    activeMasterEnvironmentId,
+    activeHostEnvironmentId,
     entry,
     spaceId,
     thread?.environmentId,
@@ -330,7 +308,7 @@ export function ActionsSurface({
           children: wasSnoozed ? "Wake now" : "Undo",
           onClick: () => {
             toastManager.close(toastId);
-            void mutate<Action>(ECHO_RPC_METHODS.actionsWake, { actionId: action.id });
+            void mutate<Action>(ECHO_RPC_METHODS.actionsUnsnooze, { actionId: action.id });
           },
         },
       });
@@ -349,7 +327,7 @@ export function ActionsSurface({
     if (busyActionId === action.id) return;
     setBusyActionId(action.id);
     try {
-      await mutate<Action>(ECHO_RPC_METHODS.actionsWake, { actionId: action.id });
+      await mutate<Action>(ECHO_RPC_METHODS.actionsUnsnooze, { actionId: action.id });
       toastManager.add({ title: "Action woken", description: action.ask, type: "success" });
     } catch (err) {
       toastManager.add({
@@ -736,7 +714,7 @@ export function ActionDetailSurface({
     submitting.current = true;
     setBusy(true);
     try {
-      await mutate<Action>(ECHO_RPC_METHODS.actionsWake, { actionId: action.id });
+      await mutate<Action>(ECHO_RPC_METHODS.actionsUnsnooze, { actionId: action.id });
       toastManager.add({ title: "Action back in inbox", description: action.ask, type: "success" });
     } catch (err) {
       toastManager.add({

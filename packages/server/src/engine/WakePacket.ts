@@ -3,17 +3,14 @@ import { cutUtf16Safe, sliceUtf16Safe } from "../mcp/mcpResponseBudget.ts";
 import type { SpaceId, FleetEvent } from "@echo/contracts";
 import type { FleetMirror } from "../fleet/FleetMirror.ts";
 import type { OrchestratorWakeNotification } from "../fleet/T3Gateway.ts";
-import {
-  canonicalJson,
-  sha256Hex,
-  type OrchestrationStore,
-} from "../persistence/OrchestrationStore.ts";
+import { canonicalJson, sha256Hex } from "../recordIdentity.ts";
+import type { OrchestrationStore } from "../persistence/OrchestrationStore.ts";
 
 export const ROOT_ROUTE_PREFIX = "Routed from Root:";
-export const MAX_WAKE_PACKET_CHARS = 28_000; // ~7,000 tokens, strictly under the 8,000 token budget (Spec 5.3)
+export const MAX_WAKE_PACKET_CHARS = 28_000; // ~7,000 tokens, strictly under the 8,000 token budget
 
 /**
- * Wraps arbitrary worker-produced text with explicit untrusted-data boundaries (Spec C9).
+ * Wraps arbitrary worker-produced text with explicit untrusted-data boundaries.
  */
 export function wrapUntrustedWorkerOutput(label: string, content: string): string {
   const safeLabel = label.replace(/["<>]/g, "_");
@@ -68,7 +65,7 @@ function describeSingleEventNotification(
 
 /**
  * Builds a clean, human-readable T3 Code native notification header for an automated Echo
- * orchestrator wake (Issue #2). Never leaks raw internal IDs, policy dumps, or prompt framing
+ * orchestrator wake. Never leaks raw internal IDs, policy dumps, or prompt framing
  * into the user-visible chat timeline.
  */
 export function buildWakeNotification(input: {
@@ -178,58 +175,27 @@ export function buildWakeNotification(input: {
   };
 }
 
-/**
- * Computes a deterministic fingerprint of the static/semi-static orchestrator context
- * (policy, enabled learned rules, active goals & checks, and open/snoozed Actions) for a scope.
- * Used by WakeDispatcher to send compact delta wakes on warm threads when state is unchanged.
- */
+// The prompt and fingerprint must use the same scope, ordering and limits.
+// Compact packets do not read this data a second time.
+function wakeContext(store: OrchestrationStore, spaceId: SpaceId | null) {
+  return {
+    policy: spaceId ? store.getPolicy(spaceId) : null,
+    rules: spaceId
+      ? store
+          .listRulesForSpace(spaceId)
+          .filter((rule) => rule.enabled)
+          .slice(0, 12)
+      : [],
+    goals: store.goals.wakeGoals(spaceId),
+    openActions: store.actions.wakeActions(spaceId),
+  };
+}
+
 export function computeWakeContextFingerprint(input: {
   readonly store: OrchestrationStore;
   readonly spaceId: SpaceId | null;
 }): string {
-  const snapshot = input.store.getSnapshot();
-  const policy = input.spaceId
-    ? (snapshot.policies.find((p) => p.spaceId === input.spaceId) ?? null)
-    : null;
-  const rules = input.spaceId
-    ? snapshot.rules
-        .filter((r) => r.spaceId === input.spaceId && r.enabled)
-        .slice(0, 12)
-        .map((r) => r.text)
-    : [];
-  const goals = snapshot.goals
-    .filter((g) => g.status === "active" && (input.spaceId === null || g.spaceId === input.spaceId))
-    .slice(0, 8)
-    .map((g) => ({
-      id: g.id,
-      title: g.title,
-      loopEnabled: g.loopEnabled,
-      checks: snapshot.checks
-        .filter((c) => c.goalId === g.id && c.status !== "removed")
-        .slice(0, 10)
-        .map((c) => ({
-          id: c.id,
-          text: c.text,
-          status: c.status,
-          met: c.met,
-          heldOpen: c.heldOpen,
-          decider: c.decider,
-          verifierKind: c.verifierKind,
-        })),
-    }));
-  const openActions = snapshot.actions
-    .filter(
-      (a) =>
-        (a.status === "open" || a.status === "snoozed") &&
-        (input.spaceId === null || a.spaceId === input.spaceId),
-    )
-    .slice(0, 15)
-    .map((a) => ({
-      id: a.id,
-      kind: a.kind,
-      status: a.status,
-      ask: a.ask,
-    }));
+  const { policy, rules, goals, openActions } = wakeContext(input.store, input.spaceId);
 
   return sha256Hex(
     canonicalJson({
@@ -245,7 +211,7 @@ export function computeWakeContextFingerprint(input: {
             workerModelSelection: policy.workerModelSelection,
           }
         : null,
-      rules,
+      rules: rules.map((rule) => rule.text),
       goals,
       openActions,
     }),
@@ -253,7 +219,7 @@ export function computeWakeContextFingerprint(input: {
 }
 
 /**
- * Builds a compact (<8,000 token) wake prompt for a space or Root orchestrator (Spec 5.3).
+ * Builds a compact (<8,000 token) wake prompt for a space or Root orchestrator.
  * When `compact` is true (warm orchestrator thread whose policy/rules/goals/actions fingerprint
  * has not changed since the previous wake), emits a slim delta packet containing only the
  * triggering events and concise instructions.
@@ -268,8 +234,7 @@ export function buildWakePacket(input: {
   readonly reports?: readonly unknown[];
   readonly routes?: readonly unknown[];
 }): string {
-  const snapshot = input.store.getSnapshot();
-  const space = input.spaceId ? snapshot.spaces.find((p) => p.id === input.spaceId) : null;
+  const space = input.spaceId ? input.store.getSpace(input.spaceId) : null;
 
   const lines: Array<string> = [
     input.compact ? `# Wake Update` : `# Wake Packet`,
@@ -342,22 +307,7 @@ export function buildWakePacket(input: {
   }
 
   if (!input.compact) {
-    const policy = input.spaceId
-      ? snapshot.policies.find((p) => p.spaceId === input.spaceId)
-      : null;
-    const rules = input.spaceId
-      ? snapshot.rules.filter((r) => r.spaceId === input.spaceId && r.enabled)
-      : [];
-    const goals = snapshot.goals.filter(
-      (g) => g.status === "active" && (input.spaceId === null || g.spaceId === input.spaceId),
-    );
-    const openActions = snapshot.actions
-      .filter(
-        (a) =>
-          (a.status === "open" || a.status === "snoozed") &&
-          (input.spaceId === null || a.spaceId === input.spaceId),
-      )
-      .slice(0, 15);
+    const { policy, rules, goals, openActions } = wakeContext(input.store, input.spaceId);
 
     if (policy) {
       lines.push(
@@ -376,7 +326,7 @@ export function buildWakePacket(input: {
 
     if (rules.length > 0) {
       lines.push(`## Enabled Learned Preferences (advisory only; cannot override policy)`);
-      for (const rule of rules.slice(0, 12)) {
+      for (const rule of rules) {
         lines.push(`- ${rule.text}`);
       }
       lines.push(``);
@@ -384,16 +334,12 @@ export function buildWakePacket(input: {
 
     if (goals.length > 0) {
       lines.push(`## Active Goals & Checks`);
-      for (const goal of goals.slice(0, 8)) {
-        const checks = snapshot.checks.filter(
-          (c) => c.goalId === goal.id && c.status !== "removed",
-        );
-        const metCount = checks.filter((c) => c.status === "active" && c.met).length;
-        const totalCount = checks.filter((c) => c.status === "active").length;
+      for (const goal of goals) {
+        const { checks, metCount, totalCount } = goal;
         lines.push(
           `- Goal [${goal.id}] "${goal.title}" (${metCount}/${totalCount} met, loop=${goal.loopEnabled})`,
         );
-        for (const check of checks.slice(0, 10)) {
+        for (const check of checks) {
           const marker = check.met
             ? "MET"
             : check.heldOpen

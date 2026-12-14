@@ -38,7 +38,8 @@ export async function migrateRootWorkspace(
   const builders = Path.resolve(host.echoHome, "widget-builders");
   const previous = Path.join(parent, "home");
   const current = Path.join(parent, "root");
-  const { spaces, widgets } = store.getSnapshot();
+  const spaces = store.listSpaces();
+  const widgets = store.boards.listWidgets();
   const workspaces = [
     {
       workspacePath: current,
@@ -56,18 +57,22 @@ export async function migrateRootWorkspace(
         title: orchestratorTitle(space.name),
       };
     }),
-    ...widgets.filter((widget) => widget.kind === "custom").map((widget) => ({
-      workspacePath: childDirectory(builders, widget.slug),
-      existingThreadId: widget.builderThreadId ?? null,
-      title: widgetBuilderTitle(widgetDisplayTitle(widget)),
-    })),
+    ...widgets
+      .filter((widget) => widget.kind === "custom")
+      .map((widget) => ({
+        workspacePath: childDirectory(builders, widget.slug),
+        existingThreadId: widget.builderThreadId ?? null,
+        title: widgetBuilderTitle(widgetDisplayTitle(widget)),
+      })),
   ];
 
   directoryExists(parent);
   const oldExists = directoryExists(previous);
   const newExists = directoryExists(current);
   if (oldExists && newExists) {
-    throw new Error(`Cannot migrate Echo with both ${previous} and ${current} present. Resolve the workspace conflict and restart.`);
+    throw new Error(
+      `Cannot migrate Echo with both ${previous} and ${current} present. Resolve the workspace conflict and restart.`,
+    );
   }
   if (oldExists) Fs.renameSync(previous, current);
   for (const workspace of workspaces) {

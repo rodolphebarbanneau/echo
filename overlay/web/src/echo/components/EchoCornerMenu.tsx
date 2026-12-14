@@ -1,4 +1,4 @@
-import { selectFleetEnvironments } from "@echo/client-runtime/state/fleet";
+import { selectFleetEnvironments } from "@echo/client/state/fleet";
 import { useNavigate } from "@tanstack/react-router";
 import {
   AlertTriangleIcon,
@@ -29,7 +29,7 @@ import {
   cn,
 } from "../t3";
 import { EnvironmentAvatar } from "./EchoBrand";
-import { openEchoShortcutsDialog } from "./EchoGlobalShortcuts";
+import { openEchoShortcutsDialog } from "./GlobalShortcuts";
 
 /**
  * Far top-right account / workspace avatar menu.
@@ -45,7 +45,7 @@ export function EchoCornerMenu({
   readonly className?: string;
 }) {
   const navigate = useNavigate();
-  const { state, status, activeMasterEnvironmentId, activeMasterLabel, retryConnection } = useEcho();
+  const { state, status, activeHostEnvironmentId, activeHostLabel, retryConnection } = useEcho();
   const { pathname: shownPathname } = useShownWorkspacePathname();
   const clearScope = useSidebarScopeStore((s) => s.clearScope);
 
@@ -53,10 +53,11 @@ export function EchoCornerMenu({
   const inOrbit = shownTarget?.kind === "orbit";
 
   const environments = selectFleetEnvironments(state);
-  const masterEnv = environments.find((e) => e.environmentId === activeMasterEnvironmentId);
-  const accountLabel = state.hello?.workspaceName || (
-    activeMasterLabel && activeMasterLabel !== "No Echo Master"
-      ? activeMasterLabel
+  const masterEnv = environments.find((e) => e.environmentId === activeHostEnvironmentId);
+  const accountLabel =
+    state.hello?.workspaceName ||
+    (activeHostLabel && activeHostLabel !== "No Echo Master"
+      ? activeHostLabel
       : (masterEnv?.name ?? "Echo workspace"));
   const avatarSeed = masterEnv
     ? `${masterEnv.environmentId}:${accountLabel}`
@@ -90,7 +91,16 @@ export function EchoCornerMenu({
         label={`${accountLabel} · Settings and environments`}
         side="bottom"
       >
-        {state.hello?.workspaceIcon ? <span aria-hidden className="inline-flex size-7 items-center justify-center truncate rounded-full bg-muted text-sm">{state.hello.workspaceIcon}</span> : <EnvironmentAvatar seed={avatarSeed} label={accountLabel} size={28} />}
+        {state.hello?.workspaceIcon ? (
+          <span
+            aria-hidden
+            className="inline-flex size-7 items-center justify-center truncate rounded-full bg-muted text-sm"
+          >
+            {state.hello.workspaceIcon}
+          </span>
+        ) : (
+          <EnvironmentAvatar seed={avatarSeed} label={accountLabel} size={28} />
+        )}
         {hasBad || hasWarn ? (
           <span
             aria-hidden="true"
@@ -103,13 +113,23 @@ export function EchoCornerMenu({
         ) : null}
       </SharedTooltipTrigger>
 
-      <MenuPopup align="end" sideOffset={6} className="w-68 max-h-[var(--available-height)] overflow-y-auto">
+      <MenuPopup
+        align="end"
+        sideOffset={6}
+        className="w-68 max-h-[var(--available-height)] overflow-y-auto"
+      >
         <MenuGroup>
-          <div
-            className="flex items-center gap-2.5 px-2 py-1.5"
-            title={accountLabel}
-          >
-            {state.hello?.workspaceIcon ? <span aria-hidden className="inline-flex size-7 items-center justify-center truncate rounded-full bg-muted text-sm">{state.hello.workspaceIcon}</span> : <EnvironmentAvatar seed={avatarSeed} label={accountLabel} size={28} />}
+          <div className="flex items-center gap-2.5 px-2 py-1.5" title={accountLabel}>
+            {state.hello?.workspaceIcon ? (
+              <span
+                aria-hidden
+                className="inline-flex size-7 items-center justify-center truncate rounded-full bg-muted text-sm"
+              >
+                {state.hello.workspaceIcon}
+              </span>
+            ) : (
+              <EnvironmentAvatar seed={avatarSeed} label={accountLabel} size={28} />
+            )}
             <div className="min-w-0 flex-1">
               <div className="truncate text-xs font-medium text-foreground">{accountLabel}</div>
               <div className="flex items-center gap-1.5 text-2xs text-muted-foreground">
@@ -121,7 +141,11 @@ export function EchoCornerMenu({
                   )}
                 />
                 <span className="truncate">
-                  {status === "connected" ? "Connected · " + activeMasterLabel : status === "connecting" ? "Syncing…" : "Offline"}
+                  {status === "connected"
+                    ? "Connected · " + activeHostLabel
+                    : status === "connecting"
+                      ? "Syncing…"
+                      : "Offline"}
                 </span>
               </div>
             </div>
@@ -188,8 +212,10 @@ export function EchoCornerMenu({
             onClick={() =>
               void navigate({
                 to: "/settings/spaces",
-                search: shownTarget && "spaceId" in shownTarget && shownTarget.spaceId
-                  ? { spaceId: shownTarget.spaceId } : {},
+                search:
+                  shownTarget && "spaceId" in shownTarget && shownTarget.spaceId
+                    ? { spaceId: shownTarget.spaceId }
+                    : {},
               })
             }
           >

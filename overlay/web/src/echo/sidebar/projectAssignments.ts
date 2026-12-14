@@ -1,10 +1,10 @@
-import type { EchoClientState } from "@echo/client-runtime/sync";
-import { selectSpaceProjects } from "@echo/client-runtime/state/spaces";
+import type { EchoClientState } from "@echo/client/sync";
+import { selectSpaceProjects } from "@echo/client/state/spaces";
 import type { EnvironmentId, ProjectId, SpaceId } from "@echo/contracts";
 import type { EnvironmentConnectionPresentation } from "@t3tools/client-runtime/connection";
 import type { CommandPaletteOpenIntent, CommandPaletteView } from "../t3";
 import { filterWorkT3Projects, type SidebarT3Project, type SidebarThreadShell } from "./scope";
-import { projectKey } from "./workspaces";
+import { projectKey } from "./internalProjects";
 
 export type PickerEnvironment = {
   readonly environmentId: EnvironmentId;

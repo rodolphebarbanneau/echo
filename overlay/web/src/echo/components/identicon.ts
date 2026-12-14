@@ -20,7 +20,7 @@ function fnv1a32(input: string, offset = 0x811c9dc5): number {
   return hash >>> 0;
 }
 
-export interface IdenticonSpec {
+interface IdenticonSpec {
   readonly accent: string;
   readonly cells: ReadonlyArray<{ readonly row: number; readonly col: number }>;
 }

@@ -2,6 +2,14 @@
 
 All notable changes to Echo are documented in this file.
 
+## Unreleased
+
+- Boards and Orbit load conversation tools on demand. Large Action queues keep fewer cards active while you scroll.
+- A disconnected machine no longer clears a verified check. Unconfirmed worker updates wait for review before a retry.
+- Widget imports require approval, including read-only widgets. Replacing an existing widget keeps its Board placements and requires confirmation of the version being replaced.
+- An unavailable secondary workspace no longer prevents other workspaces from starting.
+- The offline demo follows a staged release from benchmark reports to a rollout decision. The new guides cover setup, decisions, recovery and sharing.
+
 ## [0.1.0-alpha.9] - 2026-12-14
 
 ### Workspaces and onboarding
@@ -19,11 +27,11 @@ All notable changes to Echo are documented in this file.
 
 ### Upgrading
 
-Back up existing host and T3 data before upgrading. Keep each workspace paired with its original T3 identity. Echo migrates the saved workspace selection and offers recovery if the configuration is damaged. See the [workspace guide](docs/workspaces.md).
+Back up existing host and T3 data before upgrading. Keep each workspace paired with its original T3 identity. Echo migrates the saved workspace selection and offers recovery if the configuration is damaged. See the [workspace guide](docs/workspaces.mdx).
 
 ## [0.1.0-alpha.8] - 2026-12-13
 
-**Upgrading from Alpha 7** — Back up the Master and update it first. On startup, the Master upgrades SQLite from schema 13 to 17. Keep the backup and check pending deliveries before any rollback. See the [upgrade guide](docs/space-upgrade.md).
+**Upgrading from Alpha 7** — Back up the Master and update it first. On startup, the Master upgrades SQLite from schema 13 to 17. Keep the backup and check pending deliveries before any rollback. See the [upgrade guide](docs/upgrade.mdx).
 
 ### Worker reports and recovery
 
@@ -31,7 +39,7 @@ Back up existing host and T3 data before upgrading. Keep each workspace paired w
 - Answers are saved before dispatch. If delivery cannot be confirmed, Echo offers a status check and avoids repeating the command.
 - Echo-capable workers can submit a structured report. Older servers can still return a message. The Master checks both for outstanding work.
 - Review findings and Goal checks stay tied to the original run. Root tracks each Space’s response until it is acknowledged.
-- Optional [model analysis](docs/worker-extraction-eval.md) is off by default. It requires a dedicated account, explicit Space selection and request limits.
+- Optional [model analysis](docs/providers.mdx#optional-analysis-of-worker-replies) is off by default. It requires a dedicated account, explicit Space selection and request limits.
 
 ### Sidebar and Orchestrator
 
@@ -42,7 +50,7 @@ Back up existing host and T3 data before upgrading. Keep each workspace paired w
 
 ## [0.1.0-alpha.7] - 2026-12-13
 
-**Upgrading from Alpha 6** — Back up the Master before updating. The Master upgrades existing boards and generated Action titles to SQLite schema 13 on startup. Update the Master before using the new editor. For earlier versions, follow the [Spaces upgrade guide](docs/space-upgrade.md).
+**Upgrading from Alpha 6** — Back up the Master before updating. The Master upgrades existing boards and generated Action titles to SQLite schema 13 on startup. Update the Master before using the new editor. For earlier versions, follow the [Spaces upgrade guide](docs/upgrade.mdx).
 
 ### Boards and widgets
 - Choose the default board or a blank canvas when you create a Space.
@@ -64,13 +72,13 @@ Back up existing host and T3 data before upgrading. Keep each workspace paired w
 
 ## [0.1.0-alpha.6] - 2026-12-12
 
-**Before upgrading**, back up the Master and its native data, then follow the [Spaces upgrade guide](docs/space-upgrade.md). Update the Master and clients together for API 4 and SQLite schema 11. Custom widgets may require an offline migration.
+**Before upgrading**, back up the Master and its native data, then follow the [Spaces upgrade guide](docs/upgrade.mdx). Update the Master and clients together for API 4 and SQLite schema 11. Custom widgets may require an offline migration.
 
 ### Orchestration
 - Echo now starts planning new Goals by default, carries worker results and single-choice answers back to the orchestrator, retries missed deliveries and raises an Action if a Goal stalls.
 - Approval Actions can pause, resume or delete a Goal, save a preference, tighten a Space policy or request a supervised browser worker on a named machine. Sign-in and private values stay with the user.
 - Workers follow Space and native model preferences. Echo can settle its completed workers and reconcile confirmed native deletions. Native schedules support model, effort, workspace and permission controls.
-- Command checks now distinguish executable arguments from shell syntax and retain failure details. **Existing command checks need fresh approval.** Review the [upgrade guide](docs/space-upgrade.md).
+- Command checks now distinguish executable arguments from shell syntax and retain failure details. **Existing command checks need fresh approval.** Review the [upgrade guide](docs/upgrade.mdx).
 
 ### Changed
 - Root brings together the full ranked Action queue, Spaces and native conversations. Collapsing the queue keeps your reading position. Deferred decisions are under Orchestrator → Actions → Snoozed.

@@ -1,4 +1,4 @@
-import { managedThreadKey, type EchoClientState } from "@echo/client-runtime/sync";
+import { managedThreadKey, type EchoClientState } from "@echo/client/sync";
 import type { Goal, Space, SpaceId } from "@echo/contracts";
 import { resolveThreadSpaceId, type SidebarThreadShell } from "./scope";
 

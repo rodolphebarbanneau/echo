@@ -57,7 +57,7 @@ type DesktopHost = {
 // Only an independently running workspace on this desktop can use the native
 // primary worker's loopback address. Neither a saved SSH route nor a pasted URL
 // can establish co-location.
-export function localWorkerOrigin(input: {
+export function localMachineOrigin(input: {
   readonly workspaceId: EnvironmentId | null;
   readonly targetId: EnvironmentId;
   readonly primaryId: EnvironmentId | null;
@@ -174,7 +174,7 @@ export async function registerExecution(
   expectedEnvironmentId: EnvironmentId | null,
 ) {
   try {
-    const registered = await mutate<FleetEnvironment>(ECHO_RPC_METHODS.fleetAddWorker, {
+    const registered = await mutate<FleetEnvironment>(ECHO_RPC_METHODS.fleetAddMachine, {
       ...(expectedEnvironmentId ? { expectedEnvironmentId } : {}),
       pairingUrl,
     });
@@ -196,7 +196,7 @@ export async function grantExecution({
   mutate,
   addresses,
   endpointUrl,
-  localWorker,
+  localMachine,
   signal,
   issue,
   revoke,
@@ -205,13 +205,13 @@ export async function grantExecution({
   readonly mutate: Mutate;
   readonly addresses: readonly string[];
   readonly endpointUrl?: string;
-  readonly localWorker?: Omit<Parameters<typeof localWorkerOrigin>[0], "targetId">;
+  readonly localMachine?: Omit<Parameters<typeof localMachineOrigin>[0], "targetId">;
   readonly signal?: AbortSignal;
   readonly issue: (scopes: typeof executionScopes) => Promise<Grant | null>;
   readonly revoke: (id: string) => Promise<boolean>;
 }): Promise<void> {
   const valid = trustedAddresses(addresses);
-  const local = localWorker && localWorkerOrigin({ ...localWorker, targetId: environmentId });
+  const local = localMachine && localMachineOrigin({ ...localMachine, targetId: environmentId });
   if (local) valid.unshift(local);
   const address = endpointUrl ?? valid[0];
   if (!address || !valid.includes(address)) {

@@ -13,11 +13,6 @@ export function openAddProject(spaceId: SpaceId | null) {
   if (isCommandPaletteMounted()) dispatchCommandPalette({ _tag: "OpenAddProject", spaceId });
 }
 
-/** The native picker owns environment, checkout, scratch and draft selection. */
-export function startNewThread() {
-  openCommandPalette({ open: "new-thread-in" });
-}
-
 export function buildScratchRootsByEnvironment(
   serverConfigs: ReadonlyMap<
     EnvironmentId,

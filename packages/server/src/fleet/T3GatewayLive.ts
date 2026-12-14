@@ -6,7 +6,7 @@ import { runCommandVerifier } from "../proof/runCommandVerifier.ts";
 import { redactCredentials } from "../redaction.ts";
 import * as NodePath from "node:path";
 import { is } from "effect/Schema";
-import { DEFAULT_DEVICE_WORKER_SCOPES } from "./FleetEnrolment.ts";
+import { DEFAULT_DEVICE_MACHINE_SCOPES } from "./FleetEnrolment.ts";
 import {
   AuthAccessTokenType,
   AuthEnvironmentBootstrapTokenType,
@@ -43,6 +43,7 @@ import { workerDeletions, type WorkerSnapshot } from "./workerDeletions.ts";
 import type { EchoHost } from "../host/EchoHost.ts";
 import { readRemoteWorkerConfig, resolveWorkerModel } from "./workerModel.ts";
 import type { OrchestrationStore } from "../persistence/OrchestrationStore.ts";
+import { WakeNotDeliveredError } from "./T3Gateway.ts";
 import type {
   GatewayDeletionProbe,
   GatewayDiffSnapshot,
@@ -64,11 +65,7 @@ import {
   resolveRequestResponse,
   workerRunSelection,
 } from "./nativeProjection.ts";
-export {
-  extractPendingRequestDetail,
-  mapT3ShellStatus,
-  resolveRequestResponse,
-} from "./nativeProjection.ts";
+export { extractPendingRequestDetail, resolveRequestResponse } from "./nativeProjection.ts";
 
 function nativeIdentity(
   environmentId: EnvironmentId,
@@ -143,43 +140,56 @@ export function parseUnifiedDiffStats(diffText: string): {
   let totalAdditions = 0;
   let totalDeletions = 0;
 
-  for (const line of diffText.split(/\r?\n/u)) {
-    const extractedPath = extractUnifiedDiffPath(line);
-    if (extractedPath !== null) {
-      current = { path: extractedPath, additions: 0, deletions: 0 };
-      files.push(current);
-      inHunk = false;
-      continue;
-    }
-    if (!current) continue;
-    if (line.startsWith("@@ ")) {
-      inHunk = true;
-      continue;
-    }
-    if (!inHunk) {
-      // Skip diff metadata headers (index, --- a/..., +++ b/..., etc.) before hunks start
-      if (
-        line.startsWith("+++") ||
-        line.startsWith("---") ||
-        line.startsWith("index ") ||
-        line.startsWith("old mode ") ||
-        line.startsWith("new mode ") ||
-        line.startsWith("new file ") ||
-        line.startsWith("deleted file ") ||
-        line.startsWith("similarity ") ||
-        line.startsWith("rename ") ||
-        line.startsWith("Binary files ")
-      ) {
-        continue;
+  let lineStart = 0;
+  const len = diffText.length;
+  while (lineStart <= len) {
+    let lineEnd = diffText.indexOf("\n", lineStart);
+    if (lineEnd === -1) lineEnd = len;
+    const rawEnd =
+      lineEnd > lineStart && diffText.charCodeAt(lineEnd - 1) === 13 ? lineEnd - 1 : lineEnd;
+    const lineLen = rawEnd - lineStart;
+    if (lineLen > 0) {
+      const firstCode = diffText.charCodeAt(lineStart);
+      if (firstCode === 100 /* 'd' */ && diffText.startsWith("diff --git ", lineStart)) {
+        const extractedPath = extractUnifiedDiffPath(diffText.slice(lineStart, rawEnd));
+        if (extractedPath !== null) {
+          current = { path: extractedPath, additions: 0, deletions: 0 };
+          files.push(current);
+          inHunk = false;
+          lineStart = lineEnd + 1;
+          continue;
+        }
+      }
+      if (current) {
+        if (firstCode === 64 /* '@' */ && diffText.startsWith("@@ ", lineStart)) {
+          inHunk = true;
+        } else if (inHunk) {
+          if (firstCode === 43 /* '+' */) {
+            current.additions += 1;
+            totalAdditions += 1;
+          } else if (firstCode === 45 /* '-' */) {
+            current.deletions += 1;
+            totalDeletions += 1;
+          }
+        } else if (firstCode === 43 /* '+' */ || firstCode === 45 /* '-' */) {
+          // Skip +++ / --- metadata headers before hunks start; count stray +/- lines otherwise.
+          if (!(
+            (firstCode === 43 && diffText.startsWith("+++", lineStart)) ||
+            (firstCode === 45 && diffText.startsWith("---", lineStart))
+          )) {
+            if (firstCode === 43) {
+              current.additions += 1;
+              totalAdditions += 1;
+            } else {
+              current.deletions += 1;
+              totalDeletions += 1;
+            }
+          }
+        }
       }
     }
-    if (line.startsWith("+")) {
-      current.additions += 1;
-      totalAdditions += 1;
-    } else if (line.startsWith("-")) {
-      current.deletions += 1;
-      totalDeletions += 1;
-    }
+    if (lineEnd === len) break;
+    lineStart = lineEnd + 1;
   }
 
   return { files, additions: totalAdditions, deletions: totalDeletions };
@@ -202,6 +212,38 @@ function extractErrorMessageFromCause(cause: unknown): string {
     if (typeof obj._tag === "string") return obj._tag;
   }
   return "Remote T3 RPC failed.";
+}
+
+// Workers predating allowMissing may return a structured filesystem error.
+// A missing checkout, permission failure or string message is inconclusive.
+function missingProjectFile(cause: unknown, path: string, depth = 0): boolean {
+  if (depth > 8 || typeof cause !== "object" || cause === null) return false;
+  if (Array.isArray(cause))
+    return cause.some((entry) => missingProjectFile(entry, path, depth + 1));
+  const record = cause as Record<string, unknown>;
+  if (record._tag === "ProjectReadFileError") {
+    if (
+      record.relativePath !== path ||
+      (record.operation !== "realpath-target" && record.operation !== "open")
+    )
+      return false;
+    const failure = record.cause as { code?: string; cause?: { code?: string } } | undefined;
+    return failure?.code === "ENOENT" || failure?.cause?.code === "ENOENT";
+  }
+  return [record.error, record.failure, record.cause].some((entry) =>
+    missingProjectFile(entry, path, depth + 1),
+  );
+}
+
+/** The only positive "no such pull request" answer a stock T3 server gives. */
+function isPullRequestNotFound(cause: unknown, depth = 0): boolean {
+  if (depth > 8 || typeof cause !== "object" || cause === null) return false;
+  if (Array.isArray(cause)) return cause.some((entry) => isPullRequestNotFound(entry, depth + 1));
+  const record = cause as Record<string, unknown>;
+  if (record._tag === "PullRequestOperationError") return record.reason === "not-found";
+  return [record.error, record.failure, record.cause].some((entry) =>
+    isPullRequestNotFound(entry, depth + 1),
+  );
 }
 
 function mapPullRequestCheckStatus(status: string): "ok" | "warn" | "fail" | "pending" {
@@ -246,12 +288,12 @@ export class T3GatewayLive implements T3Gateway {
         token: await this.host.getMasterLoopbackToken(),
       };
     }
-    const env = this.store.getEnvironment(environmentId);
+    const env = this.store.fleet.getEnvironment(environmentId);
     if (!env || env.status === "removed" || (env.status === "revocation_pending" && !revoking)) {
       throw new Error(`Worker environment not registered: ${environmentId}`);
     }
     const token = await this.host.getSecret(env.sessionSecretRef);
-    const current = this.store.getEnvironment(environmentId);
+    const current = this.store.fleet.getEnvironment(environmentId);
     if (
       !current ||
       current.status === "removed" ||
@@ -278,12 +320,12 @@ export class T3GatewayLive implements T3Gateway {
     spaceId?: SpaceId | null,
   ) {
     const { environmentId, threadId } = target;
-    const session = this.store.getEnvironment(environmentId);
+    const session = this.store.fleet.getEnvironment(environmentId);
     const owner = threadId && this.store.getThreadAssignment(environmentId, threadId);
     const worker = threadId && this.store.getManagedThread(environmentId, threadId);
     const scope = spaceId === undefined ? owner?.spaceId : spaceId;
     const ensureCurrent = (projectId = target.projectId) => {
-      const current = this.store.getEnvironment(environmentId);
+      const current = this.store.fleet.getEnvironment(environmentId);
       const assignment = threadId && this.store.getThreadAssignment(environmentId, threadId);
       const managed = threadId && this.store.getManagedThread(environmentId, threadId);
       if (
@@ -337,7 +379,7 @@ export class T3GatewayLive implements T3Gateway {
    * Calls a stock T3 Code WebSocket RPC method by minting a one-time WS ticket via
    * `POST /api/auth/websocket-ticket` and speaking Effect RPC JSON frames over `/ws`.
    */
-  async callWorkerWsRpc<T>(
+  async callMachineWsRpc<T>(
     endpointUrl: string,
     token: string,
     tag: string,
@@ -491,10 +533,12 @@ export class T3GatewayLive implements T3Gateway {
               }
               finish(() => resolve((options?.stream ? chunks : exit.value) as T));
             } else {
+              // Keep the typed failure. Callers tell a negative answer from an outage with it.
               finish(() =>
                 reject(
                   new Error(
                     redactCredentials(extractErrorMessageFromCause(exit?.cause)).slice(0, 1000),
+                    { cause: exit?.cause },
                   ),
                 ),
               );
@@ -597,7 +641,7 @@ export class T3GatewayLive implements T3Gateway {
     // The host checks its own route, not the address or identity resolved by the device.
     // Reject mismatches before spending a single-use credential.
     const descriptor = await this.workerDescriptor(endpointUrl, expectedEnvironmentId);
-    if (this.store.getEnvironment(descriptor.environmentId)?.status === "revocation_pending")
+    if (this.store.fleet.getEnvironment(descriptor.environmentId)?.status === "revocation_pending")
       throw new Error("Finish revoking the previous connection before pairing again.");
     if (
       (descriptor.orchestrationProtocolVersion !== undefined &&
@@ -614,7 +658,7 @@ export class T3GatewayLive implements T3Gateway {
       subject_token: credential,
       subject_token_type: AuthEnvironmentBootstrapTokenType,
       requested_token_type: AuthAccessTokenType,
-      scope: DEFAULT_DEVICE_WORKER_SCOPES.join(" "),
+      scope: DEFAULT_DEVICE_MACHINE_SCOPES.join(" "),
       client_label: "Echo Master",
       client_device_type: "bot",
     });
@@ -642,7 +686,7 @@ export class T3GatewayLive implements T3Gateway {
       (tokenResult?.token_type && tokenResult.token_type !== "Bearer")
     )
       throw new Error("This machine did not return a usable execution credential.");
-    const scopes = DEFAULT_DEVICE_WORKER_SCOPES;
+    const scopes = DEFAULT_DEVICE_MACHINE_SCOPES;
     const granted = typeof tokenResult?.scope === "string" ? tokenResult.scope.split(/\s+/u) : [];
     if (granted.length !== scopes.length || !scopes.every((scope) => granted.includes(scope))) {
       await this.revokeRetiredCredential(endpointUrl, sessionToken, descriptor.environmentId).catch(
@@ -710,7 +754,7 @@ export class T3GatewayLive implements T3Gateway {
   }> | null> {
     // 1. Primary path: stock T3 Code WS RPC `subscribeAuthAccess` first snapshot chunk
     try {
-      const event = await this.callWorkerWsRpc<{
+      const event = await this.callMachineWsRpc<{
         readonly type?: string;
         readonly payload?: {
           readonly clientSessions?: ReadonlyArray<{
@@ -780,7 +824,7 @@ export class T3GatewayLive implements T3Gateway {
     return null;
   }
 
-  async revokeWorkerSession(
+  async revokeMachineSession(
     environmentId: EnvironmentId,
     workerSessionId: string,
     options?: { readonly matchLabels?: ReadonlyArray<string> },
@@ -905,7 +949,7 @@ export class T3GatewayLive implements T3Gateway {
     }
 
     const confirmed = await workerDeletions(snap, probe, endpointUrl, token, (afterSequence) =>
-      this.callWorkerWsRpc(
+      this.callMachineWsRpc(
         endpointUrl,
         token,
         ORCHESTRATION_V2_WS_METHODS.subscribeShell,
@@ -1087,7 +1131,7 @@ export class T3GatewayLive implements T3Gateway {
     }
     const toTurnCount = Math.max(1, Number((targetRun ?? runs.at(-1))?.ordinal ?? runs.length));
 
-    const diffRes = await this.callWorkerWsRpc<unknown>(
+    const diffRes = await this.callMachineWsRpc<unknown>(
       endpointUrl,
       token,
       ORCHESTRATION_V2_WS_METHODS.getFullThreadDiff,
@@ -1132,28 +1176,34 @@ export class T3GatewayLive implements T3Gateway {
       AuthOrchestrationReadScope,
     );
     const { endpointUrl, token } = await this.resolveEndpoint(environmentId);
-    try {
-      const projects = await this.listRemoteProjects(endpointUrl, token);
-      const project = projects.find((p) => String(p.id) === projectId);
-      const repository = this.resolveRepositoryFromProject(project);
-      if (!repository) return null;
+    // An unreachable worker, a missing project or an unreadable host says nothing
+    // about the pull request. Only the host's own "not found" is a negative answer.
+    const projects = await this.listRemoteProjects(endpointUrl, token);
+    const project = projects.find((p) => String(p.id) === projectId);
+    const repository = this.resolveRepositoryFromProject(project);
+    if (!repository) {
+      throw new Error(`Repository identity unavailable on worker for project ${projectId}`);
+    }
 
-      const detail = await this.callWorkerWsRpc<{
-        readonly number: number;
-        readonly repository: string;
-        readonly title: string;
-        readonly state: "open" | "closed" | "merged";
-        readonly headSha?: string;
-        readonly baseBranch: string;
-        readonly url: string;
-        readonly checks?: ReadonlyArray<{
-          readonly name: string;
-          readonly status: string;
-          readonly description?: string | null;
-          readonly url?: string | null;
-          readonly placeholder?: boolean;
-        }>;
-      }>(
+    type Detail = {
+      readonly number: number;
+      readonly repository: string;
+      readonly title: string;
+      readonly state: "open" | "closed" | "merged";
+      readonly headSha?: string;
+      readonly baseBranch: string;
+      readonly url: string;
+      readonly checks?: ReadonlyArray<{
+        readonly name: string;
+        readonly status: string;
+        readonly description?: string | null;
+        readonly url?: string | null;
+        readonly placeholder?: boolean;
+      }>;
+    };
+    let detail: Detail;
+    try {
+      detail = await this.callMachineWsRpc<Detail>(
         endpointUrl,
         token,
         WS_METHODS.pullRequestsDetail,
@@ -1164,32 +1214,34 @@ export class T3GatewayLive implements T3Gateway {
         },
         { ensureCurrent },
       );
-      if (detail.number !== pullRequestNumber || detail.repository !== repository) return null;
-
-      const realChecks = (detail.checks ?? []).filter((c) => !c.placeholder);
-      const mappedChecks = realChecks.map((c) => ({
-        name: c.name,
-        status: mapPullRequestCheckStatus(c.status),
-        detail: c.description ?? c.status,
-        ...(c.url ? { url: c.url } : {}),
-      }));
-      const allChecksGreen =
-        mappedChecks.length > 0 && mappedChecks.every((c) => c.status === "ok");
-
-      return {
-        number: detail.number,
-        repository: detail.repository,
-        title: detail.title,
-        state: detail.state,
-        headSha: detail.headSha ?? "",
-        baseBranch: detail.baseBranch,
-        url: detail.url,
-        checks: mappedChecks,
-        allChecksGreen,
-      };
-    } catch {
-      return null;
+    } catch (error) {
+      if (error instanceof Error && isPullRequestNotFound(error.cause)) return null;
+      throw error;
     }
+    if (detail?.number !== pullRequestNumber || detail.repository !== repository) {
+      throw new Error("The worker returned a different pull request.");
+    }
+
+    const realChecks = (detail.checks ?? []).filter((c) => !c.placeholder);
+    const mappedChecks = realChecks.map((c) => ({
+      name: c.name,
+      status: mapPullRequestCheckStatus(c.status),
+      detail: c.description ?? c.status,
+      ...(c.url ? { url: c.url } : {}),
+    }));
+    const allChecksGreen = mappedChecks.length > 0 && mappedChecks.every((c) => c.status === "ok");
+
+    return {
+      number: detail.number,
+      repository: detail.repository,
+      title: detail.title,
+      state: detail.state,
+      headSha: detail.headSha ?? "",
+      baseBranch: detail.baseBranch,
+      url: detail.url,
+      checks: mappedChecks,
+      allChecksGreen,
+    };
   }
 
   async checkFileExists(
@@ -1205,38 +1257,44 @@ export class T3GatewayLive implements T3Gateway {
       AuthOrchestrationReadScope,
     );
     const { endpointUrl, token } = await this.resolveEndpoint(environmentId);
-    try {
-      const projects = await this.listRemoteProjects(endpointUrl, token);
-      const project = projects.find((p) => String(p.id) === projectId);
-      const cwd = typeof project?.workspaceRoot === "string" ? project.workspaceRoot : null;
-      if (!cwd) return false;
+    // Only a completed read of the workspace can say that a file is absent.
+    const projects = await this.listRemoteProjects(endpointUrl, token);
+    const project = projects.find((p) => String(p.id) === projectId);
+    const cwd = typeof project?.workspaceRoot === "string" ? project.workspaceRoot : null;
+    if (!cwd) throw new Error(`Project workspace not found on worker for ${projectId}`);
 
-      const res = await this.callWorkerWsRpc<{
-        readonly exists?: boolean;
-        readonly relativePath: string;
-        readonly contents: string;
-      }>(
-        endpointUrl,
-        token,
-        WS_METHODS.projectsReadFile,
-        {
-          cwd,
-          relativePath,
-          allowMissing: true,
-        },
-        { ensureCurrent },
-      );
-      return (
-        res?.relativePath === relativePath &&
-        typeof res.contents === "string" &&
-        (res.exists === undefined || res.exists === true)
-      );
-    } catch {
-      return false;
+    const res = await this.callMachineWsRpc<{
+      readonly exists?: boolean;
+      readonly relativePath: string;
+      readonly contents: string;
+    }>(
+      endpointUrl,
+      token,
+      WS_METHODS.projectsReadFile,
+      {
+        cwd,
+        relativePath,
+        allowMissing: true,
+      },
+      { ensureCurrent },
+    ).catch((error: unknown) => {
+      if (error instanceof Error && missingProjectFile(error.cause, relativePath)) {
+        return { relativePath, contents: "", exists: false };
+      }
+      throw error;
+    });
+    if (
+      res?.relativePath !== relativePath ||
+      typeof res.contents !== "string" ||
+      (res.exists !== undefined && typeof res.exists !== "boolean")
+    ) {
+      throw new Error("The worker returned an unexpected file result.");
     }
+    // Older servers omit `exists` and fail the read of a missing file instead.
+    return res.exists !== false;
   }
 
-  async runApprovedCommand(config: CommandVerifierConfig) {
+  async runApprovedCommand(config: CommandVerifierConfig, signal?: AbortSignal) {
     const { environmentId, projectId } = config;
     if (environmentId !== this.host.masterEnvironmentId) {
       throw new Error(
@@ -1250,7 +1308,7 @@ export class T3GatewayLive implements T3Gateway {
     if (typeof cwd !== "string" || !NodePath.isAbsolute(cwd)) {
       throw new Error(`Project workspace not found on Master for ${projectId}.`);
     }
-    return runCommandVerifier(config, NodePath.resolve(cwd));
+    return runCommandVerifier(config, NodePath.resolve(cwd), signal);
   }
 
   async controlRemoteWorker(
@@ -1303,7 +1361,7 @@ export class T3GatewayLive implements T3Gateway {
               // receives the command. Preserve the user's explicit target across races.
               dispatchMode: { type: "steer_active", targetRunId: latestRunId },
             };
-    await this.callWorkerWsRpc(
+    await this.callMachineWsRpc(
       endpointUrl,
       token,
       ORCHESTRATION_V2_WS_METHODS.dispatchCommand,
@@ -1331,7 +1389,7 @@ export class T3GatewayLive implements T3Gateway {
           const { projection } = await this.remoteProjection(endpointUrl, token, effect.threadId);
           return projection;
         });
-        const receipt = await this.callWorkerWsRpc<{ readonly runId?: RunId }>(
+        const receipt = await this.callMachineWsRpc<{ readonly runId?: RunId }>(
           endpointUrl,
           token,
           ORCHESTRATION_V2_WS_METHODS.dispatchCommand,
@@ -1348,7 +1406,7 @@ export class T3GatewayLive implements T3Gateway {
       }
 
       case "settle_thread": {
-        await this.callWorkerWsRpc(
+        await this.callMachineWsRpc(
           endpointUrl,
           token,
           ORCHESTRATION_V2_WS_METHODS.dispatchCommand,
@@ -1367,10 +1425,10 @@ export class T3GatewayLive implements T3Gateway {
         // Stock v0.1.16 exposes message.dispatch.outputSchema, but its launch decoder drops it.
         // Ask other versions for an explicit capability before issuing any command.
         let supported = /^v?0\.1\.16$/u.test(
-          this.store.getEnvironment(effect.environmentId)?.t3Version ?? "",
+          this.store.fleet.getEnvironment(effect.environmentId)?.t3Version ?? "",
         );
         if (effect.workerReport && !supported) {
-          const config = await this.callWorkerWsRpc<unknown>(
+          const config = await this.callMachineWsRpc<unknown>(
             endpointUrl,
             token,
             WS_METHODS.serverGetConfig,
@@ -1404,7 +1462,7 @@ export class T3GatewayLive implements T3Gateway {
             r.status === "waiting",
         );
         const messageId = `msg_${t3CommandId}`;
-        const receipt = await this.callWorkerWsRpc<{ readonly runId?: RunId }>(
+        const receipt = await this.callMachineWsRpc<{ readonly runId?: RunId }>(
           endpointUrl,
           token,
           ORCHESTRATION_V2_WS_METHODS.dispatchCommand,
@@ -1440,7 +1498,7 @@ export class T3GatewayLive implements T3Gateway {
         const projects = await this.listRemoteProjects(endpointUrl, token);
         const project = projects.find((p) => String(p.id) === effect.projectId);
         if (!project) throw new Error("The worker Project no longer exists.");
-        const config = await this.callWorkerWsRpc<unknown>(
+        const config = await this.callMachineWsRpc<unknown>(
           endpointUrl,
           token,
           WS_METHODS.serverGetConfig,
@@ -1461,7 +1519,7 @@ export class T3GatewayLive implements T3Gateway {
               : { type: "root" as const };
 
         const messageId = `msg_${t3CommandId}`;
-        const launched = await this.callWorkerWsRpc<{
+        const launched = await this.callMachineWsRpc<{
           readonly threadId: ThreadId;
           readonly projection?: Parameters<typeof launchedWorkerRun>[0] & {
             readonly thread?: { id: ThreadId; projectId: ProjectId };
@@ -1509,7 +1567,7 @@ export class T3GatewayLive implements T3Gateway {
           effect.projectId,
           effect.threadId,
         );
-        await this.callWorkerWsRpc(
+        await this.callMachineWsRpc(
           endpointUrl,
           token,
           WS_METHODS.gitRunStackedAction,
@@ -1533,7 +1591,7 @@ export class T3GatewayLive implements T3Gateway {
           effect.projectId,
           effect.threadId,
         );
-        await this.callWorkerWsRpc(
+        await this.callMachineWsRpc(
           endpointUrl,
           token,
           WS_METHODS.gitRunStackedAction,
@@ -1568,7 +1626,7 @@ export class T3GatewayLive implements T3Gateway {
               effect.pullRequestNumber,
             )
           )?.headSha;
-        await this.callWorkerWsRpc(
+        await this.callMachineWsRpc(
           endpointUrl,
           token,
           WS_METHODS.pullRequestsRunAction,
@@ -1641,10 +1699,12 @@ export class T3GatewayLive implements T3Gateway {
     readonly notification?: import("./T3Gateway.ts").OrchestratorWakeNotification;
   }): Promise<{ readonly threadId: ThreadId; readonly runId: RunId | null }> {
     if (!this.host.sendMasterOrchestratorMessage) {
-      throw new Error(
-        "Master host does not implement sendMasterOrchestratorMessage; cannot dispatch orchestrator turn.",
-      );
+      throw new WakeNotDeliveredError({
+        message:
+          "Master host does not implement sendMasterOrchestratorMessage; cannot dispatch orchestrator turn.",
+      });
     }
+    // Host failures pass through unchanged. Only the host knows whether it dispatched.
     const res = await this.host.sendMasterOrchestratorMessage({
       threadId: input.orchestratorThreadId,
       workspacePath: input.workspacePath,

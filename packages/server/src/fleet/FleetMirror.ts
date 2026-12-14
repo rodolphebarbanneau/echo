@@ -10,7 +10,8 @@ import type {
   RunId,
   ThreadId,
 } from "@echo/contracts";
-import { newId, sha256Hex, type OrchestrationStore } from "../persistence/OrchestrationStore.ts";
+import { newId, sha256Hex } from "../recordIdentity.ts";
+import { type OrchestrationStore } from "../persistence/OrchestrationStore.ts";
 import { redactCredentials } from "../redaction.ts";
 import type {
   GatewayPendingRequest,
@@ -24,6 +25,20 @@ export interface FleetMirrorListener {
   (event: FleetEvent, thread: GatewayThreadShell): void;
 }
 
+/** A recorded event one listener has not accepted yet. */
+interface Redelivery {
+  readonly listener: FleetMirrorListener;
+  readonly event: FleetEvent;
+  readonly thread: GatewayThreadShell;
+  attempts: number;
+  dueAt: number;
+}
+
+const REDELIVERY_ATTEMPTS = 6;
+const REDELIVERY_QUEUE = 512;
+const RECOVERY_PROBE_MS = 15 * 60_000;
+const redeliveryDelay = (attempts: number) => Math.min(60_000, 2_500 * 2 ** (attempts - 1));
+
 interface EnvMirrorState {
   readonly endpointUrl: string;
   readonly sessionSecretRef: string;
@@ -33,6 +48,7 @@ interface EnvMirrorState {
   waits?: Map<ThreadId, number>;
   pending?: Promise<ReadonlyArray<FleetEvent>>;
   inspected?: { at: number; sequence: number; offset: number };
+  redeliveries?: Redelivery[];
 }
 
 function readable(env: FleetEnvironment | null): env is FleetEnvironment {
@@ -52,8 +68,17 @@ function sameSession(env: FleetEnvironment | null, state: EnvMirrorState): env i
   );
 }
 
+function requestKey(r: GatewayPendingRequest): string {
+  return `${r.source}\0${r.requestId}`;
+}
+
+function stripReply(shell: GatewayThreadShell): GatewayThreadShell {
+  const { latestReply: _, failure: _failure, ...metadata } = shell;
+  return metadata;
+}
+
 /**
- * State-based fleet mirror (Spec 5.1, M1).
+ * State-based fleet mirror.
  * Tracks per-environment thread shells, computes deltas from state transitions,
  * deduplicates FLEET_EVENT rows, and marks stale environments cleanly on disconnect.
  */
@@ -78,7 +103,7 @@ export class FleetMirror {
 
   getThreadShell(environmentId: EnvironmentId, threadId: ThreadId): GatewayThreadShell | null {
     const state = this.states.get(environmentId);
-    if (!state || !sameSession(this.store.getEnvironment(environmentId), state)) return null;
+    if (!state || !sameSession(this.store.fleet.getEnvironment(environmentId), state)) return null;
     const shell = state.threads.get(threadId);
     return shell ? this.visibleShell(shell) : null;
   }
@@ -106,8 +131,172 @@ export class FleetMirror {
     const all: Array<GatewayThreadShell> = [];
     for (const [id, state] of this.states) {
       if (environmentId !== undefined && id !== environmentId) continue;
-      if (!sameSession(this.store.getEnvironment(id), state)) continue;
-      for (const shell of state.threads.values()) all.push(this.visibleShell(shell));
+      const env = this.store.fleet.getEnvironment(id);
+      if (!sameSession(env, state)) continue;
+      if (state.threads.size === 0) continue;
+
+      let needsAuthCheck = false;
+      for (const shell of state.threads.values()) {
+        if (shell.latestReply !== undefined && shell.latestRunId) {
+          needsAuthCheck = true;
+          break;
+        }
+      }
+      if (!needsAuthCheck) {
+        for (const shell of state.threads.values()) all.push(shell);
+        continue;
+      }
+
+      if (
+        env.status !== "connected" ||
+        (env.role === "worker" && !env.scopes.includes(AuthOrchestrationReadScope))
+      ) {
+        for (const shell of state.threads.values()) {
+          all.push(
+            shell.latestReply !== undefined && shell.latestRunId ? stripReply(shell) : shell,
+          );
+        }
+        continue;
+      }
+
+      const db = this.store.database.db;
+      const internalIds = env.role === "master" ? this.store.internalThreadIds() : null;
+      const activeSpaces = new Set<string>(
+        (
+          db.prepare("SELECT id FROM space WHERE status = 'active'").all() as Array<{ id: string }>
+        ).map((r) => r.id),
+      );
+      const archivedThreads = new Set<string>(
+        (
+          db
+            .prepare("SELECT thread_id FROM worker_capture_archive WHERE environment_id = ?")
+            .all(id) as Array<{ thread_id: string }>
+        ).map((r) => r.thread_id),
+      );
+      const assignments = new Map<string, { spaceId: string | null; revision: number }>();
+      for (const row of db
+        .prepare(
+          "SELECT thread_id, space_id, revision FROM thread_assignment WHERE environment_id = ?",
+        )
+        .all(id) as Array<{ thread_id: string; space_id: string | null; revision: number }>) {
+        assignments.set(row.thread_id, { spaceId: row.space_id, revision: Number(row.revision) });
+      }
+      const managed = new Map<
+        string,
+        { spaceId: string | null; managed: number; purpose: string }
+      >();
+      for (const row of db
+        .prepare(
+          "SELECT thread_id, space_id, managed, purpose FROM managed_thread WHERE environment_id = ?",
+        )
+        .all(id) as Array<{
+        thread_id: string;
+        space_id: string | null;
+        managed: number;
+        purpose: string;
+      }>) {
+        managed.set(row.thread_id, {
+          spaceId: row.space_id,
+          managed: Number(row.managed),
+          purpose: row.purpose,
+        });
+      }
+      const spaceProjects = new Set<string>();
+      for (const row of db
+        .prepare("SELECT space_id, project_id FROM space_project WHERE environment_id = ?")
+        .all(id) as Array<{ space_id: string; project_id: string }>) {
+        spaceProjects.add(`${row.space_id}\0${row.project_id}`);
+      }
+      const activeWorkLinks = new Set<string>(
+        (
+          db
+            .prepare(
+              `SELECT DISTINCT l.thread_id FROM thread_assignment t
+               JOIN thread_link l ON l.environment_id = t.environment_id AND l.thread_id = t.thread_id
+               JOIN goal_check c ON c.id = l.check_id
+               JOIN goal g ON g.id = c.goal_id AND g.space_id = t.space_id
+               WHERE t.environment_id = ? AND l.status = 'linked' AND l.role = 'works_for'
+                 AND c.status = 'active' AND g.status = 'active'`,
+            )
+            .all(id) as Array<{ thread_id: string }>
+        ).map((r) => r.thread_id),
+      );
+      const captures = new Map<
+        string,
+        {
+          assignmentRevision: number;
+          spaceId: string | null;
+          role: string;
+          projectId: string | null;
+        }
+      >();
+      for (const row of db
+        .prepare(
+          `SELECT thread_id, run_id, assignment_revision, space_id, role, project_id
+           FROM worker_capture WHERE environment_id = ?`,
+        )
+        .all(id) as Array<{
+        thread_id: string;
+        run_id: string;
+        assignment_revision: number;
+        space_id: string | null;
+        role: string;
+        project_id: string | null;
+      }>) {
+        captures.set(`${row.thread_id}\0${row.run_id}`, {
+          assignmentRevision: Number(row.assignment_revision),
+          spaceId: row.space_id,
+          role: row.role,
+          projectId: row.project_id,
+        });
+      }
+
+      for (const shell of state.threads.values()) {
+        if (shell.latestReply === undefined || !shell.latestRunId) {
+          all.push(shell);
+          continue;
+        }
+        const owner = assignments.get(shell.threadId);
+        if (
+          !owner ||
+          (owner.spaceId && !activeSpaces.has(owner.spaceId)) ||
+          archivedThreads.has(shell.threadId) ||
+          internalIds?.has(shell.threadId)
+        ) {
+          all.push(stripReply(shell));
+          continue;
+        }
+        const m = managed.get(shell.threadId);
+        const role = m && m.managed === 1 && m.spaceId === owner.spaceId ? m.purpose : "linked";
+        const prior = captures.get(`${shell.threadId}\0${shell.latestRunId}`);
+        if (
+          prior &&
+          (prior.assignmentRevision !== owner.revision ||
+            prior.spaceId !== owner.spaceId ||
+            prior.role !== role ||
+            (prior.projectId &&
+              shell.projectId !== undefined &&
+              prior.projectId !== shell.projectId))
+        ) {
+          all.push(stripReply(shell));
+          continue;
+        }
+        const project = shell.projectId ?? prior?.projectId;
+        if (
+          owner.spaceId &&
+          project &&
+          role !== "helper" &&
+          !spaceProjects.has(`${owner.spaceId}\0${project}`)
+        ) {
+          all.push(stripReply(shell));
+          continue;
+        }
+        if (role === "linked" && !activeWorkLinks.has(shell.threadId)) {
+          all.push(stripReply(shell));
+          continue;
+        }
+        all.push(shell);
+      }
     }
     return all;
   }
@@ -133,12 +322,12 @@ export class FleetMirror {
   }
 
   async pollAll(): Promise<void> {
-    const envs = this.store.listEnvironments().filter(readable);
+    const envs = this.store.fleet.listEnvironments().filter(readable);
     await Promise.all(envs.map((env) => this.pollEnvironment(env.environmentId)));
   }
 
   async pollEnvironment(environmentId: EnvironmentId): Promise<ReadonlyArray<FleetEvent>> {
-    const env = this.store.getEnvironment(environmentId);
+    const env = this.store.fleet.getEnvironment(environmentId);
     if (!readable(env)) {
       this.forgetEnvironment(environmentId);
       return [];
@@ -172,7 +361,7 @@ export class FleetMirror {
     const currentEnvironment = () => {
       // stop() clears the map before the engine closes the database.
       if (this.states.get(environmentId) !== state) return null;
-      const current = this.store.getEnvironment(environmentId);
+      const current = this.store.fleet.getEnvironment(environmentId);
       if (sameSession(current, state)) return current;
       this.forgetEnvironment(environmentId);
       return null;
@@ -180,6 +369,8 @@ export class FleetMirror {
     try {
       const current = currentEnvironment();
       if (!current) return [];
+      // Independent of the network: the events are already recorded locally.
+      this.redeliver(state);
       // Confirm native deletions less often than fetching active runs. A missed probe is retried
       // independently of the shell cursor and never constitutes an instruction to prune anything.
       const due = !state.inspected || epochMillis() - state.inspected.at >= 30_000;
@@ -214,12 +405,14 @@ export class FleetMirror {
       const now = nowIso();
       const lastSeenMs = env.lastSeenAt ? Date.parse(env.lastSeenAt) : Number.NaN;
       const staleLastSeen = Number.isNaN(lastSeenMs) || epochMillis() - lastSeenMs >= 25_000;
-      if (env.status !== "connected" || staleLastSeen) {
-        this.store.saveEnvironment("system:fleet_mirror", {
+      if (env.status !== "connected") {
+        this.store.fleet.saveEnvironment("system:fleet_mirror", {
           ...env,
           status: "connected",
           lastSeenAt: now,
         });
+      } else if (staleLastSeen) {
+        this.store.fleet.recordHeartbeat(environmentId, now);
       }
       if (delta.deletions) {
         const visible = new Set(
@@ -259,7 +452,7 @@ export class FleetMirror {
       const nextStatus =
         message.includes("401") || message.includes("403") ? "auth_failed" : "retrying";
       if (env.status !== nextStatus) {
-        this.store.saveEnvironment("system:fleet_mirror", {
+        this.store.fleet.saveEnvironment("system:fleet_mirror", {
           ...env,
           status: nextStatus,
         });
@@ -281,165 +474,377 @@ export class FleetMirror {
     const emitted: Array<FleetEvent> = [];
     const now = nowIso();
 
-    const newArchived = archived.filter(
-      (t) => t.environmentId === environmentId && !state.archived?.has(t.threadId),
-    );
-    const newcomers = [...incoming.filter((t) => !state.threads.has(t.threadId)), ...newArchived];
-    const ids = new Set<ThreadId>();
-    const ambiguous = new Set<ThreadId>();
-    for (const item of [...incoming, ...archived]) {
-      if (item.environmentId !== environmentId) continue;
-      if (ids.has(item.threadId)) ambiguous.add(item.threadId);
-      ids.add(item.threadId);
-    }
-    this.store.discoverThreads(
-      environmentId,
-      newcomers.filter((t) => !ambiguous.has(t.threadId)),
-    );
-    if (newArchived.length) {
-      state.archived ??= new Set();
-      for (const thread of newArchived) {
-        if (ambiguous.has(thread.threadId)) continue;
-        state.archived.add(thread.threadId);
-        state.threads.delete(thread.threadId);
-        this.store.workerCapture.archive(environmentId, thread.threadId, true);
+    const db = this.store.database.db;
+    const newArchived: NativeThreadIdentity[] = [];
+    for (const t of archived) {
+      if (t.environmentId === environmentId && !state.archived?.has(t.threadId)) {
+        newArchived.push(t);
       }
     }
-    for (const observed of incoming) {
-      if (observed.environmentId !== environmentId || ambiguous.has(observed.threadId)) continue;
-      state.archived?.delete(observed.threadId);
-      if (!state.threads.has(observed.threadId)) {
-        this.store.workerCapture.archive(environmentId, observed.threadId, false);
-        for (const outstanding of this.store.listUnprocessedFleetEvents(
-          environmentId,
-          observed.threadId,
-        )) {
-          this.notify(outstanding, observed);
+    const ids = new Set<ThreadId>();
+    const ambiguous = new Set<ThreadId>();
+    for (const item of incoming) {
+      if (item.environmentId !== environmentId) continue;
+      if (ids.has(item.threadId)) ambiguous.add(item.threadId);
+      else ids.add(item.threadId);
+    }
+    for (const item of archived) {
+      if (item.environmentId !== environmentId) continue;
+      if (ids.has(item.threadId)) ambiguous.add(item.threadId);
+      else ids.add(item.threadId);
+    }
+
+    const incomingNewcomers: GatewayThreadShell[] = [];
+    for (const t of incoming) {
+      if (t.environmentId === environmentId && !state.threads.has(t.threadId)) {
+        incomingNewcomers.push(t);
+      }
+    }
+    const newcomers: NativeThreadIdentity[] = [...incomingNewcomers, ...newArchived];
+    if (newcomers.length) {
+      const unambiguousNewcomers = ambiguous.size
+        ? newcomers.filter((t) => !ambiguous.has(t.threadId))
+        : newcomers;
+      if (unambiguousNewcomers.length) {
+        this.store.discoverThreads(environmentId, unambiguousNewcomers);
+      }
+    }
+
+    if (newArchived.length || incomingNewcomers.length) {
+      const archivedInDb = new Set<ThreadId>(
+        (
+          db
+            .prepare("SELECT thread_id FROM worker_capture_archive WHERE environment_id = ?")
+            .all(environmentId) as Array<{ thread_id: ThreadId }>
+        ).map((r) => r.thread_id),
+      );
+      if (newArchived.length) {
+        state.archived ??= new Set();
+        const toArchive: ThreadId[] = [];
+        for (const thread of newArchived) {
+          if (ambiguous.has(thread.threadId)) continue;
+          state.archived.add(thread.threadId);
+          state.threads.delete(thread.threadId);
+          if (!archivedInDb.has(thread.threadId)) toArchive.push(thread.threadId);
+        }
+        if (toArchive.length) {
+          this.store.atomic(() => {
+            for (const threadId of toArchive) {
+              this.store.workerCapture.archive(environmentId, threadId, true);
+            }
+          });
+        }
+      }
+      if (incomingNewcomers.length) {
+        const toUnarchive: ThreadId[] = [];
+        for (const observed of incomingNewcomers) {
+          if (ambiguous.has(observed.threadId)) continue;
+          if (archivedInDb.has(observed.threadId)) toUnarchive.push(observed.threadId);
+        }
+        if (toUnarchive.length) {
+          this.store.atomic(() => {
+            for (const threadId of toUnarchive) {
+              this.store.workerCapture.archive(environmentId, threadId, false);
+            }
+          });
         }
       }
     }
+
+    if (incomingNewcomers.length) {
+      const unprocessedByThread = new Map<ThreadId, FleetEvent[]>();
+      const rawUnprocessed = db
+        .prepare(
+          `SELECT id, environment_id AS environmentId, thread_id AS threadId,
+                  run_id AS runId, type, dedupe_key AS dedupeKey, observed_at AS observedAt,
+                  processed_at AS processedAt, payload_json AS payload
+           FROM fleet_event
+           WHERE environment_id = ? AND thread_id IS NOT NULL AND processed_at IS NULL
+           ORDER BY rowid`,
+        )
+        .all(environmentId) as Array<Record<string, unknown>>;
+      for (const row of rawUnprocessed) {
+        const tid = row.threadId as ThreadId;
+        let list = unprocessedByThread.get(tid);
+        if (!list) {
+          list = [];
+          unprocessedByThread.set(tid, list);
+        }
+        list.push({ ...row, payload: JSON.parse(String(row.payload)) } as FleetEvent);
+      }
+      for (const observed of incomingNewcomers) {
+        if (ambiguous.has(observed.threadId)) continue;
+        state.archived?.delete(observed.threadId);
+        const outstandingList = unprocessedByThread.get(observed.threadId);
+        if (outstandingList) {
+          for (const outstanding of outstandingList) {
+            this.notify(outstanding, observed);
+          }
+        }
+      }
+    }
+    if (state.archived?.size) {
+      for (const observed of incoming) {
+        if (observed.environmentId !== environmentId || ambiguous.has(observed.threadId)) continue;
+        state.archived.delete(observed.threadId);
+      }
+    }
+
     const restored = new Map<ThreadId, GatewayPendingRequest[]>();
     if (newcomers.length) {
       // The first complete snapshot must close requests a user answered while
       // the Master was offline. A missing thread is never a resolution.
-      for (const status of ["open", "snoozed"] as const) {
-        for (const action of this.store.listActions({ status })) {
-          if (
-            action.environmentId !== environmentId ||
-            !action.threadId ||
-            !action.sourceRef ||
-            (action.source !== "t3_request" && action.source !== "t3_workflow")
-          )
-            continue;
-          const prior = restored.get(action.threadId) ?? [];
-          const first = action.steps[0];
-          const restricted =
-            (first?.kind === "native" || first?.kind === "secret") &&
-            first.heading !== "Loading worker request";
-          prior.push({
-            requestId: action.sourceRef,
-            source: action.source,
-            kind: action.kind === "approval" ? "approval" : "input",
-            title: action.ask,
-            detail: "",
-            incomplete: !restricted,
-            ...(restricted ? { userOnly: true, nativeOnly: first.kind === "native" } : {}),
-          });
-          restored.set(action.threadId, prior);
-        }
+      const rows = db
+        .prepare(
+          `SELECT thread_id, source, source_ref, kind, ask, steps_json
+           FROM action
+           WHERE status IN ('open', 'snoozed')
+             AND environment_id = ?
+             AND thread_id IS NOT NULL
+             AND source_ref IS NOT NULL
+             AND source IN ('t3_request', 't3_workflow')
+           ORDER BY CASE status WHEN 'open' THEN 0 ELSE 1 END, rank ASC, created_at ASC`,
+        )
+        .all(environmentId) as Array<{
+        thread_id: ThreadId;
+        source: "t3_request" | "t3_workflow";
+        source_ref: string;
+        kind: string;
+        ask: string;
+        steps_json: string;
+      }>;
+      for (const action of rows) {
+        const prior = restored.get(action.thread_id) ?? [];
+        const steps = JSON.parse(action.steps_json) as Array<{ kind?: string; heading?: string }>;
+        const first = steps[0];
+        const restricted =
+          (first?.kind === "native" || first?.kind === "secret") &&
+          first.heading !== "Loading worker request";
+        prior.push({
+          requestId: action.source_ref,
+          source: action.source,
+          kind: action.kind === "approval" ? "approval" : "input",
+          title: action.ask,
+          detail: "",
+          incomplete: !restricted,
+          ...(restricted ? { userOnly: true, nativeOnly: first.kind === "native" } : {}),
+        });
+        restored.set(action.thread_id, prior);
       }
     }
+
     const workers = this.gateway.readWorkerRuns
       ? this.store.listWorkerThreadIds(environmentId)
       : new Set<ThreadId>();
+
+    // Batch read ownership and capture cursor metadata once per poll to skip
+    // mathematically unchanged worker threads without running per-thread writes.
+    const assignmentsByThread = new Map<ThreadId, { spaceId: string | null; revision: number }>();
+    const managedByThread = new Map<
+      ThreadId,
+      { spaceId: string | null; managed: number; purpose: string }
+    >();
+    const boundariesByThreadRev = new Map<
+      string,
+      { fromStart: number; adoptRunId: string | null; excludeRunId: string | null }
+    >();
+    const capturesByThreadRun = new Map<
+      string,
+      {
+        assignmentRevision: number;
+        spaceId: string | null;
+        role: string;
+        projectId: string | null;
+        ordinal: number | null;
+        captureState: string;
+        shellRevision: string | null;
+        stopActor: string | null;
+      }
+    >();
+    const maxOrdinalByThreadRev = new Map<string, { ordinal: number; runId: string }>();
+    const dueRetriesByThreadRev = new Map<string, Set<string>>();
+    const dueGapsByThreadRev = new Set<string>();
+
+    if (workers.size > 0) {
+      const nowMs = epochMillis();
+      for (const row of db
+        .prepare(
+          "SELECT thread_id, space_id, revision FROM thread_assignment WHERE environment_id = ?",
+        )
+        .all(environmentId) as Array<{
+        thread_id: ThreadId;
+        space_id: string | null;
+        revision: number;
+      }>) {
+        assignmentsByThread.set(row.thread_id, {
+          spaceId: row.space_id,
+          revision: Number(row.revision),
+        });
+      }
+      for (const row of db
+        .prepare(
+          "SELECT thread_id, space_id, managed, purpose FROM managed_thread WHERE environment_id = ?",
+        )
+        .all(environmentId) as Array<{
+        thread_id: ThreadId;
+        space_id: string | null;
+        managed: number;
+        purpose: string;
+      }>) {
+        managedByThread.set(row.thread_id, {
+          spaceId: row.space_id,
+          managed: Number(row.managed),
+          purpose: row.purpose,
+        });
+      }
+      for (const row of db
+        .prepare(
+          `SELECT thread_id, assignment_revision, from_start, adopt_run_id, exclude_run_id
+           FROM worker_capture_boundary WHERE environment_id = ?`,
+        )
+        .all(environmentId) as Array<{
+        thread_id: ThreadId;
+        assignment_revision: number;
+        from_start: number;
+        adopt_run_id: string | null;
+        exclude_run_id: string | null;
+      }>) {
+        boundariesByThreadRev.set(`${row.thread_id}\0${Number(row.assignment_revision)}`, {
+          fromStart: Number(row.from_start),
+          adoptRunId: row.adopt_run_id,
+          excludeRunId: row.exclude_run_id,
+        });
+      }
+      for (const row of db
+        .prepare(
+          `SELECT thread_id, run_id, assignment_revision, space_id, role, project_id,
+                  ordinal, capture_state, shell_revision, stop_actor, retry_at
+           FROM worker_capture WHERE environment_id = ?`,
+        )
+        .all(environmentId) as Array<{
+        thread_id: ThreadId;
+        run_id: string;
+        assignment_revision: number;
+        space_id: string | null;
+        role: string;
+        project_id: string | null;
+        ordinal: number | null;
+        capture_state: string;
+        shell_revision: string | null;
+        stop_actor: string | null;
+        retry_at: number;
+      }>) {
+        const rev = Number(row.assignment_revision);
+        const revKey = `${row.thread_id}\0${rev}`;
+        const ord = row.ordinal === null ? null : Number(row.ordinal);
+        capturesByThreadRun.set(`${row.thread_id}\0${row.run_id}`, {
+          assignmentRevision: rev,
+          spaceId: row.space_id,
+          role: row.role,
+          projectId: row.project_id,
+          ordinal: ord,
+          captureState: row.capture_state,
+          shellRevision: row.shell_revision,
+          stopActor: row.stop_actor,
+        });
+        if (ord !== null) {
+          const prevMax = maxOrdinalByThreadRev.get(revKey);
+          if (!prevMax || ord > prevMax.ordinal) {
+            maxOrdinalByThreadRev.set(revKey, { ordinal: ord, runId: row.run_id });
+          }
+        }
+        if (
+          (row.capture_state === "missing" || row.capture_state === "unavailable") &&
+          Number(row.retry_at) <= nowMs
+        ) {
+          let set = dueRetriesByThreadRev.get(revKey);
+          if (!set) {
+            set = new Set();
+            dueRetriesByThreadRev.set(revKey, set);
+          }
+          set.add(row.run_id);
+        }
+      }
+      for (const row of db
+        .prepare(
+          `SELECT DISTINCT thread_id, assignment_revision
+           FROM worker_capture_gap WHERE environment_id = ? AND retry_at <= ?`,
+        )
+        .all(environmentId, nowMs) as Array<{ thread_id: ThreadId; assignment_revision: number }>) {
+        dueGapsByThreadRev.add(`${row.thread_id}\0${Number(row.assignment_revision)}`);
+      }
+    }
+
     const capture: Array<{ shell: GatewayThreadShell; revision: number }> = [];
     for (const observed of incoming) {
       if (observed.environmentId !== environmentId || ambiguous.has(observed.threadId)) continue;
       const prev = state.threads.get(observed.threadId);
       const previous = prev?.pendingRequests ?? restored.get(observed.threadId) ?? [];
-      const requestKey = (r: GatewayPendingRequest) => JSON.stringify([r.source, r.requestId]);
-      const prior = new Map(previous.map((req) => [requestKey(req), req]));
-      const current = new Map(observed.pendingRequests.map((req) => [requestKey(req), req]));
+      let next: GatewayThreadShell;
+
       if (
-        observed.status === "waiting" &&
-        !current.size &&
-        !previous.some((r) => !r.requestId.startsWith("waiting:"))
+        previous.length === 0 &&
+        observed.pendingRequests.length === 0 &&
+        observed.status !== "waiting"
       ) {
-        state.waits ??= new Map();
-        const polls = (state.waits.get(observed.threadId) ?? 0) + 1;
-        state.waits.set(observed.threadId, polls);
-        if (polls >= 3) {
-          const diagnostic: GatewayPendingRequest = {
-            requestId: "waiting:" + (observed.latestRunId ?? "unknown"),
-            source: "t3_request",
-            kind: "input",
-            userOnly: true,
-            nativeOnly: true,
-            title: "Check the waiting worker in T3",
-            detail: "",
-          };
-          current.set(requestKey(diagnostic), diagnostic);
-        }
-      } else state.waits?.delete(observed.threadId);
-      for (const [key, request] of prior) {
+        state.waits?.delete(observed.threadId);
+        next = observed;
+        state.threads.set(next.threadId, next);
+      } else {
+        const prior = new Map<string, GatewayPendingRequest>();
+        for (const req of previous) prior.set(requestKey(req), req);
+        const current = new Map<string, GatewayPendingRequest>();
+        for (const req of observed.pendingRequests) current.set(requestKey(req), req);
         if (
-          (!current.has(key) &&
-            observed.pendingRequestsComplete === false &&
-            !(request.requestId.startsWith("waiting:") && current.size)) ||
-          (current.get(key)?.incomplete && !request.incomplete) ||
-          // A later partial or stale projection must never make a private
-          // request answerable. A new request ID starts a fresh form.
-          (request.userOnly &&
-            !request.incomplete &&
-            current.has(key) &&
-            !current.get(key)?.userOnly)
-        )
-          current.set(key, request);
-      }
-      const next = { ...observed, pendingRequests: [...current.values()] };
-      state.threads.set(next.threadId, next);
-
-      // 1. Pending request additions -> needs_input or workflow_needs_input
-      for (const req of next.pendingRequests) {
-        const old = prior.get(requestKey(req));
-        if (!old || (old.incomplete && !req.incomplete) || (!old.userOnly && req.userOnly)) {
-          const eventType = req.source === "t3_workflow" ? "workflow_needs_input" : "needs_input";
-          const prefix = req.incomplete ? "provisional:" : req.userOnly ? "private:" : "";
-          const ev = this.emitIfNew({
-            environmentId,
-            threadId: next.threadId,
-            runId: req.runId ?? next.latestRunId,
-            type: eventType,
-            dedupeKey: `${prefix}${eventType}:${scopedThreadIdentityKey(environmentId, next.threadId)}:${req.requestId}`,
-            payload: { ...serializePendingRequest(req, next), userOnly: req.userOnly === true },
-            observedAt: now,
-          });
-          if (ev) {
-            emitted.push(ev);
-            this.notify(ev, next);
+          observed.status === "waiting" &&
+          !current.size &&
+          !previous.some((r) => !r.requestId.startsWith("waiting:"))
+        ) {
+          state.waits ??= new Map();
+          const polls = (state.waits.get(observed.threadId) ?? 0) + 1;
+          state.waits.set(observed.threadId, polls);
+          if (polls >= 3) {
+            const diagnostic: GatewayPendingRequest = {
+              requestId: "waiting:" + (observed.latestRunId ?? "unknown"),
+              source: "t3_request",
+              kind: "input",
+              userOnly: true,
+              nativeOnly: true,
+              title: "Check the waiting worker in T3",
+              detail: "",
+            };
+            current.set(requestKey(diagnostic), diagnostic);
           }
+        } else state.waits?.delete(observed.threadId);
+        for (const [key, request] of prior) {
+          const cur = current.get(key);
+          if (
+            (!cur &&
+              observed.pendingRequestsComplete === false &&
+              !(request.requestId.startsWith("waiting:") && current.size)) ||
+            (cur?.incomplete && !request.incomplete) ||
+            // A later partial or stale projection must never make a private
+            // request answerable. A new request ID starts a fresh form.
+            (request.userOnly && !request.incomplete && cur && !cur.userOnly)
+          )
+            current.set(key, request);
         }
-      }
+        next = { ...observed, pendingRequests: [...current.values()] };
+        state.threads.set(next.threadId, next);
 
-      // 2. Pending request removals -> input_resolved
-      if (next.pendingRequestsComplete !== false || current.size) {
-        for (const oldReq of previous) {
-          if (next.pendingRequestsComplete === false && !oldReq.requestId.startsWith("waiting:"))
-            continue;
-          if (!current.has(requestKey(oldReq))) {
+        // 1. Pending request additions -> needs_input or workflow_needs_input
+        for (const req of next.pendingRequests) {
+          const old = prior.get(requestKey(req));
+          if (!old || (old.incomplete && !req.incomplete) || (!old.userOnly && req.userOnly)) {
+            const eventType = req.source === "t3_workflow" ? "workflow_needs_input" : "needs_input";
+            const prefix = req.incomplete ? "provisional:" : req.userOnly ? "private:" : "";
             const ev = this.emitIfNew({
               environmentId,
               threadId: next.threadId,
-              runId: oldReq.runId ?? next.latestRunId,
-              type: "input_resolved",
-              dedupeKey: `input_resolved:${scopedThreadIdentityKey(environmentId, next.threadId)}:${oldReq.source}:${oldReq.requestId}`,
-              payload: {
-                requestId: oldReq.requestId,
-                source: oldReq.source,
-                projectId: next.projectId,
-                threadTitle: next.title,
-                ...(next.parentThreadId ? { parentThreadId: next.parentThreadId } : {}),
-              },
+              runId: req.runId ?? next.latestRunId,
+              type: eventType,
+              dedupeKey: `${prefix}${eventType}:${scopedThreadIdentityKey(environmentId, next.threadId)}:${req.requestId}`,
+              payload: { ...serializePendingRequest(req, next), userOnly: req.userOnly === true },
               observedAt: now,
             });
             if (ev) {
@@ -448,13 +853,83 @@ export class FleetMirror {
             }
           }
         }
+
+        // 2. Pending request removals -> input_resolved
+        if (next.pendingRequestsComplete !== false || current.size) {
+          for (const oldReq of previous) {
+            if (next.pendingRequestsComplete === false && !oldReq.requestId.startsWith("waiting:"))
+              continue;
+            if (!current.has(requestKey(oldReq))) {
+              const ev = this.emitIfNew({
+                environmentId,
+                threadId: next.threadId,
+                runId: oldReq.runId ?? next.latestRunId,
+                type: "input_resolved",
+                dedupeKey: `input_resolved:${scopedThreadIdentityKey(environmentId, next.threadId)}:${oldReq.source}:${oldReq.requestId}`,
+                payload: {
+                  requestId: oldReq.requestId,
+                  source: oldReq.source,
+                  projectId: next.projectId,
+                  threadTitle: next.title,
+                  ...(next.parentThreadId ? { parentThreadId: next.parentThreadId } : {}),
+                },
+                observedAt: now,
+              });
+              if (ev) {
+                emitted.push(ev);
+                this.notify(ev, next);
+              }
+            }
+          }
+        }
       }
 
       // Changes to managed ownership must trigger a read even when the shell
       // itself did not change (a worker can finish before launch returns).
       if (workers.has(next.threadId) && next.latestRunId && !next.parentThreadId) {
-        const owner = this.store.getThreadAssignment(environmentId, next.threadId);
-        if (owner) capture.push({ shell: next, revision: owner.revision });
+        const owner = assignmentsByThread.get(next.threadId);
+        if (owner) {
+          const revKey = `${next.threadId}\0${owner.revision}`;
+          const boundary = boundariesByThreadRev.get(revKey);
+          const cap = capturesByThreadRun.get(`${next.threadId}\0${next.latestRunId}`);
+          const m = managedByThread.get(next.threadId);
+          const currentRole =
+            m && m.managed === 1 && m.spaceId === owner.spaceId ? m.purpose : "linked";
+          const isReady = ready(next);
+          const hasAfter = maxOrdinalByThreadRev.has(revKey);
+          const dueRetries = dueRetriesByThreadRev.get(revKey);
+          const hasOtherDueRetry = dueRetries
+            ? isReady
+              ? dueRetries.size > 0
+              : dueRetries.size > 1 || (dueRetries.size === 1 && !dueRetries.has(next.latestRunId))
+            : false;
+          const upToDate =
+            boundary !== undefined &&
+            boundary.excludeRunId !== next.latestRunId &&
+            (boundary.fromStart === 1 ||
+              (boundary.adoptRunId !== null && boundary.adoptRunId !== boundary.excludeRunId)) &&
+            cap !== undefined &&
+            cap.assignmentRevision === owner.revision &&
+            cap.spaceId === owner.spaceId &&
+            cap.role === currentRole &&
+            (!cap.projectId || !next.projectId || cap.projectId === next.projectId) &&
+            !(next.latestRunStopRequested && !cap.stopActor) &&
+            !hasOtherDueRetry &&
+            !dueGapsByThreadRev.has(revKey) &&
+            (isReady
+              ? cap.shellRevision === next.updatedAt &&
+                cap.ordinal !== null &&
+                cap.captureState !== "missing" &&
+                cap.captureState !== "unavailable" &&
+                maxOrdinalByThreadRev.get(revKey)?.runId === next.latestRunId
+              : cap.shellRevision === next.updatedAt ||
+                (!hasAfter &&
+                  boundary.fromStart === 0 &&
+                  boundary.adoptRunId === next.latestRunId));
+          if (!upToDate) {
+            capture.push({ shell: next, revision: owner.revision });
+          }
+        }
         if (
           prev?.latestRunId === next.latestRunId &&
           prev.latestReply !== undefined &&
@@ -479,7 +954,7 @@ export class FleetMirror {
     // Reconcile native requests before issuing any potentially slow history
     // reads. Bound concurrency and retry individual failures at the next poll.
     const read = this.gateway.readWorkerRuns;
-    if (!read) return emitted;
+    if (!read || capture.length === 0) return emitted;
     const queue = capture.values();
     const drain = async () => {
       for (const { shell, revision } of queue) {
@@ -487,18 +962,27 @@ export class FleetMirror {
         if (this.states.get(environmentId) !== state || !latestRunId) return;
         if (this.store.getThreadAssignment(environmentId, threadId)?.revision !== revision)
           continue;
-        const jobs = this.store.workerCapture.reads(shell, ready(shell));
-        for (const job of jobs) {
+        const jobs = this.store.atomic(() => this.store.workerCapture.reads(shell, ready(shell)));
+        for (let jobIndex = 0; jobIndex < jobs.length; jobIndex++) {
+          const job = jobs[jobIndex]!;
           const current = () => {
             if (this.states.get(environmentId) !== state) return false;
-            const active = this.store.getEnvironment(environmentId);
+            const active = this.store.fleet.getEnvironment(environmentId);
             return (
               sameSession(active, state) &&
               active.status === "connected" &&
               this.store.workerCapture.authorized(job.owner, shell.projectId)
             );
           };
-          if (!current()) break;
+          if (jobIndex === 0) {
+            if (
+              this.states.get(environmentId) !== state ||
+              !sameSession(this.store.fleet.getEnvironment(environmentId), state)
+            )
+              break;
+          } else if (!current()) {
+            break;
+          }
           const missed = () => {
             const event = this.store.atomic(() => {
               this.store.workerCapture.missed(job, shell, !ready(shell) && !job.gap && !job.repair);
@@ -652,17 +1136,79 @@ export class FleetMirror {
     return inserted ? event : null;
   }
 
+  /**
+   * A listener failure belongs to one event of one thread. It never aborts the poll,
+   * so other threads keep their updates, the cursor advances and the connection stays
+   * healthy. The event is already recorded: keep offering it to the listener that
+   * failed. After a burst of failures, probe infrequently until recovery or restart.
+   */
   private notify(event: FleetEvent, thread: GatewayThreadShell): void {
     if (!this.store.isCurrentFleetEvent(event)) return;
-    try {
-      for (const listener of this.listeners) listener(event, thread);
-    } catch (error) {
-      const state = this.states.get(thread.environmentId);
-      if (state) {
-        state.threads.delete(thread.threadId);
-        state.waits?.delete(thread.threadId);
+    for (const listener of this.listeners) {
+      try {
+        listener(event, thread);
+      } catch (error) {
+        this.listenerFailed({ listener, event, thread, attempts: 1, dueAt: 0 }, error);
       }
-      throw error;
+    }
+  }
+
+  private listenerFailed(item: Redelivery, error: unknown): void {
+    const state = this.states.get(item.event.environmentId);
+    const queue = state && (state.redeliveries ??= []);
+    const retry = !!queue && queue.length < REDELIVERY_QUEUE;
+    const probing = item.attempts >= REDELIVERY_ATTEMPTS;
+    if (retry) {
+      item.dueAt = epochMillis() + (probing ? RECOVERY_PROBE_MS : redeliveryDelay(item.attempts));
+      queue.push(item);
+    }
+    if (retry && item.attempts !== 1 && item.attempts !== REDELIVERY_ATTEMPTS) return;
+    try {
+      this.store.commit(
+        "system:fleet_mirror",
+        !retry
+          ? "fleet_event.listener_abandoned"
+          : probing
+            ? "fleet_event.listener_deferred"
+            : "fleet_event.listener_failed",
+        "fleet_event",
+        item.event.id,
+        {
+          type: item.event.type,
+          environmentId: item.event.environmentId,
+          threadId: item.event.threadId,
+          attempts: item.attempts,
+          reason: redactCredentials(error instanceof Error ? error.message : String(error)).slice(
+            0,
+            500,
+          ),
+        },
+        () => undefined,
+      );
+    } catch {
+      // The database can close while a poll is finishing. The event itself is durable.
+    }
+  }
+
+  private redeliver(state: EnvMirrorState): void {
+    const queue = state.redeliveries;
+    if (!queue?.length) return;
+    const now = epochMillis();
+    delete state.redeliveries;
+    for (const item of queue) {
+      if (item.dueAt > now) {
+        (state.redeliveries ??= []).push(item);
+        continue;
+      }
+      // Ownership can change and a listener can unsubscribe while an event waits.
+      if (!this.listeners.has(item.listener) || !this.store.isCurrentFleetEvent(item.event))
+        continue;
+      try {
+        item.listener(item.event, item.thread);
+      } catch (error) {
+        item.attempts += 1;
+        this.listenerFailed(item, error);
+      }
     }
   }
 }

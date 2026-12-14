@@ -3,9 +3,11 @@ import { useEffect, useLayoutEffect, useState } from "react";
 import { useEcho } from "../EchoProvider";
 import { resolveOrchestratorThreadId } from "../sidebar/scope";
 import {
+  environmentPresentations,
   presentThreadShellFromProjection,
   readComposerDraftPrompt,
   scopeThreadRef,
+  useAtomValue,
   useComposerDraftStore,
   useQuietThreadProjection,
   useQuietThreadShell,
@@ -14,12 +16,21 @@ import {
   useThreadStatus,
   useThreadUpdatedAt,
 } from "../t3";
-import { appendDraft, ensureSession, sessionKey, useConnectingDrafts } from "./threadSession";
+import {
+  appendDraft,
+  ensureSession,
+  hostProviderReady,
+  sessionKey,
+  sessionStartError,
+  useConnectingDrafts,
+} from "./threadSession";
 
 interface Lookup {
   readonly key: string;
   readonly thread?: { readonly threadId: ThreadId; readonly environmentId: EnvironmentId };
   readonly error?: string;
+  readonly startedReady?: boolean;
+  readonly retry?: boolean;
 }
 
 export function useOrchestratorSession(
@@ -29,7 +40,7 @@ export function useOrchestratorSession(
     readonly composing?: boolean;
   },
 ) {
-  const { state, status, activeMasterEnvironmentId: masterId, mutate, retryConnection } = useEcho();
+  const { state, status, activeHostEnvironmentId: masterId, mutate, retryConnection } = useEcho();
   const key = sessionKey(masterId, spaceId);
   const space = spaceId === null ? null : (state.spaces.get(spaceId) ?? null);
   const spaceReady = spaceId === null || space?.status === "active";
@@ -37,6 +48,10 @@ export function useOrchestratorSession(
   const result = lookup?.key === key ? lookup : null;
   const syncedId = resolveOrchestratorThreadId(state, spaceId);
   const effectiveThreadId = syncedId ?? result?.thread?.threadId ?? null;
+  const providerReady = useAtomValue(
+    environmentPresentations.providersByEnvironmentAtom,
+    (providers) => hostProviderReady(providers, effectiveThreadId ? null : masterId),
+  );
   const effectiveEnvironmentId = syncedId ? masterId : (result?.thread?.environmentId ?? masterId);
   const liveThreadRef =
     effectiveEnvironmentId && effectiveThreadId
@@ -70,7 +85,7 @@ export function useOrchestratorSession(
         ? "The Orchestrator conversation is unavailable. Reconnect to refresh it."
         : liveThreadRef
           ? null
-          : (result?.error ?? null);
+          : sessionStartError(status === "connected" ? providerReady : undefined, result);
 
   useEffect(() => {
     if (options.background || !spaceReady || status !== "connected" || liveThreadRef || ensureError)
@@ -82,13 +97,27 @@ export function useOrchestratorSession(
       },
       (error: unknown) => {
         if (active)
-          setLookup({ key, error: error instanceof Error ? error.message : String(error) });
+          setLookup({
+            key,
+            error: error instanceof Error ? error.message : String(error),
+            startedReady: providerReady === true,
+          });
       },
     );
     return () => {
       active = false;
     };
-  }, [options.background, spaceReady, status, liveThreadRef, ensureError, mutate, spaceId, key]);
+  }, [
+    options.background,
+    spaceReady,
+    status,
+    liveThreadRef,
+    ensureError,
+    mutate,
+    spaceId,
+    key,
+    providerReady,
+  ]);
 
   const pending = useConnectingDrafts((s) => s.pending.get(key));
   const ready = Boolean(spaceReady && liveThreadRef && threadShell);
@@ -117,7 +146,7 @@ export function useOrchestratorSession(
     ensureError,
     retry: () => {
       if (detailUnavailable) void retryConnection();
-      else setLookup(null);
+      else setLookup({ key, retry: true });
     },
     pending,
   };

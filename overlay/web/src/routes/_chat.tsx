@@ -1,6 +1,7 @@
 import { Outlet, createFileRoute, redirect } from "@tanstack/react-router";
 
 import { EchoRouteView, useShownEchoRouteTarget } from "../echo/routes/EchoRouteView";
+import { preloadWorkspacePathname } from "../echo/routes/echoRoutePreload";
 import { recordBackgroundWorkspacePathname } from "../echo/routes/echoRoutes";
 import {
   GlobalVoiceInputIndicator,
@@ -46,6 +47,7 @@ export const Route = createFileRoute("/_chat")({
     ) {
       throw redirect({ to: "/pair", replace: true });
     }
+    preloadWorkspacePathname(location.pathname);
     recordBackgroundWorkspacePathname(location.pathname);
     return { appModalPage: isAppModalPage(location.pathname) };
   },

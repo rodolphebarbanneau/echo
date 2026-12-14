@@ -279,7 +279,7 @@ function makeWorld(
     totalOpenActions: openActions.length,
     totalSnoozedActions: 0,
     isEmptyRoot: spaces.length === 0,
-    masterEnvName: "MacBook",
+    hostName: "MacBook",
     headline: "Test headline",
     headlineSub: null,
     headlineLinks: [],
@@ -695,14 +695,17 @@ describe("orbitEngine layouts & invariants", () => {
   it("projects only direct groups and their own leaves, including one-member subgroups", () => {
     const ids = ["a", "b", "c", "d", "e"] as [SpaceId, SpaceId, SpaceId, SpaceId, SpaceId];
     const [a, b, c, d, e] = ids;
-    const world = makeWorld(ids.map((id) => makeSpaceNode(id, id)), [
-      { id: "team", name: "Team", spaces: [a, b, c, d] },
-      { id: "apps", parentId: "team", name: "Apps", spaces: [b, c, c] },
-      { id: "sub", parentId: "apps", name: "Sub", spaces: [c] },
-      { id: "other", parentId: "team", name: "Other", spaces: [c, d, e] },
-      { id: "other", parentId: "team", name: "Duplicate", spaces: [a] },
-      { id: "stale", name: "Already claimed", spaces: [a, c] },
-    ]);
+    const world = makeWorld(
+      ids.map((id) => makeSpaceNode(id, id)),
+      [
+        { id: "team", name: "Team", spaces: [a, b, c, d] },
+        { id: "apps", parentId: "team", name: "Apps", spaces: [b, c, c] },
+        { id: "sub", parentId: "apps", name: "Sub", spaces: [c] },
+        { id: "other", parentId: "team", name: "Other", spaces: [c, d, e] },
+        { id: "other", parentId: "team", name: "Duplicate", spaces: [a] },
+        { id: "stale", name: "Already claimed", spaces: [a, c] },
+      ],
+    );
     expect(orbitUnitIds(world, null)).toEqual(["team", e]);
     expect(orbitUnitIds(world, "team")).toEqual([a, "apps", "other"]);
     expect(orbitUnitIds(world, "apps")).toEqual([b, "sub"]);
@@ -736,10 +739,13 @@ describe("orbitEngine layouts & invariants", () => {
 
   it("orders whole child units before paging and keeps off-page placements on reorder", () => {
     const ids = Array.from({ length: 16 }, (_, index) => `site_${index}` as SpaceId);
-    const world = makeWorld(ids.map((id) => makeSpaceNode(id, id)), [
-      { id: "team", name: "Team", spaces: ids },
-      { id: "child", parentId: "team", name: "Sites", spaces: ids.slice(0, 3) },
-    ]);
+    const world = makeWorld(
+      ids.map((id) => makeSpaceNode(id, id)),
+      [
+        { id: "team", name: "Team", spaces: ids },
+        { id: "child", parentId: "team", name: "Sites", spaces: ids.slice(0, 3) },
+      ],
+    );
     const order = orbitUnitIds(world, "team", ids.slice(3));
     expect(order).toEqual([...ids.slice(3), "child"]);
     const input = {
@@ -787,12 +793,15 @@ describe("orbitEngine layouts & invariants", () => {
 
   it("offers a subgroup in zoom without exceeding the sidebar depth or flattening descendants", () => {
     const ids = ["a", "b"] as SpaceId[];
-    const world = makeWorld(ids.map((id) => makeSpaceNode(id, id)), [
-      { id: "one", name: "One", spaces: ids },
-      { id: "two", parentId: "one", name: "Two", spaces: ids },
-      { id: "three", parentId: "two", name: "Three", spaces: ids },
-      { id: "four", parentId: "three", name: "Four", spaces: ids },
-    ]);
+    const world = makeWorld(
+      ids.map((id) => makeSpaceNode(id, id)),
+      [
+        { id: "one", name: "One", spaces: ids },
+        { id: "two", parentId: "one", name: "Two", spaces: ids },
+        { id: "three", parentId: "two", name: "Three", spaces: ids },
+        { id: "four", parentId: "three", name: "Four", spaces: ids },
+      ],
+    );
     const drop = (group: string) => {
       const options = {
         world,
@@ -1199,7 +1208,7 @@ describe("orbitEngine layouts & invariants", () => {
     expect(pvActions.center).toEqual(pvGoals.center);
     expect(pvGoals.center).toEqual(pvThreads.center);
     expect(pvGoals.center).toEqual(pvFocusedGoal.center);
-    // Mockup focal shift: Goals tab expands & thickens rings; Actions tab enlarges action marks; Threads tab enlarges thread dots.
+    // Each tab emphasizes its own marks while retaining the same center.
     expect(pvGoals.rings[0]!.radius).toBeGreaterThan(pvActions.rings[0]!.radius);
     expect(pvGoals.rings[0]!.width).toBeGreaterThan(pvActions.rings[0]!.width);
     expect(pvActions.actions[0]!.size).toBeGreaterThan(pvGoals.actions[0]!.size);

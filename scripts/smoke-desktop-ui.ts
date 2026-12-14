@@ -180,7 +180,10 @@ try {
   const details = page.locator("[data-space-settings-id]");
   await details.waitFor();
   assert.equal(await environment.count(), 0, "Space edits must not expose a machine target");
-  await details.locator('[data-slot="alert"][data-variant="info"]').filter({ hasText: "Master" }).waitFor();
+  await details
+    .locator('[data-slot="alert"][data-variant="info"]')
+    .filter({ hasText: "Master" })
+    .waitFor();
   const id = await details.getAttribute("data-space-settings-id");
   assert(id && /^space_[a-z\d-]+$/iu.test(id), "Missing canonical Space ID.");
   assert.equal(new URL(page.url()).hash, "#/settings/spaces?spaceId=" + id);
@@ -224,7 +227,9 @@ try {
   assert.equal(await spaceName.inputValue(), name);
   await spaceName.fill(name + " edited");
   await pin.click();
-  await overview.getByRole("button", { name: "Space scope: " + name + " edited", exact: true }).waitFor();
+  await overview
+    .getByRole("button", { name: "Space scope: " + name + " edited", exact: true })
+    .waitFor();
   await details.getByRole("switch", { name: "Pin space", checked: true }).waitFor();
   await spaceName.fill(name);
   await spaceName.press("Enter");
@@ -319,8 +324,11 @@ try {
   await search.press("Enter");
   await page.waitForFunction((id) => {
     const boards = document.querySelector("#space-boards");
-    return location.hash === "#/settings/spaces?spaceId=" + id &&
-      boards !== null && boards.getBoundingClientRect().top < innerHeight - 80;
+    return (
+      location.hash === "#/settings/spaces?spaceId=" + id &&
+      boards !== null &&
+      boards.getBoundingClientRect().top < innerHeight - 80
+    );
   }, id);
   await shot("05-settings-search");
   assert.deepEqual(errors, [], "Uncaught renderer errors");

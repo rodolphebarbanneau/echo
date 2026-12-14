@@ -17,7 +17,7 @@ export const OB_HUES = [
   "#6366f1",
 ] as const;
 
-/** Ring segment sort order matching mockup `SEG_RANK` (`ok` first, `wait` last). */
+/** Ring segment sort order (`ok` first, `wait` last). */
 export const SEG_RANK: Record<OrbitRingTone, number> = {
   ok: 0,
   run: 1,
@@ -26,7 +26,7 @@ export const SEG_RANK: Record<OrbitRingTone, number> = {
   wait: 4,
 };
 
-/** Semantic vivid hues for Orbit Action & Goal Ring tones (unified with `mockup/css/orbit.css`). */
+/** Semantic vivid hues for Orbit Action & Goal Ring tones. */
 export const ORBIT_TONE_COLORS: Record<OrbitActionTone | OrbitRingTone, string> = {
   ask: "#ffb000",
   you: "#ffb000",
@@ -86,7 +86,7 @@ function normalizeHex(hex: string): string | null {
 }
 
 /**
- * OKLab perceptual lightness & chroma booster from `mockup/js/orbit.js`.
+ * OKLab perceptual lightness & chroma booster.
  * Keeps greys unchanged (`chroma <= 0.04`), otherwise finds the purest in-gamut
  * sRGB color for the input hue within OKLab lightness `L in [0.62, 0.80]`.
  */
@@ -129,12 +129,7 @@ export function obVivid(hex: string): string {
   const fits = (Lx: number, C: number): boolean => {
     const [cr, cg, cb] = toLinearRgb(C, Lx);
     return (
-      cr > -0.0004 &&
-      cr < 1.0004 &&
-      cg > -0.0004 &&
-      cg < 1.0004 &&
-      cb > -0.0004 &&
-      cb < 1.0004
+      cr > -0.0004 && cr < 1.0004 && cg > -0.0004 && cg < 1.0004 && cb > -0.0004 && cb < 1.0004
     );
   };
 

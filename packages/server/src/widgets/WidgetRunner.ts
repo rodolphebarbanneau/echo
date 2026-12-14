@@ -4,6 +4,8 @@ import {
   WIDGET_LIMITS,
   WidgetUiNode as WidgetUiNodeSchema,
   capabilitiesRequireApproval,
+  type BoardWidgetId,
+  type WidgetAppearance,
   type WidgetCapabilities,
   type WidgetCheckResult,
   type WidgetId,
@@ -15,14 +17,9 @@ import {
   type WidgetUiNode,
 } from "@echo/contracts";
 import * as Schema from "effect/Schema";
-import {
-  canonicalJson,
-  isBuiltinWidgetSlug,
-  newId,
-  sha256Hex,
-  widgetConfigDigest,
-  type OrchestrationStore,
-} from "../persistence/OrchestrationStore.ts";
+import { canonicalJson, newId, sha256Hex } from "../recordIdentity.ts";
+import { isBuiltinWidgetSlug, widgetConfigDigest } from "./widgetIdentity.ts";
+import { type OrchestrationStore } from "../persistence/OrchestrationStore.ts";
 import type { WidgetRepository } from "./WidgetRepository.ts";
 import { decodeWidgetManifest, widgetFileDigests } from "./WidgetFiles.ts";
 import type { WidgetHostBridge, WidgetSandbox } from "./WidgetSandbox.ts";
@@ -38,6 +35,45 @@ function readManifest(slug: WidgetSlug, raw: string): WidgetManifest {
     throw new Error(`defaultSize "${manifest.defaultSize}" must be included in sizes`);
   }
   return manifest;
+}
+
+/** An import was refused because of the widget that already uses the slug. Nothing was written. */
+export class WidgetImportConflictError extends Schema.TaggedError<WidgetImportConflictError>()(
+  "WidgetImportConflictError",
+  { message: Schema.String },
+) {}
+
+/** The version of a widget, as carried by its record. */
+export interface WidgetVersionDigests {
+  readonly codeDigest: string;
+  readonly manifestDigest: string;
+}
+
+/**
+ * The user's presentation choices that still apply once an import replaced the widget. The icon
+ * is kept. A title or description is kept only if the manifest text it renamed is unchanged:
+ * over a different one it would present the new code under the replaced widget's name.
+ */
+function appearanceAfterReplacement(
+  previous: WidgetRecord,
+  next: WidgetManifest | null,
+): WidgetAppearance | null {
+  const chosen = previous.appearance;
+  const before = previous.manifest;
+  if (!chosen) return null;
+  const kept: WidgetAppearance = {
+    ...(chosen.icon === undefined ? {} : { icon: chosen.icon }),
+    ...(chosen.title !== undefined && before && next && before.title === next.title
+      ? { title: chosen.title }
+      : {}),
+    ...(chosen.description !== undefined &&
+    before &&
+    next &&
+    before.description === next.description
+      ? { description: chosen.description }
+      : {}),
+  };
+  return Object.keys(kept).length === 0 ? null : kept;
 }
 
 export type WidgetTemplate = "status" | "prs" | "actions" | "blank";
@@ -297,7 +333,7 @@ export default defineWidget<BlankData>({
 /**
  * Runs custom widgets via `WidgetSandbox` while enforcing capability + code digest approvals,
  * validating returned UI trees, preserving last good snapshots on error, scheduling periodic refreshes,
- * and limiting concurrency to at most 4 simultaneous refreshes (Spec 5.6, 8.2).
+ * and limiting concurrency to at most 4 simultaneous refreshes.
  */
 export class WidgetRunner {
   private readonly store: OrchestrationStore;
@@ -326,10 +362,23 @@ export class WidgetRunner {
     const synced: Array<WidgetRecord> = [];
     for (const slug of slugs) {
       if (isBuiltinWidgetSlug(slug)) continue;
-      const existing = this.store.getWidgetBySlug(slug);
+      const existing = this.store.boards.getWidgetBySlug(slug);
       if (existing?.status === "building") continue;
       const files = this.repo.readFiles(slug);
-      const record = this.upsertRecordFromFiles(actor, slug, files, "local", null);
+      const interrupted = this.repo.isInterruptedImport(slug, files);
+      // Git can have committed the import before SQLite recorded its version.
+      // Studio needs that widget's commit as the base for its next edit.
+      const importedCommit = interrupted ? this.repo.listHistory(slug, 1)[0]?.commitSha : null;
+      if (interrupted && existing) this.store.boards.revokeWidgetApproval(actor, existing.id);
+      const record = this.upsertRecordFromFiles(
+        actor,
+        slug,
+        files,
+        interrupted ? "imported" : "local",
+        importedCommit ?? null,
+        interrupted,
+      );
+      if (interrupted) this.repo.finishImport(slug);
       synced.push(record);
     }
     return synced;
@@ -337,14 +386,16 @@ export class WidgetRunner {
 
   async createWidget(actor: string, input: CreateWidgetInput): Promise<WidgetRecord> {
     if (isBuiltinWidgetSlug(input.slug)) {
-      throw new Error(`Built-in widget slug "${input.slug}" is reserved and cannot be used for a custom widget.`);
+      throw new Error(
+        `Built-in widget slug "${input.slug}" is reserved and cannot be used for a custom widget.`,
+      );
     }
     const title = input.title.trim();
     if (title.length === 0) {
       throw new Error("Widget title must be non-empty.");
     }
     if (
-      this.store.getWidgetBySlug(input.slug) !== null ||
+      this.store.boards.getWidgetBySlug(input.slug) !== null ||
       Object.keys(this.repo.readFiles(input.slug)).length > 0
     ) {
       throw new Error(`Widget "${input.slug}" already exists.`);
@@ -365,7 +416,6 @@ export class WidgetRunner {
       slug: input.slug,
       files,
       commitMessage: `Create widget "${input.slug}" (${template})`,
-      origin: "local",
     });
 
     if (record.status === "ok") {
@@ -384,24 +434,86 @@ export class WidgetRunner {
     readonly slug: WidgetSlug;
     readonly files: Readonly<Record<string, string>>;
     readonly commitMessage: string;
-    readonly origin?: "local" | "imported";
   }): WidgetRecord {
     if (isBuiltinWidgetSlug(input.slug)) {
       throw new Error(`Built-in widget slug "${input.slug}" is reserved and cannot be modified.`);
     }
     const saved = this.repo.saveFiles(input.slug, input.files, input.commitMessage);
-    // An explicit import replaces the trust decision, even for an identical bundle.
-    if (input.origin === "imported") {
-      const previous = this.store.getWidgetBySlug(input.slug);
-      if (previous) this.store.revokeWidgetApproval(input.actor, previous.id);
-    }
     return this.upsertRecordFromFiles(
       input.actor,
       input.slug,
       saved.files,
-      input.origin ?? "local",
+      "local",
       saved.commitSha,
     );
+  }
+
+  /**
+   * Saves files that came from outside this workspace. The slug must be free unless `replace`
+   * names the version of the widget the user agreed to overwrite. Imported code never keeps an
+   * earlier approval, so it does not run until the user approves exactly these files.
+   *
+   * The checks and the write happen without yielding, so no other request can change the widget
+   * in between.
+   */
+  importWidget(input: {
+    readonly actor: string;
+    readonly slug: WidgetSlug;
+    readonly files: Readonly<Record<string, string>>;
+    readonly commitMessage: string;
+    readonly replace: WidgetVersionDigests | null;
+  }): WidgetRecord {
+    const { actor, slug, replace } = input;
+    if (isBuiltinWidgetSlug(slug)) {
+      throw new Error(`Built-in widget slug "${slug}" is reserved and cannot be imported.`);
+    }
+    const recorded = this.store.boards.getWidgetBySlug(slug);
+    if (recorded?.kind === "builtin") {
+      throw new Error(`Built-in widget "${slug}" cannot be overwritten by a custom widget.`);
+    }
+    if (recorded?.status === "building") {
+      throw new WidgetImportConflictError({
+        message: `Widget "${slug}" is still being built. Wait for the build to finish, or delete the widget, before importing over it.`,
+      });
+    }
+    // The files on disk are what the import would destroy, so they define the current version.
+    const onDisk = this.repo.readFiles(slug);
+    const previous =
+      Object.keys(onDisk).length > 0
+        ? this.upsertRecordFromFiles(actor, slug, onDisk, recorded?.origin ?? "local", null)
+        : recorded;
+    if (previous === null) {
+      if (replace !== null) {
+        throw new WidgetImportConflictError({
+          message: `Widget "${slug}" no longer exists. Review the import again before confirming it.`,
+        });
+      }
+    } else if (replace === null) {
+      throw new WidgetImportConflictError({
+        message: `A widget with slug "${slug}" already exists. Confirm that it should be replaced, or import under another slug.`,
+      });
+    } else if (
+      previous.codeDigest !== replace.codeDigest ||
+      previous.manifestDigest !== replace.manifestDigest
+    ) {
+      throw new WidgetImportConflictError({
+        message: `Widget "${slug}" changed since you chose to replace it. Review its current version before importing over it.`,
+      });
+    }
+
+    this.repo.beginImport(slug, input.files);
+    const saved = this.repo.saveFiles(slug, input.files, input.commitMessage);
+    if (previous) this.store.boards.revokeWidgetApproval(actor, previous.id);
+    const imported = this.upsertRecordFromFiles(
+      actor,
+      slug,
+      saved.files,
+      "imported",
+      saved.commitSha,
+      true,
+    );
+    this.repo.finishImport(slug);
+    return imported;
   }
 
   restoreWidgetCommit(actor: string, slug: WidgetSlug, commitSha: string): WidgetRecord {
@@ -416,27 +528,33 @@ export class WidgetRunner {
     if (isBuiltinWidgetSlug(slug)) {
       throw new Error(`Built-in widget "${slug}" cannot be deleted.`);
     }
-    const existing = this.store.getWidgetBySlug(slug);
+    const existing = this.store.boards.getWidgetBySlug(slug);
     if (existing?.kind === "builtin") {
       throw new Error(`Built-in widget "${slug}" cannot be deleted.`);
     }
     const removedFromRepo = this.repo.delete(slug);
-    const removedFromStore = existing ? this.store.deleteWidget(actor, existing.id) : false;
+    const removedFromStore = existing ? this.store.boards.deleteWidget(actor, existing.id) : false;
     return removedFromRepo || removedFromStore;
   }
 
+  /**
+   * Whether these capabilities and this code may run. Code written in this workspace needs an
+   * approval only for privileged capabilities. Imported code is untrusted whatever it declares:
+   * it always needs an approval of exactly these bytes.
+   */
   private hasRequiredApproval(
-    id: WidgetId,
+    widget: Pick<WidgetRecord, "id" | "origin">,
     capabilities: WidgetCapabilities,
     codeDigest: string,
   ): boolean {
     const req = capabilitiesRequireApproval(capabilities);
-    if (!req.needsSettingsWrite && !req.needsTerminalOperate) return true;
-    const approval = this.store.getActiveWidgetApproval(id);
+    const imported = widget.origin === "imported";
+    if (!imported && !req.needsSettingsWrite && !req.needsTerminalOperate) return true;
+    const approval = this.store.boards.getActiveWidgetApproval(widget.id);
     return (
       approval !== null &&
       approval.capabilitiesDigest === sha256Hex(canonicalJson(capabilities)) &&
-      (!req.bindsCodeDigest || approval.codeDigest === codeDigest)
+      (!(imported || req.bindsCodeDigest) || approval.codeDigest === codeDigest)
     );
   }
 
@@ -446,11 +564,13 @@ export class WidgetRunner {
     files: Readonly<Record<string, string>>,
     origin: "local" | "imported",
     commitSha: string | null,
+    /** The files are an import that took the place of whatever used the slug. */
+    replacedByImport = false,
   ): WidgetRecord {
     if (isBuiltinWidgetSlug(slug)) {
       throw new Error(`Built-in widget slug "${slug}" is reserved and cannot be overwritten.`);
     }
-    const existing = this.store.getWidgetBySlug(slug);
+    const existing = this.store.boards.getWidgetBySlug(slug);
     if (existing?.kind === "builtin") {
       throw new Error(`Built-in widget "${slug}" cannot be overwritten by a custom widget.`);
     }
@@ -467,34 +587,54 @@ export class WidgetRunner {
       // Keep invalid edits in history, but never expose them as approvable manifests.
       manifest = null;
     }
+    if (
+      existing &&
+      source === "imported" &&
+      existing.manifestDigest !== manifestDigest &&
+      !replacedByImport
+    ) {
+      this.store.boards.revokeWidgetApproval(actor, existing.id);
+    }
     if (manifest) {
-      status = this.hasRequiredApproval(id, manifest.capabilities, codeDigest) ? "ok" : "needs_approval";
+      status = this.hasRequiredApproval({ id, origin: source }, manifest.capabilities, codeDigest)
+        ? "ok"
+        : "needs_approval";
     }
     if (existing?.status === "disabled") status = "disabled";
     if (
       existing &&
+      !replacedByImport &&
       existing.origin === source &&
       existing.status === status &&
       existing.codeDigest === codeDigest &&
       existing.manifestDigest === manifestDigest &&
       (commitSha === null || commitSha === existing.gitCommitSha)
-    ) return existing;
+    )
+      return existing;
 
-    return this.store.saveWidget(actor, {
-      id,
-      kind: "custom",
-      slug,
-      origin: source,
-      status,
-      manifest,
-      manifestDigest,
-      codeDigest,
-      gitCommitSha: commitSha ?? existing?.gitCommitSha ?? null,
-      builderThreadId: existing?.builderThreadId ?? null,
-      pendingBoardId: existing?.pendingBoardId ?? null,
-      buildPrompt: existing?.buildPrompt ?? null,
-      updatedAt: nowIso(),
-    });
+    return this.store.boards.saveWidget(
+      actor,
+      {
+        id,
+        kind: "custom",
+        slug,
+        origin: source,
+        status,
+        manifest,
+        manifestDigest,
+        codeDigest,
+        gitCommitSha: commitSha ?? existing?.gitCommitSha ?? null,
+        builderThreadId: replacedByImport ? null : (existing?.builderThreadId ?? null),
+        // A board request and a build prompt describe the code that was replaced. Placements stay.
+        pendingBoardId: replacedByImport ? null : (existing?.pendingBoardId ?? null),
+        buildPrompt: replacedByImport ? null : (existing?.buildPrompt ?? null),
+        ...(replacedByImport && existing
+          ? { appearance: appearanceAfterReplacement(existing, manifest) }
+          : {}),
+        updatedAt: nowIso(),
+      },
+      replacedByImport ? null : undefined,
+    );
   }
 
   /** Approvals and execution must refer to the exact same bytes, even after external edits. */
@@ -504,16 +644,21 @@ export class WidgetRunner {
     const { codeDigest, manifestDigest } = widgetFileDigests(files);
     if (codeDigest !== widget.codeDigest || manifestDigest !== widget.manifestDigest) {
       this.upsertRecordFromFiles(actor, slug, files, widget.origin, null);
-      throw new Error(`Widget "${slug}" changed on disk. Review the current files before retrying.`);
+      throw new Error(
+        `Widget "${slug}" changed on disk. Review the current files before retrying.`,
+      );
     }
     return files;
   }
 
-  requireCurrentWidget(widget: WidgetRecord): WidgetRecord {
-    const current = this.store.getWidget(widget.id);
+  requireCurrentWidget(widget: WidgetRecord, snapshotVersion?: symbol): WidgetRecord {
+    const current = this.store.boards.getWidget(widget.id);
     if (
       !current ||
+      (snapshotVersion !== undefined &&
+        this.store.boards.widgetSnapshotVersion(widget.id) !== snapshotVersion) ||
       current.status !== widget.status ||
+      current.origin !== widget.origin ||
       current.gitCommitSha !== widget.gitCommitSha ||
       current.manifestDigest !== widget.manifestDigest ||
       current.codeDigest !== widget.codeDigest
@@ -529,12 +674,14 @@ export class WidgetRunner {
     readonly sessionId: string;
     readonly includeExec: boolean;
   }): WidgetRecord {
-    const widget = this.store.getWidget(input.widgetId);
+    const widget = this.store.boards.getWidget(input.widgetId);
     if (!widget || !widget.manifest) {
       throw new Error(`Widget not found or invalid manifest: ${input.widgetId}`);
     }
     if (widget.kind === "builtin" || isBuiltinWidgetSlug(widget.slug)) {
-      throw new Error(`Built-in widget "${widget.slug}" does not require or accept custom capability approval.`);
+      throw new Error(
+        `Built-in widget "${widget.slug}" does not require or accept custom capability approval.`,
+      );
     }
     if (widget.status !== "ok" && widget.status !== "needs_approval") {
       throw new Error(`Cannot approve widget "${widget.slug}" while ${widget.status}.`);
@@ -542,20 +689,22 @@ export class WidgetRunner {
     this.readCurrentFiles(input.actor, widget);
     const req = capabilitiesRequireApproval(widget.manifest.capabilities);
     if (req.needsTerminalOperate && !input.includeExec) {
-      throw new Error("Widget declares exec capabilities; call widgets.approveExec (terminal.operate).");
+      throw new Error(
+        "Widget declares exec capabilities; call widgets.approveExec (terminal.operate).",
+      );
     }
 
     const capDigest = sha256Hex(canonicalJson(widget.manifest.capabilities));
-    this.store.saveWidgetApproval(input.actor, {
+    this.store.boards.saveWidgetApproval(input.actor, {
       widgetId: widget.id,
       capabilitiesDigest: capDigest,
-      codeDigest: req.bindsCodeDigest ? widget.codeDigest : null,
+      codeDigest: req.bindsCodeDigest || widget.origin === "imported" ? widget.codeDigest : null,
       approvedBySessionId: input.sessionId,
       approvedAt: nowIso(),
       revokedAt: null,
     });
 
-    return this.store.saveWidget(input.actor, {
+    return this.store.boards.saveWidget(input.actor, {
       ...widget,
       status: "ok",
       updatedAt: nowIso(),
@@ -590,28 +739,33 @@ export class WidgetRunner {
     }
 
     const defaultSize = updated.manifest.defaultSize;
+    const snapshotVersion = this.store.boards.widgetSnapshotVersion(updated.id);
     const snapshot = await this.refreshWidget({
       actor: input.actor,
       widgetId: updated.id,
       size: defaultSize,
     }).catch(() => null);
 
-    const current = this.requireCurrentWidget(updated);
+    const current = this.requireCurrentWidget(updated, snapshotVersion);
     const pendingBoardId = current.pendingBoardId ?? null;
     if (pendingBoardId !== null && snapshot !== null && snapshot.error === null) {
-      if (this.store.getBoard(pendingBoardId) !== null) {
-        const existingPlacement = this.store
-          .getSnapshot()
-          .boardWidgets.find(
-            (bw) => bw.boardId === pendingBoardId && bw.widgetId === updated.id,
-          );
+      if (this.store.boards.getBoard(pendingBoardId) !== null) {
+        const existingPlacement = this.store.database.db
+          .prepare(
+            `SELECT id, hidden FROM board_widget
+             WHERE board_id = ? AND widget_id = ?
+             ORDER BY position, id LIMIT 1`,
+          )
+          .get(pendingBoardId, updated.id) as
+          | { readonly id: BoardWidgetId; readonly hidden: number }
+          | undefined;
         if (!existingPlacement) {
-          this.store.placeBoardWidget(input.actor, pendingBoardId, updated.id, defaultSize);
+          this.store.boards.placeBoardWidget(input.actor, pendingBoardId, updated.id, defaultSize);
         } else if (existingPlacement.hidden) {
-          this.store.updateBoardWidget(input.actor, existingPlacement.id, { hidden: false });
+          this.store.boards.updateBoardWidget(input.actor, existingPlacement.id, { hidden: false });
         }
       }
-      return this.store.saveWidget(input.actor, {
+      return this.store.boards.saveWidget(input.actor, {
         ...current,
         pendingBoardId: null,
         updatedAt: nowIso(),
@@ -650,6 +804,34 @@ export class WidgetRunner {
       };
     }
 
+    // A check executes the widget, so imported code must be approved first, like any other run.
+    const record = this.store.boards.getWidgetBySlug(slug);
+    if (this.repo.isInterruptedImport(slug, files)) {
+      return {
+        ok: false,
+        errors: ["Reopen the workspace to finish recovering the widget import."],
+        warnings,
+        sizesChecked,
+      };
+    }
+    if (record?.origin === "imported") {
+      const { codeDigest, manifestDigest } = widgetFileDigests(files);
+      if (
+        codeDigest !== record.codeDigest ||
+        manifestDigest !== record.manifestDigest ||
+        !this.hasRequiredApproval(record, manifest.capabilities, codeDigest)
+      ) {
+        return {
+          ok: false,
+          errors: [
+            `Imported widget "${slug}" cannot run until the user reviews and approves its current files.`,
+          ],
+          warnings,
+          sizesChecked,
+        };
+      }
+    }
+
     // Dry-run each declared size using read-only capabilities (no outbound http/mcp/exec during check)
     const dryCapabilities: WidgetCapabilities = {
       ...(manifest.capabilities.echoRead ? { echoRead: true } : {}),
@@ -683,7 +865,9 @@ export class WidgetRunner {
       warnings.push("Requires settings.write approval for mcp capabilities before live refresh.");
     }
     if ((manifest.capabilities.exec?.length ?? 0) > 0) {
-      warnings.push("Requires terminal.operate approval for exec capabilities before live refresh.");
+      warnings.push(
+        "Requires terminal.operate approval for exec capabilities before live refresh.",
+      );
     }
 
     return {
@@ -720,7 +904,7 @@ export class WidgetRunner {
     readonly size: WidgetSize;
     readonly config?: Readonly<Record<string, unknown>>;
   }): Promise<WidgetSnapshot> {
-    const widget = this.store.getWidget(input.widgetId);
+    const widget = this.store.boards.getWidget(input.widgetId);
     if (!widget || widget.kind !== "custom" || !widget.manifest) {
       throw new Error(`Custom widget not found or invalid: ${input.widgetId}`);
     }
@@ -729,7 +913,9 @@ export class WidgetRunner {
       throw new Error(`Built-in widget "${widget.slug}" cannot be refreshed via custom sandbox.`);
     }
     if (widget.status === "needs_approval") {
-      throw new Error(`Widget "${widget.slug}" requires fresh capability approval (code or capabilities changed).`);
+      throw new Error(
+        `Widget "${widget.slug}" requires fresh capability approval (code or capabilities changed).`,
+      );
     }
     if (widget.status !== "ok") {
       throw new Error(`Cannot refresh widget "${widget.slug}" while ${widget.status}.`);
@@ -738,13 +924,20 @@ export class WidgetRunner {
     const config = input.config ?? {};
     const configDigest = widgetConfigDigest(config);
     const startMs = epochMillis();
+    const snapshotVersion = this.store.boards.widgetSnapshotVersion(widget.id);
 
     return this.withSlot(async () => {
-      const current = this.requireCurrentWidget(widget);
+      const current = this.requireCurrentWidget(widget, snapshotVersion);
       const files = this.readCurrentFiles(input.actor, widget);
-      if (!this.hasRequiredApproval(widget.id, manifest.capabilities, widget.codeDigest)) {
-        this.store.saveWidget(input.actor, { ...current, status: "needs_approval", updatedAt: nowIso() });
-        throw new Error(`Widget "${widget.slug}" requires fresh capability approval (code or capabilities changed).`);
+      if (!this.hasRequiredApproval(widget, manifest.capabilities, widget.codeDigest)) {
+        this.store.boards.saveWidget(input.actor, {
+          ...current,
+          status: "needs_approval",
+          updatedAt: nowIso(),
+        });
+        throw new Error(
+          `Widget "${widget.slug}" requires fresh capability approval (code or capabilities changed).`,
+        );
       }
       let snapshot: WidgetSnapshot;
       try {
@@ -780,8 +973,9 @@ export class WidgetRunner {
           durationMs: Math.max(1, epochMillis() - startMs),
         };
       }
-      this.requireCurrentWidget(widget);
-      return this.store.saveWidgetSnapshot(input.actor, snapshot);
+      this.requireCurrentWidget(widget, snapshotVersion);
+      this.readCurrentFiles(input.actor, widget);
+      return this.store.boards.saveWidgetSnapshot(input.actor, snapshot);
     });
   }
 
@@ -806,19 +1000,48 @@ export class WidgetRunner {
   }
 
   async runScheduledRefreshes(nowMs = epochMillis()): Promise<number> {
-    const snap = this.store.getSnapshot();
-    const customWidgets = new Map<WidgetId, WidgetRecord>();
-    for (const widget of snap.widgets) {
-      if (widget.kind === "custom" && widget.status === "ok" && widget.manifest !== null) {
-        customWidgets.set(widget.id, widget);
-      }
-    }
-    if (customWidgets.size === 0) return 0;
+    const db = this.store.database.db;
+    const widgetRows = db
+      .prepare(
+        `SELECT id, manifest_json FROM widget
+         WHERE kind = 'custom' AND status = 'ok' AND manifest_json IS NOT NULL`,
+      )
+      .all() as Array<{ readonly id: WidgetId; readonly manifest_json: string }>;
+    if (widgetRows.length === 0) return 0;
 
-    const snapshotsByKey = new Map<string, WidgetSnapshot>();
-    for (const s of snap.widgetSnapshots) {
-      snapshotsByKey.set(`${s.widgetId}:${s.size}:${s.configDigest}`, s);
+    const customWidgets = new Map<WidgetId, WidgetManifest>();
+    for (const row of widgetRows) {
+      customWidgets.set(row.id, JSON.parse(row.manifest_json) as WidgetManifest);
     }
+
+    const customIdsJson = JSON.stringify([...customWidgets.keys()]);
+    const snapshotRows = db
+      .prepare(
+        `SELECT widget_id, size, config_digest, refreshed_at FROM widget_snapshot
+         WHERE widget_id IN (SELECT value FROM json_each(?))`,
+      )
+      .all(customIdsJson) as Array<{
+      readonly widget_id: WidgetId;
+      readonly size: WidgetSize;
+      readonly config_digest: string;
+      readonly refreshed_at: string;
+    }>;
+    const refreshedAtByKey = new Map<string, string>();
+    for (const s of snapshotRows) {
+      refreshedAtByKey.set(`${s.widget_id}:${s.size}:${s.config_digest}`, s.refreshed_at);
+    }
+
+    const placementRows = db
+      .prepare(
+        `SELECT widget_id, size, config_json FROM board_widget
+         WHERE hidden = 0 AND widget_id IN (SELECT value FROM json_each(?))
+         ORDER BY position, id`,
+      )
+      .all(customIdsJson) as Array<{
+      readonly widget_id: WidgetId;
+      readonly size: WidgetSize;
+      readonly config_json: string;
+    }>;
 
     const dueTargets: Array<{
       readonly key: string;
@@ -828,21 +1051,21 @@ export class WidgetRunner {
     }> = [];
     const seenKeys = new Set<string>();
 
-    for (const bw of snap.boardWidgets) {
-      if (bw.hidden) continue;
-      const widget = customWidgets.get(bw.widgetId);
-      if (!widget || !widget.manifest) continue;
+    for (const bw of placementRows) {
+      const manifest = customWidgets.get(bw.widget_id);
+      if (!manifest) continue;
 
-      const config = bw.config ?? {};
-      const key = `${widget.id}:${bw.size}:${bw.configDigest}`;
+      const config = (JSON.parse(bw.config_json) as Record<string, unknown> | null) ?? {};
+      const configDigest = widgetConfigDigest(config);
+      const key = `${bw.widget_id}:${bw.size}:${configDigest}`;
       if (seenKeys.has(key) || this.inFlightRefreshes.has(key)) continue;
       seenKeys.add(key);
 
       const minIntervalMs =
-        Math.max(WIDGET_LIMITS.minRefreshSeconds, widget.manifest.refreshSeconds) * 1_000;
-      const existing = snapshotsByKey.get(key);
-      if (existing) {
-        const refreshedAtMs = Date.parse(existing.refreshedAt);
+        Math.max(WIDGET_LIMITS.minRefreshSeconds, manifest.refreshSeconds) * 1_000;
+      const existingRefreshedAt = refreshedAtByKey.get(key);
+      if (existingRefreshedAt) {
+        const refreshedAtMs = Date.parse(existingRefreshedAt);
         if (Number.isFinite(refreshedAtMs) && nowMs - refreshedAtMs < minIntervalMs) {
           continue;
         }
@@ -850,7 +1073,7 @@ export class WidgetRunner {
 
       dueTargets.push({
         key,
-        widgetId: widget.id,
+        widgetId: bw.widget_id,
         size: bw.size,
         config,
       });

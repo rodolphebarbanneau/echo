@@ -11,7 +11,7 @@ import type {
   OrbitWorldModel,
 } from "./orbitTypes";
 
-export interface OrbitClusterPickerProps {
+interface OrbitClusterPickerProps {
   readonly open: boolean;
   readonly anchorEl?: HTMLElement | null | undefined;
   readonly anchor?: OrbitScreenPoint | null | undefined;

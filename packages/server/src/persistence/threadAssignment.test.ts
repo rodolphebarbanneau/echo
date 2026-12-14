@@ -88,7 +88,9 @@ it("restarts v10 migration atomically, retaining authority and deferring offline
       expect(owner("explicit")).toBe(b);
       expect(owner("conflict")).toBeNull();
       expect(owner("work")).toBe(b);
-      expect(store.findActionByDedupeKey('t3_request:["remote","work"]:req')?.id).toBe("request");
+      expect(store.actions.findActionByDedupeKey('t3_request:["remote","work"]:req')?.id).toBe(
+        "request",
+      );
       expect(db.db.prepare("SELECT dedupe_key FROM fleet_event").get()?.dedupe_key).toBe(
         'needs_input:["remote","work"]:req',
       );
@@ -113,7 +115,7 @@ it("restarts v10 migration atomically, retaining authority and deferring offline
       expect(owner("shared")).toBeNull();
       expect(owner("new")).toBe(b);
       expect(store.getManagedThread(environmentId, "proof" as ThreadId)).toBeNull();
-      expect(store.listLinksForThread(environmentId, "conflict" as ThreadId)).toHaveLength(2);
+      expect(store.goals.listLinksForThread(environmentId, "conflict" as ThreadId)).toHaveLength(2);
       const local = "local" as EnvironmentId;
       store.discoverThreads(local, [{ ...native("offline"), environmentId: local }]);
       expect(store.resolveThreadSpace(local, "offline" as ThreadId)).toBe(b);

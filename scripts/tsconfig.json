@@ -1,0 +1,20 @@
+{
+  "extends": "../.build/t3code/tsconfig.base.json",
+  "compilerOptions": {
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "lib": ["ESNext", "DOM", "DOM.Iterable"],
+    "types": ["node"],
+    "typeRoots": ["../.build/t3code/apps/server/node_modules/@types"],
+    "paths": {
+      "@echo/contracts": ["../packages/contracts/src/index.ts"],
+      "@t3tools/contracts": ["../.build/t3code/packages/contracts/src/index.ts"],
+      "effect/*": ["../.build/t3code/apps/server/node_modules/effect/dist/*.d.ts"],
+      "vite-plus/test": ["../.build/t3code/node_modules/vite-plus/dist/test/index.d.ts"],
+      "typescript": ["../.build/t3code/node_modules/.pnpm/node_modules/typescript/lib/typescript.d.ts"]
+    }
+  },
+  "include": ["**/*.ts"],
+  "files": ["fixture-workspace.ts"],
+  "exclude": ["fixture-*.ts", "demo/story-composition.ts", "demo/story-adapter.ts"]
+}

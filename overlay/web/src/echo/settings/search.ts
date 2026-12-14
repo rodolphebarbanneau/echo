@@ -5,13 +5,17 @@ export const orchestrationSettings = [
     id: "workspace-devices",
     to: "/settings/access",
     title: msg("Workspace devices"),
-    searchTerms: [msg("invite pair connect phone browser QR code revoke device access permissions")],
+    searchTerms: [
+      msg("invite pair connect phone browser QR code revoke device access permissions"),
+    ],
   },
   {
     id: "workspaces",
     to: "/settings/workspaces",
     title: msg("Workspaces"),
-    searchTerms: [msg("host switch workspace connect create rename backup restore automatic start")],
+    searchTerms: [
+      msg("host switch workspace connect create rename backup restore automatic start"),
+    ],
   },
   {
     id: "spaces",

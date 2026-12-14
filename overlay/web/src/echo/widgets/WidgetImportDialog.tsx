@@ -1,6 +1,7 @@
 import {
   ECHO_RPC_METHODS,
-  WIDGET_LIMITS,
+  widgetDisplayTitle,
+  WIDGET_IMPORT_BUNDLE_MAX_BYTES,
   type WidgetRecord,
   type WidgetSlug,
 } from "@echo/contracts";
@@ -24,6 +25,7 @@ import {
   AlertTitle,
   Badge,
   Button,
+  Checkbox,
   Collapsible,
   CollapsiblePanel,
   CollapsibleTrigger,
@@ -43,14 +45,20 @@ import {
   cn,
   toastManager,
 } from "../t3";
-import { WidgetIcon, widgetTitle } from "./WidgetAppearance";
-import { isValidWidgetSlug, parseManifestPreview, type ParsedManifestPreview } from "./widgetCapabilities";
+import { WidgetIcon } from "./WidgetAppearance";
+import {
+  isValidWidgetSlug,
+  parseManifestPreview,
+  type ParsedManifestPreview,
+} from "./widgetCapabilities";
 
 interface ImportPreviewResponse {
   readonly slug: string;
   readonly manifestJson: string;
   readonly fileNames: ReadonlyArray<string>;
   readonly warnings: ReadonlyArray<string>;
+  /** Identifies the inspected files. The import is rejected if the source no longer matches. */
+  readonly contentDigest: string;
 }
 
 interface SelectedBundleFile {
@@ -98,7 +106,7 @@ function validateGitUrl(raw: string): { readonly valid: boolean; readonly error:
 }
 
 /**
- * 2-step import dialog for `.echo-widget.zip` / `.echo-widget.json` bundles or `https://` Git URLs (Spec 8.4).
+ * 2-step import dialog for `.echo-widget.zip` / `.echo-widget.json` bundles or `https://` Git URLs.
  * Always inspects capabilities & warnings before committing to `<echo-home>/widgets/`.
  */
 export function WidgetImportDialog({
@@ -119,14 +127,18 @@ export function WidgetImportDialog({
   const [fileError, setFileError] = useState<string | null>(null);
   const [dragActive, setDragActive] = useState(false);
 
-  const [preview, setPreview] = useState<(ImportPreviewResponse & ParsedManifestPreview) | null>(null);
+  const [preview, setPreview] = useState<(ImportPreviewResponse & ParsedManifestPreview) | null>(
+    null,
+  );
   const [slugOverride, setSlugOverride] = useState("");
   const [manifestOpen, setManifestOpen] = useState(false);
+  const [confirmed, setConfirmed] = useState<WidgetRecord | null>(null);
   const [busy, setBusy] = useState(false);
 
   const resetAll = () => {
     setPreview(null);
     setSlugOverride("");
+    setConfirmed(null);
     setManifestOpen(false);
     setGitUrl("");
     setSelectedFile(null);
@@ -140,8 +152,8 @@ export function WidgetImportDialog({
     setPreview(null);
 
     // Guard before reading or base64 encoding so huge files never freeze the browser
-    if (file.size > WIDGET_LIMITS.maxImportBytes) {
-      const msg = `"${file.name}" is ${formatBytes(file.size)}, which exceeds the ${formatBytes(WIDGET_LIMITS.maxImportBytes)} import limit.`;
+    if (file.size > WIDGET_IMPORT_BUNDLE_MAX_BYTES) {
+      const msg = `"${file.name}" is ${formatBytes(file.size)}, which exceeds the ${formatBytes(WIDGET_IMPORT_BUNDLE_MAX_BYTES)} import limit.`;
       setSelectedFile(null);
       setFileError(msg);
       toastManager.add({
@@ -165,7 +177,7 @@ export function WidgetImportDialog({
 
     try {
       if (isJson) {
-        const text = await file.text();
+        const text = new TextDecoder("utf-8", { fatal: true }).decode(await file.arrayBuffer());
         try {
           JSON.parse(text);
         } catch {
@@ -232,6 +244,7 @@ export function WidgetImportDialog({
       if (!parsed) throw new Error("Cannot verify the widget manifest and its capabilities.");
       setPreview({ ...res, ...parsed });
       setSlugOverride(res.slug);
+      setConfirmed(null);
       setManifestOpen(false);
     } catch (err) {
       toastManager.add({
@@ -246,9 +259,7 @@ export function WidgetImportDialog({
 
   const normalizedOverride = slugOverride.trim().toLowerCase();
   const slugValid = normalizedOverride === "" || isValidWidgetSlug(normalizedOverride);
-  const effectiveTargetSlug = preview
-    ? (normalizedOverride || preview.slug.toLowerCase())
-    : "";
+  const effectiveTargetSlug = preview ? normalizedOverride || preview.slug.toLowerCase() : "";
   const collidingWidget = effectiveTargetSlug
     ? ([...state.widgets.values()].find((w) => w.slug.toLowerCase() === effectiveTargetSlug) ??
       null)
@@ -256,18 +267,37 @@ export function WidgetImportDialog({
   const collidesWithBuiltin = collidingWidget?.kind === "builtin";
   const collidesWithCustom = collidingWidget?.kind === "custom";
 
+  const building = collidingWidget?.status === "building";
+  const replace =
+    collidesWithCustom &&
+    confirmed?.id === collidingWidget.id &&
+    confirmed.codeDigest === collidingWidget.codeDigest &&
+    confirmed.manifestDigest === collidingWidget.manifestDigest;
+  const cannotCommit =
+    busy || !slugValid || collidesWithBuiltin || building || (collidesWithCustom && !replace);
+
   const handleCommit = async () => {
-    if (!preview || busy || !slugValid || collidesWithBuiltin) return;
+    if (!preview || cannotCommit) return;
     setBusy(true);
     try {
       const widget = await mutate<WidgetRecord>(ECHO_RPC_METHODS.widgetsCommitImport, {
         ...buildSourcePayload(),
+        expectedContentDigest: preview.contentDigest,
+        ...(replace && confirmed
+          ? {
+              replaceExisting: true,
+              expectedBase: {
+                codeDigest: confirmed.codeDigest,
+                manifestDigest: confirmed.manifestDigest,
+              },
+            }
+          : {}),
         ...(normalizedOverride && normalizedOverride !== preview.slug
           ? { slugOverride: normalizedOverride as WidgetSlug }
           : {}),
       });
       toastManager.add({
-        title: `Imported "${widgetTitle(widget)}"`,
+        title: `Imported "${widgetDisplayTitle(widget)}"`,
         description:
           widget.status === "needs_approval"
             ? "Review and approve its declared capabilities before running."
@@ -278,6 +308,9 @@ export function WidgetImportDialog({
       onOpenChange(false);
       onImported?.(widget);
     } catch (err) {
+      // The source no longer matches what was inspected. Nothing was imported, and the
+      // stale preview must not be confirmed again.
+      if ((err as { readonly code?: unknown } | null)?.code === "conflict") setPreview(null);
       toastManager.add({
         title: "Widget import failed",
         description: err instanceof Error ? err.message : String(err),
@@ -375,7 +408,8 @@ export function WidgetImportDialog({
                         <span className="font-mono">.echo-widget.json</span> file here
                       </p>
                       <p className="text-xs text-muted-foreground">
-                        or click to choose a file (max {formatBytes(WIDGET_LIMITS.maxImportBytes)})
+                        or click to choose a file (max {formatBytes(WIDGET_IMPORT_BUNDLE_MAX_BYTES)}
+                        )
                       </p>
                     </div>
                   </button>
@@ -462,9 +496,7 @@ export function WidgetImportDialog({
               </div>
 
               <div className="space-y-1.5">
-                <Label htmlFor="echo-widget-slug-override">
-                  Widget slug (optional override)
-                </Label>
+                <Label htmlFor="echo-widget-slug-override">Widget slug (optional override)</Label>
                 <Input
                   id="echo-widget-slug-override"
                   size="compact"
@@ -472,7 +504,10 @@ export function WidgetImportDialog({
                   placeholder={preview.slug}
                   value={slugOverride}
                   aria-invalid={!slugValid || collidesWithBuiltin || undefined}
-                  onChange={(e) => setSlugOverride(e.target.value)}
+                  onChange={(e) => {
+                    setConfirmed(null);
+                    setSlugOverride(e.target.value);
+                  }}
                 />
                 {!slugValid ? (
                   <p className="text-2xs text-destructive-foreground">
@@ -485,11 +520,24 @@ export function WidgetImportDialog({
                     built-in Echo widget. Enter a different slug above.
                   </p>
                 ) : collidesWithCustom ? (
-                  <p className="text-2xs text-warning-foreground">
-                    A custom widget with slug{" "}
-                    <code className="font-mono">{effectiveTargetSlug}</code> already exists.
-                    Importing will replace its files, or choose a different slug above.
-                  </p>
+                  building ? (
+                    <p className="text-2xs text-warning-foreground">
+                      This widget is being built. Wait for it to finish or choose another slug.
+                    </p>
+                  ) : (
+                    <label className="flex items-start gap-2 text-xs">
+                      <Checkbox
+                        checked={replace}
+                        onCheckedChange={(checked) =>
+                          setConfirmed(checked ? collidingWidget : null)
+                        }
+                      />
+                      <span>
+                        Replace the files in <strong>{widgetDisplayTitle(collidingWidget)}</strong>{" "}
+                        and revoke its approval. Existing board placements will use the new widget.
+                      </span>
+                    </label>
+                  )
                 ) : null}
               </div>
 
@@ -575,12 +623,11 @@ export function WidgetImportDialog({
                 <span>Back</span>
               </Button>
               <DialogClose render={<Button variant="outline">Cancel</Button>} />
-              <Button
-                disabled={busy || !slugValid || collidesWithBuiltin}
-                onClick={() => void handleCommit()}
-              >
+              <Button disabled={cannotCommit} onClick={() => void handleCommit()}>
                 {busy ? <Spinner size="xs" /> : <DownloadIcon className="size-3.5" />}
-                <span>{busy ? "Importing…" : "Import widget"}</span>
+                <span>
+                  {busy ? "Importing…" : collidesWithCustom ? "Replace widget" : "Import widget"}
+                </span>
               </Button>
             </>
           ) : (

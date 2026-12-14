@@ -1,0 +1,90 @@
+---
+title: Providers and models
+description: Connect a coding agent, choose where each model runs and understand which requests can incur charges.
+---
+
+A provider is the software and account a machine uses to run an agent. For orchestration, sign in to **Claude Code** or **Codex** on the workspace host. A worker can use a different supported provider on the machine with its Project.
+
+## Connect an account
+
+1. On first launch choose **Provider settings** or open **Settings → Providers**. Select the execution environment. Check the machine name before entering credentials.
+2. Open an existing instance or choose **Add provider**. Enable it. If setup offers a managed runtime, install it there, or configure the installed executable's **Binary path** on that machine.
+3. Choose **Connect**, **Sign in** or the provider's account option. For Codex, **Continue with ChatGPT** opens the account flow where available. Complete browser, terminal or private credential prompts. If no in-app method is available, use the provider's own sign-in on the target machine.
+4. Refresh the provider and check that it reports models. Open a new thread on the same environment and select a model. Ask it to summarize the current task without changing files.
+
+If settings are read-only, check the selected machine and ask its administrator for help. Signing out can interrupt active threads sharing that account. Removing an instance also removes its saved configuration.
+
+## Separate accounts and Projects
+
+Give each instance a **Display name** and accent color. For example, name two instances **Studio** and **Personal** to spot the account in a model picker. Check **Driver**, **Status** and the selected environment. A Project can override whether a provider is enabled. Reset the override to follow the machine again.
+
+Use **Runtime** for executable paths and launch arguments. Under **Environment → Variables**, set values such as a custom base URL for this instance. Mark private values as **Sensitive** before saving or use a configured secret provider. A stored sensitive value must be entered again if you rename it. Check **Usage access** before allowing Echo to read local usage data for totals.
+
+If a provider update is available, review **Update now** or **Copy update command**. Run a copied command on the machine that owns the installation. Use **Reinstall** when setup reports missing runtime files. Check active work and account sharing before changing a runtime.
+
+## Supported coding providers
+
+The available list depends on the environment, installed software, policy and account. Check the model picker on the actual execution machine. Providers differ in permission modes, tools, attachments and effort levels.
+
+| Provider | Setup to check |
+| --- | --- |
+| **Codex** | Codex CLI installation or managed setup, account, `CODEX_HOME`, account-specific home and launch arguments. |
+| **Claude Code** | Claude executable and sign-in, `CLAUDE_CONFIG_DIR`, launch arguments and compaction preferences. |
+| **Antigravity** | Runtime and selected sign-in method. Some options require an API key, Google Cloud project or region. |
+| **Grok Build** | Account sign-in or configured API key on the target machine. |
+| **OpenCode** | Installed binary, or the configured server URL and credentials when using an existing server. |
+| **Muse Code**, **Kiro**, **Pi** and **fx** | Matching local executable, account and any launch options shown. Instances of fx on one machine share its login. |
+| **ACP Registry** | Select an Agent Client Protocol agent from the registry or configure a local command. Check the agent ID, authentication method, executable and literal arguments. |
+
+<details>
+<summary>Resume an existing ACP conversation</summary>
+
+On a supported ACP instance, open **Native sessions**. Choose the destination Project, select **List sessions** and import the conversation you want to resume as a native thread. Check **Imported** before requesting another copy. Permanent deletion here affects the agent's own session.
+
+If the agent supports **List providers**, check its protocol, base URL and write-only headers for the selected Project. Keep credential values in the private fields. Disabling an ACP provider or logging out can interrupt future use of that account.
+
+</details>
+
+## Pick defaults for a Space
+
+Choose **Settings → Spaces → Orchestrator & workers**.
+
+- **Orchestrator model** selects a signed-in Claude Code or Codex account on the host, also labeled **Master**. These providers support restricted orchestration and read-only side chats. Set **Reasoning effort** where available. Changes apply on the next turn.
+- **Worker model → Use Project settings** follows the Project's new-thread model, then the target machine's defaults and fallback. An explicit Space model stops the launch if unavailable on the target machine. Use **Reset worker model to Project settings** to return to inherited choices.
+- **Machines, in order** sets preferred execution locations. Move a machine up or down or remove it from this preference list. An empty list permits automatic selection among eligible connected machines. Manage actual authorization in [Environments](/docs/machines).
+- **Worker thread runtime mode** sets permission behavior for new worker threads. See [automation](/docs/automation#set-worker-permissions) before granting command access.
+
+## Manage models and usage
+
+In a provider's model list, search, add favorites, reorder or hide options from the picker. Model preferences and custom models are shared across devices connected to that environment. A custom model slug needs to match a model the provider and account can actually serve. For Claude, review **Auto-compact after** and **Compact idle threads** to control when long or idle conversations are summarized. Compaction may use additional requests.
+
+**Usage providers** supplies quota information. **Text generators** connects model APIs for short text such as titles and commit messages. Select the service, enter credentials in its private fields and choose models. Check the separate settings for thread titles, source control writing and transcript cleanup.
+
+**Health check interval** sets how often a provider is refreshed in the background. Zero disables these checks. **Maintenance → Background activity** can pause them. Inspect the **Usage & limits** widget and your provider's billing page before increasing run budgets. Retries, reviews, side chats and text generation can consume usage.
+
+## Optional analysis of worker replies
+
+Echo can review worker reports locally. A separate, optional classification request can send selected excerpts to OpenAI or Anthropic to help identify unresolved decisions, tasks or blockers. It has no tools and cannot approve an operation or verify a Goal. The host needs explicit configuration for each participating Space. Signing in to an agent alone leaves this additional service off.
+
+<details>
+<summary>Host administrator setup and limits</summary>
+
+Only enable external analysis where sharing excerpts is authorized. Use a dedicated account with a separate spending limit. Sensitive material can survive filtering. Review the provider's data policy before including a Space.
+
+Store a UTF-8 JSON profile named `echo.worker-analysis.v1` in the host's server secret store. The T3 file store uses `echo.worker-analysis.v1.bin` in its configured secrets directory. Limit access to the server owner. Keep the profile out of source control, client settings and chats.
+
+```json
+{
+  "provider": "openai",
+  "model": "<structured-output-model>",
+  "apiKey": "<dedicated-key>",
+  "dailyRequests": 8,
+  "spaces": { "<space-id>": 3 }
+}
+```
+
+Use `openai` or `anthropic` and a compatible structured-output model. Use actual Space IDs. The overall and per-Space daily request limits must be whole numbers from 1 to 1,000. Each attempt, including a failure, counts against both limits. They reset at midnight UTC. Changing the model leaves counters intact.
+
+Remove a Space from the profile to stop future requests for it or remove the profile to disable external analysis. The service uses only the dedicated credentials. Local review remains available when the limit is reached.
+
+</details>

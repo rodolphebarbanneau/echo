@@ -10,11 +10,11 @@ const scrollByBoard = new Map<string, number>();
 
 /** Preserve each board's scroll position when returning through history. */
 export function useBoardConversation(spaceId: SpaceId | null) {
-  const { activeMasterEnvironmentId } = useEcho();
+  const { activeHostEnvironmentId } = useEcho();
   const navigate = useNavigate();
   const location = useRouterState({ select: (s) => s.location });
   const boardKey = JSON.stringify([
-    activeMasterEnvironmentId,
+    activeHostEnvironmentId,
     location.state.__TSR_key,
     location.href,
   ]);

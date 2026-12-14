@@ -13,7 +13,7 @@ import type {
   ThreadId,
 } from "@echo/contracts";
 
-/** Special synthetic id for Echo's "No space" loose-threads node (matches mockup `__loose__`). */
+/** Special synthetic id for Echo's "No space" loose-threads node. */
 export const ORBIT_LOOSE_SPACE_ID = "__loose__" as const;
 
 export type OrbitSpaceNodeId = SpaceId | typeof ORBIT_LOOSE_SPACE_ID;
@@ -30,7 +30,7 @@ export type OrbitFace = "orbit" | "board";
 /** Tabs on the right-hand list inside Space View. */
 export type OrbitSpaceTab = "actions" | "goals" | "threads";
 
-/** Ring segment tone matching mockup `SEG_RANK` and CSS `.s-ok`, `.s-run`, `.s-you`, `.s-bad`, `.s-wait`. */
+/** Ring segment tone used by SEG_RANK and the .ob-dial-seg CSS classes. */
 export type OrbitRingTone = "ok" | "run" | "you" | "bad" | "wait";
 
 /** Visual tone for an Action mark / badge. */
@@ -240,7 +240,7 @@ export interface OrbitWorldModel {
   readonly totalOpenActions: number;
   readonly totalSnoozedActions: number;
   readonly isEmptyRoot: boolean;
-  readonly masterEnvName: string;
+  readonly hostName: string;
   readonly headline: string;
   readonly headlineSub: string | null;
   readonly headlineLinks: ReadonlyArray<OrbitHeadlineLink>;

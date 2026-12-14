@@ -49,9 +49,7 @@ export function TimelineBlock({
                 aria-hidden="true"
                 className={cn("z-10 size-2 shrink-0 rounded-full", dotToneClass(item.tone))}
               />
-              {!isLast ? (
-                <span aria-hidden="true" className="mt-1 w-px flex-1 bg-border" />
-              ) : null}
+              {!isLast ? <span aria-hidden="true" className="mt-1 w-px flex-1 bg-border" /> : null}
             </div>
             <div className="min-w-0 flex-1 pb-1">
               <p className="truncate text-sm leading-snug font-medium text-foreground">

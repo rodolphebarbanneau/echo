@@ -1,0 +1,72 @@
+---
+title: Upgrade Echo
+description: Update a host and its clients together, move older installations to Spaces and Root, and check that work survived.
+---
+
+For a new installation, [install Echo](/docs/installation) and create or join a workspace. For an existing installation, start with the machine that owns the data. Some dialogs and earlier releases call this host the **Master**.
+
+## Before the update
+
+1. Note the current version under **Settings → About**, the selected workspace identity and any custom data paths. Keep the previous installer or server release available.
+2. Let work settle. Check open approvals and [uncertain deliveries](/docs/actions#check-delivery). Pause automated work that could repeat during recovery.
+3. Stop the host and make a [complete offline backup](/docs/backup#make-a-complete-offline-backup) including native data and custom widgets. Keep the previous version and backup together.
+4. Read the [release notes](https://github.com/rodolphebarbanneau/echo/releases). If your installation predates Spaces and Root, or you maintain older custom widgets, review the [offline upgrade](#move-an-older-installation-to-spaces-and-root) before starting the new host.
+
+## Update the host and clients
+
+For a packaged desktop build, choose **Settings → About → Check for Updates**. When offered, choose **Download**, then **Install** and confirm the restart. An earlier unsigned macOS build can open the verified installer in Finder. Move Echo into Applications to finish.
+
+If automatic updates are unavailable, [download and verify the installer](/docs/installation). Use the same distribution track as the installation. **Stable** is the regular release track and **Nightly** is the separate nightly build stream. Check the release tag and notes for the intended version before changing tracks.
+
+For a service, update the server build and launcher together. Preserve the original volume, host identity and native data path. Start only one host against that installation. Then update the paired desktop clients and reload browser tabs. If Echo reports incompatible versions, bring the host and clients to matching releases.
+
+## Move an older installation to Spaces and Root
+
+Earlier Echo releases used Projects for grouping work and Home for the workspace-wide view. The current names are **Spaces** and **Root**. Your native T3 Projects keep their own identities.
+
+For installations that already use Spaces, current hosts apply pending database updates during startup. The offline tool also previews custom widget changes and creates a coordinated backup when applying changes. Use it on the stopped host for older data, including installations from before Spaces.
+
+<details>
+<summary>Preview and apply the offline migration</summary>
+
+Use a clean checkout of the target Echo release and the [source toolchain](/docs/installation#try-the-demo-from-source). Stop Echo Desktop and every service using this home. Confirm you have the full backup. Check the local `widgets` Git repository for uncommitted and untracked files. Preserve your edits before continuing. The tool refuses a dirty repository.
+
+Run from the checkout root. Replace the example with the absolute directory containing `echo.sqlite`. Use a quoted drive path on Windows. The separate native T3 directory is for recovery.
+
+```sh
+git submodule update --init upstream/t3code
+npm run overlay:apply
+npm run migrate:spaces -- --echo-home "/absolute/path/to/echo" --dry-run
+```
+
+The preview checks database integrity, rehearses the change on a temporary copy and inspects widget files without executing them. Check the source and target versions and affected widgets. If a widget uses ambiguous aliases or computed access, review the source and repeat the preview. Keep the host stopped.
+
+If you already use Spaces, including on Alpha 9, you may see matching versions and no widget edits. In that case the offline migration is complete. Applying it again makes no changes and creates no additional backup.
+
+When the plan matches the intended installation, apply it and repeat the preview.
+
+```sh
+npm run migrate:spaces -- --echo-home "/absolute/path/to/echo" --apply
+npm run migrate:spaces -- --echo-home "/absolute/path/to/echo" --dry-run
+```
+
+Save the reported `backupPath` privately. Before making changes the tool saves the database and full widget repository in `backups/spaces-*`. Database and widget changes happen separately. The second preview should show matching versions and no remaining widget edits. Update independently maintained widget sources separately.
+
+</details>
+
+## Verify the first launch
+
+Start the updated host. It finishes any remaining Root transition, including moving the previous Orchestrator folder and updating its native Project and thread. Let it finish before reconnecting other devices.
+
+- Choose **Root → New thread → Orchestrator**. Check the earlier conversation, model, Board and widget placements.
+- Open a Space and check Project links, Goals and an existing conversation. Ambiguous assignments can remain outside Spaces. After work has stopped, use **Move to Space…** to correct one. A proof link alone doesn't assign a thread.
+- Inspect [command checks](/docs/goals#choose-a-verifier). Earlier approvals can be cleared and dependent checks reopened. Review the exact host command, approve it again only if appropriate, run verification and check the result.
+- Confirm the worker model is available on each machine. Inspect Orbit and the sidebar on each device. Resume scheduled work when the previous decisions and current activity agree.
+
+## If the upgrade stops
+
+**Two Orchestrator folders exist.** If the host reports both `orchestrators/home/` and `orchestrators/root/`, keep it stopped and preserve both. Compare them with the backup. Once you identify which belongs to this installation, move the conflicting copy aside privately and restart to resume. Never combine credentials or delete an uncertain copy.
+
+**The offline apply failed.** Keep the failed state for diagnosis. Restore the matching database and widget repository together into a fresh copy of the pre-upgrade home. Keep newer SQLite journal, WAL and shared-memory files away from that copy. If the new host already started, recovery also needs the matching native workspace data.
+
+**Work ran after the update.** Pause further work and keep the newer database. Reconcile delivered commands, merges and publications against the external systems before any rollback. If you cannot establish what ran, [ask for help](/docs/troubleshooting#what-to-include-when-asking-for-help) before starting an older copy.

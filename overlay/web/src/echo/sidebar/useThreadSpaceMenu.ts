@@ -1,11 +1,11 @@
-import { selectActiveSpaces, selectThreadAssignment } from "@echo/client-runtime/state/spaces";
+import { selectActiveSpaces, selectThreadAssignment } from "@echo/client/state/spaces";
 import { ECHO_RPC_METHODS, type SpaceId } from "@echo/contracts";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/models";
 import type { ContextMenuItem } from "@t3tools/contracts";
 import { useEcho } from "../EchoProvider";
 import { toastManager, useGT } from "../t3";
 import { indexSpaces } from "./scope";
-import { projectKey } from "./workspaces";
+import { projectKey } from "./internalProjects";
 
 type MoveId = `space-move:${number}`;
 

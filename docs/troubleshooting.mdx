@@ -1,0 +1,92 @@
+---
+title: Troubleshooting
+description: Find the symptom, check the right machine and recover without losing work or repeating an external operation.
+---
+
+Start by identifying the **workspace**, **Space**, **Project** and **machine** involved. A similarly named checkout on another machine can have a different thread, provider and history. When a command may already have run, check the external result before retrying.
+
+## My workspace is unavailable
+
+A desktop host may be stopped or asleep, the route may be down, or your access may have changed.
+
+1. Open **Manage workspaces**. Verify the host and **Workspace identity**. For a stopped local host choose **Start workspace host**. For a remote server confirm its service, network and VPN are available.
+2. Select **Retry**. For expired access choose **Pair again** with a fresh invitation from the intended host. For **Update Echo**, [align both versions](/docs/upgrade).
+3. Use **Switch workspace** if you need to open a different one. A new workspace with the same name would have a different identity.
+
+If the host is reachable but its identity differs, stop pairing and ask the host owner to verify the address and installation.
+
+For **Unavailable on this computer**, check that the original drive and folder are present. Echo keeps a separate local host stopped when its identity is missing or different. A mismatch on the original desktop host can block local services. Preserve the folder, backups and identity files together. Never copy another workspace's identity into the folder. See [local host and list recovery](/docs/backup#recover-a-missing-entry).
+
+## My Project does not appear
+
+The Project may be unlinked, archived, on another machine or hidden by a filter. Open **Settings → Projects** and check its checkout and environment. Clear sidebar filters. In **Settings → Spaces**, choose the Space and inspect **Projects**.
+
+If the intended checkout exists, choose **Add project** and select that existing Project. Unarchive it if appropriate. For **Offline** or **Not in fleet**, restore [machine access](/docs/machines). If the machine is reachable but the folder is unavailable, ask its owner to check Project permissions and the path before cloning again.
+
+## I cannot find a conversation
+
+A thread in a shared Project may belong to another Space, be outside Spaces or be hidden by its state. Return to **Root**, set **Threads at Root** to **All threads** in [Appearance](/docs/appearance), clear the Project filter and expand **Active**. Check **Pinned**, **Working**, **Snoozed**, **Settled** and **Settings → Archive**.
+
+Search the Project's thread picker. For earlier Orchestrator sessions, choose **History** and load older conversations. If the assignment is wrong, wait for the worker to stop before using **Move to Space…**. If the native thread is missing on the original environment too, ask the machine owner to check the native history and backup.
+
+## A machine is connected but cannot execute work
+
+The current device and workspace host have independent routes. In **Environments → Connection details**, compare **This device** with **Workspace permissions**. Check the environment ID and address. A laptop-only tunnel may be invisible to the host.
+
+Use **Allow execution** or **Reauthorize** if appropriate. Check that the host can reach the machine and that the Space allows a usable worker model. If authorization is unavailable or cleanup is pending, ask the workspace and machine administrators to inspect their respective grants. See [both connection routes](/docs/machines#check-both-routes).
+
+## My provider is unavailable
+
+Check **Settings → Providers** on the machine that runs the request. Confirm installation, account, model visibility and quota. The Orchestrator needs Claude Code or Codex on the host. A worker needs its chosen provider on the execution machine.
+
+Refresh the provider and complete sign-in there. If a Space explicitly selects a missing model, select an available one or choose **Use Project settings**. Check **Usage & limits** and allow time for a reported reset. If a provider remains unavailable in a new native thread, ask the machine owner to check its executable and service account. Share only redacted errors.
+
+## A worker finished but my Goal is incomplete
+
+A worker may have reported a result while the check needs independent proof, a human decision or delivery of an earlier answer.
+
+1. Open **Workers → View report** and compare the reported checks with **Current Goal checks**. Follow any **Depends on** entry.
+2. Open the Goal and inspect **Done when**, **Waiting on you**, holds and **Goal completion**. Run **Verify now** on the appropriate condition or add a proof note after a manual review.
+3. Check **What the loop did** and **Automation → Runs left**. Resume a paused Goal only when ready. A **Standing** Goal remains open. **When I say** needs your explicit decision.
+
+If the report is incomplete, reconnect the worker and check the original conversation. Ask the Space owner for help if Echo cannot establish which Space owned the run. [Review worker evidence](/docs/orchestration#read-the-report).
+
+## A verification check failed
+
+The target or revision may be wrong, CI may still be running, or a command may lack approval.
+
+- **PR merged** and **CI green** — Confirm the repository and PR number. Check for pending jobs and compare the actual commit. A PR with no reported checks cannot prove green CI.
+- **File exists** — Confirm the relative path in the chosen Project and machine.
+- **Command** — Inspect the executable, literal arguments or shell syntax, host checkout, timeout, exit code and saved output. Review approval if the configuration changed.
+
+Correct the underlying issue and rerun verification. Clear a deliberate hold only when the condition is ready to be evaluated. If the verifier and the external result disagree for the same revision, preserve the redacted output and ask the Project owner to review it with you.
+
+## An answered Action is still pending
+
+**Answer saved** can precede worker confirmation. Read the original decision under **Actions → By you**. Check **Activity**, the worker's latest turn and the actual external result. Reconnect any offline machine and let Echo reconcile the answer.
+
+For **Check delivery of your answer**, use **Ask the Orchestrator to check the outcome** where available or inspect it yourself. A manual handoff may also be waiting for **Done, continue**. If delivery stays uncertain, ask the machine owner to confirm what ran before authorizing a repeat. See [delivery recovery](/docs/actions#check-delivery).
+
+## My widget shows an old result
+
+A failed refresh can leave the last good result on screen. Check the timestamp in **Widget Studio → Data** and inspect **Run check**, source and capabilities. Review any new permission request before using **Run**. If an earlier saved version worked, preserve current edits and compare **History**. Ask the widget author for help when the code requests unexpected access or repeatedly fails validation.
+
+## I want to restore a backup
+
+Check **Settings → Workspaces → Advanced** for the installation identity. On the hosting desktop stop that workspace and inspect **Last saved** before choosing **Restore**. Follow the [restore procedure](/docs/backup#restore-a-snapshot). If permission history or protected work changed, keep both versions and seek help from the host administrator. Avoid forcing an older database into the running installation.
+
+## I need to revoke access
+
+For a lost device, use **Sharing & access → Workspace devices → Revoke**. For a machine that should no longer run work, choose **Environments → Disable execution**. Check direct grants and **Authorized clients** on affected machines. Use **Retry cleanup** after reconnecting an offline machine.
+
+If you cannot identify a session or verify removal, contact the machine administrator with the device label and last seen time. Check [revocation steps](/docs/machines#revoke-access) for separate execution sessions.
+
+## I am upgrading from an earlier version
+
+A stale client or older workspace format can prevent connection. Check the versions at both ends. Preserve a stopped backup, follow [Upgrade Echo](/docs/upgrade) and inspect previous threads, custom widgets and verifier approvals. If startup reports conflicting homes, identity or schema, preserve the files and seek help before moving any data.
+
+## What to include when asking for help
+
+For a managed workspace, start with the host or machine owner. For a reproducible product problem, use the [Echo issue tracker](https://github.com/rodolphebarbanneau/echo/issues). Include the operating system, Echo version, whether you used desktop or browser, the affected view, what you expected and the smallest steps that reproduce the problem.
+
+Review screenshots, errors and logs first. Remove credentials, invitation links, QR codes, personal paths, private repository details, prompts and customer data. Keep backups and raw diagnostics private.

@@ -15,7 +15,8 @@ import {
   type WidgetSlug,
 } from "@echo/contracts";
 import type { EchoHost, EchoProviderSession, EchoSessionLease } from "../host/EchoHost.ts";
-import { isBuiltinWidgetSlug, type OrchestrationStore } from "../persistence/OrchestrationStore.ts";
+import { isCustomWidgetSlug } from "../widgets/widgetIdentity.ts";
+import type { OrchestrationStore } from "../persistence/OrchestrationStore.ts";
 import {
   buildRootOrchestratorBrief,
   buildSpaceOrchestratorBrief,
@@ -56,15 +57,13 @@ const LOCKED_CLAUDE_SETTINGS = {
   },
 } as const;
 
-const WIDGET_SLUG_RE = /^[a-z0-9][a-z0-9-]{0,62}$/u;
-
 /** Space IDs must resolve to a single workspace, distinct from Root on every filesystem. */
 export function isSpaceWorkspaceId(id: string): boolean {
   return /^[a-zA-Z0-9_-]+$/u.test(id) && id.toLowerCase() !== "root";
 }
 
-function removeLegacyRegistration(workspacePath: string): void {
-  // Alpha 7 wrote a long-lived bearer here. Only remove Echo's own registration.
+function removePersistedMcpCredential(workspacePath: string): void {
+  // Remove only Echo's long-lived registration. Other providers may share this file.
   const config = Path.join(workspacePath, ".mcp.json");
   if (Fs.existsSync(config) && Fs.lstatSync(config).isFile()) {
     const raw = Fs.readFileSync(config, "utf8");
@@ -101,14 +100,14 @@ function removeLegacyRegistration(workspacePath: string): void {
 
 function writeLockedWorkspaceFiles(workspacePath: string, briefContent: string): void {
   Fs.mkdirSync(workspacePath, { recursive: true });
-  removeLegacyRegistration(workspacePath);
+  removePersistedMcpCredential(workspacePath);
 
   // Write standing brief for Claude (CLAUDE.md), Codex/OpenCode (AGENTS.md), and Gemini (GEMINI.md)
   Fs.writeFileSync(Path.join(workspacePath, "CLAUDE.md"), briefContent, "utf8");
   Fs.writeFileSync(Path.join(workspacePath, "AGENTS.md"), briefContent, "utf8");
   Fs.writeFileSync(Path.join(workspacePath, "GEMINI.md"), briefContent, "utf8");
 
-  // Provider-side hard tool & permission mode restrictions (Spec 5.3, Control C1):
+  // Provider-side hard tool & permission mode restrictions:
   // Disable full-access / auto bypass modes and deny all host shell, file, search, web, and subagent tools.
   const claudeDir = Path.join(workspacePath, ".claude");
   Fs.mkdirSync(claudeDir, { recursive: true });
@@ -133,7 +132,7 @@ interface ThreadRotationMeta {
   turns: number;
 }
 
-const ROTATION_MAX_AGE_MS = 24 * 60 * 60 * 1000; // 24 hours (Spec 5.3)
+const ROTATION_MAX_AGE_MS = 24 * 60 * 60 * 1000; // 24 hours
 const ROTATION_MAX_TURNS = 24; // proxy for ~60% context budget
 
 function hashMcpToken(token: string): string {
@@ -142,7 +141,7 @@ function hashMcpToken(token: string): string {
 
 /**
  * Manages Master-side orchestrator workspaces, standing briefs, restricted provider
- * tool permissions, provider-session credentials (I7, I10), and thread rotation (Spec 5.3).
+ * tool permissions, provider-session credentials, and thread rotation.
  */
 export class OrchestratorThreads {
   private readonly host: EchoHost;
@@ -164,7 +163,7 @@ export class OrchestratorThreads {
       const root = Path.join(host.echoHome, name);
       if (!Fs.existsSync(root) || !Fs.lstatSync(root).isDirectory()) continue;
       for (const entry of Fs.readdirSync(root, { withFileTypes: true })) {
-        if (entry.isDirectory()) removeLegacyRegistration(Path.join(root, entry.name));
+        if (entry.isDirectory()) removePersistedMcpCredential(Path.join(root, entry.name));
       }
     }
   }
@@ -241,15 +240,15 @@ export class OrchestratorThreads {
     };
   }
 
-  async requireActiveTurn(binding: OrchestratorTokenBinding) {
+  async requireActiveTurn(binding: OrchestratorTokenBinding, builderSpace: SpaceId | null = null) {
     if (!binding.session) return; // Local engine calls already have an in-process capability.
     const { threadId, activeRun } = binding.session;
     const runId = await activeRun();
     if (!runId || this.resolveMcpToken(binding.token) !== binding) {
       throw new Error("This Echo provider session is inactive. Start a new turn.");
     }
-    const limit =
-      (binding.spaceId && this.store.getPolicy(binding.spaceId)?.budgets) || DEFAULT_SPACE_BUDGETS;
+    const spaceId = binding.spaceId ?? builderSpace;
+    const limit = (spaceId && this.store.getPolicy(spaceId)?.budgets) || DEFAULT_SPACE_BUDGETS;
     const last = this.turns.get(threadId);
     const calls = last?.runId === runId ? last.calls : 0;
     if (calls >= limit.maxToolCallsPerRun)
@@ -322,7 +321,7 @@ export class OrchestratorThreads {
     );
   }
 
-  /** Returns all known internal Echo thread IDs (Root/Space orchestrators + custom widget builder threads) so Echo isolates them from worker thread lists & Actions (Spec 6.1). */
+  /** Returns all known internal Echo thread IDs (Root/Space orchestrators + custom widget builder threads) so Echo isolates them from worker thread lists & Actions. */
   listOrchestratorThreadIds(): ReadonlySet<ThreadId> {
     return this.store.internalThreadIds();
   }
@@ -338,7 +337,7 @@ export class OrchestratorThreads {
   /**
    * Ensures `<echo-home>/orchestrators/<scope>/` exists with standing brief,
    * restricted provider permission files (no shell/file writes/network),
-   * and a Master-local capability issuer for native sessions (I10).
+   * and a Master-local capability issuer for native sessions.
    */
   async ensureOrchestratorWorkspace(spaceId: SpaceId | null): Promise<OrchestratorTokenBinding> {
     const workspacePath = this.orchestratorWorkspacePath(spaceId);
@@ -377,7 +376,7 @@ export class OrchestratorThreads {
 
   /**
    * Ensures `<echo-home>/widget-builders/<slug>/` exists with a dedicated widget builder brief,
-   * locked provider settings and widget-scoped session authorization (I7, I10).
+   * locked provider settings and widget-scoped session authorization.
    */
   async ensureWidgetBuilderWorkspace(
     slug: WidgetSlug,
@@ -386,12 +385,12 @@ export class OrchestratorThreads {
       readonly targetBoardLabel?: string | null;
     },
   ): Promise<OrchestratorTokenBinding> {
-    if (isBuiltinWidgetSlug(slug) || !WIDGET_SLUG_RE.test(slug)) {
+    if (!isCustomWidgetSlug(slug)) {
       throw new Error(`Invalid or reserved widget slug for builder workspace: "${slug}".`);
     }
     const workspacePath = Path.join(this.host.echoHome, "widget-builders", slug);
 
-    const existingWidget = this.store.getWidgetBySlug(slug);
+    const existingWidget = this.store.boards.getWidgetBySlug(slug);
     const displayTitle =
       meta?.title?.trim() || (existingWidget ? widgetDisplayTitle(existingWidget) : slug);
     const title = widgetBuilderTitle(displayTitle);
@@ -473,7 +472,7 @@ export class OrchestratorThreads {
 
   /**
    * Returns the active orchestrator thread ID for a space (or null if it needs creation/rotation).
-   * Rotates after 24h or when turn budget hits ~60% context (Spec 5.3).
+   * Rotates after 24h or when turn budget hits ~60% context.
    */
   getActiveThreadIdOrRotate(spaceId: SpaceId | null, nowMs = epochMillis()): ThreadId | null {
     const meta = this.rotationState.get(spaceId);

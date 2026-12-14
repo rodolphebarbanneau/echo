@@ -1,5 +1,5 @@
-import { selectOpenActions } from "@echo/client-runtime/state/actions";
-import type { EchoClientState } from "@echo/client-runtime/sync";
+import { selectOpenActions } from "@echo/client/state/actions";
+import type { EchoClientState } from "@echo/client/sync";
 import type { Action, ActionId, GoalId, SpaceId } from "@echo/contracts";
 import { resolveEchoRouteTarget } from "../routes/echoRoutes";
 import { extractThreadRouteRef } from "../sidebar/scope";

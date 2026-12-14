@@ -2,6 +2,7 @@
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 import * as Electron from "electron";
+import * as Schema from "effect/Schema";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
@@ -17,7 +18,10 @@ import {
   atomicWrite,
   audit,
   hostPaths,
+  loginEnabled,
+  readHostName,
   readRegistry,
+  readVerifiedHost,
   saveRegistry,
   type Host,
   type Registry,
@@ -102,7 +106,12 @@ export const buildHostConfig = Effect.fn("echo.hosts.buildConfig")(function* (
     Effect.provideService(Mac.Mac, mac),
   );
   const token = yield* currentBootstrapToken;
-  const env = isolatedEnvironment(dir, host, parent);
+  // Port reservation can yield while a profile is moved or replaced.
+  const verified = readVerifiedHost(dir, host.id);
+  if (!verified?.running || verified.archived) {
+    return yield* new WorkspaceUnavailable({ message: "Workspace unavailable." });
+  }
+  const env = isolatedEnvironment(dir, verified, parent);
   const profile = NodePath.join(paths.home, "profile");
   for (const folder of ["tmp", "AppData/Local", "AppData/Roaming"]) {
     NodeFS.mkdirSync(NodePath.join(profile, folder), { recursive: true, mode: 0o700 });
@@ -144,24 +153,24 @@ export const buildHostConfig = Effect.fn("echo.hosts.buildConfig")(function* (
   return config;
 });
 
-export const startHost = Effect.fn("echo.hosts.start")(function* (host: Host) {
-  if (host.primary || host.archived || !host.running) return;
-  const pool = yield* Pool.DesktopBackendPool;
-  const id = backendId(host.id);
-  const existing = yield* pool.get(id);
-  // The native pool owns registration, readiness, backoff and shutdown. Its start is idempotent.
-  if (Option.isSome(existing)) return yield* existing.value.start;
-  const environment = yield* DesktopEnvironment.DesktopEnvironment;
+const registerAndStartHost = Effect.fn("echo.hosts.registerAndStart")(function* (
+  verified: Host,
+  environment: Pick<
+    DesktopEnvironment.DesktopEnvironment["Service"],
+    "stateDir" | "isPackaged" | "compileCachePath" | "backendEntryPath"
+  >,
+  pool: Pool.DesktopBackendPool["Service"],
+) {
+  const id = backendId(verified.id);
   const dir = environment.stateDir;
-  const paths = hostPaths(dir, host);
-  const config = yield* buildHostConfig(host, environment, process.env);
-  const currentName = () =>
-    readRegistry(dir)?.hosts.find((h) => h.id === host.id)?.name ?? host.name;
+  const paths = hostPaths(dir, verified);
+  const config = yield* buildHostConfig(verified, environment, process.env);
+  const currentName = () => readHostName(dir, verified.id) ?? verified.name;
   const instance = yield* pool.register({
     id,
     label: Effect.sync(currentName),
     configResolve: Effect.sync(() => {
-      const current = readRegistry(dir)?.hosts.find((item) => item.id === host.id);
+      const current = readVerifiedHost(dir, verified.id);
       if (!current?.running || current.archived) {
         return {
           ...config,
@@ -172,15 +181,33 @@ export const startHost = Effect.fn("echo.hosts.start")(function* (host: Host) {
     }),
     onReady: () =>
       Effect.sync(() => {
-        if (NodeFS.existsSync(paths.database)) {
-          NodeFS.writeFileSync(NodePath.join(paths.home, "initialized"), host.id, { mode: 0o600 });
+        if (!readVerifiedHost(dir, verified.id)?.running) return;
+        const initialized = NodePath.join(paths.home, "initialized");
+        if (!NodeFS.existsSync(initialized) && NodeFS.existsSync(paths.database)) {
+          NodeFS.writeFileSync(initialized, verified.id, { mode: 0o600 });
         }
-        audit(dir, "started", host.id);
+        audit(dir, "started", verified.id);
       }),
-    onStateDirOwned: () => Effect.sync(() => audit(dir, "already-owned", host.id)),
-    onStartupFailure: () => Effect.sync(() => audit(dir, "start-failed", host.id)),
+    onStateDirOwned: () => Effect.sync(() => audit(dir, "already-owned", verified.id)),
+    onStartupFailure: () => Effect.sync(() => audit(dir, "start-failed", verified.id)),
   });
   yield* instance.start;
+});
+
+export const startHost = Effect.fn("echo.hosts.start")(function* (host: Host) {
+  if (host.primary || host.archived || !host.running) return;
+  const pool = yield* Pool.DesktopBackendPool;
+  const id = backendId(host.id);
+  const existing = yield* pool.get(id);
+  const environment = yield* DesktopEnvironment.DesktopEnvironment;
+  const dir = environment.stateDir;
+  // Preparing a launch creates profile folders, so decide from the verified registry and not
+  // from the caller's copy: a missing or unverified home is never prepared or started.
+  const verified = readVerifiedHost(dir, host.id);
+  if (!verified?.running || verified.archived || verified.primary) return;
+  // Even an existing pool entry must still refer to the registered workspace.
+  if (Option.isSome(existing)) return yield* existing.value.start;
+  yield* registerAndStartHost(verified, environment, pool);
 });
 
 export const stopHost = Effect.fn("echo.hosts.stop")(function* (host: Host) {
@@ -192,15 +219,27 @@ export const startEchoHosts = Effect.gen(function* () {
   yield* registerHostWindows;
   const environment = yield* DesktopEnvironment.DesktopEnvironment;
   const registry = readRegistry(environment.stateDir);
-  for (const host of registry?.hosts ?? []) {
-    yield* startHost(host).pipe(
-      Effect.catchCause(() => Effect.logWarning("Local workspace unavailable", { host: host.id })),
-    );
-  }
+  const hosts = (registry?.hosts ?? []).filter(
+    (host) => !host.primary && !host.archived && host.running,
+  );
+  if (hosts.length === 0) return;
+  const pool = yield* Pool.DesktopBackendPool;
+  yield* Effect.forEach(
+    hosts,
+    (host) =>
+      pool.get(backendId(host.id)).pipe(
+        Effect.flatMap((existing) =>
+          Option.isSome(existing)
+            ? existing.value.start
+            : registerAndStartHost(host, environment, pool),
+        ),
+        Effect.catchCause(() =>
+          Effect.logWarning("Local workspace unavailable", { host: host.id }),
+        ),
+      ),
+    { concurrency: "unbounded", discard: true },
+  );
 });
-
-const loginEnabled = (registry: Registry) =>
-  registry.workerAutoStart || registry.hosts.some((host) => host.autoStart);
 
 type LoginEnvironment = Pick<
   DesktopEnvironment.DesktopEnvironment["Service"],
@@ -266,3 +305,8 @@ export function commitServiceChange(
     throw error;
   }
 }
+
+class WorkspaceUnavailable extends Schema.TaggedError<WorkspaceUnavailable>()(
+  "WorkspaceUnavailable",
+  { message: Schema.String },
+) {}

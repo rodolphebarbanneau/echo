@@ -1,9 +1,10 @@
 import type { IsoDateTime } from "@echo/contracts";
 import { CalendarIcon, FlagIcon } from "lucide-react";
-import { useState } from "react";
+import { Suspense, useState } from "react";
 import {
   Button,
   Calendar,
+  preloadCalendar,
   Popover,
   PopoverClose,
   PopoverPopup,
@@ -74,6 +75,8 @@ export function GoalDueDatePicker(props: Props) {
       }}
     >
       <PopoverTrigger
+        onPointerEnter={preloadCalendar}
+        onFocus={preloadCalendar}
         data-goal-due-date={value ?? ""}
         {...(field ? { id: props.id } : {})}
         render={
@@ -106,51 +109,53 @@ export function GoalDueDatePicker(props: Props) {
           </>
         )}
       </PopoverTrigger>
-      <PopoverPopup align="start" touchBackdrop>
-        <div data-goal-due-editor="" className="flex flex-col gap-2">
-          <div className="flex items-center justify-between gap-3 px-2 pt-2 pb-1">
-            <PopoverTitle>{gt`Due date`}</PopoverTitle>
-            {draft && (
-              <span className="text-xs text-muted-foreground tabular-nums">
-                {gt`${{ time: formatShortTimestamp(draft, timeFormat, locale) }} local`}
-              </span>
-            )}
-          </div>
-          <Calendar
-            className="[--cell-size:min(--spacing(10),calc((100vw_-_3rem)/7))] sm:[--cell-size:--spacing(9)]"
-            mode="single"
-            required
-            selected={selected}
-            {...(selected ? { defaultMonth: selected } : {})}
-            {...(weekStartsOn === undefined ? {} : { weekStartsOn })}
-            disabled={saving}
-            onSelect={(day) => setDraft(goalDeadline(day, value))}
-          />
-          <div className="flex items-center justify-between gap-2 border-t border-border pt-2">
-            {value ? (
+      <Suspense fallback={null}>
+        <PopoverPopup align="start" touchBackdrop>
+          <div data-goal-due-editor="" className="flex flex-col gap-2">
+            <div className="flex items-center justify-between gap-3 px-2 pt-2 pb-1">
+              <PopoverTitle>{gt`Due date`}</PopoverTitle>
+              {draft && (
+                <span className="text-xs text-muted-foreground tabular-nums">
+                  {gt`${{ time: formatShortTimestamp(draft, timeFormat, locale) }} local`}
+                </span>
+              )}
+            </div>
+            <Calendar
+              className="[--cell-size:min(--spacing(10),calc((100vw_-_3rem)/7))] sm:[--cell-size:--spacing(9)]"
+              mode="single"
+              required
+              selected={selected}
+              {...(selected ? { defaultMonth: selected } : {})}
+              {...(weekStartsOn === undefined ? {} : { weekStartsOn })}
+              disabled={saving}
+              onSelect={(day) => setDraft(goalDeadline(day, value))}
+            />
+            <div className="flex items-center justify-between gap-2 border-t border-border pt-2">
+              {value ? (
+                <Button
+                  type="button"
+                  variant="ghost-muted"
+                  disabled={saving}
+                  onClick={() => void save(null)}
+                >
+                  {gt`Clear`}
+                </Button>
+              ) : (
+                <PopoverClose render={<Button type="button" variant="ghost-muted" />}>
+                  {gt`Cancel`}
+                </PopoverClose>
+              )}
               <Button
                 type="button"
-                variant="ghost-muted"
-                disabled={saving}
-                onClick={() => void save(null)}
+                disabled={saving || !draft || draft === value}
+                onClick={() => void save(draft)}
               >
-                {gt`Clear`}
+                {gt`Save`}
               </Button>
-            ) : (
-              <PopoverClose render={<Button type="button" variant="ghost-muted" />}>
-                {gt`Cancel`}
-              </PopoverClose>
-            )}
-            <Button
-              type="button"
-              disabled={saving || !draft || draft === value}
-              onClick={() => void save(draft)}
-            >
-              {gt`Save`}
-            </Button>
+            </div>
           </div>
-        </div>
-      </PopoverPopup>
+        </PopoverPopup>
+      </Suspense>
     </Popover>
   );
 }

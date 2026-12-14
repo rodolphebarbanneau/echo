@@ -6,11 +6,8 @@ import type {
   EnvironmentId,
   ThreadId,
 } from "@echo/contracts";
-import {
-  canonicalJson,
-  sha256Hex,
-  type OrchestrationStore,
-} from "../persistence/OrchestrationStore.ts";
+import { canonicalJson, sha256Hex } from "../recordIdentity.ts";
+import type { OrchestrationStore } from "../persistence/OrchestrationStore.ts";
 import type { EffectExecutor } from "./EffectExecutor.ts";
 import type { FleetMirror } from "../fleet/FleetMirror.ts";
 import type { T3Gateway } from "../fleet/T3Gateway.ts";
@@ -70,7 +67,7 @@ export class DecisionDelivery {
     const shell = threadId ? this.mirror.getThreadShell(payload.environmentId, threadId) : null;
     if (
       owner &&
-      (owner.spaceId !== action.spaceId || this.store.actionPredatesMove(action.id, owner))
+      (owner.spaceId !== action.spaceId || this.store.actions.actionPredatesMove(action.id, owner))
     )
       throw new Error("The worker moved. Refresh the decision.");
     if (
@@ -121,9 +118,9 @@ export class DecisionDelivery {
     if (!this.db.isOpen) return;
     this.store.atomic(() => {
       if (!this.update(row, "needs_attention", cause)) return;
-      const action = this.store.getAction(row.action_id);
+      const action = this.store.actions.getAction(row.action_id);
       if (!action || !this.current(row, action)) return;
-      this.store.upsertAction("system:delivery", {
+      this.store.actions.upsertAction("system:delivery", {
         spaceId: action.spaceId,
         checkId: action.checkId,
         environmentId: row.worker_environment_id,
@@ -200,8 +197,8 @@ export class DecisionDelivery {
       | undefined;
     if (!row || row.state !== "saved") return;
     try {
-      const effect = this.store.getEffect(id);
-      const action = this.store.getAction(row.action_id);
+      const effect = this.store.actions.getEffect(id);
+      const action = this.store.actions.getAction(row.action_id);
       if (
         !action ||
         !effect ||
@@ -242,7 +239,7 @@ export class DecisionDelivery {
               !p.userOnly &&
               !p.nativeOnly,
           ) ||
-          !this.current(row, this.store.getAction(row.action_id) ?? action)
+          !this.current(row, this.store.actions.getAction(row.action_id) ?? action)
         ) {
           this.attention(row, "The worker is no longer waiting for that request.");
           return;
@@ -269,12 +266,12 @@ export class DecisionDelivery {
         continue;
       }
       if (row.state === "sending") {
-        if (this.store.getEffect(row.id)?.status === "done") this.accepted(row);
+        if (this.store.actions.getEffect(row.id)?.status === "done") this.accepted(row);
         else if (startup || row.updated_at < deadline)
           this.attention(row, "The command may already have run.");
         continue;
       }
-      const action = this.store.getAction(row.action_id);
+      const action = this.store.actions.getAction(row.action_id);
       if (!action || !this.current(row, action)) {
         this.update(row, "retired");
         continue;

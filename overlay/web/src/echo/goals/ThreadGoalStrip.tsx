@@ -1,21 +1,17 @@
 import { assignDraft, intentFor, useDraftIntents } from "../sidebar/draftAssignment";
 import { indexSpaces, internalThreadPredicate } from "../sidebar/scope";
-import { projectKey } from "../sidebar/workspaces";
+import { projectKey } from "../sidebar/internalProjects";
 import { useEffectiveSpaceId } from "../sidebar/useEffectiveSpaceId";
 import { useOpenAction } from "../actions/useActionOrigin";
 import type { Space } from "@echo/contracts";
 import { SpaceIcon } from "../components/SpaceIcon";
-import { selectActionsForThread } from "@echo/client-runtime/state/actions";
-import {
-  selectGoalChecks,
-  selectLinksForThread,
-  selectSpaceGoals,
-} from "@echo/client-runtime/state/goals";
+import { selectActionsForThread } from "@echo/client/state/actions";
+import { selectGoalChecks, selectLinksForThread, selectSpaceGoals } from "@echo/client/state/goals";
 import {
   selectActiveSpaces,
   selectThreadSpaceId,
   selectManagedThread,
-} from "@echo/client-runtime/state/spaces";
+} from "@echo/client/state/spaces";
 import {
   ECHO_RPC_METHODS,
   type SpaceId,
@@ -150,8 +146,8 @@ export function ThreadEchoSection({
     readonly checks: ReadonlyArray<GoalCheck>;
   }> = [];
 
-  for (const proj of sortedSpaces) {
-    const goals = selectSpaceGoals(state, proj.id).filter(
+  for (const space of sortedSpaces) {
+    const goals = selectSpaceGoals(state, space.id).filter(
       (g) => g.status !== "achieved" || linkedGoalIds.has(g.id),
     );
     for (const goal of goals) {
@@ -161,12 +157,12 @@ export function ThreadEchoSection({
         return (
           check.text.toLowerCase().includes(query) ||
           goal.title.toLowerCase().includes(query) ||
-          proj.name.toLowerCase().includes(query)
+          space.name.toLowerCase().includes(query)
         );
       });
       if (checks.length > 0) {
         pickerGroups.push({
-          space: proj,
+          space: space,
           goal,
           checks,
         });
@@ -563,9 +559,9 @@ export function ThreadEchoSection({
 }
 
 function DraftSpacePicker({ thread }: { readonly thread: ScopedThreadRef }) {
-  const { state, activeMasterEnvironmentId } = useEcho();
+  const { state, activeHostEnvironmentId } = useEcho();
   const gt = useGT();
-  const entry = useDraftIntents((s) => intentFor(s.drafts, activeMasterEnvironmentId, thread));
+  const entry = useDraftIntents((s) => intentFor(s.drafts, activeHostEnvironmentId, thread));
   if (!entry) return null;
   const eligible = indexSpaces(state).get(projectKey(entry.environmentId, entry.projectId));
   if (!eligible?.size && entry.spaceId === null) return null;

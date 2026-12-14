@@ -1,9 +1,11 @@
 import type { EnvironmentId } from "@echo/contracts";
 
 export const PROFILE_KEY = "echo.workspaces.v2";
-export const LEGACY_KEY = "echo.master.selection.v1";
+export const V1_SELECTION_KEY = "echo.master.selection.v1";
+const SELECTION_BACKUP = V1_SELECTION_KEY + ".backup";
+const PREVIOUS_PROFILE = PROFILE_KEY + ".previous";
 export const WINDOW_KEY = "echo.activeWorkspace.v2";
-export type StoragePort = Pick<Storage, "getItem" | "removeItem" | "setItem">;
+type StoragePort = Pick<Storage, "getItem" | "removeItem" | "setItem">;
 
 export interface Workspace {
   readonly id: EnvironmentId;
@@ -50,7 +52,7 @@ export function workspace(id: EnvironmentId, name = "Workspace"): Workspace {
   return { id, name, icon: null, host: "", lastConnectedAt: null, path: "/echo", dismissed: [] };
 }
 
-const validId = (id: unknown): id is EnvironmentId =>
+const isEnvironmentId = (id: unknown): id is EnvironmentId =>
   typeof id === "string" && /^[\w.:-]{1,256}$/u.test(id);
 
 export function safeLocation(path: string) {
@@ -68,7 +70,7 @@ export function parseProfile(raw: string): WorkspaceProfile {
     typeof profile.detached !== "boolean" ||
     profile.entries.some(
       (entry) =>
-        !validId(entry?.id) ||
+        !isEnvironmentId(entry?.id) ||
         typeof entry.name !== "string" ||
         !entry.name.trim() ||
         typeof entry.host !== "string" ||
@@ -85,17 +87,31 @@ export function parseProfile(raw: string): WorkspaceProfile {
   ) {
     throw new Error("Cannot read the workspace list on this device.");
   }
-  const setup = profile.setup;
+  validateSetup(profile.setup);
+  return profile;
+}
+
+function validateSetup(setup: Setup | null): void {
   if (
     setup !== null &&
     (!setup ||
       !["create", "enroll", "agents", "connect", "worker", "verify"].includes(setup.kind) ||
-      (setup.kind !== "worker" && setup.kind !== "connect" && !validId(setup.id)) ||
+      (setup.kind !== "worker" && setup.kind !== "connect" && !isEnvironmentId(setup.id)) ||
       (setup.kind === "create" && (typeof setup.name !== "string" || !setup.name.trim())))
   ) {
     throw new Error("Cannot resume workspace setup.");
   }
-  return profile;
+}
+
+export function parseSetup(raw: string): Setup | null {
+  const setup: Setup | null = JSON.parse(raw);
+  validateSetup(setup);
+  return setup;
+}
+
+function writeVerified(storage: StoragePort, key: string, value: string) {
+  storage.setItem(key, value);
+  if (storage.getItem(key) !== value) throw new Error("Could not save your workspace list.");
 }
 
 export function writeProfile(storage: StoragePort, next: WorkspaceProfile) {
@@ -105,59 +121,62 @@ export function writeProfile(storage: StoragePort, next: WorkspaceProfile) {
   if (old === raw) return;
   if (old !== null) {
     parseProfile(old);
-    storage.setItem(PROFILE_KEY + ".previous", old);
+    writeVerified(storage, PREVIOUS_PROFILE, old);
   }
-  storage.setItem(PROFILE_KEY, raw);
-  if (storage.getItem(PROFILE_KEY) !== raw) throw new Error("Could not save your workspace list.");
+  writeVerified(storage, PROFILE_KEY, raw);
+}
+
+/** Preview a single-host selection upgrade without modifying storage or initiating setup. */
+export function upgradeV1Selection(raw: string): WorkspaceProfile {
+  const parsed = JSON.parse(raw);
+  const selected: unknown = parsed?.state?.preferredMasterEnvironmentId;
+  if (parsed?.version !== 1 || (selected !== null && !isEnvironmentId(selected)))
+    throw new Error("Invalid previous workspace selection.");
+  return { ...emptyProfile, selected, entries: selected ? [workspace(selected)] : [] };
 }
 
 export function readProfile(storage: StoragePort): WorkspaceProfile {
   const raw = storage.getItem(PROFILE_KEY);
-  const legacy = storage.getItem(LEGACY_KEY);
+  const selection = storage.getItem(V1_SELECTION_KEY);
   if (raw !== null) {
     const current = parseProfile(raw);
-    if (legacy !== null && storage.getItem(LEGACY_KEY + ".backup") === legacy)
-      storage.removeItem(LEGACY_KEY);
+    // Finish an interrupted upgrade only when the old bytes are safely backed up.
+    if (selection !== null && storage.getItem(SELECTION_BACKUP) === selection)
+      storage.removeItem(V1_SELECTION_KEY);
     return current;
   }
-  if (legacy === null) {
-    if (
-      storage.getItem(PROFILE_KEY + ".previous") !== null ||
-      storage.getItem(LEGACY_KEY + ".backup") !== null
-    ) {
+  if (selection === null) {
+    if (storage.getItem(PREVIOUS_PROFILE) !== null || storage.getItem(SELECTION_BACKUP) !== null) {
       throw new Error("Workspace list is missing. Restore your previous list.");
     }
     return emptyProfile;
   }
-  const parsed = JSON.parse(legacy);
-  const selected: unknown = parsed?.state?.preferredMasterEnvironmentId;
-  if (parsed?.version !== 1 || (selected !== null && !validId(selected)))
-    throw new Error("Invalid previous workspace selection.");
-  const migrated = { ...emptyProfile, selected, entries: selected ? [workspace(selected)] : [] };
-  storage.setItem(LEGACY_KEY + ".backup", legacy);
+  const migrated = upgradeV1Selection(selection);
+  writeVerified(storage, SELECTION_BACKUP, selection);
   writeProfile(storage, migrated);
-  storage.removeItem(LEGACY_KEY);
+  storage.removeItem(V1_SELECTION_KEY);
   return migrated;
 }
 
+function previousProfile(storage: StoragePort): WorkspaceProfile {
+  const raw = storage.getItem(PREVIOUS_PROFILE);
+  // A previous list may predate cancellation or revocation. Never replay a
+  // machine authorization just because the user restored the workspace list.
+  if (raw !== null) return { ...parseProfile(raw), setup: null };
+  const backup = storage.getItem(SELECTION_BACKUP);
+  if (backup === null) throw new Error("No earlier list is available. Reconnect your workspaces.");
+  return upgradeV1Selection(backup);
+}
+
 export function recoverProfile(storage: StoragePort, reset: boolean) {
-  const key = storage.getItem(PROFILE_KEY) !== null ? PROFILE_KEY : LEGACY_KEY;
+  // Validate the replacement before touching either source. A failed restore
+  // must leave the original profile available for the next recovery attempt.
+  const restored = reset ? { ...emptyProfile, detached: true } : previousProfile(storage);
+  const key = storage.getItem(PROFILE_KEY) !== null ? PROFILE_KEY : V1_SELECTION_KEY;
   const damaged = storage.getItem(key);
-  if (damaged) storage.setItem(key + ".damaged." + Date.now(), damaged);
-  const raw = storage.getItem(PROFILE_KEY + ".previous");
-  if (reset || raw) {
-    // A previous list may predate cancellation or revocation. Never replay a
-    // machine authorization just because the user restored the workspace list.
-    const restored =
-      !reset && raw ? { ...parseProfile(raw), setup: null } : { ...emptyProfile, detached: true };
-    storage.setItem(PROFILE_KEY, JSON.stringify(restored));
-    storage.removeItem(LEGACY_KEY);
-  } else {
-    const backup = storage.getItem(LEGACY_KEY + ".backup");
-    if (!backup) throw new Error("No earlier list is available. Reconnect your workspaces.");
-    storage.setItem(LEGACY_KEY, backup);
-    storage.removeItem(PROFILE_KEY);
-  }
+  if (damaged !== null) writeVerified(storage, key + ".damaged." + Date.now(), damaged);
+  writeVerified(storage, PROFILE_KEY, JSON.stringify(restored));
+  storage.removeItem(V1_SELECTION_KEY);
   return readProfile(storage);
 }
 

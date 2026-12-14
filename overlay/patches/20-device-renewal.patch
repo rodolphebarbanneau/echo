@@ -8,7 +8,7 @@ diff --git a/apps/server/src/auth/EnvironmentAuth.ts b/apps/server/src/auth/Envi
 +// An issuer-bound Echo device identity survives renewal and lets its host revoke just this grant.
 +const ECHO_DEVICE_SUBJECT =
 +  /^echo-device:dev_[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u;
- 
+
  export interface McpClientSession {
    readonly sessionId: AuthSessionId;
 @@ -976,6 +979,7 @@
@@ -40,7 +40,7 @@ diff --git a/apps/server/src/auth/EnvironmentAuth.test.ts b/apps/server/src/auth
 @@ -377,6 +377,43 @@
        }).pipe(Effect.provide(layerEnvironmentAuth({ mode: "web", host: "192.168.1.50" }))),
      );
- 
+
 +    it.effect("keeps the approved Echo device identity and scopes on proof-bound renewal", () =>
 +      Effect.gen(function* () {
 +        const auth = yield* EnvironmentAuth.EnvironmentAuth;
@@ -91,7 +91,7 @@ diff --git a/packages/contracts/src/auth.ts b/packages/contracts/src/auth.ts
 +  readonly echoDeviceGrant?: true | undefined;
    readonly auth?: { readonly serverUpdateScope?: string | undefined } | undefined;
  }
- 
+
 @@ -145,6 +146,16 @@
  export function sessionHasLegacyPermissions(session: SessionGrantInput): boolean {
    const permissions = session.permissions;
@@ -127,7 +127,7 @@ diff --git a/packages/contracts/src/auth.test.ts b/packages/contracts/src/auth.t
 +  sessionHasLegacyPermissions,
  } from "./auth.ts";
  import { EnvironmentAuthInvalidError } from "./environmentHttp.ts";
- 
+
  describe("authorization grants", () => {
 +  it("recognizes intentional Echo device grants without widening permissions", () => {
 +    const native = {
