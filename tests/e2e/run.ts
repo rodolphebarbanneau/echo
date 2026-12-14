@@ -86,16 +86,14 @@ async function main(): Promise<void> {
   assert(Fs.existsSync(WEB_CLIENT), `Built web client missing at ${WEB_CLIENT}`);
   const port = await getFreePort();
   const dataRoot = Fs.mkdtempSync(Path.join(Os.tmpdir(), "echo-e2e-srv-"));
-  const baseDir = Path.join(dataRoot, "t3");
-  const echoHome = Path.join(dataRoot, "echo");
-  Fs.mkdirSync(baseDir, { recursive: true });
-  Fs.mkdirSync(echoHome, { recursive: true });
 
   const baseUrl = `http://127.0.0.1:${port}`;
 
   console.log(`[e2e] Starting Echo Master on ${baseUrl}...`);
   const fixture = launchFixture(dataRoot, port, "e2e");
   const { waitForPairing } = fixture;
+  const baseDir = Path.join(fixture.home, "t3");
+  const echoHome = Path.join(fixture.home, "echo");
   let page: CdpPage | null = null;
   const scenario = createScenarioRunner(
     "e2e",

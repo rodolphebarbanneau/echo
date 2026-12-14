@@ -21,16 +21,13 @@ async function main(): Promise<void> {
   assert(Fs.existsSync(WEB_CLIENT), `Built web client missing at ${WEB_CLIENT}`);
   const port = await getFreePort();
   const tmpDir = Fs.mkdtempSync(Path.join(Os.tmpdir(), "echo-live-smoke-"));
-  const baseDir = Path.join(tmpDir, "t3");
-  const echoHome = Path.join(tmpDir, "echo");
-  Fs.mkdirSync(baseDir, { recursive: true });
-  Fs.mkdirSync(echoHome, { recursive: true });
 
   const baseUrl = `http://127.0.0.1:${port}`;
 
   console.log(`[smoke] Booting offline Echo Master on ${baseUrl}...`);
   const fixture = launchFixture(tmpDir, port);
   const { child } = fixture;
+  const echoHome = Path.join(fixture.home, "echo");
 
   try {
     const pairingToken = await fixture.waitForPairing();
@@ -329,7 +326,7 @@ async function main(): Promise<void> {
 
     // 8. Verify device enrollment & revocation never revokes admin's own session
     await verifyWorkspaceAccess(baseUrl, cookieHeader, auditProject);
-    await verifyWorkerInspection(tmpDir, baseUrl, cookieHeader, auditProject);
+    await verifyWorkerInspection(fixture.home, baseUrl, cookieHeader, auditProject);
     console.log(
       "[smoke] PASS: Worker pairing, opt-in grants, verified file reads and credential rotation.",
     );
