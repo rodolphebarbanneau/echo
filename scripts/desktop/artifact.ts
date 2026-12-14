@@ -200,7 +200,7 @@ function applyLinuxMetadata(src: string): string {
   src = replaceExactOrThrow(
     src,
     'synopsis: "Desktop GUI for coding agents",',
-    'synopsis: "Goal-driven orchestration, Action inbox, and native widget boards for coding agents",',
+    'synopsis: "Coordinate your AI agents across projects and machines",',
     "linux synopsis",
   );
   src = replaceExactOrThrow(
@@ -254,7 +254,7 @@ function applyPackageMetadata(src: string): string {
   src = replaceExactOrThrow(
     src,
     '"T3 Code is an open-source desktop app for coding agents. Work with your existing agent subscriptions, review code changes, and run commands in your projects. Connect from desktop, web, or mobile to continue working remotely."',
-    '"Echo brings Spaces, goals, checks, approvals, and widget boards to T3 Code."',
+    '"Echo is an open-source workspace for coordinating AI agents across projects and machines. Set shared goals, review their work, and make decisions in one inbox."',
     "stagePackageJson description",
   );
   src = replaceExactOrThrow(

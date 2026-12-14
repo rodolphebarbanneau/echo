@@ -1,16 +1,16 @@
 # Echo
 
-**Coordinate coding agents across projects and machines.** Set a goal, review the evidence and answer the decisions that need you. Echo is an open-source desktop app and self-hosted server built on [T3 Code](https://github.com/pingdotgg/t3code).
+**Coordinate your AI agents across projects and machines.** Set a shared goal, review their work and make decisions in one inbox. Echo is an open-source desktop app and self-hosted server built on [T3 Code](https://github.com/pingdotgg/t3code).
 
 [Download Echo](https://echo.brbnn.com/download/) · [Get started](https://echo.brbnn.com/docs/getting-started/) · [Documentation](https://echo.brbnn.com/docs/) · [Changelog](CHANGELOG.md)
 
 [![Orbit showing Loftline’s pending decisions alongside five other Spaces](assets/readme-banner.png)](https://echo.brbnn.com/#product)
 
-## Try a release workflow
+## How it works
 
-1. **Create a Space.** Link the Projects that share a release. Keep their native threads and worktrees.
-2. **Set a Goal.** Add checks for tests, pull requests or benchmarks. Give the Orchestrator permission to delegate work to worker threads.
-3. **Review Actions.** Inspect the evidence, ask a follow-up question and choose whether to publish. A finished conversation can still have outstanding checks.
+1. **Create a Space.** Organize related work such as customer research, a launch campaign or a software release. Link project folders when you need them.
+2. **Set a Goal.** Define what counts as done. A research brief might need a source for every claim. A release might need a passing benchmark.
+3. **Review Actions.** When an agent needs a decision, inspect the evidence, ask a follow-up question and choose what happens next.
 4. **Follow progress.** Open Orbit for a workspace overview, or customize a Board with the widgets you use every day.
 
 Host your workspace on a desktop or [run a dedicated server](deploy/README.md). Authorize access from other devices separately from permission to execute work. Your [provider settings](https://echo.brbnn.com/docs/providers/) determine which models run and where context is sent. Requests can incur charges.
@@ -33,7 +33,3 @@ npm run demo -- --fresh
 ```
 
 For development, tests and packaging, see [Contributing](CONTRIBUTING.md). Please [report security issues privately](SECURITY.md).
-
-## License
-
-[MIT](LICENSE). Echo is an independent project. T3 Code, its upstream components and Inter retain their [original licenses and notices](assets/NOTICE.md).

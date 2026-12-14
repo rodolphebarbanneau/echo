@@ -1,4 +1,5 @@
 import sharp from "sharp";
+import { socialImage } from "../lib/brand.ts";
 import { copyFileSync, mkdirSync, readdirSync } from "node:fs";
 
 mkdirSync("public/brand", { recursive: true });
@@ -13,8 +14,7 @@ for (const name of [
   copyFileSync("../assets/" + dir + "/" + name, "public/brand/" + name);
 }
 
-// Keep full-size captures in source control. Derive compact copies and the
-// social image afresh, so a new capture never leaves an old thumbnail behind.
+// Keep full-size captures in source control and derive compact copies on build.
 mkdirSync("public/responsive", { recursive: true });
 for (const name of readdirSync("public/screenshots").filter((name) => name.endsWith(".webp"))) {
   const full = sharp("public/screenshots/" + name);
@@ -24,15 +24,17 @@ for (const name of readdirSync("public/screenshots").filter((name) => name.endsW
     .webp({ quality: 88 })
     .toFile("public/responsive/" + name);
 }
-const mark = await sharp("public/brand/echo-mark.svg").resize(70, 70).png().toBuffer();
-const orbit = await sharp("public/screenshots/orbit.webp")
-  .resize(1040, 500, { fit: "contain", background: "#000" })
+
+// Messaging apps often show only the center square of a landscape preview.
+const { url, width, height } = socialImage;
+const mark = await sharp("public/brand/echo-mark.svg")
+  .resize({ height: Math.round(height * 0.75) })
   .png()
   .toBuffer();
-await sharp({ create: { width: 1200, height: 630, channels: 3, background: "#000" } })
-  .composite([
-    { input: mark, top: 25, left: 565 },
-    { input: orbit, top: 110, left: 80 },
-  ])
+await sharp({ create: { width, height, channels: 3, background: "#000" } })
+  .composite([{ input: mark, gravity: "centre" }])
+  .removeAlpha()
   .png()
-  .toFile("public/social.png");
+  .toFile("public" + url);
+// Older shares and cached HTML can still refer to the original path.
+copyFileSync("public" + url, "public/social.png");

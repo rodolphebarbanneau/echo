@@ -306,8 +306,10 @@ for (const mobile of [false, true]) {
       await guideImage.click();
       await page.getByRole("button", { name: "Close preview" }).click();
       await expect(page.getByRole("dialog")).toBeHidden();
-      await article.getByRole("link", { name: "walk through your first release" }).click();
-      await guide(page, "getting-started", "Your first release");
+      await article.getByRole("link", { name: "set your first goal" }).click();
+      await guide(page, "getting-started", "Your first goal");
+      await expect(article.locator("#prepare-a-research-brief")).toBeAttached();
+      await expect(article.locator("#try-the-release-demo")).toBeAttached();
       await article.getByRole("link", { name: "install Echo Desktop" }).click();
       await guide(page, "installation", "Install Echo");
 

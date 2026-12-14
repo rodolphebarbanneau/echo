@@ -31,6 +31,7 @@ import { HeroDownloads } from "./Downloads";
 import { ImageLink } from "./ImageLink";
 import { OrbitPaths } from "./OrbitPaths";
 import { ProductTour } from "./ProductTour";
+import { description } from "../lib/brand";
 import { repository } from "../lib/releases";
 import "./home.css";
 
@@ -44,11 +45,11 @@ function Introduction() {
         <h1>
           Set the goal.
           <br />
-          Answer what matters.
+          Make the calls.
         </h1>
         <p>
-          Coordinate Claude Code, Codex and other coding agents across projects and machines. Bring
-          your own subscription and review decisions in one inbox.
+          Coordinate your AI agents across projects and machines. Review a research brief, approve a
+          launch plan, or unblock a software release from one inbox.
         </p>
         <HeroDownloads />
       </div>
@@ -183,8 +184,8 @@ function Work() {
           </div>
           <div>
             <p>
-              An agent can finish its turn while your goal is still open. Define checks for the
-              outcome you want and inspect the evidence behind each one.
+              A research brief needs a source for every claim. A software release might need a
+              passing benchmark. Turn each requirement into a check and review the evidence.
             </p>
             <a className="text-link" href="/docs/goals/">
               Define your first goal <ArrowRight aria-hidden />
@@ -264,13 +265,13 @@ function Boards() {
             <h2>
               Your view of
               <br />
-              the release.
+              the work.
             </h2>
           </div>
           <div>
             <p>
-              Keep decisions beside progress, build a second Board for operations, or switch back to
-              Orbit. Reuse a widget anywhere you need the same view.
+              Keep open questions and deadlines together on a research Board. Build a second Board
+              for release approvals, then switch to Orbit to see both Spaces.
             </p>
             <a className="text-link" href="/docs/boards/">
               Build a Board <ArrowRight aria-hidden />
@@ -416,12 +417,11 @@ export default function Home() {
             "@type": "SoftwareApplication",
             name: "Echo",
             url: "https://echo.brbnn.com/",
-            applicationCategory: "DeveloperApplication",
+            applicationCategory: "ProductivityApplication",
             operatingSystem: "macOS, Windows, Linux",
             downloadUrl: "https://echo.brbnn.com" + downloadPage,
             codeRepository: repository,
-            description:
-              "Coordinate coding agents across projects and machines and review the decisions that need your attention.",
+            description,
           }),
         }}
       />

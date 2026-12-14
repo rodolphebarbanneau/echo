@@ -8,7 +8,7 @@ description: Look up a term, interpret a status and understand what stays on eac
 | I need | Reference |
 | --- | --- |
 | Supported platforms, packages and checksums | [Desktop installation and source demo](/docs/installation) |
-| Account and agent compatibility | [Supported coding providers](/docs/providers#supported-coding-providers) |
+| Account and agent compatibility | [Supported providers](/docs/providers#supported-providers) |
 | Keyboard controls | [Echo and T3 shortcuts](/docs/shortcuts) |
 | Data paths and snapshot locations | [Find your data](/docs/backup#find-your-data) |
 | Stable and Nightly releases | [Update the host and clients](/docs/upgrade#update-the-host-and-clients) |
@@ -26,7 +26,7 @@ description: Look up a term, interpret a status and understand what stays on eac
 | **Environment** | The T3 Code connection and identity through which those capabilities are available. |
 | **Root** | The workspace-wide overview and coordination scope. |
 | **Space** | A lasting area for related Goals, decisions, Projects and conversations. |
-| **Project** | A native development context on a machine, often a repository checkout. |
+| **Project** | A folder on a particular machine, together with its threads and settings. |
 | **Worktree** | A separate Git checkout of a repository, typically used for parallel changes. |
 | **Thread** | A conversation and its execution context. |
 | **Orchestrator** | The coordinator for Root or one Space. |
@@ -59,7 +59,7 @@ For ring colors see [Orbit](/docs/orbit#read-the-rings). For sidebar states see 
 
 Echo connects directly to your environments. Cloud relay sign-in and hosted product telemetry are disabled in Echo. The host stores workspace records. Native history, repository files and agent configuration belong to their execution environments. The device retains presentation preferences and remembered workspace connections.
 
-Data can leave a machine when you use a service. Check the selected coding provider and its account terms before sending prompts, attachments or repository context. Hosted dictation can receive audio. A cleanup model can receive transcript and draft text, and hosted read-aloud services can receive reply text. Optional [worker analysis](/docs/providers#optional-analysis-of-worker-replies) can send excerpts from authorized Spaces.
+Data can leave a machine when you use a service. Check the selected provider and its account terms before sending prompts, attachments or Project files. Hosted dictation can receive audio. A cleanup model can receive transcript and draft text, and hosted read-aloud services can receive reply text. Optional [worker analysis](/docs/providers#optional-analysis-of-worker-replies) can send excerpts from authorized Spaces.
 
 Review widget network access, MCP tools, browser recordings, diagnostics exports and any enabled feedback before working with private data. A side chat keeps the discussion separate from the main conversation. It still uses agent context. Use private credential prompts for secrets. Keep pairing materials, backups and logs access-restricted.
 
@@ -67,7 +67,7 @@ Review widget network access, MCP tools, browser recordings, diagnostics exports
 
 ### Can I plan without a repository or agent?
 
-Yes. Create a Space and use manual checks. Add the Project and configure a host provider before delegating coding work.
+Yes. Create a Space and use manual checks. Try [a research brief](/docs/getting-started#prepare-a-research-brief) with sample interview notes. To delegate work to a Project, link its folder and configure a provider on the host.
 
 ### Can two Spaces use the same checkout?
 

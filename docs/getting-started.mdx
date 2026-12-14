@@ -1,13 +1,9 @@
 ---
-title: Your first release
-description: Guide Loftline 2.4 from a renderer benchmark to a staged rollout in Kestrel.
+title: Your first goal
+description: Prepare a research brief from interview notes, or try a software release with simulated agents.
 ---
 
-The studio wants to ship a faster renderer. Before publishing, you need to see the benchmark, check for regressions and agree on how much production traffic will see the new version. You'll follow the work from a **Goal** to an **Action** and back to the evidence.
-
-**To follow the exact decisions**, [start a fresh demo](/docs/installation#try-the-demo-from-source). It already has the studio's Spaces and simulated work. Jump to [review the renderer](#review-the-renderer) when you're ready.
-
-**To set up your own workspace**, [install Echo Desktop](/docs/installation) and use a test checkout you control. The steps below use example names. Your provider and repository determine the Actions you actually see. Keep publishing and deployment disabled for practice.
+[Install Echo Desktop](/docs/installation) to work through a short research example. You can start with just a Space and a Goal. If you already have the sample workspace open, skip to [the release demo](#try-the-release-demo).
 
 ## Open a workspace
 
@@ -18,6 +14,36 @@ The studio wants to ship a faster renderer. Before publishing, you need to see t
 ![Root Board with an overview of work and decisions across the studio](/screenshots/board.webp)
 
 *The Root Board brings work from several Spaces together. A fresh workspace also offers a Get started checklist.*
+
+## Prepare a research brief
+
+Imagine you interviewed two people about a new booking process. You want to share a recommendation with your team, and you want to be able to trace every claim back to the interviews.
+
+1. Choose **Settings → Spaces → Add space**, name it **Research** and choose **Create Space**. You can leave **Projects** empty.
+2. In Research, choose **New goal**. Enter *The booking brief is ready for review*. Under **Achieved when**, choose **When I say**. Turn off **Continuous loop** so you control when work starts.
+3. Paste the following into **Checks**, one per line, then choose **Create goal**.
+
+```text
+Each finding cites an interview.
+The brief distinguishes observations from recommendations.
+The brief names one question to investigate next.
+```
+
+With a [provider](/docs/providers) connected, choose **New thread → No project** and try this prompt with the sample notes.
+
+> Draft a short booking brief. Cite the interview number for each observation, suggest one improvement, and flag one open question. Interview 1 found the date picker confusing but completed the booking. Interview 2 left because the price appeared only on the last screen.
+
+Compare the draft with the notes. For example, if it claims both people abandoned their booking, ask for a correction. With no provider connected, you can write and review the brief yourself.
+
+Return to the Goal. Under **Done when**, use **Mark met with note…** to record the evidence for each check you verified. Choose **Mark as achieved** when you're satisfied. You can reuse this approach for a proposal, a launch plan or an editorial review.
+
+## Try the release demo
+
+The studio wants to ship a faster renderer. In this example, a worker supplies the benchmark and asks you to decide how much production traffic should see the new version.
+
+**To use simulated agents**, [start a fresh demo](/docs/installation#try-the-demo-from-source). The studio's Spaces and decisions are ready. Jump to [review the renderer](#review-the-renderer).
+
+**To use your own workspace**, follow the steps below with a test checkout you control. Your provider and repository determine the Actions you see. Keep publishing and deployment disabled for practice.
 
 ## Create the release Space
 

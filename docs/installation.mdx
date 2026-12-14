@@ -15,7 +15,7 @@ Use Echo Desktop to host a workspace on your computer or connect to a server. If
 | Windows | 64-bit `x64` | Installer `.exe` |
 | Linux | `x64` or `arm64` | `.AppImage` or Debian package `.deb` |
 
-For coding work, the machine running the agent needs access to its repository, Git, an installed or configured [provider](/docs/providers) and the project's tools. A connected workspace needs a reachable host. You can organize Spaces before you connect an agent.
+You can organize Spaces and track Goals before connecting an agent. To run an agent, configure a [provider](/docs/providers) on the machine that will do the work. For a Git project, that machine also needs access to the repository, Git and the project's tools.
 
 ## Verify and install
 
@@ -53,7 +53,7 @@ Look for an `OK` result for the package you downloaded. Make the AppImage execut
 
 Choose **Create a workspace → This computer** to start a local host or **Connect to a workspace** to join an existing one. To provide execution only, choose **Set up this computer as a worker** and [authorize execution](/docs/machines).
 
-Continue to [your first release](/docs/getting-started). For an always-on server, review [remote hosting](/docs/workspaces).
+Continue to [your first goal](/docs/getting-started). For an always-on server, review [remote hosting](/docs/workspaces).
 
 ## Try the demo from source
 
@@ -74,4 +74,4 @@ Open the local address the launcher provides. Keep the pairing link private. The
 - `npm run demo -- --fresh` creates a separate sample and keeps previous work intact.
 - `npm run demo -- --data-dir "/path/to/sample"` reopens a particular sample directory.
 
-Use sample data for the [release walkthrough](/docs/getting-started). Keep real credentials, repositories and release operations out of the demo.
+Use sample data for the [release walkthrough](/docs/getting-started#try-the-release-demo). Keep real credentials, repositories and release operations out of the demo.

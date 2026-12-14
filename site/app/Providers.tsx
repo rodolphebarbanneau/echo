@@ -20,7 +20,7 @@ export function Providers() {
           workspace, and each worker can use a different provider. Your provider’s pricing and usage
           limits still apply.
         </p>
-        <ul className="provider-list" aria-label="Coding agents and sign-in options">
+        <ul className="provider-list" aria-label="Agent providers and sign-in options">
           {providers.map(([name, icon, login]) => (
             <li key={icon}>
               <img

@@ -3,7 +3,7 @@
   "version": "0.1.0-alpha.9",
   "private": true,
   "type": "module",
-  "description": "The open-source orchestration layer for coding agents, built on T3 Code.",
+  "description": "Coordinate your AI agents across projects and machines with Echo, an open-source workspace built on T3 Code.",
   "scripts": {
     "overlay:apply": "node scripts/overlay/cli.ts apply",
     "overlay:sync": "node scripts/overlay/cli.ts sync",

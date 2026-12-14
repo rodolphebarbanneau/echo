@@ -51,7 +51,7 @@ export function RolloutDecision() {
           <div className="outcome" id={"outcome-" + index}>
             <h3>{next}</h3>
             <p>{detail}</p>
-            <a className="text-link" href="/docs/getting-started/">
+            <a className="text-link" href="/docs/getting-started/#try-the-release-demo">
               Walk through the release <ArrowRight aria-hidden />
             </a>
           </div>

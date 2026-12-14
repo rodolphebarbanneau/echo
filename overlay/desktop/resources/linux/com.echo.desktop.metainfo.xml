@@ -4,15 +4,14 @@
   <metadata_license>CC0-1.0</metadata_license>
   <project_license>MIT</project_license>
   <name>Echo</name>
-  <summary>Goal-driven orchestration, Action inbox, and native widget boards for coding agents</summary>
+  <summary>Coordinate your AI agents across projects and machines</summary>
   <developer id="com.echo">
     <name>Echo Contributors</name>
   </developer>
   <description>
     <p>
-      Echo is an open-source orchestration control plane built on top of T3 Code. Manage goals,
-      deterministic checks, consolidated Action approvals, Overview navigation, and native
-      widget boards across local and remote agent environments.
+      Echo is an open-source workspace built on T3 Code. Set shared goals for your agents,
+      track progress across projects and machines, and review decisions in one inbox.
     </p>
   </description>
   <launchable type="desktop-id">com.echo.Desktop.desktop</launchable>
