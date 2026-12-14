@@ -188,7 +188,8 @@ export function internalThreadPredicate(state: EchoClientState) {
   const hidden = collectOrchestratorThreadIds(state);
   const master = internalWorkspaceHost(state);
   return (thread: Pick<ThreadRef, "id" | "environmentId">) =>
-    (!master || master === thread.environmentId) && hidden.has(thread.id as ThreadId);
+    state.otherWorkspaceHosts?.has(thread.environmentId) ||
+    ((!master || master === thread.environmentId) && hidden.has(thread.id as ThreadId));
 }
 
 /** Scope before native filtering. Explicitly archived owners keep their history at Root. */
@@ -258,6 +259,7 @@ export function filterWorkT3Projects<T extends SidebarT3Project>(
   }
 
   return t3Projects.filter((project) => {
+    if (state.otherWorkspaceHosts?.has(project.environmentId)) return false;
     if (project.archivedAt != null || project.isScratch) return false;
     const key = projectKey(project.environmentId, project.id);
     if (orchestratorProjectKeys.has(key)) return false;

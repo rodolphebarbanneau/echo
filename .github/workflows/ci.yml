@@ -79,3 +79,4 @@ jobs:
         run: |
           bash scripts/ci-offline.sh node scripts/test-e2e.ts
           bash scripts/ci-offline.sh node scripts/test-demo.ts
+          bash scripts/ci-offline.sh node scripts/test-workspaces.ts

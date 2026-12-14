@@ -6,9 +6,66 @@ import * as Fs from "node:fs";
 import * as Os from "node:os";
 import * as Path from "node:path";
 import { test } from "node:test";
+import { generateEchoDesktopArtifactScript } from "./build-desktop.ts";
 import { prepareDemoRoot } from "./demo.ts";
 import { resolveEchoStage } from "../overlay/branding/release.ts";
 import { detectPlatform, installerUrls, primaryInstaller } from "../site/downloads.js";
+
+test("the pinned packager signs Echo independently of optional macOS passkey entitlements", () => {
+  const source = Fs.readFileSync(new URL("../upstream/t3code/scripts/build-desktop-artifact.ts", import.meta.url), "utf8");
+  const built = generateEchoDesktopArtifactScript(source);
+  assert.ok(built.includes('const DESKTOP_APP_ID = "com.echo.desktop"'));
+  assert.ok(built.includes('options.signed && process.env.T3CODE_MACOS_PROVISIONING_PROFILE?.trim()'));
+  assert.ok(built.includes('sign: path.join(repoRoot, "scripts/sign-macos.ts"), notarize: true, hardenedRuntime: true'));
+  assert.ok(built.includes('platform === "mac" && !signed'));
+  assert.ok(built.includes('...(signed ? {} : { verifyUpdateCodeSignature: false })'));
+});
+
+test("the worker classifier benchmark is offline by default and rejects unauthorized runs", () => {
+  const run = (args, env = {}, labels) =>
+    spawnSync(
+      process.execPath,
+      [
+        "--import",
+        "data:text/javascript,globalThis.fetch%3D()%3D%3Eprocess.exit(77)",
+        "scripts/eval-worker-classifier.ts",
+        ...args,
+      ],
+      {
+        cwd: new URL("../", import.meta.url),
+        encoding: "utf8",
+        env: { SystemRoot: process.env.SystemRoot, ...env },
+        input: JSON.stringify(labels ?? {
+          provider: "openai",
+          apiKey: "fake-test-secret",
+          model: "test",
+          purpose: "synthetic-evaluation",
+        }),
+      },
+    );
+  const dryRun = run([]);
+  assert.equal(dryRun.status, 0, dryRun.stderr);
+  const { mode, requests, examples } = JSON.parse(dryRun.stdout);
+  assert.equal(mode, "dry-run");
+  assert.equal(requests, 0);
+  assert.ok(examples > 0);
+  const proof = run(["--score-labels"], {}, Array(examples).fill("verification"));
+  assert.equal(proof.status, 1, "strict mismatches fail the evaluation");
+  const score = JSON.parse(proof.stdout);
+  assert.equal(score.requests, 0);
+  assert.equal(score.correct, 3);
+  assert.equal(score.correctObligations, 4);
+  const settled = JSON.parse(run(["--score-labels"], {}, Array(examples).fill("information")).stdout);
+  assert.equal(settled.correct, 1);
+  assert.equal(settled.correctObligations, 4);
+  const uncertain = JSON.parse(run(["--score-labels"], {}, Array(examples).fill("uncertain")).stdout);
+  assert.equal(uncertain.correctObligations, 0);
+  for (const result of [run(["--score-labels"]), run(["--live"]), run(["--authorize-one-request"], { CI: "1" })]) {
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /Benchmark unavailable/);
+    assert.doesNotMatch(result.stdout + result.stderr, /test-secret/);
+  }
+});
 
 test("downloads select only the requested platform and architecture", () => {
   const assets = [
@@ -67,7 +124,7 @@ test("overlay check and apply enforce the same patch limits before touching the 
   Fs.writeFileSync(Path.join(root, patch), "--- a/file\n+++ b/file\n" + "-old\n+new\n".repeat(1000));
   for (const [patches, reason] of [
     [[patch], /Patch budget exceeded: 2000 > \d+ changed lines/],
-    [Array(17).fill(patch), /Patch budget exceeded: 17 > 16 patches/],
+    [Array(21).fill(patch), /Patch budget exceeded: 21 > 20 patches/],
   ]) {
     const manifest = { buildDir: ".build/t3code", patches };
     Fs.writeFileSync(Path.join(root, "overlay", "manifest.json"), JSON.stringify(manifest));

@@ -1,4 +1,7 @@
 import { describe, expect, it } from "vite-plus/test";
+import type { EnvironmentId } from "@echo/contracts";
+import { useEchoMasterStore } from "../stores/echoMasterStore";
+import { emptyProfile, withEntry } from "../stores/workspaceRegistry";
 import {
   dashboardPathForOrbitTarget,
   echoRouteTargetKey,
@@ -14,6 +17,27 @@ import {
 } from "./echoRoutes";
 
 describe("echoRoutes", () => {
+  it("uses an internal router destination when preloading a restored workspace", () => {
+    const before = useEchoMasterStore.getState();
+    const id = "test-host" as EnvironmentId;
+    const path = "/echo/spaces/one/orchestrator";
+    try {
+      useEchoMasterStore.setState({
+        preferredMasterEnvironmentId: id,
+        profile: { ...withEntry(emptyProfile, id, { path }), selected: id },
+      });
+      let destination: unknown;
+      try {
+        resolveChatLanding({ location: { searchStr: "" } });
+      } catch (redirect) {
+        destination = redirect;
+      }
+      expect(destination).toMatchObject({ options: { to: path, replace: true } });
+    } finally {
+      useEchoMasterStore.setState(before);
+    }
+  });
+
   it("opens the native draft landing only for an explicit draft request", () => {
     const land = (searchStr: string) => resolveChatLanding({ location: { searchStr } });
     expect(land("?draft=1")).toBeUndefined();

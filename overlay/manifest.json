@@ -92,7 +92,11 @@
     "overlay/patches/13-settings.patch",
     "overlay/patches/14-scheduled-tasks.patch",
     "overlay/patches/15-worker-navigation.patch",
-    "overlay/patches/16-execution-roles.patch"
+    "overlay/patches/16-execution-roles.patch",
+    "overlay/patches/17-workspace-settings.patch",
+    "overlay/patches/18-machine-settings.patch",
+    "overlay/patches/19-desktop-hosts.patch",
+    "overlay/patches/20-device-renewal.patch"
   ],
   "packageDependencies": {
     "apps/server/package.json": {

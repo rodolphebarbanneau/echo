@@ -21,6 +21,16 @@ Echo brings coding agents, goals and decisions together in **Spaces**. A Space c
 
 Use your own subscriptions with Claude Code, Codex CLI, OpenCode, Antigravity, Grok Build, Muse Code or an ACP-compatible agent.
 
+## Your first workspace
+
+On a fresh desktop installation, choose **Create a workspace** to host one on this computer or **Connect to a workspace** to join an existing host. You can skip agent setup and organize your Spaces immediately. The avatar menu switches workspaces in both the standard view and Orbit.
+
+- **Settings → Workspaces** manages names, icons, host startup, snapshots and recovery.
+- **Settings → Environments** retains T3 Code’s Map and List. **Add machine** lets you authorize access from this device and execution by the workspace independently.
+- **Settings → Sharing & access** issues and revokes device invitations. Phone and browser invitations work without access to any execution machine.
+
+See the [workspace guide](./docs/workspaces.md) for upgrades, local services and recovery. The [server guide](./deploy/README.md) covers separate deployments on one server.
+
 ## What you get
 
 - **Spaces** stay where you put them, even when work finishes. In **Settings → Spaces**, choose an icon or image, link Projects, manage Boards and set orchestration rules.

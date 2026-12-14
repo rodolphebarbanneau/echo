@@ -3,7 +3,8 @@ import {
   type EchoTransport,
   type EchoTransportAuthContext,
 } from "@echo/client-runtime/connection";
-import { ECHO_RPC_METHODS, type EchoHello, type EnvironmentId } from "@echo/contracts";
+import { ECHO_API_VERSION, ECHO_RPC_METHODS, EchoHello, type EnvironmentId } from "@echo/contracts";
+import * as Schema from "effect/Schema";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import type { EchoLocalRole, EchoMasterProbeInfo } from "./stores/echoMasterStore";
@@ -23,20 +24,24 @@ import {
 
 const ECHO_PROBE_TIMEOUT_MS = 8_000;
 
-const signDpopProofCommand = createRuntimeCommand(connectionAtomRuntime, {
-  label: "echo:sign-dpop-proof",
-  execute: Effect.fn("echo.master.signDpopProof")(function* (input: {
-    readonly method: "GET" | "POST";
-    readonly url: string;
-    readonly accessToken: string;
-  }) {
-    const signer = yield* Effect.serviceOption(ManagedRelay.ManagedRelayDpopSigner);
-    if (Option.isNone(signer)) {
-      return null;
-    }
-    return yield* signer.value.createProof(input).pipe(Effect.orElseSucceed(() => null));
-  }),
-});
+// The native connection runtime imports routing and settings. Resolve its
+// binding only after bootstrap, when a relay actually needs a proof.
+const makeProofCommand = () =>
+  createRuntimeCommand(connectionAtomRuntime, {
+    label: "echo:sign-dpop-proof",
+    execute: Effect.fn("echo.master.signDpopProof")(function* (input: {
+      readonly method: "GET" | "POST";
+      readonly url: string;
+      readonly accessToken: string;
+    }) {
+      const signer = yield* Effect.serviceOption(ManagedRelay.ManagedRelayDpopSigner);
+      if (Option.isNone(signer)) {
+        return null;
+      }
+      return yield* signer.value.createProof(input).pipe(Effect.orElseSucceed(() => null));
+    }),
+  });
+let proofCommand: ReturnType<typeof makeProofCommand> | undefined;
 
 export function readDesktopEchoLocalRole(): EchoLocalRole {
   if (typeof window === "undefined") {
@@ -47,7 +52,7 @@ export function readDesktopEchoLocalRole(): EchoLocalRole {
     try {
       return bridge.getEchoLocalRole();
     } catch {
-      // fall back to localEnvironmentEnabled
+      return "off";
     }
   }
   return isLocalEnvironmentDisabled() ? "off" : "master";
@@ -75,16 +80,10 @@ export function resolveFallbackPrimaryBaseUrl(): string {
   try {
     return resolvePrimaryEnvironmentHttpUrl("/").replace(/\/+$/u, "");
   } catch (error) {
-    if (
-      error instanceof Error &&
-      error.name === "PrimaryEnvironmentProtocolUnsupportedError"
-    ) {
+    if (error instanceof Error && error.name === "PrimaryEnvironmentProtocolUnsupportedError") {
       throw new Error("Waiting for local Echo Master backend...", { cause: error });
     }
-    if (
-      window.desktopBridge === undefined &&
-      window.location.origin.startsWith("http")
-    ) {
+    if (window.desktopBridge === undefined && window.location.origin.startsWith("http")) {
       return "";
     }
     throw error;
@@ -125,6 +124,7 @@ async function resolveAuthForPreparedConnection(
   }
 
   // DPoP authorization (signed per HTTP method + URL)
+  const signDpopProofCommand = (proofCommand ??= makeProofCommand());
   const result = await runAtomCommand(
     appAtomRegistry,
     signDpopProofCommand,
@@ -268,6 +268,7 @@ export function createUnavailableEchoTransport(reason: string): EchoTransport {
  * Probes a connected T3 environment to verify whether Echo Master is mounted on `/api/echo/rpc`.
  * Distinguishes Echo Master servers from stock T3 Code / Worker-mode servers (`ECHO_ENABLED=0`).
  */
+const isEchoHello = Schema.is(EchoHello);
 export async function probeEnvironmentEchoMaster(
   environmentId: EnvironmentId,
 ): Promise<EchoMasterProbeInfo> {
@@ -290,6 +291,7 @@ export async function probeEnvironmentEchoMaster(
     const response = await fetch(url, {
       method: "POST",
       credentials: auth.credentials,
+      redirect: "error",
       headers: {
         "content-type": "application/json",
         ...auth.headers,
@@ -301,7 +303,8 @@ export async function probeEnvironmentEchoMaster(
     if (response.status === 404 || response.status === 405) {
       return {
         status: "worker_only",
-        reason: "Echo Master is disabled on this server (Worker mode / stock T3 Code).",
+        reason:
+          "This machine runs T3 Code without a workspace host. Set up an Echo server to host a workspace.",
         checkedAt: Date.now(),
       };
     }
@@ -327,22 +330,35 @@ export async function probeEnvironmentEchoMaster(
       readonly result?: EchoHello;
       readonly error?: { readonly reason?: string };
     };
-    if (envelope.ok && envelope.result?.masterEnvironmentId) {
+    if (envelope.ok && isEchoHello(envelope.result) && envelope.result.masterEnvironmentId) {
+      if (envelope.result.masterEnvironmentId !== environmentId) {
+        return {
+          status: "auth_error",
+          reason: "Workspace identity changed. Check the address and pair again.",
+        };
+      }
+      if (envelope.result.apiVersion !== ECHO_API_VERSION) {
+        return {
+          status: "incompatible",
+          reason: "Update Echo on this device and its host before connecting.",
+        };
+      }
       return {
         status: "master",
+        hello: envelope.result,
         masterEnvironmentId: envelope.result.masterEnvironmentId,
         checkedAt: Date.now(),
       };
     }
     return {
       status: "offline",
-      reason: envelope.error?.reason ?? "Unexpected response from Echo RPC.",
+      reason: "Could not verify this workspace. Check the connection and permissions.",
       checkedAt: Date.now(),
     };
-  } catch (error) {
+  } catch {
     return {
       status: "offline",
-      reason: error instanceof Error ? error.message : String(error),
+      reason: "The workspace host is unreachable. Check its address and try again.",
       checkedAt: Date.now(),
     };
   } finally {

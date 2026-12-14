@@ -46,6 +46,7 @@ import type {
 } from "@echo/server";
 import * as Config from "effect/Config";
 import * as DateTime from "effect/DateTime";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
@@ -855,9 +856,11 @@ export const makeEchoHostLive = Effect.gen(function* () {
       const scopes = narrowDeviceScopes(input.scopes, undefined, undefined);
       if (scopes.length === 0) throw new Error("No grantable device scopes.");
       const issued = await runPromise(
-        auth.issuePairingCredential({
+        auth.createPairingLink({
           label: input.label,
           scopes,
+          ttl: Duration.minutes(10),
+          ...(input.subject ? { subject: input.subject } : {}),
         }),
       );
       const pairingBaseUrl = resolvePublicPairingBaseUrl({
@@ -866,55 +869,31 @@ export const makeEchoHostLive = Effect.gen(function* () {
         loopbackUrl: masterLoopbackUrl,
       });
       return {
-        pairingUrl: `${pairingBaseUrl}/pair?token=${encodeURIComponent(issued.credential)}`,
+        pairingUrl: `${pairingBaseUrl}/pair#token=${encodeURIComponent(issued.credential)}`,
         sessionId: issued.id,
+        expiresAt: DateTime.formatIso(issued.expiresAt),
       };
     },
 
     revokeMasterSession: async (sessionId, options) => {
-      let revokedAny = false;
-      const excludeSessionId = options?.excludeSessionId;
-
-      if (sessionId && sessionId !== excludeSessionId) {
-        const directRevoked = await runPromise(
-          auth.revokeClient(sessionId as AuthSessionId).pipe(
-            Effect.catch(() => auth.revokeSession(sessionId as AuthSessionId)),
-            Effect.orElseSucceed(() => false),
-          ),
-        );
-        if (directRevoked) revokedAny = true;
-
-        const pairingRevoked = await runPromise(
-          auth.revokePairingLink(sessionId).pipe(Effect.orElseSucceed(() => false)),
-        );
-        if (pairingRevoked) revokedAny = true;
+      if (!sessionId || sessionId === options?.excludeSessionId) return false;
+      // Disable the one-time link first. A redeemed link has a different native
+      // session ID. Match its issuer-bound subject, and old links by their label.
+      await runPromise(auth.revokePairingLink(sessionId));
+      const labels = new Set(options?.matchLabels ?? []);
+      for (const session of await runPromise(auth.listSessions())) {
+        if (session.subject === "echo-master-loopback") continue;
+        const matches =
+          session.sessionId === sessionId ||
+          session.subject === options?.subject ||
+          (session.subject === "one-time-token" && labels.has(session.client?.label?.trim() ?? ""));
+        if (!matches) continue;
+        if (session.sessionId === options?.excludeSessionId) return false;
+        // Revoke only this grant, preserving unrelated sessions sharing a proof key.
+        await runPromise(auth.revokeSession(session.sessionId as AuthSessionId));
       }
-
-      const matchLabels = new Set(
-        (options?.matchLabels ?? [])
-          .map((label) => label.trim())
-          .filter((label) => label.length > 0),
-      );
-      if (matchLabels.size > 0) {
-        const activeSessions = await runPromise(
-          auth.listSessions().pipe(Effect.orElseSucceed(() => [])),
-        );
-        for (const sess of activeSessions) {
-          if (sess.sessionId === excludeSessionId) continue;
-          if (sess.subject === "echo-master-loopback") continue;
-          const label = sess.client?.label?.trim();
-          if (!label || !matchLabels.has(label)) continue;
-          const ok = await runPromise(
-            (excludeSessionId
-              ? auth.revokeClientSession(excludeSessionId as AuthSessionId, sess.sessionId)
-              : auth.revokeClient(sess.sessionId)
-            ).pipe(Effect.orElseSucceed(() => false)),
-          );
-          if (ok) revokedAny = true;
-        }
-      }
-
-      return revokedAny;
+      // An expired or previously revoked link with no active sessions is clean.
+      return true;
     },
 
     pollMasterShellDelta: async (_cursor, probe, onlyThreadId) => {

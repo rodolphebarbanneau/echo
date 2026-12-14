@@ -6,6 +6,7 @@ import { runCommandVerifier } from "../proof/runCommandVerifier.ts";
 import { redactCredentials } from "../redaction.ts";
 import * as NodePath from "node:path";
 import { is } from "effect/Schema";
+import { DEFAULT_DEVICE_WORKER_SCOPES } from "./FleetEnrolment.ts";
 import {
   AuthAccessTokenType,
   AuthEnvironmentBootstrapTokenType,
@@ -232,7 +233,10 @@ export class T3GatewayLive implements T3Gateway {
     this.store = store;
   }
 
-  private async resolveEndpoint(environmentId: EnvironmentId): Promise<{
+  private async resolveEndpoint(
+    environmentId: EnvironmentId,
+    revoking = false,
+  ): Promise<{
     readonly endpointUrl: string;
     readonly token: string;
   }> {
@@ -243,7 +247,7 @@ export class T3GatewayLive implements T3Gateway {
       };
     }
     const env = this.store.getEnvironment(environmentId);
-    if (!env || env.status === "removed") {
+    if (!env || env.status === "removed" || (env.status === "revocation_pending" && !revoking)) {
       throw new Error(`Worker environment not registered: ${environmentId}`);
     }
     const token = await this.host.getSecret(env.sessionSecretRef);
@@ -251,6 +255,7 @@ export class T3GatewayLive implements T3Gateway {
     if (
       !current ||
       current.status === "removed" ||
+      (current.status === "revocation_pending" && !revoking) ||
       current.endpointUrl !== env.endpointUrl ||
       current.sessionSecretRef !== env.sessionSecretRef
     ) {
@@ -540,7 +545,34 @@ export class T3GatewayLive implements T3Gateway {
     return null;
   }
 
-  async redeemPairingUrl(pairingUrl: string): Promise<{
+  private async workerDescriptor(endpointUrl: string, expectedEnvironmentId?: EnvironmentId) {
+    const descriptor = await this.fetchJson<{
+      readonly environmentId?: string;
+      readonly label?: string;
+      readonly serverVersion?: string;
+      readonly capabilities?: unknown;
+      readonly orchestrationProtocolVersion?: number;
+    }>(endpointUrl, "/.well-known/t3/environment", null).catch(() => {
+      throw new Error(
+        "The workspace host cannot reach this machine. Check its address and network, then retry.",
+      );
+    });
+    if (
+      typeof descriptor?.environmentId !== "string" ||
+      !/^[a-zA-Z0-9._:-]{1,256}$/u.test(descriptor.environmentId)
+    )
+      throw new Error("The machine did not report a stable environment identity.");
+    if (expectedEnvironmentId && descriptor.environmentId !== expectedEnvironmentId)
+      throw new Error("Machine identity mismatch. Check the pairing address before retrying.");
+    if (descriptor.environmentId === this.host.masterEnvironmentId)
+      throw new Error("The workspace host already runs work locally.");
+    return { ...descriptor, environmentId: descriptor.environmentId as EnvironmentId };
+  }
+
+  async redeemPairingUrl(
+    pairingUrl: string,
+    expectedEnvironmentId?: EnvironmentId,
+  ): Promise<{
     readonly environmentId: EnvironmentId;
     readonly endpointUrl: string;
     readonly name: string;
@@ -549,22 +581,40 @@ export class T3GatewayLive implements T3Gateway {
     readonly t3Version: string | null;
     readonly capabilities: ReadonlyArray<string>;
   }> {
+    if (!URL.canParse(pairingUrl)) throw new Error("Enter a valid pairing link.");
     const parsed = new URL(pairingUrl);
+    if (!["http:", "https:"].includes(parsed.protocol) || parsed.username || parsed.password)
+      throw new Error("Use a T3 Code HTTP or HTTPS pairing link.");
+    const fragment = new URLSearchParams(parsed.hash.slice(1));
     const credential =
+      fragment.get("token") ??
+      fragment.get("code") ??
       parsed.searchParams.get("token") ??
       parsed.searchParams.get("code") ??
-      parsed.hash.replace(/^#(?:token=)?/u, "");
-    if (!credential) {
-      throw new Error("Pairing URL does not contain a pairing token.");
-    }
+      (parsed.hash.includes("=") ? "" : parsed.hash.slice(1));
+    if (!credential?.trim()) throw new Error("Pairing URL does not contain a pairing token.");
     const endpointUrl = parsed.origin;
+    // The host checks its own route, not the address or identity resolved by the device.
+    // Reject mismatches before spending a single-use credential.
+    const descriptor = await this.workerDescriptor(endpointUrl, expectedEnvironmentId);
+    if (this.store.getEnvironment(descriptor.environmentId)?.status === "revocation_pending")
+      throw new Error("Finish revoking the previous connection before pairing again.");
+    if (
+      (descriptor.orchestrationProtocolVersion !== undefined &&
+        String(descriptor.orchestrationProtocolVersion) !== ORCHESTRATION_PROTOCOL_VERSION_TEXT) ||
+      (typeof descriptor.capabilities === "object" &&
+        descriptor.capabilities &&
+        "threads" in descriptor.capabilities &&
+        descriptor.capabilities.threads === false)
+    )
+      throw new Error("This machine does not support the required T3 Code orchestration protocol.");
 
-    // 1. Real RFC 8693 OAuth token exchange (`POST /oauth/token`, application/x-www-form-urlencoded)
     const form = new URLSearchParams({
       grant_type: AuthTokenExchangeGrantType,
       subject_token: credential,
       subject_token_type: AuthEnvironmentBootstrapTokenType,
       requested_token_type: AuthAccessTokenType,
+      scope: DEFAULT_DEVICE_WORKER_SCOPES.join(" "),
       client_label: "Echo Master",
       client_device_type: "bot",
     });
@@ -580,29 +630,28 @@ export class T3GatewayLive implements T3Gateway {
       await exchange.body?.cancel();
       throw new Error(`Pairing exchange failed on ${endpointUrl} (${exchange.status}).`);
     }
-    const tokenResult = (await exchange.json()) as {
+    const tokenResult = (await exchange.json().catch(() => null)) as {
       readonly access_token?: string;
+      readonly token_type?: string;
       readonly scope?: string;
-    };
-    const sessionToken = tokenResult.access_token;
-    if (!sessionToken) {
-      throw new Error("Worker did not return an access_token during OAuth pairing exchange.");
+    } | null;
+    const sessionToken = tokenResult?.access_token;
+    if (
+      typeof sessionToken !== "string" ||
+      !sessionToken.trim() ||
+      (tokenResult?.token_type && tokenResult.token_type !== "Bearer")
+    )
+      throw new Error("This machine did not return a usable execution credential.");
+    const scopes = DEFAULT_DEVICE_WORKER_SCOPES;
+    const granted = typeof tokenResult?.scope === "string" ? tokenResult.scope.split(/\s+/u) : [];
+    if (granted.length !== scopes.length || !scopes.every((scope) => granted.includes(scope))) {
+      await this.revokeRetiredCredential(endpointUrl, sessionToken, descriptor.environmentId).catch(
+        () => false,
+      );
+      throw new Error(
+        "Pairing must grant exactly orchestration read and run access. Create a fresh scoped link.",
+      );
     }
-    const scopes = (tokenResult.scope ?? "")
-      .split(/\s+/u)
-      .map((s) => s.trim())
-      .filter((s): s is AuthEnvironmentScope => s.length > 0);
-
-    // 2. Real environment descriptor (`GET /.well-known/t3/environment`)
-    const descriptor = await this.fetchJson<{
-      readonly environmentId?: string;
-      readonly label?: string;
-      readonly serverVersion?: string;
-      readonly capabilities?: unknown;
-    }>(endpointUrl, "/.well-known/t3/environment", null);
-
-    if (typeof descriptor.environmentId !== "string" || !descriptor.environmentId.trim())
-      throw new Error("The worker did not report a stable environment identity.");
     return {
       environmentId: descriptor.environmentId as EnvironmentId,
       endpointUrl,
@@ -618,7 +667,11 @@ export class T3GatewayLive implements T3Gateway {
     readonly environmentId: EnvironmentId;
     readonly scopes: ReadonlyArray<AuthEnvironmentScope>;
     readonly label: string;
-  }): Promise<{ readonly pairingUrl: string; readonly sessionId: string }> {
+  }): Promise<{
+    readonly pairingUrl: string;
+    readonly sessionId: string;
+    readonly expiresAt?: string;
+  }> {
     if (
       input.environmentId === this.host.masterEnvironmentId &&
       this.host.issueMasterPairingCredential
@@ -641,8 +694,9 @@ export class T3GatewayLive implements T3Gateway {
       }),
     });
     return {
-      pairingUrl: `${endpointUrl}/pair?token=${encodeURIComponent(res.credential)}`,
+      pairingUrl: `${endpointUrl}/pair#token=${encodeURIComponent(res.credential)}`,
       sessionId: res.id,
+      ...(res.expiresAt ? { expiresAt: res.expiresAt } : {}),
     };
   }
 
@@ -731,88 +785,73 @@ export class T3GatewayLive implements T3Gateway {
     workerSessionId: string,
     options?: { readonly matchLabels?: ReadonlyArray<string> },
   ): Promise<boolean> {
-    const { endpointUrl, token } = await this.resolveEndpoint(environmentId);
-    let revokedAny = false;
-
-    const sessionRes = await this.fetchJson<{ readonly revoked?: boolean }>(
+    const { endpointUrl, token } = await this.resolveEndpoint(environmentId, true);
+    // An unspent pairing link and its redeemed client have distinct native IDs.
+    // Close the link first, then inspect active clients before declaring success.
+    const link = await this.fetchJson<{ revoked: boolean }>(
       endpointUrl,
-      "/api/auth/clients/revoke",
+      "/api/auth/pairing-links/revoke",
       token,
       {
         method: "POST",
-        body: JSON.stringify({ sessionId: workerSessionId }),
+        body: JSON.stringify({ id: workerSessionId }),
       },
     );
-    if (sessionRes.revoked === true) {
-      revokedAny = true;
+    const revokeSession = (sessionId: string) =>
+      this.fetchJson<{ revoked: boolean }>(endpointUrl, "/api/auth/clients/revoke", token, {
+        method: "POST",
+        body: JSON.stringify({ sessionId }),
+      });
+    if (!options?.matchLabels?.length) {
+      const session = await revokeSession(workerSessionId);
+      return session.revoked || link.revoked;
     }
-
-    // Always also attempt revoking the unredeemed pairing link (if still active)
-    try {
-      const linkRes = await this.fetchJson<{ readonly revoked?: boolean }>(
-        endpointUrl,
-        "/api/auth/pairing-links/revoke",
-        token,
-        {
-          method: "POST",
-          body: JSON.stringify({ id: workerSessionId }),
-        },
-      );
-      if (linkRes.revoked === true) {
-        revokedAny = true;
-      }
-    } catch {
-      // ignore if pairing-links/revoke fails when direct session revoke succeeded
+    const labels = new Set(options.matchLabels);
+    const sessions = await this.listWorkerClientSessions(endpointUrl, token);
+    if (!sessions) return false;
+    for (const session of sessions) {
+      if (
+        session.current ||
+        (session.sessionId !== workerSessionId && !labels.has(session.client?.label ?? ""))
+      )
+        continue;
+      if (!(await revokeSession(session.sessionId)).revoked) return false;
     }
+    return true;
+  }
 
-    // Revoke any active redeemed sessions matching the enrolled device's label(s) (never current!)
-    if (options?.matchLabels && options.matchLabels.length > 0) {
-      const labelSet = new Set(options.matchLabels);
-      const sessions = await this.listWorkerClientSessions(endpointUrl, token);
-      if (sessions !== null) {
-        for (const s of sessions) {
-          if (s.current === true) continue;
-          const label = s.client?.label;
-          if (typeof label === "string" && labelSet.has(label)) {
-            const res = await this.fetchJson<{ readonly revoked?: boolean }>(
-              endpointUrl,
-              "/api/auth/clients/revoke",
-              token,
-              {
-                method: "POST",
-                body: JSON.stringify({ sessionId: s.sessionId }),
-              },
-            );
-            if (res.revoked === true) {
-              revokedAny = true;
-            }
-          }
-        }
-      }
-    }
-
-    return revokedAny;
+  async revokeRetiredCredential(
+    endpointUrl: string,
+    token: string,
+    environmentId: EnvironmentId,
+  ): Promise<boolean> {
+    await this.workerDescriptor(endpointUrl, environmentId);
+    // Stock T3 does not permit a session to call clients/revoke on itself.
+    // Echo workers expose only self-revocation. With stock T3, verify manual
+    // revocation in Sharing & access or natural expiration on every retry.
+    const response = await fetch(`${endpointUrl}/api/echo/session/revoke`, {
+      method: "POST",
+      redirect: "error",
+      headers: { authorization: `Bearer ${token}` },
+      signal: AbortSignal.timeout(HTTP_FETCH_TIMEOUT_MS),
+    });
+    if (
+      response.ok &&
+      ((await response.json().catch(() => null)) as { revoked?: boolean } | null)?.revoked === true
+    )
+      return true;
+    await response.body?.cancel().catch(() => {});
+    const session = await this.fetchJson<{ authenticated?: boolean }>(
+      endpointUrl,
+      "/api/auth/session",
+      token,
+    );
+    return session.authenticated === false;
   }
 
   async revokeCurrentWorkerSession(environmentId: EnvironmentId): Promise<boolean> {
-    const { endpointUrl, token } = await this.resolveEndpoint(environmentId);
-    const sessions = await this.listWorkerClientSessions(endpointUrl, token);
-    const current = sessions?.find((s) => s.current === true);
-    if (!current) return false;
-    try {
-      const res = await this.fetchJson<{ readonly revoked?: boolean }>(
-        endpointUrl,
-        "/api/auth/clients/revoke",
-        token,
-        {
-          method: "POST",
-          body: JSON.stringify({ sessionId: current.sessionId }),
-        },
-      );
-      return res.revoked === true;
-    } catch {
-      return false;
-    }
+    const { endpointUrl, token } = await this.resolveEndpoint(environmentId, true);
+    return this.revokeRetiredCredential(endpointUrl, token, environmentId);
   }
 
   async pollShellDelta(

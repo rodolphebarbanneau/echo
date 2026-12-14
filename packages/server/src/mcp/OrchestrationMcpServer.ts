@@ -2504,7 +2504,7 @@ export class OrchestrationMcpServer {
     const allMembers = snap.members.filter((m) => inScopeSpace(m.spaceId));
     // Security hygiene: never expose internal `sessionSecretRef` or auth `scopes` in MCP context
     const safeEnvironments = snap.environments
-      .filter((e) => e.status !== "removed")
+      .filter((e) => e.status !== "removed" && e.status !== "revocation_pending")
       .map((e) => ({
         environmentId: e.environmentId,
         name: e.name,

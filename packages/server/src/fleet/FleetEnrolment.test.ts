@@ -16,6 +16,54 @@ import { FleetEnrolment, narrowDeviceScopes } from "./FleetEnrolment.ts";
 import type { T3Gateway } from "./T3Gateway.ts";
 
 describe("FleetEnrolment device isolation & scope narrowing", () => {
+  it("reserves the machine before exchange and retires a credential if local persistence fails", async () => {
+    const db = new OrchestrationDatabase(":memory:");
+    const store = new OrchestrationStore(db, new ChangeFeed());
+    const id = "build" as EnvironmentId;
+    const redeemed: string[] = [];
+    const retired: string[] = [];
+    const pending = Promise.withResolvers<void>();
+    const host = {
+      masterEnvironmentId: "workspace" as EnvironmentId,
+      setSecret: async () => {
+        throw new Error("Cannot persist");
+      },
+    } as unknown as EchoHost;
+    const gateway = {
+      redeemPairingUrl: async (url: string) => {
+        redeemed.push(url);
+        await pending.promise;
+        return {
+          environmentId: id,
+          endpointUrl: "https://machine.test",
+          name: "Build",
+          sessionToken: "unused-session",
+          scopes: [AuthOrchestrationReadScope, AuthOrchestrationOperateScope],
+          capabilities: ["threads"],
+          t3Version: "0.1.16",
+        };
+      },
+      revokeRetiredCredential: async (_url: string, token: string) => {
+        retired.push(token);
+        return true;
+      },
+    } as unknown as T3Gateway;
+    const fleet = new FleetEnrolment(store, host, gateway);
+    try {
+      const inFlight = fleet.addWorker("user", "first", undefined, id);
+      await expect(fleet.addWorker("user", "second", undefined, id)).rejects.toThrow(
+        /already changing/,
+      );
+      expect(redeemed).toEqual(["first"]);
+      pending.resolve();
+      await expect(inFlight).rejects.toThrow(/Cannot persist/);
+      expect(retired).toEqual(["unused-session"]);
+      expect(store.getEnvironment(id)).toBeNull();
+    } finally {
+      db.close();
+    }
+  });
+
   it("never widens an empty or disjoint scope intersection to read access", () => {
     expect(narrowDeviceScopes(["review:write"], undefined, undefined)).toEqual([]);
     expect(narrowDeviceScopes([], undefined, undefined)).toEqual([]);
@@ -128,7 +176,7 @@ describe("FleetEnrolment device isolation & scope narrowing", () => {
         label: "Incompatible device",
         callerScopes: [AuthTerminalOperateScope],
       }),
-    ).rejects.toThrow(/unavailable on worker/);
+    ).rejects.toThrow(/unavailable on the Master/);
     expect(issuedMasterScopes).toHaveLength(0);
 
     const callerAdminScopes: ReadonlyArray<AuthEnvironmentScope> = [
@@ -142,6 +190,7 @@ describe("FleetEnrolment device isolation & scope narrowing", () => {
     const enrolled = await enrolment.enrolDevice({
       actor: "user:admin_sess_1",
       label: "iPad Pro",
+      environmentIds: ["env_worker_1" as EnvironmentId],
       callerScopes: callerAdminScopes,
       // Even if caller requests access:write or settings:write, narrowDeviceScopes strips them!
       scopes: [
@@ -168,6 +217,7 @@ describe("FleetEnrolment device isolation & scope narrowing", () => {
     // Master & Worker scopes strictly exclude access:write and settings:write
     expect(issuedMasterScopes[0]).not.toContain(AuthAccessWriteScope);
     expect(issuedMasterScopes[0]).not.toContain(AuthSettingsWriteScope);
+    expect(issuedMasterScopes[0]).not.toContain(AuthTerminalOperateScope);
     // Worker scopes also intersected with worker's own scopes (no terminal:operate since worker didn't have it)
     expect(issuedWorkerScopes[0]).toEqual([
       AuthOrchestrationReadScope,
@@ -195,7 +245,7 @@ describe("FleetEnrolment device isolation & scope narrowing", () => {
     db.close();
   });
 
-  it("passes matchLabels & excludeSessionId on revokeDevice, rolls back partial worker enrolment, and cleans up on removeWorker", async () => {
+  it("keeps a working host invitation on partial failure, retries revocation and cleans up removed machines", async () => {
     const db = new OrchestrationDatabase(":memory:");
     const feed = new ChangeFeed();
     const store = new OrchestrationStore(db, feed);
@@ -284,22 +334,34 @@ describe("FleetEnrolment device isolation & scope narrowing", () => {
     await enrolment.addWorker("user:admin", "http://10.0.0.1:3773/pair?token=worker1");
     await enrolment.addWorker("user:admin", "http://10.0.0.2:3773/pair?token=worker2");
 
-    // 1. Partial worker failure rolls back Master AND Worker 1 credentials and writes zero DB rows!
-    await expect(
-      enrolment.enrolDevice({
-        actor: "user:admin",
-        label: "Partial Phone",
-        callerScopes: [
-          AuthOrchestrationReadScope,
-          AuthOrchestrationOperateScope,
-          AuthAccessWriteScope,
-        ],
-      }),
-    ).rejects.toThrow(/Worker 2 offline/);
-    expect(store.listDevices()).toHaveLength(0);
+    const environmentIds = ["env_w1", "env_w2"] as EnvironmentId[];
+    const defaultInvite = await enrolment.enrolDevice({
+      actor: "user:admin",
+      label: "Default phone",
+    });
+    expect(defaultInvite.credentials).toHaveLength(1);
+    expect(workerCallCount).toBe(0);
+    const partial = await enrolment.enrolDevice({
+      actor: "user:admin",
+      label: "Partial Phone",
+      environmentIds,
+    });
+    expect(partial.failedWorkerIds).toEqual(["env_w2"]);
+    expect(partial.credentials.map((item) => item.environmentId)).toEqual(["env_master", "env_w1"]);
+    expect(store.listDevices()).toHaveLength(2);
+    expect(revokedMasterCalls).toHaveLength(0);
+    expect(revokedWorkerCalls).toHaveLength(0);
+    const disconnected = new FleetEnrolment(store, host, {
+      ...gateway,
+      revokeWorkerSession: async () => false,
+    });
+    const first = await disconnected.revokeDevice("user:admin", partial.device.id);
+    expect(first.device.revokedAt).not.toBeNull();
+    expect(first.failedWorkerIds).toEqual(["env_w1"]);
+    expect(store.listDeviceGrants(partial.device.id)[0]?.revokedAt).toBeNull();
+    await enrolment.retryPendingRevocations();
+    expect(store.listDeviceGrants(partial.device.id)[0]?.revokedAt).not.toBeNull();
     expect(revokedMasterCalls).toHaveLength(1);
-    expect(revokedWorkerCalls).toHaveLength(1);
-    expect(revokedWorkerCalls[0]?.envId).toBe("env_w1");
 
     // 2. Successful enrolment + revokeDevice forwards matchLabels (unique device tag + legacy) and excludeSessionId
     revokedMasterCalls.length = 0;
@@ -308,6 +370,7 @@ describe("FleetEnrolment device isolation & scope narrowing", () => {
     const enrolled = await enrolment.enrolDevice({
       actor: "user:admin",
       label: "Travel Laptop",
+      environmentIds,
       callerScopes: [
         AuthOrchestrationReadScope,
         AuthOrchestrationOperateScope,
@@ -335,17 +398,42 @@ describe("FleetEnrolment device isolation & scope narrowing", () => {
     const activeDev = await enrolment.enrolDevice({
       actor: "user:admin",
       label: "Active Tablet",
+      environmentIds,
       callerScopes: [
         AuthOrchestrationReadScope,
         AuthOrchestrationOperateScope,
         AuthAccessWriteScope,
       ],
     });
-    expect(store.listDeviceGrantsForEnvironment("env_w1" as EnvironmentId)).toHaveLength(2);
+    expect(store.listDeviceGrantsForEnvironment("env_w1" as EnvironmentId)).toHaveLength(3);
 
     revokedWorkerCalls.length = 0;
-    const removed = await enrolment.removeWorker("user:admin", "env_w1" as EnvironmentId);
-    expect(removed).toBe(true);
+    expect(await disconnected.removeWorker("user:admin", "env_w1" as EnvironmentId)).toBe(false);
+    expect(store.getEnvironment("env_w1" as EnvironmentId)?.status).toBe("revocation_pending");
+    expect(revokedCurrentWorkerEnvs).toEqual([]);
+    const workerId = "env_w1" as EnvironmentId;
+    const secretRef = store.getEnvironment(workerId)!.sessionSecretRef;
+    const credential = secrets.get(secretRef)!;
+    secrets.delete(secretRef);
+    await enrolment.retryPendingRevocations();
+    expect(store.getEnvironment(workerId)?.status).toBe("revocation_pending");
+    expect(revokedCurrentWorkerEnvs).toEqual([]);
+    secrets.set(secretRef, credential);
+    const interrupted = new FleetEnrolment(
+      store,
+      {
+        ...host,
+        deleteSecret: async (key) => {
+          await host.deleteSecret(key);
+          throw new Error("interrupted after deletion");
+        },
+      },
+      gateway,
+    );
+    await interrupted.retryPendingRevocations();
+    expect(store.getEnvironment(workerId)?.status).toBe("revocation_pending");
+    expect(secrets.has(secretRef)).toBe(false);
+    await enrolment.retryPendingRevocations();
     expect(revokedCurrentWorkerEnvs).toEqual(["env_w1"]);
     // Active grant for activeDev on env_w1 was revoked before removal
     expect(revokedWorkerCalls.some((c) => c.envId === "env_w1")).toBe(true);
@@ -355,6 +443,61 @@ describe("FleetEnrolment device isolation & scope narrowing", () => {
     ).toHaveLength(0);
     expect(store.getEnvironment("env_w1" as EnvironmentId)?.status).toBe("removed");
     expect(activeDev.device.id).toBeTruthy();
+
+    // A queued retry for an old connection must never remove a fresh one.
+    const replacement = await enrolment.addWorker(
+      "user:admin",
+      "http://10.0.0.1:3773/pair?token=worker1",
+    );
+    expect(replacement.sessionSecretRef).not.toBe(secretRef);
+    await expect(enrolment.removeWorker("user:admin", workerId, secretRef)).rejects.toThrow(
+      /authorized again/,
+    );
+    expect(store.getEnvironment(workerId)?.status).toBe("connected");
+    expect(secrets.has(replacement.sessionSecretRef)).toBe(true);
+    expect(revokedCurrentWorkerEnvs).toEqual(["env_w1"]);
+
+    // Rotation requires independent confirmation, even when local storage is
+    // missing or a crash occurs between secret deletion and final cleanup.
+    const old = secrets.get(replacement.sessionSecretRef)!;
+    secrets.delete(replacement.sessionSecretRef);
+    const retired: string[] = [];
+    const rotated = new FleetEnrolment(
+      store,
+      {
+        ...host,
+        deleteSecret: async (key) => {
+          await host.deleteSecret(key);
+          throw new Error("interrupted after deletion");
+        },
+      },
+      {
+        ...gateway,
+        redeemPairingUrl: async (url) => ({
+          ...(await gateway.redeemPairingUrl(url)),
+          sessionToken: "new-session",
+          endpointUrl: "https://new.example.test",
+        }),
+        revokeRetiredCredential: async (endpoint, token) => {
+          expect(endpoint).toBe(replacement.endpointUrl);
+          retired.push(token);
+          return true;
+        },
+      },
+    );
+    const current = await rotated.addWorker("user:admin", "https://new.example.test/pair");
+    const queue = "worker.cleanup." + workerId;
+    expect(store.getMeta(queue)).toEqual([
+      { sessionSecretRef: replacement.sessionSecretRef, endpointUrl: replacement.endpointUrl },
+    ]);
+    expect(retired).toEqual([]);
+    secrets.set(replacement.sessionSecretRef, old);
+    await rotated.retryPendingRevocations();
+    expect(retired).toEqual([old]);
+    expect(secrets.has(replacement.sessionSecretRef)).toBe(false);
+    await enrolment.retryPendingRevocations();
+    expect(store.getMeta(queue)).toEqual([]);
+    expect(secrets.get(current.sessionSecretRef)).toBe("new-session");
 
     db.close();
   });

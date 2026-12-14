@@ -1,13 +1,20 @@
 # Running Echo Master on a VPS or Always-On Server
 
-Echo cleanly separates **where Echo Master runs** from **where you run the Echo Desktop client**.
-You can host Echo Master 24/7 on a VPS (or home server) and use Echo Desktop on your laptop in
-**Worker** mode (local repos still run on your laptop, no duplicate Master) or **Client-only** mode
-(no local server at all).
+A workspace host runs one Echo database and a dedicated T3 Code environment. Keep it online on a VPS or home server so work continues when you close Echo Desktop on your laptop. You can enable local execution on the laptop separately.
 
 ## 1. Start Echo Master on your VPS
 
 ### Option A: Docker
+
+**From a trusted SSH client** you can run the following command from a clean Echo release checkout. The client needs Node.js, Docker CLI and an existing SSH destination with verified host keys and Docker access. Configure your HTTPS reverse proxy to forward HTTP and WebSocket traffic to the selected loopback port on that server.
+
+```bash
+node scripts/provision-workspace.ts --host user@server --name Personal --origin https://echo.example.com --port 3773 --apply
+```
+
+Omit `--apply` for a dry run. The installer builds the image over Docker’s SSH transport, creates an isolated container and volume, and compares the T3 identity on the public URL with the one inside the container. It prints a separate pairing command to run privately. If the proxy is unavailable, keep the printed instance name and repeat the command using `--verify --instance echo-…` in place of `--apply`. The check never replaces the existing installation. Each additional workspace needs a different origin and loopback port.
+
+**On the server** you can also deploy directly.
 
 Run these commands from the Echo repository root. The build downloads the pinned T3 Code
 commit itself and installs dependencies using the overlay lockfile. The example publishes
@@ -82,11 +89,29 @@ replace its loopback or container origin with the public HTTPS origin before con
 Keep the `/pair#token=…` portion intact. Keep pairing output private. Interactive launches
 without `ECHO_SERVICE=1` and older deployments can include a credential in startup logs.
 
-## 2. Connect Echo Desktop on your laptop to the VPS Master
+## 2. Connect a device
 
-1. Open **Echo Desktop** on your laptop and go to **Settings → Environments**.
-2. Click **Connect remote server** (or **Add environment**) and connect to your VPS via pairing link, Tailscale URL, or SSH.
-3. In the **Echo Master** section at the top of **Settings → Environments**, pick your VPS as the active **Master server** (or click **Use as Echo Master** on its row).
-4. Under **This computer**, switch this machine's **Local server role** to:
-   - **Worker** — keeps your local T3 server running (`ECHO_ENABLED=0`) so local repositories and agents still run here without booting a second Echo Master.
-   - **Client only** — stops the local server completely; Echo Desktop acts purely as a thin client to your VPS Master.
+1. On a new device, choose **Connect to a workspace**. On a configured device, open the avatar menu and choose the same action.
+2. Select an existing machine or choose **Connect another machine** and use the native connection dialog. Paste the private link, scan its QR code where available, or enter the host and pairing code.
+3. Check the workspace, address and permissions. Choose **Connect**. Local execution is off by default. When you need it and have permission, enable **Allow this workspace to run work on this computer** and confirm.
+4. To invite a phone or another general-purpose device, issue a workspace invitation under **Sharing & access**. Use the short-lived link once. Keep the bootstrap administrator link private.
+
+The host needs its own route to an execution machine. A laptop’s SSH tunnel may work only from that laptop. If the host cannot reach it, the device connection stays available. Configure a direct VPN or HTTPS address reachable from the host, then retry from **Settings → Environments**.
+
+## 3. Host separate workspaces on one server
+
+Use separate containers or system accounts and separate persistent volumes. For a second Docker container, change the name, loopback port, volume and public URL together.
+
+```bash
+docker run -d --name echo-team --restart unless-stopped \
+  -p 127.0.0.1:3774:3773 \
+  -v echo-team-data:/data/echo \
+  -e ECHO_MASTER_NAME="Team" \
+  -e ECHO_PUBLIC_URL="https://team.your-domain.example" \
+  echo-master
+docker exec echo-team node /opt/echo/dist/bin.mjs pair --base-dir /data/echo/t3
+```
+
+Route the second HTTPS endpoint and WebSocket traffic to the new port. Keep each installation’s Echo home, T3 state, provider credentials, project permissions, services and backup archive separate. For different owners, isolate OS identities, secrets, file mounts and Docker control access. Never share a writable volume between instances. A running host holds an exclusive writer lock.
+
+For service deployments, take a complete encrypted backup of each installation while it is stopped. Include both Echo and T3 data and preserve ownership and access permissions. Restore only to that installation. See [workspace recovery](../docs/workspaces.md) for desktop snapshots.

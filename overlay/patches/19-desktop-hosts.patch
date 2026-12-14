@@ -1,0 +1,149 @@
+diff --git a/packages/contracts/src/ipc.ts b/packages/contracts/src/ipc.ts
+--- a/packages/contracts/src/ipc.ts
++++ b/packages/contracts/src/ipc.ts
+@@ -1170,6 +1170,28 @@
+   setLocalEnvironmentEnabled: (enabled: boolean) => Promise<void>;
+   getEchoLocalRole?: () => "master" | "worker" | "off";
+   setEchoLocalRole?: (role: "master" | "worker" | "off") => Promise<void>;
++  getEchoHosts?: () => {
++    status: "unconfigured" | "ready" | "recovery";
++    workerAutoStart: boolean;
++    hosts: readonly {
++      id: string;
++      name: string;
++      environmentId: string;
++      primary: boolean;
++      running: boolean;
++      autoStart: boolean;
++      archived: boolean;
++      backupAt: string | null;
++    }[];
++  };
++  manageEchoHost?: (action: {
++    kind: "create" | "start" | "stop" | "rename" | "autostart" | "workerAutostart"
++      | "backup" | "restore" | "delete" | "unarchive" | "repair";
++    id?: string;
++    name?: string;
++    enabled?: boolean;
++    confirmed?: boolean;
++  }) => Promise<void>;
+   /** The environment ID recorded in this app's T3 home, such as its own machine's background service. */
+   getHostEnvironmentId?: () => Promise<string | null>;
+   getLocalEnvironmentBearerToken: () => Promise<string>;
+diff --git a/apps/desktop/src/preload.ts b/apps/desktop/src/preload.ts
+--- a/apps/desktop/src/preload.ts
++++ b/apps/desktop/src/preload.ts
+@@ -178,7 +178,11 @@
+     cachedLocalEnvironmentEnabled = undefined;
+     return ipcRenderer.invoke(IpcChannels.SET_LOCAL_ENVIRONMENT_ENABLED_CHANNEL, enabled);
+   },
+-  getEchoLocalRole: () => (ipcRenderer.sendSync("echo:get-local-role") as "master" | "worker" | "off") || "master",
++  getEchoLocalRole: () => (ipcRenderer.sendSync("echo:get-local-role") as "master" | "worker" | "off") || "off",
++  getEchoHosts: () => ipcRenderer.sendSync("echo:get-hosts") ?? {
++    status: "recovery", workerAutoStart: false, hosts: [],
++  },
++  manageEchoHost: (action) => ipcRenderer.invoke("echo:manage-host", action),
+   setEchoLocalRole: (role) => ipcRenderer.invoke("echo:set-local-role", role),
+   getHostEnvironmentId: () => ipcRenderer.invoke(IpcChannels.GET_HOST_ENVIRONMENT_ID_CHANNEL),
+   getClientSettings: () => ipcRenderer.invoke(IpcChannels.GET_CLIENT_SETTINGS_CHANNEL),
+diff --git a/apps/desktop/src/app/DesktopApp.ts b/apps/desktop/src/app/DesktopApp.ts
+--- a/apps/desktop/src/app/DesktopApp.ts
++++ b/apps/desktop/src/app/DesktopApp.ts
+@@ -13,6 +13,7 @@
+ import * as ElectronDialog from "../electron/ElectronDialog.ts";
+ import * as ElectronProtocol from "../electron/ElectronProtocol.ts";
+ import * as ElectronSafeStorage from "../electron/ElectronSafeStorage.ts";
++import { startEchoHosts } from "../echo/EchoHostServices.ts";
+ import { installDesktopIpcHandlers } from "../ipc/DesktopIpcHandlers.ts";
+ import * as DesktopAppActivation from "./DesktopAppActivation.ts";
+ import * as DesktopAppIdentity from "./DesktopAppIdentity.ts";
+@@ -449,6 +450,7 @@
+   const backendStarted = yield* startLocalBackend.pipe(
+     Effect.catchCause((cause) => fatalStartupCause("bootstrap", cause)),
+   );
++  yield* startEchoHosts;
+   yield* previewPasskeys.configure;
+   yield* Fiber.join(frontendStarted);
+   yield* applicationMenu.configure;
+diff --git a/apps/desktop/src/app/DesktopLifecycle.ts b/apps/desktop/src/app/DesktopLifecycle.ts
+--- a/apps/desktop/src/app/DesktopLifecycle.ts
++++ b/apps/desktop/src/app/DesktopLifecycle.ts
+@@ -236,7 +236,9 @@
+       const args = yield* HostProcess.Arguments;
+       yield* electronApp.relaunch({
+         execPath: yield* HostProcess.ExecutablePath,
+-        args: args.slice(1).filter((arg) => !arg.toLowerCase().startsWith(appLinkPrefix)),
++        args: args
++          .slice(1)
++          .filter((arg) => arg !== "--echo-login" && !arg.toLowerCase().startsWith(appLinkPrefix)),
+       });
+       yield* electronApp.exit(0);
+     }).pipe(
+diff --git a/apps/desktop/src/backend/DesktopBackendConfiguration.ts b/apps/desktop/src/backend/DesktopBackendConfiguration.ts
+--- a/apps/desktop/src/backend/DesktopBackendConfiguration.ts
++++ b/apps/desktop/src/backend/DesktopBackendConfiguration.ts
+@@ -33,7 +33,7 @@
+ import * as DesktopAppSettings from "../settings/DesktopAppSettings.ts";
+ import * as DesktopWslEnvironment from "../wsl/DesktopWslEnvironment.ts";
+ import * as DesktopWslServerTree from "../wsl/DesktopWslServerTree.ts";
+-import { readLocalEchoMasterEnabledSync } from "../echo/EchoLocalRole.ts";
++import { primaryLaunchEnvironment, readLocalEchoMasterEnabledSync } from "../echo/EchoHostRegistry.ts";
+ 
+ export class DesktopBackendObservabilitySettingsReadError extends Schema.TaggedError<DesktopBackendObservabilitySettingsReadError>()(
+   "DesktopBackendObservabilitySettingsReadError",
+@@ -582,7 +582,7 @@
+         T3CODE_DESKTOP_SHELL_DISCOVERY_PENDING: "1",
+         T3CODE_CLI_PATH: Option.getOrUndefined(input.cliPath),
+         [DESKTOP_HOST_SCOPE_ENV]: input.hostScope,
+-        ECHO_ENABLED: readLocalEchoMasterEnabledSync(environment.stateDir) ? "1" : "0",
++        ...primaryLaunchEnvironment(environment.stateDir),
+       },
+       extendEnv: true,
+       bootstrap,
+diff --git a/apps/desktop/src/backend/DesktopBackendConfiguration.test.ts b/apps/desktop/src/backend/DesktopBackendConfiguration.test.ts
+--- a/apps/desktop/src/backend/DesktopBackendConfiguration.test.ts
++++ b/apps/desktop/src/backend/DesktopBackendConfiguration.test.ts
+@@ -612,7 +612,7 @@
+         assert.equal(config.env.T3CODE_OTLP_PROTOCOL, "http/protobuf");
+         assert.equal(
+           config.env.WSLENV,
+-          "GOPATH/p:OPENAI_API_KEY/u:EMPTY::AZURE_DEVOPS_EXT_PAT/u:T3CODE_DESKTOP_HOST_SCOPE:ANTHROPIC_API_KEY:T3CODE_OTLP_HEADERS:T3CODE_OTLP_PROTOCOL",
++          "GOPATH/p:OPENAI_API_KEY/u:EMPTY::AZURE_DEVOPS_EXT_PAT/u:T3CODE_DESKTOP_HOST_SCOPE:ECHO_ENABLED:ANTHROPIC_API_KEY:T3CODE_OTLP_HEADERS:T3CODE_OTLP_PROTOCOL",
+         );
+       }).pipe(
+         Effect.provide(
+@@ -648,7 +648,10 @@
+         Layer.provideMerge(layerServerExposure),
+         Layer.provideMerge(DesktopAppSettings.layerTest()),
+         Layer.provideMerge(DesktopWslServerTree.layerTest()),
+-        Layer.provideMerge(DesktopWslEnvironment.layer),
++        // Keep this no-spawn fixture independent of WSL installed on the developer machine.
++        Layer.provideMerge(DesktopWslEnvironment.layer.pipe(
++          Layer.provide(Layer.succeed(HostProcess.Environment, { WINDIR: "/tmp/t3-wsl-isavailable" })),
++        )),
+         Layer.provideMerge(DesktopManagedPolicy.layerTest()),
+         Layer.provideMerge(
+           Layer.succeed(
+diff --git a/apps/desktop/src/backend/DesktopBackendManager.ts b/apps/desktop/src/backend/DesktopBackendManager.ts
+--- a/apps/desktop/src/backend/DesktopBackendManager.ts
++++ b/apps/desktop/src/backend/DesktopBackendManager.ts
+@@ -93,6 +93,7 @@
+   /** False passes env verbatim, preventing the Windows T3CODE_HOME from leaking into WSL. */
+   readonly extendEnv: boolean;
+   readonly bootstrap: DesktopBackendBootstrapValue;
++  readonly currentBootstrapToken?: Effect.Effect<string>;
+   readonly bootstrapDelivery: DesktopBackendBootstrapDelivery;
+   readonly httpBaseUrl: URL;
+   readonly captureOutput: boolean;
+diff --git a/apps/desktop/src/ipc/methods/window.ts b/apps/desktop/src/ipc/methods/window.ts
+--- a/apps/desktop/src/ipc/methods/window.ts
++++ b/apps/desktop/src/ipc/methods/window.ts
+@@ -244,7 +244,7 @@
+         ...(!snapshot.ready
+           ? {}
+           : bootstrap.desktopBootstrapSecret
+-            ? { bootstrapToken: yield* configuration.currentBootstrapToken }
++            ? { bootstrapToken: yield* (config.value.currentBootstrapToken ?? configuration.currentBootstrapToken) }
+             : bootstrap.desktopBootstrapToken
+               ? { bootstrapToken: bootstrap.desktopBootstrapToken }
+               : {}),

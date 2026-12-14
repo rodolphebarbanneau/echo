@@ -34,7 +34,8 @@ export function projectVisibility<T extends SidebarThreadShell>(
     ]),
   );
   const isDestination = (ref: Ref) =>
-    spaceId === null || !!index.get(projectKey(ref.environmentId, ref.projectId))?.has(spaceId);
+    !state.otherWorkspaceHosts?.has(ref.environmentId) &&
+    (spaceId === null || !!index.get(projectKey(ref.environmentId, ref.projectId))?.has(spaceId));
   const visible = (ref: Ref) =>
     isDestination(ref) || history.has(projectKey(ref.environmentId, ref.projectId));
   const includesProject = (p: Pick<SidebarT3Project, "id" | "environmentId">) =>
@@ -47,13 +48,14 @@ export function projectVisibility<T extends SidebarThreadShell>(
     includesProject,
     threadsFor: (_scope: ReadonlySet<string> | null) => scoped,
     includesDraft: (draft: Ref & { readonly threadId: string }) => {
+      if (state.otherWorkspaceHosts?.has(draft.environmentId)) return false;
       if (!spaceId && showAll) return true;
       const owner = owners.get(threadAssignmentKey(draft.environmentId, draft.threadId));
       const candidates = index.get(projectKey(draft.environmentId, draft.projectId));
       return (owner === undefined ? initialDraftOwner(candidates, null, false) : owner) === spaceId;
     },
     folderGroups: (groups: readonly SidebarProjectSnapshot[]) =>
-      spaceId === null
+      spaceId === null && !state.otherWorkspaceHosts?.size
         ? groups
         : groups.flatMap((group) => {
             const members = group.memberProjects.filter(includesProject);

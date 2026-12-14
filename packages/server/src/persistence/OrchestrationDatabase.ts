@@ -24,20 +24,51 @@ export class OrchestrationDatabaseVersionError extends Schema.TaggedError<
 export class OrchestrationDatabase {
   readonly db: DatabaseSync;
   readonly dbPath: string;
+  private readonly writer?: DatabaseSync;
   private revision = 0;
 
-  constructor(dbPath: string) {
+  constructor(dbPath: string, masterEnvironmentId?: string) {
     this.dbPath = dbPath;
     if (dbPath !== ":memory:") {
       Fs.mkdirSync(Path.dirname(dbPath), { recursive: true });
+      // Keep the OS lock on a separate, empty SQLite file. WAL readers and
+      // online backups of the real database remain available. A crashed host
+      // leaves no stale PID or lease to steal on the next launch.
+      this.writer = new DatabaseSync(`${dbPath}.writer`);
+      try {
+        this.writer.exec("PRAGMA busy_timeout = 0; BEGIN EXCLUSIVE;");
+      } catch (cause) {
+        this.writer.close();
+        throw new Error(
+          "Cannot lock this Echo workspace. Close the other host or wait for its backup to finish.",
+          { cause },
+        );
+      }
     }
-    this.db = new DatabaseSync(dbPath);
+    let database: DatabaseSync | undefined;
     try {
+      database = new DatabaseSync(dbPath);
+      this.db = database;
+      if (
+        masterEnvironmentId &&
+        this.db
+          .prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='environment'")
+          .get()
+      ) {
+        const conflict = this.db
+          .prepare("SELECT 1 FROM environment WHERE role='master' AND environment_id <> ? LIMIT 1")
+          .get(masterEnvironmentId);
+        if (conflict)
+          throw new Error(
+            "This Echo workspace belongs to a different host. Restore the matching T3 environment or select the correct workspace.",
+          );
+      }
       this.configure();
       this.migrate();
       this.revision = this.readRevision();
     } catch (error) {
-      this.db.close();
+      database?.close();
+      this.writer?.close();
       throw error;
     }
   }
@@ -182,5 +213,6 @@ export class OrchestrationDatabase {
 
   close(): void {
     if (this.db.isOpen) this.db.close();
+    if (this.writer?.isOpen) this.writer.close();
   }
 }

@@ -46,48 +46,14 @@ describe("resolveEffectiveEchoMasterTarget", () => {
     });
   });
 
-  it("auto-selects a connected remote VPS Master when local desktop is in Worker mode", () => {
-    const resolved = resolveEffectiveEchoMasterTarget({
+  it.each(["off", "worker"] as const)("never picks an arbitrary connected workspace in %s mode", (localRole) => {
+    expect(resolveEffectiveEchoMasterTarget({
       preferredMasterEnvironmentId: null,
-      candidates: [
-        makeCandidate(LOCAL_ID),
-        makeCandidate(WORKER_ID, { label: "Build Box" }),
-        makeCandidate(VPS_ID, { label: "Always-On VPS" }),
-      ],
-      probes: new Map<EnvironmentId, EchoMasterProbeInfo>([
-        [LOCAL_ID, { status: "worker_only" }],
-        [WORKER_ID, { status: "worker_only" }],
-        [VPS_ID, { status: "master" }],
-      ]),
-      localEnvironmentDisabled: false,
-      localRole: "worker",
-    });
-
-    expect(resolved).toEqual({
-      kind: "environment",
-      environmentId: VPS_ID,
-      label: "Always-On VPS",
-      isPrimary: false,
-      isExplicit: false,
-    });
-  });
-
-  it("auto-selects a connected remote VPS Master when local server is turned off (Client only)", () => {
-    const resolved = resolveEffectiveEchoMasterTarget({
-      preferredMasterEnvironmentId: null,
-      candidates: [makeCandidate(VPS_ID, { label: "Prod VPS" })],
-      probes: new Map<EnvironmentId, EchoMasterProbeInfo>([[VPS_ID, { status: "master" }]]),
-      localEnvironmentDisabled: true,
-      localRole: "off",
-    });
-
-    expect(resolved).toEqual({
-      kind: "environment",
-      environmentId: VPS_ID,
-      label: "Prod VPS",
-      isPrimary: false,
-      isExplicit: false,
-    });
+      candidates: [makeCandidate(LOCAL_ID), makeCandidate(WORKER_ID), makeCandidate(VPS_ID)],
+      probes: new Map([[VPS_ID, { status: "master" }]]),
+      localEnvironmentDisabled: localRole === "off",
+      localRole,
+    }).kind).toBe("none");
   });
 
   it("strictly honors an explicit remote VPS Master pin even if temporarily offline", () => {

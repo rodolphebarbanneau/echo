@@ -1,6 +1,6 @@
 # Spaces and native integration
 
-**Implementation review · 13 December 2026**
+**Implementation review · 14 December 2026**
 
 ## Outcome
 
@@ -118,7 +118,7 @@ The demo previously cleared its data directory on each ordinary launch. It now r
 
 The [manifest](../overlay/manifest.json) pins [T3 Code v0.1.16](https://github.com/pingdotgg/t3code/releases/tag/v0.1.16). The upstream stable tag resolves to the same commit as the previously used nightly, `64fe9a63cd58b36bf61ef950796c1a2f7fcfcbff`. The generated server and web packages use the pinned stable version. Echo supplies the desktop and web release channel separately. The sidebar and Send button now follow the Echo build and the existing appearance override, independently of the connected server.
 
-The 16 patches apply in order to the pinned upstream tree and use 1,511 changed lines, including native tests. The additional integrations share T3 Code’s sidebar row editor, connect worker navigation and restrict the tools exposed to coordinator and clarification sessions. The sidebar integration adds native Active grouping, Project filtering, keyboard behavior and the thread breadcrumb menu. Draft reuse and promotion preserve the initiating workspace. The patch set covers the app root, sidebar, thread destinations and metadata, server mounting, desktop role, branding, Orbit presentation, native composer actions, settings and the native task scheduler. The submodule contains no local source edits. Updated the lockfile, toolchain handling, release checks, native app typechecking and Windows packaging for this pin.
+The 20 patches apply in order to the pinned upstream tree. The additional integrations support the native workspace onboarding and machine settings, local desktop services and scoped device sessions, including native tests. The additional integrations share T3 Code’s sidebar row editor, connect worker navigation and restrict the tools exposed to coordinator and clarification sessions. The sidebar integration adds native Active grouping, Project filtering, keyboard behavior and the thread breadcrumb menu. Draft reuse and promotion preserve the initiating workspace. The patch set covers the app root, sidebar, thread destinations and metadata, server mounting, desktop role, branding, Orbit presentation, native composer actions, settings and the native task scheduler. The submodule contains no local source edits. Updated the lockfile, toolchain handling, release checks, native app typechecking and Windows packaging for this pin.
 
 ## Alpha tester follow-up
 
@@ -135,6 +135,12 @@ The 16 patches apply in order to the pinned upstream tree and use 1,511 changed 
 A stock worker can prune old Project removal events. When native proof is unavailable the membership remains until manually unlinked. Supervised assistance launches a tracked approval-required worker using available browser tools on the chosen machine. It does not provide unattended desktop control, intercept messages or enter credentials.
 
 ## Verification
+
+### Workspace setup and machine access
+
+The [workspace guide](workspaces.md) covers the new setup, switching and recovery flows. A fresh Windows profile started without a server. We created two local hosts, checked their independent environment identities and endpoints, and switched between Board and Orbit with different unsent drafts. Reopening the app restored the selected workspace and route. Stopping, backing up, restoring and archiving the second workspace left the first available. This test uses the Electron bundle and a disposable profile. It does not change OS login settings.
+
+Chromium checks cover interrupted setup, two windows with separate selections, rename, invitation confirmation at phone width, damaged settings, explicit offline switching and access revocation. Native tests cover Map and List integration, pairing links and proof-bound session renewal. A separate physical Linux test ran stock T3 Code through an SSH tunnel, verified independent device and workspace grants, and checked that a failed revocation remained pending until an administrator revoked the target session. It did not expose a public listener or use a real provider account.
 
 ### Worker coordination and appearance
 

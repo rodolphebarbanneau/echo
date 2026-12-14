@@ -94,11 +94,21 @@ export const EchoHello = Schema.Struct({
   apiVersion: Schema.Int,
   capabilities: Schema.Array(EchoCapability),
   masterEnvironmentId: EnvironmentId,
+  workspaceName: Schema.optionalKey(Schema.String),
+  workspaceIcon: Schema.optionalKey(Schema.String),
+  permissions: Schema.optionalKey(Schema.Array(Schema.String)),
+  canAddMachine: Schema.optionalKey(Schema.Boolean),
   revision: NonNegativeInt,
 });
 export type EchoHello = typeof EchoHello.Type;
 
+const WorkspaceDisplay = Schema.Struct({
+  name: TrimmedNonEmptyString,
+  icon: Schema.NullOr(TrimmedNonEmptyString),
+});
+
 export const EchoSnapshot = Schema.Struct({
+  workspace: Schema.optionalKey(WorkspaceDisplay),
   revision: NonNegativeInt,
   rootOrchestratorThreadId: Schema.NullOr(ThreadId),
   spaces: Schema.Array(Space),
@@ -147,6 +157,7 @@ export const EchoDeltaEntity = Schema.Union([
   Schema.Struct({ kind: Schema.Literal("effect"), value: EffectRecord }),
   Schema.Struct({ kind: Schema.Literal("wake"), value: WakeRecord }),
   Schema.Struct({ kind: Schema.Literal("environment"), value: FleetEnvironment }),
+  Schema.Struct({ kind: Schema.Literal("workspace"), value: WorkspaceDisplay }),
   Schema.Struct({ kind: Schema.Literal("device"), value: Device }),
   Schema.Struct({ kind: Schema.Literal("device_grant"), value: DeviceGrant }),
   Schema.Struct({
@@ -269,6 +280,7 @@ export const ECHO_RPC_METHODS = {
   widgetsPreviewImport: "echo.widgets.previewImport",
   widgetsCommitImport: "echo.widgets.commitImport",
   widgetsDelete: "echo.widgets.delete",
+  workspaceUpdate: "echo.workspace.update",
   fleetAddWorker: "echo.fleet.addWorker",
   fleetRemoveWorker: "echo.fleet.removeWorker",
   fleetEnrolDevice: "echo.fleet.enrolDevice",
@@ -352,6 +364,7 @@ export const ECHO_RPC_REQUIRED_SCOPES: Record<EchoRpcMethod, AuthEnvironmentScop
   [ECHO_RPC_METHODS.widgetsPreviewImport]: AuthOrchestrationReadScope,
   [ECHO_RPC_METHODS.widgetsCommitImport]: AuthOrchestrationOperateScope,
   [ECHO_RPC_METHODS.widgetsDelete]: AuthOrchestrationOperateScope,
+  [ECHO_RPC_METHODS.workspaceUpdate]: AuthAccessWriteScope,
   [ECHO_RPC_METHODS.fleetAddWorker]: AuthAccessWriteScope,
   [ECHO_RPC_METHODS.fleetRemoveWorker]: AuthAccessWriteScope,
   [ECHO_RPC_METHODS.fleetEnrolDevice]: AuthAccessWriteScope,
@@ -1008,10 +1021,20 @@ export const EchoRpcs = RpcGroup.make(
     success: WidgetRecord,
     error: EchoRpcError,
   }),
+  Rpc.make(ECHO_RPC_METHODS.workspaceUpdate, {
+    payload: Schema.Struct({
+      mutationId: ClientMutationId,
+      name: TrimmedNonEmptyString,
+      icon: Schema.NullOr(TrimmedNonEmptyString),
+    }),
+    success: WorkspaceDisplay,
+    error: EchoRpcError,
+  }),
   Rpc.make(ECHO_RPC_METHODS.fleetAddWorker, {
     payload: Schema.Struct({
       mutationId: ClientMutationId,
       pairingUrl: TrimmedNonEmptyString,
+      expectedEnvironmentId: Schema.optionalKey(EnvironmentId),
       name: Schema.optionalKey(TrimmedNonEmptyString),
     }),
     success: FleetEnvironment,
@@ -1021,18 +1044,22 @@ export const EchoRpcs = RpcGroup.make(
     payload: Schema.Struct({
       mutationId: ClientMutationId,
       environmentId: EnvironmentId,
+      expectedSessionSecretRef: Schema.optionalKey(TrimmedNonEmptyString),
     }),
-    success: Schema.Struct({ removed: Schema.Boolean }),
+    success: Schema.Struct({ removed: Schema.Boolean, pending: Schema.Boolean }),
     error: EchoRpcError,
   }),
   Rpc.make(ECHO_RPC_METHODS.fleetEnrolDevice, {
     payload: Schema.Struct({
       mutationId: ClientMutationId,
       label: TrimmedNonEmptyString,
+      environmentIds: Schema.optionalKey(Schema.Array(EnvironmentId)),
+      allowExecution: Schema.optionalKey(Schema.Boolean),
     }),
     success: Schema.Struct({
       device: Device,
       credentials: Schema.Array(EnrolmentCredential),
+      failedWorkerIds: Schema.Array(EnvironmentId),
     }),
     error: EchoRpcError,
   }),
@@ -1041,7 +1068,10 @@ export const EchoRpcs = RpcGroup.make(
       mutationId: ClientMutationId,
       deviceId: DeviceId,
     }),
-    success: Schema.Struct({ revoked: Schema.Boolean }),
+    success: Schema.Struct({
+      revoked: Schema.Boolean,
+      failedWorkerIds: Schema.Array(EnvironmentId),
+    }),
     error: EchoRpcError,
   }),
 );

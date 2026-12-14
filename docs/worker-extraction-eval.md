@@ -39,7 +39,13 @@ Classification only proposes labels for uncertain or informational text. It has 
 
 ## Synthetic provider check
 
-`node scripts/eval-worker-classifier.ts` performs a dry run. The current 16 examples use 2,078 input bytes and send zero requests. The opt-in mode adds `--authorize-one-request` and reads a dedicated profile from a secure, noninteractive stdin pipe. Supply only `purpose` set to `synthetic-evaluation`, `provider`, `model` and `apiKey`. CI, Vitest, Node permission sandboxes and interactive terminals are refused. This mode can incur a charge. It performs one structured request with no retry and scores one label per example. Its scores are separate from item-level extraction. Only the offline checks have been run here.
+`node scripts/eval-worker-classifier.ts` performs a dry run. The current 16 examples use 2,078 input bytes and send zero requests. The opt-in mode adds `--authorize-one-request` and reads a dedicated profile from a secure, noninteractive stdin pipe. Supply only `purpose` set to `synthetic-evaluation`, `provider`, `model` and `apiKey`. CI, Vitest, Node permission sandboxes and interactive terminals are refused. This mode can incur a charge. It performs one structured request with no retry and scores one label per example. Its scores are separate from item-level extraction.
+
+To compare a blind response locally, pipe a JSON array containing one label per example, in corpus order, into `node scripts/eval-worker-classifier.ts --score-labels`. This path issues no requests and accepts only known labels. Both modes fail on any strict mismatch. The obligation count treats `verification` and `information` as equivalent for deciding whether work remains. An `uncertain` response requires review.
+
+In a blind check, a fresh agent saw the instructions and the 16 synthetic replies without reference labels. It agreed on 13 strict labels and all 16 obligation classifications. The original scorer assumed every reply without an obligation was `information`. An independent review of the production instructions and excerpts identified three explicit proof claims about an accessibility audit, a passing test suite and a tracking test. The benchmark now labels those reports `verification` and the settled date-format decision `information`. The same saved predictions scored 16/16 after that correction. This is a rescore of the same examples. The production prompt and extraction targets are unchanged. A live provider API request still requires a dedicated, authorized profile.
+
+For Alpha 9, independent live Codex and Claude CLI runs each agreed on all 16 labels using only the production instructions, answer schema and synthetic excerpts. Both used the signed-in CLI accounts with fresh sessions. These checks cover model responses. The separate API-key transport uses fixtures and still requires a dedicated profile for live HTTP evaluation.
 
 ## Historical v1 baseline
 

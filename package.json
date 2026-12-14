@@ -1,6 +1,6 @@
 {
   "name": "echo",
-  "version": "0.1.0-alpha.8",
+  "version": "0.1.0-alpha.9",
   "private": true,
   "type": "module",
   "description": "The open-source orchestration layer for coding agents, built on T3 Code.",
@@ -20,6 +20,8 @@
     "typecheck": "node scripts/run-in-build.ts tc",
     "test": "node scripts/run-in-build.ts test",
     "test:native": "node scripts/run-in-build.ts test:native",
+    "test:desktop-workspaces": "node scripts/test-desktop-workspaces.ts",
+    "test:workspaces": "node scripts/test-workspaces.ts",
     "test:demo": "node scripts/test-demo.ts",
     "pretest:e2e": "node --test scripts/service.test.mjs",
     "test:e2e": "node scripts/test-e2e.ts",

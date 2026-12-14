@@ -1,3 +1,4 @@
+import { useEchoMasterStore } from "../stores/echoMasterStore";
 import { selectBoardWidgets, selectBoardsForScope } from "@echo/client-runtime/state/boards";
 import { selectAllWidgets, selectWidgetDisplaySnapshot } from "@echo/client-runtime/state/widgets";
 import {
@@ -548,12 +549,16 @@ function BoardViewInner({
     );
   };
 
+  const workspaceEntry = useEchoMasterStore(store => store.profile.entries.find(item =>
+    item.id === state.hello?.masterEnvironmentId));
+  const dismissed = workspaceEntry?.dismissed;
   const onboarding =
     state.hydrated &&
     !editing &&
     spaceId === null &&
     activeBoard !== null &&
     isDefaultBoard(activeBoard) &&
+    !dismissed?.includes("all") &&
     state.spaces.size === 0 &&
     state.actions.size === 0 &&
     selectScopedWorkThreads(state, t3Threads, null).length === 0
@@ -787,6 +792,9 @@ function BoardViewInner({
                 <BoardTabRenameInput key={activeBoard.title} board={activeBoard} />
               </div>
             )}
+            {!onboarding && state.hydrated && !editing && spaceId === null && activeBoard && isDefaultBoard(activeBoard) &&
+              workspaceEntry?.showGettingStarted && !dismissed?.includes("all") &&
+              <div className="mb-5"><RootGettingStartedCard state={state} /></div>}
             {activeBoard ? (
               onboarding ? (
                 <div className={BOARD_GRID_CLASS}>

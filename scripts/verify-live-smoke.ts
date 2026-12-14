@@ -1,5 +1,6 @@
 import { launchFixture, fixtureBearer } from "./fixture-provider.ts";
 import { verifyFixtureTurns } from "./fixture-turns.ts";
+import { verifyWorkspaceAccess } from "./fixture-workspace.ts";
 import * as Fs from "node:fs";
 import { getFreePort } from "./server-process.ts";
 import { ECHO_API_VERSION } from "../packages/contracts/src/apiVersion.ts";
@@ -306,24 +307,7 @@ async function main(): Promise<void> {
     );
 
     // 8. Verify device enrollment & revocation never revokes admin's own session
-    const enrolled = await rpcCall<{
-      device: { id: string };
-      credentials: Array<{ pairingUrl: string }>;
-    }>("echo.fleet.enrolDevice", { mutationId: "smoke_enrol_1", label: "Smoke Phone" });
-    assert(
-      enrolled.credentials.length >= 1,
-      "Enrol device must issue at least Master pairing credential",
-    );
-    await rpcCall("echo.fleet.revokeDevice", {
-      mutationId: "smoke_revoke_1",
-      deviceId: enrolled.device.id,
-    });
-    const helloAfterRevoke = await rpcCall<{ apiVersion: number }>("echo.hello", {});
-    assert(
-      helloAfterRevoke.apiVersion === ECHO_API_VERSION,
-      "Revoking enrolled device broke admin session!",
-    );
-    console.log("[smoke] PASS: Device enrollment + revocation preserves admin session.");
+    await verifyWorkspaceAccess(baseUrl, cookieHeader);
 
     await verifyFixtureTurns(fixture, baseUrl, cookieHeader);
     console.log("\n[smoke] ALL OFFLINE MASTER SERVER SMOKE CHECKS PASSED!");

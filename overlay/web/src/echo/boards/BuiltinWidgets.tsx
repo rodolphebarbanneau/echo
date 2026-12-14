@@ -50,11 +50,12 @@ import {
   ServerIcon,
   ShieldAlertIcon,
   SlidersHorizontalIcon,
-  SquarePenIcon,
+  XIcon,
   SunIcon,
   TargetIcon,
 } from "lucide-react";
 import { createContext, type ReactNode, useContext, useEffect, useState } from "react";
+import { rememberWorkspace, useEchoMasterStore } from "../stores/echoMasterStore";
 import { useEcho } from "../EchoProvider";
 import { CreateGoalDialog } from "../components/CreateGoalDialog";
 import { CreateSpaceDialog } from "../components/CreateSpaceDialog";
@@ -71,7 +72,6 @@ import { isEditableOrModalActive, isInteractiveEnterTarget, shouldIgnoreEchoKey 
 import {
   buildScratchRootsByEnvironment,
   isT3ProjectScratch,
-  startNewThread,
 } from "../sidebar/newThread";
 import { useBoardEditStore } from "../stores/boardEditStore";
 import {
@@ -92,6 +92,8 @@ import {
   openCommandPalette,
   toastManager,
   useT3Projects,
+  useEnvironmentProviders,
+  welcomeAgentState,
   useT3ServerConfigs,
   useT3ThreadShells,
 } from "../t3";
@@ -523,6 +525,13 @@ export function RootGettingStartedCard({
   const t3Projects = useT3Projects();
   const serverConfigs = useT3ServerConfigs();
   const [createSpaceOpen, setCreateSpaceOpen] = useState(false);
+  const [newGoal, setNewGoal] = useState(false);
+  const hostId = state.hello?.masterEnvironmentId;
+  const entry = useEchoMasterStore(store => store.profile.entries.find(item => item.id === hostId));
+  const providers = useEnvironmentProviders();
+  const firstSpace = selectActiveSpaces(state)[0];
+  const hasMachine = selectFleetEnvironments(state).some(machine => machine.role === "worker");
+  const ready = hostId && providers.get(hostId)?.some(provider => welcomeAgentState(provider, serverConfigs.get(hostId)?.settings) === "ready");
   const [importingKey, setImportingKey] = useState<string | null>(null);
 
   const scratchRootsByEnv = buildScratchRootsByEnvironment(serverConfigs);
@@ -531,11 +540,20 @@ export function RootGettingStartedCard({
   );
   const unlinkedRepos = t3Projects.filter(
     (repo) =>
+      state.environments.has(repo.environmentId) &&
       !linkedKeys.has(`${repo.environmentId}:${repo.id}`) &&
       !isMasterOrchestratorWorkspace(state, repo) &&
       !isT3ProjectScratch(repo, scratchRootsByEnv),
   );
 
+  const steps = [
+    { id: "space", label: "Create a space", icon: PlusIcon, done: !!firstSpace, action: () => setCreateSpaceOpen(true) },
+    { id: "project", label: "Add a project", icon: FolderPlusIcon, done: state.members.length > 0 || unlinkedRepos.length > 0, action: () => openCommandPalette({ open: "add-project" }) },
+    { id: "machine", label: "Connect another machine", icon: ServerIcon, done: hasMachine, action: () => void navigate({ to: "/settings/connections" }) },
+    { id: "agent", label: "Configure an agent", icon: SlidersHorizontalIcon, done: ready, action: () => void navigate({ to: "/settings/providers", search: hostId ? { environmentId: hostId } : {} }) },
+    { id: "goal", label: "Create a goal", icon: TargetIcon, done: state.goals.size > 0, action: () => firstSpace ? setNewGoal(true) : setCreateSpaceOpen(true) },
+  ].filter(step => !step.done && !entry?.dismissed.includes(step.id));
+  if (!steps.length) return null;
   const handleQuickImportRepo = async (repo: (typeof t3Projects)[number], colorIndex: number) => {
     const key = `${repo.environmentId}:${repo.id}`;
     if (importingKey) return;
@@ -572,43 +590,23 @@ export function RootGettingStartedCard({
     <>
       <div className="space-y-4">
         <div className="rounded-2xl border border-border bg-card p-5">
-          <div className="flex flex-wrap items-start justify-between gap-3">
-            <div className="space-y-1">
-              <h2 className="text-sm font-medium text-foreground">Get started</h2>
-              <p className="max-w-[56ch] text-xs leading-relaxed text-muted-foreground">
-                Group repositories, goals, and rules into a space so Echo can track progress and
-                bring you only the Actions that need your call.
-              </p>
-            </div>
-            <div className="flex flex-wrap items-center gap-2">
-              <Button size="sm" onClick={startNewThread}>
-                <SquarePenIcon className="size-3.5" />
-                <span>New thread</span>
-              </Button>
-              <Button
-                size="sm"
-                variant="outline"
-                onClick={() => openCommandPalette({ open: "add-project" })}
-              >
-                <FolderPlusIcon className="size-3.5" />
-                <span>Add repository</span>
-              </Button>
-              <Button size="sm" variant="outline" onClick={() => setCreateSpaceOpen(true)}>
-                <PlusIcon className="size-3.5" />
-                <span>New space</span>
-              </Button>
-              <Button
-                size="sm"
-                variant="outline"
-                onClick={() => void navigate({ to: "/settings/connections" })}
-              >
-                <ServerIcon className="size-3.5" />
-                <span>Master &amp; servers</span>
-              </Button>
-            </div>
+          <div className="mb-2 flex items-center justify-between">
+            <h2 className="text-sm font-medium">Get started</h2>
+            <Button size="xs" variant="ghost-muted" onClick={() => hostId && rememberWorkspace(hostId, { dismissed: [...(entry?.dismissed ?? []), "all"] })}>Dismiss</Button>
           </div>
-
-          {unlinkedRepos.length > 0 ? (
+          <div className="divide-y divide-border/50">
+            {steps.map(({ id, label, icon: Icon, action }) => <div key={id} className="flex items-center gap-2 py-1">
+              <Button size="sm" variant="ghost" className="min-w-0 flex-1 justify-start" onClick={action}>
+                <Icon className="size-4 text-muted-foreground" /> {label}
+              </Button>
+              <Button size="icon-sm" variant="ghost-muted" aria-label={"Dismiss " + label}
+                onClick={() => hostId && rememberWorkspace(hostId, { dismissed: [...(entry?.dismissed ?? []), id, ...(steps.length === 1 ? ["all"] : [])] })}>
+                <XIcon className="size-3.5" />
+              </Button>
+            </div>)}
+          </div>
+          {firstSpace && <CreateGoalDialog open={newGoal} onOpenChange={setNewGoal} spaceId={firstSpace.id} />}
+          {unlinkedRepos.length > 0 && steps.some(step => step.id === "project") ? (
             <div className="mt-4 border-t border-border pt-4">
               <div className="mb-2 flex items-center justify-between gap-2">
                 <span className="text-xs font-medium text-muted-foreground">

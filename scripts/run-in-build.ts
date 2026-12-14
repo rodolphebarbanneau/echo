@@ -14,6 +14,12 @@ function runOfflineTests(args: string[], cwd: string, node = false) {
   try {
     const env = offlineEnvironment(home);
     const modules = Path.join(BUILD_DIR, "node_modules");
+    // CI builds before running tests. Only pass the local build into the
+    // desktop suite, never an executable inherited from the user's environment.
+    const server = Path.join(BUILD_DIR, "apps/server/dist/bin.mjs");
+    if (cwd === Path.join(BUILD_DIR, "apps/desktop") && Fs.existsSync(server)) {
+      env.ECHO_DESKTOP_SMOKE_SERVER = server;
+    }
     env.PATH = Path.join(modules, ".bin") + Path.delimiter + env.PATH;
     env.CI = "1";
     env.PLAYWRIGHT_BROWSERS_PATH =
@@ -64,7 +70,13 @@ function main(): void {
         "--project",
         "browser",
         "--browser.connectTimeout=180000",
+        // Full-shell suites each boot a renderer and native state. Bound
+        // concurrency independently of the host's logical CPU count.
+        "--maxWorkers=2",
         "src/components/settings/ScheduledTasksSettings.browser.test.tsx",
+        "src/components/settings/AddEnvironmentDialog.browser.test.tsx",
+        "src/components/settings/EnvironmentsMap.browser.test.tsx",
+        "src/echo/fleet/AddMachineDialog.browser.test.tsx",
         "src/echo/actions/ActionDecisionPanel.browser.test.tsx",
         "src/components/Sidebar.browser.test.tsx",
         "src/components/Sidebar.search.browser.test.tsx",
@@ -77,6 +89,13 @@ function main(): void {
     );
     return;
   }
+  if (cmd === "test:hosts") {
+    if (!Fs.existsSync(Path.join(BUILD_DIR, "apps/server/dist/bin.mjs"))) {
+      throw new Error("Build the server before running the live host checks.");
+    }
+    runOfflineTests(["test", "run", "src/echo"], Path.join(BUILD_DIR, "apps/desktop"));
+    return;
+  }
   if (cmd === "test") {
     runOfflineTests(
       [
@@ -84,12 +103,17 @@ function main(): void {
         "scripts/fixture-provider.test.mjs",
         "scripts/worker-recovery.test.mjs",
         "scripts/repository.test.mjs",
+        "scripts/provision-workspace.test.mjs",
         "scripts/migrate-spaces.test.mjs",
       ],
       REPO_ROOT,
       true,
     );
     runOfflineTests(["run", "--filter", "@echo/*", "test"], BUILD_DIR);
+    runOfflineTests(
+      ["test", "run", "src/auth.test.ts"],
+      Path.join(BUILD_DIR, "packages", "contracts"),
+    );
     // Integration patches change native destinations, drag behavior and the row editor.
     runOfflineTests(
       ["test", "run", "src/threadRowLayout.test.ts"],
@@ -110,7 +134,13 @@ function main(): void {
       Path.join(BUILD_DIR, "apps", "web"),
     );
     runOfflineTests(
-      ["test", "run", "src/echo", "src/mcp/OrchestratorMcpService.schedules.test.ts"],
+      [
+        "test",
+        "run",
+        "src/echo",
+        "src/auth/EnvironmentAuth.test.ts",
+        "src/mcp/OrchestratorMcpService.schedules.test.ts",
+      ],
       Path.join(BUILD_DIR, "apps", "server"),
     );
     runOfflineTests(

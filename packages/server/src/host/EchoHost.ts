@@ -29,6 +29,8 @@ export interface EchoAuthenticatedUser {
   readonly scopes: ReadonlyArray<AuthEnvironmentScope>;
   /** Reachable HTTP(S) origin observed on the incoming RPC request (e.g. a VPS or Tailscale URL). */
   readonly requestOrigin?: string;
+  /** Socket provenance established at the native HTTP boundary, never by the client. */
+  readonly directLoopback?: boolean;
 }
 
 /** Trusted native adapter input. Neither thread identity nor the active run comes from MCP arguments. */
@@ -105,11 +107,17 @@ export interface EchoHost {
   readonly issueMasterPairingCredential?: (input: {
     readonly label: string;
     readonly scopes: ReadonlyArray<AuthEnvironmentScope>;
+    readonly subject?: string;
     readonly publicBaseUrl?: string;
-  }) => Promise<{ readonly pairingUrl: string; readonly sessionId: string }>;
+  }) => Promise<{
+    readonly pairingUrl: string;
+    readonly sessionId: string;
+    readonly expiresAt?: string;
+  }>;
   readonly revokeMasterSession: (
     sessionId: string,
     options?: {
+      readonly subject?: string;
       readonly matchLabels?: ReadonlyArray<string>;
       readonly excludeSessionId?: string;
     },

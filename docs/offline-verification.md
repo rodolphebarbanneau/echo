@@ -37,8 +37,26 @@ Run `node --test scripts/fixture-provider.test.mjs` after installing the overlay
 
 `node scripts/eval-worker-classifier.ts` without arguments checks the synthetic dataset and prints the request bounds without making a network request. Its explicitly authorized live mode is separate from all installation, CI, test and demo commands.
 
+## Optional physical machine check
+
+This separate integration test needs network access to a trusted Linux SSH host with Python 3 and a standalone stock T3 Code binary. Install the pinned build dependencies locally, run `npm run overlay:sync`, and use an SSH account with an existing verified host key and batch authentication.
+
+```sh
+node scripts/verify-remote-machine.ts user@host /absolute/path/to/t3
+```
+
+The test starts a disposable T3 server under a private directory in `/tmp` and forwards its loopback port over SSH. It exchanges a single-use invitation, checks the machine identity, reads the shell, tests denial of administrative access, and disconnects the machine. Stock T3 Code 0.1.16 requires an administrator to revoke the session. The test uses the disposable server's administrator to do that, then checks that Echo retries the pending operation and clears the credential. The SSH session owns the temporary server and its cleanup. This check uses no existing T3 profile, project or provider account.
+
 ## Limits
 
 Linux CI runs the verification commands via `bash scripts/ci-offline.sh <command>`. This creates a network namespace with only loopback, drops privileges and clears the inherited environment before tests. Descendants inherit the namespace. Tool installation and builds are separate stages. Local application guards and browser policies do not provide equivalent operating-system confinement for arbitrary native code. Run checks in an isolated account or runner with no real provider credentials.
 
 The fixture uses the native server source and built SPA. Temporary settings use rename without an fsync guarantee under Node permissions. These checks do not certify packaged desktop startup, production server bundles, credential storage durability or genuine provider behavior. The desktop packaging smoke and manual UI scripts are outside this harness. Keep real-provider evaluations separate and run them only with explicit authorization, a dedicated account and a fixed budget.
+
+## Workspace acceptance
+
+After building the server with its bundled web client, run `npm run test:workspaces` for Chromium coverage of the setup choices, separate browser windows, persisted selection, offline recovery, native Map and List, phone invitations and revocation. The test uses an isolated fixture and writes screenshots under `.build/workspace-check` by default.
+
+Run `node scripts/run-in-build.ts test:hosts` to launch two temporary workspace hosts and verify that each accepts only its own desktop credential. The default test suite also runs this check when the built server is available.
+
+After also packing the desktop app with `vp pack` from `.build/t3code/apps/desktop`, run `npm run test:desktop-workspaces` on a desktop with Electron installed. It exercises a fresh, disposable profile, two independent local hosts, draft isolation while switching, navigation after restart, identity checks and snapshot recovery. It never uses the signed application’s profile or changes the real OS login setting.

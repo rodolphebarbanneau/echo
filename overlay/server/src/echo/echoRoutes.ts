@@ -1,9 +1,6 @@
 import * as NodeNet from "node:net";
-import {
-  type EchoRpcMethod,
-  EchoRpcError,
-} from "@echo/contracts";
-import { AuthOrchestrationReadScope } from "@t3tools/contracts";
+import { type EchoRpcMethod, EchoRpcError } from "@echo/contracts";
+import { AuthOrchestrationReadScope, type AuthSessionId } from "@t3tools/contracts";
 import {
   OrchestrationEngine,
   type EchoAuthenticatedUser,
@@ -21,6 +18,7 @@ import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http";
 import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
+import * as SessionStore from "../auth/SessionStore.ts";
 import * as ProjectionStoreV2 from "../orchestration-v2/ProjectionStore.ts";
 import { requestUrl } from "../requestUrl.ts";
 import { makeEchoHostLive, normalizeHttpBaseUrl } from "./EchoHostLive.ts";
@@ -168,12 +166,47 @@ const authenticateEchoRequest = Effect.fn("authenticateEchoRequest")(function* (
     sessionId: session.sessionId,
     subject: session.subject,
     scopes: session.scopes,
+    directLoopback:
+      isLoopbackRequest(request) &&
+      !request.headers["x-forwarded-host"] &&
+      !request.headers["x-forwarded-proto"],
     ...(requestOrigin ? { requestOrigin } : {}),
   };
-  return user;
+  return { ...user, proofKeyThumbprint: session.proofKeyThumbprint };
 });
 
-export function makeEchoRouterLayer(engine: OrchestrationEngine) {
+// A worker can discard its own execution credential without granting the
+// workspace administrator rights on the machine. Never accept a target ID,
+// cookie-only authentication, or browser-originated requests here.
+const revokeSessionRoute = HttpRouter.add(
+  "POST",
+  "/api/echo/session/revoke",
+  Effect.gen(function* () {
+    const request = yield* HttpServerRequest.HttpServerRequest;
+    if (
+      request.headers.origin !== undefined ||
+      !parseBearerAuthorization(request.headers.authorization)
+    )
+      return HttpServerResponse.empty({ status: 403 });
+    const auth = yield* EnvironmentAuth.EnvironmentAuth;
+    const result = yield* auth.authenticateHttpRequest(request).pipe(Effect.result);
+    if (result._tag === "Failure" || result.success.method !== "bearer-access-token")
+      return HttpServerResponse.empty({ status: 401 });
+    const revoked = yield* auth.revokeSession(result.success.sessionId).pipe(Effect.result);
+    return HttpServerResponse.jsonUnsafe(
+      { revoked: revoked._tag === "Success" && revoked.success },
+      {
+        status: revoked._tag === "Failure" ? 503 : 200,
+        headers: { "cache-control": "no-store" },
+      },
+    );
+  }),
+);
+
+export function makeEchoRouterLayer(
+  engine: OrchestrationEngine,
+  sessions?: SessionStore.SessionStore["Service"],
+) {
   const rpcRoute = HttpRouter.add(
     "POST",
     "/api/echo/rpc",
@@ -245,7 +278,10 @@ export function makeEchoRouterLayer(engine: OrchestrationEngine) {
         );
       }
 
-      return HttpServerResponse.jsonUnsafe({ ok: true, result: outcome.success }, { status: 200 });
+      return HttpServerResponse.jsonUnsafe(
+        { ok: true, result: outcome.success },
+        { status: 200, headers: { "cache-control": "no-store" } },
+      );
     }),
   );
 
@@ -258,8 +294,13 @@ export function makeEchoRouterLayer(engine: OrchestrationEngine) {
       if (authResult._tag === "Failure") {
         return HttpServerResponse.text("Unauthorized", { status: 401 });
       }
-      if (!authResult.success.scopes.includes(AuthOrchestrationReadScope)) {
-        return HttpServerResponse.text("Forbidden: missing orchestration.read scope", { status: 403 });
+      if (
+        !authResult.success.scopes.includes(AuthOrchestrationReadScope) ||
+        !engine.enrolment.deviceAuthorized(authResult.success.subject)
+      ) {
+        return HttpServerResponse.text("Forbidden: missing orchestration.read scope", {
+          status: 403,
+        });
       }
 
       const url = requestUrl(request);
@@ -294,7 +335,19 @@ export function makeEchoRouterLayer(engine: OrchestrationEngine) {
         }),
       );
 
-      return HttpServerResponse.stream(stream, {
+      const liveStream = sessions
+        ? stream.pipe(
+            Stream.interruptWhen(
+              sessions
+                .awaitInvalidation(
+                  authResult.success.sessionId as AuthSessionId,
+                  authResult.success.proofKeyThumbprint,
+                )
+                .pipe(Effect.ignore),
+            ),
+          )
+        : stream;
+      return HttpServerResponse.stream(liveStream, {
         status: 200,
         contentType: "text/event-stream; charset=utf-8",
         headers: {
@@ -442,12 +495,19 @@ export function makeEchoRouterLayer(engine: OrchestrationEngine) {
     }),
   );
 
-  return Layer.mergeAll(rpcRoute, sseRoute, mcpPostRoute, mcpGetRoute, mcpDeleteRoute);
+  return Layer.mergeAll(
+    revokeSessionRoute,
+    rpcRoute,
+    sseRoute,
+    mcpPostRoute,
+    mcpGetRoute,
+    mcpDeleteRoute,
+  );
 }
 
 /**
  * Mounts Echo's HTTP RPC, SSE sync feed, and loopback-only MCP routes into T3 Code's Master server.
- * When `ECHO_ENABLED=0`, returns an empty layer so stock worker T3 servers never boot Echo.
+ * A worker exposes only self-revocation and never opens an Echo database.
  */
 export const layer = Layer.unwrap(
   Effect.gen(function* () {
@@ -455,14 +515,14 @@ export const layer = Layer.unwrap(
       Effect.orElseSucceed(() => Option.none<string>()),
     );
     if (Option.isSome(enabled) && enabled.value.trim() === "0") {
-      return Layer.empty;
+      return revokeSessionRoute;
     }
     const host = yield* makeEchoHostLive;
-    const engine = new OrchestrationEngine({ host });
-    yield* Effect.acquireRelease(
-      Effect.promise(() => engine.start()),
-      () => Effect.sync(() => engine.stop()),
+    const engine = yield* Effect.acquireRelease(
+      Effect.sync(() => new OrchestrationEngine({ host })),
+      (running) => Effect.sync(() => running.stop()),
     );
-    return makeEchoRouterLayer(engine);
+    yield* Effect.promise(() => engine.start());
+    return makeEchoRouterLayer(engine, yield* SessionStore.SessionStore);
   }),
 ).pipe(Layer.provide(ProjectionStoreV2.layer));

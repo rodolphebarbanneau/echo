@@ -5,8 +5,6 @@ import {
   AuthGrantScope,
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
-  AuthSettingsWriteScope,
-  AuthTerminalOperateScope,
   type AuthEnvironmentScope,
 } from "@t3tools/contracts";
 import type {
@@ -21,17 +19,16 @@ import type { EchoHost } from "../host/EchoHost.ts";
 import { newId, type OrchestrationStore } from "../persistence/OrchestrationStore.ts";
 import type { T3Gateway } from "./T3Gateway.ts";
 
+type PendingCredential = Pick<FleetEnvironment, "endpointUrl" | "sessionSecretRef"> & {
+  readonly revoked?: boolean;
+};
+
 export const DEFAULT_DEVICE_WORKER_SCOPES: ReadonlyArray<AuthEnvironmentScope> = [
   AuthOrchestrationReadScope,
   AuthOrchestrationOperateScope,
-  AuthTerminalOperateScope,
 ];
 
 const isGrantScope = is(AuthGrantScope);
-const FORBIDDEN_ENROLLED_DEVICE_SCOPES: ReadonlySet<AuthEnvironmentScope> = new Set([
-  AuthAccessWriteScope,
-  AuthSettingsWriteScope,
-]);
 
 export function devicePairingLabel(label: string, deviceId: DeviceId): string {
   return `Echo device: ${label} [${deviceId}]`;
@@ -50,7 +47,7 @@ export function narrowDeviceScopes(
   return [...base].filter(
     (scope): scope is AuthGrantScope =>
       isGrantScope(scope) &&
-      !FORBIDDEN_ENROLLED_DEVICE_SCOPES.has(scope) &&
+      DEFAULT_DEVICE_WORKER_SCOPES.includes(scope) &&
       (callerScopes === undefined || callerScopes.includes(scope)) &&
       (environmentScopes === undefined || environmentScopes.includes(scope)),
   );
@@ -66,6 +63,26 @@ export class FleetEnrolment {
   private readonly host: EchoHost;
   private readonly gateway: T3Gateway;
   private readonly changing = new Set<EnvironmentId>();
+
+  private readonly changingDevices = new Set<DeviceId>();
+  private readonly registering = new Set<DeviceId>();
+  private retrying = false;
+
+  deviceAuthorized(subject: string): boolean {
+    if (!subject.startsWith("echo-device:")) return true;
+    return (
+      this.store.getDevice(subject.slice("echo-device:".length) as DeviceId)?.revokedAt === null
+    );
+  }
+
+  /** A device invitation can authorize exactly one new execution machine, never a re-pair. */
+  delegatedDevice(subject: string): DeviceId | undefined {
+    if (!subject.startsWith("echo-device:")) return undefined;
+    const id = subject.slice("echo-device:".length) as DeviceId;
+    if (this.store.getDevice(id)?.revokedAt !== null || this.changingDevices.has(id))
+      return undefined;
+    return this.store.getMeta<boolean>(`device.execution.${id}`) === true ? id : undefined;
+  }
 
   private async changeWorker<T>(environmentId: EnvironmentId, operation: () => Promise<T>) {
     if (this.changing.has(environmentId))
@@ -136,13 +153,59 @@ export class FleetEnrolment {
     actor: string,
     pairingUrl: string,
     customName?: string,
+    expectedEnvironmentId?: EnvironmentId,
+    delegatedDevice?: DeviceId,
   ): Promise<FleetEnvironment> {
-    const redeemed = await this.gateway.redeemPairingUrl(pairingUrl);
+    if (delegatedDevice) {
+      if (!expectedEnvironmentId || this.store.getEnvironment(expectedEnvironmentId))
+        throw new Error("This invitation can only add a new machine with a verified identity.");
+      if (
+        this.registering.has(delegatedDevice) ||
+        this.delegatedDevice(`echo-device:${delegatedDevice}`) !== delegatedDevice
+      )
+        throw new Error("This invitation can no longer add a machine.");
+      this.registering.add(delegatedDevice);
+    }
+    try {
+      // Reserve a known identity before spending the one-time pairing link.
+      // A concurrent removal or a second registration must not orphan a grant.
+      const register = () =>
+        this.registerWorker(actor, pairingUrl, customName, expectedEnvironmentId, delegatedDevice);
+      return expectedEnvironmentId
+        ? await this.changeWorker(expectedEnvironmentId, register)
+        : await register();
+    } finally {
+      if (delegatedDevice) this.registering.delete(delegatedDevice);
+    }
+  }
+
+  private async registerWorker(
+    actor: string,
+    pairingUrl: string,
+    customName?: string,
+    expectedEnvironmentId?: EnvironmentId,
+    delegatedDevice?: DeviceId,
+  ): Promise<FleetEnvironment> {
+    if (
+      expectedEnvironmentId &&
+      this.store.getEnvironment(expectedEnvironmentId)?.status === "revocation_pending"
+    )
+      throw new Error("Finish revoking the previous connection before pairing again.");
+    const redeemed = await this.gateway.redeemPairingUrl(pairingUrl, expectedEnvironmentId);
     if (redeemed.environmentId === this.host.masterEnvironmentId) {
       throw new Error("Cannot add the Master environment as its own worker.");
     }
-    return this.changeWorker(redeemed.environmentId, async () => {
+    if (expectedEnvironmentId && expectedEnvironmentId !== redeemed.environmentId)
+      throw new Error("Machine identity mismatch. Check the pairing address before retrying.");
+    if (!DEFAULT_DEVICE_WORKER_SCOPES.every((scope) => redeemed.scopes.includes(scope)))
+      throw new Error("This machine must grant both read and run access to the workspace.");
+    let committed = false;
+    const persist = async () => {
       const prior = this.store.getEnvironment(redeemed.environmentId);
+      if (prior?.status === "revocation_pending")
+        throw new Error("Finish revoking the previous connection before pairing again.");
+      if (prior && delegatedDevice)
+        throw new Error("Only a workspace administrator may replace a machine.");
       // A re-pair may point at a different server. Never overwrite the secret
       // referenced by the previous endpoint while its requests are in flight.
       const secretRef = prior
@@ -164,62 +227,154 @@ export class FleetEnrolment {
         lastSeenAt: nowIso(),
       };
       try {
-        this.store.saveEnvironment(actor, env);
+        this.store.atomic(() => {
+          if (delegatedDevice) {
+            if (this.delegatedDevice(`echo-device:${delegatedDevice}`) !== delegatedDevice)
+              throw new Error("This invitation can no longer add a machine.");
+            this.store.setMeta(actor, `device.execution.${delegatedDevice}`, false);
+          }
+          if (prior && prior.status !== "removed") this.queuePreviousCredential(actor, prior);
+          this.store.saveEnvironment(actor, env);
+        });
+        committed = true;
       } catch (error) {
         await this.host.deleteSecret(secretRef);
         throw error;
       }
-      if (prior && prior.status !== "removed") await this.host.deleteSecret(prior.sessionSecretRef);
+      if (prior && prior.status !== "removed")
+        await this.cleanupPreviousCredentials(actor, env.environmentId);
       return env;
-    });
+    };
+    try {
+      return expectedEnvironmentId
+        ? await persist()
+        : await this.changeWorker(redeemed.environmentId, persist);
+    } catch (error) {
+      // A device can lose permission during an exchange. Retire only the newly
+      // issued credential, preserving any existing session and its endpoint.
+      if (!committed) {
+        const revoked = await this.gateway
+          .revokeRetiredCredential?.(
+            redeemed.endpointUrl,
+            redeemed.sessionToken,
+            redeemed.environmentId,
+          )
+          .catch(() => false);
+        if (!revoked)
+          this.store.commit(
+            actor,
+            "environment.registration_cleanup_required",
+            "environment",
+            redeemed.environmentId,
+            {},
+            () => {},
+          );
+      }
+      throw error;
+    }
   }
 
-  async removeWorker(actor: string, environmentId: EnvironmentId): Promise<boolean> {
-    return this.changeWorker(environmentId, () => this.disconnectWorker(actor, environmentId));
+  private queuePreviousCredential(actor: string, prior: FleetEnvironment) {
+    const key = `worker.cleanup.${prior.environmentId}`;
+    const credentials = this.store.getMeta<PendingCredential[]>(key) ?? [];
+    this.store.setMeta(actor, key, [
+      ...credentials,
+      { endpointUrl: prior.endpointUrl, sessionSecretRef: prior.sessionSecretRef },
+    ]);
   }
 
-  private async disconnectWorker(actor: string, environmentId: EnvironmentId): Promise<boolean> {
-    const existing = this.store.getEnvironment(environmentId);
-    if (!existing || existing.status === "removed") return false;
-    if (existing.role === "master") {
-      throw new Error("Cannot remove the Master environment.");
-    }
-
-    // 1. Best-effort revoke active device grants on this worker before dropping Echo's worker credential
-    const activeGrants = this.store
-      .listDeviceGrantsForEnvironment(environmentId)
-      .filter((g) => g.revokedAt === null);
-    for (const grant of activeGrants) {
-      const device = this.store.getDevice(grant.deviceId);
-      const matchLabels = device ? this.buildDeviceMatchLabels(device) : undefined;
+  /** Rotation can change an endpoint. Only ever present a retired token to its original issuer. */
+  private async cleanupPreviousCredentials(actor: string, environmentId: EnvironmentId) {
+    const key = `worker.cleanup.${environmentId}`;
+    const pending = this.store.getMeta<PendingCredential[]>(key) ?? [];
+    if (!pending.length) return true;
+    const outstanding: PendingCredential[] = [];
+    for (const [index, credential] of pending.entries()) {
+      let cleanup = credential;
       try {
-        await this.gateway.revokeWorkerSession(
-          environmentId,
-          grant.workerSessionId,
-          matchLabels ? { matchLabels } : undefined,
-        );
+        if (!credential.revoked) {
+          const token = await this.host.getSecret(credential.sessionSecretRef);
+          if (
+            !token ||
+            !(await this.gateway.revokeRetiredCredential?.(
+              credential.endpointUrl,
+              token,
+              environmentId,
+            ))
+          ) {
+            outstanding.push(credential);
+            continue;
+          }
+          // Record the issuer's confirmation before deleting a retired secret.
+          // Missing local storage alone can never prove a remote revocation.
+          cleanup = { ...credential, revoked: true };
+          this.store.setMeta(actor, key, [...outstanding, cleanup, ...pending.slice(index + 1)]);
+        }
+        await this.host.deleteSecret(credential.sessionSecretRef);
       } catch {
-        // Worker may already be offline; still proceed with cleanup
+        outstanding.push(cleanup);
       }
     }
+    if (outstanding.length !== pending.length) this.store.setMeta(actor, key, outstanding);
+    if (outstanding.length && actor !== "system:revocation_retry")
+      this.store.commit(
+        actor,
+        "environment.revocation_pending",
+        "environment",
+        environmentId,
+        { count: outstanding.length },
+        () => {},
+      );
+    return outstanding.length === 0;
+  }
 
-    // 2. Best-effort revoke Echo's own worker session on the remote server
-    if (this.gateway.revokeCurrentWorkerSession) {
-      try {
-        await this.gateway.revokeCurrentWorkerSession(environmentId);
-      } catch {
-        // Ignore if worker is offline or rejects self-revocation
+  async removeWorker(
+    actor: string,
+    environmentId: EnvironmentId,
+    expectedSessionSecretRef?: string,
+  ): Promise<boolean> {
+    return this.changeWorker(environmentId, async () => {
+      const existing = this.store.getEnvironment(environmentId);
+      if (!existing || existing.status === "removed") return false;
+      if (existing.role === "master") throw new Error("Cannot remove the Master environment.");
+      // Another administrator may have already finished cleanup and re-paired
+      // this machine while the original confirmation dialog was still open.
+      if (
+        expectedSessionSecretRef !== undefined &&
+        existing.sessionSecretRef !== expectedSessionSecretRef
+      )
+        throw new Error("The machine was authorized again. Refresh its connection details.");
+      // Revoke local execution first. The pending state survives restarts, invalidates
+      // in-flight work, and retains the credential solely for remote cleanup.
+      if (existing.status !== "revocation_pending")
+        this.store.saveEnvironment(actor, { ...existing, status: "revocation_pending" });
+      let complete = await this.cleanupPreviousCredentials(actor, environmentId);
+      for (const grant of this.store.listDeviceGrantsForEnvironment(environmentId)) {
+        if (grant.revokedAt !== null) continue;
+        const device = this.store.getDevice(grant.deviceId);
+        if (!device || !(await this.revokeGrant(actor, device, grant))) complete = false;
       }
-    }
-
-    // 3. Delete stored credential, clean up device grants & project members, mark removed
-    await this.host.deleteSecret(existing.sessionSecretRef);
-    this.store.cleanupWorkerEnvironment(actor, environmentId);
-    this.store.saveEnvironment(actor, {
-      ...existing,
-      status: "removed",
+      if (!complete) return false;
+      const confirmationKey = `worker.revoked.${environmentId}`;
+      try {
+        // A missing local secret isn't proof of remote revocation. Persist
+        // confirmation first so cleanup can resume after a crash or store error.
+        if (this.store.getMeta<string>(confirmationKey) !== existing.sessionSecretRef) {
+          if (!(await this.host.getSecret(existing.sessionSecretRef))) return false;
+          if (!(await this.gateway.revokeCurrentWorkerSession?.(environmentId))) return false;
+          this.store.setMeta(actor, confirmationKey, existing.sessionSecretRef);
+        }
+        await this.host.deleteSecret(existing.sessionSecretRef);
+      } catch {
+        return false;
+      }
+      this.store.atomic(() => {
+        this.store.setMeta(actor, confirmationKey, null);
+        this.store.cleanupWorkerEnvironment(actor, environmentId);
+        this.store.saveEnvironment(actor, { ...existing, status: "removed" });
+      });
+      return true;
     });
-    return true;
   }
 
   async enrolDevice(input: {
@@ -229,183 +384,215 @@ export class FleetEnrolment {
     readonly environmentIds?: ReadonlyArray<EnvironmentId>;
     readonly scopes?: ReadonlyArray<AuthEnvironmentScope>;
     readonly publicBaseUrl?: string;
+    readonly allowExecution?: boolean;
   }): Promise<{
     readonly device: Device;
     readonly credentials: ReadonlyArray<EnrolmentCredential>;
+    readonly failedWorkerIds: ReadonlyArray<EnvironmentId>;
   }> {
     const now = nowIso();
     const masterEnv = this.ensureMasterEnvironment();
     const deviceId = newId("dev") as DeviceId;
     const pairingLabel = devicePairingLabel(input.label, deviceId);
-
-    // Narrow device scopes — strictly exclude access:write & settings:write and intersect callerScopes
     const masterScopes = narrowDeviceScopes(input.scopes, input.callerScopes, undefined);
-    if (masterScopes.length === 0) {
+    if (
+      !masterScopes.includes(AuthOrchestrationReadScope) ||
+      (input.allowExecution && !masterScopes.includes(AuthOrchestrationOperateScope))
+    )
       throw new Error("The requested device scopes are unavailable on the Master.");
-    }
-
-    // Mint a fresh dedicated Master pairing credential — NEVER reuse the admin's own sessionId!
-    if (!this.host.issueMasterPairingCredential) {
+    if (!this.host.issueMasterPairingCredential)
       throw new Error("The Master does not support issuing device pairing credentials.");
-    }
-    const targetEnvs = this.store
-      .listEnvironments()
-      .filter((e) => e.role === "worker" && e.status !== "removed")
-      .filter((e) => !input.environmentIds || input.environmentIds.includes(e.environmentId))
-      .map((env) => {
-        const scopes = narrowDeviceScopes(masterScopes, undefined, env.scopes);
-        if (scopes.length === 0) {
-          throw new Error(`The requested device scopes are unavailable on worker "${env.name}".`);
-        }
-        return { env, scopes };
-      });
+
+    const subject = `echo-device:${deviceId}`;
     const issuedMaster = await this.host.issueMasterPairingCredential({
       label: pairingLabel,
+      subject,
       scopes: masterScopes,
       ...(input.publicBaseUrl ? { publicBaseUrl: input.publicBaseUrl } : {}),
     });
-
-    const issuedWorkers: Array<{
-      readonly env: FleetEnvironment;
-      readonly scopes: ReadonlyArray<AuthEnvironmentScope>;
-      readonly issued: { readonly pairingUrl: string; readonly sessionId: string };
-    }> = [];
-
-    try {
-      for (const { env, scopes } of targetEnvs) {
-        const issued = await this.gateway.createScopedPairingCredential({
-          environmentId: env.environmentId,
-          scopes,
-          label: pairingLabel,
-        });
-        issuedWorkers.push({ env, scopes, issued });
-      }
-    } catch (err) {
-      // Rollback any credentials already minted before failing so zero orphaned links remain!
-      const callerSessionId = input.actor.startsWith("user:") ? input.actor.slice(5) : undefined;
-      try {
-        await this.host.revokeMasterSession(issuedMaster.sessionId, {
-          matchLabels: [pairingLabel],
-          ...(callerSessionId ? { excludeSessionId: callerSessionId } : {}),
-        });
-      } catch {
-        // best-effort rollback
-      }
-      for (const minted of issuedWorkers) {
-        try {
-          await this.gateway.revokeWorkerSession(
-            minted.env.environmentId,
-            minted.issued.sessionId,
-            {
-              matchLabels: [pairingLabel],
-            },
-          );
-        } catch {
-          // best-effort rollback
-        }
-      }
-      throw err;
-    }
-
     const device: Device = {
       id: deviceId,
       label: input.label,
       masterSessionId: issuedMaster.sessionId,
       enrolledAt: now,
-      lastSeenAt: now,
+      lastSeenAt: null,
       revokedAt: null,
     };
-    this.store.saveDevice(input.actor, device);
-
-    let masterCredentialEndpoint = masterEnv.endpointUrl;
+    this.changingDevices.add(deviceId);
     try {
-      masterCredentialEndpoint = new URL(issuedMaster.pairingUrl).origin;
+      try {
+        this.store.atomic(() => {
+          this.store.saveDevice(input.actor, device);
+          if (input.allowExecution)
+            this.store.setMeta(input.actor, `device.execution.${deviceId}`, true);
+        });
+      } catch (error) {
+        await this.host.revokeMasterSession(issuedMaster.sessionId, {
+          subject,
+          matchLabels: [pairingLabel],
+        });
+        throw error;
+      }
+
+      const credentials: EnrolmentCredential[] = [
+        {
+          environmentId: masterEnv.environmentId,
+          environmentName: masterEnv.name,
+          endpointUrl: new URL(issuedMaster.pairingUrl).origin,
+          pairingUrl: issuedMaster.pairingUrl,
+          ...(issuedMaster.expiresAt ? { expiresAt: issuedMaster.expiresAt } : {}),
+          scopes: [...masterScopes],
+        },
+      ];
+      const failedWorkerIds: EnvironmentId[] = [];
+      // Worker invitations are separate, explicitly selected grants. An unavailable
+      // worker cannot roll back a working host invitation.
+      for (const environmentId of new Set(input.environmentIds)) {
+        if (environmentId === masterEnv.environmentId) continue;
+        try {
+          await this.changeWorker(environmentId, async () => {
+            const env = this.store.getEnvironment(environmentId);
+            if (!env || env.status !== "connected" || !env.scopes.includes(AuthAccessWriteScope))
+              throw new Error("This machine cannot issue device credentials.");
+            const scopes = narrowDeviceScopes(masterScopes, undefined, env.scopes);
+            if (!scopes.includes(AuthOrchestrationReadScope))
+              throw new Error("Read access is required.");
+            const issued = await this.gateway.createScopedPairingCredential({
+              environmentId,
+              scopes,
+              label: pairingLabel,
+            });
+            try {
+              this.store.saveDeviceGrant(input.actor, {
+                deviceId,
+                environmentId,
+                workerSessionId: issued.sessionId,
+                scopes,
+                issuedAt: nowIso(),
+                revokedAt: null,
+              });
+            } catch (error) {
+              await this.gateway.revokeWorkerSession(environmentId, issued.sessionId, {
+                matchLabels: [pairingLabel],
+              });
+              throw error;
+            }
+            credentials.push({
+              environmentId,
+              environmentName: env.name,
+              endpointUrl: env.endpointUrl,
+              pairingUrl: issued.pairingUrl,
+              scopes,
+              ...(issued.expiresAt ? { expiresAt: issued.expiresAt } : {}),
+            });
+          });
+        } catch {
+          failedWorkerIds.push(environmentId);
+        }
+      }
+      if (failedWorkerIds.length)
+        this.store.commit(
+          input.actor,
+          "device.grant_failed",
+          "device",
+          deviceId,
+          { failedWorkerIds },
+          () => {},
+        );
+      return { device, credentials, failedWorkerIds };
+    } finally {
+      this.changingDevices.delete(deviceId);
+    }
+  }
+
+  private async revokeGrant(actor: string, device: Device, grant: DeviceGrant): Promise<boolean> {
+    try {
+      const revoked = await this.gateway.revokeWorkerSession(
+        grant.environmentId,
+        grant.workerSessionId,
+        {
+          matchLabels: this.buildDeviceMatchLabels(device),
+        },
+      );
+      if (!revoked) return false;
+      this.store.saveDeviceGrant(actor, { ...grant, revokedAt: nowIso() });
+      return true;
     } catch {
-      // keep masterEnv.endpointUrl fallback
+      return false;
     }
-
-    const credentials: Array<EnrolmentCredential> = [
-      {
-        environmentId: masterEnv.environmentId,
-        environmentName: masterEnv.name,
-        endpointUrl: masterCredentialEndpoint,
-        pairingUrl: issuedMaster.pairingUrl,
-        scopes: [...masterScopes],
-      },
-    ];
-
-    for (const minted of issuedWorkers) {
-      const grant: DeviceGrant = {
-        deviceId: device.id,
-        environmentId: minted.env.environmentId,
-        workerSessionId: minted.issued.sessionId,
-        scopes: [...minted.scopes],
-        issuedAt: now,
-        revokedAt: null,
-      };
-      this.store.saveDeviceGrant(input.actor, grant);
-      credentials.push({
-        environmentId: minted.env.environmentId,
-        environmentName: minted.env.name,
-        endpointUrl: minted.env.endpointUrl,
-        pairingUrl: minted.issued.pairingUrl,
-        scopes: [...minted.scopes],
-      });
-    }
-
-    return { device, credentials };
   }
 
   async revokeDevice(
     actor: string,
     deviceId: DeviceId,
     options?: { readonly excludeSessionId?: string },
-  ): Promise<{
-    readonly device: Device;
-    readonly revokedWorkerCount: number;
-    readonly failedWorkerIds: ReadonlyArray<EnvironmentId>;
-  }> {
+  ) {
     const device = this.store.getDevice(deviceId);
-    if (!device) {
-      throw new Error(`Device not found: ${deviceId}`);
-    }
-    const now = nowIso();
-    const matchLabels = this.buildDeviceMatchLabels(device);
-    const excludeSessionId =
-      options?.excludeSessionId ?? (actor.startsWith("user:") ? actor.slice(5) : undefined);
-
-    await this.host.revokeMasterSession(device.masterSessionId, {
-      matchLabels,
-      ...(excludeSessionId ? { excludeSessionId } : {}),
-    });
-
-    const grants = this.store.listDeviceGrants(deviceId).filter((g) => g.revokedAt === null);
-    let revokedWorkerCount = 0;
-    const failedWorkerIds: Array<EnvironmentId> = [];
-
-    for (const grant of grants) {
-      try {
-        const ok = await this.gateway.revokeWorkerSession(
-          grant.environmentId,
-          grant.workerSessionId,
-          { matchLabels },
-        );
-        if (ok) {
-          revokedWorkerCount += 1;
-          this.store.saveDeviceGrant(actor, { ...grant, revokedAt: now });
-        } else {
-          failedWorkerIds.push(grant.environmentId);
-        }
-      } catch {
-        failedWorkerIds.push(grant.environmentId);
+    if (!device) throw new Error("Device not found.");
+    if (this.changingDevices.has(deviceId))
+      throw new Error("This device is already changing. Try again shortly.");
+    this.changingDevices.add(deviceId);
+    try {
+      const excludeSessionId =
+        options?.excludeSessionId ?? (actor.startsWith("user:") ? actor.slice(5) : undefined);
+      if (!device.revokedAt) {
+        const revoked = await this.host.revokeMasterSession(device.masterSessionId, {
+          subject: `echo-device:${deviceId}`,
+          matchLabels: this.buildDeviceMatchLabels(device),
+          ...(excludeSessionId ? { excludeSessionId } : {}),
+        });
+        if (!revoked)
+          throw new Error("Could not verify workspace revocation. Retry from Sharing & access.");
       }
+      const updated = device.revokedAt
+        ? device
+        : this.store.saveDevice(actor, { ...device, revokedAt: nowIso() });
+      const failedWorkerIds: EnvironmentId[] = [];
+      let revokedWorkerCount = 0;
+      for (const grant of this.store.listDeviceGrants(deviceId)) {
+        if (grant.revokedAt !== null) continue;
+        const ok = await this.changeWorker(grant.environmentId, () =>
+          this.revokeGrant(actor, device, grant),
+        ).catch(() => false);
+        if (ok) revokedWorkerCount++;
+        else failedWorkerIds.push(grant.environmentId);
+      }
+      if (failedWorkerIds.length && actor !== "system:revocation_retry")
+        this.store.commit(
+          actor,
+          "device.revocation_pending",
+          "device",
+          deviceId,
+          { failedWorkerIds },
+          () => {},
+        );
+      return { device: updated, revokedWorkerCount, failedWorkerIds };
+    } finally {
+      this.changingDevices.delete(deviceId);
     }
+  }
 
-    const updated = this.store.saveDevice(actor, {
-      ...device,
-      revokedAt: now,
-    });
-    return { device: updated, revokedWorkerCount, failedWorkerIds };
+  async retryPendingRevocations(): Promise<void> {
+    if (this.retrying) return;
+    this.retrying = true;
+    const actor = "system:revocation_retry";
+    try {
+      for (const env of this.store.listEnvironments()) {
+        if (env.role !== "worker" || this.changing.has(env.environmentId)) continue;
+        if (env.status === "revocation_pending") await this.removeWorker(actor, env.environmentId);
+        else if (env.status !== "removed")
+          await this.changeWorker(env.environmentId, () =>
+            this.cleanupPreviousCredentials(actor, env.environmentId),
+          );
+      }
+      for (const device of this.store.listDevices()) {
+        if (!device.revokedAt || this.changingDevices.has(device.id)) continue;
+        if (this.store.listDeviceGrants(device.id).some((grant) => grant.revokedAt === null))
+          await this.revokeDevice(actor, device.id);
+      }
+    } finally {
+      this.retrying = false;
+    }
   }
 
   private buildDeviceMatchLabels(device: Device): ReadonlyArray<string> {

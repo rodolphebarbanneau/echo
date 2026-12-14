@@ -17,6 +17,7 @@ export const FleetEnvironmentStatus = Schema.Literals([
   "connected",
   "retrying",
   "auth_failed",
+  "revocation_pending",
   "removed",
 ]);
 export type FleetEnvironmentStatus = typeof FleetEnvironmentStatus.Type;
@@ -83,6 +84,7 @@ export const EnrolmentCredential = Schema.Struct({
   environmentName: Schema.String,
   endpointUrl: Schema.String,
   pairingUrl: Schema.String,
+  expiresAt: Schema.optionalKey(Schema.String),
   scopes: Schema.Array(AuthEnvironmentScope),
 });
 export type EnrolmentCredential = typeof EnrolmentCredential.Type;

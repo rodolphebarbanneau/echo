@@ -368,11 +368,19 @@ async function sampleComposerTransition(page: CdpPage, variant: "board" | "orbit
     const frames = [sample()];
     host.querySelector('[data-echo-floating-composer-trigger]').click();
     const start = performance.now();
+    // On a cold load a single render can take the entire transition duration.
+    // Keep checking every frame until the expanded box has actually settled.
+    let stable = 0;
     do {
       await new Promise(requestAnimationFrame);
-      frames.push(sample());
-    } while (performance.now() - start < 360);
-    return frames;
+      const previous = frames.at(-1);
+      const frame = sample();
+      frames.push(frame);
+      stable = frame.height > frames[0].height && frame.height === previous.height &&
+        frame.width === previous.width ? stable + 1 : 0;
+      if (stable >= 2 && performance.now() - start >= 360) return frames;
+    } while (performance.now() - start < 4000);
+    throw Error('Composer expansion did not settle: ' + JSON.stringify(frames.slice(-4)));
   })()`);
   const initial = frames[0];
   const final = frames.at(-1);
@@ -2722,12 +2730,28 @@ export default defineWidget({
       const trigger = 'button[aria-label="Settings and environments"]';
       assert(await page.waitFor(`document.querySelector('[data-echo-route-shell]') &&
         document.querySelector('${trigger}')`), "Missing workspace or settings menu");
-      await page.eval(`window.__echoBgShell = document.querySelector('[data-echo-route-shell]');
-        document.querySelector('${trigger}').click()`);
+      // Keep the DOM identity in the browser. Returning an element by value
+      // asks CDP to serialize the entire React owner chain.
+      await page.eval(`void (window.__echoBgShell = document.querySelector('[data-echo-route-shell]'))`);
+      const clickVisible = async (target: string) => {
+        const center = `(() => {
+          const el = ${target};
+          if (!el || el.closest('[inert], [data-ending-style]') || el.getAnimations().some(a => a.playState === 'running')) return null;
+          const {x, y, width, height} = el.getBoundingClientRect();
+          const point = [Math.round(x + width / 2), Math.round(y + height / 2)];
+          return width && height && el.contains(document.elementFromPoint(...point)) ? point : null;
+        })()`;
+        assert(await page.waitFor(`Boolean(window.__echoClickPoint = ${center})`), "Settings control was obscured: " + target);
+        const [x, y] = await page.eval<[number, number]>("window.__echoClickPoint");
+        await page.mouse("mouseMoved", x, y, { buttons: 0 });
+        await page.mouse("mousePressed", x, y);
+        await page.mouse("mouseReleased", x, y);
+      };
+      await clickVisible(`document.querySelector('${trigger}')`);
       const settings = `Array.from(document.querySelectorAll('[role="menuitem"]')).find(
         (el) => el.textContent?.trim() === 'Settings')`;
       assert(await page.waitFor(settings), "Missing Settings menu item");
-      await page.eval(`${settings}.click()`);
+      await clickVisible(settings);
       const opened = await page.waitFor(`location.pathname === '/settings/general' &&
         document.querySelector('[data-app-modal] button[aria-label="Close"]') &&
         document.querySelector('[data-echo-route-shell][inert]')`);
@@ -2778,17 +2802,19 @@ export default defineWidget({
     assert(await page.eval(spaceOrchestrator), "Settings lost the Space Orchestrator scope");
 
     await page.goto(`${baseUrl}/settings/connections`, 1000);
-    await page.waitFor(
-      `document.body.innerText.includes('1/1 online') && document.body.innerText.includes('Connected')`,
+    assert(await page.waitFor(
+      `document.querySelector('[data-fleet-scene]') && document.body.innerText.includes('Add machine')`,
       8_000,
-    );
+    ), "Environments did not show the native map and Add machine");
     await page.shot("e2e-08-settings-connections");
-    const connInfo = await page.eval<{ text: string; hasFlowchart: boolean }>(`(() => ({
-      text: document.body.innerText,
-      hasFlowchart: Boolean(document.querySelector('[data-fleet-scene]')) || document.body.innerText.includes('Find a machine'),
-    }))()`);
-    assert(connInfo.text.includes("1/1 online") && connInfo.text.includes("Connected"), "Master not showing 1/1 Connected in Settings");
-    assert(!connInfo.hasFlowchart, "Settings -> Environments unexpectedly renders the EnvironmentsMap flowchart.");
+    await page.eval(`[...document.querySelectorAll('[aria-label="Show environments as"] button')].find((item) => item.textContent.trim() === 'List').click()`);
+    assert(await page.waitFor(`!document.querySelector('[data-fleet-scene]') &&
+      [...document.querySelectorAll('[data-workspace-machine]')].filter(row => row.textContent.includes('Workspace host')).length === 1`),
+      "The native List must include exactly one workspace host");
+    await page.eval(`[...document.querySelectorAll('button')].find((item) => item.textContent.trim() === 'Add machine').click()`);
+    assert(await page.waitFor(`['Connect this device', 'Allow workspace execution'].every(label =>
+      document.querySelector('[role="checkbox"][aria-label="' + label + '"]')?.getAttribute("aria-checked") === "true")`),
+      "Add machine must confirm direct and delegated access independently");
 
     await page.goto(`${baseUrl}/settings/labs`, 1200);
     await page.shot("e2e-08b-settings-labs");
@@ -2796,6 +2822,8 @@ export default defineWidget({
     assert(!labsText.includes("T3 Connect") && !labsText.includes("Guest links") && !labsText.includes("Linked environments"), "Settings -> Labs leaked T3 Connect / Guest links / Linked environments!");
 
     await page.goto(`${baseUrl}/settings/access`, 1400);
+    assert(await page.waitFor(`document.querySelector('#workspace-devices button:not([disabled])')?.textContent.includes('Invite device')`),
+      "Workspace device invitations are missing from Sharing & access");
     await page.shot("e2e-09-settings-access");
     const enrollAndRevokeOk = await page.eval<boolean>(`(async () => {
       const rpc = async (method, payload) => {
@@ -2811,6 +2839,9 @@ export default defineWidget({
         label: 'Test Phone',
       });
       if (!enrolled.ok) throw new Error('enrolDevice failed: ' + JSON.stringify(enrolled.error));
+      if (enrolled.result.credentials.length !== 1 || enrolled.result.failedWorkerIds.length > 0) {
+        throw new Error('A device invitation must grant workspace access only by default.');
+      }
       const revoked = await rpc('echo.fleet.revokeDevice', {
         mutationId: 'e2e_revoke_' + Date.now(),
         deviceId: enrolled.result.device.id,

@@ -1,0 +1,268 @@
+// oxlint-disable effecttsgo/node-builtin-import -- Desktop service launch paths, ACLs and OS login integration.
+import * as NodeFS from "node:fs";
+import * as NodePath from "node:path";
+import * as Electron from "electron";
+import * as Clock from "effect/Clock";
+import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
+import * as SecureRandom from "effect/crypto/SecureRandom";
+import * as Mac from "effect/crypto/Mac";
+import * as Hex from "effect/encoding/Hex";
+import * as Net from "@t3tools/shared/Net";
+import { currentDesktopBootstrapToken } from "@t3tools/shared/desktopBootstrapToken";
+import * as DesktopEnvironment from "../app/DesktopEnvironment.ts";
+import * as Pool from "../backend/DesktopBackendPool.ts";
+import type { DesktopBackendStartConfig } from "../backend/DesktopBackendManager.ts";
+import {
+  atomicWrite,
+  audit,
+  hostPaths,
+  readRegistry,
+  saveRegistry,
+  type Host,
+  type Registry,
+} from "./EchoHostRegistry.ts";
+import { registerHostWindows } from "./EchoHostWindow.ts";
+
+const backendId = (id: string) => Pool.BackendInstanceId("echo:" + id);
+
+export function openedAtLogin() {
+  return (
+    process.argv.includes("--echo-login") ||
+    (process.platform === "darwin" &&
+      Electron.app?.isPackaged &&
+      Electron.app.getLoginItemSettings().wasOpenedAtLogin)
+  );
+}
+
+/**
+ * Use a private HOME and an allowlist. Copying process.env would forward a developer's
+ * provider API keys, CLI config paths and the primary server's T3/Echo home overrides.
+ */
+export function isolatedEnvironment(
+  dir: string,
+  host: Host,
+  parent: NodeJS.ProcessEnv,
+): Record<string, string> {
+  const paths = hostPaths(dir, host);
+  const home = NodePath.join(paths.home, "profile");
+  const tmp = NodePath.join(home, "tmp");
+  const inherited = Object.fromEntries(
+    Object.entries(parent).filter(
+      (entry): entry is [string, string] =>
+        typeof entry[1] === "string" &&
+        /^(?:PATH|PATHEXT|SYSTEMROOT|WINDIR|COMSPEC|SHELL|LANG|LC_ALL|TZ|TERM|PROCESSOR_ARCHITECTURE)$/iu.test(
+          entry[0],
+        ),
+    ),
+  );
+  return {
+    ...inherited,
+    HOME: home,
+    USERPROFILE: home,
+    APPDATA: NodePath.join(home, "AppData", "Roaming"),
+    LOCALAPPDATA: NodePath.join(home, "AppData", "Local"),
+    XDG_CONFIG_HOME: NodePath.join(home, ".config"),
+    XDG_CACHE_HOME: NodePath.join(home, ".cache"),
+    XDG_DATA_HOME: NodePath.join(home, ".local", "share"),
+    XDG_STATE_HOME: NodePath.join(home, ".local", "state"),
+    TMP: tmp,
+    TEMP: tmp,
+    TMPDIR: tmp,
+    CODEX_HOME: NodePath.join(home, ".codex"),
+    CLAUDE_CONFIG_DIR: NodePath.join(home, ".claude"),
+    T3CODE_HOME: paths.t3Home,
+    T3CODE_ENVIRONMENT_LABEL: host.name,
+    T3CODE_AUTO_BOOTSTRAP_PROJECT_FROM_CWD: "false",
+    T3CODE_DESKTOP_HOST_SCOPE: host.id,
+    ECHO_HOME: paths.echoHome,
+    ECHO_MASTER_NAME: host.name,
+    ECHO_ENABLED: "1",
+    ELECTRON_RUN_AS_NODE: "1",
+  };
+}
+
+export const buildHostConfig = Effect.fn("echo.hosts.buildConfig")(function* (
+  host: Host,
+  environment: Pick<
+    DesktopEnvironment.DesktopEnvironment["Service"],
+    "stateDir" | "isPackaged" | "compileCachePath" | "backendEntryPath"
+  >,
+  parent: NodeJS.ProcessEnv,
+) {
+  const dir = environment.stateDir;
+  const paths = hostPaths(dir, host);
+  const net = yield* Net.NetService;
+  const port = yield* net.reserveLoopbackPort("127.0.0.1");
+  const random = yield* SecureRandom.SecureRandom;
+  const secret = Hex.encode(yield* random.randomBytes(32));
+  const mac = yield* Mac.Mac;
+  const currentBootstrapToken = Clock.currentTimeMillis.pipe(
+    Effect.flatMap((now) => currentDesktopBootstrapToken(secret, now)),
+    Effect.provideService(Mac.Mac, mac),
+  );
+  const token = yield* currentBootstrapToken;
+  const env = isolatedEnvironment(dir, host, parent);
+  const profile = NodePath.join(paths.home, "profile");
+  for (const folder of ["tmp", "AppData/Local", "AppData/Roaming"]) {
+    NodeFS.mkdirSync(NodePath.join(profile, folder), { recursive: true, mode: 0o700 });
+  }
+  const config: DesktopBackendStartConfig = {
+    executablePath: process.execPath,
+    args: [
+      ...(environment.isPackaged ? ["--require", environment.compileCachePath] : []),
+      environment.backendEntryPath,
+      "--bootstrap-fd",
+      "3",
+    ],
+    entryPath: environment.backendEntryPath,
+    cwd: profile,
+    env,
+    extendEnv: false,
+    bootstrap: {
+      mode: "desktop",
+      noBrowser: true,
+      port,
+      host: "127.0.0.1",
+      t3Home: paths.t3Home,
+      desktopBootstrapToken: token,
+      desktopBootstrapSecret: secret,
+      shellEnvironmentPrepared: true,
+      tailscaleServeEnabled: false,
+      tailscaleServePort: 443,
+      desktopTelemetryFd: 4,
+      desktopTelemetryControlFd: 5,
+      desktopBrowserFd: 6,
+      desktopBrowserControlFd: 7,
+    },
+    bootstrapDelivery: "fd3",
+    currentBootstrapToken,
+    httpBaseUrl: new URL("http://127.0.0.1:" + port),
+    captureOutput: true,
+    preflightFailure: Option.none(),
+  };
+  return config;
+});
+
+export const startHost = Effect.fn("echo.hosts.start")(function* (host: Host) {
+  if (host.primary || host.archived || !host.running) return;
+  const pool = yield* Pool.DesktopBackendPool;
+  const id = backendId(host.id);
+  const existing = yield* pool.get(id);
+  // The native pool owns registration, readiness, backoff and shutdown. Its start is idempotent.
+  if (Option.isSome(existing)) return yield* existing.value.start;
+  const environment = yield* DesktopEnvironment.DesktopEnvironment;
+  const dir = environment.stateDir;
+  const paths = hostPaths(dir, host);
+  const config = yield* buildHostConfig(host, environment, process.env);
+  const currentName = () =>
+    readRegistry(dir)?.hosts.find((h) => h.id === host.id)?.name ?? host.name;
+  const instance = yield* pool.register({
+    id,
+    label: Effect.sync(currentName),
+    configResolve: Effect.sync(() => {
+      const current = readRegistry(dir)?.hosts.find((item) => item.id === host.id);
+      if (!current?.running || current.archived) {
+        return {
+          ...config,
+          preflightFailure: Option.some({ fatal: true, reason: "Workspace unavailable." }),
+        };
+      }
+      return { ...config, env: { ...config.env, ECHO_MASTER_NAME: current.name } };
+    }),
+    onReady: () =>
+      Effect.sync(() => {
+        if (NodeFS.existsSync(paths.database)) {
+          NodeFS.writeFileSync(NodePath.join(paths.home, "initialized"), host.id, { mode: 0o600 });
+        }
+        audit(dir, "started", host.id);
+      }),
+    onStateDirOwned: () => Effect.sync(() => audit(dir, "already-owned", host.id)),
+    onStartupFailure: () => Effect.sync(() => audit(dir, "start-failed", host.id)),
+  });
+  yield* instance.start;
+});
+
+export const stopHost = Effect.fn("echo.hosts.stop")(function* (host: Host) {
+  const pool = yield* Pool.DesktopBackendPool;
+  yield* pool.unregister(backendId(host.id));
+});
+
+export const startEchoHosts = Effect.gen(function* () {
+  yield* registerHostWindows;
+  const environment = yield* DesktopEnvironment.DesktopEnvironment;
+  const registry = readRegistry(environment.stateDir);
+  for (const host of registry?.hosts ?? []) {
+    yield* startHost(host).pipe(
+      Effect.catchCause(() => Effect.logWarning("Local workspace unavailable", { host: host.id })),
+    );
+  }
+});
+
+const loginEnabled = (registry: Registry) =>
+  registry.workerAutoStart || registry.hosts.some((host) => host.autoStart);
+
+type LoginEnvironment = Pick<
+  DesktopEnvironment.DesktopEnvironment["Service"],
+  "isPackaged" | "platform" | "homeDirectory" | "stateDir"
+>;
+
+/** One OS entry starts just the explicitly opted-in services, including a worker without a Master. */
+export function setLogin(
+  environment: LoginEnvironment,
+  enabled: boolean,
+  system = {
+    env: process.env,
+    executable: process.execPath,
+    register: (settings: Electron.Settings) => Electron.app.setLoginItemSettings(settings),
+  },
+) {
+  if (!environment.isPackaged) {
+    if (enabled) throw new Error("Start at sign-in is available in installed builds.");
+    return;
+  }
+  if (environment.platform === "linux") {
+    const config =
+      system.env.XDG_CONFIG_HOME || NodePath.join(environment.homeDirectory, ".config");
+    if (!NodePath.isAbsolute(config))
+      throw new Error("Start at sign-in requires an absolute config directory.");
+    const folder = NodePath.join(config, "autostart");
+    const file = NodePath.join(folder, "echo-desktop.desktop");
+    if (!enabled) return NodeFS.rmSync(file, { force: true });
+    const executable = system.env.APPIMAGE || system.executable;
+    if (!NodePath.isAbsolute(executable) || /[\r\n]/u.test(executable))
+      throw new Error("Invalid desktop executable path.");
+    // Desktop Entry string unescaping happens before Exec argument parsing.
+    const escaped = executable
+      .replace(/["\\$`]/gu, "\\$&")
+      .replaceAll("\\", "\\\\")
+      .replaceAll("%", "%%");
+    NodeFS.mkdirSync(folder, { recursive: true, mode: 0o700 });
+    atomicWrite(
+      file,
+      '[Desktop Entry]\nType=Application\nName=Echo\nExec="' + escaped + '" --echo-login\n',
+    );
+  } else {
+    system.register(
+      environment.platform === "win32"
+        ? { openAtLogin: enabled, args: ["--echo-login"] }
+        : { openAtLogin: enabled },
+    );
+  }
+}
+
+export function commitServiceChange(
+  environment: LoginEnvironment,
+  current: Registry,
+  next: Registry,
+  register = (enabled: boolean) => setLogin(environment, enabled),
+) {
+  const changed = loginEnabled(current) !== loginEnabled(next);
+  if (changed) register(loginEnabled(next));
+  try {
+    saveRegistry(environment.stateDir, next);
+  } catch (error) {
+    if (changed) register(loginEnabled(current));
+    throw error;
+  }
+}

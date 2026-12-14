@@ -288,6 +288,9 @@ describe("Space scope", () => {
       }));
       expect(filterThreadsForSpace(state, threads, null, true)).toEqual([threads[1]]);
       expect(filterWorkT3Projects(state, projects, threads)).toEqual([projects[1]]);
+      const separate = { ...state, otherWorkspaceHosts: new Set<string>([ENV_WORKER]) };
+      expect(filterThreadsForSpace(separate, threads, null, true)).toEqual([]);
+      expect(filterWorkT3Projects(separate, projects, threads)).toEqual([]);
     });
 
     it("excludes archived projects, Master orchestrator, and widget-builder workspaces while keeping work repos", () => {

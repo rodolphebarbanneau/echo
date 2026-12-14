@@ -1104,6 +1104,98 @@ describe("OrchestrationEngine End-to-End Scenarios", () => {
     expect(h.engine.store.getGoal(goal.id)?.status).toBe("active");
   });
 
+  it("binds workspace metadata and a single writer to the native host identity", async () => {
+    const h = createScenarioHarness();
+    const { engine } = h;
+    await engine.start();
+    const dbPath = Path.join(h.tmpDir, "echo.sqlite");
+    const workspace = { mutationId: "rename", name: "Team", icon: "🚀" };
+    await expect(
+      engine.handleRpc(READONLY_USER, ECHO_RPC_METHODS.workspaceUpdate, workspace),
+    ).rejects.toThrow(/requires scope/);
+    await expect(
+      engine.handleRpc(ADMIN_USER, ECHO_RPC_METHODS.workspaceUpdate, workspace),
+    ).resolves.toEqual({ name: "Team", icon: "🚀" });
+    expect(engine.store.getSnapshot().workspace).toEqual({ name: "Team", icon: "🚀" });
+    expect(() => new OrchestrationEngine({ host: engine.host, dbPath })).toThrow(
+      /lock this Echo workspace/,
+    );
+    engine.stop();
+    expect(
+      () =>
+        new OrchestrationEngine({
+          host: { ...engine.host, masterEnvironmentId: "wrong_host" as EnvironmentId },
+          dbPath,
+        }),
+    ).toThrow(/different host/);
+    const next = createScenarioHarness({ dbPath });
+    await next.engine.start();
+    await expect(
+      next.engine.handleRpc(READONLY_USER, ECHO_RPC_METHODS.hello, {}),
+    ).resolves.toMatchObject({
+      workspaceName: "Team",
+      workspaceIcon: "🚀",
+      permissions: READONLY_USER.scopes,
+      canAddMachine: false,
+    });
+  });
+
+  it("only lets an explicitly authorized device add one newly identified execution machine", async () => {
+    const { engine } = createScenarioHarness();
+    await engine.start();
+    const invitation = (await engine.handleRpc(ADMIN_USER, ECHO_RPC_METHODS.fleetEnrolDevice, {
+      label: "Office laptop",
+      mutationId: "invite-laptop",
+      allowExecution: true,
+    })) as { device: { id: string } };
+    const user: EchoAuthenticatedUser = {
+      sessionId: "paired",
+      subject: `echo-device:${invitation.device.id}`,
+      scopes: [AuthOrchestrationReadScope, AuthOrchestrationOperateScope],
+    };
+    const machine = {
+      pairingUrl: "https://worker.test/pair#token=redact-me",
+      expectedEnvironmentId: "env_worker_a",
+    };
+    await expect(engine.handleRpc(user, ECHO_RPC_METHODS.hello, {})).resolves.toMatchObject({
+      canAddMachine: true,
+    });
+    await expect(
+      engine.handleRpc(user, ECHO_RPC_METHODS.fleetEnrolDevice, { label: "Other" }),
+    ).rejects.toThrow(/requires scope/);
+    for (const host of ["127.0.0.1", "localhost.", "[::1]", "[::ffff:127.0.0.1]"]) {
+      const local = { ...machine, pairingUrl: `http://${host}/pair#token=redact-me` };
+      await expect(
+        engine.handleRpc({ ...user, directLoopback: true }, ECHO_RPC_METHODS.fleetAddWorker, local),
+      ).rejects.toThrow(/local workspace administrator/);
+      await expect(
+        engine.handleRpc(ADMIN_USER, ECHO_RPC_METHODS.fleetAddWorker, local),
+      ).rejects.toThrow(/local workspace administrator/);
+    }
+    await expect(
+      engine.handleRpc(user, ECHO_RPC_METHODS.fleetAddWorker, {
+        ...machine,
+        expectedEnvironmentId: "unexpected",
+      }),
+    ).rejects.toThrow(/identity mismatch/);
+    await expect(
+      engine.handleRpc(user, ECHO_RPC_METHODS.fleetAddWorker, machine),
+    ).resolves.toMatchObject({ environmentId: "env_worker_a" });
+    await expect(engine.handleRpc(user, ECHO_RPC_METHODS.hello, {})).resolves.toMatchObject({
+      canAddMachine: false,
+    });
+    await expect(engine.handleRpc(user, ECHO_RPC_METHODS.fleetAddWorker, machine)).rejects.toThrow(
+      /requires scope/,
+    );
+    const events = engine.store.getSnapshot().recentActivity;
+    expect(events.some((e) => e.verb === "workspace.request_failed")).toBe(true);
+    expect(JSON.stringify(events)).not.toContain("redact-me");
+    await engine.handleRpc(ADMIN_USER, ECHO_RPC_METHODS.fleetRevokeDevice, {
+      deviceId: invitation.device.id,
+    });
+    await expect(engine.handleRpc(user, ECHO_RPC_METHODS.hello, {})).rejects.toThrow(/revoked/);
+  });
+
   it("RPC enforces T3 scopes, mutation idempotency, and Fleet enrolment + revocation", async () => {
     const h = createScenarioHarness();
     await h.engine.start();
@@ -1138,7 +1230,7 @@ describe("OrchestrationEngine End-to-End Scenarios", () => {
     });
     expect(h.secrets.get("echo.worker.token.env_worker_a")).toBe("secret_worker_tok");
 
-    // Device enrolment & single-step revocation across Master + worker WITHOUT revoking caller admin session!
+    // Adding a device grants no direct worker access.
     const enrolled = (await h.engine.handleRpc(ADMIN_USER, ECHO_RPC_METHODS.fleetEnrolDevice, {
       mutationId: "dev_1",
       label: "Laptop",
@@ -1146,7 +1238,7 @@ describe("OrchestrationEngine End-to-End Scenarios", () => {
       readonly device: { readonly id: string; readonly masterSessionId: string };
       readonly credentials: ReadonlyArray<unknown>;
     };
-    expect(enrolled.credentials).toHaveLength(2); // Master + Worker
+    expect(enrolled.credentials).toHaveLength(1);
     expect(enrolled.device.masterSessionId).not.toBe(ADMIN_USER.sessionId);
 
     await h.engine.handleRpc(ADMIN_USER, ECHO_RPC_METHODS.fleetRevokeDevice, {
@@ -1155,7 +1247,7 @@ describe("OrchestrationEngine End-to-End Scenarios", () => {
     });
     expect(h.revokedSessions).toContain(`master:${enrolled.device.masterSessionId}`);
     expect(h.revokedSessions).not.toContain("master:sess_admin");
-    expect(h.revokedSessions).toContain("env_worker_a:worker_sess_99");
+    expect(h.revokedSessions).not.toContain("env_worker_a:worker_sess_99");
   });
 
   it("retains a saved answer and opens delivery recovery without repeating an uncertain effect", async () => {

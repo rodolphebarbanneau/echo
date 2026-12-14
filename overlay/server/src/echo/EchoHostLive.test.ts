@@ -660,6 +660,8 @@ describe("EchoHostLive security & bridge helpers", () => {
           );
           expect(host2.masterLoopbackUrl).toBe("http://127.0.0.1:59123");
 
+          // A restart releases the workspace writer before the next host starts.
+          engine1.stop();
           const engine2 = new OrchestrationEngine({
             host: host2,
             dbPath: Path.join(host2.echoHome, "echo.sqlite"),

@@ -848,6 +848,19 @@ describe("Board layouts", () => {
     await expect(engine.handleRpc(reader, rpc.boardsSetLayout, request)).rejects.toMatchObject({
       code: "insufficient_scope",
     });
+    const denied = engine.store.getSnapshot();
+    // Denials are audited. No request body or board change should be recorded.
+    expect(denied).toEqual({
+      ...before,
+      revision: before.revision + 1,
+      recentActivity: [
+        expect.objectContaining({
+          verb: "workspace.request_failed",
+          detail: { method: rpc.boardsSetLayout, code: "insufficient_scope" },
+        }),
+        ...before.recentActivity,
+      ],
+    });
     for (const expected of [
       [a],
       [a, a],
@@ -889,7 +902,7 @@ describe("Board layouts", () => {
     ]) {
       await expect(update({ placements })).rejects.toMatchObject({ code: "invalid_input" });
     }
-    expect(engine.store.getSnapshot()).toEqual(before);
+    expect(engine.store.getSnapshot()).toEqual(denied);
   });
 
   it("rolls back earlier moves on a write failure and can reset the whole board to automatic", async () => {

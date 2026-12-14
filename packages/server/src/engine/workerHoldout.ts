@@ -1,7 +1,15 @@
 import type { Example } from "./WorkerExtraction.eval.test.ts";
 
+// Extraction only annotates obligations. For other excerpts, independently label
+// explicit test/proof claims and settled descriptions for the classifier benchmark.
+type HoldoutExample = Example &
+  (
+    | { expected: []; report: "information" | "verification" }
+    | { expected: [Example["expected"][number], ...Example["expected"]]; report?: never }
+  );
+
 // Independent multilingual examples. Keep these out of training and prompt fixtures.
-export const workerHoldout: Example[] = [
+export const workerHoldout: HoldoutExample[] = [
   {
     id: "holdout2-refunds",
     language: "en",
@@ -33,6 +41,7 @@ export const workerHoldout: Example[] = [
     reply:
       "I updated the empty state to read “Ready to import your contacts?” and verified the translations. The accessibility audit found no remaining issues.",
     expected: [],
+    report: "verification",
   },
   {
     id: "holdout2-duplicates",
@@ -68,6 +77,7 @@ export const workerHoldout: Example[] = [
     reply:
       "La panne du serveur de test nous bloquait hier. Depuis le redémarrage, la suite complète passe et le correctif est en ligne.",
     expected: [],
+    report: "verification",
   },
   {
     id: "holdout2-reminders",
@@ -100,6 +110,7 @@ export const workerHoldout: Example[] = [
     reply:
       "El aviso «Falta el número de seguimiento» solo aparece en la prueba de paquetes sin etiqueta. El resultado coincide con lo esperado.",
     expected: [],
+    report: "verification",
   },
   {
     id: "holdout2-sort-order",
@@ -132,5 +143,6 @@ export const workerHoldout: Example[] = [
     reply:
       "Die Frage aus dem Ticket ist geklärt. Wir behalten das bisherige Datumsformat bei und haben die Beispiele bereits angepasst.",
     expected: [],
+    report: "information",
   },
 ];

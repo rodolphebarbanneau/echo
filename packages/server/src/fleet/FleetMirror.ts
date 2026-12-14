@@ -39,6 +39,7 @@ function readable(env: FleetEnvironment | null): env is FleetEnvironment {
   return (
     !!env &&
     env.status !== "removed" &&
+    env.status !== "revocation_pending" &&
     (env.role === "master" || env.scopes.includes(AuthOrchestrationReadScope))
   );
 }
@@ -132,7 +133,7 @@ export class FleetMirror {
   }
 
   async pollAll(): Promise<void> {
-    const envs = this.store.listEnvironments().filter((e) => e.status !== "removed");
+    const envs = this.store.listEnvironments().filter(readable);
     await Promise.all(envs.map((env) => this.pollEnvironment(env.environmentId)));
   }
 

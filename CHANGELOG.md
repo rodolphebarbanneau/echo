@@ -2,6 +2,25 @@
 
 All notable changes to Echo are documented in this file.
 
+## [0.1.0-alpha.9] - 2026-12-14
+
+### Workspaces and onboarding
+
+- Choose where to host a workspace, connect to an existing one, or set up a computer for execution. Setup can resume after a restart. Connecting an agent is optional.
+- Switch workspaces from the avatar menu in both standard and Orbit views. Each workspace keeps its own data, navigation and active drafts.
+- Manage multiple local hosts in **Settings → Workspaces**. Back up or restore workspace data, choose startup behavior and recover archived hosts. On Windows and Linux you can keep hosting after closing the main window.
+- Set up a separate Docker host from the server or over SSH. Echo checks that the public address reaches the expected machine.
+
+### Machines and access
+
+- Manage machines in T3 Code’s native Environments map and list. Device access and workspace execution have independent permissions. A failed execution setup preserves a working device connection.
+- Invite devices even when an execution machine is offline. Echo tracks unfinished revocations and can identify the exact execution session for an administrator to revoke.
+- Fixed workspace navigation loops, stale setup after switching windows and accidental changes to execution consent.
+
+### Upgrading
+
+Back up existing host and T3 data before upgrading. Keep each workspace paired with its original T3 identity. Echo migrates the saved workspace selection and offers recovery if the configuration is damaged. See the [workspace guide](docs/workspaces.md).
+
 ## [0.1.0-alpha.8] - 2026-12-13
 
 **Upgrading from Alpha 7** — Back up the Master and update it first. On startup, the Master upgrades SQLite from schema 13 to 17. Keep the backup and check pending deliveries before any rollback. See the [upgrade guide](docs/space-upgrade.md).

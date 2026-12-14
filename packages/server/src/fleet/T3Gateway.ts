@@ -204,7 +204,10 @@ export interface OrchestratorWakeNotification {
  * Implemented by T3GatewayLive in production and FakeT3Gateway in scenario tests.
  */
 export interface T3Gateway {
-  readonly redeemPairingUrl: (pairingUrl: string) => Promise<{
+  readonly redeemPairingUrl: (
+    pairingUrl: string,
+    expectedEnvironmentId?: EnvironmentId,
+  ) => Promise<{
     readonly environmentId: EnvironmentId;
     readonly endpointUrl: string;
     readonly name: string;
@@ -218,7 +221,11 @@ export interface T3Gateway {
     readonly environmentId: EnvironmentId;
     readonly scopes: ReadonlyArray<AuthEnvironmentScope>;
     readonly label: string;
-  }) => Promise<{ readonly pairingUrl: string; readonly sessionId: string }>;
+  }) => Promise<{
+    readonly pairingUrl: string;
+    readonly sessionId: string;
+    readonly expiresAt?: string;
+  }>;
 
   readonly revokeWorkerSession: (
     environmentId: EnvironmentId,
@@ -229,6 +236,11 @@ export interface T3Gateway {
   ) => Promise<boolean>;
 
   readonly revokeCurrentWorkerSession?: (environmentId: EnvironmentId) => Promise<boolean>;
+  readonly revokeRetiredCredential?: (
+    endpointUrl: string,
+    token: string,
+    environmentId: EnvironmentId,
+  ) => Promise<boolean>;
 
   readonly pollShellDelta: (
     environmentId: EnvironmentId,

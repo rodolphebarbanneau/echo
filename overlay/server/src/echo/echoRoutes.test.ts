@@ -156,7 +156,13 @@ describe("echoRoutes loopback, auth header, query parsing & HTTP routes", () => 
       readonly scopes: ReadonlyArray<AuthEnvironmentScope>;
     } | null = null;
 
+    const revoked: AuthSessionId[] = [];
     const mockAuthLayer = Layer.succeed(EnvironmentAuth.EnvironmentAuth, {
+      revokeSession: (id: AuthSessionId) =>
+        Effect.sync(() => {
+          revoked.push(id);
+          return true;
+        }),
       authenticateHttpRequest: () =>
         mockAuthSession
           ? Effect.succeed({
@@ -300,6 +306,26 @@ describe("echoRoutes loopback, auth header, query parsing & HTTP routes", () => 
           const text = new TextDecoder().decode(firstChunk.value);
           sseCtrl.abort();
           expect(text).toContain('"type":"snapshot"');
+
+          // A worker can retire only its own execution credential. Browser
+          // cookies, cross-origin requests and a forged target are ignored.
+          const retire = (headers: Record<string, string>) =>
+            Effect.promise(() =>
+              fetch(`${baseUrl}/api/echo/session/revoke`, {
+                method: "POST",
+                headers,
+                body: JSON.stringify({ sessionId: "another-session" }),
+              }),
+            );
+          const bearer = { authorization: "Bearer execution" };
+          expect((yield* retire({ cookie: "session=browser" })).status).toBe(403);
+          expect((yield* retire({ ...bearer, origin: "https://example.test" })).status).toBe(403);
+          expect(revoked).toEqual([]);
+          expect((yield* retire(bearer)).status).toBe(200);
+          expect(revoked).toEqual(["sess_op"]);
+          mockAuthSession = null;
+          expect((yield* retire(bearer)).status).toBe(401);
+          expect(revoked).toEqual(["sess_op"]);
         }).pipe(
           Effect.provide(
             Layer.mergeAll(mockAuthLayer, NodeHttpServer.layerTest, NodeServices.layer),

@@ -1,0 +1,133 @@
+import type { EnvironmentId } from "@echo/contracts";
+import { describe, expect, it } from "vite-plus/test";
+import {
+  PROFILE_KEY,
+  LEGACY_KEY,
+  emptyProfile,
+  parseProfile,
+  readProfile,
+  recoverProfile,
+  resumableSetup,
+  safeLocation,
+  windowSelection,
+  withEntry,
+  writeProfile,
+} from "./workspaceRegistry";
+
+const local = "env-local" as EnvironmentId;
+const remote = "env-remote" as EnvironmentId;
+function device() {
+  const values = new Map<string, string>();
+  return {
+    setItem(key: string, value: string) {
+      values.set(key, value);
+    },
+    removeItem(key: string) {
+      values.delete(key);
+    },
+    getItem(key: string) {
+      return values.get(key) ?? null;
+    },
+  };
+}
+
+describe("workspace profile", () => {
+  it("starts unconfigured and does not manufacture a host", () => {
+    const storage = device();
+    expect(readProfile(storage)).toEqual(emptyProfile);
+    expect(storage.getItem(PROFILE_KEY)).toBeNull();
+  });
+
+  it("backs up an existing remote selection before migrating and recovers after interruption", () => {
+    const storage = device();
+    const previous = JSON.stringify({
+      state: { preferredMasterEnvironmentId: remote },
+      version: 1,
+    });
+    storage.setItem(LEGACY_KEY, previous);
+    const migrated = readProfile(storage);
+    expect(storage.getItem(LEGACY_KEY + ".backup")).toBe(previous);
+    expect(storage.getItem(LEGACY_KEY)).toBeNull();
+    expect(migrated.selected).toBe(remote);
+    storage.setItem(LEGACY_KEY, previous);
+    expect(readProfile(storage)).toEqual(migrated);
+    expect(storage.getItem(LEGACY_KEY)).toBeNull();
+    const both = withEntry(migrated, local, { name: "Personal" });
+    writeProfile(storage, both);
+    expect(readProfile(storage).selected).toBe(remote);
+    expect(windowSelection(both, local)).toBe(local);
+    expect(windowSelection(both, null)).toBe(remote);
+    expect(windowSelection(both, "unknown")).toBe(remote);
+  });
+
+  it("restores only known locations and never copies invitation data", () => {
+    for (const unsafe of [
+      "//server",
+      "/echo#token=private",
+      "/pair",
+      "/echo?pair=abc",
+      "/echo/../pair",
+      "https://example.test/",
+    ]) {
+      expect(safeLocation(unsafe)).toBe("/echo");
+    }
+    const a = withEntry(emptyProfile, local, { path: "/echo/orbit" });
+    const b = withEntry(a, remote, { path: "/echo/spaces/one" });
+    expect(withEntry(b, local, { name: "Renamed" }).entries.map((entry) => entry.path)).toEqual([
+      "/echo/orbit",
+      "/echo/spaces/one",
+    ]);
+  });
+
+  it("round trips restart intents using stable IDs and no credentials", () => {
+    const storage = device();
+    for (const kind of ["create", "verify", "enroll", "agents"] as const) {
+      const setup =
+        kind === "create" ? { kind, id: local, name: "Personal" } : { kind, id: remote };
+      writeProfile(storage, { ...emptyProfile, setup });
+      expect(readProfile(storage).setup).toEqual(setup);
+    }
+  });
+
+  it("only resumes access setup on the intended host and never from a recovered list", () => {
+    const storage = device();
+    const setup = { kind: "enroll", id: remote } as const;
+    expect(resumableSetup(setup, local)).toBeNull();
+    expect(resumableSetup(setup, remote)).toEqual(setup);
+    expect(resumableSetup({ kind: "agents", id: remote }, null)).toBeNull();
+    expect(resumableSetup({ kind: "verify", id: remote }, local)).toEqual({
+      kind: "verify",
+      id: remote,
+    });
+    const saved = { ...withEntry(emptyProfile, remote, {}), selected: remote };
+    writeProfile(storage, { ...saved, setup });
+    writeProfile(storage, saved);
+    storage.setItem(PROFILE_KEY, "{");
+    expect(recoverProfile(storage, false)).toEqual(saved);
+  });
+
+  it("never overwrites a malformed or newer profile, or resolves an unknown selection as fresh", () => {
+    const storage = device();
+    for (const invalid of [
+      "{",
+      "null",
+      '{"version":3}',
+      JSON.stringify({ ...emptyProfile, selected: local }),
+    ]) {
+      storage.setItem(PROFILE_KEY, invalid);
+      expect(() => readProfile(storage)).toThrow();
+      expect(() => writeProfile(storage, emptyProfile)).toThrow();
+      expect(storage.getItem(PROFILE_KEY)).toBe(invalid);
+    }
+    expect(recoverProfile(storage, true).detached).toBe(true);
+    const saved = withEntry(emptyProfile, local, {});
+    expect(() =>
+      parseProfile(JSON.stringify({ ...saved, entries: [...saved.entries, ...saved.entries] })),
+    ).toThrow();
+    writeProfile(storage, saved);
+    writeProfile(storage, withEntry(saved, remote, {}));
+    storage.removeItem(PROFILE_KEY);
+    expect(() => readProfile(storage)).toThrow();
+    expect(recoverProfile(storage, false)).toEqual(saved);
+  });
+});

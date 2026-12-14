@@ -5,6 +5,7 @@
 import { lazy } from "react";
 
 export { cn, newMessageId, newThreadId, normalizeSearchText, randomUUID } from "~/lib/utils";
+export { welcomeAgentState } from "~/onboarding/welcomePage.logic";
 export { workspaceAreaProps } from "~/lib/workspaceFocus";
 export { useOwnerWindow } from "~/lib/ownerWindow";
 export { PanelLayoutControls } from "~/components/chat/PanelLayoutControls";
@@ -476,3 +477,10 @@ export {
 } from "~/speech/useTextFieldSpeech";
 export { filterSearchableThreads } from "@t3tools/client-runtime/state/thread-search";
 export { useThreadSearch } from "~/state/queries";
+
+// Machine setup uses the same address ordering and one-time credential issuer as native settings.
+export { linkableMachines } from "@t3tools/client-runtime/link-request";
+export { authEnvironment } from "~/state/auth";
+export { readEnvironmentScope, readEnvironmentScopeDenied, useEnvironmentSessionState } from "~/state/session";
+export { resolveDesktopPairingUrl } from "~/components/settings/pairingUrls";
+export { parsePairingUrlFields } from "~/components/settings/ConnectionsSettings.logic";

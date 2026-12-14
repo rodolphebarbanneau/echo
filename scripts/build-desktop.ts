@@ -167,7 +167,7 @@ function replaceExactOrThrow(source: string, find: string, replace: string, labe
  * `.build/t3code/scripts/` so `upstream/t3code` stays untouched
  * and every Echo packaging identity & updater guard is asserted deterministically.
  */
-function generateEchoDesktopArtifactScript(upstreamSource: string): string {
+export function generateEchoDesktopArtifactScript(upstreamSource: string): string {
   let src = upstreamSource.replace(/\r\n/g, "\n");
 
   // 1. App identity, artifact names, product names, and updater safety
@@ -231,6 +231,21 @@ function generateEchoDesktopArtifactScript(upstreamSource: string): string {
   );
 
   // 2. macOS Info.plist, unsigned marker & URL schemes
+  // Developer ID signing and notarization do not require T3's associated
+  // domains. Only request restricted passkey entitlements with Echo's own
+  // profile. If configured, retain upstream's full profile validation.
+  src = replaceExactOrThrow(
+    src,
+    'const configuredMacPasskeySigning =\n    options.platform === "mac" && options.signed',
+    'const configuredMacPasskeySigning =\n    options.platform === "mac" && options.signed && process.env.T3CODE_MACOS_PROVISIONING_PROFILE?.trim()',
+    "optional macOS passkey profile",
+  );
+  src = replaceExactOrThrow(
+    src,
+    '...(signed ? { sign: path.join(repoRoot, "scripts/sign-macos.ts") } : {}),',
+    '...(signed ? { sign: path.join(repoRoot, "scripts/sign-macos.ts"), notarize: true, hardenedRuntime: true } : {}),',
+    "Developer ID signing and notarization",
+  );
   src = replaceExactOrThrow(
     src,
     '...(platform === "mac" ? MAC_APPLE_SPEECH_EXTRA_RESOURCES : []),',
@@ -1034,4 +1049,4 @@ async function main(): Promise<void> {
   }
 }
 
-await main();
+if (import.meta.main) await main();

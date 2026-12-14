@@ -51,13 +51,7 @@ diff --git a/apps/web/src/components/settings/settingsSearch.ts b/apps/web/src/c
 +    cloudOnly: true,
      title: msg("Guest links"),
      to: "/settings/labs",
-@@ -1636,4 +1644,5 @@
-   {
-     id: "linked-environments",
-+    cloudOnly: true,
-     peerLinksOnly: true,
-     title: msg("Linked environments"),
-@@ -1696,4 +1705,6 @@
+@@ -1696,4 +1704,6 @@
    "/settings/diagnostics": "environment",
    "/settings/projects": "project",
 +  "/settings/spaces": null,

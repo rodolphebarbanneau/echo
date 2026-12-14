@@ -73,8 +73,20 @@ const CHECKS: ReadonlyArray<{
   },
   {
     file: "src/routes/welcome.tsx",
-    mustContain: ['to="/echo"'],
-    mustNotContain: ["WelcomePage"],
+    // The native provider and project steps remain available by explicit
+    // navigation. Only Echo's workspace picker owns the first-run screen.
+    mustContain: ["return <WorkspaceWelcome", 'to: "/echo"', "Continue without an agent"],
+    mustNotContain: ['<Navigate to="/echo"', "Welcome to T3 Code"],
+  },
+  {
+    file: "src/echo/workspaces/WorkspaceWelcome.tsx",
+    mustContain: [
+      "Welcome to Echo",
+      "/echo-app-icon.svg",
+      "Create a workspace",
+      "Connect to a workspace",
+    ],
+    mustNotContain: ["Welcome to T3 Code", "t3-black-web-apple-touch-180.png"],
   },
 ];
 

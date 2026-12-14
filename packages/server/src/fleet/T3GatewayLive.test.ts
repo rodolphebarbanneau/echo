@@ -108,6 +108,7 @@ describe("T3GatewayLive against real T3 Code HTTP endpoints", () => {
         expect(params.get("subject_token_type")).toBe(AuthEnvironmentBootstrapTokenType);
         expect(params.get("requested_token_type")).toBe(AuthAccessTokenType);
         expect(params.get("client_device_type")).toBe("bot");
+        expect(params.get("scope")).toBe("orchestration:read orchestration:operate");
         res.end(
           JSON.stringify({
             access_token: "live_worker_access_token",
@@ -299,7 +300,11 @@ describe("T3GatewayLive against real T3 Code HTTP endpoints", () => {
 
     const gateway = new T3GatewayLive(host, store);
 
-    // 1. redeemPairingUrl -> POST /oauth/token + GET /.well-known/t3/environment
+    // Verify the stable identity before presenting a single-use token.
+    await expect(
+      gateway.redeemPairingUrl(`${baseUrl}/pair#token=wrong`, "different" as EnvironmentId),
+    ).rejects.toThrow(/identity mismatch/);
+    expect(requests.map((request) => request.url)).not.toContain("/oauth/token");
     const redeemed = await gateway.redeemPairingUrl(`${baseUrl}/pair?token=bootstrap_secret_123`);
     expect(redeemed.environmentId).toBe("env_real_worker");
     expect(redeemed.name).toBe("Mac Studio");
@@ -331,7 +336,7 @@ describe("T3GatewayLive against real T3 Code HTTP endpoints", () => {
       label: "Echo device: iPhone",
     });
     expect(cred.sessionId).toBe("pair_link_99");
-    expect(cred.pairingUrl).toBe(`${baseUrl}/pair?token=one_time_cred_xyz`);
+    expect(cred.pairingUrl).toBe(`${baseUrl}/pair#token=one_time_cred_xyz`);
 
     // 3. revokeWorkerSession -> POST /api/auth/clients/revoke (and fallback to pairing-links/revoke)
     expect(await gateway.revokeWorkerSession(redeemed.environmentId, "sess_worker_55")).toBe(true);

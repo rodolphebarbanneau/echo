@@ -52,18 +52,20 @@ export interface EchoContextValue {
   readonly activeMasterLabel: string;
   /** True when Echo Master is running on a remote server rather than this computer. */
   readonly activeMasterIsRemote: boolean;
-  /** User's explicit Master pin (`null` = Auto). */
-  readonly preferredMasterEnvironmentId: EnvironmentId | null;
-  /** Pin a specific connected environment (e.g. a VPS) as Echo Master, or `null` for Auto. */
-  readonly setPreferredMasterEnvironmentId: (environmentId: EnvironmentId | null) => void;
   /** Live Echo Master probe results per connected T3 environment. */
   readonly masterProbes: ReadonlyMap<EnvironmentId, EchoMasterProbeInfo>;
   /** Local desktop server role (`master` | `worker` | `off`). */
   readonly localRole: EchoLocalRole;
   /** Re-probe all connected T3 environments to detect which servers run Echo Master. */
   readonly refreshMasterProbes: () => Promise<void>;
-  readonly rpc: <TResult>(method: EchoRpcMethod, payload?: Record<string, unknown>) => Promise<TResult>;
-  readonly mutate: <TResult>(method: EchoRpcMethod, payload?: Record<string, unknown>) => Promise<TResult>;
+  readonly rpc: <TResult>(
+    method: EchoRpcMethod,
+    payload?: Record<string, unknown>,
+  ) => Promise<TResult>;
+  readonly mutate: <TResult>(
+    method: EchoRpcMethod,
+    payload?: Record<string, unknown>,
+  ) => Promise<TResult>;
   readonly refreshSnapshot: () => Promise<void>;
   readonly retryConnection: () => Promise<void>;
 }
@@ -152,8 +154,6 @@ function EchoConnectionSession({
   activeTargetPreparedUrl,
   primaryEnvironmentId,
   candidates,
-  preferredMasterEnvironmentId,
-  setPreferredMasterEnvironmentId,
   masterProbes,
   localRole,
   refreshMasterProbes,
@@ -163,24 +163,39 @@ function EchoConnectionSession({
   readonly activeTargetPreparedUrl: string | null;
   readonly primaryEnvironmentId: EnvironmentId | null;
   readonly candidates: ReadonlyArray<EchoMasterCandidate>;
-  readonly preferredMasterEnvironmentId: EnvironmentId | null;
-  readonly setPreferredMasterEnvironmentId: (environmentId: EnvironmentId | null) => void;
   readonly masterProbes: ReadonlyMap<EnvironmentId, EchoMasterProbeInfo>;
   readonly localRole: EchoLocalRole;
   readonly refreshMasterProbes: () => Promise<void>;
   readonly children: ReactNode;
 }) {
-  const [connection] = useState(() => new EchoConnection(buildTransportForTarget(resolvedTarget)));
+  const [connection] = useState(
+    () =>
+      new EchoConnection(
+        buildTransportForTarget(resolvedTarget),
+        resolvedTarget.kind === "environment" ? resolvedTarget.environmentId : undefined,
+      ),
+  );
   const [state, setState] = useState<EchoClientState>(() => emptyEchoState());
 
+  // A saved secondary commonly appears several ticks after the router. Wait
+  // for its native connection before reporting an offline workspace.
+  const [waitForCatalog] = useState(
+    () =>
+      resolvedTarget.kind === "environment" &&
+      !resolvedTarget.isPrimary &&
+      activeTargetPreparedUrl === null,
+  );
+  const disabled = resolvedTarget.kind === "none";
   useEffect(() => {
     const unsub = connection.subscribe((next) => setState(next));
-    void connection.start();
+    const deadline = waitForCatalog ? setTimeout(() => void connection.start(), 12_000) : null;
+    if (!disabled && !waitForCatalog) void connection.start();
     return () => {
+      if (deadline !== null) clearTimeout(deadline);
       unsub();
       connection.stop();
     };
-  }, [connection]);
+  }, [connection, disabled, waitForCatalog]);
 
   // Immediately reconnect when the targeted Master environment's PreparedConnection comes online.
   useEffect(() => {
@@ -207,9 +222,21 @@ function EchoConnectionSession({
     state.hello?.masterEnvironmentId ??
     (resolvedTarget.kind === "environment"
       ? resolvedTarget.environmentId
-      : primaryEnvironmentId);
+      : resolvedTarget.kind === "none"
+        ? null
+        : primaryEnvironmentId);
 
-  const layout = useMasterLayout(activeMasterEnvironmentId, state);
+  const entries = useEchoMasterStore((s) => s.profile.entries);
+  const [hostIds] = useState(
+    () => window.desktopBridge?.getEchoHosts?.().hosts.map((host) => host.environmentId) ?? [],
+  );
+  const hosts = new Set<string>([...hostIds, ...entries.map((entry) => entry.id)]);
+  for (const [id, info] of masterProbes) if (info.status === "master") hosts.add(id);
+  if (activeMasterEnvironmentId) hosts.delete(activeMasterEnvironmentId);
+  // A native connection or execution grant does not make another workspace's
+  // private Orchestrator threads part of this workspace.
+  const scoped = hosts.size ? { ...state, otherWorkspaceHosts: hosts } : state;
+  const layout = useMasterLayout(activeMasterEnvironmentId, scoped);
   const activeMasterEnvRecord = activeMasterEnvironmentId
     ? (state.environments.get(activeMasterEnvironmentId) ?? null)
     : null;
@@ -230,17 +257,17 @@ function EchoConnectionSession({
   return (
     <EchoContext
       value={{
-        state,
+        state: scoped,
         layout,
         status: state.status,
         isInitialLoading:
-          !state.hydrated && (state.status === "disconnected" || state.status === "connecting"),
+          !disabled &&
+          !state.hydrated &&
+          (state.status === "disconnected" || state.status === "connecting"),
         error: state.error,
         activeMasterEnvironmentId,
         activeMasterLabel,
         activeMasterIsRemote,
-        preferredMasterEnvironmentId,
-        setPreferredMasterEnvironmentId,
         masterProbes,
         localRole,
         refreshMasterProbes,
@@ -256,8 +283,8 @@ export function EchoProvider({ children }: { readonly children: ReactNode }) {
   const { environments } = useEnvironments();
   const primaryEnvironmentId = usePrimaryEnvironmentId();
   const preferredMasterEnvironmentId = useEchoMasterStore((s) => s.preferredMasterEnvironmentId);
-  const setPreferredMasterEnvironmentId = useEchoMasterStore(
-    (s) => s.setPreferredMasterEnvironmentId,
+  const blocked = useEchoMasterStore(
+    (s) => s.damaged || (s.profile.detached && !s.preferredMasterEnvironmentId),
   );
 
   const localEnvironmentDisabled = isLocalEnvironmentDisabled();
@@ -305,13 +332,16 @@ export function EchoProvider({ children }: { readonly children: ReactNode }) {
     });
   }, [connectedEnvSignature, probedKeys]);
 
-  const resolvedTarget = resolveEffectiveEchoMasterTarget({
-    preferredMasterEnvironmentId,
-    candidates,
-    probes: masterProbes,
-    localEnvironmentDisabled,
-    localRole,
-  });
+  const resolvedTarget: ResolvedEchoMasterTarget = blocked
+    ? { kind: "none", reason: "Choose a workspace." }
+    : resolveEffectiveEchoMasterTarget({
+        preferredMasterEnvironmentId,
+
+        candidates,
+        probes: masterProbes,
+        localEnvironmentDisabled,
+        localRole,
+      });
   const targetKey = targetDescriptorKey(resolvedTarget);
   const targetEnvId = resolvedTarget.kind === "environment" ? resolvedTarget.environmentId : null;
   const targetPreparedOpt = usePreparedConnection(targetEnvId);
@@ -338,8 +368,6 @@ export function EchoProvider({ children }: { readonly children: ReactNode }) {
       activeTargetPreparedUrl={activeTargetPreparedUrl}
       primaryEnvironmentId={primaryEnvironmentId}
       candidates={candidates}
-      preferredMasterEnvironmentId={preferredMasterEnvironmentId}
-      setPreferredMasterEnvironmentId={setPreferredMasterEnvironmentId}
       masterProbes={masterProbes}
       localRole={localRole}
       refreshMasterProbes={refreshMasterProbes}
@@ -399,8 +427,8 @@ export function EchoOfflineBanner() {
 
   const headline =
     activeMasterEnvironmentId === null
-      ? "No Echo Master connected"
-      : `${activeMasterLabel} (Echo Master) is offline`;
+      ? "No workspace connected"
+      : `${activeMasterLabel} is offline`;
 
   return (
     <div
@@ -416,22 +444,17 @@ export function EchoOfflineBanner() {
         ) : null}
       </div>
       <div className="flex shrink-0 items-center gap-1.5">
-        <Button
-          size="xs"
-          variant="outline"
-          disabled={retrying}
-          onClick={() => void handleRetry()}
-        >
+        <Button size="xs" variant="outline" disabled={retrying} onClick={() => void handleRetry()}>
           <RefreshCwIcon className={retrying ? "size-3 animate-spin" : "size-3"} />
           <span>{retrying ? "Reconnecting…" : "Retry"}</span>
         </Button>
         <Button
           size="xs"
           variant="ghost-muted"
-          onClick={() => void navigate({ to: "/settings/connections" })}
+          onClick={() => void navigate({ to: "/settings/workspaces" })}
         >
           <ServerIcon className="size-3" />
-          <span>Choose Master</span>
+          <span>Switch workspace</span>
         </Button>
       </div>
     </div>

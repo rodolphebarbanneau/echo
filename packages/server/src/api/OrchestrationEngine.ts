@@ -3,7 +3,9 @@ import { applyProposal, assistanceProposalExpired } from "../engine/ActionPropos
 // oxlint-disable effecttsgo/global-timers -- Engine start and stop own these unref'ed maintenance intervals.
 import { epochMillis, nowIso } from "../time.ts";
 import * as Path from "node:path";
+import { isLocalLoopbackHost, normalizeHostname } from "@t3tools/shared/hostClassification";
 import {
+  AuthAccessWriteScope,
   AuthOrchestrationReadScope,
   AuthOrchestrationOperateScope,
   AuthSettingsWriteScope,
@@ -216,6 +218,16 @@ function requireRpcBoolean(payload: Record<string, unknown>, key: string): boole
   return value;
 }
 
+function workspaceText(payload: Record<string, unknown>, key: string, limit: number): string {
+  const value = requireRpcString(payload, key);
+  if ([...value].length > limit || /\p{Cc}/u.test(value))
+    throw new EchoRpcError({
+      code: "invalid_input",
+      reason: `Enter a ${key} of at most ${limit} characters.`,
+    });
+  return value;
+}
+
 function widgetPosition(value: unknown): number {
   if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) {
     throw new EchoRpcError({ code: "invalid_input", reason: "Invalid widget position." });
@@ -363,6 +375,7 @@ export class OrchestrationEngine {
 
     this.database = new OrchestrationDatabase(
       options.dbPath ?? Path.join(options.host.echoHome, "echo.sqlite"),
+      options.host.masterEnvironmentId,
     );
     this.feed = new ChangeFeed();
     this.store = new OrchestrationStore(this.database, this.feed);
@@ -792,6 +805,7 @@ export class OrchestrationEngine {
     this.wakeSnoozedActions();
 
     if (!this.disableBackgroundTimers) {
+      void this.enrolment.retryPendingRevocations().catch(() => {});
       this.wakeDispatcher.restorePending();
       void this.mirror.pollAll();
       this.mirror.start(2_500);
@@ -799,6 +813,7 @@ export class OrchestrationEngine {
       this.goalLoop.start(30_000);
       this.widgetRunner.startRefreshScheduler();
       this.maintenanceTimer = setInterval(() => {
+        void this.enrolment.retryPendingRevocations().catch(() => {});
         this.wakeDispatcher.expireDeliveredWakes();
         this.workerJobs.pump();
         this.deliveries.reconcile();
@@ -863,14 +878,31 @@ export class OrchestrationEngine {
     this.metrics.rpcCalls += 1;
     try {
       const requiredScope = ECHO_RPC_REQUIRED_SCOPES[method];
+      if (!this.enrolment.deviceAuthorized(user.subject))
+        throw new EchoRpcError({
+          code: "forbidden",
+          reason: "Access for this device has been revoked.",
+        });
       if (!requiredScope) {
         throw new EchoRpcError({ code: "not_found", reason: `Unknown Echo RPC method: ${method}` });
       }
-      if (!user.scopes.includes(requiredScope)) {
+      const delegated =
+        method === ECHO_RPC_METHODS.fleetAddWorker &&
+        !!this.enrolment.delegatedDevice(user.subject);
+      const requiredScopes =
+        method === ECHO_RPC_METHODS.fleetAddWorker
+          ? [
+              AuthOrchestrationReadScope,
+              AuthOrchestrationOperateScope,
+              ...(delegated ? [] : [requiredScope]),
+            ]
+          : [requiredScope];
+      const missingScope = requiredScopes.find((scope) => !user.scopes.includes(scope));
+      if (missingScope) {
         throw new EchoRpcError({
           code: "insufficient_scope",
-          reason: `Method "${method}" requires scope "${requiredScope}".`,
-          requiredScope,
+          reason: `Method "${method}" requires scope "${missingScope}".`,
+          requiredScope: missingScope,
         });
       }
 
@@ -894,7 +926,15 @@ export class OrchestrationEngine {
         if (cached !== null) {
           if (method === ECHO_RPC_METHODS.fleetEnrolDevice) {
             const reply = this.enrolmentReplies.get(key);
-            if (reply && this.store.getDevice(reply.device.id)?.revokedAt === null) return reply;
+            if (
+              reply &&
+              this.store.getDevice(reply.device.id)?.revokedAt === null &&
+              reply.credentials.every(
+                ({ expiresAt }) => !expiresAt || Date.parse(expiresAt) > epochMillis(),
+              )
+            )
+              return reply;
+            this.enrolmentReplies.delete(key);
             throw new EchoRpcError({
               code: "conflict",
               reason:
@@ -956,6 +996,20 @@ export class OrchestrationEngine {
       }
     } catch (err) {
       this.metrics.rpcErrors += 1;
+      if (
+        Object.hasOwn(ECHO_RPC_REQUIRED_SCOPES, method) &&
+        (ECHO_RPC_REQUIRED_SCOPES[method] === AuthAccessWriteScope ||
+          (isEchoRpcError(err) && err.code === "insufficient_scope"))
+      ) {
+        this.store.commit(
+          `user:${user.sessionId}`,
+          "workspace.request_failed",
+          "workspace",
+          this.host.masterEnvironmentId,
+          { method, code: isEchoRpcError(err) ? err.code : "unavailable" },
+          () => {},
+        );
+      }
       if (isEchoRpcError(err)) throw err;
       throw new EchoRpcError({
         code: "internal",
@@ -1339,6 +1393,9 @@ export class OrchestrationEngine {
 
     switch (method) {
       case ECHO_RPC_METHODS.hello: {
+        const workspace = this.store.getMeta<{ name: string; icon: string | null }>(
+          "workspace.display",
+        );
         const hello: EchoHello = {
           serverVersion: ECHO_SERVER_VERSION,
           apiVersion: ECHO_API_VERSION,
@@ -1355,6 +1412,14 @@ export class OrchestrationEngine {
             "widget.exec",
           ],
           masterEnvironmentId: this.host.masterEnvironmentId,
+          workspaceName: workspace?.name ?? (this.host.masterName?.trim() || "Echo"),
+          ...(workspace?.icon ? { workspaceIcon: workspace.icon } : {}),
+          permissions: user.scopes,
+          canAddMachine:
+            user.scopes.includes(AuthOrchestrationReadScope) &&
+            user.scopes.includes(AuthOrchestrationOperateScope) &&
+            (user.scopes.includes(AuthAccessWriteScope) ||
+              !!this.enrolment.delegatedDevice(user.subject)),
           revision: this.database.getRevision(),
         };
         return hello;
@@ -3323,11 +3388,52 @@ export class OrchestrationEngine {
       }
 
       // ── Fleet ───────────────────────────────────────────────────────────────
+      case ECHO_RPC_METHODS.workspaceUpdate: {
+        const workspace = {
+          name: workspaceText(payload, "name", 120),
+          icon: payload.icon === null ? null : workspaceText(payload, "icon", 32),
+        };
+        return this.store.setMeta(actor, "workspace.display", workspace, {
+          kind: "workspace",
+          value: workspace,
+        });
+      }
+
       case ECHO_RPC_METHODS.fleetAddWorker: {
+        const delegated = user.scopes.includes(AuthAccessWriteScope)
+          ? undefined
+          : this.enrolment.delegatedDevice(user.subject);
+        if (!user.scopes.includes(AuthAccessWriteScope) && !delegated)
+          throw new EchoRpcError({
+            code: "forbidden",
+            reason: "You need permission to add a machine.",
+          });
+        const pairingUrl = requireRpcString(payload, "pairingUrl");
+        const expectedId =
+          payload.expectedEnvironmentId === undefined
+            ? undefined
+            : (requireRpcString(payload, "expectedEnvironmentId") as EnvironmentId);
+        if (!URL.canParse(pairingUrl))
+          throw new EchoRpcError({ code: "invalid_input", reason: "Enter a valid pairing link." });
+        const hostname = normalizeHostname(new URL(pairingUrl).hostname);
+        const localTarget =
+          isLocalLoopbackHost(hostname) ||
+          hostname.endsWith(".localhost") ||
+          hostname === "0.0.0.0" ||
+          hostname === "::" ||
+          /^::ffff:(?:7f[\da-f]{2}:|0:0$)/u.test(hostname);
+        if (localTarget && (delegated || !user.directLoopback || !expectedId))
+          throw new EchoRpcError({
+            code: "forbidden",
+            reason:
+              "A local machine requires a local workspace administrator and verified machine identity.",
+          });
         const worker = await this.enrolment.addWorker(
           actor,
-          requireRpcString(payload, "pairingUrl"),
-          typeof payload.name === "string" ? payload.name : undefined,
+          pairingUrl,
+          payload.name === undefined ? undefined : workspaceText(payload, "name", 120),
+          expectedId,
+          delegated,
         );
         this.mirror.forgetEnvironment(worker.environmentId);
         return worker;
@@ -3335,15 +3441,36 @@ export class OrchestrationEngine {
 
       case ECHO_RPC_METHODS.fleetRemoveWorker: {
         const environmentId = requireRpcString(payload, "environmentId") as EnvironmentId;
-        const removed = await this.enrolment.removeWorker(actor, environmentId);
-        if (removed) this.mirror.forgetEnvironment(environmentId);
-        return { removed };
+        const removed = await this.enrolment.removeWorker(
+          actor,
+          environmentId,
+          payload.expectedSessionSecretRef === undefined
+            ? undefined
+            : requireRpcString(payload, "expectedSessionSecretRef"),
+        );
+        const pending = this.store.getEnvironment(environmentId)?.status === "revocation_pending";
+        if (removed || pending) this.mirror.forgetEnvironment(environmentId);
+        return { removed, pending };
       }
 
       case ECHO_RPC_METHODS.fleetEnrolDevice: {
+        const selected = payload.environmentIds ?? [];
+        if (
+          !Array.isArray(selected) ||
+          selected.some(
+            (id) =>
+              typeof id !== "string" ||
+              !id.trim() ||
+              this.store.getEnvironment(id as EnvironmentId)?.role !== "worker",
+          )
+        )
+          throw new EchoRpcError({ code: "invalid_input", reason: "Select registered machines." });
         const reply = await this.enrolment.enrolDevice({
           actor,
-          label: requireRpcString(payload, "label"),
+          label: workspaceText(payload, "label", 80),
+          environmentIds: selected,
+          allowExecution:
+            payload.allowExecution !== undefined && requireRpcBoolean(payload, "allowExecution"),
           callerScopes: user.scopes,
           ...(user.requestOrigin ? { publicBaseUrl: user.requestOrigin } : {}),
         });
@@ -3368,7 +3495,7 @@ export class OrchestrationEngine {
         for (const [key, reply] of this.enrolmentReplies) {
           if (reply.device.id === res.device.id) this.enrolmentReplies.delete(key);
         }
-        return { revoked: res.device.revokedAt !== null };
+        return { revoked: res.device.revokedAt !== null, failedWorkerIds: res.failedWorkerIds };
       }
 
       default:
@@ -3410,7 +3537,12 @@ export class OrchestrationEngine {
           "The conversation could not be verified on its machine. Reconnect or wait for it to sync and retry.",
       });
     const environment = this.store.getEnvironment(environmentId);
-    if (!environment || environment.status === "removed" || environment.status === "auth_failed")
+    if (
+      !environment ||
+      environment.status === "removed" ||
+      environment.status === "revocation_pending" ||
+      environment.status === "auth_failed"
+    )
       throw unavailable();
     const snapshot = await this.gateway
       .pollShellDelta(environmentId, 0, undefined, threadId)
@@ -3440,6 +3572,7 @@ export class OrchestrationEngine {
     if (
       !current ||
       current.status === "removed" ||
+      current.status === "revocation_pending" ||
       current.status === "auth_failed" ||
       current.endpointUrl !== environment.endpointUrl ||
       current.sessionSecretRef !== environment.sessionSecretRef

@@ -11,6 +11,7 @@ import {
   ServerIcon,
   SettingsIcon,
 } from "lucide-react";
+import { WorkspaceMenu } from "../workspaces/WorkspaceMenu";
 import { useEcho } from "../EchoProvider";
 import { useShownWorkspacePathname } from "../routes/EchoRouteView";
 import { orbitDestination, resolveEchoRouteTarget } from "../routes/echoRoutes";
@@ -44,7 +45,7 @@ export function EchoCornerMenu({
   readonly className?: string;
 }) {
   const navigate = useNavigate();
-  const { state, status, activeMasterEnvironmentId, activeMasterLabel, activeMasterIsRemote, retryConnection } = useEcho();
+  const { state, status, activeMasterEnvironmentId, activeMasterLabel, retryConnection } = useEcho();
   const { pathname: shownPathname } = useShownWorkspacePathname();
   const clearScope = useSidebarScopeStore((s) => s.clearScope);
 
@@ -53,10 +54,10 @@ export function EchoCornerMenu({
 
   const environments = selectFleetEnvironments(state);
   const masterEnv = environments.find((e) => e.environmentId === activeMasterEnvironmentId);
-  const accountLabel =
+  const accountLabel = state.hello?.workspaceName || (
     activeMasterLabel && activeMasterLabel !== "No Echo Master"
       ? activeMasterLabel
-      : (masterEnv?.name ?? "Echo workspace");
+      : (masterEnv?.name ?? "Echo workspace"));
   const avatarSeed = masterEnv
     ? `${masterEnv.environmentId}:${accountLabel}`
     : `echo-workspace:${accountLabel}`;
@@ -89,7 +90,7 @@ export function EchoCornerMenu({
         label={`${accountLabel} · Settings and environments`}
         side="bottom"
       >
-        <EnvironmentAvatar seed={avatarSeed} label={accountLabel} size={28} />
+        {state.hello?.workspaceIcon ? <span aria-hidden className="inline-flex size-7 items-center justify-center truncate rounded-full bg-muted text-sm">{state.hello.workspaceIcon}</span> : <EnvironmentAvatar seed={avatarSeed} label={accountLabel} size={28} />}
         {hasBad || hasWarn ? (
           <span
             aria-hidden="true"
@@ -102,13 +103,13 @@ export function EchoCornerMenu({
         ) : null}
       </SharedTooltipTrigger>
 
-      <MenuPopup align="end" sideOffset={6} className="w-60">
+      <MenuPopup align="end" sideOffset={6} className="w-68 max-h-[var(--available-height)] overflow-y-auto">
         <MenuGroup>
           <div
             className="flex items-center gap-2.5 px-2 py-1.5"
-            title={masterEnv ? `${masterEnv.name} (${masterEnv.environmentId})` : accountLabel}
+            title={accountLabel}
           >
-            <EnvironmentAvatar seed={avatarSeed} label={accountLabel} size={28} />
+            {state.hello?.workspaceIcon ? <span aria-hidden className="inline-flex size-7 items-center justify-center truncate rounded-full bg-muted text-sm">{state.hello.workspaceIcon}</span> : <EnvironmentAvatar seed={avatarSeed} label={accountLabel} size={28} />}
             <div className="min-w-0 flex-1">
               <div className="truncate text-xs font-medium text-foreground">{accountLabel}</div>
               <div className="flex items-center gap-1.5 text-2xs text-muted-foreground">
@@ -120,17 +121,7 @@ export function EchoCornerMenu({
                   )}
                 />
                 <span className="truncate">
-                  {status === "connected"
-                    ? activeMasterIsRemote
-                      ? "Connected · Remote Master"
-                      : accountLabel.toLowerCase() === "master"
-                        ? masterEnv
-                          ? `Connected · ${masterEnv.environmentId.slice(0, 8)}`
-                          : "Connected"
-                        : "Connected · Master"
-                    : status === "connecting"
-                      ? "Syncing…"
-                      : "Offline"}
+                  {status === "connected" ? "Connected · " + activeMasterLabel : status === "connecting" ? "Syncing…" : "Offline"}
                 </span>
               </div>
             </div>
@@ -153,12 +144,13 @@ export function EchoCornerMenu({
                   ? `${offlineCount} server${offlineCount === 1 ? "" : "s"} offline`
                   : warningCount > 0
                     ? `${warningCount} version warning${warningCount === 1 ? "" : "s"}`
-                    : "Syncing with Master"}
+                    : "Syncing workspace"}
               </span>
             </MenuItem>
           ) : null}
         </MenuGroup>
 
+        <WorkspaceMenu />
         <MenuSeparator />
 
         <MenuGroup>

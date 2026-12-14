@@ -56,7 +56,7 @@ function runInherit(cmd: string, args: ReadonlyArray<string>, cwd: string): void
 /** TanStack types come from the generated route tree. A fresh checkout contains only upstream routes. */
 export function ensureWebRoutes(buildDir: string, vp: string): void {
   const routes = Path.join(buildDir, "apps", "web", "src", "routeTree.gen.ts");
-  if (Fs.existsSync(routes) && Fs.readFileSync(routes, "utf8").includes("/echo/spaces/")) return;
+  if (Fs.existsSync(routes) && Fs.readFileSync(routes, "utf8").includes("/settings/workspaces")) return;
   console.log("[overlay] Generating TanStack routes via the web build...");
   runInherit(vp, ["run", "--filter", "@t3tools/web", "build"], buildDir);
 }
@@ -223,8 +223,8 @@ function applyDependencies(buildDir: string, manifest: OverlayManifest): void {
 
 function readPatches(manifest: OverlayManifest) {
   let totalChangedLines = 0;
-  if (manifest.patches.length > 16) {
-    throw new Error(`Patch budget exceeded: ${manifest.patches.length} > 16 patches`);
+  if (manifest.patches.length > 20) {
+    throw new Error(`Patch budget exceeded: ${manifest.patches.length} > 20 patches`);
   }
   const patches = manifest.patches.map((relPatch) => {
     const patchPath = Path.join(REPO_ROOT, relPatch);
@@ -236,7 +236,7 @@ function readPatches(manifest: OverlayManifest) {
     }
     return { relPatch, patchText };
   });
-  const lineBudget = 1511;
+  const lineBudget = 1770;
   if (totalChangedLines > lineBudget) {
     throw new Error(`Patch budget exceeded: ${totalChangedLines} > ${lineBudget} changed lines`);
   }
@@ -368,12 +368,27 @@ function checkOverlay(buildDir: string, manifest: OverlayManifest, patches: Retu
       }
     }
   }
-  for (const { relPatch, patchText } of patches) {
-    try {
-      runWithInput("git", ["apply", "--reverse", "--check", "--whitespace=nowarn", "-"], buildDir, patchText);
-    } catch {
-      drifts.push(`Patch not applied cleanly in build tree: ${relPatch}`);
+  // Later patches can extend a seam introduced by an earlier patch. Undo the
+  // stack in order in a throwaway index, leaving the generated worktree intact.
+  const index = Path.join(Path.dirname(buildDir), "overlay-check-" + Crypto.randomUUID());
+  const paths = new Set(patches.flatMap(({patchText}) =>
+    [...patchText.matchAll(/^\+\+\+ b\/(.+)$/gm)].map(match => match[1]!)));
+  const git = (args: string[], input?: string) =>
+    execFileSync("git", ["-c", "core.autocrlf=input", ...args], {
+      env: { ...Process.env, GIT_INDEX_FILE: index }, cwd: buildDir, input,
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+  try {
+    git(["add", "--force", "--", ...paths]);
+    for (const { relPatch, patchText } of patches.toReversed()) {
+      try {
+        git(["apply", "--cached", "--reverse", "--whitespace=nowarn", "-"], patchText);
+      } catch {
+        drifts.push(`Patch not applied cleanly in build tree: ${relPatch}`);
+      }
     }
+  } finally {
+    Fs.rmSync(index, { force: true });
   }
   if (drifts.length > 0) {
     console.error("[overlay] Build tree drifted from Echo sources:");

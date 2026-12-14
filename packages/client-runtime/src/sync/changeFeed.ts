@@ -42,6 +42,8 @@ import type {
 } from "@echo/contracts";
 
 export interface EchoClientState {
+  /** Device-side visibility only, never persisted to the host's snapshot. */
+  readonly otherWorkspaceHosts?: ReadonlySet<string>;
   readonly status: "disconnected" | "connecting" | "connected" | "unavailable";
   readonly hydrated: boolean;
   readonly error: string | null;
@@ -114,9 +116,20 @@ export function emptyEchoState(): EchoClientState {
   };
 }
 
+function workspaceHello(hello: EchoHello | null, workspace: EchoSnapshot["workspace"]) {
+  if (!hello || !workspace) return hello;
+  const { workspaceIcon: _previous, ...rest } = hello;
+  return {
+    ...rest,
+    workspaceName: workspace.name,
+    ...(workspace.icon ? { workspaceIcon: workspace.icon } : {}),
+  };
+}
+
 export function applySnapshot(prev: EchoClientState, snapshot: EchoSnapshot): EchoClientState {
   return {
     ...prev,
+    hello: workspaceHello(prev.hello, snapshot.workspace),
     status: "connected",
     hydrated: true,
     error: null,
@@ -361,6 +374,8 @@ function applyDeltaEntity(state: EchoClientState, entity: EchoDeltaEntity): Echo
       next.set(entity.value.id, entity.value);
       return { ...state, wakes: next };
     }
+    case "workspace":
+      return { ...state, hello: workspaceHello(state.hello, entity.value) };
     case "environment": {
       const next = new Map(state.environments);
       next.set(entity.value.environmentId, entity.value);

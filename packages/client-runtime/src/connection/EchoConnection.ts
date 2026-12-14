@@ -2,7 +2,7 @@
 import {
   ECHO_API_VERSION,
   type ClientMutationId,
-  type EchoHello,
+  EchoHello,
   type EchoRpcMethod,
   type EchoSnapshot,
   EchoSyncEvent,
@@ -24,7 +24,18 @@ export interface EchoTransport {
 
 const RETRY_BASE_MS = 1_000;
 const RETRY_MAX_MS = 5_000;
+const isEchoHello = Schema.is(EchoHello);
 const isSyncEvent = Schema.is(EchoSyncEvent);
+
+class WorkspaceAccessError extends Schema.TaggedError<
+  WorkspaceAccessError,
+  { readonly brand: unique symbol }
+>()("WorkspaceAccessError", {}) {
+  override get message() {
+    return "Workspace authorization expired or was revoked. Pair again to reconnect.";
+  }
+}
+const isWorkspaceAccessError = Schema.is(WorkspaceAccessError);
 
 function computeRetryDelayMs(attempt: number): number {
   return Math.min(RETRY_MAX_MS, RETRY_BASE_MS * 2 ** Math.max(0, attempt));
@@ -73,6 +84,7 @@ export function createHttpEchoTransport(options?: {
       const authHeaders = (await options?.getAuthHeaders?.({ method: "POST", url })) ?? {};
       const response = await fetch(url, {
         method: "POST",
+        redirect: "error",
         credentials,
         headers: {
           "content-type": "application/json",
@@ -81,6 +93,13 @@ export function createHttpEchoTransport(options?: {
         body: JSON.stringify({ method, payload }),
       });
       if (!response.ok) {
+        if (
+          response.status === 401 ||
+          (response.status === 403 && (method === "echo.hello" || method === "echo.sync.snapshot"))
+        ) {
+          await response.body?.cancel().catch(() => undefined);
+          throw new WorkspaceAccessError();
+        }
         const text = await response.text().catch(() => response.statusText);
         let parsedReason: string | null = null;
         try {
@@ -91,15 +110,15 @@ export function createHttpEchoTransport(options?: {
             parsedReason = parsed.error.reason.trim();
           }
         } catch {
-          // non-JSON error body; fall back to raw text
+          // A proxy error body may contain sensitive connection details.
         }
         if (parsedReason) throw new Error(parsedReason);
         if (response.status === 404 || response.status === 405) {
           throw new Error(
-            "Echo Master is not enabled on this server (it is running in Worker mode or is a stock T3 Code server).",
+            "This machine does not host an Echo workspace. Choose a workspace host or install Echo here.",
           );
         }
-        throw new Error(`Echo RPC ${method} failed (${response.status}): ${text}`);
+        throw new Error(`Echo RPC ${method} failed (${response.status}).`);
       }
       const envelope = (await response.json()) as {
         readonly ok: boolean;
@@ -165,6 +184,7 @@ export function createHttpEchoTransport(options?: {
           if (closed) return;
           const response = await fetch(url, {
             method: "GET",
+            redirect: "error",
             credentials,
             headers: {
               accept: "text/event-stream",
@@ -174,6 +194,8 @@ export function createHttpEchoTransport(options?: {
           });
           if (closed) return;
           if (!response.ok) {
+            if (response.status === 401 || response.status === 403)
+              throw new WorkspaceAccessError();
             throw new Error(`Echo live event stream failed (${response.status})`);
           }
           const contentType = response.headers?.get("content-type");
@@ -304,8 +326,11 @@ export class EchoConnection {
   private inFlightConnect: Promise<void> | null = null;
   private detachWindowListeners: (() => void) | null = null;
 
-  constructor(transport: EchoTransport) {
+  private expectedMasterEnvironmentId: string | undefined;
+
+  constructor(transport: EchoTransport, expectedMasterEnvironmentId?: string) {
     this.transport = transport;
+    this.expectedMasterEnvironmentId = expectedMasterEnvironmentId;
   }
 
   getState(): EchoClientState {
@@ -332,6 +357,17 @@ export class EchoConnection {
       clearTimeout(this.retryTimer);
       this.retryTimer = null;
     }
+  }
+
+  // A dropped network may recover with the same grant. An authorization
+  // failure invalidates the snapshot and every in-flight callback immediately.
+  private invalidateAccess(error: WorkspaceAccessError): void {
+    this.generation += 1;
+    this.inFlightConnect = null;
+    this.clearRetryTimer();
+    this.unsubscribeStream?.();
+    this.unsubscribeStream = null;
+    this.setState({ ...emptyEchoState(), status: "unavailable", error: error.message });
   }
 
   private scheduleRetry(): void {
@@ -394,6 +430,20 @@ export class EchoConnection {
       try {
         const hello = await this.transport.call<EchoHello>("echo.hello", {});
         if (!isCurrent()) return;
+        const expected = this.expectedMasterEnvironmentId;
+        if (
+          !isEchoHello(hello) ||
+          !hello.masterEnvironmentId ||
+          (expected && hello.masterEnvironmentId !== expected)
+        ) {
+          this.setState({
+            ...emptyEchoState(),
+            status: "unavailable",
+            error:
+              "Workspace identity mismatch. Check the host address or reconnect this workspace.",
+          });
+          return;
+        }
         if (hello.apiVersion !== ECHO_API_VERSION) {
           this.setState({
             ...emptyEchoState(),
@@ -402,6 +452,7 @@ export class EchoConnection {
           });
           return;
         }
+        this.expectedMasterEnvironmentId ??= hello.masterEnvironmentId;
         this.setState({ ...this.state, hello });
         const snapshot = await this.transport.call<EchoSnapshot>("echo.sync.snapshot", {});
         if (!isCurrent()) return;
@@ -418,6 +469,7 @@ export class EchoConnection {
           },
           (error) => {
             if (!isCurrent()) return;
+            if (isWorkspaceAccessError(error)) return this.invalidateAccess(error);
             this.setState({ ...this.state, error: error.message });
           },
           () => {
@@ -430,6 +482,7 @@ export class EchoConnection {
         else unsubscribe();
       } catch (error) {
         if (!isCurrent()) return;
+        if (isWorkspaceAccessError(error)) return this.invalidateAccess(error);
         this.setState({
           ...this.state,
           status: "unavailable",
@@ -468,7 +521,7 @@ export class EchoConnection {
   async refreshSnapshot(): Promise<void> {
     if (!this.active || this.state.status !== "connected") return;
     const generation = this.generation;
-    const snapshot = await this.transport.call<EchoSnapshot>("echo.sync.snapshot", {});
+    const snapshot = await this.call<EchoSnapshot>("echo.sync.snapshot", {});
     if (generation !== this.generation || snapshot.revision < this.state.revision) return;
     this.setState(applySyncEvent(this.state, { type: "snapshot", snapshot }));
   }
@@ -486,7 +539,24 @@ export class EchoConnection {
     this.setState({ ...this.state, status: "disconnected" });
   }
 
-  call<TResult>(method: EchoRpcMethod, payload: unknown): Promise<TResult> {
-    return this.transport.call<TResult>(method, payload);
+  async call<TResult>(method: EchoRpcMethod, payload: unknown): Promise<TResult> {
+    const generation = this.generation;
+    const result = await this.transport.call<TResult>(method, payload).catch((error: unknown) => {
+      if (isWorkspaceAccessError(error) && generation === this.generation)
+        this.invalidateAccess(error);
+      throw error;
+    });
+    // Non-admin devices can receive a one-use execution grant. Consume the
+    // local capability only after a successful pairing on this connection.
+    const hello = this.state.hello;
+    if (
+      method === "echo.fleet.addWorker" &&
+      generation === this.generation &&
+      hello?.canAddMachine &&
+      !hello.permissions?.includes("access:write")
+    ) {
+      this.setState({ ...this.state, hello: { ...hello, canAddMachine: false } });
+    }
+    return result;
   }
 }

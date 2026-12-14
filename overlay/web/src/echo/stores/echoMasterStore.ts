@@ -1,6 +1,21 @@
 import type { EnvironmentId } from "@echo/contracts";
 import { create } from "zustand";
-import { createJSONStorage, persist, type StateStorage } from "zustand/middleware";
+import type { EchoHello } from "@echo/contracts";
+import {
+  PROFILE_KEY,
+  WINDOW_KEY,
+  emptyProfile,
+  parseProfile,
+  resumableSetup,
+  safeLocation,
+  readProfile,
+  withEntry,
+  windowSelection,
+  writeProfile,
+  type Setup,
+  type Workspace,
+  type WorkspaceProfile,
+} from "./workspaceRegistry";
 
 export type EchoLocalRole = "master" | "worker" | "off";
 
@@ -10,11 +25,13 @@ export type EchoMasterCapabilityStatus =
   | "master"
   | "worker_only"
   | "offline"
+  | "incompatible"
   | "auth_error";
 
 export interface EchoMasterProbeInfo {
   readonly status: EchoMasterCapabilityStatus;
   readonly masterEnvironmentId?: EnvironmentId;
+  readonly hello?: EchoHello;
   readonly reason?: string;
   readonly checkedAt?: number;
 }
@@ -44,56 +61,246 @@ export type ResolvedEchoMasterTarget =
       readonly reason: string;
     };
 
-const noopStorage: StateStorage = {
-  getItem: () => null,
-  setItem: () => undefined,
-  removeItem: () => undefined,
-};
+// sessionStorage survives reloads. A device checkpoint also survives desktop
+// restarts, where enabling a local execution service relaunches the application.
+const WINDOW_SETUP = "echo.setup.v2";
+const DETACHED = "!detached";
+const PATH_PREFIX = "echo.workspaceLocation.v2.";
 
-function resolveMasterStorage(): StateStorage {
-  if (typeof window !== "undefined" && window.localStorage) {
-    return window.localStorage;
+// A probe can finish after a later selection, cancellation or removal. Only
+// the most recent request in this window may change the workspace or route.
+let switchingTo: { readonly id: EnvironmentId } | undefined;
+
+export function beginWorkspaceSwitch(id: EnvironmentId) {
+  const intent = { id };
+  switchingTo = intent;
+  return () => switchingTo === intent;
+}
+
+export function cancelWorkspaceSwitch() {
+  switchingTo = undefined;
+}
+
+export async function activateVerifiedWorkspace(
+  id: EnvironmentId,
+  verification: Promise<EchoMasterProbeInfo>,
+  setup: Setup | null = null,
+) {
+  const isCurrent = beginWorkspaceSwitch(id);
+  const probe = await verification;
+  if (!isCurrent()) return null;
+  const { hello } = probe;
+  if (probe.status !== "master" || hello?.masterEnvironmentId !== id) {
+    throw new Error(probe.reason ?? "Could not verify the workspace host.");
   }
-  return noopStorage;
+  const previous = useEchoMasterStore.getState().profile.entries.find((entry) => entry.id === id);
+  const activated = selectWorkspace(id, setup, {
+    name: hello.workspaceName || previous?.name || "Workspace",
+    icon: hello.workspaceIcon ?? null,
+    lastConnectedAt: Date.now(),
+  });
+  return activated ? workspacePath(previous) : null;
 }
 
-interface EchoMasterState {
-  /**
-   * Explicitly selected Echo Master environment ID, or `null` for automatic selection
-   * (uses local Master when enabled, or automatically discovers a connected remote Echo Master).
-   */
-  readonly preferredMasterEnvironmentId: EnvironmentId | null;
-  readonly setPreferredMasterEnvironmentId: (environmentId: EnvironmentId | null) => void;
+export function clearWindowSelection() {
+  cancelWorkspaceSwitch();
+  window.sessionStorage.removeItem(WINDOW_KEY);
+  window.sessionStorage.removeItem(WINDOW_SETUP);
 }
 
-export const useEchoMasterStore = create<EchoMasterState>()(
-  persist(
-    (set) => ({
-      preferredMasterEnvironmentId: null,
-      setPreferredMasterEnvironmentId: (environmentId) =>
-        set({ preferredMasterEnvironmentId: environmentId }),
+export function rememberWindowPath(id: string, path: string) {
+  try {
+    window.sessionStorage.setItem(PATH_PREFIX + id, safeLocation(path));
+  } catch {
+    /* The device registry retains the last location. */
+  }
+}
+
+export function workspacePath(entry?: Workspace) {
+  if (!entry) return "/echo";
+  try {
+    return safeLocation(window.sessionStorage.getItem(PATH_PREFIX + entry.id) ?? entry.path);
+  } catch {
+    return safeLocation(entry.path);
+  }
+}
+function initialState() {
+  try {
+    if (typeof window !== "undefined") {
+      const stored = readProfile(window.localStorage);
+      const pinned = window.sessionStorage.getItem(WINDOW_KEY);
+      const detached =
+        pinned === DETACHED || (!!pinned && !stored.entries.some((entry) => entry.id === pinned));
+      const preferredMasterEnvironmentId = detached ? null : windowSelection(stored, pinned);
+      const pending = window.sessionStorage.getItem(WINDOW_SETUP);
+      const checkpoint = pending
+        ? parseProfile(JSON.stringify({ ...stored, setup: JSON.parse(pending) })).setup
+        : !pinned && window.desktopBridge
+          ? stored.setup
+          : null;
+      const setup = resumableSetup(checkpoint, preferredMasterEnvironmentId);
+      const profile = {
+        ...stored,
+        setup,
+        detached: detached || (!preferredMasterEnvironmentId && stored.detached),
+      };
+      if (preferredMasterEnvironmentId)
+        window.sessionStorage.setItem(WINDOW_KEY, preferredMasterEnvironmentId);
+      if (setup) window.sessionStorage.setItem(WINDOW_SETUP, JSON.stringify(setup));
+      else if (pending) window.sessionStorage.removeItem(WINDOW_SETUP);
+      return { profile, preferredMasterEnvironmentId, damaged: false };
+    }
+  } catch {
+    return { profile: emptyProfile, preferredMasterEnvironmentId: null, damaged: true };
+  }
+  return { profile: emptyProfile, preferredMasterEnvironmentId: null, damaged: false };
+}
+
+export const useEchoMasterStore = create(() => initialState());
+
+if (typeof window !== "undefined") {
+  window.addEventListener("storage", (event) => {
+    if (event.key !== PROFILE_KEY) return;
+    try {
+      const profile = readProfile(window.localStorage);
+      // A different window may change the default for new windows. Keep this one pinned.
+      const prior = useEchoMasterStore.getState();
+      const pinned = prior.preferredMasterEnvironmentId;
+      const pending = prior.profile.setup;
+      const removedSetup = pending && "id" in pending && wasRemoved(pending.id, profile);
+      if (switchingTo && wasRemoved(switchingTo.id, profile)) cancelWorkspaceSwitch();
+      if (removedSetup) window.sessionStorage.removeItem(WINDOW_SETUP);
+      if (pinned && !profile.entries.some((entry) => entry.id === pinned)) {
+        cancelWorkspaceSwitch();
+        window.sessionStorage.setItem(WINDOW_KEY, DETACHED);
+        window.sessionStorage.removeItem(PATH_PREFIX + pinned);
+        window.sessionStorage.removeItem(WINDOW_SETUP);
+        useEchoMasterStore.setState({
+          profile: { ...profile, detached: true, setup: null },
+          preferredMasterEnvironmentId: null,
+        });
+        return;
+      }
+      useEchoMasterStore.setState({
+        profile: {
+          ...profile,
+          detached: prior.profile.detached,
+          setup: removedSetup ? null : pending,
+        },
+      });
+    } catch {
+      useEchoMasterStore.setState({ damaged: true });
+    }
+  });
+}
+
+// The storage event from a sibling window can arrive after a probe or metadata
+// update finishes. Check the latest list synchronously before writing it back.
+function wasRemoved(id: EnvironmentId, latest: WorkspaceProfile) {
+  return (
+    useEchoMasterStore.getState().profile.entries.some((entry) => entry.id === id) &&
+    !latest.entries.some((entry) => entry.id === id)
+  );
+}
+
+function updateProfile(
+  change: (profile: WorkspaceProfile) => WorkspaceProfile | null,
+  activate = false,
+  setPending = false,
+) {
+  try {
+    const prior = useEchoMasterStore.getState();
+    const stored = readProfile(window.localStorage);
+    const changed = change(stored);
+    if (!changed) return false;
+    const setup = setPending ? changed.setup : prior.profile.setup;
+    const profile = {
+      ...changed,
+      setup,
+      detached: activate ? !changed.selected : prior.profile.detached,
+    };
+    if (setPending) {
+      if (setup) window.sessionStorage.setItem(WINDOW_SETUP, JSON.stringify(setup));
+      else window.sessionStorage.removeItem(WINDOW_SETUP);
+    }
+    const checkpoint =
+      window.desktopBridge &&
+      setPending &&
+      (setup || JSON.stringify(stored.setup) === JSON.stringify(prior.profile.setup))
+        ? setup
+        : setPending
+          ? stored.setup
+          : changed.setup;
+    writeProfile(window.localStorage, {
+      ...changed,
+      setup: resumableSetup(checkpoint, changed.selected),
+    });
+    if (activate) {
+      window.sessionStorage.setItem(WINDOW_KEY, profile.selected ?? DETACHED);
+    }
+    useEchoMasterStore.setState({
+      profile,
+      ...(activate ? { preferredMasterEnvironmentId: profile.selected } : {}),
+    });
+    return true;
+  } catch {
+    useEchoMasterStore.setState({ damaged: true });
+    if (activate || setPending)
+      throw new Error("Could not save your workspace list. Check storage on this device.");
+    return false;
+  }
+}
+
+export function rememberWorkspace(id: EnvironmentId, entry: Partial<Omit<Workspace, "id">>) {
+  updateProfile((profile) => (wasRemoved(id, profile) ? null : withEntry(profile, id, entry)));
+}
+
+export function selectWorkspace(
+  id: EnvironmentId,
+  setup: Setup | null = null,
+  metadata: Partial<Omit<Workspace, "id">> = {},
+) {
+  cancelWorkspaceSwitch();
+  return updateProfile(
+    (profile) =>
+      wasRemoved(id, profile)
+        ? null
+        : { ...withEntry(profile, id, metadata), selected: id, detached: false, setup },
+    true,
+    true,
+  );
+}
+
+export function saveSetup(setup: Setup | null) {
+  cancelWorkspaceSwitch();
+  updateProfile((profile) => ({ ...profile, setup }), false, true);
+}
+
+export function forgetWorkspace(id: EnvironmentId) {
+  cancelWorkspaceSwitch();
+  const active = useEchoMasterStore.getState().preferredMasterEnvironmentId === id;
+  updateProfile(
+    (profile) => ({
+      ...profile,
+      entries: profile.entries.filter((entry) => entry.id !== id),
+      selected: profile.selected === id ? null : profile.selected,
+      detached: profile.selected === id || profile.detached,
+      setup:
+        profile.setup && "id" in profile.setup && profile.setup.id === id ? null : profile.setup,
     }),
-    {
-      name: "echo.master.selection.v1",
-      version: 1,
-      storage: createJSONStorage(resolveMasterStorage),
-    },
-  ),
-);
+    false,
+  );
+  window.sessionStorage.removeItem(PATH_PREFIX + id);
+  if (active) {
+    window.sessionStorage.setItem(WINDOW_KEY, DETACHED);
+    window.sessionStorage.removeItem(WINDOW_SETUP);
+    useEchoMasterStore.setState(({ profile }) => ({
+      profile: { ...profile, detached: true, setup: null },
+      preferredMasterEnvironmentId: null,
+    }));
+  }
+}
 
-/**
- * Pure deterministic selection of which connected T3 environment serves as this client's Echo Master.
- *
- * Rules:
- * 1. If the user explicitly pinned an environment (e.g. their VPS), always honor it — never silently
- *    fall back to a local server and cause split-brain state.
- * 2. In Auto mode (`preferredMasterEnvironmentId === null`):
- *    - Prefer a verified remote Echo Master whenever the local environment is disabled (`off`),
- *      running in Worker mode (`worker`), or confirmed `worker_only`.
- *    - Otherwise prefer the local primary when enabled and not `worker_only`.
- *    - If local is unavailable/disabled and no remote server is connected, return `kind: "none"`
- *      so the UI can guide the user to connect a remote Master or enable the local server.
- */
 export function resolveEffectiveEchoMasterTarget(input: {
   readonly preferredMasterEnvironmentId: EnvironmentId | null;
   readonly candidates: ReadonlyArray<EchoMasterCandidate>;
@@ -101,20 +308,15 @@ export function resolveEffectiveEchoMasterTarget(input: {
   readonly localEnvironmentDisabled: boolean;
   readonly localRole: EchoLocalRole;
 }): ResolvedEchoMasterTarget {
-  const {
-    preferredMasterEnvironmentId,
-    candidates,
-    probes,
-    localEnvironmentDisabled,
-    localRole,
-  } = input;
+  const { preferredMasterEnvironmentId, candidates, probes, localEnvironmentDisabled, localRole } =
+    input;
 
   if (preferredMasterEnvironmentId !== null) {
     const match = candidates.find((c) => c.environmentId === preferredMasterEnvironmentId) ?? null;
     return {
       kind: "environment",
       environmentId: preferredMasterEnvironmentId,
-      label: match?.label ?? preferredMasterEnvironmentId,
+      label: match?.label ?? "Saved workspace",
       isPrimary: match?.isPrimary ?? false,
       isExplicit: true,
     };
@@ -122,7 +324,6 @@ export function resolveEffectiveEchoMasterTarget(input: {
 
   const localAllowedAsMaster = !localEnvironmentDisabled && localRole === "master";
   const primaryCandidate = candidates.find((c) => c.isPrimary) ?? null;
-  const remoteCandidates = candidates.filter((c) => !c.isPrimary);
 
   if (localAllowedAsMaster && primaryCandidate) {
     const primaryProbe = probes.get(primaryCandidate.environmentId);
@@ -137,66 +338,8 @@ export function resolveEffectiveEchoMasterTarget(input: {
     }
   }
 
-  // Prefer a verified connected remote Echo Master (e.g. always-on VPS).
-  const verifiedConnectedRemote = remoteCandidates.find(
-    (c) =>
-      (c.isConnected || c.hasPreparedConnection) &&
-      probes.get(c.environmentId)?.status === "master",
-  );
-  if (verifiedConnectedRemote) {
-    return {
-      kind: "environment",
-      environmentId: verifiedConnectedRemote.environmentId,
-      label: verifiedConnectedRemote.label,
-      isPrimary: false,
-      isExplicit: false,
-    };
-  }
-
-  // Next, any connected remote environment that hasn't been ruled out as worker-only.
-  const plausibleConnectedRemote = remoteCandidates.find(
-    (c) =>
-      (c.isConnected || c.hasPreparedConnection) &&
-      probes.get(c.environmentId)?.status !== "worker_only",
-  );
-  if (plausibleConnectedRemote) {
-    return {
-      kind: "environment",
-      environmentId: plausibleConnectedRemote.environmentId,
-      label: plausibleConnectedRemote.label,
-      isPrimary: false,
-      isExplicit: false,
-    };
-  }
-
-  // If a remote environment exists in the catalog (still connecting), wait on it when local cannot be Master.
-  if (!localAllowedAsMaster) {
-    const anyNonWorkerRemote = remoteCandidates.find(
-      (c) => probes.get(c.environmentId)?.status !== "worker_only",
-    );
-    if (anyNonWorkerRemote) {
-      return {
-        kind: "environment",
-        environmentId: anyNonWorkerRemote.environmentId,
-        label: anyNonWorkerRemote.label,
-        isPrimary: false,
-        isExplicit: false,
-      };
-    }
-
-    if (localRole === "worker") {
-      return {
-        kind: "none",
-        reason:
-          "This computer is in Worker mode. Connect to your remote Echo Master in Settings → Environments.",
-      };
-    }
-
-    return {
-      kind: "none",
-      reason:
-        "Local server is turned off and no remote Echo Master is connected. Add a remote server or turn on this computer's server in Settings → Environments.",
-    };
+  if (!localAllowedAsMaster || primaryCandidate) {
+    return { kind: "none", reason: "Choose a workspace to connect this device." };
   }
 
   // Local Master is allowed and T3's environment catalog hasn't hydrated the primary entry yet.

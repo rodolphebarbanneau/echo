@@ -1,10 +1,6 @@
 import { createFileRoute } from "@tanstack/react-router";
-import { EchoEnvironmentsSettings } from "../echo/fleet/FleetView";
-
-function SettingsConnectionsRoute() {
-  return <EchoEnvironmentsSettings />;
-}
+import { ConnectionsSettings } from "../echo/t3";
 
 export const Route = createFileRoute("/_chat/settings/connections")({
-  component: SettingsConnectionsRoute,
+  component: () => <ConnectionsSettings view="environments" />,
 });

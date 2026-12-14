@@ -210,6 +210,7 @@ function envStatusDotClass(status: FleetEnvironment["status"]): string {
     case "retrying":
       return "bg-warning";
     case "auth_failed":
+    case "revocation_pending":
     case "removed":
       return "bg-destructive";
   }
@@ -548,7 +549,7 @@ export function SpaceRulesSections({ spaceId }: { readonly spaceId: SpaceId }) {
   const selectedMachineIds = policy.machines;
   const selectedMachineSet = new Set(selectedMachineIds);
   const unselectedEnvironments = environments.filter(
-    (env) => !selectedMachineSet.has(env.environmentId),
+    (env) => env.status !== "revocation_pending" && !selectedMachineSet.has(env.environmentId),
   );
 
   const moveMachine = (index: number, delta: -1 | 1) => {
@@ -1077,7 +1078,11 @@ export function SpaceRulesSections({ spaceId }: { readonly spaceId: SpaceId }) {
                           {env?.name ?? envId}
                         </span>
                         <Badge variant="outline" size="sm">
-                          {env ? (env.role === "master" ? "Master" : "Worker") : "Unknown"}
+                          {!env || env.status === "revocation_pending"
+                            ? "Disabled"
+                            : env.role === "master"
+                              ? "Workspace host"
+                              : env.status === "connected" ? "Ready" : "Offline"}
                         </Badge>
                       </div>
                       <div className="flex shrink-0 items-center gap-0.5">

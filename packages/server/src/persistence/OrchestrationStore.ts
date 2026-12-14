@@ -3434,9 +3434,11 @@ export class OrchestrationStore {
   // ── Full Snapshot ───────────────────────────────────────────────────────────
 
   getSnapshot(): EchoSnapshot {
+    const workspace = this.getMeta<NonNullable<EchoSnapshot["workspace"]>>("workspace.display");
     const all = (table: string, order = "") =>
       this.db.prepare(`SELECT * FROM ${table} ${order}`).all() as Array<Record<string, unknown>>;
     return {
+      ...(workspace ? { workspace } : {}),
       revision: this.database.getRevision(),
       rootOrchestratorThreadId: this.getRootOrchestratorThreadId(),
       spaces: all("space", "ORDER BY position, created_at").map((r) => this.mapSpace(r)),

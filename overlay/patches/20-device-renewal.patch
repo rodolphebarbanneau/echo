@@ -1,0 +1,153 @@
+diff --git a/apps/server/src/auth/EnvironmentAuth.ts b/apps/server/src/auth/EnvironmentAuth.ts
+--- a/apps/server/src/auth/EnvironmentAuth.ts
++++ b/apps/server/src/auth/EnvironmentAuth.ts
+@@ -97,6 +97,9 @@
+ const RENEWABLE_ACCESS_TOKEN_TTL = Duration.hours(1);
+ const RENEWABLE_SESSION_WINDOW = Duration.days(30);
+ const PAIRING_LINK_SUBJECT = "one-time-token";
++// An issuer-bound Echo device identity survives renewal and lets its host revoke just this grant.
++const ECHO_DEVICE_SUBJECT =
++  /^echo-device:dev_[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u;
+ 
+ export interface McpClientSession {
+   readonly sessionId: AuthSessionId;
+@@ -976,6 +979,7 @@
+             authenticated: true,
+             auth: descriptor,
+             ...authScopeResponse(session.scopes),
++            ...(ECHO_DEVICE_SUBJECT.test(session.subject) ? { echoDeviceGrant: true as const } : {}),
+             sessionMethod: session.method,
+             sessionId: session.sessionId,
+             ...(session.expiresAt ? { expiresAt: DateTime.toUtc(session.expiresAt) } : {}),
+@@ -1199,12 +1203,12 @@
+               if (grantedScopes.length === 0) {
+                 return yield* new ServerAuthScopeNotGrantedError({});
+               }
+-              // Only plain pairing links renew. T3 Connect, CLI, desktop and peer sessions keep
++              // Only device pairing links renew. T3 Connect, CLI, desktop and peer sessions keep
+               // their own lifetimes, so unlinking Connect or rotating a credential still cuts off.
+               const renewable =
+                 input?.proofKeyThumbprint !== undefined &&
+                 grant.method === "one-time-token" &&
+-                grant.subject === PAIRING_LINK_SUBJECT;
++                (grant.subject === PAIRING_LINK_SUBJECT || ECHO_DEVICE_SUBJECT.test(grant.subject));
+               if (renewable && input?.consumeProof !== undefined) {
+                 yield* input.consumeProof;
+               }
+diff --git a/apps/server/src/auth/EnvironmentAuth.test.ts b/apps/server/src/auth/EnvironmentAuth.test.ts
+--- a/apps/server/src/auth/EnvironmentAuth.test.ts
++++ b/apps/server/src/auth/EnvironmentAuth.test.ts
+@@ -377,6 +377,43 @@
+       }).pipe(Effect.provide(layerEnvironmentAuth({ mode: "web", host: "192.168.1.50" }))),
+     );
+ 
++    it.effect("keeps the approved Echo device identity and scopes on proof-bound renewal", () =>
++      Effect.gen(function* () {
++        const auth = yield* EnvironmentAuth.EnvironmentAuth;
++        const sessions = yield* SessionStore.SessionStore;
++        const key = makeDpopKey();
++        const subject = "echo-device:dev_21c1244b-8b12-4579-84d5-a6d5aa9ab258";
++        const pair = (identity: string) =>
++          auth
++            .createPairingLink({ subject: identity, scopes: ["orchestration:read"] })
++            .pipe(
++              Effect.flatMap((link) =>
++                auth.exchangeBootstrapCredentialForAccessToken(
++                  link.credential,
++                  undefined,
++                  requestMetadata,
++                  { proofKeyThumbprint: key.thumbprint },
++                ),
++              ),
++            );
++        const valid = yield* pair(subject);
++        const other = yield* pair("echo-device:other");
++        const renew = (token: string) => auth.renewAccessToken(token, key.thumbprint, Effect.void);
++        yield* TestClock.adjust("2 hours");
++        const renewed = yield* renew(valid.access_token);
++        expect(renewed.scope).toBe("orchestration:read");
++        const session = yield* sessions.verify(renewed.access_token);
++        expect(session.subject).toBe(subject);
++        expect((yield* Effect.flip(renew(other.access_token)))._tag).toBe(
++          "ServerAuthInvalidCredentialError",
++        );
++        expect(yield* auth.revokeSession(session.sessionId)).toBe(true);
++        expect((yield* Effect.flip(renew(renewed.access_token)))._tag).toBe(
++          "ServerAuthInvalidCredentialError",
++        );
++      }).pipe(Effect.provide(layerEnvironmentAuth({ mode: "web", host: "192.168.1.50" }))),
++    );
++
+     it.effect("a pairing code bound to a device key pairs only that device, renewably", () =>
+       Effect.gen(function* () {
+         const serverAuth = yield* EnvironmentAuth.EnvironmentAuth;
+diff --git a/packages/contracts/src/auth.ts b/packages/contracts/src/auth.ts
+--- a/packages/contracts/src/auth.ts
++++ b/packages/contracts/src/auth.ts
+@@ -127,6 +127,7 @@
+   readonly authenticated: boolean;
+   readonly scopes?: ReadonlyArray<AuthEnvironmentScope> | undefined;
+   readonly permissions?: ReadonlyArray<AuthEnvironmentScope> | undefined;
++  readonly echoDeviceGrant?: true | undefined;
+   readonly auth?: { readonly serverUpdateScope?: string | undefined } | undefined;
+ }
+ 
+@@ -145,6 +146,16 @@
+ export function sessionHasLegacyPermissions(session: SessionGrantInput): boolean {
+   const permissions = session.permissions;
++  // Echo invitations intentionally request just these orchestration grants.
++  // Keep the upgrade notice for every other legacy permission set.
++  if (
++    session.echoDeviceGrant === true &&
++    permissions?.includes(AuthOrchestrationReadScope) &&
++    permissions.every(
++      (scope) => scope === AuthOrchestrationReadScope || scope === AuthOrchestrationOperateScope,
++    )
++  )
++    return false;
+   return (
+     session.authenticated &&
+     permissions !== undefined &&
+     permissions.every((scope) => legacyScopes.has(scope)) &&
+@@ -539,6 +550,7 @@
+   authenticated: Schema.Boolean,
+   auth: ServerAuthDescriptor,
+   scopes: Schema.optionalKey(AuthEnvironmentScopes),
++  echoDeviceGrant: Schema.optionalKey(Schema.Literal(true)),
+   permissions: authScopeResponseFields.permissions,
+   sessionMethod: Schema.optionalKey(ServerAuthSessionMethod),
+   /** This client's own session, so it can tell what it did from what another client did. */
+diff --git a/packages/contracts/src/auth.test.ts b/packages/contracts/src/auth.test.ts
+--- a/packages/contracts/src/auth.test.ts
++++ b/packages/contracts/src/auth.test.ts
+@@ -10,9 +10,30 @@
+   authScopeResponse,
+   AuthSessionState,
+   sessionGrantsScope,
++  sessionHasLegacyPermissions,
+ } from "./auth.ts";
+ import { EnvironmentAuthInvalidError } from "./environmentHttp.ts";
+ 
+ describe("authorization grants", () => {
++  it("recognizes intentional Echo device grants without widening permissions", () => {
++    const native = {
++      authenticated: true,
++      auth: {
++        policy: "loopback-browser",
++        bootstrapMethods: [],
++        sessionMethods: [],
++        sessionCookieName: "session",
++      },
++      permissions: ["orchestration:read", "orchestration:operate"],
++    } as const;
++    const decode = Schema.decodeUnknownSync(AuthSessionState);
++    const device = decode({ ...native, echoDeviceGrant: true });
++    expect(sessionHasLegacyPermissions(decode(native))).toBe(true);
++    expect(sessionHasLegacyPermissions(device)).toBe(false);
++    expect(sessionHasLegacyPermissions({ ...device, permissions: ["terminal:operate"] })).toBe(true);
++    expect(sessionGrantsScope(device, "settings:write")).toBe(false);
++    expect(sessionGrantsScope(device, "access:write")).toBe(false);
++  });
++
+   it("decodes legacy review credentials without offering them in new grants", () => {
+     const decodeAuthEnvironmentScopes = Schema.decodeSync(AuthEnvironmentScopes);

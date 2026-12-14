@@ -66,6 +66,92 @@ afterEach(() => {
 });
 
 describe("EchoConnection lifecycle, /pair 401 retry & SSE transport", () => {
+  it("only consumes delegated machine access after a successful registration", async () => {
+    for (const admin of [false, true]) {
+      let fail = true;
+      const connection = new EchoConnection({
+        async call<TResult>(method: string) {
+          if (method === "echo.hello")
+            return {
+              ...makeHello(),
+              canAddMachine: true,
+              permissions: admin ? ["access:write"] : [],
+            } as TResult;
+          if (method === "echo.fleet.addWorker" && fail) throw new Error("offline");
+          return makeSnapshot() as TResult;
+        },
+        subscribe: () => () => {},
+      });
+      await connection.start();
+      await expect(connection.call("echo.fleet.addWorker", {})).rejects.toThrow("offline");
+      expect(connection.getState().hello?.canAddMachine).toBe(true);
+      fail = false;
+      await connection.call("echo.fleet.addWorker", {});
+      expect(connection.getState().hello?.canAddMachine).toBe(admin);
+      connection.stop();
+    }
+  });
+
+  it("forgets the snapshot after revocation and preserves it on a single denied operation", async () => {
+    let status = 200;
+    const unsubscribe = vi.fn();
+    vi.stubGlobal("fetch", async (_input: unknown, init: RequestInit) => {
+      if (status !== 200) return new Response("private response", { status });
+      const { method } = JSON.parse(String(init.body));
+      return Response.json({
+        ok: true,
+        result: method === "echo.hello" ? makeHello() : makeSnapshot(42),
+      });
+    });
+    const connection = new EchoConnection({
+      ...createHttpEchoTransport({ baseUrl: "https://example.test" }),
+      subscribe: () => unsubscribe,
+    });
+    try {
+      await connection.start();
+      expect(connection.getState().hydrated).toBe(true);
+      status = 403;
+      await expect(connection.call("echo.policy.update", {})).rejects.toThrow("403");
+      expect(connection.getState().hydrated).toBe(true);
+      status = 401;
+      await expect(connection.refreshSnapshot()).rejects.toThrow("revoked");
+      expect(connection.getState()).toMatchObject({
+        status: "unavailable",
+        hydrated: false,
+        hello: null,
+      });
+      expect(unsubscribe).toHaveBeenCalledOnce();
+    } finally {
+      connection.stop();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("rejects a different workspace before fetching or publishing any user data", async () => {
+    const calls: string[] = [];
+    const subscribe = vi.fn(() => () => {});
+    const conn = new EchoConnection(
+      {
+        async call<TResult>(method: string) {
+          calls.push(method);
+          return makeHello(42) as TResult;
+        },
+        subscribe,
+      },
+      "another_master",
+    );
+    await conn.start();
+    expect(calls).toEqual(["echo.hello"]);
+    expect(subscribe).not.toHaveBeenCalled();
+    expect(conn.getState()).toMatchObject({
+      status: "unavailable",
+      hydrated: false,
+      hello: null,
+      error: expect.stringContaining("identity mismatch"),
+    });
+    conn.stop();
+  });
+
   it("stops before snapshot or stream on an incompatible server API", async () => {
     const calls: string[] = [];
     const subscribe = vi.fn(() => () => {});
@@ -664,6 +750,8 @@ describe("EchoConnection lifecycle, /pair 401 retry & SSE transport", () => {
       getBaseUrl: () => "https://worker.ts.net",
       credentials: "omit",
     });
-    await expect(workerTransport.call<EchoHello>("echo.hello", {})).rejects.toThrow(/Worker mode/i);
+    await expect(workerTransport.call<EchoHello>("echo.hello", {})).rejects.toThrow(
+      /does not host an Echo workspace/i,
+    );
   });
 });

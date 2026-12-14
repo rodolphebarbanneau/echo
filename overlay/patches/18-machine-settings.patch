@@ -1,0 +1,303 @@
+diff --git a/apps/web/src/components/settings/AddEnvironmentDialog.tsx b/apps/web/src/components/settings/AddEnvironmentDialog.tsx
+--- a/apps/web/src/components/settings/AddEnvironmentDialog.tsx
++++ b/apps/web/src/components/settings/AddEnvironmentDialog.tsx
+@@ -1,3 +1,4 @@
++import { PairingQrInput } from "~/echo/fleet/PairingQrInput";
+ import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
+ import { m } from "~/i18n/messages";
+ import { pipe } from "effect/Function";
+@@ -6,6 +7,7 @@
+ import { type KeyboardEvent, type ReactNode, useEffect, useRef, useState } from "react";
+ import { T, useGT, useMessages, Var } from "gt-react";
+ import {
++  type EnvironmentId,
+   type DesktopDiscoveredSshHost,
+   type DesktopSshEnvironmentTarget,
+ } from "@t3tools/contracts";
+@@ -84,7 +86,19 @@
+   savedEnvironments,
+   onOpenChange,
+   onErrorChange,
++  hideTrigger,
++  onConnected,
++  machine,
+ }: {
++  readonly hideTrigger?: boolean;
++  readonly onConnected?: (environmentId: EnvironmentId) => void;
++  readonly machine?: {
++    readonly title: string;
++    readonly description: string;
++    readonly controls: ReactNode;
++    readonly showConnectionFields: boolean;
++    readonly authorizeExecution: boolean;
++  };
+   readonly open: boolean;
+   /** A machine the user chose elsewhere to pair with; they supply only the pairing code. */
+   readonly prefill?: AddEnvironmentPrefill | null;
+@@ -132,6 +146,11 @@
+   const highlightedSshHostRef = useRef<DesktopDiscoveredSshHost | undefined>(undefined);
+   const [isAddingSavedBackend, setIsAddingSavedBackend] = useState(false);
+   const savedBackendSessionRef = useRef(0);
++  // A workspace switch can unmount the dialog while native pairing completes.
++  // Never start a second authorization after the original dialog has gone away.
++  useEffect(() => () => {
++    savedBackendSessionRef.current += 1;
++  }, []);
+   const isSshDiscoveryActive = desktopBridge !== undefined && open && savedBackendMode === "ssh";
+   const desktopSshHosts = useEnvironmentQuery(
+     isSshDiscoveryActive ? desktopSshHostsStateAtom : null,
+@@ -195,7 +214,9 @@
+       setIsAddingSavedBackend(false);
+       return;
+     }
+-    handleOpenChange(false);
++    if (!machine?.authorizeExecution) handleOpenChange(false);
++    else setSavedBackendPairingCode("");
++    onConnected?.(result.value);
+     toastManager.add({
+       type: "success",
+       title: routeTarget ? gt`Route added` : gt`Environment connected`,
+@@ -279,7 +300,9 @@
+       setIsAddingSavedBackend(false);
+       return;
+     }
+-    handleOpenChange(false);
++    if (!machine?.authorizeExecution) handleOpenChange(false);
++    else setSavedBackendPairingCode("");
++    onConnected?.(result.value);
+     toastManager.add(
+       routeTarget
+         ? {
+@@ -444,6 +467,7 @@
+             <T>Pairing code</T>
+           </span>
+           <Input
++            autoComplete="off"
+             value={savedBackendPairingCode}
+             onChange={(event) => setSavedBackendPairingCode(event.target.value)}
+             placeholder={gt`PAIRCODE`}
+@@ -454,8 +478,9 @@
+       </div>
+       <div>
+         <span className="mt-1 block text-2xs text-muted-foreground">
+-          <T>Paste a full pairing URL here to fill both fields automatically.</T>
++          <T>Paste a pairing link in Host to fill both fields, or enter the host and code separately.</T>
+         </span>
++        <PairingQrInput disabled={isAddingSavedBackend} onPair={handleSavedBackendHostChange} />
+       </div>
+     </div>
+   );
+@@ -521,7 +546,7 @@
+         onClick={() => void handleAddSavedBackend()}
+       >
+         <PlusIcon className="size-3.5" />
+-        {isAddingSavedBackend ? gt`Adding…` : routeTarget ? gt`Add route` : gt`Add environment`}
++        {isAddingSavedBackend ? gt`Adding…` : routeTarget ? gt`Add route` : machine ? gt`Add machine` : gt`Add environment`}
+       </Button>
+     </div>
+   );
+@@ -652,7 +677,7 @@
+           onClick={() => void handleAddSavedBackend()}
+         >
+           <PlusIcon className="size-3.5" />
+-          {isAddingSavedBackend ? gt`Adding…` : routeTarget ? gt`Add route` : gt`Add environment`}
++          {isAddingSavedBackend ? gt`Adding…` : routeTarget ? gt`Add route` : machine ? gt`Add machine` : gt`Add environment`}
+         </Button>
+       </div>
+     </div>
+@@ -660,7 +685,7 @@
+ 
+   return (
+     <Dialog open={open} onOpenChange={handleOpenChange}>
+-      <SharedTooltipTrigger
++      {!hideTrigger && <SharedTooltipTrigger
+         render={
+           <DialogTrigger
+             render={
+@@ -678,7 +703,7 @@
+             <T>Add environment</T>
+           </>
+         }
+-      />
++      />}
+       <DialogPopup className="max-h-[80dvh] sm:max-w-3xl">
+         <DialogHeader>
+           <DialogTitle>
+@@ -686,18 +711,19 @@
+               ? gt`Add a route to ${{ environment: routeTarget.label }}`
+               : prefill
+                 ? gt`Connect to ${{ environment: prefill.label }}`
+-                : gt`Add Environment`}
++                : machine?.title ?? gt`Add Environment`}
+           </DialogTitle>
+           <DialogDescription>
+             {routeTarget
+               ? gt`Pair this machine again over another address, such as its Tailscale name. It joins the existing routes instead of adding a second machine.`
+               : prefill
+                 ? gt`Create a pairing code on ${{ environment: prefill.label }}, in its Settings → Sharing & access or with \`t3 auth pairing create\`, and enter it here.`
+-                : gt`Pair another environment to this client.`}
++                : machine?.description ?? gt`Pair another environment to this client.`}
+           </DialogDescription>
+         </DialogHeader>
+         <DialogPanel>
+-          <div className="space-y-4">
++          <fieldset disabled={isAddingSavedBackend} className="min-w-0">{machine?.controls}</fieldset>
++          <div hidden={machine?.showConnectionFields === false} className="space-y-4">
+             <div className="grid gap-3 sm:grid-cols-2">
+               {renderConnectionModeCard({
+                 mode: "remote",
+diff --git a/apps/web/src/components/settings/ConnectionsSettings.tsx b/apps/web/src/components/settings/ConnectionsSettings.tsx
+--- a/apps/web/src/components/settings/ConnectionsSettings.tsx
++++ b/apps/web/src/components/settings/ConnectionsSettings.tsx
+@@ -1,3 +1,5 @@
++import { AddMachineDialog, MachineAccess, AdditionalMachines, LocalWorkerSettings } from "~/echo/fleet/MachineSettings";
++import { EchoDevicesSettingsSection } from "~/echo/fleet/FleetView";
+ import { errorDisplayMessage, thrownErrorMessage } from "@t3tools/client-runtime/errors";
+ import { m as resolveMessage } from "~/i18n/messages";
+ import { managedCapabilityDenial } from "@t3tools/client-runtime/contract-labels";
+@@ -156,7 +158,6 @@
+   LocalEnvironmentMcpUrlRow,
+   SavedBackendListRow,
+ } from "./SavedEnvironmentRows";
+-import { AddEnvironmentDialog } from "./AddEnvironmentDialog";
+ import {
+   type ConnectDeviceRevokeRequest,
+   RevokeConnectDeviceDialog,
+@@ -1844,13 +1845,19 @@
+     </>
+   );
+ 
+-  if (showsAccess) return <SettingsPageContainer>{primarySettings}</SettingsPageContainer>;
++  if (showsAccess) return (
++    <SettingsPageContainer>
++      {primarySettings}
++      <EchoDevicesSettingsSection />
++    </SettingsPageContainer>
++  );
+ 
+   return (
+     <SettingsPageContainer>
+       {desktopBridge ? (
+         <SettingsSection id="this-app" title={gt`This app`}>
+           <LocalEnvironmentSetting />
++          <LocalWorkerSettings />
+         </SettingsSection>
+       ) : null}
+       <SettingsSection
+@@ -1881,7 +1888,7 @@
+               <ServerUpdatesAction targets={savedServerUpdateTargets} variant="ghost-muted" />
+             ) : null}
+             {/* Actions on several machines at once, such as linking several, go here. */}
+-            <AddEnvironmentDialog
++            <AddMachineDialog
+               key={addPrefill?.environmentId ?? "any"}
+               open={addBackendDialogOpen || addPrefill !== null}
+               prefill={addPrefill}
+@@ -1924,6 +1931,7 @@
+           />
+         ) : (
+           <>
++            <AdditionalMachines shown={listedEnvironments} includeLocal />
+             {listedEnvironments.map((environment, index) => {
+               const showPinnedHeading = hasPinnedListedEnvironments && index === 0;
+               const showOtherHeading =
+@@ -1949,6 +1957,7 @@
+                     onRemove={handleRemoveSavedBackend}
+                     onAddRoute={openAddRoute}
+                   />
++                  <MachineAccess environmentId={environment.environmentId} />
+                 </Fragment>
+               );
+             })}
+diff --git a/apps/web/src/components/settings/EnvironmentsMap.tsx b/apps/web/src/components/settings/EnvironmentsMap.tsx
+--- a/apps/web/src/components/settings/EnvironmentsMap.tsx
++++ b/apps/web/src/components/settings/EnvironmentsMap.tsx
+@@ -1,3 +1,4 @@
++import { AdditionalMachines, MachineAccess, MachineBadge } from "~/echo/fleet/MachineSettings";
+ import { RegistryContext, useAtomValue } from "@effect/atom-react";
+ import {
+   type ConnectionRouteKind,
+@@ -554,6 +555,9 @@
+           onToggleStack={toggleStack}
+         />
+       </SettingsSearchTarget>
++      {graph.nodes.map((node) => node.kind !== "client" && selection?.kind === "node" && selection.id === node.id
++        ? <MachineAccess key={node.id} environmentId={node.environmentId} /> : null)}
++      <AdditionalMachines shown={graph.nodes.filter((node) => node.kind !== "client")} />
+       {linkRequest ? (
+         <LinkEnvironmentDialog
+           key={linkRequest.serial}
+@@ -2144,7 +2148,7 @@
+                   {node.label}
+                 </span>
+                 <span className="block truncate text-2xs leading-4 text-muted-foreground">
+-                  {status}
++                  {status}<MachineBadge environmentId={node.environmentId} />
+                 </span>
+               </span>
+             </button>
+@@ -2218,7 +2222,7 @@
+                       : "text-muted-foreground",
+                   )}
+                 >
+-                  {status}
++                  {status}<MachineBadge environmentId={node.environmentId} />
+                 </span>
+               </span>
+             </button>
+diff --git a/apps/web/src/components/settings/LocalEnvironmentSetting.tsx b/apps/web/src/components/settings/LocalEnvironmentSetting.tsx
+--- a/apps/web/src/components/settings/LocalEnvironmentSetting.tsx
++++ b/apps/web/src/components/settings/LocalEnvironmentSetting.tsx
+@@ -25,6 +25,7 @@
+   const gt = useGT();
+   const setEnabled = window.desktopBridge?.setLocalEnvironmentEnabled;
+   const [enabled] = useState(() => !isLocalEnvironmentDisabled());
++  const [hosting] = useState(() => window.desktopBridge?.getEchoLocalRole?.() === "master");
+   const [confirmOpen, setConfirmOpen] = useState(false);
+   const [isUpdating, setIsUpdating] = useState(false);
+   const [error, setError] = useState<string | null>(null);
+@@ -50,14 +51,16 @@
+       <SettingsRow
+         {...searchableSetting("local-environment")}
+         description={
+-          enabled
+-            ? gt`Run agents on this computer. Turn off to use T3 Code only with remote environments.`
+-            : gt`Turned off. Agents only run in remote environments.`
++          hosting
++            ? gt`This environment hosts a workspace. Stop hosting it in Workspaces before turning it off.`
++            : enabled
++              ? gt`Run agents on this computer. Other environments have their own settings.`
++              : gt`Turned off. You can still use other environments.`
+         }
+         control={
+           <Switch
+             checked={enabled}
+-            disabled={isUpdating}
++            disabled={isUpdating || hosting}
+             onCheckedChange={() => setConfirmOpen(true)}
+             aria-label={gt`Local environment`}
+           />
+@@ -78,8 +81,8 @@
+             </AlertDialogTitle>
+             <AlertDialogDescription>
+               {enabled
+-                ? gt`T3 Code will restart without running a server on this computer. Any agents and terminals running here will stop, and other devices will no longer be able to connect to this computer. Your projects, history, and remote environments are unaffected.`
+-                : gt`T3 Code will restart and start running a server on this computer again.`}
++                ? gt`Echo will restart. Agents and terminals in this environment will stop, and other devices will lose access to it. Your projects, history and other environments are unaffected.`
++                : gt`Echo will restart and run the local environment on this computer.`}
+             </AlertDialogDescription>
+           </AlertDialogHeader>
+           {error ? <p className="px-6 pb-4 text-sm text-destructive">{error}</p> : null}
+diff --git a/apps/web/src/components/settings/SavedEnvironmentRows.tsx b/apps/web/src/components/settings/SavedEnvironmentRows.tsx
+--- a/apps/web/src/components/settings/SavedEnvironmentRows.tsx
++++ b/apps/web/src/components/settings/SavedEnvironmentRows.tsx
+@@ -995,7 +995,7 @@
+         <EmptyDescription>
+           {cloudEnabled
+-            ? gt`Click “Add environment” to pair another environment, or connect one from T3 Connect.`
+-            : gt`Click “Add environment” to pair another environment.`}
++            ? gt`Choose “Add machine” to pair another machine, or connect one from T3 Connect.`
++            : gt`Choose “Add machine” to pair another machine.`}
+         </EmptyDescription>
+       </EmptyHeader>
+     </Empty>
