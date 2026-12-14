@@ -36,6 +36,23 @@ describe("verified project file reads", () => {
       expect(await read(file)).toMatchObject({ status: "inaccessible" });
     }
   });
+  it.skipIf(process.platform === "win32")(
+    "denies system paths before probing the filesystem",
+    async () => {
+      const { root, read } = workspace();
+      for (const name of ["proc", "sys", "dev"]) {
+        expect(
+          await readVerifiedProjectFile(`/${name}/missing-project`, "notes.md", []),
+        ).toMatchObject({
+          status: "inaccessible",
+        });
+        Fs.mkdirSync(Path.join(root, name));
+        Fs.writeFileSync(Path.join(root, name, "notes.md"), "ok");
+        expect(await read(`${name}/notes.md`)).toEqual({ status: "available", contents: "ok" });
+      }
+    },
+  );
+
   it("refuses junctions, hard links and protected names on every platform", async () => {
     const { root, read } = workspace();
     Fs.symlinkSync(Path.join(root, "server"), Path.join(root, "docs"), "junction");

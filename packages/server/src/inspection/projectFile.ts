@@ -9,6 +9,8 @@ export type VerifiedProjectFile =
   | { readonly status: "available"; readonly contents: string }
   | { readonly status: "absent" | "inaccessible" | "unverifiable"; readonly reason: string };
 
+const systemRoots = process.platform === "win32" ? [] : ["/proc", "/sys", "/dev"];
+
 const denied = {
   status: "inaccessible",
   reason: "The requested path is protected or resolves through a link.",
@@ -44,18 +46,17 @@ export async function readVerifiedProjectFile(
     /^(?:\\\\|\/\/)/u.test(workspaceRoot)
   )
     return denied;
+  // Never probe system paths outside a restricted host's filesystem permissions.
+  // The root and each path segment must also match their real paths below.
+  const target = Path.resolve(workspaceRoot, relativePath);
+  if (systemRoots.some((base) => inside(base, target))) return denied;
   try {
     const root = await NodeFS.realpath(workspaceRoot);
     if (isProtectedProjectRoot(root) || Path.relative(Path.resolve(workspaceRoot), root) !== "")
       return denied;
     if (!(await NodeFS.lstat(workspaceRoot)).isDirectory() || /^(?:\\\\|\/\/)/u.test(root))
       return denied;
-    const target = Path.resolve(root, relativePath);
-    const protectedPaths = await Promise.all(
-      [...protectedRoots, ...(process.platform === "win32" ? [] : ["/proc", "/sys", "/dev"])].map(
-        canonical,
-      ),
-    );
+    const protectedPaths = await Promise.all(protectedRoots.map(canonical));
     if (!inside(root, target) || protectedPaths.some((base) => inside(base, target))) return denied;
     async function verify() {
       let path = root;

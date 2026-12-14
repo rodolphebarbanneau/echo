@@ -20,6 +20,8 @@ If automatic updates are unavailable, [download and verify the installer](/docs/
 
 For a service, update the server build and launcher together. Preserve the original volume, host identity and native data path. Start only one host against that installation. Then update the paired desktop clients and reload browser tabs. If Echo reports incompatible versions, bring the host and clients to matching releases.
 
+When you upgrade from Alpha 9 to Alpha 10, the host updates the workspace database from schema 17 to 18 at startup. [File access](/docs/spaces#file-access) starts off for every Space and Project. Update remote execution machines before enabling remote file reads. To return to Alpha 9, restore the backup you took before upgrading.
+
 ## Move an older installation to Spaces and Root
 
 Earlier Echo releases used Projects for grouping work and Home for the workspace-wide view. The current names are **Spaces** and **Root**. Your native T3 Projects keep their own identities.
@@ -41,7 +43,7 @@ npm run migrate:spaces -- --echo-home "/absolute/path/to/echo" --dry-run
 
 The preview checks database integrity, rehearses the change on a temporary copy and inspects widget files without executing them. Check the source and target versions and affected widgets. If a widget uses ambiguous aliases or computed access, review the source and repeat the preview. Keep the host stopped.
 
-If you already use Spaces, including on Alpha 9, you may see matching versions and no widget edits. In that case the offline migration is complete. Applying it again makes no changes and creates no additional backup.
+If the preview shows matching versions and no widget edits, the offline migration is complete. Applying it again makes no changes and creates no additional backup.
 
 When the plan matches the intended installation, apply it and repeat the preview.
 

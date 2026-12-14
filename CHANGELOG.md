@@ -4,11 +4,27 @@ All notable changes to Echo are documented in this file.
 
 ## Unreleased
 
+## [0.1.0-alpha.10] - 2026-12-14
+
+### Inspect a Space
+
+- Ask the Space Orchestrator which Projects belong to the Space, where they run, what their scheduled tasks do and where each task reports. Inspect linked repositories, branches and pull requests. Results distinguish missing resources, missing associations, restricted access and facts Echo cannot verify. See [Space inspection](docs/spaces.mdx) and [#11](https://github.com/rodolphebarbanneau/echo/issues/11).
+- Compare your workspace permissions with machine and Orchestrator access under **Settings → Spaces → Projects → File access**. Checking a path leaves its permissions unchanged. An autonomous run cannot assume your identity.
+- File access starts **Off** for every Space and Project. Administrators can approve specific files, folders or a whole Project. Reads are limited to eligible UTF-8 files up to 256 KiB. File contents may be sent to your configured AI provider.
+
+### Boards, conversations and reliability
+
+- Select Echo or a Space to open its default Board. The compact composer shows Orchestrator status and opens the conversation directly. Orchestrator details and side panels follow native thread sizing, and Action shortcuts line up with their options.
 - Boards and Orbit load conversation tools on demand. Large Action queues keep fewer cards active while you scroll.
 - A disconnected machine no longer clears a verified check. Unconfirmed worker updates wait for review before a retry.
 - Widget imports require approval, including read-only widgets. Replacing an existing widget keeps its Board placements and requires confirmation of the version being replaced.
 - An unavailable secondary workspace no longer prevents other workspaces from starting.
 - The offline demo follows a staged release from benchmark reports to a rollout decision. The new guides cover setup, decisions, recovery and sharing.
+
+### Before upgrading
+
+- Stop the host and make a [complete backup](docs/backup.mdx). Alpha 10 upgrades the Alpha 9 database from schema 17 to 18 on startup. Rolling back requires restoring the matching backup.
+- Update the workspace host first, then clients and execution machines. Remote file inspection requires an Echo worker with file read permission and a separate grant for that Space and Project. See the [upgrade guide](docs/upgrade.mdx).
 
 ## [0.1.0-alpha.9] - 2026-12-14
 
