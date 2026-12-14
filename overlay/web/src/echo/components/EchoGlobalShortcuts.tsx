@@ -7,7 +7,13 @@ import { useEffect, useRef } from "react";
 import { create } from "zustand";
 import { useEcho } from "../EchoProvider";
 import { ECHO_SPEC_SHORTCUT_ITEMS, dispatchEchoKey, shouldIgnoreEchoKey } from "../echoKeys";
-import { orbitDestination, resolveEchoRouteTarget } from "../routes/echoRoutes";
+import { requestComposerEntry } from "../orchestrator/composerEntry";
+import {
+  boardDestination,
+  orchestratorDestination,
+  orbitDestination,
+  resolveEchoRouteTarget,
+} from "../routes/echoRoutes";
 import { extractActionIdFromPath } from "../sidebar/scope";
 import {
   isFullStageOrchestratorRoute,
@@ -136,49 +142,18 @@ export function EchoGlobalShortcuts() {
               },
               onToggleOrchestrator: () => {
                 if (isFullStageOrchestratorRoute(location.pathname)) {
-                  if (activeSpaceId) {
-                    void navigate({
-                      to: "/echo/spaces/$spaceId",
-                      params: { spaceId: activeSpaceId },
-                    });
-                  } else {
-                    void navigate({ to: "/echo" });
-                  }
-                } else if (activeSpaceId) {
-                  void navigate({
-                    to: "/echo/spaces/$spaceId/orchestrator",
-                    params: { spaceId: activeSpaceId },
-                  });
+                  void navigate(boardDestination(activeSpaceId, null));
                 } else {
-                  void navigate({ to: "/echo/orchestrator" });
+                  void navigate(orchestratorDestination(activeSpaceId));
                 }
               },
               onFocusOrchestrator: () => {
-                const boardEditable = document.querySelector<HTMLElement>(
-                  '[data-board-orchestrator-composer] [contenteditable="true"], [data-board-orchestrator-composer] textarea',
-                );
-                if (boardEditable) {
-                  boardEditable.focus();
+                if (isFullStageOrchestratorRoute(location.pathname)) {
+                  requestFocusComposer();
                   return;
                 }
-                const boardInput = document.querySelector<HTMLElement>(
-                  "[data-board-orchestrator-input]",
-                );
-                if (boardInput) {
-                  boardInput.click();
-                  return;
-                }
-                if (!isFullStageOrchestratorRoute(location.pathname)) {
-                  if (activeSpaceId) {
-                    void navigate({
-                      to: "/echo/spaces/$spaceId/orchestrator",
-                      params: { spaceId: activeSpaceId },
-                    });
-                  } else {
-                    void navigate({ to: "/echo/orchestrator" });
-                  }
-                }
-                requestFocusComposer();
+                requestComposerEntry(activeMasterEnvironmentId, activeSpaceId);
+                void navigate(orchestratorDestination(activeSpaceId));
               },
               onToggleHelp: () => toggleShortcutsOpen(),
             },
@@ -197,6 +172,7 @@ export function EchoGlobalShortcuts() {
     setShortcutsOpen,
     toggleShortcutsOpen,
     location.pathname,
+    activeMasterEnvironmentId,
     activeSpaceId,
     openActions,
     currentActionId,

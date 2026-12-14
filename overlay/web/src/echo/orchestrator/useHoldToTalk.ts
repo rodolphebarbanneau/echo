@@ -1,5 +1,9 @@
 import { useEffect, useEffectEvent } from "react";
-import { isEditableOrModalActive, isInteractiveEnterTarget, shouldIgnoreEchoKey } from "../echoKeys";
+import {
+  isEditableOrModalActive,
+  isInteractiveEnterTarget,
+  shouldIgnoreEchoKey,
+} from "../echoKeys";
 import type { TextFieldSpeech } from "../t3";
 
 export type DictationSource = Pick<TextFieldSpeech, "start" | "bindRecording">;
@@ -24,19 +28,31 @@ export function createVoiceHold() {
   };
 }
 
-export function useHoldToTalk(scope: string | null, onPress: (hold: VoiceHold) => void) {
+export function useHoldToTalk(
+  scope: string | null,
+  onPress: (hold: VoiceHold) => void,
+  enabled = true,
+) {
+  const canStart = useEffectEvent(() => enabled);
   const start = useEffectEvent(onPress);
   useEffect(() => {
     if (scope === null) return;
     let active: VoiceHold | null = null;
     const press = (event: KeyboardEvent) => {
-      if (event.code !== "Space" || event.ctrlKey || event.metaKey || event.altKey || event.shiftKey)
+      if (
+        event.code !== "Space" ||
+        event.ctrlKey ||
+        event.metaKey ||
+        event.altKey ||
+        event.shiftKey
+      )
         return;
       if (active) {
         event.preventDefault();
         return;
       }
       if (
+        !canStart() ||
         shouldIgnoreEchoKey(event) ||
         isEditableOrModalActive(event.target) ||
         isInteractiveEnterTarget(event.target) ||

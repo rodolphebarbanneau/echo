@@ -349,7 +349,7 @@ diff --git a/apps/web/src/components/ChatView.tsx b/apps/web/src/components/Chat
      settings,
      activeProject?.id ?? null,
 -  );
-+  ).filter((entry) => (floating === undefined && !activeProject?.id.startsWith("echo_internal_")) ||
++  ).filter((entry) => (composerHost === null && !activeProject?.id.startsWith("echo_internal_")) ||
 +    (entry.enabled && echoProviderReady(entry.snapshot)));
    const activeThreadModelInstanceId = activeThread?.modelSelection.instanceId;
    const { selectedProviderEntry, requestedDriverKind } = resolveComposerProviderSelection({

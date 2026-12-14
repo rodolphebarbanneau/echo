@@ -239,9 +239,11 @@ export function SpaceFields({
   layout,
   summary,
   previewImage,
+  orchestratorStatus,
 }: {
   readonly layout: SidebarRowLayout;
   readonly previewImage?: string | undefined;
+  readonly orchestratorStatus?: ReactNode;
   readonly summary: Omit<SpaceSummary, "space"> & {
     readonly space: Identity & { pinned: boolean };
   };
@@ -270,6 +272,7 @@ export function SpaceFields({
             {space.name}
           </>
         ),
+        status: orchestratorStatus,
         pending: summary.pending > 0 && <PendingBadge count={summary.pending} />,
         goals: goals > 0 && (
           <span className="truncate" title={goalLabel}>

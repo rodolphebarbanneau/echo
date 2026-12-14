@@ -38,6 +38,7 @@ import { useEcho } from "../EchoProvider";
 import { BoardEditTools, useBoardEditing } from "../boards/BoardEditTools";
 import { OrbitHistoryNav, OrbitRootButton } from "./OrbitNavigationControls";
 import { EchoCornerMenu } from "../components/EchoCornerMenu";
+import { orbitBoardDestination } from "../routes/echoRoutes";
 import { useBoardEditStore } from "../stores/boardEditStore";
 import { useOrbitLayoutStore } from "../stores/useOrbitLayoutStore";
 import { clusterScope } from "../stores/spaceGroups";
@@ -242,6 +243,7 @@ export function OrbitBreadcrumbs({
   world,
   level,
   face,
+  boardSlug,
   activeCluster,
   parentClusters,
   activeSpace,
@@ -253,23 +255,23 @@ export function OrbitBreadcrumbs({
   onGoRoot,
   onCalm,
   onGoCluster,
-  onGoSpace,
   onSelectFace,
   onStartRenameCluster,
 }: OrbitTopBarProps & { readonly ref?: Ref<HTMLElement> }) {
   const renameCluster = useOrbitLayoutStore((s) => s.renameCluster);
+  const navigate = useNavigate();
+  const atDefaultBoard = !chatOpen && face === "board" && boardSlug === null;
+  const openBoard = (spaceId: SpaceId | null) => {
+    // The conversation can overlay this exact board URL without altering the route.
+    if (chatOpen) onCloseChat();
+    void navigate(orbitBoardDestination(spaceId));
+  };
   return (
     <nav ref={ref} aria-label="Orbit path" className="ob-crumb [-webkit-app-region:no-drag]">
       <OrbitRootButton
         working={world.totalWorkingThreads > 0}
-        current={!chatOpen && level === "root" && !activeCluster}
-        onClick={() => {
-          if (level === "root" && !activeCluster && face === "orbit") {
-            onCalm();
-          } else {
-            onGoRoot();
-          }
-        }}
+        current={level === "root" && atDefaultBoard}
+        onClick={() => openBoard(null)}
       />
 
       {(!chatOpen || activeSpace?.record) &&
@@ -331,8 +333,9 @@ export function OrbitBreadcrumbs({
           </span>
           <button
             type="button"
-            aria-current={currentTitle ? undefined : "page"}
+            aria-current={level === "loose" || (level === "space" && atDefaultBoard) ? "page" : undefined}
             aria-label={activeSpace.name}
+            data-echo-workspace={activeSpace.record?.id}
             className={currentTitle ? "ob-crumb-scope" : undefined}
             onClick={() => {
               if (activeSpace.isLoose) {
@@ -340,15 +343,7 @@ export function OrbitBreadcrumbs({
                 else onGoRoot();
                 return;
               }
-              if (level !== "space") {
-                onGoSpace(activeSpace.id as SpaceId);
-              } else if (chatOpen) {
-                onCloseChat();
-              } else if (face === "board") {
-                onSelectFace("orbit");
-              } else {
-                onCalm();
-              }
+              if (activeSpace.record) openBoard(activeSpace.record.id);
             }}
           >
             {activeSpace.record && <SpaceIcon space={activeSpace.record} size={20} />}
@@ -526,7 +521,7 @@ export function OrbitTopBar(props: OrbitTopBarProps) {
   const lastFacesWidthRef = useRef<number>(280);
 
   const canBoard =
-    (level === "root" && !world.isEmptyRoot) ||
+    level === "root" ||
     level === "cluster" ||
     ((level === "space" || level === "goal") && activeSpace !== null);
   const boardScopeSpaceId: SpaceId | null =

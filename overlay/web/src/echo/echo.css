@@ -306,11 +306,3 @@ html[data-echo-locked-composer-focus="true"]
   }
   [data-echo-floating-composer][data-resizing] { overflow: clip; }
 }
-
-[data-echo-floating-composer-chat] > div {
-  background: transparent;
-}
-
-[data-echo-floating-composer-chat] [data-chat-column],
-[data-echo-floating-composer-chat] > div,
-[data-echo-floating-composer-chat] [data-chat-workspace-drop-target] { overflow: visible; }

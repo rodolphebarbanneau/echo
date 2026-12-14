@@ -244,7 +244,7 @@ export function SidebarAppearanceSettings({ children }: { readonly children: Rea
               age: kind === "actionRow" ? gt`Age` : gt`Last activity`,
               checks: gt`Check count`,
               type: gt`Type`,
-              status: gt`Status`,
+              status: kind === "spaceRow" ? gt`Orchestrator status` : gt`Status`,
               space: gt`Space or goal`,
               thread: gt`Source thread or goal`,
               due: gt`Due date`,

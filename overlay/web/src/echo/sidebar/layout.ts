@@ -15,7 +15,7 @@ type CardItem = SidebarCardField | "title" | "spacer";
 type CardDefaults = Readonly<Record<SidebarRowLine, readonly CardItem[]>>;
 export const ROW_DEFAULTS: Readonly<Record<RowKind, CardDefaults>> = {
   spaceRow: {
-    top: ["icon", "title", "spacer", "pending"],
+    top: ["icon", "title", "spacer", "status", "pending"],
     middle: ["goals", "working", "progress"],
     bottom: [],
     hidden: ["activity", "projects", "age"],

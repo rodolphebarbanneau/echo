@@ -1,6 +1,7 @@
 import { useRouter, useRouterState } from "@tanstack/react-router";
 import { useEffect, useEffectEvent, type ReactNode } from "react";
 import { OrchestratorPanel } from "../orchestrator/OrchestratorPanel";
+import { orbitBoardDestination } from "../routes/echoRoutes";
 import { OrbitUtilityContext } from "./OrbitUtilityContext";
 import { OrbitHistoryNav, OrbitRootButton } from "./OrbitNavigationControls";
 import { isOrbit, isUtility, orbitReturnHref, orbitReturnSteps } from "./orbitNavigation";
@@ -26,7 +27,7 @@ export function useOrbitPresentation(renderedPathname: string) {
       href && isUtility(renderedPathname)
         ? {
             root: (
-              <OrbitRootButton onClick={() => void router.navigate({ to: "/echo/orbit" })} />
+              <OrbitRootButton onClick={() => void router.navigate(orbitBoardDestination(null))} />
             ),
             history: <OrbitUtilityHistory href={href} />,
           }

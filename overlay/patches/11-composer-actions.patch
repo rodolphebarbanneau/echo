@@ -3,123 +3,76 @@ diff --git a/apps/web/src/components/chat/ChatComposer.tsx b/apps/web/src/compon
 +++ b/apps/web/src/components/chat/ChatComposer.tsx
 @@ -1,4 +1,5 @@
  import { copySnapshot } from "./copySnapshot";
-+import { ConversationAction, useComposerControls } from "../../echo/orchestrator/composerHost";
++import { useComposerControls } from "../../echo/orchestrator/composerHost";
  import { VoiceInputSetup } from "./VoiceInputSetup";
  import { useComposerTypingGuard } from "./useComposerTypingGuard";
  import { insertAttachmentReferencesForDraft } from "./composerAttachmentReferences";
-@@ -2358,6 +2359,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
-   const primaryActionEnvironmentUnavailable =
-     environmentUnavailable !== null ||
-     (!activePendingProgress && (noProviderAvailable || projectSelectionRequired));
-+  useComposerControls(focusComposer, speechInput.available && !dictationDisabled && !speechInput.busyElsewhere && speechInput.state.phase === "idle" ? speechInput : null);
-   const dictationShortcutLabel = useDictationShortcut({
-     keybindings,
-     speech: speechInput,
-@@ -4604,6 +4606,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
-                   )}
-                 </button>
-                 {collapsedComposerImagePreviews}
-+                <ConversationAction />
-                 <CollapsedComposerStopAction
-                   key={`${environmentId}:${activeThreadId ?? "new"}`}
-                   canOperateThread={canOperateThread}
-@@ -4876,7 +4879,9 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
-                       preserveComposerFocusOnPointerDown
-                       onPreviousPendingQuestion={onPreviousActivePendingUserInputQuestion}
-                       onInterrupt={handleInterruptPrimaryActionStable}
--                    />
-+                    >
-+                      <ConversationAction />
-+                    </ComposerPrimaryActions>
-                   </div>
-                 ) : null}
-               </div>
-@@ -4966,6 +4971,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
-                       onCancelDownload={() => void speechInput.setup.cancelDownload()}
-                       onStartRecording={() => void speechInput.setup.startRecording()}
-                     />
-+                    <ConversationAction />
-                   </ComposerFooterPrimaryActions>
-                 </div>
-               </div>
-diff --git a/apps/web/src/components/chat/useComposerSend.ts b/apps/web/src/components/chat/useComposerSend.ts
---- a/apps/web/src/components/chat/useComposerSend.ts
-+++ b/apps/web/src/components/chat/useComposerSend.ts
-@@ -1,3 +1,4 @@
-+import { useComposerHost } from "../../echo/orchestrator/composerHost";
- import * as Equal from "effect/Equal";
- import { msg } from "gt-react";
- import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
-@@ -330,6 +331,7 @@ interface ComposerSendInput {
-  * when it fails.
-  */
- export function useComposerSend(input: ComposerSendInput) {
-+  const host = useComposerHost();
-   const {
-     environmentId,
-     routeThreadKey,
-@@ -1762,6 +1764,7 @@ export function useComposerSend(input: ComposerSendInput) {
-           else advanceToNextThread?.();
-         }
-         void recordPromptSent(environmentId);
-+        host?.onSent?.(trimmed);
-       }
-     }
+@@ -2976,6 +2977,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
+     });
+   };
+   const expandMobileComposerStable = useStableCallback(expandMobileComposer);
++  useComposerControls(isComposerCollapsedMobile ? expandMobileComposerStable : focusComposer, speechInput, dictationDisabled);
 
+   // Escape dismisses the suggestion so Tab moves focus again.
+   const { suggestion: promptSuggestion, dismiss: dismissPromptSuggestion } = usePromptSuggestion(
 diff --git a/apps/web/src/components/ChatView.tsx b/apps/web/src/components/ChatView.tsx
 --- a/apps/web/src/components/ChatView.tsx
 +++ b/apps/web/src/components/ChatView.tsx
 @@ -1,3 +1,4 @@
-+import { useComposerHost } from "../echo/orchestrator/composerHost";
++import { renderComposerContent, useComposerHost } from "../echo/orchestrator/composerHost";
  import { m } from "../i18n/messages";
  import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
  import { useGT, useMessages, plural, part as gtPart } from "gt-react";
-@@ -582,6 +583,7 @@ function createPromptHistoryReader(input: {
- }
-
+@@ -584,4 +585,5 @@
  export default function ChatView(props: ChatViewProps) {
-+  const floating = useComposerHost()?.floating;
++  const composerHost = useComposerHost();
    const gt = useGT();
    const messages = useMessages();
    const {
-@@ -4102,7 +4104,7 @@ export default function ChatView(props: ChatViewProps) {
-               setThreadError={setThreadError}
-               setThreadErrorBannerDismissTick={setThreadErrorBannerDismissTick}
-             />
--            <div
-+            {!floating && <div
-               {...conversationArea}
-               className="relative flex min-h-0 flex-1 flex-col bg-background"
-             >
-@@ -4232,7 +4234,7 @@ export default function ChatView(props: ChatViewProps) {
-                   onScrollToEnd={() => scrollToEnd(true)}
-                 />
-               )}
--            </div>
-+            </div>}
-
-             <div
-               {...workspaceAreaProps(
-@@ -4247,12 +4249,12 @@ export default function ChatView(props: ChatViewProps) {
-               inert={isRevertingCheckpoint}
-               data-chat-composer-overlay="true"
-               className={
--                isDraftHeroState
-+                floating ? "relative w-full" : isDraftHeroState
-                   ? "pointer-events-none absolute inset-0 z-20 flex flex-col before:basis-[max(0px,calc(50%-5rem))] *:shrink-0 [@media(max-height:34rem)]:before:basis-[max(0px,calc(100%-12rem))]"
-                   : "pointer-events-none absolute inset-x-0 bottom-0 z-20 pt-1.5 sm:pt-2"
-               }
-             >
--              <div ref={draftHeroTransitionGroupRef} className="chat-composer-lane w-full">
-+              <div ref={draftHeroTransitionGroupRef} className={floating ? "w-full" : "chat-composer-lane w-full"}>
-                 <div
-                   data-chat-composer-stack="true"
-                   className="group/composer-stack pointer-events-auto relative z-10 mx-auto w-full max-w-(--chat-content-max-width)"
-@@ -4576,6 +4578,7 @@ export default function ChatView(props: ChatViewProps) {
-                     </div>
-                     <div
-                       aria-hidden
-+                      hidden={floating}
-                       className="h-[calc(env(safe-area-inset-bottom)+1rem)] sm:h-[calc(env(safe-area-inset-bottom)+1.25rem)]"
-                     />
-                   </div>
+@@ -2335,6 +2337,8 @@ export default function ChatView(props: ChatViewProps) {
+       : null;
+   const canvasPreview = useThreadPreviewCanvasSource(activeThreadRef, shownPreviewMiniPlayer);
+-  const detailsCardThread = embedded ? null : activeThreadRef;
++  const embeddedDetails = embedded ? composerHost?.details : undefined;
++  const detailsCardThread = embedded && !embeddedDetails ? null : activeThreadRef;
++  const canvasPanelOpen = embeddedDetails?.rightPanelOpen ?? rightPanelOpen;
+   const threadPanelInlineOpen = useRightPanelStore((state) =>
+     selectThreadPanelOpen(state.threadPanelVisibilityByThreadKey, detailsCardThread, "inline"),
+   );
+@@ -2344,7 +2348,7 @@ export default function ChatView(props: ChatViewProps) {
+     chatCanvasStore,
+     (state) =>
+       resolveChatCanvasModel({
+-        measurements: selectCanvasMeasurements(state, rightPanelOpen),
++        measurements: selectCanvasMeasurements(state, canvasPanelOpen),
+         detailsCardMeasurement: state.detailsCardMeasurement,
+         threadRef: detailsCardThread,
+         preview: canvasPreview,
+@@ -4071,6 +4075,6 @@ export default function ChatView(props: ChatViewProps) {
+             }}
+             store={chatCanvasStore}
+-            rightPanelOpen={rightPanelOpen}
++            rightPanelOpen={canvasPanelOpen}
+             threadRef={detailsCardThread}
+             preview={canvasPreview}
+             detailsCardTopInset={isThreadFindActive ? THREAD_FIND_BAR_RESERVED_HEIGHT : 0}
+@@ -4597,5 +4601,7 @@ export default function ChatView(props: ChatViewProps) {
+-            {embedded ? null : (
++            {embedded ? (
++              renderComposerContent(composerHost, activeThreadRef, panelToggleControlProps)
++            ) : (
+               <>
+                 <BranchRestoreConfirmHost
+                   threadKey={activeThreadKey}
+                   threadBranch={localCheckoutBranchMismatch?.threadBranch ?? ""}
+diff --git a/apps/web/src/speech/useEnvironmentSpeechInput.ts b/apps/web/src/speech/useEnvironmentSpeechInput.ts
+--- a/apps/web/src/speech/useEnvironmentSpeechInput.ts
++++ b/apps/web/src/speech/useEnvironmentSpeechInput.ts
+@@ -615,6 +615,7 @@ export function useEnvironmentSpeechInput(input: HookInput) {
+             (status?.prepared === prepared && status.value?.supported !== false)));
+   const { inline: inlineSetup, ...setupState } = setup;
+   return {
++    ...(grantId !== null && !onDevice && prepared !== null && !cloudProvider && status?.prepared !== prepared && { checkingAvailability: true }),
+     available:
+       destinationReady &&
+       !busyElsewhere &&

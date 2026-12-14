@@ -1,12 +1,14 @@
 import { describe, expect, it } from "vite-plus/test";
-import type { EnvironmentId } from "@echo/contracts";
+import type { EnvironmentId, SpaceId } from "@echo/contracts";
 import { useEchoMasterStore } from "../stores/echoMasterStore";
 import { emptyProfile, withEntry } from "../stores/workspaceRegistry";
 import {
+  boardDestination,
   dashboardPathForOrbitTarget,
   echoRouteTargetKey,
   isEchoRedirectPathname,
   isRecordableWorkspacePathname,
+  orbitBoardDestination,
   orbitDestination,
   orbitPathForDashboardPath,
   recordBackgroundWorkspacePathname,
@@ -17,6 +19,21 @@ import {
 } from "./echoRoutes";
 
 describe("echoRoutes", () => {
+  it("opens Root and Space boards without pinning a slug or restoring a conversation", () => {
+    const spaceId = "proj_1" as SpaceId;
+    expect(boardDestination(null, null)).toEqual({ to: "/echo" });
+    expect(boardDestination(spaceId, null)).toEqual({
+      to: "/echo/spaces/$spaceId",
+      params: { spaceId },
+    });
+    expect(orbitBoardDestination(null)).toEqual({ to: "/echo/orbit", search: { face: "board" } });
+    expect(orbitBoardDestination(spaceId)).toEqual({
+      to: "/echo/orbit/spaces/$spaceId",
+      params: { spaceId },
+      search: { face: "board" },
+    });
+  });
+
   it("uses an internal router destination when preloading a restored workspace", () => {
     const before = useEchoMasterStore.getState();
     const id = "test-host" as EnvironmentId;

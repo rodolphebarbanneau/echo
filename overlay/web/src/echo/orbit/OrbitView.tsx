@@ -56,6 +56,7 @@ import {
 } from "../t3";
 import { OrbitActionStage } from "./OrbitActionStage";
 import { OrbitCanvas } from "./OrbitCanvas";
+import { requestComposerEntry } from "../orchestrator/composerEntry";
 import { OrbitComposer } from "./OrbitComposer";
 import { OrbitSpaceView } from "./OrbitSpaceView";
 import {
@@ -261,13 +262,6 @@ function OrbitContent({ target, background = false }: OrbitViewProps) {
   });
   const [spaceTabOverride, setSpaceTabOverride] = useState(visit?.spaceTabOverride ?? null);
   const [goalBoardFace, setGoalBoardFace] = useState(visit?.goalBoardFace ?? null);
-  const [focusInputNonce, setFocusInputNonce] = useState(0);
-  const [ambientActive, setAmbientActive] = useState(false);
-  const [ambientHighlightedSpaces, setAmbientHighlightedSpaces] = useState<
-    ReadonlySet<OrbitSpaceNodeId>
-  >(() => new Set());
-  const [dismissAmbientNonce, setDismissAmbientNonce] = useState(0);
-
   // Build derived world model
   const world = buildOrbitWorldModel(state, t3Threads, t3Projects, clusters);
 
@@ -351,7 +345,7 @@ function OrbitContent({ target, background = false }: OrbitViewProps) {
     (level === "action" && (!activeAction || (activeAction.spaceId !== null && !activeSpace)));
   const canBoard =
     !missingScope &&
-    ((level === "root" && !world.isEmptyRoot) ||
+    (level === "root" ||
       level === "cluster" ||
       level === "space" ||
       level === "goal");
@@ -877,7 +871,7 @@ function OrbitContent({ target, background = false }: OrbitViewProps) {
       }
       if (key === "/") {
         event.preventDefault();
-        setFocusInputNonce((n) => n + 1);
+        useOrchestratorPanelStore.getState().requestFocusComposer();
         return;
       }
       return;
@@ -893,10 +887,6 @@ function OrbitContent({ target, background = false }: OrbitViewProps) {
       event.preventDefault();
       if (renamingClusterId) {
         setRenamingClusterId(null);
-        return;
-      }
-      if (ambientActive && !isActionComposer) {
-        setDismissAmbientNonce((n) => n + 1);
         return;
       }
       if (focusedUnitId || focusedSpaceId || selectedActionId || selectedSpaceItemId) {
@@ -947,7 +937,8 @@ function OrbitContent({ target, background = false }: OrbitViewProps) {
     // Open actions own their answer and question shortcuts.
     if (key === "/" && showComposer) {
       event.preventDefault();
-      setFocusInputNonce((n) => n + 1);
+      requestComposerEntry(activeMasterEnvironmentId, conversationScope);
+      setConversationOpen(true);
       return;
     }
 
@@ -1299,9 +1290,6 @@ function OrbitContent({ target, background = false }: OrbitViewProps) {
               laidRef.current = nextLaid;
             }}
             keptRects={activeKeptRects}
-            highlightedSpaceIds={
-              ambientHighlightedSpaces.size > 0 ? ambientHighlightedSpaces : undefined
-            }
           />
         ) : level === "space" || level === "goal" || level === "loose" ? (
           <OrbitSpaceView
@@ -1337,15 +1325,12 @@ function OrbitContent({ target, background = false }: OrbitViewProps) {
         )}
       </main>
 
-      {/* Floating bottom composer & unboxed two-step Orchestrator conversation */}
+      {/* Orchestrator entry and keyboard shortcuts */}
       {showComposer && (
         <OrbitComposer
-          level={level}
           face={face}
           metrics={metrics}
-          spaces={world.spaces}
           activeSpace={activeSpace}
-          activeAction={activeAction}
           background={background}
           scopeSpaceId={conversationScope}
           conversationOpen={conversationOpen}
@@ -1353,15 +1338,8 @@ function OrbitContent({ target, background = false }: OrbitViewProps) {
           focusedAction={focusedActionModel}
           focusedCheck={focusedCheckModel}
           focusedThread={focusedThreadModel}
-          focusInputNonce={focusInputNonce}
           onOpenAction={(aid) => goAction(aid)}
-          onOpenSpace={(pid) => goSpace(pid)}
           onOpenThread={(envId, tid) => goThread(envId, tid)}
-          onAmbientStateChange={(active, ids) => {
-            setAmbientActive(active);
-            setAmbientHighlightedSpaces(ids);
-          }}
-          dismissAmbientNonce={dismissAmbientNonce}
         />
       )}
 

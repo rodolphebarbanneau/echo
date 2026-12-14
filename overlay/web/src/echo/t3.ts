@@ -8,7 +8,7 @@ export { cn, newMessageId, newThreadId, normalizeSearchText, randomUUID } from "
 export { welcomeAgentState } from "~/onboarding/welcomePage.logic";
 export { workspaceAreaProps } from "~/lib/workspaceFocus";
 export { useOwnerWindow } from "~/lib/ownerWindow";
-export { PanelLayoutControls } from "~/components/chat/PanelLayoutControls";
+export { PanelLayoutControls, type PanelLayoutControlsProps } from "~/components/chat/PanelLayoutControls";
 export { ThreadDetailsCard } from "~/components/chat/ThreadDetailsCard";
 export { OrderedDetailsBlocks } from "~/components/chat/ThreadDetailsBlocks";
 export { ThreadDetailsControl } from "~/components/chat/ThreadDetailsControl";
@@ -116,7 +116,13 @@ export {
   restrictCarriedRowsToScrollContent,
 } from "~/components/Sidebar.drag";
 export { createSidebarListMotion } from "~/components/Sidebar.motion";
-export { animateSidebarLayoutChanges, resolveSidebarDropTarget } from "~/components/Sidebar.logic";
+export {
+  animateSidebarLayoutChanges,
+  resolveSidebarDropTarget,
+  resolveThreadLastVisitedAt,
+} from "~/components/Sidebar.logic";
+export { PendingSyncLabel, TopStatusIcon, WorkingDuration } from "~/components/sidebar/SidebarThreadRow";
+export { useUiStateStore } from "~/uiStateStore";
 export {
   SIDEBAR_GROUP_DRAG_OFFSET,
   SIDEBAR_SORTABLE_DRAG_DISABLED,
@@ -433,7 +439,7 @@ export { isDesktopLocalConnectionTarget } from "~/connection/desktopLocal";
 export { requestConfirmDialog } from "~/confirmDialog";
 export { providerInstanceEntriesFor } from "~/providerInstances";
 export { getCustomModelOptionsByInstance } from "~/modelSelection";
-export { scopeProjectRef, scopeThreadRef } from "@t3tools/client-runtime/environment";
+export { scopeProjectRef, scopeThreadRef, scopedThreadKey } from "@t3tools/client-runtime/environment";
 export {
   CommandId,
   DEFAULT_WORKFLOW_SKIPPED_RUNS_KEPT,

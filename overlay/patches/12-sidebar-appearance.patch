@@ -273,15 +273,16 @@ diff --git a/apps/web/src/components/sidebar/SidebarThreadRow.tsx b/apps/web/src
  import type { SidebarThreadSummary } from "../../types";
  import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
  import { cn } from "~/lib/utils";
-@@ -675,6 +677,7 @@
+@@ -675,6 +677,8 @@
  }
++export { TopStatusIcon, WorkingDuration, PendingSyncLabel };
 
  type SidebarThreadRowProps = {
 +  metadata?: ThreadMetadata | undefined;
    thread: SidebarThreadSummary;
    // "folder" is a one-line row inside a boring sidebar project folder;
    // "folder-multiline" adds the card's top and bottom line items under it.
-@@ -1562,6 +1565,7 @@
+@@ -1562,6 +1566,7 @@
      )
    ) : null;
    const itemNode = (token: SidebarRowToken): ReactNode => {

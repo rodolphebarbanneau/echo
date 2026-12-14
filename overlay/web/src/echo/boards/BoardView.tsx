@@ -120,12 +120,14 @@ const BOARD_GRID_CLASS = "grid grid-cols-12 gap-y-10 max-sm:gap-y-8 @min-[600px]
 export function BoardView({
   spaceId = null,
   boardSlug = null,
+  background = false,
   embeddedInOrbit = false,
   onSelectBoardSlug,
   onAskOrchestrator,
 }: {
   readonly spaceId?: SpaceId | null;
   readonly boardSlug?: string | null;
+  readonly background?: boolean;
   readonly embeddedInOrbit?: boolean | undefined;
   readonly onSelectBoardSlug?: ((slug: string | null) => void) | undefined;
   readonly onAskOrchestrator?: (() => void) | undefined;
@@ -150,6 +152,7 @@ export function BoardView({
       spaceId={spaceId}
       activeBoard={activeBoard}
       boards={boards}
+      background={background}
       embeddedInOrbit={embeddedInOrbit}
       onSelectBoardSlug={onSelectBoardSlug}
       onAskOrchestrator={onAskOrchestrator}
@@ -161,6 +164,7 @@ function BoardViewInner({
   spaceId,
   activeBoard,
   boards,
+  background,
   embeddedInOrbit,
   onSelectBoardSlug,
   onAskOrchestrator,
@@ -168,6 +172,7 @@ function BoardViewInner({
   readonly spaceId: SpaceId | null;
   readonly activeBoard: Board | null;
   readonly boards: readonly Board[];
+  readonly background: boolean;
   readonly embeddedInOrbit: boolean;
   readonly onSelectBoardSlug: ((slug: string | null) => void) | undefined;
   readonly onAskOrchestrator: (() => void) | undefined;
@@ -694,7 +699,7 @@ function BoardViewInner({
             )}
             space={space}
             left={
-              <BoardPath space={spaceId ? (space ?? undefined) : null} onOpen={openConversation}>
+              <BoardPath space={spaceId ? (space ?? undefined) : null}>
                 {boards.map((board) => {
                   const isActive = activeBoard?.id === board.id;
 
@@ -979,7 +984,7 @@ function BoardViewInner({
         </ScrollArea>
 
         {!embeddedInOrbit && !editing ? (
-          <BoardOrchestratorComposer spaceId={spaceId} onOpen={openConversation} />
+          <BoardOrchestratorComposer background={background} spaceId={spaceId} onOpen={openConversation} />
         ) : null}
 
         {/* New board dialog */}

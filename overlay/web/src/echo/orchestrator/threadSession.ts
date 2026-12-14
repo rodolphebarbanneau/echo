@@ -1,4 +1,9 @@
+import type { EchoClientState } from "@echo/client-runtime/sync";
 import { ECHO_RPC_METHODS, type EnvironmentId, type SpaceId, type ThreadId } from "@echo/contracts";
+import {
+  resolveThreadListRowStatus,
+  type ThreadListRowStatusInput,
+} from "@t3tools/client-runtime/state/thread-status";
 import { create } from "zustand";
 
 type ThreadIdentity = { readonly environmentId: EnvironmentId; readonly threadId: ThreadId };
@@ -65,8 +70,43 @@ export function appendDraft(previous: string | null, text: string) {
   return previous + "\n\n" + text;
 }
 
-/** A floating composer is for new prompts only. Keep the native response UI and its
- * keyboard shortcuts in the full conversation, where the related messages are visible. */
+export const conversationBadges = {
+  offline: ["Offline", "warning"],
+  connecting: ["Connecting", "secondary"],
+  reconnecting: ["Reconnecting", "secondary"],
+  unavailable: ["Unavailable", "error"],
+  approval: ["Approval", "warning"],
+  input: ["Needs input", "warning"],
+  request: ["Request", "warning"],
+  preparing: ["Setting up", "info"],
+  working: ["Working", "info"],
+  limited: ["Limited", "warning"],
+  failed: ["Failed", "error"],
+  waiting: ["Waiting", "secondary"],
+  ready: ["Idle", "secondary"],
+} as const;
+
+/** Use the native status priority. A delivered wake can precede its thread update,
+ * but cannot supersede a request, blocked run or connection failure. */
+export function conversationStatus(
+  shell: ThreadListRowStatusInput | null,
+  runningWake: boolean,
+  connection: EchoClientState["status"] = "connected",
+  unavailable = false,
+) {
+  if (connection === "unavailable" || connection === "disconnected") return "offline";
+  if (unavailable) return "unavailable";
+  if (connection !== "connected") return "connecting";
+  const status = shell && resolveThreadListRowStatus(shell);
+  if (
+    runningWake &&
+    (status === null || status === "ready" || (status === "waiting" && !shell?.blockedOnThreadWait))
+  )
+    return "working";
+  return status ?? "connecting";
+}
+
+/** Requests open the native response UI in the full conversation. */
 export function pendingConversationRequest(
   shell: {
     readonly hasPendingApprovals: boolean;

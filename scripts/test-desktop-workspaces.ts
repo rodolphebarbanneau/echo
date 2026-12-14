@@ -80,16 +80,37 @@ async function expectSelected(page: Page, id: string) {
   await menu(page).waitFor();
 }
 
-// No account is configured in this profile. Before a provider is signed in, the real
-// Orchestrator composer accepts a draft without creating a thread or sending a turn.
-const composer = (page: Page) => page.locator("[data-echo-floating-composer]:visible");
-async function writeDraft(page: Page, draft: string) {
-  await composer(page).locator("[data-echo-floating-composer-trigger]").click();
-  const editor = composer(page).locator("textarea");
-  assert.equal(await editor.inputValue(), "", "A new workspace must not inherit a draft");
-  await editor.focus();
-  await page.keyboard.insertText(draft);
-  assert.equal(await editor.inputValue(), draft);
+// This profile deliberately skips agent setup. Accept either the full-stage draft
+// editor or its native successor if the Orchestrator thread becomes available.
+const conversationEditor = '[data-echo-orchestrator-chat] [contenteditable="true"], [data-echo-orchestrator-draft] textarea';
+const launcher = (page: Page) => page.locator("[data-echo-floating-composer-trigger]:visible");
+
+async function expectDraft(page: Page, draft: string) {
+  await page.waitForFunction(({ selector, expected }) => {
+    const editor = document.activeElement;
+    if (!(editor instanceof HTMLElement) || !editor.matches(selector) || !editor.getClientRects().length) return false;
+    return (editor instanceof HTMLTextAreaElement ? editor.value : editor.innerText.trim()) === expected;
+  }, { selector: conversationEditor, expected: draft });
+}
+
+async function checkDraft(page: Page, path: Route, draft: string, createDraft = false) {
+  await launcher(page).click();
+  const inOrbit = path === "/echo/orbit";
+  if (inOrbit) await page.locator("[data-orbit-conversation-canvas]:visible").waitFor();
+  else await page.waitForURL(url => url.hash.slice(1).split(/[?#]/u)[0] === "/echo/orchestrator");
+  // Do not focus the editor programmatically. Clicking the launcher must deliver
+  // keyboard focus, even when the previous workspace already has an unsent draft.
+  await expectDraft(page, createDraft ? "" : draft);
+  if (createDraft) {
+    await page.keyboard.insertText(draft);
+    await expectDraft(page, draft);
+  }
+  if (inOrbit) await page.locator("[data-orbit-chat-back]:visible").click();
+  else await page.goBack();
+  await expectRoute(page, path);
+  await launcher(page).waitFor();
+  assert.equal(await page.locator("[data-echo-floating-composer] :is(textarea, [contenteditable=true])").count(), 0,
+    "An unsent draft must not expand the launcher into an editor");
 }
 
 async function restoreWorkspace(
@@ -99,14 +120,8 @@ async function restoreWorkspace(
   await page.getByRole("menuitem", { name: host.name, exact: true }).click();
   await expectSelected(page, host.id);
   await expectRoute(page, path);
-  // Do not reopen the editor or mutate storage. A pending draft should already be visible.
-  // Both workspaces can be at /echo, so the URL alone cannot confirm a completed switch.
-  await page.waitForFunction(expected =>
-    Array.from(document.querySelectorAll<HTMLTextAreaElement>("[data-echo-floating-composer] textarea"))
-      .some(input => input.getClientRects().length > 0 && input.value === expected), draft);
-  const editor = composer(page).locator("textarea");
-  await editor.waitFor();
-  assert.equal(await editor.inputValue(), draft, "Wrong restored draft in " + host.name);
+  // Both workspaces can be at /echo. Read the actual editor after reopening it.
+  await checkDraft(page, path, draft);
 }
 
 async function create(page: Page, name: string) {
@@ -133,12 +148,12 @@ try {
   const first = await create(page, "Desktop test one");
   const firstDraft = "Unsent planning question for workspace one";
   const secondDraft = "Unsent review question for workspace two";
-  await writeDraft(page, firstDraft);
+  await checkDraft(page, "/echo", firstDraft, true);
   await menu(page).click();
   await page.getByRole("menuitem", { name: "Create workspace" }).click();
   const second = await create(page, "Desktop test two");
   assert.notEqual(first.id, second.id);
-  await writeDraft(page, secondDraft);
+  await checkDraft(page, "/echo", secondDraft, true);
 
   const expectDistinctServers = async () => {
     await page.waitForFunction(() => {
@@ -162,7 +177,7 @@ try {
   await restoreWorkspace(page, first, "/echo", firstDraft);
   await page.locator("[data-echo-overview-trigger]:visible").click();
   await expectRoute(page, "/echo/orbit");
-  assert.equal(await composer(page).locator("textarea").inputValue(), firstDraft);
+  await checkDraft(page, "/echo/orbit", firstDraft);
   await restoreWorkspace(page, second, "/echo", secondDraft);
   await restoreWorkspace(page, first, "/echo/orbit", firstDraft);
   // Exercise native window events without showing a system dialog or modifying

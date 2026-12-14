@@ -20,22 +20,16 @@ export const BREADCRUMB_LINK_CLASS =
   "inline-flex min-w-0 max-w-full cursor-pointer items-center gap-1.5 rounded-sm text-muted-foreground transition-colors hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring focus-visible:outline-hidden";
 
 interface WorkspaceProps {
-  /** An explicit null is Root. An unresolved Space must never open the global conversation. */
+  /** An explicit null is Root. Never substitute Root for an unresolved Space. */
   readonly space: Space | null;
-  readonly onOpen?: () => void;
 }
 
-export function WorkspaceIdentity({ space, onOpen }: WorkspaceProps) {
+export function WorkspaceIdentity({ space }: WorkspaceProps) {
   const gt = useGT();
   const navigate = useNavigate();
   const name = space?.name ?? gt`Root`;
-  const title = onOpen
-    ? gt`Open Orchestrator for ${{ workspace: name }}`
-    : gt`Open board for ${{ workspace: name }}`;
-  const open = () => {
-    if (onOpen) return onOpen();
-    void navigate(boardDestination(space?.id ?? null, null));
-  };
+  const title = gt`Open board for ${{ workspace: name }}`;
+  const open = () => void navigate(boardDestination(space?.id ?? null, null));
 
   return (
     // Let the 16px folder set the breadcrumb spacing while keeping the full icon-sm hit area.
@@ -70,7 +64,7 @@ export function WorkspaceIdentity({ space, onOpen }: WorkspaceProps) {
   );
 }
 
-export function WorkspaceLabel({ space }: Pick<WorkspaceProps, "space">) {
+export function WorkspaceLabel({ space }: WorkspaceProps) {
   return space ? (
     <>
       <SpaceIcon space={space} size={16} />
@@ -84,7 +78,6 @@ export function WorkspaceLabel({ space }: Pick<WorkspaceProps, "space">) {
 export function Breadcrumb({
   ariaLabel,
   space,
-  workspace = space === undefined ? null : <WorkspaceIdentity space={space} />,
   label,
   icon,
   current,
@@ -92,7 +85,6 @@ export function Breadcrumb({
 }: {
   readonly ariaLabel: string;
   readonly space?: Space | null | undefined;
-  readonly workspace?: ReactNode;
   readonly label: string;
   readonly icon?: ReactNode;
   readonly current?: ReactNode;
@@ -100,9 +92,9 @@ export function Breadcrumb({
 }) {
   return (
     <WorkspaceBreadcrumb ariaLabel={ariaLabel} className={cn("echo-path min-w-0", className)}>
-      {workspace && (
+      {space !== undefined && (
         <>
-          {workspace}
+          <WorkspaceIdentity space={space} />
           <WorkspaceBreadcrumbSeparator />
         </>
       )}
@@ -120,12 +112,10 @@ export function Breadcrumb({
 
 export function BoardPath({
   space,
-  onOpen,
   children,
 }: {
   readonly space: Space | null | undefined;
   readonly children: ReactNode;
-  readonly onOpen: () => void;
 }) {
   const tabs = useRef<HTMLDivElement>(null);
   useLayoutEffect(() => {
@@ -146,7 +136,7 @@ export function BoardPath({
   }, []);
   return (
     <WorkspaceBreadcrumb ariaLabel="Board path" className="echo-board-path min-w-0 flex-1">
-      {space !== undefined && <WorkspaceIdentity space={space} onOpen={onOpen} />}
+      {space !== undefined && <WorkspaceIdentity space={space} />}
       <WorkspaceBreadcrumbItem className="min-w-0 shrink">
         <div
           ref={tabs}

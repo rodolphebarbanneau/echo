@@ -846,17 +846,6 @@ header:has(> [data-orbit-utility-header]) {
   --tint: 24%;
 }
 
-.ob-node.is-ambient-match {
-  z-index: 9;
-}
-
-.ob-node.is-ambient-match .ob-disc {
-  --tint: 28%;
-  box-shadow:
-    0 0 0 3px color-mix(in srgb, var(--c) 48%, transparent),
-    0 0 28px 2px color-mix(in srgb, var(--c) 34%, transparent);
-}
-
 .ob-node.is-dragging .ob-disc {
   transform: scale(1.08);
   box-shadow: 0 12px 32px -12px rgb(0 0 0 / 55%);
@@ -1992,7 +1981,8 @@ header:has(> [data-orbit-utility-header]) {
 }
 
 @container orbit-chat (width > 900px) {
-  :where(.ob-root:not(.turn):not(.small)) .ob-chat-canvas :is(.chat-composer-lane, .messages-timeline-scroll) {
+  /* When the card is inline, T3's measured lane already reserves space for it. */
+  :where(.ob-root:not(.turn):not(.small)) .ob-chat-canvas:not(:has([data-thread-details-panel="inline"])) :is(.chat-composer-lane, .messages-timeline-scroll) {
     padding-inline: 172px;
   }
 }
@@ -2431,78 +2421,6 @@ header:has(> [data-orbit-utility-header]) {
   opacity: 1;
 }
 
-/* Step 1: Borderless Ambient Quick Reply (soft bottom gradient, no card frame) */
-.ob-ambient-backdrop {
-  position: absolute;
-  inset: 0;
-  z-index: 26;
-  background: linear-gradient(
-    to top,
-    color-mix(in srgb, var(--ob-bg) 96%, transparent) 0%,
-    color-mix(in srgb, var(--ob-bg) 82%, transparent) 30%,
-    color-mix(in srgb, var(--ob-bg) 28%, transparent) 60%,
-    transparent 85%
-  );
-  animation: obScrimIn 0.24s var(--ob-ease) both;
-}
-
-.ob-ambient-reply {
-  width: min(680px, calc(100vw - 32px));
-  display: flex;
-  flex-direction: column;
-  gap: calc(var(--u) * 0.9);
-  padding: calc(var(--u) * 1.4) calc(var(--u) * 1.6) calc(var(--u) * 0.8);
-  font-size: initial;
-  line-height: normal;
-  text-align: left;
-  color: var(--ob-fg);
-  user-select: text;
-  -webkit-user-select: text;
-  animation: obSheetIn 0.24s var(--ob-ease) both;
-}
-
-.ob-ambient-body {
-  max-height: min(36vh, 300px);
-  overflow-y: auto;
-  scrollbar-width: thin;
-  font-size: 14px;
-  line-height: 1.55;
-  color: var(--ob-fg);
-  mask-image: linear-gradient(
-    to bottom,
-    transparent 0,
-    #000 10px,
-    #000 calc(100% - 14px),
-    transparent 100%
-  );
-  -webkit-mask-image: linear-gradient(
-    to bottom,
-    transparent 0,
-    #000 10px,
-    #000 calc(100% - 14px),
-    transparent 100%
-  );
-  padding: 6px 0 8px;
-}
-
-.ob-ambient-shimmer {
-  margin: 0;
-  font-size: 14px;
-  color: transparent;
-  background-image: linear-gradient(
-    90deg,
-    var(--ob-label) 0%,
-    var(--ob-label) 35%,
-    var(--ob-fg) 50%,
-    var(--ob-label) 65%,
-    var(--ob-label) 100%
-  );
-  background-size: 220% 100%;
-  -webkit-background-clip: text;
-  background-clip: text;
-  animation: obShimmer 1.8s linear infinite;
-}
-
 /* Full conversation and docked surfaces share the Orbit viewport. */
 .ob-chat-canvas-layer {
   position: absolute;
@@ -2654,10 +2572,8 @@ header:has(> [data-orbit-utility-header]) {
   }
 }
 
-/* Preserve the current title and its touch affordance before adding more ancestors. */
+/* Keep the Space icon available to return to its board when history is hidden. */
 @media (max-width: 480px) {
-  .ob-root.is-chat-open .ob-crumb-scope,
-  .ob-root.is-chat-open .ob-crumb-sep:has(+ .ob-crumb-scope),
   .ob-crumb [data-echo-title-switcher] > span:has(> svg) {
     display: none;
   }

@@ -80,7 +80,7 @@ describe("sidebar preferences", () => {
   it("keeps all default fields in their existing positions with flexible spacing", () => {
     const layout = sidebarLayout({}, "root");
     expect(ids(layout.spaceRow)).toEqual([
-      ["icon", "title", "spacer", "pending"],
+      ["icon", "title", "spacer", "status", "pending"],
       ["goals", "working", "progress"],
       [],
     ]);
@@ -96,6 +96,18 @@ describe("sidebar preferences", () => {
     ]);
     expect(layout.sections).toEqual(SECTIONS.root);
     expect(sidebarLayout({}, "space").sections).toEqual(SECTIONS.space);
+  });
+
+  it("allows moving, compacting and hiding the Space Orchestrator independently of workers", () => {
+    const layout = rowLayout({}, "spaceRow");
+    const moved = moveSidebarRowToken(layout, "status", "bottom", 0);
+    const compact = setSidebarRowTokenForm(moved, "status", "compact");
+    const restored = rowLayout(saveRow({}, "spaceRow", compact), "spaceRow");
+    expect(restored.bottom[0]).toMatchObject({ id: "status", form: "compact" });
+    const hidden = moveSidebarRowToken(restored, "status", "hidden", 0);
+    const visible = ids(rowLayout(saveRow({}, "spaceRow", hidden), "spaceRow")).flat();
+    expect(visible).not.toContain("status");
+    expect(visible).toContain("working");
   });
 
   it("converts legacy rows into independent lines, removes invalid entries and hides omitted fields", () => {

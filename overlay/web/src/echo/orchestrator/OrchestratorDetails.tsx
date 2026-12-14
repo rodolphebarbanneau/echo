@@ -23,9 +23,9 @@ import {
   type LucideIcon,
 } from "lucide-react";
 import { useEffect, useRef, useState, type ReactNode } from "react";
+import { createPortal } from "react-dom";
 import { useEcho } from "../EchoProvider";
 import { shouldIgnoreEchoKey } from "../echoKeys";
-import { resolveOrchestratorThreadId } from "../sidebar/scope";
 import {
   Menu,
   MenuCheckboxItem,
@@ -36,7 +36,7 @@ import {
   MenuSeparator,
   OrderedDetailsBlocks,
   PanelLayoutControls,
-  PopoverCreateHandle,
+  type PanelLayoutControlsProps,
   ThreadDetailsCard,
   ThreadDetailsContext,
   ThreadDetailsControl,
@@ -50,8 +50,6 @@ import {
   primaryServerKeybindingsAtom,
   resolveShortcutCommand,
   scopeThreadRef,
-  selectThreadPanelOpen,
-  shortcutLabelForCommand,
   t3Msg,
   updateClientSettings,
   useAtomValue,
@@ -90,7 +88,13 @@ interface Props {
 }
 
 type Surface = Parameters<Props["onOpenSurface"]>[0];
-const noop = () => {};
+type Controls = PanelLayoutControlsProps & Required<Pick<PanelLayoutControlsProps, "threadPanelPopoverHandle">>;
+
+/** Only full-stage conversations opt into the embedded ChatView's details slot. */
+export interface OrchestratorDetailsSlot {
+  readonly rightPanelOpen: boolean;
+  readonly render: (threadRef: ScopedThreadRef, controls: Controls) => ReactNode;
+}
 
 function changeLayout(edit: Parameters<typeof editDetails>[1]) {
   void updateClientSettings({
@@ -98,39 +102,26 @@ function changeLayout(edit: Parameters<typeof editDetails>[1]) {
   });
 }
 
-/** Native popover and toggle, tied to the live Master thread. No workspace controls. */
-export function OrchestratorDetails(props: Props) {
-  const { state, activeMasterEnvironmentId: masterId } = useEcho();
-  const threadId = resolveOrchestratorThreadId(state, props.spaceId);
-  if (!masterId || !threadId) return null;
-  return (
-    <Details
-      key={JSON.stringify([masterId, threadId])}
-      {...props}
-      threadRef={scopeThreadRef(masterId, threadId)}
-    />
-  );
-}
-
-function Details(props: Props & { readonly threadRef: ScopedThreadRef }) {
+/** Keep the card in ChatCanvas for native sizing, density and inline persistence.
+ * Only the toggle belongs in the conversation's external header. */
+export function OrchestratorDetails(props: Props & {
+  readonly threadRef: ScopedThreadRef;
+  readonly controls: Controls;
+  readonly header: HTMLElement;
+}) {
   const gt = useGT();
   const m = useMessages();
   const owner = useOwnerWindow();
-  const { threadRef } = props;
+  const { threadRef, controls, header } = props;
   const { threadId, environmentId } = threadRef;
-  const open = useRightPanelStore((s) =>
-    selectThreadPanelOpen(s.threadPanelVisibilityByThreadKey, threadRef, "popover"),
-  );
-  const [handle] = useState(PopoverCreateHandle);
+  const { onToggleThreadPanel, threadPanelPopoverHandle } = controls;
   const anchor = useRef<HTMLSpanElement>(null);
   const keys = useAtomValue(primaryServerKeybindingsAtom);
   const stored = useClientSettings((s) => s.orchestratorDetails);
   const { order, hidden } = detailsLayout(stored);
   const [menuPosition, setMenuPosition] = useState<{ x: number; y: number } | null>(null);
-  const toggle = () => useRightPanelStore.getState().toggleThreadPanel(threadRef, "popover");
   // An embedded ChatView omits the native header and its shortcut registration.
   useEffect(() => {
-    const ref = scopeThreadRef(environmentId, threadId);
     const onKey = (event: KeyboardEvent) => {
       if (
         shouldIgnoreEchoKey(event) ||
@@ -153,11 +144,11 @@ function Details(props: Props & { readonly threadRef: ScopedThreadRef }) {
         return;
       event.preventDefault();
       event.stopPropagation();
-      useRightPanelStore.getState().toggleThreadPanel(ref, "popover");
+      onToggleThreadPanel();
     };
     owner.addEventListener("keydown", onKey, true);
     return () => owner.removeEventListener("keydown", onKey, true);
-  }, [owner, keys, environmentId, threadId]);
+  }, [owner, keys, onToggleThreadPanel]);
   useEffect(
     () => () => {
       useRightPanelStore
@@ -167,35 +158,27 @@ function Details(props: Props & { readonly threadRef: ScopedThreadRef }) {
     [environmentId, threadId],
   );
   return (
-    <div data-orchestrator-details className="flex h-full shrink-0 items-center">
-      {/* The native card needs the conversation header's full width before it
-          measures. Falling back to the 28px trigger leaves just 4px. */}
-      <span
-        ref={anchor}
-        aria-hidden="true"
-        className="pointer-events-none absolute inset-0 [-webkit-app-region:initial]"
-      />
-      <PanelLayoutControls
-        showTerminalControl={false}
-        showRightPanelControl={false}
-        threadPanelOpen={open}
-        threadPanelPresentation="popover"
-        threadPanelPopoverHandle={handle}
-        threadPanelShortcutLabel={shortcutLabelForCommand(keys, "threadPanel.toggle")}
-        onToggleThreadPanel={toggle}
-        terminalAvailable={false}
-        terminalOpen={false}
-        rightPanelAvailable={false}
-        rightPanelOpen={false}
-        rightPanelShortcutLabel={null}
-        terminalShortcutLabel={null}
-        onToggleTerminal={noop}
-        onToggleRightPanel={noop}
-      />
+    <>
+      {createPortal(
+        <>
+          {/* Anchor the popover to the entire header, never to the narrow trigger. */}
+          <span
+            ref={anchor}
+            aria-hidden="true"
+            className="pointer-events-none absolute inset-0 [-webkit-app-region:initial]"
+          />
+          <PanelLayoutControls
+            {...controls}
+            showTerminalControl={false}
+            showRightPanelControl={false}
+          />
+        </>,
+        header,
+      )}
       <ThreadDetailsCard
         threadRef={threadRef}
         anchor={anchor}
-        handle={handle}
+        handle={threadPanelPopoverHandle}
         contentKey={order.join() + ":" + [...hidden].join()}
         onContextMenu={(event) => {
           if (
@@ -266,7 +249,7 @@ function Details(props: Props & { readonly threadRef: ScopedThreadRef }) {
           </>
         )}
       </ThreadDetailsCard>
-    </div>
+    </>
   );
 }
 

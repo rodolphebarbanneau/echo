@@ -114,4 +114,5 @@ export async function verifyFixtureTurns(
   assert(counters.sessions > 0);
   assert(counters.requests >= before.requests + 6);
   fixture.assertIsolated();
+  return spaceId;
 }

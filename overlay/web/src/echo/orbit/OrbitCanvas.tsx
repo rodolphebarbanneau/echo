@@ -98,7 +98,6 @@ export interface OrbitCanvasProps {
   readonly onSelectHeadlineLink: (link: OrbitHeadlineLink) => void;
   readonly onLaidChange?: ((laid: OrbitLaidResult) => void) | undefined;
   readonly keptRects?: ReadonlyArray<OrbitRect> | undefined;
-  readonly highlightedSpaceIds?: ReadonlySet<OrbitSpaceNodeId> | undefined;
 }
 
 interface PickerRequest {
@@ -828,7 +827,6 @@ export function OrbitCanvas({
   onSelectHeadlineLink,
   onLaidChange,
   keptRects,
-  highlightedSpaceIds,
 }: OrbitCanvasProps) {
   const layoutMode = useOrbitLayoutStore((s) => s.layoutMode);
   const placesByScope = useOrbitLayoutStore((s) => s.placesByScope);
@@ -2014,7 +2012,6 @@ export function OrbitCanvas({
     const ovfSize = sprungOvf ? sprungOvf.s : (overflowSlot?.size ?? 28);
     const isHoveredOverflow = hoveredOverflowSpaceId === space.id && !dragState?.active;
 
-    const isAmbientHighlighted = Boolean(highlightedSpaceIds?.has(space.id));
 
     return (
       <div
@@ -2022,9 +2019,8 @@ export function OrbitCanvas({
         className={cn(
           "ob-node",
           isFocusedMember && "is-focused",
-          isAmbientHighlighted && "is-ambient-match",
           isDraggingMember && "is-dragging",
-          isDim && !isAmbientHighlighted && "is-dim",
+          isDim && "is-dim",
           effectiveLod === 1 && "is-lod1",
           effectiveLod === 2 && "is-lod2",
         )}

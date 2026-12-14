@@ -3,6 +3,7 @@ import { cn, useGT } from "../t3";
 import { shortAge } from "../components/EchoBrand";
 import type { PreviewProps } from "./cardEditor";
 import type { RowKind } from "./layout";
+import { SpaceOrchestratorStatus } from "./SpaceOrchestratorStatus";
 import {
   ACTION_CARD,
   ACTIVE_ROW,
@@ -24,6 +25,7 @@ const spaces = [
 const samples = [
   {
     kind: "approval",
+    orchestratorStatus: "working",
     status: "active",
     closeMode: "all_checks",
     pending: 2,
@@ -34,6 +36,7 @@ const samples = [
   },
   {
     kind: "input",
+    orchestratorStatus: null,
     status: "paused",
     closeMode: "manual",
     pending: 0,
@@ -44,6 +47,7 @@ const samples = [
   },
   {
     kind: "failed",
+    orchestratorStatus: "input",
     status: "active",
     closeMode: "standing",
     pending: 1,
@@ -54,6 +58,7 @@ const samples = [
   },
   {
     kind: "review",
+    orchestratorStatus: null,
     status: "active",
     closeMode: "manual",
     pending: 0,
@@ -64,6 +69,7 @@ const samples = [
   },
   {
     kind: "input",
+    orchestratorStatus: "done",
     status: "achieved",
     closeMode: "all_checks",
     pending: 0,
@@ -147,6 +153,11 @@ export function SidebarRowPreview({
           {kind === "spaceRow" ? (
             <SpaceFields
               layout={layout}
+              orchestratorStatus={
+                sample.orchestratorStatus && (
+                  <SpaceOrchestratorStatus status={sample.orchestratorStatus} />
+                )
+              }
               previewImage={index === 1 ? "/echo-app-icon.svg" : undefined}
               summary={{
                 ...sample,

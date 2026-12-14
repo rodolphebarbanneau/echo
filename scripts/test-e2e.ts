@@ -348,90 +348,56 @@ async function verifyActionFooter(page: CdpPage, name: string) {
   assert(ready, name + " should scroll behind the aligned Action composer with room for its controls");
 }
 
-async function sampleComposerTransition(page: CdpPage, variant: "board" | "orbit"): Promise<void> {
-  await verifyComposerDock(page, variant + " resting", variant === "board");
-  const frames = await page.eval<Array<{ glass: boolean; height: number; bottom: number; width: number }>>(`(async () => {
-    const host = document.querySelector('[data-echo-floating-composer]');
-    const toggle = host?.querySelector('[aria-label="Orchestrator conversation"]');
-    if (!host || !toggle || toggle.getAttribute('aria-pressed') !== 'false') throw Error('Collapsed toggle absent');
-    const sample = () => {
-      const box = host.getBoundingClientRect();
-      const shell = host.querySelector('[data-slot="composer-shell"]');
-      const panel = host.querySelector('[data-slot="composer-host"]');
-      const editor = host.querySelector('[data-chat-composer-main-surface]');
-      const glass = host.isConnected && getComputedStyle(host).backgroundImage === "none" &&
-        [shell && getComputedStyle(shell, "::before"), panel && getComputedStyle(panel, "::before"),
-          editor && getComputedStyle(editor)].some(style =>
-            style && style.display !== "none" && style.backdropFilter.includes("blur("));
-      return { glass, bottom: box.bottom, height: box.height, width: box.width };
-    };
-    const frames = [sample()];
-    host.querySelector('[data-echo-floating-composer-trigger]').click();
-    const start = performance.now();
-    // On a cold load a single render can take the entire transition duration.
-    // Keep checking every frame until the expanded box has actually settled.
-    let stable = 0;
-    do {
-      await new Promise(requestAnimationFrame);
-      const previous = frames.at(-1);
-      const frame = sample();
-      frames.push(frame);
-      stable = frame.height > frames[0].height && frame.height === previous.height &&
-        frame.width === previous.width ? stable + 1 : 0;
-      if (stable >= 2 && performance.now() - start >= 360) return frames;
-    } while (performance.now() - start < 4000);
-    throw Error('Composer expansion did not settle: ' + JSON.stringify(frames.slice(-4)));
-  })()`);
-  const initial = frames[0];
-  const final = frames.at(-1);
-  assert(initial && final && final.height > initial.height && final.width >= initial.width &&
-    frames.every((frame) => frame.glass && frame.height > 0 && Math.abs(frame.bottom - initial.bottom) < 2),
-    `${variant} composer lost its surface, anchor or dimensions: ${JSON.stringify(frames)}`);
-  await verifyComposerDock(page, variant + " expanded", variant === "board");
-}
-
-async function exerciseConversationToggle(page: CdpPage, variant: "board" | "orbit"): Promise<void> {
-  const selector = variant === "orbit" ? "[data-orbit-conv-toggle]" : "[data-board-orchestrator-open]";
-  const stage = variant === "orbit" ? "[data-orbit-conversation-canvas]" : "[data-echo-orchestrator-view]";
+async function verifyComposerEntry(page: CdpPage, variant: "board" | "orbit"): Promise<void> {
+  const orbit = variant === "orbit";
+  await verifyComposerDock(page, variant, !orbit);
+  const stage = orbit ? "[data-orbit-conversation-canvas]" : "[data-echo-orchestrator-view]";
+  const editor = stage + ' [data-echo-orchestrator-chat] [contenteditable="true"]';
+  const trigger = "[data-echo-floating-composer-trigger]";
   const draft = "Keep this unsent " + variant + " draft";
   const before = await page.eval<string>("location.href");
-  const editable = '[data-echo-floating-composer] [contenteditable="true"]';
-  const checkAction = `(() => {
-    const host = document.querySelector('[data-echo-floating-composer]');
-    const button = host?.querySelector('${selector}[aria-pressed="false"]');
-    const chat = button?.getBoundingClientRect();
-    const send = host?.querySelector('button[type="submit"]')?.getBoundingClientRect();
-    return button?.querySelector("svg.lucide-bot-message-square") && chat && send &&
-      chat.width > 0 && send.width > 0 && chat.right <= send.left + 1 &&
-      send.left - chat.right < 24 && Math.abs(chat.top - send.top) < 8;
-  })()`;
-  assert(await page.waitFor(checkAction), variant + " conversation toggle is not beside the native submit button");
-  await page.eval(`document.querySelector('${editable}').focus()`);
-  await page.insertText(draft);
-  assert(await page.waitFor(`document.querySelector('${editable}')?.innerText.includes('${draft}') && ${checkAction}`), "Draft displaced the conversation toggle");
-  await page.eval(`document.querySelector('[data-echo-floating-composer] ${selector}')?.click()`);
-  assert(await page.waitFor(`document.querySelector('${stage} [contenteditable="true"]')?.innerText.includes('${draft}') &&
-    document.querySelector('${stage} ${selector}[aria-pressed="true"] svg.lucide-bot-message-square')`),
-    variant + " lost draft or pressed conversation toggle");
-  if (variant === "orbit") {
+  const open = async () => {
+    assert(await page.waitFor(`(() => {
+      const button = document.querySelector('${trigger}');
+      const host = button?.closest('[data-echo-floating-composer-state="collapsed"]');
+      const badge = host?.querySelector('[data-echo-composer-status]');
+      return host && !host.querySelector('textarea,[contenteditable="true"]') &&
+        badge?.textContent.trim() && badge.getBoundingClientRect().width > 0;
+    })()`), variant + " should show the compact composer with live status");
+    await page.eval(`document.querySelector('${trigger}').click()`);
+    assert(await page.waitFor(`(() => {
+      const input = document.querySelector('${editor}');
+      return input && input.contains(document.activeElement) &&
+        !document.querySelector('[data-echo-floating-composer-state="expanded"]') &&
+        !document.querySelector('${stage} [data-board-orchestrator-open], ${stage} [data-orbit-conv-toggle]');
+    })()`, 10000), variant + " should open the full conversation and focus its native composer");
+  };
+  const back = async () => {
+    await page.eval(orbit ? "document.querySelector('[data-orbit-chat-back]').click()" : "history.back()");
+    assert(await page.waitFor(`location.href === ${JSON.stringify(before)} && !document.querySelector('${stage}') && document.querySelector('${trigger}')`),
+      "Conversation did not restore " + before);
+  };
+  await open();
+  if (orbit) {
     assert(await page.waitFor(`(() => {
       const current = document.querySelector('[data-orbit-topbar] [aria-current="page"]');
       return current?.textContent.trim() === 'Orchestrator' && Boolean(current.querySelector('[data-echo-orchestrator-switcher] .lucide-chevron-down'));
     })()`), "Orbit should use the shared Orchestrator title switcher");
   }
-  await page.shot("e2e-" + variant + "-toggle-open");
-  await page.eval(`document.querySelector('${stage} ${selector}[aria-pressed="true"]').click()`);
-  assert(await page.waitFor(`location.href === ${JSON.stringify(before)} && !document.querySelector('${stage}') && document.querySelector('[data-echo-floating-composer]')`), "Conversation did not restore " + before);
-  await page.eval(`document.querySelector('[data-echo-floating-composer-trigger]')?.click()`);
-  assert(await page.waitFor(`document.querySelector('${editable}')?.innerText.trim() === '${draft}' && ${checkAction}`),
-    "Return should restore the unsent draft and unpressed toggle");
+  await page.insertText(draft);
+  assert(await page.waitFor(`document.querySelector('${editor}')?.innerText.trim() === '${draft}'`), "Draft did not reach the full composer");
+  await page.shot("e2e-" + variant + "-conversation-open");
+  await back();
+  assert(await page.waitFor(`document.querySelector('${trigger}')?.textContent.includes('Continue draft')`), "The compact composer should acknowledge an unsent draft");
+  await open();
+  assert(await page.waitFor(`document.querySelector('${editor}')?.innerText.trim() === '${draft}'`), "Returning lost the unsent draft");
   await page.eval(`(() => {
-    const editor = document.querySelector('${editable}');
-    editor.focus();
-    getSelection().selectAllChildren(editor);
+    const input = document.querySelector('${editor}');
+    getSelection().selectAllChildren(input);
     document.execCommand('delete');
   })()`);
-  assert(await page.waitFor(`!document.querySelector('${editable}')?.innerText.trim()`), "Could not clear the test draft");
+  assert(await page.waitFor(`!document.querySelector('${editor}')?.innerText.trim()`), "Could not clear the test draft");
+  await back();
 }
 
 async function verifySpacePath(page: CdpPage, kind: "Goal" | "Action", spaceId: string, icon: string) {
@@ -761,12 +727,47 @@ async function setBuildingWidgetAppearance(page: CdpPage): Promise<void> {
 }
 
 async function verifyOrchestratorDetails(page: CdpPage, orbit: boolean) {
-  const toggle = `document.querySelector('[data-orchestrator-details] [aria-label="Toggle thread details panel"]')`;
+  const view = orbit ? "[data-orbit-conversation-canvas]" : "[data-echo-orchestrator-view]";
+  const toggle = `document.querySelector('${view} header [data-orchestrator-details] [aria-label="Toggle thread details panel"]')`;
+  const canvas = `document.querySelector('${view} [data-echo-orchestrator-chat] [data-chat-canvas]')`;
+  const inline = `${canvas}?.querySelector('[data-thread-details-panel="inline"] [data-thread-details-card]')`;
   const popup = `document.querySelector('[data-thread-details-panel="popover"] [data-thread-details-card]')`;
   assert(await page.waitFor(`${toggle}?.getBoundingClientRect().width > 0`), "Missing native Orchestrator details control");
   const shortcut = `window.dispatchEvent(new KeyboardEvent('keydown', {
     key:'B', code:'KeyB', shiftKey:true, ctrlKey:!navigator.platform.startsWith('Mac'), metaKey:navigator.platform.startsWith('Mac'), bubbles:true, cancelable:true
   }))`;
+  const original = await page.eval<{ width: number; height: number }>("({ width: innerWidth, height: innerHeight })");
+  const wide = () => page.resize(orbit ? 1200 : 1500, 900);
+  const narrow = () => page.resize(820, 900);
+  const fitsInline = `(() => {
+    const card = ${inline}?.getBoundingClientRect();
+    const stack = ${canvas}?.querySelector('[data-chat-composer-stack]')?.getBoundingClientRect();
+    const area = ${canvas}?.getBoundingClientRect();
+    return card && stack && !${popup} && ${toggle}?.getAttribute('aria-pressed') === 'true' &&
+      card.width >= 220 && card.height >= 160 && stack.width > 0 &&
+      stack.right <= card.left + 1 && card.right <= area.right && card.top >= area.top;
+  })()`;
+  const folded = `!${inline} && !${popup} && ${toggle}?.getAttribute('aria-pressed') === 'false'`;
+  await wide();
+  assert(await page.waitFor(fitsInline), "Wide Orchestrator details must open inline beside the chat lane");
+  const editor = await page.eval<{ x: number; y: number }>(`(() => {
+    const rect = ${canvas}.querySelector('[data-chat-composer-stack] [contenteditable=true]').getBoundingClientRect();
+    return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+  })()`);
+  await page.mouse("mousePressed", editor.x, editor.y);
+  await page.mouse("mouseReleased", editor.x, editor.y);
+  assert(await page.waitFor(`${fitsInline} && ${canvas}?.querySelector('[data-chat-composer-stack]')?.contains(document.activeElement)`),
+    "Clicking the composer dismissed persistent inline details");
+  await narrow();
+  assert(await page.waitFor(folded), "Shrinking the chat must collapse details without opening a popover");
+  await wide();
+  assert(await page.waitFor(fitsInline), "Returning to a wide chat must restore inline details");
+  await page.eval(orbit ? `${toggle}.click()` : shortcut);
+  assert(await page.waitFor(folded), "Inline details toggle did not close the card");
+  await narrow();
+  await wide();
+  assert(await page.waitFor(folded), "Resizing reopened a manually closed inline details card");
+  await narrow();
   await page.eval(orbit ? shortcut : `${toggle}.click()`);
   const details = await page.waitFor(`(() => {
     const card = ${popup};
@@ -797,8 +798,15 @@ async function verifyOrchestratorDetails(page: CdpPage, orbit: boolean) {
     await page.eval(`${reset}.click()`);
     assert(await page.waitFor(`${workers} && !(${reset})`), "Could not restore Workers");
   }
+  await wide();
+  assert(await page.waitFor(fitsInline), "An open details popover did not transfer to the inline card");
+  await narrow();
+  assert(await page.waitFor(folded), "A stale details popover reopened on shrink");
   await page.eval(orbit ? shortcut : `${toggle}.click()`);
-  assert(await page.waitFor(`!${popup}`), "Orchestrator details did not dismiss");
+  assert(await page.waitFor(popup), "Details popover did not reopen after resizing");
+  await page.eval(orbit ? shortcut : `${toggle}.click()`);
+  assert(await page.waitFor(folded), "Orchestrator details did not dismiss");
+  await page.resize(original.width, original.height);
 }
 
 async function verifyWorkSurfaces(page: CdpPage) {
@@ -898,6 +906,11 @@ async function verifySidebarAppearance(page: CdpPage, baseUrl: string): Promise<
     !document.querySelector('[data-section-handle=spaces], [aria-label="Threads at Root"]')`), "Wrong sections inside a Space");
   await done();
   await open("Space rows");
+  assert(await page.waitFor(`document.querySelector('[data-layout-key=status][data-layout-item-line=top]') &&
+    document.querySelector('[data-preview-kind=spaceRow] [data-orchestrator-status=working] svg') &&
+    document.querySelector('[data-preview-kind=spaceRow] [data-orchestrator-status=input]') &&
+    document.querySelector('[data-preview-kind=spaceRow] [data-orchestrator-status=done]')`),
+    "The default Space row should show native Orchestrator thread status");
   await key("[data-layout-key=projects]", "ArrowUp");
   const counts = `document.querySelector('[data-layout-key=projects][data-layout-item-line=bottom]') &&
     document.querySelector('[data-preview-kind=spaceRow]')?.innerText.includes('2 projects')`;
@@ -1725,53 +1738,7 @@ async function main(): Promise<void> {
     assert(rootPopInfo.twoColPairOk, "Root Board Wide widgets ('In progress' & 'Landed') did not pair side-by-side in 2 columns at 1440px");
     assert(rootPopInfo.composerWidth >= 330, `Floating Board Orchestrator composer was overly squeezed (${rootPopInfo.composerWidth}px < 330px)`);
 
-    // Clicking the resting Board pill expands T3 Code's real ChatView composer; Escape collapses it cleanly back to the resting pill.
-    await sampleComposerTransition(page, "board");
-    const boardExpandedReady = await page.waitFor(
-      `Boolean(document.querySelector('[data-board-orchestrator-composer] [data-echo-floating-composer-chat="true"] [contenteditable="true"]'))`,
-      8_000,
-    );
-    assert(boardExpandedReady, "Clicking Board resting pill did not expand into real T3 ChatView composer");
-    await sleep(300);
-    await page.shot("e2e-03-board-composer-expanded");
-    const boardExpandedCheck = await page.eval<{
-      hasEditable: boolean;
-      timelineHidden: boolean;
-      modeHidden: boolean;
-      hostWidth: number;
-      hostHeight: number;
-    }>(`(() => {
-      const chat = document.querySelector('[data-board-orchestrator-composer] [data-echo-floating-composer-chat="true"]');
-      const editable = chat?.querySelector('[contenteditable="true"]');
-      const conv = chat?.querySelector('[data-workspace-area="conversation"]');
-      const visibleModes = Array.from(chat?.querySelectorAll('[data-resting-block="mode"]') ?? []).filter(
-        (el) => getComputedStyle(el).display !== 'none',
-      );
-      const hostRect = chat?.querySelector('[data-slot="composer-host"]')?.getBoundingClientRect();
-      return {
-        hasEditable: Boolean(editable),
-        timelineHidden: !conv || getComputedStyle(conv).display === 'none',
-        modeHidden: visibleModes.length === 0,
-        hostWidth: hostRect ? Math.round(hostRect.width) : 0,
-        hostHeight: hostRect ? Math.round(hostRect.height) : 0,
-      };
-    })()`);
-    assert(
-      boardExpandedCheck.hasEditable &&
-        boardExpandedCheck.timelineHidden &&
-        boardExpandedCheck.modeHidden &&
-        boardExpandedCheck.hostWidth >= 560 &&
-        boardExpandedCheck.hostHeight >= 72 &&
-        boardExpandedCheck.hostHeight <= 220,
-      `Board expanded T3 composer check failed: ${JSON.stringify(boardExpandedCheck)}`,
-    );
-    await exerciseConversationToggle(page, "board");
-    await page.eval(`document.querySelector('[data-board-orchestrator-composer] [contenteditable="true"]')?.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))`);
-    const boardCollapsedBack = await page.waitFor(
-      `document.querySelector('[data-board-orchestrator-composer] [data-echo-floating-composer]')?.getAttribute('data-echo-floating-composer-state') === 'collapsed'`,
-      4_000,
-    );
-    assert(boardCollapsedBack, "Pressing Escape on empty expanded Board composer did not collapse back to resting pill");
+    await verifyComposerEntry(page, "board");
 
     // Enter Board Edit Mode -> verify Add a widget appears ONLY in edit mode, check prompt-first dialog, then test DnD!
     await page.eval(`document.querySelector('button[aria-label="Edit the board"]')?.click()`);
@@ -2736,7 +2703,9 @@ export default defineWidget({
       const clickVisible = async (target: string) => {
         const center = `(() => {
           const el = ${target};
-          if (!el || el.closest('[inert], [data-ending-style]') || el.getAnimations().some(a => a.playState === 'running')) return null;
+          if (!el || el.closest('[inert], [data-ending-style]')) return null;
+          const popup = el.closest('[data-slot="menu-popup"]');
+          if ((popup ?? el).getAnimations().some(a => a.playState === 'running')) return null;
           const {x, y, width, height} = el.getBoundingClientRect();
           const point = [Math.round(x + width / 2), Math.round(y + height / 2)];
           return width && height && el.contains(document.elementFromPoint(...point)) ? point : null;
@@ -2796,7 +2765,11 @@ export default defineWidget({
     await page.goto(`${baseUrl}/echo/spaces/${seeded.spaceId}/orchestrator`, 0);
     const spaceOrchestrator = `document.querySelector('[data-echo-route-shell] [data-echo-orchestrator-view]')
       ?.getAttribute('data-echo-orch-scope') === ${JSON.stringify(seeded.spaceId)}`;
-    assert(await page.waitFor(spaceOrchestrator), "Space Orchestrator did not load");
+    // The route mounts before the workspace handshake. During that interval the
+    // "Syncing workspace" item offsets Settings by a full menu row.
+    assert(await page.waitFor(`(${spaceOrchestrator}) &&
+      document.querySelector('[data-echo-orchestrator-chat] [contenteditable=true]')`),
+      "Space Orchestrator did not load");
     await openSettingsOverWorkspace(page);
     await page.shot("e2e-08c-settings-over-space");
     assert(await page.eval(spaceOrchestrator), "Settings lost the Space Orchestrator scope");
@@ -3827,53 +3800,7 @@ export default defineWidget({
       await page.removeInitScript(reloadWatcherId);
     }
 
-    // Clicking the resting Orbit pill expands the EXACT same real T3 ChatView composer; Escape collapses back without leaving Orbit Root.
-    await sampleComposerTransition(page, "orbit");
-    const orbitExpandedReady = await page.waitFor(
-      `Boolean(document.querySelector('[data-orbit-composer] [data-echo-floating-composer-chat="true"] [contenteditable="true"]'))`,
-      8_000,
-    );
-    assert(orbitExpandedReady, "Clicking Orbit resting pill did not expand into real T3 ChatView composer");
-    await sleep(300);
-    await page.shot("e2e-15a2-orbit-composer-expanded");
-    const orbitExpandedCheck = await page.eval<{
-      hasEditable: boolean;
-      timelineHidden: boolean;
-      modeHidden: boolean;
-      hostWidth: number;
-      hostHeight: number;
-    }>(`(() => {
-      const chat = document.querySelector('[data-orbit-composer] [data-echo-floating-composer-chat="true"]');
-      const editable = chat?.querySelector('[contenteditable="true"]');
-      const conv = chat?.querySelector('[data-workspace-area="conversation"]');
-      const visibleModes = Array.from(chat?.querySelectorAll('[data-resting-block="mode"]') ?? []).filter(
-        (el) => getComputedStyle(el).display !== 'none',
-      );
-      const hostRect = chat?.querySelector('[data-slot="composer-host"]')?.getBoundingClientRect();
-      return {
-        hasEditable: Boolean(editable),
-        timelineHidden: !conv || getComputedStyle(conv).display === 'none',
-        modeHidden: visibleModes.length === 0,
-        hostWidth: hostRect ? Math.round(hostRect.width) : 0,
-        hostHeight: hostRect ? Math.round(hostRect.height) : 0,
-      };
-    })()`);
-    assert(
-      orbitExpandedCheck.hasEditable &&
-        orbitExpandedCheck.timelineHidden &&
-        orbitExpandedCheck.modeHidden &&
-        orbitExpandedCheck.hostWidth >= 560 &&
-        orbitExpandedCheck.hostHeight >= 72 &&
-        orbitExpandedCheck.hostHeight <= 220,
-      `Orbit expanded T3 composer check failed: ${JSON.stringify(orbitExpandedCheck)}`,
-    );
-    await exerciseConversationToggle(page, "orbit");
-    await page.eval(`document.querySelector('[data-orbit-composer] [contenteditable="true"]')?.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))`);
-    const orbitCollapsedBack = await page.waitFor(
-      `document.querySelector('[data-orbit-composer]')?.getAttribute('data-echo-floating-composer-state') === 'collapsed'`,
-      4_000,
-    );
-    assert(orbitCollapsedBack, "Pressing Escape on empty expanded Orbit composer did not collapse back to resting pill");
+    await verifyComposerEntry(page, "orbit");
 
     const orbitImageSpace = `[data-orbit-space-id="${seeded.spaceId}"]`;
     await verifyOrbitImage(page, orbitImageSpace);
@@ -3993,10 +3920,12 @@ export default defineWidget({
     assert(await page.waitFor("!document.querySelector('.ob-crumb form')"), "Group rename did not close");
     await verifyOrbitUtilities(page);
 
-    // Return to Root via top-left Echo breadcrumb, then test Layout menu modes ("Needs you first", "In order", back to "Free")
-    await page.eval(`document.querySelector('button[aria-label="Echo Overview"]')?.click()`);
-    await page.waitFor(`Boolean(document.querySelector('[data-echo-orbit-view][data-orbit-level="root"]'))`, 5_000);
-    await sleep(300);
+    // The workspace identity opens the default board. Overview remains a separate tab.
+    await page.eval(`document.querySelector('.ob-crumb [data-echo-workspace="root"]').click()`);
+    assert(await page.waitFor(`document.querySelector('[data-echo-orbit-view][data-orbit-level="root"] [data-orbit-board-face]') && !location.search.includes("cluster")`),
+      "The Echo breadcrumb should leave the cluster and open the Root board");
+    await page.eval(`Array.from(document.querySelectorAll('[data-orbit-faces] button')).find(b => b.textContent.trim() === "Overview").click()`);
+    assert(await page.waitFor(`document.querySelector('[data-orbit-canvas]')`), "Overview should restore the map");
     await page.eval(`document.querySelector('[data-orbit-layout-trigger]')?.click()`);
     const layoutMenuOpen = await page.waitFor(
       `['Needs you first', 'Arrange Spaces'].every((title) => document.querySelector('[data-orbit-layout-menu]')?.textContent?.includes(title))`,
@@ -4488,7 +4417,15 @@ export default defineWidget({
       `Uncaught browser console errors/exceptions during Orbit E2E:\n${page.consoleErrors.join("\n")}`,
     );
     console.log("[e2e] PASS 11/11: Complete Orbit / Overview experience verified (Root, Focus, Drag-Cluster, Cluster Zoom, Layouts, Space, Goal, Action Stage, Board Face, Unboxed Open-Canvas Chat, Settings Backdrop, Portrait/Phone/Light, V toggle) with 0 console errors.");
-    await verifyFixtureTurns(fixture, baseUrl, await page.cookies(baseUrl));
+    const verifiedSpace = await verifyFixtureTurns(fixture, baseUrl, await page.cookies(baseUrl));
+    // Internal Orchestrators are intentionally absent from the public thread list.
+    // Check an unread completion on the actual Space row, independent of the preview.
+    const verifiedRow = JSON.stringify(`[data-app-sidebar] [data-sidebar-row="space:${verifiedSpace}"]`);
+    assert(
+      await page.waitFor(`document.querySelector(${verifiedRow})?.querySelector('[data-orchestrator-status="done"] svg')`, 15_000),
+      "The Space row did not show the completed Orchestrator turn",
+    );
+    assert(page.consoleErrors.length === 0, page.consoleErrors.join("\n"));
     console.log("\n[e2e] ALL 11 END-TO-END CHECKS PASSED!");
   } catch (error) {
     if (page) {

@@ -321,20 +321,31 @@ async function verifyComposerGlass(content: Locator) {
   }), "The composer should paint T3's glass surface over the content");
 }
 
-async function verifyMinimizedComposer(page: Page) {
+async function verifyMinimizedComposer(page: Page, variant: "board" | "orbit") {
   const pill = page.locator("[data-echo-floating-composer-pill]:visible");
   await verifyComposerGlass(pill);
+  const attributes = variant === "orbit"
+    ? "[data-orbit-conv-toggle]"
+    : "[data-board-orchestrator-open][data-board-orchestrator-input]";
+  const trigger = pill.locator("button[data-echo-floating-composer-trigger]" + attributes);
+  await trigger.waitFor();
+  assert(await trigger.isEnabled(), "The compact composer must open the conversation");
+  assert.equal(await pill.locator("[data-echo-floating-composer-trigger]").count(), 1);
+  assert.equal(await pill.locator('[contenteditable="true"], textarea, [aria-label="Send message"]').count(), 0);
+  await trigger.locator("[data-echo-composer-status]").filter({ hasText: /\S/ }).waitFor();
   assert(await pill.evaluate((element) => {
     const mic = element.querySelector("[data-echo-floating-composer-mic]");
-    const send = element.querySelector('[aria-label="Send message"]');
-    if (!mic || !send) return false;
+    const arrow = element.querySelector("[data-echo-composer-arrow]");
+    if (!mic || !arrow) return false;
     const bounds = mic.getBoundingClientRect();
+    const target = arrow.getBoundingClientRect();
     const rem = parseFloat(getComputedStyle(document.documentElement).fontSize);
-    return element.getBoundingClientRect().width <= 32 * rem &&
+    return element.getBoundingClientRect().width <= 30 * rem &&
       bounds.width > 0 && bounds.width === bounds.height &&
-      bounds.width === send.getBoundingClientRect().width &&
+      bounds.width === target.width && bounds.height === target.height &&
       parseFloat(getComputedStyle(mic).borderTopLeftRadius) >= bounds.width / 2;
-  }), "The compact pill should have a round microphone matching the send button");
+  }), "The compact pill should have a round microphone matching the conversation arrow");
+  return trigger;
 }
 
 // The evidence border must fade out before the rounded reply meets the
@@ -702,26 +713,45 @@ async function verifyOrchestratorHeader(header: Locator) {
   }), "Status should sit at the trailing edge of the conversation, beside the controls");
 }
 
-async function verifyOrchestratorDetails(page: Page, header: Locator, screenshot?: string) {
-  const toggle = header.getByRole("button", { name: "Toggle thread details panel" });
-  await toggle.click();
-  const card = page.locator('[data-thread-details-panel="popover"] [data-thread-details-card]');
+async function verifyOrchestratorDetails(
+  page: Page,
+  header: Locator,
+  screenshot: string,
+  expected?: "inline" | "popover",
+) {
+  const toggle = header.locator("[data-orchestrator-details]")
+    .getByRole("button", { name: "Toggle thread details panel", exact: true });
+  await toggle.waitFor();
+  const card = page.locator('[data-thread-details-panel] [data-thread-details-card]:visible');
+  // T3 defaults to an open inline card on a wide canvas. The popover starts closed.
+  if (expected === "inline") await page.locator('[data-thread-details-panel="inline"]').waitFor();
+  const initiallyOpen = await toggle.getAttribute("aria-pressed") === "true";
+  if (!initiallyOpen) await toggle.click();
   await card.getByText("Choose what to show", { exact: true }).waitFor();
+  const mode = await card.evaluate((element) =>
+    element.closest("[data-thread-details-panel]")?.getAttribute("data-thread-details-panel"));
+  assert(mode === "inline" || mode === "popover");
+  if (expected) assert.equal(mode, expected);
   const bounds = await header.boundingBox();
   assert(bounds);
-  assert(await card.evaluate((element, header) => {
+  await page.waitForFunction(({ header, mode }) => {
+    const element = document.querySelector(`[data-thread-details-panel="${mode}"] [data-thread-details-card]`);
+    if (!element) return false;
     const box = element.getBoundingClientRect();
     const inset = header.x + header.width - box.right;
     return box.width > 220 && box.left >= header.x && inset >= 0 && inset < 32 &&
       box.height > 100 && box.top >= header.y + header.height - 1 && box.bottom <= innerHeight + 1;
-  }, bounds), "Details must align inside the conversation and leave docked surfaces uncovered");
-  if (screenshot) await shot(screenshot);
-  await page.keyboard.press("Escape");
+  }, { header: bounds, mode });
+  await shot(screenshot);
+  if (mode === "popover") await page.keyboard.press("Escape");
+  else await toggle.click();
   await card.waitFor({ state: "hidden" });
   await page.keyboard.press("ControlOrMeta+Shift+b");
   await card.waitFor();
-  await toggle.click();
-  await card.waitFor({ state: "hidden" });
+  if (!initiallyOpen) {
+    await toggle.click();
+    await card.waitFor({ state: "hidden" });
+  }
 }
 
 /** Orbit should dock surfaces beside the live conversation and retain a sheet on phones. */
@@ -742,7 +772,7 @@ async function verifyOrbitOrchestratorPanel(page: Page) {
   };
   await verifyTools(header);
   await verifyOrchestratorHeader(header);
-  await verifyOrchestratorDetails(page, header, "02-orbit-details");
+  await verifyOrchestratorDetails(page, header, "02-orbit-details", "inline");
   const corner = "[data-echo-corner-menu]";
   const closedCorner = await header.locator(corner).boundingBox();
   await header.locator(toggle).click();
@@ -805,6 +835,8 @@ async function verifyOrbitOrchestratorPanel(page: Page) {
   await verifyTools(header);
 
   await page.setViewportSize({ width: 390, height: 844 });
+  await page.locator('[data-thread-details-panel="inline"]').waitFor({ state: "hidden" });
+  await verifyOrchestratorDetails(page, header, "02-orbit-details-phone", "popover");
   await header.locator(toggle).click();
   await page.getByRole("dialog", { name: "Orchestrator surfaces" }).waitFor();
   await history.waitFor();
@@ -863,7 +895,8 @@ async function verifyTitleMenus(page: Page, base: string) {
 
   await page.goto(base + "/echo/orbit");
   await page.locator(".ob-root").waitFor();
-  await page.keyboard.press("c");
+  const launcher = await verifyMinimizedComposer(page, "orbit");
+  await launcher.press("Enter");
   const conversation = page.locator("[data-orbit-conversation-canvas]");
   const chat = conversation.locator("[data-echo-orchestrator-chat]");
   const editor = chat.locator('[contenteditable="true"]');
@@ -911,6 +944,33 @@ async function verifyTitleMenus(page: Page, base: string) {
   await bar.locator("[data-right-panel-toggle]").click();
   await editor.press("ControlOrMeta+a");
   await editor.press("Backspace");
+  const orbitPath = page.getByRole("navigation", { name: "Orbit path" });
+  const openDefaultBoard = async (id: string | null) => {
+    await orbitPath.locator(`[data-echo-workspace="${id ?? "root"}"]`).click();
+    const path = id ? "/echo/orbit/spaces/" + id : "/echo/orbit";
+    await page.waitForURL((url) => url.pathname === path && url.search === "?face=board");
+    await conversation.waitFor({ state: "hidden" });
+    await page.locator("[data-orbit-board-face]").waitFor();
+    await page.locator("[data-orbit-faces]").getByRole("button", {
+      name: "Board", pressed: true, exact: true,
+    }).waitFor();
+  };
+  await openDefaultBoard(spaceId);
+  // Opening the conversation over this same board must still let the scope dismiss it.
+  const viewport = page.viewportSize()!;
+  await page.setViewportSize({ width: 390, height: 844 });
+  await launcher.click();
+  await chat.locator('[contenteditable="true"]:focus').waitFor();
+  await orbitPath.locator(`[data-echo-workspace="${spaceId}"] [data-space-icon]`).waitFor();
+  await shot("02-orbit-space-return-phone");
+  await orbitPath.locator(`[data-echo-workspace="${spaceId}"]`).click();
+  await conversation.waitFor({ state: "hidden" });
+  await page.locator("[data-orbit-board-face]").waitFor();
+  await page.setViewportSize(viewport);
+  await launcher.click();
+  await chat.locator('[contenteditable="true"]:focus').waitFor();
+  await openDefaultBoard(spaceId);
+  await openDefaultBoard(null);
   await page.goto(base + "/echo");
   await sidebar.locator('[data-sidebar-section="spaces"]').waitFor();
   console.log(
@@ -983,7 +1043,9 @@ async function verifyOrchestratorSwitcher(page: Page) {
     await editor.press("Backspace");
   };
 
-  await board.getByRole("button", { name: "Root", exact: true }).click();
+  await board.getByRole("button", { name: "Root", exact: true }).waitFor();
+  const launcher = await verifyMinimizedComposer(page, "board");
+  await launcher.click();
   const rootThread = await verifyScope(root);
   const rootDraft = "Unsent Root question";
   await editor.focus();
@@ -1056,7 +1118,8 @@ async function verifyOrchestratorSwitcher(page: Page) {
   await option("Root").click();
   assert.equal(await verifyScope(root, rootDraft), rootThread);
   await clearDraftAndPanel();
-  await view.locator('[data-board-orchestrator-open][aria-pressed="true"]').click();
+  await view.locator('[data-echo-workspace="root"]').click();
+  await page.waitForURL((url) => url.pathname === "/echo");
   await board.waitFor();
   console.log("Verified Orchestrator picker order, counts, keyboard search, scoped drafts, panels and history.");
 }
@@ -1297,6 +1360,9 @@ async function verifySpaceSwitcher(page: Page, spaces: Locator, projects: Locato
   await loftline.click();
   await visitOrchestrator("search");
   await tabs.getByRole("button", { name: "Releases", exact: true, pressed: true }).waitFor();
+  await page.getByRole("navigation", { name: "Board path" })
+    .getByRole("button", { name: "Loftline", exact: true }).click();
+  await tabs.getByRole("button", { name: "Board", exact: true, pressed: true }).waitFor();
   await loftline.click();
   await option("New goal").click();
   const goal = page.getByRole("dialog", { name: "New goal", exact: true });
@@ -1827,7 +1893,7 @@ async function verifyBoardLayout(page: Page, base: string) {
   await page.keyboard.press("w");
   await page.locator("[data-orbit-board-face] " + selector).waitFor();
   await at(0, 9);
-  await verifyMinimizedComposer(page);
+  await verifyMinimizedComposer(page, "orbit");
   await button("Edit the board").click();
   await button("Add a widget").click();
   const gallery = page.getByRole("dialog", { name: "Add a widget" });
@@ -2246,11 +2312,21 @@ async function verifyBoardHeader(page: Page, name: string, spaceId: string | nul
     );
     const settings = page.getByRole("button", { name: /^Space settings for / });
     assert.equal(await settings.count(), 0, "Root has no Space settings");
+    await operations.click();
+    await tabs.getByRole("button", { name: "Operations", exact: true, pressed: true }).waitFor();
   }
   await scope.click();
+  const boardPath = spaceId ? "/echo/spaces/" + spaceId : "/echo";
+  await page.waitForURL((url) => url.pathname === boardPath);
+  await tabs.getByRole("button", { name: "Board", exact: true, pressed: true }).waitFor();
+  const launcher = await verifyMinimizedComposer(page, "board");
+  await launcher.click();
   const orchestrator = page.locator(
     `[data-echo-orchestrator-view][data-echo-orch-scope="${spaceId ?? "all"}"]`,
   );
+  await orchestrator.locator("[data-echo-orchestrator-chat]").waitFor();
+  assert.equal(await orchestrator.locator("[data-board-orchestrator-open]").count(), 0,
+    "The full conversation should not repeat the compact launcher");
   const conversation = orchestrator.getByRole("navigation", { name: "Orchestrator path" });
   const workspace = conversation.locator("[data-echo-workspace]");
   const switcher = conversation.locator('[aria-current="page"] [data-echo-orchestrator-switcher]');
@@ -2329,13 +2405,35 @@ async function verifyBoardHeader(page: Page, name: string, spaceId: string | nul
   await forward.click();
   await workspace.waitFor();
   assert(await forward.isDisabled(), "Forward stayed enabled at the end of history");
-  await back.click();
+  await workspace.click();
+  await page.waitForURL((url) => url.pathname === boardPath);
   await scope.waitFor();
   if (!spaceId) {
     await page.setViewportSize({ width: 1440, height: 900 });
     return;
   }
   console.log("Verified sidebar Back and Forward on Root and Space Boards at normal and minimum widths.");
+
+  // The startup route restores the last Space. Clicking Echo must bypass it.
+  const rootBoard = async () => {
+    await page.waitForURL((url) => url.pathname === "/echo" && !url.search);
+    await path.locator('[data-echo-workspace="root"]').waitFor();
+    await tabs.getByRole("button", { name: "Board", exact: true, pressed: true }).waitFor();
+  };
+  const spaceSwitcher = sidebar.locator(`[data-space-switcher][aria-label*="${name}"]`);
+  await spaceSwitcher.waitFor();
+  assert.equal(await brand.getAttribute("href"), "/echo");
+  await brand.click();
+  await rootBoard();
+  await sidebar.locator('[data-sidebar-section="spaces"]').waitFor();
+  await page.goBack();
+  await scope.waitFor();
+  await spaceSwitcher.waitFor();
+  await page.goForward();
+  await rootBoard();
+  await back.click();
+  await scope.waitFor();
+  await spaceSwitcher.waitFor();
 
   const toggle = page.getByRole("button", { name: "Toggle main sidebar", exact: true });
   await toggle.click();
@@ -2367,6 +2465,14 @@ async function verifyBoardHeader(page: Page, name: string, spaceId: string | nul
     }),
     "Compact Board path overlaps the tabs or header controls",
   );
+  await toggle.click();
+  await spaceSwitcher.waitFor();
+  await brand.click();
+  await sidebar.waitFor({ state: "hidden" });
+  await rootBoard();
+  await page.goBack();
+  await scope.waitFor();
+  console.log("Verified Echo opens the Root board from a Space, closes the mobile sidebar and preserves history.");
   await page.setViewportSize({ width: 1440, height: 900 });
   await page.getByRole("button", { name: "Space settings for " + name, exact: true }).click();
   await page.locator(`[data-space-settings-id="${spaceId}"]`).waitFor();
@@ -2804,7 +2910,7 @@ try {
   await page.getByText("Kestrel", { exact: true }).first().waitFor();
   await page.evaluate(() => document.fonts.ready);
   await shot("01-root");
-  await verifyMinimizedComposer(page);
+  await verifyMinimizedComposer(page, "board");
   await verifyUsageWidget(page);
   await verifySidebarControls(page, "spaces");
   await verifySidebarGrouping(page, base);
@@ -2834,17 +2940,6 @@ try {
     .first();
   const queuedId = (await queuedAction.getAttribute("data-sidebar-row"))!.slice("action:".length);
   await verifyHoverControl(firstAction, "Snooze action");
-  const conversation = page.locator(
-    "button[data-board-orchestrator-open]:not([data-echo-conversation-request])",
-  );
-  assert(
-    await conversation.evaluate((button) => {
-      const rect = button.getBoundingClientRect();
-      const radius = parseFloat(getComputedStyle(button).borderTopLeftRadius);
-      return rect.width > 0 && rect.width === rect.height && radius < rect.width / 2;
-    }),
-    "The conversation button should match the other square controls",
-  );
   await shot("02-hover");
   await sidebar.locator('button[data-space-id][title="Loftline"]').hover();
   await shot("02-space-hover");

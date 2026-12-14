@@ -25,6 +25,8 @@ import {
   cn,
   contextMenuSourceOf,
   ensureLocalApi,
+  scopeThreadRef,
+  useQuietThreadShell,
   toastManager,
   useGT,
   useSidebarMobile,
@@ -42,6 +44,7 @@ import {
 import type { SidebarRowLayout } from "@t3tools/client-runtime/thread-row-layout";
 import type { SidebarLayout } from "./layout";
 import { findGoalForAction, extractActionIdFromPath, type SidebarThreadShell } from "./scope";
+import { SpaceFieldsWithOrchestrator } from "./SpaceOrchestratorStatus";
 import { summarizeSidebar, type Progress, type SpaceSummary } from "./summary";
 
 const DRAG_SURFACE =
@@ -133,10 +136,17 @@ function SpaceRow({
   readonly parent: string | null;
 }) {
   const gt = useGT();
-  const { mutate } = useEcho();
+  const { mutate, activeMasterEnvironmentId } = useEcho();
   const { navigate, close } = useSidebarNavigation();
   const { space } = summary;
-  const { id, pinned } = space;
+  const { id, pinned, orchestratorThreadId } = space;
+  // The discovery list deliberately excludes internal projects. Read just this
+  // Space's shell from the native store, without opening a detail subscription.
+  const thread = useQuietThreadShell(
+    activeMasterEnvironmentId && orchestratorThreadId && !layout.hidden.some(({ id }) => id === "status")
+      ? scopeThreadRef(activeMasterEnvironmentId, orchestratorThreadId)
+      : null,
+  );
   const busy = useRef(false);
   const open = () => {
     close();
@@ -201,7 +211,11 @@ function SpaceRow({
       onClick={open}
       title={space.name}
     >
-      <SpaceFields summary={summary} layout={layout} />
+      {thread && !thread.archivedAt && !thread.deletedAt ? (
+        <SpaceFieldsWithOrchestrator thread={thread} summary={summary} layout={layout} />
+      ) : (
+        <SpaceFields summary={summary} layout={layout} />
+      )}
     </button>
   );
 }

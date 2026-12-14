@@ -1,6 +1,7 @@
-import { ComposerHost, coordinatorProfile } from "./composerHost";
-import { ConversationToggle } from "./ConversationToggle";
-import { appendDraft, pendingConversationRequest } from "./threadSession";
+import { ComposerHost, coordinatorProfile, type ComposerControls } from "./composerHost";
+import type { OrchestratorDetailsSlot } from "./OrchestratorDetails";
+import { takeComposerEntry } from "./composerEntry";
+import { appendDraft, pendingConversationRequest, useConnectingDrafts } from "./threadSession";
 import { useOrchestratorSession } from "./useOrchestratorSession";
 import { selectActionsForThread } from "@echo/client-runtime/state/actions";
 import {
@@ -34,6 +35,7 @@ import {
   Button,
   ChatView,
   ComposerHandleContext,
+  ComposerSurface,
   HiddenThreadContext,
   Spinner,
   cn,
@@ -150,15 +152,15 @@ export function EchoOrchestratorBody({
   background = false,
   overrideSpaceId,
   wideLayout = false,
+  details,
   borderlessOrbit = false,
-  onCloseConversation,
 }: {
   readonly hostRef?: ScopedThreadRef | null;
   readonly background?: boolean;
   readonly overrideSpaceId?: SpaceId | null | undefined;
   readonly wideLayout?: boolean | undefined;
+  readonly details?: OrchestratorDetailsSlot | undefined;
   readonly borderlessOrbit?: boolean | undefined;
-  readonly onCloseConversation?: (() => void) | undefined;
 }) {
   const { state, status, error, mutate, retryConnection, activeMasterEnvironmentId } = useEcho();
 
@@ -204,7 +206,12 @@ export function EchoOrchestratorBody({
   }, []);
 
   const activeSpaceId = overrideSpaceId !== undefined ? overrideSpaceId : effective;
+  const [composing, setComposing] = useState(false);
+  const draftInput = useRef<HTMLTextAreaElement>(null);
+  const draftFocused = useRef(false);
   const {
+    key,
+    pending,
     space,
     spaceReady,
     effectiveEnvironmentId,
@@ -213,7 +220,36 @@ export function EchoOrchestratorBody({
     threadShell,
     ensureError,
     retry,
-  } = useOrchestratorSession(activeSpaceId, { background });
+  } = useOrchestratorSession(activeSpaceId, { background, composing });
+
+  const foreground = (wideLayout || borderlessOrbit) && !background;
+  const needsDraft = spaceReady && (!threadShell || !liveThreadRef || composing);
+  const register = (controls: ComposerControls) => {
+    if (!foreground) return;
+    const request = pendingConversationRequest(threadShell);
+    const entry = takeComposerEntry(key, !request && controls.voice === "checking");
+    const restoreFocus = draftFocused.current;
+    draftFocused.current = false;
+    if ((!entry && !restoreFocus) || request) return;
+    controls.focus();
+    if (!entry?.voice || controls.voice === "checking") return;
+    if (!controls.voice) {
+      toastManager.add({ title: "Voice input is unavailable", type: "info" });
+    } else if (entry.voice === true) {
+      void controls.voice.start();
+    } else {
+      entry.voice.start(controls.voice);
+    }
+  };
+
+  useLayoutEffect(() => {
+    if (!foreground || !needsDraft || !draftInput.current) return;
+    const entry = takeComposerEntry(key);
+    if (!entry) return;
+    draftInput.current.focus();
+    if (entry.voice) toastManager.add({ title: "Voice input is unavailable", type: "info" });
+  }, [foreground, needsDraft, key]);
+
   const draftPrompt = useOrchestratorPanelStore((s) =>
     s.masterEnvironmentId === activeMasterEnvironmentId && s.draftSpaceId === activeSpaceId
       ? s.draftPrompt
@@ -234,17 +270,16 @@ export function EchoOrchestratorBody({
     return () => window.cancelAnimationFrame(raf);
   }, [background, spaceReady, draftPrompt, liveThreadRef, threadShell, clearDraftPrompt]);
 
-  // Focus the live T3 composer when `/` triggers `requestFocusComposer`.
+  // Slash targets the visible thread, including a draft written while connecting.
   useEffect(() => {
-    if (!liveThreadRef || !threadShell) return;
-    if (focusComposerNonce === lastHandledFocusNonceRef.current) return;
+    if (background || focusComposerNonce === lastHandledFocusNonceRef.current) return;
+    const input =
+      draftInput.current ??
+      containerRef.current?.querySelector<HTMLElement>('[contenteditable="true"]');
+    if (!input) return;
     lastHandledFocusNonceRef.current = focusComposerNonce;
-    const raf = window.requestAnimationFrame(() => {
-      const editable = containerRef.current?.querySelector<HTMLElement>('[contenteditable="true"]');
-      editable?.focus();
-    });
-    return () => window.cancelAnimationFrame(raf);
-  }, [focusComposerNonce, liveThreadRef, threadShell]);
+    input.focus();
+  }, [background, focusComposerNonce]);
 
   const scopeWakeRunning = hasRunningWake(state, activeSpaceId);
 
@@ -293,6 +328,76 @@ export function EchoOrchestratorBody({
   const starterPrompts = space ? SPACE_STARTER_PROMPTS : ROOT_STARTER_PROMPTS;
   const sideChatPaneAttr = effectiveThreadId ?? "echo-orchestrator";
   const embeddedHostRef = hostRef ?? liveThreadRef;
+  // T3's canvas sets the lane insets for inline details on both the timeline and composer.
+  const emptyState = isThreadEmpty ? (
+    <div
+      data-echo-orchestrator-empty-hero=""
+      className={cn(
+        "chat-banner-lane scrollbar-gutter-both pointer-events-none absolute top-0 z-10 flex flex-col items-center overflow-y-auto px-6 py-8 text-center",
+        wideLayout || borderlessOrbit ? "bottom-40" : "bottom-36",
+      )}
+    >
+      <div className="pointer-events-auto my-auto flex w-full max-w-[620px] flex-col items-center">
+        <div
+          className={cn(
+            "inline-flex items-center justify-center rounded-full bg-foreground/[0.04] ring-1 ring-border/50",
+            wideLayout || borderlessOrbit ? "size-12" : "size-10",
+          )}
+        >
+          <BrainIcon aria-hidden="true" size={wideLayout || borderlessOrbit ? 26 : 20} />
+        </div>
+        <h2
+          className={cn(
+            "font-semibold text-foreground",
+            wideLayout || borderlessOrbit
+              ? "mt-4 text-lg tracking-[-0.02em]"
+              : "mt-3.5 text-sm tracking-[-0.01em]",
+          )}
+        >
+          {space ? `${space.name} orchestrator` : "Orchestrator"}
+        </h2>
+        <p
+          className={cn(
+            "leading-relaxed text-pretty text-muted-foreground",
+            wideLayout || borderlessOrbit
+              ? "mt-1.5 max-w-[40ch] text-sm"
+              : "mt-1.5 max-w-[30ch] text-xs",
+          )}
+        >
+          {space
+            ? `Monitors ${space.name}'s goals, threads, and Actions, or tell it what to work on next.`
+            : "Monitors your spaces, tracks goals, and brings you only the Actions that need your call."}
+        </p>
+
+        <div
+          className={cn(
+            "flex flex-wrap justify-center",
+            wideLayout || borderlessOrbit ? "mt-6 gap-2" : "mt-4 gap-1.5",
+          )}
+        >
+          {starterPrompts.map((prompt) => {
+            const isSendingThis = sendingStarter === prompt;
+            return (
+              <button
+                key={prompt}
+                type="button"
+                data-echo-starter-prompt=""
+                disabled={sendingStarter !== null}
+                onClick={() => void handlePickStarter(prompt)}
+                className={cn(
+                  "inline-flex cursor-pointer items-center gap-1.5 rounded-full border border-border/75 bg-card/55 text-center text-muted-foreground transition-colors hover:border-border hover:bg-accent/70 hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none disabled:pointer-events-none disabled:opacity-60",
+                  wideLayout || borderlessOrbit ? "px-3.5 py-1.5 text-xs" : "px-2.5 py-1 text-2xs",
+                )}
+              >
+                {isSendingThis ? <Spinner size="xs" /> : null}
+                <span>{prompt}</span>
+              </button>
+            );
+          })}
+        </div>
+      </div>
+    </div>
+  ) : null;
 
   return (
     <div
@@ -324,6 +429,7 @@ export function EchoOrchestratorBody({
       {/* Conversation Body — ALWAYS mounts the real embedded T3 Code ChatView */}
       <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
         {spaceReady &&
+        !composing &&
         liveThreadRef !== null &&
         embeddedHostRef !== null &&
         threadShell !== null &&
@@ -349,19 +455,14 @@ export function EchoOrchestratorBody({
                   <ComposerHandleContext value={null}>
                     <ComposerHost
                       value={{
-                        floating: false,
+                        register,
+                        details,
+                        emptyState,
                         setModel: (selection) =>
                           mutate(ECHO_RPC_METHODS.orchestratorSetProfile, {
                             spaceId: activeSpaceId,
                             profile: coordinatorProfile(selection),
                           }),
-                        action: onCloseConversation ? (
-                          <ConversationToggle
-                            variant={borderlessOrbit ? "orbit" : "board"}
-                            expanded
-                            onToggle={onCloseConversation}
-                          />
-                        ) : null,
                       }}
                     >
                       <ChatView
@@ -380,78 +481,6 @@ export function EchoOrchestratorBody({
                 </HiddenThreadContext>
               </BackgroundThreadContext>
             </div>
-
-            {isThreadEmpty ? (
-              <div
-                data-echo-orchestrator-empty-hero=""
-                className={cn(
-                  "scrollbar-gutter-both pointer-events-none absolute inset-x-0 top-0 z-10 flex flex-col items-center overflow-y-auto px-6 py-8 text-center",
-                  wideLayout || borderlessOrbit ? "bottom-40" : "bottom-36",
-                )}
-              >
-                <div className="pointer-events-auto my-auto flex w-full max-w-[620px] flex-col items-center">
-                  <div
-                    className={cn(
-                      "inline-flex items-center justify-center rounded-full bg-foreground/[0.04] ring-1 ring-border/50",
-                      wideLayout || borderlessOrbit ? "size-12" : "size-10",
-                    )}
-                  >
-                    <BrainIcon aria-hidden="true" size={wideLayout || borderlessOrbit ? 26 : 20} />
-                  </div>
-                  <h2
-                    className={cn(
-                      "font-semibold text-foreground",
-                      wideLayout || borderlessOrbit
-                        ? "mt-4 text-lg tracking-[-0.02em]"
-                        : "mt-3.5 text-sm tracking-[-0.01em]",
-                    )}
-                  >
-                    {space ? `${space.name} orchestrator` : "Orchestrator"}
-                  </h2>
-                  <p
-                    className={cn(
-                      "leading-relaxed text-pretty text-muted-foreground",
-                      wideLayout || borderlessOrbit
-                        ? "mt-1.5 max-w-[40ch] text-sm"
-                        : "mt-1.5 max-w-[30ch] text-xs",
-                    )}
-                  >
-                    {space
-                      ? `Monitors ${space.name}'s goals, threads, and Actions, or tell it what to work on next.`
-                      : "Monitors your spaces, tracks goals, and brings you only the Actions that need your call."}
-                  </p>
-
-                  <div
-                    className={cn(
-                      "flex flex-wrap justify-center",
-                      wideLayout || borderlessOrbit ? "mt-6 gap-2" : "mt-4 gap-1.5",
-                    )}
-                  >
-                    {starterPrompts.map((prompt) => {
-                      const isSendingThis = sendingStarter === prompt;
-                      return (
-                        <button
-                          key={prompt}
-                          type="button"
-                          data-echo-starter-prompt=""
-                          disabled={sendingStarter !== null}
-                          onClick={() => void handlePickStarter(prompt)}
-                          className={cn(
-                            "inline-flex cursor-pointer items-center gap-1.5 rounded-full border border-border/75 bg-card/55 text-center text-muted-foreground transition-colors hover:border-border hover:bg-accent/70 hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none disabled:pointer-events-none disabled:opacity-60",
-                            wideLayout || borderlessOrbit
-                              ? "px-3.5 py-1.5 text-xs"
-                              : "px-2.5 py-1 text-2xs",
-                          )}
-                        >
-                          {isSendingThis ? <Spinner size="xs" /> : null}
-                          <span>{prompt}</span>
-                        </button>
-                      );
-                    })}
-                  </div>
-                </div>
-              </div>
-            ) : null}
           </>
         ) : status === "unavailable" || ensureError !== null ? (
           <div className="flex flex-1 flex-col items-center justify-center px-5 py-6 text-center">
@@ -487,6 +516,35 @@ export function EchoOrchestratorBody({
           </div>
         )}
       </div>
+      {(wideLayout || borderlessOrbit) && needsDraft && (
+        <div className="chat-composer-lane shrink-0" data-echo-orchestrator-draft="">
+          <ComposerSurface.Shell>
+            <ComposerSurface.Host>
+              <textarea
+                ref={draftInput}
+                aria-label="Orchestrator draft"
+                placeholder="Draft a message…"
+                className="block min-h-16 w-full resize-none bg-transparent px-4 pt-3 text-sm outline-none"
+                value={pending?.draft ?? ""}
+                onChange={(event) =>
+                  useConnectingDrafts.getState().edit(key, event.currentTarget.value)
+                }
+                onFocus={() => {
+                  draftFocused.current = true;
+                }}
+                onBlur={() => {
+                  draftFocused.current = false;
+                }}
+                onCompositionStart={() => setComposing(true)}
+                onCompositionEnd={() => setComposing(false)}
+              />
+              <p className="px-4 pb-3 text-xs text-muted-foreground">
+                You can send this draft when Orchestrator connects.
+              </p>
+            </ComposerSurface.Host>
+          </ComposerSurface.Shell>
+        </div>
+      )}
     </div>
   );
 }

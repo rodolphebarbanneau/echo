@@ -1,6 +1,14 @@
 import type { EnvironmentId, SpaceId, ThreadId } from "@echo/contracts";
+import { ProviderInstanceId, RunId } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
-import { appendDraft, ensureSession, pendingConversationRequest, sessionKey, useConnectingDrafts } from "./threadSession";
+import {
+  appendDraft,
+  conversationStatus,
+  ensureSession,
+  pendingConversationRequest,
+  sessionKey,
+  useConnectingDrafts,
+} from "./threadSession";
 
 const environment = "master" as EnvironmentId;
 const space = "space" as SpaceId;
@@ -63,12 +71,64 @@ describe("Floating conversation entry", () => {
     expect(pendingConversationRequest(null)).toBeNull();
     expect(pendingConversationRequest(idle)).toBeNull();
     expect(pendingConversationRequest({ ...idle, hasPendingUserInput: true })).toBe("input");
-    expect(pendingConversationRequest({ ...idle, pendingSubagentRequest: "user_input" })).toBe("input");
+    expect(pendingConversationRequest({ ...idle, pendingSubagentRequest: "user_input" })).toBe(
+      "input",
+    );
   });
 
   it("gives approvals precedence over questions, including child requests", () => {
     expect(pendingConversationRequest({ ...idle, hasPendingApprovals: true })).toBe("approval");
-    expect(pendingConversationRequest({ hasPendingApprovals: true, hasPendingUserInput: true })).toBe("approval");
-    expect(pendingConversationRequest({ ...idle, pendingSubagentRequest: "approval" })).toBe("approval");
+    expect(
+      pendingConversationRequest({ hasPendingApprovals: true, hasPendingUserInput: true }),
+    ).toBe("approval");
+    expect(pendingConversationRequest({ ...idle, pendingSubagentRequest: "approval" })).toBe(
+      "approval",
+    );
+  });
+});
+
+describe("Orchestrator conversation status", () => {
+  const idle = {
+    hasPendingApprovals: false,
+    hasPendingUserInput: false,
+    runtime: null,
+    latestRun: null,
+  };
+  it("only bridges the gap between a delivered wake and native status", () => {
+    expect(conversationStatus(null, false)).toBe("connecting");
+    expect(conversationStatus(null, true)).toBe("working");
+    expect(conversationStatus(idle, false)).toBe("ready");
+    expect(conversationStatus(idle, true)).toBe("working");
+    expect(conversationStatus({ ...idle, remoteWorking: true }, false)).toBe("working");
+    expect(conversationStatus({ ...idle, pendingSubagentRequest: "approval" }, true)).toBe(
+      "approval",
+    );
+    expect(conversationStatus({ ...idle, hasPendingUserInput: true }, true)).toBe("input");
+  });
+
+  it("does not claim the Orchestrator is working or idle while the master is unreachable", () => {
+    expect(conversationStatus(idle, true, "disconnected")).toBe("offline");
+    expect(conversationStatus(idle, false, "unavailable")).toBe("offline");
+    expect(conversationStatus(null, false, "connected", true)).toBe("unavailable");
+  });
+
+  it("preserves native connection and blocked states during a delivered wake", () => {
+    // T3 only tracks the connection phase on threads with an active runtime or background work.
+    const running = {
+      ...idle,
+      runtime: {
+        status: "running",
+        activeRunId: RunId.make("active"),
+        providerInstanceId: ProviderInstanceId.make("codex"),
+        providerName: null,
+        lastError: null,
+        updatedAt: "2026-01-01T10:00:00Z",
+      },
+    } as const;
+    expect(conversationStatus({ ...running, connectionPhase: "reconnecting" }, true)).toBe(
+      "reconnecting",
+    );
+    expect(conversationStatus({ ...running, connectionPhase: "offline" }, true)).toBe("offline");
+    expect(conversationStatus({ ...running, blockedOnThreadWait: true }, true)).toBe("waiting");
   });
 });

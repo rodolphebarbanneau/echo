@@ -76,9 +76,9 @@ import { ActivitySurface, WorkerConversationSurface, WorkersSurface } from "./Or
 import { useWorkerNavigation, type WorkerTarget } from "./workerNavigation";
 import { OrchestratorSideChat } from "./OrchestratorSideChat";
 import { useOrchestratorWork } from "./useOrchestratorWork";
-import { resolveOrchestratorThreadId, hasRunningWake, threadVisualStatus } from "../sidebar/scope";
+import { resolveOrchestratorThreadId, hasRunningWake } from "../sidebar/scope";
 import { scopeThreadRef, useQuietThreadShell } from "../t3";
-import { sessionKey } from "./threadSession";
+import { conversationBadges, conversationStatus, sessionKey } from "./threadSession";
 
 function OrchestratorGoalsSurface({
   spaceId,
@@ -379,7 +379,7 @@ export function OrchestratorView({
   background = false,
   orbit,
 }: OrchestratorViewProps) {
-  const { state, activeMasterEnvironmentId: masterEnvId } = useEcho();
+  const { state, status, activeMasterEnvironmentId: masterEnvId } = useEcho();
   const navigate = useNavigate();
   const isDesktop = useIsOrchestratorDesktop();
   const router = useRouter();
@@ -388,6 +388,7 @@ export function OrchestratorView({
   const pending = pendingActionCounts(state.actions.values());
   const waiting = pending.get(spaceId) ?? 0;
   const launcherRef = useRef<HTMLDivElement>(null);
+  const [detailsHeader, setDetailsHeader] = useState<HTMLDivElement | null>(null);
 
   const panelState =
     useOrchestratorPanelStore((s) =>
@@ -486,26 +487,6 @@ export function OrchestratorView({
     }
   };
 
-  const openBoard = () => {
-    const source = router.state.location.state.fromBoard;
-    if (source && source.spaceId === spaceId && /^\/echo(?:\/|\?|#|$)/.test(source.href)) {
-      if (router.state.location.state.__TSR_index === source.index + 1) {
-        router.history.back();
-      } else {
-        void navigate({ href: source.href, replace: true });
-      }
-      return;
-    }
-    if (spaceId) {
-      void navigate({
-        to: "/echo/spaces/$spaceId",
-        params: { spaceId },
-      });
-    } else {
-      void navigate({ to: "/echo" });
-    }
-  };
-
   const openGoal = (spaceId: SpaceId, goalId: GoalId) => {
     if (!isDesktop) closeScopePanel(scopeKey);
     const current = resolveEchoRouteTarget(router.state.location.pathname);
@@ -536,13 +517,13 @@ export function OrchestratorView({
   const threadId = resolveOrchestratorThreadId(state, spaceId);
   const liveRef = threadId && masterEnvId ? scopeThreadRef(masterEnvId, threadId) : null;
   const shell = useQuietThreadShell(liveRef);
-  const thinking =
-    (!!shell && threadVisualStatus(shell) === "working") || hasRunningWake(state, spaceId);
+  const activity = conversationStatus(shell, hasRunningWake(state, spaceId), status);
+  const thinking = activity === "preparing" || activity === "working";
   const running = work?.workers.filter((w) => w.status === "working").length ?? 0;
   const attention = workError || work?.workers.some((w) => w.status === "failed");
   const statusText =
     [
-      thinking && "Thinking",
+      activity !== "ready" && conversationBadges[activity][0],
       running > 0 && `${running} working`,
       waiting > 0 && `${waiting} waiting on you`,
       (work?.pendingReviews ?? 0) > 0 && "Waiting for checks",
@@ -822,7 +803,23 @@ export function OrchestratorView({
     <EchoOrchestratorBody
       key={sessionKey(masterEnvId, spaceId)}
       overrideSpaceId={spaceId}
-      onCloseConversation={orbit?.onClose ?? openBoard}
+      details={
+        detailsHeader && !background
+          ? {
+              rightPanelOpen: inlineRightPanelOpen,
+              render: (threadRef, controls) => (
+                <OrchestratorDetails
+                  threadRef={threadRef}
+                  controls={controls}
+                  header={detailsHeader}
+                  spaceId={spaceId}
+                  work={work}
+                  onOpenSurface={openKind}
+                />
+              ),
+            }
+          : undefined
+      }
       background={background}
       wideLayout={!orbit}
       borderlessOrbit={!!orbit}
@@ -901,7 +898,11 @@ export function OrchestratorView({
             )}
             <div className="flex shrink-0 items-center gap-1 [-webkit-app-region:no-drag]">
               {!background && (
-                <OrchestratorDetails spaceId={spaceId} work={work} onOpenSurface={openKind} />
+                <div
+                  ref={setDetailsHeader}
+                  data-orchestrator-details
+                  className="flex h-full shrink-0 items-center empty:hidden"
+                />
               )}
               {!inlineRightPanelOpen && windowControls}
             </div>

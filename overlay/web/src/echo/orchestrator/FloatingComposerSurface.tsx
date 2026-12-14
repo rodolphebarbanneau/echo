@@ -1,4 +1,4 @@
-import { useLayoutEffect, useRef, type ComponentProps, type RefObject } from "react";
+import { useLayoutEffect, useRef, type ComponentProps } from "react";
 import { ComposerSurface } from "../t3";
 
 /** Keep the bottom anchor stable while the pill expands into a native composer. */
@@ -6,17 +6,14 @@ export function FloatingComposerSurface({
   expanded,
   orbit,
   nativeSurface = expanded,
-  hostRef: forwardedHostRef,
   children,
   ...props
 }: ComponentProps<"div"> & {
   readonly expanded: boolean;
   readonly orbit: boolean;
   readonly nativeSurface?: boolean;
-  readonly hostRef?: RefObject<HTMLDivElement | null>;
 }) {
-  const localHostRef = useRef<HTMLDivElement>(null);
-  const hostRef = forwardedHostRef ?? localHostRef;
+  const hostRef = useRef<HTMLDivElement>(null);
   const contentRef = useRef<HTMLDivElement>(null);
 
   // Only the inner content participates in measuring;
@@ -32,7 +29,7 @@ export function FloatingComposerSurface({
     const observer = new ResizeObserver(measure);
     observer.observe(content);
     return () => observer.disconnect();
-  }, [hostRef]);
+  }, []);
 
   return (
     <div

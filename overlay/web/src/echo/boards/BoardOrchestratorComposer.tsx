@@ -1,23 +1,17 @@
 import type { SpaceId } from "@echo/contracts";
 import { useLayoutEffect } from "react";
-import { useNavigate, useRouter, useRouterState } from "@tanstack/react-router";
+import { useNavigate, useRouterState } from "@tanstack/react-router";
 import { useEcho } from "../EchoProvider";
 import { attachComposerOverlay } from "../components/composerOverlay";
+import { orchestratorDestination } from "../routes/echoRoutes";
 import { FloatingOrchestratorComposer } from "../orchestrator/FloatingOrchestratorComposer";
-
-declare module "@tanstack/react-router" {
-  interface HistoryState {
-    fromBoard?: { readonly href: string; readonly spaceId: SpaceId | null; readonly index: number };
-  }
-}
 
 const scrollByBoard = new Map<string, number>();
 
-/** Both the workspace button and composer return to the exact tab and scroll offset. */
+/** Preserve each board's scroll position when returning through history. */
 export function useBoardConversation(spaceId: SpaceId | null) {
   const { activeMasterEnvironmentId } = useEcho();
   const navigate = useNavigate();
-  const router = useRouter();
   const location = useRouterState({ select: (s) => s.location });
   const boardKey = JSON.stringify([
     activeMasterEnvironmentId,
@@ -39,34 +33,16 @@ export function useBoardConversation(spaceId: SpaceId | null) {
     return () => view.removeEventListener("scroll", remember);
   }, [boardKey]);
 
-  return () => {
-    const source = router.state.location;
-    const navigation = {
-      fromBoard: { href: source.href, spaceId, index: source.state.__TSR_index },
-    };
-    if (spaceId) {
-      void navigate({
-        to: "/echo/spaces/$spaceId/orchestrator",
-        params: { spaceId },
-        state: navigation,
-      });
-    } else {
-      void navigate({ to: "/echo/orchestrator", state: navigation });
-    }
-  };
+  return () => void navigate(orchestratorDestination(spaceId));
 }
 
-/**
- * Floating bottom Orchestrator composer layered cleanly over Root and Space Boards
- * in Standard View, sharing the exact same T3-native floating composer as Orbit View.
- * Resting state shows the compact pill; focusing expands into T3 Code's real composer;
- * submitting or clicking Open conversation opens the full-stage Orchestrator thread route.
- */
 export function BoardOrchestratorComposer({
+  background,
   spaceId,
   onOpen,
 }: {
   readonly spaceId: SpaceId | null;
+  readonly background: boolean;
   readonly onOpen: () => void;
 }) {
   const { state } = useEcho();
@@ -87,7 +63,7 @@ export function BoardOrchestratorComposer({
         placeholder={placeholder}
         variant="board"
         onOpenConversation={onOpen}
-        onSubmittedPrompt={onOpen}
+        background={background}
       />
     </div>
   );

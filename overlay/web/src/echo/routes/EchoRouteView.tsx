@@ -114,7 +114,7 @@ export function EchoRouteView({
   let view = null;
   switch (target.kind) {
     case "board":
-      view = <BoardView spaceId={target.spaceId} boardSlug={target.boardSlug ?? null} />;
+      view = <BoardView background={background} spaceId={target.spaceId} boardSlug={target.boardSlug ?? null} />;
       break;
     case "action":
       view = <ActionView selectedActionId={target.actionId} />;
