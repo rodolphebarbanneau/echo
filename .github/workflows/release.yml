@@ -27,6 +27,8 @@ jobs:
     outputs:
       version: ${{ steps.resolve.outputs.version }}
       channel: ${{ steps.resolve.outputs.channel }}
+      sign_mac: ${{ steps.resolve.outputs.sign_mac }}
+      sign_win: ${{ steps.resolve.outputs.sign_win }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -42,6 +44,8 @@ jobs:
         shell: bash
         env:
           INPUT_VERSION: ${{ inputs.version }}
+          SIGN_MAC: ${{ github.event_name == 'push' && vars.ECHO_SIGN_MACOS == 'true' }}
+          SIGN_WIN: ${{ github.event_name == 'push' && vars.ECHO_SIGN_WINDOWS == 'true' }}
         run: |
           if [[ "$GITHUB_EVENT_NAME" == push ]]; then
             VERSION="${GITHUB_REF_NAME#v}"
@@ -66,6 +70,8 @@ jobs:
           fi
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "channel=$CHANNEL" >> "$GITHUB_OUTPUT"
+          echo "sign_mac=$SIGN_MAC" >> "$GITHUB_OUTPUT"
+          echo "sign_win=$SIGN_WIN" >> "$GITHUB_OUTPUT"
 
       - name: Setup Vite+ (vp) and Node.js
         uses: voidzero-dev/setup-vp@250f29ce396baf5e8f24498e17c0dfdebabc26eb
@@ -124,14 +130,14 @@ jobs:
           - label: macOS arm64 (dmg + zip)
             runner: macos-26
             platform: mac
-            sign: ${{ github.event_name == 'push' && vars.ECHO_SIGN_MACOS == 'true' }}
+            sign: ${{ needs.preflight.outputs.sign_mac == 'true' }}
             arch: arm64
             rust_target: aarch64-apple-darwin
             artifact_name: echo-desktop-macos-arm64
           - label: macOS x64 (dmg + zip)
             runner: macos-26-intel
             platform: mac
-            sign: ${{ github.event_name == 'push' && vars.ECHO_SIGN_MACOS == 'true' }}
+            sign: ${{ needs.preflight.outputs.sign_mac == 'true' }}
             arch: x64
             rust_target: x86_64-apple-darwin
             artifact_name: echo-desktop-macos-x64
@@ -140,7 +146,7 @@ jobs:
           - label: Windows x64 (NSIS exe)
             runner: windows-2025
             platform: win
-            sign: ${{ github.event_name == 'push' && vars.ECHO_SIGN_WINDOWS == 'true' }}
+            sign: ${{ needs.preflight.outputs.sign_win == 'true' }}
             arch: x64
             rust_target: x86_64-pc-windows-msvc
             artifact_name: echo-desktop-windows-x64
@@ -242,7 +248,11 @@ jobs:
           AZURE_TRUSTED_SIGNING_CERTIFICATE_PROFILE_NAME: ${{ matrix.sign && matrix.platform == 'win' && secrets.AZURE_TRUSTED_SIGNING_CERTIFICATE_PROFILE_NAME || '' }}
           AZURE_TRUSTED_SIGNING_PUBLISHER_NAME: ${{ matrix.sign && matrix.platform == 'win' && secrets.AZURE_TRUSTED_SIGNING_PUBLISHER_NAME || '' }}
         run: |
-          EXTRA_ARGS=(--skip-overlay --smoke)
+          EXTRA_ARGS=(--skip-overlay)
+          # A signed Mac build is tested directly from the release ZIP in the next step.
+          if [[ "$RUNNER_OS" != macOS || "$ECHO_SIGNED" != true ]]; then
+            EXTRA_ARGS+=(--smoke)
+          fi
           if [[ "$ECHO_SIGNED" == true ]]; then
             if [[ "$RUNNER_OS" == macOS ]]; then
               : "${CSC_LINK:?}" "${CSC_KEY_PASSWORD:?}" "${APPLE_API_KEY:?}" "${APPLE_API_KEY_ID:?}" "${APPLE_API_ISSUER:?}"
@@ -281,15 +291,20 @@ jobs:
         run: |
           CHECK_DIR="$(mktemp -d "$RUNNER_TEMP/echo-verify.XXXXXXXX")"
           ZIP="dist/desktop/${{ matrix.artifact_name }}/Echo-$ECHO_VERSION-${{ matrix.arch }}.zip"
-          ditto -x -k "$ZIP" "$CHECK_DIR"
-          APP="$CHECK_DIR/Echo.app"
+          ditto -x -k "$ZIP" "$CHECK_DIR/mac"
+          APP="$CHECK_DIR/mac/Echo.app"
           codesign --verify --deep --strict --verbose=2 "$APP"
           SIGNATURE="$(codesign -dv --verbose=4 "$APP" 2>&1)"
           grep -Fx 'Identifier=com.echo.desktop' <<< "$SIGNATURE"
           grep -Fx "TeamIdentifier=${TEAM_ID:?}" <<< "$SIGNATURE"
           grep '^Authority=Developer ID Application:' <<< "$SIGNATURE"
+          codesign -d --entitlements - --xml "$APP" > "$CHECK_DIR/entitlements.plist"
+          for KEY in cs.allow-jit device.audio-input device.camera automation.apple-events; do
+            test "$(/usr/libexec/PlistBuddy -c "Print :com.apple.security.$KEY" "$CHECK_DIR/entitlements.plist")" = true
+          done
           xcrun stapler validate "$APP"
           spctl --assess --type execute --verbose=2 "$APP"
+          node scripts/build-desktop.ts --platform mac --arch "${{ matrix.arch }}" --smoke-only-dir "$CHECK_DIR"
 
       - name: Disambiguate macOS x64 updater manifest before artifact upload
         if: matrix.platform == 'mac' && matrix.arch == 'x64'
@@ -377,6 +392,9 @@ jobs:
 
       - name: Build release notes
         shell: bash
+        env:
+          SIGNED_MAC: ${{ needs.preflight.outputs.sign_mac }}
+          SIGNED_WIN: ${{ needs.preflight.outputs.sign_win }}
         run: |
           printf '## Echo %s\n\n' "$ECHO_VERSION" > release-notes.md
           awk -v heading="## [$ECHO_VERSION]" '
@@ -401,10 +419,20 @@ jobs:
           ### Installation and updates
           - Echo Desktop stores its own isolated Electron profile (`echo-v1`) and data directory (`~/.echo/userdata`), so it installs cleanly alongside stock T3 Code without colliding on `~/.t3`.
           - Native in-app updates are enabled via `electron-updater` on Windows (NSIS), Linux (AppImage & `.deb`), and signed macOS. Unsigned macOS builds download and cryptographically verify the matching `.dmg` in-app and mount it directly in Finder.
-          - If this build is unsigned:
-            - **macOS:** Right-click `Echo.app` -> **Open** (or `xattr -dr com.apple.quarantine /Applications/Echo.app`).
-            - **Windows:** Click **More info** -> **Run anyway** on the SmartScreen prompt.
           EOF
+          {
+            if [[ "$SIGNED_MAC" == true ]]; then
+              echo '- The macOS app is signed with Developer ID and notarized by Apple on both architectures.'
+            else
+              echo '- The macOS app is unsigned.'
+            fi
+            if [[ "$SIGNED_WIN" == true ]]; then
+              echo '- The Windows installer is signed.'
+            else
+              echo '- The Windows installer is unsigned. SmartScreen may show a warning.'
+            fi
+            echo '- Verify downloads against `SHA256SUMS.txt` before installing.'
+          } >> release-notes.md
 
       - name: Publish installers on the verified tag
         shell: bash

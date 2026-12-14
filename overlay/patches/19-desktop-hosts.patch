@@ -147,3 +147,39 @@ diff --git a/apps/desktop/src/ipc/methods/window.ts b/apps/desktop/src/ipc/metho
              : bootstrap.desktopBootstrapToken
                ? { bootstrapToken: bootstrap.desktopBootstrapToken }
                : {}),
+diff --git a/apps/desktop/src/app/DesktopAppIdentity.test.ts b/apps/desktop/src/app/DesktopAppIdentity.test.ts
+--- a/apps/desktop/src/app/DesktopAppIdentity.test.ts
++++ b/apps/desktop/src/app/DesktopAppIdentity.test.ts
+@@ -150,3 +150,3 @@
+ describe("DesktopAppIdentity", () => {
+-  it.effect("isolates the V2 profile even when the legacy V1 profile exists", () =>
++  it.effect("isolates the Echo profile even when a T3 Code profile exists", () =>
+     withIdentity(
+@@ -155,6 +155,6 @@
+         const userDataPath = yield* identity.resolveUserDataPath;
+
+-        assert.equal(userDataPath, "/Users/alice/Library/Application Support/t3code-v2");
++        assert.equal(userDataPath, "/Users/alice/Library/Application Support/echo-v1");
+       }),
+       { legacyPathExists: true },
+     ),
+@@ -161,5 +161,8 @@
+   );
+
+-  it.effect.each([{ stage: "Beta", environment: {} }])(
++  it.effect.each([
++    { stage: "Beta", environment: { appVersion: "1.2.3" } },
++    { stage: "Alpha", environment: { appVersion: "1.2.3-alpha.1" } },
++  ])(
+     "uses a valid native User-Agent product name for $stage",
+     ({ stage, environment }) => {
+@@ -177,7 +180,7 @@
+           const runtimeName = calls.setName[0];
+           assert.isDefined(runtimeName);
+-          assert.equal(runtimeName, `T3 Code ${stage}`);
++          assert.equal(runtimeName, `Echo ${stage}`);
+           assert.match(runtimeName.replaceAll(" ", ""), /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/);
+-          assert.equal(calls.setAboutPanelOptions[0]?.applicationName, `T3 Code (${stage})`);
++          assert.equal(calls.setAboutPanelOptions[0]?.applicationName, `Echo (${stage})`);
+         }),
+         { calls, environment },

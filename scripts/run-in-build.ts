@@ -144,7 +144,16 @@ function main(): void {
       Path.join(BUILD_DIR, "apps", "server"),
     );
     runOfflineTests(
-      ["test", "run", "src/updates/EchoGitHubUpdates.test.ts", "src/echo"],
+      [
+        "test",
+        "run",
+        "src/updates/EchoGitHubUpdates.test.ts",
+        "src/app/DesktopApp.test.ts",
+        "src/app/DesktopAppActivation.test.ts",
+        "src/app/DesktopAppIdentity.test.ts",
+        "src/app/DesktopUserData.test.ts",
+        "src/echo",
+      ],
       Path.join(BUILD_DIR, "apps", "desktop"),
     );
     return;

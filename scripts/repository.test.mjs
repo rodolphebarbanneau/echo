@@ -16,7 +16,15 @@ test("the pinned packager signs Echo independently of optional macOS passkey ent
   const built = generateEchoDesktopArtifactScript(source);
   assert.ok(built.includes('const DESKTOP_APP_ID = "com.echo.desktop"'));
   assert.ok(built.includes('options.signed && process.env.T3CODE_MACOS_PROVISIONING_PROFILE?.trim()'));
-  assert.ok(built.includes('sign: path.join(repoRoot, "scripts/sign-macos.ts"), notarize: true, hardenedRuntime: true'));
+  assert.match(built, /sign: path\.join\(repoRoot, "scripts\/sign-macos\.ts"\),\s+notarize: true,\s+hardenedRuntime: true,/);
+  assert.match(built, /!macPasskeySigning \? \{\s+entitlements: path\.join\(repoRoot, "apps\/desktop\/resources\/entitlements\.mac\.plist"\)/);
+  assert.ok(built.includes('entitlements: macPasskeySigning.entitlementsPath'));
+  const base = Fs.readFileSync(new URL("../overlay/desktop/resources/entitlements.mac.plist", import.meta.url), "utf8");
+  const keys = (plist) => [...plist.matchAll(/<key>([^<]+)<\/key>\s*<true\/>/g)].map((match) => match[1]).sort();
+  const upstream = source.slice(source.indexOf("export function renderMacPasskeyEntitlements("), source.indexOf("export function resolveFffNativeDependencies("));
+  assert.deepEqual(keys(base), keys(upstream).filter((key) => key.startsWith("com.apple.security.")));
+  assert.ok(keys(base).includes("com.apple.security.device.audio-input"));
+  assert.doesNotMatch(base, /associated-domains|application-identifier|team-identifier|keychain-access-groups|browser\.public-key-credential/);
   assert.ok(built.includes('platform === "mac" && !signed'));
   assert.ok(built.includes('...(signed ? {} : { verifyUpdateCodeSignature: false })'));
 });

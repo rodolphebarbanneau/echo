@@ -95,11 +95,11 @@ sha256sum -c SHA256SUMS.txt --ignore-missing
 ```
 
 <details>
-<summary>Unsigned alpha install notes (macOS &amp; Windows)</summary>
+<summary>Installing and updating Echo</summary>
 
-- **macOS:** Right-click `Echo.app` and select **Open**, or remove quarantine with `xattr -dr com.apple.quarantine /Applications/Echo.app`.
-- **Windows:** Click **More info** then **Run anyway** on the SmartScreen prompt.
-- Echo Desktop checks Echo's GitHub Releases for updates. On unsigned macOS builds, it verifies the downloaded disk image and opens it in Finder for manual installation.
+- On macOS, download the disk image for your processor and drag Echo to Applications. Earlier unsigned releases open the verified update in Finder for this step. Signed releases use the native updater.
+- On Windows, SmartScreen may warn about unsigned installers. Check the installer against the release checksum before running it.
+- Each release lists the signing status of its macOS and Windows builds.
 
 </details>
 

@@ -243,7 +243,15 @@ export function generateEchoDesktopArtifactScript(upstreamSource: string): strin
   src = replaceExactOrThrow(
     src,
     '...(signed ? { sign: path.join(repoRoot, "scripts/sign-macos.ts") } : {}),',
-    '...(signed ? { sign: path.join(repoRoot, "scripts/sign-macos.ts"), notarize: true, hardenedRuntime: true } : {}),',
+    `...(signed ? {
+        sign: path.join(repoRoot, "scripts/sign-macos.ts"),
+        notarize: true,
+        hardenedRuntime: true,
+        // The profile branch below supplies its own plist with the same base permissions.
+        ...(!macPasskeySigning ? {
+          entitlements: path.join(repoRoot, "apps/desktop/resources/entitlements.mac.plist"),
+        } : {}),
+      } : {}),`,
     "Developer ID signing and notarization",
   );
   src = replaceExactOrThrow(
