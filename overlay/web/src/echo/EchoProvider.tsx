@@ -390,9 +390,7 @@ export function useEcho(): EchoContextValue {
 
 /** Keep a stale snapshot visible while the event stream reconnects. */
 export function EchoOfflineBanner() {
-  const { status, error, activeHostLabel, activeHostEnvironmentId, retryConnection } = useEcho();
-  const navigate = useNavigate();
-  const [retrying, setRetrying] = useState(false);
+  const { status, error } = useEcho();
 
   // The snapshot and RPC endpoint can still work while the event stream is down.
   // The transport retries that stream automatically, so manual Retry has no effect here.
@@ -408,40 +406,56 @@ export function EchoOfflineBanner() {
     );
   }
 
-  if (status !== "unavailable") {
-    return null;
-  }
+  return status === "unavailable" ? <WorkspaceConnectionBanner /> : null;
+}
+
+function WorkspaceConnectionBanner() {
+  const { state, activeHostEnvironmentId, retryConnection } = useEcho();
+  const navigate = useNavigate();
+  const [retry, setRetry] = useState<"idle" | "pending" | "attempted">("idle");
+  const retrying = retry === "pending";
 
   const handleRetry = async () => {
     if (retrying) return;
-    setRetrying(true);
+    setRetry("pending");
     try {
       await retryConnection();
     } finally {
-      setRetrying(false);
+      setRetry("attempted");
     }
   };
 
-  const headline =
-    activeHostEnvironmentId === null ? "No workspace connected" : `${activeHostLabel} is offline`;
+  // A hydrated session keeps its last snapshot and automatically retries.
+  // Expired access and identity changes clear the snapshot and need their own guidance.
+  const headline = state.hydrated
+    ? "Reconnecting to workspace…"
+    : activeHostEnvironmentId === null
+      ? "No workspace connected"
+      : "Can’t connect to workspace";
+  const detail = state.hydrated
+    ? retry === "attempted"
+      ? "Check that the workspace host is running."
+      : "Showing data from the last sync."
+    : state.error;
 
   return (
     <div
       role="status"
+      data-echo-workspace-disconnected=""
       aria-live="polite"
-      className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-destructive/20 bg-destructive/[0.06] px-4 py-1.5 text-xs text-foreground"
+      className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-warning/25 bg-warning-surface px-4 py-1.5 text-xs text-foreground"
     >
       <div className="flex min-w-0 items-center gap-2">
-        <WifiOffIcon className="size-3.5 shrink-0 text-destructive-foreground" />
-        <span className="font-medium text-destructive-foreground">{headline}</span>
-        {error ? (
-          <span className="hidden truncate text-muted-foreground sm:inline">· {error}</span>
-        ) : null}
+        <WifiOffIcon aria-hidden className="size-3.5 shrink-0 text-warning-foreground" />
+        <div>
+          <span className="font-medium text-warning-foreground">{headline}</span>
+          {detail && <span className="ml-1 text-muted-foreground">{detail}</span>}
+        </div>
       </div>
       <div className="flex shrink-0 items-center gap-1.5">
         <Button size="xs" variant="outline" disabled={retrying} onClick={() => void handleRetry()}>
           <RefreshCwIcon className={retrying ? "size-3 animate-spin" : "size-3"} />
-          <span>{retrying ? "Reconnecting…" : "Retry"}</span>
+          <span>{retrying ? "Retrying…" : "Retry now"}</span>
         </Button>
         <Button
           size="xs"
@@ -449,7 +463,7 @@ export function EchoOfflineBanner() {
           onClick={() => void navigate({ to: "/settings/workspaces" })}
         >
           <ServerIcon className="size-3" />
-          <span>Switch workspace</span>
+          <span>Manage workspaces</span>
         </Button>
       </div>
     </div>

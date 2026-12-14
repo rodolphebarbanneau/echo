@@ -4,7 +4,7 @@ import { createHash } from "node:crypto";
 import sharp from "sharp";
 import { load } from "cheerio";
 import navigation from "../../docs/meta.json" with { type: "json" };
-import { bundled } from "../lib/releases.ts";
+import { bundled, repository } from "../lib/releases.ts";
 
 const domain = "https://echo.brbnn.com";
 const out = (file: string) => readFileSync("out/" + file, "utf8");
@@ -18,7 +18,11 @@ const names = readdirSync("../docs")
   .map((file) => file.slice(0, -4));
 assert.ok(names.length >= 23);
 assert.deepEqual(navigation.pages.filter((p) => !p.startsWith("---")).sort(), names.sort());
-const routes = ["/", ...names.map((name) => (name === "index" ? "/docs/" : "/docs/" + name + "/"))];
+const routes = [
+  "/",
+  "/download/",
+  ...names.map((name) => (name === "index" ? "/docs/" : "/docs/" + name + "/")),
+];
 const pages = new Map(routes.map((path) => [path, load(out(path.slice(1) + "index.html"))]));
 const failures = new Set<string>();
 const images = new Set<string>();
@@ -52,6 +56,22 @@ assert.deepEqual(
   productFiles,
 );
 
+for (const [path, $] of [...pages, ["/404.html", load(out("404.html"))] as const]) {
+  assert.equal(
+    $(".site-header a[href*='download'], .site-header .nav-download").length,
+    0,
+    path + " header has no download button",
+  );
+  const link = $(".site-header .nav-stars");
+  assert.equal(link.length, 1, path + " repository link");
+  assert.equal(link.attr("href"), repository);
+  assert.match(
+    link.find(".nav-stars-count").text(),
+    /^\d{1,3}(,\d{3})*$/,
+    path + " static star count",
+  );
+}
+
 for (const [path, $] of pages) {
   const check = (condition: boolean, msg: string) => {
     if (!condition) failures.add(path + " " + msg);
@@ -59,7 +79,7 @@ for (const [path, $] of pages) {
   check($("h1").first().text().trim().length > 0, "missing heading");
   check($("link[rel=canonical]").attr("href") === domain + path, "canonical URL");
   check(sitemap.includes("<loc>" + domain + path + "</loc>"), "missing sitemap entry");
-  if (path !== "/") check(search.includes(path.slice(0, -1)), "missing search entry");
+  if (path.startsWith("/docs/")) check(search.includes(path.slice(0, -1)), "missing search entry");
   $("img").each((_, img) => {
     const src = $(img).attr("src");
     check($(img).attr("alt") !== undefined, "missing alt on " + src);
@@ -96,8 +116,16 @@ for (const [path, $] of pages) {
 }
 const home = pages.get("/");
 assert.ok(home);
+assert.equal(home("#download-btn").attr("href"), "/download/", "static hero download fallback");
+assert.equal(home("#download, .installers").length, 0, "installers belong on the download page");
+assert.equal(home("#harnesses").length, 1, "provider overview");
+assert.ok(home('#harnesses a[href="/docs/providers/"]').length, "provider setup guide");
+const downloads = pages.get("/download/");
+assert.ok(downloads);
 for (const href of Object.values(bundled.urls))
-  if (!home('a[href="' + href + '"]').length) failures.add("unlinked installer " + href);
+  if (!downloads('a[href="' + href + '"]').length) failures.add("unlinked installer " + href);
+assert.ok(downloads('a[href="' + repository + "/releases/tag/" + bundled.tag + '"]').length);
+assert.ok(downloads('a[href="/docs/installation/"]').length, "installation guide");
 if (images.size < 15) failures.add("missing required product captures");
 if (failures.size) throw new Error([...failures].join("\n"));
 console.log(

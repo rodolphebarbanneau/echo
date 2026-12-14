@@ -91,6 +91,9 @@ async function main(): Promise<void> {
   let reviewerLaunched = false;
   let settled: { runId: RunId; latestReply: string } | null = null;
   const fakeGateway: T3Gateway = {
+    runApprovedCommand: async () => {
+      throw new Error("Synthetic evaluations cannot run commands.");
+    },
     redeemPairingUrl: async () => {
       throw new Error("unused");
     },
@@ -158,7 +161,7 @@ async function main(): Promise<void> {
       }
       return { threadId };
     },
-    sendMasterOrchestratorWake: async () => ({ threadId }),
+    sendMasterOrchestratorWake: async () => ({ threadId, runId: null }),
   };
 
   const mirror = new FleetMirror(store, fakeGateway);

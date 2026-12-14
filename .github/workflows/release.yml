@@ -86,20 +86,20 @@ jobs:
           vp --version
 
       - name: Apply Echo overlay
-        run: node scripts/overlay.ts apply
+        run: npm run overlay:apply
 
       - name: Install Electron before the offline desktop tests
         run: node .build/t3code/apps/desktop/scripts/ensure-electron-runtime.mjs
 
       - name: Run branding, boundary, lint, build, typecheck, unit tests, and evals
         run: |
-          node scripts/check-branding.ts
-          node scripts/overlay.ts check
-          node scripts/run-in-build.ts --filter t3 build
-          node scripts/lint.ts
-          node scripts/run-in-build.ts tc
-          bash scripts/ci-offline.sh node scripts/run-in-build.ts test
-          bash scripts/ci-offline.sh node scripts/run-in-build.ts evals
+          npm run check:branding
+          npm run overlay:check
+          npm run build:app
+          npm run lint
+          npm run tc
+          bash .github/scripts/run-offline.sh node tests/run.ts
+          bash .github/scripts/run-offline.sh node tests/run.ts evals
 
   build-desktop:
     name: Build ${{ matrix.label }}
@@ -213,7 +213,7 @@ jobs:
         shell: bash
         env:
           ECHO_VERSION: ${{ needs.preflight.outputs.version }}
-        run: node scripts/overlay.ts apply
+        run: npm run overlay:apply
 
       - name: Build Windows resource monitor helper natively (static MSVC CRT)
         if: matrix.platform == 'win'
@@ -275,7 +275,7 @@ jobs:
             fi
             EXTRA_ARGS+=(--signed)
           fi
-          node scripts/build-desktop.ts \
+          node scripts/desktop/build.ts \
             --platform "${{ matrix.platform }}" \
             --arch "${{ matrix.arch }}" \
             --version "$ECHO_VERSION" \
@@ -304,7 +304,7 @@ jobs:
           done
           xcrun stapler validate "$APP"
           spctl --assess --type execute --verbose=2 "$APP"
-          node scripts/build-desktop.ts --platform mac --arch "${{ matrix.arch }}" --smoke-only-dir "$CHECK_DIR"
+          node scripts/desktop/build.ts --platform mac --arch "${{ matrix.arch }}" --smoke-only-dir "$CHECK_DIR"
 
       - name: Disambiguate macOS x64 updater manifest before artifact upload
         if: matrix.platform == 'mac' && matrix.arch == 'x64'
@@ -364,7 +364,7 @@ jobs:
       - name: Assemble and verify the complete installer set
         shell: bash
         run: |
-          node scripts/merge-update-manifests.ts mac \
+          node scripts/desktop/manifests.ts mac \
             "downloads/$CHANNEL-mac.yml" "downloads/$CHANNEL-mac-x64.yml" "downloads/$CHANNEL-mac.yml"
           for arch in arm64 x64; do
             grep -q "$arch" "downloads/$CHANNEL-mac.yml" || { echo "::error::Missing $arch macOS update"; exit 1; }

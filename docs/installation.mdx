@@ -7,7 +7,7 @@ Use Echo Desktop to host a workspace on your computer or connect to a server. If
 
 ## Choose a desktop build
 
-Download a matching installer and `SHA256SUMS.txt` from the same [Echo release](https://github.com/rodolphebarbanneau/echo/releases). Check the release notes for signing status and platform requirements. If you're upgrading an existing host, [protect its data first](/docs/upgrade).
+[Choose your installer](/download/) and download `SHA256SUMS.txt` from the same release. Check the [release notes](https://github.com/rodolphebarbanneau/echo/releases) for signing status and platform requirements. If you're upgrading an existing host, [protect its data first](/docs/upgrade).
 
 | Operating system | Processor | Package |
 | --- | --- | --- |
@@ -64,7 +64,7 @@ git clone https://github.com/rodolphebarbanneau/echo.git
 cd echo
 git submodule update --init upstream/t3code
 npm run overlay:apply
-node scripts/run-in-build.ts --filter t3 build
+npm run build:app
 npm run demo -- --fresh
 ```
 

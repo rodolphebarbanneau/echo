@@ -16,7 +16,7 @@ $Server = Join-Path $EchoRepo ".build\t3code\apps\server\dist\bin.mjs"
 $EnvironmentSetup = Join-Path $EchoRepo "deploy\windows\echo-service-env.cjs"
 
 if (-not (Test-Path -LiteralPath $Server -PathType Leaf)) {
-  throw "Built server not found at $Server. Run 'npm run overlay:apply' and 'node scripts/run-in-build.ts --filter t3 build' first."
+  throw "Built server not found at $Server. Run 'npm run overlay:apply' and 'npm run build:app' first."
 }
 if (-not (Test-Path -LiteralPath $EnvironmentSetup -PathType Leaf)) {
   throw "Missing service environment setup at $EnvironmentSetup."

@@ -30,7 +30,7 @@ export { SidebarInset, useSidebarMobile };
 
 /**
  * Keeps an open settled thread's family mounted in shell rows until the route leaves it.
- * Kept in sync with ThreadRouteView by scripts/repository.test.ts so boot can omit ChatView.
+ * Kept in sync with ThreadRouteView by tests/repository/inputs.test.ts so boot can omit ChatView.
  */
 export function useOpenThreadFamily(threadRef: ScopedThreadRef | null, missing: boolean) {
   const key = threadRef === null ? null : scopedThreadKey(threadRef);
@@ -313,7 +313,9 @@ export { WorkspacePageHeader } from "~/components/WorkspacePageHeader";
 export { COLLAPSED_SIDEBAR_TITLEBAR_INSET_CLASS } from "~/workspaceTitlebar";
 export { PanelTabCloseButton } from "~/components/ui/panel-tab-close-button";
 export { RightPanelResizeHandle } from "~/components/preview/RightPanelResizeHandle";
-export { useResizeDrag } from "~/hooks/useResizeDrag";
+export { RESIZABLE_WIDTH_PROPERTY, useResizableWidth } from "~/hooks/useResizableWidth";
+export { useRightPanelSheetLayout } from "~/hooks/useRightPanelSheetLayout";
+export { RIGHT_PANEL_INLINE_LAYOUT_MEDIA_QUERY } from "~/rightPanelLayout";
 export { observeResize } from "~/lib/observeResize";
 export { WorkspacePageContainer } from "~/components/WorkspacePageContainer";
 export {

@@ -3,8 +3,11 @@
  * Ten Spaces share a growing native inventory. No engine, provider, server or disk database.
  */
 import assert from "node:assert/strict";
-import { writeFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { performance } from "node:perf_hooks";
+import { parseArgs } from "node:util";
+import { REPO_ROOT } from "../shared/paths.ts";
+import { writeReport } from "./shared/report.ts";
 import {
   EnvironmentId,
   ProjectId,
@@ -20,17 +23,21 @@ import {
   type GatewayThreadShell,
   type T3Gateway,
 } from "../../.build/t3code/packages/echo-server/src/index.ts";
-import { collectHardwareMetadata, percentile, round2 } from "./client-metrics.ts";
+import { collectHardwareMetadata } from "./shared/metadata.ts";
+import { seedSyntheticDatabase } from "./server/database.ts";
+import { percentile, round2 } from "./shared/statistics.ts";
 import {
   MASTER_ENV_ID,
   buildSyntheticThreadShells,
   createSyntheticGateway,
   detIso,
   padId,
-  seedSyntheticDatabase,
-} from "./server-fixtures.ts";
+} from "./server/fixtures.ts";
 
-const output = new URL("../../.build/beta-server-scale.json", import.meta.url);
+const { values } = parseArgs({
+  options: { out: { type: "string", default: ".build/performance/server-scale.json" } },
+});
+const output = resolve(REPO_ROOT, values.out);
 const environmentId = EnvironmentId.make(MASTER_ENV_ID);
 const spaces = 10;
 const historySize = 50_000;
@@ -252,5 +259,5 @@ async function run() {
 }
 
 const report = await run();
-writeFileSync(output, JSON.stringify(report, null, 2) + "\n");
-console.log("Wrote .build/beta-server-scale.json");
+writeReport(output, report);
+console.log("Wrote " + output);

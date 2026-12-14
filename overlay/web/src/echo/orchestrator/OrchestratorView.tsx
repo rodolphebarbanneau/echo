@@ -19,7 +19,6 @@ import {
 import {
   useEffect,
   useEffectEvent,
-  useLayoutEffect,
   useRef,
   useState,
   type KeyboardEvent,
@@ -34,10 +33,6 @@ import { isEditableOrModalActive } from "../echoKeys";
 import { resolveEchoRouteTarget } from "../routes/echoRoutes";
 import {
   DEFAULT_SCOPE_PANEL_STATE,
-  ORCHESTRATOR_PANEL_MIN_WIDTH,
-  clampOrchestratorWidth,
-  getOrchestratorMaxWidth,
-  useIsOrchestratorDesktop,
   useOrchestratorPanelStore,
   type OrchestratorRightSurface,
 } from "../stores/orchestratorPanelStore";
@@ -52,7 +47,6 @@ import {
   MenuShortcut,
   MenuTrigger,
   PanelTabCloseButton,
-  RightPanelResizeHandle,
   ScrollArea,
   SharedTooltipTrigger,
   Sheet,
@@ -66,7 +60,10 @@ import {
   cn,
   isElectron,
   observeResize,
-  useResizeDrag,
+  scopeThreadRef,
+  scopedThreadKey,
+  useQuietThreadShell,
+  useRightPanelSheetLayout,
 } from "../t3";
 import { EchoOrchestratorBody } from "./OrchestratorPanel";
 import { OrchestratorBreadcrumb } from "./OrchestratorSpaceSwitcher";
@@ -77,7 +74,7 @@ import { useWorkerNavigation, type WorkerTarget } from "./workerNavigation";
 import { OrchestratorSideChat } from "./OrchestratorSideChat";
 import { useOrchestratorWork } from "./useOrchestratorWork";
 import { resolveOrchestratorThreadId, hasRunningWake } from "../sidebar/scope";
-import { scopeThreadRef, useQuietThreadShell } from "../t3";
+import { OrchestratorSurfacePanel } from "./OrchestratorSurfacePanel";
 import { conversationBadges, conversationStatus, sessionKey } from "./threadSession";
 
 function OrchestratorGoalsSurface({
@@ -381,7 +378,7 @@ export function OrchestratorView({
 }: OrchestratorViewProps) {
   const { state, status, activeHostEnvironmentId: hostEnvironmentId } = useEcho();
   const navigate = useNavigate();
-  const isDesktop = useIsOrchestratorDesktop();
+  const sheetLayout = useRightPanelSheetLayout();
   const router = useRouter();
   const scopeKey = spaceId ?? "root";
   const space = spaceId ? (state.spaces.get(spaceId) ?? null) : null;
@@ -394,9 +391,6 @@ export function OrchestratorView({
     useOrchestratorPanelStore((s) =>
       s.hostEnvironmentId === hostEnvironmentId ? s.panelsByScope[scopeKey] : undefined,
     ) ?? DEFAULT_SCOPE_PANEL_STATE;
-  const widthPx = useOrchestratorPanelStore((s) => s.widthPx);
-  const setWidthPx = useOrchestratorPanelStore((s) => s.setWidthPx);
-  const resetWidth = useOrchestratorPanelStore((s) => s.resetWidth);
   const openScopePanel = useOrchestratorPanelStore((s) => s.openScopePanel);
   const closeScopePanel = useOrchestratorPanelStore((s) => s.closeScopePanel);
   const activateScopeSurface = useOrchestratorPanelStore((s) => s.activateScopeSurface);
@@ -406,86 +400,13 @@ export function OrchestratorView({
   const setScopeActionsFilter = useOrchestratorPanelStore((s) => s.setScopeActionsFilter);
   const prefillPrompt = useOrchestratorPanelStore((s) => s.prefillPrompt);
 
-  const [rowWidth, setRowWidth] = useState<number>();
-  const [headerMinimum, setHeaderMinimum] = useState(ORCHESTRATOR_PANEL_MIN_WIDTH);
-  const maxWidthPx = getOrchestratorMaxWidth(rowWidth);
-  const minWidthPx = Math.min(headerMinimum, maxWidthPx);
-  const effectiveWidthPx = Math.max(minWidthPx, clampOrchestratorWidth(widthPx, rowWidth));
   const rightPanelOpen = panelState.open;
-  const rightPanelMaximized = isDesktop && rightPanelOpen && panelState.maximized;
+  const rightPanelMaximized = rightPanelOpen && panelState.maximized;
+  const isDesktop = !sheetLayout || rightPanelMaximized;
   const activeSurface: OrchestratorRightSurface | null =
     panelState.surfaces.find((s) => s.id === panelState.activeSurfaceId) ??
     panelState.surfaces[0] ??
     null;
-
-  // Measure the split itself. A width chosen in Orbit must also fit alongside the sidebar.
-  const observePanel = (host: HTMLElement | null) => {
-    const row = host?.parentElement;
-    if (!row) return;
-    const measure = () => setRowWidth(row.clientWidth);
-    measure();
-    return observeResize(row, measure);
-  };
-
-  const observeBar = (bar: HTMLDivElement | null) => {
-    const tools = bar?.lastElementChild;
-    if (!bar || !tools) return;
-    const measure = () => {
-      // Reserve seven rem for the visible tab and 2.5rem for Add and its gutters.
-      const padding = parseFloat(getComputedStyle(bar).paddingRight);
-      const tabSpace = 9.5 * parseFloat(getComputedStyle(document.documentElement).fontSize);
-      setHeaderMinimum(
-        Math.max(ORCHESTRATOR_PANEL_MIN_WIDTH, Math.ceil(padding + tools.clientWidth + tabSpace)),
-      );
-    };
-    measure();
-    return observeResize([bar, tools], measure);
-  };
-
-  const drag = useResizeDrag<HTMLElement>((event) => {
-    const panel = event.currentTarget.parentElement;
-    if (!panel) return null;
-    return {
-      width: effectiveWidthPx,
-      edge: "left",
-      bounds: { min: minWidthPx, max: maxWidthPx },
-      resize(width) {
-        panel.style.width = `${width}px`;
-        return width;
-      },
-      finish(width, moved) {
-        if (moved) setWidthPx(width);
-        panel.style.width = `${moved ? Math.round(width) : effectiveWidthPx}px`;
-      },
-    };
-  });
-  const { refresh } = drag;
-  useLayoutEffect(() => {
-    refresh({ min: minWidthPx, max: maxWidthPx });
-  }, [refresh, minWidthPx, maxWidthPx]);
-  const resizeHandlers = {
-    ref: drag.ref,
-    onPointerDown: drag.onPointerDown,
-    onPointerMove: drag.onPointerMove,
-    onPointerUp: drag.onPointerUp,
-    onPointerCancel: drag.onPointerCancel,
-    onLostPointerCapture: drag.onLostPointerCapture,
-    onDoubleClick: resetWidth,
-  };
-
-  const handleResizeKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
-    if (event.altKey || event.ctrlKey || event.metaKey) return;
-    if (event.key === "ArrowLeft") {
-      event.preventDefault();
-      setWidthPx(Math.min(maxWidthPx, effectiveWidthPx + 24));
-    } else if (event.key === "ArrowRight") {
-      event.preventDefault();
-      setWidthPx(Math.max(minWidthPx, effectiveWidthPx - 24));
-    } else if (event.key === "Home" || event.key === "0") {
-      event.preventDefault();
-      resetWidth();
-    }
-  };
 
   const openGoal = (spaceId: SpaceId, goalId: GoalId) => {
     if (!isDesktop) closeScopePanel(scopeKey);
@@ -570,7 +491,6 @@ export function OrchestratorView({
       >
         <div
           data-right-panel-tabbar=""
-          ref={mode === "inline" ? observeBar : undefined}
           className={cn(
             "flex h-[var(--workspace-topbar-height)] min-h-[var(--workspace-topbar-height)] shrink-0 items-center gap-1 pl-2 pr-(--echo-chrome-edge-end)",
             ownsDesktopTitleBar && "drag-region wco:pr-(--workspace-native-controls-inset)",
@@ -837,7 +757,7 @@ export function OrchestratorView({
           side="right"
           showCloseButton={false}
           initialFocus={activeSurface ? true : launcherRef}
-          className="z-[60] w-[min(440px,calc(100vw-2rem))] max-w-none bg-background p-0 text-foreground"
+          className="z-[60] w-[min(42vw,28rem)] min-w-80 max-w-[28rem] bg-background p-0 text-foreground max-[760px]:w-[min(88vw,24rem)] max-[760px]:min-w-0 wco:mt-(--workspace-topbar-height) wco:h-[calc(100%-var(--workspace-topbar-height))] wco:max-h-[calc(100%-var(--workspace-topbar-height))]"
         >
           <SheetHeader className="sr-only">
             <SheetTitle>Orchestrator surfaces</SheetTitle>
@@ -884,7 +804,7 @@ export function OrchestratorView({
             </div>
 
             {/* Narrow columns keep status in Orchestrator details. Reserve the breadcrumb and panel controls. */}
-            {statusText && (
+            {status === "connected" && statusText && (
               <button
                 type="button"
                 className={cn(
@@ -916,29 +836,16 @@ export function OrchestratorView({
 
       {/* Full-Height Scope-Keyed Right Panel (Desktop Split — mirrors T3 ChatRightPanel) */}
       {inlineRightPanelOpen ? (
-        <aside
-          ref={observePanel}
-          aria-label="Orchestrator surfaces"
-          className={cn(
-            "relative flex min-h-0 flex-col bg-background",
-            rightPanelMaximized ? "flex-1" : "shrink-0 border-l border-sidebar-border",
-          )}
-          style={rightPanelMaximized ? undefined : { width: `${effectiveWidthPx}px` }}
+        <OrchestratorSurfacePanel
+          storageKey={
+            liveRef
+              ? `t3code:preview-panel-width:${scopedThreadKey(liveRef)}`
+              : `echo:preview-panel-width:${sessionKey(hostEnvironmentId, spaceId)}`
+          }
+          maximized={rightPanelMaximized}
         >
-          {!rightPanelMaximized ? (
-            <RightPanelResizeHandle
-              handlers={resizeHandlers}
-              className="echo-surface-resizer text-sidebar-border focus-visible:outline-none"
-              label="Resize surface panel"
-              aria-valuemin={minWidthPx}
-              aria-valuemax={maxWidthPx}
-              aria-valuenow={effectiveWidthPx}
-              tabIndex={0}
-              onKeyDown={handleResizeKeyDown}
-            />
-          ) : null}
           {renderRightPanelInner("inline")}
-        </aside>
+        </OrchestratorSurfacePanel>
       ) : null}
 
       {panelSheet}

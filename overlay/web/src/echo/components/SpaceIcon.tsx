@@ -88,16 +88,19 @@ export const SpaceIcon = memo(function SpaceIcon({
   space,
   size = 16,
   className,
+  fallback: customFallback,
 }: {
   space: Identity;
   size?: number;
   className?: string;
+  fallback?: React.ReactNode;
 }) {
   const { icon } = space;
-  const fallback = (
+  const fallback = customFallback ?? (
     <span
       className="flex size-full items-center justify-center font-mono font-bold"
       style={{
+        fontSize: size * 0.49,
         backgroundColor: `color-mix(in srgb, ${space.color} 16%, transparent)`,
         color: `color-mix(in oklab, ${space.color} 68%, var(--color-foreground))`,
       }}
@@ -113,7 +116,7 @@ export const SpaceIcon = memo(function SpaceIcon({
         "inline-flex shrink-0 items-center justify-center overflow-hidden rounded-[24%] leading-none select-none",
         className,
       )}
-      style={{ width: size, height: size, fontSize: size * 0.49 }}
+      style={{ width: size, height: size }}
     >
       {icon?.kind === "image" && space.id ? (
         <StoredImage id={space.id} digest={icon.digest} fallback={fallback} />

@@ -44,6 +44,7 @@ import {
   scopeThreadRef,
   toastManager,
   useComposerDraftStore,
+  useEnvironment,
   readComposerDraftPrompt,
   useRightPanelStore,
 } from "../t3";
@@ -56,6 +57,14 @@ const ThreadActionsSurface = createLazyBoundary(
     })),
   getLazyBoundaryOptions(),
 );
+
+function OrchestratorConnectionBanner({ environmentId }: { environmentId: EnvironmentId }) {
+  const environment = useEnvironment(environmentId);
+  // ChatView owns machine reconnection, including its grace period and approval prompts.
+  // Echo can lose its own stream or workspace connection while that machine is healthy.
+  if (environment?.label && environment.connection.phase !== "connected") return null;
+  return <EchoOfflineBanner />;
+}
 
 const ROOT_STARTER_PROMPTS = [
   "What needs my attention across spaces?",
@@ -446,7 +455,7 @@ export function EchoOrchestratorBody({
         effectiveEnvironmentId !== null &&
         effectiveThreadId !== null ? (
           <>
-            <EchoOfflineBanner />
+            <OrchestratorConnectionBanner environmentId={effectiveEnvironmentId} />
             <div
               data-side-chat-pane={effectiveThreadId}
               data-echo-orchestrator-chat=""
@@ -496,11 +505,13 @@ export function EchoOrchestratorBody({
           <div className="flex flex-1 flex-col items-center justify-center px-5 py-6 text-center">
             <AlertCircleIcon className="size-6 text-destructive-foreground" />
             <h2 className="mt-3 text-sm font-semibold text-foreground">
-              {status === "unavailable" ? "Echo Master is offline" : "Could not open orchestrator"}
+              {status === "unavailable"
+                ? "Can’t connect to workspace"
+                : "Could not open orchestrator"}
             </h2>
             <p className="mt-1 max-w-[30ch] text-xs leading-relaxed text-pretty text-muted-foreground">
               {status === "unavailable"
-                ? (error ?? "Check your connection and retry to open the orchestrator thread.")
+                ? (!state.hydrated && error) || "Check that the workspace host is running."
                 : ensureError}
             </p>
             <Button

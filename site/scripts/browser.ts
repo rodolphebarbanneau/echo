@@ -10,7 +10,9 @@ import {
   type Browser,
   type Page,
 } from "playwright/test";
-import { bundled, latestRelease } from "../lib/releases.ts";
+import navigation from "../../docs/meta.json" with { type: "json" };
+import { repositoryApi } from "../lib/stars.ts";
+import { artifacts, bundled, latestRelease, repository } from "../lib/releases.ts";
 
 const expect = playwrightExpect.configure({ timeout: 15_000 });
 const out = fileURLToPath(new URL("../out/", import.meta.url));
@@ -24,7 +26,16 @@ before(async () => {
 });
 after(async () => browser?.close());
 
-async function openSite(t: TestContext, { mobile = false, javaScriptEnabled = true } = {}) {
+async function openSite(
+  t: TestContext,
+  {
+    mobile = false,
+    javaScriptEnabled = true,
+    stars = 1234 as number | null,
+    desktop = { platform: "Windows NT 10.0; Win64; x64", architecture: "x86" },
+    latestTag = "",
+  } = {},
+) {
   const device = devices[mobile ? "Pixel 7" : "Desktop Chrome"];
   assert.ok(device, "Missing browser device profile");
   const context = await browser.newContext({
@@ -37,6 +48,18 @@ async function openSite(t: TestContext, { mobile = false, javaScriptEnabled = tr
     serviceWorkers: "block",
     javaScriptEnabled,
   });
+  if (!mobile) {
+    // Keep host OS and browser defaults out of the platform selection, including in Linux CI.
+    await context.addInitScript(({ platform, architecture }) => {
+      Object.defineProperties(navigator, {
+        platform: { value: platform },
+        userAgent: { value: navigator.userAgent.replace(/\([^)]*\)/, "(" + platform + ")") },
+        userAgentData: {
+          value: { getHighEntropyValues: async () => ({ architecture, bitness: "64" }) },
+        },
+      });
+    }, desktop);
+  }
   const errors = new Set<string>();
   t.after(async () => {
     await context.close();
@@ -48,8 +71,25 @@ async function openSite(t: TestContext, { mobile = false, javaScriptEnabled = tr
   await context.route("**/*", (route) => {
     const request = route.request();
     const url = new URL(request.url());
+    if (url.href === repositoryApi && javaScriptEnabled) {
+      return route.fulfill({
+        status: stars === null ? 503 : 200,
+        headers: { "Access-Control-Allow-Origin": origin },
+        json: { stargazers_count: stars },
+      });
+    }
     if (url.href === latestRelease && javaScriptEnabled) {
-      return route.fulfill({ status: 503, headers: { "Access-Control-Allow-Origin": origin } });
+      const headers = { "Access-Control-Allow-Origin": origin };
+      if (!latestTag) return route.fulfill({ status: 503, headers });
+      return route.fulfill({
+        headers,
+        json: {
+          tag_name: latestTag,
+          draft: false,
+          prerelease: false,
+          assets: artifacts(latestTag).map((file) => ({ ...file, state: "uploaded", size: 100 })),
+        },
+      });
     }
     if (url.origin !== origin || !["GET", "HEAD"].includes(request.method())) {
       errors.add("Blocked " + request.method() + " " + request.url());
@@ -74,7 +114,9 @@ async function openSite(t: TestContext, { mobile = false, javaScriptEnabled = tr
   page.on("pageerror", (error) => errors.add(error.message));
   await Promise.all([
     javaScriptEnabled &&
-      page.waitForResponse((r) => r.url() === latestRelease && r.status() === 503),
+      page.waitForResponse(
+        (r) => r.url() === latestRelease && r.status() === (latestTag ? 200 : 503),
+      ),
     page.goto("/"),
   ]);
   return page;
@@ -85,7 +127,7 @@ async function checkWidth(page: Page) {
     const width = document.documentElement.clientWidth;
     const clipped = [
       ...document.querySelectorAll(
-        "h1, article, header nav a, .hero a, .tour label, .installers a",
+        "h1, article, header nav a, .hero a, .tour label, #harnesses a, .installers a",
       ),
     ]
       .filter((element) => {
@@ -102,18 +144,46 @@ async function checkWidth(page: Page) {
   assert.deepEqual(layout.clipped, [], "Clipped controls on " + page.url());
 }
 
+async function checkTheme(page: Page) {
+  await expect(page.locator("body")).toHaveCSS("background-color", "rgb(0, 0, 0)");
+  await expect(page.locator(".site-header")).toHaveCSS("background-color", "rgba(0, 0, 0, 0.75)");
+  const mark = page.locator(".site-header").getByRole("link", { name: "Echo home" }).locator("img");
+  await expect(mark).toHaveAttribute("src", "/brand/echo-tab-icon.svg");
+  await expect(mark).toHaveCSS("color-scheme", "dark");
+  await expect(mark).toBeVisible();
+  await expect(page.locator(".site-header").getByText(/download/i)).toHaveCount(0);
+  const stars = page.locator(".site-header .nav-stars");
+  await expect(stars).toHaveAttribute("href", repository);
+  await expect(stars.locator("svg")).toBeVisible();
+  await expect(stars.locator("strong")).toBeVisible();
+  await expect(stars.locator("strong")).toHaveText(/^[0-9][0-9,]*$/);
+}
 async function guide(page: Page, slug: string, title: string) {
   await expect(page).toHaveURL(origin + "/docs/" + (slug ? slug + "/" : ""));
   await expect(page.getByRole("heading", { name: title, exact: true, level: 1 })).toBeVisible();
   await checkWidth(page);
+  await checkTheme(page);
 }
 
-async function checkDownloads(page: Page) {
-  await expect(page).toHaveURL(origin + "/#download");
-  await expect(page.locator("#download")).toBeInViewport();
+async function checkDownloads(page: Page, match?: string) {
+  await expect(page).toHaveURL(origin + "/download/");
+  await expect(page.getByRole("heading", { name: /Download Echo/i, level: 1 })).toBeVisible();
+  await checkWidth(page);
+  await checkTheme(page);
   for (const url of Object.values(bundled.urls)) {
-    await expect(page.locator('#download a[href="' + url + '"]')).toBeVisible();
+    await expect(page.locator('main a[href="' + url + '"]:visible').first()).toBeVisible();
   }
+  const recommended = page.locator(".installers .solid");
+  if (match) await expect(recommended).toHaveAttribute("href", match);
+  else await expect(recommended).toHaveCount(0);
+}
+
+// Inspect destinations without requesting any binaries, even for a simulated release.
+async function checkHeroDownload(page: Page, href: string, label?: string) {
+  const link = page.locator("#download-btn");
+  await expect(link).toBeVisible();
+  await expect(link).toHaveAttribute("href", href);
+  if (label) await expect(link).toHaveAccessibleName(label);
 }
 
 for (const mobile of [false, true]) {
@@ -122,6 +192,11 @@ for (const mobile of [false, true]) {
     async (t) => {
       const page = await openSite(t, { mobile });
       await checkWidth(page);
+      await checkTheme(page);
+      await expect(page.locator(".nav-stars-count")).toHaveText("1,234");
+      const installer = mobile ? "/download/" : bundled.urls["win-x64-exe"];
+      await checkHeroDownload(page, installer, mobile ? undefined : "Download for Windows");
+      await expect(page.locator(".hero a[href='/download/']:visible")).toHaveCount(1);
       const capture = process.env.ECHO_SITE_SHOTS_DIR;
       if (capture) {
         await page.evaluate(async () => {
@@ -135,14 +210,14 @@ for (const mobile of [false, true]) {
         await page.screenshot({
           path: join(capture, mobile ? "mobile.png" : "desktop.png"),
           animations: "disabled",
+          scale: "css",
         });
       }
       const nav = page.getByRole("navigation", { name: "Main" });
-      const download = page.getByRole("link", { name: "Download Echo", exact: true });
+      const download = page.locator("#download-btn");
       if (mobile) {
         await expect(nav.getByRole("link", { name: "Product" })).toBeHidden();
         await download.tap();
-        await expect(page.locator(".installers .solid")).toHaveCount(0);
       } else {
         await expect(nav.getByRole("link", { name: "Product" })).toBeVisible();
         await page.keyboard.press("Tab");
@@ -150,13 +225,42 @@ for (const mobile of [false, true]) {
         await page.keyboard.press("Enter");
         await page.keyboard.press("Tab");
         await expect(download).toBeFocused();
-        await page.keyboard.press("Enter");
-        await expect(page.locator(".installers .solid")).toHaveAttribute(
-          "href",
-          bundled.urls["win-x64-exe"],
-        );
+        const other = page.locator(".hero").getByRole("link", { name: "Other platforms" });
+        await expect(other).toHaveAttribute("href", "/download/");
+        await other.press("Enter");
       }
-      await checkDownloads(page);
+      await checkDownloads(page, mobile ? undefined : installer);
+      if (capture)
+        await page.screenshot({
+          path: join(capture, mobile ? "download-mobile.png" : "download-desktop.png"),
+          fullPage: true,
+          scale: "css",
+        });
+
+      await page.locator(".site-header").getByRole("link", { name: "Echo home" }).click();
+      await expect(page).toHaveURL(origin + "/");
+      const providers = page.locator("#harnesses");
+      await expect(providers.locator(".provider-list strong")).toHaveText([
+        "Claude Code",
+        "Codex CLI",
+        "OpenCode",
+        "Grok Build",
+        "Muse Code",
+        "Antigravity",
+      ]);
+      await expect(providers.locator('a[href="/docs/providers/"]').first()).toBeVisible();
+      if (capture) {
+        await providers.evaluate(async (section) => {
+          section.scrollIntoView();
+          await document.fonts.ready;
+          await Promise.all([...section.querySelectorAll("img")].map((image) => image.decode()));
+        });
+        await providers.screenshot({
+          path: join(capture, mobile ? "harnesses-mobile.png" : "harnesses-desktop.png"),
+          animations: "disabled",
+          scale: "css",
+        });
+      }
 
       const tour = page.getByRole("group", { name: "Explore the workspace" });
       if (mobile) {
@@ -169,9 +273,39 @@ for (const mobile of [false, true]) {
       await expect(tour.getByRole("link", { name: "Open full image of Spaces" })).toBeVisible();
       await expect(tour.getByRole("link", { name: "Open full image of Orbit" })).toBeHidden();
 
+      const full = tour.getByRole("link", { name: "Open full image of Spaces" });
+      await full.click();
+      const dialog = page.getByRole("dialog", { name: "Spaces" });
+      await expect(dialog).toBeVisible();
+      await dialog.getByRole("button", { name: "Zoom in" }).click();
+      await expect(dialog.getByRole("button", { name: "Fit to window" })).toBeVisible();
+      if (mobile) await dialog.getByRole("button", { name: "Close preview" }).tap();
+      else await page.keyboard.press("Escape");
+      await expect(dialog).toBeHidden();
+      await expect(full).toBeFocused();
       await nav.getByRole("link", { name: "Docs" }).click();
       await guide(page, "", "Echo documentation");
+      await expect(page.locator(".nav-stars-count")).toHaveText("1,234");
+      if (capture) {
+        await page.screenshot({
+          path: join(capture, mobile ? "docs-mobile.png" : "docs-desktop.png"),
+          animations: "disabled",
+          scale: "css",
+        });
+      }
+      if (mobile) {
+        const toc = page.locator("[data-toc-popover]");
+        const trigger = toc.locator("[data-toc-popover-trigger]");
+        await trigger.tap();
+        await expect(toc.getByRole("link", { name: "Where to start" })).toBeVisible();
+        await trigger.tap();
+        await expect(trigger).toHaveAttribute("aria-expanded", "false");
+      }
       const article = page.getByRole("article");
+      const guideImage = article.locator(".guide-shot").first();
+      await guideImage.click();
+      await page.getByRole("button", { name: "Close preview" }).click();
+      await expect(page.getByRole("dialog")).toBeHidden();
       await article.getByRole("link", { name: "walk through your first release" }).click();
       await guide(page, "getting-started", "Your first release");
       await article.getByRole("link", { name: "install Echo Desktop" }).click();
@@ -201,10 +335,191 @@ for (const mobile of [false, true]) {
   );
 }
 
+for (const [platform, architecture, name, suffix] of [
+  ["MacIntel", "arm", "macOS", "-arm64.dmg"],
+  ["MacIntel", "x86", "macOS", "-x64.dmg"],
+  ["Linux x86_64", "arm", "Linux", "-arm64.AppImage"],
+  ["Linux x86_64", "x86", "Linux", "-x86_64.AppImage"],
+  ["Win32", "x86", "Windows", "-x64.exe"],
+  ["Win32", "arm", "Windows", null],
+] as const) {
+  test(name + " " + architecture + " uses the right asset after a release update", async (t) => {
+    const latestTag = "v1.2.3";
+    const page = await openSite(t, { desktop: { platform, architecture }, latestTag });
+    await expect(page.locator(".hero [data-release-version]")).toContainText(latestTag);
+    if (!suffix) {
+      await checkHeroDownload(page, "/download/");
+      return;
+    }
+    const asset = artifacts(latestTag).find((file) => file.name.endsWith(suffix));
+    assert.ok(asset);
+    await checkHeroDownload(page, asset.browser_download_url, "Download for " + name);
+    await page.goto("/download/");
+    await expect(page.locator(".installers .solid")).toHaveAttribute(
+      "href",
+      asset.browser_download_url,
+    );
+  });
+}
+
+test("Mac browsers that conceal the chip offer both DMGs in place", async (t) => {
+  const page = await openSite(t, { desktop: { platform: "MacIntel", architecture: "" } });
+  const picker = page.getByRole("dialog", { name: "Download for macOS" });
+  const trigger = page.locator("#download-btn");
+  for (const close of ["escape", "button"]) {
+    await expect(trigger).toHaveAccessibleName("Download for macOS");
+    await trigger.click();
+    await expect(picker).toBeVisible();
+    await expect(picker.getByRole("link", { name: "Apple silicon" })).toHaveAttribute(
+      "href",
+      bundled.urls["mac-arm64-dmg"],
+    );
+    await expect(picker.getByRole("link", { name: "Intel" })).toHaveAttribute(
+      "href",
+      bundled.urls["mac-x64-dmg"],
+    );
+    if (close === "escape") await page.keyboard.press("Escape");
+    else await picker.getByRole("button", { name: "Close" }).click();
+    await expect(picker).toBeHidden();
+    await expect(trigger).toBeFocused();
+    await expect(page).toHaveURL(origin + "/");
+  }
+  await expect(page.getByRole("link", { name: "Other platforms" })).toHaveAttribute(
+    "href",
+    "/download/",
+  );
+});
+
+test("existing installer bookmarks reach the download page", async (t) => {
+  const page = await openSite(t);
+  await page.goto("/docs/");
+  await page.goto("/#download");
+  await checkDownloads(page, bundled.urls["win-x64-exe"]);
+});
+
 test("The download button, installers and installation guide work with JavaScript disabled", async (t) => {
   const page = await openSite(t, { javaScriptEnabled: false });
-  await page.getByRole("link", { name: "Download Echo", exact: true }).click();
+  await checkTheme(page);
+  await checkHeroDownload(page, "/download/");
+  await page.getByText("Hold the release", { exact: true }).click();
+  await expect(page.getByText("Loftline 2.4 stays on staging", { exact: true })).toBeVisible();
+  await page.locator("#download-btn").click();
   await checkDownloads(page);
-  await page.getByRole("link", { name: /Installation guide/ }).click();
+  await page
+    .getByRole("link", { name: /Installation guide/i })
+    .first()
+    .click();
   await guide(page, "installation", "Install Echo");
+  await page.getByRole("link", { name: "Choose your installer" }).click();
+  await checkDownloads(page);
+});
+
+test("The repository link survives a GitHub outage on the homepage and 404", async (t) => {
+  const page = await openSite(t, { stars: null });
+  await checkTheme(page);
+  await page.goto("/404.html");
+  await expect(page.getByRole("heading", { name: "This orbit is empty." })).toBeVisible();
+  await checkTheme(page);
+  await page.getByRole("link", { name: "Back to Echo" }).click();
+  await expect(page).toHaveURL(origin + "/");
+});
+
+test("Tours and downloads fit narrow phones and the repository can show zero stars", async (t) => {
+  const page = await openSite(t, { stars: 0 });
+  await expect(page.locator(".nav-stars-count")).toHaveText("0");
+  const widths = [320, 375, 441, 640, 731, 768, 1024, 1221, 1440];
+  for (const width of widths) {
+    await page.setViewportSize({ width, height: 900 });
+    await checkWidth(page);
+    const clipped = await page
+      .locator(".provider-list li")
+      .evaluateAll((items) =>
+        items.filter((item) => item.scrollWidth > item.clientWidth).map((item) => item.textContent),
+      );
+    assert.deepEqual(clipped, [], "Clipped provider login text at " + width);
+  }
+  for (const tour of await page.locator(".tour").all()) {
+    for (const label of await tour.locator("label").all()) {
+      await label.click();
+      const image = tour.getByRole("link", {
+        name: "Open full image of " + (await label.textContent()),
+      });
+      await expect(image).toBeVisible();
+      await image.locator("img").evaluate((el: HTMLImageElement) => el.decode());
+    }
+  }
+  await page.goto("/download/");
+  await page.getByText("Verify your download").click();
+  for (const width of widths) {
+    await page.setViewportSize({ width, height: 900 });
+    await checkWidth(page);
+  }
+});
+
+test("Rehearse release decisions and copy installation commands locally", async (t) => {
+  const page = await openSite(t);
+  const capture = process.env.ECHO_SITE_SHOTS_DIR;
+  const rehearsal = page.getByRole("group", { name: "Try a rollout decision" });
+  await expect(rehearsal.getByRole("heading")).toHaveText("Kestrel starts the canary");
+  await rehearsal.getByText("Internal accounts first").click();
+  await expect(rehearsal.getByRole("heading")).toHaveText("Studio accounts get one more day");
+  await page.keyboard.press("ArrowRight");
+  await expect(rehearsal.getByRole("heading")).toHaveText("Loftline 2.4 stays on staging");
+  if (capture) {
+    for (const id of ["actions", "goals", "open"]) {
+      await page.locator("#" + id).evaluate((el) => el.scrollIntoView());
+      await page.evaluate(async () =>
+        Promise.all(
+          [...document.images]
+            .filter(
+              (el) =>
+                el.getBoundingClientRect().width > 0 &&
+                el.getBoundingClientRect().top < innerHeight &&
+                el.getBoundingClientRect().bottom > 0,
+            )
+            .map((img) => img.decode()),
+        ),
+      );
+      await page.screenshot({ path: join(capture, id + ".png"), scale: "css" });
+    }
+  }
+  function localClipboard() {
+    let last = "";
+    Object.defineProperty(navigator, "clipboard", {
+      value: {
+        writeText: async (value: string) => {
+          last = value;
+        },
+        readText: async () => last,
+      },
+    });
+  }
+  await page.evaluate(localClipboard);
+  await page.getByRole("button", { name: "Copy clone command" }).click();
+  assert.equal(
+    await page.evaluate(() => navigator.clipboard.readText()),
+    "git clone --recurse-submodules " + repository + ".git",
+  );
+  await page.goto("/download/");
+  await page.evaluate(localClipboard);
+  await page.getByText("Verify your download").click();
+  await page.getByRole("button", { name: "Copy checksum command" }).click();
+  assert.equal(
+    await page.evaluate(() => navigator.clipboard.readText()),
+    "sha256sum -c SHA256SUMS.txt --ignore-missing",
+  );
+});
+
+test("Every guide uses the shared dark theme, navigation and responsive frame", async (t) => {
+  const page = await openSite(t);
+  for (const name of navigation.pages.filter((name) => !name.startsWith("---"))) {
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.goto(name === "index" ? "/docs/" : "/docs/" + name + "/");
+    await checkTheme(page);
+    await expect(page.locator("#nd-sidebar")).toHaveCSS("background-color", "rgb(0, 0, 0)");
+    await expect(page.locator(".nav-stars-count")).toHaveText("1,234");
+    await checkWidth(page);
+    await page.setViewportSize({ width: 375, height: 900 });
+    await checkWidth(page);
+  }
 });

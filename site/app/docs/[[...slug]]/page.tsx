@@ -1,3 +1,4 @@
+import { ImageLink } from "@/app/ImageLink";
 import { notFound } from "next/navigation";
 import { DocsBody, DocsDescription, DocsPage, DocsTitle } from "fumadocs-ui/page";
 import defaultMdxComponents from "fumadocs-ui/mdx";
@@ -33,9 +34,18 @@ export default async function Page(props: Props) {
         <Content
           components={{
             ...defaultMdxComponents,
-            img: ({ src, alt }) => (
-              <img className="guide-shot" src={src} alt={alt} loading="lazy" decoding="async" />
-            ),
+            img: ({ src, alt }) => {
+              const image = (
+                <img className="guide-shot" src={src} alt={alt} loading="lazy" decoding="async" />
+              );
+              return typeof src === "string" && src.startsWith("/screenshots/") ? (
+                <ImageLink src={src} label={alt ?? "Echo"}>
+                  {image}
+                </ImageLink>
+              ) : (
+                image
+              );
+            },
           }}
         />
       </DocsBody>

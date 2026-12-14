@@ -9,6 +9,7 @@
     { "from": "packages/widget-sdk", "to": "packages/echo-widget-sdk" },
     { "from": "overlay/server/src/echo", "to": "apps/server/src/echo" },
     { "from": "overlay/web/src/echo", "to": "apps/web/src/echo" },
+    { "from": "overlay/web/src/components/chat/EchoComposerOptions.browser.test.tsx", "to": "apps/web/src/components/chat/EchoComposerOptions.browser.test.tsx" },
     { "from": "overlay/web/src/routes", "to": "apps/web/src/routes" },
     { "from": "overlay/branding/T3Wordmark.tsx", "to": "apps/web/src/components/T3Wordmark.tsx" },
     { "from": "overlay/branding/T3AppIcon.tsx", "to": "apps/web/src/components/T3AppIcon.tsx" },

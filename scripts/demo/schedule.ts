@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import type { Page } from "../../.build/t3code/apps/desktop/node_modules/playwright-core/index.d.ts";
-import { WORKERS } from "./story-script.ts";
+import { WORKERS } from "../offline/story/script.ts";
 
 const project = "loftline-viewport";
 const thread = WORKERS.benchmark.title;

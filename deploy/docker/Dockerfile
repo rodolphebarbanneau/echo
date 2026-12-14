@@ -1,10 +1,10 @@
 # syntax=docker/dockerfile:1
 # Match the Node version required by the pinned upstream workspace.
 ARG NODE_VERSION=26.14.0
-FROM node:${NODE_VERSION}-bookworm AS build
+FROM node:${NODE_VERSION}-bookworm AS overlay
 WORKDIR /src
 
-# overlay.ts creates a detached worktree from this Git repository. The host's
+# The overlay creates a detached worktree from this Git repository. The host's
 # submodule .git file points outside the submodule and cannot be copied here.
 COPY overlay/manifest.json overlay/
 RUN git init --quiet upstream/t3code \
@@ -16,8 +16,9 @@ COPY scripts/ scripts/
 COPY overlay/ overlay/
 COPY packages/ packages/
 COPY assets/ assets/
-RUN node scripts/overlay.ts apply --no-install \
-    && cp overlay/lock/pnpm-lock.yaml .build/t3code/pnpm-lock.yaml
+RUN node scripts/overlay/cli.ts apply --no-install
+
+FROM overlay AS build
 
 WORKDIR /src/.build/t3code
 RUN npm install --global "$(node -p "require('./package.json').packageManager")" \

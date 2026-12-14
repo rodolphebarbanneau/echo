@@ -1,351 +1,413 @@
 import type { Metadata } from "next";
-import { ArrowDownToLine, ArrowUpRight, ArrowRight } from "lucide-react";
-import { Downloads } from "./Downloads";
+import {
+  Activity,
+  ArrowRight,
+  ArrowUpRight,
+  Blocks,
+  Bot,
+  Box,
+  Braces,
+  CheckCheck,
+  CircleHelp,
+  Columns2,
+  Gauge,
+  Inbox,
+  LayoutDashboard,
+  MessagesSquare,
+  MonitorSmartphone,
+  Orbit,
+  PanelsTopLeft,
+  ShieldCheck,
+  SlidersHorizontal,
+  Target,
+  Workflow,
+} from "lucide-react";
+import { CopyCommand } from "./CopyCommand";
+import { SiteFooter } from "./SiteFooter";
+import { Providers } from "./Providers";
+import { downloadPage } from "../downloads";
+import { RolloutDecision } from "./RolloutDecision";
+import { HeroDownloads } from "./Downloads";
+import { ImageLink } from "./ImageLink";
+import { OrbitPaths } from "./OrbitPaths";
+import { ProductTour } from "./ProductTour";
 import { repository } from "../lib/releases";
 import "./home.css";
 
 export const metadata: Metadata = { alternates: { canonical: "/" } };
 
-function Mark() {
+function Introduction() {
   return (
-    <a className="echo-brand" href="/">
-      <img src="/brand/echo-mark.svg" width={28} height={28} alt="" />
-      Echo
-    </a>
-  );
-}
-
-type Slide = [file: string, label: string, alt: string, caption: string];
-
-// The controls work before hydration, with arrow keys and with scripts disabled.
-function Tour({ title, name, slides }: { title: string; name: string; slides: Slide[] }) {
-  return (
-    <fieldset className="tour">
-      <legend className="visually-hidden">{title}</legend>
-      {slides.map(([file, label, alt, caption], index) => {
-        const id = name + "-" + file;
-        const src = "/screenshots/" + file + ".webp";
-        const preload = name === "overview" && index === 0;
-        return (
-          <div key={id} className="slide">
-            <input
-              type="radio"
-              className="visually-hidden"
-              defaultChecked={!index}
-              id={id}
-              name={name}
-            />
-            <label htmlFor={id}>{label}</label>
-            <figure>
-              <a href={src} className="frame" aria-label={"Open full image of " + label}>
-                <img
-                  src={src}
-                  srcSet={"/responsive/" + file + ".webp 800w, " + src + " 2880w"}
-                  sizes="(max-width: 1190px) 94vw, 1120px"
-                  width={2880}
-                  height={1800}
-                  alt={alt}
-                  loading={preload ? "eager" : "lazy"}
-                  fetchPriority={preload ? "high" : "auto"}
-                />
-              </a>
-              <figcaption>{caption}</figcaption>
-            </figure>
-          </div>
-        );
-      })}
-    </fieldset>
-  );
-}
-
-function Rings() {
-  return (
-    <svg className="rings" viewBox="0 0 1440 820" aria-hidden="true" fill="none">
-      <g transform="rotate(-16 720 510)">
-        {[0, 1, 2, 3].map((i) => (
-          <ellipse
-            key={i}
-            cx="720"
-            cy="510"
-            rx={566 + i * 112}
-            ry={270 + i * 75}
-            stroke="#ffffff"
-            opacity={0.115 - i * 0.019}
-          />
-        ))}
-        <path d="M154 510a566 270 0 0 1 124-169" stroke="#fdad00" opacity=".8" />
-        <circle cx="154" cy="510" r="5" fill="#fdad00" />
-        <path d="M1398 510a678 345 0 0 0-98-179" stroke="#377bff" opacity=".9" />
-        <rect
-          x="1393"
-          y="505"
-          width="10"
-          height="10"
-          transform="rotate(16 1398 510)"
-          fill="#377bff"
+    <section className="hero">
+      <div className="hero-copy container">
+        <OrbitPaths />
+        <h1>
+          Set the goal.
+          <br />
+          Answer what matters.
+        </h1>
+        <p>
+          Coordinate Claude Code, Codex and other coding agents across projects and machines. Bring
+          your own subscription and review decisions in one inbox.
+        </p>
+        <HeroDownloads />
+      </div>
+      <div className="container" id="product">
+        <ProductTour
+          title="Explore the workspace"
+          name="overview"
+          slides={[
+            [
+              "orbit",
+              "Orbit",
+              Orbit,
+              "Orbit with Loftline’s three pending decisions expanded and five other Spaces in view",
+              "Rings show goal progress. Select a Space’s name to see which decisions need you without leaving the overview.",
+            ],
+            [
+              "space",
+              "Spaces",
+              Box,
+              "Loftline projects, individual checks and release goals",
+              "Open Loftline to bring the renderer and its release tools into one Space. Each project keeps its own threads.",
+            ],
+            [
+              "approval",
+              "Actions",
+              Inbox,
+              "Request to start the Loftline rollout with evidence and three possible responses",
+              "Open a pending decision to see the request, the evidence and what each answer will do.",
+            ],
+            [
+              "goal",
+              "Goals",
+              Target,
+              "Release goal with its checks and supporting evidence",
+              "See which checks have proof and what’s still missing before the release.",
+            ],
+            [
+              "board",
+              "Boards",
+              LayoutDashboard,
+              "Root Board holding widgets for current work and waiting decisions",
+              "Switch from Orbit to a Board for a closer look at work in progress, decisions and recent results.",
+            ],
+          ]}
         />
-        <circle cx="720" cy="90" r="3" fill="#ff5435" />
-      </g>
-    </svg>
+      </div>
+    </section>
   );
 }
 
-export default function Home() {
+function Actions() {
   return (
-    <div className="home">
-      <a className="skip" href="#content">
-        Skip to content
-      </a>
-      <header>
-        <Mark />
-        <nav aria-label="Main">
-          <a className="wide" href="#product">
-            Product
-          </a>
-          <a href="/docs/">Docs</a>
-          <a href={repository}>
-            GitHub <ArrowUpRight size={14} />
-          </a>
-          <a href="#download" className="white">
-            Download
-          </a>
-        </nav>
-      </header>
-      <main id="content">
-        <section className="hero">
-          <Rings />
-          <h1>
-            Set the goal.
-            <br />
-            <span>Answer what matters.</span>
-          </h1>
-          <p>
-            Echo coordinates coding agents across projects and machines. Group work into Spaces and
-            get the decisions that need your attention in one queue.
-          </p>
-          <div className="links">
-            <a className="solid" href="#download" id="download-btn">
-              <ArrowDownToLine size={17} /> Download Echo
-            </a>
-            <a className="outline" href="/docs/getting-started/">
-              Get started <ArrowRight size={16} />
+    <section id="actions" className="feature">
+      <div className="container">
+        <div className="feature-heading">
+          <div>
+            <span className="kicker">
+              <Inbox aria-hidden />
+              Actions
+            </span>
+            <h2>
+              Ready to roll out
+              <br />
+              Loftline 2.4?
+            </h2>
+          </div>
+          <div>
+            <p>
+              Approvals, questions, reviews and failed runs share one inbox. The renderer passed its
+              benchmark, but the rate limiter failed under load. How much traffic would you send?
+            </p>
+            <a className="text-link" href="/docs/actions/">
+              How Actions work <ArrowRight aria-hidden />
             </a>
           </div>
-        </section>
+        </div>
+        <ProductTour
+          title="Explore an Action"
+          name="decision"
+          slides={[
+            [
+              "approval",
+              "Review",
+              ShieldCheck,
+              "Loftline release decision with frame times and rollout options",
+              "Inspect the results from 500 frames. The mean is below the 12 ms target, but the slowest frames still need a closer look.",
+            ],
+            [
+              "ask-first",
+              "Ask first",
+              CircleHelp,
+              "Question and reply about unsaved edits during rollback",
+              "What happens to unsaved work? The staging rollback preserved edits across 200 sessions. The decision stays open while you ask.",
+            ],
+            [
+              "questions",
+              "Answer",
+              SlidersHorizontal,
+              "Kestrel rollout questions about traffic and the observation window",
+              "Choose a 10% rollout in Kestrel. Set a 30-minute observation window and require another review before sending more traffic.",
+            ],
+            [
+              "activity",
+              "Follow up",
+              Activity,
+              "Orchestrator activity with worker reports and follow-ups",
+              "Your answer goes back to the worker. Follow its next update in Activity, or revisit the decision in your Action history.",
+            ],
+          ]}
+        />
+        <RolloutDecision />
+      </div>
+    </section>
+  );
+}
 
-        <section id="product">
-          <Tour
-            title="Explore the workspace"
-            name="overview"
-            slides={[
-              [
-                "orbit",
-                "Orbit",
-                "Spaces, pending decisions and goal rings in Orbit",
-                "Start at Root. Orbit shows what needs you across Spaces. Cluster related Spaces to see them together.",
-              ],
-              [
-                "space",
-                "Spaces",
-                "Work in one Space with its projects and goals",
-                "Bring the renderer and its release tools into Loftline. A Space keeps related Projects, threads and Goals together.",
-              ],
-              [
-                "board",
-                "Boards",
-                "A workspace Board with multiple widgets",
-                "Switch to a Board to see work in progress, decisions and recent results side by side.",
-              ],
-            ]}
-          />
-        </section>
-
-        <section id="goals" className="story">
-          <div className="eyebrow">
-            <span className="signal" />
-            From a goal to a release
+function Work() {
+  return (
+    <section id="goals" className="feature">
+      <div className="container">
+        <div className="feature-heading">
+          <div>
+            <span className="kicker">
+              <Target aria-hidden />
+              Goals and evidence
+            </span>
+            <h2>
+              What would prove
+              <br />
+              it’s ready?
+            </h2>
           </div>
-          <h2>What would prove it’s ready?</h2>
-          <div className="sequence">
-            <article>
-              <h3>Define the outcome</h3>
-              <p>
-                In Loftline, set a Goal for the next renderer release. Add checks for passing tests
-                and a benchmark run with zero new allocations.
-              </p>
-            </article>
-            <article>
-              <h3>Follow the work</h3>
-              <p>
-                The Orchestrator can delegate profiling to one worker and tests to another. Open
-                Activity for their reports and follow-ups, or step into a blocked thread.
-              </p>
-            </article>
-            <article>
-              <h3>Inspect the evidence</h3>
-              <p>
-                A worker can finish while a check is still open. Look at the benchmark numbers and
-                review the remaining checks before you ship.
-              </p>
-            </article>
+          <div>
+            <p>
+              An agent can finish its turn while your goal is still open. Define checks for the
+              outcome you want and inspect the evidence behind each one.
+            </p>
+            <a className="text-link" href="/docs/goals/">
+              Define your first goal <ArrowRight aria-hidden />
+            </a>
           </div>
-          <Tour
+        </div>
+        <div className="workflow">
+          <ol>
+            <li>
+              <Gauge />
+              <h3>Set a measurable target</h3>
+              <p>
+                Keep the renderer under 12 ms per frame on average. Add that check to the release
+                goal in Loftline.
+              </p>
+            </li>
+            <li>
+              <Workflow />
+              <h3>Delegate the work</h3>
+              <p>
+                The Orchestrator can assign profiling and tests to separate workers. Follow each
+                thread or ask for a summary.
+              </p>
+            </li>
+            <li>
+              <CheckCheck />
+              <h3>Verify the result</h3>
+              <p>
+                Frame time fell from 19.4 to 11.2 ms. Review the report, confirm the check and
+                follow up on any blockers.
+              </p>
+            </li>
+          </ol>
+          <ProductTour
             title="Track a release"
             name="release"
             slides={[
               [
                 "goal",
                 "Goal checks",
+                Target,
                 "Goal detail with checks and progress",
-                "Define completion with checks you can inspect or verify automatically.",
+                "The release stays open until all required checks are met.",
               ],
               [
                 "orchestrator",
                 "Orchestrator",
-                "Conversation with the Orchestrator",
+                Bot,
+                "Conversation with the Orchestrator about release progress",
                 "Ask for progress in the Space where the work started.",
               ],
               [
-                "activity",
-                "Activity",
-                "Orchestrator activity and worker updates",
-                "Trace a decision back to the work behind it.",
+                "worker",
+                "Worker",
+                MessagesSquare,
+                "A worker thread reporting work in the release Space",
+                "Open the thread to inspect a report or help a blocked worker.",
               ],
             ]}
           />
-        </section>
+        </div>
+      </div>
+    </section>
+  );
+}
 
-        <section id="actions" className="story amber">
-          <div className="eyebrow">
-            <span className="signal" />
-            Waiting on you
+function Boards() {
+  return (
+    <section className="feature" id="boards">
+      <div className="container">
+        <div className="feature-heading">
+          <div>
+            <span className="kicker">
+              <PanelsTopLeft aria-hidden />
+              Boards and widgets
+            </span>
+            <h2>
+              Your view of
+              <br />
+              the release.
+            </h2>
           </div>
-          <h2>Publish now, or hold the release?</h2>
-          <p>
-            Approvals, questions, reviews and failed runs arrive as Actions. Check the evidence, ask
-            for context and return to the same decision. Your answer tells the worker how to
-            continue.
-          </p>
-          <Tour
-            title="Explore an Action"
-            name="decision"
-            slides={[
-              [
-                "approval",
-                "Review",
-                "Release approval with evidence and choices",
-                "Inspect the test results and the exact operation awaiting approval.",
-              ],
-              [
-                "ask-first",
-                "Ask first",
-                "An open Action with a question for the Orchestrator",
-                "Ask about the risk without answering the Action or losing your place.",
-              ],
-              [
-                "questions",
-                "Answer",
-                "Rollout questions with options and a custom answer",
-                "For Kestrel’s rollout, choose a traffic percentage or specify your own. Review the answers before sending.",
-              ],
-            ]}
-          />
-          <a href="/docs/actions/">
-            How Actions work <ArrowRight size={16} />
-          </a>
-        </section>
+          <div>
+            <p>
+              Keep decisions beside progress, build a second Board for operations, or switch back to
+              Orbit. Reuse a widget anywhere you need the same view.
+            </p>
+            <a className="text-link" href="/docs/boards/">
+              Build a Board <ArrowRight aria-hidden />
+            </a>
+          </div>
+        </div>
+        <ProductTour
+          title="Customize a Board"
+          name="boards"
+          slides={[
+            [
+              "space-board",
+              "Space Board",
+              LayoutDashboard,
+              "A Board with widgets for Loftline",
+              "See release checks and decisions together in one Space.",
+            ],
+            [
+              "edit-board",
+              "Edit layout",
+              Columns2,
+              "Widget layout controls for the Board",
+              "Move, stack and resize widgets. The layout adapts to a narrower window.",
+            ],
+            [
+              "widget-studio",
+              "Widget Studio",
+              Blocks,
+              "Custom widget in Widget Studio",
+              "Build a widget and review its permissions before adding it to a Board.",
+            ],
+          ]}
+        />
+      </div>
+    </section>
+  );
+}
 
-        <section className="story">
-          <div className="eyebrow">
-            <span className="signal" />
-            Boards and widgets
+function Ownership() {
+  return (
+    <section id="open" className="feature">
+      <div className="container">
+        <div className="machines">
+          <div>
+            <span className="kicker">
+              <MonitorSmartphone aria-hidden />
+              Workspaces
+            </span>
+            <h2>
+              Run it at your desk.
+              <br />
+              Answer on the go.
+            </h2>
+            <p>
+              Host Echo on your computer or a server, or connect to an existing workspace. Link the
+              machines that run your projects.
+            </p>
+            <p>
+              Review an Action from your phone or browser. You control access to the workspace
+              separately from permission to run work on a machine.
+            </p>
+            <a className="text-link" href="/docs/machines/">
+              Connect your machines <ArrowRight aria-hidden />
+            </a>
           </div>
-          <h2>Keep your own view of the work.</h2>
-          <p>
-            Start with the default Board or a blank canvas. Stack widgets, change their size and
-            reuse them across Boards. Build a custom widget in Widget Studio when you need a
-            different view.
-          </p>
-          <Tour
-            title="Customize a Board"
-            name="boards"
-            slides={[
-              [
-                "space-board",
-                "Space Board",
-                "Widgets focused on one Space",
-                "Keep release checks and decisions together in a Space.",
-              ],
-              [
-                "edit-board",
-                "Edit layout",
-                "Widget layout controls in edit mode",
-                "Move and resize widgets. The layout adapts to a narrower window.",
-              ],
-              [
-                "widget-studio",
-                "Widget Studio",
-                "Custom widget in Widget Studio",
-                "Review the widget’s permissions before adding it to a Board.",
-              ],
-            ]}
-          />
-        </section>
-
-        <section id="open" className="story ownership">
-          <div className="eyebrow">
-            <span className="signal" />
-            Open source
-          </div>
-          <h2>You choose where it runs.</h2>
-          <div className="machines">
-            <a href="/screenshots/mobile.webp">
+          <div className="devices">
+            <ImageLink src="/screenshots/environments.webp" label="Environments">
               <img
-                src="/screenshots/mobile.webp"
-                alt="Echo workspace accessed from a phone"
+                src="/screenshots/environments.webp"
+                srcSet="/responsive/environments.webp 800w, /screenshots/environments.webp 2880w"
+                sizes="(max-width: 860px) 80vw, 510px"
+                alt="Machines in Echo’s environment settings"
+                width="2880"
+                height="1800"
                 loading="lazy"
               />
-            </a>
-            <div>
-              <h3>One workspace, several machines</h3>
-              <p>
-                Host Echo on your computer or a server, or connect to a workspace that already
-                exists. Link the machines that run your Projects.
-              </p>
-              <a href="/docs/workspaces/">
-                Set up a workspace <ArrowRight size={15} />
-              </a>
-              <h3>Separate access from execution</h3>
-              <p>
-                Answer an Action from a browser or phone. Choose who can access the workspace and
-                separately authorize machines to execute work.
-              </p>
-              <a href="/docs/machines/">
-                Connect devices and machines <ArrowRight size={15} />
-              </a>
-              <h3 id="harnesses">Bring your coding agents</h3>
-              <p>
-                Built on <a href="https://github.com/pingdotgg/t3code">T3 Code</a>, Echo keeps
-                native threads, worktrees and provider settings. Use Claude Code or Codex for
-                orchestration. Providers can receive prompts and code under your account’s terms and
-                limits.
-              </p>
-              <a href="/docs/providers/">
-                Configure providers <ArrowRight size={15} />
-              </a>
-            </div>
+            </ImageLink>
+            <ImageLink src="/screenshots/mobile.webp" label="Mobile approval">
+              <img
+                src="/screenshots/mobile.webp"
+                alt="Rollout approval on a phone"
+                width="1170"
+                height="2532"
+                loading="lazy"
+              />
+            </ImageLink>
           </div>
-        </section>
-        <Downloads />
+        </div>
+        <div className="ownership">
+          <div>
+            <h3>
+              <Bot />
+              Built on T3 Code
+            </h3>
+            <p>
+              Keep your projects, threads, worktrees and provider settings together. Echo adds
+              shared goals and an inbox for decisions across projects.
+            </p>
+            <a className="text-link" href="/docs/#if-you-already-use-t3-code">
+              Coming from T3 Code <ArrowRight />
+            </a>
+          </div>
+          <div>
+            <h3>
+              <Braces />
+              Open source under MIT
+            </h3>
+            <p>
+              Inspect how Echo handles decisions, run the demo with simulated replies or build it
+              yourself.
+            </p>
+            <CopyCommand
+              command={"git clone --recurse-submodules " + repository + ".git"}
+              label="Copy clone command"
+            />
+            <a className="text-link" href={repository}>
+              View source on GitHub <ArrowUpRight />
+            </a>
+          </div>
+        </div>
+      </div>
+    </section>
+  );
+}
+
+export default function Home() {
+  return (
+    <div className="home">
+      <main>
+        <Introduction />
+        <Providers />
+        <Actions />
+        <Work />
+        <Boards />
+        <Ownership />
       </main>
-      <footer>
-        <Mark />
-        <nav aria-label="Footer">
-          <a href="/docs/">Documentation</a>
-          <a href={repository}>Source</a>
-          <a href={repository + "/issues"}>Issues</a>
-        </nav>
-      </footer>
+      <SiteFooter />
       <script
         type="application/ld+json"
         dangerouslySetInnerHTML={{
@@ -356,7 +418,7 @@ export default function Home() {
             url: "https://echo.brbnn.com/",
             applicationCategory: "DeveloperApplication",
             operatingSystem: "macOS, Windows, Linux",
-            downloadUrl: "https://echo.brbnn.com/#download",
+            downloadUrl: "https://echo.brbnn.com" + downloadPage,
             codeRepository: repository,
             description:
               "Coordinate coding agents across projects and machines and review the decisions that need your attention.",

@@ -69,7 +69,7 @@ export function ServerGuide({ name, pair }: { name: string; pair: () => void }) 
                 </p>
                 <code
                   className={code}
-                >{`node scripts/provision-workspace.ts --host ${target} --instance ${instance} --name '${label}' --origin ${origin} --port ${port} --apply`}</code>
+                >{`npm run workspace:provision -- --host ${target} --instance ${instance} --name '${label}' --origin ${origin} --port ${port} --apply`}</code>
               </>
             ) : (
               <p role="alert">Use an SSH host alias or user@host.</p>

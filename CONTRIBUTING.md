@@ -15,15 +15,33 @@ Use **workspace** for the installation, **host** for the computer running it, **
 
 Prefer domain folders, PascalCase component or class files, lower camel case functions, `use` for hooks and colocated `.test.ts(x)` files. Use `find` for optional lookup, `select` for derived data and `ensure` for get-or-create. Reserve Echo prefixes for product or integration boundaries. Treat wire strings, bookmarks, database keys, permissions, stored layouts and widget imports as contracts. Append migrations and exercise both fresh and existing data. Preserve history and never replay uncertain external operations automatically.
 
+## Repository tooling
+
+Run public commands through `package.json` from the repository root. Organize `scripts/` by responsibility. Keep helpers with their callers and reserve `scripts/shared/` for infrastructure used in multiple domains.
+
+| Responsibility | Location | Common command |
+| --- | --- | --- |
+| Development and production builds | `scripts/app/` | `npm run build:app` |
+| Native worktree, copies, patches and upgrades | `scripts/overlay/` | `npm run overlay:check` |
+| Installers, icons and update manifests | `scripts/desktop/` | `npm run build:desktop` |
+| Provisioning and migration | `scripts/workspace/` | `npm run migrate:spaces` |
+| Sample data and guided screenshots | `scripts/demo/`, `scripts/capture/` | `npm run demo`, `npm run capture` |
+| Isolated server and simulated providers | `scripts/offline/` | `npm run smoke` |
+| Source checks and measurements | `scripts/quality/`, `scripts/performance/` | `npm run check:architecture` |
+| Cross-application scenarios and regression checks | [tests/](tests/README.md) | `npm test` |
+
+The root TypeScript project checks tools, browser scenarios and evaluations. The offline project extends it without DOM globals so injected server code is checked against Node’s APIs. Both use the pinned toolchain from `npm run overlay:apply`. Run `npm run tc` to check both projects and the application.
+
 ## Verify a change
 
-Read [offline testing](scripts/TESTING.md) before launching a fixture. Install browser binaries before the offline stage. Never point a migration or test at a user's workspace.
+Read [offline testing](tests/README.md) before launching a fixture. Install browser binaries before the offline stage. Never point a migration or test at a user's workspace.
 
 ```sh
+npm run test:upstream
 npm run overlay:check
 npm run check:architecture
 npm run check:branding
-node scripts/run-in-build.ts --filter t3 build
+npm run build:app
 npm run tc
 npm run fmt:check
 npm run lint
@@ -42,6 +60,6 @@ Use [evaluation methodology](evals/README.md) to interpret synthetic analysis re
 
 ## Website
 
-Run `npm ci` in `site/`. To refresh real product captures, run `node scripts/capture.ts` from the repository root after building the application. Review each image for real names, paths and secrets. From `site/`, run `npm test`, `npm run build`, `npm run check` and `npm run test:browser` with Chromium installed. The deployable artifact is `site/out/`. The fallback installer list must name a complete public release. Update it only after confirming the published assets.
+Run `npm ci` in `site/`. To refresh real product captures, run `npm run capture` from the repository root after building the application. Review each image for real names, paths and secrets. From the repository root, run `npm --prefix site test`, `npm --prefix site run build`, `npm --prefix site run check` and `npm --prefix site run test:browser` with Chromium installed. The deployable artifact is `site/out/`. The fallback installer list must name a complete public release. Update it only after confirming the published assets.
 
 Keep reviews focused and include verified behavior, fixtures, known limits and any upgrade implications. Report sensitive issues under the [security policy](SECURITY.md).

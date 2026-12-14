@@ -2,9 +2,15 @@ interface PlatformHint {
   userAgent?: string;
   platform?: string;
   maxTouchPoints?: number;
+  userAgentData?: {
+    mobile?: boolean;
+    getHighEntropyValues?: (keys: string[]) => Promise<{ architecture?: string; bitness?: string }>;
+  };
 }
 
-interface Platform {
+export const downloadPage = "/download/";
+
+export interface Platform {
   os: "win" | "mac" | "linux" | "unknown";
   arch: "arm64" | "x64" | null;
   label: string;
@@ -16,31 +22,54 @@ export function detectPlatform({
   userAgent = "",
   platform = "",
   maxTouchPoints = 0,
+  userAgentData,
 }: PlatformHint): Platform {
   const raw = `${userAgent} ${platform}`.toLowerCase();
   const unknown: Platform = { os: "unknown", arch: null, label: "Choose an installer" };
   if (
+    userAgentData?.mobile ||
     /android|iphone|ipad|ipod|mobile|cros/.test(raw) ||
     (raw.includes("mac") && maxTouchPoints > 1)
   ) {
     return unknown;
   }
   if (/windows|win32|win64/.test(raw)) {
-    const arch = /arm|aarch/.test(raw)
+    const arch = /arm64|aarch64/.test(raw)
       ? "arm64"
-      : /x64|x86_64|amd64|win64/.test(raw)
+      : !/arm|aarch/.test(raw) && /x64|x86_64|amd64|win64/.test(raw)
         ? "x64"
         : null;
     return { os: "win", arch, label: "Download for Windows" };
   }
   if (raw.includes("mac")) {
-    return { os: "mac", arch: null, label: "Download for macOS" };
+    const arch = /aarch64|arm64/.test(raw) ? "arm64" : null;
+    return { os: "mac", arch, label: "Download for macOS" };
   }
   if (raw.includes("linux")) {
     const arch = /aarch64|arm64/.test(raw) ? "arm64" : /x86_64|amd64|x64/.test(raw) ? "x64" : null;
     return { os: "linux", arch, label: "Download for Linux" };
   }
   return unknown;
+}
+
+// Chromium may report x64 on ARM devices in its reduced user agent. Resolve the
+// actual CPU first so a transient x64 link is never offered while hints load.
+export async function resolvePlatform(browser: PlatformHint): Promise<Platform> {
+  const platform = detectPlatform(browser);
+  const hints = browser.userAgentData;
+  if (platform.os === "unknown" || !hints?.getHighEntropyValues) return platform;
+  try {
+    const { architecture, bitness } = await hints.getHighEntropyValues(["architecture", "bitness"]);
+    const arch =
+      architecture === "arm" || architecture === "arm64"
+        ? "arm64"
+        : architecture === "x86" || architecture === "x86_64"
+          ? "x64"
+          : null;
+    return { ...platform, arch: bitness === "64" ? arch : null };
+  } catch {
+    return { ...platform, arch: null };
+  }
 }
 
 interface ReleaseAsset {
@@ -67,8 +96,8 @@ export function installerUrls(assets: readonly ReleaseAsset[]) {
 export type InstallerUrls = ReturnType<typeof installerUrls>;
 
 export function primaryInstaller(urls: InstallerUrls, { os, arch }: Pick<Platform, "os" | "arch">) {
-  if (arch === null || os === "unknown") return "#download";
-  if (os === "win") return (arch === "x64" && urls["win-x64-exe"]) || "#download";
-  if (os === "mac") return urls[`mac-${arch}-dmg`] || "#download";
-  return urls[`linux-${arch}-appimage`] || "#download";
+  if (arch === null || os === "unknown") return null;
+  if (os === "win") return arch === "x64" ? urls["win-x64-exe"] : null;
+  if (os === "mac") return urls[`mac-${arch}-dmg`];
+  return urls[`linux-${arch}-appimage`];
 }

@@ -65,33 +65,33 @@ jobs:
           vp --version
 
       - name: Verify the isolated upstream candidate inputs
-        run: node --test scripts/sync-upstream.test.ts
+        run: npm run test:upstream
 
       - name: Apply Echo overlay and install workspace
-        run: node scripts/overlay.ts apply
+        run: npm run overlay:apply
 
       - name: Verify branding & desktop identity hygiene
-        run: node scripts/check-branding.ts
+        run: npm run check:branding
 
       - name: Verify overlay patch budget & boundary
         run: |
-          node scripts/overlay.ts check
-          node scripts/check-architecture.ts
-          node scripts/overlay.ts inventory > .build/overlay-inventory.json
+          npm run overlay:check
+          npm run check:architecture
+          npm run --silent overlay:inventory > .build/overlay-inventory.json
 
       - name: Build Echo server and web bundle
         run: |
-          node scripts/run-in-build.ts --filter t3 build
+          npm run build:app
           node scripts/performance/bundle.ts --out .build/bundle-metrics.json
 
       - name: Check formatting of maintained TypeScript
         run: npm run fmt:check
 
       - name: Run Echo strict lint gate
-        run: node scripts/lint.ts
+        run: npm run lint
 
       - name: Typecheck Echo packages, web, server, and desktop
-        run: node scripts/run-in-build.ts tc
+        run: npm run tc
 
       - name: Install Electron and Chromium before the offline tests
         run: |
@@ -99,21 +99,19 @@ jobs:
           node .build/t3code/apps/web/node_modules/playwright/cli.js install chromium
 
       - name: Run offline isolation, unit, invariant, scenario, and sandbox tests
-        run: bash scripts/ci-offline.sh node scripts/run-in-build.ts test
+        run: bash .github/scripts/run-offline.sh node tests/run.ts
 
       - name: Run synthetic orchestrator evals
-        run: bash scripts/ci-offline.sh node scripts/run-in-build.ts evals
+        run: bash .github/scripts/run-offline.sh node tests/run.ts evals
 
-      - name: Verify offline Master and service startup
-        run: |
-          bash scripts/ci-offline.sh node scripts/verify-live-smoke.ts
-          bash scripts/ci-offline.sh node --test scripts/service.test.ts
+      - name: Verify offline Master startup
+        run: bash .github/scripts/run-offline.sh node tests/server/smoke.ts
 
       - name: Verify native sidebar, command palette and shortcut integration
-        run: bash scripts/ci-offline.sh node scripts/run-in-build.ts test:native
+        run: bash .github/scripts/run-offline.sh node tests/run.ts native
 
       - name: Run browser end-to-end suite and seeded demo regression
         run: |
-          bash scripts/ci-offline.sh node scripts/test-e2e.ts
-          bash scripts/ci-offline.sh node scripts/test-demo.ts
-          bash scripts/ci-offline.sh node scripts/test-workspaces.ts
+          bash .github/scripts/run-offline.sh node tests/e2e/run.ts
+          bash .github/scripts/run-offline.sh node tests/demo/run.ts
+          bash .github/scripts/run-offline.sh node tests/workspaces/run.ts

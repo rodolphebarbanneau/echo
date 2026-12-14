@@ -188,6 +188,25 @@
   }
 }
 
+/* The header icon and digit share a column. The body already has room for the
+   scrollbar, so opening a longer list must not shift that column to the left. */
+:is([data-pending-user-input-options], [data-echo-action-options]) {
+  & [data-composer-banner-row] {
+    padding-inline-end: calc(5 * var(--spacing));
+  }
+
+  & [data-slot="scroll-area-viewport"] > div {
+    padding-inline-end: var(--spacing);
+  }
+
+  & button[aria-pressed] > span:has(> kbd) {
+    min-width: var(--composer-banner-icon-column);
+    justify-content: center;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+}
+
 /* The native setup action uses a full label even when the model picker is collapsed.
    Let translated labels wrap within the space between Attach and the send controls. */
 [data-chat-composer-footer-controls] [data-chat-provider-unavailable] {

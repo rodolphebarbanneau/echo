@@ -9,7 +9,7 @@ A workspace host runs one Echo database and a dedicated T3 Code environment. Kee
 **From a trusted SSH client** you can run the following command from a clean Echo release checkout. The client needs Node.js, Docker CLI and an existing SSH destination with verified host keys and Docker access. Configure your HTTPS reverse proxy to forward HTTP and WebSocket traffic to the selected loopback port on that server.
 
 ```bash
-node scripts/provision-workspace.ts --host user@server --name Personal --origin https://echo.example.com --port 3773 --apply
+npm run workspace:provision -- --host user@server --name Personal --origin https://echo.example.com --port 3773 --apply
 ```
 
 Omit `--apply` for a dry run. The installer builds the image over Docker’s SSH transport, creates an isolated container and volume, and compares the T3 identity on the public URL with the one inside the container. It prints a separate pairing command to run privately. If the proxy is unavailable, keep the printed instance name and repeat the command using `--verify --instance echo-…` in place of `--apply`. The check never replaces the existing installation. Each additional workspace needs a different origin and loopback port.
@@ -43,7 +43,7 @@ from the repository root.
 ```bash
 git submodule update --init --depth=1 upstream/t3code
 npm run overlay:apply
-node scripts/run-in-build.ts --filter t3 build
+npm run build:app
 ```
 
 The unit runs as the dedicated `echo` account. Create that system user with home

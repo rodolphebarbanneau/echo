@@ -1,9 +1,0 @@
-{
-  "extends": "./tsconfig.json",
-  "compilerOptions": {
-    "lib": ["ESNext"]
-  },
-  "include": ["fixture-*.ts", "demo/story-composition.ts", "demo/story-adapter.ts"],
-  "files": [],
-  "exclude": ["fixture-workspace.ts"]
-}

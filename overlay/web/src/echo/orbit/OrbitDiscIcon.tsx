@@ -1,7 +1,11 @@
 import { SpaceIcon } from "../components/SpaceIcon";
 import type { OrbitSpaceModel } from "./orbitTypes";
 
-/** Photos fill the disc at every zoom level. Glyphs keep their inset and legible minimum. */
+// The native monogram draws text at 8.25/16 of its tile. At 64% the letters
+// match Orbit's automatic initials (33% of the disc diameter).
+const discScale = { image: 1, monogram: 0.64, lucide: 0.5, emoji: 0.5 };
+
+/** Only photos reach the rim. Scale glyphs with the disc, including during zoom. */
 export function OrbitDiscIcon({
   space,
   diameter,
@@ -9,8 +13,13 @@ export function OrbitDiscIcon({
   readonly space: OrbitSpaceModel;
   readonly diameter: number;
 }) {
-  if (!space.record?.icon) return <span>{space.initials}</span>;
-  const size =
-    space.record.icon.kind === "image" ? diameter : Math.max(14, Math.round(diameter * 0.78));
-  return <SpaceIcon space={space.record} size={size} />;
+  const record = space.record;
+  if (!record?.icon) return <span>{space.initials}</span>;
+  return (
+    <SpaceIcon
+      space={record}
+      size={diameter * discScale[record.icon.kind]}
+      fallback={space.initials}
+    />
+  );
 }

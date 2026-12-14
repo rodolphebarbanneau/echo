@@ -2,9 +2,9 @@
 
 **Coordinate coding agents across projects and machines.** Set a goal, review the evidence and answer the decisions that need you. Echo is an open-source desktop app and self-hosted server built on [T3 Code](https://github.com/pingdotgg/t3code).
 
-[Download Echo](https://echo.brbnn.com/#download) · [Get started](https://echo.brbnn.com/docs/getting-started/) · [Documentation](https://echo.brbnn.com/docs/) · [Changelog](CHANGELOG.md)
+[Download Echo](https://echo.brbnn.com/download/) · [Get started](https://echo.brbnn.com/docs/getting-started/) · [Documentation](https://echo.brbnn.com/docs/) · [Changelog](CHANGELOG.md)
 
-[![Orbit showing Spaces, Goal progress and decisions across a workspace](assets/readme-banner.png)](https://echo.brbnn.com/#product)
+[![Orbit showing Loftline’s pending decisions alongside five other Spaces](assets/readme-banner.png)](https://echo.brbnn.com/#product)
 
 ## Try a release workflow
 
@@ -28,7 +28,7 @@ git clone https://github.com/rodolphebarbanneau/echo.git
 cd echo
 git submodule update --init upstream/t3code
 npm run overlay:apply
-node scripts/run-in-build.ts --filter t3 build
+npm run build:app
 npm run demo -- --fresh
 ```
 

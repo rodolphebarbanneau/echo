@@ -1,0 +1,214 @@
+.downloads {
+  position: relative;
+  isolation: isolate;
+  min-height: calc(100svh - var(--site-header-height) - 98px);
+  padding-block: clamp(56px, 7vw, 92px) 72px;
+}
+.downloads::before {
+  content: "";
+  position: absolute;
+  z-index: -1;
+  inset: 0 0 auto;
+  height: 320px;
+  background-image:
+    linear-gradient(to right, rgb(255 255 255 / 3%) 1px, transparent 1px),
+    linear-gradient(to bottom, rgb(255 255 255 / 3%) 1px, transparent 1px);
+  background-size: 48px 48px;
+  background-position: center;
+  mask-image: radial-gradient(ellipse at 50% 20%, black, transparent 70%);
+}
+.downloads > .container {
+  max-width: 930px;
+}
+.download-heading,
+.download-meta,
+.downloads a,
+.installer-group h2,
+.installer-match {
+  display: flex;
+  align-items: center;
+}
+.download-heading {
+  justify-content: center;
+  gap: clamp(12px, 2vw, 20px);
+}
+.download-heading h1 {
+  margin: 0;
+  font-size: clamp(32px, 6vw, 64px);
+  letter-spacing: -0.045em;
+  font-weight: 600;
+  line-height: 1.05;
+}
+.download-heading img {
+  width: clamp(38px, 6vw, 64px);
+  height: auto;
+  box-shadow: 0 0 0 1px var(--border-strong);
+  border-radius: 23%;
+}
+.download-meta {
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 4px 24px;
+  margin: 20px 0 clamp(32px, 5vw, 58px);
+}
+.downloads a {
+  gap: 5px;
+  min-height: 32px;
+  color: var(--fg-muted);
+  text-decoration: none;
+  font-size: 14px;
+  font-weight: 500;
+  transition:
+    color 0.18s,
+    background-color 0.18s,
+    border-color 0.18s;
+}
+.downloads a:hover {
+  color: var(--fg);
+}
+.download-meta [data-release-version] {
+  color: var(--fg);
+  font: 13px/1.5 var(--font-mono);
+}
+.installer-group {
+  display: grid;
+  grid-template-columns: minmax(160px, 1fr) 2.45fr;
+  gap: 20px;
+  padding-block: 26px;
+  border-top: 1px solid var(--border);
+}
+.installer-group h2 {
+  gap: 12px;
+  margin: 14px 0;
+  font-size: 22px;
+  font-weight: 550;
+  line-height: 1.25;
+  letter-spacing: -0.025em;
+}
+.installer-group .platform-icon {
+  width: 23px;
+  height: 23px;
+}
+.installer-match {
+  width: fit-content;
+  gap: 5px;
+  font-size: 13px;
+  color: var(--fg-muted);
+  margin-top: -6px;
+}
+.installer-match svg {
+  color: var(--ok);
+}
+.installer-options {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+  align-content: start;
+}
+.installer-options a {
+  gap: 10px;
+  padding: 18px 20px;
+  border: 1px solid var(--border);
+  background: var(--bg-card);
+  border-radius: var(--radius);
+  color: var(--fg);
+  font-size: 16px;
+  font-weight: 550;
+  letter-spacing: -0.01em;
+  line-height: 1.35;
+}
+.installer-options a:only-child {
+  grid-column: 1 / -1;
+}
+.installer-format {
+  font: 12px/1.4 var(--font-mono);
+  color: var(--fg-muted);
+}
+.installer-options svg {
+  margin-left: auto;
+  flex: none;
+}
+.installer-options a:hover {
+  background: #171717;
+  border-color: var(--border-strong);
+}
+.installer-options .solid {
+  background: var(--primary);
+  border-color: var(--primary);
+  color: white;
+}
+.installer-options .solid:hover {
+  background: var(--primary-hover);
+}
+.solid .installer-format {
+  color: inherit;
+}
+.download-verification {
+  border-top: 1px solid var(--border);
+  padding-top: 22px;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 12px 20px;
+  align-items: start;
+  color: var(--fg-muted);
+  font-size: 14px;
+  line-height: 1.6;
+}
+.download-verification p {
+  margin: 0;
+  grid-column: 1 / -1;
+}
+.download-verification summary {
+  width: fit-content;
+  cursor: pointer;
+  color: var(--fg);
+  line-height: 32px;
+  font-weight: 500;
+}
+.download-verification summary:hover {
+  color: var(--accent);
+}
+.download-verification details p {
+  margin-top: 12px;
+  max-width: 58ch;
+}
+@media (max-width: 740px) {
+  .installer-group {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 16px;
+    padding-block: 22px;
+  }
+  .installer-group > div:first-child {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    justify-content: space-between;
+  }
+  .installer-group h2,
+  .installer-match {
+    margin: 0;
+  }
+  .installer-group h2 {
+    font-size: 20px;
+  }
+  .installer-options a {
+    padding: 15px;
+  }
+}
+@media (max-width: 540px) {
+  .download-meta {
+    gap: 4px 14px;
+    margin: 12px 0 26px;
+  }
+  .download-meta a,
+  .download-meta [data-release-version] {
+    font-size: 12px;
+  }
+  .installer-options,
+  .download-verification {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .download-verification {
+    gap: 6px;
+  }
+}

@@ -1,4 +1,6 @@
 import "./global.css";
+import { EchoBrand } from "./EchoBrand";
+import { GitHubStars } from "./GitHubStars";
 import type { Metadata } from "next";
 import type { ReactNode } from "react";
 
@@ -26,7 +28,30 @@ export const metadata: Metadata = {
 export default function RootLayout({ children }: { children: ReactNode }) {
   return (
     <html lang="en" className="dark" suppressHydrationWarning>
-      <body>{children}</body>
+      <body>
+        <a className="skip" href="#content">
+          Skip to content
+        </a>
+        <header className="site-header">
+          <div className="container">
+            <EchoBrand />
+            <nav aria-label="Main">
+              <a className="wide" href="/#product">
+                Product
+              </a>
+              <a className="wide" href="/#actions">
+                Actions
+              </a>
+              <a className="wide" href="/#goals">
+                Goals
+              </a>
+              <a href="/docs/">Docs</a>
+              <GitHubStars />
+            </nav>
+          </div>
+        </header>
+        <div id="content">{children}</div>
+      </body>
     </html>
   );
 }

@@ -29,4 +29,4 @@ jobs:
           cache: false
           run-install: false
       - name: Apply the ordered stack, verify reviewed inputs, build and test in isolation
-        run: node scripts/sync-upstream.ts "${{ matrix.channel }}"
+        run: npm run sync:upstream -- "${{ matrix.channel }}"

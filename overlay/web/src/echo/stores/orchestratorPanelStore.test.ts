@@ -1,105 +1,16 @@
 import type { ActionId, EnvironmentId, ThreadId } from "@echo/contracts";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
+import { beforeEach, describe, expect, it } from "vite-plus/test";
 import {
   DEFAULT_SCOPE_PANEL_STATE,
-  ORCHESTRATOR_PANEL_DEFAULT_WIDTH,
-  ORCHESTRATOR_PANEL_MAX_WIDTH,
-  ORCHESTRATOR_PANEL_MIN_WIDTH,
-  ORCHESTRATOR_PANEL_WIDTH_STORAGE_KEY,
-  clampOrchestratorWidth,
-  getOrchestratorMaxWidth,
   isFullStageOrchestratorRoute,
   isOrchestratorRouteAllowed,
   isStandaloneOrchestratorRoute,
   useOrchestratorPanelStore,
 } from "./orchestratorPanelStore";
 
-function createMemoryStorage(): Storage {
-  const map = new Map<string, string>();
-  return {
-    get length() {
-      return map.size;
-    },
-    clear() {
-      map.clear();
-    },
-    getItem(key: string) {
-      return map.get(key) ?? null;
-    },
-    key(index: number) {
-      return [...map.keys()][index] ?? null;
-    },
-    removeItem(key: string) {
-      map.delete(key);
-    },
-    setItem(key: string, value: string) {
-      map.set(key, value);
-    },
-  };
-}
-
 describe("orchestratorPanelStore", () => {
-  const originalWindow = globalThis.window;
-
   beforeEach(() => {
-    const localStorage = createMemoryStorage();
-    vi.stubGlobal("window", {
-      localStorage,
-      innerWidth: 1440,
-      matchMedia: (query: string) => ({
-        matches: query.includes("1280"),
-        media: query,
-        addEventListener: () => {},
-        removeEventListener: () => {},
-      }),
-    });
-
-    useOrchestratorPanelStore.setState({
-      hostEnvironmentId: null,
-      widthPx: ORCHESTRATOR_PANEL_DEFAULT_WIDTH,
-      draftPrompt: null,
-      focusComposerNonce: 0,
-      panelsByScope: {},
-    });
-  });
-
-  afterEach(() => {
-    if (originalWindow === undefined) {
-      vi.unstubAllGlobals();
-    } else {
-      vi.stubGlobal("window", originalWindow);
-    }
-  });
-
-  it("clamps width dynamically to viewport space up to 1400px and supports resetWidth", () => {
-    expect(ORCHESTRATOR_PANEL_MIN_WIDTH).toBe(340);
-    expect(ORCHESTRATOR_PANEL_DEFAULT_WIDTH).toBe(420);
-    expect(ORCHESTRATOR_PANEL_MAX_WIDTH).toBe(1400);
-
-    // At 1440px viewport, max width is 1440 - 360 = 1080px
-    expect(getOrchestratorMaxWidth(1440)).toBe(1080);
-    expect(getOrchestratorMaxWidth(2560)).toBe(1400);
-
-    expect(clampOrchestratorWidth(200)).toBe(340);
-    expect(clampOrchestratorWidth(900)).toBe(900);
-    expect(clampOrchestratorWidth(1500)).toBe(1080);
-    expect(clampOrchestratorWidth(1500, 2560)).toBe(1400);
-    expect(clampOrchestratorWidth(412.6)).toBe(413);
-    expect(clampOrchestratorWidth(Number.NaN)).toBe(420);
-
-    useOrchestratorPanelStore.getState().setWidthPx(250);
-    expect(useOrchestratorPanelStore.getState().widthPx).toBe(340);
-    expect(window.localStorage.getItem(ORCHESTRATOR_PANEL_WIDTH_STORAGE_KEY)).toBe("340");
-
-    useOrchestratorPanelStore.getState().setWidthPx(860);
-    expect(useOrchestratorPanelStore.getState().widthPx).toBe(860);
-
-    useOrchestratorPanelStore.getState().setWidthPx(1600);
-    expect(useOrchestratorPanelStore.getState().widthPx).toBe(1080);
-
-    useOrchestratorPanelStore.getState().resetWidth();
-    expect(useOrchestratorPanelStore.getState().widthPx).toBe(420);
-    expect(window.localStorage.getItem(ORCHESTRATOR_PANEL_WIDTH_STORAGE_KEY)).toBe("420");
+    useOrchestratorPanelStore.setState(useOrchestratorPanelStore.getInitialState(), true);
   });
 
   it("prefills prompts and increments focusComposerNonce", () => {

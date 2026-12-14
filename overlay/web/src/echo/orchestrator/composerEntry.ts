@@ -1,8 +1,6 @@
 import type { EnvironmentId, SpaceId } from "@echo/contracts";
-import {
-  isOrchestratorDesktopViewport,
-  useOrchestratorPanelStore,
-} from "../stores/orchestratorPanelStore";
+import { useOrchestratorPanelStore } from "../stores/orchestratorPanelStore";
+import { RIGHT_PANEL_INLINE_LAYOUT_MEDIA_QUERY } from "../t3";
 import { sessionKey } from "./threadSession";
 import type { VoiceHold } from "./useHoldToTalk";
 
@@ -20,7 +18,8 @@ export function requestComposerEntry(
   const scope = spaceId ?? "root";
   const panel = panels.hostEnvironmentId === masterId ? panels.panelsByScope[scope] : null;
   if (panel?.open) {
-    if (!isOrchestratorDesktopViewport()) panels.closeScopePanel(scope);
+    if (window.matchMedia(RIGHT_PANEL_INLINE_LAYOUT_MEDIA_QUERY).matches)
+      panels.closeScopePanel(scope);
     else if (panel.maximized) panels.setScopeMaximized(scope, false);
   }
   const key = sessionKey(masterId, spaceId);

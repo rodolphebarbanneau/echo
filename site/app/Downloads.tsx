@@ -1,97 +1,111 @@
 "use client";
 
-import { useEffect, useState } from "react";
-import { ArrowDownToLine } from "lucide-react";
-import { detectPlatform, primaryInstaller } from "../downloads";
-import { bundled, latestRelease, publishedRelease, repository } from "../lib/releases";
+import { ArrowDownToLine, ArrowRight, X } from "lucide-react";
+import { useEffect, useRef } from "react";
+import { downloadPage } from "../downloads";
+import { repository } from "../lib/releases";
+import { useRelease } from "../lib/useRelease";
+import { PlatformIcon } from "./PlatformIcon";
 
-const systems = [
-  [
-    "macOS",
-    [
-      ["Apple silicon", "mac-arm64-dmg"],
-      ["Intel", "mac-x64-dmg"],
-    ],
-  ],
-  ["Windows", [["x64 · EXE", "win-x64-exe"]]],
-  [
-    "Linux",
-    [
-      ["x64 · AppImage", "linux-x64-appimage"],
-      ["ARM64 · AppImage", "linux-arm64-appimage"],
-      ["x64 · DEB", "linux-x64-deb"],
-      ["ARM64 · DEB", "linux-arm64-deb"],
-    ],
-  ],
-] as const;
+function MacDownload({ appleSilicon, intel }: { appleSilicon: string; intel: string }) {
+  const macPicker = useRef<HTMLDialogElement>(null);
 
-export function Downloads() {
-  const [release, setRelease] = useState(bundled);
-  const [match, setMatch] = useState("#download");
-  useEffect(() => {
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 4500);
-    fetch(latestRelease, { signal: controller.signal, credentials: "omit" })
-      .then(async (response) => response.ok && publishedRelease(await response.json()))
-      .then((data) => {
-        if (data) setRelease(data);
-      })
-      .catch(() => {
-        /* Keep the pre-rendered installers. */
-      })
-      .finally(() => clearTimeout(timeout));
-    return () => {
-      controller.abort();
-      clearTimeout(timeout);
-    };
-  }, []);
-  useEffect(() => {
-    setMatch(primaryInstaller(release.urls, detectPlatform(navigator)));
-  }, [release]);
+  function chooseMac() {
+    if (macPicker.current?.showModal) macPicker.current.showModal();
+    else window.location.assign(downloadPage);
+  }
+
   return (
-    <section id="download" className="downloads">
-      <div className="eyebrow">
-        <span className="signal" />
-        Echo {release.tag}
-      </div>
-      <h2>Start with one goal.</h2>
-      <p>
-        Choose your system and processor. <a href="/docs/installation/">Installation guide ↗</a>
-      </p>
-      <div className="installers">
-        {systems.map(([system, links]) => (
-          <div key={system}>
-            <h3>{system}</h3>
-            <div>
-              {links.map(([label, key]) => {
-                const href = release.urls[key];
-                return (
-                  <a
-                    key={key}
-                    href={href}
-                    className={match === href ? "solid" : "outline"}
-                    aria-label={"Download Echo for " + system + " " + label}
-                  >
-                    <ArrowDownToLine size={15} aria-hidden />
-                    {label}
-                  </a>
-                );
-              })}
-            </div>
+    <>
+      <button
+        id="download-btn"
+        className="btn btn-primary btn-lg"
+        type="button"
+        aria-haspopup="dialog"
+        onClick={chooseMac}
+      >
+        <PlatformIcon os="mac" /> Download for macOS
+      </button>
+      <dialog
+        ref={macPicker}
+        className="mac-picker"
+        aria-labelledby="mac-picker-title"
+        aria-describedby="mac-picker-help"
+        onClick={(event) => {
+          if (event.target === event.currentTarget) event.currentTarget.close();
+        }}
+      >
+        <div>
+          <form method="dialog">
+            <button aria-label="Close">
+              <X size={18} aria-hidden />
+            </button>
+          </form>
+          <h2 id="mac-picker-title">Download for macOS</h2>
+          <p id="mac-picker-help">
+            Open the Apple menu and choose <strong>About This Mac</strong>. For an Apple M-series
+            chip, choose Apple silicon. For an Intel processor, choose Intel.
+          </p>
+          <div className="mac-options">
+            <a className="btn btn-ghost" href={appleSilicon}>
+              <ArrowDownToLine size={16} aria-hidden /> Apple silicon
+            </a>
+            <a className="btn btn-ghost" href={intel}>
+              <ArrowDownToLine size={16} aria-hidden /> Intel
+            </a>
           </div>
-        ))}
+        </div>
+      </dialog>
+    </>
+  );
+}
+
+export function HeroDownloads() {
+  const { installer, platform, release } = useRelease();
+  // Mac browsers can identify their OS without disclosing whether the chip is Apple silicon or Intel.
+  const chooseMac = platform?.os === "mac" && !platform.arch;
+
+  // Older READMEs and bookmarks pointed at the former in-page installer list.
+  useEffect(() => {
+    if (window.location.hash === "#download") window.location.replace(downloadPage);
+  }, []);
+
+  return (
+    <>
+      <div className="hero-actions">
+        {chooseMac ? (
+          <MacDownload
+            appleSilicon={release.urls["mac-arm64-dmg"]}
+            intel={release.urls["mac-x64-dmg"]}
+          />
+        ) : (
+          <a id="download-btn" className="btn btn-primary btn-lg" href={installer ?? downloadPage}>
+            {installer && platform && platform.os !== "unknown" ? (
+              <>
+                <PlatformIcon os={platform.os} />
+                {platform.label}
+              </>
+            ) : (
+              <>
+                <ArrowDownToLine size={18} aria-hidden />
+                Download Echo
+              </>
+            )}
+          </a>
+        )}
+        {(installer || chooseMac) && (
+          <a className="btn btn-ghost btn-lg" href={downloadPage}>
+            Other platforms <ArrowRight size={16} aria-hidden />
+          </a>
+        )}
       </div>
-      <small>
-        {release.tag === bundled.tag
-          ? "Alpha 9 is signed and notarized on macOS. The Windows installer is unsigned."
-          : "Check the release notes for signing information."}{" "}
-        Verify your download before installing.
-      </small>
-      <nav aria-label="Release information">
-        <a href={release.urls.checksums}>SHA-256 checksums</a>
-        <a href={repository + "/releases/tag/" + release.tag}>Release notes</a>
-        <a href={repository + "/releases"}>All releases ↗</a>
-      </nav>
-    </section>
+      <div className="hero-meta">
+        <a href={repository + "/releases/tag/" + release.tag} data-release-version="">
+          {release.tag}
+        </a>
+        <a href="/docs/getting-started/">Get started</a>
+        <a href="#product">Explore Echo</a>
+      </div>
+    </>
   );
 }

@@ -14,7 +14,10 @@ describe("Orchestrator composer handoff", () => {
     vi.stubGlobal(
       "window",
       Object.assign(new EventTarget(), {
-        innerWidth: 1440,
+        innerWidth: 981,
+        matchMedia: (query: string) => ({
+          matches: query === "(max-width: 980px)" && window.innerWidth <= 980,
+        }),
         setTimeout: globalThis.setTimeout,
         clearTimeout: globalThis.clearTimeout,
       }),
@@ -76,7 +79,7 @@ describe("Orchestrator composer handoff", () => {
     requestComposerEntry(master, space);
     const panel = () => useOrchestratorPanelStore.getState().panelsByScope[space];
     expect(panel()).toMatchObject({ open: true, maximized: false, activeSurfaceId: "goals" });
-    window.innerWidth = 390;
+    window.innerWidth = 980;
     requestComposerEntry(master, space);
     expect(panel()).toMatchObject({ open: false, activeSurfaceId: "goals" });
   });

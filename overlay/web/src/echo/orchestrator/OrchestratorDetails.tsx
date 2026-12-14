@@ -313,7 +313,9 @@ function DetailsContent({
   const catalogModel = selectedProvider?.models.find(
     (entry) => entry.slug === model?.model && !entry.isLegacy,
   );
-  const unavailable = providers && model && (!echoProviderReady(selectedProvider) || !catalogModel);
+  const connected = state.status === "connected";
+  const unavailable =
+    connected && providers && model && (!echoProviderReady(selectedProvider) || !catalogModel);
   const items = useQuietThreadVisibleTurnItems(threadRef);
   const session = projection?.providerThreads.find(
     (t) => t.id === projection.thread.activeProviderThreadId,
@@ -374,11 +376,13 @@ function DetailsContent({
           {master?.label ?? gt`Unavailable`}
         </Entry>
         <Entry icon={CpuIcon} label={gt`Model`}>
-          {catalogModel
-            ? getTriggerDisplayModelName(catalogModel, selectedProvider?.driver)
-            : model
-              ? formatModelSlugName(model.model)
-              : gt`Connecting…`}
+          {!connected
+            ? gt`Unavailable`
+            : catalogModel
+              ? getTriggerDisplayModelName(catalogModel, selectedProvider?.driver)
+              : model
+                ? formatModelSlugName(model.model)
+                : gt`Connecting…`}
         </Entry>
         {unavailable && (
           <Entry
@@ -405,7 +409,9 @@ function DetailsContent({
         <Entry icon={UsersIcon} label={gt`Workers`} onClick={() => open("workers")}>
           {work
             ? gt`${{ count: byStatus("working") }} working · ${{ waiting: byStatus("waiting") }} waiting`
-            : gt`Loading…`}
+            : connected
+              ? gt`Loading…`
+              : gt`Unavailable`}
         </Entry>
         {work && (
           <Entry icon={ListChecksIcon} label={gt`Activity`} onClick={() => open("activity")}>

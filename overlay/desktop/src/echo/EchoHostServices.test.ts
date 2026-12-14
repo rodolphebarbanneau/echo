@@ -338,7 +338,7 @@ const request = (input: HttpClientRequest.HttpClientRequest) =>
     Effect.gen(function* () {
       const response = yield* HttpClient.execute(input);
       return { status: response.status, text: yield* response.text };
-    }).pipe(Effect.provide(NodeHttpClient.layerUndici)),
+    }).pipe(Effect.provide(NodeHttpClient.layerUndici), Effect.timeout(Duration.seconds(3))),
   );
 async function exchange(config: Config, token: string) {
   const response = await request(
@@ -371,7 +371,7 @@ async function exchange(config: Config, token: string) {
 // Run after building the server, with ECHO_DESKTOP_SMOKE_SERVER pointing at dist/bin.mjs.
 it.runIf(process.env.ECHO_DESKTOP_SMOKE_SERVER)(
   "authenticates two live independent servers and rejects the other host's credential",
-  async () => {
+  async ({ signal }) => {
     const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "echo-host-smoke-"));
     const children: NodeChildProcess.ChildProcess[] = [];
     try {
@@ -379,6 +379,7 @@ it.runIf(process.env.ECHO_DESKTOP_SMOKE_SERVER)(
       async function launch(name: string) {
         const host = createHost(dir, { kind: "create", name });
         const config = await launchConfig(dir, host, process.env.ECHO_DESKTOP_SMOKE_SERVER!);
+        signal.throwIfAborted();
         const child = NodeChildProcess.spawn(config.executablePath, config.args, {
           cwd: config.cwd,
           env: {
@@ -395,7 +396,8 @@ it.runIf(process.env.ECHO_DESKTOP_SMOKE_SERVER)(
         if (!(input instanceof NodeStream.Writable))
           throw new Error("Missing desktop bootstrap channel");
         input.end(JSON.stringify(config.bootstrap) + "\n");
-        for (let attempt = 0; attempt < 250; attempt++) {
+        // The runner owns the deadline. Stop polling as soon as it cancels this test.
+        while (!signal.aborted) {
           if (child.exitCode !== null) throw new Error("Server exited with code " + child.exitCode);
           const response = await request(
             HttpClientRequest.get(new URL("/.well-known/t3/environment", config.httpBaseUrl)),
@@ -405,11 +407,16 @@ it.runIf(process.env.ECHO_DESKTOP_SMOKE_SERVER)(
             expect(descriptor.environmentId).toBe(host.id);
             return config;
           }
-          await NodeTimersPromises.setTimeout(100);
+          await NodeTimersPromises.setTimeout(100, undefined, { signal });
         }
-        throw new Error("Desktop service did not start");
+        throw new Error("Desktop service startup cancelled for " + name);
       }
-      const [a, b] = await Promise.all([launch("One"), launch("Two")]);
+      // A failure in one launch must not let the other spawn after cleanup.
+      const [first, second] = await Promise.allSettled([launch("One"), launch("Two")]);
+      if (first.status === "rejected") throw first.reason;
+      if (second.status === "rejected") throw second.reason;
+      const a = first.value;
+      const b = second.value;
       expect(await exchange(a, a.bootstrap.desktopBootstrapToken)).toBe(200);
       expect(await exchange(b, b.bootstrap.desktopBootstrapToken)).toBe(200);
       expect([400, 401, 403]).toContain(await exchange(a, b.bootstrap.desktopBootstrapToken));

@@ -1,0 +1,31 @@
+.site-footer,
+.site-footer nav,
+.site-footer nav a {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 22px;
+}
+.site-footer {
+  justify-content: space-between;
+  border-top: 1px solid var(--border);
+  padding-block: 36px;
+}
+.site-footer nav {
+  color: var(--fg-muted);
+  font-size: 13px;
+}
+.site-footer nav a {
+  color: inherit;
+  text-decoration: none;
+  gap: 6px;
+}
+.site-footer nav a:hover {
+  color: var(--fg);
+}
+
+@media (max-width: 760px) {
+  .site-footer nav {
+    gap: 14px 18px;
+  }
+}

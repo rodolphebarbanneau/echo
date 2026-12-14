@@ -1,6 +1,6 @@
 {
-  "generator": "scripts/capture.ts",
-  "command": "node scripts/capture.ts",
+  "generator": "scripts/capture/cli.ts",
+  "command": "npm run capture",
   "scenario": "loftline-2.4-staged-rollout",
   "workspace": "Northlight",
   "provider": "simulated",
@@ -32,10 +32,10 @@
         "deviceScaleFactor": 2
       },
       "route": "/echo/orbit",
-      "alt": "Echo's Orbit view. Six Spaces sit on a dark canvas, each ringed by the progress of its Goals, with the decisions that wait on the person orbiting the Space they belong to.",
-      "caption": "Orbit shows every Space at once and puts what waits on you first.",
-      "bytes": 88716,
-      "sha256": "692091855ec3901fc87a72b00acb8225f8934e8b495601346a54d26b9ac9ccf7"
+      "alt": "Loftline in focus in Orbit, with three pending decisions beside it and five other Spaces in view.",
+      "caption": "Focus a Space to read its pending decisions while keeping the rest of the workspace in sight.",
+      "bytes": 99162,
+      "sha256": "f5fb57fa73efda384a05f6b2b69bbec007075144c07636e358a9dc4f6de7a216"
     },
     {
       "name": "space",
@@ -50,8 +50,8 @@
       "route": "/echo/orbit/spaces/:space",
       "alt": "The Loftline Space in Orbit, with its two Goals, their checks and the three decisions that wait on the person.",
       "caption": "Open a Space to see its Goals, the checks behind them and what is blocking each one.",
-      "bytes": 107572,
-      "sha256": "b3d1ab65c757f2c72394b03650c9975df755ce2b550ca6610d21c08e285fec5c"
+      "bytes": 106824,
+      "sha256": "5ee226c183580252005c31ac1ee19cc8e637a610475a2b1d223dbfe688489cc2"
     },
     {
       "name": "board",
@@ -114,8 +114,8 @@
       "route": "/echo/actions/:act",
       "alt": "An approval Action asking whether to start the staged rollout of Loftline 2.4, with a benchmark table comparing versions 2.3 and 2.4 as evidence.",
       "caption": "An approval arrives with the evidence behind it and a recommended answer.",
-      "bytes": 167128,
-      "sha256": "20816e3387e9c79c871409d8f2b1a85bf563f2a7ef120b50230b865fee988641"
+      "bytes": 166908,
+      "sha256": "882f4d85654443ffe08fba15dc115ba8097bc01e74b624f83d68c6881dabae78"
     },
     {
       "name": "questions",
@@ -178,8 +178,8 @@
       "route": "/echo/spaces/:space/orchestrator",
       "alt": "The activity panel of the Loftline Orchestrator, listing what workers and the Orchestrator did, newest first.",
       "caption": "Activity records what Echo and its workers did while you were away.",
-      "bytes": 232698,
-      "sha256": "957fada70408bc7eea078e79bcd6070852f85bb5d3cd39002b5c3fcab9e5e419"
+      "bytes": 234592,
+      "sha256": "511f7307dca04dbbf5bb88ff556a9f80087f8b94eebbec6992b4c86960d80610"
     },
     {
       "name": "worker",
@@ -271,7 +271,7 @@
         "height": 900,
         "deviceScaleFactor": 2
       },
-      "route": "/settings/workspaces?workspaceId=ead339ac-3fff-476e-b16a-f1759f9ac513",
+      "route": "/settings/workspaces?workspaceId=:workspace",
       "alt": "The settings of the Northlight workspace, with its name, the machine that hosts it and the devices that may reach it.",
       "caption": "A workspace holds a studio's Spaces, Boards and devices.",
       "bytes": 95394,

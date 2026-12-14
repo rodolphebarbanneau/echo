@@ -1,0 +1,42 @@
+.command {
+  display: flex;
+  border-radius: var(--radius-sm);
+  background: var(--bg-elev);
+  border: 1px solid var(--border);
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  position: relative;
+  margin: 18px 0;
+  padding-left: 14px;
+  width: fit-content;
+  max-width: 100%;
+}
+.command code {
+  user-select: all;
+  overflow-wrap: anywhere;
+  font: 13px/1.5 var(--font-mono);
+  padding: 10px 0;
+}
+.command button {
+  color: var(--fg-muted);
+  cursor: pointer;
+  background: transparent;
+  padding: 14px;
+  display: flex;
+  border: 0;
+}
+.command button:hover {
+  color: var(--fg);
+}
+.command [role="status"]:not(:empty) {
+  position: absolute;
+  bottom: 100%;
+  right: 0;
+  padding: 5px 10px;
+  background: var(--bg-card);
+  color: var(--fg);
+  border: 1px solid var(--border-strong);
+  border-radius: 6px;
+  font-size: 12px;
+}

@@ -115,7 +115,7 @@
 }
 
 /* Use the same circular crop for the canvas and the Space and Goal views. */
-.ob-root .ob-disc:has(> [data-space-icon="image"]) {
+.ob-root .ob-disc:has(> [data-space-icon="image"] > img) {
   background: transparent;
   box-shadow: none;
 }

@@ -1,0 +1,111 @@
+.providers.feature {
+  padding-block: clamp(56px, 6vw, 88px);
+}
+.providers.feature h2 {
+  font-size: clamp(32px, 4vw, 48px);
+  font-weight: 600;
+  letter-spacing: -0.035em;
+  text-wrap: balance;
+}
+.providers.feature p {
+  margin-top: 18px;
+  max-width: 62ch;
+  line-height: 1.55;
+}
+.providers ul {
+  list-style: none;
+  padding: 0;
+}
+.providers .provider-list {
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  margin-block: 40px 28px;
+  gap: 1px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  overflow: hidden;
+}
+.provider-list li {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 22px 10px 22px clamp(14px, 1.25vw, 18px);
+  box-shadow: 0 0 0 1px var(--border);
+}
+.provider-list img {
+  flex: none;
+  object-fit: contain;
+}
+.provider-list strong {
+  display: block;
+  font-size: 15px;
+  font-weight: 550;
+  letter-spacing: -0.02em;
+}
+.provider-list span {
+  display: block;
+  margin-top: 3px;
+  color: var(--fg-muted);
+  font: 12px/1.5 var(--font-mono);
+  letter-spacing: -0.03em;
+  white-space: nowrap;
+}
+.provider-options,
+.provider-options ul,
+.provider-options li {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 14px 28px;
+}
+.provider-options {
+  border-top: 1px solid var(--border);
+  padding-top: 24px;
+  justify-content: space-between;
+}
+.provider-options li {
+  gap: 8px;
+  color: var(--fg-muted);
+  font-size: 14px;
+}
+.provider-options li svg {
+  width: 15px;
+  height: 15px;
+  color: var(--ok);
+}
+.provider-options .text-link {
+  margin-top: 0;
+}
+@media (max-width: 1220px) {
+  .providers .provider-list {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+@media (max-width: 730px) {
+  .providers .provider-list {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    margin-block: 28px 20px;
+  }
+  .provider-options ul {
+    gap: 8px;
+    flex-direction: column;
+    align-items: start;
+  }
+  .provider-options {
+    align-items: start;
+    flex-direction: column;
+    padding-top: 18px;
+  }
+}
+@media (max-width: 440px) {
+  .provider-list li {
+    align-items: start;
+    flex-direction: column;
+    padding: 16px 12px;
+    gap: 9px;
+  }
+  .provider-list span {
+    white-space: normal;
+    text-wrap: balance;
+  }
+}

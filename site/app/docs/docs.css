@@ -1,21 +1,182 @@
-@import 'tailwindcss';
-@import 'fumadocs-ui/css/neutral.css';
-@import 'fumadocs-ui/css/preset.css';
+@import "tailwindcss";
+@import "fumadocs-ui/css/neutral.css";
+@import "fumadocs-ui/css/preset.css";
 @source '../../node_modules/fumadocs-ui/dist';
 @source '../../../docs';
 
-.dark {
-  --color-fd-background: #090909;
-  --color-fd-card: #101010;
-  --color-fd-primary: #82aaff;
+:root.dark,
+.dark #nd-sidebar,
+.dark #nd-sidebar-mobile {
+  --color-fd-background: var(--bg);
+  --color-fd-foreground: var(--fg);
+  --color-fd-muted: var(--bg-elev);
+  --color-fd-muted-foreground: var(--fg-muted);
+  --color-fd-popover: var(--bg-card);
+  --color-fd-popover-foreground: var(--fg);
+  --color-fd-card: var(--bg-card);
+  --color-fd-card-foreground: var(--fg);
+  --color-fd-secondary: var(--bg-elev);
+  --color-fd-secondary-foreground: var(--fg);
+  --color-fd-primary: var(--fg);
+  --color-fd-primary-foreground: var(--bg);
+  --color-fd-accent: var(--border);
+  --color-fd-accent-foreground: var(--fg);
+  --color-fd-border: var(--border);
+  --color-fd-ring: var(--accent);
+  --fd-banner-height: var(--site-header-height);
 }
-#nd-docs-layout { font-family: Inter, system-ui, sans-serif; }
-#nd-page h1, #nd-page h2 { letter-spacing: -.035em; text-wrap: balance; }
-.guide-shot { margin: 2rem auto 0.6rem; border-radius: .75rem; border: 1px solid var(--color-fd-border); width:auto; max-height: 38rem; }
-p:has(.guide-shot) + p:has(>em:only-child) { text-align:center; font-size: .875rem; color: var(--color-fd-muted-foreground); }
-.echo-model { margin-block: 2rem; }
-.echo-model ol { display:grid; gap:1rem; padding:0; list-style:none; grid-template-columns:repeat(auto-fit,minmax(min(100%, 14rem),1fr)); }
-.echo-model li { margin:0; padding:1rem; border:1px solid var(--color-fd-border); border-radius:12px; background:var(--color-fd-card); }
-.echo-model li strong::before { content:""; display:inline-block; width:.6em; height:.6em; border-radius:50%; margin-right:.6em; box-shadow:0 0 0 2px var(--color-fd-primary); }
-.echo-model span, .echo-model small { display:block; margin-block-start:.5rem; }
-.echo-model small, .echo-model figcaption { color:var(--color-fd-muted-foreground); font-size:.875rem; }
+@media (min-width: 1024px) {
+  .site-header .container {
+    max-width: 82rem;
+    padding-inline: 1rem;
+  }
+}
+#nd-docs-layout {
+  --fd-layout-width: 82rem;
+  font-family: var(--font-sans);
+  min-height: calc(100dvh - var(--site-header-height));
+}
+#nd-sidebar,
+#nd-sidebar-mobile {
+  background: var(--bg);
+}
+:is(#nd-sidebar, #nd-sidebar-mobile) a[data-active="true"] {
+  background: var(--border);
+  color: var(--fg);
+  border-radius: 6px;
+}
+#nd-page .prose {
+  font-size: 0.98rem;
+  line-height: 1.75;
+}
+#nd-page :is(h1, h2, h3) {
+  text-wrap: balance;
+  color: var(--fg);
+  font-weight: 600;
+}
+#nd-page h1 {
+  font-size: 2.25rem;
+  letter-spacing: -0.03em;
+  line-height: 1.15;
+}
+#nd-page h2 {
+  font-size: 1.5rem;
+  letter-spacing: -0.025em;
+  line-height: 1.25;
+}
+#nd-page h3 {
+  font-size: 1.0625rem;
+  letter-spacing: -0.015em;
+}
+#nd-page :is(pre, figure:has(pre)),
+#nd-page :not(pre) > code {
+  background-color: var(--bg-elev);
+}
+#nd-page code {
+  font-family: var(--font-mono);
+}
+#nd-page .prose p a:hover {
+  text-decoration-color: var(--accent);
+}
+.guide-shot {
+  cursor: zoom-in;
+  margin: 2rem auto 0.6rem;
+  border-radius: var(--radius);
+  border: 1px solid var(--border-strong);
+  width: auto;
+  max-height: 38rem;
+}
+p:has(.guide-shot) + p:has(> em:only-child) {
+  text-align: center;
+  font-size: 0.875rem;
+  color: var(--fg-muted);
+}
+.echo-model {
+  margin-block: 2rem;
+}
+.echo-model ol {
+  padding: 0;
+  list-style: none;
+}
+.echo-model li {
+  margin: 0;
+  padding: 0 0 1.25rem 1.75rem;
+  position: relative;
+}
+.echo-model li:not(:last-child)::after {
+  content: "";
+  position: absolute;
+  inset: 1.4rem auto -0.3rem 7px;
+  width: 1px;
+  background: var(--border-strong);
+}
+.echo-model li strong::before {
+  content: "";
+  position: absolute;
+  left: 3px;
+  top: 0.6rem;
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  box-shadow: 0 0 0 2px var(--accent);
+}
+.echo-model li:nth-child(3) strong::before {
+  box-shadow: 0 0 0 2px var(--warn);
+}
+.echo-model span,
+.echo-model small {
+  display: block;
+  margin-block-start: 0.25rem;
+}
+.echo-model small,
+.echo-model figcaption {
+  color: var(--fg-muted);
+  font-size: 0.875rem;
+}
+@media (max-width: 640px) {
+  #nd-page h1 {
+    font-size: 2rem;
+  }
+  #nd-page h2 {
+    font-size: 1.375rem;
+  }
+}
+
+/* Place the mobile page outline and Fumadocs controls in the same sticky row.
+   Leave the full width available to the menu when the outline is expanded. */
+@media (width < 48rem) {
+  #nd-docs-layout:has([data-toc-popover]) {
+    --fd-header-height: 44px;
+    --fd-toc-popover-height: 0px;
+    --guide-controls: 92px;
+  }
+  #nd-docs-layout:has([data-toc-popover]) #nd-subnav {
+    justify-self: end;
+    width: var(--guide-controls);
+    padding: 0 6px;
+    border: 0;
+    background: transparent;
+    backdrop-filter: none;
+  }
+  #nd-docs-layout:has([data-toc-popover]) #nd-subnav > a {
+    display: none;
+  }
+  #nd-subnav button {
+    width: 40px;
+    height: 40px;
+  }
+  #nd-docs-layout [data-toc-popover] {
+    grid-area: header;
+    top: var(--fd-docs-row-1);
+    min-width: 0;
+    height: var(--fd-header-height);
+  }
+  #nd-docs-layout [data-toc-popover-trigger] {
+    width: calc(100% - var(--guide-controls));
+    height: calc(var(--fd-header-height) - 1px);
+    padding-right: 4px;
+  }
+  [data-toc-popover-trigger] > span {
+    min-width: 0;
+  }
+}

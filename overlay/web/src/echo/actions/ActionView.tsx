@@ -887,7 +887,8 @@ function ActionViewContent({
               disabled={busy || (pickingOptionId !== null && !isPicking)}
               onClick={() => pickOptionWithBeat(activeAction, opt.id)}
               className={cn(
-                "group flex w-full cursor-pointer items-start gap-2.5 rounded-md bg-transparent px-2 py-1.5 text-left outline-none transition-colors hover:bg-muted/30 focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-primary/25 disabled:pointer-events-none disabled:opacity-50",
+                "group flex w-full cursor-pointer items-start gap-2.5 rounded-md bg-transparent py-1.5 text-start outline-none transition-colors hover:bg-muted/30 focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-primary/25 disabled:pointer-events-none disabled:opacity-50",
+                shortViewport ? "px-2" : "ps-2 sm:ps-1.5",
                 isPicking && "bg-muted/30 text-foreground",
               )}
             >
@@ -911,8 +912,8 @@ function ActionViewContent({
                 ) : null}
               </div>
               {idx < 9 ? (
-                <span className="flex h-5 w-7 shrink-0 items-center justify-center sm:w-6">
-                  <Kbd>{idx + 1}</Kbd>
+                <span className="flex h-5 shrink-0 items-center">
+                  <Kbd className="tabular-nums">{idx + 1}</Kbd>
                 </span>
               ) : null}
             </button>
@@ -1373,7 +1374,9 @@ function ActionViewContent({
                   )}
                   {shortViewport && optionRows && !askMode ? (
                     <ComposerBanner.Root detached variant="info" className="mt-4">
-                      <ComposerBanner.Body className="px-2 py-1">{optionRows}</ComposerBanner.Body>
+                      <ComposerBanner.Body className="px-2 py-1 sm:ps-2">
+                        {optionRows}
+                      </ComposerBanner.Body>
                     </ComposerBanner.Root>
                   ) : null}
                 </article>
@@ -1398,7 +1401,11 @@ function ActionViewContent({
                       {!shortViewport && optionRows ? (
                         <ComposerBanner.Attachment>
                           <ComposerBanner.Root variant="info">
-                            <Collapsible open={optionsExpanded} onOpenChange={setOptionsExpanded}>
+                            <Collapsible
+                              data-echo-action-options=""
+                              open={optionsExpanded}
+                              onOpenChange={setOptionsExpanded}
+                            >
                               <CollapsibleTrigger
                                 render={<ComposerBanner.Row render={<button type="button" />} />}
                                 className="px-4 py-1.5"
@@ -1425,7 +1432,7 @@ function ActionViewContent({
                                   chainVerticalScroll
                                   className="max-h-[min(24rem,40dvh,max(4rem,100dvh-26rem))]"
                                 >
-                                  <ComposerBanner.Body className="ps-4 pe-3 pb-1.5">
+                                  <ComposerBanner.Body className="ps-4 pe-4 pb-1.5 sm:ps-4">
                                     {optionRows}
                                   </ComposerBanner.Body>
                                 </ComposerBanner.Scroll>

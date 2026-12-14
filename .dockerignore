@@ -2,9 +2,14 @@
 # is fetched inside the build stage, so the local checkout and Git history stay out.
 **
 !package.json
-!scripts/overlay.ts
-!scripts/overlay-inventory.ts
-!scripts/build-desktop.ts
+!scripts/overlay/cli.ts
+!scripts/overlay/sources.ts
+!scripts/overlay/verify.ts
+!scripts/overlay/worktree.ts
+!scripts/overlay/inventory.ts
+!scripts/desktop/artifact.ts
+!scripts/shared/paths.ts
+!scripts/shared/toolchain.ts
 !overlay/native-files.json
 !assets/fonts/OFL.txt
 !assets/brand/echo-app-icon.svg

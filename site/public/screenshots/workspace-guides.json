@@ -1,5 +1,5 @@
 {
-  "command": "node scripts/test-desktop-workspaces.ts --capture-guides",
+  "command": "npm run test:desktop-workspaces -- --capture-guides",
   "version": "0.1.0-alpha.9",
   "browser": "156.0.8078.4",
   "format": {
