@@ -1,8 +1,8 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
 import { randomUUID } from "node:crypto";
-import { mkdirSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { mkdirSync, realpathSync } from "node:fs";
+import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { offlineEnvironment } from "./environment.ts";
 import { observeMaster } from "../shared/server-process.ts";
@@ -21,7 +21,9 @@ export function launchFixture(
   mode: "server" | "service" | "pair" | "broken" | "e2e" = "server",
   story?: StoryFixtureOptions,
 ) {
-  const home = resolve(root);
+  // The permission flags and child-process guard must agree on one physical home.
+  mkdirSync(root, { recursive: true });
+  const home = realpathSync.native(root);
   const env = offlineEnvironment(home);
   if (story) {
     env.T3CODE_ENVIRONMENT_LABEL = story.machine ?? "Studio workstation";

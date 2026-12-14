@@ -1713,7 +1713,7 @@ function requireCapability(approved: boolean | undefined, name: string): void {
 export class SubprocessWidgetSandbox implements WidgetSandbox {
   private readonly scratchDir: string;
   private readonly execPath: string;
-  private readonly harnessPath: string;
+  private readonly harnessName: string;
   private readonly httpFetcher: NonNullable<SubprocessWidgetSandboxOptions["httpFetcher"]>;
   private readonly onHostError: SubprocessWidgetSandboxOptions["onHostError"];
 
@@ -1729,7 +1729,7 @@ export class SubprocessWidgetSandbox implements WidgetSandbox {
       .update(SANDBOX_HARNESS_SOURCE)
       .digest("hex")
       .slice(0, 12);
-    this.harnessPath = NodePath.join(this.scratchDir, `harness-${hash}.mjs`);
+    this.harnessName = `harness-${hash}.mjs`;
     this.ensureHarnessFile();
     this.httpFetcher =
       opts.httpFetcher ??
@@ -1740,17 +1740,23 @@ export class SubprocessWidgetSandbox implements WidgetSandbox {
   /** Writes the harness if it is missing or differs from the expected source in any way. */
   private ensureHarnessFile(): string {
     NodeFS.mkdirSync(this.scratchDir, { recursive: true, mode: 0o700 });
-    assertPrivateDirectory(this.scratchDir);
-    if (harnessFileIsIntact(this.harnessPath)) return this.harnessPath;
+    // Node grants the restricted child its entry file, but cannot follow a symlink
+    // ancestor such as macOS /var. Resolve ancestors in the parent and keep the
+    // scratch directory itself subject to the ownership and no-link checks.
+    const { dir, base } = NodePath.parse(NodePath.resolve(this.scratchDir));
+    const scratchDir = NodePath.join(NodeFS.realpathSync.native(dir), base);
+    assertPrivateDirectory(scratchDir);
+    const harnessPath = NodePath.join(scratchDir, this.harnessName);
+    if (harnessFileIsIntact(harnessPath)) return harnessPath;
 
-    const tmpPath = `${this.harnessPath}.${NodeProcess.pid}.${NodeCrypto.randomBytes(6).toString("hex")}.tmp`;
+    const tmpPath = `${harnessPath}.${NodeProcess.pid}.${NodeCrypto.randomBytes(6).toString("hex")}.tmp`;
     try {
       NodeFS.writeFileSync(tmpPath, SANDBOX_HARNESS_SOURCE, {
         encoding: "utf8",
         flag: "wx",
         mode: 0o600,
       });
-      NodeFS.renameSync(tmpPath, this.harnessPath);
+      NodeFS.renameSync(tmpPath, harnessPath);
     } catch {
       try {
         NodeFS.rmSync(tmpPath, { force: true });
@@ -1759,10 +1765,10 @@ export class SubprocessWidgetSandbox implements WidgetSandbox {
       }
     }
     // A concurrent run may have written it first. Either way it must now match exactly.
-    if (!harnessFileIsIntact(this.harnessPath)) {
+    if (!harnessFileIsIntact(harnessPath)) {
       throw new Error("Widget sandbox harness could not be written or verified.");
     }
-    return this.harnessPath;
+    return harnessPath;
   }
 
   private reportHostError(slug: string, method: string, error: unknown): void {

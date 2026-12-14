@@ -1480,8 +1480,16 @@ describe("WidgetSandbox security, SDK parity & isolation", () => {
       expect(execEnv.OPENAI_API_KEY).toBeUndefined();
 
       // 3. Self-healing harness recreation if OS temp cleaner deletes scratchDir between runs
-      const scratchDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "echo-sandbox-heal-"));
-      cleanups.push(() => NodeFS.rmSync(scratchDir, { recursive: true, force: true }));
+      // macOS temporary homes often have a symlink ancestor (/var -> /private/var).
+      // Exercise both the Node and packaged Electron entry points through that layout.
+      const parent = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "echo-sandbox-heal-"));
+      cleanups.push(() => NodeFS.rmSync(parent, { recursive: true, force: true }));
+      const real = NodePath.join(parent, "private");
+      NodeFS.mkdirSync(real);
+      const alias = NodePath.join(parent, "alias");
+      NodeFS.symlinkSync(real, alias, "junction");
+      expect(() => new SubprocessWidgetSandbox({ scratchDir: alias })).toThrow();
+      const scratchDir = NodePath.join(alias, "scratch");
       const sandbox = new SubprocessWidgetSandbox({ scratchDir });
       // Wipe the harness file after construction to simulate OS temp cleaner
       for (const entry of NodeFS.readdirSync(scratchDir)) {
@@ -1647,7 +1655,7 @@ describe("WidgetSandbox hardening", () => {
       expect(() => new SubprocessWidgetSandbox({ scratchDir })).not.toThrow();
       const harnessName = NodeFS.readdirSync(scratchDir).find((name) => name.endsWith(".mjs"));
       expect(harnessName).toBeDefined();
-      const harnessPath = NodePath.join(scratchDir, harnessName!);
+      const harnessPath = NodeFS.realpathSync.native(NodePath.join(scratchDir, harnessName!));
 
       // With the sandbox flags the harness reports the lockdown it verified.
       const locked = await firstHarnessMessage(harnessPath, WIDGET_SANDBOX_NODE_FLAGS);

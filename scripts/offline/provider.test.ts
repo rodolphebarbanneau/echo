@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import { once } from "node:events";
-import { mkdtempSync, rmSync, symlinkSync } from "node:fs";
+import { mkdtempSync, realpathSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -170,8 +170,12 @@ test(
   { timeout: 100_000 },
   async (t) => {
     const port = await getFreePort();
-    const server = launchFixture(temporaryHome(t), port);
+    const home = temporaryHome(t);
+    const alias = join(temporaryHome(t), "linked-home");
+    symlinkSync(home, alias, "junction");
+    const server = launchFixture(alias, port);
     try {
+      assert.equal(server.home, realpathSync.native(home));
       const base = `http://127.0.0.1:${port}`;
       const session = await fetch(base + "/api/auth/browser-session", {
         method: "POST",
