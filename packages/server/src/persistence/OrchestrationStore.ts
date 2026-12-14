@@ -3463,7 +3463,10 @@ export class OrchestrationStore {
       widgets: all("widget", "ORDER BY slug ASC").map((r) => this.mapWidget(r)),
       widgetApprovals: all("widget_approval").map((r) => this.mapWidgetApproval(r)),
       widgetSnapshots: all("widget_snapshot").map((r) => this.mapWidgetSnapshot(r)),
-      recentActivity: all("activity", "ORDER BY at DESC LIMIT 100").map((r) => this.mapActivity(r)),
+      // The live feed prepends every write, including events in the same millisecond.
+      recentActivity: all("activity", "ORDER BY at DESC, rowid DESC LIMIT 100").map((r) =>
+        this.mapActivity(r),
+      ),
     };
   }
 

@@ -26,7 +26,7 @@ import {
   AuthSettingsWriteScope,
   type ModelSelection,
 } from "@t3tools/contracts";
-import { afterEach, describe, expect, it } from "vite-plus/test";
+import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 import type { GatewayThreadShell } from "../fleet/T3Gateway.ts";
 import { WorkerModelConfigurationError } from "../fleet/workerModel.ts";
 import type { EchoAuthenticatedUser, EchoHost } from "../host/EchoHost.ts";
@@ -833,6 +833,29 @@ describe("Board layouts", () => {
     );
     expect(engine.store.getBoardWidget(expected[1]!.boardWidgetId)).not.toHaveProperty("layout");
     expect(engine.store.getBoardWidget(third.id)?.layout?.row).toBe(2);
+  });
+
+  it("keeps activity in live feed order when several writes share a timestamp", async () => {
+    const { engine, first } = await boardFixture();
+    const before = engine.store.getSnapshot();
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      vi.setSystemTime("2099-01-01T00:00:00.000Z");
+      for (const hidden of [true, false, true]) {
+        engine.store.updateBoardWidget("test", first.id, { hidden });
+      }
+      const entries = engine.feed.getDeltasSince(before.revision)!.flatMap(({ changes }) =>
+        changes.flatMap((change) => (change.kind === "activity" ? [change.value] : [])),
+      );
+      expect(entries).toHaveLength(3);
+      expect(new Set(entries.map(({ at }) => at)).size).toBe(1);
+      expect(engine.store.getSnapshot().recentActivity).toEqual([
+        ...entries.toReversed(),
+        ...before.recentActivity,
+      ]);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("rejects stale, incomplete, duplicate, foreign, sparse or overlapping placements atomically", async () => {
