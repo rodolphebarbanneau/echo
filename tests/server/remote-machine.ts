@@ -11,12 +11,8 @@ import { once } from "node:events";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { EnvironmentId } from "../../.build/t3code/packages/echo-contracts/src/index.ts";
-import {
-  OrchestrationEngine,
-  T3GatewayLive,
-  type EchoHost,
-} from "../../.build/t3code/packages/echo-server/src/index.ts";
+import { createWorkerHarness } from "./worker-inspection.ts";
+import { T3GatewayLive } from "../../.build/t3code/packages/echo-server/src/index.ts";
 import {
   AuthTokenExchangeGrantType,
   AuthEnvironmentBootstrapTokenType,
@@ -27,7 +23,7 @@ import {
 import {
   executionLabel,
   matchExecutionSession,
-} from "../../overlay/web/src/echo/fleet/executionReceipts.ts";
+} from "../../.build/t3code/apps/web/src/echo/fleet/executionReceipts.ts";
 import { getFreePort, observeMaster } from "../../scripts/shared/server-process.ts";
 
 const [target, executable, scratch = "/tmp"] = process.argv.slice(2);
@@ -93,27 +89,7 @@ const remote = spawn(
 const closed = once(remote, "close");
 const started = observeMaster(remote);
 const home = mkdtempSync(join(tmpdir(), "echo-machine-"));
-const secrets = new Map<string, string>();
-const host: EchoHost = {
-  echoHome: home,
-  masterEnvironmentId: "test-master" as EnvironmentId,
-  masterLoopbackUrl: "http://127.0.0.1",
-  getMasterLoopbackToken: async () => {
-    throw new Error("No master credential in this fixture.");
-  },
-  registerOrchestratorMcp: async () => {
-    throw new Error("Provider access is disabled.");
-  },
-  revokeMasterSession: async () => false,
-  getSecret: async (key: string) => secrets.get(key) ?? null,
-  setSecret: async (key: string, value: string) => {
-    secrets.set(key, value);
-  },
-  deleteSecret: async (key: string) => {
-    secrets.delete(key);
-  },
-};
-const engine = new OrchestrationEngine({ host, dbPath: ":memory:", disableBackgroundTimers: true });
+const { engine, host, secrets } = createWorkerHarness(home);
 const baseUrl = `http://127.0.0.1:${port}`;
 async function request(
   path: string,

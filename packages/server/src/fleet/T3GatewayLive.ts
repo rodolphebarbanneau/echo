@@ -6,24 +6,32 @@ import { runCommandVerifier } from "../proof/runCommandVerifier.ts";
 import { redactCredentials } from "../redaction.ts";
 import * as NodePath from "node:path";
 import { is } from "effect/Schema";
-import { DEFAULT_DEVICE_MACHINE_SCOPES } from "./FleetEnrolment.ts";
 import {
   AuthAccessTokenType,
   AuthEnvironmentBootstrapTokenType,
+  AuthFilesystemReadScope,
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
+  AuthSourceControlWriteScope,
   AuthTokenExchangeGrantType,
   CHECKPOINT_DIFF_TRUNCATED_MARKER,
   ORCHESTRATION_PROTOCOL_HEADER,
   ORCHESTRATION_PROTOCOL_VERSION_TEXT,
   ORCHESTRATION_V2_WS_METHODS,
+  OrchestrationProjectShell,
   OrchestrationV2DispatchCommandResult,
   OrchestrationGetFullThreadDiffResult,
   WS_METHODS,
   type AuthEnvironmentScope,
   type ModelSelection,
 } from "@t3tools/contracts";
-import { ROOT_ORCHESTRATOR_TITLE } from "@echo/contracts";
+import {
+  MACHINE_EXECUTION_SCOPES,
+  MachineOptionalScopes,
+  effectClassOf,
+  ROOT_ORCHESTRATOR_TITLE,
+  type MachineOptionalScope,
+} from "@echo/contracts";
 import {
   launchedWorkerRun,
   prepareWorkerEffect,
@@ -39,6 +47,9 @@ import type {
   SpaceId,
   ThreadId,
 } from "@echo/contracts";
+import { InspectionError, type InspectionSource } from "../inspection/types.ts";
+import { isVerifiedPullRequestMiss } from "../inspection/repositories.ts";
+import { MAX_INSPECTION_FILE_BYTES, type VerifiedProjectFile } from "../inspection/projectFile.ts";
 import { workerDeletions, type WorkerSnapshot } from "./workerDeletions.ts";
 import type { EchoHost } from "../host/EchoHost.ts";
 import { readRemoteWorkerConfig, resolveWorkerModel } from "./workerModel.ts";
@@ -235,17 +246,6 @@ function missingProjectFile(cause: unknown, path: string, depth = 0): boolean {
   );
 }
 
-/** The only positive "no such pull request" answer a stock T3 server gives. */
-function isPullRequestNotFound(cause: unknown, depth = 0): boolean {
-  if (depth > 8 || typeof cause !== "object" || cause === null) return false;
-  if (Array.isArray(cause)) return cause.some((entry) => isPullRequestNotFound(entry, depth + 1));
-  const record = cause as Record<string, unknown>;
-  if (record._tag === "PullRequestOperationError") return record.reason === "not-found";
-  return [record.error, record.failure, record.cause].some((entry) =>
-    isPullRequestNotFound(entry, depth + 1),
-  );
-}
-
 function mapPullRequestCheckStatus(status: string): "ok" | "warn" | "fail" | "pending" {
   switch (status) {
     case "success":
@@ -318,6 +318,7 @@ export class T3GatewayLive implements T3Gateway {
     target: { environmentId: EnvironmentId; threadId?: ThreadId; projectId?: ProjectId | null },
     permission: typeof AuthOrchestrationOperateScope | typeof AuthOrchestrationReadScope,
     spaceId?: SpaceId | null,
+    optionalScope?: MachineOptionalScope,
   ) {
     const { environmentId, threadId } = target;
     const session = this.store.fleet.getEnvironment(environmentId);
@@ -343,6 +344,15 @@ export class T3GatewayLive implements T3Gateway {
         (scope && projectId && !this.store.hasSpaceProject(scope, environmentId, projectId))
       )
         throw new Error("The worker connection or assignment changed. Refresh before continuing.");
+      if (current.role === "worker" && optionalScope && !current.scopes.includes(optionalScope)) {
+        const label =
+          optionalScope === AuthFilesystemReadScope
+            ? "Read project files"
+            : "Write to source control";
+        throw new Error(
+          `This machine needs ${optionalScope}. In Settings → Environments, choose Edit permissions and enable “${label}”.`,
+        );
+      }
     };
     ensureCurrent();
     return ensureCurrent;
@@ -564,6 +574,175 @@ export class T3GatewayLive implements T3Gateway {
     });
   }
 
+  // One snapshot per machine per inspection. /api/projects hydrates and may
+  // persist discovered folders. The native shell only reads the projection.
+  private readonly inspectionSnapshots = new WeakMap<
+    object,
+    Map<EnvironmentId, Promise<WorkerSnapshot>>
+  >();
+
+  async openInspection(
+    spaceId: SpaceId,
+    environmentId: EnvironmentId,
+    projectId: ProjectId,
+    request: object = {},
+  ): Promise<InspectionSource> {
+    const ensureCurrent = this.guardTarget(
+      { environmentId, projectId },
+      AuthOrchestrationReadScope,
+      spaceId,
+    );
+    const { endpointUrl, token } = await this.resolveEndpoint(environmentId);
+    ensureCurrent();
+    const cache =
+      this.inspectionSnapshots.get(request) ?? new Map<EnvironmentId, Promise<WorkerSnapshot>>();
+    this.inspectionSnapshots.set(request, cache);
+    const pending =
+      cache.get(environmentId) ??
+      this.fetchJson<WorkerSnapshot>(endpointUrl, "/api/orchestration/shell", token, {
+        headers: { [ORCHESTRATION_PROTOCOL_HEADER]: ORCHESTRATION_PROTOCOL_VERSION_TEXT },
+      });
+    cache.set(environmentId, pending);
+    const snap = await pending;
+    ensureCurrent();
+    if (!Array.isArray(snap?.projects) || snap.projects.some((row) => typeof row?.id !== "string"))
+      throw InspectionError.fromStatus(
+        "unverifiable",
+        "The machine did not return a valid Project inventory.",
+      );
+    const matches = snap.projects.filter((project) => project.id === projectId);
+    const row: unknown = matches[0];
+    if (!matches.length)
+      throw InspectionError.fromStatus("absent", "The linked Project is missing on its machine.");
+    if (matches.length !== 1 || !is(OrchestrationProjectShell)(row))
+      throw InspectionError.fromStatus("unverifiable", "The Project record could not be verified.");
+    const { workspaceRoot, trackedFolders } = row;
+    if (
+      row.archivedAt ||
+      (environmentId === this.host.masterEnvironmentId &&
+        [workspaceRoot, ...(trackedFolders ?? []).map((folder) => folder.path)].some((path) => {
+          const relative = NodePath.relative(this.host.echoHome, path);
+          return (
+            relative !== ".." &&
+            !relative.startsWith(".." + NodePath.sep) &&
+            !NodePath.isAbsolute(relative)
+          );
+        }))
+    )
+      throw InspectionError.fromStatus(
+        "inaccessible",
+        "Archived and internal Projects cannot be inspected.",
+      );
+    const requestFile = async (relativePath: string | null) => {
+      ensureCurrent();
+      const guard = this.guardTarget(
+        { environmentId, projectId },
+        AuthOrchestrationReadScope,
+        spaceId,
+        AuthFilesystemReadScope,
+      );
+      // The stock file reader follows links. Require the verified reader
+      // even when a machine has been granted filesystem:read.
+      const result = await this.fetchJson<VerifiedProjectFile | { status: "supported" }>(
+        endpointUrl,
+        "/api/echo/project-file",
+        token,
+        {
+          method: "POST",
+          body: JSON.stringify({
+            projectId,
+            workspaceRoot,
+            projectCreatedAt: row.createdAt,
+            relativePath,
+          }),
+        },
+      ).catch((error: unknown) => {
+        if (
+          error instanceof Error &&
+          (error.message.endsWith(" returned 404.") || error.message.endsWith(" returned 405."))
+        )
+          throw InspectionError.fromStatus(
+            "unverifiable",
+            "This machine needs an Echo worker with verified file reads.",
+          );
+        throw error;
+      });
+      ensureCurrent();
+      guard();
+      return result;
+    };
+    return {
+      createdAt: row.createdAt,
+      checkFileSupport: async () => {
+        if ((await requestFile(null))?.status !== "supported")
+          throw InspectionError.fromStatus(
+            "unverifiable",
+            "The machine cannot verify file reads for this Project.",
+          );
+      },
+      project: {
+        name: row.title,
+        workspaceRoot,
+        repositoryIdentity: row.repositoryIdentity,
+        ...(trackedFolders && { trackedFolders }),
+      },
+      ensureCurrent,
+      rpc: async <T>(
+        method: string,
+        payload: unknown,
+        options?: { stream?: boolean; firstChunkOnly?: boolean },
+      ) => {
+        const result = await this.callMachineWsRpc<T>(endpointUrl, token, method, payload, {
+          ...options,
+          ensureCurrent,
+        });
+        ensureCurrent();
+        return result;
+      },
+      readThread: async (threadId) => {
+        ensureCurrent();
+        if (!Array.isArray(snap.threads))
+          throw InspectionError.fromStatus("unverifiable", "Thread inventory unavailable.");
+        const matches = [...snap.threads, ...(snap.archivedThreads ?? [])].filter(
+          (thread) => thread.id === threadId,
+        );
+        if (matches.length > 1 || (matches[0] && matches[0].projectId !== projectId))
+          throw InspectionError.fromStatus(
+            "unverifiable",
+            "The destination thread no longer matches this Project.",
+          );
+        return matches[0] ?? null;
+      },
+      readFile: async (relativePath) => {
+        const result = await requestFile(relativePath);
+        if (
+          result?.status === "absent" ||
+          result?.status === "inaccessible" ||
+          result?.status === "unverifiable"
+        )
+          throw InspectionError.fromStatus(
+            result.status,
+            result.status === "absent"
+              ? "The approved file does not exist."
+              : result.status === "inaccessible"
+                ? "The file is protected, linked, non-text or over 256 KiB."
+                : "The machine could not verify the file.",
+          );
+        if (
+          result?.status !== "available" ||
+          typeof result.contents !== "string" ||
+          Buffer.byteLength(result.contents) > MAX_INSPECTION_FILE_BYTES ||
+          result.contents.includes("\0")
+        )
+          throw InspectionError.fromStatus(
+            "unverifiable",
+            "The machine returned an invalid file response.",
+          );
+        return result.contents;
+      },
+    };
+  }
+
   private async listRemoteProjects(
     endpointUrl: string,
     token: string,
@@ -616,6 +795,7 @@ export class T3GatewayLive implements T3Gateway {
   async redeemPairingUrl(
     pairingUrl: string,
     expectedEnvironmentId?: EnvironmentId,
+    additionalScopes: MachineOptionalScopes = [],
   ): Promise<{
     readonly environmentId: EnvironmentId;
     readonly endpointUrl: string;
@@ -625,6 +805,12 @@ export class T3GatewayLive implements T3Gateway {
     readonly t3Version: string | null;
     readonly capabilities: ReadonlyArray<string>;
   }> {
+    if (
+      !is(MachineOptionalScopes)(additionalScopes) ||
+      new Set(additionalScopes).size !== additionalScopes.length
+    )
+      throw new Error("Invalid machine permissions.");
+    const scopes = [...MACHINE_EXECUTION_SCOPES, ...additionalScopes];
     if (!URL.canParse(pairingUrl)) throw new Error("Enter a valid pairing link.");
     const parsed = new URL(pairingUrl);
     if (!["http:", "https:"].includes(parsed.protocol) || parsed.username || parsed.password)
@@ -658,7 +844,7 @@ export class T3GatewayLive implements T3Gateway {
       subject_token: credential,
       subject_token_type: AuthEnvironmentBootstrapTokenType,
       requested_token_type: AuthAccessTokenType,
-      scope: DEFAULT_DEVICE_MACHINE_SCOPES.join(" "),
+      scope: scopes.join(" "),
       client_label: "Echo Master",
       client_device_type: "bot",
     });
@@ -672,6 +858,8 @@ export class T3GatewayLive implements T3Gateway {
     });
     if (!exchange.ok) {
       await exchange.body?.cancel();
+      if (exchange.status === 403 || (exchange.status === 400 && additionalScopes.length))
+        throw new Error("Create a fresh pairing link with the selected machine permissions.");
       throw new Error(`Pairing exchange failed on ${endpointUrl} (${exchange.status}).`);
     }
     const tokenResult = (await exchange.json().catch(() => null)) as {
@@ -686,14 +874,13 @@ export class T3GatewayLive implements T3Gateway {
       (tokenResult?.token_type && tokenResult.token_type !== "Bearer")
     )
       throw new Error("This machine did not return a usable execution credential.");
-    const scopes = DEFAULT_DEVICE_MACHINE_SCOPES;
     const granted = typeof tokenResult?.scope === "string" ? tokenResult.scope.split(/\s+/u) : [];
     if (granted.length !== scopes.length || !scopes.every((scope) => granted.includes(scope))) {
       await this.revokeRetiredCredential(endpointUrl, sessionToken, descriptor.environmentId).catch(
         () => false,
       );
       throw new Error(
-        "Pairing must grant exactly orchestration read and run access. Create a fresh scoped link.",
+        `Pairing must grant exactly these permissions: ${scopes.join(", ")}. Create a fresh link.`,
       );
     }
     return {
@@ -1215,7 +1402,7 @@ export class T3GatewayLive implements T3Gateway {
         { ensureCurrent },
       );
     } catch (error) {
-      if (error instanceof Error && isPullRequestNotFound(error.cause)) return null;
+      if (isVerifiedPullRequestMiss(error)) return null;
       throw error;
     }
     if (detail?.number !== pullRequestNumber || detail.repository !== repository) {
@@ -1255,6 +1442,8 @@ export class T3GatewayLive implements T3Gateway {
     const ensureCurrent = this.guardTarget(
       { environmentId, projectId },
       AuthOrchestrationReadScope,
+      undefined,
+      AuthFilesystemReadScope,
     );
     const { endpointUrl, token } = await this.resolveEndpoint(environmentId);
     // Only a completed read of the workspace can say that a file is absent.
@@ -1380,7 +1569,13 @@ export class T3GatewayLive implements T3Gateway {
       return this.host.executeMasterEffect(effect, t3CommandId, workerModel);
     }
 
-    const ensureCurrent = this.guardTarget(effect, AuthOrchestrationOperateScope, spaceId);
+    const writesSourceControl = effectClassOf(effect.kind) !== "steer";
+    const ensureCurrent = this.guardTarget(
+      effect,
+      AuthOrchestrationOperateScope,
+      spaceId,
+      writesSourceControl ? AuthSourceControlWriteScope : undefined,
+    );
     const { endpointUrl, token } = await this.resolveEndpoint(effect.environmentId);
 
     switch (effect.kind) {

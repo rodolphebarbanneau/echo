@@ -17,6 +17,7 @@ import type { WakeDispatcher } from "../engine/WakeDispatcher.ts";
 import type { T3Gateway } from "../fleet/T3Gateway.ts";
 import type { EchoHost } from "../host/EchoHost.ts";
 import type { OrchestrationStore } from "../persistence/OrchestrationStore.ts";
+import { createFileAccessHandlers } from "./fileAccessRpc.ts";
 import { normalizeSpaceImage } from "./spaceImage.ts";
 import {
   requireActiveSpace,
@@ -150,6 +151,7 @@ export function createSpaceHandlers({
   }
 
   return {
+    ...createFileAccessHandlers(store, gateway),
     [ECHO_RPC_METHODS.spacesCreate]({ commit, actor, payload }) {
       const name = requireRpcString(payload, "name");
       const color = requireRpcString(payload, "color");

@@ -516,6 +516,7 @@ describe("local services", () => {
 
   it.each([
     "space_project",
+    "space_file_access",
     "space_policy",
     "action",
     "action_delivery",

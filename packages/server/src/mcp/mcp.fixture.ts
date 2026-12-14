@@ -8,7 +8,10 @@ import { OrchestrationEngine } from "../api/OrchestrationEngine.ts";
 import type { GatewayThreadShell, T3Gateway } from "../fleet/T3Gateway.ts";
 import type { EchoHost } from "../host/EchoHost.ts";
 
-export function createMcpHarness(readDigest?: T3Gateway["readThreadDigest"]) {
+export function createMcpHarness(
+  readDigest?: T3Gateway["readThreadDigest"],
+  openInspection?: T3Gateway["openInspection"],
+) {
   const tmpDir = Fs.mkdtempSync(Path.join(Os.tmpdir(), "echo-mcp-test-"));
   let shells: Array<GatewayThreadShell> = [];
   const executed: EffectPayload[] = [];
@@ -26,6 +29,7 @@ export function createMcpHarness(readDigest?: T3Gateway["readThreadDigest"]) {
   };
 
   const gateway: T3Gateway = {
+    ...(openInspection && { openInspection }),
     redeemPairingUrl: async () => {
       throw new Error("unused");
     },

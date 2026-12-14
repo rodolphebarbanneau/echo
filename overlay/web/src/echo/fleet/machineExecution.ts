@@ -8,6 +8,7 @@ import {
   registerExecution,
   trustedAddresses,
   usableOrigin,
+  type ExecutionGrant,
 } from "./machineGrant";
 import {
   appAtomRegistry,
@@ -25,7 +26,6 @@ import {
   type EnvironmentPresentation,
 } from "../t3";
 
-const requiredScopes = [AuthAccessWriteScope, ...executionScopes] as const;
 type Mutate = EchoContextValue["mutate"];
 
 export function executionAddresses(environment: EnvironmentPresentation | null): string[] {
@@ -43,6 +43,7 @@ export async function authorizeWithExecutionLink(
   mutate: Mutate,
   input: string,
   environmentId: EnvironmentId | null,
+  grant: ExecutionGrant = {},
 ): Promise<void> {
   const fields = parsePairingUrlFields(input);
   const endpoint = fields && usableOrigin(fields.host);
@@ -56,12 +57,22 @@ export async function authorizeWithExecutionLink(
     mutate,
     resolveDesktopPairingUrl(endpoint, fields.pairingCode),
     environmentId,
+    grant,
   );
 }
 
 // registerPairing/registerSsh resolve after saving the route. Wait for the authenticated
 // session on that exact environment before requesting an independent execution credential.
-async function waitForConnection(environmentId: EnvironmentId, signal?: AbortSignal) {
+async function waitForConnection(
+  environmentId: EnvironmentId,
+  grant: ExecutionGrant,
+  signal?: AbortSignal,
+) {
+  const requiredScopes = [
+    AuthAccessWriteScope,
+    ...executionScopes,
+    ...(grant.additionalScopes ?? []),
+  ] as const;
   const deadline = Date.now() + 10_000;
   do {
     signal?.throwIfAborted();
@@ -89,15 +100,17 @@ export async function authorizeMachineExecution({
   workspaceEnvironmentId = null,
   mutate,
   endpointUrl,
+  grant = {},
   signal,
 }: {
   readonly environmentId: EnvironmentId;
   readonly workspaceEnvironmentId?: EnvironmentId | null;
   readonly mutate: Mutate;
   readonly endpointUrl?: string;
+  readonly grant?: ExecutionGrant;
   readonly signal?: AbortSignal;
 }): Promise<void> {
-  const environment = await waitForConnection(environmentId, signal);
+  const environment = await waitForConnection(environmentId, grant, signal);
   const addresses = executionAddresses(environment);
   const primaryId = readPrimaryEnvironmentId();
   const desktop = window.desktopBridge;
@@ -118,6 +131,7 @@ export async function authorizeMachineExecution({
     environmentId,
     mutate,
     addresses,
+    grant,
     ...(localMachine ? { localMachine } : {}),
     ...(signal ? { signal } : {}),
     ...(endpointUrl ? { endpointUrl } : {}),

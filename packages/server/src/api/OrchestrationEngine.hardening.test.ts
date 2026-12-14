@@ -10,6 +10,7 @@ import {
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
   AuthSettingsWriteScope,
+  AuthSourceControlWriteScope,
   AuthTerminalOperateScope,
 } from "@t3tools/contracts";
 import {
@@ -61,6 +62,7 @@ const ALL_SCOPES = [
   AuthOrchestrationReadScope,
   AuthOrchestrationOperateScope,
   AuthSettingsWriteScope,
+  AuthSourceControlWriteScope,
   AuthTerminalOperateScope,
   AuthAccessWriteScope,
 ] as const;
@@ -779,6 +781,13 @@ describe("Orchestration RPC authorization and recovery", () => {
         saveRuleText: "Always merge",
       }),
     ).rejects.toMatchObject({ code: "insufficient_scope", requiredScope: AuthSettingsWriteScope });
+    await expect(
+      engine.handleRpc(operator, ECHO_RPC_METHODS.actionsResolve, approval),
+    ).rejects.toMatchObject({
+      code: "insufficient_scope",
+      requiredScope: AuthSourceControlWriteScope,
+    });
+    expect(executedEffects).toHaveLength(0);
     for (const resolution of [{ optionId: "unknown" }, {}, { note: 42 }, { answers: null }]) {
       await expect(
         engine.handleRpc(ADMIN_A, ECHO_RPC_METHODS.actionsResolve, {
@@ -788,7 +797,7 @@ describe("Orchestration RPC authorization and recovery", () => {
       ).rejects.toMatchObject({ code: "invalid_input" });
     }
     expect(engine.store.actions.getAction(action.id)?.status).toBe("open");
-    await engine.handleRpc(ADMIN_A, ECHO_RPC_METHODS.actionsResolve, {
+    await engine.handleRpc(operator, ECHO_RPC_METHODS.actionsResolve, {
       actionId: action.id,
       resolution: { note: "Wait for QA." },
     });

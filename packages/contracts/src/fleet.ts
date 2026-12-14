@@ -1,5 +1,11 @@
 import * as Schema from "effect/Schema";
-import { AuthEnvironmentScope } from "@t3tools/contracts";
+import {
+  AuthEnvironmentScope,
+  AuthFilesystemReadScope,
+  AuthOrchestrationOperateScope,
+  AuthOrchestrationReadScope,
+  AuthSourceControlWriteScope,
+} from "@t3tools/contracts";
 import {
   DeviceId,
   EnvironmentId,
@@ -12,6 +18,20 @@ import {
 
 export const EnvironmentRole = Schema.Literals(["master", "worker"]);
 export type EnvironmentRole = typeof EnvironmentRole.Type;
+
+/** Machine credentials may extend this baseline only at explicit pairing time.
+ * Invited devices never inherit the machine's additional permissions. */
+export const MACHINE_EXECUTION_SCOPES = [
+  AuthOrchestrationReadScope,
+  AuthOrchestrationOperateScope,
+] as const;
+export const MachineOptionalScope = Schema.Literals([
+  AuthFilesystemReadScope,
+  AuthSourceControlWriteScope,
+]);
+export type MachineOptionalScope = typeof MachineOptionalScope.Type;
+export const MachineOptionalScopes = Schema.Array(MachineOptionalScope);
+export type MachineOptionalScopes = typeof MachineOptionalScopes.Type;
 
 export const FleetEnvironmentStatus = Schema.Literals([
   "connected",

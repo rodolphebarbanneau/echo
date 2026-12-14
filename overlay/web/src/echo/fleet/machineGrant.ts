@@ -1,12 +1,23 @@
-import { ECHO_RPC_METHODS, type EnvironmentId, type FleetEnvironment } from "@echo/contracts";
-import { AuthOrchestrationOperateScope, AuthOrchestrationReadScope } from "@t3tools/contracts";
+import {
+  ECHO_RPC_METHODS,
+  MACHINE_EXECUTION_SCOPES,
+  MachineOptionalScopes,
+  type EnvironmentId,
+  type FleetEnvironment,
+} from "@echo/contracts";
+import type { AuthGrantScope } from "@t3tools/contracts";
 import { isLocalLoopbackHost } from "@t3tools/shared/hostClassification";
 import { setPairingTokenOnUrl } from "@t3tools/shared/remote";
 import * as Schema from "effect/Schema";
 import type { EchoContextValue } from "../EchoProvider";
 
-export const executionScopes = [AuthOrchestrationReadScope, AuthOrchestrationOperateScope] as const;
+export const executionScopes = MACHINE_EXECUTION_SCOPES;
+export type ExecutionGrant = {
+  readonly additionalScopes?: MachineOptionalScopes;
+  readonly expectedSessionSecretRef?: string;
+};
 const Reason = Schema.Literals(["address", "permission", "connection", "credential", "identity"]);
+const isMachineOptionalScopes = Schema.is(MachineOptionalScopes);
 
 export class MachineAuthorizationError extends Schema.TaggedError<MachineAuthorizationError>()(
   "MachineAuthorizationError",
@@ -110,10 +121,22 @@ function setupError(error: unknown): MachineAuthorizationError {
       "Update the machine to a compatible version of T3 Code, then retry.",
     );
   }
+  if (/device grants/iu.test(reason)) {
+    return machineAuthorizationError(
+      "permission",
+      "Revoke this machine's device grants in Sharing & access → Workspace devices before reauthorizing it.",
+    );
+  }
+  if (/permissions changed/iu.test(reason)) {
+    return machineAuthorizationError(
+      "identity",
+      "This machine's permissions changed. Reopen Edit permissions and try again.",
+    );
+  }
   if (/scope|permission|forbidden|authorized|access:write|403/iu.test(reason)) {
     return machineAuthorizationError(
       "permission",
-      "Check your workspace permissions and grant orchestration read and operate access on the machine.",
+      "Check your workspace permissions. Create a fresh link on the machine with orchestration read, operate and the selected permissions.",
     );
   }
   if (/expired|invalid.*(?:code|credential)|401|pairing exchange failed/iu.test(reason)) {
@@ -172,10 +195,13 @@ export async function registerExecution(
   mutate: Mutate,
   pairingUrl: string,
   expectedEnvironmentId: EnvironmentId | null,
+  { additionalScopes, expectedSessionSecretRef }: ExecutionGrant = {},
 ) {
   try {
     const registered = await mutate<FleetEnvironment>(ECHO_RPC_METHODS.fleetAddMachine, {
       ...(expectedEnvironmentId ? { expectedEnvironmentId } : {}),
+      ...(additionalScopes ? { additionalScopes } : {}),
+      ...(expectedSessionSecretRef ? { expectedSessionSecretRef } : {}),
       pairingUrl,
     });
     if (expectedEnvironmentId && registered.environmentId !== expectedEnvironmentId) {
@@ -198,6 +224,7 @@ export async function grantExecution({
   endpointUrl,
   localMachine,
   signal,
+  grant = {},
   issue,
   revoke,
 }: {
@@ -207,7 +234,8 @@ export async function grantExecution({
   readonly endpointUrl?: string;
   readonly localMachine?: Omit<Parameters<typeof localMachineOrigin>[0], "targetId">;
   readonly signal?: AbortSignal;
-  readonly issue: (scopes: typeof executionScopes) => Promise<Grant | null>;
+  readonly grant?: ExecutionGrant;
+  readonly issue: (scopes: readonly AuthGrantScope[]) => Promise<Grant | null>;
   readonly revoke: (id: string) => Promise<boolean>;
 }): Promise<void> {
   const valid = trustedAddresses(addresses);
@@ -221,7 +249,10 @@ export async function grantExecution({
     );
   }
   signal?.throwIfAborted();
-  const issued = await issue(executionScopes).catch(() => null);
+  const additional = grant.additionalScopes ?? [];
+  if (!isMachineOptionalScopes(additional) || new Set(additional).size !== additional.length)
+    throw machineAuthorizationError("permission", "Invalid machine permissions.");
+  const issued = await issue([...executionScopes, ...additional]).catch(() => null);
   if (!issued) {
     throw machineAuthorizationError(
       "permission",
@@ -231,7 +262,7 @@ export async function grantExecution({
   try {
     signal?.throwIfAborted();
     const pairingUrl = setPairingTokenOnUrl(new URL("/pair", address), issued.credential).href;
-    await registerExecution(mutate, pairingUrl, environmentId);
+    await registerExecution(mutate, pairingUrl, environmentId, grant);
   } catch (error) {
     // A failed reachability check can leave a one-time grant unconsumed.
     const revoked = await revoke(issued.id).catch(() => false);

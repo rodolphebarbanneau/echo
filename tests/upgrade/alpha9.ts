@@ -74,7 +74,7 @@ const eventId = "renderer-failed";
 async function loadRelease(serverDir: string) {
   const server: { OrchestrationEngine: typeof OrchestrationEngine; LATEST_SCHEMA_VERSION: number } =
     await import(pathToFileURL(join(serverDir, "src", "index.ts")).href);
-  assert.equal(server.LATEST_SCHEMA_VERSION, 17);
+  const version = server.LATEST_SCHEMA_VERSION;
   const ids: Pick<
     typeof Ids,
     "EnvironmentId" | "ProjectId" | "ThreadId" | "RunId" | "FleetEventId"
@@ -95,7 +95,7 @@ async function loadRelease(serverDir: string) {
     observedAt: new Date().toISOString(),
     payload: { status: "failed", threadTitle: "Renderer", failure: "Missing reference scene" },
   };
-  return { Engine: server.OrchestrationEngine, identity, event };
+  return { Engine: server.OrchestrationEngine, identity, event, version };
 }
 
 type Release = Awaited<ReturnType<typeof loadRelease>>;
@@ -153,11 +153,18 @@ async function seed(engine: OrchestrationEngine, rpc: Rpc, { identity, event }: 
   engine.store.markFleetEventProcessed(event.id);
 }
 
-function receipts(db: DatabaseSync) {
+function receipts(db: DatabaseSync, expectedVersion: number) {
   assert.equal(db.prepare("PRAGMA integrity_check").get()?.integrity_check, "ok");
   assert.deepEqual(db.prepare("PRAGMA foreign_key_check").all(), []);
   const version = db.prepare("SELECT value FROM schema_meta WHERE key='schema_version'").get();
-  assert.equal(version?.value, "17");
+  assert.equal(version?.value, String(expectedVersion));
+  if (expectedVersion >= 18) {
+    assert.equal(
+      db.prepare("SELECT count(*) n FROM space_file_access WHERE workspace_root IS NOT NULL").get()
+        ?.n,
+      0,
+    );
+  }
   const requests = db.prepare("SELECT * FROM client_mutation ORDER BY mutation_id").all();
   const events = db.prepare("SELECT * FROM fleet_event ORDER BY id").all();
   assert.ok(requests.length >= 9);
@@ -220,7 +227,7 @@ async function start(
     assert(space);
     assert.equal(state.goals.length, 1);
     assert.equal(state.actions[0]?.status, "open");
-    const records = receipts(engine.database.db);
+    const records = receipts(engine.database.db, server.version);
     if (!previous) {
       const backup = engine.database.createBackup("upgrade");
       assert.ok(backup);
@@ -232,7 +239,7 @@ async function start(
     assert.equal(createdId(await rpc("spaces.create", request)), space.id);
     assert.equal(engine.store.recordFleetEvent(server.event), false);
     assert.equal((await snapshot()).revision, state.revision);
-    assert.equal(receipts(engine.database.db), records);
+    assert.equal(receipts(engine.database.db, server.version), records);
     if (afterUpgrade) await afterUpgrade(rpc);
   } finally {
     engine.stop();
@@ -258,6 +265,7 @@ async function run({ checkout, home, previous }: Invocation) {
     assert.notEqual(digest, alpha9Writer, "The target still contains the Alpha 9 writer");
   }
   const server = await loadRelease(serverDir);
+  assert.equal(server.version, previous ? 18 : 17);
   if (!previous) return start(server, home);
   const { migrateSpaces } = await import("../../scripts/workspace/migrate-spaces.ts");
   const bytes = () =>
@@ -266,15 +274,15 @@ async function run({ checkout, home, previous }: Invocation) {
       .filter((name) => name.startsWith("echo.sqlite"))
       .map((name) => [name, fs.readFileSync(join(home, name))]);
   const before = bytes();
-  for (const apply of [false, true, true]) {
-    assert.deepEqual(await migrateSpaces(home, apply), {
-      from: 17,
-      to: 17,
-      widgets: [],
-      backupPath: null,
-    });
-    assert.deepEqual(bytes(), before);
-  }
+  const plan = { from: 17, to: server.version, widgets: [], backupPath: null };
+  assert.deepEqual(await migrateSpaces(home, false), plan);
+  assert.deepEqual(bytes(), before);
+  const applied = await migrateSpaces(home, true);
+  assert.ok(applied.backupPath && fs.existsSync(applied.backupPath));
+  assert.deepEqual({ ...applied, backupPath: null }, plan);
+  const upgraded = bytes();
+  assert.deepEqual(await migrateSpaces(home, true), { ...plan, from: server.version });
+  assert.deepEqual(bytes(), upgraded);
   await start(server, home, previous);
   await start(server, home, previous);
   // Recover a fresh copy. The old backup itself must remain usable and untouched.
@@ -292,7 +300,7 @@ async function run({ checkout, home, previous }: Invocation) {
   });
   const restored = new DatabaseSync(file, { readOnly: true });
   try {
-    receipts(restored);
+    receipts(restored, server.version);
     const saved = restored.prepare("SELECT * FROM learned_rule WHERE space_id=? AND text=?");
     assert.equal(saved.all(rule.spaceId, rule.text).length, 1);
   } finally {
@@ -338,7 +346,14 @@ if (isMainThread) {
       fs.readdirSync(join(home, "backups")).filter((f) => f.endsWith(".sqlite"));
     const files = backups();
     await launch(root, home, previous);
-    assert.deepEqual(backups(), files);
+    const added = backups().filter((file) => !files.includes(file));
+    assert.equal(added.length, 1);
+    const preUpgrade = new DatabaseSync(join(home, "backups", added[0]!), { readOnly: true });
+    try {
+      assert.equal(receipts(preUpgrade, 17), previous.records);
+    } finally {
+      preUpgrade.close();
+    }
     assert.deepEqual(fs.readFileSync(previous.backup), baseline);
   });
 } else {

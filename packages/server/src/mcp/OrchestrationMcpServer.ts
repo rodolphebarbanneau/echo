@@ -28,6 +28,7 @@ import {
   TOOL_INPUT_SCHEMAS,
   toolAnnotationsFor,
 } from "./toolCatalog.ts";
+import { createInspectionTools } from "./inspectionTools.ts";
 import { createContextTools } from "./contextTools.ts";
 import { createWorkerInboxTools } from "./workerInboxTools.ts";
 import { createRouteTools } from "./routeTools.ts";
@@ -89,6 +90,7 @@ export class OrchestrationMcpServer {
     this.dispatcher = deps.dispatcher;
     this.handlers = {
       ...createContextTools(deps),
+      ...createInspectionTools(deps),
       ...createWorkerInboxTools(deps),
       ...createRouteTools(deps),
       ...createProposalTools(deps),

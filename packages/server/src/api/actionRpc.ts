@@ -1,10 +1,15 @@
 import { applyProposal, assistanceProposalExpired } from "../engine/ActionProposals.ts";
 import { nowIso } from "../time.ts";
 import { readPullRequestEvidence } from "../evidence/EvidenceResolver.ts";
-import { AuthSettingsWriteScope } from "@t3tools/contracts";
+import {
+  AuthOrchestrationReadScope,
+  AuthSettingsWriteScope,
+  AuthSourceControlWriteScope,
+} from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
 import {
   ActionResolution,
+  effectClassOf,
   isManualSetupAction,
   ECHO_RPC_METHODS,
   EchoRpcError,
@@ -427,6 +432,28 @@ export function createActionHandlers({
           });
       }
       // Validate consequential targets before recording consent. Recheck at dispatch.
+      if (effectToRun && effectClassOf(effectToRun.kind) !== "steer") {
+        if (effectToRun.kind === "open_pr" && !user.scopes.includes(AuthOrchestrationReadScope))
+          throw new EchoRpcError({
+            code: "insufficient_scope",
+            requiredScope: AuthOrchestrationReadScope,
+            reason: "Opening a pull request from a thread requires orchestration:read.",
+          });
+        if (!user.scopes.includes(AuthSourceControlWriteScope))
+          throw new EchoRpcError({
+            code: "insufficient_scope",
+            requiredScope: AuthSourceControlWriteScope,
+            reason:
+              "Approving branch pushes or pull request changes requires source-control:write.",
+          });
+        const machine = store.fleet.getEnvironment(effectToRun.environmentId);
+        if (machine?.role === "worker" && !machine.scopes.includes(AuthSourceControlWriteScope))
+          throw new EchoRpcError({
+            code: "unavailable",
+            reason:
+              "This machine needs source-control:write. In Settings → Environments, choose Edit permissions and enable “Write to source control”.",
+          });
+      }
       if (effectToRun?.kind === "merge_pr") {
         const pr = await readPullRequestEvidence(
           gateway,

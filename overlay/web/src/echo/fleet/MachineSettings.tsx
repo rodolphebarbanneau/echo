@@ -5,7 +5,12 @@ import {
   type EnvironmentId,
   type FleetEnvironment,
 } from "@echo/contracts";
-import { AuthAccessReadScope, AuthAccessWriteScope } from "@t3tools/contracts";
+import {
+  AuthAccessReadScope,
+  AuthAccessWriteScope,
+  AuthFilesystemReadScope,
+  AuthSourceControlWriteScope,
+} from "@t3tools/contracts";
 import { ChevronRightIcon } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { relativeTime } from "../components/EchoBrand";
@@ -287,12 +292,22 @@ function MachineAccessRow({ environmentId }: { readonly environmentId: Environme
           <ChevronRightIcon className={details ? "size-3 rotate-90" : "size-3"} />
         </button>
         {!host && (
-          <div className="flex gap-1">
+          <div className="flex flex-wrap gap-1">
             {(!machine || expired) && mayAdd && (
               <Button variant="outline" size="xs" onClick={() => setSetup(true)}>
                 {expired ? "Reauthorize" : "Allow execution"}
               </Button>
             )}
+            {machine &&
+              !expired &&
+              !pending &&
+              admin &&
+              mayAdd &&
+              state.hello?.machineGrantOptions && (
+                <Button variant="outline" size="xs" disabled={busy} onClick={() => setSetup(true)}>
+                  Edit permissions
+                </Button>
+              )}
             {machine && admin && (
               <Button
                 variant="ghost-muted"
@@ -454,6 +469,18 @@ function MachineDetails({
       "Workspace permissions",
       machine?.role === "master" ? "Workspace host" : machine?.scopes.join(", ") || "None",
     ],
+    ...(machine?.role === "worker" && machine.status !== "revocation_pending"
+      ? [
+          [
+            "Read project files",
+            machine.scopes.includes(AuthFilesystemReadScope) ? "Granted" : "Not granted",
+          ],
+          [
+            "Write to source control",
+            machine.scopes.includes(AuthSourceControlWriteScope) ? "Granted" : "Not granted",
+          ],
+        ]
+      : []),
     [
       "Available providers",
       available?.join(", ") ||

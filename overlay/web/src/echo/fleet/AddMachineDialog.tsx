@@ -1,5 +1,14 @@
-import type { EnvironmentId } from "@echo/contracts";
-import { AuthAccessWriteScope } from "@t3tools/contracts";
+import {
+  MACHINE_EXECUTION_SCOPES,
+  MachineOptionalScope,
+  type EnvironmentId,
+  type MachineOptionalScopes,
+} from "@echo/contracts";
+import {
+  AuthAccessWriteScope,
+  AuthFilesystemReadScope,
+  AuthSourceControlWriteScope,
+} from "@t3tools/contracts";
 import { PlusIcon } from "lucide-react";
 import { useEffect, useRef, useState, type ComponentProps, type ReactNode } from "react";
 import { useEcho, useOptionalEcho } from "../EchoProvider";
@@ -32,6 +41,17 @@ import {
 
 type Props = ComponentProps<typeof AddEnvironmentDialog>;
 type Capabilities = { readonly connect: boolean; readonly execute: boolean };
+
+const permissions = {
+  [AuthFilesystemReadScope]: {
+    label: "Read project files",
+    description: "Let the workspace inspect files and verify file checks on this machine.",
+  },
+  [AuthSourceControlWriteScope]: {
+    label: "Write to source control",
+    description: "Allow branch pushes and pull request creation and merges under your Space rules.",
+  },
+} satisfies Record<MachineOptionalScope, { label: string; description: string }>;
 
 export function useMachinePermissions() {
   const { activeHostEnvironmentId, state } = useEcho();
@@ -131,6 +151,15 @@ function Setup({
     execute: mayAdd,
   });
   const [target, setTarget] = useState<EnvironmentId | null>(initialTarget);
+  // Pin the reviewed credential for the lifetime of the dialog. A refresh
+  // while editing must not authorize an intervening replacement.
+  const [original] = useState(() => {
+    const machine = initialTarget && state.environments.get(initialTarget);
+    return machine && machine.role === "worker" && machine.status !== "removed" ? machine : null;
+  });
+  const [selected, setSelected] = useState<MachineOptionalScopes>(() =>
+    MachineOptionalScope.literals.filter((scope) => original?.scopes.includes(scope)),
+  );
   const [newConnection, setNewConnection] = useState(false);
   const [manual, setManual] = useState(false);
   const [link, setLink] = useState("");
@@ -150,16 +179,25 @@ function Setup({
   const direct = !target && capabilities.connect;
   const execute = capabilities.execute && mayAdd;
   const needsLink = !direct && (!target || manual || !environment);
-  const approved = record?.status === "connected" || record?.role === "master";
+  const options = admin ? state.hello?.machineGrantOptions : undefined;
+  const editing = !!original && !!options;
+  const approved = (!editing && record?.status === "connected") || record?.role === "master";
   const blocked = approved || record?.status === "revocation_pending";
+  const denied = selected.some((scope) => !options?.includes(scope));
+  const unchanged =
+    editing &&
+    record?.status === "connected" &&
+    MachineOptionalScope.literals.every(
+      (scope) => original.scopes.includes(scope) === selected.includes(scope),
+    );
   const showPicker = !initialTarget && !newConnection && !busy;
   const close = () => native.onOpenChange(false);
 
   async function submit(id: EnvironmentId | null, withLink = false) {
-    if (!execute || request.current) return;
+    if (!execute || request.current || denied || blocked || unchanged) return;
     if (
       id === activeHostEnvironmentId ||
-      (id && state.environments.get(id)?.status === "connected")
+      (!editing && id && state.environments.get(id)?.status === "connected")
     ) {
       close();
       return;
@@ -169,15 +207,20 @@ function Setup({
     setBusy(true);
     setFailure(null);
     try {
+      const grant = {
+        ...(options ? { additionalScopes: selected } : {}),
+        ...(editing ? { expectedSessionSecretRef: original.sessionSecretRef } : {}),
+      };
       if (withLink) {
         const suppliedLink = link;
         setLink("");
-        await authorizeWithExecutionLink(mutate, suppliedLink, id);
+        await authorizeWithExecutionLink(mutate, suppliedLink, id, grant);
       } else if (id) {
         await authorizeMachineExecution({
           environmentId: id,
           workspaceEnvironmentId: activeHostEnvironmentId,
           mutate,
+          grant,
           ...(id === target && selectedAddress ? { endpointUrl: selectedAddress } : {}),
           signal: controller.signal,
         });
@@ -185,7 +228,16 @@ function Setup({
         return;
       }
       if (!controller.signal.aborted) {
-        toastManager.add({ type: "success", title: "Workspace execution enabled" });
+        toastManager.add({
+          type: "success",
+          title: editing ? "Machine permissions updated" : "Workspace execution enabled",
+          ...(editing
+            ? {
+                description:
+                  "On stock T3 Code, revoke the previous execution session under Sharing & access on the machine.",
+              }
+            : {}),
+        });
         close();
       }
     } catch (error) {
@@ -212,6 +264,7 @@ function Setup({
           onValueChange={(value) => {
             const id = available.find((env) => env.environmentId === value)?.environmentId ?? null;
             setTarget(id);
+            setSelected([]);
             setLink("");
             setFailure(null);
             setManual(false);
@@ -257,6 +310,7 @@ function Setup({
             disabled={blocked || !mayAdd}
             onChange={() => {
               setCapabilities({ ...capabilities, execute: !capabilities.execute });
+              setSelected([]);
               setLink("");
               setFailure(null);
               setManual(false);
@@ -270,6 +324,41 @@ function Setup({
           </Choice>
         </div>
       )}
+      {!busy && execute && !blocked && options && (
+        <fieldset className="space-y-1">
+          <legend className="text-sm font-medium">Additional workspace permissions</legend>
+          <div className="divide-y divide-border/60 rounded-lg border border-border">
+            {MachineOptionalScope.literals.map((scope) => {
+              const checked = selected.includes(scope);
+              const allowed = options.includes(scope);
+              return (
+                <Choice
+                  key={scope}
+                  label={permissions[scope].label}
+                  checked={checked}
+                  disabled={!checked && !allowed}
+                  onChange={() => {
+                    setSelected(
+                      checked ? selected.filter((item) => item !== scope) : [...selected, scope],
+                    );
+                    setFailure(null);
+                    setLink("");
+                  }}
+                >
+                  {allowed
+                    ? permissions[scope].description
+                    : "Your workspace account cannot grant this permission."}
+                </Choice>
+              );
+            })}
+          </div>
+          {denied && (
+            <p className="text-xs text-warning">
+              Remove permissions you cannot grant or ask another administrator to update access.
+            </p>
+          )}
+        </fieldset>
+      )}
       {busy ? (
         <p role="status" className="flex items-center gap-2 text-sm">
           <Spinner /> Checking access from {workspace}…
@@ -277,7 +366,7 @@ function Setup({
       ) : blocked ? (
         <p role="status" className="text-sm">
           {approved
-            ? "This machine is already authorized."
+            ? "This machine is already authorized. To change its permissions, open the machine in Environments."
             : "Finish revoking the previous credential before adding this machine again."}
         </p>
       ) : !direct && !execute ? (
@@ -349,7 +438,7 @@ function Setup({
               />
               <span className="block text-xs text-muted-foreground">
                 On the machine, open Settings → Sharing &amp; access and create a fresh link with
-                only orchestration read and operate permissions.
+                only {[...MACHINE_EXECUTION_SCOPES, ...selected].join(", ")}.
               </span>
             </label>
           )}
@@ -363,10 +452,10 @@ function Setup({
           {!blocked && execute && (
             <Button
               size="sm"
-              disabled={!execute || (needsLink && !link.trim())}
+              disabled={denied || unchanged || (needsLink && !link.trim())}
               onClick={() => void submit(target, needsLink)}
             >
-              {failure ? "Retry" : "Allow workspace execution"}
+              {failure ? "Retry" : editing ? "Reauthorize" : "Allow workspace execution"}
             </Button>
           )}
         </div>
@@ -379,13 +468,16 @@ function Setup({
       {...native}
       hideTrigger
       machine={{
-        title: newConnection
-          ? `Connected to ${targetName}`
-          : initialTarget
-            ? `Allow execution on ${targetName}?`
-            : "Add machine",
-        description:
-          initialTarget || newConnection
+        title: editing
+          ? `Edit permissions for ${targetName}`
+          : newConnection
+            ? `Connected to ${targetName}`
+            : initialTarget
+              ? `Allow execution on ${targetName}?`
+              : "Add machine",
+        description: editing
+          ? `Replace ${workspace}’s execution credential. Orchestration read and operate access stay enabled. This device’s connection stays separate.`
+          : initialTarget || newConnection
             ? `Authorize ${workspace} to run work on this machine with a separate credential.`
             : "Choose how to use this machine.",
         controls,

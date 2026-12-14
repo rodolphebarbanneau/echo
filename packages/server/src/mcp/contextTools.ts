@@ -500,7 +500,18 @@ export function createContextTools({
           : {}),
         ...(wants("managedThreads") ? { managedThreads: projectedManagedThreads } : {}),
         ...(wants("remainingBudgets") ? { remainingBudgets } : {}),
-        ...(wants("members") ? { members: allMembers } : {}),
+        ...(wants("members")
+          ? {
+              members: allMembers,
+              ...(binding.scope === "space" && {
+                memberInventory: {
+                  total: allMembers.length,
+                  tool: "echo_list_projects",
+                  pagination: "nextCursor",
+                },
+              }),
+            }
+          : {}),
         ...(wants("environments") ? { environments: safeEnvironments } : {}),
         ...(wants("widgets") ? { widgets: allWidgets.slice(0, 20) } : {}),
         ...(wants("boards") ? { boards: allBoards.slice(0, 20) } : {}),

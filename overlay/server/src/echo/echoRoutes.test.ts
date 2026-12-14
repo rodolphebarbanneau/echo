@@ -532,7 +532,7 @@ describe("echoRoutes loopback, auth header, query parsing & HTTP routes", () => 
             result: { tools: { name: string; inputSchema: { type: string } }[] };
           };
           const names = listing.result.tools.map((tool) => tool.name);
-          expect(names).toHaveLength(25);
+          expect(names).toHaveLength(31);
           expect(new Set(names).size).toBe(names.length);
           expect(names).toEqual(
             expect.arrayContaining([

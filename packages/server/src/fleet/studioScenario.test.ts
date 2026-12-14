@@ -1,4 +1,5 @@
 import { expect, it } from "vite-plus/test";
+import { AuthFilesystemReadScope } from "@t3tools/contracts";
 import { CheckVerifier } from "../proof/CheckVerifier.ts";
 import { temporaryLoopbackHome } from "./loopbackT3.fixture.ts";
 import { projectId, setup, threadId, worker } from "./remoteCoordination.fixture.ts";
@@ -7,7 +8,9 @@ it("resumes a release after an offline restart and requires proof from the publi
   annotate,
 }) => {
   const home = temporaryLoopbackHome();
-  const publisher = await worker("publisher", "0.1.16");
+  const publisher = await worker("publisher", "0.1.16", {
+    additionalScopes: [AuthFilesystemReadScope],
+  });
   const reviewer = await worker("reviewer", "custom");
   const report = "release/manifest.json";
   let coordinator = setup(home);

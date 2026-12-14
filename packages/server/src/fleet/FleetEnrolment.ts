@@ -7,13 +7,17 @@ import {
   AuthOrchestrationReadScope,
   type AuthEnvironmentScope,
 } from "@t3tools/contracts";
-import type {
-  Device,
-  DeviceGrant,
-  DeviceId,
-  EnrolmentCredential,
-  EnvironmentId,
-  FleetEnvironment,
+import {
+  EchoRpcError,
+  MACHINE_EXECUTION_SCOPES,
+  MachineOptionalScope,
+  type MachineOptionalScopes,
+  type Device,
+  type DeviceGrant,
+  type DeviceId,
+  type EnrolmentCredential,
+  type EnvironmentId,
+  type FleetEnvironment,
 } from "@echo/contracts";
 import type { EchoHost } from "../host/EchoHost.ts";
 import { newId } from "../recordIdentity.ts";
@@ -24,10 +28,53 @@ type PendingCredential = Pick<FleetEnvironment, "endpointUrl" | "sessionSecretRe
   readonly revoked?: boolean;
 };
 
-export const DEFAULT_DEVICE_MACHINE_SCOPES: ReadonlyArray<AuthEnvironmentScope> = [
-  AuthOrchestrationReadScope,
-  AuthOrchestrationOperateScope,
-];
+export const DEFAULT_DEVICE_MACHINE_SCOPES: ReadonlyArray<AuthEnvironmentScope> =
+  MACHINE_EXECUTION_SCOPES;
+
+type MachineGrant = {
+  readonly additionalScopes: MachineOptionalScopes;
+  readonly expectedSessionSecretRef?: string;
+};
+
+function validateMachineGrant(
+  store: OrchestrationStore,
+  environmentId: EnvironmentId,
+  grant: MachineGrant,
+) {
+  const prior = store.fleet.getEnvironment(environmentId);
+  if (prior?.status === "revocation_pending")
+    throw new Error("Finish revoking the previous connection before pairing again.");
+  const active = prior && prior.status !== "removed" ? prior : undefined;
+  // Only legacy execution credentials can revoke direct device grants.
+  // Keep the credential until the worker has confirmed every revocation.
+  if (
+    active?.scopes.includes(AuthAccessWriteScope) &&
+    store.fleet
+      .listDeviceGrantsForEnvironment(environmentId)
+      .some((deviceGrant) => deviceGrant.revokedAt === null)
+  )
+    throw new EchoRpcError({
+      code: "conflict",
+      reason:
+        "Revoke this machine's device grants in Sharing & access → Workspace devices before reauthorizing it.",
+    });
+  const changed =
+    active &&
+    MachineOptionalScope.literals.some(
+      (scope) => active.scopes.includes(scope) !== grant.additionalScopes.includes(scope),
+    );
+  // A stale dialog or a new connection made with a pasted URL must not silently
+  // replace a previously granted set of permissions.
+  if (
+    (changed || grant.expectedSessionSecretRef !== undefined) &&
+    grant.expectedSessionSecretRef !== active?.sessionSecretRef
+  )
+    throw new EchoRpcError({
+      code: "conflict",
+      reason: "This machine's permissions changed. Reopen Edit permissions and try again.",
+    });
+  return prior;
+}
 
 const isGrantScope = is(AuthGrantScope);
 
@@ -157,8 +204,11 @@ export class FleetEnrolment {
     customName?: string,
     expectedEnvironmentId?: EnvironmentId,
     delegatedDevice?: DeviceId,
+    grant: MachineGrant = { additionalScopes: [] },
   ): Promise<FleetEnvironment> {
     if (delegatedDevice) {
+      if (grant.additionalScopes.length || grant.expectedSessionSecretRef)
+        throw new Error("A device invitation cannot change machine permissions.");
       if (!expectedEnvironmentId || this.store.fleet.getEnvironment(expectedEnvironmentId))
         throw new Error("This invitation can only add a new machine with a verified identity.");
       if (
@@ -172,7 +222,14 @@ export class FleetEnrolment {
       // Reserve a known identity before spending the one-time pairing link.
       // A concurrent removal or a second registration must not orphan a grant.
       const register = () =>
-        this.registerWorker(actor, pairingUrl, customName, expectedEnvironmentId, delegatedDevice);
+        this.registerWorker(
+          actor,
+          pairingUrl,
+          grant,
+          customName,
+          expectedEnvironmentId,
+          delegatedDevice,
+        );
       return expectedEnvironmentId
         ? await this.changeWorker(expectedEnvironmentId, register)
         : await register();
@@ -184,28 +241,30 @@ export class FleetEnrolment {
   private async registerWorker(
     actor: string,
     pairingUrl: string,
+    grant: MachineGrant,
     customName?: string,
     expectedEnvironmentId?: EnvironmentId,
     delegatedDevice?: DeviceId,
   ): Promise<FleetEnvironment> {
-    if (
-      expectedEnvironmentId &&
-      this.store.fleet.getEnvironment(expectedEnvironmentId)?.status === "revocation_pending"
-    )
-      throw new Error("Finish revoking the previous connection before pairing again.");
-    const redeemed = await this.gateway.redeemPairingUrl(pairingUrl, expectedEnvironmentId);
-    if (redeemed.environmentId === this.host.masterEnvironmentId) {
-      throw new Error("Cannot add the Master environment as its own worker.");
-    }
-    if (expectedEnvironmentId && expectedEnvironmentId !== redeemed.environmentId)
-      throw new Error("Machine identity mismatch. Check the pairing address before retrying.");
-    if (!DEFAULT_DEVICE_MACHINE_SCOPES.every((scope) => redeemed.scopes.includes(scope)))
-      throw new Error("This machine must grant both read and run access to the workspace.");
+    if (expectedEnvironmentId) validateMachineGrant(this.store, expectedEnvironmentId, grant);
+    const redeemed = await this.gateway.redeemPairingUrl(
+      pairingUrl,
+      expectedEnvironmentId,
+      grant.additionalScopes,
+    );
     let committed = false;
     const persist = async () => {
-      const prior = this.store.fleet.getEnvironment(redeemed.environmentId);
-      if (prior?.status === "revocation_pending")
-        throw new Error("Finish revoking the previous connection before pairing again.");
+      if (redeemed.environmentId === this.host.masterEnvironmentId)
+        throw new Error("Cannot add the Master environment as its own worker.");
+      if (expectedEnvironmentId && expectedEnvironmentId !== redeemed.environmentId)
+        throw new Error("Machine identity mismatch. Check the pairing address before retrying.");
+      const requested = [...MACHINE_EXECUTION_SCOPES, ...grant.additionalScopes];
+      if (
+        redeemed.scopes.length !== requested.length ||
+        !requested.every((scope) => redeemed.scopes.includes(scope))
+      )
+        throw new Error("Pairing must grant the selected machine permissions.");
+      const prior = validateMachineGrant(this.store, redeemed.environmentId, grant);
       if (prior && delegatedDevice)
         throw new Error("Only a workspace administrator may replace a machine.");
       // A re-pair may point at a different server. Never overwrite the secret
@@ -217,7 +276,8 @@ export class FleetEnrolment {
       const versionWarning = checkVersionCompatibility(redeemed.t3Version);
       const env: FleetEnvironment = {
         environmentId: redeemed.environmentId,
-        name: customName?.trim() || redeemed.name,
+        name:
+          customName?.trim() || (grant.expectedSessionSecretRef && prior?.name) || redeemed.name,
         role: "worker",
         endpointUrl: redeemed.endpointUrl,
         sessionSecretRef: secretRef,

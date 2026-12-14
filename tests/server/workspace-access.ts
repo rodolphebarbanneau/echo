@@ -1,7 +1,11 @@
 import { strict as assert } from "node:assert";
 
 /** Exercise native one-time grants and live session invalidation on a disposable Master. */
-export async function verifyWorkspaceAccess(baseUrl: string, adminCookie: string) {
+export async function verifyWorkspaceAccess(
+  baseUrl: string,
+  adminCookie: string,
+  target: { spaceId: string; environmentId: string; projectId: string },
+) {
   const rpc = async (cookie: string, method: string, payload: object = {}, status = 200) => {
     const result = await fetch(`${baseUrl}/api/echo/rpc`, {
       method: "POST",
@@ -42,6 +46,23 @@ export async function verifyWorkspaceAccess(baseUrl: string, adminCookie: string
   assert.deepEqual(deviceState.permissions.toSorted(), hello.permissions.toSorted());
   assert.equal((await sessionState(adminCookie)).echoDeviceGrant, undefined);
   await rpc(cookie, "echo.workspace.update", { name: "Denied", icon: null }, 403);
+  const projectAccess = await rpc(cookie, "echo.spaces.inspectAccess", target);
+  assert.deepEqual(projectAccess.user, { canReadFiles: false, canManage: false, canOperate: true });
+  assert.equal(projectAccess.revision, null);
+  await rpc(
+    cookie,
+    "echo.spaces.setFileAccess",
+    {
+      ...target,
+      mutationId: "audit-device-grant",
+      workspaceRoot: projectAccess.workspaceRoot,
+      expectedRevision: null,
+      projectCreatedAt: projectAccess.projectCreatedAt,
+      policy: { wholeProject: true, locations: [] },
+    },
+    403,
+  );
+  assert.equal((await rpc(adminCookie, "echo.spaces.inspectAccess", target)).approvedRoot, null);
   await rpc(cookie, "echo.fleet.enrolDevice", { label: "Denied" }, 403);
   const connection = await fetch(`${baseUrl}/api/echo/events`, {
     headers: { cookie },

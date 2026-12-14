@@ -7,15 +7,18 @@ import * as Path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 import {
   AuthAccessWriteScope,
+  AuthFilesystemReadScope,
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
   AuthSettingsWriteScope,
+  AuthSourceControlWriteScope,
   AuthTerminalOperateScope,
 } from "@t3tools/contracts";
 import {
   ECHO_RPC_METHODS,
   type Space,
   type EnvironmentId,
+  type FleetEnvironment,
   type Goal,
   type GoalCheck,
   type ProjectId,
@@ -115,12 +118,12 @@ function createScenarioHarness(options?: {
   };
 
   const gateway: T3Gateway = {
-    redeemPairingUrl: async () => ({
+    redeemPairingUrl: async (_url, _expectedId, additional = []) => ({
       environmentId: "env_worker_a" as EnvironmentId,
       endpointUrl: "http://10.0.0.5:3773",
       name: "GPU Worker",
       sessionToken: "secret_worker_tok",
-      scopes: [AuthOrchestrationReadScope, AuthOrchestrationOperateScope],
+      scopes: [AuthOrchestrationReadScope, AuthOrchestrationOperateScope, ...additional],
       t3Version: "0.1.14",
       capabilities: ["threads"],
     }),
@@ -1140,6 +1143,70 @@ describe("OrchestrationEngine End-to-End Scenarios", () => {
     });
   });
 
+  it("requires a fresh, explicit, caller-bounded grant to change machine permissions", async () => {
+    const { engine } = createScenarioHarness();
+    await engine.start();
+    const id = "env_worker_a" as EnvironmentId;
+    const baseline = [AuthOrchestrationReadScope, AuthOrchestrationOperateScope];
+    const additions = [AuthFilesystemReadScope, AuthSourceControlWriteScope];
+    const admin = { ...ADMIN_USER, scopes: [...ADMIN_USER.scopes, ...additions] };
+    const machine = {
+      expectedEnvironmentId: id,
+      pairingUrl: "https://worker.test/pair#token=redact-me",
+    };
+    const pair = (user: EchoAuthenticatedUser, input: Record<string, unknown> = {}) =>
+      engine.handleRpc(user, ECHO_RPC_METHODS.fleetAddMachine, {
+        ...machine,
+        ...input,
+      }) as Promise<FleetEnvironment>;
+    await expect(engine.handleRpc(admin, ECHO_RPC_METHODS.hello, {})).resolves.toMatchObject({
+      machineGrantOptions: additions,
+    });
+    await expect(engine.handleRpc(ADMIN_USER, ECHO_RPC_METHODS.hello, {})).resolves.toMatchObject({
+      machineGrantOptions: [],
+    });
+    for (const additionalScopes of [
+      [AuthTerminalOperateScope],
+      [AuthAccessWriteScope],
+      null,
+      [...additions, ...additions],
+    ]) {
+      await expect(pair(admin, { additionalScopes })).rejects.toMatchObject({
+        code: "invalid_input",
+      });
+    }
+    await expect(pair(ADMIN_USER, { additionalScopes: additions })).rejects.toMatchObject({
+      code: "forbidden",
+    });
+    expect(engine.store.fleet.getEnvironment(id)).toBeNull();
+    const worker = await pair(admin, { name: "Release workstation" });
+    expect(worker.scopes).toEqual(baseline);
+    await expect(pair(admin, { additionalScopes: additions })).rejects.toMatchObject({
+      code: "conflict",
+    });
+    const elevated = await pair(admin, {
+      expectedSessionSecretRef: worker.sessionSecretRef,
+      additionalScopes: additions,
+    });
+    expect(elevated.scopes).toEqual([...baseline, ...additions]);
+    expect(elevated.name).toBe("Release workstation");
+    expect(elevated.sessionSecretRef).not.toBe(worker.sessionSecretRef);
+    await expect(pair(admin)).rejects.toMatchObject({ code: "conflict" });
+    await expect(
+      pair(admin, {
+        expectedSessionSecretRef: worker.sessionSecretRef,
+        additionalScopes: [],
+      }),
+    ).rejects.toMatchObject({ code: "conflict" });
+    expect(engine.store.fleet.getEnvironment(id)?.scopes).toEqual(elevated.scopes);
+    await expect(
+      pair(admin, {
+        expectedSessionSecretRef: elevated.sessionSecretRef,
+        additionalScopes: [AuthFilesystemReadScope],
+      }),
+    ).resolves.toMatchObject({ scopes: [...baseline, AuthFilesystemReadScope] });
+  });
+
   it("only lets an explicitly authorized device add one newly identified execution machine", async () => {
     const { engine } = createScenarioHarness();
     await engine.start();
@@ -1159,7 +1226,14 @@ describe("OrchestrationEngine End-to-End Scenarios", () => {
     };
     await expect(engine.handleRpc(user, ECHO_RPC_METHODS.hello, {})).resolves.toMatchObject({
       canAddMachine: true,
+      machineGrantOptions: [],
     });
+    await expect(
+      engine.handleRpc(user, ECHO_RPC_METHODS.fleetAddMachine, {
+        ...machine,
+        additionalScopes: [AuthFilesystemReadScope],
+      }),
+    ).rejects.toMatchObject({ code: "forbidden" });
     await expect(
       engine.handleRpc(user, ECHO_RPC_METHODS.fleetEnrolDevice, { label: "Other" }),
     ).rejects.toThrow(/requires scope/);

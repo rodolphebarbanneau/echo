@@ -145,10 +145,18 @@ try {
   await button(page, "Add machine").first().click();
   const connectDevice = page.getByRole("checkbox", { name: "Connect this device" });
   const allowExecution = page.getByRole("checkbox", { name: "Allow workspace execution" });
+  const fileReads = page.getByRole("checkbox", { name: "Read project files" });
+  const sourceWrites = page.getByRole("checkbox", { name: "Write to source control" });
   await allowExecution.waitFor();
   assert(await connectDevice.isChecked());
   assert(await allowExecution.isChecked());
+  assert(!(await fileReads.isChecked()));
+  assert(!(await sourceWrites.isChecked()));
+  await fileReads.click();
+  assert(await fileReads.isChecked());
+  assert(!(await sourceWrites.isChecked()));
   await allowExecution.click();
+  await fileReads.waitFor({ state: "hidden" });
   assert(await connectDevice.isChecked());
   assert(!(await allowExecution.isChecked()));
   await page.getByRole("textbox", { name: "Host", exact: true }).waitFor();
@@ -161,6 +169,8 @@ try {
   assert.equal(await page.getByLabel("Execution pairing link", { exact: false }).count(), 0);
   await allowExecution.click();
   assert(!(await connectDevice.isChecked()));
+  assert(!(await fileReads.isChecked()));
+  assert(!(await sourceWrites.isChecked()));
   await page.getByLabel("Execution pairing link", { exact: false }).fill("unused");
   await allowExecution.click();
   assert(!(await connectDevice.isChecked()));

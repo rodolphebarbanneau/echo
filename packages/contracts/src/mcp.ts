@@ -277,6 +277,12 @@ export const McpEffectResult = Schema.Struct({
 export type McpEffectResult = typeof McpEffectResult.Type;
 
 export const ECHO_MCP_TOOL_NAMES = [
+  "echo_list_projects",
+  "echo_inspect_access",
+  "echo_list_scheduled_tasks",
+  "echo_list_repositories",
+  "echo_list_pull_requests",
+  "echo_read_file",
   "echo_get_context",
   "echo_read_thread",
   "echo_read_worker_result",

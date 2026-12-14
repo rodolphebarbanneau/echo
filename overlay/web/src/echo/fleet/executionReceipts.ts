@@ -1,4 +1,10 @@
-import type { AuthClientSession, EnvironmentId } from "@t3tools/contracts";
+import { MACHINE_EXECUTION_SCOPES, MachineOptionalScope } from "@echo/contracts";
+import type { AuthClientSession, AuthEnvironmentScope, EnvironmentId } from "@t3tools/contracts";
+
+const allowed = new Set<AuthEnvironmentScope>([
+  ...MACHINE_EXECUTION_SCOPES,
+  ...MachineOptionalScope.literals,
+]);
 
 // A native administrator can revoke a stock T3 session, but the session cannot
 // revoke itself. Only correlate labels minted by this device. Never accept a
@@ -66,9 +72,9 @@ export function matchExecutionSession(sessions: readonly Session[], receipts: re
       continue;
     const scopes = session.permissions ?? session.scopes;
     if (
-      scopes.length === 2 &&
-      scopes.includes("orchestration:read") &&
-      scopes.includes("orchestration:operate")
+      new Set(scopes).size === scopes.length &&
+      scopes.every((scope) => allowed.has(scope)) &&
+      MACHINE_EXECUTION_SCOPES.every((scope) => scopes.includes(scope))
     )
       return { sessionId: session.sessionId, label };
   }

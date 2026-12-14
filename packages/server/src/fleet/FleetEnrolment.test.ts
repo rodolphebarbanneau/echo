@@ -1,9 +1,11 @@
 import { describe, expect, it } from "vite-plus/test";
 import {
   AuthAccessWriteScope,
+  AuthFilesystemReadScope,
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
   AuthSettingsWriteScope,
+  AuthSourceControlWriteScope,
   AuthTerminalOperateScope,
   type AuthEnvironmentScope,
 } from "@t3tools/contracts";
@@ -59,12 +61,30 @@ describe("FleetEnrolment device isolation & scope narrowing", () => {
       await expect(inFlight).rejects.toThrow(/Cannot persist/);
       expect(retired).toEqual(["unused-session"]);
       expect(store.fleet.getEnvironment(id)).toBeNull();
+      const elevated = new FleetEnrolment(store, host, {
+        ...gateway,
+        redeemPairingUrl: async (url) => {
+          const worker = await gateway.redeemPairingUrl(url);
+          return {
+            ...worker,
+            sessionToken: "overbroad-session",
+            scopes: [...worker.scopes, AuthAccessWriteScope],
+          };
+        },
+      });
+      await expect(elevated.addWorker("user", "third", undefined, id)).rejects.toThrow(
+        /selected machine permissions/,
+      );
+      expect(retired).toEqual(["unused-session", "overbroad-session"]);
+      expect(store.fleet.getEnvironment(id)).toBeNull();
     } finally {
       db.close();
     }
   });
 
   it("never widens an empty or disjoint scope intersection to read access", () => {
+    const optional = [AuthFilesystemReadScope, AuthSourceControlWriteScope];
+    expect(narrowDeviceScopes(optional, optional, optional)).toEqual([]);
     expect(narrowDeviceScopes(["review:write"], undefined, undefined)).toEqual([]);
     expect(narrowDeviceScopes([], undefined, undefined)).toEqual([]);
     expect(narrowDeviceScopes(undefined, [], undefined)).toEqual([]);
@@ -123,8 +143,7 @@ describe("FleetEnrolment device isolation & scope narrowing", () => {
         endpointUrl: "http://10.0.0.9:3773",
         name: "Build Box",
         sessionToken: "worker_tok",
-        // Worker only has read + operate (NOT terminal:operate!)
-        scopes: [AuthOrchestrationReadScope, AuthOrchestrationOperateScope, AuthAccessWriteScope],
+        scopes: [AuthOrchestrationReadScope, AuthOrchestrationOperateScope],
         t3Version: "0.1.14",
         capabilities: ["threads"],
       }),
@@ -169,7 +188,21 @@ describe("FleetEnrolment device isolation & scope narrowing", () => {
     expect(secrets.size).toBe(0);
     expect(store.fleet.getEnvironment(masterEnv.environmentId)?.role).toBe("master");
 
-    await enrolment.addWorker("user:admin_sess_1", "http://10.0.0.9:3773/pair?token=bootstrap");
+    const worker = await enrolment.addWorker(
+      "user:admin_sess_1",
+      "http://10.0.0.9:3773/pair?token=bootstrap",
+    );
+    // Model an existing legacy administrator session. New worker credentials
+    // cannot grant access:write, even when the caller can manage devices.
+    store.fleet.saveEnvironment("legacy", {
+      ...worker,
+      scopes: [
+        ...worker.scopes,
+        AuthAccessWriteScope,
+        AuthFilesystemReadScope,
+        AuthSourceControlWriteScope,
+      ],
+    });
     await expect(
       enrolment.enrolDevice({
         actor: "user:admin_sess_1",
@@ -180,6 +213,8 @@ describe("FleetEnrolment device isolation & scope narrowing", () => {
     expect(issuedMasterScopes).toHaveLength(0);
 
     const callerAdminScopes: ReadonlyArray<AuthEnvironmentScope> = [
+      AuthFilesystemReadScope,
+      AuthSourceControlWriteScope,
       AuthOrchestrationReadScope,
       AuthOrchestrationOperateScope,
       AuthTerminalOperateScope,
@@ -194,6 +229,8 @@ describe("FleetEnrolment device isolation & scope narrowing", () => {
       callerScopes: callerAdminScopes,
       // Even if caller requests access:write or settings:write, narrowDeviceScopes strips them!
       scopes: [
+        AuthFilesystemReadScope,
+        AuthSourceControlWriteScope,
         AuthOrchestrationReadScope,
         AuthOrchestrationOperateScope,
         AuthTerminalOperateScope,
@@ -214,15 +251,46 @@ describe("FleetEnrolment device isolation & scope narrowing", () => {
     );
     expect(enrolled.credentials[1]?.environmentId).toBe("env_worker_1");
 
-    // Master & Worker scopes strictly exclude access:write and settings:write
-    expect(issuedMasterScopes[0]).not.toContain(AuthAccessWriteScope);
-    expect(issuedMasterScopes[0]).not.toContain(AuthSettingsWriteScope);
-    expect(issuedMasterScopes[0]).not.toContain(AuthTerminalOperateScope);
-    // Worker scopes also intersected with worker's own scopes (no terminal:operate since worker didn't have it)
+    // Neither device credential inherits the legacy worker's other grants.
+    expect(issuedMasterScopes[0]).toEqual([
+      AuthOrchestrationReadScope,
+      AuthOrchestrationOperateScope,
+    ]);
     expect(issuedWorkerScopes[0]).toEqual([
       AuthOrchestrationReadScope,
       AuthOrchestrationOperateScope,
     ]);
+
+    // The legacy administrator credential is still needed for the iPad's direct grant.
+    const exchanged: string[] = [];
+    const retired: string[] = [];
+    const rotation = new FleetEnrolment(store, host, {
+      ...gateway,
+      redeemPairingUrl: async (url) => {
+        exchanged.push(url);
+        return { ...(await gateway.redeemPairingUrl(url)), sessionToken: url + "-session" };
+      },
+      revokeRetiredCredential: async (_endpoint, token) => {
+        retired.push(token);
+        return true;
+      },
+    });
+    const reauthorize = () =>
+      rotation.addWorker("user:admin_sess_1", "known", undefined, worker.environmentId, undefined, {
+        expectedSessionSecretRef: worker.sessionSecretRef,
+        additionalScopes: [],
+      });
+    const conflict = { code: "conflict", reason: expect.stringContaining("device grants") };
+    await expect(reauthorize()).rejects.toMatchObject(conflict);
+    expect(exchanged).toEqual([]);
+    // A pasted link without a known identity can be checked only after exchange.
+    await expect(rotation.addWorker("user:admin_sess_1", "pasted")).rejects.toMatchObject(conflict);
+    expect(exchanged).toEqual(["pasted"]);
+    expect(retired).toEqual(["pasted-session"]);
+    expect(store.fleet.getEnvironment(worker.environmentId)?.sessionSecretRef).toBe(
+      worker.sessionSecretRef,
+    );
+    expect(secrets.get(worker.sessionSecretRef)).toBe("worker_tok");
 
     // Revoking device revokes ONLY the device's own Master session + worker session — NEVER admin_sess_1!
     const revokeRes = await enrolment.revokeDevice("user:admin_sess_1", enrolled.device.id);
@@ -232,6 +300,12 @@ describe("FleetEnrolment device isolation & scope narrowing", () => {
     expect(revokedWorkerSessions).toEqual([
       { envId: "env_worker_1", sessionId: "worker_device_sess_77" },
     ]);
+
+    const updated = await reauthorize();
+    expect(updated.scopes).toEqual(worker.scopes);
+    expect(secrets.get(updated.sessionSecretRef)).toBe("known-session");
+    expect(secrets.has(worker.sessionSecretRef)).toBe(false);
+    expect(retired).toEqual(["pasted-session", "worker_tok"]);
 
     // Direct helper check: caller with read-only scope cannot escalate worker grant to operate
     expect(
@@ -297,7 +371,7 @@ describe("FleetEnrolment device isolation & scope narrowing", () => {
           endpointUrl: isW2 ? "http://10.0.0.2:3773" : "http://10.0.0.1:3773",
           name: isW2 ? "Worker 2" : "Worker 1",
           sessionToken: isW2 ? "tok_w2" : "tok_w1",
-          scopes: [AuthOrchestrationReadScope, AuthOrchestrationOperateScope, AuthAccessWriteScope],
+          scopes: [AuthOrchestrationReadScope, AuthOrchestrationOperateScope],
           t3Version: "0.1.14",
           capabilities: ["threads"],
         };
@@ -335,6 +409,13 @@ describe("FleetEnrolment device isolation & scope narrowing", () => {
     await enrolment.addWorker("user:admin", "http://10.0.0.2:3773/pair?token=worker2");
 
     const environmentIds = ["env_w1", "env_w2"] as EnvironmentId[];
+    for (const id of environmentIds) {
+      const legacy = store.fleet.getEnvironment(id)!;
+      store.fleet.saveEnvironment("legacy", {
+        ...legacy,
+        scopes: [...legacy.scopes, AuthAccessWriteScope],
+      });
+    }
     const defaultInvite = await enrolment.enrolDevice({
       actor: "user:admin",
       label: "Default phone",

@@ -37,6 +37,7 @@ import {
   launchedWorkerRun,
   workerDelivery,
   workerOutput,
+  isVerifiedPullRequestMiss,
   WakeNotDeliveredError,
 } from "@echo/server";
 import type {
@@ -1537,7 +1538,7 @@ export const makeEchoHostLive = Effect.gen(function* () {
           .pipe(
             Effect.catchTags({
               PullRequestOperationError: (error) =>
-                error.reason === "not-found" ? Effect.succeed(null) : Effect.fail(error),
+                isVerifiedPullRequestMiss(error) ? Effect.succeed(null) : Effect.fail(error),
             }),
           ),
       );

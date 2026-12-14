@@ -1,3 +1,6 @@
+export { readVerifiedProjectFile } from "./inspection/projectFile.ts";
+export { isVerifiedPullRequestMiss } from "./inspection/repositories.ts";
+export { scheduleExecution } from "./inspection/scheduledTasks.ts";
 export { nowIso } from "./time.ts";
 export { ChangeFeed } from "./api/ChangeFeed.ts";
 export {

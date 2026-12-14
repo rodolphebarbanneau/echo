@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vite-plus/test";
+import { AuthFilesystemReadScope } from "@t3tools/contracts";
 import type { ProjectId } from "@echo/contracts";
 import { WORKER_REPORT_JSON_SCHEMA } from "@echo/contracts";
 import { prepareWorkerEffect } from "../engine/workerDispatch.ts";
@@ -6,6 +7,22 @@ import { dropReply } from "./loopbackT3.fixture.ts";
 import { barrier, projectId, setup, threadId, worker } from "./remoteCoordination.fixture.ts";
 
 describe("linked T3 workers", () => {
+  it("reports an unavailable verified file reader even when stock T3 grants filesystem access", async () => {
+    const server = await worker("stock", "0.1.16", { additionalScopes: [AuthFilesystemReadScope] });
+    const h = setup();
+    try {
+      const environmentId = await h.connect(server);
+      const source = await h.gateway.openInspection(h.space.id, environmentId, projectId);
+      server.state.files.set("README.md", "native contents");
+      await expect(source.checkFileSupport()).rejects.toMatchObject({ status: "unverifiable" });
+      await expect(source.readFile("README.md")).rejects.toMatchObject({ status: "unverifiable" });
+      expect(server.requests.filter(({ url }) => url === "/api/echo/project-file")).toHaveLength(2);
+      expect(server.requests.some(({ url }) => url === "/api/auth/websocket-ticket")).toBe(false);
+    } finally {
+      h.close();
+    }
+  });
+
   it("binds a delayed projection and a delayed acknowledgement on different machines with identical native IDs", async () => {
     const left = await worker("left", "0.1.14");
     const right = await worker("right", "custom");
@@ -67,7 +84,7 @@ describe("linked T3 workers", () => {
 
   it("discards a late shell from the previous pairing and prevents an A to B to A move during ticket acquisition", async () => {
     const old = await worker("old", "0.1.16");
-    const replacement = await worker("replacement", "0.1.16", old.environmentId);
+    const replacement = await worker("replacement", "0.1.16", { identity: old.environmentId });
     const shell = barrier();
     const ticket = barrier();
     old.state.pause.set("/api/orchestration/shell", shell);

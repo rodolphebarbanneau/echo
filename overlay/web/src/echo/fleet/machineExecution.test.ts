@@ -44,11 +44,41 @@ describe("Independent workspace execution grants", () => {
     expect(input.revoke).not.toHaveBeenCalled();
   });
 
+  it("explains how to retire old device grants without exposing the pairing link", async () => {
+    const input = setup();
+    input.mutate.mockRejectedValue(new Error("Revoke device grants before pairing #token=private"));
+    await expect(grantExecution(input)).rejects.toMatchObject({
+      reason: "permission",
+      message:
+        "Revoke this machine's device grants in Sharing & access → Workspace devices before reauthorizing it.",
+    });
+    expect(input.revoke).toHaveBeenCalledExactlyOnceWith("pair1");
+  });
+
   it("requires a manual link when minting is denied", async () => {
     const input = setup();
     input.issue.mockResolvedValue(null);
     await expect(grantExecution(input)).rejects.toMatchObject({ reason: "permission" });
     expect(input.mutate).not.toHaveBeenCalled();
+  });
+
+  it("binds the selected permissions to both the native link and the reviewed execution session", async () => {
+    const input = setup();
+    const grant = {
+      additionalScopes: ["filesystem:read", "source-control:write"],
+      expectedSessionSecretRef: "original",
+    } as const;
+    await grantExecution({ ...input, grant });
+    expect(input.issue).toHaveBeenCalledExactlyOnceWith([
+      "orchestration:read",
+      "orchestration:operate",
+      ...grant.additionalScopes,
+    ]);
+    expect(input.mutate).toHaveBeenCalledExactlyOnceWith("echo.fleet.addWorker", {
+      ...grant,
+      expectedEnvironmentId: machine,
+      pairingUrl: "https://desk.local/pair#token=one-time",
+    });
   });
 
   it("uses only the primary worker's prepared loopback URL with a verified co-located host", async () => {

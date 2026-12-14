@@ -4,8 +4,10 @@ import { describe, expect, it } from "vite-plus/test";
 import {
   AuthAccessTokenType,
   AuthEnvironmentBootstrapTokenType,
+  AuthFilesystemReadScope,
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
+  AuthSourceControlWriteScope,
   AuthTokenExchangeGrantType,
   CHECKPOINT_DIFF_TRUNCATED_MARKER,
   ORCHESTRATION_PROTOCOL_HEADER,
@@ -97,6 +99,8 @@ it("preserves explicit provider values without another read and never fans out p
 describe("T3GatewayLive against real T3 Code HTTP endpoints", () => {
   it("calls exact T3 endpoints for pairing exchange, pairing token, revoke, shell snapshot, and bounded thread digest", async () => {
     let clientRevokeReturns = true;
+    let requested = "orchestration:read orchestration:operate";
+    let issued: string | undefined;
 
     const { baseUrl, requests } = await startMockT3Server((req, res) => {
       res.setHeader("content-type", "application/json");
@@ -109,14 +113,14 @@ describe("T3GatewayLive against real T3 Code HTTP endpoints", () => {
         expect(params.get("subject_token_type")).toBe(AuthEnvironmentBootstrapTokenType);
         expect(params.get("requested_token_type")).toBe(AuthAccessTokenType);
         expect(params.get("client_device_type")).toBe("bot");
-        expect(params.get("scope")).toBe("orchestration:read orchestration:operate");
+        expect(params.get("scope")).toBe(requested);
         res.end(
           JSON.stringify({
             access_token: "live_worker_access_token",
             issued_token_type: AuthAccessTokenType,
             token_type: "Bearer",
             expires_in: 3600,
-            scope: `${AuthOrchestrationReadScope} ${AuthOrchestrationOperateScope}`,
+            scope: issued ?? requested,
           }),
         );
         return;
@@ -313,6 +317,18 @@ describe("T3GatewayLive against real T3 Code HTTP endpoints", () => {
     expect(redeemed.sessionToken).toBe("live_worker_access_token");
     expect(redeemed.scopes).toEqual([AuthOrchestrationReadScope, AuthOrchestrationOperateScope]);
     expect(redeemed.capabilities).toEqual(["threads", "workflows"]);
+
+    const optional = [AuthFilesystemReadScope, AuthSourceControlWriteScope];
+    requested += " filesystem:read source-control:write";
+    const pair = () =>
+      gateway.redeemPairingUrl(
+        `${baseUrl}/pair?token=bootstrap_secret_123`,
+        redeemed.environmentId,
+        optional,
+      );
+    await expect(pair()).resolves.toMatchObject({ scopes: [...redeemed.scopes, ...optional] });
+    for (issued of [requested + " access:write", "orchestration:read orchestration:operate"])
+      await expect(pair()).rejects.toThrow(/grant exactly/);
 
     // Register worker in store + secret store for subsequent calls
     await host.setSecret("worker_sec", redeemed.sessionToken);
@@ -565,9 +581,17 @@ describe("T3GatewayLive against real T3 Code HTTP endpoints", () => {
     expect(pr?.allChecksGreen).toBe(true);
 
     // 4. checkFileExists -> GET /api/projects + WS RPC projects.readFile
-    expect(
-      await gateway.checkFileExists(workerEnvId, "proj_remote_1" as ProjectId, "README.md"),
-    ).toBe(true);
+    const verify = () =>
+      gateway.checkFileExists(workerEnvId, "proj_remote_1" as ProjectId, "README.md");
+    const original = store.fleet.getEnvironment(workerEnvId)!;
+    const calls = wsCalls.length;
+    await expect(verify()).rejects.toThrow(/filesystem:read.*Edit permissions/);
+    expect(wsCalls).toHaveLength(calls);
+    store.fleet.saveEnvironment("test", {
+      ...original,
+      scopes: [...original.scopes, AuthFilesystemReadScope],
+    });
+    expect(await verify()).toBe(true);
 
     const shell = {
       environmentId: workerEnvId,
@@ -925,6 +949,35 @@ describe("T3GatewayLive against real T3 Code HTTP endpoints", () => {
     });
 
     // 3. publish_branch & open_pr use thread's worktreePath, NOT project.workspaceRoot
+    const original = store.fleet.getEnvironment(workerEnvId)!;
+    const calls = wsCalls.length;
+    const target = {
+      environmentId: workerEnvId,
+      projectId: "proj_r2" as ProjectId,
+      threadId: "thr_wt" as ThreadId,
+      branch: "feat/wt",
+    };
+    for (const effect of [
+      { kind: "publish_branch", ...target, force: false },
+      { kind: "open_pr", ...target, baseBranch: "main", title: "PR", body: "" },
+      {
+        kind: "merge_pr",
+        ...target,
+        pullRequestNumber: 7,
+        method: "merge",
+        targetBranch: "main",
+        expectedHeadSha: "abc",
+      },
+    ] as const) {
+      await expect(gateway.executeEffect(effect, "blocked")).rejects.toThrow(
+        /source-control:write.*Edit permissions/,
+      );
+    }
+    expect(wsCalls).toHaveLength(calls);
+    store.fleet.saveEnvironment("test", {
+      ...original,
+      scopes: [...original.scopes, AuthSourceControlWriteScope],
+    });
     await gateway.executeEffect(
       {
         kind: "publish_branch",
@@ -1009,7 +1062,7 @@ describe("T3GatewayLive against real T3 Code HTTP endpoints", () => {
       role: "worker",
       endpointUrl: baseUrl,
       sessionSecretRef: "secret",
-      scopes: [AuthOrchestrationReadScope],
+      scopes: [AuthOrchestrationReadScope, AuthFilesystemReadScope],
       status: "connected",
       t3Version: null,
       capabilities: [],
@@ -1051,6 +1104,16 @@ describe("T3GatewayLive against real T3 Code HTTP endpoints", () => {
         reason: "not-found",
       });
       expect(await readPr()).toBeNull();
+
+      // A repository hidden from the worker credential is not proof of absence.
+      detail = new RpcFailure({
+        _tag: "PullRequestOperationError",
+        operation: "detail",
+        detail: "Not found",
+        reason: "not-found",
+        cause: { _tag: "PullRequestProviderError", reason: "not-found", accessHint: "restricted" },
+      });
+      await expect(readPr()).rejects.toThrow();
 
       // Everything else is an outage, a missing setup or a wrong answer: no verdict.
       detail = new RpcFailure({

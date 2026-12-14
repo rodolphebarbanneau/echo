@@ -10,6 +10,7 @@ import { useEcho } from "../EchoProvider";
 import { dedupeBoardSlug, isDefaultBoard } from "../boards/BoardView.logic";
 import { openAddProject } from "../sidebar/newThread";
 import { projectKey as scopedKey } from "../sidebar/internalProjects";
+import { ProjectAccessButton } from "./ProjectAccessButton";
 import {
   Button,
   Input,
@@ -91,7 +92,16 @@ export function LinkedProjects({ space, busy, save }: SpaceControls) {
               </span>
             }
             control={
-              <div className="flex items-center gap-1">
+              <div className="flex flex-wrap items-center justify-end gap-1">
+                {state.hello?.supportsProjectFileAccess && (
+                  <ProjectAccessButton
+                    key={JSON.stringify([space.id, environmentId, projectId])}
+                    target={{ spaceId: space.id, environmentId, projectId }}
+                    project={title}
+                    machine={label}
+                    disabled={busy || space.status !== "active"}
+                  />
+                )}
                 {checkout && (
                   <Button
                     size="icon-sm"

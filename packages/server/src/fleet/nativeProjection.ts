@@ -1,9 +1,14 @@
 import * as Schema from "effect/Schema";
-import { OrchestrationV2UserInputQuestion, ThreadGroup } from "@t3tools/contracts";
+import {
+  OrchestrationV2UserInputQuestion,
+  PullRequestState,
+  ThreadGroup,
+} from "@t3tools/contracts";
 import {
   backgroundWorkHoldsCompletion,
   isPullRequestWatchTask,
 } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
+import { parseUrl } from "@t3tools/shared/url";
 import { acceptsStepAnswer, workerThreadTitle } from "@echo/contracts";
 import type { ActionStep, EffectPayload, EnvironmentId, RunId, ThreadId } from "@echo/contracts";
 import { sha256Hex } from "../recordIdentity.ts";
@@ -19,6 +24,7 @@ import type {
 } from "./T3Gateway.ts";
 
 const isThreadGroup = Schema.is(ThreadGroup);
+const isPullRequestState = Schema.is(PullRequestState);
 const isInputQuestions = Schema.is(Schema.Array(OrchestrationV2UserInputQuestion));
 
 export function mapT3ShellStatus(status: string | undefined | null): GatewayThreadShell["status"] {
@@ -849,6 +855,17 @@ export function captureWorkerRuns(
   });
 }
 
+// Legacy branch links have no host field and may point to a different tab or comment.
+function pullRequestKey(pr: Row, url: string, number: number) {
+  const repository = typeof pr.repository === "string" ? pr.repository.trim().toLowerCase() : "";
+  const host = typeof pr.host === "string" ? pr.host.trim().toLowerCase() : "";
+  const parsed = parseUrl(url);
+  const authority = !host || host === parsed?.hostname ? parsed?.host : host;
+  return repository && authority
+    ? JSON.stringify([authority, repository, number])
+    : JSON.stringify([url, host, repository, number]);
+}
+
 export function nativeThreadDigest(
   environmentId: EnvironmentId,
   threadId: ThreadId,
@@ -905,22 +922,32 @@ export function nativeThreadDigest(
       }
     }
   }
-  const pullRequests: Array<{ number: number; title: string; state: string; url: string }> = [];
-  const seenPr = new Set<number>();
+  const pullRequests = new Map<string, GatewayThreadDigest["pullRequests"][number]>();
+  const dismissed = new Set<string>();
   for (const pr of [
     ...rows(thread.pullRequests),
     record(thread.linkedPullRequest),
     record(thread.branchPullRequest),
   ]) {
     const num = Number(pr.number);
-    if (!Number.isSafeInteger(num) || num <= 0 || seenPr.has(num)) continue;
-    seenPr.add(num);
+    if (!Number.isSafeInteger(num) || num <= 0) continue;
     const snapshot = pr.snapshot ? record(pr.snapshot) : pr;
-    pullRequests.push({
+    const url = String(pr.url ?? snapshot.url ?? "");
+    const key = pullRequestKey(pr, url, num);
+    // T3 keeps the branch fallback even after an explicit unlink.
+    if (pr.source === "stack-dismissed") {
+      dismissed.add(key);
+      continue;
+    }
+    if (dismissed.has(key)) continue;
+    const state = isPullRequestState(snapshot.state) ? snapshot.state : "unknown";
+    const previous = pullRequests.get(key);
+    if (previous && (previous.state !== "unknown" || state === "unknown")) continue;
+    pullRequests.set(key, {
       number: num,
-      title: String(snapshot.title ?? "PR #" + num),
-      state: String(snapshot.state ?? "open"),
-      url: String(pr.url ?? snapshot.url ?? ""),
+      title: redactCredentials(String(snapshot.title ?? "PR #" + num)),
+      state,
+      url: redactCredentials(url),
     });
   }
   return {
@@ -941,6 +968,6 @@ export function nativeThreadDigest(
       allTurnItems,
     ).filter((request) => runId === undefined || request.runId === runId),
     changedFiles: [...fileMap.values()],
-    pullRequests,
+    pullRequests: [...pullRequests.values()],
   };
 }

@@ -11,15 +11,34 @@ Two connections can reach the same machine. **Connect this device** lets your ap
 
 ## Add a machine
 
-On a new worker desktop, choose **Set up this computer as a worker → Start local environment**. You can also connect an existing T3 Code environment. Make sure the intended repository and provider are installed there.
+On a new worker desktop, choose **Set up this computer as a worker → Start local environment**. You can also connect an existing T3 Code environment. Check that the machine can access the Project folder and has the provider you plan to use.
 
 1. In the target workspace open **Settings → Environments → Add machine**. Pick a known machine or **New machine**.
 2. Choose the access you need. For example, give the studio host execution on the build workstation. Give your laptop a direct connection only if you also want to open its native tools.
 3. Complete pairing. For execution, check **Address for workspace execution**. Use a route the host can reach over your LAN, VPN or configured HTTPS endpoint.
-4. Choose **Use saved connection** where supported. For **Use a separate pairing link**, create a fresh link on that machine with only orchestration read and operate permissions. Paste it in **Execution pairing link**.
+4. Review [Additional workspace permissions](#workspace-permissions). Choose **Use saved connection** where supported. For **Use a separate pairing link**, open **Settings → Sharing & access** on the machine and create a fresh link with exactly the permissions listed below **Execution pairing link**. Paste it there.
 5. Confirm the machine and access. Look for **Ready** for workspace execution. Then [add the Project to the Space](/docs/spaces).
 
 A workspace administrator or a device with the required grant must authorize execution. On the local worker, **Start automatically when I sign in** controls that environment separately from any hosted workspaces.
+
+## Workspace permissions
+
+Execution starts with `orchestration:read` and `orchestration:operate`. These let the workspace inspect Projects and schedules and delegate work. Existing connections keep their permissions until you change them. A device invited to add one execution machine can add a new machine with the default permissions only.
+
+Under **Additional workspace permissions**, a workspace administrator can grant permissions they hold and the machine allows.
+
+| Permission | When to enable it |
+| --- | --- |
+| **Read project files** (`filesystem:read`) | The workspace needs to verify file checks or inspect file contents. For Orchestrator reads, also [approve locations for the Space](/docs/spaces#file-access). |
+| **Write to source control** (`source-control:write`) | The workspace needs to push branches, create pull requests or merge them. [Space rules and approvals](/docs/automation) still apply. Leave this off for inspection alone. |
+
+To add or remove a permission, open **Settings → Environments**, choose the machine and select **Edit permissions**. Review the selections and choose **Reauthorize**. This replaces the workspace execution credential. Your direct device connection stays separate.
+
+If Echo reports outstanding device grants on an older connection, review **Sharing & access → Workspace devices** before replacing it. Revoking a device disconnects it from the workspace. Keep the existing connection until you are ready to revoke those grants and invite the devices again.
+
+Stock T3 Code can require manual revocation of the previous execution session in **Sharing & access** on the machine. For file contents, run an Echo-enabled worker with verified file reads. Echo refuses to read through a worker that cannot verify the file boundary, even with `filesystem:read`.
+
+Your CLI login, the workspace execution credential and an AI provider’s access are separate. A provider turn cannot identify the signed-in person from a machine credential. Check your own permissions under **Settings → Spaces → Projects → File access**.
 
 ## Check both routes
 

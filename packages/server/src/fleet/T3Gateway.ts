@@ -5,6 +5,7 @@ import type {
   CommandVerifierConfig,
   EffectPayload,
   EnvironmentId,
+  MachineOptionalScopes,
   ProjectId,
   RunId,
   SpaceId,
@@ -227,9 +228,16 @@ export function isWakeNotDelivered(error: unknown): boolean {
  * Implemented by T3GatewayLive in production and FakeT3Gateway in scenario tests.
  */
 export interface T3Gateway {
+  readonly openInspection?: (
+    spaceId: SpaceId,
+    environmentId: EnvironmentId,
+    projectId: ProjectId,
+    request?: object,
+  ) => Promise<import("../inspection/types.ts").InspectionSource>;
   readonly redeemPairingUrl: (
     pairingUrl: string,
     expectedEnvironmentId?: EnvironmentId,
+    additionalScopes?: MachineOptionalScopes,
   ) => Promise<{
     readonly environmentId: EnvironmentId;
     readonly endpointUrl: string;

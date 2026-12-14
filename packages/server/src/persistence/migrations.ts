@@ -529,6 +529,19 @@ export const ECHO_MIGRATIONS: ReadonlyArray<EchoMigration> = [
   workerCaptureMigration,
   workerDeliveryMigration,
   workerRecoveryMigration,
+  {
+    version: 18,
+    name: "018_space_file_access",
+    sql: `
+      CREATE TABLE space_file_access (
+        space_id TEXT NOT NULL, environment_id TEXT NOT NULL, project_id TEXT NOT NULL,
+        workspace_root TEXT, project_created_at TEXT, policy TEXT NOT NULL, revision TEXT NOT NULL,
+        PRIMARY KEY (space_id, environment_id, project_id),
+        FOREIGN KEY (space_id, environment_id, project_id)
+          REFERENCES space_project(space_id, environment_id, project_id) ON DELETE CASCADE
+      );
+    `,
+  },
 ];
 
 export const LATEST_SCHEMA_VERSION = ECHO_MIGRATIONS[ECHO_MIGRATIONS.length - 1]!.version;

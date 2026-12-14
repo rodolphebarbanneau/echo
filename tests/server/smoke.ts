@@ -1,3 +1,5 @@
+import { verifyWorkerInspection } from "./worker-inspection.ts";
+import { verifySpaceInspection } from "./space-inspection.ts";
 import { launchFixture, fixtureBearer } from "../../scripts/offline/provider.ts";
 import { verifyFixtureTurns } from "../../scripts/offline/turns.ts";
 import { verifyWorkspaceAccess } from "./workspace-access.ts";
@@ -222,8 +224,14 @@ async function main(): Promise<void> {
       };
     };
     const toolNames = mcpListBody.result.tools.map((t) => t.name);
-    assert(toolNames.length === 25, `Expected 25 space-scoped MCP tools, got ${toolNames.length}`);
+    assert(toolNames.length === 31, `Expected 31 space-scoped MCP tools, got ${toolNames.length}`);
     for (const name of [
+      "echo_list_projects",
+      "echo_inspect_access",
+      "echo_list_scheduled_tasks",
+      "echo_list_repositories",
+      "echo_list_pull_requests",
+      "echo_read_file",
       "echo_read_worker_result",
       "echo_read_operation",
       "echo_propose_goal_change",
@@ -272,6 +280,17 @@ async function main(): Promise<void> {
       `[smoke] PASS: Live /api/echo/mcp verified (${toolNames.length} space-scoped tools with JSON schemas, loopback-only enforced).`,
     );
 
+    const auditProject = await verifySpaceInspection(
+      fixture,
+      baseUrl,
+      spaceId,
+      authHeader,
+      rpcCall,
+    );
+    console.log(
+      "[smoke] PASS: Space inspection, file approval and revocation on a live native Project.",
+    );
+
     // 7. Verify custom TS widget creation, live sandbox run, and ZIP/JSON export
     const createdWidget = await rpcCall<{ id: string; slug: string; status: string }>(
       "echo.widgets.create",
@@ -309,7 +328,11 @@ async function main(): Promise<void> {
     );
 
     // 8. Verify device enrollment & revocation never revokes admin's own session
-    await verifyWorkspaceAccess(baseUrl, cookieHeader);
+    await verifyWorkspaceAccess(baseUrl, cookieHeader, auditProject);
+    await verifyWorkerInspection(tmpDir, baseUrl, cookieHeader, auditProject);
+    console.log(
+      "[smoke] PASS: Worker pairing, opt-in grants, verified file reads and credential rotation.",
+    );
 
     await verifyFixtureTurns(fixture, baseUrl, cookieHeader);
     console.log("\n[smoke] ALL OFFLINE MASTER SERVER SMOKE CHECKS PASSED!");

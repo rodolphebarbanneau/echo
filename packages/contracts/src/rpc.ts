@@ -19,8 +19,16 @@ import {
   BoardWidget,
   WidgetSize,
 } from "./board.ts";
+import { FileAccessPolicy, ProjectAccess } from "./fileAccess.ts";
 import { ActivityEntry, EffectRecord, WakeRecord } from "./effect.ts";
-import { Device, DeviceGrant, EnrolmentCredential, FleetEnvironment, FleetEvent } from "./fleet.ts";
+import {
+  Device,
+  DeviceGrant,
+  EnrolmentCredential,
+  FleetEnvironment,
+  FleetEvent,
+  MachineOptionalScopes,
+} from "./fleet.ts";
 import {
   CheckDecider,
   Goal,
@@ -100,6 +108,8 @@ export const EchoHello = Schema.Struct({
   workspaceIcon: Schema.optionalKey(Schema.String),
   permissions: Schema.optionalKey(Schema.Array(Schema.String)),
   canAddMachine: Schema.optionalKey(Schema.Boolean),
+  machineGrantOptions: Schema.optionalKey(MachineOptionalScopes),
+  supportsProjectFileAccess: Schema.optionalKey(Schema.Boolean),
   revision: NonNegativeInt,
 });
 export type EchoHello = typeof EchoHello.Type;
@@ -244,6 +254,8 @@ export const ECHO_RPC_METHODS = {
   spacesGetImage: "echo.spaces.getImage",
   boardsReorder: "echo.boards.reorder",
   spacesDelete: "echo.spaces.delete",
+  spacesInspectAccess: "echo.spaces.inspectAccess",
+  spacesSetFileAccess: "echo.spaces.setFileAccess",
   spacesLinkProject: "echo.spaces.addMember",
   spacesUnlinkProject: "echo.spaces.removeMember",
   spacesAssignThread: "echo.spaces.assignThread",
@@ -328,6 +340,8 @@ export const ECHO_RPC_REQUIRED_SCOPES: Record<EchoRpcMethod, AuthEnvironmentScop
   [ECHO_RPC_METHODS.spacesGetImage]: AuthOrchestrationReadScope,
   [ECHO_RPC_METHODS.boardsReorder]: AuthOrchestrationOperateScope,
   [ECHO_RPC_METHODS.spacesDelete]: AuthOrchestrationOperateScope,
+  [ECHO_RPC_METHODS.spacesInspectAccess]: AuthOrchestrationReadScope,
+  [ECHO_RPC_METHODS.spacesSetFileAccess]: AuthAccessWriteScope,
   [ECHO_RPC_METHODS.spacesLinkProject]: AuthOrchestrationOperateScope,
   [ECHO_RPC_METHODS.spacesUnlinkProject]: AuthOrchestrationOperateScope,
   [ECHO_RPC_METHODS.spacesAssignThread]: AuthOrchestrationOperateScope,
@@ -663,6 +677,30 @@ export const EchoRpcs = RpcGroup.make(
       boardIds: Schema.Array(BoardId),
     }),
     success: Schema.Array(Board),
+    error: EchoRpcError,
+  }),
+  Rpc.make(ECHO_RPC_METHODS.spacesInspectAccess, {
+    payload: Schema.Struct({
+      spaceId: SpaceId,
+      environmentId: EnvironmentId,
+      projectId: ProjectId,
+      relativePath: Schema.optional(Schema.String),
+    }),
+    success: ProjectAccess,
+    error: EchoRpcError,
+  }),
+  Rpc.make(ECHO_RPC_METHODS.spacesSetFileAccess, {
+    payload: Schema.Struct({
+      mutationId: ClientMutationId,
+      spaceId: SpaceId,
+      environmentId: EnvironmentId,
+      projectId: ProjectId,
+      expectedRevision: Schema.NullOr(Schema.String),
+      workspaceRoot: Schema.NullOr(Schema.String),
+      projectCreatedAt: Schema.NullOr(Schema.String),
+      policy: FileAccessPolicy,
+    }),
+    success: Schema.Struct({ saved: Schema.Boolean }),
     error: EchoRpcError,
   }),
   Rpc.make(ECHO_RPC_METHODS.spacesLinkProject, {
@@ -1068,6 +1106,8 @@ export const EchoRpcs = RpcGroup.make(
       mutationId: ClientMutationId,
       pairingUrl: TrimmedNonEmptyString,
       expectedEnvironmentId: Schema.optionalKey(EnvironmentId),
+      additionalScopes: Schema.optionalKey(MachineOptionalScopes),
+      expectedSessionSecretRef: Schema.optionalKey(TrimmedNonEmptyString),
       name: Schema.optionalKey(TrimmedNonEmptyString),
     }),
     success: FleetEnvironment,

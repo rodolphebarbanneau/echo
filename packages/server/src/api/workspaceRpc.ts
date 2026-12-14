@@ -1,4 +1,5 @@
 import { isLocalLoopbackHost, normalizeHostname } from "@t3tools/shared/hostClassification";
+import { is } from "effect/Schema";
 import {
   AuthAccessWriteScope,
   AuthOrchestrationReadScope,
@@ -9,6 +10,8 @@ import {
   ECHO_RPC_METHODS,
   ECHO_SERVER_VERSION,
   EchoRpcError,
+  MachineOptionalScope,
+  MachineOptionalScopes,
   type DeviceId,
   type EchoHello,
   type EchoSnapshot,
@@ -16,10 +19,23 @@ import {
 } from "@echo/contracts";
 import type { FleetEnrolment } from "../fleet/FleetEnrolment.ts";
 import type { FleetMirror } from "../fleet/FleetMirror.ts";
-import type { EchoHost } from "../host/EchoHost.ts";
+import type { EchoAuthenticatedUser, EchoHost } from "../host/EchoHost.ts";
 import type { OrchestrationDatabase } from "../persistence/OrchestrationDatabase.ts";
 import type { OrchestrationStore } from "../persistence/OrchestrationStore.ts";
 import { requireRpcString, requireRpcBoolean, type RpcHandlers } from "./rpc.ts";
+
+const isOptionalScopes = is(MachineOptionalScopes);
+
+function machineGrantOptions(user: EchoAuthenticatedUser): MachineOptionalScopes {
+  if (
+    user.subject.startsWith("echo-device:") ||
+    !user.scopes.includes(AuthAccessWriteScope) ||
+    !user.scopes.includes(AuthOrchestrationReadScope) ||
+    !user.scopes.includes(AuthOrchestrationOperateScope)
+  )
+    return [];
+  return MachineOptionalScope.literals.filter((scope) => user.scopes.includes(scope));
+}
 
 function workspaceText(payload: Record<string, unknown>, key: string, limit: number): string {
   const value = requireRpcString(payload, key);
@@ -73,6 +89,8 @@ export function createWorkspaceHandlers({
         workspaceName: workspace?.name ?? (host.masterName?.trim() || "Echo"),
         ...(workspace?.icon ? { workspaceIcon: workspace.icon } : {}),
         permissions: user.scopes,
+        machineGrantOptions: machineGrantOptions(user),
+        supportsProjectFileAccess: true,
         canAddMachine:
           user.scopes.includes(AuthOrchestrationReadScope) &&
           user.scopes.includes(AuthOrchestrationOperateScope) &&
@@ -113,6 +131,20 @@ export function createWorkspaceHandlers({
         payload.expectedEnvironmentId === undefined
           ? undefined
           : (requireRpcString(payload, "expectedEnvironmentId") as EnvironmentId);
+      const additionalScopes =
+        payload.additionalScopes === undefined ? [] : payload.additionalScopes;
+      if (
+        !isOptionalScopes(additionalScopes) ||
+        new Set(additionalScopes).size !== additionalScopes.length ||
+        (payload.expectedSessionSecretRef !== undefined && !expectedId)
+      )
+        throw new EchoRpcError({ code: "invalid_input", reason: "Invalid machine permissions." });
+      const allowed = machineGrantOptions(user);
+      if (additionalScopes.some((scope) => !allowed.includes(scope)))
+        throw new EchoRpcError({
+          code: "forbidden",
+          reason: "A workspace administrator with the selected permissions must authorize them.",
+        });
       if (!URL.canParse(pairingUrl))
         throw new EchoRpcError({ code: "invalid_input", reason: "Enter a valid pairing link." });
       const hostname = normalizeHostname(new URL(pairingUrl).hostname);
@@ -134,6 +166,12 @@ export function createWorkspaceHandlers({
         payload.name === undefined ? undefined : workspaceText(payload, "name", 120),
         expectedId,
         delegated,
+        {
+          additionalScopes,
+          ...(payload.expectedSessionSecretRef === undefined
+            ? {}
+            : { expectedSessionSecretRef: requireRpcString(payload, "expectedSessionSecretRef") }),
+        },
       );
       mirror.forgetEnvironment(worker.environmentId);
       return worker;

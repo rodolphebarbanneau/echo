@@ -1,7 +1,6 @@
 import {
   OrchestratorMcpFailure,
   scheduledTaskThreadMode,
-  type OrchestrationV2ThreadShell,
   type OrchestratorMcpScheduleTaskInput,
   type OrchestratorMcpUpdateScheduledTaskInput,
   type ScheduledTask,
@@ -10,6 +9,8 @@ import {
 import * as Effect from "effect/Effect";
 import * as NodePath from "@effect/platform-node/NodePath";
 import * as Path from "effect/Path";
+
+export { scheduleExecution } from "@echo/server";
 
 const invalid = (message: string) =>
   new OrchestratorMcpFailure({ code: "invalid_request", message });
@@ -71,39 +72,6 @@ export const scheduleDestination = Effect.fn("Echo.scheduleDestination")(functio
     ...(detached ? { unbindThread: true } : {}),
   } as const;
 });
-
-export function scheduleExecution(
-  task: Pick<
-    ScheduledTask,
-    | "threadId"
-    | "threadMode"
-    | "runtimeMode"
-    | "interactionMode"
-    | "modelSelection"
-    | "workspaceStrategy"
-  >,
-  thread: Pick<
-    OrchestrationV2ThreadShell,
-    "runtimeMode" | "interactionMode" | "modelSelection" | "worktreePath"
-  > | null,
-) {
-  return {
-    threadMode: scheduledTaskThreadMode(task),
-    runtimeMode: thread?.runtimeMode ?? task.runtimeMode,
-    interactionMode: thread?.interactionMode ?? task.interactionMode,
-    modelSelection: thread?.modelSelection ?? task.modelSelection,
-    workspaceStrategy: !thread
-      ? task.workspaceStrategy
-      : thread.worktreePath
-        ? { type: "existing_worktree" as const, worktreePath: thread.worktreePath }
-        : { type: "root" as const },
-    settingsSource: thread
-      ? ("thread" as const)
-      : task.threadId
-        ? ("unavailable" as const)
-        : ("task" as const),
-  };
-}
 
 /** A caller cannot turn a scheduled checkout into a new arbitrary working directory. */
 export function projectCheckout(requested: string, paths: readonly string[]) {

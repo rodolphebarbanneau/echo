@@ -3,6 +3,12 @@ import type { OrchestratorTokenBinding } from "../engine/OrchestratorThreads.ts"
 
 // Discovery and execution share this allowlist. Each new tool must choose its scopes.
 const TOOL_SCOPES: Record<McpToolName, readonly OrchestratorTokenBinding["scope"][]> = {
+  echo_list_projects: ["space"],
+  echo_inspect_access: ["space"],
+  echo_list_scheduled_tasks: ["space"],
+  echo_list_repositories: ["space"],
+  echo_list_pull_requests: ["space"],
+  echo_read_file: ["space"],
   echo_get_context: ["root", "space", "widget"],
   echo_read_action: ["root", "space"],
   echo_read_worker_result: ["space"],

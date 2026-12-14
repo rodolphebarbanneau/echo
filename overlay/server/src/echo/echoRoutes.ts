@@ -23,6 +23,7 @@ import * as ProjectionStoreV2 from "../orchestration-v2/ProjectionStore.ts";
 import { DESKTOP_RENDERER_ORIGINS } from "../httpCors.ts";
 import { requestUrl } from "../requestUrl.ts";
 import { makeEchoHostLive, normalizeHttpBaseUrl } from "./EchoHostLive.ts";
+import { projectFileRoute } from "./projectFileRoute.ts";
 
 const isEchoRpcError = Schema.is(EchoRpcError);
 
@@ -547,9 +548,9 @@ export function makeEchoRouterLayer(
 
 /**
  * Mounts Echo's HTTP RPC, SSE sync feed, and loopback-only MCP routes into T3 Code's Master server.
- * A worker exposes only self-revocation and never opens an Echo database.
+ * Both roles expose self-revocation and scoped project file reads. Workers never open an Echo database.
  */
-export const layer = Layer.unwrap(
+const roleRoutes = Layer.unwrap(
   Effect.gen(function* () {
     const enabled = yield* Config.option(Config.String("ECHO_ENABLED")).pipe(
       Effect.orElseSucceed(() => Option.none<string>()),
@@ -566,3 +567,5 @@ export const layer = Layer.unwrap(
     return makeEchoRouterLayer(engine, yield* SessionStore.SessionStore);
   }),
 ).pipe(Layer.provide(ProjectionStoreV2.layer));
+
+export const layer = Layer.merge(roleRoutes, projectFileRoute);

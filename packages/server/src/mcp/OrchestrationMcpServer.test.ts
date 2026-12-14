@@ -422,7 +422,7 @@ describe("OrchestrationMcpServer protocol, schemas, validation, and scope isolat
     ).rejects.toThrow(/steps/);
   });
 
-  it("exposes real JSON Schema inputSchema with properties and required arrays for all 30 MCP tools across Root, Space, and Widget Builder scopes", async () => {
+  it("exposes JSON Schema properties and required arrays for every MCP tool across Root, Space, and Widget Builder scopes", async () => {
     const h = createMcpHarness();
     await h.engine.start();
 
@@ -433,8 +433,7 @@ describe("OrchestrationMcpServer protocol, schemas, validation, and scope isolat
       "alpha-widget" as WidgetSlug,
     );
 
-    // Verify every single tool in ECHO_MCP_TOOL_NAMES (30 total) has a real schema
-    expect(ECHO_MCP_TOOL_NAMES).toHaveLength(30);
+    expect(ECHO_MCP_TOOL_NAMES).toHaveLength(36);
     expect(Object.keys(TOOL_INPUT_SCHEMAS).sort()).toEqual([...ECHO_MCP_TOOL_NAMES].sort());
     for (const name of ECHO_MCP_TOOL_NAMES) {
       const schema = TOOL_INPUT_SCHEMAS[name];
@@ -449,7 +448,7 @@ describe("OrchestrationMcpServer protocol, schemas, validation, and scope isolat
       }>;
     };
 
-    // tools/list for space scope returns 25 tools (includes echo_read_action & echo_build_widget; excludes echo_route and widget-builder-only tools)
+    // Space exposes inspection and proposals while Root routing and widget editing stay separate.
     const projList = await h.engine.mcpServer.handleRequest({
       bearerToken: testBearer(h.engine, p1Binding),
       isLoopback: true,
@@ -457,7 +456,7 @@ describe("OrchestrationMcpServer protocol, schemas, validation, and scope isolat
     });
     expect(projList.status).toBe(200);
     const projTools = (projList.response?.result as ToolListResult | undefined)?.tools ?? [];
-    expect(projTools).toHaveLength(25);
+    expect(projTools).toHaveLength(31);
     const projNames = projTools.map((t) => t.name);
     expect(projNames).toContain("echo_read_action");
     expect(projNames).toContain("echo_build_widget");

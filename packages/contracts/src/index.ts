@@ -11,6 +11,7 @@ export * from "./effect.ts";
 export * from "./action.ts";
 export * from "./privateSetup.ts";
 export * from "./fleet.ts";
+export * from "./fileAccess.ts";
 export * from "./board.ts";
 export * from "./boardLayout.ts";
 export * from "./widget.ts";

@@ -1,12 +1,16 @@
 import {
-  AuthOrchestrationOperateScope,
-  AuthOrchestrationReadScope,
   ORCHESTRATION_PROTOCOL_HEADER,
   ORCHESTRATION_PROTOCOL_VERSION_TEXT,
   ORCHESTRATION_V2_WS_METHODS,
   WS_METHODS,
 } from "@t3tools/contracts";
-import type { EnvironmentId, ProjectId, ThreadId } from "@echo/contracts";
+import {
+  MACHINE_EXECUTION_SCOPES,
+  type EnvironmentId,
+  type MachineOptionalScopes,
+  type ProjectId,
+  type ThreadId,
+} from "@echo/contracts";
 import { ChangeFeed } from "../api/ChangeFeed.ts";
 import { Budgets } from "../engine/Budgets.ts";
 import { DecisionDelivery } from "../engine/DecisionDelivery.ts";
@@ -39,7 +43,17 @@ export const barrier = () => {
 };
 
 /** Separate HTTP and WS sessions. Same native IDs, different histories and capabilities. */
-export async function worker(name: string, version: string, identity = name) {
+export async function worker(
+  name: string,
+  version: string,
+  {
+    identity = name,
+    additionalScopes = [],
+  }: {
+    identity?: string;
+    additionalScopes?: MachineOptionalScopes;
+  } = {},
+) {
   const environmentId = identity as EnvironmentId;
   const commands: Record<string, unknown>[] = [];
   const token = "fixture-" + name;
@@ -52,7 +66,7 @@ export async function worker(name: string, version: string, identity = name) {
     files: new Map<string, string>(),
     offline: false,
   };
-  const { baseUrl } = await startMockT3Server(
+  const { baseUrl, requests } = await startMockT3Server(
     (request, response) => {
       const path = request.url;
       const send = (payload: unknown) => {
@@ -63,11 +77,14 @@ export async function worker(name: string, version: string, identity = name) {
           void pause.wait().then(() => response.end(body));
         } else response.end(body);
       };
-      if (path === "/oauth/token")
-        return send({
-          access_token: token,
-          scope: [AuthOrchestrationReadScope, AuthOrchestrationOperateScope].join(" "),
-        });
+      if (path === "/oauth/token") {
+        const scope = [...MACHINE_EXECUTION_SCOPES, ...additionalScopes].join(" ");
+        if (new URLSearchParams(request.body).get("scope") !== scope) {
+          response.statusCode = 400;
+          return send({ error: "invalid_scope" });
+        }
+        return send({ access_token: token, scope });
+      }
       if (path === "/.well-known/t3/environment")
         return send({ environmentId, serverVersion: version, label: name });
       if (state.offline || request.headers.authorization !== "Bearer " + token) {
@@ -75,6 +92,10 @@ export async function worker(name: string, version: string, identity = name) {
         return send({});
       }
       if (path === "/api/projects") return send({ projects: [{ id: projectId, workspaceRoot }] });
+      if (path === "/api/echo/project-file") {
+        response.statusCode = 404;
+        return send({});
+      }
       if (path === "/api/auth/websocket-ticket") return send({ ticket: name });
       if (request.headers[ORCHESTRATION_PROTOCOL_HEADER] !== ORCHESTRATION_PROTOCOL_VERSION_TEXT) {
         response.statusCode = 400;
@@ -83,7 +104,17 @@ export async function worker(name: string, version: string, identity = name) {
       const count = state.runs.length;
       if (path === "/api/orchestration/shell")
         return send({
-          projects: [{ id: projectId }],
+          projects: [
+            {
+              id: projectId,
+              title: name,
+              workspaceRoot,
+              defaultModelSelection: null,
+              scripts: [],
+              createdAt: "2026-01-01T00:00:00Z",
+              updatedAt: "2026-01-01T00:00:00Z",
+            },
+          ],
           snapshotSequence: count,
           threads: [
             {
@@ -135,7 +166,14 @@ export async function worker(name: string, version: string, identity = name) {
       return {};
     },
   );
-  return { environmentId, pairingUrl: baseUrl + "/pair?token=fixture", state, commands };
+  return {
+    environmentId,
+    pairingUrl: baseUrl + "/pair?token=fixture",
+    state,
+    commands,
+    additionalScopes,
+    requests,
+  };
 }
 
 export function setup(home?: ReturnType<typeof temporaryLoopbackHome>) {
@@ -175,7 +213,14 @@ export function setup(home?: ReturnType<typeof temporaryLoopbackHome>) {
     store.markFleetEventProcessed(event.id);
   });
   const connect = async (server: Awaited<ReturnType<typeof worker>>) => {
-    const { environmentId } = await enrolment.addWorker("test", server.pairingUrl);
+    const { environmentId } = await enrolment.addWorker(
+      "test",
+      server.pairingUrl,
+      undefined,
+      server.environmentId,
+      undefined,
+      { additionalScopes: server.additionalScopes },
+    );
     store.addSpaceProject("test", space.id, environmentId, projectId);
     store.upsertManagedThread("test", {
       environmentId,

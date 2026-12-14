@@ -48,6 +48,17 @@ describe("execution session cleanup", () => {
     };
     const sessions = [another, entry];
     expect(matchExecutionSession(sessions, [label])).toEqual({ sessionId: entry.sessionId, label });
+    expect(
+      matchExecutionSession(
+        [
+          {
+            ...entry,
+            permissions: [...entry.scopes, "filesystem:read", "source-control:write"],
+          },
+        ],
+        [label],
+      ),
+    ).toEqual({ sessionId: entry.sessionId, label });
     expect(matchExecutionSession(sessions, [])).toBeNull();
     expect(
       matchExecutionSession([entry, { ...another, client: entry.client }], [label]),

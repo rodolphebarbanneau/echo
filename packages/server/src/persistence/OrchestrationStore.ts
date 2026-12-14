@@ -15,6 +15,7 @@ import {
   type EffectRecord,
   type EnvironmentId,
   type FleetEnvironment,
+  type FileAccessPolicy,
   type FleetEvent,
   type FleetEventId,
   type GoalCheckId,
@@ -430,6 +431,18 @@ export class OrchestrationStore extends StoreTransactions {
              VALUES (?, ?, ?, ?)`,
           )
           .run(member.spaceId, environmentId, projectId, member.addedAt);
+        // A newly linked Project must never accept a grant prepared for a prior link.
+        this.db
+          .prepare(
+            "INSERT INTO space_file_access (space_id,environment_id,project_id,policy,revision) VALUES (?,?,?,?,?)",
+          )
+          .run(
+            member.spaceId,
+            environmentId,
+            projectId,
+            JSON.stringify({ wholeProject: false, locations: [] }),
+            newId("access"),
+          );
         emit({ kind: "member", value: member });
         return member;
       },
@@ -459,6 +472,74 @@ export class OrchestrationStore extends StoreTransactions {
           return true;
         }
         return false;
+      },
+    );
+  }
+
+  getFileAccess(spaceId: SpaceId, environmentId: EnvironmentId, projectId: ProjectId) {
+    const row = this.db
+      .prepare(
+        "SELECT workspace_root, project_created_at, policy, revision FROM space_file_access WHERE space_id=? AND environment_id=? AND project_id=?",
+      )
+      .get(spaceId, environmentId, projectId);
+    return row
+      ? {
+          workspaceRoot: row.workspace_root === null ? null : String(row.workspace_root),
+          projectCreatedAt: row.project_created_at === null ? null : String(row.project_created_at),
+          policy: JSON.parse(String(row.policy)) as FileAccessPolicy,
+          revision: String(row.revision),
+        }
+      : null;
+  }
+
+  setFileAccess(
+    actor: string,
+    spaceId: SpaceId,
+    environmentId: EnvironmentId,
+    projectId: ProjectId,
+    expectedRevision: string | null,
+    workspaceRoot: string | null,
+    projectCreatedAt: string | null,
+    policy: FileAccessPolicy,
+  ) {
+    return this.commit(
+      actor,
+      "space.file_access_updated",
+      "space",
+      spaceId,
+      {
+        environmentId,
+        projectId,
+        wholeProject: policy.wholeProject,
+        locationCount: policy.locations.length,
+      },
+      () => {
+        if (
+          !this.hasSpaceProject(spaceId, environmentId, projectId) ||
+          (this.getFileAccess(spaceId, environmentId, projectId)?.revision ?? null) !==
+            expectedRevision
+        ) {
+          throw new EchoRpcError({
+            code: "conflict",
+            reason: "Project access changed. Reopen File access to review it.",
+          });
+        }
+        // Keep a fresh revision even when Off. A stale editor cannot undo revocation.
+        this.db
+          .prepare(`INSERT INTO space_file_access
+            (space_id,environment_id,project_id,workspace_root,project_created_at,policy,revision) VALUES (?,?,?,?,?,?,?)
+            ON CONFLICT(space_id,environment_id,project_id) DO UPDATE SET workspace_root=excluded.workspace_root,
+              project_created_at=excluded.project_created_at, policy=excluded.policy, revision=excluded.revision`)
+          .run(
+            spaceId,
+            environmentId,
+            projectId,
+            workspaceRoot,
+            projectCreatedAt,
+            JSON.stringify(policy),
+            newId("access"),
+          );
+        return { saved: true };
       },
     );
   }

@@ -1,8 +1,10 @@
+import assert from "node:assert/strict";
 import * as Fs from "node:fs";
 import * as Os from "node:os";
 import * as Path from "node:path";
 import * as Process from "node:process";
 import {
+  ECHO_MCP_TOOL_NAMES,
   type EnvironmentId,
   type ProjectId,
   type ThreadId,
@@ -244,25 +246,24 @@ async function main(): Promise<void> {
     isLoopback: true,
     body: { jsonrpc: "2.0", id: 1, method: "tools/list" },
   });
-  const toolNames = new Set(
-    (
-      (toolsListResp.response?.result as { tools?: Array<{ name: string }> } | undefined)?.tools ??
-      []
-    ).map((t) => t.name),
+  const tools =
+    (toolsListResp.response?.result as { tools?: Array<{ name: string }> } | undefined)?.tools ??
+    [];
+  const names = tools.map((tool) => tool.name);
+  // Compare exact inventory, including all inspection tools. Counts alone miss scope swaps.
+  const reserved = new Set([
+    "echo_route",
+    "echo_acknowledge_route",
+    "echo_read_widget",
+    "echo_upsert_widget",
+    "echo_check_widget",
+  ]);
+  assert.deepEqual(
+    names.toSorted(),
+    ECHO_MCP_TOOL_NAMES.filter((name) => !reserved.has(name)).sort(),
+    "Space MCP tool inventory differs from the contract",
   );
-  if (
-    toolNames.size !== 25 ||
-    toolNames.has("echo_route") ||
-    toolNames.has("echo_read_widget") ||
-    toolNames.has("echo_upsert_widget") ||
-    toolNames.has("echo_check_widget") ||
-    !toolNames.has("echo_read_action") ||
-    !toolNames.has("echo_build_widget")
-  ) {
-    throw new Error(
-      `Expected 25 Space MCP tools (including echo_read_action and echo_build_widget; excluding Root-only echo_route and widget-builder-only tools), got ${toolNames.size}`,
-    );
-  }
+  const toolNames = new Set(names);
 
   try {
     for (const scenario of scenarios) {

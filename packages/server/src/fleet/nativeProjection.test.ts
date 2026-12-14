@@ -15,6 +15,78 @@ const identity = { threadId, environmentId, projectId: null };
 const query = { threadId, through: "c" as RunId, after: null };
 
 describe("Native worker projection", () => {
+  it("distinguishes unverified PR links from known states across repositories", () => {
+    const projection = {
+      thread: {
+        id: threadId,
+        pullRequests: [
+          { number: 2, url: "https://example.org/a/2", snapshot: null },
+          { number: 2, url: "https://example.org/b/2", snapshot: { state: "merged" } },
+          { number: 3, snapshot: { state: "unrecognized" } },
+          { number: 4, state: "open" },
+          { number: 5, source: "stack-dismissed", snapshot: { state: "closed" } },
+        ],
+        linkedPullRequest: { number: 6, url: "https://example.org/a/6" },
+        branchPullRequest: { number: 6, url: "https://example.org/a/6", state: "closed" },
+      },
+    };
+    expect(nativeThreadDigest(environmentId, threadId, projection, 100).pullRequests).toMatchObject(
+      [
+        { number: 2, state: "unknown" },
+        { number: 2, state: "merged" },
+        { number: 3, state: "unknown" },
+        { number: 4, state: "open" },
+        { number: 6, state: "closed" },
+      ],
+    );
+  });
+
+  it("keeps a dismissed PR out of branch and legacy links without hiding other repositories", () => {
+    const url = "https://forge.example/team/repo/pull/7";
+    const link = { number: 7, host: "FORGE.EXAMPLE", repository: "Team/Repo", url };
+    const fallback = { number: 7, repository: "team/repo", url };
+    const thread = {
+      id: threadId,
+      pullRequests: [
+        { ...link, source: "stack-dismissed", url: url + "#comment" },
+        { ...link, repository: "team/other", url: "https://forge.example/team/other/pull/7" },
+        { ...link, host: "other.example", url: "https://other.example/team/repo/pull/7" },
+      ],
+      linkedPullRequest: fallback,
+      branchPullRequest: { ...fallback, url: url + "/files" },
+    };
+    expect(nativeThreadDigest(environmentId, threadId, { thread }, 100).pullRequests).toMatchObject(
+      [
+        { url: "https://forge.example/team/other/pull/7" },
+        { url: "https://other.example/team/repo/pull/7" },
+      ],
+    );
+  });
+
+  it("keeps one verified snapshot for alternate PR URLs and preserves distinct ports", () => {
+    const url = "https://forge.example:8443/team/repo/pull/7";
+    const link = { number: 7, repository: "team/repo", url };
+    const thread = {
+      id: threadId,
+      pullRequests: [
+        {
+          ...link,
+          host: "forge.example",
+          url: url + "#comment",
+          snapshot: { state: "merged", title: "Landed" },
+        },
+      ],
+      linkedPullRequest: link,
+      branchPullRequest: { ...link, url: "https://forge.example/team/repo/pull/7" },
+    };
+    expect(nativeThreadDigest(environmentId, threadId, { thread }, 100).pullRequests).toMatchObject(
+      [
+        { state: "merged", title: "Landed" },
+        { state: "unknown", url: "https://forge.example/team/repo/pull/7" },
+      ],
+    );
+  });
+
   it("uses only the selected run and redacts before paging or persistence", () => {
     const projection = {
       thread: { id: threadId },
