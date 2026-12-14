@@ -11,6 +11,20 @@ import { prepareDemoRoot } from "./demo.ts";
 import { resolveEchoStage } from "../overlay/branding/release.ts";
 import { detectPlatform, installerUrls, primaryInstaller } from "../site/downloads.js";
 
+test("the Docker context allowlist includes every individually copied overlay file", () => {
+  const root = new URL("../", import.meta.url);
+  const manifest = JSON.parse(Fs.readFileSync(new URL("overlay/manifest.json", root), "utf8"));
+  const allowlist = Fs.readFileSync(new URL(".dockerignore", root), "utf8")
+    .split(/\r?\n/)
+    .filter((rule) => rule.startsWith("!"))
+    .map((rule) => rule.slice(1));
+  // The server image applies the complete overlay before building the server subset.
+  for (const { from } of manifest.copies) {
+    if (Fs.statSync(new URL(from, root)).isDirectory()) continue;
+    assert.ok(allowlist.some((glob) => Path.posix.matchesGlob(from, glob)), `Missing Docker input: ${from}`);
+  }
+});
+
 test("the pinned packager signs Echo independently of optional macOS passkey entitlements", () => {
   const source = Fs.readFileSync(new URL("../upstream/t3code/scripts/build-desktop-artifact.ts", import.meta.url), "utf8");
   const built = generateEchoDesktopArtifactScript(source);

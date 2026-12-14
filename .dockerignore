@@ -19,6 +19,7 @@
 !overlay/desktop/resources/dmg/*.svg
 !overlay/desktop/resources/linux/*.xml
 !overlay/desktop/resources/echo-unsigned-macos
+!overlay/desktop/resources/entitlements.mac.plist
 !overlay/desktop/resources/installer.nsh
 !overlay/desktop/src/**/*.ts
 !overlay/server/src/**/*.ts
