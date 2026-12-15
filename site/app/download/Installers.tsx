@@ -78,7 +78,7 @@ export function Installers() {
           SHA-256 checksums <ArrowDownToLine size={14} aria-hidden />
         </a>
         <p>
-          {release.tag === "v0.1.0-alpha.11"
+          {release.tag === "v0.1.0-alpha.12"
             ? "The macOS app is signed and notarized. The Windows installer is unsigned."
             : "See the release notes for signing details."}
         </p>
