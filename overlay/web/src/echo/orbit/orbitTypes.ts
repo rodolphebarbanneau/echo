@@ -13,8 +13,9 @@ import type {
   ThreadId,
 } from "@echo/contracts";
 
-/** Special synthetic id for Echo's "No space" loose-threads node. */
+/** Keep the existing layout key for the Root node, which groups work outside Spaces. */
 export const ORBIT_LOOSE_SPACE_ID = "__loose__" as const;
+export const ORBIT_ROOT_NAME = "Root";
 
 export type OrbitSpaceNodeId = SpaceId | typeof ORBIT_LOOSE_SPACE_ID;
 
@@ -188,7 +189,7 @@ export interface OrbitThreadModel {
   readonly phase: number;
 }
 
-/** Normalized Space node (real Space OR synthetic `__loose__` "No space" node). */
+/** A Space or the synthetic Root node. */
 export interface OrbitSpaceModel {
   readonly id: OrbitSpaceNodeId;
   readonly isLoose: boolean;

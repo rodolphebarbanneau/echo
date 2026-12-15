@@ -20,9 +20,7 @@ import { ActionKindGlyph } from "../actions/ActionKindGlyph";
 import { threadDotFill, sortThreadsForList, describeThreadStatus } from "./spacePresentation";
 import { OrbitScrollPane } from "./OrbitScrollPane";
 
-/**
- * Centered clean view for "No space" loose threads & unattached actions (`level === "loose"`).
- */
+/** Root lists the threads and Actions that do not belong to a Space. */
 export function LooseThreadsView({
   world,
   metrics,
@@ -43,7 +41,6 @@ export function LooseThreadsView({
   const looseActions: ReadonlyArray<OrbitActionModel> =
     looseSpace?.openActions ?? world.openActions.filter((a) => a.spaceId === null);
   const looseThreads = sortThreadsForList(looseSpace?.allThreads ?? []);
-  const headline = looseSpace ? buildLooseHeadline(looseSpace) : "No loose threads.";
   const isEmpty = looseActions.length === 0 && looseThreads.length === 0;
 
   useEffect(() => {
@@ -60,18 +57,6 @@ export function LooseThreadsView({
     });
   }, [selectedItemId]);
 
-  const looseSubtitle = [
-    "No space",
-    looseActions.length > 0
-      ? `${looseActions.length} open ${looseActions.length === 1 ? "action" : "actions"}`
-      : null,
-    looseThreads.length > 0
-      ? `${looseThreads.length} ${looseThreads.length === 1 ? "thread" : "threads"}`
-      : null,
-  ]
-    .filter(Boolean)
-    .join(" · ");
-
   const looseTopPad = Math.round(Math.max(metrics.u * 19.5, Math.min(metrics.H * 0.25, 260)));
 
   return (
@@ -85,8 +70,8 @@ export function LooseThreadsView({
       }}
     >
       <header className="ob-hd" data-orbit-headline="">
-        <h1>{headline}</h1>
-        <p className="ob-hd-sub">{looseSubtitle}</p>
+        <h1>{buildLooseHeadline(looseSpace)}</h1>
+        {!isEmpty && <p className="ob-hd-sub">Threads and Actions outside Spaces</p>}
       </header>
 
       <div className="flex min-h-0 w-full max-w-[720px] flex-1 flex-col">
@@ -94,7 +79,7 @@ export function LooseThreadsView({
           <div className="flex flex-1 items-center justify-center">
             <Empty>
               <EmptyHeader>
-                <EmptyTitle>No loose threads</EmptyTitle>
+                <EmptyTitle>No active threads or Actions</EmptyTitle>
                 <EmptyDescription>
                   Threads and actions without a Space will appear here.
                 </EmptyDescription>

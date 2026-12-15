@@ -3,6 +3,26 @@ import assert from "node:assert/strict";
 import { verifyComposerGlass } from "./composer.ts";
 import { shot, type DemoSession, type Locator, type Page } from "./support.ts";
 
+async function verifyRootActionInOrbit(page: Page, base: string) {
+  await page.goto(base + "/echo/orbit");
+  const root = page.locator('[data-orbit-space-id="__loose__"]');
+  await root.getByText("Root", { exact: true }).waitFor();
+  const disc = root.getByRole("button", { name: "Open Root", exact: true });
+  await disc.locator("svg.lucide-folder-root").waitFor();
+  await shot(page, "01-orbit-root-folder");
+  await disc.click();
+  const decision = page.locator("[data-orbit-loose-view]").getByText("Decision 1", { exact: true });
+  await decision.waitFor();
+  const path = page.getByRole("navigation", { name: "Orbit path" });
+  const breadcrumb = path.getByRole("button", { name: "Root", exact: true });
+  await breadcrumb.locator("svg.lucide-folder-root").waitFor();
+  await shot(page, "01-orbit-root-work");
+  await decision.click();
+  await page.locator("[data-orbit-action-stage]").waitFor();
+  await breadcrumb.click();
+  await decision.waitFor();
+}
+
 /** Render large queues through the real snapshot decoder and native scroll viewport.
  * These synthetic rows exist only in the browser, never in the demo database. */
 export async function verifyQueueSizes(page: Page, base: string) {
@@ -27,12 +47,20 @@ export async function verifyQueueSizes(page: Page, base: string) {
     if (request?.method !== "echo.sync.snapshot") return route.continue();
     const response = await route.fetch();
     const body = await response.json();
-    if (size === 1) body.result.spaces[0].icon = { kind: "image", digest };
+    if (size === 1) {
+      const loftline = body.result.spaces.find(
+        (space: { name: string }) => space.name === "Loftline",
+      );
+      assert(loftline, "Expected Loftline in the demo snapshot");
+      loftline.icon = { kind: "image", digest };
+    }
     const source = body.result.actions.find(
       (action: { status: string }) => action.status === "open",
     );
     body.result.actions = Array.from({ length: size }, (_, i) => ({
       ...source,
+      // The one-item queue represents work outside all Spaces.
+      ...(size === 1 ? { spaceId: null, checkId: null, threadId: null, environmentId: null } : {}),
       id: "act_queue_" + String(i).padStart(3, "0"),
       ask: "Decision " + (i + 1),
     }));
@@ -52,7 +80,7 @@ export async function verifyQueueSizes(page: Page, base: string) {
         await page.waitForFunction(
           () =>
             document.querySelector<HTMLImageElement>(
-              '[data-app-sidebar] [data-sidebar-section="spaces"] [data-space-icon="image"] img',
+              '[data-app-sidebar] button[data-space-id][title="Loftline"] [data-space-icon="image"] img',
             )?.naturalWidth === 256,
         );
         assert.equal(
@@ -71,6 +99,7 @@ export async function verifyQueueSizes(page: Page, base: string) {
         await queue.getByRole("listitem").last().getAttribute("aria-posinset"),
         String(size),
       );
+      if (size === 1) await verifyRootActionInOrbit(page, base);
       if (size < 50) continue;
       const middle = rows.nth(size / 2);
       await middle.evaluate((button) => button.scrollIntoView({ block: "start" }));

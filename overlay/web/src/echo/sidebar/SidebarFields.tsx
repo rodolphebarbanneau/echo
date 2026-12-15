@@ -24,7 +24,7 @@ import {
 } from "lucide-react";
 import { GoalMeter, formatShortDate, isPastDue, shortAge } from "../components/EchoBrand";
 import { SpaceIcon } from "../components/SpaceIcon";
-import { cn, useGT } from "../t3";
+import { cn, useGT, useNowMinute } from "../t3";
 import { LINES } from "./layout";
 import type { Progress, SpaceSummary } from "./summary";
 
@@ -235,6 +235,83 @@ function ActivitySquares({ counts }: { readonly counts: Activity }) {
 
 type Identity = ComponentProps<typeof SpaceIcon>["space"];
 
+export function SidebarAge({ timestamp }: { readonly timestamp: string }) {
+  const minute = useNowMinute();
+  return <time dateTime={timestamp}>{shortAge(timestamp, Date.parse(`${minute}:00.000Z`))}</time>;
+}
+
+function runningThreads(working: number, label: string) {
+  return (
+    working > 0 && (
+      <span
+        className="inline-flex items-center gap-1 text-2xs text-info-foreground tabular-nums"
+        aria-label={label}
+      >
+        <LoaderCircleIcon className="size-3 motion-safe:animate-spin" />
+        {working}
+      </span>
+    )
+  );
+}
+
+export function OrchestratorFields({
+  layout,
+  space,
+  status,
+  pending,
+  goals,
+  working,
+  updatedAt,
+  now,
+}: {
+  readonly layout: SidebarRowLayout;
+  readonly space: Identity | null;
+  readonly status: ReactNode;
+  readonly pending: number;
+  readonly goals: number;
+  readonly working: number;
+  readonly updatedAt?: string | undefined;
+  readonly now?: number;
+}) {
+  const gt = useGT();
+  return (
+    <SidebarFields
+      layout={layout}
+      values={{
+        icon: <BrainIcon className="size-4 text-sidebar-foreground" />,
+        title: gt`Orchestrator`,
+        status,
+        pending: pending > 0 && <PendingBadge count={pending} />,
+        space: (
+          <CardFieldLabel
+            text={space?.name ?? gt`Root`}
+            icon={
+              space ? (
+                <SpaceIcon space={space} size={16} />
+              ) : (
+                <FolderRootIcon className="size-3.5 shrink-0" />
+              )
+            }
+          />
+        ),
+        goals: (
+          <span className="truncate">
+            {goals === 0
+              ? gt`No active goals`
+              : goals === 1
+                ? gt`1 active goal`
+                : gt`${{ goals }} active goals`}
+          </span>
+        ),
+        working: runningThreads(working, gt`Working threads: ${{ working }}`),
+        age:
+          updatedAt &&
+          (now === undefined ? <SidebarAge timestamp={updatedAt} /> : shortAge(updatedAt, now)),
+      }}
+    />
+  );
+}
+
 export function SpaceFields({
   layout,
   summary,
@@ -272,7 +349,12 @@ export function SpaceFields({
             {space.name}
           </>
         ),
-        status: orchestratorStatus,
+        status: orchestratorStatus && (
+          <>
+            <span className="sr-only">{gt`Orchestrator`} </span>
+            {orchestratorStatus}
+          </>
+        ),
         pending: summary.pending > 0 && <PendingBadge count={summary.pending} />,
         goals: goals > 0 && (
           <span className="truncate" title={goalLabel}>
@@ -280,22 +362,14 @@ export function SpaceFields({
           </span>
         ),
         progress: goals === 1 && summary.total > 0 && <ProgressFields counts={summary} />,
-        working: working > 0 && (
-          <span
-            className="inline-flex items-center gap-1 text-2xs text-info-foreground tabular-nums"
-            aria-label={gt`Working threads: ${{ working }}`}
-          >
-            <LoaderCircleIcon className="size-3 motion-safe:animate-spin" />
-            {working}
-          </span>
-        ),
+        working: runningThreads(working, gt`Working threads: ${{ working }}`),
         activity: Object.values(activity).some(Boolean) && <ActivitySquares counts={activity} />,
         projects: (
           <span className="truncate" title={projects.join(", ")}>
             <SpaceCounts projects={projects.length} goals={summary.openGoals} />
           </span>
         ),
-        age: <time dateTime={latest}>{shortAge(latest)}</time>,
+        age: <SidebarAge timestamp={latest} />,
       }}
     />
   );
@@ -388,7 +462,7 @@ export function ActionFields({
   readonly scoped?: boolean;
   readonly goal?: Pick<Goal, "title" | "dueAt"> | null;
   readonly thread: string | undefined;
-  readonly age: string;
+  readonly age: ReactNode;
 }) {
   const gt = useGT();
   const kinds = {

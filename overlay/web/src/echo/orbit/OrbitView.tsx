@@ -190,7 +190,7 @@ function areRectListsEqual(
 /**
  * Top-level Echo Overview (Orbit) experience.
  * Coordinates Root, Cluster Zoom, Space View, Goal View, Action Stage,
- * "No space" Loose Threads, and embedded Board faces (`?face=board`), plus floating bottom
+ * unassigned work at Root, and embedded Board faces (`?face=board`), plus floating bottom
  * composer and full Orchestrator conversation.
  *
  */
@@ -1152,7 +1152,6 @@ function OrbitContent({ target, background = false }: OrbitViewProps) {
     ) : null,
     conversationEntry,
     onCloseChat: closeConversation,
-    onGoRoot: () => goRoot(),
     onCalm: handleCalm,
     onGoCluster: (cid) => goRoot({ cluster: cid }),
     onGoSpace: (pid) => goSpace(pid),

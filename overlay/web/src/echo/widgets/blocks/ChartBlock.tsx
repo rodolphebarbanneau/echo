@@ -11,9 +11,7 @@ export function ChartBlock({ node }: { readonly node: WidgetChartNode }) {
   const [hoveredIdx, setHoveredIdx] = useState<number | null>(null);
 
   if (node.values.length === 0) {
-    return (
-      <p className="border-t border-border py-3 text-xs text-muted-foreground">No chart data.</p>
-    );
+    return <p className="pt-1 pb-2 text-xs text-muted-foreground">No chart data.</p>;
   }
 
   const values = node.values;

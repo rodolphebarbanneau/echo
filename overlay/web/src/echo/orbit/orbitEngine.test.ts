@@ -359,9 +359,7 @@ describe("orbitColors", () => {
     // Grey space gets deterministic vivid OB_HUES color; loose stays neutral
     const greyProjColor = resolveOrbitSpaceColor("proj_grey", "Grey", "#9ca3af", false);
     expect(greyProjColor).not.toBe("#9ca3af");
-    expect(resolveOrbitSpaceColor(ORBIT_LOOSE_SPACE_ID, "No space", "#71717a", true)).toBe(
-      "#71717a",
-    );
+    expect(resolveOrbitSpaceColor(ORBIT_LOOSE_SPACE_ID, "Root", "#71717a", true)).toBe("#71717a");
   });
 });
 
@@ -426,7 +424,7 @@ describe("orbitEngine layouts & invariants", () => {
     const p4 = makeSpaceNode("p4" as SpaceId, "Trip", {
       workingCount: 1,
     });
-    const loose = makeSpaceNode(ORBIT_LOOSE_SPACE_ID, "No space", {
+    const loose = makeSpaceNode(ORBIT_LOOSE_SPACE_ID, "Root", {
       workingCount: 1,
     });
     const quiet1 = makeSpaceNode("quiet1" as SpaceId, "Archive A");

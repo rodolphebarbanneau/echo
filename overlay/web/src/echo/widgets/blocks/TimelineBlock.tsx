@@ -25,9 +25,7 @@ export function TimelineBlock({
   readonly onNav: (action: WidgetNavAction) => void;
 }) {
   if (node.items.length === 0) {
-    return (
-      <p className="border-t border-border py-3 text-xs text-muted-foreground">No recent events.</p>
-    );
+    return <p className="pt-1 pb-2 text-xs text-muted-foreground">No recent events.</p>;
   }
 
   const keyedItems = assignStableKeys(

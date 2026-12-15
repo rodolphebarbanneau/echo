@@ -2,7 +2,7 @@ import { ActionKindGlyph } from "../actions/ActionKindGlyph";
 import { ActionImpact } from "../actions/ActionImpact";
 import { useActionQueue } from "../actions/useActionOrigin";
 import { ActionContinuation } from "../actions/ActionContinuation";
-import { SpaceIcon } from "../components/SpaceIcon";
+import { OrbitScopeIcon } from "./OrbitScopeIcon";
 import {
   ECHO_RPC_METHODS,
   workerThreadTitle,
@@ -883,7 +883,9 @@ function OrbitActionStageContent({
               onClick={() => onOpenSpace(space.id)}
               className="w-full flex-col items-start justify-start gap-1 rounded-xl px-2 py-2 text-left"
             >
-              <span className="text-xs font-medium text-muted-foreground">Space</span>
+              <span className="text-xs font-medium text-muted-foreground">
+                {space.isLoose ? "Workspace" : "Space"}
+              </span>
               <span
                 className="font-semibold tracking-[-0.014em] text-balance text-foreground"
                 style={{ fontSize: `calc(var(--u, 10px) * 2.05)`, lineHeight: 1.2 }}
@@ -941,7 +943,7 @@ function OrbitActionStageContent({
                     className="inline-flex items-center gap-1.5 rounded-md text-xs text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
                     style={{ padding: "2px 6px" }}
                   >
-                    {space.record && <SpaceIcon space={space.record} size={16} />}
+                    <OrbitScopeIcon space={space} size={16} />
                     <span className="max-w-[160px] truncate font-medium">{space.name}</span>
                   </button>
                 ) : null}

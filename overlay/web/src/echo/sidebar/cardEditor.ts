@@ -53,7 +53,7 @@ export interface PreviewProps {
 // One mounted native editor per setting. Context survives its portaled dialogs,
 // menus and drag overlay without coupling the native thread setting to Echo.
 interface CardConfig {
-  readonly id: "space-rows" | "action-rows" | "goal-rows";
+  readonly id: "orchestrator-rows" | "space-rows" | "action-rows" | "goal-rows";
   readonly description: string;
   readonly labels: Partial<Record<SidebarRowItemId, string>>;
   readonly layout: SidebarRowLayout;

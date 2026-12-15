@@ -186,6 +186,38 @@ async function checkHeroDownload(page: Page, href: string, label?: string) {
   if (label) await expect(link).toHaveAccessibleName(label);
 }
 
+test("The header stays aligned across routes and the docs use the home page gutters", async (t) => {
+  const page = await openSite(t);
+  const widths = [1440, 1150, 768, 390, 375];
+  async function frames() {
+    const result = [];
+    for (const width of widths) {
+      await page.setViewportSize({ width, height: 960 });
+      await checkWidth(page);
+      result.push(
+        await page.locator(".site-header").evaluate((header) => ({
+          width: innerWidth,
+          left: header.querySelector(".echo-brand")!.getBoundingClientRect().left,
+          right: header.querySelector("nav")!.getBoundingClientRect().right,
+        })),
+      );
+    }
+    return result;
+  }
+  const home = await frames();
+  await page.goto("/download/");
+  assert.deepEqual(await frames(), home);
+  await page.goto("/docs/");
+  assert.deepEqual(await frames(), home);
+  for (const { width, left } of home) {
+    await page.setViewportSize({ width, height: 960 });
+    const start = page.locator(width < 768 ? "#nd-page h1" : "#nd-sidebar a").first();
+    const inset = await start.evaluate((element) => element.getBoundingClientRect().left);
+    // At 375px only the navigation compresses. The guide keeps the page gutter.
+    assert.ok(Math.abs(inset - (width <= 375 ? 20 : left)) <= 1, "Docs inset at " + width);
+  }
+});
+
 for (const mobile of [false, true]) {
   test(
     (mobile ? "Mobile" : "Desktop") + " navigation, release API outage and offline search",
@@ -329,6 +361,16 @@ for (const mobile of [false, true]) {
       ]);
       const result = page.getByRole("option", { name: /Keyboard shortcuts$/ }).first();
       await expect(result).toBeVisible();
+      await expect(search).toBeFocused();
+      await expect(search).toHaveCSS("outline-style", "none");
+      await expect(search).toHaveCSS("border-width", "0px");
+      await expect(search).toHaveCSS("box-shadow", "none");
+      await expect(search.locator("..")).toHaveCSS("box-shadow", /inset/);
+      if (!mobile) {
+        await page.emulateMedia({ forcedColors: "active" });
+        await expect(search).toHaveCSS("outline-style", "solid");
+        await page.emulateMedia({ forcedColors: "none" });
+      }
       if (mobile) await result.tap();
       else await search.press("Enter");
       await guide(page, "shortcuts", "Keyboard shortcuts");
@@ -404,7 +446,7 @@ test("The download button, installers and installation guide work with JavaScrip
   await checkTheme(page);
   await checkHeroDownload(page, "/download/");
   await page.getByText("Hold the release", { exact: true }).click();
-  await expect(page.getByText("Loftline 2.4 stays on staging", { exact: true })).toBeVisible();
+  await expect(page.getByText("The update stays in testing", { exact: true })).toBeVisible();
   await page.locator("#download-btn").click();
   await checkDownloads(page);
   await page
@@ -458,15 +500,47 @@ test("Tours and downloads fit narrow phones and the repository can show zero sta
   }
 });
 
-test("Rehearse release decisions and copy installation commands locally", async (t) => {
+test("The phone frame keeps controls near the corners visible", async (t) => {
+  const page = await openSite(t);
+  const phone = page.getByRole("img", { name: "Rollout approval on a phone" });
+  for (const width of [1440, 375]) {
+    await page.setViewportSize({ width, height: 900 });
+    const cornersVisible = await phone.evaluate(async (image: HTMLImageElement) => {
+      image.scrollIntoView({ block: "center", behavior: "instant" });
+      await image.decode();
+      const box = image.getBoundingClientRect();
+      // Check the image itself, since its rectangular link can still receive clicks
+      // where a large border radius clips the top bar and bottom shortcuts.
+      const inset = box.width * 0.02;
+      return [box.left + inset, box.right - inset].every((x) =>
+        [box.top + inset, box.bottom - inset].every(
+          (y) => document.elementFromPoint(x, y) === image,
+        ),
+      );
+    });
+    assert.ok(cornersVisible, "Clipped phone screenshot at " + width);
+  }
+});
+
+test("Preview the consequences of a release decision", async (t) => {
   const page = await openSite(t);
   const capture = process.env.ECHO_SITE_SHOTS_DIR;
-  const rehearsal = page.getByRole("group", { name: "Try a rollout decision" });
-  await expect(rehearsal.getByRole("heading")).toHaveText("Kestrel starts the canary");
-  await rehearsal.getByText("Internal accounts first").click();
-  await expect(rehearsal.getByRole("heading")).toHaveText("Studio accounts get one more day");
+  const example = page.getByRole("group", { name: "Who should try the update first?" });
+  const outcome = example.getByRole("heading", { level: 4 });
+  await expect(example).toHaveAccessibleDescription(/One test failed under heavy use/);
+  await expect(example.getByRole("radio", { name: "Try it on 10% of visits" })).toBeChecked();
+  await expect(outcome).toHaveText("Your agent runs a small trial");
+  if (capture) {
+    await example.screenshot({ path: join(capture, "decision.png"), scale: "css" });
+  }
+  await example.getByText("Let the team test it first").click();
+  await expect(outcome).toHaveText("Only your team gets the update");
   await page.keyboard.press("ArrowRight");
-  await expect(rehearsal.getByRole("heading")).toHaveText("Loftline 2.4 stays on staging");
+  await expect(outcome).toHaveText("The update stays in testing");
+  await expect(example.getByRole("link", { name: "Open the demo guide" })).toHaveAttribute(
+    "href",
+    "/docs/getting-started/#try-the-release-demo",
+  );
   if (capture) {
     for (const id of ["actions", "goals", "open"]) {
       await page.locator("#" + id).evaluate((el) => el.scrollIntoView());
@@ -485,6 +559,16 @@ test("Rehearse release decisions and copy installation commands locally", async 
       await page.screenshot({ path: join(capture, id + ".png"), scale: "css" });
     }
   }
+  await page.setViewportSize({ width: 375, height: 812 });
+  await example.getByText("Try it on 10% of visits").click();
+  await expect(outcome).toHaveText("Your agent runs a small trial");
+  if (capture) {
+    await example.screenshot({ path: join(capture, "decision-mobile.png"), scale: "css" });
+  }
+});
+
+test("Copy installation commands locally", async (t) => {
+  const page = await openSite(t);
   function localClipboard() {
     let last = "";
     Object.defineProperty(navigator, "clipboard", {

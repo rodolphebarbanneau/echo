@@ -21,7 +21,8 @@ export const e2eAreas: VisualArea[] = [
     ],
   }),
   ...areasOf("Boards", "e2e-03-root-populated", DESKTOP, {
-    "sidebar-spaces": [[0, 96, 256, 100], "the Spaces section listing Loftline and its lead goal"],
+    "sidebar-orchestrator": [[0, 96, 256, 58], "the Orchestrator card with one active goal"],
+    "sidebar-spaces": [[0, 154, 256, 94], "the Spaces section listing Loftline and its lead goal"],
     "by-space": [[280, 290, 1140, 120], "the By space table with the Loftline row"],
   }),
   ...areasOf("Boards", "e2e-11-root-mobile-390", PHONE, {
@@ -39,8 +40,8 @@ export const e2eAreas: VisualArea[] = [
   ...areasOf("Spaces", "e2e-04-space-board", DESKTOP, {
     header: [[256, 0, 1100, 52], "the Loftline name and its Board tab"],
     scope: [
-      [0, 56, 256, 190],
-      "the Loftline card, the Search row and the Goals section of the scoped sidebar",
+      [0, 56, 256, 244],
+      "the Space switcher, Search, Orchestrator card and Goals section inside Loftline",
     ],
     goals: [[280, 290, 1140, 145], "the Goals widget with one Goal, its progress and New goal"],
     rules: [[1140, 710, 290, 140], "the Space rules widget"],

@@ -58,7 +58,7 @@ export async function verifyEmptyRootBoard({ page }: E2eSession): Promise<void> 
   }>(`(() => {
     const dockedAside = document.querySelector('aside[aria-label="Orchestrator"]');
     const floatingComposer = document.querySelector('[data-board-orchestrator-composer] [data-board-orchestrator-input]');
-    const sidebarOrchRow = document.querySelector('[data-sidebar-orchestrator-row]');
+    const sidebarOrchRows = document.querySelectorAll('[data-app-sidebar] button[data-sidebar-row="orchestrator"]');
     const cornerBtn = document.querySelector('button[aria-label="Settings and environments"]');
     const cornerRect = cornerBtn?.getBoundingClientRect();
     const addWidgetBtn = document.querySelector('button[aria-label="Add a widget"]');
@@ -88,7 +88,9 @@ export async function verifyEmptyRootBoard({ page }: E2eSession): Promise<void> 
       overflowX: document.documentElement.scrollWidth > window.innerWidth,
       hasDockedAside: Boolean(dockedAside),
       hasFloatingComposer: Boolean(floatingComposer),
-      hasSidebarOrchRow: Boolean(sidebarOrchRow),
+      hasSidebarOrchRow: sidebarOrchRows.length === 1 &&
+        sidebarOrchRows[0].querySelectorAll('[data-echo-card-line]').length === 2 &&
+        sidebarOrchRows[0].querySelector('[data-echo-card-line=middle]')?.innerText.trim() === 'No active goals',
       cornerRight: cornerRect ? Math.round(cornerRect.right) : null,
       headerIconOnly,
       cornerUsesAccountAvatar,
@@ -103,8 +105,8 @@ export async function verifyEmptyRootBoard({ page }: E2eSession): Promise<void> 
   );
   assert(rootGeom.hasFloatingComposer, "Root Board missing floating bottom Orchestrator composer");
   assert(
-    !rootGeom.hasSidebarOrchRow,
-    "Pinned Orchestrator row still present in the native sidebar",
+    rootGeom.hasSidebarOrchRow,
+    "An empty Root board should show one two-line Orchestrator card",
   );
   assert(
     rootGeom.cornerRight !== null && rootGeom.cornerRight >= 1390,

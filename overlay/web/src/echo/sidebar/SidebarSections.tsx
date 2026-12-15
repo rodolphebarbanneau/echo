@@ -34,8 +34,8 @@ import { ClockIcon } from "lucide-react";
 import { memo, useInsertionEffect, useRef, useState, type MouseEvent } from "react";
 import { useEcho } from "../EchoProvider";
 import { SnoozeMenu } from "../actions/SnoozeMenu";
-import { shortAge } from "../components/EchoBrand";
 import { useShownWorkspacePathname } from "../routes/EchoRouteView";
+import { orchestratorDestination, resolveEchoRouteTarget } from "../routes/echoRoutes";
 import {
   Button,
   CollapsibleSectionHeader,
@@ -43,8 +43,6 @@ import {
   cn,
   contextMenuSourceOf,
   ensureLocalApi,
-  scopeThreadRef,
-  useQuietThreadShell,
   toastManager,
   useGT,
   useSidebarMobile,
@@ -57,12 +55,19 @@ import {
   ROW,
   ActionFields,
   GoalFields,
+  OrchestratorFields,
+  SidebarAge,
   SpaceFields,
 } from "./SidebarFields";
 import type { SidebarRowLayout } from "@t3tools/client-runtime/thread-row-layout";
 import type { SidebarLayout } from "./layout";
-import { findGoalForAction, extractActionIdFromPath, type SidebarThreadShell } from "./scope";
-import { SpaceFieldsWithOrchestrator } from "./SpaceOrchestratorStatus";
+import {
+  findGoalForAction,
+  extractActionIdFromPath,
+  resolveOrchestratorThreadId,
+  type SidebarThreadShell,
+} from "./scope";
+import { OrchestratorMetadata } from "./SpaceOrchestratorStatus";
 import { summarizeSidebar, type Progress, type SpaceSummary } from "./summary";
 
 const DRAG_SURFACE =
@@ -273,19 +278,10 @@ function SpaceRow({
   readonly parent: string | null;
 }) {
   const gt = useGT();
-  const { mutate, activeHostEnvironmentId } = useEcho();
+  const { mutate } = useEcho();
   const { navigate, close } = useSidebarNavigation();
   const { space } = summary;
   const { id, pinned, orchestratorThreadId } = space;
-  // The discovery list deliberately excludes internal projects. Read just this
-  // Space's shell from the native store, without opening a detail subscription.
-  const thread = useQuietThreadShell(
-    activeHostEnvironmentId &&
-      orchestratorThreadId &&
-      !layout.hidden.some(({ id }) => id === "status")
-      ? scopeThreadRef(activeHostEnvironmentId, orchestratorThreadId)
-      : null,
-  );
   const busy = useRef(false);
   const open = () => {
     close();
@@ -350,11 +346,9 @@ function SpaceRow({
       onClick={open}
       title={space.name}
     >
-      {thread && !thread.archivedAt && !thread.deletedAt ? (
-        <SpaceFieldsWithOrchestrator thread={thread} summary={summary} layout={layout} />
-      ) : (
-        <SpaceFields summary={summary} layout={layout} />
-      )}
+      <OrchestratorMetadata threadId={orchestratorThreadId} layout={layout}>
+        {(status) => <SpaceFields summary={summary} layout={layout} orchestratorStatus={status} />}
+      </OrchestratorMetadata>
     </button>
   );
 }
@@ -504,7 +498,7 @@ const ActionRow = memo(function ActionRow({
           space={space}
           scoped={scoped}
           goal={goal}
-          age={shortAge(action.createdAt)}
+          age={<SidebarAge timestamp={action.createdAt} />}
         />
       </SharedTooltipTrigger>
       {menuReady || menuOpen ? (
@@ -575,7 +569,7 @@ export function SidebarSections({
   const projects = useT3Projects();
   const { pathname } = useShownWorkspacePathname();
   const queue = useOpenActionQueue(spaceId);
-  const { close } = useSidebarNavigation();
+  const { close, navigate } = useSidebarNavigation();
   const openAction = useOpenAction();
   const snoozeDetail = useDetailSnooze();
 
@@ -602,11 +596,8 @@ export function SidebarSections({
   const snoozeLabel = gt`Snooze action`;
   const actionErrorTitle = gt`Could not update action`;
 
-  const { summaries, progress, threadTitles, goalsBySpace, threadProjects } = summarizeSidebar(
-    state,
-    threads,
-    projects,
-  );
+  const { rootSummary, summaries, progress, threadTitles, goalsBySpace, threadProjects } =
+    summarizeSidebar(state, threads, projects);
   const needle = query.trim().toLocaleLowerCase();
   const matches = (...text: Array<string | undefined>) =>
     !needle || text.some((t) => t?.toLocaleLowerCase().includes(needle));
@@ -683,6 +674,50 @@ export function SidebarSections({
   return (
     <div className="shrink-0">
       {sections.map((id) => {
+        if (id === "orchestrator" && state.hydrated) {
+          const summary =
+            spaceId === null ? rootSummary : summaries.find(({ space }) => space.id === spaceId);
+          if (!summary || !matches(gt`Orchestrator`, summary.space?.name ?? rootLabel)) return null;
+          const route = resolveEchoRouteTarget(pathname);
+          const current = route?.kind === "orchestrator" && route.spaceId === spaceId;
+          return (
+            <button
+              key={id}
+              type="button"
+              data-sidebar-section={id}
+              data-sidebar-row={id}
+              data-echo-search-hit={needle ? "" : undefined}
+              aria-current={current ? "page" : undefined}
+              className={cn(
+                ROW,
+                "mb-2 px-(--sidebar-row-content-inset)",
+                current ? ACTIVE_ROW : IDLE_ROW,
+              )}
+              onClick={() => {
+                close();
+                void navigate(orchestratorDestination(spaceId));
+              }}
+            >
+              <OrchestratorMetadata
+                threadId={resolveOrchestratorThreadId(state, spaceId)}
+                layout={layout.orchestratorRow}
+                includeThreadAge
+              >
+                {(status, updatedAt) => (
+                  <OrchestratorFields
+                    layout={layout.orchestratorRow}
+                    space={summary.space}
+                    goals={summary.goals}
+                    working={summary.working}
+                    pending={queue.actions.length}
+                    status={status}
+                    updatedAt={updatedAt}
+                  />
+                )}
+              </OrchestratorMetadata>
+            </button>
+          );
+        }
         if (id === "spaces")
           return (
             <Section
@@ -723,7 +758,7 @@ export function SidebarSections({
               key={id}
               name="actions"
               spaceId={spaceId}
-              label={gt`Pending actions`}
+              label={gt`Actions`}
               selected={selected}
               ids={pending.map((action) => action.id)}
               searching={!!needle}

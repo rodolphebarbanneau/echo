@@ -157,15 +157,11 @@ export function PullRequestsWidget({
 
   const visible = rows.slice(0, 6);
   if (visible.length === 0) {
-    return (
-      <p className="border-t border-border py-3 text-xs text-muted-foreground">
-        No tracked pull requests yet.
-      </p>
-    );
+    return <p className="pt-1 pb-2 text-xs text-muted-foreground">No tracked pull requests yet.</p>;
   }
 
   return (
-    <ul className="divide-y divide-border border-t border-border">
+    <ul className="divide-y divide-border">
       {visible.map((row) => {
         const inner = (
           <div className="flex w-full items-center gap-2.5 py-2.5 text-left">
@@ -233,14 +229,14 @@ export function BuildsWidget({
 
   if (verifiable.length === 0) {
     return (
-      <p className="border-t border-border py-3 text-xs text-muted-foreground">
+      <p className="pt-1 pb-2 text-xs text-muted-foreground">
         No CI or command verifiers configured.
       </p>
     );
   }
 
   return (
-    <ul className="divide-y divide-border border-t border-border">
+    <ul className="divide-y divide-border">
       {verifiable.map((check) => {
         const goal = state.goals.get(check.goalId);
         const lastRun = check.lastCommandResult;

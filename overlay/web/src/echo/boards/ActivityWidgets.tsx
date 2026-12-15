@@ -40,15 +40,11 @@ export function InProgressWidget({
   const liveThreads = scoped.filter(isThreadLiveInProgress).slice(0, 7);
 
   if (liveThreads.length === 0) {
-    return (
-      <p className="border-t border-border py-3 text-xs text-muted-foreground">
-        Nothing is running right now.
-      </p>
-    );
+    return <p className="pt-1 pb-2 text-xs text-muted-foreground">Nothing is running right now.</p>;
   }
 
   return (
-    <ul className="divide-y divide-border border-t border-border">
+    <ul className="divide-y divide-border">
       {liveThreads.map((t) => {
         const running = isThreadRunning(t);
         const waiting = isThreadWaiting(t);
@@ -134,15 +130,11 @@ export function LandedWidget({
   const mergedEffects = selectScopedMergedEffects(state, spaceId).slice(0, 6);
 
   if (mergedEffects.length === 0) {
-    return (
-      <p className="border-t border-border py-3 text-xs text-muted-foreground">
-        Nothing landed yet.
-      </p>
-    );
+    return <p className="pt-1 pb-2 text-xs text-muted-foreground">Nothing landed yet.</p>;
   }
 
   return (
-    <ul className="divide-y divide-border border-t border-border">
+    <ul className="divide-y divide-border">
       {mergedEffects.map((eff) => {
         const prNum = eff.payload.kind === "merge_pr" ? eff.payload.pullRequestNumber : null;
         const targetBranch = eff.payload.kind === "merge_pr" ? eff.payload.targetBranch : null;
@@ -264,7 +256,7 @@ export function HandledForYouWidget({
 
   if (allPast.length === 0) {
     return (
-      <div className="flex items-center justify-between gap-2 border-t border-border py-3 text-xs text-muted-foreground">
+      <div className="flex items-center justify-between gap-2 pt-1 pb-2 text-xs text-muted-foreground">
         <span>No recent decisions yet.</span>
         <button
           type="button"
@@ -287,8 +279,8 @@ export function HandledForYouWidget({
     tab === "user" ? "by_you" : tab === "echo" ? "by_echo" : "all";
 
   return (
-    <div className="border-t border-border">
-      <div className="flex items-center justify-between gap-2 py-2">
+    <div>
+      <div className="flex items-center justify-between gap-2 pt-1 pb-2">
         <div className="flex items-center gap-1">
           {tabs.map((item) => (
             <button

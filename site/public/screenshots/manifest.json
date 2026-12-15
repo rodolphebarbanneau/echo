@@ -16,7 +16,7 @@
     "effort": 6
   },
   "versions": {
-    "echo": "0.1.0-alpha.9",
+    "echo": "0.1.0-alpha.11",
     "node": "26.14.0",
     "browser": "156.0.8078.4"
   },
@@ -34,8 +34,8 @@
       "route": "/echo/orbit",
       "alt": "Loftline in focus in Orbit, with three pending decisions beside it and five other Spaces in view.",
       "caption": "Focus a Space to read its pending decisions while keeping the rest of the workspace in sight.",
-      "bytes": 99162,
-      "sha256": "f5fb57fa73efda384a05f6b2b69bbec007075144c07636e358a9dc4f6de7a216"
+      "bytes": 100606,
+      "sha256": "4f392fe99c1c2e56b69ce212e13f724911eefc782b1da6452e8e892e75726215"
     },
     {
       "name": "space",
@@ -50,8 +50,8 @@
       "route": "/echo/orbit/spaces/:space",
       "alt": "The Loftline Space in Orbit, with its two Goals, their checks and the three decisions that wait on the person.",
       "caption": "Open a Space to see its Goals, the checks behind them and what is blocking each one.",
-      "bytes": 106824,
-      "sha256": "5ee226c183580252005c31ac1ee19cc8e637a610475a2b1d223dbfe688489cc2"
+      "bytes": 108342,
+      "sha256": "e52663f170ae683ff2174bd7d1ddbd08e47bb0aaddd77ab82625fe5ab3169873"
     },
     {
       "name": "board",
@@ -66,8 +66,8 @@
       "route": "/echo",
       "alt": "The Root Board, a grid of widgets that summarises pending Actions, Goals and recent activity across all Spaces.",
       "caption": "The Root Board gathers every Space into one page of widgets.",
-      "bytes": 194240,
-      "sha256": "573cae949e7f6c35dec5713b470d22842fe972be3e18fd249e52bd105ef914bc"
+      "bytes": 197756,
+      "sha256": "01f9973455f833fc95eb71013ec9a80f24f5c2197971b958dd8effbd51a25345"
     },
     {
       "name": "space-board",
@@ -82,8 +82,8 @@
       "route": "/echo/spaces/:space",
       "alt": "The Loftline Space Board with the Space's pending Actions, Goals and workers.",
       "caption": "Each Space has its own Board, scoped to that Space's work.",
-      "bytes": 154296,
-      "sha256": "debcedcc2a0961f425ca779ea3a432028f84385b1c0feee08b12d003821a4ca1"
+      "bytes": 161456,
+      "sha256": "58d6a31f9c69044f6f6611f8c97c17247afa88c5a5ce1eb3a147b701c58f72b9"
     },
     {
       "name": "goal",
@@ -98,8 +98,8 @@
       "route": "/echo/spaces/:space/goals/:goal",
       "alt": "The Goal “Ship Loftline 2.4 with the new renderer” with four checks. Two are met with their proof, one waits on an approval and one is open.",
       "caption": "A Goal is done when its checks are met, and every check shows its proof.",
-      "bytes": 169918,
-      "sha256": "01f83e4ae71f8b3c1c40020f13e63194dab3ceef6f5bdb897284373e60f72132"
+      "bytes": 174446,
+      "sha256": "38274601464f1ec60dc8ff1b9f07b9b1c1f060dcc7ad22678520acd279f87370"
     },
     {
       "name": "approval",
@@ -114,8 +114,8 @@
       "route": "/echo/actions/:act",
       "alt": "An approval Action asking whether to start the staged rollout of Loftline 2.4, with a benchmark table comparing versions 2.3 and 2.4 as evidence.",
       "caption": "An approval arrives with the evidence behind it and a recommended answer.",
-      "bytes": 166908,
-      "sha256": "882f4d85654443ffe08fba15dc115ba8097bc01e74b624f83d68c6881dabae78"
+      "bytes": 171168,
+      "sha256": "d42fe8ab3327d1a3c73cbb0dd3c62ae1978549a0a92016846a6b9b1442b607c6"
     },
     {
       "name": "questions",
@@ -130,8 +130,8 @@
       "route": "/echo/actions/:act",
       "alt": "A multi-step Action for the Kestrel Space. The first of three questions asks what share of production traffic Loftline 2.4 should take first.",
       "caption": "When a decision has several parts, Echo asks them one step at a time.",
-      "bytes": 130388,
-      "sha256": "03d8a542f2a8514fda92299089692cfd2917162e8b136aa4e4b871beb34dc87b"
+      "bytes": 134504,
+      "sha256": "bcc225212bfb79fe96b3bb27d0663a73cc0e4bd7558365038c0266d2ae77bb42"
     },
     {
       "name": "ask-first",
@@ -146,8 +146,8 @@
       "route": "/echo/actions/:act",
       "alt": "The rollout approval with an Ask first exchange. The person asked what happens to people who are editing during a rollback, and Echo answered before any decision was made.",
       "caption": "Ask first lets you question an Action without answering it.",
-      "bytes": 187206,
-      "sha256": "86b782058b4a6cf09528e0240e7e97b691eef0e0e70cbd854e02bf5e5cd1d837"
+      "bytes": 191498,
+      "sha256": "925b2131bb314f59ecec2b667772862802b71558ed2059e9a5dc5257c0007e89"
     },
     {
       "name": "orchestrator",
@@ -162,8 +162,8 @@
       "route": "/echo/spaces/:space/orchestrator",
       "alt": "A conversation with the Loftline Orchestrator about the riskiest part of shipping 2.4, beside a panel listing the Space's workers, Actions and Goals.",
       "caption": "Every Space has an Orchestrator you can talk to. It knows the Space's Goals, workers and open decisions.",
-      "bytes": 181908,
-      "sha256": "76408421e1942e88799d7a03777d4260689014e203243cc64b1a971143d214a0"
+      "bytes": 185438,
+      "sha256": "fba2f5b49a363288d2f7e520955cf9d4b33bd3cbc1041b0f7391a099d04e3de3"
     },
     {
       "name": "activity",
@@ -178,8 +178,8 @@
       "route": "/echo/spaces/:space/orchestrator",
       "alt": "The activity panel of the Loftline Orchestrator, listing what workers and the Orchestrator did, newest first.",
       "caption": "Activity records what Echo and its workers did while you were away.",
-      "bytes": 234592,
-      "sha256": "511f7307dca04dbbf5bb88ff556a9f80087f8b94eebbec6992b4c86960d80610"
+      "bytes": 238214,
+      "sha256": "d3e3cdab3984bcb42028849b50798e7a459a0c5cd3c5e4120a8537be99eb5dcf"
     },
     {
       "name": "worker",
@@ -194,8 +194,8 @@
       "route": "/echo/spaces/:space/orchestrator",
       "alt": "The thread of a worker that benchmarked the 2.4 renderer, ending in a table of frame times for versions 2.3 and 2.4.",
       "caption": "Workers are ordinary threads. Open one to read exactly what it did.",
-      "bytes": 230570,
-      "sha256": "8ffaf5749c0ba15bb030c1a28a176ebdc5383118ec5e5adc6edeaf3e8eee0d0b"
+      "bytes": 249436,
+      "sha256": "a3afa2b04171151f484763edd30fe90ebed62dbbfe2714fb92c29d1532765e3b"
     },
     {
       "name": "edit-board",
@@ -210,8 +210,8 @@
       "route": "/echo",
       "alt": "The Root Board in edit mode. Each widget shows handles to move, resize or remove it.",
       "caption": "Boards are yours to arrange. Move, resize and add widgets in edit mode.",
-      "bytes": 187530,
-      "sha256": "46a19cc06d61e2d5b83adca5c28590a62d930555c5005af162f0a3d98b092939"
+      "bytes": 187134,
+      "sha256": "cc5804e569a7111ff9f2a8541288f6cc7cb2f5fd4c0dfe4ab93f0db71a94a39d"
     },
     {
       "name": "widget-studio",
@@ -226,8 +226,8 @@
       "route": "/settings/widgets/release-readiness",
       "alt": "Widget Studio showing the custom “Release readiness” widget. Its preview counts the checks met and draws one progress bar for each Goal that gates the release.",
       "caption": "Widget Studio is where a custom widget is described, built and previewed.",
-      "bytes": 142206,
-      "sha256": "8e7eddd8e68bdde2daafaa209643315d70177a923deb32036c435108b97bdf89"
+      "bytes": 142574,
+      "sha256": "eb9dd50ce20b7c499ecd99355c8f9b375b91385c09901585e3a2178ac73aa3a1"
     },
     {
       "name": "environments",
@@ -242,8 +242,8 @@
       "route": "/settings/connections",
       "alt": "The Environments settings page showing the machine this workspace runs on.",
       "caption": "Environments lists the machines Echo can run work on.",
-      "bytes": 73134,
-      "sha256": "c6cccb8dfa33a7ab51b774b833bd02dce3c96b31a348c838b2afcab7dde8970a"
+      "bytes": 73318,
+      "sha256": "ab04d6cbe91c3d0a2c444fcf16a2c8e15b2362c56e55dbb7a131f7b65ab7e4a3"
     },
     {
       "name": "settings",
@@ -258,8 +258,8 @@
       "route": "/settings/spaces?spaceId=:space",
       "alt": "Automation, approval and review controls in the Loftline Space settings.",
       "caption": "Each Space carries its own automation policy and learned preferences.",
-      "bytes": 166526,
-      "sha256": "b237e8b73810879905b600ba4fa2142f8cf974a6918cc332511a73d638c6aa5b"
+      "bytes": 166792,
+      "sha256": "dec7f0d49070008e846f64d7285cf5fd498c56a524073f8d0698a9b31a28f714"
     },
     {
       "name": "workspace",
@@ -274,8 +274,8 @@
       "route": "/settings/workspaces?workspaceId=:workspace",
       "alt": "The settings of the Northlight workspace, with its name, the machine that hosts it and the devices that may reach it.",
       "caption": "A workspace holds a studio's Spaces, Boards and devices.",
-      "bytes": 95394,
-      "sha256": "b3c8489bada88fe0660f8ac196f68115d44c1458c79ca3a4b8e0a28aad12df45"
+      "bytes": 96012,
+      "sha256": "aa6486c1daffda4807173b08e238afe34e704cf1fae153f542c4598e3f722819"
     },
     {
       "name": "sharing",
@@ -290,8 +290,8 @@
       "route": "/settings/access",
       "alt": "Sharing and access for the Studio workstation. Network access is off, and one invited device, the Studio tablet, can reach the Northlight workspace.",
       "caption": "Sharing & access shows which devices can reach a workspace and lets you revoke any of them.",
-      "bytes": 113624,
-      "sha256": "4d0d5aa040b4f36e16d1c8782b579e936b7afc871afc0715d746fe42d9102a0e"
+      "bytes": 113690,
+      "sha256": "1ee1efdab2913ea9bc31bf02f1fcb6de4c03667c323714c7c6b1dfac1b1a4b60"
     },
     {
       "name": "sidebar",
@@ -305,10 +305,10 @@
       },
       "region": "[data-app-sidebar]",
       "route": "/echo/spaces/:space",
-      "alt": "Echo's sidebar scoped to the Loftline Space, listing its pending Actions and its Goals with their progress.",
-      "caption": "The sidebar keeps a Space's pending Actions and Goals one click away.",
-      "bytes": 55752,
-      "sha256": "1045f72f2f817644fec3d92eb43048036086c42e2e65670f45d7086387a62033"
+      "alt": "The Loftline sidebar with its Orchestrator card above Actions and Goals.",
+      "caption": "Open the Space's Orchestrator, answer an Action or check a Goal from the sidebar.",
+      "bytes": 59134,
+      "sha256": "3b435d4bb6c5cde07adcb2af23464bb7fee9085b49af80e3ce4f6678836bd9fd"
     },
     {
       "name": "mobile",
@@ -323,8 +323,8 @@
       "route": "/echo/actions/:act",
       "alt": "The rollout approval on a phone, with the question, Echo's recommendation and the answers within reach of a thumb.",
       "caption": "Decisions fit on a phone, so an approval does not have to wait for a desk.",
-      "bytes": 121096,
-      "sha256": "c48f063620579ccda762da31e606abe43032f164bd25214528dcd0278f567783"
+      "bytes": 120686,
+      "sha256": "8eb980fbdcaaa3c86d0ce97e325fbe149d490b970c2e13829d2f6719120cb8e2"
     }
   ]
 }

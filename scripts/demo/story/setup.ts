@@ -29,17 +29,10 @@ export async function prepareStory(
 
   const storySpace = async (
     key: DemoSpace,
-    icon: { readonly name: string; readonly color: string },
     description: string,
     members: ReadonlyArray<keyof typeof projects>,
   ) => {
-    const spaceId = await space(key);
-    await rpc("echo.spaces.update", {
-      ...mut("space_identity"),
-      spaceId,
-      description,
-      icon: { kind: "lucide", ...icon },
-    });
+    const spaceId = await space(key, description);
     for (const member of members) {
       await rpc("echo.spaces.addMember", {
         ...mut("member"),
@@ -53,40 +46,23 @@ export async function prepareStory(
   const spaces = {
     loftline: await storySpace(
       "loftline",
-      { name: "box", color: "teal" },
       "The 3D scene editor. Release 2.4 ships the rebuilt renderer.",
       ["loftline-viewport", "loftline-app"],
     ),
     kestrel: await storySpace(
       "kestrel",
-      { name: "rocket", color: "blue" },
       "Deploys and staged rollouts for every Northlight product.",
       ["kestrel-deploy", "studio-infra"],
     ),
-    atlas: await storySpace(
-      "atlas",
-      { name: "server", color: "purple" },
-      "The public API and its rate limiter.",
-      ["atlas-api", "studio-infra"],
-    ),
-    northstar: await storySpace(
-      "northstar",
-      { name: "receipt", color: "orange" },
-      "Billing, invoices and payment webhooks.",
-      ["northstar-billing"],
-    ),
-    vesper: await storySpace(
-      "vesper",
-      { name: "moon", color: "amber" },
-      "Offline sync research. Paused until 2.4 is out.",
-      [],
-    ),
-    harbor: await storySpace(
-      "harbor",
-      { name: "book-open", color: "emerald" },
-      "Guides, tutorials and release notes.",
-      ["harbor-docs"],
-    ),
+    atlas: await storySpace("atlas", "The public API and its rate limiter.", [
+      "atlas-api",
+      "studio-infra",
+    ]),
+    northstar: await storySpace("northstar", "Billing, invoices and payment webhooks.", [
+      "northstar-billing",
+    ]),
+    vesper: await storySpace("vesper", "Offline sync research. Paused until 2.4 is out.", []),
+    harbor: await storySpace("harbor", "Guides, tutorials and release notes.", ["harbor-docs"]),
   };
 
   log("policies and preferences");

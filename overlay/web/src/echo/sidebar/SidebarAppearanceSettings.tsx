@@ -196,6 +196,7 @@ function SectionsSetting({ stored }: { readonly stored: SidebarPreferences }) {
 }
 
 const previews = {
+  orchestratorRow: (props: PreviewProps) => <SidebarRowPreview {...props} kind="orchestratorRow" />,
   spaceRow: (props: PreviewProps) => <SidebarRowPreview {...props} kind="spaceRow" />,
   actionRow: (props: PreviewProps) => <SidebarRowPreview {...props} kind="actionRow" />,
   goalRow: (props: PreviewProps) => <SidebarRowPreview {...props} kind="goalRow" />,
@@ -205,6 +206,11 @@ export function SidebarAppearanceSettings({ children }: { readonly children: Rea
   const gt = useGT();
   const stored = useSidebarPreferences();
   const rows = [
+    {
+      id: "orchestrator-rows",
+      kind: "orchestratorRow",
+      description: gt`Choose what the Orchestrator row shows at Root and inside Spaces.`,
+    },
     {
       id: "space-rows",
       kind: "spaceRow",
@@ -234,7 +240,7 @@ export function SidebarAppearanceSettings({ children }: { readonly children: Rea
             defaults: ROW_DEFAULTS[kind],
             labels: {
               title: kind === "actionRow" ? gt`Title` : gt`Name`,
-              icon: gt`Icon or image`,
+              icon: kind === "orchestratorRow" ? gt`Icon` : gt`Icon or image`,
               goals: gt`Active goals`,
               progress: gt`Progress`,
               pending: gt`Pending actions`,
@@ -245,7 +251,7 @@ export function SidebarAppearanceSettings({ children }: { readonly children: Rea
               checks: gt`Check count`,
               type: gt`Type`,
               status: kind === "spaceRow" ? gt`Orchestrator status` : gt`Status`,
-              space: gt`Space or goal`,
+              space: kind === "orchestratorRow" ? gt`Root or Space` : gt`Space or goal`,
               thread: gt`Source thread or goal`,
               due: gt`Due date`,
               urgency: gt`Urgency`,

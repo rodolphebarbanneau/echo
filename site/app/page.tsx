@@ -111,15 +111,15 @@ function Actions() {
               Actions
             </span>
             <h2>
-              Ready to roll out
+              One inbox for
               <br />
-              Loftline 2.4?
+              decisions.
             </h2>
           </div>
           <div>
             <p>
-              Approvals, questions, reviews and failed runs share one inbox. The renderer passed its
-              benchmark, but the rate limiter failed under load. How much traffic would you send?
+              When an agent needs your input, Echo shows you the question and the evidence together.
+              Here, an agent is asking whether to release a faster version of Loftline, a 3D editor.
             </p>
             <a className="text-link" href="/docs/actions/">
               How Actions work <ArrowRight aria-hidden />
@@ -135,21 +135,21 @@ function Actions() {
               "Review",
               ShieldCheck,
               "Loftline release decision with frame times and rollout options",
-              "Inspect the results from 500 frames. The mean is below the 12 ms target, but the slowest frames still need a closer look.",
+              "The update draws each frame faster on average. A separate test failed under heavy use, so releasing it to everyone would be premature.",
             ],
             [
               "ask-first",
               "Ask first",
               CircleHelp,
               "Question and reply about unsaved edits during rollback",
-              "What happens to unsaved work? The staging rollback preserved edits across 200 sessions. The decision stays open while you ask.",
+              "Would people lose unsaved work if the team switched back? Ask your agent before deciding. In 200 test sessions, every edit survived.",
             ],
             [
               "questions",
               "Answer",
               SlidersHorizontal,
               "Kestrel rollout questions about traffic and the observation window",
-              "Choose a 10% rollout in Kestrel. Set a 30-minute observation window and require another review before sending more traffic.",
+              "If you approve a small trial, you can choose how many visits use the update, how long to watch for problems and when to ask you again.",
             ],
             [
               "activity",

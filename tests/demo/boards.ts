@@ -7,6 +7,32 @@ import { shot, type DemoSession, type Page } from "./support.ts";
 export async function verifySeededRootBoard({ page }: DemoSession): Promise<void> {
   await page.getByText("Kestrel", { exact: true }).first().waitFor();
   await page.evaluate(() => document.fonts.ready);
+  const spaces = page.locator("[data-app-sidebar] button[data-space-id]");
+  for (const name of ["Loftline", "Northstar"]) {
+    const avatar = spaces
+      .and(page.getByTitle(name, { exact: true }))
+      .locator('[data-space-icon="image"] img');
+    await avatar.waitFor();
+    await avatar.evaluate((image: HTMLImageElement) => image.decode());
+  }
+  assert.equal(await spaces.locator('[data-space-icon="monogram"]').count(), 2);
+  const glyphs = spaces.locator('[data-space-icon="lucide"] svg');
+  await glyphs.nth(1).waitFor();
+  assert.equal(await glyphs.count(), 2);
+  for (const name of ["In progress", "Landed", "Recent decisions", "Pull requests"]) {
+    const tile = page.getByRole("article", { name, exact: true });
+    const borders = await tile.evaluate((element) => {
+      const header = element.querySelector(":scope > header")!;
+      const content = header.nextElementSibling!;
+      const body = Array.from(content.children).find((child) => child.getClientRects().length)!;
+      return [
+        getComputedStyle(header).borderBottomWidth,
+        getComputedStyle(content).borderTopWidth,
+        getComputedStyle(body).borderTopWidth,
+      ];
+    });
+    assert.deepEqual(borders, ["0px", "0px", "0px"], name + " has a rule below its title");
+  }
   await shot(page, "01-root");
 }
 
@@ -254,6 +280,19 @@ export async function verifyBoardHeader(page: Page, name: string, spaceId: strin
   await workspace.click();
   await page.waitForURL((url) => url.pathname === boardPath);
   await scope.waitFor();
+  const card = sidebar.locator('button[data-sidebar-row="orchestrator"]');
+  const selected = card.and(page.locator('[aria-current="page"]'));
+  const activity = card.locator('[data-echo-card-line="middle"]');
+  await activity.filter({ hasText: /active goals?/ }).waitFor();
+  assert(!(await activity.innerText()).includes(name), "The card duplicated the current scope");
+  assert.equal(await selected.count(), 0, "Board selected the Orchestrator card");
+  await card.click();
+  await page.waitForURL((url) => url.pathname === boardPath + "/orchestrator");
+  await orchestrator.locator("[data-echo-orchestrator-chat]").waitFor();
+  await selected.waitFor();
+  await back.click();
+  await scope.waitFor();
+  await selected.waitFor({ state: "detached" });
   if (!spaceId) {
     await page.setViewportSize({ width: 1440, height: 900 });
     return;

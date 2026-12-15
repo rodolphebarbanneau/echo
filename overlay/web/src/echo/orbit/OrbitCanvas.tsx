@@ -5,11 +5,12 @@ import { cn } from "../t3";
 import { OrbitClusterPicker } from "./OrbitClusterPicker";
 import { CLUSTER_LABEL_WIDTH, CLUSTER_PAGE_SIZE } from "./orbitEngine";
 import { buildClusterHeadline } from "./orbitSelectors";
-import type {
-  OrbitActionModel,
-  OrbitCluster,
-  OrbitHeadlineLink,
-  OrbitSpaceModel,
+import {
+  ORBIT_ROOT_NAME,
+  type OrbitActionModel,
+  type OrbitCluster,
+  type OrbitHeadlineLink,
+  type OrbitSpaceModel,
 } from "./orbitTypes";
 import { type OrbitCanvasProps, useCanvasLayout } from "./useCanvasLayout";
 import { useCanvasInteraction } from "./useCanvasInteraction";
@@ -175,7 +176,7 @@ export function OrbitCanvas(view: OrbitCanvasProps) {
           id: `hl:${a.id}`,
           actionId: a.id,
           spaceNodeId: a.spaceNodeId,
-          spaceName: world.spacesById.get(a.spaceNodeId)?.name ?? "No space",
+          spaceName: world.spacesById.get(a.spaceNodeId)?.name ?? ORBIT_ROOT_NAME,
           label: shortActionLabel(a.ask, 28),
           tone: a.tone,
         }))
@@ -236,7 +237,8 @@ export function OrbitCanvas(view: OrbitCanvasProps) {
                         id: `hl:${nextAction.id}`,
                         actionId: nextAction.id,
                         spaceNodeId: nextAction.spaceNodeId,
-                        spaceName: world.spacesById.get(nextAction.spaceNodeId)?.name ?? "No space",
+                        spaceName:
+                          world.spacesById.get(nextAction.spaceNodeId)?.name ?? ORBIT_ROOT_NAME,
                         label: shortActionLabel(nextAction.ask, 28),
                         tone: nextAction.tone,
                       });

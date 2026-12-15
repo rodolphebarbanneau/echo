@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+  <title>Loftline</title>
+  <defs>
+    <linearGradient id="sky" x2="0" y2="1">
+      <stop stop-color="#037994"/>
+      <stop offset=".34" stop-color="#19c9ce"/>
+      <stop offset=".61" stop-color="#bfffdc"/>
+    </linearGradient>
+    <radialGradient id="light" cx=".66" cy=".41" r=".55">
+      <stop stop-color="#fff5a2" stop-opacity=".85"/>
+      <stop offset="1" stop-color="#9dffe2" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="ridge" x1="0" y1="0" x2=".45" y2="1">
+      <stop stop-color="#26d2bc"/>
+      <stop offset="1" stop-color="#007885"/>
+    </linearGradient>
+    <linearGradient id="shade" x2="0" y2="1">
+      <stop stop-color="#105773"/>
+      <stop offset="1" stop-color="#071832"/>
+    </linearGradient>
+  </defs>
+  <path fill="url(#sky)" d="M0 0h256v256H0z"/>
+  <path fill="url(#light)" d="M0 0h256v256H0z"/>
+  <circle cx="169" cy="96" r="52" fill="#ffffcd"/>
+  <path fill="#f3ffdc" opacity=".7" d="M0 77l53-12 44 5L0 83zm190 10 66-15v10z"/>
+  <path fill="#42c1b6" d="m0 89 60 49 73 18 105-62 18 12v150H0z"/>
+  <path fill="#008e9b" d="m128 170 87-48 12 3 29-20v151H128z"/>
+  <path fill="url(#ridge)" d="M0 167 104 56l122 145 30 55H0z"/>
+  <path fill="url(#shade)" d="m104 56 65 76 25 12 62 62v50H53l76-101-20-26 8-11z"/>
+  <path fill="#edfff8" d="m44 120 60-64 44 52-34-19-9 13-7-13-24 23 5-13z"/>
+  <path fill="#83e9e9" d="m104 56 44 52-34-19-9 13 5-20z"/>
+  <path fill="#5cf1c9" d="M0 167 79 99 0 203zm42 28 56-106 7 13z"/>
+  <path fill="#1894a0" d="m104 56 13 62-8 11 20 26-12 15 1-13-20-20 7-35 5-20z"/>
+  <path fill="#063954" d="m0 146 55 42 39 15 84 53H0z"/>
+  <path fill="#081e3a" d="m0 177 84 34 71 45H0z"/>
+  <path fill="#029794" d="m256 145-47 32-35 8-82 71h164z"/>
+  <path fill="#004962" d="m256 166-82 19-82 71h164z"/>
+  <path fill="#031e35" d="m256 181-34 25-32 5-63 45h129z"/>
+</svg>

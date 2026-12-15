@@ -79,8 +79,9 @@ export function SectionOrderEditor({
 }) {
   const gt = useGT();
   const labels: Record<Field, string> = {
+    orchestrator: gt`Orchestrator`,
     spaces: gt`Spaces`,
-    actions: gt`Pending actions`,
+    actions: gt`Actions`,
     goals: gt`Goals`,
     pinned: gt`Pinned`,
     active: gt`Active`,

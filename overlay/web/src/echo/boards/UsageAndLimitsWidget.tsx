@@ -238,7 +238,7 @@ export function UsageAndLimitsWidget() {
   const days = preferences.windowDays;
   const periodKey = days === 1 ? Math.floor(now / 3_600_000) : new Date(now).toDateString();
   return (
-    <div className="border-t border-border">
+    <div>
       {groups.length > 0 && (
         <div className="grid grid-cols-[repeat(auto-fit,minmax(min(100%,15rem),1fr))] gap-x-6 gap-y-5 py-3">
           {groups.map((group) => (

@@ -10,6 +10,7 @@ export const demoAreas: VisualArea[] = [
       [0, 0, 256, 96],
       "the Echo home, Back and Forward, and the Search row of the sidebar",
     ],
+    "sidebar-orchestrator": [[0, 96, 256, 96], "the Orchestrator card and Actions heading"],
     tabs: [[256, 0, 1130, 52], "the Board tabs and the edit and Orbit buttons"],
     brief: [
       [280, 125, 1140, 135],

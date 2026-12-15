@@ -9,11 +9,17 @@ import {
 import type { SidebarListItem, SidebarSection } from "../t3";
 
 export type SidebarPreferences = Readonly<Record<string, readonly string[]>>;
-export type RowKind = "spaceRow" | "goalRow" | "actionRow";
+export type RowKind = "orchestratorRow" | "spaceRow" | "goalRow" | "actionRow";
 export type SectionKind = "root" | "space";
 type CardItem = SidebarCardField | "title" | "spacer";
 type CardDefaults = Readonly<Record<SidebarRowLine, readonly CardItem[]>>;
 export const ROW_DEFAULTS: Readonly<Record<RowKind, CardDefaults>> = {
+  orchestratorRow: {
+    top: ["icon", "title", "spacer", "status", "pending"],
+    middle: ["goals", "spacer", "working"],
+    bottom: [],
+    hidden: ["space", "age"],
+  },
   spaceRow: {
     top: ["icon", "title", "spacer", "status", "pending"],
     middle: ["goals", "working", "progress"],
@@ -33,7 +39,7 @@ export const ROW_DEFAULTS: Readonly<Record<RowKind, CardDefaults>> = {
     hidden: ["checks", "status"],
   },
 };
-const ROW_KINDS = ["spaceRow", "actionRow", "goalRow"] as const;
+const LEGACY_ROWS = ["spaceRow", "actionRow", "goalRow"] as const;
 export const LINES = [
   "top",
   "middle",
@@ -42,8 +48,8 @@ export const LINES = [
 const ROW_KEYS = [...LINES, "hidden", "keep"] as const;
 const THREAD_SECTIONS = ["pinned", "active", "working", "snoozed", "settled"] as const;
 export const SECTIONS = {
-  root: ["actions", "spaces", ...THREAD_SECTIONS],
-  space: ["actions", "goals", ...THREAD_SECTIONS],
+  root: ["orchestrator", "actions", "spaces", ...THREAD_SECTIONS],
+  space: ["orchestrator", "actions", "goals", ...THREAD_SECTIONS],
 } as const;
 export type Field = (typeof SECTIONS)[SectionKind][number];
 
@@ -51,6 +57,7 @@ export type Field = (typeof SECTIONS)[SectionKind][number];
  * The Working and Snoozed shelves can exchange positions without changing drop semantics. */
 function groupIndex(field: Field) {
   switch (field) {
+    case "orchestrator":
     case "actions":
     case "spaces":
     case "goals":
@@ -64,8 +71,6 @@ function groupIndex(field: Field) {
       return 3;
     case "settled":
       return 4;
-    default:
-      return 0;
   }
 }
 
@@ -104,7 +109,7 @@ export function resetSections(stored: SidebarPreferences): SidebarPreferences {
 }
 
 // The device setting remains a flat record of string arrays, like the native thread
-// setting. Namespacing the lines leaves the four editors independently resettable.
+// setting. Namespacing the lines keeps each editor independently resettable.
 export function rowLayout(stored: SidebarPreferences, kind: RowKind) {
   const lines = Object.fromEntries(ROW_KEYS.map((key) => [key, stored[kind + "." + key] ?? []]));
   return resolveSidebarRowLayout(lines, ROW_DEFAULTS[kind]);
@@ -163,14 +168,14 @@ export function migrateSidebarPreferences(stored: SidebarPreferences): SidebarPr
     !stored.home &&
     !stored.homeThreads &&
     !stored.preset &&
-    !ROW_KINDS.some((key) => stored[key])
+    !LEGACY_ROWS.some((key) => stored[key])
   ) {
     return stored;
   }
   // Old presets masked saved fields. Migrate what the user actually saw.
   const preset = stored.preset?.[0];
   const next = { ...stored };
-  for (const key of ["preset", "home", "homeThreads", ...ROW_KINDS]) delete next[key];
+  for (const key of ["preset", "home", "homeThreads", ...LEGACY_ROWS]) delete next[key];
   if (preset === "classic") {
     return {
       ...resetSections(next),
@@ -186,7 +191,7 @@ export function migrateSidebarPreferences(stored: SidebarPreferences): SidebarPr
     next.rootThreads = ["unassigned"];
   else delete next.rootThreads;
   let result: SidebarPreferences = next;
-  for (const key of ROW_KINDS) {
+  for (const key of LEGACY_ROWS) {
     const fields = stored[key];
     if (fields) result = saveRow(result, key, migrateRow(key, fields));
   }
@@ -198,6 +203,7 @@ export function sidebarLayout(stored: SidebarPreferences, scope: SectionKind) {
   return {
     activeDisclosure: prefs.activeHeader?.[0] !== "hidden",
     sections: orderedSections(scope, prefs[scope] ?? SECTIONS[scope]),
+    orchestratorRow: rowLayout(prefs, "orchestratorRow"),
     spaceRow: rowLayout(prefs, "spaceRow"),
     goalRow: rowLayout(prefs, "goalRow"),
     actionRow: rowLayout(prefs, "actionRow"),

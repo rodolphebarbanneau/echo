@@ -80,7 +80,17 @@ export const orchestrationSettings = [
     to: "/settings/appearance",
     title: msg("Sections"),
     searchTerms: [
-      msg("sidebar layout Root Echo Spaces ordering visibility active working unassigned threads"),
+      msg(
+        "sidebar layout Root Echo Orchestrator actions Spaces ordering visibility active working unassigned threads",
+      ),
+    ],
+  },
+  {
+    id: "orchestrator-rows",
+    to: "/settings/appearance",
+    title: msg("Orchestrator rows"),
+    searchTerms: [
+      msg("sidebar card customize layout Root Space status goals actions working spacer"),
     ],
   },
   {

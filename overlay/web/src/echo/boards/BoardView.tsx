@@ -104,7 +104,7 @@ import {
   selectOnboardingPlacements,
 } from "./BoardView.logic";
 import { BoardEditTools, useBoardEditing } from "./BoardEditTools";
-import { BoardGrid } from "./BoardGrid";
+import { BoardGrid, WidgetHeader } from "./BoardGrid";
 import { SpaceBoardSetup } from "./SpaceBoardSetup";
 import { BUILTIN_WIDGET_META, getWidgetTitle, supportsWidgetScope } from "./widgetCatalog";
 import { BuiltinWidgetContent } from "./BuiltinWidgetContent";
@@ -543,7 +543,7 @@ function BoardViewInner({
     }
 
     return (
-      <div className="flex items-center justify-between gap-2 border-t border-border py-3 text-xs text-muted-foreground">
+      <div className="flex items-center justify-between gap-2 pt-1 pb-2 text-xs text-muted-foreground">
         <span>No snapshot yet.</span>
         {refreshCustom ? (
           <Button size="xs" variant="outline" onClick={refreshCustom}>
@@ -835,13 +835,15 @@ function BoardViewInner({
                   </div>
                   {onboarding.usage && (
                     <article className="group/widget @container/tile col-span-12 flex min-w-0 flex-col @min-[800px]/board:col-span-4">
-                      <header className="mb-2.5 flex h-7 items-center gap-2">
-                        <BuiltinWidgetIcon slug="usage_and_limits" />
-                        <h2 className="flex-1 truncate text-sm font-medium text-foreground">
-                          {BUILTIN_WIDGET_META.usage_and_limits.title}
-                        </h2>
-                        {renderOptionsMenu(onboarding.usage.placement, onboarding.usage.widget)}
-                      </header>
+                      <WidgetHeader
+                        icon={<BuiltinWidgetIcon slug="usage_and_limits" />}
+                        title={BUILTIN_WIDGET_META.usage_and_limits.title}
+                        count={null}
+                        menu={renderOptionsMenu(
+                          onboarding.usage.placement,
+                          onboarding.usage.widget,
+                        )}
+                      />
                       <BuiltinWidgetContent slug="usage_and_limits" state={state} spaceId={null} />
                     </article>
                   )}

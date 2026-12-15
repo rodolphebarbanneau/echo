@@ -347,8 +347,21 @@ button.btn {
   margin-top: 40px;
   padding: 48px 0 0;
 }
-.rollout .kicker {
-  margin: 0 0 10px 12px;
+.rollout-prompt {
+  grid-column: 1 / -1;
+  margin-bottom: 24px;
+}
+.rollout-prompt .kicker {
+  margin-bottom: 10px;
+}
+.rollout-prompt h3 {
+  font-size: clamp(22px, 2vw, 28px);
+  text-wrap: balance;
+}
+.rollout-prompt p {
+  margin-top: 8px;
+  max-width: 72ch;
+  font-size: 16px;
 }
 .rollout-choice {
   display: contents;
@@ -390,8 +403,14 @@ button.btn {
 }
 .outcome {
   display: none;
-  grid-area: 1 / 2 / span 4;
+  grid-area: 2 / 2 / span 3;
   align-self: center;
+}
+.outcome h4 {
+  margin: 0;
+  font-size: 18px;
+  font-weight: 550;
+  letter-spacing: -0.02em;
 }
 .outcome p {
   margin-top: 10px;
@@ -467,7 +486,8 @@ button.btn {
   right: 0;
 }
 .devices a + a img {
-  border-radius: 12% / 5.5%;
+  /* Match the two radii on the 390 × 844 phone capture. */
+  border-radius: 4% / 1.85%;
 }
 .ownership {
   margin-top: 88px;

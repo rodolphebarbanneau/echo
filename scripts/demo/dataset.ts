@@ -1,15 +1,40 @@
+import { readFile } from "node:fs/promises";
 import { join } from "node:path";
+import type { ProjectIconOverride } from "@t3tools/contracts";
 import { fixtureBearer, type launchFixture } from "../offline/provider.ts";
 import type { DemoClient } from "../offline/client.ts";
+import { REPO_ROOT } from "../shared/paths.ts";
+
+interface SpaceDefaults {
+  readonly name: string;
+  readonly color: string;
+  readonly icon: ProjectIconOverride | `${string}.png`;
+}
 
 const SPACES = {
-  loftline: { name: "Loftline", color: "#2dd4bf" },
-  kestrel: { name: "Kestrel", color: "#3d7bff" },
-  atlas: { name: "Atlas API", color: "#a855f7" },
-  northstar: { name: "Northstar", color: "#f97316" },
-  vesper: { name: "Vesper", color: "#f59e0b" },
-  harbor: { name: "Harbor Docs", color: "#10b981" },
-} as const;
+  loftline: { name: "Loftline", color: "#2dd4bf", icon: "loftline.png" },
+  kestrel: {
+    name: "Kestrel",
+    color: "#3d7bff",
+    icon: { kind: "lucide", name: "rocket", color: "blue" },
+  },
+  atlas: {
+    name: "Atlas API",
+    color: "#a855f7",
+    icon: { kind: "monogram", text: "AT", color: "purple" },
+  },
+  northstar: { name: "Northstar", color: "#f97316", icon: "northstar.png" },
+  vesper: {
+    name: "Vesper",
+    color: "#f59e0b",
+    icon: { kind: "lucide", name: "moon", color: "amber" },
+  },
+  harbor: {
+    name: "Harbor Docs",
+    color: "#10b981",
+    icon: { kind: "monogram", text: "HD", color: "emerald" },
+  },
+} satisfies Record<string, SpaceDefaults>;
 
 export type DemoSpace = keyof typeof SPACES;
 type Ident = { readonly id: string };
@@ -31,9 +56,21 @@ export function createdActionId(action: CreatedAction): string {
 
 /** Both scenarios use real mutations. Keep their defaults in one place. */
 export function demoRecords({ mut, rpc }: DemoClient) {
-  const space = async (key: DemoSpace) => {
-    const created = await rpc<Ident>("echo.spaces.create", { ...mut("space"), ...SPACES[key] });
-    return created.id;
+  const space = async (key: DemoSpace, description = "") => {
+    const { name, color, icon } = SPACES[key];
+    const { id: spaceId } = await rpc<Ident>("echo.spaces.create", {
+      ...mut("space"),
+      name,
+      color,
+      description,
+    });
+    if (typeof icon === "string") {
+      const pngBase64 = await readFile(join(REPO_ROOT, "assets", "demo", icon), "base64");
+      await rpc("echo.spaces.setImage", { ...mut("space_image"), spaceId, pngBase64 });
+    } else {
+      await rpc("echo.spaces.update", { ...mut("space_icon"), spaceId, icon });
+    }
+    return spaceId;
   };
   const board = (spaceId: string) =>
     rpc("echo.boards.initialize", { ...mut("board"), spaceId, template: "default" });

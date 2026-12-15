@@ -45,7 +45,7 @@ export function BySpaceWidget({ state }: { readonly state: EchoClientState }) {
   if (spaces.length === 0) {
     return (
       <>
-        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border py-3">
+        <div className="flex flex-wrap items-center justify-between gap-2 pt-1 pb-2">
           <p className="text-xs text-muted-foreground">
             No spaces yet. Group repositories, goals, and rules into a space for Echo to track.
           </p>
@@ -79,7 +79,7 @@ export function BySpaceWidget({ state }: { readonly state: EchoClientState }) {
   return (
     <>
       {/* Mobile & narrow stacked rows (< 580px tile width) so columns never clip horizontally */}
-      <ul className="divide-y divide-border border-t border-border @min-[580px]/tile:hidden">
+      <ul className="divide-y divide-border @min-[580px]/tile:hidden">
         {rows.map(({ p, waitingCount, workingCount, leadGoal, leadProgress }) => (
           <li key={p.id}>
             <button
@@ -262,7 +262,7 @@ export function GoalsWidget({
     return (
       <>
         {spaceId ? (
-          <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border py-3">
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-1 pb-2">
             <p className="text-xs text-muted-foreground">
               No goals yet. A goal is a sentence and the checks that prove it is done.
             </p>
@@ -272,7 +272,7 @@ export function GoalsWidget({
             </Button>
           </div>
         ) : (
-          <p className="border-t border-border py-3 text-xs text-muted-foreground">No goals yet.</p>
+          <p className="pt-1 pb-2 text-xs text-muted-foreground">No goals yet.</p>
         )}
         {spaceId ? (
           <CreateGoalDialog
@@ -290,7 +290,7 @@ export function GoalsWidget({
 
   return (
     <>
-      <ul className="divide-y divide-border border-t border-border">
+      <ul className="divide-y divide-border">
         {goals.map((goal) => {
           const progress = selectGoalProgress(state, goal.id);
           const checkIds = new Set<string>();
@@ -432,15 +432,11 @@ export function WhereItWorksWidget({
   }
 
   if (envs.length === 0 && members.length === 0) {
-    return (
-      <p className="border-t border-border py-3 text-xs text-muted-foreground">
-        No environments connected.
-      </p>
-    );
+    return <p className="pt-1 pb-2 text-xs text-muted-foreground">No environments connected.</p>;
   }
 
   return (
-    <div className="divide-y divide-border border-t border-border">
+    <div className="divide-y divide-border">
       {members.map((member) => {
         const t3Proj = t3Projects.find(
           (p) =>
@@ -510,9 +506,7 @@ export function RulesWidget({
 
   if (!spaceId || !policy) {
     return (
-      <p className="border-t border-border py-3 text-xs text-muted-foreground">
-        Open a space to view its rules.
-      </p>
+      <p className="pt-1 pb-2 text-xs text-muted-foreground">Open a space to view its rules.</p>
     );
   }
 
@@ -520,7 +514,7 @@ export function RulesWidget({
 
   return (
     <div>
-      <dl className="divide-y divide-border border-t border-border text-xs">
+      <dl className="divide-y divide-border text-xs">
         <div className="flex min-h-[30px] items-center justify-between gap-2 py-1.5">
           <dt className="text-muted-foreground">Routine worker tasks</dt>
           <dd className="font-medium text-foreground">

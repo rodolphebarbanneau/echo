@@ -75,7 +75,7 @@ function useBoardColumns() {
   return { ref, minimum };
 }
 
-function heading(widget: WidgetDisplay) {
+function heading(widget: Pick<WidgetDisplay, "title" | "icon" | "count">) {
   return (
     <div className="flex min-w-0 items-center gap-2">
       {widget.icon}
@@ -84,6 +84,15 @@ function heading(widget: WidgetDisplay) {
         <span className="shrink-0 text-xs tabular-nums text-muted-foreground">{widget.count}</span>
       )}
     </div>
+  );
+}
+
+export function WidgetHeader(widget: Pick<WidgetDisplay, "title" | "icon" | "count" | "menu">) {
+  return (
+    <header className="mb-1.5 flex h-7 shrink-0 items-center justify-between gap-2">
+      {heading(widget)}
+      {widget.menu}
+    </header>
   );
 }
 
@@ -337,12 +346,7 @@ export function BoardGrid({
             </div>
           </header>
         ) : (
-          !widget.bare && (
-            <header className="mb-2.5 flex h-7 shrink-0 items-center justify-between gap-2">
-              {heading(widget)}
-              {widget.menu}
-            </header>
-          )
+          !widget.bare && <WidgetHeader {...widget} />
         )}
         <div
           inert={editing}

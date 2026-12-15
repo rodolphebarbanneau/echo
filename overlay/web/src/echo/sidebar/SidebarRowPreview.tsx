@@ -11,6 +11,7 @@ import {
   ROW,
   ActionFields,
   GoalFields,
+  OrchestratorFields,
   SpaceFields,
 } from "./SidebarFields";
 
@@ -139,25 +140,36 @@ export function SidebarRowPreview({
       dueAt,
     };
     const space = spaces[kind === "spaceRow" ? index : identity]!;
+    const status = sample.orchestratorStatus && (
+      <SpaceOrchestratorStatus status={sample.orchestratorStatus} />
+    );
     return (
       <li key={id} data-thread-item={id} data-preview-kind={kind} className="min-w-0 py-0.5">
         <button
           type="button"
           className={cn(
             ROW,
-            kind === "spaceRow" && "px-(--sidebar-row-content-inset)",
+            (kind === "spaceRow" || kind === "orchestratorRow") &&
+              "px-(--sidebar-row-content-inset)",
             kind === "actionRow" && ACTION_CARD,
             selectedId === id ? ACTIVE_ROW : kind !== "actionRow" && IDLE_ROW,
           )}
         >
-          {kind === "spaceRow" ? (
+          {kind === "orchestratorRow" ? (
+            <OrchestratorFields
+              layout={layout}
+              space={inside ? space : null}
+              status={status}
+              pending={sample.pending}
+              goals={goals}
+              working={working}
+              updatedAt={date}
+              now={now}
+            />
+          ) : kind === "spaceRow" ? (
             <SpaceFields
               layout={layout}
-              orchestratorStatus={
-                sample.orchestratorStatus && (
-                  <SpaceOrchestratorStatus status={sample.orchestratorStatus} />
-                )
-              }
+              orchestratorStatus={status}
               previewImage={index === 1 ? "/echo-app-icon.svg" : undefined}
               summary={{
                 ...sample,

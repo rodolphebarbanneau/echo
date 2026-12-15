@@ -25,16 +25,22 @@
   --color-fd-ring: var(--accent);
   --fd-banner-height: var(--site-header-height);
 }
-@media (min-width: 1024px) {
-  .site-header .container {
-    max-width: 82rem;
-    padding-inline: 1rem;
-  }
-}
 #nd-docs-layout {
-  --fd-layout-width: 82rem;
+  /* Fumadocs includes a 1rem inset inside both rails. Keep its full-bleed grid
+     while lining up their content with the shared header and marketing pages. */
+  --fd-layout-width: calc(min(100%, var(--site-max-width)) - 2 * (var(--site-gutter) - 1rem));
   font-family: var(--font-sans);
   min-height: calc(100dvh - var(--site-header-height));
+}
+/* The search field, icon and Escape button share a row. Indicate focus across
+   the row without boxing the text. Keep the system outline in forced colors. */
+@media (forced-colors: none) {
+  [role="dialog"] > :has(> input[aria-controls="fd-search-list"]:focus-visible) {
+    box-shadow: inset 0 -2px var(--fg-muted);
+    & > input:focus-visible {
+      outline: none;
+    }
+  }
 }
 #nd-sidebar,
 #nd-sidebar-mobile {

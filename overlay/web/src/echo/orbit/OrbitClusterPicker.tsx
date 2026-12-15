@@ -1,5 +1,5 @@
-import { SpaceIcon } from "../components/SpaceIcon";
-import { ArrowRightIcon, Loader2Icon, MessageSquareIcon, SearchIcon } from "lucide-react";
+import { OrbitScopeIcon } from "./OrbitScopeIcon";
+import { ArrowRightIcon, Loader2Icon, SearchIcon } from "lucide-react";
 import { useEffect, useId, useRef, useState, type KeyboardEvent } from "react";
 import { shortAge } from "../components/EchoBrand";
 import { Input, Popover, PopoverPopup, cn } from "../t3";
@@ -317,16 +317,7 @@ function OrbitClusterPickerBody({
                       onClose();
                     }}
                   >
-                    {space.isLoose ? (
-                      <span
-                        aria-hidden="true"
-                        className="inline-flex size-4 shrink-0 items-center justify-center rounded-full border border-dashed border-foreground/45 text-muted-foreground"
-                      >
-                        <MessageSquareIcon className="size-2.5" />
-                      </span>
-                    ) : (
-                      space.record && <SpaceIcon space={space.record} size={18} />
-                    )}
+                    <OrbitScopeIcon space={space} size={18} />
                     <span className="ob-pick-row-name">{space.name}</span>
                     <span className="ob-pick-row-meta">
                       {space.openActions.length > 0 ? (

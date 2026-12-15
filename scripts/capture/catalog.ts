@@ -65,6 +65,7 @@ export const CAPTURES: ReadonlyArray<Capture> = [
       await visit(page, "/echo/orbit");
       const overview = page.locator('[data-orbit-canvas][data-orbit-solo="false"]');
       const loftline = overview.locator(`[data-orbit-space-id="${ids.spaces.loftline}"]`);
+      await loftline.locator('.ob-disc [data-space-icon="image"] img').waitFor();
       await loftline.locator(".ob-node-label").click();
       await page.mouse.move(0, 0);
       await loftline
@@ -273,9 +274,9 @@ export const CAPTURES: ReadonlyArray<Capture> = [
   },
   {
     name: "sidebar",
-    alt: "Echo's sidebar scoped to the Loftline Space, listing its pending Actions and its Goals with their progress.",
-    caption: "The sidebar keeps a Space's pending Actions and Goals one click away.",
-    shows: ["Pending actions", "Start the staged rollout of Loftline"],
+    alt: "The Loftline sidebar with its Orchestrator card above Actions and Goals.",
+    caption: "Open the Space's Orchestrator, answer an Action or check a Goal from the sidebar.",
+    shows: ["Orchestrator", "Actions", "Start the staged rollout of Loftline"],
     clip: "[data-app-sidebar]",
     open: async (page, ids) => {
       await visit(page, "/echo/spaces/" + ids.spaces.loftline);

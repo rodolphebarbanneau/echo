@@ -21,13 +21,13 @@ function kvToneClass(tone: WidgetTone | undefined): string {
 
 export function KvBlock({ node }: { readonly node: WidgetKvNode }) {
   if (node.items.length === 0) {
-    return <p className="border-t border-border py-3 text-xs text-muted-foreground">No entries.</p>;
+    return <p className="pt-1 pb-2 text-xs text-muted-foreground">No entries.</p>;
   }
 
   const keyedItems = assignStableKeys(node.items, (item) => item.key);
 
   return (
-    <dl className="divide-y divide-border border-t border-border text-sm">
+    <dl className="divide-y divide-border text-sm">
       {keyedItems.map(({ key, item }) => (
         <div key={key} className="flex min-h-[28px] items-center justify-between gap-3 py-1.5">
           <dt className="min-w-0 flex-1 truncate text-xs text-muted-foreground">{item.key}</dt>

@@ -56,7 +56,7 @@ export function useSidebarScope<T extends SidebarThreadShell>(
     spaceId,
     layout,
     hasSpaceSections: layout.sections.some(
-      (id) => id === "spaces" || id === "goals" || id === "actions",
+      (id) => id === "orchestrator" || id === "spaces" || id === "goals" || id === "actions",
     ),
     allThreads,
     listKey: (projectScope: string | null) =>

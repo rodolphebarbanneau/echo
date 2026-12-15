@@ -1,5 +1,4 @@
-import { OrbitDiscIcon } from "./OrbitDiscIcon";
-import { MessageSquareIcon } from "lucide-react";
+import { OrbitScopeIcon } from "./OrbitScopeIcon";
 import type { CSSProperties } from "react";
 import { cn } from "../t3";
 import { actionKindToTone } from "./orbitColors";
@@ -190,11 +189,7 @@ export function CanvasMember({
           onOpenSpace(space.id);
         }}
       >
-        {space.isLoose ? (
-          <MessageSquareIcon className="size-[44%]" aria-hidden="true" />
-        ) : (
-          <OrbitDiscIcon space={space} diameter={anim.size} />
-        )}
+        <OrbitScopeIcon space={space} size={anim.size} disc />
       </button>
 
       {/* Space Name & Status Label: 1st click focuses, 2nd click opens */}

@@ -6,6 +6,14 @@ import type { SeededWorkspace } from "./workspace-data.ts";
 export async function verifySidebarAppearance(page: CdpPage, baseUrl: string): Promise<void> {
   const appearance = baseUrl + "/settings/appearance";
   const spaces = "document.querySelector('[data-app-sidebar] [data-sidebar-section=\"spaces\"]')";
+  const card = "document.querySelector('[data-app-sidebar] [data-sidebar-row=orchestrator]')";
+  const sectionOrder = (order: string) =>
+    `Array.from(document.querySelectorAll('[data-section-lane=visible] [data-section-handle]'),
+      el => el.dataset.sectionHandle).slice(0, 3).join(',') === '${order}'`;
+  const insideSpace = () =>
+    page.eval(
+      `Array.from(document.querySelectorAll('[role=dialog] button')).find(el => el.innerText === 'Inside a Space').click()`,
+    );
   const customize = (name: string) => `document.querySelector('[aria-label="Customize ${name}"]')`;
   const reset = (name: string) =>
     `document.querySelector('[aria-label="Reset ${name} to default"]')`;
@@ -30,11 +38,18 @@ export async function verifySidebarAppearance(page: CdpPage, baseUrl: string): P
     );
   };
   await page.goto(appearance);
-  const items = ["Sections", "Space rows", "Action rows", "Goal rows", "Thread rows"];
+  const items = [
+    "Sections",
+    "Orchestrator rows",
+    "Space rows",
+    "Action rows",
+    "Goal rows",
+    "Thread rows",
+  ];
   assert(
-    await page.waitFor(`${spaces} && !document.querySelector('[aria-label="Sidebar layout preset"]') &&
+    await page.waitFor(`${spaces} && ${card} && !document.querySelector('[aria-label="Sidebar layout preset"]') &&
     [${items.map(customize).join(",")}].every((item,i,all) => item && (!i || all[i-1].compareDocumentPosition(item) & Node.DOCUMENT_POSITION_FOLLOWING))`),
-    "Expected five ordered native sidebar settings",
+    "Expected six ordered native sidebar settings",
   );
   await page.eval(
     `${customize("Sections")}.scrollIntoView({ block: 'center', behavior: 'instant' })`,
@@ -44,9 +59,24 @@ export async function verifySidebarAppearance(page: CdpPage, baseUrl: string): P
   await open("Sections");
   const visible = "[data-section-lane=visible] [data-section-handle=spaces]";
   const hidden = "[data-section-lane=hidden] [data-section-handle=spaces]";
-  // Escape cancels a real drag without closing the dialog or persisting a drop.
+  const orchestrator = "[data-section-handle=orchestrator]";
   await sleep(220);
   await page.shot("e2e-05d-sidebar-sections");
+  assert(
+    await page.waitFor(sectionOrder("orchestrator,actions,spaces")),
+    "Wrong Root section order",
+  );
+  await key(orchestrator, "ArrowDown");
+  assert(
+    await page.waitFor(sectionOrder("actions,orchestrator,spaces")),
+    "Orchestrator did not move",
+  );
+  await key(orchestrator, "ArrowRight");
+  assert(
+    await page.waitFor(`document.querySelector('[aria-label="Show Orchestrator"]') && !${card}`),
+    "Hiding the Root Orchestrator left the card visible",
+  );
+  // Escape cancels a real drag without closing the dialog or persisting a drop.
   const drag = await page.eval<{ x: number; y: number; dest: number }>(`(() => {
     const source = document.querySelector('${visible}').getBoundingClientRect();
     const target = document.querySelector('[data-section-lane=hidden]').getBoundingClientRect();
@@ -110,13 +140,39 @@ export async function verifySidebarAppearance(page: CdpPage, baseUrl: string): P
     await page.waitFor(`document.querySelector('${hidden}') && !${spaces}`),
     "Hiding Spaces did not update the sidebar",
   );
-  await page.eval(
-    `Array.from(document.querySelectorAll('[role=dialog] button')).find(el => el.innerText === 'Inside a Space').click()`,
-  );
+  await insideSpace();
   assert(
-    await page.waitFor(`document.querySelector('[data-section-handle=goals]') &&
+    await page.waitFor(`${sectionOrder("orchestrator,actions,goals")} &&
     !document.querySelector('[data-section-handle=spaces], [aria-label="Threads at Root"]')`),
     "Wrong sections inside a Space",
+  );
+  await key(orchestrator, "ArrowRight");
+  assert(
+    await page.waitFor(`document.querySelector('[data-section-lane=hidden] ${orchestrator}')`),
+    "Cannot hide the Space Orchestrator",
+  );
+  await key(orchestrator, "ArrowLeft");
+  assert(
+    await page.waitFor(`${sectionOrder("actions,goals,orchestrator")} && !${card}`),
+    "Showing the Space Orchestrator should leave the Root card hidden",
+  );
+  await done();
+  await open("Orchestrator rows");
+  const preview = "document.querySelector('[data-preview-kind=orchestratorRow]')";
+  assert(
+    await page.waitFor(`${preview}?.querySelector('[data-echo-card-line=top] [data-orchestrator-status=working]') &&
+    ${preview}.querySelector('[data-echo-card-line=middle]')?.innerText.includes('1 active goal') &&
+    ${preview}.querySelector('[data-echo-card-line=middle] [aria-label="Working threads: 1"]') &&
+    document.querySelector('[data-layout-key=space][data-layout-item-line=hidden]')`),
+    "The Orchestrator preview should include native status, active goals and running threads",
+  );
+  await insideSpace();
+  await key("[data-layout-key=space]", "ArrowUp");
+  assert(
+    await page.waitFor(
+      `${preview}.querySelector('[data-echo-card-line=bottom]')?.innerText.includes('Studio')`,
+    ),
+    "The scoped preview did not follow the Orchestrator layout",
   );
   await done();
   await open("Space rows");
@@ -134,16 +190,19 @@ export async function verifySidebarAppearance(page: CdpPage, baseUrl: string): P
   await done();
   await page.goto(appearance);
   assert(
-    await page.waitFor(`${reset("Sections")} && ${reset("Space rows")} && !${spaces}`),
+    await page.waitFor(`${reset("Sections")} && ${reset("Space rows")} &&
+      ${reset("Orchestrator rows")} && !${card} && !${spaces}`),
     "Sidebar edits did not persist across reload",
   );
   await page.eval(`${reset("Sections")}.click()`);
   assert(
-    await page.waitFor(`${spaces} && !${reset("Sections")} && ${reset("Space rows")}`),
+    await page.waitFor(`${spaces} && !${reset("Sections")} && ${reset("Space rows")} &&
+      ${card}?.querySelector('[data-echo-card-line=bottom]')?.innerText.includes('Root')`),
     "Resetting sections changed row preferences",
   );
 
   for (const [name, kind] of [
+    ["Orchestrator rows", "orchestratorRow"],
     ["Space rows", "spaceRow"],
     ["Action rows", "actionRow"],
     ["Goal rows", "goalRow"],
@@ -195,9 +254,7 @@ export async function verifySidebarAppearance(page: CdpPage, baseUrl: string): P
         ),
         "Missing Action deadline or Space",
       );
-      await page.eval(
-        `Array.from(document.querySelectorAll('[role=dialog] button')).find(el => el.innerText === 'Inside a Space').click()`,
-      );
+      await insideSpace();
       assert(
         await page.waitFor(
           `${row}.innerText.includes('Ship the redesigned') && !${row}.innerText.includes('Studio')`,
@@ -207,6 +264,13 @@ export async function verifySidebarAppearance(page: CdpPage, baseUrl: string): P
     }
     await done();
   }
+  await page.eval(`${reset("Orchestrator rows")}.click()`);
+  assert(
+    await page.waitFor(`!${reset("Orchestrator rows")} && ${reset("Space rows")} &&
+      ${card}.querySelector('[data-echo-card-line=middle]')?.innerText.includes('active goal') &&
+      !${card}.innerText.includes('Root')`),
+    "The Orchestrator reset should restore its activity line independently of Space rows",
+  );
   await page.eval(`${reset("Space rows")}.click()`);
   assert(await page.waitFor(`!${reset("Space rows")} && ${spaces}`), "Reset Space rows failed");
 }
@@ -398,11 +462,11 @@ export async function verifySettingsPages({ page, baseUrl }: E2eSession): Promis
   })()`);
   assert(enrollAndRevokeOk, "Revoking an enrolled device logged out the admin's own session!");
 
-  await page.goto(`${baseUrl}/settings/about`, 1400);
-  await page.shot("e2e-10-settings-about");
-  const aboutText = await page.eval<string>("document.body.innerText");
+  await page.goto(`${baseUrl}/settings/about`, 0);
   assert(
-    aboutText.includes("unofficial open-source project") && aboutText.includes("T3 Tools, Inc."),
+    await page.waitFor(`document.body.innerText.includes("unofficial open-source project") &&
+      document.body.innerText.includes("T3 Tools, Inc.")`),
     "Settings -> About is missing the mandatory Echo trademark notice",
   );
+  await page.shot("e2e-10-settings-about");
 }

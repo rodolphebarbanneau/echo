@@ -43,6 +43,7 @@ import {
 } from "./orbitColors";
 import {
   ORBIT_LOOSE_SPACE_ID,
+  ORBIT_ROOT_NAME,
   type OrbitActionModel,
   type OrbitCheckModel,
   type OrbitCluster,
@@ -310,7 +311,7 @@ export function buildOrbitWorldModel(
     t3ProjectByKey.set(projectKey(project.environmentId, project.id), project);
   }
 
-  // Track T3 projects hosting any orchestrator / wake / widget-builder thread so sibling internal threads never leak into "No space".
+  // Keep internal siblings of orchestrator, wake and widget-builder threads out of Root.
   const internalT3ProjectKeys = internalProjectKeys(t3Projects);
   for (const thread of t3Threads) {
     if (isInternalThread(thread)) {
@@ -602,7 +603,7 @@ export function buildOrbitWorldModel(
     spacesById.set(model.id, model);
   }
 
-  // Build synthetic "No space" (__loose__) node.
+  // Show Root only while there is work outside Spaces.
   const looseActions = openActionsByNode.get(ORBIT_LOOSE_SPACE_ID) ?? [];
   const looseAllThreads = threadsByNode.get(ORBIT_LOOSE_SPACE_ID) ?? [];
   const looseOpenThreads = looseAllThreads.filter((t) => !t.settled && !t.snoozed);
@@ -635,14 +636,19 @@ export function buildOrbitWorldModel(
       }
     }
 
-    const neutralColor = resolveOrbitSpaceColor(ORBIT_LOOSE_SPACE_ID, "No space", "#71717a", true);
+    const neutralColor = resolveOrbitSpaceColor(
+      ORBIT_LOOSE_SPACE_ID,
+      ORBIT_ROOT_NAME,
+      "#71717a",
+      true,
+    );
 
     looseSpace = {
       id: ORBIT_LOOSE_SPACE_ID,
       isLoose: true,
       record: null,
-      name: "No space",
-      initials: "NP",
+      name: ORBIT_ROOT_NAME,
+      initials: computeSpaceInitials(ORBIT_ROOT_NAME),
       color: neutralColor,
       vividColor: neutralColor,
       statusLine: formatStatusLine({
@@ -747,7 +753,7 @@ export function buildOrbitWorldModel(
     id: `hl:${a.id}`,
     actionId: a.id,
     spaceNodeId: a.spaceNodeId,
-    spaceName: spacesById.get(a.spaceNodeId)?.name ?? "No space",
+    spaceName: spacesById.get(a.spaceNodeId)?.name ?? ORBIT_ROOT_NAME,
     label: shortActionLabel(a.ask),
     tone: a.tone,
   }));
@@ -818,12 +824,16 @@ export function buildClusterHeadline(
 
 export function buildLooseHeadline(loose: OrbitSpaceModel | null): string {
   if (!loose) {
-    return "No loose threads.";
+    return ORBIT_ROOT_NAME;
   }
   if (loose.openActions.length > 0) {
     const n = loose.openActions.length;
-    return `${countThingsCap(n)} ${n === 1 ? "waits" : "wait"} on you with no space.`;
+    return `${countThingsCap(n)} ${n === 1 ? "waits" : "wait"} on you at Root.`;
   }
-  const n = loose.activeThreads.length;
-  return `${n} ${n === 1 ? "thread" : "threads"} with no space.`;
+  if (loose.workingCount > 0) {
+    const n = loose.workingCount;
+    return `${n} ${n === 1 ? "thread is" : "threads are"} working at Root.`;
+  }
+  const n = loose.allThreads.length;
+  return `${n} ${n === 1 ? "thread" : "threads"} at Root.`;
 }

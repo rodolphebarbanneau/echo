@@ -1,4 +1,4 @@
-import { OrbitDiscIcon } from "./OrbitDiscIcon";
+import { OrbitScopeIcon } from "./OrbitScopeIcon";
 import type { ActionId, GoalCheckId, GoalId } from "@echo/contracts";
 import { useRef, type CSSProperties, type MouseEvent as ReactMouseEvent } from "react";
 import { actionKindLabel } from "../actions/ActionView.logic";
@@ -409,7 +409,7 @@ export function SpaceCanvas({
                 }
               }}
             >
-              <OrbitDiscIcon space={space} diameter={geom.discSize} />
+              <OrbitScopeIcon space={space} size={geom.discSize} disc />
             </button>
           </div>
 

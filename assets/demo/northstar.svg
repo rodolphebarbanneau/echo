@@ -1,0 +1,38 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+  <title>Northstar</title>
+  <defs>
+    <linearGradient id="dusk" x1=".28" y1="0" x2=".48" y2="1">
+      <stop stop-color="#1b154c"/>
+      <stop offset=".3" stop-color="#6e2668"/>
+      <stop offset=".6" stop-color="#fa5049"/>
+      <stop offset=".82" stop-color="#ffad39"/>
+    </linearGradient>
+    <linearGradient id="silk" x1="0" y1="0" x2=".9" y2=".6">
+      <stop stop-color="#ff6745"/>
+      <stop offset=".42" stop-color="#ffd154"/>
+      <stop offset=".7" stop-color="#ff5d21"/>
+      <stop offset="1" stop-color="#be204a"/>
+    </linearGradient>
+    <radialGradient id="glow">
+      <stop stop-color="#fff7a2"/>
+      <stop offset=".25" stop-color="#ff9529" stop-opacity=".7"/>
+      <stop offset="1" stop-color="#fa2a66" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <path fill="url(#dusk)" d="M0 0h256v256H0z"/>
+  <circle fill="url(#glow)" cx="128" cy="104" r="120"/>
+  <path fill="#ffc47d" d="m74 50 54 41 52-41-39 54 39 51-52-38-54 38 41-51z"/>
+  <path fill="#fffee6" d="M128 10c13 76 15 78 90 94-75 13-77 16-90 94-13-78-15-81-90-94 75-16 77-18 90-94Z"/>
+  <g fill="#ffeba4">
+    <circle cx="44" cy="75" r="3"/>
+    <circle cx="199" cy="62" r="4"/>
+    <circle cx="154" cy="34" r="2"/>
+    <circle cx="85" cy="143" r="2"/>
+    <path d="m60 126 3 10 10 3-10 3-3 10-3-10-10-3 10-3z"/>
+  </g>
+  <path fill="#ffe593" d="M0 174c103 39 164-61 256-37v119H0z"/>
+  <path fill="url(#silk)" d="M0 179c111 37 170-60 256-41v118H0z"/>
+  <path fill="#db2944" d="M0 205c134 37 153-76 256-65v116H0z"/>
+  <path fill="#721348" d="M0 223c134 23 180-64 256-61v94H0z"/>
+  <path fill="#251039" d="M0 232c116 8 179-10 256-49v73H0z"/>
+</svg>

@@ -43,6 +43,7 @@ export function summarizeSidebar(
   projects: readonly SidebarT3Project[],
   nowMs = Date.now(),
 ) {
+  const rootSummary = { space: null, goals: 0, working: 0 };
   const summaries = new Map<SpaceId, SpaceSummary>();
   const progress = new Map<GoalId, Progress>();
   const lead = new Map<SpaceId, Goal>();
@@ -78,7 +79,10 @@ export function summarizeSidebar(
     const summary = summaries.get(goal.spaceId);
     if (summary && goal.status !== "achieved") summary.openGoals++;
     if (goal.status !== "active") continue;
-    if (summary) summary.goals++;
+    if (summary) {
+      summary.goals++;
+      rootSummary.goals++;
+    }
     const current = lead.get(goal.spaceId);
     if (
       !current ||
@@ -158,15 +162,17 @@ export function summarizeSidebar(
     if (project) threadProjects.set(key, project);
     const owner = resolveThreadSpaceId(state, thread);
     const summary = owner && summaries.get(owner);
+    if (summary && summary.latest < thread.updatedAt) summary.latest = thread.updatedAt;
+    if (isThreadSettled(thread) || isThreadSnoozed(thread, nowMs)) continue;
+    const status = threadVisualStatus(thread);
+    // Root also covers work that has not been assigned to a Space.
+    if (status === "working") rootSummary.working++;
     if (!summary || !owner) continue;
-    if (!isThreadSettled(thread) && !isThreadSnoozed(thread, nowMs)) {
-      const status = threadVisualStatus(thread);
-      if (status === "working") summary.working++;
-      summary.activity[waitingForInput.get(key)?.has(owner) ? "ask" : status]++;
-    }
-    if (summary.latest < thread.updatedAt) summary.latest = thread.updatedAt;
+    if (status === "working") summary.working++;
+    summary.activity[waitingForInput.get(key)?.has(owner) ? "ask" : status]++;
   }
   return {
+    rootSummary,
     summaries: [...summaries.values()],
     progress,
     threadTitles,

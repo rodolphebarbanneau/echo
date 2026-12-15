@@ -114,6 +114,11 @@
   border-color: color-mix(in srgb, var(--ob-fg) 68%, transparent);
 }
 
+/* The disc supplies the tint. The native monogram paints its own tile inline. */
+.ob-disc > [data-space-icon="monogram"] svg {
+  background-color: transparent !important;
+}
+
 /* Use the same circular crop for the canvas and the Space and Goal views. */
 .ob-root .ob-disc:has(> [data-space-icon="image"] > img) {
   background: transparent;

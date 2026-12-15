@@ -267,6 +267,7 @@ export { isElectron } from "~/env";
 export { isLocalEnvironmentDisabled } from "~/localEnvironment";
 export { APP_DISPLAY_NAME, ECHO_TRADEMARK_NOTICE } from "~/branding";
 export { navigateHistory, useCanNavigateHistory } from "~/navigationHistory";
+export { useNowMinute } from "~/hooks/useNowMinute";
 export { useDelayedStatus } from "~/hooks/useDelayedStatus";
 export { useThreadActions } from "~/hooks/useThreadActions";
 export { getClientSettings, useClientSettings, updateClientSettings } from "~/hooks/useSettings";

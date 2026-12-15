@@ -1,9 +1,13 @@
 import { msg } from "gt-react";
+import type { ReactNode } from "react";
+import type { ThreadId } from "@echo/contracts";
 import {
   resolveThreadWorkingStartedAt,
   type EnvironmentThreadShell,
 } from "@t3tools/client-runtime/state/models";
+import { resolveThreadActivityTimestamp } from "@t3tools/client-runtime/state/thread-sort";
 import type { SidebarRowLayout } from "@t3tools/client-runtime/thread-row-layout";
+import { useEcho } from "../EchoProvider";
 import {
   PendingSyncLabel,
   TopStatusIcon,
@@ -16,21 +20,46 @@ import {
   useAtomValue,
   useGT,
   useMessages,
+  useQuietThreadShell,
   useUiStateStore,
 } from "../t3";
-import { SpaceFields } from "./SidebarFields";
 import { spaceStatus, type SpaceStatus } from "./spaceStatus";
-import type { SpaceSummary } from "./summary";
+
+type RenderFields = (status: ReactNode, updatedAt?: string) => ReactNode;
+
+/** Reading the sidebar must never start a conversation or open a detail subscription. */
+export function OrchestratorMetadata({
+  threadId,
+  layout,
+  includeThreadAge = false,
+  children,
+}: {
+  readonly threadId: ThreadId | null;
+  readonly layout: SidebarRowLayout;
+  readonly includeThreadAge?: boolean;
+  readonly children: RenderFields;
+}) {
+  const { activeHostEnvironmentId } = useEcho();
+  const showStatus = !layout.hidden.some(({ id }) => id === "status");
+  const showAge = includeThreadAge && !layout.hidden.some(({ id }) => id === "age");
+  const thread = useQuietThreadShell(
+    activeHostEnvironmentId && threadId && (showStatus || showAge)
+      ? scopeThreadRef(activeHostEnvironmentId, threadId)
+      : null,
+  );
+  if (!thread || thread.archivedAt || thread.deletedAt) return children(null);
+  const activity = showAge ? (resolveThreadActivityTimestamp(thread) ?? undefined) : undefined;
+  if (!showStatus) return children(null, activity);
+  return <ThreadStatus thread={thread}>{(status) => children(status, activity)}</ThreadStatus>;
+}
 
 /** Use the same read watermark and pending sync flag as a native thread row. */
-export function SpaceFieldsWithOrchestrator({
+function ThreadStatus({
   thread,
-  summary,
-  layout,
+  children,
 }: {
   readonly thread: EnvironmentThreadShell;
-  readonly summary: SpaceSummary;
-  readonly layout: SidebarRowLayout;
+  readonly children: (status: ReactNode) => ReactNode;
 }) {
   const key = scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id));
   const lastVisitedAt = useUiStateStore((state) =>
@@ -40,13 +69,7 @@ export function SpaceFieldsWithOrchestrator({
     ids.has(thread.id),
   );
   const status = spaceStatus({ ...thread, lastVisitedAt }, pendingSync);
-  return (
-    <SpaceFields
-      layout={layout}
-      summary={summary}
-      orchestratorStatus={status && <SpaceOrchestratorStatus status={status} thread={thread} />}
-    />
-  );
+  return children(status && <SpaceOrchestratorStatus status={status} thread={thread} />);
 }
 
 // Match SidebarThreadRow's local status labels and tones. The icons, elapsed
@@ -118,7 +141,6 @@ export function SpaceOrchestratorStatus({
       className={cn("inline-flex min-w-0 items-center gap-1 font-medium tabular-nums", tone)}
     >
       <TopStatusIcon icon={icon} className="size-4" />
-      <span className="sr-only">{gt`Orchestrator`} </span>
       <span data-card-label className="truncate">
         {label}
         {thread && startedAt && (

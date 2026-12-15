@@ -37,6 +37,14 @@ export async function settle(page: Page) {
         document.fonts.status === "loaded" &&
         ![...indicators].some(visible) &&
         !/\bLoading\b/u.test(root.innerText) &&
+        // Stored Space images and lazy icons can briefly show initials before their
+        // image or SVG exists. Wait for the selected artwork on every visible card.
+        [...root.querySelectorAll('[data-space-icon="image"]')].every(
+          (slot) => !visible(slot) || slot.querySelector("img") !== null,
+        ) &&
+        [...root.querySelectorAll('[data-space-icon="lucide"]')].every(
+          (slot) => !visible(slot) || slot.querySelector("svg") !== null,
+        ) &&
         [...root.querySelectorAll("img")].every(
           (image) => !visible(image) || (image.complete && image.naturalWidth > 0),
         ) &&

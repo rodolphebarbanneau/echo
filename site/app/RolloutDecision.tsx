@@ -2,37 +2,47 @@ import { ArrowRight, CirclePause, FlaskConical, Rocket, Users } from "lucide-rea
 
 const choices = [
   {
-    label: "Start at 10%",
+    label: "Try it on 10% of visits",
     icon: Rocket,
-    next: "Kestrel starts the canary",
+    next: "Your agent runs a small trial",
     detail:
-      "Send 10% of traffic to 2.4 and watch errors and frame times for 30 minutes. The failed load test still blocks a full rollout.",
+      "In the simulation, one in ten visits uses the update. Your agent spots a slowdown on some computers and asks if you want to keep testing.",
   },
   {
-    label: "Internal accounts first",
+    label: "Let the team test it first",
     icon: Users,
-    next: "Studio accounts get one more day",
+    next: "Only your team gets the update",
     detail:
-      "Keep customers on 2.3 while the studio team exercises the new renderer. Review the results before opening the canary.",
+      "Your team gets one more day to test the update. Customers stay on the current version while you review the results.",
   },
   {
     label: "Hold the release",
     icon: CirclePause,
-    next: "Loftline 2.4 stays on staging",
+    next: "The update stays in testing",
     detail:
-      "Keep production on 2.3. The next step is to fix the rate limiter and rerun the load test before revisiting this decision.",
+      "Customers keep using the current version. You can wait for the team to fix the problem and repeat the test before deciding again.",
   },
 ];
 
 // A local illustration of the sample workspace. Nothing is sent to a worker.
 export function RolloutDecision() {
   return (
-    <fieldset className="rollout">
-      <legend className="visually-hidden">Try a rollout decision</legend>
-      <span className="kicker">
-        <FlaskConical aria-hidden />
-        Try a decision in the demo
-      </span>
+    <fieldset
+      className="rollout"
+      aria-labelledby="rollout-question"
+      aria-describedby="rollout-context"
+    >
+      <div className="rollout-prompt">
+        <span className="kicker">
+          <FlaskConical aria-hidden />
+          Interactive example
+        </span>
+        <h3 id="rollout-question">Who should try the update first?</h3>
+        <p id="rollout-context">
+          Loftline, a 3D editor, runs faster after an update. One test failed under heavy use.
+          Choose a response to preview what happens next.
+        </p>
+      </div>
       {choices.map(({ label, icon: Icon, next, detail }, index) => (
         <div className="rollout-choice" key={label}>
           <input
@@ -49,10 +59,10 @@ export function RolloutDecision() {
             <ArrowRight aria-hidden />
           </label>
           <div className="outcome" id={"outcome-" + index}>
-            <h3>{next}</h3>
+            <h4>{next}</h4>
             <p>{detail}</p>
             <a className="text-link" href="/docs/getting-started/#try-the-release-demo">
-              Walk through the release <ArrowRight aria-hidden />
+              Open the demo guide <ArrowRight aria-hidden />
             </a>
           </div>
         </div>

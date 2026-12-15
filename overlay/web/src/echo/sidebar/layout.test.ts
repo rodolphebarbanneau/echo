@@ -79,6 +79,12 @@ describe("sidebar preferences", () => {
 
   it("keeps all default fields in their existing positions with flexible spacing", () => {
     const layout = sidebarLayout({}, "root");
+    expect(ids(layout.orchestratorRow)).toEqual([
+      ["icon", "title", "spacer", "status", "pending"],
+      ["goals", "spacer", "working"],
+      [],
+    ]);
+    expect(layout.orchestratorRow.hidden.map(({ id }) => id)).toEqual(["space", "age"]);
     expect(ids(layout.spaceRow)).toEqual([
       ["icon", "title", "spacer", "status", "pending"],
       ["goals", "working", "progress"],
@@ -127,7 +133,7 @@ describe("sidebar preferences", () => {
     expect(layout.actionRow.hidden.map((item) => item.id)).not.toContain("title");
   });
 
-  it.each(["spaceRow", "actionRow", "goalRow"] as const)(
+  it.each(["orchestratorRow", "spaceRow", "actionRow", "goalRow"] as const)(
     "round-trips movements, forms, spacers and height in %s",
     (kind: RowKind) => {
       const original = rowLayout({}, kind);
@@ -191,8 +197,27 @@ describe("sidebar preferences", () => {
     expect(hide).not.toContain("working");
     const show = moveSection("root", hide, "working", 0);
     expect(show).toEqual(["spaces", "pinned", "active", "working", "snoozed", "settled"]);
-    const defaults = moveSection("root", show, "actions", 0);
+    const defaults = moveSection(
+      "root",
+      moveSection("root", show, "actions", 0),
+      "orchestrator",
+      0,
+    );
     expect(saveSections({ space: [] }, "root", defaults)).toEqual({ space: [] });
+  });
+
+  it("defaults the Orchestrator before Actions and respects saved layouts independently", () => {
+    for (const scope of ["root", "space"] as const) {
+      const { sections } = sidebarLayout({}, scope);
+      expect(sections.slice(0, 2)).toEqual(["orchestrator", "actions"]);
+      const hidden = moveSection(scope, sections, "orchestrator", null);
+      const saved = saveSections({}, scope, hidden);
+      expect(sidebarLayout(saved, scope).sections).toEqual(hidden);
+      expect(sidebarLayout(saved, scope === "root" ? "space" : "root").sections[0]).toBe(
+        "orchestrator",
+      );
+      expect(sidebarLayout(resetSections(saved), scope).sections).toEqual(sections);
+    }
   });
 
   it("keeps collapsed groups intact and keyboard order aligned with visible shelves", () => {

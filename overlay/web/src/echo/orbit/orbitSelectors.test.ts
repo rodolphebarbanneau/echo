@@ -430,10 +430,10 @@ describe("buildOrbitWorldModel", () => {
     expect(
       buildClusterHeadline(world.clusters[0]!, [alpha, world.spacesById.get(SPACE_B)!]),
     ).toContain("Core");
-    expect(buildLooseHeadline(null)).toBe("No loose threads.");
+    expect(buildLooseHeadline(null)).toBe("Root");
   });
 
-  it("filters internal Echo .echo/orchestrator/widget-builder threads from 'No space' loose node", () => {
+  it("keeps internal Echo threads out of the Root folder", () => {
     const base = makeBaseState();
     const internalRepoDotEcho = "t3_internal_echo" as ProjectId;
     const internalRepoWidget = "t3_internal_widget" as ProjectId;
@@ -507,7 +507,7 @@ describe("buildOrbitWorldModel", () => {
     expect(world.headlineLinks[1]!.label).toBe("Review…");
   });
 
-  it("handles the synthetic 'No space' (__loose__) lifecycle: omitted, quiet, and active", () => {
+  it("shows Root for unassigned work and preserves the saved layout key", () => {
     const base = makeBaseState();
 
     // 1. Omitted when all loose threads are settled
@@ -526,10 +526,26 @@ describe("buildOrbitWorldModel", () => {
       t3Projects,
       [],
     );
-    expect(quietLoose.looseSpace).not.toBeNull();
-    expect(quietLoose.looseSpace!.id).toBe(ORBIT_LOOSE_SPACE_ID);
+    expect(quietLoose.looseSpace).toMatchObject({
+      id: "__loose__",
+      isLoose: true,
+      name: "Root",
+      initials: "RO",
+    });
     expect(quietLoose.spaces.map((s) => s.id)).toEqual([ORBIT_LOOSE_SPACE_ID]);
-    expect(buildLooseHeadline(quietLoose.looseSpace)).toBe("1 thread with no space.");
+    expect(buildLooseHeadline(quietLoose.looseSpace)).toBe("1 thread at Root.");
+
+    const mixed = buildOrbitWorldModel(
+      base,
+      [
+        makeThread("t_quiet", { runtime: { status: "idle", lastError: null } }),
+        makeThread("t_settled", { settledAt: "2026-01-03T00:00:00.000Z" }),
+      ],
+      t3Projects,
+      [],
+    );
+    expect(mixed.looseSpace?.activeThreads).toHaveLength(1);
+    expect(buildLooseHeadline(mixed.looseSpace)).toBe("2 threads at Root.");
 
     // 3. Active when a loose thread is working
     const activeByThread = buildOrbitWorldModel(
@@ -539,6 +555,7 @@ describe("buildOrbitWorldModel", () => {
       [],
     );
     expect(activeByThread.looseSpace!.workingCount).toBe(1);
+    expect(buildLooseHeadline(activeByThread.looseSpace)).toBe("1 thread is working at Root.");
 
     // 4. Active when a space-less open action exists (even with zero threads)
     const actLoose = makeAction("act_loose", { spaceId: null, kind: "input" });
@@ -549,9 +566,8 @@ describe("buildOrbitWorldModel", () => {
       [],
     );
     expect(activeByAction.looseSpace!.openActions).toHaveLength(1);
-    expect(buildLooseHeadline(activeByAction.looseSpace)).toBe(
-      "One thing waits on you with no space.",
-    );
+    expect(activeByAction.headlineLinks[0]?.spaceName).toBe("Root");
+    expect(buildLooseHeadline(activeByAction.looseSpace)).toBe("One thing waits on you at Root.");
   });
 
   it("includes snoozedActions and pastActions per space without cluttering Root headlineSub", () => {

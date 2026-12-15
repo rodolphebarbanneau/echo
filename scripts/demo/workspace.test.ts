@@ -5,7 +5,9 @@ import * as Path from "node:path";
 import { test, type TestContext } from "node:test";
 import type { launchFixture } from "../offline/provider.ts";
 import { seedClassic } from "./classic.ts";
+import { demoRecords } from "./dataset.ts";
 import { createDemoClient } from "../offline/client.ts";
+import { REPO_ROOT } from "../shared/paths.ts";
 import { prepareDemoRoot, seedAndPairDemo, seededDemoScenario } from "./workspace.ts";
 
 type Fixture = ReturnType<typeof launchFixture>;
@@ -81,6 +83,40 @@ test("failed authentication leaves a new workspace unseeded", async (t) => {
   t.mock.method(globalThis, "fetch", async () => new Response(null, { status: 401 }));
   await assert.rejects(seedAndPairDemo(fixture, home, 4774), /Failed to authenticate.*401/u);
   assert.equal(seededDemoScenario(home), null);
+});
+
+test("new demo Spaces use local PNGs, Lucide icons and monograms without losing descriptions", async (t) => {
+  const icons: Record<string, unknown> = {};
+  const images: Record<string, string> = {};
+  t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => {
+    const { method, payload } = JSON.parse(String(init.body));
+    if (method === "echo.spaces.create") {
+      assert.equal(payload.description, "A story description");
+      assert.equal(payload.icon, undefined);
+      return Response.json({ ok: true, result: { id: payload.name } });
+    }
+    if (method === "echo.spaces.setImage") images[payload.spaceId] = payload.pngBase64;
+    else {
+      assert.equal(method, "echo.spaces.update");
+      icons[payload.spaceId] = payload.icon;
+    }
+    return Response.json({ ok: true, result: { id: payload.spaceId } });
+  });
+  const { space } = demoRecords(createDemoClient("http://127.0.0.1:4774", "session=demo"));
+  for (const key of ["loftline", "kestrel", "atlas", "northstar", "vesper", "harbor"] as const) {
+    await space(key, "A story description");
+  }
+  assert.deepEqual(icons, {
+    Kestrel: { kind: "lucide", name: "rocket", color: "blue" },
+    "Atlas API": { kind: "monogram", text: "AT", color: "purple" },
+    Vesper: { kind: "lucide", name: "moon", color: "amber" },
+    "Harbor Docs": { kind: "monogram", text: "HD", color: "emerald" },
+  });
+  assert.deepEqual(Object.keys(images), ["Loftline", "Northstar"]);
+  for (const [name, data] of Object.entries(images)) {
+    const file = Path.join(REPO_ROOT, "assets", "demo", name.toLowerCase() + ".png");
+    assert.ok(Buffer.from(data, "base64").equals(Fs.readFileSync(file)), name);
+  }
 });
 
 test("the classic dataset links each action to its own Space and keeps the decision history", async (t) => {

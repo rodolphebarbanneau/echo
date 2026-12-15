@@ -6,7 +6,7 @@ import {
   NewBoardButton,
 } from "../components/BoardTabs";
 import { ArrangeSpacesDialog } from "./ArrangeSpacesDialog";
-import { SpaceIcon } from "../components/SpaceIcon";
+import { OrbitScopeIcon } from "./OrbitScopeIcon";
 import { selectBoardsForScope } from "@echo/client/state/boards";
 import { ECHO_RPC_METHODS, type Board, type Space, type SpaceId } from "@echo/contracts";
 import { useNavigate } from "@tanstack/react-router";
@@ -76,6 +76,7 @@ import {
   type OrbitLevel,
   type OrbitMetrics,
   type OrbitSpaceModel,
+  type OrbitSpaceNodeId,
   type OrbitWorldModel,
 } from "./orbitTypes";
 
@@ -130,10 +131,9 @@ export interface OrbitTopBarProps {
   readonly currentTitle: ReactNode;
   readonly conversationEntry: boolean;
   readonly onCloseChat: () => void;
-  readonly onGoRoot: () => void;
   readonly onCalm: () => void;
   readonly onGoCluster: (clusterId: string) => void;
-  readonly onGoSpace: (spaceId: SpaceId) => void;
+  readonly onGoSpace: (spaceId: OrbitSpaceNodeId) => void;
   readonly onSelectFace: (face: OrbitFace, boardSlug?: string | null) => void;
   readonly onStartRenameCluster: (clusterId: string | null) => void;
   readonly onToggleFullscreen: () => void;
@@ -252,7 +252,7 @@ export function OrbitBreadcrumbs({
   currentTitle,
   conversationEntry,
   onCloseChat,
-  onGoRoot,
+  onGoSpace,
   onCalm,
   onGoCluster,
   onSelectFace,
@@ -342,13 +342,13 @@ export function OrbitBreadcrumbs({
             onClick={() => {
               if (activeSpace.isLoose) {
                 if (level === "loose") onCalm();
-                else onGoRoot();
+                else onGoSpace(activeSpace.id);
                 return;
               }
               if (activeSpace.record) openBoard(activeSpace.record.id);
             }}
           >
-            {activeSpace.record && <SpaceIcon space={activeSpace.record} size={20} />}
+            <OrbitScopeIcon space={activeSpace} size={activeSpace.isLoose ? 16 : 20} />
             <span className="ob-crumb-label">{activeSpace.name}</span>
           </button>
         </>

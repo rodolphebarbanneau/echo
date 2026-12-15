@@ -534,11 +534,14 @@ describe("native thread visibility", () => {
       threadId: shared.id as ThreadId,
       spaceId: SPACE_A,
     });
-    const { summaries } = summarizeSidebar(
+    const { summaries, rootSummary } = summarizeSidebar(
       { ...state, actions: new Map([[action.id, action]]) },
       [
         shared,
         { ...managed, remoteWorking: true },
+        { ...loose, remoteWorking: true },
+        { ...loose, remoteWorking: true },
+        { ...internal, remoteWorking: true },
         { ...managed, id: "later", remoteWorking: true, snoozedUntil: "2099-01-02T00:00:00Z" },
         { ...managed, id: "done", remoteWorking: true, settledOverride: "settled" },
       ],
@@ -549,6 +552,8 @@ describe("native thread visibility", () => {
     const b = summaries.find((summary) => summary.space.id === SPACE_B);
     expect(a).toMatchObject({ working: 0, pending: 1, activity: { ask: 1, idle: 0, working: 0 } });
     expect(b).toMatchObject({ working: 1, pending: 0, activity: { ask: 0, idle: 0, working: 1 } });
+    expect(summaries.some(({ space }) => space.id === SPACE_C)).toBe(false);
+    expect(rootSummary).toEqual({ space: null, working: 2, goals: 0 });
   });
   it("preserves user choice for a shared project and never picks the first membership", () => {
     expect(resolveThreadSpaceId(state, shared)).toBe(SPACE_A);

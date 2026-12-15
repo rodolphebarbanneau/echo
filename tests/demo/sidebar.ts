@@ -334,7 +334,20 @@ export async function verifyNewThreadHover(page: Page) {
 
 export async function verifySidebarControls(page: Page, group: "spaces" | "goals") {
   const sidebar = page.locator("[data-app-sidebar]");
+  const card = sidebar.locator('button[data-sidebar-row="orchestrator"]');
   const pending = sidebar.locator('[data-sidebar-row="section:actions"]');
+  await card.waitFor();
+  assert.equal(await card.locator("[data-echo-card-line]").count(), 2);
+  assert.equal(await pending.locator(":scope > span:first-child").innerText(), "Actions");
+  assert.equal(
+    await card.locator('[aria-label^="Pending actions:"]').innerText(),
+    await pending.locator(":scope > span:last-of-type").innerText(),
+    "The Orchestrator badge should count the current queue",
+  );
+  await card.press("ArrowDown");
+  await pending.and(page.locator(":focus")).waitFor();
+  await page.keyboard.press("ArrowUp");
+  await card.and(page.locator(":focus")).waitFor();
   assert(
     await pending.evaluate((row) => {
       const sticky = row.closest(".sticky");
@@ -493,7 +506,11 @@ export async function verifySidebarBaseline({ page }: DemoSession, { sidebar }: 
     .filter({ hasText: "Configure staging canary" })
     .first();
   const actionId = (await action.getAttribute("data-sidebar-row"))!.slice("action:".length);
-  assert(!(await sidebar.getByText("Root", { exact: true }).count()), "Redundant Root selector");
+  assert.equal(
+    await sidebar.getByRole("button", { name: "Root", exact: true }).count(),
+    0,
+    "Redundant Root selector",
+  );
   assert(
     !(await sidebar.getByText("No projects yet", { exact: true }).count()),
     "Empty Projects footer",

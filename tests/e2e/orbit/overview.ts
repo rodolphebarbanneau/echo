@@ -416,6 +416,19 @@ export async function verifyOrbitSpaceArtwork(
           Math.abs(box.top + box.bottom - circle.top - circle.bottom) < 1;
       })()`);
       assert(fits, `Orbit ${icon.kind} should stay centered and inset inside its Space disc`);
+      if (icon.kind === "monogram") {
+        const singleBackground = await page.eval(`(() => {
+          const node = document.querySelector(${disc});
+          const frame = node?.querySelector('[data-space-icon="monogram"]');
+          const transparent = "rgba(0, 0, 0, 0)";
+          return frame?.textContent.trim() === "KE" &&
+            getComputedStyle(node).backgroundColor !== transparent &&
+            [frame, ...frame.querySelectorAll("*")].every(
+              el => getComputedStyle(el).backgroundColor === transparent
+            );
+        })()`);
+        assert(singleBackground, "Orbit monograms should only show the disc background");
+      }
     }
   } finally {
     await setIcon(null);

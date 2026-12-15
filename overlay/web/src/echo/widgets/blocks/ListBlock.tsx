@@ -28,9 +28,7 @@ export function ListBlock({
   readonly onNav: (action: WidgetNavAction) => void;
 }) {
   if (node.items.length === 0) {
-    return (
-      <p className="border-t border-border py-3 text-xs text-muted-foreground">Nothing to show.</p>
-    );
+    return <p className="pt-1 pb-2 text-xs text-muted-foreground">Nothing to show.</p>;
   }
 
   const keyedItems = assignStableKeys(
@@ -39,7 +37,7 @@ export function ListBlock({
   );
 
   return (
-    <ul className="divide-y divide-border border-t border-border">
+    <ul className="divide-y divide-border">
       {keyedItems.map(({ key, item }) => {
         const inner = (
           <div className="flex min-h-[38px] w-full items-center justify-between gap-3 py-2 text-left">
