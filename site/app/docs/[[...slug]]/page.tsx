@@ -38,7 +38,8 @@ export default async function Page(props: Props) {
               const image = (
                 <img className="guide-shot" src={src} alt={alt} loading="lazy" decoding="async" />
               );
-              return typeof src === "string" && src.startsWith("/screenshots/") ? (
+              return typeof src === "string" &&
+                (src.startsWith("/screenshots/") || src.startsWith("/illustrations/")) ? (
                 <ImageLink src={src} label={alt ?? "Echo"}>
                   {image}
                 </ImageLink>
