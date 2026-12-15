@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vite-plus/test";
+import { emptyEchoState } from "@echo/client/sync";
 import type {
   Action,
   ActionId,
@@ -6,8 +7,14 @@ import type {
   GoalId,
   IsoDateTime,
   ProjectId,
+  RunId,
+  SpaceId,
   ThreadId,
+  WorkerResult,
 } from "@echo/contracts";
+import { canRestartItem, decisionReports, reportItemKey, selectedItems } from "./reportItems";
+import { itemAction, itemProgress } from "../orchestrator/work";
+import { assistanceWorker, sharedTabs } from "./sharedBrowser";
 import {
   acceptsActionReply,
   actionDecision,
@@ -30,6 +37,7 @@ import {
   actionSettingsLink,
   actionKindPillClass,
   buildSnoozePresets,
+  canSnoozeAction,
   decisionHistoryLabel,
   formatActionResolution,
   formatResolvedAnswers,
@@ -71,6 +79,240 @@ function makeAction(id: string, overrides: Partial<Action> = {}): Action {
     ...overrides,
   };
 }
+
+describe("supervised browser handoff", () => {
+  const spaceId = "test" as SpaceId;
+  const environmentId = "local" as EnvironmentId;
+  const threadId = "helper" as ThreadId;
+  const action = makeAction("approved", {
+    spaceId,
+    environmentId,
+    status: "resolved",
+    resolution: { optionId: "approve" },
+    effect: {
+      kind: "launch_thread",
+      purpose: "helper",
+      environmentId,
+      projectId: "test" as ProjectId,
+      supervisedAssistance: true,
+      prompt: "Help",
+    },
+  });
+  const helper = {
+    threadId,
+    spaceId,
+    environmentId,
+    managed: true,
+    launchedByEcho: true,
+    purpose: "helper",
+    assistanceActionId: action.id,
+    autoFollowUps: 0,
+    reviewRound: 0,
+  } as const;
+  it("binds concurrent approvals and new worker questions to their exact helper", () => {
+    const other = {
+      ...helper,
+      threadId: "other" as ThreadId,
+      assistanceActionId: "earlier" as ActionId,
+    };
+    const workers = [other, helper];
+    expect(assistanceWorker(action, workers)).toBe(helper);
+    expect(
+      assistanceWorker(makeAction("question", { spaceId, environmentId, threadId }), workers),
+    ).toBe(helper);
+    expect(assistanceWorker({ ...action, status: "expired" }, workers)).toBeNull();
+    expect(assistanceWorker({ ...action, resolution: { optionId: "manual" } }, workers)).toBeNull();
+    for (const change of [
+      { managed: false },
+      { spaceId: "other" as SpaceId },
+      { environmentId: "remote" as EnvironmentId },
+    ]) {
+      expect(assistanceWorker(action, [{ ...helper, ...change }])).toBeNull();
+    }
+  });
+  it("requires a fresh list and a revealed, agent-owned tab in this thread, even for identical blank pages", () => {
+    const tab = {
+      threadId,
+      tabId: "right",
+      runtime: "server",
+      automationOwner: [environmentId, "mcp-session", threadId].join("\u0000"),
+      navStatus: { _tag: "Idle" },
+      canGoBack: false,
+      canGoForward: false,
+      updatedAt: "2026-01-01",
+    } as const;
+    const state = {
+      listLoaded: true,
+      serverEpoch: "connection",
+      closingTabIds: new Set(["closing"]),
+      suppressedTabIds: new Set(["closed"]),
+      sessions: {
+        manual: { ...tab, automationOwner: undefined, tabId: "manual" },
+        sibling: { ...tab, threadId: "different", tabId: "sibling" },
+        hidden: { ...tab, reveal: false, tabId: "hidden" },
+        closing: { ...tab, tabId: "closing" },
+        closed: { ...tab, tabId: "closed" },
+        desktop: { ...tab, runtime: "desktop" as const, tabId: "desktop" },
+        right: tab,
+      },
+    };
+    expect(sharedTabs(state, helper, "connection")).toEqual([tab]);
+    expect(sharedTabs({ ...state, listLoaded: false }, helper, "connection")).toEqual([]);
+    expect(sharedTabs(state, helper, "previous")).toEqual([]);
+    expect(sharedTabs({ ...state, serverEpoch: "fresh" }, helper, "fresh")).toEqual([tab]);
+    for (const fields of [
+      ["other", "mcp-session", threadId],
+      [environmentId, "mcp-session", "other"],
+      [environmentId, "", threadId],
+      [environmentId, " ", threadId],
+      [environmentId, "mcp-session", "extra", threadId],
+      ["session"],
+    ]) {
+      const sessions = { right: { ...tab, automationOwner: fields.join("\u0000") } };
+      expect(sharedTabs({ ...state, sessions }, helper, "connection")).toEqual([]);
+    }
+  });
+});
+
+describe("human decisions on worker reports", () => {
+  const spaceId = "project" as SpaceId;
+  const review = makeAction("review", {
+    spaceId,
+    kind: "review",
+    options: [{ id: "choice", label: "Stop" }],
+  });
+  const resolved: Action = {
+    ...review,
+    status: "resolved",
+    resolvedBy: "user",
+    resolution: { optionId: "choice" },
+  };
+  const task = { id: "task", kind: "task", text: "Check staging", canStop: true } as const;
+  const blocker = {
+    id: "blocked",
+    kind: "blocker",
+    text: "Check staging",
+    canStop: true,
+    disposition: { kind: "blocked", reference: review.id, reason: "Waiting", at: review.createdAt },
+  } as const;
+  const report: WorkerResult = {
+    id: "archived",
+    revision: 1,
+    spaceId,
+    environmentId: "laptop" as EnvironmentId,
+    threadId: "archived" as ThreadId,
+    runId: "run" as RunId,
+    title: "Check staging",
+    completedAt: review.createdAt,
+    handledAt: null,
+    attempts: 0,
+    summary: "",
+    outcome: "blocked",
+    truncated: false,
+    checkIds: [],
+    changes: [],
+    verification: [],
+    evidence: [],
+    items: [blocker, task, { ...task, id: "sibling" }],
+  };
+  const state = emptyEchoState();
+
+  it("links outstanding approvals without letting them stop report items", () => {
+    const item = { ...blocker, canStop: false };
+    for (const status of ["open", "snoozed"] as const) {
+      const approval = makeAction(review.id, { kind: "approval", status, spaceId });
+      const scoped = { ...state, actions: new Map([[approval.id, approval]]) };
+      expect(itemAction(scoped, report, item)).toBe(approval);
+      expect(itemAction(scoped, { ...report, spaceId: "other" as SpaceId }, item)).toBeNull();
+      expect(itemAction(scoped, { ...report, assignmentRevision: 7 }, item)).toBeNull();
+      expect(decisionReports(scoped, approval, [report])).toEqual([]);
+    }
+  });
+
+  it("keeps a resolved recovery closed while preserving ordinary dismissed notices", () => {
+    for (const dedupeKey of ["worker-recovery:run", "route-recovery:run"]) {
+      const recovery = makeAction("recovery", {
+        kind: "failed",
+        source: "engine",
+        status: "resolved",
+        dedupeKey,
+      });
+      expect(canReopenAction(recovery)).toBe(false);
+      expect(canReopenAction({ ...recovery, status: "dismissed" })).toBe(true);
+      expect(canReopenAction({ ...recovery, source: "orchestrator" })).toBe(true);
+    }
+  });
+
+  it("only offers explicitly linked work when answering, regardless of labels or topic", () => {
+    const reports = decisionReports(state, review, [
+      report,
+      { ...report, spaceId: "elsewhere" as SpaceId },
+      { ...report, assignmentRevision: 7 },
+      { ...report, items: [{ ...blocker, canStop: false }] },
+      { ...report, items: [{ ...blocker, kind: "decision" }] },
+    ]);
+    expect(reports).toEqual([{ ...report, items: [blocker] }]);
+    expect(selectedItems(review, reports, new Set())).toEqual([]);
+    expect(decisionReports(state, review, [report], true)).toEqual([]);
+    expect(decisionReports(state, { ...review, source: "t3_request" }, [report])).toEqual([]);
+    expect(decisionReports(state, { ...review, kind: "approval" }, [report])).toEqual([]);
+    expect(decisionReports(state, { ...resolved, resolvedBy: "echo" }, [report])).toEqual([]);
+  });
+
+  it("selects only the requested archived task and rejects stale or partial selections", () => {
+    const linked = itemAction(
+      { ...state, actions: new Map([[resolved.id, resolved]]) },
+      report,
+      blocker,
+    );
+    expect(linked).toBe(resolved);
+    expect(itemProgress(blocker, linked)).toBe("Still pending");
+    const reports = decisionReports(state, resolved, [report], true);
+    expect(reports[0]?.items.map((item) => item.id)).toEqual(["task", "sibling"]);
+    const checked = new Set([reportItemKey(reports[0]!, task)]);
+    expect(selectedItems(resolved, reports, checked)).toEqual([
+      { resultId: "archived", revision: 1, itemIds: ["task"] },
+    ]);
+    expect(selectedItems(resolved, [{ ...reports[0]!, revision: 2 }], checked)).toBeNull();
+    expect(selectedItems(resolved, reports, new Set([...checked, "unknown"]))).toBeNull();
+  });
+
+  it("restarts only the last stop under its original decision, without reopening that decision", () => {
+    const decision = {
+      actionId: review.id,
+      operation: "stop",
+      at: review.createdAt,
+      optionId: "choice",
+      label: "Stop",
+    } as const;
+    const stopped = {
+      ...task,
+      canStop: false,
+      disposition: { ...blocker.disposition, kind: "stopped" },
+      userDecisions: [decision],
+    };
+    expect(canRestartItem(resolved, stopped)).toBe(true);
+    expect(canRestartItem({ ...resolved, id: "other" as ActionId }, stopped)).toBe(false);
+    expect(canRestartItem(resolved, { ...stopped, userDecisions: [] })).toBe(false);
+    const restarted = {
+      ...task,
+      userDecisions: [decision, { ...decision, operation: "restart" as const }],
+    };
+    expect(canRestartItem(resolved, restarted)).toBe(false);
+    expect(decisionReports(state, resolved, [{ ...report, items: [restarted] }])[0]?.items).toEqual(
+      [restarted],
+    );
+    expect(
+      canReopenAction({
+        ...resolved,
+        resolution: {
+          optionId: "choice",
+          stopItems: [{ resultId: report.id, revision: 1, itemIds: [task.id] }],
+        },
+      }),
+    ).toBe(false);
+  });
+});
 
 describe("ActionView.logic", () => {
   it("links engine notices to the right settings without trusting thread text", () => {
@@ -321,6 +563,26 @@ describe("ActionView.logic", () => {
   });
 
   describe("buildSnoozePresets", () => {
+    it("keeps ordinary snooze shortcuts available while supervised consent is time-limited", () => {
+      const launch = {
+        kind: "launch_thread",
+        environmentId: "laptop" as EnvironmentId,
+        projectId: "work" as ProjectId,
+        purpose: "helper",
+        prompt: "Check setup",
+      } as const;
+      for (const status of ["open", "snoozed"] as const) {
+        const approval = makeAction("launch", { status, effect: launch });
+        expect(canSnoozeAction(approval)).toBe(true);
+        expect(canSnoozeAction({ ...approval, effect: null })).toBe(true);
+        expect(
+          canSnoozeAction({ ...approval, effect: { ...launch, supervisedAssistance: true } }),
+        ).toBe(false);
+      }
+      expect(canSnoozeAction(makeAction("expired", { status: "expired" }))).toBe(false);
+      expect(canSnoozeAction(null)).toBe(false);
+    });
+
     it("includes 30m, 2h, this evening, tomorrow morning, and next week before 18:00", () => {
       // Monday, May 11, 2026 at 10:15 local time
       const morning = new Date(2026, 4, 11, 10, 15, 0, 0);

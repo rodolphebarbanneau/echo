@@ -10,7 +10,7 @@ import {
 import * as Rpc from "effect/rpc/Rpc";
 import * as RpcGroup from "effect/rpc/RpcGroup";
 import * as Schema from "effect/Schema";
-import { Action, ActionResolution } from "./action.ts";
+import { Action, ActionResolution, ReportItemSelection } from "./action.ts";
 import {
   Board,
   BoardLayoutCommit,
@@ -109,6 +109,8 @@ export class EchoRpcError extends Schema.TaggedError<
 
 export const EchoHello = Schema.Struct({
   serverVersion: Schema.String,
+  /** Host clock at handshake, for displaying time-limited offers on remote devices. */
+  serverTimeMs: Schema.optionalKey(NonNegativeInt),
   feedEpoch: Schema.optionalKey(Schema.String),
   apiVersion: Schema.Int,
   capabilities: Schema.Array(EchoCapability),
@@ -285,6 +287,7 @@ export const ECHO_RPC_METHODS = {
   orchestratorEnsureThread: "echo.orchestrator.ensureThread",
   orchestratorWork: "echo.orchestrator.work",
   orchestratorControlWorker: "echo.orchestrator.worker.control",
+  orchestratorControlReportItems: "echo.orchestrator.reportItems.control",
   orchestratorControlAutomation: "echo.orchestrator.automation.control",
   orchestratorSetWorkerRuntimeMode: "echo.orchestrator.worker.setRuntimeMode",
   orchestratorHistory: "echo.orchestrator.history",
@@ -375,6 +378,7 @@ export const ECHO_RPC_REQUIRED_SCOPES: Record<EchoRpcMethod, AuthEnvironmentScop
   [ECHO_RPC_METHODS.orchestratorEnsureThread]: AuthOrchestrationOperateScope,
   [ECHO_RPC_METHODS.orchestratorWork]: AuthOrchestrationReadScope,
   [ECHO_RPC_METHODS.orchestratorControlWorker]: AuthOrchestrationOperateScope,
+  [ECHO_RPC_METHODS.orchestratorControlReportItems]: AuthOrchestrationOperateScope,
   [ECHO_RPC_METHODS.orchestratorControlAutomation]: AuthOrchestrationOperateScope,
   [ECHO_RPC_METHODS.orchestratorSetWorkerRuntimeMode]: AuthSettingsWriteScope,
   [ECHO_RPC_METHODS.orchestratorHistory]: AuthOrchestrationReadScope,
@@ -856,6 +860,18 @@ export const EchoRpcs = RpcGroup.make(
     success: Schema.Struct({ accepted: Schema.Boolean }),
     error: EchoRpcError,
   }),
+  Rpc.make(ECHO_RPC_METHODS.orchestratorControlReportItems, {
+    payload: Schema.Struct({
+      mutationId: ClientMutationId,
+      spaceId: SpaceId,
+      actionId: ActionId,
+      optionId: TrimmedNonEmptyString,
+      ...ReportItemSelection.fields,
+      operation: Schema.Literals(["stop", "restart"]),
+    }),
+    success: Schema.Struct({ revision: NonNegativeInt }),
+    error: EchoRpcError,
+  }),
   Rpc.make(ECHO_RPC_METHODS.orchestratorSetWorkerRuntimeMode, {
     payload: Schema.Struct({
       mutationId: ClientMutationId,
@@ -873,6 +889,8 @@ export const EchoRpcs = RpcGroup.make(
     payload: Schema.Struct({
       spaceId: Schema.NullOr(SpaceId),
       resultId: Schema.optionalKey(TrimmedNonEmptyString),
+      actionId: Schema.optionalKey(ActionId),
+      includePending: Schema.optionalKey(Schema.Boolean),
     }),
     success: OrchestratorWork,
     error: EchoRpcError,

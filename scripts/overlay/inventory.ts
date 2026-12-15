@@ -2,6 +2,8 @@ import * as Fs from "node:fs";
 import * as Path from "node:path";
 import { execFileSync } from "node:child_process";
 
+export const PATCH_LIMITS = { files: 20, changedLines: 1845 } as const;
+
 type CopySpec = { from: string; to: string };
 export interface OverlayManifest {
   upstreamPin: string;

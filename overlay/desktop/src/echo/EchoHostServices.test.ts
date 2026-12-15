@@ -86,6 +86,10 @@ it("rotates independent per-host credentials and never reuses a primary home", a
       (await Effect.runPromise(one.currentBootstrapToken!)) === one.bootstrap.desktopBootstrapToken,
     ).toBe(true);
     expect(one.bootstrap.host).toEqual("127.0.0.1");
+    for (const { bootstrap } of [one, two]) {
+      expect(bootstrap.desktopBrowserFd).toBeUndefined();
+      expect(bootstrap.desktopBrowserControlFd).toBeUndefined();
+    }
     expect(one.args).toEqual(["fixture", "--bootstrap-fd", "3"]);
   } finally {
     NodeFS.rmSync(dir, { recursive: true, force: true });

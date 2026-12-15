@@ -246,6 +246,15 @@ index 0168e41f..712a37a2 100644
        searchTerms: ["new thread", "project", "pick", "choose", "select"],
        title: gt`New thread in...`,
        icon: <SquarePenIcon className={ITEM_ICON_CLASS} />,
+@@ -1612,7 +1635,7 @@ function OpenCommandPaletteDialog(props: {
+       value: "action:triage",
+       searchTerms: ["triage", "bug", "issue", "report", "broken", "debug", "help", "support"],
+       title: gt`Triage an issue`,
+-      description: gt`An agent investigates a T3 Code problem and helps file an issue`,
++      description: gt`An agent investigates an Echo problem and helps file an issue`,
+       icon: <BugIcon className={ITEM_ICON_CLASS} />,
+       run: () => startTriage(triageEnvironmentId),
+     });
 @@ -1924,7 +1947,7 @@ function OpenCommandPaletteDialog(props: {
        openAddProjectFlow();
      },
@@ -684,7 +693,7 @@ index f07028a..c535eb3 100644
    });
  });
 diff --git a/apps/web/src/shortcuts/chatRouteCommands.ts b/apps/web/src/shortcuts/chatRouteCommands.ts
-index 5c0cea1..9363a8a 100644
+index 5c0cea1..6363bb4 100644
 --- a/apps/web/src/shortcuts/chatRouteCommands.ts
 +++ b/apps/web/src/shortcuts/chatRouteCommands.ts
 @@ -41,6 +41,7 @@ import { selectThreadTerminalUiState, useTerminalUiStateStore } from "../termina
@@ -704,6 +713,15 @@ index 5c0cea1..9363a8a 100644
        "chat.newLocal": startNewLocal,
        "chat.newWithoutProject": (event) => {
          const { activeThread, activeDraftThread } = readThreadContext();
+@@ -197,7 +198,7 @@ export function installChatRouteCommands(router: AnyRouter): () => void {
+             stackedThreadToast({
+               type: "info",
+               title: m(msg("Preview is desktop-only")),
+-              description: m(msg("Open T3 Code in the desktop app to use the in-app preview.")),
++              description: m(msg("Open Echo in the desktop app to use the in-app preview.")),
+             }),
+           );
+           return;
 @@ -216,7 +217,7 @@ export function installChatRouteCommands(router: AnyRouter): () => void {
          claim(event);
          dispatchPreviewAction("find");

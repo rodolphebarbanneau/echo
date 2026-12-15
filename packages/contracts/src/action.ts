@@ -8,6 +8,7 @@ import {
   GoalCheckId,
   GoalId,
   IsoDateTime,
+  NonNegativeInt,
   ThreadId,
   TrimmedNonEmptyString,
 } from "./ids.ts";
@@ -99,8 +100,20 @@ export const ActionRecommendation = Schema.Struct({
 });
 export type ActionRecommendation = typeof ActionRecommendation.Type;
 
+export const ReportItemSelection = Schema.Struct({
+  resultId: TrimmedNonEmptyString,
+  revision: NonNegativeInt,
+  itemIds: Schema.Array(TrimmedNonEmptyString).check(
+    Schema.isMinLength(1),
+    Schema.isMaxLength(256),
+  ),
+});
+export type ReportItemSelection = typeof ReportItemSelection.Type;
+
 export const ActionResolution = Schema.Struct({
   optionId: Schema.optionalKey(Schema.String),
+  /** Exact report items the user selected when applying this decision. */
+  stopItems: Schema.optionalKey(Schema.Array(ReportItemSelection).check(Schema.isMinLength(1))),
   answers: Schema.optionalKey(Schema.Record(Schema.String, Schema.String)),
   note: Schema.optionalKey(Schema.String),
   rationale: Schema.optionalKey(Schema.String),
@@ -175,6 +188,52 @@ export const Action = Schema.Struct({
   resolvedAt: Schema.NullOr(IsoDateTime),
 });
 export type Action = typeof Action.Type;
+
+export const ASSISTANCE_TTL_MS = 15 * 60_000;
+
+/** Supervised consent runs from creation, including time spent snoozed or offline. */
+export function assistanceExpiresAt(action: Pick<Action, "createdAt" | "effect">): number | null {
+  return action.effect?.kind === "launch_thread" && action.effect.supervisedAssistance
+    ? Date.parse(action.createdAt) + ASSISTANCE_TTL_MS
+    : null;
+}
+
+export function assistanceWindowClosed(deadline: number, now: number): boolean {
+  // Fail closed on invalid dates and a clock that moved behind the request.
+  return !(now >= deadline - ASSISTANCE_TTL_MS && now < deadline);
+}
+
+/** A recovery choice already resumed or retired the work it concerned. */
+export function isResolvedRecovery(action: Action): boolean {
+  return (
+    action.status === "resolved" &&
+    action.source === "engine" &&
+    (action.dedupeKey.startsWith("worker-recovery:") ||
+      action.dedupeKey.startsWith("route-recovery:"))
+  );
+}
+
+/** Only explicit choices on ordinary coordinator questions can carry a report stop. */
+export function isReportDecision(action: Action): boolean {
+  return (
+    action.spaceId !== null &&
+    action.source === "orchestrator" &&
+    (action.kind === "review" || action.kind === "input") &&
+    !action.dedupeKey.startsWith("goal_proposal:") &&
+    !action.proposal &&
+    !action.deliveryId &&
+    !action.effect &&
+    action.steps.length === 0 &&
+    action.options.length > 0 &&
+    !action.options.some((option) => option.effect) &&
+    new Set(action.options.map((option) => option.id)).size === action.options.length &&
+    (action.status === "open" ||
+      action.status === "snoozed" ||
+      (action.status === "resolved" &&
+        action.resolvedBy === "user" &&
+        action.options.some((option) => option.id === action.resolution?.optionId)))
+  );
+}
 
 /** Keep the same context on newly captured requests and previously saved
  * Actions. Match complete blocks, including commands spanning blank lines.

@@ -16,7 +16,12 @@ import {
 } from "@t3tools/contracts";
 import type { WidgetSlug } from "@echo/contracts";
 import { WORKER_REPORT_JSON_SCHEMA, WORKER_REPORT_SCHEMA_TAG } from "@echo/contracts";
-import { isWakeNotDelivered, OrchestrationEngine, WakeNotDeliveredError } from "@echo/server";
+import {
+  isWakeNotDelivered,
+  OrchestrationEngine,
+  supervisedBrowserThreadId,
+  WakeNotDeliveredError,
+} from "@echo/server";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -974,7 +979,7 @@ describe("EchoHostLive security & bridge helpers", () => {
           Effect.sync(() => {
             launches.push(input);
             return {
-              threadId: workerThread,
+              threadId: input.threadId ?? workerThread,
               projection: {
                 runs: [
                   {
@@ -1120,6 +1125,7 @@ describe("EchoHostLive security & bridge helpers", () => {
           } as const;
           const receipt = await host.executeMasterEffect!(worker, "start");
           expect(receipt).toEqual({ threadId: workerThread, runId: "initial" });
+          expect(launches[0]?.threadId).toBeUndefined();
           expect(launches[0]?.initialMessage).toEqual({
             messageId: "msg_start",
             text: worker.prompt,
@@ -1128,6 +1134,17 @@ describe("EchoHostLive security & bridge helpers", () => {
           });
           await host.executeMasterEffect!({ ...worker, purpose: "review" }, "review");
           expect(launches[1]?.initialMessage?.outputSchema).toBeUndefined();
+          const assistance = await host.executeMasterEffect!(
+            {
+              ...worker,
+              purpose: "helper",
+              supervisedAssistance: true,
+              runtimeMode: "approval-required",
+            },
+            "open-browser",
+          );
+          expect(launches[2]?.threadId).toBe(supervisedBrowserThreadId("open-browser"));
+          expect(assistance.threadId).toBe(launches[2]?.threadId);
           for (activeWorker of [false, true]) {
             const result = await host.executeMasterEffect!(
               {

@@ -11,6 +11,7 @@ import {
   contractChanges,
   inspectOverlay,
   nativeTree,
+  PATCH_LIMITS,
   type Inventory,
   type OverlayManifest,
 } from "./inventory.ts";
@@ -48,8 +49,10 @@ function verifyNativeFiles(manifest: OverlayManifest, command: string) {
 
 function readPatches(manifest: OverlayManifest) {
   let totalChangedLines = 0;
-  if (manifest.patches.length > 20) {
-    throw new Error(`Patch budget exceeded: ${manifest.patches.length} > 20 patches`);
+  if (manifest.patches.length > PATCH_LIMITS.files) {
+    throw new Error(
+      `Patch budget exceeded: ${manifest.patches.length} > ${PATCH_LIMITS.files} patches`,
+    );
   }
   const patches = manifest.patches.map((relPatch) => {
     const patchPath = Path.join(REPO_ROOT, relPatch);
@@ -64,7 +67,7 @@ function readPatches(manifest: OverlayManifest) {
     }
     return { relPatch, patchText };
   });
-  const lineBudget = 1770;
+  const lineBudget = PATCH_LIMITS.changedLines;
   if (totalChangedLines > lineBudget) {
     throw new Error(`Patch budget exceeded: ${totalChangedLines} > ${lineBudget} changed lines`);
   }

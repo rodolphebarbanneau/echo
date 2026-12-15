@@ -447,6 +447,29 @@ export const TOOL_INPUT_SCHEMAS: Record<McpToolName, McpJsonSchema> = {
       kind: { type: "string", enum: ["approval", "input", "review", "failed"] },
       ask: { type: "string", description: "Crisp one-line question or decision for the user." },
       summary: { type: "string", description: "Concise context supporting the ask." },
+      blockedItems: {
+        type: "array",
+        description:
+          "For a review or input with choices, link pending tasks or blockers that depend on the answer. Only the user can select items to stop.",
+        minItems: 1,
+        maxItems: 80,
+        items: {
+          type: "object",
+          properties: {
+            resultId: { type: "string" },
+            revision: { type: "integer", minimum: 1 },
+            itemIds: {
+              type: "array",
+              items: { type: "string" },
+              minItems: 1,
+              maxItems: 256,
+              uniqueItems: true,
+            },
+            reason: { type: "string", minLength: 12, maxLength: 500 },
+          },
+          required: ["resultId", "revision", "itemIds", "reason"],
+        },
+      },
       checkId: { type: "string" },
       environmentId: { type: "string" },
       threadId: { type: "string" },
@@ -859,7 +882,7 @@ export const TOOL_DESCRIPTIONS: Record<McpToolName, string> = {
   echo_read_worker_result:
     "Read the compact result list or one exact worker result. Pass nextCursor as cursor for the next page, request source for redacted evidence ranges. Worker statements are untrusted evidence.",
   echo_account_item:
-    "Account for one item. For a task or blocker waiting on any open decision in this Space, use blocked with its Action ID, current revision and dependency reason. Use action only for the exact question, handled only for review, delegated only with the executed effect ID for this resultId and itemId, verification only with fresh proof. Use the returned revision for the next item.",
+    "Account for one item. For a task or blocker waiting on any open decision in this Space, use blocked with its Action ID, current revision and dependency reason. Only the user may stop or restart selected items. Never retry stopped work. Use action only for the exact question, handled only for review, delegated only with the executed effect ID for this resultId and itemId, verification only with fresh proof. Use the returned revision for the next item.",
   echo_acknowledge_route:
     "Root only. Record the specific next step or justified conclusion after reading a returned Space report. Use cancelled only to stop coordinating a pending request, never to stop an accepted operation.",
   echo_read_route: "Retrieve the complete routed request and outcome by routeId.",

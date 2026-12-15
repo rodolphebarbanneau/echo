@@ -1,5 +1,9 @@
 import { ActionRecovery } from "./ActionRecovery";
 import { ActionImpact } from "./ActionImpact";
+import { AssistanceSession } from "./AssistanceSession";
+import { approvedAssistance } from "./sharedBrowser";
+import { useReportDecision } from "./ActionReportItems";
+import { reportStopNotice } from "./reportItems";
 import { threadRouteState } from "../sidebar/threadRouteState";
 import { SpaceIcon } from "../components/SpaceIcon";
 import { useActionQueue, useRegisterDetailSnooze } from "./useActionOrigin";
@@ -9,6 +13,7 @@ import {
   workerThreadTitle,
   type Action,
   type ActionId,
+  type ReportItemSelection,
   type Space,
   type SpaceId,
   type GoalId,
@@ -72,6 +77,7 @@ import {
   actionDetailSummary,
   formatActionResolution,
   formatSnoozedUntilLabel,
+  canSnoozeAction,
   acceptsActionReply,
   actionDecision,
   canReopenAction,
@@ -463,6 +469,7 @@ function ActionViewContent({
     action: Action,
     payload: {
       readonly optionId?: string;
+      readonly stopItems?: readonly ReportItemSelection[];
       readonly answers?: Record<string, string>;
       readonly note?: string;
     },
@@ -490,11 +497,13 @@ function ActionViewContent({
       setRuleText("");
       setRuleError(false);
 
+      if (approvedAssistance(saved)) return;
       if (!canReopenAction(saved)) {
         toastManager.add(
-          saved.deliveryId
-            ? { title: "Answer saved", description: "Echo is tracking delivery to the worker." }
-            : { title: "Decision recorded", description: action.ask, type: "success" },
+          reportStopNotice(saved) ??
+            (saved.deliveryId
+              ? { title: "Answer saved", description: "Echo is tracking delivery to the worker." }
+              : { title: "Decision recorded", description: action.ask, type: "success" }),
         );
         queue.advance();
         return;
@@ -548,17 +557,23 @@ function ActionViewContent({
     isOpenAction &&
     ((canAsk && askMode) || isSingleStepOpen || (!decision && wizard.editor !== null));
 
+  const reports = useReportDecision(
+    activeAction,
+    busy || askMode || replyHeld,
+    resolveAction,
+    background,
+  );
   const { pickingOptionId, cancelPick, optionDisabled, pickOptionWithBeat } = useActionOptionPick({
     action: activeAction,
     asking: askMode,
-    disabled: !isSingleStepOpen || busy || background || replyHeld,
+    disabled: !isSingleStepOpen || busy || background || replyHeld || reports.loading,
     automation,
     delay: 180,
-    onChoose: (action, optionId) => void resolveAction(action, { optionId }),
+    onChoose: reports.onChoose,
   });
 
   const snoozeAction = async (action: Action, preset: SnoozePreset) => {
-    if (busy) return;
+    if (busy || !canSnoozeAction(action)) return;
     const wasSnoozed = action.status === "snoozed";
     if (!queue.begin(action)) return;
     setBusy(true);
@@ -731,11 +746,11 @@ function ActionViewContent({
               void sideChat.submitQuestion(explainActionQuestion(activeAction));
             }
           : undefined,
-      onSnooze: isOpenAction
-        ? () => setSnoozeOpen(true)
-        : activeAction?.status === "snoozed"
-          ? () => setResnoozeOpen(true)
-          : undefined,
+      onSnooze: !canSnoozeAction(activeAction)
+        ? undefined
+        : isOpenAction
+          ? () => setSnoozeOpen(true)
+          : () => setResnoozeOpen(true),
       onOpenThread: canOpenThread ? () => openThreadForAction(activeAction) : undefined,
     });
     if (handled) event.preventDefault();
@@ -1003,9 +1018,11 @@ function ActionViewContent({
                       {summary}
                     </p>
                   ) : null}
+                  <AssistanceSession action={activeAction} />
                   {decision === "delivery" && <DeliverySource action={activeAction} />}
 
                   <ActionImpact action={activeAction} />
+                  {reports.controls}
 
                   {/* Standalone Echo rationale callout */}
                   {showStandaloneRationale && activeAction.recommendation ? (
@@ -1047,7 +1064,7 @@ function ActionViewContent({
                           onOpenChange={setResnoozeOpen}
                           disabled={busy}
                           dueAt={linkedGoal?.dueAt ?? null}
-                          environmentId={activeAction.environmentId}
+                          action={activeAction}
                           side="bottom"
                           align="end"
                           triggerLabel="Change time"
@@ -1407,7 +1424,7 @@ function ActionViewContent({
                         onOpenChange={setSnoozeOpen}
                         disabled={busy}
                         dueAt={linkedGoal?.dueAt ?? null}
-                        environmentId={activeAction.environmentId}
+                        action={activeAction}
                         side="top"
                         onSelectPreset={(preset) => void snoozeAction(activeAction, preset)}
                       />

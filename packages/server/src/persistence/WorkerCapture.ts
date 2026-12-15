@@ -128,6 +128,33 @@ export class WorkerCapture {
     runId?: RunId,
     sourceRevision?: number,
   ) {
+    if (
+      this.db
+        .prepare("SELECT 1 FROM worker_capture_archive WHERE environment_id=? AND thread_id=?")
+        .get(owner.environmentId, owner.threadId)
+    )
+      return false;
+    return this.ownsRun(owner, projectId, runId, sourceRevision);
+  }
+
+  /** Archiving a native thread revokes access to its source. Already recorded
+   * report items still belong to their original Space and assignment. */
+  ownsReport(
+    owner: ThreadAssignment,
+    runId: RunId,
+    projectId?: ProjectId,
+    purpose: "access" | "recovery" = "access",
+  ) {
+    return this.ownsRun(owner, projectId, runId, undefined, purpose);
+  }
+
+  private ownsRun(
+    owner: ThreadAssignment,
+    projectId?: ProjectId | null,
+    runId?: RunId,
+    sourceRevision?: number,
+    purpose: "access" | "recovery" = "access",
+  ) {
     const { environmentId, threadId, spaceId } = owner;
     const environment = this.store.fleet.getEnvironment(environmentId);
     const current = this.store.getThreadAssignment(environmentId, threadId);
@@ -135,12 +162,15 @@ export class WorkerCapture {
       current?.revision !== owner.revision ||
       current.spaceId !== spaceId ||
       !environment ||
-      environment.status !== "connected" ||
+      // An existing recovery can retain or release a local queue entry while
+      // disconnected. Reading its contents or dispatching still requires access.
+      (environment.status !== "connected" &&
+        !(
+          purpose === "recovery" &&
+          (environment.status === "retrying" || environment.status === "auth_failed")
+        )) ||
       (environment.role === "worker" && !environment.scopes.includes(AuthOrchestrationReadScope)) ||
-      (spaceId && this.store.getSpace(spaceId)?.status !== "active") ||
-      this.db
-        .prepare("SELECT 1 FROM worker_capture_archive WHERE environment_id=? AND thread_id=?")
-        .get(environmentId, threadId)
+      (spaceId && this.store.getSpace(spaceId)?.status !== "active")
     )
       return false;
     if (environment.role === "master" && this.store.internalThreadIds().has(threadId)) return false;

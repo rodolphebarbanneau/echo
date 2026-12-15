@@ -7,6 +7,9 @@
     { "from": "packages/server", "to": "packages/echo-server" },
     { "from": "packages/client", "to": "packages/echo-client" },
     { "from": "packages/widget-sdk", "to": "packages/echo-widget-sdk" },
+    { "from": "overlay/contracts/echoDesktopBridge.ts", "to": "packages/contracts/src/echoDesktopBridge.ts" },
+    { "from": "overlay/branding/branding.ts", "to": "apps/web/src/branding.ts" },
+    { "from": "overlay/web/src/threadNotifications.ts", "to": "apps/web/src/threadNotifications.ts" },
     { "from": "overlay/server/src/echo", "to": "apps/server/src/echo" },
     { "from": "overlay/web/src/echo", "to": "apps/web/src/echo" },
     { "from": "overlay/web/src/components/chat/EchoComposerOptions.browser.test.tsx", "to": "apps/web/src/components/chat/EchoComposerOptions.browser.test.tsx" },
@@ -85,6 +88,7 @@
     "overlay/patches/14-scheduled-tasks.patch",
     "overlay/patches/15-worker-navigation.patch",
     "overlay/patches/16-execution-roles.patch",
+    "overlay/patches/17-supervised-browser.patch",
     "overlay/patches/18-machine-settings.patch",
     "overlay/patches/20-device-renewal.patch"
   ],

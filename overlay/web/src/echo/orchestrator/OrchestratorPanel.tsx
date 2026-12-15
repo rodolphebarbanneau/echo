@@ -1,4 +1,5 @@
 import { msg } from "gt-react";
+import { HelperBrowser } from "../actions/AssistanceSession";
 import { ComposerHost, type ComposerControls } from "./composerHost";
 import {
   AutomationStatusBanner,
@@ -599,6 +600,7 @@ export function EchoOrchestratorSurface({ threadRef }: { readonly threadRef: Sco
       data-echo-thread-surface=""
       className="flex h-full min-h-0 flex-1 flex-col overflow-hidden bg-background"
     >
+      <HelperBrowser threadRef={threadRef} />
       <EchoOrchestratorBody hostRef={threadRef} />
     </div>
   );

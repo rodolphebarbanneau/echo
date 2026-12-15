@@ -11,7 +11,7 @@ Use a native component, store selector, command or lifecycle callback first. Web
 | 01, 03, 10 | Initialize the selected workspace, default route, Orbit and background navigation | Workspace and Orbit scenarios |
 | 02, 09, 12, 15 | Scope native threads and projects, new-thread destinations, appearance and worker navigation | Sidebar, command palette, thread layout and shortcut tests |
 | 04, 11 | Link an existing conversation to its Space and expose Echo actions in the native composer | Thread strip, composer and action scenarios |
-| 05, 16, 20 | Mount authenticated RPC and events, restrict execution roles, renew device access | Server route, enrollment and revocation tests |
+| 05, 16, 17, 20 | Mount authenticated RPC and events, restrict execution roles and supervised browsers, renew device access | Server route, viewer visibility, enrollment and revocation tests |
 | 06, 08 | Select app identity in the shell and native product marks | Branding check, packaged app smoke |
 | 07 | Host lifecycle, update channel, login, preload and IPC | Desktop registry, packaging and workspace tests |
 | 13, 18 | Embed Echo in the existing settings navigation and machine controls | Settings and workspace scenarios |
@@ -25,12 +25,13 @@ Use a native component, store selector, command or lifecycle callback first. Web
 - **DesktopApplicationMenu.** Echo owns the application menu, update actions and product links. Review accelerators, platform roles and window commands against upstream.
 - **`_chat`, `welcome`, `connect` and `connect-agent` routes.** These route entry points select and initialize an Echo workspace and its provider flow. Recheck native loader, pairing and route guard changes with fresh and existing profiles.
 - **`_chat.settings.about`.** Echo exposes its own versions, release channel and updater controls. Verify the About scenario and updater tests.
+- **threadNotifications and branding.** Echo shares one badge and sound adapter across native threads and Actions. Check upstream notification modes, media, tag semantics and browser badge tests. The branding module owns the Echo version, stage, downloads and attribution.
 - **T3AppIcon, T3Wordmark, manifests, icons, fonts and installer art.** Echo supplies product identity where native packaging selects channel-specific resources. Keep asset generation, licenses, accessibility and installed application checks together.
 - **Package manifests, lockfile and desktop packager.** Generate dependency changes from the manifest. The installer uses a frozen lock. Review each desktop transformation against the pinned source, including signing, entitlements and application IDs. A transformation must match its expected number of sites.
 
 ## Reviewing an upstream update
 
-1. Run `npm run --silent overlay:inventory` and save the JSON outside the source tree. It lists counts, per-file changes, replacement sizes, selector dependencies, imports and ordered overlaps. Treat copied sources and installer transforms as part of the cost. The limits remain 20 patches and 1,770 changed lines.
+1. Run `npm run --silent overlay:inventory` and save the JSON outside the source tree. It lists counts, per-file changes, replacement sizes, selector dependencies, imports and ordered overlaps. Treat copied sources and installer transforms as part of the cost. The limits are 20 patches and 1,845 changed lines. Alpha 14 adds 60 lines for Echo's notification settings, activation errors, browser notices and sign-in prompts, plus 15 to recheck supervised browser access before delayed input.
 2. Run `npm run sync:upstream -- pin` for the control. Use `stable`, `nightly`, a tag or a full commit to test a candidate in isolation. Read `.build/upstream-<candidate>.txt` and the command log. Nightly drift is advisory. Changed reviewed inputs stop installation and report patch conflicts in manifest order.
 3. For an intentional upgrade, compare the affected upstream files at both commits. Port any fixes to owned files, retire superseded patches and adapt only the remaining seams. Update the submodule and manifest together on the upgrade branch. Regenerate the workspace lock with the pinned package manager if dependencies changed.
 4. Inspect `npm run --silent overlay:inventory -- --contract` against the checked-in JSON. Update the reviewed input hashes only after accounting for each change. Compare imports, changed lines, native files, packaging work and elapsed verification time with step 1.

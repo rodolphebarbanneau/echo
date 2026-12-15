@@ -3,11 +3,14 @@ import * as Schema from "effect/Schema";
 import {
   ECHO_RPC_METHODS,
   EchoRpcError,
+  ReportItemSelection,
+  isReportDecision,
   OrchestratorProfile,
   RootBudgets,
   RootModelOverride,
   profileFromSelection,
   orchestratorUserPrompt,
+  type ActionId,
   type SpaceId,
   type EnvironmentId,
   type RunId,
@@ -37,6 +40,7 @@ import {
 const decodeOrchestratorProfile = Schema.decodeUnknownSync(OrchestratorProfile);
 const decodeRootModel = Schema.decodeUnknownSync(RootModelOverride);
 const decodeRootBudgets = Schema.decodeUnknownSync(RootBudgets);
+const isReportItemSelection = Schema.is(ReportItemSelection);
 
 interface OrchestratorServices {
   readonly gateway: T3Gateway;
@@ -199,14 +203,70 @@ export function createOrchestratorHandlers({
       return { accepted: true };
     },
 
+    [ECHO_RPC_METHODS.orchestratorControlReportItems]({ actor, commit, payload }) {
+      const spaceId = requireRpcString(payload, "spaceId") as SpaceId;
+      const actionId = requireRpcString(payload, "actionId") as ActionId;
+      const optionId = requireRpcString(payload, "optionId");
+      const operation = requireRpcString(payload, "operation");
+      const selection = {
+        resultId: payload.resultId,
+        revision: payload.revision,
+        itemIds: payload.itemIds,
+      };
+      if (!isReportItemSelection(selection) || (operation !== "stop" && operation !== "restart"))
+        throw new EchoRpcError({ code: "invalid_input", reason: "Select current report items." });
+      requireActiveSpace(store, spaceId);
+      const inbox = wakeDispatcher.inbox;
+      const result = commit(() => {
+        const action = store.actions.getAction(actionId);
+        const resolution = action?.resolution;
+        if (action?.spaceId !== spaceId || resolution?.optionId !== optionId)
+          throw new EchoRpcError({
+            code: "conflict",
+            reason: "The decision changed. Refresh and choose a current decision.",
+          });
+        const receipt = inbox.applyReportDecision(actor, action, selection, operation);
+        if (operation === "stop") {
+          // Keep the original reply and timestamp. Record the links added
+          // later so the decision remains visible after a single-item restart.
+          const stopItems = [...(resolution.stopItems ?? []), selection];
+          store.actions.updateAction(actor, {
+            ...action,
+            resolution: { ...resolution, stopItems },
+          });
+        }
+        return receipt;
+      });
+      if (operation === "restart") inbox.recover();
+      return result;
+    },
+
     [ECHO_RPC_METHODS.orchestratorWork]({ payload, user }) {
       const spaceId = requireScope(payload);
       if (spaceId) requireActiveSpace(store, spaceId);
       const policy = spaceId ? store.getPolicy(spaceId) : { budgets: store.getRootBudgets() };
       const inbox = wakeDispatcher.inbox;
+      const action =
+        payload.actionId === undefined
+          ? undefined
+          : store.actions.getAction(requireRpcString(payload, "actionId") as ActionId);
+      if (
+        action === null ||
+        (action &&
+          (action.spaceId !== spaceId ||
+            !isReportDecision(action) ||
+            payload.resultId !== undefined)) ||
+        (payload.includePending === true && action?.status !== "resolved")
+      )
+        throw new EchoRpcError({
+          code: "invalid_input",
+          reason: "Choose a report decision in this Space.",
+        });
       const results = inbox.activity(
         spaceId,
         typeof payload.resultId === "string" ? payload.resultId : undefined,
+        action,
+        payload.includePending === true,
       );
       const canChangeMode = permissions.forWork(user, spaceId);
       const workers = store.activeWorkers(spaceId).flatMap((t) => {

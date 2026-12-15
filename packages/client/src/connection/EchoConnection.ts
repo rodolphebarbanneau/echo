@@ -1,13 +1,19 @@
 // oxlint-disable effecttsgo/global-fetch, effecttsgo/global-timers, effecttsgo/crypto-random-uuid -- Browser transport owns the fetch and reconnect lifecycle outside an Effect runtime.
 import {
+  ASSISTANCE_TTL_MS,
+  assistanceExpiresAt,
   ECHO_API_VERSION,
   ECHO_RPC_METHODS,
+  type Action,
+  type ActionId,
   type ClientMutationId,
   EchoHello,
   type EchoRpcMethod,
   type EchoSnapshot,
   EchoSyncEvent,
+  type IsoDateTime,
 } from "@echo/contracts";
+import * as DateTime from "effect/DateTime";
 import * as Schema from "effect/Schema";
 import { applySyncEvent, emptyEchoState, type EchoClientState } from "../sync/changeFeed.ts";
 
@@ -329,6 +335,12 @@ export function createHttpEchoTransport(options?: {
 
 export class EchoConnection {
   private state: EchoClientState = emptyEchoState();
+  // Keep the host's records and replay cursor intact while a disconnected
+  // device hides expired choices. A later receipt can still supersede them.
+  private visible = this.state;
+  private readonly assistanceDeadlines = new Map<ActionId, number>();
+  private assistanceTimer: ReturnType<typeof setTimeout> | null = null;
+  private serverOffsetMs = 0;
   private readonly listeners = new Set<EchoStateListener>();
   private unsubscribeStream: (() => void) | null = null;
   private readonly transport: EchoTransport;
@@ -348,8 +360,13 @@ export class EchoConnection {
     this.expectedMasterEnvironmentId = expectedMasterEnvironmentId;
   }
 
+  /** Offset sampled at handshake for client-side deadlines on this host. */
+  getServerOffsetMs(): number {
+    return this.serverOffsetMs;
+  }
+
   getState(): EchoClientState {
-    return this.state;
+    return this.visible;
   }
 
   subscribe(listener: EchoStateListener): () => void {
@@ -359,12 +376,78 @@ export class EchoConnection {
     };
   }
 
-  private setState(next: EchoClientState): void {
+  private setState(next: EchoClientState, event?: EchoSyncEvent): void {
     if (next === this.state) return;
+    const actionsChanged = next.actions !== this.state.actions;
+    const helloChanged = next.hello !== this.state.hello;
     this.state = next;
-    for (const listener of this.listeners) {
-      listener(this.state);
+    if (actionsChanged) {
+      if (event?.type === "delta") {
+        for (const change of event.changes) {
+          if (change.kind === "action") this.trackAssistance(change.value);
+        }
+      } else {
+        this.assistanceDeadlines.clear();
+        for (const action of next.actions.values()) this.trackAssistance(action);
+      }
     }
+    if (actionsChanged || (helloChanged && this.assistanceDeadlines.size)) {
+      this.refreshAssistance();
+    } else {
+      this.publish(this.visible.actions);
+    }
+  }
+
+  private publish(actions: EchoClientState["actions"]): void {
+    this.visible = actions === this.state.actions ? this.state : { ...this.state, actions };
+    for (const listener of this.listeners) {
+      listener(this.visible);
+    }
+  }
+
+  private trackAssistance(action: Action): void {
+    const deadline = assistanceExpiresAt(action);
+    if (deadline !== null && (action.status === "open" || action.status === "snoozed"))
+      this.assistanceDeadlines.set(action.id, deadline);
+    else this.assistanceDeadlines.delete(action.id);
+  }
+
+  private clearAssistanceTimer(): void {
+    if (this.assistanceTimer !== null) clearTimeout(this.assistanceTimer);
+    this.assistanceTimer = null;
+  }
+
+  private refreshAssistance(): void {
+    this.clearAssistanceTimer();
+    const now = DateTime.toEpochMillis(DateTime.nowUnsafe()) + this.serverOffsetMs;
+    let earliest = Infinity;
+    let projected: Map<ActionId, Action> | undefined;
+    for (const [id, deadline] of this.assistanceDeadlines) {
+      // Transport latency can put a newly received creation just ahead of our
+      // clock estimate. Only the host can detect a genuine clock rollback.
+      if (deadline > now) {
+        earliest = Math.min(earliest, deadline);
+        continue;
+      }
+      const action = this.state.actions.get(id)!;
+      projected ??= new Map(this.state.actions);
+      projected.set(id, {
+        ...action,
+        status: "expired",
+        options: [],
+        snoozedUntil: null,
+        resolvedAt: Number.isFinite(deadline)
+          ? (DateTime.formatIso(DateTime.makeUnsafe(deadline)) as IsoDateTime)
+          : null,
+      });
+    }
+    if (this.active && Number.isFinite(earliest)) {
+      this.assistanceTimer = setTimeout(
+        () => this.refreshAssistance(),
+        Math.min(ASSISTANCE_TTL_MS, earliest - now),
+      );
+    }
+    this.publish(projected ?? this.state.actions);
   }
 
   private clearRetryTimer(): void {
@@ -403,6 +486,7 @@ export class EchoConnection {
       return;
     }
     const handleWake = () => {
+      if (this.active && this.assistanceTimer !== null) this.refreshAssistance();
       if (
         this.active &&
         (this.state.status === "unavailable" || this.state.status === "disconnected")
@@ -418,6 +502,7 @@ export class EchoConnection {
 
     window.addEventListener("focus", handleWake);
     window.addEventListener("online", handleWake);
+    window.addEventListener("pageshow", handleWake);
     if (typeof document !== "undefined") {
       document.addEventListener("visibilitychange", handleVisibility);
     }
@@ -425,6 +510,7 @@ export class EchoConnection {
     this.detachWindowListeners = () => {
       window.removeEventListener("focus", handleWake);
       window.removeEventListener("online", handleWake);
+      window.removeEventListener("pageshow", handleWake);
       if (typeof document !== "undefined") {
         document.removeEventListener("visibilitychange", handleVisibility);
       }
@@ -480,6 +566,10 @@ export class EchoConnection {
           return;
         }
         this.expectedMasterEnvironmentId ??= hello.masterEnvironmentId;
+        this.serverOffsetMs =
+          hello.serverTimeMs === undefined
+            ? 0
+            : hello.serverTimeMs - DateTime.toEpochMillis(DateTime.nowUnsafe());
         const resume =
           !this.needsSnapshot &&
           this.state.hydrated &&
@@ -515,7 +605,7 @@ export class EchoConnection {
             }
             this.streamFailures = 0;
             const applied = applySyncEvent(this.state, event);
-            this.setState(applied.error !== null ? { ...applied, error: null } : applied);
+            this.setState(applied.error !== null ? { ...applied, error: null } : applied, event);
           },
           (error) => {
             if (!isCurrent()) return;
@@ -559,7 +649,9 @@ export class EchoConnection {
 
   async start(): Promise<void> {
     if (this.active && this.state.status === "connected") return;
+    const restarting = !this.active && this.state.hydrated;
     this.active = true;
+    if (restarting) this.refreshAssistance();
     this.attachWindowListeners();
     return this.connectOnce();
   }
@@ -593,6 +685,7 @@ export class EchoConnection {
 
   stop(): void {
     this.active = false;
+    this.clearAssistanceTimer();
     this.needsSnapshot = true;
     this.streamFailures = 0;
     this.generation += 1;

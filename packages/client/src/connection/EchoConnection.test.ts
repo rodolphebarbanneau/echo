@@ -1,12 +1,15 @@
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 import { ECHO_API_VERSION, ECHO_RPC_METHODS } from "@echo/contracts";
 import type {
+  Action,
+  ActionId,
   EchoHello,
   SpaceId,
   EchoSnapshot,
   EchoSyncEvent,
   EnvironmentId,
   IsoDateTime,
+  ProjectId,
   ThreadId,
 } from "@echo/contracts";
 import { EchoConnection, createHttpEchoTransport, type EchoTransport } from "./EchoConnection.ts";
@@ -63,6 +66,171 @@ function makeSnapshot(
 afterEach(() => {
   vi.useRealTimers();
   vi.unstubAllGlobals();
+});
+
+describe("Supervised assistance deadlines", () => {
+  const start = "2026-12-10T10:00:00.000Z" as IsoDateTime;
+  function offer(id: string, createdAt = start): Action {
+    const environmentId = "env_master" as EnvironmentId;
+    return {
+      id: id as ActionId,
+      spaceId: "team" as SpaceId,
+      environmentId,
+      threadId: null,
+      checkId: null,
+      source: "engine",
+      sourceRef: id,
+      dedupeKey: id,
+      kind: "approval",
+      rank: 15,
+      ask: "Let Echo help?",
+      summary: "Show settings",
+      options: [{ id: "approve", label: "Approve" }],
+      steps: [],
+      recommendation: null,
+      evidence: [],
+      effect: {
+        kind: "launch_thread",
+        environmentId,
+        projectId: "project" as ProjectId,
+        prompt: "Show settings",
+        purpose: "helper",
+        supervisedAssistance: true,
+      },
+      payloadDigest: "digest",
+      status: "open",
+      snoozedUntil: null,
+      resolvedBy: null,
+      resolution: null,
+      undo: null,
+      createdAt,
+      resolvedAt: null,
+    };
+  }
+
+  it("uses host time to retire open and snoozed offers offline without advancing the cursor", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime("2026-12-10T20:00:00.000Z");
+    const first = offer("first");
+    const ordinary = { ...offer("ordinary"), effect: null };
+    const second: Action = {
+      ...offer("second", "2026-12-10T10:00:10.000Z" as IsoDateTime),
+      status: "snoozed",
+      snoozedUntil: "2026-12-10T12:00:00.000Z" as IsoDateTime,
+    };
+    const calls: string[] = [];
+    let emit!: (event: EchoSyncEvent) => void;
+    let drop!: (error: Error) => void;
+    const conn = new EchoConnection({
+      async call<TResult>(method: string) {
+        calls.push(method);
+        return (
+          method === "echo.hello"
+            ? { ...makeHello(4), serverTimeMs: Date.parse(start) + 899_999 }
+            : { ...makeSnapshot(4), actions: [first, ordinary] }
+        ) as TResult;
+      },
+      subscribe(_since, onEvent, onError) {
+        emit = onEvent;
+        drop = onError;
+        return () => {};
+      },
+    });
+    await conn.start();
+    emit({ type: "delta", revision: 5, changes: [{ kind: "action", value: second }] });
+    drop(new Error("offline"));
+    expect(conn.getState().actions.get(first.id)).toBe(first);
+    const listener = vi.fn();
+    conn.subscribe(listener);
+    vi.advanceTimersByTime(1);
+    expect(listener).toHaveBeenCalledTimes(1);
+    const visible = conn.getState();
+    expect(visible).toMatchObject({ revision: 5, error: "offline" });
+    expect(visible.actions.get(first.id)).toMatchObject({
+      status: "expired",
+      resolvedAt: "2026-12-10T10:15:00.000Z",
+      options: [],
+      resolvedBy: null,
+      resolution: null,
+    });
+    expect(first.status).toBe("open");
+    expect(visible.actions.get(second.id)).toBe(second);
+    vi.advanceTimersByTime(9_999);
+    expect(conn.getState().actions.get(second.id)?.status).toBe("snoozed");
+    vi.advanceTimersByTime(1);
+    expect(conn.getState().actions.get(second.id)).toMatchObject({
+      status: "expired",
+      snoozedUntil: null,
+    });
+    expect(conn.getState().revision).toBe(5);
+    const projected = conn.getState().actions;
+    emit({ type: "delta", revision: 6, changes: [{ kind: "automation_pause", value: "hold" }] });
+    expect(conn.getState().actions).toBe(projected);
+    expect(projected.get(ordinary.id)).toBe(ordinary);
+    const accepted: Action = {
+      ...first,
+      status: "resolved",
+      resolvedBy: "user",
+      resolution: { optionId: "approve" },
+      resolvedAt: "2026-12-10T10:14:59.999Z" as IsoDateTime,
+    };
+    emit({ type: "delta", revision: 7, changes: [{ kind: "action", value: accepted }] });
+    expect(conn.getState().actions.get(first.id)).toBe(accepted);
+    expect(calls).toEqual(["echo.hello", "echo.sync.snapshot"]);
+    conn.stop();
+  });
+
+  it("hides stale replay before publishing, catches suspended timers on wake and clears on stop", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime("2026-12-10T10:15:00.000Z");
+    const browser = new EventTarget();
+    vi.stubGlobal("window", browser);
+    const old = offer("old");
+    const fresh = offer("new", "2026-12-10T10:15:00.000Z" as IsoDateTime);
+    const cursors: Array<number | undefined> = [];
+    let emit!: (event: EchoSyncEvent) => void;
+    let reconnect!: (reset?: boolean) => void;
+    const conn = new EchoConnection({
+      async call<TResult>(method: string) {
+        return (
+          method === "echo.hello" ? { ...makeHello(9), feedEpoch: "master" } : makeSnapshot(7)
+        ) as TResult;
+      },
+      subscribe(since, onEvent, _drop, _open, resume) {
+        cursors.push(since);
+        emit = onEvent;
+        reconnect = resume!;
+        return () => {};
+      },
+    });
+    const seen: string[] = [];
+    conn.subscribe((state) => {
+      const action = state.actions.get(old.id);
+      if (action) seen.push(action.status);
+    });
+    await conn.start();
+    reconnect();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(cursors).toEqual([7, 7]);
+    emit({ type: "delta", revision: 8, changes: [{ kind: "action", value: old }] });
+    expect(seen).toEqual(["expired"]);
+    emit({ type: "delta", revision: 9, changes: [{ kind: "action", value: fresh }] });
+    expect(conn.getState().actions.get(fresh.id)?.status).toBe("open");
+    vi.setSystemTime("2026-12-10T10:46:00.000Z");
+    browser.dispatchEvent(new Event("focus"));
+    expect(conn.getState().actions.get(fresh.id)?.status).toBe("expired");
+    expect(conn.getState().revision).toBe(9);
+    const last = offer("last", "2026-12-10T10:46:00.000Z" as IsoDateTime);
+    emit({ type: "snapshot", snapshot: { ...makeSnapshot(10), actions: [old, last] } });
+    expect(seen.every((status) => status === "expired")).toBe(true);
+    expect(vi.getTimerCount()).toBe(1);
+    conn.stop();
+    expect(vi.getTimerCount()).toBe(0);
+    const stopped = conn.getState();
+    vi.advanceTimersByTime(900_000);
+    browser.dispatchEvent(new Event("focus"));
+    expect(conn.getState()).toBe(stopped);
+  });
 });
 
 describe("EchoConnection lifecycle, /pair 401 retry & SSE transport", () => {

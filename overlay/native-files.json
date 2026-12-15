@@ -22,6 +22,7 @@
     "apps/web/public/icon-192x192.png": "3e2637386b1d1722152bd57bf34a83e118368064",
     "apps/web/public/icon-512x512.png": "1fac754a327fdc3424f7617e488ec87db7915e73",
     "apps/web/public/manifest.webmanifest": "26d1c2e0d38a0557683973879497501223f522cd",
+    "apps/web/src/branding.ts": "bf5b76f0dd1b7a4dd698ea943eaa0cc0520c2b82",
     "apps/web/src/components/T3AppIcon.tsx": "7e3ebef5692b1ae244838e6b89bcfa7c22c6b5b2",
     "apps/web/src/components/T3Wordmark.tsx": "d0882a5dd61e3c4dd8d0f0a63cc8044a949504e6",
     "apps/web/src/routes/_chat.settings.about.tsx": "8571603621e41f1cac4c7f42a7c0029ac6b6222a",
@@ -29,6 +30,7 @@
     "apps/web/src/routes/connect-agent.tsx": "dde798c324635a4962deadea29fc4d50280d2e85",
     "apps/web/src/routes/connect.tsx": "30750a977ea416fff9e144215875571a15a6d0b1",
     "apps/web/src/routes/welcome.tsx": "92206896f8a2f2f66c64ace8fa8fa77367142955",
+    "apps/web/src/threadNotifications.ts": "d78c1453bc545e45eb7011a3d9bb2aa629db9d90",
     "assets/dev/blueprint-macos-1024.png": "68a567058be102b3cff38474e99db330b0830b40",
     "assets/dev/blueprint-universal-1024.png": "a53c8d19aa83afbe7b7e468aaebe9a56642dcc76",
     "assets/dev/blueprint-web-apple-touch-180.png": "3eed25ea6b7850fc2594ac509e91c29f1710f708",
@@ -58,10 +60,6 @@
     "assets/prod/t3-black-windows.ico": "5fac0d8b24ea6b08fa3db0ddf20b112c06c49048"
   },
   "overlaps": {
-    "apps/web/src/appInit.tsx": [
-      "01-app-root.patch",
-      "06-web-branding.patch"
-    ],
     "apps/web/src/components/Sidebar.browser.test.tsx": [
       "02-sidebar-layout.patch",
       "09-new-thread.patch"

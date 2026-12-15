@@ -1,6 +1,10 @@
 import { ActionKindGlyph } from "./ActionKindGlyph";
 import { ActionRecovery } from "./ActionRecovery";
 import { ActionImpact } from "./ActionImpact";
+import { AssistanceSession } from "./AssistanceSession";
+import { approvedAssistance } from "./sharedBrowser";
+import { useReportDecision } from "./ActionReportItems";
+import { reportStopNotice } from "./reportItems";
 import { SpaceIcon } from "../components/SpaceIcon";
 import { selectActionsForThread, selectAllScopedActions } from "@echo/client/state/actions";
 import {
@@ -8,6 +12,7 @@ import {
   workerThreadTitle,
   type Action,
   type ActionId,
+  type ReportItemSelection,
   type GoalId,
   type SpaceId,
   type ScopedThreadRef,
@@ -484,7 +489,7 @@ export function ActionsSurface({
                       <SnoozeMenu
                         disabled={isBusy}
                         dueAt={goal?.dueAt ?? null}
-                        environmentId={action.environmentId}
+                        action={action}
                         side="bottom"
                         align="end"
                         showShortcut={false}
@@ -510,7 +515,7 @@ export function ActionsSurface({
                         <SnoozeMenu
                           disabled={isBusy}
                           dueAt={goal?.dueAt ?? null}
-                          environmentId={action.environmentId}
+                          action={action}
                           side="bottom"
                           align="end"
                           showShortcut={false}
@@ -574,6 +579,50 @@ export function ActionDetailSurface({
   const action = state.actions.get(actionId) ?? null;
   const { canAsk, canSavePermission, automation, replyHeld } = useActionPermissions(action);
   const sideChat = useActionSideChat({ actionId: action?.id ?? null });
+  const decision = actionDecision(action);
+
+  const handleResolveOption = async (
+    optionId: string,
+    stopItems?: readonly ReportItemSelection[],
+  ) => {
+    if (!action || busy || !acceptsActionReply(action, { optionId })) return;
+    if (submitting.current) return;
+    submitting.current = true;
+    setBusy(true);
+    try {
+      const saved = await mutate<Action>(ECHO_RPC_METHODS.actionsResolve, {
+        actionId: action.id,
+        resolution: {
+          optionId,
+          ...(stopItems?.length ? { stopItems } : {}),
+          ...(!decision && sideChat.attachedAnswer
+            ? { sideChatNote: sideChat.attachedAnswer }
+            : {}),
+        },
+      });
+      sideChat.clearAttached();
+      if (approvedAssistance(saved)) return;
+      toastManager.add(
+        reportStopNotice(saved) ??
+          (saved.deliveryId
+            ? { title: "Answer saved", description: "Echo is tracking delivery to the worker." }
+            : { title: "Action resolved", description: action.ask, type: "success" }),
+      );
+    } catch (err) {
+      toastManager.add({
+        title: "Couldn't resolve Action",
+        description: err instanceof Error ? err.message : String(err),
+        type: "error",
+      });
+    } finally {
+      submitting.current = false;
+      setBusy(false);
+    }
+  };
+
+  const reports = useReportDecision(action, busy || replyHeld, (_, payload) =>
+    handleResolveOption(payload.optionId, payload.stopItems),
+  );
 
   if (!action) {
     return (
@@ -601,44 +650,10 @@ export function ActionDetailSurface({
       : null;
 
   const isOpen = action.status === "open";
-  const decision = actionDecision(action);
   const summary = actionDetailSummary(action);
   const recommendedOptionId = resolveRecommendedOptionId(action);
   const resolved = formatActionResolution(action);
   const statusPill = actionStatusPill(action);
-
-  const handleResolveOption = async (optionId: string) => {
-    if (busy || !acceptsActionReply(action, { optionId })) return;
-    if (submitting.current) return;
-    submitting.current = true;
-    setBusy(true);
-    try {
-      const saved = await mutate<Action>(ECHO_RPC_METHODS.actionsResolve, {
-        actionId: action.id,
-        resolution: {
-          optionId,
-          ...(!decision && sideChat.attachedAnswer
-            ? { sideChatNote: sideChat.attachedAnswer }
-            : {}),
-        },
-      });
-      sideChat.clearAttached();
-      toastManager.add(
-        saved.deliveryId
-          ? { title: "Answer saved", description: "Echo is tracking delivery to the worker." }
-          : { title: "Action resolved", description: action.ask, type: "success" },
-      );
-    } catch (err) {
-      toastManager.add({
-        title: "Couldn't resolve Action",
-        description: err instanceof Error ? err.message : String(err),
-        type: "error",
-      });
-    } finally {
-      submitting.current = false;
-      setBusy(false);
-    }
-  };
 
   const handleSnooze = async (preset: SnoozePreset) => {
     if (busy) return;
@@ -804,8 +819,10 @@ export function ActionDetailSurface({
             ) : null}
           </div>
 
+          <AssistanceSession action={action} />
           {decision === "delivery" && <DeliverySource action={action} />}
           <ActionImpact action={action} />
+          {reports.controls}
 
           {/* Links to Goal / Thread */}
           {(linkedGoal && action.spaceId) || (action.environmentId && action.threadId) ? (
@@ -905,8 +922,13 @@ export function ActionDetailSurface({
                       <button
                         key={opt.id}
                         type="button"
-                        disabled={busy || replyHeld || optionOnHold(action, opt, automation)}
-                        onClick={() => void handleResolveOption(opt.id)}
+                        disabled={
+                          busy ||
+                          replyHeld ||
+                          reports.loading ||
+                          optionOnHold(action, opt, automation)
+                        }
+                        onClick={() => reports.onChoose(action, opt.id)}
                         className={cn(
                           "flex w-full cursor-pointer flex-col gap-0.5 rounded-lg border px-3 py-2 text-left transition-colors hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none disabled:opacity-50",
                           isRecommended ? "border-success/40 bg-success/5" : "border-border",
@@ -943,7 +965,7 @@ export function ActionDetailSurface({
                 <SnoozeMenu
                   disabled={busy}
                   dueAt={linkedGoal?.dueAt ?? null}
-                  environmentId={action.environmentId}
+                  action={action}
                   side="bottom"
                   align="start"
                   showShortcut={false}
@@ -980,7 +1002,7 @@ export function ActionDetailSurface({
                 <SnoozeMenu
                   disabled={busy}
                   dueAt={linkedGoal?.dueAt ?? null}
-                  environmentId={action.environmentId}
+                  action={action}
                   side="bottom"
                   align="start"
                   showShortcut={false}

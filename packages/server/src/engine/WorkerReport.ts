@@ -1,4 +1,8 @@
-import { validateWorkerReport, type WorkerReportV1 } from "@echo/contracts";
+import {
+  validateWorkerReport,
+  type ReportItemDecision,
+  type WorkerReportV1,
+} from "@echo/contracts";
 import { sha256Hex } from "../recordIdentity.ts";
 import { redactCredentials } from "../redaction.ts";
 import { decisionQuestion, explicitDecisionRequest, isDraftContext } from "./WorkerQuestions.ts";
@@ -24,6 +28,7 @@ export interface ReportItem {
   readonly offset?: number;
   readonly suggestedKind?: "decision" | "task" | "blocker";
   readonly deferrals?: number;
+  readonly userDecisions?: readonly ReportItemDecision[];
   readonly disposition?: {
     readonly kind:
       | "action"

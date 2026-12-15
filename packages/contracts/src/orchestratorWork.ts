@@ -1,5 +1,6 @@
 import * as Schema from "effect/Schema";
 import {
+  ActionId,
   EnvironmentId,
   GoalCheckId,
   ProjectId,
@@ -9,10 +10,21 @@ import {
   ThreadId,
 } from "./ids.ts";
 
+export const ReportItemDecision = Schema.Struct({
+  actionId: ActionId,
+  optionId: Schema.String,
+  label: Schema.String,
+  operation: Schema.Literals(["stop", "restart"]),
+  at: Schema.String,
+});
+export type ReportItemDecision = typeof ReportItemDecision.Type;
+
 const ReportItem = Schema.Struct({
   id: Schema.String,
   kind: Schema.Literals(["review", "task", "decision", "blocker"]),
   text: Schema.String,
+  canStop: Schema.optionalKey(Schema.Boolean),
+  userDecisions: Schema.optionalKey(Schema.Array(ReportItemDecision)),
   origin: Schema.optionalKey(Schema.String),
   suggestedKind: Schema.optionalKey(Schema.Literals(["task", "decision", "blocker"])),
   dependsOn: Schema.optionalKey(Schema.Array(Schema.String)),

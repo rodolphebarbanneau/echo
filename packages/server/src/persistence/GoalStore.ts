@@ -119,6 +119,7 @@ export class GoalStore {
   // The scheduler needs identities only. Keep proof text, Action evidence,
   // widget snapshots and unrelated Spaces out of the polling path.
   loopWork(goals: readonly Goal[]) {
+    this.actions.expireAssistance();
     const ids = JSON.stringify(goals.map((goal) => goal.id));
     const checks = this.db
       .prepare(`

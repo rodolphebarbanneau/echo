@@ -1,5 +1,5 @@
 import { managedThreadKey } from "@echo/client/sync";
-import type { Action } from "@echo/contracts";
+import { isReportDecision, type Action } from "@echo/contracts";
 import { AuthSettingsWriteScope } from "@t3tools/contracts";
 import { useAutomationControlStore } from "../orchestrator/automationControl";
 import { useEcho } from "../EchoProvider";
@@ -27,7 +27,7 @@ export function useActionPermissions(action: Action | null) {
     action?.kind === "input" &&
     (action.source === "t3_request" ||
       action.source === "t3_workflow" ||
-      (managed && !action.effect));
+      (managed && !action.effect && !isReportDecision(action)));
   return {
     replyHeld: Boolean(sendsReply && automation !== "running"),
     automation,

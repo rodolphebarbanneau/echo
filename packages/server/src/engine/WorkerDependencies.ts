@@ -26,7 +26,11 @@ export function decisionState(
   )
     return "review";
   if (action.status === "open" || action.status === "snoozed") return "waiting";
-  if (action.status === "dismissed") return "stopped";
+  const coordinatorQuestion =
+    action.source === "orchestrator" &&
+    !action.effect &&
+    !action.options.some((option) => option.effect);
+  if (action.status === "dismissed") return coordinatorQuestion ? "review" : "stopped";
   if (action.status !== "resolved") return "review";
   const option = action.resolution?.optionId;
   const label = action.options.find((item) => item.id === option)?.label;
@@ -42,7 +46,10 @@ export function decisionState(
     answers && answerId && Object.hasOwn(answers, answerId)
       ? [answers[answerId]]
       : Object.values(answers ?? {});
+  // A coordinator can choose any wording or option ID. Only the user's
+  // explicit item selection can stop a task linked to one of these reviews.
   if (
+    !coordinatorQuestion &&
     [option, label, action.resolution?.note, ...relevantAnswers].some(
       (value) =>
         value &&

@@ -1,6 +1,10 @@
 import { ActionKindGlyph } from "../actions/ActionKindGlyph";
 import { ActionRecovery } from "../actions/ActionRecovery";
 import { ActionImpact } from "../actions/ActionImpact";
+import { AssistanceSession } from "../actions/AssistanceSession";
+import { approvedAssistance } from "../actions/sharedBrowser";
+import { useReportDecision } from "../actions/ActionReportItems";
+import { reportStopNotice } from "../actions/reportItems";
 import { useActionQueue } from "../actions/useActionOrigin";
 import { ActionContinuation, DeliverySource } from "../actions/ActionContinuation";
 import { OrbitScopeIcon } from "./OrbitScopeIcon";
@@ -9,6 +13,7 @@ import {
   workerThreadTitle,
   type Action,
   type ActionId,
+  type ReportItemSelection,
   type SpaceId,
   type EnvironmentId,
   type GoalId,
@@ -36,6 +41,7 @@ import {
   actionDetailSummary,
   formatActionResolution,
   formatSnoozedUntilLabel,
+  canSnoozeAction,
   acceptsActionReply,
   actionDecision,
   canReopenAction,
@@ -303,6 +309,7 @@ function OrbitActionStageContent({
     targetAction: Action,
     payload: {
       readonly optionId?: string;
+      readonly stopItems?: readonly ReportItemSelection[];
       readonly answers?: Record<string, string>;
       readonly note?: string;
     },
@@ -331,11 +338,13 @@ function OrbitActionStageContent({
 
       actionSession.resetAfterResolve();
 
+      if (approvedAssistance(saved)) return;
       if (!canReopenAction(saved)) {
         toastManager.add(
-          saved.deliveryId
-            ? { title: "Answer saved", description: "Echo is tracking delivery to the worker." }
-            : { title: "Decision recorded", description: targetAction.ask, type: "success" },
+          reportStopNotice(saved) ??
+            (saved.deliveryId
+              ? { title: "Answer saved", description: "Echo is tracking delivery to the worker." }
+              : { title: "Decision recorded", description: targetAction.ask, type: "success" }),
         );
         queue.advance();
         return;
@@ -389,17 +398,18 @@ function OrbitActionStageContent({
   const showComposer =
     isOpenAction && ((canAsk && asking) || (!decision && (!hasSteps || wizard.editor !== null)));
 
+  const reports = useReportDecision(action, busy || asking || replyHeld, resolveAction, background);
   const { pickingOptionId, cancelPick, optionDisabled, pickOptionWithBeat } = useActionOptionPick({
     action,
     asking,
-    disabled: !showDirectOptions || busy || background || replyHeld,
+    disabled: !showDirectOptions || busy || background || replyHeld || reports.loading,
     automation,
     delay: 150,
-    onChoose: (target, optionId) => void resolveAction(target, { optionId }),
+    onChoose: reports.onChoose,
   });
 
   const snoozeAction = async (targetAction: Action, preset: SnoozePreset) => {
-    if (busy) return;
+    if (busy || !canSnoozeAction(targetAction)) return;
     const wasSnoozed = targetAction.status === "snoozed";
     if (!queue.begin(targetAction)) return;
     setBusy(true);
@@ -650,6 +660,7 @@ function OrbitActionStageContent({
 
     // E or S: toggle snooze menu
     if (key === "s" || key === "S" || key === "e" || key === "E") {
+      if (!canSnoozeAction(currentAction)) return;
       if (isOpenAction) {
         event.preventDefault();
         handleSnoozeOpenChange(!snoozeOpen);
@@ -986,9 +997,11 @@ function OrbitActionStageContent({
                   {summary}
                 </p>
               ) : null}
+              <AssistanceSession action={action} />
               {decision === "delivery" && <DeliverySource action={action} />}
 
               <ActionImpact action={action} />
+              {reports.controls}
 
               {/* Standalone Echo Recommendation Rationale */}
               {showStandaloneRationale && action.recommendation ? (
@@ -1237,7 +1250,7 @@ function OrbitActionStageContent({
                   onOpenChange={handleSnoozeOpenChange}
                   disabled={busy}
                   dueAt={orbitGoal?.dueAt ?? null}
-                  environmentId={action.environmentId}
+                  action={action}
                   side="top"
                   align="end"
                   triggerRender={
@@ -1350,7 +1363,7 @@ function OrbitActionStageContent({
                         onOpenChange={setResnoozeOpen}
                         disabled={busy}
                         dueAt={orbitGoal?.dueAt ?? null}
-                        environmentId={action.environmentId}
+                        action={action}
                         side="top"
                         align="start"
                         triggerLabel="Change time"

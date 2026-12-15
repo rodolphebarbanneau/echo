@@ -362,6 +362,15 @@ export async function verifySettingsBackdrop(
   })()`);
   await page.shot("e2e-08a-settings-over-root");
   assert(
+    await page.waitFor(`(() => {
+      const panel = document.querySelector('[data-app-modal] #notifications');
+      return panel?.querySelector('[aria-label="Thread notifications"]') &&
+        panel.querySelector('[aria-label="In-app notifications"]') &&
+        panel.textContent.includes('new Actions') && !panel.textContent.includes('T3 Code');
+    })()`),
+    "General settings must explain device and in-app notifications for Echo Actions",
+  );
+  assert(
     rootSettingsBackdrop.shellWidth > 400 &&
       rootSettingsBackdrop.shellHeight > 400 &&
       rootSettingsBackdrop.hasRootContentBehind,
@@ -439,8 +448,9 @@ export async function verifySettingsPages({ page, baseUrl }: E2eSession): Promis
   assert(
     !labsText.includes("T3 Connect") &&
       !labsText.includes("Guest links") &&
-      !labsText.includes("Linked environments"),
-    "Settings -> Labs leaked T3 Connect / Guest links / Linked environments!",
+      !labsText.includes("Linked environments") &&
+      !labsText.includes("T3 team"),
+    "Settings -> Labs leaked T3 Connect / Guest links / Linked environments / T3 team!",
   );
 
   await page.goto(`${baseUrl}/settings/access`, 1400);

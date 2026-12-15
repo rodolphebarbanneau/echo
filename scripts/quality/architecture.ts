@@ -165,6 +165,8 @@ function inspect(file: string, spec: string, node: TS.Node) {
     if (
       file.startsWith("apps/web/src/echo/") &&
       file !== "apps/web/src/echo/t3.ts" &&
+      // Exercise the real control sizes and hit targets in Chromium.
+      !(file.endsWith(".browser.test.tsx") && name === "apps/web/src/index.css") &&
       name.startsWith("apps/web/src/") &&
       !name.startsWith("apps/web/src/echo/")
     ) {

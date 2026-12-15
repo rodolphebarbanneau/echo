@@ -17,6 +17,10 @@ import {
 } from "@t3tools/contracts";
 import type { EnvironmentId, ProjectId, RunId, ThreadId } from "@echo/contracts";
 import { WORKER_REPORT_JSON_SCHEMA } from "@echo/contracts";
+import {
+  isSupervisedBrowserThread,
+  supervisedBrowserThreadId,
+} from "../engine/assistanceThread.ts";
 import { prepareWorkerEffect } from "../engine/workerDispatch.ts";
 import { WORKER_REPORT_INSTRUCTION } from "../engine/WorkerReport.ts";
 import { ChangeFeed } from "../api/ChangeFeed.ts";
@@ -755,6 +759,7 @@ describe("T3GatewayLive against real T3 Code HTTP endpoints", () => {
   it("maps multi-question answers, forwards launch_thread runtime/model/worktree, uses worktreePath on publish/PR, guards 0-run diff, and parses ++/-- diffs", async () => {
     const wsCalls: Array<{ tag: string; payload: Record<string, unknown> }> = [];
     let supportsLaunchSchema = false;
+    let supportsSupervision = false;
 
     const { baseUrl } = await startMockT3Server(
       (req, res) => {
@@ -835,6 +840,7 @@ describe("T3GatewayLive against real T3 Code HTTP endpoints", () => {
         if (tag === WS_METHODS.serverGetConfig) {
           return {
             ...(supportsLaunchSchema ? { echoWorkerReportV1: true } : {}),
+            ...(supportsSupervision ? { echoSupervisedBrowserV1: true } : {}),
             settings: {
               projectSettingsFolded: true,
               projectSettingsOverrides: {
@@ -862,10 +868,14 @@ describe("T3GatewayLive against real T3 Code HTTP endpoints", () => {
           };
         }
         if (tag === ORCHESTRATION_V2_WS_METHODS.launchThread) {
+          const threadId =
+            payload.commandId === "wrong-receipt"
+              ? "thr_other"
+              : (payload.threadId ?? "thr_launched_remote");
           return {
-            threadId: "thr_launched_remote",
+            threadId,
             projection: {
-              thread: { id: "thr_launched_remote", projectId: "proj_r2" },
+              thread: { id: threadId, projectId: "proj_r2" },
               runs: [
                 { id: "accepted-run", userMessageId: "msg_" + String(payload.commandId) },
                 { id: "other-run", userMessageId: "other" },
@@ -964,6 +974,7 @@ describe("T3GatewayLive against real T3 Code HTTP endpoints", () => {
     await gateway.executeEffect(launch, "cmd_launch");
     const launchCall = wsCalls.find((c) => c.tag === ORCHESTRATION_V2_WS_METHODS.launchThread);
     expect(launchCall?.payload.runtimeMode).toBe("approval-required");
+    expect(launchCall?.payload).not.toHaveProperty("threadId");
     expect(launchCall?.payload.group).toEqual({ id: "feature", name: "Feature" });
     expect(launchCall?.payload.modelSelection).toEqual({ instanceId: "codex", model: "gpt-5.4" });
     expect(launchCall?.payload.workspaceStrategy).toEqual({ type: "worktree", baseRef: "main" });
@@ -1044,6 +1055,32 @@ describe("T3GatewayLive against real T3 Code HTTP endpoints", () => {
       wsCalls.filter((call) => call.tag === ORCHESTRATION_V2_WS_METHODS.launchThread).at(-1)
         ?.payload.modelSelection,
     ).toEqual({ instanceId: "codex", model: "gpt-5.4-mini" });
+
+    // The remote must enforce supervision before accepting the initial turn.
+    const helper = {
+      kind: "launch_thread",
+      environmentId: workerEnvId,
+      projectId: "proj_r2" as ProjectId,
+      prompt: "Show the browser",
+      purpose: "helper",
+      runtimeMode: "approval-required",
+      supervisedAssistance: true,
+    } as const;
+    await expect(gateway.executeEffect(helper, "unsupported")).rejects.toThrow(/manually/);
+    expect(wsCalls.at(-1)?.tag).toBe(WS_METHODS.serverGetConfig);
+    supportsSupervision = true;
+    const threadId = supervisedBrowserThreadId("show-browser");
+    expect(isSupervisedBrowserThread(threadId)).toBe(true);
+    expect(isSupervisedBrowserThread("thr_launched_remote")).toBe(false);
+    expect(supervisedBrowserThreadId("second-browser")).not.toBe(threadId);
+    for (let attempt = 0; attempt < 2; attempt++) {
+      await expect(gateway.executeEffect(helper, "show-browser")).resolves.toEqual({
+        threadId,
+        runId: "accepted-run",
+      });
+      expect(wsCalls.at(-1)?.payload.threadId).toBe(threadId);
+    }
+    await expect(gateway.executeEffect(helper, "wrong-receipt")).rejects.toThrow(/confirm/);
 
     await gateway.executeEffect(
       {

@@ -1,6 +1,7 @@
 import { ProjectIconOverride } from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
 import {
+  ActionId,
   SpaceId,
   EnvironmentId,
   IsoDateTime,
@@ -64,6 +65,7 @@ export const ManagedThread = Schema.Struct({
   launchedByEcho: Schema.Boolean,
   managed: Schema.Boolean,
   purpose: ManagedThreadPurpose,
+  assistanceActionId: Schema.optionalKey(ActionId),
   autoFollowUps: NonNegativeInt,
   reviewRound: NonNegativeInt,
 });

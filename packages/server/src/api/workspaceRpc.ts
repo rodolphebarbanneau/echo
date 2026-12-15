@@ -22,6 +22,7 @@ import type { FleetMirror } from "../fleet/FleetMirror.ts";
 import type { EchoAuthenticatedUser, EchoHost } from "../host/EchoHost.ts";
 import type { OrchestrationDatabase } from "../persistence/OrchestrationDatabase.ts";
 import type { OrchestrationStore } from "../persistence/OrchestrationStore.ts";
+import { epochMillis } from "../time.ts";
 import { requireRpcString, requireRpcBoolean, type RpcHandlers } from "./rpc.ts";
 
 const isOptionalScopes = is(MachineOptionalScopes);
@@ -68,9 +69,11 @@ export function createWorkspaceHandlers({
 }: WorkspaceServices) {
   return {
     [ECHO_RPC_METHODS.hello]({ user }) {
+      store.actions.expireAssistance();
       const workspace = store.getMeta<{ name: string; icon: string | null }>("workspace.display");
       const hello: EchoHello = {
         serverVersion: ECHO_SERVER_VERSION,
+        serverTimeMs: epochMillis(),
         apiVersion: ECHO_API_VERSION,
         feedEpoch,
         capabilities: [

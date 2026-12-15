@@ -3,6 +3,10 @@
 // oxlint-disable effecttsgo/global-fetch -- The pairing and session token transport uses the host fetch API and AbortSignal.
 import { AutomationPausedError, isNativeDenial } from "../AutomationDispatches.ts";
 import { requireAssistanceTarget } from "../engine/ActionProposals.ts";
+import {
+  SUPERVISED_BROWSER_UNAVAILABLE,
+  supervisedBrowserThreadId,
+} from "../engine/assistanceThread.ts";
 import * as NodeCrypto from "node:crypto";
 import { runCommandVerifier } from "../proof/runCommandVerifier.ts";
 import { redactCredentials } from "../redaction.ts";
@@ -123,12 +127,15 @@ const WS_RPC_TIMEOUT_MS = 30_000;
 const isDispatchReceipt = is(OrchestrationV2DispatchCommandResult);
 const isThreadDiff = is(OrchestrationGetFullThreadDiffResult);
 
-function supportsRemoteReportLaunch(config: unknown): boolean {
+function supportsRemoteLaunch(
+  config: unknown,
+  capability: "echoWorkerReportV1" | "echoSupervisedBrowserV1",
+): boolean {
   return (
     typeof config === "object" &&
     config !== null &&
-    "echoWorkerReportV1" in config &&
-    config.echoWorkerReportV1 === true
+    Object.hasOwn(config, capability) &&
+    (config as Record<string, unknown>)[capability] === true
   );
 }
 
@@ -2029,7 +2036,7 @@ export class T3GatewayLive implements T3Gateway {
             WS_METHODS.serverGetConfig,
             {},
           ).catch(() => null);
-          supported = supportsRemoteReportLaunch(config);
+          supported = supportsRemoteLaunch(config, "echoWorkerReportV1");
         }
         const readProjection = async () => {
           const { projection, thread } = await this.remoteProjection(
@@ -2092,6 +2099,11 @@ export class T3GatewayLive implements T3Gateway {
           WS_METHODS.serverGetConfig,
           {},
         );
+        const assistanceId = effect.supervisedAssistance
+          ? supervisedBrowserThreadId(t3CommandId)
+          : undefined;
+        if (assistanceId && !supportsRemoteLaunch(config, "echoSupervisedBrowserV1"))
+          throw new Error(SUPERVISED_BROWSER_UNAVAILABLE);
         const modelSelection = resolveWorkerModel({
           launch: effect,
           workerModel,
@@ -2118,6 +2130,7 @@ export class T3GatewayLive implements T3Gateway {
           ORCHESTRATION_V2_WS_METHODS.launchThread,
           {
             commandId: t3CommandId,
+            ...(assistanceId ? { threadId: assistanceId } : {}),
             creationSource: "server",
             projectId: effect.projectId,
             ...(effect.group ? { group: effect.group } : {}),
@@ -2130,7 +2143,7 @@ export class T3GatewayLive implements T3Gateway {
               messageId,
               text: effect.prompt,
               attachments: [],
-              ...workerOutput(effect, supportsRemoteReportLaunch(config)),
+              ...workerOutput(effect, supportsRemoteLaunch(config, "echoWorkerReportV1")),
             },
           },
           { beforeSend: ensureCurrent },
@@ -2138,6 +2151,7 @@ export class T3GatewayLive implements T3Gateway {
         if (
           typeof launched?.threadId !== "string" ||
           !launched.threadId.trim() ||
+          (assistanceId && launched.threadId !== assistanceId) ||
           launched.projection?.thread?.id !== launched.threadId ||
           launched.projection.thread.projectId !== effect.projectId
         )

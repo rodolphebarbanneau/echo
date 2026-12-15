@@ -47,6 +47,15 @@ diff --git a/apps/web/vite.config.ts b/apps/web/vite.config.ts
 
  const repoEnv = loadRepoEnv();
  Object.assign(process.env, repoEnv);
+@@ -51,7 +52,7 @@
+ const configuredReleaseChannel =
+   process.env.T3CODE_BUILT_DEV === "1" ? "dev" : process.env.VITE_RELEASE_CHANNEL?.trim() || "";
+ const configuredDesktopUpdateRepository =
+-  process.env.T3CODE_DESKTOP_UPDATE_REPOSITORY?.trim() ||
++  process.env.ECHO_DESKTOP_UPDATE_REPOSITORY?.trim() ||
+   process.env.GITHUB_REPOSITORY?.trim() ||
+   "";
+ const configuredHostedAppUrl = (() => {
 @@ -377,11 +378,8 @@
        development = !config.isProduction;
      },
@@ -61,121 +70,19 @@ diff --git a/apps/web/vite.config.ts b/apps/web/vite.config.ts
        return html.replace(/<title>[^<]*<\/title>/, `<title>${title}</title>`);
      },
    };
-diff --git a/apps/web/src/appInit.tsx b/apps/web/src/appInit.tsx
---- a/apps/web/src/appInit.tsx
-+++ b/apps/web/src/appInit.tsx
-@@ -33,8 +33,8 @@
- import { startSlowRpcRequestToasts } from "./components/SlowRpcRequestToastCoordinator";
- import { startThreadNotifications } from "./components/ThreadNotificationCoordinator";
- import { startGuideRunNotifications } from "./components/pullRequest/guide/PullRequestGuideRunCoordinator";
--import { APP_BASE_NAME, APP_DISPLAY_NAME, APP_STAGE_LABEL } from "./branding";
--import { resolveServerBackedAppDisplayName, resolveWindowTitle } from "./branding.logic";
-+import { APP_DISPLAY_NAME } from "./branding";
-+import { resolveWindowTitle } from "./branding.logic";
- import { isElectron } from "./env";
- import {
-   subscribeComposerDraftModelReconciliation,
-@@ -64,7 +64,7 @@
- import { useThreadPopoutStore } from "./threadPopoutStore";
- import { appAtomRegistry } from "./rpc/atomRegistry";
- import { environmentProjects } from "./state/projects";
--import { primaryRelayTracingAllowedAtom, primaryServerConfigAtom } from "./state/server";
-+import { primaryRelayTracingAllowedAtom } from "./state/server";
- import { environmentShell } from "./state/shell";
- import { installChatRouteCommands } from "./shortcuts/chatRouteCommands";
- import { startWorkspaceFocus } from "./lib/workspaceFocus";
-@@ -178,13 +178,7 @@
-             ),
-           );
-     const title = resolveWindowTitle({
--      appDisplayName: resolveServerBackedAppDisplayName({
--        baseName: APP_BASE_NAME,
--        fallbackDisplayName: APP_DISPLAY_NAME,
--        fallbackStageLabel: APP_STAGE_LABEL,
--        primaryServerVersion:
--          appAtomRegistry.get(primaryServerConfigAtom)?.environment.serverVersion ?? null,
--      }),
-+      appDisplayName: APP_DISPLAY_NAME,
-       projectTitle: project?.isScratch ? m(msg("No project")) : (project?.title ?? null),
-       threadTitle: thread?.title ?? null,
-       ...(getClientSettings().screenReaderWindowTitle && {
-@@ -225,7 +219,7 @@
-     write();
-   };
-   watchOpenThread();
--  appAtomRegistry.subscribe(primaryServerConfigAtom, write, { immediate: true });
-+  write();
-   appAtomRegistry.subscribe(environmentProjects.projectsAtom, write);
-   subscribeClientSettings(write);
-   onCurrentMessagesChange(write);
-diff --git a/apps/web/src/components/SidebarStageBackdrop.tsx b/apps/web/src/components/SidebarStageBackdrop.tsx
---- a/apps/web/src/components/SidebarStageBackdrop.tsx
-+++ b/apps/web/src/components/SidebarStageBackdrop.tsx
-@@ -1,10 +1,7 @@
--import { useAtomValue } from "@effect/atom-react";
- import type { EnvironmentIdentificationMode } from "@t3tools/contracts";
- import { useId } from "react";
-
- import { APP_STAGE_LABEL } from "../branding";
--import { resolveServerBackedAppStageLabel } from "../branding.logic";
--import { primaryServerConfigAtom } from "../state/server";
-
- export type SidebarStageBackdropVariant = "nightly" | "dev";
- export type EnvironmentIdentificationPillLabel = "Dev" | "Nightly";
-@@ -36,13 +33,7 @@
- }
-
- export function useEnvironmentStageLabel(): string {
--  const primaryServerVersion =
--    useAtomValue(primaryServerConfigAtom)?.environment.serverVersion ?? null;
--
--  return resolveServerBackedAppStageLabel({
--    primaryServerVersion,
--    fallbackStageLabel: APP_STAGE_LABEL,
--  });
-+  return APP_STAGE_LABEL;
- }
-
- export function useSidebarStageBackdropVariant(
-diff --git a/apps/web/src/branding.ts b/apps/web/src/branding.ts
---- a/apps/web/src/branding.ts
-+++ b/apps/web/src/branding.ts
-@@ -1,8 +1,9 @@
-+import { resolveEchoStage } from "./echoRelease";
-+import pkg from "../package.json" with { type: "json" };
- import type { DesktopAppBranding } from "@t3tools/contracts";
- import {
-   formatAppDisplayName,
-   resolveHostedAppChannelLabel,
--  resolveWebAppStageLabel,
- } from "./branding.logic";
-
- function readInjectedDesktopAppBranding(): DesktopAppBranding | null {
-@@ -19,17 +20,15 @@ const hostedAppChannel = import.meta.env.VITE_HOSTED_APP_CHANNEL?.trim().toLower
- export const HOSTED_APP_CHANNEL =
-   hostedAppChannel === "latest" || hostedAppChannel === "nightly" ? hostedAppChannel : null;
- export const HOSTED_APP_CHANNEL_LABEL = resolveHostedAppChannelLabel(HOSTED_APP_CHANNEL);
--export const APP_BASE_NAME = injectedDesktopAppBranding?.baseName ?? "T3 Code";
-+export const APP_BASE_NAME = injectedDesktopAppBranding?.baseName ?? "Echo";
- export const APP_STAGE_LABEL =
-   injectedDesktopAppBranding?.stageLabel ??
--  resolveWebAppStageLabel({
--    hostedAppChannel: HOSTED_APP_CHANNEL,
--    development: import.meta.env.DEV,
--  });
-+  resolveEchoStage(pkg.echoVersion, import.meta.env.DEV);
- export const APP_DISPLAY_NAME =
-   injectedDesktopAppBranding?.displayName ??
-   formatAppDisplayName({ baseName: APP_BASE_NAME, stageLabel: APP_STAGE_LABEL });
--export const APP_VERSION = import.meta.env.APP_VERSION || "0.0.0";
--export const DESKTOP_DOWNLOAD_URL = "https://t3.codes/download";
--// Redirects to the App Store or Google Play to match the phone that opens it.
--export const MOBILE_APP_URL = "https://t3.codes/mobile";
-+export const APP_VERSION = import.meta.env.APP_VERSION || "0.1.0";
-+export const DESKTOP_DOWNLOAD_URL = "https://github.com/rodolphebarbanneau/echo";
-+export const MOBILE_APP_URL = "https://github.com/rodolphebarbanneau/echo";
-+export const ECHO_TRADEMARK_NOTICE =
-+  "Echo is an unofficial open-source project based on the T3 Code source code (MIT), not affiliated with or endorsed by T3 Tools, Inc.";
+diff --git a/apps/web/src/branding.logic.ts b/apps/web/src/branding.logic.ts
+index 3071a6c..2449d72 100644
+--- a/apps/web/src/branding.logic.ts
++++ b/apps/web/src/branding.logic.ts
+@@ -32,6 +32,8 @@ export function resolveServerBackedAppStageLabel(input: {
+   readonly primaryServerVersion: string | null | undefined;
+   readonly fallbackStageLabel: string;
+ }): string {
++  // A connected machine cannot override the release label supplied by Echo.
++  if (input.fallbackStageLabel) return input.fallbackStageLabel;
+   return input.primaryServerVersion &&
+     NIGHTLY_SERVER_VERSION_PATTERN.test(input.primaryServerVersion)
+     ? // oxlint-disable-next-line t3code/no-untranslated-copy -- release channel name, part of the product name
 diff --git a/apps/web/src/components/desktopUpdate.logic.ts b/apps/web/src/components/desktopUpdate.logic.ts
 --- a/apps/web/src/components/desktopUpdate.logic.ts
 +++ b/apps/web/src/components/desktopUpdate.logic.ts
@@ -228,3 +135,478 @@ diff --git a/apps/web/src/components/desktopUpdate.logic.ts b/apps/web/src/compo
          ),
        );
  }
+diff --git a/apps/web/src/components/GitHubStarPrompt.tsx b/apps/web/src/components/GitHubStarPrompt.tsx
+--- a/apps/web/src/components/GitHubStarPrompt.tsx
++++ b/apps/web/src/components/GitHubStarPrompt.tsx
+@@ -36,7 +36,7 @@
+ // Separate keys so a count written by another tab can never undo a dismissal.
+ const SENT_KEY = "t3code:github-star-prompt:sent";
+ const DISMISSED_KEY = "t3code:github-star-prompt:dismissed";
+-const REPOSITORY = "pingdotgg/t3code";
++const REPOSITORY = "rodolphebarbanneau/echo";
+ const PROMPTS_BEFORE_ASKING = 5;
+ const IDLE_MS = 30_000;
+ // User-driven actions (send, navigate, type, scroll) start with one of these; touch fires pointerdown.
+@@ -181,7 +181,7 @@
+       toastManager.update(id, {
+         type: "success",
+         title: m(msg("Thanks for the star!")),
+-        description: m(msg("It really helps T3 Code grow.")),
++        description: m(msg("It really helps Echo grow.")),
+         timeout: 5_000,
+         actionProps: undefined,
+         data: {},
+@@ -198,7 +198,7 @@
+     });
+   };
+   const id = toastManager.add({
+-    title: m(msg("Enjoying T3 Code?")),
++    title: m(msg("Enjoying Echo?")),
+     description: m(msg("Give us a star on GitHub to let us know!")),
+     timeout: 0,
+     onClose: () => {
+diff --git a/apps/web/src/lib/bootError.ts b/apps/web/src/lib/bootError.ts
+index 8010aa9..2f6f1fb 100644
+--- a/apps/web/src/lib/bootError.ts
++++ b/apps/web/src/lib/bootError.ts
+@@ -1,8 +1,9 @@
++import pkg from "../../package.json" with { type: "json" };
+ import type { DesktopBridge, DesktopUpdateState } from "@t3tools/contracts";
+
+ const FALLBACK_TRIAGE_COMMAND = "npx t3 triage";
+-const DOWNLOAD_URL = "https://t3.codes/download";
+-const ISSUE_URL = "https://github.com/pingdotgg/t3code/issues/new";
++const DOWNLOAD_URL = "https://github.com/rodolphebarbanneau/echo/releases";
++const ISSUE_URL = "https://github.com/rodolphebarbanneau/echo/issues/new";
+ const LAST_FAILURE_KEY = "t3code:boot-failed-at";
+ const REPEAT_FAILURE_MS = 5 * 60_000;
+ const MAX_CAUSES = 3;
+@@ -131,7 +132,7 @@ function clientPlatform(bridge: DesktopBridge | undefined) {
+ }
+
+ function readEnvironment(bridge: DesktopBridge | undefined): BootErrorEnvironment {
+-  const version = import.meta.env.APP_VERSION;
++  const version = pkg.echoVersion;
+   return {
+     version,
+     channel:
+@@ -238,7 +239,7 @@ function mountUpdateButton(
+           : undefined;
+     run?.then(
+       (result) => render(result.state),
+-      (error: unknown) => console.warn("Could not update T3 Code.", error),
++      (error: unknown) => console.warn("Could not update Echo.", error),
+     );
+   });
+   // A pushed state is newer than the initial read, so the read must not overwrite it.
+@@ -258,7 +259,7 @@ function mountUpdateButton(
+ }
+
+ export function showBootError(error: unknown) {
+-  console.error("T3 Code failed to start.", error);
++  console.error("Echo failed to start.", error);
+   const bootShell = document.getElementById("boot-shell");
+   if (!bootShell) return;
+
+@@ -277,7 +278,7 @@ export function showBootError(error: unknown) {
+   };
+
+   const message = element("div", {}, [
+-    element("h1", { textContent: "T3 Code failed to start" }),
++    element("h1", { textContent: "Echo failed to start" }),
+     element("p", {
+       textContent: offline
+         ? "This browser appears to be offline. Check the connection, then reload."
+@@ -296,7 +297,7 @@ export function showBootError(error: unknown) {
+   const updateNote = element("p", { id: "boot-error-update-note", hidden: true });
+   if (bridge) mountUpdateButton(bridge, update, updateNote, announce);
+
+-  const command = element("code", { textContent: FALLBACK_TRIAGE_COMMAND });
++  const command = element("code", { textContent: "gh issue list --repo rodolphebarbanneau/echo" });
+   const copyCommand = element("button", {
+     className: "boot-error-icon",
+     type: "button",
+@@ -325,7 +326,6 @@ export function showBootError(error: unknown) {
+       },
+     ),
+   );
+-  void resolveTriageCommand(bridge).then((value) => (command.textContent = value));
+
+   let report = "(no error message)";
+   try {
+@@ -351,11 +351,8 @@ export function showBootError(error: unknown) {
+   );
+
+   const issue = new URL(ISSUE_URL);
+-  issue.searchParams.set("template", "bug_report.yml");
+-  issue.searchParams.set("title", "T3 Code failed to start");
+-  issue.searchParams.set("area", "apps/web");
+-  issue.searchParams.set("version", `${environment.version} (${environment.channel})`);
+-  issue.searchParams.set("environment", `${environment.surface}, ${environment.platform}`);
++  issue.searchParams.set("title", "Echo failed to start");
++  issue.searchParams.set("body", `Echo ${environment.version} (${environment.channel}) · ${environment.surface}, ${environment.platform}\n\nWhat happened before startup failed?\n`);
+   const link = (href: string, textContent: string) =>
+     element("a", { href, textContent, target: "_blank", rel: "noreferrer" });
+   const nightly = environment.channel === "nightly";
+@@ -368,14 +365,14 @@ export function showBootError(error: unknown) {
+             nightly ? `${DOWNLOAD_URL}?channel=nightly` : DOWNLOAD_URL,
+             nightly
+               ? "Download and reinstall the latest nightly build"
+-              : "Download and reinstall T3 Code",
++              : "Download and reinstall Echo",
+           ),
+         ]
+       : []),
+     element("div", {}, [
+       element("p", {
+         textContent:
+-          "Run this on the computer that runs T3 Code. Your agent can check the local logs and help you file a bug report.",
++          "Check open Echo issues with the GitHub CLI, or file a report below.",
+       }),
+       element("div", { id: "boot-error-command" }, [command, copyCommand]),
+     ]),
+diff --git a/apps/web/src/components/sidebar/updateEverythingRun.tsx b/apps/web/src/components/sidebar/updateEverythingRun.tsx
+index a161ef5..3b66d8b 100644
+--- a/apps/web/src/components/sidebar/updateEverythingRun.tsx
++++ b/apps/web/src/components/sidebar/updateEverythingRun.tsx
+@@ -14,7 +14,7 @@ import * as Stream from "effect/Stream";
+ import { AsyncResult, Atom, AtomRegistry } from "effect/reactivity";
+ import { msg } from "gt-react";
+
+-import { APP_VERSION } from "~/branding";
++import { ECHO_VERSION } from "~/branding";
+ import { environmentCatalog } from "~/connection/catalog";
+ import { m } from "~/i18n/messages";
+ import { appAtomRegistry } from "~/rpc/atomRegistry";
+@@ -290,7 +290,7 @@ function takeSavedUpdateEverythingResult(): typeof SavedResult.Type | null {
+ }
+
+ export function showUpdateEverythingResult(result: UpdateEverythingResult): void {
+-  const view = getUpdateEverythingToastView(result, APP_VERSION);
++  const view = getUpdateEverythingToastView(result, ECHO_VERSION);
+   if (!view) return;
+   toastManager.add(
+     stackedThreadToast({
+@@ -441,7 +441,7 @@ export function startDesktopUpdateLaunchNotice(): () => void {
+           type: "error",
+           title: m(msg("Update did not apply")),
+           description: m(
+-            msg`T3 Code is still on ${{ current: APP_VERSION }}. Install ${{ version: notAppliedVersion }} again from the update button.`,
++            msg`Echo is still on ${{ current: ECHO_VERSION }}. Install ${{ version: notAppliedVersion }} again from the update button.`,
+           ),
+         }),
+       );
+diff --git a/apps/web/src/components/sidebar/UpdateEverythingDialog.tsx b/apps/web/src/components/sidebar/UpdateEverythingDialog.tsx
+--- a/apps/web/src/components/sidebar/UpdateEverythingDialog.tsx
++++ b/apps/web/src/components/sidebar/UpdateEverythingDialog.tsx
+@@ -166,7 +166,7 @@
+               </T>
+             ) : (
+               <>
+-                T3 Code <span className="font-mono text-xs">{version}</span>
++                Echo <span className="font-mono text-xs">{version}</span>
+               </>
+             )}
+             {version !== null && providerCount > 0 ? " · " : null}
+@@ -206,7 +206,7 @@
+                   <span role="columnheader">
+                     <T>Machine</T>
+                   </span>
+-                  <span role="columnheader">T3 Code</span>
++                  <span role="columnheader">Echo</span>
+                   <span role="columnheader">
+                     <T>Providers</T>
+                   </span>
+diff --git a/apps/web/src/components/settings/UpdateTrackSwitchDialog.tsx b/apps/web/src/components/settings/UpdateTrackSwitchDialog.tsx
+--- a/apps/web/src/components/settings/UpdateTrackSwitchDialog.tsx
++++ b/apps/web/src/components/settings/UpdateTrackSwitchDialog.tsx
+@@ -204,7 +204,7 @@
+           ? [gt`This app's updates are off here, so reinstall it yourself to switch.`]
+           : []),
+         ...(switchesLocal && isMacPlatform(navigator.platform)
+-          ? [gt`If T3 Code does not reopen after it restarts, open it again.`]
++          ? [gt`If Echo does not reopen after it restarts, open it again.`]
+           : []),
+       ]}
+       restarts={everything.restarts}
+diff --git a/apps/web/src/components/ServerUpdateAction.tsx b/apps/web/src/components/ServerUpdateAction.tsx
+--- a/apps/web/src/components/ServerUpdateAction.tsx
++++ b/apps/web/src/components/ServerUpdateAction.tsx
+@@ -217,7 +217,7 @@
+       if (desktopTargets.length > 0) {
+         const confirmed =
+           (await requestConfirmDialog(
+-            gt`Update the T3 Code desktop apps on ${{ servers: desktopTargets.map((target) => target.serverLabel).join(", ") }}? They will close and relaunch on those machines.`,
++            gt`Update the desktop apps on ${{ servers: desktopTargets.map((target) => target.serverLabel).join(", ") }}? They will close and relaunch on those machines.`,
+             { initialFocus: "confirm" },
+           )) ?? true;
+         if (!confirmed) return;
+@@ -339,7 +339,7 @@
+     if (isDesktopAppUpdate) {
+       const confirmed =
+         (await requestConfirmDialog(
+-          gt`Update the T3 Code desktop app that runs the ${{ serverLabel }}? It will close and relaunch on that machine.`,
++          gt`Update the desktop app that runs the ${{ serverLabel }}? It will close and relaunch on that machine.`,
+           { initialFocus: "confirm" },
+         )) ?? true;
+       if (!confirmed) {
+diff --git a/apps/web/src/components/sidebar/SidebarHostPressureWarning.tsx b/apps/web/src/components/sidebar/SidebarHostPressureWarning.tsx
+--- a/apps/web/src/components/sidebar/SidebarHostPressureWarning.tsx
++++ b/apps/web/src/components/sidebar/SidebarHostPressureWarning.tsx
+@@ -179,7 +179,7 @@
+     case "disk":
+       return pressure === null || pressure.diskFreeBytes === null
+         ? gt`Agents fail once the disk is full. Remove worktrees you no longer need.`
+-        : gt`${{ free: formatBytes(pressure.diskFreeBytes) }} left where T3 Code keeps its data and worktrees. Agents fail once it is full. Remove worktrees you no longer need.`;
++        : gt`${{ free: formatBytes(pressure.diskFreeBytes) }} left where Echo keeps its data and worktrees. Agents fail once it is full. Remove worktrees you no longer need.`;
+     case "cpu":
+       return gt`Work waits for a free CPU most of the time, so agents and builds run slowly.`;
+     case "io":
+diff --git a/apps/web/src/components/settings/ChatGptWelcomeCoordinator.tsx b/apps/web/src/components/settings/ChatGptWelcomeCoordinator.tsx
+--- a/apps/web/src/components/settings/ChatGptWelcomeCoordinator.tsx
++++ b/apps/web/src/components/settings/ChatGptWelcomeCoordinator.tsx
+@@ -70,7 +70,7 @@
+           </DialogTitle>
+           <DialogDescription>
+             <T>
+-              Eligible usage in T3 Code uses your ChatGPT plan. Manage your shared usage and any
++              Eligible usage in Echo uses your ChatGPT plan. Manage your shared usage and any
+               credit settings in ChatGPT.
+             </T>
+           </DialogDescription>
+diff --git a/apps/web/src/components/promptLinks/linkedPrompt.ts b/apps/web/src/components/promptLinks/linkedPrompt.ts
+--- a/apps/web/src/components/promptLinks/linkedPrompt.ts
++++ b/apps/web/src/components/promptLinks/linkedPrompt.ts
+@@ -23,8 +23,8 @@
+       msg`${plural(
+         { count: prompt.hiddenCharacters },
+         {
+-          one: part`T3 Code removed ${{ count: prompt.hiddenCharacters }} hidden character. Read the prompt before you send it.`,
+-          other: part`T3 Code removed ${{ count: prompt.hiddenCharacters }} hidden characters. Read the prompt before you send it.`,
++          one: part`Echo removed ${{ count: prompt.hiddenCharacters }} hidden character. Read the prompt before you send it.`,
++          other: part`Echo removed ${{ count: prompt.hiddenCharacters }} hidden characters. Read the prompt before you send it.`,
+         },
+       )}`,
+     ),
+diff --git a/apps/web/src/hooks/useStartTriage.ts b/apps/web/src/hooks/useStartTriage.ts
+--- a/apps/web/src/hooks/useStartTriage.ts
++++ b/apps/web/src/hooks/useStartTriage.ts
+@@ -86,7 +86,7 @@
+     // A null result means the user went elsewhere; only a throw is a failure.
+     await handleNewThread(scopeProjectRef(project.value.environmentId, project.value.id), {
+       prompt: prepared.value.prompt,
+-    }).catch(() => fail(m(msg("T3 Code could not open a new thread."))));
++    }).catch(() => fail(m(msg("Echo could not open a new thread."))));
+   };
+
+   return async (environmentId: EnvironmentId) => {
+diff --git a/apps/web/src/components/chat/TriageDraftHero.tsx b/apps/web/src/components/chat/TriageDraftHero.tsx
+--- a/apps/web/src/components/chat/TriageDraftHero.tsx
++++ b/apps/web/src/components/chat/TriageDraftHero.tsx
+@@ -32,7 +32,7 @@
+           label={
+             <>
+               <T>
+-                The agent reads T3 Code's logs and source here, and asks before it applies a fix or
++                The agent reads Echo's logs and source here, and asks before it applies a fix or
+                 posts anything.
+               </T>
+             </>
+diff --git a/apps/web/src/components/settings/NotificationSettings.tsx b/apps/web/src/components/settings/NotificationSettings.tsx
+index d234056..61d2c98 100644
+--- a/apps/web/src/components/settings/NotificationSettings.tsx
++++ b/apps/web/src/components/settings/NotificationSettings.tsx
+@@ -27,7 +27,7 @@ export function NotificationSettings() {
+       {...searchableSetting("thread-notifications")}
+       description={
+         permissionMessage ??
+-        gt`System alerts when a thread finishes, fails, or needs input or approval. Applies to this device while T3 Code is open.`
++        gt`Get alerts for new Actions and for threads that finish, fail or need a decision. This setting applies to this device while Echo is open.`
+       }
+       control={
+         <Select
+diff --git a/apps/web/src/desktopAppActivation.ts b/apps/web/src/desktopAppActivation.ts
+index d291e7e..85f7eef 100644
+--- a/apps/web/src/desktopAppActivation.ts
++++ b/apps/web/src/desktopAppActivation.ts
+@@ -85,7 +85,7 @@ export async function handleDesktopAppActivationRequest(
+       return failure(
+         request.requestId,
+         "project-create-failed",
+-        errorMessage(error, "T3 Code could not add the project."),
++        errorMessage(error, "Echo could not add the project."),
+       );
+     }
+   }
+@@ -99,7 +99,7 @@ export async function handleDesktopAppActivationRequest(
+       return failure(
+         request.requestId,
+         "thread-open-failed",
+-        "T3 Code could not open a new thread for the project.",
++        "Echo could not open a new thread for the project.",
+       );
+     }
+     return {
+@@ -113,7 +113,7 @@ export async function handleDesktopAppActivationRequest(
+     return failure(
+       request.requestId,
+       "thread-open-failed",
+-      errorMessage(error, "T3 Code could not open a new thread for the project."),
++      errorMessage(error, "Echo could not open a new thread for the project."),
+     );
+   }
+ }
+diff --git a/apps/web/src/hooks/useOpenLocalWorkspace.ts b/apps/web/src/hooks/useOpenLocalWorkspace.ts
+index b6a34a9..ef502e9 100644
+--- a/apps/web/src/hooks/useOpenLocalWorkspace.ts
++++ b/apps/web/src/hooks/useOpenLocalWorkspace.ts
+@@ -74,7 +74,7 @@ export function useOpenLocalWorkspace() {
+           const error = squashAtomCommandFailure(result);
+           throw error instanceof Error
+             ? error
+-            : new Error(m(msg("T3 Code could not add the project.")));
++            : new Error(m(msg("Echo could not add the project.")));
+         }
+         return projectId;
+       },
+diff --git a/apps/web/src/components/sidebar/SidebarFolderDrop.tsx b/apps/web/src/components/sidebar/SidebarFolderDrop.tsx
+index 49bd027..65e8632 100644
+--- a/apps/web/src/components/sidebar/SidebarFolderDrop.tsx
++++ b/apps/web/src/components/sidebar/SidebarFolderDrop.tsx
+@@ -78,7 +78,7 @@ export function SidebarFolderDrop(props: { children: ReactNode }) {
+         stackedThreadToast({
+           type: "error",
+           title: gt`Could not add "${{ name: folder.name }}"`,
+-          description: response?.message ?? gt`T3 Code could not read the folder's path.`,
++          description: response?.message ?? gt`Echo could not read the folder's path.`,
+         }),
+       );
+     }
+diff --git a/apps/web/src/components/promptLinks/NewThreadLinkView.tsx b/apps/web/src/components/promptLinks/NewThreadLinkView.tsx
+index d0b5041..f82f59b 100644
+--- a/apps/web/src/components/promptLinks/NewThreadLinkView.tsx
++++ b/apps/web/src/components/promptLinks/NewThreadLinkView.tsx
+@@ -147,7 +147,7 @@ export function NewThreadLinkView({ link }: { readonly link: NewThreadLink }) {
+     }).catch(() => null);
+     if (opened === null) {
+       openedLinkKeys.delete(locationKey);
+-      setState({ status: "failed", message: gt`T3 Code could not open a new thread.` });
++      setState({ status: "failed", message: gt`Echo could not open a new thread.` });
+       return;
+     }
+     setState({ status: "opened" });
+diff --git a/apps/web/src/components/promptLinks/HostedPromptLinkLanding.tsx b/apps/web/src/components/promptLinks/HostedPromptLinkLanding.tsx
+index a603c08..676d8cf 100644
+--- a/apps/web/src/components/promptLinks/HostedPromptLinkLanding.tsx
++++ b/apps/web/src/components/promptLinks/HostedPromptLinkLanding.tsx
+@@ -54,7 +54,7 @@ function summarize(
+           ? {
+               title: resolve(msg("Open this thread")),
+               description: resolve(
+-                msg("It opens in T3 Code if you're connected to the machine it runs on."),
++                msg("It opens in Echo if you're connected to the machine it runs on."),
+               ),
+               prompt: null,
+               details: [],
+@@ -179,8 +179,8 @@ function HostedPromptLinkLanding({
+             {gt`${plural(
+               { count: prompt.hiddenCharacters },
+               {
+-                one: part`T3 Code removed ${{ count: prompt.hiddenCharacters }} hidden character. Read the prompt before you send it.`,
+-                other: part`T3 Code removed ${{ count: prompt.hiddenCharacters }} hidden characters. Read the prompt before you send it.`,
++                one: part`Echo removed ${{ count: prompt.hiddenCharacters }} hidden character. Read the prompt before you send it.`,
++                other: part`Echo removed ${{ count: prompt.hiddenCharacters }} hidden characters. Read the prompt before you send it.`,
+               },
+             )}`}
+           </AlertDescription>
+@@ -204,7 +204,7 @@ function HostedPromptLinkLanding({
+           </Button>
+         ) : null}
+         <Button variant="ghost" render={<a href={DESKTOP_DOWNLOAD_URL} />}>
+-          <T>Get T3 Code</T>
++          <T>Get Echo</T>
+         </Button>
+       </div>
+       <label className="mt-4 flex items-center gap-2 text-sm text-muted-foreground">
+diff --git a/apps/web/src/components/preview/PreviewView.tsx b/apps/web/src/components/preview/PreviewView.tsx
+index 2767e06..4c7e416 100644
+--- a/apps/web/src/components/preview/PreviewView.tsx
++++ b/apps/web/src/components/preview/PreviewView.tsx
+@@ -1141,7 +1141,7 @@ export function PreviewView({
+           ) : (
+             <div className="flex h-full items-center justify-center p-8 text-center">
+               <p className="max-w-sm text-sm text-muted-foreground">
+-                <T>This tab is open in the T3 Code desktop app.</T>
++                <T>This tab is open in the Echo desktop app.</T>
+               </p>
+             </div>
+           )
+diff --git a/apps/web/src/components/preview/PreviewPanel.tsx b/apps/web/src/components/preview/PreviewPanel.tsx
+index c1c69d9..bbdc231 100644
+--- a/apps/web/src/components/preview/PreviewPanel.tsx
++++ b/apps/web/src/components/preview/PreviewPanel.tsx
+@@ -41,7 +41,7 @@ export function PreviewPanel({
+         <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-3 p-8 text-center">
+           <p className="max-w-sm text-sm text-muted-foreground">
+             {canOperatePreview
+-              ? gt`Preview is only available in the T3 Code desktop app.`
++              ? gt`Preview is only available in the Echo desktop app.`
+               : gt`Pair this client again with preview access to control browser previews.`}
+           </p>
+         </div>
+diff --git a/apps/web/src/components/chat/McpSignInCard.tsx b/apps/web/src/components/chat/McpSignInCard.tsx
+index efef2af..916cb12 100644
+--- a/apps/web/src/components/chat/McpSignInCard.tsx
++++ b/apps/web/src/components/chat/McpSignInCard.tsx
+@@ -73,7 +73,7 @@ export function McpSignInCard({
+             <span className="truncate">
+               {signedIn
+                 ? gt`Signed in to ${{ server }}`
+-                : gt`${{ server }} needs a sign-in in T3 Code`}
++                : gt`${{ server }} needs a sign-in in Echo`}
+             </span>
+             {signedIn ? (
+               <CheckIcon aria-hidden className="size-3.5 shrink-0 text-success-foreground" />
+diff --git a/apps/web/src/components/settings/BrowserImportWizard.tsx b/apps/web/src/components/settings/BrowserImportWizard.tsx
+index bbee41b..a29d4a4 100644
+--- a/apps/web/src/components/settings/BrowserImportWizard.tsx
++++ b/apps/web/src/components/settings/BrowserImportWizard.tsx
+@@ -285,12 +285,12 @@ function FullDiskAccessStep({
+       <DialogHeader>
+         <DialogTitle>
+           <T>
+-            Let T3 Code read <Var>{source.name}</Var>&rsquo;s cookies
++            Let Echo read <Var>{source.name}</Var>&rsquo;s cookies
+           </T>
+         </DialogTitle>
+         <DialogDescription>
+           <T>
+-            To import cookies from <Var>{source.name}</Var>, T3 Code needs Full Disk Access. Turn it
++            To import cookies from <Var>{source.name}</Var>, Echo needs Full Disk Access. Turn it
+             on in System Settings, then come back to finish the import. You can revoke it again once
+             the import is done.
+           </T>
+@@ -323,8 +323,8 @@ function FullDiskAccessStep({
+         {!permission.isReady(["fullDiskAccess"]) ? (
+           <p className="mt-3 text-xs text-muted-foreground">
+             {stillRequired
+-              ? gt`Access is still required. Quit and reopen T3 Code if you just allowed it, then retry the import.`
+-              : gt`If access doesn't update after you allow it, quit and reopen T3 Code, then retry the import.`}
++              ? gt`Access is still required. Quit and reopen Echo if you just allowed it, then retry the import.`
++              : gt`If access doesn't update after you allow it, quit and reopen Echo, then retry the import.`}
+           </p>
+         ) : null}
+       </DialogPanel>
+diff --git a/apps/web/src/components/settings/CodexSetupSection.tsx b/apps/web/src/components/settings/CodexSetupSection.tsx
+index 0c19695..df3282a 100644
+--- a/apps/web/src/components/settings/CodexSetupSection.tsx
++++ b/apps/web/src/components/settings/CodexSetupSection.tsx
+@@ -568,7 +568,7 @@ function ManagedCodexSetup({
+     !handoff && auth?.phase === "waiting" && url ? (
+       <div className="flex w-full flex-col gap-3 text-xs leading-relaxed text-muted-foreground">
+         <p>
+-          <T>If sign-in doesn't return to T3 Code, paste the URL from the final localhost page.</T>
++          <T>If sign-in doesn't return to Echo, paste the URL from the final localhost page.</T>
+         </p>
+         <form
+           className="flex flex-col gap-2 sm:flex-row sm:items-center"

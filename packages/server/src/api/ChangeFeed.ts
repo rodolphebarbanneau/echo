@@ -17,6 +17,12 @@ export class ChangeFeed {
   private readonly deltas: Array<StoredDelta> = [];
   private readonly listeners = new Set<ChangeFeedListener>();
 
+  private readonly beforeReplay: (() => void) | undefined;
+
+  constructor(beforeReplay?: () => void) {
+    this.beforeReplay = beforeReplay;
+  }
+
   publish(revision: number, changes: ReadonlyArray<EchoDeltaEntity>): void {
     if (changes.length === 0) return;
     this.deltas.push({ revision, changes });
@@ -34,6 +40,7 @@ export class ChangeFeed {
   }
 
   getDeltasSince(since: number, currentRevision?: number): ReadonlyArray<StoredDelta> | null {
+    this.beforeReplay?.();
     if (this.deltas.length === 0) {
       if (currentRevision !== undefined) {
         return since === currentRevision ? [] : null;
@@ -79,6 +86,10 @@ export class ChangeFeed {
         }
       }
     }
+    return this.listen(listener);
+  }
+
+  listen(listener: ChangeFeedListener): () => void {
     this.listeners.add(listener);
     return () => {
       this.listeners.delete(listener);

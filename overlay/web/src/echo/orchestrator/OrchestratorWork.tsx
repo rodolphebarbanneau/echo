@@ -1,3 +1,4 @@
+import { HelperBrowser } from "../actions/AssistanceSession";
 import {
   ECHO_RPC_METHODS,
   workerThreadTitle,
@@ -318,6 +319,36 @@ function ReportDialog({
                               <RelativeTime timestamp={item.disposition.at} />
                             </p>
                           )}
+                          {item.userDecisions?.map((decision) => {
+                            const review = state.actions.get(decision.actionId);
+                            return (
+                              <p
+                                key={JSON.stringify([
+                                  decision.actionId,
+                                  decision.operation,
+                                  decision.at,
+                                ])}
+                                className="text-muted-foreground"
+                              >
+                                {decision.operation === "stop" ? "Stopped" : "Restarted"} ·{" "}
+                                {review?.spaceId === result.spaceId ? (
+                                  <button
+                                    type="button"
+                                    className="cursor-pointer text-left text-primary hover:underline"
+                                    onClick={() => {
+                                      close();
+                                      props.onOpenAction(review.id);
+                                    }}
+                                  >
+                                    {decision.label}
+                                  </button>
+                                ) : (
+                                  decision.label
+                                )}{" "}
+                                · <RelativeTime timestamp={decision.at} />
+                              </p>
+                            );
+                          })}
                           {action && (
                             <button
                               type="button"
@@ -1061,6 +1092,7 @@ export function WorkerConversationSurface(props: WorkProps & { readonly threadRe
           </Button>
         )}
       </div>
+      {connected && <HelperBrowser threadRef={threadRef} />}
       {row?.pending.map((action) => (
         <button
           key={action.id}

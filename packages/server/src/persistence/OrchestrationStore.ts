@@ -86,6 +86,19 @@ export interface WakeAttempt {
   readonly receipts: readonly string[];
 }
 
+// Only the current assignment can link back to its supervised approval. A move
+// or re-adoption must never expose an earlier Space's decision to a new owner.
+const selectManagedThreads = `
+  SELECT m.*, CASE WHEN m.managed=1 AND m.purpose='helper' AND m.launched_by_echo=1 THEN (
+    SELECT launch.action_id FROM worker_capture_boundary b
+    JOIN thread_assignment a ON a.environment_id=b.environment_id AND a.thread_id=b.thread_id
+      AND a.revision=b.assignment_revision AND a.space_id=b.space_id
+    JOIN effect_row launch ON launch.id=json_extract(b.launch_json, '$.operationId')
+    WHERE b.environment_id=m.environment_id AND b.thread_id=m.thread_id AND b.space_id=m.space_id
+      AND launch.space_id=m.space_id AND launch.kind='launch_thread'
+      AND json_extract(launch.payload_json, '$.supervisedAssistance')=1
+  ) END AS assistance_action_id FROM managed_thread m`;
+
 // Moving a thread clears its managed role. On re-adoption it can look like ordinary work,
 // but one-task assistance stays supervised across every assignment of this native thread.
 // Pre-schema-15 helpers have no launch receipt. Their activity still identifies them
@@ -1255,10 +1268,20 @@ export class OrchestrationStore extends StoreTransactions {
     );
   }
 
+  supervisedBrowserThreads(environmentId: EnvironmentId) {
+    return this.db
+      .prepare(`SELECT DISTINCT b.thread_id FROM worker_capture_boundary b
+      JOIN effect_row launch ON launch.id=json_extract(b.launch_json, '$.operationId')
+      WHERE b.environment_id=? AND launch.kind='launch_thread'
+        AND json_extract(launch.payload_json, '$.supervisedAssistance')=1`)
+      .all(environmentId)
+      .map((row) => String(row.thread_id));
+  }
+
   listManagedThreads(spaceId?: SpaceId | null) {
     const rows = spaceId
-      ? this.db.prepare("SELECT * FROM managed_thread WHERE space_id=? ORDER BY rowid").all(spaceId)
-      : this.db.prepare("SELECT * FROM managed_thread").all();
+      ? this.db.prepare(`${selectManagedThreads} WHERE m.space_id=? ORDER BY m.rowid`).all(spaceId)
+      : this.db.prepare(selectManagedThreads).all();
     return rows.map(mapManagedThread);
   }
 
@@ -1306,7 +1329,7 @@ export class OrchestrationStore extends StoreTransactions {
 
   getManagedThread(environmentId: EnvironmentId, threadId: ThreadId): ManagedThread | null {
     const row = this.db
-      .prepare(`SELECT * FROM managed_thread WHERE environment_id = ? AND thread_id = ?`)
+      .prepare(`${selectManagedThreads} WHERE m.environment_id = ? AND m.thread_id = ?`)
       .get(environmentId, threadId) as Record<string, unknown> | undefined;
     return row ? mapManagedThread(row) : null;
   }
@@ -1652,12 +1675,14 @@ export class OrchestrationStore extends StoreTransactions {
   // Widget reads use the same domain rows as sync. Keep device grants,
   // historical receipts and the rendered widgets themselves out of this path.
   readCoreState() {
+    // Listing Actions can commit a missed assistance deadline. Capture its revision too.
+    const actions = this.actions.listActions();
     return {
       revision: this.database.getRevision(),
       spaces: this.listSpaces(),
       goals: this.goals.listGoals(),
       checks: this.goals.listChecks(),
-      actions: this.actions.listActions(),
+      actions,
       environments: this.snapshotEnvironments(),
     };
   }

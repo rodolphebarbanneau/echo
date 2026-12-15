@@ -27,6 +27,7 @@ diff --git a/apps/web/src/components/settings/AppearanceSettingsPanel.tsx b/apps
      </SettingsPageContainer>
    );
 diff --git a/apps/web/src/components/settings/SettingsPanels.tsx b/apps/web/src/components/settings/SettingsPanels.tsx
+index f6fa738..d269de6 100644
 --- a/apps/web/src/components/settings/SettingsPanels.tsx
 +++ b/apps/web/src/components/settings/SettingsPanels.tsx
 @@ -588,6 +588,8 @@ export function useSettingsRestore(onRestored?: () => void) {
@@ -47,6 +48,36 @@ diff --git a/apps/web/src/components/settings/SettingsPanels.tsx b/apps/web/src/
        sidebarRowLayout: DEFAULT_UNIFIED_SETTINGS.sidebarRowLayout,
        ...RESET_THREAD_DETAILS_ITEMS,
        fontFamilySans: DEFAULT_UNIFIED_SETTINGS.fontFamilySans,
+@@ -894,8 +898,7 @@ export function GeneralSettingsPanel() {
+           {...setting("in-app-notifications")}
+           description={
+             <T>
+-              Show a toast when another thread finishes, fails, or needs input or approval while
+-              this app has focus.
++              Show a banner for new Actions and updates from other threads while Echo has focus.
+             </T>
+           }
+           control={
+@@ -2635,8 +2638,8 @@ export function AboutSettingsPanel() {
+           {...setting("privacy-policy")}
+           description={
+             telemetryOff === undefined
+-              ? gt`How we handle your data, including the pseudonymous product usage data T3 Code collects.`
+-              : gt`How we handle your data. ${{ telemetryOff }}`
++              ? gt`How T3 handles data when you use its services.`
++              : gt`How T3 handles data when you use its services. ${{ telemetryOff }}`
+           }
+           control={
+             <Button
+@@ -2650,7 +2653,7 @@ export function AboutSettingsPanel() {
+         />
+         <SettingsRow
+           {...setting("open-source-licenses")}
+-          description={gt`Notices for dependencies, assets, and optional tools used by T3 Code.`}
++          description={gt`Notices for dependencies, assets, and optional tools used by Echo.`}
+           control={
+             <Button
+               render={<Link to="/settings/open-source-licenses" />}
 diff --git a/apps/web/src/components/settings/SidebarRowLayoutRow.tsx b/apps/web/src/components/settings/SidebarRowLayoutRow.tsx
 --- a/apps/web/src/components/settings/SidebarRowLayoutRow.tsx
 +++ b/apps/web/src/components/settings/SidebarRowLayoutRow.tsx

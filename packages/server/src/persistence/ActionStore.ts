@@ -1,4 +1,5 @@
-import { nowIso } from "../time.ts";
+import { epochMillis, isoAt, nowIso } from "../time.ts";
+import { ASSISTANCE_TTL_MS, assistanceExpiresAt, assistanceWindowClosed } from "@echo/contracts";
 import type {
   Action,
   ActionId,
@@ -65,6 +66,7 @@ export class ActionStore {
     if (!action || (action.status !== "open" && action.status !== "snoozed")) return;
     const expired: Action = {
       ...action,
+      ...(assistanceExpiresAt(action) !== null ? { options: [] } : {}),
       status: "expired",
       snoozedUntil: null,
       resolvedAt: nowIso(),
@@ -276,11 +278,54 @@ export class ActionStore {
       );
   }
 
+  /** Reconcile before paging or counting, including after sleep and before replay.
+   * Only load full payloads for overdue offers. Return the next server deadline. */
+  expireAssistance(now = epochMillis()): number | null {
+    const pending = this.db
+      .prepare(`SELECT id, created_at FROM action
+        WHERE status IN ('open','snoozed') AND kind='approval'
+          AND json_extract(effect_json, '$.kind')='launch_thread'
+          AND json_extract(effect_json, '$.supervisedAssistance')=1`)
+      .all();
+    const due: ActionId[] = [];
+    let next: number | null = null;
+    for (const row of pending) {
+      const deadline = Date.parse(String(row.created_at)) + ASSISTANCE_TTL_MS;
+      if (assistanceWindowClosed(deadline, now)) due.push(row.id as ActionId);
+      else if (next === null || deadline < next) next = deadline;
+    }
+    if (due.length) {
+      const read = this.db.prepare("SELECT * FROM action WHERE id=?");
+      this.transactions.atomic(() => {
+        for (const id of due) {
+          const row = read.get(id);
+          if (row) this.expireIfDue(mapAction(row), now);
+        }
+      });
+    }
+    return next;
+  }
+
+  private expireIfDue(action: Action, now = epochMillis()): Action {
+    if (action.status !== "open" && action.status !== "snoozed") return action;
+    const deadline = assistanceExpiresAt(action);
+    if (deadline === null || !assistanceWindowClosed(deadline, now)) return action;
+    return this.updateAction(
+      "system:assistance_timer",
+      {
+        ...action,
+        status: "expired",
+        options: [],
+        snoozedUntil: null,
+        resolvedAt: isoAt(deadline <= now ? deadline : now),
+      },
+      "action.expired",
+    );
+  }
+
   getAction(id: ActionId): Action | null {
-    const row = this.db.prepare(`${selectActions} WHERE id = ?`).get(id) as
-      | Record<string, unknown>
-      | undefined;
-    return row ? mapAction(row) : null;
+    const row = this.db.prepare(`${selectActions} WHERE id = ?`).get(id);
+    return row ? this.expireIfDue(mapAction(row)) : null;
   }
 
   findActionByDedupeKey(dedupeKey: string): Action | null {
@@ -313,8 +358,9 @@ export class ActionStore {
     const row = this.db
       .prepare(`${selectActions} WHERE space_id = ? AND source = 'engine' AND source_ref = ?
       AND status IN ('open', 'snoozed', 'dismissed') ORDER BY rowid DESC LIMIT 1`)
-      .get(spaceId, sourceRef) as Record<string, unknown> | undefined;
-    return row ? mapAction(row) : null;
+      .get(spaceId, sourceRef);
+    const action = row ? this.expireIfDue(mapAction(row)) : null;
+    return action?.status === "expired" ? null : action;
   }
 
   /** Match only current native requests on this exact worker. Historical
@@ -329,10 +375,14 @@ export class ActionStore {
       .map(mapAction);
   }
 
-  listActions(filter?: {
-    readonly spaceId?: SpaceId | null;
-    readonly status?: Action["status"];
-  }): ReadonlyArray<Action> {
+  listActions(
+    filter?: {
+      readonly spaceId?: SpaceId | null;
+      readonly status?: Action["status"];
+    },
+    now = epochMillis(),
+  ): ReadonlyArray<Action> {
+    this.expireAssistance(now);
     let sql = `${selectActions} WHERE 1=1`;
     const params: Array<string> = [];
     if (filter?.spaceId !== undefined && filter.spaceId !== null) {
@@ -351,6 +401,7 @@ export class ActionStore {
   // Keep the full replay history in SQLite. A wake only includes the first
   // fifteen open decisions, without any evidence bodies or effect payloads.
   wakeActions(spaceId: SpaceId | null) {
+    this.expireAssistance();
     return this.db
       .prepare(`
       SELECT id, kind, status, ask, thread_id AS threadId FROM action
@@ -372,6 +423,7 @@ export class ActionStore {
   // history for counts would make a small context response grow with the log.
   contextPage(spaceId: SpaceId | null, kind: "open" | "recent", limit: number) {
     const open = kind === "open";
+    if (open) this.expireAssistance();
     const filter = open
       ? "status IN ('open','snoozed')"
       : "status='resolved' AND resolved_by IN ('echo','user')";

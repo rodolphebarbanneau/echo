@@ -4,7 +4,7 @@ import {
   type RowCommands,
   type RowRenderer,
 } from "./SidebarOutline";
-import type { SnoozePreset } from "../actions/ActionView.logic";
+import { canSnoozeAction, type SnoozePreset } from "../actions/ActionView.logic";
 import { useDetailSnooze, useOpenAction, useOpenActionQueue } from "../actions/useActionOrigin";
 import {
   actionHeightBucket,
@@ -439,6 +439,7 @@ const ActionRow = memo(function ActionRow({
   const [pending, setPending] = useState(false);
   const [menuReady, setMenuReady] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
+  const canSnooze = canSnoozeAction(action);
   const busy = useRef(false);
 
   const handleMenuOpenChange = (nextOpen: boolean) => {
@@ -488,7 +489,11 @@ const ActionRow = memo(function ActionRow({
           <button
             type="button"
             className={cn(ROW, "scroll-mt-9", parent ? "ps-3" : "rounded-lg")}
-            aria-keyshortcuts="Shift+F10 Alt+ArrowUp Alt+ArrowDown Alt+ArrowLeft Alt+ArrowRight"
+            aria-keyshortcuts={
+              canSnooze
+                ? "Shift+F10 Alt+ArrowUp Alt+ArrowDown Alt+ArrowLeft Alt+ArrowRight"
+                : "Alt+ArrowUp Alt+ArrowDown Alt+ArrowLeft Alt+ArrowRight"
+            }
             data-sidebar-row={`action:${action.id}`}
             data-sidebar-parent={parent ?? "section:actions"}
             aria-current={selected ? "page" : undefined}
@@ -506,7 +511,7 @@ const ActionRow = memo(function ActionRow({
           age={<SidebarAge timestamp={action.createdAt} />}
         />
       </SharedTooltipTrigger>
-      {menuReady || menuOpen ? (
+      {!canSnooze ? null : menuReady || menuOpen ? (
         <SnoozeMenu
           open={menuOpen}
           onOpenChange={handleMenuOpenChange}
@@ -515,7 +520,7 @@ const ActionRow = memo(function ActionRow({
           showShortcut={false}
           triggerLabel=""
           dueAt={goal?.dueAt}
-          environmentId={action.environmentId}
+          action={action}
           onSelectPreset={(preset) =>
             selected ? void onSnooze(action, preset, true) : void toggle(preset)
           }

@@ -199,8 +199,8 @@ export const buildHostConfig = Effect.fn("echo.hosts.buildConfig")(function* (
       tailscaleServePort: 443,
       desktopTelemetryFd: 4,
       desktopTelemetryControlFd: 5,
-      desktopBrowserFd: 6,
-      desktopBrowserControlFd: 7,
+      // T3's Electron browser host attaches only to the primary environment.
+      // Secondary hosts use the native streamed preview from the first open.
     },
     bootstrapDelivery: "fd3",
     currentBootstrapToken,

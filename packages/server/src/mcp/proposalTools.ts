@@ -2,6 +2,8 @@ import { boundedWorkerRead } from "./WorkerOperations.ts";
 import {
   ActionStep,
   EvidenceReference,
+  ReportItemSelection,
+  isReportDecision,
   VerifierConfig,
   type Action,
   type ActionId,
@@ -62,6 +64,14 @@ function sanitizeOrchestratorOptions(raw: unknown): Array<ActionOption> {
 }
 
 const isActionSteps = Schema.is(Schema.Array(ActionStep));
+const isBlockedItems = Schema.is(
+  Schema.Array(
+    Schema.Struct({
+      ...ReportItemSelection.fields,
+      reason: Schema.String.check(Schema.isMinLength(12), Schema.isMaxLength(500)),
+    }),
+  ).check(Schema.isMinLength(1), Schema.isMaxLength(80)),
+);
 const isEvidenceReferences = Schema.is(Schema.Array(EvidenceReference));
 const isVerifierConfig = Schema.is(VerifierConfig);
 
@@ -99,6 +109,7 @@ function sanitizeActionRecommendation(raw: unknown): ActionRecommendation | null
 
 export function createProposalTools({
   store,
+  dispatcher,
   evidence,
   actionFactory,
   ensureHelperProject,
@@ -106,7 +117,13 @@ export function createProposalTools({
   threads,
 }: Pick<
   ToolServices,
-  "store" | "evidence" | "actionFactory" | "ensureHelperProject" | "mirror" | "threads"
+  | "store"
+  | "dispatcher"
+  | "evidence"
+  | "actionFactory"
+  | "ensureHelperProject"
+  | "mirror"
+  | "threads"
 >) {
   function requireEditableAction(scopeId: SpaceId, actionId: ActionId): Action {
     const action = store.actions.getAction(actionId);
@@ -247,6 +264,41 @@ export function createProposalTools({
           undo: null,
           resolvedAt: null,
         });
+        // Publish the review and the proposed dependencies together, so the
+        // user can inspect the complete selection before answering.
+        const blocked = args.blockedItems;
+        if (blocked !== undefined) {
+          if (
+            !isBlockedItems(blocked) ||
+            !isReportDecision(action) ||
+            action.status === "resolved" ||
+            new Set(blocked.map((entry) => entry.resultId)).size !== blocked.length
+          )
+            throw new Error(
+              "Provide pending tasks or blockers and a review or input with choices.",
+            );
+          for (const { resultId, revision, itemIds, reason } of blocked) {
+            const report = dispatcher.inbox.read(scopeId, resultId);
+            if (
+              !itemIds.every((id) =>
+                report.items.some(
+                  (item) => item.id === id && (item.kind === "task" || item.kind === "blocker"),
+                ),
+              )
+            )
+              throw new Error("Select only tasks or blockers in this report.");
+            dispatcher.inbox.account(
+              scopeId,
+              resultId,
+              itemIds[0]!,
+              "blocked",
+              reason,
+              action.id,
+              revision,
+              itemIds.slice(1),
+            );
+          }
+        }
         return { actionId: action.id, status: action.status };
       });
     },

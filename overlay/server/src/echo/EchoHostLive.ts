@@ -38,6 +38,7 @@ import {
   nativeThreadDigest,
   nativeThreadShell,
   selectQueuedEchoRunsToCancel,
+  supervisedBrowserThreadId,
   workerRunSelection,
   narrowDeviceScopes,
   resolveRequestResponse,
@@ -1359,10 +1360,14 @@ export const makeEchoHostLive = Effect.gen(function* () {
             shouldUseWorktree || Boolean(trimmedBaseBranch) || effect.purpose !== "helper",
           );
           const messageId = `msg_${t3CommandId}` as MessageId;
+          const assistanceId = effect.supervisedAssistance
+            ? supervisedBrowserThreadId(t3CommandId)
+            : undefined;
           ensureRunning?.();
           const launched = await runPromise(
             threadLauncher.launch({
               commandId,
+              ...(assistanceId ? { threadId: assistanceId } : {}),
               createdBy: "agent",
               creationSource: "server",
               projectId,
@@ -1382,6 +1387,8 @@ export const makeEchoHostLive = Effect.gen(function* () {
               },
             }),
           );
+          if (assistanceId && launched.threadId !== assistanceId)
+            throw new Error("The browser helper did not confirm the requested thread.");
           return {
             threadId: launched.threadId,
             ...launchedWorkerRun(launched.projection, messageId),

@@ -189,6 +189,10 @@ export function mapLink(r: Record<string, unknown>): ThreadLink {
 }
 
 export function mapAction(r: Record<string, unknown>): Action {
+  const effect: Action["effect"] = r.effect_json ? JSON.parse(String(r.effect_json)) : null;
+  // Earlier hosts retained the original approval choices when retiring an offer.
+  const expiredAssistance =
+    r.status === "expired" && effect?.kind === "launch_thread" && effect.supervisedAssistance;
   return {
     id: r.id as ActionId,
     ...(typeof r.delivery_id === "string" ? { deliveryId: r.delivery_id } : {}),
@@ -203,12 +207,12 @@ export function mapAction(r: Record<string, unknown>): Action {
     rank: Number(r.rank),
     ask: String(r.ask),
     summary: String(r.summary),
-    options: JSON.parse(String(r.options_json)),
+    options: expiredAssistance ? [] : JSON.parse(String(r.options_json)),
     steps: JSON.parse(String(r.steps_json)),
     recommendation: r.recommendation_json ? JSON.parse(String(r.recommendation_json)) : null,
     evidence: JSON.parse(String(r.evidence_json)),
     ...(r.proposal_json ? { proposal: JSON.parse(String(r.proposal_json)) } : {}),
-    effect: r.effect_json ? JSON.parse(String(r.effect_json)) : null,
+    effect,
     payloadDigest: (r.payload_digest as string | null) ?? null,
     status: r.status as Action["status"],
     snoozedUntil: (r.snoozed_until as IsoDateTime | null) ?? null,
@@ -312,6 +316,9 @@ export function mapManagedThread(r: Record<string, unknown>): ManagedThread {
     launchedByEcho: Boolean(r.launched_by_echo),
     managed: Boolean(r.managed),
     purpose: r.purpose as ManagedThread["purpose"],
+    ...(typeof r.assistance_action_id === "string"
+      ? { assistanceActionId: r.assistance_action_id as ActionId }
+      : {}),
     autoFollowUps: Number(r.auto_follow_ups),
     reviewRound: Number(r.review_round),
   };

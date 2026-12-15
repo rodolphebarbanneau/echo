@@ -8,6 +8,7 @@ import {
   type EvidenceBlock,
 } from "@echo/contracts";
 import { wrapUntrustedWorkerOutput } from "../engine/WakePacket.ts";
+import { assistanceTiming } from "../engine/ActionProposals.ts";
 import {
   MAX_MCP_RESULT_BYTES,
   enforceMcpByteBudget,
@@ -369,6 +370,7 @@ export function createContextTools({
         evidenceKinds: a.evidence.map((ev) => ev.kind),
         hasEffect: a.effect !== null,
         createdAt: a.createdAt,
+        ...assistanceTiming(a),
         snoozedUntil: a.snoozedUntil,
       }));
 
@@ -644,6 +646,10 @@ export function createContextTools({
         );
       }
 
+      const expiredAssistance =
+        action.status === "expired" &&
+        action.effect?.kind === "launch_thread" &&
+        action.effect.supervisedAssistance;
       const buildResponse = (charBudget: number) => {
         const formattedEvidence = includeEvidence
           ? evidenceIndex !== null
@@ -691,8 +697,9 @@ export function createContextTools({
             })),
             steps: JSON.parse(redactCredentialsForJson(action.steps)),
             recommendation: action.recommendation,
-            hasEffect: action.effect !== null,
-            effectKind: action.effect?.kind ?? null,
+            hasEffect: !expiredAssistance && action.effect !== null,
+            effectKind: expiredAssistance ? null : (action.effect?.kind ?? null),
+            ...assistanceTiming(action),
             resolvedBy: action.resolvedBy,
             resolution: action.resolution
               ? JSON.parse(redactCredentialsForJson(action.resolution))

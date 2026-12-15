@@ -6,6 +6,9 @@ import type {
   FleetEventId,
   GoalCheckId,
   IsoDateTime,
+  ProjectId,
+  ReportItemDecision,
+  ReportItemSelection,
   RunId,
   SpaceId,
   ThreadAssignment,
@@ -13,7 +16,7 @@ import type {
   WakeId,
   WakeRecord,
 } from "@echo/contracts";
-import { workerThreadTitle } from "@echo/contracts";
+import { EchoRpcError, isReportDecision, workerThreadTitle } from "@echo/contracts";
 import { sha256Hex } from "../recordIdentity.ts";
 import type { OrchestrationStore } from "../persistence/OrchestrationStore.ts";
 import { epochMillis, isoAt, nowIso } from "../time.ts";
@@ -66,6 +69,14 @@ type Report = ReturnType<typeof parseWorkerReport>["report"] & {
 };
 const itemsOf = (row: ResultRow) => JSON.parse(row.items_json) as ReportItem[];
 const reportOf = (row: ResultRow) => JSON.parse(row.report_json) as Report;
+const linkedDecisions = (items: ReportItem[]) =>
+  new Set(
+    items.flatMap(({ disposition }) =>
+      (disposition?.kind === "action" || disposition?.kind === "blocked") && disposition.reference
+        ? [disposition.reference as ActionId]
+        : [],
+    ),
+  );
 const isPending = (item: ReportItem) =>
   !item.disposition ||
   (item.disposition.kind === "deferred" && Date.parse(item.disposition.until!) <= epochMillis());
@@ -109,7 +120,22 @@ export class WorkerInbox {
     return this.store.database.db;
   }
 
-  private owns(row: ResultRow) {
+  private owns(row: ResultRow, purpose: "access" | "recovery" = "access") {
+    const owner = this.store.getThreadAssignment(row.environment_id, row.thread_id);
+    return (
+      !!owner &&
+      owner.spaceId === row.space_id &&
+      owner.revision === row.assignment_revision &&
+      this.store.workerCapture.ownsReport(
+        owner,
+        row.run_id,
+        (reportOf(row).projectId ?? undefined) as ProjectId | undefined,
+        purpose,
+      )
+    );
+  }
+
+  private ownsSource(row: ResultRow) {
     return this.store.canAccessWorkerResult(
       row.environment_id,
       row.thread_id,
@@ -182,7 +208,7 @@ export class WorkerInbox {
     const prior = previous && reportOf(previous);
     if (
       previous &&
-      (!this.owns(previous) ||
+      (!this.ownsSource(previous) ||
         (prior?.digest === digest && prior?.coverage === (p.captureState ?? prior?.coverage)) ||
         (prior?.captured && !reply && !p.nativeOutput) ||
         (typeof p.sourceRevision === "number" &&
@@ -321,7 +347,7 @@ export class WorkerInbox {
       .get(job.source_id, job.space_id, job.owner_revision) as unknown as ResultRow | undefined;
     if (
       !row ||
-      !this.owns(row) ||
+      !this.ownsSource(row) ||
       reportOf(row).checks?.[checkId] !== this.checkDigest(checkId) ||
       !this.store.goals
         .listOwnedWorkLinks(row.environment_id, row.thread_id)
@@ -369,7 +395,7 @@ export class WorkerInbox {
       row.space_id !== job.space_id ||
       row.assignment_revision !== job.owner_revision ||
       event.id !== row.source_event_id ||
-      !this.owns(row)
+      !this.ownsSource(row)
     )
       return;
     const report = reportOf(row);
@@ -492,6 +518,7 @@ export class WorkerInbox {
       handledAt: row.handled_at,
       attempts: row.attempts,
       ...reportOf(row),
+      ...(!this.ownsSource(row) ? { changes: [], verification: [], evidence: [] } : {}),
       items: itemsOf(row),
     };
   }
@@ -509,15 +536,16 @@ export class WorkerInbox {
     const priority = (item: ReportItem) =>
       item.kind === "decision" || item.kind === "blocker" ? 0 : item.kind === "task" ? 1 : 2;
     pending.sort((a, b) => priority(a) - priority(b));
-    const base = row.attempts
-      ? {
-          resultId: row.id,
-          revision: row.revision,
-          analysis: report.analysis,
-          coverage: report.coverage,
-          retry: true,
-        }
-      : this.summaryFor(row);
+    const base =
+      row.attempts || itemsOf(row).some((item) => item.userDecisions?.length)
+        ? {
+            resultId: row.id,
+            revision: row.revision,
+            analysis: report.analysis,
+            coverage: report.coverage,
+            retry: true,
+          }
+        : this.summaryFor(row);
     return {
       ...base,
       outstanding: pending.slice(0, 32).map((i) => i.id),
@@ -555,15 +583,7 @@ export class WorkerInbox {
       truncated: report.truncated,
       checkIds: report.checkIds.slice(0, 3),
       outstanding: items.filter(isPending).map((i) => i.id),
-      decisions: [
-        ...new Set(
-          items.flatMap((i) =>
-            i.disposition?.kind === "action" && i.disposition.reference
-              ? [i.disposition.reference]
-              : [],
-          ),
-        ),
-      ].slice(0, 4),
+      decisions: [...linkedDecisions(items)].slice(0, 4),
       next: items
         .filter(isPending)
         .slice(0, 3)
@@ -585,7 +605,12 @@ export class WorkerInbox {
 
   // Resolve current ownership before LIMIT. Archived Spaces and reassigned runs
   // must neither leak into Root nor push a live Space's recent reports off the page.
-  private rows(spaceId: SpaceId | null, limit: number, id?: string) {
+  private rows(
+    spaceId: SpaceId | null,
+    limit: number,
+    id?: string,
+    matches?: (row: ResultRow) => boolean,
+  ) {
     const rows = this.db
       .prepare(`SELECT r.* FROM worker_result r
       JOIN space s ON s.id=r.space_id AND s.status='active'
@@ -597,7 +622,7 @@ export class WorkerInbox {
     const results: ResultRow[] = [];
     for (const raw of rows) {
       const row = raw as unknown as ResultRow;
-      if (this.owns(row)) results.push(row);
+      if ((!matches || matches(row)) && this.owns(row)) results.push(row);
       if (results.length >= limit) break;
     }
     return results;
@@ -607,7 +632,7 @@ export class WorkerInbox {
     const row = this.row(spaceId, id);
     if (!row) throw new Error("Report unavailable for this Space.");
     const event = eventById(this.store, row.source_event_id);
-    if (!event || event.runId !== row.run_id || !this.owns(row))
+    if (!event || event.runId !== row.run_id || !this.ownsSource(row))
       throw new Error("Evidence is no longer available.");
     return redactCredentials(String(event.payload.latestReply ?? ""));
   }
@@ -686,7 +711,10 @@ export class WorkerInbox {
     if (!item) return "review";
     const outcome = item.disposition;
     if (!outcome || outcome.kind === "deferred" || outcome.kind === "blocked") return "waiting";
-    if (outcome.kind === "stopped") return "stopped";
+    // A user stop is item-specific. Unselected dependants need review, and
+    // must not be executed or silently closed by this prerequisite.
+    if (outcome.kind === "stopped")
+      return item.userDecisions?.at(-1)?.operation === "stop" ? "review" : "stopped";
     if (outcome.kind === "action")
       return decisionState(this.store, row.space_id, outcome.reference, item.id);
     if (outcome.kind === "verification") {
@@ -709,7 +737,7 @@ export class WorkerInbox {
         )
         .get(outcome.reference ?? "", row.space_id) as unknown as ResultRow | undefined;
       if (!child) return "waiting";
-      if (!this.owns(child)) return "review";
+      if (!this.ownsSource(child)) return "review";
       const report = reportOf(child);
       if (report.outcome === "cancelled") return "stopped";
       if (report.nativeStatus !== "completed" || report.outcome !== "completed") return "review";
@@ -827,12 +855,58 @@ export class WorkerInbox {
     };
   }
 
-  // The status poll needs compact previews. The detail dialog can still retrieve
-  // an exact run once it ages out of the list.
-  activity(spaceId: SpaceId | null, id?: string) {
-    return this.rows(spaceId, id ? 1 : 80, id).map((row) => {
+  private canStop(row: ResultRow, item: ReportItem, action?: Action) {
+    if (item.kind !== "task" && item.kind !== "blocker") return false;
+    const outcome = item.disposition;
+    if (outcome?.kind === "action") {
+      const notice = this.store.actions.getAction(outcome.reference as ActionId);
+      if (
+        notice?.source !== "engine" ||
+        notice.spaceId !== row.space_id ||
+        !notice.dedupeKey.startsWith("worker-recovery:") ||
+        (notice.status !== "open" && notice.status !== "snoozed")
+      )
+        return false;
+    } else if (
+      row.handled_at ||
+      (outcome && outcome.kind !== "deferred" && outcome.kind !== "blocked")
+    )
+      return false;
+    if (
+      action &&
+      ((action.status !== "resolved" && outcome?.kind !== "blocked") ||
+        (outcome?.kind === "blocked" && outcome.reference !== action.id))
+    )
+      return false;
+    // A report stop cannot cancel a queued operation, overwrite an execution
+    // receipt or claim that a worker with an uncertain outcome was stopped.
+    return !this.db
+      .prepare(`SELECT 1 FROM worker_operation
+        WHERE result_id=? AND item_id=? AND space_id=? AND owner_revision=?
+        AND state NOT IN ('failed','refused','worker_failed') LIMIT 1`)
+      .get(row.id, item.id, row.space_id, row.assignment_revision);
+  }
+
+  // Filter by ownership and item state before the preview limit. Older tasks
+  // can be selected explicitly even after the worker thread was archived.
+  activity(spaceId: SpaceId | null, id?: string, action?: Action, includePending = false) {
+    const linked = (item: ReportItem) =>
+      action !== undefined &&
+      ((item.disposition?.kind === "blocked" && item.disposition.reference === action.id) ||
+        item.userDecisions?.some((decision) => decision.actionId === action.id));
+    const matches = action
+      ? (row: ResultRow) => {
+          if (!includePending && !row.items_json.includes(action.id)) return false;
+          const items = itemsOf(row);
+          return includePending
+            ? items.some((item) => !linked(item) && this.canStop(row, item, action))
+            : items.some(linked);
+        }
+      : undefined;
+    return this.rows(spaceId, id ? 1 : 80, id, matches).map((row) => {
       const report = reportOf(row);
       const items = itemsOf(row);
+      const source = id && this.ownsSource(row);
       return {
         id: row.id,
         spaceId: row.space_id,
@@ -847,16 +921,13 @@ export class WorkerInbox {
         analysis: report.analysis ?? "not_required",
         ...(id ? this.analysisJob(row, report) : {}),
         outstanding: items.filter(isPending).length,
-        waiting: new Set(
-          items.flatMap((i) =>
-            i.disposition?.kind === "action" &&
-            ["open", "snoozed"].includes(
-              this.store.actions.getAction(i.disposition.reference as ActionId)?.status ?? "",
-            )
-              ? [i.disposition.reference]
-              : [],
-          ),
-        ).size,
+        waiting: [...linkedDecisions(items)].filter((actionId) => {
+          const decision = this.store.actions.getAction(actionId);
+          return (
+            decision?.spaceId === row.space_id &&
+            (decision.status === "open" || decision.status === "snoozed")
+          );
+        }).length,
         handledAt: row.handled_at,
         attempts: row.attempts,
         outcome: report.outcome,
@@ -865,48 +936,143 @@ export class WorkerInbox {
         itemCount: items.filter((i) => i.kind !== "review").length,
         revision: row.revision,
         assignmentRevision: row.assignment_revision,
-        ...(id ? { sourceExcerpt: cutUtf16Safe(this.evidence(row.space_id, row.id), 16000) } : {}),
-        items: id
-          ? items.map((item) => {
-              if (item.disposition?.kind === "delegated") {
-                const receipt = this.db
-                  .prepare(
-                    "SELECT environment_id,thread_id,run_id,assignment_revision FROM worker_command_receipt WHERE effect_id=?",
-                  )
-                  .get(item.disposition.reference!);
-                if (receipt?.run_id) {
-                  const environmentId = receipt.environment_id as EnvironmentId,
-                    threadId = receipt.thread_id as ThreadId,
-                    runId = receipt.run_id as RunId;
-                  const owner = this.store.getThreadAssignment(environmentId, threadId);
-                  if (
-                    owner?.spaceId === row.space_id &&
-                    owner.revision === receipt.assignment_revision &&
-                    this.store.canAccessWorkerResult(
-                      environmentId,
-                      threadId,
-                      row.space_id,
-                      owner.revision,
-                      runId,
+        ...(source
+          ? { sourceExcerpt: cutUtf16Safe(this.evidence(row.space_id, row.id), 16000) }
+          : {}),
+        items:
+          id || action
+            ? items
+                .map((item) => ({ ...item, canStop: this.canStop(row, item, action) }))
+                .filter((item) => !includePending || (!linked(item) && item.canStop))
+                .map((item) => {
+                  if (item.disposition?.kind === "delegated") {
+                    const receipt = this.db
+                      .prepare(
+                        "SELECT environment_id,thread_id,run_id,assignment_revision FROM worker_command_receipt WHERE effect_id=?",
+                      )
+                      .get(item.disposition.reference!);
+                    if (receipt?.run_id) {
+                      const environmentId = receipt.environment_id as EnvironmentId,
+                        threadId = receipt.thread_id as ThreadId,
+                        runId = receipt.run_id as RunId;
+                      const owner = this.store.getThreadAssignment(environmentId, threadId);
+                      if (
+                        owner?.spaceId === row.space_id &&
+                        owner.revision === receipt.assignment_revision &&
+                        this.store.canAccessWorkerResult(
+                          environmentId,
+                          threadId,
+                          row.space_id,
+                          owner.revision,
+                          runId,
+                        )
+                      )
+                        return { ...item, execution: { environmentId, threadId, runId } };
+                    }
+                  }
+                  if (item.disposition?.kind !== "action" && item.disposition?.kind !== "blocked")
+                    return item;
+                  const state = this.db
+                    .prepare(
+                      "SELECT state FROM action_delivery WHERE action_id=? ORDER BY rowid DESC LIMIT 1",
                     )
-                  )
-                    return { ...item, execution: { environmentId, threadId, runId } };
-                }
-              }
-              if (item.disposition?.kind !== "action") return item;
-              const state = this.db
-                .prepare(
-                  "SELECT state FROM action_delivery WHERE action_id=? ORDER BY rowid DESC LIMIT 1",
-                )
-                .get(item.disposition.reference!)?.state;
-              return state && state !== "retired" ? { ...item, delivery: state } : item;
-            })
-          : [],
-        verification: id ? report.verification : [],
-        changes: id ? report.changes : [],
-        evidence: id ? report.evidence : [],
+                    .get(item.disposition.reference!)?.state;
+                  return state && state !== "retired" ? { ...item, delivery: state } : item;
+                })
+            : [],
+        verification: source ? report.verification : [],
+        changes: source ? report.changes : [],
+        evidence: source ? report.evidence : [],
       };
     });
+  }
+
+  /** Called inside the user's decision or report-control transaction only.
+   * MCP may propose a dependency, but cannot select or retire items. */
+  applyReportDecision(
+    actor: string,
+    action: Action,
+    selection: ReportItemSelection,
+    operation: "stop" | "restart",
+    linkedOnly = false,
+  ) {
+    const option = action.options.find((choice) => choice.id === action.resolution?.optionId);
+    const { spaceId } = action;
+    if (
+      !spaceId ||
+      this.store.getSpace(spaceId)?.status !== "active" ||
+      action.status !== "resolved" ||
+      !isReportDecision(action) ||
+      !option ||
+      (action.threadId &&
+        (!action.environmentId ||
+          this.store.resolveThreadSpace(action.environmentId, action.threadId) !== spaceId))
+    )
+      throw new EchoRpcError({
+        code: "conflict",
+        reason: "Choose an existing user decision in this Space.",
+      });
+    const row = this.row(spaceId, selection.resultId);
+    const ids = new Set(selection.itemIds);
+    const conflict = () =>
+      new EchoRpcError({
+        code: "conflict",
+        reason: "The selected report items changed or are unavailable. Refresh before deciding.",
+      });
+    if (
+      !row ||
+      row.revision !== selection.revision ||
+      !ids.size ||
+      ids.size !== selection.itemIds.length ||
+      (operation === "restart" && ids.size !== 1)
+    )
+      throw conflict();
+    const decision: ReportItemDecision = {
+      actionId: action.id,
+      optionId: option.id,
+      label: cutUtf16Safe(redactCredentials(option.label), 520),
+      operation,
+      at: nowIso(),
+    };
+    const recoveries = new Set<ActionId>();
+    const items = itemsOf(row).map((item): ReportItem => {
+      if (!ids.delete(item.id)) return item;
+      const { disposition, ...pending } = item;
+      const userDecisions = [...(item.userDecisions ?? []), decision];
+      if (operation === "restart") {
+        const last = item.userDecisions?.at(-1);
+        if (
+          disposition?.kind !== "stopped" ||
+          disposition.reference !== action.id ||
+          last?.operation !== "stop" ||
+          last.actionId !== action.id ||
+          last.optionId !== option.id
+        )
+          throw conflict();
+        return { ...pending, userDecisions };
+      }
+      if ((linkedOnly && disposition?.kind !== "blocked") || !this.canStop(row, item, action))
+        throw conflict();
+      if (disposition?.kind === "action") recoveries.add(disposition.reference as ActionId);
+      return {
+        ...pending,
+        userDecisions,
+        disposition: {
+          kind: "stopped",
+          reference: action.id,
+          reason: "The user stopped this item.",
+          at: decision.at,
+        },
+      };
+    });
+    if (ids.size) throw conflict();
+    this.saveItems(row, items, operation === "restart", {
+      actor,
+      decision,
+      itemIds: selection.itemIds,
+    });
+    for (const id of recoveries) this.refreshRecovery(spaceId, id);
+    return { revision: row.revision + 1 };
   }
 
   account(
@@ -921,6 +1087,8 @@ export class WorkerInbox {
   ) {
     const row = this.row(spaceId, id);
     if (!row || !reason.trim()) throw new Error("A current worker result and reason are required.");
+    if (kind === "stopped" || kind === "restart")
+      throw new Error("Only a user can stop or restart a report item.");
     const items = itemsOf(row);
     const item = items.find((i) => i.id === itemId);
     if (!item) throw new Error("Unknown report item.");
@@ -1091,22 +1259,47 @@ export class WorkerInbox {
   }
 
   private recoveryRows(spaceId: SpaceId, actionId: ActionId) {
-    return this.db
+    const rows = this.db
       .prepare(`SELECT r.* FROM worker_result r
       WHERE space_id=? AND EXISTS (SELECT 1 FROM json_each(r.items_json)
-        WHERE json_extract(value,'$.disposition.reference')=?)`)
+        WHERE json_extract(value,'$.disposition.kind')='action'
+          AND json_extract(value,'$.disposition.reference')=?)`)
       .all(spaceId, actionId) as unknown as ResultRow[];
+    // Keep the entire batch through a disconnect. Closing the notice while
+    // skipping an offline report would leave its items linked to a dead Action.
+    return rows.filter((row) => this.owns(row, "recovery"));
+  }
+
+  // Reconcile inside the decision transaction. Periodic recovery skips reports
+  // with an in-flight wake, which may be the very turn waiting for this answer.
+  recheckAction(action: Action) {
+    if (!action.spaceId) return false;
+    const candidates = this.db
+      .prepare(`SELECT * FROM worker_result WHERE space_id=? AND handled_at IS NULL
+        AND instr(items_json, ?) > 0`)
+      .all(action.spaceId, action.id) as unknown as ResultRow[];
+    let changed = false;
+    for (const row of candidates) {
+      if (!linkedDecisions(itemsOf(row)).has(action.id) || !this.owns(row)) continue;
+      if (this.recheckDependencies(row) !== row) changed = true;
+    }
+    return changed;
   }
 
   resume(action: Action) {
-    if (!action.spaceId || !action.sourceRef) return;
+    if (
+      !action.spaceId ||
+      action.source !== "engine" ||
+      !action.dedupeKey.startsWith("worker-recovery:")
+    )
+      throw new Error("Choose a worker recovery decision in this Space.");
     const rows = this.recoveryRows(action.spaceId, action.id);
-    let resumed = false;
+    if (!rows.length) throw new Error("There are no current reports for this decision.");
     for (const row of rows) {
-      if (!this.owns(row)) continue;
       this.history(row);
       const items = itemsOf(row).map((item) => {
-        if (item.disposition?.reference !== action.id) return item;
+        if (item.disposition?.kind !== "action" || item.disposition.reference !== action.id)
+          return item;
         const { disposition: _, ...pending } = item;
         return pending;
       });
@@ -1116,21 +1309,39 @@ export class WorkerInbox {
         )
         .run(JSON.stringify(items), row.id, row.revision);
       if (!result.changes) throw new Error("Worker report changed. Refresh and retry.");
-      resumed = true;
     }
-    if (!resumed) throw new Error("There are no current reports for this decision.");
   }
 
-  private saveItems(row: ResultRow, items: ReportItem[], progress = true) {
+  private saveItems(
+    row: ResultRow,
+    items: ReportItem[],
+    progress = true,
+    change?: { actor: string; decision: ReportItemDecision; itemIds: readonly string[] },
+  ) {
     const done = items.every(
       (i) => i.disposition && i.disposition.kind !== "deferred" && i.disposition.kind !== "blocked",
     );
     this.store.commit(
-      "system:worker_report",
-      done ? "worker.handled" : "worker.progress",
+      change?.actor ?? "system:worker_report",
+      change
+        ? change.decision.operation === "stop"
+          ? "worker.items_stopped"
+          : "worker.item_restarted"
+        : done
+          ? "worker.handled"
+          : "worker.progress",
       "worker_result",
       row.id,
-      { spaceId: row.space_id },
+      {
+        spaceId: row.space_id,
+        ...(change
+          ? {
+              actionId: change.decision.actionId,
+              optionId: change.decision.optionId,
+              itemIds: change.itemIds,
+            }
+          : {}),
+      },
       () => {
         this.history(row);
         const changed = this.db
@@ -1237,7 +1448,7 @@ export class WorkerInbox {
         continue;
       }
       const child = this.row(row.space_id, String(entry.child_id));
-      if (!child) continue;
+      if (!child || !this.ownsSource(child)) continue;
       const result = reportOf(child);
       const stopped = result.outcome === "cancelled";
       const failed = result.outcome === "failed" || result.nativeStatus === "failed";
@@ -1278,6 +1489,70 @@ export class WorkerInbox {
           .run(stopped ? "worker_stopped" : "worker_failed", entry.id!);
       });
     }
+  }
+
+  private recoveryDetails(reports: ResultRow[], previous: Action | null, includePending: boolean) {
+    const visible = reports.filter((row) => this.owns(row));
+    const single = reports.length === 1 ? visible[0] : undefined;
+    const report = single && reportOf(single);
+    return {
+      checkId: report?.checkIds.length === 1 ? report.checkIds[0]! : null,
+      environmentId: single?.environment_id ?? null,
+      threadId: single?.thread_id ?? null,
+      sourceRef: visible[0]?.id ?? null,
+      ask: report
+        ? "Resume work on “" + report.title + "”?"
+        : reports.length === 1
+          ? "Resume work on the remaining worker report?"
+          : "Resume work on " + reports.length + " worker reports?",
+      summary:
+        "The Orchestrator received the reports but left work unassigned. Resume to review the next steps without repeating previous commands." +
+        (visible.length < reports.length
+          ? " Reports from offline machines will wait for reconnection."
+          : "") +
+        (visible.length > 5 ? " Showing 5 of " + reports.length + " reports." : ""),
+      evidence: visible.slice(0, 5).map((row) => {
+        const info = reportOf(row);
+        const items = itemsOf(row);
+        const outstanding = new Set(includePending ? this.actionable(row, items) : []);
+        const remaining = items.filter(
+          (item) =>
+            item.id !== "review" &&
+            (outstanding.has(item) || (previous && item.disposition?.reference === previous.id)),
+        );
+        return {
+          kind: "excerpt" as const,
+          title: info.title,
+          markdown: remaining.length
+            ? remaining
+                .slice(0, 8)
+                .map((item) => "- " + cutUtf16Safe(item.text, 240))
+                .join("\n")
+            : items.some((item) => item.userDecisions?.at(-1)?.operation === "stop")
+              ? "Review the remaining observations without retrying stopped work."
+              : info.summary,
+          provenance: {
+            source: "t3_thread" as const,
+            environmentId: row.environment_id,
+            threadId: row.thread_id,
+            runId: row.run_id,
+            readAt: nowIso(),
+          },
+        };
+      }),
+    };
+  }
+
+  private refreshRecovery(spaceId: SpaceId, id: ActionId) {
+    const previous = this.store.actions.getAction(id);
+    if (!previous) return;
+    const reports = this.recoveryRows(spaceId, id);
+    this.store.actions.updateAction("system:worker_report", {
+      ...previous,
+      ...(reports.length
+        ? this.recoveryDetails(reports, previous, false)
+        : { status: "expired" as const, snoozedUntil: null, resolvedAt: nowIso() }),
+    });
   }
 
   recover() {
@@ -1355,53 +1630,9 @@ export class WorkerInbox {
           )
           .get(spaceId);
         const previous = existing && this.store.actions.getAction(existing.id as ActionId);
-        const prior = previous
-          ? this.recoveryRows(spaceId, previous.id).filter((row) => this.owns(row))
-          : [];
+        const prior = previous ? this.recoveryRows(spaceId, previous.id) : [];
         const reports = [...new Map([...prior, ...group].map((row) => [row.id, row])).values()];
-        const first = reports[0]!;
-        const single = reports.length === 1;
-        const report = reportOf(first);
-        const update = {
-          checkId: single && report.checkIds.length === 1 ? report.checkIds[0]! : null,
-          environmentId: single ? first.environment_id : null,
-          threadId: single ? first.thread_id : null,
-          sourceRef: first.id,
-          ask: single
-            ? "Resume work on “" + report.title + "”?"
-            : "Resume work on " + reports.length + " worker reports?",
-          summary:
-            "The Orchestrator received the reports but left work unassigned. Resume to review the next steps without repeating previous commands." +
-            (reports.length > 5 ? " Showing 5 of " + reports.length + " reports." : ""),
-          evidence: reports.slice(0, 5).map((row) => {
-            const info = reportOf(row);
-            const items = itemsOf(row);
-            const outstanding = new Set(this.actionable(row, items));
-            const remaining = items.filter(
-              (item) =>
-                item.id !== "review" &&
-                (outstanding.has(item) ||
-                  (previous && item.disposition?.reference === previous.id)),
-            );
-            return {
-              kind: "excerpt" as const,
-              title: info.title,
-              markdown: remaining.length
-                ? remaining
-                    .slice(0, 8)
-                    .map((item) => "- " + cutUtf16Safe(item.text, 240))
-                    .join("\n")
-                : info.summary,
-              provenance: {
-                source: "t3_thread" as const,
-                environmentId: row.environment_id,
-                threadId: row.thread_id,
-                runId: row.run_id,
-                readAt: nowIso(),
-              },
-            };
-          }),
-        };
+        const update = this.recoveryDetails(reports, previous ?? null, true);
         const action = previous
           ? this.store.actions.updateAction("system:worker_report", { ...previous, ...update })
           : this.store.actions.upsertAction("system:worker_report", {

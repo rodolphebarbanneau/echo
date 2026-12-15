@@ -12,7 +12,7 @@ function harness(withTray = true) {
   });
   let summary = "one workspace";
   let answer = Promise.withResolvers<number>();
-  guardHostWindow(
+  const dispose = guardHostWindow(
     events as unknown as Electron.BrowserWindow,
     () => summary,
     (services, signal) => {
@@ -26,6 +26,7 @@ function harness(withTray = true) {
   return {
     calls,
     events,
+    dispose,
     disable: () => {
       summary = "";
     },
@@ -102,4 +103,16 @@ it("never intercepts OS shutdown or acts on an answer after window destruction",
     expect(app.close()).toBe(false);
     expect(app.calls).toEqual(["one workspace", "aborted"]);
   }
+});
+
+it("disposes the background tray and listeners when the host registration ends", async () => {
+  const app = harness();
+  expect(app.close()).toBe(true);
+  await app.respond(0);
+  app.dispose();
+  app.events.emit("show");
+  app.events.emit("closed");
+  expect(app.calls).toEqual(["one workspace", "hide", "destroy tray"]);
+  expect(app.events.eventNames()).toEqual([]);
+  expect(app.close()).toBe(false);
 });

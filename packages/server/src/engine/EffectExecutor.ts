@@ -706,6 +706,9 @@ export class EffectExecutor {
           if (
             !consent ||
             consent.spaceId !== spaceId ||
+            consent.status !== "resolved" ||
+            consent.resolvedBy !== "user" ||
+            consent.resolution?.optionId !== "approve" ||
             consent.payloadDigest !== effect.payloadDigest ||
             consent.effect?.kind !== "launch_thread" ||
             !consent.effect.supervisedAssistance ||
@@ -852,6 +855,9 @@ export class EffectExecutor {
             launchedByEcho: true,
             managed: true,
             purpose: effect.payload.purpose,
+            ...(effect.payload.supervisedAssistance && effect.actionId
+              ? { assistanceActionId: effect.actionId }
+              : {}),
             autoFollowUps: 0,
             reviewRound: 0,
           });

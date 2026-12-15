@@ -49,9 +49,19 @@ For a **Private step**, open the worker thread and use its secure prompt. Comple
 
 ## Complete a task yourself or get help
 
-Some tasks offer **Let Echo help**. Check the task, named machine, Project and browser access. This starts a supervised worker. You still handle sign-in and verification codes in the service. If the machine lacks browser tools, choose the manual path.
+Check the task, machine and Project before choosing **Start supervised assistance**. Each request expires after 15 minutes. An expired request stays in history and cannot start a worker. Ask for a new request if you still need help.
+
+Choose **Open shared browser** when the helper opens its tab. You can also find the approved Action under **Actions → By you**. The helper opens a blank tab first. Keep it visible while it works. Echo waits for an interactive viewer to receive a frame. A read-only viewer cannot unlock the session. Opening a blank tab in the Orchestrator’s conversation won’t connect the helper. If the link is missing, choose **Open helper thread** to check its progress. A chat confirmation or a change of control cannot reconnect a hidden tab.
+
+Handle sign-in and verification codes yourself in the service. If the machine lacks support for supervised browsing, use an updated Echo machine or choose the manual path.
 
 Choose **I’ll do it myself** when offered to keep the task in your hands. Complete it privately. On **Is the manual step complete?**, select **Done, continue** only after you confirm success. Choose **I need help** if blocked. Declining assistance leaves that worker unstarted.
+
+## Stop a follow-up
+
+When a decision has pending worker tasks or blockers, select the items you want Echo to stop and choose **Save and stop**. Leave an item unchecked to keep it pending. Echo records your choice and stops reminders and retries for the selected items. Running workers and Goal checks stay unchanged.
+
+To include older work, open your saved decision under **Actions → By you**, choose **Manage report items** or **Report items and stop history**, then **Show other pending items in this Space**. Select the tasks or blockers from one report at a time. **Restart item** returns just that item to the queue and keeps the original decision in its history.
 
 ## Defer or revisit a decision
 

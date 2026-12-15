@@ -1,4 +1,4 @@
-import type { EnvironmentId, IsoDateTime } from "@echo/contracts";
+import type { Action, IsoDateTime } from "@echo/contracts";
 import { CalendarIcon, ClockIcon } from "lucide-react";
 import { useState, type ReactElement } from "react";
 import { useEcho } from "../EchoProvider";
@@ -23,6 +23,7 @@ import {
 import {
   buildBeforeDueSnoozePreset,
   buildSnoozePresets,
+  canSnoozeAction,
   formatSnoozedUntilLabel,
   type SnoozePreset,
 } from "./ActionView.logic";
@@ -31,31 +32,12 @@ function readNowMs(): number {
   return Date.now();
 }
 
-/**
- * Shared native T3 Menu for snoozing (or re-snoozing) an Action across the Action view (`ActionView`),
- * Overview (`OrbitActionStage`), `SidebarSections`, and `ActionsSurface`.
- * Uses T3 Code's configurable `snoozePresets`, Echo's "Before it is due" preset, and T3's
- * shared `CustomSnoozeDialog` ("Custom date & time…").
- */
-export function SnoozeMenu({
-  open,
-  onOpenChange,
-  disabled,
-  dueAt,
-  environmentId,
-  onSelectPreset,
-  side = "top",
-  align = "end",
-  triggerRender,
-  triggerLabel = "Snooze",
-  showShortcut = true,
-  stopTriggerPropagation = false,
-}: {
+interface SnoozeMenuProps {
+  readonly action: Action;
   readonly open?: boolean | undefined;
   readonly onOpenChange?: ((open: boolean) => void) | undefined;
   readonly disabled: boolean;
   readonly dueAt?: IsoDateTime | null | undefined;
-  readonly environmentId?: EnvironmentId | null | undefined;
   readonly onSelectPreset: (preset: SnoozePreset) => void;
   readonly side?: "top" | "bottom" | undefined;
   readonly align?: "start" | "center" | "end" | undefined;
@@ -63,7 +45,32 @@ export function SnoozeMenu({
   readonly triggerLabel?: string | undefined;
   readonly showShortcut?: boolean | undefined;
   readonly stopTriggerPropagation?: boolean | undefined;
-}) {
+}
+
+/**
+ * Shared native T3 Menu for snoozing (or re-snoozing) an Action across the Action view (`ActionView`),
+ * Overview (`OrbitActionStage`), `SidebarSections`, and `ActionsSurface`.
+ * Uses T3 Code's configurable `snoozePresets`, Echo's "Before it is due" preset, and T3's
+ * shared `CustomSnoozeDialog` ("Custom date & time…").
+ */
+export function SnoozeMenu(props: SnoozeMenuProps) {
+  return canSnoozeAction(props.action) ? <SnoozeOptions {...props} /> : null;
+}
+
+function SnoozeOptions({
+  open,
+  onOpenChange,
+  disabled,
+  dueAt,
+  action,
+  onSelectPreset,
+  side = "top",
+  align = "end",
+  triggerRender,
+  triggerLabel = "Snooze",
+  showShortcut = true,
+  stopTriggerPropagation = false,
+}: SnoozeMenuProps) {
   const { activeHostEnvironmentId } = useEcho();
   const primaryEnvId = usePrimaryEnvironmentId();
   const timestampFormat = useClientSettings((s) => s.timestampFormat);
@@ -84,7 +91,7 @@ export function SnoozeMenu({
     onOpenChange?.(nextOpen);
   };
 
-  const resolvedEnvId = environmentId ?? activeHostEnvironmentId ?? primaryEnvId ?? null;
+  const resolvedEnvId = action.environmentId ?? activeHostEnvironmentId ?? primaryEnvId ?? null;
   const openedDate = new Date(openedAtMs);
 
   const t3Presets: ReadonlyArray<T3SnoozePreset> =

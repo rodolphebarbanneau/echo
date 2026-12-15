@@ -38,9 +38,10 @@ diff --git a/apps/web/src/components/ChatView.tsx b/apps/web/src/components/Chat
            terminalAvailable={activeProject !== null && canOperateTerminal}
            diffAvailable={diffAvailable}
 diff --git a/apps/web/src/components/RightPanelTabs.tsx b/apps/web/src/components/RightPanelTabs.tsx
+index 744e97a..2f45ab5 100644
 --- a/apps/web/src/components/RightPanelTabs.tsx
 +++ b/apps/web/src/components/RightPanelTabs.tsx
-@@ -122,6 +122,7 @@
+@@ -122,6 +122,7 @@ import {
  } from "~/state/pullRequests";
  import { useEnvironmentQuery } from "~/state/query";
  import { COLLAPSED_SIDEBAR_TITLEBAR_INSET_CLASS } from "~/workspaceTitlebar";
@@ -48,7 +49,7 @@ diff --git a/apps/web/src/components/RightPanelTabs.tsx b/apps/web/src/component
 
  import { PreviewPanelShell, type PreviewPanelMode } from "./preview/PreviewPanelShell";
  import { FaviconImage } from "./preview/PreviewFaviconIcon";
-@@ -192,6 +193,7 @@
+@@ -192,6 +193,7 @@ export interface RightPanelTabsProps {
    onAddSubagents?: (() => void) | undefined;
    /** Absent where side chats are not offered. */
    onAddSideChat?: (() => void) | undefined;
@@ -56,7 +57,16 @@ diff --git a/apps/web/src/components/RightPanelTabs.tsx b/apps/web/src/component
    browserAvailable: boolean;
    terminalAvailable: boolean;
    diffAvailable: boolean;
-@@ -386,6 +388,7 @@
+@@ -223,7 +225,7 @@ function shouldOpenDefaultBrowserProfileFromMenuClick(pointerType: string | unde
+ }
+
+ const SURFACE_DISABLED_REASONS = {
+-  browser: msg("Browser previews are only available in the T3 Code desktop app."),
++  browser: msg("Browser previews are only available in the Echo desktop app."),
+   terminal: msg("Terminal surfaces are only available from a project thread."),
+   files: msg("Files are only available when a project is open."),
+   diff: msg("Diff is only available for server threads in Git repositories."),
+@@ -386,6 +388,7 @@ function RightPanelEmptyState(props: {
    onAddSubagents?: (() => void) | undefined;
    /** Absent where side chats are not offered. */
    onAddSideChat?: (() => void) | undefined;
@@ -64,7 +74,7 @@ diff --git a/apps/web/src/components/RightPanelTabs.tsx b/apps/web/src/component
    browserAvailable: boolean;
    terminalAvailable: boolean;
    diffAvailable: boolean;
-@@ -402,6 +405,7 @@
+@@ -402,6 +405,7 @@ function RightPanelEmptyState(props: {
    const [highlight, setHighlight] = useState(-1);
 
    const actions = [
@@ -72,7 +82,7 @@ diff --git a/apps/web/src/components/RightPanelTabs.tsx b/apps/web/src/component
      {
        label: msg("Browser"),
        icon: Globe2,
-@@ -694,6 +698,9 @@
+@@ -694,6 +698,9 @@ function surfaceTitle(
        return resolve(msg("Thread"));
      case "workflow-run":
        return surface.title;
@@ -82,7 +92,7 @@ diff --git a/apps/web/src/components/RightPanelTabs.tsx b/apps/web/src/component
      case "linked-thread":
        return linkedThreadTitle(surface, resolve(msg`Thread on ${{ label: surface.label }}`));
      case "preview": {
-@@ -809,6 +816,9 @@
+@@ -809,6 +816,9 @@ function SurfaceIcon({
        return <MessagesSquare className="size-3 shrink-0" />;
      case "workflow-run":
        return <WorkflowIcon className="size-3 shrink-0" />;
@@ -92,7 +102,7 @@ diff --git a/apps/web/src/components/RightPanelTabs.tsx b/apps/web/src/component
      case "device":
        return surface.target?.platform === "ios" ? (
          <AppleIcon className="size-3 shrink-0" />
-@@ -1371,6 +1381,7 @@
+@@ -1371,6 +1381,7 @@ export function RightPanelTabs({ ref, ...props }: RightPanelTabsProps) {
    };
 
    const addSurfaceActions = [
@@ -100,7 +110,7 @@ diff --git a/apps/web/src/components/RightPanelTabs.tsx b/apps/web/src/component
      {
        label: msg("Browser"),
        icon: Globe2,
-@@ -1752,7 +1763,7 @@
+@@ -1752,7 +1763,7 @@ export function RightPanelTabs({ ref, ...props }: RightPanelTabsProps) {
        <div
          className={cn(
            "flex h-[var(--workspace-topbar-height)] min-h-[var(--workspace-topbar-height)] shrink-0 items-center gap-1 pl-2",
@@ -109,7 +119,7 @@ diff --git a/apps/web/src/components/RightPanelTabs.tsx b/apps/web/src/component
            ownsDesktopTitleBar && "drag-region",
            ownsDesktopTitleBar && "wco:pr-(--workspace-native-controls-inset)",
            props.mode === "inline" && props.maximized && COLLAPSED_SIDEBAR_TITLEBAR_INSET_CLASS,
-@@ -1995,6 +2006,7 @@
+@@ -1995,6 +2006,7 @@ export function RightPanelTabs({ ref, ...props }: RightPanelTabsProps) {
              onAddDevice={props.onAddDevice}
              onAddSubagents={props.onAddSubagents}
              onAddSideChat={props.onAddSideChat}

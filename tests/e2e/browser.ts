@@ -18,6 +18,7 @@ export interface CdpPage {
   readonly removeInitScript: (identifier: string) => Promise<void>;
   readonly insertText: (text: string) => Promise<void>;
   readonly pressEscape: () => Promise<void>;
+  readonly pressLetter: (letter: string) => Promise<void>;
   readonly goto: (url: string, waitMs?: number) => Promise<void>;
   readonly eval: <T = unknown>(expression: string) => Promise<T>;
   readonly waitFor: (expression: string, timeoutMs?: number) => Promise<boolean>;
@@ -194,6 +195,12 @@ async function connectBrowser(
   });
   await send("Page.bringToFront");
 
+  const pressKey = async (key: string, code: string, windowsVirtualKeyCode: number) => {
+    for (const type of ["rawKeyDown", "keyUp"]) {
+      await send("Input.dispatchKeyEvent", { type, key, code, windowsVirtualKeyCode });
+    }
+  };
+
   const page: CdpPage = {
     async cookies(origin) {
       const { cookies } = await send("Network.getCookies", { urls: [origin] });
@@ -215,15 +222,11 @@ async function connectBrowser(
     async insertText(text) {
       await send("Input.insertText", { text });
     },
-    async pressEscape() {
-      for (const type of ["rawKeyDown", "keyUp"]) {
-        await send("Input.dispatchKeyEvent", {
-          type,
-          key: "Escape",
-          code: "Escape",
-          windowsVirtualKeyCode: 27,
-        });
-      }
+    pressEscape: () => pressKey("Escape", "Escape", 27),
+    async pressLetter(letter) {
+      if (!/^[a-z]$/i.test(letter)) throw new Error("Expected one keyboard letter");
+      const upper = letter.toUpperCase();
+      await pressKey(letter.toLowerCase(), "Key" + upper, upper.charCodeAt(0));
     },
     async goto(url, waitMs = 1200) {
       await send("Page.navigate", { url });

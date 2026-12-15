@@ -23,6 +23,7 @@ import * as ProjectionStoreV2 from "../orchestration-v2/ProjectionStore.ts";
 import { DESKTOP_RENDERER_ORIGINS } from "../httpCors.ts";
 import { requestUrl } from "../requestUrl.ts";
 import { makeEchoHostLive, normalizeHttpBaseUrl } from "./EchoHostLive.ts";
+import { registerLegacyAssistance } from "./integration/supervisedPreview.ts";
 import { projectFileRoute } from "./projectFileRoute.ts";
 
 const isEchoRpcError = Schema.is(EchoRpcError);
@@ -562,6 +563,12 @@ const roleRoutes = Layer.unwrap(
     const engine = yield* Effect.acquireRelease(
       Effect.sync(() => new OrchestrationEngine({ host })),
       (running) => Effect.sync(() => running.stop()),
+    );
+    yield* Effect.acquireRelease(
+      Effect.sync(() =>
+        registerLegacyAssistance(engine.store.supervisedBrowserThreads(host.masterEnvironmentId)),
+      ),
+      (dispose) => Effect.sync(dispose),
     );
     yield* Effect.promise(() => engine.start());
     return makeEchoRouterLayer(engine, yield* SessionStore.SessionStore);

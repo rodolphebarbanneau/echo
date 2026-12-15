@@ -1,9 +1,14 @@
+import "../../index.css";
+import { emptyEchoState } from "@echo/client/sync";
+import { ECHO_RPC_METHODS } from "@echo/contracts";
 import type {
   Action,
   ActionId,
   EnvironmentId,
   IsoDateTime,
   ProjectId,
+  RunId,
+  SpaceId,
   ThreadId,
 } from "@echo/contracts";
 import { useRef, useState } from "react";
@@ -11,7 +16,9 @@ import { expect, it, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
 import { render } from "../../../test/render";
 import { ActionDecisionPanel } from "./ActionDecisionPanel";
+import { ReportHistory, ReportItemsDialog } from "./ActionReportItems";
 import { ActionImpactDetails } from "./ActionImpact";
+import { SnoozeMenu } from "./SnoozeMenu";
 import { initialStepDrafts, stepAnswers, type StepDrafts } from "./actionSteps";
 import { StepWizard } from "./StepWizard";
 import { useStepWizard } from "./useStepWizard";
@@ -54,6 +61,224 @@ const action: Action = {
   undo: null,
   payloadDigest: null,
 };
+
+it("hides snooze and change-time menus for supervised assistance, even when opened by a shortcut", async () => {
+  const pick = vi.fn();
+  await using screen = await render(
+    <SnoozeMenu action={action} disabled={false} onSelectPreset={pick} />,
+  );
+  await expect.element(screen.getByRole("button")).not.toBeInTheDocument();
+  await screen.rerender(
+    <SnoozeMenu
+      action={{ ...action, status: "snoozed" }}
+      open
+      triggerLabel="Change time"
+      disabled={false}
+      onSelectPreset={pick}
+    />,
+  );
+  await expect.element(screen.getByRole("button")).not.toBeInTheDocument();
+  await expect.element(page.getByRole("menu")).not.toBeInTheDocument();
+  expect(pick).not.toHaveBeenCalled();
+});
+
+it("keeps every report item unchecked until the person selects its exact row", async () => {
+  const spaceId = "project" as SpaceId;
+  const review: Action = {
+    ...action,
+    spaceId,
+    kind: "review",
+    source: "orchestrator",
+    effect: null,
+    options: [{ id: "stop", label: "Stop" }],
+  };
+  const submit = vi.fn();
+  const report = {
+    id: "report",
+    revision: 3,
+    spaceId,
+    environmentId: action.environmentId!,
+    threadId: "worker" as ThreadId,
+    runId: "run" as RunId,
+    title: "Release checklist",
+    completedAt: action.createdAt,
+    handledAt: null,
+    attempts: 0,
+    summary: "",
+    outcome: "blocked",
+    truncated: false,
+    checkIds: [],
+    changes: [],
+    verification: [],
+    evidence: [],
+    items: ["Check access", "Check billing"].map((text, index) => ({
+      id: String(index),
+      kind: "task" as const,
+      text,
+      canStop: true,
+      disposition: {
+        kind: "blocked",
+        reference: review.id,
+        at: review.createdAt,
+        reason: "Waiting",
+      },
+    })),
+  };
+  await using screen = await render(
+    <ReportItemsDialog
+      action={review}
+      optionLabel="Stop"
+      reports={[report]}
+      close={vi.fn()}
+      disabled={false}
+      onSubmit={submit}
+    />,
+  );
+  const dialog = page.getByRole("dialog");
+  await expect.element(dialog.getByRole("button", { name: "Save answer only" })).toBeVisible();
+  await dialog.getByRole("checkbox", { name: /Check billing/ }).click();
+  await expect.element(dialog.getByRole("checkbox", { name: /Check access/ })).not.toBeChecked();
+  expect(submit).not.toHaveBeenCalled();
+  await dialog.getByRole("button", { name: "Save and stop 1 item" }).click();
+  expect(submit).toHaveBeenCalledExactlyOnceWith([
+    { resultId: "report", revision: 3, itemIds: ["1"] },
+  ]);
+
+  const restart = vi.fn();
+  await screen.rerender(
+    <ReportItemsDialog
+      key="history"
+      action={{
+        ...review,
+        status: "resolved",
+        resolvedBy: "user",
+        resolution: { optionId: "stop" },
+      }}
+      optionLabel="Stop"
+      reports={[
+        {
+          ...report,
+          revision: 4,
+          items: report.items.map((item) => ({
+            ...item,
+            canStop: false,
+            disposition: { ...item.disposition, kind: "stopped" },
+            userDecisions: [
+              {
+                actionId: review.id,
+                optionId: "stop",
+                label: "Stop",
+                operation: "stop",
+                at: review.createdAt,
+              },
+            ],
+          })),
+        },
+      ]}
+      close={vi.fn()}
+      disabled={false}
+      onSubmit={submit}
+      onRestart={restart}
+    />,
+  );
+  await dialog.getByRole("button", { name: "Restart Check access" }).click();
+  expect(restart).toHaveBeenCalledExactlyOnceWith({
+    resultId: "report",
+    revision: 4,
+    itemIds: ["0"],
+  });
+});
+
+it("loads one fresh report list per view and retries only the selected view", async () => {
+  const spaceId = "project" as SpaceId;
+  const decision: Action = {
+    ...action,
+    spaceId,
+    source: "orchestrator",
+    kind: "review",
+    effect: null,
+    status: "resolved",
+    resolvedBy: "user",
+    resolution: { optionId: "decline" },
+  };
+  const report = {
+    id: "shared-report",
+    spaceId,
+    environmentId: action.environmentId,
+    threadId: "archived",
+    title: "Release checklist",
+    completedAt: action.createdAt,
+  };
+  const linked = {
+    id: "blocker",
+    text: "Linked blocker",
+    kind: "blocker",
+    canStop: true,
+    disposition: { kind: "blocked", reference: decision.id },
+  };
+  const sibling = { id: "independent", kind: "task", text: "Older task", canStop: true };
+  const pending = Promise.withResolvers<unknown>();
+  const returning = Promise.withResolvers<unknown>();
+  const rpc = vi
+    .fn()
+    .mockResolvedValueOnce({ results: [{ ...report, revision: 1, items: [linked, sibling] }] })
+    .mockReturnValueOnce(pending.promise)
+    .mockReturnValueOnce(returning.promise)
+    .mockRejectedValueOnce(new Error("offline"))
+    .mockResolvedValueOnce({ results: [{ ...report, revision: 4, items: [sibling] }] })
+    .mockResolvedValue({ results: [] });
+  const mutate = vi.fn().mockResolvedValue({ revision: 5 });
+  const client = {
+    state: emptyEchoState(),
+    activeHostEnvironmentId: action.environmentId,
+    status: "connected" as const,
+    rpc,
+    mutate,
+  };
+  await using screen = await render(<ReportHistory action={decision} client={client} canOperate />);
+  expect(rpc).not.toHaveBeenCalled();
+  await screen.getByRole("button", { name: "Manage report items" }).click();
+  const dialog = page.getByRole("dialog");
+  const showOther = dialog.getByRole("button", { name: /Show other pending items/ });
+  const loading = dialog.getByText("Loading report items…");
+  await expect.element(dialog.getByRole("checkbox", { name: linked.text })).toBeVisible();
+  await expect
+    .element(dialog.getByRole("checkbox", { name: sibling.text }))
+    .not.toBeInTheDocument();
+
+  await showOther.click();
+  await expect.element(loading).toBeVisible();
+  await dialog.getByRole("button", { name: "Back to linked items" }).click();
+  await expect.element(loading).toBeVisible();
+  await expect.element(dialog.getByRole("checkbox")).not.toBeInTheDocument();
+  returning.resolve({ results: [{ ...report, revision: 3, items: [linked, sibling] }] });
+  await expect.element(dialog.getByRole("checkbox", { name: linked.text })).toBeVisible();
+  pending.resolve({ results: [{ ...report, revision: 2, items: [sibling] }] });
+
+  await showOther.click();
+  await dialog.getByRole("button", { name: "Retry" }).click();
+  await expect.element(dialog.getByRole("checkbox", { name: sibling.text })).toBeVisible();
+  const scope = { actionId: decision.id, spaceId };
+  const other = { ...scope, includePending: true };
+  expect(rpc.mock.calls).toEqual(
+    [scope, other, scope, other, other].map((payload) => [
+      ECHO_RPC_METHODS.orchestratorWork,
+      payload,
+    ]),
+  );
+  await expect.element(dialog.getByRole("checkbox", { name: linked.text })).not.toBeInTheDocument();
+  await dialog.getByRole("checkbox", { name: sibling.text }).click();
+  await dialog.getByRole("button", { name: "Stop 1 item" }).click();
+  expect(mutate).toHaveBeenCalledExactlyOnceWith(ECHO_RPC_METHODS.orchestratorControlReportItems, {
+    ...scope,
+    optionId: "decline",
+    operation: "stop",
+    resultId: report.id,
+    revision: 4,
+    itemIds: [sibling.id],
+  });
+  await expect.element(dialog.getByText("No items are linked to this decision.")).toBeVisible();
+});
 
 it("shows equal choices without a default and sends only a deliberate decision", async () => {
   const choose = vi.fn();

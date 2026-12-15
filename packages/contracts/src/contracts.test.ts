@@ -1,3 +1,8 @@
+import {
+  AuthSessionState,
+  sessionGrantsScope,
+  sessionHasLegacyPermissions,
+} from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 import * as Schema from "effect/Schema";
 import {
@@ -33,6 +38,28 @@ const decodeSpacePolicyPatch = Schema.decodeUnknownSync(SpacePolicyPatch);
 const decodeOrchestratorWork = Schema.decodeUnknownSync(OrchestratorWork);
 
 describe("@echo/contracts schemas & policy helpers", () => {
+  it("recognizes intentional Echo device grants without widening permissions", () => {
+    const native = {
+      authenticated: true,
+      auth: {
+        policy: "loopback-browser",
+        bootstrapMethods: [],
+        sessionMethods: [],
+        sessionCookieName: "session",
+      },
+      permissions: ["orchestration:read", "orchestration:operate"],
+    } as const;
+    const decode = Schema.decodeUnknownSync(AuthSessionState);
+    const device = decode({ ...native, echoDeviceGrant: true });
+    expect(sessionHasLegacyPermissions(decode(native))).toBe(true);
+    expect(sessionHasLegacyPermissions(device)).toBe(false);
+    expect(sessionHasLegacyPermissions({ ...device, permissions: ["terminal:operate"] })).toBe(
+      true,
+    );
+    expect(sessionGrantsScope(device, "settings:write")).toBe(false);
+    expect(sessionGrantsScope(device, "access:write")).toBe(false);
+  });
+
   it("keeps readable worker names and rejects native ID placeholders", () => {
     const id = "thread:project:one:two";
     expect(workerThreadTitle("  Hub — PR #16\n  permissions ", id)).toBe(

@@ -1,109 +1,90 @@
 diff --git a/apps/web/src/components/Sidebar.browser.test.tsx b/apps/web/src/components/Sidebar.browser.test.tsx
-index 25f498b..03f9c93 100644
 --- a/apps/web/src/components/Sidebar.browser.test.tsx
 +++ b/apps/web/src/components/Sidebar.browser.test.tsx
-@@ -230,6 +230,34 @@ function threadShell(projectId: ProjectId, index: number): EnvironmentThreadShel
+@@ -57,6 +57,7 @@
+ import { useUiStateStore } from "../uiStateStore";
+ import type { Project } from "../types";
+ import Sidebar from "./Sidebar";
++import * as activeShelf from "../echo/sidebar/activeShelf.fixture";
+ import { THREAD_JUMP_HINT_SHOW_DELAY_MS } from "./Sidebar.logic";
+ import { SortableThreadRow } from "./sidebar/SidebarThreadRow";
+ import { SidebarProvider } from "./ui/sidebar";
+@@ -230,6 +231,14 @@ function threadShell(projectId: ProjectId, index: number): EnvironmentThreadShel
    });
  }
 
-+async function expandActive() {
-+  const toggle = page.getByTestId("sidebar-active-shelf-toggle");
-+  await expect.element(toggle).toBeInTheDocument();
-+  if (toggle.element().getAttribute("aria-expanded") === "false") await userEvent.click(toggle);
-+}
-+
 +it("starts Active closed with the current row and pending native requests reachable", async () => {
-+  const web = project("requests");
-+  const threadRef = scopeThreadRef(web.environmentId, ThreadId.make("thread-0"));
-+  vi.mocked(useProjects).mockReturnValue([web]);
-+  vi.mocked(useQuietThreadShells).mockReturnValue([
-+    threadShell(web.id, 0), threadShell(web.id, 1),
-+    { ...threadShell(web.id, 2), hasPendingApprovals: true },
-+  ]);
-+  vi.mocked(useThreadRouteTarget).mockReturnValue({ kind: "server", threadRef });
-+  vi.mocked(useHandleNewThread).mockReturnValue({
-+    activeDraftThread: null, activeThread: null, defaultProjectRef: null, defaultProjectFallbackReady: true,
-+    handleNewThread: vi.fn(), routeDraftId: null, routeThreadRef: threadRef,
-+  });
++  const { route, actions } = activeShelf.preparePendingRequest(project("requests"), threadShell);
++  vi.mocked(useThreadRouteTarget).mockReturnValue(route);
++  vi.mocked(useHandleNewThread).mockReturnValue(actions);
 +  await using screen = await render(<SidebarProvider><Sidebar routeReveal={{ observedKey: null, pendingKey: null }} /></SidebarProvider>);
-+  const toggle = screen.getByTestId("sidebar-active-shelf-toggle").element();
-+  expect(toggle.textContent?.replace(/[^0-9]/g, "")).toBe("3");
-+  expect(toggle.getAttribute("aria-expanded")).toBe("false");
-+  await expect.element(screen.getByText("Thread 0").first()).toBeVisible();
-+  await expect.element(screen.getByText("Thread 2").first()).toBeVisible();
-+  expect(screen.container.querySelector('[data-thread-item$="thread-1"]')).toBeNull();
++  await activeShelf.expectClosedWithPendingRequest(screen);
 +});
 +
  describe("sidebar render isolation", () => {
    // regression: #33100 Cmd+J re-rendered every sidebar row, which took hundreds of ms with many threads
    it("does not re-render thread rows when a quick Mod shortcut opens and focuses the terminal", async () => {
-@@ -270,6 +298,7 @@ describe("sidebar render isolation", () => {
+@@ -270,6 +279,7 @@ describe("sidebar render isolation", () => {
          <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
        </SidebarProvider>,
      );
-+    await expandActive();
++    await activeShelf.expand();
      await expect.element(screen.getByText("Thread 4").first()).toBeInTheDocument();
      const rowRenders = () => vi.mocked(SortableThreadRow).mock.calls.length;
 
-@@ -359,6 +388,7 @@ describe("sidebar render isolation", () => {
+@@ -359,6 +369,7 @@ describe("sidebar render isolation", () => {
          </div>
        </SidebarProvider>,
      );
-+    await expandActive();
++    await activeShelf.expand();
      await expect.element(screen.getByText("Thread 3").first()).toBeInTheDocument();
 
      const requestedMenuProjectCwds = () =>
-@@ -542,6 +572,7 @@ describe("sidebar render isolation", () => {
+@@ -542,6 +553,7 @@ describe("sidebar render isolation", () => {
          router: false,
        },
      );
-+    await expandActive();
++    await activeShelf.expand();
      const row = (index: number) =>
        page.elementLocator(screen.container.querySelector(`[data-sidebar-row="${keys[index]}"]`)!);
      const unaffectedRowRenders = () =>
-@@ -563,6 +594,13 @@ describe("sidebar render isolation", () => {
+@@ -563,6 +575,7 @@ describe("sidebar render isolation", () => {
      );
      expect(router.state.location.pathname).toBe("/local/thread-1");
 
-+    const toggle = page.getByTestId("sidebar-active-shelf-toggle");
-+    await userEvent.click(toggle);
-+    await expect.element(toggle).toHaveAttribute("aria-expanded", "false");
-+    await expect.element(row(1)).toHaveAttribute("aria-current", "page");
-+    expect(useThreadSelectionStore.getState().selectedThreadKeys.has(keys[3]!)).toBe(false);
-+    expect(screen.container.querySelector(`[data-sidebar-row="${keys[3]}"]`)).toBeNull();
-+    await userEvent.click(toggle);
++    await activeShelf.verifySelectionOnCollapse(screen, () => row(1), keys[3]!, useThreadSelectionStore.getState);
      await act(() => selection.clearSelection());
      await userEvent.click(row(1).getByRole("button", { name: "Settle thread", exact: true }));
      expect(settle).toHaveBeenCalledExactlyOnceWith({
-@@ -619,6 +657,7 @@ describe("sidebar settle sweep", () => {
+@@ -619,6 +632,7 @@ describe("sidebar settle sweep", () => {
        </SidebarProvider>,
        { router: "/" },
      );
-+    await expandActive();
++    await activeShelf.expand();
      const rowAt = (index: number) =>
        screen.container.querySelector<HTMLElement>(`[data-sidebar-row="${keys[index]}"]`)!;
      await expect.element(page.elementLocator(rowAt(3))).toBeInTheDocument();
-@@ -679,6 +718,7 @@ describe("sidebar thread click", () => {
+@@ -679,6 +693,7 @@ describe("sidebar thread click", () => {
        </SidebarProvider>,
        { router: "/local/thread-0" },
      );
-+    await expandActive();
++    await activeShelf.expand();
      const navigate = vi.spyOn(screen.router!, "navigate").mockResolvedValue(undefined);
 
      const openRow = screen.getByText("Thread 0").first().element();
-@@ -1106,6 +1146,7 @@ describe("sidebar thread card layout", () => {
+@@ -1106,6 +1121,7 @@ describe("sidebar thread card layout", () => {
          </div>
        </SidebarProvider>,
      );
-+    await expandActive();
++    await activeShelf.expand();
      const working = screen.getByRole("button", { name: "Working 1" });
      if (working.element().getAttribute("aria-expanded") !== "true") await userEvent.click(working);
      for (const state of states) {
-@@ -1355,6 +1396,7 @@ describe("sidebar thread group collapse", () => {
+@@ -1355,6 +1371,7 @@ describe("sidebar thread group collapse", () => {
        </SidebarProvider>,
      );
 
-+    await expandActive();
++    await activeShelf.expand();
      const heading = (section: string) =>
        screen.container.querySelector<HTMLButtonElement>(
          `button[data-sidebar-row="group:${section}:shared-group"]`,

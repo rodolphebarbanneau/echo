@@ -4,10 +4,12 @@ import { requireBuilderAccess } from "../widgets/builderScope.ts";
 import {
   ECHO_MCP_TOOL_NAMES,
   ECHO_SERVER_VERSION,
+  type ActionId,
   type McpToolName,
   type RunId,
   type EffectId,
 } from "@echo/contracts";
+import { proposalReceipt } from "../engine/ActionProposals.ts";
 import type {
   OrchestratorThreads,
   OrchestratorTokenBinding,
@@ -386,6 +388,15 @@ export class OrchestrationMcpServer {
       if (prior) {
         if (prior.digest !== digest)
           throw new Error("This idempotency key was already used for a different request.");
+        if (toolName === "echo_request_assistance") {
+          // A retry identifies the same offer, even after it expires or is replaced.
+          const action = this.store.actions.getAction(
+            (prior.value as { actionId: ActionId }).actionId,
+          );
+          if (!action || action.spaceId !== binding.spaceId)
+            throw new Error("This assistance request is no longer available.");
+          return proposalReceipt(action);
+        }
         return prior.value;
       }
     }

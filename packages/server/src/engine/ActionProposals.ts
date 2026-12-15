@@ -1,4 +1,7 @@
 import {
+  ASSISTANCE_TTL_MS,
+  assistanceExpiresAt,
+  assistanceWindowClosed,
   EchoRpcError,
   type Action,
   type ActionProposal,
@@ -12,7 +15,7 @@ import {
 } from "@echo/contracts";
 import { redactCredentials } from "../redaction.ts";
 import { prepareWorkerEffect } from "./workerDispatch.ts";
-import { epochMillis, nowIso } from "../time.ts";
+import { epochMillis, isoAt } from "../time.ts";
 import { canonicalJson, newId, sha256Hex } from "../recordIdentity.ts";
 import type { OrchestrationStore } from "../persistence/OrchestrationStore.ts";
 
@@ -138,8 +141,16 @@ export function requireAssistanceTarget(
 }
 
 export function assistanceProposalExpired(action: Pick<Action, "createdAt">): boolean {
-  const elapsed = epochMillis() - Date.parse(action.createdAt);
-  return !Number.isFinite(elapsed) || elapsed < 0 || elapsed >= 15 * 60_000;
+  return assistanceWindowClosed(Date.parse(action.createdAt) + ASSISTANCE_TTL_MS, epochMillis());
+}
+
+export function assistanceTiming(action: Action) {
+  const deadline = assistanceExpiresAt(action);
+  return deadline !== null && Number.isFinite(deadline) ? { expiresAt: isoAt(deadline) } : {};
+}
+
+export function proposalReceipt(action: Action) {
+  return { actionId: action.id, status: action.status, ...assistanceTiming(action) };
 }
 
 export function proposeAssistance(
@@ -168,6 +179,9 @@ export function proposeAssistance(
     title: "Supervised assistance",
     prompt: [
       "Help the user with this one task on this machine through the native, visible browser tools, if available.",
+      "Open one blank shared tab in this helper thread with preview_open, open: true and no URL. Use preview_status with its tab ID to confirm visibility and agent control before using preview_navigate or reading the page.",
+      "If no display is attached, ask once for the user to click Open shared browser on the approved Action and keep that exact tab visible. Wait for the native viewer to connect.",
+      "A chat reply, a different browser tab or a change of control is not proof of visibility. Recheck the same tab before reading or acting. Do not retry in a loop, launch another browser or request a handoff to fix visibility.",
       "Ask for approval before any external change. Never request, read or report secrets, cookies or authentication codes.",
       "For sign-in, tokens or two-factor authentication, hand control to the user in the browser. Wait for them to finish.",
       "If browser access is unavailable, stop and report the blocker. Return a short result and verification without sensitive values.",
@@ -177,9 +191,9 @@ export function proposeAssistance(
   });
   return createProposal(store, actor, spaceId, {
     effect,
-    ask: `Let Echo help on ${machine.name}?`,
-    summary: `${task}\n\nMachine: ${machine.name} (${environmentId}) · Project: ${projectId}\nA supervised worker will use the available browser tools for this task. You handle sign-in and private values directly. This request expires after 15 minutes.`,
-    confirm: `Let Echo help on ${machine.name}`,
+    ask: `Open a supervised browser on ${machine.name}?`,
+    summary: `${task}\n\nAfter approval, open the shared browser here and keep that tab visible. Handle sign-in and private details yourself.`,
+    confirm: "Start supervised assistance",
   });
 }
 
@@ -195,19 +209,7 @@ function createProposal(
   const sourceRef = `proposal:${spaceId}:${sha256Hex(canonicalJson(input.proposal ?? input.effect))}`;
   // A later pause after a resume needs fresh consent and its own history.
   const prior = store.actions.findPendingProposal(spaceId, sourceRef);
-  if (prior) {
-    if (
-      prior.status === "dismissed" ||
-      !input.effect?.supervisedAssistance ||
-      !assistanceProposalExpired(prior)
-    )
-      return { actionId: prior.id, status: prior.status };
-    store.actions.updateAction(
-      actor,
-      { ...prior, status: "expired", snoozedUntil: null, resolvedAt: nowIso() },
-      "action.expired",
-    );
-  }
+  if (prior) return proposalReceipt(prior);
   const checkId =
     input.proposal?.kind === "check" ? input.proposal.checkId : (input.effect?.checkId ?? null);
   const dedupeKey =
@@ -243,7 +245,7 @@ function createProposal(
     undo: null,
     resolvedAt: null,
   });
-  return { actionId: action.id, status: action.status };
+  return proposalReceipt(action);
 }
 
 export function applyProposal(store: OrchestrationStore, actor: string, action: Action) {

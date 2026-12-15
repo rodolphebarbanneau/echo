@@ -138,6 +138,25 @@ function workspaceHello(hello: EchoHello | null, workspace: EchoSnapshot["worksp
   };
 }
 
+// Native providers sometimes use “Question” as the entire heading. Promote the
+// actual single prompt everywhere, including older inbox entries. The step
+// wizard already suppresses the matching question when it is the page title.
+function displayAction(action: Action): Action {
+  const step = action.steps[0];
+  if (
+    (action.source !== "t3_request" && action.source !== "t3_workflow") ||
+    action.kind !== "input" ||
+    action.steps.length !== 1 ||
+    !step ||
+    step.kind === "secret" ||
+    step.kind === "native" ||
+    !/^(?:question|input|worker needs input)\s*[:?]?$/iu.test(action.ask.trim())
+  )
+    return action;
+  const question = step.question.trim();
+  return question ? { ...action, ask: question } : action;
+}
+
 export function applySnapshot(prev: EchoClientState, snapshot: EchoSnapshot): EchoClientState {
   return {
     ...prev,
@@ -157,7 +176,7 @@ export function applySnapshot(prev: EchoClientState, snapshot: EchoSnapshot): Ec
     goals: new Map(snapshot.goals.map((g) => [g.id, g])),
     checks: new Map(snapshot.checks.map((c) => [c.id, c])),
     links: new Map(snapshot.links.map((l) => [l.id, l])),
-    actions: new Map(snapshot.actions.map((a) => [a.id, a])),
+    actions: new Map(snapshot.actions.map((a) => [a.id, displayAction(a)])),
     effects: new Map(snapshot.effects.map((e) => [e.id, e])),
     wakes: new Map(snapshot.wakes.map((w) => [w.id, w])),
     environments: new Map(snapshot.environments.map((e) => [e.environmentId, e])),
@@ -389,7 +408,7 @@ function applyDeltaEntity(state: EchoClientState, entity: EchoDeltaEntity): Echo
     }
     case "action": {
       const next = new Map(state.actions);
-      next.set(entity.value.id, entity.value);
+      next.set(entity.value.id, displayAction(entity.value));
       return { ...state, actions: next };
     }
     case "effect": {

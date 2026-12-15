@@ -583,6 +583,15 @@ export { getCustomModelOptionsByInstance } from "~/modelSelection";
 export { CommandId, resolveEnvironmentMachineKind } from "@t3tools/contracts";
 export { createModelSelection, pickModelSelection } from "@t3tools/shared/model";
 export { useRightPanelStore } from "~/rightPanelStore";
+export { usePreviewAvailable } from "~/browser/previewRuntime";
+export { dockFloatingPreviewInPanel } from "~/components/preview/agentOpenedPreviews";
+export { usePreviewSession } from "~/components/preview/usePreviewSession";
+export {
+  readThreadPreviewState,
+  setActivePreviewTab,
+  useThreadPreviewState,
+  type ThreadPreviewState,
+} from "~/previewStateStore";
 export { resolvePrimaryEnvironmentHttpUrl } from "~/environments/primary/target";
 export { readDesktopPrimaryBearerToken } from "~/environments/primary/desktopAuth";
 export { useGT, useMessages } from "gt-react";

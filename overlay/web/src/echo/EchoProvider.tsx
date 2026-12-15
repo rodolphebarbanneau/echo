@@ -15,6 +15,7 @@ import {
   type SetStateAction,
 } from "react";
 import "./echo.css";
+import { useEchoNotificationSync } from "./notifications/echoNotificationStore";
 import { useWorkspaceLayout } from "./stores/orbitLayoutStore";
 import {
   createEnvironmentEchoTransport,
@@ -240,6 +241,7 @@ function EchoConnectionSession({
   // A native connection or execution grant does not make another workspace's
   // private Orchestrator threads part of this workspace.
   const scoped = hosts.size ? { ...state, otherWorkspaceHosts: hosts } : state;
+  useEchoNotificationSync(activeHostEnvironmentId, scoped, connection.getServerOffsetMs());
   const layout = useWorkspaceLayout(activeHostEnvironmentId, scoped);
   const activeHostEnvRecord = activeHostEnvironmentId
     ? (state.environments.get(activeHostEnvironmentId) ?? null)

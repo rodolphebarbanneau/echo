@@ -4,6 +4,24 @@ All notable changes to Echo are documented in this file.
 
 ## Unreleased
 
+## [0.1.0-alpha.14] - 2026-12-16
+
+### Supervised assistance
+
+- **Open shared browser** takes you to the helper’s own tab. The helper waits until an interactive viewer receives a frame. Keep the tab visible while the helper works and handle sign-in yourself. Update the machine running the helper for supervised browsing support. [#14](https://github.com/rodolphebarbanneau/echo/issues/14)
+- Each assistance request expires after **15 minutes**, including while Echo is disconnected or paused. Expired requests stay in history. Ask for a new request to start a helper. [#12](https://github.com/rodolphebarbanneau/echo/issues/12)
+
+### Decide which follow-ups continue
+
+- Select individual tasks or blockers when answering a decision and choose **Save and stop** to end their reminders and retries. Other items can continue. This leaves running workers and Goal checks alone. [#13](https://github.com/rodolphebarbanneau/echo/issues/13)
+- Open **Actions → By you** to manage older report items, review your choices or restart a specific item. [Working with Actions](docs/actions.mdx)
+
+### Notifications and desktop
+
+- Echo Actions now use your **Thread notifications** preferences. A request that also appears in a thread counts once. Returning to Echo clears the badge and keeps pending Actions in your queue.
+- Improved sound playback after sleep and restored Windows taskbar and tray indicators. Your existing sound and notification choices carry over. [Notification settings](docs/appearance.mdx)
+- GitHub star prompts, issue reports and update notices now point to Echo.
+
 ## [0.1.0-alpha.13] - 2026-12-15
 
 ### Before you upgrade

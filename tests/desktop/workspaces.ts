@@ -196,6 +196,49 @@ async function goToWorkspaceSettings(page: Page, name: string) {
   await page.locator("section#workspaces").getByRole("button", { name }).click();
 }
 
+// Exercise the real preload, IPC validation, PNG decoder and Windows API. The
+// disposable app stays hidden, so we can inspect the API calls without focus
+// immediately clearing the badge.
+async function checkWindowsBadge(app: ElectronApplication, page: Page) {
+  const windowHandle = await app.browserWindow(page);
+  const probe = await windowHandle.evaluateHandle((main) => {
+    main.hide();
+    const original = main.setOverlayIcon;
+    const calls: { width: number; description: string }[] = [];
+    main.setOverlayIcon = (image: { getSize(): { width: number } } | null, description: string) => {
+      original.call(main, image, description);
+      calls.push({ width: image?.getSize().width ?? 0, description });
+    };
+    return {
+      calls,
+      restore: () => {
+        main.setOverlayIcon = original;
+      },
+    };
+  });
+  try {
+    await page.evaluate(async () => {
+      const bridge = window.desktopBridge!;
+      const canvas = document.createElement("canvas");
+      canvas.width = canvas.height = 64;
+      canvas.getContext("2d")!.fillRect(8, 8, 48, 48);
+      await bridge.setNotificationBadge({ count: 2, image: canvas.toDataURL() });
+      await bridge.setNotificationBadge({ count: 1, image: null });
+      await bridge.setNotificationBadge({ count: 0, image: null });
+    });
+    const calls = await probe.evaluate(({ calls }) => calls);
+    assert.deepEqual(calls.slice(-3), [
+      { width: 64, description: "2 unread notifications" },
+      { width: 16, description: "1 unread notification" },
+      { width: 0, description: "" },
+    ]);
+  } finally {
+    await probe.evaluate((probe) => probe.restore());
+    await probe.dispose();
+    await windowHandle.dispose();
+  }
+}
+
 async function exerciseWorkspaces() {
   let page = await openWindow();
   const fresh = await page.evaluate(() => {
@@ -305,6 +348,7 @@ async function exerciseWorkspaces() {
     });
     await expectDistinctServers();
   }
+  if (process.platform === "win32") await checkWindowsBadge(app!, page);
   await app!.close();
   app = undefined;
   page = await openWindow();

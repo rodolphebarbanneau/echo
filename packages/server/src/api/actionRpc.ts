@@ -1,4 +1,4 @@
-import { applyProposal, assistanceProposalExpired } from "../engine/ActionProposals.ts";
+import { applyProposal } from "../engine/ActionProposals.ts";
 import { isUserDenial } from "../AutomationDispatches.ts";
 import { nowIso } from "../time.ts";
 import { readPullRequestEvidence } from "../evidence/EvidenceResolver.ts";
@@ -10,8 +10,11 @@ import {
 import * as Schema from "effect/Schema";
 import {
   ActionResolution,
+  assistanceExpiresAt,
   effectClassOf,
   isManualSetupAction,
+  isReportDecision,
+  isResolvedRecovery,
   ECHO_RPC_METHODS,
   EchoRpcError,
   acceptsStepAnswer,
@@ -119,6 +122,15 @@ export function createActionHandlers({
     if (!action) {
       throw new EchoRpcError({ code: "not_found", reason: `Action not found: ${actionId}` });
     }
+    if (
+      action.status === "expired" &&
+      action.effect?.kind === "launch_thread" &&
+      action.effect.supervisedAssistance
+    )
+      throw new EchoRpcError({
+        code: "conflict",
+        reason: "Assistance expired. Request a fresh supervised session.",
+      });
     return action;
   }
 
@@ -338,6 +350,18 @@ export function createActionHandlers({
         throw new EchoRpcError({ code: "invalid_input", reason: "Unknown action option." });
       }
       if (
+        resolution.stopItems &&
+        (!selectedOption ||
+          !isReportDecision(action) ||
+          resolution.stopItems.length > 80 ||
+          new Set(resolution.stopItems.map((selection) => selection.resultId)).size !==
+            resolution.stopItems.length)
+      )
+        throw new EchoRpcError({
+          code: "invalid_input",
+          reason: "Select one option and the linked tasks or blockers to stop.",
+        });
+      if (
         isManualSetupAction(action) &&
         (!selectedOption ||
           saveRuleText ||
@@ -528,11 +552,6 @@ export function createActionHandlers({
         });
       }
 
-      if (assisted && selectedOption?.id === "approve" && assistanceProposalExpired(action))
-        throw new EchoRpcError({
-          code: "conflict",
-          reason: "Assistance expired. Request a fresh supervised session.",
-        });
       if (effectToRun?.kind === "launch_thread" && action.spaceId)
         assertWorkerLaunchMode(effectToRun, store.getPolicy(action.spaceId));
       if (
@@ -782,17 +801,21 @@ export function createActionHandlers({
           action.source === "engine" &&
           action.kind === "review" &&
           selectedOption?.id === "approve_review";
+        // A coordinator choice can carry both a new direction and explicit
+        // stops. The thread identifies the context, not a worker to restart.
+        const coordinatorChoice = isReportDecision(action);
         const shouldContinue =
           (action.source === "orchestrator" || action.source === "engine") &&
           !action.steps.some((step) => step.kind === "secret") &&
           !manualInspection &&
           !deliveryNotice &&
-          selectedOption?.id !== "dismiss" &&
+          (coordinatorChoice || selectedOption?.id !== "dismiss") &&
           !(action.effect && ["dismiss", "decline", "reject"].includes(selectedOption?.id ?? "")) &&
           !pauseIdle &&
           !action.dedupeKey.startsWith("budget_daily:");
         if (
           shouldContinue &&
+          !coordinatorChoice &&
           !reviewAccepted &&
           !(failedRun && selectedOption?.id === "investigate") &&
           !action.effect &&
@@ -826,7 +849,7 @@ export function createActionHandlers({
           store.addLearnedRule(actor, action.spaceId, saveRuleText, action.id);
         }
 
-        const latestAction = store.actions.getAction(actionId) ?? action;
+        const latestAction = requireAction(actionId);
         const resolved: Action = {
           ...latestAction,
           status: "resolved",
@@ -840,6 +863,8 @@ export function createActionHandlers({
         };
         let continuation: { spaceId: SpaceId; reason: string; receipt: string } | null = null;
         const updated = store.actions.updateAction(actor, resolved, "action.resolved");
+        for (const selection of resolution.stopItems ?? [])
+          wakeDispatcher.inbox.applyReportDecision(actor, updated, selection, "stop", true);
         if (
           effectToRun &&
           store.automationPause &&
@@ -864,8 +889,13 @@ export function createActionHandlers({
               code: "invalid_input",
               reason: "Choose how to handle the response.",
             });
-        } else if (action.dedupeKey.startsWith("worker-recovery:") && shouldContinue) {
-          wakeDispatcher.inbox.resume(action);
+        } else if (action.dedupeKey.startsWith("worker-recovery:")) {
+          if (selectedOption?.id === "retry") wakeDispatcher.inbox.resume(action);
+          else if (selectedOption?.id !== "dismiss")
+            throw new EchoRpcError({
+              code: "invalid_input",
+              reason: "Choose whether to resume the remaining work.",
+            });
         } else if (
           action.spaceId &&
           shouldContinue &&
@@ -884,9 +914,13 @@ export function createActionHandlers({
                   : action.checkId
                     ? store.goals.getCheck(action.checkId)?.goalId
                     : null;
+          const stopped = resolution.stopItems?.flatMap(({ itemIds }) => itemIds);
+          const stopNote = stopped?.length
+            ? ` The user stopped ${stopped.length} report item(s), including [${stopped.slice(0, 5).join(", ")}]. Check the full selection in the decision. Do not retry stopped items.`
+            : "";
           const reason = action.dedupeKey.startsWith("delivery:")
             ? `Check the delivery status for Action [${action.sourceRef}]. Inspect the current worker and receipt without resending the operation. Report the observed outcome or a specific blocker. No new execution is authorized.`
-            : `Action [${action.id}] resolved by user.${relatedGoal ? " Continue Goal [" + relatedGoal + "]." : ""} Read echo_read_action for the decision and continue accordingly. Choice: ${selectedOption?.id ?? "written answer"}.`;
+            : `Action [${action.id}] resolved by user.${stopNote}${relatedGoal ? " Continue Goal [" + relatedGoal + "]." : ""} Read echo_read_action for the decision and continue accordingly. Choice: ${selectedOption?.id ?? "written answer"}.`;
           continuation = {
             spaceId: action.spaceId,
             reason,
@@ -923,6 +957,7 @@ export function createActionHandlers({
           });
         }
         const receipt = delivery ? { ...updated, deliveryId: delivery } : updated;
+        const unblocked = wakeDispatcher.inbox.recheckAction(receipt);
         if (typeof payload.mutationId === "string" && payload.mutationId)
           store.mutations.saveCachedMutation(payload.mutationId, method, actor, receipt);
         return {
@@ -933,14 +968,15 @@ export function createActionHandlers({
           delivery,
           pending: continuation,
           resume:
-            (action.dedupeKey.startsWith("worker-recovery:") ||
+            unblocked ||
+            ((action.dedupeKey.startsWith("worker-recovery:") ||
               action.dedupeKey.startsWith("route-recovery:")) &&
-            shouldContinue,
+              shouldContinue),
         };
       });
       if (delivery) void deliveries.dispatch(delivery);
       afterDeliveryDecision?.();
-      if (resume) wakeDispatcher.inbox.recover();
+      if (resume || resolution.stopItems) wakeDispatcher.inbox.recover();
       if (pending) {
         wakeDispatcher.enqueueWake(pending);
         metrics.wakesEnqueued++;
@@ -957,12 +993,19 @@ export function createActionHandlers({
         });
       }
       const snoozedUntil = requireRpcString(payload, "snoozedUntil") as IsoDateTime;
-      if (!Number.isFinite(Date.parse(snoozedUntil))) {
+      const wakeAt = Date.parse(snoozedUntil);
+      if (!Number.isFinite(wakeAt)) {
         throw new EchoRpcError({
           code: "invalid_input",
           reason: `Invalid ISO timestamp for "snoozedUntil": ${snoozedUntil}`,
         });
       }
+      const deadline = assistanceExpiresAt(action);
+      if (deadline !== null && wakeAt >= deadline)
+        throw new EchoRpcError({
+          code: "invalid_input",
+          reason: "Choose a reminder before this assistance request expires.",
+        });
       return commit(() =>
         store.actions.updateAction(
           actor,
@@ -1001,8 +1044,9 @@ export function createActionHandlers({
           reason: `Action "${action.id}" is already ${action.status} and cannot be dismissed.`,
         });
       }
-      return commit(() =>
-        store.actions.updateAction(
+      let unblocked = false;
+      const dismissed = commit(() => {
+        const updated = store.actions.updateAction(
           actor,
           {
             ...action,
@@ -1012,12 +1056,26 @@ export function createActionHandlers({
             resolvedAt: nowIso(),
           },
           "action.dismissed",
-        ),
-      );
+        );
+        unblocked = wakeDispatcher.inbox.recheckAction(updated);
+        return updated;
+      });
+      if (unblocked) wakeDispatcher.inbox.recover();
+      return dismissed;
     },
 
     async [ECHO_RPC_METHODS.actionsReopen]({ commit, actor, payload }) {
       const action = requireAction(requireRpcString(payload, "actionId") as ActionId);
+      if (isResolvedRecovery(action))
+        throw new EchoRpcError({
+          code: "conflict",
+          reason: "This recovery decision already took effect.",
+        });
+      if (action.resolution?.stopItems?.length)
+        throw new EchoRpcError({
+          code: "conflict",
+          reason: "This decision stopped report items. Restart individual items from the report.",
+        });
       if (action.status !== "resolved" && action.status !== "dismissed") {
         throw new EchoRpcError({
           code: "conflict",

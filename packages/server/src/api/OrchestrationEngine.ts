@@ -9,6 +9,7 @@ import {
 } from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
 import {
+  assistanceExpiresAt,
   DEFAULT_ORCHESTRATOR_PROFILE,
   profileFromSelection,
   ECHO_RPC_METHODS,
@@ -79,6 +80,7 @@ import { createWorkspaceHandlers } from "./workspaceRpc.ts";
 const isEchoRpcError = Schema.is(EchoRpcError);
 
 const ACTION_TRANSITIONS = new Set<EchoRpcMethod>([
+  ECHO_RPC_METHODS.orchestratorControlReportItems,
   ECHO_RPC_METHODS.actionsResolve,
   ECHO_RPC_METHODS.actionsReopen,
   ECHO_RPC_METHODS.actionsDismiss,
@@ -192,6 +194,8 @@ export class OrchestrationEngine {
 
   private backupTimer: ReturnType<typeof setInterval> | null = null;
   private maintenanceTimer: ReturnType<typeof setInterval> | null = null;
+  private assistanceTimer: ReturnType<typeof setTimeout> | null = null;
+  private stopWatchingAssistance?: () => void;
   private readonly disableBackgroundTimers: boolean;
   private readonly rpcHandlers: RpcHandlers;
   private readonly mutationDigests = new Map<string, string>();
@@ -214,7 +218,7 @@ export class OrchestrationEngine {
       options.dbPath ?? Path.join(options.host.echoHome, "echo.sqlite"),
       options.host.masterEnvironmentId,
     );
-    this.feed = new ChangeFeed();
+    this.feed = new ChangeFeed(() => this.store.actions.expireAssistance());
     this.store = new OrchestrationStore(this.database, this.feed);
     this.gateway = options.gateway ?? new T3GatewayLive(options.host, this.store);
     this.budgets = new Budgets(this.store);
@@ -725,8 +729,32 @@ export class OrchestrationEngine {
     this.widgetRunner.startRefreshScheduler();
   }
 
+  // Only one timer is needed. A newly issued request has the full TTL left,
+  // so an already scheduled deadline always comes first.
+  private scheduleAssistanceExpiry(deadline: number | null) {
+    if (deadline === null || this.disableBackgroundTimers || this.assistanceTimer) return;
+    this.assistanceTimer = setTimeout(
+      () => {
+        this.assistanceTimer = null;
+        this.scheduleAssistanceExpiry(this.store.actions.expireAssistance());
+      },
+      Math.max(0, deadline - epochMillis()),
+    );
+    this.assistanceTimer.unref?.();
+  }
+
   async start(): Promise<void> {
     this.stopped = false;
+    this.scheduleAssistanceExpiry(this.store.actions.expireAssistance());
+    if (!this.disableBackgroundTimers) {
+      this.stopWatchingAssistance = this.feed.listen((event) => {
+        if (event.type !== "delta" || this.assistanceTimer) return;
+        for (const change of event.changes) {
+          if (change.kind === "action" && change.value.status === "open")
+            this.scheduleAssistanceExpiry(assistanceExpiresAt(change.value));
+        }
+      });
+    }
     await migrateRootWorkspace(this.host, this.store);
     this.enrolment.ensureMasterEnvironment();
     this.widgetRunner.syncRepoToStore();
@@ -759,7 +787,10 @@ export class OrchestrationEngine {
       this.startAutomationTimers();
       this.maintenanceTimer = setInterval(() => {
         void this.enrolment.retryPendingRevocations().catch(() => {});
-        if (this.store.automationPause) return;
+        if (this.store.automationPause) {
+          this.store.actions.expireAssistance();
+          return;
+        }
         this.wakeDispatcher.expireDeliveredWakes();
         this.workerJobs.pump();
         this.deliveries.reconcile();
@@ -793,12 +824,14 @@ export class OrchestrationEngine {
     this.wakeDispatcher.stop();
     this.orchestratorThreads.close();
     if (this.maintenanceTimer) clearInterval(this.maintenanceTimer);
+    this.stopWatchingAssistance?.();
+    if (this.assistanceTimer) clearTimeout(this.assistanceTimer);
     if (this.backupTimer) clearInterval(this.backupTimer);
     this.database.close();
   }
 
   wakeSnoozedActions(nowMs = epochMillis()): number {
-    const snoozed = this.store.actions.listActions({ status: "snoozed" });
+    const snoozed = this.store.actions.listActions({ status: "snoozed" }, nowMs);
     let woken = 0;
     for (const action of snoozed) {
       if (action.snoozedUntil && Date.parse(action.snoozedUntil) <= nowMs) {
@@ -875,6 +908,21 @@ export class OrchestrationEngine {
           });
         const cached = this.store.mutations.getCachedMutation<unknown>(mutationId, method, actor);
         if (cached !== null) {
+          if (method === ECHO_RPC_METHODS.orchestratorControlReportItems) {
+            // Stop and restart both return a revision. A stale receipt for the
+            // opposite operation must never look like a successful change.
+            if (
+              typeof cached !== "object" ||
+              !("requestDigest" in cached) ||
+              cached.requestDigest !== requestDigest ||
+              !("receipt" in cached)
+            )
+              throw new EchoRpcError({
+                code: "conflict",
+                reason: "Mutation ID reused with a different request.",
+              });
+            return cached.receipt;
+          }
           if (method === ECHO_RPC_METHODS.fleetEnrolDevice) {
             const reply = this.enrolmentReplies.get(key);
             if (
@@ -891,6 +939,27 @@ export class OrchestrationEngine {
               reason:
                 "This enrolment already completed. Its pairing links are no longer available.",
             });
+          }
+          if (
+            method === ECHO_RPC_METHODS.actionsSnooze ||
+            method === ECHO_RPC_METHODS.actionsUnsnooze ||
+            method === ECHO_RPC_METHODS.actionsAttachSideChat
+          ) {
+            const saved = cached as Action;
+            if (assistanceExpiresAt(saved) !== null) {
+              if (saved.id !== payload.actionId)
+                throw new EchoRpcError({
+                  code: "conflict",
+                  reason: "This mutation belongs to a different assistance request.",
+                });
+              const current = this.store.actions.getAction(saved.id);
+              if (!current)
+                throw new EchoRpcError({
+                  code: "conflict",
+                  reason: "Assistance is no longer available.",
+                });
+              return { ...saved, ...current };
+            }
           }
           if (method === ECHO_RPC_METHODS.actionsResolve) {
             const saved = cached as Action;
@@ -948,7 +1017,15 @@ export class OrchestrationEngine {
         // Decision delivery records its receipt in the outbox transaction.
         const { commit, complete } = this.store.mutation(
           mutationId && method !== ECHO_RPC_METHODS.actionsResolve
-            ? (value) => this.store.mutations.saveCachedMutation(mutationId, method, actor, value)
+            ? (value) =>
+                this.store.mutations.saveCachedMutation(
+                  mutationId,
+                  method,
+                  actor,
+                  method === ECHO_RPC_METHODS.orchestratorControlReportItems
+                    ? { requestDigest, receipt: value }
+                    : value,
+                )
             : undefined,
         );
         const request = Promise.resolve(

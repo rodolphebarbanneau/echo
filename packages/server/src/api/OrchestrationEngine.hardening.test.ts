@@ -18,6 +18,7 @@ import {
   ECHO_RPC_METHODS,
   effectClassOf,
   type Action,
+  type ActionId,
   type BoardId,
   type BoardSlug,
   type EchoDeltaEntity,
@@ -3060,6 +3061,230 @@ describe("Orchestrator handoffs", () => {
     },
   );
 
+  it("expires each assistance request at its own deadline before counting or paging Actions", async () => {
+    const { engine, space, binding, target, executedEffects, answer } = await setup();
+    const { store, mcpServer, database } = engine;
+    const offer = (task: string, idempotencyKey?: string) =>
+      mcpServer.callTool(binding, "echo_request_assistance", {
+        ...target,
+        task,
+        idempotencyKey,
+      }) as Promise<{ actionId: ActionId; status: string; expiresAt: string }>;
+    const context = (openActionsLimit = 15) =>
+      mcpServer.callTool(binding, "echo_get_context", {
+        sections: ["openActions"],
+        openActionsLimit,
+      });
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      const start = Date.parse("2026-12-10T10:00:00Z");
+      vi.setSystemTime(start);
+      const first = await offer("Open settings", "request-one");
+      expect(first.expiresAt).toBe(isoAt(start + 900_000));
+      vi.setSystemTime(start + 10_000);
+      expect(await offer("Open settings")).toEqual(first);
+      const second = await offer("Show the dashboard");
+      const snooze = (at = start + 909_999) =>
+        engine.handleRpc(ADMIN_A, ECHO_RPC_METHODS.actionsSnooze, {
+          actionId: second.actionId,
+          mutationId: "snooze-dashboard",
+          snoozedUntil: isoAt(at),
+        });
+      const unsnooze = () =>
+        engine.handleRpc(ADMIN_A, ECHO_RPC_METHODS.actionsUnsnooze, {
+          actionId: second.actionId,
+          mutationId: "wake-dashboard",
+        });
+      for (const at of [start + 910_000, start + 3_600_000])
+        await expect(snooze(at)).rejects.toMatchObject({ code: "invalid_input" });
+      expect(store.actions.getAction(second.actionId)?.status).toBe("open");
+      await engine.handleRpc(ADMIN_A, ECHO_RPC_METHODS.actionsSnooze, {
+        actionId: second.actionId,
+        snoozedUntil: isoAt(start + 300_000),
+      });
+      await expect(unsnooze()).resolves.toMatchObject({ status: "open" });
+      await expect(snooze()).resolves.toMatchObject({ status: "snoozed" });
+      const ordinary = (await mcpServer.callTool(binding, "echo_propose_rule", {
+        kind: "preference",
+        text: "Summarize changes.",
+      })) as { actionId: ActionId };
+      vi.setSystemTime(start + 899_999);
+      await expect(context(0)).resolves.toMatchObject({ counts: { openActions: 3 } });
+      const revision = database.getRevision();
+      vi.setSystemTime(start + 900_000);
+      await expect(context(0)).resolves.toMatchObject({ counts: { openActions: 2 } });
+      await expect(context()).resolves.toMatchObject({
+        openActions: expect.arrayContaining([
+          expect.objectContaining({
+            id: second.actionId,
+            status: "snoozed",
+            expiresAt: second.expiresAt,
+          }),
+          expect.objectContaining({ id: ordinary.actionId, status: "open" }),
+        ]),
+      });
+      expect(store.actions.wakeActions(space.id).map((a) => a.id)).not.toContain(first.actionId);
+      expect(database.getRevision()).toBe(revision + 1);
+      vi.setSystemTime(start + 910_000);
+      await expect(
+        mcpServer.callTool(binding, "echo_read_action", { actionId: second.actionId }),
+      ).resolves.toMatchObject({
+        action: {
+          status: "expired",
+          options: [],
+          hasEffect: false,
+          effectKind: null,
+          resolution: null,
+          resolvedBy: null,
+          snoozedUntil: null,
+          resolvedAt: second.expiresAt,
+          expiresAt: second.expiresAt,
+        },
+      });
+      expect(engine.wakeSnoozedActions(start + 3_600_000)).toBe(0);
+      await expect(snooze()).resolves.toMatchObject({ status: "expired", options: [] });
+      await expect(unsnooze()).resolves.toMatchObject({ status: "expired", options: [] });
+      expect(store.actions.listActions({ status: "open" })).toMatchObject([
+        { id: ordinary.actionId },
+      ]);
+      expect(store.actions.contextPage(null, "open", 1).total).toBe(1);
+      expect(database.getRevision()).toBe(revision + 2);
+      for (const option of ["approve", "manual", "decline"]) {
+        await expect(answer(first.actionId, option)).rejects.toMatchObject({ code: "conflict" });
+      }
+      for (const method of [
+        ECHO_RPC_METHODS.actionsDismiss,
+        ECHO_RPC_METHODS.actionsReopen,
+        ECHO_RPC_METHODS.actionsUnsnooze,
+      ]) {
+        await expect(
+          engine.handleRpc(ADMIN_A, method, { actionId: second.actionId }),
+        ).rejects.toMatchObject({ code: "conflict" });
+      }
+      expect(store.actions.listActions({ status: "expired" })).toMatchObject([
+        { id: first.actionId, summary: expect.stringContaining("Open settings"), resolution: null },
+        {
+          id: second.actionId,
+          summary: expect.stringContaining("Show the dashboard"),
+          resolution: null,
+        },
+      ]);
+      const fresh = await offer("Open settings", "request-two");
+      expect(fresh.actionId).not.toBe(first.actionId);
+      expect(await offer("Open settings", "request-one")).toEqual({ ...first, status: "expired" });
+      expect(await offer("Open settings")).toEqual(fresh);
+      expect(store.actions.getAction(fresh.actionId)).toMatchObject({
+        status: "open",
+        resolution: null,
+        resolvedBy: null,
+      });
+      expect(store.getSnapshot().effects).toEqual([]);
+      expect(store.pendingWakes()).toEqual([]);
+      expect(executedEffects).toEqual([]);
+      const approve = () =>
+        engine.handleRpc(ADMIN_A, ECHO_RPC_METHODS.actionsResolve, {
+          actionId: fresh.actionId,
+          mutationId: "approve-fresh",
+          resolution: { optionId: "approve" },
+        });
+      const receipt = await approve();
+      expect(executedEffects).toHaveLength(1);
+      vi.setSystemTime(start + 46 * 60_000);
+      await expect(approve()).resolves.toEqual(receipt);
+      expect(executedEffects).toHaveLength(1);
+      expect(store.actions.getAction(fresh.actionId)?.status).toBe("resolved");
+      expect(store.actions.listActions({ status: "open" })).toMatchObject([
+        { id: ordinary.actionId },
+      ]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each(["submit", "snapshot", "reconnect"])(
+    "publishes one durable expiration when %s first observes a missed deadline",
+    async (firstRead) => {
+      const { engine, binding, target, executedEffects, answer } = await setup();
+      const { database, store, feed } = engine;
+      const { actionId } = (await engine.mcpServer.callTool(binding, "echo_request_assistance", {
+        ...target,
+        task: "Show my preferences.",
+      })) as { actionId: ActionId };
+      database.db.prepare("UPDATE action SET created_at=? WHERE id=?").run(isoAt(0), actionId);
+      const revision = database.getRevision();
+      if (firstRead === "submit") {
+        await expect(answer(actionId, "approve")).rejects.toMatchObject({ code: "conflict" });
+      } else if (firstRead === "snapshot") {
+        expect(store.getSnapshot()).toMatchObject({
+          revision: revision + 1,
+          actions: [{ id: actionId, status: "expired" }],
+        });
+      } else {
+        const replay = vi.fn();
+        feed.subscribe(revision, () => store.getSnapshot(), replay)();
+        expect(replay).toHaveBeenCalledTimes(1);
+        expect(replay).toHaveBeenCalledWith(
+          expect.objectContaining({ type: "delta", revision: revision + 1 }),
+        );
+      }
+      expect(database.getRevision()).toBe(revision + 1);
+      expect(feed.getDeltasSince(revision)).toMatchObject([
+        {
+          changes: [
+            { kind: "action", value: { id: actionId, status: "expired", options: [] } },
+            { kind: "activity", value: { verb: "action.expired", subjectId: actionId } },
+          ],
+        },
+      ]);
+      expect(executedEffects).toEqual([]);
+    },
+  );
+
+  it("retires overdue assistance at restart and pushes the next deadline while paused and idle", async () => {
+    const { engine, binding, target, host, gateway, executedEffects } = await setup();
+    const offer = (task: string) =>
+      engine.mcpServer.callTool(binding, "echo_request_assistance", {
+        ...target,
+        task,
+      }) as Promise<{
+        actionId: ActionId;
+      }>;
+    vi.useFakeTimers();
+    try {
+      const start = Date.parse("2026-12-10T10:00:00Z");
+      vi.setSystemTime(start);
+      const first = await offer("Open settings");
+      vi.setSystemTime(start + 10_000);
+      const second = await offer("Show the dashboard");
+      engine.store.setAutomationPause("test", "paused");
+      engine.stop();
+      vi.setSystemTime(start + 900_000);
+      const restarted = new OrchestrationEngine({ host, gateway });
+      try {
+        await restarted.start();
+        const status = (id: ActionId) =>
+          restarted.database.db.prepare("SELECT status FROM action WHERE id=?").get(id)?.status;
+        expect(status(first.actionId)).toBe("expired");
+        const changes: Action[] = [];
+        restarted.feed.listen((event) => {
+          if (event.type === "delta")
+            for (const change of event.changes)
+              if (change.kind === "action") changes.push(change.value);
+        });
+        await vi.advanceTimersByTimeAsync(9_999);
+        expect(status(second.actionId)).toBe("open");
+        await vi.advanceTimersByTimeAsync(1);
+        expect(changes).toMatchObject([{ id: second.actionId, status: "expired" }]);
+        expect(status(second.actionId)).toBe("expired");
+        expect(executedEffects).toEqual([]);
+      } finally {
+        restarted.stop();
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("runs a supervised worker only after approval and rechecks the chosen machine", async () => {
     const { engine, space, binding, answer, target, executedEffects } = await setup();
     const offer = (task: string) =>
@@ -3080,13 +3305,18 @@ describe("Orchestrator handoffs", () => {
     expect(engine.store.actions.findActionByDedupeKey(`handoff:${first.actionId}`)?.status).toBe(
       "open",
     );
-    await answer((await offer("Show the dashboard.")).actionId, "approve");
+    const approved = await offer("Show the dashboard.");
+    await answer(approved.actionId, "approve");
     expect(executedEffects).toMatchObject([
       { kind: "launch_thread", runtimeMode: "approval-required", purpose: "helper", ...target },
     ]);
-    expect(engine.store.getManagedThread(target.environmentId, "thr_1" as ThreadId)?.managed).toBe(
-      true,
-    );
+    const helper = engine.store.getManagedThread(target.environmentId, "thr_1" as ThreadId)!;
+    expect(helper).toMatchObject({ managed: true, assistanceActionId: approved.actionId });
+    expect(engine.store.listManagedThreads(space.id)).toContainEqual(helper);
+    engine.store.upsertManagedThread("user", { ...helper, managed: false });
+    expect(
+      engine.store.getManagedThread(target.environmentId, helper.threadId)?.assistanceActionId,
+    ).toBeUndefined();
     const stale = await offer("Show another dashboard.");
     engine.store.removeSpaceProject("user", space.id, target.environmentId, target.projectId);
     await expect(answer(stale.actionId, "approve")).rejects.toMatchObject({ code: "unavailable" });

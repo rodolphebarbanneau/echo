@@ -409,7 +409,7 @@ export function SpaceTabs({
                                 <SnoozeMenu
                                   disabled={wakePending || snoozePending}
                                   dueAt={linkedGoal?.dueAt as typeof item.action.snoozedUntil}
-                                  environmentId={item.environmentId}
+                                  action={item.action}
                                   side="bottom"
                                   align="end"
                                   showShortcut={false}

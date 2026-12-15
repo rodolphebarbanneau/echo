@@ -1,5 +1,6 @@
 import type { EchoClientState } from "@echo/client/sync";
 import {
+  isReportDecision,
   scopedThreadIdentityKey,
   workerThreadTitle,
   type Action,
@@ -141,6 +142,15 @@ export function itemAction(state: WorkState, report: WorkerResult, item: Item) {
     (action.threadId && action.threadId !== report.threadId)
   )
     return null;
+  // The coordinator may link work to a Space-level approval that has no
+  // worker thread. Its visibility does not grant permission to stop the item.
+  if (
+    item.disposition?.kind === "blocked" &&
+    (action.status === "open" ||
+      action.status === "snoozed" ||
+      (item.canStop && isReportDecision(action)))
+  )
+    return action;
   if (
     action.sourceRef === report.id ||
     (action.environmentId === report.environmentId && action.threadId === report.threadId)
@@ -166,6 +176,8 @@ export function itemProgress(item: Item, action: Action | null) {
   }
   if (action?.status === "open") return "Waiting on you";
   if (action?.status === "snoozed") return "Snoozed";
+  if (item.canStop && item.disposition?.kind === "blocked" && action?.status === "resolved")
+    return "Still pending";
   if (action?.status === "resolved") return "Answered";
   if (action?.status === "dismissed") return "Dismissed";
   switch (item.disposition?.kind) {

@@ -7,6 +7,13 @@ import * as DesktopEnvironment from "../app/DesktopEnvironment.ts";
 import * as DesktopState from "../app/DesktopState.ts";
 import * as ElectronWindow from "../electron/ElectronWindow.ts";
 import { readRegistry, type Registry } from "./EchoHostRegistry.ts";
+import {
+  composeBadgedTrayIcon,
+  getNotificationBadgeState,
+  subscribeNotificationBadge,
+  trayTooltipForBadge,
+  type DesktopNotificationBadgeState,
+} from "./EchoNotificationBadge.ts";
 
 export function activeServices(registry: Registry | null) {
   const count = registry?.hosts.filter((host) => host.running).length ?? 0;
@@ -14,32 +21,85 @@ export function activeServices(registry: Registry | null) {
   return [hosts, registry?.workerEnabled ? "local execution" : null].filter(Boolean).join(" and ");
 }
 
+type HostTray = Pick<Electron.Tray, "isDestroyed" | "setToolTip" | "setImage" | "destroy">;
+
+interface TrayHost {
+  loadIcon(path: string): Electron.NativeImage;
+  createFromBitmap(buffer: Buffer, size: Electron.Size): Electron.NativeImage;
+  createTray(icon: Electron.NativeImage, open: () => void): HostTray;
+}
+
+const desktopTray: TrayHost = {
+  loadIcon: (path) => Electron.nativeImage.createFromPath(path).resize({ width: 32, height: 32 }),
+  createFromBitmap: (buffer, size) => Electron.nativeImage.createFromBitmap(buffer, size),
+  createTray(icon, open) {
+    const menu = Electron.Menu.buildFromTemplate([
+      { label: "Open Echo", click: open },
+      { type: "separator" },
+      { label: "Quit Echo and stop local services", click: () => Electron.app.quit() },
+    ]);
+    const tray = new Electron.Tray(icon);
+    try {
+      tray.setContextMenu(menu);
+      tray.on("click", open);
+      return tray;
+    } catch (error) {
+      tray.destroy();
+      throw error;
+    }
+  },
+};
+
 // Keep the app and its native supervisor alive together. A tray never takes
 // ownership of a child process. Full Quit still follows T3's normal shutdown.
-function showTray(window: Electron.BrowserWindow, iconPath: string | undefined) {
+export function showTray(
+  window: Pick<
+    Electron.BrowserWindow,
+    "isDestroyed" | "isMinimized" | "restore" | "show" | "focus"
+  >,
+  iconPath: string | undefined,
+  host: TrayHost = desktopTray,
+) {
   if (!iconPath) return null;
-  let tray: Electron.Tray | undefined;
+  let tray: HostTray | undefined;
+  let unsubscribeBadge: (() => void) | undefined;
   try {
-    const icon = Electron.nativeImage.createFromPath(iconPath);
-    if (icon.isEmpty()) return null;
+    const baseIcon = host.loadIcon(iconPath);
+    if (baseIcon.isEmpty()) return null;
+    let badgedIcon: Electron.NativeImage | null = null;
+    let hasBadge = false;
     const open = () => {
       if (window.isDestroyed()) return;
       if (window.isMinimized()) window.restore();
       window.show();
       window.focus();
     };
-    tray = new Electron.Tray(icon.resize({ width: 32, height: 32 }));
-    tray.setToolTip("Echo is running in the background");
-    tray.setContextMenu(
-      Electron.Menu.buildFromTemplate([
-        { label: "Open Echo", click: open },
-        { type: "separator" },
-        { label: "Quit Echo and stop local services", click: () => Electron.app.quit() },
-      ]),
-    );
-    tray.on("click", open);
-    return tray;
+    tray = host.createTray(baseIcon, open);
+    const syncBadge = (badge: DesktopNotificationBadgeState) => {
+      if (!tray || tray.isDestroyed()) return;
+      tray.setToolTip(trayTooltipForBadge(badge.count));
+      const unread = badge.count > 0;
+      if (unread === hasBadge) return;
+      if (unread) {
+        badgedIcon ??= composeBadgedTrayIcon(baseIcon, host.createFromBitmap);
+        tray.setImage(badgedIcon);
+      } else {
+        tray.setImage(baseIcon);
+      }
+      hasBadge = unread;
+    };
+    syncBadge(getNotificationBadgeState());
+    unsubscribeBadge = subscribeNotificationBadge(syncBadge);
+    return {
+      destroy: () => {
+        unsubscribeBadge?.();
+        unsubscribeBadge = undefined;
+        tray?.destroy();
+        tray = undefined;
+      },
+    };
   } catch {
+    unsubscribeBadge?.();
     tray?.destroy();
     return null;
   }
@@ -62,6 +122,10 @@ export function guardHostWindow(
   const shutdown = () => {
     ending = true;
     pending?.abort();
+    window.removeListener("close", onClose);
+    window.removeListener("show", clearTray);
+    window.removeListener("query-session-end", shutdown);
+    window.removeListener("closed", shutdown);
     clearTray();
   };
   const choose = async (summary: string) => {
@@ -92,6 +156,7 @@ export function guardHostWindow(
   window.on("show", clearTray);
   window.once("query-session-end", shutdown);
   window.once("closed", shutdown);
+  return shutdown;
 }
 
 export const registerHostWindows = Effect.gen(function* () {
@@ -105,8 +170,10 @@ export const registerHostWindows = Effect.gen(function* () {
   const runSync = Effect.runSyncWith(yield* Effect.context<never>());
   const icons = yield* assets.value.iconPaths;
   const icon = Option.getOrUndefined(Option.orElse(icons.png, () => icons.ico));
+  const guards = new WeakMap<Electron.BrowserWindow, () => void>();
   const attach = (window: Electron.BrowserWindow) => {
-    guardHostWindow(
+    if (window.isDestroyed() || guards.has(window)) return;
+    const dispose = guardHostWindow(
       window,
       () => {
         if (runSync(Ref.get(state.quitting))) return "";
@@ -129,6 +196,7 @@ export const registerHostWindows = Effect.gen(function* () {
       () => showTray(window, icon),
       () => Electron.app.quit(),
     );
+    guards.set(window, dispose);
   };
   for (const window of Electron.BrowserWindow.getAllWindows()) attach(window);
   const onCreated = (_event: Electron.Event, window: Electron.BrowserWindow) => attach(window);
@@ -136,6 +204,7 @@ export const registerHostWindows = Effect.gen(function* () {
   yield* Effect.addFinalizer(() =>
     Effect.sync(() => {
       Electron.app.removeListener("browser-window-created", onCreated);
+      for (const window of Electron.BrowserWindow.getAllWindows()) guards.get(window)?.();
     }),
   );
 });

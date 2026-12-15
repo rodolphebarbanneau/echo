@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vite-plus/test";
 import { EMPTY_WIDGET_CONFIG_DIGEST } from "@echo/contracts";
 import type {
+  Action,
   ActionId,
   BoardId,
   BoardSlug,
@@ -51,6 +52,55 @@ function emptySnapshot(revision: number): EchoSnapshot {
 }
 
 describe("Echo client-runtime changeFeed", () => {
+  it("uses the worker's question in the inbox without rewriting private or custom titles", () => {
+    const step = {
+      id: "one",
+      heading: "Question",
+      question: "Which tab should stay open?",
+      kind: "text",
+    } as const;
+    const action: Action = {
+      id: "input" as ActionId,
+      spaceId: null,
+      checkId: null,
+      environmentId: null,
+      threadId: null,
+      source: "t3_request",
+      sourceRef: null,
+      dedupeKey: "test",
+      kind: "input",
+      rank: 0,
+      ask: "Question",
+      summary: "",
+      steps: [step],
+      options: [],
+      recommendation: null,
+      evidence: [],
+      effect: null,
+      payloadDigest: null,
+      status: "open",
+      snoozedUntil: null,
+      resolvedBy: null,
+      resolution: null,
+      undo: null,
+      createdAt: "2026-03-04T10:00:00Z" as IsoDateTime,
+      resolvedAt: null,
+    };
+    const state = applySyncEvent(emptyEchoState(), {
+      type: "snapshot",
+      snapshot: { ...emptySnapshot(1), actions: [action] },
+    });
+    expect(state.actions.get(action.id)?.ask).toBe(step.question);
+    const updated = (value: Action) =>
+      applySyncEvent(state, {
+        type: "delta",
+        revision: 2,
+        changes: [{ kind: "action", value }],
+      }).actions.get(action.id)?.ask;
+    expect(updated(action)).toBe(step.question);
+    expect(updated({ ...action, steps: [{ ...step, kind: "secret" }] })).toBe("Question");
+    expect(updated({ ...action, ask: "Choose a browser" })).toBe("Choose a browser");
+  });
   it("keeps the active pause across snapshots and ignores a stale resume", () => {
     const paused = applySyncEvent(emptyEchoState(), {
       type: "snapshot",

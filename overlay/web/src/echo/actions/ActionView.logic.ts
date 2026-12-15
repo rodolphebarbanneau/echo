@@ -1,5 +1,10 @@
 import type { Action, ActionId, ActionKind, EffectPayload, IsoDateTime } from "@echo/contracts";
-import { actionSummaryContext, isManualSetupAction } from "@echo/contracts";
+import {
+  actionSummaryContext,
+  assistanceExpiresAt,
+  isManualSetupAction,
+  isResolvedRecovery,
+} from "@echo/contracts";
 import { stepTitle } from "./actionSteps";
 
 export interface SnoozePreset {
@@ -8,6 +13,14 @@ export interface SnoozePreset {
   readonly timeLabel: string;
   readonly toastLabel: string;
   readonly snoozedUntil: IsoDateTime;
+}
+
+/** Supervised assistance expires before the first standard snooze preset. */
+export function canSnoozeAction(action: Action | null): boolean {
+  return (
+    (action?.status === "open" || action?.status === "snoozed") &&
+    assistanceExpiresAt(action) === null
+  );
 }
 
 /** Only Echo can attach a settings destination. Neither thread text nor
@@ -346,7 +359,8 @@ export function actionQuestions(action: Action | null): string[] {
 
 export function canReopenAction(action: Action): boolean {
   if (action.status !== "resolved" && action.status !== "dismissed") return false;
-  if (action.deliveryId) return false;
+  if (action.deliveryId || action.resolution?.stopItems?.length || isResolvedRecovery(action))
+    return false;
   if (
     action.source === "engine" &&
     action.checkId &&

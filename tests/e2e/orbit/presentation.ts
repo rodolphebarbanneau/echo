@@ -16,10 +16,14 @@ export async function verifyOrbitBoardFace(
   standardTabStyle: string,
 ): Promise<void> {
   // 11h. Board Face Toggle inside Orbit ('W' key on Root)
-  await page.goto(`${baseUrl}/echo/orbit`, 1200);
-  await page.eval(
-    `window.dispatchEvent(new KeyboardEvent('keydown', { key: 'w', bubbles: true }))`,
+  await page.goto(`${baseUrl}/echo/orbit`, 0);
+  const overviewReady = `location.pathname === '/echo/orbit' && !location.search &&
+    document.querySelector('[data-orbit-level="root"][data-orbit-face="orbit"] [data-orbit-canvas]')`;
+  assert(
+    await page.waitFor(overviewReady),
+    "Orbit Root did not finish loading before the Board shortcut",
   );
+  await page.pressLetter("w");
   const orbitBoardFaceReady = await page.waitFor(
     `Boolean(document.querySelector('[data-orbit-board-face] [data-board-grid]'))`,
     6_000,
@@ -48,18 +52,17 @@ export async function verifyOrbitBoardFace(
   await page.shot("e2e-15h-orbit-board-face");
 
   // Toggle back to Overview face via 'W'
-  await page.eval(
-    `window.dispatchEvent(new KeyboardEvent('keydown', { key: 'w', bubbles: true }))`,
+  await page.pressLetter("w");
+  assert(
+    await page.waitFor(overviewReady),
+    "Pressing 'W' on the Orbit Board did not return to Overview",
   );
-  await page.waitFor(`Boolean(document.querySelector('[data-orbit-canvas]'))`, 5_000);
   await sleep(250);
 }
 
 export async function verifyOrbitConversation({ page }: E2eSession): Promise<void> {
   // 11i. Unboxed Open-Canvas Orchestrator Conversation via 'C' key
-  await page.eval(
-    `window.dispatchEvent(new KeyboardEvent('keydown', { key: 'c', bubbles: true }))`,
-  );
+  await page.pressLetter("c");
   const orbitCanvasChatReady = await page.waitFor(
     `Boolean(document.querySelector('[data-orbit-conversation-canvas] [contenteditable="true"]')) && Boolean(document.querySelector('.ob-root.is-chat-open')) && Boolean(document.querySelector('[data-orbit-chat-back]:not([disabled])'))`,
     12_000,
