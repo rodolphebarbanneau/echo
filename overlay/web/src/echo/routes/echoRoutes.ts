@@ -241,12 +241,11 @@ export function boardDestination(
     : ({ to: "/echo" } as const);
 }
 
-/** Let the board view resolve the first board by position or offer setup for a new Space. */
-export function orbitBoardDestination(spaceId: SpaceId | null) {
-  const search = { face: "board" } as const;
+/** A breadcrumb always returns to Overview, clearing any board, group or tab selection. */
+export function orbitOverviewDestination(spaceId: SpaceId | null) {
   return spaceId === null
-    ? ({ to: "/echo/orbit", search } as const)
-    : ({ to: "/echo/orbit/spaces/$spaceId", params: { spaceId }, search } as const);
+    ? ({ to: "/echo/orbit", search: {} } as const)
+    : ({ to: "/echo/orbit/spaces/$spaceId", params: { spaceId }, search: {} } as const);
 }
 
 /** Keep an open conversation when entering Orbit via the toolbar, account menu or V. */

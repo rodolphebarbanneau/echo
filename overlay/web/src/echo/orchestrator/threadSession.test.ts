@@ -174,4 +174,28 @@ describe("Orchestrator conversation status", () => {
     expect(conversationStatus({ ...running, connectionPhase: "offline" }, true)).toBe("offline");
     expect(conversationStatus({ ...running, blockedOnThreadWait: true }, true)).toBe("waiting");
   });
+
+  it("reports paused when workspace automation is paused without hiding active turns or requests", () => {
+    const running = {
+      ...idle,
+      runtime: {
+        status: "running",
+        activeRunId: RunId.make("active"),
+        providerInstanceId: ProviderInstanceId.make("codex"),
+        providerName: null,
+        lastError: null,
+        updatedAt: "2026-01-01T10:00:00Z",
+      },
+    } as const;
+    expect(conversationStatus(idle, false, "connected", false, true)).toBe("paused");
+    expect(conversationStatus(null, false, "connected", false, true)).toBe("paused");
+    expect(conversationStatus(running, false, "connected", false, true)).toBe("working");
+    expect(
+      conversationStatus({ ...idle, hasPendingApprovals: true }, false, "connected", false, true),
+    ).toBe("approval");
+    expect(
+      conversationStatus({ ...idle, hasPendingUserInput: true }, false, "connected", false, true),
+    ).toBe("input");
+    expect(conversationStatus(idle, false, "unavailable", false, true)).toBe("offline");
+  });
 });

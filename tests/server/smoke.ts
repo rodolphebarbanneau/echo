@@ -325,6 +325,23 @@ async function main(): Promise<void> {
     );
 
     // 8. Verify device enrollment & revocation never revokes admin's own session
+    // Exercise the same authorization, command and snapshot paths as the desktop UI.
+    const control = "echo.orchestrator.automation.control";
+    const stopped = await rpcCall<{ paused: boolean; pauseId: string; failures: string[] }>(
+      control,
+      { mutationId: "stop_all", operation: "stop" },
+    );
+    assert(
+      stopped.paused && stopped.pauseId && !stopped.failures.length,
+      "Stop all did not pause the workspace cleanly",
+    );
+    const observed = await rpcCall<{ automationPause: string | null }>("echo.sync.snapshot", {});
+    assert(observed.automationPause === stopped.pauseId, "The snapshot lost the stop confirmation");
+    await rpcCall(control, { mutationId: "resume", operation: "resume", pauseId: stopped.pauseId });
+    const resumed = await rpcCall<{ automationPause: string | null }>("echo.sync.snapshot", {});
+    assert(resumed.automationPause === null, "The workspace did not resume");
+    console.log("[smoke] PASS: Stop all and resume are reflected in fresh workspace snapshots.");
+
     await verifyWorkspaceAccess(baseUrl, cookieHeader, auditProject);
     await verifyWorkerInspection(fixture.home, baseUrl, cookieHeader, auditProject);
     console.log(

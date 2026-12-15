@@ -1,5 +1,6 @@
 import type { EchoHost } from "../host/EchoHost.ts";
 import { itemKey, proseLines, type ReportItem, unsafeCandidate } from "./WorkerReport.ts";
+import { decisionQuestion, explicitDecisionRequest } from "./WorkerQuestions.ts";
 import { isPrivateSetup, redactCredentials } from "../redaction.ts";
 import {
   labels,
@@ -105,13 +106,7 @@ const cannotProceed = [
 const outstandingTask =
   /^(?:still (?:to do|outstanding)|(?:what )?remains? to (?:be )?|(?:the )?next step (?:is|requires)|il (?:nous )?reste à|reste à|queda(?:n)? por|hay que|(?:als nächstes |noch )?(?:müssen wir|muss ich))\s*[^?]+$/iu;
 function classify(quote: string): CandidateKind {
-  if (
-    /\b(?:tu préfères|vous préférez|préféreriez-vous|would you (?:rather|prefer)|do you prefer)\b/iu.test(
-      quote,
-    ) &&
-    /[?]|\b(?:or|ou)\b/iu.test(quote)
-  )
-    return "decision";
+  if (explicitDecisionRequest(quote)) return "decision";
   if (
     outstandingTask.test(quote) &&
     !/\b(?:choose|decide|choisir|trancher|décider|choix|entscheidung|elegir|decidir)\b/iu.test(
@@ -125,12 +120,6 @@ function classify(quote: string): CandidateKind {
     )
   )
     return "uncertain";
-  if (
-    /(?:\b(?:waiting (?:on|for)|depends on|awaits?|awaiting|pending|requires?)\s+(?:your|a user.s|the user.s|a human.s|the owner.s)\s+(?:final |explicit )?(?:choice|decision|approval|confirmation|preference|input|go-ahead|sign-off)\b|\b(?:attend(?:ons)?|dépend de|en attente de)\s+(?:votre|ton|ta)\s+(?:décision|choix|préférence|accord|confirmation|validation)|(?:esperando|espera|necesit(?:o|amos)) (?:tu|su|vuestra) (?:decisión|elección|confirmación|preferencia|aprobación)|(?:wart\w* auf|benötig\w*) (?:deine|ihre|eure) (?:entscheidung|auswahl|bestätigung|freigabe)|^(?:¿(?:qué|cuál|debo|debemos|prefieres)|welche[rsn]? |soll(?:en)? (?:ich|wir) ))/iu.test(
-      quote,
-    )
-  )
-    return "decision";
   if (
     /(?:falta(?:n)? (?:el |los )?(?:acceso|permisos)|acceso (?:denegado|bloqueado)|(?:zugriff|berechtigung(?:en)?) (?:verweigert|fehlt|fehlen))/iu.test(
       quote,
@@ -155,12 +144,6 @@ function classify(quote: string): CandidateKind {
   )
     return "information";
   if (
-    /(?:^(?:should|which|shall|choose|decide|select|confirm|faut-il|quel(?:le)?|souhaitez-vous|voulez-vous|would you prefer)\b|(?:need|await|require|pending).*\b(?:choice|decision|confirmation|preference)|(?:can.?t|cannot|until|depends on).*\b(?:choos|pick|prefer|decid)|(?:besoin|attente|reste|falloir|faut|doit|dois|pouvez-vous).*\b(?:choi|décid|décision|tranch|confirm)|(?:à vous de|merci de) (?:choisir|préciser|confirmer))/iu.test(
-      quote,
-    )
-  )
-    return "decision";
-  if (
     /(?:\b(?:access|credentials?|permissions?|sign[ -]?in|token|connexion|accès|autorisation)\b.*(?:missing|pending|required|denied|needed|unavailable|manqu|nécessaire|requis)|(?:blocked by|bloqué|missing access|without credentials|requires sign-in))/iu.test(
       quote,
     )
@@ -180,7 +163,8 @@ function classify(quote: string): CandidateKind {
       kind = proto.kind;
     }
   }
-  if (best >= 0.68) return kind;
+  // Similarity alone cannot establish that the user is being asked for input.
+  if (best >= 0.68) return kind === "decision" ? "uncertain" : kind;
   return best < 0.24 &&
     !/[?]|\b(?:waiting|pending|unless|until|choice|either|needs?|bloqué|attente)\b/iu.test(quote)
     ? "information"
@@ -258,7 +242,8 @@ function prepare(input: Input) {
       incomplete = true;
       continue;
     }
-    const classified = classify(line);
+    const ask = decisionQuestion(line);
+    const classified = ask ? "decision" : classify(line);
     const kind =
       todo && classified !== "decision" && classified !== "blocker" ? "task" : classified;
     if (kind === "task" && outstandingTask.test(line) && line === raw) {
@@ -288,7 +273,8 @@ function prepare(input: Input) {
         continue;
       }
     }
-    local.push({ quote: line, kind, span: { start: offset, end: offset + raw.length } });
+    const start = ask && raw.includes(ask) ? offset + raw.indexOf(ask) : offset;
+    local.push({ quote: ask ?? line, kind, span: { start, end: offset + raw.length } });
   }
   const omitted: Range[] = [];
   let cursor = 0;

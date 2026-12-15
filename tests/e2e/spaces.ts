@@ -223,10 +223,18 @@ export async function verifySpaceAppearance(
     const path = await page.eval("location.pathname + location.search + location.hash");
     throw new Error("Native search lost the Space or did not scroll to its boards at " + path);
   }
+  const dailyToggle = '[role="switch"][aria-label="Wakes / day"]';
   const dailyLimit = "input#echo-budget-orchestratorRunsPerDay";
   assert(
-    await page.waitFor(`document.querySelector('${dailyLimit}')?.clientWidth > 0`),
-    "Daily wake budget field is missing",
+    await page.waitFor(
+      `document.querySelector('${dailyToggle}')?.getAttribute('aria-checked') === 'false'`,
+    ),
+    "Daily wake budget should start off by default",
+  );
+  await page.eval(`document.querySelector('${dailyToggle}').click()`);
+  assert(
+    await page.waitFor(`document.querySelector('${dailyLimit}:enabled')?.clientWidth > 0`),
+    "Daily wake budget field did not appear after opting in",
   );
   await page.shot("e2e-05-search-boards");
   const budget = await page.eval<{ available: number; required: number } | null>(`(() => {
@@ -236,12 +244,26 @@ export async function verifySpaceAppearance(
     const context = document.createElement('canvas').getContext('2d');
     context.font = style.fontWeight + ' ' + style.fontSize + ' ' + style.fontFamily;
     const available = input.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight);
-    return { available, required: context.measureText((2000).toLocaleString()).width };
+    return { available, required: context.measureText((1000000).toLocaleString()).width };
   })()`);
   assert(budget, "Daily wake budget field is missing");
   assert(
     budget.available >= budget.required,
-    "Daily wake budget clips its maximum value " + JSON.stringify(budget),
+    "Daily wake budget clips large values " + JSON.stringify(budget),
+  );
+  const disableDaily = '[role="switch"][aria-label="Limit Wakes / day"]:not([data-disabled])';
+  assert(
+    await page.waitFor(
+      `document.querySelector('${disableDaily}')?.getAttribute('aria-checked') === 'true'`,
+    ),
+    "Daily wake budget was not saved",
+  );
+  await page.eval(`document.querySelector('${disableDaily}').click()`);
+  assert(
+    await page.waitFor(
+      `document.querySelector('${dailyToggle}')?.getAttribute('aria-checked') === 'false'`,
+    ),
+    "Daily wake budget did not turn back off",
   );
 }
 

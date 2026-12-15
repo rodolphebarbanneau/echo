@@ -1,5 +1,12 @@
 import { epochMillis, isoAt } from "../time.ts";
-import type { SpaceId, EnvironmentId, SpacePolicy, ThreadId } from "@echo/contracts";
+import type {
+  SpaceId,
+  EnvironmentId,
+  RootBudgets,
+  SpaceBudgets,
+  SpacePolicy,
+  ThreadId,
+} from "@echo/contracts";
 import type { OrchestrationStore } from "../persistence/OrchestrationStore.ts";
 
 export interface BudgetCheckResult {
@@ -9,15 +16,26 @@ export interface BudgetCheckResult {
 }
 
 export interface RemainingBudgets {
-  readonly orchestratorRunsRemainingThisHour: number;
-  readonly orchestratorRunsRemainingToday: number;
-  readonly maxAutoFollowUpsWithoutProgress: number;
-  readonly maxToolCallsPerRun: number;
+  readonly orchestratorRunsRemainingThisHour: number | null;
+  readonly orchestratorRunsRemainingToday: number | null;
+  readonly maxAutoFollowUpsWithoutProgress: number | null;
+  readonly maxToolCallsPerRun: number | null;
 }
 
+type BudgetSource = { readonly budgets: SpaceBudgets | RootBudgets };
+
+type WakeBudgetResult =
+  | { readonly ok: true; readonly reason?: never }
+  | {
+      readonly ok: false;
+      readonly reason: string;
+      readonly retryAt: number;
+      readonly limitKind: "hourly" | "daily";
+    };
+
 /**
- * Per-space circuit breakers & budgets.
- * Defaults: 12 orchestrator wakes/hour, 150/day, 3 auto-follow-ups without progress, 40 tool calls/wake.
+ * Per-space and Root opt-in circuit breakers & budgets.
+ * All configurable limits default to off (`null`) unless explicitly opted in.
  */
 export class Budgets {
   private readonly store: OrchestrationStore;
@@ -27,48 +45,72 @@ export class Budgets {
   }
 
   getRemainingBudgets(
-    spaceId: SpaceId,
-    policy: SpacePolicy,
+    spaceId: SpaceId | null,
+    policy: BudgetSource,
     now = epochMillis(),
   ): RemainingBudgets {
-    const oneHourAgo = isoAt(now - 60 * 60 * 1000);
-    const oneDayAgo = isoAt(now - 24 * 60 * 60 * 1000);
-    const hourCount = this.store.countWakesSince(spaceId, oneHourAgo);
-    const dayCount = this.store.countWakesSince(spaceId, oneDayAgo);
+    const { budgets } = policy;
+    const orchestratorRunsRemainingThisHour =
+      budgets.orchestratorRunsPerHour === null
+        ? null
+        : Math.max(
+            0,
+            budgets.orchestratorRunsPerHour -
+              this.store.countWakesSince(spaceId, isoAt(now - 60 * 60 * 1000)),
+          );
+    const orchestratorRunsRemainingToday =
+      budgets.orchestratorRunsPerDay === null
+        ? null
+        : Math.max(
+            0,
+            budgets.orchestratorRunsPerDay -
+              this.store.countWakesSince(spaceId, isoAt(now - 24 * 60 * 60 * 1000)),
+          );
     return {
-      orchestratorRunsRemainingThisHour: Math.max(
-        0,
-        policy.budgets.orchestratorRunsPerHour - hourCount,
-      ),
-      orchestratorRunsRemainingToday: Math.max(0, policy.budgets.orchestratorRunsPerDay - dayCount),
-      maxAutoFollowUpsWithoutProgress: policy.budgets.maxAutoFollowUpsWithoutProgress,
-      maxToolCallsPerRun: policy.budgets.maxToolCallsPerRun,
+      orchestratorRunsRemainingThisHour,
+      orchestratorRunsRemainingToday,
+      maxAutoFollowUpsWithoutProgress:
+        "maxAutoFollowUpsWithoutProgress" in budgets
+          ? budgets.maxAutoFollowUpsWithoutProgress
+          : null,
+      maxToolCallsPerRun: budgets.maxToolCallsPerRun,
     };
   }
 
   checkWakeBudget(
     spaceId: SpaceId | null,
-    policy: Pick<SpacePolicy, "budgets">,
+    policy: BudgetSource,
     now = epochMillis(),
-  ): BudgetCheckResult {
-    const oneDayAgo = isoAt(now - 24 * 60 * 60 * 1000);
-    const dayCount = this.store.countWakesSince(spaceId, oneDayAgo);
-    if (dayCount >= policy.budgets.orchestratorRunsPerDay) {
-      return {
-        ok: false,
-        limitKind: "daily",
-        reason: `Daily orchestrator wake budget reached (${dayCount}/${policy.budgets.orchestratorRunsPerDay}).`,
-      };
+  ): WakeBudgetResult {
+    const { orchestratorRunsPerDay, orchestratorRunsPerHour } = policy.budgets;
+    if (orchestratorRunsPerDay !== null) {
+      const oneDayAgo = isoAt(now - 24 * 60 * 60 * 1000);
+      const dayCount = this.store.countWakesSince(spaceId, oneDayAgo);
+      if (dayCount >= orchestratorRunsPerDay) {
+        return {
+          ok: false,
+          limitKind: "daily",
+          retryAt: this.store.wakeBudgetRetryAt(
+            spaceId,
+            orchestratorRunsPerDay,
+            24 * 60 * 60 * 1000,
+          ),
+          reason: `Daily orchestrator wake budget reached (${dayCount}/${orchestratorRunsPerDay}).`,
+        };
+      }
     }
 
-    const oneHourAgo = isoAt(now - 60 * 60 * 1000);
-    const hourCount = this.store.countWakesSince(spaceId, oneHourAgo);
-    if (hourCount >= policy.budgets.orchestratorRunsPerHour) {
-      return {
-        ok: false,
-        limitKind: "hourly",
-        reason: `Hourly orchestrator wake budget reached (${hourCount}/${policy.budgets.orchestratorRunsPerHour}).`,
-      };
+    if (orchestratorRunsPerHour !== null) {
+      const oneHourAgo = isoAt(now - 60 * 60 * 1000);
+      const hourCount = this.store.countWakesSince(spaceId, oneHourAgo);
+      if (hourCount >= orchestratorRunsPerHour) {
+        return {
+          ok: false,
+          limitKind: "hourly",
+          retryAt: this.store.wakeBudgetRetryAt(spaceId, orchestratorRunsPerHour, 60 * 60 * 1000),
+          reason: `Hourly orchestrator wake budget reached (${hourCount}/${orchestratorRunsPerHour}).`,
+        };
+      }
     }
 
     return { ok: true };
@@ -77,29 +119,30 @@ export class Budgets {
   checkFollowUpBudget(
     environmentId: EnvironmentId,
     threadId: ThreadId,
-    policy: SpacePolicy,
+    policy: Pick<SpacePolicy, "budgets">,
   ): BudgetCheckResult {
+    const cap = policy.budgets.maxAutoFollowUpsWithoutProgress;
+    if (cap === null) return { ok: true };
     const managed = this.store.getManagedThread(environmentId, threadId);
     if (!managed) return { ok: true };
-    if (managed.autoFollowUps >= policy.budgets.maxAutoFollowUpsWithoutProgress) {
+    if (managed.autoFollowUps >= cap) {
       return {
         ok: false,
         limitKind: "follow_up",
-        reason: `Thread reached ${managed.autoFollowUps}/${policy.budgets.maxAutoFollowUpsWithoutProgress} automatic follow-ups without progress.`,
+        reason: `Thread reached ${managed.autoFollowUps}/${cap} automatic follow-ups without progress.`,
       };
     }
     return { ok: true };
   }
 
-  checkToolCallBudget(
-    toolCallsUsed: number,
-    policy: Pick<SpacePolicy, "budgets">,
-  ): BudgetCheckResult {
-    if (toolCallsUsed >= policy.budgets.maxToolCallsPerRun) {
+  checkToolCallBudget(toolCallsUsed: number, policy: BudgetSource): BudgetCheckResult {
+    const cap = policy.budgets.maxToolCallsPerRun;
+    if (cap === null) return { ok: true };
+    if (toolCallsUsed >= cap) {
       return {
         ok: false,
         limitKind: "tool_calls",
-        reason: `Wake tool call cap reached (${toolCallsUsed}/${policy.budgets.maxToolCallsPerRun}).`,
+        reason: `Wake tool call cap reached (${toolCallsUsed}/${cap}).`,
       };
     }
     return { ok: true };

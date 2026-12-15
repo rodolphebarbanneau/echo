@@ -3,6 +3,7 @@ import type { ActivityEntry, ActivityId, EchoDeltaEntity, FleetEnvironment } fro
 import type { ChangeFeed } from "../api/ChangeFeed.ts";
 import type { OrchestrationDatabase } from "./OrchestrationDatabase.ts";
 import { newId } from "../recordIdentity.ts";
+import { projectActionDeliveries } from "./ActionStore.ts";
 
 export class StoreTransactions {
   readonly database: OrchestrationDatabase;
@@ -47,7 +48,11 @@ export class StoreTransactions {
     this.batchChanges = batch;
     let result: T;
     try {
-      result = this.database.transaction(write);
+      result = this.database.transaction(() => {
+        const value = write();
+        for (const { changes } of batch) projectActionDeliveries(this.database, changes);
+        return value;
+      });
     } finally {
       this.batchChanges = null;
     }
@@ -108,6 +113,7 @@ export class StoreTransactions {
     let revision = 0;
     const write = () => {
       const value = fn((change) => changes.push(change));
+      if (!this.batchChanges) projectActionDeliveries(this.database, changes);
       if (changes.length) revision = this.database.bumpRevision();
       return value;
     };

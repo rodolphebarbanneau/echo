@@ -69,7 +69,9 @@ export const EffectPayload = Schema.Union([
     threadId: ThreadId,
     requestId: TrimmedNonEmptyString,
     source: Schema.Literals(["t3_request", "t3_workflow"]),
-    decision: Schema.optionalKey(Schema.Literals(["approve", "reject"])),
+    decision: Schema.optionalKey(
+      Schema.Literals(["approve", "reject", "cancel", "acceptForSession", "acceptAlways"]),
+    ),
     answers: Schema.optionalKey(Schema.Record(Schema.String, Schema.Unknown)),
     text: Schema.optionalKey(Schema.String),
   }),
@@ -105,6 +107,13 @@ export const EffectPayload = Schema.Union([
 ]);
 export type EffectPayload = typeof EffectPayload.Type;
 
+/** Older saved launches omit the mode. Display and validate the same fallback T3 receives. */
+export function workerLaunchMode(
+  launch: Extract<EffectPayload, { kind: "launch_thread" }>,
+): RuntimeMode {
+  return launch.runtimeMode ?? "auto-accept-edits";
+}
+
 export const GateVerdict = Schema.Literals(["allow", "ask", "refuse"]);
 export type GateVerdict = typeof GateVerdict.Type;
 
@@ -129,7 +138,14 @@ export const EffectRecord = Schema.Struct({
 });
 export type EffectRecord = typeof EffectRecord.Type;
 
-export const WakeStatus = Schema.Literals(["queued", "delivered", "settled", "failed", "skipped"]);
+export const WakeStatus = Schema.Literals([
+  "queued",
+  "delivered",
+  "settled",
+  "failed",
+  "cancelled",
+  "skipped",
+]);
 export type WakeStatus = typeof WakeStatus.Type;
 
 export const WakeRecord = Schema.Struct({

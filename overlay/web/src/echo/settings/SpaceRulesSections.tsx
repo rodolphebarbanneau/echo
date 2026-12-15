@@ -4,6 +4,8 @@ import { selectSpacePolicy, selectSpaceRules } from "@echo/client/state/policy";
 import {
   DEFAULT_SPACE_BUDGETS,
   ECHO_RPC_METHODS,
+  LEGACY_DEFAULT_REVIEW_MAX_ROUNDS,
+  LEGACY_DEFAULT_SPACE_BUDGETS,
   echoProviderReady,
   matchesBranchRule,
   type SpaceId,
@@ -14,7 +16,6 @@ import {
   type SpaceBudgets,
   type SpacePolicy,
   type SpacePolicyPatch,
-  type RuntimeMode,
 } from "@echo/contracts";
 import {
   AuthSettingsWriteScope,
@@ -41,7 +42,10 @@ import {
 } from "lucide-react";
 import { useId, useRef, useState } from "react";
 import { relativeTime } from "../components/EchoBrand";
+import { BudgetLimitControl } from "./BudgetLimitControl";
 import { WorkerModelSetting } from "./WorkerModelSetting";
+import { OrchestratorPermissions } from "../orchestrator/OrchestratorPermissions";
+import { useWorkerModeOptions, WorkerModeSelect } from "../orchestrator/WorkerModeSelect";
 import { useEcho } from "../EchoProvider";
 import {
   Alert,
@@ -53,11 +57,6 @@ import {
   InlineButton,
   Input,
   Label,
-  NumberField,
-  NumberFieldDecrement,
-  NumberFieldGroup,
-  NumberFieldIncrement,
-  NumberFieldInput,
   ProviderModelPicker,
   SETTINGS_PICKER_TRIGGER_CLASSNAME,
   Select,
@@ -72,11 +71,8 @@ import {
   Toggle,
   ToggleGroup,
   cn,
-  commitNumberFieldOnEnter,
   getCustomModelOptionsByInstance,
   providerInstanceEntriesFor,
-  runtimeModeConfig,
-  runtimeModeOptions,
   toastManager,
   useClientSettings,
   useEnvironmentProviders,
@@ -84,28 +80,6 @@ import {
   useEnvironments,
   useGT,
 } from "../t3";
-
-const RUNTIME_MODE_COPY: Record<
-  RuntimeMode,
-  { readonly label: string; readonly description: string }
-> = {
-  "approval-required": {
-    label: "Supervised",
-    description: "Ask before commands and file changes.",
-  },
-  "auto-accept-edits": {
-    label: "Auto-accept edits",
-    description: "Auto-approve edits, ask before other actions.",
-  },
-  auto: {
-    label: "Auto",
-    description: "Supported providers approve routine actions; others still ask.",
-  },
-  "full-access": {
-    label: "Full access",
-    description: "Allow commands and edits without prompts.",
-  },
-};
 
 const BUDGET_FIELDS: ReadonlyArray<{
   readonly key:
@@ -115,93 +89,33 @@ const BUDGET_FIELDS: ReadonlyArray<{
     | "maxToolCallsPerRun";
   readonly label: string;
   readonly hint: string;
-  readonly min: number;
-  readonly max: number;
+  readonly defaultValue: number;
 }> = [
   {
     key: "orchestratorRunsPerHour",
     label: "Wakes / hour",
-    hint: "Maximum orchestrator runs per hour.",
-    min: 1,
-    max: 240,
+    hint: "Maximum orchestrator runs in any 60 minutes.",
+    defaultValue: LEGACY_DEFAULT_SPACE_BUDGETS.orchestratorRunsPerHour,
   },
   {
     key: "orchestratorRunsPerDay",
     label: "Wakes / day",
-    hint: "Maximum orchestrator runs per day.",
-    min: 1,
-    max: 2000,
+    hint: "Maximum orchestrator runs in any 24 hours.",
+    defaultValue: LEGACY_DEFAULT_SPACE_BUDGETS.orchestratorRunsPerDay,
   },
   {
     key: "maxAutoFollowUpsWithoutProgress",
     label: "Follow-ups cap",
-    hint: "Automatic nudges without progress.",
-    min: 1,
-    max: 25,
+    hint: "Optional cap on automatic nudges without progress. Off by default.",
+    defaultValue: LEGACY_DEFAULT_SPACE_BUDGETS.maxAutoFollowUpsWithoutProgress,
   },
   {
     key: "maxToolCallsPerRun",
     label: "Tool calls / wake",
-    hint: "Maximum tool calls in a single wake.",
-    min: 1,
-    max: 250,
+    hint: "Optional cap on tool calls in a single wake. Off by default.",
+    defaultValue: LEGACY_DEFAULT_SPACE_BUDGETS.maxToolCallsPerRun,
   },
 ];
-
-function PolicyNumberStepper({
-  id,
-  ariaLabel,
-  value,
-  min,
-  max,
-  step = 1,
-  disabled = false,
-  onCommit,
-}: {
-  readonly id?: string;
-  readonly ariaLabel: string;
-  readonly value: number;
-  readonly min: number;
-  readonly max: number;
-  readonly step?: number;
-  readonly disabled?: boolean;
-  readonly onCommit: (next: number) => void;
-}) {
-  const [edit, setEdit] = useState<{ readonly base: number; readonly val: number | null } | null>(
-    null,
-  );
-  const displayValue = edit && edit.base === value ? edit.val : value;
-
-  return (
-    <NumberField
-      id={id}
-      size="sm"
-      min={min}
-      max={max}
-      step={step}
-      disabled={disabled}
-      value={displayValue}
-      onValueChange={(next) => {
-        setEdit({ base: value, val: next });
-      }}
-      onValueCommitted={(next) => {
-        setEdit(null);
-        if (next === null || !Number.isFinite(next)) return;
-        const clamped = Math.min(max, Math.max(min, Math.round(next)));
-        if (clamped !== value) {
-          onCommit(clamped);
-        }
-      }}
-      className="w-40 shrink-0"
-    >
-      <NumberFieldGroup>
-        <NumberFieldDecrement aria-label={`Decrease ${ariaLabel}`} />
-        <NumberFieldInput aria-label={ariaLabel} onKeyDown={commitNumberFieldOnEnter} />
-        <NumberFieldIncrement aria-label={`Increase ${ariaLabel}`} />
-      </NumberFieldGroup>
-    </NumberField>
-  );
-}
 
 function envStatusDotClass(status: FleetEnvironment["status"]): string {
   switch (status) {
@@ -231,6 +145,7 @@ export function SpaceRulesSections({ spaceId }: { readonly spaceId: SpaceId }) {
   const navigate = useNavigate();
   const { environments: t3Environments } = useEnvironments();
   const providersByEnvironment = useEnvironmentProviders();
+  const workerModeOptions = useWorkerModeOptions();
   const clientSettings = useClientSettings();
 
   const [landingBranchInput, setLandingBranchInput] = useState("");
@@ -431,27 +346,38 @@ export function SpaceRulesSections({ spaceId }: { readonly spaceId: SpaceId }) {
     });
   };
 
+  const effectiveBudgets = pending.get("budgets")?.budgets ?? policy.budgets;
+  const pendingReviewRounds = pending.get("reviewMaxRounds");
+  const effectiveReviewMaxRounds =
+    pendingReviewRounds && "reviewMaxRounds" in pendingReviewRounds
+      ? (pendingReviewRounds.reviewMaxRounds ?? null)
+      : policy.reviewMaxRounds;
+
   const updateBudgetField = (
     key:
       | "orchestratorRunsPerHour"
       | "orchestratorRunsPerDay"
       | "maxAutoFollowUpsWithoutProgress"
       | "maxToolCallsPerRun",
-    nextValue: number,
+    nextValue: number | null,
   ) => {
     const nextBudgets: SpaceBudgets = {
-      ...policy.budgets,
+      ...effectiveBudgets,
       [key]: nextValue,
     };
-    void updatePolicy("budgets", { budgets: nextBudgets }, "Budget updated");
+    void updatePolicy(
+      "budgets",
+      { budgets: nextBudgets },
+      nextValue === null ? "Budget turned off" : "Budget updated",
+    );
   };
 
   const isDefaultBudgets =
-    policy.budgets.orchestratorRunsPerHour === DEFAULT_SPACE_BUDGETS.orchestratorRunsPerHour &&
-    policy.budgets.orchestratorRunsPerDay === DEFAULT_SPACE_BUDGETS.orchestratorRunsPerDay &&
-    policy.budgets.maxAutoFollowUpsWithoutProgress ===
-      DEFAULT_SPACE_BUDGETS.maxAutoFollowUpsWithoutProgress &&
-    policy.budgets.maxToolCallsPerRun === DEFAULT_SPACE_BUDGETS.maxToolCallsPerRun;
+    effectiveBudgets.orchestratorRunsPerHour === null &&
+    effectiveBudgets.orchestratorRunsPerDay === null &&
+    effectiveBudgets.maxAutoFollowUpsWithoutProgress === null &&
+    effectiveBudgets.maxToolCallsPerRun === null &&
+    (effectiveBudgets.dailyTokenBudget ?? null) === null;
 
   const conflictingBranches = policy.landingBranches.filter((branch) =>
     matchesBranchRule(policy.protectedBranches, branch),
@@ -573,9 +499,6 @@ export function SpaceRulesSections({ spaceId }: { readonly spaceId: SpaceId }) {
     }
   };
 
-  const ActiveRuntimeModeIcon = runtimeModeConfig[policy.threadRuntimeMode].icon;
-  const activeRuntimeModeCopy = RUNTIME_MODE_COPY[policy.threadRuntimeMode];
-
   return (
     <div className="flex flex-col gap-6">
       <SettingsSection
@@ -637,7 +560,7 @@ export function SpaceRulesSections({ spaceId }: { readonly spaceId: SpaceId }) {
               A second agent reviews every result before you see it
             </Label>
           }
-          description="Read-only review threads inspect settled work and send findings back to the worker. A Review Action opens once the review comes back clean or reaches the round limit."
+          description="Reviewers use this Space’s new worker permissions and report findings to the original worker. A Review Action opens after a clean review or when the round limit is reached."
           control={
             <Switch
               id={reviewId}
@@ -664,14 +587,13 @@ export function SpaceRulesSections({ spaceId }: { readonly spaceId: SpaceId }) {
               Maximum review rounds
             </Label>
           }
-          description="Number of review-and-fix passes allowed before surfacing the work to you (1–10)."
+          description="Limit review-and-fix passes before Echo asks you to review the work. Off by default. Raising or removing a limit applies to new reviews."
           control={
-            <PolicyNumberStepper
+            <BudgetLimitControl
               id="echo-policy-review-rounds"
               ariaLabel="Maximum review rounds"
-              value={policy.reviewMaxRounds}
-              min={1}
-              max={10}
+              value={effectiveReviewMaxRounds}
+              defaultEnabledValue={LEGACY_DEFAULT_REVIEW_MAX_ROUNDS}
               disabled={
                 !policy.reviewEnabled ||
                 isDisabled("reviewEnabled") ||
@@ -681,7 +603,9 @@ export function SpaceRulesSections({ spaceId }: { readonly spaceId: SpaceId }) {
                 void updatePolicy(
                   "reviewMaxRounds",
                   { reviewMaxRounds: next },
-                  `Max review rounds set to ${next}`,
+                  next === null
+                    ? "Review round limit turned off"
+                    : `Max review rounds set to ${next}`,
                 )
               }
             />
@@ -980,45 +904,21 @@ export function SpaceRulesSections({ spaceId }: { readonly spaceId: SpaceId }) {
           }
         />
         <SettingsRow
-          title="Worker thread runtime mode"
-          description="Default runtime mode when Echo launches new worker threads for this space."
+          title="New worker permissions"
+          description="Applies to new workers and automated reviews. Existing threads keep their current permissions."
           control={
-            <Select
+            <WorkerModeSelect
+              modes={workerModeOptions(policy)}
               value={policy.threadRuntimeMode}
+              policy={policy}
               disabled={isDisabled("threadRuntimeMode")}
-              onValueChange={(value) => {
-                if (!value) return;
-                const next = value as RuntimeMode;
-                if (next === policy.threadRuntimeMode) return;
-                void updatePolicy("threadRuntimeMode", { threadRuntimeMode: next });
-              }}
-            >
-              <SelectTrigger size="sm" aria-label="Worker thread runtime mode">
-                <ActiveRuntimeModeIcon className="size-3.5 shrink-0 text-muted-foreground" />
-                <SelectValue>{activeRuntimeModeCopy.label}</SelectValue>
-              </SelectTrigger>
-              <SelectPopup align="end" alignItemWithTrigger={false}>
-                {runtimeModeOptions.map((mode) => {
-                  const ModeIcon = runtimeModeConfig[mode].icon;
-                  const copy = RUNTIME_MODE_COPY[mode];
-                  return (
-                    <SelectItem key={mode} value={mode} className="min-w-64">
-                      <div className="grid gap-0.5">
-                        <span className="inline-flex items-center gap-1.5 font-medium">
-                          <ModeIcon className="size-3.5 shrink-0 text-muted-foreground" />
-                          <span>{copy.label}</span>
-                        </span>
-                        <span className="text-xs leading-4 text-muted-foreground">
-                          {copy.description}
-                        </span>
-                      </div>
-                    </SelectItem>
-                  );
-                })}
-              </SelectPopup>
-            </Select>
+              onChange={(threadRuntimeMode) =>
+                void updatePolicy("threadRuntimeMode", { threadRuntimeMode })
+              }
+            />
           }
         >
+          <OrchestratorPermissions spaceId={spaceId} settings />
           {policy.threadRuntimeMode === "full-access" ? (
             <div className="pt-3 pb-2">
               <Alert variant="warning" size="compact">
@@ -1151,7 +1051,9 @@ export function SpaceRulesSections({ spaceId }: { readonly spaceId: SpaceId }) {
 
       {/* 5. Budgets */}
       <SettingsSection
+        id="space-budgets"
         title="Budgets"
+        description="Optional caps on orchestrator activity for this Space. Off by default."
         headerAction={
           <Button
             variant="ghost-muted"
@@ -1160,13 +1062,13 @@ export function SpaceRulesSections({ spaceId }: { readonly spaceId: SpaceId }) {
             onClick={() =>
               void updatePolicy(
                 "budgets",
-                { budgets: DEFAULT_SPACE_BUDGETS },
-                "Budgets reset to defaults",
+                { budgets: { ...DEFAULT_SPACE_BUDGETS } },
+                "Space budgets turned off",
               )
             }
           >
             <RotateCcwIcon className="size-3" />
-            <span>Reset defaults</span>
+            <span>Turn all off</span>
           </Button>
         }
       >
@@ -1183,12 +1085,11 @@ export function SpaceRulesSections({ spaceId }: { readonly spaceId: SpaceId }) {
             }
             description={field.hint}
             control={
-              <PolicyNumberStepper
+              <BudgetLimitControl
                 id={`echo-budget-${field.key}`}
                 ariaLabel={field.label}
-                value={policy.budgets[field.key]}
-                min={field.min}
-                max={field.max}
+                value={effectiveBudgets[field.key]}
+                defaultEnabledValue={field.defaultValue}
                 disabled={isDisabled("budgets")}
                 onCommit={(next) => updateBudgetField(field.key, next)}
               />

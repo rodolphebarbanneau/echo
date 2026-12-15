@@ -18,6 +18,14 @@ export function useStepWizard(
   const current = steps[stepIndex];
   const questionId = useId();
   const questionRef = useRef<HTMLHeadingElement>(null);
+  const previousStep = useRef(stepIndex);
+  useEffect(() => {
+    if (previousStep.current === stepIndex) return;
+    previousStep.current = stepIndex;
+    // The composer stays focused between questions. Keep the new question,
+    // rather than the previous answer, above the dock on narrow screens.
+    questionRef.current?.scrollIntoView({ block: "nearest" });
+  }, [stepIndex]);
   const currentDone = current !== undefined && isStepDone(current, answers, secretConfirmed);
   const next = nextUnanswered(steps, stepIndex, answers, secretConfirmed);
   const allStepsComplete = currentDone && next === null;
@@ -86,6 +94,7 @@ export function useStepWizard(
     steps,
     questionId,
     questionRef,
+    questionIsTitle: steps.length === 1 && current?.question.trim() === action?.ask.trim(),
     stepIndex,
     current,
     answers,

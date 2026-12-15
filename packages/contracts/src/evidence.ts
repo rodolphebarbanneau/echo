@@ -141,6 +141,7 @@ export const EvidenceReference = Schema.Union([
     kind: Schema.Literal("thread_excerpt"),
     environmentId: EnvironmentId,
     threadId: ThreadId,
+    runId: Schema.optionalKey(RunId),
     maxChars: Schema.optionalKey(Schema.Int),
   }),
   Schema.Struct({

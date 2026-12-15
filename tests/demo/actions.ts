@@ -304,7 +304,11 @@ export async function verifyActionComposerScroll(page: Page) {
   await options.waitFor();
   await verifyOptionColumns(options);
   await verifyComposerGlass(reply);
-  await waitForEnd();
+  assert.equal(
+    await viewport.evaluate((view) => view.scrollTop),
+    0,
+    "An Action must open at the question, even with a long evidence list",
+  );
   assert(await reply.evaluate((element) => element.closest(".chat-composer-lane") !== null));
   assert(
     await viewport.evaluate(
@@ -375,6 +379,81 @@ export async function verifyActionComposerScroll(page: Page) {
   });
 }
 
+/** A delayed reply must never replace a newer answer or consume its draft. */
+async function verifyAskFirstRecovery(page: Page) {
+  const rpc = "**/api/echo/rpc";
+  const question = "Que recommandes-tu, et pourquoi ?";
+  const pending = Promise.withResolvers<void>();
+  let attempts = 0;
+  const intercept: Parameters<Page["route"]>[1] = async (route) => {
+    const request = route.request().postDataJSON();
+    if (request?.method !== "echo.actions.askFirst" || request.payload?.question !== question) {
+      return route.fallback();
+    }
+    const attempt = ++attempts;
+    if (attempt === 1) await pending.promise;
+    if (attempt === 2) {
+      return route.fulfill({
+        json: { ok: false, error: { code: "conflict", reason: "Agent unavailable" } },
+      });
+    }
+    return route.fulfill({
+      json: {
+        ok: true,
+        result: {
+          exchangeId: "ask_demo_" + attempt,
+          answer: attempt === 1 ? "Stale reply" : "Verified reply",
+        },
+      },
+    });
+  };
+  await page.route(rpc, intercept);
+  try {
+    await page.locator('[data-action-footer] [data-action-composer-mode="answer"]').click();
+    const composer = page.getByRole("textbox", { name: "Question about this Action" });
+    const sideChat = page.locator("[data-action-side-chat]");
+    await composer.fill(question);
+    const sent = page.waitForRequest(
+      (request) =>
+        request.url().endsWith("/api/echo/rpc") &&
+        request.postDataJSON()?.payload?.question === question,
+    );
+    await composer.press("Enter");
+    await sent;
+    const stop = sideChat.getByRole("button", { name: "Stop waiting" });
+    await stop.waitFor();
+    assert.equal(
+      await composer.inputValue(),
+      "",
+      "The pending question also appeared in the editor",
+    );
+    assert.equal(await sideChat.getByText(question, { exact: true }).count(), 1);
+    await stop.click();
+    const retry = sideChat.getByRole("button", { name: "Retry question" });
+    await retry.waitFor();
+    assert.equal(await composer.inputValue(), question, "Stopping lost the original question");
+    await retry.click();
+    await sideChat.getByText("Agent unavailable", { exact: true }).waitFor();
+    await retry.click();
+    await sideChat.getByText("Verified reply", { exact: true }).waitFor();
+    assert.equal(await composer.inputValue(), "", "The sent draft should be cleared on retry");
+    await composer.fill("Next question");
+    const late = page.waitForResponse(
+      async (response) =>
+        response.url().endsWith("/api/echo/rpc") &&
+        (await response.json()).result?.exchangeId === "ask_demo_1",
+    );
+    pending.resolve();
+    await late;
+    assert.equal(await composer.inputValue(), "Next question");
+    assert.equal(await sideChat.getByText("Stale reply").count(), 0);
+    assert.equal(attempts, 3);
+  } finally {
+    pending.resolve();
+    await page.unroute(rpc, intercept);
+  }
+}
+
 export async function verifyActionPager(
   { page, go }: DemoSession,
   queuedId: string,
@@ -439,6 +518,7 @@ export async function verifyActionPager(
     .locator("header")
     .getByRole("group", { name: /^Action [0-9]+ of/ })
     .waitFor();
+  await verifyAskFirstRecovery(page);
 }
 
 export async function verifyStepAnswers(

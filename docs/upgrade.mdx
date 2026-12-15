@@ -24,7 +24,11 @@ Alpha 12 uses the same database schema as Alpha 10 and 11 (schema 18). If you’
 
 Existing local workspaces keep their agent profiles. To use the Codex or Claude Code account already signed in on this computer, change [the workspace’s agent profiles](/docs/providers) while hosting is stopped. New local workspaces use the computer’s profiles by default.
 
-When you upgrade from Alpha 9 to Alpha 10, the host updates the workspace database from schema 17 to 18 at startup. [File access](/docs/spaces#file-access) starts off for every Space and Project. Update remote execution machines before enabling remote file reads. To return to Alpha 9, restore the backup you took before upgrading.
+When updating to schema 19, the host enables default read-only [File access](/docs/spaces#file-access) for linked Projects that have no saved override on authorized machines. Every explicit **Off** opt-out and **Specific files and folders** allowlist is preserved and never silently overridden. Remote execution machines still require [Read project files](/docs/machines#workspace-permissions) before remote file reads are allowed.
+
+Schema 20 turns off the old default automation limits. If you already set your own limits, Echo keeps them. Review them under **Settings → Spaces**. Each Space and Root have a **Turn all off** control.
+
+When you upgrade from Alpha 9 to Alpha 10, the host updates the workspace database from schema 17 to 18 at startup. Update remote execution machines before enabling remote file reads. To return to Alpha 9, restore the backup you took before upgrading.
 
 ## Move an older installation to Spaces and Root
 

@@ -46,6 +46,7 @@ export async function verifyWorkspaceAccess(
   assert.deepEqual(deviceState.permissions.toSorted(), hello.permissions.toSorted());
   assert.equal((await sessionState(adminCookie)).echoDeviceGrant, undefined);
   await rpc(cookie, "echo.workspace.update", { name: "Denied", icon: null }, 403);
+  const beforeDeniedGrant = await rpc(adminCookie, "echo.spaces.inspectAccess", target);
   const projectAccess = await rpc(cookie, "echo.spaces.inspectAccess", target);
   assert.deepEqual(projectAccess.user, { canReadFiles: false, canManage: false, canOperate: true });
   assert.equal(projectAccess.revision, null);
@@ -62,7 +63,10 @@ export async function verifyWorkspaceAccess(
     },
     403,
   );
-  assert.equal((await rpc(adminCookie, "echo.spaces.inspectAccess", target)).approvedRoot, null);
+  const afterDeniedGrant = await rpc(adminCookie, "echo.spaces.inspectAccess", target);
+  assert.equal(afterDeniedGrant.revision, beforeDeniedGrant.revision);
+  assert.deepEqual(afterDeniedGrant.policy, beforeDeniedGrant.policy);
+  assert.equal(afterDeniedGrant.approvedRoot, beforeDeniedGrant.approvedRoot);
   await rpc(cookie, "echo.fleet.enrolDevice", { label: "Denied" }, 403);
   const connection = await fetch(`${baseUrl}/api/echo/events`, {
     headers: { cookie },

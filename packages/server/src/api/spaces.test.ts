@@ -6,6 +6,8 @@ import * as Path from "node:path";
 import { crc32, deflateSync } from "node:zlib";
 import {
   BUILTIN_WIDGET_DEFS,
+  DEFAULT_ROOT_BUDGETS,
+  DEFAULT_SPACE_BUDGETS,
   ECHO_RPC_METHODS as rpc,
   type Board,
   type BoardLayoutUpdate,
@@ -1682,5 +1684,120 @@ describe("Spaces", () => {
       managed: false,
       spaceId: null,
     });
+  });
+
+  it("defaults Space and Root budgets to off and enforces opt-in positive safe integer limits", async () => {
+    const { engine, create } = await fixture();
+    const admin = { ...user, scopes: [...user.scopes, AuthSettingsWriteScope] };
+    const { id: spaceId } = await create("Budgeted");
+
+    expect(engine.store.getPolicy(spaceId)).toMatchObject({
+      reviewMaxRounds: null,
+      budgets: DEFAULT_SPACE_BUDGETS,
+    });
+    expect(engine.store.getRootBudgets()).toEqual(DEFAULT_ROOT_BUDGETS);
+    expect(engine.store.getSnapshot().rootBudgets).toEqual(DEFAULT_ROOT_BUDGETS);
+
+    const rootWorkBefore = (await engine.handleRpc(user, rpc.orchestratorWork, {
+      spaceId: null,
+    })) as { budget: Record<string, number | null> | null };
+    expect(rootWorkBefore.budget).toEqual({
+      orchestratorRunsRemainingThisHour: null,
+      orchestratorRunsRemainingToday: null,
+      maxAutoFollowUpsWithoutProgress: null,
+      maxToolCallsPerRun: null,
+    });
+
+    // Updating Space budgets accepts arbitrary positive safe integers and null.
+    await engine.handleRpc(admin, rpc.policyUpdate, {
+      spaceId,
+      patch: {
+        reviewMaxRounds: 500,
+        budgets: {
+          orchestratorRunsPerHour: Number.MAX_SAFE_INTEGER,
+          orchestratorRunsPerDay: 100_000,
+          maxAutoFollowUpsWithoutProgress: null,
+          maxToolCallsPerRun: 5_000,
+        },
+      },
+    });
+    expect(engine.store.getPolicy(spaceId)).toMatchObject({
+      reviewMaxRounds: 500,
+      budgets: {
+        orchestratorRunsPerHour: Number.MAX_SAFE_INTEGER,
+        orchestratorRunsPerDay: 100_000,
+        maxAutoFollowUpsWithoutProgress: null,
+        maxToolCallsPerRun: 5_000,
+      },
+    });
+
+    // Invalid budget values are rejected.
+    await expect(
+      engine.handleRpc(admin, rpc.policyUpdate, { spaceId, patch: { reviewMaxRounds: 0 } }),
+    ).rejects.toThrow();
+    await expect(
+      engine.handleRpc(admin, rpc.policyUpdate, {
+        spaceId,
+        patch: { budgets: { ...DEFAULT_SPACE_BUDGETS, orchestratorRunsPerDay: -5 } },
+      }),
+    ).rejects.toThrow();
+
+    // Updating Root budgets requires settings:write, persists, syncs, and updates orchestratorWork.
+    await expect(
+      engine.handleRpc(user, rpc.orchestratorSetRootBudgets, {
+        budgets: { ...DEFAULT_ROOT_BUDGETS, orchestratorRunsPerDay: 1 },
+      }),
+    ).rejects.toThrow();
+    await expect(
+      engine.handleRpc(admin, rpc.orchestratorSetRootBudgets, {
+        budgets: { ...DEFAULT_ROOT_BUDGETS, orchestratorRunsPerHour: 0 },
+      }),
+    ).rejects.toThrow();
+
+    const savedRoot = await engine.handleRpc(admin, rpc.orchestratorSetRootBudgets, {
+      budgets: {
+        orchestratorRunsPerHour: 2_500,
+        orchestratorRunsPerDay: 1,
+        maxToolCallsPerRun: Number.MAX_SAFE_INTEGER,
+      },
+    });
+    expect(savedRoot).toEqual({
+      orchestratorRunsPerHour: 2_500,
+      orchestratorRunsPerDay: 1,
+      maxToolCallsPerRun: Number.MAX_SAFE_INTEGER,
+    });
+    expect(engine.store.getSnapshot().rootBudgets).toEqual(savedRoot);
+
+    const rootWorkAfter = (await engine.handleRpc(user, rpc.orchestratorWork, {
+      spaceId: null,
+    })) as { budget: Record<string, number | null> | null };
+    expect(rootWorkAfter.budget).toEqual({
+      orchestratorRunsRemainingThisHour: 2_500,
+      orchestratorRunsRemainingToday: 1,
+      maxAutoFollowUpsWithoutProgress: null,
+      maxToolCallsPerRun: Number.MAX_SAFE_INTEGER,
+    });
+
+    // Exhausting an opted-in Root daily budget skips the wake and opens a deduped Root Action.
+    engine.store.saveWake("test", {
+      id: "wake_root_used" as any,
+      spaceId: null,
+      reason: "prior root wake",
+      eventIds: [],
+      status: "settled",
+      orchestratorThreadId: null,
+      runId: null,
+      toolCalls: 0,
+      createdAt: nowIso(),
+      settledAt: nowIso(),
+    });
+    engine.wakeDispatcher.enqueueWake({ spaceId: null, reason: "exceed root daily cap" });
+    const skipped = await engine.wakeDispatcher.flushScope(null);
+    expect(skipped?.status).toBe("skipped");
+    expect(
+      engine.store.actions
+        .listActions({ spaceId: null, status: "open" })
+        .filter((a) => a.kind === "failed" && a.dedupeKey.startsWith("budget_daily:root:")),
+    ).toHaveLength(1);
   });
 });

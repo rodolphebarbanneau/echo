@@ -101,20 +101,38 @@ export async function verifyWorkerInspection(
     const access = () =>
       engine.handleRpc(user, "echo.spaces.inspectAccess", target) as Promise<ProjectAccess>;
     assert.equal((await access()).machine.canReadFiles, false);
-    const enabled = await pair(["filesystem:read", "source-control:write"], first);
-    const checked = await access();
-    assert(checked.machine.fileReaderAvailable, checked.orchestrator.reason);
     assert.equal(
       (await read()).status,
       "inaccessible",
-      "Machine permission alone cannot authorize an Orchestrator",
+      "Unauthorized remote machines must not allow file reads",
     );
+    const enabled = await pair(["filesystem:read", "source-control:write"], first);
+    const checked = await access();
+    assert(checked.machine.fileReaderAvailable, checked.orchestrator.reason);
+    assert.equal(checked.source, "default");
+    const defaultResult = await read();
+    assert.equal(defaultResult.status, "available");
+    assert.equal(defaultResult.items[0]?.contents, "A public description.\n");
+    await engine.handleRpc(user, "echo.spaces.setFileAccess", {
+      ...target,
+      mutationId: "opt-out-remote",
+      workspaceRoot: null,
+      projectCreatedAt: null,
+      expectedRevision: checked.revision,
+      policy: { wholeProject: false, locations: [] },
+    });
+    assert.equal(
+      (await read()).status,
+      "inaccessible",
+      "Explicit opt-out must block reads even on an authorized worker",
+    );
+    const optedOut = await access();
     await engine.handleRpc(user, "echo.spaces.setFileAccess", {
       ...target,
       mutationId: "grant-remote",
-      workspaceRoot: checked.workspaceRoot,
-      projectCreatedAt: checked.projectCreatedAt,
-      expectedRevision: checked.revision,
+      workspaceRoot: optedOut.workspaceRoot,
+      projectCreatedAt: optedOut.projectCreatedAt,
+      expectedRevision: optedOut.revision,
       policy: { wholeProject: false, locations: [{ kind: "file", path: "README.md" }] },
     });
     const result = await read();

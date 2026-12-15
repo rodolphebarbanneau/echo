@@ -609,13 +609,59 @@ export async function verifyOrbitClusters(
 }
 
 export async function verifyOrbitLayoutMenu({ page }: E2eSession): Promise<void> {
-  // The workspace identity opens the default board. Overview remains a separate tab.
+  // Cluster and Root breadcrumbs always return to Overview, never a board face.
+  await page.eval(
+    `window.dispatchEvent(new KeyboardEvent('keydown', { key: 'w', bubbles: true }))`,
+  );
+  assert(
+    await page.waitFor(`Boolean(document.querySelector('[data-orbit-board-face]'))`, 5_000),
+    "Pressing 'W' in Cluster Zoom did not open the Cluster board",
+  );
+  await page.eval(
+    `Array.from(document.querySelectorAll('.ob-crumb button')).find((b) => b.textContent?.trim() === 'Core')?.click()`,
+  );
+  assert(
+    await page.waitFor(
+      `Boolean(document.querySelector('[data-echo-orbit-view][data-orbit-level="cluster"] [data-orbit-canvas]')) && !location.search.includes('face=board') && !document.querySelector('[data-orbit-board-face]')`,
+      5_000,
+    ),
+    "The active cluster breadcrumb should return to Cluster Overview, not stay on the board",
+  );
+  await page.eval(
+    `window.dispatchEvent(new KeyboardEvent('keydown', { key: 'w', bubbles: true }))`,
+  );
+  assert(
+    await page.waitFor(`Boolean(document.querySelector('[data-orbit-board-face]'))`, 5_000),
+    "Pressing 'W' in Cluster Zoom did not reopen the Cluster board",
+  );
+  // The workspace identity returns to Root Overview from a cluster board.
   await page.eval(`document.querySelector('.ob-crumb [data-echo-workspace="root"]').click()`);
   assert(
     await page.waitFor(
-      `document.querySelector('[data-echo-orbit-view][data-orbit-level="root"] [data-orbit-board-face]') && !location.search.includes("cluster")`,
+      `document.querySelector('[data-echo-orbit-view][data-orbit-level="root"] [data-orbit-canvas]') && !location.search && !document.querySelector('[data-orbit-board-face]')`,
     ),
-    "The Echo breadcrumb should leave the cluster and open the Root board",
+    "The Echo breadcrumb should leave the cluster board and open the Root overview",
+  );
+  await page.eval(
+    `document.querySelector('[data-orbit-faces] button[aria-pressed="false"]').click()`,
+  );
+  assert(
+    await page.waitFor(`document.querySelector('[data-orbit-board-face]')`),
+    "The Board tab should still open the Root board",
+  );
+  await page.eval(`document.querySelector('.ob-crumb [data-echo-workspace="root"]').click()`);
+  assert(
+    await page.waitFor(
+      `document.querySelector('[data-orbit-canvas]') && !location.search && !document.querySelector('[data-orbit-board-face]')`,
+    ),
+    "The Echo breadcrumb should return from Root board to Root overview",
+  );
+  await page.eval(
+    `document.querySelector('[data-orbit-faces] button[aria-pressed="false"]').click()`,
+  );
+  assert(
+    await page.waitFor(`document.querySelector('[data-orbit-board-face]')`),
+    "The Board tab should reopen the Root board",
   );
   await page.eval(
     `Array.from(document.querySelectorAll('[data-orbit-faces] button')).find(b => b.textContent.trim() === "Overview").click()`,

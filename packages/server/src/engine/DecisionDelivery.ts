@@ -1,16 +1,17 @@
-import type {
-  Action,
-  ActionId,
-  EffectId,
-  EffectPayload,
-  EnvironmentId,
-  ThreadId,
+import {
+  WORKER_REPORT_SCHEMA_TAG,
+  type Action,
+  type ActionId,
+  type EffectId,
+  type EffectPayload,
+  type EnvironmentId,
+  type ThreadId,
 } from "@echo/contracts";
 import { canonicalJson, sha256Hex } from "../recordIdentity.ts";
 import type { OrchestrationStore } from "../persistence/OrchestrationStore.ts";
 import type { EffectExecutor } from "./EffectExecutor.ts";
 import type { FleetMirror } from "../fleet/FleetMirror.ts";
-import type { T3Gateway } from "../fleet/T3Gateway.ts";
+import type { GatewayPendingRequest, T3Gateway } from "../fleet/T3Gateway.ts";
 import { epochMillis, isoAt, nowIso } from "../time.ts";
 
 interface Delivery {
@@ -38,6 +39,32 @@ const fingerprint = (action: Action) =>
       action.payloadDigest,
     ]),
   );
+
+function stillOffered(
+  request: GatewayPendingRequest,
+  payload: Extract<EffectPayload, { kind: "answer_request" }>,
+) {
+  if (
+    request.requestId !== payload.requestId ||
+    request.source !== payload.source ||
+    request.incomplete ||
+    request.userOnly ||
+    request.nativeOnly
+  )
+    return false;
+  if (!payload.decision) return request.kind === "input";
+  if (request.kind !== "approval") return false;
+  const nativeId =
+    payload.decision === "approve"
+      ? "accept"
+      : payload.decision === "reject"
+        ? "decline"
+        : payload.decision;
+  return request.options !== undefined
+    ? request.options.some(({ id }) => id === nativeId || id === payload.decision)
+    : nativeId === "accept" || nativeId === "decline";
+}
+
 export class DecisionDelivery {
   private readonly store: OrchestrationStore;
   private readonly executor: EffectExecutor;
@@ -70,18 +97,11 @@ export class DecisionDelivery {
       (owner.spaceId !== action.spaceId || this.store.actions.actionPredatesMove(action.id, owner))
     )
       throw new Error("The worker moved. Refresh the decision.");
-    if (
-      payload.kind === "answer_request" &&
-      shell?.pendingRequestsComplete &&
-      !shell.pendingRequests.some(
-        (p) =>
-          p.requestId === payload.requestId &&
-          p.source === payload.source &&
-          !p.incomplete &&
-          !p.userOnly &&
-          !p.nativeOnly,
-      )
-    )
+    const request =
+      payload.kind === "answer_request"
+        ? shell?.pendingRequests.find((candidate) => stillOffered(candidate, payload))
+        : undefined;
+    if (payload.kind === "answer_request" && shell?.pendingRequestsComplete && !request)
       throw new Error("This request is no longer waiting.");
     const effect = this.executor.planApprovedEffect({
       actor,
@@ -100,7 +120,7 @@ export class DecisionDelivery {
         digest,
         effect.payloadDigest,
         owner?.revision ?? null,
-        shell?.latestRunId ?? null,
+        request?.runId ?? shell?.latestRunId ?? null,
         payload.kind,
         nowIso(),
         nowIso(),
@@ -130,11 +150,11 @@ export class DecisionDelivery {
         dedupeKey: "delivery:" + row.id,
         kind: "failed",
         rank: 10,
-        ask: "Check delivery of your answer",
+        ask: "Check your answer to “" + action.ask + "”",
         summary:
           "Your answer was saved. " +
           cause +
-          " Check the original request before trying again. Echo will not repeat the operation automatically.",
+          " Check the original request before retrying. Echo won’t send your answer twice.",
         options: [
           ...(action.spaceId
             ? [{ id: "inspect_delivery", label: "Ask the Orchestrator to check the outcome" }]
@@ -168,30 +188,63 @@ export class DecisionDelivery {
     }
     return true;
   }
+  // A native receipt confirms the response. Only wait for a separate follow-up
+  // when this specific command can actually produce a correlated Echo worker report.
+  private expectsReport(
+    row: Delivery,
+    threadId: ThreadId | null,
+    assignmentRevision: number | null,
+    runId: string | null,
+  ) {
+    if (!["launch_thread", "answer_request", "send_message"].includes(row.kind)) return false;
+    const effect = this.store.actions.getEffect(row.id)?.payload;
+    if (!effect) return false;
+    if (effect.kind === "launch_thread" && effect.purpose === "review") return false;
+    if (effect.kind === "send_message" && effect.workerReport !== WORKER_REPORT_SCHEMA_TAG)
+      return false;
+    if (
+      effect.kind === "answer_request" &&
+      (!runId || effect.decision === "reject" || effect.decision === "cancel")
+    )
+      return false;
+    const environmentId = row.worker_environment_id;
+    if (!threadId || assignmentRevision === null) return false;
+    const spaceId = this.store.actions.getAction(row.action_id)?.spaceId;
+    if (
+      !spaceId ||
+      this.db
+        .prepare("SELECT 1 FROM active_review WHERE environment_id=? AND thread_id=?")
+        .get(environmentId, threadId)
+    )
+      return false;
+    const worker = this.store.getManagedThread(environmentId, threadId);
+    if (worker?.managed && worker.spaceId === spaceId) return worker.purpose !== "review";
+    return this.store.goals.listOwnedWorkLinks(environmentId, threadId, true).length > 0;
+  }
   private accepted(row: Delivery) {
     const receipt = this.db
       .prepare("SELECT * FROM worker_command_receipt WHERE effect_id=?")
-      .get(row.id);
-    if (!["launch_thread", "answer_request", "send_message"].includes(row.kind)) {
-      this.update(row, "completed");
-      return;
-    }
-    const threadId = (receipt?.thread_id as ThreadId | undefined) ?? row.worker_thread_id;
-    const revision = receipt?.assignment_revision;
+      .get(row.id) as
+      | {
+          thread_id: ThreadId | null;
+          run_id: string | null;
+          assignment_revision: number | null;
+        }
+      | undefined;
+    const threadId = receipt?.thread_id ?? row.worker_thread_id;
+    const revision = row.assignment_revision ?? receipt?.assignment_revision ?? null;
+    // Never fall back to the request's prior run_id on answer_request: message-mode
+    // replies either start a new run (in receipt.run_id) or steer an active one.
+    const observed = receipt?.run_id ?? null;
+    const state = this.expectsReport(row, threadId, revision, observed) ? "waiting" : "completed";
     this.db
       .prepare(
-        `UPDATE action_delivery SET state='waiting',worker_thread_id=?,assignment_revision=coalesce(assignment_revision,?),observed_run_id=?,updated_at=? WHERE id=? AND state=?`,
+        `UPDATE action_delivery SET state=?,worker_thread_id=?,assignment_revision=coalesce(assignment_revision,?),observed_run_id=?,updated_at=?,failure=NULL WHERE id=? AND state=?`,
       )
-      .run(
-        threadId,
-        revision ?? null,
-        receipt?.run_id ?? (row.kind === "answer_request" ? row.run_id : null),
-        nowIso(),
-        row.id,
-        row.state,
-      );
+      .run(state, threadId, revision, observed, nowIso(), row.id, row.state);
   }
   async dispatch(id: EffectId, recover = false) {
+    if (this.store.automationPause) return;
     const row = this.db.prepare("SELECT * FROM action_delivery WHERE id=?").get(id) as unknown as
       | Delivery
       | undefined;
@@ -228,39 +281,51 @@ export class DecisionDelivery {
         const worker = live.threads.find(
           (t) => t.threadId === payload.threadId && t.environmentId === payload.environmentId,
         );
+        const request = worker?.pendingRequests.find((candidate) =>
+          stillOffered(candidate, payload),
+        );
         if (
           !worker ||
-          worker.latestRunId !== row.run_id ||
-          !worker.pendingRequests.some(
-            (p) =>
-              p.requestId === payload.requestId &&
-              p.source === payload.source &&
-              !p.incomplete &&
-              !p.userOnly &&
-              !p.nativeOnly,
-          ) ||
+          !request ||
+          (row.run_id !== null && (request.runId ?? worker.latestRunId) !== row.run_id) ||
           !this.current(row, this.store.actions.getAction(row.action_id) ?? action)
         ) {
           this.attention(row, "The worker is no longer waiting for that request.");
           return;
         }
       }
-      if (!this.update(row, "sending")) return;
+      if (this.store.automationPause || !this.update(row, "sending")) return;
       row.state = "sending";
       const result = await this.executor.dispatchPlannedEffect(row.actor, effect, action.spaceId);
       if (!this.db.isOpen) return;
       if (result.effect.status === "done") this.accepted(row);
-      else this.attention(row, "The machine did not confirm delivery.");
+      else if (result.effect.status === "planned") {
+        this.update(row, "saved");
+        if (!this.store.automationPause) void this.dispatch(row.id);
+      } else this.attention(row, "The worker didn’t confirm receipt.");
     } catch {
       this.attention(row, "Delivery could not be confirmed.");
     }
   }
-  reconcile(startup = false) {
+  resume() {
+    this.db.prepare("UPDATE action_delivery SET updated_at=? WHERE state='saved'").run(nowIso());
+    for (const row of this.db.prepare("SELECT id FROM action_delivery WHERE state='saved'").all())
+      void this.dispatch(row.id as EffectId, true);
+  }
+  reconcile(startup = false, settled?: { environmentId: EnvironmentId; threadId: ThreadId }) {
     const deadline = isoAt(epochMillis() - 15 * 60_000);
-    for (const row of this.db
-      .prepare("SELECT * FROM action_delivery WHERE state IN ('saved','sending','waiting')")
-      .all() as unknown as Delivery[]) {
+    const rows = settled
+      ? this.db
+          .prepare(
+            "SELECT * FROM action_delivery WHERE state='waiting' AND worker_environment_id=? AND worker_thread_id=?",
+          )
+          .all(settled.environmentId, settled.threadId)
+      : this.db
+          .prepare("SELECT * FROM action_delivery WHERE state IN ('saved','sending','waiting')")
+          .all();
+    for (const row of rows as unknown as Delivery[]) {
       if (row.state === "saved") {
+        if (this.store.automationPause) continue;
         if (startup) void this.dispatch(row.id, true);
         else if (row.updated_at < deadline) this.attention(row, "Validation timed out.");
         continue;
@@ -274,6 +339,12 @@ export class DecisionDelivery {
       const action = this.store.actions.getAction(row.action_id);
       if (!action || !this.current(row, action)) {
         this.update(row, "retired");
+        continue;
+      }
+      if (
+        !this.expectsReport(row, row.worker_thread_id, row.assignment_revision, row.observed_run_id)
+      ) {
+        this.update(row, "completed");
         continue;
       }
       if (row.observed_run_id) {
@@ -300,8 +371,23 @@ export class DecisionDelivery {
           continue;
         }
       }
-      if (row.updated_at < deadline)
-        this.attention(row, "No matching worker result arrived within 15 minutes.");
+      if (row.updated_at < deadline) {
+        const shell =
+          row.worker_thread_id &&
+          this.mirror.getThreadShell(row.worker_environment_id, row.worker_thread_id);
+        if (
+          shell &&
+          row.observed_run_id &&
+          (shell.activeRunId === row.observed_run_id ||
+            (shell.latestRunId === row.observed_run_id &&
+              (shell.status === "working" || shell.status === "waiting")))
+        )
+          continue;
+        this.attention(
+          row,
+          "The worker accepted your answer, but Echo hasn’t received its follow-up.",
+        );
+      }
     }
   }
 }

@@ -25,7 +25,7 @@ export function OrbitRootButton({
       type="button"
       className="ob-root-link"
       aria-current={current ? "page" : undefined}
-      aria-label={gt`Open board for Root`}
+      aria-label={gt`Open Root overview`}
       data-echo-workspace="root"
       onClick={onClick}
     >

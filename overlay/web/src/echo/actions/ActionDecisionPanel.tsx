@@ -1,6 +1,17 @@
 import type { Action } from "@echo/contracts";
 import { ExternalLinkIcon, ListChecksIcon, LockKeyholeIcon, ShieldCheckIcon } from "lucide-react";
-import { Button, cn } from "../t3";
+import { useState } from "react";
+import {
+  AlertDialog,
+  AlertDialogClose,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogPopup,
+  AlertDialogTitle,
+  Button,
+  cn,
+} from "../t3";
 import { acceptsActionReply, actionDecision, isThreadDecision } from "./ActionView.logic";
 
 function decisionSummary(action: Action): string {
@@ -30,15 +41,18 @@ function decisionSummary(action: Action): string {
 export function ActionDecisionPanel({
   action,
   disabled,
+  canSavePermission = false,
   onChoose,
   onOpenThread,
 }: {
   readonly action: Action;
   readonly disabled: boolean;
+  readonly canSavePermission?: boolean;
   readonly onChoose: (optionId: string) => void;
   readonly onOpenThread: () => void;
 }) {
   const decision = actionDecision(action);
+  const [confirming, setConfirming] = useState<string | null>(null);
   if (!decision) return null;
 
   if (isThreadDecision(decision)) {
@@ -68,7 +82,25 @@ export function ActionDecisionPanel({
     );
   }
   const destructive = action.proposal?.kind === "goal" && action.proposal.operation === "delete";
+  const persistentOption = action.options.find((option) => option.id === "acceptAlways");
+  const command = action.evidence.find((block) => block.kind === "command")?.command;
+  // The effect digest identifies the request, but the provider's warning and command
+  // can arrive separately. A changed request needs a fresh confirmation.
+  const confirmationKey = JSON.stringify([
+    action.id,
+    action.createdAt,
+    action.payloadDigest,
+    action.ask,
+    action.summary,
+    command,
+    persistentOption,
+  ]);
   function optionHint(id: string) {
+    if (decision === "delivery") {
+      return id === "inspect_delivery"
+        ? "Check whether the worker received your answer without sending it again."
+        : "Close this notice and leave the saved answer unchanged.";
+    }
     if (decision === "manual") {
       if (id === "ready")
         return "Confirm you finished setup privately. Keep credentials out of chat.";
@@ -76,9 +108,18 @@ export function ActionDecisionPanel({
       return "Stop without confirming access.";
     }
     if (decision === "permission") {
-      return id === "approve"
-        ? "Allow the worker to proceed with this request."
-        : "Deny this request and notify the worker.";
+      switch (id) {
+        case "approve":
+          return "Allow this request once.";
+        case "acceptForSession":
+          return "Allow matching requests during this worker session.";
+        case "acceptAlways":
+          return "Save permission for matching requests in future sessions.";
+        case "cancel":
+          return "Cancel the worker’s current task.";
+        default:
+          return "Deny this request and notify the worker.";
+      }
     }
     if (id === "approve") return decisionSummary(action);
     if (id === "manual") return "Keep control of this task. Echo will wait for your update.";
@@ -95,12 +136,20 @@ export function ActionDecisionPanel({
       </div>
       {action.options.map((option) => {
         if (!acceptsActionReply(action, { optionId: option.id })) return null;
+        const permanent = decision === "permission" && option.id === "acceptAlways";
+        const denied = permanent && !canSavePermission;
         return (
           <button
             type="button"
             key={option.id}
-            disabled={disabled}
-            onClick={() => onChoose(option.id)}
+            disabled={disabled || denied}
+            onClick={() => {
+              if (permanent) {
+                setConfirming(confirmationKey);
+              } else {
+                onChoose(option.id);
+              }
+            }}
             className={cn(
               "grid min-w-0 cursor-pointer gap-1 rounded-xl border border-border bg-card px-4 py-3 text-left transition-colors hover:bg-accent focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring focus-visible:outline-none disabled:cursor-default disabled:opacity-50",
               destructive && option.id === "approve" && "border-destructive/35",
@@ -115,11 +164,68 @@ export function ActionDecisionPanel({
               {option.label}
             </span>
             <span className="text-xs leading-relaxed wrap-anywhere text-muted-foreground">
-              {optionHint(option.id)}
+              {denied
+                ? "Saving permission requires access to workspace settings."
+                : optionHint(option.id)}
             </span>
+            {decision === "permission" && option.hint?.trim() && option.hint !== option.label && (
+              <span className="text-xs leading-relaxed wrap-anywhere text-warning-foreground">
+                {option.hint}
+              </span>
+            )}
           </button>
         );
       })}
+      {decision === "permission" &&
+        canSavePermission &&
+        confirming === confirmationKey &&
+        persistentOption &&
+        acceptsActionReply(action, { optionId: "acceptAlways" }) && (
+          <AlertDialog
+            open
+            onOpenChange={(open) => {
+              if (!open) setConfirming(null);
+            }}
+          >
+            <AlertDialogPopup>
+              <AlertDialogHeader>
+                <AlertDialogTitle>Always allow matching requests?</AlertDialogTitle>
+                <AlertDialogDescription className="max-h-[40dvh] overflow-y-auto whitespace-pre-wrap wrap-anywhere">
+                  {action.ask}
+                  {action.summary && action.summary !== action.ask && action.summary !== command
+                    ? `\n${action.summary}`
+                    : ""}
+                  {command && action.ask !== command && (
+                    <code className="mt-2 block text-foreground">{command}</code>
+                  )}
+                  <span className="mt-2 block font-medium text-foreground">
+                    {persistentOption.label}
+                  </span>
+                  {persistentOption.hint?.trim() &&
+                    persistentOption.hint !== persistentOption.label && (
+                      <span className="block text-warning-foreground">{persistentOption.hint}</span>
+                    )}
+                </AlertDialogDescription>
+                <p className="text-sm text-muted-foreground">
+                  The provider can approve matching requests in future sessions without asking you
+                  again.
+                </p>
+              </AlertDialogHeader>
+              <AlertDialogFooter>
+                <AlertDialogClose render={<Button variant="outline">Go back</Button>} />
+                <Button
+                  disabled={disabled}
+                  onClick={() => {
+                    setConfirming(null);
+                    onChoose("acceptAlways");
+                  }}
+                >
+                  Always allow
+                </Button>
+              </AlertDialogFooter>
+            </AlertDialogPopup>
+          </AlertDialog>
+        )}
     </div>
   );
 }

@@ -2,10 +2,10 @@ import { threadRouteState } from "../sidebar/threadRouteState";
 import { useEffectiveSpaceId } from "../sidebar/useEffectiveSpaceId";
 import {
   ECHO_RPC_METHODS,
-  isManualSetupAction,
   type Action,
   type ActionId,
   type EnvironmentId,
+  type SpaceId,
   type ThreadId,
 } from "@echo/contracts";
 import { useNavigate, useRouter } from "@tanstack/react-router";
@@ -15,9 +15,15 @@ import {
   MessageCircleQuestionIcon,
   PaperclipIcon,
 } from "lucide-react";
-import { useEffect, useLayoutEffect, useRef, useState, type Ref } from "react";
-import { useEcho } from "../EchoProvider";
-import { resolveAttachedExchangeId } from "./ActionView.logic";
+import { useEffect, useEffectEvent, useLayoutEffect, useRef, useState, type Ref } from "react";
+import { useEcho, type EchoContextValue } from "../EchoProvider";
+import {
+  actionQuestions,
+  canAskAboutAction,
+  canUseActionSideChat,
+  resolveAttachedExchangeId,
+} from "./ActionView.logic";
+import { waitForClarification } from "./clarification";
 import {
   Button,
   ChatMarkdown,
@@ -53,14 +59,10 @@ function rememberSession(key: string, value: SideChatSession) {
   if (sideChatSessions.size > 80) sideChatSessions.delete(sideChatSessions.keys().next().value!);
 }
 
-export const ACTION_SUGGESTED_QUESTIONS: ReadonlyArray<string> = [
-  "Why do you recommend this?",
-  "What happens if I snooze or decline?",
-  "What files or side effects does this touch?",
-];
-
 export function explainActionQuestion(action: Action): string {
-  return `Explain this Action in plain terms and what happens if I approve or decline it: "${action.ask}"`;
+  return action.kind === "input"
+    ? "What do you need from me, and how will you use my answer?"
+    : "Explain this decision in plain terms. What would each choice change?";
 }
 
 function appendActionSideChatExchange(
@@ -89,7 +91,7 @@ function appendActionSideChatExchange(
 
 /** Stage the selected text locally. Only the user's Action submission sends it. */
 export function attachClarification(masterId: string, action: Action, answer: string) {
-  if (isManualSetupAction(action)) return;
+  if (!canUseActionSideChat(action)) return;
   const key = JSON.stringify([masterId, action.id]);
   const id = randomUUID();
   const session = appendActionSideChatExchange(
@@ -111,11 +113,14 @@ export function getActionSideChatSession(
 }
 
 export interface ActionSideChatController {
+  readonly paused: boolean;
   readonly history: ReadonlyArray<SideChatExchange>;
   readonly sideChatThreadId: ThreadId | null;
   readonly canOpenThreadSideChat: boolean;
   readonly openingSideChat: boolean;
   readonly pendingQuestion: string | null;
+  readonly issue: { readonly question: string; readonly message: string } | null;
+  readonly stopWaiting: () => void;
   readonly loading: boolean;
   readonly remainingSuggestions: ReadonlyArray<string>;
   readonly submitQuestion: (raw: string) => Promise<boolean>;
@@ -125,33 +130,76 @@ export interface ActionSideChatController {
   readonly clearAttached: () => void;
 }
 
-export function useActionSideChat({
-  actionId,
-  attachedNote,
-  onAttachNote,
-}: {
+interface SideChatInput {
   readonly actionId: ActionId | null;
   readonly attachedNote?: string | null | undefined;
   readonly onAttachNote?: ((note: string | null) => void) | undefined;
-}): ActionSideChatController {
+  readonly onAnswered?: (question: string) => void;
+}
+
+export function useActionSideChat(input: SideChatInput): ActionSideChatController {
   const { state, mutate, activeHostEnvironmentId } = useEcho();
+  const originSpaceId = useEffectiveSpaceId();
+  const action = input.actionId ? (state.actions.get(input.actionId) ?? null) : null;
+  return useActionDiscussion({
+    ...input,
+    paused: Boolean(state.automationPause),
+    action,
+    mutate,
+    activeHostEnvironmentId,
+    originSpaceId,
+  });
+}
+
+export function useActionDiscussion({
+  paused = false,
+  actionId,
+  action,
+  attachedNote,
+  onAttachNote,
+  onAnswered,
+  mutate,
+  activeHostEnvironmentId,
+  originSpaceId,
+}: SideChatInput &
+  Pick<EchoContextValue, "mutate" | "activeHostEnvironmentId"> & {
+    readonly action: Action | null;
+    readonly originSpaceId: SpaceId | null;
+    readonly paused?: boolean;
+  }): ActionSideChatController {
   const navigate = useNavigate();
   const router = useRouter();
   const key = JSON.stringify([activeHostEnvironmentId, actionId]);
-  const activeKey = useRef<string | null>(null);
-  const asking = useRef(false);
+  const eligible = action !== null && canUseActionSideChat(action);
+  const requestKey = JSON.stringify([
+    key,
+    action?.createdAt,
+    action?.payloadDigest,
+    action?.status,
+    eligible,
+  ]);
+  const sessionRef = useRef<{ key: string | null; asking: AbortController | null }>({
+    key: null,
+    asking: null,
+  });
   useLayoutEffect(() => {
-    activeKey.current = key;
+    const active = sessionRef.current;
+    active.key = requestKey;
     return () => {
-      activeKey.current = null;
+      active.key = null;
+      active.asking?.abort();
+      active.asking = null;
     };
-  }, [key]);
-  const originSpaceId = useEffectiveSpaceId();
+  }, [requestKey, sessionRef]);
 
-  const action = actionId ? (state.actions.get(actionId) ?? null) : null;
   const initialSession = actionId ? sideChatSessions.get(key) : undefined;
 
-  const [pendingQuestion, setPendingQuestion] = useState<string | null>(null);
+  const [request, setRequest] = useState<{
+    readonly key: string;
+    readonly question: string;
+    readonly previousIds: ReadonlySet<string>;
+    readonly message: string | null;
+  } | null>(null);
   const [openingSideChat, setOpeningSideChat] = useState(false);
   const [localHistory, setLocalHistory] = useState<ReadonlyArray<SideChatExchange>>(
     () => initialSession?.history ?? [],
@@ -168,9 +216,30 @@ export function useActionSideChat({
     persistedHistory.length >= localHistory.length ? persistedHistory : localHistory;
   const sideChatThreadId: ThreadId | null =
     action?.sideChatThreadId ?? localSideChatThreadId ?? null;
-  const canOpenThreadSideChat = Boolean(
-    action && !isManualSetupAction(action) && activeHostEnvironmentId,
-  );
+  const canOpenThreadSideChat = eligible && Boolean(activeHostEnvironmentId);
+  // The sync event can arrive before the RPC reply. A previous identical question
+  // is not evidence that this attempt has been answered.
+  const outstanding =
+    request?.key === requestKey &&
+    !persistedHistory.some(
+      (exchange) => exchange.question === request.question && !request.previousIds.has(exchange.id),
+    )
+      ? request
+      : null;
+  // A committed exchange takes precedence over a delayed (or lost) RPC
+  // response. Release the transport wait and clear only the matching draft.
+  const acknowledge = useEffectEvent((question: string) => onAnswered?.(question));
+  useLayoutEffect(() => {
+    if (!request || outstanding || request.key !== requestKey) return;
+    const controller = sessionRef.current.asking;
+    sessionRef.current.asking = null;
+    controller?.abort();
+    acknowledge(request.question);
+  }, [request, outstanding, requestKey, sessionRef]);
+  const pendingQuestion = outstanding?.message === null ? outstanding.question : null;
+  const issue = outstanding?.message
+    ? { question: outstanding.question, message: outstanding.message }
+    : null;
   const loading = pendingQuestion !== null;
 
   const persistSession = (next: SideChatSession) => {
@@ -182,30 +251,37 @@ export function useActionSideChat({
   if (pendingQuestion) {
     askedSet.add(pendingQuestion);
   }
-  const remainingSuggestions = ACTION_SUGGESTED_QUESTIONS.filter((chip) => !askedSet.has(chip));
+  const remainingSuggestions = actionQuestions(action).filter((chip) => !askedSet.has(chip));
 
   const submitQuestion = async (raw: string): Promise<boolean> => {
     const trimmed = raw.trim();
-    if (
-      !actionId ||
-      !trimmed ||
-      loading ||
-      asking.current ||
-      action?.status !== "open" ||
-      isManualSetupAction(action)
-    )
+    const active = sessionRef.current;
+    if (paused || !actionId || !trimmed || loading || active.asking || !canAskAboutAction(action))
       return false;
-    asking.current = true;
-    setPendingQuestion(trimmed);
+    const controller = new AbortController();
+    active.asking = controller;
+    const attempt = {
+      key: requestKey,
+      question: trimmed,
+      previousIds: new Set(history.map((exchange) => exchange.id)),
+      message: null,
+    };
+    setRequest(attempt);
     try {
-      const res = await mutate<{
-        readonly answer: string;
-        readonly exchangeId?: string;
-        readonly sideChatThreadId?: ThreadId | null;
-      }>(ECHO_RPC_METHODS.actionsAskFirst, {
-        actionId,
-        question: trimmed,
-      });
+      const res = await waitForClarification(
+        mutate<{
+          readonly answer: string;
+          readonly exchangeId?: string;
+          readonly sideChatThreadId?: ThreadId | null;
+        }>(ECHO_RPC_METHODS.actionsAskFirst, {
+          actionId,
+          question: trimmed,
+        }),
+        controller.signal,
+      );
+      if (active.key !== requestKey || active.asking !== controller || controller.signal.aborted)
+        return false;
+      if (!res.answer?.trim()) throw new Error("The agent returned an empty reply.");
       const session = appendActionSideChatExchange(
         key,
         trimmed,
@@ -214,20 +290,21 @@ export function useActionSideChat({
         res.exchangeId,
         persistedHistory,
       );
-      if (activeKey.current !== key) return false;
       setLocalSideChatThreadId(session.sideChatThreadId);
       setLocalHistory(session.history);
+      setRequest(null);
+      onAnswered?.(trimmed);
       return true;
     } catch (err) {
-      toastManager.add({
-        title: "Couldn't get an answer",
-        description: err instanceof Error ? err.message : String(err),
-        type: "error",
-      });
+      if (active.key === requestKey && active.asking === controller) {
+        setRequest({
+          ...attempt,
+          message: (err instanceof Error ? err.message : String(err)) || "Couldn’t get a reply.",
+        });
+      }
       return false;
     } finally {
-      asking.current = false;
-      setPendingQuestion(null);
+      if (active.asking === controller) active.asking = null;
     }
   };
 
@@ -235,7 +312,7 @@ export function useActionSideChat({
     if (!action || !activeHostEnvironmentId || openingSideChat || !canOpenThreadSideChat) return;
     const sourceKey = router.state.location.state.__TSR_key;
     const stillHere = () =>
-      activeKey.current === key && sourceKey === router.state.location.state.__TSR_key;
+      sessionRef.current.key === requestKey && sourceKey === router.state.location.state.__TSR_key;
     setOpeningSideChat(true);
     try {
       // The Master owns the parent and the read-only fork, even for a remote worker.
@@ -261,6 +338,7 @@ export function useActionSideChat({
         params: { environmentId: sourceEnvId, threadId: sourceThreadId },
       });
     } catch (err) {
+      if (!stillHere()) return;
       toastManager.add({
         title: "Couldn't link thread side chat",
         description: err instanceof Error ? err.message : String(err),
@@ -303,11 +381,14 @@ export function useActionSideChat({
   };
 
   return {
-    history,
-    sideChatThreadId,
+    paused,
+    history: eligible ? history : [],
+    sideChatThreadId: eligible ? sideChatThreadId : null,
     canOpenThreadSideChat,
     openingSideChat,
     pendingQuestion,
+    issue,
+    stopWaiting: () => sessionRef.current.asking?.abort(),
     loading,
     remainingSuggestions,
     submitQuestion,
@@ -338,7 +419,7 @@ export function AskFirst({
   readonly sectionRef?: Ref<HTMLElement | null> | undefined;
 }) {
   const bottomRef = useRef<HTMLDivElement>(null);
-  const scrollSignal = `${sideChat.history.length}:${sideChat.pendingQuestion ?? ""}`;
+  const scrollSignal = `${sideChat.history.length}:${sideChat.pendingQuestion ?? ""}:${sideChat.issue?.message ?? ""}`;
   const prevScrollSignalRef = useRef(scrollSignal);
 
   useEffect(() => {
@@ -350,7 +431,15 @@ export function AskFirst({
     return () => window.cancelAnimationFrame(raf);
   }, [scrollSignal]);
 
-  if (readOnly && sideChat.history.length === 0 && !sideChat.sideChatThreadId) {
+  if (
+    sideChat.history.length === 0 &&
+    !sideChat.sideChatThreadId &&
+    (readOnly ||
+      (!highlighted &&
+        !sideChat.pendingQuestion &&
+        !sideChat.issue &&
+        sideChat.remainingSuggestions.length === 0))
+  ) {
     return null;
   }
 
@@ -359,7 +448,7 @@ export function AskFirst({
       ref={sectionRef}
       data-action-side-chat=""
       aria-label={readOnly ? "Questions asked before deciding" : "Before you answer"}
-      className="mt-8"
+      className="mt-6 min-w-0 wrap-anywhere"
     >
       <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5">
         <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
@@ -372,9 +461,11 @@ export function AskFirst({
             />
             <span>{readOnly ? "Questions asked before deciding" : "Before you answer"}</span>
           </h2>
-          {!readOnly ? (
+          {!readOnly && highlighted && !sideChat.loading ? (
             <p className="text-xs text-muted-foreground">
-              Asking a question keeps this Action open.
+              {sideChat.paused
+                ? "Resume automation to ask a question."
+                : "Asking a question keeps this Action open."}
             </p>
           ) : null}
         </div>
@@ -406,13 +497,13 @@ export function AskFirst({
               <div key={item.id} className="space-y-3">
                 {/* Right-aligned user bubble (native T3 bg-message token) */}
                 <div className="flex justify-end">
-                  <div className="max-w-[85%] rounded-2xl bg-message px-3.5 py-2 text-sm whitespace-pre-wrap text-message-foreground">
+                  <div className="max-w-[85%] rounded-2xl bg-message px-3.5 py-2 text-sm whitespace-pre-wrap wrap-anywhere text-message-foreground">
                     {item.question}
                   </div>
                 </div>
 
                 {/* Left-aligned inline thread reply */}
-                <div className="max-w-[680px] rounded-xl border border-border bg-card px-3.5 py-2.5 text-sm">
+                <div className="min-w-0 max-w-[680px] overflow-x-auto rounded-xl border border-border bg-card px-3.5 py-2.5 text-sm">
                   <ChatMarkdown text={item.answer} cwd={undefined} />
                   {canAttach && !readOnly ? (
                     <div className="mt-2 -mb-1 -ml-2 flex flex-wrap items-center gap-1">
@@ -444,20 +535,47 @@ export function AskFirst({
           {sideChat.pendingQuestion ? (
             <div className="space-y-3">
               <div className="flex justify-end">
-                <div className="max-w-[85%] rounded-2xl bg-message px-3.5 py-2 text-sm whitespace-pre-wrap text-message-foreground">
+                <div className="max-w-[85%] rounded-2xl bg-message px-3.5 py-2 text-sm whitespace-pre-wrap wrap-anywhere text-message-foreground">
                   {sideChat.pendingQuestion}
                 </div>
               </div>
-              <div className="flex items-center gap-2 text-xs text-muted-foreground">
-                <Spinner className="size-3.5 shrink-0" />
-                <span>Looking at what the thread knows…</span>
+              <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+                <span role="status" className="inline-flex items-center gap-2">
+                  <Spinner className="size-3.5 shrink-0" />
+                  Waiting for the Orchestrator’s reply…
+                </span>
+                <Button variant="outline" size="xs" onClick={sideChat.stopWaiting}>
+                  Stop waiting
+                </Button>
               </div>
             </div>
           ) : null}
         </div>
       ) : null}
 
-      {!readOnly && sideChat.remainingSuggestions.length > 0 && !sideChat.loading ? (
+      {!readOnly && sideChat.issue && (
+        <div className="mt-3 flex flex-wrap items-center gap-2 text-xs">
+          <span role="status" className="text-muted-foreground">
+            {sideChat.issue.message}
+          </span>
+          <Button
+            variant="outline"
+            size="xs"
+            title={sideChat.issue.question}
+            disabled={sideChat.paused}
+            onClick={() => {
+              if (sideChat.issue) void sideChat.submitQuestion(sideChat.issue.question);
+            }}
+          >
+            Retry question
+          </Button>
+        </div>
+      )}
+      {!readOnly &&
+      !sideChat.paused &&
+      sideChat.remainingSuggestions.length > 0 &&
+      !sideChat.loading &&
+      !sideChat.issue ? (
         <div
           className={cn("flex flex-wrap gap-1.5", sideChat.history.length > 0 ? "mt-4" : "mt-3")}
         >

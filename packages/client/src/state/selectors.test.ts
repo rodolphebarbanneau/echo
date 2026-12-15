@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vite-plus/test";
-import { EMPTY_WIDGET_CONFIG_DIGEST } from "@echo/contracts";
+import { DEFAULT_ROOT_BUDGETS, EMPTY_WIDGET_CONFIG_DIGEST } from "@echo/contracts";
 import type {
   Action,
   ActionId,
@@ -64,7 +64,7 @@ import {
   selectLinksForThread,
   selectSpaceGoals,
 } from "./goals.ts";
-import { selectSpacePolicy, selectSpaceRules } from "./policy.ts";
+import { selectRootBudgets, selectSpacePolicy, selectSpaceRules } from "./policy.ts";
 import {
   selectActiveSpaces,
   selectSpaceForProject,
@@ -635,6 +635,41 @@ describe("@echo/client state selectors & rootOrchestratorThreadId sync", () => {
       changes: [{ kind: "root_orchestrator_thread", threadId: null }],
     });
     expect(state.rootOrchestratorThreadId).toBeNull();
+  });
+
+  it("defaults rootBudgets to off and syncs snapshot and delta updates", () => {
+    let state = emptyEchoState();
+    expect(selectRootBudgets(state)).toEqual(DEFAULT_ROOT_BUDGETS);
+
+    state = applySyncEvent(state, { type: "snapshot", snapshot: buildFullSnapshot() });
+    expect(selectRootBudgets(state)).toEqual(DEFAULT_ROOT_BUDGETS);
+
+    const optedIn = {
+      orchestratorRunsPerHour: 25,
+      orchestratorRunsPerDay: 5000,
+      maxToolCallsPerRun: null,
+    };
+    state = applySyncEvent(state, {
+      type: "snapshot",
+      snapshot: { ...buildFullSnapshot(), rootBudgets: optedIn },
+    });
+    expect(selectRootBudgets(state)).toEqual(optedIn);
+
+    state = applySyncEvent(state, {
+      type: "delta",
+      revision: 11,
+      changes: [
+        {
+          kind: "root_budgets",
+          value: { ...DEFAULT_ROOT_BUDGETS, maxToolCallsPerRun: 1000 },
+        },
+      ],
+    });
+    expect(selectRootBudgets(state)).toEqual({
+      orchestratorRunsPerHour: null,
+      orchestratorRunsPerDay: null,
+      maxToolCallsPerRun: 1000,
+    });
   });
 
   it("requires an explicit Space when more than one contains a Project", () => {

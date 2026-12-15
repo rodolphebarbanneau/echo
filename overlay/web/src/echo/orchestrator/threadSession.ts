@@ -116,6 +116,7 @@ export const conversationBadges = {
   limited: ["Limited", "warning"],
   failed: ["Failed", "error"],
   waiting: ["Waiting", "secondary"],
+  paused: ["Paused", "warning"],
   ready: ["Idle", "secondary"],
 } as const;
 
@@ -126,6 +127,7 @@ export function conversationStatus(
   runningWake: boolean,
   connection: EchoClientState["status"] = "connected",
   unavailable = false,
+  automationPaused = false,
 ) {
   if (connection === "unavailable" || connection === "disconnected") return "offline";
   if (unavailable) return "unavailable";
@@ -136,6 +138,7 @@ export function conversationStatus(
     (status === null || status === "ready" || (status === "waiting" && !shell?.blockedOnThreadWait))
   )
     return "working";
+  if (automationPaused && (status === null || status === "ready")) return "paused";
   return status ?? "connecting";
 }
 

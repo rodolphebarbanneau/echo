@@ -80,6 +80,39 @@ export async function verifyWorkerAutomation(page: Page) {
   await page.reload();
   await ready(true);
 
+  const permissions = page.getByRole("dialog", { name: "Orchestrator permissions", exact: true });
+  const openPermissions = () =>
+    page.getByRole("button", { name: "Manage existing workers" }).click();
+  const mode = permissions.getByLabel("New worker permissions", { exact: true });
+  const setMode = async (label: RegExp, runtimeMode: string) => {
+    await mode.click();
+    const [response] = await Promise.all([
+      page.waitForResponse(
+        (result) =>
+          result.url().endsWith("/api/echo/rpc") &&
+          result.request().method() === "POST" &&
+          result.request().postDataJSON()?.method === "echo.policy.update",
+      ),
+      page.getByRole("option", { name: label }).click(),
+    ]);
+    assert.equal(response.request().postDataJSON().payload.spaceId, spaceId);
+    assert.deepEqual(response.request().postDataJSON().payload.patch, {
+      threadRuntimeMode: runtimeMode,
+    });
+    const { ok, result, error } = await response.json();
+    assert(ok, JSON.stringify(error));
+    assert.equal(result.threadRuntimeMode, runtimeMode);
+    await permissions.getByRole("button", { name: "Done", disabled: false }).click();
+  };
+  await openPermissions();
+  await permissions.getByRole("switch", { name, checked: true }).waitFor();
+  await setMode(/^Supervised/, "approval-required");
+  await page.reload();
+  await ready(true);
+  await openPermissions();
+  assert.match(await mode.innerText(), /Supervised/);
+  await setMode(/^Auto\b(?!-)/, "auto");
+
   const session = "**/api/auth/session*";
   await page.route(session, async (route) => {
     const response = await route.fetch();
@@ -222,7 +255,7 @@ export async function settingsDetailLayout(page: Page, kind: "Space" | "Project"
 
 export async function verifySpaceDirectory(
   { page, narrow }: DemoSession,
-  { settings, choices, environment }: WorkspaceControls,
+  { settings, choices, environment, palette }: WorkspaceControls,
 ): Promise<void> {
   await choices.nth(5).waitFor();
   await page
@@ -233,6 +266,35 @@ export async function verifySpaceDirectory(
   await shot(page, "09-your-spaces");
   await settings.getByRole("button", { name: "Add space", exact: true }).click();
   const creation = page.getByRole("dialog", { name: "New Space", exact: true });
+  const name = creation.getByLabel("Name", { exact: true });
+  const addFolder = creation.getByRole("button", { name: "Add folder", exact: true });
+  const repository = creation.getByRole("checkbox", { name: /EchoRendererTest/ });
+  await name.fill("Folder from settings");
+  await addFolder.click();
+  // T3 renders the arrow inside the autocomplete's aria-hidden leading icon.
+  await palette.locator('button[aria-label="Back"]').click();
+  await palette.waitFor({ state: "hidden" });
+  await creation.waitFor();
+  assert.equal(await name.inputValue(), "Folder from settings");
+  assert(!(await repository.isChecked()));
+  const folder = await creation
+    .locator("label")
+    .filter({ hasText: "EchoRendererTest" })
+    .locator("span[title]")
+    .getAttribute("title");
+  assert(folder);
+  await addFolder.click();
+  const path = palette.getByPlaceholder("Choose a folder for the new Space");
+  await path.fill(folder);
+  await path.press("Enter");
+  await palette.waitFor({ state: "hidden" });
+  assert(await repository.isChecked());
+  assert.equal(await name.inputValue(), "Folder from settings");
+  await creation.getByRole("button", { name: "Cancel" }).click();
+  await creation.waitFor({ state: "hidden" });
+  await settings.getByRole("button", { name: "Add space", exact: true }).click();
+  assert.equal(await name.inputValue(), "", "Cancelling New Space must discard the draft");
+  assert(!(await repository.isChecked()));
   await creation.getByRole("button", { name: "Cancel" }).click();
   await creation.waitFor({ state: "hidden" });
   assert.equal(await environment.count(), 0, "The Space overview must only select a Space");

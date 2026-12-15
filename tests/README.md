@@ -65,6 +65,8 @@ Run `npm run test:hosts` to launch two temporary workspace hosts and verify that
 
 After also packing the desktop app with `vp pack` from `.build/t3code/apps/desktop`, run `npm run test:desktop-workspaces` on a desktop with Electron installed. It exercises a fresh, disposable profile, two independent local hosts, draft isolation while switching, navigation after restart, identity checks and snapshot recovery. It never uses the signed application’s profile or changes the real OS login setting.
 
+The folder picker scenarios use the real renderer, desktop bridge and local servers. They replace only Electron’s operating system dialog with choices from a temporary directory. They cover adding a Project, attaching a folder to a draft, cancellation and stopping a workspace while the dialog is open. The New Space scenario checks that the name, color and existing selections survive a cancelled pick and that choosing the same folder twice creates exactly one link when the form is submitted.
+
 For an upgrade check, prepare the released Alpha 9 sources and their pinned overlay in a separate directory. Set `ECHO_ALPHA9_ROOT` to that directory, then run `npm run test:upgrade`. Both versions run in temporary profiles. The test compares the workspace records, evidence and duplicate-delivery safeguards across the upgrade.
 
 ## Regression checks

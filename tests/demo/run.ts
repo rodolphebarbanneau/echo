@@ -25,7 +25,12 @@ import {
   verifyUsageWidget,
 } from "./boards.ts";
 import { verifyMinimizedComposer } from "./composer.ts";
-import { verifyOrchestratorHostLoss, verifyOrchestratorOffline } from "./orchestrator.ts";
+import {
+  verifyOrchestratorHostLoss,
+  verifyOrchestratorOffline,
+  verifyRootBudgets,
+  verifyWorkspacePause,
+} from "./orchestrator.ts";
 import {
   verifyArrangeSpaces,
   verifyLongPickers,
@@ -297,6 +302,14 @@ try {
     "Boards",
     "A Space without a Board starts from a blank canvas, also in Orbit",
     () => verifyBlankSpaceBoard(demo.page, base),
+  );
+  await scenario("Orchestrator", "Root budget changes and resets survive reload", () =>
+    verifyRootBudgets(demo.page, base),
+  );
+  await scenario(
+    "Orchestrator",
+    "Worker permissions and workspace pause are available from Root",
+    () => verifyWorkspacePause(demo.page, base),
   );
   await scenario(
     "Orchestrator",

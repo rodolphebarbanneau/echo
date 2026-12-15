@@ -162,7 +162,10 @@ export function createProposalTools({
 
   function readEvidenceRefs(scopeId: SpaceId, raw: unknown, token: string) {
     if (raw === undefined) raw = [];
-    if (!isEvidenceReferences(raw)) throw new Error("Invalid evidence reference in evidenceRefs.");
+    if (!isEvidenceReferences(raw))
+      throw new Error(
+        "Invalid evidence reference in evidenceRefs. For a worker reply supply kind thread_excerpt, environmentId, threadId and optionally runId.",
+      );
     const refs = raw;
     const checks = refs.map((ref) => {
       if (ref.kind === "thread_diff" || ref.kind === "thread_excerpt") {
@@ -172,11 +175,7 @@ export function createProposalTools({
         return (actualRunId?: RunId) => {
           const shell = mirror?.getThreadShell(environmentId, threadId) ?? null;
           if (actualRunId) observedRunId = actualRunId;
-          const runId =
-            observedRunId ||
-            (ref.kind === "thread_diff" && ref.runId) ||
-            shell?.latestRunId ||
-            null;
+          const runId = observedRunId || ref.runId || shell?.latestRunId || null;
           if (
             !owner ||
             owner.spaceId !== scopeId ||

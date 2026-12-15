@@ -83,3 +83,89 @@ export function rememberOrbitNavigation(from: Entry | undefined | null, to: Entr
     // History keys are sufficient for back/forward in this session.
   }
 }
+
+export interface OrbitTransientBase {
+  readonly routeKey: string;
+  readonly conversationOpen: boolean;
+}
+
+export interface OrbitVisitRecord<
+  TTransient extends OrbitTransientBase,
+  TTabOverride,
+  TGoalBoardFace,
+> {
+  readonly transient: TTransient;
+  readonly spaceTabOverride: TTabOverride | null;
+  readonly goalBoardFace: TGoalBoardFace | null;
+  readonly conversationEntry: boolean;
+}
+
+export interface OrbitVisitDraft<
+  TTransient extends OrbitTransientBase,
+  TTabOverride,
+  TGoalBoardFace,
+> {
+  readonly entryKey: string | null;
+  readonly transient: TTransient | null;
+  readonly spaceTabOverride: TTabOverride | null;
+  readonly goalBoardFace: TGoalBoardFace | null;
+  readonly conversationEntry: boolean;
+}
+
+/**
+ * Resolves the active Orbit visit for the current history entry without clobbering
+ * saved visits on same-pathname transitions or back/forward traversal, while keeping
+ * Orbit frozen behind Settings/Usage modals (`background === true`).
+ */
+export function resolveOrbitVisitDraft<
+  TTransient extends OrbitTransientBase,
+  TTabOverride,
+  TGoalBoardFace,
+>(args: {
+  readonly current: OrbitVisitDraft<TTransient, TTabOverride, TGoalBoardFace>;
+  readonly entryKey: string | null;
+  readonly savedVisit: OrbitVisitRecord<TTransient, TTabOverride, TGoalBoardFace> | undefined;
+  readonly liveConversationEntry: boolean;
+  readonly background: boolean;
+}): OrbitVisitDraft<TTransient, TTabOverride, TGoalBoardFace> {
+  const { current, entryKey, savedVisit, liveConversationEntry, background } = args;
+  if (background || entryKey === null) return current;
+  if (current.entryKey === entryKey) return current;
+  if (savedVisit) {
+    return {
+      entryKey,
+      transient: savedVisit.transient,
+      spaceTabOverride: savedVisit.spaceTabOverride,
+      goalBoardFace: savedVisit.goalBoardFace,
+      conversationEntry: savedVisit.conversationEntry,
+    };
+  }
+  return {
+    entryKey,
+    transient: null,
+    spaceTabOverride: null,
+    goalBoardFace: null,
+    conversationEntry: liveConversationEntry,
+  };
+}
+
+/**
+ * Resolves transient UI state for `routeKey`: restores matching visit state, keeps an
+ * entry's open/closed conversation state across same-entry level/face shifts, and honors
+ * `conversationEntry` for fresh visits (such as Orchestrator Space switches).
+ */
+export function resolveOrbitTransient<TTransient extends OrbitTransientBase>(args: {
+  readonly draftTransient: TTransient | null;
+  readonly routeKey: string;
+  readonly conversationEntry: boolean;
+  readonly createEmpty: (routeKey: string) => TTransient;
+}): TTransient {
+  const { draftTransient, routeKey, conversationEntry, createEmpty } = args;
+  if (draftTransient && draftTransient.routeKey === routeKey) {
+    return draftTransient;
+  }
+  return {
+    ...createEmpty(routeKey),
+    conversationOpen: draftTransient ? draftTransient.conversationOpen : conversationEntry,
+  };
+}

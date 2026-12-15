@@ -220,8 +220,10 @@ function AccessEditor({
   const [kind, setKind] = useState<FileLocation["kind"]>("file");
   const restriction = grantUnavailable(access);
   const issue = locationProblem(path, locations);
+  const isDefault = access.source === "default";
   const moved =
     access.approvedRoot && access.workspaceRoot && access.approvedRoot !== access.workspaceRoot;
+  const quickOff = prepareFileAccess(access, "off", locations, "");
   const change = prepareFileAccess(access, mode, locations, path);
   return (
     <>
@@ -232,7 +234,9 @@ function AccessEditor({
           {access.user.canManage && (
             <>
               <dt className="text-muted-foreground">Approved folder</dt>
-              <dd className="break-all font-mono">{access.approvedRoot ?? "None"}</dd>
+              <dd className="break-all font-mono">
+                {access.approvedRoot ?? (isDefault ? "Current linked folder (default)" : "None")}
+              </dd>
             </>
           )}
           <dt className="text-muted-foreground">Your workspace access</dt>
@@ -265,6 +269,12 @@ function AccessEditor({
         {access.user.canManage ? (
           <fieldset disabled={disabled} className="space-y-2">
             <legend className="font-medium">Allow this Space’s Orchestrator to read</legend>
+            {isDefault && (
+              <p className="text-xs text-muted-foreground">
+                Read-only access is on by default for linked Projects on authorized machines. Turn
+                it off or restrict it to specific files and folders below.
+              </p>
+            )}
             <Select
               value={mode}
               onValueChange={(value) => {
@@ -389,6 +399,11 @@ function AccessEditor({
             </Button>
           }
         />
+        {access.user.canManage && quickOff && mode !== "off" && (
+          <Button variant="outline" disabled={disabled} onClick={() => void save(quickOff)}>
+            Turn off access
+          </Button>
+        )}
         {access.user.canManage && (
           <Button disabled={!change || disabled} onClick={() => change && void save(change)}>
             {mode === "off" && accessMode(access.policy) !== "off"
@@ -418,7 +433,9 @@ function AccessCheck({
   return (
     <div className="space-y-2 rounded-lg border border-border p-3">
       <p className="font-medium">
-        Orchestrator · {result ? "Path" : "Saved access"} · {verdicts[verdict.status]}
+        Orchestrator ·{" "}
+        {result ? "Path" : access.source === "default" ? "Default access" : "Saved access"} ·{" "}
+        {verdicts[verdict.status]}
       </p>
       <p className="text-xs text-muted-foreground" role="status">
         {verdict.reason}

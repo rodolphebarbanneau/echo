@@ -17,7 +17,9 @@ Echo always asks about worker permission requests, supervised assistance, explic
 
 ## Set worker permissions
 
-In **Orchestrator & workers**, choose **Worker thread runtime mode** for new workers. Confirm the provider supports the mode on the chosen machine.
+On Alpha 12, choose **Worker thread runtime mode** under **Settings → Spaces → Orchestrator & workers**. In newer builds, open **Permissions** in the Orchestrator header. In Root, choose the Space you want to configure.
+
+**Automate routine worker tasks** controls when the Orchestrator can delegate work. **New worker permissions** controls what those workers can do on their machines, including automated reviews. The Orchestrator itself uses Echo tools and delegates commands and edits to workers.
 
 | Mode | When to use it |
 | --- | --- |
@@ -26,7 +28,9 @@ In **Orchestrator & workers**, choose **Worker thread runtime mode** for new wor
 | **Auto** | Let supported providers approve routine actions. Other providers may still ask. |
 | **Full access** | Allow commands and edits without prompts. Restrict this to environments where you accept those effects. |
 
-Changing the default applies to new worker threads. Check existing threads and their tools separately, including browser access. Space branch rules govern operations the Orchestrator requests through Echo. They cannot constrain a shell command a worker runs directly.
+Under **Existing workers**, change one worker or choose **Apply default** to update the listed eligible workers together. You can also reach this list from **Settings → Spaces → Orchestrator & workers → Manage existing workers**. Changing the default alone leaves existing threads unchanged. A pending request still needs an answer in Actions.
+
+Machine and provider limits still apply. Isolated helpers and one-task browser assistance stay supervised. Space branch rules govern operations the Orchestrator requests through Echo. They cannot constrain a shell command a worker runs directly.
 
 ## Protect branches and review merges
 
@@ -41,7 +45,11 @@ For Kestrel, you might protect `main` and `release/*` and list only `staging` fo
 
 ## Ask for a second review
 
-Under **Review**, enable **A second agent reviews every result before you see it**. Read-only review threads inspect the work and send findings back to the worker. Set **Maximum review rounds** from 1 to 10. A Review Action opens after a clean review or when the limit is reached. Inspect unresolved findings before deciding. Each additional pass can consume provider usage.
+Under **Review**, enable **A second agent reviews every result before you see it**. The reviewer uses the Space’s **New worker permissions**. Echo asks it to report findings and leave changes to the original worker. Choose **Supervised** if you want to approve commands and edits.
+
+**Maximum review rounds** is off by default. Turn it on and enter a positive whole number to limit review-and-fix passes. You can tighten the limit during a review. Raising it or turning it off applies to new reviews. A review already underway keeps its earlier limit.
+
+Echo opens a Review Action after a clean review or when the limit is reached. Inspect unresolved findings before deciding. Each additional pass can consume provider usage.
 
 ## Guide recurring choices
 
@@ -51,16 +59,18 @@ Review what Echo handled under **Actions → By Echo**. Edit, pause or remove a 
 
 ## Limit automatic work
 
-**Budgets** controls Orchestrator activity. A wake is one run of the Orchestrator.
+Use **Budgets** to limit Orchestrator activity. A wake is one run of the Orchestrator. On Alpha 12, Echo sets limits automatically. Starting with [schema 20](/docs/upgrade), all configurable budgets are off by default. Turn on a limit and enter a positive whole number to set a ceiling.
 
-| Control | Range | Reduce it when… |
+Wake limits count the last 60 minutes or 24 hours. If a limit is reached, Echo keeps queued updates and resumes as soon as a slot opens. Raising or disabling a limit immediately rechecks the queue. A workspace pause still requires **Resume**.
+
+| Control | Default | Turn it on when… |
 | --- | --- | --- |
-| **Wakes / hour** | 1–240 | A burst of changes triggers too many runs. |
-| **Wakes / day** | 1–2,000 | You want a daily ceiling on coordination. |
-| **Follow-ups cap** | 1–25 | A worker keeps receiving nudges without making progress. |
-| **Tool calls / wake** | 1–250 | Individual coordination runs do too much. |
+| **Wakes / hour** | Off | A burst of changes triggers too many runs. |
+| **Wakes / day** | Off | You want a daily ceiling on coordination. |
+| **Follow-ups cap** | Off | A worker keeps receiving nudges without making progress. |
+| **Tool calls / wake** | Off | Individual coordination runs do too much. |
 
-**Reset defaults** restores the Space budget defaults. These are counts of operations. Provider token limits, billing and optional [analysis limits](/docs/providers) are separate.
+Choose **Turn all off** to remove all limits for this Space. Root has separate controls under **Settings → Spaces → Root orchestrator budgets** for **Wakes / hour**, **Wakes / day** and **Tool calls / wake**. Provider token limits, billing and optional [analysis limits](/docs/providers) are separate.
 
 ## Schedule a recurring prompt
 

@@ -1,6 +1,7 @@
 // oxlint-disable effecttsgo/node-builtin-import -- The integration fixture creates and removes isolated, on-disk state synchronously.
 import * as DateTime from "effect/DateTime";
 import * as NodeChildProcess from "node:child_process";
+import { getEventListeners } from "node:events";
 import * as NodeFS from "node:fs";
 import * as NodeHttp from "node:http";
 import * as NodeOS from "node:os";
@@ -1624,9 +1625,11 @@ describe("WidgetSandbox hardening", () => {
     overrides: {
       readonly bridge?: WidgetHostBridge;
       readonly capabilities?: WidgetManifest["capabilities"];
+      readonly signal?: AbortSignal;
     } = {},
   ) =>
     sandbox.run({
+      ...(overrides.signal ? { signal: overrides.signal } : {}),
       slug: "hardening",
       manifest: BASE_MANIFEST,
       approvedCapabilities: overrides.capabilities ?? { echoRead: true },
@@ -1638,6 +1641,55 @@ describe("WidgetSandbox hardening", () => {
         "index.ts": `import { defineWidget, ui } from "@echo/widget-sdk";\n${source}`,
       },
     });
+
+  it("rejects a cancelled refresh before spawning a child", async () => {
+    const reason = new Error("Stopped");
+    const sandbox = new SubprocessWidgetSandbox({ execPath: "no-such-widget-runtime" });
+    await expect(run(sandbox, "", { signal: AbortSignal.abort(reason) })).rejects.toBe(reason);
+  });
+
+  it(
+    "stops a running refresh and its host requests without draining the queue",
+    processIntegration,
+    async () => {
+      const controller = new AbortController();
+      const reason = new Error("Stopped");
+      const requests: AbortSignal[] = [];
+      const sandbox = new SubprocessWidgetSandbox({
+        httpFetcher: (_url, _headers, signal) =>
+          new Promise((_resolve, reject) => {
+            requests.push(signal);
+            signal.addEventListener("abort", () => reject(reason), { once: true });
+            if (requests.length === 8) controller.abort(reason);
+          }),
+      });
+      await expect(
+        run(
+          sandbox,
+          `export default defineWidget({
+            async read(ctx) {
+              return Promise.all(Array.from({ length: 16 }, () => ctx.http!.get("https://93.184.216.34/")));
+            },
+            render() { return ui.empty("done"); },
+          });`,
+          { signal: controller.signal, capabilities: { http: ["https://93.184.216.34"] } },
+        ),
+      ).rejects.toBe(reason);
+      expect(requests).toHaveLength(8);
+      expect(requests.every((signal) => signal.aborted)).toBe(true);
+      expect(getEventListeners(controller.signal, "abort")).toHaveLength(0);
+    },
+  );
+
+  it("detaches the scheduler's abort listener on success", processIntegration, async () => {
+    const { signal } = new AbortController();
+    await run(
+      new SubprocessWidgetSandbox(),
+      `export default defineWidget({ async read() { return {}; }, render() { return ui.empty("done"); } });`,
+      { signal },
+    );
+    expect(getEventListeners(signal, "abort")).toHaveLength(0);
+  });
 
   it(
     "denies every permission by default and refuses to start without the permission model",

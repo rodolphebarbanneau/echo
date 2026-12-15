@@ -1,5 +1,11 @@
 import { epochMillis, nowIso } from "../time.ts";
-import { ActionStep, scopedThreadIdentityKey, workerThreadTitle } from "@echo/contracts";
+import {
+  ActionOption,
+  ActionStep,
+  actionSummaryContext,
+  scopedThreadIdentityKey,
+  workerThreadTitle,
+} from "@echo/contracts";
 import { redactCredentials } from "../redaction.ts";
 import { failedWorkerSummary, failedWorkerTitle } from "./actionTitles.ts";
 import { prepareWorkerEffect } from "./workerDispatch.ts";
@@ -7,7 +13,6 @@ import * as Schema from "effect/Schema";
 import type {
   Action,
   ActionKind,
-  ActionOption,
   SpaceId,
   EnvironmentId,
   EvidenceBlock,
@@ -17,7 +22,21 @@ import type {
 } from "@echo/contracts";
 import type { OrchestrationStore } from "../persistence/OrchestrationStore.ts";
 
+const approvalDecisions = [
+  "approve",
+  "acceptForSession",
+  "acceptAlways",
+  "reject",
+  "cancel",
+] as const;
+function approvalDecision(id: string) {
+  if (id === "accept") return "approve";
+  if (id === "decline") return "reject";
+  return approvalDecisions.find((decision) => decision === id);
+}
+
 const isActionSteps = Schema.is(Schema.Array(ActionStep));
+const isActionOptions = Schema.is(Schema.Array(ActionOption));
 
 /**
  * Deterministic Action creation, ranking, and external reconciliation.
@@ -81,58 +100,58 @@ export class ActionFactory {
     const reqKind = event.payload.kind === "approval" ? "approval" : "input";
     const steps =
       reqKind === "input" && isActionSteps(event.payload.steps) ? event.payload.steps : [];
-    const nativeOnly = event.payload.nativeOnly === true || event.payload.incomplete === true;
-    const userOnly = nativeOnly || event.payload.userOnly === true;
     const threadTitle = workerThreadTitle(String(event.payload.threadTitle ?? ""), event.threadId);
     const title =
       workerThreadTitle(String(event.payload.title ?? ""), event.threadId) ??
       (reqKind === "approval" ? "Worker needs approval" : "Worker needs input");
     const detail = redactCredentials(String(event.payload.detail ?? ""));
     const command = event.payload.command ? redactCredentials(String(event.payload.command)) : null;
-    const rawOptions = Array.isArray(event.payload.options)
-      ? (event.payload.options as ReadonlyArray<{ id: string; label: string; hint?: string }>)
-      : [];
+    const rawOptions = isActionOptions(event.payload.options) ? event.payload.options : [];
     const machine = redactCredentials(
       this.store.fleet.getEnvironment(event.environmentId)?.name ?? "the worker machine",
     );
     const background = event.payload.backgroundTask === true;
-    const diagnostic = nativeOnly && requestId.startsWith("waiting:");
 
-    const approvalLabel = (id: string, label: string) => {
-      const choice = rawOptions.find((o) => o.id === id);
-      return {
-        label: choice?.label ? redactCredentials(choice.label) : label,
-        ...(choice?.hint ? { hint: redactCredentials(choice.hint) } : {}),
-      };
-    };
+    // Never infer extra permission choices when the provider supplied a list.
+    // Unknown or ambiguous decisions require the original native card.
+    const offered: readonly ActionOption[] =
+      event.payload.options !== undefined
+        ? rawOptions
+        : [
+            { id: "approve", label: "Approve" },
+            { id: "reject", label: "Reject" },
+          ];
+    const decisions = offered.map((choice) => approvalDecision(choice.id));
+    const nativeOnly =
+      event.payload.nativeOnly === true ||
+      event.payload.incomplete === true ||
+      (reqKind === "approval" &&
+        (!offered.length ||
+          decisions.includes(undefined) ||
+          new Set(decisions).size !== offered.length));
+    const userOnly = nativeOnly || event.payload.userOnly === true;
+    const diagnostic = nativeOnly && requestId.startsWith("waiting:");
     const options: Array<ActionOption> =
       reqKind === "approval"
-        ? [
-            {
-              id: "approve",
-              ...approvalLabel("approve", "Approve"),
-              effect: {
-                kind: "answer_request",
-                environmentId: event.environmentId,
-                threadId: event.threadId,
-                requestId,
-                source,
-                decision: "approve",
+        ? approvalDecisions.flatMap((decision): ActionOption[] => {
+            const choice = offered[decisions.indexOf(decision)];
+            if (!choice) return [];
+            return [
+              {
+                id: decision,
+                label: redactCredentials(choice.label),
+                ...(choice.hint ? { hint: redactCredentials(choice.hint) } : {}),
+                effect: {
+                  kind: "answer_request",
+                  environmentId: event.environmentId,
+                  threadId: event.threadId!,
+                  requestId,
+                  source,
+                  decision,
+                },
               },
-            },
-            {
-              id: "reject",
-              ...approvalLabel("reject", "Reject"),
-              effect: {
-                kind: "answer_request",
-                environmentId: event.environmentId,
-                threadId: event.threadId,
-                requestId,
-                source,
-                decision: "reject",
-              },
-            },
-          ]
+            ];
+          })
         : rawOptions.map((o) => ({
             id: o.id,
             label: o.label,
@@ -161,20 +180,17 @@ export class ActionFactory {
           readAt: nowIso(),
         },
       });
-    } else if (detail) {
-      evidence.push({
-        kind: "excerpt",
-        title: "Worker request",
-        markdown: detail,
-        provenance: {
-          source: "t3_thread",
-          environmentId: event.environmentId,
-          threadId: event.threadId,
-          ...(event.runId === null ? {} : { runId: event.runId }),
-          readAt: nowIso(),
-        },
-      });
     }
+
+    const ask = event.payload.incomplete
+      ? "Loading worker request"
+      : background
+        ? redactCredentials(title)
+        : diagnostic
+          ? "Check the waiting worker in T3"
+          : userOnly
+            ? "Continue in the worker thread"
+            : redactCredentials(title);
 
     return this.store.actions.upsertAction("system:action_factory", {
       spaceId,
@@ -186,15 +202,7 @@ export class ActionFactory {
       dedupeKey: `${source}:${scopedThreadIdentityKey(event.environmentId, event.threadId)}:${requestId}`,
       kind: reqKind,
       rank: this.computeRank({ kind: reqKind, blocked: true }),
-      ask: event.payload.incomplete
-        ? "Loading worker request"
-        : background
-          ? redactCredentials(title)
-          : diagnostic
-            ? "Check the waiting worker in T3"
-            : userOnly
-              ? "Continue in the worker thread"
-              : redactCredentials(title),
+      ask,
       summary: event.payload.incomplete
         ? "Waiting for request details from the worker. You can also open its thread."
         : background
@@ -205,7 +213,7 @@ export class ActionFactory {
               " without a request. Open the thread to inspect it."
             : userOnly
               ? "This step can only be completed directly in T3. Echo will pick up the result automatically."
-              : detail || title,
+              : actionSummaryContext(detail, command ? [ask, command] : [ask], steps),
       options: userOnly || steps.length ? [] : options,
       steps: userOnly
         ? [

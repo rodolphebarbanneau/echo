@@ -136,23 +136,23 @@ export async function verifyTitleMenus(page: Page, base: string) {
   await editor.press("ControlOrMeta+a");
   await editor.press("Backspace");
   const orbitPath = page.getByRole("navigation", { name: "Orbit path" });
-  const openDefaultBoard = async (id: string | null) => {
+  const openOverview = async (id: string | null) => {
     await orbitPath.locator(`[data-echo-workspace="${id ?? "root"}"]`).click();
     const path = id ? "/echo/orbit/spaces/" + id : "/echo/orbit";
-    await page.waitForURL((url) => url.pathname === path && url.search === "?face=board");
+    await page.waitForURL((url) => url.pathname === path && url.search === "");
     await conversation.waitFor({ state: "hidden" });
-    await page.locator("[data-orbit-board-face]").waitFor();
+    await page.locator(id ? "[data-orbit-space-view]" : "[data-orbit-canvas]").waitFor();
     await page
       .locator("[data-orbit-faces]")
       .getByRole("button", {
-        name: "Board",
+        name: "Overview",
         pressed: true,
         exact: true,
       })
       .waitFor();
   };
-  await openDefaultBoard(spaceId);
-  // Opening the conversation over this same board must still let the scope dismiss it.
+  await openOverview(spaceId);
+  // Opening the conversation over this same overview must still let the scope dismiss it.
   const viewport = page.viewportSize()!;
   await page.setViewportSize({ width: 390, height: 844 });
   await launcher.click();
@@ -161,12 +161,12 @@ export async function verifyTitleMenus(page: Page, base: string) {
   await shot(page, "02-orbit-space-return-phone");
   await orbitPath.locator(`[data-echo-workspace="${spaceId}"]`).click();
   await conversation.waitFor({ state: "hidden" });
-  await page.locator("[data-orbit-board-face]").waitFor();
+  await page.locator("[data-orbit-space-view]").waitFor();
   await page.setViewportSize(viewport);
   await launcher.click();
   await chat.locator('[contenteditable="true"]:focus').waitFor();
-  await openDefaultBoard(spaceId);
-  await openDefaultBoard(null);
+  await openOverview(spaceId);
+  await openOverview(null);
   await page.goto(base + "/echo");
   await sidebar.locator('[data-sidebar-section="spaces"]').waitFor();
   console.log(

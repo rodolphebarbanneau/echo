@@ -1,7 +1,6 @@
 import type {
   Action,
   ActionId,
-  ProjectId,
   EnvironmentId,
   FleetEvent,
   FleetEventId,
@@ -17,13 +16,13 @@ import { workerThreadTitle } from "@echo/contracts";
 import { sha256Hex } from "../recordIdentity.ts";
 import type { OrchestrationStore } from "../persistence/OrchestrationStore.ts";
 import { epochMillis, isoAt, nowIso } from "../time.ts";
-import { isPrivateSetup, redactCredentials } from "../redaction.ts";
+import { redactCredentials } from "../redaction.ts";
 import { cutUtf16Safe } from "../mcp/mcpResponseBudget.ts";
 import { eventById } from "./WorkerJobs.ts";
 import type { WorkerJob, WorkerJobs } from "./WorkerJobs.ts";
 import type { analyzeEvidence } from "./WorkerAnalysis.ts";
-import { itemKey, unsafeCandidate, type ReportItem, parseWorkerReport } from "./WorkerReport.ts";
-import { proposeAssistance } from "./ActionProposals.ts";
+import { itemKey, type ReportItem, parseWorkerReport } from "./WorkerReport.ts";
+import { routeWorkerDecisions } from "./WorkerDecisions.ts";
 import { RootRoutes, type RouteOptions } from "./RootRoutes.ts";
 import { decisionState } from "./WorkerDependencies.ts";
 import { correctCandidates } from "./WorkerCorrections.ts";
@@ -198,9 +197,7 @@ export class WorkerInbox {
       }
       const mapped = stopped
         ? merged
-        : merged.map((item) =>
-            item.disposition ? item : this.routeItem(spaceId, event, details, id, item),
-          );
+        : routeWorkerDecisions(this.store, spaceId, environmentId, threadId, details, id, merged);
       if (previous) this.history(previous);
       this.store.commit(
         "system:worker_report",
@@ -260,160 +257,6 @@ export class WorkerInbox {
       )
       .run(row.id, row.revision, row.items_json, row.source_event_id, nowIso());
   }
-  private routeItem(
-    spaceId: SpaceId,
-    event: FleetEvent,
-    details: Report,
-    id: string,
-    item: ReportItem,
-  ): ReportItem {
-    const { environmentId, threadId, runId } = event;
-    if (
-      !threadId ||
-      !runId ||
-      item.kind === "review" ||
-      item.kind === "task" ||
-      unsafeCandidate.test([item.text, ...(item.options ?? [])].join(" "))
-    )
-      return item;
-    const checkIds = details.checkIds;
-    const owner = this.store.getThreadAssignment(environmentId, threadId)!;
-    const privateStep = isPrivateSetup(
-      [item.text, ...(item.options ?? []), item.recommendation?.rationale ?? ""].join("\n"),
-    );
-    let action: Action | undefined;
-    if (privateStep) {
-      const projectId = details.projectId as ProjectId | null;
-      if (projectId && this.store.hasSpaceProject(spaceId, environmentId, projectId)) {
-        try {
-          const proposal = proposeAssistance(
-            this.store,
-            "system:worker_report",
-            spaceId,
-            environmentId,
-            projectId,
-            "Help the user complete private setup for " +
-              details.title +
-              ". Keep credentials in the user's browser.",
-            checkIds[0],
-          );
-          action = this.store.actions.getAction(proposal.actionId) ?? undefined;
-        } catch {
-          /* Always retain the manual path when assistance is unavailable. */
-        }
-      }
-    }
-    if (!action) {
-      if (!privateStep && item.kind !== "decision") return item;
-      const key =
-        "report-question:" +
-        sha256Hex(
-          JSON.stringify([
-            spaceId,
-            environmentId,
-            threadId,
-            owner.revision,
-            details.projectId,
-            details.checks,
-            itemKey(item.kind, item.text, item.options),
-            item.allowCustom,
-          ]),
-        );
-      const prior = this.db
-        .prepare("SELECT id FROM action WHERE dedupe_key GLOB ? ORDER BY rowid DESC LIMIT 1")
-        .get(key + ":*");
-      const native = this.store.actions
-        .pendingNativeRequests(environmentId, threadId)
-        .find(
-          (a) =>
-            a.spaceId === spaceId && itemKey("decision", a.ask) === itemKey("decision", item.text),
-        );
-      const closed = item.allowCustom === false && !!item.options?.length && !privateStep;
-      action =
-        native ??
-        (prior && this.store.actions.getAction(prior.id as ActionId)) ??
-        this.store.actions.upsertAction("system:worker_report", {
-          spaceId,
-          checkId: checkIds.length === 1 ? checkIds[0]! : null,
-          environmentId,
-          threadId,
-          source: "engine",
-          sourceRef: id,
-          dedupeKey: key + ":" + id,
-          kind: privateStep ? "review" : "input",
-          rank: 12,
-          ask: privateStep ? "Complete private setup for " + details.title : item.text,
-          summary: privateStep
-            ? "Open the worker on its machine and sign in privately. Never paste passwords or verification codes into Echo."
-            : details.title + " · " + details.summary,
-          options: closed
-            ? []
-            : privateStep
-              ? [
-                  { id: "ready", label: "Setup complete, verify access" },
-                  { id: "dismiss", label: "Stop here" },
-                ]
-              : (item.options ?? []).map((label, i) => ({ id: "choice-" + i, label })),
-          steps: closed
-            ? [
-                {
-                  id: "decision",
-                  kind: "choice",
-                  heading: "Choose an option",
-                  question: item.text,
-                  allowCustomAnswer: false,
-                  choices: item.options!.map((label, i) => ({
-                    label,
-                    ...(i === item.recommendation?.index
-                      ? { recommended: true, hint: item.recommendation.rationale }
-                      : {}),
-                  })),
-                },
-              ]
-            : [],
-          recommendation:
-            !closed && !privateStep && item.recommendation
-              ? {
-                  optionId: "choice-" + item.recommendation.index,
-                  rationale: item.recommendation.rationale,
-                }
-              : null,
-          evidence: privateStep
-            ? []
-            : [
-                {
-                  kind: "excerpt",
-                  title: details.title,
-                  markdown: details.summary,
-                  provenance: {
-                    source: "t3_thread",
-                    environmentId,
-                    threadId,
-                    runId,
-                    readAt: nowIso(),
-                  },
-                },
-              ],
-          effect: null,
-          status: "open",
-          snoozedUntil: null,
-          resolvedBy: null,
-          resolution: null,
-          undo: null,
-          resolvedAt: null,
-        });
-    }
-    return {
-      ...item,
-      disposition: {
-        kind: "action",
-        reference: action.id,
-        reason: "Linked decision",
-        at: nowIso(),
-      },
-    };
-  }
-
   verificationCurrent(job: WorkerJob, checkId: GoalCheckId, afterProof = false) {
     const check = this.store.goals.getCheck(checkId);
     if (check?.status !== "active") return false;
@@ -480,6 +323,7 @@ export class WorkerInbox {
       return;
     const report = reportOf(row);
     const items = itemsOf(row);
+    const additional: ReportItem[] = [];
     const decisionIds = items
       .filter((i) => i.kind === "decision" || i.kind === "blocker")
       .map((i) => i.id);
@@ -501,8 +345,19 @@ export class WorkerInbox {
         continue;
       }
       if (entry.kind === "decision" || entry.kind === "blocker") decisionIds.push(entry.id);
-      items.push(this.routeItem(row.space_id, event, report, row.id, entry));
+      additional.push(entry);
     }
+    items.push(
+      ...routeWorkerDecisions(
+        this.store,
+        row.space_id,
+        row.environment_id,
+        row.thread_id,
+        report,
+        row.id,
+        additional,
+      ),
+    );
     // A requirement extracted by the second pass can be a prerequisite of a
     // task already found by the deterministic parser, in either sentence order.
     if (decisionIds.length)
@@ -649,10 +504,15 @@ export class WorkerInbox {
       truncated: report.truncated,
       checkIds: report.checkIds.slice(0, 3),
       outstanding: items.filter(isPending).map((i) => i.id),
-      decisions: items
-        .filter((i) => i.disposition?.kind === "action")
-        .slice(0, 4)
-        .map((i) => i.disposition?.reference),
+      decisions: [
+        ...new Set(
+          items.flatMap((i) =>
+            i.disposition?.kind === "action" && i.disposition.reference
+              ? [i.disposition.reference]
+              : [],
+          ),
+        ),
+      ].slice(0, 4),
       next: items
         .filter(isPending)
         .slice(0, 3)
@@ -734,7 +594,16 @@ export class WorkerInbox {
     return this.store.atomic(() => {
       const items = [
         ...keep,
-        ...added.map((item) => this.routeItem(spaceId, event, report, id, item)),
+        ...routeWorkerDecisions(
+          this.store,
+          spaceId,
+          row.environment_id,
+          row.thread_id,
+          report,
+          id,
+          added,
+          true,
+        ),
       ].map((item) =>
         !item.disposition &&
         item.kind === "task" &&
@@ -768,7 +637,7 @@ export class WorkerInbox {
     if (!outcome || outcome.kind === "deferred" || outcome.kind === "blocked") return "waiting";
     if (outcome.kind === "stopped") return "stopped";
     if (outcome.kind === "action")
-      return decisionState(this.store, row.space_id, outcome.reference);
+      return decisionState(this.store, row.space_id, outcome.reference, item.id);
     if (outcome.kind === "verification") {
       const check = this.store.goals.getCheck(outcome.reference as GoalCheckId);
       return check?.met &&
@@ -927,13 +796,16 @@ export class WorkerInbox {
         analysis: report.analysis ?? "not_required",
         ...(id ? this.analysisJob(row, report) : {}),
         outstanding: items.filter(isPending).length,
-        waiting: items.filter(
-          (i) =>
+        waiting: new Set(
+          items.flatMap((i) =>
             i.disposition?.kind === "action" &&
             ["open", "snoozed"].includes(
               this.store.actions.getAction(i.disposition.reference as ActionId)?.status ?? "",
-            ),
-        ).length,
+            )
+              ? [i.disposition.reference]
+              : [],
+          ),
+        ).size,
         handledAt: row.handled_at,
         attempts: row.attempts,
         outcome: report.outcome,
@@ -994,40 +866,71 @@ export class WorkerInbox {
     reason: string,
     reference?: string,
     revision?: number,
+    relatedItemIds: readonly string[] = [],
   ) {
     const row = this.row(spaceId, id);
     if (!row || !reason.trim()) throw new Error("A current worker result and reason are required.");
     const items = itemsOf(row);
     const item = items.find((i) => i.id === itemId);
     if (!item) throw new Error("Unknown report item.");
+    // A task waiting on a person's decision is not itself that decision.
+    // Keep it pending until the answer arrives, even if the caller used "action".
+    const dependency = item.kind === "task" || item.kind === "blocker";
+    if (kind === "action" && dependency) kind = "blocked";
+    // One report can contain many observations about the same decision.
+    // Batch only bookkeeping. Proof and execution receipts remain one-to-one.
+    const ids = new Set([itemId, ...relatedItemIds]);
+    const group = items.filter((candidate) => ids.has(candidate.id));
+    if (
+      relatedItemIds.length &&
+      (revision === undefined ||
+        ids.size !== relatedItemIds.length + 1 ||
+        group.length !== ids.size ||
+        !group.every((candidate) =>
+          kind === "handled"
+            ? candidate.kind === "review"
+            : kind === "blocked" && (candidate.kind === "task" || candidate.kind === "blocker"),
+        ))
+    )
+      throw new Error(
+        "Group distinct review items with handled or dependent tasks and blockers with blocked. Include the current revision.",
+      );
     const report = reportOf(row);
-    if (!isPending(item)) {
+    if (!group.every(isPending)) {
       if (
-        item.disposition?.kind === kind &&
-        item.disposition?.reference === reference &&
-        item.disposition.reason === cutUtf16Safe(redactCredentials(reason), 500)
+        item.disposition &&
+        group.every(
+          (candidate) =>
+            candidate.disposition?.kind === kind &&
+            candidate.disposition.reference === reference &&
+            candidate.disposition.reason === cutUtf16Safe(redactCredentials(reason), 500),
+        )
       )
-        return { itemId, disposition: item.disposition };
+        return { itemId, disposition: item.disposition, revision: row.revision };
       throw new Error("Disposition conflict. Read the current report.");
     }
     if (revision !== undefined && revision !== row.revision)
       throw new Error("Stale worker report. Read the current revision.");
-    if (needsAnalysis(item) && this.awaitingAnalysis(row))
+    if (group.some(needsAnalysis) && this.awaitingAnalysis(row))
       throw new Error("Wait for analysis before accounting for this item.");
     if (
       kind === "handled" &&
       (item.kind !== "review" ||
         reason.trim().length < 12 ||
         /^(?:handled|done|reviewed|checked|complete|ok)[.! ]*$/iu.test(reason.trim()) ||
-        (item.id === "review" &&
-          ((report.analysis && !["complete", "not_required"].includes(report.analysis)) ||
-            report.truncated ||
-            report.coverage === "missing" ||
-            report.coverage === "unavailable" ||
-            this.actionable(row, items).some((i) => i.id !== "review" && !i.disposition))))
+        (ids.has("review") &&
+          (this.actionable(row, items).some((i) => !ids.has(i.id) && !i.disposition) ||
+            (revision === undefined &&
+              (report.truncated ||
+                report.inconsistent ||
+                report.coverage !== "complete" ||
+                report.analysis === "incomplete" ||
+                report.analysis === "unavailable")))))
     )
       throw new Error(
-        "Link outstanding work or verify the missing evidence before closing review.",
+        item.kind !== "review"
+          ? "Link this item to a decision, its own delegation receipt or a verified check. Only reviews can be marked handled."
+          : "Link outstanding work first. For a partial report, inspect the source and include the latest revision and a specific reason. Closing review does not verify a Goal.",
       );
     if (kind === "deferred" && (item.deferrals ?? 0) >= 2)
       throw new Error("Deferral limit reached. Record a concrete dependency.");
@@ -1035,30 +938,47 @@ export class WorkerInbox {
       throw new Error("Reference the outcome for this item.");
     if (kind === "action" || kind === "blocked") {
       const action = this.store.actions.getAction(reference as ActionId);
-      if (
-        !action ||
-        action.spaceId !== spaceId ||
-        (action.status !== "open" && action.status !== "snoozed") ||
-        !(
-          (action.sourceRef === id &&
-            itemKey("decision", action.ask) === itemKey("decision", item.text)) ||
+      const currentDecision =
+        action &&
+        action.spaceId === spaceId &&
+        (action.status === "open" || action.status === "snoozed") &&
+        (!action.threadId ||
+          (action.environmentId &&
+            this.store.resolveThreadSpace(action.environmentId, action.threadId) === spaceId));
+      if (!currentDecision)
+        throw new Error("Choose a current open or snoozed Action in this Space.");
+      if (kind === "blocked" && dependency) {
+        if (
+          revision === undefined ||
+          reason.trim().length < 12 ||
+          action.dedupeKey.startsWith("worker-recovery:")
+        ) {
+          throw new Error(
+            "Use the current report revision and explain how this task depends on a pending decision. A recovery notice isn't a decision.",
+          );
+        }
+      } else {
+        const key = itemKey("decision", item.text);
+        const matches =
+          itemKey("decision", action.ask) === key ||
+          action.steps.some((step) => itemKey("decision", step.question) === key);
+        const sameSource =
+          action.sourceRef === id ||
           action.evidence.some(
-            (e) =>
-              e.provenance?.source === "t3_thread" &&
-              e.provenance.environmentId === row.environment_id &&
-              e.provenance.threadId === row.thread_id &&
-              e.provenance.runId === row.run_id &&
-              itemKey("decision", action.ask) === itemKey("decision", item.text),
+            ({ provenance }) =>
+              provenance?.source === "t3_thread" &&
+              provenance.environmentId === row.environment_id &&
+              provenance.threadId === row.thread_id &&
+              provenance.runId === row.run_id,
           ) ||
           (action.threadId === row.thread_id &&
             action.environmentId === row.environment_id &&
-            action.createdAt >= row.received_at &&
-            itemKey("decision", action.ask) === itemKey("decision", item.text))
-        ) ||
-        (action.threadId &&
-          this.store.resolveThreadSpace(action.environmentId!, action.threadId) !== spaceId)
-      )
-        throw new Error("Reference a decision in this Space.");
+            action.createdAt >= row.received_at);
+        if (!matches || !sameSource)
+          throw new Error(
+            "Use the Action for this exact question and worker run. For a dependent task use blocked with its current revision and the pending Action ID.",
+          );
+      }
     } else if (kind === "delegated") {
       const effect = this.db
         .prepare(`SELECT e.id,r.environment_id,r.thread_id,r.assignment_revision,r.run_id FROM effect_row e JOIN worker_operation o ON e.id=o.effect_id
@@ -1076,7 +996,9 @@ export class WorkerInbox {
           effect.run_id as RunId,
         )
       )
-        throw new Error("Reference a committed worker operation in this Space.");
+        throw new Error(
+          "Use the effect ID returned for this exact resultId and itemId after execution. A thread ID or a queued operation is not proof of delegation.",
+        );
     } else if (kind === "verification") {
       const check = this.store.goals.getCheck(reference as GoalCheckId);
       if (
@@ -1105,7 +1027,7 @@ export class WorkerInbox {
       ...(kind === "deferred" ? { until: isoAt(epochMillis() + 15 * 60_000) } : {}),
     };
     const updated = items.map((i) =>
-      i === item
+      ids.has(i.id)
         ? {
             ...i,
             disposition,
@@ -1114,16 +1036,20 @@ export class WorkerInbox {
         : i,
     );
     this.store.atomic(() => this.saveItems(row, updated, kind !== "deferred"));
-    return { itemId, disposition };
+    return { itemId, disposition, revision: row.revision + 1 };
+  }
+
+  private recoveryRows(spaceId: SpaceId, actionId: ActionId) {
+    return this.db
+      .prepare(`SELECT r.* FROM worker_result r
+      WHERE space_id=? AND EXISTS (SELECT 1 FROM json_each(r.items_json)
+        WHERE json_extract(value,'$.disposition.reference')=?)`)
+      .all(spaceId, actionId) as unknown as ResultRow[];
   }
 
   resume(action: Action) {
     if (!action.spaceId || !action.sourceRef) return;
-    const rows = this.db
-      .prepare(`SELECT r.* FROM worker_result r
-      WHERE space_id=? AND EXISTS (SELECT 1 FROM json_each(r.items_json)
-        WHERE json_extract(value,'$.disposition.reference')=?)`)
-      .all(action.spaceId, action.id) as unknown as ResultRow[];
+    const rows = this.recoveryRows(action.spaceId, action.id);
     let resumed = false;
     for (const row of rows) {
       if (!this.owns(row)) continue;
@@ -1304,6 +1230,7 @@ export class WorkerInbox {
   }
 
   recover() {
+    if (this.store.automationPause) return;
     this.reconcileDelegations();
     const rows = this.db
       .prepare(`SELECT r.* FROM worker_result r JOIN space s ON r.space_id=s.id LEFT JOIN wake w ON w.id=r.wake_id
@@ -1323,80 +1250,132 @@ export class WorkerInbox {
         this.schedule(row);
         continue;
       }
+      // The synthetic review marker is bookkeeping, not a user decision.
+      // Only retire that marker after two delivered reviews, never a task,
+      // an uncertain excerpt, a missing result or an outstanding Goal check.
+      const report = reportOf(row);
+      if (
+        pending.length === 1 &&
+        pending[0]?.id === "review" &&
+        report.nativeStatus === "completed" &&
+        (report.outcome === "completed" || report.outcome === "unverified") &&
+        report.coverage === "complete" &&
+        !report.truncated &&
+        !report.inconsistent &&
+        (report.analysis === "complete" || report.analysis === "not_required") &&
+        report.checkIds.length === 0 &&
+        itemsOf(row).every(
+          (item) =>
+            item.id === "review" ||
+            (item.disposition &&
+              ["action", "handled", "delegated", "verification", "stopped"].includes(
+                item.disposition.kind,
+              )),
+        )
+      ) {
+        this.saveItems(
+          row,
+          itemsOf(row).map((item) =>
+            item.id !== "review"
+              ? item
+              : {
+                  ...item,
+                  disposition: {
+                    kind: "handled",
+                    reason: "The complete report was delivered twice. No unlinked work remains.",
+                    at: nowIso(),
+                  },
+                },
+          ),
+        );
+        continue;
+      }
       const group = stalled.get(row.space_id) ?? [];
       group.push(row);
       stalled.set(row.space_id, group);
     }
     for (const [spaceId, group] of stalled)
       this.store.atomic(() => {
-        const first = group[0]!;
-        const single = group.length === 1;
+        // Consecutive runs often settle in separate polls. Append to the same
+        // pending recovery without resetting a user's snooze or their chat.
+        const existing = this.db
+          .prepare(
+            "SELECT id FROM action WHERE space_id=? AND source='engine' AND dedupe_key GLOB 'worker-recovery:*' AND status IN ('open','snoozed') ORDER BY rowid DESC LIMIT 1",
+          )
+          .get(spaceId);
+        const previous = existing && this.store.actions.getAction(existing.id as ActionId);
+        const prior = previous
+          ? this.recoveryRows(spaceId, previous.id).filter((row) => this.owns(row))
+          : [];
+        const reports = [...new Map([...prior, ...group].map((row) => [row.id, row])).values()];
+        const first = reports[0]!;
+        const single = reports.length === 1;
         const report = reportOf(first);
-        const summary = group
-          .slice(0, 5)
-          .map((row) => {
-            const pending = this.actionable(row);
-            const title = reportOf(row).title;
-            return (
-              title +
-              " · " +
-              pending.length +
-              " remaining\n" +
-              pending
-                .slice(0, 3)
-                .map((i) => "- " + cutUtf16Safe(i.text, 180))
-                .join("\n")
-            );
-          })
-          .join("\n\n");
-        const action = this.store.actions.upsertAction("system:worker_report", {
-          spaceId,
-          checkId: single ? (report.checkIds[0] ?? null) : null,
+        const update = {
+          checkId: single && report.checkIds.length === 1 ? report.checkIds[0]! : null,
           environmentId: single ? first.environment_id : null,
           threadId: single ? first.thread_id : null,
-          source: "engine",
           sourceRef: first.id,
-          dedupeKey:
-            "worker-recovery:" +
-            sha256Hex(JSON.stringify(group.map((row) => [row.id, row.wake_id, row.revision]))),
-          kind: "failed",
-          rank: 14,
           ask: single
-            ? "How should Echo continue “" + report.title + "”?"
-            : "Resume coordination for " + group.length + " worker reports?",
+            ? "Resume work on “" + report.title + "”?"
+            : "Resume work on " + reports.length + " worker reports?",
           summary:
-            "Echo couldn't finish coordinating the next steps. Resuming reviews the remaining work without repeating accepted commands.\n\n" +
-            summary +
-            (group.length > 5 ? "\nPlus " + (group.length - 5) + " more reports." : ""),
-          options: [
-            { id: "retry", label: "Resume coordination" },
-            { id: "dismiss", label: "Leave it here" },
-          ],
-          steps: [],
-          recommendation: null,
-          evidence: group.slice(0, 5).map((row) => ({
-            kind: "excerpt" as const,
-            title: reportOf(row).title,
-            markdown: this.actionable(row)
-              .slice(0, 8)
-              .map((item) => "- " + cutUtf16Safe(item.text, 240))
-              .join("\n"),
-            provenance: {
-              source: "t3_thread" as const,
-              environmentId: row.environment_id,
-              threadId: row.thread_id,
-              runId: row.run_id,
-              readAt: nowIso(),
-            },
-          })),
-          effect: null,
-          status: "open",
-          snoozedUntil: null,
-          resolvedBy: null,
-          resolution: null,
-          undo: null,
-          resolvedAt: null,
-        });
+            "The Orchestrator received the reports but left work unassigned. Resume to review the next steps without repeating previous commands." +
+            (reports.length > 5 ? " Showing 5 of " + reports.length + " reports." : ""),
+          evidence: reports.slice(0, 5).map((row) => {
+            const info = reportOf(row);
+            const items = itemsOf(row);
+            const outstanding = new Set(this.actionable(row, items));
+            const remaining = items.filter(
+              (item) =>
+                item.id !== "review" &&
+                (outstanding.has(item) ||
+                  (previous && item.disposition?.reference === previous.id)),
+            );
+            return {
+              kind: "excerpt" as const,
+              title: info.title,
+              markdown: remaining.length
+                ? remaining
+                    .slice(0, 8)
+                    .map((item) => "- " + cutUtf16Safe(item.text, 240))
+                    .join("\n")
+                : info.summary,
+              provenance: {
+                source: "t3_thread" as const,
+                environmentId: row.environment_id,
+                threadId: row.thread_id,
+                runId: row.run_id,
+                readAt: nowIso(),
+              },
+            };
+          }),
+        };
+        const action = previous
+          ? this.store.actions.updateAction("system:worker_report", { ...previous, ...update })
+          : this.store.actions.upsertAction("system:worker_report", {
+              ...update,
+              spaceId,
+              source: "engine",
+              dedupeKey:
+                "worker-recovery:" +
+                sha256Hex(JSON.stringify(group.map((row) => [row.id, row.wake_id, row.revision]))),
+              kind: "failed",
+              rank: 14,
+              options: [
+                { id: "retry", label: "Resume coordination" },
+                { id: "dismiss", label: "Leave it here" },
+              ],
+              steps: [],
+              recommendation: null,
+              effect: null,
+              status: "open",
+              snoozedUntil: null,
+              resolvedBy: null,
+              resolution: null,
+              undo: null,
+              resolvedAt: null,
+            });
         for (const row of group) {
           const items = itemsOf(row);
           const actionable = new Set(this.actionable(row, items));

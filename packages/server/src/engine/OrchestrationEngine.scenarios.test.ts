@@ -1,4 +1,5 @@
 // oxlint-disable effecttsgo/node-builtin-import -- The integration fixture creates and removes isolated, on-disk state synchronously.
+import { AutomationPausedError } from "../AutomationDispatches.ts";
 import { nowIso } from "../time.ts";
 import { buildWakeNotification } from "./WakePacket.ts";
 import * as Fs from "node:fs";
@@ -432,6 +433,100 @@ describe("Worker delivery boundaries", () => {
     expect(after.executedEffects).toHaveLength(0);
     expect(after.engine.store.actions.listActions({ status: "open" })).toHaveLength(1);
   });
+  function questionReport(grouped: boolean) {
+    const report = {
+      version: 1,
+      outcome: "partial",
+      summary: "Planning the release.",
+      changes: [],
+      verification: [],
+      evidence: [],
+      blockers: [],
+      nextSteps: [],
+      decisions: [
+        {
+          key: "region",
+          question: "Which region?",
+          allowCustom: false,
+          options: [
+            { key: "east", label: "East" },
+            { key: "west", label: "West" },
+          ],
+          evidenceKeys: [],
+        },
+        { key: "day", question: "Which day?", allowCustom: true, options: [], evidenceKeys: [] },
+      ].slice(0, grouped ? 2 : 1),
+    };
+    return "```echo-report\n" + JSON.stringify(report) + "\n```";
+  }
+
+  it("sends a mixed form with an extra note once after an offline retry", async () => {
+    const { h, db, shell, inbox } = await scenarioWorker(questionReport(true));
+    const { store } = h.engine;
+    const question = store.actions.listActions({ status: "open" })[0]!;
+    expect(question.steps).toMatchObject([
+      { kind: "choice", allowCustomAnswer: false },
+      { kind: "text" },
+    ]);
+    const [region, day] = question.steps;
+    const resolve = (choice: string) =>
+      h.engine.handleRpc(ADMIN_USER, ECHO_RPC_METHODS.actionsResolve, {
+        actionId: question.id,
+        mutationId: "release-" + choice,
+        resolution: {
+          answers: { [region!.id]: choice, [day!.id]: "Monday" },
+          note: "Use the morning window.",
+        },
+      });
+    const machine = store.fleet.getEnvironment(shell.environmentId)!;
+    store.fleet.saveEnvironment("test", { ...machine, status: "retrying" });
+    const read = vi.spyOn(inbox, "read");
+    await expect(resolve("North")).rejects.toMatchObject({ code: "invalid_input" });
+    await expect(resolve("West")).rejects.toThrow(/offline.*Nothing was sent.*try again/u);
+    expect(store.actions.getAction(question.id)?.status).toBe("open");
+    expect(db.prepare("SELECT count(*) n FROM action_delivery").get()?.n).toBe(0);
+    expect(h.executedEffects).toHaveLength(0);
+    store.fleet.saveEnvironment("test", machine);
+    await resolve("West");
+    await resolve("West");
+    expect(read).not.toHaveBeenCalled();
+    await expect.poll(() => h.executedEffects.length).toBe(1);
+    expect(h.executedEffects[0]?.payload).toMatchObject({
+      kind: "send_message",
+      message: expect.stringContaining("Which region? West\n- Which day? Monday"),
+    });
+    expect(h.executedEffects[0]?.payload).toMatchObject({
+      message: expect.stringContaining("Additional note: Use the morning window."),
+    });
+  });
+
+  it("requires a listed option on older closed report questions without steps", async () => {
+    const { h } = await scenarioWorker(questionReport(false));
+    const { actions } = h.engine.store;
+    const question = actions.listActions({ status: "open" })[0]!;
+    actions.updateAction("test", {
+      ...question,
+      steps: [],
+      options: [
+        { id: "choice-0", label: "East" },
+        { id: "choice-1", label: "West" },
+      ],
+    });
+    const resolve = (resolution: Record<string, unknown>) =>
+      h.engine.handleRpc(ADMIN_USER, ECHO_RPC_METHODS.actionsResolve, {
+        actionId: question.id,
+        resolution,
+      });
+    await expect(resolve({ note: "North" })).rejects.toMatchObject({ code: "invalid_input" });
+    await expect(resolve({ answers: { region: "North" } })).rejects.toMatchObject({
+      code: "invalid_input",
+    });
+    expect(actions.getAction(question.id)?.status).toBe("open");
+    expect(h.executedEffects).toHaveLength(0);
+    await resolve({ optionId: "choice-0" });
+    await expect.poll(() => h.executedEffects.length).toBe(1);
+  });
+
   it.each(["saved", "sending"] as const)(
     "reopens a database cut at %s without repeating an uncertain send",
     async (cut) => {
@@ -835,7 +930,7 @@ describe("OrchestrationEngine End-to-End Scenarios", () => {
         "implementation",
         "invented",
       ),
-    ).toThrow(/committed/);
+    ).toThrow(/effect ID returned for this exact resultId/);
     expect(() =>
       wakeDispatcher.inbox.account(space.id, second, mobile!, "handled", "Mobile already covered"),
     ).toThrow(/Link/);
@@ -1017,6 +1112,7 @@ describe("OrchestrationEngine End-to-End Scenarios", () => {
       reviewRound: 0,
     });
 
+    h.engine.store.updatePolicy("test", proj.id, { threadRuntimeMode: "auto-accept-edits" });
     // Work settles -> launches review round 1
     const r1 = await h.engine.reviewLoop.onThreadSettled({
       environmentId: "env_master" as EnvironmentId,
@@ -1028,6 +1124,7 @@ describe("OrchestrationEngine End-to-End Scenarios", () => {
     expect(r1.state).toBe("launched_review");
     expect(h.executedEffects.at(-1)?.payload).toMatchObject({
       title: "Review round 1 for “Database schema”",
+      runtimeMode: "auto-accept-edits",
     });
     expect(r1.round).toBe(1);
 
@@ -1043,6 +1140,7 @@ describe("OrchestrationEngine End-to-End Scenarios", () => {
       expect.objectContaining({ ask: "Sent round 1 review findings to the worker" }),
     );
 
+    h.engine.store.updatePolicy("test", proj.id, { threadRuntimeMode: "approval-required" });
     // Work thread settles again -> launches review round 2
     const r2 = await h.engine.reviewLoop.onThreadSettled({
       environmentId: "env_master" as EnvironmentId,
@@ -1051,6 +1149,7 @@ describe("OrchestrationEngine End-to-End Scenarios", () => {
       status: "completed",
     });
     expect(r2.state).toBe("launched_review");
+    expect(h.executedEffects.at(-1)?.payload).toMatchObject({ runtimeMode: "approval-required" });
     expect(r2.round).toBe(2);
 
     // Review round 2 returns REVIEW_CLEAN -> opens Review Action with live diff!
@@ -1328,6 +1427,209 @@ describe("OrchestrationEngine End-to-End Scenarios", () => {
     expect(h.revokedSessions).not.toContain("env_worker_a:worker_sess_99");
   });
 
+  it("preserves a saved answer when a pause interrupts validation before native dispatch", async () => {
+    const { h, db } = await scenarioWorker("Which region should we use?");
+    const { store, gateway } = h.engine;
+    const action = store.actions
+      .listActions({ status: "open" })
+      .find((a) => a.ask.includes("region"))!;
+    const original = gateway.executeEffect.bind(gateway);
+    Object.assign(gateway, {
+      executeEffect: async () => {
+        store.setAutomationPause("user", "interrupt");
+        throw new AutomationPausedError({ message: "Automation is paused." });
+      },
+    });
+    await h.engine.handleRpc(ADMIN_USER, ECHO_RPC_METHODS.actionsResolve, {
+      mutationId: "reply",
+      actionId: action.id,
+      resolution: { note: "EU west" },
+    });
+    const state = () => db.prepare("SELECT state FROM action_delivery").get()?.state;
+    await expect.poll(() => store.automationPause).toBe("interrupt");
+    await expect.poll(state).toBe("saved");
+    expect(
+      store.actions
+        .listActions({ status: "open" })
+        .filter((a) => a.dedupeKey.startsWith("delivery:")),
+    ).toEqual([]);
+    Object.assign(gateway, { executeEffect: original });
+    await h.engine.handleRpc(ADMIN_USER, ECHO_RPC_METHODS.orchestratorControlAutomation, {
+      mutationId: "resume",
+      operation: "resume",
+      pauseId: "interrupt",
+    });
+    await expect.poll(state).toBe("waiting");
+    expect(h.executedEffects).toHaveLength(1);
+  });
+
+  it("allows explicit review of a partial report without asserting proof", async () => {
+    const { space, db, id, report, inbox } = await scenarioWorker("Implemented.");
+    await expect.poll(() => report().analysis).not.toBe("pending");
+    db.prepare(
+      "UPDATE worker_result SET report_json=json_set(report_json,'$.coverage','truncated','$.truncated',json('true')) WHERE id=?",
+    ).run(id);
+    const reason = "Read the complete source and confirmed there are no other requests.";
+    expect(() => inbox.account(space.id, id, "review", "handled", reason)).toThrow(
+      /latest revision/,
+    );
+    inbox.account(space.id, id, "review", "handled", reason, undefined, report().revision);
+    expect(report().handledAt).toBeTruthy();
+  });
+
+  it("wakes a Goal enabled during a pause only when automation resumes", async () => {
+    const h = createScenarioHarness();
+    await h.engine.start();
+    const { store } = h.engine;
+    const space = store.createSpace({ actor: "test", name: "Team", color: "#222222" });
+    const goal = store.goals.createGoal({
+      actor: "test",
+      spaceId: space.id,
+      title: "Review the next step",
+      loopEnabled: false,
+    });
+    store.goals.createCheck({
+      actor: "test",
+      goalId: goal.id,
+      text: "Review it",
+      decider: "human",
+      verifierConfig: { kind: "none" },
+    });
+    const rpc = ECHO_RPC_METHODS.orchestratorControlAutomation;
+    await h.engine.handleRpc(ADMIN_USER, rpc, { mutationId: "hold", operation: "pause" });
+    const pauseId = store.automationPause;
+    await h.engine.handleRpc(ADMIN_USER, ECHO_RPC_METHODS.goalsUpdate, {
+      mutationId: "enable",
+      goalId: goal.id,
+      loopEnabled: true,
+    });
+    expect(h.orchestratorWakeCalls).toHaveLength(0);
+    expect(store.pendingWakes()).toHaveLength(0);
+    await h.engine.handleRpc(ADMIN_USER, rpc, { mutationId: "go", operation: "resume", pauseId });
+    await expect.poll(() => h.orchestratorWakeCalls.length).toBe(1);
+    expect(h.orchestratorWakeCalls[0]?.prompt).toContain(goal.id);
+  });
+
+  it("persists a pause across restart and sends queued work once on an explicit resume", async () => {
+    const folder = Fs.mkdtempSync(Path.join(Os.tmpdir(), "echo-pause-"));
+    cleanups.push(() => Fs.rmSync(folder, { recursive: true, force: true }));
+    const dbPath = Path.join(folder, "state.db");
+    const before = createScenarioHarness({ dbPath });
+    await before.engine.start();
+    const rpc = ECHO_RPC_METHODS.orchestratorControlAutomation;
+    await expect(
+      before.engine.handleRpc(READONLY_USER, rpc, { mutationId: "no", operation: "stop" }),
+    ).rejects.toMatchObject({ code: "insufficient_scope" });
+    await before.engine.handleRpc(ADMIN_USER, rpc, { mutationId: "hold", operation: "pause" });
+    const pauseId = before.engine.store.getSnapshot().automationPause;
+    expect(pauseId).toBeTruthy();
+    before.engine.wakeDispatcher.enqueueWake({ spaceId: null, reason: "queued", immediate: true });
+    expect(await before.engine.wakeDispatcher.flushScope(null)).toBeNull();
+    expect(before.orchestratorWakeCalls).toHaveLength(0);
+    before.engine.stop();
+    const after = createScenarioHarness({ dbPath });
+    await after.engine.start();
+    expect(after.engine.store.automationPause).toBe(pauseId);
+    after.engine.wakeDispatcher.restorePending();
+    await expect(
+      after.engine.handleRpc(ADMIN_USER, rpc, {
+        mutationId: "stale",
+        operation: "resume",
+        pauseId: "old",
+      }),
+    ).rejects.toMatchObject({ code: "conflict" });
+    expect(after.orchestratorWakeCalls).toHaveLength(0);
+    const resume = { mutationId: "go", operation: "resume", pauseId };
+    await after.engine.handleRpc(ADMIN_USER, rpc, resume);
+    await after.engine.handleRpc(ADMIN_USER, rpc, resume);
+    await expect.poll(() => after.orchestratorWakeCalls.length).toBe(1);
+    expect(after.engine.store.automationPause).toBeNull();
+  });
+
+  it("stops only current Echo threads and stays paused on a partial failure", async () => {
+    const { h, shell } = await scenarioWorker("Implemented.");
+    const root = "root-orchestrator" as ThreadId;
+    h.engine.store.setRootOrchestratorThreadId("test", root);
+    const active = { ...shell, status: "working" as const, activeRunId: shell.latestRunId };
+    h.setShells([
+      active,
+      { ...active, threadId: root },
+      {
+        ...shell,
+        threadId: "old-internal" as ThreadId,
+        projectId: "echo_internal_rotated" as ProjectId,
+        hasStopTargets: true,
+      },
+      { ...active, threadId: "unrelated" as ThreadId },
+    ]);
+    const seen: ThreadId[] = [];
+    Object.assign(h.engine.gateway, {
+      stopManagedThread: async (thread: GatewayThreadShell, _id: string, check: () => void) => {
+        check();
+        seen.push(thread.threadId);
+        if (thread.threadId === root) throw new Error("offline");
+      },
+    });
+    const rpc = ECHO_RPC_METHODS.orchestratorControlAutomation;
+    const request = { mutationId: "stop-everything", operation: "stop" };
+    const finish = h.engine.store.automationDispatches.begin();
+    const stopping = h.engine.handleRpc(ADMIN_USER, rpc, request);
+    await expect.poll(() => h.engine.store.automationPause).toBeTruthy();
+    expect(seen).toEqual([]);
+    finish();
+    const result = await stopping;
+    expect(result).toMatchObject({
+      paused: true,
+      pauseId: h.engine.store.automationPause,
+      interrupted: 2,
+      failures: [expect.any(String)],
+    });
+    await h.engine.handleRpc(ADMIN_USER, rpc, request);
+    expect(seen.sort()).toEqual([root, shell.threadId, "old-internal"].sort());
+    expect(h.engine.store.automationPause).toBeTruthy();
+    expect(await h.engine.wakeDispatcher.flushScope(null)).toBeNull();
+  });
+
+  it("links a dependent task to an open decision without treating the work as completed", async () => {
+    const { h, space, inbox, id, report } = await scenarioWorker(
+      "Add integration tests. Investigate intermittent CI failures. We still need a decision between 7 and 30 days for sessions.",
+    );
+    await expect.poll(() => report().analysis).toBe("complete");
+    const question = h.engine.store.actions
+      .listActions({ status: "open" })
+      .find((a) => a.ask.includes("30 days"))!;
+    const tasks = report().items.filter((i) => i.kind === "task");
+    expect(tasks).toHaveLength(2);
+    const task = tasks[0]!;
+    const other = tasks[1]!;
+    const why = "The tests depend on which timeout the user chooses.";
+    const revision = report().revision;
+    for (const invalid of [["review"], [other.id, task.id], ["unknown"]]) {
+      expect(() =>
+        inbox.account(space.id, id, task.id, "blocked", why, question.id, revision, invalid),
+      ).toThrow(/Group distinct/);
+      expect(report().revision).toBe(revision);
+    }
+    const result = inbox.account(space.id, id, task.id, "action", why, question.id, revision, [
+      other.id,
+    ]);
+    expect(result.disposition.kind).toBe("blocked");
+    expect(result.revision).toBe(revision + 1);
+    expect(
+      inbox.account(space.id, id, task.id, "blocked", why, question.id, revision, [other.id]),
+    ).toEqual(result);
+    expect(report().items.find((i) => i.id === other.id)?.disposition).toEqual(result.disposition);
+    expect(report().revision).toBe(result.revision);
+    expect(() => inbox.operationSource(space.id, id, task.id)).toThrow(/pending task/);
+    await h.engine.handleRpc(ADMIN_USER, ECHO_RPC_METHODS.actionsDismiss, {
+      mutationId: "no-tests",
+      actionId: question.id,
+    });
+    inbox.recover();
+    expect(report().items.find((i) => i.id === task.id)?.disposition?.kind).toBe("stopped");
+    expect(report().items.find((i) => i.id === other.id)?.disposition?.kind).toBe("stopped");
+  });
+
   it("retains a saved answer and opens delivery recovery without repeating an uncertain effect", async () => {
     const h = createScenarioHarness();
     await h.engine.start();
@@ -1400,12 +1702,17 @@ describe("OrchestrationEngine End-to-End Scenarios", () => {
   it.each([
     { source: "t3_request", decision: "approve" },
     { source: "t3_workflow", decision: "reject" },
+    { source: "t3_request", decision: "acceptForSession" },
+    { source: "t3_request", decision: "acceptAlways" },
+    { source: "t3_request", decision: "cancel" },
   ] as const)(
     "keeps $source permissions open until an explicit $decision",
     async ({ source, decision }) => {
       const h = createScenarioHarness();
       await h.engine.start();
       const environmentId = "env_master" as EnvironmentId;
+      const space = h.engine.store.createSpace({ actor: "test", name: "Team", color: "#222222" });
+      h.engine.store.addSpaceProject("test", space.id, environmentId, "t3p_1" as ProjectId);
       h.setShells([
         {
           environmentId,
@@ -1418,10 +1725,14 @@ describe("OrchestrationEngine End-to-End Scenarios", () => {
           pendingRequests: [
             {
               requestId: "req_ap_1",
+              runId: "request-run" as RunId,
               source,
               kind: "approval",
               title: "Run the build?",
               detail: "Approval required",
+              options: ["cancel", "decline", "acceptForSession", "acceptAlways", "accept"].map(
+                (id) => ({ id, label: id }),
+              ),
             },
           ],
           updatedAt: nowIso(),
@@ -1429,6 +1740,7 @@ describe("OrchestrationEngine End-to-End Scenarios", () => {
       ]);
       await h.engine.mirror.pollEnvironment(environmentId);
       const action = h.engine.store.actions.listActions({ status: "open" })[0]!;
+      expect(action.spaceId).toBe(space.id);
       expect(action.options.some((option) => option.recommended)).toBe(false);
       const resolve = (mutationId: string, resolution: Record<string, unknown>) =>
         h.engine.handleRpc(ADMIN_USER, ECHO_RPC_METHODS.actionsResolve, {
@@ -1436,17 +1748,20 @@ describe("OrchestrationEngine End-to-End Scenarios", () => {
           actionId: action.id,
           resolution,
         });
-      await expect(resolve("note", { note: "Wait" })).rejects.toThrow(/Approve or Reject/);
+      await expect(resolve("note", { note: "Wait" })).rejects.toThrow(/permissions offered/);
       await expect(resolve("answers", { answers: { choice: "approve" } })).rejects.toThrow(
-        /Approve or Reject/,
+        /permissions offered/,
       );
       await expect(resolve("mixed", { optionId: "approve", note: "No" })).rejects.toThrow(
-        /Approve or Reject/,
+        /permissions offered/,
       );
       expect(h.executedEffects).toHaveLength(0);
       expect(h.engine.store.actions.getAction(action.id)?.status).toBe("open");
 
       await resolve("explicit", { optionId: decision });
+      expect(
+        h.engine.store.database.db.prepare("SELECT run_id FROM action_delivery").get()?.run_id,
+      ).toBe("request-run");
       expect(h.executedEffects).toHaveLength(1);
       expect(h.executedEffects[0]?.payload).toMatchObject({
         kind: "answer_request",
@@ -1455,6 +1770,12 @@ describe("OrchestrationEngine End-to-End Scenarios", () => {
         decision,
       });
       expect(h.engine.store.actions.getAction(action.id)?.status).toBe("resolved");
+      await expect
+        .poll(
+          () =>
+            h.engine.store.database.db.prepare("SELECT state FROM action_delivery").get()?.state,
+        )
+        .toBe("completed");
     },
   );
 
@@ -2233,6 +2554,87 @@ it("never collects private worker setup in a freeform Action", async () => {
   }
   expect(h.executedEffects).toHaveLength(0);
 });
+it("only changes current worker permissions on an explicit authorized request", async () => {
+  const { h, space, shell } = await scenarioWorker("Implemented the requested changes.");
+  const { engine } = h;
+  const { environmentId, threadId } = shell;
+  const setWorkerRuntimeMode = vi.fn(async () => {});
+  Object.assign(engine.gateway, { setWorkerRuntimeMode });
+  h.setShells([{ ...shell, runtimeMode: "approval-required" }]);
+  await engine.mirror.pollEnvironment(environmentId);
+  const scope = { spaceId: space.id };
+  await engine.handleRpc(ADMIN_USER, ECHO_RPC_METHODS.policyUpdate, {
+    ...scope,
+    mutationId: "new-workers",
+    patch: { threadRuntimeMode: "full-access" },
+  });
+  expect(setWorkerRuntimeMode).not.toHaveBeenCalled();
+  await expect(
+    engine.handleRpc(ADMIN_USER, ECHO_RPC_METHODS.orchestratorWork, scope),
+  ).resolves.toMatchObject({
+    workers: [{ runtimeMode: "approval-required", canChangeRuntimeMode: true }],
+  });
+  await expect(
+    engine.handleRpc(READONLY_USER, ECHO_RPC_METHODS.orchestratorWork, scope),
+  ).resolves.toMatchObject({ workers: [{ canChangeRuntimeMode: false }] });
+  const assignmentRevision = engine.store.getThreadAssignment(environmentId, threadId)!.revision;
+  const request = {
+    ...scope,
+    environmentId,
+    threadId,
+    mutationId: "change-worker",
+    assignmentRevision,
+    expectedRuntimeMode: "approval-required",
+    runtimeMode: "full-access",
+  };
+  const method = ECHO_RPC_METHODS.orchestratorSetWorkerRuntimeMode;
+  await expect(engine.handleRpc(READONLY_USER, method, request)).rejects.toMatchObject({
+    code: "insufficient_scope",
+  });
+  await expect(
+    engine.handleRpc({ ...ADMIN_USER, scopes: [AuthSettingsWriteScope] }, method, request),
+  ).rejects.toMatchObject({ code: "insufficient_scope" });
+  await expect(
+    engine.handleRpc(ADMIN_USER, method, { ...request, runtimeMode: "bogus" }),
+  ).rejects.toMatchObject({ code: "invalid_input" });
+  await expect(
+    engine.handleRpc(ADMIN_USER, method, {
+      ...request,
+      assignmentRevision: assignmentRevision + 1,
+    }),
+  ).rejects.toMatchObject({ code: "conflict" });
+  h.setShells([{ ...shell, runtimeMode: "auto" }]);
+  await expect(engine.handleRpc(ADMIN_USER, method, request)).rejects.toMatchObject({
+    code: "conflict",
+  });
+  expect(setWorkerRuntimeMode).not.toHaveBeenCalled();
+  h.setShells([{ ...shell, runtimeMode: "approval-required" }]);
+  await engine.handleRpc(ADMIN_USER, method, request);
+  await engine.handleRpc(ADMIN_USER, method, request);
+  expect(setWorkerRuntimeMode).toHaveBeenCalledOnce();
+  expect(setWorkerRuntimeMode).toHaveBeenCalledWith(
+    expect.objectContaining({ threadId, environmentId }),
+    "full-access",
+    expect.stringMatching(/^cmd_echo_permissions_/),
+  );
+  expect(h.executedEffects).toHaveLength(0);
+
+  // A fresh pairing can retain the environment and thread IDs while replacing the session.
+  const poll = engine.gateway.pollShellDelta;
+  vi.spyOn(engine.gateway, "pollShellDelta").mockImplementationOnce(async (...args) => {
+    const snapshot = await poll(...args);
+    engine.store.fleet.saveEnvironment("test", {
+      ...engine.store.fleet.getEnvironment(environmentId)!,
+      sessionSecretRef: "replacement",
+    });
+    return snapshot;
+  });
+  await expect(
+    engine.handleRpc(ADMIN_USER, method, { ...request, mutationId: "replaced-session" }),
+  ).rejects.toMatchObject({ code: "conflict" });
+  expect(setWorkerRuntimeMode).toHaveBeenCalledOnce();
+});
+
 it("only dispatches explicit remote controls to a current, authorized worker run once", async () => {
   const h = createScenarioHarness();
   const { engine } = h;
@@ -2315,4 +2717,37 @@ it("only dispatches explicit remote controls to a current, authorized worker run
   await engine.handleRpc(ADMIN_USER, ECHO_RPC_METHODS.orchestratorControlWorker, control);
   expect(calls).toEqual(["stop/run"]);
   expect(stop).toHaveBeenCalledOnce();
+
+  const guidance = (mutationId: string) =>
+    engine.handleRpc(ADMIN_USER, ECHO_RPC_METHODS.orchestratorControlWorker, {
+      ...control,
+      operation: "guidance",
+      mutationId,
+      message: "Check the build.",
+    });
+  const started = Promise.withResolvers<void>();
+  const accepted = Promise.withResolvers<void>();
+  const send = vi.fn(async () => {
+    started.resolve();
+    await accepted.promise;
+  });
+  Object.assign(engine.gateway, { controlRemoteWorker: send });
+  const pending = guidance("send-guidance");
+  await started.promise;
+  expect(await store.automationDispatches.drain(10)).toBe(false);
+  accepted.resolve();
+  await pending;
+  expect(await store.automationDispatches.drain(10)).toBe(true);
+
+  const poll = engine.gateway.pollShellDelta;
+  vi.spyOn(engine.gateway, "pollShellDelta").mockImplementationOnce(async (...args) => {
+    const snapshot = await poll(...args);
+    store.setAutomationPause("user", "pause");
+    return snapshot;
+  });
+  await expect(guidance("paused-guidance")).rejects.toMatchObject({
+    code: "conflict",
+    reason: expect.stringContaining("paused"),
+  });
+  expect(send).toHaveBeenCalledOnce();
 });

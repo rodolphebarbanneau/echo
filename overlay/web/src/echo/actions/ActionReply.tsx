@@ -66,6 +66,8 @@ export function useActionDrafts(action: Action | null) {
   return {
     question,
     setQuestion,
+    clearSentQuestion: (sent: string) =>
+      setQuestion((current) => (current.trim() === sent ? "" : current)),
     answer,
     setAnswer,
     steps,
@@ -132,7 +134,7 @@ export function ActionReply({
   readonly drafts: ReturnType<typeof useActionDrafts>;
   readonly editor: ReturnType<typeof useStepWizard>["editor"];
   readonly asking: boolean;
-  readonly onToggle: () => void;
+  readonly onToggle: (() => void) | undefined;
   readonly sideChat: ActionSideChatController;
   readonly attachedNote: string | null;
   readonly busy: boolean;
@@ -142,18 +144,21 @@ export function ActionReply({
   const { activeHostEnvironmentId } = useEcho();
   const environmentId = activeHostEnvironmentId ?? action.environmentId;
   const step = asking ? null : editor;
-  const draft = asking ? drafts.question : (step?.text ?? drafts.answer);
+  // Keep the draft recoverable while showing the sent question only once, in the thread.
+  const draft = asking
+    ? sideChat.pendingQuestion === drafts.question.trim()
+      ? ""
+      : drafts.question
+    : (step?.text ?? drafts.answer);
   const edit = asking ? drafts.setQuestion : (step?.edit ?? drafts.setAnswer);
-  const disabled = busy || (asking && sideChat.loading);
+  const disabled = busy || (asking && (sideChat.loading || sideChat.paused));
   const submit = async () => {
     if (disabled) return;
     if (step) return step.advance();
     const text = draft.trim();
     if (!text) return;
     if (asking) {
-      if (await sideChat.submitQuestion(text)) {
-        drafts.setQuestion((current) => (current === draft ? "" : current));
-      }
+      await sideChat.submitQuestion(text);
     } else if (action.steps.length === 0) {
       await onAnswer(text);
     }
@@ -188,7 +193,13 @@ export function ActionReply({
             aria-label={asking ? "Question about this Action" : "Answer in your own words"}
             aria-describedby={step?.questionId}
             placeholder={
-              asking ? "Ask about it first…" : (step?.placeholder ?? "Answer in your own words…")
+              asking
+                ? sideChat.paused
+                  ? "Resume automation to ask a question."
+                  : sideChat.loading
+                    ? ""
+                    : "Ask about it first…"
+                : (step?.placeholder ?? "Answer in your own words…")
             }
             value={draft}
             disabled={disabled}
@@ -201,7 +212,7 @@ export function ActionReply({
                 event.preventDefault();
                 event.stopPropagation();
                 if (speech && speech.state.phase !== "idle") speech.cancel();
-                else if (asking) onToggle();
+                else if (asking) onToggle?.();
                 else event.currentTarget.blur();
               } else if (event.key === "Enter" && !event.shiftKey && !event.altKey) {
                 event.preventDefault();
@@ -213,11 +224,13 @@ export function ActionReply({
         </TextFieldDictationCover>
       </div>
       <div className="flex min-w-0 flex-nowrap items-center gap-2 overflow-visible px-2 pb-2">
-        <ActionModeToggle
-          asking={asking}
-          onToggle={onToggle}
-          disabled={busy || Boolean(speech?.blocksSubmission)}
-        />
+        {onToggle && (
+          <ActionModeToggle
+            asking={asking}
+            onToggle={onToggle}
+            disabled={busy || Boolean(speech?.blocksSubmission)}
+          />
+        )}
         <span className="flex-1" />
         {speech && orbit && !disabled && <OrbitDictation speech={speech} />}
         {speech && <TextFieldSpeechControls speech={speech} disabled={disabled} />}
@@ -251,11 +264,7 @@ export function ActionReply({
             onClick={() => void submit()}
             className="flex size-8 shrink-0 items-center justify-center rounded-full bg-message-action text-message-action-foreground shadow-xs outline-none transition-colors focus-visible:ring-2 focus-visible:ring-ring enabled:cursor-pointer hover:bg-message-action-hover disabled:pointer-events-none disabled:bg-foreground/12 disabled:text-muted-foreground disabled:shadow-none"
           >
-            {disabled ? (
-              <Spinner size="sm" />
-            ) : (
-              <ArrowUpIcon className="size-4" aria-hidden="true" />
-            )}
+            {busy ? <Spinner size="sm" /> : <ArrowUpIcon className="size-4" aria-hidden="true" />}
           </button>
         )}
       </div>

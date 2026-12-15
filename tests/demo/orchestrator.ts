@@ -26,6 +26,57 @@ export async function verifyOrchestratorHostLoss(
   );
 }
 
+export async function verifyRootBudgets(page: Page, base: string) {
+  await page.goto(base + "/settings/spaces#root-budgets");
+  const section = page.locator("#root-budgets");
+  const hourly = section.getByRole("switch", { name: "Root Wakes / hour", exact: true });
+  const reset = section.getByRole("button", { name: "Turn all off" });
+  await hourly.click();
+  await section.getByRole("button", { name: "Turn all off", disabled: false }).waitFor();
+  await page.reload();
+  await section.getByRole("switch", { name: "Limit Root Wakes / hour" }).waitFor();
+  await reset.click();
+  await section
+    .getByRole("switch", { name: "Root Wakes / hour", checked: false, disabled: false })
+    .waitFor();
+  await page.reload();
+  await hourly.waitFor();
+  assert.equal(await hourly.getAttribute("aria-checked"), "false");
+}
+
+export async function verifyWorkspacePause(page: Page, base: string) {
+  await page.goto(base + "/echo/orchestrator");
+  await page.getByRole("button", { name: "Orchestrator permissions", exact: true }).click();
+  const permissions = page.getByRole("dialog", { name: "Orchestrator permissions" });
+  await permissions.getByLabel("Space", { exact: true }).click();
+  await page.getByRole("option", { name: "Loftline", exact: true }).click();
+  await permissions.getByRole("switch", { name: "Automate routine worker tasks" }).waitFor();
+  await permissions.getByLabel("New worker permissions", { exact: true }).click();
+  await page.getByRole("option", { name: /^Supervised/ }).waitFor();
+  await page.keyboard.press("Escape");
+  await permissions.getByRole("button", { name: "Done" }).click();
+  await permissions.waitFor({ state: "hidden" });
+  const control = page.locator("[data-echo-automation-control]:visible");
+  await control.click();
+  await page.locator('[data-echo-automation-action="pause"]').click();
+  const paused = page.locator('[role="status"][data-echo-automation-paused]:visible');
+  await paused.waitFor();
+  await page.goto(base + "/echo/orbit");
+  await paused.waitFor();
+  await paused.getByRole("button", { name: "Stop all", exact: true }).click();
+  const dialog = page.getByRole("alertdialog");
+  await dialog.getByRole("button", { name: "Cancel" }).click();
+  await dialog.waitFor({ state: "hidden" });
+  await paused.getByRole("button", { name: "Resume", exact: true }).click();
+  await paused.waitFor({ state: "hidden" });
+  await page.reload();
+  await page.locator("[data-orbit-topbar]").waitFor();
+  assert.equal(await paused.count(), 0);
+  console.log(
+    "Verified workspace pause from the Orchestrator, persistent state in Orbit, Stop all confirmation and resume.",
+  );
+}
+
 /** A lost event stream leaves the snapshot usable. Only the visible conversation shows the warning. */
 export async function verifyOrchestratorOffline(page: Page, base: string) {
   const events = "**/api/echo/events*";
@@ -74,6 +125,7 @@ export async function verifyOrchestratorOffline(page: Page, base: string) {
 }
 
 export async function verifyOrchestratorHeader(header: Locator) {
+  await header.getByRole("button", { name: "Orchestrator permissions", exact: true }).waitFor();
   const status = header.getByRole("button", { name: /waiting on you/ });
   await status.waitFor();
   assert(

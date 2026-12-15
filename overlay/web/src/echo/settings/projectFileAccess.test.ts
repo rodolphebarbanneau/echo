@@ -113,4 +113,77 @@ describe("Project file access editor", () => {
       policy: { wholeProject: false, locations },
     });
   });
+
+  it("supports default linked-project read access, one-click opt-out, narrowing and moved-root reapproval", () => {
+    const pinnedDefault: ProjectAccess = {
+      ...access,
+      source: "default",
+      policy: { wholeProject: true, locations: [] },
+    };
+    expect(accessMode(pinnedDefault.policy)).toBe("whole");
+    expect(prepareFileAccess(pinnedDefault, "whole", [], "")).toBeNull();
+    expect(prepareFileAccess(pinnedDefault, "off", [], "")).toEqual({
+      expectedRevision: "approved",
+      workspaceRoot: null,
+      projectCreatedAt: null,
+      policy: { wholeProject: false, locations: [] },
+    });
+    expect(
+      prepareFileAccess(pinnedDefault, "locations", [{ kind: "file", path: "README.md" }], ""),
+    ).toEqual({
+      expectedRevision: "approved",
+      workspaceRoot: "/project",
+      projectCreatedAt: access.projectCreatedAt,
+      policy: { wholeProject: false, locations: [{ kind: "file", path: "README.md" }] },
+    });
+
+    const unpinnedDefault: ProjectAccess = {
+      ...pinnedDefault,
+      approvedRoot: null,
+      revision: null,
+    };
+    expect(prepareFileAccess(unpinnedDefault, "whole", [], "")).toBeNull();
+    expect(prepareFileAccess(unpinnedDefault, "off", [], "")).toEqual({
+      expectedRevision: null,
+      workspaceRoot: null,
+      projectCreatedAt: null,
+      policy: { wholeProject: false, locations: [] },
+    });
+
+    const movedDefault: ProjectAccess = {
+      ...pinnedDefault,
+      workspaceRoot: "/moved",
+      orchestrator: { status: "inaccessible", reason: "Project moved" },
+    };
+    expect(prepareFileAccess(movedDefault, "whole", [], "")).toEqual({
+      expectedRevision: "approved",
+      workspaceRoot: "/moved",
+      projectCreatedAt: access.projectCreatedAt,
+      policy: { wholeProject: true, locations: [] },
+    });
+
+    // Admins can still opt out even when the machine is offline or lacks filesystem:read.
+    const unauthorizedMachine: ProjectAccess = {
+      ...pinnedDefault,
+      machine: { ...access.machine, canReadFiles: false, fileReaderAvailable: false },
+      orchestrator: { status: "inaccessible", reason: "Enable Read project files" },
+    };
+    expect(prepareFileAccess(unauthorizedMachine, "off", [], "")).toEqual({
+      expectedRevision: "approved",
+      workspaceRoot: null,
+      projectCreatedAt: null,
+      policy: { wholeProject: false, locations: [] },
+    });
+    expect(
+      prepareFileAccess(
+        unauthorizedMachine,
+        "locations",
+        [{ kind: "file", path: "README.md" }],
+        "",
+      ),
+    ).toBeNull();
+
+    const viewer = { ...pinnedDefault, user: { ...access.user, canManage: false } };
+    expect(prepareFileAccess(viewer, "off", [], "")).toBeNull();
+  });
 });

@@ -1,5 +1,9 @@
-import type { SpaceId, LearnedRule, SpacePolicy } from "@echo/contracts";
+import type { SpaceId, LearnedRule, RootBudgets, SpacePolicy } from "@echo/contracts";
 import type { EchoClientState } from "../sync/changeFeed.ts";
+
+export function selectRootBudgets(state: EchoClientState): RootBudgets {
+  return state.rootBudgets;
+}
 
 export function selectSpacePolicy(state: EchoClientState, spaceId: SpaceId): SpacePolicy | null {
   return state.policies.get(spaceId) ?? null;

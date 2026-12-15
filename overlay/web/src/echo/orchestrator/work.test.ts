@@ -21,6 +21,12 @@ import {
   workerKey,
 } from "./work";
 import { registerWorkerNavigation, routeWorkerChild } from "./workerNavigation";
+import {
+  permissionChanges,
+  permissionKey,
+  withSavedMode,
+  workerModeRestrictions,
+} from "./workerPermissions";
 
 const spaceId = "alpha" as SpaceId;
 const otherSpace = "bravo" as SpaceId;
@@ -72,6 +78,84 @@ const work: OrchestratorWork = {
   pendingReports: 0,
   pendingReviews: 0,
 };
+
+it("applies permission changes only to the current eligible workers and their exact assignments", () => {
+  const first = {
+    ...worker,
+    settled: false,
+    canChangeRuntimeMode: true,
+    assignmentRevision: 0,
+    runtimeMode: "approval-required" as const,
+  };
+  const second = { ...first, environmentId: otherMachine };
+  const changes = permissionChanges(
+    [
+      first,
+      second,
+      { ...first, settled: true },
+      { ...first, managed: false },
+      { ...first, runtimeMode: "auto" },
+      { ...first, canChangeRuntimeMode: false },
+      { ...first, status: "offline" },
+      { ...worker, settled: false },
+    ],
+    "auto",
+  );
+  expect(changes.map(({ payload }) => payload)).toEqual(
+    [environmentId, otherMachine].map((machine) => ({
+      spaceId,
+      threadId,
+      environmentId: machine,
+      assignmentRevision: 0,
+      expectedRuntimeMode: "approval-required",
+      runtimeMode: "auto",
+    })),
+  );
+  expect(permissionKey(first)).not.toBe(permissionKey(second));
+  expect(permissionKey(first)).not.toBe(permissionKey({ ...first, assignmentRevision: 1 }));
+  const saved = new Map([
+    [permissionKey(first), { updatedAt: first.updatedAt, runtimeMode: "auto" as const }],
+  ]);
+  expect(withSavedMode({ ...first }, saved).runtimeMode).toBe("auto");
+  expect(withSavedMode(second, saved).runtimeMode).toBe("approval-required");
+  expect(withSavedMode({ ...first, assignmentRevision: 1 }, saved).runtimeMode).toBe(
+    "approval-required",
+  );
+  const refreshed = {
+    ...first,
+    updatedAt: "2026-01-03T00:01:00Z",
+    runtimeMode: "full-access" as const,
+  };
+  expect(withSavedMode(refreshed, saved).runtimeMode).toBe("full-access");
+  const canApply = (target: { environmentId: EnvironmentId }) =>
+    target.environmentId === otherMachine;
+  expect(
+    permissionChanges([first, second], "auto", canApply).map((change) => change.worker),
+  ).toEqual([second]);
+});
+
+it("reports partial support across machines and blocks unavailable modes on a single worker", () => {
+  const unrestricted = { name: "Desktop", machineDenial: undefined, supported: undefined };
+  const restricted = { ...unrestricted, name: "Laptop", machineDenial: "Supervised only" };
+  const fallback = { ...unrestricted, name: "Remote", supported: ["approval-required"] as const };
+  expect(
+    workerModeRestrictions("auto", [restricted, unrestricted, fallback], "Provider fallback"),
+  ).toEqual({
+    disabled: false,
+    warning: "Laptop · Supervised only\nRemote · Provider fallback",
+  });
+  expect(workerModeRestrictions("auto", [restricted, fallback], "Provider fallback").disabled).toBe(
+    true,
+  );
+  expect(workerModeRestrictions("auto", [fallback], "Provider fallback")).toEqual({
+    disabled: true,
+    warning: "Provider fallback",
+  });
+  expect(workerModeRestrictions("approval-required", [fallback], "Provider fallback")).toEqual({
+    disabled: false,
+    warning: "",
+  });
+});
 
 it("keeps decisions, pending work and reports scoped to both the machine and current space", () => {
   const action = {

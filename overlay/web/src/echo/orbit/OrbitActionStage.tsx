@@ -1,7 +1,7 @@
 import { ActionKindGlyph } from "../actions/ActionKindGlyph";
 import { ActionImpact } from "../actions/ActionImpact";
 import { useActionQueue } from "../actions/useActionOrigin";
-import { ActionContinuation } from "../actions/ActionContinuation";
+import { ActionContinuation, DeliverySource } from "../actions/ActionContinuation";
 import { OrbitScopeIcon } from "./OrbitScopeIcon";
 import {
   ECHO_RPC_METHODS,
@@ -38,7 +38,6 @@ import {
   formatSnoozedUntilLabel,
   acceptsActionReply,
   actionDecision,
-  canAskAboutDecision,
   canReopenAction,
   resolveRecommendedOptionId,
   type SnoozePreset,
@@ -50,6 +49,7 @@ import {
   useActionSideChat,
 } from "../actions/AskFirst";
 import { ActionDecisionPanel } from "../actions/ActionDecisionPanel";
+import { useActionPermissions } from "../actions/useActionPermissions";
 import { ActionModeToggle, ActionReply, useActionDrafts } from "../actions/ActionReply";
 import { FloatingComposerSurface } from "../orchestrator/FloatingComposerSurface";
 import { attachComposerOverlay } from "../components/composerOverlay";
@@ -90,7 +90,11 @@ import {
   type OrbitWorldModel,
 } from "./orbitTypes";
 
-function useOrbitActionSession(actionId: ActionId | null) {
+function useOrbitActionSession(
+  actionId: ActionId | null,
+  onAnswered: (question: string) => void,
+  canSaveRule: boolean,
+) {
   const { activeHostEnvironmentId } = useEcho();
   const [attachedNote, setAttachedNote] = useState<string | null>(() => {
     if (!actionId) return null;
@@ -106,6 +110,7 @@ function useOrbitActionSession(actionId: ActionId | null) {
     actionId,
     attachedNote,
     onAttachNote: setAttachedNote,
+    onAnswered,
   });
 
   const focusRuleInput = () => {
@@ -125,7 +130,7 @@ function useOrbitActionSession(actionId: ActionId | null) {
   const validateRuleSelection = (
     targetAction: Action,
   ): { readonly ok: boolean; readonly text: string } => {
-    if (actionDecision(targetAction) || !saveRule || targetAction.spaceId === null) {
+    if (!saveRule || !canSaveRule) {
       return { ok: true, text: "" };
     }
     const resolvedRule =
@@ -222,9 +227,14 @@ function OrbitActionStageContent({
 }: OrbitActionStageProps) {
   const { state, mutate } = useEcho();
   const t3Threads = useT3ThreadShells();
-  const actionSession = useOrbitActionSession(action?.id ?? null);
-  const [asking, setAsking] = useState(false);
   const drafts = useActionDrafts(action);
+  const { canAsk, canSaveRule, canSavePermission } = useActionPermissions(action);
+  const actionSession = useOrbitActionSession(
+    action?.id ?? null,
+    drafts.clearSentQuestion,
+    canSaveRule,
+  );
+  const [asking, setAsking] = useState(false);
   const queue = useActionQueue(action, "orbit", world.clusters);
   const wizardRef = useRef<HTMLDivElement>(null);
 
@@ -288,7 +298,6 @@ function OrbitActionStageContent({
 
   const isOpenAction = action !== null && action.status === "open";
   const decision = actionDecision(action);
-  const canAsk = isOpenAction && canAskAboutDecision(decision);
   const hasSteps = action !== null && action.steps.length > 0;
   const showDecision = Boolean(decision || hasSteps);
   const hasOptions = action !== null && action.options.length > 0;
@@ -331,7 +340,7 @@ function OrbitActionStageContent({
           ? { sideChatNote: actionSession.attachedNote }
           : {}),
       };
-      await mutate<Action>(ECHO_RPC_METHODS.actionsResolve, {
+      const saved = await mutate<Action>(ECHO_RPC_METHODS.actionsResolve, {
         actionId: targetAction.id,
         resolution,
         ...(ruleCheck.text ? { saveRuleText: ruleCheck.text } : {}),
@@ -342,12 +351,12 @@ function OrbitActionStageContent({
       drafts.clearAnswer();
       setPickingOptionId(null);
 
-      if (decision) {
-        toastManager.add({
-          title: "Decision recorded",
-          description: targetAction.ask,
-          type: "success",
-        });
+      if (!canReopenAction(saved)) {
+        toastManager.add(
+          saved.deliveryId
+            ? { title: "Answer saved", description: "Echo is tracking delivery to the worker." }
+            : { title: "Decision recorded", description: targetAction.ask, type: "success" },
+        );
         queue.advance();
         return;
       }
@@ -398,7 +407,8 @@ function OrbitActionStageContent({
     !isOpenAction || !!decision || busy || background || asking,
     (target, answers) => resolveAction(target, { answers }),
   );
-  const showComposer = canAsk && (asking || (!decision && (!hasSteps || wizard.editor !== null)));
+  const showComposer =
+    isOpenAction && ((canAsk && asking) || (!decision && (!hasSteps || wizard.editor !== null)));
 
   const pickOptionWithBeat = (targetAction: Action, optionId: string) => {
     if (busy || pickingOptionId !== null) return;
@@ -753,6 +763,7 @@ function OrbitActionStageContent({
   const showSpine = !metrics.turn && metrics.W >= 1080;
   const stacked = metrics.turn || metrics.W < 720;
   const resolved = formatActionResolution(action);
+  const summary = actionDetailSummary(action);
 
   const recommendedOption = recommendedOptionId
     ? (action.options.find((o) => o.id === recommendedOptionId) ?? null)
@@ -969,14 +980,16 @@ function OrbitActionStageContent({
                     style={{ padding: "2px 6px" }}
                   >
                     <MessageSquareIcon className="size-3 shrink-0" />
-                    <span className="max-w-[180px] truncate">{threadTitle}</span>
+                    <span className="max-w-[28ch] truncate" title={threadTitle}>
+                      {threadTitle}
+                    </span>
                   </button>
                 ) : null}
 
                 {environment ? (
-                  <span className="inline-flex items-center gap-1">
+                  <span className="inline-flex min-w-0 max-w-full items-center gap-1">
                     <ServerIcon className="size-3 shrink-0" />
-                    <span>{environment.name}</span>
+                    <span className="wrap-anywhere">{environment.name}</span>
                   </span>
                 ) : null}
 
@@ -1006,16 +1019,15 @@ function OrbitActionStageContent({
               <ActionContinuation action={action} queue={queue} drafts={drafts} busy={busy} />
 
               {/* Summary Paragraph */}
-              {action.summary ? (
+              {summary ? (
                 <p
                   className="max-w-[62ch] leading-relaxed whitespace-pre-wrap text-pretty wrap-anywhere text-muted-foreground"
                   style={{ fontSize: `clamp(0.95rem, ${(u * 1.8).toFixed(1)}px, 1.15rem)` }}
                 >
-                  {actionDetailSummary(action)}
+                  {summary}
                 </p>
-              ) : (
-                <p className="text-sm text-muted-foreground">No additional context was supplied.</p>
-              )}
+              ) : null}
+              {decision === "delivery" && <DeliverySource action={action} />}
 
               <ActionImpact action={action} />
 
@@ -1061,6 +1073,7 @@ function OrbitActionStageContent({
                 >
                   <ActionDecisionPanel
                     action={action}
+                    canSavePermission={canSavePermission}
                     disabled={busy || background || asking}
                     onChoose={(optionId) => void resolveAction(action, { optionId })}
                     onOpenThread={() => openThread?.()}
@@ -1170,7 +1183,7 @@ function OrbitActionStageContent({
               )}
 
               {/* Rule checkbox ("Do this yourself next time") + optional editable rule input */}
-              {!decision && action.spaceId !== null ? (
+              {canSaveRule ? (
                 <div className="space-y-2 rounded-xl border border-border/70 bg-muted/35 p-3">
                   <label className="flex cursor-pointer items-start gap-2.5 text-xs text-muted-foreground transition-colors hover:text-foreground">
                     <Checkbox
@@ -1230,7 +1243,9 @@ function OrbitActionStageContent({
                   <Button
                     variant="ghost-muted"
                     size="sm"
-                    disabled={busy || actionSession.sideChat.loading}
+                    disabled={
+                      busy || actionSession.sideChat.loading || actionSession.sideChat.paused
+                    }
                     onClick={() => actionSession.submitExplain(action)}
                     className="w-full justify-start gap-2.5"
                   >
@@ -1387,7 +1402,7 @@ function OrbitActionStageContent({
           )}
         </div>
       </div>
-      {canAsk && (
+      {(canAsk || showComposer) && (
         <footer
           ref={attachComposerOverlay}
           data-follow-replies={
@@ -1435,7 +1450,7 @@ function OrbitActionStageContent({
                     editor={wizard.editor}
                     drafts={drafts}
                     asking={asking}
-                    onToggle={() => focusReply(!asking)}
+                    onToggle={canAsk ? () => focusReply(!asking) : undefined}
                     sideChat={actionSession.sideChat}
                     attachedNote={actionSession.attachedNote}
                     busy={busy || pickingOptionId !== null || background}

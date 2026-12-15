@@ -1,11 +1,27 @@
 import {
+  EchoRpcError,
   WORKER_REPORT_JSON_SCHEMA,
   WORKER_REPORT_SCHEMA_TAG,
+  workerLaunchMode,
   type EffectPayload,
   type ManagedThreadPurpose,
   type RunId,
+  type SpacePolicy,
 } from "@echo/contracts";
+import { isRuntimeModeAbove } from "@t3tools/contracts";
 import { WORKER_REPORT_INSTRUCTION } from "./WorkerReport.ts";
+
+/** An approval authorizes the original launch, never an exception to a newer permission limit. */
+export function assertWorkerLaunchMode(
+  launch: Extract<EffectPayload, { kind: "launch_thread" }>,
+  policy: SpacePolicy | null,
+) {
+  if (!policy || isRuntimeModeAbove(workerLaunchMode(launch), policy.threadRuntimeMode))
+    throw new EchoRpcError({
+      code: "conflict",
+      reason: "This launch exceeds the Space’s current worker permissions. Request a new launch.",
+    });
+}
 
 /** Freeze the report request with the proposed operation, before consent and digest calculation.
  * A previously approved effect goes to the gateway unchanged. */

@@ -68,6 +68,7 @@ import {
 import { EchoOrchestratorBody } from "./OrchestratorPanel";
 import { OrchestratorBreadcrumb } from "./OrchestratorSpaceSwitcher";
 import { OrchestratorHistory } from "./OrchestratorHistory";
+import { OrchestratorPermissions } from "./OrchestratorPermissions";
 import { OrchestratorDetails } from "./OrchestratorDetails";
 import { ActivitySurface, WorkerConversationSurface, WorkersSurface } from "./OrchestratorWork";
 import { useWorkerNavigation, type WorkerTarget } from "./workerNavigation";
@@ -75,6 +76,7 @@ import { OrchestratorSideChat } from "./OrchestratorSideChat";
 import { useOrchestratorWork } from "./useOrchestratorWork";
 import { resolveOrchestratorThreadId, hasRunningWake } from "../sidebar/scope";
 import { OrchestratorSurfacePanel } from "./OrchestratorSurfacePanel";
+import { AutomationHeaderControl } from "./AutomationControls";
 import { conversationBadges, conversationStatus, sessionKey } from "./threadSession";
 
 function OrchestratorGoalsSurface({
@@ -176,7 +178,7 @@ const surfacesByKind = {
   activity: {
     surface: { id: "activity", kind: "activity" },
     label: "Activity",
-    shortcut: "V",
+    shortcut: "L",
     icon: ActivityIcon,
   },
   "side-chat": {
@@ -439,7 +441,13 @@ export function OrchestratorView({
   const liveRef =
     threadId && hostEnvironmentId ? scopeThreadRef(hostEnvironmentId, threadId) : null;
   const shell = useQuietThreadShell(liveRef);
-  const activity = conversationStatus(shell, hasRunningWake(state, spaceId), status);
+  const activity = conversationStatus(
+    shell,
+    hasRunningWake(state, spaceId),
+    status,
+    false,
+    state.automationPause !== null,
+  );
   const thinking = activity === "preparing" || activity === "working";
   const running = work?.workers.filter((w) => w.status === "working").length ?? 0;
   const attention = workError || work?.workers.some((w) => w.status === "failed");
@@ -454,7 +462,11 @@ export function OrchestratorView({
     ]
       .filter(Boolean)
       .join(" · ") ||
-    (work && !work.pendingOperations ? "All caught up" : work ? "Dispatching" : "");
+    (work && !work.pendingOperations
+      ? "All caught up"
+      : work && state.automationPause === null
+        ? "Dispatching"
+        : "");
   const onOpenWorker = (threadRef: WorkerTarget) =>
     openScopePanel(scopeKey, {
       surface: {
@@ -817,7 +829,14 @@ export function OrchestratorView({
                 {statusText}
               </button>
             )}
-            <div className="flex shrink-0 items-center gap-1 [-webkit-app-region:no-drag]">
+            <div className="flex shrink-0 items-center gap-1 [-webkit-app-region:no-drag] @max-[26rem]/orchestrator-header:gap-0">
+              {/* On narrow screens the workspace menu already provides Pause and Stop all. */}
+              {!background && (
+                <div className="hidden empty:hidden @min-[26rem]/orchestrator-header:flex">
+                  <AutomationHeaderControl />
+                </div>
+              )}
+              {!background && <OrchestratorPermissions spaceId={spaceId} />}
               {!background && (
                 <div
                   ref={setDetailsHeader}

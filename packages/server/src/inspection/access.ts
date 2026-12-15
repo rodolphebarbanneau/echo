@@ -139,6 +139,8 @@ export function inspectFileAccess(
 ) {
   const { spaceId, environmentId, projectId } = target;
   const grant = store.getFileAccess(spaceId, environmentId, projectId);
+  const explicit = grant?.explicit ?? true;
+  const policy = grant && validPolicy(grant.policy) ? grant.policy : noFileAccess;
   const scopes = machineAccess(store, target);
   const machine = {
     ...scopes,
@@ -150,31 +152,50 @@ export function inspectFileAccess(
     if (isInspectionError(source)) return { status: source.status, reason: source.message };
     if (source.fileSupportError)
       return { status: source.fileSupportError.status, reason: source.fileSupportError.message };
-    if (!grant?.workspaceRoot || !validPolicy(grant.policy))
+    if (
+      (explicit && !grant?.workspaceRoot) ||
+      (!policy.wholeProject && policy.locations.length === 0)
+    )
       return denied("File access is off for this Project.");
     if (!machine.canReadFiles)
       return denied("Enable Read project files in Settings → Environments for this machine.");
     if (
-      grant.workspaceRoot !== source.project.workspaceRoot ||
-      grant.projectCreatedAt !== source.createdAt
+      grant?.workspaceRoot &&
+      (grant.workspaceRoot !== source.project.workspaceRoot ||
+        grant.projectCreatedAt !== source.createdAt)
     )
       return denied("The Project or its folder changed. Review access for the current Project.");
     if (
       relativePath !== undefined &&
       (!validLocation(relativePath) ||
-        (!grant.policy.wholeProject &&
-          !grant.policy.locations.some(({ path, kind }) =>
+        (!policy.wholeProject &&
+          !policy.locations.some(({ path, kind }) =>
             kind === "file" ? relativePath === path : relativePath.startsWith(path + "/"),
           )))
     )
-      return denied("This path is outside the approved locations or is protected.");
+      return denied(
+        policy.wholeProject
+          ? "This path is protected or not a valid Project-relative path."
+          : "This path is outside the approved locations or is protected.",
+      );
     return {
       status: "available",
-      reason:
-        "Read-only access within the approved locations. File availability is checked on each read.",
+      reason: explicit
+        ? policy.wholeProject
+          ? "Read-only access across this Project (protected paths excluded). File availability is checked on each read."
+          : "Read-only access within the approved locations. File availability is checked on each read."
+        : "Read-only access to this linked Project by default (protected paths excluded). Turn off or narrow access in File access.",
     };
   };
-  return { grant, machine, orchestrator: result() };
+  return { grant, policy, explicit, machine, orchestrator: result() };
+}
+
+export function canGrantFileAccess(user: EchoAuthenticatedUser): boolean {
+  return (
+    user.scopes.includes(AuthAccessWriteScope) &&
+    user.scopes.includes(AuthOrchestrationReadScope) &&
+    user.scopes.includes(AuthFilesystemReadScope)
+  );
 }
 
 export function userAccess(user: EchoAuthenticatedUser) {

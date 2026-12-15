@@ -53,9 +53,23 @@ export const orchestrationSettings = [
     title: msg("Space rules and orchestration"),
     searchTerms: [
       msg(
-        "workers permissions runtime provider model effort reviews automation approvals ask small things routine tasks pushes publishing landing protected branches budgets",
+        "workers permissions runtime provider model effort reviews rounds automation approvals ask small things routine tasks pushes publishing landing protected branches budgets",
       ),
     ],
+  },
+  {
+    id: "space-budgets",
+    to: "/settings/spaces",
+    title: msg("Space budgets"),
+    searchTerms: [
+      msg("wakes hour day follow-ups cap tool calls limits budgets unlimited automation"),
+    ],
+  },
+  {
+    id: "root-budgets",
+    to: "/settings/spaces",
+    title: msg("Root orchestrator budgets"),
+    searchTerms: [msg("root orchestrator wakes hour day tool calls limits budgets unlimited")],
   },
   {
     id: "space-worker-model",

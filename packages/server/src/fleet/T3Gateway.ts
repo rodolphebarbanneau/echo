@@ -8,6 +8,7 @@ import type {
   MachineOptionalScopes,
   ProjectId,
   RunId,
+  RuntimeMode,
   SpaceId,
   ThreadId,
 } from "@echo/contracts";
@@ -21,6 +22,7 @@ export interface NativeThreadIdentity {
 }
 
 export interface GatewayThreadShell extends NativeThreadIdentity {
+  readonly runtimeMode?: RuntimeMode;
   readonly group?: ThreadGroup | null;
   readonly title: string;
   readonly status: "idle" | "working" | "waiting" | "completed" | "failed" | "cancelled";
@@ -30,6 +32,8 @@ export interface GatewayThreadShell extends NativeThreadIdentity {
   readonly activeRunId?: RunId | null;
   readonly latestReply?: string;
   readonly hasPendingWork?: boolean;
+  readonly hasStopTargets?: boolean;
+  readonly mayHaveHeldRuns?: boolean;
   readonly settled?: boolean;
   readonly branch: string | null;
   readonly pendingRequests: ReadonlyArray<GatewayPendingRequest>;
@@ -41,6 +45,14 @@ export interface GatewayThreadShell extends NativeThreadIdentity {
   readonly failure?: string;
   readonly completedAt?: string;
   readonly updatedAt: string;
+}
+
+export interface GatewayStopOptions {
+  readonly heldOnly: boolean;
+  readonly polledSession: {
+    readonly endpointUrl: string;
+    readonly sessionSecretRef: string;
+  } | null;
 }
 
 export interface GatewayRunCursor {
@@ -293,6 +305,20 @@ export interface T3Gateway {
     environmentId: EnvironmentId,
     query: GatewayRunQuery,
   ) => Promise<ReadonlyArray<GatewayWorkerRun>>;
+
+  readonly stopManagedThread?: (
+    shell: GatewayThreadShell,
+    commandId: string,
+    ensureCurrent: () => void,
+    options?: GatewayStopOptions,
+  ) => Promise<number | void>;
+
+  /** An explicit human choice on an existing managed worker, never available to model tools. */
+  readonly setWorkerRuntimeMode?: (
+    shell: GatewayThreadShell,
+    runtimeMode: RuntimeMode,
+    commandId: string,
+  ) => Promise<void>;
 
   /** Explicit human operations on a remote worker. Not exposed to model tools. */
   readonly controlRemoteWorker?: (

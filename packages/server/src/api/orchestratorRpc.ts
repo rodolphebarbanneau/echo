@@ -4,6 +4,7 @@ import {
   ECHO_RPC_METHODS,
   EchoRpcError,
   OrchestratorProfile,
+  RootBudgets,
   orchestratorUserPrompt,
   type SpaceId,
   type EnvironmentId,
@@ -11,6 +12,7 @@ import {
   type ThreadId,
 } from "@echo/contracts";
 import type { Budgets } from "../engine/Budgets.ts";
+import { isAutomationPausedError } from "../AutomationDispatches.ts";
 import type { OrchestratorThreads } from "../engine/OrchestratorThreads.ts";
 import type { ReviewLoop } from "../engine/ReviewLoop.ts";
 import type { WakeDispatcher } from "../engine/WakeDispatcher.ts";
@@ -20,6 +22,7 @@ import type { EchoAuthenticatedUser, EchoHost } from "../host/EchoHost.ts";
 import type { OrchestrationDatabase } from "../persistence/OrchestrationDatabase.ts";
 import type { OrchestrationStore } from "../persistence/OrchestrationStore.ts";
 import { sha256Hex } from "../recordIdentity.ts";
+import { workerPermissions } from "./workerPermissions.ts";
 import {
   requireActiveSpace,
   requireRpcString,
@@ -30,6 +33,7 @@ import {
 } from "./rpc.ts";
 
 const decodeOrchestratorProfile = Schema.decodeUnknownSync(OrchestratorProfile);
+const decodeRootBudgets = Schema.decodeUnknownSync(RootBudgets);
 
 interface OrchestratorServices {
   readonly gateway: T3Gateway;
@@ -58,6 +62,8 @@ export function createOrchestratorHandlers({
   ensureOrchestratorThread,
   applyOrchestratorProfile,
 }: OrchestratorServices) {
+  const permissions = workerPermissions(store, mirror, gateway);
+
   function remoteWorkerControls(
     user: EchoAuthenticatedUser,
     spaceId: SpaceId,
@@ -109,6 +115,7 @@ export function createOrchestratorHandlers({
   }
 
   return {
+    [ECHO_RPC_METHODS.orchestratorSetWorkerRuntimeMode]: permissions.setMode,
     async [ECHO_RPC_METHODS.orchestratorControlWorker]({ actor, payload, user }) {
       const spaceId = requireRpcString(payload, "spaceId") as SpaceId;
       const environmentId = requireRpcString(payload, "environmentId") as EnvironmentId;
@@ -160,7 +167,25 @@ export function createOrchestratorHandlers({
         sha256Hex(
           JSON.stringify([actor, mutationId, spaceId, environmentId, threadId, runId, operation]),
         );
-      await gateway.controlRemoteWorker(shell, operation, commandId, message);
+      if (operation === "guidance") {
+        const paused = () =>
+          new EchoRpcError({
+            code: "conflict",
+            reason: "Automation is paused. Resume it before sending guidance.",
+          });
+        if (store.automationPause) throw paused();
+        const release = store.automationDispatches.begin();
+        try {
+          await gateway.controlRemoteWorker(shell, operation, commandId, message);
+        } catch (error) {
+          if (isAutomationPausedError(error)) throw paused();
+          throw error;
+        } finally {
+          release();
+        }
+      } else {
+        await gateway.controlRemoteWorker(shell, operation, commandId, message);
+      }
       // A rejected or stale command is not evidence that a worker was stopped.
       if (
         operation === "stop" &&
@@ -180,6 +205,7 @@ export function createOrchestratorHandlers({
         spaceId,
         typeof payload.resultId === "string" ? payload.resultId : undefined,
       );
+      const canChangeMode = permissions.forWork(user, spaceId);
       const workers = store.activeWorkers(spaceId).flatMap((t) => {
         if (mirror.isArchived(t.environmentId, t.threadId)) return [];
         const shell = mirror.getThreadShell(t.environmentId, t.threadId);
@@ -192,6 +218,9 @@ export function createOrchestratorHandlers({
             threadId: t.threadId,
             spaceId: t.spaceId,
             remoteControls: remoteWorkerControls(user, t.spaceId, shell),
+            ...(shell?.runtimeMode
+              ? { runtimeMode: shell.runtimeMode, canChangeRuntimeMode: canChangeMode(t, shell) }
+              : {}),
             managed: t.managed,
             launchedByEcho: t.launchedByEcho,
             title: shell?.title || latest?.title || "Worker",
@@ -223,7 +252,11 @@ export function createOrchestratorHandlers({
       return {
         workers,
         results,
-        budget: spaceId && policy ? budgets.getRemainingBudgets(spaceId, policy) : null,
+        budget: spaceId
+          ? policy
+            ? budgets.getRemainingBudgets(spaceId, policy)
+            : null
+          : budgets.getRemainingBudgets(null, { budgets: store.getRootBudgets() }),
         pendingOperations,
         pendingReports: inbox.pendingCount(spaceId),
         pendingReviews: workers.filter((w) => reviewLoop.ownsReview(w.environmentId, w.threadId))
@@ -279,6 +312,7 @@ export function createOrchestratorHandlers({
       const ensured = await ensureOrchestratorThread(actor, spaceId);
       const prompt = orchestratorUserPrompt(message, contextNote);
 
+      const release = store.automationDispatches.begin();
       try {
         const sent = await gateway.sendMasterOrchestratorWake({
           orchestratorThreadId: ensured.threadId,
@@ -300,6 +334,8 @@ export function createOrchestratorHandlers({
           code: "unavailable",
           reason: err instanceof Error ? err.message : String(err),
         });
+      } finally {
+        release();
       }
     },
 
@@ -320,6 +356,21 @@ export function createOrchestratorHandlers({
         else store.setRootOrchestratorProfile(actor, profile);
         return profile;
       });
+    },
+
+    [ECHO_RPC_METHODS.orchestratorSetRootBudgets]({ commit, actor, payload }) {
+      let decoded: RootBudgets;
+      try {
+        decoded = decodeRootBudgets(payload.budgets);
+      } catch (err) {
+        throw new EchoRpcError({
+          code: "invalid_input",
+          reason: `Invalid Root budgets: ${err instanceof Error ? err.message : String(err)}`,
+        });
+      }
+      const saved = commit(() => store.setRootBudgets(actor, decoded));
+      wakeDispatcher.budgetsChanged(null);
+      return saved;
     },
   } satisfies Partial<RpcHandlers>;
 }

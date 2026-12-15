@@ -17,6 +17,7 @@ import {
   ListChecksIcon,
   MessageSquareTextIcon,
   MonitorIcon,
+  PauseCircleIcon,
   Settings2Icon,
   SlidersHorizontalIcon,
   TargetIcon,
@@ -481,18 +482,34 @@ function DetailsContent({
         headingId="orchestrator-automation-heading"
         showHeading={false}
       >
+        {state.automationPause !== null && (
+          <Entry icon={PauseCircleIcon} label={gt`Status`}>
+            {gt`Paused`}
+          </Entry>
+        )}
         {budget && (
-          <Entry
-            icon={GaugeIcon}
-            label={gt`Runs left`}
-          >{gt`${{ hour: budget.orchestratorRunsRemainingThisHour }} this hour · ${{ day: budget.orchestratorRunsRemainingToday }} today`}</Entry>
+          <Entry icon={GaugeIcon} label={gt`Runs left`}>
+            {budget.orchestratorRunsRemainingThisHour === null &&
+            budget.orchestratorRunsRemainingToday === null
+              ? gt`Unlimited`
+              : budget.orchestratorRunsRemainingThisHour !== null &&
+                  budget.orchestratorRunsRemainingToday !== null
+                ? gt`${{ hour: budget.orchestratorRunsRemainingThisHour }} / 60 min · ${{ day: budget.orchestratorRunsRemainingToday }} / 24 h`
+                : budget.orchestratorRunsRemainingThisHour !== null
+                  ? gt`${{ hour: budget.orchestratorRunsRemainingThisHour }} / 60 min`
+                  : gt`${{ day: budget.orchestratorRunsRemainingToday! }} / 24 h`}
+          </Entry>
         )}
         <Entry
           icon={Settings2Icon}
-          label={spaceId ? gt`Automation policy` : gt`Space settings`}
+          label={spaceId ? gt`Automation policy` : gt`Root budgets & spaces`}
           onClick={() => {
             close();
-            void navigate({ to: "/settings/spaces", search: spaceId ? { spaceId } : {} });
+            void navigate({
+              to: "/settings/spaces",
+              search: spaceId ? { spaceId } : {},
+              ...(spaceId ? {} : { hash: "root-budgets" }),
+            });
           }}
         />
       </ThreadDetailsSection>

@@ -574,6 +574,60 @@ describe("Orchestration RPC authorization and recovery", () => {
     expect(engine.store.goals.getGoal(goal.id)).toEqual(goal);
   });
 
+  it.each([
+    { purpose: "work", runtimeMode: "full-access" },
+    { purpose: "helper", runtimeMode: "auto" },
+    { purpose: "review", runtimeMode: null },
+  ] as const)(
+    "rejects a stale $purpose approval before saving and before dispatching it",
+    async ({ purpose, runtimeMode }) => {
+      const { engine, executedEffects } = createEngineFixture();
+      const { store, executor } = engine;
+      const { id: spaceId } = store.createSpace({ actor: "user", name: "Team", color: "#123" });
+      const environmentId = "env_master" as EnvironmentId;
+      const projectId = "project" as ProjectId;
+      store.addSpaceProject("user", spaceId, environmentId, projectId);
+      store.updatePolicy("user", spaceId, {
+        handleSmallThings: false,
+        threadRuntimeMode: "full-access",
+      });
+      const proposal = await executor.proposeAutomatedEffect({
+        actor: "test",
+        spaceId,
+        wakeId: null,
+        askTitle: "Start a worker?",
+        summary: "Review these changes.",
+        payload: {
+          kind: "launch_thread",
+          environmentId,
+          projectId,
+          purpose,
+          prompt: "Review these changes.",
+          ...(runtimeMode ? { runtimeMode } : {}),
+          ...(purpose === "helper" ? { provider: "codex", model: "custom" } : {}),
+        },
+      });
+      expect(proposal.outcome).toBe("needs_approval");
+      const action = proposal.action!;
+      const plan = executor.planApprovedEffect({ actor: "user", action, payload: action.effect! });
+      store.updatePolicy("user", spaceId, { threadRuntimeMode: "approval-required" });
+      await expect(
+        engine.handleRpc(ADMIN_A, ECHO_RPC_METHODS.actionsResolve, {
+          actionId: action.id,
+          resolution: { optionId: "approve" },
+        }),
+      ).rejects.toMatchObject({
+        code: "conflict",
+        reason: expect.stringContaining("worker permissions"),
+      });
+      expect(store.actions.getAction(action.id)?.status).toBe("open");
+      const result = await executor.dispatchPlannedEffect("user", plan, spaceId);
+      expect(result.effect.status).toBe("failed");
+      expect(result.error).toContain("worker permissions");
+      expect(executedEffects).toEqual([]);
+    },
+  );
+
   it("does not resend unacknowledged remote commands even if still permitted", async () => {
     const sent: string[] = [];
     const { engine } = createEngineFixture({
@@ -873,6 +927,154 @@ describe("Orchestration RPC authorization and recovery", () => {
     expect(executedEffects).toEqual([action.effect]);
   });
 
+  it("links Ask First before dispatch and shares one reply across retries, even with new mutation IDs", async () => {
+    const { engine, host } = createEngineFixture();
+    const action = await proposeMerge(engine);
+    const threadId = "thr_sidechat" as ThreadId;
+    const answer = Promise.withResolvers<string>();
+    const accepted = Promise.withResolvers<void>();
+    const started = Promise.withResolvers<void>();
+    const clarify = vi.spyOn(host, "clarify").mockImplementation(async ({ onReady }) => {
+      const release = onReady?.(threadId);
+      started.resolve();
+      await accepted.promise;
+      release?.();
+      return { threadId, answer: await answer.promise };
+    });
+    const ask = (mutationId: string) =>
+      engine.handleRpc(ADMIN_A, ECHO_RPC_METHODS.actionsAskFirst, {
+        mutationId,
+        actionId: action.id,
+        question: "Why?",
+      });
+    const first = ask("initial");
+    const retry = ask("retry");
+    await started.promise;
+    expect(engine.store.actions.getAction(action.id)?.sideChatThreadId).toBe(threadId);
+    expect(clarify).toHaveBeenCalledTimes(1);
+    expect(await engine.store.automationDispatches.drain(10)).toBe(false);
+    accepted.resolve();
+    expect(await engine.store.automationDispatches.drain(1000)).toBe(true);
+    answer.resolve("Ready for review.");
+    expect(await retry).toEqual(await first);
+    expect(await ask("retry")).toEqual(await first);
+    expect(clarify).toHaveBeenCalledTimes(1);
+    expect(engine.store.actions.getAction(action.id)?.askHistory).toHaveLength(1);
+  });
+
+  it("rejects overlapping questions and allows another turn after an empty response", async () => {
+    const { engine, host } = createEngineFixture();
+    const action = await proposeMerge(engine);
+    const threadId = "thr_sidechat" as ThreadId;
+    const started = Promise.withResolvers<void>();
+    const answer = Promise.withResolvers<string>();
+    const clarify = vi
+      .spyOn(host, "clarify")
+      .mockImplementationOnce(async () => {
+        started.resolve();
+        return { threadId, answer: await answer.promise };
+      })
+      .mockResolvedValueOnce({ threadId, answer: "Check the build." });
+    const ask = (question: string) =>
+      engine.handleRpc(ADMIN_A, ECHO_RPC_METHODS.actionsAskFirst, {
+        actionId: action.id,
+        question,
+      });
+    const first = ask("Why?");
+    await started.promise;
+    await expect(ask("What next?")).rejects.toMatchObject({ code: "conflict" });
+    expect(clarify).toHaveBeenCalledTimes(1);
+    answer.resolve("  ");
+    await expect(first).rejects.toMatchObject({ code: "unavailable" });
+    await expect(ask("What next?")).resolves.toMatchObject({ answer: "Check the build." });
+    expect(engine.store.actions.getAction(action.id)?.askHistory?.map((q) => q.question)).toEqual([
+      "What next?",
+    ]);
+  });
+
+  it("never applies a late reply to a changed request or dispatches stale follow-ups", async () => {
+    const { engine, host } = createEngineFixture();
+    const action = await proposeMerge(engine);
+    const clarify = vi.spyOn(host, "clarify").mockImplementation(async () => {
+      engine.store.actions.updateAction("test", { ...action, ask: "A different request?" });
+      return { threadId: "thr_sidechat" as ThreadId, answer: "A stale recommendation." };
+    });
+    const ask = (question: string) =>
+      engine.handleRpc(ADMIN_A, ECHO_RPC_METHODS.actionsAskFirst, {
+        actionId: action.id,
+        question,
+      });
+    await Promise.all([
+      expect(ask("Why?")).rejects.toMatchObject({ code: "conflict" }),
+      expect(ask("What next?")).rejects.toMatchObject({ code: "conflict" }),
+    ]);
+    expect(clarify).toHaveBeenCalledTimes(1);
+    expect(engine.store.actions.getAction(action.id)?.askHistory).toHaveLength(0);
+  });
+
+  it("attaches the host’s side chat and rejects a different thread supplied by a client", async () => {
+    const { engine } = createEngineFixture();
+    const action = await proposeMerge(engine);
+    await expect(
+      engine.handleRpc(ADMIN_A, ECHO_RPC_METHODS.actionsAttachSideChat, {
+        actionId: action.id,
+        sideChatThreadId: "foreign_thread",
+      }),
+    ).rejects.toMatchObject({ code: "invalid_input" });
+    expect(engine.store.actions.getAction(action.id)?.sideChatThreadId).toBeNull();
+    await expect(
+      engine.handleRpc(ADMIN_A, ECHO_RPC_METHODS.actionsAttachSideChat, { actionId: action.id }),
+    ).resolves.toMatchObject({
+      sideChatThreadId: "thr_sidechat_99",
+      parentThreadId: expect.any(String),
+      sideChatEnvironmentId: "env_master",
+    });
+  });
+
+  it("passes the verified replacement to the next question and never trusts a client link", async () => {
+    const { engine, host } = createEngineFixture();
+    const action = await proposeMerge(engine);
+    const archived = "thr_archived" as ThreadId;
+    const threadId = "thr_replacement" as ThreadId;
+    engine.store.actions.updateAction("test", { ...action, sideChatThreadId: archived });
+    const seen: Array<ThreadId | null> = [];
+    vi.spyOn(host, "clarify").mockImplementation(async ({ linkedThreadId, onReady }) => {
+      seen.push(linkedThreadId);
+      onReady?.(threadId)();
+      return { threadId, answer: "Ready." };
+    });
+    const ask = (question: string) =>
+      engine.handleRpc(ADMIN_A, ECHO_RPC_METHODS.actionsAskFirst, {
+        actionId: action.id,
+        sideChatThreadId: "untrusted",
+        question,
+      });
+    await ask("Why?");
+    await ask("What next?");
+    expect(seen).toEqual([archived, threadId]);
+    expect(engine.store.actions.getAction(action.id)?.sideChatThreadId).toBe(threadId);
+    expect(engine.store.actions.getAction(action.id)?.askHistory).toHaveLength(2);
+  });
+
+  it("checks a pause that arrives while Ask First is opening its side chat", async () => {
+    const { engine, host } = createEngineFixture();
+    const action = await proposeMerge(engine);
+    const threadId = "thr_sidechat" as ThreadId;
+    vi.spyOn(host, "clarify").mockImplementation(async ({ onReady }) => {
+      engine.store.setAutomationPause("user", nowIso());
+      onReady?.(threadId);
+      return { threadId, answer: "Work started after pause." };
+    });
+    await expect(
+      engine.handleRpc(ADMIN_A, ECHO_RPC_METHODS.actionsAskFirst, {
+        actionId: action.id,
+        question: "Why?",
+      }),
+    ).rejects.toMatchObject({ code: "conflict", reason: expect.stringContaining("paused") });
+    expect(engine.store.actions.getAction(action.id)?.sideChatThreadId).toBeNull();
+    expect(engine.store.actions.getAction(action.id)?.askHistory).toHaveLength(0);
+  });
+
   it("does not restore old action state or erase other replies when side chats complete", async () => {
     const { engine } = createEngineFixture();
     const action = await proposeMerge(engine);
@@ -883,13 +1085,13 @@ describe("Orchestration RPC authorization and recovery", () => {
         question,
       });
     const one = ask("Why?");
-    const two = ask("What next?");
     await engine.handleRpc(ADMIN_B, ECHO_RPC_METHODS.actionsDismiss, { actionId: action.id });
-    const replies = await Promise.all([one, two]);
+    await one;
+    const second = await ask("What next?");
     const updated = engine.store.actions.getAction(action.id)!;
     expect(updated.status).toBe("dismissed");
     expect(updated.askHistory?.map((q) => q.question)).toEqual(["Why?", "What next?"]);
-    expect(replies[1]).toMatchObject({ exchangeId: updated.askHistory?.[1]?.id });
+    expect(second).toMatchObject({ exchangeId: updated.askHistory?.[1]?.id });
   });
 
   it("rejects secret answers before persisting a resolution or contacting a worker", async () => {
@@ -2631,6 +2833,93 @@ describe("Orchestrator handoffs", () => {
     expect(engine.store.goals.getGoal(foreign.id)).toEqual(foreign);
   });
 
+  it.each([
+    { origin: "supervised assistance", purpose: "helper", legacy: false, editable: false },
+    { origin: "ordinary helper", purpose: "helper", legacy: false, editable: true },
+    { origin: "legacy supervised assistance", purpose: "helper", legacy: true, editable: false },
+    { origin: "legacy ordinary work", purpose: "work", legacy: true, editable: true },
+  ])(
+    "retains the permission boundary for $origin after moving and re-adopting it",
+    async ({ origin, purpose, legacy, editable }) => {
+      const { engine, space, binding, target, answer, setShells } = await setup();
+      const { store } = engine;
+      const { environmentId, projectId } = target;
+      const threadId = "thr_1" as ThreadId;
+      const setWorkerRuntimeMode = vi.fn(async () => {});
+      Object.assign(engine.gateway, { setWorkerRuntimeMode });
+      store.updatePolicy("user", space.id, { threadRuntimeMode: "approval-required" });
+      if (origin.endsWith("supervised assistance")) {
+        const request = (await engine.mcpServer.callTool(binding, "echo_request_assistance", {
+          ...target,
+          task: "Show the dashboard.",
+        })) as { actionId: string };
+        await answer(request.actionId, "approve");
+      } else {
+        await engine.mcpServer.callTool(binding, "echo_launch_thread", {
+          ...target,
+          purpose,
+          prompt: "Check the dashboard.",
+        });
+      }
+      expect(store.getManagedThread(environmentId, threadId)?.purpose).toBe(purpose);
+      if (legacy) {
+        // Schema 15 introduced capture boundaries without backfilling legacy launches.
+        store.database.db
+          .prepare("DELETE FROM worker_capture_boundary WHERE environment_id=? AND thread_id=?")
+          .run(environmentId, threadId);
+      }
+      setShells([
+        {
+          ...target,
+          threadId,
+          runtimeMode: "approval-required",
+          title: "Dashboard",
+          status: "idle",
+          latestRunId: null,
+          branch: null,
+          pendingRequests: [],
+          pendingRequestsComplete: true,
+          updatedAt: nowIso(),
+        },
+      ]);
+      await engine.mirror.pollEnvironment(environmentId);
+      const work = (spaceId: SpaceId) =>
+        engine.handleRpc(ADMIN_A, ECHO_RPC_METHODS.orchestratorWork, { spaceId });
+      const expected = { workers: [{ threadId, canChangeRuntimeMode: editable }] };
+      await expect(work(space.id)).resolves.toMatchObject(expected);
+
+      const destination = store.createSpace({ actor: "user", name: "Support", color: "#234" });
+      store.addSpaceProject("user", destination.id, environmentId, projectId);
+      const worker = { environmentId, threadId, spaceId: destination.id };
+      await engine.handleRpc(ADMIN_A, ECHO_RPC_METHODS.spacesAssignThread, {
+        ...worker,
+        projectId,
+        mode: "move",
+        expectedRevision: store.getThreadAssignment(environmentId, threadId)!.revision,
+      });
+      await engine.handleRpc(ADMIN_A, ECHO_RPC_METHODS.spacesSetThreadManaged, {
+        ...worker,
+        managed: true,
+      });
+      expect(store.getManagedThread(environmentId, threadId)).toMatchObject({
+        managed: true,
+        launchedByEcho: false,
+        purpose: "work",
+      });
+      await expect(work(destination.id)).resolves.toMatchObject(expected);
+      const change = engine.handleRpc(ADMIN_A, ECHO_RPC_METHODS.orchestratorSetWorkerRuntimeMode, {
+        ...worker,
+        assignmentRevision: store.getThreadAssignment(environmentId, threadId)!.revision,
+        expectedRuntimeMode: "approval-required",
+        runtimeMode: "full-access",
+        mutationId: "change-after-adoption",
+      });
+      if (editable) await expect(change).resolves.toMatchObject({ runtimeMode: "full-access" });
+      else await expect(change).rejects.toMatchObject({ code: "conflict" });
+      expect(setWorkerRuntimeMode).toHaveBeenCalledTimes(editable ? 1 : 0);
+    },
+  );
+
   it("runs a supervised worker only after approval and rechecks the chosen machine", async () => {
     const { engine, space, binding, answer, target, executedEffects } = await setup();
     const offer = (task: string) =>
@@ -2676,6 +2965,7 @@ describe("Orchestrator handoffs", () => {
       const { engine, space, target, executedEffects, answer, wakeDispatches } = await setup();
       const threadId = "worker" as ThreadId;
       const { environmentId } = target;
+      engine.store.updatePolicy("test", space.id, { reviewMaxRounds: 3 });
       engine.store.upsertManagedThread("test", {
         environmentId,
         threadId,
@@ -2683,7 +2973,7 @@ describe("Orchestrator handoffs", () => {
         managed: true,
         launchedByEcho: true,
         purpose: "work",
-        reviewRound: engine.store.getPolicy(space.id)!.reviewMaxRounds,
+        reviewRound: 3,
         autoFollowUps: 0,
       });
       const failed = choice === "dismiss" || choice === "retry" || choice === "investigate";
@@ -2984,6 +3274,13 @@ describe("Orchestrator handoffs", () => {
     engine.wakeDispatcher.markWakeSettled(space.id);
     engine.wakeDispatcher.enqueueWake({ spaceId: space.id, reason: "Next turn" });
     expect((await engine.wakeDispatcher.flushScope(space.id))?.status).toBe("skipped");
+    await engine.handleRpc(ADMIN_A, ECHO_RPC_METHODS.policyUpdate, {
+      spaceId: space.id,
+      patch: { budgets: policy.budgets },
+      mutationId: "clear-hourly-limit",
+    });
+    await expect.poll(() => engine.store.pendingWakes()).toHaveLength(0);
+    expect(engine.wakeDispatcher.getActiveWake(space.id)?.reason).toBe("Next turn");
   });
 
   it("rolls back a managed request wake if its event acknowledgement cannot commit", async () => {
@@ -3241,6 +3538,28 @@ describe("Orchestrator handoffs", () => {
     expect(engine.store.pendingWakes().some((w) => w.reason.includes(merge.id))).toBe(true);
   });
 
+  it("keeps an accepted Goal with no checks moving across unrelated updates", async () => {
+    const { engine, space } = await setup();
+    const binding = await engine.orchestratorThreads.ensureOrchestratorWorkspace(space.id);
+    const proposal = (await engine.mcpServer.callTool(binding, "echo_propose_goal", {
+      title: "Plan the release",
+      checks: [],
+    })) as { goalId: GoalId; actionId: string };
+    await engine.handleRpc(ADMIN_A, ECHO_RPC_METHODS.actionsResolve, {
+      mutationId: "accept-empty",
+      actionId: proposal.actionId,
+      resolution: { optionId: "accept_goal" },
+    });
+    const wake = await engine.wakeDispatcher.flushScope(space.id);
+    expect(wake?.reason).toContain(proposal.goalId);
+    engine.wakeDispatcher.enqueueWake({ spaceId: space.id, reason: "Unrelated update" });
+    engine.wakeDispatcher.markWakeSettled(space.id, "failed");
+    expect(
+      engine.store.actions.findActionByDedupeKey("stalled_goal:" + proposal.goalId)?.status,
+    ).toBe("open");
+    await expect.poll(() => engine.store.pendingWakes().length).toBe(0);
+  });
+
   it("starts a new Goal and escalates a stalled turn after a single retry", async () => {
     const { engine, space } = await setup();
     const goal = (await engine.handleRpc(ADMIN_A, ECHO_RPC_METHODS.goalsCreate, {
@@ -3249,12 +3568,16 @@ describe("Orchestrator handoffs", () => {
     })) as { id: GoalId };
     const wake = await engine.wakeDispatcher.flushScope(space.id);
     expect(wake?.reason).toContain(goal.id);
+    const unrelated = { ...wake!, reason: "An unrelated worker permission was declined." };
+    engine.goalLoop.onOrchestratorIdle(unrelated, false);
+    engine.goalLoop.onOrchestratorIdle(unrelated, true);
+    expect(engine.store.pendingWakes()).toHaveLength(0);
+    expect(engine.store.actions.findActionByDedupeKey("stalled_goal:" + goal.id)).toBeNull();
     engine.wakeDispatcher.markWakeSettled(space.id);
-    engine.goalLoop.onOrchestratorIdle(wake!, false);
     const retry = await engine.wakeDispatcher.flushScope(space.id);
     expect(retry?.reason).toContain("follow_through");
     engine.wakeDispatcher.markWakeSettled(space.id);
-    engine.goalLoop.onOrchestratorIdle(retry!, false);
+
     const action = engine.store.actions.findActionByDedupeKey(`stalled_goal:${goal.id}`)!;
     expect(action.status).toBe("open");
     await engine.handleRpc(ADMIN_A, ECHO_RPC_METHODS.actionsResolve, {

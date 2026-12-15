@@ -1,14 +1,23 @@
 import { describe, expect, it } from "vite-plus/test";
 import * as Schema from "effect/Schema";
 import {
+  DEFAULT_ROOT_BUDGETS,
+  DEFAULT_SPACE_BUDGETS,
   ECHO_RPC_METHODS,
   ECHO_RPC_REQUIRED_SCOPES,
   EchoSnapshot,
   OrchestratorProfile,
+  OrchestratorWork,
+  ProjectAccess,
+  RootBudgets,
   SafeHttpUrl,
+  SpaceBudgets,
+  SpacePolicyPatch,
   WidgetManifest,
   capabilitiesRequireApproval,
   effectClassOf,
+  isProjectFileLocation,
+  isProtectedProjectRoot,
   matchesBranchRule,
   workerThreadTitle,
 } from "./index.ts";
@@ -17,6 +26,11 @@ const decodeSafeHttpUrl = Schema.decodeUnknownSync(SafeHttpUrl);
 const decodeWidgetManifest = Schema.decodeSync(WidgetManifest);
 const decodeOrchestratorProfile = Schema.decodeUnknownSync(OrchestratorProfile);
 const decodeEchoSnapshot = Schema.decodeUnknownSync(EchoSnapshot);
+const decodeProjectAccess = Schema.decodeUnknownSync(ProjectAccess);
+const decodeSpaceBudgets = Schema.decodeUnknownSync(SpaceBudgets);
+const decodeRootBudgets = Schema.decodeUnknownSync(RootBudgets);
+const decodeSpacePolicyPatch = Schema.decodeUnknownSync(SpacePolicyPatch);
+const decodeOrchestratorWork = Schema.decodeUnknownSync(OrchestratorWork);
 
 describe("@echo/contracts schemas & policy helpers", () => {
   it("keeps readable worker names and rejects native ID placeholders", () => {
@@ -199,5 +213,98 @@ describe("@echo/contracts schemas & policy helpers", () => {
       "deploy-health",
     ]);
     expect(decoded.policies[0]?.orchestratorProfile.effort).toBe("medium");
+  });
+
+  it("decodes ProjectAccess with optional default/explicit source and validates protected file paths", () => {
+    const base = {
+      projectCreatedAt: "2026-01-01T00:00:00.000Z",
+      workspaceRoot: "/work/demo",
+      approvedRoot: "/work/demo",
+      revision: "access_1",
+      policy: { wholeProject: true, locations: [] },
+      user: { canManage: true, canReadFiles: true, canOperate: true },
+      machine: { connected: true, canReadFiles: true, canInspect: true, fileReaderAvailable: true },
+      orchestrator: { status: "available", reason: "Allowed" },
+    };
+    expect(decodeProjectAccess({ ...base, source: "default" }).source).toBe("default");
+    expect(decodeProjectAccess({ ...base, source: "explicit" }).source).toBe("explicit");
+    expect(decodeProjectAccess(base).source).toBeUndefined();
+    expect(() => decodeProjectAccess({ ...base, source: "other" })).toThrow();
+    expect(isProjectFileLocation("src/index.ts")).toBe(true);
+    expect(isProjectFileLocation(".env.local")).toBe(false);
+    expect(isProtectedProjectRoot("/work/.git/sub")).toBe(true);
+    expect(isProtectedProjectRoot("/work/demo")).toBe(false);
+  });
+
+  it("defaults all configurable budgets to off and validates positive safe integers without low ceilings", () => {
+    expect(DEFAULT_SPACE_BUDGETS).toEqual({
+      orchestratorRunsPerHour: null,
+      orchestratorRunsPerDay: null,
+      maxAutoFollowUpsWithoutProgress: null,
+      maxToolCallsPerRun: null,
+    });
+    expect(DEFAULT_ROOT_BUDGETS).toEqual({
+      orchestratorRunsPerHour: null,
+      orchestratorRunsPerDay: null,
+      maxToolCallsPerRun: null,
+    });
+    expect(decodeSpaceBudgets(DEFAULT_SPACE_BUDGETS)).toEqual(DEFAULT_SPACE_BUDGETS);
+    expect(decodeRootBudgets(DEFAULT_ROOT_BUDGETS)).toEqual(DEFAULT_ROOT_BUDGETS);
+    expect(
+      decodeSpaceBudgets({
+        orchestratorRunsPerHour: Number.MAX_SAFE_INTEGER,
+        orchestratorRunsPerDay: 10_000_000,
+        maxAutoFollowUpsWithoutProgress: 500,
+        maxToolCallsPerRun: 50_000,
+        dailyTokenBudget: Number.MAX_SAFE_INTEGER,
+      }),
+    ).toEqual({
+      orchestratorRunsPerHour: Number.MAX_SAFE_INTEGER,
+      orchestratorRunsPerDay: 10_000_000,
+      maxAutoFollowUpsWithoutProgress: 500,
+      maxToolCallsPerRun: 50_000,
+      dailyTokenBudget: Number.MAX_SAFE_INTEGER,
+    });
+    expect(decodeSpacePolicyPatch({ reviewMaxRounds: null })).toEqual({ reviewMaxRounds: null });
+    expect(decodeSpacePolicyPatch({ reviewMaxRounds: 500 })).toEqual({ reviewMaxRounds: 500 });
+    expect(decodeSpacePolicyPatch({ reviewMaxRounds: Number.MAX_SAFE_INTEGER })).toEqual({
+      reviewMaxRounds: Number.MAX_SAFE_INTEGER,
+    });
+    for (const bad of [
+      0,
+      -1,
+      1.5,
+      Number.MAX_SAFE_INTEGER + 1,
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+    ]) {
+      expect(() => decodeSpacePolicyPatch({ reviewMaxRounds: bad })).toThrow();
+      expect(() =>
+        decodeSpaceBudgets({ ...DEFAULT_SPACE_BUDGETS, orchestratorRunsPerDay: bad }),
+      ).toThrow();
+      expect(() =>
+        decodeRootBudgets({ ...DEFAULT_ROOT_BUDGETS, maxToolCallsPerRun: bad }),
+      ).toThrow();
+    }
+    expect(
+      decodeOrchestratorWork({
+        workers: [],
+        results: [],
+        budget: {
+          orchestratorRunsRemainingThisHour: null,
+          orchestratorRunsRemainingToday: 5000,
+          maxAutoFollowUpsWithoutProgress: null,
+          maxToolCallsPerRun: null,
+        },
+        pendingOperations: 0,
+        pendingReports: 0,
+        pendingReviews: 0,
+      }).budget,
+    ).toEqual({
+      orchestratorRunsRemainingThisHour: null,
+      orchestratorRunsRemainingToday: 5000,
+      maxAutoFollowUpsWithoutProgress: null,
+      maxToolCallsPerRun: null,
+    });
   });
 });

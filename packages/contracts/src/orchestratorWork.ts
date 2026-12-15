@@ -1,5 +1,13 @@
 import * as Schema from "effect/Schema";
-import { EnvironmentId, GoalCheckId, ProjectId, RunId, SpaceId, ThreadId } from "./ids.ts";
+import {
+  EnvironmentId,
+  GoalCheckId,
+  ProjectId,
+  RunId,
+  RuntimeMode,
+  SpaceId,
+  ThreadId,
+} from "./ids.ts";
 
 const ReportItem = Schema.Struct({
   id: Schema.String,
@@ -100,16 +108,18 @@ export const OrchestratorWork = Schema.Struct({
       settled: Schema.Boolean,
       managed: Schema.Boolean,
       launchedByEcho: Schema.Boolean,
+      runtimeMode: Schema.optionalKey(RuntimeMode),
+      canChangeRuntimeMode: Schema.optionalKey(Schema.Boolean),
       remoteControls: Schema.Array(Schema.Literals(["guidance", "stop", "archive"])),
     }),
   ),
   results: Schema.Array(WorkerResult),
   budget: Schema.NullOr(
     Schema.Struct({
-      orchestratorRunsRemainingThisHour: Schema.Int,
-      orchestratorRunsRemainingToday: Schema.Int,
-      maxAutoFollowUpsWithoutProgress: Schema.Int,
-      maxToolCallsPerRun: Schema.Int,
+      orchestratorRunsRemainingThisHour: Schema.NullOr(Schema.Int),
+      orchestratorRunsRemainingToday: Schema.NullOr(Schema.Int),
+      maxAutoFollowUpsWithoutProgress: Schema.NullOr(Schema.Int),
+      maxToolCallsPerRun: Schema.NullOr(Schema.Int),
     }),
   ),
   pendingOperations: Schema.Int,

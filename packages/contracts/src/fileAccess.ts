@@ -37,6 +37,9 @@ export const FileLocation = Schema.Struct({
 });
 export type FileLocation = typeof FileLocation.Type;
 
+export const FileAccessSource = Schema.Literals(["default", "explicit"]);
+export type FileAccessSource = typeof FileAccessSource.Type;
+
 export const FileAccessPolicy = Schema.Struct({
   wholeProject: Schema.Boolean,
   locations: Schema.Array(FileLocation).check(Schema.isMaxLength(32)),
@@ -49,6 +52,7 @@ export const ProjectAccess = Schema.Struct({
   approvedRoot: Schema.NullOr(Schema.String),
   revision: Schema.NullOr(Schema.String),
   policy: FileAccessPolicy,
+  source: Schema.optionalKey(FileAccessSource),
   user: Schema.Struct({
     canManage: Schema.Boolean,
     canReadFiles: Schema.Boolean,

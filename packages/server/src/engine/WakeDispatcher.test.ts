@@ -6,7 +6,7 @@ import { WakeNotDeliveredError, type T3Gateway } from "../fleet/T3Gateway.ts";
 import type { EchoHost } from "../host/EchoHost.ts";
 import { OrchestrationDatabase } from "../persistence/OrchestrationDatabase.ts";
 import { OrchestrationStore } from "../persistence/OrchestrationStore.ts";
-import { isoAt } from "../time.ts";
+import { epochMillis, isoAt } from "../time.ts";
 import { Budgets } from "./Budgets.ts";
 import { OrchestratorThreads } from "./OrchestratorThreads.ts";
 import { WakeDispatcher } from "./WakeDispatcher.ts";
@@ -85,6 +85,89 @@ function fixture() {
 }
 
 describe("Wake delivery failures", () => {
+  it("only releases a cancelled queued wake when its own thread confirms stop", async () => {
+    const h = fixture();
+    h.dispatcher.enqueueWake({ spaceId: h.space, reason: "First" });
+    const first = await h.dispatcher.flushScope(h.space);
+    expect(first?.status).toBe("delivered");
+    h.store.setAutomationPause("user", "hold");
+    h.dispatcher.enqueueWake({ spaceId: h.space, reason: "After restart" });
+    h.dispatcher.threadStopped("other" as ThreadId);
+    expect(h.dispatcher.getActiveWake(h.space)?.runId).toBe(first?.runId);
+    h.dispatcher.threadStopped(first!.orchestratorThreadId!);
+    expect(h.dispatcher.getActiveWake(h.space)).toBeNull();
+    expect(h.wakes().map((w) => w.status)).toEqual(["cancelled"]);
+    expect(h.send).toHaveBeenCalledTimes(1);
+    h.store.setAutomationPause("user", null);
+    h.dispatcher.resume();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(h.send).toHaveBeenCalledTimes(2);
+  });
+
+  it("holds a busy queue once and dispatches at the first free rolling slot", async () => {
+    const h = fixture();
+    const { budgets } = h.store.getPolicy(h.space)!;
+    h.store.updatePolicy("user", h.space, { budgets: { ...budgets, orchestratorRunsPerHour: 1 } });
+    h.dispatcher.enqueueWake({ spaceId: h.space, reason: "First" });
+    const first = await h.dispatcher.flushScope(h.space);
+    h.dispatcher.markWakeSettled(h.space, "settled", first?.runId);
+    await vi.advanceTimersByTimeAsync(17 * MINUTE);
+    h.dispatcher.enqueueWake({ spaceId: h.space, reason: "Worker finished" });
+    expect((await h.dispatcher.flushScope(h.space))?.status).toBe("skipped");
+    h.dispatcher.enqueueWake({ spaceId: h.space, reason: "Another update" });
+    await vi.advanceTimersByTimeAsync(43 * MINUTE);
+    expect(h.wakes().map((w) => w.status)).toEqual(["settled", "skipped"]);
+    expect(h.store.pendingWakes()).toHaveLength(2);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(h.send).toHaveBeenCalledTimes(2);
+    expect(h.store.pendingWakes()).toHaveLength(0);
+    expect(h.charged()).toBe(2);
+    expect(h.store.countWakesSince(h.space, isoAt(epochMillis() - 60 * MINUTE))).toBe(1);
+  });
+
+  it("rechecks a changed daily cap after restart without bypassing a workspace pause", async () => {
+    const h = fixture();
+    const { budgets } = h.store.getPolicy(h.space)!;
+    h.store.updatePolicy("user", h.space, { budgets: { ...budgets, orchestratorRunsPerDay: 1 } });
+    h.dispatcher.enqueueWake({ spaceId: h.space, reason: "First" });
+    const first = await h.dispatcher.flushScope(h.space);
+    h.dispatcher.markWakeSettled(h.space, "settled", first?.runId);
+    h.dispatcher.enqueueWake({ spaceId: h.space, reason: "Held" });
+    await h.dispatcher.flushScope(h.space);
+    expect(h.store.actions.pendingBudgetNotices()).toHaveLength(1);
+    h.dispatcher.stop();
+    const restarted = h.connect();
+    restarted.restorePending();
+    await vi.advanceTimersByTimeAsync(SECOND);
+    h.store.setAutomationPause("user", "hold");
+    h.store.updatePolicy("user", h.space, { budgets });
+    restarted.budgetsChanged(h.space);
+    await vi.advanceTimersByTimeAsync(SECOND);
+    expect(h.send).toHaveBeenCalledTimes(1);
+    h.store.setAutomationPause("user", null);
+    restarted.resume();
+    await vi.advanceTimersByTimeAsync(SECOND);
+    expect(h.send).toHaveBeenCalledTimes(2);
+    expect(h.store.actions.pendingBudgetNotices()).toHaveLength(0);
+  });
+
+  it("resumes immediately when a pause wins the race with a pending dispatch", async () => {
+    const h = fixture();
+    h.send.mockImplementationOnce(async () => {
+      h.store.setAutomationPause("user", "hold");
+      throw new WakeNotDeliveredError({ message: "Automation is paused." });
+    });
+    h.dispatcher.enqueueWake({ spaceId: h.space, reason: "Worker finished" });
+    expect(await h.dispatcher.flushScope(h.space)).toBeNull();
+    expect(h.charged()).toBe(0);
+    expect(h.alerts()).toHaveLength(0);
+    h.store.setAutomationPause("user", null);
+    h.dispatcher.resume();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(h.send).toHaveBeenCalledTimes(2);
+    expect(h.wakes().map((w) => w.status)).toEqual(["skipped", "delivered"]);
+  });
+
   it("backs off a confirmed non-delivery, stops after bounded attempts with one Action and spends no budget", async () => {
     const h = fixture();
     h.send.mockRejectedValue(

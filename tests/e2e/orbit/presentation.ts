@@ -149,6 +149,204 @@ export async function verifyOrbitConversation({ page }: E2eSession): Promise<voi
     );
   }
   await sleep(250);
+
+  // Switch Orchestrator Space conversations, traverse back/forward, verify closed conversations
+  // stay closed across same-pathname transitions, and verify breadcrumbs go to Overview without
+  // clobbering the outgoing conversation visit.
+  const switchConversationScope = async (name: string) => {
+    await page.eval(`document.querySelector('[data-echo-orchestrator-switcher]')?.click()`);
+    const optionReady = await page.waitFor(
+      `Array.from(document.querySelectorAll('[data-orchestrator-scope-picker] [role="option"]')).some((row) => row.querySelector('span.truncate')?.textContent?.trim() === ${JSON.stringify(name)})`,
+      6_000,
+    );
+    assert(optionReady, `Orbit Orchestrator switcher did not list ${name}`);
+    await page.eval(
+      `Array.from(document.querySelectorAll('[data-orchestrator-scope-picker] [role="option"]')).find((row) => row.querySelector('span.truncate')?.textContent?.trim() === ${JSON.stringify(name)})?.click()`,
+    );
+  };
+
+  await page.eval(
+    `window.dispatchEvent(new KeyboardEvent('keydown', { key: 'c', bubbles: true }))`,
+  );
+  assert(
+    await page.waitFor(
+      `Boolean(document.querySelector('[data-orbit-conversation-canvas][data-echo-orch-scope="all"] [contenteditable="true"]')) && Boolean(document.querySelector('[data-orbit-chat-back]:not([disabled])'))`,
+      12_000,
+    ),
+    "Reopening Root Orchestrator in Orbit did not mount its conversation",
+  );
+
+  await switchConversationScope("Loftline");
+  assert(
+    await page.waitFor(
+      `location.pathname.startsWith('/echo/orbit/spaces/') && !location.search && Boolean(document.querySelector('[data-orbit-conversation-canvas][data-echo-orch-scope]:not([data-echo-orch-scope="all"]) [contenteditable="true"]')) && Boolean(document.querySelector('[data-orbit-history] button[aria-label="Back"]:not([data-orbit-chat-back])'))`,
+      12_000,
+    ),
+    "Switching Orbit Orchestrator to Loftline dropped the open conversation or history back control",
+  );
+  const loftlineScope = await page.eval<string>(
+    `document.querySelector('[data-orbit-conversation-canvas]')?.getAttribute('data-echo-orch-scope') ?? ''`,
+  );
+  assert(
+    loftlineScope.length > 0 && loftlineScope !== "all",
+    "Missing Loftline conversation scope",
+  );
+
+  await switchConversationScope("Kestrel");
+  assert(
+    await page.waitFor(
+      `(() => {
+        const canvas = document.querySelector('[data-orbit-conversation-canvas]');
+        const scope = canvas?.getAttribute('data-echo-orch-scope') ?? '';
+        return location.pathname.startsWith('/echo/orbit/spaces/') && !location.search &&
+          scope.length > 0 && scope !== 'all' && scope !== ${JSON.stringify(loftlineScope)} &&
+          Boolean(canvas?.querySelector('[contenteditable="true"]'));
+      })()`,
+      12_000,
+    ),
+    "Switching Orbit Orchestrator from Loftline to Kestrel dropped the open conversation",
+  );
+
+  await page.eval(
+    `document.querySelector('[data-orbit-history] button[aria-label="Back"]')?.click()`,
+  );
+  assert(
+    await page.waitFor(
+      `Boolean(document.querySelector('[data-orbit-conversation-canvas][data-echo-orch-scope=${JSON.stringify(loftlineScope)}] [contenteditable="true"]')) && !document.querySelector('[data-orbit-chat-back]')`,
+      10_000,
+    ),
+    "History Back from Kestrel did not restore Loftline's open conversation",
+  );
+  await page.eval(
+    `document.querySelector('[data-orbit-history] button[aria-label="Back"]')?.click()`,
+  );
+  assert(
+    await page.waitFor(
+      `location.pathname === '/echo/orbit' && Boolean(document.querySelector('[data-orbit-conversation-canvas][data-echo-orch-scope="all"] [contenteditable="true"]')) && Boolean(document.querySelector('[data-orbit-chat-back]:not([disabled])'))`,
+      10_000,
+    ),
+    "History Back from Loftline did not restore Root's open conversation",
+  );
+  await page.eval(
+    `document.querySelector('[data-orbit-history] button[aria-label="Forward"]')?.click()`,
+  );
+  assert(
+    await page.waitFor(
+      `Boolean(document.querySelector('[data-orbit-conversation-canvas][data-echo-orch-scope=${JSON.stringify(loftlineScope)}] [contenteditable="true"]'))`,
+      10_000,
+    ),
+    "History Forward from Root did not restore Loftline's open conversation",
+  );
+
+  // Close Loftline's conversation (dismissing any open right panel first), switch to its
+  // same-pathname Board face, open chat there, and verify Back keeps Loftline closed while
+  // Forward restores the Board's open conversation without clobbering either visit.
+  if (
+    await page.eval<boolean>(
+      `Boolean(document.querySelector('[data-echo-orchestrator-right-panel]'))`,
+    )
+  ) {
+    await page.eval(
+      `window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))`,
+    );
+    assert(
+      await page.waitFor(`!document.querySelector('[data-echo-orchestrator-right-panel]')`, 4_000),
+      "Escape did not close the open Orchestrator right panel",
+    );
+  }
+  await page.eval(
+    `window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))`,
+  );
+  assert(
+    await page.waitFor(
+      `!document.querySelector('[data-orbit-conversation-canvas]') && Boolean(document.querySelector('[data-orbit-space-view]'))`,
+      5_000,
+    ),
+    "Escape did not close Loftline's Orbit conversation back to Space Overview",
+  );
+  await page.eval(
+    `window.dispatchEvent(new KeyboardEvent('keydown', { key: 'w', bubbles: true }))`,
+  );
+  assert(
+    await page.waitFor(
+      `location.search.includes('face=board') && Boolean(document.querySelector('[data-orbit-board-face]'))`,
+      6_000,
+    ),
+    "Pressing 'W' on Loftline Overview did not open Loftline Board",
+  );
+  await page.eval(
+    `window.dispatchEvent(new KeyboardEvent('keydown', { key: 'c', bubbles: true }))`,
+  );
+  assert(
+    await page.waitFor(
+      `Boolean(document.querySelector('[data-orbit-conversation-canvas][data-echo-orch-scope=${JSON.stringify(loftlineScope)}] [contenteditable="true"]')) && Boolean(document.querySelector('[data-orbit-chat-back]:not([disabled])'))`,
+      10_000,
+    ),
+    "Opening chat on Loftline Board did not mount conversation with Back-to-Overview control",
+  );
+
+  await page.eval(`history.back()`);
+  assert(
+    await page.waitFor(
+      `!location.search && Boolean(document.querySelector('[data-orbit-space-view]')) && !document.querySelector('[data-orbit-conversation-canvas]')`,
+      6_000,
+    ),
+    "History Back reopened a previously closed conversation on a switched Space entry",
+  );
+  await page.eval(`history.forward()`);
+  assert(
+    await page.waitFor(
+      `location.search.includes('face=board') && Boolean(document.querySelector('[data-orbit-conversation-canvas][data-echo-orch-scope=${JSON.stringify(loftlineScope)}] [contenteditable="true"]')) && Boolean(document.querySelector('[data-orbit-chat-back]:not([disabled])'))`,
+      8_000,
+    ),
+    "History Forward lost the same-pathname Board visit's open conversation",
+  );
+
+  // Space and Root breadcrumbs from an open conversation must navigate to Overview (not board)
+  // without clobbering the outgoing conversation visit in history.
+  await page.eval(
+    `document.querySelector('.ob-crumb [data-echo-workspace=${JSON.stringify(loftlineScope)}]')?.click()`,
+  );
+  assert(
+    await page.waitFor(
+      `!location.search && Boolean(document.querySelector('[data-orbit-space-view]')) && !document.querySelector('[data-orbit-board-face]') && !document.querySelector('[data-orbit-conversation-canvas]')`,
+      6_000,
+    ),
+    "Space breadcrumb from Board conversation did not open Space Overview",
+  );
+  await page.eval(`history.back()`);
+  assert(
+    await page.waitFor(
+      `location.search.includes('face=board') && Boolean(document.querySelector('[data-orbit-conversation-canvas][data-echo-orch-scope=${JSON.stringify(loftlineScope)}]'))`,
+      6_000,
+    ),
+    "Space breadcrumb clobbered the outgoing Board conversation visit",
+  );
+  await page.eval(`document.querySelector('.ob-crumb [data-echo-workspace="root"]')?.click()`);
+  assert(
+    await page.waitFor(
+      `location.pathname === '/echo/orbit' && !location.search && Boolean(document.querySelector('[data-orbit-canvas]')) && !document.querySelector('[data-orbit-conversation-canvas]')`,
+      6_000,
+    ),
+    "Echo breadcrumb from Space conversation did not open Root Overview",
+  );
+  await page.eval(`history.back()`);
+  assert(
+    await page.waitFor(
+      `location.search.includes('face=board') && Boolean(document.querySelector('[data-orbit-conversation-canvas][data-echo-orch-scope=${JSON.stringify(loftlineScope)}]'))`,
+      6_000,
+    ),
+    "Echo breadcrumb clobbered the outgoing Board conversation visit",
+  );
+  await page.eval(`document.querySelector('.ob-crumb [data-echo-workspace="root"]')?.click()`);
+  assert(
+    await page.waitFor(
+      `location.pathname === '/echo/orbit' && !location.search && Boolean(document.querySelector('[data-orbit-canvas]')) && !document.querySelector('[data-orbit-conversation-canvas]')`,
+      6_000,
+    ),
+    "Echo breadcrumb did not return cleanly to Root Overview after conversation checks",
+  );
+  await sleep(200);
 }
 
 export async function verifyOrbitSettingsBackdrop({ page }: E2eSession): Promise<void> {

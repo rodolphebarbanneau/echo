@@ -32,6 +32,8 @@ interface PendingBucket {
   requests: PendingWake[];
   firstEnqueuedAtMs: number;
   timer: ReturnType<typeof setTimeout> | null;
+  budgetHold?: { readonly retryAt: number; readonly wake: WakeRecord };
+  budgetNotice?: string;
 }
 
 interface ParkedDelivery {
@@ -62,7 +64,10 @@ interface DeliveryHold {
   alertKey: string | null;
 }
 
+type WakeOutcome = "settled" | "failed" | "cancelled";
+
 export interface WakeDispatcherOptions {
+  readonly onIdle?: (wake: WakeRecord, failed: boolean) => void;
   readonly coalesceMs?: number;
   readonly maxCoalesceMs?: number;
   readonly inFlightTtlMs?: number;
@@ -104,6 +109,7 @@ export class WakeDispatcher {
   private readonly maxDeliveryAttempts: number;
   private readonly parked = new Map<string, ParkedDelivery>();
   private readonly holds = new Map<SpaceId | null, DeliveryHold>();
+  private readonly onIdle: WakeDispatcherOptions["onIdle"];
   private readonly ensureInitialThread: WakeDispatcherOptions["ensureInitialThread"];
   private readonly buckets = new Map<SpaceId | null, PendingBucket>();
   private readonly inFlight = new Map<
@@ -112,7 +118,7 @@ export class WakeDispatcher {
       readonly wake: WakeRecord;
       readonly startedAtMs: number;
       readonly batch?: readonly PendingWake[];
-      readonly early?: Map<RunId, "failed" | "settled">;
+      readonly early?: Map<RunId, WakeOutcome>;
     }
   >();
   private readonly lastDeliveredContext = new Map<
@@ -141,6 +147,7 @@ export class WakeDispatcher {
     this.maxDeliveryRetryMs = options?.maxDeliveryRetryMs ?? DEFAULT_MAX_DELIVERY_RETRY_MS;
     this.maxDeliveryAttempts = options?.maxDeliveryAttempts ?? DEFAULT_MAX_DELIVERY_ATTEMPTS;
     this.ensureInitialThread = options?.ensureInitialThread;
+    this.onIdle = options?.onIdle;
   }
 
   hasEvent(id: string) {
@@ -148,6 +155,14 @@ export class WakeDispatcher {
       if (batch.requests.some((r) => r.events.some((e) => e.id === id))) return true;
     for (const bucket of this.buckets.values())
       if (bucket.requests.some((r) => r.events.some((e) => e.id === id))) return true;
+    return false;
+  }
+
+  hasQueuedGoal(spaceId: SpaceId, goalId: string) {
+    const matches = (request: PendingWake) => request.reason.includes(`Goal [${goalId}]`);
+    if (this.buckets.get(spaceId)?.requests.some(matches)) return true;
+    for (const batch of this.parked.values())
+      if (batch.wake.spaceId === spaceId && batch.requests.some(matches)) return true;
     return false;
   }
 
@@ -290,6 +305,10 @@ export class WakeDispatcher {
         this.enqueueWake(request);
       }
     }
+    for (const notice of this.store.actions.pendingBudgetNotices()) {
+      const bucket = this.buckets.get(notice.spaceId);
+      if (bucket) bucket.budgetNotice = notice.dedupeKey;
+    }
     this.inbox.recover();
   }
 
@@ -335,6 +354,8 @@ export class WakeDispatcher {
         receipt,
       });
     }
+    if (this.store.automationPause) return;
+    if (bucket.budgetHold && bucket.timer) return;
     this.clearStaleInFlight(key, now);
     const active = this.inFlight.get(key);
     if (active) {
@@ -472,7 +493,11 @@ export class WakeDispatcher {
     if (!hold) return;
     this.holds.delete(spaceId);
     if (!hold.alertKey) return;
-    const action = this.store.actions.findActionByDedupeKey(hold.alertKey);
+    this.expireNotice(hold.alertKey);
+  }
+
+  private expireNotice(key: string) {
+    const action = this.store.actions.findActionByDedupeKey(key);
     if (action && (action.status === "open" || action.status === "snoozed")) {
       this.store.actions.updateAction("system:wake_dispatcher", {
         ...action,
@@ -538,9 +563,18 @@ export class WakeDispatcher {
     });
   }
 
+  /** A cancelled queued wake may never become the shell's latest run.
+   * Only a confirmed stop of its own thread can release it by thread ID. */
+  threadStopped(threadId: ThreadId): void {
+    for (const [scope, { wake }] of this.inFlight) {
+      if (wake.status === "delivered" && wake.orchestratorThreadId === threadId)
+        this.markWakeSettled(scope, "cancelled", wake.runId);
+    }
+  }
+
   markWakeSettled(
     spaceId: SpaceId | null,
-    status: "settled" | "failed" = "settled",
+    status: WakeOutcome = "settled",
     runId?: RunId | null,
   ): WakeRecord | null {
     const entry = this.inFlight.get(spaceId);
@@ -563,10 +597,11 @@ export class WakeDispatcher {
       this.inFlight.delete(spaceId);
     }
     if (entry?.wake.status === "delivered") this.inbox.recover();
-    if (this.buckets.has(spaceId)) {
-      void this.flushScope(spaceId);
-      return null;
-    }
+    // Process the matching completion even when a different update is waiting.
+    // The native event can arrive before or after the dispatch receipt.
+    const flushNext = this.buckets.has(spaceId);
+    if (entry && status !== "cancelled") this.onIdle?.(entry.wake, status === "failed");
+    if (flushNext) void this.flushScope(spaceId);
     return entry?.wake ?? null;
   }
 
@@ -575,11 +610,10 @@ export class WakeDispatcher {
     const entry = this.inFlight.get(spaceId);
     if (!entry) return { ok: true };
     const active = entry.wake;
-    const policy = spaceId && this.store.getPolicy(spaceId);
-    const budget = this.budgets.checkToolCallBudget(
-      active.toolCalls,
-      policy || { budgets: DEFAULT_SPACE_BUDGETS },
-    );
+    const budgets = spaceId
+      ? (this.store.getPolicy(spaceId)?.budgets ?? DEFAULT_SPACE_BUDGETS)
+      : this.store.getRootBudgets();
+    const budget = this.budgets.checkToolCallBudget(active.toolCalls, { budgets });
     if (!budget.ok) return budget;
     const updated: WakeRecord = { ...active, toolCalls: active.toolCalls + 1 };
     this.inFlight.set(spaceId, { ...entry, wake: updated });
@@ -587,8 +621,32 @@ export class WakeDispatcher {
     return { ok: true };
   }
 
+  /** Recheck a blocked batch after the policy commits. Leave unrelated backoffs alone. */
+  budgetsChanged(spaceId: SpaceId | null) {
+    const pending = this.buckets.get(spaceId);
+    if (!pending?.budgetHold) return;
+    delete pending.budgetHold;
+    if (!this.store.automationPause) this.schedule(spaceId, pending, 1);
+  }
+
+  resume() {
+    this.expireDeliveredWakes();
+    this.inbox.recover();
+    for (const [key, bucket] of this.buckets) {
+      const active = this.inFlight.get(key);
+      if (active && !bucket.timer)
+        this.schedule(
+          key,
+          bucket,
+          Math.max(1, this.inFlightTtlMs - (epochMillis() - active.startedAtMs) + 100),
+        );
+      else void this.flushScope(key);
+    }
+  }
+
   /** `due` marks a call the backoff already accounts for: a timer or an explicit request. */
   async flushScope(spaceId: SpaceId | null, due = false): Promise<WakeRecord | null> {
+    if (this.stopped || this.store.automationPause) return null;
     if (spaceId && this.store.getSpace(spaceId)?.status !== "active") {
       this.forgetSpace(spaceId);
       return null;
@@ -614,24 +672,29 @@ export class WakeDispatcher {
       if (this.buckets.get(spaceId) === pending) this.schedule(spaceId, pending, delay);
     };
 
+    if (pending.budgetHold && pending.budgetHold.retryAt > epochMillis()) {
+      retry(pending.budgetHold.retryAt - epochMillis());
+      return pending.budgetHold.wake;
+    }
+    delete pending.budgetHold;
+
     const policy = spaceId ? this.store.getPolicy(spaceId) : null;
+    const scopeBudgets = spaceId
+      ? (policy?.budgets ?? DEFAULT_SPACE_BUDGETS)
+      : this.store.getRootBudgets();
     {
-      const budget = this.budgets.checkWakeBudget(
-        spaceId,
-        policy ?? { budgets: DEFAULT_SPACE_BUDGETS },
-      );
+      const budget = this.budgets.checkWakeBudget(spaceId, { budgets: scopeBudgets });
+      if (pending.budgetNotice && (budget.ok || budget.limitKind !== "daily")) {
+        this.expireNotice(pending.budgetNotice);
+        delete pending.budgetNotice;
+      }
       if (!budget.ok) {
-        if (budget.limitKind === "daily" && spaceId) {
+        if (budget.limitKind === "daily" && !pending.budgetNotice) {
           const dayStamp = nowIso().slice(0, 10);
-          const dedupeKey = `budget_daily:${spaceId}:${dayStamp}`;
+          const dedupeKey = `budget_daily:${spaceId ?? "root"}:${dayStamp}`;
           const existingBudgetAction = this.store.actions.findActionByDedupeKey(dedupeKey);
-          const shouldAlert =
-            !existingBudgetAction ||
-            (existingBudgetAction.status !== "dismissed" &&
-              existingBudgetAction.status !== "resolved" &&
-              existingBudgetAction.status !== "snoozed");
-          if (shouldAlert) {
-            const space = this.store.getSpace(spaceId);
+          if (!existingBudgetAction || existingBudgetAction.status === "expired") {
+            const space = spaceId ? this.store.getSpace(spaceId) : null;
             this.store.actions.upsertAction("system:wake_dispatcher", {
               spaceId,
               checkId: null,
@@ -642,10 +705,12 @@ export class WakeDispatcher {
               dedupeKey,
               kind: "failed",
               rank: 15,
-              ask: space?.name
-                ? `Daily orchestrator budget reached for ${space.name}`
-                : "Daily orchestrator budget reached",
-              summary: `${budget.reason ?? "Daily wake limit reached."} Automated orchestrator wakes are paused for today. Increase the daily budget in Space Policy or dismiss once reviewed.`,
+              ask: spaceId
+                ? space?.name
+                  ? `Daily orchestrator budget reached for ${space.name}`
+                  : "Daily orchestrator budget reached"
+                : "Daily Root orchestrator budget reached",
+              summary: `${budget.reason} Echo keeps queued work and resumes automatically when a slot opens in the rolling 24-hour window. To continue sooner, increase or turn off the daily limit in ${spaceId ? "Space settings" : "Root orchestrator budgets"}.`,
               options: [{ id: "acknowledge", label: "Acknowledge", recommended: true }],
               steps: [],
               recommendation: null,
@@ -659,6 +724,7 @@ export class WakeDispatcher {
               resolvedAt: null,
             });
           }
+          pending.budgetNotice = dedupeKey;
         }
         const skipped = this.store.saveWake("system:wake_dispatcher", {
           id: newId("wake") as WakeId,
@@ -672,7 +738,8 @@ export class WakeDispatcher {
           createdAt: nowIso(),
           settledAt: nowIso(),
         });
-        retry(5 * 60_000);
+        pending.budgetHold = { retryAt: budget.retryAt, wake: skipped };
+        retry(budget.retryAt - epochMillis());
         return skipped;
       }
     }
@@ -701,7 +768,7 @@ export class WakeDispatcher {
       this.store.recordWakeAttempt(queued, batch);
     });
     // Set in-flight lock BEFORE any async await to prevent concurrent flushScope races!
-    const early = new Map<RunId, "failed" | "settled">();
+    const early = new Map<RunId, WakeOutcome>();
     this.inFlight.set(spaceId, { wake: queued, startedAtMs, early, batch });
     const retireBatch = () => {
       this.store.releaseWakeAttempt(queued.id);
@@ -711,8 +778,23 @@ export class WakeDispatcher {
       );
     };
     // Until the gateway is called nothing can have reached the Orchestrator.
+    let release: (() => void) | undefined;
     let dispatched = false;
     let delivered: WakeRecord | null = null;
+    // Pausing during setup is neither a failed attempt nor an uncertain send.
+    // Keep the original receipt so resume picks up exactly this batch.
+    const deferUntilResume = () => {
+      this.inFlight.delete(spaceId);
+      this.store.atomic(() => {
+        this.store.releaseWakeAttempt(queued.id);
+        this.store.saveWake("system:wake_dispatcher", {
+          ...queued,
+          status: "skipped",
+          settledAt: nowIso(),
+        });
+      });
+      return null;
+    };
 
     try {
       // A scheduled rotation intentionally starts fresh. Only an empty scope shares
@@ -728,6 +810,7 @@ export class WakeDispatcher {
       }
       const binding = await this.threads.ensureOrchestratorWorkspace(spaceId);
       if (this.inFlight.get(spaceId)?.wake.id !== queued.id) return null;
+      if (this.store.automationPause) return deferUntilResume();
       // Requests may survive a restart or wait behind another run. Do not fetch
       // fresh worker output for a former owner when a queued wake finally runs.
       const currentEvents = bucket.events.filter(
@@ -802,6 +885,7 @@ export class WakeDispatcher {
         events: currentEvents,
         mirror: this.mirror,
       });
+      release = this.store.automationDispatches.begin();
       dispatched = true;
       const sent = await this.gateway.sendMasterOrchestratorWake({
         orchestratorThreadId: targetThreadId,
@@ -849,6 +933,8 @@ export class WakeDispatcher {
       if (delivered) return delivered;
       const current = this.inFlight.get(spaceId)?.wake;
       if (current?.id !== queued.id) return null;
+      if (this.store.automationPause && (!dispatched || isWakeNotDelivered(error)))
+        return deferUntilResume();
       this.inFlight.delete(spaceId);
       const detail = cutUtf16Safe(
         redactCredentials(error instanceof Error ? error.message : String(error)),
@@ -877,6 +963,8 @@ export class WakeDispatcher {
       }
       // Only the user can release this exact batch. New work remains runnable.
       return this.parkDelivery(current, batch, detail);
+    } finally {
+      release?.();
     }
   }
 

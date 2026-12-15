@@ -1,6 +1,29 @@
 import type { Action } from "@echo/contracts";
 import { Button } from "../t3";
-import type { useActionQueue } from "./useActionOrigin";
+import { ExternalLinkIcon } from "lucide-react";
+import { useEcho } from "../EchoProvider";
+import { useOpenAction, type useActionQueue } from "./useActionOrigin";
+import { deliverySource } from "./ActionView.logic";
+
+export function DeliverySource({ action }: { readonly action: Action }) {
+  const { state } = useEcho();
+  const openAction = useOpenAction();
+  const original = deliverySource(action, state.actions);
+  if (!original) return null;
+  return (
+    <button
+      type="button"
+      className="mt-3 flex w-full min-w-0 cursor-pointer items-start gap-2 rounded-xl border border-border p-3 text-left text-sm hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring"
+      onClick={() => openAction(original.id, { spaceId: original.spaceId })}
+    >
+      <ExternalLinkIcon className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
+      <span className="min-w-0 space-y-1">
+        <span className="block text-xs text-muted-foreground">Open original request</span>
+        <span className="block font-medium wrap-anywhere">{original.ask}</span>
+      </span>
+    </button>
+  );
+}
 
 /** A feed update may settle a decision while its reader is still typing. */
 export function ActionContinuation({

@@ -15,6 +15,113 @@ const identity = { threadId, environmentId, projectId: null };
 const query = { threadId, through: "c" as RunId, after: null };
 
 describe("Native worker projection", () => {
+  it("checks held queues after a stop without probing ordinary completed histories", async () => {
+    const requested = "2026-01-01T10:00:00.000Z";
+    const probe = async (status: string, latestUserMessageAt: string | null) =>
+      (
+        await nativeThreadShell(
+          identity,
+          { status, latestRunRequestedAt: requested, latestUserMessageAt },
+          async () => ({}),
+        )
+      ).mayHaveHeldRuns;
+    expect(await probe("idle", null)).toBe(false);
+    expect(await probe("idle", requested)).toBe(true);
+    expect(await probe("interrupted", requested)).toBe(true);
+    expect(await probe("completed", requested)).toBe(false);
+    expect(await probe("completed", "2026-01-01T10:01:00.000Z")).toBe(true);
+  });
+
+  it("preserves native permission durations and never broadens an unsupported approval", async () => {
+    const choices = ["cancel", "decline", "acceptForSession", "acceptAlways", "accept"];
+    const pending = async (ids: string[]) =>
+      (
+        await nativeThreadShell(
+          identity,
+          { pendingRuntimeRequest: { id: "permit" } },
+          async () => ({
+            runs: [{ id: "r", status: "waiting" }],
+            runtimeRequests: [
+              {
+                id: "permit",
+                status: "pending",
+                kind: "mcp-elicitation",
+                responseCapability: { type: "live" },
+              },
+            ],
+            turnItems: [
+              {
+                type: "approval_request",
+                requestId: "permit",
+                runId: "r",
+                prompt: "Allow calendar access?",
+                options: ids.map((decision) => ({
+                  decision,
+                  label: decision,
+                  warning: "Read events",
+                })),
+              },
+            ],
+          }),
+        )
+      ).pendingRequests[0]!;
+    const request = await pending(choices);
+    expect(request.nativeOnly).not.toBe(true);
+    expect(request.options?.map((option) => option.id)).toEqual(choices);
+    expect(request.options?.[0]?.hint).toBe("Read events");
+    for (const decision of ["acceptForSession", "acceptAlways", "cancel"] as const) {
+      expect(
+        await resolveRequestResponse(
+          {
+            kind: "answer_request",
+            environmentId,
+            threadId,
+            source: "t3_request",
+            requestId: "permit",
+            decision,
+          },
+          async () => undefined,
+        ),
+      ).toEqual({ decision });
+    }
+    expect((await pending([...choices, "unsupported"])).nativeOnly).toBe(true);
+    expect((await pending([...choices, "accept"])).nativeOnly).toBe(true);
+    expect((await pending([])).nativeOnly).toBe(true);
+  });
+
+  it("distinguishes omitted approval options from an explicit empty or malformed list", () => {
+    const read = (options?: unknown) =>
+      extractPendingRequestDetail(
+        "Worker",
+        false,
+        { id: "permit", kind: "command" },
+        {
+          turnItems: [
+            {
+              type: "approval_request",
+              requestId: "permit",
+              command: "npm run check",
+              ...(options === undefined ? {} : { options }),
+            },
+          ],
+        },
+      );
+    expect(read().nativeOnly).not.toBe(true);
+    expect(read().options).toBeUndefined();
+    for (const options of [
+      [],
+      null,
+      "accept",
+      [null],
+      [{ decision: "accept" }],
+      [{ decision: "accept", label: 7 }],
+      [{ decision: "accept", label: "Approve", warning: 42 }],
+      [{ decision: "accept", label: "Approve" }, {}],
+    ]) {
+      expect(read(options)).toMatchObject({ nativeOnly: true, userOnly: true, detail: "" });
+      expect(read(options).options).toBeUndefined();
+    }
+  });
   it("distinguishes unverified PR links from known states across repositories", () => {
     const projection = {
       thread: {
@@ -238,6 +345,20 @@ describe("Native worker projection", () => {
     expect(workerRunSelection(cursorWithoutOrdinal, { runs }).runs[0]).toEqual(runs[2]);
   });
 
+  it("shows native worker permissions and never guesses a missing or unknown mode", async () => {
+    for (const runtimeMode of [
+      "auto",
+      "approval-required",
+      "full-access",
+      "auto-accept-edits",
+      "unknown",
+      undefined,
+    ]) {
+      const shell = await nativeThreadShell(identity, { runtimeMode }, async () => ({}));
+      expect(shell.runtimeMode).toBe(runtimeMode === "unknown" ? undefined : runtimeMode);
+    }
+  });
+
   it("preserves concurrent requests, feedback and subagent provenance without projecting secrets", async () => {
     const shell = {
       pendingRuntimeRequest: { id: "a" },
@@ -318,6 +439,56 @@ describe("Native worker projection", () => {
     expect(JSON.stringify(blocked)).not.toContain("private");
   });
 
+  it("only sends notes with a live decline that accepts feedback", async () => {
+    const answer = {
+      kind: "answer_request",
+      environmentId,
+      threadId,
+      requestId: "cmd",
+      source: "t3_request",
+      text: "Use the other folder",
+    } as const;
+    const decline = { ...answer, decision: "reject" } as const;
+    const capability = { type: "live", supportsFeedback: true };
+    const request = {
+      id: "cmd",
+      kind: "command",
+      status: "pending",
+      responseCapability: capability,
+    };
+    const unexpected = async () => {
+      throw new Error("Unexpected projection lookup");
+    };
+    expect(await resolveRequestResponse({ ...answer, decision: "approve" }, unexpected)).toEqual({
+      decision: "accept",
+    });
+    expect(await resolveRequestResponse({ ...decline, text: "  " }, unexpected)).toEqual({
+      decision: "decline",
+    });
+    expect(
+      await resolveRequestResponse(decline, async () => ({ runtimeRequests: [request] })),
+    ).toEqual({
+      decision: "decline",
+      feedback: answer.text,
+    });
+    for (const change of [
+      { kind: "user_input" },
+      { id: "other" },
+      { status: "resolved" },
+      { responseCapability: { ...capability, type: "message" } },
+      { responseCapability: { ...capability, supportsFeedback: false } },
+    ]) {
+      expect(
+        await resolveRequestResponse(decline, async () => ({
+          runtimeRequests: [{ ...request, ...change }],
+        })),
+      ).toEqual({ decision: "decline" });
+    }
+    await expect(resolveRequestResponse(answer, async () => ({}))).rejects.toThrow(
+      /no longer available/,
+    );
+  });
+
   it("keeps an unmarked private field and all sibling answers on the native worker", async () => {
     const option = { label: "West", description: "Western region" };
     const question = {
@@ -337,6 +508,9 @@ describe("Native worker projection", () => {
       { header: "Which API key should I use?" },
       { options: [{ ...option, label: "Which API key should I use?" }] },
       { options: [{ ...option, description: "What is your OTP?" }] },
+      { options: [{ ...option, preview: "What is your OTP?" }] },
+      { options: [{ ...option, preview: "Details needed to choose a region" }] },
+      { appName: "Which API key should I use?" },
       { options: [{ ...option, value: "password=not-for-echo" }] },
       { initialAnswer: "token=not-for-echo" },
     ]) {

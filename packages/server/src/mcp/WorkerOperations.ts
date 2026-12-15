@@ -54,15 +54,24 @@ export class WorkerOperations {
     id: EffectId,
     state: "running" | "failed" | "interrupted",
   ) {
-    return (
-      this.store.database.db
+    // The only releasable automatic plan is one paused before dispatch.
+    // Never infer that a command was unsent just because its receipt is absent.
+    const db = this.store.database.db;
+    return this.store.atomic(() => {
+      const released = db
         .prepare(`DELETE FROM worker_operation
         WHERE id=? AND space_id=? AND state=? AND effect_id=id
-          AND NOT EXISTS (SELECT 1 FROM effect_row WHERE id=worker_operation.effect_id)
+          AND NOT EXISTS (SELECT 1 FROM effect_row WHERE id=worker_operation.effect_id
+            AND NOT (space_id IS worker_operation.space_id AND t3_command_id='echo:' || id
+              AND status='planned' AND attempts=0 AND gate_verdict='allow'
+              AND action_id IS NULL AND finished_at IS NULL))
           AND NOT EXISTS (SELECT 1 FROM worker_command_receipt WHERE effect_id=worker_operation.effect_id)
           AND NOT EXISTS (SELECT 1 FROM action WHERE source='orchestrator' AND source_ref=worker_operation.effect_id)`)
-        .run(id, spaceId, state).changes > 0
-    );
+        .run(id, spaceId, state);
+      if (!released.changes) return false;
+      db.prepare("DELETE FROM effect_row WHERE id=?").run(id);
+      return true;
+    });
   }
 
   private finish(

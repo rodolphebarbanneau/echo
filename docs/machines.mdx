@@ -29,7 +29,7 @@ Under **Additional workspace permissions**, a workspace administrator can grant 
 
 | Permission | When to enable it |
 | --- | --- |
-| **Read project files** (`filesystem:read`) | The workspace needs to verify file checks or inspect file contents. For Orchestrator reads, also [approve locations for the Space](/docs/spaces#file-access). |
+| **Read project files** (`filesystem:read`) | The workspace needs to verify file checks or let Space Orchestrators read linked Project files on this machine. You can still narrow or turn off reads per Space and Project under [File access](/docs/spaces#file-access). |
 | **Write to source control** (`source-control:write`) | The workspace needs to push branches, create pull requests or merge them. [Space rules and approvals](/docs/automation) still apply. Leave this off for inspection alone. |
 
 To add or remove a permission, open **Settings → Environments**, choose the machine and select **Edit permissions**. Review the selections and choose **Reauthorize**. This replaces the workspace execution credential. Your direct device connection stays separate.

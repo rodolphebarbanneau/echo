@@ -1,6 +1,12 @@
 import type { ActionStep } from "@echo/contracts";
 import { describe, expect, it } from "vite-plus/test";
-import { acceptsStepText, initialStepDrafts, nextUnanswered, stepAnswers } from "./actionSteps";
+import {
+  acceptsStepText,
+  initialStepDrafts,
+  nextUnanswered,
+  stepAnswers,
+  stepTitle,
+} from "./actionSteps";
 
 const split: ActionStep = {
   id: "split",
@@ -11,6 +17,23 @@ const split: ActionStep = {
 };
 
 describe("Action input steps", () => {
+  it("keeps grouped worker questions identifiable and maps every answer to its own id", () => {
+    const steps = Array.from({ length: 4 }, (_, n): ActionStep => ({
+      id: `item_abc${n}`,
+      kind: "text",
+      heading: `Question ${n + 1}`,
+      question: `Quel sujet voulez-vous aborder le jour ${n + 1} ?`,
+    }));
+    expect(steps.map(stepTitle)).toEqual(steps.map((step) => step.question));
+    expect(stepTitle(split)).toBe(split.heading);
+    const answers = stepAnswers(steps, {
+      item_abc0: { text: "Planning" },
+      item_abc2: { text: "Pitch" },
+      item_abc3: { text: "Revue" },
+    });
+    expect(answers).toEqual({ item_abc0: "Planning", item_abc2: "Pitch", item_abc3: "Revue" });
+    expect(nextUnanswered(steps, 3, answers, new Set())).toBe(1);
+  });
   it("uses a typed override and falls back to the exact selected value when cleared", () => {
     const steps = [split];
     expect(acceptsStepText(split)).toBe(true);

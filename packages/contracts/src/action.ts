@@ -143,6 +143,7 @@ export const ActionProposal = Schema.Union([
 export type ActionProposal = typeof ActionProposal.Type;
 
 export const Action = Schema.Struct({
+  /** Latest non-retired delivery receipt. An answer with a receipt cannot be reopened. */
   deliveryId: Schema.optionalKey(Schema.String),
   proposal: Schema.optionalKey(ActionProposal),
   id: ActionId,
@@ -174,3 +175,55 @@ export const Action = Schema.Struct({
   resolvedAt: Schema.NullOr(IsoDateTime),
 });
 export type Action = typeof Action.Type;
+
+/** Keep the same context on newly captured requests and previously saved
+ * Actions. Match complete blocks, including commands spanning blank lines.
+ * Only compare normalized copies, preserving the original formatting for display. */
+export function actionSummaryContext(
+  summary: string,
+  rendered: readonly string[],
+  steps: readonly ActionStep[],
+): string {
+  const normalize = (text: string) => text.replace(/\s+/gu, " ").trim();
+  const prompts = steps.map((step) => `[${step.heading}] ${step.question}`);
+  const known = new Set(
+    [
+      ...rendered,
+      ...prompts,
+      prompts.join("\n"),
+      ...(steps.length === 1 ? [steps[0]!.question] : []),
+    ]
+      .map(normalize)
+      .filter(Boolean),
+  );
+  if (!summary.trim() || known.has(normalize(summary))) return "";
+
+  const paragraphs = summary
+    .split(/\r?\n[ \t]*\r?\n/u)
+    .map((text) => text.trim())
+    .filter(Boolean);
+  const normalized = paragraphs.map(normalize);
+  const targets = [...known];
+  const seen = new Set<string>();
+  const kept: string[] = [];
+  for (let i = 0; i < paragraphs.length; i++) {
+    const key = normalized[i]!;
+    let combined = key;
+    let match = known.has(key) ? i : -1;
+    for (let j = i + 1; j < paragraphs.length; j++) {
+      if (!targets.some((target) => target.startsWith(combined + " "))) break;
+      combined += " " + normalized[j]!;
+      if (known.has(combined)) match = j;
+    }
+    if (match >= i) {
+      i = match;
+      continue;
+    }
+    const paragraph = paragraphs[i]!;
+    if (seen.has(key) || paragraph.split(/\r?\n/u).every((line) => known.has(normalize(line))))
+      continue;
+    seen.add(key);
+    kept.push(paragraph);
+  }
+  return kept.length === paragraphs.length ? summary : kept.join("\n\n");
+}

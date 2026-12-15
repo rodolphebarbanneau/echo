@@ -1,11 +1,20 @@
-import type { ActionId, SpaceId } from "@echo/contracts";
+import type { ActionId, ActionStep, SpaceId } from "@echo/contracts";
 import type { OrchestrationStore } from "../persistence/OrchestrationStore.ts";
+import { itemKey } from "./WorkerReport.ts";
+
+// Prose omits choice labels, which are part of the structured step ID. The
+// wording alone can identify a step only if it occurs once in this form.
+export function replayedChoice(steps: readonly ActionStep[], itemId: string) {
+  const matches = steps.filter((step) => itemKey("decision", step.question) === itemId);
+  return matches.length === 1 && matches[0]?.kind === "choice" ? matches[0] : undefined;
+}
 
 // A decision must have reached the intended worker before it unlocks related work.
 export function decisionState(
   store: OrchestrationStore,
   spaceId: SpaceId,
   reference: string | undefined,
+  itemId?: string,
 ) {
   const action = reference && store.actions.getAction(reference as ActionId);
   if (
@@ -21,11 +30,23 @@ export function decisionState(
   if (action.status !== "resolved") return "review";
   const option = action.resolution?.optionId;
   const label = action.options.find((item) => item.id === option)?.label;
+  const answers = action.resolution?.answers;
+  const answerId =
+    answers &&
+    itemId &&
+    !Object.hasOwn(answers, itemId) &&
+    action.dedupeKey.startsWith("report-question:group:")
+      ? replayedChoice(action.steps, itemId)?.id
+      : itemId;
+  const relevantAnswers =
+    answers && answerId && Object.hasOwn(answers, answerId)
+      ? [answers[answerId]]
+      : Object.values(answers ?? {});
   if (
-    [option, label, action.resolution?.note].some(
+    [option, label, action.resolution?.note, ...relevantAnswers].some(
       (value) =>
         value &&
-        /^(?:no|reject|decline|dismiss|blocked|cancel|stop|non|refuser|annuler|arrêter)(?:[.! ]*)$/iu.test(
+        /^(?:no|reject|decline|dismiss|blocked|cancel|stop|non|refuser|annuler|arrêter|nein)(?:[.! ]*)$/iu.test(
           value.trim(),
         ),
     )

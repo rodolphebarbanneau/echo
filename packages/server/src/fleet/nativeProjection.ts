@@ -1,7 +1,9 @@
 import * as Schema from "effect/Schema";
 import {
   OrchestrationV2UserInputQuestion,
+  ProviderApprovalOption,
   PullRequestState,
+  RuntimeMode,
   ThreadGroup,
 } from "@t3tools/contracts";
 import {
@@ -24,8 +26,10 @@ import type {
 } from "./T3Gateway.ts";
 
 const isThreadGroup = Schema.is(ThreadGroup);
+const isRuntimeMode = Schema.is(RuntimeMode);
 const isPullRequestState = Schema.is(PullRequestState);
 const isInputQuestions = Schema.is(Schema.Array(OrchestrationV2UserInputQuestion));
+const isApprovalOptions = Schema.is(Schema.NonEmptyArray(ProviderApprovalOption));
 
 export function mapT3ShellStatus(status: string | undefined | null): GatewayThreadShell["status"] {
   switch (status) {
@@ -90,11 +94,14 @@ function privatePrompt(item: Row): boolean {
     item.userOnly === true ||
     item.sensitive === true ||
     item.secret === true ||
-    [item.title, item.prompt, item.command, item.reason, item.detail].some(privateField) ||
+    [item.title, item.prompt, item.command, item.reason, item.detail, item.appName].some(
+      privateField,
+    ) ||
     rows(item.options).some((option) =>
       [
         option.label,
         option.description,
+        option.preview,
         option.warning,
         option.value,
         option.id,
@@ -118,6 +125,7 @@ function inputSteps(raw: unknown): readonly ActionStep[] | null {
       q.multiSelect ||
       q.minSelections !== undefined ||
       q.required === false ||
+      q.options.some((option) => option.preview?.trim()) ||
       (!q.options.length && q.allowCustomAnswer === false) ||
       new Set(q.options.map((option) => option.value ?? option.label)).size !== q.options.length
     ) {
@@ -147,22 +155,40 @@ function inputSteps(raw: unknown): readonly ActionStep[] | null {
   return steps;
 }
 
-/** A keyed answer already identifies each field. Only a plain-text response
- * needs a projection lookup to distinguish feedback from a single question. */
+/** T3 accepts feedback only on live, feedback-capable declines. Plain text
+ * answers must resolve to one specific field on the original worker form. */
 export async function resolveRequestResponse(
   effect: Extract<EffectPayload, { kind: "answer_request" }>,
   readProjection: () => Promise<Record<string, unknown> | undefined>,
 ) {
   if (effect.decision) {
-    const decision = effect.decision === "approve" ? ("accept" as const) : ("decline" as const);
-    return { decision, ...(effect.text !== undefined ? { feedback: effect.text } : {}) };
+    const decision =
+      effect.decision === "approve"
+        ? ("accept" as const)
+        : effect.decision === "reject"
+          ? ("decline" as const)
+          : effect.decision;
+    if (decision !== "decline" || !effect.text?.trim()) return { decision };
+    const request = rows((await readProjection())?.runtimeRequests).find(
+      (row) => row.id === effect.requestId && row.status === "pending",
+    );
+    const capability = record(request?.responseCapability);
+    if (
+      request &&
+      request.kind !== "user_input" &&
+      capability.type === "live" &&
+      capability.supportsFeedback === true
+    ) {
+      return { decision, feedback: effect.text };
+    }
+    return { decision };
   }
   if (effect.answers && Object.keys(effect.answers).length) return { answers: effect.answers };
   if (effect.text === undefined) return {};
   const item = collectTurnItems(await readProjection()).find(
     (row) => row.type === "user_input_request" && row.requestId === effect.requestId,
   );
-  if (!item) return { feedback: effect.text };
+  if (!item) throw new Error("This question is no longer available. Check the worker thread.");
   const steps = inputSteps(item.questions);
   if (!steps || steps.length !== 1 || !acceptsStepAnswer(steps[0]!, effect.text)) {
     throw new Error("Complete the form in the worker thread.");
@@ -218,6 +244,24 @@ export function extractPendingRequestDetail(
   }
 
   if (matchingItem?.type === "approval_request") {
+    // Omitted choices use the native defaults. A supplied list is authoritative, so
+    // never turn an empty, malformed or ambiguous approval into a binary prompt.
+    const rawOptions = matchingItem.options;
+    if (
+      rawOptions !== undefined &&
+      (!isApprovalOptions(rawOptions) ||
+        new Set(rawOptions.map((option) => option.decision)).size !== rawOptions.length)
+    ) {
+      return {
+        requestId,
+        source,
+        kind: "approval",
+        userOnly: true,
+        nativeOnly: true,
+        title: "Complete this step in T3",
+        detail: "",
+      };
+    }
     const prompt = typeof matchingItem.prompt === "string" ? matchingItem.prompt : "";
     const reason = typeof matchingItem.reason === "string" ? matchingItem.reason : "";
     const itemTitle =
@@ -226,14 +270,11 @@ export function extractPendingRequestDetail(
         : prompt.slice(0, 140) || fallbackTitle;
     const detail =
       [prompt, reason].filter((s) => s.trim().length > 0).join("\n\n") || fallbackMessageText || "";
-    const rawOptions = Array.isArray(matchingItem.options) ? matchingItem.options : [];
-    const options = rawOptions
-      .filter((o): o is Record<string, unknown> => Boolean(o && typeof o === "object"))
-      .map((o) => ({
-        id: String(o.decision ?? o.id ?? "accept"),
-        label: String(o.label ?? o.decision ?? "Approve"),
-        ...(typeof o.warning === "string" ? { hint: o.warning } : {}),
-      }));
+    const options = rawOptions?.map((o) => ({
+      id: o.decision,
+      label: o.label,
+      ...(o.warning === undefined ? {} : { hint: o.warning }),
+    }));
     const reqKind = String(matchingItem.requestKind ?? rawKind);
     const command =
       typeof matchingItem.command === "string" && matchingItem.command.trim().length > 0
@@ -249,7 +290,7 @@ export function extractPendingRequestDetail(
       title: itemTitle,
       detail,
       ...(command !== undefined ? { command } : {}),
-      ...(options.length > 0 ? { options } : {}),
+      ...(options ? { options } : {}),
     };
   }
 
@@ -302,6 +343,29 @@ function rows(value: unknown): Row[] {
 
 function record(value: unknown): Row {
   return value && typeof value === "object" ? (value as Row) : {};
+}
+
+/** A live response resumes the run owning its card. A message-mode answer
+ * can start another run, so its original run must never be treated as a receipt. */
+export function nativeRequestTarget(projection: Row | undefined, requestId: string) {
+  const request = rows(projection?.runtimeRequests).find((row) => row.id === requestId);
+  const capability = record(request?.responseCapability).type;
+  const card = collectTurnItems(projection).find(
+    (item) =>
+      item.requestId === requestId &&
+      (item.type === "approval_request" || item.type === "user_input_request"),
+  );
+  const node =
+    capability === "live" && !card?.runId && typeof request?.nodeId === "string"
+      ? rows(projection?.nodes).find((item) => item.id === request.nodeId)
+      : undefined;
+  const id = card?.runId || node?.runId;
+  return {
+    found: Boolean(request),
+    hasInputCard: card?.type === "user_input_request",
+    capability,
+    liveRunId: capability === "live" && typeof id === "string" && id ? (id as RunId) : undefined,
+  };
 }
 
 /** Bounded native snapshots can contain a live request but omit its form. */
@@ -374,16 +438,7 @@ function requestCard(
   }
   const body = JSON.stringify(request);
   const approval = request.kind === "approval";
-  // A binary Echo answer must never silently select an option the provider
-  // did not offer, discard a warning, or broaden the scope of a permission.
-  const nativeApproval =
-    approval &&
-    (card?.pushHooks ||
-      card?.fullAccessOverride ||
-      (request.options &&
-        (request.options.length !== 2 ||
-          !request.options.some((option) => option.id === "accept") ||
-          !request.options.some((option) => option.id === "decline"))));
+  const nativeApproval = approval && (card?.pushHooks || card?.fullAccessOverride);
   if (nativeApproval || capability.type === "not_resumable" || redactCredentials(body) !== body) {
     return {
       ...metadata,
@@ -565,9 +620,12 @@ export async function nativeThreadShell(
     shell.activityRunStartedAt ?? shell.latestRunStartedAt ?? shell.latestRunRequestedAt,
   );
   const completedAt = iso(shell.latestRunCompletedAt);
+  const lastMessage = iso(shell.latestUserMessageAt);
+  const requested = iso(shell.latestRunRequestedAt);
   return {
     ...identity,
     title,
+    ...(isRuntimeMode(shell.runtimeMode) ? { runtimeMode: shell.runtimeMode } : {}),
     ...(isThreadGroup(shell.group) ? { group: shell.group } : {}),
     ...(lineage.relationshipToParent === "subagent" && typeof lineage.parentThreadId === "string"
       ? { parentThreadId: lineage.parentThreadId as ThreadId }
@@ -578,6 +636,15 @@ export async function nativeThreadShell(
     status: mapT3ShellStatus(typeof shell.status === "string" ? shell.status : undefined),
     ...(typeof shell.status === "string" ? { nativeStatus: shell.status } : {}),
     ...(shell.latestRunStopRequested === true ? { latestRunStopRequested: true } : {}),
+    hasStopTargets: tasks.length > 0 || shell.usageLimitResetAt != null,
+    // Held runs disappear from latestRunId, but their user messages remain visible.
+    mayHaveHeldRuns:
+      shell.latestUserMessageAt !== null &&
+      (shell.latestRunStopRequested === true ||
+        shell.status === "idle" ||
+        shell.status === "cancelled" ||
+        shell.status === "interrupted" ||
+        Boolean(lastMessage && (!requested || lastMessage > requested))),
     hasPendingWork: Boolean(
       shell.status === "queued" ||
       shell.activityRunStatus ||

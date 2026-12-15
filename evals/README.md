@@ -28,12 +28,11 @@ Echo runs locally by default. Only enable external classification when sending e
   "provider": "openai",
   "model": "<structured-output-model>",
   "apiKey": "<dedicated-key>",
-  "dailyRequests": 8,
-  "spaces": { "<space-id>": 3 }
+  "spaces": ["<space-id>"]
 }
 ```
 
-Choose a compatible model for [OpenAI structured outputs](https://developers.openai.com/api/docs/guides/structured-outputs) or [Anthropic structured outputs](https://platform.claude.com/docs/en/build-with-claude/structured-outputs) (`anthropic`). Removing a Space or deleting the profile disables future sends for that scope. There is no fallback to chat credentials. Counters apply across model changes. Limits are positive whole numbers up to 1,000 per UTC day. Each attempt reserves one request globally and for the Space before sending, including failed attempts. Exhaustion defers analysis until the next UTC day. The usage table tracks request counts, excerpt bytes and output ceilings, with cleanup after 90 days on reservation. Enforce monetary limits separately at the provider.
+Choose a compatible model for [OpenAI structured outputs](https://developers.openai.com/api/docs/guides/structured-outputs) or [Anthropic structured outputs](https://platform.claude.com/docs/en/build-with-claude/structured-outputs) (`anthropic`). Removing a Space or deleting the profile disables future sends for that scope. There is no fallback to chat credentials. Daily request caps are off by default; opt in by setting `dailyRequests` to a positive whole number and/or mapping authorized Space IDs in `spaces` to positive whole numbers (or `null` for no per-Space limit), with no low upper cap. Counters apply across model changes. Each attempt records one request globally and for the Space before sending, including failed attempts. When an opted-in limit is exhausted, analysis defers until the next UTC day. The usage table tracks request counts, excerpt bytes and output ceilings, with cleanup after 90 days on reservation. Enforce monetary limits separately at the provider.
 
 Classification only proposes labels for uncertain or informational text. It has no tools and cannot approve work or prove a check. Sensitive replies detected by Echo stay out of this path. Redaction cannot recognize every possible credential format. Each request accepts at most 32 excerpts of 520 UTF-16 units each within 8,192 UTF-8 bytes of JSON, with a 512-token output ceiling. Each job has a 30-second deadline and a single retry after 15 seconds for transient failure. The scheduler allows two analyses globally and one per Space. Late results must still match the active owner and job generation.
 

@@ -9,6 +9,7 @@ import { CreateSpaceDialog } from "../components/CreateSpaceDialog";
 import { SpaceIcon } from "../components/SpaceIcon";
 import { SpaceScopeMenu } from "../components/SpaceScopeMenu";
 import { SpaceCounts } from "../sidebar/SidebarFields";
+import { RootBudgetsSection } from "./RootBudgetsSection";
 import { SpaceRulesSections } from "./SpaceRulesSections";
 import { useSidebarScopeStore } from "../stores/sidebarScopeStore";
 import {
@@ -366,6 +367,7 @@ function SpaceSettingsContent({ selectedId }: { selectedId: string | undefined }
             </Button>
           </PageEmptyState>
           {spaces.length > 0 && <SpaceList spaces={spaces} open={open} />}
+          <RootBudgetsSection />
         </div>
       )}
       <CreateSpaceDialog

@@ -20,9 +20,10 @@ import {
   type EffectPayload,
   type GoalId,
   type IsoDateTime,
+  type RunId,
 } from "@echo/contracts";
 import type { DecisionDelivery } from "../engine/DecisionDelivery.ts";
-import { prepareWorkerEffect } from "../engine/workerDispatch.ts";
+import { assertWorkerLaunchMode, prepareWorkerEffect } from "../engine/workerDispatch.ts";
 import type { EffectExecutor } from "../engine/EffectExecutor.ts";
 import type { WakeDispatcher } from "../engine/WakeDispatcher.ts";
 import type { FleetMirror } from "../fleet/FleetMirror.ts";
@@ -63,11 +64,20 @@ function formatResolutionForForwarding(
     parts.push(`Selected option: ${opt?.label ?? resolution.optionId}`);
   }
   if (resolution.note && resolution.note.trim().length > 0) {
-    parts.push(`User response: ${resolution.note.trim()}`);
+    const label =
+      resolution.answers && action.dedupeKey.startsWith("report-question:")
+        ? "Additional note"
+        : "User response";
+    parts.push(`${label}: ${resolution.note.trim()}`);
   }
   if (resolution.answers && Object.keys(resolution.answers).length > 0) {
-    const formattedAnswers = Object.entries(resolution.answers)
-      .map(([k, v]) => `- ${k}: ${typeof v === "string" ? v : JSON.stringify(v)}`)
+    const answers = resolution.answers;
+    const formattedAnswers = action.steps
+      .map((step) => {
+        const value = answers[step.id];
+        const choice = step.choices?.find((option) => (option.value ?? option.label) === value);
+        return `- ${step.question} ${choice?.label ?? value}`;
+      })
       .join("\n");
     parts.push(`Answers:\n${formattedAnswers}`);
   }
@@ -111,39 +121,128 @@ export function createActionHandlers({
     return action;
   }
 
-  async function clarifyAction({ commit, actor, method, payload }: RpcRequest) {
-    const action = requireAction(requireRpcString(payload, "actionId") as ActionId);
+  // Only one turn can start in a native side chat at a time. A retry from the
+  // UI may have a new mutation ID even while the original answer is on its way.
+  const pendingQuestions = new Map<ActionId, { question: string; result: Promise<unknown> }>();
+  async function clarifyAction(request: RpcRequest) {
+    const action = requireAction(requireRpcString(request.payload, "actionId") as ActionId);
     if (isManualSetupAction(action) || action.steps.some((step) => step.kind === "secret")) {
       throw new EchoRpcError({
         code: "invalid_input",
         reason: "Handle private setup directly on the worker.",
       });
     }
+    if (request.method === ECHO_RPC_METHODS.actionsAttachSideChat)
+      return runClarification(request, action);
+    const question = requireRpcString(request.payload, "question");
+    const current = pendingQuestions.get(action.id);
+    if (current) {
+      if (current.question === question) return current.result;
+      throw new EchoRpcError({
+        code: "conflict",
+        reason: "A question is already in progress. Check the side chat before asking again.",
+      });
+    }
+    const result = runClarification(request, action, question);
+    pendingQuestions.set(action.id, { question, result });
+    try {
+      return await result;
+    } finally {
+      pendingQuestions.delete(action.id);
+    }
+  }
+
+  function clarificationContext(action: Action) {
+    return [
+      action.ask,
+      `Action ID for echo_read_action: ${action.id}`,
+      action.summary,
+      action.recommendation?.rationale,
+      ...action.steps.flatMap((step) => [
+        step.question,
+        ...(step.choices ?? []).map((choice) =>
+          [choice.label, choice.hint].filter(Boolean).join(" · "),
+        ),
+      ]),
+      ...action.options.map((option) => [option.label, option.hint].filter(Boolean).join(" · ")),
+    ]
+      .filter(Boolean)
+      .join("\n");
+  }
+
+  async function runClarification(
+    { commit, actor, payload }: RpcRequest,
+    action: Action,
+    question?: string,
+  ) {
     if (!host.clarify) {
       throw new EchoRpcError({
         code: "conflict",
         reason: "This Master cannot open a read-only clarification.",
       });
     }
-    const question =
-      method === ECHO_RPC_METHODS.actionsAskFirst
-        ? requireRpcString(payload, "question")
-        : undefined;
+    const context = clarificationContext(action);
+    let linkedThreadId = action.sideChatThreadId ?? null;
+    const currentAction = (replyThreadId?: string) => {
+      const current = requireAction(action.id);
+      if (
+        current.spaceId !== action.spaceId ||
+        current.environmentId !== action.environmentId ||
+        current.threadId !== action.threadId ||
+        current.sourceRef !== action.sourceRef ||
+        current.payloadDigest !== action.payloadDigest ||
+        isManualSetupAction(current) ||
+        current.steps.some((step) => step.kind === "secret") ||
+        clarificationContext(current) !== context
+      )
+        throw new EchoRpcError({
+          code: "conflict",
+          reason: "The request changed. Open the latest Action to ask about it.",
+        });
+      if (
+        replyThreadId &&
+        (current.sideChatThreadId ?? null) !== linkedThreadId &&
+        current.sideChatThreadId !== replyThreadId
+      )
+        throw new EchoRpcError({
+          code: "conflict",
+          reason: "Open the current side chat to ask this question.",
+        });
+      return current;
+    };
+    const beforeDispatch = (threadId?: string) => {
+      if (question && store.automationPause)
+        throw new EchoRpcError({
+          code: "conflict",
+          reason: "Automation is paused. Resume it before asking a question.",
+        });
+      return currentAction(threadId);
+    };
+    beforeDispatch();
     const parent = await ensureOrchestratorThread(actor, action.spaceId);
-    const context = [
-      action.ask,
-      action.summary,
-      action.recommendation?.rationale,
-      ...action.options.map((option) => [option.label, option.hint].filter(Boolean).join(" · ")),
-      `Action ID for echo_read_action: ${action.id}`,
-    ]
-      .filter(Boolean)
-      .join("\n");
+    // An earlier question may have just replaced an archived fork.
+    linkedThreadId = beforeDispatch().sideChatThreadId ?? null;
     const { threadId: replyThreadId, answer } = await host.clarify({
       parentThreadId: parent.threadId,
       actionId: action.id,
+      linkedThreadId,
       context,
-      ...(question === undefined ? {} : { question }),
+      ...(question === undefined
+        ? {}
+        : {
+            question,
+            onReady: (threadId) => {
+              const current = beforeDispatch(threadId);
+              linkedThreadId = threadId;
+              if (current.sideChatThreadId !== threadId)
+                store.actions.updateAction(
+                  actor,
+                  { ...current, sideChatThreadId: threadId },
+                  "action.side_chat_linked",
+                );
+              return store.automationDispatches.begin();
+            },
+          }),
     });
     if (question === undefined) {
       if (payload.sideChatThreadId !== undefined && payload.sideChatThreadId !== replyThreadId) {
@@ -153,11 +252,15 @@ export function createActionHandlers({
         });
       }
       return commit(() => {
-        const updated = store.actions.updateAction(
-          actor,
-          { ...requireAction(action.id), sideChatThreadId: replyThreadId },
-          "action.side_chat_linked",
-        );
+        const current = currentAction(replyThreadId);
+        const updated =
+          current.sideChatThreadId === replyThreadId
+            ? current
+            : store.actions.updateAction(
+                actor,
+                { ...current, sideChatThreadId: replyThreadId },
+                "action.side_chat_linked",
+              );
         return {
           ...updated,
           parentThreadId: parent.threadId,
@@ -165,6 +268,11 @@ export function createActionHandlers({
         };
       });
     }
+    if (!answer.trim())
+      throw new EchoRpcError({
+        code: "unavailable",
+        reason: "The agent returned no reply. Check the side chat.",
+      });
     const exchange = {
       id: newId("ask"),
       question,
@@ -172,19 +280,15 @@ export function createActionHandlers({
       createdAt: nowIso(),
     };
     // The user can resolve, dismiss or ask another question while the worker replies.
-    const latest = requireAction(action.id);
-    const sideChatThreadId =
-      latest.sideChatThreadId !== action.sideChatThreadId
-        ? (latest.sideChatThreadId ?? null)
-        : (replyThreadId ?? latest.sideChatThreadId ?? null);
+    const latest = currentAction(replyThreadId);
     const updatedAction: Action = {
       ...latest,
-      sideChatThreadId,
+      sideChatThreadId: replyThreadId,
       askHistory: [...(latest.askHistory ?? []), exchange],
     };
     return commit(() => {
       store.actions.updateAction(actor, updatedAction, "action.asked");
-      return { exchangeId: exchange.id, answer, sideChatThreadId };
+      return { exchangeId: exchange.id, answer, sideChatThreadId: replyThreadId };
     });
   }
 
@@ -266,15 +370,26 @@ export function createActionHandlers({
       if (
         nativeRequest &&
         action.kind === "approval" &&
-        ((selectedOption?.id !== "approve" && selectedOption?.id !== "reject") ||
-          selectedOption.effect?.kind !== "answer_request" ||
+        (selectedOption?.effect?.kind !== "answer_request" ||
           selectedOption.effect.decision !== selectedOption.id ||
           resolution.note !== undefined ||
           resolution.answers !== undefined)
       ) {
         throw new EchoRpcError({
           code: "invalid_input",
-          reason: "Choose Approve or Reject to answer this worker request.",
+          reason: "Choose one of the permissions offered by the worker.",
+        });
+      }
+      if (
+        nativeRequest &&
+        selectedOption?.effect?.kind === "answer_request" &&
+        selectedOption.effect.decision === "acceptAlways" &&
+        !user.scopes.includes(AuthSettingsWriteScope)
+      ) {
+        throw new EchoRpcError({
+          code: "insufficient_scope",
+          requiredScope: AuthSettingsWriteScope,
+          reason: "Saving a permanent permission requires settings access.",
         });
       }
       if (
@@ -396,6 +511,8 @@ export function createActionHandlers({
           code: "conflict",
           reason: "Assistance expired. Request a fresh supervised session.",
         });
+      if (effectToRun?.kind === "launch_thread" && action.spaceId)
+        assertWorkerLaunchMode(effectToRun, store.getPolicy(action.spaceId));
       if (
         effectToRun &&
         "projectId" in effectToRun &&
@@ -411,25 +528,52 @@ export function createActionHandlers({
           code: "unavailable",
           reason: "The target Project is no longer linked to this Space.",
         });
-      if (
-        action.dedupeKey.startsWith("report-question:") &&
-        !selectedOption &&
-        action.spaceId &&
-        action.sourceRef
-      ) {
-        const item = wakeDispatcher.inbox
-          .read(action.spaceId, action.sourceRef)
-          .items.find((i) => i.disposition?.reference === action.id);
-        if (
-          !item ||
-          (item.allowCustom === false &&
-            (!hasAnswers || action.steps.length === 0 || trimmedNote)) ||
-          action.kind !== "input"
-        )
+      if (action.source === "engine" && action.dedupeKey.startsWith("report-question:")) {
+        const { environmentId, threadId, spaceId, sourceRef } = action;
+        if (!selectedOption && action.kind !== "input")
           throw new EchoRpcError({
             code: "invalid_input",
             reason: "Choose one of the listed options.",
           });
+        if (action.kind === "input") {
+          if (!environmentId || !threadId || !spaceId || !sourceRef)
+            throw new EchoRpcError({ code: "conflict", reason: "The worker request changed." });
+          // The persisted steps above define the form. Look up only the original
+          // ownership and the choice restriction on older, step-less Actions.
+          const report = database.db
+            .prepare(`SELECT r.assignment_revision, r.run_id,
+              max(json_extract(item.value,'$.allowCustom') = 0) AS closed
+              FROM worker_result r, json_each(r.items_json) item
+              WHERE r.id=? AND r.space_id=? AND r.environment_id=? AND r.thread_id=?
+                AND json_extract(item.value,'$.disposition.reference')=?
+              GROUP BY r.id`)
+            .get(sourceRef, spaceId, environmentId, threadId, action.id);
+          if (!action.steps.length && (hasAnswers || (!selectedOption && report?.closed === 1)))
+            throw new EchoRpcError({
+              code: "invalid_input",
+              reason: "Choose one of the listed options.",
+            });
+          if (store.fleet.getEnvironment(environmentId)?.status === "retrying")
+            throw new EchoRpcError({
+              code: "unavailable",
+              reason: "The worker machine is offline. Nothing was sent. Reconnect and try again.",
+            });
+          if (
+            !report ||
+            !store.canAccessWorkerResult(
+              environmentId,
+              threadId,
+              spaceId,
+              Number(report.assignment_revision),
+              report.run_id as RunId,
+            )
+          )
+            throw new EchoRpcError({
+              code: "conflict",
+              reason:
+                "The worker or its access changed. Check the original request before retrying.",
+            });
+        }
       }
       // Validate consequential targets before recording consent. Recheck at dispatch.
       if (effectToRun && effectClassOf(effectToRun.kind) !== "steer") {
@@ -674,6 +818,11 @@ export function createActionHandlers({
         };
         let continuation: { spaceId: SpaceId; reason: string; receipt: string } | null = null;
         const updated = store.actions.updateAction(actor, resolved, "action.resolved");
+        if (effectToRun && store.automationPause)
+          throw new EchoRpcError({
+            code: "conflict",
+            reason: "Automation is paused. Resume it before sending this answer to a worker.",
+          });
         const delivery = effectToRun
           ? deliveries.reserve(actor, updated, effectToRun, expectedDigest)
           : null;
@@ -697,9 +846,21 @@ export function createActionHandlers({
           !waitForWorker &&
           !(assisted && resolution.optionId === "manual")
         ) {
+          const relatedGoal =
+            resolution.optionId === "accept_goal"
+              ? proposedGoalId
+              : action.proposal?.kind === "goal" &&
+                  action.proposal.operation === "resume" &&
+                  selectedOption?.id === "approve"
+                ? action.proposal.goalId
+                : action.dedupeKey.startsWith("stalled_goal:")
+                  ? action.sourceRef
+                  : action.checkId
+                    ? store.goals.getCheck(action.checkId)?.goalId
+                    : null;
           const reason = action.dedupeKey.startsWith("delivery:")
             ? `Check the delivery status for Action [${action.sourceRef}]. Inspect the current worker and receipt without resending the operation. Report the observed outcome or a specific blocker. No new execution is authorized.`
-            : `Action [${action.id}] resolved by user. Read echo_read_action for the decision and continue accordingly. Choice: ${selectedOption?.id ?? "written answer"}.`;
+            : `Action [${action.id}] resolved by user.${relatedGoal ? " Continue Goal [" + relatedGoal + "]." : ""} Read echo_read_action for the decision and continue accordingly. Choice: ${selectedOption?.id ?? "written answer"}.`;
           continuation = {
             spaceId: action.spaceId,
             reason,

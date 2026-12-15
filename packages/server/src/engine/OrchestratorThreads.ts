@@ -248,10 +248,12 @@ export class OrchestratorThreads {
       throw new Error("This Echo provider session is inactive. Start a new turn.");
     }
     const spaceId = binding.spaceId ?? builderSpace;
-    const limit = (spaceId && this.store.getPolicy(spaceId)?.budgets) || DEFAULT_SPACE_BUDGETS;
+    const limit = spaceId
+      ? (this.store.getPolicy(spaceId)?.budgets ?? DEFAULT_SPACE_BUDGETS)
+      : this.store.getRootBudgets();
     const last = this.turns.get(threadId);
     const calls = last?.runId === runId ? last.calls : 0;
-    if (calls >= limit.maxToolCallsPerRun)
+    if (limit.maxToolCallsPerRun !== null && calls >= limit.maxToolCallsPerRun)
       throw new Error("Tool call budget exceeded for this turn.");
     this.turns.set(threadId, { runId, calls: calls + 1 });
     return runId;

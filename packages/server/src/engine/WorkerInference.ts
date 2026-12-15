@@ -11,24 +11,53 @@ import {
 import type { WorkerJob } from "./WorkerJobs.ts";
 
 export const PROFILE_NAME = "echo.worker-analysis.v1";
-type Policy = Credentials & { dailyRequests: number; spaces: Record<string, number> };
+type Policy = Credentials & {
+  dailyRequests: number | null;
+  spaces: Record<string, number | null>;
+};
+const isPositiveSafeInt = (n: unknown): n is number =>
+  typeof n === "number" && Number.isSafeInteger(n) && n > 0;
+const isOptionalLimit = (n: unknown): n is number | null => n === null || isPositiveSafeInt(n);
+
 function policy(json: string): Policy {
   const profile: unknown = JSON.parse(json);
   if (!validCredentials(profile)) throw new Error("invalid_analysis_profile");
-  const { dailyRequests, spaces } = profile as Policy;
-  const validLimit = (n: number) => Number.isSafeInteger(n) && n > 0 && n <= 1000;
+  const raw = profile as Record<string, unknown>;
   if (
-    !validLimit(dailyRequests) ||
-    !spaces ||
-    Array.isArray(spaces) ||
-    typeof spaces !== "object" ||
-    Object.values(spaces).some((n) => !validLimit(n)) ||
-    Object.keys(profile).some(
+    Object.keys(raw).some(
       (key) => !["provider", "model", "apiKey", "dailyRequests", "spaces"].includes(key),
     )
   )
     throw new Error("invalid_analysis_profile");
-  return profile as Policy;
+  const rawDaily = raw.dailyRequests;
+  const dailyRequests = rawDaily === undefined ? null : rawDaily;
+  if (!isOptionalLimit(dailyRequests)) throw new Error("invalid_analysis_profile");
+  const rawSpaces = raw.spaces;
+  let spaces: Record<string, number | null>;
+  if (Array.isArray(rawSpaces)) {
+    spaces = Object.create(null) as Record<string, number | null>;
+    for (const entry of rawSpaces) {
+      if (typeof entry !== "string" || !entry.trim() || entry.trim() !== entry)
+        throw new Error("invalid_analysis_profile");
+      spaces[entry] = null;
+    }
+  } else if (rawSpaces && typeof rawSpaces === "object") {
+    spaces = Object.create(null) as Record<string, number | null>;
+    for (const [spaceId, limit] of Object.entries(rawSpaces)) {
+      if (!spaceId.trim() || spaceId.trim() !== spaceId || !isOptionalLimit(limit))
+        throw new Error("invalid_analysis_profile");
+      spaces[spaceId] = limit;
+    }
+  } else {
+    throw new Error("invalid_analysis_profile");
+  }
+  return {
+    provider: profile.provider,
+    model: profile.model,
+    apiKey: profile.apiKey,
+    dailyRequests,
+    spaces,
+  };
 }
 
 export class AnalysisBudgetExceeded extends Schema.TaggedError<
@@ -57,6 +86,7 @@ export function workerInference(
       day = isoAt(now).slice(0, 10);
     const db = store.database.db;
     const version = "labels-1/" + profile.provider + "/" + profile.model;
+    const spaceLimit = profile.spaces[job.space_id] ?? null;
     store.atomic(() => {
       const usage = db
         .prepare(`SELECT coalesce(sum(requests),0) AS total,
@@ -64,8 +94,8 @@ export function workerInference(
         FROM worker_analysis_usage WHERE day=?`)
         .get(job.space_id, day)!;
       if (
-        Number(usage.total) >= profile.dailyRequests ||
-        Number(usage.scope) >= profile.spaces[job.space_id]!
+        (profile.dailyRequests !== null && Number(usage.total) >= profile.dailyRequests) ||
+        (spaceLimit !== null && Number(usage.scope) >= spaceLimit)
       )
         throw new AnalysisBudgetExceeded({
           retryAt: isoAt(now + 86_400_000).slice(0, 10) + "T00:00:00.000Z",

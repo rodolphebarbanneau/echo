@@ -36,7 +36,7 @@ import { DecisionDelivery } from "../engine/DecisionDelivery.ts";
 import { EffectExecutor } from "../engine/EffectExecutor.ts";
 import { GoalLoop } from "../engine/GoalLoop.ts";
 import { OrchestratorThreads } from "../engine/OrchestratorThreads.ts";
-import { WorkerJobs, eventById } from "../engine/WorkerJobs.ts";
+import { WorkerJobs, WorkerJobPausedError, eventById } from "../engine/WorkerJobs.ts";
 import { analyzeEvidence, analyzeLocalEvidence } from "../engine/WorkerAnalysis.ts";
 import { workerInference } from "../engine/WorkerInference.ts";
 import { ReviewLoop } from "../engine/ReviewLoop.ts";
@@ -67,6 +67,7 @@ import {
   type EnsureOrchestratorThread,
 } from "./rpc.ts";
 import { createActionHandlers } from "./actionRpc.ts";
+import { automationControl } from "./automationControl.ts";
 import { createGoalHandlers } from "./goalRpc.ts";
 import { createSpaceHandlers } from "./spaceRpc.ts";
 import { createOrchestratorHandlers } from "./orchestratorRpc.ts";
@@ -238,6 +239,7 @@ export class OrchestrationEngine {
       this.budgets,
       this.orchestratorThreads,
       {
+        onIdle: (wake, failed) => this.goalLoop.onOrchestratorIdle(wake, failed),
         ...(options.wakeCoalesceMs === undefined ? {} : { coalesceMs: options.wakeCoalesceMs }),
         ...(options.wakeMaxCoalesceMs === undefined
           ? {}
@@ -316,6 +318,8 @@ export class OrchestrationEngine {
             (result) => inbox.verificationResult(job, [result]),
             signal,
           );
+          if (results.some(({ skippedReason }) => skippedReason === "paused"))
+            throw new WorkerJobPausedError({ message: "Automation is paused." });
           if (
             results.some(
               ({ skippedReason }) =>
@@ -403,6 +407,32 @@ export class OrchestrationEngine {
     });
 
     this.rpcHandlers = {
+      [ECHO_RPC_METHODS.orchestratorControlAutomation]: automationControl({
+        store: this.store,
+        gateway: this.gateway,
+        host: this.host,
+        onOrchestratorStopped: (threadId) => this.wakeDispatcher.threadStopped(threadId),
+        hold: (interrupt) => {
+          this.goalLoop.stop();
+          this.widgetRunner.stopRefreshScheduler(interrupt);
+          if (interrupt) {
+            this.workerJobs.interrupt();
+            this.checkVerifier.stop();
+          }
+        },
+        resume: () => {
+          this.startAutomationTimers();
+          this.wakeSnoozedActions();
+          this.reviewLoop.expire();
+          this.deliveries.resume();
+          this.deliveries.reconcile();
+          this.workerJobs.pump();
+          this.wakeDispatcher.resume();
+          // Give new Goal triggers the normal coalescing window while worker
+          // analysis and verification resume. Existing receipts can drain now.
+          this.goalLoop.resume();
+        },
+      }),
       ...createActionHandlers({
         store: this.store,
         host: this.host,
@@ -487,7 +517,9 @@ export class OrchestrationEngine {
     if (!threadId || this.rejecting.has(event.id)) return;
     this.rejecting.add(event.id);
     try {
-      if (event.payload.kind === "approval" && typeof event.payload.requestId === "string") {
+      if (this.store.automationPause && event.runId && this.host.interruptMasterRun) {
+        await this.host.interruptMasterRun(threadId, event.runId);
+      } else if (event.payload.kind === "approval" && typeof event.payload.requestId === "string") {
         await this.gateway.executeEffect(
           {
             kind: "answer_request",
@@ -560,6 +592,10 @@ export class OrchestrationEngine {
     const cancelled = event.payload.status === "cancelled";
     this.store.atomic(() => {
       if (!review) this.wakeDispatcher.inbox.capture(spaceId, event, title);
+      this.deliveries.reconcile(false, {
+        environmentId: owner.environmentId,
+        threadId: owner.threadId,
+      });
       if (event.payload.captureState !== "missing") {
         if (review || (!cancelled && event.payload.status === "completed"))
           this.workerJobs.enqueue("review", event, spaceId, owner.revision);
@@ -582,7 +618,9 @@ export class OrchestrationEngine {
       if (
         event.environmentId === this.host.masterEnvironmentId &&
         event.threadId !== null &&
-        orchIds.has(event.threadId)
+        (orchIds.has(event.threadId) ||
+          thread.projectId?.startsWith("echo_internal_") ||
+          event.threadId.startsWith("thr_clarification_"))
       ) {
         const matchingWidget = this.store.boards
           .listWidgets()
@@ -594,14 +632,15 @@ export class OrchestrationEngine {
               .find((p) => p.orchestratorThreadId === event.threadId);
             const isRoot = this.orchestratorThreads.getRootThreadId() === event.threadId;
             if (matchingSpace || isRoot) {
-              const completedWake = this.wakeDispatcher.markWakeSettled(
+              this.wakeDispatcher.markWakeSettled(
                 matchingSpace?.id ?? null,
-                event.payload.status === "completed" ? "settled" : "failed",
+                event.payload.status === "completed"
+                  ? "settled"
+                  : event.payload.status === "cancelled"
+                    ? "cancelled"
+                    : "failed",
                 event.runId,
               );
-              if (completedWake && event.payload.status !== "cancelled") {
-                this.goalLoop.onOrchestratorIdle(completedWake, event.payload.status === "failed");
-              }
             }
           }
         } else if (event.type === "needs_input" || event.type === "workflow_needs_input") {
@@ -680,6 +719,13 @@ export class OrchestrationEngine {
     });
   }
 
+  private startAutomationTimers() {
+    if (this.disableBackgroundTimers || this.store.automationPause) return;
+    this.checkVerifier.start(5 * 60 * 1000);
+    this.goalLoop.start(30_000);
+    this.widgetRunner.startRefreshScheduler();
+  }
+
   async start(): Promise<void> {
     this.stopped = false;
     await migrateRootWorkspace(this.host, this.store);
@@ -711,11 +757,10 @@ export class OrchestrationEngine {
       this.wakeDispatcher.restorePending();
       void this.mirror.pollAll();
       this.mirror.start(2_500);
-      this.checkVerifier.start(5 * 60 * 1000);
-      this.goalLoop.start(30_000);
-      this.widgetRunner.startRefreshScheduler();
+      this.startAutomationTimers();
       this.maintenanceTimer = setInterval(() => {
         void this.enrolment.retryPendingRevocations().catch(() => {});
+        if (this.store.automationPause) return;
         this.wakeDispatcher.expireDeliveredWakes();
         this.workerJobs.pump();
         this.deliveries.reconcile();
@@ -745,7 +790,7 @@ export class OrchestrationEngine {
     this.mirror.stop();
     this.checkVerifier.stop();
     this.goalLoop.stop();
-    this.widgetRunner.stopRefreshScheduler();
+    this.widgetRunner.stopRefreshScheduler(true);
     this.wakeDispatcher.stop();
     this.orchestratorThreads.close();
     if (this.maintenanceTimer) clearInterval(this.maintenanceTimer);
@@ -875,6 +920,21 @@ export class OrchestrationEngine {
 
       // Two clients can submit different mutation IDs for the same decision while
       // its effect is awaiting the worker. Only one transition may own that action.
+      if (
+        this.store.automationPause &&
+        (method === ECHO_RPC_METHODS.orchestratorSend ||
+          method === ECHO_RPC_METHODS.actionsAskFirst ||
+          method === ECHO_RPC_METHODS.goalsRunLoopNow ||
+          method === ECHO_RPC_METHODS.checksVerifyNow ||
+          method === ECHO_RPC_METHODS.checksClearHold ||
+          (method === ECHO_RPC_METHODS.actionsReopen && payload.sendUndoToThread === true) ||
+          (method === ECHO_RPC_METHODS.orchestratorControlWorker &&
+            payload.operation === "guidance"))
+      )
+        throw new EchoRpcError({
+          code: "conflict",
+          reason: "Automation is paused. Resume it before starting new work.",
+        });
       const actionId = ACTION_TRANSITIONS.has(method)
         ? requireRpcString(payload, "actionId")
         : null;
@@ -1133,6 +1193,11 @@ export class OrchestrationEngine {
     readonly environmentId: EnvironmentId;
     readonly threadId: ThreadId;
   }> {
+    if (this.store.automationPause)
+      throw new EchoRpcError({
+        code: "conflict",
+        reason: "Resume automation before building a widget.",
+      });
     const trimmedPrompt = input.prompt.trim();
     if (!trimmedPrompt) {
       throw new EchoRpcError({
@@ -1247,6 +1312,7 @@ export class OrchestrationEngine {
         : `Save valid @echo/widget-sdk files (widget.json + index.ts, NEVER raw HTML) using echo_upsert_widget({ slug: "${widget.slug}", ... }) and verify with echo_check_widget until echo_upsert_widget returns completed: true.`,
     ].join("\n");
 
+    const release = this.store.automationDispatches.begin();
     try {
       await this.gateway.sendMasterOrchestratorWake({
         orchestratorThreadId: ensured.threadId,
@@ -1262,6 +1328,8 @@ export class OrchestrationEngine {
         code: "unavailable",
         reason: err instanceof Error ? err.message : String(err),
       });
+    } finally {
+      release();
     }
 
     const updatedWidget = this.store.boards.getWidget(ensured.widget.id) ?? ensured.widget;

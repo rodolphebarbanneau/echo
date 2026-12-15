@@ -633,6 +633,13 @@ describe("T3GatewayLive against real T3 Code HTTP endpoints", () => {
 
     expect(wsCalls.at(-3)?.payload).not.toHaveProperty("outputSchema");
     expect(wsCalls.at(-3)?.payload).not.toHaveProperty("deliveryIntent");
+    await gateway.setWorkerRuntimeMode(shell, "auto", "cmd_permissions");
+    expect(wsCalls.at(-1)?.payload).toEqual({
+      type: "thread.runtime-mode.set",
+      threadId: "thr_r1",
+      commandId: "cmd_permissions",
+      runtimeMode: "auto",
+    });
     db.close();
   });
 

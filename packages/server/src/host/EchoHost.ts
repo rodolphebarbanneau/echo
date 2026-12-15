@@ -7,6 +7,7 @@ import type {
   EnvironmentId,
   ProjectId,
   RunId,
+  RuntimeMode,
   ThreadId,
 } from "@t3tools/contracts";
 import type {
@@ -21,6 +22,7 @@ import type {
   GatewayPullRequestState,
   GatewayRunQuery,
   GatewayShellDelta,
+  GatewayThreadShell,
   GatewayThreadDigest,
   GatewayWorkerRun,
   OrchestratorWakeNotification,
@@ -88,6 +90,12 @@ export interface EchoHost {
     readonly existingThreadId?: ThreadId | null;
   }) => Promise<void>;
   readonly interruptMasterRun?: (threadId: ThreadId, runId: RunId) => Promise<void>;
+  readonly stopMasterThread?: (
+    threadId: ThreadId,
+    commandId: string,
+    checkOwner?: () => void,
+    heldOnly?: boolean,
+  ) => Promise<number | void>;
   /** Implement only with an authorized, isolated classifier with no tools or coordination credentials. */
   readonly analyzeWorkerReport?: (input: {
     readonly spaceId: SpaceId;
@@ -103,8 +111,12 @@ export interface EchoHost {
   readonly clarify?: (input: {
     readonly parentThreadId: ThreadId;
     readonly actionId: string;
+    /** The server's last verified fork, never an id supplied by the caller. */
+    readonly linkedThreadId: ThreadId | null;
     readonly context: string;
     readonly question?: string;
+    /** Register the fork just before dispatch. Release on native acknowledgement, before waiting for a reply. */
+    readonly onReady?: (threadId: ThreadId) => () => void;
   }) => Promise<{ readonly threadId: ThreadId; readonly answer: string }>;
   /** Issues a dedicated fresh Master pairing credential for an enrolled device (never reuses admin's own session). */
   readonly issueMasterPairingCredential?: (input: {
@@ -131,11 +143,18 @@ export interface EchoHost {
     probe?: GatewayDeletionProbe,
     onlyThreadId?: ThreadId,
   ) => Promise<GatewayShellDelta>;
+  readonly setMasterWorkerRuntimeMode?: (
+    shell: GatewayThreadShell,
+    runtimeMode: RuntimeMode,
+    commandId: string,
+    ensureCurrent: () => void,
+  ) => Promise<void>;
   /** In-process effect execution on Master via OrchestratorV2 / ThreadLaunchService / PullRequestService / GitWorkflowService. */
   readonly executeMasterEffect?: (
     effect: EffectPayload,
     t3CommandId: string,
     workerModel?: ModelSelection | null,
+    ensureRunning?: () => void,
   ) => Promise<{ readonly threadId?: ThreadId; readonly runId?: RunId; readonly detail?: string }>;
   /** Read rotated conversations from the existing Master workspace without starting a thread. */
   readonly listMasterOrchestratorHistory?: (input: {
@@ -161,6 +180,7 @@ export interface EchoHost {
   }) => Promise<void>;
   /** Ensures the Master orchestrator thread exists and dispatches a turn prompt into it. */
   readonly sendMasterOrchestratorMessage?: (input: {
+    readonly ensureRunning?: () => void;
     readonly threadId: ThreadId | null;
     readonly workspacePath: string;
     readonly title: string;

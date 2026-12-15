@@ -8,7 +8,7 @@ import {
   echoRouteTargetKey,
   isEchoRedirectPathname,
   isRecordableWorkspacePathname,
-  orbitBoardDestination,
+  orbitOverviewDestination,
   orbitDestination,
   orbitPathForDashboardPath,
   recordBackgroundWorkspacePathname,
@@ -26,11 +26,15 @@ describe("echoRoutes", () => {
       to: "/echo/spaces/$spaceId",
       params: { spaceId },
     });
-    expect(orbitBoardDestination(null)).toEqual({ to: "/echo/orbit", search: { face: "board" } });
-    expect(orbitBoardDestination(spaceId)).toEqual({
+  });
+
+  it("clears the board, group and conversation on Root and Space Orbit breadcrumbs", () => {
+    const spaceId = "proj_1" as SpaceId;
+    expect(orbitOverviewDestination(null)).toEqual({ to: "/echo/orbit", search: {} });
+    expect(orbitOverviewDestination(spaceId)).toEqual({
       to: "/echo/orbit/spaces/$spaceId",
       params: { spaceId },
-      search: { face: "board" },
+      search: {},
     });
   });
 

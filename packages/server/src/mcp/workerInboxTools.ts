@@ -60,6 +60,15 @@ export function createWorkerInboxTools({
           if (!sections.length || sections.includes(section))
             for (const text of values) entries.push({ section, text });
         }
+        const operations = new Map(
+          store.database.db
+            .prepare(
+              `SELECT item_id,id,state FROM worker_operation
+          WHERE result_id=? AND space_id=? AND item_id IS NOT NULL ORDER BY rowid`,
+            )
+            .all(id, scope)
+            .map((op) => [op.item_id, { operationId: op.id, state: op.state }]),
+        );
         for (const item of items) {
           const section = {
             decision: "decisions",
@@ -68,7 +77,7 @@ export function createWorkerInboxTools({
             review: "review",
           }[item.kind];
           if (!sections.length || sections.includes("items") || sections.includes(section))
-            entries.push({ section, ...item });
+            entries.push({ section, ...item, operation: operations.get(item.id) });
         }
         if (sections.includes("source")) {
           const text = inbox.evidence(scope, id);
@@ -116,6 +125,13 @@ export function createWorkerInboxTools({
 
     echo_account_item({ binding, args, commit }) {
       return commit(() => {
+        const related = args.relatedItemIds ?? [];
+        if (
+          !Array.isArray(related) ||
+          !related.every((id) => typeof id === "string" && id.trim()) ||
+          (related.length && args.outcome === "correct")
+        )
+          throw new Error("Expected an array of related item IDs for handled or blocked.");
         if (args.outcome === "correct") {
           if (args.itemId !== "review") throw new Error("Apply corrections to the report review.");
           return dispatcher.inbox.correct(
@@ -135,6 +151,7 @@ export function createWorkerInboxTools({
           requireNonEmptyString(args, "reason"),
           typeof args.reference === "string" ? args.reference : undefined,
           typeof args.revision === "number" ? args.revision : undefined,
+          related,
         );
       });
     },

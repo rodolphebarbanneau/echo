@@ -60,7 +60,7 @@ Choose **Settings → Spaces → Orchestrator & workers**.
 - **Orchestrator model** selects a signed-in Claude Code or Codex account on the host, also labeled **Master**. These providers support restricted orchestration and read-only side chats. Set **Reasoning effort** where available. Changes apply on the next turn.
 - **Worker model → Use Project settings** follows the Project's new-thread model, then the target machine's defaults and fallback. An explicit Space model stops the launch if unavailable on the target machine. Use **Reset worker model to Project settings** to return to inherited choices.
 - **Machines, in order** sets preferred execution locations. Move a machine up or down or remove it from this preference list. An empty list permits automatic selection among eligible connected machines. Manage actual authorization in [Environments](/docs/machines).
-- **Worker thread runtime mode** sets permission behavior for new worker threads. See [automation](/docs/automation#set-worker-permissions) before granting command access.
+- **New worker permissions** sets the default for new worker threads. Choose **Manage existing workers** to change individual threads. See [automation](/docs/automation#set-worker-permissions) before granting command access.
 
 ## Manage models and usage
 
@@ -86,12 +86,11 @@ Store a UTF-8 JSON profile named `echo.worker-analysis.v1` in the host's server 
   "provider": "openai",
   "model": "<structured-output-model>",
   "apiKey": "<dedicated-key>",
-  "dailyRequests": 8,
-  "spaces": { "<space-id>": 3 }
+  "spaces": ["<space-id>"]
 }
 ```
 
-Use `openai` or `anthropic` and a compatible structured-output model. Use actual Space IDs. The overall and per-Space daily request limits must be whole numbers from 1 to 1,000. Each attempt, including a failure, counts against both limits. They reset at midnight UTC. Changing the model leaves counters intact.
+Use `openai` or `anthropic` and a compatible structured-output model. List only authorized Space IDs in `spaces`. Daily request limits are off by default. To opt into caps, add an optional `dailyRequests` positive whole number and/or map each authorized Space ID in `spaces` to a positive whole number (or `null` for no per-Space cap), for example `"dailyRequests": 500, "spaces": { "<space-id>": 100 }`. When enabled, each attempt, including a failure, counts against active limits, which reset at midnight UTC. Changing the model leaves counters intact.
 
 Remove a Space from the profile to stop future requests for it or remove the profile to disable external analysis. The service uses only the dedicated credentials. Local review remains available when the limit is reached.
 

@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
-import { ECHO_API_VERSION } from "@echo/contracts";
+import { ECHO_API_VERSION, ECHO_RPC_METHODS } from "@echo/contracts";
 import type {
   EchoHello,
   SpaceId,
@@ -290,6 +290,122 @@ describe("EchoConnection lifecycle, /pair 401 retry & SSE transport", () => {
     );
   });
 
+  it("refreshes consecutive automation changes when the stream drops during Stop all", async () => {
+    const control = ECHO_RPC_METHODS.orchestratorControlAutomation;
+    const stop = deferred<void>();
+    let snapshots = 0;
+    let pause: string | null = null;
+    let drop!: (error: Error) => void;
+    let open: (() => void) | undefined;
+    const conn = new EchoConnection({
+      async call<TResult>(method: string) {
+        if (method === "echo.hello") return makeHello(1) as TResult;
+        if (method === control) {
+          await stop.promise;
+          return {
+            paused: pause !== null,
+            pauseId: pause,
+            interrupted: 0,
+            failures: [],
+          } as TResult;
+        }
+        return { ...makeSnapshot(++snapshots), automationPause: pause } as TResult;
+      },
+      subscribe(_since, _emit, onError, onOpen) {
+        drop = onError;
+        open = onOpen;
+        return () => {};
+      },
+    });
+    await conn.start();
+    const stopping = conn.call(control, { operation: "stop" });
+    drop(new Error("Stream down"));
+    pause = "pause_1";
+    stop.resolve();
+    await stopping;
+    await vi.waitFor(() => expect(conn.getState().automationPause).toBe("pause_1"));
+    expect(conn.getState().error).toBe("Stream down");
+
+    pause = null;
+    await conn.call(control, { operation: "resume", pauseId: "pause_1" });
+    await vi.waitFor(() => expect(conn.getState().automationPause).toBeNull());
+    expect(conn.getState().error).toBe("Stream down");
+    expect(snapshots).toBe(3);
+
+    open?.();
+    expect(conn.getState().error).toBeNull();
+    pause = "pause_2";
+    await conn.call(control, { operation: "pause" });
+    expect(snapshots).toBe(3);
+    expect(conn.getState().automationPause).toBeNull();
+    conn.stop();
+  });
+
+  it("refreshes a rotated token after a resume conflict even with a healthy stream", async () => {
+    let snapshots = 0;
+    const conn = new EchoConnection({
+      async call<TResult>(method: string) {
+        if (method === "echo.hello") return makeHello(1) as TResult;
+        if (method === ECHO_RPC_METHODS.orchestratorControlAutomation)
+          throw new Error("The pause changed.");
+        return { ...makeSnapshot(++snapshots), automationPause: `pause_${snapshots}` } as TResult;
+      },
+      subscribe: () => () => {},
+    });
+    await conn.start();
+    await expect(
+      conn.call(ECHO_RPC_METHODS.orchestratorControlAutomation, {
+        operation: "resume",
+        pauseId: "pause_1",
+      }),
+    ).rejects.toThrow("The pause changed.");
+    await vi.waitFor(() => expect(conn.getState().automationPause).toBe("pause_2"));
+    expect(conn.getState().error).toBeNull();
+    conn.stop();
+  });
+
+  it("uses the current stream warning when manual snapshots arrive out of order", async () => {
+    const first = deferred<EchoSnapshot>();
+    const second = deferred<EchoSnapshot>();
+    const third = deferred<EchoSnapshot>();
+    const replies = [first, second, third];
+    let initial = true;
+    let drop!: (error: Error) => void;
+    let open: (() => void) | undefined;
+    const conn = new EchoConnection({
+      async call<TResult>(method: string) {
+        if (method === "echo.hello") return makeHello(1) as TResult;
+        if (!initial) return (await replies.shift()!.promise) as TResult;
+        initial = false;
+        return makeSnapshot(1) as TResult;
+      },
+      subscribe(_since, _emit, onError, onOpen) {
+        drop = onError;
+        open = onOpen;
+        return () => {};
+      },
+    });
+    await conn.start();
+    const older = conn.refreshSnapshot();
+    const newer = conn.refreshSnapshot();
+    drop(new Error("Stream dropped during refresh"));
+    second.resolve({ ...makeSnapshot(3), automationPause: "new" });
+    await newer;
+    first.resolve({ ...makeSnapshot(2), automationPause: "old" });
+    await older;
+    expect(conn.getState()).toMatchObject({
+      revision: 3,
+      automationPause: "new",
+      error: "Stream dropped during refresh",
+    });
+    const recovered = conn.refreshSnapshot();
+    open?.();
+    third.resolve(makeSnapshot(4));
+    await recovered;
+    expect(conn.getState()).toMatchObject({ revision: 4, automationPause: null, error: null });
+    conn.stop();
+  });
+
   it("applies manual snapshots to the live state without rolling back newer events", async () => {
     const pending = deferred<EchoSnapshot>();
     let calls = 0;
@@ -313,6 +429,8 @@ describe("EchoConnection lifecycle, /pair 401 retry & SSE transport", () => {
     await refresh;
     expect(conn.getState().revision).toBe(2);
     await conn.refreshSnapshot();
+    streams[0]?.({ type: "snapshot", snapshot: makeSnapshot(2) });
+    expect(conn.getState().revision).toBe(3);
     streams[0]?.({ type: "delta", revision: 4, changes: [] });
     expect(conn.getState().rootOrchestratorThreadId).toBe("manual");
     conn.stop();

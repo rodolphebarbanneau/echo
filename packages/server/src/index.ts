@@ -59,6 +59,11 @@ export {
   nativeThreadShell,
   workerRunSelection,
 } from "./fleet/nativeProjection.ts";
+export {
+  hasActiveThreadRun,
+  isTransportOrAuthStopError,
+  selectQueuedEchoRunsToCancel,
+} from "./fleet/threadQueue.ts";
 export { resolveWorkerModel } from "./fleet/workerModel.ts";
 export type { EchoAuthenticatedUser, EchoHost } from "./host/EchoHost.ts";
 export {

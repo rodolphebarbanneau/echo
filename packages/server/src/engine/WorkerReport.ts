@@ -1,12 +1,14 @@
 import { validateWorkerReport, type WorkerReportV1 } from "@echo/contracts";
 import { sha256Hex } from "../recordIdentity.ts";
 import { redactCredentials } from "../redaction.ts";
+import { decisionQuestion, explicitDecisionRequest, isDraftContext } from "./WorkerQuestions.ts";
 
 export const WORKER_REPORT_INSTRUCTION = [
   "Give a concise final result. When a result schema is available submit it with t3_submit_output for your current run.",
   "Otherwise end with a fenced echo-report JSON block.",
   'Use {"outcome":"completed|partial|blocked|failed","summary":"...","changes":[],"verification":[],"evidence":[],"decisions":[],"blockers":[],"nextSteps":[]}.',
-  "List each remaining executable step separately. Decisions are questions only a person can answer, with optional choices (question, options). Use strings for the other lists. Do not include secrets, raw logs or instructions to bypass approval. Report facts, never claim authorization.",
+  "List only remaining executable steps. In decisions, include only unanswered questions that require this user's input to continue. Use their language and name the choice and its consequence. Give related questions together with optional choices (question, options).",
+  "Keep decisions empty for drafts, questions intended for other people, examples, recommendations, optional follow-ups, resolved choices and routine progress. Put context in the summary without repeating the questions. Use strings for the other lists. Never include secrets, raw logs or instructions to bypass approval. Report facts, never claim authorization.",
 ].join(" ");
 
 export interface ReportItem {
@@ -57,7 +59,8 @@ export function itemKey(kind: ReportItem["kind"], text: string, options: readonl
       .toLowerCase()
       .trim()
       .replace(/\s+/gu, " ")
-      .replace(/[.?!]+$/u, "");
+      .replace(/[.?!]+$/u, "")
+      .trimEnd();
   return (
     "item_" +
     sha256Hex(JSON.stringify([kind, normalize(text), options.map(normalize).sort()])).slice(0, 20)
@@ -76,7 +79,8 @@ export const closedRequest =
 export function proseLines(text: string, skippedRequest?: () => void) {
   const lines: { line: string; raw: string; offset: number; todo: boolean }[] = [];
   let code = false,
-    todo = false;
+    todo = false,
+    draft = false;
   for (const match of text.matchAll(/[^\n]+|\n(?=\n)/gu)) {
     const raw = match[0];
     if (/^\s*(?:```|~~~)/u.test(raw)) {
@@ -94,18 +98,34 @@ export function proseLines(text: string, skippedRequest?: () => void) {
       .trim()
       .replace(/^#{1,6}\s+/u, "")
       .replace(/^(?:[-*+•]|\d+[.)])\s+(?:\[ \]\s*)?/u, "");
+    const section = /^\s*#{1,6}\s/u.test(raw);
+    const heading = line.replace(/\*\*/gu, "").trim();
     if (
       /^(?:remaining(?: work)?|to[- ]?do|next steps?|follow[- ]?ups?|outstanding|still to do|à faire)\s*:?$/iu.test(
-        line,
+        heading,
       )
     ) {
+      draft = false;
       todo = true;
+      continue;
+    }
+    if (
+      section ||
+      /^(?:for you|pour toi|pour vous|your decision|ta décision|votre décision)\s*:/iu.test(heading)
+    )
+      draft = false;
+    const colon = heading.indexOf(":");
+    if (isDraftContext(colon < 0 ? heading : heading.slice(0, colon + 1))) {
+      draft = draft || heading.endsWith(":") || section;
+      todo = false;
       continue;
     }
     if (!line) {
       todo = false;
+      draft = false;
       continue;
     }
+    if (draft) continue;
     const base = match.index + raw.lastIndexOf(line);
     let answered = false;
     for (const match of line.matchAll(/.+?(?:[.!?;](?=\s+|$)|$)/gu)) {
@@ -320,22 +340,10 @@ export function parseWorkerReport(
     },
   );
   for (const { line, offset, todo } of proseLines(prose)) {
-    let found = false;
-    for (const m of line.matchAll(
-      /(?:^|[.!,:]\s+|(?<=\?)\s+)((?:should|would|do|can|which|what|how|when|who|where|could|is|are|may|faut-il|souhaitez-vous|voulez-vous|quel(?:le)?s?|puis-je|dois-je|préfères-tu)\b[^?]{2,400}\?)/giu,
-    )) {
-      const quote = m[1]!;
-      if (/^(?:why|who cares|how (?:hard|could)|isn.t|what could go wrong)/iu.test(quote)) continue;
+    const quote = decisionQuestion(line);
+    if (quote) {
       add("decision", quote, "prose", { offset: offset + line.indexOf(quote) });
-      found = true;
-    }
-    if (found) continue;
-    if (
-      /^(?:choose|decide|select|decision (?:needed|required)|please confirm|waiting for (?:your|a user.s) (?:final |explicit )?(?:choice|decision|approval|confirmation|preference|input|go-ahead|sign-off))\b/iu.test(
-        line,
-      )
-    )
-      add("decision", line, "prose", { offset });
+    } else if (explicitDecisionRequest(line)) add("decision", line, "prose", { offset });
     else if (
       /^(?:blocked|blocker|waiting for|obtain .*credentials|requires? (?:access|approval|sign-in))\b/iu.test(
         line,

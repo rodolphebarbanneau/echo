@@ -1,5 +1,6 @@
 import type { Action, ActionId, ActionKind, EffectPayload, IsoDateTime } from "@echo/contracts";
-import { isManualSetupAction } from "@echo/contracts";
+import { actionSummaryContext, isManualSetupAction } from "@echo/contracts";
+import { stepTitle } from "./actionSteps";
 
 export interface SnoozePreset {
   readonly id: string;
@@ -239,9 +240,25 @@ export function describeActionEffect(effect: EffectPayload): string {
   }
 }
 
+function isPermissionOption(id: string | undefined) {
+  return (
+    id === "approve" ||
+    id === "reject" ||
+    id === "acceptForSession" ||
+    id === "acceptAlways" ||
+    id === "cancel"
+  );
+}
+
 export function actionDecision(action: Action | null) {
   if (!action) return null;
   if (isManualSetupAction(action)) return "manual";
+  if (
+    action.source === "engine" &&
+    action.kind === "failed" &&
+    action.dedupeKey.startsWith("delivery:")
+  )
+    return "delivery";
   if (
     (action.source === "t3_request" || action.source === "t3_workflow") &&
     action.steps.some((step) => step.kind === "secret")
@@ -253,7 +270,7 @@ export function actionDecision(action: Action | null) {
     action.kind === "approval" &&
     (action.source === "t3_request" || action.source === "t3_workflow")
   )
-    return "permission";
+    return action.options.some((option) => isPermissionOption(option.id)) ? "permission" : "native";
   if (action.effect?.kind === "launch_thread" && action.effect.supervisedAssistance)
     return "assistance";
   return action.proposal ? "proposal" : null;
@@ -264,10 +281,67 @@ export function isThreadDecision(decision: ReturnType<typeof actionDecision>) {
 }
 
 export function canAskAboutDecision(decision: ReturnType<typeof actionDecision>) {
-  return decision !== "manual" && !isThreadDecision(decision);
+  return decision !== "manual" && decision !== "delivery" && !isThreadDecision(decision);
+}
+
+export function canAskAboutAction(action: Action | null): boolean {
+  return action?.status === "open" && canUseActionSideChat(action);
+}
+
+export function canUseActionSideChat(action: Action): boolean {
+  return (
+    action.kind !== "failed" &&
+    !action.steps.some((step) => step.kind === "secret") &&
+    canAskAboutDecision(actionDecision(action))
+  );
+}
+
+/** Saving a preference is meaningful for repeatable decisions. A worker's
+ * permission prompt and a one-off written answer cannot become a rule. */
+export function canSaveActionRule(action: Action): boolean {
+  return (
+    action.status === "open" &&
+    action.spaceId !== null &&
+    !actionDecision(action) &&
+    action.source === "orchestrator" &&
+    action.kind !== "failed" &&
+    (action.kind !== "input" || Boolean(action.recommendation?.suggestedRule?.trim()))
+  );
+}
+
+export function actionQuestions(action: Action | null): string[] {
+  if (!action || !canAskAboutAction(action)) return [];
+  const questions = [];
+  if (action.recommendation || action.options.some((option) => option.recommended))
+    questions.push("Why do you recommend this?");
+  if (action.kind === "approval" || action.kind === "review")
+    questions.push("What happens if I decline?");
+  if (action.effect || action.options.some((option) => option.effect))
+    questions.push("What would change if I approve?");
+  if (questions.length === 0 && action.kind === "input")
+    questions.push("What information do you need from me, and why?");
+  return questions;
 }
 
 export function canReopenAction(action: Action): boolean {
+  if (action.status !== "resolved" && action.status !== "dismissed") return false;
+  if (action.deliveryId) return false;
+  if (action.source === "orchestrator") {
+    if (action.effect && !action.spaceId) return false;
+    // Native request identifiers are opaque, even when they resemble internal keys.
+    if (
+      action.sourceRef === action.dedupeKey &&
+      action.dedupeKey.startsWith("goal_proposal:") &&
+      action.resolution?.optionId === "accept_goal"
+    )
+      return false;
+  }
+  if (
+    action.status === "resolved" &&
+    action.source === "engine" &&
+    action.dedupeKey.startsWith("wake_delivery:")
+  )
+    return false;
   const decision = actionDecision(action);
   return (
     !decision ||
@@ -305,11 +379,12 @@ export function acceptsActionReply(
     return false;
   const id = reply.optionId;
   if (!action.options.some((option) => option.id === id)) return false;
+  if (decision === "delivery") return id === "inspect_delivery" || id === "dismiss";
   if (decision === "manual")
     return (
       id === "ready" || id === (action.dedupeKey.startsWith("handoff:") ? "blocked" : "dismiss")
     );
-  if (decision === "permission") return id === "approve" || id === "reject";
+  if (decision === "permission") return isPermissionOption(id);
   return id === "approve" || id === "decline" || (decision === "assistance" && id === "manual");
 }
 
@@ -405,7 +480,7 @@ export function formatResolvedAnswers(action: Action): ReadonlyArray<FormattedRe
           : trimmed;
     entries.push({
       id: step.id,
-      heading: step.heading,
+      heading: stepTitle(step),
       answer: formatted,
     });
   }
@@ -426,13 +501,36 @@ export function formatResolvedAnswers(action: Action): ReadonlyArray<FormattedRe
  * message in detail when the summary is an excerpt, preserving custom text. */
 export function actionDetailSummary(action: Action): string {
   const { summary, effect } = action;
-  if (effect?.kind !== "send_message" || !summary) return summary;
+  if (!summary) return "";
+  if (effect?.kind !== "send_message") {
+    // Older worker reports copied the same excerpt into their summary, and older
+    // native requests duplicated the ask, command, or serialized step prompts.
+    // Keep verified sources and distinct context while omitting exact repetitions.
+    const rendered = [action.ask];
+    for (const block of action.evidence) {
+      if (block.kind === "command") rendered.push(block.command);
+      if (block.kind === "excerpt")
+        rendered.push(block.markdown, `${block.title} · ${block.markdown}`);
+    }
+    return actionSummaryContext(summary, rendered, action.steps);
+  }
   if (effect.message.startsWith(summary)) return effect.message;
   const gate = summary.lastIndexOf("\n\nPolicy gate: ");
   if (gate > 0 && effect.message.startsWith(summary.slice(0, gate))) {
     return effect.message + summary.slice(gate);
   }
   return summary;
+}
+
+export function deliverySource(
+  action: Action,
+  actions: ReadonlyMap<ActionId, Action>,
+): Action | null {
+  if (actionDecision(action) !== "delivery" || !action.sourceRef) return null;
+  const original = actions.get(action.sourceRef as ActionId);
+  return original && original.id !== action.id && original.spaceId === action.spaceId
+    ? original
+    : null;
 }
 
 export function resolvedOptionLabel(action: Action): string | undefined {

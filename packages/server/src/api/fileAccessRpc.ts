@@ -44,7 +44,7 @@ export function createFileAccessHandlers(store: OrchestrationStore, gateway: T3G
       const source = await inspectFileSource(store, gateway, target).catch(classifyInspectionError);
       targetFor(payload);
       const rights = userAccess(user);
-      const { grant, machine, orchestrator } = inspectFileAccess(
+      const { grant, policy, explicit, machine, orchestrator } = inspectFileAccess(
         store,
         target,
         source,
@@ -55,7 +55,10 @@ export function createFileAccessHandlers(store: OrchestrationStore, gateway: T3G
         projectCreatedAt: isInspectionError(source) ? null : source.createdAt,
         approvedRoot: rights.canManage ? (grant?.workspaceRoot ?? null) : null,
         revision: rights.canManage ? (grant?.revision ?? null) : null,
-        policy: rights.canManage && grant ? grant.policy : noFileAccess,
+        policy: rights.canManage ? policy : noFileAccess,
+        ...(rights.canManage
+          ? { source: explicit ? ("explicit" as const) : ("default" as const) }
+          : {}),
         user: rights,
         machine,
         orchestrator,

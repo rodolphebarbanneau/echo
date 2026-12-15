@@ -32,12 +32,14 @@ export function FloatingOrchestratorComposer({
   });
   const draft = useThreadHasUnsentDraft(liveThreadRef) || Boolean(pending?.draft);
   const orbit = variant === "orbit";
+  const isPaused = state.automationPause !== null;
   const request = pendingConversationRequest(threadShell);
   const activity = conversationStatus(
     threadShell,
     hasRunningWake(state, spaceId),
     status,
     !!ensureError,
+    isPaused,
   );
   const [statusLabel, variantColor] = conversationBadges[activity];
   const label =
@@ -45,9 +47,13 @@ export function FloatingOrchestratorComposer({
       ? "Review approval in Orchestrator"
       : request === "input"
         ? "Answer in Orchestrator"
-        : draft
-          ? "Continue draft in Orchestrator…"
-          : placeholder;
+        : isPaused
+          ? draft
+            ? "Automation paused · Continue draft…"
+            : "Automation paused · Open Orchestrator…"
+          : draft
+            ? "Continue draft in Orchestrator…"
+            : placeholder;
   const open = (voice: boolean) => {
     if (background) return;
     requestComposerEntry(activeHostEnvironmentId, spaceId, voice);
@@ -58,6 +64,7 @@ export function FloatingOrchestratorComposer({
     <FloatingComposerSurface expanded={false} orbit={orbit}>
       <div
         data-echo-floating-composer-pill=""
+        data-echo-composer-paused={isPaused ? "true" : undefined}
         className="relative z-10 flex min-h-11 items-center gap-1.5 p-1.5"
       >
         {!request && (

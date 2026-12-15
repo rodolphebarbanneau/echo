@@ -15,6 +15,40 @@ import { newId, canonicalJson, sha256Hex } from "../recordIdentity.ts";
 import { mapAction, mapEffect } from "./rows.ts";
 import type { StoreTransactions } from "./StoreTransactions.ts";
 
+// Keep delivery eligibility identical to actionsReopen. In particular, retiring
+// the newest delivery must not expose an older operation for the same Action.
+const selectActions = `SELECT action.*,
+  CASE WHEN status IN ('resolved','dismissed') THEN (
+    SELECT CASE WHEN state <> 'retired' THEN id END FROM action_delivery
+    WHERE action_id = action.id ORDER BY rowid DESC LIMIT 1
+  ) END AS delivery_id FROM action`;
+
+/** Resolution emits its delta before the same transaction reserves delivery.
+ * Read the final receipt before commit without creating a second revision. */
+export function projectActionDeliveries(
+  database: StoreTransactions["database"],
+  changes: EchoDeltaEntity[],
+): void {
+  for (const [index, change] of changes.entries()) {
+    if (change.kind !== "action") continue;
+    const action = change.value;
+    const closed = action.status === "resolved" || action.status === "dismissed";
+    if (!closed && !action.deliveryId) continue;
+    const receipt = closed
+      ? database.db
+          .prepare(`SELECT delivery_id FROM (${selectActions}) WHERE id = ?`)
+          .get(action.id)?.delivery_id
+      : null;
+    if (typeof receipt === "string") {
+      changes[index] = { kind: "action", value: { ...action, deliveryId: receipt } };
+    } else if (action.deliveryId) {
+      const value = { ...action };
+      delete value.deliveryId;
+      changes[index] = { kind: "action", value };
+    }
+  }
+}
+
 export class ActionStore {
   private readonly transactions: StoreTransactions;
 
@@ -44,7 +78,7 @@ export class ActionStore {
     input: Omit<Action, "id" | "createdAt" | "payloadDigest"> & { readonly id?: ActionId },
   ): Action {
     const existingRow = this.db
-      .prepare(`SELECT * FROM action WHERE dedupe_key = ?`)
+      .prepare(`${selectActions} WHERE dedupe_key = ?`)
       .get(input.dedupeKey) as Record<string, unknown> | undefined;
 
     const payloadDigest = input.effect ? sha256Hex(canonicalJson(input.effect)) : null;
@@ -203,17 +237,26 @@ export class ActionStore {
   }
 
   getAction(id: ActionId): Action | null {
-    const row = this.db.prepare(`SELECT * FROM action WHERE id = ?`).get(id) as
+    const row = this.db.prepare(`${selectActions} WHERE id = ?`).get(id) as
       | Record<string, unknown>
       | undefined;
     return row ? mapAction(row) : null;
   }
 
   findActionByDedupeKey(dedupeKey: string): Action | null {
-    const row = this.db.prepare(`SELECT * FROM action WHERE dedupe_key = ?`).get(dedupeKey) as
+    const row = this.db.prepare(`${selectActions} WHERE dedupe_key = ?`).get(dedupeKey) as
       | Record<string, unknown>
       | undefined;
     return row ? mapAction(row) : null;
+  }
+
+  pendingBudgetNotices(): readonly Pick<Action, "spaceId" | "dedupeKey">[] {
+    return this.db
+      .prepare(
+        `SELECT space_id AS spaceId, dedupe_key AS dedupeKey FROM action
+       WHERE dedupe_key GLOB 'budget_daily:*' AND source = 'engine' AND status IN ('open','snoozed')`,
+      )
+      .all() as Array<Pick<Action, "spaceId" | "dedupeKey">>;
   }
 
   /** Reuse a still-open question across runs without erasing a previous decision. */
@@ -228,7 +271,7 @@ export class ActionStore {
 
   findPendingProposal(spaceId: SpaceId, sourceRef: string): Action | null {
     const row = this.db
-      .prepare(`SELECT * FROM action WHERE space_id = ? AND source = 'engine' AND source_ref = ?
+      .prepare(`${selectActions} WHERE space_id = ? AND source = 'engine' AND source_ref = ?
       AND status IN ('open', 'snoozed', 'dismissed') ORDER BY rowid DESC LIMIT 1`)
       .get(spaceId, sourceRef) as Record<string, unknown> | undefined;
     return row ? mapAction(row) : null;
@@ -250,7 +293,7 @@ export class ActionStore {
     readonly spaceId?: SpaceId | null;
     readonly status?: Action["status"];
   }): ReadonlyArray<Action> {
-    let sql = `SELECT * FROM action WHERE 1=1`;
+    let sql = `${selectActions} WHERE 1=1`;
     const params: Array<string> = [];
     if (filter?.spaceId !== undefined && filter.spaceId !== null) {
       sql += ` AND space_id = ?`;
@@ -300,7 +343,7 @@ export class ActionStore {
     const actions =
       limit > 0
         ? this.db
-            .prepare(`SELECT * FROM action WHERE rowid IN
+            .prepare(`${selectActions} WHERE rowid IN
           (SELECT rowid ${where} ORDER BY ${order} LIMIT ?) ORDER BY ${order}`)
             .all(spaceId, spaceId, limit)
             .map(mapAction)

@@ -48,7 +48,7 @@ export function LinkedProjects({ space, busy, save }: SpaceControls) {
     <SettingsSection
       title={gt`Projects`}
       id="space-projects"
-      description={gt`A Project can belong to several Spaces. Unlinking keeps its files and threads.`}
+      description={gt`Linked Projects allow read-only Orchestrator file access on authorized machines by default. Use File access on any Project to restrict paths or turn it off. Unlinking keeps files and threads.`}
       headerAction={
         <Button
           size="sm"

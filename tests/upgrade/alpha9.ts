@@ -233,7 +233,26 @@ async function start(
       assert.ok(backup);
       return { backup, saved, records, spaceId: space.id };
     }
-    assert.deepEqual(saved, previous.saved);
+    const expectedSaved = {
+      ...previous.saved,
+      policies: Array.isArray(previous.saved.policies)
+        ? previous.saved.policies.map((policy) =>
+            isRecord(policy)
+              ? {
+                  ...policy,
+                  reviewMaxRounds: null,
+                  budgets: {
+                    orchestratorRunsPerHour: null,
+                    orchestratorRunsPerDay: null,
+                    maxAutoFollowUpsWithoutProgress: null,
+                    maxToolCallsPerRun: null,
+                  },
+                }
+              : policy,
+          )
+        : previous.saved.policies,
+    };
+    assert.deepEqual(saved, expectedSaved);
     assert.equal(records, previous.records);
     // Both client retries and native event redelivery must be harmless across releases.
     assert.equal(createdId(await rpc("spaces.create", request)), space.id);
@@ -265,7 +284,7 @@ async function run({ checkout, home, previous }: Invocation) {
     assert.notEqual(digest, alpha9Writer, "The target still contains the Alpha 9 writer");
   }
   const server = await loadRelease(serverDir);
-  assert.equal(server.version, previous ? 18 : 17);
+  assert.equal(server.version, previous ? 20 : 17);
   if (!previous) return start(server, home);
   const { migrateSpaces } = await import("../../scripts/workspace/migrate-spaces.ts");
   const bytes = () =>

@@ -76,8 +76,12 @@ export async function verifyProjectLinking(
   const fileAccess = page.getByRole("dialog", { name: "File access", exact: true });
   await fileAccess.getByText("Your workspace access", { exact: true }).waitFor();
   await fileAccess.getByText("Approved folder", { exact: true }).waitFor();
+  await fileAccess.getByText("Orchestrator · Default access · Allowed", { exact: true }).waitFor();
   const checkPath = fileAccess.getByRole("textbox", { name: "Check a project file" });
   await checkPath.fill("src/main.ts");
+  await fileAccess.getByRole("button", { name: "Check path" }).click();
+  await fileAccess.getByText("Orchestrator · Path · Allowed", { exact: true }).waitFor();
+  await checkPath.fill(".env");
   await fileAccess.getByRole("button", { name: "Check path" }).click();
   await fileAccess.getByText("Orchestrator · Path · No access", { exact: true }).waitFor();
   assert(await fileAccess.getByRole("button", { name: "Save access" }).isDisabled());
@@ -99,7 +103,9 @@ export async function verifyProjectLinking(
   await checkPath.fill("src/main.ts");
   await fileAccess.getByRole("button", { name: "Check path" }).click();
   await fileAccess.getByText("Orchestrator · Path · Allowed", { exact: true }).waitFor();
-  await chooseAccess("Off");
+  await checkPath.fill("other.ts");
+  await fileAccess.getByRole("button", { name: "Check path" }).click();
+  await fileAccess.getByText("Orchestrator · Path · No access", { exact: true }).waitFor();
   await fileAccess.getByRole("button", { name: "Turn off access" }).click();
   await fileAccess.waitFor({ state: "hidden" });
   await permissions.click();

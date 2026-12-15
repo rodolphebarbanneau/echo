@@ -1,5 +1,11 @@
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
-import type { EnvironmentId, GoalCheck, ProjectId, VerifierConfig } from "@echo/contracts";
+import type {
+  EnvironmentId,
+  GoalCheck,
+  ProjectId,
+  ThreadId,
+  VerifierConfig,
+} from "@echo/contracts";
 import { ChangeFeed } from "../api/ChangeFeed.ts";
 import type { GatewayPullRequestState, T3Gateway } from "../fleet/T3Gateway.ts";
 import { OrchestrationDatabase } from "../persistence/OrchestrationDatabase.ts";
@@ -265,5 +271,105 @@ describe("CheckVerifier outages", () => {
         cancelled,
       ),
     ).toMatchObject({ exitCode: null, error: COMMAND_CANCELLED, durationMs: 0 });
+  });
+
+  it("holds new verification work while paused across all entry points and resumes cleanly", async () => {
+    const checkFileExists = vi.fn<T3Gateway["checkFileExists"]>(async () => true);
+    const h = fixture(file, { checkFileExists });
+    const check = h.check();
+    const goal = h.store.goals.getGoal(check.goalId)!;
+    const threadId = "thr_verify_pause" as ThreadId;
+    h.store.upsertManagedThread("user", {
+      environmentId,
+      threadId,
+      spaceId: goal.spaceId,
+      managed: true,
+      launchedByEcho: true,
+      purpose: "work",
+      autoFollowUps: 0,
+      reviewRound: 0,
+    });
+    h.store.goals.upsertThreadLink({
+      actor: "user",
+      environmentId,
+      threadId,
+      checkId: check.id,
+      role: "works_for",
+      status: "linked",
+      createdBy: "echo",
+    });
+
+    h.store.setAutomationPause("user", "pause_verify");
+
+    expect(await h.verifier.verifyAllActive()).toEqual([]);
+    expect(await h.verifier.verifyCheck(check.id)).toMatchObject({
+      checkId: check.id,
+      verified: false,
+      skippedReason: "paused",
+    });
+    expect(await h.verifier.verifyChecksForGoal(goal.id)).toEqual([
+      expect.objectContaining({ checkId: check.id, verified: false, skippedReason: "paused" }),
+    ]);
+    expect(await h.verifier.verifyChecksForThread(environmentId, threadId)).toEqual([
+      expect.objectContaining({ checkId: check.id, verified: false, skippedReason: "paused" }),
+    ]);
+    expect(checkFileExists).not.toHaveBeenCalled();
+    expect(h.check().met).toBe(false);
+    expect(h.outages()).toHaveLength(0);
+
+    // Clearing pause allows verification to proceed normally.
+    h.store.setAutomationPause("user", null);
+    expect(await h.verifier.verifyCheck(check.id)).toMatchObject({
+      checkId: check.id,
+      verified: true,
+    });
+    expect(checkFileExists).toHaveBeenCalledTimes(1);
+    expect(h.check().met).toBe(true);
+  });
+
+  it("allows an already-running check to finish on pause while holding subsequent checks", async () => {
+    const firstGate = Promise.withResolvers<boolean>();
+    const paths: Array<string> = [];
+    const checkFileExists = vi.fn<T3Gateway["checkFileExists"]>((_env, _proj, relativePath) => {
+      paths.push(relativePath);
+      return relativePath === "report.md" ? firstGate.promise : Promise.resolve(true);
+    });
+    const h = fixture(file, { checkFileExists });
+    const firstCheck = h.check();
+    const secondCheck = h.store.goals.createCheck({
+      actor: "user",
+      goalId: firstCheck.goalId,
+      text: "Second artifact",
+      decider: "echo",
+      verifierConfig: { ...file, relativePath: "second.md" },
+    });
+
+    const batch = h.verifier.verifyChecksForGoal(firstCheck.goalId);
+    await expect.poll(() => paths.length).toBe(1);
+    expect(paths).toEqual(["report.md"]);
+
+    // Pause while the first check is in flight: first finishes, second is held.
+    h.store.setAutomationPause("user", "pause_mid_batch");
+    firstGate.resolve(true);
+
+    const results = await batch;
+    expect(results).toEqual([
+      expect.objectContaining({ checkId: firstCheck.id, verified: true }),
+      expect.objectContaining({
+        checkId: secondCheck.id,
+        verified: false,
+        skippedReason: "paused",
+      }),
+    ]);
+    expect(paths).toEqual(["report.md"]);
+    expect(h.store.goals.getCheck(firstCheck.id)?.met).toBe(true);
+    expect(h.store.goals.getCheck(secondCheck.id)?.met).toBe(false);
+
+    // On resume, the remaining check verifies and achieves the goal.
+    h.store.setAutomationPause("user", null);
+    const resumed = await h.verifier.verifyChecksForGoal(firstCheck.goalId);
+    expect(resumed.every((r) => r.verified)).toBe(true);
+    expect(h.store.goals.getCheck(secondCheck.id)?.met).toBe(true);
+    expect(h.goal()).toBe("achieved");
   });
 });

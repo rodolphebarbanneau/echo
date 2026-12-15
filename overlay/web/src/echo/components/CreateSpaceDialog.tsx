@@ -1,10 +1,16 @@
 import { SpaceIcon } from "./SpaceIcon";
 import { ECHO_RPC_METHODS, type Space } from "@echo/contracts";
 import { useNavigate } from "@tanstack/react-router";
-import { CheckIcon, FolderGit2Icon, FolderPlusIcon } from "lucide-react";
-import { useId, useState, type FormEvent } from "react";
+import { CheckIcon, FolderGit2Icon } from "lucide-react";
+import { useId, useRef, useState, type FormEvent } from "react";
 import { useEcho } from "../EchoProvider";
+import { projectKey } from "../sidebar/internalProjects";
 import { buildScratchRootsByEnvironment } from "../sidebar/newThread";
+import {
+  isRegisteredMachine,
+  spaceDraftRows,
+  type PickerProject,
+} from "../sidebar/projectAssignments";
 import { filterWorkT3Projects } from "../sidebar/scope";
 import { useSidebarScopeStore } from "../stores/sidebarScopeStore";
 import {
@@ -21,13 +27,13 @@ import {
   Input,
   Label,
   cn,
-  openCommandPalette,
   toastManager,
   useT3Projects,
   useT3ServerConfigs,
   useT3ThreadShells,
 } from "../t3";
 import { SPACE_COLORS } from "./EchoBrand";
+import { SpaceFolderPicker, usePickingSpaceFolder } from "./SpaceFolderPicker";
 
 /**
  * Dialog to create a new Space and optionally attach existing repositories.
@@ -42,6 +48,8 @@ export function CreateSpaceDialog({
   readonly onCreated?: (space: Space) => void;
 }) {
   const formId = useId();
+  const nameId = useId();
+  const folderButton = useRef<HTMLButtonElement>(null);
   const colorLabelId = useId();
   const navigate = useNavigate();
   const { state, mutate } = useEcho();
@@ -52,34 +60,63 @@ export function CreateSpaceDialog({
 
   const [name, setName] = useState("");
   const [color, setColor] = useState<string>(SPACE_COLORS[0]);
-  const [selectedRepoKeys, setSelectedRepoKeys] = useState<ReadonlyArray<string>>([]);
+  const [selectedRepos, setSelectedRepos] = useState<ReadonlyMap<string, PickerProject>>(new Map());
+  const [latestFolder, setLatestFolder] = useState<string | null>(null);
+  const picking = usePickingSpaceFolder(formId, open);
   const [submitting, setSubmitting] = useState(false);
 
   const resetForm = () => {
     setName("");
     setColor(SPACE_COLORS[0]);
-    setSelectedRepoKeys([]);
+    setSelectedRepos(new Map());
+    setLatestFolder(null);
   };
 
   const handleOpenChange = (next: boolean) => {
+    if (picking || submitting) return;
     if (!next) {
       resetForm();
     }
     onOpenChange(next);
   };
 
-  const toggleRepo = (key: string) => {
-    setSelectedRepoKeys((prev) =>
-      prev.includes(key) ? prev.filter((k) => k !== key) : [...prev, key],
-    );
+  const selectRepo = (repo: PickerProject, checked: boolean) => {
+    const key = projectKey(repo.environmentId, repo.id);
+    setSelectedRepos((prev) => {
+      const next = new Map(prev);
+      if (checked) next.set(key, repo);
+      else next.delete(key);
+      return next;
+    });
   };
 
   const scratchRootsByEnv = buildScratchRootsByEnvironment(serverConfigs);
-  const availableRepos = filterWorkT3Projects(state, t3Projects, t3Threads, scratchRootsByEnv);
+  const workProjects = (projects: readonly PickerProject[]) =>
+    filterWorkT3Projects(state, projects, t3Threads, scratchRootsByEnv).filter((repo) =>
+      isRegisteredMachine(state, repo.environmentId),
+    );
+  const rows = spaceDraftRows(workProjects(t3Projects), selectedRepos, latestFolder);
+  const unavailable = rows.some((row) => !row.available);
+  const showMachine = new Set(rows.map(({ project }) => project.environmentId)).size > 1;
+  const addFolder = (repo: PickerProject) => {
+    const existing = t3Projects.find(
+      (p) => p.environmentId === repo.environmentId && p.id === repo.id,
+    );
+    const [project] = workProjects([existing ? { ...existing, archivedAt: null } : repo]);
+    if (!project) {
+      toastManager.add({
+        type: "error",
+        title: "Choose a project folder outside Echo’s internal workspaces.",
+      });
+      return;
+    }
+    setLatestFolder(projectKey(project.environmentId, project.id));
+    selectRepo(project, true);
+  };
 
   const handleCreate = async () => {
     const trimmed = name.trim();
-    if (!trimmed || submitting) return;
+    if (!trimmed || submitting || picking || unavailable) return;
     setSubmitting(true);
 
     let created: Space;
@@ -100,14 +137,13 @@ export function CreateSpaceDialog({
 
     // Space is persisted — guard against duplicate creation even if linking a repo fails.
     let failedRepos = 0;
-    for (const repoKey of selectedRepoKeys) {
-      const match = availableRepos.find((p) => `${p.environmentId}:${p.id}` === repoKey);
-      if (!match) continue;
+    for (const { project, checked } of rows) {
+      if (!checked) continue;
       try {
         await mutate(ECHO_RPC_METHODS.spacesLinkProject, {
           spaceId: created.id,
-          environmentId: match.environmentId,
-          projectId: match.id,
+          environmentId: project.environmentId,
+          projectId: project.id,
         });
       } catch {
         failedRepos += 1;
@@ -148,8 +184,12 @@ export function CreateSpaceDialog({
   };
 
   return (
-    <Dialog open={open} onOpenChange={handleOpenChange}>
-      <DialogPopup className="max-w-md">
+    <Dialog open={open && !picking} onOpenChange={handleOpenChange}>
+      <DialogPopup
+        data-echo-new-space=""
+        className="max-w-md"
+        initialFocus={name.trim() ? folderButton : true}
+      >
         <DialogHeader>
           <DialogTitle>New Space</DialogTitle>
           <DialogDescription>
@@ -158,14 +198,14 @@ export function CreateSpaceDialog({
         </DialogHeader>
 
         <DialogPanel>
-          <form id={formId} onSubmit={handleSubmit} className="space-y-4">
+          <form id={formId} onSubmit={handleSubmit} inert={submitting} className="space-y-4">
             <div className="space-y-2">
-              <Label htmlFor="echo-new-proj-name">Name</Label>
+              <Label htmlFor={nameId}>Name</Label>
               <div className="flex items-center gap-2.5">
                 <SpaceIcon space={{ name: name || "New", color, icon: null }} size={32} />
                 <Input
-                  id="echo-new-proj-name"
-                  autoFocus
+                  id={nameId}
+                  autoFocus={!name.trim()}
                   placeholder="e.g. Payments, Web App, Mobile"
                   value={name}
                   onChange={(e) => setName(e.target.value)}
@@ -212,60 +252,64 @@ export function CreateSpaceDialog({
             <div className="space-y-2">
               <div className="flex items-center justify-between gap-2">
                 <Label render={<span />}>Link repositories (optional)</Label>
-                <Button
-                  type="button"
-                  size="xs"
-                  variant="ghost-muted"
-                  onClick={() => {
-                    handleOpenChange(false);
-                    openCommandPalette({ open: "add-project" });
-                  }}
-                >
-                  <FolderPlusIcon className="size-3.5" />
-                  <span>Add folder</span>
-                </Button>
+                <SpaceFolderPicker ref={folderButton} formId={formId} select={addFolder} />
               </div>
-              {availableRepos.length > 0 ? (
-                <div className="max-h-40 space-y-1 overflow-y-auto rounded-lg border border-border bg-muted p-1.5">
-                  {availableRepos.map((repo) => {
-                    const key = `${repo.environmentId}:${repo.id}`;
-                    const checked = selectedRepoKeys.includes(key);
+              {rows.length > 0 ? (
+                <div
+                  key={latestFolder}
+                  className="max-h-40 space-y-1 overflow-y-auto rounded-lg border border-border bg-muted p-1.5"
+                >
+                  {rows.map(({ key, project: repo, checked, available }) => {
                     return (
                       <label
                         key={key}
                         className="flex cursor-pointer items-center gap-2 rounded-md px-2 py-1.5 text-xs hover:bg-accent/50"
                       >
-                        <Checkbox checked={checked} onCheckedChange={() => toggleRepo(key)} />
+                        <Checkbox
+                          checked={checked}
+                          onCheckedChange={(value) => selectRepo(repo, value)}
+                        />
                         <FolderGit2Icon className="size-3.5 shrink-0 text-muted-foreground" />
-                        <span className="min-w-0 flex-1 truncate font-medium text-foreground">
-                          {repo.title}
+                        <span className="min-w-0 flex-1">
+                          <span className="block truncate font-medium text-foreground">
+                            {repo.title}
+                          </span>
+                          {showMachine && (
+                            <span className="block truncate text-muted-foreground">
+                              {state.environments.get(repo.environmentId)?.name}
+                            </span>
+                          )}
                         </span>
-                        <span className="max-w-36 truncate font-mono text-2xs text-muted-foreground">
-                          {repo.workspaceRoot}
-                        </span>
+                        {!available ? (
+                          <span className="text-muted-foreground">Unavailable</span>
+                        ) : (
+                          <span
+                            title={repo.workspaceRoot}
+                            className="max-w-[42%] truncate font-mono text-2xs text-muted-foreground"
+                          >
+                            {repo.workspaceRoot}
+                          </span>
+                        )}
                       </label>
                     );
                   })}
                 </div>
               ) : (
-                <div className="flex items-center justify-between gap-3 rounded-lg border border-border/80 bg-muted px-3 py-2.5 text-xs">
-                  <p className="text-muted-foreground">
-                    No repositories added yet. Add a folder from this computer or any remote server.
-                  </p>
-                  <Button
-                    type="button"
-                    size="xs"
-                    variant="outline"
-                    className="shrink-0"
-                    onClick={() => {
-                      handleOpenChange(false);
-                      openCommandPalette({ open: "add-project" });
-                    }}
-                  >
-                    <FolderPlusIcon className="size-3.5" />
-                    <span>Add repo</span>
-                  </Button>
-                </div>
+                <p className="text-xs text-muted-foreground">
+                  Add a folder now or link repositories later in Space settings.
+                </p>
+              )}
+              {rows.some((row) => row.checked) && (
+                <p className="text-xs text-muted-foreground">
+                  Linked Projects allow read-only Orchestrator file access on authorized machines by
+                  default. You can restrict or turn it off in Space settings → Projects → File
+                  access.
+                </p>
+              )}
+              {unavailable && (
+                <p role="status" className="text-xs text-muted-foreground">
+                  Wait for the selected repositories to sync or uncheck unavailable ones.
+                </p>
               )}
             </div>
           </form>
@@ -274,12 +318,12 @@ export function CreateSpaceDialog({
         <DialogFooter>
           <DialogClose
             render={
-              <Button type="button" variant="outline">
+              <Button type="button" variant="outline" disabled={submitting}>
                 Cancel
               </Button>
             }
           />
-          <Button type="submit" form={formId} disabled={!name.trim() || submitting}>
+          <Button type="submit" form={formId} disabled={!name.trim() || submitting || unavailable}>
             {submitting ? "Creating…" : "Create Space"}
           </Button>
         </DialogFooter>

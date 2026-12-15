@@ -1,7 +1,8 @@
-import { describe, expect, it } from "vite-plus/test";
+import { describe, expect, it, vi } from "vite-plus/test";
 import {
   AuthAccessWriteScope,
   AuthFilesystemReadScope,
+  AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
 } from "@t3tools/contracts";
 import {
@@ -23,9 +24,19 @@ const ids = { environmentId, projectId };
 const admin = {
   subject: "admin",
   sessionId: "session",
-  scopes: [AuthAccessWriteScope, AuthFilesystemReadScope, AuthOrchestrationReadScope],
+  scopes: [
+    AuthAccessWriteScope,
+    AuthFilesystemReadScope,
+    AuthOrchestrationOperateScope,
+    AuthOrchestrationReadScope,
+  ],
 };
 const guest = { subject: "guest", sessionId: "viewer", scopes: [AuthOrchestrationReadScope] };
+const phone = {
+  subject: "phone",
+  sessionId: "mobile",
+  scopes: [AuthOrchestrationOperateScope, AuthOrchestrationReadScope],
+};
 const selected = {
   wholeProject: false,
   locations: [
@@ -152,14 +163,26 @@ describe("Space inspection", () => {
       items: [
         {
           user: { status: "unverifiable" },
-          orchestrator: { writeFiles: false, files: { status: "inaccessible" } },
+          orchestrator: {
+            writeFiles: false,
+            files: { status: "available", wholeProject: true },
+          },
         },
       ],
     });
-    expect(await h.inspect()).toMatchObject({ user: { canManage: true, canReadFiles: true } });
+    expect(await h.inspect()).toMatchObject({
+      source: "default",
+      policy: { wholeProject: true, locations: [] },
+      user: { canManage: true, canReadFiles: true },
+      orchestrator: { status: "available" },
+    });
     expect(await h.inspect(guest)).toMatchObject({
+      policy: off,
+      revision: null,
+      approvedRoot: null,
       user: { canManage: false, canReadFiles: false },
     });
+    expect((await h.inspect(guest)).source).toBeUndefined();
     expect(h.reads()).toBe(0);
     expect(h.executed).toEqual([]);
   });
@@ -204,6 +227,41 @@ describe("Space inspection", () => {
     expect(h.reads()).toBe(0);
   });
 
+  it("binds an unpinned linked Project to its identity on first read", async () => {
+    const h = await setup();
+    const { revision } = await h.inspect();
+    expect((await h.read("README.md")).status).toBe("available");
+    expect(await h.inspect()).toMatchObject({
+      source: "default",
+      approvedRoot: "/work/demo",
+      revision,
+    });
+    h.recreate();
+    expect((await h.read("README.md")).status).toBe("inaccessible");
+    expect(h.reads()).toBe(1);
+    await h.save(off, revision);
+    expect(await h.inspect()).toMatchObject({ source: "explicit", policy: off });
+  });
+
+  it("discards a pending folder lookup if the Project is unlinked and linked again", async () => {
+    const h = await setup();
+    const open = h.engine.gateway.openInspection!;
+    const openInspection = vi.fn(open).mockImplementationOnce(async (...args) => {
+      const source = await open(...args);
+      h.engine.store.removeSpaceProject("test", h.spaceId, environmentId, projectId);
+      h.move("/replacement");
+      h.link(projectId);
+      return source;
+    });
+    Object.assign(h.engine.gateway, { openInspection });
+
+    expect(await h.read("README.md")).toMatchObject({ status: "inaccessible", items: [] });
+    expect(h.reads()).toBe(0);
+    expect((await h.inspect()).approvedRoot).toBeNull();
+    expect((await h.read("README.md")).status).toBe("available");
+    expect((await h.inspect()).approvedRoot).toBe("/replacement");
+  });
+
   it("pages only effective locations and invalidates grants for a recreated Project", async () => {
     const h = await setup();
     const locations = Array.from({ length: 32 }, (_, i) => ({
@@ -230,9 +288,17 @@ describe("Space inspection", () => {
     expect(h.reads()).toBe(0);
   });
 
-  it("grants nothing implicitly, enforces both caller scopes and rejects malformed grants", async () => {
+  it("allows default read-only reads on authorized machines while enforcing restrictions, opt-out and caller scopes", async () => {
     const h = await setup();
-    expect((await h.read("README.md")).status).toBe("inaccessible");
+    expect(await h.read("README.md")).toMatchObject({
+      status: "available",
+      items: [{ relativePath: "README.md", untrusted: true, contents: "safe" }],
+    });
+    const initialReads = h.reads();
+    for (const path of [".git/config", "docs/.env", "../private", "secret.key", "/etc/passwd"]) {
+      expect((await h.read(path)).status).toBe("inaccessible");
+    }
+    expect(h.reads()).toBe(initialReads);
     await expect(h.save(selected, null, guest)).rejects.toMatchObject({
       code: "insufficient_scope",
     });
@@ -250,12 +316,13 @@ describe("Space inspection", () => {
     ])
       await expect(h.save(policy)).rejects.toMatchObject({ code: "invalid_input" });
     await h.save(selected);
+    expect(await h.inspect()).toMatchObject({ source: "explicit", policy: selected });
     expect(await h.inspect(guest)).toMatchObject({ policy: off, revision: null });
-    expect(h.reads()).toBe(0);
+    const afterRestrict = h.reads();
     for (const path of ["README.md/child", "docs-v2/a", "docs/../private", "docs/.env", "secret"]) {
       expect((await h.read(path)).status).toBe("inaccessible");
     }
-    expect(h.reads()).toBe(0);
+    expect(h.reads()).toBe(afterRestrict);
     expect((await h.read("README.md")).status).toBe("available");
     expect((await h.read("docs/a/b.md")).status).toBe("available");
     expect((await h.read("docs/gone")).status).toBe("absent");
@@ -265,7 +332,159 @@ describe("Space inspection", () => {
     expect((await h.read("other")).status).toBe("available");
     expect((await h.read(".git/config")).status).toBe("inaccessible");
     await h.save(off, (await h.inspect()).revision);
+    expect(await h.inspect()).toMatchObject({
+      source: "explicit",
+      approvedRoot: null,
+      policy: off,
+      orchestrator: { status: "inaccessible" },
+    });
     await expect(h.save(selected)).rejects.toMatchObject({ code: "conflict" });
+    expect((await h.read("README.md")).status).toBe("inaccessible");
+    // Re-calling spacesLinkProject on an already-linked Project never overrides an explicit opt-out.
+    await h.engine.handleRpc(admin, methods.spacesLinkProject, { spaceId: h.spaceId, ...ids });
+    expect((await h.read("README.md")).status).toBe("inaccessible");
+  });
+
+  it("requires environment filesystem:read on remote workers and stops reads on revocation", async () => {
+    const h = await setup();
+    const workerEnv = "env_worker" as EnvironmentId;
+    const workerProject = "wp1" as ProjectId;
+    h.engine.store.fleet.saveEnvironment("test", {
+      environmentId: workerEnv,
+      name: "Build box",
+      role: "worker",
+      endpointUrl: "http://127.0.0.1:4100",
+      sessionSecretRef: "worker:secret",
+      scopes: [AuthOrchestrationReadScope, AuthOrchestrationOperateScope],
+      status: "connected",
+      t3Version: "0.1.16",
+      capabilities: ["threads", "projects"],
+      versionWarning: null,
+      lastSeenAt: "2026-01-01T00:00:00.000Z",
+    });
+    await h.engine.handleRpc(admin, methods.spacesLinkProject, {
+      spaceId: h.spaceId,
+      environmentId: workerEnv,
+      projectId: workerProject,
+    });
+    const workerTarget = { spaceId: h.spaceId, environmentId: workerEnv, projectId: workerProject };
+    const readWorker = (relativePath: string) =>
+      h.call("echo_read_file", {
+        environmentId: workerEnv,
+        projectId: workerProject,
+        relativePath,
+      });
+    // Unauthorized worker: linked project stays inaccessible with zero file reads.
+    expect(await readWorker("README.md")).toMatchObject({ status: "inaccessible", items: [] });
+    expect(h.reads()).toBe(0);
+    // Grant filesystem:read on the worker -> linked project is readable by default (pinned to link root).
+    const existingEnv = h.engine.store.fleet.getEnvironment(workerEnv)!;
+    h.engine.store.fleet.saveEnvironment("test", {
+      ...existingEnv,
+      scopes: [AuthOrchestrationReadScope, AuthOrchestrationOperateScope, AuthFilesystemReadScope],
+    });
+    expect(await readWorker("README.md")).toMatchObject({ status: "available" });
+    // Explicit opt-out on this Space blocks reads even on an authorized worker.
+    const inspected = (await h.engine.handleRpc(
+      admin,
+      methods.spacesInspectAccess,
+      workerTarget,
+    )) as ProjectAccess;
+    expect(inspected).toMatchObject({ source: "default", approvedRoot: "/work/demo" });
+    await h.engine.handleRpc(admin, methods.spacesSetFileAccess, {
+      ...workerTarget,
+      expectedRevision: inspected.revision,
+      workspaceRoot: null,
+      projectCreatedAt: null,
+      policy: off,
+    });
+    expect((await readWorker("README.md")).status).toBe("inaccessible");
+    // Re-enable then revoke machine filesystem:read -> reads immediately fail.
+    const optedOut = (await h.engine.handleRpc(
+      admin,
+      methods.spacesInspectAccess,
+      workerTarget,
+    )) as ProjectAccess;
+    await h.engine.handleRpc(admin, methods.spacesSetFileAccess, {
+      ...workerTarget,
+      expectedRevision: optedOut.revision,
+      workspaceRoot: optedOut.workspaceRoot,
+      projectCreatedAt: optedOut.projectCreatedAt,
+      policy: { wholeProject: true, locations: [] },
+    });
+    expect((await readWorker("README.md")).status).toBe("available");
+    h.engine.store.fleet.saveEnvironment("test", {
+      ...existingEnv,
+      scopes: [AuthOrchestrationReadScope, AuthOrchestrationOperateScope],
+    });
+    expect((await readWorker("README.md")).status).toBe("inaccessible");
+  });
+
+  it("pins admin-linked default access against moved or recreated roots and denies privilege escalation by restricted devices", async () => {
+    const h = await setup();
+    const pinnedProject = "pinned" as ProjectId;
+    const pinnedTarget = { spaceId: h.spaceId, environmentId, projectId: pinnedProject };
+    await h.engine.handleRpc(admin, methods.spacesLinkProject, pinnedTarget);
+    expect(
+      (await h.engine.handleRpc(admin, methods.spacesInspectAccess, pinnedTarget)) as ProjectAccess,
+    ).toMatchObject({
+      source: "default",
+      approvedRoot: "/work/demo",
+      orchestrator: { status: "available" },
+    });
+    expect(
+      (
+        await h.call("echo_read_file", {
+          environmentId,
+          projectId: pinnedProject,
+          relativePath: "README.md",
+        })
+      ).status,
+    ).toBe("available");
+    h.move("/moved");
+    expect(
+      (
+        await h.call("echo_read_file", {
+          environmentId,
+          projectId: pinnedProject,
+          relativePath: "README.md",
+        })
+      ).status,
+    ).toBe("inaccessible");
+    h.move("/work/demo");
+    h.recreate();
+    expect(
+      (
+        await h.call("echo_read_file", {
+          environmentId,
+          projectId: pinnedProject,
+          relativePath: "README.md",
+        })
+      ).status,
+    ).toBe("inaccessible");
+
+    // Restricted device without access:write or filesystem:read cannot grant reads by linking
+    // or bypass an admin opt-out via unlink + relink.
+    const restrictedProject = "restricted" as ProjectId;
+    await h.engine.handleRpc(phone, methods.spacesLinkProject, {
+      spaceId: h.spaceId,
+      environmentId,
+      projectId: restrictedProject,
+    });
+    expect(
+      (
+        await h.call("echo_read_file", {
+          environmentId,
+          projectId: restrictedProject,
+          relativePath: "README.md",
+        })
+      ).status,
+    ).toBe("inaccessible");
+
+    await h.save(off);
+    expect((await h.read("README.md")).status).toBe("inaccessible");
+    await h.engine.handleRpc(phone, methods.spacesUnlinkProject, { spaceId: h.spaceId, ...ids });
+    await h.engine.handleRpc(phone, methods.spacesLinkProject, { spaceId: h.spaceId, ...ids });
     expect((await h.read("README.md")).status).toBe("inaccessible");
   });
 
@@ -282,27 +501,45 @@ describe("Space inspection", () => {
     expect(h.reads()).toBe(0);
   });
 
-  it("does not share grants between Spaces, moved roots, or relinked checkouts", async () => {
+  it("isolates Space policies and prevents transfer across moved roots or stale relink revisions", async () => {
     const h = await setup();
     await h.save(selected);
     const other = h.engine.store.createSpace({ actor: "test", name: "Other", color: "#123" });
     h.engine.store.addSpaceProject("test", other.id, environmentId, projectId);
+    const otherTarget = { spaceId: other.id, ...ids };
+    const otherInitial = (await h.engine.handleRpc(
+      admin,
+      methods.spacesInspectAccess,
+      otherTarget,
+    )) as ProjectAccess;
+    await h.engine.handleRpc(admin, methods.spacesSetFileAccess, {
+      ...otherTarget,
+      expectedRevision: otherInitial.revision,
+      workspaceRoot: null,
+      projectCreatedAt: null,
+      policy: off,
+    });
     const otherBinding = await h.engine.orchestratorThreads.ensureOrchestratorWorkspace(other.id);
+    // Space A's explicit grant never overrides Space B's explicit opt-out, and Space B's opt-out never blocks Space A.
     expect(
       await h.engine.mcpServer.callTool(otherBinding, "echo_read_file", {
         ...ids,
         relativePath: "README.md",
       }),
     ).toMatchObject({ status: "inaccessible" });
+    expect((await h.read("README.md")).status).toBe("available");
     h.move();
     expect((await h.read("README.md")).status).toBe("inaccessible");
     h.engine.store.removeSpaceProject("test", h.spaceId, environmentId, projectId);
     h.link(projectId);
-    expect((await h.inspect()).policy).toEqual(off);
+    expect(await h.inspect()).toMatchObject({
+      source: "default",
+      policy: { wholeProject: true, locations: [] },
+    });
     await expect(h.save(selected)).rejects.toMatchObject({ code: "conflict" });
   });
 
-  it("redacts before paging, invalidates a changed file and drops late data on revocation", async () => {
+  it("redacts before paging, invalidates a changed file and drops late data on revocation or opt-out", async () => {
     const h = await setup();
     await h.save(selected);
     h.write("👋".repeat(5999) + " token=hidden\n" + "z".repeat(9000));
@@ -316,6 +553,21 @@ describe("Space inspection", () => {
     expect(JSON.stringify(next)).not.toContain("hidden");
     h.write("sensitive");
     expect((await h.read("README.md", page.nextCursor)).status).toBe("unverifiable");
+    const { revision } = await h.inspect();
+    h.readHook(() => {
+      h.engine.store.setFileAccess(
+        "test",
+        h.spaceId,
+        environmentId,
+        projectId,
+        revision,
+        null,
+        null,
+        off,
+      );
+    });
+    expect(await h.read("README.md")).toMatchObject({ status: "inaccessible", items: [] });
+    await h.save({ wholeProject: true, locations: [] }, (await h.inspect()).revision);
     h.readHook(() =>
       h.engine.store.removeSpaceProject("test", h.spaceId, environmentId, projectId),
     );

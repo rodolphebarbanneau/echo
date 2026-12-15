@@ -54,27 +54,53 @@ export function echoProviderReady(candidate: EchoProviderCandidate | null | unde
   );
 }
 
+export const PositiveSafeInt = Schema.Int.check(Schema.isGreaterThanOrEqualTo(1));
+export const BudgetLimit = Schema.NullOr(PositiveSafeInt);
+export type BudgetLimit = typeof BudgetLimit.Type;
+
 export const SpaceBudgets = Schema.Struct({
-  orchestratorRunsPerHour: Schema.Int.check(Schema.isGreaterThanOrEqualTo(1)),
-  orchestratorRunsPerDay: Schema.Int.check(Schema.isGreaterThanOrEqualTo(1)),
-  maxAutoFollowUpsWithoutProgress: Schema.Int.check(Schema.isGreaterThanOrEqualTo(1)),
-  maxToolCallsPerRun: Schema.Int.check(Schema.isGreaterThanOrEqualTo(1)),
-  dailyTokenBudget: Schema.optionalKey(Schema.Int.check(Schema.isGreaterThanOrEqualTo(1))),
+  orchestratorRunsPerHour: BudgetLimit,
+  orchestratorRunsPerDay: BudgetLimit,
+  maxAutoFollowUpsWithoutProgress: BudgetLimit,
+  maxToolCallsPerRun: BudgetLimit,
+  dailyTokenBudget: Schema.optionalKey(BudgetLimit),
 });
 export type SpaceBudgets = typeof SpaceBudgets.Type;
 
+export const RootBudgets = Schema.Struct({
+  orchestratorRunsPerHour: BudgetLimit,
+  orchestratorRunsPerDay: BudgetLimit,
+  maxToolCallsPerRun: BudgetLimit,
+});
+export type RootBudgets = typeof RootBudgets.Type;
+
 export const DEFAULT_SPACE_BUDGETS: SpaceBudgets = {
+  orchestratorRunsPerHour: null,
+  orchestratorRunsPerDay: null,
+  maxAutoFollowUpsWithoutProgress: null,
+  maxToolCallsPerRun: null,
+};
+
+export const DEFAULT_ROOT_BUDGETS: RootBudgets = {
+  orchestratorRunsPerHour: null,
+  orchestratorRunsPerDay: null,
+  maxToolCallsPerRun: null,
+};
+
+export const LEGACY_DEFAULT_SPACE_BUDGETS = {
   orchestratorRunsPerHour: 12,
   orchestratorRunsPerDay: 150,
   maxAutoFollowUpsWithoutProgress: 3,
   maxToolCallsPerRun: 40,
-};
+} as const;
+
+export const LEGACY_DEFAULT_REVIEW_MAX_ROUNDS = 3;
 
 export const SpacePolicy = Schema.Struct({
   spaceId: SpaceId,
   handleSmallThings: Schema.Boolean,
   reviewEnabled: Schema.Boolean,
-  reviewMaxRounds: Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 10 })),
+  reviewMaxRounds: BudgetLimit,
   landingMode: LandingMode,
   landingBranches: Schema.Array(TrimmedNonEmptyString),
   protectedBranches: Schema.Array(TrimmedNonEmptyString),
@@ -90,9 +116,7 @@ export type SpacePolicy = typeof SpacePolicy.Type;
 export const SpacePolicyPatch = Schema.Struct({
   handleSmallThings: Schema.optionalKey(Schema.Boolean),
   reviewEnabled: Schema.optionalKey(Schema.Boolean),
-  reviewMaxRounds: Schema.optionalKey(
-    Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 10 })),
-  ),
+  reviewMaxRounds: Schema.optionalKey(BudgetLimit),
   landingMode: Schema.optionalKey(LandingMode),
   landingBranches: Schema.optionalKey(Schema.Array(TrimmedNonEmptyString)),
   protectedBranches: Schema.optionalKey(Schema.Array(TrimmedNonEmptyString)),

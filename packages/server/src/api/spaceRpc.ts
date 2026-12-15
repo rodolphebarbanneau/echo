@@ -17,6 +17,7 @@ import type { WakeDispatcher } from "../engine/WakeDispatcher.ts";
 import type { T3Gateway } from "../fleet/T3Gateway.ts";
 import type { EchoHost } from "../host/EchoHost.ts";
 import type { OrchestrationStore } from "../persistence/OrchestrationStore.ts";
+import { canGrantFileAccess, inspectMember } from "../inspection/access.ts";
 import { createFileAccessHandlers } from "./fileAccessRpc.ts";
 import { normalizeSpaceImage } from "./spaceImage.ts";
 import {
@@ -245,7 +246,7 @@ export function createSpaceHandlers({
       return { removed };
     },
 
-    async [ECHO_RPC_METHODS.spacesLinkProject]({ commit, actor, payload }) {
+    async [ECHO_RPC_METHODS.spacesLinkProject]({ user, commit, actor, payload }) {
       const spaceId = requireRpcString(payload, "spaceId") as SpaceId;
       const environmentId = requireRpcString(payload, "environmentId") as EnvironmentId;
       const projectId = requireRpcString(payload, "projectId") as ProjectId;
@@ -266,7 +267,33 @@ export function createSpaceHandlers({
           reason: `Environment not found: ${environmentId}`,
         });
       }
-      return commit(() => store.addSpaceProject(actor, spaceId, environmentId, projectId));
+      // Only callers authorized to grant project file access enable default read-only access on link.
+      const defaultFileAccess = canGrantFileAccess(user);
+      const existed = store.hasSpaceProject(spaceId, environmentId, projectId);
+      const member = commit(() =>
+        store.addSpaceProject(actor, spaceId, environmentId, projectId, { defaultFileAccess }),
+      );
+      if (!existed && defaultFileAccess) {
+        const initial = store.getFileAccess(spaceId, environmentId, projectId);
+        if (initial && !initial.explicit && initial.workspaceRoot === null) {
+          const source = await inspectMember(store, gateway, {
+            spaceId,
+            environmentId,
+            projectId,
+          }).catch(() => null);
+          if (source && !source.fileSupportError) {
+            store.pinDefaultFileAccess(
+              spaceId,
+              environmentId,
+              projectId,
+              initial.revision,
+              source.project.workspaceRoot,
+              source.createdAt,
+            );
+          }
+        }
+      }
+      return member;
     },
 
     [ECHO_RPC_METHODS.spacesUnlinkProject]({ commit, actor, payload }) {
@@ -384,7 +411,9 @@ export function createSpaceHandlers({
           orchestratorProfile: await applyOrchestratorProfile(spaceId, patch.orchestratorProfile),
         };
       }
-      return commit(() => store.updatePolicy(actor, spaceId, patch));
+      const saved = commit(() => store.updatePolicy(actor, spaceId, patch));
+      if (patch.budgets) wakeDispatcher.budgetsChanged(spaceId);
+      return saved;
     },
 
     [ECHO_RPC_METHODS.rulesCreate]({ commit, actor, payload }) {

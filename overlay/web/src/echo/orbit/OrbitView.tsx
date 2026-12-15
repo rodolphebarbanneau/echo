@@ -16,10 +16,11 @@ import {
   type GoalId,
   type ThreadId,
 } from "@echo/contracts";
-import { useMatches, useNavigate, useRouter } from "@tanstack/react-router";
+import { useMatches, useNavigate, useRouterState } from "@tanstack/react-router";
 import { FolderPlusIcon, RefreshCwIcon, ServerIcon } from "lucide-react";
 import { useEffect, useEffectEvent, useLayoutEffect, useRef, useState } from "react";
 import { EchoOfflineBanner, useEcho } from "../EchoProvider";
+import { AutomationStatusBanner } from "../orchestrator/AutomationControls";
 import { useBoardEditing } from "../boards/BoardEditTools";
 import { BoardView } from "../boards/BoardView";
 import { CreateSpaceDialog } from "../components/CreateSpaceDialog";
@@ -34,6 +35,7 @@ import {
 import {
   dashboardPathForOrbitTarget,
   orchestratorDestination,
+  orbitOverviewDestination,
   normalizePathname,
   serializeRouteSearch,
   useBackgroundRouteStore,
@@ -73,6 +75,12 @@ import {
   orbitUnitIds,
 } from "./orbitEngine";
 import { buildOrbitWorldModel } from "./orbitSelectors";
+import {
+  resolveOrbitTransient,
+  resolveOrbitVisitDraft,
+  type OrbitVisitDraft,
+  type OrbitVisitRecord,
+} from "./orbitNavigation";
 import {
   ORBIT_LOOSE_SPACE_ID,
   type OrbitActionModel,
@@ -124,11 +132,8 @@ interface SpaceTabOverride {
   readonly searchTab: OrbitSpaceTab | null;
 }
 
-interface OrbitVisit {
-  readonly transient: OrbitTransientUiState;
-  readonly spaceTabOverride: SpaceTabOverride | null;
-  readonly goalBoardFace: GoalBoardFaceState | null;
-}
+type OrbitVisit = OrbitVisitRecord<OrbitTransientUiState, SpaceTabOverride, GoalBoardFaceState>;
+type OrbitVisitState = OrbitVisitDraft<OrbitTransientUiState, SpaceTabOverride, GoalBoardFaceState>;
 
 // Native utility pages temporarily unmount Orbit. Keep view state per history entry,
 // never across unrelated visits or environment switches. Drafts stay in the native store.
@@ -216,7 +221,6 @@ function OrbitContent({ target, background = false }: OrbitViewProps) {
     retryConnection,
   } = useEcho();
   const navigate = useNavigate();
-  const router = useRouter();
   const t3Threads = useT3ThreadShells();
   const t3Projects = useT3Projects();
 
@@ -253,15 +257,51 @@ function OrbitContent({ target, background = false }: OrbitViewProps) {
     background ? backgroundWorkspaceSearch : liveMatchSearchStr,
   );
 
-  const [conversationEntry] = useState(
-    () => router.state.location.state.echoOrbitConversation === true,
-  );
-  const [visit] = useState(() => {
-    const key = router.state.location.state.__TSR_key;
-    return key ? visits.get(JSON.stringify([activeHostEnvironmentId, key])) : undefined;
+  // Track the committed location matching this Orbit pathname so same-pathname
+  // navigations and history back/forward restore per-entry visits without clobbering
+  // outgoing state or reacting while Orbit sits inert behind Settings/Usage modals.
+  const shownLocation = useRouterState({
+    select: (routerState) => {
+      if (background) return null;
+      const resolved = routerState.resolvedLocation;
+      if (resolved && normalizePathname(resolved.pathname) === target.pathname) {
+        return resolved;
+      }
+      return normalizePathname(routerState.location.pathname) === target.pathname
+        ? routerState.location
+        : null;
+    },
   });
-  const [spaceTabOverride, setSpaceTabOverride] = useState(visit?.spaceTabOverride ?? null);
-  const [goalBoardFace, setGoalBoardFace] = useState(visit?.goalBoardFace ?? null);
+  const historyKey = shownLocation?.state.__TSR_key ?? null;
+  const visitStorageKey = historyKey ? JSON.stringify([activeHostEnvironmentId, historyKey]) : null;
+  const entryKey =
+    visitStorageKey ??
+    (shownLocation
+      ? JSON.stringify([
+          "href",
+          activeHostEnvironmentId,
+          shownLocation.href,
+          shownLocation.state.echoOrbitConversation === true,
+        ])
+      : null);
+  const liveConversationEntry = shownLocation?.state.echoOrbitConversation === true;
+  const savedVisit =
+    !background && visitStorageKey !== null ? visits.get(visitStorageKey) : undefined;
+  const [visitState, setVisitState] = useState<OrbitVisitState>(() => ({
+    entryKey,
+    transient: savedVisit?.transient ?? null,
+    spaceTabOverride: savedVisit?.spaceTabOverride ?? null,
+    goalBoardFace: savedVisit?.goalBoardFace ?? null,
+    conversationEntry: savedVisit ? savedVisit.conversationEntry : liveConversationEntry,
+  }));
+  const activeVisitDraft = resolveOrbitVisitDraft({
+    current: visitState,
+    entryKey,
+    savedVisit,
+    liveConversationEntry,
+    background,
+  });
+  const { spaceTabOverride, goalBoardFace, conversationEntry } = activeVisitDraft;
   // Build derived world model
   const world = buildOrbitWorldModel(state, t3Threads, t3Projects, clusters);
 
@@ -362,36 +402,41 @@ function OrbitContent({ target, background = false }: OrbitViewProps) {
       : null;
 
   const routeTransitionKey = `${target.pathname}\0${parsedSearch.cluster ?? ""}\0${level}\0${face}`;
-  const [transientState, setTransientState] = useState<OrbitTransientUiState>(
-    () =>
-      visit?.transient ?? {
-        ...createEmptyTransientUiState(routeTransitionKey),
-        conversationOpen: conversationEntry,
-      },
-  );
-  const activeTransient =
-    transientState.routeKey === routeTransitionKey
-      ? transientState
-      : createEmptyTransientUiState(routeTransitionKey);
+  const activeTransient = resolveOrbitTransient({
+    draftTransient: activeVisitDraft.transient,
+    routeKey: routeTransitionKey,
+    conversationEntry,
+    createEmpty: createEmptyTransientUiState,
+  });
+
+  // Reset the local draft as the entry changes, before any child can commit
+  // the outgoing visit's state under the new history key.
+  if (
+    !background &&
+    entryKey !== null &&
+    (visitState.entryKey !== entryKey || visitState.transient?.routeKey !== routeTransitionKey)
+  ) {
+    setVisitState({ ...activeVisitDraft, transient: activeTransient });
+  }
 
   useLayoutEffect(() => {
-    const location = router.state.location;
-    const key = location.state.__TSR_key;
-    if (background || !key || normalizePathname(location.pathname) !== target.pathname) return;
-    visits.set(JSON.stringify([activeHostEnvironmentId, key]), {
+    if (background || visitStorageKey === null || isInitialLoading) return;
+    visits.delete(visitStorageKey);
+    visits.set(visitStorageKey, {
       transient: { ...activeTransient, renamingClusterId: null },
       spaceTabOverride,
       goalBoardFace,
+      conversationEntry,
     });
     if (visits.size > 40) visits.delete(visits.keys().next().value ?? "");
   }, [
-    router,
-    activeHostEnvironmentId,
     background,
-    target.pathname,
+    visitStorageKey,
+    isInitialLoading,
     activeTransient,
     spaceTabOverride,
     goalBoardFace,
+    conversationEntry,
   ]);
 
   const {
@@ -404,17 +449,59 @@ function OrbitContent({ target, background = false }: OrbitViewProps) {
     conversationOpen,
   } = activeTransient;
 
-  const updateTransient = (
-    updater: (prev: OrbitTransientUiState) => Partial<Omit<OrbitTransientUiState, "routeKey">>,
+  const updateVisit = (
+    updater: (base: {
+      readonly transient: OrbitTransientUiState;
+      readonly spaceTabOverride: SpaceTabOverride | null;
+      readonly goalBoardFace: GoalBoardFaceState | null;
+      readonly conversationEntry: boolean;
+    }) => {
+      readonly transient?: OrbitTransientUiState;
+      readonly spaceTabOverride?: SpaceTabOverride | null;
+      readonly goalBoardFace?: GoalBoardFaceState | null;
+      readonly conversationEntry?: boolean;
+    },
   ) => {
-    setTransientState((prev) => {
-      const base =
-        prev.routeKey === routeTransitionKey
-          ? prev
-          : createEmptyTransientUiState(routeTransitionKey);
-      return { ...base, ...updater(base) };
+    setVisitState((prev) => {
+      const draft = resolveOrbitVisitDraft({
+        current: prev,
+        entryKey,
+        savedVisit,
+        liveConversationEntry,
+        background,
+      });
+      const baseTransient = resolveOrbitTransient({
+        draftTransient: draft.transient,
+        routeKey: routeTransitionKey,
+        conversationEntry: draft.conversationEntry,
+        createEmpty: createEmptyTransientUiState,
+      });
+      const next = updater({
+        transient: baseTransient,
+        spaceTabOverride: draft.spaceTabOverride,
+        goalBoardFace: draft.goalBoardFace,
+        conversationEntry: draft.conversationEntry,
+      });
+      return {
+        entryKey: draft.entryKey,
+        transient: next.transient ?? baseTransient,
+        spaceTabOverride:
+          next.spaceTabOverride !== undefined ? next.spaceTabOverride : draft.spaceTabOverride,
+        goalBoardFace: next.goalBoardFace !== undefined ? next.goalBoardFace : draft.goalBoardFace,
+        conversationEntry: next.conversationEntry ?? draft.conversationEntry,
+      };
     });
   };
+
+  const updateTransient = (
+    updater: (prev: OrbitTransientUiState) => Partial<Omit<OrbitTransientUiState, "routeKey">>,
+  ) =>
+    updateVisit((base) => ({
+      transient: { ...base.transient, ...updater(base.transient) },
+    }));
+
+  const setGoalBoardFace = (nextFace: GoalBoardFaceState | null) =>
+    updateVisit(() => ({ goalBoardFace: nextFace }));
 
   const setFocusedUnitId = (value: string | null) =>
     updateTransient(() => ({ focusedUnitId: value }));
@@ -428,9 +515,14 @@ function OrbitContent({ target, background = false }: OrbitViewProps) {
   const setRenamingClusterId = (value: string | null) =>
     updateTransient(() => ({ renamingClusterId: value }));
   const setConversationOpen = (value: boolean | ((prev: boolean) => boolean)) =>
-    updateTransient((prev) => ({
-      conversationOpen: typeof value === "function" ? value(prev.conversationOpen) : value,
-    }));
+    updateVisit((base) => {
+      const nextOpen = typeof value === "function" ? value(base.transient.conversationOpen) : value;
+      return {
+        transient: { ...base.transient, conversationOpen: nextOpen },
+        conversationEntry: nextOpen ? base.conversationEntry : false,
+      };
+    });
+  const closeConversation = () => setConversationOpen(false);
   const defaultSpaceTab: OrbitSpaceTab =
     activeSpace && !activeSpace.isLoose
       ? activeSpace.openActions.length > 0
@@ -460,11 +552,13 @@ function OrbitContent({ target, background = false }: OrbitViewProps) {
   const setSpaceTab = (nextTab: OrbitSpaceTab) => {
     const pid = activeSpace?.id;
     if (!pid || pid === ORBIT_LOOSE_SPACE_ID) return;
-    setSpaceTabOverride({
-      spaceId: pid,
-      tab: nextTab,
-      searchTab: parsedSearch.tab,
-    });
+    updateVisit(() => ({
+      spaceTabOverride: {
+        spaceId: pid,
+        tab: nextTab,
+        searchTab: parsedSearch.tab,
+      },
+    }));
   };
 
   const isActionComposer =
@@ -726,8 +820,9 @@ function OrbitContent({ target, background = false }: OrbitViewProps) {
   const conversationScope = activeSpace?.record?.id ?? activeAction?.spaceId ?? null;
   function switchConversation(spaceId: SpaceId | null) {
     const state = { echoOrbitConversation: true } as const;
-    if (spaceId === null) void navigate({ to: "/echo/orbit", state });
-    else void navigate({ to: "/echo/orbit/spaces/$spaceId", params: { spaceId }, state });
+    if (spaceId === null) void navigate({ to: "/echo/orbit", search: {}, state });
+    else
+      void navigate({ to: "/echo/orbit/spaces/$spaceId", params: { spaceId }, search: {}, state });
   }
   const handleExitOrbit = () => {
     if (showConversation) {
@@ -752,12 +847,46 @@ function OrbitContent({ target, background = false }: OrbitViewProps) {
   };
 
   const handleCalm = () => {
-    setConversationOpen(false);
-    setRenamingClusterId(null);
-    setFocusedUnitId(null);
-    setFocusedSpaceId(null);
-    setSelectedActionId(null);
-    setSelectedSpaceItemId(null);
+    updateVisit((base) => ({
+      transient: {
+        ...base.transient,
+        conversationOpen: false,
+        renamingClusterId: null,
+        focusedUnitId: null,
+        focusedSpaceId: null,
+        selectedActionId: null,
+        selectedSpaceItemId: null,
+      },
+      conversationEntry: false,
+    }));
+  };
+
+  const openBreadcrumbRoot = () => {
+    if (level === "root" && face === "orbit" && liveMatchSearchStr === "") {
+      if (showConversation) closeConversation();
+      else handleCalm();
+      return;
+    }
+    void navigate(orbitOverviewDestination(null));
+  };
+
+  const openBreadcrumbSpace = (spaceId: OrbitSpaceNodeId) => {
+    if (spaceId === ORBIT_LOOSE_SPACE_ID) {
+      if (level === "loose") handleCalm();
+      else goSpace(spaceId);
+      return;
+    }
+    if (
+      level === "space" &&
+      activeSpace?.id === spaceId &&
+      face === "orbit" &&
+      liveMatchSearchStr === ""
+    ) {
+      if (showConversation) closeConversation();
+      else handleCalm();
+      return;
+    }
+    goSpace(spaceId);
   };
 
   const focusAction = (spaceId: OrbitSpaceNodeId, actionId: ActionId) => {
@@ -1120,7 +1249,6 @@ function OrbitContent({ target, background = false }: OrbitViewProps) {
     );
   }
 
-  const closeConversation = () => setConversationOpen(false);
   const footer = (
     <div className="ob-footer-chrome" data-orbit-footer-chrome="">
       <SidebarChromeFooter />
@@ -1153,8 +1281,9 @@ function OrbitContent({ target, background = false }: OrbitViewProps) {
     conversationEntry,
     onCloseChat: closeConversation,
     onCalm: handleCalm,
+    onGoRoot: openBreadcrumbRoot,
     onGoCluster: (cid) => goRoot({ cluster: cid }),
-    onGoSpace: (pid) => goSpace(pid),
+    onGoSpace: openBreadcrumbSpace,
     onSelectFace: handleSelectFace,
     onStartRenameCluster: setRenamingClusterId,
     onToggleFullscreen: handleToggleFullscreen,
@@ -1195,6 +1324,7 @@ function OrbitContent({ target, background = false }: OrbitViewProps) {
       {!isInitialUnavailable && !showConversation ? (
         <div className="pointer-events-none absolute inset-x-0 top-[var(--workspace-topbar-height,52px)] z-30 [&>*]:pointer-events-auto">
           <EchoOfflineBanner />
+          <AutomationStatusBanner />
         </div>
       ) : null}
 

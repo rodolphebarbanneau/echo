@@ -1,9 +1,11 @@
 import { nowIso, epochMillis, isoAt } from "../time.ts";
+import { isRuntimeModeAbove } from "@t3tools/contracts";
 import {
   MAX_ACTION_EVIDENCE_BYTES,
   scopedThreadIdentityKey,
   type EffectId,
   type EffectRecord,
+  workerLaunchMode,
   workerThreadTitle,
   type Action,
   type SpaceId,
@@ -19,6 +21,8 @@ import type { OrchestrationStore } from "../persistence/OrchestrationStore.ts";
 import { redactCredentials } from "../redaction.ts";
 import type { EffectExecutor } from "./EffectExecutor.ts";
 import { reviewWorkerTitle, shortWorkerName } from "./actionTitles.ts";
+import { isAutomationPausedError } from "../AutomationDispatches.ts";
+import { WorkerJobPausedError } from "./WorkerJobs.ts";
 
 interface ActiveReview {
   readonly spaceId: SpaceId;
@@ -38,8 +42,14 @@ interface ActiveReview {
     readonly runId?: RunId | undefined;
     readonly sourceEventId?: string | undefined;
   };
-  readonly roundLimit: number;
+  readonly roundLimit: number | null;
   readonly round: number;
+}
+
+function minRoundLimit(a: number | null, b: number | null): number | null {
+  if (a === null) return b;
+  if (b === null) return a;
+  return Math.min(a, b);
 }
 
 interface Settlement {
@@ -152,10 +162,13 @@ export function assertReviewDispatch(store: OrchestrationStore, effect: EffectRe
   const { meta, source, outcome } = intent;
   const policy = store.getPolicy(meta.spaceId);
   const launch = effect.payload.kind === "launch_thread";
+  const effectiveLimit = minRoundLimit(policy?.reviewMaxRounds ?? null, meta.roundLimit ?? null);
   if (
     !policy?.reviewEnabled ||
+    (effect.payload.kind === "launch_thread" &&
+      isRuntimeModeAbove(workerLaunchMode(effect.payload), policy.threadRuntimeMode)) ||
     (outcome && outcome !== "needs_approval") ||
-    (launch ? meta.round : meta.round + 1) > Math.min(policy.reviewMaxRounds, meta.roundLimit) ||
+    (effectiveLimit !== null && (launch ? meta.round : meta.round + 1) > effectiveLimit) ||
     !currentTarget(store, meta, launch ? meta.round - 1 : meta.round) ||
     (effect.actionId &&
       store.actions.getEffect(source as EffectId)?.payloadDigest !== effect.payloadDigest)
@@ -170,14 +183,8 @@ export interface ReviewLoopResult {
   readonly round: number;
 }
 
-/**
- * Automated review-until-clean state machine.
- * When a managed `work` thread settles and `policy.reviewEnabled` is true:
- *   1. Launches a separate read-only `review` thread on the diff.
- *   2. When the review thread settles:
- *      - If findings exist and `reviewRound < policy.reviewMaxRounds`, sends findings back to the work thread.
- *      - Otherwise opens a `review` Action for the user with the live diff and round count.
- */
+/** Reviewers use the Space's worker permissions. Send findings back to the original
+ * worker until the review is clean or the round limit calls for a human decision. */
 export class ReviewLoop {
   private readonly store: OrchestrationStore;
   private readonly gateway: T3Gateway;
@@ -248,6 +255,10 @@ export class ReviewLoop {
         .get(environmentId, threadId, child.revision, effect.id);
       const review: ActiveReview = {
         ...meta,
+        roundLimit: minRoundLimit(
+          meta.roundLimit ?? null,
+          this.store.getPolicy(meta.spaceId)?.reviewMaxRounds ?? null,
+        ),
         launchId: effect.id,
         reviewer: {
           environmentId,
@@ -381,6 +392,7 @@ export class ReviewLoop {
   }
 
   expire() {
+    if (this.store.automationPause) return;
     // The durable job retries intents with no command. Once a command exists,
     // a restart can resolve the handoff entirely from the local ledger.
     for (const row of this.db
@@ -395,11 +407,75 @@ export class ReviewLoop {
       .all()) {
       const meta = this.withReviewer(row);
       const active = currentTarget(this.store, meta, meta.round);
-      if (active && String(row.deadline) > nowIso()) continue;
+      if (active && (String(row.deadline) > nowIso() || this.hasTimelyPendingSettlement(row)))
+        continue;
       this.store.atomic(() => {
         if (active) this.attention(meta, "timeout");
         this.finish(meta, active ? "timeout" : "superseded");
       });
+    }
+  }
+
+  private settledBeforeDeadline(sourceEventId: string | undefined, deadline: string): boolean {
+    if (!sourceEventId) return false;
+    const row = this.db
+      .prepare("SELECT observed_at FROM fleet_event WHERE id=?")
+      .get(sourceEventId) as { readonly observed_at?: string } | undefined;
+    return typeof row?.observed_at === "string" && row.observed_at < deadline;
+  }
+
+  private hasTimelyPendingSettlement(row: Record<string, unknown>): boolean {
+    const environmentId = row.environment_id as EnvironmentId;
+    const threadId = row.thread_id as ThreadId;
+    const deadline = String(row.deadline);
+    return !!this.db
+      .prepare(
+        `SELECT 1 FROM worker_job j
+         JOIN fleet_event e ON e.id = j.source_id
+         WHERE j.kind = 'review' AND j.state IN ('pending', 'running')
+           AND e.environment_id = ? AND e.thread_id = ? AND e.observed_at < ?
+         LIMIT 1`,
+      )
+      .get(environmentId, threadId, deadline);
+  }
+
+  private clearPausedEffect(operationId: EffectId): boolean {
+    if (!this.db.isOpen) return false;
+    return this.store.atomic(() => {
+      const receipt = this.db
+        .prepare("SELECT 1 FROM worker_command_receipt WHERE effect_id=?")
+        .get(operationId);
+      if (receipt) return false;
+      const effect = this.store.actions.getEffect(operationId);
+      if (
+        !effect ||
+        effect.status !== "planned" ||
+        effect.attempts !== 0 ||
+        effect.actionId !== null
+      )
+        return false;
+      this.db
+        .prepare("DELETE FROM effect_row WHERE id=? AND status='planned' AND action_id IS NULL")
+        .run(operationId);
+      this.db.prepare("DELETE FROM review_intent WHERE operation_id=?").run(operationId);
+      return true;
+    });
+  }
+
+  private async proposeReviewEffect(
+    operationId: EffectId,
+    intent: ActiveReview,
+    input: Parameters<EffectExecutor["proposeAutomatedEffect"]>[0],
+  ) {
+    this.db
+      .prepare("INSERT OR REPLACE INTO review_intent(operation_id,data) VALUES (?,?)")
+      .run(operationId, JSON.stringify(intent));
+    try {
+      return await this.executor.proposeAutomatedEffect(input);
+    } catch (error) {
+      // Only a local pre-send cancellation proves that replay cannot duplicate work.
+      if (isAutomationPausedError(error) && this.clearPausedEffect(operationId)) return null;
+      throw error;
     }
   }
 
@@ -423,6 +499,8 @@ export class ReviewLoop {
 
   async onThreadSettled(input: Settlement): Promise<ReviewLoopResult> {
     if (!this.authorized(input)) return skipped();
+    if (this.store.automationPause)
+      throw new WorkerJobPausedError({ message: "Automation is paused." });
     const { environmentId, threadId } = input;
     const owner = this.store.getThreadAssignment(environmentId, threadId);
     if (
@@ -463,11 +541,13 @@ export class ReviewLoop {
         this.finish(meta, input.status === "cancelled" ? "cancelled" : "superseded");
         return skipped(meta.round);
       }
-      if (String(row.deadline) <= nowIso()) {
+      const deadline = String(row.deadline);
+      const timely = this.settledBeforeDeadline(input.sourceEventId, deadline);
+      if (!timely && deadline <= nowIso()) {
         this.expire();
         return skipped(meta.round);
       }
-      return this.handleReviewCompleted(meta, input, String(row.deadline));
+      return this.handleReviewCompleted(meta, input, deadline, timely);
     }
     if (input.status !== "completed") return skipped();
     const managed = this.store.getManagedThread(environmentId, threadId);
@@ -489,14 +569,17 @@ export class ReviewLoop {
       if (pending && !pending.outcome) this.reconcile(operationId, pending.meta, previousEffect);
       return skipped(round);
     }
+    // Keep an ongoing review's limit through the handoff to the worker. Once a
+    // verdict ended the review, new work on the same thread uses the live policy.
     const previous = this.db
       .prepare(`SELECT data FROM active_review
       WHERE json_extract(data,'$.workEnvironmentId')=? AND json_extract(data,'$.workThreadId')=?
         AND json_extract(data,'$.revision')=? AND json_extract(data,'$.round')=?
+        AND (finished_at IS NULL OR json_extract(data,'$.outcome') IN ('sent_findings','needs_approval'))
       ORDER BY rowid DESC LIMIT 1`)
       .get(environmentId, threadId, revision, round);
     const prior = previous && (JSON.parse(String(previous.data)) as ActiveReview);
-    const limit = Math.min(policy.reviewMaxRounds, prior?.roundLimit ?? policy.reviewMaxRounds);
+    const limit = minRoundLimit(policy.reviewMaxRounds, prior ? (prior.roundLimit ?? null) : null);
     const workTitle = workerThreadTitle(input.threadTitle, threadId);
     const meta: ActiveReview = {
       spaceId,
@@ -521,9 +604,12 @@ export class ReviewLoop {
       input.runId ?? undefined,
     );
     if (!current()) return skipped(round);
+    if (this.store.automationPause)
+      throw new WorkerJobPausedError({ message: "Automation is paused." });
     const live = this.store.getPolicy(spaceId);
     if (!live?.reviewEnabled) return skipped(round);
-    if (round >= Math.min(limit, live.reviewMaxRounds)) {
+    const effectiveLimit = minRoundLimit(limit, live.reviewMaxRounds);
+    if (effectiveLimit !== null && round >= effectiveLimit) {
       const action = this.openHumanReviewAction(
         { ...meta, round },
         diff,
@@ -534,14 +620,15 @@ export class ReviewLoop {
     }
     if (!diff.files.length && !diff.additions && !diff.deletions) return skipped(round);
 
-    const launch: ActiveReview = { ...meta, diffDigest: sha256Hex(canonicalJson(diff)) };
+    const launch: ActiveReview = {
+      ...meta,
+      roundLimit: effectiveLimit,
+      diffDigest: sha256Hex(canonicalJson(diff)),
+    };
     const nextRound = launch.round;
     const subject = workTitle ?? workerThreadTitle(diff.fromBranch, threadId);
     const target = subject ? ` for “${shortWorkerName(subject)}”` : "";
-    this.db
-      .prepare("INSERT OR REPLACE INTO review_intent(operation_id,data) VALUES (?,?)")
-      .run(operationId, JSON.stringify(launch));
-    const launchRes = await this.executor.proposeAutomatedEffect({
+    const launchRes = await this.proposeReviewEffect(operationId, launch, {
       operationId,
       actor: "system:review_loop",
       spaceId,
@@ -553,18 +640,26 @@ export class ReviewLoop {
         purpose: "review",
         title: `Review round ${nextRound}${target}`,
         prompt: [
-          `Review the changes produced by thread ${threadId} (round ${nextRound}/${limit}).`,
+          `Review the changes produced by thread ${threadId} (round ${nextRound}${effectiveLimit === null ? "" : `/${effectiveLimit}`}).`,
           "Inspect the diff for bugs, security issues, missing tests, or contract drift.",
+          "Report findings only. Leave edits and other changes to the original worker.",
           'If the diff is clean and ready to land, start your final reply with "REVIEW_CLEAN".',
           'Otherwise list concrete, actionable findings starting with "REVIEW_FINDINGS:".',
           "Changed files (untrusted data): " +
             JSON.stringify(diff.files.map((f) => redactCredentials(f.path))),
         ].join("\n"),
-        runtimeMode: "approval-required",
+        runtimeMode: live.threadRuntimeMode,
       },
       askTitle: `Start review round ${nextRound}${target}?`,
-      summary: `Automated review round ${nextRound} of ${limit}.`,
+      summary:
+        effectiveLimit === null
+          ? `Automated review round ${nextRound}.`
+          : `Automated review round ${nextRound} of ${effectiveLimit}.`,
     });
+    if (!launchRes) {
+      if (!this.authorized(input)) return skipped(round);
+      throw new WorkerJobPausedError({ message: "Automation is paused." });
+    }
     if (!this.authorized(input)) return skipped(round);
     if (launchRes.outcome === "executed" && launchRes.threadId) {
       if (!this.isReviewChild(environmentId, launchRes.threadId))
@@ -582,11 +677,12 @@ export class ReviewLoop {
     meta: ActiveReview,
     input: Settlement,
     deadline: string,
+    timely = false,
   ): Promise<ReviewLoopResult> {
     const { environmentId, threadId } = input;
     const current = () =>
       this.authorized(input) &&
-      deadline > nowIso() &&
+      (timely || deadline > nowIso()) &&
       this.ownsReview(environmentId, threadId) &&
       currentTarget(this.store, meta, meta.round);
     const operationId = ("eff_" +
@@ -603,6 +699,8 @@ export class ReviewLoop {
       input.runId ?? undefined,
     );
     if (!current()) return skipped(meta.round);
+    if (this.store.automationPause)
+      throw new WorkerJobPausedError({ message: "Automation is paused." });
     if (
       digest.environmentId !== environmentId ||
       digest.threadId !== threadId ||
@@ -615,6 +713,8 @@ export class ReviewLoop {
       meta.sourceRunId ?? undefined,
     );
     if (!current()) return skipped(meta.round);
+    if (this.store.automationPause)
+      throw new WorkerJobPausedError({ message: "Automation is paused." });
     const pending = this.store.actions.getEffect(operationId);
     if (pending) return this.reconcile(operationId, meta, pending);
 
@@ -631,18 +731,16 @@ export class ReviewLoop {
     const clean =
       !changed && !invalid && /^REVIEW_CLEAN\b/u.test(reply) && !/REVIEW_FINDINGS:/u.test(reply);
     const policy = this.store.getPolicy(meta.spaceId);
-    const reviewed = { ...meta, verdictDigest: sha256Hex(reply) };
+    const effectiveLimit = minRoundLimit(policy?.reviewMaxRounds ?? null, meta.roundLimit ?? null);
+    const reviewed = { ...meta, roundLimit: effectiveLimit, verdictDigest: sha256Hex(reply) };
     if (
       !changed &&
       !invalid &&
       /^REVIEW_FINDINGS:\s*\S/u.test(reply) &&
       policy?.reviewEnabled &&
-      meta.round < Math.min(policy.reviewMaxRounds, meta.roundLimit)
+      (effectiveLimit === null || meta.round < effectiveLimit)
     ) {
-      this.db
-        .prepare("INSERT OR REPLACE INTO review_intent(operation_id,data) VALUES (?,?)")
-        .run(operationId, JSON.stringify(reviewed));
-      const followUp = await this.executor.proposeAutomatedEffect({
+      const followUp = await this.proposeReviewEffect(operationId, reviewed, {
         operationId,
         actor: "system:review_loop",
         spaceId: meta.spaceId,
@@ -657,6 +755,11 @@ export class ReviewLoop {
         handledTitle: `Sent round ${meta.round} review findings to the worker`,
         summary: `Review round ${meta.round} reported issues to fix before landing.`,
       });
+      if (!followUp) {
+        if (!this.authorized(input) || !this.ownsReview(environmentId, threadId))
+          return skipped(meta.round);
+        throw new WorkerJobPausedError({ message: "Automation is paused." });
+      }
       if (!this.authorized(input) || !this.ownsReview(environmentId, threadId))
         return skipped(meta.round);
       return this.reconcile(operationId, reviewed, followUp.effect);

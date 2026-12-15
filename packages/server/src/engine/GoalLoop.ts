@@ -77,12 +77,20 @@ export class GoalLoop {
   private readonly mirror: FleetMirror;
   private readonly dispatcher: WakeDispatcher;
   private readonly lastFiredMinute = new Map<string, string>();
+  private readonly deferredSpaces = new Map<SpaceId, string>();
+  private deferredAllTrigger: string | null = null;
+  private recoverAfterRestart: boolean;
+  private readonly deferredIdleWakes = new Map<
+    WakeRecord["id"],
+    { readonly wake: WakeRecord; readonly failed: boolean }
+  >();
   private timer: ReturnType<typeof setInterval> | null = null;
 
   constructor(store: OrchestrationStore, mirror: FleetMirror, dispatcher: WakeDispatcher) {
     this.store = store;
     this.mirror = mirror;
     this.dispatcher = dispatcher;
+    this.recoverAfterRestart = !!store.automationPause;
   }
 
   start(intervalMs = 30_000): void {
@@ -101,11 +109,68 @@ export class GoalLoop {
   }
 
   evaluateSpaceGoals(spaceId: SpaceId, triggerReason: string): number {
+    if (this.store.automationPause) {
+      if (!this.deferredSpaces.has(spaceId)) this.deferredSpaces.set(spaceId, triggerReason);
+      return 0;
+    }
     return this.evaluateGoalList(this.store.goals.listLoopGoals(spaceId), triggerReason);
   }
 
   evaluateAllGoals(triggerReason: string): number {
+    if (this.store.automationPause) {
+      this.deferredAllTrigger ??= triggerReason;
+      return 0;
+    }
     return this.evaluateGoalList(this.store.goals.listLoopGoals(), triggerReason);
+  }
+
+  /**
+   * Replays event-driven triggers deferred while paused and recovers any idle
+   * event-only Goals (which never fire on the periodic cron timer).
+   */
+  resume(): number {
+    if (this.store.automationPause) return 0;
+    const recovering = this.recoverAfterRestart;
+    this.recoverAfterRestart = false;
+    const idleWakes = [...this.deferredIdleWakes.values()];
+    this.deferredIdleWakes.clear();
+    const allTrigger = this.deferredAllTrigger;
+    this.deferredAllTrigger = null;
+    const spaces = [...this.deferredSpaces.entries()];
+    this.deferredSpaces.clear();
+
+    let wakes = 0;
+    const handledGoals = new Set<GoalId>();
+    for (const { wake, failed } of idleWakes) {
+      const result = this.handleOrchestratorIdle(wake, failed);
+      wakes += result.wakes;
+      for (const goalId of result.handledGoals) handledGoals.add(goalId);
+    }
+
+    if (allTrigger !== null) {
+      const goals = this.store.goals.listLoopGoals().filter((g) => !handledGoals.has(g.id));
+      wakes += this.evaluateGoalList(goals, allTrigger);
+      return wakes;
+    }
+
+    const evaluatedSpaces = new Set<SpaceId>();
+    for (const [spaceId, reason] of spaces) {
+      evaluatedSpaces.add(spaceId);
+      const goals = this.store.goals.listLoopGoals(spaceId).filter((g) => !handledGoals.has(g.id));
+      wakes += this.evaluateGoalList(goals, reason);
+    }
+
+    // Only a restart can lose the in-memory triggers. An ordinary pause is
+    // not a request to restart every idle Goal in the workspace.
+    if (!recovering) return wakes;
+    const eventOnly = this.store.goals
+      .listLoopGoals()
+      .filter(
+        (g) =>
+          g.loopSchedule === null && !evaluatedSpaces.has(g.spaceId) && !handledGoals.has(g.id),
+      );
+    wakes += this.evaluateGoalList(eventOnly, "goal_loop_resume");
+    return wakes;
   }
 
   /**
@@ -114,6 +179,7 @@ export class GoalLoop {
    * Goals with `loopSchedule === null` ("On events only") NEVER fire on the periodic timer.
    */
   evaluateScheduledGoals(now = DateTime.toDateUtc(DateTime.nowUnsafe())): number {
+    if (this.store.automationPause) return 0;
     const key = minuteWindowKey(now);
     const dueGoals: Array<Goal> = [];
 
@@ -152,22 +218,42 @@ export class GoalLoop {
   /** A turn that ends without starting work or asking for a decision gets one bounded retry. */
   onOrchestratorIdle(wake: WakeRecord, failed: boolean): void {
     const spaceId = wake.spaceId;
-    if (!spaceId || this.store.getSpace(spaceId)?.status !== "active") return;
+    if (!spaceId) return;
+    if (this.store.automationPause) {
+      this.deferredIdleWakes.set(wake.id, { wake, failed });
+      return;
+    }
+    this.handleOrchestratorIdle(wake, failed);
+  }
+
+  private handleOrchestratorIdle(
+    wake: WakeRecord,
+    failed: boolean,
+  ): { readonly handledGoals: ReadonlyArray<GoalId>; readonly wakes: number } {
+    const empty = { handledGoals: [] as ReadonlyArray<GoalId>, wakes: 0 };
+    if (this.store.automationPause) return empty;
+    const spaceId = wake.spaceId;
+    if (!spaceId || this.store.getSpace(spaceId)?.status !== "active") return empty;
     // Each run already has a durable follow-up tracked by WorkerInbox.
-    if (wake.eventIds.some((id) => this.dispatcher.inbox.summary(spaceId, id))) return;
+    if (wake.eventIds.some((id) => this.dispatcher.inbox.summary(spaceId, id))) return empty;
     if (
       this.store.database.db
         .prepare("SELECT 1 FROM worker_operation WHERE wake_id=? AND finished_at IS NULL")
         .get(wake.id)
     )
-      return;
-    if (this.store.actions.hasWorkerEffect(wake.id)) return;
+      return empty;
+    if (this.store.actions.hasWorkerEffect(wake.id)) return empty;
     const goals = this.store.goals.listGoals(spaceId);
-    const requested = goals.filter((g) => wake.reason.includes(`Goal [${g.id}]`));
-    const candidates = (requested.length ? requested : goals).filter(
+    const requested = goals.filter(
+      (g) =>
+        wake.reason.includes(`Goal [${g.id}]`) && !this.dispatcher.hasQueuedGoal(spaceId, g.id),
+    );
+    // An answer, handoff or delivery update can be unrelated to every Goal.
+    // Never treat one such turn as a failed attempt on all active Goals.
+    const candidates = requested.filter(
       (g) => g.loopEnabled && g.status === "active" && !g.loopSchedule,
     );
-    if (!candidates.length) return;
+    if (!candidates.length) return empty;
     const work = this.store.goals.loopWork(candidates);
     const pending = work.actions.get(spaceId) ?? [];
     // A decision raised by this turn is already the next step. An unrelated
@@ -178,7 +264,7 @@ export class GoalLoop {
           a.sourceRef === wake.id || (a.createdAt >= wake.createdAt && !a.checkId && !a.threadId),
       )
     )
-      return;
+      return empty;
     const idle = candidates.filter((g) => {
       const checks = work.checks.get(g.id) ?? [];
       const checkIds = new Set(checks.map((c) => c.id));
@@ -205,12 +291,16 @@ export class GoalLoop {
         return false;
       return checks.length === 0 || checks.some((c) => c.unmet);
     });
+    const handledGoals: Array<GoalId> = [];
+    let wakes = 0;
     for (const goal of idle) {
+      handledGoals.push(goal.id);
       if (!wake.reason.includes(`follow_through: Goal [${goal.id}]`) && !failed) {
         this.dispatcher.enqueueWake({
           spaceId,
           reason: `follow_through: Goal [${goal.id}] still needs a next step. Start a worker or ask a concrete question through an Action. Do not stop at a plan.`,
         });
+        wakes++;
         continue;
       }
       const dedupeKey = `stalled_goal:${goal.id}`;
@@ -224,7 +314,7 @@ export class GoalLoop {
         dedupeKey,
         kind: "failed",
         rank: 15,
-        ask: `How should Echo continue “${goal.title}”?`,
+        ask: `Retry “${goal.title}” or pause it?`,
         summary: failed
           ? "The orchestrator run failed before a worker could take over."
           : "Echo could not start a worker or identify the next step. You can add context to your answer.",
@@ -244,14 +334,17 @@ export class GoalLoop {
         resolvedAt: null,
       });
     }
+    return { handledGoals, wakes };
   }
 
   private evaluateGoalList(goals: ReadonlyArray<Goal>, triggerReason: string): number {
+    if (this.store.automationPause) return 0;
     if (!goals.length) return 0;
     const work = this.store.goals.loopWork(goals);
     const bySpace = new Map<SpaceId, string[]>();
 
     for (const goal of goals) {
+      if (this.dispatcher.hasQueuedGoal(goal.spaceId, goal.id)) continue;
       const unmetChecks = work.checks.get(goal.id)?.filter((c) => c.unmet);
       if (!unmetChecks) continue;
       const pending = work.actions.get(goal.spaceId) ?? [];

@@ -530,7 +530,11 @@ export function RulesWidget({
         <div className="flex min-h-[30px] items-center justify-between gap-2 py-1.5">
           <dt className="text-muted-foreground">Review</dt>
           <dd className="font-medium text-foreground tabular-nums">
-            {policy.reviewEnabled ? `On · max ${policy.reviewMaxRounds}` : "Off"}
+            {policy.reviewEnabled
+              ? policy.reviewMaxRounds === null
+                ? "On · unlimited"
+                : `On · max ${policy.reviewMaxRounds}`
+              : "Off"}
           </dd>
         </div>
         <div className="flex min-h-[30px] items-center justify-between gap-2 py-1.5">

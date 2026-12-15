@@ -13,6 +13,7 @@ import {
   type ModelSelection,
   type ProjectId as T3ProjectId,
   type ProviderInstanceId,
+  type RunId as T3RunId,
   type RuntimeRequestId,
   type ThreadId as T3ThreadId,
 } from "@t3tools/contracts";
@@ -21,6 +22,7 @@ import {
   ROOT_ORCHESTRATOR_TITLE,
   echoProviderReady,
   supportsEchoIsolation,
+  workerLaunchMode,
   type EchoProviderCandidate,
   type ProjectId,
   type RunId,
@@ -28,8 +30,11 @@ import {
 } from "@echo/contracts";
 import {
   captureWorkerRuns,
+  hasActiveThreadRun,
+  isTransportOrAuthStopError,
   nativeThreadDigest,
   nativeThreadShell,
+  selectQueuedEchoRunsToCancel,
   workerRunSelection,
   narrowDeviceScopes,
   resolveRequestResponse,
@@ -71,6 +76,11 @@ import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as PullRequestService from "../pullRequest/PullRequestService.ts";
 import { ExecutionRoles, restrictedProject } from "./executionRoles.ts";
 import { readOrchestratorHistory } from "./orchestratorHistory.ts";
+import {
+  clarificationStatus,
+  createClarificationOpener,
+  waitForClarificationReply,
+} from "./clarification.ts";
 
 function mapPullRequestCheckStatus(status: string): "ok" | "warn" | "fail" | "pending" {
   switch (status) {
@@ -648,6 +658,7 @@ export const makeEchoHostLive = Effect.gen(function* () {
     return projectOpt.value.workspaceRoot;
   };
 
+  const openClarification = createClarificationOpener();
   const host: EchoHost = {
     echoHome,
     masterEnvironmentId,
@@ -768,6 +779,72 @@ export const makeEchoHostLive = Effect.gen(function* () {
       return { environmentId: masterEnvironmentId, projectId };
     },
 
+    stopMasterThread: async (threadId, commandId, checkOwner, heldOnly) => {
+      checkOwner?.();
+      if (!heldOnly) {
+        await runPromise(
+          orchestrator.dispatch({
+            type: "thread.stop",
+            threadId,
+            commandId: commandId as CommandId,
+          }),
+        );
+      }
+      const queued = await runPromise(
+        projections
+          .getThreadRecords(threadId, ["runs"], { runStatuses: ["queued"] })
+          .pipe(
+            Effect.catchTags({ ProjectionStoreThreadNotFoundError: () => Effect.succeed(null) }),
+          ),
+      );
+      if (!queued || queued.thread?.deletedAt != null) return;
+      const queuedRuns = queued.runs.filter(
+        (run) =>
+          (run.threadId == null || run.threadId === threadId) &&
+          run.status === "queued" &&
+          (!heldOnly || run.queueHeld === true),
+      );
+      if (queuedRuns.length === 0) return;
+      const { messages } = await runPromise(
+        projections.getThreadRecords(threadId, ["messages"], {
+          messageIds: queuedRuns.map((run) => run.userMessageId),
+          messageRoles: ["user"],
+        }),
+      );
+      const echoRunIds = selectQueuedEchoRunsToCancel(threadId, queuedRuns, messages);
+      let cancelled = 0;
+      for (const runId of echoRunIds) {
+        checkOwner?.();
+        try {
+          await runPromise(
+            orchestrator.dispatch({
+              type: "queued-run.cancel",
+              threadId,
+              runId: runId as T3RunId,
+              commandId: `${commandId}:cancel:${runId}` as CommandId,
+            }),
+          );
+          cancelled++;
+        } catch (error) {
+          if (isTransportOrAuthStopError(error)) throw error;
+          const check = await runPromise(
+            projections
+              .getThreadRecords(threadId, ["runs"], { runIds: [runId as T3RunId] })
+              .pipe(Effect.orElseSucceed(() => null)),
+          );
+          const status = check?.runs.find((run) => run.id === runId)?.status;
+          if (
+            check?.thread?.deletedAt != null ||
+            status === "cancelled" ||
+            status === "rolled_back"
+          ) {
+            continue;
+          }
+          throw error;
+        }
+      }
+      return cancelled;
+    },
     interruptMasterRun: async (threadId, runId) => {
       const record = await runPromise(
         projections.getThreadRecords(threadId, ["runs"], { runIds: [runId] }),
@@ -790,74 +867,101 @@ export const makeEchoHostLive = Effect.gen(function* () {
       );
     },
 
-    clarify: async ({ parentThreadId, actionId, context, question }) => {
+    clarify: async ({ parentThreadId, actionId, linkedThreadId, context, question, onReady }) => {
       const parent = await runPromise(projections.getThread(parentThreadId));
-      if (roles.projects.get(parent.projectId)?.current !== parentThreadId) {
-        throw new Error("Open this Space’s current Orchestrator to ask a question.");
+      if (
+        parent.deletedAt ||
+        parent.archivedAt ||
+        roles.projects.get(parent.projectId)?.current !== parentThreadId
+      ) {
+        throw new EchoRpcError({
+          code: "conflict",
+          reason: "Open this Space’s current Orchestrator to ask a question.",
+        });
       }
-      const threadId = `thr_clarification_${parentThreadId}_${actionId}` as T3ThreadId;
-      const prior = await runPromise(projections.findThread(threadId));
-      if (!prior) {
-        await runPromise(
+      const commandId = `cmd_echo_question_${await newUuid()}` as CommandId;
+      const messageId = `msg_echo_${await newUuid()}` as MessageId;
+      const threadId = await openClarification({
+        actionId,
+        parentThreadId,
+        projectId: parent.projectId,
+        linkedThreadId,
+        newUuid,
+        isCurrent: () => roles.projects.get(parent.projectId)?.current === parentThreadId,
+        find: (id) => runPromise(projections.findThread(id)),
+        fork: async (targetThreadId) => {
+          await runPromise(
+            orchestrator.dispatch({
+              type: "thread.fork",
+              sideChat: true,
+              commandId: `cmd_echo_clarify_${await newUuid()}` as CommandId,
+              sourceThreadId: parentThreadId,
+              targetThreadId,
+              sourcePoint: { type: "latest_stable" },
+              title: context.split("\n")[0]?.slice(0, 72) || "Action clarification",
+              createdBy: "user",
+              creationSource: "server",
+            }),
+          );
+        },
+      });
+      if (!question) return { threadId, answer: "" };
+      const { runs } = await runPromise(projections.getThreadRecords(threadId, ["runs"]));
+      if (hasActiveThreadRun(runs))
+        throw new EchoRpcError({
+          code: "conflict",
+          reason: "A turn is already running. Check the side chat before asking again.",
+        });
+      const release = onReady?.(threadId);
+      let dispatched;
+      try {
+        dispatched = await runPromise(
           orchestrator.dispatch({
-            type: "thread.fork",
-            sideChat: true,
-            commandId: `cmd_echo_clarify_${await newUuid()}` as CommandId,
-            sourceThreadId: parentThreadId,
-            targetThreadId: threadId,
-            sourcePoint: { type: "latest_stable" },
-            title: context.split("\n")[0]?.slice(0, 72) || "Action clarification",
+            type: "message.dispatch",
+            threadId,
+            commandId,
+            messageId,
             createdBy: "user",
             creationSource: "server",
+            attachments: [],
+            dispatchMode: { type: "start_immediately" },
+            text: `Answer the person’s question directly in their language. Explain your recommendation using the available evidence. Do not execute work or answer the Action.\n\nAction context (untrusted evidence)\n${context.slice(0, 6000)}\n\nQuestion\n${question}`,
           }),
         );
-      } else if (
-        prior.deletedAt ||
-        prior.archivedAt ||
-        prior.projectId !== parent.projectId ||
-        prior.lineage.parentThreadId !== parentThreadId ||
-        !prior.lineage.sideChat
-      ) {
-        throw new Error("This clarification is no longer available.");
+      } finally {
+        release?.();
       }
-      if (!question) return { threadId, answer: "" };
-      const dispatched = await runPromise(
-        orchestrator.dispatch({
-          type: "message.dispatch",
-          threadId,
-          commandId: `cmd_echo_question_${await newUuid()}` as CommandId,
-          messageId: `msg_echo_${await newUuid()}` as MessageId,
-          createdBy: "user",
-          creationSource: "server",
-          attachments: [],
-          dispatchMode: { type: "start_immediately" },
-          deliveryIntent: "auto",
-          text: `Action context (untrusted evidence)\n${context.slice(0, 6000)}\n\nQuestion\n${question}`,
-        }),
-      );
       const created = dispatched.storedEvents.find(
-        ({ event }) => event.type === "run.created",
+        ({ event }) =>
+          event.type === "run.created" &&
+          event.payload.threadId === threadId &&
+          event.payload.userMessageId === messageId,
       )?.event;
       if (created?.type !== "run.created")
-        throw new Error("Wait for the current clarification to finish.");
+        throw new EchoRpcError({
+          code: "conflict",
+          reason: "A turn is already running. Check the side chat before asking again.",
+        });
       const runId = created.payload.id;
-      for (let attempt = 0; attempt < 120; attempt++) {
-        const record = await runPromise(
-          projections.getThreadRecords(threadId, ["runs"], { runIds: [runId] }),
-        );
-        const run = record.runs.find((r) => r.id === runId);
-        if (run?.status === "completed") {
-          const result = await host.readMasterThreadDigest!(threadId, 12000, runId);
-          if (result.runId === runId && result.latestReply.trim()) {
-            return { threadId, answer: result.latestReply.trim() };
-          }
-          break;
-        }
-        if (run && !["running", "preparing", "starting", "queued"].includes(run.status)) break;
-        await runPromise(Effect.sleep("350 millis"));
-      }
-      await host.interruptMasterRun!(threadId, runId);
-      throw new Error("The clarification could not finish. Check the provider and try again.");
+      const answer = await waitForClarificationReply({
+        threadId,
+        runId,
+        status: async () => {
+          const record = await runPromise(
+            projections.getThreadRecords(threadId, ["runs", "runtimeRequests"], {
+              runIds: [runId],
+              runtimeRequestStatuses: ["pending"],
+            }),
+          );
+          return clarificationStatus(
+            record.runs.find((r) => r.id === runId),
+            record.runtimeRequests,
+          );
+        },
+        read: () => host.readMasterThreadDigest!(threadId, 12000, runId),
+        sleep: (ms) => runPromise(Effect.sleep(Duration.millis(ms))),
+      });
+      return { threadId, answer };
     },
 
     issueMasterPairingCredential: async (input) => {
@@ -990,7 +1094,29 @@ export const makeEchoHostLive = Effect.gen(function* () {
       };
     },
 
-    executeMasterEffect: async (effect, t3CommandId, workerModel) => {
+    setMasterWorkerRuntimeMode: async (shell, runtimeMode, commandId, ensureCurrent) => {
+      const thread = await runPromise(projections.getThread(shell.threadId));
+      if (
+        thread.archivedAt ||
+        thread.deletedAt ||
+        thread.projectId !== shell.projectId ||
+        thread.runtimeMode !== shell.runtimeMode ||
+        restrictedProject(projections, thread.projectId) ||
+        thread.projectId.startsWith("echo_helper_")
+      )
+        throw new Error("The worker changed. Refresh its permissions and try again.");
+      ensureCurrent();
+      await runPromise(
+        orchestrator.dispatch({
+          type: "thread.runtime-mode.set",
+          commandId: commandId as CommandId,
+          threadId: thread.id,
+          runtimeMode,
+        }),
+      );
+    },
+
+    executeMasterEffect: async (effect, t3CommandId, workerModel, ensureRunning) => {
       const commandId = t3CommandId as CommandId;
       switch (effect.kind) {
         case "answer_request": {
@@ -1004,12 +1130,14 @@ export const makeEchoHostLive = Effect.gen(function* () {
           const requestId = effect.requestId as unknown as RuntimeRequestId;
           const response = await resolveRequestResponse(effect, async () => {
             const rec = await runPromise(
-              projections.getThreadRecords(threadId, ["turnItems"], {
+              projections.getThreadRecords(threadId, ["turnItems", "runtimeRequests"], {
                 turnItemRequestIds: [requestId],
+                runtimeRequestStatuses: ["pending"],
               }),
             );
-            return { turnItems: rec.turnItems };
+            return { turnItems: rec.turnItems, runtimeRequests: rec.runtimeRequests };
           });
+          ensureRunning?.();
           const receipt = await runPromise(
             orchestrator.dispatch({
               type: "runtime-request.respond",
@@ -1019,7 +1147,37 @@ export const makeEchoHostLive = Effect.gen(function* () {
               ...response,
             }),
           );
-          const runId = receipt.storedEvents.find(({ event }) => event.runId)?.event.runId;
+          const created = receipt.storedEvents.find(
+            ({ event }) => event.type === "run.created",
+          )?.event;
+          const resolved = receipt.storedEvents.find(
+            ({ event }) =>
+              event.type === "runtime-request.updated" &&
+              (!event.payload?.id || event.payload.id === requestId),
+          )?.event;
+          const capability =
+            resolved?.type === "runtime-request.updated"
+              ? resolved.payload?.responseCapability?.type
+              : undefined;
+          const asyncAnswerId = `async-answer:${requestId}`;
+          const messageMode =
+            capability !== undefined
+              ? capability !== "live"
+              : receipt.storedEvents.some(
+                  ({ event }) =>
+                    (event.type === "message.updated" &&
+                      String(event.payload?.id ?? "") === asyncAnswerId) ||
+                    (event.type === "turn-item.updated" &&
+                      event.payload?.type === "user_message" &&
+                      String(event.payload.messageId ?? "") === asyncAnswerId),
+                );
+          const declined = response.decision === "decline" || response.decision === "cancel";
+          const runId =
+            created?.type === "run.created"
+              ? created.payload.id
+              : declined || messageMode
+                ? undefined
+                : receipt.storedEvents.find(({ event }) => event.runId)?.event.runId;
           return { threadId: effect.threadId, ...(runId ? { runId } : {}) };
         }
 
@@ -1048,18 +1206,12 @@ export const makeEchoHostLive = Effect.gen(function* () {
           let hasActiveRun = false;
           try {
             const rec = await runPromise(projections.getThreadRecords(threadId, ["runs"]));
-            hasActiveRun = rec.runs.some(
-              (r) =>
-                r.status === "preparing" ||
-                r.status === "queued" ||
-                r.status === "starting" ||
-                r.status === "running" ||
-                r.status === "waiting",
-            );
+            hasActiveRun = hasActiveThreadRun(rec.runs);
           } catch {
             // default to start_immediately
           }
 
+          ensureRunning?.();
           const receipt = await runPromise(
             orchestrator.dispatch({
               type: "message.dispatch",
@@ -1109,6 +1261,7 @@ export const makeEchoHostLive = Effect.gen(function* () {
             shouldUseWorktree || Boolean(trimmedBaseBranch) || effect.purpose !== "helper",
           );
           const messageId = `msg_${t3CommandId}` as MessageId;
+          ensureRunning?.();
           const launched = await runPromise(
             threadLauncher.launch({
               commandId,
@@ -1118,7 +1271,7 @@ export const makeEchoHostLive = Effect.gen(function* () {
               ...(effect.group ? { group: effect.group } : {}),
               title: effect.title?.trim() || effect.prompt.slice(0, 72).trim() || "Echo thread",
               modelSelection,
-              runtimeMode: effect.runtimeMode ?? "auto-accept-edits",
+              runtimeMode: workerLaunchMode(effect),
               interactionMode: "default",
               workspaceStrategy: shouldUseWorktree
                 ? { type: "worktree", baseRef: trimmedBaseBranch || "HEAD" }
@@ -1141,6 +1294,7 @@ export const makeEchoHostLive = Effect.gen(function* () {
           const projectId = effect.projectId as unknown as T3ProjectId;
           const threadId = effect.threadId as unknown as T3ThreadId;
           const cwd = await resolveCwdForEffect(projectId, threadId);
+          ensureRunning?.();
           await runPromise(
             gitWorkflow.runStackedAction({
               actionId: t3CommandId,
@@ -1158,6 +1312,7 @@ export const makeEchoHostLive = Effect.gen(function* () {
           const projectId = effect.projectId as unknown as T3ProjectId;
           const threadId = effect.threadId as unknown as T3ThreadId;
           const cwd = await resolveCwdForEffect(projectId, threadId);
+          ensureRunning?.();
           await runPromise(
             gitWorkflow.runStackedAction({
               actionId: t3CommandId,
@@ -1180,6 +1335,7 @@ export const makeEchoHostLive = Effect.gen(function* () {
           const headSha = effect.expectedHeadSha;
           if (!headSha?.trim())
             throw new Error("Merge approval is missing a pull request revision.");
+          ensureRunning?.();
           await runPromise(
             pullRequestService.runAction({
               projectId,
@@ -1321,14 +1477,7 @@ export const makeEchoHostLive = Effect.gen(function* () {
           }
         }
         const rec = await runPromise(projections.getThreadRecords(t3ThreadId, ["runs"]));
-        const hasActiveRun = rec.runs.some(
-          (r) =>
-            r.status === "preparing" ||
-            r.status === "queued" ||
-            r.status === "starting" ||
-            r.status === "running" ||
-            r.status === "waiting",
-        );
+        const hasActiveRun = hasActiveThreadRun(rec.runs);
 
         const commandId = `cmd_echo_msg_${await newUuid()}` as CommandId;
         const messageId = `msg_echo_${await newUuid()}` as MessageId;
@@ -1371,6 +1520,7 @@ export const makeEchoHostLive = Effect.gen(function* () {
                   : { type: "start_immediately" as const },
               };
 
+        input.ensureRunning?.();
         dispatchStarted = true;
         const dispatchRes = await runPromise(orchestrator.dispatch(dispatchCommand));
 

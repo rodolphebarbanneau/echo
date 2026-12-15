@@ -56,6 +56,7 @@ import {
   NonNegativeInt,
   ProjectId,
   RunId,
+  RuntimeMode,
   ThreadId,
   ThreadLinkId,
   TrimmedNonEmptyString,
@@ -64,7 +65,13 @@ import {
 } from "./ids.ts";
 import { OrchestratorWork } from "./orchestratorWork.ts";
 import { OrchestratorHistoryPage } from "./orchestratorHistory.ts";
-import { LearnedRule, OrchestratorProfile, SpacePolicy, SpacePolicyPatch } from "./policy.ts";
+import {
+  LearnedRule,
+  OrchestratorProfile,
+  RootBudgets,
+  SpacePolicy,
+  SpacePolicyPatch,
+} from "./policy.ts";
 import { Space, ManagedThread, SpaceProject, ThreadAssignment } from "./space.ts";
 import {
   WIDGET_LIMITS,
@@ -120,9 +127,11 @@ const WorkspaceDisplay = Schema.Struct({
 });
 
 export const EchoSnapshot = Schema.Struct({
+  automationPause: Schema.optionalKey(Schema.NullOr(Schema.String)),
   workspace: Schema.optionalKey(WorkspaceDisplay),
   revision: NonNegativeInt,
   rootOrchestratorThreadId: Schema.NullOr(ThreadId),
+  rootBudgets: Schema.optionalKey(RootBudgets),
   spaces: Schema.Array(Space),
   members: Schema.Array(SpaceProject),
   policies: Schema.Array(SpacePolicy),
@@ -148,6 +157,7 @@ export const EchoSnapshot = Schema.Struct({
 export type EchoSnapshot = typeof EchoSnapshot.Type;
 
 export const EchoDeltaEntity = Schema.Union([
+  Schema.Struct({ kind: Schema.Literal("automation_pause"), value: Schema.NullOr(Schema.String) }),
   Schema.Struct({ kind: Schema.Literal("space"), value: Space }),
   Schema.Struct({ kind: Schema.Literal("space_deleted"), id: SpaceId }),
   Schema.Struct({ kind: Schema.Literal("member"), value: SpaceProject }),
@@ -200,6 +210,10 @@ export const EchoDeltaEntity = Schema.Union([
   Schema.Struct({
     kind: Schema.Literal("root_orchestrator_thread"),
     threadId: Schema.NullOr(ThreadId),
+  }),
+  Schema.Struct({
+    kind: Schema.Literal("root_budgets"),
+    value: RootBudgets,
   }),
 ]);
 export type EchoDeltaEntity = typeof EchoDeltaEntity.Type;
@@ -267,9 +281,12 @@ export const ECHO_RPC_METHODS = {
   orchestratorEnsureThread: "echo.orchestrator.ensureThread",
   orchestratorWork: "echo.orchestrator.work",
   orchestratorControlWorker: "echo.orchestrator.worker.control",
+  orchestratorControlAutomation: "echo.orchestrator.automation.control",
+  orchestratorSetWorkerRuntimeMode: "echo.orchestrator.worker.setRuntimeMode",
   orchestratorHistory: "echo.orchestrator.history",
   orchestratorSend: "echo.orchestrator.send",
   orchestratorSetProfile: "echo.orchestrator.setProfile",
+  orchestratorSetRootBudgets: "echo.orchestrator.setRootBudgets",
   boardsInitialize: "echo.boards.initialize",
   boardsCreate: "echo.boards.create",
   boardsRename: "echo.boards.rename",
@@ -353,9 +370,12 @@ export const ECHO_RPC_REQUIRED_SCOPES: Record<EchoRpcMethod, AuthEnvironmentScop
   [ECHO_RPC_METHODS.orchestratorEnsureThread]: AuthOrchestrationOperateScope,
   [ECHO_RPC_METHODS.orchestratorWork]: AuthOrchestrationReadScope,
   [ECHO_RPC_METHODS.orchestratorControlWorker]: AuthOrchestrationOperateScope,
+  [ECHO_RPC_METHODS.orchestratorControlAutomation]: AuthOrchestrationOperateScope,
+  [ECHO_RPC_METHODS.orchestratorSetWorkerRuntimeMode]: AuthSettingsWriteScope,
   [ECHO_RPC_METHODS.orchestratorHistory]: AuthOrchestrationReadScope,
   [ECHO_RPC_METHODS.orchestratorSend]: AuthOrchestrationOperateScope,
   [ECHO_RPC_METHODS.orchestratorSetProfile]: AuthSettingsWriteScope,
+  [ECHO_RPC_METHODS.orchestratorSetRootBudgets]: AuthSettingsWriteScope,
   [ECHO_RPC_METHODS.boardsInitialize]: AuthOrchestrationOperateScope,
   [ECHO_RPC_METHODS.boardsCreate]: AuthOrchestrationOperateScope,
   [ECHO_RPC_METHODS.boardsRename]: AuthOrchestrationOperateScope,
@@ -487,9 +507,14 @@ export const EchoRpcs = RpcGroup.make(
     payload: Schema.Struct({
       mutationId: ClientMutationId,
       actionId: ActionId,
-      sideChatThreadId: ThreadId,
+      sideChatThreadId: Schema.optionalKey(ThreadId),
     }),
-    success: Action,
+    success: Schema.Struct({
+      ...Action.fields,
+      sideChatThreadId: ThreadId,
+      parentThreadId: ThreadId,
+      sideChatEnvironmentId: EnvironmentId,
+    }),
     error: EchoRpcError,
   }),
   Rpc.make(ECHO_RPC_METHODS.goalsCreate, {
@@ -790,6 +815,20 @@ export const EchoRpcs = RpcGroup.make(
     }),
     error: EchoRpcError,
   }),
+  Rpc.make(ECHO_RPC_METHODS.orchestratorControlAutomation, {
+    payload: Schema.Struct({
+      mutationId: ClientMutationId,
+      operation: Schema.Literals(["pause", "stop", "resume"]),
+      pauseId: Schema.optionalKey(TrimmedNonEmptyString),
+    }),
+    success: Schema.Struct({
+      paused: Schema.Boolean,
+      pauseId: Schema.NullOr(Schema.String),
+      interrupted: NonNegativeInt,
+      failures: Schema.Array(Schema.String),
+    }),
+    error: EchoRpcError,
+  }),
   Rpc.make(ECHO_RPC_METHODS.orchestratorControlWorker, {
     payload: Schema.Struct({
       mutationId: ClientMutationId,
@@ -801,6 +840,19 @@ export const EchoRpcs = RpcGroup.make(
       message: Schema.optionalKey(TrimmedNonEmptyString),
     }),
     success: Schema.Struct({ accepted: Schema.Boolean }),
+    error: EchoRpcError,
+  }),
+  Rpc.make(ECHO_RPC_METHODS.orchestratorSetWorkerRuntimeMode, {
+    payload: Schema.Struct({
+      mutationId: ClientMutationId,
+      spaceId: SpaceId,
+      environmentId: EnvironmentId,
+      threadId: ThreadId,
+      assignmentRevision: NonNegativeInt,
+      expectedRuntimeMode: RuntimeMode,
+      runtimeMode: RuntimeMode,
+    }),
+    success: Schema.Struct({ runtimeMode: RuntimeMode }),
     error: EchoRpcError,
   }),
   Rpc.make(ECHO_RPC_METHODS.orchestratorWork, {
@@ -864,6 +916,14 @@ export const EchoRpcs = RpcGroup.make(
       profile: OrchestratorProfile,
     }),
     success: OrchestratorProfile,
+    error: EchoRpcError,
+  }),
+  Rpc.make(ECHO_RPC_METHODS.orchestratorSetRootBudgets, {
+    payload: Schema.Struct({
+      mutationId: ClientMutationId,
+      budgets: RootBudgets,
+    }),
+    success: RootBudgets,
     error: EchoRpcError,
   }),
   Rpc.make(ECHO_RPC_METHODS.widgetsDelete, {

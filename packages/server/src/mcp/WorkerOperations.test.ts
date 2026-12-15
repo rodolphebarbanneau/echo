@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vite-plus/test";
 import type { EnvironmentId, ProjectId, ThreadId } from "@echo/contracts";
+import { AutomationPausedError } from "../AutomationDispatches.ts";
 import { createMcpHarness } from "./mcp.fixture.ts";
 
 async function setup() {
@@ -21,10 +22,74 @@ async function setup() {
       method: "squash",
       ...overrides,
     });
-  return { engine, executed, binding, spaceId: space.id, environmentId, merge };
+  const launch = (prompt = "Inspect the failing check") =>
+    engine.mcpServer.callTool(binding, "echo_launch_thread", {
+      environmentId,
+      projectId,
+      prompt,
+      purpose: "work",
+      idempotencyKey: "launch-once",
+    });
+  return { engine, executed, binding, spaceId: space.id, environmentId, merge, launch };
 }
 
 describe("worker operation reservations", () => {
+  it("releases an automatic launch paused before submission and executes once after resume", async () => {
+    const { engine, executed, spaceId, launch } = await setup();
+    engine.store.updatePolicy("test", spaceId, { handleSmallThings: true });
+    vi.spyOn(engine.gateway, "executeEffect").mockImplementationOnce(async () => {
+      engine.store.setAutomationPause("user", "hold");
+      throw new AutomationPausedError({ message: "Automation is paused." });
+    });
+    await expect(launch()).rejects.toThrow("Automation is paused.");
+    await expect(launch()).rejects.toThrow(/paused/);
+    expect(executed).toHaveLength(0);
+    engine.store.setAutomationPause("user", null);
+    const result = await launch();
+    expect(result).toMatchObject({ outcome: "executed" });
+    expect(await launch()).toEqual(result);
+    expect(executed).toHaveLength(1);
+  });
+
+  it("preserves a paused queued receipt until an explicit retry can replace it", async () => {
+    const { engine, executed, spaceId, binding, launch } = await setup();
+    engine.store.updatePolicy("test", spaceId, { handleSmallThings: true });
+    const setupPending = Promise.withResolvers<never>();
+    vi.spyOn(engine.gateway, "executeEffect").mockReturnValueOnce(setupPending.promise);
+    const queued = (await launch()) as { operationId: string };
+    expect(queued).toMatchObject({ outcome: "queued" });
+    engine.store.setAutomationPause("user", "hold");
+    setupPending.reject(new AutomationPausedError({ message: "Automation is paused." }));
+    await expect
+      .poll(() =>
+        engine.mcpServer.callTool(binding, "echo_read_operation", {
+          operationId: queued.operationId,
+        }),
+      )
+      .toMatchObject({ state: "failed", result: { reason: "Automation is paused." } });
+    expect(executed).toHaveLength(0);
+    engine.store.setAutomationPause("user", null);
+    const result = await launch("Inspect the updated check");
+    expect(result).toMatchObject({ outcome: "executed", effectId: queued.operationId });
+    expect(await launch("Inspect the updated check")).toEqual(result);
+    expect(executed).toHaveLength(1);
+  });
+
+  it("never infers pre-send cancellation from a transport error or a simultaneous pause", async () => {
+    const { engine, spaceId, launch } = await setup();
+    engine.store.updatePolicy("test", spaceId, { handleSmallThings: true });
+    const calls = vi.spyOn(engine.gateway, "executeEffect").mockImplementationOnce(async () => {
+      engine.store.setAutomationPause("user", "hold");
+      throw new Error("Automation is paused.");
+    });
+    const result = await launch();
+    expect(result).toMatchObject({ outcome: "refused" });
+    engine.store.setAutomationPause("user", null);
+    expect(await launch()).toEqual(result);
+    await expect(launch("Different")).rejects.toThrow(/different request/);
+    expect(calls).toHaveBeenCalledTimes(1);
+  });
+
   it("allows correcting validation errors and retrying an unavailable PR before the effect exists", async () => {
     const { engine, executed, merge } = await setup();
     const read = vi

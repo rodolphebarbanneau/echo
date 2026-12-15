@@ -3,6 +3,7 @@ import { useNavigate } from "@tanstack/react-router";
 import { OrbitIcon } from "lucide-react";
 import type { ReactNode } from "react";
 import { EchoOfflineBanner } from "../EchoProvider";
+import { AutomationStatusBanner } from "../orchestrator/AutomationControls";
 import { useShownWorkspacePathname } from "../routes/EchoRouteView";
 import { orbitDestination } from "../routes/echoRoutes";
 import { Button, Kbd, SharedTooltipTrigger, WorkspacePageHeader, cn, isElectron } from "../t3";
@@ -49,6 +50,7 @@ export function PageHeader({
       </WorkspacePageHeader>
 
       <EchoOfflineBanner />
+      <AutomationStatusBanner />
     </>
   );
 }

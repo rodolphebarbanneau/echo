@@ -1,6 +1,6 @@
-import { workerThreadTitle, type Action } from "@echo/contracts";
-import { useEcho } from "../EchoProvider";
-import { useT3Projects, useT3ThreadShells } from "../t3";
+import { workerLaunchMode, workerThreadTitle, type Action } from "@echo/contracts";
+import { useEcho, type EchoContextValue } from "../EchoProvider";
+import { runtimeModeConfig, useMessages, useT3Projects, useT3ThreadShells } from "../t3";
 import { actionDecision, describeActionEffect, isThreadDecision } from "./ActionView.logic";
 
 /** Show only operations attached to an actual selectable option. A stored
@@ -9,7 +9,32 @@ export function ActionImpact({ action }: { readonly action: Action }) {
   const { state } = useEcho();
   const projects = useT3Projects();
   const threads = useT3ThreadShells();
-  if (action.status !== "open" || isThreadDecision(actionDecision(action))) return null;
+  return (
+    <ActionImpactDetails
+      action={action}
+      environments={state.environments}
+      projects={projects}
+      threads={threads}
+    />
+  );
+}
+
+export function ActionImpactDetails({
+  action,
+  environments,
+  projects,
+  threads,
+}: {
+  readonly action: Action;
+  readonly environments: EchoContextValue["state"]["environments"];
+  readonly projects: ReturnType<typeof useT3Projects>;
+  readonly threads: ReturnType<typeof useT3ThreadShells>;
+}) {
+  const messages = useMessages();
+  const decision = actionDecision(action);
+  // The permission panel already describes each provider decision in its own row.
+  if (action.status !== "open" || isThreadDecision(decision) || decision === "permission")
+    return null;
   const operations = action.options.flatMap((option) => {
     const effect = option.effect;
     if (!effect || (effect.kind === "answer_request" && !effect.decision)) return [];
@@ -25,14 +50,16 @@ export function ActionImpact({ action }: { readonly action: Action }) {
             (item) => item.environmentId === effect.environmentId && item.id === effect.threadId,
           )
         : null;
-    const machineName = state.environments.get(effect.environmentId)?.name.trim();
+    const machineName = environments.get(effect.environmentId)?.name.trim();
+    const mode =
+      effect.kind === "launch_thread" ? runtimeModeConfig[workerLaunchMode(effect)] : null;
     const machine = machineName && machineName !== effect.environmentId ? machineName : null;
     const projectTitle = project?.title.trim();
     const target =
       projectTitle && projectTitle !== project?.id
         ? projectTitle
         : workerThreadTitle(thread?.title, thread?.id);
-    return [{ id: option.id, label: option.label, machine, target, effect }];
+    return [{ id: option.id, label: option.label, machine, target, effect, mode }];
   });
   if (!operations.length) return null;
   return (
@@ -40,10 +67,15 @@ export function ActionImpact({ action }: { readonly action: Action }) {
       aria-label="What happens next"
       className="my-3 space-y-2 border-l-2 border-input pl-3 text-xs"
     >
-      {operations.map(({ id, label, machine, target, effect }) => (
+      {operations.map(({ id, label, machine, target, effect, mode }) => (
         <div key={id} className="space-y-0.5 wrap-anywhere">
           <div className="font-medium">{label}</div>
           <p className="text-muted-foreground">{describeActionEffect(effect)}</p>
+          {mode && (
+            <p>
+              <strong>{messages(mode.label)}</strong> · {messages(mode.description)}
+            </p>
+          )}
           <p className="text-muted-foreground">
             {target ?? ("projectId" in effect ? "Unknown project" : "Unknown thread")} ·{" "}
             {machine ?? "Unknown machine"}

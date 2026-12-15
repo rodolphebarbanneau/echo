@@ -97,6 +97,8 @@ export interface WidgetHostBridge {
 }
 
 export interface WidgetExecutionRequest {
+  /** Host-only cancellation for scheduled refreshes. Never passed to widget code. */
+  readonly signal?: AbortSignal;
   readonly slug: string;
   readonly files: Readonly<Record<string, string>>;
   readonly manifest: WidgetManifest;
@@ -1780,6 +1782,8 @@ export class SubprocessWidgetSandbox implements WidgetSandbox {
   }
 
   async run(request: WidgetExecutionRequest): Promise<WidgetExecutionResult> {
+    const stopSignal = request.signal;
+    stopSignal?.throwIfAborted();
     const startMs = epochMillis();
     const harnessPath = this.ensureHarnessFile();
     const emptyCwd = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "echo-w-run-"));
@@ -1843,26 +1847,23 @@ export class SubprocessWidgetSandbox implements WidgetSandbox {
           }
         };
 
-        const wallTimer = setTimeout(() => {
-          if (!settled) {
-            settled = true;
-            killChild();
-            reject(
-              new Error(
-                `Widget "${request.slug}" exceeded wall-clock limit (${WIDGET_LIMITS.readWallMs}ms).`,
-              ),
-            );
-          }
-        }, WIDGET_LIMITS.readWallMs);
-
         const finish = (fn: () => void) => {
           if (settled) return;
           settled = true;
           clearTimeout(wallTimer);
+          stopSignal?.removeEventListener("abort", onAbort);
+          // A late host reply must not start queued calls after the child has exited.
+          hostCallQueue.length = 0;
           killChild();
           fn();
         };
         const fail = (message: string) => finish(() => reject(new Error(message)));
+        const onAbort = () => finish(() => reject(stopSignal?.reason));
+        const wallTimer = setTimeout(() => {
+          fail(
+            `Widget "${request.slug}" exceeded wall-clock limit (${WIDGET_LIMITS.readWallMs}ms).`,
+          );
+        }, WIDGET_LIMITS.readWallMs);
 
         const startHostCall = (id: number, method: string, params: Record<string, unknown>) => {
           const begin = () => {
@@ -2040,6 +2041,8 @@ export class SubprocessWidgetSandbox implements WidgetSandbox {
             handleMessage(msg as Record<string, unknown>);
           }
         });
+        if (stopSignal?.aborted) onAbort();
+        else stopSignal?.addEventListener("abort", onAbort, { once: true });
       });
     } finally {
       runAbort.abort();
@@ -2085,6 +2088,7 @@ export class SubprocessWidgetSandbox implements WidgetSandbox {
       }
       return `"ok":true,"value":${valueJson}`;
     } catch (err) {
+      if (signal.aborted) return `"ok":false`;
       if (isWidgetHostCallError(err)) {
         return `"ok":false,"error":${JSON.stringify(err.message.slice(0, MAX_WIDGET_ERROR_CHARS))}`;
       }
@@ -2203,6 +2207,7 @@ export class SubprocessWidgetSandbox implements WidgetSandbox {
         if (Array.isArray(t3State.environments)) {
           return t3State.environments;
         }
+        signal.throwIfAborted();
         const echoState = await request.bridge.readEchoState("environments");
         return Array.isArray(echoState.environments) ? echoState.environments : [];
       }
@@ -2219,6 +2224,7 @@ export class SubprocessWidgetSandbox implements WidgetSandbox {
         } catch (err) {
           throw toWidgetUrlError(err);
         }
+        signal.throwIfAborted();
         const headers = sanitizeWidgetRequestHeaders(params.headers);
         const timeout = AbortSignal.timeout(HTTP_TIMEOUT_MS);
         let res: WidgetHttpResponse;
@@ -2227,7 +2233,7 @@ export class SubprocessWidgetSandbox implements WidgetSandbox {
             addresses: target.addresses,
           });
         } catch (err) {
-          if (isWidgetHostCallError(err)) throw err;
+          if (signal.aborted || isWidgetHostCallError(err)) throw err;
           if (timeout.aborted) {
             throw new WidgetHostCallError({
               message: `HTTP request to ${target.url.origin} timed out.`,
@@ -2309,6 +2315,7 @@ export class SubprocessWidgetSandbox implements WidgetSandbox {
           });
           return { exitCode: 0, stdout, stderr };
         } catch (err) {
+          signal.throwIfAborted();
           const execErr = err as {
             readonly code?: unknown;
             readonly killed?: boolean;

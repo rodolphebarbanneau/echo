@@ -34,6 +34,10 @@ import { ClockIcon } from "lucide-react";
 import { memo, useInsertionEffect, useRef, useState, type MouseEvent } from "react";
 import { useEcho } from "../EchoProvider";
 import { SnoozeMenu } from "../actions/SnoozeMenu";
+import {
+  AutomationSidebarCardControl,
+  useCanOperateAutomation,
+} from "../orchestrator/AutomationControls";
 import { useShownWorkspacePathname } from "../routes/EchoRouteView";
 import { orchestratorDestination, resolveEchoRouteTarget } from "../routes/echoRoutes";
 import {
@@ -54,6 +58,7 @@ import {
   IDLE_ROW,
   ROW,
   ActionFields,
+  actionQueueTitle,
   GoalFields,
   OrchestratorFields,
   SidebarAge,
@@ -566,6 +571,7 @@ export function SidebarSections({
 }) {
   const gt = useGT();
   const { state, mutate, isInitialLoading } = useEcho();
+  const canOperateAutomation = useCanOperateAutomation();
   const projects = useT3Projects();
   const { pathname } = useShownWorkspacePathname();
   const queue = useOpenActionQueue(spaceId);
@@ -628,6 +634,7 @@ export function SidebarSections({
         const key = threadKey(action);
         return matches(
           action.ask,
+          ...action.steps.map((step) => step.question),
           action.summary,
           findGoalForAction(state, action)?.title,
           key ? threadTitles.get(key) : undefined,
@@ -681,41 +688,45 @@ export function SidebarSections({
           const route = resolveEchoRouteTarget(pathname);
           const current = route?.kind === "orchestrator" && route.spaceId === spaceId;
           return (
-            <button
-              key={id}
-              type="button"
-              data-sidebar-section={id}
-              data-sidebar-row={id}
-              data-echo-search-hit={needle ? "" : undefined}
-              aria-current={current ? "page" : undefined}
-              className={cn(
-                ROW,
-                "mb-2 px-(--sidebar-row-content-inset)",
-                current ? ACTIVE_ROW : IDLE_ROW,
-              )}
-              onClick={() => {
-                close();
-                void navigate(orchestratorDestination(spaceId));
-              }}
-            >
-              <OrchestratorMetadata
-                threadId={resolveOrchestratorThreadId(state, spaceId)}
-                layout={layout.orchestratorRow}
-                includeThreadAge
-              >
-                {(status, updatedAt) => (
-                  <OrchestratorFields
-                    layout={layout.orchestratorRow}
-                    space={summary.space}
-                    goals={summary.goals}
-                    working={summary.working}
-                    pending={queue.actions.length}
-                    status={status}
-                    updatedAt={updatedAt}
-                  />
+            <div key={id} data-echo-row-surface="" className="group/row relative mb-2 min-w-0">
+              <button
+                type="button"
+                data-sidebar-section={id}
+                data-sidebar-row={id}
+                data-echo-search-hit={needle ? "" : undefined}
+                aria-current={current ? "page" : undefined}
+                className={cn(
+                  ROW,
+                  "px-(--sidebar-row-content-inset)",
+                  current ? ACTIVE_ROW : IDLE_ROW,
                 )}
-              </OrchestratorMetadata>
-            </button>
+                onClick={() => {
+                  close();
+                  void navigate(orchestratorDestination(spaceId));
+                }}
+              >
+                <OrchestratorMetadata
+                  threadId={resolveOrchestratorThreadId(state, spaceId)}
+                  layout={layout.orchestratorRow}
+                  includeThreadAge
+                  automationPaused={state.automationPause !== null}
+                >
+                  {(status, updatedAt) => (
+                    <OrchestratorFields
+                      layout={layout.orchestratorRow}
+                      space={summary.space}
+                      goals={summary.goals}
+                      working={summary.working}
+                      pending={queue.actions.length}
+                      status={status}
+                      updatedAt={updatedAt}
+                      hasAccessory={canOperateAutomation}
+                    />
+                  )}
+                </OrchestratorMetadata>
+              </button>
+              {canOperateAutomation ? <AutomationSidebarCardControl className={ACCESSORY} /> : null}
+            </div>
           );
         }
         if (id === "spaces")
@@ -787,7 +798,7 @@ export function SidebarSections({
                       aria-current={isSelected ? "page" : undefined}
                       onClick={() => handleOpenAction(action.id)}
                     >
-                      {action.ask}
+                      {actionQueueTitle(action)}
                     </button>
                   );
                 }

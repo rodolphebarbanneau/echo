@@ -1,4 +1,4 @@
-import { choiceValue, isStepDone } from "./actionSteps";
+import { choiceValue, isStepDone, stepTitle } from "./actionSteps";
 import type { useStepWizard } from "./useStepWizard";
 import { threadRouteState } from "../sidebar/threadRouteState";
 import { useEffectiveSpaceId } from "../sidebar/useEffectiveSpaceId";
@@ -56,6 +56,35 @@ function stepPreviewText(
   return value;
 }
 
+function OpenSecretThreadButton({
+  environmentId,
+  threadId,
+}: {
+  readonly environmentId: EnvironmentId;
+  readonly threadId: ThreadId;
+}) {
+  const navigate = useNavigate();
+  const originSpaceId = useEffectiveSpaceId();
+  return (
+    <div>
+      <Button
+        variant="outline"
+        size="sm"
+        onClick={() =>
+          void navigate({
+            to: "/$environmentId/$threadId",
+            state: threadRouteState(originSpaceId),
+            params: { environmentId, threadId },
+          })
+        }
+      >
+        <ExternalLinkIcon className="size-3.5" />
+        <span>Open thread to enter secret</span>
+      </Button>
+    </div>
+  );
+}
+
 /**
  * Multi-step input wizard for Actions with `steps.length > 0`.
  * Synchronizes a segmented progress bar, freely jumpable step list, and active step panel.
@@ -72,8 +101,6 @@ export function StepWizard({
   readonly threadId: ThreadId | null;
   readonly variant?: "default" | "orbit";
 }) {
-  const navigate = useNavigate();
-  const originSpaceId = useEffectiveSpaceId();
   const {
     steps,
     stepIndex,
@@ -182,6 +209,7 @@ export function StepWizard({
   ]);
 
   if (!current) return null;
+  const showHelp = Boolean(current.help && current.help !== current.question);
 
   if (variant === "orbit") {
     const submitLabel = allStepsComplete
@@ -190,72 +218,85 @@ export function StepWizard({
         ? "Next unanswered"
         : "Next";
     return (
-      <div className="flex flex-col gap-3" data-step-wizard-orbit="">
+      <div className="flex min-w-0 flex-col gap-3 wrap-anywhere" data-step-wizard-orbit="">
         {/* Compact clickable segmented progress bar */}
-        <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1.5">
-          <div className="flex items-center gap-1.5" role="tablist" aria-label="Wizard steps">
-            {steps.map((step, idx) => {
-              const done = isStepDone(step, answers, secretConfirmed);
-              const declined = isStepDeclined(step, answers);
-              const isNow = idx === stepIndex;
-              return (
-                <button
-                  key={step.id}
-                  type="button"
-                  role="tab"
-                  aria-selected={isNow}
-                  aria-current={isNow ? "step" : undefined}
-                  aria-label={`Step ${idx + 1}: ${step.heading}`}
-                  title={`${idx + 1}. ${step.heading}`}
-                  disabled={disabled}
-                  onClick={() => goToStep(idx)}
-                  className={cn(
-                    "h-1.5 cursor-pointer rounded-full transition-colors duration-200 disabled:pointer-events-none disabled:opacity-50",
-                    steps.length <= 4 ? "w-8" : "w-5",
-                    isNow
-                      ? "bg-primary"
-                      : declined
-                        ? "bg-warning"
-                        : done
-                          ? "bg-foreground/70"
-                          : "bg-foreground/15 hover:bg-foreground/30",
-                  )}
-                />
-              );
-            })}
-          </div>
-          <span
-            className="min-w-0 truncate text-muted-foreground tabular-nums"
-            style={{ fontSize: "clamp(0.75rem, calc(var(--u, 10px) * 1.35), 0.88rem)" }}
-          >
-            <span>
-              Step {stepIndex + 1} / {steps.length}
+        {steps.length > 1 && (
+          <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1.5">
+            <div
+              className="flex flex-wrap items-center gap-1.5"
+              role="tablist"
+              aria-label="Wizard steps"
+            >
+              {steps.map((step, idx) => {
+                const done = isStepDone(step, answers, secretConfirmed);
+                const declined = isStepDeclined(step, answers);
+                const isNow = idx === stepIndex;
+                return (
+                  <button
+                    key={step.id}
+                    type="button"
+                    role="tab"
+                    aria-selected={isNow}
+                    aria-current={isNow ? "step" : undefined}
+                    aria-label={`Step ${idx + 1}: ${stepTitle(step)}`}
+                    title={`${idx + 1}. ${stepTitle(step)}`}
+                    disabled={disabled}
+                    onClick={() => goToStep(idx)}
+                    className={cn(
+                      "h-1.5 cursor-pointer rounded-full transition-colors duration-200 disabled:pointer-events-none disabled:opacity-50",
+                      steps.length <= 4 ? "w-8" : "w-5",
+                      isNow
+                        ? "bg-primary"
+                        : declined
+                          ? "bg-warning"
+                          : done
+                            ? "bg-foreground/70"
+                            : "bg-foreground/15 hover:bg-foreground/30",
+                    )}
+                  />
+                );
+              })}
+            </div>
+            <span
+              className="min-w-0 truncate text-muted-foreground tabular-nums"
+              style={{ fontSize: "clamp(0.75rem, calc(var(--u, 10px) * 1.35), 0.88rem)" }}
+            >
+              <span>
+                Step {stepIndex + 1} / {steps.length}
+              </span>
+              {current.heading && stepTitle(current) !== current.question ? (
+                <>
+                  <span aria-hidden="true" className="mx-1.5 opacity-45">
+                    ·
+                  </span>
+                  <strong className="font-medium text-foreground">{current.heading}</strong>
+                </>
+              ) : null}
             </span>
-            {current.heading ? (
-              <>
-                <span aria-hidden="true" className="mx-1.5 opacity-45">
-                  ·
-                </span>
-                <strong className="font-medium text-foreground">{current.heading}</strong>
-              </>
-            ) : null}
-          </span>
-        </div>
+          </div>
+        )}
 
         {/* Step question & muted help line */}
-        <div className="space-y-1">
+        <div className={cn("space-y-1", wizard.questionIsTitle && !showHelp && "sr-only")}>
           <h3
             ref={wizard.questionRef}
             id={wizard.questionId}
-            className="scroll-mt-12 font-semibold tracking-[-0.018em] text-balance text-foreground"
-            style={{
-              fontSize: "clamp(1.02rem, calc(var(--u, 10px) * 2.2), 1.45rem)",
-              lineHeight: 1.2,
-            }}
+            className={cn(
+              "scroll-mt-12 font-semibold tracking-[-0.018em] text-balance wrap-anywhere text-foreground",
+              wizard.questionIsTitle && "sr-only",
+            )}
+            style={
+              wizard.questionIsTitle
+                ? undefined
+                : {
+                    fontSize: "clamp(1.02rem, calc(var(--u, 10px) * 2.2), 1.45rem)",
+                    lineHeight: 1.2,
+                  }
+            }
           >
             {current.question}
           </h3>
-          {current.help ? (
+          {showHelp ? (
             <p
               className="leading-relaxed text-pretty text-muted-foreground"
               style={{ fontSize: "clamp(0.76rem, calc(var(--u, 10px) * 1.42), 0.92rem)" }}
@@ -405,22 +446,7 @@ export function StepWizard({
                   thread, then confirm below.
                 </p>
                 {environmentId && threadId ? (
-                  <div>
-                    <Button
-                      variant="outline"
-                      size="sm"
-                      onClick={() =>
-                        void navigate({
-                          to: "/$environmentId/$threadId",
-                          state: threadRouteState(originSpaceId),
-                          params: { environmentId, threadId },
-                        })
-                      }
-                    >
-                      <ExternalLinkIcon className="size-3.5" />
-                      <span>Open thread to enter secret</span>
-                    </Button>
-                  </div>
+                  <OpenSecretThreadButton environmentId={environmentId} threadId={threadId} />
                 ) : null}
               </AlertDescription>
             </Alert>
@@ -471,129 +497,136 @@ export function StepWizard({
   }
 
   return (
-    <div className="overflow-hidden rounded-xl border border-border bg-card shadow-xs">
+    <div className="min-w-0 overflow-hidden rounded-xl border border-border bg-card wrap-anywhere shadow-xs">
       {/* Compact segmented progress bar + single progress counter */}
-      <div className="space-y-2 border-b border-border/70 px-4 pt-3.5 pb-3">
-        <div className="flex gap-1" aria-hidden="true">
-          {steps.map((step, idx) => {
-            const done = isStepDone(step, answers, secretConfirmed);
-            const declined = isStepDeclined(step, answers);
-            const isNow = idx === stepIndex;
-            return (
-              <span
-                key={step.id}
-                className={cn(
-                  "h-1 flex-1 rounded-full transition-colors duration-200",
-                  isNow
-                    ? "bg-primary"
-                    : declined
-                      ? "bg-warning"
-                      : done
-                        ? "bg-success"
-                        : "bg-border",
-                )}
-              />
-            );
-          })}
-        </div>
-        <div className="flex items-center justify-between gap-2 text-xs text-muted-foreground tabular-nums">
-          <span>
-            Step <strong className="font-medium text-foreground">{stepIndex + 1}</strong> of{" "}
-            {steps.length}
-          </span>
-          <span>
-            {completedCount}/{steps.length} completed
-          </span>
-        </div>
-      </div>
-
-      {/* Freely jumpable Step Overview list */}
-      <ol className="divide-y divide-border/60 border-b border-border/70 bg-muted">
-        {steps.map((step, idx) => {
-          const done = isStepDone(step, answers, secretConfirmed);
-          const declined = isStepDeclined(step, answers);
-          const isNow = idx === stepIndex;
-          const preview = stepPreviewText(step, answers, secretConfirmed);
-
-          return (
-            <li key={step.id}>
-              <button
-                type="button"
-                disabled={disabled}
-                aria-current={isNow ? "step" : undefined}
-                onClick={() => goToStep(idx)}
-                className={cn(
-                  "flex w-full cursor-pointer items-center gap-3 px-4 py-2 text-left transition-colors focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring focus-visible:outline-none disabled:pointer-events-none disabled:opacity-60",
-                  isNow ? "bg-accent" : "hover:bg-accent",
-                )}
-              >
-                <span
-                  className={cn(
-                    "inline-flex size-5 shrink-0 items-center justify-center rounded-full text-2xs font-medium tabular-nums transition-colors",
-                    declined
-                      ? "bg-warning/15 text-warning-foreground"
-                      : done
-                        ? "bg-success/15 text-success-foreground"
-                        : isNow
-                          ? "border-2 border-primary bg-primary/10 font-semibold text-primary"
-                          : "border border-border bg-card text-muted-foreground",
-                  )}
-                >
-                  {declined ? (
-                    <XIcon className="size-3 stroke-[2.5]" />
-                  ) : done ? (
-                    <CheckIcon className="size-3 stroke-[2.5]" />
-                  ) : (
-                    idx + 1
-                  )}
-                </span>
-
-                <span className="min-w-0 flex-1">
-                  <span className="flex items-baseline gap-2">
-                    <span
-                      className={cn(
-                        "truncate text-xs font-medium",
-                        isNow || done ? "text-foreground" : "text-muted-foreground",
-                      )}
-                    >
-                      {step.heading}
-                    </span>
-                    <span
-                      className={cn(
-                        "min-w-0 flex-1 truncate text-xs",
-                        declined
-                          ? "text-warning-foreground"
+      {steps.length > 1 && (
+        <>
+          <div className="space-y-2 border-b border-border/70 px-4 pt-3.5 pb-3">
+            <div className="flex gap-1" aria-hidden="true">
+              {steps.map((step, idx) => {
+                const done = isStepDone(step, answers, secretConfirmed);
+                const declined = isStepDeclined(step, answers);
+                const isNow = idx === stepIndex;
+                return (
+                  <span
+                    key={step.id}
+                    className={cn(
+                      "h-1 flex-1 rounded-full transition-colors duration-200",
+                      isNow
+                        ? "bg-primary"
+                        : declined
+                          ? "bg-warning"
                           : done
-                            ? "text-muted-foreground"
-                            : "text-muted-foreground/65",
-                        step.kind === "value" && done && "font-mono text-2xs",
+                            ? "bg-success"
+                            : "bg-border",
+                    )}
+                  />
+                );
+              })}
+            </div>
+            <div className="flex items-center justify-between gap-2 text-xs text-muted-foreground tabular-nums">
+              <span>
+                Step <strong className="font-medium text-foreground">{stepIndex + 1}</strong> of{" "}
+                {steps.length}
+              </span>
+              <span>
+                {completedCount}/{steps.length} completed
+              </span>
+            </div>
+          </div>
+
+          {/* Freely jumpable Step Overview list */}
+          <ol className="divide-y divide-border/60 border-b border-border/70 bg-muted">
+            {steps.map((step, idx) => {
+              const done = isStepDone(step, answers, secretConfirmed);
+              const declined = isStepDeclined(step, answers);
+              const isNow = idx === stepIndex;
+              const preview = stepPreviewText(step, answers, secretConfirmed);
+
+              return (
+                <li key={step.id}>
+                  <button
+                    type="button"
+                    disabled={disabled}
+                    aria-current={isNow ? "step" : undefined}
+                    onClick={() => goToStep(idx)}
+                    className={cn(
+                      "flex w-full cursor-pointer items-center gap-3 px-4 py-2 text-left transition-colors focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring focus-visible:outline-none disabled:pointer-events-none disabled:opacity-60",
+                      isNow ? "bg-accent" : "hover:bg-accent",
+                    )}
+                  >
+                    <span
+                      className={cn(
+                        "inline-flex size-5 shrink-0 items-center justify-center rounded-full text-2xs font-medium tabular-nums transition-colors",
+                        declined
+                          ? "bg-warning/15 text-warning-foreground"
+                          : done
+                            ? "bg-success/15 text-success-foreground"
+                            : isNow
+                              ? "border-2 border-primary bg-primary/10 font-semibold text-primary"
+                              : "border border-border bg-card text-muted-foreground",
                       )}
                     >
-                      {preview}
+                      {declined ? (
+                        <XIcon className="size-3 stroke-[2.5]" />
+                      ) : done ? (
+                        <CheckIcon className="size-3 stroke-[2.5]" />
+                      ) : (
+                        idx + 1
+                      )}
                     </span>
-                  </span>
-                </span>
 
-                {isNow ? (
-                  <span className="shrink-0 text-2xs font-medium text-primary">Active</span>
-                ) : null}
-              </button>
-            </li>
-          );
-        })}
-      </ol>
+                    <span className="min-w-0 flex-1">
+                      <span className="flex items-baseline gap-2">
+                        <span
+                          className={cn(
+                            "min-w-0 max-w-[65%] truncate text-xs font-medium",
+                            isNow || done ? "text-foreground" : "text-muted-foreground",
+                          )}
+                        >
+                          {stepTitle(step)}
+                        </span>
+                        <span
+                          className={cn(
+                            "min-w-0 flex-1 truncate text-xs",
+                            declined
+                              ? "text-warning-foreground"
+                              : done
+                                ? "text-muted-foreground"
+                                : "text-muted-foreground/65",
+                            step.kind === "value" && done && "font-mono text-2xs",
+                          )}
+                        >
+                          {preview}
+                        </span>
+                      </span>
+                    </span>
+
+                    {isNow ? (
+                      <span className="shrink-0 text-2xs font-medium text-primary">Active</span>
+                    ) : null}
+                  </button>
+                </li>
+              );
+            })}
+          </ol>
+        </>
+      )}
 
       {/* Active Step panel */}
       <div className="space-y-3.5 p-4 sm:p-5">
-        <div className="space-y-1">
+        <div className={cn("space-y-1", wizard.questionIsTitle && !showHelp && "sr-only")}>
           <h3
             ref={wizard.questionRef}
             id={wizard.questionId}
-            className="scroll-mt-12 text-base leading-snug font-semibold tracking-[-0.012em] text-balance text-foreground"
+            className={cn(
+              "scroll-mt-12 text-base leading-snug font-semibold tracking-[-0.012em] text-balance wrap-anywhere text-foreground",
+              wizard.questionIsTitle && "sr-only",
+            )}
           >
             {current.question}
           </h3>
-          {current.help ? (
+          {showHelp ? (
             <p className="text-xs leading-relaxed text-pretty text-muted-foreground">
               {current.help}
             </p>
@@ -736,22 +769,7 @@ export function StepWizard({
                   worker thread&apos;s secret prompt, then confirm below.
                 </p>
                 {environmentId && threadId ? (
-                  <div>
-                    <Button
-                      size="sm"
-                      variant="outline"
-                      onClick={() =>
-                        void navigate({
-                          to: "/$environmentId/$threadId",
-                          state: threadRouteState(originSpaceId),
-                          params: { environmentId, threadId },
-                        })
-                      }
-                    >
-                      <ExternalLinkIcon className="size-3.5" />
-                      <span>Open thread to enter secret</span>
-                    </Button>
-                  </div>
+                  <OpenSecretThreadButton environmentId={environmentId} threadId={threadId} />
                 ) : null}
               </AlertDescription>
             </Alert>

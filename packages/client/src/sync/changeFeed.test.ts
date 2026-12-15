@@ -51,6 +51,25 @@ function emptySnapshot(revision: number): EchoSnapshot {
 }
 
 describe("Echo client-runtime changeFeed", () => {
+  it("keeps the active pause across snapshots and ignores a stale resume", () => {
+    const paused = applySyncEvent(emptyEchoState(), {
+      type: "snapshot",
+      snapshot: { ...emptySnapshot(3), automationPause: "hold" },
+    });
+    expect(paused.automationPause).toBe("hold");
+    const stopping = applySyncEvent(paused, {
+      type: "delta",
+      revision: 4,
+      changes: [{ kind: "automation_pause", value: "stop" }],
+    });
+    const release = { kind: "automation_pause", value: null } as const;
+    expect(
+      applySyncEvent(stopping, { type: "delta", revision: 3, changes: [release] }).automationPause,
+    ).toBe("stop");
+    expect(
+      applySyncEvent(stopping, { type: "delta", revision: 5, changes: [release] }).automationPause,
+    ).toBeNull();
+  });
   it("drops only the replaced widget's snapshots on code, manifest and approval deltas", () => {
     const widgetId = "release" as WidgetId;
     const now = "2026-09-11T12:00:00.000Z";

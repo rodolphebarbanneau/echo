@@ -1,4 +1,5 @@
 import type { EnvironmentId, ProjectId, ScopedProjectRef } from "@echo/contracts";
+import { inferProjectTitleFromPath } from "@t3tools/client-runtime/state/projects";
 import type { SidebarThreadShell } from "../sidebar/scope";
 import { currentThreadProject } from "../sidebar/threadDestinations";
 import type { AssignmentContext } from "../sidebar/useProjectAssignment";
@@ -74,8 +75,17 @@ export function useCommandPaletteIntegration(input: {
     environmentId: EnvironmentId,
     projectId: ProjectId,
     workspaceRoot: string,
-    closeView: () => void,
+    closeView: (accept?: () => void) => void,
   ): Promise<boolean> {
+    const { spaceFolder } = spaceCommands;
+    if (spaceFolder) {
+      // Only the latest submission in the still-open native view can deliver a result.
+      closeView(() => {
+        const title = inferProjectTitleFromPath(workspaceRoot);
+        spaceFolder.select({ environmentId, id: projectId, workspaceRoot, title });
+      });
+      return true;
+    }
     if (
       await spaceCommands.linkAddedProject(scopeProjectRef(environmentId, projectId), workspaceRoot)
     ) {

@@ -5,6 +5,7 @@ import { rootScopeMigration } from "./rootScopeMigration.ts";
 import { commandVerificationMigration } from "./commandVerificationMigration.ts";
 import { workerModelMigration } from "./workerModelMigration.ts";
 import { workerActionTitleMigration } from "./workerActionTitleMigration.ts";
+import { budgetDefaultsMigration } from "./budgetDefaultsMigration.ts";
 import type { DatabaseSync } from "node:sqlite";
 import { migrateSpaceDocuments } from "./spaceMigration.ts";
 
@@ -542,6 +543,52 @@ export const ECHO_MIGRATIONS: ReadonlyArray<EchoMigration> = [
       );
     `,
   },
+  {
+    version: 19,
+    name: "019_space_file_access_default",
+    sql: `
+      ALTER TABLE space_file_access ADD COLUMN explicit INTEGER NOT NULL DEFAULT 1;
+      -- Older links predate the policy table. Assign each a revision now so a
+      -- first read can pin the folder without invalidating an open access editor.
+      INSERT INTO space_file_access (space_id, environment_id, project_id, policy, revision)
+        SELECT space_id, environment_id, project_id,
+               '{"wholeProject":false,"locations":[]}', 'access_' || lower(hex(randomblob(16)))
+        FROM space_project WHERE true
+        ON CONFLICT(space_id, environment_id, project_id) DO NOTHING;
+
+      -- Only the exact placeholder written on link qualifies. An explicit Off
+      -- used the same representation but also recorded an edit for that link.
+      UPDATE space_file_access
+      SET explicit = 0, policy = '{"wholeProject":true,"locations":[]}'
+      WHERE workspace_root IS NULL AND project_created_at IS NULL
+         AND policy = '{"wholeProject":false,"locations":[]}'
+         AND NOT EXISTS (
+           SELECT 1 FROM activity a
+           WHERE a.verb = 'space.file_access_updated'
+             AND a.subject_type = 'space'
+             AND a.subject_id = space_file_access.space_id
+             AND json_valid(a.detail_json) = 1
+             AND json_extract(a.detail_json, '$.environmentId') = space_file_access.environment_id
+             AND json_extract(a.detail_json, '$.projectId') = space_file_access.project_id
+             AND a.rowid > COALESCE(
+               (
+                 SELECT MAX(m.rowid) FROM activity m
+                 WHERE m.verb = 'space.member_added'
+                   AND m.subject_type = 'space'
+                   AND m.subject_id = space_file_access.space_id
+                   AND json_valid(m.detail_json) = 1
+                   AND json_extract(m.detail_json, '$.environmentId') = space_file_access.environment_id
+                   AND json_extract(m.detail_json, '$.projectId') = space_file_access.project_id
+               ),
+               0
+             )
+         );
+      UPDATE space_file_access
+      SET policy = '{"wholeProject":false,"locations":[]}'
+      WHERE json_valid(policy) = 0;
+    `,
+  },
+  budgetDefaultsMigration,
 ];
 
 export const LATEST_SCHEMA_VERSION = ECHO_MIGRATIONS[ECHO_MIGRATIONS.length - 1]!.version;

@@ -13,6 +13,7 @@ import {
 } from "lucide-react";
 import { WorkspaceMenu } from "../workspaces/WorkspaceMenu";
 import { useEcho } from "../EchoProvider";
+import { AutomationWorkspaceMenuItems } from "../orchestrator/AutomationControls";
 import { useShownWorkspacePathname } from "../routes/EchoRouteView";
 import { orbitDestination, resolveEchoRouteTarget } from "../routes/echoRoutes";
 import { useSidebarScopeStore } from "../stores/sidebarScopeStore";
@@ -63,11 +64,13 @@ export function EchoCornerMenu({
     ? `${masterEnv.environmentId}:${accountLabel}`
     : `echo-workspace:${accountLabel}`;
 
+  const isPaused = state.automationPause !== null;
   const connectedCount = environments.filter((e) => e.status === "connected").length;
   const offlineCount = environments.length - connectedCount;
   const warningCount = environments.filter((e) => e.versionWarning).length;
   const hasBad = status === "unavailable" || offlineCount > 0;
-  const hasWarn = !hasBad && (status === "connecting" || warningCount > 0);
+  const hasConnectionWarn = !hasBad && (status === "connecting" || warningCount > 0);
+  const hasWarn = hasConnectionWarn || (!hasBad && isPaused);
 
   return (
     <Menu>
@@ -142,7 +145,9 @@ export function EchoCornerMenu({
                 />
                 <span className="truncate">
                   {status === "connected"
-                    ? "Connected · " + activeHostLabel
+                    ? isPaused
+                      ? "Paused · " + activeHostLabel
+                      : "Connected · " + activeHostLabel
                     : status === "connecting"
                       ? "Syncing…"
                       : "Offline"}
@@ -155,7 +160,7 @@ export function EchoCornerMenu({
               <RefreshCwIcon className="size-3.5 text-destructive-foreground" />
               <span className="flex-1 truncate">Retry connection</span>
             </MenuItem>
-          ) : hasBad || hasWarn ? (
+          ) : hasBad || hasConnectionWarn ? (
             <MenuItem onClick={() => void navigate({ to: "/settings/connections" })}>
               <AlertTriangleIcon
                 className={cn(
@@ -174,6 +179,7 @@ export function EchoCornerMenu({
           ) : null}
         </MenuGroup>
 
+        <AutomationWorkspaceMenuItems />
         <WorkspaceMenu />
         <MenuSeparator />
 

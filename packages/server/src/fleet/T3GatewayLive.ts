@@ -1,6 +1,7 @@
 // oxlint-disable effecttsgo/node-builtin-import -- The native Git bridge and socket transport use Node paths, processes and hashes.
 // oxlint-disable effecttsgo/global-timers -- The native WebSocket promise cancels its deadline when the socket settles.
 // oxlint-disable effecttsgo/global-fetch -- The pairing and session token transport uses the host fetch API and AbortSignal.
+import { AutomationPausedError } from "../AutomationDispatches.ts";
 import * as NodeCrypto from "node:crypto";
 import { runCommandVerifier } from "../proof/runCommandVerifier.ts";
 import { redactCredentials } from "../redaction.ts";
@@ -24,15 +25,18 @@ import {
   WS_METHODS,
   type AuthEnvironmentScope,
   type ModelSelection,
+  type RuntimeMode,
 } from "@t3tools/contracts";
 import {
   MACHINE_EXECUTION_SCOPES,
   MachineOptionalScopes,
   effectClassOf,
+  workerLaunchMode,
   ROOT_ORCHESTRATOR_TITLE,
   type MachineOptionalScope,
 } from "@echo/contracts";
 import {
+  assertWorkerLaunchMode,
   launchedWorkerRun,
   prepareWorkerEffect,
   workerDelivery,
@@ -70,12 +74,25 @@ import type {
 
 import {
   captureWorkerRuns,
+  nativeRequestTarget,
   nativeThreadDigest,
   nativeThreadShell,
   needsPendingHistory,
   resolveRequestResponse,
   workerRunSelection,
 } from "./nativeProjection.ts";
+import {
+  hasActiveThreadRun,
+  hasUnresolvedEchoQueuedMessage,
+  hasUnstoppableFallbackWork,
+  isLiveRunStatus,
+  isTerminalRunStatus,
+  isTransportOrAuthStopError,
+  isUnsupportedThreadStopError,
+  selectQueuedEchoRunsToCancel,
+  type ThreadQueueMessage,
+  type ThreadQueueRun,
+} from "./threadQueue.ts";
 export { extractPendingRequestDetail, resolveRequestResponse } from "./nativeProjection.ts";
 
 function nativeIdentity(
@@ -400,6 +417,7 @@ export class T3GatewayLive implements T3Gateway {
       readonly untilShellSynchronized?: boolean;
       readonly timeoutMs?: number;
       readonly ensureCurrent?: () => void;
+      readonly beforeSend?: () => void;
     },
   ): Promise<T> {
     options?.ensureCurrent?.();
@@ -454,6 +472,7 @@ export class T3GatewayLive implements T3Gateway {
         if (settled) return;
         try {
           options?.ensureCurrent?.();
+          options?.beforeSend?.();
           ws.send(
             JSON.stringify({
               _tag: "Request",
@@ -1500,6 +1519,249 @@ export class T3GatewayLive implements T3Gateway {
     return runCommandVerifier(config, NodePath.resolve(cwd), signal);
   }
 
+  async setWorkerRuntimeMode(
+    shell: GatewayThreadShell,
+    runtimeMode: RuntimeMode,
+    commandId: string,
+  ) {
+    const ensureCurrent = this.guardTarget(shell, AuthOrchestrationOperateScope);
+    if (shell.environmentId === this.host.masterEnvironmentId) {
+      if (!this.host.setMasterWorkerRuntimeMode)
+        throw new Error("This host cannot change worker permissions.");
+      return this.host.setMasterWorkerRuntimeMode(shell, runtimeMode, commandId, ensureCurrent);
+    }
+    const { endpointUrl, token } = await this.resolveEndpoint(shell.environmentId);
+    await this.callMachineWsRpc(
+      endpointUrl,
+      token,
+      ORCHESTRATION_V2_WS_METHODS.dispatchCommand,
+      { type: "thread.runtime-mode.set", commandId, threadId: shell.threadId, runtimeMode },
+      { ensureCurrent },
+    );
+  }
+
+  async stopManagedThread(
+    shell: GatewayThreadShell,
+    commandId: string,
+    checkOwner: () => void,
+    options?: import("./T3Gateway.ts").GatewayStopOptions,
+  ) {
+    const { environmentId, threadId } = shell;
+    checkOwner();
+    if (environmentId === this.host.masterEnvironmentId) {
+      if (!this.host.stopMasterThread) throw new Error("Stop is unavailable on this host.");
+      return this.host.stopMasterThread(threadId, commandId, checkOwner, options?.heldOnly);
+    }
+
+    // Bind the stop to the current connected worker session and thread assignment without
+    // broad guardTarget checks (active Space / linked Project) so Stop all can still halt
+    // authorized workers belonging to archived Spaces or unlinked Projects.
+    const session = this.store.fleet.getEnvironment(environmentId);
+    const owner = this.store.getThreadAssignment(environmentId, threadId);
+    const worker = this.store.getManagedThread(environmentId, threadId);
+    // A successful live poll outranks cached reachability only for that same credential.
+    const polled = options?.polledSession;
+    const reached = Boolean(
+      polled &&
+      session?.endpointUrl === polled.endpointUrl &&
+      session.sessionSecretRef === polled.sessionSecretRef,
+    );
+    const ensureStopAuthority = () => {
+      checkOwner();
+      const current = this.store.fleet.getEnvironment(environmentId);
+      const assignment = this.store.getThreadAssignment(environmentId, threadId);
+      const managed = this.store.getManagedThread(environmentId, threadId);
+      if (
+        !session ||
+        (polled && !reached) ||
+        (session.status !== "connected" && !(reached && session.status === "retrying")) ||
+        !current ||
+        (current.status !== "connected" && !(reached && current.status === "retrying")) ||
+        (current.role === "worker" && !current.scopes.includes(AuthOrchestrationOperateScope)) ||
+        current.endpointUrl !== session.endpointUrl ||
+        current.sessionSecretRef !== session.sessionSecretRef ||
+        assignment?.revision !== owner?.revision ||
+        assignment?.spaceId !== owner?.spaceId ||
+        managed?.managed !== worker?.managed ||
+        managed?.purpose !== worker?.purpose
+      ) {
+        throw new Error("The worker connection or assignment changed. Refresh before continuing.");
+      }
+    };
+
+    ensureStopAuthority();
+    const { endpointUrl, token } = await this.resolveEndpoint(environmentId);
+    ensureStopAuthority();
+
+    const dispatchStopCommand = async (payload: Record<string, unknown>) => {
+      ensureStopAuthority();
+      await this.callMachineWsRpc(
+        endpointUrl,
+        token,
+        ORCHESTRATION_V2_WS_METHODS.dispatchCommand,
+        payload,
+        { beforeSend: ensureStopAuthority },
+      );
+    };
+
+    const readStopProjection = async () => {
+      ensureStopAuthority();
+      let snapshot = await this.remoteProjection(endpointUrl, token, threadId);
+      if (
+        snapshot.thread.projectId !== undefined &&
+        snapshot.thread.projectId !== shell.projectId
+      ) {
+        throw new Error("Missing or mismatched native thread projection.");
+      }
+      if (!Array.isArray(snapshot.projection.runs)) {
+        throw new Error("Missing native runs for thread stop inspection.");
+      }
+      const initialMessages = Array.isArray(snapshot.projection.messages)
+        ? snapshot.projection.messages
+        : [];
+      if (
+        snapshot.hasMoreHistory &&
+        hasUnresolvedEchoQueuedMessage(threadId, snapshot.projection.runs, initialMessages)
+      ) {
+        ensureStopAuthority();
+        snapshot = await this.remoteProjection(endpointUrl, token, threadId, true);
+        if (
+          snapshot.thread.projectId !== undefined &&
+          snapshot.thread.projectId !== shell.projectId
+        ) {
+          throw new Error("Missing or mismatched native thread projection.");
+        }
+        if (!Array.isArray(snapshot.projection.runs)) {
+          throw new Error("Missing native runs for thread stop inspection.");
+        }
+      }
+      return snapshot.projection;
+    };
+
+    const cancelEchoQueuedRuns = async (projection: Record<string, unknown>) => {
+      const allRuns = projection.runs as ReadonlyArray<ThreadQueueRun>;
+      const runs = options?.heldOnly ? allRuns.filter((run) => run?.queueHeld === true) : allRuns;
+      const hasQueuedRuns = runs.some(
+        (run) =>
+          run != null &&
+          run.status === "queued" &&
+          (run.threadId == null || run.threadId === threadId),
+      );
+      if (!hasQueuedRuns) return new Set<string>();
+      if (!Array.isArray(projection.messages)) {
+        throw new Error("The worker did not return messages needed to inspect queued runs.");
+      }
+      const echoRunIds = selectQueuedEchoRunsToCancel(
+        threadId,
+        runs,
+        projection.messages as ReadonlyArray<ThreadQueueMessage>,
+      );
+      const cancelled = new Set<string>();
+      for (const runId of echoRunIds) {
+        try {
+          await dispatchStopCommand({
+            type: "queued-run.cancel",
+            commandId: `${commandId}:cancel:${runId}`,
+            threadId,
+            runId,
+          });
+          cancelled.add(runId);
+        } catch (error) {
+          if (isTransportOrAuthStopError(error)) throw error;
+          const latest = await this.remoteProjection(endpointUrl, token, threadId).catch(
+            () => null,
+          );
+          const latestRuns = Array.isArray(latest?.projection.runs)
+            ? (latest.projection.runs as ReadonlyArray<ThreadQueueRun>)
+            : [];
+          const status = latestRuns.find((run) => run?.id === runId)?.status;
+          if (status === "cancelled" || status === "rolled_back") {
+            // Legacy fallback must exclude an already-cancelled run from remaining work.
+            if (!options?.heldOnly) cancelled.add(runId);
+            continue;
+          }
+          throw error;
+        }
+      }
+      return cancelled;
+    };
+
+    if (options?.heldOnly) {
+      return (await cancelEchoQueuedRuns(await readStopProjection())).size;
+    }
+
+    let stopError: unknown = null;
+    try {
+      await dispatchStopCommand({ type: "thread.stop", commandId, threadId });
+    } catch (error) {
+      if (!isUnsupportedThreadStopError(error)) throw error;
+      stopError = error;
+    }
+
+    if (stopError === null) {
+      const projection = await readStopProjection();
+      await cancelEchoQueuedRuns(projection);
+      return;
+    }
+
+    // Safe fallback for older T3 workers without `thread.stop`:
+    // Cancel queued Echo runs before interrupting active runs so interruption cannot promote
+    // them, and never overclaim if unheld non-Echo queued runs or background/subagent work remain.
+    const projection = await readStopProjection();
+    const cancelledEchoIds = await cancelEchoQueuedRuns(projection);
+    const runs = projection.runs as ReadonlyArray<ThreadQueueRun>;
+    const hasUnheldNonEchoQueued = runs.some(
+      (run) =>
+        run != null &&
+        run.status === "queued" &&
+        run.queueHeld !== true &&
+        (run.threadId == null || run.threadId === threadId) &&
+        !(typeof run.id === "string" && cancelledEchoIds.has(run.id)),
+    );
+    if (hasUnheldNonEchoQueued) {
+      throw new Error(
+        "This worker does not support thread.stop and cannot hold remaining queued runs.",
+        { cause: stopError },
+      );
+    }
+    const liveRuns = runs.filter(
+      (run): run is ThreadQueueRun & { readonly id: string } =>
+        run != null &&
+        (run.threadId == null || run.threadId === threadId) &&
+        typeof run.id === "string" &&
+        run.id.length > 0 &&
+        isLiveRunStatus(run.status),
+    );
+    for (const run of liveRuns) {
+      try {
+        await dispatchStopCommand({
+          type: "run.interrupt",
+          commandId: `${commandId}:interrupt:${run.id}`,
+          threadId,
+          runId: run.id,
+        });
+      } catch (error) {
+        if (isTransportOrAuthStopError(error)) throw error;
+        const latest = await this.remoteProjection(endpointUrl, token, threadId).catch(() => null);
+        const latestRuns = Array.isArray(latest?.projection.runs)
+          ? (latest.projection.runs as ReadonlyArray<ThreadQueueRun>)
+          : [];
+        const status = latestRuns.find((candidate) => candidate?.id === run.id)?.status;
+        if (isTerminalRunStatus(status)) {
+          continue;
+        }
+        throw error;
+      }
+    }
+    const liveRunIds = new Set(liveRuns.map((run) => run.id));
+    if (hasUnstoppableFallbackWork(shell, projection, liveRunIds)) {
+      throw new Error(
+        "This worker does not support thread.stop and could not confirm stopping background work or subagents.",
+        { cause: stopError },
+      );
+    }
+  }
+
   async controlRemoteWorker(
     shell: GatewayThreadShell,
     operation: "guidance" | "stop" | "archive",
@@ -1555,7 +1817,13 @@ export class T3GatewayLive implements T3Gateway {
       token,
       ORCHESTRATION_V2_WS_METHODS.dispatchCommand,
       command,
-      { ensureCurrent },
+      {
+        beforeSend: () => {
+          ensureCurrent();
+          if (operation === "guidance" && this.store.automationPause)
+            throw new AutomationPausedError({ message: "Automation is paused." });
+        },
+      },
     );
   }
 
@@ -1565,25 +1833,75 @@ export class T3GatewayLive implements T3Gateway {
     workerModel?: ModelSelection | null,
     spaceId?: SpaceId | null,
   ): Promise<{ readonly threadId?: ThreadId; readonly runId?: RunId; readonly detail?: string }> {
+    const ensureRunning = () => {
+      // Provider lookup or remote connection setup can outlive a permission change.
+      if (effect.kind === "launch_thread" && spaceId)
+        assertWorkerLaunchMode(effect, this.store.getPolicy(spaceId));
+      if (
+        this.store.automationPause &&
+        !(effect.kind === "answer_request" && effect.decision === "reject")
+      )
+        throw new AutomationPausedError({ message: "Automation is paused." });
+    };
+    ensureRunning();
     if (effect.environmentId === this.host.masterEnvironmentId && this.host.executeMasterEffect) {
-      return this.host.executeMasterEffect(effect, t3CommandId, workerModel);
+      return this.host.executeMasterEffect(effect, t3CommandId, workerModel, ensureRunning);
     }
 
     const writesSourceControl = effectClassOf(effect.kind) !== "steer";
-    const ensureCurrent = this.guardTarget(
+    const guard = this.guardTarget(
       effect,
       AuthOrchestrationOperateScope,
       spaceId,
       writesSourceControl ? AuthSourceControlWriteScope : undefined,
     );
+    const ensureCurrent: typeof guard = (projectId) => {
+      ensureRunning();
+      guard(projectId);
+    };
     const { endpointUrl, token } = await this.resolveEndpoint(effect.environmentId);
 
     switch (effect.kind) {
       case "answer_request": {
+        let preSnapshot:
+          | {
+              readonly projection: Record<string, unknown>;
+              readonly thread: Record<string, unknown>;
+              readonly hasMoreHistory: boolean;
+            }
+          | undefined;
+        const loadPreProjection = async (full = false) => {
+          if (!full && preSnapshot) return preSnapshot;
+          const snap = await this.remoteProjection(endpointUrl, token, effect.threadId, full);
+          preSnapshot = snap;
+          return snap;
+        };
+        const requestTarget = (projection?: Record<string, unknown>) =>
+          nativeRequestTarget(projection, effect.requestId);
         const response = await resolveRequestResponse(effect, async () => {
-          const { projection } = await this.remoteProjection(endpointUrl, token, effect.threadId);
-          return projection;
+          let snap = await loadPreProjection();
+          if (
+            !effect.decision &&
+            snap.hasMoreHistory &&
+            !requestTarget(snap.projection).hasInputCard
+          ) {
+            snap = await loadPreProjection(true);
+          }
+          return snap.projection;
         });
+        if (!preSnapshot) await loadPreProjection().catch(() => undefined);
+        let target = requestTarget(preSnapshot?.projection);
+        if (
+          preSnapshot?.hasMoreHistory &&
+          (!target.found || (target.capability === "live" && !target.liveRunId))
+        ) {
+          const full = await loadPreProjection(true).catch(() => undefined);
+          if (full) target = requestTarget(full.projection);
+        }
+        const { capability, liveRunId } = target;
+        const preProjectId =
+          preSnapshot && nativeIdentity(effect.environmentId, preSnapshot.thread)?.projectId;
+        ensureCurrent();
         const receipt = await this.callMachineWsRpc<{ readonly runId?: RunId }>(
           endpointUrl,
           token,
@@ -1595,9 +1913,58 @@ export class T3GatewayLive implements T3Gateway {
             requestId: effect.requestId,
             ...response,
           },
-          { ensureCurrent },
+          { beforeSend: ensureCurrent },
         );
-        return { threadId: effect.threadId, ...(receipt?.runId ? { runId: receipt.runId } : {}) };
+        if (receipt?.runId) {
+          guard();
+          return { threadId: effect.threadId, runId: receipt.runId };
+        }
+        const declined = response.decision === "decline" || response.decision === "cancel";
+        if (declined) return { threadId: effect.threadId };
+        if (capability === "message" || !response.decision) {
+          // Stock T3 only returns a sequence number. For message-mode replies, only
+          // attribute a run explicitly created for `async-answer:<requestId>`; steered
+          // replies and read misses stay uncorrelated instead of falling back to the old run.
+          const accepted = await this.remoteProjection(endpointUrl, token, effect.threadId).catch(
+            () => undefined,
+          );
+          guard();
+          if (accepted) {
+            const acceptedProjectId = nativeIdentity(
+              effect.environmentId,
+              accepted.thread,
+            )?.projectId;
+            if (preProjectId === undefined || acceptedProjectId === preProjectId) {
+              const launched = launchedWorkerRun(
+                accepted.projection as Parameters<typeof launchedWorkerRun>[0],
+                `async-answer:${effect.requestId}`,
+              );
+              if (launched.runId) return { threadId: effect.threadId, runId: launched.runId };
+              const resolved = requestTarget(accepted.projection);
+              const resolvedCapability = resolved.capability;
+              if (resolvedCapability === "message" || capability === "message") {
+                return { threadId: effect.threadId };
+              }
+              if ((resolvedCapability ?? capability) === "live") {
+                const resolvedLiveRunId = liveRunId ?? resolved.liveRunId;
+                return {
+                  threadId: effect.threadId,
+                  ...(resolvedLiveRunId ? { runId: resolvedLiveRunId } : {}),
+                };
+              }
+            }
+            return { threadId: effect.threadId };
+          }
+          return {
+            threadId: effect.threadId,
+            ...(capability === "live" && liveRunId ? { runId: liveRunId } : {}),
+          };
+        }
+        guard();
+        return {
+          threadId: effect.threadId,
+          ...(capability === "live" && liveRunId ? { runId: liveRunId } : {}),
+        };
       }
 
       case "settle_thread": {
@@ -1611,7 +1978,7 @@ export class T3GatewayLive implements T3Gateway {
             threadId: effect.threadId,
             expectedLatestRunId: effect.expectedLatestRunId,
           },
-          { ensureCurrent },
+          { beforeSend: ensureCurrent },
         );
         return { threadId: effect.threadId };
       }
@@ -1648,14 +2015,7 @@ export class T3GatewayLive implements T3Gateway {
           return { projectId: identity.projectId, runs: projection.runs };
         };
         const projection = await readProjection();
-        const hasActiveRun = projection.runs.some(
-          (r) =>
-            r?.status === "preparing" ||
-            r.status === "queued" ||
-            r.status === "starting" ||
-            r.status === "running" ||
-            r.status === "waiting",
-        );
+        const hasActiveRun = hasActiveThreadRun(projection.runs);
         const messageId = `msg_${t3CommandId}`;
         const receipt = await this.callMachineWsRpc<{ readonly runId?: RunId }>(
           endpointUrl,
@@ -1672,7 +2032,7 @@ export class T3GatewayLive implements T3Gateway {
             attachments: [],
             ...workerDelivery(effect, hasActiveRun, supported),
           },
-          { ensureCurrent: () => ensureCurrent(projection.projectId) },
+          { beforeSend: () => ensureCurrent(projection.projectId) },
         );
         if (receipt?.runId) return { threadId: effect.threadId, runId: receipt.runId };
         // Stock T3 only returns a sequence number. A read miss after acceptance is not a
@@ -1680,7 +2040,7 @@ export class T3GatewayLive implements T3Gateway {
         const accepted = effect.workerReport
           ? await readProjection().catch(() => undefined)
           : undefined;
-        ensureCurrent(projection.projectId);
+        guard(projection.projectId);
         return {
           threadId: effect.threadId,
           ...(accepted && accepted.projectId === projection.projectId
@@ -1730,7 +2090,7 @@ export class T3GatewayLive implements T3Gateway {
             ...(effect.group ? { group: effect.group } : {}),
             title: effect.title?.trim() || effect.prompt.slice(0, 72).trim() || "Echo thread",
             modelSelection,
-            runtimeMode: effect.runtimeMode ?? "auto-accept-edits",
+            runtimeMode: workerLaunchMode(effect),
             interactionMode: "default",
             workspaceStrategy,
             initialMessage: {
@@ -1740,7 +2100,7 @@ export class T3GatewayLive implements T3Gateway {
               ...workerOutput(effect, supportsRemoteReportLaunch(config)),
             },
           },
-          { ensureCurrent },
+          { beforeSend: ensureCurrent },
         );
         if (
           typeof launched?.threadId !== "string" ||
@@ -1774,7 +2134,7 @@ export class T3GatewayLive implements T3Gateway {
             threadId: effect.threadId,
             projectId: effect.projectId,
           },
-          { stream: true, ensureCurrent },
+          { stream: true, beforeSend: ensureCurrent },
         );
         return { threadId: effect.threadId, detail: `Pushed branch ${effect.branch}` };
       }
@@ -1798,7 +2158,7 @@ export class T3GatewayLive implements T3Gateway {
             threadId: effect.threadId,
             projectId: effect.projectId,
           },
-          { stream: true, ensureCurrent },
+          { stream: true, beforeSend: ensureCurrent },
         );
         return { threadId: effect.threadId, detail: `Opened PR from ${effect.branch}` };
       }
@@ -1834,7 +2194,7 @@ export class T3GatewayLive implements T3Gateway {
             ...(expectedHeadSha ? { expectedHeadSha } : {}),
             replyWithSummary: true,
           },
-          { ensureCurrent },
+          { beforeSend: ensureCurrent },
         );
         return { detail: `Merged PR #${effect.pullRequestNumber} via ${effect.method}` };
       }
@@ -1901,6 +2261,9 @@ export class T3GatewayLive implements T3Gateway {
     }
     // Host failures pass through unchanged. Only the host knows whether it dispatched.
     const res = await this.host.sendMasterOrchestratorMessage({
+      ensureRunning: () => {
+        if (this.store.automationPause) throw new Error("Automation is paused.");
+      },
       threadId: input.orchestratorThreadId,
       workspacePath: input.workspacePath,
       title: input.title ?? ROOT_ORCHESTRATOR_TITLE,

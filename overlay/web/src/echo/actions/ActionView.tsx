@@ -2,7 +2,7 @@ import { ActionImpact } from "./ActionImpact";
 import { threadRouteState } from "../sidebar/threadRouteState";
 import { SpaceIcon } from "../components/SpaceIcon";
 import { useActionQueue, useRegisterDetailSnooze } from "./useActionOrigin";
-import { ActionContinuation } from "./ActionContinuation";
+import { ActionContinuation, DeliverySource } from "./ActionContinuation";
 import {
   ECHO_RPC_METHODS,
   workerThreadTitle,
@@ -74,7 +74,6 @@ import {
   formatSnoozedUntilLabel,
   acceptsActionReply,
   actionDecision,
-  canAskAboutDecision,
   canReopenAction,
   resolveRecommendedOptionId,
   type SnoozePreset,
@@ -88,6 +87,7 @@ import {
 import { EvidenceBlocks } from "./EvidenceBlocks";
 import { SnoozeMenu } from "./SnoozeMenu";
 import { ActionDecisionPanel } from "./ActionDecisionPanel";
+import { useActionPermissions } from "./useActionPermissions";
 import { ActionModeToggle, ActionReply, useActionDrafts } from "./ActionReply";
 import { StepWizard } from "./StepWizard";
 import { useStepWizard } from "./useStepWizard";
@@ -379,7 +379,8 @@ function ActionViewContent({
 
   const isOpenAction = activeAction !== null && activeAction.status === "open";
   const decision = actionDecision(activeAction);
-  const canAsk = isOpenAction && canAskAboutDecision(decision);
+  const { canAsk, canSaveRule, canSavePermission } = useActionPermissions(activeAction);
+  const summary = activeAction ? actionDetailSummary(activeAction) : "";
   const isSingleStepOpen = isOpenAction && !decision && activeAction.steps.length === 0;
   const isMultiStepOpen = isOpenAction && !decision && activeAction.steps.length > 0;
   const optionCount = activeAction?.options.length ?? 0;
@@ -389,6 +390,7 @@ function ActionViewContent({
     actionId: activeAction?.id ?? null,
     attachedNote: attachedSideChatNote,
     onAttachNote: setAttachedSideChatNote,
+    onAnswered: drafts.clearSentQuestion,
   });
 
   const enterAskMode = () => {
@@ -462,7 +464,7 @@ function ActionViewContent({
   const validateRuleSelection = (
     action: Action,
   ): { readonly ok: boolean; readonly text: string } => {
-    if (actionDecision(action) || !saveAsRule || action.spaceId === null) {
+    if (!saveAsRule || !canSaveRule) {
       return { ok: true, text: "" };
     }
     const resolvedRule = ruleText.trim() || action.recommendation?.suggestedRule?.trim() || "";
@@ -515,7 +517,7 @@ function ActionViewContent({
       sideChat.clearAttached();
       setPickingOptionId(null);
 
-      if (decision || saved.deliveryId) {
+      if (!canReopenAction(saved)) {
         toastManager.add(
           saved.deliveryId
             ? { title: "Answer saved", description: "Echo is tracking delivery to the worker." }
@@ -571,7 +573,8 @@ function ActionViewContent({
     (target, answers) => resolveAction(target, { answers }),
   );
   const showComposer =
-    canAsk && (askMode || isSingleStepOpen || (!decision && wizard.editor !== null));
+    isOpenAction &&
+    ((canAsk && askMode) || isSingleStepOpen || (!decision && wizard.editor !== null));
 
   const pickOptionWithBeat = (action: Action, optionId: string) => {
     if (busy || pickingOptionId !== null) return;
@@ -897,7 +900,9 @@ function ActionViewContent({
               </span>
               <div className="flex min-w-0 flex-1 flex-col gap-0.5">
                 <span className="flex flex-wrap items-center gap-2">
-                  <span className="text-sm font-medium text-foreground">{opt.label}</span>
+                  <span className="min-w-0 text-sm font-medium wrap-anywhere text-foreground">
+                    {opt.label}
+                  </span>
                   {isRecommended ? (
                     <span className="inline-flex items-center gap-1 text-xs font-medium text-success-foreground">
                       <SparklesIcon className="size-3" />
@@ -906,7 +911,7 @@ function ActionViewContent({
                   ) : null}
                 </span>
                 {subtitle ? (
-                  <span className="text-2xs leading-relaxed text-pretty text-muted-foreground">
+                  <span className="text-2xs leading-relaxed text-pretty wrap-anywhere text-muted-foreground">
                     {subtitle}
                   </span>
                 ) : null}
@@ -1018,18 +1023,26 @@ function ActionViewContent({
                     {isMobile && pager ? <div className="ml-auto flex">{pager}</div> : null}
 
                     {environment ? (
-                      <span className="inline-flex min-w-0 items-center gap-1">
+                      <span
+                        className="inline-flex min-w-0 max-w-full items-center gap-1"
+                        title={environment.name}
+                      >
                         <ServerIcon className="size-3.5 shrink-0" />
                         <span className="truncate">{environment.name}</span>
                       </span>
                     ) : null}
 
-                    {project ? <span className="max-w-48 truncate">{project.title}</span> : null}
+                    {project ? (
+                      <span className="max-w-48 truncate" title={project.title}>
+                        {project.title}
+                      </span>
+                    ) : null}
                     {linkedCheck && linkedGoal ? (
                       <button
                         type="button"
                         onClick={() => openGoalForAction(linkedGoal.spaceId, linkedGoal.id)}
-                        className="inline-flex min-w-0 cursor-pointer items-center gap-1 rounded-md px-1.5 py-0.5 text-xs text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+                        title={`${linkedGoal.title} · ${linkedCheck.text}`}
+                        className="inline-flex min-w-0 max-w-full cursor-pointer items-center gap-1 rounded-md px-1.5 py-0.5 text-xs text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
                       >
                         <TargetIcon className="size-3.5 shrink-0" />
                         <span className="max-w-[240px] truncate">
@@ -1042,11 +1055,14 @@ function ActionViewContent({
                       <Button
                         variant="ghost-muted"
                         size="xs"
-                        className="ml-auto"
+                        title={
+                          workerThreadTitle(thread?.title, activeAction.threadId) ?? "Open thread"
+                        }
+                        className="min-w-0 max-w-full"
                         onClick={() => openThreadForAction(activeAction)}
                       >
                         <ExternalLinkIcon className="size-3.5" />
-                        <span className="max-w-48 truncate">
+                        <span className="max-w-[40ch] truncate">
                           {workerThreadTitle(thread?.title, activeAction.threadId) ?? "Open thread"}
                         </span>
                         <Kbd variant="outline">O</Kbd>
@@ -1067,15 +1083,12 @@ function ActionViewContent({
                   />
 
                   {/* Summary */}
-                  {activeAction.summary ? (
+                  {summary ? (
                     <p className="mt-2.5 max-w-[64ch] text-[15px] leading-relaxed whitespace-pre-wrap text-pretty wrap-anywhere text-muted-foreground">
-                      {actionDetailSummary(activeAction)}
+                      {summary}
                     </p>
-                  ) : (
-                    <p className="mt-2 text-sm text-muted-foreground">
-                      No additional context was supplied.
-                    </p>
-                  )}
+                  ) : null}
+                  {decision === "delivery" && <DeliverySource action={activeAction} />}
 
                   {activeAction.source === "engine" &&
                   activeAction.sourceRef === "worker-model" &&
@@ -1213,7 +1226,7 @@ function ActionViewContent({
                           </div>
                         </div>
 
-                        {!decision && (
+                        {canReopenAction(activeAction) && (
                           <div className="flex shrink-0 flex-wrap items-center gap-1.5">
                             {activeAction.resolvedBy === "echo" ? (
                               <>
@@ -1301,6 +1314,18 @@ function ActionViewContent({
                     </div>
                   ) : null}
 
+                  {isOpenAction &&
+                    decision === "permission" &&
+                    activeAction.evidence.length > 0 && (
+                      <div className="mt-4">
+                        <EvidenceBlocks
+                          blocks={activeAction.evidence}
+                          onOpenThread={
+                            canOpenThread ? () => openThreadForAction(activeAction) : undefined
+                          }
+                        />
+                      </div>
+                    )}
                   {isOpenAction && decision ? (
                     <div
                       ref={wizardRef}
@@ -1309,6 +1334,7 @@ function ActionViewContent({
                     >
                       <ActionDecisionPanel
                         action={activeAction}
+                        canSavePermission={canSavePermission}
                         disabled={busy || background || askMode}
                         onChoose={(optionId) => void resolveAction(activeAction, { optionId })}
                         onOpenThread={() => openThreadForAction(activeAction)}
@@ -1334,7 +1360,8 @@ function ActionViewContent({
                   ) : null}
 
                   {/* Evidence Section — sits cleanly in the scrollable reading stage above docked options */}
-                  {activeAction.evidence.length > 0 ? (
+                  {activeAction.evidence.length > 0 &&
+                  !(isOpenAction && decision === "permission") ? (
                     <section className="mt-7">
                       <div className="mb-2.5 flex items-center justify-between gap-2">
                         <h2 className="text-xs font-medium text-muted-foreground">
@@ -1447,7 +1474,7 @@ function ActionViewContent({
                         editor={wizard.editor}
                         drafts={drafts}
                         asking={askMode}
-                        onToggle={toggleAskMode}
+                        onToggle={canAsk ? toggleAskMode : undefined}
                         sideChat={sideChat}
                         attachedNote={attachedSideChatNote}
                         busy={busy || pickingOptionId !== null}
@@ -1479,7 +1506,7 @@ function ActionViewContent({
 
                 <div data-action-controls="">
                   {/* Rule refinement input when "Do this yourself next time" is checked */}
-                  {!decision && saveAsRule && activeAction.spaceId !== null ? (
+                  {saveAsRule && canSaveRule ? (
                     <div className="surface-glass space-y-1 px-2 pt-2">
                       <Input
                         ref={ruleInputRef}
@@ -1505,7 +1532,7 @@ function ActionViewContent({
                   ) : null}
 
                   <ComposerSurface.ContextStrip className="flex-wrap justify-between gap-y-1.5 pb-(--echo-composer-bottom) text-xs">
-                    {!decision && activeAction.spaceId !== null ? (
+                    {canSaveRule ? (
                       <label className="flex min-w-0 cursor-pointer items-center gap-2 text-xs text-muted-foreground transition-colors hover:text-foreground">
                         <Checkbox
                           checked={saveAsRule}

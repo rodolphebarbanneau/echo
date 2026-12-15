@@ -340,6 +340,8 @@ export class OrchestrationMcpServer {
       throw new Error("Scope violation: Widget access changed during the request.");
     if (!isToolName(toolName)) throw new Error("Unknown Echo MCP tool: " + toolName);
     assertToolAccess(binding, toolName);
+    if (this.store.automationPause && !READ_ONLY_ECHO_MCP_TOOLS.has(toolName))
+      throw new Error("Automation is paused. Do not retry until the user resumes work.");
     if (
       binding.scope === "space" &&
       (!binding.spaceId || this.store.getSpace(binding.spaceId)?.status !== "active")

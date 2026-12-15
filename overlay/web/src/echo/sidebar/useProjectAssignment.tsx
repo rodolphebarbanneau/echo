@@ -39,6 +39,7 @@ export function useProjectAssignment(context: AssignmentContext, threads: readon
   const { state, mutate } = useEcho();
   // Native palette sessions are keyed. Capture the target once, including while closing.
   const [intent] = useState(context.intent);
+  const spaceFolder = intent?.kind === "space-folder" ? intent.target : null;
   const target = assignmentTarget(intent, context.views);
   const space = target ? state.spaces.get(target) : null;
   const pickingProject = target !== null && context.views.length === 1;
@@ -276,8 +277,12 @@ export function useProjectAssignment(context: AssignmentContext, threads: readon
   }
 
   return {
-    assigning: target !== null,
-    allowsMachine: (id: EnvironmentId) => target === null || isRegisteredMachine(state, id),
+    spaceFolder,
+    assigning: target !== null || spaceFolder !== null,
+    allowsMachine: (id: EnvironmentId) =>
+      spaceFolder
+        ? spaceFolder.environmentId === id && isRegisteredMachine(state, id)
+        : target === null || isRegisteredMachine(state, id),
     pickingProject,
     addProjectGroups,
     linkAddedProject,

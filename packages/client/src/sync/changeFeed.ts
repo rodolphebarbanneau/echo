@@ -1,4 +1,4 @@
-import { scopedThreadIdentityKey } from "@echo/contracts";
+import { DEFAULT_ROOT_BUDGETS, scopedThreadIdentityKey } from "@echo/contracts";
 import type {
   Action,
   ActionId,
@@ -27,6 +27,7 @@ import type {
   LearnedRule,
   LearnedRuleId,
   ManagedThread,
+  RootBudgets,
   SpaceProject,
   SpacePolicy,
   ThreadAssignment,
@@ -49,7 +50,9 @@ export interface EchoClientState {
   readonly error: string | null;
   readonly hello: EchoHello | null;
   readonly revision: number;
+  readonly automationPause: string | null;
   readonly rootOrchestratorThreadId: ThreadId | null;
+  readonly rootBudgets: RootBudgets;
   readonly spaces: ReadonlyMap<SpaceId, Space>;
   readonly members: ReadonlyArray<SpaceProject>;
   readonly policies: ReadonlyMap<SpaceId, SpacePolicy>;
@@ -92,6 +95,8 @@ export function emptyEchoState(): EchoClientState {
     hello: null,
     revision: 0,
     rootOrchestratorThreadId: null,
+    rootBudgets: { ...DEFAULT_ROOT_BUDGETS },
+    automationPause: null,
     spaces: new Map(),
     members: [],
     policies: new Map(),
@@ -135,6 +140,8 @@ export function applySnapshot(prev: EchoClientState, snapshot: EchoSnapshot): Ec
     error: null,
     revision: snapshot.revision,
     rootOrchestratorThreadId: snapshot.rootOrchestratorThreadId,
+    rootBudgets: snapshot.rootBudgets ?? { ...DEFAULT_ROOT_BUDGETS },
+    automationPause: snapshot.automationPause ?? null,
     spaces: new Map(snapshot.spaces.map((p) => [p.id, p])),
     members: [...snapshot.members],
     policies: new Map(snapshot.policies.map((p) => [p.spaceId, p])),
@@ -387,6 +394,8 @@ function applyDeltaEntity(state: EchoClientState, entity: EchoDeltaEntity): Echo
       next.set(entity.value.id, entity.value);
       return { ...state, wakes: next };
     }
+    case "automation_pause":
+      return { ...state, automationPause: entity.value };
     case "workspace":
       return { ...state, hello: workspaceHello(state.hello, entity.value) };
     case "environment": {
@@ -513,6 +522,8 @@ function applyDeltaEntity(state: EchoClientState, entity: EchoDeltaEntity): Echo
       return state;
     case "root_orchestrator_thread":
       return { ...state, rootOrchestratorThreadId: entity.threadId };
+    case "root_budgets":
+      return { ...state, rootBudgets: entity.value };
   }
 }
 

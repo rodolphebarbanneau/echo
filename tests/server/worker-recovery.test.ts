@@ -404,7 +404,9 @@ async function exercise(home: string, point: CutPoint, injecting: boolean) {
       for (let i = 0; i < 100 && analyzed() !== "finished"; i++) await delay(10);
       assert.equal(analyzed(), "finished");
     }
-    const questions = store.actions.listActions({}).filter((a) => a.ask.includes("region"));
+    const questions = store.actions
+      .listActions({})
+      .filter((a) => a.kind === "input" && a.ask.includes("region"));
     assert.equal(questions.length, 1, point);
     const [question] = questions;
     assert(question);
@@ -458,12 +460,14 @@ async function exercise(home: string, point: CutPoint, injecting: boolean) {
     assert.equal(db.prepare("SELECT count(*) n FROM action_delivery").get()?.n, 1);
     assert.equal(db.prepare("SELECT count(*) n FROM worker_result WHERE run_id='1'").get()?.n, 1);
     assert.equal(readFileSync(receiver, "utf8").trim().split("\n").length, 1);
-    assert.equal(
-      store.actions
-        .listActions({ status: "open" })
-        .filter((a) => a.dedupeKey.startsWith("delivery:")).length,
-      Number(uncertain),
-    );
+    const notices = store.actions
+      .listActions({ status: "open" })
+      .filter((a) => a.dedupeKey.startsWith("delivery:"));
+    assert.equal(notices.length, Number(uncertain));
+    if (uncertain) {
+      assert.equal(notices[0]?.sourceRef, question.id);
+      assert.ok(notices[0]?.ask.includes(question.ask));
+    }
     assert.equal(db.prepare("PRAGMA integrity_check").get()?.integrity_check, "ok");
   } finally {
     engine.stop();

@@ -1,4 +1,5 @@
 // oxlint-disable effecttsgo/node-builtin-import -- Recovery tests reopen an isolated on-disk database.
+import { AutomationPausedError } from "../AutomationDispatches.ts";
 import * as Fs from "node:fs";
 import * as Os from "node:os";
 import * as Path from "node:path";
@@ -15,7 +16,7 @@ import { ChangeFeed } from "../api/ChangeFeed.ts";
 import { nowIso } from "../time.ts";
 import { CheckVerifier } from "../proof/CheckVerifier.ts";
 import { WorkerInbox } from "./WorkerInbox.ts";
-import type { WorkerJob } from "./WorkerJobs.ts";
+import { WorkerJobs, isWorkerJobPausedError, type WorkerJob } from "./WorkerJobs.ts";
 import type { WakeDispatcher } from "./WakeDispatcher.ts";
 import type { GatewayThreadDigest, T3Gateway } from "../fleet/T3Gateway.ts";
 import { OrchestrationDatabase } from "../persistence/OrchestrationDatabase.ts";
@@ -224,11 +225,11 @@ describe("Review handoffs", () => {
     expect(h.open()).toHaveLength(0);
   });
 
-  it("atomically commits a capped review and its human action, even when the policy limit is raised", async () => {
+  it("atomically commits a capped review and its human action even after the policy limit is removed", async () => {
     const h = fixture();
     h.store.updatePolicy("user", h.space.id, { reviewMaxRounds: 1 });
     await h.loop.onThreadSettled(parent);
-    h.store.updatePolicy("user", h.space.id, { reviewMaxRounds: 3 });
+    h.store.updatePolicy("user", h.space.id, { reviewMaxRounds: null });
     h.db.exec(
       "CREATE TEMP TRIGGER lose_finish BEFORE UPDATE ON active_review BEGIN SELECT RAISE(ABORT,'cut'); END",
     );
@@ -246,6 +247,90 @@ describe("Review handoffs", () => {
     await h.loop.onThreadSettled(child);
     expect(h.open()).toHaveLength(1);
     expect(h.executeEffect).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps a tighter limit set while reading the worker diff through launch and restart", async () => {
+    const h = fixture();
+    h.store.updatePolicy("user", h.space.id, { reviewMaxRounds: null });
+    const pending = Promise.withResolvers<typeof diff>();
+    h.readThreadDiff.mockReturnValueOnce(pending.promise);
+    const launch = h.loop.onThreadSettled(parent);
+    expect(h.readThreadDiff).toHaveBeenCalledOnce();
+    h.store.updatePolicy("user", h.space.id, { reviewMaxRounds: 1 });
+    pending.resolve(diff);
+    expect((await launch).state).toBe("launched_review");
+    expect(h.executeEffect.mock.calls[0]?.[0]).toMatchObject({
+      kind: "launch_thread",
+      prompt: expect.stringContaining("(round 1/1)"),
+    });
+
+    h.store.updatePolicy("user", h.space.id, { reviewMaxRounds: null });
+    await h.restart();
+    expect((await h.loop.onThreadSettled(child)).state).toBe("ready_for_human");
+    expect(h.executeEffect).toHaveBeenCalledOnce();
+  });
+
+  it("carries a tightened limit into later rounds when sending findings", async () => {
+    const h = fixture();
+    h.store.updatePolicy("user", h.space.id, { reviewMaxRounds: null });
+    await h.loop.onThreadSettled(parent);
+    h.store.updatePolicy("user", h.space.id, { reviewMaxRounds: 2 });
+    expect((await h.loop.onThreadSettled(child)).state).toBe("sent_findings");
+    h.store.updatePolicy("user", h.space.id, { reviewMaxRounds: null });
+    await h.restart();
+    h.executeEffect.mockResolvedValueOnce({
+      threadId: "round-two" as ThreadId,
+      runId: "review-2" as RunId,
+    });
+    const next = await h.loop.onThreadSettled({ ...parent, runId: "work-2" as RunId });
+    expect(next.state).toBe("launched_review");
+    expect(h.executeEffect.mock.calls.at(-1)?.[0]).toMatchObject({
+      kind: "launch_thread",
+      prompt: expect.stringContaining("(round 2/2)"),
+    });
+  });
+
+  it("does not revive a cleared limit for new work after a final verdict on the same thread", async () => {
+    const h = fixture();
+    h.store.updatePolicy("user", h.space.id, { reviewMaxRounds: 1 });
+    await h.loop.onThreadSettled(parent);
+    expect((await h.loop.onThreadSettled(child)).state).toBe("ready_for_human");
+    h.store.updatePolicy("user", h.space.id, { reviewMaxRounds: null });
+    await h.restart();
+    h.executeEffect.mockResolvedValueOnce({
+      threadId: "next-review" as ThreadId,
+      runId: "review-2" as RunId,
+    });
+    const next = await h.loop.onThreadSettled({ ...parent, runId: "work-2" as RunId });
+    expect(next.state).toBe("launched_review");
+    expect(h.executeEffect.mock.calls.at(-1)?.[0]).toMatchObject({
+      kind: "launch_thread",
+      prompt: expect.stringContaining("(round 2)"),
+    });
+  });
+
+  it("allows unlimited review rounds when reviewMaxRounds is null and respects tightening mid-review", async () => {
+    const h = fixture();
+    h.store.updatePolicy("user", h.space.id, { reviewMaxRounds: null });
+    h.store.upsertManagedThread("test", {
+      environmentId,
+      threadId: parent.threadId,
+      spaceId: h.space.id,
+      managed: true,
+      launchedByEcho: true,
+      purpose: "work",
+      autoFollowUps: 0,
+      reviewRound: 12,
+    });
+    const launched = await h.loop.onThreadSettled(parent);
+    expect(launched.state).toBe("launched_review");
+    expect(launched.round).toBe(13);
+
+    // Lowering reviewMaxRounds to 13 mid-review surfaces a human Review Action on findings.
+    h.store.updatePolicy("user", h.space.id, { reviewMaxRounds: 13 });
+    const settled = await h.loop.onThreadSettled(child);
+    expect(settled.state).toBe("ready_for_human");
+    expect(settled.action?.kind).toBe("review");
   });
 
   it.each(["abort", "timeout", "revoke parent", "revoke reviewer", "lease takeover"])(
@@ -416,6 +501,208 @@ describe("Review handoffs", () => {
       expect(h.executeEffect).toHaveBeenCalledTimes(1);
     },
   );
+
+  it.each(["launch", "findings"] as const)(
+    "defers %s when pause arrives during read without stranding the review or creating false alerts",
+    async (step) => {
+      const h = fixture();
+      if (step === "findings") await h.loop.onThreadSettled(parent);
+      const pendingDiff = Promise.withResolvers<typeof diff>();
+      const pendingDigest = Promise.withResolvers<GatewayThreadDigest>();
+      if (step === "launch") h.readThreadDiff.mockReturnValueOnce(pendingDiff.promise);
+      else h.readThreadDigest.mockReturnValueOnce(pendingDigest.promise);
+
+      const settlement = step === "launch" ? parent : child;
+      const flight = h.loop.onThreadSettled(settlement);
+      h.store.setAutomationPause("user", "pause_read");
+      pendingDiff.resolve(diff);
+      pendingDigest.resolve(digest("REVIEW_FINDINGS: Missing test."));
+
+      const error = await flight.catch((err: unknown) => err);
+      expect(isWorkerJobPausedError(error)).toBe(true);
+      expect(h.executeEffect).toHaveBeenCalledTimes(step === "launch" ? 0 : 1);
+      expect(h.open()).toHaveLength(0);
+      expect(h.loop.ownsReview(environmentId, child.threadId)).toBe(step === "findings");
+
+      // Resume runs the deferred step cleanly on the exact same operation ID.
+      h.store.setAutomationPause("user", null);
+      h.loop.expire();
+      const resumed = await h.loop.onThreadSettled(settlement);
+      expect(resumed.state).toBe(step === "launch" ? "launched_review" : "sent_findings");
+      expect(h.open()).toHaveLength(0);
+    },
+  );
+
+  it.each([
+    { step: "launch", stopAll: false },
+    { step: "launch", stopAll: true },
+    { step: "findings", stopAll: false },
+    { step: "findings", stopAll: true },
+  ] as const)(
+    "cleans up a pre-dispatch paused $step effect (stopAll=$stopAll) so resume never turns it unconfirmed",
+    async ({ step, stopAll }) => {
+      const h = fixture();
+      if (step === "findings") await h.loop.onThreadSettled(parent);
+      const signal = new AbortController();
+      let authorized = true;
+      // Simulate gateway hitting automationPause before dispatching over the wire.
+      h.executeEffect.mockImplementationOnce(async () => {
+        h.store.setAutomationPause("user", stopAll ? "stop_all" : "pause_only");
+        if (stopAll) {
+          authorized = false;
+          signal.abort();
+        }
+        throw new AutomationPausedError({ message: "Automation is paused." });
+      });
+
+      const settlement = {
+        ...(step === "launch" ? parent : child),
+        signal: signal.signal,
+        authorized: () => authorized,
+      };
+      if (stopAll) {
+        expect((await h.loop.onThreadSettled(settlement)).state).toBe("skipped");
+      } else {
+        const error = await h.loop.onThreadSettled(settlement).catch((err: unknown) => err);
+        expect(isWorkerJobPausedError(error)).toBe(true);
+      }
+      expect(h.open()).toHaveLength(0);
+      expect(h.loop.ownsReview(environmentId, child.threadId)).toBe(step === "findings");
+
+      // Resume runs expire() before the job retries; neither may poison the review.
+      h.store.setAutomationPause("user", null);
+      h.loop.expire();
+      expect(h.open()).toHaveLength(0);
+      expect(h.loop.ownsReview(environmentId, child.threadId)).toBe(step === "findings");
+
+      const resumed = await h.loop.onThreadSettled(step === "launch" ? parent : child);
+      expect(resumed.state).toBe(step === "launch" ? "launched_review" : "sent_findings");
+      expect(h.open()).toHaveLength(0);
+    },
+  );
+
+  it("never replays a remote failure that sounds like a local pause", async () => {
+    const h = fixture();
+    h.executeEffect.mockImplementationOnce(async () => {
+      h.store.setAutomationPause("user", "during_send");
+      throw new Error("Automation is paused.");
+    });
+    expect((await h.loop.onThreadSettled(parent)).state).toBe("ready_for_human");
+    h.store.setAutomationPause("user", null);
+    await h.restart();
+    await h.loop.onThreadSettled(parent);
+    expect(h.executeEffect).toHaveBeenCalledTimes(1);
+    expect(h.open()).toHaveLength(1);
+  });
+
+  it("keeps a scheduled review job pending across a pause race and finishes it on resume without spending an attempt", async () => {
+    const h = fixture();
+    const owner = h.store.getThreadAssignment(environmentId, parent.threadId)!;
+    const event: FleetEvent = {
+      id: "rev_pause_event" as FleetEventId,
+      type: "run_settled",
+      environmentId,
+      threadId: parent.threadId,
+      runId: parent.runId,
+      dedupeKey: "rev_pause_event",
+      observedAt: nowIso(),
+      processedAt: null,
+      payload: { status: "completed", projectId },
+    };
+    h.store.recordFleetEvent(event);
+    const pendingDiff = Promise.withResolvers<typeof diff>();
+    h.readThreadDiff.mockReturnValueOnce(pendingDiff.promise);
+
+    const blocked = vi.fn();
+    const jobs = new WorkerJobs(
+      h.store,
+      async (job, ev, signal) => {
+        await h.loop.onThreadSettled({
+          signal,
+          authorized: () => jobs.authorized(job, ev),
+          ownerRevision: job.owner_revision,
+          sourceEventId: job.source_id,
+          environmentId: ev.environmentId,
+          threadId: ev.threadId!,
+          projectId,
+          runId: ev.runId,
+          status: "completed",
+        });
+        return () => {};
+      },
+      blocked,
+    );
+    cleanups.push(() => jobs.stop());
+    jobs.enqueue("review", event, h.space.id, owner.revision);
+    jobs.pump();
+
+    await expect.poll(() => h.readThreadDiff.mock.calls.length).toBe(1);
+    h.store.setAutomationPause("user", "pause_mid_review");
+    pendingDiff.resolve(diff);
+
+    const jobRow = () =>
+      h.db
+        .prepare(
+          "SELECT state, attempts, error FROM worker_job WHERE kind='review' AND source_id=?",
+        )
+        .get(event.id) as { state: string; attempts: number; error: string | null };
+    await expect.poll(() => jobRow().state).toBe("pending");
+    expect(jobRow()).toEqual({ state: "pending", attempts: 0, error: null });
+    expect(h.executeEffect).not.toHaveBeenCalled();
+    expect(blocked).not.toHaveBeenCalled();
+
+    h.store.setAutomationPause("user", null);
+    h.loop.expire();
+    jobs.pump();
+
+    await expect.poll(() => jobRow().state).toBe("finished");
+    expect(jobRow()).toEqual({ state: "finished", attempts: 1, error: null });
+    expect(h.loop.ownsReview(environmentId, child.threadId)).toBe(true);
+    expect(h.open()).toHaveLength(0);
+  });
+
+  it("does not expire a timely reviewer settlement held past its deadline by a pause", async () => {
+    const h = fixture();
+    await h.loop.onThreadSettled(parent);
+    // Simulate a reviewer that settled before the deadline while automation was paused,
+    // and a resume that occurs after the 1-hour deadline has passed.
+    h.db.exec("UPDATE active_review SET deadline='2020-01-01T01:00:00.000Z'");
+    const childOwner = h.store.getThreadAssignment(environmentId, child.threadId)!;
+    const settledEvent: FleetEvent = {
+      id: "rev_child_timely" as FleetEventId,
+      type: "run_settled",
+      environmentId,
+      threadId: child.threadId,
+      runId: child.runId,
+      dedupeKey: "rev_child_timely",
+      observedAt: "2020-01-01T00:05:00.000Z",
+      processedAt: null,
+      payload: { status: "completed", projectId },
+    };
+    h.store.recordFleetEvent(settledEvent);
+    h.db
+      .prepare(
+        "INSERT INTO worker_job(kind,source_id,space_id,owner_revision,state,due_at) VALUES('review',?,?,?,'pending',?)",
+      )
+      .run(settledEvent.id, h.space.id, childOwner.revision, nowIso());
+
+    // While paused, expire() is a no-op.
+    h.store.setAutomationPause("user", "long_pause");
+    h.loop.expire();
+    expect(h.loop.ownsReview(environmentId, child.threadId)).toBe(true);
+    expect(h.open()).toHaveLength(0);
+
+    // On resume, expire() runs before WorkerJobs.pump() and preserves the timely settlement.
+    h.store.setAutomationPause("user", null);
+    h.loop.expire();
+    expect(h.loop.ownsReview(environmentId, child.threadId)).toBe(true);
+    expect(h.open()).toHaveLength(0);
+
+    const res = await h.loop.onThreadSettled({ ...child, sourceEventId: settledEvent.id });
+    expect(res.state).toBe("sent_findings");
+    expect(h.outcome()).toBe("sent_findings");
+    expect(h.open()).toHaveLength(0);
+  });
 });
 
 function proofFixture() {

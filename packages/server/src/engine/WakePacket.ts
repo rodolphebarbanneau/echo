@@ -263,7 +263,7 @@ export function buildWakePacket(input: {
   }
   if (input.reports?.some(Boolean))
     lines.push(
-      "For EACH resultId inspect echo_read_worker_result. Handle all outstanding items with echo_account_item, including review. Link real Action or effect IDs. Do not duplicate existing decisions. Fetch missing evidence with the exact runId.",
+      "For EACH resultId inspect echo_read_worker_result. Handle outstanding items with echo_account_item, including review. Group related reviews or tasks waiting on the same Action with relatedItemIds. Use blocked with the pending Action ID for dependent work. Each effect ID covers only its original task. Fetch missing evidence with the exact runId.",
     );
   if (input.events.length > 0) {
     // Reserve room for all identities before including any bounded excerpts.
@@ -313,7 +313,7 @@ export function buildWakePacket(input: {
       lines.push(
         `## Policy`,
         `- handleSmallThings: ${policy.handleSmallThings}`,
-        `- reviewEnabled: ${policy.reviewEnabled} (maxRounds=${policy.reviewMaxRounds})`,
+        `- reviewEnabled: ${policy.reviewEnabled} (maxRounds=${policy.reviewMaxRounds ?? "unlimited"})`,
         `- landingMode: ${policy.landingMode} (auto-merge branches: ${policy.landingBranches.join(", ") || "none"})`,
         `- protectedBranches: ${policy.protectedBranches.join(", ")}`,
         `- threadRuntimeMode: ${policy.threadRuntimeMode}`,

@@ -1,6 +1,8 @@
+import { AutomationDispatches } from "../AutomationDispatches.ts";
 import { nowIso } from "../time.ts";
 import {
   DEFAULT_ORCHESTRATOR_PROFILE,
+  DEFAULT_ROOT_BUDGETS,
   DEFAULT_SPACE_BUDGETS,
   DEFAULT_PROTECTED_BRANCHES,
   EchoRpcError,
@@ -26,6 +28,7 @@ import {
   type ManagedThread,
   type OrchestratorProfile,
   type ProjectId,
+  type RootBudgets,
   type SpaceProject,
   type SpacePolicy,
   type SpacePolicyPatch,
@@ -81,6 +84,34 @@ export interface WakeAttempt {
   readonly receipts: readonly string[];
 }
 
+// Moving a thread clears its managed role. On re-adoption it can look like ordinary work,
+// but one-task assistance stays supervised across every assignment of this native thread.
+// Pre-schema-15 helpers have no launch receipt. Their activity still identifies them
+// after a move, but cannot distinguish ordinary helpers from supervised assistance.
+// Build that fallback set once per query, only when checking adopted workers.
+const workerModeEditable = `
+  NOT EXISTS (
+    SELECT 1 FROM worker_capture_boundary b
+    JOIN effect_row launch ON launch.id=json_extract(b.launch_json, '$.operationId')
+    WHERE b.environment_id=m.environment_id AND b.thread_id=m.thread_id
+      AND launch.kind='launch_thread' AND coalesce(json_extract(launch.payload_json, '$.supervisedAssistance'), 0)<>0
+  ) AND CASE
+    WHEN m.purpose<>'helper' AND m.launched_by_echo=1 THEN 1
+    WHEN EXISTS (
+      SELECT 1 FROM worker_capture_boundary b
+      JOIN effect_row launch ON launch.id=json_extract(b.launch_json, '$.operationId')
+      WHERE b.environment_id=m.environment_id AND b.thread_id=m.thread_id
+        AND (m.purpose<>'helper' OR b.assignment_revision=a.revision)
+        AND launch.kind='launch_thread' AND json_extract(launch.payload_json, '$.purpose')='helper'
+    ) THEN 1
+    WHEN m.purpose='helper' THEN 0
+    ELSE json_array(m.environment_id, m.thread_id) NOT IN (
+      SELECT subject_id FROM activity
+      WHERE verb='managed_thread.updated' AND subject_type='managed_thread'
+        AND json_valid(detail_json) AND json_extract(detail_json, '$.purpose')='helper'
+    )
+  END`;
+
 /** Coordinates workspace ownership, native reconciliation and snapshots.
  * Repositories share this transaction boundary and publish only after commit. */
 export class OrchestrationStore extends StoreTransactions {
@@ -89,6 +120,7 @@ export class OrchestrationStore extends StoreTransactions {
   readonly goals = new GoalStore(this, this.actions);
   readonly boards = new BoardStore(this);
   readonly fleet = new FleetStore(this);
+  readonly automationDispatches = new AutomationDispatches();
   readonly workerCapture = new WorkerCapture(this);
 
   constructor(database: OrchestrationDatabase, feed: ChangeFeed) {
@@ -126,7 +158,7 @@ export class OrchestrationStore extends StoreTransactions {
       spaceId: id,
       handleSmallThings: true,
       reviewEnabled: true,
-      reviewMaxRounds: 3,
+      reviewMaxRounds: null,
       landingMode: "ask",
       landingBranches: [],
       protectedBranches: [...DEFAULT_PROTECTED_BRANCHES],
@@ -400,6 +432,7 @@ export class OrchestrationStore extends StoreTransactions {
     spaceId: SpaceId,
     environmentId: EnvironmentId,
     projectId: ProjectId,
+    options?: { readonly defaultFileAccess?: boolean },
   ): SpaceProject {
     // Relinking an existing membership must preserve its creation cutoff.
     const existing = this.db
@@ -413,6 +446,7 @@ export class OrchestrationStore extends StoreTransactions {
         project: { environmentId, projectId },
         addedAt: existing.added_at as IsoDateTime,
       };
+    const defaultFileAccess = options?.defaultFileAccess ?? true;
     const member: SpaceProject = {
       spaceId,
       project: { environmentId, projectId },
@@ -434,19 +468,43 @@ export class OrchestrationStore extends StoreTransactions {
         // A newly linked Project must never accept a grant prepared for a prior link.
         this.db
           .prepare(
-            "INSERT INTO space_file_access (space_id,environment_id,project_id,policy,revision) VALUES (?,?,?,?,?)",
+            "INSERT INTO space_file_access (space_id,environment_id,project_id,policy,revision,explicit) VALUES (?,?,?,?,?,?)",
           )
           .run(
             member.spaceId,
             environmentId,
             projectId,
-            JSON.stringify({ wholeProject: false, locations: [] }),
+            JSON.stringify(
+              defaultFileAccess
+                ? { wholeProject: true, locations: [] }
+                : { wholeProject: false, locations: [] },
+            ),
             newId("access"),
+            defaultFileAccess ? 0 : 1,
           );
         emit({ kind: "member", value: member });
         return member;
       },
     );
+  }
+
+  pinDefaultFileAccess(
+    spaceId: SpaceId,
+    environmentId: EnvironmentId,
+    projectId: ProjectId,
+    expectedRevision: string,
+    workspaceRoot: string,
+    projectCreatedAt: string,
+  ): boolean {
+    const res = this.db
+      .prepare(
+        `UPDATE space_file_access
+         SET workspace_root = ?, project_created_at = ?
+         WHERE space_id = ? AND environment_id = ? AND project_id = ?
+           AND revision = ? AND explicit = 0 AND workspace_root IS NULL`,
+      )
+      .run(workspaceRoot, projectCreatedAt, spaceId, environmentId, projectId, expectedRevision);
+    return Number(res.changes) > 0;
   }
 
   removeSpaceProject(
@@ -479,7 +537,7 @@ export class OrchestrationStore extends StoreTransactions {
   getFileAccess(spaceId: SpaceId, environmentId: EnvironmentId, projectId: ProjectId) {
     const row = this.db
       .prepare(
-        "SELECT workspace_root, project_created_at, policy, revision FROM space_file_access WHERE space_id=? AND environment_id=? AND project_id=?",
+        "SELECT workspace_root, project_created_at, policy, revision, explicit FROM space_file_access WHERE space_id=? AND environment_id=? AND project_id=?",
       )
       .get(spaceId, environmentId, projectId);
     return row
@@ -488,6 +546,7 @@ export class OrchestrationStore extends StoreTransactions {
           projectCreatedAt: row.project_created_at === null ? null : String(row.project_created_at),
           policy: JSON.parse(String(row.policy)) as FileAccessPolicy,
           revision: String(row.revision),
+          explicit: Boolean(row.explicit),
         }
       : null;
   }
@@ -527,9 +586,9 @@ export class OrchestrationStore extends StoreTransactions {
         // Keep a fresh revision even when Off. A stale editor cannot undo revocation.
         this.db
           .prepare(`INSERT INTO space_file_access
-            (space_id,environment_id,project_id,workspace_root,project_created_at,policy,revision) VALUES (?,?,?,?,?,?,?)
+            (space_id,environment_id,project_id,workspace_root,project_created_at,policy,revision,explicit) VALUES (?,?,?,?,?,?,?,1)
             ON CONFLICT(space_id,environment_id,project_id) DO UPDATE SET workspace_root=excluded.workspace_root,
-              project_created_at=excluded.project_created_at, policy=excluded.policy, revision=excluded.revision`)
+              project_created_at=excluded.project_created_at, policy=excluded.policy, revision=excluded.revision, explicit=1`)
           .run(
             spaceId,
             environmentId,
@@ -1004,6 +1063,18 @@ export class OrchestrationStore extends StoreTransactions {
     return row.cnt;
   }
 
+  /** The Nth most recent charged wake releases the next slot, even after a cap was lowered. */
+  wakeBudgetRetryAt(spaceId: SpaceId | null, limit: number, windowMs: number): number {
+    const row = this.db
+      .prepare(
+        `SELECT created_at FROM wake WHERE space_id IS ? AND status != 'skipped'
+         ORDER BY created_at DESC LIMIT 1 OFFSET ?`,
+      )
+      .get(spaceId, limit - 1) as { readonly created_at: string };
+    // countWakesSince includes the boundary instant.
+    return Date.parse(row.created_at) + windowMs + 1;
+  }
+
   /** Only request native records referenced by live Echo data, never historical audit entries. */
   nativeReferences(env: FleetEnvironment): GatewayNativeReferences {
     const id = env.environmentId;
@@ -1176,12 +1247,32 @@ export class OrchestrationStore extends StoreTransactions {
     return rows.map(mapManagedThread);
   }
 
+  canChangeWorkerMode(
+    spaceId: SpaceId,
+    environmentId: EnvironmentId,
+    threadId: ThreadId,
+    assignmentRevision: number,
+  ): boolean {
+    return Boolean(
+      this.db
+        .prepare(`
+      SELECT 1 FROM managed_thread m
+      JOIN thread_assignment a ON a.environment_id=m.environment_id AND a.thread_id=m.thread_id
+        AND a.space_id=m.space_id
+      WHERE m.managed=1 AND m.space_id=? AND m.environment_id=? AND m.thread_id=? AND a.revision=?
+        AND (${workerModeEditable})
+    `)
+        .get(spaceId, environmentId, threadId, assignmentRevision),
+    );
+  }
+
   // The work view includes only current assignments in active Spaces. Joining
   // the revision and connection state here avoids three queries per worker.
   activeWorkers(spaceId: SpaceId | null) {
     return this.db
       .prepare(`
-      SELECT m.*, a.revision AS assignment_revision, e.status AS machine_status
+      SELECT m.*, a.revision AS assignment_revision, e.status AS machine_status,
+        (${workerModeEditable}) AS mode_editable
       FROM managed_thread m
       JOIN space s ON s.id=m.space_id AND s.status='active'
       JOIN thread_assignment a ON a.environment_id=m.environment_id AND a.thread_id=m.thread_id
@@ -1193,6 +1284,7 @@ export class OrchestrationStore extends StoreTransactions {
         ...mapManagedThread(row),
         spaceId: row.space_id as SpaceId,
         assignmentRevision: Number(row.assignment_revision),
+        modeEditable: row.mode_editable === 1,
         connected: row.machine_status === "connected",
       }));
   }
@@ -1411,6 +1503,14 @@ export class OrchestrationStore extends StoreTransactions {
       .run(nowIso(), eventId);
   }
 
+  get automationPause(): string | null {
+    return this.getMeta<string>("automation.pause");
+  }
+
+  setAutomationPause(actor: string, value: string | null) {
+    return this.setMeta(actor, "automation.pause", value, { kind: "automation_pause", value });
+  }
+
   getMeta<T>(key: string): T | null {
     const row = this.db.prepare(`SELECT value_json FROM echo_meta WHERE key = ?`).get(key) as
       | { readonly value_json: string }
@@ -1484,6 +1584,32 @@ export class OrchestrationStore extends StoreTransactions {
     return this.setMeta(actor, "root_orchestrator_profile", normalized);
   }
 
+  getRootBudgets(): RootBudgets {
+    const stored = this.getMeta<Partial<RootBudgets>>("root_budgets");
+    if (!stored || typeof stored !== "object" || Array.isArray(stored)) {
+      return { ...DEFAULT_ROOT_BUDGETS };
+    }
+    const valid = (value: unknown): number | null =>
+      typeof value === "number" && Number.isSafeInteger(value) && value >= 1 ? value : null;
+    return {
+      orchestratorRunsPerHour: valid(stored.orchestratorRunsPerHour),
+      orchestratorRunsPerDay: valid(stored.orchestratorRunsPerDay),
+      maxToolCallsPerRun: valid(stored.maxToolCallsPerRun),
+    };
+  }
+
+  setRootBudgets(actor: string, budgets: RootBudgets): RootBudgets {
+    const normalized: RootBudgets = {
+      orchestratorRunsPerHour: budgets.orchestratorRunsPerHour,
+      orchestratorRunsPerDay: budgets.orchestratorRunsPerDay,
+      maxToolCallsPerRun: budgets.maxToolCallsPerRun,
+    };
+    return this.setMeta(actor, "root_budgets", normalized, {
+      kind: "root_budgets",
+      value: normalized,
+    });
+  }
+
   // ── Full Snapshot ───────────────────────────────────────────────────────────
 
   snapshotEnvironments() {
@@ -1520,6 +1646,8 @@ export class OrchestrationStore extends StoreTransactions {
       ...(workspace ? { workspace } : {}),
       revision: state.revision,
       rootOrchestratorThreadId: this.getRootOrchestratorThreadId(),
+      rootBudgets: this.getRootBudgets(),
+      automationPause: this.automationPause,
       spaces: state.spaces,
       members: this.listSpaceProjects(),
       policies: this.listPolicies(),

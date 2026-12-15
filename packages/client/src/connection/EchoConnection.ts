@@ -1,6 +1,7 @@
 // oxlint-disable effecttsgo/global-fetch, effecttsgo/global-timers, effecttsgo/crypto-random-uuid -- Browser transport owns the fetch and reconnect lifecycle outside an Effect runtime.
 import {
   ECHO_API_VERSION,
+  ECHO_RPC_METHODS,
   type ClientMutationId,
   EchoHello,
   type EchoRpcMethod,
@@ -497,10 +498,17 @@ export class EchoConnection {
         }
         if (!isCurrent()) return;
         this.retryAttempt = 0;
+        const since = this.state.revision;
         const unsubscribe = this.transport.subscribe(
-          this.state.revision,
+          since,
           (event) => {
             if (!isCurrent()) return;
+            // A manual refresh can overtake the stream's initial snapshot.
+            // Going behind even the subscription cursor may be a host restore.
+            if (event.type === "snapshot" && event.snapshot.revision < this.state.revision) {
+              if (event.snapshot.revision < since) this.resubscribe(true);
+              return;
+            }
             if (event.type === "delta" && event.revision > this.state.revision + 1) {
               this.resubscribe(true);
               return;
@@ -571,8 +579,16 @@ export class EchoConnection {
     if (!this.active || this.state.status !== "connected") return;
     const generation = this.generation;
     const snapshot = await this.call<EchoSnapshot>("echo.sync.snapshot", {});
-    if (generation !== this.generation || snapshot.revision < this.state.revision) return;
-    this.setState(applySyncEvent(this.state, { type: "snapshot", snapshot }));
+    if (
+      generation !== this.generation ||
+      this.state.status !== "connected" ||
+      snapshot.revision < this.state.revision
+    )
+      return;
+    // A successful RPC tells us nothing about the live stream. Only its open
+    // or event callback can clear a warning, including one raised mid-refresh.
+    const next = applySyncEvent(this.state, { type: "snapshot", snapshot });
+    this.setState({ ...next, error: this.state.error });
   }
 
   stop(): void {
@@ -592,11 +608,31 @@ export class EchoConnection {
 
   async call<TResult>(method: EchoRpcMethod, payload: unknown): Promise<TResult> {
     const generation = this.generation;
-    const result = await this.transport.call<TResult>(method, payload).catch((error: unknown) => {
+    let result: TResult;
+    let failed = false;
+    try {
+      result = await this.transport.call<TResult>(method, payload);
+    } catch (error) {
+      failed = true;
       if (isWorkspaceAccessError(error) && generation === this.generation)
         this.invalidateAccess(error);
       throw error;
-    });
+    } finally {
+      // Stop all can outlive both the initiating menu and the live stream.
+      // Check health at completion. A failed resume can also mean the pause
+      // token changed, even while the stream appears healthy.
+      if (
+        method === ECHO_RPC_METHODS.orchestratorControlAutomation &&
+        (this.state.error !== null ||
+          (failed &&
+            typeof payload === "object" &&
+            payload !== null &&
+            "operation" in payload &&
+            payload.operation === "resume"))
+      ) {
+        void this.refreshSnapshot().catch(() => undefined);
+      }
+    }
     // Non-admin devices can receive a one-use execution grant. Consume the
     // local capability only after a successful pairing on this connection.
     const hello = this.state.hello;

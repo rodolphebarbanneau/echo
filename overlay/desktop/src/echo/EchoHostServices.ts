@@ -26,9 +26,8 @@ import {
   type Host,
   type Registry,
 } from "./EchoHostRegistry.ts";
+import { echoHostBackendId } from "./EchoHostTarget.ts";
 import { registerHostWindows } from "./EchoHostWindow.ts";
-
-const backendId = (id: string) => Pool.BackendInstanceId("echo:" + id);
 
 export function openedAtLogin() {
   return (
@@ -220,7 +219,7 @@ const registerAndStartHost = Effect.fn("echo.hosts.registerAndStart")(function* 
   >,
   pool: Pool.DesktopBackendPool["Service"],
 ) {
-  const id = backendId(verified.id);
+  const id = echoHostBackendId(verified.id);
   const dir = environment.stateDir;
   const paths = hostPaths(dir, verified);
   const config = yield* buildHostConfig(verified, environment, process.env);
@@ -256,7 +255,7 @@ const registerAndStartHost = Effect.fn("echo.hosts.registerAndStart")(function* 
 export const startHost = Effect.fn("echo.hosts.start")(function* (host: Host) {
   if (host.primary || host.archived || !host.running) return;
   const pool = yield* Pool.DesktopBackendPool;
-  const id = backendId(host.id);
+  const id = echoHostBackendId(host.id);
   const existing = yield* pool.get(id);
   const environment = yield* DesktopEnvironment.DesktopEnvironment;
   const dir = environment.stateDir;
@@ -271,7 +270,7 @@ export const startHost = Effect.fn("echo.hosts.start")(function* (host: Host) {
 
 export const stopHost = Effect.fn("echo.hosts.stop")(function* (host: Host) {
   const pool = yield* Pool.DesktopBackendPool;
-  yield* pool.unregister(backendId(host.id));
+  yield* pool.unregister(echoHostBackendId(host.id));
 });
 
 export const startEchoHosts = Effect.gen(function* () {
@@ -286,7 +285,7 @@ export const startEchoHosts = Effect.gen(function* () {
   yield* Effect.forEach(
     hosts,
     (host) =>
-      pool.get(backendId(host.id)).pipe(
+      pool.get(echoHostBackendId(host.id)).pipe(
         Effect.flatMap((existing) =>
           Option.isSome(existing)
             ? existing.value.start

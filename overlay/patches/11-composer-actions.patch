@@ -1,13 +1,14 @@
 diff --git a/apps/web/src/components/chat/ChatComposer.tsx b/apps/web/src/components/chat/ChatComposer.tsx
 --- a/apps/web/src/components/chat/ChatComposer.tsx
 +++ b/apps/web/src/components/chat/ChatComposer.tsx
-@@ -1,4 +1,5 @@
+@@ -1,4 +1,6 @@
  import { copySnapshot } from "./copySnapshot";
++import { echoFolderBackendId } from "../../echo/integration/localFolders";
 +import { useComposerControls } from "../../echo/orchestrator/composerHost";
  import { VoiceInputSetup } from "./VoiceInputSetup";
  import { useComposerTypingGuard } from "./useComposerTypingGuard";
  import { insertAttachmentReferencesForDraft } from "./composerAttachmentReferences";
-@@ -2976,6 +2977,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
+@@ -2976,6 +2978,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
      });
    };
    const expandMobileComposerStable = useStableCallback(expandMobileComposer);
@@ -15,6 +16,81 @@ diff --git a/apps/web/src/components/chat/ChatComposer.tsx b/apps/web/src/compon
 
    // Escape dismisses the suggestion so Tab moves focus again.
    const { suggestion: promptSuggestion, dismiss: dismissPromptSuggestion } = usePromptSuggestion(
+@@ -3405,14 +3408,19 @@
+     });
+   };
+
+-  const resolveFolderTarget = (trustSavedLoopback = true) =>
++  const resolveFolderTarget = (
++    trustSavedLoopback = true,
++    connection = readPreparedConnection(environmentId),
++  ) =>
+     folderDropTarget({
+       trustSavedLoopback,
+       localEnvironmentDisabled: isLocalEnvironmentDisabled(),
+       environmentId,
+       primaryEnvironmentId,
+-      hostEnvironmentId: readHostEnvironmentId(),
+-      connection: readPreparedConnection(environmentId),
++      hostEnvironmentId: echoFolderBackendId(environmentId, connection?.target)
++        ? environmentId
++        : readHostEnvironmentId(),
++      connection,
+       isDesktopRenderer: window.desktopBridge !== undefined,
+       primaryRunsInWsl:
+         window.desktopBridge
+@@ -3689,33 +3697,44 @@
+
+   // A synchronous IPC read on desktop; the setting only changes with a restart, so read it once.
+   const [localEnvironmentDisabledAtMount] = useState(isLocalEnvironmentDisabled);
+-  const preparedConnection = usePreparedConnection(environmentId);
++  const preparedConnection = Option.getOrNull(usePreparedConnection(environmentId));
+   const pickFolder = window.desktopBridge?.pickFolder;
+-  // The picker returns a path on this computer, so it is offered under the same rule as dropped
+-  // folders. It refuses to open while the local environment is off, even for a loopback server.
++  const echoBackendId = echoFolderBackendId(environmentId, preparedConnection?.target);
+   const canPickLocalFolder =
+     pickFolder !== undefined &&
+-    !localEnvironmentDisabledAtMount &&
++    (!localEnvironmentDisabledAtMount || echoBackendId !== null) &&
+     folderDropTarget({
+       localEnvironmentDisabled: localEnvironmentDisabledAtMount,
++      hostEnvironmentId: echoBackendId ? environmentId : null,
+       environmentId,
+       primaryEnvironmentId,
+-      connection: Option.getOrNull(preparedConnection),
++      connection: preparedConnection,
+       isDesktopRenderer: true,
+       // Only "remote" or not matters here; WSL conversion is decided when a folder is picked.
+       primaryRunsInWsl: false,
+     }) !== "remote";
+   const pickComposerFolder = async () => {
+-    const target = resolveFolderTarget();
++    const connection = readPreparedConnection(environmentId);
++    const target = resolveFolderTarget(true, connection);
+     if (!pickFolder || target === "remote") return;
++    if (echoFolderBackendId(environmentId, connection?.target) !== echoBackendId) return;
+     const draftKey = attachmentTargetKeyRef.current;
+     // gitCwd is a path on the backend; it only names a folder here when no WSL conversion applies.
+     const initialPath = target === "local" ? gitCwd : null;
+-    const path = await pickFolder(initialPath ? { initialPath } : undefined).catch(() => {
++    const options = initialPath ? { initialPath } : undefined;
++    const path = await pickFolder(
++      echoBackendId ? { ...options, targetEnvironmentId: echoBackendId } : options,
++    ).catch(() => {
+       toastManager.add({ type: "error", title: gt`Couldn't open the folder picker` });
+       return null;
+     });
+     if (path === null) return;
++    if (
++      echoBackendId &&
++      echoFolderBackendId(environmentId, readPreparedConnection(environmentId)?.target) !== echoBackendId
++    ) {
++      return;
++    }
+     addFolderPaths([{ name: path, path }], target, draftKey);
+   };
+   const pickComposerFolderStable = useStableCallback(pickComposerFolder);
 diff --git a/apps/web/src/components/ChatView.tsx b/apps/web/src/components/ChatView.tsx
 --- a/apps/web/src/components/ChatView.tsx
 +++ b/apps/web/src/components/ChatView.tsx

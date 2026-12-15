@@ -61,12 +61,13 @@ import {
   formatSnoozedUntilLabel,
   acceptsActionReply,
   actionDecision,
-  canAskAboutDecision,
   canReopenAction,
   resolveRecommendedOptionId,
   type SnoozePreset,
 } from "./ActionView.logic";
 import { ActionDecisionPanel } from "./ActionDecisionPanel";
+import { useActionPermissions } from "./useActionPermissions";
+import { DeliverySource } from "./ActionContinuation";
 import { AskFirst, useActionSideChat } from "./AskFirst";
 import { EvidenceBlocks } from "./EvidenceBlocks";
 import { SnoozeMenu } from "./SnoozeMenu";
@@ -620,6 +621,7 @@ export function ActionDetailSurface({
   const submitting = useRef(false);
 
   const action = state.actions.get(actionId) ?? null;
+  const { canAsk, canSavePermission } = useActionPermissions(action);
   const sideChat = useActionSideChat({ actionId: action?.id ?? null });
 
   if (!action) {
@@ -649,6 +651,7 @@ export function ActionDetailSurface({
 
   const isOpen = action.status === "open";
   const decision = actionDecision(action);
+  const summary = actionDetailSummary(action);
   const recommendedOptionId = resolveRecommendedOptionId(action);
   const resolved = formatActionResolution(action);
   const statusPill = actionStatusPill(action);
@@ -878,9 +881,9 @@ export function ActionDetailSurface({
             </span>
 
             {space ? (
-              <span className="inline-flex items-center gap-1">
+              <span className="inline-flex min-w-0 max-w-full items-center gap-1">
                 <SpaceIcon space={space} size={14} />
-                <span>{space.name}</span>
+                <span className="wrap-anywhere">{space.name}</span>
               </span>
             ) : null}
           </div>
@@ -890,13 +893,14 @@ export function ActionDetailSurface({
             <h2 className="text-base leading-snug font-semibold tracking-[-0.014em] wrap-anywhere text-foreground">
               {action.ask}
             </h2>
-            {action.summary ? (
+            {summary ? (
               <p className="text-xs leading-relaxed whitespace-pre-wrap wrap-anywhere text-muted-foreground">
-                {actionDetailSummary(action)}
+                {summary}
               </p>
             ) : null}
           </div>
 
+          {decision === "delivery" && <DeliverySource action={action} />}
           <ActionImpact action={action} />
 
           {/* Links to Goal / Thread */}
@@ -942,12 +946,16 @@ export function ActionDetailSurface({
             </div>
           ) : null}
 
+          {isOpen && decision === "permission" && action.evidence.length > 0 && (
+            <EvidenceBlocks blocks={action.evidence} />
+          )}
           {/* Status / Decision Card */}
           {action.status === "open" ? (
             <div className="space-y-2.5 rounded-xl border border-border bg-card p-3">
               {decision ? (
                 <ActionDecisionPanel
                   action={action}
+                  canSavePermission={canSavePermission}
                   disabled={busy}
                   onChoose={(id) => void handleResolveOption(id)}
                   onOpenThread={() => {
@@ -984,8 +992,8 @@ export function ActionDetailSurface({
                           isRecommended ? "border-success/40 bg-success/5" : "border-border",
                         )}
                       >
-                        <span className="flex items-center gap-1.5 text-xs font-medium text-foreground">
-                          <span>{opt.label}</span>
+                        <span className="flex max-w-full flex-wrap items-center gap-1.5 text-xs font-medium text-foreground">
+                          <span className="min-w-0 wrap-anywhere">{opt.label}</span>
                           {isRecommended ? (
                             <span className="inline-flex items-center gap-0.5 text-2xs text-success-foreground">
                               <SparklesIcon className="size-3" />
@@ -994,7 +1002,9 @@ export function ActionDetailSurface({
                           ) : null}
                         </span>
                         {opt.hint ? (
-                          <span className="text-2xs text-muted-foreground">{opt.hint}</span>
+                          <span className="text-2xs wrap-anywhere text-muted-foreground">
+                            {opt.hint}
+                          </span>
                         ) : null}
                       </button>
                     );
@@ -1112,7 +1122,7 @@ export function ActionDetailSurface({
                 </div>
               ) : null}
 
-              {!decision && (
+              {canReopenAction(action) && (
                 <div className="flex flex-wrap items-center gap-1.5 pt-1">
                   {action.resolvedBy === "echo" ? (
                     <>
@@ -1172,7 +1182,7 @@ export function ActionDetailSurface({
           )}
 
           {/* Evidence */}
-          {action.evidence.length > 0 ? (
+          {action.evidence.length > 0 && !(isOpen && decision === "permission") ? (
             <section className="space-y-2">
               <h3 className="text-2xs font-medium text-muted-foreground">
                 Evidence ({action.evidence.length})
@@ -1183,11 +1193,7 @@ export function ActionDetailSurface({
 
           {/* Persisted Ask-first Q&A + Thread Side-Chat link */}
           {decision !== "manual" && (
-            <AskFirst
-              sideChat={sideChat}
-              readOnly={!isOpen || !canAskAboutDecision(decision)}
-              canAttach={false}
-            />
+            <AskFirst sideChat={sideChat} readOnly={!canAsk} canAttach={false} />
           )}
         </div>
       </ScrollArea>

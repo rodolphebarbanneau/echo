@@ -316,9 +316,14 @@ export class EvidenceResolver {
         const digest = await this.gateway.readThreadDigest(
           ref.environmentId,
           ref.threadId,
-          ref.maxChars ?? 6_000,
+          Math.max(1, Math.min(16_000, ref.maxChars ?? 6_000)),
+          ref.runId,
         );
-        if (digest.environmentId !== ref.environmentId || digest.threadId !== ref.threadId) {
+        if (
+          digest.environmentId !== ref.environmentId ||
+          digest.threadId !== ref.threadId ||
+          (ref.runId && digest.runId !== ref.runId)
+        ) {
           throw new Error("The worker returned evidence for another conversation.");
         }
         return {

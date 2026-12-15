@@ -4,6 +4,7 @@
  */
 import assert from "node:assert/strict";
 import * as Fs from "node:fs";
+import { checkNewSpacePicker, checkPendingPicker, checkProjectPicker } from "./folderPicker.ts";
 import { loadPlaywright } from "../../scripts/shared/browser.ts";
 import { BUILD_DIR } from "../../scripts/shared/paths.ts";
 import { createRequire } from "node:module";
@@ -215,6 +216,11 @@ async function exerciseWorkspaces() {
   }
   await button(page, "Create a workspace").click();
   const first = await create(page, "Desktop test one");
+  await checkProjectPicker(app!, page, temp);
+  await page.goBack();
+  await expectRoute(page, "/echo");
+  await checkNewSpacePicker(app!, page, temp, env.ECHO_HOME!, first.id);
+  await expectRoute(page, "/echo");
   const firstDraft = "Unsent planning question for workspace one";
   const secondDraft = "Unsent review question for workspace two";
   await checkDraft(page, "/echo", firstDraft, true);
@@ -321,8 +327,15 @@ async function exerciseWorkspaces() {
     page.getByRole("switch", { name: profileLabel, checked, disabled });
   const dialog = page.getByRole("alertdialog");
   await profiles(false, true).waitFor();
-  await page.getByRole("switch", { name: "Host this workspace on this computer" }).click();
-  await dialog.getByRole("button", { name: "Confirm" }).click();
+  await checkPendingPicker(app!, page, second.id, temp, async () => {
+    await page.getByRole("switch", { name: "Host this workspace on this computer" }).click();
+    await dialog.getByRole("button", { name: "Confirm" }).click();
+    await profiles(false).waitFor();
+    await page.waitForFunction(
+      (id) => !window.desktopBridge!.getLocalEnvironmentBootstraps().some((host) => host.id === id),
+      "echo:" + second.id,
+    );
+  });
   await profiles(false).click();
   await dialog.getByRole("button", { name: "Cancel" }).click();
   await profiles(false).click();

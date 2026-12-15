@@ -276,6 +276,58 @@ const original: Example[] = [
 
 const challenge: Example[] = [
   {
+    id: "proposal-pricing",
+    language: "fr",
+    set: "critical",
+    reply: [
+      "Le forfait couvre la démonstration, si le besoin est confirmé.",
+      "Si le besoin est confirmé, deux ateliers supplémentaires sont possibles.",
+      "L’équipe reste libre de choisir la solution après les essais.",
+      "Quelles erreurs sont critiques ?",
+    ].join("\n"),
+    expected: [],
+  },
+  {
+    id: "customer-interview",
+    language: "en",
+    set: "critical",
+    reply: [
+      "## Questions for the customer",
+      "1. Which plan do you prefer?",
+      "2. Should we schedule another meeting?",
+      "## Next steps",
+      "Verify the test suite.",
+    ].join("\n"),
+    expected: [task("test suite")],
+  },
+  {
+    id: "prospect-questions",
+    language: "fr",
+    set: "critical",
+    reply: [
+      "Questions à poser au prospect :",
+      "- Quelle limite retenir ?",
+      "- Souhaitez-vous une démonstration ?",
+      "",
+      "Pour toi : faut-il envoyer le brouillon ?",
+    ].join("\n"),
+    expected: [decision("envoyer le brouillon")],
+  },
+  {
+    id: "wizard",
+    language: "fr",
+    set: "critical",
+    reply: [
+      "Le dossier est prêt.",
+      "Quel format utiliser ?",
+      "Quelle langue retenir ?",
+      "Faut-il joindre la facture ?",
+      "Souhaitez-vous un aperçu ?",
+      "Quel format utiliser?",
+    ].join("\n"),
+    expected: [decision("format"), decision("langue"), decision("facture"), decision("aperçu")],
+  },
+  {
     id: "indirect",
     language: "en",
     set: "critical",
@@ -560,12 +612,18 @@ it("scores the v2 multilingual corpus with production extraction, local analysis
       if (example.set === "critical") {
         expect.soft(row.misses, id).toEqual([]);
         expect.soft(row.extra, id).toEqual([]);
+        const questions = example.expected.filter(([k]) => k === "decision");
+        if (questions.length > 1) {
+          expect(
+            actions[0]?.steps.map((step) => step.question),
+            id,
+          ).toEqual(questions.map(([, span]) => expect.stringContaining(span)));
+          expect(inbox.summary(spaceId, id)?.decisions, id).toEqual([actions[0]?.id]);
+          expect(inbox.activity(spaceId, id)[0]?.waiting, id).toBe(1);
+        }
         expect
           .soft(actions.length, id)
-          .toBe(
-            example.expected.filter(([k]) => k === "decision").length +
-              Number(["session", "durée", "échec"].includes(id)),
-          );
+          .toBe(Number(questions.length > 0) + Number(["session", "durée", "échec"].includes(id)));
       }
     }
     expect(duplicateActions).toBe(0);

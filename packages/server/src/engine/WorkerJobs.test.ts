@@ -13,7 +13,7 @@ import { OrchestrationDatabase } from "../persistence/OrchestrationDatabase.ts";
 import { OrchestrationStore } from "../persistence/OrchestrationStore.ts";
 import { computeCommandApprovalDigest } from "../proof/CheckVerifier.ts";
 import { epochMillis, isoAt, nowIso } from "../time.ts";
-import { JOB_TIMEOUT_MS, WorkerJobs, type JobKind } from "./WorkerJobs.ts";
+import { JOB_TIMEOUT_MS, WorkerJobPausedError, WorkerJobs, type JobKind } from "./WorkerJobs.ts";
 
 const environmentId = "worker" as EnvironmentId;
 const projectId = "project" as ProjectId;
@@ -271,6 +271,184 @@ describe("WorkerJobs leases", () => {
     await vi.advanceTimersByTimeAsync(1_000);
     expect(signals[0]!.aborted).toBe(true);
     expect(h.row("verification").state).not.toBe("running");
+    expect(h.blocked).not.toHaveBeenCalled();
+  });
+});
+
+describe("WorkerJobs pause and stop controls", () => {
+  it("holds new work on pause while allowing an active job to finish and commit", async () => {
+    const first = Promise.withResolvers<() => void>();
+    const commitFirst = vi.fn();
+    const commitSecond = vi.fn();
+    let calls = 0;
+    const h = fixture(async (job) => {
+      calls += 1;
+      if (job.kind === "verification") return first.promise;
+      return commitSecond;
+    });
+    const owner = h.store.getThreadAssignment(environmentId, threadId)!;
+    h.start("verification");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(calls).toBe(1);
+
+    // Pause holds newly enqueued jobs but does not abort the active verification job.
+    h.store.setAutomationPause("user", "pause_1");
+    h.jobs.enqueue("review", h.event, h.space.id, owner.revision);
+    h.jobs.pump();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(calls).toBe(1);
+    expect(h.row("review")).toMatchObject({ state: "pending", attempts: 0 });
+
+    first.resolve(commitFirst);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(commitFirst).toHaveBeenCalledTimes(1);
+    expect(h.row("verification")).toMatchObject({ state: "finished", attempts: 1, error: null });
+    expect(h.row("review")).toMatchObject({ state: "pending", attempts: 0 });
+
+    // Resuming immediately starts the held review job.
+    h.store.setAutomationPause("user", null);
+    h.jobs.pump();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(calls).toBe(2);
+    expect(commitSecond).toHaveBeenCalledTimes(1);
+    expect(h.row("review")).toMatchObject({ state: "finished", attempts: 1, error: null });
+  });
+
+  it("defers a claimed job when pause arrives before execution without spending an attempt", async () => {
+    const run = vi.fn(async () => () => {});
+    const h = fixture(run);
+    h.start("review");
+    // Pause before the execute() microtask invokes run().
+    h.store.setAutomationPause("user", "pause_race");
+    await vi.advanceTimersByTimeAsync(1);
+
+    expect(run).not.toHaveBeenCalled();
+    expect(h.row("review")).toMatchObject({ state: "pending", attempts: 0, error: null });
+    expect(h.blocked).not.toHaveBeenCalled();
+
+    h.store.setAutomationPause("user", null);
+    h.jobs.pump();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(run).toHaveBeenCalledTimes(1);
+    expect(h.row("review")).toMatchObject({ state: "finished", attempts: 1, error: null });
+  });
+
+  it("restarts paused failures immediately on resume without spending the final attempt", async () => {
+    const inflight = Promise.withResolvers<() => void>();
+    const commit = vi.fn();
+    let calls = 0;
+    const h = fixture(async () => {
+      calls += 1;
+      if (calls === 1) throw new Error("transient network error");
+      if (calls === 2) return inflight.promise;
+      return commit;
+    });
+
+    // Attempt 1 fails transiently -> 15s backoff, attempts = 1.
+    h.start("review");
+    await vi.advanceTimersByTimeAsync(1);
+    expect(h.row("review")).toMatchObject({
+      state: "pending",
+      attempts: 1,
+      error: "retry_pending",
+    });
+
+    // Attempt 2 starts after backoff, then hits a pause error.
+    await vi.advanceTimersByTimeAsync(15_000);
+    h.jobs.pump();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(calls).toBe(2);
+    expect(h.row("review")).toMatchObject({ state: "running", attempts: 2 });
+
+    h.store.setAutomationPause("user", "pause_2");
+    inflight.reject(new WorkerJobPausedError({ message: "Automation is paused." }));
+    await vi.advanceTimersByTimeAsync(1);
+
+    expect(h.blocked).not.toHaveBeenCalled();
+    expect(h.row("review")).toMatchObject({ state: "pending", attempts: 1, error: null });
+    expect(Date.parse(h.row("review").dueAt)).toBeLessThanOrEqual(epochMillis());
+
+    // Resume restarts immediately (without a 15s backoff) and succeeds on its remaining attempt.
+    h.store.setAutomationPause("user", null);
+    h.jobs.pump();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(calls).toBe(3);
+    expect(commit).toHaveBeenCalledTimes(1);
+    expect(h.row("review")).toMatchObject({ state: "finished", attempts: 2, error: null });
+    expect(h.blocked).not.toHaveBeenCalled();
+  });
+
+  it("recovers without spending an attempt when resume races a paused rejection", async () => {
+    const inflight = Promise.withResolvers<() => void>();
+    const commit = vi.fn();
+    let calls = 0;
+    const h = fixture(async () => {
+      calls += 1;
+      if (calls === 1) return inflight.promise;
+      return commit;
+    });
+
+    h.start("review");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(calls).toBe(1);
+
+    // Pause rejected the run, and resume cleared automationPause before catch() ran.
+    h.store.setAutomationPause("user", "pause_brief");
+    inflight.reject(new WorkerJobPausedError({ message: "Automation is paused." }));
+    h.store.setAutomationPause("user", null);
+    await vi.advanceTimersByTimeAsync(1);
+
+    expect(calls).toBe(2);
+    expect(commit).toHaveBeenCalledTimes(1);
+    expect(h.row("review")).toMatchObject({ state: "finished", attempts: 1, error: null });
+  });
+
+  it("aborts active jobs on interrupt and lets an immediate resume restart cleanly without spending an attempt", async () => {
+    const signals: AbortSignal[] = [];
+    const stalled = Promise.withResolvers<() => void>();
+    const resumed = Promise.withResolvers<() => void>();
+    const staleCommit = vi.fn();
+    const freshCommit = vi.fn();
+    const h = fixture((_job, _event, signal) => {
+      signals.push(signal);
+      // First run ignores abort until settled manually later; second run finishes cleanly.
+      return signals.length === 1 ? stalled.promise : resumed.promise;
+    });
+
+    h.start("verification");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(signals).toHaveLength(1);
+    expect(h.row("verification")).toMatchObject({ state: "running", attempts: 1, generation: 1 });
+
+    // Stop all interrupts the running job and frees the slot immediately.
+    h.store.setAutomationPause("user", "stop_1");
+    h.jobs.interrupt();
+    expect(signals[0]!.aborted).toBe(true);
+    expect(h.row("verification")).toMatchObject({
+      state: "pending",
+      attempts: 0,
+      generation: 2,
+      error: null,
+    });
+
+    // Resume immediately before the interrupted run settles.
+    h.store.setAutomationPause("user", null);
+    h.jobs.pump();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(signals).toHaveLength(2);
+    expect(signals[1]!.aborted).toBe(false);
+    expect(h.row("verification")).toMatchObject({ state: "running", attempts: 1, generation: 3 });
+
+    // Even if the stale first run later resolves, it cannot commit or evict the active second run.
+    stalled.resolve(staleCommit);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(staleCommit).not.toHaveBeenCalled();
+    expect(h.row("verification")).toMatchObject({ state: "running", attempts: 1, generation: 3 });
+
+    resumed.resolve(freshCommit);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(freshCommit).toHaveBeenCalledTimes(1);
+    expect(h.row("verification")).toMatchObject({ state: "finished", attempts: 1, error: null });
     expect(h.blocked).not.toHaveBeenCalled();
   });
 });

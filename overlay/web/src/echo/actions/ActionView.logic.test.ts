@@ -11,7 +11,12 @@ import type {
 import {
   acceptsActionReply,
   actionDecision,
+  actionQuestions,
+  canAskAboutAction,
   canAskAboutDecision,
+  canUseActionSideChat,
+  canSaveActionRule,
+  deliverySource,
   describeActionEffect,
   canReopenAction,
   canBeginAction,
@@ -63,6 +68,196 @@ function makeAction(id: string, overrides: Partial<Action> = {}): Action {
 }
 
 describe("ActionView.logic", () => {
+  it("keeps the original question alongside each saved response in grouped worker history", () => {
+    const action = makeAction("group", {
+      kind: "input",
+      status: "resolved",
+      steps: [
+        { id: "item_abc", kind: "text", heading: "Question 1", question: "Quel sujet ?" },
+        { id: "item_xyz", kind: "text", heading: "Question 2", question: "Quelle date ?" },
+      ],
+      resolution: { answers: { item_xyz: "Lundi", item_abc: "Planning" } },
+    });
+    expect(formatResolvedAnswers(action)).toEqual([
+      { id: "item_abc", heading: "Quel sujet ?", answer: "Planning" },
+      { id: "item_xyz", heading: "Quelle date ?", answer: "Lundi" },
+    ]);
+  });
+
+  it("shows a verified worker excerpt once while preserving details that add context", () => {
+    const request = makeAction("question", {
+      kind: "input",
+      ask: "Quel sujet faut-il traiter en premier ?",
+      summary: "Préparation · Les objectifs sont prêts.\n\nIl manque la date.",
+      evidence: [
+        {
+          kind: "excerpt",
+          title: "Préparation",
+          markdown: "Les objectifs sont prêts. Il manque la date.",
+          provenance: { source: "t3_thread", readAt: "2026-05-11T10:00:00.000Z" as IsoDateTime },
+        },
+      ],
+    });
+    expect(actionDetailSummary(request)).toBe("");
+    expect(actionDetailSummary({ ...request, summary: request.ask })).toBe("");
+    const context = request.summary + " La réunion a lieu lundi.";
+    expect(actionDetailSummary({ ...request, summary: context })).toBe(context);
+    expect(actionDetailSummary({ ...request, evidence: [] })).toBe(request.summary);
+  });
+
+  it("omits serialized step lines and repeated approval titles or commands on persisted Actions", () => {
+    const steps = [
+      {
+        id: "target",
+        kind: "choice" as const,
+        heading: "Target",
+        question: "Which environment?",
+        choices: [{ label: "Staging" }, { label: "Production" }],
+      },
+      {
+        id: "region",
+        kind: "text" as const,
+        heading: "Region",
+        question: "Which region?",
+      },
+    ];
+    const persistedInput = makeAction("persisted-input", {
+      source: "t3_request",
+      kind: "input",
+      ask: "Target",
+      summary: "[Target] Which environment?\n[Region] Which region?",
+      steps,
+    });
+    expect(actionDetailSummary(persistedInput)).toBe("");
+    expect(
+      actionDetailSummary({
+        ...persistedInput,
+        summary: "Window closes at 18:00.\n\n[Target] Which environment?\n[Region] Which region?",
+      }),
+    ).toBe("Window closes at 18:00.");
+    expect(
+      actionDetailSummary({
+        ...persistedInput,
+        steps: [steps[0]!],
+        summary: "Which environment?",
+      }),
+    ).toBe("");
+
+    const longCommand =
+      "pnpm --filter @echo/server exec vitest run src/engine/WorkerDecisions.test.ts src/engine/WorkerReport.test.ts --reporter=verbose --bail=1 --pool=threads";
+    const persistedApproval = makeAction("persisted-approval", {
+      source: "t3_request",
+      kind: "approval",
+      ask: longCommand.slice(0, 140),
+      summary: `${longCommand}\n\nVerify engine regressions.`,
+      evidence: [
+        {
+          kind: "command",
+          where: "Worker",
+          command: longCommand,
+          provenance: { source: "t3_command", readAt: "2026-05-11T10:00:00.000Z" as IsoDateTime },
+        },
+      ],
+    });
+    expect(actionDetailSummary(persistedApproval)).toBe("Verify engine regressions.");
+    expect(actionDetailSummary({ ...persistedApproval, summary: longCommand })).toBe("");
+    expect(
+      actionDetailSummary({
+        ...persistedApproval,
+        ask: "Run tests",
+        summary: `Run tests\n\n${longCommand}`,
+      }),
+    ).toBe("");
+
+    const multiParagraphCommand = 'echo "step 1"\n\necho "step 2"';
+    expect(
+      actionDetailSummary({
+        ...persistedApproval,
+        ask: "Run multi-step script",
+        summary: `${multiParagraphCommand}\n\nCheck both stages.`,
+        evidence: [
+          {
+            kind: "command",
+            where: "Worker",
+            command: multiParagraphCommand,
+            provenance: {
+              source: "t3_command",
+              readAt: "2026-05-11T10:00:00.000Z" as IsoDateTime,
+            },
+          },
+        ],
+      }),
+    ).toBe("Check both stages.");
+
+    const longPrompt =
+      "Allow the worker to update the staging deployment manifest in eu-west-1 and rotate the webhook signing key before restarting the background queues?";
+    expect(
+      actionDetailSummary({
+        ...persistedApproval,
+        ask: longPrompt.slice(0, 140),
+        summary: `${longPrompt}\n\nNeeded before cutover.`,
+        evidence: [
+          {
+            kind: "command",
+            where: "Worker",
+            command: "kubectl apply -f staging.yaml",
+            provenance: {
+              source: "t3_command",
+              readAt: "2026-05-11T10:00:00.000Z" as IsoDateTime,
+            },
+          },
+        ],
+      }),
+    ).toBe(`${longPrompt}\n\nNeeded before cutover.`);
+  });
+
+  it("distinguishes questions from permissions and does not offer automation for external requests", () => {
+    const spaceId = "space" as NonNullable<Action["spaceId"]>;
+    const question = makeAction("question", { spaceId, kind: "input" });
+    expect(canAskAboutAction(question)).toBe(true);
+    expect(canSaveActionRule(question)).toBe(false);
+    expect(actionQuestions(question)).toEqual(["What information do you need from me, and why?"]);
+    expect(actionQuestions({ ...question, status: "resolved" })).toEqual([]);
+    expect(canSaveActionRule(makeAction("repeatable", { spaceId }))).toBe(true);
+    expect(canSaveActionRule(makeAction("worker", { spaceId, source: "t3_request" }))).toBe(false);
+    expect(canAskAboutAction(makeAction("failure", { spaceId, kind: "failed" }))).toBe(false);
+  });
+
+  it("routes an unconfirmed delivery back to the original Action without sending another note", () => {
+    const original = makeAction("original", { status: "resolved" });
+    const notice = makeAction("failed", {
+      source: "engine",
+      kind: "failed",
+      dedupeKey: "delivery:123",
+      sourceRef: original.id,
+      options: [
+        { id: "inspect_delivery", label: "Check outcome" },
+        { id: "dismiss", label: "Close" },
+      ],
+    });
+    expect(deliverySource(notice, new Map([[original.id, original]]))).toBe(original);
+    expect(deliverySource(notice, new Map())).toBeNull();
+    expect(actionQuestions(notice)).toEqual([]);
+    expect(canSaveActionRule(notice)).toBe(false);
+    expect(acceptsActionReply(notice, { note: "yes" })).toBe(false);
+    expect(acceptsActionReply(notice, { optionId: "inspect_delivery" })).toBe(true);
+    expect(acceptsActionReply(notice, { optionId: "dismiss" })).toBe(true);
+  });
+
+  it("only exposes consent scopes the provider actually offered", () => {
+    const permission = makeAction("request", {
+      source: "t3_request",
+      options: ["approve", "acceptForSession", "cancel"].map((id) => ({ id, label: id })),
+    });
+    expect(acceptsActionReply(permission, { optionId: "acceptForSession" })).toBe(true);
+    expect(acceptsActionReply(permission, { optionId: "cancel" })).toBe(true);
+    expect(acceptsActionReply(permission, { optionId: "acceptAlways" })).toBe(false);
+    expect(acceptsActionReply(permission, { optionId: "reject" })).toBe(false);
+    expect(actionDecision({ ...permission, options: [{ id: "other", label: "Other" }] })).toBe(
+      "native",
+    );
+  });
+
   it("only accepts explicit confirmation options for private setup", () => {
     for (const [dedupeKey, kind, alternate] of [
       ["handoff:a", "input", "blocked"],
@@ -274,6 +469,44 @@ describe("ActionView.logic", () => {
   });
 
   describe("explicit decisions", () => {
+    it("hides Undo and Reopen when the server has committed the answer", () => {
+      const saved = makeAction("saved", { status: "resolved", resolution: { note: "Proceed" } });
+      expect(canReopenAction(saved)).toBe(true);
+      expect(canReopenAction({ ...saved, deliveryId: "effect" })).toBe(false);
+      expect(canReopenAction({ ...saved, status: "dismissed", deliveryId: "effect" })).toBe(false);
+      const wake = makeAction("wake", {
+        status: "resolved",
+        source: "engine",
+        dedupeKey: "wake_delivery:root:attempt",
+      });
+      expect(canReopenAction(wake)).toBe(false);
+      expect(canReopenAction({ ...wake, status: "dismissed" })).toBe(true);
+      const goal = makeAction("goal", {
+        status: "resolved",
+        sourceRef: "goal_proposal:goal",
+        dedupeKey: "goal_proposal:goal",
+        resolution: { optionId: "accept_goal" },
+      });
+      expect(canReopenAction(goal)).toBe(false);
+      expect(canReopenAction({ ...goal, resolution: { optionId: "decline_goal" } })).toBe(true);
+      expect(canReopenAction({ ...goal, source: "t3_request", kind: "input" })).toBe(true);
+      expect(canReopenAction({ ...goal, sourceRef: "independent" })).toBe(true);
+    });
+
+    it("disables all clarification for a mixed Orchestrator wizard with a private step", () => {
+      const action = makeAction("mixed", {
+        kind: "input",
+        steps: [
+          { id: "region", kind: "text", heading: "Region", question: "Where?" },
+          { id: "code", kind: "secret", heading: "Sign in", question: "Use the worker" },
+        ],
+      });
+      expect(canAskAboutAction(action)).toBe(false);
+      expect(canUseActionSideChat(action)).toBe(false);
+      expect(actionQuestions(action)).toEqual([]);
+      expect(canAskAboutAction({ ...action, steps: action.steps.slice(0, 1) })).toBe(true);
+    });
+
     const suggested = {
       options: [
         { id: "approve", label: "Approve", recommended: true },

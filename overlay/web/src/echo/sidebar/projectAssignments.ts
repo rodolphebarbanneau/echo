@@ -16,6 +16,32 @@ export type PickerEnvironment = {
 export type PickerProject = SidebarT3Project & { environmentId: EnvironmentId; id: ProjectId };
 export type PickerThread = Pick<SidebarThreadShell, "id" | "environmentId" | "projectId">;
 
+/** A one-shot destination for the native folder browser, before a Space exists. */
+export interface SpaceFolderTarget {
+  readonly formId: string;
+  readonly environmentId: EnvironmentId;
+  readonly select: (project: PickerProject) => void;
+}
+
+/** Show a pending choice immediately, but only link projects in the live, eligible catalog. */
+export function spaceDraftRows(
+  catalog: readonly PickerProject[],
+  selected: ReadonlyMap<string, PickerProject>,
+  latest: string | null,
+) {
+  const rows = catalog.map((project) => {
+    const key = projectKey(project.environmentId, project.id);
+    return { key, project, checked: selected.has(key), available: true };
+  });
+  const confirmed = new Set(rows.filter((row) => row.checked).map((row) => row.key));
+  for (const [key, project] of selected) {
+    if (!confirmed.has(key)) rows.push({ key, project, checked: true, available: false });
+  }
+  const index = rows.findIndex((row) => row.key === latest);
+  if (index > 0) rows.unshift(...rows.splice(index, 1));
+  return rows;
+}
+
 /** Backing out to the root palette ends the assignment, even during the same session. */
 export function assignmentTarget(
   intent: CommandPaletteOpenIntent | null,

@@ -199,7 +199,7 @@ function permissions(
   guards: Array<() => void>,
 ): InspectionPage {
   const relativePath = args.relativePath as string | undefined;
-  const { grant, machine, orchestrator } = inspectFileAccess(
+  const { grant, policy, explicit, machine, orchestrator } = inspectFileAccess(
     deps.store,
     target,
     source,
@@ -208,7 +208,7 @@ function permissions(
   const project = isInspectionError(source)
     ? { status: source.status, reason: source.message }
     : { status: "available" };
-  const approved = grant && orchestrator.status === "available";
+  const approved = orchestrator.status === "available";
   guards.push(() => {
     const current = deps.store.getFileAccess(
       target.spaceId,
@@ -217,15 +217,18 @@ function permissions(
     );
     if (
       !deps.store.hasSpaceProject(target.spaceId, target.environmentId, target.projectId) ||
-      current?.revision !== grant?.revision
+      (current?.revision ?? null) !== (grant?.revision ?? null) ||
+      (current?.workspaceRoot ?? null) !== (grant?.workspaceRoot ?? null) ||
+      (current?.projectCreatedAt ?? null) !== (grant?.projectCreatedAt ?? null) ||
+      current?.explicit !== grant?.explicit
     )
       throw InspectionError.fromStatus(
         "inaccessible",
         "File access changed during this inspection.",
       );
   });
-  const all = approved && !relativePath ? grant.policy.locations : [];
-  const fingerprint = sha256Hex(JSON.stringify([target, grant?.revision, relativePath]));
+  const all = approved && !relativePath ? policy.locations : [];
+  const fingerprint = sha256Hex(JSON.stringify([target, grant?.revision ?? null, relativePath]));
   const start = offsetFor(args.cursor as string | undefined, fingerprint, all.length);
   const locations = all.slice(start, start + Number(args.limit ?? 10));
   while (jsonUtf8ByteLength(locations) > 12_000) locations.pop();
@@ -247,9 +250,11 @@ function permissions(
           writeFiles: false,
           files: {
             ...orchestrator,
-            source: "Space administrator and machine read grant",
+            source: explicit
+              ? "Space administrator and machine read grant"
+              : "Linked Project default and authorized machine",
             ...(approved && {
-              wholeProject: grant.policy.wholeProject,
+              wholeProject: policy.wholeProject,
               ...(!relativePath && { locations, totalLocations: all.length }),
             }),
           },
@@ -262,17 +267,49 @@ function permissions(
 async function readFile(
   deps: ToolServices,
   target: ProjectTarget,
-  source: InspectionSource,
   relativePath: string,
   cursor: string | undefined,
   guards: Array<() => void>,
 ): Promise<InspectionPage> {
+  // An unlink and relink during the lookup must not pin the new grant to an old folder.
+  const { spaceId, environmentId, projectId } = target;
+  const revision = deps.store.getFileAccess(spaceId, environmentId, projectId)?.revision;
+  const source = await inspectMember(deps.store, deps.gateway, target);
+  guards.push(() => source.ensureCurrent());
   const access = () => inspectFileAccess(deps.store, target, source, relativePath);
-  const { grant, orchestrator } = access();
-  if (!grant || orchestrator.status !== "available") return { ...orchestrator, items: [] };
+  let initial = access();
+  if (initial.grant?.revision !== revision)
+    throw InspectionError.fromStatus("inaccessible", "File access changed during this read.");
+  if (
+    initial.orchestrator.status === "available" &&
+    initial.grant &&
+    !initial.explicit &&
+    !initial.grant.workspaceRoot
+  ) {
+    source.ensureCurrent();
+    deps.store.pinDefaultFileAccess(
+      spaceId,
+      environmentId,
+      projectId,
+      initial.grant.revision,
+      source.project.workspaceRoot,
+      source.createdAt,
+    );
+    initial = access();
+  }
+  const { grant, explicit, orchestrator } = initial;
+  if (orchestrator.status !== "available") return { ...orchestrator, items: [] };
+  if (!grant?.workspaceRoot || grant.revision !== revision)
+    throw InspectionError.fromStatus("inaccessible", "File access changed during this read.");
   guards.push(() => {
     const current = access();
-    if (current.grant?.revision !== grant.revision || current.orchestrator.status !== "available")
+    if (
+      current.grant?.revision !== grant.revision ||
+      current.grant?.workspaceRoot !== grant.workspaceRoot ||
+      current.grant?.projectCreatedAt !== grant.projectCreatedAt ||
+      current.explicit !== explicit ||
+      current.orchestrator.status !== "available"
+    )
       throw InspectionError.fromStatus("inaccessible", "File access changed during this read.");
   });
   const raw = await source.readFile(relativePath);
@@ -309,21 +346,14 @@ export function createInspectionTools(deps: ToolServices) {
             "not_associated",
             "This Project is not linked to the Space.",
           );
+        const cursor = args.cursor as string | undefined;
+        if (name === "echo_read_file")
+          return readFile(deps, target, requireString(args, "relativePath"), cursor, guards);
         const open = name === "echo_inspect_access" ? inspectFileSource : inspectMember;
         const source = await open(store, gateway, target).catch(classifyInspectionError);
         if (!isInspectionError(source)) guards.push(() => source.ensureCurrent());
         if (name === "echo_inspect_access") return permissions(deps, target, source, args, guards);
         if (isInspectionError(source)) throw source;
-        const cursor = args.cursor as string | undefined;
-        if (name === "echo_read_file")
-          return readFile(
-            deps,
-            target,
-            source,
-            requireString(args, "relativePath"),
-            cursor,
-            guards,
-          );
         const shared = sharedProject(deps, target);
         const checked = new Map<ThreadId, number>();
         const canReadThread = (id: string) => {

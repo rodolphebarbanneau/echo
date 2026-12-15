@@ -415,12 +415,15 @@ export function createContextTools({
         : budgets && scopeId && policy
           ? budgets.getRemainingBudgets(scopeId, policy)
           : budgets && scopeId === null
-            ? Object.fromEntries(
-                store
-                  .listPolicies()
-                  .filter((p) => scopedSpaceIds.has(p.spaceId))
-                  .map((p) => [p.spaceId, budgets!.getRemainingBudgets(p.spaceId, p)]),
-              )
+            ? {
+                root: budgets.getRemainingBudgets(null, { budgets: store.getRootBudgets() }),
+                ...Object.fromEntries(
+                  store
+                    .listPolicies()
+                    .filter((p) => scopedSpaceIds.has(p.spaceId))
+                    .map((p) => [p.spaceId, budgets!.getRemainingBudgets(p.spaceId, p)]),
+                ),
+              }
             : null;
 
       const allWidgets = store.boards

@@ -3,6 +3,13 @@ import type { ActionStep, ActionStepChoice } from "@echo/contracts";
 export type StepDraft = { readonly text: string; readonly selected?: string };
 export type StepDrafts = Record<string, StepDraft>;
 
+/** A generated ordinal is already visible in the step indicator. Use the
+ * actual question so readers can find a particular decision in a group. */
+export function stepTitle(step: ActionStep): string {
+  const heading = step.heading.trim();
+  return !heading || /^Question\s+\d+$/iu.test(heading) ? step.question : heading;
+}
+
 export function choiceValue(choice: ActionStepChoice) {
   return choice.value ?? choice.label;
 }

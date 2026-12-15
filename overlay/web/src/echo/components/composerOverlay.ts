@@ -25,7 +25,9 @@ export function attachComposerOverlay(dock: HTMLElement | null) {
   // scrolled up, a Board restored from history, or a wizard on its first step.
   const follow = dock.hasAttribute("data-follow-replies") ? readingPane(scope) : null;
   const controls = dock.querySelector<HTMLElement>("[data-action-controls]");
-  let atEnd = true;
+  // A new Action starts at its question. Follow subsequent dock resizes only
+  // if the reader actually scrolled to the end of the evidence.
+  let atEnd = false;
   const rememberPosition = () => {
     if (follow) atEnd = follow.scrollHeight - follow.clientHeight - follow.scrollTop <= 2;
   };

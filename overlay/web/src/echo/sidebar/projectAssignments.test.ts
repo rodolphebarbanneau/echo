@@ -7,7 +7,8 @@ import type {
   SpaceId,
 } from "@echo/contracts";
 import { describe, expect, it } from "vite-plus/test";
-import { assignmentTarget, projectChoices } from "./projectAssignments";
+import { projectKey } from "./internalProjects";
+import { assignmentTarget, projectChoices, spaceDraftRows } from "./projectAssignments";
 
 const spaceId = "design" as SpaceId;
 const other = "studio" as SpaceId;
@@ -23,6 +24,29 @@ const env = {
 const addedAt = "2026-01-01T00:00:00.000Z" as IsoDateTime;
 
 describe("Space project assignment", () => {
+  it("keeps a picked folder checked through catalog sync without linking a hidden selection", () => {
+    const first = projectKey(local, id);
+    const second = projectKey(remote, id);
+    const picked = { ...project, environmentId: remote };
+    const selected = new Map([
+      [first, project],
+      [second, picked],
+    ]);
+    const pending = spaceDraftRows([project], selected, second);
+    expect(pending.map(({ key, checked, available }) => [key, checked, available])).toEqual([
+      [second, true, false],
+      [first, true, true],
+    ]);
+    const live = { ...picked, title: "Renamed" };
+    const synced = spaceDraftRows([project, live], selected, second);
+    expect(synced.map((row) => row.project)).toEqual([live, project]);
+    expect(synced.every((row) => row.checked && row.available)).toBe(true);
+    const removed = spaceDraftRows([live], selected, second);
+    expect(removed[1]).toMatchObject({ key: first, checked: true, available: false });
+    selected.delete(first);
+    expect(spaceDraftRows([live], selected, second)).toEqual([synced[0]]);
+  });
+
   it("only keeps the target while inside its Add project flow", () => {
     const intent = { kind: "add-project", spaceId } as const;
     const entry = {

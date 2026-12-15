@@ -1,4 +1,5 @@
 // oxlint-disable effecttsgo/global-timers -- Bound a single asynchronous lease and cancel provider work.
+import { isAutomationPausedError } from "../AutomationDispatches.ts";
 import * as Schema from "effect/Schema";
 import { AnalysisBudgetExceeded } from "./WorkerInference.ts";
 import type { FleetEvent, SpaceId } from "@echo/contracts";
@@ -6,6 +7,17 @@ import type { OrchestrationStore } from "../persistence/OrchestrationStore.ts";
 import { epochMillis, isoAt, nowIso } from "../time.ts";
 
 const isAnalysisBudgetExceeded = Schema.is(AnalysisBudgetExceeded);
+
+export class WorkerJobPausedError extends Schema.TaggedError<WorkerJobPausedError>()(
+  "WorkerJobPausedError",
+  { message: Schema.String },
+) {}
+
+export const isWorkerJobPausedError = Schema.is(WorkerJobPausedError);
+
+function isPausedError(error: unknown): boolean {
+  return isWorkerJobPausedError(error) || isAutomationPausedError(error);
+}
 
 /** Remote reads, analysis and review each finish or fail within this window. */
 export const JOB_TIMEOUT_MS = 30_000;
@@ -61,7 +73,23 @@ export class WorkerJobs {
   }
   stop() {
     this.stopped = true;
-    for (const controller of this.active.values()) controller.abort();
+    const controllers = [...this.active.values()];
+    this.active.clear();
+    for (const controller of controllers) controller.abort();
+  }
+  interrupt() {
+    // Fence every in-flight claim before aborting. A cancelled attempt must
+    // never exhaust the job or retire a fresh claim made just after resume.
+    if (this.db.isOpen) {
+      this.db
+        .prepare(`UPDATE worker_job SET state='pending', generation=generation+1,
+        due_at=?, attempts=max(0,attempts-1), error=NULL
+        WHERE kind IN (${kindParameters}) AND state='running'`)
+        .run(nowIso(), ...JOB_KINDS);
+    }
+    const controllers = [...this.active.values()];
+    this.active.clear();
+    for (const controller of controllers) controller.abort();
   }
   resume() {
     // This SQLite file has a single Master. A new process fences the former claims.
@@ -96,7 +124,7 @@ export class WorkerJobs {
     return JOB_TIMEOUT_MS + 2 * commands;
   }
   pump() {
-    if (this.stopped || !this.db.isOpen) return;
+    if (this.stopped || !this.db.isOpen || this.store.automationPause) return;
     const now = nowIso();
     const due = this.db
       .prepare(`WITH due AS (
@@ -105,6 +133,7 @@ export class WorkerJobs {
       ) SELECT * FROM due WHERE position=1 ORDER BY due_at,source_id LIMIT 128`)
       .all(...JOB_KINDS, now) as unknown as WorkerJob[];
     for (const job of due) {
+      if (this.stopped || !this.db.isOpen || this.store.automationPause) break;
       const key = job.kind + ":" + job.space_id;
       if (
         this.active.has(key) ||
@@ -148,7 +177,7 @@ export class WorkerJobs {
         controller,
         timeoutMs,
       ).finally(() => {
-        this.active.delete(key);
+        if (this.active.get(key) === controller) this.active.delete(key);
         this.pump();
       });
     }
@@ -169,6 +198,12 @@ export class WorkerJobs {
         job.generation,
       );
     return true;
+  }
+  private postponePaused(job: WorkerJob) {
+    this.db
+      .prepare(`UPDATE worker_job SET state='pending',generation=generation+1,due_at=?,attempts=max(0,attempts-1),error=NULL
+      WHERE kind=? AND source_id=? AND generation=? AND state='running'`)
+      .run(nowIso(), job.kind, job.source_id, job.generation);
   }
   authorized(job: WorkerJob, event: FleetEvent): boolean {
     if (this.stopped || !this.db.isOpen || !this.current(job, event)) return false;
@@ -217,24 +252,33 @@ export class WorkerJobs {
   ) {
     let timer: ReturnType<typeof setTimeout> | undefined;
     let ownershipCheck: ReturnType<typeof setInterval> | undefined;
+    let onAbort: (() => void) | undefined;
     try {
       const commit = await Promise.race([
         Promise.resolve().then(() => {
           if (!this.authorized(job, event)) throw new Error("obsolete_job");
+          if (this.store.automationPause)
+            throw new WorkerJobPausedError({ message: "Automation is paused." });
           return this.run(job, event, controller.signal);
         }),
         new Promise<never>((_, reject) => {
+          onAbort = () => reject(new Error("aborted"));
+          if (controller.signal.aborted) {
+            onAbort();
+            return;
+          }
+          controller.signal.addEventListener("abort", onAbort, { once: true });
           timer = setTimeout(() => {
-            controller.abort();
             reject(new Error("timeout"));
+            controller.abort();
           }, timeoutMs);
           timer.unref?.();
           // Don't keep remote reads active through an ownership change, archive,
           // or lease takeover. Commit also checks this synchronously.
           ownershipCheck = setInterval(() => {
             if (!this.authorized(job, event)) {
-              controller.abort();
               reject(new Error("obsolete_job"));
+              controller.abort();
             }
           }, 1000);
           ownershipCheck.unref?.();
@@ -270,6 +314,8 @@ export class WorkerJobs {
             .run(error.retryAt, job.kind, job.source_id, job.generation);
           if (updated.changes) this.blocked(job);
         });
+      } else if (this.store.automationPause || isPausedError(error)) {
+        this.postponePaused(job);
       } else if (job.attempts >= 2) this.fail(job);
       else
         this.db
@@ -278,6 +324,7 @@ export class WorkerJobs {
           )
           .run(isoAt(epochMillis() + 15_000), job.kind, job.source_id, job.generation);
     } finally {
+      if (onAbort) controller.signal.removeEventListener("abort", onAbort);
       clearInterval(ownershipCheck);
       clearTimeout(timer);
     }

@@ -65,9 +65,12 @@ export function prepareFileAccess(
     wholeProject: mode === "whole",
     locations: mode === "locations" ? locations : [],
   };
+  const rootMatches =
+    access.approvedRoot === access.workspaceRoot ||
+    (access.source === "default" && access.approvedRoot === null);
   if (
     access.orchestrator.status === "available" &&
-    access.approvedRoot === access.workspaceRoot &&
+    rootMatches &&
     access.policy.wholeProject === policy.wholeProject &&
     access.policy.locations.length === policy.locations.length &&
     policy.locations.every(

@@ -76,7 +76,7 @@ export function correctCandidates(
     )
       throw new Error("Choose a complete, safe excerpt from the worker's own prose.");
     const id = itemKey(kind, text);
-    if ([...keep, ...added].some((item) => itemKey(item.kind, item.text) === id))
+    if ([...keep, ...added].some((item) => item.id === id || itemKey(item.kind, item.text) === id))
       throw new Error("This obligation is already tracked.");
     added.push({ id, kind, text, origin: "analysis", offset: start + span.slice.indexOf(text) });
   }

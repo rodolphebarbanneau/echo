@@ -1,4 +1,5 @@
 import { msg } from "gt-react";
+import { PauseCircleIcon } from "lucide-react";
 import type { ReactNode } from "react";
 import type { ThreadId } from "@echo/contracts";
 import {
@@ -32,11 +33,13 @@ export function OrchestratorMetadata({
   threadId,
   layout,
   includeThreadAge = false,
+  automationPaused = false,
   children,
 }: {
   readonly threadId: ThreadId | null;
   readonly layout: SidebarRowLayout;
   readonly includeThreadAge?: boolean;
+  readonly automationPaused?: boolean;
   readonly children: RenderFields;
 }) {
   const { activeHostEnvironmentId } = useEcho();
@@ -47,18 +50,28 @@ export function OrchestratorMetadata({
       ? scopeThreadRef(activeHostEnvironmentId, threadId)
       : null,
   );
-  if (!thread || thread.archivedAt || thread.deletedAt) return children(null);
+  if (!thread || thread.archivedAt || thread.deletedAt) {
+    return children(
+      automationPaused && showStatus ? <SpaceOrchestratorStatus status="paused" /> : null,
+    );
+  }
   const activity = showAge ? (resolveThreadActivityTimestamp(thread) ?? undefined) : undefined;
   if (!showStatus) return children(null, activity);
-  return <ThreadStatus thread={thread}>{(status) => children(status, activity)}</ThreadStatus>;
+  return (
+    <ThreadStatus thread={thread} automationPaused={automationPaused}>
+      {(status) => children(status, activity)}
+    </ThreadStatus>
+  );
 }
 
 /** Use the same read watermark and pending sync flag as a native thread row. */
 function ThreadStatus({
   thread,
+  automationPaused,
   children,
 }: {
   readonly thread: EnvironmentThreadShell;
+  readonly automationPaused: boolean;
   readonly children: (status: ReactNode) => ReactNode;
 }) {
   const key = scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id));
@@ -69,7 +82,11 @@ function ThreadStatus({
     ids.has(thread.id),
   );
   const status = spaceStatus({ ...thread, lastVisitedAt }, pendingSync);
-  return children(status && <SpaceOrchestratorStatus status={status} thread={thread} />);
+  const effectiveStatus =
+    automationPaused && (status === null || status === "done") ? "paused" : status;
+  return children(
+    effectiveStatus && <SpaceOrchestratorStatus status={effectiveStatus} thread={thread} />,
+  );
 }
 
 // Match SidebarThreadRow's local status labels and tones. The icons, elapsed
@@ -114,7 +131,7 @@ export function SpaceOrchestratorStatus({
   status,
   thread,
 }: {
-  readonly status: SpaceStatus;
+  readonly status: SpaceStatus | "paused";
   readonly thread?: EnvironmentThreadShell;
 }) {
   const gt = useGT();
@@ -123,6 +140,21 @@ export function SpaceOrchestratorStatus({
     return (
       <span data-orchestrator-status={status}>
         <PendingSyncLabel />
+      </span>
+    );
+  }
+  if (status === "paused") {
+    const label = gt`Paused`;
+    return (
+      <span
+        data-orchestrator-status="paused"
+        title={gt`Automation paused`}
+        className="inline-flex min-w-0 items-center gap-1 font-medium text-warning-foreground"
+      >
+        <PauseCircleIcon aria-hidden className="size-3.5 shrink-0" />
+        <span data-card-label className="truncate">
+          {label}
+        </span>
       </span>
     );
   }

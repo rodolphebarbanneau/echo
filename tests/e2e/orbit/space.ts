@@ -71,6 +71,25 @@ export async function verifyOrbitSpaceView({ page, baseUrl }: E2eSession, seeded
   );
   await page.resize(1440, 900, false);
   await waitForOrbitFocus(page, "space");
+  // Clicking the Space breadcrumb from Space Board must return to Space Overview, not board.
+  await page.eval(
+    `window.dispatchEvent(new KeyboardEvent('keydown', { key: 'w', bubbles: true }))`,
+  );
+  assert(
+    await page.waitFor("Boolean(document.querySelector('[data-orbit-board-face]'))", 5_000),
+    "Space board did not open on desktop",
+  );
+  await page.eval(
+    `document.querySelector('.ob-crumb [data-echo-workspace="${seeded.spaceId}"]')?.click()`,
+  );
+  assert(
+    await page.waitFor(
+      `Boolean(document.querySelector('[data-orbit-space-view]')) && !document.querySelector('[data-orbit-board-face]') && !location.search`,
+      5_000,
+    ),
+    "Space breadcrumb from Space Board did not return to Space Overview",
+  );
+  await waitForOrbitFocus(page, "space");
 
   // Verify Space View uses the exact same centered top .ob-hd hero as Root/Cluster, has no snoozed subtitle,
   // focuses the lead action mark on the left, and keeps right content cleanly below the hero.
@@ -223,6 +242,34 @@ export async function verifyOrbitGoalView(
     returnedToGoalsTab,
     "Clicking '← Goals' from Goal View did not return to Space View on the Goals tab",
   );
+  // Using the Space breadcrumb from Goal Overview or Goal Board must preserve the Goals tab on Space Overview.
+  for (const fromBoard of [false, true]) {
+    await page.eval(`document.querySelector('#obList .ob-row')?.click()`);
+    assert(
+      await page.waitFor(`Boolean(document.querySelector('[data-orbit-goal-view]'))`, 6_000),
+      "Could not reopen Goal View to verify Space breadcrumb return",
+    );
+    if (fromBoard) {
+      await page.eval(
+        `window.dispatchEvent(new KeyboardEvent('keydown', { key: 'w', bubbles: true }))`,
+      );
+      assert(
+        await page.waitFor(`Boolean(document.querySelector('[data-orbit-board-face]'))`, 5_000),
+        "Pressing 'W' on Goal View did not open Goal Board",
+      );
+    }
+    await page.eval(
+      `document.querySelector('.ob-crumb [data-echo-workspace]:not([data-echo-workspace="root"])')?.click()`,
+    );
+    const breadcrumbReturnedToGoals = await page.waitFor(
+      `Boolean(document.querySelector('[data-orbit-space-view]')) && !document.querySelector('[data-orbit-board-face]') && new URLSearchParams(location.search).get('tab') === 'goals' && Boolean(document.querySelector('[data-orbit-space-view] [role="tab"][aria-selected="true"]')?.textContent?.includes('Goals'))`,
+      6_000,
+    );
+    assert(
+      breadcrumbReturnedToGoals,
+      `Clicking Space breadcrumb from Goal ${fromBoard ? "Board" : "Overview"} did not preserve the Goals tab on Space Overview`,
+    );
+  }
   await sleep(200);
 }
 
@@ -317,4 +364,23 @@ export async function verifyOrbitActionStage(
   );
   await verifyOrbitPath(page, "action");
   await page.shot("e2e-15g-orbit-action");
+  // Action Stage breadcrumbs must return to Space Overview and parent Cluster Overview, not boards.
+  await page.eval(
+    `document.querySelector('.ob-crumb [data-echo-workspace]:not([data-echo-workspace="root"])')?.click()`,
+  );
+  assert(
+    await page.waitFor(
+      `Boolean(document.querySelector('[data-orbit-space-view]')) && !document.querySelector('[data-orbit-board-face]') && !location.search`,
+      6_000,
+    ),
+    "Space breadcrumb from Action Stage did not open Space Overview",
+  );
+  await page.eval(`document.querySelector('.ob-crumb .ob-crumb-parent')?.click()`);
+  assert(
+    await page.waitFor(
+      `Boolean(document.querySelector('[data-echo-orbit-view][data-orbit-level="cluster"] [data-orbit-canvas]')) && !document.querySelector('[data-orbit-board-face]')`,
+      6_000,
+    ),
+    "Parent group breadcrumb did not open Cluster Overview",
+  );
 }

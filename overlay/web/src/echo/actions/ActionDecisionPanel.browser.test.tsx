@@ -6,10 +6,15 @@ import type {
   ProjectId,
   ThreadId,
 } from "@echo/contracts";
+import { useRef, useState } from "react";
 import { expect, it, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
 import { render } from "../../../test/render";
 import { ActionDecisionPanel } from "./ActionDecisionPanel";
+import { ActionImpactDetails } from "./ActionImpact";
+import { initialStepDrafts, stepAnswers, type StepDrafts } from "./actionSteps";
+import { StepWizard } from "./StepWizard";
+import { useStepWizard } from "./useStepWizard";
 
 const action: Action = {
   id: "handoff" as ActionId,
@@ -94,6 +99,113 @@ it("offers both native permission decisions without choosing a default", async (
   expect(choose).toHaveBeenCalledExactlyOnceWith("reject");
 });
 
+it("shows the worker mode and its scope on the launch approval", async () => {
+  const effect = {
+    kind: "launch_thread",
+    environmentId: "root" as EnvironmentId,
+    projectId: "test" as ProjectId,
+    purpose: "work",
+    prompt: "Review this change",
+  } as const;
+  const approval = (runtimeMode?: "full-access") => (
+    <ActionImpactDetails
+      environments={new Map()}
+      projects={[]}
+      threads={[]}
+      action={{
+        ...action,
+        source: "orchestrator",
+        effect,
+        options: [
+          {
+            id: "approve",
+            label: "Start",
+            effect: runtimeMode ? { ...effect, runtimeMode } : effect,
+          },
+        ],
+      }}
+    />
+  );
+  await using screen = await render(approval("full-access"));
+  await expect.element(screen.getByText("Full access")).toBeVisible();
+  await expect.element(screen.getByText(/Allow commands and edits without prompts/)).toBeVisible();
+  await screen.rerender(approval());
+  await expect.element(screen.getByText("Auto-accept edits")).toBeVisible();
+});
+
+it("confirms permanent permission and preserves the exact provider choice", async () => {
+  const choose = vi.fn();
+  const permission: Action = {
+    ...action,
+    source: "t3_workflow",
+    threadId: "worker" as ThreadId,
+    effect: null,
+    evidence: [
+      {
+        kind: "command",
+        command: "npm run check",
+        where: "Worker",
+        provenance: { source: "t3_command", readAt: action.createdAt },
+      },
+    ],
+    options: [
+      { id: "acceptForSession", label: "This session" },
+      {
+        id: "acceptAlways",
+        label: "Save this permission",
+        hint: "Applies across projects",
+        recommended: true,
+      },
+      { id: "cancel", label: "Cancel task" },
+    ],
+  };
+  await using screen = await render(
+    <ActionDecisionPanel
+      action={permission}
+      disabled={false}
+      onChoose={choose}
+      onOpenThread={vi.fn()}
+    />,
+  );
+  await expect.element(screen.getByRole("button", { name: /Save this permission/ })).toBeDisabled();
+  await expect.element(screen.getByRole("button", { name: /This session/ })).toBeEnabled();
+  await screen.rerender(
+    <ActionDecisionPanel
+      action={permission}
+      disabled={false}
+      canSavePermission
+      onChoose={choose}
+      onOpenThread={vi.fn()}
+    />,
+  );
+  await userEvent.keyboard("2{Enter}");
+  expect(choose).not.toHaveBeenCalled();
+  await expect.element(screen.getByText("Applies across projects")).toBeVisible();
+  await screen.getByRole("button", { name: /Save this permission/ }).click();
+  await expect.element(page.getByRole("alertdialog")).toBeVisible();
+  await expect.element(page.getByRole("alertdialog").getByText("npm run check")).toBeVisible();
+  await expect
+    .element(page.getByRole("alertdialog").getByText("Applies across projects"))
+    .toBeVisible();
+  await expect.element(page.getByRole("button", { name: "Go back" })).toHaveFocus();
+  await userEvent.keyboard("{Enter}");
+  await expect.element(page.getByRole("alertdialog")).not.toBeInTheDocument();
+  expect(choose).not.toHaveBeenCalled();
+  await screen.getByRole("button", { name: /Save this permission/ }).click();
+  await expect.element(page.getByRole("button", { name: "Go back" })).toHaveFocus();
+  await userEvent.keyboard("{Tab}");
+  await expect
+    .element(page.getByRole("button", { name: "Always allow", exact: true }))
+    .toHaveFocus();
+  await userEvent.keyboard("{Enter}");
+  await expect.element(page.getByRole("alertdialog")).not.toBeInTheDocument();
+  expect(choose).toHaveBeenCalledExactlyOnceWith("acceptAlways");
+  await screen.getByRole("button", { name: /This session/ }).click();
+  expect(choose).toHaveBeenLastCalledWith("acceptForSession");
+  await screen.getByRole("button", { name: /Cancel task/ }).click();
+  expect(choose).toHaveBeenLastCalledWith("cancel");
+});
+
 it("routes a private request to the worker without exposing an Echo reply field", async () => {
   const open = vi.fn();
   const choose = vi.fn();
@@ -112,4 +224,113 @@ it("routes a private request to the worker without exposing an Echo reply field"
   await page.getByRole("button", { name: "Open worker thread" }).click();
   expect(open).toHaveBeenCalledOnce();
   expect(choose).not.toHaveBeenCalled();
+});
+
+function StepWizardHarness({
+  target,
+  variant = "default",
+}: {
+  readonly target: Action;
+  readonly variant?: "default" | "orbit";
+}) {
+  const [question, setQuestion] = useState("");
+  const [answer, setAnswer] = useState("");
+  const [stepIndex, setStepIndex] = useState(0);
+  const [stepDrafts, setStepDrafts] = useState<StepDrafts>(() => initialStepDrafts(target.steps));
+  const inputRef = useRef<HTMLTextAreaElement>(null);
+  const wizard = useStepWizard(
+    target,
+    {
+      question,
+      setQuestion,
+      clearSentQuestion: () => {},
+      answer,
+      setAnswer,
+      steps: stepAnswers(target.steps, stepDrafts),
+      stepDrafts,
+      setStepDrafts,
+      stepIndex,
+      setStepIndex,
+      clearAnswer: () => {
+        setAnswer("");
+        setStepDrafts({});
+        setStepIndex(0);
+      },
+      inputRef,
+    },
+    false,
+    async () => {},
+  );
+  return (
+    <StepWizard
+      wizard={wizard}
+      variant={variant}
+      environmentId={target.environmentId}
+      threadId={target.threadId}
+    />
+  );
+}
+
+it("hides a duplicate single-step heading in Orbit while keeping distinct questions and help visible", async () => {
+  const singleStepSameTitle: Action = {
+    ...action,
+    kind: "input",
+    ask: "Should I book a flight?",
+    options: [],
+    effect: null,
+    steps: [
+      {
+        id: "flight",
+        kind: "choice",
+        heading: "Question 1",
+        question: "Should I book a flight?",
+        allowCustomAnswer: false,
+        choices: [{ label: "Yes" }, { label: "No" }],
+      },
+    ],
+  };
+  await using screen = await render(
+    <StepWizardHarness key="same" target={singleStepSameTitle} variant="orbit" />,
+  );
+  const sameHeading = screen.getByRole("heading", { level: 3, name: "Should I book a flight?" });
+  await expect.element(sameHeading).toHaveClass("sr-only");
+  await expect.element(screen.getByRole("radio", { name: /Yes/ })).toBeVisible();
+
+  const singleStepWithHelp: Action = {
+    ...singleStepSameTitle,
+    steps: [{ ...singleStepSameTitle.steps[0]!, help: "The train takes two hours." }],
+  };
+  await screen.rerender(
+    <StepWizardHarness key="help" target={singleStepWithHelp} variant="orbit" />,
+  );
+  await expect
+    .element(screen.getByRole("heading", { level: 3, name: "Should I book a flight?" }))
+    .toHaveClass("sr-only");
+  await expect.element(screen.getByText("The train takes two hours.")).toBeVisible();
+
+  const singleStepDistinctTitle: Action = {
+    ...singleStepSameTitle,
+    ask: "Travel mode",
+  };
+  await screen.rerender(
+    <StepWizardHarness key="distinct" target={singleStepDistinctTitle} variant="orbit" />,
+  );
+  const distinctHeading = screen.getByRole("heading", {
+    level: 3,
+    name: "Should I book a flight?",
+  });
+  await expect.element(distinctHeading).toBeVisible();
+  await expect.element(distinctHeading).not.toHaveClass("sr-only");
+
+  const multiStep: Action = {
+    ...singleStepSameTitle,
+    steps: [
+      singleStepSameTitle.steps[0]!,
+      { id: "seat", kind: "text", heading: "Seat", question: "Window or aisle?" },
+    ],
+  };
+  await screen.rerender(<StepWizardHarness key="multi" target={multiStep} variant="orbit" />);
+  await expect
+    .element(screen.getByRole("heading", { level: 3, name: "Should I book a flight?" }))
+    .not.toHaveClass("sr-only");
 });

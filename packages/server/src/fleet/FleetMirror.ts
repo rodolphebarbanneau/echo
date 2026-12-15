@@ -1240,7 +1240,7 @@ function serializePendingRequest(
     title: req.backgroundTask ? req.title : req.userOnly ? "Complete this step in T3" : req.title,
     detail: req.userOnly ? "" : req.detail,
     command: req.userOnly ? null : (req.command ?? null),
-    options: req.userOnly ? [] : (req.options ?? []),
+    ...(req.userOnly ? { options: [] } : req.options !== undefined ? { options: req.options } : {}),
     ...(req.nativeOnly ? { nativeOnly: true } : {}),
     ...(!req.userOnly && req.steps ? { steps: req.steps } : {}),
     projectId: thread.projectId,

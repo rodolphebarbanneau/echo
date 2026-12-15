@@ -1,5 +1,10 @@
 import { msg } from "gt-react";
 import { ComposerHost, coordinatorProfile, type ComposerControls } from "./composerHost";
+import {
+  AutomationStatusBanner,
+  AutomationStopDialogHost,
+  PausedComposerNotice,
+} from "./AutomationControls";
 import type { OrchestratorDetailsSlot } from "./OrchestratorDetails";
 import { takeComposerEntry } from "./composerEntry";
 import { appendDraft, pendingConversationRequest, useConnectingDrafts } from "./threadSession";
@@ -301,6 +306,7 @@ export function EchoOrchestratorBody({
   }, [background, focusComposerNonce]);
 
   const scopeWakeRunning = hasRunningWake(state, activeSpaceId);
+  const isAutomationPaused = state.automationPause !== null;
 
   const isThreadEmpty =
     threadShell !== null &&
@@ -311,7 +317,7 @@ export function EchoOrchestratorBody({
     !scopeWakeRunning;
 
   const handlePickStarter = async (prompt: string) => {
-    if (sendingStarter !== null) return;
+    if (sendingStarter !== null || isAutomationPaused) return;
     setSendingStarter(prompt);
     try {
       await mutate<{
@@ -401,7 +407,7 @@ export function EchoOrchestratorBody({
                 key={prompt}
                 type="button"
                 data-echo-starter-prompt=""
-                disabled={sendingStarter !== null}
+                disabled={sendingStarter !== null || isAutomationPaused}
                 onClick={() => void handlePickStarter(prompt)}
                 className={cn(
                   "inline-flex cursor-pointer items-center gap-1.5 rounded-full border border-border/75 bg-card/55 text-center text-muted-foreground transition-colors hover:border-border hover:bg-accent/70 hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none disabled:pointer-events-none disabled:opacity-60",
@@ -414,6 +420,12 @@ export function EchoOrchestratorBody({
             );
           })}
         </div>
+        {isAutomationPaused ? (
+          <p className="mt-3 max-w-[36ch] text-xs text-warning-foreground">
+            Workspace automation is paused. Resume automation to run starter prompts, or ask a
+            read-only question below.
+          </p>
+        ) : null}
       </div>
     </div>
   ) : null;
@@ -446,6 +458,7 @@ export function EchoOrchestratorBody({
       )}
     >
       {/* Conversation Body — ALWAYS mounts the real embedded T3 Code ChatView */}
+      <AutomationStatusBanner />
       <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
         {spaceReady &&
         !composing &&
@@ -500,6 +513,7 @@ export function EchoOrchestratorBody({
                 </HiddenThreadContext>
               </BackgroundThreadContext>
             </div>
+            <PausedComposerNotice />
           </>
         ) : status === "unavailable" || ensureError !== null ? (
           <div className="flex flex-1 flex-col items-center justify-center px-5 py-6 text-center">
@@ -560,7 +574,9 @@ export function EchoOrchestratorBody({
                 onCompositionEnd={() => setComposing(false)}
               />
               <p className="px-4 pb-3 text-xs text-muted-foreground">
-                You can send this draft when Orchestrator connects.
+                {isAutomationPaused
+                  ? "Automation is paused. You can draft now; resume automation before starting new work."
+                  : "You can send this draft when Orchestrator connects."}
               </p>
             </ComposerSurface.Host>
           </ComposerSurface.Shell>
@@ -692,6 +708,7 @@ export function OrchestratorPanel() {
     <>
       <DraftAssignmentBridge />
       <GlobalShortcuts />
+      <AutomationStopDialogHost />
       {showMergedCornerAnchor ? (
         <div
           data-echo-thread-corner-anchor=""

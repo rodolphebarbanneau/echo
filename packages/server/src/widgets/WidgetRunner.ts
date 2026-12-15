@@ -22,9 +22,21 @@ import { isBuiltinWidgetSlug, widgetConfigDigest } from "./widgetIdentity.ts";
 import { type OrchestrationStore } from "../persistence/OrchestrationStore.ts";
 import type { WidgetRepository } from "./WidgetRepository.ts";
 import { decodeWidgetManifest, widgetFileDigests } from "./WidgetFiles.ts";
-import type { WidgetHostBridge, WidgetSandbox } from "./WidgetSandbox.ts";
+import type {
+  WidgetExecutionRequest,
+  WidgetExecutionResult,
+  WidgetHostBridge,
+  WidgetSandbox,
+} from "./WidgetSandbox.ts";
 
 const decodeWidgetUiNode = Schema.decodeUnknownSync(WidgetUiNodeSchema);
+
+class ScheduledRefreshCancelledError extends Schema.TaggedError<ScheduledRefreshCancelledError>()(
+  "ScheduledRefreshCancelledError",
+  { message: Schema.String },
+) {}
+
+const isScheduledRefreshCancelled = Schema.is(ScheduledRefreshCancelledError);
 
 function readManifest(slug: WidgetSlug, raw: string): WidgetManifest {
   const manifest = decodeWidgetManifest(JSON.parse(raw));
@@ -343,7 +355,9 @@ export class WidgetRunner {
   private activeCount = 0;
   private readonly waitQueue: Array<() => void> = [];
   private refreshTimer: ReturnType<typeof setInterval> | null = null;
-  private readonly inFlightRefreshes = new Set<string>();
+  private readonly inFlightRefreshes = new Map<string, symbol>();
+  private scheduledQueueAbort = new AbortController();
+  private scheduledRunAbort = new AbortController();
 
   constructor(
     store: OrchestrationStore,
@@ -904,6 +918,61 @@ export class WidgetRunner {
     readonly size: WidgetSize;
     readonly config?: Readonly<Record<string, unknown>>;
   }): Promise<WidgetSnapshot> {
+    return this.executeRefresh(input);
+  }
+
+  private runSandbox(request: WidgetExecutionRequest): Promise<WidgetExecutionResult> {
+    const { signal } = request;
+    if (!signal) return this.sandbox.run(request);
+    if (signal.aborted) {
+      return Promise.reject(
+        new ScheduledRefreshCancelledError({ message: "Scheduled widget refresh aborted." }),
+      );
+    }
+    const execution = this.sandbox.run(request);
+    return new Promise<WidgetExecutionResult>((resolve, reject) => {
+      const onAbort = () => {
+        reject(
+          new ScheduledRefreshCancelledError({ message: "Scheduled widget refresh aborted." }),
+        );
+      };
+      if (signal.aborted) onAbort();
+      else signal.addEventListener("abort", onAbort, { once: true });
+      execution.then(
+        (value) => {
+          signal.removeEventListener("abort", onAbort);
+          if (signal.aborted) onAbort();
+          else resolve(value);
+        },
+        (err) => {
+          signal.removeEventListener("abort", onAbort);
+          if (signal.aborted) onAbort();
+          else reject(err);
+        },
+      );
+    });
+  }
+
+  private async executeRefresh(
+    input: {
+      readonly actor: string;
+      readonly widgetId: WidgetId;
+      readonly size: WidgetSize;
+      readonly config?: Readonly<Record<string, unknown>>;
+    },
+    schedule?: {
+      readonly queueSignal: AbortSignal;
+      readonly runSignal: AbortSignal;
+    },
+  ): Promise<WidgetSnapshot> {
+    if (
+      schedule &&
+      (this.store.automationPause || schedule.queueSignal.aborted || schedule.runSignal.aborted)
+    ) {
+      throw new ScheduledRefreshCancelledError({
+        message: "Scheduled widget refresh held while automation is paused.",
+      });
+    }
     const widget = this.store.boards.getWidget(input.widgetId);
     if (!widget || widget.kind !== "custom" || !widget.manifest) {
       throw new Error(`Custom widget not found or invalid: ${input.widgetId}`);
@@ -925,8 +994,24 @@ export class WidgetRunner {
     const configDigest = widgetConfigDigest(config);
     const startMs = epochMillis();
     const snapshotVersion = this.store.boards.widgetSnapshotVersion(widget.id);
+    const waitSignal = schedule
+      ? AbortSignal.any([schedule.queueSignal, schedule.runSignal])
+      : undefined;
 
     return this.withSlot(async () => {
+      if (
+        schedule &&
+        (this.store.automationPause || schedule.queueSignal.aborted || schedule.runSignal.aborted)
+      ) {
+        throw new ScheduledRefreshCancelledError({
+          message: "Scheduled widget refresh held while automation is paused.",
+        });
+      }
+      if (!this.store.database.db.isOpen) {
+        throw new ScheduledRefreshCancelledError({
+          message: "Widget store closed before refresh started.",
+        });
+      }
       const current = this.requireCurrentWidget(widget, snapshotVersion);
       const files = this.readCurrentFiles(input.actor, widget);
       if (!this.hasRequiredApproval(widget, manifest.capabilities, widget.codeDigest)) {
@@ -941,7 +1026,7 @@ export class WidgetRunner {
       }
       let snapshot: WidgetSnapshot;
       try {
-        const result = await this.sandbox.run({
+        const request: WidgetExecutionRequest = {
           slug: widget.slug,
           files,
           manifest,
@@ -949,7 +1034,9 @@ export class WidgetRunner {
           size: input.size,
           config,
           bridge: this.bridge,
-        });
+          ...(schedule ? { signal: schedule.runSignal } : {}),
+        };
+        const result = await this.runSandbox(request);
         snapshot = {
           widgetId: widget.id,
           size: input.size,
@@ -961,6 +1048,16 @@ export class WidgetRunner {
           durationMs: result.durationMs,
         };
       } catch (err) {
+        if (schedule?.runSignal.aborted || isScheduledRefreshCancelled(err)) {
+          throw new ScheduledRefreshCancelledError({
+            message: "Scheduled widget refresh aborted.",
+          });
+        }
+        if (!this.store.database.db.isOpen) {
+          throw new ScheduledRefreshCancelledError({
+            message: "Widget store closed during refresh.",
+          });
+        }
         const previous = this.getExistingSnapshotData(widget.id, input.size, configDigest);
         snapshot = {
           widgetId: widget.id,
@@ -973,10 +1070,20 @@ export class WidgetRunner {
           durationMs: Math.max(1, epochMillis() - startMs),
         };
       }
+      if (schedule?.runSignal.aborted) {
+        throw new ScheduledRefreshCancelledError({
+          message: "Scheduled widget refresh aborted.",
+        });
+      }
+      if (!this.store.database.db.isOpen) {
+        throw new ScheduledRefreshCancelledError({
+          message: "Widget store closed during refresh.",
+        });
+      }
       this.requireCurrentWidget(widget, snapshotVersion);
       this.readCurrentFiles(input.actor, widget);
       return this.store.boards.saveWidgetSnapshot(input.actor, snapshot);
-    });
+    }, waitSignal);
   }
 
   /**
@@ -984,7 +1091,10 @@ export class WidgetRunner {
    * Respects each widget's `manifest.refreshSeconds` (minimum 30s) and runs up to 4 concurrent refreshes.
    */
   startRefreshScheduler(pollMs = 15_000): void {
-    this.stopRefreshScheduler();
+    if (this.refreshTimer !== null) {
+      clearInterval(this.refreshTimer);
+      this.refreshTimer = null;
+    }
     const interval = Math.max(1_000, pollMs);
     this.refreshTimer = setInterval(() => {
       void this.runScheduledRefreshes();
@@ -992,14 +1102,21 @@ export class WidgetRunner {
     this.refreshTimer.unref?.();
   }
 
-  stopRefreshScheduler(): void {
+  stopRefreshScheduler(interrupt = false): void {
     if (this.refreshTimer !== null) {
       clearInterval(this.refreshTimer);
       this.refreshTimer = null;
     }
+    this.scheduledQueueAbort.abort();
+    this.scheduledQueueAbort = new AbortController();
+    if (interrupt) {
+      this.scheduledRunAbort.abort();
+      this.scheduledRunAbort = new AbortController();
+    }
   }
 
   async runScheduledRefreshes(nowMs = epochMillis()): Promise<number> {
+    if (this.store.automationPause || !this.store.database.db.isOpen) return 0;
     const db = this.store.database.db;
     const widgetRows = db
       .prepare(
@@ -1081,33 +1198,70 @@ export class WidgetRunner {
 
     if (dueTargets.length === 0) return 0;
 
+    const queueSignal = this.scheduledQueueAbort.signal;
+    const runSignal = this.scheduledRunAbort.signal;
+    let refreshed = 0;
+
     const tasks = dueTargets.map(async (target) => {
-      this.inFlightRefreshes.add(target.key);
+      const token = Symbol("scheduled-refresh");
+      this.inFlightRefreshes.set(target.key, token);
       try {
-        await this.refreshWidget({
-          actor: "system:widget-scheduler",
-          widgetId: target.widgetId,
-          size: target.size,
-          config: target.config,
-        });
+        await this.executeRefresh(
+          {
+            actor: "system:widget-scheduler",
+            widgetId: target.widgetId,
+            size: target.size,
+            config: target.config,
+          },
+          { queueSignal, runSignal },
+        );
+        refreshed += 1;
       } catch {
-        // Errors are captured in widget_snapshot or due to revoked approval
+        // Errors are captured in widget_snapshot, due to revoked approval, or cancelled by pause/stop.
       } finally {
-        this.inFlightRefreshes.delete(target.key);
+        if (this.inFlightRefreshes.get(target.key) === token) {
+          this.inFlightRefreshes.delete(target.key);
+        }
       }
     });
 
     await Promise.allSettled(tasks);
-    return dueTargets.length;
+    return refreshed;
   }
 
-  private async withSlot<T>(fn: () => Promise<T>): Promise<T> {
+  private async withSlot<T>(fn: () => Promise<T>, waitSignal?: AbortSignal): Promise<T> {
+    if (waitSignal?.aborted) {
+      throw new ScheduledRefreshCancelledError({
+        message: "Scheduled widget refresh cancelled before starting.",
+      });
+    }
     if (this.activeCount >= WIDGET_LIMITS.maxConcurrentRefreshes) {
-      await new Promise<void>((resolve) => this.waitQueue.push(resolve));
+      await new Promise<void>((resolve, reject) => {
+        const onAbort = () => {
+          const index = this.waitQueue.indexOf(grant);
+          if (index !== -1) this.waitQueue.splice(index, 1);
+          reject(
+            new ScheduledRefreshCancelledError({
+              message: "Scheduled widget refresh cancelled while queued.",
+            }),
+          );
+        };
+        const grant = () => {
+          waitSignal?.removeEventListener("abort", onAbort);
+          resolve();
+        };
+        waitSignal?.addEventListener("abort", onAbort, { once: true });
+        this.waitQueue.push(grant);
+      });
     } else {
       this.activeCount += 1;
     }
     try {
+      if (waitSignal?.aborted) {
+        throw new ScheduledRefreshCancelledError({
+          message: "Scheduled widget refresh cancelled before starting.",
+        });
+      }
       return await fn();
     } finally {
       // Hand the reserved slot directly to the next waiter.

@@ -263,6 +263,7 @@ export function OrchestratorFields({
   working,
   updatedAt,
   now,
+  hasAccessory = false,
 }: {
   readonly layout: SidebarRowLayout;
   readonly space: Identity | null;
@@ -272,10 +273,12 @@ export function OrchestratorFields({
   readonly working: number;
   readonly updatedAt?: string | undefined;
   readonly now?: number;
+  readonly hasAccessory?: boolean;
 }) {
   const gt = useGT();
   return (
     <SidebarFields
+      snooze={hasAccessory}
       layout={layout}
       values={{
         icon: <BrainIcon className="size-4 text-sidebar-foreground" />,
@@ -447,6 +450,14 @@ export function GoalFields({
   );
 }
 
+export function actionQueueTitle(
+  action: Pick<Action, "ask"> & Partial<Pick<Action, "dedupeKey" | "steps">>,
+) {
+  return action.dedupeKey?.startsWith("report-question:group:") && action.steps?.[0]
+    ? action.steps[0].question
+    : action.ask;
+}
+
 export function ActionFields({
   layout,
   action,
@@ -489,7 +500,7 @@ export function ActionFields({
             className={cn("text-2xs font-medium", color)}
           />
         ),
-        title: action.ask,
+        title: actionQueueTitle(action),
         space: (
           <CardFieldLabel
             text={showGoal ? showGoal.title : (space?.name ?? gt`Root`)}

@@ -21,6 +21,69 @@ function fixture() {
 }
 
 describe("Orchestration read boundaries", () => {
+  it("projects the delivery reserved after resolution into the same delta and later reads", () => {
+    const { database, store, spaceId } = fixture();
+    const action = store.actions.upsertAction("test", {
+      spaceId,
+      environmentId: null,
+      threadId: null,
+      checkId: null,
+      source: "orchestrator",
+      sourceRef: null,
+      dedupeKey: "question",
+      kind: "input",
+      rank: 1,
+      ask: "When?",
+      summary: "",
+      options: [],
+      steps: [],
+      recommendation: null,
+      evidence: [],
+      effect: null,
+      status: "open",
+      snoozedUntil: null,
+      resolvedBy: null,
+      resolution: null,
+      undo: null,
+      resolvedAt: null,
+    });
+    const before = database.getRevision();
+    const reserve = database.db.prepare(`INSERT INTO action_delivery
+      (id,action_id,actor,decision_digest,payload_digest,kind,state,created_at,updated_at)
+      VALUES (?,?,'user',?,'digest','send_message','saved',?,?)`);
+    store.atomic(() => {
+      store.actions.updateAction("test", {
+        ...action,
+        status: "resolved",
+        resolvedBy: "user",
+        resolution: { note: "Now" },
+        resolvedAt: action.createdAt,
+      });
+      reserve.run("receipt", action.id, "first", action.createdAt, action.createdAt);
+    });
+    const deltas = store.feed.getDeltasSince(before);
+    expect(deltas).toHaveLength(1);
+    expect(deltas?.[0]?.changes[0]).toMatchObject({
+      kind: "action",
+      value: { id: action.id, status: "resolved", deliveryId: "receipt" },
+    });
+    database.db.exec("UPDATE action_delivery SET state='completed'");
+    const delivered = store.actions.getAction(action.id)!;
+    expect(delivered.deliveryId).toBe("receipt");
+    expect(store.actions.findActionByDedupeKey("question")?.deliveryId).toBe("receipt");
+    expect(store.getSnapshot().actions[0]?.deliveryId).toBe("receipt");
+    expect(store.actions.contextPage(spaceId, "recent", 1).actions[0]?.deliveryId).toBe("receipt");
+    // The newest delivery controls eligibility, even if an earlier one completed.
+    reserve.run("latest", action.id, "second", action.createdAt, action.createdAt);
+    database.db.exec("UPDATE action_delivery SET state='retired' WHERE id='latest'");
+    const previous = database.getRevision();
+    store.actions.updateAction("test", delivered);
+    expect(store.getSnapshot().actions[0]?.deliveryId).toBeUndefined();
+    const change = store.feed.getDeltasSince(previous)?.[0]?.changes[0];
+    expect(change?.kind).toBe("action");
+    if (change?.kind === "action") expect(change.value.deliveryId).toBeUndefined();
+  });
+
   it("keeps historical worker effects and pending delivery available beyond display windows", () => {
     const { database, store, spaceId } = fixture();
     const pending = store.queueWake(spaceId, "Continue this task", []);

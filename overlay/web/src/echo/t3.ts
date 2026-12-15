@@ -24,6 +24,7 @@ export function getLazyBoundaryOptions() {
 const lazyBoundaryOptions = getLazyBoundaryOptions();
 
 export { appAtomRegistry };
+export { desktopLocalBackendId } from "~/connection/desktopLocal";
 export { threadEnvironment };
 export { scopeProjectRef, scopeThreadRef, scopedThreadKey };
 export { SidebarInset, useSidebarMobile };
@@ -279,7 +280,11 @@ export {
   type DraftId,
 } from "~/composerDraftStore";
 export { openCommandPalette } from "~/commandPaletteBus";
-export { dispatchCommandPalette, isCommandPaletteMounted } from "~/commandPaletteStore";
+export {
+  dispatchCommandPalette,
+  isCommandPaletteMounted,
+  useCommandPaletteStore,
+} from "~/commandPaletteStore";
 export { ComposerHandleContext } from "~/composerHandleContext";
 export { BackgroundThreadContext, HiddenThreadContext } from "~/components/chat/backgroundThread";
 export { retainThreadFindForRoute } from "~/components/chat/threadFindStore";
@@ -308,7 +313,11 @@ export {
   createPageScrollController,
   getTimelinePageScrollKey,
 } from "~/components/chat/pageScrollController";
-export { runtimeModeConfig, runtimeModeOptions } from "~/components/chat/runtimeModeConfig";
+export {
+  resolveRuntimeModeOptions,
+  runtimeModeConfig,
+  runtimeModeOptions,
+} from "~/components/chat/runtimeModeConfig";
 export { AppRouteModalClose } from "~/components/AppRouteModal";
 export { WorkspacePageHeader } from "~/components/WorkspacePageHeader";
 export { COLLAPSED_SIDEBAR_TITLEBAR_INSET_CLASS } from "~/workspaceTitlebar";
@@ -519,6 +528,7 @@ export {
 export {
   useProjects as useT3Projects,
   useQuietThreadShell,
+  useQuietThreadShells,
   useQuietThreadProjection,
   useThreadUpdatedAt,
   useThreadLastVisitedAt,

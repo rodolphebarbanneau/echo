@@ -19,19 +19,33 @@ Read the question, its Space and the source thread or Goal. Expand **What happen
 
 **Recommended** points to a suggested choice. Clicking a choice or pressing **Enter** on an eligible single-step Action can send the answer immediately.
 
+## Answer a worker permission request
+
+On Alpha 12 and earlier, open the worker thread if Echo doesn’t show all the choices. Newer builds also support session and persistent approvals in Actions.
+
+You can answer supported permission requests directly in **Actions**. Check the command and its target first. Echo leaves the decision unselected, even if a provider recommends an option.
+
+The provider decides which choices to offer. A one-time approval covers this request. A session approval covers matching requests until the worker session ends. Rejecting denies the request. Canceling stops the worker's current task.
+
+If you choose to allow matching requests in future sessions, Echo asks you to confirm with **Always allow**. Choose **Go back** to reconsider. Saving a permission requires access to workspace settings. You can still answer a one-time request if the provider offers that choice.
+
+If you see **Open worker thread** instead of choices, use the provider's original prompt. This includes requests for secrets and prompts Echo can't reproduce in full.
+
 ## Ask before deciding
 
-Choose **Ask first** or press **A**. In the Loftline demo, look for the question *What happens to people who are editing if we have to roll back?* To start your own discussion, enter a focused question and choose **Ask question**. The original decision stays open.
+When available, choose **Ask first** or press **A**. In the Loftline demo, look for the question *What happens to people who are editing if we have to roll back?* To start your own discussion, enter a focused question and choose **Ask question**. The original decision stays open.
 
 ![Ask first discussion alongside the pending release decision](/screenshots/ask-first.webp)
 
 *Use the clarification to decide what to send. Only attach the context the worker needs.*
 
-Read the reply under **Before you answer**. Use **Add to my answer** to attach a useful note. Remove it if it includes irrelevant context. Choose **Back to answer** to return to the choices, or write your own response and choose **Send reply** where offered. **Open thread** takes you to the source if you need more context.
+Read the reply under **Before you answer**. Use **Add to my answer** to attach a useful note. Remove it if it includes irrelevant context. Choose **Back to answer** to return to the choices, or write your own response and choose **Send reply** where offered. Select the thread title to read the original conversation.
+
+**Stop waiting** lets you return to the decision while the Orchestrator works on your question. Its reply can still appear here. If you see **Retry question**, check the discussion for a late reply before sending the same question again.
 
 ## Answer a series of questions
 
-For Kestrel's production rollout, pick the initial traffic percentage, enter the observation window and confirm or decline automatic promotion to 50%. Use **Next** and **Back** to review each step. Fill in missing answers before **Submit answer**. An answer to one step doesn't complete the series.
+Related questions from a worker can appear together in one Action. For Kestrel's production rollout, pick the initial traffic percentage, enter the observation window and confirm or decline automatic promotion to 50%. Use **Next** and **Back** to review each step. Fill in missing answers before **Submit answer**. Echo sends the answers together.
 
 For a **Private step**, open the worker thread and use its secure prompt. Complete any required confirmation there or in the wizard. Never paste passwords, access tokens or sign-in codes into an ordinary reply, proof note or side chat.
 
@@ -52,8 +66,10 @@ Choose **I’ll do it myself** when offered to keep the task in your hands. Comp
 
 **Answer saved** means Echo recorded the answer and is tracking delivery. Give the worker time to respond. Open the original thread and check [Activity](/docs/orchestration) for the next event.
 
-If **Check delivery of your answer** appears, the command may already have run. Restore the machine connection. Look at the original request, latest worker turn and external result before taking further action. Choose **Ask the Orchestrator to check the outcome** where available, or **I’ll check it myself**. Echo avoids automatically repeating an uncertain operation. Supervised assistance can require fresh permission.
+If you see **Check your answer** followed by the original question, Echo couldn't confirm delivery. The worker may already have acted. Echo won't automatically send the answer again.
+
+Choose **Open original request** where available to see what you sent. Check the latest worker turn and the result on the target machine before retrying. **Ask the Orchestrator to check the outcome** requests an investigation when available. **I’ll check it myself** closes the notice and leaves your saved answer unchanged.
 
 ## Teach a recurring preference
 
-On an eligible Action, select **Do this yourself next time** and review or write the proposed rule. For example, *Include the reference scene and device in each benchmark summary*. Answer the Action to save it. Use **Ask me next time** where offered or edit it in **Settings → Spaces → Learned & manual rules**. [Approval safeguards](/docs/automation) still apply.
+With access to workspace settings, select **Do this yourself next time** on an eligible Orchestrator decision. Review or write the proposed rule. For example, *Include the reference scene and device in each benchmark summary*. Answer the Action to save it. Use **Ask me next time** where offered or edit it in **Settings → Spaces → Learned & manual rules**. [Approval safeguards](/docs/automation) still apply.

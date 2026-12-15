@@ -47,12 +47,21 @@ export async function verifySpaceInspection(
   const file = { ...project, relativePath };
   const text = "A public description.\n";
   Fs.writeFileSync(Path.join(root, relativePath), text, { flag: "wx" });
-  assert.equal((await inspect("echo_read_file", file)).status, "inaccessible");
+  // Linked Projects allow read-only reads on authorized machines by default, excluding protected paths.
+  const defaultRead = await inspect("echo_read_file", file);
+  assert.equal(defaultRead.status, "available", defaultRead.reason);
+  assert.equal(defaultRead.items[0]?.contents, text);
+  assert.equal(
+    (await inspect("echo_read_file", { ...project, relativePath: ".git/config" })).status,
+    "inaccessible",
+  );
   const access = () => rpc<ProjectAccess>("echo.spaces.inspectAccess", target);
   const before = await access();
   assert.equal(before.workspaceRoot, root);
-  assert.equal(before.approvedRoot, null);
+  assert.equal(before.approvedRoot, root);
+  assert.equal(before.source, "default");
   assert.equal(before.user.canManage, true);
+  assert.equal(before.orchestrator.status, "available");
   await rpc("echo.spaces.setFileAccess", {
     ...target,
     mutationId: "audit-approve",
@@ -63,6 +72,7 @@ export async function verifySpaceInspection(
   });
   const granted = await access();
   assert(granted.revision);
+  assert.equal(granted.source, "explicit");
   const rights = await inspect("echo_inspect_access", file);
   assert.equal(rights.status, "available", rights.reason);
   assert(granted.machine.fileReaderAvailable && granted.orchestrator.status === "available");

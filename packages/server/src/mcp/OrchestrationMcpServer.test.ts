@@ -6,6 +6,7 @@ import * as Os from "node:os";
 import * as Path from "node:path";
 import { afterEach, describe, expect, it } from "vite-plus/test";
 import {
+  DEFAULT_ROOT_BUDGETS,
   DEFAULT_SPACE_BUDGETS,
   ECHO_MCP_TOOL_NAMES,
   type ActionId,
@@ -87,9 +88,12 @@ describe("OrchestrationMcpServer protocol, schemas, validation, and scope isolat
       /explain work only/,
     );
     const coordinator = engine.orchestratorThreads.resolveMcpToken(main.token)!;
-    for (let i = 0; i < DEFAULT_SPACE_BUDGETS.maxToolCallsPerRun; i++) {
+    // Root tool call budgets are off by default.
+    for (let i = 0; i < 45; i++) {
       await engine.orchestratorThreads.requireActiveTurn(coordinator);
     }
+    // Opting into a Root tool call cap enforces it on the active turn across token re-issuance.
+    engine.store.setRootBudgets("user", { ...DEFAULT_ROOT_BUDGETS, maxToolCallsPerRun: 45 });
     await expect(engine.orchestratorThreads.requireActiveTurn(coordinator)).rejects.toThrow(
       /budget/,
     );
@@ -742,19 +746,36 @@ describe("OrchestrationMcpServer protocol, schemas, validation, and scope isolat
     expect(h.engine.store.goals.getCheck(proposed.checkIds[0] as any)?.status).toBe("proposed");
     expect(h.engine.store.actions.getAction(proposed.actionId as any)?.status).toBe("open");
 
-    // echo_get_context includes managedThreads, recentlyHandledActions, remainingBudgets
+    // echo_get_context includes managedThreads, recentlyHandledActions, remainingBudgets (off by default)
     const ctx = (await h.engine.mcpServer.callTool(p1Binding, "echo_get_context", {})) as {
       recentlyHandledActions: unknown[];
       managedThreads: unknown[];
       remainingBudgets: {
-        orchestratorRunsRemainingThisHour: number;
-        orchestratorRunsRemainingToday: number;
+        orchestratorRunsRemainingThisHour: number | null;
+        orchestratorRunsRemainingToday: number | null;
       };
     };
     expect(Array.isArray(ctx.recentlyHandledActions)).toBe(true);
     expect(Array.isArray(ctx.managedThreads)).toBe(true);
-    expect(ctx.remainingBudgets.orchestratorRunsRemainingThisHour).toBe(12);
-    expect(ctx.remainingBudgets.orchestratorRunsRemainingToday).toBe(150);
+    expect(ctx.remainingBudgets.orchestratorRunsRemainingThisHour).toBeNull();
+    expect(ctx.remainingBudgets.orchestratorRunsRemainingToday).toBeNull();
+
+    // Opting into Space wake budgets reflects exact remaining counts in echo_get_context.
+    h.engine.store.updatePolicy("user", p1.id, {
+      budgets: {
+        ...DEFAULT_SPACE_BUDGETS,
+        orchestratorRunsPerHour: 12,
+        orchestratorRunsPerDay: 150,
+      },
+    });
+    const cappedCtx = (await h.engine.mcpServer.callTool(p1Binding, "echo_get_context", {})) as {
+      remainingBudgets: {
+        orchestratorRunsRemainingThisHour: number | null;
+        orchestratorRunsRemainingToday: number | null;
+      };
+    };
+    expect(cappedCtx.remainingBudgets.orchestratorRunsRemainingThisHour).toBe(12);
+    expect(cappedCtx.remainingBudgets.orchestratorRunsRemainingToday).toBe(150);
   });
 
   it("enforces scope and approval checks on evidenceRefs, dedupeKey namespacing, option.effect stripping, publish/open/merge threadId ownership, and UTF-8 evidence cap", async () => {

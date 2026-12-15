@@ -1,8 +1,8 @@
+import { AutomationPausedError, isAutomationPausedError } from "../AutomationDispatches.ts";
 import { assertReviewDispatch } from "./ReviewLoop.ts";
-import { prepareWorkerEffect } from "./workerDispatch.ts";
+import { assertWorkerLaunchMode, prepareWorkerEffect } from "./workerDispatch.ts";
 export { prepareWorkerEffect } from "./workerDispatch.ts";
 import { assistanceProposalExpired, requireAssistanceTarget } from "./ActionProposals.ts";
-import { isRuntimeModeAbove } from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
 import { nowIso } from "../time.ts";
 import { readPullRequestEvidence } from "../evidence/EvidenceResolver.ts";
@@ -590,6 +590,7 @@ export class EffectExecutor {
   }> {
     const automatic = effect.actionId === null;
     let commandAccepted = false;
+    let release: (() => void) | undefined;
     try {
       if (effect.payload.kind === "send_message") {
         const managed = this.store.getManagedThread(
@@ -666,6 +667,7 @@ export class EffectExecutor {
       if (effect.payload.kind === "launch_thread") {
         const payload = effect.payload;
         if (!spaceId) throw new Error("A worker must belong to an active Space.");
+        assertWorkerLaunchMode(payload, this.store.getPolicy(spaceId));
         if (payload.projectId.startsWith("echo_internal_"))
           throw new Error("Workers cannot launch in a coordination workspace.");
         if (payload.projectId.startsWith("echo_helper_")) {
@@ -770,14 +772,6 @@ export class EffectExecutor {
       if (automatic || payload.kind === "settle_thread") {
         const policy = spaceId && this.store.getPolicy(spaceId);
         if (!spaceId || !policy) throw new Error("The worker’s Space no longer exists.");
-        // A replay must keep the original command and payload. Refuse a stale launch
-        // if its mode (including the gateways' default for omitted modes) now exceeds the policy.
-        if (
-          payload.kind === "launch_thread" &&
-          isRuntimeModeAbove(payload.runtimeMode ?? "auto-accept-edits", policy.threadRuntimeMode)
-        ) {
-          throw new Error("The worker launch exceeds this Space’s current runtime permissions.");
-        }
         const gate = evaluateActionGate(payload, policy, {
           ...this.buildFacts(spaceId, policy, payload, { wakeId: effect.wakeId }),
           ...mergeFacts,
@@ -797,6 +791,9 @@ export class EffectExecutor {
           ? this.store.getThreadAssignment(payload.environmentId, payload.threadId)
           : null;
       assertReviewDispatch(this.store, effect);
+      if (this.store.automationPause)
+        throw new AutomationPausedError({ message: "Automation is paused." });
+      release = this.store.automationDispatches.begin();
       const result = await this.gateway.executeEffect(
         payload,
         effect.t3CommandId,
@@ -918,8 +915,28 @@ export class EffectExecutor {
       });
     } catch (err) {
       // A native receipt is authoritative. Leave the effect executing if persistence
-      // fails so recovery reuses its command ID instead of launching a second worker.
+      // fails so recovery treats delivery as uncertain and never repeats the command.
       if (commandAccepted) throw err;
+      if (
+        isAutomationPausedError(err) &&
+        this.store.database.db
+          .prepare(
+            automatic
+              ? "SELECT 1 FROM (SELECT id FROM worker_operation WHERE effect_id=id AND state='running' UNION ALL SELECT operation_id FROM review_intent) WHERE id=?"
+              : "SELECT 1 FROM action_delivery WHERE id=? AND state='sending'",
+          )
+          .get(effect.id)
+      ) {
+        // Only a pause raised before submission can refund an attempt. A saved
+        // answer resumes itself. MCP must explicitly request the task again.
+        const record = this.store.actions.recordEffect(
+          actor,
+          { ...effect, status: "planned", attempts: Math.max(0, effect.attempts - 1) },
+          spaceId,
+        );
+        if (automatic) throw err;
+        return { record };
+      }
       const message = err instanceof Error ? err.message : String(err);
       const failed = this.store.actions.recordEffect(actor, {
         ...effect,
@@ -937,6 +954,8 @@ export class EffectExecutor {
         return { record: failed, error: message, action };
       }
       return { record: failed, error: message };
+    } finally {
+      release?.();
     }
   }
 

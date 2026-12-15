@@ -210,10 +210,48 @@ describe("Restricted report inference", () => {
     try {
       await expect(run(null)).resolves.toBeNull();
       await expect(run({ ...profile, spaces: {} })).resolves.toBeNull();
+      await expect(run({ ...profile, spaces: [] })).resolves.toBeNull();
       await expect(run({ ...profile, provider: "other" })).rejects.toThrow();
       await expect(run({ ...profile, url: "https://other.invalid" })).rejects.toThrow();
+      await expect(run({ ...profile, dailyRequests: 0 })).rejects.toThrow();
+      await expect(run({ ...profile, dailyRequests: -1 })).rejects.toThrow();
+      await expect(run({ ...profile, dailyRequests: 1.5 })).rejects.toThrow();
+      await expect(
+        run({ ...profile, dailyRequests: Number.MAX_SAFE_INTEGER + 1 }),
+      ).rejects.toThrow();
+      await expect(run({ ...profile, spaces: { test: 0 } })).rejects.toThrow();
+      await expect(run({ ...profile, spaces: [""] })).rejects.toThrow();
       await expect(run(profile, false)).rejects.toThrow();
       expect(send).not.toHaveBeenCalled();
+
+      // Budgets are off by default when omitted or null, while Space authorization still applies.
+      const unlimitedArray = {
+        provider: profile.provider,
+        model: profile.model,
+        apiKey: profile.apiKey,
+        spaces: ["test"],
+      };
+      await expect(run(unlimitedArray, true, "other" as SpaceId)).resolves.toBeNull();
+      await run(unlimitedArray);
+      await run(unlimitedArray);
+      const unlimitedMap = {
+        provider: profile.provider,
+        model: profile.model,
+        apiKey: profile.apiKey,
+        dailyRequests: null,
+        spaces: { test: null },
+      };
+      await run(unlimitedMap);
+      // Arbitrary large positive safe integer caps (> 1000) are valid.
+      await run({
+        ...profile,
+        dailyRequests: Number.MAX_SAFE_INTEGER,
+        spaces: { test: 50_000 },
+      });
+      expect(send).toHaveBeenCalledTimes(4);
+
+      // Clear usage to verify explicit opt-in daily budgets still enforce accurately.
+      db.db.exec("DELETE FROM worker_analysis_usage");
       const policy = { ...profile, spaces: { test: 1, other: 4 } };
       await run(policy);
       await expect(run(policy)).rejects.toBeInstanceOf(AnalysisBudgetExceeded);
@@ -221,7 +259,7 @@ describe("Restricted report inference", () => {
       await expect(run(policy, true, "other" as SpaceId)).rejects.toBeInstanceOf(
         AnalysisBudgetExceeded,
       );
-      expect(send).toHaveBeenCalledTimes(2);
+      expect(send).toHaveBeenCalledTimes(6);
       expect(db.db.prepare("SELECT sum(requests) n FROM worker_analysis_usage").get()?.n).toBe(2);
     } finally {
       db.close();

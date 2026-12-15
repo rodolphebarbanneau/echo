@@ -101,6 +101,7 @@ export class CheckVerifier {
   }
 
   async verifyAllActive(): Promise<ReadonlyArray<VerificationResult>> {
+    if (this.store.automationPause) return [];
     return this.verifyChecks(this.store.goals.listActiveVerifiableChecks());
   }
 
@@ -159,7 +160,8 @@ export class CheckVerifier {
       try {
         // An existing check may be mid-flight. A scoped verification cannot adopt
         // evidence collected before the worker settled.
-        if (current && this.pending.has(check.id)) await this.pending.get(check.id)!.result;
+        if (!this.store.automationPause && current && this.pending.has(check.id))
+          await this.pending.get(check.id)!.result;
         if (generation !== this.generation) break;
         results.push(await this.verifyCheck(check.id, current, saveProof, signal));
       } catch (err) {
@@ -206,6 +208,14 @@ export class CheckVerifier {
         proofText: "Worker or check changed.",
         skippedReason: "stale",
       };
+    if (this.store.automationPause) {
+      return {
+        checkId,
+        verified: false,
+        proofText: "Automation is paused.",
+        skippedReason: "paused",
+      };
+    }
     if (pending?.snapshot === snapshot) {
       if (!current) return pending.result;
       return {

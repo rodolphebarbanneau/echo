@@ -45,6 +45,7 @@ import type {
   WidgetSnapshot,
 } from "@echo/contracts";
 import { widgetConfigDigest } from "../widgets/widgetIdentity.ts";
+import { normalizeStoredBudgets } from "./budgetDefaultsMigration.ts";
 
 // Hidden placements keep their neighbours privately. A saved column alone
 // cannot distinguish a new line in a stack from a card beside another.
@@ -96,7 +97,10 @@ export function mapPolicy(r: Record<string, unknown>): SpacePolicy {
     spaceId: r.space_id as SpaceId,
     handleSmallThings: Boolean(r.handle_small_things),
     reviewEnabled: Boolean(r.review_enabled),
-    reviewMaxRounds: Number(r.review_max_rounds),
+    reviewMaxRounds:
+      r.review_max_rounds === null || r.review_max_rounds === undefined
+        ? null
+        : Number(r.review_max_rounds),
     landingMode: r.landing_mode as SpacePolicy["landingMode"],
     landingBranches: JSON.parse(String(r.landing_branches_json)),
     protectedBranches: JSON.parse(String(r.protected_branches_json)),
@@ -107,7 +111,7 @@ export function mapPolicy(r: Record<string, unknown>): SpacePolicy {
         : JSON.parse(String(r.worker_model_selection_json)),
     machines: JSON.parse(String(r.machines_json)),
     orchestratorProfile: JSON.parse(String(r.orchestrator_profile_json)),
-    budgets: JSON.parse(String(r.budgets_json)),
+    budgets: normalizeStoredBudgets(JSON.parse(String(r.budgets_json))),
     updatedAt: r.updated_at as IsoDateTime,
   };
 }
@@ -179,6 +183,7 @@ export function mapLink(r: Record<string, unknown>): ThreadLink {
 export function mapAction(r: Record<string, unknown>): Action {
   return {
     id: r.id as ActionId,
+    ...(typeof r.delivery_id === "string" ? { deliveryId: r.delivery_id } : {}),
     spaceId: (r.space_id as SpaceId | null) ?? null,
     checkId: (r.check_id as GoalCheckId | null) ?? null,
     environmentId: (r.environment_id as EnvironmentId | null) ?? null,
