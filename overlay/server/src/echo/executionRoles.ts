@@ -1,3 +1,4 @@
+import { draftModelPickMatchesThread } from "@t3tools/shared/model";
 import type { EchoHost } from "@echo/server";
 import { supportsEchoIsolation } from "@echo/contracts";
 import type {
@@ -112,6 +113,14 @@ export function restrictedCodexConfig(
   };
 }
 
+/** Web can send implicit fastMode=false where the native phone omits it.
+ * A replay with repeated ids is ambiguous even if the first value matches. */
+export function sameModelSelection(left: ModelSelection, right: ModelSelection) {
+  const unique = (pick: ModelSelection) =>
+    !pick.options || new Set(pick.options.map((option) => option.id)).size === pick.options.length;
+  return unique(left) && unique(right) && draftModelPickMatchesThread(left, right);
+}
+
 export function restrictedClaudeTools(session: McpProviderSessionConfig) {
   return {
     allowedTools: ["mcp__echo__*"],
@@ -132,7 +141,17 @@ export function claudeEchoOptions(
 ): ClaudeAgentSdkQueryOptions {
   const brief = restrictedBrief(config);
   if (!config || brief === undefined) return standard;
+  // Claude's native compiler puts model toggles alongside arbitrary SDK
+  // settings. Never import the rest of the profile or a settings file path.
+  const source = typeof standard.settings === "object" ? standard.settings : undefined;
+  const settings = Object.fromEntries(
+    ["fastMode", "alwaysThinkingEnabled", "ultracode"].flatMap((id) => {
+      const value = source && Reflect.get(source, id);
+      return typeof value === "boolean" ? [[id, value]] : [];
+    }),
+  );
   return {
+    ...(Object.keys(settings).length ? { settings } : {}),
     ...(standard.resume === undefined
       ? { sessionId: standard.sessionId }
       : { resume: standard.resume }),
@@ -489,9 +508,17 @@ export const checkEchoCommand = Effect.fn("Echo.checkCommand")(function* (
     if (!authority) return yield* denied;
     const selection = command.modelSelection ?? thread.modelSelection;
     if (command.type === "thread.model-selection.set" || command.type === "provider.switch") {
+      const workspace = authority.projects.get(thread.projectId);
+      const current = workspace?.current;
+      const isCurrentSideChat =
+        "lineage" in thread &&
+        workspace?.registration.scope !== "widget" &&
+        thread.lineage.sideChat === true &&
+        thread.lineage.parentThreadId === current;
       if (
         !authority.modelChanges.delete(command) ||
-        authority.projects.get(thread.projectId)?.current !== command.threadId
+        !current ||
+        (current !== command.threadId && !isCurrentSideChat)
       )
         return yield* denied;
     }
@@ -500,8 +527,7 @@ export const checkEchoCommand = Effect.fn("Echo.checkCommand")(function* (
       (command.outputSchema ||
         command.senderThreadId ||
         command.guestMessageId ||
-        selection.instanceId !== thread.modelSelection.instanceId ||
-        selection.model !== thread.modelSelection.model)
+        !sameModelSelection(selection, thread.modelSelection))
     )
       return yield* denied;
     yield* Effect.tryPromise({ try: () => authority.checkProvider(selection), catch: roleError });

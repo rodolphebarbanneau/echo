@@ -1,6 +1,7 @@
 import { expect, it } from "vite-plus/test";
 import { AuthFilesystemReadScope } from "@t3tools/contracts";
 import { CheckVerifier } from "../proof/CheckVerifier.ts";
+import { epochMillis, isoAt } from "../time.ts";
 import { temporaryLoopbackHome } from "./loopbackT3.fixture.ts";
 import { projectId, setup, threadId, worker } from "./remoteCoordination.fixture.ts";
 
@@ -70,10 +71,16 @@ it("resumes a release after an offline restart and requires proof from the publi
       "Review finished while the publisher returned HTTP 503. Publishing is still pending.",
     );
 
+    // Echo was closed longer than the follow-up deadline. A sequence-only
+    // receipt still needs its first chance to correlate with the native run.
+    coordinator.store.database.db
+      .prepare("UPDATE action_delivery SET updated_at=? WHERE id=?")
+      .run(isoAt(epochMillis() - 60 * 60_000), publish);
     coordinator.close();
     coordinator = setup(home);
     coordinator.deliveries.reconcile(true);
     await coordinator.mirror.pollEnvironment(publishing);
+    coordinator.deliveries.reconcile();
     expect(coordinator.receipt(publish)).toMatchObject({ state: "waiting", run_id: null });
     expect(coordinator.receipt(review)?.state).toBe("completed");
     const verifier = new CheckVerifier(coordinator.store, coordinator.gateway);
@@ -92,6 +99,8 @@ it("resumes a release after an offline restart and requires proof from the publi
       run_id: "1",
       observed_run_id: "1",
     });
+    expect(coordinator.store.actions.findActionByDedupeKey("delivery:" + publish)).toBeNull();
+    expect(publisher.commands).toHaveLength(1);
     expect(await verify()).toEqual([
       {
         checkId: check.id,

@@ -163,11 +163,16 @@ export class GoalLoop {
     // Only a restart can lose the in-memory triggers. An ordinary pause is
     // not a request to restart every idle Goal in the workspace.
     if (!recovering) return wakes;
+    // restorePending already rebound delivered native turns. Until such a
+    // turn starts a worker its checks look idle, but it still owns this Goal.
     const eventOnly = this.store.goals
       .listLoopGoals()
       .filter(
         (g) =>
-          g.loopSchedule === null && !evaluatedSpaces.has(g.spaceId) && !handledGoals.has(g.id),
+          g.loopSchedule === null &&
+          !evaluatedSpaces.has(g.spaceId) &&
+          !handledGoals.has(g.id) &&
+          !this.dispatcher.getActiveWake(g.spaceId)?.reason.includes(`Goal [${g.id}]`),
       );
     wakes += this.evaluateGoalList(eventOnly, "goal_loop_resume");
     return wakes;

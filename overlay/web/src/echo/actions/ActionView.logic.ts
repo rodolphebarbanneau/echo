@@ -10,6 +10,24 @@ export interface SnoozePreset {
   readonly snoozedUntil: IsoDateTime;
 }
 
+/** Only Echo can attach a settings destination. Neither thread text nor
+ * provider-supplied labels can select a route or change the active scope. */
+export function actionSettingsLink(action: Action) {
+  if (action.source !== "engine") return null;
+  if (action.sourceRef?.startsWith(`budget_daily:${action.spaceId ?? "root"}:`)) {
+    return {
+      hash: action.spaceId ? "space-budgets" : "root-budgets",
+      label: "Open automation limits",
+    };
+  }
+  if (!action.spaceId) return null;
+  if (action.sourceRef === "review-model")
+    return { hash: "space-review-model", label: "Open review model settings" };
+  if (action.sourceRef === "worker-model")
+    return { hash: "space-worker-model", label: "Open worker model settings" };
+  return null;
+}
+
 export function actionKindLabel(action: Action): string {
   switch (action.kind) {
     case "approval":

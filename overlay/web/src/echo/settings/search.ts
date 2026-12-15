@@ -60,15 +60,29 @@ export const orchestrationSettings = [
   {
     id: "space-budgets",
     to: "/settings/spaces",
-    title: msg("Space budgets"),
+    title: msg("Automation limits"),
     searchTerms: [
-      msg("wakes hour day follow-ups cap tool calls limits budgets unlimited automation"),
+      msg("space wakes hour day follow-ups cap tool calls review rounds budgets unlimited"),
     ],
+  },
+  {
+    id: "root-models",
+    to: "/settings/spaces",
+    title: msg("Root models"),
+    searchTerms: [
+      msg("orchestrator widget studio action questions ask first provider traits effort"),
+    ],
+  },
+  {
+    id: "space-models",
+    to: "/settings/spaces",
+    title: msg("Orchestrator & workers"),
+    searchTerms: [msg("provider models reasoning effort traits review action questions ask first")],
   },
   {
     id: "root-budgets",
     to: "/settings/spaces",
-    title: msg("Root orchestrator budgets"),
+    title: msg("Root automation limits"),
     searchTerms: [msg("root orchestrator wakes hour day tool calls limits budgets unlimited")],
   },
   {

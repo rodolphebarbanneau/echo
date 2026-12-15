@@ -1,5 +1,6 @@
 /** Space settings inside native Settings: the directory, scope, layout, model and worker automation. */
 import assert from "node:assert/strict";
+import { savedModels } from "./orchestrator.ts";
 import { shot, type DemoSession, type Page, type WorkspaceControls } from "./support.ts";
 
 /** Starts and finishes in the seeded Kestrel Space settings with automation on. */
@@ -369,6 +370,98 @@ export async function verifyScopedSettings(
   return { settingsPath, scopedUrl, projectUrl };
 }
 
+const modelRoles = {
+  orchestrator: ["Orchestrator model", "Simulated agent"],
+  worker: ["Worker model", "Use Project settings"],
+  review: ["Review model", "Use worker model"],
+  action: ["Action questions", "Use Orchestrator model"],
+  widget: ["Widget Studio model", "Use Orchestrator model"],
+} as const;
+
+/** Pin all of the scope's roles together, then restore their individual defaults. */
+async function verifyModelPickers(page: Page, spaceId: string | null) {
+  const scope = spaceId ? "space" : "root";
+  const target = spaceId ?? "root";
+  const roles: (keyof typeof modelRoles)[] = spaceId
+    ? ["orchestrator", "worker", "review", "action"]
+    : ["orchestrator", "action", "widget"];
+  const original = await savedModels(page);
+  const expected = { ...original };
+  const rows = roles.map((role) => {
+    const [title, fallback] = modelRoles[role];
+    const row = page.locator(`#${scope}-${role}-model`);
+    const picker = row.getByRole("button", { name: title, exact: true, disabled: false });
+    const reset = row.getByRole("button", { name: /^Reset / });
+    const verify = async (pinned: boolean) => {
+      await picker.filter({ hasText: pinned ? "Simulated agent" : fallback }).waitFor();
+      await reset.waitFor({ state: pinned ? "visible" : "detached" });
+      // The demo model advertises no traits, so it has no effort or fast mode menu.
+      assert.equal(await row.locator("[data-composer-control-label]").count(), 0, title);
+    };
+    const change = async (pin: boolean) => {
+      const profile = role === "orchestrator";
+      const method = spaceId
+        ? "echo.policy.update"
+        : profile
+          ? "echo.orchestrator.setProfile"
+          : "echo.orchestrator.setRootModel";
+      const key = profile ? "orchestratorProfile" : `${role}ModelSelection`;
+      const value = profile
+        ? pin
+          ? { provider: "codex", model: "echo-offline", options: [] }
+          : { provider: "", model: "" }
+        : pin
+          ? { instanceId: "codex", model: "echo-offline" }
+          : null;
+      const menu = page.locator("[data-model-picker-content]");
+      if (pin) {
+        await picker.click();
+        await menu.locator('[data-model-picker-provider="codex"]').waitFor();
+        assert.equal(
+          await menu.getByRole("button", { name: /^(Open provider setup|Set up )/ }).count(),
+          0,
+        );
+      }
+      const [response] = await Promise.all([
+        page.waitForResponse(
+          (response) =>
+            response.url().endsWith("/api/echo/rpc") &&
+            response.request().method() === "POST" &&
+            response.request().postDataJSON()?.method === method,
+        ),
+        pin ? menu.getByRole("option", { name: /Simulated agent/i }).click() : reset.click(),
+      ]);
+      const { payload } = response.request().postDataJSON();
+      if (spaceId) {
+        assert.equal(payload.spaceId, spaceId);
+        assert.deepEqual(payload.patch, { [key]: value });
+      } else if (profile) {
+        assert.equal(payload.spaceId, null);
+        assert.deepEqual(payload.profile, value);
+      } else {
+        assert.deepEqual(payload.override, { role, selection: value });
+      }
+      const { ok, error } = await response.json();
+      assert(ok, JSON.stringify(error));
+      await verify(pin);
+      expected[target] = { ...expected[target], [key]: value };
+      assert.deepEqual(
+        await savedModels(page),
+        expected,
+        `${scope} ${title} changed other model settings`,
+      );
+    };
+    return { change, verify };
+  });
+  for (const row of rows) await row.verify(false);
+  for (const pin of [true, false]) {
+    for (const row of rows) await row.change(pin);
+    await page.reload();
+    for (const row of rows) await row.verify(pin);
+  }
+  assert.deepEqual(await savedModels(page), original, "Reset did not restore the original models");
+}
+
 export async function verifyOrchestratorModelSetting(
   { page, go }: DemoSession,
   { settings }: WorkspaceControls,
@@ -395,14 +488,44 @@ export async function verifyOrchestratorModelSetting(
     );
   } else {
     assert.match(await modelPicker.innerText(), /Simulated agent/i);
-    await modelPicker.click();
-    await page.locator('[data-model-picker-provider="codex"]').waitFor();
-    assert.equal(
-      await page.getByRole("button", { name: /^(Open provider setup|Set up )/ }).count(),
-      0,
-    );
-    await page.keyboard.press("Escape");
   }
+  const spaceId = scopedUrl.searchParams.get("spaceId");
+  assert(spaceId);
+  await go("/settings/spaces?spaceId=" + encodeURIComponent(spaceId) + "#space-models");
+  await verifyModelPickers(page, spaceId);
+  await go("/settings/spaces#root-models");
+  await verifyModelPickers(page, null);
+  console.log(
+    "Verified seven native model pickers, persisted selections, scope isolation and resets.",
+  );
+}
+
+async function verifySpaceLimits(page: Page) {
+  const limits = page.locator("#space-budgets");
+  await limits.getByRole("heading", { name: "Automation limits", exact: true }).waitFor();
+  const reset = limits.getByRole("button", { name: "Turn all off" });
+  const rounds = limits.locator("input#echo-policy-review-rounds");
+  const followUps = limits.locator("input#echo-budget-maxAutoFollowUpsWithoutProgress");
+  const ready = (name: string, checked: boolean) =>
+    limits.getByRole("switch", { name, checked, disabled: false }).waitFor();
+  await ready("Limit Review rounds", false);
+  assert.equal(await rounds.inputValue(), "5");
+  assert.equal(await followUps.inputValue(), "5");
+  await limits.getByRole("button", { name: "Increase Review rounds" }).click();
+  assert(await reset.isDisabled());
+  await limits.getByRole("switch", { name: "Limit Review rounds" }).click();
+  await ready("Limit Review rounds", true);
+  assert(await reset.isEnabled(), "A review limit alone should enable Turn all off");
+  await limits.getByRole("switch", { name: "Limit Automatic follow-ups" }).click();
+  await ready("Limit Automatic follow-ups", true);
+  await reset.click();
+  await ready("Limit Review rounds", false);
+  await ready("Limit Automatic follow-ups", false);
+  await page.reload();
+  await ready("Limit Review rounds", false);
+  assert.equal(await rounds.inputValue(), "6");
+  assert.equal(await limits.getByRole("switch", { checked: false }).count(), 5);
+  assert(await reset.isDisabled());
 }
 
 export async function verifySpaceAutomationSettings(
@@ -413,6 +536,7 @@ export async function verifySpaceAutomationSettings(
   await go(settingsPath);
   await linked.waitFor();
   await verifyWorkerAutomation(page);
+  await verifySpaceLimits(page);
   console.log(
     "Verified Master-owned Spaces, native Project scope and shared settings layout on desktop and compact screens.",
   );

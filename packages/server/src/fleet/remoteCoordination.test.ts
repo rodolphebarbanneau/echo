@@ -3,6 +3,7 @@ import { AuthFilesystemReadScope } from "@t3tools/contracts";
 import type { ProjectId } from "@echo/contracts";
 import { WORKER_REPORT_JSON_SCHEMA } from "@echo/contracts";
 import { prepareWorkerEffect } from "../engine/workerDispatch.ts";
+import { epochMillis, isoAt } from "../time.ts";
 import { dropReply } from "./loopbackT3.fixture.ts";
 import { barrier, projectId, setup, threadId, worker } from "./remoteCoordination.fixture.ts";
 
@@ -27,6 +28,7 @@ describe("linked T3 workers", () => {
     const left = await worker("left", "0.1.14");
     const right = await worker("right", "custom");
     const ack = barrier();
+    const history = barrier();
     right.state.pause.set("receipt", ack);
     const h = setup();
     try {
@@ -64,7 +66,18 @@ describe("linked T3 workers", () => {
         { messageId: messageA, text: "Left finished" },
         { messageId: "unrelated", text: "Different turn" },
       );
-      await h.mirror.pollEnvironment(a);
+      h.store.database.db
+        .prepare("UPDATE action_delivery SET updated_at=? WHERE id=?")
+        .run(isoAt(epochMillis() - 60 * 60_000), idA);
+      // Maintenance can run after the shell reports completion but before
+      // the worker's history page arrives. That is not a missing reply.
+      left.state.pause.set("/api/orchestration/threads/" + threadId + "/bounded", history);
+      const poll = h.mirror.pollEnvironment(a);
+      await history.entered;
+      h.deliveries.reconcile();
+      expect(h.receipt(idA)?.state).toBe("waiting");
+      history.resume();
+      await poll;
       h.deliveries.reconcile();
       expect(h.receipt(idA)).toMatchObject({
         state: "completed",
@@ -78,6 +91,7 @@ describe("linked T3 workers", () => {
       expect(right.commands).toHaveLength(1);
     } finally {
       ack.resume();
+      history.resume();
       h.close();
     }
   });

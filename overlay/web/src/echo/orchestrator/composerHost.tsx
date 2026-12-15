@@ -17,17 +17,6 @@ interface Host {
   readonly emptyState?: ReactNode;
 }
 
-export function coordinatorProfile(selection: ModelSelection) {
-  const effort = selection.options?.find(
-    ({ id }) => id === "reasoningEffort" || id === "effort",
-  )?.value;
-  return {
-    provider: selection.instanceId,
-    model: selection.model,
-    ...(typeof effort === "string" && effort ? { effort } : {}),
-  };
-}
-
 export const ComposerHost = createContext<Host | null>(null);
 
 export function useComposerHost(): Host | null {

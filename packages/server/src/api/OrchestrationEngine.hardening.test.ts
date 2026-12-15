@@ -12,6 +12,7 @@ import {
   AuthSettingsWriteScope,
   AuthSourceControlWriteScope,
   AuthTerminalOperateScope,
+  ProviderInstanceId,
 } from "@t3tools/contracts";
 import {
   ECHO_RPC_METHODS,
@@ -86,16 +87,33 @@ afterEach(() => {
   }
 });
 
+function workerInputShell(action: Action): GatewayThreadShell {
+  return {
+    environmentId: action.environmentId!,
+    threadId: action.threadId!,
+    projectId: null,
+    title: "Worker",
+    status: "waiting",
+    latestRunId: null,
+    branch: null,
+    pendingRequests: [
+      {
+        requestId: action.sourceRef!,
+        source: "t3_request",
+        kind: "input",
+        title: action.ask,
+        detail: action.summary,
+      },
+    ],
+    updatedAt: nowIso(),
+  };
+}
+
 function createEngineFixture(gatewayOverrides: Partial<T3Gateway> = {}) {
   const tmpDir = Fs.mkdtempSync(Path.join(Os.tmpdir(), "echo-hardening-"));
   let shells: Array<GatewayThreadShell> = [];
   const executedEffects: Array<EffectPayload> = [];
-  const wakeDispatches: Array<{
-    readonly orchestratorThreadId: ThreadId | null;
-    readonly workspacePath: string;
-    readonly title?: string;
-    readonly prompt: string;
-  }> = [];
+  const wakeDispatches: Array<Parameters<T3Gateway["sendMasterOrchestratorWake"]>[0]> = [];
   const registrations: Array<Parameters<EchoHost["registerOrchestratorMcp"]>[0]> = [];
   const titleUpdates: Array<Parameters<NonNullable<EchoHost["syncInternalThreadTitle"]>>[0]> = [];
   const openedThreads: Array<
@@ -129,6 +147,7 @@ function createEngineFixture(gatewayOverrides: Partial<T3Gateway> = {}) {
       sessionId: newId("pair"),
     }),
     revokeMasterSession: async () => true,
+    readMasterOrchestratorModelSelection: async () => null,
     ensureMasterOrchestratorThread: async (input) => {
       openedThreads.push(input);
       return {
@@ -200,12 +219,7 @@ function createEngineFixture(gatewayOverrides: Partial<T3Gateway> = {}) {
       return { threadId: "thr_1" as ThreadId };
     },
     sendMasterOrchestratorWake: async (input) => {
-      wakeDispatches.push({
-        orchestratorThreadId: input.orchestratorThreadId,
-        workspacePath: input.workspacePath,
-        ...(input.title === undefined ? {} : { title: input.title }),
-        prompt: input.prompt,
-      });
+      wakeDispatches.push(input);
       return {
         threadId: input.orchestratorThreadId ?? ("thr_orch_1" as ThreadId),
         runId: "run_1" as any,
@@ -279,6 +293,77 @@ async function proposeMerge(engine: OrchestrationEngine, targetBranch = "main") 
 }
 
 describe("Orchestration RPC authorization and recovery", () => {
+  it("persists isolated Root model choices with traits and applies permissions, replay and reset", async () => {
+    const { engine, openedThreads } = createEngineFixture();
+    const rpc = ECHO_RPC_METHODS;
+    const options = [
+      { id: "reasoningEffort", value: "high" },
+      { id: "fastMode", value: false },
+    ];
+    const profile = { provider: "codex", model: "deep", options };
+    const selection = {
+      instanceId: "claudeAgent",
+      model: "light",
+      options: [{ id: "effort", value: "low" }],
+    };
+    const payload = { mutationId: "root-action", override: { role: "action", selection } };
+    await expect(
+      engine.handleRpc(
+        { ...ADMIN_A, scopes: [AuthOrchestrationReadScope] },
+        rpc.orchestratorSetRootModel,
+        payload,
+      ),
+    ).rejects.toMatchObject({ code: "insufficient_scope" });
+    await engine.handleRpc(ADMIN_A, rpc.orchestratorSetRootModel, payload);
+    await engine.handleRpc(ADMIN_A, rpc.orchestratorSetRootModel, {
+      mutationId: "root-widget",
+      override: { role: "widget", selection },
+    });
+    await engine.handleRpc(ADMIN_A, rpc.orchestratorSetProfile, {
+      mutationId: "root-profile",
+      spaceId: null,
+      profile,
+    });
+    await engine.handleRpc(ADMIN_A, rpc.orchestratorEnsureThread, {
+      mutationId: "root-thread",
+      spaceId: null,
+    });
+    expect(openedThreads.at(-1)).toMatchObject(profile);
+    await engine.handleRpc(ADMIN_A, rpc.orchestratorSetRootModel, {
+      mutationId: "reset-action",
+      override: { role: "action", selection: null },
+    });
+    await engine.handleRpc(ADMIN_A, rpc.orchestratorSetRootModel, payload);
+    expect(engine.store.getSnapshot().rootModels).toEqual({
+      orchestratorProfile: profile,
+      actionModelSelection: null,
+      widgetModelSelection: selection,
+    });
+    await expect(
+      engine.handleRpc(ADMIN_A, rpc.orchestratorSetRootModel, {
+        mutationId: "bad-role",
+        override: { role: "worker", selection },
+      }),
+    ).rejects.toMatchObject({ code: "invalid_input" });
+    await expect(
+      engine.handleRpc(ADMIN_A, rpc.orchestratorSetProfile, {
+        mutationId: "bad-profile",
+        spaceId: null,
+        profile: { provider: "", model: "deep" },
+      }),
+    ).rejects.toMatchObject({ code: "invalid_input" });
+    await engine.handleRpc(ADMIN_A, rpc.orchestratorSetProfile, {
+      mutationId: "reset-root",
+      spaceId: null,
+      profile: { provider: "", model: "" },
+    });
+    expect(engine.store.getRootModels()).toEqual({
+      orchestratorProfile: { provider: "", model: "" },
+      actionModelSelection: null,
+      widgetModelSelection: selection,
+    });
+  });
+
   it("keeps a delegated builder in its Space and rejects changes to global or shared widgets", async () => {
     const { engine, wakeDispatches } = createEngineFixture();
     await engine.start();
@@ -545,7 +630,7 @@ describe("Orchestration RPC authorization and recovery", () => {
   });
 
   it("keeps worker request IDs separate from internal goal proposals", async () => {
-    const { engine, executedEffects } = createEngineFixture();
+    const { engine, executedEffects, setShells } = createEngineFixture();
     const space = engine.store.createSpace({ actor: "user", name: "Goal", color: "#123" });
     const goal = engine.store.goals.createGoal({
       actor: "user",
@@ -566,6 +651,7 @@ describe("Orchestration RPC authorization and recovery", () => {
         options: [{ id: "dismiss_goal", label: "No thanks" }],
       },
     })!;
+    setShells([workerInputShell(action)]);
     await engine.handleRpc(ADMIN_A, ECHO_RPC_METHODS.actionsResolve, {
       actionId: action.id,
       resolution: { optionId: "dismiss_goal" },
@@ -1659,7 +1745,7 @@ describe("Orchestration RPC authorization and recovery", () => {
   });
 
   it("delivers freeform resolution.note & resolution.answers on t3_request input Actions and blocks double-resolution/snooze/dismiss", async () => {
-    const { engine, executedEffects } = createEngineFixture();
+    const { engine, executedEffects, setShells } = createEngineFixture();
     await engine.start();
 
     const proj = engine.store.createSpace({ actor: "user", name: "Input Proj", color: "#3b82f6" });
@@ -1696,6 +1782,7 @@ describe("Orchestration RPC authorization and recovery", () => {
       resolvedAt: null,
     });
 
+    setShells([workerInputShell(inputAction)]);
     await engine.handleRpc(ADMIN_A, ECHO_RPC_METHODS.actionsResolve, {
       mutationId: "res_freeform",
       actionId: inputAction.id,
@@ -2422,6 +2509,7 @@ describe("Orchestration RPC authorization and recovery", () => {
       titleUpdates,
       registrations,
       openedThreads,
+      host,
     } = createEngineFixture();
     await engine.start();
 
@@ -2440,6 +2528,23 @@ describe("Orchestration RPC authorization and recovery", () => {
       spaceId: proj.id,
     })) as { threadId: ThreadId };
 
+    const rootSelection = {
+      instanceId: ProviderInstanceId.make("codex-personal"),
+      model: "planner",
+      options: [{ id: "reasoningEffort", value: "high" }],
+    };
+    const readSelection = vi
+      .spyOn(host, "readMasterOrchestratorModelSelection")
+      .mockResolvedValue(rootSelection);
+    const builderModel = {
+      instanceId: "claudeAgent",
+      model: "light",
+      options: [{ id: "thinking", value: false }],
+    };
+    await engine.handleRpc(ADMIN_A, ECHO_RPC_METHODS.orchestratorSetRootModel, {
+      mutationId: "wb_light",
+      override: { role: "widget", selection: builderModel },
+    });
     // 1. Start build via echo.widgets.startBuild targeting the Root board
     const buildRes = (await engine.handleRpc(ADMIN_A, ECHO_RPC_METHODS.widgetsStartBuild, {
       mutationId: "wb_start_1",
@@ -2467,6 +2572,20 @@ describe("Orchestration RPC authorization and recovery", () => {
     expect(registrations.at(-1)?.title).toBe(initialTitle);
     expect(openedThreads.at(-1)?.title).toBe(initialTitle);
 
+    expect(openedThreads.at(-1)).toMatchObject({
+      provider: builderModel.instanceId,
+      model: "light",
+      options: builderModel.options,
+    });
+    expect(wakeDispatches[0]).toMatchObject({
+      provider: builderModel.instanceId,
+      model: "light",
+      options: builderModel.options,
+    });
+    await engine.handleRpc(ADMIN_A, ECHO_RPC_METHODS.orchestratorSetRootModel, {
+      mutationId: "wb_reset",
+      override: { role: "widget", selection: null },
+    });
     // ensureBuilderThread returns the same dedicated threadId
     const ensuredRes = (await engine.handleRpc(
       ADMIN_A,
@@ -2477,6 +2596,13 @@ describe("Orchestration RPC authorization and recovery", () => {
       },
     )) as { environmentId: EnvironmentId; threadId: ThreadId };
     expect(ensuredRes.threadId).toBe(buildRes.threadId);
+    expect(readSelection).toHaveBeenCalledTimes(1);
+    expect(readSelection).toHaveBeenCalledWith(rootOrch.threadId);
+    expect(openedThreads.at(-1)).toMatchObject({
+      provider: rootSelection.instanceId,
+      model: rootSelection.model,
+      options: rootSelection.options,
+    });
 
     // Widget is NOT placed on any board yet
     expect(
@@ -3213,6 +3339,17 @@ describe("Orchestrator handoffs", () => {
     setShells([{ ...shell, latestRunId: "run_repeat" as RunId }]);
     await engine.mirror.pollEnvironment(target.environmentId);
     expect(engine.store.getManagedThread(target.environmentId, threadId)?.autoFollowUps).toBe(2);
+    for (const [run, latestReply, expected] of [
+      ["blocked", "Waiting for an invitation.", 2],
+      ["paraphrase", "I am still blocked on account access.", 2],
+      ["new_result", "Verified 12 new registrations.", 0],
+    ] as const) {
+      setShells([{ ...shell, latestRunId: run as RunId, latestReply }]);
+      await engine.mirror.pollEnvironment(target.environmentId);
+      expect(engine.store.getManagedThread(target.environmentId, threadId)?.autoFollowUps).toBe(
+        expected,
+      );
+    }
   });
 
   it("clears orphaned Thinking indicators at startup and while idle without replaying prompts", async () => {

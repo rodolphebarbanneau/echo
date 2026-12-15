@@ -1,18 +1,23 @@
 import {
+  EchoRpcError,
   WORKER_REPORT_SCHEMA_TAG,
   type Action,
   type ActionId,
   type EffectId,
   type EffectPayload,
   type EnvironmentId,
+  type RunId,
   type ThreadId,
 } from "@echo/contracts";
 import { canonicalJson, sha256Hex } from "../recordIdentity.ts";
+import { redactCredentials } from "../redaction.ts";
 import type { OrchestrationStore } from "../persistence/OrchestrationStore.ts";
 import type { EffectExecutor } from "./EffectExecutor.ts";
 import type { FleetMirror } from "../fleet/FleetMirror.ts";
 import type { GatewayPendingRequest, T3Gateway } from "../fleet/T3Gateway.ts";
 import { epochMillis, isoAt, nowIso } from "../time.ts";
+
+const DELIVERY_TIMEOUT_MS = 15 * 60_000;
 
 interface Delivery {
   id: EffectId;
@@ -25,7 +30,7 @@ interface Delivery {
   assignment_revision: number | null;
   worker_environment_id: EnvironmentId;
   worker_thread_id: ThreadId | null;
-  observed_run_id: string | null;
+  observed_run_id: RunId | null;
   kind: string;
   updated_at: string;
 }
@@ -43,6 +48,7 @@ const fingerprint = (action: Action) =>
 function stillOffered(
   request: GatewayPendingRequest,
   payload: Extract<EffectPayload, { kind: "answer_request" }>,
+  action: Action,
 ) {
   if (
     request.requestId !== payload.requestId ||
@@ -52,17 +58,42 @@ function stillOffered(
     request.nativeOnly
   )
     return false;
-  if (!payload.decision) return request.kind === "input";
+  // A reconnected worker can still expose the same request ID while the
+  // visible form or command has changed. Only forward the reviewed version.
+  const native = action.source === payload.source && action.sourceRef === payload.requestId;
+  if (!payload.decision)
+    return (
+      request.kind === "input" &&
+      (!native ||
+        !action.steps.length ||
+        canonicalJson(action.steps) === canonicalJson(request.steps ?? []))
+    );
   if (request.kind !== "approval") return false;
+  if (native) {
+    const command = action.evidence.find(
+      (item) => item.kind === "command" && item.provenance.source === "t3_command",
+    );
+    if (
+      (command?.kind === "command" ? command.command : "") !==
+      redactCredentials(request.command ?? "")
+    )
+      return false;
+  }
   const nativeId =
     payload.decision === "approve"
       ? "accept"
       : payload.decision === "reject"
         ? "decline"
         : payload.decision;
-  return request.options !== undefined
-    ? request.options.some(({ id }) => id === nativeId || id === payload.decision)
-    : nativeId === "accept" || nativeId === "decline";
+  if (request.options === undefined) return nativeId === "accept" || nativeId === "decline";
+  const offered = request.options.find(({ id }) => id === nativeId || id === payload.decision);
+  if (!offered) return false;
+  const reviewed = native && action.options.find(({ id }) => id === payload.decision);
+  return (
+    !reviewed ||
+    (reviewed.label === redactCredentials(offered.label) &&
+      (reviewed.hint ?? "") === redactCredentials(offered.hint ?? ""))
+  );
 }
 
 export class DecisionDelivery {
@@ -70,6 +101,7 @@ export class DecisionDelivery {
   private readonly executor: EffectExecutor;
   private readonly mirror: FleetMirror;
   private readonly gateway: T3Gateway;
+  private reportRecoveryStartedAt = 0;
   constructor(
     store: OrchestrationStore,
     executor: EffectExecutor,
@@ -96,13 +128,25 @@ export class DecisionDelivery {
       owner &&
       (owner.spaceId !== action.spaceId || this.store.actions.actionPredatesMove(action.id, owner))
     )
-      throw new Error("The worker moved. Refresh the decision.");
+      throw new EchoRpcError({
+        code: "conflict",
+        reason: "The worker moved. Refresh the decision.",
+      });
     const request =
       payload.kind === "answer_request"
-        ? shell?.pendingRequests.find((candidate) => stillOffered(candidate, payload))
+        ? shell?.pendingRequests.find(
+            (candidate) =>
+              candidate.requestId === payload.requestId && candidate.source === payload.source,
+          )
         : undefined;
-    if (payload.kind === "answer_request" && shell?.pendingRequestsComplete && !request)
-      throw new Error("This request is no longer waiting.");
+    if (
+      payload.kind === "answer_request" &&
+      (request ? !stillOffered(request, payload, action) : shell?.pendingRequestsComplete)
+    )
+      throw new EchoRpcError({
+        code: "conflict",
+        reason: "This request changed or is no longer waiting. Check the worker thread.",
+      });
     const effect = this.executor.planApprovedEffect({
       actor,
       action,
@@ -271,7 +315,7 @@ export class DecisionDelivery {
         return;
       }
       const payload = effect.payload;
-      if (payload.kind === "answer_request" && row.run_id) {
+      if (payload.kind === "answer_request") {
         const live = await this.gateway.pollShellDelta(
           payload.environmentId,
           0,
@@ -282,7 +326,7 @@ export class DecisionDelivery {
           (t) => t.threadId === payload.threadId && t.environmentId === payload.environmentId,
         );
         const request = worker?.pendingRequests.find((candidate) =>
-          stillOffered(candidate, payload),
+          stillOffered(candidate, payload, action),
         );
         if (
           !worker ||
@@ -290,7 +334,7 @@ export class DecisionDelivery {
           (row.run_id !== null && (request.runId ?? worker.latestRunId) !== row.run_id) ||
           !this.current(row, this.store.actions.getAction(row.action_id) ?? action)
         ) {
-          this.attention(row, "The worker is no longer waiting for that request.");
+          this.attention(row, "The worker’s request changed or is no longer waiting.");
           return;
         }
       }
@@ -308,12 +352,23 @@ export class DecisionDelivery {
     }
   }
   resume() {
+    this.reportRecoveryStartedAt = epochMillis();
     this.db.prepare("UPDATE action_delivery SET updated_at=? WHERE state='saved'").run(nowIso());
     for (const row of this.db.prepare("SELECT id FROM action_delivery WHERE state='saved'").all())
       void this.dispatch(row.id as EffectId, true);
   }
   reconcile(startup = false, settled?: { environmentId: EnvironmentId; threadId: ThreadId }) {
-    const deadline = isoAt(epochMillis() - 15 * 60_000);
+    const now = epochMillis();
+    if (startup) this.reportRecoveryStartedAt = now;
+    const deadline = isoAt(now - DELIVERY_TIMEOUT_MS);
+    // At startup the mirror is empty. A scoped settlement can also be the
+    // first of several reports in a single history page. Consume exact results
+    // immediately, but only the periodic sweep may declare a report missing.
+    // Give recovery a bounded window without rewriting receipt timestamps.
+    const checkMissingReports =
+      !settled &&
+      !this.store.automationPause &&
+      now - this.reportRecoveryStartedAt >= DELIVERY_TIMEOUT_MS;
     const rows = settled
       ? this.db
           .prepare(
@@ -371,21 +426,22 @@ export class DecisionDelivery {
           continue;
         }
       }
-      if (row.updated_at < deadline) {
-        const shell =
-          row.worker_thread_id &&
-          this.mirror.getThreadShell(row.worker_environment_id, row.worker_thread_id);
-        if (
-          shell &&
-          row.observed_run_id &&
-          (shell.activeRunId === row.observed_run_id ||
-            (shell.latestRunId === row.observed_run_id &&
-              (shell.status === "working" || shell.status === "waiting")))
-        )
-          continue;
+      if (checkMissingReports && row.updated_at < deadline) {
+        // Stock workers can acknowledge only a sequence number. The matching
+        // run ID may arrive at settlement, including after a long queue.
+        const activity = row.worker_thread_id
+          ? this.mirror.observedThreadActivity(
+              row.worker_environment_id,
+              row.worker_thread_id,
+              row.observed_run_id,
+            )
+          : "unavailable";
+        if (activity === "busy") continue;
         this.attention(
           row,
-          "The worker accepted your answer, but Echo hasn’t received its follow-up.",
+          activity === "unavailable"
+            ? "The worker accepted your answer, but Echo can’t check the thread right now."
+            : "The worker accepted your answer, but Echo hasn’t received its follow-up.",
         );
       }
     }

@@ -58,6 +58,7 @@ export function readWorkerOverride(provider: unknown, model: unknown): ModelSele
 export function resolveWorkerModel(input: {
   readonly launch: {
     readonly projectId: ProjectId;
+    readonly purpose?: string;
     readonly provider?: string;
     readonly model?: string;
   };
@@ -113,7 +114,11 @@ export function resolveWorkerModel(input: {
   const pinned = override ?? input.workerModel;
   if (pinned) {
     if (available(pinned)) return pinned;
-    const remedy = override ? "Remove the launch override" : "Change the Space’s Worker model";
+    const remedy = override
+      ? "Remove the launch override"
+      : launch.purpose === "review"
+        ? "Check the Space’s Review model and Worker model"
+        : "Change the Space’s Worker model";
     throw new WorkerModelConfigurationError({
       message: `Worker model ${pinned.instanceId} / ${pinned.model} is unavailable on the target machine. ${remedy} or enable that model for the Project.`,
     });

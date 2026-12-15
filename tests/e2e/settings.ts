@@ -77,30 +77,47 @@ export async function verifySidebarAppearance(page: CdpPage, baseUrl: string): P
     "Hiding the Root Orchestrator left the card visible",
   );
   // Escape cancels a real drag without closing the dialog or persisting a drop.
-  const drag = await page.eval<{ x: number; y: number; dest: number }>(`(() => {
-    const source = document.querySelector('${visible}').getBoundingClientRect();
-    const target = document.querySelector('[data-section-lane=hidden]').getBoundingClientRect();
-    return { x: source.x + 12, y: source.y + source.height / 2, dest: target.x + 20 };
-  })()`);
-  await page.mouse("mousePressed", drag.x, drag.y);
-  await page.mouse("mouseMoved", drag.x + 12, drag.y);
-  await page.mouse("mouseMoved", drag.dest, drag.y);
+  // Removing a section resizes the dialog. After Escape, the handle may be
+  // somewhere else. Use its live hit target for each independent gesture.
+  const beginDrag = async () => {
+    const point = await page.eval<{ x: number; y: number; dest: number }>(`(async () => {
+      const deadline = performance.now() + 5000;
+      let previous;
+      while (performance.now() < deadline) {
+        await new Promise(requestAnimationFrame);
+        const handle = document.querySelector('${visible}');
+        const source = handle?.getBoundingClientRect();
+        const target = document.querySelector('[data-section-lane=hidden]')?.getBoundingClientRect();
+        if (!source || !target) continue;
+        const x = Math.round(source.x + 12);
+        const y = Math.round(source.y + source.height / 2);
+        if (previous?.x === x && previous.y === y && handle.contains(document.elementFromPoint(x,y))) {
+          return {x, y, dest: target.x + 20};
+        }
+        previous = {x, y};
+      }
+      throw new Error("Spaces drag handle did not settle");
+    })()`);
+    await page.mouse("mouseMoved", point.x, point.y, { buttons: 0 });
+    await page.mouse("mousePressed", point.x, point.y);
+    await page.mouse("mouseMoved", point.x + 12, point.y);
+    return point;
+  };
+  const cancel = await beginDrag();
+  await page.mouse("mouseMoved", cancel.dest, cancel.y);
   assert(
     await page.waitFor(`document.querySelector('${visible}[aria-pressed=true]')`),
     "Section drag did not start",
   );
   await page.pressEscape();
-  await page.mouse("mouseReleased", drag.dest, drag.y);
+  await page.mouse("mouseReleased", cancel.dest, cancel.y);
   assert(
     await page.waitFor(
       `document.querySelector('${visible}:not([aria-pressed=true])') && ${spaces}`,
     ),
     "Escape did not cancel the section drag",
   );
-  // The cancelled overlay can still be animating. Activate the new sensor
-  // before moving onto the drop lane so a fast release cannot skip onMove.
-  await page.mouse("mousePressed", drag.x, drag.y);
-  await page.mouse("mouseMoved", drag.x + 12, drag.y);
+  const drag = await beginDrag();
   assert(
     await page.waitFor(`document.querySelector('${visible}[aria-pressed=true]')`),
     "Second section drag did not start",

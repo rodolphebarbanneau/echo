@@ -26,7 +26,9 @@ Existing local workspaces keep their agent profiles. To use the Codex or Claude 
 
 When updating to schema 19, the host enables default read-only [File access](/docs/spaces#file-access) for linked Projects that have no saved override on authorized machines. Every explicit **Off** opt-out and **Specific files and folders** allowlist is preserved and never silently overridden. Remote execution machines still require [Read project files](/docs/machines#workspace-permissions) before remote file reads are allowed.
 
-Schema 20 turns off the old default automation limits. If you already set your own limits, Echo keeps them. Review them under **Settings → Spaces**. Each Space and Root have a **Turn all off** control.
+Schema 20 turns off untouched default automation limits and keeps limits you explicitly set. If you customized just one wake, tool or follow-up limit, Echo keeps the group together. That can leave older values such as 40 tool calls per wake or 3 follow-ups enabled. Check **Settings → Spaces → Automation limits** in each Space. **Turn all off** also clears the review round limit. Root has its own **Root automation limits**.
+
+Schema 21 lets you [choose separate models](/docs/providers#pick-defaults-for-a-space) for **Review model** and **Action questions**. Existing Spaces keep their choices for the Orchestrator and workers. Until you choose a different model, reviews follow the worker model and Action questions follow the Orchestrator.
 
 When you upgrade from Alpha 9 to Alpha 10, the host updates the workspace database from schema 17 to 18 at startup. Update remote execution machines before enabling remote file reads. To return to Alpha 9, restore the backup you took before upgrading.
 

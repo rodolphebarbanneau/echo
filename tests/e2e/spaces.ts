@@ -223,18 +223,19 @@ export async function verifySpaceAppearance(
     const path = await page.eval("location.pathname + location.search + location.hash");
     throw new Error("Native search lost the Space or did not scroll to its boards at " + path);
   }
-  const dailyToggle = '[role="switch"][aria-label="Wakes / day"]';
+  const dailyToggle = '[role="switch"][aria-label="Limit Wakes / day"]:not([data-disabled])';
   const dailyLimit = "input#echo-budget-orchestratorRunsPerDay";
   assert(
     await page.waitFor(
-      `document.querySelector('${dailyToggle}')?.getAttribute('aria-checked') === 'false'`,
+      `document.querySelector('${dailyToggle}')?.getAttribute('aria-checked') === 'false' &&
+      document.querySelector('${dailyLimit}:enabled')?.value.replace(/[^0-9]/g, "") === "1000"`,
     ),
-    "Daily wake budget should start off by default",
+    "Daily wake limit should preview 1,000 while off",
   );
   await page.eval(`document.querySelector('${dailyToggle}').click()`);
   assert(
     await page.waitFor(`document.querySelector('${dailyLimit}:enabled')?.clientWidth > 0`),
-    "Daily wake budget field did not appear after opting in",
+    "Daily wake limit field should remain editable after opting in",
   );
   await page.shot("e2e-05-search-boards");
   const budget = await page.eval<{ available: number; required: number } | null>(`(() => {
@@ -251,14 +252,13 @@ export async function verifySpaceAppearance(
     budget.available >= budget.required,
     "Daily wake budget clips large values " + JSON.stringify(budget),
   );
-  const disableDaily = '[role="switch"][aria-label="Limit Wakes / day"]:not([data-disabled])';
   assert(
     await page.waitFor(
-      `document.querySelector('${disableDaily}')?.getAttribute('aria-checked') === 'true'`,
+      `document.querySelector('${dailyToggle}')?.getAttribute('aria-checked') === 'true'`,
     ),
     "Daily wake budget was not saved",
   );
-  await page.eval(`document.querySelector('${disableDaily}').click()`);
+  await page.eval(`document.querySelector('${dailyToggle}').click()`);
   assert(
     await page.waitFor(
       `document.querySelector('${dailyToggle}')?.getAttribute('aria-checked') === 'false'`,

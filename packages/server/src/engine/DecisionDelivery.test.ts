@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vite-plus/test";
+import { describe, expect, it, vi } from "vite-plus/test";
 import {
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
@@ -373,6 +373,211 @@ function createHarness(remoteBaseUrl?: string) {
 }
 
 describe("DecisionDelivery and remote answer_request receipt attribution", () => {
+  it("rechecks saved approvals without a run ID and refuses a changed command under the same ID", async () => {
+    const h = createHarness();
+    try {
+      const payload = {
+        kind: "answer_request",
+        environmentId: h.envId,
+        threadId,
+        requestId,
+        source: "t3_request",
+        decision: "approve",
+      } as const;
+      const reviewed = {
+        evidence: [
+          {
+            kind: "command",
+            where: "Worker",
+            command: "pnpm test",
+            provenance: { source: "t3_command", readAt: nowIso() },
+          },
+        ],
+      } as const;
+      const { deliveryId } = h.reserveAction(payload, reviewed);
+      expect(h.readDelivery(deliveryId)?.run_id).toBeNull();
+      const execute = vi.spyOn(h.gateway, "executeEffect").mockResolvedValue({});
+      vi.spyOn(h.gateway, "pollShellDelta").mockResolvedValue({
+        environmentId: h.envId,
+        cursor: 1,
+        threads: [
+          {
+            environmentId: h.envId,
+            threadId,
+            projectId,
+            title: "Worker",
+            status: "waiting",
+            latestRunId: null,
+            branch: null,
+            pendingRequests: [
+              {
+                requestId,
+                source: "t3_request",
+                kind: "approval",
+                title: "Confirm step",
+                detail: "Summary",
+                command: "pnpm build",
+              },
+            ],
+            pendingRequestsComplete: true,
+            updatedAt: nowIso(),
+          },
+        ],
+      });
+      await h.deliveries.dispatch(deliveryId, true);
+      expect(execute).not.toHaveBeenCalled();
+      expect(h.readDelivery(deliveryId)?.state).toBe("needs_attention");
+
+      // When the mismatch is already visible, fail before accepting the decision.
+      await h.mirror.pollEnvironment(h.envId);
+      expect(() => h.reserveAction(payload, reviewed)).toThrow(/request changed/);
+    } finally {
+      h.close();
+    }
+  });
+
+  it("reconciles multiple overdue runs from a history page before checking for missing reports", async () => {
+    vi.useFakeTimers();
+    const h = createHarness();
+    try {
+      const owner = h.store.getThreadAssignment(h.envId, threadId)!;
+      const target = { environmentId: h.envId, threadId };
+      const execute = vi.spyOn(h.gateway, "executeEffect");
+      const accepted = async (runId?: RunId) => {
+        execute.mockResolvedValueOnce(runId ? { threadId, runId } : { threadId });
+        const { deliveryId } = h.reserveAction(
+          prepareWorkerEffect({
+            kind: "send_message",
+            ...target,
+            message: "Proceed " + (runId ?? "after the current run"),
+          }),
+        );
+        await h.deliveries.dispatch(deliveryId);
+        expect(h.readDelivery(deliveryId)?.state).toBe("waiting");
+        return deliveryId;
+      };
+      const first = await accepted("first" as RunId);
+      const second = await accepted("second" as RunId);
+      const missing = await accepted();
+      vi.advanceTimersByTime(16 * 60_000);
+
+      // FleetMirror delivers settlements one at a time, even within a page.
+      h.insertWorkerResult(threadId, "first" as RunId, owner.revision);
+      h.deliveries.reconcile(false, target);
+      expect(h.readDelivery(first)?.state).toBe("completed");
+      expect(h.readDelivery(second)?.state).toBe("waiting");
+      h.insertWorkerResult(threadId, "second" as RunId, owner.revision);
+      h.deliveries.reconcile(false, target);
+      expect(h.readDelivery(second)?.state).toBe("completed");
+      expect(h.store.actions.findActionByDedupeKey("delivery:" + second)).toBeNull();
+
+      // Give a resumed workspace time to recover, but still surface a genuine loss.
+      h.deliveries.resume();
+      h.deliveries.reconcile();
+      expect(h.readDelivery(missing)?.state).toBe("waiting");
+      vi.advanceTimersByTime(16 * 60_000);
+      // A sequence-only receipt can still be queued behind a long-running turn.
+      vi.spyOn(h.gateway, "pollShellDelta").mockResolvedValue({
+        environmentId: h.envId,
+        cursor: 1,
+        threads: [
+          {
+            ...target,
+            projectId,
+            title: "Worker",
+            status: "working",
+            latestRunId: "active" as RunId,
+            branch: null,
+            pendingRequests: [],
+            updatedAt: nowIso(),
+          },
+        ],
+      });
+      vi.spyOn(h.gateway, "readWorkerRuns").mockResolvedValue([]);
+      await h.mirror.pollEnvironment(h.envId);
+      h.deliveries.reconcile();
+      expect(h.readDelivery(missing)).toMatchObject({ state: "waiting", observed_run_id: null });
+      // A permanently stale busy shell must not mask a missing report forever.
+      vi.advanceTimersByTime(61_000);
+      h.deliveries.reconcile();
+      expect(h.readDelivery(missing)?.state).toBe("needs_attention");
+      expect(h.store.actions.findActionByDedupeKey("delivery:" + missing)?.status).toBe("open");
+    } finally {
+      h.close();
+      vi.useRealTimers();
+    }
+  });
+
+  it("protects queued run receipts but reports a lost reply when a different turn waits for input", async () => {
+    vi.useFakeTimers();
+    const h = createHarness();
+    try {
+      const runId = "expected" as RunId;
+      const other = "other" as RunId;
+      const target = { environmentId: h.envId, threadId };
+      vi.spyOn(h.gateway, "executeEffect").mockResolvedValue({ threadId, runId });
+      const { deliveryId } = h.reserveAction(
+        prepareWorkerEffect({ kind: "send_message", ...target, message: "Proceed" }),
+      );
+      await h.deliveries.dispatch(deliveryId);
+      vi.advanceTimersByTime(16 * 60_000);
+      const poll = vi.spyOn(h.gateway, "pollShellDelta");
+      vi.spyOn(h.gateway, "readWorkerRuns").mockResolvedValue([]);
+      const observe = async (change: Partial<GatewayThreadShell>) => {
+        poll.mockResolvedValueOnce({
+          environmentId: h.envId,
+          cursor: 1,
+          threads: [
+            {
+              ...target,
+              projectId,
+              title: "Worker",
+              branch: null,
+              status: "waiting",
+              hasPendingWork: true,
+              latestRunId: other,
+              pendingRequests: [],
+              pendingRequestsComplete: true,
+              updatedAt: nowIso(),
+              ...change,
+            },
+          ],
+        });
+        await h.mirror.pollEnvironment(h.envId);
+        h.deliveries.reconcile();
+        return h.readDelivery(deliveryId)?.state;
+      };
+      // The expected run can sit anywhere between the active run and the queue tail.
+      expect(
+        await observe({
+          status: "working",
+          activeRunId: "active" as RunId,
+          nativeStatus: "queued",
+        }),
+      ).toBe("waiting");
+      expect(await observe({ latestRunId: runId })).toBe("waiting");
+      expect(await observe({ mayHaveHeldRuns: true })).toBe("waiting");
+      expect(
+        await observe({
+          pendingRequests: [
+            {
+              source: "t3_request",
+              requestId,
+              kind: "input",
+              title: "A new question",
+              detail: "",
+              runId: other,
+            },
+          ],
+        }),
+      ).toBe("needs_attention");
+      expect(h.store.actions.findActionByDedupeKey("delivery:" + deliveryId)?.status).toBe("open");
+    } finally {
+      h.close();
+      vi.useRealTimers();
+    }
+  });
+
   it("tracks the newly created run for sequence-only remote message-mode answer_request instead of the old run", async () => {
     const remote = await startRemoteAnswerWorker({
       capability: "message",

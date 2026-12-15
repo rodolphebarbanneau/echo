@@ -70,6 +70,7 @@ import {
   actionKindBadgeVariant,
   actionKindLabel,
   actionDetailSummary,
+  actionSettingsLink,
   formatActionResolution,
   formatSnoozedUntilLabel,
   acceptsActionReply,
@@ -380,6 +381,7 @@ function ActionViewContent({
   const isOpenAction = activeAction !== null && activeAction.status === "open";
   const decision = actionDecision(activeAction);
   const { canAsk, canSaveRule, canSavePermission } = useActionPermissions(activeAction);
+  const settingsLink = activeAction ? actionSettingsLink(activeAction) : null;
   const summary = activeAction ? actionDetailSummary(activeAction) : "";
   const isSingleStepOpen = isOpenAction && !decision && activeAction.steps.length === 0;
   const isMultiStepOpen = isOpenAction && !decision && activeAction.steps.length > 0;
@@ -1090,9 +1092,7 @@ function ActionViewContent({
                   ) : null}
                   {decision === "delivery" && <DeliverySource action={activeAction} />}
 
-                  {activeAction.source === "engine" &&
-                  activeAction.sourceRef === "worker-model" &&
-                  activeAction.spaceId ? (
+                  {settingsLink ? (
                     <Button
                       size="sm"
                       variant="outline"
@@ -1101,12 +1101,12 @@ function ActionViewContent({
                         void navigate({
                           to: "/settings/spaces",
                           search: { spaceId: activeAction.spaceId ?? undefined },
-                          hash: "space-worker-model",
+                          hash: settingsLink.hash,
                         })
                       }
                     >
                       <ExternalLinkIcon className="size-3.5" />
-                      Open worker model settings
+                      {settingsLink.label}
                     </Button>
                   ) : null}
 

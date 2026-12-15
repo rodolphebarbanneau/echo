@@ -10,6 +10,7 @@ import {
 import * as Schema from "effect/Schema";
 import {
   DEFAULT_ORCHESTRATOR_PROFILE,
+  profileFromSelection,
   ECHO_RPC_METHODS,
   ECHO_RPC_REQUIRED_SCOPES,
   EchoRpcError,
@@ -497,18 +498,27 @@ export class OrchestrationEngine {
     spaceId: SpaceId | null,
     input: OrchestratorProfile,
   ): Promise<OrchestratorProfile> {
+    if (input.options !== undefined && input.effort?.trim())
+      throw new EchoRpcError({
+        code: "invalid_input",
+        reason: "Choose reasoning effort only once.",
+      });
     const profile = {
       provider: input.provider.trim(),
       model: input.model.trim(),
+      ...(input.options !== undefined ? { options: input.options } : {}),
       ...(input.effort?.trim() ? { effort: input.effort.trim() } : {}),
     };
-    if (!profile.provider || !profile.model)
+    if (
+      (!profile.provider || !profile.model) &&
+      (profile.provider || profile.model || profile.options || profile.effort)
+    )
       throw new EchoRpcError({ code: "invalid_input", reason: "Choose a provider and model." });
     const threadId = spaceId
       ? requireSpace(this.store, spaceId).orchestratorThreadId
       : this.orchestratorThreads.getRootThreadId();
     if (threadId) await this.host.setMasterOrchestratorModelSelection?.({ threadId, ...profile });
-    else await this.host.validateOrchestratorProfile?.(profile);
+    else if (profile.provider) await this.host.validateOrchestratorProfile?.(profile);
     return profile;
   }
 
@@ -671,17 +681,6 @@ export class OrchestrationEngine {
         const status =
           (event.payload.status as "completed" | "failed" | "cancelled") ?? "completed";
         if (spaceId) {
-          if (
-            status === "completed" &&
-            managedThread?.managed &&
-            managedThread.autoFollowUps > 0 &&
-            event.payload.progressed === true
-          ) {
-            this.store.upsertManagedThread("system:fleet_mirror", {
-              ...managedThread,
-              autoFollowUps: 0,
-            });
-          }
           const isManaged = managedThread?.managed === true && managedThread.spaceId === spaceId;
           const isLinkedToActiveGoal =
             this.store.goals.listOwnedWorkLinks(event.environmentId, event.threadId, true).length >
@@ -1016,7 +1015,7 @@ export class OrchestrationEngine {
     const existingThreadId = space
       ? space.orchestratorThreadId
       : this.orchestratorThreads.getRootThreadId();
-    const { provider, model, effort } = space
+    const profile = space
       ? (this.store.getPolicy(space.id)?.orchestratorProfile ?? DEFAULT_ORCHESTRATOR_PROFILE)
       : this.store.getRootOrchestratorProfile();
     let threadId: ThreadId;
@@ -1026,9 +1025,7 @@ export class OrchestrationEngine {
         workspacePath: binding.workspacePath,
         title,
         existingThreadId,
-        provider,
-        model,
-        ...(effort === undefined ? {} : { effort }),
+        ...profile,
       });
       threadId = ensured.threadId;
     } else if (this.gateway.ensureMasterOrchestratorThread) {
@@ -1036,9 +1033,7 @@ export class OrchestrationEngine {
         existingThreadId,
         workspacePath: binding.workspacePath,
         title,
-        provider,
-        model,
-        ...(effort === undefined ? {} : { effort }),
+        ...profile,
       });
       threadId = ensured.threadId;
     } else {
@@ -1058,9 +1053,7 @@ export class OrchestrationEngine {
       threadId,
       workspacePath: binding.workspacePath,
       title,
-      provider,
-      model,
-      ...(effort === undefined ? {} : { effort }),
+      ...profile,
     };
   }
 
@@ -1086,6 +1079,7 @@ export class OrchestrationEngine {
     readonly provider: string;
     readonly model: string;
     readonly effort?: string;
+    readonly options?: OrchestratorProfile["options"];
     readonly widget: WidgetRecord;
   }> {
     const validSlug = assertCustomWidgetSlug(slug);
@@ -1111,10 +1105,16 @@ export class OrchestrationEngine {
       targetBoardLabel,
     });
 
-    const rootProfile = this.store.getRootOrchestratorProfile();
-    const provider = rootProfile.provider ?? DEFAULT_ORCHESTRATOR_PROFILE.provider;
-    const model = rootProfile.model ?? DEFAULT_ORCHESTRATOR_PROFILE.model;
-    const effort = rootProfile.effort;
+    const { widgetModelSelection, orchestratorProfile } = this.store.getRootModels();
+    // Automatic records an empty profile. Inherit the actual Root account
+    // instead of running provider discovery again on every Studio open.
+    const rootThreadId = this.orchestratorThreads.getRootThreadId();
+    const selection =
+      widgetModelSelection ??
+      (!orchestratorProfile.provider && rootThreadId
+        ? await this.host.readMasterOrchestratorModelSelection?.(rootThreadId)
+        : null);
+    const profile = selection ? profileFromSelection(selection) : orchestratorProfile;
     const existingThreadId = widget.builderThreadId ?? null;
 
     let threadId: ThreadId;
@@ -1123,9 +1123,7 @@ export class OrchestrationEngine {
         workspacePath: binding.workspacePath,
         title: threadTitle,
         existingThreadId,
-        provider,
-        model,
-        ...(effort === undefined ? {} : { effort }),
+        ...profile,
       });
       threadId = ensured.threadId;
     } else if (this.gateway.ensureMasterOrchestratorThread) {
@@ -1133,9 +1131,7 @@ export class OrchestrationEngine {
         existingThreadId,
         workspacePath: binding.workspacePath,
         title: threadTitle,
-        provider,
-        model,
-        ...(effort === undefined ? {} : { effort }),
+        ...profile,
       });
       threadId = ensured.threadId;
     } else {
@@ -1162,9 +1158,7 @@ export class OrchestrationEngine {
       threadId,
       workspacePath: binding.workspacePath,
       title: threadTitle,
-      provider,
-      model,
-      ...(effort === undefined ? {} : { effort }),
+      ...profile,
       widget: persistedWidget,
     };
   }
@@ -1320,6 +1314,7 @@ export class OrchestrationEngine {
         title: ensured.title,
         provider: ensured.provider,
         model: ensured.model,
+        ...(ensured.options ? { options: ensured.options } : {}),
         ...(ensured.effort === undefined ? {} : { effort: ensured.effort }),
         prompt: builderPrompt,
       });

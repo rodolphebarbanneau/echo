@@ -44,6 +44,7 @@ interface EnvMirrorState {
   readonly sessionSecretRef: string;
   cursor: number;
   threads: Map<ThreadId, GatewayThreadShell>;
+  capturing?: ReadonlySet<ThreadId>;
   archived?: Set<ThreadId>;
   waits?: Map<ThreadId, number>;
   pending?: Promise<ReadonlyArray<FleetEvent>>;
@@ -125,6 +126,50 @@ export class FleetMirror {
 
   isArchived(environmentId: EnvironmentId, threadId: ThreadId): boolean {
     return this.states.get(environmentId)?.archived?.has(threadId) ?? false;
+  }
+
+  /** A shell can become idle before its run history finishes downloading.
+   * Absence or a stale busy indicator cannot establish what the worker did. */
+  observedThreadActivity(environmentId: EnvironmentId, threadId: ThreadId, runId?: RunId | null) {
+    const machine = this.store.fleet.getEnvironment(environmentId);
+    if (
+      machine?.status !== "connected" ||
+      !machine.lastSeenAt ||
+      !(Date.parse(machine.lastSeenAt) >= epochMillis() - 60_000) ||
+      this.isArchived(environmentId, threadId)
+    )
+      return "unavailable";
+    const thread = this.getThreadShell(environmentId, threadId);
+    if (!thread) return "unavailable";
+    if (this.states.get(environmentId)?.capturing?.has(threadId)) return "busy";
+    // The latest unheld run can be queued behind the active one. Only
+    // discount a different turn when the foreground and latest run agree.
+    // Waiting runs can own an input card without an interruptible active run.
+    const foreground =
+      thread.activeRunId ??
+      (thread.status === "waiting" || (thread.status === "working" && !thread.hasPendingWork)
+        ? thread.latestRunId
+        : null);
+    if (
+      runId &&
+      foreground &&
+      foreground === thread.latestRunId &&
+      foreground !== runId &&
+      thread.nativeStatus !== "queued" &&
+      !thread.mayHaveHeldRuns &&
+      thread.pendingRequestsComplete !== false &&
+      !thread.pendingRequests.some((request) => request.runId === runId)
+    )
+      return "idle";
+    if (
+      thread.activeRunId ||
+      thread.hasPendingWork ||
+      thread.pendingRequests.length ||
+      thread.status === "waiting" ||
+      thread.status === "working"
+    )
+      return "busy";
+    return thread.pendingRequestsComplete === false ? "unavailable" : "idle";
   }
 
   listThreadShells(environmentId?: EnvironmentId): ReadonlyArray<GatewayThreadShell> {
@@ -1042,7 +1087,12 @@ export class FleetMirror {
         }
       }
     };
-    await Promise.all(Array.from({ length: Math.min(4, capture.length) }, drain));
+    state.capturing = new Set(capture.map(({ shell }) => shell.threadId));
+    try {
+      await Promise.all(Array.from({ length: Math.min(4, capture.length) }, drain));
+    } finally {
+      delete state.capturing;
+    }
     return emitted;
   }
 
@@ -1078,10 +1128,9 @@ export class FleetMirror {
         ...(captured?.requestedAt ? { requestedAt: captured.requestedAt } : {}),
         ...(!captured && shell.nativeStatus ? { nativeStatus: shell.nativeStatus } : {}),
         ...(!captured && shell.latestRunStopRequested ? { stopActor: "user" } : {}),
+        // The capture cursor needs the raw digest. Only the inbox has the
+        // parsed result and assignment history needed to judge progress.
         resultDigest,
-        progressed:
-          resultDigest !== null &&
-          resultDigest !== this.store.lastWorkerResultDigest(environmentId, threadId),
         status,
         projectId: shell.projectId,
         threadTitle: redactCredentials(shell.title),

@@ -365,7 +365,7 @@ export class OrchestrationMcpServer {
     }
 
     if (binding.scope !== "widget" && !binding.session?.clarification) {
-      const budget = this.dispatcher.recordToolCall(binding.spaceId);
+      const budget = this.dispatcher.recordToolCall(binding.spaceId, activeRunId);
       if (!budget.ok) {
         throw new Error(budget.reason ?? "Tool call budget exceeded for this wake.");
       }
@@ -416,8 +416,8 @@ export class OrchestrationMcpServer {
             binding.spaceId,
             toolName,
             key,
-            this.dispatcher.getActiveWake(binding.spaceId)?.id ?? null,
-            (id) => this.executeTool(binding, toolName, args, commit, id),
+            this.dispatcher.getActiveWake(binding.spaceId, activeRunId)?.id ?? null,
+            (id) => this.executeTool(binding, toolName, args, commit, id, activeRunId),
             digest,
             source?.(),
           )
@@ -460,7 +460,9 @@ export class OrchestrationMcpServer {
         ? `widget_builder:${binding.widgetSlug ?? "unknown"}`
         : `orchestrator:${binding.spaceId ?? "root"}`;
     const activeWake =
-      binding.scope === "widget" ? null : this.dispatcher.getActiveWake(binding.spaceId);
+      binding.scope === "widget"
+        ? null
+        : this.dispatcher.getActiveWake(binding.spaceId, activeRunId);
 
     return this.handlers[toolName]({
       actor,

@@ -103,8 +103,117 @@ function fixture(projectId?: ProjectId) {
     database.db.prepare("UPDATE worker_result SET attempts=2 WHERE id=?").run(id);
     inbox.recover();
   };
-  return { store, spaceId, inbox, capture, event, stall };
+  return { store, spaceId, environmentId, threadId, inbox, capture, event, stall };
 }
+
+it("resets automatic follow-ups for new work, never for a rephrased blocker or a replay", () => {
+  const { store, environmentId, threadId, capture } = fixture();
+  const managed = () => store.getManagedThread(environmentId, threadId)!;
+  const followUp = () => store.upsertManagedThread("test", { ...managed(), autoFollowUps: 2 });
+  const report = {
+    version: 1,
+    outcome: "blocked",
+    summary: "The venue has not confirmed.",
+    changes: [],
+    verification: [],
+    evidence: [{ key: "venue", description: "Venue confirmation missing" }],
+    blockers: [],
+    nextSteps: [],
+    decisions: [],
+  };
+  followUp();
+  capture("blocked", "", report);
+  capture("paraphrase", "", {
+    ...report,
+    summary: "Waiting on the venue manager.",
+    evidence: [{ key: "venue", description: "Still missing the venue confirmation" }],
+  });
+  capture("partial", "", {
+    ...report,
+    outcome: "partial",
+    changes: [{ text: "No changes yet", evidenceKeys: [] }],
+    verification: [{ text: "Not run", evidenceKeys: [] }],
+  });
+  capture("question", "Should I have the booking confirmed?");
+  capture("blocked-prose", "I am still waiting for a verified booking.");
+  capture("blocked-french", "Toujours bloqué, le dossier préparé attend une réponse.");
+  expect(managed().autoFollowUps).toBe(2);
+
+  const tentative = {
+    ...report,
+    outcome: "partial",
+    changes: [
+      { text: "Created a shortlist of three venues.", evidenceKeys: [] },
+      { text: "Prepared a budget for each venue.", evidenceKeys: [] },
+    ],
+  };
+  capture("shortlist", "", tentative);
+  expect(managed().autoFollowUps).toBe(0);
+  followUp();
+  capture("another-blocker", "", report);
+  capture("same-results", "", {
+    ...tentative,
+    summary: "The shortlist is ready, still no confirmation.",
+    changes: tentative.changes.toReversed(),
+    evidence: [{ key: "venue", description: "Waiting for coordinator" }],
+  });
+  capture("subset", "", {
+    ...tentative,
+    changes: [{ text: "PREPARED a budget for each venue!", evidenceKeys: [] }],
+  });
+  expect(managed().autoFollowUps).toBe(2);
+  capture("verification", "", {
+    ...tentative,
+    verification: [{ text: "All three venues have wheelchair access.", evidenceKeys: [] }],
+  });
+  expect(managed().autoFollowUps).toBe(0);
+  followUp();
+  capture("draft", "J’ai rédigé le programme de la matinée.");
+  expect(managed().autoFollowUps).toBe(0);
+  followUp();
+  capture("same-draft", "J’ai rédigé le programme de la matinée. En attente de la salle.");
+  expect(managed().autoFollowUps).toBe(2);
+  capture("checks", "Staging smoke test: 8/8 passed. Green, no follow-up needed.");
+  expect(managed().autoFollowUps).toBe(0);
+});
+
+it("counts a newly drafted document once without treating its contents as a decision", () => {
+  const { store, environmentId, threadId, capture } = fixture();
+  const managed = () => store.getManagedThread(environmentId, threadId)!;
+  const followUp = () => store.upsertManagedThread("test", { ...managed(), autoFollowUps: 2 });
+  followUp();
+  capture("writing", "Drafted the workshop agenda.");
+  expect(managed().autoFollowUps).toBe(0);
+  followUp();
+  capture("replay", "Drafted the workshop agenda. Should you attend?");
+  capture("sample", "Draft: We prepared a morning session. Should you attend?");
+  expect(managed().autoFollowUps).toBe(2);
+  expect(store.actions.listActions()).toHaveLength(0);
+});
+
+it("routes only the user's decision from concurrent worker reports and deduplicates replay", () => {
+  const { store, capture } = fixture();
+  const reports = [
+    "Staging smoke test: 8/8 passed. Green, no follow-up needed.",
+    "Pour l'atelier fictif : préférez-vous mardi matin ou jeudi soir ?",
+    'Not modified: I have no file tools in this session. Paste into the draft: DRAFT (synthetic demo): "How do you normally schedule a meeting?"',
+  ];
+  for (const pass of ["initial", "replay"]) {
+    const results = reports.map((text, i) => capture(pass + i, text));
+    const actions = store.actions.listActions();
+    expect(actions).toMatchObject([
+      {
+        kind: "input",
+        ask: "préférez-vous mardi matin ou jeudi soir ?",
+        summary: "Pour l'atelier fictif",
+        sourceRef: "initial1",
+      },
+    ]);
+    expect(
+      results.flatMap((result) => result.items.filter((item) => item.kind === "decision")),
+    ).toMatchObject([{ disposition: { kind: "action", reference: actions[0]!.id } }]);
+  }
+});
 
 it("keeps precise question links across a grouped report, a subset replay and a closed choice", () => {
   const { store, spaceId, capture, inbox } = fixture();

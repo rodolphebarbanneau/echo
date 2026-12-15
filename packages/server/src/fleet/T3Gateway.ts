@@ -375,6 +375,7 @@ export interface T3Gateway {
     readonly provider?: string;
     readonly model?: string;
     readonly effort?: string;
+    readonly options?: ModelSelection["options"];
   }) => Promise<{ readonly threadId: ThreadId; readonly projectId: ProjectId }>;
 
   /** Rejects with `WakeNotDeliveredError` only when nothing was dispatched. */
@@ -385,6 +386,7 @@ export interface T3Gateway {
     readonly provider: string;
     readonly model: string;
     readonly effort?: string;
+    readonly options?: ModelSelection["options"];
     readonly prompt: string;
     readonly notification?: OrchestratorWakeNotification;
   }) => Promise<{ readonly threadId: ThreadId; readonly runId: RunId | null }>;

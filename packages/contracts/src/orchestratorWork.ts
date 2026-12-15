@@ -122,6 +122,20 @@ export const OrchestratorWork = Schema.Struct({
       maxToolCallsPerRun: Schema.NullOr(Schema.Int),
     }),
   ),
+  wakeUsage: Schema.optionalKey(
+    Schema.Struct({
+      hourCount: Schema.Int,
+      dayCount: Schema.Int,
+      hourLimit: Schema.NullOr(Schema.Int),
+      dayLimit: Schema.NullOr(Schema.Int),
+      nextSlot: Schema.NullOr(
+        Schema.Struct({
+          limitKind: Schema.Literals(["hourly", "daily"]),
+          retryAt: Schema.Number,
+        }),
+      ),
+    }),
+  ),
   pendingOperations: Schema.Int,
   pendingReports: Schema.Int,
   pendingReviews: Schema.Int,

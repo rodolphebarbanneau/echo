@@ -488,6 +488,43 @@ describe("Space inspection", () => {
     expect((await h.read("README.md")).status).toBe("inaccessible");
   });
 
+  it("blocks provider login files before dispatching a default read to a worker", async () => {
+    const h = await setup();
+    h.move("C:\\example\\.codex\\");
+    await expect(
+      h.save({ wholeProject: false, locations: [{ kind: "file", path: "auth.json" }] }),
+    ).rejects.toMatchObject({ code: "invalid_input" });
+    expect((await h.read("AUTH.json")).status).toBe("inaccessible");
+    expect(h.reads()).toBe(0);
+    expect((await h.read("AGENTS.md")).status).toBe("available");
+  });
+
+  it("keeps safe entries in older allowlists that include a protected login file", async () => {
+    const h = await setup();
+    const { workspaceRoot, projectCreatedAt, revision } = await h.inspect();
+    h.engine.store.setFileAccess(
+      "fixture",
+      h.spaceId,
+      environmentId,
+      projectId,
+      revision,
+      workspaceRoot,
+      projectCreatedAt,
+      {
+        wholeProject: false,
+        locations: [
+          { kind: "file", path: ".codex/auth.json" },
+          { kind: "file", path: "README.md" },
+        ],
+      },
+    );
+    expect((await h.inspect()).policy.locations).toEqual([{ kind: "file", path: "README.md" }]);
+    expect((await h.read(".codex/auth.json")).status).toBe("inaccessible");
+    expect((await h.read("other.md")).status).toBe("inaccessible");
+    expect((await h.read("README.md")).status).toBe("available");
+    expect(h.reads()).toBe(1);
+  });
+
   it("does not offer or grant reads inside protected Project roots across machines", async () => {
     const h = await setup();
     for (const root of ["/work/.git/subfolder", "C:\\work\\.ssh\\keys"]) {

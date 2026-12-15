@@ -39,7 +39,8 @@ type WorkerLaunch = Extract<EffectPayload, { kind: "launch_thread" }>;
 const isWorkerModelConfigurationError = Schema.is(WorkerModelConfigurationError);
 
 function workerModelActionKey(spaceId: SpaceId, launch: WorkerLaunch): string {
-  return `worker-model:${sha256Hex(canonicalJson([spaceId, launch.environmentId, launch.projectId]))}`;
+  const role = launch.purpose === "review" ? "review-model" : "worker-model";
+  return `${role}:${sha256Hex(canonicalJson([spaceId, launch.environmentId, launch.projectId]))}`;
 }
 
 /**
@@ -781,11 +782,12 @@ export class EffectExecutor {
         }
       }
 
-      // Apply the Space's worker preference to all launches, including reviews and retries.
+      const launchPolicy =
+        effect.payload.kind === "launch_thread" && spaceId ? this.store.getPolicy(spaceId) : null;
       const workerModel =
-        effect.payload.kind === "launch_thread" && spaceId
-          ? this.store.getPolicy(spaceId)?.workerModelSelection
-          : undefined;
+        effect.payload.kind === "launch_thread" && effect.payload.purpose === "review"
+          ? (launchPolicy?.reviewModelSelection ?? launchPolicy?.workerModelSelection)
+          : launchPolicy?.workerModelSelection;
       const ownerAtDispatch =
         "threadId" in payload && payload.threadId
           ? this.store.getThreadAssignment(payload.environmentId, payload.threadId)
@@ -962,20 +964,24 @@ export class EffectExecutor {
   private openWorkerModelAction(spaceId: SpaceId, launch: WorkerLaunch, reason: string): Action {
     const machine = this.store.fleet.getEnvironment(launch.environmentId)?.name.trim();
     const title = workerThreadTitle(launch.title, null);
+    const role = launch.purpose === "review" ? "review" : "worker";
     return this.store.actions.upsertAction("system:worker_model", {
       spaceId,
       environmentId: launch.environmentId,
       threadId: null,
       checkId: launch.checkId ?? null,
       source: "engine",
-      sourceRef: "worker-model",
+      sourceRef:
+        launch.purpose === "review" && this.store.getPolicy(spaceId)?.reviewModelSelection
+          ? "review-model"
+          : "worker-model",
       dedupeKey: workerModelActionKey(spaceId, launch),
       kind: "failed",
       rank: 12,
       ask:
         machine && machine !== launch.environmentId
-          ? `Choose a worker model for ${machine}`
-          : "Choose a worker model",
+          ? `Choose a ${role} model for ${machine}`
+          : `Choose a ${role} model`,
       summary: `${reason}\n\nEcho couldn’t start ${title ? `“${title}”` : "this worker"}.`,
       options: [
         { id: "configured", label: "I’ve updated the model", hint: "Ask Echo to try again." },

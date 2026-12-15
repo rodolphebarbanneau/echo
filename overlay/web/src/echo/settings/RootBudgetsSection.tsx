@@ -1,10 +1,5 @@
 import { selectRootBudgets } from "@echo/client/state/policy";
-import {
-  DEFAULT_ROOT_BUDGETS,
-  ECHO_RPC_METHODS,
-  LEGACY_DEFAULT_SPACE_BUDGETS,
-  type RootBudgets,
-} from "@echo/contracts";
+import { DEFAULT_ROOT_BUDGETS, ECHO_RPC_METHODS, type RootBudgets } from "@echo/contracts";
 import { AuthSettingsWriteScope } from "@t3tools/contracts";
 import { RotateCcwIcon } from "lucide-react";
 import { useRef, useState } from "react";
@@ -24,25 +19,21 @@ const ROOT_BUDGET_FIELDS: ReadonlyArray<{
   readonly key: keyof RootBudgets;
   readonly label: string;
   readonly hint: string;
-  readonly defaultValue: number;
 }> = [
   {
     key: "orchestratorRunsPerHour",
     label: "Wakes / hour",
     hint: "Maximum Root orchestrator runs in any 60 minutes.",
-    defaultValue: LEGACY_DEFAULT_SPACE_BUDGETS.orchestratorRunsPerHour,
   },
   {
     key: "orchestratorRunsPerDay",
     label: "Wakes / day",
     hint: "Maximum Root orchestrator runs in any 24 hours.",
-    defaultValue: LEGACY_DEFAULT_SPACE_BUDGETS.orchestratorRunsPerDay,
   },
   {
     key: "maxToolCallsPerRun",
     label: "Tool calls / wake",
     hint: "Maximum tool calls in a single Root wake.",
-    defaultValue: LEGACY_DEFAULT_SPACE_BUDGETS.maxToolCallsPerRun,
   },
 ];
 
@@ -59,13 +50,15 @@ export function RootBudgetsSection() {
   const { state, mutate, activeHostEnvironmentId } = useEcho();
   const denied = useEnvironmentScopeDenied(activeHostEnvironmentId, AuthSettingsWriteScope);
   const readOnlyReason = denied
-    ? gt`You need permission to edit settings on the Master to change these budgets.`
+    ? gt`You need permission to edit settings on the Master to change these limits.`
     : state.status !== "connected" || state.error !== null
-      ? gt`Reconnect to the Master to change these budgets.`
+      ? gt`Reconnect to the Master to change these limits.`
       : undefined;
 
   return (
     <RootBudgetsSectionView
+      key={activeHostEnvironmentId}
+      hostId={activeHostEnvironmentId}
       synced={selectRootBudgets(state)}
       readOnlyReason={readOnlyReason}
       save={(budgets) =>
@@ -76,10 +69,12 @@ export function RootBudgetsSection() {
 }
 
 export function RootBudgetsSectionView({
+  hostId,
   synced,
   readOnlyReason,
   save,
 }: {
+  readonly hostId: string | null;
   readonly synced: RootBudgets;
   readonly readOnlyReason?: string | undefined;
   readonly save: (budgets: RootBudgets) => Promise<RootBudgets>;
@@ -87,14 +82,14 @@ export function RootBudgetsSectionView({
   const gt = useGT();
   const inFlight = useRef(false);
   const [saving, setSaving] = useState(false);
-  const [optimistic, setOptimistic] = useState<{
+  const [acknowledged, setAcknowledged] = useState<{
     readonly base: RootBudgets;
     readonly next: RootBudgets;
   } | null>(null);
 
   // The feed replaces this object only on a Root budget update or fresh snapshot.
   // A later reset to the same values must not resurrect an earlier local edit.
-  const budgets = optimistic?.base === synced ? optimistic.next : synced;
+  const budgets = acknowledged?.base === synced ? acknowledged.next : synced;
   const allOff = sameRootBudgets(budgets, DEFAULT_ROOT_BUDGETS);
   const disabled = !!readOnlyReason || saving;
 
@@ -102,13 +97,11 @@ export function RootBudgetsSectionView({
     if (readOnlyReason || inFlight.current) return;
     inFlight.current = true;
     setSaving(true);
-    setOptimistic({ base: synced, next });
     try {
       const saved = await save(next);
-      setOptimistic({ base: synced, next: saved });
+      setAcknowledged({ base: synced, next: saved });
       toastManager.add({ title: message });
     } catch (err) {
-      setOptimistic(null);
       toastManager.add({
         title: gt`Couldn’t save change`,
         description: err instanceof Error ? err.message : String(err),
@@ -123,17 +116,17 @@ export function RootBudgetsSectionView({
   return (
     <SettingsSection
       id="root-budgets"
-      title={gt`Root orchestrator budgets`}
+      title={gt`Root automation limits`}
       description={
         readOnlyReason ??
-        gt`Optional caps on Root orchestrator activity across Spaces. Off by default.`
+        gt`Limits are off by default. Edit a number, then switch it on to apply it to the Root Orchestrator.`
       }
       headerAction={
         <Button
           variant="ghost-muted"
           size="xs"
           disabled={disabled || allOff}
-          onClick={() => void saveBudgets({ ...DEFAULT_ROOT_BUDGETS }, gt`Root budgets turned off`)}
+          onClick={() => void saveBudgets({ ...DEFAULT_ROOT_BUDGETS }, gt`Root limits turned off`)}
         >
           <RotateCcwIcon className="size-3" />
           <span>{gt`Turn all off`}</span>
@@ -155,14 +148,16 @@ export function RootBudgetsSectionView({
           control={
             <BudgetLimitControl
               id={`echo-root-budget-${field.key}`}
+              hostId={hostId}
+              spaceId={null}
+              field={field.key}
               ariaLabel={`Root ${field.label}`}
               value={budgets[field.key]}
-              defaultEnabledValue={field.defaultValue}
               disabled={disabled}
               onCommit={(nextValue) =>
                 void saveBudgets(
                   { ...budgets, [field.key]: nextValue },
-                  nextValue === null ? gt`Root budget turned off` : gt`Root budget updated`,
+                  nextValue === null ? gt`Root limit turned off` : gt`Root limit updated`,
                 )
               }
             />

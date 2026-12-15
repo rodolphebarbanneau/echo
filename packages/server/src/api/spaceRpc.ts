@@ -4,6 +4,7 @@ import {
   ECHO_RPC_METHODS,
   EchoRpcError,
   SpacePolicyPatch,
+  profileFromSelection,
   SpaceStatus,
   type SpaceId,
   type EnvironmentId,
@@ -404,6 +405,9 @@ export function createSpaceHandlers({
           code: "invalid_input",
           reason: `Invalid policy patch: ${err instanceof Error ? err.message : String(err)}`,
         });
+      }
+      if (patch.actionModelSelection) {
+        await host.validateOrchestratorProfile?.(profileFromSelection(patch.actionModelSelection));
       }
       if (patch.orchestratorProfile) {
         patch = {

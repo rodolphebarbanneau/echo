@@ -1,6 +1,7 @@
 import * as NodeOS from "node:os";
 // oxlint-disable-next-line effecttsgo/node-builtin-import -- pure path helper exported for direct unit testing.
 import * as NodePath from "node:path";
+import { modelSelectionCommandType, withLegacyUltracodeEffort } from "@t3tools/shared/model";
 import { isLocalLoopbackHost } from "@t3tools/shared/hostClassification";
 import { randomUuidV4 } from "@t3tools/provider-core/server/randomUuid";
 import {
@@ -13,6 +14,7 @@ import {
   type ModelSelection,
   type ProjectId as T3ProjectId,
   type ProviderInstanceId,
+  type ProviderOptionDescriptor,
   type RunId as T3RunId,
   type RuntimeRequestId,
   type ThreadId as T3ThreadId,
@@ -74,7 +76,7 @@ import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts
 import * as ProjectService from "../project/ProjectService.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as PullRequestService from "../pullRequest/PullRequestService.ts";
-import { ExecutionRoles, restrictedProject } from "./executionRoles.ts";
+import { ExecutionRoles, restrictedProject, sameModelSelection } from "./executionRoles.ts";
 import { readOrchestratorHistory } from "./orchestratorHistory.ts";
 import {
   clarificationStatus,
@@ -245,13 +247,15 @@ export interface ProviderCandidate extends EchoProviderCandidate {
   readonly instanceId: ProviderInstanceId;
   readonly models: ReadonlyArray<{
     readonly slug: string;
-    readonly isLegacy?: boolean;
+    readonly isLegacy?: boolean | undefined;
     readonly capabilities?: {
-      readonly optionDescriptors?: ReadonlyArray<{
-        readonly id: string;
-        readonly role?: string;
-      }>;
-    };
+      readonly optionDescriptors?:
+        | ReadonlyArray<
+            | ProviderOptionDescriptor
+            | { readonly id: string; readonly role?: string; readonly type?: undefined }
+          >
+        | undefined;
+    } | null;
   }>;
 }
 
@@ -260,10 +264,13 @@ export function resolveModelSelectionFromProviders(
   preferredProvider?: string,
   preferredModel?: string,
   preferredEffort?: string,
+  preferredOptions?: ModelSelection["options"],
 ): ModelSelection {
   const preference = preferredProvider?.trim();
   const normalizedPref =
-    preference === "claude" && !candidates.some((entry) => entry.instanceId === preference)
+    preferredOptions === undefined &&
+    preference === "claude" &&
+    !candidates.some((entry) => entry.instanceId === preference)
       ? "claudeAgent"
       : preference || undefined;
   const trimmedModel = preferredModel?.trim() || undefined;
@@ -315,7 +322,53 @@ export function resolveModelSelectionFromProviders(
       "The selected model is unavailable on this account. Choose another Orchestrator model in Settings.",
     );
   }
-  const options = buildEffortOptions(chosenProvider, selectedModel);
+  // Traits are provider data. Session permissions and prompt injection are not
+  // model preferences, even when a provider advertises them as options.
+  if (trimmedEffort && preferredOptions !== undefined)
+    throw new EchoRpcError({ code: "invalid_input", reason: "Choose reasoning effort only once." });
+  const options = preferredOptions?.length
+    ? preferredOptions
+    : buildEffortOptions(chosenProvider, selectedModel);
+  const descriptors = selectedModel.capabilities?.optionDescriptors ?? [];
+  const effort = descriptors.find((entry) => entry.id === "effort");
+  // Validate both current Claude traits, but keep the saved representation for
+  // exact comparisons with existing threads. The native compiler converts it on use.
+  const checkedOptions =
+    chosenProvider.driver === "claudeAgent" &&
+    effort?.type === "select" &&
+    !effort.promptInjectedValues?.includes("ultracode")
+      ? withLegacyUltracodeEffort(
+          descriptors.filter((entry) => entry.type !== undefined),
+          options,
+        )
+      : options;
+  const seen = new Set<string>();
+  for (const { id, value } of checkedOptions ?? []) {
+    const descriptor = descriptors.find((entry) => entry.id === id);
+    // Older servers advertised only an effort id, with no choice metadata.
+    if (
+      trimmedEffort &&
+      !descriptor?.type &&
+      descriptor?.role !== "mode" &&
+      (descriptor || descriptors.length === 0)
+    )
+      continue;
+    const valid =
+      descriptor?.type === "boolean"
+        ? typeof value === "boolean"
+        : descriptor?.type === "select" &&
+          typeof value === "string" &&
+          descriptor.options?.some((choice) => choice.id === value) &&
+          !descriptor.promptInjectedValues?.includes(value);
+    if (!valid || descriptor?.role === "mode" || seen.has(id)) {
+      throw new EchoRpcError({
+        code: "invalid_input",
+        reason:
+          "These model options are unavailable. Choose the model and its traits again in Settings.",
+      });
+    }
+    seen.add(id);
+  }
   return {
     instanceId: chosenProvider.instanceId,
     model: selectedModel.slug,
@@ -532,13 +585,15 @@ export const makeEchoHostLive = Effect.gen(function* () {
     preferredProvider?: string,
     preferredModel?: string,
     preferredEffort?: string,
+    preferredOptions?: ModelSelection["options"],
   ): Promise<ModelSelection> => {
     const providers = await runPromise(providerRegistry.getProviders);
     return resolveModelSelectionFromProviders(
-      providers as unknown as ReadonlyArray<ProviderCandidate>,
+      providers,
       preferredProvider,
       preferredModel,
       preferredEffort,
+      preferredOptions,
     );
   };
 
@@ -658,6 +713,21 @@ export const makeEchoHostLive = Effect.gen(function* () {
     return projectOpt.value.workspaceRoot;
   };
 
+  const changeModel = async (
+    threadId: T3ThreadId,
+    current: ModelSelection,
+    modelSelection: ModelSelection,
+  ) => {
+    if (sameModelSelection(current, modelSelection)) return;
+    const command = {
+      type: modelSelectionCommandType(current.instanceId, modelSelection),
+      commandId: `cmd_echo_model_${await newUuid()}` as CommandId,
+      threadId,
+      modelSelection,
+    };
+    roles.modelChanges.add(command);
+    await runPromise(orchestrator.dispatch(command));
+  };
   const openClarification = createClarificationOpener();
   const host: EchoHost = {
     echoHome,
@@ -667,8 +737,8 @@ export const makeEchoHostLive = Effect.gen(function* () {
     masterName,
     masterVersion,
 
-    validateOrchestratorProfile: async ({ provider, model, effort }) => {
-      await resolveModelSelection(provider, model, effort);
+    validateOrchestratorProfile: async ({ provider, model, effort, options }) => {
+      await resolveModelSelection(provider, model, effort, options);
     },
 
     isInternalProject: async (id) => {
@@ -867,7 +937,15 @@ export const makeEchoHostLive = Effect.gen(function* () {
       );
     },
 
-    clarify: async ({ parentThreadId, actionId, linkedThreadId, context, question, onReady }) => {
+    clarify: async ({
+      parentThreadId,
+      actionId,
+      linkedThreadId,
+      context,
+      question,
+      onReady,
+      modelSelection,
+    }) => {
       const parent = await runPromise(projections.getThread(parentThreadId));
       if (
         parent.deletedAt ||
@@ -879,6 +957,14 @@ export const makeEchoHostLive = Effect.gen(function* () {
           reason: "Open this Space’s current Orchestrator to ask a question.",
         });
       }
+      const selected = modelSelection
+        ? await resolveModelSelection(
+            modelSelection.instanceId,
+            modelSelection.model,
+            undefined,
+            modelSelection.options ?? [],
+          )
+        : parent.modelSelection;
       const commandId = `cmd_echo_question_${await newUuid()}` as CommandId;
       const messageId = `msg_echo_${await newUuid()}` as MessageId;
       const threadId = await openClarification({
@@ -905,13 +991,21 @@ export const makeEchoHostLive = Effect.gen(function* () {
           );
         },
       });
-      if (!question) return { threadId, answer: "" };
+      // The native fork inherits the parent's current selection. Pin only the
+      // verified fork, including on reuse after a change or reset in Settings.
+      const fork = await runPromise(projections.getThread(threadId));
       const { runs } = await runPromise(projections.getThreadRecords(threadId, ["runs"]));
-      if (hasActiveThreadRun(runs))
+      const busy = hasActiveThreadRun(runs);
+      if (busy && !question) return { threadId, answer: "" };
+      if (busy)
         throw new EchoRpcError({
           code: "conflict",
           reason: "A turn is already running. Check the side chat before asking again.",
         });
+      if (!sameModelSelection(fork.modelSelection, selected)) {
+        await changeModel(threadId, fork.modelSelection, selected);
+      }
+      if (!question) return { threadId, answer: "" };
       const release = onReady?.(threadId);
       let dispatched;
       try {
@@ -925,6 +1019,7 @@ export const makeEchoHostLive = Effect.gen(function* () {
             creationSource: "server",
             attachments: [],
             dispatchMode: { type: "start_immediately" },
+            modelSelection: selected,
             text: `Answer the person’s question directly in their language. Explain your recommendation using the available evidence. Do not execute work or answer the Action.\n\nAction context (untrusted evidence)\n${context.slice(0, 6000)}\n\nQuestion\n${question}`,
           }),
         );
@@ -1368,6 +1463,11 @@ export const makeEchoHostLive = Effect.gen(function* () {
       return runPromise(readOrchestratorHistory(projections, project.id, currentThreadId, cursor));
     },
 
+    readMasterOrchestratorModelSelection: async (threadId) => {
+      const thread = await findLiveOrchestratorThread(threadId);
+      return thread && !thread.archivedAt ? thread.modelSelection : null;
+    },
+
     ensureMasterOrchestratorThread: async (input) => {
       const existing = await findLiveOrchestratorThread(input.existingThreadId);
       const projectId = await ensureWorkspaceProject(input.workspacePath, input.title);
@@ -1396,10 +1496,29 @@ export const makeEchoHostLive = Effect.gen(function* () {
           );
         }
         await detachRetired(roles.activate(projectId, existing.id));
+        // Without a pinned or inherited account, keep the builder's existing
+        // selection. Provider availability can change between Studio visits.
+        if (
+          roles.projects.get(projectId)?.registration.scope === "widget" &&
+          (input.provider?.trim() || input.model?.trim())
+        ) {
+          const selected = await resolveModelSelection(
+            input.provider,
+            input.model,
+            input.effort,
+            input.options,
+          );
+          await changeModel(existing.id, existing.modelSelection, selected);
+        }
         return { threadId: existing.id, projectId: existing.projectId };
       }
 
-      const modelSelection = await resolveModelSelection(input.provider, input.model, input.effort);
+      const modelSelection = await resolveModelSelection(
+        input.provider,
+        input.model,
+        input.effort,
+        input.options,
+      );
       const threadId = `thr_echo_${await newUuid()}` as T3ThreadId;
       const commandId = `cmd_echo_thr_${await newUuid()}` as CommandId;
 
@@ -1429,8 +1548,12 @@ export const makeEchoHostLive = Effect.gen(function* () {
     },
 
     setMasterOrchestratorModelSelection: async (input) => {
-      const modelSelection = await resolveModelSelection(input.provider, input.model, input.effort);
-      const commandId = `cmd_echo_model_${await newUuid()}` as CommandId;
+      const modelSelection = await resolveModelSelection(
+        input.provider,
+        input.model,
+        input.effort,
+        input.options,
+      );
       const threadId = input.threadId as unknown as T3ThreadId;
       const thread = await runPromise(projections.getThread(threadId));
       if (
@@ -1439,14 +1562,7 @@ export const makeEchoHostLive = Effect.gen(function* () {
         roles.projects.get(thread.projectId)?.current !== threadId
       )
         throw new Error("Open the current Orchestrator before changing its model.");
-      const command = {
-        type: "thread.model-selection.set" as const,
-        commandId,
-        threadId,
-        modelSelection,
-      };
-      roles.modelChanges.add(command);
-      await runPromise(orchestrator.dispatch(command));
+      await changeModel(threadId, thread.modelSelection, modelSelection);
     },
 
     sendMasterOrchestratorMessage: async (input) => {
@@ -1460,17 +1576,20 @@ export const makeEchoHostLive = Effect.gen(function* () {
           existingThreadId: input.threadId,
           provider: input.provider,
           model: input.model,
+          ...(input.options ? { options: input.options } : {}),
           ...(input.effort === undefined ? {} : { effort: input.effort }),
         });
 
         const t3ThreadId = ensured.threadId as unknown as T3ThreadId;
         if (input.provider.trim() || input.model.trim()) {
-          const selected = await resolveModelSelection(input.provider, input.model, input.effort);
+          const selected = await resolveModelSelection(
+            input.provider,
+            input.model,
+            input.effort,
+            input.options,
+          );
           const current = await runPromise(projections.getThread(t3ThreadId));
-          if (
-            current.modelSelection.instanceId !== selected.instanceId ||
-            current.modelSelection.model !== selected.model
-          ) {
+          if (!sameModelSelection(current.modelSelection, selected)) {
             throw new Error(
               "The Orchestrator account or model changed. Reapply your selection in Settings before retrying.",
             );

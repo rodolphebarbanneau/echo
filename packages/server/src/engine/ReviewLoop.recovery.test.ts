@@ -763,6 +763,25 @@ function proofFixture() {
 }
 
 describe("Worker proof commits", () => {
+  it("counts a newly satisfied Goal check as progress once, even without a useful report", async () => {
+    const { h, goal, verify, checkFileExists } = proofFixture();
+    // Keep the Goal open so the same check can be verified again.
+    h.store.goals.createCheck({
+      actor: "user",
+      goalId: goal.id,
+      text: "Confirm the schedule",
+      decider: "human",
+      verifierConfig: { kind: "none" },
+    });
+    const managed = () => h.store.getManagedThread(environmentId, parent.threadId)!;
+    for (const expected of [0, 2]) {
+      h.store.upsertManagedThread("test", { ...managed(), autoFollowUps: 2 });
+      expect((await verify())[0]?.verified).toBe(true);
+      expect(managed().autoFollowUps).toBe(expected);
+    }
+    expect(checkFileExists).toHaveBeenCalledTimes(2);
+  });
+
   it("rolls back the final Goal check if its proof fails and saves both after restart", async () => {
     const { h, goal, check, verify, connect } = proofFixture();
     h.db.exec(

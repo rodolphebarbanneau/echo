@@ -69,6 +69,8 @@ import {
   LearnedRule,
   OrchestratorProfile,
   RootBudgets,
+  RootModelSettings,
+  RootModelOverride,
   SpacePolicy,
   SpacePolicyPatch,
 } from "./policy.ts";
@@ -131,6 +133,7 @@ export const EchoSnapshot = Schema.Struct({
   workspace: Schema.optionalKey(WorkspaceDisplay),
   revision: NonNegativeInt,
   rootOrchestratorThreadId: Schema.NullOr(ThreadId),
+  rootModels: Schema.optionalKey(RootModelSettings),
   rootBudgets: Schema.optionalKey(RootBudgets),
   spaces: Schema.Array(Space),
   members: Schema.Array(SpaceProject),
@@ -211,6 +214,7 @@ export const EchoDeltaEntity = Schema.Union([
     kind: Schema.Literal("root_orchestrator_thread"),
     threadId: Schema.NullOr(ThreadId),
   }),
+  Schema.Struct({ kind: Schema.Literal("root_models"), value: RootModelSettings }),
   Schema.Struct({
     kind: Schema.Literal("root_budgets"),
     value: RootBudgets,
@@ -286,6 +290,7 @@ export const ECHO_RPC_METHODS = {
   orchestratorHistory: "echo.orchestrator.history",
   orchestratorSend: "echo.orchestrator.send",
   orchestratorSetProfile: "echo.orchestrator.setProfile",
+  orchestratorSetRootModel: "echo.orchestrator.setRootModel",
   orchestratorSetRootBudgets: "echo.orchestrator.setRootBudgets",
   boardsInitialize: "echo.boards.initialize",
   boardsCreate: "echo.boards.create",
@@ -375,6 +380,7 @@ export const ECHO_RPC_REQUIRED_SCOPES: Record<EchoRpcMethod, AuthEnvironmentScop
   [ECHO_RPC_METHODS.orchestratorHistory]: AuthOrchestrationReadScope,
   [ECHO_RPC_METHODS.orchestratorSend]: AuthOrchestrationOperateScope,
   [ECHO_RPC_METHODS.orchestratorSetProfile]: AuthSettingsWriteScope,
+  [ECHO_RPC_METHODS.orchestratorSetRootModel]: AuthSettingsWriteScope,
   [ECHO_RPC_METHODS.orchestratorSetRootBudgets]: AuthSettingsWriteScope,
   [ECHO_RPC_METHODS.boardsInitialize]: AuthOrchestrationOperateScope,
   [ECHO_RPC_METHODS.boardsCreate]: AuthOrchestrationOperateScope,
@@ -916,6 +922,14 @@ export const EchoRpcs = RpcGroup.make(
       profile: OrchestratorProfile,
     }),
     success: OrchestratorProfile,
+    error: EchoRpcError,
+  }),
+  Rpc.make(ECHO_RPC_METHODS.orchestratorSetRootModel, {
+    payload: Schema.Struct({
+      mutationId: ClientMutationId,
+      override: RootModelOverride,
+    }),
+    success: RootModelSettings,
     error: EchoRpcError,
   }),
   Rpc.make(ECHO_RPC_METHODS.orchestratorSetRootBudgets, {

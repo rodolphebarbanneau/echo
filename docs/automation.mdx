@@ -47,7 +47,7 @@ For Kestrel, you might protect `main` and `release/*` and list only `staging` fo
 
 Under **Review**, enable **A second agent reviews every result before you see it**. The reviewer uses the Space’s **New worker permissions**. Echo asks it to report findings and leave changes to the original worker. Choose **Supervised** if you want to approve commands and edits.
 
-**Maximum review rounds** is off by default. Turn it on and enter a positive whole number to limit review-and-fix passes. You can tighten the limit during a review. Raising it or turning it off applies to new reviews. A review already underway keeps its earlier limit.
+Under **Automation limits**, use **Maximum review rounds** to cap review-and-fix passes. You can tighten the limit during a review. Raising it or turning it off applies only to new reviews. A review already underway keeps its earlier limit.
 
 Echo opens a Review Action after a clean review or when the limit is reached. Inspect unresolved findings before deciding. Each additional pass can consume provider usage.
 
@@ -59,18 +59,21 @@ Review what Echo handled under **Actions → By Echo**. Edit, pause or remove a 
 
 ## Limit automatic work
 
-Use **Budgets** to limit Orchestrator activity. A wake is one run of the Orchestrator. On Alpha 12, Echo sets limits automatically. Starting with [schema 20](/docs/upgrade), all configurable budgets are off by default. Turn on a limit and enter a positive whole number to set a ceiling.
+On Alpha 12, Echo applies limits automatically. Find them under **Settings → Spaces → your Space → Budgets**.
 
-Wake limits count the last 60 minutes or 24 hours. If a limit is reached, Echo keeps queued updates and resumes as soon as a slot opens. Raising or disabling a limit immediately rechecks the queue. A workspace pause still requires **Resume**.
+Open **Settings → Spaces**, choose a Space and find **Automation limits**. Starting with [schema 20](/docs/upgrade), every limit is off by default. Edit the suggested number, then switch the limit on. A number next to **Off** is only a preview. This device remembers the last saved value separately for each workspace and Space.
 
-| Control | Default | Turn it on when… |
+A wake is one automatic run of the Orchestrator. Wake limits count the last 60 minutes or 24 hours. If a limit is reached, Echo keeps queued updates and resumes as soon as a slot opens. Raising or disabling a limit immediately rechecks the queue. A workspace pause still requires **Resume**.
+
+| Control | Suggested value | Turn it on when… |
 | --- | --- | --- |
-| **Wakes / hour** | Off | A burst of changes triggers too many runs. |
-| **Wakes / day** | Off | You want a daily ceiling on coordination. |
-| **Follow-ups cap** | Off | A worker keeps receiving nudges without making progress. |
-| **Tool calls / wake** | Off | Individual coordination runs do too much. |
+| **Wakes / hour** | 120 | A burst of changes triggers too many runs. |
+| **Wakes / day** | 1,000 | You want a daily ceiling on coordination. |
+| **Automatic follow-ups** | 5 | A worker keeps receiving nudges without making progress. |
+| **Tool calls / wake** | 250 | Individual coordination runs do too much. |
+| **Maximum review rounds** | 5 | You want to take over after several rounds of review and fixes. |
 
-Choose **Turn all off** to remove all limits for this Space. Root has separate controls under **Settings → Spaces → Root orchestrator budgets** for **Wakes / hour**, **Wakes / day** and **Tool calls / wake**. Provider token limits, billing and optional [analysis limits](/docs/providers) are separate.
+Choose **Turn all off** to clear all five limits for this Space, including the review limit. Root has separate controls under **Settings → Spaces → Root automation limits** for **Wakes / hour**, **Wakes / day** and **Tool calls / wake**. Provider token limits, billing and optional [analysis limits](/docs/providers) are separate.
 
 ## Schedule a recurring prompt
 

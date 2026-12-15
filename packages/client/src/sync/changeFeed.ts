@@ -1,4 +1,8 @@
-import { DEFAULT_ROOT_BUDGETS, scopedThreadIdentityKey } from "@echo/contracts";
+import {
+  DEFAULT_ROOT_BUDGETS,
+  DEFAULT_ROOT_MODELS,
+  scopedThreadIdentityKey,
+} from "@echo/contracts";
 import type {
   Action,
   ActionId,
@@ -28,6 +32,7 @@ import type {
   LearnedRuleId,
   ManagedThread,
   RootBudgets,
+  RootModelSettings,
   SpaceProject,
   SpacePolicy,
   ThreadAssignment,
@@ -52,6 +57,7 @@ export interface EchoClientState {
   readonly revision: number;
   readonly automationPause: string | null;
   readonly rootOrchestratorThreadId: ThreadId | null;
+  readonly rootModels: RootModelSettings;
   readonly rootBudgets: RootBudgets;
   readonly spaces: ReadonlyMap<SpaceId, Space>;
   readonly members: ReadonlyArray<SpaceProject>;
@@ -95,6 +101,7 @@ export function emptyEchoState(): EchoClientState {
     hello: null,
     revision: 0,
     rootOrchestratorThreadId: null,
+    rootModels: DEFAULT_ROOT_MODELS,
     rootBudgets: { ...DEFAULT_ROOT_BUDGETS },
     automationPause: null,
     spaces: new Map(),
@@ -140,6 +147,7 @@ export function applySnapshot(prev: EchoClientState, snapshot: EchoSnapshot): Ec
     error: null,
     revision: snapshot.revision,
     rootOrchestratorThreadId: snapshot.rootOrchestratorThreadId,
+    rootModels: snapshot.rootModels ?? DEFAULT_ROOT_MODELS,
     rootBudgets: snapshot.rootBudgets ?? { ...DEFAULT_ROOT_BUDGETS },
     automationPause: snapshot.automationPause ?? null,
     spaces: new Map(snapshot.spaces.map((p) => [p.id, p])),
@@ -522,6 +530,8 @@ function applyDeltaEntity(state: EchoClientState, entity: EchoDeltaEntity): Echo
       return state;
     case "root_orchestrator_thread":
       return { ...state, rootOrchestratorThreadId: entity.threadId };
+    case "root_models":
+      return { ...state, rootModels: entity.value };
     case "root_budgets":
       return { ...state, rootBudgets: entity.value };
   }

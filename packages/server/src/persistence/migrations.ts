@@ -589,6 +589,16 @@ export const ECHO_MIGRATIONS: ReadonlyArray<EchoMigration> = [
     `,
   },
   budgetDefaultsMigration,
+  {
+    version: 21,
+    name: "021_model_overrides_and_wake_usage",
+    sql: `
+      ALTER TABLE space_policy ADD COLUMN review_model_selection_json TEXT;
+      ALTER TABLE space_policy ADD COLUMN action_model_selection_json TEXT;
+      CREATE INDEX wake_charged_by_scope ON wake(space_id, created_at DESC)
+        WHERE status != 'skipped';
+    `,
+  },
 ];
 
 export const LATEST_SCHEMA_VERSION = ECHO_MIGRATIONS[ECHO_MIGRATIONS.length - 1]!.version;

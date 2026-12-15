@@ -1771,6 +1771,9 @@ describe("Spaces", () => {
     const rootWorkAfter = (await engine.handleRpc(user, rpc.orchestratorWork, {
       spaceId: null,
     })) as { budget: Record<string, number | null> | null };
+    expect(rootWorkAfter).toMatchObject({
+      wakeUsage: { hourCount: 0, dayCount: 0, hourLimit: 2500, dayLimit: 1, nextSlot: null },
+    });
     expect(rootWorkAfter.budget).toEqual({
       orchestratorRunsRemainingThisHour: 2_500,
       orchestratorRunsRemainingToday: 1,

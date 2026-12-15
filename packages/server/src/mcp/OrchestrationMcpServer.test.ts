@@ -111,6 +111,44 @@ describe("OrchestrationMcpServer protocol, schemas, validation, and scope isolat
     expect((await list(chat.token)).status).toBe(401);
   });
 
+  it("keeps a queued wake's tool allowance and Action attribution separate from the current turn", async () => {
+    const { engine } = createMcpHarness();
+    await engine.start();
+    const { store, orchestratorThreads, wakeDispatcher, mcpServer } = engine;
+    const space = store.createSpace({ actor: "test", name: "Hub", color: "#123" });
+    store.updatePolicy("test", space.id, {
+      budgets: { ...DEFAULT_SPACE_BUDGETS, maxToolCallsPerRun: 1 },
+    });
+    const workspace = await orchestratorThreads.ensureOrchestratorWorkspace(space.id);
+    wakeDispatcher.enqueueWake({ spaceId: space.id, reason: "Worker completed" });
+    const wake = await wakeDispatcher.flushScope(space.id);
+    if (wake?.status !== "delivered" || !wake.orchestratorThreadId || !wake.runId)
+      throw new Error("Expected a native wake receipt.");
+    let active = "interactive" as RunId;
+    const lease = orchestratorThreads.issueProviderSession(workspace, {
+      threadId: wake.orchestratorThreadId,
+      providerInstanceId: "test",
+      providerSessionId: "session",
+      clarification: false,
+      activeRun: async () => active,
+    });
+    const binding = orchestratorThreads.resolveMcpToken(lease.token)!;
+    const ask = async (question: string) => {
+      const { actionId } = (await mcpServer.callTool(binding, "echo_create_action", {
+        kind: "input",
+        ask: question,
+        summary: "Confirm the next step.",
+      })) as { actionId: ActionId };
+      return store.actions.getAction(actionId)?.sourceRef;
+    };
+    expect(await ask("Which project?")).toBeNull();
+    expect(store.getWake(wake.id)?.toolCalls).toBe(0);
+    active = wake.runId;
+    expect(await ask("Publish the result?")).toBe(wake.id);
+    expect(store.getWake(wake.id)?.toolCalls).toBe(1);
+    await expect(mcpServer.callTool(binding, "echo_get_context", {})).rejects.toThrow(/budget/);
+  });
+
   it("names follow-ups and answers from the scoped worker, keeping IDs only in the payload", async () => {
     const { engine, setShells } = createMcpHarness();
     await engine.start();

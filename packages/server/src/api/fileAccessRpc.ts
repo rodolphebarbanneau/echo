@@ -69,7 +69,10 @@ export function createFileAccessHandlers(store: OrchestrationStore, gateway: T3G
       const { spaceId, environmentId, projectId } = target;
       const { policy, expectedRevision } = payload;
       if (
-        !validPolicy(policy) ||
+        !validPolicy(
+          policy,
+          typeof payload.workspaceRoot === "string" ? payload.workspaceRoot.trim() : undefined,
+        ) ||
         !(expectedRevision === null || typeof expectedRevision === "string")
       )
         throw new EchoRpcError({

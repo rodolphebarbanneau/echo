@@ -30,7 +30,7 @@ const rhetoricalRecap =
 export function decisionQuestion(sentence: string) {
   if (!sentence.endsWith("?") || sentence.length > 520) return;
   const question =
-    /(?:^|[,!:]\s+)((?:should|shall|would|do|can|which|what|how|when|who|where|could|is|are|may|faut-il|souhaitez-vous|voulez-vous|quel(?:le)?s?|puis-je|dois-je|préfères-tu)\b[^?]{2,})\?$/iu.exec(
+    /(?:^|[,!:]\s+)((?:should|shall|would|do|can|which|what|how|when|who|where|could|is|are|may|faut-il|souhaitez-vous|voulez-vous|quel(?:le)?s?|puis-je|dois-je|préfères-tu|préférez-vous)\b[^?]{2,})\?$/iu.exec(
       sentence,
     );
   if (!question) return;

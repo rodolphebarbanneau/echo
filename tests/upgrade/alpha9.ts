@@ -233,6 +233,9 @@ async function start(
       assert.ok(backup);
       return { backup, saved, records, spaceId: space.id };
     }
+    // Schema 21 inherits the existing choices until a role is pinned.
+    assert.equal(state.rootModels?.actionModelSelection, null);
+    assert.equal(state.rootModels?.widgetModelSelection, null);
     const expectedSaved = {
       ...previous.saved,
       policies: Array.isArray(previous.saved.policies)
@@ -240,6 +243,8 @@ async function start(
             isRecord(policy)
               ? {
                   ...policy,
+                  actionModelSelection: null,
+                  reviewModelSelection: null,
                   reviewMaxRounds: null,
                   budgets: {
                     orchestratorRunsPerHour: null,
@@ -284,7 +289,7 @@ async function run({ checkout, home, previous }: Invocation) {
     assert.notEqual(digest, alpha9Writer, "The target still contains the Alpha 9 writer");
   }
   const server = await loadRelease(serverDir);
-  assert.equal(server.version, previous ? 20 : 17);
+  assert.equal(server.version, previous ? 21 : 17);
   if (!previous) return start(server, home);
   const { migrateSpaces } = await import("../../scripts/workspace/migrate-spaces.ts");
   const bytes = () =>

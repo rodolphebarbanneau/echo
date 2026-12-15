@@ -3,6 +3,15 @@ import * as Schema from "effect/Schema";
 const protectedName =
   /^(?:\.git|\.ssh|\.gnupg|\.aws|\.t3|\.echo|\.npmrc|\.netrc|\.env(?:\..*)?|id_(?:rsa|ed25519)|.*\.(?:p12|p8|pem|key))$/iu;
 
+// A linked folder can be a home directory or the provider's own folder.
+// Match known login stores without excluding project instructions and skills.
+const credentialFile =
+  /(?:^|\/)(?:\.git-credentials|\.config\/git\/credentials|(?:\.config\/gh|github cli)\/hosts\.yml|\.codex\/auth\.json|\.claude\/\.credentials\.json|\.local\/share\/opencode\/auth\.json)$/iu;
+
+export function isProjectCredentialFile(path: string, workspaceRoot = "") {
+  return credentialFile.test((workspaceRoot + "/" + path).replace(/[\\/]+/gu, "/"));
+}
+
 // Project roots are native absolute paths and may come from a different OS.
 export function isProtectedProjectRoot(root: string) {
   return root.split(/[\\/]/u).some((part) => protectedName.test(part));
@@ -10,12 +19,13 @@ export function isProtectedProjectRoot(root: string) {
 
 // Use one portable, literal path grammar for grants and reads. In particular,
 // never normalize a traversal, home expansion or alternate stream into a match.
-export function isProjectFileLocation(value: unknown): value is string {
+export function isProjectFileLocation(value: unknown, workspaceRoot = ""): value is string {
   return (
     typeof value === "string" &&
     value.length > 0 &&
     value.length <= 512 &&
     !/\p{Surrogate}/u.test(value) &&
+    !isProjectCredentialFile(value, workspaceRoot) &&
     value
       .split("/")
       .every(

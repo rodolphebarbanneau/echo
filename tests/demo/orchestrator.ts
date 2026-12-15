@@ -1,6 +1,31 @@
 /** The Orchestrator conversation: its header, details, Orbit panel and behaviour while offline. */
 import assert from "node:assert/strict";
+import type { EchoSnapshot } from "../../packages/contracts/src/rpc.ts";
 import { shot, type Locator, type Page } from "./support.ts";
+
+/** Read the paired server's model choices independently of optimistic Settings updates. */
+export async function savedModels(page: Page): Promise<Record<string, object>> {
+  const response = await page.request.post(new URL("/api/echo/rpc", page.url()).href, {
+    data: { method: "echo.sync.snapshot", payload: {} },
+  });
+  try {
+    assert(response.ok(), `Model snapshot failed with HTTP ${response.status()}`);
+    const { result }: { result: EchoSnapshot } = await response.json();
+    assert(result.rootModels, "Missing Root model settings");
+    const models: Record<string, object> = { root: result.rootModels };
+    for (const policy of result.policies) {
+      models[policy.spaceId] = {
+        orchestratorProfile: policy.orchestratorProfile,
+        workerModelSelection: policy.workerModelSelection,
+        reviewModelSelection: policy.reviewModelSelection ?? null,
+        actionModelSelection: policy.actionModelSelection ?? null,
+      };
+    }
+    return models;
+  } finally {
+    await response.dispose();
+  }
+}
 
 /** A stopped host also disconnects T3. The native composer owns that retry. */
 export async function verifyOrchestratorHostLoss(
@@ -29,19 +54,26 @@ export async function verifyOrchestratorHostLoss(
 export async function verifyRootBudgets(page: Page, base: string) {
   await page.goto(base + "/settings/spaces#root-budgets");
   const section = page.locator("#root-budgets");
-  const hourly = section.getByRole("switch", { name: "Root Wakes / hour", exact: true });
+  const name = "Limit Root Wakes / hour";
+  const hourly = section.getByRole("switch", { name, exact: true });
+  const input = section.locator("input#echo-root-budget-orchestratorRunsPerHour");
   const reset = section.getByRole("button", { name: "Turn all off" });
+  await section.getByRole("heading", { name: "Root automation limits" }).waitFor();
+  await section.getByRole("switch", { name, checked: false, disabled: false }).waitFor();
+  assert.equal(await input.inputValue(), "120");
+  await section.getByRole("button", { name: "Increase Root Wakes / hour" }).click();
+  assert.equal(await input.inputValue(), "121");
+  assert(await reset.isDisabled());
   await hourly.click();
   await section.getByRole("button", { name: "Turn all off", disabled: false }).waitFor();
   await page.reload();
-  await section.getByRole("switch", { name: "Limit Root Wakes / hour" }).waitFor();
+  await section.getByRole("switch", { name, checked: true, disabled: false }).waitFor();
+  assert.equal(await input.inputValue(), "121");
   await reset.click();
-  await section
-    .getByRole("switch", { name: "Root Wakes / hour", checked: false, disabled: false })
-    .waitFor();
+  await section.getByRole("switch", { name, checked: false, disabled: false }).waitFor();
   await page.reload();
-  await hourly.waitFor();
-  assert.equal(await hourly.getAttribute("aria-checked"), "false");
+  await section.getByRole("switch", { name, checked: false, disabled: false }).waitFor();
+  assert.equal(await input.inputValue(), "121");
 }
 
 export async function verifyWorkspacePause(page: Page, base: string) {

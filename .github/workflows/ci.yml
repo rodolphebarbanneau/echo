@@ -107,6 +107,9 @@ jobs:
       - name: Verify offline Master startup
         run: bash .github/scripts/run-offline.sh node tests/server/smoke.ts
 
+      - name: Exercise concurrent workers, model routing and recovery
+        run: bash .github/scripts/run-offline.sh node tests/server/swarm.ts
+
       - name: Verify native sidebar, command palette and shortcut integration
         run: bash .github/scripts/run-offline.sh node tests/run.ts native
 

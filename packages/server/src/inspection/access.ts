@@ -5,6 +5,7 @@ import {
   AuthOrchestrationReadScope,
 } from "@t3tools/contracts";
 import {
+  isProjectCredentialFile,
   isProjectFileLocation as validLocation,
   isProtectedProjectRoot,
   FileAccessPolicy,
@@ -29,13 +30,28 @@ export const noFileAccess: FileAccessPolicy = { wholeProject: false, locations: 
 
 const isFileAccessPolicy = is(FileAccessPolicy);
 
-export function validPolicy(value: unknown): value is FileAccessPolicy {
+export function validPolicy(value: unknown, workspaceRoot?: string): value is FileAccessPolicy {
   return (
     isFileAccessPolicy(value) &&
     (!value.wholeProject || value.locations.length === 0) &&
-    value.locations.every(({ path }) => validLocation(path)) &&
+    value.locations.every(({ path }) => validLocation(path, workspaceRoot)) &&
     new Set(value.locations.map(({ path }) => path)).size === value.locations.length
   );
+}
+
+// A legacy allowlist can contain a login file that used to be selectable.
+// Remove only that entry. Never turn a malformed policy into a whole-project grant.
+function effectivePolicy(value: unknown, workspaceRoot: string | null): FileAccessPolicy {
+  if (!isFileAccessPolicy(value)) return noFileAccess;
+  const policy = value.wholeProject
+    ? value
+    : {
+        ...value,
+        locations: value.locations.filter(
+          ({ path }) => !isProjectCredentialFile(path, workspaceRoot ?? ""),
+        ),
+      };
+  return validPolicy(policy) ? policy : noFileAccess;
 }
 
 function authorizationFailure(value: unknown, depth = 0): boolean {
@@ -140,7 +156,7 @@ export function inspectFileAccess(
   const { spaceId, environmentId, projectId } = target;
   const grant = store.getFileAccess(spaceId, environmentId, projectId);
   const explicit = grant?.explicit ?? true;
-  const policy = grant && validPolicy(grant.policy) ? grant.policy : noFileAccess;
+  const policy = grant ? effectivePolicy(grant.policy, grant.workspaceRoot) : noFileAccess;
   const scopes = machineAccess(store, target);
   const machine = {
     ...scopes,
@@ -167,7 +183,7 @@ export function inspectFileAccess(
       return denied("The Project or its folder changed. Review access for the current Project.");
     if (
       relativePath !== undefined &&
-      (!validLocation(relativePath) ||
+      (!validLocation(relativePath, source.project.workspaceRoot) ||
         (!policy.wholeProject &&
           !policy.locations.some(({ path, kind }) =>
             kind === "file" ? relativePath === path : relativePath.startsWith(path + "/"),

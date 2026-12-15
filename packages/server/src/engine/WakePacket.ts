@@ -209,6 +209,7 @@ export function computeWakeContextFingerprint(input: {
             protectedBranches: policy.protectedBranches,
             threadRuntimeMode: policy.threadRuntimeMode,
             workerModelSelection: policy.workerModelSelection,
+            reviewModelSelection: policy.reviewModelSelection ?? null,
           }
         : null,
       rules: rules.map((rule) => rule.text),
@@ -320,6 +321,9 @@ export function buildWakePacket(input: {
         policy.workerModelSelection
           ? `- worker model: ${policy.workerModelSelection.instanceId} / ${policy.workerModelSelection.model}`
           : "- worker model: use the target Project and environment settings",
+        policy.reviewModelSelection
+          ? `- review model: ${policy.reviewModelSelection.instanceId} / ${policy.reviewModelSelection.model}`
+          : "- reviews follow the worker model",
         ``,
       );
     }

@@ -3,6 +3,7 @@ import { mkdirSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { resolve } from "node:path";
 import * as Effect from "../../.build/t3code/apps/server/node_modules/effect/dist/Effect.js";
+import * as PubSub from "../../.build/t3code/apps/server/node_modules/effect/dist/PubSub.js";
 import * as Ref from "../../.build/t3code/apps/server/node_modules/effect/dist/Ref.js";
 import * as Schema from "../../.build/t3code/apps/server/node_modules/effect/dist/Schema.js";
 import * as Stream from "../../.build/t3code/apps/server/node_modules/effect/dist/Stream.js";
@@ -19,6 +20,10 @@ import type {
   ProviderDriver,
   ProviderInstance,
 } from "../../.build/t3code/packages/provider-core/src/server/driver.ts";
+import type {
+  ProviderAdapterV2Event,
+  ProviderAdapterV2SessionRuntime,
+} from "../../.build/t3code/packages/provider-core/src/server/ProviderAdapter.ts";
 import { makeManualOnlyProviderMaintenanceCapabilities } from "../../.build/t3code/packages/provider-core/src/server/maintenanceResolver.ts";
 import {
   makeCapturingCodexAdapter,
@@ -41,6 +46,7 @@ const fixtureAdapters = new WeakSet<ProviderInstance["orchestrationAdapter"]["op
 const driverKind = ProviderDriverKind.make("codex");
 const instanceId = ProviderInstanceId.make("codex");
 const model = "echo-offline";
+const swarm = process.env.ECHO_SWARM_FIXTURE === "1";
 const agentLabel = "Simulated agent";
 const answer = "Fixture answer for the offline UI test.";
 
@@ -72,6 +78,45 @@ export function revokeLeases() {
   leases.clear();
 }
 
+/** Only the swarm can request an open turn. Emit a terminal event only
+ * after T3 actually asks this adapter to interrupt that provider turn. */
+function withSwarmTurns(
+  session: ProviderAdapterV2SessionRuntime,
+  held: ProviderAdapterV2SessionRuntime,
+) {
+  return Effect.gen(function* () {
+    const endings = yield* PubSub.unbounded<ProviderAdapterV2Event>();
+    const running = new Map<string, number>();
+    const starts = Stream.map(held.events, (event) => {
+      if (event.type === "provider_turn.updated")
+        running.set(event.providerTurn.id, event.providerTurn.ordinal);
+      return event;
+    });
+    return {
+      ...session,
+      events: Stream.merge(session.events, Stream.merge(starts, Stream.fromPubSub(endings))),
+      startTurn: (turn) =>
+        (turn.message.text.startsWith("[swarm:hold]") ? held : session).startTurn(turn),
+      interruptTurn: ({ providerThread, providerTurnId }) =>
+        Effect.gen(function* () {
+          const runOrdinal = running.get(providerTurnId);
+          if (!runOrdinal) return;
+          running.delete(providerTurnId);
+          yield* PubSub.publish(endings, {
+            type: "turn.terminal",
+            driver: driverKind,
+            providerTurnId,
+            providerThreadId: providerThread.id,
+            runOrdinal,
+            status: "interrupted",
+            failure: null,
+            threadDisposition: "reusable",
+          });
+        }),
+    } satisfies ProviderAdapterV2SessionRuntime;
+  });
+}
+
 // The upstream test adapter emits provider turns, completed assistant items and
 // terminal events through T3's real session manager. It never opens a CLI.
 export function makeOfflineDriver(now: () => string): ProviderDriver<{}> {
@@ -85,20 +130,36 @@ export function makeOfflineDriver(now: () => string): ProviderDriver<{}> {
         if (input.instanceId !== instanceId || !input.enabled)
           return yield* Effect.die("Invalid fixture instance.");
         const captured = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
-        const adapter = makeCapturingCodexAdapter(captured, {
-          response: answer,
-          modelSelection: { instanceId, model },
-        });
+        const options = { response: answer, modelSelection: { instanceId, model } };
+        const adapter = makeCapturingCodexAdapter(captured, options);
+        // The native test adapter publishes "running" and forks the completion
+        // for held turns. Interrupt only that synthetic completion task. The
+        // actual run must still be cancelled through Echo and T3.
+        const held = swarm
+          ? makeCapturingCodexAdapter(captured, { ...options, holdTurn: Effect.interrupt })
+          : null;
         const openSession: ProviderInstance["orchestrationAdapter"]["openSession"] = (request) =>
           Effect.gen(function* () {
             record("sessions");
-            const session = yield* adapter.openSession(request);
+            const base = yield* adapter.openSession(request);
+            const session = held
+              ? yield* withSwarmTurns(base, yield* held.openSession(request))
+              : base;
             return {
               ...session,
               startTurn: (turn: Parameters<typeof session.startTurn>[0]) =>
                 Effect.gen(function* () {
                   if (turn.message.text.includes("Produce the offline review fixture change.")) {
                     reviewSources.add(turn.threadId);
+                  }
+                  if (swarm) {
+                    // Observe the actual native turn handed to the adapter. Never export the prompt.
+                    process.send?.({
+                      type: "fixture.turn",
+                      threadId: turn.threadId,
+                      runId: turn.runId,
+                      selection: turn.modelSelection,
+                    });
                   }
                   yield* session.startTurn(turn);
                   yield* Ref.set(captured, []); // discard prompts immediately
@@ -126,7 +187,31 @@ export function makeOfflineDriver(now: () => string): ProviderDriver<{}> {
           status: "ready",
           auth: { status: "authenticated" },
           checkedAt: now(),
-          models: [{ slug: model, name: agentLabel, isCustom: false, capabilities: null }],
+          models: [
+            { slug: model, name: agentLabel, isCustom: false, capabilities: null },
+            ...(swarm
+              ? ["worker", "review", "action", "orchestrator"].map((role) => ({
+                  slug: `echo-${role}`,
+                  name: `Simulated ${role}`,
+                  isCustom: false,
+                  capabilities: {
+                    optionDescriptors: [
+                      {
+                        type: "select" as const,
+                        id: "reasoningEffort",
+                        role: "reasoning" as const,
+                        label: "Effort",
+                        options: [
+                          { id: "low", label: "Low" },
+                          { id: "high", label: "High" },
+                        ],
+                      },
+                      { type: "boolean" as const, id: "fastMode", label: "Fast mode" },
+                    ],
+                  },
+                }))
+              : []),
+          ],
           skills: [],
           slashCommands: [],
           setup: { canInstall: false, canAuthenticate: false },

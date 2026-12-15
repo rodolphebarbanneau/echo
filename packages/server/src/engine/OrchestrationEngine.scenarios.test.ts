@@ -1679,6 +1679,27 @@ describe("OrchestrationEngine End-to-End Scenarios", () => {
       resolvedAt: null,
     });
 
+    h.setShells([
+      {
+        environmentId: action.environmentId!,
+        threadId: action.threadId!,
+        projectId: null,
+        title: "Worker",
+        status: "waiting",
+        latestRunId: null,
+        branch: null,
+        pendingRequests: [
+          {
+            requestId: action.sourceRef!,
+            source: "t3_request",
+            kind: "approval",
+            title: action.ask,
+            detail: action.summary,
+          },
+        ],
+        updatedAt: nowIso(),
+      },
+    ]);
     h.setFailNextEffect(true);
 
     const payload = {
@@ -1694,6 +1715,7 @@ describe("OrchestrationEngine End-to-End Scenarios", () => {
         h.engine.store.actions.listActions().filter((a) => a.dedupeKey.startsWith("delivery:")),
       )
       .toHaveLength(1);
+    expect(h.executedEffects).toHaveLength(1);
     expect(
       h.engine.store.getSnapshot().effects.filter((e) => e.actionId === action.id),
     ).toHaveLength(1);

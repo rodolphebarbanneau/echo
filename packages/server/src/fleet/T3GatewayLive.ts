@@ -2236,6 +2236,7 @@ export class T3GatewayLive implements T3Gateway {
     readonly provider?: string;
     readonly model?: string;
     readonly effort?: string;
+    readonly options?: ModelSelection["options"];
   }): Promise<{ readonly threadId: ThreadId; readonly projectId: ProjectId }> {
     if (!this.host.ensureMasterOrchestratorThread) {
       throw new Error("Master host does not implement ensureMasterOrchestratorThread.");
@@ -2250,6 +2251,7 @@ export class T3GatewayLive implements T3Gateway {
     readonly provider: string;
     readonly model: string;
     readonly effort?: string;
+    readonly options?: ModelSelection["options"];
     readonly prompt: string;
     readonly notification?: import("./T3Gateway.ts").OrchestratorWakeNotification;
   }): Promise<{ readonly threadId: ThreadId; readonly runId: RunId | null }> {
@@ -2269,6 +2271,7 @@ export class T3GatewayLive implements T3Gateway {
       title: input.title ?? ROOT_ORCHESTRATOR_TITLE,
       provider: input.provider,
       model: input.model,
+      ...(input.options ? { options: input.options } : {}),
       ...(input.effort === undefined ? {} : { effort: input.effort }),
       prompt: input.prompt,
       ...(input.notification === undefined ? {} : { notification: input.notification }),

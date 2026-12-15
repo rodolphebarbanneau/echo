@@ -29,6 +29,8 @@ import {
   type OrchestratorProfile,
   type ProjectId,
   type RootBudgets,
+  type RootModelOverride,
+  type RootModelSettings,
   type SpaceProject,
   type SpacePolicy,
   type SpacePolicyPatch,
@@ -164,6 +166,8 @@ export class OrchestrationStore extends StoreTransactions {
       protectedBranches: [...DEFAULT_PROTECTED_BRANCHES],
       threadRuntimeMode: "auto",
       workerModelSelection: null,
+      reviewModelSelection: null,
+      actionModelSelection: null,
       machines: [],
       orchestratorProfile: { ...DEFAULT_ORCHESTRATOR_PROFILE },
       budgets: { ...DEFAULT_SPACE_BUDGETS },
@@ -189,8 +193,9 @@ export class OrchestrationStore extends StoreTransactions {
         `INSERT INTO space_policy (
           space_id, handle_small_things, review_enabled, review_max_rounds,
           landing_mode, landing_branches_json, protected_branches_json, thread_runtime_mode,
-          machines_json, orchestrator_profile_json, worker_model_selection_json, budgets_json, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          machines_json, orchestrator_profile_json, worker_model_selection_json,
+          review_model_selection_json, action_model_selection_json, budgets_json, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(space_id) DO UPDATE SET
           handle_small_things = excluded.handle_small_things,
           review_enabled = excluded.review_enabled,
@@ -202,6 +207,8 @@ export class OrchestrationStore extends StoreTransactions {
           machines_json = excluded.machines_json,
           orchestrator_profile_json = excluded.orchestrator_profile_json,
           worker_model_selection_json = excluded.worker_model_selection_json,
+          review_model_selection_json = excluded.review_model_selection_json,
+          action_model_selection_json = excluded.action_model_selection_json,
           budgets_json = excluded.budgets_json,
           updated_at = excluded.updated_at`,
       )
@@ -217,6 +224,8 @@ export class OrchestrationStore extends StoreTransactions {
         JSON.stringify(policy.machines),
         JSON.stringify(policy.orchestratorProfile),
         policy.workerModelSelection ? JSON.stringify(policy.workerModelSelection) : null,
+        policy.reviewModelSelection ? JSON.stringify(policy.reviewModelSelection) : null,
+        policy.actionModelSelection ? JSON.stringify(policy.actionModelSelection) : null,
         JSON.stringify(policy.budgets),
         policy.updatedAt,
       );
@@ -837,6 +846,12 @@ export class OrchestrationStore extends StoreTransactions {
       ...(patch.workerModelSelection === undefined
         ? {}
         : { workerModelSelection: patch.workerModelSelection }),
+      ...(patch.reviewModelSelection === undefined
+        ? {}
+        : { reviewModelSelection: patch.reviewModelSelection }),
+      ...(patch.actionModelSelection === undefined
+        ? {}
+        : { actionModelSelection: patch.actionModelSelection }),
       ...(patch.machines === undefined ? {} : { machines: patch.machines }),
       ...(patch.orchestratorProfile === undefined
         ? {}
@@ -1467,16 +1482,6 @@ export class OrchestrationStore extends StoreTransactions {
       .map((row) => ({ ...row, payload: JSON.parse(String(row.payload)) }) as FleetEvent);
   }
 
-  lastWorkerResultDigest(environmentId: EnvironmentId, threadId: ThreadId): string | null {
-    const row = this.db
-      .prepare(`SELECT json_extract(payload_json, '$.resultDigest') AS digest
-      FROM fleet_event WHERE type = 'run_settled' AND environment_id = ? AND thread_id = ?
-      AND json_extract(payload_json, '$.status') = 'completed' AND json_extract(payload_json,'$.resultDigest') IS NOT NULL
-      ORDER BY rowid DESC LIMIT 1`)
-      .get(environmentId, threadId) as { digest: string } | undefined;
-    return row?.digest ?? null;
-  }
-
   recordFleetEvent(event: FleetEvent): boolean {
     const res = this.db
       .prepare(
@@ -1565,6 +1570,7 @@ export class OrchestrationStore extends StoreTransactions {
       return {
         provider: stored.provider.trim(),
         model: stored.model.trim(),
+        ...(stored.options !== undefined ? { options: stored.options } : {}),
         ...(typeof stored.effort === "string" && stored.effort.trim().length > 0
           ? { effort: stored.effort.trim() }
           : {}),
@@ -1577,11 +1583,38 @@ export class OrchestrationStore extends StoreTransactions {
     const normalized: OrchestratorProfile = {
       provider: profile.provider.trim(),
       model: profile.model.trim(),
+      ...(profile.options !== undefined ? { options: profile.options } : {}),
       ...(typeof profile.effort === "string" && profile.effort.trim().length > 0
         ? { effort: profile.effort.trim() }
         : {}),
     };
-    return this.setMeta(actor, "root_orchestrator_profile", normalized);
+    return this.setMeta(actor, "root_orchestrator_profile", normalized, {
+      kind: "root_models",
+      value: { ...this.getRootModels(), orchestratorProfile: normalized },
+    });
+  }
+
+  getRootModels(): RootModelSettings {
+    return {
+      orchestratorProfile: this.getRootOrchestratorProfile(),
+      actionModelSelection:
+        this.getMeta<RootModelSettings["actionModelSelection"]>("root_action_model") ?? null,
+      widgetModelSelection:
+        this.getMeta<RootModelSettings["widgetModelSelection"]>("root_widget_model") ?? null,
+    };
+  }
+
+  setRootModel(actor: string, override: RootModelOverride): RootModelSettings {
+    const models = this.getRootModels();
+    const action = override.role === "action";
+    const updated = action
+      ? { ...models, actionModelSelection: override.selection }
+      : { ...models, widgetModelSelection: override.selection };
+    this.setMeta(actor, action ? "root_action_model" : "root_widget_model", override.selection, {
+      kind: "root_models",
+      value: updated,
+    });
+    return updated;
   }
 
   getRootBudgets(): RootBudgets {
@@ -1646,6 +1679,7 @@ export class OrchestrationStore extends StoreTransactions {
       ...(workspace ? { workspace } : {}),
       revision: state.revision,
       rootOrchestratorThreadId: this.getRootOrchestratorThreadId(),
+      rootModels: this.getRootModels(),
       rootBudgets: this.getRootBudgets(),
       automationPause: this.automationPause,
       spaces: state.spaces,

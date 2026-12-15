@@ -62,6 +62,7 @@ import {
   type ReactNode,
 } from "react";
 import { useEcho } from "../EchoProvider";
+import { useCanOperateAutomation } from "../orchestrator/AutomationControls";
 import { useStudioChrome } from "../settings/StudioChrome";
 import { BoardWidthSelect } from "../boards/BoardWidthSelect";
 import { placementWidth } from "../boards/boardLayout";
@@ -139,6 +140,20 @@ import { EditWidgetAppearance, WidgetIcon } from "./WidgetAppearance";
 import { WidgetBlockRenderer } from "./WidgetBlockRenderer";
 import { mergeWidgetFiles, selectWidgetSourceFile } from "./WidgetView.logic";
 import { extractCapabilityChips } from "./widgetCapabilities";
+
+type BuilderResult = {
+  readonly key: string;
+  readonly requestedThreadId: ThreadId | null;
+  readonly thread?: { readonly environmentId: EnvironmentId; readonly threadId: ThreadId };
+  readonly error?: string;
+};
+
+function matchesBuilder(result: BuilderResult | null, key: string, threadId: ThreadId | null) {
+  return (
+    result?.key === key &&
+    (result.requestedThreadId === threadId || result.thread?.threadId === threadId)
+  );
+}
 
 type StudioTab = "preview" | "data" | "code" | "history";
 
@@ -230,14 +245,11 @@ function WidgetViewInner({ slug }: { readonly slug: WidgetSlug }) {
   const [checkResult, setCheckResult] = useState<WidgetCheckResult | null>(null);
   const [previewSizeOverride, setPreviewSizeOverride] = useState<WidgetSize | null>(null);
   const [previewSpaceId, setPreviewSpaceId] = useState<SpaceId | "root" | null>(null);
-  const [builderOpen, setBuilderOpen] = useState(
+  const canOperate = useCanOperateAutomation();
+  const [builderRequested, setBuilderOpen] = useState(
     () => typeof window === "undefined" || window.innerWidth >= 1024,
   );
-  const [ensuredBuilderThread, setEnsuredBuilderThread] = useState<{
-    readonly environmentId: EnvironmentId;
-    readonly threadId: ThreadId;
-  } | null>(null);
-  const [builderEnsureError, setBuilderEnsureError] = useState<string | null>(null);
+  const [builderResult, setBuilderResult] = useState<BuilderResult | null>(null);
   const [busy, setBusy] = useState(false);
   const [boardBusyId, setBoardBusyId] = useState<string | null>(null);
   const [deleteDialogOpen, setDeleteDialogOpen] = useState(false);
@@ -273,43 +285,75 @@ function WidgetViewInner({ slug }: { readonly slug: WidgetSlug }) {
     conflicts.length === 0 &&
     !sourceError;
 
-  // Resolve the dedicated builder thread on Echo Master for custom widgets.
-  const hostEnvironmentId = activeHostEnvironmentId ?? ensuredBuilderThread?.environmentId ?? null;
-  const syncedBuilderThreadId: ThreadId | null = isCustom ? (widget.builderThreadId ?? null) : null;
-  const builderThreadId: ThreadId | null =
-    syncedBuilderThreadId ?? ensuredBuilderThread?.threadId ?? null;
+  // A persisted thread id says nothing about the model that will run on it.
+  // Synchronize the builder before mounting its native composer, including on
+  // a model reset from another device or a replacement of this widget.
+  const syncedBuilderThreadId = isCustom ? (widget.builderThreadId ?? null) : null;
+  const hasBuilder = canOperate || syncedBuilderThreadId !== null;
+  const builderOpen = hasBuilder && builderRequested;
+  const builderKey = JSON.stringify([
+    activeHostEnvironmentId,
+    widget?.id,
+    state.rootModels.widgetModelSelection ?? state.rootModels.orchestratorProfile,
+    !state.rootModels.widgetModelSelection && !state.rootModels.orchestratorProfile.provider
+      ? state.rootOrchestratorThreadId
+      : null,
+  ]);
+  const currentBuilder =
+    canOperate && matchesBuilder(builderResult, builderKey, syncedBuilderThreadId)
+      ? builderResult
+      : null;
+  const builderEnsureError = currentBuilder?.error ?? null;
+  const hostEnvironmentId =
+    activeHostEnvironmentId ?? currentBuilder?.thread?.environmentId ?? null;
+  // Reading existing history needs no model change or thread creation.
+  // Native ChatView enforces the environment's read-only composer.
+  const builderThreadId = canOperate
+    ? (currentBuilder?.thread?.threadId ?? null)
+    : syncedBuilderThreadId;
   const builderThreadRef =
     hostEnvironmentId !== null && builderThreadId !== null
       ? scopeThreadRef(hostEnvironmentId, builderThreadId)
       : null;
   const builderThreadShell = useQuietThreadShell(builderThreadRef);
 
-  // Lazily ensure the dedicated builder thread when viewing a custom widget with the builder pane open.
   useEffect(() => {
-    if (!isCustom || !builderOpen || status !== "connected") return;
-    if (builderThreadId !== null) return;
-    if (builderEnsureError !== null) return;
-    if (ensuringBuilderRef.current) return;
-    // WidgetViewInner is keyed by slug. A panel toggle or Strict Mode effect
-    // replay must not detach the sole listener to the in-flight request.
+    if (
+      !isCustom ||
+      !canOperate ||
+      !builderOpen ||
+      status !== "connected" ||
+      matchesBuilder(builderResult, builderKey, syncedBuilderThreadId) ||
+      ensuringBuilderRef.current
+    )
+      return;
     ensuringBuilderRef.current = true;
+    const request = { key: builderKey, requestedThreadId: syncedBuilderThreadId };
     void mutate<{
       readonly environmentId: EnvironmentId;
       readonly threadId: ThreadId;
     }>(ECHO_RPC_METHODS.widgetsEnsureBuilderThread, { slug })
-      .then((res) => {
-        setEnsuredBuilderThread({
-          environmentId: res.environmentId,
-          threadId: res.threadId,
-        });
-      })
-      .catch((err: unknown) => {
-        setBuilderEnsureError(err instanceof Error ? err.message : String(err));
-      })
-      .finally(() => {
+      .then(
+        (thread) => ({ ...request, thread }),
+        (err: unknown) => ({ ...request, error: err instanceof Error ? err.message : String(err) }),
+      )
+      .then((result) => {
         ensuringBuilderRef.current = false;
+        setBuilderResult(result);
       });
-  }, [isCustom, builderOpen, status, builderThreadId, builderEnsureError, mutate, slug]);
+    // A superseded response must release the next pending request, even if its
+    // derived currentBuilder remains null.
+  }, [
+    isCustom,
+    canOperate,
+    builderOpen,
+    status,
+    builderKey,
+    syncedBuilderThreadId,
+    builderResult,
+    mutate,
+    slug,
+  ]);
 
   // Scope portal-rendered Model Picker permission hiding strictly to interactions inside the
   // Widget Builder pane via ref-counted focus tracking so sibling panes never race.
@@ -1081,7 +1125,7 @@ function WidgetViewInner({ slug }: { readonly slug: WidgetSlug }) {
             appear live here
             {pendingBoardLabel ? ` and on ${pendingBoardLabel}` : ""}.
           </p>
-          {!builderOpen ? (
+          {hasBuilder && !builderOpen ? (
             <div>
               <Button size="xs" variant="outline" onClick={() => setBuilderOpen(true)}>
                 <SparklesIcon className="size-3" />
@@ -1178,25 +1222,27 @@ function WidgetViewInner({ slug }: { readonly slug: WidgetSlug }) {
               {settingsChrome.renderBreadcrumb()}
               {!builderOpen ? (
                 <div className="ms-auto flex shrink-0 items-center gap-1">
-                  <SharedTooltipTrigger
-                    render={
-                      <Button
-                        type="button"
-                        variant="ghost-muted"
-                        size="icon-sm"
-                        aria-label="Open widget builder"
-                        onClick={() => setBuilderOpen(true)}
-                      />
-                    }
-                    label="Open widget builder"
-                    side="bottom"
-                  >
-                    {isBuilderRunning ? (
-                      <Spinner size="xs" />
-                    ) : (
-                      <PanelRightIcon className="size-4" />
-                    )}
-                  </SharedTooltipTrigger>
+                  {hasBuilder ? (
+                    <SharedTooltipTrigger
+                      render={
+                        <Button
+                          type="button"
+                          variant="ghost-muted"
+                          size="icon-sm"
+                          aria-label="Open widget builder"
+                          onClick={() => setBuilderOpen(true)}
+                        />
+                      }
+                      label="Open widget builder"
+                      side="bottom"
+                    >
+                      {isBuilderRunning ? (
+                        <Spinner size="xs" />
+                      ) : (
+                        <PanelRightIcon className="size-4" />
+                      )}
+                    </SharedTooltipTrigger>
+                  ) : null}
                   {settingsChrome.renderCloseButton()}
                 </div>
               ) : null}
@@ -2214,7 +2260,7 @@ export default defineWidget({
                       if (status === "unavailable") {
                         void retryConnection();
                       } else {
-                        setBuilderEnsureError(null);
+                        setBuilderResult(null);
                       }
                     }}
                   >

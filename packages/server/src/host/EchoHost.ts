@@ -111,6 +111,7 @@ export interface EchoHost {
   readonly clarify?: (input: {
     readonly parentThreadId: ThreadId;
     readonly actionId: string;
+    readonly modelSelection?: ModelSelection;
     /** The server's last verified fork, never an id supplied by the caller. */
     readonly linkedThreadId: ThreadId | null;
     readonly context: string;
@@ -170,13 +171,19 @@ export interface EchoHost {
     readonly provider?: string;
     readonly model?: string;
     readonly effort?: string;
+    readonly options?: ModelSelection["options"];
   }) => Promise<{ readonly threadId: ThreadId; readonly projectId: ProjectId }>;
-  /** Dispatches `thread.model-selection.set` on an existing Master orchestrator thread. */
+  /** Resolve the account chosen for an automatic conversation without creating a new one. */
+  readonly readMasterOrchestratorModelSelection?: (
+    threadId: ThreadId,
+  ) => Promise<ModelSelection | null>;
+  /** Applies a model or provider change to an existing Master orchestrator thread. */
   readonly setMasterOrchestratorModelSelection?: (input: {
     readonly threadId: ThreadId;
     readonly provider: string;
     readonly model: string;
     readonly effort?: string;
+    readonly options?: ModelSelection["options"];
   }) => Promise<void>;
   /** Ensures the Master orchestrator thread exists and dispatches a turn prompt into it. */
   readonly sendMasterOrchestratorMessage?: (input: {
@@ -187,6 +194,7 @@ export interface EchoHost {
     readonly provider: string;
     readonly model: string;
     readonly effort?: string;
+    readonly options?: ModelSelection["options"];
     readonly prompt: string;
     readonly notification?: OrchestratorWakeNotification;
   }) => Promise<{ readonly threadId: ThreadId; readonly runId: RunId | null }>;

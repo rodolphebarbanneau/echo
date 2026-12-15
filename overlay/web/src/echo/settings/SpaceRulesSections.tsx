@@ -6,7 +6,8 @@ import {
   ECHO_RPC_METHODS,
   LEGACY_DEFAULT_REVIEW_MAX_ROUNDS,
   LEGACY_DEFAULT_SPACE_BUDGETS,
-  echoProviderReady,
+  profileFromSelection,
+  DEFAULT_ORCHESTRATOR_PROFILE,
   matchesBranchRule,
   type SpaceId,
   type EnvironmentId,
@@ -17,16 +18,7 @@ import {
   type SpacePolicy,
   type SpacePolicyPatch,
 } from "@echo/contracts";
-import {
-  AuthSettingsWriteScope,
-  DEFAULT_SERVER_SETTINGS,
-  type ProviderInstanceId,
-  type UnifiedSettings,
-} from "@t3tools/contracts";
-import {
-  isReasoningControl,
-  selectableProviderOptionChoices,
-} from "@t3tools/client-runtime/model-traits";
+import { AuthSettingsWriteScope } from "@t3tools/contracts";
 import { useNavigate } from "@tanstack/react-router";
 import {
   AlertTriangleIcon,
@@ -43,7 +35,7 @@ import {
 import { useId, useRef, useState } from "react";
 import { relativeTime } from "../components/EchoBrand";
 import { BudgetLimitControl } from "./BudgetLimitControl";
-import { WorkerModelSetting } from "./WorkerModelSetting";
+import { ModelSetting } from "./ModelSetting";
 import { OrchestratorPermissions } from "../orchestrator/OrchestratorPermissions";
 import { useWorkerModeOptions, WorkerModeSelect } from "../orchestrator/WorkerModeSelect";
 import { useEcho } from "../EchoProvider";
@@ -53,17 +45,9 @@ import {
   AlertTitle,
   Badge,
   Button,
-  EMPTY_SERVER_PROVIDERS,
   InlineButton,
   Input,
   Label,
-  ProviderModelPicker,
-  SETTINGS_PICKER_TRIGGER_CLASSNAME,
-  Select,
-  SelectItem,
-  SelectPopup,
-  SelectTrigger,
-  SelectValue,
   SettingsRow,
   SettingsSection,
   Skeleton,
@@ -71,13 +55,8 @@ import {
   Toggle,
   ToggleGroup,
   cn,
-  getCustomModelOptionsByInstance,
-  providerInstanceEntriesFor,
   toastManager,
-  useClientSettings,
-  useEnvironmentProviders,
   useEnvironmentScopeDenied,
-  useEnvironments,
   useGT,
 } from "../t3";
 
@@ -89,31 +68,26 @@ const BUDGET_FIELDS: ReadonlyArray<{
     | "maxToolCallsPerRun";
   readonly label: string;
   readonly hint: string;
-  readonly defaultValue: number;
 }> = [
   {
     key: "orchestratorRunsPerHour",
     label: "Wakes / hour",
     hint: "Maximum orchestrator runs in any 60 minutes.",
-    defaultValue: LEGACY_DEFAULT_SPACE_BUDGETS.orchestratorRunsPerHour,
   },
   {
     key: "orchestratorRunsPerDay",
     label: "Wakes / day",
     hint: "Maximum orchestrator runs in any 24 hours.",
-    defaultValue: LEGACY_DEFAULT_SPACE_BUDGETS.orchestratorRunsPerDay,
   },
   {
     key: "maxAutoFollowUpsWithoutProgress",
-    label: "Follow-ups cap",
-    hint: "Optional cap on automatic nudges without progress. Off by default.",
-    defaultValue: LEGACY_DEFAULT_SPACE_BUDGETS.maxAutoFollowUpsWithoutProgress,
+    label: "Automatic follow-ups",
+    hint: "How often Echo can follow up without seeing progress.",
   },
   {
     key: "maxToolCallsPerRun",
     label: "Tool calls / wake",
-    hint: "Optional cap on tool calls in a single wake. Off by default.",
-    defaultValue: LEGACY_DEFAULT_SPACE_BUDGETS.maxToolCallsPerRun,
+    hint: "Maximum tool calls in one Orchestrator run.",
   },
 ];
 
@@ -143,10 +117,7 @@ export function SpaceRulesSections({ spaceId }: { readonly spaceId: SpaceId }) {
       : undefined;
   const openAction = useOpenAction();
   const navigate = useNavigate();
-  const { environments: t3Environments } = useEnvironments();
-  const providersByEnvironment = useEnvironmentProviders();
   const workerModeOptions = useWorkerModeOptions();
-  const clientSettings = useClientSettings();
 
   const [landingBranchInput, setLandingBranchInput] = useState("");
   const [protectedBranchInput, setProtectedBranchInput] = useState("");
@@ -346,12 +317,15 @@ export function SpaceRulesSections({ spaceId }: { readonly spaceId: SpaceId }) {
     });
   };
 
-  const effectiveBudgets = pending.get("budgets")?.budgets ?? policy.budgets;
-  const pendingReviewRounds = pending.get("reviewMaxRounds");
-  const effectiveReviewMaxRounds =
-    pendingReviewRounds && "reviewMaxRounds" in pendingReviewRounds
-      ? (pendingReviewRounds.reviewMaxRounds ?? null)
-      : policy.reviewMaxRounds;
+  const limitsDisabled = isDisabled("budgets") || isDisabled("reviewMaxRounds");
+  const allLimitsOff =
+    policy.reviewMaxRounds === null &&
+    Object.values(policy.budgets).every((limit) => limit == null);
+  const matchesOlderLimit =
+    policy.budgets.maxToolCallsPerRun === LEGACY_DEFAULT_SPACE_BUDGETS.maxToolCallsPerRun ||
+    policy.budgets.maxAutoFollowUpsWithoutProgress ===
+      LEGACY_DEFAULT_SPACE_BUDGETS.maxAutoFollowUpsWithoutProgress ||
+    policy.reviewMaxRounds === LEGACY_DEFAULT_REVIEW_MAX_ROUNDS;
 
   const updateBudgetField = (
     key:
@@ -362,107 +336,19 @@ export function SpaceRulesSections({ spaceId }: { readonly spaceId: SpaceId }) {
     nextValue: number | null,
   ) => {
     const nextBudgets: SpaceBudgets = {
-      ...effectiveBudgets,
+      ...policy.budgets,
       [key]: nextValue,
     };
     void updatePolicy(
       "budgets",
       { budgets: nextBudgets },
-      nextValue === null ? "Budget turned off" : "Budget updated",
+      nextValue === null ? "Limit turned off" : "Limit updated",
     );
   };
-
-  const isDefaultBudgets =
-    effectiveBudgets.orchestratorRunsPerHour === null &&
-    effectiveBudgets.orchestratorRunsPerDay === null &&
-    effectiveBudgets.maxAutoFollowUpsWithoutProgress === null &&
-    effectiveBudgets.maxToolCallsPerRun === null &&
-    (effectiveBudgets.dailyTokenBudget ?? null) === null;
 
   const conflictingBranches = policy.landingBranches.filter((branch) =>
     matchesBranchRule(policy.protectedBranches, branch),
   );
-
-  // The Orchestrator always runs on the active Master, even when the native
-  // settings target or the first connected environment is a worker.
-  const hostPresentation = t3Environments.find(
-    (env) => env.environmentId === activeHostEnvironmentId,
-  );
-  const configureHostProvider = (instanceId?: ProviderInstanceId) => {
-    if (!hostPresentation) return;
-    void navigate({
-      to: "/settings/providers",
-      search: { machine: hostPresentation.environmentId, instanceId },
-    });
-  };
-  const rawHostProviders = hostPresentation
-    ? (providersByEnvironment.get(hostPresentation.environmentId) ?? EMPTY_SERVER_PROVIDERS)
-    : EMPTY_SERVER_PROVIDERS;
-  const hostServerSettings = hostPresentation?.serverConfig?.settings ?? DEFAULT_SERVER_SETTINGS;
-  const unifiedSettings: UnifiedSettings = {
-    ...hostServerSettings,
-    ...clientSettings,
-    favorites: hostServerSettings.favorites ?? clientSettings.favorites,
-    providerModelPreferences:
-      hostServerSettings.providerModelPreferences ?? clientSettings.providerModelPreferences,
-  };
-  const allProviderEntries = providerInstanceEntriesFor(rawHostProviders, hostServerSettings, null);
-  const pickerEntries = allProviderEntries.filter(
-    (entry) => entry.enabled && echoProviderReady(entry.snapshot),
-  );
-  const preferred = policy.orchestratorProfile.provider;
-  const matchedProviderEntry = preferred
-    ? pickerEntries.find(
-        (entry) => entry.instanceId === (preferred === "claude" ? "claudeAgent" : preferred),
-      )
-    : pickerEntries[0];
-  const unavailable =
-    preferred &&
-    !matchedProviderEntry?.models.some(({ slug }) => slug === policy.orchestratorProfile.model);
-  const selectedModel =
-    policy.orchestratorProfile.model ||
-    matchedProviderEntry?.models.find((entry) => !entry.isLegacy)?.slug ||
-    "";
-  const activeInstanceId =
-    matchedProviderEntry?.instanceId ?? (policy.orchestratorProfile.provider as ProviderInstanceId);
-  const modelOptionsByInstance = getCustomModelOptionsByInstance(
-    unifiedSettings,
-    rawHostProviders,
-    activeInstanceId,
-    selectedModel,
-  );
-
-  const effortDescriptor = rawHostProviders
-    .find((provider) => provider.instanceId === activeInstanceId)
-    ?.models.find((model) => model.slug === policy.orchestratorProfile.model)
-    ?.capabilities?.optionDescriptors?.find(isReasoningControl);
-  const effortChoices =
-    effortDescriptor?.type === "select" ? selectableProviderOptionChoices(effortDescriptor) : [];
-  const selectedEffort = effortChoices.find(
-    (choice) => choice.id === policy.orchestratorProfile.effort,
-  );
-
-  const handleSelectOrchestratorModel = (instanceId: ProviderInstanceId, model: string) => {
-    const trimmedModel = model.trim();
-    if (!trimmedModel || isDisabled("orchestratorProfile")) return;
-    const provider = String(instanceId);
-    if (
-      provider === policy.orchestratorProfile.provider &&
-      trimmedModel === policy.orchestratorProfile.model
-    ) {
-      return;
-    }
-    void updatePolicy(
-      "orchestratorProfile",
-      {
-        orchestratorProfile: {
-          provider,
-          model: trimmedModel,
-        },
-      },
-      "Orchestrator model updated",
-    );
-  };
 
   const envMap = new Map<EnvironmentId, FleetEnvironment>(
     environments.map((env) => [env.environmentId, env]),
@@ -515,7 +401,7 @@ export function SpaceRulesSections({ spaceId }: { readonly spaceId: SpaceId }) {
           }
           description={
             <span id={automationId + "-description"}>
-              {gt`Let Echo start workers, send follow-ups, answer routine questions and archive completed workers within this Space’s budgets. Turn this off to approve each task in Actions.`}
+              {gt`Let Echo start workers, send follow-ups, answer routine questions and archive completed workers within this Space’s limits. Turn this off to approve each task in Actions.`}
             </span>
           }
           control={
@@ -570,43 +456,6 @@ export function SpaceRulesSections({ spaceId }: { readonly spaceId: SpaceId }) {
               aria-label="A second agent reviews every result before you see it"
               onCheckedChange={(checked) =>
                 void updatePolicy("reviewEnabled", { reviewEnabled: Boolean(checked) })
-              }
-            />
-          }
-        />
-
-        <SettingsRow
-          title={
-            <Label
-              htmlFor="echo-policy-review-rounds"
-              className={cn(
-                "text-sm font-medium",
-                policy.reviewEnabled ? "text-foreground" : "text-muted-foreground",
-              )}
-            >
-              Maximum review rounds
-            </Label>
-          }
-          description="Limit review-and-fix passes before Echo asks you to review the work. Off by default. Raising or removing a limit applies to new reviews."
-          control={
-            <BudgetLimitControl
-              id="echo-policy-review-rounds"
-              ariaLabel="Maximum review rounds"
-              value={effectiveReviewMaxRounds}
-              defaultEnabledValue={LEGACY_DEFAULT_REVIEW_MAX_ROUNDS}
-              disabled={
-                !policy.reviewEnabled ||
-                isDisabled("reviewEnabled") ||
-                isDisabled("reviewMaxRounds")
-              }
-              onCommit={(next) =>
-                void updatePolicy(
-                  "reviewMaxRounds",
-                  { reviewMaxRounds: next },
-                  next === null
-                    ? "Review round limit turned off"
-                    : `Max review rounds set to ${next}`,
-                )
               }
             />
           }
@@ -815,92 +664,67 @@ export function SpaceRulesSections({ spaceId }: { readonly spaceId: SpaceId }) {
       </SettingsSection>
 
       {/* 4. Orchestrator & workers */}
-      <SettingsSection title="Orchestrator & workers">
-        <SettingsRow
-          title="Orchestrator model"
-          description={
-            unavailable
-              ? `The selected account or model is unavailable. Choose a signed-in Claude Code or Codex account on the Master to resume coordination.`
-              : `${preferred ? "" : "Automatic selection. "}Claude Code and Codex support restricted orchestration and read-only side chats. Changes apply on the next turn. Workers can use other providers.`
-          }
-          control={
-            hostPresentation && pickerEntries.length > 0 ? (
-              <ProviderModelPicker
-                environmentId={hostPresentation.environmentId}
-                activeInstanceId={activeInstanceId}
-                model={selectedModel}
-                lockedProvider={null}
-                instanceEntries={pickerEntries}
-                modelOptionsByInstance={modelOptionsByInstance}
-                disabled={isDisabled("orchestratorProfile")}
-                popupAlign="end"
-                triggerClassName={SETTINGS_PICKER_TRIGGER_CLASSNAME}
-                triggerAriaLabel="Orchestrator model"
-                onOpenProviderSetup={configureHostProvider}
-                onInstanceModelChange={handleSelectOrchestratorModel}
-              />
-            ) : (
-              <div className="flex items-center gap-2">
-                <span className="font-mono text-xs text-muted-foreground">
-                  {policy.orchestratorProfile.model || "No providers available"}
-                </span>
-                <Button
-                  variant="outline"
-                  size="xs"
-                  disabled={!hostPresentation}
-                  title={
-                    hostPresentation
-                      ? undefined
-                      : "Connect to the Master to configure its providers."
-                  }
-                  onClick={() => configureHostProvider()}
-                >
-                  Configure providers
-                </Button>
-              </div>
+      <SettingsSection id="space-models" title="Orchestrator & workers">
+        <ModelSetting
+          id="space-orchestrator-model"
+          role="orchestrator"
+          masterEnvironmentId={activeHostEnvironmentId}
+          profile={policy.orchestratorProfile}
+          disabled={isDisabled("orchestratorProfile")}
+          onChange={(selection) =>
+            void updatePolicy(
+              "orchestratorProfile",
+              {
+                orchestratorProfile: selection
+                  ? profileFromSelection(selection)
+                  : DEFAULT_ORCHESTRATOR_PROFILE,
+              },
+              "Orchestrator model updated",
             )
           }
         />
-
-        {effortChoices.length > 0 && (
-          <SettingsRow
-            title="Reasoning effort"
-            description="Use the model default or choose an effort level for this Space’s orchestrator."
-            control={
-              <Select
-                value={selectedEffort?.id ?? ""}
-                disabled={isDisabled("orchestratorProfile")}
-                onValueChange={(effort) => {
-                  if (effort === null) return;
-                  const { provider, model } = policy.orchestratorProfile;
-                  void updatePolicy("orchestratorProfile", {
-                    orchestratorProfile: { provider, model, ...(effort ? { effort } : {}) },
-                  });
-                }}
-              >
-                <SelectTrigger size="sm" aria-label="Reasoning effort">
-                  <SelectValue>{selectedEffort?.label ?? "Model default"}</SelectValue>
-                </SelectTrigger>
-                <SelectPopup align="end" alignItemWithTrigger={false}>
-                  <SelectItem value="">Model default</SelectItem>
-                  {effortChoices.map((choice) => (
-                    <SelectItem key={choice.id} value={choice.id}>
-                      {choice.label}
-                    </SelectItem>
-                  ))}
-                </SelectPopup>
-              </Select>
-            }
-          />
-        )}
-
-        <WorkerModelSetting
+        <ModelSetting
+          id="space-worker-model"
+          role="worker"
+          masterEnvironmentId={activeHostEnvironmentId}
           machines={policy.machines}
-          masterEnvironmentId={hostPresentation?.environmentId}
           selection={policy.workerModelSelection}
           disabled={isDisabled("workerModelSelection")}
           onChange={(workerModelSelection) =>
-            void updatePolicy("workerModelSelection", { workerModelSelection })
+            void updatePolicy(
+              "workerModelSelection",
+              { workerModelSelection },
+              "Worker model updated",
+            )
+          }
+        />
+        <ModelSetting
+          id="space-review-model"
+          role="review"
+          masterEnvironmentId={activeHostEnvironmentId}
+          machines={policy.machines}
+          selection={policy.reviewModelSelection ?? null}
+          disabled={isDisabled("reviewModelSelection")}
+          onChange={(reviewModelSelection) =>
+            void updatePolicy(
+              "reviewModelSelection",
+              { reviewModelSelection },
+              "Review model updated",
+            )
+          }
+        />
+        <ModelSetting
+          id="space-action-model"
+          role="action"
+          masterEnvironmentId={activeHostEnvironmentId}
+          selection={policy.actionModelSelection ?? null}
+          disabled={isDisabled("actionModelSelection")}
+          onChange={(actionModelSelection) =>
+            void updatePolicy(
+              "actionModelSelection",
+              { actionModelSelection },
+              "Action model updated",
+            )
           }
         />
         <SettingsRow
@@ -1049,21 +873,25 @@ export function SpaceRulesSections({ spaceId }: { readonly spaceId: SpaceId }) {
         </SettingsRow>
       </SettingsSection>
 
-      {/* 5. Budgets */}
+      {/* 5. Automation limits */}
       <SettingsSection
         id="space-budgets"
-        title="Budgets"
-        description="Optional caps on orchestrator activity for this Space. Off by default."
+        title="Automation limits"
+        description={
+          matchesOlderLimit
+            ? "Some limits match older Echo defaults. Check that the enabled values still suit this Space."
+            : "Limits are off by default. Edit a number, then switch it on to apply it to this Space."
+        }
         headerAction={
           <Button
             variant="ghost-muted"
             size="xs"
-            disabled={isDisabled("budgets") || isDefaultBudgets}
+            disabled={limitsDisabled || allLimitsOff}
             onClick={() =>
               void updatePolicy(
                 "budgets",
-                { budgets: { ...DEFAULT_SPACE_BUDGETS } },
-                "Space budgets turned off",
+                { budgets: { ...DEFAULT_SPACE_BUDGETS }, reviewMaxRounds: null },
+                "Space limits turned off",
               )
             }
           >
@@ -1087,15 +915,48 @@ export function SpaceRulesSections({ spaceId }: { readonly spaceId: SpaceId }) {
             control={
               <BudgetLimitControl
                 id={`echo-budget-${field.key}`}
+                hostId={activeHostEnvironmentId}
+                spaceId={spaceId}
+                field={field.key}
                 ariaLabel={field.label}
-                value={effectiveBudgets[field.key]}
-                defaultEnabledValue={field.defaultValue}
-                disabled={isDisabled("budgets")}
+                value={policy.budgets[field.key]}
+                disabled={limitsDisabled}
                 onCommit={(next) => updateBudgetField(field.key, next)}
               />
             }
           />
         ))}
+        <SettingsRow
+          title={
+            <Label
+              htmlFor="echo-policy-review-rounds"
+              className="text-sm font-medium text-foreground"
+            >
+              Maximum review rounds
+            </Label>
+          }
+          description="How many review-and-fix rounds to run before asking you. Raising or removing the limit applies only to new reviews."
+          control={
+            <BudgetLimitControl
+              id="echo-policy-review-rounds"
+              hostId={activeHostEnvironmentId}
+              spaceId={spaceId}
+              field="reviewMaxRounds"
+              ariaLabel="Review rounds"
+              value={policy.reviewMaxRounds}
+              disabled={limitsDisabled}
+              onCommit={(next) =>
+                void updatePolicy(
+                  "reviewMaxRounds",
+                  { reviewMaxRounds: next },
+                  next === null
+                    ? "Review round limit turned off"
+                    : `Max review rounds set to ${next}`,
+                )
+              }
+            />
+          }
+        />
       </SettingsSection>
 
       {/* 6. Learned & manual rules */}

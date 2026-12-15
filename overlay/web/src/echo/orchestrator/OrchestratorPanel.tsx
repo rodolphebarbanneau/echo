@@ -1,5 +1,5 @@
 import { msg } from "gt-react";
-import { ComposerHost, coordinatorProfile, type ComposerControls } from "./composerHost";
+import { ComposerHost, type ComposerControls } from "./composerHost";
 import {
   AutomationStatusBanner,
   AutomationStopDialogHost,
@@ -12,6 +12,7 @@ import { useOrchestratorSession } from "./useOrchestratorSession";
 import { selectActionsForThread } from "@echo/client/state/actions";
 import {
   ECHO_RPC_METHODS,
+  profileFromSelection,
   type SpaceId,
   type EnvironmentId,
   type ScopedThreadRef,
@@ -493,7 +494,7 @@ export function EchoOrchestratorBody({
                         setModel: (selection) =>
                           mutate(ECHO_RPC_METHODS.orchestratorSetProfile, {
                             spaceId: activeSpaceId,
-                            profile: coordinatorProfile(selection),
+                            profile: profileFromSelection(selection),
                           }),
                       }}
                     >

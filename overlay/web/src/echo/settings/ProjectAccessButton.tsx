@@ -219,7 +219,7 @@ function AccessEditor({
   const [path, setPath] = useState("");
   const [kind, setKind] = useState<FileLocation["kind"]>("file");
   const restriction = grantUnavailable(access);
-  const issue = locationProblem(path, locations);
+  const issue = locationProblem(path, locations, access.workspaceRoot);
   const isDefault = access.source === "default";
   const moved =
     access.approvedRoot && access.workspaceRoot && access.approvedRoot !== access.workspaceRoot;

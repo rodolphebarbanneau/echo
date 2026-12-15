@@ -15,6 +15,7 @@ The browser suites start at `tests/e2e/run.ts`, `tests/demo/run.ts` and `tests/w
 | Command | Behavior |
 | --- | --- |
 | `npm run smoke` | Serves the built web app with the native server source. Exercises RPC, persistent SQLite, SSE, a widget, scoped MCP and synthetic turns. |
+| `npm run test:swarm` | Runs three Spaces concurrently on a disposable Master using simulated providers. Verifies the model and traits used for each turn, review decisions, replay, paused restart, interruption, queue cancellation and resume. |
 | `npm run test:e2e` | Runs the service and pair command test first. Starts another Master and drives Chromium. Creating work, scheduler ticks, native messages and the widget builder can dispatch turns. |
 | `npm run test:demo` | Seeds a disposable demo and opens Chromium. Exercises Actions, clarification, automatic wakes and restart against the same test database. |
 | `npm run demo -- --smoke` | Seeds a new temporary demo, checks snapshot counts and runs the synthetic turn checks without launching a browser. |

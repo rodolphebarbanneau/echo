@@ -27,6 +27,51 @@ function fixture() {
 }
 
 describe("Budgets (off by default with selective opt-in)", () => {
+  it("shows actual usage and waits until both rolling windows have a slot", () => {
+    const { store, budgets, space } = fixture();
+    const now = epochMillis();
+    const minute = 60_000;
+    const policy = {
+      budgets: { ...DEFAULT_SPACE_BUDGETS, orchestratorRunsPerHour: 1, orchestratorRunsPerDay: 2 },
+    };
+    for (const age of [1430, 5]) {
+      store.saveWake("test", {
+        id: `wake_${age}` as WakeId,
+        spaceId: space.id,
+        reason: "Update",
+        eventIds: [],
+        status: "settled",
+        orchestratorThreadId: null,
+        runId: null,
+        toolCalls: 1,
+        createdAt: isoAt(now - age * minute),
+        settledAt: isoAt(now - age * minute),
+      });
+    }
+    const nextSlot = { limitKind: "hourly", retryAt: now + 55 * minute + 1 };
+    expect(budgets.checkWakeBudget(space.id, policy, now)).toMatchObject({
+      ok: false,
+      ...nextSlot,
+    });
+    expect(budgets.workSummary(space.id, policy, now).wakeUsage).toEqual({
+      hourCount: 1,
+      hourLimit: 1,
+      dayCount: 2,
+      dayLimit: 2,
+      nextSlot,
+    });
+    expect(budgets.checkWakeBudget(space.id, policy, nextSlot.retryAt)).toEqual({ ok: true });
+    expect(
+      budgets.workSummary(space.id, { budgets: DEFAULT_SPACE_BUDGETS }, now).wakeUsage,
+    ).toEqual({
+      hourCount: 1,
+      hourLimit: null,
+      dayCount: 2,
+      dayLimit: null,
+      nextSlot: null,
+    });
+  });
+
   it("leaves all Space and Root budgets off by default", () => {
     const { store, budgets, space } = fixture();
     const policy = store.getPolicy(space.id)!;

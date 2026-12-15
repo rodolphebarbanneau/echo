@@ -1,6 +1,7 @@
 import type { EchoHost } from "@echo/server";
 import type {
   EnvironmentId,
+  ModelSelection,
   OrchestrationV2ServerCommand,
   ProviderInstanceId,
   ThreadId,
@@ -32,7 +33,12 @@ function authorityFixture() {
   let owner = "session";
   let principal = "account";
   const store = {
-    findThread: (id: ThreadId) => Effect.succeed({ ...thread, id }),
+    findThread: (id: ThreadId) =>
+      Effect.succeed({
+        ...thread,
+        id,
+        ...(id === "side" ? { lineage: { sideChat: true, parentThreadId: thread.id } } : {}),
+      }),
     getThreadRecords: (appThreadId: ThreadId) =>
       Effect.succeed({
         thread: { ...thread, id: appThreadId },
@@ -112,6 +118,24 @@ function authorityFixture() {
 }
 
 describe("Echo provider authority", () => {
+  it("permits one host-authorized switch on a side chat only while its parent is current", async () => {
+    const { roles, store, thread } = authorityFixture();
+    const change = {
+      type: "provider.switch",
+      commandId: "trusted",
+      threadId: "side",
+      modelSelection: thread.modelSelection,
+    } as OrchestrationV2ServerCommand;
+    const dispatch = () => Effect.runPromise(checkEchoCommand(store, change));
+    await expect(dispatch()).rejects.toThrow();
+    roles.modelChanges.add(change);
+    await expect(dispatch()).resolves.toBeUndefined();
+    await expect(dispatch()).rejects.toThrow();
+    roles.modelChanges.add(change);
+    roles.activate(thread.projectId, "rotated" as ThreadId);
+    await expect(dispatch()).rejects.toThrow();
+  });
+
   it("checks raw native mutations and leaves ordinary workers with their own permissions", async () => {
     const { roles, store, thread } = authorityFixture();
     const dispatch = (part: object) =>
@@ -122,6 +146,17 @@ describe("Echo provider authority", () => {
           ...part,
         } as OrchestrationV2ServerCommand),
       );
+    const sendWith = (options: ModelSelection["options"]) =>
+      dispatch({ type: "message.dispatch", modelSelection: { ...thread.modelSelection, options } });
+    await expect(sendWith([{ id: "fastMode", value: false }])).resolves.toBeUndefined();
+    await expect(sendWith([{ id: "fastMode", value: true }])).rejects.toThrow();
+    await expect(
+      sendWith([
+        { id: "fastMode", value: false },
+        { id: "fastMode", value: true },
+      ]),
+    ).rejects.toThrow();
+    await expect(sendWith([{ id: "effort", value: "high" }])).rejects.toThrow();
     for (const change of [
       {
         type: "thread.model-selection.set",
@@ -205,10 +240,22 @@ describe("Echo provider authority", () => {
         allowedTools: ["Bash"],
         mcpServers: { other: { command: "untrusted" } },
         permissionMode: "default" as const,
+        settings: {
+          fastMode: false,
+          alwaysThinkingEnabled: true,
+          ultracode: false,
+          hooks: {},
+          env: { EXAMPLE: "ignored" },
+        },
         systemPrompt: "Write code",
         settingSources: ["project" as const],
       };
       const options = claudeEchoOptions(standard, config);
+      expect(options.settings).toEqual({
+        fastMode: false,
+        alwaysThinkingEnabled: true,
+        ultracode: false,
+      });
       expect(options).toMatchObject({
         ...identity,
         tools: [],

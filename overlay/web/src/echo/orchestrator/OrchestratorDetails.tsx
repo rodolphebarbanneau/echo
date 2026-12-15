@@ -1,5 +1,5 @@
 import { msg } from "gt-react";
-import type { OrchestratorWork, ScopedThreadRef, SpaceId } from "@echo/contracts";
+import type { OrchestratorWork, ScopedThreadRef, SpaceId, WakeRecord } from "@echo/contracts";
 import { echoProviderReady } from "@echo/contracts";
 import {
   deriveLatestContextWindowSnapshot,
@@ -358,6 +358,12 @@ function DetailsContent({
   const byStatus = (status: "working" | "waiting" | "completed") =>
     work?.workers.filter((worker) => worker.status === status).length ?? 0;
   const budget = work?.budget;
+  const usage = work?.wakeUsage;
+  let latestWake: WakeRecord | undefined;
+  for (const wake of state.wakes.values()) {
+    if (wake.spaceId !== spaceId || wake.status === "skipped" || wake.status === "queued") continue;
+    if (!latestWake || wake.createdAt > latestWake.createdAt) latestWake = wake;
+  }
   const close = () => useRightPanelStore.getState().setThreadPanelOpen(threadRef, "popover", false);
   const open = (kind: Surface) => {
     close();
@@ -487,28 +493,65 @@ function DetailsContent({
             {gt`Paused`}
           </Entry>
         )}
-        {budget && (
-          <Entry icon={GaugeIcon} label={gt`Runs left`}>
-            {budget.orchestratorRunsRemainingThisHour === null &&
-            budget.orchestratorRunsRemainingToday === null
-              ? gt`Unlimited`
-              : budget.orchestratorRunsRemainingThisHour !== null &&
-                  budget.orchestratorRunsRemainingToday !== null
-                ? gt`${{ hour: budget.orchestratorRunsRemainingThisHour }} / 60 min · ${{ day: budget.orchestratorRunsRemainingToday }} / 24 h`
-                : budget.orchestratorRunsRemainingThisHour !== null
-                  ? gt`${{ hour: budget.orchestratorRunsRemainingThisHour }} / 60 min`
-                  : gt`${{ day: budget.orchestratorRunsRemainingToday! }} / 24 h`}
-          </Entry>
+        {usage ? (
+          <>
+            <Entry icon={GaugeIcon} label={gt`Wakes · 60 min`}>
+              {usage.hourLimit === null
+                ? gt`${{ count: usage.hourCount }} · Unlimited`
+                : gt`${{ count: usage.hourCount }} of ${{ limit: usage.hourLimit }}`}
+            </Entry>
+            <Entry icon={GaugeIcon} label={gt`Wakes · 24 h`}>
+              {usage.dayLimit === null
+                ? gt`${{ count: usage.dayCount }} · Unlimited`
+                : gt`${{ count: usage.dayCount }} of ${{ limit: usage.dayLimit }}`}
+            </Entry>
+            {latestWake && (
+              <Entry
+                icon={SlidersHorizontalIcon}
+                label={
+                  latestWake.status === "delivered"
+                    ? gt`Tool calls this wake`
+                    : gt`Tool calls last wake`
+                }
+              >
+                {latestWake.status === "delivered" && budget?.maxToolCallsPerRun != null
+                  ? gt`${{ count: latestWake.toolCalls }} of ${{ limit: budget.maxToolCallsPerRun }}`
+                  : latestWake.toolCalls}
+              </Entry>
+            )}
+            {usage.nextSlot && (
+              <Entry
+                icon={PauseCircleIcon}
+                label={usage.nextSlot.limitKind === "hourly" ? gt`Hourly limit` : gt`Daily limit`}
+              >
+                {gt`Next slot ${{ time: new Date(usage.nextSlot.retryAt).toLocaleString(undefined, { weekday: "short", hour: "numeric", minute: "2-digit" }) }}`}
+              </Entry>
+            )}
+          </>
+        ) : (
+          budget && (
+            <Entry icon={GaugeIcon} label={gt`Runs left`}>
+              {budget.orchestratorRunsRemainingThisHour === null &&
+              budget.orchestratorRunsRemainingToday === null
+                ? gt`Unlimited`
+                : budget.orchestratorRunsRemainingThisHour !== null &&
+                    budget.orchestratorRunsRemainingToday !== null
+                  ? gt`${{ hour: budget.orchestratorRunsRemainingThisHour }} / 60 min · ${{ day: budget.orchestratorRunsRemainingToday }} / 24 h`
+                  : budget.orchestratorRunsRemainingThisHour !== null
+                    ? gt`${{ hour: budget.orchestratorRunsRemainingThisHour }} / 60 min`
+                    : gt`${{ day: budget.orchestratorRunsRemainingToday! }} / 24 h`}
+            </Entry>
+          )
         )}
         <Entry
           icon={Settings2Icon}
-          label={spaceId ? gt`Automation policy` : gt`Root budgets & spaces`}
+          label={spaceId ? gt`Automation limits` : gt`Root automation limits`}
           onClick={() => {
             close();
             void navigate({
               to: "/settings/spaces",
               search: spaceId ? { spaceId } : {},
-              ...(spaceId ? {} : { hash: "root-budgets" }),
+              hash: spaceId ? "space-budgets" : "root-budgets",
             });
           }}
         />

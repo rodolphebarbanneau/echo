@@ -76,7 +76,11 @@ export const closedRequest =
   /(?:\b(?:no (?:further )?(?:action|choice|decision|confirmation|approval|input|preference)|no longer (?:waiting|need|require)|(?:do(?:es)? not|doesn.t|don.t) (?:need|require)|(?:decision|preference|approval|choice) (?:was |is |has been )?(?:recorded|confirmed|received|made|resolved|not (?:required|needed))|already (?:chose|selected|decided|approved))\b|(?:aucun(?:e)? (?:décision|confirmation|action)|plus besoin de|(?:décision|préférence) (?:a été |est )?(?:prise|confirmée|enregistrée)|déjà (?:choisi|décidé))|(?:no (?:hace falta|necesitamos)|ya (?:eligió|elegimos|decidimos))|(?:keine (?:entscheidung|bestätigung)|bereits entschieden))/iu;
 
 // Keep quoted material, examples and fenced code outside both extraction paths.
-export function proseLines(text: string, skippedRequest?: () => void) {
+export function proseLines(
+  text: string,
+  skippedRequest?: () => void,
+  purpose: "decisions" | "progress" = "decisions",
+) {
   const lines: { line: string; raw: string; offset: number; todo: boolean }[] = [];
   let code = false,
     todo = false,
@@ -115,7 +119,10 @@ export function proseLines(text: string, skippedRequest?: () => void) {
     )
       draft = false;
     const colon = heading.indexOf(":");
-    if (isDraftContext(colon < 0 ? heading : heading.slice(0, colon + 1))) {
+    // “Drafted the agenda.” reports work, even though decision extraction
+    // must keep recipient questions in a draft out of the user's inbox.
+    const completedDraft = purpose === "progress" && colon < 0 && /^drafted\s+\S/iu.test(heading);
+    if (!completedDraft && isDraftContext(colon < 0 ? heading : heading.slice(0, colon + 1))) {
       draft = draft || heading.endsWith(":") || section;
       todo = false;
       continue;

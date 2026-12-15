@@ -55,10 +55,16 @@ If the agent supports **List providers**, check its protocol, base URL and write
 
 ## Pick defaults for a Space
 
-Choose **Settings → Spaces → Orchestrator & workers**.
+On Alpha 12, open **Settings → Spaces**, choose a Space and use **Orchestrator & workers** to set its Orchestrator and worker models. The separate Root, review, Action and Widget Studio controls below are available in [newer builds with schema 21](/docs/upgrade).
 
-- **Orchestrator model** selects a signed-in Claude Code or Codex account on the host, also labeled **Master**. These providers support restricted orchestration and read-only side chats. Set **Reasoning effort** where available. Changes apply on the next turn.
+Open **Settings → Spaces**. Under **Root models**, choose the Root Orchestrator, the model for questions about Root Actions and the model that builds or edits widgets. Widget Studio follows the Root Orchestrator by default. Refreshing a widget runs its code without starting a model turn.
+
+Open a Space and go to **Orchestrator & workers** to set its models independently. Use the same model picker and traits as in a thread. The available controls, such as reasoning effort and fast mode, depend on the provider and model. Reset a row to restore its default without changing the others.
+
+- **Orchestrator model** selects a signed-in Claude Code or Codex account on the host, also labeled **Master**. Automatic picks an available account when creating a conversation. Pin a specific account and model to control which one runs.
 - **Worker model → Use Project settings** follows the Project's new-thread model, then the target machine's defaults and fallback. An explicit Space model stops the launch if unavailable on the target machine. Use **Reset worker model to Project settings** to return to inherited choices.
+- **Review model** follows the Worker model setting until you choose a separate model. This applies to newly launched reviewers. Existing worker and reviewer threads keep their models.
+- **Action questions** answers **Ask first** in a read-only side chat. It follows the Orchestrator for that Space by default. For example, choose Haiku here for short explanations while keeping a larger model for planning. Opening an Action or selecting an answer does not start a clarification. Switching accounts can send conversation context to the selected provider.
 - **Machines, in order** sets preferred execution locations. Move a machine up or down or remove it from this preference list. An empty list permits automatic selection among eligible connected machines. Manage actual authorization in [Environments](/docs/machines).
 - **New worker permissions** sets the default for new worker threads. Choose **Manage existing workers** to change individual threads. See [automation](/docs/automation#set-worker-permissions) before granting command access.
 

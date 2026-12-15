@@ -41,7 +41,7 @@ export async function readVerifiedProjectFile(
   protectedRoots: readonly string[],
 ): Promise<VerifiedProjectFile> {
   if (
-    !validLocation(relativePath) ||
+    !validLocation(relativePath, workspaceRoot) ||
     !Path.isAbsolute(workspaceRoot) ||
     /^(?:\\\\|\/\/)/u.test(workspaceRoot)
   )

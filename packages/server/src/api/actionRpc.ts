@@ -222,7 +222,11 @@ export function createActionHandlers({
     const parent = await ensureOrchestratorThread(actor, action.spaceId);
     // An earlier question may have just replaced an archived fork.
     linkedThreadId = beforeDispatch().sideChatThreadId ?? null;
+    const modelSelection = action.spaceId
+      ? store.getPolicy(action.spaceId)?.actionModelSelection
+      : store.getRootModels().actionModelSelection;
     const { threadId: replyThreadId, answer } = await host.clarify({
+      ...(modelSelection ? { modelSelection } : {}),
       parentThreadId: parent.threadId,
       actionId: action.id,
       linkedThreadId,

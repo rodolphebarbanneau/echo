@@ -39,6 +39,7 @@ export type EnsureOrchestratorThread = (
   readonly provider: string;
   readonly model: string;
   readonly effort?: string;
+  readonly options?: OrchestratorProfile["options"];
 }>;
 
 export type ApplyOrchestratorProfile = (

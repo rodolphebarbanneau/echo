@@ -529,7 +529,7 @@ describe("Durable native worker source capture", () => {
         nativeStatus: "completed",
         stopActor: "user",
         latestReply: "partial",
-        progressed: false,
+        resultDigest: null,
       });
     } finally {
       h.close();

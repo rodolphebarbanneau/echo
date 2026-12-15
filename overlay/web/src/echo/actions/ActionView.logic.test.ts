@@ -23,6 +23,7 @@ import {
   actionKindBadgeVariant,
   actionKindLabel,
   actionDetailSummary,
+  actionSettingsLink,
   actionKindPillClass,
   buildSnoozePresets,
   decisionHistoryLabel,
@@ -68,6 +69,28 @@ function makeAction(id: string, overrides: Partial<Action> = {}): Action {
 }
 
 describe("ActionView.logic", () => {
+  it("links engine notices to the right settings without trusting thread text", () => {
+    const sourceRef = "budget_daily:root:2026-01-01";
+    expect(actionSettingsLink(makeAction("root", { source: "engine", sourceRef }))?.hash).toBe(
+      "root-budgets",
+    );
+    expect(actionSettingsLink(makeAction("other", { sourceRef }))).toBeNull();
+    const space = makeAction("team", {
+      source: "engine",
+      spaceId: "team" as NonNullable<Action["spaceId"]>,
+    });
+    expect(actionSettingsLink({ ...space, sourceRef })).toBeNull();
+    expect(actionSettingsLink({ ...space, sourceRef: "budget_daily:team:2026-01-01" })?.hash).toBe(
+      "space-budgets",
+    );
+    expect(actionSettingsLink({ ...space, sourceRef: "review-model" })?.hash).toBe(
+      "space-review-model",
+    );
+    expect(actionSettingsLink({ ...space, sourceRef: "worker-model" })?.hash).toBe(
+      "space-worker-model",
+    );
+  });
+
   it("keeps the original question alongside each saved response in grouped worker history", () => {
     const action = makeAction("group", {
       kind: "input",

@@ -18,7 +18,7 @@ export interface StoryFixtureOptions {
 export function launchFixture(
   root: string,
   port: number,
-  mode: "server" | "service" | "pair" | "broken" | "e2e" = "server",
+  mode: "server" | "service" | "pair" | "broken" | "e2e" | "swarm" = "server",
   story?: StoryFixtureOptions,
 ) {
   // The permission flags and child-process guard must agree on one physical home.
@@ -30,6 +30,7 @@ export function launchFixture(
     if (story.clock) env.ECHO_STORY_CLOCK = story.clock;
     mkdirSync(join(home, "projects"), { recursive: true });
   }
+  if (mode === "swarm") env.ECHO_SWARM_FIXTURE = "1";
   if (mode === "service") env.ECHO_SERVICE = "1";
   // The native thread-details test needs the first-run "New thread" on
   // disk. Its Project is the disposable fixture home, never the checkout.
@@ -163,7 +164,12 @@ export function launchFixture(
     // Count even a rejected attempt and stop the backend immediately.
     child.kill();
   };
-  child.send({ type: "fixture.start", id, port, mode: mode === "e2e" ? "server" : mode });
+  child.send({
+    type: "fixture.start",
+    id,
+    port,
+    mode: mode === "e2e" || mode === "swarm" ? "server" : mode,
+  });
   return {
     child,
     home,

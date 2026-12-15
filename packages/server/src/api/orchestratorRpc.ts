@@ -5,6 +5,8 @@ import {
   EchoRpcError,
   OrchestratorProfile,
   RootBudgets,
+  RootModelOverride,
+  profileFromSelection,
   orchestratorUserPrompt,
   type SpaceId,
   type EnvironmentId,
@@ -33,6 +35,7 @@ import {
 } from "./rpc.ts";
 
 const decodeOrchestratorProfile = Schema.decodeUnknownSync(OrchestratorProfile);
+const decodeRootModel = Schema.decodeUnknownSync(RootModelOverride);
 const decodeRootBudgets = Schema.decodeUnknownSync(RootBudgets);
 
 interface OrchestratorServices {
@@ -199,7 +202,7 @@ export function createOrchestratorHandlers({
     [ECHO_RPC_METHODS.orchestratorWork]({ payload, user }) {
       const spaceId = requireScope(payload);
       if (spaceId) requireActiveSpace(store, spaceId);
-      const policy = spaceId && store.getPolicy(spaceId);
+      const policy = spaceId ? store.getPolicy(spaceId) : { budgets: store.getRootBudgets() };
       const inbox = wakeDispatcher.inbox;
       const results = inbox.activity(
         spaceId,
@@ -252,11 +255,7 @@ export function createOrchestratorHandlers({
       return {
         workers,
         results,
-        budget: spaceId
-          ? policy
-            ? budgets.getRemainingBudgets(spaceId, policy)
-            : null
-          : budgets.getRemainingBudgets(null, { budgets: store.getRootBudgets() }),
+        ...(policy ? budgets.workSummary(spaceId, policy) : { budget: null }),
         pendingOperations,
         pendingReports: inbox.pendingCount(spaceId),
         pendingReviews: workers.filter((w) => reviewLoop.ownsReview(w.environmentId, w.threadId))
@@ -320,6 +319,7 @@ export function createOrchestratorHandlers({
           title: ensured.title,
           provider: ensured.provider,
           model: ensured.model,
+          ...(ensured.options ? { options: ensured.options } : {}),
           ...(ensured.effort === undefined ? {} : { effort: ensured.effort }),
           prompt,
         });
@@ -356,6 +356,21 @@ export function createOrchestratorHandlers({
         else store.setRootOrchestratorProfile(actor, profile);
         return profile;
       });
+    },
+
+    async [ECHO_RPC_METHODS.orchestratorSetRootModel]({ commit, actor, payload }) {
+      let override: RootModelOverride;
+      try {
+        override = decodeRootModel(payload.override);
+      } catch {
+        throw new EchoRpcError({
+          code: "invalid_input",
+          reason: "Choose a valid model for Action questions or Widget Studio.",
+        });
+      }
+      if (override.selection)
+        await host.validateOrchestratorProfile?.(profileFromSelection(override.selection));
+      return commit(() => store.setRootModel(actor, override));
     },
 
     [ECHO_RPC_METHODS.orchestratorSetRootBudgets]({ commit, actor, payload }) {

@@ -15,18 +15,26 @@ export function useOrchestratorWork(spaceId: SpaceId | null, background: boolean
   const read = useEffectEvent(() =>
     rpc<OrchestratorWork>(ECHO_RPC_METHODS.orchestratorWork, { spaceId }),
   );
+  const limits = spaceId === null ? state.rootBudgets : state.policies.get(spaceId)?.budgets;
   const currentSources = useEffectEvent(() => [
     state.actions,
     state.threadAssignments,
     state.managedThreads,
     state.checks,
+    limits,
   ]);
   const connected = !!activeHostEnvironmentId && status === "connected" && !background;
   useEffect(() => {
     if (!connected) return;
     // Drop a response if an accepted mutation changed its authority or
     // contents between the RPC and the next effect cleanup.
-    const sources = [state.actions, state.threadAssignments, state.managedThreads, state.checks];
+    const sources = [
+      state.actions,
+      state.threadAssignments,
+      state.managedThreads,
+      state.checks,
+      limits,
+    ];
     let disposed = false;
     let timer: number | undefined;
     let running = false;
@@ -55,7 +63,15 @@ export function useOrchestratorWork(spaceId: SpaceId | null, background: boolean
       window.clearTimeout(timer);
       document.removeEventListener("visibilitychange", visible);
     };
-  }, [connected, key, state.actions, state.threadAssignments, state.managedThreads, state.checks]);
+  }, [
+    connected,
+    key,
+    state.actions,
+    state.threadAssignments,
+    state.managedThreads,
+    state.checks,
+    limits,
+  ]);
   return connected && snapshot?.key === key
     ? snapshot
     : { work: null, error: status === "unavailable" };

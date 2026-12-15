@@ -8,6 +8,7 @@ import { OrchestrationDatabase } from "../persistence/OrchestrationDatabase.ts";
 import { OrchestrationStore } from "../persistence/OrchestrationStore.ts";
 import { epochMillis, isoAt } from "../time.ts";
 import { Budgets } from "./Budgets.ts";
+import { GoalLoop } from "./GoalLoop.ts";
 import { OrchestratorThreads } from "./OrchestratorThreads.ts";
 import { WakeDispatcher } from "./WakeDispatcher.ts";
 
@@ -123,6 +124,66 @@ describe("Wake delivery failures", () => {
     expect(h.store.pendingWakes()).toHaveLength(0);
     expect(h.charged()).toBe(2);
     expect(h.store.countWakesSince(h.space, isoAt(epochMillis() - 60 * MINUTE))).toBe(1);
+  });
+
+  it("does not requeue an event-only Goal already delivered before a paused restart", async () => {
+    const h = fixture();
+    const goal = h.store.goals.createGoal({
+      actor: "test",
+      spaceId: h.space,
+      title: "Roll out",
+      loopEnabled: true,
+      loopSchedule: null,
+    });
+    h.store.goals.createCheck({
+      actor: "test",
+      goalId: goal.id,
+      text: "Confirm rollout",
+      decider: "human",
+      verifierConfig: { kind: "none" },
+    });
+    h.dispatcher.enqueueWake({ spaceId: h.space, reason: `New Goal [${goal.id}]` });
+    const accepted = await h.dispatcher.flushScope(h.space);
+    expect(accepted?.status).toBe("delivered");
+    h.store.setAutomationPause("user", "hold");
+    h.dispatcher.stop();
+    const restarted = h.connect();
+    const goals = new GoalLoop(h.store, {} as FleetMirror, restarted);
+    restarted.restorePending();
+    expect(restarted.getActiveWake(h.space)?.id).toBe(accepted?.id);
+    h.store.setAutomationPause("user", null);
+    restarted.resume();
+    expect(goals.resume()).toBe(0);
+    expect(h.store.pendingWakes()).toHaveLength(0);
+    restarted.markWakeSettled(h.space, "settled", accepted?.runId);
+    await vi.advanceTimersByTimeAsync(SECOND);
+    expect(h.send).toHaveBeenCalledTimes(1);
+  });
+
+  it("updates the existing daily notice when a lower limit moves the next slot", async () => {
+    const h = fixture();
+    vi.setSystemTime(Date.parse("2026-03-01T10:00:00Z"));
+    const { budgets } = h.store.getPolicy(h.space)!;
+    h.store.updatePolicy("user", h.space, { budgets: { ...budgets, orchestratorRunsPerDay: 2 } });
+    for (const reason of ["First", "Second"]) {
+      h.dispatcher.enqueueWake({ spaceId: h.space, reason });
+      const wake = await h.dispatcher.flushScope(h.space);
+      h.dispatcher.markWakeSettled(h.space, "settled", wake?.runId);
+      await vi.advanceTimersByTimeAsync(60 * MINUTE);
+    }
+    h.dispatcher.enqueueWake({ spaceId: h.space, reason: "Held" });
+    await h.dispatcher.flushScope(h.space);
+    const [notice] = h.store.actions.pendingBudgetNotices();
+    const action = () => h.store.actions.findActionByDedupeKey(notice!.dedupeKey)!;
+    expect(action().summary).toContain("2026-03-02 10:00:00 UTC");
+    const id = action().id;
+    h.store.updatePolicy("user", h.space, { budgets: { ...budgets, orchestratorRunsPerDay: 1 } });
+    h.dispatcher.budgetsChanged(h.space);
+    await vi.advanceTimersByTimeAsync(SECOND);
+    expect(h.store.actions.pendingBudgetNotices()).toHaveLength(1);
+    expect(action().id).toBe(id);
+    expect(action().summary).toContain("2026-03-02 11:00:00 UTC");
+    expect(h.send).toHaveBeenCalledTimes(2);
   });
 
   it("rechecks a changed daily cap after restart without bypassing a workspace pause", async () => {

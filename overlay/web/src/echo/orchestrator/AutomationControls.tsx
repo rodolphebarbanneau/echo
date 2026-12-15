@@ -172,7 +172,7 @@ function AutomationMenuContent({
                 {pending === "pause" ? gt`Pausing automation…` : gt`Pause automation`}
               </div>
               <p className="text-xs leading-snug text-muted-foreground">
-                {gt`Hold new work across Root and all Spaces. Current turns can finish.`}
+                {gt`Hold new work across Root and all Spaces. Turns already queued in threads can still run.`}
               </p>
             </div>
           </MenuItem>
@@ -624,7 +624,7 @@ export function AutomationStatusBannerView({
         <div className="min-w-0">
           <span className="font-medium text-warning-foreground">{gt`Automation paused`}</span>
           <span className="ml-1.5 text-muted-foreground">
-            {gt`Scheduled and queued work is on hold across this workspace.`}
+            {gt`Echo is holding new work. Turns already sent to threads can still run.`}
           </span>
         </div>
       </div>

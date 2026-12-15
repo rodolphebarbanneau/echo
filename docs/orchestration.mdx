@@ -15,7 +15,7 @@ Root brings together Loftline's renderer measurements, Kestrel's staging results
 
 ![Orchestrator conversation with details for workers, Actions and Goals](/screenshots/orchestrator.webp)
 
-*The details panel connects a conversation to its workers, open decisions and remaining automation budget.*
+*The details panel connects a conversation to its workers, open decisions and automation limits.*
 
 Root can coordinate requests across Spaces. The Space Orchestrator can follow up on its own Goals and workers. A request to Root about Kestrel doesn't give a worker access to a new machine. Check [execution access](/docs/machines) first.
 
@@ -46,13 +46,13 @@ Open **Workers → View report** or select a run under **Activity**. Check the w
 
 On Alpha 12 and earlier, stop each running thread individually. Newer builds add workspace controls in the Orchestrator header and the workspace menu on a phone. They cover Root and every Space in the current workspace.
 
-- **Pause automation** holds new work and queued updates. Active turns can finish. The pause survives closing and reopening Echo.
+- **Pause automation** holds scheduled work and updates Echo hasn’t sent yet. Active turns can finish, and messages already queued in a thread can still run. Choose **Stop all** to interrupt those turns and cancel queued Echo messages. The pause survives closing and reopening Echo.
 - **Stop all** pauses automation and requests an immediate stop for running Orchestrators and Echo-managed workers. Echo cancels queued agent messages it can identify as its own. Unrelated threads stay open. Changes already made stay in place. If a machine was unreachable, reconnect it and choose **Retry stop all**.
 - **Resume** allows queued updates and saved answers to continue. A stopped turn may still need a new instruction.
 
 Use the worker's options to **Send guidance** for a correction, **Open in side panel** for a closer look, or **Stop execution** when work should stop. Inspect any changes already made. **Archive** puts a conversation away. **Retry last step** can repeat work, so verify what already ran first.
 
-With routine automation enabled, Echo can follow up within any Space budgets you have turned on. A separate [review policy](/docs/automation) can send results through a second agent. Review the findings when an optional round limit is reached, even if the worker has finished. Echo still brings permission requests, supervised assistance and other protected decisions to you.
+With routine automation enabled, Echo can follow up within any Space limits you have turned on. A separate [review policy](/docs/automation) can send results through a second agent. Review the findings when an optional round limit is reached, even if the worker has finished. Echo still brings permission requests, supervised assistance and other protected decisions to you.
 
 If a machine disconnects, reconnect it and allow time for Echo to retrieve missing reports. If ownership can't be confirmed, check the original Space and worker with its owner before creating another run. For an uncertain answer, [inspect delivery](/docs/actions#check-delivery).
 
@@ -60,4 +60,6 @@ If a machine disconnects, reconnect it and allow time for Echo to retrieve missi
 
 Echo can review worker replies locally for decisions, blockers and next steps. A host administrator can separately opt specific Spaces into provider-based analysis of excerpts. **Model suggestions used** indicates additional model input. Treat suggestions as pointers to the original reply. Review incomplete reports yourself, especially when an analysis limit has been reached.
 
-Check **Automation → Runs left** for Orchestrator runs (**Unlimited** when wake caps are off), **Usage limits** for provider availability and **Context window** for the current conversation. A Board's **Usage & limits** widget shows reported limits, reset times, recent token usage and estimated cost. Partial or offline data may omit activity. Confirm actual charges with your provider. See [provider setup and analysis](/docs/providers).
+On Alpha 12, check **Automation → Runs left**. In newer builds, **Wakes · 60 min** and **Wakes · 24 h** show the number of automatic runs and any limits in each window. When a limit is reached, Echo shows the next available time in your local time zone. Open **Automation limits** to [change a limit](/docs/automation#limit-automatic-work).
+
+Check **Usage limits** for provider availability and **Context window** for the current conversation. A Board's **Usage & limits** widget shows reported limits, reset times, recent token usage and estimated cost. Partial or offline data may omit activity. Confirm actual charges with your provider. See [provider setup and analysis](/docs/providers).

@@ -1,4 +1,4 @@
-import { ModelSelection } from "@t3tools/contracts";
+import { ModelSelection, ProviderOptionSelections } from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
 import {
   ActionId,
@@ -16,9 +16,33 @@ export type LandingMode = typeof LandingMode.Type;
 export const OrchestratorProfile = Schema.Struct({
   provider: Schema.String,
   model: Schema.String,
+  // Legacy profiles stored only the effort trait.
   effort: Schema.optionalKey(Schema.String),
+  options: Schema.optionalKey(ProviderOptionSelections),
 });
 export type OrchestratorProfile = typeof OrchestratorProfile.Type;
+
+export function profileFromSelection(selection: ModelSelection): OrchestratorProfile {
+  return {
+    provider: selection.instanceId,
+    model: selection.model,
+    // Native selections always carry their option list, even when empty.
+    // Only older provider-name profiles may use "claude" as a driver alias.
+    options: selection.options ?? [],
+  };
+}
+
+export const RootModelSettings = Schema.Struct({
+  orchestratorProfile: OrchestratorProfile,
+  actionModelSelection: Schema.NullOr(ModelSelection),
+  widgetModelSelection: Schema.NullOr(ModelSelection),
+});
+export type RootModelSettings = typeof RootModelSettings.Type;
+export const RootModelOverride = Schema.Struct({
+  role: Schema.Literals(["action", "widget"]),
+  selection: Schema.NullOr(ModelSelection),
+});
+export type RootModelOverride = typeof RootModelOverride.Type;
 
 /** Capabilities for coordinator, clarification and builder sessions. Worker availability is
  * evaluated separately against the worker's own Project and runtime permissions. */
@@ -106,6 +130,8 @@ export const SpacePolicy = Schema.Struct({
   protectedBranches: Schema.Array(TrimmedNonEmptyString),
   threadRuntimeMode: RuntimeMode,
   workerModelSelection: Schema.NullOr(ModelSelection),
+  reviewModelSelection: Schema.optionalKey(Schema.NullOr(ModelSelection)),
+  actionModelSelection: Schema.optionalKey(Schema.NullOr(ModelSelection)),
   machines: Schema.Array(EnvironmentId),
   orchestratorProfile: OrchestratorProfile,
   budgets: SpaceBudgets,
@@ -122,6 +148,8 @@ export const SpacePolicyPatch = Schema.Struct({
   protectedBranches: Schema.optionalKey(Schema.Array(TrimmedNonEmptyString)),
   threadRuntimeMode: Schema.optionalKey(RuntimeMode),
   workerModelSelection: Schema.optionalKey(Schema.NullOr(ModelSelection)),
+  reviewModelSelection: Schema.optionalKey(Schema.NullOr(ModelSelection)),
+  actionModelSelection: Schema.optionalKey(Schema.NullOr(ModelSelection)),
   machines: Schema.optionalKey(Schema.Array(EnvironmentId)),
   orchestratorProfile: Schema.optionalKey(OrchestratorProfile),
   budgets: Schema.optionalKey(SpaceBudgets),
@@ -152,4 +180,10 @@ export const DEFAULT_ORCHESTRATOR_PROFILE: OrchestratorProfile = {
   // An empty pair is automatic. Never reinterpret an existing saved account as a default.
   provider: "",
   model: "",
+};
+
+export const DEFAULT_ROOT_MODELS: RootModelSettings = {
+  orchestratorProfile: DEFAULT_ORCHESTRATOR_PROFILE,
+  actionModelSelection: null,
+  widgetModelSelection: null,
 };

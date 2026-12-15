@@ -24,6 +24,8 @@ import * as Option from "effect/Option";
 import { HttpServer } from "effect/http";
 import * as NetAddress from "effect/net/NetAddress";
 import * as ServerConfig from "../config.ts";
+import { compileClaudeModelSelection } from "../claudeModelOptions.ts";
+import { withUltracodeToggle } from "../provider/ClaudeModelCatalog.ts";
 import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
@@ -39,6 +41,7 @@ import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as PullRequestService from "../pullRequest/PullRequestService.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { resolveAgentTools } from "../mcp/resolveAgentTools.ts";
+import { sameModelSelection } from "./executionRoles.ts";
 import {
   ECHO_MCP_SERVER_NAME,
   LOCKED_ORCHESTRATOR_RUNTIME_MODE,
@@ -67,6 +70,123 @@ describe("EchoHostLive security & bridge helpers", () => {
     expect(isPathWithinRoot(root, Path.resolve("/srv/repo-secret/key"))).toBe(false);
     expect(isPathWithinRoot(root, "foo\0bar")).toBe(false);
     expect(isPathWithinRoot(root, "")).toBe(false);
+  });
+
+  it("keeps legacy Claude Ultracode threads usable after the catalog splits effort and toggle", () => {
+    const instanceId = "claudeAgent" as ProviderInstanceId;
+    const capabilities = withUltracodeToggle({
+      optionDescriptors: [
+        {
+          id: "effort",
+          label: "Effort",
+          type: "select",
+          options: [{ id: "ultracode", label: "Ultracode" }],
+        },
+      ],
+    })!;
+    const model = { slug: "fixture", name: "Fixture", isCustom: false, capabilities };
+    const provider: ProviderCandidate = {
+      instanceId,
+      driver: "claudeAgent",
+      enabled: true,
+      installed: true,
+      status: "ready",
+      auth: { status: "authenticated" },
+      models: [model],
+    };
+    const legacy = {
+      instanceId,
+      model: model.slug,
+      options: [{ id: "effort", value: "ultracode" }],
+    };
+    const selection = resolveModelSelectionFromProviders(
+      [provider],
+      "claude",
+      model.slug,
+      "ultracode",
+    );
+    expect(sameModelSelection(selection, legacy)).toBe(true);
+    expect(
+      compileClaudeModelSelection(selection, {
+        models: [{ model, runtime: {}, compatibility: {} }],
+      }),
+    ).toMatchObject({ effort: "xhigh", settings: { ultracode: true } });
+    const resolve = (candidate: ProviderCandidate) =>
+      resolveModelSelectionFromProviders([candidate], instanceId, model.slug, "ultracode");
+    for (const id of ["effort", "ultracode"]) {
+      const optionDescriptors = capabilities.optionDescriptors!.filter(
+        (option) => option.id !== id,
+      );
+      expect(() =>
+        resolve({
+          ...provider,
+          models: [{ ...model, capabilities: { optionDescriptors } }],
+        }),
+      ).toThrow(/options/);
+    }
+    expect(() => resolve({ ...provider, driver: "codex" })).toThrow(/options/);
+  });
+
+  it("keeps all advertised model traits and rejects stale or privileged options", () => {
+    const instanceId = "claudeAgent" as ProviderInstanceId;
+    const catalog: ProviderCandidate[] = [
+      {
+        instanceId,
+        driver: "claudeAgent",
+        enabled: true,
+        installed: true,
+        status: "ready",
+        auth: { status: "authenticated" },
+        models: [
+          {
+            slug: "light",
+            capabilities: {
+              optionDescriptors: [
+                {
+                  id: "effort",
+                  label: "Effort",
+                  role: "reasoning",
+                  type: "select",
+                  options: [
+                    { id: "low", label: "Low" },
+                    { id: "injected", label: "Injected" },
+                  ],
+                  promptInjectedValues: ["injected"],
+                },
+                { id: "fastMode", label: "Fast", type: "boolean" },
+                { id: "session", label: "Session", role: "mode", type: "boolean" },
+              ],
+            },
+          },
+        ],
+      },
+    ];
+    const pick = (
+      options: NonNullable<ReturnType<typeof resolveModelSelectionFromProviders>["options"]>,
+    ) => resolveModelSelectionFromProviders(catalog, instanceId, "light", undefined, options);
+    const traits = [
+      { id: "effort", value: "low" },
+      { id: "fastMode", value: false },
+    ];
+    expect(() =>
+      resolveModelSelectionFromProviders(catalog, "claude", "light", undefined, []),
+    ).toThrow(/Settings/);
+    expect(() =>
+      resolveModelSelectionFromProviders(catalog, instanceId, "light", "injected"),
+    ).toThrow();
+    expect(() =>
+      resolveModelSelectionFromProviders(catalog, instanceId, "light", "low", traits),
+    ).toThrow();
+    expect(pick(traits)).toEqual({ instanceId, model: "light", options: traits });
+    for (const invalid of [
+      { id: "effort", value: "removed" },
+      { id: "effort", value: "injected" },
+      { id: "unknown", value: true },
+      { id: "fastMode", value: "yes" },
+      { id: "session", value: true },
+    ])
+      expect(() => pick([invalid])).toThrow();
+    expect(() => pick([...traits, ...traits])).toThrow();
   });
 
   it("prefers status='ready' providers and maps effort into ModelSelection.options", () => {

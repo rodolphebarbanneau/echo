@@ -35,7 +35,9 @@ it("opens header automation menu, distinguishes pause from stop all, and does no
   const stopItem = page.getByRole("menuitem", { name: /^Stop all/ });
   await expect.element(pauseItem).toBeVisible();
   await expect.element(stopItem).toBeVisible();
-  await expect.element(page.getByText(/Current turns can finish/)).toBeVisible();
+  await expect
+    .element(page.getByText(/Turns already queued in threads can still run/))
+    .toBeVisible();
 
   await pauseItem.click();
   expect(onPause).toHaveBeenCalledOnce();
@@ -164,6 +166,9 @@ it("renders slim paused banner with operator Resume, hides controls when read-on
   );
 
   await expect.element(screen.getByText("Automation paused")).toBeVisible();
+  await expect
+    .element(screen.getByText(/Turns already sent to threads can still run/))
+    .toBeVisible();
   await expect.element(screen.getByRole("button", { name: "Resume" })).not.toBeInTheDocument();
 
   await screen.rerender(

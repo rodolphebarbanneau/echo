@@ -47,7 +47,8 @@ A worker may have reported a result while the check needs independent proof, a h
 
 1. Open **Workers → View report** and compare the reported checks with **Current Goal checks**. Follow any **Depends on** entry.
 2. Open the Goal and inspect **Done when**, **Waiting on you**, holds and **Goal completion**. Run **Verify now** on the appropriate condition or add a proof note after a manual review.
-3. Check **What the loop did** and **Automation → Runs left**. Resume a paused Goal only when ready. A **Standing** Goal remains open. **When I say** needs your explicit decision.
+3. Check **What the loop did**. In the Orchestrator’s **Automation** panel, compare **Wakes · 60 min** and **Wakes · 24 h** with any enabled limits. If a limit is reached, wait until the next slot shown in local time or open **Automation limits** to [adjust it](/docs/automation#limit-automatic-work).
+4. Resume a paused Goal only when ready. A **Standing** Goal remains open. **When I say** needs your explicit decision.
 
 If the report is incomplete, reconnect the worker and check the original conversation. Ask the Space owner for help if Echo cannot establish which Space owned the run. [Review worker evidence](/docs/orchestration#read-the-report).
 

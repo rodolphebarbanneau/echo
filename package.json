@@ -43,6 +43,7 @@
     "test:upgrade": "node --test tests/upgrade/alpha9.ts",
     "evals": "node tests/run.ts evals",
     "evals:classifier": "node evals/worker-classifier.ts",
+    "test:swarm": "node tests/server/swarm.ts",
     "smoke": "node tests/server/smoke.ts"
   }
 }

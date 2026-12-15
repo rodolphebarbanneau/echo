@@ -25,9 +25,13 @@ export function grantUnavailable(access: ProjectAccess): string | null {
   return null;
 }
 
-export function locationProblem(path: string, locations: readonly FileLocation[]): string | null {
+export function locationProblem(
+  path: string,
+  locations: readonly FileLocation[],
+  workspaceRoot?: string | null,
+): string | null {
   if (locations.length >= locationLimit) return "You can allow up to 32 files and folders.";
-  if (!isProjectFileLocation(path))
+  if (!isProjectFileLocation(path, workspaceRoot ?? ""))
     return "Use a relative path with forward slashes. Protected files, wildcards and parent paths are excluded.";
   if (locations.some((item) => item.path === path)) return "This location is already listed.";
   return null;
@@ -57,7 +61,9 @@ export function prepareFileAccess(
     (pendingPath ||
       !locations.length ||
       locations.length > locationLimit ||
-      locations.some((location) => !isProjectFileLocation(location.path)) ||
+      locations.some(
+        (location) => !isProjectFileLocation(location.path, access.workspaceRoot ?? ""),
+      ) ||
       new Set(locations.map(({ path }) => path)).size !== locations.length)
   )
     return null;

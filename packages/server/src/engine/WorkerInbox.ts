@@ -8,6 +8,7 @@ import type {
   IsoDateTime,
   RunId,
   SpaceId,
+  ThreadAssignment,
   ThreadId,
   WakeId,
   WakeRecord,
@@ -22,6 +23,7 @@ import { eventById } from "./WorkerJobs.ts";
 import type { WorkerJob, WorkerJobs } from "./WorkerJobs.ts";
 import type { analyzeEvidence } from "./WorkerAnalysis.ts";
 import { itemKey, type ReportItem, parseWorkerReport } from "./WorkerReport.ts";
+import { workerProgress } from "./WorkerProgress.ts";
 import { routeWorkerDecisions } from "./WorkerDecisions.ts";
 import { RootRoutes, type RouteOptions } from "./RootRoutes.ts";
 import { decisionState } from "./WorkerDependencies.ts";
@@ -60,6 +62,7 @@ type Report = ReturnType<typeof parseWorkerReport>["report"] & {
   digest?: string;
   sourceRevision?: number;
   completedAt?: string;
+  hasProgress?: boolean;
 };
 const itemsOf = (row: ResultRow) => JSON.parse(row.items_json) as ReportItem[];
 const reportOf = (row: ResultRow) => JSON.parse(row.report_json) as Report;
@@ -123,6 +126,37 @@ export class WorkerInbox {
     return row && this.owns(row) ? row : null;
   }
 
+  private resetFollowUps(environmentId: EnvironmentId, threadId: ThreadId, spaceId: SpaceId) {
+    const managed = this.store.getManagedThread(environmentId, threadId);
+    if (managed?.managed && managed.spaceId === spaceId && managed.autoFollowUps > 0) {
+      this.store.upsertManagedThread("system:worker_report", { ...managed, autoFollowUps: 0 });
+    }
+  }
+
+  private recordProgress(owner: ThreadAssignment, report: Report) {
+    const { environmentId, threadId, spaceId, revision } = owner;
+    if (!spaceId) return;
+    const fresh = new Set(workerProgress(report));
+    if (!fresh.size) return;
+    // Compare recent substantive reports for this assignment. Blockers and
+    // retries cannot push the last real result out of the comparison window.
+    // Older reports have no flag, so evaluate them using the same rules.
+    const history = this.db
+      .prepare(`SELECT report_json FROM worker_result WHERE environment_id=? AND thread_id=?
+        AND space_id=? AND assignment_revision=?
+        AND coalesce(json_extract(report_json,'$.hasProgress'),1)=1
+        ORDER BY rowid DESC LIMIT 8`)
+      .iterate(environmentId, threadId, spaceId, revision);
+    for (const row of history) {
+      for (const claim of workerProgress(JSON.parse(String(row.report_json)) as Report)) {
+        fresh.delete(claim);
+      }
+      if (!fresh.size) return;
+    }
+    report.hasProgress = true;
+    this.resetFollowUps(environmentId, threadId, spaceId);
+  }
+
   capture(spaceId: SpaceId, event: FleetEvent, title: string) {
     const { environmentId, threadId, runId } = event;
     if (
@@ -174,6 +208,7 @@ export class WorkerInbox {
     const details: Report = {
       ...report,
       digest,
+      hasProgress: prior?.hasProgress ?? false,
       coverage,
       nativeStatus: String(p.nativeStatus ?? p.status),
       completedAt: typeof p.completedAt === "string" ? p.completedAt : event.observedAt,
@@ -187,6 +222,14 @@ export class WorkerInbox {
         prior?.checks ?? Object.fromEntries(checkIds.map((cid) => [cid, this.checkDigest(cid)])),
     };
     this.store.atomic(() => {
+      if (
+        !details.hasProgress &&
+        !stopped &&
+        p.status === "completed" &&
+        !p.nativeOutputPending &&
+        (coverage === "complete" || report.structured)
+      )
+        this.recordProgress(owner, details);
       const old = previous ? itemsOf(previous) : [];
       const merged: ReportItem[] = old.filter((i) => i.id !== "review");
       for (const item of items) {
@@ -257,37 +300,44 @@ export class WorkerInbox {
       )
       .run(row.id, row.revision, row.items_json, row.source_event_id, nowIso());
   }
-  verificationCurrent(job: WorkerJob, checkId: GoalCheckId, afterProof = false) {
+  verificationCurrent(job: WorkerJob, checkId: GoalCheckId) {
+    return !!this.verificationRow(job, checkId, false);
+  }
+
+  private verificationRow(
+    job: WorkerJob,
+    checkId: GoalCheckId,
+    afterProof: boolean,
+  ): ResultRow | null {
     const check = this.store.goals.getCheck(checkId);
-    if (check?.status !== "active") return false;
+    if (check?.status !== "active") return null;
     const goal = this.store.goals.getGoal(check.goalId);
     if (goal?.status !== "active" && !(afterProof && check.met && goal?.status === "achieved"))
-      return false;
+      return null;
     const row = this.db
       .prepare(
         "SELECT * FROM worker_result WHERE source_event_id=? AND space_id=? AND assignment_revision=?",
       )
       .get(job.source_id, job.space_id, job.owner_revision) as unknown as ResultRow | undefined;
-    return (
-      !!row &&
-      this.owns(row) &&
-      reportOf(row).checks?.[checkId] === this.checkDigest(checkId) &&
-      this.store.goals
+    if (
+      !row ||
+      !this.owns(row) ||
+      reportOf(row).checks?.[checkId] !== this.checkDigest(checkId) ||
+      !this.store.goals
         .listOwnedWorkLinks(row.environment_id, row.thread_id)
         .some((link) => link.checkId === checkId)
-    );
+    )
+      return null;
+    return row;
   }
   verificationResult(
     job: WorkerJob,
     results: readonly import("../proof/CheckVerifier.ts").VerificationResult[],
   ) {
     for (const result of results) {
-      if (
-        !result.verified ||
-        result.skippedReason ||
-        !this.verificationCurrent(job, result.checkId, true)
-      )
-        continue;
+      if (!result.verified || result.skippedReason) continue;
+      const row = this.verificationRow(job, result.checkId, true);
+      if (!row) continue;
       const check = this.store.goals.getCheck(result.checkId);
       if (
         !check?.met ||
@@ -301,6 +351,7 @@ export class WorkerInbox {
           "INSERT OR REPLACE INTO worker_check_proof(source_id,check_id,digest,proof_at) VALUES (?,?,?,?)",
         )
         .run(job.source_id, result.checkId, this.checkDigest(result.checkId), check.proofAt);
+      if (result.newlyMet) this.resetFollowUps(row.environment_id, row.thread_id, row.space_id);
     }
   }
 

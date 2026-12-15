@@ -1,5 +1,6 @@
 import { epochMillis, isoAt } from "../time.ts";
 import type {
+  OrchestratorWork,
   SpaceId,
   EnvironmentId,
   RootBudgets,
@@ -22,6 +23,9 @@ export interface RemainingBudgets {
   readonly maxToolCallsPerRun: number | null;
 }
 
+const HOUR_MS = 60 * 60 * 1000;
+const DAY_MS = 24 * HOUR_MS;
+type WakeUsage = NonNullable<OrchestratorWork["wakeUsage"]>;
 type BudgetSource = { readonly budgets: SpaceBudgets | RootBudgets };
 
 type WakeBudgetResult =
@@ -44,31 +48,40 @@ export class Budgets {
     this.store = store;
   }
 
+  private wakeCounts(spaceId: SpaceId | null, now: number, limits?: BudgetSource["budgets"]) {
+    return {
+      hourCount:
+        limits?.orchestratorRunsPerHour === null
+          ? 0
+          : this.store.countWakesSince(spaceId, isoAt(now - HOUR_MS)),
+      dayCount:
+        limits?.orchestratorRunsPerDay === null
+          ? 0
+          : this.store.countWakesSince(spaceId, isoAt(now - DAY_MS)),
+    };
+  }
+
   getRemainingBudgets(
     spaceId: SpaceId | null,
     policy: BudgetSource,
     now = epochMillis(),
   ): RemainingBudgets {
-    const { budgets } = policy;
-    const orchestratorRunsRemainingThisHour =
-      budgets.orchestratorRunsPerHour === null
-        ? null
-        : Math.max(
-            0,
-            budgets.orchestratorRunsPerHour -
-              this.store.countWakesSince(spaceId, isoAt(now - 60 * 60 * 1000)),
-          );
-    const orchestratorRunsRemainingToday =
-      budgets.orchestratorRunsPerDay === null
-        ? null
-        : Math.max(
-            0,
-            budgets.orchestratorRunsPerDay -
-              this.store.countWakesSince(spaceId, isoAt(now - 24 * 60 * 60 * 1000)),
-          );
+    return this.remaining(policy.budgets, this.wakeCounts(spaceId, now, policy.budgets));
+  }
+
+  private remaining(
+    budgets: BudgetSource["budgets"],
+    counts: Pick<WakeUsage, "hourCount" | "dayCount">,
+  ): RemainingBudgets {
     return {
-      orchestratorRunsRemainingThisHour,
-      orchestratorRunsRemainingToday,
+      orchestratorRunsRemainingThisHour:
+        budgets.orchestratorRunsPerHour === null
+          ? null
+          : Math.max(0, budgets.orchestratorRunsPerHour - counts.hourCount),
+      orchestratorRunsRemainingToday:
+        budgets.orchestratorRunsPerDay === null
+          ? null
+          : Math.max(0, budgets.orchestratorRunsPerDay - counts.dayCount),
       maxAutoFollowUpsWithoutProgress:
         "maxAutoFollowUpsWithoutProgress" in budgets
           ? budgets.maxAutoFollowUpsWithoutProgress
@@ -77,43 +90,52 @@ export class Budgets {
     };
   }
 
+  // Details include actual activity even with both limits off. Dispatch and MCP
+  // skip counting disabled windows, including all default-policy Spaces.
+  workSummary(spaceId: SpaceId | null, policy: BudgetSource, now = epochMillis()) {
+    const counts = this.wakeCounts(spaceId, now);
+    const wakeUsage: WakeUsage = {
+      ...counts,
+      hourLimit: policy.budgets.orchestratorRunsPerHour,
+      dayLimit: policy.budgets.orchestratorRunsPerDay,
+      nextSlot: this.nextSlot(spaceId, policy.budgets, counts),
+    };
+    return { budget: this.remaining(policy.budgets, counts), wakeUsage };
+  }
+
+  private nextSlot(
+    spaceId: SpaceId | null,
+    limits: BudgetSource["budgets"],
+    counts: Pick<WakeUsage, "hourCount" | "dayCount">,
+  ): WakeUsage["nextSlot"] {
+    const { orchestratorRunsPerDay: day, orchestratorRunsPerHour: hour } = limits;
+    const daily =
+      day !== null && counts.dayCount >= day
+        ? this.store.wakeBudgetRetryAt(spaceId, day, DAY_MS)
+        : null;
+    const hourly =
+      hour !== null && counts.hourCount >= hour
+        ? this.store.wakeBudgetRetryAt(spaceId, hour, HOUR_MS)
+        : null;
+    // A wake needs room in BOTH rolling windows.
+    if (hourly !== null && (daily === null || hourly > daily))
+      return { limitKind: "hourly", retryAt: hourly };
+    return daily === null ? null : { limitKind: "daily", retryAt: daily };
+  }
+
   checkWakeBudget(
     spaceId: SpaceId | null,
     policy: BudgetSource,
     now = epochMillis(),
   ): WakeBudgetResult {
-    const { orchestratorRunsPerDay, orchestratorRunsPerHour } = policy.budgets;
-    if (orchestratorRunsPerDay !== null) {
-      const oneDayAgo = isoAt(now - 24 * 60 * 60 * 1000);
-      const dayCount = this.store.countWakesSince(spaceId, oneDayAgo);
-      if (dayCount >= orchestratorRunsPerDay) {
-        return {
-          ok: false,
-          limitKind: "daily",
-          retryAt: this.store.wakeBudgetRetryAt(
-            spaceId,
-            orchestratorRunsPerDay,
-            24 * 60 * 60 * 1000,
-          ),
-          reason: `Daily orchestrator wake budget reached (${dayCount}/${orchestratorRunsPerDay}).`,
-        };
-      }
-    }
-
-    if (orchestratorRunsPerHour !== null) {
-      const oneHourAgo = isoAt(now - 60 * 60 * 1000);
-      const hourCount = this.store.countWakesSince(spaceId, oneHourAgo);
-      if (hourCount >= orchestratorRunsPerHour) {
-        return {
-          ok: false,
-          limitKind: "hourly",
-          retryAt: this.store.wakeBudgetRetryAt(spaceId, orchestratorRunsPerHour, 60 * 60 * 1000),
-          reason: `Hourly orchestrator wake budget reached (${hourCount}/${orchestratorRunsPerHour}).`,
-        };
-      }
-    }
-
-    return { ok: true };
+    const counts = this.wakeCounts(spaceId, now, policy.budgets);
+    const slot = this.nextSlot(spaceId, policy.budgets, counts);
+    if (!slot) return { ok: true };
+    const reason =
+      slot.limitKind === "daily"
+        ? `Daily wake limit reached (${counts.dayCount}/${policy.budgets.orchestratorRunsPerDay}).`
+        : `Hourly wake limit reached (${counts.hourCount}/${policy.budgets.orchestratorRunsPerHour}).`;
+    return { ok: false, ...slot, reason };
   }
 
   checkFollowUpBudget(

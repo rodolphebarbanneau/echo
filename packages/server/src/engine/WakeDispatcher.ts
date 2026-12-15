@@ -1,5 +1,5 @@
 // oxlint-disable effecttsgo/global-timers -- Wake buckets cancel their native coalescing timers on removal and shutdown.
-import { epochMillis, nowIso } from "../time.ts";
+import { epochMillis, isoAt, nowIso } from "../time.ts";
 import { cutUtf16Safe } from "../mcp/mcpResponseBudget.ts";
 import { redactCredentials } from "../redaction.ts";
 import {
@@ -175,24 +175,7 @@ export class WakeDispatcher {
 
   // Absence from the shell is not evidence that an accepted run failed.
   canInspectMissingRun(environmentId: EnvironmentId, threadId: ThreadId) {
-    const machine = this.store.fleet.getEnvironment(environmentId);
-    if (
-      machine?.status !== "connected" ||
-      !machine.lastSeenAt ||
-      !(Date.parse(machine.lastSeenAt) >= epochMillis() - 60_000) ||
-      this.mirror.isArchived(environmentId, threadId)
-    )
-      return false;
-    const thread = this.mirror.getThreadShell(environmentId, threadId);
-    return (
-      !!thread &&
-      !thread.activeRunId &&
-      !thread.hasPendingWork &&
-      thread.pendingRequestsComplete !== false &&
-      !thread.pendingRequests.length &&
-      thread.status !== "waiting" &&
-      thread.status !== "working"
-    );
+    return this.mirror.observedThreadActivity(environmentId, threadId) === "idle";
   }
 
   private clearStaleInFlight(key: SpaceId | null, nowMs = epochMillis()): void {
@@ -216,9 +199,16 @@ export class WakeDispatcher {
     }
   }
 
-  getActiveWake(spaceId: SpaceId | null): WakeRecord | null {
+  private activeEntry(spaceId: SpaceId | null, runId?: RunId) {
     this.clearStaleInFlight(spaceId);
-    return this.inFlight.get(spaceId)?.wake ?? null;
+    const entry = this.inFlight.get(spaceId);
+    // A native wake can be queued behind a different turn on this same thread.
+    // Only the run in its receipt may spend its budget or claim its provenance.
+    return runId === undefined || entry?.wake.runId === runId ? entry : undefined;
+  }
+
+  getActiveWake(spaceId: SpaceId | null, runId?: RunId): WakeRecord | null {
+    return this.activeEntry(spaceId, runId)?.wake ?? null;
   }
 
   /** A delivered wake can lose its completion without another event ever arriving. */
@@ -605,9 +595,11 @@ export class WakeDispatcher {
     return entry?.wake ?? null;
   }
 
-  recordToolCall(spaceId: SpaceId | null): { readonly ok: boolean; readonly reason?: string } {
-    this.clearStaleInFlight(spaceId);
-    const entry = this.inFlight.get(spaceId);
+  recordToolCall(
+    spaceId: SpaceId | null,
+    runId?: RunId,
+  ): { readonly ok: boolean; readonly reason?: string } {
+    const entry = this.activeEntry(spaceId, runId);
     if (!entry) return { ok: true };
     const active = entry.wake;
     const budgets = spaceId
@@ -689,11 +681,22 @@ export class WakeDispatcher {
         delete pending.budgetNotice;
       }
       if (!budget.ok) {
-        if (budget.limitKind === "daily" && !pending.budgetNotice) {
+        if (budget.limitKind === "daily") {
           const dayStamp = nowIso().slice(0, 10);
-          const dedupeKey = `budget_daily:${spaceId ?? "root"}:${dayStamp}`;
+          const dedupeKey = pending.budgetNotice ?? `budget_daily:${spaceId ?? "root"}:${dayStamp}`;
           const existingBudgetAction = this.store.actions.findActionByDedupeKey(dedupeKey);
-          if (!existingBudgetAction || existingBudgetAction.status === "expired") {
+          const summary = `Echo has kept your updates in the queue. The next slot opens at ${isoAt(budget.retryAt).slice(0, 19).replace("T", " ")} UTC. To continue sooner, raise or turn off the daily limit in ${spaceId ? "Space settings → Automation limits" : "Settings → Spaces → Root automation limits"}.`;
+          if (
+            existingBudgetAction?.status === "open" ||
+            existingBudgetAction?.status === "snoozed"
+          ) {
+            // A changed cap can move the retry without releasing the queue.
+            if (existingBudgetAction.summary !== summary)
+              this.store.actions.updateAction("system:wake_dispatcher", {
+                ...existingBudgetAction,
+                summary,
+              });
+          } else if (!existingBudgetAction || existingBudgetAction.status === "expired") {
             const space = spaceId ? this.store.getSpace(spaceId) : null;
             this.store.actions.upsertAction("system:wake_dispatcher", {
               spaceId,
@@ -707,10 +710,10 @@ export class WakeDispatcher {
               rank: 15,
               ask: spaceId
                 ? space?.name
-                  ? `Daily orchestrator budget reached for ${space.name}`
-                  : "Daily orchestrator budget reached"
-                : "Daily Root orchestrator budget reached",
-              summary: `${budget.reason} Echo keeps queued work and resumes automatically when a slot opens in the rolling 24-hour window. To continue sooner, increase or turn off the daily limit in ${spaceId ? "Space settings" : "Root orchestrator budgets"}.`,
+                  ? `Daily wake limit reached for ${space.name}`
+                  : "Daily wake limit reached"
+                : "Daily Root wake limit reached",
+              summary,
               options: [{ id: "acknowledge", label: "Acknowledge", recommended: true }],
               steps: [],
               recommendation: null,
@@ -891,9 +894,7 @@ export class WakeDispatcher {
         orchestratorThreadId: targetThreadId,
         workspacePath: binding.workspacePath,
         title: orchestratorTitle(space?.name ?? spaceId),
-        provider: profile.provider,
-        model: profile.model,
-        ...(profile.effort === undefined ? {} : { effort: profile.effort }),
+        ...profile,
         prompt,
         notification,
       });

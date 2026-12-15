@@ -19,6 +19,20 @@ const access: ProjectAccess = {
 };
 
 describe("Project file access editor", () => {
+  it("recognizes login files relative to the selected Project", () => {
+    const workspaceRoot = "/project/.codex";
+    expect(locationProblem("auth.json", [], workspaceRoot)).toMatch(/Protected/);
+    expect(locationProblem("auth.json", [], "/project/examples")).toBeNull();
+    expect(
+      prepareFileAccess(
+        { ...access, workspaceRoot },
+        "locations",
+        [{ kind: "file", path: "auth.json" }],
+        "",
+      ),
+    ).toBeNull();
+  });
+
   it("binds grants to the reviewed revision and the current project folder", () => {
     const selection = access.policy.locations;
     expect(accessMode(access.policy)).toBe("locations");

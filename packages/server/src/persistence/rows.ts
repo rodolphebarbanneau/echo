@@ -109,6 +109,14 @@ export function mapPolicy(r: Record<string, unknown>): SpacePolicy {
       r.worker_model_selection_json === null
         ? null
         : JSON.parse(String(r.worker_model_selection_json)),
+    actionModelSelection:
+      r.action_model_selection_json == null
+        ? null
+        : JSON.parse(String(r.action_model_selection_json)),
+    reviewModelSelection:
+      r.review_model_selection_json == null
+        ? null
+        : JSON.parse(String(r.review_model_selection_json)),
     machines: JSON.parse(String(r.machines_json)),
     orchestratorProfile: JSON.parse(String(r.orchestrator_profile_json)),
     budgets: normalizeStoredBudgets(JSON.parse(String(r.budgets_json))),

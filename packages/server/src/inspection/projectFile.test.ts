@@ -70,6 +70,12 @@ describe("verified project file reads", () => {
       "/secret",
       ".git/config",
       ".env.local",
+      ".git-credentials",
+      ".config/git/credentials",
+      ".config/gh/hosts.yml",
+      ".codex/auth.json",
+      ".claude/.credentials.json",
+      ".local/share/opencode/auth.json",
       "config:private",
       "a\u0000b",
       "COM1.txt",
@@ -79,6 +85,20 @@ describe("verified project file reads", () => {
     ]) {
       expect(await read(file), file).toMatchObject({ status: "inaccessible" });
     }
+  });
+  it("protects login files even when the provider folder itself is the Project", async () => {
+    const { root, read } = workspace();
+    const provider = Path.join(root, ".codex");
+    Fs.mkdirSync(provider);
+    Fs.writeFileSync(Path.join(provider, "auth.json"), "{}");
+    Fs.writeFileSync(Path.join(provider, "AGENTS.md"), "Instructions");
+    expect(await readVerifiedProjectFile(provider, "auth.json", [])).toMatchObject({
+      status: "inaccessible",
+    });
+    expect(await read(".codex/AGENTS.md")).toEqual({
+      status: "available",
+      contents: "Instructions",
+    });
   });
   it("refuses a Project rooted within a protected folder", async () => {
     const { root } = workspace();

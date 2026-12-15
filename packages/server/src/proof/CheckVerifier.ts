@@ -16,6 +16,8 @@ import { type OrchestrationStore } from "../persistence/OrchestrationStore.ts";
 export interface VerificationResult {
   readonly checkId: GoalCheckId;
   readonly verified: boolean;
+  /** Set only on the proof callback when this evaluation first satisfies the check. */
+  readonly newlyMet?: boolean;
   readonly proofText: string;
   /**
    * `error`: the fact could not be read. `inconclusive`: an approved command never
@@ -289,7 +291,11 @@ export class CheckVerifier {
     // would then skip the Goal, leaving the originating worker without proof.
     const result = this.store.atomic(() => {
       const applied = this.applyEvaluation(check, evaluation);
-      saveProof?.(applied);
+      if (saveProof) {
+        const newlyMet =
+          !check.met && check.decider === "echo" && !check.heldOpen && applied.verified;
+        saveProof(newlyMet ? { ...applied, newlyMet } : applied);
+      }
       return applied;
     });
     const updated = this.store.goals.getCheck(check.id);

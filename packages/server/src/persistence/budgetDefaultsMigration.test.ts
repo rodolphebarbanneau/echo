@@ -19,6 +19,11 @@ import { OrchestrationStore } from "./OrchestrationStore.ts";
 
 const decodeSnapshot = Schema.decodeSync(EchoSnapshot);
 const date = "2026-08-01T10:00:00.000Z";
+const mixedLimits = {
+  ...LEGACY_DEFAULT_SPACE_BUDGETS,
+  orchestratorRunsPerHour: 240,
+  orchestratorRunsPerDay: 2000,
+};
 const cleanups: Array<() => void> = [];
 
 afterEach(() => {
@@ -45,7 +50,8 @@ function createV19Db(): string {
         ('space_rounds_only','Custom Rounds Only','#555','',4,'${date}','${date}'),
         ('space_token_cap','Token Cap Only','#666','',5,'${date}','${date}'),
         ('space_saved_rounds','Saved Rounds','#777','',6,'${date}','${date}'),
-        ('space_saved_budgets','Saved Budgets','#888','',7,'${date}','${date}');
+        ('space_saved_budgets','Saved Budgets','#888','',7,'${date}','${date}'),
+        ('space_mixed','Mixed limits','#999','',8,'${date}','${date}');
     `);
     const legacyJson = JSON.stringify(LEGACY_DEFAULT_SPACE_BUDGETS);
     const insertPolicy = db.prepare(`
@@ -55,6 +61,7 @@ function createV19Db(): string {
         machines_json, orchestrator_profile_json, worker_model_selection_json, budgets_json, updated_at
       ) VALUES (?, 1, 1, ?, 'ask', '[]', '["main"]', 'auto', '[]', '{"provider":"","model":""}', NULL, ?, '${date}')
     `);
+    insertPolicy.run("space_mixed", LEGACY_DEFAULT_REVIEW_MAX_ROUNDS, JSON.stringify(mixedLimits));
     insertPolicy.run("space_default", LEGACY_DEFAULT_REVIEW_MAX_ROUNDS, legacyJson);
     insertPolicy.run("space_other_edit", LEGACY_DEFAULT_REVIEW_MAX_ROUNDS, legacyJson);
     insertPolicy.run(
@@ -80,6 +87,7 @@ function createV19Db(): string {
       `INSERT INTO activity (id, at, actor, verb, subject_type, subject_id, detail_json)
        VALUES (?, '${date}', 'user:1', 'policy.updated', 'policy', ?, ?)`,
     );
+    insertActivity.run("act_mixed", "space_mixed", JSON.stringify({ budgets: mixedLimits }));
     insertActivity.run(
       "act_other",
       "space_other_edit",
@@ -143,6 +151,16 @@ describe("020_optional_budgets migration", () => {
         orchestratorRunsPerDay: 500,
         maxAutoFollowUpsWithoutProgress: 3,
         maxToolCallsPerRun: 40,
+      },
+    });
+    // The old editor saved all four values together, independently of review rounds.
+    expect(store.getPolicy("space_mixed" as SpaceId)).toMatchObject({
+      reviewMaxRounds: null,
+      budgets: {
+        orchestratorRunsPerHour: 240,
+        orchestratorRunsPerDay: 2000,
+        maxToolCallsPerRun: 40,
+        maxAutoFollowUpsWithoutProgress: 3,
       },
     });
     // Explicitly saved legacy-equal values in activity are distinguished and preserved.
