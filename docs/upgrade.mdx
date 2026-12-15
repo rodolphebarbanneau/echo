@@ -20,7 +20,9 @@ If automatic updates are unavailable, [download and verify the installer](/docs/
 
 For a service, update the server build and launcher together. Preserve the original volume, host identity and native data path. Start only one host against that installation. Then update the paired desktop clients and reload browser tabs. If Echo reports incompatible versions, bring the host and clients to matching releases.
 
-Alpha 11 keeps the Alpha 10 database at schema 18. Existing local workspaces keep their agent profiles. To use the Codex or Claude Code account already signed in on this computer, change [the workspace’s agent profiles](/docs/providers) while hosting is stopped. New local workspaces use the computer’s profiles by default.
+Alpha 12 uses the same database schema as Alpha 10 and 11 (schema 18). If you’ve customized your sidebar section order, Echo keeps it. To add the new Orchestrator card to a custom layout, open [Settings → Appearance → Sidebar](/docs/appearance#customize-the-sidebar) and choose **Sections → Customize**.
+
+Existing local workspaces keep their agent profiles. To use the Codex or Claude Code account already signed in on this computer, change [the workspace’s agent profiles](/docs/providers) while hosting is stopped. New local workspaces use the computer’s profiles by default.
 
 When you upgrade from Alpha 9 to Alpha 10, the host updates the workspace database from schema 17 to 18 at startup. [File access](/docs/spaces#file-access) starts off for every Space and Project. Update remote execution machines before enabling remote file reads. To return to Alpha 9, restore the backup you took before upgrading.
 

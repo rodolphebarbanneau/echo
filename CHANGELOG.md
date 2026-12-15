@@ -4,6 +4,24 @@ All notable changes to Echo are documented in this file.
 
 ## Unreleased
 
+## [0.1.0-alpha.12] - 2026-12-15
+
+### Orchestrator in the sidebar
+
+- Open the Orchestrator directly from the sidebar at Root or inside a Space. The new two-line card shows conversation status, pending Actions, active goals and running threads. **Pending actions** is now **Actions**.
+- The card appears above **Actions** by default. Existing custom section orders stay in place. In **Settings → Appearance → Sidebar**, use **Sections** to show, hide or move the card and **Orchestrator rows** to choose its fields. [Customize your sidebar](docs/appearance.mdx).
+
+### Orbit and Boards
+
+- Open the **Root** folder in Orbit to find threads and Actions outside Spaces. The Root breadcrumb takes you back to that list from an Action. Its thread count includes settled threads shown in the list.
+- Space images fill the disc in Orbit. Icons and initials keep their padding, and monograms no longer have a second background.
+- Board widgets use tighter spacing below their titles and drop the extra divider above the content.
+
+### Demo and guides
+
+- New demo workspaces mix images, icons and initials. The updated guides and website show the new sidebar and walk through a release decision in plain language.
+- Upgrading from Alpha 11 requires no database migration. Echo keeps your workspace data and agent profiles.
+
 ## [0.1.0-alpha.11] - 2026-12-14
 
 ### Local agent sign-in
